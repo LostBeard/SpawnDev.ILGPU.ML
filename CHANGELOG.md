@@ -4,6 +4,13 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **Attention heads wider than 256 no longer fall to the per-element kernel** (`FusedAttentionKernel`): the per-query kernel (a thread per query, its
+  accumulator in shared memory) now takes heads up to 2048 with fewer threads a group (4 at 512). The per-element fallback recomputes the whole q.k dot for
+  every output element (O(SQ * SKV * D^2)); FLUX's VAE mid-block attention (one head of 512) became a multi-second dispatch there and hung an RX 590 on
+  WebGPU (D3D12 DEVICE_HUNG) once SpawnDev.ILGPU 5.4.56 reported its 64-wide subgroups and the 32-lane register kernel stopped qualifying (Lore, FLUX 3 Klein).
+  Heads 512 and 384 within 2.5e-7 of float64 on CPU / CUDA / OpenCL / WebGPU / Wasm; at 1024 x 1024, D 512 the per-query path is 10-12x faster than the old
+  fallback (CUDA 44.7 vs 515 ms, OpenCL 28.5 vs 296, WebGPU 36.9 vs 395; `FusedAttention_WideHeads_PerQueryMatchesFloat64`).
+
 ## 5.8.40 - 2026-11-28 - Anima LoRA; GEMMs beat cuBLAS fp32 on the precise path, small-M GEMV, V6 fast path; SpawnDev.ILGPU 5.4.56
 
 - **Anima LoRA** (`Anima.AnimaLora`, `AnimaDiT.AddLora`; PEFT lora_A / lora_B, e.g. circlestone-labs anima-turbo-lora-v0.2): `strength (x A^T) B^T` added to

@@ -431,19 +431,25 @@ public class FusedAttentionKernel : IDisposable
             return;
         }
 
-        if (!DisablePerQuery && headDim <= MaxAttnHeadDimPQ && _accelerator.AcceleratorType != AcceleratorType.WebGL)
+        // Per-query (a thread per query, its D-wide accumulator in shared memory). Heads up to MaxAttnHeadDimPQ keep PQGroup threads a group; WIDER heads
+        // (up to PQSharedFloats) run with fewer threads a group in the same shared array (PQSharedFloats / D: 4 at D = 512). Before 2026-11-28 a head over
+        // 256 fell to FusedAttentionStridedImpl (a thread per OUTPUT ELEMENT, each recomputing the D-wide q.k dot for every key: O(SQ * SKV * D^2)):
+        // FLUX's VAE mid-block attention (one head of 512, 4096 tokens a tile) became one ~4.4e12-MAC dispatch and hung an RX 590 (D3D12
+        // DXGI_ERROR_DEVICE_HUNG) once SpawnDev.ILGPU 5.4.56 reported its 64-wide subgroups and the register path above stopped qualifying (Lore).
+        if (!DisablePerQuery && headDim <= PQSharedFloats && _accelerator.AcceleratorType != AcceleratorType.WebGL)
         {
             if (!_perQueryStridedKernels.TryGetValue(typeof(T), out var pq))
                 _perQueryStridedKernels[typeof(T)] = pq = _accelerator.LoadStreamKernel<
                     ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>,
                     ArrayView1D<T, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
                     ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(FusedAttentionPerQueryStridedImpl<T>);
+            int pqGroup = PerQueryGroup(headDim);
             int pqQueries = nHeads * seqQ;
-            int pqBlocks = (pqQueries + PQGroup - 1) / PQGroup;
+            int pqBlocks = (pqQueries + pqGroup - 1) / pqGroup;
             ((Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>,
                 ArrayView1D<T, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
                 ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>)pq)(
-                new KernelConfig(pqBlocks, PQGroup), Q, K, V, output, sinksView, paramsView);
+                new KernelConfig(pqBlocks, pqGroup), Q, K, V, output, sinksView, paramsView);
             return;
         }
 
@@ -639,6 +645,10 @@ public class FusedAttentionKernel : IDisposable
     // WebGPU's 16 KB workgroup-storage limit). PQGroup is small because each thread owns a FULL D-wide slice.
     private const int MaxAttnHeadDimPQ = 256;
     private const int PQGroup = 8;
+    /// <summary>The per-query kernel's shared array (floats): PQGroup slices of MaxAttnHeadDimPQ, or fewer, wider slices for heads up to this width.</summary>
+    private const int PQSharedFloats = PQGroup * MaxAttnHeadDimPQ;
+    /// <summary>Threads a group of the per-query kernel for a head of <paramref name="headDim"/>: PQGroup up to MaxAttnHeadDimPQ, then PQSharedFloats / headDim.</summary>
+    internal static int PerQueryGroup(int headDim) => headDim <= MaxAttnHeadDimPQ ? PQGroup : Math.Max(1, PQSharedFloats / headDim);
 
     /// <summary>
     /// BARRIER-FREE per-query attention — ONE thread per (bh, sq). Identical online-softmax + branch-free masking
@@ -670,7 +680,7 @@ public class FusedAttentionKernel : IDisposable
         int sinkCount = p[9];
         int kvStride = p[10];
 
-        int query = Grid.IdxX * PQGroup + Group.IdxX;   // global query index = (bh, sq)
+        int query = Grid.IdxX * Group.DimX + Group.IdxX;   // global query index = (bh, sq); the group is PerQueryGroup(D) threads
         if (query >= BH * SQ) return;
         int sq = query % SQ;
         int bh = query / SQ;
@@ -689,8 +699,8 @@ public class FusedAttentionKernel : IDisposable
         int kvTokenStride = p[13] == 1 ? (BH / gqaGroup) * D : D;
 
         // This thread's private D-wide accumulator slice in shared memory (no other thread touches it).
-        var sh = SharedMemory.Allocate<float>(PQGroup * MaxAttnHeadDimPQ);
-        int accBase = Group.IdxX * MaxAttnHeadDimPQ;
+        var sh = SharedMemory.Allocate<float>(PQSharedFloats);
+        int accBase = Group.IdxX * (D <= MaxAttnHeadDimPQ ? MaxAttnHeadDimPQ : D);   // the same slices as before for D <= 256; D-wide ones for wider heads
         for (int dd = 0; dd < D; dd++) sh[accBase + dd] = 0f;
 
         float runningMax = -1e10f;
