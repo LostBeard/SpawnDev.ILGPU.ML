@@ -136,7 +136,8 @@ public sealed class GgufBatchDecoder : IDisposable
     /// <summary>The chunk merge the last fused decode step ran: "group" or "per-value" (null before one).</summary>
     public string? LastAttentionMergeKernel { get; private set; }
     private bool _attShuffle;
-    private bool ShuffleAttentionFits(int d) => global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffle(_acc, 32) && (d == 32 || d == 64 || d == 128);
+    // lanes-form check (SpawnDev.ILGPU 5.4.57): the kernels use lane = t & 31 and xor offsets under 32, never Warp.WarpSize, so a 64-wide subgroup (RX 590 on WebGPU) runs them
+    private bool ShuffleAttentionFits(int d) => global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffleLanes(_acc, 32) && (d == 32 || d == 64 || d == 128);
     /// <summary>
     /// The grouped-query decode attention on <c>AttnPartialGqaVecImpl</c> (dead chunks leave at once; scores from 16-byte K loads reduced across lanes with
     /// Warp.ShuffleXor). Needs an fp16 cache, a 32-wide warp / subgroup and a head width whose D / 8 is a power of two up to 32. Default: on for WebGPU and CUDA
@@ -145,7 +146,7 @@ public sealed class GgufBatchDecoder : IDisposable
     public bool AttentionVec { get => _attVec; set { if (_attVec != value) { _attVec = value; _bufGen++; } } }
     private bool _attVec;
     // a real 32-lane warp: a WebGPU accelerator without subgroups reports WarpSize 32 but its "warp" is the whole workgroup (SpawnDev.ILGPU 5.4.22)
-    private bool VecAttentionFits(int d) => global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffle(_acc, 32) && d % 8 == 0 && (d / 8 & (d / 8 - 1)) == 0 && d / 8 <= 32 && d <= GqaMaxD;
+    private bool VecAttentionFits(int d) => global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffleLanes(_acc, 32) && d % 8 == 0 && (d / 8 & (d / 8 - 1)) == 0 && d / 8 <= 32 && d <= GqaMaxD;
     private bool _attIlp;
     /// <summary>The next decode step records its kernels again (WebGPU plans, CUDA graphs): call after changing a static kernel switch (e.g. FusedDequantMatMul.Q8Vec)
     /// that a captured step would otherwise keep replaying.</summary>
@@ -249,7 +250,7 @@ public sealed class GgufBatchDecoder : IDisposable
         // WebGPU: on where the vector kernel runs (subgroups), for its four-ahead P.V and 64-key chunks; the ILP kernel itself stays off there (it lost the
         // 2026-11-05 A/B to the plain one, which a browser without subgroups keeps). MEASURED 2026-11-09 (Chrome, qwen3 1.7B Q8_0, vector kernel, attention GPU
         // ms a token short / long): 0.509 / 0.807 -> 0.420 / 0.617, + shuffle 0.401 / ~0.60; decode 170.2 / 154.9 -> 170.7 / 157.5 tok/s.
-        bool webGpuVec = accelerator.AcceleratorType is AcceleratorType.WebGPU && global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffle(accelerator, 32);
+        bool webGpuVec = accelerator.AcceleratorType is AcceleratorType.WebGPU && global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffleLanes(accelerator, 32);
         _attIlp = Environment.GetEnvironmentVariable("GGUF_ATTN_ILP") switch { "0" => false, "1" => true, _ => accelerator.AcceleratorType is AcceleratorType.Cuda or AcceleratorType.OpenCL || webGpuVec };
         // CUDA: the vector kernel with four-ahead P.V and shuffle reductions. MEASURED 2026-11-09 (RTX 4070, qwen3:1.7b Q4_K_M, nsys per call, short / long
         // prompt): ILP kernel 16.97 / 38.52 us, + shuffle 16.79 / 38.55, vector + ILP P.V 15.66 / 23.42, + shuffle 15.17 / 23.01; decode (quiet, interleaved

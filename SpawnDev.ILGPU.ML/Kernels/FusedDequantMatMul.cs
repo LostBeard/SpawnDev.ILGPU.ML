@@ -2897,10 +2897,12 @@ public class FusedDequantMatMul : IDisposable
     /// </summary>
     public static bool? Q4KVecShuffle = Environment.GetEnvironmentVariable("GGUF_Q4K_VEC_SHUFFLE") switch { "0" => false, "1" => true, _ => null };
     /// <summary>
-    /// Warp.ShuffleXor compiles and the warp is 32 lanes. WarpSize alone is not enough: NVIDIA's OpenCL reports 32 but has no subgroup shuffle extension
-    /// (the kernel fails to compile: "Subgroup shuffle requires SubGroupShuffle capability"). CUDA always has it; WebGPU reports 32 only with subgroups.
+    /// Warp.ShuffleXor compiles and every warp is a whole number of aligned 32-lane groups. WarpSize alone is not enough: NVIDIA's OpenCL reports 32 but has
+    /// no subgroup shuffle extension (the kernel fails to compile: "Subgroup shuffle requires SubGroupShuffle capability"). The gated kernels use only
+    /// lane = tid &amp; 31 / wid = tid &gt;&gt; 5 and xor offsets up to 16 (never Warp.WarpSize or Warp.LaneIdx), so a 64-wide subgroup (AMD GCN on WebGPU:
+    /// an RX 590 reports 64/64, and SpawnDev.ILGPU 5.4.56+ makes WarpSize 64 there) runs them as two 32-lane halves; the exact-width check refused it.
     /// </summary>
-    internal bool CanShuffle32 => global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffle(_accelerator, 32);
+    internal bool CanShuffle32 => global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffleLanes(_accelerator, 32);
     /// <summary>
     /// One Q8_0 row (M = 1, a decode step) on <see cref="GemvQ8_0VecImpl"/>: a warp per <see cref="Q8VecRows"/> outputs, a lane per pair of blocks (64 values,
     /// 68 bytes: 17 aligned 32-bit loads, no word read twice), its 64 inputs read once (sixteen float4 loads) for all the warp's outputs. Needs K a multiple of

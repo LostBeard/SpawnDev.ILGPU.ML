@@ -390,7 +390,9 @@ public class FusedAttentionKernel : IDisposable
         // (headDim 48: ReDimNet2's attention) the butterfly mixes lanes of DIFFERENT queries and 2 lanes idle: the output
         // was 67% wrong with no error. MEASURED on ReDimNet2-B6 against onnxruntime; flipping only this switch fixed it.
         // Heads of 80 (T=5), 96 (T=6), 112 (T=7) were wrong the same way; 16/32/64/128/256 are unaffected.
-        if (EnableRegisterAttention && headDim % RegTileD == 0 && IsPowerOfTwo(headDim / RegTileD) && global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffle(_accelerator, 32)
+        // 32-thread groups, lane = Group.IdxX, xor offsets < 32, no Warp.WarpSize / LaneIdx: runs on any subgroup that is a multiple of 32 lanes wide
+        // (SupportsWarpShuffleLanes), e.g. an RX 590's 64 on WebGPU, which the exact-width SupportsWarpShuffle(acc, 32) refused from SpawnDev.ILGPU 5.4.56.
+        if (EnableRegisterAttention && headDim % RegTileD == 0 && IsPowerOfTwo(headDim / RegTileD) && global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffleLanes(_accelerator, 32)
             && (_accelerator.AcceleratorType == AcceleratorType.Cuda
                 || _accelerator.AcceleratorType == AcceleratorType.WebGPU))
         {
