@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.39</Version>
-		<PackageReleaseNotes>v5.8.39 - Anima: the DiT (Cosmos-Predict2-2B MiniTrainDIT), its LLM adapter and ControlNet-LLLite v2 (inpainting), checked against ComfyUI to 1e-5 (SpawnDev.ILGPU.ML.Anima). Fixed: NaN from the precise CUDA attention when k and v are separate blocks. The models-host mirror index is read again after a failed read (it was kept for the life of the process). UnigramTokenizer reads tokenizer.json files without model.type (older T5 format).</PackageReleaseNotes>
+		<Version>5.8.40</Version>
+		<PackageReleaseNotes>v5.8.40 - Anima LoRA (AnimaLora, AnimaDiT.AddLora: the turbo LoRA within 8e-6 of ComfyUI). GEMMs measured against cuBLAS on the same GPU: the precise tensor-core path (ComfyUI-parity models) now uses fp16 hi + lo activations and beats cuBLAS fp32 in both accuracy and speed (FLUX.1 parity 7x closer); a GEMV for small-M Linears is ~9x more accurate and 4-14x faster (Anima's DiT now matches ComfyUI as closely as a float64 reference); the fast tensor-core path runs the V6 pipeline (bit-identical, 7% faster). SpawnDev.ILGPU 5.4.56 (WebGL fix for activated Linears).</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>
@@ -39,7 +39,7 @@
 
 	<ItemGroup>
 		<PackageReference Include="SpawnDev.SpawnJS" Version="3.0.12" />
-		<PackageReference Include="SpawnDev.ILGPU" Version="5.4.55" />
+		<PackageReference Include="SpawnDev.ILGPU" Version="5.4.56" />
 	</ItemGroup>
 
 	<ItemGroup>

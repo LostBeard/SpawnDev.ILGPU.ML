@@ -4,11 +4,30 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+## 5.8.40 - 2026-11-28 - Anima LoRA; GEMMs beat cuBLAS fp32 on the precise path, small-M GEMV, V6 fast path; SpawnDev.ILGPU 5.4.56
+
 - **Anima LoRA** (`Anima.AnimaLora`, `AnimaDiT.AddLora`; PEFT lora_A / lora_B, e.g. circlestone-labs anima-turbo-lora-v0.2): `strength (x A^T) B^T` added to
   each patched DiT Linear (before its activation), the bf16 base untouched. ComfyUI keeps the patched weight exact: the same merge re-rounded to bf16 misses its
   output by 0.21 (float64 reference `tools/anima-ref/anima_lora_ref.py`, `check_lora.py`). Only the DiT blocks are patched (ComfyUI's adapter output is
-  unchanged; this file's adapter lora_B are all zero). Against ComfyUI (SpawnGen's run 10): strength 1.0 2.6e-5 .. 3.2e-5, 0.5 9.8e-6 .. 1.1e-5, CUDA and
-  OpenCL; red checks 0.60 (wrong strength) and 0.73 (no LoRA). Cost: 0.43 against 0.26 s a call at 512 x 512 (CUDA). Test `Anima_Lora_MatchesComfyUi`.
+  unchanged; this file's adapter lora_B are all zero). Against ComfyUI (SpawnGen's run 10, with the GEMM work below): strength 1.0 7.6e-6 / 7.8e-6,
+  0.5 2.5e-6 (CUDA); red checks 0.60 (wrong strength) and 0.73 (no LoRA); 8 turbo steps 5.8e-4 from ComfyUI's final latent where float64 itself is 3.8e-4
+  (the LoRA's trajectory amplifies rounding ~50x for any implementation: `tools/anima-ref/replay_lora_steps.py`). The rank-r down projection runs
+  `AnimaKernels.LoraDown` (the general GEMM tiles a 32-wide output badly): 0.33 against 0.26 s a call at 512 x 512 (CUDA). Tests `Anima_Lora_MatchesComfyUi`,
+  `Anima_Lora_EightStepsMatchComfyUi`, `AnimaKernels_LoraPieces_MatchHost`.
+- **GEMMs measured against cuBLAS on the same card** (PyTorch 2.14.1+cu126, RTX 4070; `Benchmark_Gemm_VsCublas`, `tools/anima-ref/torch_gemm_compare.py`,
+  Plans/gemm-accumulation-precision-2026-11-28.md):
+  - Precise tensor-core path (`DiTKernels.PreciseActivations`, the ComfyUI-parity models): activations as fp16 hi + lo at power-of-two scales
+    (`MmaGemm.KernelF16x2Dense`, 22 bits) instead of bf16 hi + lo (16 bits): 2.48e-7 from float64 at 18.4-18.8 TFLOPS, where cuBLAS fp32 is 3.1e-7 at
+    16.1-17.1 (the bf16 split was 2.46e-6 at 20.8-21.0). FLUX.1 against ComfyUI 3.3e-5 / 5.5e-5 -> 4.8e-6 / 6.5e-6; the Anima adapter 9.2e-6 -> 1.6e-6.
+    `ML_PRECISE_SPLIT=bf16` = the old kernel.
+  - Small-M Linears (M < 4, every backend but WebGL): a GEMV (a group per row and 8 outputs, a shared-memory tree over K): ~9e-8 from float64 where the
+    tiled GEMM was 3e-7 .. 9e-7, and 4-14x faster at M = 1. The adaLN modulations are M = 1: the Anima DiT against ComfyUI 1.78e-5 -> 2.74e-6 (the
+    float64 reference is 2.4e-6 from the same dump), LTX-2's adaLN 7.9e-7 -> 1.5e-7. `ML_GEMV=0` = off. Test `DiTKernels_SmallMLinear_MatchesFloat64`.
+  - Fast tensor-core path (bf16 activations): packs the activations once and runs the cp.async / ldmatrix V6 pipeline with nn.Linear's epilogue
+    (`MmaGemm.KernelBf16PackedV6Epi`): bit-identical, 37.7-38.8 TFLOPS (the dense kernel 35.3-36.8). cuBLAS bf16 is 50-54 (56-58 with fp32 output);
+    the rest is open (the plan). `ML_MMA_V6=0` = the dense kernel.
+- **SpawnDev.ILGPU 5.4.56** (Data): among others the WebGL fix for device helpers with a division (`KernelMath.Activate` did not compile on WebGL, so
+  every activated `DiTKernels.Linear` there failed: found by `AnimaKernels_LoraPieces_MatchHost`).
 
 ## 5.8.39 - 2026-11-28 - Anima (DiT, LLM adapter, ControlNet-LLLite); exact-attention NaN fix; mirror-index retry
 
