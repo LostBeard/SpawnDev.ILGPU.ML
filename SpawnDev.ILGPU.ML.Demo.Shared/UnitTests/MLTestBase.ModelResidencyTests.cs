@@ -416,6 +416,37 @@ public abstract partial class MLTestBase
         await pinned.DisposeAsync();
     });
 
+    /// <summary>
+    /// <see cref="ModelResidency.CanFit"/> (SpawnDev.Hive's planner asks before assigning a model): free memory plus idle pool scratch, then idle kept models that
+    /// would be dropped; a leased model is never counted; ReserveBytes is kept on top; a device that cannot say and has no budget answers "fits" with free -1.
+    /// </summary>
+    [TestMethod(Timeout = 30000)]
+    public async Task ModelResidency_CanFit_CountsFreeScratchAndIdleModels() => await RunPureTest(async () =>
+    {
+        var log = new List<string>();
+        var dev = new FakeDevice(log) { Free = 1000 };
+        await using var r = new ModelResidency(dev) { BudgetBytes = 1000 };
+        Task<FakeModel> New(string n, long b) { dev.Free -= b; dev.Allocated += b; return Task.FromResult(new FakeModel(n, b, log)); }
+        await using (var l = await r.AcquireAsync("idle", () => New("idle", 400), 400)) { }
+        var pinned = await r.AcquireAsync("pinned", () => New("pinned", 300), 300);
+        dev.Reclaimable = 50; dev.Allocated += 50;                 // idle pool scratch the device could give back
+
+        var f = r.CanFit(300);                                      // free 300 + scratch 50 = 350 >= 300
+        Mr(f.Fits && f.FitsWithoutDropping && f.FreeBytes == 300 && f.ReclaimableBytes == 50 && f.DroppableBytes == 400, $"300: {f}");
+        f = r.CanFit(600);                                          // 350 short of 600; + the idle 400 = 750 >= 600
+        Mr(f.Fits && !f.FitsWithoutDropping, $"600 fits only by dropping the idle model: {f}");
+        f = r.CanFit(800);                                          // 750 < 800: the leased 300 does not count
+        Mr(!f.Fits, $"800 needs the leased model's room, which is never given: {f}");
+        r.ReserveBytes = 100;
+        f = r.CanFit(300);                                          // 350 < 300 + 100 without dropping
+        Mr(f.Fits && !f.FitsWithoutDropping, $"300 with a 100 reserve: {f}");
+        await pinned.DisposeAsync();
+
+        await using var blind = new ModelResidency(new FakeDevice(log));   // no free figure, no budget
+        f = blind.CanFit(1L << 40);
+        Mr(f.Fits && f.FreeBytes == -1, $"a device that cannot say, with no budget: {f}");
+    });
+
     /// <summary>Two callers of one key share one load; a load that throws throws in both and leaves nothing; the next acquire loads again; one key is one model type.</summary>
     [TestMethod(Timeout = 30000)]
     public async Task ModelResidency_OneLoadPerKey_FailureReachesEveryCaller() => await RunPureTest(async () =>

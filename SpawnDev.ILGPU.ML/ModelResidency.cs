@@ -23,6 +23,14 @@ public enum ModelEvictionReason
 /// <summary>One dropped model: its key, the bytes it held, why, and (for <see cref="ModelEvictionReason.MakeRoom"/>) the key it made room for.</summary>
 public readonly record struct ModelEviction(string Key, long Bytes, ModelEvictionReason Reason, string? ForKey);
 
+/// <summary>What <see cref="ModelResidency.CanFit"/> found for a model of a given size.</summary>
+/// <param name="Fits">It fits, counting idle kept models that would be dropped for it.</param>
+/// <param name="FitsWithoutDropping">It fits in what is free plus idle pool scratch, without dropping a model.</param>
+/// <param name="FreeBytes">Free bytes as the device answers within the budget (-1: the device cannot say and no budget is set).</param>
+/// <param name="ReclaimableBytes">Idle pool scratch the device could give back first.</param>
+/// <param name="DroppableBytes">Bytes held by idle kept models (no lease) that would be dropped, least recently used first.</param>
+public readonly record struct ModelFit(bool Fits, bool FitsWithoutDropping, long FreeBytes, long ReclaimableBytes, long DroppableBytes);
+
 /// <summary>A kept model: its key, the bytes it holds, how many leases it has, and when it was last acquired (<see cref="System.Diagnostics.Stopwatch.GetTimestamp"/>).</summary>
 public readonly record struct ResidentModel(string Key, long Bytes, int Leases, long LastUsedTimestamp);
 
@@ -184,6 +192,23 @@ public sealed class ModelResidency : IAsyncDisposable
 
     /// <summary>One line per decision worth explaining later (a drop, a model loaded over the budget, an undisposed lease). Null for quiet.</summary>
     public Action<string>? Log { get; set; }
+
+    /// <summary>
+    /// Would a model of <paramref name="bytes"/> fit, before anything is loaded (a planner choosing which models a device should hold: SpawnDev.Hive)? Free memory
+    /// comes from the device (budget-aware, as <see cref="AcquireAsync"/> sees it), plus idle pool scratch it could give back; <see cref="ModelFit.Fits"/>
+    /// also counts the idle kept models that would be dropped for it (leased ones never are). <see cref="ReserveBytes"/> is kept free on top. A device
+    /// that cannot say how much is free, with no <see cref="BudgetBytes"/>, answers Fits with <see cref="ModelFit.FreeBytes"/> = -1 (nothing limits it).
+    /// </summary>
+    public ModelFit CanFit(long bytes)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(bytes);
+        if (!TryFree(0, out long free)) return new ModelFit(true, true, -1, 0, 0);
+        long reclaimable = Math.Max(0, _device.AllocatedBytes - _device.HeldBytes);
+        long droppable;
+        lock (_sync) droppable = _entries.Values.Where(e => e.Model != null && e.Leases == 0 && !e.DropWhenIdle).Sum(e => e.Bytes);
+        long need = bytes + ReserveBytes;
+        return new ModelFit(free + reclaimable + droppable >= need, free + reclaimable >= need, free, reclaimable, droppable);
+    }
 
     /// <summary>The models on the device now, least recently used first.</summary>
     public IReadOnlyList<ResidentModel> Resident

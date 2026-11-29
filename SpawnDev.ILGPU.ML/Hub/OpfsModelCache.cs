@@ -397,8 +397,8 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
     async Task<Stream?> IModelStore.OpenReadAsync(string key, CancellationToken cancellationToken)
         => await OpenCachedAsync(key, cancellationToken).ConfigureAwait(false);
 
-    /// <inheritdoc/>
-    async Task<IReadOnlyList<ModelStoreEntry>> IModelStore.ListAsync(CancellationToken cancellationToken)
+    /// <summary>Every cached entry with its real size and whether it is complete (the same call as <see cref="FileModelStore.ListAsync"/>).</summary>
+    public async Task<IReadOnlyList<ModelStoreEntry>> ListAsync(CancellationToken cancellationToken = default)
     {
         var entries = await ListCachedAsync().ConfigureAwait(false);
         return entries.ConvertAll(e => new ModelStoreEntry(e.Key, e.SizeBytes, e.Complete));

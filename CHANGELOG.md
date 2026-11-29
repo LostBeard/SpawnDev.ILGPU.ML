@@ -4,6 +4,11 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **`ModelResidency.CanFit(bytes)`** (`ModelFit`, for SpawnDev.Hive's planner): would a model of this size fit, before anything loads: free memory as the
+  device answers within the budget, plus idle pool scratch, then the idle kept models that would be dropped for it (a leased one never is), with
+  `ReserveBytes` kept on top. `FitsWithoutDropping` says whether it fits without dropping a model. `OpfsModelCache.ListAsync` is now public (it was only
+  reachable through `IModelStore`), the same call as `FileModelStore.ListAsync`. Test `ModelResidency_CanFit_CountsFreeScratchAndIdleModels`.
+
 - **`GenerationResult.Stats`** (`GenerationStats`, for SpawnDev.Hive's per-model telemetry): prompt tokens prefilled and reused from the prefix cache, time
   to first token, total time and tokens generated, measured inside both GGUF engines (so no caller time is in them), with prefill and decode tokens per
   second. A model's first call compiles its kernels inside the prefill (an average should skip it). Test `GgufGenerator_Stats_SplitPrefillAndDecode`.
