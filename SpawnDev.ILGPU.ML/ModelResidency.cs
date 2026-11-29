@@ -371,10 +371,15 @@ public sealed class ModelResidency : IAsyncDisposable
     public Task<int> ReleaseAllAsync() => DropAsync(_ => true, ModelEvictionReason.Released);
 
     /// <summary>Drops idle models, least recently used first, until <see cref="ReserveBytes"/> is free within <see cref="BudgetBytes"/> (after it was lowered), as the accelerator counts it. Returns how many were dropped.</summary>
+    /// <remarks>
+    /// Zero free counts as at or over the budget, even with no <see cref="ReserveBytes"/>: the accelerator clamps its answer at 0 (ILGPU: max(0, budget - allocated);
+    /// CUDA also caps it by the driver's free), so a device far over a lowered budget reports exactly 0, and "trim while free &lt; 0" dropped nothing (Data, Hive M1
+    /// 2026-11-29: budget 343 MB, 2,874 MB allocated, an idle 2,187 MB model kept).
+    /// </remarks>
     public async Task<int> TrimAsync()
     {
         await _room.WaitAsync().ConfigureAwait(false);
-        try { return await EvictUntilAsync(() => BudgetBytes != null && TryFree(0, out long free) && free < ReserveBytes, ModelEvictionReason.Trimmed, null).ConfigureAwait(false); }
+        try { return await EvictUntilAsync(() => BudgetBytes != null && TryFree(0, out long free) && free < Math.Max(ReserveBytes, 1), ModelEvictionReason.Trimmed, null).ConfigureAwait(false); }
         finally { _room.Release(); }
     }
 

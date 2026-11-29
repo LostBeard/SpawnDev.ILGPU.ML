@@ -393,6 +393,29 @@ public abstract partial class MLTestBase
         Mr(log.IndexOf("reclaim") < log.IndexOf("drain") && log.IndexOf("drain") < log.IndexOf("dispose a"), $"reclaim, drain, dispose: {string.Join(",", log)}");
     });
 
+    /// <summary>
+    /// TrimAsync with the default ReserveBytes (0) on a device that clamps its free answer at 0 (ILGPU does: max(0, budget - allocated)): after the budget is lowered
+    /// below what is allocated, the idle model must go. It did not (Data, Hive M1, 2026-11-29): "trim while free &lt; 0" never fired on a clamped 0. A leased model stays.
+    /// </summary>
+    [TestMethod(Timeout = 30000)]
+    public async Task ModelResidency_TrimOverBudget_ClampedZeroFree_DropsIdle() => await RunPureTest(async () =>
+    {
+        var log = new List<string>();
+        var dev = new FakeDevice(log) { Free = 1000 };
+        await using var r = new ModelResidency(dev) { BudgetBytes = 1000 };
+        Task<FakeModel> New(string n, long b) { dev.Free = Math.Max(0, dev.Free!.Value - b); return Task.FromResult(new FakeModel(n, b, log)); }
+        r.Evicted += e => dev.Free += e.Bytes;
+        await using (var la = await r.AcquireAsync("idle", () => New("idle", 600), 600)) { }
+        var pinned = await r.AcquireAsync("pinned", () => New("pinned", 300), 300);
+        // the budget drops below what is held: the device now answers 0 free (clamped), not a negative number
+        r.BudgetBytes = 200;
+        dev.Free = 0;
+        int dropped = await r.TrimAsync();
+        Mr(dropped == 1 && MrKeys(r) == "pinned", $"TrimAsync over a clamped-zero budget dropped {dropped}: kept {MrKeys(r)}");
+        Mr(!pinned.Model.Disposed, "TrimAsync dropped a leased model");
+        await pinned.DisposeAsync();
+    });
+
     /// <summary>Two callers of one key share one load; a load that throws throws in both and leaves nothing; the next acquire loads again; one key is one model type.</summary>
     [TestMethod(Timeout = 30000)]
     public async Task ModelResidency_OneLoadPerKey_FailureReachesEveryCaller() => await RunPureTest(async () =>
