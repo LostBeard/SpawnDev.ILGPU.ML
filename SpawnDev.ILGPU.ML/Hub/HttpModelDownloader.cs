@@ -207,7 +207,7 @@ public class HttpModelDownloader
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _fetchedFrom = new(StringComparer.Ordinal);
 
     /// <summary>Files up to this size get their sha256 computed from the stored copy when no host publishes one (a small git file: config.json,
-    /// tokenizer.json). The copy is read once through the managed heap, which a file this small already takes everywhere else (FetchBytesAsync).</summary>
+    /// tokenizer.json): in JS (<see cref="OpfsModelCache.ComputeSha256Async"/>), which holds the copy in JS memory while it hashes; nothing enters .NET.</summary>
     public static long HashLocallyMaxBytes { get; set; } = 16L * 1024 * 1024;
 
     /// <summary>
@@ -221,14 +221,12 @@ public class HttpModelDownloader
         try
         {
             ModelContentId? id = _fetchedFrom.TryRemove(key, out var from) ? await ModelsHost.MirrorContentIdAsync(from).ConfigureAwait(false) : null;
-            if (id == null)
+            if (id == null && _store is OpfsModelCache opfs)
             {
+                // hashed in JS: a download must not take its bytes into the managed heap (OpfsModelCache_DownloadDoesNotEnterManagedHeap)
                 var state = await _store.GetStateAsync(key, ct).ConfigureAwait(false);
-                if (state.Complete && state.BytesWritten <= HashLocallyMaxBytes)
-                {
-                    await using var s = await _store.OpenReadAsync(key, ct).ConfigureAwait(false);
-                    if (s != null) id = new ModelContentId(Convert.ToHexStringLower(await System.Security.Cryptography.SHA256.HashDataAsync(s, ct).ConfigureAwait(false)), null);
-                }
+                if (state.Complete && state.BytesWritten <= HashLocallyMaxBytes && await opfs.ComputeSha256Async(key).ConfigureAwait(false) is { } sha)
+                    id = new ModelContentId(sha, null);
             }
             if (id != null) await ids.SetContentIdAsync(key, id.Value, ct).ConfigureAwait(false);
         }

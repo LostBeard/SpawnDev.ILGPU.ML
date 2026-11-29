@@ -646,6 +646,40 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
         return true;
     }
 
+    /// <summary>
+    /// The sha256 of a complete entry, computed in JS: SubtleCrypto over one Blob of its bytes (its single file, or a view over its parts), so only the
+    /// 32-byte digest crosses into .NET (OpfsModelCache_DownloadDoesNotEnterManagedHeap: a download must not take its bytes into the managed heap, and the
+    /// first content-id version, which hashed through a .NET stream, failed it at 454 % of the file). The whole entry is held in JS memory while it hashes
+    /// (SubtleCrypto has no incremental digest), so this is for small files: <see cref="HttpModelDownloader.HashLocallyMaxBytes"/>. Null when the entry is
+    /// absent or incomplete.
+    /// </summary>
+    public async Task<string?> ComputeSha256Async(string cacheKey)
+    {
+        await EnsureInitializedAsync().ConfigureAwait(false);
+        if (_cacheDir == null || !await IsCompleteAsync(cacheKey).ConfigureAwait(false)) return null;
+        Blob blob;
+        if (await GetSingleFileSizeAsync(cacheKey).ConfigureAwait(false) >= 0)
+        {
+            using var handle = await _cacheDir.GetFileHandle(cacheKey).ConfigureAwait(false);
+            blob = await handle.GetFile().ConfigureAwait(false);
+        }
+        else
+        {
+            var files = await ReadPartFilesAsync(cacheKey).ConfigureAwait(false);
+            if (files == null) return null;
+            try { blob = files.Count == 0 ? new Blob() : new Blob((IEnumerable<Blob>)files); }
+            finally { foreach (var f in files) f.Dispose(); }
+        }
+        using (blob)
+        {
+            using var bytes = await blob.ArrayBuffer().ConfigureAwait(false);
+            using var subtle = _js.Get<SpawnDev.SpawnJS.JSObjects.SubtleCrypto>("crypto.subtle");
+            using var digest = await subtle.Digest("SHA-256", bytes).ConfigureAwait(false);
+            using var view = new Uint8Array(digest);
+            return Convert.ToHexStringLower(view.ReadBytes());
+        }
+    }
+
     /// <summary>The size of an entry stored as ONE file (entries written before parts), or -1 when there is no such file.</summary>
     private async Task<long> GetSingleFileSizeAsync(string cacheKey)
     {
