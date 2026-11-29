@@ -13,7 +13,8 @@ public enum SdLayout
     AsIs,
     /// <summary>A convolution weight [cout, cin, kH, kW] permuted to the gather layout [cout, kH * kW, cin] of the convolution GEMM (a 1x1 kernel is the same bytes either way).</summary>
     ConvGather,
-    /// <summary>A 2-D tensor [rows, cols] transposed to [cols, rows] (OpenCLIP's text_projection is applied as x @ P; the linear kernels take [out, in]).</summary>
+    /// <summary>A 2-D tensor [rows, cols] transposed to [cols, rows] (OpenCLIP's text_projection is applied as x @ P; the linear kernels take [out, in]); a higher-rank
+    /// tensor [d0, d1, ...] as [d1 * d2 * ..., d0] (a ConvTranspose2d weight [cin, cout, k, k] -> [cout * k * k, cin]).</summary>
     Transpose,
 }
 
@@ -268,8 +269,11 @@ internal sealed class SdTensorStreamer : IDisposable
             }
             else if (tg.Layout == SdLayout.Transpose)
             {
-                if (shape.Length != 2) throw new InvalidDataException($"'{t.Name}': a transposed tensor must be 2-D");
-                layout = 2; a = shape[1]; b = shape[0]; outShape = new[] { shape[1], shape[0] };
+                // [d0, d1, ...] as the 2-D [d0, d1 * d2 * ...] (a ConvTranspose2d weight [cin, cout, k, k] -> [cout * k * k, cin]: the per-pixel linear of a non-overlapping one)
+                if (shape.Length < 2) throw new InvalidDataException($"'{t.Name}': a transposed tensor must be at least 2-D");
+                int cols = 1;
+                for (int d = 1; d < shape.Length; d++) cols *= shape[d];
+                layout = 2; a = cols; b = shape[0]; outShape = new[] { cols, shape[0] };
             }
             var dst = _acc.Allocate1D<global::ILGPU.Half>(n);
             try
