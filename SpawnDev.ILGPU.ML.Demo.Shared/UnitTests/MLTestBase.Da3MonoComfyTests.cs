@@ -29,6 +29,7 @@ public abstract partial class MLTestBase
         var sw = System.Diagnostics.Stopwatch.StartNew();
         using var fs = new FileStream(weights, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, useAsync: true);
         using var model = await Da3Mono.LoadAsync(accelerator, fs);
+        var renderer = new Da3Renderer(accelerator);
         double loadS = sw.Elapsed.TotalSeconds;
         var stages = new List<string>();
         model.Tap = (name, v, rows, c) =>
@@ -76,7 +77,7 @@ public abstract partial class MLTestBase
     /// <summary>
     /// <see cref="Da3Mono.EstimateAsync"/> from the picture itself (compositor-a.png as ComfyUI's IMAGE) against run 17: the pre-processing must reproduce the
     /// run's model input BIT FOR BIT (Pillow's LANCZOS in 8 bits), the depth at the picture's size within 1e-4 (rel-rms), and the renders: min_max within
-    /// 1e-5 rms, v2_style within 2e-4 and Turbo within 1e-3 (ComfyUI's quantiles come from a random sample: see <see cref="Da3Mono.RenderV2Async"/>).
+    /// 1e-5 rms, v2_style within 2e-4 and Turbo within 1e-3 (ComfyUI's quantiles come from a random sample: see <see cref="Da3Renderer.RenderV2Async"/>).
     /// </summary>
     [TestMethod(Timeout = 1200000, Category = "HeavyModel")]
     public async Task Da3Mono_FromPicture_MatchesComfyUi_Run17() => await RunTest(async accelerator =>
@@ -96,6 +97,7 @@ public abstract partial class MLTestBase
 
         using var fs = new FileStream(weights, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, useAsync: true);
         using var model = await Da3Mono.LoadAsync(accelerator, fs);
+        var renderer = new Da3Renderer(accelerator);
         using var imgBuf = accelerator.Allocate1D(image);
         if (Da3Mono.ProcessSize(O, O) != (S, S)) throw new Exception($"ProcessSize(512, 512) = {Da3Mono.ProcessSize(O, O)}, want (504, 504)");
         var pre = await model.PreprocessForTest(imgBuf.View, O, O, S, S).CopyToHostAsync();
@@ -113,12 +115,112 @@ public abstract partial class MLTestBase
             double s = 0; for (int i = 0; i < g.Length; i++) { double d = got[i] - g[i]; s += d * d; }
             return Math.Sqrt(s / g.Length);
         }
-        double mm = await Rms(() => model.RenderMinMaxAsync(depthV, outBuf.View, O * O), "render_depth_minmax_value_f32_1x512x512x3.raw");
-        double v2 = await Rms(() => model.RenderV2Async(depthV, outBuf.View, O * O), "render_depth_v2_value_f32_1x512x512x3.raw");
-        double tb = await Rms(() => model.RenderV2Async(depthV, outBuf.View, O * O, turbo: true), "render_depth_colored_v2_value_f32_1x512x512x3.raw");
+        double mm = await Rms(() => renderer.RenderMinMaxAsync(depthV, outBuf.View, O * O), "render_depth_minmax_value_f32_1x512x512x3.raw");
+        double v2 = await Rms(() => renderer.RenderV2Async(depthV, outBuf.View, O * O), "render_depth_v2_value_f32_1x512x512x3.raw");
+        double tb = await Rms(() => renderer.RenderV2Async(depthV, outBuf.View, O * O, turbo: true), "render_depth_colored_v2_value_f32_1x512x512x3.raw");
         string line = $"{accelerator.AcceleratorType}: model input {preDiff} of {pre.Length} values differ (max {preMax:G3}); depth rel-rms {dErr:E2}; renders rms: min_max {mm:E2}, v2 {v2:E2}, Turbo {tb:E2}";
         Console.WriteLine("[DA3] " + line);
         if (preDiff != 0 || !(dErr < 1e-4) || !(mm < 1e-5) || !(v2 < 2e-4) || !(tb < 1e-3)) throw new Exception(line);
+        return line;
+    });
+
+    /// <summary>
+    /// <see cref="Da3Mono"/> against Lore's run 18 (same model and settings): A = ComfyUI's example.png 768 x 768 with ~20 % sky; B = a 600 x 392 picture that is
+    /// NOT 8-bit (ImageScale bilinear) and not square. Each from ComfyUI's own IMAGE: the model input must be bit-identical (the 8-bit truncation and the one-step
+    /// LANCZOS to the size rule's 504 x 504 / 336 x 504), depth and sky within 1e-4 rel-rms (DA3Inference does NOT apply the mono sky step), and the renders:
+    /// min_max (plain and sky clip, off the sky) and sky_mask (grey, Turbo) within 1e-5 rms; v2 / v2 sky clip within 2e-3 (ComfyUI samples its quantiles:
+    /// its two renders of one depth differ by up to 6.9e-4).
+    /// </summary>
+    [TestMethod(Timeout = 1200000, Category = "HeavyModel")]
+    public async Task Da3Mono_SkyAndSizes_MatchComfyUi_Run18() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType is not (AcceleratorType.Cuda or AcceleratorType.OpenCL)) throw new UnsupportedTestException("reads a 1.3 GB weight file from disk: a desktop GPU");
+        string weights = Environment.GetEnvironmentVariable("DA3_WEIGHTS") ?? "D:/Projects/da3/depth_anything_3_mono_large.safetensors";
+        string run = Environment.GetEnvironmentVariable("DA3_RUN18") ?? "D:/users/tj/Projects/_DevComms/anima-run18-da3-sky-2026-11-29";
+        foreach (var f in new[] { weights, Path.Combine(run, "A_geometry_image_f32_1x768x768x3.raw") }) if (!File.Exists(f)) throw new UnsupportedTestException($"{f} not found");
+        using var fs = new FileStream(weights, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, useAsync: true);
+        using var model = await Da3Mono.LoadAsync(accelerator, fs);
+        var renderer = new Da3Renderer(accelerator);
+        var notes = new List<string>(); bool ok = true;
+        foreach (var (P, H, W, imageName, tapName) in new[] {
+            ("A", 768, 768, "A_geometry_image_f32_1x768x768x3.raw", "da3_in_model__diffusion_model_0_arg0_f32_1x3x504x504.raw"),
+            ("B", 392, 600, "B_image_in_value_f32_1x392x600x3.raw", "da3_in_model__diffusion_model_1_arg0_f32_1x3x336x504.raw") })
+        {
+            float[] R(string n, long count) => F2_Raw(Path.Combine(run, n), count);
+            long HW = (long)H * W;
+            var image = R(imageName, HW * 3);
+            var (ph, pw) = Da3Mono.ProcessSize(H, W);
+            var tap = R(tapName, 3L * ph * pw);
+            using var imgBuf = accelerator.Allocate1D(image);
+            var pre = await model.PreprocessForTest(imgBuf.View, H, W, ph, pw).CopyToHostAsync();
+            int preDiff = 0; for (int i = 0; i < tap.Length; i++) if (pre[i] != tap[i]) preDiff++;
+            var (depthV, skyV) = await model.EstimateAsync(imgBuf.View, H, W);
+            var depth = await depthV.CopyToHostAsync(); var sky = await skyV.CopyToHostAsync();
+            double dErr = F2_RelRms(depth, R($"{P}_geometry_depth_f32_1x{H}x{W}.raw", HW)), sErr = F2_RelRms(sky, R($"{P}_geometry_sky_f32_1x{H}x{W}.raw", HW));
+            using var outBuf = accelerator.Allocate1D<float>(HW * 3);
+            var goldSky = R($"{P}_geometry_sky_f32_1x{H}x{W}.raw", HW);
+            async Task<double> Rms(Func<Task> render, string gold, bool offSkyOnly = false)
+            {
+                await render(); await accelerator.SynchronizeAsync();
+                var got = await outBuf.CopyToHostAsync(); var g = R(gold, HW * 3);
+                double s = 0; long n = 0;
+                for (long i = 0; i < g.Length; i++) { if (offSkyOnly && goldSky[i / 3] >= Da3Renderer.SkyThreshold - 1e-3f) continue; double d = got[i] - g[i]; s += d * d; n++; }   // (within 1e-3 of the threshold our sky may fall on the other side)
+                return Math.Sqrt(s / Math.Max(n, 1));
+            }
+            var r = new Dictionary<string, double>
+            {
+                ["minmax"] = await Rms(() => renderer.RenderMinMaxAsync(depthV, outBuf.View, (int)HW), $"{P}_render_depth_minmax_value_f32_1x{H}x{W}x3.raw"),
+                ["v2"] = await Rms(() => renderer.RenderV2Async(depthV, outBuf.View, (int)HW, sky: skyV), $"{P}_render_depth_v2_value_f32_1x{H}x{W}x3.raw"),
+                ["v2 skyclip"] = await Rms(() => renderer.RenderV2Async(depthV, outBuf.View, (int)HW, sky: skyV), $"{P}_render_depth_v2_skyclip_value_f32_1x{H}x{W}x3.raw"),
+                ["sky_mask"] = await Rms(async () => { renderer.RenderSkyMask(skyV, outBuf.View, (int)HW); await Task.CompletedTask; }, $"{P}_render_sky_mask_value_f32_1x{H}x{W}x3.raw"),
+            };
+            if (P == "A")
+            {
+                r["minmax skyclip (off sky)"] = await Rms(() => renderer.RenderMinMaxAsync(depthV, outBuf.View, (int)HW, skyV), "A_render_depth_minmax_skyclip_value_f32_1x768x768x3.raw", offSkyOnly: true);
+                r["sky_mask Turbo"] = await Rms(async () => { renderer.RenderSkyMask(skyV, outBuf.View, (int)HW, turbo: true); await Task.CompletedTask; }, "A_render_sky_mask_colored_value_f32_1x768x768x3.raw");
+                r["Turbo"] = await Rms(() => renderer.RenderV2Async(depthV, outBuf.View, (int)HW, turbo: true, sky: skyV), "A_render_depth_colored_v2_value_f32_1x768x768x3.raw");
+            }
+            bool pass = preDiff == 0 && dErr < 1e-4 && sErr < 1e-4
+                && r.Where(kv => kv.Key is "minmax" or "minmax skyclip (off sky)" or "sky_mask" or "sky_mask Turbo").All(kv => kv.Value < 1e-5)
+                && r.Where(kv => kv.Key is "v2" or "v2 skyclip" or "Turbo").All(kv => kv.Value < 2e-3);
+            ok &= pass;
+            notes.Add($"{P} {W}x{H} -> model {pw}x{ph}: input {preDiff} of {tap.Length} differ; depth {dErr:E2}, sky {sErr:E2}; renders rms " + string.Join(", ", r.Select(kv => $"{kv.Key} {kv.Value:E2}")) + (pass ? "" : " FAIL"));
+        }
+        var line = $"{accelerator.AcceleratorType}: " + string.Join(" | ", notes);
+        Console.WriteLine("[DA3] " + line);
+        if (!ok) throw new Exception(line);
+        return line;
+    });
+
+    /// <summary>
+    /// <see cref="Da3Renderer.RenderMinMaxAsync"/> with Turbo (depth_colored + min_max) on Lore's run 19 geometry (run 18's A): within 1e-5 rms, and with the
+    /// sky clip within 1e-5 off the sky (on it ComfyUI's fill is a sampled quantile). Renderer only: no model.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Da3Renderer_TurboMinMax_MatchesComfyUi_Run19() => await RunTest(async accelerator =>
+    {
+        string run = Environment.GetEnvironmentVariable("DA3_RUN19") ?? "D:/users/tj/Projects/_DevComms/anima-run19-da3-colored-minmax-2026-11-29";
+        if (OperatingSystem.IsBrowser() || !Directory.Exists(run)) throw new UnsupportedTestException($"Lore's run 19 not found in {run}");
+        const int H = 768, W = 768; long HW = (long)H * W;
+        float[] R(string n, long c) => F2_Raw(Path.Combine(run, n), c);
+        using var d = accelerator.Allocate1D(R("A_geometry_depth_f32_1x768x768.raw", HW));
+        using var s = accelerator.Allocate1D(R("A_geometry_sky_f32_1x768x768.raw", HW));
+        var sky = R("A_geometry_sky_f32_1x768x768.raw", HW);
+        using var o = accelerator.Allocate1D<float>(HW * 3);
+        var renderer = new Da3Renderer(accelerator);
+        async Task<double> Rms(Func<Task> render, string gold, bool offSky)
+        {
+            await render(); await accelerator.SynchronizeAsync();
+            var got = await o.CopyToHostAsync(); var g = R(gold, HW * 3);
+            double sum = 0; long n = 0;
+            for (long i = 0; i < g.Length; i++) { if (offSky && sky[i / 3] >= Da3Renderer.SkyThreshold) continue; double e = got[i] - g[i]; sum += e * e; n++; }
+            return Math.Sqrt(sum / Math.Max(n, 1));
+        }
+        double plain = await Rms(() => renderer.RenderMinMaxAsync(d.View, o.View, (int)HW, turbo: true), "A_render_depth_colored_minmax_value_f32_1x768x768x3.raw", false);
+        double clip = await Rms(() => renderer.RenderMinMaxAsync(d.View, o.View, (int)HW, s.View, turbo: true), "A_render_depth_colored_minmax_skyclip_value_f32_1x768x768x3.raw", true);
+        var line = $"{accelerator.AcceleratorType}: Turbo min_max rms {plain:E2}; with the sky clip, off the sky {clip:E2}";
+        Console.WriteLine("[DA3] " + line);
+        if (!(plain < 1e-5) || !(clip < 1e-5)) throw new Exception(line);
         return line;
     });
 

@@ -249,21 +249,23 @@ public sealed class Da3Mono : IDisposable
     /// <summary>
     /// Depth and sky for a picture, as ComfyUI's DA3Inference (mono, upper_bound_resize) returns them: <paramref name="image"/> is ComfyUI's IMAGE on the device,
     /// [H, W, 3] in [0, 1]. It goes to 8 bits (<paramref name="roundToNearest"/>: round; else truncate - identical for any 8-bit source), Pillow's LANCZOS resize to
-    /// <see cref="ProcessSize"/> (bit-exact: MEASURED 0 of 254,016 values differ from ComfyUI's model input on run 17), ImageNet normalisation, the model, the mono
-    /// sky step (where more than 10 pixels are sky (sky &gt;= 0.3) and more than 10 not, sky depth = the 0.99 quantile of the rest: the reference samples 100,000
-    /// pixels at random, this takes them all), then bilinear (align_corners False) back to H x W (MEASURED: ComfyUI's rule, 7.8e-7 against 1.1e-4 with align_corners).
+    /// <see cref="ProcessSize"/> in ONE step (bit-exact: MEASURED 0 of 254,016 values on run 17 and 0 of 508,032 on run 18's 600 x 392 non-8-bit picture, where
+    /// rounding instead of truncating differs at 243k and the reference's two-step resize at 149k), ImageNet normalisation, the model, then bilinear (align_corners
+    /// False) back to H x W (MEASURED: ComfyUI's rule, 7.8e-7 against 1.1e-4 with align_corners). <paramref name="monoSkyFill"/>: the reference's mono sky step
+    /// (sky depth = the 0.99 quantile of the rest, where more than 10 pixels are sky (&gt;= 0.3) and more than 10 not). ComfyUI's DA3Inference does NOT apply it
+    /// (run 18: its depth on solid sky ranges 0.47..1.79): off by default; ComfyUI applies it in DA3Render's sky clip (<see cref="Da3Renderer.RenderV2Async"/>).
     /// Returns views [H * W] of this instance's buffers (valid until the next call).
     /// </summary>
-    public async Task<(FV Depth, FV Sky)> EstimateAsync(FV image, int H, int W, int processRes = 504, bool roundToNearest = false)
+    public async Task<(FV Depth, FV Sky)> EstimateAsync(FV image, int H, int W, int processRes = 504, bool roundToNearest = false, bool monoSkyFill = false)
     {
         var (ph, pw) = ProcessSize(H, W, processRes);
         var input = Slot(SIn, 3L * ph * pw);
         Preprocess(image, H, W, input, ph, pw, roundToNearest);
         var (d, s) = await RunAsync(input, ph, pw);
-        // the mono sky step (at the model's size, before the resize, as the reference)
-        var sky504 = await s.CopyToHostAsync();
+        // the reference's mono sky step (at the model's size, before the resize)
+        var sky504 = monoSkyFill ? await s.CopyToHostAsync() : Array.Empty<float>();
         int skyN = 0; foreach (var v in sky504) if (v >= 0.3f) skyN++;
-        if (skyN > 10 && sky504.Length - skyN > 10)
+        if (monoSkyFill && skyN > 10 && sky504.Length - skyN > 10)
         {
             var dh = await d.CopyToHostAsync();
             var rest = new List<float>(dh.Length - skyN);
@@ -401,58 +403,6 @@ public sealed class Da3Mono : IDisposable
         float h1l = h1r - h1, h0l = 1f - h1l, w1l = w1r - w1, w0l = 1f - w1l;
         long r0 = (long)h1 * inW, r1 = (long)(h1 + h1p) * inW;
         dst[i] = h0l * (w0l * src[r0 + w1] + w1l * src[r0 + w1 + w1p]) + h1l * (w0l * src[r1 + w1] + w1l * src[r1 + w1 + w1p]);
-    }
-
-    // ---- renders (ComfyUI's DA3Render, a black box fitted on run 17); out [H, W, 3] in [0, 1] (ComfyUI IMAGE) ----
-
-    /// <summary>
-    /// min_max: 1 - (d - min) / (max - min), grey (MEASURED against run 17: rms 5e-8). The min / max are read back (two floats' worth of work on the host).
-    /// </summary>
-    public async Task RenderMinMaxAsync(FV depth, FV output, int count)
-    {
-        var h = await depth.CopyToHostAsync();
-        float mn = float.MaxValue, mx = float.MinValue;
-        foreach (var v in h) { if (v < mn) mn = v; if (v > mx) mx = v; }
-        Normalize(depth, output, count, mn, mx, 0);
-    }
-
-    /// <summary>
-    /// v2_style: 1 - clip((d - q01) / (q99 - q01), 0, 1), grey; <paramref name="turbo"/>: that value through the Turbo colour map (Google's polynomial, clipped to
-    /// [0, 1]). ComfyUI's bounds come from a random sample (run 17's are within 1.6e-4 of the exact 1 % / 99 % quantiles and its two renders of one depth
-    /// disagree by up to 1.2e-3): this takes the exact quantiles (torch.quantile's linear rule), so it matches ComfyUI to its own sampling noise
-    /// (MEASURED run 17: grey rms 6.7e-5, Turbo rms 4.6e-4).
-    /// </summary>
-    public async Task RenderV2Async(FV depth, FV output, int count, bool turbo = false)
-    {
-        var h = await depth.CopyToHostAsync();
-        Array.Sort(h);
-        float Q(double q) { double pos = q * (h.Length - 1); int lo = (int)pos; float f = (float)(pos - lo); return lo + 1 < h.Length ? h[lo] + (h[lo + 1] - h[lo]) * f : h[lo]; }
-        Normalize(depth, output, count, Q(0.01), Q(0.99), turbo ? 2 : 1);
-    }
-
-    private Action<Index1D, FV, FV, float, float, int>? _norm;
-    private void Normalize(FV depth, FV output, int count, float lo, float hi, int mode)
-    {
-        _norm ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, float, float, int>(NormalizeImpl);
-        _norm(count, depth, output, lo, hi, mode);
-    }
-    // mode 0: 1 - (d - lo) / (hi - lo); 1: the same clipped to [0, 1]; 2: Turbo of mode 1. Three channels.
-    private static void NormalizeImpl(Index1D idx, FV d, FV o, float lo, float hi, int mode)
-    {
-        int i = idx;
-        float t = (d[i] - lo) / (hi - lo);
-        if (mode != 0) t = MathF.Min(MathF.Max(t, 0f), 1f);
-        float v = 1f - t;
-        if (mode == 2)
-        {
-            float x2 = v * v, x3 = x2 * v, x4 = x3 * v, x5 = x4 * v;
-            float r = 0.13572138f + 4.61539260f * v - 42.66032258f * x2 + 132.13108234f * x3 - 152.94239396f * x4 + 59.28637943f * x5;
-            float g = 0.09140261f + 2.19418839f * v + 4.84296658f * x2 - 14.18503333f * x3 + 4.27729857f * x4 + 2.82956604f * x5;
-            float b = 0.10667330f + 12.64194608f * v - 60.58204836f * x2 + 110.36276771f * x3 - 89.90310912f * x4 + 27.34824973f * x5;
-            o[(long)i * 3] = MathF.Min(MathF.Max(r, 0f), 1f); o[(long)i * 3 + 1] = MathF.Min(MathF.Max(g, 0f), 1f); o[(long)i * 3 + 2] = MathF.Min(MathF.Max(b, 0f), 1f);
-            return;
-        }
-        o[(long)i * 3] = v; o[(long)i * 3 + 1] = v; o[(long)i * 3 + 2] = v;
     }
 
     // FeatureFusionBlock: out = x0 (+ RCU1(x1)); RCU2; bilinear align_corners to (oh, ow); 1x1 out_conv. Returns the slot's view [oh * ow, 256].
