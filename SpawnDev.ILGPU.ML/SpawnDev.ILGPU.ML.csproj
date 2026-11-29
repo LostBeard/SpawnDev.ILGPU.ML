@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.40</Version>
-		<PackageReleaseNotes>v5.8.40 - Anima LoRA (AnimaLora, AnimaDiT.AddLora: the turbo LoRA within 8e-6 of ComfyUI). GEMMs measured against cuBLAS on the same GPU: the precise tensor-core path (ComfyUI-parity models) now uses fp16 hi + lo activations and beats cuBLAS fp32 in both accuracy and speed (FLUX.1 parity 7x closer); a GEMV for small-M Linears is ~9x more accurate and 4-14x faster (Anima's DiT now matches ComfyUI as closely as a float64 reference); the fast tensor-core path runs the V6 pipeline (bit-identical, 7% faster). SpawnDev.ILGPU 5.4.56 (WebGL fix for activated Linears).</PackageReleaseNotes>
+		<Version>5.8.41</Version>
+		<PackageReleaseNotes>v5.8.41 - Fixes FLUX 3 Klein's VAE decode hanging AMD GCN GPUs on WebGPU (RX 590: DXGI_ERROR_DEVICE_HUNG on 5.8.40). SpawnDev.ILGPU 5.4.57: the register attention, GGUF shuffle decode attention and shuffle GEMVs now run on any subgroup that is a multiple of 32 lanes (an RX 590's 64-wide wave included); attention heads wider than 256 no longer fall to the per-element kernel (10-12x faster there). RX 590: FLUX 3 Klein text-to-image 123-137 s, all 17 browser examples pass.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>
@@ -39,7 +39,7 @@
 
 	<ItemGroup>
 		<PackageReference Include="SpawnDev.SpawnJS" Version="3.0.12" />
-		<PackageReference Include="SpawnDev.ILGPU" Version="5.4.57-local.2" />
+		<PackageReference Include="SpawnDev.ILGPU" Version="5.4.57" />
 	</ItemGroup>
 
 	<ItemGroup>
