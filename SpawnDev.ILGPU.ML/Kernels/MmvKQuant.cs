@@ -237,6 +237,9 @@ internal static class MmvKQuant
                     if (lane < 21) st[sbase + 32 + lane] = w[Math.Min(w0 + 32 + lane, wLast)];   // the last word can pass the view's end (210 = 2 mod 4)
                 }
             }
+            // (realigning the rows here instead, a second global load and a funnel shift a word so every read below is one aligned shared load, was SLOWER:
+            // MEASURED down 12288 x 4096 at 4 rows 191 -> 249 us, the head 2098 -> 2829: the staging is the cost, not the reads. ncu at 191 us: DRAM 46 %,
+            // SM 37 %, occupancy 33 % (38.9 KB of shared memory a group: 2 groups an SM), 59 % of stalls on shared-memory loads.)
             Warp.Barrier();
             int oA = (int)((rA * rowB + sb * 210L) & 3), oB = (int)((rB * rowB + sb * 210L) & 3);   // 0 or 2: the super-block's offset in its first word
             float dA = okA ? FusedDequantMatMul.HalfToFloat(SWord(st, bA, oA + 208) & 0xFFFF) : 0f;
@@ -267,9 +270,20 @@ internal static class MmvKQuant
         int sA0, int sA1, int sA2, int sA3, int sB0, int sB1, int sB2, int sB3, ArrayView1D<uint, Stride1D.Dense> hi, ArrayView1D<uint, Stride1D.Dense> lo, FV scl,
         long xs, long bs, int tok0, int tok1, int nb, ref float acc0, ref float acc1, ref float acc2, ref float acc3)
     {
-        for (int r = 0; r < 4; r++)
+        // the four groups as four calls with a literal r (not a loop): after inlining, the scale word, its byte shift and the nibble / bit shifts are
+        // constants (a loop left them as per-group ternary chains and variable shifts: Q6_K has twice Q4_K's groups a value)
+        Q6Group(n, is_, 0, hA, hB, lA0, lB0, dA, dB, sA0, sA1, sA2, sA3, sB0, sB1, sB2, sB3, hi, lo, scl, xs, bs, tok0, tok1, nb, ref acc0, ref acc1, ref acc2, ref acc3);
+        Q6Group(n, is_, 1, hA, hB, lA1, lB1, dA, dB, sA0, sA1, sA2, sA3, sB0, sB1, sB2, sB3, hi, lo, scl, xs, bs, tok0, tok1, nb, ref acc0, ref acc1, ref acc2, ref acc3);
+        Q6Group(n, is_, 2, hA, hB, lA0, lB0, dA, dB, sA0, sA1, sA2, sA3, sB0, sB1, sB2, sB3, hi, lo, scl, xs, bs, tok0, tok1, nb, ref acc0, ref acc1, ref acc2, ref acc3);
+        Q6Group(n, is_, 3, hA, hB, lA1, lB1, dA, dB, sA0, sA1, sA2, sA3, sB0, sB1, sB2, sB3, hi, lo, scl, xs, bs, tok0, tok1, nb, ref acc0, ref acc1, ref acc2, ref acc3);
+    }
+
+    // one 16-value group r of a Q6_K quad (lA / lB: the ql word of parity r & 1)
+    private static void Q6Group(int n, int is_, int r, int hA, int hB, int lA, int lB, float dA, float dB,
+        int sA0, int sA1, int sA2, int sA3, int sB0, int sB1, int sB2, int sB3, ArrayView1D<uint, Stride1D.Dense> hi, ArrayView1D<uint, Stride1D.Dense> lo, FV scl,
+        long xs, long bs, int tok0, int tok1, int nb, ref float acc0, ref float acc1, ref float acc2, ref float acc3)
+    {
         {
-            int lA = (r & 1) != 0 ? lA1 : lA0, lB = (r & 1) != 0 ? lB1 : lB0;
             int ls = (r >> 1) * 4, hs = 2 * r;
             uint a0 = Q6Pair(lA, hA, ls, hs), a1 = Q6Pair(lB, hB, ls, hs), a2 = Q6Pair(lA, hA, ls + 16, hs + 16), a3 = Q6Pair(lB, hB, ls + 16, hs + 16);
             long xi = xs + 64 * n + 16 * r + 8 * is_;
