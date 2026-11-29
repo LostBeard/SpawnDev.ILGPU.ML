@@ -20,16 +20,25 @@ rem      CommandLine='cmd.exe /c ""<repo>\tools\run-full-gate.cmd" "pmt-full""';
 rem  ShowWindow=0 is REQUIRED: without it every launch leaves a blank Windows Terminal window on the
 rem  desktop (TJ had 8, 2026-09-28). Do NOT add CreateFlags - WMI rejects CREATE_NO_WINDOW (rv 21).
 rem ============================================================================
+rem
+rem  ⚠️ The full sweep runs PMT's DEFAULT parallel lane scheduler. This file used to force PMT_PARALLEL=off (the
+rem     sequential escape hatch): every test then runs live in one long-lived page and lane after lane, ~0.9 s
+rem     even for a skip. On 2026-11-28 the 5.8.41 sweep ran 158 min, was still on the CUDA lane, and failed
+rem     WebGL SystemOne_Snake with "Garbage collector could not allocate ... major heap section" (the sequential
+rem     path never recreates the page; the scheduler does, per group). The release sweeps (76-79 min, 8090 tests)
+rem     all ran the scheduler. Set PMT_PARALLEL=off yourself only to debug the scheduler.
+rem ============================================================================
 setlocal
 cd /d "%~dp0.."
 if "%~1"=="" (set "BASE=pmt-full") else (set "BASE=%~1")
-set "PMT_PARALLEL=off"
+set "PMT_PARALLEL="
 if "%GATE_LOG_DIR%"=="" set "GATE_LOG_DIR=%TEMP%"
 set "LOG=%GATE_LOG_DIR%\%BASE%.log"
 set "TRX=%BASE%.trx"
 echo === PMT full sweep start %DATE% %TIME% === > "%LOG%"
 echo PMT_FILTER=[%PMT_FILTER%]  ^(empty = every test^) >> "%LOG%"
 echo PMT_EXCLUDE_CATEGORIES=[%PMT_EXCLUDE_CATEGORIES%]  ^(empty = default, HeavyModel excluded^) >> "%LOG%"
+echo PMT_PARALLEL=[%PMT_PARALLEL%]  ^(empty = the parallel lane scheduler^) >> "%LOG%"
 echo LOG=[%LOG%] >> "%LOG%"
 dotnet test PlaywrightMultiTest\PlaywrightMultiTest.csproj -c Release --logger "trx;LogFileName=%TRX%" --results-directory PlaywrightMultiTest\TestResults >> "%LOG%" 2>&1
 echo PMT_EXITCODE=%ERRORLEVEL% >> "%LOG%"
