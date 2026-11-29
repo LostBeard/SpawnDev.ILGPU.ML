@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.44</Version>
-		<PackageReleaseNotes>v5.8.44 - Content ids for model files (IModelSource.GetContentIdAsync: sha256 of the exact bytes OpenAsync returns; recorded per cache entry, from the models host's mirror manifest or hashed in JS / on disk). GenerationResult.Stats (prefill / decode timing measured inside both GGUF engines). ModelResidency.CanFit (would a model fit before it loads). OpfsModelCache.ListAsync public. AnimaKernels.ControlPicture (ComfyUI IMAGE to the 3-channel any-control LLLite picture; gated against ComfyUI within 1.4e-5).</PackageReleaseNotes>
+		<Version>5.8.45</Version>
+		<PackageReleaseNotes>v5.8.45 - Few-row GEMVs on the tensor cores (CUDA sm_80+, Q4_K / Q6_K): 2..8 rows for about the cost of one, at the float path's accuracy (batched decode steps, speculative checks). Same-device greedy speculative decoding: SpeculativeGenerator(target, draft, k), output = the target's own greedy tokens (qwen3:8b + qwen3:1.7b: 1.07-1.09x). GgufBatchDecoder.VerifyAsync / Rewind. Native Depth Anything 3 mono from ComfyUI's single-file safetensors (Da3Mono, Da3Renderer), matching ComfyUI's DA3Inference / DA3Render (depth rel-rms 7.8e-7 .. 1.8e-6).</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>

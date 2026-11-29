@@ -4,12 +4,17 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
-- **Native Depth Anything 3 mono: `Da3Mono`** (for SpawnGen's depth-control Anima template, ComfyUI's LoadDA3Model / DA3Inference / DA3Render): ComfyUI's
-  single-file `depth_anything_3_mono_large.safetensors` streamed to the device (DINOv2 ViT-L/14 + DPT head, fp32 activations, weights as fp16 high + low
-  halves on the exact GEMMs). `EstimateAsync(IMAGE)` pre-processes as ComfyUI does (8 bits, Pillow's LANCZOS reproduced in integer arithmetic, ImageNet
-  normalisation), runs the model, applies the mono sky step and resizes back (bilinear); `RenderMinMaxAsync` / `RenderV2Async` (grey or Turbo).
-  MEASURED against a ComfyUI run (CUDA / OpenCL): the model input bit-identical (0 of 762,048 values), depth rel-rms 7.8e-7. Gates:
-  `Da3Mono_MatchesComfyUi_Run17`, `Da3Mono_FromPicture_MatchesComfyUi_Run17`.
+## 5.8.45 - 2026-11-29 - Few-row tensor-core GEMVs; speculative decoding; native Depth Anything 3 mono
+
+- **Native Depth Anything 3 mono: `Da3Mono` + `Da3Renderer`** (for SpawnGen's depth-control Anima template, ComfyUI's LoadDA3Model / DA3Inference /
+  DA3Render): ComfyUI's single-file `depth_anything_3_mono_large.safetensors` streamed to the device (DINOv2 ViT-L/14 + DPT head, fp32 activations, weights
+  as fp16 high + low halves on the exact GEMMs). `EstimateAsync(IMAGE)` pre-processes as ComfyUI does (8 bits by truncation, ONE Pillow LANCZOS step to the
+  size rule, reproduced in integer arithmetic; ImageNet normalisation), runs the model and resizes back (bilinear); no mono sky overwrite, as ComfyUI's
+  DA3Inference. `Da3Renderer(accelerator)` renders without the model: min_max, v2_style (grey / Turbo; the sky always excluded), the sky clip, sky_mask.
+  MEASURED against three ComfyUI runs (CUDA / OpenCL): the model input bit-identical (0 of 762,048 / 762,048 / 508,032 values, one of them a non-8-bit
+  600 x 392 picture), depth rel-rms 7.8e-7 .. 1.8e-6, sky 1.6e-6 .. 5.6e-6; the exact renders 3e-6 or better, v2 within ComfyUI's own sampling noise
+  (it takes its quantiles from a random sample). Gates: `Da3Mono_MatchesComfyUi_Run17`, `Da3Mono_FromPicture_MatchesComfyUi_Run17`,
+  `Da3Mono_SkyAndSizes_MatchComfyUi_Run18`, `Da3Renderer_TurboMinMax_MatchesComfyUi_Run19`.
 
 - **Few-row GEMVs on the tensor cores (CUDA sm_80+): 2..8 rows for about the cost of one.** Batched decode steps and speculative checks multiply a few rows
   by each weight; the float multi-row kernels redid the decode and the input loads per row (issue-bound: 4 rows cost 3-4x one). `MmvKQuant` (Q4_K and
