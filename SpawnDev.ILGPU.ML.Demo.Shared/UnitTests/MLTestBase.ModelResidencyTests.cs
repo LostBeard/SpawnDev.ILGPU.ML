@@ -153,6 +153,46 @@ public abstract partial class MLTestBase
         Mr(kept > 0 && dropped == kept && r.Resident.Count == 0, $"ReleaseAll dropped {dropped} of {kept} idle models, left: {MrKeys(r)}");
     });
 
+    /// <summary>
+    /// <see cref="ModelResidency.TryAcquireResident"/> (SpawnDev.Hive: serve only what this peer holds, refuse the rest): a lease on a resident model only, never a load, never an eviction;
+    /// none for a missing key, a different type, a model still loading, or one draining (released while leased); its lease pins like any other and ends normally.
+    /// </summary>
+    [TestMethod(Timeout = 30000)]
+    public async Task ModelResidency_TryAcquireResident_NeverLoadsOrEvicts() => await RunPureTest(async () =>
+    {
+        var log = new List<string>();
+        await using var r = new ModelResidency(new FakeDevice(log)) { BudgetBytes = 100 };
+        int loads = 0;
+        Func<Task<FakeModel>> Load(string n, long b) => () => { loads++; return Task.FromResult(new FakeModel(n, b, log)); };
+
+        Mr(r.TryAcquireResident<FakeModel>("a") == null, "nothing resident: no lease");
+        Mr(loads == 0 && r.Resident.Count == 0, "TryAcquireResident loaded something");
+        await using (var l = await r.AcquireAsync("a", Load("a", 60), 60)) { }
+        Mr(r.TryAcquireResident<LazyModel>("a") == null, "a different type: no lease");
+
+        // a lease from TryAcquireResident pins: b, which needs a's room, loads over the budget instead of dropping a
+        var pinned = r.TryAcquireResident<FakeModel>("a", tag: "hive");
+        Mr(pinned != null && !pinned.Model.Disposed, "a resident model: a lease");
+        await using (var lb = await r.AcquireAsync("b", Load("b", 60), 60)) { }
+        Mr(MrKeys(r).Contains('a') && !pinned!.Model.Disposed, $"a leased model was dropped: {MrKeys(r)}");
+
+        // draining: released while leased, no new lease; dropped when the last lease ends
+        await r.ReleaseAsync("hive");
+        Mr(r.TryAcquireResident<FakeModel>("a") == null, "a draining model handed out a new lease");
+        await pinned!.DisposeAsync();
+        Mr(!MrKeys(r).Contains('a') && pinned.Model.Disposed, $"the drained model was not dropped when its lease ended: {MrKeys(r)}");
+
+        // still loading: no lease until the load finishes
+        var gate = new TaskCompletionSource();
+        var loading = r.AcquireAsync("c", async () => { await gate.Task; loads++; return new FakeModel("c", 10, log); }, 10);
+        await Task.Yield();
+        Mr(r.TryAcquireResident<FakeModel>("c") == null, "a model still loading handed out a lease");
+        gate.SetResult();
+        await (await loading).DisposeAsync();
+        await using (var lc = r.TryAcquireResident<FakeModel>("c")) Mr(lc != null, "a loaded model: a lease");
+        Mr(loads == 3, $"loads {loads}: TryAcquireResident must never load");
+    });
+
     /// <summary>A budget with an unknown size drops every idle model before the load; a known (remembered) size drops only what is needed; without a budget or a free-memory number nothing is dropped.</summary>
     [TestMethod(Timeout = 30000)]
     public async Task ModelResidency_UnknownSizes_RememberedSizes_NoBudget() => await RunPureTest(async () =>

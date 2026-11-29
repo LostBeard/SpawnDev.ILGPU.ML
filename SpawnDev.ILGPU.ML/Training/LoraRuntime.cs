@@ -24,6 +24,12 @@ public sealed record LoraAdapterSet(IReadOnlyDictionary<string, float[]> Tensors
         return new LoraAdapterSet(LoraAdapterFile.ReadSafeTensors(adapterSafeTensors), rank, alpha);
     }
 
+    /// <summary>
+    /// How strongly the adapter applies (1 = as trained, the default; e.g. <c>adapter with { Strength = 0.5f }</c>): the delta is scaled by Strength * Alpha / Rank on either engine
+    /// (<see cref="LoraRuntime.Strength"/>; the session engine's graph gets alpha * Strength). Fixed once a generator is created from it.
+    /// </summary>
+    public float Strength { get; init; } = 1f;
+
     /// <summary>The GGUF projection names (attn_q, ffn_up, ...) this adapter touches.</summary>
     public IReadOnlyCollection<string> GgufTargets => Tensors.Keys
         .Select(k => System.Text.RegularExpressions.Regex.Match(k, @"^base_model\.model\.model\.layers\.\d+\.(.+)\.lora_A\.weight$"))
@@ -36,7 +42,7 @@ public sealed record LoraAdapterSet(IReadOnlyDictionary<string, float[]> Tensors
 /// [colOffset, colOffset + out) of every row (a fused q|k|v output holds q, k and v side by side). The base weights stay quantized and
 /// untouched; merging a rank-r delta into Q4_K blocks would requantize it away. Loads PEFT tensors (<see cref="LoraAdapterFile"/>).
 /// </summary>
-public sealed class LoraRuntime : IDisposable
+public sealed class LoraRuntime : IDisposable, IDeviceSized
 {
     private readonly Accelerator _acc;
     private readonly Dictionary<(int Layer, string Target), (MemoryBuffer1D<float, Stride1D.Dense> AT, MemoryBuffer1D<float, Stride1D.Dense> BT, int In, int Out)> _adapters = new();
@@ -73,8 +79,28 @@ public sealed class LoraRuntime : IDisposable
 
     /// <summary>LoRA rank (r).</summary>
     public int Rank { get; }
-    /// <summary>The scale applied to the adapter's product: alpha / rank.</summary>
+    /// <summary>The scale applied to the adapter's product: <see cref="Strength"/> * alpha / rank.</summary>
     public float Scale { get; }
+
+    /// <summary>
+    /// How strongly the adapter applies (1 = as trained, 0 = not at all, 0.5 = half the delta), fixed at load: the scale is a kernel scalar, and a captured decode graph
+    /// (CUDA graph, WebGPU decode capture) keeps the value it was recorded with, so a strength that changed afterwards would be ignored there. A new strength = a new LoraRuntime.
+    /// </summary>
+    public float Strength { get; }
+
+    /// <summary>Bytes the adapter holds on the device: its A / B matrices, their fused packs and the down-projection scratch.</summary>
+    public long DeviceBytes
+    {
+        get
+        {
+            long n = 0;
+            foreach (var (a, b, _, _) in _adapters.Values) n += a.LengthInBytes + b.LengthInBytes;
+            foreach (var f in _fused.Values) if (f != null) n += f.AT.LengthInBytes + f.BT.LengthInBytes;
+            if (_t != null) n += _t.LengthInBytes;
+            foreach (var r in _retired) n += r.LengthInBytes;
+            return n;
+        }
+    }
 
     // PEFT module -> GGUF projection name (the inverse of GraphAutograd's table).
     /// <summary>The GGUF projection name for a PEFT module path (self_attn.q_proj -> attn_q).</summary>
@@ -88,9 +114,13 @@ public sealed class LoraRuntime : IDisposable
     };
 
     /// <summary>Upload PEFT adapter tensors (<c>base_model.model.model.layers.N.{module}.lora_A.weight</c> [rank, in] / <c>lora_B.weight</c> [out, rank]).</summary>
-    public LoraRuntime(Accelerator accelerator, IReadOnlyDictionary<string, float[]> peft, int rank, float alpha)
+    public LoraRuntime(Accelerator accelerator, IReadOnlyDictionary<string, float[]> peft, int rank, float alpha) : this(accelerator, peft, rank, alpha, 1f) { }
+
+    /// <summary>Upload PEFT adapter tensors applied at <paramref name="strength"/> (see <see cref="Strength"/>).</summary>
+    public LoraRuntime(Accelerator accelerator, IReadOnlyDictionary<string, float[]> peft, int rank, float alpha, float strength)
     {
-        _acc = accelerator; Rank = rank; Scale = alpha / rank;
+        if (!float.IsFinite(strength)) throw new ArgumentOutOfRangeException(nameof(strength), strength, "LoRA strength must be a finite number");
+        _acc = accelerator; Rank = rank; Strength = strength; Scale = strength * alpha / rank;
         var rx = new System.Text.RegularExpressions.Regex(@"^base_model\.model\.model\.layers\.(\d+)\.(.+)\.lora_A\.weight$");
         foreach (var (name, a) in peft)
         {
@@ -120,7 +150,14 @@ public sealed class LoraRuntime : IDisposable
         => Load(accelerator, LoraAdapterSet.Load(adapterSafeTensors, adapterConfigJson));
 
     /// <summary>Upload an adapter set (<see cref="LoraAdapterSet.Load"/>).</summary>
-    public static LoraRuntime Load(Accelerator accelerator, LoraAdapterSet adapter) => new(accelerator, adapter.Tensors, adapter.Rank, adapter.Alpha);
+    public static LoraRuntime Load(Accelerator accelerator, LoraAdapterSet adapter) => new(accelerator, adapter.Tensors, adapter.Rank, adapter.Alpha, adapter.Strength);
+
+    /// <summary>Upload an adapter set applied at <paramref name="strength"/> (see <see cref="Strength"/>).</summary>
+    public static LoraRuntime Load(Accelerator accelerator, LoraAdapterSet adapter, float strength) => new(accelerator, adapter.Tensors, adapter.Rank, adapter.Alpha, strength);
+
+    /// <summary>Load a PEFT adapter from its two files, applied at <paramref name="strength"/> (see <see cref="Strength"/>).</summary>
+    public static LoraRuntime Load(Accelerator accelerator, byte[] adapterSafeTensors, string adapterConfigJson, float strength)
+        => Load(accelerator, LoraAdapterSet.Load(adapterSafeTensors, adapterConfigJson), strength);
 
     /// <summary>Adapted projections, as (layer, GGUF target name).</summary>
     public IEnumerable<(int Layer, string Target)> Targets => _adapters.Keys;

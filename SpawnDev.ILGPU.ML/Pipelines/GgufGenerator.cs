@@ -51,8 +51,17 @@ public sealed record GenerationResult(string Text, int PromptTokens, int Generat
 /// already-formatted prompt token ids (raw, a chat template, etc.), so this drives qwen / llama / gpt-oss /
 /// deepseek / gemma4 alike. Browser-portable (async readback, no sync GPU waits).
 /// </summary>
-public sealed class GgufGenerator : IDisposable
+public sealed class GgufGenerator : IDisposable, IDeviceSized
 {
+    /// <summary>
+    /// Bytes this generator holds on the device, for <see cref="ModelResidency"/> (which otherwise measures a model by the device's growth during its load): on the batch decoder engine
+    /// the decoder's weights, KV store and scratch plus the LoRA adapters this generator loaded; on the generator engine the session's weights and buffers plus the decode KV cache
+    /// (sized for the whole max sequence length from the start).
+    /// </summary>
+    public long DeviceBytes => _batch != null
+        ? _batch.Decoder.DeviceBytes + (_ownedLora?.DeviceBytes ?? 0)
+        : _session.DeviceBytes + _cache.DeviceBytes;
+
     private readonly InferenceSession _session;
     // the batch decoder's engine (CreateAsync chose it): every public member routes to it; the session-path fields are then unset
     private readonly GgufBatchTextEngine? _batch;
@@ -132,7 +141,7 @@ public sealed class GgufGenerator : IDisposable
         }
         gguf.Seek(0, SeekOrigin.Begin);
         var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, gguf, onProgress, ct, parsedHeader: model,
-            graphTransform: lora == null ? null : (graph, weights) => Training.GraphAutograd.AddLora(graph, weights, lora.GgufTargets, lora.Rank, lora.Alpha, lora.Tensors))
+            graphTransform: lora == null ? null : (graph, weights) => Training.GraphAutograd.AddLora(graph, weights, lora.GgufTargets, lora.Rank, lora.Alpha * lora.Strength, lora.Tensors))
             .ConfigureAwait(false);
         return new GgufGenerator(session, accelerator, model, maxSeqLen) { _ownedSession = session, _ownedStream = ownsStream ? gguf : null, EngineReason = reason };
     }

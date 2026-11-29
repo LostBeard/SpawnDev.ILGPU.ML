@@ -4,6 +4,15 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **For SpawnDev.Hive's managed residency (Data, Hive M1):** `ModelResidency.TryAcquireResident<T>(key, tag)`: a lease only if the model is on the device now; it never
+  loads, makes room or evicts, and hands out nothing for a model still loading or draining (released while leased). A host that serves only its assigned models refuses the
+  rest instead of swapping. `GgufGenerator`, `GgufTextGenerationPipeline`, `GgufBatchDecoder` and `LoraRuntime` implement `IDeviceSized`, so `ModelResidency` stops measuring
+  chat models by the device's growth during their load: 100.0 % of what the load allocated on both engines, with and without LoRA (CUDA, OpenCL, WebGPU;
+  `GgufGenerator_DeviceBytes_MatchTheAcceleratorsCount`).
+- **LoRA strength:** `LoraAdapterSet.Strength` (init, default 1; `set with { Strength = 0.5f }`), applied on both GGUF engines by `GgufGenerator.CreateAsync(lora:)`; also
+  `new LoraRuntime(..., strength)` and `LoraRuntime.Load(..., strength)`. Fixed at load: the scale is a kernel scalar a captured decode graph replays. Strength 0 gives the
+  base model and 1 the default adapter bit for bit; at 0.5 both engines generate the same tokens (`Lora_Strength_ScalesTheDeltaOnBothEngines`).
+
 ## 5.8.42 - 2026-11-29 - Lane-split attention (no warp shuffles, OpenCL wide heads 28x faster); SpawnDev.ILGPU 5.4.58
 
 - **SpawnDev.ILGPU 5.4.58**: WebGPU native f16 is checked at device creation; a device whose f16 results do not round (Mesa on Linux, Intel's Windows

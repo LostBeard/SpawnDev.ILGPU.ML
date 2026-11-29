@@ -85,6 +85,21 @@ public sealed class GGUFDecodeKVCache : IDisposable
     /// <summary>The storage precision this cache was allocated with.</summary>
     public KVCachePrecision Precision => _precision;
 
+    /// <summary>Bytes this cache holds on the device: the K / V stores at <see cref="MaxSeqLen"/>, the repack scratch, the bf16 conversion scratch and replaced buffers a queued dispatch may still read.</summary>
+    public long DeviceBytes
+    {
+        get
+        {
+            long n = 0;
+            foreach (var lc in _layers)
+                n += (lc.Kf?.LengthInBytes ?? 0) + (lc.Vf?.LengthInBytes ?? 0) + (lc.Kb?.LengthInBytes ?? 0) + (lc.Vb?.LengthInBytes ?? 0)
+                   + (lc.PackK?.LengthInBytes ?? 0) + (lc.PackV?.LengthInBytes ?? 0);
+            n += _bf16Scratch?.LengthInBytes ?? 0;
+            foreach (var r in _retired) if (r is MemoryBuffer mb && !mb.IsDisposed) n += mb.LengthInBytes;
+            return n;
+        }
+    }
+
     /// <summary>
     /// Allocate the cache. <paramref name="kvHeadsPerLayer"/> / <paramref name="headDimPerLayer"/> are the
     /// per-layer attention geometry (gemma4 interleaves sliding/global with different values).

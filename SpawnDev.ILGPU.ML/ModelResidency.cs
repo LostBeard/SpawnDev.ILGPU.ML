@@ -296,6 +296,28 @@ public sealed class ModelResidency : IAsyncDisposable
     }
 
     /// <summary>
+    /// A lease on <paramref name="key"/> only if that model is on the device now: never loads, never makes room, never drops another model. Null when it is not resident, is still loading,
+    /// is a different type, or is draining (released while leased: <see cref="ReleaseAsync"/> drops it when its last lease ends, and a drain hands out no new leases). For a host that serves
+    /// only the models assigned to it and refuses the rest (SpawnDev.Hive: a request for a model the peer does not hold answers 409 instead of swapping one in).
+    /// </summary>
+    /// <param name="key">The key the model was acquired under.</param>
+    /// <param name="tag">Whose the lease is, as for <see cref="AcquireAsync"/>.</param>
+    public ModelLease<T>? TryAcquireResident<T>(string key, string? tag = null) where T : class, IDisposable
+    {
+        ArgumentException.ThrowIfNullOrEmpty(key);
+        lock (_sync)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_entries.TryGetValue(key, out var entry) || entry.Model is not T typed || entry.DropWhenIdle || entry.Generation != _generation)
+                return null;
+            entry.Leases++;
+            entry.LastUsed = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (tag != null) entry.Tags.Add(tag);
+            return new ModelLease<T>(this, entry, typed, key);
+        }
+    }
+
+    /// <summary>
     /// Joins an engine that loads and unloads its own model: counted in the budget while <paramref name="isResident"/>, and asked to unload (<paramref name="evict"/>, false = refused, e.g. it is in use)
     /// when room is needed, in least-recently-used order with the leased models. Call <see cref="EnsureRoomForAsync"/> before it loads and <see cref="Touch"/> when it is used.
     /// </summary>

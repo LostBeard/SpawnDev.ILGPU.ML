@@ -32,8 +32,23 @@ using IV = ArrayView1D<int, Stride1D.Dense>;
 /// reads the tokens of P, so the device always has work while the host streams and stops sequences one step behind.
 /// </para>
 /// </summary>
-public sealed class GgufBatchDecoder : IDisposable
+public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
 {
+    /// <summary>
+    /// Bytes this decoder holds on the device: every buffer it owns (weights, biases, the KV store at <see cref="MaxSeq"/>, its scratch, replaced scratch a queued dispatch may
+    /// still read). Not counted: scratch inside the matmul / norm kernel objects and a LoRA adapter set the caller passed in (<see cref="Training.LoraRuntime.DeviceBytes"/>).
+    /// </summary>
+    public long DeviceBytes
+    {
+        get
+        {
+            long n = 0;
+            foreach (var o in _owned.ToArray())
+                n += o switch { MemoryBuffer b when !b.IsDisposed => b.LengthInBytes, KvStore kv => kv.Bytes, _ => 0 };
+            return n;
+        }
+    }
+
     private readonly Accelerator _acc;
     private readonly GGUFModel _model;
     private readonly Stream _stream;

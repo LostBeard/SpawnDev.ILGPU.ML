@@ -30,8 +30,11 @@ namespace SpawnDev.ILGPU.ML.Pipelines;
 /// </code>
 /// Or wrap an already-loaded session: <c>new GgufTextGenerationPipeline(session, acc, parsedModel)</c>.
 /// </summary>
-public sealed class GgufTextGenerationPipeline : IDisposable
+public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
 {
+    /// <summary>Bytes the pipeline holds on the device: its generator's (<see cref="GgufGenerator.DeviceBytes"/>).</summary>
+    public long DeviceBytes => _gen.DeviceBytes;
+
     private readonly GgufGenerator _gen;            // owned: the session engine or the batch decoder (GgufGenerator.CreateAsync chose)
     private readonly GGUFModel _model;
     private readonly SentencePieceTokenizer _tokenizer;
