@@ -161,11 +161,12 @@ public abstract partial class MLTestBase
     {
         if (accelerator.AcceleratorType != AcceleratorType.Cuda) throw new UnsupportedTestException("CUDA tensor cores");
         if (!Kernels.CudaCaps.TensorCores(accelerator)) throw new UnsupportedTestException("sm_80+ tensor cores");
-        var type = GGMLType.Q4_K;
         using var fused = new Kernels.FusedDequantMatMul(accelerator);
         var notes = new List<string>();
-        foreach (var (K, N) in new[] { (4096, 203), (256, 9), (2048, 3072), (12288, 40) })
+        foreach (var (type, K, N) in new[] { (GGMLType.Q4_K, 4096, 203), (GGMLType.Q4_K, 256, 9), (GGMLType.Q4_K, 2048, 3072), (GGMLType.Q4_K, 12288, 40),
+            (GGMLType.Q6_K, 4096, 203), (GGMLType.Q6_K, 256, 9), (GGMLType.Q6_K, 12288, 40), (GGMLType.Q6_K, 1024, 8200) })
         {
+            string want = type == GGMLType.Q4_K ? "q4k-mmv-tc" : "q6k-mmv-tc";
             var rng = new Random(29 + K + N);
             int bytesPerRow = RowBytes(type, K);
             var weightBytes = new byte[N * bytesPerRow];
@@ -220,14 +221,14 @@ public abstract partial class MLTestBase
                         string r = fused.LastRowsKernel;
                         await accelerator.SynchronizeAsync();
                         var got = await outBuf.CopyToHostAsync<float>(0, (long)M * N);
-                        if (r != "q4k-mmv-tc") throw new Exception($"K={K} N={N} M={M}: ran on '{r}', not 'q4k-mmv-tc'");
+                        if (r != want) throw new Exception($"{type} K={K} N={N} M={M}: ran on '{r}', not '{want}'");
                         for (int m = 0; m < M; m++)
                         {
                             var row = got.AsSpan(m * N, N).ToArray();
                             for (int n = 0; n < N; n++)
                             {
                                 double e = Err(row, m, n);
-                                if (!(e <= 1e-5)) throw new Exception($"K={K} N={N} M={M} warps {nw}: output [{m}, {n}] off by {e:E2} of sum |x w| (got {row[n]})");
+                                if (!(e <= 1e-5)) throw new Exception($"{type} K={K} N={N} M={M} warps {nw}: output [{m}, {n}] off by {e:E2} of sum |x w| (got {row[n]})");
                                 tcWorst = Math.Max(tcWorst, e);
                             }
                         }
@@ -235,7 +236,7 @@ public abstract partial class MLTestBase
                 }
             }
             finally { Kernels.FusedDequantMatMul.MmvForceWarps = 0; }
-            notes.Add($"K={K} N={N}: tensor cores {tcWorst:E2}, float kernel {floatWorst:E2} (of sum |x w|)");
+            notes.Add($"{type} K={K} N={N}: tensor cores {tcWorst:E2}, float kernel {floatWorst:E2} (of sum |x w|)");
             if (!(tcWorst <= Math.Max(2 * floatWorst, 1e-6))) throw new Exception(string.Join("; ", notes));
         }
         var line = string.Join("; ", notes);

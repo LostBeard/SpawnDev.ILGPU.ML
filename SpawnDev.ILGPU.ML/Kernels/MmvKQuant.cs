@@ -123,32 +123,9 @@ internal static class MmvKQuant
             Chunk(2, qa2, qb2, odd, hA, hB, dA, mA, dB, mB, hi4, lo4, sums, scl, xs, ss, tok0, tok1, nb, ref acc0, ref acc1, ref acc2, ref acc3);
             Chunk(3, qa3, qb3, odd, hA, hB, dA, mA, dB, mB, hi4, lo4, sums, scl, xs, ss, tok0, tok1, nb, ref acc0, ref acc1, ref acc2, ref acc3);
         }
-        if (nw == 1)
-        {
-            // one warp a group: no reduction
-            int nA = n0 + g, nB = n0 + g + 8;
-            if (nA < N) { if (tok0 < M) output[(long)tok0 * N + nA] = acc0; if (tok1 < M) output[(long)tok1 * N + nA] = acc1; }
-            if (nB < N) { if (tok0 < M) output[(long)tok0 * N + nB] = acc2; if (tok1 < M) output[(long)tok1 * N + nB] = acc3; }
-            return;
-        }
-        // the warps' partials, added in warp order (deterministic): sh[warp][output 0..15][token 0..7]
-        var sh = SharedMemory.Allocate<float>(MaxWarps * Cols * 8);
-        int wb = warp * Cols * 8;
-        sh[wb + g * 8 + tok0] = acc0; sh[wb + g * 8 + tok1] = acc1;
-        sh[wb + (g + 8) * 8 + tok0] = acc2; sh[wb + (g + 8) * 8 + tok1] = acc3;
-        Group.Barrier();
-        // the 128 (output, token) sums, strided over the group's threads (2 or 3 warps are fewer than 128: a single pass left outputs 8..15 of every
-        // tile unwritten, which only qwen3:8b's gate|up shape reached - its grid takes 2 warps a group)
-        for (int e = tid; e < Cols * 8; e += nw * 32)
-        {
-            int o = e >> 3, m = e & 7, n = n0 + o;
-            if (m < M && n < N)
-            {
-                float s = 0f;
-                for (int k = 0; k < nw; k++) s += sh[k * Cols * 8 + e];
-                output[(long)m * N + n] = s;
-            }
-        }
+        // (the 128 sums are strided over the group's threads: 2 or 3 warps are fewer than 128, and a single pass left outputs 8..15 of every tile
+        // unwritten, which only qwen3:8b's gate|up shape reached - its grid takes 2 warps a group)
+        Store(output, acc0, acc1, acc2, acc3, tid, nw, warp, g, tok0, tok1, n0, M, N);
     }
 
     /// <summary>Tuning: warps in the whole grid <see cref="WarpsFor"/> aims at (env GGUF_MMV_TARGET_WARPS), and a forced warps-a-group (env GGUF_MMV_WARPS; 0 = choose).</summary>
@@ -193,6 +170,131 @@ internal static class MmvKQuant
             acc2 += SB * ((c2 + e2) * k0) - MB * sx0; acc3 += SB * ((c3 + e3) * k1) - MB * sx1;
         }
     }
+
+    // ---- Q6_K (210 bytes a super-block of 256: ql[128] low nibbles, qh[64] high bit pairs, 16 int8 scales, f16 d; value = d * sc * (q - 32)) ----
+    // 32 bits at an even byte offset (two words when it is not 4-aligned: a super-block is 2-byte aligned only)
+    private static int WordAt(ArrayView1D<int, Stride1D.Dense> w, long byteOff)
+    {
+        long i = byteOff >> 2; int s = (int)(byteOff & 3) << 3;
+        int lo = w[i];
+        if (s == 0) return lo;
+        int hi = w[i + 1];
+        return (int)(((uint)lo >> s) | ((uint)hi << (32 - s)));
+    }
+    // two 6-bit values (bytes 0, 1 of ql at nibble shift ls, of qh at bit shift hs) minus 32, as an exact f16 pair: 1024 + q minus 1056
+    private static uint Q6Pair(int ql, int qh, int ls, int hs)
+    {
+        uint l = (uint)ql >> ls, h = (uint)qh >> hs;
+        uint packed = 0x64006400u | (l & 0xFu) | ((l << 8) & 0xF0000u) | ((h & 3u) << 4) | ((h << 12) & 0x300000u);
+        CudaAsm.Emit("{ .reg .b32 ta, tb, td; mov.b32 ta, %1; mov.b32 tb, %2; sub.f16x2 td, ta, tb; mov.b32 %0, td; }", out uint r, packed, 0x64206420u);
+        return r;
+    }
+
+    /// <summary>
+    /// Q6_K, M &lt;= 8: <see cref="Q4KImpl"/>'s layout. A 16-value group (one int8 scale) is one k16 MMA step: group (half n, quarter r, sixteen is) holds
+    /// values 128 n + 32 r + 16 is .. + 15 (llama.cpp's q1..q4 = r): ql bytes 64 n + 32 (r &amp; 1) + 16 is + l at nibble 4 (r &gt;&gt; 1), qh bytes 32 n + 16 is + l
+    /// at bits 2 r, scale 8 n + is + 2 r. K permuted inside the group: lane t takes l = 4t..4t+3 (one ql int and one qh int), its pairs (2t, 2t + 1) the
+    /// int's low two bytes and (2t + 8, 2t + 9) its high two; the B side reads the same values (hi / lo words 2t, 2t + 1 of the group).
+    /// </summary>
+    public static void Q6KImpl(ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<uint, Stride1D.Dense> hi, ArrayView1D<uint, Stride1D.Dense> lo, FV scl, FV output, int M, int K, int N)
+    {
+        int tid = Group.IdxX, nw = Group.DimX >> 5, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+        int n0 = Grid.IdxX * Cols, rA = n0 + g, rB = n0 + g + 8;
+        bool okA = rA < N, okB = rB < N;
+        int nsb = K >> 8, nb = K >> 5;
+        long rowB = (long)nsb * 210;
+        float acc0 = 0f, acc1 = 0f, acc2 = 0f, acc3 = 0f;
+        int tok0 = 2 * t, tok1 = 2 * t + 1;
+        long xg = (long)g * (K >> 1) + 2 * t;                                // token g's hi / lo words, the lane's pair in a group
+        for (int sb = warp; sb < nsb; sb += nw)
+        {
+            long sA = rA * rowB + sb * 210L, sBo = rB * rowB + sb * 210L;
+            // d: 16 bits at an even offset, inside one word (a 32-bit read there could pass the buffer's end on the last super-block)
+            float dA = okA ? FusedDequantMatMul.HalfToFloat((w[(sA + 208) >> 2] >> (int)(((sA + 208) & 2) << 3)) & 0xFFFF) : 0f;
+            float dB = okB ? FusedDequantMatMul.HalfToFloat((w[(sBo + 208) >> 2] >> (int)(((sBo + 208) & 2) << 3)) & 0xFFFF) : 0f;
+            // the 16 scales of each row (four words, sign-extended per byte below)
+            int sA0 = okA ? WordAt(w, sA + 192) : 0, sA1 = okA ? WordAt(w, sA + 196) : 0, sA2 = okA ? WordAt(w, sA + 200) : 0, sA3 = okA ? WordAt(w, sA + 204) : 0;
+            int sB0 = okB ? WordAt(w, sBo + 192) : 0, sB1 = okB ? WordAt(w, sBo + 196) : 0, sB2 = okB ? WordAt(w, sBo + 200) : 0, sB3 = okB ? WordAt(w, sBo + 204) : 0;
+            // the whole super-block's weight words first (per row: four qh words and eight ql words, one a (half n, sixteen is) quad and ql parity),
+            // so 24 loads are in flight before the math (issued as the math needed them, the loads' latency was exposed: the LM head at 4 rows took 4.9 ms
+            // against 1.1 for one row)
+            long h0o = 128 + 4 * t, l0o = 4 * t;
+            int hA00 = okA ? WordAt(w, sA + h0o) : 0, hA01 = okA ? WordAt(w, sA + h0o + 16) : 0, hA10 = okA ? WordAt(w, sA + h0o + 32) : 0, hA11 = okA ? WordAt(w, sA + h0o + 48) : 0;
+            int hB00 = okB ? WordAt(w, sBo + h0o) : 0, hB01 = okB ? WordAt(w, sBo + h0o + 16) : 0, hB10 = okB ? WordAt(w, sBo + h0o + 32) : 0, hB11 = okB ? WordAt(w, sBo + h0o + 48) : 0;
+            // ql word of (n, is, parity p): 64 n + 32 p + 16 is
+            int lA000 = okA ? WordAt(w, sA + l0o) : 0, lA001 = okA ? WordAt(w, sA + l0o + 32) : 0, lA010 = okA ? WordAt(w, sA + l0o + 16) : 0, lA011 = okA ? WordAt(w, sA + l0o + 48) : 0;
+            int lA100 = okA ? WordAt(w, sA + l0o + 64) : 0, lA101 = okA ? WordAt(w, sA + l0o + 96) : 0, lA110 = okA ? WordAt(w, sA + l0o + 80) : 0, lA111 = okA ? WordAt(w, sA + l0o + 112) : 0;
+            int lB000 = okB ? WordAt(w, sBo + l0o) : 0, lB001 = okB ? WordAt(w, sBo + l0o + 32) : 0, lB010 = okB ? WordAt(w, sBo + l0o + 16) : 0, lB011 = okB ? WordAt(w, sBo + l0o + 48) : 0;
+            int lB100 = okB ? WordAt(w, sBo + l0o + 64) : 0, lB101 = okB ? WordAt(w, sBo + l0o + 96) : 0, lB110 = okB ? WordAt(w, sBo + l0o + 80) : 0, lB111 = okB ? WordAt(w, sBo + l0o + 112) : 0;
+            long xs = xg + (long)sb * 128, bs = (long)sb * 8;
+            Q6Quad(0, 0, hA00, hB00, lA000, lA001, lB000, lB001, dA, dB, sA0, sA1, sA2, sA3, sB0, sB1, sB2, sB3, hi, lo, scl, xs, bs, tok0, tok1, nb, ref acc0, ref acc1, ref acc2, ref acc3);
+            Q6Quad(0, 1, hA01, hB01, lA010, lA011, lB010, lB011, dA, dB, sA0, sA1, sA2, sA3, sB0, sB1, sB2, sB3, hi, lo, scl, xs, bs, tok0, tok1, nb, ref acc0, ref acc1, ref acc2, ref acc3);
+            Q6Quad(1, 0, hA10, hB10, lA100, lA101, lB100, lB101, dA, dB, sA0, sA1, sA2, sA3, sB0, sB1, sB2, sB3, hi, lo, scl, xs, bs, tok0, tok1, nb, ref acc0, ref acc1, ref acc2, ref acc3);
+            Q6Quad(1, 1, hA11, hB11, lA110, lA111, lB110, lB111, dA, dB, sA0, sA1, sA2, sA3, sB0, sB1, sB2, sB3, hi, lo, scl, xs, bs, tok0, tok1, nb, ref acc0, ref acc1, ref acc2, ref acc3);
+        }
+        Store(output, acc0, acc1, acc2, acc3, tid, nw, warp, g, tok0, tok1, n0, M, N);
+    }
+
+    // one (half n, sixteen is) of a Q6_K super-block: its four groups r (ql parity r & 1, nibble r >> 1, qh bits 2r), each one k16 step x hi / lo
+    private static void Q6Quad(int n, int is_, int hA, int hB, int lA0, int lA1, int lB0, int lB1, float dA, float dB,
+        int sA0, int sA1, int sA2, int sA3, int sB0, int sB1, int sB2, int sB3, ArrayView1D<uint, Stride1D.Dense> hi, ArrayView1D<uint, Stride1D.Dense> lo, FV scl,
+        long xs, long bs, int tok0, int tok1, int nb, ref float acc0, ref float acc1, ref float acc2, ref float acc3)
+    {
+        for (int r = 0; r < 4; r++)
+        {
+            int lA = (r & 1) != 0 ? lA1 : lA0, lB = (r & 1) != 0 ? lB1 : lB0;
+            int ls = (r >> 1) * 4, hs = 2 * r;
+            uint a0 = Q6Pair(lA, hA, ls, hs), a1 = Q6Pair(lB, hB, ls, hs), a2 = Q6Pair(lA, hA, ls + 16, hs + 16), a3 = Q6Pair(lB, hB, ls + 16, hs + 16);
+            long xi = xs + 64 * n + 16 * r + 8 * is_;
+            uint h0 = hi[xi], h1 = hi[xi + 1], l0 = lo[xi], l1 = lo[xi + 1];
+            float c0 = 0f, c1 = 0f, c2 = 0f, c3 = 0f, e0 = 0f, e1 = 0f, e2 = 0f, e3 = 0f;
+            Mma(a0, a1, a2, a3, h0, h1, ref c0, ref c1, ref c2, ref c3);
+            Mma(a0, a1, a2, a3, l0, l1, ref e0, ref e1, ref e2, ref e3);
+            int si = 8 * n + is_ + 2 * r;                                     // the group's scale byte
+            int wA = si < 4 ? sA0 : si < 8 ? sA1 : si < 12 ? sA2 : sA3, wB = si < 4 ? sB0 : si < 8 ? sB1 : si < 12 ? sB2 : sB3;
+            int scA = (((wA >> ((si & 3) << 3)) & 0xFF) ^ 0x80) - 0x80, scB = (((wB >> ((si & 3) << 3)) & 0xFF) ^ 0x80) - 0x80;
+            long bi = bs + 4 * n + r;                                         // the 32-value activation block (its power-of-two scale)
+            float k0 = scl[tok0 * nb + bi], k1 = scl[tok1 * nb + bi];
+            float SA = dA * scA, SB = dB * scB;
+            acc0 += SA * ((c0 + e0) * k0); acc1 += SA * ((c1 + e1) * k1);
+            acc2 += SB * ((c2 + e2) * k0); acc3 += SB * ((c3 + e3) * k1);
+        }
+    }
+
+    // a group's results: one warp writes its sums; more add their partials in warp order (deterministic), the 128 (output, token) sums strided
+    // over the group's threads
+    private static void Store(FV output, float acc0, float acc1, float acc2, float acc3, int tid, int nw, int warp, int g, int tok0, int tok1, int n0, int M, int N)
+    {
+        if (nw == 1)
+        {
+            int nA = n0 + g, nB = n0 + g + 8;
+            if (nA < N) { if (tok0 < M) output[(long)tok0 * N + nA] = acc0; if (tok1 < M) output[(long)tok1 * N + nA] = acc1; }
+            if (nB < N) { if (tok0 < M) output[(long)tok0 * N + nB] = acc2; if (tok1 < M) output[(long)tok1 * N + nB] = acc3; }
+            return;
+        }
+        var sh = SharedMemory.Allocate<float>(MaxWarps * Cols * 8);
+        int wb = warp * Cols * 8;
+        sh[wb + g * 8 + tok0] = acc0; sh[wb + g * 8 + tok1] = acc1;
+        sh[wb + (g + 8) * 8 + tok0] = acc2; sh[wb + (g + 8) * 8 + tok1] = acc3;
+        Group.Barrier();
+        for (int e = tid; e < Cols * 8; e += nw * 32)
+        {
+            int o = e >> 3, m = e & 7, n = n0 + o;
+            if (m < M && n < N)
+            {
+                float s = 0f;
+                for (int k = 0; k < nw; k++) s += sh[k * Cols * 8 + e];
+                output[(long)m * N + n] = s;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Q6_K's K split: the most warps (its 4-byte, often unaligned word loads leave a warp latency-bound, so more warps in flight win on every shape;
+    /// MEASURED RTX 4070, M = 4, warps 1 / 2 / 4 / 8: head 4096 x 151936 3627 / 3531 / 2859 / 1985 us, down 12288 x 4096 453 / 318 / 259 / 240, v 4096 x 1024
+    /// 78 / 44 / 26 / 21).
+    /// </summary>
+    public static int WarpsForQ6(int K) => ForceWarps > 0 ? Math.Min(Math.Min(MaxWarps, K >> 8), ForceWarps) : Math.Max(1, Math.Min(MaxWarps, K >> 8));
 
     /// <summary>Warps a group for N outputs (the K split): enough warps in the grid to fill the GPU, at most one a super-block.</summary>
     public static int WarpsFor(int N, int K)
