@@ -4,6 +4,14 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **Few-row GEMVs on the tensor cores (CUDA sm_80+): 2..8 rows for about the cost of one.** Batched decode steps and speculative checks multiply a few rows
+  by each weight; the float multi-row kernels redid the decode and the input loads per row (issue-bound: 4 rows cost 3-4x one). `MmvKQuant` (Q4_K and
+  Q6_K) puts 16 output columns against all 8 rows in one m16n8k16 MMA, so a weight is decoded once for every row. Accuracy stays at the float path's
+  level, not the f16 prefill GEMM's: Q4_K nibbles and Q6_K values are exact in f16, the activations are divided by a power of two per 32-value block
+  (exact; real activations pass f16's range) and split into hi + lo f16, and the block scales are applied in fp32 after the MMA (worst 2.4e-7 of
+  sum |x w| on real activation ranges, `Gemv_Q4KMmvTensorCores_MatchesOracle`). MEASURED RTX 4070, qwen3:8b shapes, 4 rows vs 1: gate|up 146 vs 143 us
+  (the float rows kernel 426), q 27 vs 23, down 71 vs 61. Env `GGUF_MMV_TC=0` is the A/B.
+
 - **Same-device speculative decoding, greedy: `SpeculativeGenerator(target, draft, k)`** (for SpawnDev.Hive). A small draft model proposes up to k tokens;
   the target checks them all in one forward and keeps the longest prefix matching its own choices plus its own next token, so the output IS the target's
   greedy output (a rejected proposal costs speed, never a different token). `LastStats` / `AcceptanceRate` report rounds, proposed and accepted tokens.

@@ -181,6 +181,16 @@ internal static class MmvKQuant
         int hi = w[i + 1];
         return (int)(((uint)lo >> s) | ((uint)hi << (32 - s)));
     }
+    /// <summary>Words a staged Q6_K row takes in shared memory (53 used; 68 = 4 mod 32 keeps the MMA lanes' reads on distinct banks).</summary>
+    public const int StageStride = 68;
+    // 32 bits at an even byte offset of a staged row (base: the row's first word in st)
+    private static int SWord(ArrayView<int> st, int b, int byteOff)
+    {
+        int i = b + (byteOff >> 2), s = (byteOff & 3) << 3;
+        int lo = st[i];
+        if (s == 0) return lo;
+        return (int)(((uint)lo >> s) | ((uint)st[i + 1] << (32 - s)));
+    }
     // two 6-bit values (bytes 0, 1 of ql at nibble shift ls, of qh at bit shift hs) minus 32, as an exact f16 pair: 1024 + q minus 1056
     private static uint Q6Pair(int ql, int qh, int ls, int hs)
     {
@@ -206,26 +216,43 @@ internal static class MmvKQuant
         float acc0 = 0f, acc1 = 0f, acc2 = 0f, acc3 = 0f;
         int tok0 = 2 * t, tok1 = 2 * t + 1;
         long xg = (long)g * (K >> 1) + 2 * t;                                // token g's hi / lo words, the lane's pair in a group
+        // the warp's staging: 16 rows x StageStride words (a super-block's 210 bytes span 53 words; the stride is 4 mod 32 so the MMA lanes' reads,
+        // row g word t + c, fall in 32 distinct banks)
+        var st = SharedMemory.Allocate<int>(MaxWarps * Cols * StageStride);
+        int wbase = warp * Cols * StageStride, bA = wbase + g * StageStride, bB = wbase + (g + 8) * StageStride;
+        long wLast = w.Length - 1;
         for (int sb = warp; sb < nsb; sb += nw)
         {
-            long sA = rA * rowB + sb * 210L, sBo = rB * rowB + sb * 210L;
-            // d: 16 bits at an even offset, inside one word (a 32-bit read there could pass the buffer's end on the last super-block)
-            float dA = okA ? FusedDequantMatMul.HalfToFloat((w[(sA + 208) >> 2] >> (int)(((sA + 208) & 2) << 3)) & 0xFFFF) : 0f;
-            float dB = okB ? FusedDequantMatMul.HalfToFloat((w[(sBo + 208) >> 2] >> (int)(((sBo + 208) & 2) << 3)) & 0xFFFF) : 0f;
+            // stage the 16 rows' super-blocks, a row at a time with all 32 lanes on consecutive words (coalesced), then the lanes read their words from
+            // shared memory: read straight from global, each lane's words were 4-byte pieces of 8 rows a load (half of each sector used, half the words
+            // split over two): MEASURED 170 GB/s against the one-row kernel's 400+
+            Warp.Barrier();                                                   // the previous super-block's reads are done
+            for (int rr = 0; rr < Cols; rr++)
+            {
+                if (n0 + rr < N)
+                {
+                    long w0 = ((n0 + rr) * rowB + sb * 210L) >> 2;
+                    int sbase = wbase + rr * StageStride;
+                    st[sbase + lane] = w[w0 + lane];
+                    if (lane < 21) st[sbase + 32 + lane] = w[Math.Min(w0 + 32 + lane, wLast)];   // the last word can pass the view's end (210 = 2 mod 4)
+                }
+            }
+            Warp.Barrier();
+            int oA = (int)((rA * rowB + sb * 210L) & 3), oB = (int)((rB * rowB + sb * 210L) & 3);   // 0 or 2: the super-block's offset in its first word
+            float dA = okA ? FusedDequantMatMul.HalfToFloat(SWord(st, bA, oA + 208) & 0xFFFF) : 0f;
+            float dB = okB ? FusedDequantMatMul.HalfToFloat(SWord(st, bB, oB + 208) & 0xFFFF) : 0f;
             // the 16 scales of each row (four words, sign-extended per byte below)
-            int sA0 = okA ? WordAt(w, sA + 192) : 0, sA1 = okA ? WordAt(w, sA + 196) : 0, sA2 = okA ? WordAt(w, sA + 200) : 0, sA3 = okA ? WordAt(w, sA + 204) : 0;
-            int sB0 = okB ? WordAt(w, sBo + 192) : 0, sB1 = okB ? WordAt(w, sBo + 196) : 0, sB2 = okB ? WordAt(w, sBo + 200) : 0, sB3 = okB ? WordAt(w, sBo + 204) : 0;
-            // the whole super-block's weight words first (per row: four qh words and eight ql words, one a (half n, sixteen is) quad and ql parity),
-            // so 24 loads are in flight before the math (issued as the math needed them, the loads' latency was exposed: the LM head at 4 rows took 4.9 ms
-            // against 1.1 for one row)
-            long h0o = 128 + 4 * t, l0o = 4 * t;
-            int hA00 = okA ? WordAt(w, sA + h0o) : 0, hA01 = okA ? WordAt(w, sA + h0o + 16) : 0, hA10 = okA ? WordAt(w, sA + h0o + 32) : 0, hA11 = okA ? WordAt(w, sA + h0o + 48) : 0;
-            int hB00 = okB ? WordAt(w, sBo + h0o) : 0, hB01 = okB ? WordAt(w, sBo + h0o + 16) : 0, hB10 = okB ? WordAt(w, sBo + h0o + 32) : 0, hB11 = okB ? WordAt(w, sBo + h0o + 48) : 0;
+            int sA0 = okA ? SWord(st, bA, oA + 192) : 0, sA1 = okA ? SWord(st, bA, oA + 196) : 0, sA2 = okA ? SWord(st, bA, oA + 200) : 0, sA3 = okA ? SWord(st, bA, oA + 204) : 0;
+            int sB0 = okB ? SWord(st, bB, oB + 192) : 0, sB1 = okB ? SWord(st, bB, oB + 196) : 0, sB2 = okB ? SWord(st, bB, oB + 200) : 0, sB3 = okB ? SWord(st, bB, oB + 204) : 0;
+            // per row: four qh words and eight ql words, one a (half n, sixteen is) quad and ql parity
+            int h0o = 128 + 4 * t, l0o = 4 * t;
+            int hA00 = okA ? SWord(st, bA, oA + h0o) : 0, hA01 = okA ? SWord(st, bA, oA + h0o + 16) : 0, hA10 = okA ? SWord(st, bA, oA + h0o + 32) : 0, hA11 = okA ? SWord(st, bA, oA + h0o + 48) : 0;
+            int hB00 = okB ? SWord(st, bB, oB + h0o) : 0, hB01 = okB ? SWord(st, bB, oB + h0o + 16) : 0, hB10 = okB ? SWord(st, bB, oB + h0o + 32) : 0, hB11 = okB ? SWord(st, bB, oB + h0o + 48) : 0;
             // ql word of (n, is, parity p): 64 n + 32 p + 16 is
-            int lA000 = okA ? WordAt(w, sA + l0o) : 0, lA001 = okA ? WordAt(w, sA + l0o + 32) : 0, lA010 = okA ? WordAt(w, sA + l0o + 16) : 0, lA011 = okA ? WordAt(w, sA + l0o + 48) : 0;
-            int lA100 = okA ? WordAt(w, sA + l0o + 64) : 0, lA101 = okA ? WordAt(w, sA + l0o + 96) : 0, lA110 = okA ? WordAt(w, sA + l0o + 80) : 0, lA111 = okA ? WordAt(w, sA + l0o + 112) : 0;
-            int lB000 = okB ? WordAt(w, sBo + l0o) : 0, lB001 = okB ? WordAt(w, sBo + l0o + 32) : 0, lB010 = okB ? WordAt(w, sBo + l0o + 16) : 0, lB011 = okB ? WordAt(w, sBo + l0o + 48) : 0;
-            int lB100 = okB ? WordAt(w, sBo + l0o + 64) : 0, lB101 = okB ? WordAt(w, sBo + l0o + 96) : 0, lB110 = okB ? WordAt(w, sBo + l0o + 80) : 0, lB111 = okB ? WordAt(w, sBo + l0o + 112) : 0;
+            int lA000 = okA ? SWord(st, bA, oA + l0o) : 0, lA001 = okA ? SWord(st, bA, oA + l0o + 32) : 0, lA010 = okA ? SWord(st, bA, oA + l0o + 16) : 0, lA011 = okA ? SWord(st, bA, oA + l0o + 48) : 0;
+            int lA100 = okA ? SWord(st, bA, oA + l0o + 64) : 0, lA101 = okA ? SWord(st, bA, oA + l0o + 96) : 0, lA110 = okA ? SWord(st, bA, oA + l0o + 80) : 0, lA111 = okA ? SWord(st, bA, oA + l0o + 112) : 0;
+            int lB000 = okB ? SWord(st, bB, oB + l0o) : 0, lB001 = okB ? SWord(st, bB, oB + l0o + 32) : 0, lB010 = okB ? SWord(st, bB, oB + l0o + 16) : 0, lB011 = okB ? SWord(st, bB, oB + l0o + 48) : 0;
+            int lB100 = okB ? SWord(st, bB, oB + l0o + 64) : 0, lB101 = okB ? SWord(st, bB, oB + l0o + 96) : 0, lB110 = okB ? SWord(st, bB, oB + l0o + 80) : 0, lB111 = okB ? SWord(st, bB, oB + l0o + 112) : 0;
             long xs = xg + (long)sb * 128, bs = (long)sb * 8;
             Q6Quad(0, 0, hA00, hB00, lA000, lA001, lB000, lB001, dA, dB, sA0, sA1, sA2, sA3, sB0, sB1, sB2, sB3, hi, lo, scl, xs, bs, tok0, tok1, nb, ref acc0, ref acc1, ref acc2, ref acc3);
             Q6Quad(0, 1, hA01, hB01, lA010, lA011, lB010, lB011, dA, dB, sA0, sA1, sA2, sA3, sB0, sB1, sB2, sB3, hi, lo, scl, xs, bs, tok0, tok1, nb, ref acc0, ref acc1, ref acc2, ref acc3);
