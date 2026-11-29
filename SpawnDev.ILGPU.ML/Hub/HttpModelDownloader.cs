@@ -180,10 +180,16 @@ public class HttpModelDownloader
                 return await OpenOrThrowAsync(key, cancellationToken).ConfigureAwait(false);
             }
 
-            // Resume only a partial that was for THIS url.
+            // Resume only a partial that was for THIS url. A transient failure is retried in place from the last durable byte (ModelDownloadRetry);
+            // each retry re-reads the entry this download wrote, so it resumes with that entry's ETag.
             long resumeFrom = !state.Complete && SameSource(state.SourceRef, url) ? state.BytesWritten : 0;
-
-            await DownloadAsync(url, key, resumeFrom, state.ETag, progress, cancellationToken).ConfigureAwait(false);
+            bool first = true;
+            await ModelDownloadRetry.RunAsync(key, resumeFrom, async from =>
+            {
+                var s = first ? state : await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false);
+                first = false;
+                await DownloadAsync(url, key, from, s.ETag, progress, cancellationToken).ConfigureAwait(false);
+            }, async () => (await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false)).BytesWritten, () => LastRetries++, cancellationToken).ConfigureAwait(false);
             return await OpenOrThrowAsync(key, cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -196,6 +202,13 @@ public class HttpModelDownloader
     }
 
     private static bool SameSource(string? stored, string url) => stored == url || (stored != null && stored == ModelsHost.GetFallbackUrl(url));
+
+    /// <summary>Attempts retried after a transient failure (<see cref="ModelDownloadRetry"/>), over this downloader's life.</summary>
+    public int LastRetries { get; private set; }
+
+    /// <summary>Test hook: called before each fetch (an attempt's first request and every range after it) with (key, start byte); a non-null message makes that
+    /// fetch fail as a dropped connection would.</summary>
+    internal static Func<string, long, string?>? InjectFetchFailure;
 
     private async Task<Stream> OpenOrThrowAsync(string key, CancellationToken ct)
         => await _store.OpenReadAsync(key, ct).ConfigureAwait(false)
@@ -429,7 +442,12 @@ public class HttpModelDownloader
 
         // Fetch from the RUNTIME, not from `window`: there is no `window` in a worker, and a model SHOULD be
         // loadable from a worker. SpawnJSRuntime.Fetch calls fetch() on whatever the global scope is.
-        async Task<Response> FetchFirstAsync(string from) => await _js.Fetch(from, new FetchOptions
+        async Task<Response> FetchFirstAsync(string from)
+        {
+            if (InjectFetchFailure?.Invoke(key, resumeFrom) is string injected) throw new Exception(injected);   // tests: a dropped connection
+            return await FetchFirstCoreAsync(from).ConfigureAwait(false);
+        }
+        async Task<Response> FetchFirstCoreAsync(string from) => await _js.Fetch(from, new FetchOptions
         {
             Headers = headers.Count > 0 ? headers : null,
             Signal = abortSignal,
@@ -476,7 +494,7 @@ public class HttpModelDownloader
         // or written before this check, so a failed response can never reach the store.
         if (!response.Ok)
             throw new HttpRequestException(
-                $"Model download failed: {(int)response.Status} {response.StatusText} for {url}");
+                $"Model download failed: {(int)response.Status} {response.StatusText} for {url}", null, (System.Net.HttpStatusCode)(int)response.Status);
 
         var status = (int)response.Status;
         var resumed = resumeFrom > 0 && status == 206;
@@ -549,6 +567,7 @@ public class HttpModelDownloader
                     // than splicing two different versions together.
                     if (!string.IsNullOrEmpty(etag)) h["If-Range"] = etag!;
 
+                    if (InjectFetchFailure?.Invoke(key, start) is string injected) throw new Exception(injected);   // tests: a dropped connection
                     var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
                     if (rangeUrl == url) LastResolveRequests++;   // a source that did not redirect: every segment goes to it
                     var r = await _js.Fetch(rangeUrl, new FetchOptions { Headers = h, Signal = abortSignal, Cache = "no-store" })
@@ -567,7 +586,7 @@ public class HttpModelDownloader
                         if (!r.Ok)
                             throw new HttpRequestException(
                                 $"Model download failed mid-file: {(int)r.Status} {r.StatusText} " +
-                                $"for {url} at byte {start}");
+                                $"for {url} at byte {start}", null, (System.Net.HttpStatusCode)(int)r.Status);
                         if ((int)r.Status != 206)
                             throw new IOException(
                                 $"Origin stopped honouring Range at byte {start} for {url} " +

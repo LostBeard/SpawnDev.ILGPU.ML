@@ -1,0 +1,98 @@
+using SpawnDev.ILGPU.ML.Hub;
+using SpawnDev.UnitTesting;
+
+namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
+
+public abstract partial class MLTestBase
+{
+    /// <summary>
+    /// A dropped connection in the middle of a model download is retried in place, resuming from the last durable byte, instead of failing the load
+    /// (2026-11-29: the live /video page failed with "Failed to fetch" 0.92 GB into a 6.39 GB text encoder, and only a reload resumed it). Real hub,
+    /// real OPFS, small segments; a test hook makes one range fetch fail the way fetch() does on a network drop. (1) One drop: the download finishes,
+    /// one retry, the final attempt fetched only the rest, and the bytes equal a reference copy. (2) A source that never gets further: it gives up after
+    /// MaxAttemptsWithoutProgress attempts with the network error. (3) A 404 is not retried.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task HttpModelDownloader_ADroppedConnectionResumesInPlace() => await RunTest(async accelerator =>
+    {
+        var js = RequireBrowserRuntime();
+        var delayWas = ModelDownloadRetry.Delay;
+        int maxWas = ModelDownloadRetry.MaxAttemptsWithoutProgress;
+        using var cache = new OpfsModelCache(js) { CacheDirectoryName = "ilgpu-ml-test-retry", PartBytes = 256 * 1024 };
+        if (!await cache.IsAvailableAsync()) throw new UnsupportedTestException("OPFS unavailable in this context");
+        cache.Downloader.MinSegmentBytes = 64 * 1024;
+        cache.Downloader.SegmentBytes = 128 * 1024;
+        var notes = new List<string>();
+        try
+        {
+            ModelDownloadRetry.Delay = _ => TimeSpan.FromMilliseconds(20);
+            string keyRef = OpfsModelCache.UrlToCacheKey(OpfsCacheTestUrl) + ".retry-ref", key = OpfsModelCache.UrlToCacheKey(OpfsCacheTestUrl) + ".retry";
+            await cache.RemoveAsync(keyRef); await cache.RemoveAsync(key);
+
+            byte[] full;
+            await using (var reference = await cache.OpenOrDownloadAsync(OpfsCacheTestUrl, keyRef))
+            {
+                full = new byte[reference.Length];
+                reference.Position = 0;
+                await reference.ReadExactlyAsync(full);
+            }
+            long total = full.Length;
+            if (total < 512 * 1024) throw new Exception($"setup: the test file is {total} bytes; the test needs several segments");
+
+            // (1) one dropped connection past the first third
+            int injected = 0;
+            HttpModelDownloader.InjectFetchFailure = (k, start) => k == key && start >= total / 3 && Interlocked.Increment(ref injected) == 1 ? "TypeError: Failed to fetch" : null;
+            int retriesBefore = cache.Downloader.LastRetries;
+            await using (var got = await cache.OpenOrDownloadAsync(OpfsCacheTestUrl, key))
+            {
+                var bytes = new byte[got.Length];
+                got.Position = 0;
+                await got.ReadExactlyAsync(bytes);
+                if (!bytes.AsSpan().SequenceEqual(full)) throw new Exception($"the resumed download differs from the reference ({bytes.Length} vs {total} bytes)");
+            }
+            int retries = cache.Downloader.LastRetries - retriesBefore;
+            long lastAttempt = cache.Downloader.LastDownloadBytes;
+            notes.Add($"one drop: {retries} retry, the last attempt fetched {lastAttempt:N0} of {total:N0} bytes, bytes identical");
+            if (injected < 1) throw new Exception("the injected failure never fired: the test proves nothing");
+            if (retries != 1) throw new Exception($"{retries} retries for one dropped connection");
+            if (lastAttempt <= 0 || lastAttempt >= total) throw new Exception($"the retry fetched {lastAttempt:N0} of {total:N0} bytes: it restarted instead of resuming");
+
+            // (2) a source that never gets further: give up with the network error
+            await cache.RemoveAsync(key);
+            ModelDownloadRetry.MaxAttemptsWithoutProgress = 3;
+            HttpModelDownloader.InjectFetchFailure = (k, start) => k == key && start >= total / 3 ? "TypeError: Failed to fetch" : null;
+            retriesBefore = cache.Downloader.LastRetries;
+            string? stuck = null;
+            try { await using var s = await cache.OpenOrDownloadAsync(OpfsCacheTestUrl, key); }
+            catch (Exception ex) { stuck = ex.Message; }
+            retries = cache.Downloader.LastRetries - retriesBefore;
+            notes.Add($"never progressing: gave up after {retries} retries with '{stuck}'");
+            if (stuck == null || !stuck.Contains("Failed to fetch")) throw new Exception($"a download that never progresses did not fail with the network error: {stuck ?? "it succeeded"}");
+            // the first attempt got to a third of the file before its failure (a retry), then two attempts that added nothing (two more), then the third gives up
+            if (retries != 3) throw new Exception($"{retries} retries for a source that stops at a third of the file (want 3: one after progress, two without, limit 3)");
+
+            // (3) a 404 is final
+            HttpModelDownloader.InjectFetchFailure = null;
+            string missing = HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "no-such-file-for-the-retry-test.json");
+            retriesBefore = cache.Downloader.LastRetries;
+            string? notFound = null;
+            try { await using var m = await cache.OpenOrDownloadAsync(missing, OpfsModelCache.UrlToCacheKey(missing)); }
+            catch (HttpRequestException ex) { notFound = ex.Message; }
+            retries = cache.Downloader.LastRetries - retriesBefore;
+            notes.Add($"404: {retries} retries ('{notFound}')");
+            if (notFound == null) throw new Exception("a missing file did not fail with HttpRequestException");
+            if (retries != 0) throw new Exception($"a 404 was retried {retries} times");
+
+            await cache.RemoveAsync(keyRef); await cache.RemoveAsync(key);
+        }
+        finally
+        {
+            HttpModelDownloader.InjectFetchFailure = null;
+            ModelDownloadRetry.Delay = delayWas;
+            ModelDownloadRetry.MaxAttemptsWithoutProgress = maxWas;
+        }
+        var line = string.Join("; ", notes);
+        Console.WriteLine("[DownloadRetry] " + line);
+        return line;
+    });
+}

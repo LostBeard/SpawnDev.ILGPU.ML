@@ -74,8 +74,16 @@ public class HttpClientModelSource : ICachingModelSource
                 return await OpenOrThrowAsync(key, cancellationToken).ConfigureAwait(false);
             }
 
+            // A transient failure is retried in place from the last durable byte (ModelDownloadRetry, shared with the browser's HttpModelDownloader);
+            // each retry re-reads the entry this download wrote, so it resumes with that entry's ETag.
             long resumeFrom = !state.Complete && state.SourceRef == url ? state.BytesWritten : 0;
-            await DownloadAsync(url, key, resumeFrom, state.ETag, progress, cancellationToken).ConfigureAwait(false);
+            bool first = true;
+            await ModelDownloadRetry.RunAsync(key, resumeFrom, async from =>
+            {
+                var s = first ? state : await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false);
+                first = false;
+                await DownloadAsync(url, key, from, s.ETag, progress, cancellationToken).ConfigureAwait(false);
+            }, async () => (await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false)).BytesWritten, null, cancellationToken).ConfigureAwait(false);
             return await OpenOrThrowAsync(key, cancellationToken).ConfigureAwait(false);
         }
         finally

@@ -4,6 +4,14 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **A dropped connection no longer fails a model download** (`ModelDownloadRetry`, used by `HttpModelDownloader` in the browser and `HttpClientModelSource` on the
+  desktop): a transient failure (the network: fetch's "Failed to fetch" / "NetworkError" / "Load failed", HttpClient's transport errors and timeouts; HTTP 5xx, 429,
+  408; a truncated body) is retried in place from the last durable byte, with 1-16 s backoff; an attempt that got further resets the count, and
+  `ModelDownloadRetry.MaxAttemptsWithoutProgress` (5) attempts in a row that add nothing give up with the last error. A 4xx is still final. Found on the live
+  5.8.42 /video page: "Failed to fetch" 0.92 GB into the 6.39 GB text encoder failed the page; only a reload resumed it. The HTTP errors now carry their
+  status code. Test `HttpModelDownloader_ADroppedConnectionResumesInPlace`: one drop resumes (1 retry, the rest fetched, identical bytes); a source that never
+  gets further gives up after the limit; a 404 is not retried.
+
 - **For SpawnDev.Hive's managed residency (Data, Hive M1):** `ModelResidency.TryAcquireResident<T>(key, tag)`: a lease only if the model is on the device now; it never
   loads, makes room or evicts, and hands out nothing for a model still loading or draining (released while leased). A host that serves only its assigned models refuses the
   rest instead of swapping. `GgufGenerator`, `GgufTextGenerationPipeline`, `GgufBatchDecoder` and `LoraRuntime` implement `IDeviceSized`, so `ModelResidency` stops measuring
