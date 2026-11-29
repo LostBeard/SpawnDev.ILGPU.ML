@@ -44,6 +44,7 @@ public class FusedAttentionKernel : IDisposable
     private readonly Dictionary<Type, object> _stridedKernels = new();
     // Barrier-free per-query kernel cache (the universal non-grouped path; replaces the per-element strided kernel).
     private readonly Dictionary<Type, object> _perQueryStridedKernels = new();
+    private readonly Dictionary<Type, object> _laneSplitKernels = new();
     private readonly Dictionary<Type, object> _perQueryRegisterKernels = new();
     private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>,
         ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<float, Stride1D.Dense>,
@@ -180,6 +181,19 @@ public class FusedAttentionKernel : IDisposable
         Environment.GetEnvironmentVariable("GGUF_ATTN_REG") != "0";
     private static bool IsPowerOfTwo(int n) => n > 0 && (n & (n - 1)) == 0;
     private const int RegTileD = 16; // per-lane register tile width (≤16 scalar-replaces; divides 64/128/256)
+    /// <summary>Threads a group of the lane-split attention kernel (<see cref="FusedAttentionLaneSplitImpl{T}"/>).</summary>
+    private const int LsGroup = 128;
+    /// <summary>Keys a tile of the lane-split kernel: each lane's partial dots for this many keys go through shared memory per pair of barriers.</summary>
+    private const int LsKeys = 16;
+    /// <summary>Fewest lanes a query (D / RegTileD) the lane-split kernel takes; bounds its score array to LsGroup * LsKeys / LsMinLanes floats.</summary>
+    private const int LsMinLanes = 8;
+    /// <summary>
+    /// The lane-split attention kernel (no warp shuffles) for heads the register kernel cannot take on this device: no 32-lane subgroup shuffles (an adapter
+    /// without subgroups, Intel's 8..32, llvmpipe). On by default; env GGUF_ATTN_LANESPLIT=0 turns it off (the per-query kernel then takes those heads).
+    /// </summary>
+    public static bool EnableLaneSplitAttention = Environment.GetEnvironmentVariable("GGUF_ATTN_LANESPLIT") != "0";
+    private bool UseLaneSplit(int headDim) => EnableLaneSplitAttention && headDim % RegTileD == 0 && headDim / RegTileD >= LsMinLanes
+        && headDim / RegTileD <= LsGroup && _accelerator.MaxNumThreadsPerGroup >= LsGroup && _accelerator.AcceleratorType != AcceleratorType.WebGL;
 
     // ---- Split-KV decode attention (flash-decoding) ------------------------------------------------------------------------------------------
     // A decode step has ONE query per head. The grouped kernel gives each head a single 64-thread block that walks the whole context, so a 3,165-token context used 32 blocks
@@ -430,6 +444,24 @@ public class FusedAttentionKernel : IDisposable
                 ArrayView1D<T, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
                 ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>)rg)(
                 new KernelConfig(regWarps, 32), Q, K, V, output, sinksView, paramsView);
+            return;
+        }
+
+        // Lane-split (no shuffles): the register kernel's layout with the cross-lane dot summed through shared memory, every lane of the group busy. The
+        // per-query kernel below runs PQGroup (8) or fewer threads a group, so most of a 32- or 64-wide warp idles; see FusedAttentionLaneSplitImpl.
+        if (UseLaneSplit(headDim))
+        {
+            if (!_laneSplitKernels.TryGetValue(typeof(T), out var ls))
+                _laneSplitKernels[typeof(T)] = ls = _accelerator.LoadStreamKernel<
+                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>,
+                    ArrayView1D<T, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int>(FusedAttentionLaneSplitImpl<T>);
+            int lsQueries = LsGroup / (headDim / RegTileD);
+            int lsBlocks = (nHeads * seqQ + lsQueries - 1) / lsQueries;
+            ((Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>,
+                ArrayView1D<T, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int>)ls)(
+                new KernelConfig(lsBlocks, LsGroup), Q, K, V, output, sinksView, paramsView, seqKV);
             return;
         }
 
@@ -743,6 +775,119 @@ public class FusedAttentionKernel : IDisposable
         float inv = 1f / (runningSum + 1e-10f);
         for (int dd = 0; dd < D; dd++)
             output[oBase + dd] = sh[accBase + dd] * inv;
+    }
+
+    /// <summary>
+    /// Lane-split attention WITHOUT warp shuffles: the register kernel's layout (T = D / 16 lanes a query, each lane owning 16 dims of Q and of the
+    /// output in registers, every lane of the group busy) with the cross-lane q.k sum done in shared memory a tile of <see cref="LsKeys"/> keys at a time:
+    /// each lane writes its partial dots for the tile, one barrier, then the group's threads sum them into the tile's scores (one per query and key), a
+    /// second barrier, then each lane runs a tile-wise online softmax (one rescale a tile) over its 16 accumulators. Two barriers every 16 keys and no
+    /// per-thread D-wide slice: the per-query kernel holds 4 threads a group at D 512, 4 live lanes of a 64-wide wave, and FLUX's VAE attention ran
+    /// past an RX 590's watchdog there (2026-11-28, Lore). <paramref name="SKV"/> is a SCALAR argument: the barriers sit in its loop, and WGSL requires
+    /// a uniform bound (a value read from the params buffer is not one). Queries past the last run clamped and store nothing, so every thread reaches
+    /// every barrier.
+    /// </summary>
+    private static void FusedAttentionLaneSplitImpl<T>(
+        ArrayView1D<float, Stride1D.Dense> Q,
+        ArrayView1D<T, Stride1D.Dense> K,
+        ArrayView1D<T, Stride1D.Dense> V,
+        ArrayView1D<float, Stride1D.Dense> output,
+        ArrayView1D<float, Stride1D.Dense> sinks,
+        ArrayView1D<int, Stride1D.Dense> p,
+        int SKV)
+        where T : unmanaged, INumber<T>
+    {
+        int BH = p[0], SQ = p[1], D = p[3];
+        float scale = Interop.IntAsFloat((uint)p[4]);
+        int causal = p[5], window = p[6], kvOffset = p[7], gqaGroup = p[8], sinkCount = p[9], kvStride = p[10];
+
+        int tid = Group.IdxX;
+        int nLanes = D / RegTileD;
+        int qpg = LsGroup / nLanes;                    // queries a group
+        int ql = tid / nLanes, t = tid % nLanes;       // threads past qpg * nLanes idle (D / 16 not dividing the group) but reach every barrier
+        int qlC = ql < qpg ? ql : 0;
+        int rawQuery = Grid.IdxX * qpg + ql;
+        bool active = ql < qpg && rawQuery < BH * SQ;
+        int query = active ? rawQuery : 0;
+
+        int sq = query % SQ, bh = query / SQ, kvHead = bh / gqaGroup;
+        int hBase = (bh * SQ + sq) * D, sBase = (sq * BH + bh) * D;
+        int qBase = p[12] == 1 ? sBase : hBase;
+        int oBase = p[11] == 1 ? sBase : hBase;
+        int kvHeadStride = p[13] == 1 ? D : kvStride;
+        int kvTokenStride = p[13] == 1 ? (BH / gqaGroup) * D : D;
+        int myDim = (t < nLanes ? t : 0) * RegTileD;
+        int kvHeadBase = kvHead * kvHeadStride + myDim;
+
+        var part = SharedMemory.Allocate<float>(LsGroup * LsKeys);                 // [thread][key] partial dots (8 KB)
+        var sc = SharedMemory.Allocate<float>(LsGroup * LsKeys / LsMinLanes);     // [query][key] scores (1 KB)
+
+        var qr = new float[RegTileD];
+        var acc = new float[RegTileD];
+        for (int d = 0; d < RegTileD; d++) { qr[d] = Q[qBase + myDim + d]; acc[d] = 0f; }
+        float runningMax = -1e10f, runningSum = 0f;
+
+        for (int k0 = 0; k0 < SKV; k0 += LsKeys)
+        {
+            // 1. this lane's partial dots for the tile (keys past the end read the last key; their scores are masked in step 2)
+            for (int j = 0; j < LsKeys; j++)
+            {
+                int kBase = kvHeadBase + Math.Min(k0 + j, SKV - 1) * kvTokenStride;
+                float pd = 0f;
+                for (int d = 0; d < RegTileD; d++)
+                    pd = float.MultiplyAddEstimate(qr[d], PrecisionConvert.ConvertToSingle(K[kBase + d]), pd);
+                part[tid * LsKeys + j] = pd;
+            }
+            Group.Barrier();
+            // 2. the tile's scores: one thread per (query, key) sums that query's lanes
+            for (int i = tid; i < qpg * LsKeys; i += LsGroup)
+            {
+                int q = i / LsKeys, j = i - q * LsKeys;
+                float s = 0f;
+                for (int u = 0; u < nLanes; u++) s += part[(q * nLanes + u) * LsKeys + j];
+                int rq = Grid.IdxX * qpg + q;
+                int qPos = kvOffset + (rq < BH * SQ ? rq : 0) % SQ;
+                int kv = k0 + j;
+                int causalOk = 1 - (causal & ((qPos - kv) >> 31) & 1);
+                int windowOk = ((qPos - window - kv) >> 31) & 1;
+                int inRange = ((kv - SKV) >> 31) & 1;
+                int valid = causalOk & windowOk & inRange;
+                sc[i] = s * scale * valid + -1e30f * (1 - valid);
+            }
+            Group.Barrier();
+            // 3. tile-wise online softmax: one rescale, then the tile's weights into the 16 accumulators
+            float m = -1e30f;
+            for (int j = 0; j < LsKeys; j++) m = MathF.Max(m, sc[qlC * LsKeys + j]);
+            float newMax = MathF.Max(runningMax, m);
+            float correction = MathF.Exp(runningMax - newMax);
+            runningSum *= correction;
+            for (int d = 0; d < RegTileD; d++) acc[d] *= correction;
+            for (int j = 0; j < LsKeys; j++)
+            {
+                float w = MathF.Exp(sc[qlC * LsKeys + j] - newMax);
+                runningSum += w;
+                int vBase = kvHeadBase + Math.Min(k0 + j, SKV - 1) * kvTokenStride;
+                for (int d = 0; d < RegTileD; d++)
+                    acc[d] = float.MultiplyAddEstimate(w, PrecisionConvert.ConvertToSingle(V[vBase + d]), acc[d]);
+            }
+            runningMax = newMax;
+            // no third barrier: the next tile writes `part` (read only before barrier 2) and writes `sc` only after its own barrier 1, which every
+            // thread reaches after finishing step 3 here
+        }
+
+        if (sinkCount > 0)
+        {
+            float sink = sinks[bh % sinkCount];
+            float newMax = MathF.Max(runningMax, sink);
+            float correction = MathF.Exp(runningMax - newMax);
+            runningSum = runningSum * correction + MathF.Exp(sink - newMax);
+            for (int d = 0; d < RegTileD; d++) acc[d] *= correction;
+        }
+
+        float inv = 1f / (runningSum + 1e-10f);
+        if (active)
+            for (int d = 0; d < RegTileD; d++)
+                output[oBase + myDim + d] = acc[d] * inv;
     }
 
     /// <summary>Warp-cooperative REGISTER per-query attention (opt-in GGUF_ATTN_REG, CUDA-first). T = D/RegTileD
