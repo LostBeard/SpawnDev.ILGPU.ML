@@ -87,7 +87,9 @@ public abstract partial class MLTestBase
         using var fused = new Kernels.FusedDequantMatMul(accelerator);
         if (!fused.CanShuffle32) throw new UnsupportedTestException("32-lane warp shuffles (the one-row kernel it must equal is the shuffle kernel)");
         bool? shuffleSaved = Kernels.FusedDequantMatMul.Q4KVecShuffle;
+        bool tcSaved = Kernels.FusedDequantMatMul.MmvTensorCores;
         Kernels.FusedDequantMatMul.Q4KVecShuffle = true;
+        Kernels.FusedDequantMatMul.MmvTensorCores = false;      // the float rows kernel (the tensor-core one has its own test)
         var notes = new List<string>();
         try
         {
@@ -145,8 +147,100 @@ public abstract partial class MLTestBase
                 notes.Add($"{type} K={K} N={N}: {rowsName} M=2..{MaxM} bitwise = {oneName} per row");
             }
         }
-        finally { Kernels.FusedDequantMatMul.Q4KVecShuffle = shuffleSaved; }
+        finally { Kernels.FusedDequantMatMul.Q4KVecShuffle = shuffleSaved; Kernels.FusedDequantMatMul.MmvTensorCores = tcSaved; }
         return string.Join("; ", notes);
+    });
+
+    /// <summary>
+    /// The few-row tensor-core Q4_K GEMV (<see cref="Kernels.MmvKQuant"/>, CUDA sm_80+) at M = 2..8 against the float64 oracle, with the one-row float kernel
+    /// as the accuracy yardstick: its worst error over sum |x w| must stay within 2x the float kernel's (pre-registered: the operands are exact nibbles and
+    /// ~22-bit activations, so it should match the float path, not the f16 prefill GEMM). Shapes that do not fill the last group, K over one and many super-blocks.
+    /// </summary>
+    [TestMethod]
+    public async Task Gemv_Q4KMmvTensorCores_MatchesOracle() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.Cuda) throw new UnsupportedTestException("CUDA tensor cores");
+        if (!Kernels.CudaCaps.TensorCores(accelerator)) throw new UnsupportedTestException("sm_80+ tensor cores");
+        var type = GGMLType.Q4_K;
+        using var fused = new Kernels.FusedDequantMatMul(accelerator);
+        var notes = new List<string>();
+        foreach (var (K, N) in new[] { (4096, 203), (256, 9), (2048, 3072), (12288, 40) })
+        {
+            var rng = new Random(29 + K + N);
+            int bytesPerRow = RowBytes(type, K);
+            var weightBytes = new byte[N * bytesPerRow];
+            var wRows = new float[N][];
+            for (int n = 0; n < N; n++)
+            {
+                var rowBytes = MakeBlocks(type, K, rng);
+                Buffer.BlockCopy(rowBytes, 0, weightBytes, n * bytesPerRow, bytesPerRow);
+                wRows[n] = ReferenceDequant(type, rowBytes, K);
+            }
+            const int MaxM = Kernels.FusedDequantMatMul.RowsMax;
+            var input = new float[MaxM * K];
+            // real activations' ranges, per 32-value block: most in [-1, 1], some past f16's 65504 (Qwen's SwiGLU outputs: the first version overflowed
+            // there and gave garbage on qwen3:8b while uniform [-1, 1] inputs passed), some tiny (f16 subnormals), and outlier channels in a small block
+            for (int i = 0; i < input.Length; i++)
+            {
+                int b = i / 32;
+                double u = rng.NextDouble() * 2 - 1;
+                input[i] = (float)(b % 7 == 3 ? u * 2e5 : b % 7 == 5 ? u * 3e-7 : b % 11 == 4 && (i & 31) == 9 ? 9e4 : u);
+            }
+            using var weightBuf = AllocatePadded(accelerator, weightBytes);
+            using var inputBuf = accelerator.Allocate1D(input);
+            using var outBuf = accelerator.Allocate1D<float>((long)MaxM * N);
+            using var oneBuf = accelerator.Allocate1D<float>(N);
+            double Err(float[] got, int m, int n)
+            {
+                double s = 0, sa = 0;
+                for (int k = 0; k < K; k++) { s += (double)input[m * K + k] * wRows[n][k]; sa += Math.Abs((double)input[m * K + k] * wRows[n][k]); }
+                return Math.Abs(got[n] - s) / Math.Max(sa, 1e-30);
+            }
+            // the yardstick: the one-row float kernel's worst error over all 8 rows
+            double floatWorst = 0;
+            for (int m = 0; m < MaxM; m++)
+            {
+                fused.ForwardRows(inputBuf.View.SubView((long)m * K, K), weightBuf.View, oneBuf.View, 1, K, N, type);
+                await accelerator.SynchronizeAsync();
+                var one = await oneBuf.CopyToHostAsync<float>(0, N);
+                for (int n = 0; n < N; n++) floatWorst = Math.Max(floatWorst, Err(one, m, n));
+            }
+            double tcWorst = 0;
+            // every K split (warps a group 1..8, and the launch's own choice): 2 / 3 warps hold fewer threads than the reduction's 128 sums (the
+            // first version left outputs unwritten there; only qwen3:8b's gate|up shape took 2 warps)
+            try
+            {
+                foreach (int nw in new[] { 0, 1, 2, 3, 5, 8 })
+                {
+                    Kernels.FusedDequantMatMul.MmvForceWarps = nw;
+                    foreach (int M in nw == 0 ? new[] { 2, 3, 5, 8 } : new[] { 3, 8 })
+                    {
+                        outBuf.MemSetToZero();
+                        fused.ForwardRows(inputBuf.View.SubView(0, (long)M * K), weightBuf.View, outBuf.View, M, K, N, type);
+                        string r = fused.LastRowsKernel;
+                        await accelerator.SynchronizeAsync();
+                        var got = await outBuf.CopyToHostAsync<float>(0, (long)M * N);
+                        if (r != "q4k-mmv-tc") throw new Exception($"K={K} N={N} M={M}: ran on '{r}', not 'q4k-mmv-tc'");
+                        for (int m = 0; m < M; m++)
+                        {
+                            var row = got.AsSpan(m * N, N).ToArray();
+                            for (int n = 0; n < N; n++)
+                            {
+                                double e = Err(row, m, n);
+                                if (!(e <= 1e-5)) throw new Exception($"K={K} N={N} M={M} warps {nw}: output [{m}, {n}] off by {e:E2} of sum |x w| (got {row[n]})");
+                                tcWorst = Math.Max(tcWorst, e);
+                            }
+                        }
+                    }
+                }
+            }
+            finally { Kernels.FusedDequantMatMul.MmvForceWarps = 0; }
+            notes.Add($"K={K} N={N}: tensor cores {tcWorst:E2}, float kernel {floatWorst:E2} (of sum |x w|)");
+            if (!(tcWorst <= Math.Max(2 * floatWorst, 1e-6))) throw new Exception(string.Join("; ", notes));
+        }
+        var line = string.Join("; ", notes);
+        Console.WriteLine("[MmvTC] " + line);
+        return line;
     });
 
     /// <summary>

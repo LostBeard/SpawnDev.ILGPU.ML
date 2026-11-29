@@ -2856,6 +2856,21 @@ public class FusedDequantMatMul : IDisposable
             LastRowsKernel = shuffle ? "q4k-vec-shuffle" : "q4k-vec";
             return;
         }
+        if (M > 1 && type == GGMLType.Q4_K && !ForceGenericRows && MmvTensorCores && (MmvOnlyN == 0 || MmvOnlyN == N) && K % 256 == 0 && CudaCaps.TensorCores(_accelerator)
+            && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & 15) == 0)
+        {
+            // few rows on the tensor cores: a weight decoded once for all rows (MmvKQuant)
+            long hw = 8L * K / 2, nbk = 8L * K / 32;
+            var hiB = GrowScratch(ref _mmvHi, hw); var loB = GrowScratch(ref _mmvLo, hw); var sumB = GrowScratch(ref _mmvSums, nbk); var sclB = GrowScratch(ref _mmvScl, nbk);
+            var sums = sumB.View.SubView(0, nbk).Cast<uint, float>(); var scl = sclB.View.SubView(0, nbk).Cast<uint, float>();
+            _mmvSplit ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<uint, Stride1D.Dense>, ArrayView1D<uint, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(MmvKQuant.SplitImpl);
+            _mmvSplit((int)hw, input.SubView(0, (long)M * K), hiB.View.SubView(0, hw), loB.View.SubView(0, hw), sums, scl, M, K);
+            _mmvQ4K ??= _accelerator.LoadStreamKernel<ArrayView<W16>, ArrayView<W16>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MmvKQuant.Q4KImpl);
+            _mmvQ4K(new KernelConfig((N + MmvKQuant.Cols - 1) / MmvKQuant.Cols, MmvKQuant.WarpsFor(N, K) * 32), weightQuant.BaseView.Cast<W16>(),
+                hiB.View.SubView(0, hw).BaseView.Cast<W16>(), loB.View.SubView(0, hw).BaseView.Cast<W16>(), sums, scl, output, M, K, N);
+            LastRowsKernel = "q4k-mmv-tc";
+            return;
+        }
         if (M > 1 && type == GGMLType.Q4_K && !ForceGenericRows && Q4KVec && RowsVec && K % 256 == 0 && (Q4KVecShuffle ?? _accelerator.AcceleratorType == AcceleratorType.Cuda) && CanShuffle32
             && (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) == 0 && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & 15) == 0)
         {
@@ -2886,6 +2901,18 @@ public class FusedDequantMatMul : IDisposable
     /// to the one-row kernel) where the one-row shuffle kernel runs (CUDA by default). Env GGUF_ROWS_VEC=0 is the A/B (the word-wise rows kernel).
     /// </summary>
     public static bool RowsVec = Environment.GetEnvironmentVariable("GGUF_ROWS_VEC") != "0";
+    /// <summary>
+    /// M = 2..<see cref="RowsMax"/> Q4_K rows on the tensor cores (<see cref="MmvKQuant"/>, CUDA sm_80+): the weights decoded once for every row, at the float
+    /// kernels' accuracy (exact nibbles, activations split hi + lo). Env GGUF_MMV_TC=0 is the A/B.
+    /// </summary>
+    public static bool MmvTensorCores = Environment.GetEnvironmentVariable("GGUF_MMV_TC") != "0";
+    /// <summary>Diagnostics: <see cref="MmvTensorCores"/> only for products N outputs wide (0 = all), to bisect a model's matrices.</summary>
+    public static int MmvOnlyN;
+    /// <summary>Tuning (benchmarks): <see cref="MmvTensorCores"/>' warps a group, 1..8, 0 = chosen from the grid size (env GGUF_MMV_WARPS).</summary>
+    public static int MmvForceWarps { get => MmvKQuant.ForceWarps; set => MmvKQuant.ForceWarps = value; }
+    private MemoryBuffer1D<uint, Stride1D.Dense>? _mmvHi, _mmvLo, _mmvSums, _mmvScl;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<uint, Stride1D.Dense>, ArrayView1D<uint, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _mmvSplit;
+    private Action<KernelConfig, ArrayView<W16>, ArrayView<W16>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>? _mmvQ4K;
     private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>? _gemvRowsQ4KVec;
     private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>? _gemvRowsQ6Split;
     /// <summary>A/B switch (env GGUF_GEMV_ROWS_GENERIC=1): <see cref="ForwardRows"/> on its per-element kernel for every type instead of the word-wise Q8_0 / Q4_K / Q6_K ones.</summary>
@@ -4505,6 +4532,7 @@ public class FusedDequantMatMul : IDisposable
     {
         _scratchA16?.Dispose(); _scratchA16 = null;
         _scratchW16?.Dispose(); _scratchW16 = null;
+        _mmvHi?.Dispose(); _mmvHi = null; _mmvLo?.Dispose(); _mmvLo = null; _mmvSums?.Dispose(); _mmvSums = null; _mmvScl?.Dispose(); _mmvScl = null;
         _scratchA16Lo?.Dispose(); _scratchA16Lo = null;
         _q8Qs?.Dispose(); _q8Qs = null;
         _s8Part?.Dispose(); _s8Part = null; _f16Part?.Dispose(); _f16Part = null; _kqPart?.Dispose(); _kqPart = null;

@@ -79,6 +79,43 @@ public abstract partial class MLTestBase
             return s.Elapsed.TotalMilliseconds / 16;
         }
         double tStep = await StepMs(target), dStep = await StepMs(draft), v1 = await VerifyMs(1), v3 = await VerifyMs(3), v5 = await VerifyMs(5), v7 = await VerifyMs(7);
+        // the check's logits against decode steps over the same 3 tokens (row r of the check = the step after token r), tensor-core few-row GEMVs on and off
+        async Task<string> CheckVsSteps(bool tc)
+        {
+            bool saved = SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.MmvTensorCores;
+            SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.MmvTensorCores = tc;
+            try
+            {
+                var toks = new[] { plain[0], plain[1], plain[2] };
+                await target.PrefillAsync(prompt);
+                var chk = await target.VerifyAsync(toks);
+                var cl = await target.ReadLogitsAsync();
+                await target.PrefillAsync(prompt);
+                double worst = 0; var steps = new int[3];
+                for (int r = 0; r < 3; r++)
+                {
+                    await target.StepAsync(new[] { toks[r] });
+                    steps[r] = await target.SampleAsync(0, 1f, Random.Shared);
+                    var sl = await target.ReadLogitsAsync();
+                    double num = 0, den = 0;
+                    for (int v = 0; v < target.Vocab; v++) { double d = cl[r * target.Vocab + v] - sl[v]; num += d * d; den += (double)sl[v] * sl[v]; }
+                    worst = Math.Max(worst, Math.Sqrt(num / Math.Max(den, 1e-30)));
+                }
+                return $"tc {(tc ? "on" : "off")}: check [{string.Join(",", chk)}] steps [{string.Join(",", steps)}] logits rel-rms {worst:E2}";
+            }
+            finally { SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.MmvTensorCores = saved; }
+        }
+        Console.WriteLine($"[SpecBench] check vs steps: {await CheckVsSteps(false)} | {await CheckVsSteps(true)}");
+        // bisect: the tensor-core few-row GEMV on one matrix width at a time, and the model's Q4_K matrix widths for reference
+        var q4kWidths = target.Model.Tensors.Where(t => t.Name.StartsWith("blk.0.") && t.Type == SpawnDev.ILGPU.ML.GGUF.GGMLType.Q4_K)
+            .Select(t => $"{t.Name[6..]} {t.Dimensions[0]}x{t.Dimensions[1]}");
+        Console.WriteLine($"[SpecBench] blk.0 Q4_K: {string.Join(", ", q4kWidths)}");
+        foreach (int width in new[] { 6144, 5120, 4096, 1024, 24576, 12288 })
+        {
+            SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.MmvOnlyN = width;
+            Console.WriteLine($"[SpecBench] only N={width}: {await CheckVsSteps(true)}");
+        }
+        SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.MmvOnlyN = 0;
         // where a check's time goes, 1 row against 4 (synchronised per kernel: the shares matter)
         async Task<string> Profile(int rows)
         {
