@@ -6,10 +6,11 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 - **Lane-split attention** (`FusedAttentionKernel`, no warp shuffles): heads of 128..2048 on devices the register kernel does not run on (OpenCL; WebGPU
   without 32-lane subgroups; CPU, Wasm) now take the register kernel's layout (D / 16 lanes a query, 16 dims each in registers, every lane busy) with
-  the cross-lane dot summed through shared memory 16 keys at a time, instead of the per-query kernel (a thread a query, at most 8 a group). RTX 4070,
-  4096 x 4096 tokens, one head of 512 (FLUX's VAE tile): 76-77 ms on CUDA / OpenCL / WebGPU vs 679 / 460 / 336 ms per-query; level with WebGPU's register
-  kernel (76.9 ms); CUDA keeps its register kernel (21.2 ms). Within 2.5e-7 of float64 on every backend (`FusedAttention_WideHeads_PerQueryMatchesFloat64`);
-  env GGUF_ATTN_LANESPLIT=0 turns it off.
+  the cross-lane dot summed through shared memory 16 keys at a time, instead of the per-query kernel (a thread a query, at most 8 a group). Float32 with
+  16-byte-aligned views loads Q / K / V 128 bits at a time (bit-identical to the scalar loads). RTX 4070, 4096 x 4096 tokens, one head of 512 (FLUX's VAE
+  tile): OpenCL 19.2 ms (per-query 543), CUDA 20.6 (its register kernel 21.2, which stays first), WebGPU 77.5 (per-query 397; its register kernel 77.6).
+  Within 2.5e-7 of float64 on every backend (`FusedAttention_WideHeads_PerQueryMatchesFloat64`); env GGUF_ATTN_LANESPLIT=0 / GGUF_ATTN_LANESPLIT_VEC4=0
+  turn it / its 128-bit loads off.
 
 ## 5.8.41 - 2026-11-28 - FLUX 3 Klein VAE hang on AMD GCN (WebGPU) fixed; SpawnDev.ILGPU 5.4.57
 

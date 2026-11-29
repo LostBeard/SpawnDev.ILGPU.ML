@@ -19,7 +19,7 @@ public abstract partial class MLTestBase
     public async Task FusedAttention_WideHeads_PerQueryMatchesFloat64() => await RunTest(async accelerator =>
     {
         if (accelerator.AcceleratorType == AcceleratorType.WebGL) throw new UnsupportedTestException("WebGL has no workgroup shared memory: neither shuffle-free kernel runs there");
-        bool regWas = FusedAttentionKernel.EnableRegisterAttention, pqWas = FusedAttentionKernel.DisablePerQuery, lsWas = FusedAttentionKernel.EnableLaneSplitAttention;
+        bool regWas = FusedAttentionKernel.EnableRegisterAttention, pqWas = FusedAttentionKernel.DisablePerQuery, lsWas = FusedAttentionKernel.EnableLaneSplitAttention, ls4Was = FusedAttentionKernel.EnableLaneSplitVec4;
         var lines = new List<string>(); double worst = 0;
         try
         {
@@ -60,6 +60,24 @@ public abstract partial class MLTestBase
                 return e;
             }
 
+            // the lane-split kernel's F32 route (128-bit loads) against its scalar-load form: the same MAC order, so bit-identical
+            {
+                const int H = 2, SQ = 37, SK = 53, D = 512;
+                var q = R(H * SQ * D); var k = R(H * SK * D); var v = R(H * SK * D);
+                using var qb = accelerator.Allocate1D(q); using var kb = accelerator.Allocate1D(k); using var vb = accelerator.Allocate1D(v);
+                using var o1 = accelerator.Allocate1D<float>(H * SQ * D); using var o2 = accelerator.Allocate1D<float>(H * SQ * D);
+                bool vecWas = FusedAttentionKernel.EnableLaneSplitVec4;
+                FusedAttentionKernel.EnableLaneSplitAttention = true;
+                FusedAttentionKernel.EnableLaneSplitVec4 = true; fa.Forward(qb.View, kb.View, vb.View, o1.View, H, SQ, SK, D);
+                FusedAttentionKernel.EnableLaneSplitVec4 = false; fa.Forward(qb.View, kb.View, vb.View, o2.View, H, SQ, SK, D);
+                FusedAttentionKernel.EnableLaneSplitVec4 = vecWas;
+                await accelerator.SynchronizeAsync();
+                var a = await o1.View.CopyToHostAsync(); var b = await o2.View.CopyToHostAsync();
+                int diff = 0; for (int i = 0; i < a.Length; i++) if (BitConverter.SingleToInt32Bits(a[i]) != BitConverter.SingleToInt32Bits(b[i])) diff++;
+                lines.Add($"lane-split vec4 vs scalar loads: {diff} of {a.Length} values differ");
+                Ur_Expect(diff == 0, $"lane-split vec4 route differs from the scalar-load form in {diff} values");
+            }
+
             foreach (bool laneSplit in new[] { true, false })
             {
                 FusedAttentionKernel.EnableLaneSplitAttention = laneSplit;
@@ -92,8 +110,9 @@ public abstract partial class MLTestBase
                 async Task<string> Row(int N, int D, bool perElement)
                 {
                     FusedAttentionKernel.EnableLaneSplitAttention = true; double tLs = await Time(N, D);
+                    FusedAttentionKernel.EnableLaneSplitVec4 = false; double tLsS = await Time(N, D); FusedAttentionKernel.EnableLaneSplitVec4 = true;
                     FusedAttentionKernel.EnableLaneSplitAttention = false; double tPq = await Time(N, D);
-                    string line = $"{N} x {N}, D {D}: lane-split {tLs:F1} ms, per-query {tPq:F1} ms";
+                    string line = $"{N} x {N}, D {D}: lane-split {tLs:F1} ms (scalar loads {tLsS:F1}), per-query {tPq:F1} ms";
                     if (regHere) { FusedAttentionKernel.EnableRegisterAttention = true; double tReg = await Time(N, D); FusedAttentionKernel.EnableRegisterAttention = false; line += $", register {tReg:F1} ms"; }
                     if (perElement) { FusedAttentionKernel.DisablePerQuery = true; double tEl = await Time(N, D); FusedAttentionKernel.DisablePerQuery = pqWas; line += $", per-element {tEl:F1} ms"; }
                     return line;
@@ -102,7 +121,7 @@ public abstract partial class MLTestBase
                 lines.Add("FLUX VAE tile " + await Row(4096, 512, false));
             }
         }
-        finally { FusedAttentionKernel.EnableRegisterAttention = regWas; FusedAttentionKernel.DisablePerQuery = pqWas; FusedAttentionKernel.EnableLaneSplitAttention = lsWas; }
+        finally { FusedAttentionKernel.EnableRegisterAttention = regWas; FusedAttentionKernel.DisablePerQuery = pqWas; FusedAttentionKernel.EnableLaneSplitAttention = lsWas; FusedAttentionKernel.EnableLaneSplitVec4 = ls4Was; }
         string all = $"{accelerator.AcceleratorType}: " + string.Join("; ", lines);
         Console.WriteLine("[WideHead] " + all);
         Ur_Expect(worst < 2e-6, all);   // fp32 sums of up to 53 keys x 512 dims; the kernels' online softmax vs float64

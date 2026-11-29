@@ -49,6 +49,8 @@ public class FusedAttentionKernel : IDisposable
     private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>,
         ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>? _perQueryRegisterF32Kernel;
+    private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>,
+        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int>? _laneSplitF32Kernel;
 
     // Dummy 1-element sinks buffer for the no-sinks case (the kernel always takes a sinks view but only
     // reads it when sinkCount > 0). gpt-oss/OpenAI-MoE attention passes real per-head sink logits.
@@ -185,6 +187,8 @@ public class FusedAttentionKernel : IDisposable
     private const int LsGroup = 128;
     /// <summary>Keys a tile of the lane-split kernel: each lane's partial dots for this many keys go through shared memory per pair of barriers.</summary>
     private const int LsKeys = 16;
+    /// <summary>Row stride (floats) of the lane-split kernel's [key][thread] partial-dot array: one float of padding so step 2's reads spread over the banks.</summary>
+    private const int LsPartStride = LsGroup + 1;
     /// <summary>Fewest lanes a query (D / RegTileD) the lane-split kernel takes; bounds its score array to LsGroup * LsKeys / LsMinLanes floats.</summary>
     private const int LsMinLanes = 8;
     /// <summary>
@@ -192,6 +196,8 @@ public class FusedAttentionKernel : IDisposable
     /// without subgroups, Intel's 8..32, llvmpipe). On by default; env GGUF_ATTN_LANESPLIT=0 turns it off (the per-query kernel then takes those heads).
     /// </summary>
     public static bool EnableLaneSplitAttention = Environment.GetEnvironmentVariable("GGUF_ATTN_LANESPLIT") != "0";
+    /// <summary>The lane-split kernel's F32 route with 128-bit K / V / Q loads (16-byte-aligned float views); off = the scalar-load generic form (A/B; env GGUF_ATTN_LANESPLIT_VEC4=0).</summary>
+    public static bool EnableLaneSplitVec4 = Environment.GetEnvironmentVariable("GGUF_ATTN_LANESPLIT_VEC4") != "0";
     private bool UseLaneSplit(int headDim) => EnableLaneSplitAttention && headDim % RegTileD == 0 && headDim / RegTileD >= LsMinLanes
         && headDim / RegTileD <= LsGroup && _accelerator.MaxNumThreadsPerGroup >= LsGroup && _accelerator.AcceleratorType != AcceleratorType.WebGL;
 
@@ -451,6 +457,24 @@ public class FusedAttentionKernel : IDisposable
         // per-query kernel below runs PQGroup (8) or fewer threads a group, so most of a 32- or 64-wide warp idles; see FusedAttentionLaneSplitImpl.
         if (UseLaneSplit(headDim))
         {
+            int lsQ = LsGroup / (headDim / RegTileD);
+            int lsB = (nHeads * seqQ + lsQ - 1) / lsQ;
+            // F32 with 16-byte-aligned views: the same kernel with 128-bit K / V / Q loads (as the register kernel's F32 route)
+            if (EnableLaneSplitVec4 && typeof(T) == typeof(float)
+                && (((IContiguousArrayView)Q.BaseView).IndexInBytes & 15) == 0
+                && (((IContiguousArrayView)K.BaseView).IndexInBytes & 15) == 0
+                && (((IContiguousArrayView)V.BaseView).IndexInBytes & 15) == 0)
+            {
+                _laneSplitF32Kernel ??= _accelerator.LoadStreamKernel<
+                    ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>,
+                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int>(FusedAttentionLaneSplitF32Impl);
+                _laneSplitF32Kernel(new KernelConfig(lsB, LsGroup),
+                    Q.BaseView.Cast<Vec4LoadMatMul.F4>(),
+                    ((ArrayView1D<float, Stride1D.Dense>)(object)K).BaseView.Cast<Vec4LoadMatMul.F4>(),
+                    ((ArrayView1D<float, Stride1D.Dense>)(object)V).BaseView.Cast<Vec4LoadMatMul.F4>(),
+                    output, sinksView, paramsView, seqKV);
+                return;
+            }
             if (!_laneSplitKernels.TryGetValue(typeof(T), out var ls))
                 _laneSplitKernels[typeof(T)] = ls = _accelerator.LoadStreamKernel<
                     ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>,
@@ -819,7 +843,11 @@ public class FusedAttentionKernel : IDisposable
         int myDim = (t < nLanes ? t : 0) * RegTileD;
         int kvHeadBase = kvHead * kvHeadStride + myDim;
 
-        var part = SharedMemory.Allocate<float>(LsGroup * LsKeys);                 // [thread][key] partial dots (8 KB)
+        // [key][thread] partial dots, rows padded by one float (LsPartStride): step 1's writes (consecutive threads, one key) hit consecutive banks, and
+        // step 2's reads (thread (q, j) walks u) land on bank (j + u) % 32, two-way at worst. The [thread][key] layout this replaced put 32 threads'
+        // writes on 2 banks (stride 16 floats): a 16-way conflict on every one of a tile's 16 writes. MEASURED 2026-11-28 (RTX 4070): no change in time
+        // (scalar-load form 74-77 ms on the 4096 x 4096, D 512 tile either way); kept because it costs nothing. The win was the F32 route's 128-bit loads.
+        var part = SharedMemory.Allocate<float>(LsKeys * LsPartStride);           // 8.06 KB
         var sc = SharedMemory.Allocate<float>(LsGroup * LsKeys / LsMinLanes);     // [query][key] scores (1 KB)
 
         var qr = new float[RegTileD];
@@ -836,7 +864,7 @@ public class FusedAttentionKernel : IDisposable
                 float pd = 0f;
                 for (int d = 0; d < RegTileD; d++)
                     pd = float.MultiplyAddEstimate(qr[d], PrecisionConvert.ConvertToSingle(K[kBase + d]), pd);
-                part[tid * LsKeys + j] = pd;
+                part[j * LsPartStride + tid] = pd;
             }
             Group.Barrier();
             // 2. the tile's scores: one thread per (query, key) sums that query's lanes
@@ -844,7 +872,8 @@ public class FusedAttentionKernel : IDisposable
             {
                 int q = i / LsKeys, j = i - q * LsKeys;
                 float s = 0f;
-                for (int u = 0; u < nLanes; u++) s += part[(q * nLanes + u) * LsKeys + j];
+                int row = j * LsPartStride + q * nLanes;
+                for (int u = 0; u < nLanes; u++) s += part[row + u];
                 int rq = Grid.IdxX * qpg + q;
                 int qPos = kvOffset + (rq < BH * SQ ? rq : 0) % SQ;
                 int kv = k0 + j;
@@ -873,6 +902,125 @@ public class FusedAttentionKernel : IDisposable
             runningMax = newMax;
             // no third barrier: the next tile writes `part` (read only before barrier 2) and writes `sc` only after its own barrier 1, which every
             // thread reaches after finishing step 3 here
+        }
+
+        if (sinkCount > 0)
+        {
+            float sink = sinks[bh % sinkCount];
+            float newMax = MathF.Max(runningMax, sink);
+            float correction = MathF.Exp(runningMax - newMax);
+            runningSum = runningSum * correction + MathF.Exp(sink - newMax);
+            for (int d = 0; d < RegTileD; d++) acc[d] *= correction;
+        }
+
+        float inv = 1f / (runningSum + 1e-10f);
+        if (active)
+            for (int d = 0; d < RegTileD; d++)
+                output[oBase + myDim + d] = acc[d] * inv;
+    }
+
+    /// <summary>F32 form of <see cref="FusedAttentionLaneSplitImpl{T}"/> with 128-bit Q / K / V loads (<see cref="Vec4LoadMatMul.F4"/> via AsAligned16,
+    /// views cast host-side as for <see cref="FusedAttentionPerQueryRegisterF32Impl"/>): 4 loads a 16-dim tile instead of 16, the same MAC order, so the
+    /// output is bit-identical to the generic form at T = float. Every float offset used is a multiple of 4 (D % 16 == 0, myDim = t * 16, D-multiple strides).</summary>
+    private static void FusedAttentionLaneSplitF32Impl(
+        ArrayView<Vec4LoadMatMul.F4> Q4,
+        ArrayView<Vec4LoadMatMul.F4> K4,
+        ArrayView<Vec4LoadMatMul.F4> V4,
+        ArrayView1D<float, Stride1D.Dense> output,
+        ArrayView1D<float, Stride1D.Dense> sinks,
+        ArrayView1D<int, Stride1D.Dense> p,
+        int SKV)
+    {
+        int BH = p[0], SQ = p[1], D = p[3];
+        float scale = Interop.IntAsFloat((uint)p[4]);
+        int causal = p[5], window = p[6], kvOffset = p[7], gqaGroup = p[8], sinkCount = p[9], kvStride = p[10];
+
+        int tid = Group.IdxX;
+        int nLanes = D / RegTileD;
+        int qpg = LsGroup / nLanes;
+        int ql = tid / nLanes, t = tid % nLanes;
+        int qlC = ql < qpg ? ql : 0;
+        int rawQuery = Grid.IdxX * qpg + ql;
+        bool active = ql < qpg && rawQuery < BH * SQ;
+        int query = active ? rawQuery : 0;
+
+        int sq = query % SQ, bh = query / SQ, kvHead = bh / gqaGroup;
+        int hBase = (bh * SQ + sq) * D, sBase = (sq * BH + bh) * D;
+        int qBase = p[12] == 1 ? sBase : hBase;
+        int oBase = p[11] == 1 ? sBase : hBase;
+        int kvHeadStride = p[13] == 1 ? D : kvStride;
+        int kvTokenStride = p[13] == 1 ? (BH / gqaGroup) * D : D;
+        int myDim = t * RegTileD;
+        int kvHeadBase = kvHead * kvHeadStride + myDim;
+
+        var part = SharedMemory.Allocate<float>(LsKeys * LsPartStride);
+        var sc = SharedMemory.Allocate<float>(LsGroup * LsKeys / LsMinLanes);
+
+        var qr = new float[RegTileD];
+        var acc = new float[RegTileD];
+        int qOff4 = (qBase + myDim) >> 2;
+        for (int i = 0; i < RegTileD / 4; i++)
+        {
+            var qv = Q4.AsAligned16()[qOff4 + i];
+            qr[i * 4 + 0] = qv.A; qr[i * 4 + 1] = qv.B; qr[i * 4 + 2] = qv.C; qr[i * 4 + 3] = qv.D;
+        }
+        for (int d = 0; d < RegTileD; d++) acc[d] = 0f;
+        float runningMax = -1e10f, runningSum = 0f;
+
+        for (int k0 = 0; k0 < SKV; k0 += LsKeys)
+        {
+            for (int j = 0; j < LsKeys; j++)
+            {
+                int kBase4 = (kvHeadBase + Math.Min(k0 + j, SKV - 1) * kvTokenStride) >> 2;
+                float pd = 0f;
+                for (int i = 0; i < RegTileD / 4; i++)
+                {
+                    var k4 = K4.AsAligned16()[kBase4 + i];
+                    pd = float.MultiplyAddEstimate(qr[i * 4 + 0], k4.A, pd);
+                    pd = float.MultiplyAddEstimate(qr[i * 4 + 1], k4.B, pd);
+                    pd = float.MultiplyAddEstimate(qr[i * 4 + 2], k4.C, pd);
+                    pd = float.MultiplyAddEstimate(qr[i * 4 + 3], k4.D, pd);
+                }
+                part[j * LsPartStride + tid] = pd;
+            }
+            Group.Barrier();
+            for (int i = tid; i < qpg * LsKeys; i += LsGroup)
+            {
+                int q = i / LsKeys, j = i - q * LsKeys;
+                float s = 0f;
+                int row = j * LsPartStride + q * nLanes;
+                for (int u = 0; u < nLanes; u++) s += part[row + u];
+                int rq = Grid.IdxX * qpg + q;
+                int qPos = kvOffset + (rq < BH * SQ ? rq : 0) % SQ;
+                int kv = k0 + j;
+                int causalOk = 1 - (causal & ((qPos - kv) >> 31) & 1);
+                int windowOk = ((qPos - window - kv) >> 31) & 1;
+                int inRange = ((kv - SKV) >> 31) & 1;
+                int valid = causalOk & windowOk & inRange;
+                sc[i] = s * scale * valid + -1e30f * (1 - valid);
+            }
+            Group.Barrier();
+            float m = -1e30f;
+            for (int j = 0; j < LsKeys; j++) m = MathF.Max(m, sc[qlC * LsKeys + j]);
+            float newMax = MathF.Max(runningMax, m);
+            float correction = MathF.Exp(runningMax - newMax);
+            runningSum *= correction;
+            for (int d = 0; d < RegTileD; d++) acc[d] *= correction;
+            for (int j = 0; j < LsKeys; j++)
+            {
+                float w = MathF.Exp(sc[qlC * LsKeys + j] - newMax);
+                runningSum += w;
+                int vBase4 = (kvHeadBase + Math.Min(k0 + j, SKV - 1) * kvTokenStride) >> 2;
+                for (int i = 0; i < RegTileD / 4; i++)
+                {
+                    var v4 = V4.AsAligned16()[vBase4 + i];
+                    acc[i * 4 + 0] = float.MultiplyAddEstimate(w, v4.A, acc[i * 4 + 0]);
+                    acc[i * 4 + 1] = float.MultiplyAddEstimate(w, v4.B, acc[i * 4 + 1]);
+                    acc[i * 4 + 2] = float.MultiplyAddEstimate(w, v4.C, acc[i * 4 + 2]);
+                    acc[i * 4 + 3] = float.MultiplyAddEstimate(w, v4.D, acc[i * 4 + 3]);
+                }
+            }
+            runningMax = newMax;
         }
 
         if (sinkCount > 0)
