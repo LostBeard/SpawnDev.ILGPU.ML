@@ -17,11 +17,12 @@ public sealed class SentencePieceStreamingDecoder
     private readonly List<byte> _pending = new();
     private bool _trimmedLeadingSpace;
 
-    internal SentencePieceStreamingDecoder(SentencePieceTokenizer tokenizer)
+    internal SentencePieceStreamingDecoder(SentencePieceTokenizer tokenizer, bool continuation)
     {
         _tok = tokenizer;
-        // Byte-level BPE encodes spaces explicitly (Ġ), so there is no SentencePiece leading-space marker to trim.
-        _trimmedLeadingSpace = tokenizer.ByteLevelBpe;
+        // Byte-level BPE encodes spaces explicitly (Ġ), so there is no SentencePiece leading-space marker to trim; a continuation keeps it (the space
+        // between the text already shown and this stream)
+        _trimmedLeadingSpace = tokenizer.ByteLevelBpe || continuation;
     }
 
     /// <summary>

@@ -434,12 +434,18 @@ public class SentencePieceTokenizer : ITokenizer
     /// Until 2026-11-02 this appended the vocab strings as they are: a byte-level BPE vocab (llama 3, qwen, smollm) came back in GPT-2's byte
     /// alphabet ("TheĠthreeĠprimary...Ċ") and a byte-fallback run (<c>&lt;0xHH&gt;</c>) came back as one char per byte, not as its UTF-8 glyph.
     /// </summary>
-    public string Decode(int[] tokenIds)
+    public string Decode(int[] tokenIds) => Decode(tokenIds, continuation: false);
+
+    /// <summary>
+    /// <see cref="Decode(int[])"/>; <paramref name="continuation"/>: the ids CONTINUE text already shown (a resumed reply, a second chunk), so the first
+    /// word-start marker's space is kept: it is the space between the earlier text and this one (a SentencePiece vocab only; byte-level BPE is exact either way).
+    /// </summary>
+    public string Decode(int[] tokenIds, bool continuation)
     {
         var bytes = new List<byte>();
         foreach (int id in tokenIds) bytes.AddRange(TokenToBytes(id));
         string result = System.Text.Encoding.UTF8.GetString(bytes.ToArray());
-        if (!_byteLevelBpe && result.StartsWith(' ')) result = result[1..];
+        if (!continuation && !_byteLevelBpe && result.StartsWith(' ')) result = result[1..];
         return result;
     }
 
@@ -485,7 +491,14 @@ public class SentencePieceTokenizer : ITokenizer
     /// <see cref="SentencePieceStreamingDecoder.Push"/>; it returns the incremental text delta, holding
     /// back an incomplete trailing multi-byte UTF-8 sequence until the bytes completing it arrive.
     /// </summary>
-    public SentencePieceStreamingDecoder CreateStreamingDecoder() => new SentencePieceStreamingDecoder(this);
+    public SentencePieceStreamingDecoder CreateStreamingDecoder() => new SentencePieceStreamingDecoder(this, continuation: false);
+
+    /// <summary>
+    /// <see cref="CreateStreamingDecoder()"/>; <paramref name="continuation"/>: the stream CONTINUES text already shown (SpawnDev.Hive resuming a partial
+    /// reply on another peer), so the first token's leading space is kept: on a SentencePiece vocab a fresh reply drops it, a continuation needs it
+    /// (it separates the resumed text from the partial). Byte-level BPE vocabs (llama 3, qwen, smollm) are exact either way.
+    /// </summary>
+    public SentencePieceStreamingDecoder CreateStreamingDecoder(bool continuation) => new SentencePieceStreamingDecoder(this, continuation);
 
     /// <summary>
     /// Create from GGUF model metadata.
