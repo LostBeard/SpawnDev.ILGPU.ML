@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.43</Version>
-		<PackageReleaseNotes>v5.8.43 - Model downloads retry a dropped connection in place (browser + desktop), resuming from the last durable byte instead of failing the load. For SpawnDev.Hive managed residency: ModelResidency.TryAcquireResident (a lease only on a resident model; never loads or evicts), real device sizes for GGUF chat models and LoRA adapters (IDeviceSized, 100% of the load's allocation), LoRA strength (LoraAdapterSet.Strength, both engines), and TrimAsync drops idle models on an over-budget device that reports zero free memory.</PackageReleaseNotes>
+		<Version>5.8.44</Version>
+		<PackageReleaseNotes>v5.8.44 - Content ids for model files (IModelSource.GetContentIdAsync: sha256 of the exact bytes OpenAsync returns; recorded per cache entry, from the models host's mirror manifest or hashed in JS / on disk). GenerationResult.Stats (prefill / decode timing measured inside both GGUF engines). ModelResidency.CanFit (would a model fit before it loads). OpfsModelCache.ListAsync public. AnimaKernels.ControlPicture (ComfyUI IMAGE to the 3-channel any-control LLLite picture; gated against ComfyUI within 1.4e-5).</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>

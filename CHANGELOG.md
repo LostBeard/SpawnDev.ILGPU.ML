@@ -4,6 +4,8 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+## 5.8.44 - 2026-11-29 - Content ids for model files; GenerationResult.Stats; ModelResidency.CanFit; AnimaKernels.ControlPicture
+
 - **`AnimaKernels.ControlPicture`** (Lore): the 3-channel picture of a control LLLite (ComfyUI's "any control" template, anima-lllite-any-test-like-v2) straight
   from ComfyUI's IMAGE as it is on the device, [H, W, 3] in [0, 1], to the trunk's [3, H, W] in [-1, 1] in one pass (no separate transpose; the 4-channel
   inpainting sibling is `InpaintPicture`). `AnimaLLLite` takes that file as it is (3 channels, 6 res blocks, a 64 / 32 trunk, q-only modules, all read from
