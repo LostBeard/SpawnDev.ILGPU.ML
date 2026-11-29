@@ -1,0 +1,44 @@
+# Same-device speculative decoding (GGUF batch decoder)
+
+Asked for SpawnDev.Hive (Seven's plan, "changes asked of your libraries"; my review: do same-device first, cross-device only for slow verifiers).
+A small draft model proposes k tokens; the target model checks them all in ONE forward and keeps the longest prefix that matches its own choices,
+plus its own next token. Each round costs k cheap draft steps and one target forward over k+1 rows instead of k+1 target steps.
+
+## v1: greedy, exact
+
+Greedy only, so the output is DEFINED: the speculative generation must produce exactly the target's own greedy tokens. The test is bit-exact
+token ids against a plain greedy run, which makes every bug visible (no tolerance to hide in).
+
+Round (target T and draft D at the same position p, last emitted token x):
+1. D: k greedy steps from x -> d1..dk (D at p + k).
+2. T: one forward over [x, d1, ..., dk] at positions p..p+k with logits for ALL k+1 rows; argmax per row on the device -> t0..tk
+   (t_i = T's choice after seeing x, d1..d_i).
+3. Accept j = the longest prefix with d_{i+1} == t_i for i < j; emit d1..dj, then t_j (T's own token, always correct).
+4. Rewind both to p + j + 1 (the cache rows past it hold rejected tokens; attention reads only rows below Position, a later forward overwrites them).
+   D has not seen t_j yet; its next round starts from it.
+
+## What the engine needs (GgufBatchDecoder)
+
+- **A verify forward**: k+1 tokens of sequence 0 at Position..Position+k, logits for every row (a prefill computes only the last row's today),
+  reduced to an argmax per row on the device (one small readback: k+1 ints, never k+1 x vocab floats).
+- **Rewind(position)**: Position back to an earlier row of a single live sequence (the cache is position-addressed; `_cacheIds` bookkeeping updated).
+- **Captured decode plans**: a rewind moves the cursor, which a recorded decode step (CUDA graph / WebGPU plan) must follow; check the plans key on
+  Position and re-validate after a rewind (the LoRA in-place swap bug class: Training_DecoderLora_SwapInPlace_DecodeMatchesFresh).
+
+## API
+
+`SpeculativeGenerator(GgufBatchDecoder target, GgufBatchDecoder draft, int k)` with `GenerateAsync(promptIds, maxNew, stopIds, ct)`; the two must
+share a tokenizer (checked: same vocabulary size and the same token ids for a probe string). Stats: rounds, proposed, accepted (acceptance rate),
+plus GenerationStats. Later: `GgufGenerator.CreateAsync(..., draft:)` so the pipeline and SpawnDev.AI get it without new plumbing.
+
+## Tests
+
+1. Exactness: tiny llama as target and as its own draft (acceptance 100%: every round accepts k) and with a DIFFERENT draft (a perturbed copy, low
+   acceptance): token ids identical to plain greedy in both, CUDA / OpenCL / WebGPU.
+2. Rewind alone: prefill, step 3 tokens, rewind 2, step 2 others: logits equal a fresh run of the same tokens.
+3. Speed (benchmark, not a gate): qwen2.5 0.5B draft for qwen2.5 7B target; tokens/s against plain decode, acceptance rate.
+
+## v2 (later)
+
+Sampling with the standard rejection rule (accept d with min(1, p_T(d) / p_D(d)), else resample from max(0, p_T - p_D)), which keeps the target's
+distribution exactly; needs both models' probabilities for the proposed tokens.
