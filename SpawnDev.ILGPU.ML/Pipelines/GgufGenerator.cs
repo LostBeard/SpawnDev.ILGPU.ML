@@ -40,6 +40,32 @@ public sealed record GenerationResult(string Text, int PromptTokens, int Generat
     /// tool call with &lt;|eom_id|&gt;: a training pair appends THIS id, not a guess.
     /// </summary>
     public int? StopTokenId { get; init; }
+
+    /// <summary>How long the generation took, split into prefill and decode (measured inside the engine, so it holds no time of the caller's). Null only on a
+    /// result built outside the engines.</summary>
+    public GenerationStats? Stats { get; init; }
+}
+
+/// <summary>
+/// Timing of one generation, measured inside the engine (SpawnDev.Hive keeps a running average per resident model from these).
+/// </summary>
+/// <remarks>
+/// A model's FIRST generation compiles its kernels inside the prefill, so its time to first token is no steady-state number (MEASURED 2026-11-29, tiny
+/// llama, batch decoder: 1.6 s on CUDA cold against 0.1 s for the next prefill): an average should skip it or start from the second call.
+/// </remarks>
+/// <param name="PrefillTokens">Prompt tokens prefilled this call (the prompt minus <paramref name="ReusedPrefixTokens"/>).</param>
+/// <param name="ReusedPrefixTokens">Prompt tokens whose K/V was reused from the previous request (the prefix cache).</param>
+/// <param name="TimeToFirstTokenMs">From the start of the call until the first token was known on the host: the prefill plus the first sampling step.</param>
+/// <param name="TotalMs">From the start of the call until the last token was known on the host.</param>
+/// <param name="GeneratedTokens">Tokens generated (the stop token not counted).</param>
+public sealed record GenerationStats(int PrefillTokens, int ReusedPrefixTokens, double TimeToFirstTokenMs, double TotalMs, int GeneratedTokens)
+{
+    /// <summary>The decode: everything after the first token.</summary>
+    public double DecodeMs => Math.Max(0, TotalMs - TimeToFirstTokenMs);
+    /// <summary>Prompt tokens prefilled per second (the time to first token counts as the prefill).</summary>
+    public double PrefillTokensPerSecond => TimeToFirstTokenMs > 0 ? PrefillTokens * 1000.0 / TimeToFirstTokenMs : 0;
+    /// <summary>Tokens per second after the first (the first one's step is inside the time to first token).</summary>
+    public double DecodeTokensPerSecond => DecodeMs > 0 && GeneratedTokens > 1 ? (GeneratedTokens - 1) * 1000.0 / DecodeMs : 0;
 }
 
 /// <summary>
@@ -390,6 +416,9 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
         int written = P;   // K/V rows that hold real data: the reused prefix, plus each step once it has RUN
         StopReason stop = StopReason.Length;
         int? stopTokenId = null;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        double firstTokenMs = -1;   // Stats: when step 0's token was known on the host (after its readback: the GPU work is done)
+        int prefilled = stepIds.Length;
 
         for (int step = 0; step < maxNew; step++)
         {
@@ -541,6 +570,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
             }
             }   // end !fastToken (logits path)
 
+            if (firstTokenMs < 0) firstTokenMs = clock.Elapsed.TotalMilliseconds;
             // Stop tokens (EOS + caller list) end the turn WITHOUT contributing text.
             if (next == _eosId) { stop = StopReason.Eos; stopTokenId = next; break; }
             if (stopTokenIds != null && stopTokenIds.Contains(next)) { stop = StopReason.StopToken; stopTokenId = next; break; }
@@ -554,6 +584,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
             // _inputIdsBuf / _logitsReadBuf are instance-owned — disposed in Dispose(), never per-token
         }
 
+        double totalMs = clock.Elapsed.TotalMilliseconds;
         // Flush the detokenizer + any held-back safe tail (a no-op after a stop string).
         await text.FinishAsync();
 
@@ -561,7 +592,11 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
         // reuse this turn's prompt+response as its prefix.
         RecordResident(promptIds, generated, written);
 
-        return new GenerationResult(text.Text, promptIds.Length, generated.Count, stop) { GeneratedTokenIds = generated.ToArray(), StopTokenId = stopTokenId };
+        return new GenerationResult(text.Text, promptIds.Length, generated.Count, stop)
+        {
+            GeneratedTokenIds = generated.ToArray(), StopTokenId = stopTokenId,
+            Stats = new GenerationStats(prefilled, P, firstTokenMs < 0 ? totalMs : firstTokenMs, totalMs, generated.Count),
+        };
     }
 
     /// <summary>

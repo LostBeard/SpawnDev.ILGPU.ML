@@ -61,10 +61,16 @@ internal sealed class GgufBatchTextEngine : IDisposable
         var ids = new List<int>();
         StopReason stop;
         int? stopTokenId = null;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        double firstTokenMs = -1;   // Stats: when the first token reached the host (the callback runs after its readback)
         try
         {
             await _dec.GenerateAsync(promptIds, 1, maxNew, T, topP, seed, stops, ct: ct, repetitionPenalty: penalty, repeatLastN: window,
-                reusePrefix: EnablePrefixCache && !truncated, shouldContinue: (_, token) => { produced++; ids.Add(token); return text.PushAsync(token); }, topK: topK, minP: minP, presencePenalty: presence).ConfigureAwait(false);
+                reusePrefix: EnablePrefixCache && !truncated, shouldContinue: (_, token) =>
+                {
+                    if (firstTokenMs < 0) firstTokenMs = clock.Elapsed.TotalMilliseconds;
+                    produced++; ids.Add(token); return text.PushAsync(token);
+                }, topK: topK, minP: minP, presencePenalty: presence).ConfigureAwait(false);
             int stopToken = _dec.LastStopTokens.Length > 0 ? _dec.LastStopTokens[0] : -1;
             if (stopToken >= 0 && !text.StoppedOnString) stopTokenId = stopToken;
             stop = text.StoppedOnString ? StopReason.StopString
@@ -76,8 +82,14 @@ internal sealed class GgufBatchTextEngine : IDisposable
             // as the generator: a cancelled request returns what it produced so far
             stop = StopReason.Cancelled;
         }
+        double totalMs = clock.Elapsed.TotalMilliseconds;
         await text.FinishAsync().ConfigureAwait(false);
-        return new GenerationResult(text.Text, promptIds.Length, produced, stop) { GeneratedTokenIds = ids.ToArray(), StopTokenId = stopTokenId };
+        int reused = _dec.LastReusedPrefix;
+        return new GenerationResult(text.Text, promptIds.Length, produced, stop)
+        {
+            GeneratedTokenIds = ids.ToArray(), StopTokenId = stopTokenId,
+            Stats = new GenerationStats(promptIds.Length - reused, reused, firstTokenMs < 0 ? totalMs : firstTokenMs, totalMs, produced),
+        };
     }
 
     public void Dispose() => _dec.Dispose();

@@ -50,6 +50,45 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// GenerationResult.Stats on both GGUF engines (SpawnDev.Hive averages them per resident model): present; prefilled + reused = the prompt; 0 &lt;
+    /// time to first token &lt;= total; generated tokens match the result. A second call whose prompt starts with the first prompt + its answer reuses that
+    /// prefix (the prefix cache) and prefills only the rest. Tiny F16 llama, greedy.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task GgufGenerator_Stats_SplitPrefillAndDecode() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType is not (AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.WebGPU))
+            throw new UnsupportedTestException("both GGUF engines (the batch decoder's backends: CUDA, OpenCL, WebGPU)");
+        var assets = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        var gguf = await assets.GetByteArrayAsync("test-train/tiny-llama-f16.gguf");
+        var cfg = new SpawnDev.ILGPU.ML.Preprocessing.GenerationConfig { Strategy = "greedy", MaxNewTokens = 8 };
+        var notes = new List<string>();
+        foreach (var engine in new[] { GgufEngine.BatchDecoder, GgufEngine.Generator })
+        {
+            using var gen = await GgufGenerator.CreateAsync(accelerator, new MemoryStream(gguf), 128, engine: engine);
+            var prompt = Enumerable.Range(0, 20).Select(i => (i * 37 + 11) % 200 + 3).ToArray();
+            var r1 = await gen.GenerateAsync(prompt, cfg);
+            var s1 = r1.Stats ?? throw new Exception($"{engine}: no Stats on the result");
+            var prompt2 = prompt.Concat(r1.GeneratedTokenIds).Concat(new[] { 5, 6, 7 }).ToArray();
+            var r2 = await gen.GenerateAsync(prompt2, cfg);
+            var s2 = r2.Stats ?? throw new Exception($"{engine}: no Stats on the second result");
+            notes.Add($"{engine}: first prefill {s1.PrefillTokens} (+{s1.ReusedPrefixTokens} reused) TTFT {s1.TimeToFirstTokenMs:F1} ms, {s1.GeneratedTokens} tokens in {s1.TotalMs:F1} ms "
+                + $"({s1.DecodeTokensPerSecond:F0} tok/s); second prefill {s2.PrefillTokens} (+{s2.ReusedPrefixTokens} reused) TTFT {s2.TimeToFirstTokenMs:F1} ms");
+            foreach (var (s, r, p, what) in new[] { (s1, r1, prompt, "first"), (s2, r2, prompt2, "second") })
+            {
+                if (s.PrefillTokens + s.ReusedPrefixTokens != p.Length) throw new Exception($"{engine} {what}: prefilled {s.PrefillTokens} + reused {s.ReusedPrefixTokens} != prompt {p.Length}");
+                if (!(s.TimeToFirstTokenMs > 0 && s.TimeToFirstTokenMs <= s.TotalMs)) throw new Exception($"{engine} {what}: TTFT {s.TimeToFirstTokenMs} ms, total {s.TotalMs} ms");
+                if (s.GeneratedTokens != r.GeneratedTokens) throw new Exception($"{engine} {what}: Stats say {s.GeneratedTokens} tokens, the result {r.GeneratedTokens}");
+            }
+            if (s1.ReusedPrefixTokens != 0) throw new Exception($"{engine}: the first call reused {s1.ReusedPrefixTokens} tokens of a fresh cache");
+            if (s2.ReusedPrefixTokens < prompt.Length) throw new Exception($"{engine}: the second call reused {s2.ReusedPrefixTokens} tokens; its prompt starts with the first call's {prompt.Length}-token prompt + answer");
+        }
+        var line = $"{accelerator.AcceleratorType}: " + string.Join("; ", notes);
+        Console.WriteLine("[Hive] " + line);
+        return line;
+    });
+
+    /// <summary>
     /// LoRA strength (LoraAdapterSet.Strength, LoraRuntime.Strength): 0 gives the base model's logits bit for bit and 1 the default adapter's, on the batch decoder; at 0.5 the
     /// two engines (the batch decoder's LoraRuntime scale, the session engine's graph alpha) generate the same greedy tokens, and those differ from both the base and the full
     /// adapter (so the half-strength comparison is not vacuous). Tiny F16 llama with nonzero B matrices.
