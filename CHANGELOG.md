@@ -4,6 +4,13 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **Native Depth Anything 3 mono: `Da3Mono`** (for SpawnGen's depth-control Anima template, ComfyUI's LoadDA3Model / DA3Inference / DA3Render): ComfyUI's
+  single-file `depth_anything_3_mono_large.safetensors` streamed to the device (DINOv2 ViT-L/14 + DPT head, fp32 activations, weights as fp16 high + low
+  halves on the exact GEMMs). `EstimateAsync(IMAGE)` pre-processes as ComfyUI does (8 bits, Pillow's LANCZOS reproduced in integer arithmetic, ImageNet
+  normalisation), runs the model, applies the mono sky step and resizes back (bilinear); `RenderMinMaxAsync` / `RenderV2Async` (grey or Turbo).
+  MEASURED against a ComfyUI run (CUDA / OpenCL): the model input bit-identical (0 of 762,048 values), depth rel-rms 7.8e-7. Gates:
+  `Da3Mono_MatchesComfyUi_Run17`, `Da3Mono_FromPicture_MatchesComfyUi_Run17`.
+
 - **Few-row GEMVs on the tensor cores (CUDA sm_80+): 2..8 rows for about the cost of one.** Batched decode steps and speculative checks multiply a few rows
   by each weight; the float multi-row kernels redid the decode and the input loads per row (issue-bound: 4 rows cost 3-4x one). `MmvKQuant` (Q4_K and
   Q6_K) puts 16 output columns against all 8 rows in one m16n8k16 MMA, so a weight is decoded once for every row. Accuracy stays at the float path's
