@@ -53,8 +53,14 @@ same summation order so the same error):
 - NVIDIA OpenCL: x0.89-0.93 (slower): the OpenCL backend does not seem to emit vector local loads for it (Data checking).
 - WebGPU: blocked. The WGSL backend has no ViewCast of a workgroup array; F4-typed shared arrays instead were invalid WGSL ("invalid vector swizzle
   character") and slower on CUDA / OpenCL (0.83-0.88x / 0.73-0.78x: a divergent branch a field store). Both reported to Data: 5.4.59-local coming.
-NEXT: when 5.4.59 lands, rerun the bench on WebGPU and OpenCL; then port the layout into gen_tiled_gemm.py (its three k-loops + epilogue), switch
-TWO_LEVEL on where the headroom pays for it, and gate (Anima / SD / the GEMM tests) on every backend.
+DONE on CUDA (4fe4b403): gen_tiled_gemm.py vec=True (GemmVec / GemmGatherBf16Vec / GemmGatherF16SplitVec), picked by TiledGemm.For* on CUDA.
+Benchmark_Gemm_VsCublas tiled fp32 11.0 / 10.5 / 10.0 -> 16.3 / 16.4 / 14.5 TFLOPS (cuBLAS fp32 16.9 / 17.1 / 16.1), 8.1e-7; SD VAE convs
+1.45-1.76x with identical output hashes. Speed at cuBLAS parity on CUDA; accuracy (8.1e-7 vs 3.1e-7) is what is left there.
+TRIED with it, two-level accumulation (GEMM_TWO_LEVEL=1): CUDA 2.93e-7 (better than cuBLAS's 3.1e-7) at 13.1 / 12.6 / 12.3 TFLOPS (0.77x cuBLAS):
+still the 64-register cost, so not adopted (neither form beats cuBLAS on both axes). OpenCL two-level 8.7-9.3 TFLOPS (scalar 11-12).
+NEXT: (1) 5.4.59-local (Data: WGSL ViewCast + OpenCL vector loads): rerun Bench_TiledGemm_VecSharedReads on WebGPU / OpenCL and widen UseVec.
+(2) Accuracy at this speed without the 64 registers: e.g. a two-level sum only over k-tiles (fold the 8 products of a k step into the running sum
+through a pairwise tree in the 8 x 8 FMA order), or splitting K across the two warps of a column pair with one shared-memory add at the end.
 
 ## The three gaps (each must close WITHOUT trading speed for accuracy)
 1. Fast path: 1.5x slower than cuBLAS bf16 at the same quality -> MmaGemm tuning (tile shape, cp.async multi-stage pipeline, ldmatrix, epilogue).
