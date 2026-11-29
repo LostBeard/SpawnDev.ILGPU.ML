@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.42</Version>
-		<PackageReleaseNotes>v5.8.42 - Lane-split attention: a warp-shuffle-free kernel for heads of 128..2048 on devices without 32-lane subgroup shuffles (OpenCL; WebGPU without subgroups; CPU, Wasm), every lane busy, 128-bit loads. FLUX's VAE attention tile (4096 x 4096, one head of 512) on an RTX 4070: OpenCL 19 ms (was 543), CUDA's register kernel level at 21 ms. SpawnDev.ILGPU 5.4.58 (native f16 checked at device creation; emulated Half where a driver's f16 does not round: Mesa, Intel Windows).</PackageReleaseNotes>
+		<Version>5.8.43</Version>
+		<PackageReleaseNotes>v5.8.43 - Model downloads retry a dropped connection in place (browser + desktop), resuming from the last durable byte instead of failing the load. For SpawnDev.Hive managed residency: ModelResidency.TryAcquireResident (a lease only on a resident model; never loads or evicts), real device sizes for GGUF chat models and LoRA adapters (IDeviceSized, 100% of the load's allocation), LoRA strength (LoraAdapterSet.Strength, both engines), and TrimAsync drops idle models on an over-budget device that reports zero free memory.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>

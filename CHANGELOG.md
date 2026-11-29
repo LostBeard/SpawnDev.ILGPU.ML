@@ -4,6 +4,12 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+## 5.8.43 - 2026-11-29 - Downloads retry a dropped connection in place; Hive managed-residency API (TryAcquireResident, GGUF sizes, LoRA strength)
+
+- **`ModelResidency.TrimAsync` over a clamped-zero budget:** zero free now counts as at or over the budget, so lowering `BudgetBytes` below what is allocated and
+  calling `TrimAsync` drops the idle models even with the default `ReserveBytes` of 0. The accelerator clamps its free answer at 0, so a "free below 0" test never
+  fired (Data, Hive M1: budget 343 MB, 2,874 MB allocated, an idle 2,187 MB model kept). Test `ModelResidency_TrimOverBudget_ClampedZeroFree_DropsIdle`.
+
 - **A dropped connection no longer fails a model download** (`ModelDownloadRetry`, used by `HttpModelDownloader` in the browser and `HttpClientModelSource` on the
   desktop): a transient failure (the network: fetch's "Failed to fetch" / "NetworkError" / "Load failed", HttpClient's transport errors and timeouts; HTTP 5xx, 429,
   408; a truncated body) is retried in place from the last durable byte, with 1-16 s backoff; an attempt that got further resets the count, and
