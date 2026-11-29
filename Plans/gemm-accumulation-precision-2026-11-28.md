@@ -38,6 +38,24 @@ On Anima block 0's real cross v projection: cuBLAS fp32 1.3e-7, numpy CPU fp32 2
   fp32 out); (b) the activation pack fused into its producer, so no pass converts A.
 - Still open: gap 3 (TiledGemm for WebGPU / OpenCL: 1.5x slower, 2.6x less accurate than cuBLAS fp32) and the precise kernel's 11%.
 
+## Gap 3 next step (2026-11-29, Tuvok): vectorised shared-memory reads, then spend the headroom on accuracy
+Already measured and rejected in gen_tiled_gemm.py: source unrolling (KU, no gain), a k step of 16 (slower on WebGPU and OpenCL), two-level sums (7x
+accuracy, -20% speed). Untried: every shared read is a scalar 32-bit load (a thread's 8 x 8 tile reads 8 A + 8 B floats a k, strided 16 apart for
+broadcasts), i.e. 16 loads per 64 FMAs. The SGEMM layout cuBLAS-class kernels use gives each thread two 4-row and two 4-column CONTIGUOUS chunks
+(rows 4 ty..4 ty + 3 and 64 + 4 ty..; the same for columns), read as 128-bit loads: 4 loads per 64 FMAs. If that buys >= 20% (CUDA with the tensor
+cores off, OpenCL, WebGPU), turn GEMM_TWO_LEVEL on (its 64 registers were the -20%) and land at today's speed or better with 7x the accuracy.
+Unknowns to measure first: whether ILGPU emits ld.shared.v4 / a WGSL vec4 workgroup load for a 16-byte struct read from shared memory (AsAligned16,
+as the global loads here use), and bank conflicts of the 4-wide layout (LD padding to keep the transposed A / B stores conflict-free).
+MEASURED 2026-11-29 (tools/llm-bench/gen_sgemm_vec_bench.py: the console bench + Bench_TiledGemm_VecSharedReads; dense fp32 x bf16, the DiT shapes,
+same summation order so the same error):
+- CUDA (tensor cores off): 10.0-10.3 -> 14.4-15.3 TFLOPS (x1.43-1.47): the float shared arrays read through a 16-byte view (ViewCast -> ld.shared.v4).
+  cuBLAS fp32 is 16.1-17.1: the gap goes from 1.6x to 1.1x, and the headroom (+45%) exceeds two-level accumulation's cost (-20%).
+- NVIDIA OpenCL: x0.89-0.93 (slower): the OpenCL backend does not seem to emit vector local loads for it (Data checking).
+- WebGPU: blocked. The WGSL backend has no ViewCast of a workgroup array; F4-typed shared arrays instead were invalid WGSL ("invalid vector swizzle
+  character") and slower on CUDA / OpenCL (0.83-0.88x / 0.73-0.78x: a divergent branch a field store). Both reported to Data: 5.4.59-local coming.
+NEXT: when 5.4.59 lands, rerun the bench on WebGPU and OpenCL; then port the layout into gen_tiled_gemm.py (its three k-loops + epilogue), switch
+TWO_LEVEL on where the headroom pays for it, and gate (Anima / SD / the GEMM tests) on every backend.
+
 ## The three gaps (each must close WITHOUT trading speed for accuracy)
 1. Fast path: 1.5x slower than cuBLAS bf16 at the same quality -> MmaGemm tuning (tile shape, cp.async multi-stage pipeline, ldmatrix, epilogue).
 2. Precise path: faster than cuBLAS fp32 but 8x less accurate. The bf16 hi + lo split keeps ~16 activation bits. Fix: fp16 hi + lo at power-of-two
