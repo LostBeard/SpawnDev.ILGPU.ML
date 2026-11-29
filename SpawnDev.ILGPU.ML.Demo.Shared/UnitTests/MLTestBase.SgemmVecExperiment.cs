@@ -90,6 +90,93 @@ internal static class SgemmVecExperiment
         if (m6 < M) { if (n0 < N) C[m6 * N + n0] = c60; if (n1 < N) C[m6 * N + n1] = c61; if (n2 < N) C[m6 * N + n2] = c62; if (n3 < N) C[m6 * N + n3] = c63; if (n4 < N) C[m6 * N + n4] = c64; if (n5 < N) C[m6 * N + n5] = c65; if (n6 < N) C[m6 * N + n6] = c66; if (n7 < N) C[m6 * N + n7] = c67; }
         if (m7 < M) { if (n0 < N) C[m7 * N + n0] = c70; if (n1 < N) C[m7 * N + n1] = c71; if (n2 < N) C[m7 * N + n2] = c72; if (n3 < N) C[m7 * N + n3] = c73; if (n4 < N) C[m7 * N + n4] = c74; if (n5 < N) C[m7 * N + n5] = c75; if (n6 < N) C[m7 * N + n6] = c76; if (n7 < N) C[m7 * N + n7] = c77; }
     }
+    const int LDB = 68;
+    public static void Gemm2L(ArrayView<SgemmF4> A4, ArrayView1D<uint, Stride1D.Dense> W, ArrayView1D<float, Stride1D.Dense> C, int M, int K, int N)
+    {
+        int tilesN = (N + 63) / 64;
+        int tm = Grid.IdxX / tilesN, tn = Grid.IdxX - tm * tilesN;
+        int tid = Group.IdxX, tx = tid & 15, ty = tid >> 4;
+        var As = SharedMemory.Allocate<float>(BK * LD);
+        var Bs = SharedMemory.Allocate<float>(BK * LDB);
+        var As4 = As.Cast<SgemmF4>(); var Bs4 = Bs.Cast<SgemmF4>();
+        int mBase = tm * 128, nBase = tn * 64;
+        int aRow = tid >> 1, aK = (tid & 1) * 4, aM = mBase + aRow;
+        int aOff4 = (aM * K + aK) >> 2;
+        int bRow = tid >> 2, bK = (tid & 3) * 2, bN = nBase + bRow;
+        int bOff = ((bN * K) >> 1) + (tid & 3);
+        float c00 = 0f, c01 = 0f, c02 = 0f, c03 = 0f;
+        float c10 = 0f, c11 = 0f, c12 = 0f, c13 = 0f;
+        float c20 = 0f, c21 = 0f, c22 = 0f, c23 = 0f;
+        float c30 = 0f, c31 = 0f, c32 = 0f, c33 = 0f;
+        float c40 = 0f, c41 = 0f, c42 = 0f, c43 = 0f;
+        float c50 = 0f, c51 = 0f, c52 = 0f, c53 = 0f;
+        float c60 = 0f, c61 = 0f, c62 = 0f, c63 = 0f;
+        float c70 = 0f, c71 = 0f, c72 = 0f, c73 = 0f;
+        SgemmF4 pa = aM < M ? A4.AsAligned16()[aOff4] : default;
+        uint pb = bN < N ? W[bOff] : 0u;
+        for (int k0 = 0; k0 < K; k0 += BK)
+        {
+            As[aK * LD + aRow] = pa.X; As[(aK + 1) * LD + aRow] = pa.Y; As[(aK + 2) * LD + aRow] = pa.Z; As[(aK + 3) * LD + aRow] = pa.W;
+            Bs[bK * LDB + bRow] = Lo(pb); Bs[(bK + 1) * LDB + bRow] = Hi(pb);
+            Group.Barrier();
+            int kn = k0 + BK;
+            if (kn < K)
+            {
+                pa = aM < M ? A4.AsAligned16()[aOff4 + (kn >> 2)] : default;
+                pb = bN < N ? W[bOff + (kn >> 1)] : 0u;
+            }
+            float p00 = 0f, p01 = 0f, p02 = 0f, p03 = 0f;
+            float p10 = 0f, p11 = 0f, p12 = 0f, p13 = 0f;
+            float p20 = 0f, p21 = 0f, p22 = 0f, p23 = 0f;
+            float p30 = 0f, p31 = 0f, p32 = 0f, p33 = 0f;
+            float p40 = 0f, p41 = 0f, p42 = 0f, p43 = 0f;
+            float p50 = 0f, p51 = 0f, p52 = 0f, p53 = 0f;
+            float p60 = 0f, p61 = 0f, p62 = 0f, p63 = 0f;
+            float p70 = 0f, p71 = 0f, p72 = 0f, p73 = 0f;
+            for (int kk = 0; kk < BK; kk++)
+            {
+                int r = kk * (LD / 4), rb = kk * (LDB / 4);
+                SgemmF4 a0 = As4.AsAligned16()[r + ty], a1 = As4.AsAligned16()[r + 16 + ty], b0 = Bs4.AsAligned16()[rb + tx];
+                p00 = float.MultiplyAddEstimate(a0.X, b0.X, p00); p01 = float.MultiplyAddEstimate(a0.X, b0.Y, p01); p02 = float.MultiplyAddEstimate(a0.X, b0.Z, p02); p03 = float.MultiplyAddEstimate(a0.X, b0.W, p03);
+                p10 = float.MultiplyAddEstimate(a0.Y, b0.X, p10); p11 = float.MultiplyAddEstimate(a0.Y, b0.Y, p11); p12 = float.MultiplyAddEstimate(a0.Y, b0.Z, p12); p13 = float.MultiplyAddEstimate(a0.Y, b0.W, p13);
+                p20 = float.MultiplyAddEstimate(a0.Z, b0.X, p20); p21 = float.MultiplyAddEstimate(a0.Z, b0.Y, p21); p22 = float.MultiplyAddEstimate(a0.Z, b0.Z, p22); p23 = float.MultiplyAddEstimate(a0.Z, b0.W, p23);
+                p30 = float.MultiplyAddEstimate(a0.W, b0.X, p30); p31 = float.MultiplyAddEstimate(a0.W, b0.Y, p31); p32 = float.MultiplyAddEstimate(a0.W, b0.Z, p32); p33 = float.MultiplyAddEstimate(a0.W, b0.W, p33);
+                p40 = float.MultiplyAddEstimate(a1.X, b0.X, p40); p41 = float.MultiplyAddEstimate(a1.X, b0.Y, p41); p42 = float.MultiplyAddEstimate(a1.X, b0.Z, p42); p43 = float.MultiplyAddEstimate(a1.X, b0.W, p43);
+                p50 = float.MultiplyAddEstimate(a1.Y, b0.X, p50); p51 = float.MultiplyAddEstimate(a1.Y, b0.Y, p51); p52 = float.MultiplyAddEstimate(a1.Y, b0.Z, p52); p53 = float.MultiplyAddEstimate(a1.Y, b0.W, p53);
+                p60 = float.MultiplyAddEstimate(a1.Z, b0.X, p60); p61 = float.MultiplyAddEstimate(a1.Z, b0.Y, p61); p62 = float.MultiplyAddEstimate(a1.Z, b0.Z, p62); p63 = float.MultiplyAddEstimate(a1.Z, b0.W, p63);
+                p70 = float.MultiplyAddEstimate(a1.W, b0.X, p70); p71 = float.MultiplyAddEstimate(a1.W, b0.Y, p71); p72 = float.MultiplyAddEstimate(a1.W, b0.Z, p72); p73 = float.MultiplyAddEstimate(a1.W, b0.W, p73);
+            }
+            c00 += p00; c01 += p01; c02 += p02; c03 += p03;
+            c10 += p10; c11 += p11; c12 += p12; c13 += p13;
+            c20 += p20; c21 += p21; c22 += p22; c23 += p23;
+            c30 += p30; c31 += p31; c32 += p32; c33 += p33;
+            c40 += p40; c41 += p41; c42 += p42; c43 += p43;
+            c50 += p50; c51 += p51; c52 += p52; c53 += p53;
+            c60 += p60; c61 += p61; c62 += p62; c63 += p63;
+            c70 += p70; c71 += p71; c72 += p72; c73 += p73;
+            Group.Barrier();
+        }
+        int m0 = mBase + 0 + 4 * ty;
+        int m1 = mBase + 1 + 4 * ty;
+        int m2 = mBase + 2 + 4 * ty;
+        int m3 = mBase + 3 + 4 * ty;
+        int m4 = mBase + 64 + 4 * ty;
+        int m5 = mBase + 65 + 4 * ty;
+        int m6 = mBase + 66 + 4 * ty;
+        int m7 = mBase + 67 + 4 * ty;
+        int n0 = nBase + 0 + 4 * tx;
+        int n1 = nBase + 1 + 4 * tx;
+        int n2 = nBase + 2 + 4 * tx;
+        int n3 = nBase + 3 + 4 * tx;
+        if (m0 < M) { if (n0 < N) C[m0 * N + n0] = c00; if (n1 < N) C[m0 * N + n1] = c01; if (n2 < N) C[m0 * N + n2] = c02; if (n3 < N) C[m0 * N + n3] = c03; }
+        if (m1 < M) { if (n0 < N) C[m1 * N + n0] = c10; if (n1 < N) C[m1 * N + n1] = c11; if (n2 < N) C[m1 * N + n2] = c12; if (n3 < N) C[m1 * N + n3] = c13; }
+        if (m2 < M) { if (n0 < N) C[m2 * N + n0] = c20; if (n1 < N) C[m2 * N + n1] = c21; if (n2 < N) C[m2 * N + n2] = c22; if (n3 < N) C[m2 * N + n3] = c23; }
+        if (m3 < M) { if (n0 < N) C[m3 * N + n0] = c30; if (n1 < N) C[m3 * N + n1] = c31; if (n2 < N) C[m3 * N + n2] = c32; if (n3 < N) C[m3 * N + n3] = c33; }
+        if (m4 < M) { if (n0 < N) C[m4 * N + n0] = c40; if (n1 < N) C[m4 * N + n1] = c41; if (n2 < N) C[m4 * N + n2] = c42; if (n3 < N) C[m4 * N + n3] = c43; }
+        if (m5 < M) { if (n0 < N) C[m5 * N + n0] = c50; if (n1 < N) C[m5 * N + n1] = c51; if (n2 < N) C[m5 * N + n2] = c52; if (n3 < N) C[m5 * N + n3] = c53; }
+        if (m6 < M) { if (n0 < N) C[m6 * N + n0] = c60; if (n1 < N) C[m6 * N + n1] = c61; if (n2 < N) C[m6 * N + n2] = c62; if (n3 < N) C[m6 * N + n3] = c63; }
+        if (m7 < M) { if (n0 < N) C[m7 * N + n0] = c70; if (n1 < N) C[m7 * N + n1] = c71; if (n2 < N) C[m7 * N + n2] = c72; if (n3 < N) C[m7 * N + n3] = c73; }
+    }
 }
 
 public abstract partial class MLTestBase

@@ -61,6 +61,9 @@ still the 64-register cost, so not adopted (neither form beats cuBLAS on both ax
 NEXT: (1) 5.4.59-local (Data: WGSL ViewCast + OpenCL vector loads): rerun Bench_TiledGemm_VecSharedReads on WebGPU / OpenCL and widen UseVec.
 (2) Accuracy at this speed without the 64 registers: e.g. a two-level sum only over k-tiles (fold the 8 products of a k step into the running sum
 through a pairwise tree in the 8 x 8 FMA order), or splitting K across the two warps of a column pair with one shared-memory add at the end.
+TRIED (gen_sgemm_vec_bench.py Gemm2L): two-level on a 128 x 64 tile, 8 x 4 a thread (c 32 + p 32 = today's 64 accumulators): rms error 2.5x lower
+(8.7e-9 vs 2.3e-8 of sum |a w|) but 10.6-11.7 TFLOPS on CUDA, below two-level on 128 x 128 (12.3-13.1) and the vec kernel (14.4-15.1): the smaller
+tile's extra global / shared traffic costs more than the registers saved. Not adopted.
 
 ## The three gaps (each must close WITHOUT trading speed for accuracy)
 1. Fast path: 1.5x slower than cuBLAS bf16 at the same quality -> MmaGemm tuning (tile shape, cp.async multi-stage pipeline, ldmatrix, epilogue).
