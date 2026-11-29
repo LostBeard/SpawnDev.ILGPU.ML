@@ -190,6 +190,7 @@ public class HttpModelDownloader
                 first = false;
                 await DownloadAsync(url, key, from, s.ETag, progress, cancellationToken).ConfigureAwait(false);
             }, async () => (await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false)).BytesWritten, () => LastRetries++, cancellationToken).ConfigureAwait(false);
+            await RecordContentIdAsync(key, cancellationToken).ConfigureAwait(false);
             return await OpenOrThrowAsync(key, cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -202,6 +203,40 @@ public class HttpModelDownloader
     }
 
     private static bool SameSource(string? stored, string url) => stored == url || (stored != null && stored == ModelsHost.GetFallbackUrl(url));
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _fetchedFrom = new(StringComparer.Ordinal);
+
+    /// <summary>Files up to this size get their sha256 computed from the stored copy when no host publishes one (a small git file: config.json,
+    /// tokenizer.json). The copy is read once through the managed heap, which a file this small already takes everywhere else (FetchBytesAsync).</summary>
+    public static long HashLocallyMaxBytes { get; set; } = 16L * 1024 * 1024;
+
+    /// <summary>
+    /// After a completed download, records which bytes the entry holds (<see cref="IContentIdStore"/>), for <see cref="IModelSource.GetContentIdAsync"/>:
+    /// the models host's published sha256 when the bytes came from it (its mirror manifest), else the sha256 of the stored copy when it is small. A large
+    /// file from Hugging Face gets none here: a branch revision can move, and hashing gigabytes in the browser is not done silently.
+    /// </summary>
+    private async Task RecordContentIdAsync(string key, CancellationToken ct)
+    {
+        if (_store is not IContentIdStore ids) return;
+        try
+        {
+            ModelContentId? id = _fetchedFrom.TryRemove(key, out var from) ? await ModelsHost.MirrorContentIdAsync(from).ConfigureAwait(false) : null;
+            if (id == null)
+            {
+                var state = await _store.GetStateAsync(key, ct).ConfigureAwait(false);
+                if (state.Complete && state.BytesWritten <= HashLocallyMaxBytes)
+                {
+                    await using var s = await _store.OpenReadAsync(key, ct).ConfigureAwait(false);
+                    if (s != null) id = new ModelContentId(Convert.ToHexStringLower(await System.Security.Cryptography.SHA256.HashDataAsync(s, ct).ConfigureAwait(false)), null);
+                }
+            }
+            if (id != null) await ids.SetContentIdAsync(key, id.Value, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Console.WriteLine($"[HttpModelDownloader] {key}: no content id recorded ({ex.Message})");   // the model is fine; only cross-peer sharing of it is off
+        }
+    }
 
     /// <summary>Attempts retried after a transient failure (<see cref="ModelDownloadRetry"/>), over this downloader's life.</summary>
     public int LastRetries { get; private set; }
@@ -489,6 +524,7 @@ public class HttpModelDownloader
             }
         }
         using var _response = response;
+        _fetchedFrom[key] = url;   // the host the bytes come from (the models host, or Hugging Face after a fallback): what a content id may be claimed from
 
         // fetch() does NOT throw on 404/500 - it resolves with Ok=false and an ERROR BODY. Nothing is opened
         // or written before this check, so a failed response can never reach the store.

@@ -27,4 +27,20 @@ public sealed class LocalFolderModelSource : IModelSource
 
     /// <summary>True when the file exists (a source for the tests and examples to skip cleanly when a model set is absent).</summary>
     public bool Exists(string filePath) => File.Exists(Resolve(filePath));
+
+    // sha256 by (full path, length, last write): a file is hashed once until it changes
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string Path, long Length, DateTime Written), string> s_hashes = new();
+
+    /// <summary>The sha256 of the file on disk (<c>sha256:&lt;hex&gt;</c>), hashed once per path, length and last write time; null when it does not exist.</summary>
+    public async Task<string?> GetContentIdAsync(string repoId, string filePath, CancellationToken cancellationToken = default)
+    {
+        var info = new FileInfo(Resolve(filePath));
+        if (!info.Exists) return null;
+        var k = (info.FullName, info.Length, info.LastWriteTimeUtc);
+        if (s_hashes.TryGetValue(k, out var known)) return known;
+        await using var fs = new FileStream(info.FullName, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        var id = "sha256:" + Convert.ToHexStringLower(await System.Security.Cryptography.SHA256.HashDataAsync(fs, cancellationToken).ConfigureAwait(false));
+        s_hashes[k] = id;
+        return id;
+    }
 }

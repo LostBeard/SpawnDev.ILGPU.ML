@@ -52,6 +52,43 @@ public class HttpClientModelSource : ICachingModelSource
     /// <summary>Create a source over a <see cref="FileModelStore"/> at the default per-user location.</summary>
     public HttpClientModelSource(HttpClient http) : this(http, FileModelStore.Default()) { }
 
+    /// <summary>
+    /// After a completed download, records which bytes the entry holds (<see cref="IContentIdStore"/>): the sha256 of the stored copy, computed here (a
+    /// few seconds for a multi-GB file on a desktop, against minutes of download), so the id is exact by construction; the commit comes from the models
+    /// host's mirror manifest when its sha256 agrees.
+    /// </summary>
+    private async Task RecordContentIdAsync(string key, string url, CancellationToken ct)
+    {
+        if (_store is not IContentIdStore ids) return;
+        try
+        {
+            string sha;
+            await using (var s = await _store.OpenReadAsync(key, ct).ConfigureAwait(false))
+            {
+                if (s == null) return;
+                sha = Convert.ToHexStringLower(await System.Security.Cryptography.SHA256.HashDataAsync(s, ct).ConfigureAwait(false));
+            }
+            var mirrored = await ModelsHost.MirrorContentIdAsync(url).ConfigureAwait(false);
+            await ids.SetContentIdAsync(key, new ModelContentId(sha, mirrored is { } m && m.Sha256 == sha ? m.Commit : null), ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Console.WriteLine($"[HttpClientModelSource] {key}: no content id recorded ({ex.Message})");
+        }
+    }
+
+    /// <inheritdoc/>
+    public async Task<string?> GetContentIdAsync(string repoId, string filePath, CancellationToken cancellationToken = default)
+    {
+        var key = CacheKey(repoId, filePath);
+        if (_store is IContentIdStore ids && await ids.GetContentIdAsync(key, cancellationToken).ConfigureAwait(false) is { } recorded) return recorded.Id;
+        var state = await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false);
+        if (state.Complete) return null;   // a copy written before ids were recorded: nothing proves which bytes it holds
+        // not here yet: the id the next download will have, where the host publishes one (a branch can move before OpenAsync; ask again after it)
+        var url = HuggingFaceClient.GetDownloadUrl(repoId, filePath, Revision);
+        return (await ModelsHost.MirrorContentIdAsync(url).ConfigureAwait(false))?.Id;
+    }
+
     /// <inheritdoc/>
     public Task<Stream> OpenAsync(string repoId, string filePath, CancellationToken cancellationToken = default)
         => OpenAsync(repoId, filePath, null, cancellationToken);
@@ -84,6 +121,7 @@ public class HttpClientModelSource : ICachingModelSource
                 first = false;
                 await DownloadAsync(url, key, from, s.ETag, progress, cancellationToken).ConfigureAwait(false);
             }, async () => (await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false)).BytesWritten, null, cancellationToken).ConfigureAwait(false);
+            await RecordContentIdAsync(key, url, cancellationToken).ConfigureAwait(false);
             return await OpenOrThrowAsync(key, cancellationToken).ConfigureAwait(false);
         }
         finally

@@ -88,6 +88,32 @@ public interface IModelStore
 public readonly record struct ModelStoreState(
     bool Exists, bool Complete, long BytesWritten, long TotalBytes, string? SourceRef, string? ETag);
 
+/// <summary>The content id recorded for a complete entry: the sha256 of its bytes (64 lowercase hex) and, when known, the source commit they came from.</summary>
+/// <param name="Sha256">The bytes' sha256, 64 lowercase hex.</param>
+/// <param name="Commit">The source revision (a git commit) the bytes came from, or null.</param>
+public readonly record struct ModelContentId(string Sha256, string? Commit)
+{
+    /// <summary>The id as callers key by it: <c>sha256:&lt;64 hex&gt;</c>.</summary>
+    public string Id => "sha256:" + Sha256;
+}
+
+/// <summary>
+/// A store that can record which bytes an entry holds (for <see cref="IModelSource.GetContentIdAsync"/>; SpawnDev.Hive keys shared results by it).
+/// </summary>
+/// <remarks>
+/// The id belongs to the bytes, so it is dropped whenever the entry changes: every <see cref="IResumableModelStore.SetStateAsync"/> writes the entry's
+/// record without it, and only <see cref="SetContentIdAsync"/> on a COMPLETE entry adds it back. A partial, a resumed or a restarted download therefore
+/// never carries an id that described other bytes.
+/// </remarks>
+public interface IContentIdStore
+{
+    /// <summary>The recorded content id of a complete entry, or null (absent, partial, or never recorded).</summary>
+    Task<ModelContentId?> GetContentIdAsync(string key, CancellationToken cancellationToken = default);
+
+    /// <summary>Record the content id of a complete entry (ignored for an absent or partial one).</summary>
+    Task SetContentIdAsync(string key, ModelContentId id, CancellationToken cancellationToken = default);
+}
+
 /// <summary>
 /// A store that can be written INCREMENTALLY, so an interrupted transfer resumes instead of restarting.
 /// </summary>

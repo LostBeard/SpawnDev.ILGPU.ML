@@ -51,7 +51,7 @@ public readonly record struct ModelDownloadProgress(long BytesReceived, long Tot
 /// together from two different files.</item>
 /// </list>
 /// </remarks>
-public class OpfsModelCache : IResumableModelStore, IDisposable
+public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
 {
     /// <summary>Sidecar suffix holding an entry's download state. Kept beside the data file, not inside it.</summary>
     private const string MetaSuffix = ".meta";
@@ -889,6 +889,27 @@ public class OpfsModelCache : IResumableModelStore, IDisposable
         public bool Complete;
         public string? ETag;
         public long Used;   // unix ms of the last open (0 = never recorded); TrimAsync evicts the oldest first
+        public string? Sha256, Commit;   // the content id of a COMPLETE entry (IContentIdStore); every new record from SetStateAsync / PutAsync leaves them out
+    }
+
+    /// <inheritdoc/>
+    public async Task<ModelContentId?> GetContentIdAsync(string key, CancellationToken cancellationToken = default)
+    {
+        if (!await IsCompleteAsync(key).ConfigureAwait(false)) return null;
+        var meta = await ReadMetaAsync(key).ConfigureAwait(false);
+        return meta is { Sha256: { Length: 64 } sha } ? new ModelContentId(sha, meta.Commit) : null;
+    }
+
+    /// <inheritdoc/>
+    public async Task SetContentIdAsync(string key, ModelContentId id, CancellationToken cancellationToken = default)
+    {
+        if (id.Sha256 is not { Length: 64 } || !id.Sha256.All(Uri.IsHexDigit)) throw new ArgumentException($"'{id.Sha256}' is not a sha256 (64 hex)", nameof(id));
+        if (!await IsCompleteAsync(key).ConfigureAwait(false)) return;
+        var meta = await ReadMetaAsync(key).ConfigureAwait(false);
+        if (meta == null) return;
+        meta.Sha256 = id.Sha256.ToLowerInvariant();
+        meta.Commit = id.Commit;
+        await WriteMetaAsync(key, meta).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -929,6 +950,8 @@ public class OpfsModelCache : IResumableModelStore, IDisposable
                     case "complete": meta.Complete = value == "1"; break;
                     case "etag": meta.ETag = NullIfEmpty(value); break;
                     case "used": meta.Used = long.TryParse(value, out var u) ? u : 0; break;
+                    case "sha256": meta.Sha256 = NullIfEmpty(value); break;
+                    case "commit": meta.Commit = NullIfEmpty(value); break;
                 }
             }
             return meta;
@@ -937,15 +960,17 @@ public class OpfsModelCache : IResumableModelStore, IDisposable
 
     private async Task WriteMetaAsync(string cacheKey, CacheEntryMeta meta)
     {
-        var text = new StringBuilder()
+        var sb = new StringBuilder()
             .Append("v=1\n")
             .Append("url=").Append(meta.Url).Append('\n')
             .Append("total=").Append(meta.Total).Append('\n')
             .Append("received=").Append(meta.Received).Append('\n')
             .Append("complete=").Append(meta.Complete ? '1' : '0').Append('\n')
             .Append("etag=").Append(meta.ETag ?? "").Append('\n')
-            .Append("used=").Append(meta.Used).Append('\n')
-            .ToString();
+            .Append("used=").Append(meta.Used).Append('\n');
+        if (meta.Sha256 != null) sb.Append("sha256=").Append(meta.Sha256).Append('\n');
+        if (meta.Commit != null) sb.Append("commit=").Append(meta.Commit).Append('\n');
+        var text = sb.ToString();
 
         // ~100 bytes of metadata: the managed-heap rule is about BULK data, and this is the metadata
         // exception it names. The model payload itself never takes this path.

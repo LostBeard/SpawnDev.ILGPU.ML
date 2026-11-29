@@ -17,7 +17,7 @@ namespace SpawnDev.ILGPU.ML.Hub;
 /// crossing IS the cost; on desktop a 16 MiB copy buffer is simply how file I/O works.
 /// </para>
 /// </remarks>
-public class FileModelStore : IResumableModelStore
+public class FileModelStore : IResumableModelStore, IContentIdStore
 {
     private const string MetaSuffix = ".meta";
 
@@ -179,17 +179,23 @@ public class FileModelStore : IResumableModelStore
     /// <inheritdoc/>
     /// <remarks>Written to a temporary file and moved over the sidecar, so a reader sees the old record or the new one, never a half-written one;
     /// the temporary name ends in the sidecar suffix, so a listing never takes it for a model.</remarks>
-    public async Task SetStateAsync(string key, string sourceRef, long totalBytes, long bytesWritten,
+    public Task SetStateAsync(string key, string sourceRef, long totalBytes, long bytesWritten,
         bool complete, string? etag, CancellationToken cancellationToken = default)
+        // written WITHOUT a content id: the bytes may change from here on (IContentIdStore)
+        => WriteMetaAsync(key, new Meta(sourceRef ?? "", totalBytes, bytesWritten, complete, etag), cancellationToken);
+
+    private async Task WriteMetaAsync(string key, Meta m, CancellationToken cancellationToken)
     {
-        var text = new StringBuilder()
+        var sb = new StringBuilder()
             .Append("v=1\n")
-            .Append("url=").Append(sourceRef ?? "").Append('\n')
-            .Append("total=").Append(totalBytes).Append('\n')
-            .Append("received=").Append(bytesWritten).Append('\n')
-            .Append("complete=").Append(complete ? '1' : '0').Append('\n')
-            .Append("etag=").Append(etag ?? "").Append('\n')
-            .ToString();
+            .Append("url=").Append(m.Url).Append('\n')
+            .Append("total=").Append(m.Total).Append('\n')
+            .Append("received=").Append(m.Received).Append('\n')
+            .Append("complete=").Append(m.Complete ? '1' : '0').Append('\n')
+            .Append("etag=").Append(m.ETag ?? "").Append('\n');
+        if (m.Sha256 != null) sb.Append("sha256=").Append(m.Sha256).Append('\n');
+        if (m.Commit != null) sb.Append("commit=").Append(m.Commit).Append('\n');
+        var text = sb.ToString();
         var meta = MetaPathFor(key);
         var temp = PathFor(key) + "." + Guid.NewGuid().ToString("N") + ".tmp" + MetaSuffix;
         try
@@ -263,7 +269,27 @@ public class FileModelStore : IResumableModelStore
         }
     }
 
-    private readonly record struct Meta(string Url, long Total, long Received, bool Complete, string? ETag);
+    private readonly record struct Meta(string Url, long Total, long Received, bool Complete, string? ETag, string? Sha256 = null, string? Commit = null);
+
+    /// <inheritdoc/>
+    public async Task<ModelContentId?> GetContentIdAsync(string key, CancellationToken cancellationToken = default)
+    {
+        var state = await GetStateAsync(key, cancellationToken).ConfigureAwait(false);
+        if (!state.Complete) return null;
+        var meta = await ReadMetaAsync(key, cancellationToken).ConfigureAwait(false);
+        return meta is { Sha256: { Length: 64 } sha } ? new ModelContentId(sha, meta.Value.Commit) : null;
+    }
+
+    /// <inheritdoc/>
+    public async Task SetContentIdAsync(string key, ModelContentId id, CancellationToken cancellationToken = default)
+    {
+        if (id.Sha256 is not { Length: 64 } || !id.Sha256.All(Uri.IsHexDigit)) throw new ArgumentException($"'{id.Sha256}' is not a sha256 (64 hex)", nameof(id));
+        var state = await GetStateAsync(key, cancellationToken).ConfigureAwait(false);
+        if (!state.Complete) return;
+        var meta = await ReadMetaAsync(key, cancellationToken).ConfigureAwait(false);
+        if (meta is not { } m) return;
+        await WriteMetaAsync(key, m with { Sha256 = id.Sha256.ToLowerInvariant(), Commit = id.Commit }, cancellationToken).ConfigureAwait(false);
+    }
 
     /// <summary>How long a sidecar held open by another process (an on-access scanner, an indexer, a backup tool) is waited for: attempts and the
     /// first delay, doubled per attempt up to <see cref="SharingRetryMaxDelayMs"/> (10 attempts, about 2.1 s of waiting in all by default).</summary>
@@ -316,7 +342,7 @@ public class FileModelStore : IResumableModelStore
         }, ct).ConfigureAwait(false);
         if (text == null) return null;
         {
-            string url = ""; long total = -1, received = 0; bool complete = false; string? etag = null;
+            string url = ""; long total = -1, received = 0; bool complete = false; string? etag = null, sha256 = null, commit = null;
             foreach (var line in text.Split('\n'))
             {
                 var eq = line.IndexOf('=');
@@ -330,9 +356,11 @@ public class FileModelStore : IResumableModelStore
                     case "received": received = long.TryParse(value, out var r) ? r : 0; break;
                     case "complete": complete = value == "1"; break;
                     case "etag": etag = string.IsNullOrEmpty(value) ? null : value; break;
+                    case "sha256": sha256 = string.IsNullOrEmpty(value) ? null : value; break;
+                    case "commit": commit = string.IsNullOrEmpty(value) ? null : value; break;
                 }
             }
-            return new Meta(url, total, received, complete, etag);
+            return new Meta(url, total, received, complete, etag, sha256, commit);
         }
     }
 }

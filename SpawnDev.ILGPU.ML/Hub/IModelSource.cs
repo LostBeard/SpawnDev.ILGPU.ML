@@ -49,6 +49,14 @@ public interface IModelSource
     /// <see cref="ModelResidency.AcquireAsync"/>'s expectedBytes before a model's first load (the weight files' total). The default answers null.
     /// </summary>
     Task<long?> GetSizeAsync(string repoId, string filePath, CancellationToken cancellationToken = default) => Task.FromResult<long?>(null);
+
+    /// <summary>
+    /// The content id of the EXACT bytes <see cref="OpenAsync"/> returns for this file: <c>sha256:&lt;64 lowercase hex&gt;</c>, or null when this source cannot
+    /// say (SpawnDev.Hive keys results shared between peers by it, and shares nothing for a null). For a file already held, the id recorded with that copy;
+    /// for one not yet held, the id the next download will have where the host publishes one. A branch revision can move before <see cref="OpenAsync"/>,
+    /// so take the id AFTER opening. The default answers null.
+    /// </summary>
+    Task<string?> GetContentIdAsync(string repoId, string filePath, CancellationToken cancellationToken = default) => Task.FromResult<string?>(null);
 }
 
 /// <summary>

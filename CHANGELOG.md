@@ -4,6 +4,14 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **Content ids for model files** (`IModelSource.GetContentIdAsync`, for SpawnDev.Hive's cross-peer cache, Lore): `sha256:<hex>` of the exact bytes
+  `OpenAsync` returns, or null when a source cannot say (Hive then shares nothing). Stores record it per entry (`IContentIdStore` on `OpfsModelCache` and
+  `FileModelStore`), and any new download record drops it, so a resumed or restarted download never carries an id for other bytes. Desktop
+  (`HttpClientModelSource`) hashes the completed file; the browser takes the models host's published sha256 (`ModelsHost.MirrorContentIdAsync`, from the
+  repo's `mirror-manifest.json`, with its commit) when the bytes came from it, and hashes files up to `HttpModelDownloader.HashLocallyMaxBytes` (16 MiB)
+  itself. A file not yet held answers the id its next download will have; a copy cached before this change answers null. `LocalFolderModelSource`
+  hashes the file once per path, length and write time. Plan: `Plans/content-id-2026-11-29.md`.
+
 ## 5.8.43 - 2026-11-29 - Downloads retry a dropped connection in place; Hive managed-residency API (TryAcquireResident, GGUF sizes, LoRA strength)
 
 - **`ModelResidency.TrimAsync` over a clamped-zero budget:** zero free now counts as at or over the budget, so lowering `BudgetBytes` below what is allocated and

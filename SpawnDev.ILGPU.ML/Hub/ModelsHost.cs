@@ -101,6 +101,56 @@ public static class ModelsHost
         return $"{HuggingFaceBaseUrl}/{path}";
     }
 
+    // ---------------------------------------------------------------------------------------------------
+    // mirror manifests: <repo>/mirror-manifest.json (revision, per-file size + sha256), written by the mirror tool
+    // ---------------------------------------------------------------------------------------------------
+
+    private sealed record MirrorManifest(string? Revision, Dictionary<string, string?> Sha256ByFile);
+    private static readonly Dictionary<string, Task<MirrorManifest?>> Manifests = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// The content id the models host publishes for a file it serves (<paramref name="url"/> on the models host): the sha256 in the repo's
+    /// <c>mirror-manifest.json</c> (the mirror tool hashed every byte on the way and compared it to Hugging Face's own sha256) and the commit it
+    /// mirrored. Null when the URL is not a repo file on the models host, the manifest cannot be read, or it has no sha256 for the file (Hugging Face
+    /// publishes one only for LFS files: the weights; a small git file such as config.json has none). One manifest read per repo per process.
+    /// </summary>
+    public static async Task<ModelContentId?> MirrorContentIdAsync(string url)
+    {
+        var prefix = BaseUrl.TrimEnd('/') + "/";
+        if (!url.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return null;
+        var seg = url[prefix.Length..].Split('?')[0].Split('/');
+        if (seg.Length < 5 || seg[0] == "datasets" || seg[2] != "resolve") return null;   // org/repo/resolve/revision/file...
+        string repo = seg[0] + "/" + seg[1], file = Uri.UnescapeDataString(string.Join('/', seg[4..]));
+        Task<MirrorManifest?> task;
+        lock (Manifests)
+        {
+            if (!Manifests.TryGetValue(repo, out task!)) Manifests[repo] = task = LoadManifestAsync($"{prefix}{repo}/mirror-manifest.json");
+        }
+        var m = await task.ConfigureAwait(false);
+        return m != null && m.Sha256ByFile.TryGetValue(file, out var sha) && sha is { Length: 64 } ? new ModelContentId(sha.ToLowerInvariant(), m.Revision) : null;
+    }
+
+    private static async Task<MirrorManifest?> LoadManifestAsync(string manifestUrl)
+    {
+        try
+        {
+            using var res = await IndexHttp.GetAsync(manifestUrl).ConfigureAwait(false);
+            if (!res.IsSuccessStatusCode) return null;
+            using var doc = System.Text.Json.JsonDocument.Parse(await res.Content.ReadAsStringAsync().ConfigureAwait(false));
+            var root = doc.RootElement;
+            string? revision = root.TryGetProperty("revision", out var r) && r.ValueKind == System.Text.Json.JsonValueKind.String ? r.GetString() : null;
+            var map = new Dictionary<string, string?>(StringComparer.Ordinal);
+            foreach (var f in root.GetProperty("files").EnumerateArray())
+                if (f.TryGetProperty("name", out var n) && n.GetString() is { } name)
+                    map[name] = f.TryGetProperty("sha256", out var s) && s.ValueKind == System.Text.Json.JsonValueKind.String ? s.GetString() : null;
+            return new MirrorManifest(revision, map);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException or KeyNotFoundException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
     /// <summary>True for an answer that means "this host cannot give you the file right now" and a second source might: not found, forbidden, rate limited, server errors.</summary>
     public static bool ShouldFallBack(System.Net.HttpStatusCode status)
         => status is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.TooManyRequests

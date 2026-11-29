@@ -254,6 +254,19 @@ public class HubModelSource : ICachingModelSource, IDisposable
         return size > 0 ? size : null;
     }
 
+    /// <summary>
+    /// The content id of the bytes <see cref="OpenAsync"/> returns: the id recorded with the cached copy (the models host's published sha256, or the copy's
+    /// own for a small file); for a file not cached yet, the models host's published sha256 (the next download comes from it); null for a copy cached before
+    /// ids were recorded, or a file the host publishes no sha256 for.
+    /// </summary>
+    public async Task<string?> GetContentIdAsync(string repoId, string filePath, CancellationToken cancellationToken = default)
+    {
+        var key = CacheKey(repoId, filePath);
+        if (await _cache.GetContentIdAsync(key, cancellationToken).ConfigureAwait(false) is { } recorded) return recorded.Id;
+        if (await _cache.IsCompleteAsync(key).ConfigureAwait(false)) return null;
+        return (await ModelsHost.MirrorContentIdAsync(HuggingFaceClient.GetDownloadUrl(repoId, filePath, Revision)).ConfigureAwait(false))?.Id;
+    }
+
     /// <summary>The OPFS cache key for a repo file. Stable across runs, and distinct per revision.</summary>
     public string CacheKey(string repoId, string filePath)
         => $"hf_{repoId.Replace('/', '_')}_{Revision}_{filePath.Replace('/', '_')}";

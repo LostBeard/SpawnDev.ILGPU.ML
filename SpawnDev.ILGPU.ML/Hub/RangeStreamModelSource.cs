@@ -48,6 +48,9 @@ public class RangeStreamModelSource : IModelSource
     /// <summary>The cached copy's length, else the host's size for the file, without downloading it (<see cref="HubModelSource.GetSizeAsync"/>).</summary>
     public Task<long?> GetSizeAsync(string repoId, string filePath, CancellationToken cancellationToken = default) => _hub.GetSizeAsync(repoId, filePath, cancellationToken);
 
+    /// <summary>The cached copy's recorded id, else the models host's published sha256 (a range stream reads the host's current copy): <see cref="HubModelSource.GetContentIdAsync"/>.</summary>
+    public Task<string?> GetContentIdAsync(string repoId, string filePath, CancellationToken cancellationToken = default) => _hub.GetContentIdAsync(repoId, filePath, cancellationToken);
+
     public async Task<Stream> OpenAsync(string repoId, string filePath, CancellationToken cancellationToken = default)
     {
         var cacheKey = _hub.CacheKey(repoId, filePath);
