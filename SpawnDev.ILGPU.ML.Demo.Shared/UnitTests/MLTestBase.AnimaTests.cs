@@ -224,6 +224,82 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// The 3-channel "any control" <see cref="AnimaLLLite"/> (anima-lllite-any-test-like-v2: 3 picture channels, 6 res blocks, 64 / 32 trunk, q only) fed by
+    /// <see cref="AnimaKernels.ControlPicture"/> straight from ComfyUI's IMAGE layout [H, W, 3] in [0, 1], against ComfyUI's image_anima_lllite_any_control_to_image
+    /// template (Lore's run 16: compositor-a.png -> Canny 0.17 / 0.45 -> invert, strength 1, anima-base-v1.0, cfg 4, euler / simple, 4 steps, seed 42). Both
+    /// sampler calls, each batch row (cond, uncond) with its own context and the same LLLite; red check: call 0 without the LLLite must miss by far. The control
+    /// picture is the template's own (8-bit PNG of a Canny + invert result: exactly 0 / 1). ANIMA_BASE / ANIMA_LLLITE_ANY / ANIMA_RUN16 override the paths.
+    /// </summary>
+    [TestMethod(Timeout = 1200000, Category = "HeavyModel")]
+    public async Task Anima_LLLiteAnyControl_MatchesComfyUi() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType is not (AcceleratorType.Cuda or AcceleratorType.OpenCL)) throw new UnsupportedTestException("reads a 4 GB weight file from disk: a desktop GPU");
+        string basePath = Environment.GetEnvironmentVariable("ANIMA_BASE") ?? "D:/Projects/anima/anima-base-v1.0.safetensors";
+        string llPath = Environment.GetEnvironmentVariable("ANIMA_LLLITE_ANY") ?? "D:/Projects/anima/anima-lllite-any-test-like-v2.safetensors";
+        string run = Environment.GetEnvironmentVariable("ANIMA_RUN16") ?? "D:/users/tj/Projects/_DevComms/anima-run16-any-control-2026-11-29";
+        string controlPng = Path.Combine(run, "anima_run16_control_00001_.png");
+        foreach (var f in new[] { basePath, llPath, controlPng }) if (!File.Exists(f)) throw new UnsupportedTestException($"{f} not found");
+        float[] Raw(string prefix)
+        {
+            var hit = Directory.GetFiles(run, prefix + "_f32_*.raw").Single();
+            var n = Path.GetFileNameWithoutExtension(hit)[(prefix.Length + 5)..].Split('x').Select(long.Parse).Aggregate(1L, (a, b) => a * b);
+            return F2_Raw(hit, n);
+        }
+        // ComfyUI's IMAGE as SpawnGen holds it: [H, W, 3] in [0, 1]
+        var rgba = Preprocessing.PngDecoder.DecodePixels(File.ReadAllBytes(controlPng)) ?? throw new InvalidDataException(controlPng);
+        const int PH = 512, PW = 512, HW = PH * PW;
+        if (rgba.Length != HW * 4) throw new InvalidDataException($"the control picture is not {PW} x {PH}");
+        var image = new float[HW * 3];
+        for (int p = 0; p < HW; p++) for (int c = 0; c < 3; c++) image[p * 3 + c] = rgba[p * 4 + c] / 255f;
+
+        using var bw = GpuWeights.LoadFile(accelerator, basePath, n => !n.StartsWith(AnimaLlmAdapter.Prefix, StringComparison.Ordinal));
+        using var lw = GpuWeights.LoadFile(accelerator, llPath);
+        var kernels = new DiTKernels(accelerator) { PreciseActivations = true };
+        using var dit = new AnimaDiT(accelerator, kernels, bw);
+        using var ll = new AnimaLLLite(accelerator, kernels, lw);
+        string shape = $"{ll.PictureChannels} channels, {ll.Modules} modules, {ll.ResBlocks} res blocks, {ll.CondEmbDim} / {ll.MlpDim}";
+        Ur_Expect(ll.PictureChannels == 3 && ll.ResBlocks == 6 && ll.CondEmbDim == 32, "any-test-like-v2 should read as 3 channels, 6 res blocks, emb 32: " + shape);
+        var ak = new AnimaKernels(accelerator);
+        using var imgB = accelerator.Allocate1D(image); using var pic = accelerator.Allocate1D<float>(3 * HW);
+        ak.ControlPicture(imgB.View, pic.View, PH, PW);
+        // the kernel against the host: channel-first, 2x - 1
+        var picHost = await pic.View.CopyToHostAsync();
+        for (int c = 0; c < 3; c++) for (int p = 0; p < HW; p += 997)
+            if (picHost[c * HW + p] != image[p * 3 + c] * 2f - 1f) throw new Exception($"ControlPicture [{c}, {p}] = {picHost[c * HW + p]}, want {image[p * 3 + c] * 2f - 1f}");
+        await ll.SetPictureAsync(pic.View, PH, PW);
+
+        const int C = AnimaKernels.LatentChannels, per = C * 64 * 64, ctxPer = AnimaDiT.ContextRows * AnimaDiT.ContextDim;
+        dit.SetGrid(1, 64, 64);
+        using var lat = accelerator.Allocate1D<float>(per); using var v = accelerator.Allocate1D<float>(per);
+        async Task<double> Call(int call, bool withLLLite)
+        {
+            var x = Raw($"call_{call}_input"); var sig = Raw($"call_{call}_timestep"); var ctx = Raw($"call_{call}_c_c_crossattn"); var gold = Raw($"call_{call}_output");
+            double worst = 0;
+            for (int row = 0; row < 2; row++)   // cfg 4: row 0 cond, row 1 uncond, each with its own context
+            {
+                var rc = ctx.AsSpan(row * ctxPer, ctxPer);
+                int rows = AnimaDiT.ContextRows;
+                while (rows > 0 && rc.Slice((rows - 1) * AnimaDiT.ContextDim, AnimaDiT.ContextDim).IndexOfAnyExcept(0f) < 0) rows--;
+                dit.SetContext(0, rc[..(rows * AnimaDiT.ContextDim)].ToArray(), rows);
+                var xr = x.AsSpan(row * per, per).ToArray();
+                lat.View.CopyFromCPU(xr);
+                dit.LLLite = withLLLite ? ll : null;
+                dit.Forward(lat.View, sig[row], 0, v.View);
+                var vv = await v.View.CopyToHostAsync();
+                var den = new float[per];
+                for (int i = 0; i < per; i++) den[i] = xr[i] - sig[row] * vv[i];
+                worst = Math.Max(worst, F2_RelRms(den, gold.AsSpan(row * per, per).ToArray()));
+            }
+            return worst;
+        }
+        double l0 = await Call(0, true), l1 = await Call(1, true), off = await Call(0, false);
+        string line = $"{shape} | with the LLLite: call 0 {l0:E2}, call 1 {l1:E2} (worst row); call 0 WITHOUT it {off:E2} (must be large)";
+        Console.WriteLine("[Anima] any-control LLLite vs ComfyUI run 16 (denoised): " + line);
+        Ur_Expect(Math.Max(l0, l1) < 1e-4 && off > 0.05, line);   // as the inpainting gate: 1e-4 (its calls landed at 1.3e-6..6.6e-6)
+        return line;
+    });
+
+    /// <summary>
     /// <see cref="AnimaLora"/> (anima-turbo-lora-v0.2 on anima-base-v1.0) against ComfyUI's LoraLoaderModelOnly (SpawnGen's run 10: strength 1.0 and 0.5 and a
     /// no-LoRA control, cfg 1, seed 42): the denoised output of the calls with the LoRA at each strength (the same LoRA object, its Strength changed between calls),
     /// the control without it, and two red checks (the 1.0 call at 0.5; the 1.0 call without the LoRA). ANIMA_BASE / ANIMA_LORA / ANIMA_LORA_RUN override the paths.

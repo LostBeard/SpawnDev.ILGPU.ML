@@ -4,6 +4,11 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **`AnimaKernels.ControlPicture`** (Lore): the 3-channel picture of a control LLLite (ComfyUI's "any control" template, anima-lllite-any-test-like-v2) straight
+  from ComfyUI's IMAGE as it is on the device, [H, W, 3] in [0, 1], to the trunk's [3, H, W] in [-1, 1] in one pass (no separate transpose; the 4-channel
+  inpainting sibling is `InpaintPicture`). `AnimaLLLite` takes that file as it is (3 channels, 6 res blocks, a 64 / 32 trunk, q-only modules, all read from
+  the weights). Gated against ComfyUI on Lore's run 16: `Anima_LLLiteAnyControl_MatchesComfyUi`.
+
 - **`ModelResidency.CanFit(bytes)`** (`ModelFit`, for SpawnDev.Hive's planner): would a model of this size fit, before anything loads: free memory as the
   device answers within the budget, plus idle pool scratch, then the idle kept models that would be dropped for it (a leased one never is), with
   `ReserveBytes` kept on top. `FitsWithoutDropping` says whether it fits without dropping a model. `OpfsModelCache.ListAsync` is now public (it was only

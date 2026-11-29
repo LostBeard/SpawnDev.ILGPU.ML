@@ -314,6 +314,24 @@ public sealed class AnimaKernels
         _inpaintPic(4 * H * W, rgb, mask, o, H * W, maskedInput ? 1 : 0);
     }
 
+    // o[c, y, x] = image[y, x, c] * 2 - 1   (image [H, W, 3] in [0, 1]: ComfyUI's IMAGE layout and range)
+    private Action<Index1D, FV, FV, int, int>? _controlPic;
+    private static void ControlPictureImpl(Index1D i, FV image, FV o, int HW, int dummy)
+    {
+        int c = i / HW, p = i - c * HW;
+        o[i] = image[p * 3 + c] * 2f - 1f;
+    }
+    /// <summary>
+    /// The 3-channel picture of a control LLLite (the "any control" template, anima-lllite-any-test-like-v2: lllite.cond_in_channels 3, no mask): ComfyUI's
+    /// IMAGE as it is on the device, [H, W, 3] in [0, 1], to the trunk's [3, H, W] in [-1, 1] in one pass (no separate transpose). The 4-channel inpainting
+    /// sibling is <see cref="InpaintPicture"/>. Gated against ComfyUI on Lore's run 16 (Anima_LLLiteAnyControl_MatchesComfyUi).
+    /// </summary>
+    public void ControlPicture(FV image, FV o, int H, int W)
+    {
+        _controlPic ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int>(ControlPictureImpl);
+        _controlPic(3 * H * W, image, o, H * W, 0);
+    }
+
     /// <summary>
     /// The DiT's rotate-half phase table [N, 64, 2] for a T x H/2 x W/2 token grid (head dim 128): pairs 0..21 temporal (t * theta_t^(-2j/44)),
     /// 22..42 rows, 43..63 columns (index * theta_hw^(-2k/42), theta_hw = 10000 * 4^(42/40)). Computed in double, stored as float (the taps match it
