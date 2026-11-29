@@ -784,12 +784,19 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     private MemoryBuffer1D<float, Stride1D.Dense>? _attDs;
     private Action<KernelConfig, FV, FV, FV, IV, int, int, int, int, ArrayView1D<byte, Stride1D.Dense>, FV>? _attCombineGroupQ8;
 
+    /// <summary>
+    /// The most rows a matrix product takes on the multi-row GEMV (<see cref="FusedDequantMatMul.ForwardRows"/>); more go to the GEMM (<see cref="FusedDequantMatMul.Forward"/>,
+    /// the tensor cores on CUDA for Q4_K / Q6_K). Default <see cref="FusedDequantMatMul.RowsMax"/>; env GGUF_ROWS_MAX (1..8) is the A/B for the few-row forwards (batched
+    /// decode steps, speculative checks).
+    /// </summary>
+    public static int RowsGemvMax = int.TryParse(Environment.GetEnvironmentVariable("GGUF_ROWS_MAX"), out var rm) && rm >= 1 && rm <= FusedDequantMatMul.RowsMax ? rm : FusedDequantMatMul.RowsMax;
+
     // decode steps (a few rows) read each weight once for all rows (ForwardRows); a prefill is a real GEMM. pre: x as q8_1, when its producer wrote it (opt-in int8 activations)
     private void Gemm(FV x, string name, FV o, int rows, int K, int N, FusedDequantMatMul.Q8Act? pre = null, FusedDequantMatMul? mm = null)
     {
         var (w, t) = _mats[name];
         mm ??= _mm;
-        if (rows <= FusedDequantMatMul.RowsMax) mm.ForwardRows(x, w.View, o, rows, K, N, t, pre);
+        if (rows <= RowsGemvMax) mm.ForwardRows(x, w.View, o, rows, K, N, t, pre);
         else mm.Forward(x, w.View, o, rows, K, N, t, pre);
     }
 

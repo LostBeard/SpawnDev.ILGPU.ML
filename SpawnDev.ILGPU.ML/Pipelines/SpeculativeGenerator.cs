@@ -17,6 +17,9 @@ public sealed class SpeculativeGenerator
     /// <summary>Counts of the last <see cref="GenerateAsync"/>: rounds (target forwards after the prompt), tokens proposed, tokens accepted.</summary>
     public (int Rounds, int Proposed, int Accepted) LastStats { get; private set; }
 
+    /// <summary>Wall time of the last <see cref="GenerateAsync"/>'s rounds, split: the draft's steps, the target's checks (each includes its readback wait), in ms.</summary>
+    public (double DraftMs, double VerifyMs) LastTimings { get; private set; }
+
     /// <summary>The share of proposed tokens the target kept in the last <see cref="GenerateAsync"/> (0 when none were proposed).</summary>
     public double AcceptanceRate => LastStats.Proposed == 0 ? 0 : (double)LastStats.Accepted / LastStats.Proposed;
 
@@ -40,6 +43,7 @@ public sealed class SpeculativeGenerator
     {
         var outp = new List<int>(maxNew);
         int rounds = 0, proposed = 0, accepted = 0;
+        long draftTicks = 0, verifyTicks = 0;
         try
         {
             if (maxNew <= 0) return Array.Empty<int>();
@@ -55,6 +59,7 @@ public sealed class SpeculativeGenerator
                 int p = _target.Position;                                       // x's position
                 int k = Math.Min(K, Math.Min(maxNew - outp.Count - 1, Math.Min(_target.MaxSeq - p - 1, _draft.MaxSeq - _draft.Position - pending.Length)));
                 var d = new int[Math.Max(k, 0)];
+                long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
                 if (k > 0)
                 {
                     // the draft: its pending tokens, then k - 1 steps on its own proposals
@@ -64,7 +69,9 @@ public sealed class SpeculativeGenerator
                 }
                 // the target: x and the proposals in one forward; t[i] = its choice after x, d[0..i)
                 var check = new int[k + 1]; check[0] = x; Array.Copy(d, 0, check, 1, k);
+                long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
                 var t = await _target.VerifyAsync(check, ct).ConfigureAwait(false);
+                draftTicks += t1 - t0; verifyTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t1;
                 rounds++; proposed += k;
                 int j = 0;
                 while (j < k && d[j] == t[j]) j++;
@@ -80,7 +87,11 @@ public sealed class SpeculativeGenerator
                 else pending = new[] { d[k - 1], x };
             }
         }
-        finally { LastStats = (rounds, proposed, accepted); }
+        finally
+        {
+            LastStats = (rounds, proposed, accepted);
+            LastTimings = (draftTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency, verifyTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+        }
 
         bool Emit(int tok)
         {

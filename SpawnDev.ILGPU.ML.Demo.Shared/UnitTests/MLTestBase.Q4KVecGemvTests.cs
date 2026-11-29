@@ -76,6 +76,80 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// The multi-row Q4_K GEMV (<c>GemvRowsQ4_KVecImpl</c>: the one-row shuffle kernel's layout with the rows in an inner loop) where 32-lane shuffles run: each
+    /// of M = 2..8 rows equals the one-row kernel on that row BIT FOR BIT (a speculative check then picks exactly the tokens the decode steps would), it
+    /// matches the CPU oracle, and it is the kernel that ran. Shapes with outputs that do not fill the last warp or group.
+    /// </summary>
+    [TestMethod]
+    public async Task Gemv_Q4KVecRows_EachRowEqualsTheOneRowKernel() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.Cuda) throw new UnsupportedTestException("the multi-row vector kernels run on CUDA (other backends keep the word-wise rows kernel until measured there)");
+        using var fused = new Kernels.FusedDequantMatMul(accelerator);
+        if (!fused.CanShuffle32) throw new UnsupportedTestException("32-lane warp shuffles (the one-row kernel it must equal is the shuffle kernel)");
+        bool? shuffleSaved = Kernels.FusedDequantMatMul.Q4KVecShuffle;
+        Kernels.FusedDequantMatMul.Q4KVecShuffle = true;
+        var notes = new List<string>();
+        try
+        {
+            foreach (var (type, K, N, oneName, rowsName) in new[] {
+                (GGMLType.Q4_K, 4096, 203, "q4k-vec-shuffle", "q4k-vec-rows"), (GGMLType.Q4_K, 1536, 9, "q4k-vec-shuffle", "q4k-vec-rows"), (GGMLType.Q4_K, 2048, 3072, "q4k-vec-shuffle", "q4k-vec-rows"),
+                (GGMLType.Q6_K, 4096, 203, "q6k-vec-split", "q6k-vec-split-rows"), (GGMLType.Q6_K, 1536, 9, "q6k-vec-split", "q6k-vec-split-rows") })
+            {
+                var rng = new Random(13 + K + N);
+                int bytesPerRow = RowBytes(type, K);
+                var weightBytes = new byte[N * bytesPerRow];
+                var wRows = new float[N][];
+                for (int n = 0; n < N; n++)
+                {
+                    var rowBytes = MakeBlocks(type, K, rng);
+                    Buffer.BlockCopy(rowBytes, 0, weightBytes, n * bytesPerRow, bytesPerRow);
+                    wRows[n] = ReferenceDequant(type, rowBytes, K);
+                }
+                const int MaxM = Kernels.FusedDequantMatMul.RowsMax;
+                var input = new float[MaxM * K];
+                for (int i = 0; i < input.Length; i++) input[i] = (float)(rng.NextDouble() * 2 - 1);
+                using var weightBuf = AllocatePadded(accelerator, weightBytes);
+                using var inputBuf = accelerator.Allocate1D(input);
+                using var outBuf = accelerator.Allocate1D<float>((long)MaxM * N);
+                using var oneBuf = accelerator.Allocate1D<float>(N);
+                // the one-row kernel on each row
+                var one = new float[MaxM][];
+                for (int m = 0; m < MaxM; m++)
+                {
+                    fused.ForwardRows(inputBuf.View.SubView((long)m * K, K), weightBuf.View, oneBuf.View, 1, K, N, type);
+                    if (fused.LastRowsKernel != oneName) throw new Exception($"{type}: the one-row reference ran on '{fused.LastRowsKernel}', not '{oneName}'");
+                    await accelerator.SynchronizeAsync();
+                    one[m] = await oneBuf.CopyToHostAsync<float>(0, N);
+                }
+                for (int M = 2; M <= MaxM; M++)
+                {
+                    outBuf.MemSetToZero();
+                    fused.ForwardRows(inputBuf.View.SubView(0, (long)M * K), weightBuf.View, outBuf.View, M, K, N, type);
+                    string r = fused.LastRowsKernel;
+                    await accelerator.SynchronizeAsync();
+                    var got = await outBuf.CopyToHostAsync<float>(0, (long)M * N);
+                    if (r != rowsName) throw new Exception($"{type} K={K} N={N} M={M}: ran on '{r}', not '{rowsName}'");
+                    for (int m = 0; m < M; m++)
+                    {
+                        var row = got.AsSpan(m * N, N).ToArray();
+                        if (!row.SequenceEqual(one[m]))
+                            throw new Exception($"{type} K={K} N={N} M={M} row {m}: differs from the one-row kernel, max |diff| {row.Zip(one[m], (a, b) => Math.Abs(a - b)).Max():E2}");
+                        if (M == MaxM)
+                        {
+                            var e = new float[N];
+                            for (int n = 0; n < N; n++) { double s = 0; for (int k = 0; k < K; k++) s += input[m * K + k] * wRows[n][k]; e[n] = (float)s; }
+                            AssertCloseQuant(row, e, 2e-3f, $"{type} rows GEMV K={K} N={N} M={M} row {m}");
+                        }
+                    }
+                }
+                notes.Add($"{type} K={K} N={N}: {rowsName} M=2..{MaxM} bitwise = {oneName} per row");
+            }
+        }
+        finally { Kernels.FusedDequantMatMul.Q4KVecShuffle = shuffleSaved; }
+        return string.Join("; ", notes);
+    });
+
+    /// <summary>
     /// The one-row Q8_0 decode GEMV (<c>GemvQ8_0VecImpl</c>: a lane per block pair, 17 aligned word loads, four outputs a warp) against the CPU dequant oracle:
     /// K = 2048 with N = 203, K = 192 with N = 9 (fewer pairs than lanes), K = 6144 with N = 5; it must be the kernel that ran, and a misaligned input view
     /// must take the word-wise kernel and still match. Added 2026-11-05 with the kernel (qwen3:1.7b Q8_0 decode: its GEMVs ran ~200 GB/s on the RTX 4070).

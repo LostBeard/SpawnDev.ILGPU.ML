@@ -44,6 +44,29 @@ v1 DONE: `GgufBatchDecoder.VerifyAsync` + `Rewind`, `SpeculativeGenerator`; test
 model plus a random LoRA: its own greedy output differs, 18/128 accepted at k = 7, output still identical). The check has at most MaxBatch rows (k <= 7 at the
 default 8). Next: the speed benchmark (test 3), then `GgufGenerator.CreateAsync(..., draft:)`.
 
+## Speed (2026-11-29, RTX 4070 CUDA, qwen3:8b target, qwen3:1.7b draft, 128 tokens): SLOWER than plain, cause found
+
+Plain decode 68-70 tok/s. Speculative k = 2 / 4 / 6: 0.62x / 0.53x / 0.49x, acceptance 67% / 47% / 41%, tokens identical to plain. Split per round:
+the draft is cheap (4.5 ms a step), the CHECK is not: 1 / 3 / 5 / 7 rows = 15.1 / 41.9 / 58.8 / 75.3 ms, ~13 ms (a whole decode step) per extra row.
+Per-kernel profile, 1 row vs 4: gate-up 5.36 -> 21.79 ms, down 3.73 -> 11.18, qkv 1.67 -> 5.04; attention flat. ForwardRows' word-wise multi-row
+kernels are issue-bound (per row they redo the decode and the input loads), so M rows cost ~M x one row.
+
+Tried: the one-row vector kernels with the rows in an inner loop (GemvRowsQ4_KVecImpl, GemvRowsQ6_KVec[Split]Impl; each row bit-identical to the
+one-row kernel, Gemv_Q4KVecRows_EachRowEqualsTheOneRowKernel): 4-row check 51.6 -> 44.0 ms, k = 2 0.62x -> 0.77x. Still issue-bound (the old notes
+in FusedDequantMatMul measured exactly this: the one-row kernels move more input bytes through L1 than weight bytes). The plain Q6_K rows kernel
+(the LM head) is SLOWER than the word-wise one at 4 rows (3.31 -> 3.87 ms).
+
+Bitwise equality with the decode steps is not reachable end to end anyway: the check's attention is the prefill kernel (FlashMma on CUDA), not the
+decode split-K one. So the goal is a FAST check at prefill quality (the default prefill GEMM for > 8 rows already rounds weights and activations to f16
+on the tensor cores), with the token-equality test kept as the gate.
+
+Break-even arithmetic (k = 2, 2.33 tokens a round measured): a round must cost under 2.33 x 14.7 = 34 ms; 1.5x needs ~23 ms = draft 2 x 4.5 + a
+check of ~14 ms, i.e. a 3-row check at about one decode step. Only the tensor cores do that (a row of an m16n8k16 tile is free).
+
+Next: (1) A/B the existing tensor-core GEMM for 2..8 rows (GgufBatchDecoder.RowsGemvMax, env GGUF_ROWS_MAX=1). (2) If it is not near one row, a
+small-M tensor-core GEMV: Q4_K nibbles are exact in f16, activations split hi + lo (EnableMmaF16's 22-bit trick), the sub-block scales applied in fp32
+after the MMA; it also serves batched decode (Hive: Batch > 1 is the same few-row GEMV). (3) The draft on captured, device-drawn steps.
+
 ## v2 (later)
 
 Sampling with the standard rejection rule (accept d with min(1, p_T(d) / p_D(d)), else resample from max(0, p_T - p_D)), which keeps the target's

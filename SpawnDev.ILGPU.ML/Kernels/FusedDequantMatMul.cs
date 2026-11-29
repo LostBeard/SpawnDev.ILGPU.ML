@@ -2856,11 +2856,38 @@ public class FusedDequantMatMul : IDisposable
             LastRowsKernel = shuffle ? "q4k-vec-shuffle" : "q4k-vec";
             return;
         }
+        if (M > 1 && type == GGMLType.Q4_K && !ForceGenericRows && Q4KVec && RowsVec && K % 256 == 0 && (Q4KVecShuffle ?? _accelerator.AcceleratorType == AcceleratorType.Cuda) && CanShuffle32
+            && (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) == 0 && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & 15) == 0)
+        {
+            _gemvRowsQ4KVec ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GemvRowsQ4_KVecImpl);
+            _gemvRowsQ4KVec(new KernelConfig((N + Q4KVecCols * Q4KVecRows - 1) / (Q4KVecCols * Q4KVecRows), Q4KVecCols * 32),
+                input.SubView(0, (long)M * K).BaseView.Cast<Vec4LoadMatMul.F4>(), weightQuant.BaseView.Cast<W16>(), output, pb.View);
+            LastRowsKernel = "q4k-vec-rows";
+            return;
+        }
+        // Q6_K: the split shapes only (ffn_down, v); a rows version of the plain kernel (the LM head) was SLOWER than the word-wise one at 4 rows (3.31 -> 3.87 ms)
+        if (M > 1 && type == GGMLType.Q6_K && !ForceGenericRows && Q6Vec && RowsVec && _accelerator.AcceleratorType == AcceleratorType.Cuda && K % 256 == 0
+            && (Q6VecSplit ?? true) && N <= Q6SplitMaxN && CanShuffle32
+            && (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) == 0 && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & 3) == 0)
+        {
+            _gemvRowsQ6Split ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GemvRowsQ6_KVecSplitImpl);
+            _gemvRowsQ6Split(new KernelConfig((N + Q8VecRows - 1) / Q8VecRows, Q6SplitWarps * 32), input.SubView(0, (long)M * K).BaseView.Cast<Vec4LoadMatMul.F4>(),
+                weightQuant.Cast<byte, int>(), output, pb.View);
+            LastRowsKernel = "q6k-vec-split-rows";
+            return;
+        }
         LastRowsKernel = kernel == null ? "per-element" : $"rows-{type}";
         kernel ??= _gemvRows ??= LoadRows(GemvRowsImpl);
         kernel(new KernelConfig(N, GemvGroupSize), input, weightQuant.Cast<byte, int>(), output, pb.View);
     }
 
+    /// <summary>
+    /// M = 2..<see cref="RowsMax"/> Q4_K rows on <c>GemvRowsQ4_KVecImpl</c> (the one-row vector kernel's layout, rows in an inner loop, each row bit-identical
+    /// to the one-row kernel) where the one-row shuffle kernel runs (CUDA by default). Env GGUF_ROWS_VEC=0 is the A/B (the word-wise rows kernel).
+    /// </summary>
+    public static bool RowsVec = Environment.GetEnvironmentVariable("GGUF_ROWS_VEC") != "0";
+    private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>? _gemvRowsQ4KVec;
+    private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>? _gemvRowsQ6Split;
     /// <summary>A/B switch (env GGUF_GEMV_ROWS_GENERIC=1): <see cref="ForwardRows"/> on its per-element kernel for every type instead of the word-wise Q8_0 / Q4_K / Q6_K ones.</summary>
     public static bool ForceGenericRows = Environment.GetEnvironmentVariable("GGUF_GEMV_ROWS_GENERIC") == "1";
     private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>? _gemvRowsQ8_0, _gemvRowsQ4_K, _gemvRowsQ6_K, _gemvRowsQ8G;
@@ -3127,6 +3154,82 @@ public class FusedDequantMatMul : IDisposable
             for (int k = 0; k < Q6SplitWarps; k++) s += sh[k * 4 + tid];
             output[n0 + tid] = s;
         }
+    }
+
+    // M = 2..RowsMax Q6_K rows: one row's four outputs of one unit (the lane's four float4 of row m) added EXACTLY as the one-row kernels add them,
+    // p += Q6Unit(...): Q6Unit ends in a multiply, so the add fuses into an FMA there; a product kept in a variable and added later rounds differently
+    // (MEASURED: 1.95e-3 on a K = 4096 sum, not bitwise)
+    private static void Q6RowAcc(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView1D<int, Stride1D.Dense> w, int xb, int so, int rowB, int h, int l, bool r1, bool r2, bool r3,
+        ref float p0, ref float p1, ref float p2, ref float p3)
+    {
+        var x0 = x4.AsAligned16()[xb]; var x1 = x4.AsAligned16()[xb + 8]; var x2 = x4.AsAligned16()[xb + 16]; var x3 = x4.AsAligned16()[xb + 24];
+        p0 += Q6Unit(w, so, h, l, x0, x1, x2, x3);
+        if (r1) p1 += Q6Unit(w, so + rowB, h, l, x0, x1, x2, x3);
+        if (r2) p2 += Q6Unit(w, so + 2 * rowB, h, l, x0, x1, x2, x3);
+        if (r3) p3 += Q6Unit(w, so + 3 * rowB, h, l, x0, x1, x2, x3);
+    }
+
+    // GemvQ6_KVecSplitImpl for M rows (the rows in an inner loop: a unit's weights from DRAM once): each row's sums, shuffles and cross-warp adds in the
+    // one-row kernel's order, so each row equals it bit for bit
+    private static void GemvRowsQ6_KVecSplitImpl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<int, Stride1D.Dense> p)
+    {
+        int M = p[0], K = p[1], N = p[2];
+        int tid = Group.IdxX, lane = tid & 31, wid = tid >> 5, n0 = Grid.IdxX * Q8VecRows;
+        int nsb = K >> 8, rowB = nsb * 210, nU = nsb * 16, k4 = K >> 2;
+        bool r0 = n0 < N, r1 = n0 + 1 < N, r2 = n0 + 2 < N, r3 = n0 + 3 < N;
+        float a00 = 0f, a01 = 0f, a02 = 0f, a03 = 0f, a10 = 0f, a11 = 0f, a12 = 0f, a13 = 0f, a20 = 0f, a21 = 0f, a22 = 0f, a23 = 0f, a30 = 0f, a31 = 0f, a32 = 0f, a33 = 0f;
+        float a40 = 0f, a41 = 0f, a42 = 0f, a43 = 0f, a50 = 0f, a51 = 0f, a52 = 0f, a53 = 0f, a60 = 0f, a61 = 0f, a62 = 0f, a63 = 0f, a70 = 0f, a71 = 0f, a72 = 0f, a73 = 0f;
+        if (r0)
+        {
+            for (int u = wid * 32 + lane; u < nU; u += 32 * Q6SplitWarps)
+            {
+                int sb = u >> 4, h = (u >> 3) & 1, l = (u & 7) << 2;
+                int xb = ((sb << 8) + (h << 7) + l) >> 2, so = n0 * rowB + sb * 210;
+                for (int m = 0; m < M; m++)
+                {
+                    int xm = m * k4 + xb;
+                    if (m == 0) Q6RowAcc(x4, w, xm, so, rowB, h, l, r1, r2, r3, ref a00, ref a01, ref a02, ref a03);
+                    else if (m == 1) Q6RowAcc(x4, w, xm, so, rowB, h, l, r1, r2, r3, ref a10, ref a11, ref a12, ref a13);
+                    else if (m == 2) Q6RowAcc(x4, w, xm, so, rowB, h, l, r1, r2, r3, ref a20, ref a21, ref a22, ref a23);
+                    else if (m == 3) Q6RowAcc(x4, w, xm, so, rowB, h, l, r1, r2, r3, ref a30, ref a31, ref a32, ref a33);
+                    else if (m == 4) Q6RowAcc(x4, w, xm, so, rowB, h, l, r1, r2, r3, ref a40, ref a41, ref a42, ref a43);
+                    else if (m == 5) Q6RowAcc(x4, w, xm, so, rowB, h, l, r1, r2, r3, ref a50, ref a51, ref a52, ref a53);
+                    else if (m == 6) Q6RowAcc(x4, w, xm, so, rowB, h, l, r1, r2, r3, ref a60, ref a61, ref a62, ref a63);
+                    else Q6RowAcc(x4, w, xm, so, rowB, h, l, r1, r2, r3, ref a70, ref a71, ref a72, ref a73);
+                }
+            }
+        }
+        var sh = SharedMemory.Allocate<float>(RowsMax * Q6SplitWarps * Q8VecRows);
+        SplitShuffleStore(sh, lane, wid, 0, a00, a01, a02, a03);
+        SplitShuffleStore(sh, lane, wid, 1, a10, a11, a12, a13);
+        if (M > 2) SplitShuffleStore(sh, lane, wid, 2, a20, a21, a22, a23);
+        if (M > 3) SplitShuffleStore(sh, lane, wid, 3, a30, a31, a32, a33);
+        if (M > 4) SplitShuffleStore(sh, lane, wid, 4, a40, a41, a42, a43);
+        if (M > 5) SplitShuffleStore(sh, lane, wid, 5, a50, a51, a52, a53);
+        if (M > 6) SplitShuffleStore(sh, lane, wid, 6, a60, a61, a62, a63);
+        if (M > 7) SplitShuffleStore(sh, lane, wid, 7, a70, a71, a72, a73);
+        Group.Barrier();
+        // thread (m, o) sums its output over the warps, k = 0.. in order (the one-row kernel's loop)
+        if (tid < M * Q8VecRows)
+        {
+            int m = tid >> 2, o = tid & 3;
+            if (n0 + o < N)
+            {
+                float s = 0f;
+                for (int k = 0; k < Q6SplitWarps; k++) s += sh[(m * Q6SplitWarps + k) * 4 + o];
+                output[m * N + n0 + o] = s;
+            }
+        }
+    }
+    private static void SplitShuffleStore(ArrayView<float> sh, int lane, int wid, int m, float p0, float p1, float p2, float p3)
+    {
+        for (int off = 16; off > 0; off >>= 1)
+        {
+            p0 += Warp.ShuffleXor(p0, off); p1 += Warp.ShuffleXor(p1, off);
+            p2 += Warp.ShuffleXor(p2, off); p3 += Warp.ShuffleXor(p3, off);
+        }
+        int b = (m * Q6SplitWarps + wid) * 4;
+        if (lane == 0) { sh[b] = p0; sh[b + 1] = p1; sh[b + 2] = p2; sh[b + 3] = p3; }
     }
 
     // ---- opt-in int8 activations, Q6_K (ggml vec_dot_q6_K_q8_1 in dp4a) ----
@@ -3554,6 +3657,73 @@ public class FusedDequantMatMul : IDisposable
             if (r1) output[n0 + 1] = p1;
             if (r2) output[n0 + 2] = p2;
             if (r3) output[n0 + 3] = p3;
+        }
+    }
+
+    // M = 2..RowsMax Q4_K rows on GemvQ4_KVecShuffleImpl's layout (a warp per Q4KVecRows outputs, a lane per t-unit, 128-bit loads, shuffle reduction) with
+    // the rows in an inner loop: a t-unit's weights come from DRAM once and serve every row from L1. Row m's sums are the one-row kernel's expression in the
+    // same order with the same reduction, so each row equals GemvQ4_KVecShuffleImpl on that row bit for bit (a speculative check = the decode steps).
+    private static void GemvRowsQ4_KVecImpl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView<W16> w16, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<int, Stride1D.Dense> p)
+    {
+        int M = p[0], K = p[1], N = p[2];
+        int tid = Group.IdxX, lane = tid & 31, n0 = (Grid.IdxX * Q4KVecCols + (tid >> 5)) * Q4KVecRows;
+        int nsb = K >> 8, rowW = nsb * 9, nTU = nsb * 4, k4 = K >> 2;
+        bool r0 = n0 < N, r1 = n0 + 1 < N, r2 = n0 + 2 < N, r3 = n0 + 3 < N;
+        float a00 = 0f, a01 = 0f, a02 = 0f, a03 = 0f, a10 = 0f, a11 = 0f, a12 = 0f, a13 = 0f, a20 = 0f, a21 = 0f, a22 = 0f, a23 = 0f, a30 = 0f, a31 = 0f, a32 = 0f, a33 = 0f;
+        float a40 = 0f, a41 = 0f, a42 = 0f, a43 = 0f, a50 = 0f, a51 = 0f, a52 = 0f, a53 = 0f, a60 = 0f, a61 = 0f, a62 = 0f, a63 = 0f, a70 = 0f, a71 = 0f, a72 = 0f, a73 = 0f;
+        if (r0)
+        {
+            for (int tu = lane; tu < nTU; tu += 32)
+            {
+                int sb = tu >> 2, t = tu & 3, so16 = n0 * rowW + sb * 9;
+                for (int m = 0; m < M; m++)
+                {
+                    int xb = m * k4 + (sb << 6) + 16 * t;
+                    var xl0 = x4.AsAligned16()[xb]; var xl1 = x4.AsAligned16()[xb + 1]; var xl2 = x4.AsAligned16()[xb + 2]; var xl3 = x4.AsAligned16()[xb + 3];
+                    var xl4 = x4.AsAligned16()[xb + 4]; var xl5 = x4.AsAligned16()[xb + 5]; var xl6 = x4.AsAligned16()[xb + 6]; var xl7 = x4.AsAligned16()[xb + 7];
+                    var xh0 = x4.AsAligned16()[xb + 8]; var xh1 = x4.AsAligned16()[xb + 9]; var xh2 = x4.AsAligned16()[xb + 10]; var xh3 = x4.AsAligned16()[xb + 11];
+                    var xh4 = x4.AsAligned16()[xb + 12]; var xh5 = x4.AsAligned16()[xb + 13]; var xh6 = x4.AsAligned16()[xb + 14]; var xh7 = x4.AsAligned16()[xb + 15];
+                    float sl = Sum16(xl0, xl1, xl2, xl3) + Sum16(xl4, xl5, xl6, xl7), shh = Sum16(xh0, xh1, xh2, xh3) + Sum16(xh4, xh5, xh6, xh7);
+                    float v0 = Q4KTUnit(w16, so16, t, xl0, xl1, xl2, xl3, xl4, xl5, xl6, xl7, xh0, xh1, xh2, xh3, xh4, xh5, xh6, xh7, sl, shh);
+                    float v1 = r1 ? Q4KTUnit(w16, so16 + rowW, t, xl0, xl1, xl2, xl3, xl4, xl5, xl6, xl7, xh0, xh1, xh2, xh3, xh4, xh5, xh6, xh7, sl, shh) : 0f;
+                    float v2 = r2 ? Q4KTUnit(w16, so16 + 2 * rowW, t, xl0, xl1, xl2, xl3, xl4, xl5, xl6, xl7, xh0, xh1, xh2, xh3, xh4, xh5, xh6, xh7, sl, shh) : 0f;
+                    float v3 = r3 ? Q4KTUnit(w16, so16 + 3 * rowW, t, xl0, xl1, xl2, xl3, xl4, xl5, xl6, xl7, xh0, xh1, xh2, xh3, xh4, xh5, xh6, xh7, sl, shh) : 0f;
+                    if (m == 0) { a00 += v0; a01 += v1; a02 += v2; a03 += v3; }
+                    else if (m == 1) { a10 += v0; a11 += v1; a12 += v2; a13 += v3; }
+                    else if (m == 2) { a20 += v0; a21 += v1; a22 += v2; a23 += v3; }
+                    else if (m == 3) { a30 += v0; a31 += v1; a32 += v2; a33 += v3; }
+                    else if (m == 4) { a40 += v0; a41 += v1; a42 += v2; a43 += v3; }
+                    else if (m == 5) { a50 += v0; a51 += v1; a52 += v2; a53 += v3; }
+                    else if (m == 6) { a60 += v0; a61 += v1; a62 += v2; a63 += v3; }
+                    else { a70 += v0; a71 += v1; a72 += v2; a73 += v3; }
+                }
+            }
+        }
+        ReduceStore4(output, lane, 0, N, n0, a00, a01, a02, a03);
+        ReduceStore4(output, lane, 1, N, n0, a10, a11, a12, a13);
+        if (M > 2) ReduceStore4(output, lane, 2, N, n0, a20, a21, a22, a23);
+        if (M > 3) ReduceStore4(output, lane, 3, N, n0, a30, a31, a32, a33);
+        if (M > 4) ReduceStore4(output, lane, 4, N, n0, a40, a41, a42, a43);
+        if (M > 5) ReduceStore4(output, lane, 5, N, n0, a50, a51, a52, a53);
+        if (M > 6) ReduceStore4(output, lane, 6, N, n0, a60, a61, a62, a63);
+        if (M > 7) ReduceStore4(output, lane, 7, N, n0, a70, a71, a72, a73);
+    }
+
+    // a warp's four outputs of row m: the lanes' sums reduced by GemvQ4_KVecShuffleImpl's shuffles, lane 0 stores them (output row m: [m * N + n])
+    private static void ReduceStore4(ArrayView1D<float, Stride1D.Dense> output, int lane, int m, int N, int n0, float p0, float p1, float p2, float p3)
+    {
+        for (int off = 16; off > 0; off >>= 1)
+        {
+            p0 += Warp.ShuffleXor(p0, off); p1 += Warp.ShuffleXor(p1, off);
+            p2 += Warp.ShuffleXor(p2, off); p3 += Warp.ShuffleXor(p3, off);
+        }
+        if (lane == 0)
+        {
+            int o = m * N + n0;
+            if (n0 < N) output[o] = p0;
+            if (n0 + 1 < N) output[o + 1] = p1;
+            if (n0 + 2 < N) output[o + 2] = p2;
+            if (n0 + 3 < N) output[o + 3] = p3;
         }
     }
 
