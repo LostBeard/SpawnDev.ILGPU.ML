@@ -38,6 +38,12 @@ plus GenerationStats. Later: `GgufGenerator.CreateAsync(..., draft:)` so the pip
 2. Rewind alone: prefill, step 3 tokens, rewind 2, step 2 others: logits equal a fresh run of the same tokens.
 3. Speed (benchmark, not a gate): qwen2.5 0.5B draft for qwen2.5 7B target; tokens/s against plain decode, acceptance rate.
 
+## Status (2026-11-29)
+
+v1 DONE: `GgufBatchDecoder.VerifyAsync` + `Rewind`, `SpeculativeGenerator`; tests 1 and 2 green on CUDA / OpenCL / WebGPU (the "different draft" is the same
+model plus a random LoRA: its own greedy output differs, 18/128 accepted at k = 7, output still identical). The check has at most MaxBatch rows (k <= 7 at the
+default 8). Next: the speed benchmark (test 3), then `GgufGenerator.CreateAsync(..., draft:)`.
+
 ## v2 (later)
 
 Sampling with the standard rejection rule (accept d with min(1, p_T(d) / p_D(d)), else resample from max(0, p_T - p_D)), which keeps the target's

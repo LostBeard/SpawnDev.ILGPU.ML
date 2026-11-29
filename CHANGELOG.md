@@ -4,6 +4,15 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **Same-device speculative decoding, greedy: `SpeculativeGenerator(target, draft, k)`** (for SpawnDev.Hive). A small draft model proposes up to k tokens;
+  the target checks them all in one forward and keeps the longest prefix matching its own choices plus its own next token, so the output IS the target's
+  greedy output (a rejected proposal costs speed, never a different token). `LastStats` / `AcceptanceRate` report rounds, proposed and accepted tokens.
+  Engine pieces on `GgufBatchDecoder`: `VerifyAsync(ids)` (a prefill-style forward with every row's greedy token; only the candidates are read back) and
+  `Rewind(position)` (the cache is position-addressed: nothing is copied; captured decode steps follow, as they read the position from a device buffer).
+  Gated on CUDA, OpenCL and WebGPU: `SpeculativeGenerator_Greedy_EqualsTheTargetsGreedy` (40 tokens identical to plain greedy at k = 1, 4, 7, with the same
+  model as draft, every proposal accepted, and with a disagreeing LoRA draft, 18 of 128 accepted at k = 7) and `GgufBatchDecoder_RewindAndVerify_MatchStepByStep`
+  (a rewound run's logits equal a fresh run's bit for bit).
+
 ## 5.8.44 - 2026-11-29 - Content ids for model files; GenerationResult.Stats; ModelResidency.CanFit; AnimaKernels.ControlPicture
 
 - **`AnimaKernels.ControlPicture`** (Lore): the 3-channel picture of a control LLLite (ComfyUI's "any control" template, anima-lllite-any-test-like-v2) straight

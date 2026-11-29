@@ -992,7 +992,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     }
 
     // every kernel of one forward (no sync): the embedding gather through the candidate kernels. Decode steps on WebGPU are captured from here and replayed.
-    private (FV Logits, FV Cand, int OutRows) EncodeForward(IV idBuf, int R, bool decode, float temperature, int p, bool dev = false)
+    private (FV Logits, FV Cand, int OutRows) EncodeForward(IV idBuf, int R, bool decode, float temperature, int p, bool dev = false, bool allRows = false)
     {
         int C = Hidden, kvC = KvHeads * HeadDim;
         var seqView = _seqBuf!.View;
@@ -1191,9 +1191,9 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
             // lost the device on qwen3:4b with a prefill encoded as one command buffer, 2026-11-01). A decode step is untouched (its captured plan replays it).
             if (!decode) (_acc as SpawnDev.ILGPU.WebGPU.WebGPUAccelerator)?.FlushPendingCommands();
         }
-        // the LM head on the output norm's rows: every row when decoding, the last row of a prefill
-        int outRows = decode ? R : 1;
-        var hnOut = decode ? hn : hn.SubView((long)(R - 1) * C, C);
+        // the LM head on the output norm's rows: every row when decoding (or verifying: VerifyAsync), the last row of a prefill
+        int outRows = decode || allRows ? R : 1;
+        var hnOut = decode || allRows ? hn : hn.SubView((long)(R - 1) * C, C);
         var logits = Buf(ref _logits, (long)outRows * Vocab);
         Gemm(hnOut, _head, logits, outRows, C, Vocab, decode ? _hnQ8 : null); Prof("head");
         // WebGL: no candidates (the gather takes its slots from Atomic.Add, which WebGL cannot return: SpawnDev.ILGPU's vote emulation; 5.4.15 refuses the kernel),
@@ -1266,7 +1266,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     /// </summary>
     /// <param name="ids">The tokens (null: device draws, each row's input is the token its sequence drew last, and the step ends with the rows' next draws).</param>
     /// <param name="readBack">Read the candidates now (the forward's one wait); false leaves the step queued (they are read when <see cref="SampleAsync"/> needs them).</param>
-    private async Task ForwardAsync(int[]? ids, int[]? seqs, bool decode, float temperature, bool readBack, CancellationToken ct)
+    private async Task ForwardAsync(int[]? ids, int[]? seqs, bool decode, float temperature, bool readBack, CancellationToken ct, bool allRows = false)
     {
         bool dev = ids == null;
         int R = dev ? seqs!.Length : ids!.Length, p = Position;
@@ -1288,7 +1288,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         FV logits, cand; int outRows;
         if (decode && CaptureActive) (logits, cand, outRows) = await CapturedStepAsync(idBuf, R, temperature, p, dev).ConfigureAwait(false);
         else if (decode && CaptureCudaActive) (logits, cand, outRows) = CudaCapturedStep(idBuf, R, temperature, p, dev);
-        else (logits, cand, outRows) = EncodeForward(idBuf, R, decode, temperature, p, dev);
+        else (logits, cand, outRows) = EncodeForward(idBuf, R, decode, temperature, p, dev, allRows);
         long t2 = System.Diagnostics.Stopwatch.GetTimestamp();
         _lastP = p;
         Position += decode ? 1 : R;
@@ -1453,6 +1453,38 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     {
         if (sequences.Length == 0) throw new ArgumentException("at least one sequence");
         if (sequences.Any(s => s < 0 || s >= Batch) || sequences.Distinct().Count() != sequences.Length) throw new ArgumentException($"distinct sequences below {Batch}");
+    }
+
+    /// <summary>
+    /// Speculative decoding's check (<see cref="SpeculativeGenerator"/>): run <paramref name="ids"/> through sequence 0 at <see cref="Position"/>.. as a prefill does
+    /// (causal over the cache, one forward), with logits for EVERY row, and return each row's greedy token: element i is the model's choice after seeing
+    /// ids[0..i]. One live sequence only; at most <see cref="MaxBatch"/> rows (the candidate buffers' rows). Only the candidates are read back (never the
+    /// logits); <see cref="SampleAsync"/> and <see cref="ReadLogitsAsync"/> see every row afterwards. <see cref="Position"/> advances by ids.Length: a
+    /// <see cref="Rewind"/> drops the rows past the ones kept.
+    /// </summary>
+    public async Task<int[]> VerifyAsync(int[] ids, CancellationToken ct = default)
+    {
+        if (ids.Length == 0) throw new ArgumentException("no tokens");
+        if (ids.Length > MaxBatch) throw new ArgumentException($"at most {MaxBatch} rows (MaxBatch)");
+        if (Batch != 1) throw new InvalidOperationException("VerifyAsync runs on one live sequence");
+        _cacheIds = null; _drawPos = -1;
+        await ForwardAsync(ids, null, decode: false, 0f, readBack: true, ct, allRows: true).ConfigureAwait(false);
+        var best = new int[ids.Length];
+        for (int r = 0; r < best.Length; r++) best[r] = await SampleAsync(r, 1f, _greedyRng).ConfigureAwait(false);
+        return best;
+    }
+    private readonly Random _greedyRng = new(0);                              // unread at temperature 0 (the argmax); SampleAsync takes one
+
+    /// <summary>
+    /// Move sequence 0 back to <paramref name="position"/> (at most <see cref="Position"/>): the cache rows from there on are forgotten (attention reads only the
+    /// rows below the position, and the next forward overwrites them; the cache is position-addressed, so nothing is copied). One live sequence only.
+    /// Captured decode steps follow: they read the position from a device buffer written every step.
+    /// </summary>
+    public void Rewind(int position)
+    {
+        if (Batch != 1) throw new InvalidOperationException("Rewind moves one live sequence");
+        if (position < 0 || position > Position) throw new ArgumentOutOfRangeException(nameof(position), $"0..{Position}");
+        Position = position; _cacheIds = null; _drawPos = -1;
     }
 
     /// <summary>The last forward's logits [rows, Vocab] row-major (a prefill: one row), read from the device.</summary>
