@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.41</Version>
-		<PackageReleaseNotes>v5.8.41 - Fixes FLUX 3 Klein's VAE decode hanging AMD GCN GPUs on WebGPU (RX 590: DXGI_ERROR_DEVICE_HUNG on 5.8.40). SpawnDev.ILGPU 5.4.57: the register attention, GGUF shuffle decode attention and shuffle GEMVs now run on any subgroup that is a multiple of 32 lanes (an RX 590's 64-wide wave included); attention heads wider than 256 no longer fall to the per-element kernel (10-12x faster there). RX 590: FLUX 3 Klein text-to-image 123-137 s, all 17 browser examples pass.</PackageReleaseNotes>
+		<Version>5.8.42</Version>
+		<PackageReleaseNotes>v5.8.42 - Lane-split attention: a warp-shuffle-free kernel for heads of 128..2048 on devices without 32-lane subgroup shuffles (OpenCL; WebGPU without subgroups; CPU, Wasm), every lane busy, 128-bit loads. FLUX's VAE attention tile (4096 x 4096, one head of 512) on an RTX 4070: OpenCL 19 ms (was 543), CUDA's register kernel level at 21 ms. SpawnDev.ILGPU 5.4.58 (native f16 checked at device creation; emulated Half where a driver's f16 does not round: Mesa, Intel Windows).</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>
@@ -39,7 +39,7 @@
 
 	<ItemGroup>
 		<PackageReference Include="SpawnDev.SpawnJS" Version="3.0.12" />
-		<PackageReference Include="SpawnDev.ILGPU" Version="5.4.58-local.1" />
+		<PackageReference Include="SpawnDev.ILGPU" Version="5.4.58" />
 	</ItemGroup>
 
 	<ItemGroup>

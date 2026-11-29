@@ -4,6 +4,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+## 5.8.42 - 2026-11-29 - Lane-split attention (no warp shuffles, OpenCL wide heads 28x faster); SpawnDev.ILGPU 5.4.58
+
+- **SpawnDev.ILGPU 5.4.58**: WebGPU native f16 is checked at device creation; a device whose f16 results do not round (Mesa on Linux, Intel's Windows
+  driver) runs the emulated Half path instead (Data; Chromium 591244206, gfx-rs/wgpu#11161). Native f16 on the RTX 4070 is unchanged.
 - **Lane-split attention** (`FusedAttentionKernel`, no warp shuffles): heads of 128..2048 on devices the register kernel does not run on (OpenCL; WebGPU
   without 32-lane subgroups; CPU, Wasm) now take the register kernel's layout (D / 16 lanes a query, 16 dims each in registers, every lane busy) with
   the cross-lane dot summed through shared memory 16 keys at a time, instead of the per-query kernel (a thread a query, at most 8 a group). Float32 with
