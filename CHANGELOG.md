@@ -4,6 +4,11 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **Per-model figures in `ModelResidency`** (SpawnGen / Hive offload planning): `Known` (`ModelStats`: device bytes, last / best load seconds, loads, resident,
+  `FirstRunSeconds`, `PeakRunBytes`, load seconds per `loadKind`), the `Loaded` event, `Seed(key, bytes, seconds, kind, firstRun, peak)` to advertise figures from an
+  earlier session, and `AcquireAsync(..., loadKind)` overloads ("cache" / "download"). The first lease after a load measures the first run (WebGPU pipeline creation lands
+  there) and, when nothing else loaded or ran meanwhile, its peak working set (allocation growth); `ModelLease.ReportRun` overrides both.
+
 ## 5.8.47 - 2026-11-30 - Hive: continuation decode, planner-controlled eviction; streamed external-data loads
 
 - Full gate 8177/0/711 at f6e48743 (SpawnDev.ILGPU 5.4.60).

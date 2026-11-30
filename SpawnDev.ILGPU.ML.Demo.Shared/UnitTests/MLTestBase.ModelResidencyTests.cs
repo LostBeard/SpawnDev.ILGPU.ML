@@ -212,6 +212,61 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// Per-model figures (Lore, SpawnGen offload policy): load seconds per loadKind, the Loaded event, FirstRunSeconds / PeakRunBytes from the first lease after a load (and only
+    /// that one), the peak left unmeasured when another lease overlapped, ReportRun overriding, Known keeping evicted keys, and Seed replaced by the first real load of its kind.
+    /// </summary>
+    [TestMethod(Timeout = 30000)]
+    public async Task ModelResidency_Stats_LoadFirstRunPeakSeed() => await RunPureTest(async () =>
+    {
+        var log = new List<string>();
+        var dev = new FakeDevice(log);
+        await using var r = new ModelResidency(dev) { BudgetBytes = 100 };
+        var loaded = new List<ModelStats>();
+        r.Loaded += loaded.Add;
+        Func<Task<FakeModel>> Slow(string n, long b, int ms) => async () => { await Task.Delay(ms); return new FakeModel(n, b, log); };
+
+        // a: a 60 ms "cache" load; its first lease grows the device by 20 (a run's scratch) over ~40 ms
+        await using (var a = await r.AcquireAsync("a", Slow("a", 30, 60), 30, null, "cache"))
+        {
+            Mr(a.IsFirstRunAfterLoad, "the owner's lease is the first run after the load");
+            dev.Allocated += 20; await Task.Delay(40);
+        }
+        var sa = r.Known.Single(k => k.Key == "a");
+        Mr(loaded.Count == 1 && loaded[0].Key == "a" && loaded[0].Loads == 1, $"Loaded raised once for a ({loaded.Count})");
+        Mr(sa.LastLoadSeconds >= 0.05 && sa.BestLoadSeconds == sa.LastLoadSeconds && sa.LoadSecondsByKind.TryGetValue("cache", out var ac) && ac.Loads == 1,
+            $"a's load seconds per kind: last {sa.LastLoadSeconds:F3}, kinds [{string.Join(",", sa.LoadSecondsByKind.Keys)}]");
+        Mr(sa.FirstRunSeconds >= 0.03 && sa.PeakRunBytes == 20 && sa.DeviceBytes == 30 && sa.Resident, $"a's first run {sa.FirstRunSeconds:F3} s, peak {sa.PeakRunBytes}, bytes {sa.DeviceBytes}");
+        // a second lease is not a first run: the figures stay
+        await using (var a2 = await r.AcquireAsync("a", Slow("a", 30, 0), 30)) { Mr(!a2.IsFirstRunAfterLoad, "a kept model's lease is not a first run"); dev.Allocated += 50; }
+        Mr(r.Known.Single(k => k.Key == "a").PeakRunBytes == 20, "only the first lease after a load measures the peak");
+
+        // b loads while a lease on a is open: b's peak is not measured (not alone), its first-run time is
+        await using (var holdA = await r.AcquireAsync("a", Slow("a", 30, 0), 30))
+        await using (var b = await r.AcquireAsync("b", Slow("b", 30, 10), 30)) { dev.Allocated += 5; }
+        var sb = r.Known.Single(k => k.Key == "b");
+        Mr(sb.FirstRunSeconds >= 0 && sb.PeakRunBytes == -1, $"b overlapped a lease: peak not measured ({sb.PeakRunBytes}), first run {sb.FirstRunSeconds:F3}");
+        // ReportRun replaces the window's figures
+        await using (var b2 = await r.AcquireAsync("b", Slow("b", 30, 0), 30)) b2.ReportRun(1.5, 777);
+        sb = r.Known.Single(k => k.Key == "b");
+        Mr(sb.FirstRunSeconds == 1.5 && sb.PeakRunBytes == 777, $"ReportRun wins: {sb.FirstRunSeconds} s, {sb.PeakRunBytes}");
+
+        // c (60) drops a and b (LRU); Known still lists them, not resident
+        await using (var c = await r.AcquireAsync("c", Slow("c", 60, 0), 60, null, "download")) { }
+        var keys = r.Known.Select(k => $"{k.Key}:{(k.Resident ? "R" : "-")}").ToList();
+        Mr(keys.Contains("a:-") && keys.Contains("c:R"), $"evicted keys stay known: [{string.Join(",", keys)}]");
+
+        // Seed: advertised before any load; the first real load of that kind replaces the seeded best
+        r.Seed("z", 40, 9.0, "download", firstRunSeconds: 2.0, peakRunBytes: 11);
+        var sz = r.Known.Single(k => k.Key == "z");
+        Mr(sz.DeviceBytes == 40 && sz.BestLoadSeconds == 9.0 && sz.Loads == 0 && sz.FirstRunSeconds == 2.0 && sz.PeakRunBytes == 11 && sz.LoadSecondsByKind["download"].BestSeconds == 9.0 && !sz.Resident,
+            $"seeded z: bytes {sz.DeviceBytes}, best {sz.BestLoadSeconds}, loads {sz.Loads}");
+        await using (var z = await r.AcquireAsync("z", Slow("z", 40, 20), 40, null, "download")) { }
+        sz = r.Known.Single(k => k.Key == "z");
+        Mr(sz.Loads == 1 && sz.BestLoadSeconds < 9.0 && sz.LoadSecondsByKind["download"].Loads == 1 && sz.LoadSecondsByKind["download"].BestSeconds < 9.0,
+            $"the real load replaced the seeded figure: best {sz.BestLoadSeconds:F3}, loads {sz.Loads}");
+    });
+
+    /// <summary>
     /// <see cref="ModelResidency.TryAcquireResident"/> (SpawnDev.Hive: serve only what this peer holds, refuse the rest): a lease on a resident model only, never a load, never an eviction;
     /// none for a missing key, a different type, a model still loading, or one draining (released while leased); its lease pins like any other and ends normally.
     /// </summary>

@@ -34,6 +34,29 @@ public readonly record struct ModelFit(bool Fits, bool FitsWithoutDropping, long
 /// <summary>A kept model: its key, the bytes it holds, how many leases it has, and when it was last acquired (<see cref="System.Diagnostics.Stopwatch.GetTimestamp"/>).</summary>
 public readonly record struct ResidentModel(string Key, long Bytes, int Leases, long LastUsedTimestamp);
 
+/// <summary>Load times of one kind (<see cref="ModelResidency.AcquireAsync{T}(string, Func{Task{T}}, long, string?, string)"/> loadKind: "cache", "download", or "" when not given).</summary>
+/// <param name="LastSeconds">The most recent load of this kind.</param>
+/// <param name="BestSeconds">The fastest load of this kind this session (a seeded figure counts until the first real load of its kind replaces it).</param>
+/// <param name="Loads">Real loads of this kind this session (seeded figures are not counted).</param>
+public readonly record struct ModelLoadTimes(double LastSeconds, double BestSeconds, int Loads);
+
+/// <summary>
+/// What <see cref="ModelResidency"/> measured for one model key (SpawnGen / SpawnDev.Hive: a host advertises real figures, not file sizes). -1 = not measured.
+/// </summary>
+/// <param name="Key">The model key.</param>
+/// <param name="DeviceBytes">What it holds on the device once loaded (the largest measured; <see cref="ModelResidency.KnownSizes"/>).</param>
+/// <param name="LastLoadSeconds">The most recent load, any kind: the load delegate's wall time (graph build + weight upload; not the first run's kernel compiles).</param>
+/// <param name="BestLoadSeconds">The fastest load, any kind.</param>
+/// <param name="Loads">Real loads this session.</param>
+/// <param name="Resident">On the device now.</param>
+/// <param name="FirstRunSeconds">The first lease after a load, acquire to end (or what <see cref="ModelLease{T}.ReportRun"/> said): on WebGPU this is where pipeline creation lands, a
+/// cost charged once per load, not per run.</param>
+/// <param name="PeakRunBytes">How much the device's allocation grew over that first lease (the pools keep a run's scratch, so this is the run's working set: activations, a VAE decode at
+/// that size). Only measured when nothing else loaded or ran meanwhile; for a lazy model it includes the weights it loaded inside the lease.</param>
+/// <param name="LoadSecondsByKind">Load times per loadKind ("cache", "download", "").</param>
+public readonly record struct ModelStats(string Key, long DeviceBytes, double LastLoadSeconds, double BestLoadSeconds, int Loads, bool Resident, double FirstRunSeconds,
+    long PeakRunBytes, IReadOnlyDictionary<string, ModelLoadTimes> LoadSecondsByKind);
+
 /// <summary>
 /// What <see cref="ModelResidency.CanFit(long, Func{string, bool})"/> found when only the models a planner allows may go (SpawnDev.Hive: the planner decides which models a peer drops).
 /// </summary>
@@ -312,7 +335,7 @@ public sealed class ModelResidency : IAsyncDisposable
     /// <param name="expectedBytes">What it will hold on the device (0 = the size measured the last time, if any). With a budget and no size, room is made for <see cref="UnknownSizeBytes"/>.</param>
     /// <param name="tag">Whose it is (a tab, a workflow): <see cref="ReleaseAsync"/> drops it.</param>
     public Task<ModelLease<T>> AcquireAsync<T>(string key, Func<Task<T>> load, long expectedBytes = 0, string? tag = null) where T : class, IDisposable
-        => AcquireCoreAsync(key, load, expectedBytes, tag, null);
+        => AcquireCoreAsync(key, load, expectedBytes, tag, null, null);
 
     /// <summary>
     /// <see cref="AcquireAsync{T}(string, Func{Task{T}}, long, string?)"/> where a planner decides what may go (SpawnDev.Hive): room is made by dropping ONLY idle models whose key
@@ -324,16 +347,31 @@ public sealed class ModelResidency : IAsyncDisposable
     public Task<ModelLease<T>> AcquireAsync<T>(string key, Func<Task<T>> load, long expectedBytes, string? tag, Func<string, bool> mayDrop) where T : class, IDisposable
     {
         ArgumentNullException.ThrowIfNull(mayDrop);
-        return AcquireCoreAsync(key, load, expectedBytes, tag, mayDrop);
+        return AcquireCoreAsync(key, load, expectedBytes, tag, mayDrop, null);
     }
 
-    private async Task<ModelLease<T>> AcquireCoreAsync<T>(string key, Func<Task<T>> load, long expectedBytes, string? tag, Func<string, bool>? mayDrop) where T : class, IDisposable
+    /// <summary>
+    /// <see cref="AcquireAsync{T}(string, Func{Task{T}}, long, string?)"/> naming where a load will come from (<paramref name="loadKind"/>: "cache" = OPFS / disk, "download" = the network,
+    /// or anything the app uses): the load's seconds are kept per kind in <see cref="Known"/> (a planner's "cached = load time, neither = download time").
+    /// </summary>
+    public Task<ModelLease<T>> AcquireAsync<T>(string key, Func<Task<T>> load, long expectedBytes, string? tag, string loadKind) where T : class, IDisposable
+        => AcquireCoreAsync(key, load, expectedBytes, tag, null, loadKind);
+
+    /// <summary>The planner's <see cref="AcquireAsync{T}(string, Func{Task{T}}, long, string?, Func{string, bool})"/> with a <paramref name="loadKind"/> for <see cref="Known"/>.</summary>
+    public Task<ModelLease<T>> AcquireAsync<T>(string key, Func<Task<T>> load, long expectedBytes, string? tag, Func<string, bool> mayDrop, string loadKind) where T : class, IDisposable
+    {
+        ArgumentNullException.ThrowIfNull(mayDrop);
+        return AcquireCoreAsync(key, load, expectedBytes, tag, mayDrop, loadKind);
+    }
+
+    private async Task<ModelLease<T>> AcquireCoreAsync<T>(string key, Func<Task<T>> load, long expectedBytes, string? tag, Func<string, bool>? mayDrop, string? loadKind) where T : class, IDisposable
     {
         ArgumentException.ThrowIfNullOrEmpty(key);
         ArgumentNullException.ThrowIfNull(load);
         ArgumentOutOfRangeException.ThrowIfNegative(expectedBytes);
         Entry entry;
         bool owner = false;
+        RunProbe? probe = null;
         await _room.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -352,6 +390,7 @@ public sealed class ModelResidency : IAsyncDisposable
                     owner = true;
                 }
                 entry.Leases++;
+                Interlocked.Increment(ref _leaseSerial);
                 entry.LastUsed = System.Diagnostics.Stopwatch.GetTimestamp();
                 entry.DropWhenIdle = false;
                 if (tag != null) entry.Tags.Add(tag);
@@ -378,6 +417,7 @@ public sealed class ModelResidency : IAsyncDisposable
             long heldBefore = _device.HeldBytes;
             long startsAt = StartGrowth(null);
             bool alone = Interlocked.Increment(ref _loadsRunning) == 1;
+            long loadStart = System.Diagnostics.Stopwatch.GetTimestamp();
             try { model = await load().ConfigureAwait(false) ?? throw new InvalidOperationException($"The load of '{key}' returned no model."); }
             catch (Exception ex) { Fail(entry, ex); throw; }
             finally { Interlocked.Decrement(ref _loadsRunning); }
@@ -414,6 +454,9 @@ public sealed class ModelResidency : IAsyncDisposable
                 throw ex;
             }
             entry.Ready.TrySetResult();
+            var loaded = RecordLoad(key, (System.Diagnostics.Stopwatch.GetTimestamp() - loadStart) / (double)System.Diagnostics.Stopwatch.Frequency, loadKind);
+            Loaded?.Invoke(loaded);
+            probe = NewProbe(entry);
         }
         if (entry.Model is not T typed)
         {
@@ -421,7 +464,7 @@ public sealed class ModelResidency : IAsyncDisposable
             Release(entry);
             throw new InvalidOperationException($"'{key}' holds a {actual}, not a {typeof(T).Name}: one key is one model.");
         }
-        return new ModelLease<T>(this, entry, typed, key);
+        return new ModelLease<T>(this, entry, typed, key, probe);
     }
 
     /// <summary>
@@ -440,6 +483,7 @@ public sealed class ModelResidency : IAsyncDisposable
             if (!_entries.TryGetValue(key, out var entry) || entry.Model is not T typed || entry.DropWhenIdle || entry.Generation != _generation)
                 return null;
             entry.Leases++;
+            Interlocked.Increment(ref _leaseSerial);
             entry.LastUsed = System.Diagnostics.Stopwatch.GetTimestamp();
             if (tag != null) entry.Tags.Add(tag);
             return new ModelLease<T>(this, entry, typed, key);
@@ -626,9 +670,129 @@ public sealed class ModelResidency : IAsyncDisposable
                 if (!string.IsNullOrEmpty(key) && bytes > _knownBytes.GetValueOrDefault(key)) _knownBytes[key] = bytes;
     }
 
-    internal async Task EndLeaseAsync(object entryObject)
+    // ------------------------------------------------------------------------------------------------------------------------ stats (Lore, SpawnGen offload policy, 2026-11-30)
+
+    private sealed class Kind { public double Last = -1, Best = -1; public int Loads; public bool Seeded; }
+    private sealed class Stat
+    {
+        public readonly Dictionary<string, Kind> Kinds = new(StringComparer.Ordinal);
+        public double Last = -1, Best = -1, FirstRun = -1;
+        public long PeakRun = -1;
+        public int Loads;
+    }
+    private readonly Dictionary<string, Stat> _stats = new(StringComparer.Ordinal);
+    private long _leaseSerial;          // every lease handed out: a first-run probe is "alone" when no other lease began in its window
+
+    /// <summary>Raised after each load with what was measured (the size may still grow: a lazy model's weights are measured when its lease ends).</summary>
+    public event Action<ModelStats>? Loaded;
+
+    /// <summary>Every model key this manager measured or was given (<see cref="Seed"/>), resident or not, least recently used resident ones first, then the rest by key.</summary>
+    public IReadOnlyList<ModelStats> Known
+    {
+        get
+        {
+            lock (_sync)
+            {
+                var keys = new HashSet<string>(_stats.Keys, StringComparer.Ordinal);
+                keys.UnionWith(_knownBytes.Keys);
+                return keys.Select(StatsOf).OrderBy(s => s.Resident ? 0 : 1)
+                    .ThenBy(s => _entries.TryGetValue(s.Key, out var e) ? e.LastUsed : long.MaxValue).ThenBy(s => s.Key, StringComparer.Ordinal).ToList();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Figures from an earlier session (saved from <see cref="Known"/>), so a host can advertise real numbers before it loads anything again. The size follows
+    /// <see cref="SeedKnownSizes"/> (a larger measured size wins); the load time counts as the best of its kind until a real load of that kind replaces it.
+    /// </summary>
+    public void Seed(string key, long deviceBytes, double loadSeconds, string? loadKind = null, double firstRunSeconds = -1, long peakRunBytes = -1)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(key);
+        lock (_sync)
+        {
+            if (deviceBytes > _knownBytes.GetValueOrDefault(key)) _knownBytes[key] = deviceBytes;
+            var s = StatFor(key);
+            if (loadSeconds >= 0)
+            {
+                var k = s.Kinds.TryGetValue(loadKind ?? "", out var have) ? have : s.Kinds[loadKind ?? ""] = new Kind();
+                if (k.Loads == 0) { k.Last = loadSeconds; k.Best = loadSeconds; k.Seeded = true; }
+                if (s.Loads == 0) { s.Last = loadSeconds; s.Best = s.Best < 0 ? loadSeconds : Math.Min(s.Best, loadSeconds); }
+            }
+            if (firstRunSeconds >= 0 && s.FirstRun < 0) s.FirstRun = firstRunSeconds;
+            if (peakRunBytes >= 0 && s.PeakRun < 0) s.PeakRun = peakRunBytes;
+        }
+    }
+
+    private Stat StatFor(string key) => _stats.TryGetValue(key, out var s) ? s : _stats[key] = new Stat();     // under _sync
+
+    private ModelStats StatsOf(string key)                                                                     // under _sync
+    {
+        _stats.TryGetValue(key, out var s);
+        bool resident = _entries.TryGetValue(key, out var e) && e.Model != null;
+        var kinds = s == null ? new Dictionary<string, ModelLoadTimes>() : s.Kinds.ToDictionary(k => k.Key, k => new ModelLoadTimes(k.Value.Last, k.Value.Best, k.Value.Loads), StringComparer.Ordinal);
+        return new ModelStats(key, _knownBytes.TryGetValue(key, out var b) ? b : -1, s?.Last ?? -1, s?.Best ?? -1, s?.Loads ?? 0, resident, s?.FirstRun ?? -1, s?.PeakRun ?? -1, kinds);
+    }
+
+    private ModelStats RecordLoad(string key, double seconds, string? loadKind)
+    {
+        lock (_sync)
+        {
+            var s = StatFor(key);
+            var k = s.Kinds.TryGetValue(loadKind ?? "", out var have) ? have : s.Kinds[loadKind ?? ""] = new Kind();
+            if (k.Seeded) { k.Seeded = false; k.Best = -1; }                       // the first real load of a kind replaces a seeded figure
+            k.Last = seconds; k.Best = k.Best < 0 ? seconds : Math.Min(k.Best, seconds); k.Loads++;
+            if (s.Loads == 0) s.Best = -1;
+            s.Last = seconds; s.Best = s.Best < 0 ? seconds : Math.Min(s.Best, seconds); s.Loads++;
+            return StatsOf(key);
+        }
+    }
+
+    // the first lease after a load: its window (time, device allocation, and whether anything else could have grown the device meanwhile)
+    internal sealed class RunProbe
+    {
+        public long StartTimestamp, AllocatedAtStart, SerialAfterStart, GrowthStartsAt;
+        public int OthersLeasedAtStart;
+        public int Done;                // 1 once recorded (lease end or ReportRun)
+    }
+
+    private RunProbe NewProbe(Entry entry)
+    {
+        long allocated = _device.AllocatedBytes;
+        lock (_sync)
+            return new RunProbe
+            {
+                StartTimestamp = System.Diagnostics.Stopwatch.GetTimestamp(), AllocatedAtStart = allocated, SerialAfterStart = Interlocked.Read(ref _leaseSerial),
+                GrowthStartsAt = Interlocked.Read(ref _growthStarts), OthersLeasedAtStart = _entries.Values.Where(e => !ReferenceEquals(e, entry)).Sum(e => e.Leases) + (entry.Leases - 1),
+            };
+    }
+
+    internal void ReportRun(object entryObject, RunProbe? probe, double seconds, long peakBytes)
     {
         var entry = (Entry)entryObject;
+        if (probe != null) Interlocked.Exchange(ref probe.Done, 1);
+        lock (_sync) { var s = StatFor(entry.Key); s.FirstRun = seconds; if (peakBytes >= 0) s.PeakRun = peakBytes; }
+    }
+
+    private void EndProbe(Entry entry, RunProbe? probe)
+    {
+        if (probe == null || Interlocked.Exchange(ref probe.Done, 1) != 0) return;
+        double seconds = (System.Diagnostics.Stopwatch.GetTimestamp() - probe.StartTimestamp) / (double)System.Diagnostics.Stopwatch.Frequency;
+        long allocated = _device.AllocatedBytes;
+        lock (_sync)
+        {
+            bool alone = probe.OthersLeasedAtStart == 0 && Interlocked.Read(ref _leaseSerial) == probe.SerialAfterStart
+                && Interlocked.Read(ref _growthStarts) == probe.GrowthStartsAt && Volatile.Read(ref _loadsRunning) == 0
+                && _entries.Values.Where(e => !ReferenceEquals(e, entry)).Sum(e => e.Leases) == 0 && entry.Leases == 1;
+            var s = StatFor(entry.Key);
+            s.FirstRun = seconds;
+            if (alone) s.PeakRun = Math.Max(0, allocated - probe.AllocatedAtStart);
+        }
+    }
+
+    internal async Task EndLeaseAsync(object entryObject, RunProbe? probe = null)
+    {
+        var entry = (Entry)entryObject;
+        EndProbe(entry, probe);
         Remeasure(entry);
         bool drop;
         lock (_sync)
@@ -641,9 +805,10 @@ public sealed class ModelResidency : IAsyncDisposable
     }
 
     // a sync Dispose cannot drain the device: the model stays, and the next drop takes it like any idle model
-    internal void EndLease(object entryObject)
+    internal void EndLease(object entryObject, RunProbe? probe = null)
     {
         var entry = (Entry)entryObject;
+        EndProbe(entry, probe);
         Remeasure(entry);
         lock (_sync) { entry.Leases--; entry.LastUsed = System.Diagnostics.Stopwatch.GetTimestamp(); }
     }
@@ -877,9 +1042,23 @@ public sealed class ModelLease<T> : IAsyncDisposable, IDisposable where T : clas
 {
     private readonly ModelResidency _owner;
     private readonly object _entry;
+    private readonly ModelResidency.RunProbe? _probe;
     private int _ended;
 
-    internal ModelLease(ModelResidency owner, object entry, T model, string key) { _owner = owner; _entry = entry; Model = model; Key = key; }
+    internal ModelLease(ModelResidency owner, object entry, T model, string key, ModelResidency.RunProbe? probe = null) { _owner = owner; _entry = entry; Model = model; Key = key; _probe = probe; }
+
+    /// <summary>True for the first lease after the model loaded: its acquire-to-end time is recorded as <see cref="ModelStats.FirstRunSeconds"/> (hold it around exactly the first run).</summary>
+    public bool IsFirstRunAfterLoad => _probe != null;
+
+    /// <summary>
+    /// Reports the first run's own figures (they replace the lease-window measurement): <paramref name="seconds"/> = the first run including its kernel / pipeline compiles,
+    /// <paramref name="peakBytes"/> = its working set when the caller knows it (-1 = keep the measured one). Any lease may report; the latest report wins.
+    /// </summary>
+    public void ReportRun(double seconds, long peakBytes = -1)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(seconds);
+        _owner.ReportRun(_entry, _probe, seconds, peakBytes);
+    }
 
     /// <summary>The model.</summary>
     public T Model { get; }
@@ -891,7 +1070,7 @@ public sealed class ModelLease<T> : IAsyncDisposable, IDisposable where T : clas
     {
         if (Interlocked.Exchange(ref _ended, 1) != 0) return;
         GC.SuppressFinalize(this);
-        await _owner.EndLeaseAsync(_entry).ConfigureAwait(false);
+        await _owner.EndLeaseAsync(_entry, _probe).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -914,7 +1093,7 @@ public sealed class ModelLease<T> : IAsyncDisposable, IDisposable where T : clas
     {
         if (Interlocked.Exchange(ref _ended, 1) != 0) return;
         GC.SuppressFinalize(this);
-        _owner.EndLease(_entry);
+        _owner.EndLease(_entry, _probe);
     }
 
     /// <summary>A lease collected without being ended is reported, not silently ended: the model may be in use by code that dropped its lease.</summary>
