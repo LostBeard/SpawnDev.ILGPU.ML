@@ -198,7 +198,9 @@ STATUS 2026-11-29 (Tuvok; re-read of the code, line numbers as of that day):
   default chat path (GgufEngine.Auto -> GgufBatchDecoder.CreateAsync) never hydrated; LargeModel_LoadBenchmark (Qwen3-1.7B Q8_0, batch decoder) warm load 2.5 s.
 - V2 FIXED 2026-11-30: the stream path opens the external-data file as a stream (CreateFromOnnxStreamAsync externalDataStream); byte[] only when it cannot. DAv3-small:
   104.7 MB weights, 18.0 MB managed, bit-identical (HuggingFaceExternalData_StreamsBothFiles_MatchesInMemoryLoad).
-- OPEN:, V3 (bf16 / fp8 / uint8 / int / bool initializers), V7 (ILGPU 4-byte gate),
+- V3 PARTIAL 2026-11-30: bf16 (16) + FP8 (17/18/19/20) initializers > 64 elements stream (the parser gives them an offset; the loader already decoded them).
+  Still materialised: UINT8 (2: the ILGPU convert lowers signed, 255 -> -1), int32 / int64 / bool, and Constant-node tensors.
+- OPEN: V3 remainder (uint8 / int / bool / Constant nodes), V7 (ILGPU 4-byte gate),
   V8 (DepthEstimationPipeline.CreateFromHubAsync FetchBytesAsync + MemoryStream), V9 (RNN / GRU / LSTM-fallback weight readback cache), V13 (Whisper both decoders).
 
 Demo-reachable and confirmed managed-heap weight loads: V5 (54.2 MB vocoder), V6 (12.8 MB YOLOv8n), plus tiny BlazeFace and the Inspector local-file path. Latent but real library defects that would take whole models through the heap on files the demo does not use today: V1 (GGUF non-quantized), V2 (external-data ONNX), V3 (bf16/fp8/uint8/int/BOOL initializers), V7 (4-byte gate), V4 (Gemma4 mmproj), V8, V9. All large-model demo paths (FLUX.2, FLUX 3, TRELLIS.2, SkinTokens, SD Turbo, RMBG, CLIP, Whisper, Kokoro, ZipVoice enc/dec, Depth, GGUF chat) are JS->GPU by construction, subject to the unmeasured items in section 3.

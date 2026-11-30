@@ -235,7 +235,11 @@ public static partial class OnnxParser
                     // Excluding them sent every one through the managed heap, which is what the browser
                     // bulk-data guard caught on ZipVoice. The >64-element rule still protects small integer
                     // constants that CPU shape inference has to read.
-                    if ((tensor.DataType == 1 || tensor.DataType == 10 || tensor.DataType == 3)
+                    // BFLOAT16 (16) and the FP8 formats (17 E4M3, 19 E5M2, 18 E4M3FNUZ, 20 E5M2FNUZ) stream too (audit V3, 2026-11-30): the loader
+                    // (BufferPool.AllocatePermanentFromStreamAsync) has decoded them from a stream for months (16 / 17 / 19 JS -> GPU with a GPU upcast, the
+                    // FNUZ pair in bounded 1 MB chunks), but this parser never gave them a stream offset, so a bf16 / fp8 model's weights all went
+                    // through RawData on the managed heap. UINT8 (2) stays out until its convert lowers unsigned (BufferPool's note).
+                    if (tensor.DataType is 1 or 10 or 3 or 16 or 17 or 18 or 19 or 20
                         && TensorElems(dims) > 64)
                     {
                         tensor.RawDataStreamOffset = r.Position;      // absolute offset of the weight blob

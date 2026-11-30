@@ -4,6 +4,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **bf16 / fp8 ONNX initializers stream** (audit V3): the stream parser now gives BFLOAT16 and the four FP8 formats a stream offset, so their weights go to the device
+  through the streaming loader (bf16 / OCP fp8 JS -> GPU with a GPU upcast, FNUZ fp8 in bounded chunks) instead of RawData on the managed heap. UINT8 still materialises
+  (its convert lowers signed). Test `OnnxStream_LowPInitializers_StreamAndLoadExactly` (a hand-written ONNX per dtype, exact values, every lane run).
+
 ## 5.8.48 - 2026-11-30 - Per-model figures for offload planning (ModelResidency.Known)
 
 - Full gate 8184/0/711 at 419e2f76 (SpawnDev.ILGPU 5.4.60).
