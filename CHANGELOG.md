@@ -12,6 +12,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
   marker's space, for a stream that continues text already shown (SpawnDev.Hive resuming a partial reply on another peer). Byte-level BPE unchanged.
 - **`ForegroundMask.LoadAsync`** (path or stream): the model streams to the device. The path constructor is obsolete; it read the whole file into a
   byte[] (isnet-general-use: 410.6 MB managed allocated a load, now 41.6 MB transient), and now streams too. Output bit-identical.
+- **Gemma 4 multimodal projector streamed (zero-copy)**: `Gemma4MultimodalProjectorGpu.LoadAsync(accelerator, seekableStream)` parses the mmproj header and
+  streams each tensor to the device, widening f16 / bf16 there; `Gemma4MultimodalPipeline.CreateAsync` / `CreateFromStreamsAsync` use it (the stream overload
+  now needs a SEEKABLE mmproj stream). It read the whole mmproj into a byte[] and widened every tensor on the host: mmproj-gemma-4-12B-it-bf16 (175 MB)
+  allocated 384.7 MB managed a load, now 32.2 MB; projections bit-identical.
 
 ## 5.8.45 - 2026-11-29 - Few-row tensor-core GEMVs; speculative decoding; native Depth Anything 3 mono
 

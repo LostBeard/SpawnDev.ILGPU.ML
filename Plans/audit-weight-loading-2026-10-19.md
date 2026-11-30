@@ -181,4 +181,16 @@ Chain shorthand used in the table:
 
 ## 6. Summary by severity
 
+STATUS 2026-11-29 (Tuvok; re-read of the code, line numbers as of that day):
+- V4 FIXED: `Gemma4MultimodalProjectorGpu.LoadAsync(accel, seekableStream)` parses the header and streams every tensor to the device (f16 / bf16 widened
+  there); both `Gemma4MultimodalPipeline` factories use it. MEASURED on mmproj-gemma-4-12B-it-bf16.gguf (175.1 MB, CUDA): managed allocated by the load
+  384.7 MB -> 32.2 MB, image / audio projections 0 of 46,080 / 0 of 23,040 values differ. Test `Gemma4ProjectorGpu_StreamLoad_MatchesHostWeights`.
+- Also fixed that day, not in this audit: `Trellis2.ForegroundMask` read its ONNX whole (`ForegroundMask.LoadAsync` now; 410.6 -> 41.6 MB, bit-identical).
+- V5 FIXED (`TextToSpeechPage` OpenUrlAsync + CreateFromOnnxStreamAsync). V10 FIXED (`InspectorPage` BlobStream; the old `HandleFileSelected` is dead).
+- V6 PARTIAL: YOLO fixed; BlazeFace still `Http.GetByteArrayAsync` + `CreateFromFile` (`FaceDetectPage.razor`).
+- V12 PARTIAL: lazy skip buffer; odd-sized and F8 / U8 tensors still through managed memory, no StrictHostCopyMaxBytes in GpuWeights.
+- V14 PARTIAL: `MLTestBase.WeightCensusTests` exists; the guard still covers only the main ONNX stream load.
+- OPEN: V1 (GGUF F16 / BF16 region cache), V2 (HF external-data byte[] fallback), V3 (bf16 / fp8 / uint8 / int / bool initializers), V7 (ILGPU 4-byte gate),
+  V8 (DepthEstimationPipeline.CreateFromHubAsync FetchBytesAsync + MemoryStream), V9 (RNN / GRU / LSTM-fallback weight readback cache), V13 (Whisper both decoders).
+
 Demo-reachable and confirmed managed-heap weight loads: V5 (54.2 MB vocoder), V6 (12.8 MB YOLOv8n), plus tiny BlazeFace and the Inspector local-file path. Latent but real library defects that would take whole models through the heap on files the demo does not use today: V1 (GGUF non-quantized), V2 (external-data ONNX), V3 (bf16/fp8/uint8/int/BOOL initializers), V7 (4-byte gate), V4 (Gemma4 mmproj), V8, V9. All large-model demo paths (FLUX.2, FLUX 3, TRELLIS.2, SkinTokens, SD Turbo, RMBG, CLIP, Whisper, Kokoro, ZipVoice enc/dec, Depth, GGUF chat) are JS->GPU by construction, subject to the unmeasured items in section 3.

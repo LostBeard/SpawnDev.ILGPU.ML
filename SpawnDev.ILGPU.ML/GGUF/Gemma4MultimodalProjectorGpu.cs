@@ -68,35 +68,112 @@ public sealed class Gemma4MultimodalProjectorGpu : IDisposable
     /// <summary>True if the audio projector (gemma4ua) weights are loaded.</summary>
     public bool SupportsAudio => _mmAW != null;
 
+    /// <summary>From a whole-file parsed mmproj: every tensor widened to a host float[] and uploaded. Prefer <see cref="LoadAsync"/>, which streams.</summary>
     public Gemma4MultimodalProjectorGpu(Accelerator accel, MmprojModel mm)
         : this(accel, Gemma4ProjectorWeights.FromMmproj(mm)) { }
 
+    /// <summary>From host weights (the synthetic-weight equivalence tests; a real mmproj loads through <see cref="LoadAsync"/>).</summary>
     public Gemma4MultimodalProjectorGpu(Accelerator accel, Gemma4ProjectorWeights w)
+        : this(accel, w.EmbedDim, w.PatchLen, w.AudioFrameLen, w.PosTableLen, Up(accel, w.HasVision ? w.PatchEmbdW : null), Up(accel, w.HasVision ? w.PatchEmbdB : null),
+              Up(accel, w.HasVision ? w.PatchNorm1W : null), Up(accel, w.HasVision ? w.PatchNorm1B : null), Up(accel, w.HasVision ? w.PatchNorm2W : null),
+              Up(accel, w.HasVision ? w.PatchNorm2B : null), Up(accel, w.HasVision ? w.PatchNorm3W : null), Up(accel, w.HasVision ? w.PatchNorm3B : null),
+              Up(accel, w.HasVision ? w.PosEmbd : null), Up(accel, w.HasVision ? w.MmInputProjW : null), Up(accel, w.HasAudio ? w.MmAInputProjW : null)) { }
+
+    private static MemoryBuffer1D<float, Stride1D.Dense>? Up(Accelerator accel, float[]? a) => a == null ? null : accel.Allocate1D(a);
+
+    private Gemma4MultimodalProjectorGpu(Accelerator accel, int embedDim, int patchLen, int audioFrameLen, int posTableLen,
+        MemoryBuffer1D<float, Stride1D.Dense>? patchEmbdW, MemoryBuffer1D<float, Stride1D.Dense>? patchEmbdB,
+        MemoryBuffer1D<float, Stride1D.Dense>? n1w, MemoryBuffer1D<float, Stride1D.Dense>? n1b, MemoryBuffer1D<float, Stride1D.Dense>? n2w,
+        MemoryBuffer1D<float, Stride1D.Dense>? n2b, MemoryBuffer1D<float, Stride1D.Dense>? n3w, MemoryBuffer1D<float, Stride1D.Dense>? n3b,
+        MemoryBuffer1D<float, Stride1D.Dense>? posEmbd, MemoryBuffer1D<float, Stride1D.Dense>? mmW, MemoryBuffer1D<float, Stride1D.Dense>? mmAW)
     {
         _accel = accel;
-        EmbedDim = w.EmbedDim;
-        PatchLen = w.PatchLen;
-        AudioFrameLen = w.AudioFrameLen;
-        PosTableLen = w.PosTableLen;
+        EmbedDim = embedDim;
+        PatchLen = patchLen;
+        AudioFrameLen = audioFrameLen;
+        PosTableLen = posTableLen;
 
         _layerNorm = new LayerNormKernel(accel);
         _linear = new FusedScaledMatMulKernel(accel);
         _elem = new ElementWiseKernels(accel);
 
-        MemoryBuffer1D<float, Stride1D.Dense>? Up(float[]? a) => a == null ? null : accel.Allocate1D(a);
-        if (w.HasVision)
-        {
-            _patchEmbdW = Up(w.PatchEmbdW);
-            _patchEmbdB = Up(w.PatchEmbdB);
-            _n1w = Up(w.PatchNorm1W); _n1b = Up(w.PatchNorm1B);
-            _n2w = Up(w.PatchNorm2W); _n2b = Up(w.PatchNorm2B);
-            _n3w = Up(w.PatchNorm3W); _n3b = Up(w.PatchNorm3B);
-            _posEmbd = Up(w.PosEmbd);
-            _mmW = Up(w.MmInputProjW);
-        }
-        if (w.HasAudio)
-            _mmAW = Up(w.MmAInputProjW);
+        _patchEmbdW = patchEmbdW; _patchEmbdB = patchEmbdB;
+        _n1w = n1w; _n1b = n1b; _n2w = n2w; _n2b = n2b; _n3w = n3w; _n3b = n3b;
+        _posEmbd = posEmbd; _mmW = mmW; _mmAW = mmAW;
     }
+
+    /// <summary>
+    /// Load the projector from an mmproj GGUF stream (seekable: a file, an OPFS / hub stream), zero-copy: the header is parsed, then every tensor's
+    /// bytes go from the stream to the device (CopyFromStreamAsync: the browser's JS streams never enter the managed heap) and f16 / bf16 are widened
+    /// to f32 ON the device. Until 2026-11-29 the pipeline read the whole mmproj (~167 MB) into a byte[] (three copies on the stream path) and
+    /// widened every tensor to a host float[] (~209 MB) before uploading (Plans/audit-weight-loading-2026-10-19.md V4). The caller owns the stream.
+    /// </summary>
+    public static async Task<Gemma4MultimodalProjectorGpu> LoadAsync(Accelerator accel, Stream mmproj, CancellationToken ct = default)
+    {
+        if (!mmproj.CanSeek) throw new ArgumentException("The mmproj stream must be seekable (a file, OPFS or hub read stream): each tensor is read at its offset.", nameof(mmproj));
+        mmproj.Seek(0, SeekOrigin.Begin);
+        var mm = await MmprojModel.LoadHeaderAsync(mmproj, ct).ConfigureAwait(false);
+        var gguf = mm.Gguf;
+        var loaded = new List<MemoryBuffer1D<float, Stride1D.Dense>>();
+        Action<Index1D, ArrayView1D<global::ILGPU.Half, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? h2f = null;
+        Action<Index1D, ArrayView1D<BFloat16, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? b2f = null;
+        async Task<MemoryBuffer1D<float, Stride1D.Dense>?> Load(string name, bool present)
+        {
+            var t = present ? mm.FindTensor(name) : null;
+            if (t == null) return null;
+            long n = t.Dimensions.Aggregate(1L, (a, b) => a * b);
+            mmproj.Seek(gguf.GetTensorDataOffset(t), SeekOrigin.Begin);
+            var f = accel.Allocate1D<float>(n);
+            loaded.Add(f);
+            switch (t.Type)
+            {
+                case GGMLType.F32:
+                    await f.View.CopyFromStreamAsync(mmproj, 16 << 20, ct).ConfigureAwait(false);
+                    break;
+                case GGMLType.F16:
+                {
+                    using var h = accel.Allocate1D<global::ILGPU.Half>(n);
+                    await h.View.CopyFromStreamAsync(mmproj, 16 << 20, ct).ConfigureAwait(false);
+                    h2f ??= accel.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<global::ILGPU.Half, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(HalfToF32Impl);
+                    h2f((int)n, h.View, f.View);
+                    await accel.SynchronizeAsync().ConfigureAwait(false);   // the half staging buffer is freed at the end of this block
+                    break;
+                }
+                case GGMLType.BF16:
+                {
+                    using var h = accel.Allocate1D<BFloat16>(n);
+                    await h.View.CopyFromStreamAsync(mmproj, 16 << 20, ct).ConfigureAwait(false);
+                    b2f ??= accel.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<BFloat16, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(Bf16ToF32Impl);
+                    b2f((int)n, h.View, f.View);
+                    await accel.SynchronizeAsync().ConfigureAwait(false);
+                    break;
+                }
+                default:
+                    throw new NotSupportedException($"mmproj tensor '{name}' is {t.Type}: the projector loads F32 / F16 / BF16 tensors (a quantized mmproj is not supported yet).");
+            }
+            return f;
+        }
+        try
+        {
+            bool v = mm.HasVisionEncoder, a = mm.HasAudioEncoder;
+            var patchEmbdW = await Load("v.patch_embd.weight", v); var patchEmbdB = await Load("v.patch_embd.bias", v);
+            var n1w = await Load("v.patch_norm.1.weight", v); var n1b = await Load("v.patch_norm.1.bias", v);
+            var n2w = await Load("v.patch_norm.2.weight", v); var n2b = await Load("v.patch_norm.2.bias", v);
+            var n3w = await Load("v.patch_norm.3.weight", v); var n3b = await Load("v.patch_norm.3.bias", v);
+            var pos = await Load("v.position_embd.weight", v); var mmW = await Load("mm.input_projection.weight", v);
+            var mmAW = await Load("mm.a.input_projection.weight", a);
+            return new Gemma4MultimodalProjectorGpu(accel, mm.VisionProjectionDim, mm.GetTensorShape("v.patch_embd.weight")?[0] ?? 6912, mm.AudioFrameLength,
+                mm.GetTensorShape("v.position_embd.weight")?[1] ?? 1120, patchEmbdW, patchEmbdB, n1w, n1b, n2w, n2b, n3w, n3b, pos, mmW, mmAW);
+        }
+        catch
+        {
+            foreach (var b in loaded) b.Dispose();
+            throw;
+        }
+    }
+
+    private static void HalfToF32Impl(Index1D i, ArrayView1D<global::ILGPU.Half, Stride1D.Dense> src, ArrayView1D<float, Stride1D.Dense> dst) => dst[i] = PrecisionConvert.ConvertToSingle(src[i]);
+    private static void Bf16ToF32Impl(Index1D i, ArrayView1D<BFloat16, Stride1D.Dense> src, ArrayView1D<float, Stride1D.Dense> dst) => dst[i] = PrecisionConvert.ConvertToSingle(src[i]);
 
     /// <summary>
     /// Vision forward on the GPU. Input <paramref name="patchesGpu"/> = [nPatches, PatchLen] preprocessed

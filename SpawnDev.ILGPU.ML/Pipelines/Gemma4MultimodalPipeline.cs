@@ -132,7 +132,9 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
         var model = await GGUFParser.ParseHeaderAsync(stream);
         model.SourceStream = stream;
         var session = await InferenceSession.CreateFromGGUFFileAsync(accelerator, textGgufPath, acceptInputsEmbeds: true);
-        var projector = new Gemma4MultimodalProjectorGpu(accelerator, MmprojModel.Load(mmprojPath));
+        Gemma4MultimodalProjectorGpu projector;
+        await using (var mmproj = new FileStream(mmprojPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, FileOptions.Asynchronous | FileOptions.RandomAccess))
+            projector = await Gemma4MultimodalProjectorGpu.LoadAsync(accelerator, mmproj);   // streamed to the device (zero-copy)
         // (Tried raising GraphExecutor.SyncIntervalNodes to drop the mid-forward drains — it was SLOWER:
         // the periodic command-buffer flushes let the GPU start work while the CPU keeps dispatching, so the
         // default 64 stays. The token-by-token prefill is the real win.)
@@ -144,8 +146,9 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
     /// hub <c>TorrentReadStream</c> / OPFS source can feed it (no local file). <paramref name="openTextGguf"/>
     /// opens a FRESH seekable read stream over the text GGUF each call; it's called TWICE — once for the
     /// session's weight upload, once kept open for the per-row token-embedding gather (two concurrent seekable
-    /// readers over the same cached torrent are fine). <paramref name="mmprojStream"/> is read fully to bytes
-    /// (the mmproj is small next to the text model). The caller owns the accelerator.
+    /// readers over the same cached torrent are fine). <paramref name="mmprojStream"/> must be seekable: the projector streams each tensor
+    /// from it to the device (<see cref="Gemma4MultimodalProjectorGpu.LoadAsync"/>; it was read whole into a byte[] until 2026-11-29). The caller
+    /// owns the accelerator and the stream.
     /// </summary>
     public static async Task<Gemma4MultimodalPipeline> CreateFromStreamsAsync(
         Accelerator accelerator, Func<Task<Stream>> openTextGguf, Stream mmprojStream,
@@ -161,10 +164,8 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
         var model = await GGUFParser.ParseHeaderAsync(gatherStream);
         model.SourceStream = gatherStream;
 
-        // 3) mmproj: read to bytes, load the projector.
-        using var ms = new MemoryStream();
-        await mmprojStream.CopyToAsync(ms);
-        var projector = new Gemma4MultimodalProjectorGpu(accelerator, MmprojModel.Load(ms.ToArray()));
+        // 3) mmproj: each tensor streamed to the device.
+        var projector = await Gemma4MultimodalProjectorGpu.LoadAsync(accelerator, mmprojStream);
 
         return new Gemma4MultimodalPipeline(accelerator, gatherStream, model, session, projector, maxSeqLen, ownsSession: true);
     }

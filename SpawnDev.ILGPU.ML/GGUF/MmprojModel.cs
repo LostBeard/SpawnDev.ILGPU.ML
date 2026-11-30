@@ -28,7 +28,8 @@ public sealed class MmprojModel
 
     private MmprojModel(GGUFModel gguf) => Gguf = gguf;
 
-    /// <summary>Parse an mmproj GGUF from a local file path (reads the whole file into memory).</summary>
+    /// <summary>Parse an mmproj GGUF from a local file path (reads the whole file into memory: the CPU reference projector and the tests;
+    /// the GPU projector streams instead, <see cref="Multimodal.Gemma4MultimodalProjectorGpu.LoadAsync"/>).</summary>
     public static MmprojModel Load(string path)
     {
         var bytes = File.ReadAllBytes(path);
@@ -36,9 +37,17 @@ public sealed class MmprojModel
     }
 
     /// <summary>Parse an mmproj GGUF from a full in-memory byte[].</summary>
-    public static MmprojModel Load(byte[] bytes)
+    public static MmprojModel Load(byte[] bytes) => FromParsed(GGUFParser.Parse(bytes));
+
+    /// <summary>
+    /// Header only (metadata + tensor infos, no tensor data): for <see cref="Multimodal.Gemma4MultimodalProjectorGpu.LoadAsync"/>, which streams
+    /// each tensor from the file to the device. <see cref="GetTensorF32"/> needs the data and does not work on this.
+    /// </summary>
+    internal static async Task<MmprojModel> LoadHeaderAsync(Stream stream, CancellationToken ct = default)
+        => FromParsed(await GGUFParser.ParseHeaderAsync(stream, ct).ConfigureAwait(false));
+
+    private static MmprojModel FromParsed(GGUFModel gguf)
     {
-        var gguf = GGUFParser.Parse(bytes);
         var arch = gguf.GetMetadataString("general.architecture");
         if (arch != "clip")
             throw new InvalidOperationException($"Not an mmproj GGUF: general.architecture='{arch}' (expected 'clip').");
