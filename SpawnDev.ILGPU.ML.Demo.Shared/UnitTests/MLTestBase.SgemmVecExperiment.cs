@@ -184,14 +184,13 @@ public abstract partial class MLTestBase
     /// <summary>
     /// EXPERIMENT (a benchmark, not a gate): TiledGemm (tensor cores off) against the same tile with 16-byte shared-memory reads
     /// (SgemmVecExperiment), at the DiT shapes; both against float64 on sampled outputs. MEASURED console (gen_sgemm_vec_bench.py): CUDA 1.40-1.50x,
-    /// NVIDIA OpenCL 0.90-0.99x. WebGPU: the WGSL backend cannot emit the ViewCast of a workgroup array yet (reported to Data 2026-11-29): skipped
+    /// NVIDIA OpenCL 0.90-0.99x. WebGPU: runs since SpawnDev.ILGPU 5.4.59 (ViewCast of a workgroup array = vec4 loads)
     /// there until it can. HeavyModel: a benchmark, not in the default sweeps.
     /// </summary>
     [TestMethod(Timeout = 600000, Category = "HeavyModel")]
     public async Task Bench_TiledGemm_VecSharedReads() => await RunTest(async accelerator =>
     {
         if (accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.Cuda or AcceleratorType.OpenCL)) throw new UnsupportedTestException("a GPU benchmark");
-        if (accelerator.AcceleratorType == AcceleratorType.WebGPU) throw new UnsupportedTestException("the WGSL backend has no ViewCast of a workgroup array yet (SpawnDev.ILGPU; reported 2026-11-29)");
         DiTKernels.EnableTensorCores = false;
         try
         {
