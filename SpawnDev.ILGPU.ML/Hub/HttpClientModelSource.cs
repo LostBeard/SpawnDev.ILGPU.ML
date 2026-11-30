@@ -85,8 +85,10 @@ public class HttpClientModelSource : ICachingModelSource
         var state = await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false);
         if (state.Complete) return null;   // a copy written before ids were recorded: nothing proves which bytes it holds
         // not here yet: the id the next download will have, where the host publishes one (a branch can move before OpenAsync; ask again after it)
+        // the models host's published sha256, else Hugging Face's own (an unmirrored repo or file: the download falls back to Hugging Face)
         var url = HuggingFaceClient.GetDownloadUrl(repoId, filePath, Revision);
-        return (await ModelsHost.MirrorContentIdAsync(url).ConfigureAwait(false))?.Id;
+        return (await ModelsHost.MirrorContentIdAsync(url).ConfigureAwait(false))?.Id
+            ?? (await ModelsHost.HuggingFaceContentIdAsync(repoId, filePath, Revision).ConfigureAwait(false))?.Id;
     }
 
     /// <inheritdoc/>

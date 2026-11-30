@@ -256,15 +256,17 @@ public class HubModelSource : ICachingModelSource, IDisposable
 
     /// <summary>
     /// The content id of the bytes <see cref="OpenAsync"/> returns: the id recorded with the cached copy (the models host's published sha256, or the copy's
-    /// own for a small file); for a file not cached yet, the models host's published sha256 (the next download comes from it); null for a copy cached before
-    /// ids were recorded, or a file the host publishes no sha256 for.
+    /// own for a small file); for a file not cached yet, the id of what the next download would get: the models host's published sha256, else (a repo or file
+    /// the host does not mirror: the download falls back to Hugging Face) Hugging Face's own sha256 at <see cref="Revision"/>
+    /// (<see cref="ModelsHost.HuggingFaceContentIdAsync"/>). Null for a copy cached before ids were recorded, or a file neither publishes a sha256 for.
     /// </summary>
     public async Task<string?> GetContentIdAsync(string repoId, string filePath, CancellationToken cancellationToken = default)
     {
         var key = CacheKey(repoId, filePath);
         if (await _cache.GetContentIdAsync(key, cancellationToken).ConfigureAwait(false) is { } recorded) return recorded.Id;
         if (await _cache.IsCompleteAsync(key).ConfigureAwait(false)) return null;
-        return (await ModelsHost.MirrorContentIdAsync(HuggingFaceClient.GetDownloadUrl(repoId, filePath, Revision)).ConfigureAwait(false))?.Id;
+        return (await ModelsHost.MirrorContentIdAsync(HuggingFaceClient.GetDownloadUrl(repoId, filePath, Revision)).ConfigureAwait(false))?.Id
+            ?? (await ModelsHost.HuggingFaceContentIdAsync(repoId, filePath, Revision).ConfigureAwait(false))?.Id;
     }
 
     /// <summary>The OPFS cache key for a repo file. Stable across runs, and distinct per revision.</summary>

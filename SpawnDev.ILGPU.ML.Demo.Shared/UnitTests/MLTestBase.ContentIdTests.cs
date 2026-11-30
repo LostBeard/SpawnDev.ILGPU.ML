@@ -59,6 +59,51 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// A file neither cached nor mirrored (Lore, 2026-11-30: a browser names the weights it wants to OFFLOAD, not download): GetContentIdAsync falls back to
+    /// Hugging Face's own sha256 at the source's Revision (the bytes the download would fall back to). Pinned to a commit of circlestone-labs/Anima (not
+    /// mirrored), checked against the sha256 Hugging Face's resolve endpoint sends for the same file (X-Linked-ETag, read independently 2026-11-30); a
+    /// non-LFS file answers null. On the browser source (HubModelSource) and the desktop one (HttpClientModelSource), no download either way.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task ContentId_UnmirroredUncached_FallsBackToHuggingFaceSha256() => await RunTest(async accelerator =>
+    {
+        const string repo = "circlestone-labs/Anima", commit = "6e0b2da2112573380abfb6a1435a60a994b254f2";
+        const string vae = "split_files/vae/qwen_image_vae.safetensors", want = "sha256:a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f";
+        var notes = new List<string>();
+        var direct = await ModelsHost.HuggingFaceContentIdAsync(repo, vae, commit);
+        var gitFile = await ModelsHost.HuggingFaceContentIdAsync(repo, "anima_comparison.json", commit);
+        notes.Add($"HF fallback {direct?.Id[..19] ?? "null"}.. commit {direct?.Commit?[..8] ?? "none"}; git file {(gitFile == null ? "null" : gitFile.Value.Id)}");
+        if (direct?.Id != want || direct?.Commit != commit) throw new Exception($"Hugging Face's sha256 for {vae} at {commit[..8]}: got {direct?.Id ?? "null"} (commit {direct?.Commit ?? "none"}), want {want}");
+        if (gitFile != null) throw new Exception($"a non-LFS file has no published sha256, but got {gitFile.Value.Id}");
+        if (await ModelsHost.MirrorContentIdAsync(ModelsHost.GetUrl(repo, vae)) != null) throw new Exception($"{repo} is mirrored now: pick an unmirrored repo for this test");
+
+        string? viaSource;
+        if (OperatingSystem.IsBrowser())
+        {
+            var js = RequireBrowserRuntime();
+            using var hub = new HubModelSource(js) { Revision = commit };
+            viaSource = await hub.GetContentIdAsync(repo, vae);
+            notes.Add($"HubModelSource (uncached): {viaSource?[..19] ?? "null"}..");
+        }
+        else
+        {
+            var dir = Path.Combine(AppContext.BaseDirectory, "_contentid-hf-" + Guid.NewGuid().ToString("N")[..8]);
+            try
+            {
+                using var http = new HttpClient();
+                var source = new HttpClientModelSource(http, new FileModelStore(dir)) { Revision = commit };
+                viaSource = await source.GetContentIdAsync(repo, vae);
+                notes.Add($"HttpClientModelSource (uncached): {viaSource?[..19] ?? "null"}..");
+            }
+            finally { try { Directory.Delete(dir, true); } catch { } }
+        }
+        if (viaSource != want) throw new Exception($"the source's id for an uncached, unmirrored file is {viaSource ?? "null"}, want {want}");
+        var line = string.Join("; ", notes);
+        Console.WriteLine("[ContentId] " + line);
+        return line;
+    });
+
+    /// <summary>
     /// Desktop: HttpClientModelSource over a FileModelStore records the sha256 of the downloaded file (hashed from disk: exact by construction) and returns it
     /// as "sha256:&lt;hex&gt;"; LocalFolderModelSource hashes a file and hashes again after it changes.
     /// </summary>

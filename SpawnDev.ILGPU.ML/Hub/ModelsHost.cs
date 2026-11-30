@@ -151,6 +151,70 @@ public static class ModelsHost
         }
     }
 
+    // ---------------------------------------------------------------------------------------------------
+    // Hugging Face's own sha256 (the tree API's lfs.oid): what a download falls back to when the models host does not have the file
+    // ---------------------------------------------------------------------------------------------------
+
+    private static readonly Dictionary<string, Task<Dictionary<string, string>?>> HfTrees = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// The sha256 Hugging Face publishes for <paramref name="filePath"/> in <paramref name="repoId"/> at <paramref name="revision"/>: the tree API's
+    /// <c>lfs.oid</c>, the exact bytes a download of that revision gets (the same claim a mirror manifest makes for the copy it serves). For a repo, or a file,
+    /// the models host does not mirror: a downloader falls back to Hugging Face for it, so this is its id. Null for a non-LFS file (Hugging Face publishes
+    /// no sha256 for small git files), a gated / missing repo, or any error. One tree listing (all pages) per repo and revision per process.
+    /// (2026-11-30, Lore: a browser naming the weights it wants to OFFLOAD, not download, got null for every unmirrored repo.)
+    /// </summary>
+    public static async Task<ModelContentId?> HuggingFaceContentIdAsync(string repoId, string filePath, string revision = "main")
+    {
+        if (string.IsNullOrEmpty(repoId) || string.IsNullOrEmpty(filePath)) return null;
+        string key = repoId + "@" + revision;
+        Task<Dictionary<string, string>?> task;
+        lock (HfTrees)
+        {
+            if (!HfTrees.TryGetValue(key, out task!)) HfTrees[key] = task = LoadHfTreeAsync(repoId, revision);
+        }
+        var map = await task.ConfigureAwait(false);
+        // a pinned commit (40 hex) is the commit; a branch ("main") names none
+        string? commit = revision.Length == 40 && revision.All(Uri.IsHexDigit) ? revision.ToLowerInvariant() : null;
+        return map != null && map.TryGetValue(filePath, out var sha) ? new ModelContentId(sha, commit) : null;
+    }
+
+    private static async Task<Dictionary<string, string>?> LoadHfTreeAsync(string repoId, string revision)
+    {
+        try
+        {
+            var map = new Dictionary<string, string>(StringComparer.Ordinal);
+            string? url = $"{HuggingFaceBaseUrl}/api/models/{repoId}/tree/{Uri.EscapeDataString(revision)}?recursive=true";
+            for (int page = 0; url != null && page < 50; page++)
+            {
+                using var res = await IndexHttp.GetAsync(url).ConfigureAwait(false);
+                if (!res.IsSuccessStatusCode) return map.Count > 0 ? map : null;
+                using (var doc = System.Text.Json.JsonDocument.Parse(await res.Content.ReadAsStringAsync().ConfigureAwait(false)))
+                    foreach (var e in doc.RootElement.EnumerateArray())
+                        if (e.TryGetProperty("path", out var p) && p.GetString() is { } path && e.TryGetProperty("lfs", out var lfs)
+                            && lfs.ValueKind == System.Text.Json.JsonValueKind.Object && lfs.TryGetProperty("oid", out var oid)
+                            && oid.GetString() is { Length: 64 } sha)
+                            map[path] = sha.ToLowerInvariant();
+                url = NextPage(res);                                                  // the tree API pages large repos with a Link: <...>; rel="next" header
+            }
+            return map;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    private static string? NextPage(HttpResponseMessage res)
+    {
+        if (!res.Headers.TryGetValues("Link", out var links)) return null;
+        foreach (var link in links)
+            foreach (var part in link.Split(','))
+                if (part.Contains("rel=\"next\"", StringComparison.Ordinal) && part.IndexOf('<') is int a and >= 0 && part.IndexOf('>', a) is int b and > 0)
+                    return part[(a + 1)..b];
+        return null;
+    }
+
     /// <summary>True for an answer that means "this host cannot give you the file right now" and a second source might: not found, forbidden, rate limited, server errors.</summary>
     public static bool ShouldFallBack(System.Net.HttpStatusCode status)
         => status is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.TooManyRequests

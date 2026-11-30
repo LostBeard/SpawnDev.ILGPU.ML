@@ -4,6 +4,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **Content ids for unmirrored files** (Lore, SpawnGen browser offload): `GetContentIdAsync` on `HubModelSource` / `HttpClientModelSource` for a file neither
+  cached nor mirrored now answers Hugging Face's own sha256 at the source's `Revision` (`ModelsHost.HuggingFaceContentIdAsync`: the tree API's `lfs.oid`, one
+  listing per repo + revision), the bytes the download would fall back to. Was null, so a browser could not name the weights it wanted to offload.
+
 ## 5.8.49 - 2026-11-30 - RNN / GRU on the accelerator; TrimAsync scratch first; bf16 / fp8 initializers stream
 
 - Full gate 8198/0/711 at b8d80445 (SpawnDev.ILGPU 5.4.61).
