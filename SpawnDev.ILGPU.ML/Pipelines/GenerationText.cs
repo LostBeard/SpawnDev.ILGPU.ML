@@ -86,9 +86,9 @@ internal sealed class TextStream
     private readonly StringBuilder _full = new();
     private int _emitted;
 
-    public TextStream(SentencePieceTokenizer tokenizer, IReadOnlyList<string>? stopStrings, Func<string, Task>? onDelta)
+    public TextStream(SentencePieceTokenizer tokenizer, IReadOnlyList<string>? stopStrings, Func<string, Task>? onDelta, bool continuation = false)
     {
-        _detok = tokenizer.CreateStreamingDecoder();
+        _detok = tokenizer.CreateStreamingDecoder(continuation);
         _stops = stopStrings;
         _onDelta = onDelta;
         if (stopStrings != null) foreach (var s in stopStrings) if (s.Length > _maxStopLen) _maxStopLen = s.Length;

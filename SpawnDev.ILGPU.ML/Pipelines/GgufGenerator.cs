@@ -378,7 +378,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
 
         var rng = config?.Seed is int seed ? new Random(seed) : Random.Shared;
         var generated = new List<int>();
-        var text = new TextStream(_tokenizer, stopStrings, onDelta);
+        var text = new TextStream(_tokenizer, stopStrings, onDelta, config?.Continuation ?? false);
 
         // KV-prefix cache: reuse the bit-identical K/V of the longest common token prefix that this prompt
         // shares with the sequence already resident in the cache (same tokens, same absolute positions, so

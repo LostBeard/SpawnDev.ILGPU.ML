@@ -241,6 +241,14 @@ public class GenerationConfig
     public int? MaxNewTokens { get; set; } = null;
 
     /// <summary>
+    /// The generation CONTINUES text already shown (SpawnDev.Hive resuming a partial reply on another peer: the partial's tokens follow the assistant-turn
+    /// opener and generation goes on). On a SentencePiece vocab the streamed text then keeps its first token's leading space, which is the space between
+    /// the partial and the resumed text; a fresh reply (false, the default) drops it. Byte-level BPE vocabs (llama 3, qwen, smollm) are the same either way.
+    /// GgufGenerator, both engines (<see cref="SentencePieceTokenizer.CreateStreamingDecoder(bool)"/>).
+    /// </summary>
+    public bool Continuation { get; set; }
+
+    /// <summary>
     /// Sampling strategy: "greedy", "top_k", "top_p", or "sample" (every filter at once, as ComfyUI's TextGenerate sampling mode: temperature, then top-k when <see cref="TopK"/> &gt; 0,
     /// then the nucleus of <see cref="TopP"/>, then <see cref="MinP"/>; GgufEngine.BatchDecoder).
     /// </summary>

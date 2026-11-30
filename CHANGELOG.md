@@ -4,6 +4,9 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **`GenerationConfig.Continuation`** (default false): the generation continues text already shown, so a SentencePiece vocab keeps the first token's
+  leading space (the joint between a resumed partial reply and its continuation). Both GgufGenerator engines. For SpawnDev.AI / Hive resume.
+
 ## 5.8.46 - 2026-11-30 - fp32 GEMM at cuBLAS speed on CUDA / OpenCL; zero-copy GGUF, mmproj and mask loads
 
 - Full gate 8170/0/711 at 4a73e82d (SpawnDev.ILGPU 5.4.60).

@@ -37,6 +37,18 @@ public abstract partial class MLTestBase
         checks.Add(("BPE fresh", Stream(bpe.CreateStreamingDecoder(), 1, 2), " Hello world"));
         checks.Add(("BPE continuation", Stream(bpe.CreateStreamingDecoder(continuation: true), 1, 2), " Hello world"));
         checks.Add(("BPE no leading space", Stream(bpe.CreateStreamingDecoder(continuation: true), 3, 2), "Hi world"));
+        // the generator's text stream (GenerationConfig.Continuation reaches it on both GGUF engines): what a caller's onDelta receives, and the final text
+        async Task<(string Deltas, string Text)> ViaTextStream(bool continuation, params int[] ids)
+        {
+            var deltas = new System.Text.StringBuilder();
+            var ts = new SpawnDev.ILGPU.ML.Pipelines.TextStream(sp, null, d => { deltas.Append(d); return Task.CompletedTask; }, continuation);
+            foreach (var id in ids) await ts.PushAsync(id);
+            await ts.FinishAsync();
+            return (deltas.ToString(), ts.Text);
+        }
+        var fresh = await ViaTextStream(false, 3, 4); var resumed = await ViaTextStream(true, 3, 4);
+        checks.Add(("TextStream fresh deltas", fresh.Deltas, "Hello world")); checks.Add(("TextStream fresh text", fresh.Text, "Hello world"));
+        checks.Add(("TextStream continuation deltas", resumed.Deltas, " Hello world")); checks.Add(("TextStream continuation text", resumed.Text, " Hello world"));
         var bad = checks.Where(c => c.Got != c.Want).Select(c => $"{c.What}: got \"{c.Got}\", want \"{c.Want}\"").ToList();
         if (bad.Count > 0) throw new Exception(string.Join("; ", bad));
         return $"{checks.Count} decodes as expected (fresh drops, continuation keeps the joining space; byte-level BPE unchanged)";

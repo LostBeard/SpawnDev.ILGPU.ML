@@ -56,7 +56,7 @@ internal sealed class GgufBatchTextEngine : IDisposable
         int seed = config?.Seed ?? Random.Shared.Next();
         var stops = new HashSet<int>(stopTokenIds ?? Array.Empty<int>());
         if (_eosId >= 0) stops.Add(_eosId);
-        var text = new TextStream(_tokenizer, stopStrings, onDelta);
+        var text = new TextStream(_tokenizer, stopStrings, onDelta, config?.Continuation ?? false);
         int produced = 0;
         var ids = new List<int>();
         StopReason stop;
