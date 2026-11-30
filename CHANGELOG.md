@@ -4,8 +4,12 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+## 5.8.46 - 2026-11-30 - fp32 GEMM at cuBLAS speed on CUDA / OpenCL; zero-copy GGUF, mmproj and mask loads
+
+- Full gate 8170/0/711 at 4a73e82d (SpawnDev.ILGPU 5.4.60).
+
 - **Tiled fp32 GEMM at cuBLAS speed (CUDA, OpenCL; faster on WebGPU)** (the exact / tensor-cores-off path: SD VAE and DA3 convolutions, Trellis2 sparse conv, Anima precise):
-  16-byte shared-memory reads (`GemmVec` / `GemmGatherBf16Vec` / `GemmGatherF16SplitVec`, chosen by `TiledGemm.For*` on CUDA; `TILED_GEMM_VEC=0` = A/B).
+  16-byte shared-memory reads (`GemmVec` / `GemmGatherBf16Vec` / `GemmGatherF16SplitVec`, chosen by `TiledGemm.For*` on CUDA / OpenCL / WebGPU; `TILED_GEMM_VEC=0` = A/B).
   MEASURED RTX 4070: 11.0 / 10.5 / 10.0 -> 16.3 / 16.4 / 14.5 TFLOPS at the DiT shapes (cuBLAS fp32 16.9 / 17.1 / 16.1); SD VAE convolutions 1.45-1.76x;
   outputs bit-identical. Also on OpenCL and WebGPU since SpawnDev.ILGPU 5.4.59 (its vector local / workgroup loads): OpenCL 10.6-11.8 -> 15.6-16.8 TFLOPS
   (cuBLAS parity on the same card), WebGPU 7.7-9.9 -> 9.5-10.7; SD VAE conv output hashes identical to CUDA's on both. Wasm / WebGL / CPU keep the
