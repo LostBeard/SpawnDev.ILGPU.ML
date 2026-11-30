@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.48</Version>
-		<PackageReleaseNotes>v5.8.48 - Per-model figures in ModelResidency for offload planning (SpawnGen / Hive): Known lists every model measured or seeded (device bytes, last / best load seconds per loadKind "cache" / "download", loads, resident, first-run seconds, first-run peak working set), a Loaded event, Seed to restore figures from an earlier session, AcquireAsync loadKind overloads, ModelLease.IsFirstRunAfterLoad / ReportRun.</PackageReleaseNotes>
+		<Version>5.8.49</Version>
+		<PackageReleaseNotes>v5.8.49 - RNN and GRU run on the accelerator (no per-call readbacks; they ran the whole recurrence on the host). ModelResidency.TrimAsync gives back idle pool scratch before dropping a model. bf16 and fp8 ONNX initializers stream to the device instead of the managed heap. SpawnDev.ILGPU 5.4.61 (unsigned conversions fixed on every backend).</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>

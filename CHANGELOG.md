@@ -4,6 +4,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+## 5.8.49 - 2026-11-30 - RNN / GRU on the accelerator; TrimAsync scratch first; bf16 / fp8 initializers stream
+
+- Full gate 8198/0/711 at b8d80445 (SpawnDev.ILGPU 5.4.61).
+
 - **RNN and GRU run on the accelerator** (audit V9): like LSTM since 5.2.x, no readbacks. They ran the whole recurrence on the HOST (X and initial_h read back
   every call, W / R / B read back and cached, Y / Y_h uploaded again). `RecurrentKernels.RnnStep` (one dispatch a step) and `GruStep` (two: gates, then the state,
   because the reset gate scales Ht-1 element-wise). layout = 1 keeps the host path.
