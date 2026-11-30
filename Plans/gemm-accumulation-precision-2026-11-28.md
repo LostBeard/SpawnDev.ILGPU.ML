@@ -58,7 +58,9 @@ Benchmark_Gemm_VsCublas tiled fp32 11.0 / 10.5 / 10.0 -> 16.3 / 16.4 / 14.5 TFLO
 1.45-1.76x with identical output hashes. Speed at cuBLAS parity on CUDA; accuracy (8.1e-7 vs 3.1e-7) is what is left there.
 TRIED with it, two-level accumulation (GEMM_TWO_LEVEL=1): CUDA 2.93e-7 (better than cuBLAS's 3.1e-7) at 13.1 / 12.6 / 12.3 TFLOPS (0.77x cuBLAS):
 still the 64-register cost, so not adopted (neither form beats cuBLAS on both axes). OpenCL two-level 8.7-9.3 TFLOPS (scalar 11-12).
-NEXT: (1) 5.4.59-local (Data: WGSL ViewCast + OpenCL vector loads): rerun Bench_TiledGemm_VecSharedReads on WebGPU / OpenCL and widen UseVec.
+DONE 2026-11-30 on SpawnDev.ILGPU 5.4.59: UseVec = CUDA / OpenCL / WebGPU. Benchmark_Gemm_VsCublas tiled fp32: OpenCL 16.8 / 16.1 / 15.6 TFLOPS (cuBLAS
+16.9 / 17.1 / 16.1), WebGPU 9.5 / 10.7 / 10.3 (was 7.7-9.9); 8.1e-7 both; SD VAE conv hashes = CUDA's. Gap 3 SPEED closed on CUDA + OpenCL; WebGPU ~0.6x.
+NEXT: (1) WebGPU's remaining 0.6x (its own profile: dispatch / workgroup size / bounds checks).
 (2) Accuracy at this speed without the 64 registers: e.g. a two-level sum only over k-tiles (fold the 8 products of a k step into the running sum
 through a pairwise tree in the 8 x 8 FMA order), or splitting K across the two warps of a column pair with one shared-memory add at the end.
 TRIED (gen_sgemm_vec_bench.py Gemm2L): two-level on a 128 x 64 tile, 8 x 4 a thread (c 32 + p 32 = today's 64 accumulators): rms error 2.5x lower
