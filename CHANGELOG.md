@@ -4,6 +4,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+## 5.8.48 - 2026-11-30 - Per-model figures for offload planning (ModelResidency.Known)
+
+- Full gate 8184/0/711 at 419e2f76 (SpawnDev.ILGPU 5.4.60).
+
 - **Per-model figures in `ModelResidency`** (SpawnGen / Hive offload planning): `Known` (`ModelStats`: device bytes, last / best load seconds, loads, resident,
   `FirstRunSeconds`, `PeakRunBytes`, load seconds per `loadKind`), the `Loaded` event, `Seed(key, bytes, seconds, kind, firstRun, peak)` to advertise figures from an
   earlier session, and `AcquireAsync(..., loadKind)` overloads ("cache" / "download"). The first lease after a load measures the first run (WebGPU pipeline creation lands

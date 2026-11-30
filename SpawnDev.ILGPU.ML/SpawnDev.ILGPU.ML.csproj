@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.47</Version>
-		<PackageReleaseNotes>v5.8.47 - GenerationConfig.Continuation: a generation that continues text already shown keeps the joining space on SentencePiece vocabs (both GGUF engines; Hive resume). ModelResidency planner path: AcquireAsync(..., mayDrop) drops only the idle models a planner allows, least recently used first, or throws ModelRoomException (ShortBytes, Needs) having changed nothing; CanFit(bytes, mayDrop) returns the plan. CreateFromHuggingFaceAsync streams external-data ONNX weights files (DAv3-small: 18 MB managed for a 104.7 MB weights file, was the whole file).</PackageReleaseNotes>
+		<Version>5.8.48</Version>
+		<PackageReleaseNotes>v5.8.48 - Per-model figures in ModelResidency for offload planning (SpawnGen / Hive): Known lists every model measured or seeded (device bytes, last / best load seconds per loadKind "cache" / "download", loads, resident, first-run seconds, first-run peak working set), a Loaded event, Seed to restore figures from an earlier session, AcquireAsync loadKind overloads, ModelLease.IsFirstRunAfterLoad / ReportRun.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>
