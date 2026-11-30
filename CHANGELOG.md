@@ -4,6 +4,12 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **Planner-controlled eviction (`ModelResidency`, SpawnDev.Hive)**: `AcquireAsync(key, load, expectedBytes, tag, mayDrop)` drops ONLY idle models whose key `mayDrop`
+  accepts, least recently used first, no more than needed; when that cannot fit it throws `ModelRoomException` (`ShortBytes`, `Needs` = the other models that would also have to
+  go) having added and dropped nothing (never loads over the budget). `CanFit(bytes, mayDrop)` returns the same plan (`ModelDropPlan`). Existing overloads unchanged.
+- **`CreateFromHuggingFaceAsync` streams external-data ONNX** (audit V2): the `.onnx_data` weights file opens as a stream too, instead of the whole model and weights file as
+  byte[]. MEASURED DAv3-small in the browser: 104.7 MB weights file, 18.0 MB managed allocated by the load, output identical to the in-memory load.
+
 - **`GenerationConfig.Continuation`** (default false): the generation continues text already shown, so a SentencePiece vocab keeps the first token's
   leading space (the joint between a resumed partial reply and its continuation). Both GgufGenerator engines. For SpawnDev.AI / Hive resume.
 

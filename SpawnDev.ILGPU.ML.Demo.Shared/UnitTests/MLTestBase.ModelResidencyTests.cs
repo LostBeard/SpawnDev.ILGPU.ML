@@ -154,6 +154,64 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// The planner's path (Data, SpawnDev.Hive M2): <c>AcquireAsync(..., mayDrop)</c> drops ONLY idle models the planner allows, least recently used first and no more than needed; when
+    /// that is not enough it throws <see cref="ModelRoomException"/> (ShortBytes + the other models that would have to go) having added nothing and dropped nothing; <c>CanFit(bytes,
+    /// mayDrop)</c> reports the same plan; leased models are never candidates.
+    /// </summary>
+    [TestMethod(Timeout = 30000)]
+    public async Task ModelResidency_PlannerMayDrop_OnlyAllowedOrRefuses() => await RunPureTest(async () =>
+    {
+        var log = new List<string>();
+        await using var r = new ModelResidency(new FakeDevice(log)) { BudgetBytes = 100 };
+        var evicted = new List<string>();
+        r.Evicted += e => evicted.Add(e.Key);
+        Func<Task<FakeModel>> Load(string n, long b) => () => Task.FromResult(new FakeModel(n, b, log));
+        async Task Use(string n, long b) { await using var l = await r.AcquireAsync(n, Load(n, b), b); await Task.Yield(); }
+        await Use("a", 30); await Use("b", 30); await Use("c", 30);
+        Mr(MrKeys(r) == "a,b,c", $"three kept, least recently used first: {MrKeys(r)}");
+
+        // d (40) with only b and c allowed: 10 free, 30 short: b (the older allowed one) goes, c stays, a (not allowed, and older) stays
+        var plan = r.CanFit(40, k => k is "b" or "c");
+        Mr(plan.Fits && string.Join(",", plan.Drops.Select(d => d.Key)) == "b" && plan.Needs.Count == 0 && plan.ShortBytes == 0, $"CanFit plan for d: fits={plan.Fits} drops=[{string.Join(",", plan.Drops.Select(d => d.Key))}] short={plan.ShortBytes}");
+        await using (var d = await r.AcquireAsync("d", Load("d", 40), 40, null, k => k is "b" or "c")) { }
+        Mr(string.Join(",", evicted) == "b" && MrKeys(r) == "a,c,d", $"only b dropped for d: evicted [{string.Join(",", evicted)}], resident {MrKeys(r)}");
+
+        // e (60) with only a allowed: a frees 30, still 30 short; c (the next idle one, not allowed) would also have to go. Refused: nothing dropped, e not added
+        var refuse = r.CanFit(60, k => k == "a");
+        Mr(!refuse.Fits && refuse.ShortBytes == 30 && string.Join(",", refuse.Drops.Select(x => x.Key)) == "a" && string.Join(",", refuse.Needs.Select(x => $"{x.Key}:{x.Bytes}")) == "c:30",
+            $"CanFit plan for e: fits={refuse.Fits} short={refuse.ShortBytes} drops=[{string.Join(",", refuse.Drops.Select(x => x.Key))}] needs=[{string.Join(",", refuse.Needs.Select(x => $"{x.Key}:{x.Bytes}"))}]");
+        ModelRoomException? thrown = null;
+        try { await using var e = await r.AcquireAsync("e", Load("e", 60), 60, null, k => k == "a"); }
+        catch (ModelRoomException ex) { thrown = ex; }
+        Mr(thrown != null && thrown.Key == "e" && thrown.ShortBytes == 30 && thrown.Needs.Count == 1 && thrown.Needs[0].Key == "c", $"refused with what else would have to go: {thrown?.Message ?? "no exception"}");
+        Mr(string.Join(",", evicted) == "b" && MrKeys(r) == "a,c,d", $"a refused load adds nothing and drops nothing: evicted [{string.Join(",", evicted)}], resident {MrKeys(r)}");
+
+        // a leased model is never a candidate, even when allowed
+        await using (var lc = await r.AcquireAsync("c", Load("c", 30), 30))
+        {
+            var all = r.CanFit(60, _ => true);
+            Mr(all.Fits && !all.Drops.Any(x => x.Key == "c"), $"leased c is not in the plan: [{string.Join(",", all.Drops.Select(x => x.Key))}]");
+        }
+        // the old overloads are unchanged: no mayDrop = least recently used of all idle, load anyway
+        Mr(r.CanFit(10).Fits, "CanFit(bytes) still answers");
+
+        // the plan's sizes were wrong (Data): a registered engine counted in the plan refuses to unload. The drops that happened still raise Evicted (SpawnDev.AI reports them to the
+        // Hive coordinator from that event), the load is refused (still short), and the failed key leaves nothing behind
+        await using var r2 = new ModelResidency(new FakeDevice(log)) { BudgetBytes = 100 };
+        var evicted2 = new List<string>();
+        r2.Evicted += e => evicted2.Add(e.Key);
+        await using (var x = await r2.AcquireAsync("x", Load("x", 30), 30)) { }
+        r2.Register("h", () => true, () => 40, () => Task.FromResult(false));        // newer than x, resident, refuses
+        int fLoads = 0;
+        ModelRoomException? wrong = null;
+        try { await using var f = await r2.AcquireAsync("f", () => { fLoads++; return Task.FromResult(new FakeModel("f", 70, log)); }, 70, null, _ => true); }
+        catch (ModelRoomException ex) { wrong = ex; }
+        Mr(wrong != null && wrong.ShortBytes > 0 && wrong.Needs.Count == 0, $"still short after the planned drops: refused ({wrong?.Message ?? "no exception"})");
+        Mr(string.Join(",", evicted2) == "x", $"the planned drop that happened raised Evicted: [{string.Join(",", evicted2)}]");
+        Mr(fLoads == 0 && r2.Resident.All(m => m.Key != "f") && r2.TryAcquireResident<FakeModel>("f") == null, "the refused key was not loaded and is not registered");
+    });
+
+    /// <summary>
     /// <see cref="ModelResidency.TryAcquireResident"/> (SpawnDev.Hive: serve only what this peer holds, refuse the rest): a lease on a resident model only, never a load, never an eviction;
     /// none for a missing key, a different type, a model still loading, or one draining (released while leased); its lease pins like any other and ends normally.
     /// </summary>

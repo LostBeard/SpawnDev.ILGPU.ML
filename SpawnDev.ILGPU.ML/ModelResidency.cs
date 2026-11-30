@@ -35,6 +35,34 @@ public readonly record struct ModelFit(bool Fits, bool FitsWithoutDropping, long
 public readonly record struct ResidentModel(string Key, long Bytes, int Leases, long LastUsedTimestamp);
 
 /// <summary>
+/// What <see cref="ModelResidency.CanFit(long, Func{string, bool})"/> found when only the models a planner allows may go (SpawnDev.Hive: the planner decides which models a peer drops).
+/// </summary>
+/// <param name="Fits">It fits after dropping <see cref="Drops"/> (free memory and idle pool scratch first).</param>
+/// <param name="Drops">The allowed idle models that would be dropped, least recently used first; only as many as needed.</param>
+/// <param name="Needs">When it does not fit: the other idle models that would ALSO have to go, least recently used first, as many as cover <see cref="ShortBytes"/> (fewer when even all of
+/// them would not; leased models never go and are not listed).</param>
+/// <param name="ShortBytes">Bytes still missing after every allowed drop (0 when it fits).</param>
+/// <param name="FreeBytes">Free bytes as the device answers within the budget (-1: the device cannot say and no budget is set: nothing limits, it fits).</param>
+/// <param name="ReclaimableBytes">Idle pool scratch the device could give back first.</param>
+public readonly record struct ModelDropPlan(bool Fits, IReadOnlyList<ResidentModel> Drops, IReadOnlyList<ResidentModel> Needs, long ShortBytes, long FreeBytes, long ReclaimableBytes);
+
+/// <summary>
+/// Thrown by <see cref="ModelResidency.AcquireAsync{T}(string, Func{Task{T}}, long, string?, Func{string, bool})"/> when the model does not fit after dropping every idle model the planner
+/// allows: nothing was added and nothing was dropped (unless sizes were misjudged: then the planned drops happened and it was still short). <see cref="Needs"/> lists what else would have to go.
+/// </summary>
+public sealed class ModelRoomException(string key, long shortBytes, IReadOnlyList<ResidentModel> needs)
+    : InvalidOperationException($"'{key}' does not fit: {shortBytes >> 20} MB short after the allowed drops" +
+        (needs.Count > 0 ? $"; would also need to drop {string.Join(", ", needs.Select(n => $"'{n.Key}' ({n.Bytes >> 20} MB)"))}." : "."))
+{
+    /// <summary>The model that was asked for.</summary>
+    public string Key { get; } = key;
+    /// <summary>Bytes still missing after every allowed drop.</summary>
+    public long ShortBytes { get; } = shortBytes;
+    /// <summary>The other idle models that would also have to go, least recently used first.</summary>
+    public IReadOnlyList<ResidentModel> Needs { get; } = needs;
+}
+
+/// <summary>
 /// Keeps models on the device while there is room and drops the least recently used idle one when the next would not fit. One per accelerator, owned by the application.
 /// <para>
 /// A model is used through a lease (<see cref="AcquireAsync"/>): while any lease on it is alive it is never dropped. Dropping happens only inside an awaited call of this class, after the
@@ -210,6 +238,62 @@ public sealed class ModelResidency : IAsyncDisposable
         return new ModelFit(free + reclaimable + droppable >= need, free + reclaimable >= need, free, reclaimable, droppable);
     }
 
+    /// <summary>
+    /// <see cref="CanFit(long)"/> when only the idle models <paramref name="mayDrop"/> accepts may be dropped: which ones would go, and if that is not enough, how short it is and which other
+    /// models would also have to go. The same plan <see cref="AcquireAsync{T}(string, Func{Task{T}}, long, string?, Func{string, bool})"/> follows. Registered engines (<see cref="Register"/>) are
+    /// candidates too, by their key.
+    /// </summary>
+    public ModelDropPlan CanFit(long bytes, Func<string, bool> mayDrop)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(bytes);
+        ArgumentNullException.ThrowIfNull(mayDrop);
+        if (!TryFree(0, out long free)) return new ModelDropPlan(true, Array.Empty<ResidentModel>(), Array.Empty<ResidentModel>(), 0, -1, 0);
+        long reclaimable = Math.Max(0, _device.AllocatedBytes - _device.HeldBytes);
+        var (drops, needs, shortBytes) = PlanDrops(bytes + ReserveBytes, free + reclaimable, mayDrop, null);
+        return new ModelDropPlan(shortBytes <= 0, drops.Select(d => d.Model).ToList(), needs, Math.Max(0, shortBytes), free, reclaimable);
+    }
+
+    private readonly record struct DropCandidate(ResidentModel Model, Entry? Entry, Holder? Holder);
+
+    // the planner's drops: allowed idle models (and resident registered engines), least recently used first, until `available` covers `need`; then, when still short, the other idle
+    // ones that would also have to go. Leased models are never candidates.
+    private (List<DropCandidate> Drops, List<ResidentModel> Needs, long Short) PlanDrops(long need, long available, Func<string, bool> mayDrop, string? forKey)
+    {
+        Holder[] holders;
+        List<DropCandidate> candidates;
+        lock (_sync)
+        {
+            candidates = _entries.Values.Where(e => e.Model != null && e.Leases == 0 && e.Key != forKey)
+                .Select(e => new DropCandidate(new ResidentModel(e.Key, e.Bytes, 0, e.LastUsed), e, null)).ToList();
+            holders = _holders.Values.Where(h => h.Key != forKey).ToArray();
+        }
+        foreach (var h in holders)                                              // app code: never under the lock
+            if (h.IsResident()) candidates.Add(new DropCandidate(new ResidentModel(h.Key, h.Bytes(), 0, h.LastUsed), null, h));
+        candidates.Sort((a, b) => a.Model.LastUsedTimestamp.CompareTo(b.Model.LastUsedTimestamp));
+        var drops = new List<DropCandidate>();
+        foreach (var c in candidates)
+        {
+            if (available >= need) break;
+            if (!mayDrop(c.Model.Key)) continue;
+            drops.Add(c);
+            available += c.Model.Bytes;
+        }
+        long shortBytes = need - available;
+        var needs = new List<ResidentModel>();
+        if (shortBytes > 0)
+        {
+            long covered = 0;
+            foreach (var c in candidates)
+            {
+                if (covered >= shortBytes) break;
+                if (mayDrop(c.Model.Key)) continue;
+                needs.Add(c.Model);
+                covered += c.Model.Bytes;
+            }
+        }
+        return (drops, needs, shortBytes);
+    }
+
     /// <summary>The models on the device now, least recently used first.</summary>
     public IReadOnlyList<ResidentModel> Resident
     {
@@ -227,7 +311,23 @@ public sealed class ModelResidency : IAsyncDisposable
     /// <param name="load">Loads it. One load per key at a time; a failure throws in every waiting caller and leaves nothing behind.</param>
     /// <param name="expectedBytes">What it will hold on the device (0 = the size measured the last time, if any). With a budget and no size, room is made for <see cref="UnknownSizeBytes"/>.</param>
     /// <param name="tag">Whose it is (a tab, a workflow): <see cref="ReleaseAsync"/> drops it.</param>
-    public async Task<ModelLease<T>> AcquireAsync<T>(string key, Func<Task<T>> load, long expectedBytes = 0, string? tag = null) where T : class, IDisposable
+    public Task<ModelLease<T>> AcquireAsync<T>(string key, Func<Task<T>> load, long expectedBytes = 0, string? tag = null) where T : class, IDisposable
+        => AcquireCoreAsync(key, load, expectedBytes, tag, null);
+
+    /// <summary>
+    /// <see cref="AcquireAsync{T}(string, Func{Task{T}}, long, string?)"/> where a planner decides what may go (SpawnDev.Hive): room is made by dropping ONLY idle models whose key
+    /// <paramref name="mayDrop"/> accepts, least recently used first (the plan <see cref="CanFit(long, Func{string, bool})"/> reports). When that cannot free enough it throws
+    /// <see cref="ModelRoomException"/> (what else would have to go, and how short) having added nothing and dropped nothing: this path never loads over the budget. A model already
+    /// resident is simply leased. With no free-memory figure and no <see cref="BudgetBytes"/> nothing limits, as with the other overload.
+    /// </summary>
+    /// <param name="mayDrop">Which kept models (and registered engines), by key, this load may drop.</param>
+    public Task<ModelLease<T>> AcquireAsync<T>(string key, Func<Task<T>> load, long expectedBytes, string? tag, Func<string, bool> mayDrop) where T : class, IDisposable
+    {
+        ArgumentNullException.ThrowIfNull(mayDrop);
+        return AcquireCoreAsync(key, load, expectedBytes, tag, mayDrop);
+    }
+
+    private async Task<ModelLease<T>> AcquireCoreAsync<T>(string key, Func<Task<T>> load, long expectedBytes, string? tag, Func<string, bool>? mayDrop) where T : class, IDisposable
     {
         ArgumentException.ThrowIfNullOrEmpty(key);
         ArgumentNullException.ThrowIfNull(load);
@@ -258,7 +358,11 @@ public sealed class ModelResidency : IAsyncDisposable
             }
             if (owner)
             {
-                try { await MakeRoomAsync(entry.Reserved, key).ConfigureAwait(false); }
+                try
+                {
+                    if (mayDrop != null) await MakeRoomPlannedAsync(entry.Reserved, key, mayDrop).ConfigureAwait(false);
+                    else await MakeRoomAsync(entry.Reserved, key).ConfigureAwait(false);
+                }
                 catch (Exception ex) { Fail(entry, ex); throw; }
             }
         }
@@ -643,6 +747,57 @@ public sealed class ModelResidency : IAsyncDisposable
         if (left > 0)
             // a wrong budget must not make a workflow impossible (TJ, 2026-11-25): say so and load
             Log?.Invoke($"[ModelResidency] '{forKey}' ({want >> 20} MB) is {left >> 20} MB over what is free after dropping every idle model. Loading it anyway: if the device is lost or slow, this is why.");
+    }
+
+    // the planner's room: plan first (nothing dropped when it cannot fit), then reclaim idle scratch and drop only the planned victims, in order, until there is room
+    private async Task MakeRoomPlannedAsync(long want, string forKey, Func<string, bool> mayDrop)
+    {
+        long own;
+        lock (_sync) own = _entries.TryGetValue(forKey, out var e) && e.Model == null ? e.Reserved : 0;
+        if (!TryFree(own, out long free)) return;                                // nothing limits (no figure, no budget)
+        if (want <= 0)
+        {
+            long guess = UnknownSizeBytes ?? LargestKnownBytes(forKey);
+            if (guess <= 0) throw new InvalidOperationException($"'{forKey}' has no known size: pass expectedBytes (or set UnknownSizeBytes) for a planned load.");
+            want = guess;
+        }
+        long need = want + ReserveBytes;
+        if (free >= need) return;
+        long reclaimable = Math.Max(0, _device.AllocatedBytes - _device.HeldBytes);
+        var (drops, needs, shortBytes) = PlanDrops(need, free + reclaimable, mayDrop, forKey);
+        Log?.Invoke($"[ModelResidency] planned room for '{forKey}': needs {want >> 20} MB + reserve {ReserveBytes >> 20} MB, {free >> 20} MB free, {reclaimable >> 20} MB idle scratch; " +
+            (shortBytes > 0 ? $"{shortBytes >> 20} MB short after the allowed drops: refused." : $"dropping {drops.Count} allowed model(s)."));
+        if (shortBytes > 0) throw new ModelRoomException(forKey, shortBytes, needs);
+        _device.ReclaimIdle(need - free);
+        long Short() => TryFree(own, out long f) ? need - f : 0;
+        int dropped = 0;
+        foreach (var d in drops)
+        {
+            if (Short() <= 0) break;
+            if (d.Entry != null)
+            {
+                bool idle;
+                lock (_sync)
+                {
+                    idle = _entries.TryGetValue(d.Entry.Key, out var cur) && ReferenceEquals(cur, d.Entry) && d.Entry.Leases == 0 && d.Entry.Model != null;
+                    if (idle) _entries.Remove(d.Entry.Key);                       // out of the table: nobody can lease it any more
+                }
+                if (!idle) continue;
+                if (dropped == 0) await _device.DrainAsync().ConfigureAwait(false);
+                DisposeModel(d.Entry, ModelEvictionReason.MakeRoom, forKey);
+                dropped++;
+            }
+            else if (d.Holder != null && d.Holder.IsResident())
+            {
+                long bytes = d.Holder.Bytes();
+                if (dropped == 0) await _device.DrainAsync().ConfigureAwait(false);
+                if (await d.Holder.Evict().ConfigureAwait(false)) { dropped++; Report(new ModelEviction(d.Holder.Key, bytes, ModelEvictionReason.MakeRoom, forKey)); }
+                else Log?.Invoke($"[ModelResidency] '{d.Holder.Key}' refused to unload (in use).");
+            }
+        }
+        long left = Short();
+        // the sizes the plan used were wrong (a model held more or less than measured, an engine refused): the planned drops happened and it is still short. Refuse rather than load over.
+        if (left > 0) throw new ModelRoomException(forKey, left, Array.Empty<ResidentModel>());
     }
 
     private async Task<int> EvictUntilAsync(Func<bool> more, ModelEvictionReason reason, string? forKey)

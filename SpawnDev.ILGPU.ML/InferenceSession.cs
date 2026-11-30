@@ -1008,6 +1008,20 @@ public class InferenceSession : IDisposable, IDeviceSized
                         return await CreateFromStreamAsync(accelerator, hubStream, onProgress, inputShapes)
                             .ConfigureAwait(false);
                     }
+                    // External data: stream the weights file too (audit V2, 2026-11-30). This used to fall through to the byte[] path below, which
+                    // loaded the model AND its whole .onnx_data file onto the managed heap. Only if the data file cannot be opened as a stream does
+                    // it still fall through.
+                    var dataStream = await hub.OpenStreamAsync(repoId, ExternalDataFileName(probe, filename), revision).ConfigureAwait(false);
+                    if (dataStream != null)
+                    {
+                        await using (dataStream)
+                        {
+                            hubStream.Position = 0;
+                            onProgress?.Invoke("download", 100);
+                            return await CreateFromOnnxStreamAsync(accelerator, hubStream, onProgress, inputShapes, externalDataStream: dataStream)
+                                .ConfigureAwait(false);
+                        }
+                    }
                 }
                 else
                 {
@@ -1033,15 +1047,7 @@ public class InferenceSession : IDisposable, IDeviceSized
             if (Onnx.OnnxLoader.HasExternalData(quickParse))
             {
                 // Download the external data file (typically model.onnx_data)
-                var dataFilename = filename + "_data";
-                // Check if any initializer specifies a different location
-                var firstExtInit = quickParse.Graph.Initializers.FirstOrDefault(i => i.DataLocation == 1 && i.ExternalData != null);
-                if (firstExtInit?.ExternalData?.TryGetValue("location", out var loc) == true && !string.IsNullOrEmpty(loc))
-                {
-                    // External data location is relative to the ONNX file
-                    var dir = filename.Contains('/') ? filename[..filename.LastIndexOf('/')] + "/" : "";
-                    dataFilename = dir + loc;
-                }
+                var dataFilename = ExternalDataFileName(quickParse, filename);
                 onProgress?.Invoke("download_data", 0);
                 externalData = await hub.LoadAsync(repoId, dataFilename, revision);
                 onProgress?.Invoke("download_data", 100);
@@ -1057,6 +1063,19 @@ public class InferenceSession : IDisposable, IDeviceSized
 
         return CreateFromFile(accelerator, bytes, onProgress, inputShapes);
 #pragma warning restore CS0618
+    }
+
+    /// <summary>The external-data file of an ONNX model: its first external initializer's "location", relative to the model file; else
+    /// "&lt;model file&gt;_data" (model.onnx -&gt; model.onnx_data).</summary>
+    private static string ExternalDataFileName(Onnx.OnnxModelProto model, string filename)
+    {
+        var firstExtInit = model.Graph.Initializers.FirstOrDefault(i => i.DataLocation == 1 && i.ExternalData != null);
+        if (firstExtInit?.ExternalData?.TryGetValue("location", out var loc) == true && !string.IsNullOrEmpty(loc))
+        {
+            var dir = filename.Contains('/') ? filename[..filename.LastIndexOf('/')] + "/" : "";
+            return dir + loc;
+        }
+        return filename + "_data";
     }
 
     /// <summary>
