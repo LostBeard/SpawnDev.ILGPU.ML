@@ -16,6 +16,13 @@ Notable changes per release. Pre-stable; API will change between preview drops.
   streams each tensor to the device, widening f16 / bf16 there; `Gemma4MultimodalPipeline.CreateAsync` / `CreateFromStreamsAsync` use it (the stream overload
   now needs a SEEKABLE mmproj stream). It read the whole mmproj into a byte[] and widened every tensor on the host: mmproj-gemma-4-12B-it-bf16 (175 MB)
   allocated 384.7 MB managed a load, now 32.2 MB; projections bit-identical.
+- **GGUF streaming load reads only what the host needs (zero-copy, audit V1)**: `CreateFromGGUFStreamAsync` (the browser / `GgufGenerator` path) read EVERY
+  non-quantized tensor into a byte[] before building the graph and kept them for the session, including the F16 / BF16 linear weights it then streamed to
+  the device a second time. The graph build now records the tensors it consumes on the host (norms, biases) and only those are read, after the build.
+  And an F16 / BF16 token-embedding table now stays two bytes a value on the device (`FusedDequantGather` F16 / BF16 rows; the tied LM head reads the
+  same buffer through `FusedDequantMatMul`), instead of a host-widened float[] uploaded as f32. MEASURED host reads of a load: smollm2-360m (F16)
+  723.8 -> 0.25 MB, qwen3:1.7b Q8_0 117.9 -> 0.50 MB (qwen3:8b Q4_K_M read 303.2 MB before, the same F16 attn_v pattern); greedy text unchanged
+  (smollm2 / qwen2.5-0.5b / gemma3-270m identical to the in-memory load and to the pre-change output).
 
 ## 5.8.45 - 2026-11-29 - Few-row tensor-core GEMVs; speculative decoding; native Depth Anything 3 mono
 

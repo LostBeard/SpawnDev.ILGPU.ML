@@ -115,7 +115,7 @@ public static class GGUFGraphBuilder
             // row-major order [vocab, n_embd] - GGUF ne is fastest-dim-first
             // [n_embd, vocab], so reverse. Gather(axis 0) then reads token rows as
             // stored; no transpose, no F32 expansion.
-            ExtractWeight(model, embedWeight, weights, quantizedBytes);
+            ExtractWeight(model, embedWeight, weights, quantizedBytes, gatherTable: true);
             graph.Initializers[embedWeight.Name] = embedWeight.Shape.Reverse().ToArray();
         }
 
@@ -574,6 +574,7 @@ public static class GGUFGraphBuilder
             }
             else if (weights.TryGetValue(embedWeight.Name, out var fw))
             {
+                model.AddDeferredAlias(embedWeight.Name, headName);   // streaming build: the deferred read fills the head too
                 weights[headName] = fw; // same float[] reference
                 transposeOnUpload.Add(headName); // storage [vocab][n_embd] -> declared [n_embd][vocab]
             }
@@ -721,8 +722,24 @@ public static class GGUFGraphBuilder
         Dictionary<string, GGUFQuantizedWeight>? quantizedBytes = null,
         HashSet<string>? transposeOnUpload = null,
         bool isLinearB = false,
-        Dictionary<string, GGUFLowPWeight>? lowPBytes = null)
+        Dictionary<string, GGUFLowPWeight>? lowPBytes = null,
+        bool gatherTable = false)
     {
+        // An F16 / BF16 GATHER TABLE (token_embd) takes the raw channel like a quantized one: two bytes a value on the device, rows decoded by
+        // FusedDequantGather, and the tied LM head reads the same buffer through FusedDequantMatMul (which multiplies F16 / BF16 rows). Until
+        // 2026-11-29 it was widened to a host float[] (smollm2-360m: 94 MB of F16 -> 189 MB of float[]) and uploaded as f32 (audit V1, part 2).
+        if (gatherTable && quantizedBytes != null && tensor.Type is GGMLType.F16 or GGMLType.BF16 && tensor.Dimensions.Length == 2)
+        {
+            long byteSize = GGMLTypes.TypeSize(tensor.Type, model.GetTensorElementCount(tensor));
+            if (byteSize > int.MaxValue)
+                throw new NotSupportedException($"GGUF tensor '{tensor.Name}' is {byteSize} bytes (> 2 GB) — single-tensor streaming upload not supported.");
+            quantizedBytes[tensor.Name] = model.SourceStream != null
+                ? new GGUFQuantizedWeight(Array.Empty<byte>(), tensor.Type, model.GetTensorDataOffset(tensor), (int)byteSize)
+                : new GGUFQuantizedWeight(model.GetTensorRawBytes(tensor) ?? throw new InvalidDataException(
+                    $"GGUF tensor '{tensor.Name}' ({tensor.Type}): raw data out of bounds."), tensor.Type);
+            weights[tensor.Name] = Array.Empty<float>(); // presence marker; loader creates a ShapeOnly tensor
+            return;
+        }
         if (GGUFModel.IsQuantized(tensor.Type))
         {
             if (quantizedBytes != null && Kernels.FusedDequantMatMul.Supports(tensor.Type))
@@ -789,11 +806,21 @@ public static class GGUFGraphBuilder
             return;
         }
 
+        if (isLinearB && tensor.Dimensions.Length == 2)
+            transposeOnUpload?.Add(tensor.Name);
+        // Streaming build: record the host read; the async loader reads exactly these after the build (GGUFModel.DeferredHostReads). Nothing in
+        // the build reads a weight's VALUES (the tied head below only takes the reference, recorded as an alias), so the placeholder is safe.
+        if (model.DeferredHostReads != null)
+        {
+            if (tensor.Type is not (GGMLType.F32 or GGMLType.F16 or GGMLType.BF16))
+                throw new NotSupportedException($"GGUF tensor '{tensor.Name}' has unsupported type {tensor.Type}.");
+            model.DeferredHostReads.Add((tensor, new List<string> { tensor.Name }));
+            weights[tensor.Name] = Array.Empty<float>();
+            return;
+        }
         var data = model.GetTensorFloat32(tensor)
             ?? throw new NotSupportedException(
                 $"GGUF tensor '{tensor.Name}' has unsupported type {tensor.Type}.");
-        if (isLinearB && tensor.Dimensions.Length == 2)
-            transposeOnUpload?.Add(tensor.Name);
         weights[tensor.Name] = data;
     }
 

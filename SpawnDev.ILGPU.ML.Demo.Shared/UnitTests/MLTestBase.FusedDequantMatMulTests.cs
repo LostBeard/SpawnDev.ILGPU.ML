@@ -304,6 +304,11 @@ public abstract partial class MLTestBase
     public async Task FusedDequantGather_MatchesOracle_Q6_K() => await FusedGatherOracle(GGMLType.Q6_K);
     [TestMethod]
     public async Task FusedDequantGather_MatchesOracle_MXFP4() => await FusedGatherOracle(GGMLType.MXFP4);
+    // F16 / BF16 raw tables (smollm2's token_embd; 2026-11-29: they stay two bytes a value on the device instead of a host-widened float[])
+    [TestMethod]
+    public async Task FusedDequantGather_MatchesOracle_F16() => await FusedGatherOracle(GGMLType.F16);
+    [TestMethod]
+    public async Task FusedDequantGather_MatchesOracle_BF16() => await FusedGatherOracle(GGMLType.BF16);
 
     private async Task FusedGatherOracle(GGMLType type) => await RunTest(async accelerator =>
     {

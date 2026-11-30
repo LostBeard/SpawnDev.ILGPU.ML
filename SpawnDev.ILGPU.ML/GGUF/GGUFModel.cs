@@ -105,6 +105,56 @@ public class GGUFModel
         LastHydrateBytes = _hydBytes; LastHydrateTensors = _hydCount; LastHydrateLargestBytes = _hydLargest;
     }
 
+    /// <summary>
+    /// Streaming builds (<see cref="InferenceSession.CreateFromGGUFStreamAsync"/>) set this to an empty list BEFORE <c>GGUFGraphBuilder.BuildGraph</c>:
+    /// a tensor the builder consumes on the HOST (norms, biases, an F16 / F32 embedding table) is then RECORDED here with the weight names it fills,
+    /// instead of being read inside the synchronous build, and <see cref="FillDeferredHostReadsAsync"/> reads exactly those afterwards. Until 2026-11-29
+    /// the stream loader hydrated EVERY non-quantized tensor first (<see cref="HydrateNonQuantizedAsync"/>), including the F16 / BF16 linear weights the
+    /// builder streams to the device as native low-precision buffers anyway: MEASURED qwen3:1.7b Q8_0 117.9 MB, qwen3:8b Q4_K_M 303.2 MB, smollm2-360m
+    /// F16 723.8 MB (the whole file) read into byte[] and kept for the life of the session (audit V1).
+    /// </summary>
+    internal List<(GGUFTensorInfo Tensor, List<string> Names)>? DeferredHostReads { get; set; }
+
+    /// <summary>Record <paramref name="alias"/> as another weight name filled by the deferred read of <paramref name="name"/>; false if that is not deferred.</summary>
+    internal bool AddDeferredAlias(string name, string alias)
+    {
+        if (DeferredHostReads == null) return false;
+        foreach (var (_, names) in DeferredHostReads)
+            if (names.Contains(name)) { names.Add(alias); return true; }
+        return false;
+    }
+
+    /// <summary>
+    /// Read the tensors <see cref="DeferredHostReads"/> recorded (async: browser streams are async-only), widen each to f32 with the same per-type
+    /// decode as <see cref="GetTensorFloat32"/>, and put it under every name it fills. The byte regions are released afterwards.
+    /// </summary>
+    internal async Task FillDeferredHostReadsAsync(Dictionary<string, float[]> weights, CancellationToken ct = default)
+    {
+        if (DeferredHostReads == null) return;
+        var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        long bytes = 0, largest = 0, count = 0;
+        _regionCache ??= new Dictionary<long, byte[]>();
+        var added = new List<long>();
+        foreach (var (t, names) in DeferredHostReads)
+        {
+            ct.ThrowIfCancellationRequested();
+            long off = GetTensorDataOffset(t);
+            if (!_regionCache.ContainsKey(off))
+            {
+                int size = (int)GGMLTypes.TypeSize(t.Type, GetTensorElementCount(t));
+                var (buf, _) = await SourceBytesAsync(off, size).ConfigureAwait(false);
+                _regionCache[off] = buf; added.Add(off);
+                bytes += size; count++; largest = Math.Max(largest, size);
+            }
+            var data = GetTensorFloat32(t) ?? throw new NotSupportedException($"GGUF tensor '{t.Name}' has unsupported type {t.Type}.");
+            foreach (var n in names) weights[n] = data;
+        }
+        foreach (var off in added) _regionCache.Remove(off);
+        DeferredHostReads = null;
+        LastHydrateMs = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * (1000.0 / System.Diagnostics.Stopwatch.Frequency);
+        LastHydrateBytes = bytes; LastHydrateTensors = count; LastHydrateLargestBytes = largest;
+    }
+
     /// <summary>Wall ms in the most recent <see cref="HydrateNonQuantizedAsync"/> (diagnostic).</summary>
     public static double LastHydrateMs { get; private set; }
     /// <summary>Bytes it pulled into the managed heap (diagnostic).</summary>

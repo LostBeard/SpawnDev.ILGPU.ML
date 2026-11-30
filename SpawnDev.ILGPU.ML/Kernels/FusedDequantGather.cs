@@ -28,7 +28,7 @@ public class FusedDequantGather : IDisposable
 
     private Action<Index1D, ArrayView1D<int, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<int, Stride1D.Dense>>? _kernelQ4_0, _kernelQ8_0, _kernelQ4_K, _kernelQ6_K, _kernelMXFP4, _kernelQ5_0, _kernelQ4_1;
+        ArrayView1D<int, Stride1D.Dense>>? _kernelQ4_0, _kernelQ8_0, _kernelQ4_K, _kernelQ6_K, _kernelMXFP4, _kernelQ5_0, _kernelQ4_1, _kernelF16, _kernelBF16;
 
     // Per-shape params cache; never disposed mid-session (WebGPU pending-dispatch rule).
     private readonly Dictionary<(int numIdx, int rowLength, int rows), MemoryBuffer1D<int, Stride1D.Dense>> _paramsBufs = new();
@@ -37,6 +37,13 @@ public class FusedDequantGather : IDisposable
 
     /// <summary>Same fused-supported set as <see cref="FusedDequantMatMul.Supports"/>.</summary>
     public static bool Supports(GGMLType type) => FusedDequantMatMul.Supports(type);
+
+    /// <summary>
+    /// Every table type <see cref="GatherAxis0"/> reads: <see cref="Supports"/>'s block types plus F16 / BF16 raw rows (an F16 / BF16 embedding table,
+    /// e.g. smollm2's, stays two bytes a value on the device and doubles as the tied LM head through <see cref="FusedDequantMatMul.Accepts"/>; until
+    /// 2026-11-29 it was widened to a host float[] and uploaded as f32).
+    /// </summary>
+    public static bool Accepts(GGMLType type) => Supports(type) || type is GGMLType.F16 or GGMLType.BF16;
 
     /// <summary>
     /// output[i, :] = dequantize(table[indices[i], :]) for i in 0..numIdx-1.
@@ -49,10 +56,10 @@ public class FusedDequantGather : IDisposable
         ArrayView1D<float, Stride1D.Dense> output,
         int numIdx, int rowLength, int rows, GGMLType type)
     {
-        if (!Supports(type))
+        if (!Accepts(type))
             throw new NotSupportedException(
                 $"FusedDequantGather does not support GGML type {type}.");
-        int blockElems = type is GGMLType.Q4_K or GGMLType.Q6_K ? 256 : 32;
+        int blockElems = type is GGMLType.Q4_K or GGMLType.Q6_K ? 256 : type is GGMLType.F16 or GGMLType.BF16 ? 1 : 32;
         if (rowLength % blockElems != 0)
             throw new ArgumentException(
                 $"rowLength={rowLength} is not a multiple of the {type} block size {blockElems}.");
@@ -95,6 +102,14 @@ public class FusedDequantGather : IDisposable
             case GGMLType.MXFP4:
                 _kernelMXFP4 ??= Load(GatherMXFP4Impl);
                 _kernelMXFP4(total, intView, indices, output, paramsBuf.View);
+                break;
+            case GGMLType.F16:
+                _kernelF16 ??= Load(GatherF16Impl);
+                _kernelF16(total, intView, indices, output, paramsBuf.View);
+                break;
+            case GGMLType.BF16:
+                _kernelBF16 ??= Load(GatherBF16Impl);
+                _kernelBF16(total, intView, indices, output, paramsBuf.View);
                 break;
             default:
                 // Supports() admitted this type but no kernel case handles it - fail loud rather than leave
@@ -219,6 +234,46 @@ public class FusedDequantGather : IDisposable
         int packed = FusedDequantMatMul.ReadByte(w, bOff + 1 + (i < 16 ? i : i - 16));
         int nibble = i < 16 ? (packed & 0xF) : (packed >> 4);
         output[idx] = Float4E2M1Extensions.RawBitsToFloat(nibble) * d;
+    }
+
+    // F16 / BF16 raw rows (2 B a value, [rows][rowLength]): element col of row is the 16-bit half of word (row * rowLength + col) / 2
+    // (low half for an even element: GGUF is little-endian). Widening is exact, so the gathered rows equal the old f32 table's.
+    private static int Raw16(ArrayView1D<int, Stride1D.Dense> w, int e)
+    {
+        int word = w[e >> 1];
+        return (e & 1) == 0 ? word & 0xFFFF : (word >> 16) & 0xFFFF;
+    }
+
+    private static void GatherF16Impl(Index1D idx,
+        ArrayView1D<int, Stride1D.Dense> w,
+        ArrayView1D<float, Stride1D.Dense> indices,
+        ArrayView1D<float, Stride1D.Dense> output,
+        ArrayView1D<int, Stride1D.Dense> p)
+    {
+        int numIdx = p[0], rowLength = p[1], rows = p[2];
+        int gatherIdx = idx / rowLength;
+        int col = idx % rowLength;
+        if (gatherIdx >= numIdx) return;
+        int row = (int)indices[gatherIdx];
+        if (row < 0) row += rows;
+        if (row < 0 || row >= rows) { output[idx] = 0f; return; }
+        output[idx] = FusedDequantMatMul.HalfToFloat(Raw16(w, row * rowLength + col));
+    }
+
+    private static void GatherBF16Impl(Index1D idx,
+        ArrayView1D<int, Stride1D.Dense> w,
+        ArrayView1D<float, Stride1D.Dense> indices,
+        ArrayView1D<float, Stride1D.Dense> output,
+        ArrayView1D<int, Stride1D.Dense> p)
+    {
+        int numIdx = p[0], rowLength = p[1], rows = p[2];
+        int gatherIdx = idx / rowLength;
+        int col = idx % rowLength;
+        if (gatherIdx >= numIdx) return;
+        int row = (int)indices[gatherIdx];
+        if (row < 0) row += rows;
+        if (row < 0 || row >= rows) { output[idx] = 0f; return; }
+        output[idx] = Interop.IntAsFloat((uint)Raw16(w, row * rowLength + col) << 16);
     }
 
     private static void GatherQ8_0Impl(Index1D idx,

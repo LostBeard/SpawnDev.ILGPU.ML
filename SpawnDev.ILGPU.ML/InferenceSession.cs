@@ -2286,15 +2286,16 @@ public class InferenceSession : IDisposable, IDeviceSized
         onProgress?.Invoke("parse", 0);
         // parsedHeader: the caller already parsed this stream's header (GgufGenerator.CreateAsync chose its engine from it): the bytes are not parsed twice
         var ggufModel = parsedHeader ?? await GGUF.GGUFParser.ParseHeaderAsync(stream, ct).ConfigureAwait(false);
-        ggufModel.SourceStream = stream; // small F32/F16 tensors are read on demand during BuildGraph
-        // Pre-read the small non-quantized tensors ASYNC so BuildGraph's synchronous dequant never does a
-        // sync Stream.Read — which throws on an async-only browser stream (TorrentReadStream/OPFS). The big
-        // quantized weights stream async to the GPU later (AllocateQuantizedBytesFromStreamAsync).
-        await ggufModel.HydrateNonQuantizedAsync(ct).ConfigureAwait(false);
+        ggufModel.SourceStream = stream;
         onProgress?.Invoke("parse", 100);
 
         onProgress?.Invoke("build_graph", 0);
+        // The build RECORDS the tensors it consumes on the host (norms, biases, an F16 / F32 embedding table) instead of reading them: a sync
+        // Stream.Read throws on an async-only browser stream. They are read async right after, and only they: the quantized and native F16 / BF16
+        // linear weights stream to the device later. (Until 2026-11-29 every non-quantized tensor was pre-read into byte[] and kept: audit V1.)
+        ggufModel.DeferredHostReads = new();
         var (graph, cpuWeightsAll, quantizedWeightsTyped, transposeOnUpload, lowPWeightsTyped) = GGUF.GGUFGraphBuilder.BuildGraph(ggufModel, acceptInputsEmbeds);
+        await ggufModel.FillDeferredHostReadsAsync(cpuWeightsAll, ct).ConfigureAwait(false);
         graphTransform?.Invoke(graph, cpuWeightsAll);   // as CreateFromGGUF(..., graphTransform): before compile and upload
         onProgress?.Invoke("build_graph", 100);
 

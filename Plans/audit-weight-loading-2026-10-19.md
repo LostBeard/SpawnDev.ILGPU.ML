@@ -190,7 +190,11 @@ STATUS 2026-11-29 (Tuvok; re-read of the code, line numbers as of that day):
 - V6 PARTIAL: YOLO fixed; BlazeFace still `Http.GetByteArrayAsync` + `CreateFromFile` (`FaceDetectPage.razor`).
 - V12 PARTIAL: lazy skip buffer; odd-sized and F8 / U8 tensors still through managed memory, no StrictHostCopyMaxBytes in GpuWeights.
 - V14 PARTIAL: `MLTestBase.WeightCensusTests` exists; the guard still covers only the main ONNX stream load.
-- OPEN: V1 (GGUF F16 / BF16 region cache), V2 (HF external-data byte[] fallback), V3 (bf16 / fp8 / uint8 / int / bool initializers), V7 (ILGPU 4-byte gate),
+- V1 FIXED (parts 1 + 2 of its Fix; part 3 moot): the stream loader no longer hydrates every non-quantized tensor. `GGUFModel.DeferredHostReads`:
+  the build records the tensors it reads on the host, `FillDeferredHostReadsAsync` reads exactly those after the build and drops the regions. F16 / BF16
+  token_embd -> the raw channel (FusedDequantGather F16 / BF16 + the tied head through FusedDequantMatMul). MEASURED host reads: smollm2-360m 723.8 ->
+  0.25 MB, qwen3:1.7b Q8_0 117.9 -> 0.50 MB; greedy text identical. Still host f32: an F32 token_embd table (no measured model has one).
+- OPEN: V2 (HF external-data byte[] fallback), V3 (bf16 / fp8 / uint8 / int / bool initializers), V7 (ILGPU 4-byte gate),
   V8 (DepthEstimationPipeline.CreateFromHubAsync FetchBytesAsync + MemoryStream), V9 (RNN / GRU / LSTM-fallback weight readback cache), V13 (Whisper both decoders).
 
 Demo-reachable and confirmed managed-heap weight loads: V5 (54.2 MB vocoder), V6 (12.8 MB YOLOv8n), plus tiny BlazeFace and the Inspector local-file path. Latent but real library defects that would take whole models through the heap on files the demo does not use today: V1 (GGUF non-quantized), V2 (external-data ONNX), V3 (bf16/fp8/uint8/int/BOOL initializers), V7 (4-byte gate), V4 (Gemma4 mmproj), V8, V9. All large-model demo paths (FLUX.2, FLUX 3, TRELLIS.2, SkinTokens, SD Turbo, RMBG, CLIP, Whisper, Kokoro, ZipVoice enc/dec, Depth, GGUF chat) are JS->GPU by construction, subject to the unmeasured items in section 3.
