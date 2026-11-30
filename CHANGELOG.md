@@ -4,6 +4,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+## 5.8.47 - 2026-11-30 - Hive: continuation decode, planner-controlled eviction; streamed external-data loads
+
+- Full gate 8177/0/711 at f6e48743 (SpawnDev.ILGPU 5.4.60).
+
 - **Planner-controlled eviction (`ModelResidency`, SpawnDev.Hive)**: `AcquireAsync(key, load, expectedBytes, tag, mayDrop)` drops ONLY idle models whose key `mayDrop`
   accepts, least recently used first, no more than needed; when that cannot fit it throws `ModelRoomException` (`ShortBytes`, `Needs` = the other models that would also have to
   go) having added and dropped nothing (never loads over the budget). `CanFit(bytes, mayDrop)` returns the same plan (`ModelDropPlan`). Existing overloads unchanged.

@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.46</Version>
-		<PackageReleaseNotes>v5.8.46 - Tiled fp32 GEMM with 16-byte shared-memory reads on CUDA, OpenCL and WebGPU: cuBLAS fp32 speed on CUDA and OpenCL (RTX 4070: 10-12 -> 15-17 TFLOPS; WebGPU 7.7-9.9 -> 9.5-10.7), outputs bit-identical (the exact SD VAE / DA3 convolutions 1.45-1.76x on CUDA). GGUF session loads read only what the host needs: F16 / BF16 token-embedding tables stay 2 bytes a value on the device (FusedDequantGather F16 / BF16), no more whole-model byte[] hydration (smollm2-360m 723.8 -> 0.25 MB on the heap). Gemma4MultimodalProjectorGpu.LoadAsync and ForegroundMask.LoadAsync stream their models to the device. SentencePiece decode continuation option (resumed replies keep the joining space). SpawnDev.ILGPU 5.4.60.</PackageReleaseNotes>
+		<Version>5.8.47</Version>
+		<PackageReleaseNotes>v5.8.47 - GenerationConfig.Continuation: a generation that continues text already shown keeps the joining space on SentencePiece vocabs (both GGUF engines; Hive resume). ModelResidency planner path: AcquireAsync(..., mayDrop) drops only the idle models a planner allows, least recently used first, or throws ModelRoomException (ShortBytes, Needs) having changed nothing; CanFit(bytes, mayDrop) returns the plan. CreateFromHuggingFaceAsync streams external-data ONNX weights files (DAv3-small: 18 MB managed for a 104.7 MB weights file, was the whole file).</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>
