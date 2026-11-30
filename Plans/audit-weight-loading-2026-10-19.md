@@ -188,6 +188,9 @@ STATUS 2026-11-29 (Tuvok; re-read of the code, line numbers as of that day):
 - Also fixed that day, not in this audit: `Trellis2.ForegroundMask` read its ONNX whole (`ForegroundMask.LoadAsync` now; 410.6 -> 41.6 MB, bit-identical).
 - V5 FIXED (`TextToSpeechPage` OpenUrlAsync + CreateFromOnnxStreamAsync). V10 FIXED (`InspectorPage` BlobStream; the old `HandleFileSelected` is dead).
 - V6 PARTIAL: YOLO fixed; BlazeFace still `Http.GetByteArrayAsync` + `CreateFromFile` (`FaceDetectPage.razor`).
+  2026-11-30: BlazeFace is TFLITE, and every TFLite load drains to byte[] (CreateFromStreamAsync -> CreateFromFileAfterDrainAsync), so moving the page to
+  OpenUrlAsync alone changes nothing. The real fix is a streaming TFLite loader (FlatBuffer weight buffers sit at known offsets: stream them as the ONNX
+  loader does). 230 KB model: low value until a large TFLite model is used.
 - V12 PARTIAL: lazy skip buffer; odd-sized and F8 / U8 tensors still through managed memory, no StrictHostCopyMaxBytes in GpuWeights.
 - V14 PARTIAL: `MLTestBase.WeightCensusTests` exists; the guard still covers only the main ONNX stream load.
 - V1 FIXED (parts 1 + 2 of its Fix; part 3 moot): the stream loader no longer hydrates every non-quantized tensor. `GGUFModel.DeferredHostReads`:
@@ -202,7 +205,9 @@ STATUS 2026-11-29 (Tuvok; re-read of the code, line numbers as of that day):
   Still materialised: UINT8 (2: the ILGPU convert lowers signed, 255 -> -1), int32 / int64 / bool, and Constant-node tensors.
   UINT8 ROOT CAUSE 2026-11-30 (reported to Data, repro _DevComms/ilgpu-repros/uint8_precisionconvert_repro.cs): ILGPU 5.4.60 PrecisionConvert.ConvertToSingle<byte>
   is signed on Cuda / OpenCL / WebGPU (255 -> -1; a plain (float) cast is correct; float.CreateTruncating<byte> fails to compile). Claim uint8 when it is fixed.
+- V9 FIXED 2026-11-30 (default layout): RNN + GRU on the accelerator (RecurrentKernels.RnnStep / GruStep), LSTM already; the host path (and its weight cache)
+  only for layout = 1. Recurrent_* vs ORT + Op_* on Cuda / OpenCL / CPU / WebGPU / WebGL 32/32, red-checked.
 - OPEN: V3 remainder (uint8 / int / bool / Constant nodes), V7 (ILGPU 4-byte gate),
-  V8 (DepthEstimationPipeline.CreateFromHubAsync FetchBytesAsync + MemoryStream), V9 (RNN / GRU / LSTM-fallback weight readback cache), V13 (Whisper both decoders).
+  V8 (DepthEstimationPipeline.CreateFromHubAsync FetchBytesAsync + MemoryStream), V13 (Whisper both decoders).
 
 Demo-reachable and confirmed managed-heap weight loads: V5 (54.2 MB vocoder), V6 (12.8 MB YOLOv8n), plus tiny BlazeFace and the Inspector local-file path. Latent but real library defects that would take whole models through the heap on files the demo does not use today: V1 (GGUF non-quantized), V2 (external-data ONNX), V3 (bf16/fp8/uint8/int/BOOL initializers), V7 (4-byte gate), V4 (Gemma4 mmproj), V8, V9. All large-model demo paths (FLUX.2, FLUX 3, TRELLIS.2, SkinTokens, SD Turbo, RMBG, CLIP, Whisper, Kokoro, ZipVoice enc/dec, Depth, GGUF chat) are JS->GPU by construction, subject to the unmeasured items in section 3.

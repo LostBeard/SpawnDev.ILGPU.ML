@@ -10,8 +10,101 @@ namespace SpawnDev.ILGPU.ML.Operators;
 /// Default activation: Tanh. Gate count: 1.
 /// Spec: https://onnx.ai/onnx/operators/onnx__RNN.html
 /// </summary>
-public class RNNOperatorImpl(OperatorRegistry reg) : IOnnxOperator
+/// <summary>
+/// The RNN / GRU recurrence on the accelerator (audit V9, 2026-11-30): the LSTM operator's GPU path generalised. Decides from host metadata only (no
+/// readback); declines what it does not model (layout = 1, a rank other than 3), leaving that to the host path. Scratch is owned by the operator: a browser
+/// backend must not free a buffer a queued dispatch still reads (a retired buffer is kept, not disposed).
+/// </summary>
+internal sealed class RecurrentGpu(OperatorRegistry reg) : IDisposable
 {
+    private MemoryBuffer1D<float, Stride1D.Dense>? _hA, _hB, _z, _r, _unused;
+    private readonly List<MemoryBuffer1D<float, Stride1D.Dense>> _retired = new();
+
+    private ArrayView1D<float, Stride1D.Dense> Scratch(ref MemoryBuffer1D<float, Stride1D.Dense>? buf, int elements)
+    {
+        if (buf == null || buf.Length < elements)
+        {
+            if (buf != null) _retired.Add(buf);
+            buf = reg.Accelerator.Allocate1D<float>(elements);
+        }
+        return buf.View;
+    }
+
+    /// <param name="gates">1 = RNN, 3 = GRU (gates per hidden unit in W / R).</param>
+    public bool TryExecute(OnnxOpContext ctx, int gates)
+    {
+        if (ctx.GetInt("layout", 0) != 0) return false;
+        var xShape = ctx.Inputs[0].Shape;
+        if (xShape.Length != 3) return false;
+        string direction = ctx.GetString("direction", "forward");
+        int numDir = direction == "bidirectional" ? 2 : 1;
+        int seqLen = xShape[0], batch = xShape[1], inputSize = xShape[2];
+        int H = ctx.GetInt("hidden_size", 0);
+        var w = ctx.Inputs.Length > 1 ? ctx.Inputs[1] : null;
+        var rw = ctx.Inputs.Length > 2 ? ctx.Inputs[2] : null;
+        if (w == null || rw == null) return false;
+        if (H == 0 && inputSize > 0) H = w.ElementCount / (numDir * gates * inputSize);
+        if (H <= 0 || batch <= 0 || seqLen <= 0 || inputSize <= 0) return false;
+        var bTensor = ctx.Inputs.Length > 3 ? ctx.Inputs[3] : null;
+        var initH = ctx.Inputs.Length > 5 ? ctx.Inputs[5] : null;
+        int lbr = gates == 3 ? ctx.GetInt("linear_before_reset", 0) : 0;
+
+        int stateSize = batch * H;
+        var hA = Scratch(ref _hA, stateSize);
+        var hB = Scratch(ref _hB, stateSize);
+        var z = gates == 3 ? Scratch(ref _z, stateSize) : default;
+        var rg = gates == 3 ? Scratch(ref _r, stateSize) : default;
+        var emptyB = Scratch(ref _unused, 1);
+        bool haveY = ctx.Outputs.Length > 0 && ctx.Outputs[0] != null;
+
+        for (int dir = 0; dir < numDir; dir++)
+        {
+            // ScaleInPlace, not Scale(v, v): one view as source and destination binds one buffer to two read_write slots (WebGPU rejects it)
+            if (initH != null && initH.ElementCount >= (dir + 1) * stateSize) hA.CopyFrom(initH.Data.SubView(dir * stateSize, stateSize));
+            else reg.ElementWise.ScaleInPlace(hA, stateSize, 0f);
+            bool reverse = dir == 1 || direction == "reverse";
+            for (int t = 0; t < seqLen; t++)
+            {
+                int timeIdx = reverse ? seqLen - 1 - t : t;
+                bool even = (t % 2) == 0;
+                var hIn = even ? hA : hB;
+                var hOut = even ? hB : hA;
+                var prm = new Kernels.RecurrentKernels.RnnStepParams
+                {
+                    Batch = batch, Hidden = H, InputSize = inputSize,
+                    XOff = timeIdx * batch * inputSize, WOff = dir * gates * H * inputSize, ROff = dir * gates * H * H, BOff = dir * 2 * gates * H,
+                    HasBias = bTensor != null && bTensor.ElementCount >= (dir + 1) * 2 * gates * H ? 1 : 0, LinearBeforeReset = lbr,
+                };
+                var b = prm.HasBias != 0 ? bTensor!.Data : emptyB;
+                if (gates == 1) reg.Recurrent.RnnStep(ctx.Inputs[0].Data, w.Data, rw.Data, b, hIn, hOut, prm);
+                else reg.Recurrent.GruStep(ctx.Inputs[0].Data, w.Data, rw.Data, b, hIn, z, rg, hOut, prm);
+                // Y by a native copy, not a kernel output (WebGL wrote zeros into a third output: see RecurrentKernels)
+                if (haveY)
+                {
+                    int yOff = (timeIdx * numDir + dir) * batch * H;
+                    if (ctx.Outputs[0].ElementCount >= yOff + stateSize) ctx.Outputs[0].Data.SubView(yOff, stateSize).CopyFrom(hOut);
+                }
+            }
+            var hFinal = ((seqLen - 1) % 2) == 0 ? hB : hA;
+            if (ctx.Outputs.Length > 1 && ctx.Outputs[1] != null && ctx.Outputs[1].ElementCount >= (dir + 1) * stateSize)
+                ctx.Outputs[1].Data.SubView(dir * stateSize, stateSize).CopyFrom(hFinal);
+        }
+        return true;
+    }
+
+    public void Dispose()
+    {
+        _hA?.Dispose(); _hA = null; _hB?.Dispose(); _hB = null; _z?.Dispose(); _z = null; _r?.Dispose(); _r = null; _unused?.Dispose(); _unused = null;
+        foreach (var b in _retired) b.Dispose();
+        _retired.Clear();
+    }
+}
+
+public class RNNOperatorImpl(OperatorRegistry reg) : IOnnxOperator, IDisposable
+{
+    private readonly RecurrentGpu _gpu = new(reg);
+    public void Dispose() => _gpu.Dispose();
+
     public string OpType => "RNN";
 
     public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
@@ -46,11 +139,12 @@ public class RNNOperatorImpl(OperatorRegistry reg) : IOnnxOperator
     /// </summary>
     private static readonly int[] DynamicInputs = { 0, 5 };
 
-    public void Execute(OnnxOpContext ctx) => ExecuteCore(ctx, null);
+    public void Execute(OnnxOpContext ctx) { if (_gpu.TryExecute(ctx, 1)) return; ExecuteCore(ctx, null); }
 
-    /// <summary>Browser-safe path: the sync GPU readback throws on WebGPU/WebGL/Wasm.</summary>
+    /// <summary>Browser-safe path: the sync GPU readback throws on WebGPU/WebGL/Wasm. The accelerator path first (no readback at all).</summary>
     public async Task ExecuteAsync(OnnxOpContext ctx)
     {
+        if (_gpu.TryExecute(ctx, 1)) return;
         var pre = new Dictionary<int, float[]>();
         foreach (int i in DynamicInputs)
         {
@@ -606,8 +700,10 @@ public class LSTMOperatorImpl(OperatorRegistry reg) : IOnnxOperator, IDisposable
 /// linear_before_reset attribute changes how reset gate interacts with bias.
 /// Spec: https://onnx.ai/onnx/operators/onnx__GRU.html
 /// </summary>
-public class GRUOperatorImpl(OperatorRegistry reg) : IOnnxOperator
+public class GRUOperatorImpl(OperatorRegistry reg) : IOnnxOperator, IDisposable
 {
+    private readonly RecurrentGpu _gpu = new(reg);
+    public void Dispose() => _gpu.Dispose();
     public string OpType => "GRU";
 
     public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
@@ -642,11 +738,12 @@ public class GRUOperatorImpl(OperatorRegistry reg) : IOnnxOperator
     /// </summary>
     private static readonly int[] DynamicInputs = { 0, 5 };
 
-    public void Execute(OnnxOpContext ctx) => ExecuteCore(ctx, null);
+    public void Execute(OnnxOpContext ctx) { if (_gpu.TryExecute(ctx, 3)) return; ExecuteCore(ctx, null); }
 
-    /// <summary>Browser-safe path: the sync GPU readback throws on WebGPU/WebGL/Wasm.</summary>
+    /// <summary>Browser-safe path: the sync GPU readback throws on WebGPU/WebGL/Wasm. The accelerator path first (no readback at all).</summary>
     public async Task ExecuteAsync(OnnxOpContext ctx)
     {
+        if (_gpu.TryExecute(ctx, 3)) return;
         var pre = new Dictionary<int, float[]>();
         foreach (int i in DynamicInputs)
         {

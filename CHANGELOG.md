@@ -4,6 +4,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **RNN and GRU run on the accelerator** (audit V9): like LSTM since 5.2.x, no readbacks. They ran the whole recurrence on the HOST (X and initial_h read back
+  every call, W / R / B read back and cached, Y / Y_h uploaded again). `RecurrentKernels.RnnStep` (one dispatch a step) and `GruStep` (two: gates, then the state,
+  because the reset gate scales Ht-1 element-wise). layout = 1 keeps the host path.
+
 - **`ModelResidency.TrimAsync` gives back idle pool scratch before dropping a model** (Data, Hive SetBudget): a lowered budget that fit the models but not
   models + idle scratch dropped a model it did not need to; the load path already reclaimed scratch first.
 
