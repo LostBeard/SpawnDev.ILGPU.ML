@@ -4,6 +4,15 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **CUDA tiled fp32 GEMM at cuBLAS speed** (the exact / tensor-cores-off path: SD VAE and DA3 convolutions, Trellis2 sparse conv, Anima precise):
+  16-byte shared-memory reads (`GemmVec` / `GemmGatherBf16Vec` / `GemmGatherF16SplitVec`, chosen by `TiledGemm.For*` on CUDA; `TILED_GEMM_VEC=0` = A/B).
+  MEASURED RTX 4070: 11.0 / 10.5 / 10.0 -> 16.3 / 16.4 / 14.5 TFLOPS at the DiT shapes (cuBLAS fp32 16.9 / 17.1 / 16.1); SD VAE convolutions 1.45-1.76x;
+  outputs bit-identical. OpenCL / WebGPU unchanged (pending SpawnDev.ILGPU 5.4.59).
+- **SentencePiece decode `continuation`**: `CreateStreamingDecoder(continuation: true)` / `Decode(ids, continuation: true)` keep the first word-start
+  marker's space, for a stream that continues text already shown (SpawnDev.Hive resuming a partial reply on another peer). Byte-level BPE unchanged.
+- **`ForegroundMask.LoadAsync`** (path or stream): the model streams to the device. The path constructor is obsolete; it read the whole file into a
+  byte[] (isnet-general-use: 410.6 MB managed allocated a load, now 41.6 MB transient), and now streams too. Output bit-identical.
+
 ## 5.8.45 - 2026-11-29 - Few-row tensor-core GEMVs; speculative decoding; native Depth Anything 3 mono
 
 - **Native Depth Anything 3 mono: `Da3Mono` + `Da3Renderer`** (for SpawnGen's depth-control Anima template, ComfyUI's LoadDA3Model / DA3Inference /

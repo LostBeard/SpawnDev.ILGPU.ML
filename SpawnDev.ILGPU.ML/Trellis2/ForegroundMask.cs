@@ -22,10 +22,34 @@ public sealed class ForegroundMask : IDisposable
     private readonly InferenceSession _session;
     private const int Size = 1024;
 
+    private ForegroundMask(Accelerator accelerator, InferenceSession session) { _acc = accelerator; _session = session; }
+
+    /// <summary>
+    /// Load the model from a file, streamed: the weights go file -> device through the ONNX stream loader, so the model (179 MB for
+    /// isnet-general-use) is never held whole on the .NET heap. Until 2026-11-29 this class read the whole file into a byte[] first: MEASURED
+    /// on isnet-general-use, the load allocated 410.6 MB managed that way and 41.6 MB streamed (the loader's transient windows), with the
+    /// network's output bit-identical.
+    /// </summary>
+    public static async Task<ForegroundMask> LoadAsync(Accelerator accelerator, string onnxPath, CancellationToken ct = default)
+    {
+        await using var fs = new FileStream(onnxPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, FileOptions.Asynchronous);
+        return await LoadAsync(accelerator, fs, ct);
+    }
+
+    /// <summary><see cref="LoadAsync(Accelerator, string, CancellationToken)"/> from a stream the caller owns (e.g. an OPFS model stream in the browser).</summary>
+    public static async Task<ForegroundMask> LoadAsync(Accelerator accelerator, Stream onnx, CancellationToken ct = default)
+        => new ForegroundMask(accelerator, await InferenceSession.CreateFromOnnxStreamAsync(accelerator, onnx, ct: ct));
+
+    /// <summary>Synchronous form of <see cref="LoadAsync(Accelerator, string, CancellationToken)"/> (desktop; streamed the same way).</summary>
+    [Obsolete("Use ForegroundMask.LoadAsync (browser-safe); this blocks on it.")]
     public ForegroundMask(Accelerator accelerator, string onnxPath)
     {
         _acc = accelerator;
-        _session = InferenceSession.CreateFromFile(accelerator, File.ReadAllBytes(onnxPath));      // a 170 MB model file: the one host read
+        _session = Task.Run(async () =>
+        {
+            await using var fs = new FileStream(onnxPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, FileOptions.Asynchronous);
+            return await InferenceSession.CreateFromOnnxStreamAsync(accelerator, fs);
+        }).GetAwaiter().GetResult();
     }
 
     private Action<Index1D, IV, FV, int, int>? _resizeRgb;

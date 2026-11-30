@@ -56,7 +56,7 @@ public sealed class Trellis2TextTo3D : IDisposable
             StageDone?.Invoke("image model load", sw.Elapsed.TotalSeconds); sw.Restart();
         }
         MemoryBuffer1D<int, Stride1D.Dense>? cut = null; ImageGenerationResult? img = null; double bestTouch = double.MaxValue;
-        using (var mask = new ForegroundMask(_acc, _maskOnnx))
+        using (var mask = await ForegroundMask.LoadAsync(_acc, _maskOnnx))
         {
             for (int attempt = 0; attempt < Math.Max(1, MaxImageAttempts); attempt++)
             {

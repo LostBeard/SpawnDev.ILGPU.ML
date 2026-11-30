@@ -83,7 +83,7 @@ internal static class GenerateRun
         {
             string isnet = Path.Combine(Gpu.WeightDir, "isnet", "isnet-general-use.onnx");
             var sw = Stopwatch.StartNew();
-            using (var fg = new ForegroundMask(accel, isnet)) masked = fg.Apply(rgba.View, w, h);
+            using (var fg = ForegroundMask.LoadAsync(accel, isnet).GetAwaiter().GetResult()) masked = fg.Apply(rgba.View, w, h);
             Console.WriteLine($"  foreground mask         {sw.Elapsed.TotalSeconds,7:F2}s");
             input = masked.View;
             var m = masked.GetAsArray1D();
