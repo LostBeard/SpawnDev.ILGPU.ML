@@ -212,6 +212,29 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// TrimAsync gives back idle pool scratch before dropping a model (Data, Hive SetBudget): a lowered budget that fits the models but not models + idle scratch
+    /// reclaims the scratch and keeps every model; only when the scratch is not enough does it drop idle models (after the reclaim).
+    /// </summary>
+    [TestMethod(Timeout = 30000)]
+    public async Task ModelResidency_Trim_ReclaimsScratchBeforeDropping() => await RunPureTest(async () =>
+    {
+        var log = new List<string>();
+        var dev = new FakeDevice(log);
+        await using var r = new ModelResidency(dev) { BudgetBytes = 100 };
+        async Task Use(string n, long b) { await using var l = await r.AcquireAsync(n, () => Task.FromResult(new FakeModel(n, b, log)), b); }
+        await Use("a", 40); await Use("b", 40);
+        // the device now says: 0 free under the budget, 110 allocated (80 models + 30 idle scratch), and 20 must stay free
+        dev.Free = 0; dev.Idle = 30; dev.Allocated = 110; r.ReserveBytes = 20; log.Clear();
+        int dropped = await r.TrimAsync();
+        Mr(dropped == 0 && MrKeys(r) == "a,b" && log.Contains("reclaim") && !log.Any(l => l.StartsWith("dispose")), $"scratch reclaimed, no model dropped: dropped {dropped}, resident {MrKeys(r)}, log [{string.Join(",", log)}]");
+        // scratch not enough: it is reclaimed first, then idle models go
+        dev.Free = 0; dev.Idle = 5; log.Clear();
+        dropped = await r.TrimAsync();
+        int reclaimAt = log.IndexOf("reclaim"), firstDispose = log.FindIndex(l => l.StartsWith("dispose"));
+        Mr(dropped >= 1 && reclaimAt >= 0 && firstDispose > reclaimAt, $"reclaim before any drop: dropped {dropped}, log [{string.Join(",", log)}]");
+    });
+
+    /// <summary>
     /// Per-model figures (Lore, SpawnGen offload policy): load seconds per loadKind, the Loaded event, FirstRunSeconds / PeakRunBytes from the first lease after a load (and only
     /// that one), the peak left unmeasured when another lease overlapped, ReportRun overriding, Known keeping evicted keys, and Seed replaced by the first real load of its kind.
     /// </summary>

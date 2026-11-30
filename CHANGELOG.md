@@ -4,6 +4,9 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **`ModelResidency.TrimAsync` gives back idle pool scratch before dropping a model** (Data, Hive SetBudget): a lowered budget that fit the models but not
+  models + idle scratch dropped a model it did not need to; the load path already reclaimed scratch first.
+
 - **bf16 / fp8 ONNX initializers stream** (audit V3): the stream parser now gives BFLOAT16 and the four FP8 formats a stream offset, so their weights go to the device
   through the streaming loader (bf16 / OCP fp8 JS -> GPU with a GPU upcast, FNUZ fp8 in bounded chunks) instead of RawData on the managed heap. UINT8 still materialises
   (its convert lowers signed). Test `OnnxStream_LowPInitializers_StreamAndLoadExactly` (a hand-written ONNX per dtype, exact values, every lane run).

@@ -543,7 +543,8 @@ public sealed class ModelResidency : IAsyncDisposable
     /// <summary>Drops every idle model; one in use when its last lease ends. Returns how many were dropped now.</summary>
     public Task<int> ReleaseAllAsync() => DropAsync(_ => true, ModelEvictionReason.Released);
 
-    /// <summary>Drops idle models, least recently used first, until <see cref="ReserveBytes"/> is free within <see cref="BudgetBytes"/> (after it was lowered), as the accelerator counts it. Returns how many were dropped.</summary>
+    /// <summary>Gives back idle pool scratch first, then drops idle models, least recently used first, until <see cref="ReserveBytes"/> is free within <see cref="BudgetBytes"/>
+    /// (after it was lowered), as the accelerator counts it. Returns how many models were dropped.</summary>
     /// <remarks>
     /// Zero free counts as at or over the budget, even with no <see cref="ReserveBytes"/>: the accelerator clamps its answer at 0 (ILGPU: max(0, budget - allocated);
     /// CUDA also caps it by the driver's free), so a device far over a lowered budget reports exactly 0, and "trim while free &lt; 0" dropped nothing (Data, Hive M1
@@ -552,7 +553,15 @@ public sealed class ModelResidency : IAsyncDisposable
     public async Task<int> TrimAsync()
     {
         await _room.WaitAsync().ConfigureAwait(false);
-        try { return await EvictUntilAsync(() => BudgetBytes != null && TryFree(0, out long free) && free < Math.Max(ReserveBytes, 1), ModelEvictionReason.Trimmed, null).ConfigureAwait(false); }
+        try
+        {
+            bool Over() => BudgetBytes != null && TryFree(0, out long free) && free < Math.Max(ReserveBytes, 1);
+            // idle pool scratch first, as a load's MakeRoom does (Data, Hive SetBudget 2026-11-30: a budget that fits the models but not models + idle scratch dropped a
+            // model it did not need to). How far over: what is allocated beyond the budget, plus the reserve.
+            if (Over() && BudgetBytes is long budget)
+                _device.ReclaimIdle(Math.Max(1, _device.AllocatedBytes - budget + ReserveBytes));
+            return await EvictUntilAsync(Over, ModelEvictionReason.Trimmed, null).ConfigureAwait(false);
+        }
         finally { _room.Release(); }
     }
 
