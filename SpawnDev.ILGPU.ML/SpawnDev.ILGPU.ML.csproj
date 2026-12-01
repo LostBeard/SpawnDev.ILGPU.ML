@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.49</Version>
-		<PackageReleaseNotes>v5.8.49 - RNN and GRU run on the accelerator (no per-call readbacks; they ran the whole recurrence on the host). ModelResidency.TrimAsync gives back idle pool scratch before dropping a model. bf16 and fp8 ONNX initializers stream to the device instead of the managed heap. SpawnDev.ILGPU 5.4.61 (unsigned conversions fixed on every backend).</PackageReleaseNotes>
+		<Version>5.8.50</Version>
+		<PackageReleaseNotes>v5.8.50 - Content ids for files neither cached nor mirrored: GetContentIdAsync falls back to Hugging Face's own sha256 at the source's revision (SpawnDev.Hive offload can name weights it will not download). UINT8 ONNX initializers stream to the device (quantised uint8 weights no longer cross the managed heap). GpuWeights streams tensors whose byte size is not whole words. SpawnDev.ILGPU 5.4.62.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>

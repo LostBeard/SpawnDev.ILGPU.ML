@@ -4,6 +4,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+## 5.8.50 - 2026-11-30 - Hugging Face content ids; UINT8 initializers stream; GpuWeights odd sizes
+
+- Full gate 8212/0/711 at 2bdfe02b (SpawnDev.ILGPU 5.4.62).
+
 - **UINT8 ONNX initializers stream** (audit V3; SpawnDev.ILGPU 5.4.62): quantised uint8 weights go to the device like int8, no longer through RawData on the managed heap.
   Blocked until now by two ILGPU bugs found here: `PrecisionConvert<byte>` converted signed (255 -> -1; fixed in 5.4.61) and a WebGPU byte view loaded
   sign-extended (255 -> 4294967295; fixed in 5.4.62).
