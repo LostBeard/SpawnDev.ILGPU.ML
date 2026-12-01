@@ -4,6 +4,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+## 5.8.54 - 2026-12-01 - SAM 2.1, zero-size tensors
+
+- Full gate 8236/0/715 at 697bdcd6 (SpawnDev.ILGPU 5.4.62).
+
 - **SAM 2.1 image segmentation** (`Pipelines/Sam2Segmenter`, hiera-tiny ONNX, Apache-2.0, on models.spawndev.com): `EncodeAsync` once per image (packed RGBA on
   the device), `PredictAsync` per prompt (points with include / exclude, optional box) writes 3 sigmoid masks at the input resolution into the caller's
   buffer and returns their IoU scores + object score. Exact parity with onnxruntime (IoU, object score, logits) on Cuda / OpenCL / WebGPU; encode

@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.53</Version>
-		<PackageReleaseNotes>v5.8.53 - Merged ONNX decoders (decoder_model_merged.onnx) run as plain compiled graphs with the weights once: an If on a graph input is spliced at load, InferenceSession.SetInputValue / BranchInputs pick the branch on the host. SpeechRecognitionPipeline takes a merged Whisper decoder (UsesMergedDecoder): one decoder file instead of two (~113 MB less), logits bitwise identical, same speed. Otherwise as 5.8.52.</PackageReleaseNotes>
+		<Version>5.8.54</Version>
+		<PackageReleaseNotes>v5.8.54 - SAM 2.1 image segmentation (Pipelines.Sam2Segmenter, hiera-tiny ONNX): encode once per image, prompt with points / a box, 3 masks at the input resolution; exact parity with onnxruntime on Cuda / OpenCL / WebGPU. Zero-size tensors (a 0 dim, legal in ONNX) now flow through broadcasting, Reshape, Expand, Range and the compiler instead of becoming one garbage element or a divide-by-zero. Otherwise as 5.8.53.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>
