@@ -4,6 +4,9 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **SpawnDev.ILGPU 5.4.63** (WebGL refuses shared memory / barriers / broadcast at launch with more than one thread per group, instead of computing
+  wrong values; 2D / 3D indices right on WebGL and CPU). `SpawnDev.ILGPU.ML.WebTorrent` builds against SpawnDev.WebTorrent 4.2.12.
+
 - **WebGL: the group-reduction kernels get flat forms** (`Kernels.GroupReduce`). WebGL has no shared memory / barriers, so a kernel that reduces across
   a group computed WRONG values there silently (red-checked: head norm 7.27 vs 1.42, GEMV 0.40 vs -3.85, ...); from SpawnDev.ILGPU 5.4.63 it throws at
   launch. Each now has a one-thread-per-output form chosen by capability AND group size (the CPU accelerator caps a group at 64, so the 128- and
