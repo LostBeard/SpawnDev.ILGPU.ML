@@ -4,6 +4,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **INT32 / INT64 / BOOL ONNX initializers stream** (audit V3): over 64 elements they go to the device (a typed temp + one GPU convert; BOOL non-zero -> 1)
+  instead of RawData on the managed heap (a GPT-2 style 1024 x 1024 BOOL mask is 1 MB). Small ones stay host constants for shape inference. The managed
+  fallback loop gains the INT8 / UINT8 / INT32 / INT64 / BOOL decodes it lacked.
+
 ## 5.8.50 - 2026-11-30 - Hugging Face content ids; UINT8 initializers stream; GpuWeights odd sizes
 
 - Full gate 8212/0/711 at 2bdfe02b (SpawnDev.ILGPU 5.4.62).

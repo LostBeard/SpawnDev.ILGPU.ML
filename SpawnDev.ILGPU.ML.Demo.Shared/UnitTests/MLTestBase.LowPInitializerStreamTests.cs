@@ -24,6 +24,9 @@ public abstract partial class MLTestBase
             (18, "FP8E4M3FNUZ", Fp8Bytes(n, b => b != 0x80), null!),
             (20, "FP8E5M2FNUZ", Fp8Bytes(n, b => b != 0x80), null!),
             (2, "UINT8", Fp8Bytes(n, _ => true), null!),            // UINT8 streams since SpawnDev.ILGPU 5.4.62
+            (6, "INT32", Enumerable.Range(0, n).SelectMany(i => BitConverter.GetBytes(i * 977 - 50000)).ToArray(), null!),   // audit V3: large integer / mask initializers
+            (7, "INT64", Enumerable.Range(0, n).SelectMany(i => BitConverter.GetBytes((long)(i * 977 - 50000))).ToArray(), null!),
+            (9, "BOOL", Enumerable.Range(0, n).Select(i => (byte)(i % 3)).ToArray(), null!),
         };
         for (int c = 1; c < cases.Length; c++)
         {
@@ -34,6 +37,9 @@ public abstract partial class MLTestBase
                 19 => raw.Select(b => (float)Float8E5M2.FromRawBits(b)).ToArray(),
                 18 => raw.Select(b => SpawnDev.ILGPU.ML.Onnx.Fp8Fnuz.E4M3FnuzToFloat(b)).ToArray(),
                 2 => raw.Select(b => (float)b).ToArray(),
+                6 => Enumerable.Range(0, n).Select(i => (float)BitConverter.ToInt32(raw, i * 4)).ToArray(),
+                7 => Enumerable.Range(0, n).Select(i => (float)BitConverter.ToInt64(raw, i * 8)).ToArray(),
+                9 => raw.Select(b => b != 0 ? 1f : 0f).ToArray(),
                 _ => raw.Select(b => SpawnDev.ILGPU.ML.Onnx.Fp8Fnuz.E5M2FnuzToFloat(b)).ToArray(),
             };
         }
@@ -58,10 +64,10 @@ public abstract partial class MLTestBase
             for (int i = 0; i < n; i++)
                 // exact, except that +0 and -0 are equal: X + W with X = +0 turns a -0 weight (fp8 0x80) into +0 (IEEE), which says nothing about the load
                 if (BitConverter.SingleToInt32Bits(got[i]) != BitConverter.SingleToInt32Bits(want[i]) && !(got[i] == 0f && want[i] == 0f) && !(float.IsNaN(got[i]) && float.IsNaN(want[i])))
-                { failures.Add($"{name}: element {i} (raw 0x{raw[dtype == 16 ? 2 * i : i]:X2}) got {got[i]}, want {want[i]}"); break; }
+                { failures.Add($"{name}: element {i} got {got[i]}, want {want[i]}"); break; }
         }
         if (failures.Count > 0) throw new Exception(string.Join(" | ", failures));
-        return $"BFLOAT16 + 4 FP8 + UINT8 initializers streamed by the parser and loaded exactly ({BackendName})";
+        return $"BFLOAT16 + 4 FP8 + UINT8 + INT32 / INT64 / BOOL initializers streamed by the parser and loaded exactly ({BackendName})";
     });
 
     private static byte[] Bytes16(IEnumerable<ushort> values) { var l = new List<byte>(); foreach (var v in values) { l.Add((byte)v); l.Add((byte)(v >> 8)); } return l.ToArray(); }

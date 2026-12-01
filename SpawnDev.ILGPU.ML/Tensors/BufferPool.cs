@@ -1385,11 +1385,11 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
         // a rounding difference. uint8 keeps materialising, exactly as before, until that lowering is fixed
         // in ILGPU - claiming a dtype this path decodes wrongly is worse than not claiming it.
         int srcElemBytes = dataType switch { 1 => 4, 10 => 2, 16 => 2, 17 => 1, 19 => 1, 18 => 1, 20 => 1,
-                                             3 => 1, 2 => 1, _ => 0 };
+                                             3 => 1, 2 => 1, 6 => 4, 7 => 8, 9 => 1, _ => 0 };
         if (srcElemBytes == 0)
             throw new NotSupportedException(
                 $"Streaming load supports FLOAT32 (1), FLOAT16 (10), BFLOAT16 (16), FLOAT8E4M3 (17), " +
-                $"FLOAT8E5M2 (19), FLOAT8E4M3FNUZ (18), FLOAT8E5M2FNUZ (20), INT8 (3) and UINT8 (2) raw_data; " +
+                $"FLOAT8E5M2 (19), FLOAT8E4M3FNUZ (18), FLOAT8E5M2FNUZ (20), INT8 (3), UINT8 (2), INT32 (6), INT64 (7) and BOOL (9) raw_data; " +
                 $"got dtype " +
                 $"{dataType} for '{name}'. " +
                 "Load this model via CreateFromOnnx(byte[]).");
@@ -1418,7 +1418,7 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
         // every weight through .NET (Captain 2026-07-05). Works on all backends (browser gets true zero-copy;
         // desktop streams managed into the Half buffer, still a GPU convert not a CPU one).
         // FNUZ (18/20) has no ILGPU type - managed decode. int8/uint8 map straight onto sbyte/byte.
-        bool hasNativeType = dataType is 10 or 16 or 17 or 19 or 3 or 2;
+        bool hasNativeType = dataType is 10 or 16 or 17 or 19 or 3 or 2 or 6 or 7 or 9;
         if (hasNativeType && byteLength == (long)count * srcElemBytes && !DisableJsZeroCopyWeights)
         {
             // Every low-p float dtype takes the SAME shape: stream the raw bytes into a native temp of the
@@ -1439,6 +1439,11 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
                 // UINT8 since SpawnDev.ILGPU 5.4.62: PrecisionConvert keeps an unsigned T's sign (5.4.61) and WebGPU loads a byte view zero-extended (5.4.62);
                 // before, 255 came back as -1 (and 4294967295 on WebGPU with 5.4.61)
                 case 2: await StreamLowPUpcastAsync<byte>(stream, buffer, count, ct).ConfigureAwait(false); break;
+                // INT32 / INT64 / BOOL (audit V3, 2026-11-30): large integer and mask initializers (a GPT-2 style 1024 x 1024 BOOL mask is 1 MB) went through
+                // RawData on the managed heap. Same float values as the host decoder: (float)int, (float)long, bool = non-zero -> 1.
+                case 6: await StreamLowPUpcastAsync<int>(stream, buffer, count, ct).ConfigureAwait(false); break;
+                case 7: await StreamLowPUpcastAsync<long>(stream, buffer, count, ct).ConfigureAwait(false); break;
+                case 9: await StreamBoolAsync(stream, buffer, count, ct).ConfigureAwait(false); break;
                 default: throw new NotSupportedException($"no streaming branch for dtype {dataType} ('{name}')");
             }
             // The convert dispatch READS halfTmp, so halfTmp must survive until the convert runs. A per-weight
@@ -1484,6 +1489,11 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
             else if (dataType == 20) // FLOAT8E5M2FNUZ - bias 16, NOT the OCP E5M2 ILGPU carries
                 for (int i = 0; i < n; i++)
                     floatChunk[i] = SpawnDev.ILGPU.ML.Onnx.Fp8Fnuz.E5M2FnuzToFloat(byteBuf[i]);
+            else if (dataType == 3) for (int i = 0; i < n; i++) floatChunk[i] = (sbyte)byteBuf[i];          // INT8 (the managed fallback had no decode for it)
+            else if (dataType == 2) for (int i = 0; i < n; i++) floatChunk[i] = byteBuf[i];                 // UINT8
+            else if (dataType == 6) for (int i = 0; i < n; i++) floatChunk[i] = BitConverter.ToInt32(byteBuf, i * 4);   // INT32
+            else if (dataType == 7) for (int i = 0; i < n; i++) floatChunk[i] = BitConverter.ToInt64(byteBuf, i * 8);   // INT64
+            else if (dataType == 9) for (int i = 0; i < n; i++) floatChunk[i] = byteBuf[i] != 0 ? 1f : 0f;               // BOOL
             else
                 throw new NotSupportedException($"managed fallback has no decode for dtype {dataType} ('{name}')");
 
@@ -1504,6 +1514,15 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
     /// so there is no reuse hazard, and the batch is freed after ONE drain once the pending bytes cross the
     /// cap - see <see cref="FlushPendingFp16ConvertsAsync"/>, which callers must invoke at end-of-load.
     /// </remarks>
+    private async Task StreamBoolAsync(Stream stream, MemoryBuffer1D<float, Stride1D.Dense> dst, int count, CancellationToken ct)
+    {
+        var tmp = _accelerator.Allocate1D<byte>(count);
+        await tmp.View.CopyFromStreamAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+        (_fp16Convert ??= new SpawnDev.ILGPU.ML.Kernels.PrecisionConvertKernels(_accelerator)).BoolToFloat(tmp.View, dst.View, count);
+        _pendingFp16Temps.Add(tmp);
+        _pendingFp16Bytes += count;
+    }
+
     private async Task StreamLowPUpcastAsync<T>(
         Stream stream, MemoryBuffer1D<float, Stride1D.Dense> dst, int count, CancellationToken ct)
         where T : unmanaged, System.Numerics.INumber<T>

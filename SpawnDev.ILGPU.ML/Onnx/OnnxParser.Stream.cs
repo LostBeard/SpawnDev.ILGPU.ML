@@ -239,7 +239,7 @@ public static partial class OnnxParser
                     // (BufferPool.AllocatePermanentFromStreamAsync) has decoded them from a stream for months (16 / 17 / 19 JS -> GPU with a GPU upcast, the
                     // FNUZ pair in bounded 1 MB chunks), but this parser never gave them a stream offset, so a bf16 / fp8 model's weights all went
                     // through RawData on the managed heap. UINT8 (2) streams since SpawnDev.ILGPU 5.4.62 (its convert / WebGPU byte load were signed before).
-                    if (tensor.DataType is 1 or 10 or 3 or 2 or 16 or 17 or 18 or 19 or 20
+                    if (tensor.DataType is 1 or 10 or 3 or 2 or 6 or 7 or 9 or 16 or 17 or 18 or 19 or 20
                         && TensorElems(dims) > 64)
                     {
                         tensor.RawDataStreamOffset = r.Position;      // absolute offset of the weight blob

@@ -184,6 +184,10 @@ public abstract partial class MLTestBase
             (3,  "INT8",     new[] { -1f, 127f, -128f, 0f },    v => EncodeRaw(3, v)),
             // UINT8 since SpawnDev.ILGPU 5.4.62 (255 came back as -1, then 4294967295 on WebGPU). 255 / 128 pin the top half of the range.
             (2,  "UINT8",    new[] { 0f, 255f, 128f, 1f },      v => EncodeRaw(2, v)),
+            // INT32 / INT64 / BOOL (audit V3, 2026-11-30): negatives and the ends of the range a float holds exactly; BOOL non-zero -> 1
+            (6,  "INT32",    new[] { -1f, 16777216f, -16777216f, 7f }, v => v.SelectMany(x => BitConverter.GetBytes((int)x)).ToArray()),
+            (7,  "INT64",    new[] { -1f, 16777216f, -3f, 0f },          v => v.SelectMany(x => BitConverter.GetBytes((long)x)).ToArray()),
+            (9,  "BOOL",     new[] { 0f, 1f, 1f, 0f },                    _ => new byte[] { 0, 1, 2, 0 }),
             // ⚠️ UINT8 (2) is deliberately ABSENT. It was claimed briefly and this very test caught it
             // returning 255 as -1 - the convert lowers as signed, wrapping the top half of the range. It
             // materialises instead, so nothing is wrong today; when the lowering is fixed in ILGPU, add
@@ -219,7 +223,7 @@ public abstract partial class MLTestBase
                                 string.Join(" | ", failures));
 
         Console.WriteLine($"[DType] all {cases.Length} claimed streaming dtypes load exactly "
-                        + "(1,10,16,17,19,3,2)");
+                        + "(1,10,16,17,19,3,2,6,7,9)");
     });
 
     /// <summary>

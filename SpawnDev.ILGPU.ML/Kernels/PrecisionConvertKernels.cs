@@ -56,6 +56,16 @@ public sealed class PrecisionConvertKernels : IDisposable
         ((Action<Index1D, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>)k)(count, src, dst);
     }
 
+    private Action<Index1D, ArrayView1D<byte, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _boolToFloat;
+    private static void BoolToFloatImpl(Index1D i, ArrayView1D<byte, Stride1D.Dense> src, ArrayView1D<float, Stride1D.Dense> dst) => dst[i] = src[i] != 0 ? 1f : 0f;
+
+    /// <summary>ONNX BOOL bytes → 1 / 0 floats (any non-zero byte is true, as the host decoder reads it), element-wise.</summary>
+    public void BoolToFloat(ArrayView1D<byte, Stride1D.Dense> src, ArrayView1D<float, Stride1D.Dense> dst, int count)
+    {
+        _boolToFloat ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<byte, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(BoolToFloatImpl);
+        _boolToFloat(count, src, dst);
+    }
+
     // ── Typed convenience wrappers (callers unchanged — they forward to the generic kernel) ─────────────────
     /// <summary>fp32 → fp16 (Half), element-wise.</summary>
     public void FloatToHalf(ArrayView1D<float, Stride1D.Dense> src, ArrayView1D<global::ILGPU.Half, Stride1D.Dense> dst, int count)
