@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.51</Version>
-		<PackageReleaseNotes>v5.8.51 - INT32 / INT64 / BOOL ONNX initializers over 64 elements stream to the device (a typed temp + one GPU convert) instead of crossing the managed heap; the managed fallback decodes INT8 / UINT8 / INT32 / INT64 / BOOL. Otherwise as 5.8.50 (Hugging Face content ids, UINT8 streaming, SpawnDev.ILGPU 5.4.62).</PackageReleaseNotes>
+		<Version>5.8.52</Version>
+		<PackageReleaseNotes>v5.8.52 - Big ONNX Constant-node tensors stream: the stream parser field-walks nodes, a Constant value tensor over 64 elements gets a stream offset (it went into the managed heap with the node bytes) and becomes an initializer of the same name. Otherwise as 5.8.51 (INT32 / INT64 / BOOL initializers stream, SpawnDev.ILGPU 5.4.62).</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>

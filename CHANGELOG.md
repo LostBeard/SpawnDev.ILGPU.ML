@@ -4,6 +4,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+## 5.8.52 - 2026-12-01 - Constant-node tensors stream
+
+- Full gate 8219/0/711 at 306e393c (SpawnDev.ILGPU 5.4.62).
+
 - **Big Constant-node tensors stream** (audit V3, last piece): the stream parser field-walks nodes, so a Constant's value tensor over 64 elements gets a
   stream offset (it went into the managed heap with the node bytes) and becomes an initializer of the same name. Small Constants stay nodes.
 
