@@ -4,6 +4,12 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **WebGL: the group-reduction kernels get flat forms** (`Kernels.GroupReduce`). WebGL has no shared memory / barriers, so a kernel that reduces across
+  a group computed WRONG values there silently (red-checked: head norm 7.27 vs 1.42, GEMV 0.40 vs -3.85, ...); from SpawnDev.ILGPU 5.4.63 it throws at
+  launch. Each now has a one-thread-per-output form chosen by capability AND group size (the CPU accelerator caps a group at 64, so the 128- and
+  256-thread groups never ran there either): SkinTokens `Gemv`, the per-head RMS norm (moved to `Pipelines.HeadRmsNorm`), LTX `ChannelStats`,
+  Gemma 3 `NormalisedStack`, `FusedDequantMatMul.RepackQ8_0Grouped`. `Gemm_Q8_0G_MatchesOracle_AllRoutes` now also checks values on WebGL.
+
 ## 5.8.54 - 2026-12-01 - SAM 2.1, zero-size tensors
 
 - Full gate 8236/0/715 at 697bdcd6 (SpawnDev.ILGPU 5.4.62).

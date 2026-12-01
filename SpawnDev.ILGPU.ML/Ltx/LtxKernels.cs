@@ -111,8 +111,31 @@ public sealed class LtxKernels
     /// </summary>
     public void ChannelStats(FV x, FV stats, FV affMean, FV affStd, int C, int count, int strideC, int strideV, bool affine)
     {
+        if (!Kernels.GroupReduce.Supported(_acc, NormGroup))
+        {
+            _channelStatsFlat ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, FV, int, int, int, int>(ChannelStatsFlatImpl);
+            _channelStatsFlat(2 * C, x, stats, affMean, affStd, count, strideC, strideV, affine ? 1 : 0);
+            return;
+        }
         _channelStats ??= _acc.LoadStreamKernel<FV, FV, FV, FV, int, int, int, int>(ChannelStatsImpl);
         _channelStats(new KernelConfig(C, NormGroup), x, stats, affMean, affStd, count, strideC, strideV, affine ? 1 : 0);
+    }
+    // ChannelStats without group reductions (WebGL: Kernels.GroupReduce): one thread per stats value, at its own index - stats[2c] the mean, stats[2c + 1] the std
+    // (that thread computes the mean too: the same two passes, no cancellation)
+    private Action<Index1D, FV, FV, FV, FV, int, int, int, int>? _channelStatsFlat;
+    private static void ChannelStatsFlatImpl(Index1D i, FV x, FV stats, FV affMean, FV affStd, int count, int strideC, int strideV, int affine)
+    {
+        int c = i / 2;
+        float am = affine != 0 ? affMean[c] : 0f, asd = affine != 0 ? affStd[c] : 1f;
+        long b = (long)c * strideC;
+        float s = 0f;
+        for (int k = 0; k < count; k++) s += x[b + (long)k * strideV] * asd + am;
+        float mean = s / count;
+        if ((i & 1) == 0) { stats[i] = mean; return; }
+        float q = 0f;
+        for (int k = 0; k < count; k++) { float d = x[b + (long)k * strideV] * asd + am - mean; q = float.MultiplyAddEstimate(d, d, q); }
+        float var = count > 1 ? q / (count - 1) : 0f;
+        stats[i] = MathF.Sqrt(var > 0f ? var : 0f);
     }
     // o[c, v] = (lerp(a, adain(a), factor) - mean[c]) / std[c],  a = up[v, c] (channel-last),  adain(a) = (a - uMean) / uSd * rSd + rMean
     private Action<Index1D, FV, FV, FV, FV, FV, FV, int, int, float>? _adainApply;

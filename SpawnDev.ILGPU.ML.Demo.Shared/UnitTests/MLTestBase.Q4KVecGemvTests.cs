@@ -454,7 +454,9 @@ public abstract partial class MLTestBase
     [TestMethod]
     public async Task Gemm_Q8_0G_MatchesOracle_AllRoutes() => await RunTest(async accelerator =>
     {
-        if (accelerator.AcceleratorType == AcceleratorType.WebGL) throw new UnsupportedTestException("ForwardRows takes the per-element kernel on WebGL (no shared memory)");
+        // WebGL runs it too (2026-12-01): no shared memory there, so the routes differ (per-element kernels), but the VALUES must still match the oracle -
+        // GgufBatchDecoder regroups Q8_0 to Q8_0G on every backend, and on WebGL its qwen2.5 decode came out as "!!!!!!!!" with no test reading this path
+        bool anyRoute = accelerator.AcceleratorType == AcceleratorType.WebGL;
         int scrMinSaved = Kernels.FusedDequantMatMul.MmaScratchMinRows;
         Kernels.FusedDequantMatMul.MmaScratchMinRows = 1;
         using var fused = new Kernels.FusedDequantMatMul(accelerator);
@@ -499,7 +501,7 @@ public abstract partial class MLTestBase
                     string route = gemm ? fused.LastGemmKernel : fused.LastRowsKernel;
                     await accelerator.SynchronizeAsync();
                     var o = await outBuf.View.SubView(0, (long)M * N).CopyToHostAsync();
-                    if (wantRoute.Length > 0 && !route.StartsWith(wantRoute)) throw new Exception($"K={K} N={N} M={M}: ran on '{route}', not '{wantRoute}'");
+                    if (!anyRoute && wantRoute.Length > 0 && !route.StartsWith(wantRoute)) throw new Exception($"K={K} N={N} M={M}: ran on '{route}', not '{wantRoute}'");
                     int bad = 0; double worst = 0;
                     for (int m = 0; m < M; m++)
                         for (int n = 0; n < N; n++)

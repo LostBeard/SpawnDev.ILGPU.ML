@@ -37,12 +37,32 @@ public sealed class SkinTokensKernels
         for (int s = GemvThreads / 2; s > 0; s >>= 1) { if (t < s) sh[t] += sh[t + s]; Group.Barrier(); }
         if (t == 0) o[n] = sh[0] + (hasBias != 0 ? PrecisionConvert.ConvertToSingle(bias[n]) : 0f);
     }
+    // the same dot product, one thread per output (accelerators without group reductions: WebGL; see Kernels.GroupReduce)
+    private Action<Index1D, FV, ArrayView1D<uint, Stride1D.Dense>, BV, FV, int, int>? _gemvFlat;
+    private static void GemvFlatImpl(Index1D n, FV x, ArrayView1D<uint, Stride1D.Dense> w, BV bias, FV o, int K, int hasBias)
+    {
+        long rowPairs = (long)(int)n * (K / 2);
+        float acc = 0f;
+        for (int p = 0; p < K / 2; p++)
+        {
+            uint u = w[rowPairs + p];
+            acc += x[2 * p] * Interop.IntAsFloat(u << 16) + x[2 * p + 1] * Interop.IntAsFloat(u & 0xFFFF0000u);
+        }
+        o[n] = acc + (hasBias != 0 ? PrecisionConvert.ConvertToSingle(bias[n]) : 0f);
+    }
     private MemoryBuffer1D<BFloat16, Stride1D.Dense>? _noBias;
-    /// <summary>o[0, n] = x[0, :] . w[n, :] (+ bias[n]) for one row: one 128-thread group per output, coalesced bf16 pairs. K must be even. Replaces the general GEMM, which launches too few blocks at M = 1.</summary>
+    /// <summary>o[0, n] = x[0, :] . w[n, :] (+ bias[n]) for one row: one 128-thread group per output, coalesced bf16 pairs (one thread per output where a group
+    /// cannot reduce: WebGL). K must be even. Replaces the general GEMM, which launches too few blocks at M = 1.</summary>
     public void Gemv(FV x, BV w, BV? bias, FV o, int K, int N)
     {
-        _gemv ??= _acc.LoadStreamKernel<FV, ArrayView1D<uint, Stride1D.Dense>, BV, FV, int, int>(GemvImpl);
         _noBias ??= _acc.Allocate1D<BFloat16>(1);
+        if (!Kernels.GroupReduce.Supported(_acc, GemvThreads))
+        {
+            _gemvFlat ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, ArrayView1D<uint, Stride1D.Dense>, BV, FV, int, int>(GemvFlatImpl);
+            _gemvFlat(N, x, w.Cast<BFloat16, uint>(), bias ?? _noBias.View, o, K, bias.HasValue ? 1 : 0);
+            return;
+        }
+        _gemv ??= _acc.LoadStreamKernel<FV, ArrayView1D<uint, Stride1D.Dense>, BV, FV, int, int>(GemvImpl);
         _gemv(new KernelConfig(N, GemvThreads), x, w.Cast<BFloat16, uint>(), bias ?? _noBias.View, o, K, bias.HasValue ? 1 : 0);
     }
 

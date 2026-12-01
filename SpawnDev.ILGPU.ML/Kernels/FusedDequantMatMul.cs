@@ -4020,9 +4020,43 @@ public class FusedDequantMatMul : IDisposable
     {
         if (groups <= 0) return;
         if (groups * 272 > w.Length) throw new ArgumentOutOfRangeException(nameof(groups));
+        if (!GroupReduce.Supported(_accelerator, 64))
+        {
+            // WebGL (Kernels.GroupReduce): no shared memory, one store per thread at its own index - so a chunk of spans is copied aside and every regrouped
+            // word is built from the copy by its own thread. The copy is instance-owned and reused (a browser backend must not free what a queued dispatch reads).
+            var words = w.SubView(0, groups * 272).Cast<byte, int>();
+            _repackQ8GTemp ??= _accelerator.Allocate1D<int>(RepackFlatChunkGroups * 68);
+            _repackQ8GFlat ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(RepackQ8_0GroupedFlatImpl);
+            for (long g0 = 0; g0 < groups; g0 += RepackFlatChunkGroups)
+            {
+                int n = (int)Math.Min(RepackFlatChunkGroups, groups - g0) * 68;
+                var chunk = words.SubView(g0 * 68, n);
+                _repackQ8GTemp.View.SubView(0, n).CopyFrom(chunk);
+                _repackQ8GFlat(n, _repackQ8GTemp.View, chunk);
+            }
+            return;
+        }
         _repackQ8G ??= _accelerator.LoadStreamKernel<ArrayView1D<int, Stride1D.Dense>, int>(RepackQ8_0GroupedImpl);
         _repackQ8G(new KernelConfig((int)Math.Min(groups, 65535), 64), w.SubView(0, groups * 272).Cast<byte, int>(), (int)groups);
     }
+    private const int RepackFlatChunkGroups = 4096;   // 4096 spans = 1.1 MB of scratch
+    private MemoryBuffer1D<int, Stride1D.Dense>? _repackQ8GTemp;
+    private Action<Index1D, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>? _repackQ8GFlat;
+    // one thread per output word i of the chunk: word t = i % 68 of span i / 68, built from the native copy exactly as RegroupedWord builds it from shared memory
+    private static void RepackQ8_0GroupedFlatImpl(Index1D i, ArrayView1D<int, Stride1D.Dense> src, ArrayView1D<int, Stride1D.Dense> w)
+    {
+        int span = i / 68, t = i - span * 68;
+        long b = (long)span * 68;
+        int word;
+        if (t < 4) word = SrcU16(src, b, 68 * t) | (SrcU16(src, b, 68 * t + 34) << 16);
+        else
+        {
+            int j = (t - 4) >> 3, o = 34 * j + 2 + (((t - 4) & 7) << 2);
+            word = SrcU16(src, b, o) | (SrcU16(src, b, o + 2) << 16);
+        }
+        w[i] = word;
+    }
+    private static int SrcU16(ArrayView1D<int, Stride1D.Dense> src, long baseWord, int byteOff) => (src[baseWord + (byteOff >> 2)] >> ((byteOff & 2) << 3)) & 0xFFFF;
 
     // a group of 64 threads per 272-byte span (68 words; threads 0-3 also take words 64-67): all 68 words to shared memory, then each regrouped word is built
     // (words 0-3: the scale pairs of blocks 2t, 2t + 1; words 4-67: block j = (t - 4) / 8, values 4 ((t - 4) % 8) ..+3, at native byte 34 j + 2 + i: two
@@ -4547,6 +4581,7 @@ public class FusedDequantMatMul : IDisposable
     {
         _scratchA16?.Dispose(); _scratchA16 = null;
         _scratchW16?.Dispose(); _scratchW16 = null;
+        _repackQ8GTemp?.Dispose(); _repackQ8GTemp = null;
         _mmvHi?.Dispose(); _mmvHi = null; _mmvLo?.Dispose(); _mmvLo = null; _mmvSums?.Dispose(); _mmvSums = null; _mmvScl?.Dispose(); _mmvScl = null;
         _scratchA16Lo?.Dispose(); _scratchA16Lo = null;
         _q8Qs?.Dispose(); _q8Qs = null;

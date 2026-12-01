@@ -1062,8 +1062,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 {
                     // qwen3: an RMS norm per head of q and of k (weight [head width]) before the rotary; no biases, so the post kernel's zero bias changes nothing
                     // one launch for both (the q heads then the k heads are contiguous in each qkv row); bit-identical to the two-launch form
-                    _headNormQk!(new KernelConfig(R * (Heads + KvHeads), HeadDim), qkv, _vecs[b + "attn_q_norm.weight"].View, _vecs[b + "attn_k_norm.weight"].View,
-                        n, Heads, Heads + KvHeads, _eps); Prof("qk-norm");
+                    HeadNorm(qkv, _vecs[b + "attn_q_norm.weight"].View, _vecs[b + "attn_k_norm.weight"].View, R, n, 0, Heads + KvHeads, Heads); Prof("qk-norm");
                 }
                 if (overlapV) mainStream!.WaitFor(_vStream!);                    // join: QkvPost reads v
                 int U = Heads * (HeadDim / 2) + KvHeads * (HeadDim / 2) + kvC;
@@ -1076,8 +1075,9 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 Gemm(hn, b + "attn_v.weight", v, R, C, kvC, _hnQ8); Lora?.Apply(l, "attn_v", hn, v, R, 0, kvC); _bias!((int)((long)R * kvC), v, _vecs[b + "attn_v.bias"].View, kvC); Prof("v");
                 if (_qkNorm)
                 {
-                    _headNorm!(new KernelConfig(R * Heads, HeadDim), q, _vecs[b + "attn_q_norm.weight"].View, Q, 0, Heads, _eps);
-                    _headNorm(new KernelConfig(R * KvHeads, HeadDim), k, _vecs[b + "attn_k_norm.weight"].View, kvC, 0, KvHeads, _eps); Prof("qk-norm");
+                    var qw = _vecs[b + "attn_q_norm.weight"].View; var kw = _vecs[b + "attn_k_norm.weight"].View;
+                    HeadNorm(q, qw, qw, R, Q, 0, Heads, Heads);
+                    HeadNorm(k, kw, kw, R, kvC, 0, KvHeads, KvHeads); Prof("qk-norm");
                 }
                 _rope!(R * Heads * (HeadDim / 2), q, _invFreq.View, posView, Heads, HeadDim, mode | rope);
                 _rope!(R * KvHeads * (HeadDim / 2), k, _invFreq.View, posView, KvHeads, HeadDim, mode | rope); Prof("rope");
@@ -1850,8 +1850,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     private Action<Index1D, FV, FV>? _swiglu;
     private Action<Index1D, FV, FV, int>? _swigluJoined;
     private Action<Index1D, FV, FV, ArrayView1D<byte, Stride1D.Dense>, FV, int>? _swigluJoinedQ8;
-    private Action<KernelConfig, FV, FV, int, int, int, float>? _headNorm;
-    private Action<KernelConfig, FV, FV, FV, int, int, int, float>? _headNormQk;
+    private HeadRmsNorm? _headRms;   // qwen3's per-head q / k norms
     private Action<Index1D, FV, FV, FV, IV, int, int, int, int, int>? _attCombine;
     private Action<KernelConfig, FV, FV, FV, IV, int, int, int, int>? _attCombineGroup;
     private Action<Index1D, IV, ArrayView1D<int, Stride1D.Dense>, FV, int, int, int>? _embed;
@@ -1876,11 +1875,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         _softmaxNorm = _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int>(SoftmaxNormImpl);
         _swiglu = _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV>(SwigluImpl);
         _swigluJoined = _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int>(SwigluJoinedImpl);
-        if (_qkNorm)
-        {
-            _headNorm = _acc.LoadStreamKernel<FV, FV, int, int, int, float>(HeadNormImpl);
-            _headNormQk = _acc.LoadStreamKernel<FV, FV, FV, int, int, int, float>(HeadNormQkImpl);
-        }
+        if (_qkNorm) _headRms = new HeadRmsNorm(_acc, HeadDim, _eps);   // a group per head, or two flat passes where groups cannot reduce (WebGL)
         if (FusedAttention)
         {
             _attCombine = _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, IV, int, int, int, int, int>(AttnCombineImpl);
@@ -3281,40 +3276,11 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         buf[b + i0] = float.MultiplyAddEstimate(x0, c, -(x1 * s));
         buf[b + i1] = float.MultiplyAddEstimate(x1, c, x0 * s);
     }
-    // an RMS norm of each head's D values in place (qwen3's q / k norms): group g = (row, head), a thread per value; rows are stride apart, the heads start at off
-    private static void HeadNormImpl(FV buf, FV w, int stride, int off, int heads, float eps)
+    /// <summary>The per-head RMS norm (qwen3's q / k norms): <see cref="HeadRmsNorm"/> (a group per head, or two flat passes on WebGL). A bigger scratch there
+    /// means captured steps must capture again.</summary>
+    private void HeadNorm(FV buf, FV wq, FV wk, int rows, int stride, int off, int heads, int qHeads)
     {
-        int g = Grid.IdxX, t = Group.IdxX, D = Group.DimX;
-        long b = (long)(g / heads) * stride + off + (long)(g % heads) * D;
-        var red = SharedMemory.Allocate<float>(AttChunk);
-        float x = buf[b + t];
-        red[t] = x * x;
-        Group.Barrier();
-        for (int s2 = D / 2; s2 > 0; s2 >>= 1)
-        {
-            if (t < s2) red[t] += red[t + s2];
-            Group.Barrier();
-        }
-        buf[b + t] = x * (1f / MathF.Sqrt(red[0] / D + eps)) * w[t];
-    }
-
-    // HeadNormImpl for the joined q|k rows in ONE launch (qwen3's q and k norms were two): group g = (row, head) over the row's qHeads q heads then its k
-    // heads, contiguous from the row's start (k begins at qHeads x D), each head normed with its own weight vector (q's or k's): the same math per head
-    private static void HeadNormQkImpl(FV buf, FV wq, FV wk, int stride, int qHeads, int heads, float eps)
-    {
-        int g = Grid.IdxX, t = Group.IdxX, D = Group.DimX, hh = g % heads;
-        long b = (long)(g / heads) * stride + (long)hh * D;
-        var red = SharedMemory.Allocate<float>(AttChunk);
-        float x = buf[b + t];
-        red[t] = x * x;
-        Group.Barrier();
-        for (int s2 = D / 2; s2 > 0; s2 >>= 1)
-        {
-            if (t < s2) red[t] += red[t + s2];
-            Group.Barrier();
-        }
-        float wt = hh < qHeads ? wq[t] : wk[t];
-        buf[b + t] = x * (1f / MathF.Sqrt(red[0] / D + eps)) * wt;
+        if (_headRms!.Run(buf, wq, wk, rows, stride, off, heads, qHeads)) _bufGen++;
     }
 
     // the row's k / v into its sequence's cache at its position
@@ -3375,6 +3341,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     {
         foreach (var o in _owned) o.Dispose();
         _owned.Clear();
+        _headRms?.Dispose(); _headRms = null;
         foreach (var sp in _plans.Values) sp.Plan?.Dispose();
         _plans.Clear();
         foreach (var cp in _cudaPlans.Values) cp.Exec?.Dispose();

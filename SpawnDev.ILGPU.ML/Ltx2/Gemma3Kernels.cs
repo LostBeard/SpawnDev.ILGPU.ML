@@ -125,9 +125,29 @@ public sealed class Gemma3Kernels
     /// </summary>
     public void NormalisedStack(FV slots, FV stats, FV o, int S, int n, int C, float scale)
     {
-        _stats ??= _acc.LoadStreamKernel<FV, FV, long>(StatsImpl);
         _pack ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, int, int, int, float>(PackImpl);
-        _stats(new KernelConfig(S, StatThreads), slots, stats, (long)n * C);
+        if (!Kernels.GroupReduce.Supported(_acc, StatThreads))
+        {
+            _statsFlat ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, long>(StatsFlatImpl);
+            _statsFlat(3 * S, slots, stats, (long)n * C);
+        }
+        else
+        {
+            _stats ??= _acc.LoadStreamKernel<FV, FV, long>(StatsImpl);
+            _stats(new KernelConfig(S, StatThreads), slots, stats, (long)n * C);
+        }
         _pack((int)((long)n * C * S), slots, stats, o, n, C, S, scale);
+    }
+
+    // StatsImpl without group reductions (WebGL: Kernels.GroupReduce): one thread per stats value at its own index - stats[3s] the sum, [3s + 1] the min,
+    // [3s + 2] the max of slot s
+    private Action<Index1D, FV, FV, long>? _statsFlat;
+    private static void StatsFlatImpl(Index1D i, FV slots, FV stats, long count)
+    {
+        int s = i / 3, kind = i - 3 * s;
+        long b = (long)s * count;
+        float a = 0f, lo = float.MaxValue, hi = -float.MaxValue;
+        for (long k = 0; k < count; k++) { float v = slots[b + k]; a += v; lo = MathF.Min(lo, v); hi = MathF.Max(hi, v); }
+        stats[i] = kind == 0 ? a : kind == 1 ? lo : hi;
     }
 }
