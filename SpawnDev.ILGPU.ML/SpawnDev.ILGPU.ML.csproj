@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.52</Version>
-		<PackageReleaseNotes>v5.8.52 - Big ONNX Constant-node tensors stream: the stream parser field-walks nodes, a Constant value tensor over 64 elements gets a stream offset (it went into the managed heap with the node bytes) and becomes an initializer of the same name. Otherwise as 5.8.51 (INT32 / INT64 / BOOL initializers stream, SpawnDev.ILGPU 5.4.62).</PackageReleaseNotes>
+		<Version>5.8.53</Version>
+		<PackageReleaseNotes>v5.8.53 - Merged ONNX decoders (decoder_model_merged.onnx) run as plain compiled graphs with the weights once: an If on a graph input is spliced at load, InferenceSession.SetInputValue / BranchInputs pick the branch on the host. SpeechRecognitionPipeline takes a merged Whisper decoder (UsesMergedDecoder): one decoder file instead of two (~113 MB less), logits bitwise identical, same speed. Otherwise as 5.8.52.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>
