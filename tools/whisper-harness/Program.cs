@@ -87,7 +87,9 @@ Console.WriteLine($"device   : {accelerator.AcceleratorType} {accelerator.Name}"
 // hash so "same model" is checkable rather than assumed.
 static string Sha8(byte[] b) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(b))[..16];
 var encBytes = File.ReadAllBytes(Path.Combine(modelDir, "encoder_model.onnx"));
-var decBytes = File.ReadAllBytes(Path.Combine(modelDir, "decoder_model.onnx"));
+// WHISPER_DECODER_FILE=decoder_model_merged.onnx: the merged export (one file, one weight copy) instead of the two-file pair
+var decoderFile = Environment.GetEnvironmentVariable("WHISPER_DECODER_FILE") is { Length: > 0 } df ? df : "decoder_model.onnx";
+var decBytes = File.ReadAllBytes(Path.Combine(modelDir, decoderFile));
 Console.WriteLine($"model    : {modelDir}");
 Console.WriteLine($"           encoder {encBytes.Length} bytes sha256:{Sha8(encBytes)}");
 Console.WriteLine($"           decoder {decBytes.Length} bytes sha256:{Sha8(decBytes)}");
@@ -97,7 +99,7 @@ var decoder = InferenceSession.CreateFromFile(accelerator, decBytes);
 // the same harness measures both and a transcript diff between them is a real regression signal.
 var withPastPath = Path.Combine(modelDir, "decoder_with_past_model.onnx");
 InferenceSession? decoderWithPast = null;
-if (File.Exists(withPastPath) && Environment.GetEnvironmentVariable("WHISPER_NO_KVCACHE") != "1")
+if (File.Exists(withPastPath) && Environment.GetEnvironmentVariable("WHISPER_NO_KVCACHE") != "1" && decoder.BranchInputs.Count == 0)
 {
     var wpBytes = File.ReadAllBytes(withPastPath);
     Console.WriteLine($"           with_past {wpBytes.Length} bytes sha256:{Sha8(wpBytes)}");
@@ -106,11 +108,88 @@ if (File.Exists(withPastPath) && Environment.GetEnvironmentVariable("WHISPER_NO_
 Console.WriteLine($"inputs   : enc[{string.Join(",", encoder.InputNames)}] dec[{string.Join(",", decoder.InputNames)}]");
 
 var pipeline = new SpeechRecognitionPipeline(encoder, decoder, accelerator, decoderWithPast);
-Console.WriteLine("kvcache  : " + (pipeline.UsesKVCache ? "ON (decoder_with_past)" : "off - quadratic full-recompute"));
+Console.WriteLine("kvcache  : " + (pipeline.UsesMergedDecoder ? "ON (merged decoder, one file)" : pipeline.UsesKVCache ? "ON (decoder_with_past)" : "off - quadratic full-recompute"));
 var firstTokens = new List<int>();
 pipeline.OnTokenGenerated += (step, tok) => { if (step < 12) firstTokens.Add(tok); };
 pipeline.LoadTokenizer(File.ReadAllText(Path.Combine(modelDir, "tokenizer.json")));
 Console.WriteLine($"loaded   : {sw.ElapsedMilliseconds}ms");
+
+// ---- Audit V13: the merged decoder vs the two-file pair, same inputs --------------------------------------
+// WHISPER_MERGED_AB=<path to decoder_model_merged.onnx>. The two-file pair stores the decoder weights twice
+// (every with_past weight has a byte-identical twin in decoder_model: ~113 MB downloaded and resident twice).
+// The merged file holds them once, behind one If on `use_cache_branch`. Before switching, this answers: does the
+// If path give the same logits, and what does running each step's decoder through the If body cost?
+if (Environment.GetEnvironmentVariable("WHISPER_MERGED_AB") is { Length: > 0 } mergedPath)
+{
+    if (decoderWithPast == null) { Console.Error.WriteLine("merged A/B needs decoder_with_past_model.onnx in the model dir"); return 4; }
+    var merged = InferenceSession.CreateFromFile(accelerator, File.ReadAllBytes(mergedPath));
+    Console.WriteLine($"merged   : inputs {merged.InputNames.Length} [{string.Join(",", merged.InputNames.Take(3))},...,{merged.InputNames[^1]}] ops {string.Join(" ", merged.OperatorTypes.Take(12))}");
+    var rng = new Random(7);
+    var hiddenHost = Enumerable.Range(0, 1500 * 384).Select(_ => (float)(rng.NextDouble() * 2 - 1)).ToArray();
+    using var hiddenBuf = accelerator.Allocate1D(hiddenHost);
+    var hiddenT = new SpawnDev.ILGPU.ML.Tensors.Tensor(hiddenBuf.View, new[] { 1, 1500, 384 });
+    using var oneBuf = accelerator.Allocate1D(new float[] { 1f });
+    using var zeroBuf = accelerator.Allocate1D(new float[] { 0f });
+    using var emptyBuf = accelerator.Allocate1D<float>(1);
+    async Task<float[]> Host(SpawnDev.ILGPU.ML.Tensors.Tensor t, int offset, int n)
+    {
+        using var c = accelerator.Allocate1D<float>(n);
+        c.View.CopyFrom(t.Data.SubView(offset, n));
+        return await SpawnDev.ILGPU.SpawnDevContextExtensions.CopyToHostAsync<float>(c, 0, n);
+    }
+    static float MaxAbs(float[] a, float[] b) { float m = 0; for (int i = 0; i < a.Length; i++) m = MathF.Max(m, MathF.Abs(a[i] - b[i])); return m; }
+    static int ArgMax(float[] a) { int k = 0; for (int i = 1; i < a.Length; i++) if (a[i] > a[k]) k = i; return k; }
+    const int V = 51865;
+    int[] prompt = { 50258, 50259, 50359, 50363 };   // <|startoftranscript|><|en|><|transcribe|><|notimestamps|>
+    using var promptBuf = accelerator.Allocate1D(prompt.Select(t => (float)t).ToArray());
+    var promptT = new SpawnDev.ILGPU.ML.Tensors.Tensor(promptBuf.View, new[] { 1, prompt.Length });
+
+    // prefill: two-file decoder vs merged with use_cache_branch = false and zero-length past
+    var refPre = await decoder.RunAsync(new() { [decoder.InputNames[0]] = promptT, [decoder.InputNames[1]] = hiddenT });
+    var mIn = new Dictionary<string, SpawnDev.ILGPU.ML.Tensors.Tensor>();
+    foreach (var n in merged.InputNames)
+        mIn[n] = n == "input_ids" ? promptT : n == "encoder_hidden_states" ? hiddenT : n == "use_cache_branch" ? new(zeroBuf.View, new[] { 1 })
+               : new(emptyBuf.View, new[] { 1, 6, 0, 64 });
+    Console.WriteLine($"branches : [{string.Join(",", merged.BranchInputs)}] (spliced: set on the host, no If at run time)");
+    if (merged.BranchInputs.Count > 0) merged.SetInputValue("use_cache_branch", false);
+    var mPre = await merged.RunAsync(mIn);
+    var refLast = await Host(refPre[decoder.OutputNames[0]], (prompt.Length - 1) * V, V);
+    var mLast = await Host(mPre[merged.OutputNames[0]], (prompt.Length - 1) * V, V);
+    Console.WriteLine($"prefill  : max |logit diff| {MaxAbs(refLast, mLast):G4}, argmax {ArgMax(refLast)} vs {ArgMax(mLast)}");
+
+    var refPast = new Dictionary<string, SpawnDev.ILGPU.ML.Tensors.Tensor>();
+    var mPast = new Dictionary<string, SpawnDev.ILGPU.ML.Tensors.Tensor>();
+    foreach (var n in decoder.OutputNames) if (n.StartsWith("present.")) refPast["past_key_values." + n[8..]] = refPre[n];
+    foreach (var n in merged.OutputNames) if (n.StartsWith("present.")) mPast["past_key_values." + n[8..]] = mPre[n];
+    // WHISPER_MERGED_SEED_FROM_REF=1: the merged steps start from the TWO-FILE prefill's past (isolates a merged-prefill side effect)
+    if (Environment.GetEnvironmentVariable("WHISPER_MERGED_SEED_FROM_REF") == "1") { mPast = new(refPast); merged = InferenceSession.CreateFromFile(accelerator, File.ReadAllBytes(mergedPath)); Console.WriteLine("seeded   : fresh merged session, past from the two-file prefill"); }
+    foreach (var n in new[] { "past_key_values.0.decoder.key", "past_key_values.0.encoder.key" }) Console.WriteLine($"past     : {n} two-file [{string.Join(",", refPast[n].Shape)}] merged [{(mPast.TryGetValue(n, out var mt) ? string.Join(",", mt.Shape) : "MISSING")}]");
+    decoderWithPast.OutputsLiveUntilNextRun = true; merged.OutputsLiveUntilNextRun = true;
+    if (merged.BranchInputs.Count > 0) merged.SetInputValue("use_cache_branch", true);
+    int tok = ArgMax(refLast);
+    double refMs = 0, mMs = 0; float worst = 0; int agree = 0; const int steps = 30;
+    for (int s = 0; s < steps; s++)
+    {
+        using var idB = accelerator.Allocate1D(new float[] { tok });
+        var idT = new SpawnDev.ILGPU.ML.Tensors.Tensor(idB.View, new[] { 1, 1 });
+        var rIn = decoderWithPast.InputNames.ToDictionary(n => n, n => refPast.TryGetValue(n, out var t) ? t : idT);
+        var w = Stopwatch.StartNew(); var rOut = await decoderWithPast.RunAsync(rIn); var rL = await Host(rOut[decoderWithPast.OutputNames[0]], 0, V); w.Stop(); if (s > 0) refMs += w.Elapsed.TotalMilliseconds;
+        var mi = merged.InputNames.ToDictionary(n => n, n => n == "input_ids" ? idT : n == "encoder_hidden_states" ? hiddenT : n == "use_cache_branch" ? new SpawnDev.ILGPU.ML.Tensors.Tensor(oneBuf.View, new[] { 1 }) : mPast[n]);
+        w.Restart(); var mOut = await merged.RunAsync(mi); var mL = await Host(mOut[merged.OutputNames[0]], 0, V); w.Stop(); if (s > 0) mMs += w.Elapsed.TotalMilliseconds;
+        worst = MathF.Max(worst, MaxAbs(rL, mL)); if (ArgMax(rL) == ArgMax(mL)) agree++;
+        foreach (var n in decoderWithPast.OutputNames) if (n.StartsWith("present.")) refPast["past_key_values." + n[8..]] = rOut[n];
+        // DECODER entries only, as the pipeline does: the with-past branch returns 1-element placeholders for present.*.encoder.* (both branches must
+        // declare the same outputs), and the cross-attention past is fixed after the prefill
+        foreach (var n in merged.OutputNames) if (n.StartsWith("present.") && n.Contains(".decoder.")) mPast["past_key_values." + n[8..]] = mOut[n];
+        tok = ArgMax(rL);
+    }
+    Console.WriteLine($"steps    : {steps}, argmax agree {agree}/{steps}, max |logit diff| {worst:G4}");
+    Console.WriteLine($"step ms  : two-file with_past {refMs / (steps - 1):F2}  merged (If) {mMs / (steps - 1):F2}  (mean of steps 2..{steps}, incl. logits readback)");
+    Console.WriteLine($"If census: then={SpawnDev.ILGPU.ML.Operators.IfOperator.ThenBranchCount} else={SpawnDev.ILGPU.ML.Operators.IfOperator.ElseBranchCount}");
+    var bec = typeof(SpawnDev.ILGPU.ML.InferenceSession).Assembly.GetType("SpawnDev.ILGPU.ML.Operators.SubgraphRunner")!.GetField("BuildExecutorCount")!.GetValue(null);
+    Console.WriteLine($"subgraph : plan builds {bec} over {steps + 1} merged runs; merged session executors {merged.NodeCount} nodes, last recompile {merged.LastRecompileMs:F0} ms");
+    return 0;
+}
 
 // ---- Encoder oracle: is the ENCODER right, or the decoder? ------------------------------------------
 // The repo ships a fixed pair from ONNX Runtime - tone_mel.bin in, tone_encoder_output.bin out. That mel

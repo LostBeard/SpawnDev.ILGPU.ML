@@ -272,6 +272,92 @@ public class InferenceSession : IDisposable, IDeviceSized
         _recompileEnableOptimization = enableOptimization;
     }
 
+    // ── Spliced input-conditioned Ifs (Onnx.IfSplice; merged decoders) ──
+    private List<string>? _pinNames;                       // condition inputs of the spliced Ifs; null = none
+    private Dictionary<string, bool>? _pins;               // the values the next run compiles / runs with
+    private string? _basePinsKey;                          // the values the base executor was compiled with
+
+    /// <summary>
+    /// Compile a loaded graph. When the parser spliced an <c>If</c> on a graph input (<see cref="Onnx.IfSplice"/>), every condition value is
+    /// compiled: the base compile (all false) builds the session's executor, and the LOAD VIEW (all variants' nodes) is what the loader reads to
+    /// decide which weights to upload, so a weight only the other branch reads is still uploaded.
+    /// </summary>
+    private static (CompiledGraph Compiled, CompiledGraph LoadView, List<string>? Pins) CompileForLoad(
+        OperatorRegistry registry, Graph.ModelGraph graph, bool enableOptimization)
+    {
+        if (!Onnx.IfSplice.HasPins(graph))
+        {
+            var c = new GraphCompiler(registry) { EnableOptimization = enableOptimization }.Compile(graph);
+            return (c, c, null);
+        }
+        var pins = Onnx.IfSplice.PinNames(graph);
+        var (baseCompiled, view, _) = Onnx.IfSplice.CompileVariants(graph, pins, pins.ToDictionary(p => p, _ => false, StringComparer.Ordinal),
+            g => new GraphCompiler(registry) { EnableOptimization = enableOptimization }.Compile(g));
+        return (baseCompiled, view, pins);
+    }
+
+    private void InitPins(List<string>? pinNames)
+    {
+        if (pinNames == null || pinNames.Count == 0) return;
+        _pinNames = pinNames;
+        _pins = pinNames.ToDictionary(p => p, _ => false, StringComparer.Ordinal);
+        _basePinsKey = Onnx.IfSplice.Key(_pins);
+    }
+
+    /// <summary>
+    /// The graph inputs that choose a branch of a spliced <c>If</c> (a merged decoder's <c>use_cache_branch</c>). Empty for every other model.
+    /// Set them with <see cref="SetInputValue"/>; they are not passed as tensors.
+    /// </summary>
+    public IReadOnlyList<string> BranchInputs => _pinNames ?? (IReadOnlyList<string>)Array.Empty<string>();
+
+    /// <summary>
+    /// Set a branch-selecting graph input (see <see cref="BranchInputs"/>) on the host, for the runs that follow. Each value runs its own compiled
+    /// graph (the chosen branch at top level, the weights shared), with no GPU read of the condition. A merged decoder: <c>false</c> for the prefill,
+    /// <c>true</c> for the cached steps.
+    /// </summary>
+    public void SetInputValue(string name, bool value)
+    {
+        if (_pins == null || !_pins.ContainsKey(name))
+            throw new ArgumentException($"'{name}' is not a branch-selecting input of this model (BranchInputs: [{string.Join(", ", BranchInputs)}]).", nameof(name));
+        _pins[name] = value;
+    }
+
+    // A caller that passes a branch input as a TENSOR (the plain ONNX contract) still works: its value is read once and taken off the inputs.
+    private Dictionary<string, Tensor> TakePinInputs(Dictionary<string, Tensor> inputs, float[]? values)
+    {
+        if (_pinNames == null) return inputs;
+        Dictionary<string, Tensor>? rest = null;
+        for (int i = 0; i < _pinNames.Count; i++)
+        {
+            if (!inputs.ContainsKey(_pinNames[i])) continue;
+            rest ??= new Dictionary<string, Tensor>(inputs);
+            rest.Remove(_pinNames[i]);
+            if (values != null) _pins![_pinNames[i]] = values[i] != 0f;
+        }
+        return rest ?? inputs;
+    }
+
+    private Dictionary<string, Tensor> TakePinInputsSync(Dictionary<string, Tensor> inputs)
+    {
+        if (_pinNames == null || !_pinNames.Any(inputs.ContainsKey)) return inputs;
+        var values = _pinNames.Select(p => inputs.TryGetValue(p, out var t) ? t.Data.SubView(0, 1).GetAsArray1D()[0] : 0f).ToArray();
+        return TakePinInputs(inputs, values);
+    }
+
+    private async Task<Dictionary<string, Tensor>> TakePinInputsAsync(Dictionary<string, Tensor> inputs)
+    {
+        if (_pinNames == null || !_pinNames.Any(inputs.ContainsKey)) return inputs;
+        var values = new float[_pinNames.Count];
+        using var stage = _accelerator.Allocate1D<float>(1);   // only when a caller passes the condition as a tensor (SetInputValue needs none)
+        for (int i = 0; i < _pinNames.Count; i++)
+            if (inputs.TryGetValue(_pinNames[i], out var t))
+            {
+                stage.View.CopyFrom(t.Data.SubView(0, 1));
+                values[i] = (await stage.CopyToHostAsync<float>(0, 1))[0];
+            }
+        return TakePinInputs(inputs, values);
+    }
+
     private static bool ShapesEqual(int[] a, int[] b)
     {
         if (a.Length != b.Length) return false;
@@ -302,10 +388,14 @@ public class InferenceSession : IDisposable, IDeviceSized
                 break;
             }
         }
+        // a spliced If's branch values are part of what the base executor was compiled for
+        string? pinsKey = _pins != null ? Onnx.IfSplice.Key(_pins) : null;
+        if (pinsKey != null && pinsKey != _basePinsKey) differs = true;
         if (!differs) return _executor;
 
         var sig = string.Join("|", inputs.OrderBy(kv => kv.Key)
             .Select(kv => $"{kv.Key}:{string.Join(",", kv.Value.Shape)}"));
+        if (pinsKey != null) sig += "|" + pinsKey;
         if (_shapeExecutors.TryGetValue(sig, out var cached))
         {
             _shapeExecutorLru.Remove(sig);
@@ -345,7 +435,8 @@ public class InferenceSession : IDisposable, IDeviceSized
             if (inputs.TryGetValue(inp.Name, out var t))
                 inp.Shape = t.Shape.ToArray();
 
-        var compiled = new GraphCompiler(_registry) { EnableOptimization = _recompileEnableOptimization }.Compile(graph);
+        var compiled = new GraphCompiler(_registry) { EnableOptimization = _recompileEnableOptimization }
+            .Compile(_pins != null ? Onnx.IfSplice.Resolve(graph, _pins) : graph);   // a spliced If: this run's branch values
         // The recompiled executor must carry the SAME quantized byte-view map as the base executor:
         // quantized weights are session-lifetime GPU buffers (uploaded once at load), and without the
         // map every quantized MatMul/Gather silently falls back to the F32 path against a ShapeOnly
@@ -1177,6 +1268,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         // Avoids scanning 652MB of protobuf twice (was the GPT-2 bottleneck).
         onProgress?.Invoke("parse", 0);
         var parsedModel = Onnx.OnnxParser.Parse(onnxBytes, zeroCopyThreshold: 1024 * 1024);
+        Onnx.IfSplice.SpliceInputConditionedIfs(parsedModel.Graph);   // an If on a graph input (merged decoder) -> both branches at top level
 
         // Resolve external data if provided (models with separate weight files)
         if (externalData != null && Onnx.OnnxLoader.HasExternalData(parsedModel))
@@ -1251,7 +1343,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         // (with optimization off, folding mutates `graph` directly). Used for dynamic-shape recompile.
         var _constSeed = graph.ConstantData != null ? new Dictionary<string, int[]>(graph.ConstantData) : null;
         var _floatSeed = graph.FloatConstantData != null ? new Dictionary<string, float[]>(graph.FloatConstantData) : null;
-        var compiled = new GraphCompiler(registry) { EnableOptimization = enableOptimization }.Compile(graph);
+        var (compiled, loadView, pinNames) = CompileForLoad(registry, graph, enableOptimization);   // loadView: every branch variant (IfSplice)
         onProgress?.Invoke("compile", 100);
 
         // Pass 2: Stream weights to GPU — one tensor at a time, minimal CPU peak.
@@ -1286,7 +1378,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         }
         // Create tensors for optimizer-folded constants that aren't in the weight dictionary.
         // The optimizer adds these as initializers but they have no weight data — fill from ConstantData/FloatConstantData.
-        foreach (var name in compiled.InitializerNames)
+        foreach (var name in loadView.InitializerNames)
         {
             if (gpuWeights.ContainsKey(name)) continue;
             if (constantFloatValues.TryGetValue(name, out var fData))
@@ -1323,6 +1415,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         // Enable dynamic-shape recompilation: a later Run at a different input shape (e.g. a growing
         // decode sequence) recompiles the graph at that shape rather than mis-sizing buffers.
         session.EnableShapeRecompilation(graph, _constSeed, _floatSeed, enableOptimization);
+        session.InitPins(pinNames);
         return session;
     }
 
@@ -1337,6 +1430,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         bool enableOptimization = true)
     {
         onProgress?.Invoke("parse", 0);
+        Onnx.IfSplice.SpliceInputConditionedIfs(parsedModel.Graph);   // an If on a graph input (merged decoder) -> both branches at top level
         var modelInfo = Onnx.OnnxLoader.ExtractModelInfoFromParsed(parsedModel);
         var cpuSmallWeights = new Dictionary<string, float[]>();
         foreach (var init in parsedModel.Graph.Initializers)
@@ -1400,7 +1494,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         // (with optimization off, folding mutates `graph` directly). Used for dynamic-shape recompile.
         var _constSeed = graph.ConstantData != null ? new Dictionary<string, int[]>(graph.ConstantData) : null;
         var _floatSeed = graph.FloatConstantData != null ? new Dictionary<string, float[]>(graph.FloatConstantData) : null;
-        var compiled = new GraphCompiler(registry) { EnableOptimization = enableOptimization }.Compile(graph);
+        var (compiled, loadView, pinNames) = CompileForLoad(registry, graph, enableOptimization);   // loadView: every branch variant (IfSplice)
         onProgress?.Invoke("compile", 100);
 
         cpuSmallWeights = null;
@@ -1424,7 +1518,7 @@ public class InferenceSession : IDisposable, IDeviceSized
                 loaded++;
             }
         }
-        foreach (var name in compiled.InitializerNames)
+        foreach (var name in loadView.InitializerNames)
         {
             if (gpuWeights.ContainsKey(name)) continue;
             if (constantFloatValues.TryGetValue(name, out var fData))
@@ -1461,6 +1555,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         // Enable dynamic-shape recompilation: a later Run at a different input shape (e.g. a growing
         // decode sequence) recompiles the graph at that shape rather than mis-sizing buffers.
         session.EnableShapeRecompilation(graph, _constSeed, _floatSeed, enableOptimization);
+        session.InitPins(pinNames);
         return session;
     }
 
@@ -1528,6 +1623,7 @@ public class InferenceSession : IDisposable, IDeviceSized
 
         onProgress?.Invoke("parse", 0);
         var parsedModel = await Onnx.OnnxParser.ParseFromStreamAsync(stream, streamThreshold, ct).ConfigureAwait(false);
+        Onnx.IfSplice.SpliceInputConditionedIfs(parsedModel.Graph);   // an If on a graph input (merged decoder) -> both branches at top level
 
         var modelInfo = Onnx.OnnxLoader.ExtractModelInfoFromParsed(parsedModel);
         var cpuSmallWeights = new Dictionary<string, float[]>();
@@ -1593,7 +1689,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         // (with optimization off, folding mutates `graph` directly). Used for dynamic-shape recompile.
         var _constSeed = graph.ConstantData != null ? new Dictionary<string, int[]>(graph.ConstantData) : null;
         var _floatSeed = graph.FloatConstantData != null ? new Dictionary<string, float[]>(graph.FloatConstantData) : null;
-        var compiled = new GraphCompiler(registry) { EnableOptimization = enableOptimization }.Compile(graph);
+        var (compiled, loadView, pinNames) = CompileForLoad(registry, graph, enableOptimization);   // loadView: every branch variant (IfSplice)
         onProgress?.Invoke("compile", 100);
 
         cpuSmallWeights = null;
@@ -1630,7 +1726,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         // Diagnostic (VerboseLogging): for each blocked weight, the op-type(s) that force it off the native
         // low-p path — so we can see which op still needs a native low-p kernel to widen the gate.
         var blockingOps = new Dictionary<string, HashSet<string>>();
-        foreach (var node in compiled.Nodes)
+        foreach (var node in loadView.Nodes)   // every branch variant's consumers (IfSplice)
         {
             var ins = node.InputNames;
             for (int oi = 0; oi < ins.Length; oi++)
@@ -1813,7 +1909,7 @@ public class InferenceSession : IDisposable, IDeviceSized
                 "Pass model.onnx_data via CreateFromOnnxStreamAsync(..., externalDataStream:) or CreateFromHubAsync.");
         }
 
-        foreach (var name in compiled.InitializerNames)
+        foreach (var name in loadView.InitializerNames)
         {
             if (gpuWeights.ContainsKey(name)) continue;
             if (constantFloatValues.TryGetValue(name, out var fData))
@@ -1840,7 +1936,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         // Fail loud: every initializer a compiled node reads as a REAL GPU tensor must be uploaded.
         // Missing external data (SpawnScene DAv3: silent null model.onnx_data) used to surface much later as
         // "Tensor '/backbone/Transpose_output_0' not found (needed by Resize) producerOp=NONE".
-        AssertGpuConsumedInitializersUploaded(compiled, gpuWeights);
+        AssertGpuConsumedInitializersUploaded(loadView, gpuWeights);
 
         onProgress?.Invoke("upload", 100);
 
@@ -1857,6 +1953,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         // Enable dynamic-shape recompilation: a later Run at a different input shape (e.g. a growing
         // decode sequence) recompiles the graph at that shape rather than mis-sizing buffers.
         session.EnableShapeRecompilation(graph, _constSeed, _floatSeed, enableOptimization);
+        session.InitPins(pinNames);
         return session;
     }
 
@@ -2953,6 +3050,7 @@ public class InferenceSession : IDisposable, IDeviceSized
     /// (dynamic-shape models such as autoregressive decoders).</summary>
     public Dictionary<string, Tensor> Run(Dictionary<string, Tensor> inputs)
     {
+        inputs = TakePinInputsSync(inputs);
         var exec = ResolveExecutor(inputs);
         BeforeRun(exec, inputs);
         var result = exec.Run(inputs);
@@ -3077,6 +3175,7 @@ public class InferenceSession : IDisposable, IDeviceSized
     /// compile-time shape.</summary>
     public async Task<Dictionary<string, Tensor>> RunAsync(Dictionary<string, Tensor> inputs)
     {
+        inputs = await TakePinInputsAsync(inputs);
         var exec = ResolveExecutor(inputs);
         exec.SkipCompletionWait = SkipCompletionWait;
         BeforeRun(exec, inputs);
@@ -3213,6 +3312,7 @@ public class InferenceSession : IDisposable, IDeviceSized
     {
         if (_decodeCache == null)
             throw new InvalidOperationException("Call EnableGGUFDecode(cache) before RunDecodeStepAsync.");
+        inputs = await TakePinInputsAsync(inputs);
         var exec = ResolveExecutor(inputs);
         exec.DecodeKVCache = _decodeCache;
         exec.ConvStateCache = _convStateCache;   // LFM2 short-conv history (null for pure-attention models)

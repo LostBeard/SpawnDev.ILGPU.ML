@@ -4,6 +4,8 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **Merged decoders run as plain graphs, weights once** (audit V13): an ONNX `If` whose condition is a graph input (Optimum's`n  `decoder_model_merged.onnx`, `use_cache_branch`) is spliced at load into both branches at top level; `InferenceSession.SetInputValue` /`n  `BranchInputs` pick the branch on the host and each value runs its own compiled graph over the shared weights. Whisper-tiny on CUDA: logits bitwise`n  identical to the two-file pair over a prefill + 30 steps, 29.4 vs 29.9 ms/step (through the If it was +21% and rebuilt the branch plan every`n  step). `SpeechRecognitionPipeline` takes a merged decoder (`UsesMergedDecoder`); the Whisper demo loads one decoder file instead of two`n  (~113 MB less to download and keep on the GPU). The merged file is mirrored on models.spawndev.com.
+
 ## 5.8.52 - 2026-12-01 - Constant-node tensors stream
 
 - Full gate 8219/0/711 at 306e393c (SpawnDev.ILGPU 5.4.62).

@@ -120,6 +120,61 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// Audit V13: the MERGED decoder (<c>decoder_model_merged.onnx</c>, one file, the weights once) must give the same transcript as the two-file
+    /// pair it replaces (<c>decoder_model</c> + <c>decoder_with_past_model</c>, every weight stored twice). The merged file is one If on
+    /// <c>use_cache_branch</c>, spliced by the loader into two top-level graphs over shared weights; the pipeline sets the branch on the host
+    /// (prefill false, steps true). Loaded through the STREAM loader, as the demo's hub load is. MEASURED on CUDA (whisper-harness): logits
+    /// bitwise identical over a prefill and 30 steps, same step time. Here: the exact transcript, every lane.
+    /// </summary>
+    [TestMethod(Timeout = 900000, Category = "HeavyModel")]
+    public async Task Pipeline_Whisper_MergedDecoder_MatchesTwoFileDecoder() => await RunTest(async accelerator =>
+    {
+        var assets = GetHttpClient();
+        if (assets == null) throw new UnsupportedTestException("HttpClient not available");
+        var samples = WavDecoder.DecodeWavFile(await assets.GetByteArrayAsync("test-audio/librivox-public-domain.wav"))
+            ?? throw new Exception("could not decode test-audio/librivox-public-domain.wav");
+
+        using var http = CreateHuggingFaceHttpClient();
+        var hf = new HuggingFaceClient(http);
+        var repo = ModelHub.KnownModels.WhisperTiny;
+        async Task<byte[]> Get(string file) => await InferenceSession.DownloadBytesChunkedAsync(http, HuggingFaceClient.GetDownloadUrl(repo, file));
+        var encoderBytes = await Get("onnx/encoder_model.onnx");
+        var tokenizerJson = Encoding.UTF8.GetString(await hf.DownloadFileAsync(repo, "tokenizer.json"));
+
+        string twoFile, merged;
+        {
+            var decoderBytes = await Get("onnx/decoder_model.onnx");
+            var withPastBytes = await Get("onnx/decoder_with_past_model.onnx");
+            using var enc = InferenceSession.CreateFromFile(accelerator, encoderBytes);
+            using var dec = InferenceSession.CreateFromFile(accelerator, decoderBytes);
+            using var past = InferenceSession.CreateFromFile(accelerator, withPastBytes);
+            using var pipeline = new SpeechRecognitionPipeline(enc, dec, accelerator, past);
+            pipeline.LoadTokenizer(tokenizerJson);
+            twoFile = ((await pipeline.TranscribeAsync(samples, 16000)).Text ?? "").Trim();
+        }
+        {
+            var mergedBytes = await Get(ModelHub.KnownFiles.OnnxDecoderModelMerged);
+            using var enc = InferenceSession.CreateFromFile(accelerator, encoderBytes);
+            using var dec = await InferenceSession.CreateFromOnnxStreamAsync(accelerator, new MemoryStream(mergedBytes, writable: false));
+            if (!dec.BranchInputs.Contains("use_cache_branch"))
+                throw new Exception($"the merged decoder's If was not spliced: BranchInputs = [{string.Join(",", dec.BranchInputs)}]");
+            using var pipeline = new SpeechRecognitionPipeline(enc, dec, accelerator);
+            if (!pipeline.UsesMergedDecoder || !pipeline.UsesKVCache)
+                throw new Exception("the pipeline did not take the merged-decoder KV path, so this test proves nothing");
+            pipeline.LoadTokenizer(tokenizerJson);
+            SpawnDev.ILGPU.ML.Operators.IfOperator.ResetBranchCensus();
+            var result = await pipeline.TranscribeAsync(samples, 16000);
+            merged = (result.Text ?? "").Trim();
+            int ifRuns = SpawnDev.ILGPU.ML.Operators.IfOperator.ThenBranchCount + SpawnDev.ILGPU.ML.Operators.IfOperator.ElseBranchCount;
+            if (ifRuns != 0) throw new Exception($"the If ran {ifRuns} time(s) during the transcription: the splice did not take");
+            Console.WriteLine($"[Benchmark] Whisper merged [{accelerator.AcceleratorType}]: prefill {result.PrefillMs:F0}ms, {result.DecodeSteps} steps {result.DecodeStepsMs:F0}ms");
+        }
+        if (twoFile.Length == 0) throw new Exception("the two-file reference transcript is empty");
+        if (merged != twoFile) throw new Exception($"merged decoder transcript differs:\n  two-file: \"{twoFile}\"\n  merged  : \"{merged}\"");
+        return $"merged decoder == two-file pair: \"{merged}\" ({BackendName})";
+    });
+
+    /// <summary>
     /// The KV-cache decoder must be an OPTIMISATION, not a second implementation with its own answers.
     /// <c>SpeechRecognitionPipeline</c> takes an optional <c>decoder_with_past</c> session and switches to
     /// <c>DecodeWithKVCacheAsync</c>, a genuinely different code path: without it every step re-feeds the

@@ -166,7 +166,16 @@ public class SpeechRecognitionPipeline : IDisposable
     }
 
     /// <summary>True when a with-past decoder was supplied, so decoding is O(n) rather than O(n^2).</summary>
-    public bool UsesKVCache => _decoderWithPastSession != null;
+    public bool UsesKVCache => _decoderWithPastSession != null || _merged;
+
+    /// <summary>
+    /// The decoder is a MERGED export (<c>decoder_model_merged.onnx</c>): one file, one copy of the weights, whose <c>use_cache_branch</c> input the
+    /// session splices (<see cref="InferenceSession.BranchInputs"/>). It serves as both the prefill decoder (false) and the with-past decoder
+    /// (true), MEASURED bitwise-identical to the two-file pair at the same speed (Plans/merged-decoder-if-splice-2026-12-01.md).
+    /// </summary>
+    public bool UsesMergedDecoder => _merged;
+    private bool _merged => _decoderWithPastSession == null && _decoderSession.BranchInputs.Contains(UseCacheBranch);
+    private const string UseCacheBranch = "use_cache_branch";
 
     /// <param name="decoderWithPastSession">
     /// Optional `decoder_with_past_model.onnx`. Without it every step re-feeds the WHOLE token sequence and
@@ -319,7 +328,7 @@ public class SpeechRecognitionPipeline : IDisposable
 
         double prefillMs = 0, stepsMs = 0, stepSetupMs = 0, stepRunMs = 0, stepArgmaxMs = 0;
         int decodeSteps = 0;
-        if (_decoderWithPastSession != null)
+        if (UsesKVCache)
         {
             (prefillMs, stepsMs, decodeSteps, stepSetupMs, stepRunMs, stepArgmaxMs) = await DecodeWithKVCacheAsync(tokens, encoderHidden, argmax);
         }
@@ -409,7 +418,8 @@ public class SpeechRecognitionPipeline : IDisposable
     private async Task<(double PrefillMs, double StepsMs, int Steps, double SetupMs, double RunMs, double ArgmaxMs)> DecodeWithKVCacheAsync(
         List<int> tokens, Tensor encoderHidden, GpuArgMax argmax)
     {
-        var withPast = _decoderWithPastSession!;
+        var withPast = _decoderWithPastSession ?? _decoderSession;   // a merged decoder is both (UsesMergedDecoder)
+        if (_merged) _decoderSession.SetInputValue(UseCacheBranch, false);
 
         // ── Prefill: the whole prompt, once, on the plain decoder. ──
         var prefillSw = Stopwatch.StartNew();
@@ -439,6 +449,9 @@ public class SpeechRecognitionPipeline : IDisposable
                 past["past_key_values." + name.Substring("present.".Length)] = prefill[name];
 
         // ── Steps 1..n: one token at a time. ──
+        if (_merged) _decoderSession.SetInputValue(UseCacheBranch, true);
+        // the ids input: the step graph's one input that is not a past tensor (a merged session's InputNames describe its prefill variant)
+        var idsName = withPast.InputNames.First(n => !n.StartsWith("past_key_values.", StringComparison.Ordinal));
         var stepsSw = Stopwatch.StartNew();
         int stepsRun = 0;
         double setupMs = 0, runMs = 0, argmaxMs = 0;
@@ -453,12 +466,7 @@ public class SpeechRecognitionPipeline : IDisposable
             var setupSw = Stopwatch.StartNew();
             var stepIds = new[] { (float)nextToken };
             using var idsBuf = _accelerator.Allocate1D(stepIds);
-            var inputs = new Dictionary<string, Tensor>();
-            foreach (var name in withPast.InputNames)
-            {
-                if (past.TryGetValue(name, out var t)) inputs[name] = t;
-                else inputs[name] = new Tensor(idsBuf.View, new[] { 1, 1 });   // input_ids
-            }
+            var inputs = new Dictionary<string, Tensor>(past) { [idsName] = new Tensor(idsBuf.View, new[] { 1, 1 }) };
             setupSw.Stop();
             setupMs += setupSw.Elapsed.TotalMilliseconds;
 
@@ -481,8 +489,10 @@ public class SpeechRecognitionPipeline : IDisposable
 
             // Roll the DECODER entries forward. The encoder entries are deliberately left untouched: this
             // graph does not re-emit them, and they never change.
+            // ⚠️ A merged decoder's with-past branch returns 1-element PLACEHOLDERS for present.*.encoder.* (both branches must declare the same
+            // outputs): rolling those forward replaced the cross-attention past with one float and broke the next step.
             foreach (var name in withPast.OutputNames)
-                if (name.StartsWith("present.", StringComparison.Ordinal))
+                if (name.StartsWith("present.", StringComparison.Ordinal) && !(_merged && name.Contains(".encoder.", StringComparison.Ordinal)))
                     past["past_key_values." + name.Substring("present.".Length)] = outputs[name];
         }
         stepsSw.Stop();

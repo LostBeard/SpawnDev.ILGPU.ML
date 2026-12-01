@@ -78,6 +78,14 @@ public class OnnxTensorProto
     public long[] Dims { get; set; } = Array.Empty<long>();
     public int DataType { get; set; }
 
+    /// <summary>A shallow copy under another name (the data arrays and stream offsets are shared, not copied).</summary>
+    internal OnnxTensorProto CloneWithName(string name)
+    {
+        var c = (OnnxTensorProto)MemberwiseClone();
+        c.Name = name;
+        return c;
+    }
+
     /// <summary>Raw tensor data (most common storage format). Little-endian, fixed-width.</summary>
     public byte[]? RawData { get; set; }
 
