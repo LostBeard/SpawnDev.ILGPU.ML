@@ -23,6 +23,7 @@ public abstract partial class MLTestBase
             (19, "FP8E5M2", Fp8Bytes(n, b => (b & 0x7C) != 0x7C), null!),
             (18, "FP8E4M3FNUZ", Fp8Bytes(n, b => b != 0x80), null!),
             (20, "FP8E5M2FNUZ", Fp8Bytes(n, b => b != 0x80), null!),
+            (2, "UINT8", Fp8Bytes(n, _ => true), null!),            // UINT8 streams since SpawnDev.ILGPU 5.4.62
         };
         for (int c = 1; c < cases.Length; c++)
         {
@@ -32,6 +33,7 @@ public abstract partial class MLTestBase
                 17 => raw.Select(b => (float)Float8E4M3.FromRawBits(b)).ToArray(),
                 19 => raw.Select(b => (float)Float8E5M2.FromRawBits(b)).ToArray(),
                 18 => raw.Select(b => SpawnDev.ILGPU.ML.Onnx.Fp8Fnuz.E4M3FnuzToFloat(b)).ToArray(),
+                2 => raw.Select(b => (float)b).ToArray(),
                 _ => raw.Select(b => SpawnDev.ILGPU.ML.Onnx.Fp8Fnuz.E5M2FnuzToFloat(b)).ToArray(),
             };
         }
@@ -59,7 +61,7 @@ public abstract partial class MLTestBase
                 { failures.Add($"{name}: element {i} (raw 0x{raw[dtype == 16 ? 2 * i : i]:X2}) got {got[i]}, want {want[i]}"); break; }
         }
         if (failures.Count > 0) throw new Exception(string.Join(" | ", failures));
-        return $"BFLOAT16 + 4 FP8 initializers streamed by the parser and loaded exactly ({BackendName})";
+        return $"BFLOAT16 + 4 FP8 + UINT8 initializers streamed by the parser and loaded exactly ({BackendName})";
     });
 
     private static byte[] Bytes16(IEnumerable<ushort> values) { var l = new List<byte>(); foreach (var v in values) { l.Add((byte)v); l.Add((byte)(v >> 8)); } return l.ToArray(); }

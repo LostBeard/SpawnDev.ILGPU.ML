@@ -4,6 +4,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **UINT8 ONNX initializers stream** (audit V3; SpawnDev.ILGPU 5.4.62): quantised uint8 weights go to the device like int8, no longer through RawData on the managed heap.
+  Blocked until now by two ILGPU bugs found here: `PrecisionConvert<byte>` converted signed (255 -> -1; fixed in 5.4.61) and a WebGPU byte view loaded
+  sign-extended (255 -> 4294967295; fixed in 5.4.62).
+
 - **`GpuWeights`: odd byte sizes stream** (audit V12): a tensor whose bytes are not whole words (an odd-count bf16 / f16, U8 / F8 bytes) streamed nothing; now
   the whole-word prefix streams (JS -> GPU in a browser) and only the last 1-3 bytes are a host write. `UploadAsync` copies `count` elements, not the whole buffer.
 

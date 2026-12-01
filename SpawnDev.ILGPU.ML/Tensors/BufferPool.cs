@@ -1,4 +1,4 @@
-﻿using System.IO;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using ILGPU;
@@ -1385,11 +1385,11 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
         // a rounding difference. uint8 keeps materialising, exactly as before, until that lowering is fixed
         // in ILGPU - claiming a dtype this path decodes wrongly is worse than not claiming it.
         int srcElemBytes = dataType switch { 1 => 4, 10 => 2, 16 => 2, 17 => 1, 19 => 1, 18 => 1, 20 => 1,
-                                             3 => 1, _ => 0 };
+                                             3 => 1, 2 => 1, _ => 0 };
         if (srcElemBytes == 0)
             throw new NotSupportedException(
                 $"Streaming load supports FLOAT32 (1), FLOAT16 (10), BFLOAT16 (16), FLOAT8E4M3 (17), " +
-                $"FLOAT8E5M2 (19), FLOAT8E4M3FNUZ (18), FLOAT8E5M2FNUZ (20) and INT8 (3) raw_data; " +
+                $"FLOAT8E5M2 (19), FLOAT8E4M3FNUZ (18), FLOAT8E5M2FNUZ (20), INT8 (3) and UINT8 (2) raw_data; " +
                 $"got dtype " +
                 $"{dataType} for '{name}'. " +
                 "Load this model via CreateFromOnnx(byte[]).");
@@ -1418,7 +1418,7 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
         // every weight through .NET (Captain 2026-07-05). Works on all backends (browser gets true zero-copy;
         // desktop streams managed into the Half buffer, still a GPU convert not a CPU one).
         // FNUZ (18/20) has no ILGPU type - managed decode. int8/uint8 map straight onto sbyte/byte.
-        bool hasNativeType = dataType is 10 or 16 or 17 or 19 or 3;
+        bool hasNativeType = dataType is 10 or 16 or 17 or 19 or 3 or 2;
         if (hasNativeType && byteLength == (long)count * srcElemBytes && !DisableJsZeroCopyWeights)
         {
             // Every low-p float dtype takes the SAME shape: stream the raw bytes into a native temp of the
@@ -1436,6 +1436,9 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
                 // ⚠️ SIGNEDNESS IS THE WHOLE POINT of keeping these separate: reading an INT8 -1 (0xFF) as
                 // a byte gives 255, and a quantised weight off by 256 is not subtly wrong, it is noise.
                 case 3: await StreamLowPUpcastAsync<sbyte>(stream, buffer, count, ct).ConfigureAwait(false); break;
+                // UINT8 since SpawnDev.ILGPU 5.4.62: PrecisionConvert keeps an unsigned T's sign (5.4.61) and WebGPU loads a byte view zero-extended (5.4.62);
+                // before, 255 came back as -1 (and 4294967295 on WebGPU with 5.4.61)
+                case 2: await StreamLowPUpcastAsync<byte>(stream, buffer, count, ct).ConfigureAwait(false); break;
                 default: throw new NotSupportedException($"no streaming branch for dtype {dataType} ('{name}')");
             }
             // The convert dispatch READS halfTmp, so halfTmp must survive until the convert runs. A per-weight

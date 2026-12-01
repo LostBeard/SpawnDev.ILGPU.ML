@@ -182,6 +182,8 @@ public abstract partial class MLTestBase
             // 255, and a quantised weight off by 256 is not subtly wrong - it is noise. -128/127 pin the
             // ends of the range where a sign error shows up largest.
             (3,  "INT8",     new[] { -1f, 127f, -128f, 0f },    v => EncodeRaw(3, v)),
+            // UINT8 since SpawnDev.ILGPU 5.4.62 (255 came back as -1, then 4294967295 on WebGPU). 255 / 128 pin the top half of the range.
+            (2,  "UINT8",    new[] { 0f, 255f, 128f, 1f },      v => EncodeRaw(2, v)),
             // ⚠️ UINT8 (2) is deliberately ABSENT. It was claimed briefly and this very test caught it
             // returning 255 as -1 - the convert lowers as signed, wrapping the top half of the range. It
             // materialises instead, so nothing is wrong today; when the lowering is fixed in ILGPU, add
@@ -217,7 +219,7 @@ public abstract partial class MLTestBase
                                 string.Join(" | ", failures));
 
         Console.WriteLine($"[DType] all {cases.Length} claimed streaming dtypes load exactly "
-                        + "(1,10,16,17,19,3)");
+                        + "(1,10,16,17,19,3,2)");
     });
 
     /// <summary>

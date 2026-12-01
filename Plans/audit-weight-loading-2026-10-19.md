@@ -209,7 +209,8 @@ STATUS 2026-11-29 (Tuvok; re-read of the code, line numbers as of that day):
   is signed on Cuda / OpenCL / WebGPU (255 -> -1; a plain (float) cast is correct; float.CreateTruncating<byte> fails to compile). Claim uint8 when it is fixed.
 - V9 FIXED 2026-11-30 (default layout): RNN + GRU on the accelerator (RecurrentKernels.RnnStep / GruStep), LSTM already; the host path (and its weight cache)
   only for layout = 1. Recurrent_* vs ORT + Op_* on Cuda / OpenCL / CPU / WebGPU / WebGL 32/32, red-checked.
-- OPEN: V3 remainder (uint8 / int / bool / Constant nodes), V7 (ILGPU 4-byte gate),
+- V3: UINT8 FIXED 2026-11-30 on SpawnDev.ILGPU 5.4.62 (both ILGPU bugs fixed by Data); DType_ + OnnxStream_LowPInitializers 32/32 on five lanes.
+- OPEN: V3 remainder (int32 / int64 / bool / Constant nodes), V7 (ILGPU 4-byte gate),
   V8 (DepthEstimationPipeline.CreateFromHubAsync FetchBytesAsync + MemoryStream), V13 (Whisper both decoders).
 
 Demo-reachable and confirmed managed-heap weight loads: V5 (54.2 MB vocoder), V6 (12.8 MB YOLOv8n), plus tiny BlazeFace and the Inspector local-file path. Latent but real library defects that would take whole models through the heap on files the demo does not use today: V1 (GGUF non-quantized), V2 (external-data ONNX), V3 (bf16/fp8/uint8/int/BOOL initializers), V7 (4-byte gate), V4 (Gemma4 mmproj), V8, V9. All large-model demo paths (FLUX.2, FLUX 3, TRELLIS.2, SkinTokens, SD Turbo, RMBG, CLIP, Whisper, Kokoro, ZipVoice enc/dec, Depth, GGUF chat) are JS->GPU by construction, subject to the unmeasured items in section 3.
