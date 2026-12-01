@@ -70,6 +70,58 @@ public abstract partial class MLTestBase
         return $"BFLOAT16 + 4 FP8 + UINT8 + INT32 / INT64 / BOOL initializers streamed by the parser and loaded exactly ({BackendName})";
     });
 
+/// <summary>
+    /// Audit V3, Constant nodes (2026-12-01): a big Constant node's value tensor streams like an initializer. The stream parser field-walks the node,
+    /// gives the tensor a stream offset and turns the Constant into an initializer of the same name; the session gets its exact values. Y = X + W with
+    /// W from a 128-element Constant, X = 0, per dtype (FLOAT, FLOAT16, INT64, BOOL); the last case also lists W as a graph output (an initializer
+    /// that is itself an output). Every backend.
+    /// </summary>
+    [TestMethod]
+    public async Task OnnxStream_ConstantNodeTensors_StreamAndLoadExactly() => await RunTest(async accelerator =>
+    {
+        const int n = 128;
+        var f = Enumerable.Range(0, n).Select(i => (i - 50) * 0.375f).ToArray();
+        var cases = new (int DType, string Name, byte[] Raw, float[] Want, bool WOut)[]
+        {
+            (1, "FLOAT", f.SelectMany(BitConverter.GetBytes).ToArray(), f, false),
+            (10, "FLOAT16", f.SelectMany(v => BitConverter.GetBytes(BitConverter.HalfToUInt16Bits((System.Half)v))).ToArray(), f.Select(v => (float)(System.Half)v).ToArray(), false),
+            (7, "INT64", Enumerable.Range(0, n).SelectMany(i => BitConverter.GetBytes((long)(i * 31 - 999))).ToArray(), Enumerable.Range(0, n).Select(i => (float)(i * 31 - 999)).ToArray(), false),
+            (9, "BOOL", Enumerable.Range(0, n).Select(i => (byte)(i % 3)).ToArray(), Enumerable.Range(0, n).Select(i => i % 3 != 0 ? 1f : 0f).ToArray(), false),
+            (1, "FLOAT, W also a graph output", f.SelectMany(BitConverter.GetBytes).ToArray(), f, true),
+        };
+        var failures = new List<string>();
+        using var xBuf = accelerator.Allocate1D(new float[n]);
+        async Task<float[]> Read(Tensor t)
+        {
+            using var copy = accelerator.Allocate1D<float>(n);
+            copy.View.CopyFrom(t.Data.SubView(0, n));
+            return await copy.CopyToHostAsync<float>(0, n);
+        }
+        foreach (var (dtype, name, raw, want, wOut) in cases)
+        {
+            var model = AddModelWithInitializer(dtype, raw, n, asConstant: true, wIsOutput: wOut);
+            using (var probe = new MemoryStream(model, writable: false))
+            {
+                var parsed = await SpawnDev.ILGPU.ML.Onnx.OnnxParser.ParseFromStreamAsync(probe, 1024 * 1024);
+                var w = parsed.Graph.Initializers.SingleOrDefault(t => t.Name == "W");
+                if (w == null || w.RawData != null || w.RawDataStreamOffset < 0 || parsed.Graph.Nodes.Any(nd => nd.OpType == "Constant"))
+                { failures.Add($"{name}: the Constant was not streamed ({(w == null ? "no initializer W" : $"RawData {(w.RawData == null ? "null" : w.RawData.Length + " B")}, offset {w.RawDataStreamOffset}")}, {parsed.Graph.Nodes.Count(nd => nd.OpType == "Constant")} Constant node(s) left)"); continue; }
+            }
+            using var ms = new MemoryStream(model, writable: false);
+            using var session = await InferenceSession.CreateFromOnnxStreamAsync(accelerator, ms);
+            var outputs = await session.RunAsync(new Dictionary<string, Tensor> { ["X"] = new Tensor(xBuf.View, new[] { n }) });
+            var got = await Read(outputs["Y"]);
+            for (int i = 0; i < n; i++) if (got[i] != want[i]) { failures.Add($"{name}: Y[{i}] got {got[i]}, want {want[i]}"); break; }
+            if (wOut)
+            {
+                if (!outputs.TryGetValue("W", out var wt)) failures.Add($"{name}: no W output");
+                else { var gw = await Read(wt); for (int i = 0; i < n; i++) if (gw[i] != want[i]) { failures.Add($"{name}: W[{i}] got {gw[i]}, want {want[i]}"); break; } }
+            }
+        }
+        if (failures.Count > 0) throw new Exception(string.Join(" | ", failures));
+        return $"Constant-node FLOAT / FLOAT16 / INT64 / BOOL tensors streamed and loaded exactly, incl. one that is a graph output ({BackendName})";
+    });
+
     private static byte[] Bytes16(IEnumerable<ushort> values) { var l = new List<byte>(); foreach (var v in values) { l.Add((byte)v); l.Add((byte)(v >> 8)); } return l.ToArray(); }
 
     // n fp8 bytes walking the code space (both signs), skipping the encodings `ok` rejects (NaN / inf)
@@ -81,7 +133,7 @@ public abstract partial class MLTestBase
     }
 
     // ---- a minimal ONNX ModelProto: input X float[n], initializer W (dtype, raw bytes), Y = Add(X, W), opset 13 ----
-    private static byte[] AddModelWithInitializer(int dtype, byte[] raw, int n)
+    private static byte[] AddModelWithInitializer(int dtype, byte[] raw, int n, bool asConstant = false, bool wIsOutput = false)
     {
         static void Varint(List<byte> o, ulong v) { while (v >= 0x80) { o.Add((byte)(v | 0x80)); v >>= 7; } o.Add((byte)v); }
         static void Tag(List<byte> o, int field, int wire) => Varint(o, (ulong)((field << 3) | wire));
@@ -96,7 +148,16 @@ public abstract partial class MLTestBase
         });
         var tensor = Msg(t => { Int(t, 1, n); Int(t, 2, dtype); Str(t, 8, "W"); Bytes(t, 9, raw); });      // dims, data_type, name, raw_data (in that order)
         var node = Msg(nd => { Str(nd, 1, "X"); Str(nd, 1, "W"); Str(nd, 2, "Y"); Str(nd, 3, "add"); Str(nd, 4, "Add"); });
-        var graph = Msg(g => { Bytes(g, 1, node); Str(g, 2, "g"); Bytes(g, 5, tensor); Bytes(g, 11, ValueInfo("X")); Bytes(g, 12, ValueInfo("Y")); });
+        // W as a Constant node instead of an initializer: attribute { name: value, t: tensor, type: TENSOR (4) }
+        var constNode = Msg(nd => { Str(nd, 2, "W"); Str(nd, 3, "w_const"); Str(nd, 4, "Constant"); Bytes(nd, 5, Msg(a => { Str(a, 1, "value"); Bytes(a, 5, tensor); Int(a, 20, 4); })); });
+        var graph = Msg(g =>
+        {
+            if (asConstant) Bytes(g, 1, constNode);
+            Bytes(g, 1, node); Str(g, 2, "g");
+            if (!asConstant) Bytes(g, 5, tensor);
+            Bytes(g, 11, ValueInfo("X")); Bytes(g, 12, ValueInfo("Y"));
+            if (wIsOutput) Bytes(g, 12, ValueInfo("W"));
+        });
         return Msg(m => { Int(m, 1, 8); Bytes(m, 7, graph); Bytes(m, 8, Msg(op => { Str(op, 1, ""); Int(op, 2, 13); })); });
     }
 }

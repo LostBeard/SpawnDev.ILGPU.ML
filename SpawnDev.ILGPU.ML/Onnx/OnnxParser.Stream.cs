@@ -85,9 +85,9 @@ public static partial class OnnxParser
             {
                 case 1:                                                                    // node (repeated)
                 {
-                    int len = checked((int)await r.ReadVarintAsync().ConfigureAwait(false));
-                    var bytes = await r.ReadBytesAsync(len).ConfigureAwait(false);
-                    graph.Nodes.Add(ParseNodeFromBytes(bytes));
+                    long len = (long)await r.ReadVarintAsync().ConfigureAwait(false);
+                    // field-walked so a Constant's big value tensor gets a stream offset (audit V3 Constant nodes)
+                    graph.Nodes.Add(await ParseNodeFromStreamAsync(r, len).ConfigureAwait(false));
                     break;
                 }
                 case 2: graph.Name = await r.ReadStringAsync().ConfigureAwait(false); break;  // name
@@ -121,8 +121,109 @@ public static partial class OnnxParser
                 default: await r.SkipFieldAsync(wire).ConfigureAwait(false); break;
             }
         }
+        HoistStreamedConstants(graph);
         graph.NormalizeAttributeConstants();
         return graph;
+    }
+
+    // An attribute up to this size is read whole and parsed from bytes (every name / int / float / ints attribute of an ordinary node); a bigger one is
+    // field-walked. 64 bytes because the stream rule is by ELEMENTS (>64 of a streamable dtype), and a 1-byte dtype's 65 elements are 65 bytes.
+    private const int AttributeWalkBytes = 64;
+
+    /// <summary>
+    /// Field-walk one NodeProto (audit V3, Constant nodes, 2026-12-01). A big Constant's value tensor went into the managed heap with the node
+    /// bytes (the whole node was read and parsed from a byte[]). Attributes up to <see cref="AttributeWalkBytes"/> still parse from bytes; a bigger one is
+    /// walked, its <c>t</c> (TensorProto) through the same walker the initializers use (<see cref="ParseInitializerFromStreamAsync"/>, so the same
+    /// stream / materialise rule: >64 elements of a streamable dtype get an offset), every other field copied verbatim and parsed by the byte parser.
+    /// </summary>
+    private static async Task<OnnxNodeProto> ParseNodeFromStreamAsync(StreamProtoReader r, long len)
+    {
+        long end = r.Position + len;
+        var node = new OnnxNodeProto();
+        while (r.Position < end)
+        {
+            var (field, wire) = await r.ReadTagAsync().ConfigureAwait(false);
+            switch (field)
+            {
+                case 1: node.Inputs.Add(await r.ReadStringAsync().ConfigureAwait(false)); break;
+                case 2: node.Outputs.Add(await r.ReadStringAsync().ConfigureAwait(false)); break;
+                case 3: node.Name = await r.ReadStringAsync().ConfigureAwait(false); break;
+                case 4: node.OpType = await r.ReadStringAsync().ConfigureAwait(false); break;
+                case 5:
+                {
+                    long aLen = (long)await r.ReadVarintAsync().ConfigureAwait(false);
+                    node.Attributes.Add(aLen <= AttributeWalkBytes
+                        ? ParseAttributeFromBytes(await r.ReadBytesAsync(checked((int)aLen)).ConfigureAwait(false))
+                        : await ParseLargeAttributeFromStreamAsync(r, aLen).ConfigureAwait(false));
+                    break;
+                }
+                case 7: node.Domain = await r.ReadStringAsync().ConfigureAwait(false); break;
+                default: await r.SkipFieldAsync(wire).ConfigureAwait(false); break;
+            }
+        }
+        return node;
+    }
+
+    private static async Task<OnnxAttributeProto> ParseLargeAttributeFromStreamAsync(StreamProtoReader r, long len)
+    {
+        long end = r.Position + len;
+        var rest = new List<byte>();
+        OnnxTensorProto? t = null;
+        static void Varint(List<byte> o, ulong v) { while (v >= 0x80) { o.Add((byte)(v | 0x80)); v >>= 7; } o.Add((byte)v); }
+        while (r.Position < end)
+        {
+            var (field, wire) = await r.ReadTagAsync().ConfigureAwait(false);
+            if (field == 5 && wire == 2)                                               // t (TensorProto): walked, big data gets a stream offset
+            {
+                long tLen = (long)await r.ReadVarintAsync().ConfigureAwait(false);
+                t = await ParseInitializerFromStreamAsync(r, tLen, 0).ConfigureAwait(false);
+                continue;
+            }
+            Varint(rest, (ulong)((field << 3) | wire));                                // any other field: copied as is, parsed by the byte parser below
+            switch (wire)
+            {
+                case 0: Varint(rest, await r.ReadVarintAsync().ConfigureAwait(false)); break;
+                case 1: rest.AddRange(await r.ReadBytesAsync(8).ConfigureAwait(false)); break;
+                case 2:
+                {
+                    long l = (long)await r.ReadVarintAsync().ConfigureAwait(false);
+                    Varint(rest, (ulong)l);
+                    rest.AddRange(await r.ReadBytesAsync(checked((int)l)).ConfigureAwait(false));
+                    break;
+                }
+                case 5: rest.AddRange(await r.ReadBytesAsync(4).ConfigureAwait(false)); break;
+                default: throw new InvalidDataException($"ONNX attribute field {field}: unsupported wire type {wire}");
+            }
+        }
+        var attr = ParseAttributeFromBytes(rest.ToArray());
+        if (t != null) attr.T = t;
+        return attr;
+    }
+
+    /// <summary>
+    /// A Constant whose value tensor got a stream offset becomes an initializer of the same name (ONNX treats the two alike). Other code reads a
+    /// Constant's value on the host (<c>ToFloatArray</c>: constant folding, the optimizer, the compiler); a streamed tensor has no host bytes there, so it
+    /// must only be seen as an initializer, which every path already loads from its stream offset. Only top-level, default-domain Constants with
+    /// one output; small (≤64 element) ones never get an offset and stay nodes.
+    /// </summary>
+    private static void HoistStreamedConstants(OnnxGraphProto graph)
+    {
+        for (int i = 0; i < graph.Nodes.Count; i++)
+        {
+            var node = graph.Nodes[i];
+            if (node.OpType != "Constant" || node.Domain is not ("" or "ai.onnx") || node.Outputs.Count != 1) continue;
+            var t = node.Attributes.FirstOrDefault(a => a.Name == "value")?.T;
+            if (t == null || t.RawDataStreamOffset < 0) continue;
+            t.Name = node.Outputs[0];
+            graph.Initializers.Add(t);
+            graph.Nodes.RemoveAt(i--);
+        }
+    }
+
+    private static OnnxAttributeProto ParseAttributeFromBytes(byte[] bytes)
+    {
+        var r = new ProtobufReader(bytes);
+        return ParseAttributeProto(ref r);
     }
 
     /// <summary>
