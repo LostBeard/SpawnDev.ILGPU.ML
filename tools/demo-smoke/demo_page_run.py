@@ -111,6 +111,23 @@ PAGES = {
         "loading": "!!q('.loading')",
         "result": "answer shown",
     },
+    # Speech to text: the page's default is "Upload Audio". The deployed LibriSpeech clip is handed to the InputFile as a File (DataTransfer),
+    # which loads the model on first use and transcribes. Done = the transcript names "Bertie" (the clip's speaker addresses him), so a garbled
+    # transcript is a failure, not a pass. The page reports a failure as "Error: ..." in the transcript box.
+    "whisper": {
+        "steps": [("!!document.querySelector('input.file-input')",
+                   "(async () => { const r = await fetch('test-audio/librispeech-1089_1089-134686-0003.wav'); const f = new File([await r.blob()], "
+                   "'librispeech-0003.wav', { type: 'audio/wav' }); const dt = new DataTransfer(); dt.items.add(f); const i = document.querySelector("
+                   "'input.file-input'); i.files = dt.files; i.dispatchEvent(new Event('change', { bubbles: true })); return 1; })()")],
+        "text": "((q('.model-progress') || {}).innerText || '') + ' | ' + ((q('.transcribing-text') || {}).textContent || '')",
+        "bar": "q('.mp-fill') ? q('.mp-fill').style.width : null",
+        "error": "/^\\s*Error:/.test((q('.transcription-text') || {}).textContent || '') ? q('.transcription-text').textContent : null",
+        "running": MODEL_LOADING + " || !!q('.transcribing')",
+        "done": "!q('.transcribing') && /bertie/i.test((q('.transcription-text') || {}).textContent || '')",
+        "info": "((q('.transcription-text') || {}).textContent || '').trim() + ' / ' + [...document.querySelectorAll('.transcription-stats .stat')].map(e => e.textContent).join(' ')",
+        "loading": MODEL_LOADING,
+        "result": "transcript shown",
+    },
 }
 
 PAGES["image-to-3d"] = dict(PAGES["text-to-3d"], optional_last_step=False, steps=[

@@ -112,6 +112,7 @@ internal static class IfSplice
     public static ModelGraph Resolve(ModelGraph union, IReadOnlyDictionary<string, bool> pins)
     {
         var alias = new Dictionary<string, string>(StringComparer.Ordinal);       // chosen branch output -> If output name
+        var readAs = new Dictionary<string, string>(StringComparer.Ordinal);      // If output name -> the constant / outer value its consumers read
         var identities = new List<GraphNode>();
         var producedBy = new Dictionary<string, GraphNode>(StringComparer.Ordinal);
         foreach (var n in union.Nodes) foreach (var o in n.Outputs) if (!string.IsNullOrEmpty(o)) producedBy[o] = n;
@@ -126,23 +127,41 @@ internal static class IfSplice
                 throw new InvalidOperationException($"'{cond}' selects a branch of a spliced If: set it with InferenceSession.SetInputValue (or pass it as an input) before running.");
             var chosen = v ? n.Inputs[1] : n.Inputs[2];
             var outName = n.Outputs[0];
-            // rename at the producer when the chosen value is a node output used by nothing else under this name; otherwise copy it
-            if (producedBy.ContainsKey(chosen) && !graphOutputs.Contains(chosen) && !alias.ContainsKey(chosen)) alias[chosen] = outName;
+            // Rename at the producer when the chosen value is a COMPUTED node output used by nothing else under this name; otherwise copy it.
+            // ⚠️ Never a Constant's output (or any initializer): the loaders register a Constant node's output as an initializer and upload its
+            // data under that name, so renaming the node alone left the If's output with no data (the gate's ControlFlow_* fixtures, whose
+            // branches are one Constant each: zeros, and a 1-element buffer where 11 rows were due).
+            if (producedBy.TryGetValue(chosen, out var prod) && prod.OpType != "Constant" && !union.Initializers.ContainsKey(chosen)
+                && !graphOutputs.Contains(chosen) && !alias.ContainsKey(chosen)) alias[chosen] = outName;
+            // An internal If output that is a constant (or an outer value): its CONSUMERS read the chosen name directly. An Identity of a constant
+            // reached the compiler with no inferable shape ("Unknown shape for 'table' (needed by Shape)", ControlFlow_BranchSlice).
+            else if (!graphOutputs.Contains(outName)) readAs[outName] = chosen;
+            // a graph output keeps its name: copy into it
             else identities.Add(new GraphNode { OpType = "Identity", Inputs = new List<string> { chosen }, Outputs = new List<string> { outName } });
         }
         string A(string s) => s != null && alias.TryGetValue(s, out var a) ? a : s!;
+        string I(string s) => s != null && readAs.TryGetValue(s, out var r) ? r : A(s);
 
         var nodes = new List<GraphNode>();
         foreach (var n in union.Nodes)
         {
             if (n.OpType == PinSelectOp) continue;
-            bool touched = n.Inputs.Any(alias.ContainsKey) || n.Outputs.Any(alias.ContainsKey);
+            bool touched = n.Inputs.Any(i => alias.ContainsKey(i) || readAs.ContainsKey(i)) || n.Outputs.Any(alias.ContainsKey);
             nodes.Add(!touched ? n : new GraphNode
             {
                 OpType = n.OpType, Attributes = n.Attributes, RawAttributes = n.RawAttributes,
-                Inputs = n.Inputs.Select(A).ToList(), Outputs = n.Outputs.Select(A).ToList(),
+                Inputs = n.Inputs.Select(I).ToList(), Outputs = n.Outputs.Select(A).ToList(),
             });
         }
+        // ⚠️ A nested body reading an If output by outer-scope name is not rewritten here: Splice only accepts branches with no nested graph,
+        // but a body ELSEWHERE in the graph could read one. Refuse rather than leave it reading a name nothing produces.
+        foreach (var n in nodes)
+            if (n.RawAttributes != null)
+                foreach (var body in n.RawAttributes.Values.OfType<OnnxGraphProto>())
+                    foreach (var bn in body.Nodes)
+                        foreach (var i in bn.Inputs)
+                            if (readAs.ContainsKey(i))
+                                throw new NotSupportedException($"A control-flow body reads '{i}', the output of a spliced If that resolves to a constant; not supported.");
         nodes.AddRange(identities);
 
         // keep only what the graph outputs reach (the other branch, and anything only it used, goes)
