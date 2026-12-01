@@ -135,9 +135,13 @@ public sealed class GpuWeights : IDisposable, IDeviceSized
                             if (n % 4 == 0 && n > 0) await UploadAsync(stream, b, n / 4, cancellationToken);
                             else
                             {
-                                var bytes = new byte[b.Length * 4];                 // a byte count that is not whole words (small in practice): zero padded
-                                await stream.ReadExactlyAsync(bytes.AsMemory(0, (int)n), cancellationToken);
-                                b.View.CopyFromCPU(System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(bytes).ToArray());
+                                // a byte count that is not whole words: the whole words stream (audit V12: the whole tensor went through the host), the last
+                                // 1-3 bytes go as one zero-padded word
+                                long words = n / 4;
+                                if (words > 0) await UploadAsync(stream, b, words, cancellationToken);
+                                var last = new byte[4];
+                                await stream.ReadExactlyAsync(last.AsMemory(0, (int)(n - words * 4)), cancellationToken);
+                                b.View.SubView(words, 1).CopyFromCPU(new[] { BitConverter.ToUInt32(last) });
                             }
                             break;
                         }
@@ -177,10 +181,20 @@ public sealed class GpuWeights : IDisposable, IDeviceSized
         if (TryUploadFromArray(stream, dst, count, bytes)) return;
         if (bytes % 4 == 0)
         {
-            await dst.View.CopyFromStreamAsync(stream, cancellationToken: ct);
+            await dst.View.SubView(0, count).CopyFromStreamAsync(stream, cancellationToken: ct);      // count elements, not the whole buffer (a U8 tensor's padded last word)
             return;
         }
-        // a tensor whose byte size is not a multiple of 4 (an odd-count bf16 / f16 vector): tiny in practice, read in bounded pieces
+        // a byte size that is not whole words (an odd-count bf16 / f16 tensor): the whole-word PREFIX still streams (JS -> GPU in a browser), and only the
+        // last element (2 bytes) is a host write (audit V12, 2026-11-30: the whole tensor went through managed chunks)
+        if (es == 2 && count > 1)
+        {
+            await dst.View.SubView(0, count - 1).CopyFromStreamAsync(stream, cancellationToken: ct);
+            var tail = new byte[2];
+            await stream.ReadExactlyAsync(tail, ct);
+            dst.View.SubView(count - 1, 1).CopyFromCPU(System.Runtime.InteropServices.MemoryMarshal.Cast<byte, T>(tail.AsSpan()).ToArray());
+            return;
+        }
+        // any other element size whose bytes are not whole words (none in use today): bounded managed pieces
         var buf = new byte[Math.Min(bytes, 1 << 20)];
         var staging = new T[Math.Min(count, buf.Length / es)];
         for (long done = 0; done < count;)

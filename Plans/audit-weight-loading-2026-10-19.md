@@ -192,6 +192,8 @@ STATUS 2026-11-29 (Tuvok; re-read of the code, line numbers as of that day):
   OpenUrlAsync alone changes nothing. The real fix is a streaming TFLite loader (FlatBuffer weight buffers sit at known offsets: stream them as the ONNX
   loader does). 230 KB model: low value until a large TFLite model is used.
 - V12 PARTIAL: lazy skip buffer; odd-sized and F8 / U8 tensors still through managed memory, no StrictHostCopyMaxBytes in GpuWeights.
+  2026-11-30: odd byte sizes FIXED (whole-word prefix streams, last 1-3 bytes a host write; GpuWeights_OddByteSizes_StreamAndLoadExactly 7/7 on five lanes,
+  red-checked). F8 / U8 whole-word tensors already streamed. Open: no StrictHostCopyMaxBytes guard in GpuWeights.
 - V14 PARTIAL: `MLTestBase.WeightCensusTests` exists; the guard still covers only the main ONNX stream load.
 - V1 FIXED (parts 1 + 2 of its Fix; part 3 moot): the stream loader no longer hydrates every non-quantized tensor. `GGUFModel.DeferredHostReads`:
   the build records the tensors it reads on the host, `FillDeferredHostReadsAsync` reads exactly those after the build and drops the regions. F16 / BF16

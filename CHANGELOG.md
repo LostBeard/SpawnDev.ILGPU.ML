@@ -4,6 +4,9 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **`GpuWeights`: odd byte sizes stream** (audit V12): a tensor whose bytes are not whole words (an odd-count bf16 / f16, U8 / F8 bytes) streamed nothing; now
+  the whole-word prefix streams (JS -> GPU in a browser) and only the last 1-3 bytes are a host write. `UploadAsync` copies `count` elements, not the whole buffer.
+
 - **Content ids for unmirrored files** (Lore, SpawnGen browser offload): `GetContentIdAsync` on `HubModelSource` / `HttpClientModelSource` for a file neither
   cached nor mirrored now answers Hugging Face's own sha256 at the source's `Revision` (`ModelsHost.HuggingFaceContentIdAsync`: the tree API's `lfs.oid`, one
   listing per repo + revision), the bytes the download would fall back to. Was null, so a browser could not name the weights it wanted to offload.
