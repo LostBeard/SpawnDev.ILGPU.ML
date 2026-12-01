@@ -80,7 +80,9 @@ public class ReshapeOperator(OperatorRegistry reg) : IOnnxOperator
             for (int j = 0; j < resolved.Length; j++) if (j != negIdx && resolved[j] > 0) known *= resolved[j];
             resolved[negIdx] = known > 0 ? inputElems / known : 1;
         }
-        return resolved.All(d => d > 0) && resolved.Aggregate(1L, (a, b) => a * b) == inputElems ? resolved : null;
+        // d >= 0, not > 0: an EMPTY input reshapes to a shape with a zero dim ([1,0,4] -> [1,0,2,2], SAM 2's no-box path). Safe: with a
+        // non-empty input any zero makes the product 0 != inputElems, so a zero only passes when the input really is empty.
+        return resolved.All(d => d >= 0) && resolved.Aggregate(1L, (a, b) => a * b) == inputElems ? resolved : null;
     }
 }
 

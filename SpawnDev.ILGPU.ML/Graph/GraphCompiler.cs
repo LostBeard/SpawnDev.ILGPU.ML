@@ -179,9 +179,11 @@ public class GraphCompiler
         var dynamicInputs = new HashSet<string>(); // Inputs with dynamic dims (d<=0 in ONNX)
         foreach (var input in graph.Inputs)
         {
-            var shape = input.Shape.Select(d => d <= 0 ? 1 : d).ToArray();
+            // ⚠️ Only a NEGATIVE dim is "dynamic" here: the loader already maps a symbolic ONNX dim to 1, so a 0 that reaches the compiler is a real
+            // size. Treating it as dynamic (-> 1) recompiled SAM 2's empty box input [1,0,4] as one box [1,1,4] (2026-12-01).
+            var shape = input.Shape.Select(d => d < 0 ? 1 : d).ToArray();
             knownShapes[input.Name] = shape;
-            if (input.Shape.Any(d => d <= 0))
+            if (input.Shape.Any(d => d < 0))
                 dynamicInputs.Add(input.Name);
         }
         foreach (var (name, shape) in graph.Initializers)
@@ -1437,7 +1439,7 @@ public class GraphCompiler
             // re-infers per-node output buffer sizes from the actual runtime input shapes.
             CompiledInputShapes = graph.Inputs.ToDictionary(
                 i => i.Name,
-                i => knownShapes.TryGetValue(i.Name, out var s) ? s : i.Shape.Select(d => d <= 0 ? 1 : d).ToArray()),
+                i => knownShapes.TryGetValue(i.Name, out var s) ? s : i.Shape.Select(d => d < 0 ? 1 : d).ToArray()),
             OutputShapes = graph.Outputs.ToDictionary(o => o.Name, o => knownShapes.TryGetValue(o.Name, out var s) ? s : Array.Empty<int>()),
             InitializerNames = graph.Initializers.Keys.ToHashSet(),
             InitializerDataTypes = graph.InitializerDataTypes,

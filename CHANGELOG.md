@@ -4,6 +4,15 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **SAM 2.1 image segmentation** (`Pipelines/Sam2Segmenter`, hiera-tiny ONNX, Apache-2.0, on models.spawndev.com): `EncodeAsync` once per image (packed RGBA on
+  the device), `PredictAsync` per prompt (points with include / exclude, optional box) writes 3 sigmoid masks at the input resolution into the caller's
+  buffer and returns their IoU scores + object score. Exact parity with onnxruntime (IoU, object score, logits) on Cuda / OpenCL / WebGPU; encode
+  ~100 ms (Cuda / OpenCL) / 120-180 ms (WebGPU) per 1024 view, prompt 32-80 ms.
+- **Zero-size tensors** (ONNX allows a 0 dim; SAM 2's decoder with no box): broadcast takes a size-1 dim to the other side's size including 0; the
+  compiler treats only NEGATIVE input dims as dynamic; a compile-time zero is kept when an input really is empty; the run-time element-wise / Expand /
+  Reshape / Range overrides accept a zero that comes from this run's data. Before, an empty input became one element of garbage (WebGPU) or a divide-by-zero
+  (CUDA / OpenCL). `tools/onnx-node-ab`: node-by-node A/B of any ONNX graph against onnxruntime.
+
 ## 5.8.53 - 2026-12-01 - Merged decoders, weights once
 
 - Full gate 8226/0/711 at 504593be (SpawnDev.ILGPU 5.4.62); Whisper merged-decoder tests 8/8 on Cuda / OpenCL / WebGPU.

@@ -1981,7 +1981,8 @@ public class GraphExecutor : IDisposable
                     resolved[negIdx] = known > 0 ? inputElems / known : 1;
                 }
                 // Validate: all dims positive and total matches input elements
-                bool valid = resolved.All(d => d > 0) &&
+                // d >= 0: an empty input reshapes to a shape with a zero dim; a non-empty one can never pass with a zero (the product check)
+                bool valid = resolved.All(d => d >= 0) &&
                     resolved.Aggregate(1L, (a, b) => a * b) == inputElems;
                 if (valid)
                     runtimeOutputShapes = new[] { resolved };
@@ -1999,7 +2000,7 @@ public class GraphExecutor : IDisposable
                 {
                     int inDim = j < outRank - inShape.Length ? 1 : inShape[j - (outRank - inShape.Length)];
                     int tgtDim = j < outRank - expandTarget.Length ? 1 : (int)expandTarget[j - (outRank - expandTarget.Length)];
-                    resolved[j] = Math.Max(inDim, tgtDim);
+                    resolved[j] = inDim == 1 ? tgtDim : tgtDim == 1 ? inDim : Math.Max(inDim, tgtDim);   // broadcast: a 1 takes the other size, 0 included
                 }
                 runtimeOutputShapes = new[] { resolved };
             }
@@ -2228,7 +2229,7 @@ public class GraphExecutor : IDisposable
                     && deltaV != null && deltaV.Length > 0 && deltaV[0] != 0f)
                 {
                     int count = Math.Max(0, (int)MathF.Ceiling((limitV[0] - startV[0]) / deltaV[0]));
-                    if (count > 0) runtimeOutputShapes = new[] { new[] { count } };
+                    if (count >= 0) runtimeOutputShapes = new[] { new[] { count } };   // start / limit / delta are this run's values: an empty range is real
                 }
                 // ⚠️ FAIL LOUD instead of emitting stale memory. Falling through here leaves the
                 // compile-time placeholder shape ([1] whenever the bounds are runtime-derived), the operator
@@ -2515,11 +2516,14 @@ public class GraphExecutor : IDisposable
                     var resolved = new int[wr];
                     for (int dd = 0; dd < wr; dd++)
                     {
-                        int mx = 1;
-                        foreach (var t in nodeInputs) if (t != null) { int id = dd - (wr - t.Shape.Length); if (id >= 0) mx = Math.Max(mx, t.Shape[id]); }
-                        resolved[dd] = mx;
+                        // NumPy broadcast: a 1 takes the other side's size, INCLUDING 0 (Max(1, 0) turned SAM 2's empty box tensor into one box)
+                        int mx = 1; bool zero = false;
+                        foreach (var t in nodeInputs) if (t != null) { int id = dd - (wr - t.Shape.Length); if (id >= 0) { int s = t.Shape[id]; if (s == 0) zero = true; else mx = Math.Max(mx, s); } }
+                        resolved[dd] = zero ? 0 : mx;
                     }
-                    if (resolved.All(d => d > 0)) runtimeOutputShapes = new[] { resolved };
+                    // a zero is believed only when an input really is empty this run (data, not an upstream placeholder)
+                    bool anyEmpty = Array.Exists(nodeInputs, t => t != null && t.ElementCount == 0);
+                    if (resolved.All(d => d > 0) || (anyEmpty && resolved.All(d => d >= 0))) runtimeOutputShapes = new[] { resolved };
                 }
             }
 
@@ -2537,8 +2541,12 @@ public class GraphExecutor : IDisposable
                 // "no padding needed here". Rounding that up to one element made ZipVoice's decoder carry a
                 // phantom frame into the next Concat, and the mismatch only appeared three nodes later.
                 bool resolvedAtRuntime = !ReferenceEquals(runtimeOutputShapes, node.OutputShapes);
+                // ⚠️ A compile-time zero is ALSO believed when one of this node's inputs is actually EMPTY this run: the emptiness then comes from
+                // the data, not from a bad prediction (SAM 2's decoder with no box: input_boxes [1,0,4] -> Add -> [1,0,4]; rounded up, it became
+                // one [1,1,4] box of garbage and a divide-by-zero on CUDA / OpenCL, 2026-12-01).
+                bool emptyInput = Array.Exists(nodeInputs, t => t != null && t.ElementCount == 0);
                 for (int d = 0; d < shape.Length; d++)
-                    if (shape[d] < 0 || (shape[d] == 0 && !resolvedAtRuntime)) shape[d] = 1;
+                    if (shape[d] < 0 || (shape[d] == 0 && !resolvedAtRuntime && !emptyInput)) shape[d] = 1;
                 var name = UnboundOutputName(node, i) ?? node.OutputNames[i];
                 nodeOutputs[i] = _pool.Rent(shape, name);
             }
@@ -4437,7 +4445,8 @@ public class GraphExecutor : IDisposable
                     for (int j = 0; j < resolved.Length; j++) if (j != negIdx && resolved[j] > 0) known *= resolved[j];
                     resolved[negIdx] = known > 0 ? inputElems / known : 1;
                 }
-                bool valid = resolved.All(d => d > 0) &&
+                // d >= 0: an empty input reshapes to a shape with a zero dim; a non-empty one can never pass with a zero (the product check)
+                bool valid = resolved.All(d => d >= 0) &&
                     resolved.Aggregate(1L, (a, b) => a * b) == inputElems;
                 if (valid)
                     runtimeOutputShapes = new[] { resolved };
@@ -4462,7 +4471,7 @@ public class GraphExecutor : IDisposable
                 {
                     int inDim = j < outRank - inShape.Length ? 1 : inShape[j - (outRank - inShape.Length)];
                     int tgtDim = j < outRank - expandTarget.Length ? 1 : (int)expandTarget[j - (outRank - expandTarget.Length)];
-                    resolved[j] = Math.Max(inDim, tgtDim);
+                    resolved[j] = inDim == 1 ? tgtDim : tgtDim == 1 ? inDim : Math.Max(inDim, tgtDim);   // broadcast: a 1 takes the other size, 0 included
                 }
                 runtimeOutputShapes = new[] { resolved };
             }
@@ -4690,7 +4699,7 @@ public class GraphExecutor : IDisposable
                     && deltaV != null && deltaV.Length > 0 && deltaV[0] != 0f)
                 {
                     int count = Math.Max(0, (int)MathF.Ceiling((limitV[0] - startV[0]) / deltaV[0]));
-                    if (count > 0) runtimeOutputShapes = new[] { new[] { count } };
+                    if (count >= 0) runtimeOutputShapes = new[] { new[] { count } };   // start / limit / delta are this run's values: an empty range is real
                 }
             }
 
@@ -4962,11 +4971,14 @@ public class GraphExecutor : IDisposable
                     var resolved = new int[wr];
                     for (int dd = 0; dd < wr; dd++)
                     {
-                        int mx = 1;
-                        foreach (var t in nodeInputs) if (t != null) { int id = dd - (wr - t.Shape.Length); if (id >= 0) mx = Math.Max(mx, t.Shape[id]); }
-                        resolved[dd] = mx;
+                        // NumPy broadcast: a 1 takes the other side's size, INCLUDING 0 (Max(1, 0) turned SAM 2's empty box tensor into one box)
+                        int mx = 1; bool zero = false;
+                        foreach (var t in nodeInputs) if (t != null) { int id = dd - (wr - t.Shape.Length); if (id >= 0) { int s = t.Shape[id]; if (s == 0) zero = true; else mx = Math.Max(mx, s); } }
+                        resolved[dd] = zero ? 0 : mx;
                     }
-                    if (resolved.All(d => d > 0)) runtimeOutputShapes = new[] { resolved };
+                    // a zero is believed only when an input really is empty this run (data, not an upstream placeholder)
+                    bool anyEmpty = Array.Exists(nodeInputs, t => t != null && t.ElementCount == 0);
+                    if (resolved.All(d => d > 0) || (anyEmpty && resolved.All(d => d >= 0))) runtimeOutputShapes = new[] { resolved };
                 }
             }
 
@@ -5137,8 +5149,12 @@ public class GraphExecutor : IDisposable
                 // "no padding needed here". Rounding that up to one element made ZipVoice's decoder carry a
                 // phantom frame into the next Concat, and the mismatch only appeared three nodes later.
                 bool resolvedAtRuntime = !ReferenceEquals(runtimeOutputShapes, node.OutputShapes);
+                // ⚠️ A compile-time zero is ALSO believed when one of this node's inputs is actually EMPTY this run: the emptiness then comes from
+                // the data, not from a bad prediction (SAM 2's decoder with no box: input_boxes [1,0,4] -> Add -> [1,0,4]; rounded up, it became
+                // one [1,1,4] box of garbage and a divide-by-zero on CUDA / OpenCL, 2026-12-01).
+                bool emptyInput = Array.Exists(nodeInputs, t => t != null && t.ElementCount == 0);
                 for (int d = 0; d < shape.Length; d++)
-                    if (shape[d] < 0 || (shape[d] == 0 && !resolvedAtRuntime)) shape[d] = 1;
+                    if (shape[d] < 0 || (shape[d] == 0 && !resolvedAtRuntime && !emptyInput)) shape[d] = 1;
                 var name = UnboundOutputName(node, i) ?? node.OutputNames[i];
                 // Shape-cache hit: bind the retained buffer instead of renting a fresh one.
                 nodeOutputs[i] = shapeCacheHit && i == 0 ? cachedShapeBuf! : _pool.Rent(shape, name);
@@ -5308,9 +5324,11 @@ public class GraphExecutor : IDisposable
             {
                 var inputInfo = string.Join(", ", nodeInputs.Where(t => t != null).Select(t => $"[{string.Join(",", t.Shape)}]({t.ElementCount})"));
                 var outputInfo = string.Join(", ", node.OutputShapes.Select(s => $"[{string.Join(",", s)}]"));
+                // the tensors actually rented this run, beside the compiled prediction: when the two disagree, that IS the bug
+                var rentedInfo = string.Join(", ", nodeOutputs.Select(t => t == null ? "null" : $"[{string.Join(",", t.Shape)}]({t.ElementCount})"));
                 var msg = $"Node {nodeIdx}/{_graph.Nodes.Length} '{node.OpType}' failed: {ex.Message} | " +
                     $"Inputs: [{string.Join(",", node.InputNames)}] shapes=({inputInfo}), " +
-                    $"Outputs: [{string.Join(",", node.OutputNames)}] shapes=({outputInfo})";
+                    $"Outputs: [{string.Join(",", node.OutputNames)}] shapes=({outputInfo}) rented=({rentedInfo})";
                 if (InferenceSession.VerboseLogging) Console.WriteLine($"[GraphExecutor] ERROR: {msg}");
                 throw new InvalidOperationException(msg, ex);
             }

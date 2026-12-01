@@ -82,7 +82,9 @@ public static class TensorHelpers
             int db = i < rank - b.Length ? 1 : b[i - (rank - b.Length)];
             if (da != db && da != 1 && db != 1)
                 throw new ArgumentException($"Shapes [{string.Join(",", a)}] and [{string.Join(",", b)}] are not broadcastable at dim {i}");
-            result[i] = Math.Max(da, db);
+            // ⚠️ NOT Math.Max: a size-1 dim takes the OTHER side's size, and that includes 0 (NumPy / ONNX). Max(0, 1) = 1 turned SAM 2's
+            // empty box tensor [1,0,4] + scalar into one [1,1,4] box of garbage (and a divide-by-zero on CUDA / OpenCL), 2026-12-01.
+            result[i] = da == 1 ? db : da;
         }
         return result;
     }
