@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.50</Version>
-		<PackageReleaseNotes>v5.8.50 - Content ids for files neither cached nor mirrored: GetContentIdAsync falls back to Hugging Face's own sha256 at the source's revision (SpawnDev.Hive offload can name weights it will not download). UINT8 ONNX initializers stream to the device (quantised uint8 weights no longer cross the managed heap). GpuWeights streams tensors whose byte size is not whole words. SpawnDev.ILGPU 5.4.62.</PackageReleaseNotes>
+		<Version>5.8.51</Version>
+		<PackageReleaseNotes>v5.8.51 - INT32 / INT64 / BOOL ONNX initializers over 64 elements stream to the device (a typed temp + one GPU convert) instead of crossing the managed heap; the managed fallback decodes INT8 / UINT8 / INT32 / INT64 / BOOL. Otherwise as 5.8.50 (Hugging Face content ids, UINT8 streaming, SpawnDev.ILGPU 5.4.62).</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>
