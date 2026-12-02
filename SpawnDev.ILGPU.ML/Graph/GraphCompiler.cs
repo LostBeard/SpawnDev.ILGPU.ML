@@ -231,6 +231,16 @@ public class GraphCompiler
         // Compile-time-constant node outputs (name -> fp32) whose per-node <=64-elem readback the executor can
         // skip: it seeds runtimeConstants from these instead of doing the GPU->CPU drain. Nodes still execute.
         var foldedConstants = new Dictionary<string, float[]>();
+        // ⚠️ Everything downstream of a control-flow output (If / Loop / Scan) is a RUNTIME fact: which branch runs, and so the shapes it produces, is
+        // decided by data. The compiler predicts those shapes from the branch it can see, which is fine for sizing (the executor re-resolves shapes at
+        // run time) but NOT for the readback-skip below, which hands the executor the PREDICTED value as if it were proven. MEASURED (Data, 2026-12-01,
+        // ML 5.8.54): ZipVoice's decoder takes the rebuilt relative-position table branch at 1210 frames ([2419, ..] where the cached branch has
+        // fewer rows); the predicted Reshape -1 came out 0, Shape(MatMul_1)[1] was folded as 0, a Tile's repeats became 0 and the relative-position
+        // bias was an EMPTY tensor - silently garbage up to 5.8.53, then a hard failure once zero-size tensors flowed. Tainted nodes keep their readback.
+        var controlFlowTainted = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var n in sorted)
+            if (n.OpType is "If" or "Loop" or "Scan" || n.Inputs.Any(i => !string.IsNullOrEmpty(i) && controlFlowTainted.Contains(i)))
+                foreach (var o in n.Outputs) if (!string.IsNullOrEmpty(o)) controlFlowTainted.Add(o);
         foreach (var node in sorted)
         {
           try
@@ -1134,7 +1144,11 @@ public class GraphCompiler
                         outShape[j] = inShape[j] * Math.Max(0, r);
                     }
                     outputShapes = new[] { outShape };
-                    attrs["_resolved_repeats"] = repeats.Select(v => (long)v).ToArray();
+                    // ⚠️ NOT baked when the repeats are downstream of a branch: the attribute WINS over the runtime value in TileOperator, and a
+                    // predicted value is not a proven one (ZipVoice: repeats predicted 0 from the cached positional table, 4 at run time - the
+                    // tile came out empty). Without the attribute the operator reads its runtime repeats and resizes its output itself.
+                    if (!controlFlowTainted.Contains(repeatsName))
+                        attrs["_resolved_repeats"] = repeats.Select(v => (long)v).ToArray();
                 }
                 else if (InferenceSession.VerboseLogging)
                 {
@@ -1351,6 +1365,7 @@ public class GraphCompiler
             // that are fully, correctly resolved. This is the reliability gate: the readback stays for anything
             // uncertain (so the executor's runtime value wins), the readback-skip applies only to proven constants.
             if (isReadbackConstOp && node.Outputs.Count > 0 && graph.ConstantData != null
+                && !node.Outputs.Any(controlFlowTainted.Contains)                   // downstream of a branch: not a proven constant
                 && node.Outputs.All(o => !string.IsNullOrEmpty(o)
                     && graph.ConstantData.TryGetValue(o, out var cv) && cv.Length > 0 && cv.Length <= 64
                     && IsValidConstant(cv)))

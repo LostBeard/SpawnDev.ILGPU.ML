@@ -84,7 +84,10 @@ public static class TensorHelpers
                 throw new ArgumentException($"Shapes [{string.Join(",", a)}] and [{string.Join(",", b)}] are not broadcastable at dim {i}");
             // ⚠️ NOT Math.Max: a size-1 dim takes the OTHER side's size, and that includes 0 (NumPy / ONNX). Max(0, 1) = 1 turned SAM 2's
             // empty box tensor [1,0,4] + scalar into one [1,1,4] box of garbage (and a divide-by-zero on CUDA / OpenCL), 2026-12-01.
-            result[i] = da == 1 ? db : da;
+            // ⚠️ AND only zero changes: (da == 1 ? db : da) also turned [-1] x [1] (an unknown dim, which compile-time shapes carry) from 1 into -1,
+            // which then went into element counts - ZipVoice's decoder reshaped to [1210,1,464640] and its encoder sized a scalar as 4 GB (Data, 5.8.54,
+            // 2026-12-01). The check above lets a zero through only beside a 0 or a 1, so a zero here is always the right answer.
+            result[i] = da == 0 || db == 0 ? 0 : Math.Max(da, db);
         }
         return result;
     }

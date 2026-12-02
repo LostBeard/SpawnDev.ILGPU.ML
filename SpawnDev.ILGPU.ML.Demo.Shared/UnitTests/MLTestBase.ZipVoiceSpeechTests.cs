@@ -451,7 +451,23 @@ public abstract partial class MLTestBase
 
         // Both later renders must still be SPEECH, not just fast. A shape-caching change that returns
         // stale or silent audio would otherwise look like a win.
-        foreach (var (label, r) in new[] { ("utterance 2", second), ("utterance 3", third) })
+        // ── A LONG utterance: the positional-table If takes its REBUILD (else) branch ────────────────────
+        // ⚠️ Every line above is short enough for the cached [1999, 48] table (then branch), so none of them reached the else branch. Data's
+        // SpawnDev.AI suite did (1210 and 2186 frames): ML 5.8.54 failed there ("Shapes [1210,1,464640] and [1210,1,384] are not broadcastable",
+        // a scalar sized as 4 GB), and up to 5.8.53 the relative-position bias there was an EMPTY tensor that wrong shape rules papered over (the
+        // compiler folded shapes downstream of the If as constants). This line is long enough to take the else branch, and the test checks it did.
+        const string longLine = "The quick brown fox jumps over the lazy dog while the kettle boils on the stove, and in the garden the old gardener " +
+            "waters the roses one by one, humming a tune he learned as a boy, long before the city grew around the little house and the trains began " +
+            "to run past the window every hour of the day and night.";
+        SpawnDev.ILGPU.ML.Operators.IfOperator.ResetBranchCensus();
+        var fourth = await pipeline.SpeakAsync(longLine, LibrivoxTranscript, reference, 16000, tokenizer);
+        int elseRuns = SpawnDev.ILGPU.ML.Operators.IfOperator.ElseBranchCount;
+        Console.WriteLine($"[Benchmark] ZipVoice [{accelerator.AcceleratorType}] utterance 4 (long): {fourth.NumFrames} frames, "
+                        + $"total {fourth.TotalMs:F0} ms, If else-branch runs {elseRuns} | capture LIVE {fourth.DecoderCaptured}");
+        if (elseRuns == 0)
+            throw new Exception($"the long utterance ({fourth.NumFrames} frames) never took the positional-table If's rebuild branch: the test no longer covers it - make the line longer.");
+
+        foreach (var (label, r) in new[] { ("utterance 2", second), ("utterance 3", third), ("utterance 4 (long, else branch)", fourth) })
         {
             var a = r.Audio;
             if (a == null || a.Length == 0)

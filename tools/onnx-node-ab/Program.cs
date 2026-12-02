@@ -40,7 +40,9 @@ Console.WriteLine($"device   : {accelerator.AcceleratorType} {accelerator.Name}"
 await using var graph = File.OpenRead(modelPath);
 var dataPath = modelPath + "_data";
 await using var data = File.Exists(dataPath) ? File.OpenRead(dataPath) : null;
-using var session = await InferenceSession.CreateFromStreamAsync(accelerator, graph, enableOptimization: false, externalDataStream: data);
+// ONNX_AB_OPT=1: load as an application does (optimizer ON) - to reproduce a failure, not to compare nodes (fused nodes lose their ONNX names)
+bool opt = Environment.GetEnvironmentVariable("ONNX_AB_OPT") == "1";
+using var session = await InferenceSession.CreateFromStreamAsync(accelerator, graph, enableOptimization: opt, externalDataStream: data);
 Console.WriteLine($"session  : {session.NodeCount} nodes, inputs [{string.Join(", ", session.InputNames)}]");
 
 var feeds = new Dictionary<string, Tensor>();
@@ -69,7 +71,8 @@ var result = new Dictionary<string, object?>
     ["values"] = GraphExecutor.CapturedOutputs.ToDictionary(kv => kv.Key, kv => (object)kv.Value),
     ["info"] = GraphExecutor.CapturedNodeInfo,
 };
-File.WriteAllText(outPath, JsonSerializer.Serialize(result));
+// NaN / Infinity are real values in a broken run: write them, do not die on them
+File.WriteAllText(outPath, JsonSerializer.Serialize(result, new JsonSerializerOptions { NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowNamedFloatingPointLiterals }));
 Console.WriteLine($"captured : {GraphExecutor.CapturedOutputs.Count} node outputs -> {outPath}");
 foreach (var b in buffers) b.Dispose();
 return 0;
