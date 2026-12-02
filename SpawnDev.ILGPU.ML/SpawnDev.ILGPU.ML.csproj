@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.54</Version>
-		<PackageReleaseNotes>v5.8.54 - SAM 2.1 image segmentation (Pipelines.Sam2Segmenter, hiera-tiny ONNX): encode once per image, prompt with points / a box, 3 masks at the input resolution; exact parity with onnxruntime on Cuda / OpenCL / WebGPU. Zero-size tensors (a 0 dim, legal in ONNX) now flow through broadcasting, Reshape, Expand, Range and the compiler instead of becoming one garbage element or a divide-by-zero. Otherwise as 5.8.53.</PackageReleaseNotes>
+		<Version>5.8.55</Version>
+		<PackageReleaseNotes>v5.8.55 - SpawnDev.ILGPU 5.4.63. WebGL: the kernels that reduced across a group (computed wrong values there silently; 5.4.63 refuses them at launch) now have one-thread-per-output forms: the qwen3 per-head norm, SkinTokens GEMV, LTX channel stats, Gemma 3 normalised stack, the Q8_0 regroup; the CPU accelerator gets them too where its 64-thread groups are too small. Otherwise as 5.8.54 (SAM 2.1, zero-size tensors).</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>

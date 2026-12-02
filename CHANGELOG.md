@@ -4,6 +4,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+## 5.8.55 - 2026-12-01 - SpawnDev.ILGPU 5.4.63, WebGL group-reduction kernels
+
+- Full gate 8244/0/714 at bdaf720e (SpawnDev.ILGPU 5.4.63).
+
 - **SpawnDev.ILGPU 5.4.63** (WebGL refuses shared memory / barriers / broadcast at launch with more than one thread per group, instead of computing
   wrong values; 2D / 3D indices right on WebGL and CPU). `SpawnDev.ILGPU.ML.WebTorrent` builds against SpawnDev.WebTorrent 4.2.12.
 
