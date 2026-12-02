@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.55</Version>
-		<PackageReleaseNotes>v5.8.55 - SpawnDev.ILGPU 5.4.63. WebGL: the kernels that reduced across a group (computed wrong values there silently; 5.4.63 refuses them at launch) now have one-thread-per-output forms: the qwen3 per-head norm, SkinTokens GEMV, LTX channel stats, Gemma 3 normalised stack, the Q8_0 regroup; the CPU accelerator gets them too where its 64-thread groups are too small. Otherwise as 5.8.54 (SAM 2.1, zero-size tensors).</PackageReleaseNotes>
+		<Version>5.8.56</Version>
+		<PackageReleaseNotes>v5.8.56 - Fix: shapes downstream of an If / Loop / Scan are no longer folded as compile-time constants (they were predicted from the branch the compiler could see). ZipVoice's decoder takes its positional-table If's rebuild branch on long utterances: a Tile's repeats were folded as 0 and the relative-position bias was empty - silently wrong up to 5.8.53, a hard "not broadcastable" failure in 5.8.54/5.8.55. BroadcastShape: only a real 0 differs from Max. Otherwise as 5.8.55.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>

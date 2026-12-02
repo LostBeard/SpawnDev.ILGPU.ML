@@ -4,6 +4,19 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+## 5.8.56 - 2026-12-01 - ZipVoice: no constant folding downstream of control flow
+
+- Full gate 8244/0/714 at 7f1e7d92.
+
+- **Fix: shapes downstream of an `If` / `Loop` / `Scan` are no longer folded as compile-time constants.** The compiler predicts those shapes from the
+  branch it can see; that is fine for sizing (the executor re-resolves at run time) but it also skipped the runtime readback for them as if they were
+  proven. ZipVoice's decoder takes its positional-table `If`'s rebuild branch on long utterances: a `Tile`'s repeats were folded as 0 and the
+  relative-position bias was an EMPTY tensor. Up to 5.8.53 wrong zero handling papered over it (ZipVoice spoke, with a garbage bias); 5.8.54's correct
+  zero-size handling turned it into a hard failure ("Shapes [1210,1,464640] and [1210,1,384] are not broadcastable", a scalar sized as 4 GB on WebGPU).
+  A `Tile`'s repeats downstream of control flow are now read at run time, not baked into `_resolved_repeats`.
+- `TensorHelpers.BroadcastShape`: only a real 0 differs from `Max`, so an unknown compile-time `-1` against `1` stays `1`.
+- ZipVoice browser test: a long utterance (2534 frames) that must take the `If`'s rebuild branch; with the fix reverted it does not finish.
+
 ## 5.8.55 - 2026-12-01 - SpawnDev.ILGPU 5.4.63, WebGL group-reduction kernels
 
 - Full gate 8244/0/714 at bdaf720e (SpawnDev.ILGPU 5.4.63).
