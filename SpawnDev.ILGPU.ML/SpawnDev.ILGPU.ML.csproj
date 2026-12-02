@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.56</Version>
-		<PackageReleaseNotes>v5.8.56 - Fix: shapes downstream of an If / Loop / Scan are no longer folded as compile-time constants (they were predicted from the branch the compiler could see). ZipVoice's decoder takes its positional-table If's rebuild branch on long utterances: a Tile's repeats were folded as 0 and the relative-position bias was empty - silently wrong up to 5.8.53, a hard "not broadcastable" failure in 5.8.54/5.8.55. BroadcastShape: only a real 0 differs from Max. Otherwise as 5.8.55.</PackageReleaseNotes>
+		<Version>5.8.57</Version>
+		<PackageReleaseNotes>v5.8.57 - SpawnDev.ILGPU 5.4.64: on WebGL a Half / BFloat16 / FP8 output written from two or more store sites stored the value's integer instead of its bits. GgufBatchDecoder's default half-precision KV cache writes K from two sites, so on WebGL every key was garbage and the batch decoder emitted token 0 ("!!!!!!!!"); it now matches the generator. Otherwise as 5.8.56 (ZipVoice control-flow fix).</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>
@@ -39,7 +39,7 @@
 
 	<ItemGroup>
 		<PackageReference Include="SpawnDev.SpawnJS" Version="3.0.12" />
-		<PackageReference Include="SpawnDev.ILGPU" Version="5.4.63" />
+		<PackageReference Include="SpawnDev.ILGPU" Version="5.4.64" />
 	</ItemGroup>
 
 	<ItemGroup>

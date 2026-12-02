@@ -4,6 +4,16 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+## 5.8.57 - 2026-12-02 - SpawnDev.ILGPU 5.4.64 (WebGL batch decoder)
+
+- Gate: ML on SpawnDev.ILGPU 5.4.64-local.1 8244/0/714 (Data's downstream run, same ML source as 5.8.56); `GgufBatchDecoder_GreedyMatchesGenerator`
+  on WebGL with the default Half KV cache = the generator (was "!!!!!!!!").
+
+- **SpawnDev.ILGPU 5.4.64.** On WebGL a Half / BFloat16 / FP8 output written from two or more store sites stored the value's integer instead of its
+  bit pattern. `GgufBatchDecoder`'s half-precision KV cache (the default) writes each K pair from two sites in `QkvPostImpl`, so every key was
+  garbage on WebGL, all logits tied and greedy decode emitted token 0 ("!!!!!!!!"); V (one site) and an F32 cache were right, which is how it was
+  isolated (A/B: Half cache vs F32 cache, nothing else different).
+
 ## 5.8.56 - 2026-12-01 - ZipVoice: no constant folding downstream of control flow
 
 - Full gate 8244/0/714 at 7f1e7d92.
