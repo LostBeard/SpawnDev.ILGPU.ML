@@ -4,6 +4,12 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+## 5.8.58 - 2026-12-02 - SpawnDev.ILGPU 5.4.65, SpawnDev.SpawnJS 3.0.13
+
+- Depends on SpawnDev.ILGPU 5.4.65 (WebGL `BufferRetypeCount`) and SpawnDev.SpawnJS 3.0.13 / SpawnJS.Blazor 3.0.13 (`Array<T>` foreach and
+  ranged reads in one interop call). No code change.
+- Sweep on SpawnDev.ILGPU 5.4.65-local.1 (the 5.4.65 release commit's bits): 8244/0/714, the same as 5.8.57.
+
 ## 5.8.57 - 2026-12-02 - SpawnDev.ILGPU 5.4.64 (WebGL batch decoder)
 
 - Gate: ML on SpawnDev.ILGPU 5.4.64-local.1 8244/0/714 (Data's downstream run, same ML source as 5.8.56); `GgufBatchDecoder_GreedyMatchesGenerator`
