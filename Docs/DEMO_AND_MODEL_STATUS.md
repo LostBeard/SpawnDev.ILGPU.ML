@@ -67,9 +67,10 @@
 | ESPCN super-res | ✅ | ✅ | ORT-matched |
 | DistilGPT-2 / DistilBERT-SST2 | ✅ | ✅ text-gen / sentiment | DistilBERT-SST2 is the **SST-2 classifier** — one output `logits` [batch,2], **not** an embedding model |
 | all-MiniLM-L6-v2 | ✅ | ✅ embeddings | 384-dim `last_hidden_state`; **the model `/embeddings` uses** |
-| Whisper | ✅ | ✅ full STT E2E | `Pipeline_Whisper_TranscribesKnownSpeech` (encoder+decoder) on all six backends |
+| SAM 2.1 hiera-tiny (promptable segmentation, `Sam2Segmenter`, 5.8.54) | ✅ | ✅ masks vs ORT | `Sam2_HieraTiny_MatchesOnnxRuntime` (points / box prompts, reference `references/sam2/street_1024`); no demo page yet; video (memory) not ported |
+| Whisper | ✅ | ✅ full STT E2E | `Pipeline_Whisper_TranscribesKnownSpeech` (encoder+decoder) on all six backends. Since 5.8.53 `/whisper` loads `decoder_model_merged.onnx` (one weight copy; the `If` on `use_cache_branch` is spliced at parse, `Onnx/IfSplice.cs`): `Pipeline_Whisper_MergedDecoder_MatchesTwoFileDecoder` |
 | Kokoro-82M (TTS) | ✅ | ✅ waveform vs ORT | `Pipeline_Kokoro_MatchesOnnxRuntimeWaveform`; demo `/tts` Kokoro tab |
-| ZipVoice (TTS clone) | ✅ | ✅ browser speak | `Pipeline_ZipVoice_SpeaksInTheBrowser`; demo `/tts` clone tab + OPFS voice save |
+| ZipVoice (TTS clone) | ✅ | ✅ browser speak | `Pipeline_ZipVoice_SpeaksInTheBrowser` (incl. a long utterance that takes the positional-table `If`'s rebuild branch: broken in 5.8.54/55, fixed 5.8.56; decoder vs ORT on CPU at 1210 frames within ORT's own int8 noise floor); demo `/tts` clone tab + OPFS voice save |
 | SpeechT5 (TTS) | ✅ | 🟡 | `Pipeline_TTS_ReferenceTokensProduceAudio`; superseded for demo by Kokoro/ZipVoice |
 | SD-Turbo | ✅ | ✅ E2E | `SDTurbo_Generate_E2E` + WebGPU multi-gen gates; `/generate` wired |
 | Stable Diffusion 1.x / 2.x / SDXL checkpoints (CreativeML / Open RAIL licences) | ✅ (single-file .safetensors / .ckpt, split UNet / VAE / CLIP loaders) | ✅ E2E (desktop) | Text encoders, UNets (SD 1.5, 2.1 base and v, SDXL, inpainting), VAEs, LoRA formats, ControlNet, TAESD, merging and saving, ComfyUI's FreeU / PAG / SAG / HyperTile / deep shrink, ToMe and ToDo gated against diffusers (and ComfyUI's code where it defines the behaviour): `Sd*` tests; a DDIM-20 picture end to end (`Sd15_Ddim20_MatchesReference`, also over HTTP in the browser: `Sd15_Ddim20_OverHttp_MatchesReference`). The SpawnGen app drives it; no page of its own in this demo |

@@ -1,5 +1,10 @@
 # Merged decoders: one weight copy at two-file speed (audit V13) - 2026-12-01
 
+> **STATUS 2026-12-02: SHIPPED in 5.8.53** (`Onnx/IfSplice.cs`, `InferenceSession.SetInputValue`, Whisper pipeline merged mode, `/whisper` on
+> `decoder_model_merged.onnx`; test `Pipeline_Whisper_MergedDecoder_MatchesTwoFileDecoder`). Related, 5.8.56: shapes downstream of ANY
+> `If`/`Loop`/`Scan` are no longer folded as compile-time constants (`GraphCompiler` `controlFlowTainted`), the ZipVoice fix. Open below this line
+> is history + the remaining ideas (distilgpt2 merged, the latent SubgraphRunner plan-cache leak).
+
 ## The problem
 
 Whisper's demo loads `decoder_model.onnx` AND `decoder_with_past_model.onnx` (onnx-community/whisper-tiny). MEASURED 2026-12-01 (python onnx,
