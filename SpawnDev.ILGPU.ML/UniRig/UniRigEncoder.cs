@@ -68,7 +68,7 @@ public sealed class UniRigEncoder : IDisposable
         _q = Alloc((long)Nq * C); _h = Alloc((long)Nq * C); _qkv = Alloc((long)Nq * 3 * C); _attn = Alloc((long)Nq * C); _proj = Alloc((long)Nq * C);
         _mlp = Alloc((long)Nq * 4 * C); _dummy = Alloc(1); _out = Alloc((long)Nq * (_o.OutputProj == null ? Width : OutWidth));
         // the reference attention materialises H*Nq*Nk scores; the flash kernels (CUDA tensor cores, portable tiled) need none
-        _scores = Alloc(_k.UsesFlashAttention(HeadDim) ? 1 : (long)Heads * Nq * n);
+        _scores = Alloc(_k.ScoresElements(HeadDim, Heads, Nq, n));
         _rows ??= _acc.Allocate1D<int>(Nq);
     }
 

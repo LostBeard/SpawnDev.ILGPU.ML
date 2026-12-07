@@ -82,4 +82,48 @@ public abstract partial class MLTestBase
         if (differ != 0 || mag < 0.01) throw new Exception("chunked ConvTaps differs from one call: " + line);
         return line;
     });
+    /// <summary>
+    /// <see cref="DiTKernels.ReferenceAttention"/> in query chunks (12-07 audit: WebGL has no flash attention and an H x N^2 score buffer passed its 1 GiB at ~4.7k tokens; callers now
+    /// size it with <see cref="DiTKernels.ScoresElements"/>): 200 queries x 200 keys x 4 heads of 64, self-attention packed in one buffer, with a scores buffer of 37 query rows against
+    /// the full one. Bit for bit: each row's scores, softmax and output are its own. Red check: a chunk that keeps the first rows' query offset repeats them.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task DiT_ReferenceAttention_QueryChunks_MatchWhole() => await RunTest(async accelerator =>
+    {
+        const int N = 200, H = 4, D = 64, C = H * D;
+        var rng = new Random(17);
+        var qkv = new float[N * 3 * C]; for (int i = 0; i < qkv.Length; i++) qkv[i] = (float)(rng.NextDouble() * 2 - 1);
+        var dk = new DiTKernels(accelerator);
+        using var qd = accelerator.Allocate1D(qkv);
+        using var full = accelerator.Allocate1D<float>((long)H * N * N); using var part = accelerator.Allocate1D<float>((long)H * N * 37);
+        using var o1 = accelerator.Allocate1D<float>(N * C); using var o2 = accelerator.Allocate1D<float>(N * C);
+        dk.ReferenceAttention(qd.View, 3 * C, 0, qd.View, 3 * C, C, 2 * C, full.View, o1.View, N, N, H, D);
+        dk.ReferenceAttention(qd.View, 3 * C, 0, qd.View, 3 * C, C, 2 * C, part.View, o2.View, N, N, H, D);
+        await accelerator.SynchronizeAsync();
+        var a1 = await o1.View.CopyToHostAsync(); var a2 = await o2.View.CopyToHostAsync();
+        int differ = 0; double mag = 0;
+        for (int i = 0; i < a1.Length; i++) { if (BitConverter.SingleToInt32Bits(a1[i]) != BitConverter.SingleToInt32Bits(a2[i])) differ++; mag = Math.Max(mag, Math.Abs(a1[i])); }
+        // and both against attention computed on the host in double (WebGL runs its own flat softmax: chunks agreeing with each other would not show a wrong one)
+        double worst = 0;
+        for (int i = 0; i < N; i++)
+            for (int h = 0; h < H; h++)
+            {
+                var sc = new double[N]; double mx = double.NegativeInfinity;
+                for (int j = 0; j < N; j++)
+                {
+                    double acc = 0; for (int d = 0; d < D; d++) acc += (double)qkv[i * 3 * C + h * D + d] * qkv[j * 3 * C + C + h * D + d];
+                    sc[j] = acc / Math.Sqrt(D); mx = Math.Max(mx, sc[j]);
+                }
+                double sum = 0; for (int j = 0; j < N; j++) { sc[j] = Math.Exp(sc[j] - mx); sum += sc[j]; }
+                for (int d = 0; d < D; d++)
+                {
+                    double acc = 0; for (int j = 0; j < N; j++) acc += sc[j] / sum * qkv[j * 3 * C + 2 * C + h * D + d];
+                    worst = Math.Max(worst, Math.Abs(acc - a1[(i * H + h) * D + d]));
+                }
+            }
+        string line = $"{N} x {N} x {H} heads, scores for 37 query rows: {differ} of {a1.Length} values differ (max |x| {mag:F3}); vs the host in double max |d| {worst:E2}";
+        Console.WriteLine("[DiT] reference attention chunks " + accelerator.AcceleratorType + ": " + line);
+        if (differ != 0 || mag < 0.01 || worst > 1e-4) throw new Exception("chunked reference attention differs from the whole or the host: " + line);
+        return line;
+    });
 }

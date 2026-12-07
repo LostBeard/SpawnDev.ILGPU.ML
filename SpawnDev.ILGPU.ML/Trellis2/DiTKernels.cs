@@ -597,6 +597,48 @@ public sealed class DiTKernels
         float inv = 1f / sum;
         for (int j = 0; j < Nk; j++) s[b + j] *= inv;
     }
+    // WebGL's flat form (transform feedback captures ONE element per store site per thread, so a thread cannot rewrite its row): the row's max and its sum of
+    // exp(x - max) from one thread a row (two store sites), then exp(x - max) * (1 / sum) per element in place: SoftmaxRowsImpl's arithmetic
+    private Action<Index1D, FV, FV, int>? _rowStats;
+    private Action<Index1D, FV, FV, int>? _rowNormalize;
+    private static void RowStatsImpl(Index1D row, FV s, FV stats, int Nk)
+    {
+        long b = (long)(int)row * Nk;
+        float mx = float.NegativeInfinity;
+        for (int j = 0; j < Nk; j++) mx = MathF.Max(mx, s[b + j]);
+        float sum = 0f;
+        for (int j = 0; j < Nk; j++) sum += MathF.Exp(s[b + j] - mx);
+        stats[2 * row] = mx;
+        stats[2 * row + 1] = 1f / sum;
+    }
+    private static void RowNormalizeImpl(Index1D i, FV s, FV stats, int Nk)
+    {
+        long row = (long)(int)i / Nk;
+        s[i] = MathF.Exp(s[i] - stats[2 * row]) * stats[2 * row + 1];
+    }
+    private MemoryBuffer1D<float, Stride1D.Dense>? _rowStatsBuf;
+    private readonly List<MemoryBuffer1D<float, Stride1D.Dense>> _retiredRowStats = new();   // outgrown: queued launches may still read them
+
+    /// <summary>Softmax of every row of <paramref name="s"/> [rows, Nk] in place (WebGL: the flat two-kernel form; elsewhere one thread a row).</summary>
+    private void SoftmaxRows(FV s, int rows, int Nk)
+    {
+        if (_acc.AcceleratorType != AcceleratorType.WebGL)
+        {
+            _softmaxRows ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, int>(SoftmaxRowsImpl);
+            _softmaxRows(rows, s, Nk);
+            return;
+        }
+        if (_rowStatsBuf == null || _rowStatsBuf.Length < 2L * rows)
+        {
+            if (_rowStatsBuf != null) _retiredRowStats.Add(_rowStatsBuf);
+            _rowStatsBuf = _acc.Allocate1D<float>(2L * rows);
+        }
+        _rowStats ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int>(RowStatsImpl);
+        _rowNormalize ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int>(RowNormalizeImpl);
+        _rowStats(rows, s, _rowStatsBuf.View, Nk);
+        _rowNormalize((int)((long)rows * Nk), s, _rowStatsBuf.View, Nk);
+    }
+
     private Action<Index1D, FV, FV, FV, int, int, int, int, int, int>? _pv;
     private static void PvImpl(Index1D idx, FV p, FV v, FV o, int Nq, int Nk, int H, int D, int vStride, int vOff)
     {
@@ -941,11 +983,10 @@ public sealed class DiTKernels
         if (need > int.MaxValue)
             throw new ArgumentException($"reference biased attention over H * N * N = {need} scores exceeds the kernel's int index range", nameof(scores));
         _scoreBias ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int>(ScoreBiasImpl);
-        _softmaxRows ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, int>(SoftmaxRowsImpl);
         _pv ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, int, int, int, int, int, int>(PvImpl);
         Scores((int)need, q, kv, scores, N, N, H, D, qStride, qOff, kvStride, kOff, 1f / MathF.Sqrt(D));
         _scoreBias((int)need, scores, tokenBias, N, split);
-        _softmaxRows(H * N, scores, N);
+        SoftmaxRows(scores, H * N, N);
         _pv(N * H * D, scores, kv, o, N, N, H, D, kvStride, vOff);
     }
 
@@ -955,17 +996,35 @@ public sealed class DiTKernels
         // The reference path materializes every score: it needs scores of H * Nq * Nk. A smaller view (callers on a flash-capable backend pass
         // a placeholder) used to be indexed past its end - an "X index out of bounds" assertion that killed the process on the CPU accelerator
         // (Trellis2_Flow20kTokens_OpTimes, 2026-11-04), a silent out-of-bounds write on a GPU. Size scores with UsesFlashAttention.
-        long need = (long)H * Nq * Nk;
-        if (scores.Length < need)
-            throw new ArgumentException($"reference attention needs scores of H * Nq * Nk = {need} elements, got {scores.Length}: no flash attention "
-                + $"path on {_acc.AcceleratorType} for head width {D} (see UsesFlashAttention)", nameof(scores));
-        if (need > int.MaxValue)
-            throw new ArgumentException($"reference attention over H * Nq * Nk = {need} scores exceeds the kernel's int index range", nameof(scores));
-        _softmaxRows ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, int>(SoftmaxRowsImpl);
+        // The queries run in chunks of as many rows as the scores buffer holds (callers size it with ScoresElements: H * Nq * Nk capped by the device's buffer limit
+        // and int.MaxValue; WebGL has no flash kernel and its 1 GiB buffers held H * N^2 only to ~4.7k tokens, 12-07 audit). Each row's scores, softmax and output
+        // depend on that row alone: the chunks are exact; in the browser each is its own command buffer.
+        long perRow = (long)H * Nk;
+        if (scores.Length < perRow)
+            throw new ArgumentException($"reference attention needs scores of at least H * Nk = {perRow} elements (one query row), got {scores.Length}: no flash attention "
+                + $"path on {_acc.AcceleratorType} for head width {D} (size it with ScoresElements)", nameof(scores));
+        int rowsPer = (int)Math.Min(Nq, Math.Min(scores.Length, int.MaxValue) / perRow);
         _pv ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, int, int, int, int, int, int>(PvImpl);
         float scale = 1f / MathF.Sqrt(D);
-        Scores((int)((long)H * Nq * Nk), q, kv, scores, Nq, Nk, H, D, qStride, qOff, kvStride, kOff, scale);
-        _softmaxRows(H * Nq, scores, Nk);
-        _pv(Nq * H * D, scores, kv, o, Nq, Nk, H, D, kvStride, vOff);
+        for (int r0 = 0; r0 < Nq; r0 += rowsPer)
+        {
+            int rows = Math.Min(rowsPer, Nq - r0);
+            var oc = rows == Nq ? o : o.SubView((long)r0 * H * D, (long)rows * H * D);
+            Scores((int)(perRow * rows), q, kv, scores, rows, Nk, H, D, qStride, qOff + r0 * qStride, kvStride, kOff, scale);
+            SoftmaxRows(scores, H * rows, Nk);
+            _pv(rows * H * D, scores, kv, oc, rows, Nk, H, D, kvStride, vOff);
+            if (rows < Nq) _acc.Submit();
+        }
+    }
+
+    /// <summary>
+    /// The scores buffer an attention of <paramref name="heads"/> x <paramref name="nq"/> queries x <paramref name="nk"/> keys needs: 1 where a flash kernel runs (no score matrix), else
+    /// H * Nq * Nk capped at what one buffer of this device holds (and int.MaxValue elements), never below one query row: <see cref="ReferenceAttention"/> runs the queries in chunks of what fits.
+    /// </summary>
+    public long ScoresElements(int headDim, long heads, long nq, long nk)
+    {
+        if (UsesFlashAttention(headDim)) return 1;
+        long cap = Math.Min(int.MaxValue, _acc.MaxBufferLengthInBytes / 4);
+        return Math.Max(heads * nk, Math.Min(heads * nq * nk, cap / Math.Max(1, heads * nk) * heads * nk));
     }
 }

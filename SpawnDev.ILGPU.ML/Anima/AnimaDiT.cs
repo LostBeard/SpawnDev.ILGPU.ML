@@ -102,7 +102,7 @@ public sealed class AnimaDiT : IDisposable
         _phases.View.CopyFromCPU(table);
         _feat = Alloc((long)N * AnimaKernels.PatchFeatures); _hid = Alloc((long)N * C); _hn = Alloc((long)N * C); _q = Alloc((long)N * C);
         _kv = Alloc(2L * kvRows * C); _attn = Alloc((long)N * C); _proj = Alloc((long)N * C); _mlp = Alloc((long)N * _ffn);
-        _scores = Alloc(_k.UsesFlashAttention(_headDim) ? 1 : (long)_heads * N * kvRows);
+        _scores = Alloc(_k.ScoresElements(_headDim, _heads, N, kvRows));
         _out = Alloc((long)N * AnimaKernels.OutFeatures);
         _tProj = Alloc(C); _tHid = Alloc(C); _adaln = Alloc(3 * C); _emb = Alloc(C); _eAct = Alloc(C); _lo = Alloc(_rank); _mod = Alloc(3 * C);
     }

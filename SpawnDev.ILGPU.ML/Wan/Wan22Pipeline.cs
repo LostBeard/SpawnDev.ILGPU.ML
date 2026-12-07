@@ -501,7 +501,7 @@ public sealed class Wan22Pipeline
 
         // 4. decode
         Report("decode", 0, "loading the VAE");
-        float[] video = Array.Empty<float>(); byte[][]? rgba = null; MemoryBuffer1D<float, Stride1D.Dense>? deviceFrames = null;
+        float[] video = Array.Empty<float>(); byte[][]? rgba = null; IReadOnlyList<MemoryBuffer1D<float, Stride1D.Dense>>? deviceFrames = null;
         using (var vw = await LoadWeightsAsync(_paths.Vae, ct))
         using (var vae = new WanVae(_acc, vw))
         {
@@ -509,7 +509,7 @@ public sealed class Wan22Pipeline
             vae.Trace = req.Trace;
             if (req.DeviceFrames)
             {
-                try { deviceFrames = req.TiledDecode ? await vae.DecodeTiledDeviceFramesAsync(devLatent!.View, Fz, h, w) : await vae.DecodeDeviceFramesAsync(devLatent!.View, Fz, h, w); }
+                try { deviceFrames = req.TiledDecode ? new[] { await vae.DecodeTiledDeviceFramesAsync(devLatent!.View, Fz, h, w) } : await vae.DecodeDeviceFramePartsAsync(devLatent!.View, Fz, h, w); }
                 finally { devLatent?.Dispose(); devLatent = null; }
             }
             else if (req.RgbaFrames && !req.TiledDecode) rgba = await vae.DecodeRgbaFramesAsync(latent, Fz, h, w);
@@ -522,7 +522,7 @@ public sealed class Wan22Pipeline
             }
         }
         Report("decode", 1, "done");
-        return new WanVideo { Data = video, FramesRgba = rgba, DeviceFrames = deviceFrames, Width = req.Width, Height = req.Height, Frames = 4 * Fz - 3,
+        return new WanVideo { Data = video, FramesRgba = rgba, DeviceFrameParts = deviceFrames, Width = req.Width, Height = req.Height, Frames = 4 * Fz - 3,
             Latent = req.DeviceFrames ? null : latent, MagRatios = magRatios, MagCacheSkips = magSkips };
     }
 }

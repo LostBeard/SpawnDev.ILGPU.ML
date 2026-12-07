@@ -4,6 +4,26 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **Fix: reference attention never ran on WebGL** (every model's attention there, since WebGL has no flash kernel): its row softmax rewrote a whole row
+  from one thread, and WebGL's transform feedback captures one element per store site per thread ("a store site ... wrote two different elements in
+  one thread"). WebGL now runs the flat form (row max and 1 / sum from one thread a row, then each element normalised in place: the same arithmetic);
+  the biased attention's reference path too. Found by the new query-chunk test, which also holds the result to attention in double on the host.
+- **Wan 2.2 / 2.1 device frames in parts**: `WanVae.DecodeDeviceFramePartsAsync` (and `MaxBufferBytes`), `Wan22Pipeline` fills
+  `WanVideo.DeviceFrameParts` (1920x1088 frames passed one 2 GiB WebGPU buffer from 89 frames). `TiledDecode` (diffusers' blended mode, to be
+  replaced by exact tiles) still writes one buffer.
+
+- **Reference attention (WebGL, and any backend without a flash kernel for a head width) in query chunks**: callers size their score buffer with
+  `DiTKernels.ScoresElements` (H * Nq * Nk capped by the device's buffer limit and int.MaxValue, never below one query row) and
+  `ReferenceAttention` runs as many query rows as it holds at a time (exact; each chunk its own command buffer in the browser). WebGL's 1 GiB
+  buffers held an H x N^2 score matrix only to ~4.7k tokens. All 16 models that allocate one now use it.
+
+- **SdVae (Z-Image / FLUX.1 / SD VAEs) in the browser**: its convolutions already ran in dispatches of `MaxFlopsPerDispatch`; each is now its own
+  command buffer (the same Windows GPU watchdog as LTX's).
+- **TRELLIS.2 token bound from the real buffer limit, on every backend**: the cascade's cap read `MemorySize` and only on WebGPU (OpenCL's 3.2 GB
+  allocation limit and WebGL / Wasm's 1 GiB were ignored); the cascade stopped at 1024 still over a cap its decoder cannot hold, and the plain
+  512 / 1024 pipelines had no check at all: past the bound the run now fails after the sparse structure (seconds) with the real bound, not at the
+  decode after the flows (minutes). Exact chunking of the decoder's last level, which would lift the bound, is in the size plan.
+
 - **Fix: LTX-Video denoise hung slower GPUs in the browser (Windows TDR, DXGI_ERROR_DEVICE_HUNG)** at the node's own default 704x480 x 121 on an
   RTX 2060 in Chrome (Lore 12-07; since at least 5.8.50): a whole DiT step went to the GPU as one command buffer, and Windows resets a GPU whose one
   submission runs past ~2 s. The DiT now submits a command buffer per block third (`DeviceSync.Submit`, as TRELLIS.2 and Wan do), the portable

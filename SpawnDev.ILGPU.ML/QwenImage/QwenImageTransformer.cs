@@ -73,7 +73,7 @@ public sealed class QwenImageTransformer : IDisposable, IDeviceSized
         long N = _n, I = _nImg, T = _nTxt;
         _img = Alloc(I * Dim); _txt = Alloc(T * Dim); _normI = Alloc(I * Dim); _normT = Alloc(T * Dim); _txtIn = Alloc(T * TxtDim);
         _qkv = Alloc(N * 3 * Dim); _attn = Alloc(N * Dim); _attnImg = Alloc(I * Dim); _attnTxt = Alloc(T * Dim); _mlp = Alloc(Math.Max(I, T) * MlpHidden);
-        _scores = Alloc(_k.UsesFlashAttention(HeadDim) ? 1 : (long)Heads * N * N);
+        _scores = Alloc(_k.ScoresElements(HeadDim, Heads, N, N));
         _temb = Alloc(Dim); _tembAct = Alloc(Dim); _tproj = Alloc(TimeChannels); _hid = Alloc(Dim);
         _modImg = Alloc(6 * Dim); _modTxt = Alloc(6 * Dim); _modOut = Alloc(2 * Dim);
         _temb0 = Alloc(Dim); _tembAct0 = Alloc(Dim); _modImg0 = Alloc(6 * Dim);

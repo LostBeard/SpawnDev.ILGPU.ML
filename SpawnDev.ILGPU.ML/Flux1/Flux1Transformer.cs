@@ -48,7 +48,7 @@ public sealed class Flux1Transformer : IDisposable
         _img = Alloc(I * Dim); _txt = Alloc(T * Dim); _normI = Alloc(I * Dim); _normT = Alloc(T * Dim);
         _qkv = Alloc(N * 3 * Dim); _attn = Alloc(N * Dim); _attnImg = Alloc(I * Dim); _attnTxt = Alloc(T * Dim);
         _proj = Alloc(N * Dim); _mlp = Alloc(N * MlpHidden); _cat = Alloc(N * (Dim + MlpHidden));
-        _scores = Alloc(_k.UsesFlashAttention(HeadDim) ? 1 : (long)Heads * N * N);
+        _scores = Alloc(_k.ScoresElements(HeadDim, Heads, N, N));
         _vec = Alloc(Dim); _vecAct = Alloc(Dim); _tproj = Alloc(TimeChannels); _hid = Alloc(Dim); _part = Alloc(Dim);
         _modImg = Alloc(6 * Dim); _modTxt = Alloc(6 * Dim); _modSingle = Alloc(3 * Dim); _modOut = Alloc(2 * Dim);
         _cosT = Alloc(N * HeadDim); _sinT = Alloc(N * HeadDim); _out = Alloc(I * InChannels);

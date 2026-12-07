@@ -108,7 +108,7 @@ public sealed class FlowDiT : IDisposable
         _kv = Alloc((long)condTokens * 2 * C); _attn = Alloc((long)N * C); _proj = Alloc((long)N * C);
         _mlp = Alloc((long)N * _hidden);
         // the reference attention materialises H*N*max(N, condTokens) scores; the flash kernel needs none
-        _scores = Alloc(_k.UsesFlashAttention(_headDim) ? 1 : (long)_heads * N * Math.Max(N, condTokens));
+        _scores = Alloc(_k.ScoresElements(_headDim, _heads, N, Math.Max(N, condTokens)));
     }
 
     /// <summary>

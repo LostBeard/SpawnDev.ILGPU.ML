@@ -121,7 +121,7 @@ public sealed class LtxDiT : IDisposable
         _phases.View.CopyFromCPU(table);
         _tokens = Alloc((long)N * _inCh); _hid = Alloc((long)N * C); _hn = Alloc((long)N * C); _qkv = Alloc((long)N * 3 * C); _q = Alloc((long)N * C);
         _attn = Alloc((long)N * C); _proj = Alloc((long)N * C); _mlp = Alloc((long)N * _ffn);
-        _scores = Alloc(_k.UsesFlashAttention(_headDim) ? 1 : (long)_heads * N * Math.Max(N, _textLen));
+        _scores = Alloc(_k.ScoresElements(_headDim, _heads, N, Math.Max(N, _textLen)));
         _headOut = Alloc((long)N * _outCh); _outTokens = _headOut;
         _ctxIn = Alloc((long)_textLen * _textDim); _ctxHid = Alloc((long)_textLen * C);
     }

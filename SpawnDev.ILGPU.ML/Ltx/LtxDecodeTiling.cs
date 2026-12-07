@@ -134,16 +134,9 @@ internal sealed class LtxDecodeTiling
                 if (parts.Count == 0)
                 {
                     _temps.Trim();                                                                      // no idle activation beside the frames the caller keeps
-                    for (int f0 = 0; f0 < frames; f0 += perPart) parts.Add(_acc.Allocate1D<float>(3L * Math.Min(perPart, frames - f0) * pixels));
+                    parts.AddRange(AllocateFrameParts(_acc, frames, pixels, perPart));
                 }
-                if (parts.Count == 1 && first == 0 && count == frames) _lk.FramesNhwc01(video, parts[0].View, frames, pixels, 0);
-                else
-                    for (int f = first; f < first + count;)
-                    {
-                        int part = f / perPart, at = f - part * perPart, n = Math.Min(first + count - f, perPart - at);
-                        _lk.ChunkFramesNhwc01(video, parts[part].View, count, f - first, n, pixels, at);
-                        f += n;
-                    }
+                WriteFrames(_lk, video, first, count, pixels, parts, perPart, frames);
                 return Task.CompletedTask;
             });
             await _acc.SynchronizeAsync();                                                              // the decoded video went back to the pool: drain before the caller uses the frames
@@ -155,6 +148,29 @@ internal sealed class LtxDecodeTiling
             throw;
         }
         return parts;
+    }
+
+    /// <summary>The clip's frame buffers: consecutive buffers of <paramref name="perPart"/> whole frames ([n, pixels, 3] each), the last one shorter.</summary>
+    public static List<Buf> AllocateFrameParts(Accelerator acc, int frames, int pixels, int perPart)
+    {
+        var parts = new List<Buf>();
+        for (int f0 = 0; f0 < frames; f0 += perPart) parts.Add(acc.Allocate1D<float>(3L * Math.Min(perPart, frames - f0) * pixels));
+        return parts;
+    }
+
+    /// <summary>
+    /// Frames [<paramref name="first"/>, first + <paramref name="count"/>) of the clip, given as a channel-first chunk [3, count, pixels] in [-1, 1], into the frame buffers as ComfyUI's IMAGE
+    /// (clamp((x + 1) / 2, 0, 1)); a chunk may straddle two buffers.
+    /// </summary>
+    public static void WriteFrames(LtxKernels lk, FV chunk, int first, int count, int pixels, IReadOnlyList<Buf> parts, int perPart, int frames)
+    {
+        if (parts.Count == 1 && first == 0 && count == frames) { lk.FramesNhwc01(chunk, parts[0].View, frames, pixels, 0); return; }
+        for (int f = first; f < first + count;)
+        {
+            int part = f / perPart, at = f - part * perPart, n = Math.Min(first + count - f, perPart - at);
+            lk.ChunkFramesNhwc01(chunk, parts[part].View, count, f - first, n, pixels, at);
+            f += n;
+        }
     }
 
     // ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------

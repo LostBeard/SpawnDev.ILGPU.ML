@@ -199,6 +199,7 @@ public sealed class SdKernels
                 _sk.ConvTaps(x, nb, weight, bias, yo, rows, cin, cout, taps);
                 if (weightLo.HasValue) NaiveConvAdd(x, nb, weightLo.Value, biasLo, yo, rows, cin, cout, taps);
             }
+            if (rows < M) _acc.Submit();                                                   // browser: each chunk its own command buffer (the ~2 s Windows GPU watchdog)
         }
     }
 

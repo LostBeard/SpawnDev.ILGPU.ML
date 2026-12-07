@@ -74,7 +74,7 @@ public sealed class AnimaLlmAdapter : IDisposable
         int rows = Math.Max(_capM, _capN), C = Dim;
         _x = Alloc((long)_capM * C); _n = Alloc((long)_capM * C); _q = Alloc((long)_capM * C); _kv = Alloc(2L * rows * C);
         _attn = Alloc((long)_capM * C); _proj = Alloc((long)_capM * C); _mlp = Alloc((long)_capM * _ffn); _out = Alloc((long)_capM * C);
-        _scores = Alloc(_k.UsesFlashAttention(HeadDim) ? 1 : (long)Heads * _capM * rows);
+        _scores = Alloc(_k.ScoresElements(HeadDim, Heads, _capM, rows));
         _ids = _acc.Allocate1D<int>(_capM);
         var table = AnimaKernels.AdapterRopePhases(rows);   // one table: both sides use positions 0..len-1 with the same formula
         _phases = _acc.Allocate1D<float>(table.Length);

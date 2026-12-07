@@ -65,7 +65,7 @@ public sealed class Flux3Transformer : IDisposable
         _k = new DiTKernels(accelerator); _u = new SkinTokensKernels(accelerator); _f = new Flux2Kernels(accelerator);
         long N = _n, D = _dim;
         _x = Alloc(N * D); _norm = Alloc(N * D); _fused = Alloc(N * _cols); _attn = Alloc(N * D); _gateUp = Alloc(N * (D + _mlp));
-        _scores = Alloc(_k.UsesFlashAttention(Flux3Config.HeadDim) ? 1 : (long)_heads * N * N);
+        _scores = Alloc(_k.ScoresElements(Flux3Config.HeadDim, _heads, N, N));
         _cos = Alloc(N * Flux3Config.HeadDim); _sin = Alloc(N * Flux3Config.HeadDim); _out = Alloc((long)Math.Max(1, _nImg) * Flux3Config.InChannels);
         _inImg = Alloc((long)Math.Max(1, _nImg) * Flux3Config.InChannels); _inCond = Alloc((long)Math.Max(1, _nCond) * Flux3Config.InChannels); _inTxt = Alloc((long)Math.Max(1, _nTxt) * _c.TextChannels);
         _tin = Alloc(Flux3Config.TimeChannels); _thid = Alloc(D); _tact = Alloc(D); _vecImg = Alloc(D); _vecOther = Alloc(D); _vecRef = Alloc(D); _vecAct = Alloc(D); _modBuf = Alloc(3 * D); _finalMod = Alloc(2 * D);

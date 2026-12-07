@@ -82,7 +82,7 @@ public sealed class ClipVisionEncoder : IDisposable
         long T = Tokens, C = Width;
         _patches = Alloc((T - 1) * 3 * Patch * Patch); _x = Alloc(T * C); _n = Alloc(T * C); _qkv = Alloc(T * 3 * C); _part = Alloc(T * C); _a = Alloc(T * C); _h = Alloc(T * C);
         _hid = Alloc(T * MlpWidth); _last = Alloc(T * C); _pen = Alloc(T * C); _pooled = Alloc(C); _embeds = Alloc(Math.Max(1, ProjectionWidth));
-        _scores = Alloc(_k.UsesFlashAttention(Width / Heads) ? 1 : (long)Heads * T * T);
+        _scores = Alloc(_k.ScoresElements(Width / Heads, Heads, T, T));
         _zeroBias = _acc.Allocate1D<global::ILGPU.Half>(Math.Max(C, ProjectionWidth)); _zeroBias.MemSetToZero(); _owned.Add(_zeroBias);
     }
 

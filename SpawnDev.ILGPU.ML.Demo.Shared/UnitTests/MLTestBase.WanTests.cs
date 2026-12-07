@@ -538,7 +538,19 @@ public abstract partial class MLTestBase
         using var vw = GpuWeights.LoadFile(accelerator, vaePath); using var vae = new WanVae(accelerator, vw);
         var host = await vae.DecodeAsync(z, Fz, h, w);                                 // [3, F, H, W]
         using var dev = await vae.DecodeDeviceFramesAsync(z, Fz, h, w);                 // [F, H, W, 3]
-        return DeviceFramesCheck(host, await dev.View.CopyToHostAsync(), 4 * Fz - 3, 16 * h, 16 * w);
+        var one = await dev.View.CopyToHostAsync();
+        string line = DeviceFramesCheck(host, one, 4 * Fz - 3, 16 * h, 16 * w);
+        // the same clip in frame parts (12-07: 1920x1088 frames passed one 2 GiB WebGPU buffer from 89 frames): a buffer limit of 2 frames splits 5 frames into 3 parts that
+        // straddle the decoder's chunks (1 frame, then 4); concatenated, bit for bit the one-buffer frames
+        long frameBytes = 12L * 16 * h * 16 * w;
+        vae.MaxBufferBytes = 2 * frameBytes;
+        var parts = await vae.DecodeDeviceFramePartsAsync(z, Fz, h, w);
+        vae.MaxBufferBytes = null;
+        var cat = new List<float>();
+        foreach (var p in parts) { cat.AddRange(await p.View.CopyToHostAsync()); p.Dispose(); }
+        int differ = 0; for (int i = 0; i < one.Length; i++) if (BitConverter.SingleToInt32Bits(one[i]) != BitConverter.SingleToInt32Bits(cat[i])) differ++;
+        Ur_Expect(parts.Count == 3 && cat.Count == one.Length && differ == 0, $"frame parts: {parts.Count} parts, {cat.Count} floats, {differ} differ from the one buffer");
+        return line + $"; in 3 frame parts: bit for bit";
     });
 
     /// <summary>

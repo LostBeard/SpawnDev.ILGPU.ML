@@ -328,7 +328,7 @@ public sealed partial class SdUNet : IDisposable
     private void Attention(FV q, int qStride, int qOff, FV kv, int kvStride, int kOff, int vOff, FV o, int Nq, int Nk, int C)
     {
         int H = Heads(C), D = C / H;
-        FV scores = _dk.UsesFlashAttention(D) ? Slot(SlotScores, 1) : Slot(SlotScores, (long)H * Nq * Nk);
+        FV scores = Slot(SlotScores, _dk.ScoresElements(D, H, Nq, Nk));
         _dk.Attention(q, qStride, qOff, kv, kvStride, kOff, vOff, scores, o, Nq, Nk, H, D);
     }
 

@@ -454,15 +454,37 @@ public sealed class WanVae : IDisposable
     /// <see cref="DecodeAsync"/> into a device buffer the caller owns: frames [4 Fz - 3, H, W, 3] channel-last in 0..1 = clamp((x + 1) / 2, 0, 1) (ComfyUI's IMAGE). Every decoded
     /// chunk is unpatchified and converted on the device straight into it (<see cref="Ltx.LtxKernels.FramesNhwc01"/>); nothing is read back to the host.
     /// </summary>
-    public Task<MemoryBuffer1D<float, Stride1D.Dense>> DecodeDeviceFramesAsync(float[] z, int Fz, int h, int w) => DecodeDeviceFramesCoreAsync(z, null, Fz, h, w);
+    public async Task<MemoryBuffer1D<float, Stride1D.Dense>> DecodeDeviceFramesAsync(float[] z, int Fz, int h, int w) => (await DecodeDeviceFramesCoreAsync(z, null, Fz, h, w, true))[0];
 
     /// <summary><see cref="DecodeDeviceFramesAsync(float[], int, int, int)"/> from a device latent [Z, Fz, h, w]: nothing crosses to the host at all.</summary>
-    public Task<MemoryBuffer1D<float, Stride1D.Dense>> DecodeDeviceFramesAsync(FV z, int Fz, int h, int w) => DecodeDeviceFramesCoreAsync(null, z, Fz, h, w);
+    public async Task<MemoryBuffer1D<float, Stride1D.Dense>> DecodeDeviceFramesAsync(FV z, int Fz, int h, int w) => (await DecodeDeviceFramesCoreAsync(null, z, Fz, h, w, true))[0];
 
-    private async Task<MemoryBuffer1D<float, Stride1D.Dense>> DecodeDeviceFramesCoreAsync(float[]? z, FV? zDev, int Fz, int h, int w)
+    /// <summary>
+    /// The device frames of a clip of any size: consecutive buffers of whole frames, each within the device's largest buffer (<see cref="Accelerator.MaxBufferLengthInBytes"/>; one when the clip fits
+    /// one: 1920x1088 frames passed one 2 GiB WebGPU buffer from 89 frames). The caller owns them (<see cref="WanVideo.DeviceFrameParts"/>).
+    /// </summary>
+    public Task<IReadOnlyList<MemoryBuffer1D<float, Stride1D.Dense>>> DecodeDeviceFramePartsAsync(FV z, int Fz, int h, int w) => DecodeDeviceFramesCoreAsync(null, z, Fz, h, w, false);
+
+    /// <summary><see cref="DecodeDeviceFramePartsAsync(FV, int, int, int)"/> from a host latent.</summary>
+    public Task<IReadOnlyList<MemoryBuffer1D<float, Stride1D.Dense>>> DecodeDeviceFramePartsAsync(float[] z, int Fz, int h, int w) => DecodeDeviceFramesCoreAsync(z, null, Fz, h, w, false);
+
+    // the frame buffers for a clip (one when `single`: throws when it needs more)
+    /// <summary>The largest frame buffer <see cref="DecodeDeviceFramePartsAsync(FV, int, int, int)"/> may allocate, in bytes. Null (the default): the accelerator's <see cref="Accelerator.MaxBufferLengthInBytes"/>.</summary>
+    public long? MaxBufferBytes { get; set; }
+
+    private (List<MemoryBuffer1D<float, Stride1D.Dense>> Parts, int PerPart) FrameParts(int totalFrames, int pixels, bool single)
+    {
+        long limit = Ltx.LtxDecodeTiling.Limit(_acc, MaxBufferBytes);
+        int perPart = Ltx.LtxDecodeTiling.FramesPerDeviceBuffer(limit, pixels);
+        if (single && perPart < totalFrames)
+            throw new ArgumentException($"the {totalFrames} frames of {pixels} pixels ({12L * totalFrames * pixels} bytes) are larger than one device buffer ({limit} bytes): use DecodeDeviceFramePartsAsync");
+        return (Ltx.LtxDecodeTiling.AllocateFrameParts(_acc, totalFrames, pixels, perPart), perPart);
+    }
+
+    private async Task<IReadOnlyList<MemoryBuffer1D<float, Stride1D.Dense>>> DecodeDeviceFramesCoreAsync(float[]? z, FV? zDev, int Fz, int h, int w, bool single)
     {
         int totalFrames = 4 * Fz - 3, scale = _v21 ? 8 : 16;
-        var o = _acc.Allocate1D<float>((long)totalFrames * h * scale * w * scale * 3);
+        var (parts, perPart) = FrameParts(totalFrames, h * scale * w * scale, single);
         var lk = new Ltx.LtxKernels(_acc);
         int written = 0;
         try
@@ -473,7 +495,7 @@ public sealed class WanVae : IDisposable
                 int pixels = Hs * Ws;
                 using var chunk = _acc.Allocate1D<float>(3L * frames * pixels);
                 _wk.ToChannelFirstClamp3(head.View, chunk.View, frames * pixels);
-                lk.FramesNhwc01(chunk.View, o.View, frames, pixels, written);
+                Ltx.LtxDecodeTiling.WriteFrames(lk, chunk.View, written, frames, pixels, parts, perPart, totalFrames);
                 written += frames;
                 await _acc.SynchronizeAsync();
             }
@@ -482,16 +504,16 @@ public sealed class WanVae : IDisposable
                 int pixels = Hs * 2 * Ws * 2;
                 using var chunk = _acc.Allocate1D<float>(3L * frames * pixels);
                 _wk.UnpatchifyVideo(headChunk.View, chunk.View, frames, Hs, Ws);          // [3, frames, 2 Hs, 2 Ws]
-                lk.FramesNhwc01(chunk.View, o.View, frames, pixels, written);
+                Ltx.LtxDecodeTiling.WriteFrames(lk, chunk.View, written, frames, pixels, parts, perPart, totalFrames);
                 written += frames;
                 await _acc.SynchronizeAsync();
             }
             if (_v21) await DecodeCore21Async(z, Fz, h, w, Emit21Async, zDev);
             else await DecodeCoreAsync(z, Fz, h, w, EmitAsync, zDev);
             if (written != totalFrames) throw new InvalidOperationException($"decoded {written} frames, expected {totalFrames}");
-            return o;
+            return parts;
         }
-        catch { o.Dispose(); throw; }
+        catch { await _acc.SynchronizeAsync(); foreach (var p in parts) p.Dispose(); throw; }
     }
 
     /// <summary>

@@ -49,7 +49,7 @@ public sealed class ZImageTransformer : IDisposable, IDeviceSized
         long N = _n;                                                                        // every buffer holds the longest caption
         _h = Alloc(N * Dim); _norm = Alloc(N * Dim); _qkv = Alloc(N * 3 * Dim); _attn = Alloc(N * Dim); _proj = Alloc(N * Dim);
         _gateUp = Alloc(N * 2 * Ffn); _act = Alloc(N * Ffn);
-        _scores = Alloc(_k.UsesFlashAttention(HeadDim) ? 1 : (long)Heads * N * N);
+        _scores = Alloc(_k.ScoresElements(HeadDim, Heads, N, N));
         _cosT = Alloc(N * HeadDim); _sinT = Alloc(N * HeadDim); _out = Alloc(N * InChannels);
         _tproj = Alloc(TimeChannels); _thid = Alloc(1024); _c = Alloc(AdaDim); _cAct = Alloc(AdaDim); _mod = Alloc(4 * Dim); _modOut = Alloc(2 * Dim);
         _capIn = Alloc((long)_nCapPad * CapDim);

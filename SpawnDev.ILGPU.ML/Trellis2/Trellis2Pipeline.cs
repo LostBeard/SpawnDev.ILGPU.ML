@@ -168,6 +168,7 @@ public sealed class Trellis2Pipeline : IDisposable
 
         // ---- 1. sparse structure ------------------------------------------------------------------------
         var (coords32, n0, ssLatent, ssRes) = await SampleStructureAsync(ssCond, ssNeg.View, ssTokens, slatGrid, seed, suffix, sw, ct);
+        if (n0 > BufferTokenCap()) { coords32.Dispose(); ThrowOverTokenCap(n0, res, res > 512 ? "Use the 1024 cascade (it lowers the resolution to fit) or the 512 pipeline." : "This picture's object is too large for this device."); }
 
         // ---- 2. shape latent ---------------------------------------------------------------------------
         MemoryBuffer1D<float, Stride1D.Dense> shapeSlat;       // the sampler output (normalised space): conditions the texture flow
@@ -313,11 +314,19 @@ public sealed class Trellis2Pipeline : IDisposable
 
     /// <summary>
     /// The reference's token cap (<c>max_num_tokens</c> 49152), lowered where one buffer cannot hold the finest decoder level: the decoder's last level is a
-    /// [voxels, 64] tensor with about 360 voxels per token (measured 361 at 1024, 345 at 1536), and a WebGPU buffer is at most <c>maxBufferSize</c> (2 GiB on this
-    /// adapter: 20,971 tokens at 400 voxels per token with a margin). The resolution then steps down 128 at a time, as the reference does for its own cap.
+    /// [voxels, 64] tensor with about 360 voxels per token (measured 361 at 1024, 345 at 1536), and one buffer is at most <see cref="Accelerator.MaxBufferLengthInBytes"/>
+    /// (WebGPU 2 GiB: 20,971 tokens at 400 voxels per token with a margin; OpenCL its max allocation; WebGL / Wasm 1 GiB) and int.MaxValue elements on every backend.
+    /// Was WebGPU only and read <c>MemorySize</c> (12-07 audit). The cascade then steps the resolution down 128 at a time, as the reference does for its own cap.
     /// </summary>
-    private int DefaultMaxTokens()
-        => _acc.AcceleratorType == global::ILGPU.Runtime.AcceleratorType.WebGPU ? (int)Math.Min(49152L, _acc.MemorySize / (400L * 64 * 4)) : 49152;
+    private int DefaultMaxTokens() => (int)Math.Min(49152L, BufferTokenCap());
+
+    /// <summary>The most tokens whose decoder last level fits one buffer of this device (no reference cap: the hard bound, checked before the flows run).</summary>
+    private long BufferTokenCap() => Math.Min(_acc.MaxBufferLengthInBytes, 4L * int.MaxValue) / (400L * 64 * 4);
+
+    // past the cap the decoder's last level cannot be allocated: say so before the flows run (minutes), not when the decode fails
+    private void ThrowOverTokenCap(int tokens, int res, string what)
+        => throw new InvalidOperationException($"TRELLIS.2 at {res}: {tokens} tokens, but this device's largest buffer ({_acc.MaxBufferLengthInBytes} bytes) holds the decoder's last level " +
+            $"(about 400 voxels x 64 channels a token) for at most {BufferTokenCap()} tokens. {what}");
 
     /// <summary>
     /// The CASCADE pipelines of TRELLIS.2 (<c>1024_cascade</c>, <c>1536_cascade</c>; the reference's default is <c>1024_cascade</c>): the sparse structure at 32^3 and the shape latent from the 512 checkpoint on the 512 px
@@ -410,6 +419,7 @@ public sealed class Trellis2Pipeline : IDisposable
             if (nTok < maxTokens || hrRes == 1024) break;
             hrRes -= 128;
         }
+        if (nTok > BufferTokenCap()) ThrowOverTokenCap(nTok, hrRes, "The cascade cannot go below 1024: use a smaller object in the picture or the 512 pipeline.");
         if (hrRes != targetRes) Console.WriteLine($"Due to the limited number of tokens, the resolution is reduced to {hrRes}.");
         using var hrCoords = _acc.Allocate1D<int>((long)nTok * 3);
         hrCoords.View.CopyFromCPU(tokens);

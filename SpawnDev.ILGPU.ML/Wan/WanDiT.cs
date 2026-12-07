@@ -127,7 +127,7 @@ public sealed class WanDiT : IDisposable
         _e0A = Alloc(6 * C); _e0B = Alloc(6 * C); _modA = Alloc(6 * C); _modB = Alloc(6 * C); _hmA = Alloc(2 * C); _hmB = Alloc(2 * C);
         _patches = Alloc((long)N * _inCh * 4); _hid = Alloc((long)N * C); _hn = Alloc((long)N * C); _qkv = Alloc((long)N * 3 * C); _q = Alloc((long)N * C);
         _kv = Alloc((long)_textLen * 2 * C); _attn = Alloc((long)N * C); _proj = Alloc((long)N * C); _mlp = Alloc((long)N * _ffn);
-        _scores = Alloc(_k.UsesFlashAttention(_headDim) ? 1 : (long)_heads * N * Math.Max(N, _textLen));
+        _scores = Alloc(_k.ScoresElements(_headDim, _heads, N, Math.Max(N, _textLen)));
         _headOut = Alloc((long)N * _outCh * 4);
         _ctxIn = Alloc((long)_textLen * _textDim); _ctxHid = Alloc((long)_textLen * C);
     }

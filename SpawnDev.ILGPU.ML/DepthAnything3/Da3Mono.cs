@@ -144,7 +144,7 @@ public sealed class Da3Mono : IDisposable
         var att = Slot(SAtt, (long)N * Dim);
         var h = Slot(SH, (long)N * Dim);
         var f = Slot(SF, (long)N * 4 * Dim);
-        FV scores = _dk.UsesFlashAttention(HeadDim) ? default : Slot(SScores, (long)Heads * N * N);
+        FV scores = _dk.UsesFlashAttention(HeadDim) ? default : Slot(SScores, _dk.ScoresElements(HeadDim, Heads, N, N));
         _lsAdd ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, int>(LayerScaleAddImpl);
         var feats = new FV[4];
         int fi = 0;

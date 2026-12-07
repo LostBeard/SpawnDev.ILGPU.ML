@@ -17,6 +17,8 @@ no buffer may hold more than int.MaxValue elements on any backend.
 | Device frames past one buffer | `WanVideo.DeviceFrameParts` (LTX, LTX-2) | the two tiled tests (automatic plan, 2 parts) |
 | Wan VAE spatial attention (Qwen-Image VAE at 1328^2 needed 3.04 GB) | query chunks from the buffer limit | `Wan_SpatialAttention_ChunkedMatchesWhole` |
 | `DiTKernels.Linear` int wrap (`_linear(M * N)` past int.MaxValue) | row chunks | `DiT_Linear_RowChunks_MatchOneCall` |
+| Browser GPU watchdog (TDR) on slower cards: LTX DiT, attention, Linear, ConvTaps, SdVae convs | submit per block third / per chunk; work-capped row chunks | `DiT_Linear_RowChunks_MatchOneCall`, `ConvTaps_BrowserSubmitChunks_MatchOneCall`; Lore's RTX 2060 rerun |
+| TRELLIS.2 token cap (MemorySize, WebGPU only; cascade stopped over the cap at 1024; plain pipelines unchecked) | buffer-derived bound on every backend, fail before the flows | (bound only: chunking the last level is item 4) |
 | Rule 4 (Lore's heap report, `_DevComms/2026-12-07-1330-Lore-TO-Tuvok-ml-apis-through-dotnet-heap.md`) | LTX device conditions, device tokens, Upscale on device, FLUX.2 / Flux3 device IMAGE out, FLUX.2 references from a device IMAGE, Flux3 latents into the VAE on device, LTX preview on device | `Ltx_ImageCover_MatchesPrepareImage`, `Flux2_DeviceImage_MatchesHostPlanes`, `Flux2_ReferencePrep_Device_MatchesHost`, `LatentPreview_Device_MatchesHost`, pipeline device-vs-host tests |
 
 ## Open, in the order they break at sizes a user picks (WebGPU 2 GiB)
@@ -53,8 +55,8 @@ Numbers are from the audit agent's reading (file:line cited there were opened an
    2576^2. Row chunks (same as 2).
 7. **Flux3 references** stay host rows (`Flux3Pipeline.EncodeReferencesAsync`, cached as `float[]`): encode and keep them on the device; accept
    `Flux2ReferenceImage.Image01` there too.
-8. **WebGL** has no flash attention: every transformer's score buffer passes its 1 GiB limit at about N > 4.7k tokens. Query chunks (exact), as the Wan
-   VAE attention now does.
+8. ~~**WebGL** has no flash attention: every transformer's score buffer passes its 1 GiB limit at about N > 4.7k tokens.~~ DONE: `ScoresElements` +
+   query-chunked `ReferenceAttention` (`DiT_ReferenceAttention_QueryChunks_MatchWhole`).
 
 Every item: a test at a size the device holds with the chunk / band / tile size forced small, against the unchunked path (exact or float-order
 bound), plus a red check; the planner arithmetic tested on the host at the failing production size.

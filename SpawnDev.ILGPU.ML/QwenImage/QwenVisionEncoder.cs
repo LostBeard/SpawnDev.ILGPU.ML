@@ -67,7 +67,7 @@ public sealed class QwenVisionEncoder : IDisposable
         long N = maxTokens;
         _in = Alloc(N * PatchIn); _x = Alloc(N * Width); _h = Alloc(N * Width); _hn = Alloc(N * Width); _qkv = Alloc(N * 3 * Width); _attn = Alloc(N * Width); _proj = Alloc(N * Width);
         _gateUp = Alloc(N * 2 * Inter); _act = Alloc(N * Inter); _merged = Alloc(N / 4 * 4 * Width); _y = Alloc(N / 4 * OutDim); _out = Alloc(N / 4 * OutDim);
-        _scores = Alloc(_k.UsesFlashAttention(HeadDim) ? 1 : (long)Heads * N * N);
+        _scores = Alloc(_k.ScoresElements(HeadDim, Heads, N, N));
         _xs = Alloc(N * Inter);                                                                 // the widest 8-bit (scaled) input: down_proj's [n, 3420] (the merger's [n / 4, 5120] is n * 1280)
         var inv = new float[HeadDim / 2];
         for (int i = 0; i < HeadDim / 4; i++) inv[i] = inv[i + HeadDim / 4] = 1f / MathF.Pow(RopeTheta, 2f * i / (HeadDim / 2));   // 20 frequencies over dim 40, for h then for w
@@ -183,7 +183,7 @@ public sealed class QwenVisionEncoder : IDisposable
 
         int maxSeg = 0;
         for (int s = 1; s < pics.Length; s++) maxSeg = Math.Max(maxSeg, pics[s] - pics[s - 1]);
-        if (!_k.UsesFlashAttention(HeadDim) && _scores.Length < (long)Heads * maxSeg * maxSeg) throw new InvalidOperationException("scores buffer too small");
+        if (!_k.UsesFlashAttention(HeadDim) && _scores.Length < (long)Heads * maxSeg) throw new InvalidOperationException("scores buffer too small for one query row");
         for (int l = 0; l < Depth; l++)
         {
             // browser: a command buffer per block (DeviceSync.Submit; a no-op on desktop). A whole forward in ONE command buffer can outrun a slow
