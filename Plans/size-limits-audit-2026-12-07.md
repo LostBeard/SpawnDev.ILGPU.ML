@@ -44,7 +44,12 @@ Numbers are from the audit agent's reading (file:line cited there were opened an
    Unguarded int products at `Ltx2Transformer.cs:341/354/356/638` and `DiTKernels.cs:775` wrap at (F + 1) hw >= 262,144. Row chunks (rows are
    independent outside attention), and long arithmetic for the products.
 4. (BOUNDS DONE 12-07: buffer-derived token cap on every backend before the flows; `TextureBaker.MaxTextureSize` checked before sampling.
-   OPEN: chunking the decoder's last level to raise the token cap) **TRELLIS.2** (`Trellis2/`): token cap only for the cascade and only on WebGPU, from `MemorySize` (not the binding limit: use
+   OPEN: raising the cap. Today `BufferTokenCap` = limit / (400 voxels x 64 ch x 4 B) = 20,971 tokens on WebGPU vs the 49,152 default, so the browser
+   builds coarser models. Scope (12-07 reading): every per-voxel map of the decoder's last 1-2 levels (h2 / h3 / h4 / xs [m, 64], nbr2 [m, 27] ints)
+   held as index-range bands; children are written in parent order, so a band of parents with x in [a, b] has its 3x3x3 neighbours among parents
+   with x in [a-1, b+1]: a contiguous index window (verify the x-major order at level 0 first); each conv gathers that window and rebases its
+   neighbour table. THEN the consumers of the decoder's [m, outCh] output (mesh extraction, texture decoder, bake) must be audited at m = 400 x 49k
+   voxels before the cap moves) **TRELLIS.2** (`Trellis2/`): token cap only for the cascade and only on WebGPU, from `MemorySize` (not the binding limit: use
    `MaxBufferLengthInBytes`); the step-down loop exits at 1024 still over the cap (`Trellis2Pipeline.cs:410`); plain `Resolution = 1024` has no cap
    (64^3 tokens). Decoder last level [m4, 64] (`SparseVaeDecoder.cs:195/216/220/242`, 256 B a voxel) is over 2 GiB at ~23k tokens: the sparse
    decoder is fully local, so exact chunks with a 1-2 voxel halo. Texture bake `a` / `b` 24 B a texel (`TextureBaker.cs:237`): `TextureSize` above
