@@ -848,6 +848,33 @@ public abstract partial class MLTestBase
             });
             Ur_Expect(dev.DeviceFrames != null && dev.Data.Length == 0 && dev.Latent == null, $"{name}: the device run returns device frames only");
             report.Add($"{name}: " + DeviceFramesCheck(host.Data, await dev.DeviceFrames!.View.CopyToHostAsync(), host.Frames, host.Height, host.Width));
+            if (req.Conditions is { Count: 1 } cs && cs[0].Rgb != null)
+            {
+                // the same picture given as ComfyUI's IMAGE on the device (resized there in float32: 6e-6 from the host's double resize of the bytes, Ltx_ImageCover_MatchesPrepareImage).
+                // Both runs in fp32 (tensor cores off): with them on, a 6e-6 input change flips fp16 roundings and the trajectory spreads to their own noise (5.2e-3 measured, 12-07;
+                // the tensor-core path is 6.5e-2 from the fp32 reference), which would hide a plumbing fault; in fp32 a 1e-5 input change moves the result ~1e-4.
+                var img = new float[cs[0].Rgb!.Length];
+                for (int i = 0; i < img.Length; i++) img[i] = cs[0].Rgb![i] / 255f;
+                using var imgDev = accelerator.Allocate1D(img);
+                bool tc = DiTKernels.EnableTensorCores;
+                try
+                {
+                    DiTKernels.EnableTensorCores = false;
+                    using var bytesRun = await pipe.GenerateAsync(new Ltx.LtxRequest
+                    {
+                        Prompt = req.Prompt, PromptEmbedding = req.PromptEmbedding, Width = req.Width, Height = req.Height, Frames = req.Frames, Seed = req.Seed, Conditions = cs, DeviceFrames = true,
+                    });
+                    using var devImg = await pipe.GenerateAsync(new Ltx.LtxRequest
+                    {
+                        Prompt = req.Prompt, PromptEmbedding = req.PromptEmbedding, Width = req.Width, Height = req.Height, Frames = req.Frames, Seed = req.Seed,
+                        Conditions = new[] { Ltx.LtxCondition.Device(imgDev.View, cs[0].Width, cs[0].Height, frameIndex: cs[0].FrameIndex, strength: cs[0].Strength) }, DeviceFrames = true,
+                    });
+                    var m = WanCompare(await devImg.DeviceFrames!.View.CopyToHostAsync(), await bytesRun.DeviceFrames!.View.CopyToHostAsync());
+                    report.Add($"{name}, the picture as a device IMAGE (fp32): relRMS {m.RelRms:E2}, maxAbs {m.MaxAbs:F4} vs the bytes");
+                    Ur_Expect(m.RelRms < 1e-3, $"{name}: the device IMAGE condition moves the clip {m.RelRms:E2} from the same picture as bytes (fp32)");
+                }
+                finally { DiTKernels.EnableTensorCores = tc; }
+            }
         }
         string line = string.Join("; ", report);
         Console.WriteLine("[Ltx] device pipeline: " + line);

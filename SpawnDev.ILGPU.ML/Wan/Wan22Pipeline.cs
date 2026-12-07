@@ -118,18 +118,30 @@ public sealed class WanVideo : IDisposable
     /// <summary>The frames [3, Frames, Height, Width] channel-first in [-1, 1]; empty when the pipeline was asked for <see cref="FramesRgba"/> or <see cref="DeviceFrames"/> instead.</summary>
     public required float[] Data { get; init; }
     /// <summary>
-    /// The frames on the pipeline's accelerator when the request asked for them (<c>DeviceFrames</c>): [Frames, Height, Width, 3] channel-last in 0..1 = clamp((x + 1) / 2, 0, 1)
-    /// of the decoder's [-1, 1] output (ComfyUI's VAEDecode and its IMAGE type). Nothing was read back to the host. The caller owns it: <see cref="Dispose"/> frees it.
+    /// The frames on the pipeline's accelerator when the request asked for them (<c>DeviceFrames</c>) and they fit one device buffer: [Frames, Height, Width, 3] channel-last in 0..1 =
+    /// clamp((x + 1) / 2, 0, 1) of the decoder's [-1, 1] output (ComfyUI's VAEDecode and its IMAGE type). Nothing was read back to the host. The caller owns it: <see cref="Dispose"/> frees it.
+    /// Null when the clip is larger than one buffer of the device (<see cref="Accelerator.MaxBufferLengthInBytes"/>): <see cref="DeviceFrameParts"/> always has them.
     /// </summary>
-    public MemoryBuffer1D<float, Stride1D.Dense>? DeviceFrames { get => _deviceFrames; init => _deviceFrames = value; }
-    private MemoryBuffer1D<float, Stride1D.Dense>? _deviceFrames;
+    public MemoryBuffer1D<float, Stride1D.Dense>? DeviceFrames { get => _parts is { Count: 1 } p ? p[0] : null; init => _parts = value == null ? null : new[] { value }; }
+    /// <summary>
+    /// The device frames as consecutive buffers of whole frames, each [n, Height, Width, 3] (n = its length / (3 Width Height)) and within the device's buffer limit: one buffer when
+    /// the clip fits one (the same buffer as <see cref="DeviceFrames"/>), several when it does not (the LTX decoder at sizes past the limit). The caller owns them: <see cref="Dispose"/> frees them.
+    /// </summary>
+    public IReadOnlyList<MemoryBuffer1D<float, Stride1D.Dense>>? DeviceFrameParts { get => _parts; init => _parts = value; }
+    private IReadOnlyList<MemoryBuffer1D<float, Stride1D.Dense>>? _parts;
     /// <summary>
     /// Hands <see cref="DeviceFrames"/> over to the caller: returns it and clears the property, so <see cref="Dispose"/> no longer frees it (the caller now owns it, e.g. an
-    /// IMAGE that keeps the buffer). Null when there are none or they were taken already.
+    /// IMAGE that keeps the buffer). Null when there are none or they were taken already. Throws when the frames are in several buffers: take them with <see cref="TakeDeviceFrameParts"/>.
     /// </summary>
-    public MemoryBuffer1D<float, Stride1D.Dense>? TakeDeviceFrames() { var b = _deviceFrames; _deviceFrames = null; return b; }
-    /// <summary>Frees <see cref="DeviceFrames"/> unless they were taken (<see cref="TakeDeviceFrames"/>); nothing else here holds device memory.</summary>
-    public void Dispose() { _deviceFrames?.Dispose(); _deviceFrames = null; }
+    public MemoryBuffer1D<float, Stride1D.Dense>? TakeDeviceFrames()
+    {
+        if (_parts is { Count: > 1 }) throw new InvalidOperationException($"the frames are in {_parts.Count} device buffers (the clip is larger than one): use TakeDeviceFrameParts");
+        var b = _parts?[0]; _parts = null; return b;
+    }
+    /// <summary>Hands <see cref="DeviceFrameParts"/> over to the caller (see <see cref="TakeDeviceFrames"/>). Null when there are none or they were taken already.</summary>
+    public IReadOnlyList<MemoryBuffer1D<float, Stride1D.Dense>>? TakeDeviceFrameParts() { var p = _parts; _parts = null; return p; }
+    /// <summary>Frees the device frames unless they were taken (<see cref="TakeDeviceFrames"/>, <see cref="TakeDeviceFrameParts"/>); nothing else here holds device memory.</summary>
+    public void Dispose() { if (_parts != null) foreach (var b in _parts) b.Dispose(); _parts = null; }
     /// <summary>
     /// The frames as RGBA bytes, one array per frame, when the request asked for them (<c>RgbaFrames</c>): converted on the device and read back a frame at a time, a quarter of
     /// the float data's size and no array of hundreds of megabytes (the browser's .NET heap runs out after a few 704x480 x97 clips of floats).

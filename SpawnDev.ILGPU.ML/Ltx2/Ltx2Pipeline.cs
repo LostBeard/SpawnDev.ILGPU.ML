@@ -362,12 +362,12 @@ public sealed class Ltx2Pipeline
             Array.Copy(latent, V, audioLatent, 0, A);
         }
         progress?.Report(new WanProgress("decode", 0, "loading the video decoder"));
-        float[] video = Array.Empty<float>(); byte[][]? rgba = null; MemoryBuffer1D<float, Stride1D.Dense>? deviceFrames = null;
+        float[] video = Array.Empty<float>(); byte[][]? rgba = null; IReadOnlyList<MemoryBuffer1D<float, Stride1D.Dense>>? deviceFrames = null;
         try
         {
             using var vae = await Ltx2VideoDecoder.OpenAsync(_acc, _source, _paths.Repo, _paths.Checkpoint, ct);
             progress?.Report(new WanProgress("decode", 0, "decoding the video"));
-            if (videoDev != null) deviceFrames = await vae.DecodeDeviceFramesAsync(videoDev.View, F, H, W);
+            if (videoDev != null) deviceFrames = await vae.DecodeDeviceFramePartsAsync(videoDev.View, F, H, W);
             else if (req.RgbaFrames) rgba = await vae.DecodeRgbaFramesAsync(videoLatent, F, H, W);
             else video = await vae.DecodeAsync(videoLatent, F, H, W);
             await _acc.SynchronizeAsync();
@@ -386,7 +386,7 @@ public sealed class Ltx2Pipeline
         progress?.Report(new WanProgress("decode", 1, "done"));
         return new Ltx2Clip
         {
-            Video = new WanVideo { Data = video, FramesRgba = rgba, DeviceFrames = deviceFrames, Width = req.Width, Height = req.Height, Frames = req.Frames, Latent = videoDev != null ? null : videoLatent },
+            Video = new WanVideo { Data = video, FramesRgba = rgba, DeviceFrameParts = deviceFrames, Width = req.Width, Height = req.Height, Frames = req.Frames, Latent = videoDev != null ? null : videoLatent },
             Audio = wav, VideoLatent = videoLatent, AudioLatent = audioLatent, Seconds = seconds,
         };
     }

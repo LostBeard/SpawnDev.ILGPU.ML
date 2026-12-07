@@ -4,6 +4,33 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **LTX-Video VAE decode at any size the API accepts (automatic, exact tiles).** 1024x768 x 185 frames with Upscale (second pass 1344x960) asked
+  WebGPU for 7.6 GB buffers (limit 2 GiB) and failed with 55 validation errors. `LtxVae` now plans every decode from the device's real limits
+  (`Accelerator.MaxBufferLengthInBytes`, SpawnDev.ILGPU 5.4.66, and the free memory): one pass when it fits (unchanged), otherwise the decoder runs
+  whole up to the latest checkpoint that fits and tiles the stages after it. Every layer of this decoder is local (per-voxel pixel norm, 3x3x3
+  convolutions, constant timestep embeddings), so each tile carries a halo as deep as the layers after the cut reach and its core is the one-pass
+  result; nothing is blended. `LtxVae.LastPlan` says what ran; `MaxBufferBytes` / `MemoryBudgetBytes` override the limits. Every buffer also stays
+  under int.MaxValue elements (the kernels index with int: one-pass decodes past 2^31 elements overflowed silently before).
+- **LTX-2 video decoder: the same automatic exact tiling** (`Ltx2VideoDecoder.LastPlan`, `MaxBufferBytes`, `MemoryBudgetBytes`,
+  `DecodeDeviceFramePartsAsync`; `Ltx2Pipeline` returns `DeviceFrameParts`). Its decoder failed from about 1024x544 at 121 frames on WebGPU (3.5 GB
+  at 1280x704x121). Reflection padding instead of zeros changes nothing: the clip's edges are a tile's edges wherever it applies. Planner, tiled
+  driver and the host / RGBA / parts front ends are shared (`Ltx/LtxDecodeTiling.cs`). Gates: `Ltx_VaeDecode_TiledMatchesOnePass`,
+  `Ltx2_VideoDecode_TiledMatchesOnePass` (forced tiles from every checkpoint: 0 of up to 58.5M values differ on CUDA and WebGPU; one cell less halo
+  must differ), `Ltx_VaeDecodePlan_FitsDeviceLimits`.
+- **Test: `Ltx2_Pipeline_DeviceFrames_MatchHostPath` runs two steps**: eight steps twice streamed the 19B transformer from SATA past PMT's 600 s cap
+  (killed 11-25 and 12-07); the device-vs-host comparison does not depend on the step count.
+- **Device frames in parts.** A clip larger than one device buffer comes back as several buffers of whole frames:
+  `LtxVae.DecodeDeviceFramePartsAsync`, `WanVideo.DeviceFrameParts` / `TakeDeviceFrameParts` (`DeviceFrames` is the single buffer when there is one,
+  null otherwise; `TakeDeviceFrames` throws on a split clip).
+- **LTX two-pass (Upscale): the latent stays on the device between the passes** (first pass, `LtxLatentUpsampler.UpsampleDeviceAsync` with its
+  AdaIN in float32 on the device, second pass).
+- **LTX conditioned sampler builds its token sequence on the device**: starting noise packed there, the conditions encoded with
+  `LtxVaeEncoder.EncodeDeviceAsync` and blended in by kernels (it packed and blended on the host, reading every condition latent back).
+- **`LtxCondition.Images01` / `LtxCondition.Device`**: a condition as ComfyUI's IMAGE on the device ([F, H, W, 3] in 0..1), resized to cover and
+  centre-cropped there (`LtxKernels.ImageCover`, `PrepareImage`'s arithmetic): no picture through the .NET heap (Lore 12-07). Works with Upscale.
+- **Wan VAE spatial attention in query chunks** (`WanKernels.SpatialAttention` rowsPerChunk): the N x N score buffer passed 2 GiB at Qwen-Image's
+  native 1328x1328 (3.04 GB). Rows per chunk come from the buffer limit; sizes that fit run as one chunk, unchanged; a chunked run is the same math.
+
 ## 5.8.58 - 2026-12-02 - SpawnDev.ILGPU 5.4.65, SpawnDev.SpawnJS 3.0.13
 
 - Depends on SpawnDev.ILGPU 5.4.65 (WebGL `BufferRetypeCount`) and SpawnDev.SpawnJS 3.0.13 / SpawnJS.Blazor 3.0.13 (`Array<T>` foreach and

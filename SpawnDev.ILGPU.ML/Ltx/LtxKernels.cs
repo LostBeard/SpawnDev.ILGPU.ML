@@ -209,6 +209,83 @@ public sealed class LtxKernels
 
     // o[i] = a[i] + c * b[i]   (the image-conditioning noise: a hard-conditioned token is its clean latent plus noise scaled by (t / 1000)^2)
     private Action<Index1D, FV, FV, FV, float>? _addScaled;
+    // ComfyUI's IMAGE [F, h, w, 3] in 0..1 -> pixels [3, keep, outH, outW] in [-1, 1]: scaled to cover the output (the larger ratio), centre-cropped, bilinear: Wan22Pipeline.PrepareImage's
+    // arithmetic (there on bytes in double, (v / 127.5 - 1); here on 0..1 floats, 2 v - 1)
+    private Action<Index1D, FV, FV, int, int, int, int, int, float, float, float>? _imageCover;
+    private static void ImageCoverImpl(Index1D i, FV img, FV o, int w, int h, int outW, int outH, int keep, float scale, float ox, float oy)
+    {
+        int x = i % outW, r = i / outW, y = r % outH, f = r / outH;
+        float fx = (x + ox + 0.5f) / scale - 0.5f, fy = (y + oy + 0.5f) / scale - 0.5f;
+        fx = fx < 0f ? 0f : (fx > w - 1 ? w - 1 : fx); fy = fy < 0f ? 0f : (fy > h - 1 ? h - 1 : fy);
+        int x0 = (int)fx, y0 = (int)fy, x1 = x0 + 1 < w ? x0 + 1 : w - 1, y1 = y0 + 1 < h ? y0 + 1 : h - 1;
+        float ax = fx - x0, ay = fy - y0;
+        long fb = (long)f * h * w;
+        for (int c = 0; c < 3; c++)
+        {
+            float v = img[(fb + (long)y0 * w + x0) * 3 + c] * (1 - ax) * (1 - ay) + img[(fb + (long)y0 * w + x1) * 3 + c] * ax * (1 - ay)
+                    + img[(fb + (long)y1 * w + x0) * 3 + c] * (1 - ax) * ay + img[(fb + (long)y1 * w + x1) * 3 + c] * ax * ay;
+            o[(((long)c * keep + f) * outH + y) * outW + x] = 2f * v - 1f;
+        }
+    }
+    /// <summary>
+    /// The first <paramref name="keep"/> pictures of ComfyUI's IMAGE <paramref name="img"/> [F, <paramref name="h"/>, <paramref name="w"/>, 3] in 0..1, scaled to cover <paramref name="outW"/> x
+    /// <paramref name="outH"/>, centre-cropped and bilinear, into <paramref name="o"/> [3, keep, outH, outW] in [-1, 1] (Wan22Pipeline.PrepareImage on the device).
+    /// </summary>
+    public void ImageCover(FV img, FV o, int w, int h, int outW, int outH, int keep)
+    {
+        double scale = Math.Max((double)outW / w, (double)outH / h);
+        double ox = (w * scale - outW) / 2, oy = (h * scale - outH) / 2;
+        _imageCover ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int, int, int, int, float, float, float>(ImageCoverImpl);
+        _imageCover(keep * outH * outW, img, o, w, h, outW, outH, keep, (float)scale, (float)ox, (float)oy);
+    }
+
+    // The conditioned sampler's token sequence, assembled on the device (tokens [Nt, 128] token-major; latents [128, n] channel-first)
+    private Action<Index1D, FV, FV, int, int>? _channelsToTokens;
+    private static void ChannelsToTokensImpl(Index1D i, FV ch, FV tokens, int N, int at) { int n = i / 128, c = i % 128; tokens[((long)at + n) * 128 + c] = ch[(long)c * N + n]; }
+    /// <summary>[128, N] channel-first -> tokens [at, at + N) of a [Nt, 128] sequence (the host Pack).</summary>
+    public void ChannelsToTokens(FV ch, FV tokens, int N, int at)
+    {
+        _channelsToTokens ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int>(ChannelsToTokensImpl);
+        _channelsToTokens(N * 128, ch, tokens, N, at);
+    }
+    private Action<Index1D, FV, FV, float, int, int, int>? _lerpTokens;
+    private static void LerpTokensImpl(Index1D i, FV tokens, FV cl, float s, int tokenOff, int clN, int clOff)
+    {
+        int t = i / 128, c = i % 128;
+        long d = ((long)tokenOff + t) * 128 + c;
+        float m = tokens[d];
+        tokens[d] = m + s * (cl[(long)c * clN + clOff + t] - m);
+    }
+    /// <summary>torch.lerp(tokens, condition, s) over <paramref name="count"/> tokens from <paramref name="tokenOff"/>, the condition latent [128, clN] read from token <paramref name="clOff"/>.</summary>
+    public void LerpTokens(FV tokens, FV cl, float s, int tokenOff, int clN, int clOff, int count)
+    {
+        _lerpTokens ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, float, int, int, int>(LerpTokensImpl);
+        _lerpTokens(count * 128, tokens, cl, s, tokenOff, clN, clOff);
+    }
+    private Action<Index1D, FV, FV, FV, float, int, int, int>? _extraTokens;
+    private static void ExtraTokensImpl(Index1D i, FV tokens, FV n2, FV cl, float s, int at, int n2N, int clN)
+    {
+        int t = i / 128, c = i % 128;
+        float nv = n2[(long)c * n2N + t];
+        tokens[((long)at + t) * 128 + c] = nv + s * (cl[(long)c * clN + t] - nv);
+    }
+    /// <summary>A condition's extra tokens: lerp(noise, condition, s) for its first <paramref name="count"/> tokens (noise [128, n2N], condition [128, clN]) into tokens [at, at + count).</summary>
+    public void ExtraTokens(FV tokens, FV n2, FV cl, float s, int at, int n2N, int clN, int count)
+    {
+        _extraTokens ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, float, int, int, int>(ExtraTokensImpl);
+        _extraTokens(count * 128, tokens, n2, cl, s, at, n2N, clN);
+    }
+
+    // x = a * x + b * l (prepare_latents: sigma * noise + (1 - sigma) * latents, with the latents on the device)
+    private Action<Index1D, FV, FV, float, float>? _blend;
+    private static void BlendImpl(Index1D i, FV x, FV l, float a, float b) => x[i] = a * x[i] + b * l[i];
+    /// <summary>x = <paramref name="a"/> x + <paramref name="b"/> l over <paramref name="count"/> elements, in place in <paramref name="x"/>.</summary>
+    public void Blend(FV x, FV l, float a, float b, int count)
+    {
+        _blend ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, float, float>(BlendImpl);
+        _blend(count, x, l, a, b);
+    }
+
     private static void AddScaledImpl(Index1D i, FV a, FV b, FV o, float c) => o[i] = a[i] + c * b[i];
     public void AddScaled(FV a, FV b, float c, FV o, int count)
     {
@@ -392,6 +469,54 @@ public sealed class LtxKernels
     {
         _framesNhwc01 ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int, int>(ImageTensorKernels.ToImage01Impl);
         _framesNhwc01(3 * frames * pixels, video, o, frames, pixels, first);
+    }
+
+    // FramesNhwc01 from frames [srcFirst, srcFirst + count) of a chunk [3, srcFrames, pixels] (a chunk can straddle two of the caller's frame buffers)
+    private Action<Index1D, FV, FV, int, int, int, int>? _chunkFramesNhwc01;
+    private static void ChunkFramesNhwc01Impl(Index1D i, FV video, FV o, int srcFrames, int srcFirst, int pixels, int dstFirst)
+    {
+        int c = i % 3, p = (i / 3) % pixels, f = i / (3 * pixels);
+        float q = (video[((long)c * srcFrames + srcFirst + f) * pixels + p] + 1f) * 0.5f;
+        o[((long)(dstFirst + f) * pixels + p) * 3 + c] = q < 0f ? 0f : (q > 1f ? 1f : q);
+    }
+    /// <summary><see cref="FramesNhwc01"/> of <paramref name="count"/> frames from frame <paramref name="srcFirst"/> of a chunk [3, <paramref name="srcFrames"/>, pixels], into <paramref name="o"/> at frame <paramref name="dstFirst"/>.</summary>
+    public void ChunkFramesNhwc01(FV video, FV o, int srcFrames, int srcFirst, int count, int pixels, int dstFirst)
+    {
+        _chunkFramesNhwc01 ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int, int, int>(ChunkFramesNhwc01Impl);
+        _chunkFramesNhwc01(3 * count * pixels, video, o, srcFrames, srcFirst, pixels, dstFirst);
+    }
+
+    // a box [nT, nY, nX, C] out of a channel-last activation [T, sH, sW, C] at (t0, y0, x0): one tile's input (with its halo) for the tiled decode
+    private Action<Index1D, FV, FV, int, int, int, int, int, int, int, int>? _boxChannelLast;
+    private static void BoxChannelLastImpl(Index1D i, FV src, FV dst, int sH, int sW, int t0, int y0, int x0, int nY, int nX, int C)
+    {
+        int c = i % C, r = i / C, x = r % nX; r /= nX;
+        int y = r % nY, t = r / nY;
+        dst[i] = src[(((long)(t0 + t) * sH + y0 + y) * sW + x0 + x) * C + c];
+    }
+    /// <summary>Copy the box [<paramref name="nT"/>, <paramref name="nY"/>, <paramref name="nX"/>, C] at (<paramref name="t0"/>, <paramref name="y0"/>, <paramref name="x0"/>) of the channel-last <paramref name="src"/> [T, sH, sW, C] into <paramref name="dst"/>.</summary>
+    public void BoxChannelLast(FV src, FV dst, int sH, int sW, int t0, int y0, int x0, int nT, int nY, int nX, int C)
+    {
+        _boxChannelLast ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int, int, int, int, int, int, int>(BoxChannelLastImpl);
+        _boxChannelLast(nT * nY * nX * C, src, dst, sH, sW, t0, y0, x0, nY, nX, C);
+    }
+
+    // a box [3, nF, nY, nX] of channel-first planes copied between two videos: src at element sBase of each plane (planes sPlane apart, frames sFrame apart, rows sW apart), dst likewise
+    private Action<Index1D, FV, FV, int, int, int, int, int, int, int, int, int, int, int>? _boxPlanes;
+    private static void BoxPlanesImpl(Index1D i, FV src, FV dst, int sPlane, int sBase, int sFrame, int sW, int dPlane, int dBase, int dFrame, int dW, int nF, int nY, int nX)
+    {
+        int x = i % nX, r = i / nX, y = r % nY; r /= nY;
+        int f = r % nF, c = r / nF;
+        dst[(long)c * dPlane + dBase + (long)f * dFrame + (long)y * dW + x] = src[(long)c * sPlane + sBase + (long)f * sFrame + (long)y * sW + x];
+    }
+    /// <summary>
+    /// Copy a [3, <paramref name="nF"/>, <paramref name="nY"/>, <paramref name="nX"/>] box from the channel-first video <paramref name="src"/> [3, sF, sH, sW] at (<paramref name="sf"/>, <paramref name="sy"/>, <paramref name="sx"/>)
+    /// into the channel-first video <paramref name="dst"/> [3, dF, dH, dW] at (<paramref name="df"/>, <paramref name="dy"/>, <paramref name="dx"/>): a decoded tile's exact core into the clip.
+    /// </summary>
+    public void BoxPlanes(FV src, int sF, int sH, int sW, int sf, int sy, int sx, FV dst, int dF, int dH, int dW, int df, int dy, int dx, int nF, int nY, int nX)
+    {
+        _boxPlanes ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int, int, int, int, int, int, int, int, int, int>(BoxPlanesImpl);
+        _boxPlanes(3 * nF * nY * nX, src, dst, sF * sH * sW, (sf * sH + sy) * sW + sx, sH * sW, sW, dF * dH * dW, (df * dH + dy) * dW + dx, dH * dW, dW, nF, nY, nX);
     }
 
     /// <summary>The host twin of <see cref="FramesNhwc01"/>'s formula (tests compare the device frames with the host path through it).</summary>

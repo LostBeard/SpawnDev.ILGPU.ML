@@ -278,10 +278,11 @@ public sealed class WanKernels
     }
 
     // The VAE's single-head spatial attention over N voxels of one frame, head width D: qkv [N, 3D] (q | k | v), scale 1/sqrt(D)
-    private Action<Index1D, FV, FV, int, int, float>? _attnScores;
-    private static void AttnScoresImpl(Index1D idx, FV qkv, FV s, int N, int D, float scale)
+    private Action<Index1D, FV, FV, int, int, float, int>? _attnScores;
+    // scores of query rows [r0, r0 + idx / N): s[idx] for query r0 + idx / N against key idx % N
+    private static void AttnScoresImpl(Index1D idx, FV qkv, FV s, int N, int D, float scale, int r0)
     {
-        int i = idx / N, j = idx % N;
+        int i = r0 + idx / N, j = idx % N;
         long qb = (long)i * 3 * D, kb = (long)j * 3 * D + D;
         float acc = 0f;
         for (int d = 0; d < D; d++) acc = float.MultiplyAddEstimate(qkv[qb + d], qkv[kb + d], acc);
@@ -346,28 +347,42 @@ public sealed class WanKernels
         float inv = 1f / sh[0];
         for (int j = t; j < N; j += NormGroup) s[b + j] *= inv;
     }
-    /// <summary>scores [N, N] scratch, o [N, D]; <paramref name="q"/>, <paramref name="kT"/>, <paramref name="v"/>: [N * D] scratch each for the GEMM path (default views: the per-element kernels).</summary>
-    public void SpatialAttention(FV qkv, FV scores, FV o, int N, int D, FV q = default, FV kT = default, FV v = default)
+    /// <summary>
+    /// scores [<paramref name="rowsPerChunk"/>, N] scratch, o [N, D]; <paramref name="q"/>, <paramref name="kT"/>, <paramref name="v"/>: [N * D] scratch each for the GEMM path (default views:
+    /// the per-element kernels). The queries run in chunks of <paramref name="rowsPerChunk"/> rows (default all N): each row's scores, softmax and output depend on that row alone, so a
+    /// chunked run is the whole one; the score buffer is what grows as N^2 (Qwen-Image's VAE at its native 1328x1328: 27,556 positions, 3.04 GB for one N x N buffer).
+    /// </summary>
+    public void SpatialAttention(FV qkv, FV scores, FV o, int N, int D, FV q = default, FV kT = default, FV v = default, int rowsPerChunk = 0)
     {
         long nd = (long)N * D;
+        int R = rowsPerChunk <= 0 || rowsPerChunk > N ? N : rowsPerChunk;
         if (AttentionGemm && q.Length >= nd && kT.Length >= nd && v.Length >= nd && _acc.MaxGroupSize.X >= NormGroup)
         {
             _packQkv ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, FV, int, int>(PackQkvImpl);
             _softmaxGroup ??= _acc.LoadStreamKernel<FV, int, float>(SoftmaxRowsGroupImpl);
             _mm ??= new MatMulKernel(_acc);
             _packQkv((int)nd, qkv, q.SubView(0, nd), kT.SubView(0, nd), v.SubView(0, nd), N, D);
-            var s = scores.SubView(0, (long)N * N);
-            _mm.MatMul(q.SubView(0, nd), kT.SubView(0, nd), s, N, D, N);
-            _softmaxGroup(new KernelConfig(N, NormGroup), s, N, 1f / MathF.Sqrt(D));
-            _mm.MatMul(s, v.SubView(0, nd), o.SubView(0, nd), N, N, D);
+            for (int r0 = 0; r0 < N; r0 += R)
+            {
+                int rr = Math.Min(R, N - r0);
+                var s = scores.SubView(0, (long)rr * N);
+                _mm.MatMul(q.SubView((long)r0 * D, (long)rr * D), kT.SubView(0, nd), s, rr, D, N);
+                _softmaxGroup(new KernelConfig(rr, NormGroup), s, N, 1f / MathF.Sqrt(D));
+                _mm.MatMul(s, v.SubView(0, nd), o.SubView((long)r0 * D, (long)rr * D), rr, N, D);
+            }
             return;
         }
-        _attnScores ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int, float>(AttnScoresImpl);
+        _attnScores ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int, float, int>(AttnScoresImpl);
         _softmaxRows ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, int>(SoftmaxRowsImpl);
         _attnOut ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, int, int>(AttnOutImpl);
-        _attnScores(N * N, qkv, scores, N, D, 1f / MathF.Sqrt(D));
-        _softmaxRows(N, scores, N);
-        _attnOut(N * D, scores, qkv, o, N, D);
+        for (int r0 = 0; r0 < N; r0 += R)
+        {
+            int rr = Math.Min(R, N - r0);
+            var s = scores.SubView(0, (long)rr * N);
+            _attnScores(rr * N, qkv, s, N, D, 1f / MathF.Sqrt(D), r0);
+            _softmaxRows(rr, s, N);
+            _attnOut(rr * D, s, qkv, o.SubView((long)r0 * D, (long)rr * D), N, D);
+        }
     }
 
     // ---- encoder side ----------------------------------------------------------------------------------------------------------------

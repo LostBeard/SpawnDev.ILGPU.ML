@@ -174,8 +174,11 @@ public sealed class WanVae : IDisposable
         y.View.CopyFrom(x.View.SubView(0, (long)rows * C));
         _wk.ChannelRmsNorm(y.View, _w.F32(p + "norm.gamma"), rows, C);
         var qkv = Pointwise(p + "to_qkv", y, rows, C, 3 * C); Drop(y);
-        _scores ??= _acc.Allocate1D<float>((long)hw * hw);
-        if (_scores.Length < (long)hw * hw) { _scores.Dispose(); _scores = _acc.Allocate1D<float>((long)hw * hw); }
+        // the scores [rows, hw] of as many query rows as one buffer holds (all of them up to the device's buffer limit and int.MaxValue elements: unchanged below it)
+        int rowsPerChunk = (int)Math.Max(1, Math.Min(hw, Math.Min(_acc.MaxBufferLengthInBytes / 4, int.MaxValue) / hw));
+        long scoreFloats = (long)rowsPerChunk * hw;
+        _scores ??= _acc.Allocate1D<float>(scoreFloats);
+        if (_scores.Length < scoreFloats) { _scores.Dispose(); _scores = _acc.Allocate1D<float>(scoreFloats); }
         if (WanKernels.AttentionGemm)
         {
             long nd = (long)hw * C;
@@ -184,7 +187,7 @@ public sealed class WanVae : IDisposable
         var o = Tmp((long)rows * C);
         for (int f = 0; f < T; f++)
             _wk.SpatialAttention(qkv.View.SubView((long)f * hw * 3 * C, (long)hw * 3 * C), _scores.View, o.View.SubView((long)f * hw * C, (long)hw * C), hw, C,
-                _attnQ?.View ?? default, _attnKT?.View ?? default, _attnV?.View ?? default);
+                _attnQ?.View ?? default, _attnKT?.View ?? default, _attnV?.View ?? default, rowsPerChunk);
         Drop(qkv);
         var proj = Pointwise(p + "proj", o, rows, C, C); Drop(o);
         _dk.GateResidual(proj.View, x.View, default, -1, rows * C, C);              // proj += x (identity)

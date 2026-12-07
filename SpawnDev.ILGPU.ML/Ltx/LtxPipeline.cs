@@ -49,7 +49,8 @@ public sealed class LtxPaths
 /// <summary>
 /// A picture or a clip the video is conditioned on (LTXConditionPipeline's <c>image</c> / <c>video</c> with <c>frame_index</c> and <c>strength</c>): at frame 0 it replaces the first latent
 /// frames (image-to-video, video continuation); at a later frame it is added as extra tokens placed at that time (keyframes; a clip longer than 2 latent frames also replaces the latent
-/// frames after its first two). Give either RGB bytes (resized to cover the output, centre-cropped) or ready pixels at the output size.
+/// frames after its first two). Give RGB bytes (resized to cover the output, centre-cropped), ready pixels at the output size, or ComfyUI's IMAGE on the device
+/// (<see cref="Images01"/>: resized the same way on the device, nothing through the .NET heap).
 /// </summary>
 public sealed class LtxCondition
 {
@@ -59,6 +60,11 @@ public sealed class LtxCondition
     public int Height { get; init; }
     /// <summary>Instead of <see cref="Rgb"/>: [3, Frames, H, W] channel-first in [-1, 1] at the request's output size.</summary>
     public float[]? Pixels { get; init; }
+    /// <summary>
+    /// Instead of <see cref="Rgb"/>: the pictures on the pipeline's accelerator as ComfyUI's IMAGE, [<see cref="Frames"/>, <see cref="Height"/>, <see cref="Width"/>, 3] channel-last in 0..1
+    /// (read, not modified; keep it alive through the call), resized to cover the output and centre-cropped on the device as <see cref="Rgb"/> is on the host.
+    /// </summary>
+    public ArrayView1D<float, Stride1D.Dense>? Images01 { get; init; }
     /// <summary>1 for a picture; a clip is 8n + 1 frames (longer clips are cut to fit the video after <see cref="FrameIndex"/>, to 8n + 1).</summary>
     public int Frames { get; init; } = 1;
     /// <summary>The pixel frame the condition starts at (0 = the first frame).</summary>
@@ -69,6 +75,10 @@ public sealed class LtxCondition
     /// <summary>One picture at <paramref name="frameIndex"/> (0: image-to-video).</summary>
     public static LtxCondition Image(byte[] rgb, int width, int height, int frameIndex = 0, float strength = 1f)
         => new() { Rgb = rgb, Width = width, Height = height, FrameIndex = frameIndex, Strength = strength };
+
+    /// <summary>Pictures already on the device (ComfyUI's IMAGE [frames, height, width, 3] in 0..1): <paramref name="frames"/> = 1 for a picture, 8n + 1 for a clip.</summary>
+    public static LtxCondition Device(ArrayView1D<float, Stride1D.Dense> images01, int width, int height, int frames = 1, int frameIndex = 0, float strength = 1f)
+        => new() { Images01 = images01, Width = width, Height = height, Frames = frames, FrameIndex = frameIndex, Strength = strength };
 }
 
 /// <summary>
@@ -300,6 +310,15 @@ public sealed class LtxPipeline : IDisposable
         return await up.UpsampleAsync(latent, Fz, h, w, adainFactor);
     }
 
+    /// <summary><see cref="UpsampleLatentAsync"/> on the device (rule 4): a device latent [128, Fz, h, w] (read, not modified) to [128, Fz, 2h, 2w] in a buffer the caller owns; AdaIN in float32 on the device.</summary>
+    public async Task<MemoryBuffer1D<float, Stride1D.Dense>> UpsampleLatentDeviceAsync(ArrayView1D<float, Stride1D.Dense> latent, int Fz, int h, int w, float adainFactor = 1f, CancellationToken ct = default)
+    {
+        if (_paths.Upsampler == null) throw new InvalidOperationException("the latent upscaler needs LtxPaths.Upsampler");
+        using var uw = await AcquireAsync(_paths.Upsampler, ct);
+        using var up = new LtxLatentUpsampler(_acc, uw.W);
+        return await up.UpsampleDeviceAsync(latent, Fz, h, w, adainFactor);
+    }
+
     /// <summary>The whole pipeline: <see cref="DenoiseAsync"/> (with <see cref="LtxRequest.Upscale"/>: both passes and the upscaler between them), then the VAE decode.</summary>
     public async Task<WanVideo> GenerateAsync(LtxRequest req, IProgress<WanProgress>? progress = null, CancellationToken ct = default)
     {
@@ -327,19 +346,21 @@ public sealed class LtxPipeline : IDisposable
     private async Task<WanVideo> DecodeAsync(LtxRequest req, float[] latent, int Fz, int h, int w, IProgress<WanProgress>? progress, CancellationToken ct)
     {
         progress?.Report(new WanProgress("decode", 0, "loading the VAE"));
+        LtxDecodePlan? plan;
         float[] video = Array.Empty<float>();
-        byte[][]? rgba = null; MemoryBuffer1D<float, Stride1D.Dense>? deviceFrames = null;
+        byte[][]? rgba = null; IReadOnlyList<MemoryBuffer1D<float, Stride1D.Dense>>? deviceFrames = null;
         var decodeNoise = req.DecodeNoiseScale != 0f ? Gaussian(latent.Length, req.Seed + 104729L) : null;
         using (var vw = await AcquireAsync(_paths.Vae, ct))
         using (var vae = new LtxVae(_acc, vw.W))
         {
             progress?.Report(new WanProgress("decode", 0, "decoding the video"));
-            if (req.DeviceFrames) deviceFrames = await vae.DecodeDeviceFramesAsync(latent, Fz, h, w, req.DecodeTimestep, req.DecodeNoiseScale, decodeNoise);
+            if (req.DeviceFrames) deviceFrames = await vae.DecodeDeviceFramePartsAsync(latent, Fz, h, w, req.DecodeTimestep, req.DecodeNoiseScale, decodeNoise);
             else if (req.RgbaFrames) rgba = await vae.DecodeRgbaFramesAsync(latent, Fz, h, w, req.DecodeTimestep, req.DecodeNoiseScale, decodeNoise);
             else video = await vae.DecodeAsync(latent, Fz, h, w, req.DecodeTimestep, req.DecodeNoiseScale, decodeNoise);
+            plan = vae.LastPlan;
         }
-        progress?.Report(new WanProgress("decode", 1, "done"));
-        return new WanVideo { Data = video, FramesRgba = rgba, DeviceFrames = deviceFrames, Width = SpatialRatio * w, Height = SpatialRatio * h, Frames = TemporalRatio * (Fz - 1) + 1, Latent = latent };
+        progress?.Report(new WanProgress("decode", 1, $"done ({plan})"));
+        return new WanVideo { Data = video, FramesRgba = rgba, DeviceFrameParts = deviceFrames, Width = SpatialRatio * w, Height = SpatialRatio * h, Frames = TemporalRatio * (Fz - 1) + 1, Latent = latent };
     }
 
     // DeviceFrames: the decode reads the latent on the device (WanVideo.Latent stays null, as Wan's device run)
@@ -347,15 +368,17 @@ public sealed class LtxPipeline : IDisposable
     {
         progress?.Report(new WanProgress("decode", 0, "loading the VAE"));
         var decodeNoise = req.DecodeNoiseScale != 0f ? Gaussian(latent.Length, req.Seed + 104729L) : null;
-        MemoryBuffer1D<float, Stride1D.Dense> frames;
+        IReadOnlyList<MemoryBuffer1D<float, Stride1D.Dense>> frames;
+        LtxDecodePlan? plan;
         using (var vw = await AcquireAsync(_paths.Vae, ct))
         using (var vae = new LtxVae(_acc, vw.W))
         {
             progress?.Report(new WanProgress("decode", 0, "decoding the video"));
-            frames = await vae.DecodeDeviceFramesAsync(latent.View, Fz, h, w, req.DecodeTimestep, req.DecodeNoiseScale, decodeNoise);
+            frames = await vae.DecodeDeviceFramePartsAsync(latent.View, Fz, h, w, req.DecodeTimestep, req.DecodeNoiseScale, decodeNoise);
+            plan = vae.LastPlan;
         }
-        progress?.Report(new WanProgress("decode", 1, "done"));
-        return new WanVideo { Data = Array.Empty<float>(), DeviceFrames = frames, Width = SpatialRatio * w, Height = SpatialRatio * h, Frames = TemporalRatio * (Fz - 1) + 1 };
+        progress?.Report(new WanProgress("decode", 1, $"done ({plan})"));
+        return new WanVideo { Data = Array.Empty<float>(), DeviceFrameParts = frames, Width = SpatialRatio * w, Height = SpatialRatio * h, Frames = TemporalRatio * (Fz - 1) + 1 };
     }
 
     private static LtxRequest Pass(LtxRequest r, int width, int height, float[]? sigmas, float[]? latents, long seed, float[] embedding) => new()
@@ -368,7 +391,7 @@ public sealed class LtxPipeline : IDisposable
     {
         if (req.InitialNoise != null || req.Latents != null || req.PosteriorNoise != null || req.ConditionNoise != null || req.StepNoise != null)
             throw new ArgumentException("Upscale runs two passes with their own noise: InitialNoise, Latents and the noise overrides are not used with it");
-        if (req.Conditions?.Any(c => c.Rgb == null) == true) throw new ArgumentException("with Upscale every condition must be given as Rgb (each pass resizes it to its own size)");
+        if (req.Conditions?.Any(c => c.Rgb == null && c.Images01 == null) == true) throw new ArgumentException("with Upscale every condition must be given as Rgb or Images01 (each pass resizes it to its own size)");
         var (w1, h1) = FirstPassSize(req.Width, req.Height);
         if (w1 < SpatialRatio || h1 < SpatialRatio) throw new ArgumentException($"{req.Width}x{req.Height} is too small for the two-pass recipe (its first pass would be {w1}x{h1})");
         int Fz = (req.Frames - 1) / TemporalRatio + 1;
@@ -378,23 +401,28 @@ public sealed class LtxPipeline : IDisposable
         var embedding = req.PromptEmbedding ?? await EncodePromptAsync(req.Prompt, Report, ct);
         var inner = progress == null ? null : new Progress<WanProgress>(p => progress.Report(p.Stage == "denoise" ? p with { Message = "first pass: " + p.Message } : p));
         _pass = "first pass";
-        var first = await DenoiseAsync(Pass(req, w1, h1, req.Sigmas, null, req.Seed, embedding), inner, ct);
-        Report("upscale", 0, "x2 latent upscaler");
-        var up = await UpsampleLatentAsync(first, Fz, h1 / SpatialRatio, w1 / SpatialRatio, req.AdainFactor, ct);
-        Report("upscale", 1, "done");
+        // the latent stays on the device from the first pass through the upscaler (its AdaIN on the device in float32) into the second pass
+        MemoryBuffer1D<float, Stride1D.Dense> up;
+        using (var first = await DenoiseDeviceAsync(Pass(req, w1, h1, req.Sigmas, null, req.Seed, embedding), inner, ct))
+        {
+            Report("upscale", 0, "x2 latent upscaler");
+            up = await UpsampleLatentDeviceAsync(first.View, Fz, h1 / SpatialRatio, w1 / SpatialRatio, req.AdainFactor, ct);   // drained: the first latent may go
+            Report("upscale", 1, "done");
+        }
         var inner2 = progress == null ? null : new Progress<WanProgress>(p => progress.Report(p.Stage == "denoise" ? p with { Message = "second pass: " + p.Message } : p));
         _pass = "second pass";
-        var pass2 = Pass(req, 2 * w1, 2 * h1, req.SecondPassSigmas ?? LtxSampler.DistilledSecondPass, up, req.Seed + 7919L, embedding);
-        if (req.DeviceFrames)
+        MemoryBuffer1D<float, Stride1D.Dense> dl;
+        using (up)
         {
-            // the second pass's latent stays on the device for the decode (the upscaler between the passes still takes and returns host arrays: its AdaIN is host double)
-            using var dl = await DenoiseDeviceAsync(pass2, inner2, ct);
-            _pass = "";
-            return await DecodeDeviceLatentAsync(req, dl, Fz, 2 * h1 / SpatialRatio, 2 * w1 / SpatialRatio, progress, ct);
+            var pass2 = Pass(req, 2 * w1, 2 * h1, req.SecondPassSigmas ?? LtxSampler.DistilledSecondPass, null, req.Seed + 7919L, embedding);
+            dl = await DenoiseDeviceCoreAsync(pass2, up.View, inner2, ct);
         }
-        var second = await DenoiseAsync(pass2, inner2, ct);
         _pass = "";
-        return await DecodeAsync(req, second, Fz, 2 * h1 / SpatialRatio, 2 * w1 / SpatialRatio, progress, ct);
+        using (dl)
+        {
+            if (req.DeviceFrames) return await DecodeDeviceLatentAsync(req, dl, Fz, 2 * h1 / SpatialRatio, 2 * w1 / SpatialRatio, progress, ct);
+            return await DecodeAsync(req, await dl.View.CopyToHostAsync(), Fz, 2 * h1 / SpatialRatio, 2 * w1 / SpatialRatio, progress, ct);   // WanVideo.Latent: the host result keeps it
+        }
     }
 
     /// <summary>
@@ -410,7 +438,11 @@ public sealed class LtxPipeline : IDisposable
     /// <see cref="DenoiseAsync"/> with the result left on the device (rule 4): the latent [128, (F - 1) / 8 + 1, H / 32, W / 32] in model space, channel-major, in a buffer the
     /// caller owns. The sampler already runs on the device, so nothing crosses to the host after the prompt and the starting noise.
     /// </summary>
-    public async Task<MemoryBuffer1D<float, Stride1D.Dense>> DenoiseDeviceAsync(LtxRequest req, IProgress<WanProgress>? progress = null, CancellationToken ct = default)
+    public Task<MemoryBuffer1D<float, Stride1D.Dense>> DenoiseDeviceAsync(LtxRequest req, IProgress<WanProgress>? progress = null, CancellationToken ct = default)
+        => DenoiseDeviceCoreAsync(req, null, progress, ct);
+
+    // latentsDev: LtxRequest.Latents already on the device (the upscaled first pass), blended into the starting noise there
+    internal async Task<MemoryBuffer1D<float, Stride1D.Dense>> DenoiseDeviceCoreAsync(LtxRequest req, ArrayView1D<float, Stride1D.Dense>? latentsDev, IProgress<WanProgress>? progress, CancellationToken ct)
     {
         if (req.Width % SpatialRatio != 0 || req.Height % SpatialRatio != 0) throw new ArgumentException("width and height must be multiples of 32");
         if ((req.Frames - 1) % TemporalRatio != 0 || req.Frames < 1) throw new ArgumentException("the frame count must be 8n + 1");
@@ -439,7 +471,8 @@ public sealed class LtxPipeline : IDisposable
             float s0 = sigmas[0];
             for (long i = 0; i < noise.Length; i++) noise[i] = s0 * noise[i] + (1f - s0) * req.Latents[i];        // prepare_latents: sigma * noise + (1 - sigma) * latents
         }
-        if (req.Conditions is { Count: > 0 }) return await DenoiseConditionedAsync(req, ctx, rows, noise, sigmas, Fz, h, w, Report, ct);
+        if (latentsDev is { } ld0 && (ld0.Length != noise.Length || req.Latents != null)) throw new ArgumentException("device latents must be [128, Fz, h, w], without host Latents");
+        if (req.Conditions is { Count: > 0 }) return await DenoiseConditionedAsync(req, ctx, rows, noise, latentsDev, sigmas, Fz, h, w, Report, ct);
 
         // 2. the denoising loop: the latent [128, Fz, h, w] stays on the device, the Euler step runs there too
         int steps = sigmas.Length - 1;
@@ -451,6 +484,7 @@ public sealed class LtxPipeline : IDisposable
         dit.SetGrid(Fz, h, w, (float)TemporalRatio / req.FrameRate, SpatialRatio, SpatialRatio);
         dit.SetContext(0, ctx, rows);
         var lat = _acc.Allocate1D(noise); using var v = _acc.Allocate1D<float>(noise.Length);
+        if (latentsDev is { } ld) lk.Blend(lat.View, ld, sigmas[0], 1f - sigmas[0], noise.Length);              // prepare_latents: sigma * noise + (1 - sigma) * latents
         try
         {
         for (int s = 0; s < steps; s++)
@@ -488,22 +522,31 @@ public sealed class LtxPipeline : IDisposable
         return c;
     }
 
-    /// <summary>[128, frames * hw] channel-major -> [frames * hw, 128] packed tokens.</summary>
-    private static float[] Pack(float[] x, int tokens)
-    {
-        var o = new float[x.Length];
-        for (int c = 0; c < 128; c++) for (int n = 0; n < tokens; n++) o[(long)n * 128 + c] = x[(long)c * tokens + n];
-        return o;
-    }
-
-    /// <summary>The condition's pixels [3, frames, H, W] in [-1, 1] at the output size, and the frame count after the reference's trim.</summary>
-    private static (float[] Pixels, int Frames) ConditionPixels(LtxCondition c, LtxRequest req)
+    /// <summary>The condition's frame count after the reference's trim (<c>trim_conditioning_sequence</c>).</summary>
+    private static int ConditionKeep(LtxCondition c, LtxRequest req)
     {
         int frames = c.Frames;
         if ((frames - 1) % TemporalRatio != 0) throw new ArgumentException($"a condition clip must have 8n + 1 frames, not {frames}");
-        int keep = Math.Min(frames, req.Frames - c.FrameIndex);                          // trim_conditioning_sequence
+        int keep = Math.Min(frames, req.Frames - c.FrameIndex);
         if (keep < 1) throw new ArgumentException($"the condition at frame {c.FrameIndex} starts after the video ends");
-        keep = (keep - 1) / TemporalRatio * TemporalRatio + 1;
+        if (c.Images01 is { } img && (c.Width < 1 || c.Height < 1 || img.Length != 3L * frames * c.Width * c.Height))
+            throw new ArgumentException("condition Images01 must be [Frames, Height, Width, 3]");
+        return (keep - 1) / TemporalRatio * TemporalRatio + 1;
+    }
+
+    /// <summary>The condition's first <paramref name="keep"/> frames as pixels [3, keep, H, W] in [-1, 1] at the output size, in a device buffer the caller owns.</summary>
+    private MemoryBuffer1D<float, Stride1D.Dense> ConditionPixelsDevice(LtxCondition c, LtxRequest req, int keep, LtxKernels lk)
+    {
+        if (c.Images01 is not { } img) return _acc.Allocate1D(ConditionPixels(c, req, keep));
+        var o = _acc.Allocate1D<float>(3L * keep * req.Height * req.Width);
+        lk.ImageCover(img, o.View, c.Width, c.Height, req.Width, req.Height, keep);
+        return o;
+    }
+
+    /// <summary>The condition's pixels [3, keep, H, W] in [-1, 1] at the output size, from the host forms (<see cref="LtxCondition.Pixels"/>, <see cref="LtxCondition.Rgb"/>).</summary>
+    private static float[] ConditionPixels(LtxCondition c, LtxRequest req, int keep)
+    {
+        int frames = c.Frames;
         int H = req.Height, W = req.Width;
         long plane = (long)H * W;
         var o = new float[3 * keep * plane];
@@ -523,7 +566,7 @@ public sealed class LtxPipeline : IDisposable
             }
             for (int ch = 0; ch < 3; ch++) Array.Copy(frame, ch * plane, o, (ch * (long)keep + f) * plane, plane);
         }
-        return (o, keep);
+        return o;
     }
 
     /// <summary>
@@ -532,80 +575,84 @@ public sealed class LtxPipeline : IDisposable
     /// <c>t / 1000 - 1e-6 &lt; 1 - m</c>, with the flow-matching Euler step from its own sigma to the next lower sigma of the schedule; before every step the hard-conditioned tokens
     /// (m = 1) are reset to their clean latent plus the image-conditioning noise times (t / 1000)^2.
     /// </summary>
-    private async Task<MemoryBuffer1D<float, Stride1D.Dense>> DenoiseConditionedAsync(LtxRequest req, float[] ctx, int rows, float[] noise, float[] sigmas, int Fz, int h, int w, Action<string, double, string> Report, CancellationToken ct)
+    private async Task<MemoryBuffer1D<float, Stride1D.Dense>> DenoiseConditionedAsync(LtxRequest req, float[] ctx, int rows, float[] noise, ArrayView1D<float, Stride1D.Dense>? latentsDev, float[] sigmas, int Fz, int h, int w, Action<string, double, string> Report, CancellationToken ct)
     {
         int hw = h * w, N = Fz * hw, steps = sigmas.Length - 1;
-        var main = Pack(noise, N);
+        const int prefix = 2;                                                                      // num_prefix_latent_frames
+        var lk = new LtxKernels(_acc);
         var frameMask = new float[Fz];
-        var extras = new List<(float[] Tokens, float[] Coords, float Strength)>();
 
-        // 2. the conditions through the VAE encoder (normalised latents), blended into the starting latent or kept as extra tokens
-        Report("conditions", 0, "loading the VAE encoder");
-        if (_paths.VaeEncoder == null) throw new InvalidOperationException("conditioning needs the VAE encoder (LtxPaths.VaeEncoder)");
-        using (var ew = await AcquireAsync(_paths.VaeEncoder, ct))
-        using (var enc = new LtxVaeEncoder(_acc, ew.W))
+        // the conditions' sizes first: the token sequence is the extra tokens of the conditions at later frames, then the video's (the pixels are the input pictures, prepared on the host)
+        var conds = new List<(LtxCondition C, int Frames, int Nc, int Extra)>();
+        foreach (var c in req.Conditions!)
         {
-            Report("conditions", 0, "encoding the conditions");
-            int extraIndex = 0;
-            for (int i = 0; i < req.Conditions!.Count; i++)
+            int frames = ConditionKeep(c, req);
+            int nc = (frames - 1) / TemporalRatio + 1, extra = 0;
+            if (c.FrameIndex != 0)
             {
-                var c = req.Conditions[i];
-                float s = c.Strength;
-                var (pixels, frames) = ConditionPixels(c, req);
-                int nc = (frames - 1) / TemporalRatio + 1;
-                var post = req.PosteriorNoise?.ElementAtOrDefault(i) ?? Gaussian(128L * nc * hw, req.Seed + 1000 + i);
-                var cl = Pack(await enc.EncodeAsync(pixels, frames, req.Height, req.Width, post), nc * hw);     // [nc * hw, 128]
-                if (c.FrameIndex == 0)
-                {
-                    int f = Math.Min(nc, Fz);
-                    for (long k = 0; k < (long)f * hw * 128; k++) main[k] += s * (cl[k] - main[k]);                // torch.lerp(noise, condition, strength)
-                    for (int j = 0; j < f; j++) frameMask[j] = s;
-                }
-                else
-                {
-                    if (frames > 1)
-                    {
-                        const int prefix = 2;                                                     // num_prefix_latent_frames
-                        if (nc < prefix) throw new ArgumentException($"a condition clip at a later frame needs at least {prefix} latent frames ({8 * prefix - 7} frames)");
-                        if (nc > prefix)
-                        {
-                            int start = c.FrameIndex / TemporalRatio + prefix, end = Math.Min(start + nc - prefix, Fz);
-                            for (int j = start; j < end; j++)
-                            {
-                                for (int k = 0; k < hw * 128; k++) { long d = ((long)j * hw) * 128 + k; main[d] += s * (cl[((long)(j - start + prefix) * hw) * 128 + k] - main[d]); }
-                                frameMask[j] = s;
-                            }
-                            cl = cl.AsSpan(0, prefix * hw * 128).ToArray();
-                            nc = prefix;
-                        }
-                    }
-                    var n2 = req.ConditionNoise?.ElementAtOrDefault(extraIndex) ?? Gaussian(128L * nc * hw, req.Seed + 2000 + i);
-                    var n2p = Pack(n2, nc * hw);
-                    for (long k = 0; k < cl.Length; k++) cl[k] = n2p[k] + s * (cl[k] - n2p[k]);
-                    extras.Add((cl, Coords(nc, h, w, c.FrameIndex, req.FrameRate), s));
-                    extraIndex++;
-                }
+                if (frames > 1 && nc < prefix) throw new ArgumentException($"a condition clip at a later frame needs at least {prefix} latent frames ({8 * prefix - 7} frames)");
+                extra = frames > 1 && nc > prefix ? prefix : nc;
             }
+            conds.Add((c, frames, nc, extra));
         }
-        Report("conditions", 1, $"{req.Conditions.Count} condition(s)");
+        int extraTokens = conds.Sum(e => e.Extra * hw), Nt = extraTokens + N;
 
-        // the token sequence: extras, then the video; its positions and per-token strengths
-        int extraTokens = extras.Sum(e => e.Tokens.Length / 128), Nt = extraTokens + N;
-        var tokens = new float[(long)Nt * 128];
+        // 2. the token sequence on the device: the starting noise (blended with device latents) packed after the extras, the conditions encoded and blended in there
+        var lat = _acc.Allocate1D<float>((long)Nt * 128);
         var coords = new float[Nt * 3];
         var mask = new float[Nt];
-        int at = 0;
-        foreach (var e in extras)
+        try
         {
-            int n = e.Tokens.Length / 128;
-            Array.Copy(e.Tokens, 0, tokens, (long)at * 128, e.Tokens.Length);
-            Array.Copy(e.Coords, 0, coords, at * 3, n * 3);
-            for (int k = 0; k < n; k++) mask[at + k] = e.Strength;
-            at += n;
+            using (var nDev = _acc.Allocate1D(noise))
+            {
+                if (latentsDev is { } ld) lk.Blend(nDev.View, ld, sigmas[0], 1f - sigmas[0], noise.Length);          // prepare_latents: sigma * noise + (1 - sigma) * latents
+                lk.ChannelsToTokens(nDev.View, lat.View, N, extraTokens);
+                await _acc.SynchronizeAsync();                                                     // the upload goes
+            }
+            Report("conditions", 0, "loading the VAE encoder");
+            if (_paths.VaeEncoder == null) throw new InvalidOperationException("conditioning needs the VAE encoder (LtxPaths.VaeEncoder)");
+            using (var ew = await AcquireAsync(_paths.VaeEncoder, ct))
+            using (var enc = new LtxVaeEncoder(_acc, ew.W))
+            {
+                Report("conditions", 0, "encoding the conditions");
+                int extraIndex = 0, at = 0;
+                for (int i = 0; i < conds.Count; i++)
+                {
+                    var (c, frames, nc, extra) = conds[i];
+                    float s = c.Strength;
+                    var post = req.PosteriorNoise?.ElementAtOrDefault(i) ?? Gaussian(128L * nc * hw, req.Seed + 1000 + i);
+                    using var px = ConditionPixelsDevice(c, req, frames, lk);
+                    using var cl = await enc.EncodeDeviceAsync(px.View, frames, req.Height, req.Width, post);   // [128, nc, h, w], drained
+                    if (c.FrameIndex == 0)
+                    {
+                        int f = Math.Min(nc, Fz);
+                        lk.LerpTokens(lat.View, cl.View, s, extraTokens, nc * hw, 0, f * hw);             // torch.lerp(noise, condition, strength)
+                        for (int j = 0; j < f; j++) frameMask[j] = s;
+                    }
+                    else
+                    {
+                        if (frames > 1 && nc > prefix)
+                        {
+                            int start = c.FrameIndex / TemporalRatio + prefix, end = Math.Min(start + nc - prefix, Fz);
+                            if (end > start) lk.LerpTokens(lat.View, cl.View, s, extraTokens + start * hw, nc * hw, prefix * hw, (end - start) * hw);
+                            for (int j = start; j < end; j++) frameMask[j] = s;
+                        }
+                        var n2 = req.ConditionNoise?.ElementAtOrDefault(extraIndex) ?? Gaussian(128L * extra * hw, req.Seed + 2000 + i);
+                        using var n2Dev = _acc.Allocate1D(n2);
+                        lk.ExtraTokens(lat.View, n2Dev.View, cl.View, s, at, extra * hw, nc * hw, extra * hw);
+                        Array.Copy(Coords(extra, h, w, c.FrameIndex, req.FrameRate), 0, coords, at * 3, extra * hw * 3);
+                        for (int k = 0; k < extra * hw; k++) mask[at + k] = s;
+                        at += extra * hw;
+                        extraIndex++;
+                    }
+                    await _acc.SynchronizeAsync();                                                 // the pixels, the latent and the noise are disposed at the end of the iteration
+                }
+            }
+            Report("conditions", 1, $"{req.Conditions!.Count} condition(s)");
         }
-        Array.Copy(main, 0, tokens, (long)at * 128, main.Length);
-        Array.Copy(Coords(Fz, h, w, 0, req.FrameRate), 0, coords, at * 3, N * 3);
-        for (int k = 0; k < N; k++) mask[at + k] = frameMask[k / hw];
+        catch { await _acc.SynchronizeAsync(); lat.Dispose(); throw; }
+        Array.Copy(Coords(Fz, h, w, 0, req.FrameRate), 0, coords, extraTokens * 3, N * 3);
+        for (int k = 0; k < N; k++) mask[extraTokens + k] = frameMask[k / hw];
 
         // runs of tokens with the same strength (the timestep is a function of it)
         var runs = new List<(int Start, int Count, float M)>();
@@ -616,14 +663,16 @@ public sealed class LtxPipeline : IDisposable
 
         // 3. the denoising loop on the device
         Report("denoise", 0, "loading the transformer");
-        var lk = new LtxKernels(_acc);
+        using var latOwned = lat;
         using var dw = await AcquireAsync(_paths.Dit, ct);
         using var dit = new LtxDiT(_acc, new DiTKernels(_acc), dw.W);
         Report("denoise", 0, $"running step 1 of {steps}");
         dit.SetPositions(coords);
         dit.SetContext(0, ctx, rows);
-        using var lat = _acc.Allocate1D(tokens); using var init = _acc.Allocate1D(tokens); using var v = _acc.Allocate1D<float>(tokens.Length);
-        using var stepNoise = anyHard && req.ImageCondNoiseScale > 0 ? _acc.Allocate1D<float>(tokens.Length) : null;
+        long tokenFloats = (long)Nt * 128;
+        using var init = _acc.Allocate1D<float>(tokenFloats); init.View.CopyFrom(lat.View);    // the clean conditioned tokens, for the hard-condition resets
+        using var v = _acc.Allocate1D<float>(tokenFloats);
+        using var stepNoise = anyHard && req.ImageCondNoiseScale > 0 ? _acc.Allocate1D<float>(tokenFloats) : null;
         for (int s = 0; s < steps; s++)
         {
             ct.ThrowIfCancellationRequested();
@@ -631,7 +680,7 @@ public sealed class LtxPipeline : IDisposable
             if (stepNoise != null)
             {
                 var sn = req.StepNoise?.ElementAtOrDefault(s) ?? Gaussian((long)Nt * 128, req.Seed + 3000 + s);
-                if (sn.Length != tokens.Length) throw new ArgumentException("StepNoise entries must be [tokens, 128]");
+                if (sn.Length != tokenFloats) throw new ArgumentException("StepNoise entries must be [tokens, 128]");
                 stepNoise.View.CopyFromCPU(sn);
                 float scale = req.ImageCondNoiseScale * (t / 1000f) * (t / 1000f);
                 foreach (var r in runs.Where(r => r.M > 1f - 1e-6f))

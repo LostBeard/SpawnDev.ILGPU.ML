@@ -1,0 +1,351 @@
+using ILGPU;
+using ILGPU.Runtime;
+
+namespace SpawnDev.ILGPU.ML.Ltx;
+
+using FV = ArrayView1D<float, Stride1D.Dense>;
+using Buf = MemoryBuffer1D<float, Stride1D.Dense>;
+
+/// <summary>
+/// How an LTX-family video decoder (<see cref="LtxVae"/>, <see cref="Ltx2.Ltx2VideoDecoder"/>) ran its last decode. <paramref name="Tiled"/> false: the whole clip in one pass. Otherwise the
+/// decoder ran whole up to checkpoint <paramref name="Start"/> (-1: nothing but the latent's denormalisation; 0: conv_in and the mid block; 1 and 2: that many upsampling stages too) and the
+/// rest in <paramref name="TilesT"/> x <paramref name="TilesY"/> x <paramref name="TilesX"/> tiles of that checkpoint's grid, each with a halo of <paramref name="HaloT0"/> / <paramref name="HaloT1"/>
+/// frames before / after and <paramref name="HaloS"/> rows and columns around it. <paramref name="PeakBytes"/> and <paramref name="LargestBufferBytes"/> are the plan's own arithmetic;
+/// <paramref name="BudgetBytes"/> and <paramref name="LimitBytes"/> what it was held to.
+/// </summary>
+public sealed record LtxDecodePlan(bool Tiled, int Start, int TilesT, int TilesY, int TilesX, int HaloT0, int HaloT1, int HaloS, long PeakBytes, long LargestBufferBytes, long BudgetBytes, long LimitBytes)
+{
+    /// <summary>One line for logs: the plan and its arithmetic.</summary>
+    public override string ToString() => Tiled
+        ? $"tiled from checkpoint {Start}: {TilesT} x {TilesY} x {TilesX} tiles, halo {HaloT0}/{HaloT1} frames {HaloS} px; peak {PeakBytes / 1048576} MiB of {BudgetBytes / 1048576}, largest buffer {LargestBufferBytes / 1048576} MiB of {LimitBytes / 1048576}"
+        : $"one pass; peak {PeakBytes / 1048576} MiB of {BudgetBytes / 1048576}, largest buffer {LargestBufferBytes / 1048576} MiB of {LimitBytes / 1048576}";
+}
+
+/// <summary>A decoder's layers from checkpoint <paramref name="from"/> to <paramref name="to"/> on a box T x H x W (updated to the end level); <paramref name="xOwned"/>, when given, is consumed.</summary>
+internal delegate Buf LtxDecoderRange(FV x, Buf? xOwned, int from, int to, ref int T, ref int H, ref int W);
+
+/// <summary>
+/// The size planning and the exact tiled decode shared by the LTX-family video decoders. Both decoders are conv_in to 1024 channels, a mid block of five resnets, three stages of (a
+/// residual 2x2x2 upsampler that drops its first doubled frame, five resnets) down to 128 channels, a per-voxel norm and conv_out to 3 x 4 x 4 unpatchified. Every layer is local (per-voxel
+/// norms, 3x3x3 convolutions, constants), so a tile computed with a halo as deep as the layers after its cut reach gives its core exactly the one-pass values, whatever the spatial padding
+/// (zeros or reflection: a tile's edge is the clip's edge wherever the clip's padding applies). The decoder runs whole up to the latest checkpoint that fits and tiles only the stages after it.
+/// The output reaches the caller through a sink: channel-first chunks [3, count, 32 h, 32 w] of [-1, 1] in frame order (the whole clip when it is one pass), each valid until the sink's task
+/// completes (the chunk buffer is reused; work the sink queued on it runs first, the accelerator runs in order).
+/// </summary>
+internal sealed class LtxDecodeTiling
+{
+    private const int ResnetsPerBlock = 5;
+    private readonly Accelerator _acc;
+    private readonly LtxKernels _lk;
+    private readonly ActivationPool _temps;
+    private readonly Action _clearTables;
+
+    /// <summary>True while tiles run (a tile's activations are not the clip's: the decoders' taps stay quiet).</summary>
+    public bool Tiling { get; private set; }
+
+    public LtxDecodeTiling(Accelerator accelerator, LtxKernels kernels, ActivationPool temps, Action clearTables)
+    {
+        _acc = accelerator; _lk = kernels; _temps = temps; _clearTables = clearTables;
+    }
+
+    /// <summary>The largest buffer a decode may allocate: the override or the accelerator's limit, and int.MaxValue elements (the kernels index with int).</summary>
+    public static long Limit(Accelerator acc, long? maxBufferBytes) => Math.Min(maxBufferBytes ?? acc.MaxBufferLengthInBytes, 4L * int.MaxValue) & ~3L;
+
+    /// <summary>The peak a decode may hold: the override, else 90 % of the free memory the device reports, else (the backend cannot say) three buffers of the limit.</summary>
+    public static long Budget(Accelerator acc, long? budgetBytes, long limit)
+    {
+        if (budgetBytes is long b) return b;
+        if (acc.TryGetFreeMemory(out long free)) return free / 10 * 9;
+        return limit > long.MaxValue / 3 ? long.MaxValue : 3 * limit;
+    }
+
+    /// <summary>Whole frames per device frame buffer of <paramref name="pixels"/> pixels a frame within <paramref name="limit"/> bytes.</summary>
+    public static int FramesPerDeviceBuffer(long limit, int pixels)
+    {
+        long perFrame = 3L * pixels;
+        long n = Math.Min(limit / 4, int.MaxValue) / perFrame;
+        if (n < 1) throw new ArgumentException($"one {pixels}-pixel frame ({perFrame * 4} bytes) is larger than the device's largest buffer ({limit} bytes)");
+        return (int)n;
+    }
+
+    public static int Channels(int checkpoint) => checkpoint switch { -1 => 128, 0 => 1024, 1 => 512, 2 => 256, _ => 128 };
+
+    // ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+    // Front ends: the three result forms over a decode core (sinkBytes = the device memory the sink holds, so the plan counts it)
+
+    /// <summary>The video [3, F, 32 h, 32 w] as one host array (one pass: the read-back array itself; tiles: each chunk's planes read straight into place).</summary>
+    public async Task<float[]> HostAsync(int Fz, int h, int w, Func<long, Func<FV, int, int, Task>, Task> core)
+    {
+        int frames = 8 * (Fz - 1) + 1, pixels = 32 * h * 32 * w;
+        long total = 3L * frames * pixels;
+        if (total > Array.MaxLength) throw new ArgumentException($"a {32 * w}x{32 * h} x {frames} clip is {total} floats, more than one .NET array holds: decode to RGBA frames or to device frame parts");
+        float[]? result = null;
+        long plane = (long)frames * pixels;
+        await core(0, async (video, first, count) =>
+        {
+            await _acc.SynchronizeAsync();
+            if (first == 0 && count == frames) { result = await video.CopyToHostAsync(); return; }
+            result ??= new float[total];
+            for (int c = 0; c < 3; c++)
+                await video.SubView((long)c * count * pixels, (long)count * pixels).CopyToHostAsync(result, c * plane + (long)first * pixels);
+        });
+        return result!;
+    }
+
+    /// <summary>RGBA bytes, one array per frame, converted on the device and read back a frame at a time (<see cref="Wan.WanVideo.GetFrameRgba"/>'s rounding).</summary>
+    public async Task<byte[][]> RgbaAsync(int Fz, int h, int w, Func<long, Func<FV, int, int, Task>, Task> core)
+    {
+        int frames = 8 * (Fz - 1) + 1, pixels = 32 * h * 32 * w;
+        var o = new byte[frames][];
+        MemoryBuffer1D<int, Stride1D.Dense>? packed = null;
+        try
+        {
+            await core(4L * pixels, async (video, first, count) =>
+            {
+                packed ??= _acc.Allocate1D<int>(pixels);
+                for (int f = 0; f < count; f++)
+                {
+                    _lk.FrameRgba(video, packed.View, count, pixels, f);
+                    var ints = await packed.View.CopyToHostAsync();
+                    o[first + f] = new byte[pixels * 4];
+                    Buffer.BlockCopy(ints, 0, o[first + f], 0, o[first + f].Length);
+                }
+            });
+        }
+        finally { packed?.Dispose(); }                                                                  // drained: the last frame was read back
+        return o;
+    }
+
+    /// <summary>
+    /// The frames [F, 32 h, 32 w, 3] in 0..1 (ComfyUI's IMAGE) on the device in consecutive buffers of whole frames within <paramref name="limit"/> each (one when the clip fits one);
+    /// <paramref name="single"/> throws up front when it would take more than one.
+    /// </summary>
+    public async Task<IReadOnlyList<Buf>> PartsAsync(int Fz, int h, int w, long limit, bool single, string partsApi, Func<long, Func<FV, int, int, Task>, Task> core)
+    {
+        int frames = 8 * (Fz - 1) + 1, pixels = 32 * h * 32 * w;
+        int perPart = FramesPerDeviceBuffer(limit, pixels);
+        if (single && perPart < frames)
+            throw new ArgumentException($"the {32 * w}x{32 * h} x {frames} frames ({12L * frames * pixels} bytes) are larger than one device buffer ({limit} bytes): use {partsApi}");
+        var parts = new List<Buf>();
+        try
+        {
+            await core(12L * frames * pixels, (video, first, count) =>
+            {
+                if (parts.Count == 0)
+                {
+                    _temps.Trim();                                                                      // no idle activation beside the frames the caller keeps
+                    for (int f0 = 0; f0 < frames; f0 += perPart) parts.Add(_acc.Allocate1D<float>(3L * Math.Min(perPart, frames - f0) * pixels));
+                }
+                if (parts.Count == 1 && first == 0 && count == frames) _lk.FramesNhwc01(video, parts[0].View, frames, pixels, 0);
+                else
+                    for (int f = first; f < first + count;)
+                    {
+                        int part = f / perPart, at = f - part * perPart, n = Math.Min(first + count - f, perPart - at);
+                        _lk.ChunkFramesNhwc01(video, parts[part].View, count, f - first, n, pixels, at);
+                        f += n;
+                    }
+                return Task.CompletedTask;
+            });
+            await _acc.SynchronizeAsync();                                                              // the decoded video went back to the pool: drain before the caller uses the frames
+        }
+        catch
+        {
+            await _acc.SynchronizeAsync();
+            foreach (var p in parts) p.Dispose();
+            throw;
+        }
+        return parts;
+    }
+
+    // ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+    // The tiled decode
+
+    /// <summary>
+    /// Run <paramref name="plan"/> (tiled) from the denormalised latent voxels <paramref name="x0"/> [Fz, h, w, 128] (consumed): the prefix whole, then each tile's box through the rest and
+    /// its exact core into the frame chunk handed to <paramref name="sink"/>. <paramref name="head"/> turns checkpoint 3 (consumed) into video [3, T, 4H, 4W].
+    /// </summary>
+    public async Task TiledAsync(LtxDecodePlan plan, Buf x0, int Fz, int h, int w, LtxDecoderRange run, Func<Buf, int, int, int, Buf> head, Func<FV, int, int, Task> sink)
+    {
+        int s = plan.Start, level = Math.Max(s, 0), m = 1 << (3 - level);
+        int Ts = Fz, Hs = h, Ws = w;
+        Buf xs = s == -1 ? x0 : run(x0.View, x0, -1, s, ref Ts, ref Hs, ref Ws);                      // the prefix, whole
+        int Cs = Channels(s), Hp = 32 * h, Wp = 32 * w;
+        await _acc.SynchronizeAsync();
+        _clearTables();
+        _temps.Trim();
+        var tR = Ranges(Ts, plan.TilesT); var yR = Ranges(Hs, plan.TilesY); var xR = Ranges(Ws, plan.TilesX);
+        int chunkFrames = tR.Max(r => OutFrames(r.A, r.B, m).Count);
+        var chunk = _temps.GetFresh(3L * chunkFrames * Hp * Wp);
+        (int, int, int) shape = default;
+        Tiling = true;
+        try
+        {
+            foreach (var (a, b) in tR)
+            {
+                var (f0, nf) = OutFrames(a, b, m);
+                int ta = Math.Max(0, a - plan.HaloT0), tb = Math.Min(Ts, b + plan.HaloT1);
+                foreach (var (y0, y1) in yR)
+                {
+                    int ya = Math.Max(0, y0 - plan.HaloS), yb = Math.Min(Hs, y1 + plan.HaloS);
+                    foreach (var (x0c, x1c) in xR)
+                    {
+                        int xa = Math.Max(0, x0c - plan.HaloS), xb = Math.Min(Ws, x1c + plan.HaloS);
+                        int T = tb - ta, H = yb - ya, W = xb - xa;
+                        if (shape != (T, H, W)) { await _acc.SynchronizeAsync(); _clearTables(); shape = (T, H, W); }   // one shape's tables at a time
+                        FV xin; Buf? own = null;
+                        if (H == Hs && W == Ws) xin = xs.View.SubView((long)ta * Hs * Ws * Cs, (long)T * Hs * Ws * Cs);  // a whole-frame slab is contiguous: read in place
+                        else { own = _temps.Get((long)T * H * W * Cs); _lk.BoxChannelLast(xs.View, own.View, Hs, Ws, ta, ya, xa, T, H, W, Cs); xin = own.View; }
+                        var x = run(xin, own, s, 3, ref T, ref H, ref W);
+                        var video = head(x, T, H, W);                                                   // [3, T, 4H, 4W] of the box
+                        // the core: output frames [f0, f0 + nf) are the box's local frames from f0 - m * ta (the box's first doubled frame is dropped like the clip's); pixels 4 m apart per cell
+                        _lk.BoxPlanes(video.View, T, 4 * H, 4 * W, f0 - m * ta, 4 * m * (y0 - ya), 4 * m * (x0c - xa),
+                            chunk.View, nf, Hp, Wp, 0, 4 * m * y0, 4 * m * x0c, nf, 4 * m * (y1 - y0), 4 * m * (x1c - x0c));
+                        _temps.Drop(video); _temps.Flush();
+                    }
+                }
+                await sink(chunk.View.SubView(0, 3L * nf * Hp * Wp), f0, nf);
+            }
+        }
+        finally
+        {
+            Tiling = false;
+            _temps.Drop(chunk); _temps.Drop(xs); _temps.Flush();
+        }
+    }
+
+    /// <summary>The output frames the checkpoint frames [a, b) produce, m = 2^(upsamplers after it): frame t gives [m t - m + 1, m t] (the first doubled frame is dropped at each stage).</summary>
+    private static (int First, int Count) OutFrames(int a, int b, int m)
+    {
+        int first = a == 0 ? 0 : m * a - m + 1, last = m * (b - 1);
+        return (first, last - first + 1);
+    }
+
+    private static List<(int A, int B)> Ranges(int n, int tiles)
+    {
+        int core = (n + tiles - 1) / tiles;
+        var r = new List<(int, int)>();
+        for (int a = 0; a < n; a += core) r.Add((a, Math.Min(n, a + core)));
+        return r;
+    }
+
+    // ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+    // The plan
+
+    /// <summary>
+    /// How far a wrong value at a tile's cut spreads by the end of the decoder, in output-level cells, for a run from checkpoint <paramref name="from"/>: each 3x3x3 convolution adds one
+    /// cell, each upsampler doubles the reach (in time: the first doubled frame is dropped, so the reach from the start becomes 2c - 1, from the end 2c).
+    /// </summary>
+    internal static (int Start, int End, int Space) Reach(int from)
+    {
+        int cs = 0, ce = 0, c = 0;
+        if (from == -1) { cs += 1 + 2 * ResnetsPerBlock; ce = cs; c = cs; }                            // conv_in + the mid block's convolutions
+        for (int stage = Math.Max(from, 0); stage < 3; stage++)
+        {
+            cs += 1; ce += 1; c += 1;                                                                   // the upsampler's convolution
+            cs = 2 * cs - 1; ce *= 2; c *= 2;
+            cs += 2 * ResnetsPerBlock; ce += 2 * ResnetsPerBlock; c += 2 * ResnetsPerBlock;
+        }
+        return (cs + 1, ce + 1, c + 1);                                                                 // conv_out
+    }
+
+    /// <summary>The halos at checkpoint <paramref name="from"/>'s level that cover <see cref="Reach"/>: (frames before, frames after, rows / columns).</summary>
+    internal static (int T0, int T1, int S) Halos(int from)
+    {
+        var (cs, ce, c) = Reach(from);
+        int m = 1 << (3 - Math.Max(from, 0));
+        // the core's first output frame is local m * halo - m + 1 (OutFrames): it must be past the cs frames the cut spoils; its last is m * halo frames before the box's end
+        return ((cs + m - 1 + m - 1) / m, (ce + m - 1) / m, (c + m - 1) / m);
+    }
+
+    /// <summary>Peak bytes and largest buffer of the decoder from checkpoint <paramref name="from"/> to <paramref name="to"/> (then the head and the sink's buffer when <paramref name="head"/>) on a
+    /// box of T x H x W at <paramref name="from"/>'s level, with <paramref name="resident"/> bytes held throughout. Mirrors the decoders' allocations (the pool frees idle buffers on a new size).</summary>
+    internal static (long Peak, long Largest) Footprint(int from, int to, bool head, long T, long H, long W, long resident, long sinkBytes)
+    {
+        long live = resident, tables = 0, peak = resident, largest = 0;
+        void Alloc(long b) { live += b; largest = Math.Max(largest, b); peak = Math.Max(peak, live + tables); }
+        void Free(long b) => live -= b;
+        void Table(long vox) { long b = vox * 27 * 4; tables += b; largest = Math.Max(largest, b); peak = Math.Max(peak, live + tables); }
+        void Resnets(long r, long c) { Alloc(r * c * 4); Alloc(r * c * 4); Free(2 * r * c * 4); }     // x plus two temporaries
+        long R = T * H * W, ch = Channels(from);
+        Alloc(R * ch * 4);                                                                              // the input
+        if (from == -1)
+        {
+            Table(R); Alloc(R * 1024 * 4); Free(R * ch * 4); ch = 1024;
+            Resnets(R, ch);
+            from = 0;
+        }
+        else if (to > from) Table(R);
+        for (int stage = from; stage < to; stage++)
+        {
+            long R2 = (2 * T - 1) * 4 * H * W;
+            Alloc(R * 4 * ch * 4); Alloc(R2 * (ch / 2) * 4); Free(R * 4 * ch * 4); Free(R * ch * 4);   // conv, shuffle, then the conv and the input go
+            T = 2 * T - 1; H *= 2; W *= 2; R = R2; ch /= 2;
+            Table(R);
+            Resnets(R, ch);
+        }
+        if (head)
+        {
+            Alloc(R * ch * 4); Free(R * ch * 4);                                                        // the norm, then the input goes
+            Alloc(R * 48 * 4); Free(R * ch * 4);                                                        // conv_out, the norm goes
+            Alloc(R * 48 * 4); Free(R * 48 * 4);                                                        // unpatchify, conv_out goes
+            Alloc(sinkBytes);
+        }
+        return (peak, largest);
+    }
+
+    /// <summary>
+    /// One pass when it fits; else the latest checkpoint whose prefix fits, with the cheapest tiling (least recomputed halo) whose worst tile fits. A box is never narrower than
+    /// min(the grid, core + 2 halos of 7 or more), so reflection padding (2 cells at least) always has room.
+    /// </summary>
+    internal static LtxDecodePlan PlanFor(int Fz, int h, int w, long sinkBytes, long limit, long budget, string what = "the LTX VAE")
+    {
+        bool Fits((long Peak, long Largest) f) => f.Peak <= budget && f.Largest <= limit;
+        var one = Footprint(-1, 3, true, Fz, h, w, 0, sinkBytes);
+        if (Fits(one)) return new LtxDecodePlan(false, 3, 1, 1, 1, 0, 0, 0, one.Peak, one.Largest, budget, limit);
+        int Hp = 32 * h, Wp = 32 * w;
+        for (int s = 2; s >= -1; s--)
+        {
+            int level = Math.Max(s, 0), m = 1 << (3 - level);
+            long Ts = s <= 0 ? Fz : (1L << s) * (Fz - 1) + 1, Hs = (long)h << level, Ws = (long)w << level;
+            var prefix = Footprint(-1, s, false, Fz, h, w, 0, 0);
+            if (!Fits(prefix)) continue;
+            long xsBytes = Ts * Hs * Ws * Channels(s) * 4;
+            var (h0, h1, hs) = Halos(s);
+            // per axis and tile count: the largest box and the sum of the boxes (the recomputed volume is the product of the sums)
+            static (long Max, long Sum)[] Axis(long n, int before, int after)
+            {
+                var o = new (long, long)[n + 1];
+                for (int k = 1; k <= n; k++)
+                {
+                    long core = (n + k - 1) / k, mx = 0, sum = 0;
+                    for (long a = 0; a < n; a += core) { long box = Math.Min(n, a + core + after) - Math.Max(0, a - before); mx = Math.Max(mx, box); sum += box; }
+                    o[k] = (mx, sum);
+                }
+                return o;
+            }
+            var at = Axis(Ts, h0, h1); var ay = Axis(Hs, hs, hs); var ax = Axis(Ws, hs, hs);
+            bool TileFits(int nT, int nY, int nX)
+            {
+                long coreT = (Ts + nT - 1) / nT, chunk = 3L * m * coreT * Hp * Wp * 4;
+                if (chunk > limit) return false;
+                return Fits(Footprint(s, 3, true, at[nT].Max, ay[nY].Max, ax[nX].Max, xsBytes + chunk + sinkBytes, 0));
+            }
+            (int T, int Y, int X)? best = null; double bestCost = double.MaxValue;
+            for (int nY = 1; nY <= Hs; nY++)
+                for (int nX = 1; nX <= Ws; nX++)
+                {
+                    if (!TileFits((int)Ts, nY, nX)) continue;
+                    int lo = 1, hi = (int)Ts;                                                           // the fewest frame tiles that fit (fewer = less halo)
+                    while (lo < hi) { int mid = (lo + hi) / 2; if (TileFits(mid, nY, nX)) hi = mid; else lo = mid + 1; }
+                    double cost = (double)at[lo].Sum * ay[nY].Sum * ax[nX].Sum;
+                    if (cost < bestCost) { bestCost = cost; best = (lo, nY, nX); }
+                }
+            if (best is not { } bt) continue;
+            long coreTb = (Ts + bt.T - 1) / bt.T, chunkB = 3L * m * coreTb * Hp * Wp * 4;
+            var f = Footprint(s, 3, true, at[bt.T].Max, ay[bt.Y].Max, ax[bt.X].Max, xsBytes + chunkB + sinkBytes, 0);
+            return new LtxDecodePlan(true, s, bt.T, bt.Y, bt.X, h0, h1, hs, Math.Max(prefix.Peak, f.Peak), Math.Max(prefix.Largest, f.Largest), budget, limit);
+        }
+        throw new InvalidOperationException($"{what} cannot decode a {32 * w}x{32 * h} x {8 * (Fz - 1) + 1} clip within {budget} bytes of device memory and {limit}-byte buffers: " +
+            $"even its smallest tiles do not fit (one pass needs {one.Peak} bytes, buffers of {one.Largest})");
+    }
+}

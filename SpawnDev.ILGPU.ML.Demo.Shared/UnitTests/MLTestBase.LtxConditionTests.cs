@@ -282,6 +282,16 @@ public abstract partial class MLTestBase
             report.Add($"chained: first pass {w1}x{h1} {m1.RelRms:E2}, upsampled {mu.RelRms:E2}, second pass {m2.RelRms:E2} (maxAbs {m2.MaxAbs:F4} of {m2.RefMaxAbs:F2}); {sw.Elapsed.TotalSeconds:F1} s");
             ok &= muRef.RelRms < 1e-4 && m2Ref.RelRms < 5e-3 && m1.RelRms < 5e-3;
             worst = m2.RelRms;
+            // the chain GenerateAsync runs (Upscale): the latent stays on the device through the upscaler (AdaIN in float32) into the second pass, blended into its noise there
+            using (var p1d = accelerator.Allocate1D(p1))
+            using (var upD = await pipe.UpsampleLatentDeviceAsync(p1d.View, 4, h1 / 32, w1 / 32, 1f))
+            using (var p2d = await pipe.DenoiseDeviceCoreAsync(Req("p2", w2, h2, LtxSampler.DistilledSecondPass, null, LtxSampler.DistilledSecondPass.Length), upD.View, null, default))
+            {
+                var m2d = WanCompare(await p2d.View.CopyToHostAsync(), WanNpz(fx, "p2_final").Data);
+                var m2dh = WanCompare(await p2d.View.CopyToHostAsync(), p2);
+                report.Add($"chained on the device: second pass {m2d.RelRms:E2} (vs the host chain {m2dh.RelRms:E2})");
+                worst = Math.Max(worst, m2d.RelRms);
+            }
         }
         finally { DiTKernels.EnableTensorCores = saved; }
         LtxLog("MultiScale", report);

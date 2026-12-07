@@ -1317,7 +1317,9 @@ public abstract partial class MLTestBase
     /// <summary>
     /// <see cref="Ltx2Request.DeviceFrames"/> (2026-11-20, rule 4 step 3): the sampler's video latent stays on the device, its guide frames cropped there (per-channel device
     /// copies, ComfyUI's LTXVCropGuides), and the decoder reads it there. Against the host path (its own Array.Copy crop) bit for bit: the sampler is the same device code
-    /// either way. 64 x 64 x 9, the distilled LoRA (8 steps), a keyframe at frame 8 (guide frames: the crop is not trivial), no audio decode; the audio latent must match too.
+    /// either way. 64 x 64 x 9, the distilled LoRA, a keyframe at frame 8 (guide frames: the crop is not trivial), no audio decode; the audio latent must match too.
+    /// Two steps (sigmas 1, 0.421875, 0), not the distilled eight: the comparison is the device path against the host path, which the step count does not change, and each step streams
+    /// the 19B transformer from the 27 GB checkpoint (52 s a step on SATA): eight steps twice ran past PMT's 600 s heavy cap (killed 11-25 and 12-07).
     /// </summary>
     [TestMethod(Timeout = 10800000, Category = "HeavyModel")]
     public async Task Ltx2_Pipeline_DeviceFrames_MatchHostPath() => await RunTest(async accelerator =>
@@ -1331,7 +1333,8 @@ public abstract partial class MLTestBase
         for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { int i = (y * W + x) * 3; rgb[i] = (byte)(x * 4); rgb[i + 1] = (byte)(y * 4); rgb[i + 2] = (byte)((x + 2 * y) * 2); }
         Ltx2Request Make(bool device) => new()
         {
-            Prompt = "A paper boat drifts across a calm pond at sunset.", Width = W, Height = H, Frames = Frames, Distilled = true, Seed = 11, Audio = false, DeviceFrames = device, RgbaFrames = false,
+            Prompt = "A paper boat drifts across a calm pond at sunset.", Width = W, Height = H, Frames = Frames, Distilled = true, Sigmas = new[] { 1f, 0.421875f, 0f }, Seed = 11, Audio = false,
+            DeviceFrames = device, RgbaFrames = false,
             Keyframes = new List<Ltx2Keyframe> { Ltx2Keyframe.FromRgb(rgb, W, H, 8, 1f) },
         };
         var pipe = new Ltx2Pipeline(accelerator, src, paths);
@@ -1747,5 +1750,68 @@ public abstract partial class MLTestBase
             return line;
         }
         finally { await accelerator.SynchronizeAsync(); foreach (var b in probes.Values) b.Dispose(); }
+    });
+    /// <summary>
+    /// The LTX-2 video decoder's tiled decode (the LTX-Video VAE's scheme, <see cref="Ltx.LtxDecodeTiling"/>) against its one pass: forced plans from checkpoints 2, 1 and 0 with cuts in time
+    /// and space, the whole-frame slab path, and the automatic plan returning frame parts under a small buffer limit. Reflection padding (not zeros as in LTX-Video): exact all the same
+    /// (max |d| &lt;= 1e-5), and the halo one cell short must change the result (more than 10x the full halo's difference). Reads the 27 GB checkpoint from disk: a desktop GPU.
+    /// </summary>
+    [TestMethod(Timeout = 3600000, Category = "HeavyModel")]
+    public async Task Ltx2_VideoDecode_TiledMatchesOnePass() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType is not (AcceleratorType.Cuda or AcceleratorType.OpenCL)) throw new UnsupportedTestException("reads a 27 GB checkpoint from disk: a desktop GPU");
+        var path = Path.Combine(Ltx2_Models(), "lightricks", "ltx-2-19b-dev-fp8.safetensors");
+        if (!File.Exists(path)) throw new UnsupportedTestException($"{path} not found");
+        using var vae = await Ltx2.Ltx2VideoDecoder.OpenAsync(accelerator, new SpawnDev.ILGPU.ML.Hub.LocalFolderModelSource(Path.GetDirectoryName(path)!), "", Path.GetFileName(path));
+        var report = new List<string>();
+        bool ok = true;
+        var cases = new (int S, int Fz, int H, int W, int TT, int TY, int TX)[]
+        {
+            (2, 6, 5, 7, 2, 2, 2), (2, 6, 5, 7, 2, 1, 1), (1, 12, 12, 12, 2, 2, 2), (0, 2, 24, 24, 1, 2, 2),
+        };
+        foreach (var c in cases)
+        {
+            var latent = Wan.Wan22Pipeline.Gaussian(128L * c.Fz * c.H * c.W, 4321 + c.S);
+            vae.PlanOverride = null;
+            var one = await vae.DecodeAsync(latent, c.Fz, c.H, c.W);
+            if (vae.LastPlan!.Tiled) throw new Exception($"the reference decode of {c} was tiled: {vae.LastPlan}");
+            var (h0, h1, hs) = Ltx.LtxDecodeTiling.Halos(c.S);
+            Ltx.LtxDecodePlan Forced(int d) => new(true, c.S, c.TT, c.TY, c.TX, Math.Max(0, h0 - d), Math.Max(0, h1 - d), Math.Max(0, hs - d), 0, 0, 0, 0);
+            vae.PlanOverride = Forced(0);
+            var tiled = await vae.DecodeAsync(latent, c.Fz, c.H, c.W);
+            vae.PlanOverride = Forced(1);
+            var shortHalo = await vae.DecodeAsync(latent, c.Fz, c.H, c.W);
+            vae.PlanOverride = null;
+            var m = WanCompare(tiled, one); var n = WanCompare(shortHalo, one);
+            long differ = 0; for (long i = 0; i < one.Length; i++) if (tiled[i] != one[i]) differ++;
+            bool pass = m.MaxAbs <= 1e-5 && n.MaxAbs > 0 && n.MaxAbs > 10 * m.MaxAbs;
+            ok &= pass;
+            report.Add($"from checkpoint {c.S}, latent {c.Fz}x{c.H}x{c.W}, {c.TT}x{c.TY}x{c.TX} tiles: max |d| {m.MaxAbs:E2} ({differ} of {one.Length} differ), one cell short {n.MaxAbs:E2}{(pass ? "" : " FAIL")}");
+        }
+        {
+            int Fz = 6, H = 5, W = 7, frames = 8 * (Fz - 1) + 1, pixels = 32 * H * 32 * W;
+            var latent = Wan.Wan22Pipeline.Gaussian(128L * Fz * H * W, 77);
+            var one = await vae.DecodeAsync(latent, Fz, H, W);
+            long limit = vae.LastPlan!.LargestBufferBytes / 3 & ~3L;
+            vae.MaxBufferBytes = limit;
+            var parts = await vae.DecodeDeviceFramePartsAsync(latent, Fz, H, W);
+            var plan = vae.LastPlan!;
+            vae.MaxBufferBytes = null;
+            double worst = 0; int f0 = 0;
+            foreach (var p in parts)
+            {
+                var got = await p.View.CopyToHostAsync();
+                int nf = (int)(got.Length / (3L * pixels));
+                for (int f = 0; f < nf; f++) for (int q = 0; q < pixels; q++) for (int ch = 0; ch < 3; ch++)
+                    worst = Math.Max(worst, Math.Abs(got[((long)f * pixels + q) * 3 + ch] - Ltx.LtxKernels.ToImage01(one[((long)ch * frames + f0 + f) * pixels + q])));
+                f0 += nf; p.Dispose();
+            }
+            bool pass = plan.Tiled && parts.Count > 1 && f0 == frames && worst <= 1e-5;
+            ok &= pass;
+            report.Add($"automatic plan under {limit >> 20} MiB: {plan}; {parts.Count} frame buffers, max |d| {worst:E2}{(pass ? "" : " FAIL")}");
+        }
+        foreach (var l in report) Console.WriteLine("[Ltx] LTX-2 tiled decode " + l);
+        if (!ok) throw new Exception("LTX-2 tiled decode: " + string.Join("; ", report));
+        return string.Join("; ", report);
     });
 }

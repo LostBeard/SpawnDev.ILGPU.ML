@@ -69,6 +69,16 @@ internal sealed class ActivationPool : IDisposable
         _drop.Clear();
     }
 
+    /// <summary>Free every idle recycled buffer (after a fence): before a long-lived allocation that is not one of the pool's own sizes, so the idle ones do not sit beside it.</summary>
+    public void Trim()
+    {
+        Flush();
+        if (!_free.Values.Any(s => s.Count > 0)) return;
+        _acc.Fence();
+        foreach (var s in _free.Values) while (s.Count > 0) s.Pop().Dispose();
+        _free.Clear();
+    }
+
     public void Dispose()
     {
         foreach (var b in _live.ToArray()) b.Dispose();
