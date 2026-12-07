@@ -44,7 +44,8 @@ Numbers are from the audit agent's reading (file:line cited there were opened an
    Unguarded int products at `Ltx2Transformer.cs:341/354/356/638` and `DiTKernels.cs:775` wrap at (F + 1) hw >= 262,144. Row chunks (rows are
    independent outside attention), and long arithmetic for the products.
 4. (BOUNDS DONE 12-07: buffer-derived token cap on every backend before the flows; `TextureBaker.MaxTextureSize` checked before sampling.
-   OPEN: raising the cap. Today `BufferTokenCap` = limit / (400 voxels x 64 ch x 4 B) = 20,971 tokens on WebGPU vs the 49,152 default, so the browser
+   12-07 later: CAP RAISED (decoder row bands with gathered conv inputs, remesher quad temporary dropped, cap from the simplifier's quadrics
+   40,960 B a token = 52,428 on WebGPU; gate Trellis2_DecoderBands_MatchOneBand). Was: `BufferTokenCap` = limit / (400 voxels x 64 ch x 4 B) = 20,971 tokens on WebGPU vs the 49,152 default, so the browser
    builds coarser models. Scope (12-07 reading): every per-voxel map of the decoder's last 1-2 levels (h2 / h3 / h4 / xs [m, 64], nbr2 [m, 27] ints)
    held as index-range bands; children are written in parent order, so a band of parents with x in [a, b] has its 3x3x3 neighbours among parents
    with x in [a-1, b+1]: a contiguous index window (verify the x-major order at level 0 first); each conv gathers that window and rebases its

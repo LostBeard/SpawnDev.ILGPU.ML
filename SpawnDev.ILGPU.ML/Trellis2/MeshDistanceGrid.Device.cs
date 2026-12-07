@@ -113,7 +113,8 @@ public sealed partial class MeshDistanceGrid
         _bandVoxels ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, IV, IV, IV, IV, int, int, float, float, IV>(BandVoxelsImpl);
         var compact = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, IV, int>(BandCompactImpl);
         long total = (long)OccupiedCount * 512;
-        if (total >= int.MaxValue) throw new InvalidOperationException("too many candidate voxels");
+        if (total >= int.MaxValue || total * 4 > SpawnDev.ILGPU.ML.Ltx.LtxDecodeTiling.Limit(_acc, null))    // elements AND bytes (WebGPU: 2 GiB = 536.9M candidates; 12-07 audit)
+            throw new InvalidOperationException($"too many candidate band voxels ({total:N0}) for this device's {_acc.MaxBufferLengthInBytes:N0}-byte buffers");
         using var flags = _acc.Allocate1D<int>(total);
         BandVoxelsChunked(flags.View, band, halfWidth);
         using var offsets = _acc.Allocate1D<int>(total + 1);

@@ -96,29 +96,41 @@ public sealed class DeviceRemesher
     }
 
     // ---- quads -------------------------------------------------------------------------------------------------------------------------------------
-    private static void QuadFlagImpl(Index1D idx, IV coords, IV keys, IV vals, IV dir, IV quad, IV flag, int resolution, int mask, int shift)
+    // The quad around crossing edge (i, axis): voxel i and its three neighbours across the edge, or false when one is missing. Called twice (flag, then write):
+    // the lookups are deterministic, so the second call finds the same voxels. (12-07 size audit: a [nv * 3, 4] buffer carried them from one kernel to the
+    // other: 1.98 GB at 41.2M band voxels, past WebGPU's 2 GiB a little beyond that.)
+    // The quad around crossing edge (i, axis): voxel i and three neighbours across the edge (which = 1, 2, 3), each -1 when missing. The flag pass and the
+    // compaction both look them up (deterministic: the same voxels): 12-07 size audit, a [nv * 3, 4] buffer carried them from one kernel to the other,
+    // 1.98 GB at 41.2M band voxels, past WebGPU's 2 GiB a little beyond that.
+    private static int QuadNeighbor(int which, int i, int axis, IV coords, IV keys, IV vals, int resolution, int mask, int shift)
     {
-        int i = idx / 3, axis = idx % 3;
-        flag[idx] = 0;
-        if (dir[idx] == 0) return;
         int x = coords[i * 3], y = coords[i * 3 + 1], z = coords[i * 3 + 2];
-        int d1x = 0, d1y = 0, d1z = 0, d2x = 0, d2y = 0, d2z = 0, d3x = 0, d3y = 0, d3z = 0;
-        if (axis == 0) { d1z = 1; d2y = 1; d2z = 1; d3y = 1; }
-        else if (axis == 1) { d1x = 1; d2x = 1; d2z = 1; d3z = 1; }
-        else { d1y = 1; d2x = 1; d2y = 1; d3x = 1; }
-        int q1 = SparseKernels.Lookup(keys, vals, x + d1x, y + d1y, z + d1z, resolution, mask, shift);
-        int q2 = SparseKernels.Lookup(keys, vals, x + d2x, y + d2y, z + d2z, resolution, mask, shift);
-        int q3 = SparseKernels.Lookup(keys, vals, x + d3x, y + d3y, z + d3z, resolution, mask, shift);
-        if (q1 < 0 || q2 < 0 || q3 < 0) return;
-        quad[idx * 4] = i; quad[idx * 4 + 1] = q1; quad[idx * 4 + 2] = q2; quad[idx * 4 + 3] = q3;
-        flag[idx] = 1;
+        int dx = 0, dy = 0, dz = 0;
+        if (axis == 0) { if (which == 1) dz = 1; else if (which == 2) { dy = 1; dz = 1; } else dy = 1; }
+        else if (axis == 1) { if (which == 1) dx = 1; else if (which == 2) { dx = 1; dz = 1; } else dz = 1; }
+        else { if (which == 1) dy = 1; else if (which == 2) { dx = 1; dy = 1; } else dx = 1; }
+        return SparseKernels.Lookup(keys, vals, x + dx, y + dy, z + dz, resolution, mask, shift);
     }
 
-    private static void QuadCompactImpl(Index1D idx, IV flag, IV offsets, IV quad, IV dir, IV qc, IV qdir)
+    private static void QuadFlagImpl(Index1D idx, IV coords, IV keys, IV vals, IV dir, IV flag, int resolution, int mask, int shift)
+    {
+        int i = idx / 3, axis = idx % 3;
+        int ok = 0;
+        if (dir[idx] != 0
+            && QuadNeighbor(1, i, axis, coords, keys, vals, resolution, mask, shift) >= 0
+            && QuadNeighbor(2, i, axis, coords, keys, vals, resolution, mask, shift) >= 0
+            && QuadNeighbor(3, i, axis, coords, keys, vals, resolution, mask, shift) >= 0) ok = 1;
+        flag[idx] = ok;
+    }
+
+    private static void QuadCompactImpl(Index1D idx, IV coords, IV keys, IV vals, IV flag, IV offsets, IV dir, IV qc, IV qdir, int resolution, int mask, int shift)
     {
         if (flag[idx] == 0) return;
-        int o = offsets[idx];
-        qc[o * 4] = quad[idx * 4]; qc[o * 4 + 1] = quad[idx * 4 + 1]; qc[o * 4 + 2] = quad[idx * 4 + 2]; qc[o * 4 + 3] = quad[idx * 4 + 3];
+        int i = idx / 3, axis = idx % 3, o = offsets[idx];
+        qc[o * 4] = i;
+        qc[o * 4 + 1] = QuadNeighbor(1, i, axis, coords, keys, vals, resolution, mask, shift);
+        qc[o * 4 + 2] = QuadNeighbor(2, i, axis, coords, keys, vals, resolution, mask, shift);
+        qc[o * 4 + 3] = QuadNeighbor(3, i, axis, coords, keys, vals, resolution, mask, shift);
         qdir[o] = dir[idx];
     }
 
@@ -271,8 +283,8 @@ public sealed class DeviceRemesher
         var cornerPoints = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, FV, int>(CornerPointsImpl);
         var voxelCornerId = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, IV, int, int, int>(VoxelCornerIdImpl);
         var dualK = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, FV, FV, IV>(DualImpl);
-        var quadFlag = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, IV, IV, IV, int, int, int>(QuadFlagImpl);
-        var quadCompact = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, IV, IV, IV>(QuadCompactImpl);
+        var quadFlag = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, IV, IV, int, int, int>(QuadFlagImpl);
+        var quadCompact = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, IV, IV, IV, IV, IV, int, int, int>(QuadCompactImpl);
         var markQuad = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV>(MarkQuadVerticesImpl);
         var outPositions = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, FV, FV, int, float>(OutPositionsImpl);
         var trianglesK = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, FV, IV>(TrianglesImpl);
@@ -312,15 +324,14 @@ public sealed class DeviceRemesher
         using var dual = _acc.Allocate1D<float>((long)nv * 3);
         using var dir = _acc.Allocate1D<int>((long)nv * 3);
         dualK(nv, coords.View, cornerId.View, dist.View, dual.View, dir.View);
-        using var quad = _acc.Allocate1D<int>((long)nv * 12);
         using var qflag = _acc.Allocate1D<int>((long)nv * 3);
-        quadFlag(nv * 3, coords.View, voxHash.Keys.View, voxHash.Vals.View, dir.View, quad.View, qflag.View, resolution, voxHash.Mask, voxHash.Shift);
+        quadFlag(nv * 3, coords.View, voxHash.Keys.View, voxHash.Vals.View, dir.View, qflag.View, resolution, voxHash.Mask, voxHash.Shift);
         using var qoff = _acc.Allocate1D<int>((long)nv * 3 + 1);
         int nq = await _sk.ExclusiveScanAsync(qflag.View, nv * 3, qoff.View);
         if (nq == 0) return result;
         using var qc = _acc.Allocate1D<int>((long)nq * 4);
         using var qdir = _acc.Allocate1D<int>(nq);
-        quadCompact(nv * 3, qflag.View, qoff.View, quad.View, dir.View, qc.View, qdir.View);
+        quadCompact(nv * 3, coords.View, voxHash.Keys.View, voxHash.Vals.View, qflag.View, qoff.View, dir.View, qc.View, qdir.View, resolution, voxHash.Mask, voxHash.Shift);
 
         // ---- the vertices some quad uses, and the triangles ------------------------------------------------------------------------------------
         using var used = _acc.Allocate1D<int>(nv); used.MemSetToZero();

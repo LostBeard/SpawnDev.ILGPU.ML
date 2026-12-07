@@ -242,4 +242,54 @@ public abstract partial class MLTestBase
         Console.WriteLine("[Trellis2] device chunking: " + line);
         return line;
     });
+
+    /// <summary>
+    /// 12-07 size audit: the sparse decoders hold a level's per-voxel maps as row bands when one buffer would pass the device's limit (the last level at
+    /// 1024 is 16.1M voxels x 64 channels = 4.1 GB at 46,668 tokens; WebGPU allows 2 GiB), each band's 3x3x3 conv reading exactly the rows its table names
+    /// (gathered, renumbered). Bands forced to 4 MB (every level of both decoders in many bands) against the default (one band a level): the texture-decoded
+    /// voxels and the GLB bit for bit. CUDA, the 512 pipeline on the end-to-end test's synthetic object.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "HeavyModel")]
+    public async Task Trellis2_DecoderBands_MatchOneBand() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.Cuda) throw new UnsupportedTestException("Trellis2 end to end runs on CUDA");
+        var paths = T2_Paths();
+        var (W, H, rgba) = T2_SyntheticObject();
+        using var gen = new Trellis2ImageTo3D(accelerator, paths);
+        using var img = accelerator.Allocate1D(rgba);
+        async Task<(float[] A, int[] C, byte[] Glb, int Bands, double S)> Run(long? bandFloats)
+        {
+            var was = SparseVaeDecoder.BandFloatsOverride;
+            SparseVaeDecoder.BandFloatsOverride = bandFloats; SparseVaeDecoder.MostBandsSeen = 0;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                var (o, pipeline) = await gen.GenerateAsync(img.View, W, H, new Trellis2Options { Resolution = 512 });
+                using (o)
+                {
+                    var a = await o.Attributes.View.CopyToHostAsync();
+                    var c = await o.Coords.View.SubView(0, (long)o.VoxelCount * 3).CopyToHostAsync();
+                    var glb = await pipeline.ToGlbAsync(o, 1024);
+                    return (a, c, glb, SparseVaeDecoder.MostBandsSeen, sw.Elapsed.TotalSeconds);
+                }
+            }
+            finally { SparseVaeDecoder.BandFloatsOverride = was; }
+        }
+        static int Diff<T>(T[] a, T[] b) where T : IEquatable<T> { int d = Math.Abs(a.Length - b.Length); for (int i = 0; i < Math.Min(a.Length, b.Length); i++) if (!a[i].Equals(b[i])) d++; return d; }
+        var one = await Run(null);
+        var again = await Run(null);
+        int baseA = Diff(one.A, again.A), baseC = Diff(one.C, again.C), baseG = Diff(one.Glb, again.Glb);
+        Ur_Expect(baseA == 0 && baseC == 0, $"the one-band voxels repeat themselves ({baseA} attribute / {baseC} coordinate values differ between two runs)");
+        var banded = await Run(1L << 20);
+        int dA = Diff(one.A, banded.A), dC = Diff(one.C, banded.C), dG = Diff(one.Glb, banded.Glb);
+        string glbNote = baseG == 0 ? $"{dG} of {one.Glb.Length} GLB bytes differ" : $"GLB not compared: two one-band runs already differ in {baseG} bytes (banded vs run 1: {dG})";
+        string line = $"{one.C.Length / 3} voxels: one band ({one.Bands}) vs 4 MB bands ({banded.Bands} at the widest level): {dA} attribute, {dC} coordinate values differ; "
+            + $"{glbNote}; {one.S:F1} / {again.S:F1} / {banded.S:F1} s";
+        Console.WriteLine("[Trellis2] decoder bands: " + line);
+        Ur_Expect(one.Bands == 1, $"the default decode banded ({one.Bands})");
+        Ur_Expect(banded.Bands >= 4, $"the forced band size gave only {banded.Bands} bands");
+        Ur_Expect(dA == 0 && dC == 0, line);
+        if (baseG == 0) Ur_Expect(dG == 0, line);
+        return line;
+    });
 }

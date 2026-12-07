@@ -102,6 +102,54 @@ public sealed class SparseKernels
         _acc.Fence();   // the hash is freed on return
     }
 
+    /// <summary>The 27-neighbour table of <paramref name="rows"/> voxels (<paramref name="coords"/> their [rows, 3]) from a hash of the whole level: a row band's table, global indices.</summary>
+    public void HashNeighbors(IV coords, int rows, VoxelHash hash, IV nbr)
+    {
+        _hashNeighbors ??= _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, IV, int, int, int>(HashNeighborsImpl);
+        _hashNeighbors(rows * 27, coords, hash.Keys.View, hash.Vals.View, nbr, hash.Grid, hash.Mask, hash.Shift);
+    }
+
+    // ---- row bands of a level's per-voxel maps (SparseVaeDecoder): a band's conv reads exactly the rows its table names, gathered and renumbered ----
+    private Action<Index1D, IV, IV>? _markNbr;
+    private static void MarkNbrImpl(Index1D k, IV nbr, IV flag) { int v = nbr[k]; if (v >= 0) flag[v] = 1; }
+    /// <summary>flag[v] = 1 for every voxel v the table entries <paramref name="nbr"/> [count] name (flag zeroed by the caller).</summary>
+    public void MarkNeighbors(IV nbr, int count, IV flag)
+    {
+        _markNbr ??= _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV>(MarkNbrImpl);
+        _markNbr(count, nbr, flag);
+    }
+
+    private Action<Index1D, IV, IV, IV>? _compactIdx;
+    private static void CompactIdxImpl(Index1D i, IV flag, IV prefix, IV list) { if (flag[i] != 0) list[prefix[i]] = i; }
+    /// <summary>list[prefix[i]] = i for every flagged voxel i &lt; n: the flagged voxels in increasing order.</summary>
+    public void CompactIndices(IV flag, IV prefix, IV list, int n)
+    {
+        _compactIdx ??= _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV>(CompactIdxImpl);
+        _compactIdx(n, flag, prefix, list);
+    }
+
+    private Action<Index1D, IV, IV>? _remapNbr;
+    private static void RemapNbrImpl(Index1D k, IV nbr, IV prefix) { int v = nbr[k]; nbr[k] = v >= 0 ? prefix[v] : -1; }
+    /// <summary>In place: every table entry v &gt;= 0 becomes prefix[v], its position in the compacted list (<see cref="CompactIndices"/>).</summary>
+    public void RemapNeighbors(IV nbr, int count, IV prefix)
+    {
+        _remapNbr ??= _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV>(RemapNbrImpl);
+        _remapNbr(count, nbr, prefix);
+    }
+
+    private Action<Index1D, IV, FV, FV, int, int, int>? _gatherRows;
+    private static void GatherRowsImpl(Index1D idx, IV list, FV src, FV dst, int baseRow, int rows, int C)
+    {
+        int j = idx / C, c = idx % C, i = list[j] - baseRow;
+        if (i >= 0 && i < rows) dst[idx] = src[(long)i * C + c];
+    }
+    /// <summary>dst[j] = row list[j] of a map, for the list entries in [baseRow, baseRow + rows): <paramref name="src"/> holds those rows (one band); called once per band of the map.</summary>
+    public void GatherRows(IV list, int count, FV src, int baseRow, int rows, FV dst, int C)
+    {
+        _gatherRows ??= _acc.LoadAutoGroupedStreamKernel<Index1D, IV, FV, FV, int, int, int>(GatherRowsImpl);
+        _gatherRows(count * C, list, src, dst, baseRow, rows, C);
+    }
+
     /// <summary>WebGPU: build the tiled GEMM's pipeline in the background (one kernel serves every variant; see <see cref="DiTKernels.PrecompileAsync"/>).</summary>
     public Task PrecompileAsync()
     {

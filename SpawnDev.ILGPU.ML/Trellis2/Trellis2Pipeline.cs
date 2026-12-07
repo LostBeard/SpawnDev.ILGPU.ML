@@ -199,6 +199,7 @@ public sealed class Trellis2Pipeline : IDisposable
             await StageAsync("shape decoder load", sw);
             shapeDec = await dec.DecodeAsync(lat.View, coords32.View, n0, slatGrid, keepSubdivisions: true);
             result.Mesh = await _mesher.ExtractAsync(shapeDec.Feats.View, shapeDec.Coords.View, shapeDec.Count, shapeDec.Grid);
+            await _acc.SynchronizeAsync(); shapeDec.ReleaseFeatures();      // the texture decoder needs only the subdivisions
             await StageAsync($"shape decode + mesh ({shapeDec.Count} voxels, {result.Mesh.FaceCount} triangles)", sw);
         }
 
@@ -313,20 +314,24 @@ public sealed class Trellis2Pipeline : IDisposable
     }
 
     /// <summary>
-    /// The reference's token cap (<c>max_num_tokens</c> 49152), lowered where one buffer cannot hold the finest decoder level: the decoder's last level is a
-    /// [voxels, 64] tensor with about 360 voxels per token (measured 361 at 1024, 345 at 1536), and one buffer is at most <see cref="Accelerator.MaxBufferLengthInBytes"/>
-    /// (WebGPU 2 GiB: 20,971 tokens at 400 voxels per token with a margin; OpenCL its max allocation; WebGL / Wasm 1 GiB) and int.MaxValue elements on every backend.
-    /// Was WebGPU only and read <c>MemorySize</c> (12-07 audit). The cascade then steps the resolution down 128 at a time, as the reference does for its own cap.
+    /// The reference's token cap (<c>max_num_tokens</c> 49152), lowered where one buffer cannot hold the largest per-token tensor. The decoders hold their
+    /// levels as row bands (12-07: the last level's [voxels, 64] maps were the bound, 20,971 tokens on WebGPU), so the largest single buffer is now the mesh
+    /// simplifier's quadrics, 10 floats a remeshed vertex: about 400 voxels a token (measured 361 at 1024, 345 at 1536) x 2.56 band voxels a voxel (measured
+    /// 41.2M for 16.1M) = 40,960 bytes a token. WebGPU 2 GiB: 52,428 tokens (the 49,152 default fits); WebGL / Wasm 1 GiB: 26,214. The cascade then steps the
+    /// resolution down 128 at a time, as the reference does for its own cap.
     /// </summary>
     private int DefaultMaxTokens() => (int)Math.Min(49152L, BufferTokenCap());
 
-    /// <summary>The most tokens whose decoder last level fits one buffer of this device (no reference cap: the hard bound, checked before the flows run).</summary>
-    private long BufferTokenCap() => Math.Min(_acc.MaxBufferLengthInBytes, 4L * int.MaxValue) / (400L * 64 * 4);
+    /// <summary>Bytes a token's largest single buffer takes (see <see cref="DefaultMaxTokens"/>): 400 voxels x 2.56 band voxels x 10 floats x 4 bytes.</summary>
+    internal const long BytesPerTokenLargestBuffer = 40_960;
 
-    // past the cap the decoder's last level cannot be allocated: say so before the flows run (minutes), not when the decode fails
+    /// <summary>The most tokens whose largest buffer fits one buffer of this device (no reference cap: the hard bound, checked before the flows run).</summary>
+    private long BufferTokenCap() => Math.Min(_acc.MaxBufferLengthInBytes, 4L * int.MaxValue) / BytesPerTokenLargestBuffer;
+
+    // past the cap the largest per-token buffer cannot be allocated: say so before the flows run (minutes), not when the mesh step fails
     private void ThrowOverTokenCap(int tokens, int res, string what)
-        => throw new InvalidOperationException($"TRELLIS.2 at {res}: {tokens} tokens, but this device's largest buffer ({_acc.MaxBufferLengthInBytes} bytes) holds the decoder's last level " +
-            $"(about 400 voxels x 64 channels a token) for at most {BufferTokenCap()} tokens. {what}");
+        => throw new InvalidOperationException($"TRELLIS.2 at {res}: {tokens} tokens, but this device's largest buffer ({_acc.MaxBufferLengthInBytes} bytes) holds the mesh's largest " +
+            $"per-token tensor (about {BytesPerTokenLargestBuffer:N0} bytes a token) for at most {BufferTokenCap()} tokens. {what}");
 
     /// <summary>
     /// The CASCADE pipelines of TRELLIS.2 (<c>1024_cascade</c>, <c>1536_cascade</c>; the reference's default is <c>1024_cascade</c>): the sparse structure at 32^3 and the shape latent from the 512 checkpoint on the 512 px
@@ -480,6 +485,7 @@ public sealed class Trellis2Pipeline : IDisposable
             await StageAsync("shape decoder load", sw);
             shapeDec = await dec.DecodeAsync(lat.View, hrCoords.View, nTok, grid, keepSubdivisions: true);
             result.Mesh = await _mesher.ExtractAsync(shapeDec.Feats.View, shapeDec.Coords.View, shapeDec.Count, shapeDec.Grid);
+            await _acc.SynchronizeAsync(); shapeDec.ReleaseFeatures();      // the texture decoder needs only the subdivisions
             await StageAsync($"shape decode + mesh ({shapeDec.Count} voxels, {result.Mesh.FaceCount} triangles)", sw);
         }
 
@@ -587,6 +593,7 @@ public sealed class Trellis2Pipeline : IDisposable
             var dec = new SparseVaeDecoder(_acc, _sk, _dk, w);
             shapeDec = await dec.DecodeAsync(lat.View, coords32.View, n0, slatGrid, keepSubdivisions: true);
             result.Mesh = await _mesher.ExtractAsync(shapeDec.Feats.View, shapeDec.Coords.View, shapeDec.Count, shapeDec.Grid);
+            await _acc.SynchronizeAsync(); shapeDec.ReleaseFeatures();      // the texture decoder needs only the subdivisions
             await StageAsync($"edit: shape decode + mesh ({result.Mesh.FaceCount} triangles)", sw);
         }
 
@@ -757,6 +764,7 @@ public sealed class Trellis2Pipeline : IDisposable
             var dec = new SparseVaeDecoder(_acc, _sk, _dk, w);
             shapeDec = await dec.DecodeAsync(lat.View, coords32.View, n1, G, keepSubdivisions: true);
             result.Mesh = await _mesher.ExtractAsync(shapeDec.Feats.View, shapeDec.Coords.View, shapeDec.Count, shapeDec.Grid);
+            await _acc.SynchronizeAsync(); shapeDec.ReleaseFeatures();      // the texture decoder needs only the subdivisions
             await StageAsync($"edit shape: shape decode + mesh ({result.Mesh.FaceCount} triangles)", sw);
         }
 

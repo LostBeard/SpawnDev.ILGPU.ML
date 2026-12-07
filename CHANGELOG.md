@@ -4,6 +4,14 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **TRELLIS.2: the token cap on WebGPU rises from 20,971 to the reference's 49,152.** The sparse decoders hold a level's per-voxel maps as row bands
+  when one buffer would pass the device's limit (the last level at 1024 was 16.1M voxels x 64 channels = 4.1 GB at 46,668 tokens): each band's 3x3x3
+  conv reads exactly the rows its neighbour table names (marked, compacted, gathered from the bands, renumbered), everything else is row-local or
+  parent-indexed. Bit for bit one band (`Trellis2_DecoderBands_MatchOneBand`). The device remesher no longer carries its quads through a
+  [band voxels x 3, 4] buffer (1.98 GB at 41.2M band voxels): the compaction looks the neighbours up again. The cap now follows the mesh simplifier's
+  quadrics (about 40,960 bytes a token: 52,428 on WebGPU). The shape decoder's features are freed once the mesh is extracted (the texture decoder needs
+  only the subdivisions), and the band-voxel guard checks bytes as well as elements.
+
 - **Wan VAE: exact spatial tiles, automatic** (`TileHalo` = 13 latent cells, `LastTileGrid`): when a frame's up path would pass the buffer limit, the
   middle block runs on the whole frame and the up stages + head per tile, each with its own causal caches; the cores are pasted back. Bit for bit
   the whole-frame decode (`Wan_VaeTiles_MatchWholeFrame`; a 4-cell halo control differs). 1920 x 1088 decodes whole at 2 GiB (8 MB under), wider
