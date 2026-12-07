@@ -264,6 +264,7 @@ public sealed class AssetGenerator : IDisposable
     public async Task<EditableModel> EditRegionAsync(EditableModel source, int[] cutOutPixels, int width, int height, Func<float, float, float, bool> inRegion, Trellis2Options? options = null, int seed = 1)
     {
         options ??= new Trellis2Options();
+        TextureBaker.CheckTextureSize(_acc, options.TextureSize);                                     // before the edit's sampling
         ReleaseImageModel();
         _trellis ??= new Trellis2ImageTo3D(_acc, Trellis2Weights.FromModelSource(_source)) { StageDone = (n, s) => StageDone?.Invoke(n, s) };
         Status?.Invoke("editing a region (TRELLIS.2 texture flow)");
@@ -281,6 +282,7 @@ public sealed class AssetGenerator : IDisposable
     public async Task<EditableModel> EditShapeRegionAsync(EditableModel source, int[] cutOutPixels, int width, int height, Func<float, float, float, bool> inRegion, Trellis2Options? options = null, int seed = 1)
     {
         options ??= new Trellis2Options();
+        TextureBaker.CheckTextureSize(_acc, options.TextureSize);                                     // before the edit's sampling
         ReleaseImageModel();
         _trellis ??= new Trellis2ImageTo3D(_acc, Trellis2Weights.FromModelSource(_source)) { StageDone = (n, s) => StageDone?.Invoke(n, s) };
         Status?.Invoke("editing the shape of a region (TRELLIS.2 structure, shape and texture flows)");

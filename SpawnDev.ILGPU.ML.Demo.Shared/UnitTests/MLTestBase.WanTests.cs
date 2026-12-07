@@ -555,6 +555,49 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// 12-07 size audit: the Wan VAE's exact spatial tiles (the up stages and head per tile with a 13-cell halo, the middle block on the whole frame, each tile its
+    /// own causal caches). A latent [48, 2, 32, 40] (5 frames of 512 x 640) in 2 x 2 tiles against the whole frame: bit for bit. Negative control: a 4-cell halo
+    /// must change the picture (the test sees a halo that is too small). The automatic plan at WebGPU's 2,147,483,644-byte limit: 1920 x 1088 stays whole,
+    /// 2560 x 1440 tiles with every tile within the limit.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "HeavyModel")]
+    public async Task Wan_VaeTiles_MatchWholeFrame() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType is not (AcceleratorType.Cuda or AcceleratorType.OpenCL)) throw new UnsupportedTestException("the VAE file is read from disk: a desktop GPU");
+        var vaePath = Path.Combine(WanDir, "wan22_vae_f16.safetensors");
+        if (!File.Exists(vaePath)) throw new UnsupportedTestException($"Wan VAE not found in {WanDir}");
+        const int Fz = 2, h = 32, w = 40;
+        var z = Wan22Pipeline.Gaussian(48L * Fz * h * w, 9);
+        using var vw = GpuWeights.LoadFile(accelerator, vaePath); using var vae = new WanVae(accelerator, vw);
+        var whole = await vae.DecodeAsync(z, Fz, h, w);
+        var wholeGrid = vae.LastTileGrid;
+        float[] tiled, shortHalo;
+        try
+        {
+            vae.TileGridOverride = (2, 2);
+            tiled = await vae.DecodeAsync(z, Fz, h, w);
+            vae.TileHaloOverride = 4;
+            shortHalo = await vae.DecodeAsync(z, Fz, h, w);
+        }
+        finally { vae.TileGridOverride = null; vae.TileHaloOverride = null; }
+        int differ = Dv_BitDiff(whole, tiled), differShort = Dv_BitDiff(whole, shortHalo);
+        // the automatic plan at WebGPU's limit (host arithmetic)
+        vae.MaxBufferBytes = 2147483644L;
+        var p1080 = vae.DecodeTilePlan(68, 120); var p1440 = vae.DecodeTilePlan(90, 160);
+        vae.MaxBufferBytes = null;
+        string line = $"512 x 640 x 5: whole ({wholeGrid.Rows}x{wholeGrid.Cols}) vs 2 x 2 tiles: {differ} of {whole.Length} values differ; 4-cell halo (control): {differShort} differ. "
+            + $"Plan at 2 GiB: 1920x1088 {(p1080 is { } a ? $"{a.Rows}x{a.Cols}" : "whole")}, 2560x1440 {(p1440 is { } b ? $"{b.Rows}x{b.Cols}" : "whole")}";
+        Console.WriteLine("[Wan] tiles: " + line);
+        Ur_Expect(wholeGrid == (1, 1), line);
+        Ur_Expect(differ == 0, line);
+        Ur_Expect(differShort > 0, "a 4-cell halo left the picture unchanged: the tile test cannot see a halo that is too small");
+        Ur_Expect(p1080 == null, "1920 x 1088 should decode whole at 2 GiB");
+        Ur_Expect(p1440 is { } g && (long)Math.Min(90, (90 + g.Rows - 1) / g.Rows + 2 * WanVae.TileHalo) * Math.Min(160, (160 + g.Cols - 1) / g.Cols + 2 * WanVae.TileHalo) * 4 * 16 * 1024 * 4 <= 2147483644L,
+            "2560 x 1440's tiles pass the limit");
+        return line;
+    });
+
+    /// <summary>
     /// <see cref="WanVae.DecodeTiledDeviceFramesAsync"/> (the whole tiled decode on the device: blends, crops, unpatchify, IMAGE conversion) against the host path
     /// <see cref="WanVae.DecodeTiledAsync"/> through the same formula. A latent [48, 2, 20, 28] = 2 x 3 tiles of 16 at stride 12, so every vertical and horizontal blend
     /// runs. Equal up to the blends' floating-point contraction (an FMA rounds once where the host rounds twice): at most 1e-5 apart; the line reports how many values differ.

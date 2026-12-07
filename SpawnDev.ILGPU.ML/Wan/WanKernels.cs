@@ -227,6 +227,22 @@ public sealed class WanKernels
         _causalBandTable(rows * W, nbr, t, H, W, cnt, y0, rows, i0, inRows);
     }
 
+    private Action<Index1D, FV, FV, int, int, int, int, int, int, int, int, int, int, int>? _copyBox;
+    private static void CopyBoxImpl(Index1D i, FV src, FV dst, int sh, int sw, int dh, int dw, int sy0, int sx0, int dy0, int dx0, int bh, int bw, int C)
+    {
+        int c = i % C, r = i / C, x = r % bw, r2 = r / bw, y = r2 % bh, t = r2 / bh;
+        dst[(((long)t * dh + dy0 + y) * dw + dx0 + x) * C + c] = src[(((long)t * sh + sy0 + y) * sw + sx0 + x) * C + c];
+    }
+    /// <summary>
+    /// The box of <paramref name="bh"/> x <paramref name="bw"/> pixels at (sy0, sx0) of each of <paramref name="frames"/> channel-last frames [sh, sw, C] in src into
+    /// (dy0, dx0) of the frames [dh, dw, C] in dst (a tile's crop, or its core pasted back).
+    /// </summary>
+    public void CopyBox(FV src, int sh, int sw, FV dst, int dh, int dw, int sy0, int sx0, int dy0, int dx0, int bh, int bw, int C, int frames)
+    {
+        _copyBox ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int, int, int, int, int, int, int, int, int, int>(CopyBoxImpl);
+        _copyBox(frames * bh * bw * C, src, dst, sh, sw, dh, dw, sy0, sx0, dy0, dx0, bh, bw, C);
+    }
+
     /// <summary>3x3x3 causal convolution table over T output frames of H x W voxels.</summary>
     public void CausalTable(IV nbr, int T, int H, int W, int cnt)
     {

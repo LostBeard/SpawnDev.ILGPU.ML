@@ -25,7 +25,7 @@ public sealed class WanVae : IDisposable
     private readonly DiTKernels _dk;
     private readonly ActivationPool _pool;
     private readonly Dictionary<(int Kind, int T, int H, int W, int Cnt), MemoryBuffer1D<int, Stride1D.Dense>> _tables = new();
-    private readonly Dictionary<string, Cache> _caches = new();
+    private Dictionary<string, Cache> _caches = new();                 // swapped per spatial tile by TiledUpAndHeadAsync
     private Buf? _scores, _attnQ, _attnKT, _attnV;      // the attention's [N, N] scores and its GEMM path's packed q, k^T, v [N, C] (WanKernels.AttentionGemm)
     private bool _cacheEnabled = true;     // the encoder sees one frame: nothing to cache for a later chunk
 
@@ -763,6 +763,155 @@ public sealed class WanVae : IDisposable
     }
 
     /// <summary>The chunked causal decode of <paramref name="z"/>; every finished chunk's 12-channel head output [frames * Hs * Ws, 12] goes to <paramref name="emit"/> in order.</summary>
+    /// <summary>The four up stages and the head of one latent frame's chunk, from the middle block's output <paramref name="m2"/> [T, H, W, 1024] (dropped here), emitting [T', 8H, 8W, 12] pieces.</summary>
+    private async Task UpAndHeadAsync(Buf m2, int T, int H, int W, int i, bool first, Func<Buf, int, int, int, Task> emit, System.Diagnostics.Stopwatch sw, bool taps)
+    {
+        var stages = new[] { (1024, 1024, true, true), (1024, 1024, true, true), (1024, 512, false, true), (512, 256, false, false) };
+        var cur = m2;                                                                 // dropped here
+        // The last two stages work at 8x and 16x the latent resolution and dominate the memory. They are per-frame operations on top of the causal caches (a convolution sees the same two
+        // previous frames whether a chunk is 4 frames or 1), so a chunk whose stage-2 input is big is decoded a few frames at a time: the same numbers, a fraction of the activations.
+        int sliceFrames = T;
+        for (int s = 0; s < 4; s++)
+        {
+            if (s == 2)
+            {
+                long perFrameBytes = (long)H * W * 4 * 4 * 512 * 4;             // the stage-2 upsample output of ONE frame: 4x the pixels, 512 channels, fp32
+                sliceFrames = Math.Max(1, (int)Math.Min(T, MaxSliceBytes / Math.Max(1, perFrameBytes)));
+                if (sliceFrames < T) break;
+            }
+            var next = UpBlock(s, cur, ref T, ref H, ref W, stages[s].Item1, stages[s].Item2, stages[s].Item3, stages[s].Item4, first);
+            Drop(cur); cur = next;
+            if (taps) Tap?.Invoke($"dec_up{s}", cur.View, T, H, W, stages[s].Item2);
+            Flush(); await _acc.SynchronizeAsync();
+            if (Trace) { Console.WriteLine($"[Wan] vae frame {i} up{s} {sw.ElapsedMilliseconds} ms ({T}x{H}x{W}, {stages[s].Item2} ch)"); sw.Restart(); }
+        }
+        if (sliceFrames < T)
+        {
+            int Tin = T, Hin = H, Win = W, frameRows = H * W;
+            for (int t0 = 0; t0 < Tin; t0 += sliceFrames)
+            {
+                int n = Math.Min(sliceFrames, Tin - t0);
+                var piece = Tmp((long)n * frameRows * stages[1].Item2);
+                piece.View.CopyFrom(cur.View.SubView((long)t0 * frameRows * stages[1].Item2, (long)n * frameRows * stages[1].Item2));
+                int Ts = n, Hs = Hin, Ws = Win;
+                var sc = piece;
+                for (int s = 2; s < 4; s++)
+                {
+                    var next = UpBlock(s, sc, ref Ts, ref Hs, ref Ws, stages[s].Item1, stages[s].Item2, stages[s].Item3, stages[s].Item4, first);
+                    Drop(sc); sc = next;
+                    Flush(); await _acc.SynchronizeAsync();
+                }
+                var hns = NormSilu(sc, "decoder.head.0.gamma", Ts * Hs * Ws, 256); Drop(sc);
+                var hcs = ConvCausal("decoder.head.2", hns, Ts, Hs, Ws, 256, 12); Drop(hns);
+                await _acc.SynchronizeAsync();
+                await emit(hcs, Ts, Hs, Ws);
+                Drop(hcs);
+                Flush(); await _acc.SynchronizeAsync();
+                if (Trace) { Console.WriteLine($"[Wan] vae frame {i} slice {t0}+{n} of {Tin} {sw.ElapsedMilliseconds} ms ({Ts}x{Hs}x{Ws})"); sw.Restart(); }
+            }
+            Drop(cur);
+            Flush(); await _acc.SynchronizeAsync();
+            return;
+        }
+        var hn = NormSilu(cur, "decoder.head.0.gamma", T * H * W, 256); Drop(cur);
+        var hc = ConvCausal("decoder.head.2", hn, T, H, W, 256, 12); Drop(hn);
+        if (taps) Tap?.Invoke("dec_head", hc.View, T, H, W, 12);
+        await _acc.SynchronizeAsync();
+        await emit(hc, T, H, W);
+        Drop(hc);
+        Flush(); await _acc.SynchronizeAsync();
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------------------------
+    // exact spatial tiles of the up stages + head (12-07 size audit). The middle block (its attention is global over a frame) runs on the whole frame at
+    // latent resolution; every later layer is local (3x3 convs, nearest upsampling, per-voxel RMS norms, per-pixel temporal convs over the causal caches),
+    // so a tile with a halo of TileHalo latent cells gives its core the same values as the whole frame. The halo is the up path's reach: from the head
+    // backwards, 1 + 6 convs at 8x, +1 (upsample conv) -> 4 at 4x, +6 +1 -> 6 at 2x, +6 +1 -> 7 at 1x, +6 = 13 latent cells. Each tile keeps its own
+    // causal caches across the latent frames.
+    // ---------------------------------------------------------------------------------------------------------------------------------
+
+    /// <summary>The latent cells of context around a tile's core (the up path's receptive field).</summary>
+    public const int TileHalo = 13;
+
+    /// <summary>Replaces <see cref="TileHalo"/> for a test's negative control (a halo too small must change the picture). Internal.</summary>
+    internal int? TileHaloOverride { get; set; }
+    private int Halo => TileHaloOverride ?? TileHalo;
+
+    /// <summary>The bytes a frame chunk's up path holds per latent cell at its peak (stage 1's output: 4 frames x 16 pixels x 1024 channels, fp32).</summary>
+    private const long BytesPerLatentCell = 4L * 16 * 1024 * 4;
+
+    /// <summary>Forces the tile grid (rows, columns of tiles) of every decode; null: tiles only when a frame's up path would pass the buffer limit. Internal: tests.</summary>
+    internal (int Rows, int Cols)? TileGridOverride { get; set; }
+
+    /// <summary>The tile grid the last decode used (1 x 1: the whole frame).</summary>
+    public (int Rows, int Cols) LastTileGrid { get; private set; } = (1, 1);
+
+    internal (int Rows, int Cols)? DecodeTilePlan(int h, int w)
+    {
+        if (TileGridOverride is { } o) { LastTileGrid = o; return o.Rows * o.Cols > 1 ? o : null; }
+        long limit = Ltx.LtxDecodeTiling.Limit(_acc, MaxBufferBytes);
+        if ((long)h * w * BytesPerLatentCell <= limit) { LastTileGrid = (1, 1); return null; }
+        // the fewest tiles whose (core + 2 halos) area fits: grow the grid along the longer side of the tile
+        long cells = limit / BytesPerLatentCell;
+        int rows = 1, cols = 1;
+        while (true)
+        {
+            int th = Math.Min(h, (h + rows - 1) / rows + 2 * Halo), tw = Math.Min(w, (w + cols - 1) / cols + 2 * Halo);
+            if ((long)th * tw <= cells) break;
+            if (th >= tw && rows < h) rows++; else if (cols < w) cols++; else if (rows < h) rows++;
+            else { LastTileGrid = (1, 1); return null; }      // one cell + its halo (27 x 27 = 191 MB) passes the limit: only an artificial MaxBufferBytes gets here
+        }
+        LastTileGrid = (rows, cols);
+        return (rows, cols);
+    }
+
+    private List<Dictionary<string, Cache>>? _tileCaches;
+
+    private async Task TiledUpAndHeadAsync(Buf m2, int h, int w, int i, (int Rows, int Cols) grid, Func<Buf, int, int, int, Task> emit, System.Diagnostics.Stopwatch sw)
+    {
+        var whole = _caches;
+        if (i == 0 || _tileCaches == null || _tileCaches.Count != grid.Rows * grid.Cols)
+            _tileCaches = Enumerable.Range(0, grid.Rows * grid.Cols).Select(_ => new Dictionary<string, Cache>()).ToList();
+        int Tout = i == 0 ? 1 : 4, Ho = 8 * h, Wo = 8 * w;
+        var frames = Tmp((long)Tout * Ho * Wo * 12);
+        try
+        {
+            for (int ty = 0; ty < grid.Rows; ty++)
+                for (int tx = 0; tx < grid.Cols; tx++)
+                {
+                    int cy0 = ty * h / grid.Rows, cy1 = (ty + 1) * h / grid.Rows, cx0 = tx * w / grid.Cols, cx1 = (tx + 1) * w / grid.Cols;     // the core
+                    int y0 = Math.Max(0, cy0 - Halo), y1 = Math.Min(h, cy1 + Halo), x0 = Math.Max(0, cx0 - Halo), x1 = Math.Min(w, cx1 + Halo);
+                    int th = y1 - y0, tw = x1 - x0;
+                    var tile = Tmp((long)th * tw * 1024);
+                    _wk.CopyBox(m2.View, h, w, tile.View, th, tw, y0, x0, 0, 0, th, tw, 1024, 1);
+                    _caches = _tileCaches[ty * grid.Cols + tx];
+                    int written = 0;
+                    await UpAndHeadAsync(tile, 1, th, tw, i, i == 0, (piece, Tp, Hp, Wp) =>
+                    {
+                        // the core's pixels of these frames into the whole frames (8x the latent cells)
+                        _wk.CopyBox(piece.View, Hp, Wp, frames.View.SubView((long)written * Ho * Wo * 12, (long)Tp * Ho * Wo * 12), Ho, Wo,
+                            8 * (cy0 - y0), 8 * (cx0 - x0), 8 * cy0, 8 * cx0, 8 * (cy1 - cy0), 8 * (cx1 - cx0), 12, Tp);
+                        written += Tp;
+                        return Task.CompletedTask;
+                    }, sw, taps: false);
+                    if (written != Tout) throw new InvalidOperationException($"tile ({ty}, {tx}) of frame {i} gave {written} frames, expected {Tout}");
+                }
+        }
+        finally { _caches = whole; }
+        Drop(m2);
+        await _acc.SynchronizeAsync();
+        await emit(frames, Tout, Ho, Wo);
+        Drop(frames);
+        Flush(); await _acc.SynchronizeAsync();
+    }
+
+    private void DisposeTileCaches()
+    {
+        if (_tileCaches == null) return;
+        foreach (var d in _tileCaches) foreach (var c in d.Values) { c.Packed?.Dispose(); c.Spare?.Dispose(); }
+        _tileCaches = null;
+    }
+
     private async Task DecodeCoreAsync(float[]? z, int Fz, int h, int w, Func<Buf, int, int, int, Task> emit, FV? zDev = null)
     {
         const int Z = 48;
@@ -801,63 +950,12 @@ public sealed class WanVae : IDisposable
             var m2 = ResBlock("decoder.middle.2.", m1, T, H, W, 1024, 1024); Drop(m1);
             Tap?.Invoke("dec_middle", m2.View, T, H, W, 1024);
             if (Trace) { await _acc.SynchronizeAsync(); Console.WriteLine($"[Wan] vae frame {i} middle {sw.ElapsedMilliseconds} ms"); sw.Restart(); }
-            var stages = new[] { (1024, 1024, true, true), (1024, 1024, true, true), (1024, 512, false, true), (512, 256, false, false) };
-            var cur = m2;
-            // The last two stages work at 8x and 16x the latent resolution and dominate the memory. They are per-frame operations on top of the causal caches (a convolution sees the same two
-            // previous frames whether a chunk is 4 frames or 1), so a chunk whose stage-2 input is big is decoded a few frames at a time: the same numbers, a fraction of the activations.
-            int sliceFrames = T;
-            for (int s = 0; s < 4; s++)
-            {
-                if (s == 2)
-                {
-                    long perFrameBytes = (long)H * W * 4 * 4 * 512 * 4;             // the stage-2 upsample output of ONE frame: 4x the pixels, 512 channels, fp32
-                    sliceFrames = Math.Max(1, (int)Math.Min(T, MaxSliceBytes / Math.Max(1, perFrameBytes)));
-                    if (sliceFrames < T) break;
-                }
-                var next = UpBlock(s, cur, ref T, ref H, ref W, stages[s].Item1, stages[s].Item2, stages[s].Item3, stages[s].Item4, i == 0);
-                Drop(cur); cur = next;
-                Tap?.Invoke($"dec_up{s}", cur.View, T, H, W, stages[s].Item2);
-                Flush(); await _acc.SynchronizeAsync();
-                if (Trace) { Console.WriteLine($"[Wan] vae frame {i} up{s} {sw.ElapsedMilliseconds} ms ({T}x{H}x{W}, {stages[s].Item2} ch)"); sw.Restart(); }
-            }
-            if (sliceFrames < T)
-            {
-                int Tin = T, Hin = H, Win = W, frameRows = H * W;
-                for (int t0 = 0; t0 < Tin; t0 += sliceFrames)
-                {
-                    int n = Math.Min(sliceFrames, Tin - t0);
-                    var piece = Tmp((long)n * frameRows * stages[1].Item2);
-                    piece.View.CopyFrom(cur.View.SubView((long)t0 * frameRows * stages[1].Item2, (long)n * frameRows * stages[1].Item2));
-                    int Ts = n, Hs = Hin, Ws = Win;
-                    var sc = piece;
-                    for (int s = 2; s < 4; s++)
-                    {
-                        var next = UpBlock(s, sc, ref Ts, ref Hs, ref Ws, stages[s].Item1, stages[s].Item2, stages[s].Item3, stages[s].Item4, i == 0);
-                        Drop(sc); sc = next;
-                        Flush(); await _acc.SynchronizeAsync();
-                    }
-                    var hns = NormSilu(sc, "decoder.head.0.gamma", Ts * Hs * Ws, 256); Drop(sc);
-                    var hcs = ConvCausal("decoder.head.2", hns, Ts, Hs, Ws, 256, 12); Drop(hns);
-                    await _acc.SynchronizeAsync();
-                    await EmitAsync(hcs, Ts, Hs, Ws);
-                    Drop(hcs);
-                    Flush(); await _acc.SynchronizeAsync();
-                    if (Trace) { Console.WriteLine($"[Wan] vae frame {i} slice {t0}+{n} of {Tin} {sw.ElapsedMilliseconds} ms ({Ts}x{Hs}x{Ws})"); sw.Restart(); }
-                }
-                Drop(cur);
-                Flush(); await _acc.SynchronizeAsync();
-                continue;
-            }
-            var hn = NormSilu(cur, "decoder.head.0.gamma", T * H * W, 256); Drop(cur);
-            var hc = ConvCausal("decoder.head.2", hn, T, H, W, 256, 12); Drop(hn);
-            Tap?.Invoke("dec_head", hc.View, T, H, W, 12);
-            await _acc.SynchronizeAsync();
-            await EmitAsync(hc, T, H, W);
-            Drop(hc);
-            Flush(); await _acc.SynchronizeAsync();
+            if (DecodeTilePlan(h, w) is { } plan) await TiledUpAndHeadAsync(m2, h, w, i, plan, EmitAsync, sw);
+            else await UpAndHeadAsync(m2, T, H, W, i, i == 0, EmitAsync, sw, taps: true);
         }
         zIn.Dispose(); Drop(zBuf); Flush();
         foreach (var c in _caches.Values) { c.Packed?.Dispose(); c.Spare?.Dispose(); }
+        DisposeTileCaches();
         _caches.Clear();
     }
 

@@ -268,9 +268,11 @@ public sealed class Ltx2Transformer : IDisposable
         _acc = accelerator; _w = weights; _B = batch; _nv = videoTokens; _na = audioTokens; _L = contextTokens;
         _k = new DiTKernels(accelerator) { PreciseActivations = true }; _x = new Ltx.LtxKernels(accelerator); _l = new Ltx2Kernels(accelerator); _u = new SkinTokensKernels(accelerator); _f = new Flux2.Flux2Kernels(accelerator);
         long B = batch, nv = videoTokens, na = audioTokens, L = contextTokens, rows = Math.Max(nv, Math.Max(na, L));
+        CheckTokens(accelerator, batch, videoTokens, audioTokens, contextTokens);
         _v = Alloc(B * nv * Dv); _a = Alloc(B * na * Da); _vn = Alloc(B * nv * Dv); _an = Alloc(B * na * Da);
         _vctx = Alloc(B * L * Dv); _actx = Alloc(B * L * Da);
-        _q = Alloc(B * rows * Dv); _kv = Alloc(B * rows * 2 * Dv); _part = Alloc(B * rows * Dv); _o = Alloc(B * rows * Dv);
+        _q = Alloc(B * rows * Dv); _kv = Alloc(rows * 2 * Dv); _part = Alloc(B * rows * Dv); _o = Alloc(B * rows * Dv);
+        // (_kv: one batch item's k | v; 12-07: B x rows x 2 Dv was 2.14 GB at 1920x1088 x 121 with guidance)
         // the feed-forwards run in row chunks (FfnRows): the hidden activations are one chunk's, not B x nv x 16384 (4.28 GB at 1920x1088 x 121 with guidance, again for the
         // scaled input and the LoRA product: 12-07 audit); _xs also holds every other Linear's scaled input (rows x Dv, the caption x max(Caption, Dv): the text cross-attention's k / v input)
         _hidFloats = Math.Max(FfnBufferRows(B * nv, Fv) * Fv, Math.Max(FfnBufferRows(B * na, Fa) * Fa, B * L * Dv));
@@ -304,6 +306,21 @@ public sealed class Ltx2Transformer : IDisposable
     }
 
     /// <summary>
+    /// Throws when a call of <paramref name="batch"/> items at these token counts cannot run on <paramref name="accelerator"/>: every batch x tokens x width
+    /// activation buffer must fit the device's buffer limit (<see cref="Accelerator.MaxBufferLengthInBytes"/>) and int element counts (the residual and
+    /// norm dispatches index with int: past 262,144 video tokens with guidance they wrapped). 12-07 size audit: the real bound, before any weights or sampling.
+    /// </summary>
+    public static void CheckTokens(Accelerator accelerator, int batch, int videoTokens, int audioTokens, int contextTokens)
+    {
+        long B = batch, rows = Math.Max(videoTokens, Math.Max(audioTokens, contextTokens));
+        long widest = Math.Max(B * rows * Math.Max(Dv, Da), rows * 2 * Dv), limit = Ltx.LtxDecodeTiling.Limit(accelerator, null);
+        if (widest <= int.MaxValue && widest * 4 <= limit) return;
+        long maxRows = Math.Min(Math.Min(limit / 4, int.MaxValue) / (B * Math.Max(Dv, Da)), Math.Min(limit / 4, int.MaxValue) / (2L * Dv));
+        throw new ArgumentOutOfRangeException(nameof(videoTokens), $"LTX-2 at {videoTokens:N0} video / {audioTokens:N0} audio tokens (batch {B}) needs {widest * 4:N0}-byte activation buffers; "
+            + $"this device ({accelerator.AcceleratorType}) allows {Math.Min(limit, 4L * int.MaxValue):N0} bytes a buffer: at most {maxRows:N0} tokens a stream at this batch");
+    }
+
+    /// <summary>
     /// Open the transformer of an LTX-2 checkpoint (any prefix: the original layout's <c>model.diffusion_model.</c>) for calls of <paramref name="batch"/> items of
     /// <paramref name="videoTokens"/> video and <paramref name="audioTokens"/> audio tokens and <paramref name="contextTokens"/> text rows. <paramref name="residentBytes"/>: blocks kept
     /// on the device as stored, in order; the rest stream per call.
@@ -311,6 +328,7 @@ public sealed class Ltx2Transformer : IDisposable
     public static async Task<Ltx2Transformer> OpenAsync(Accelerator accelerator, IModelSource source, string repo, string file, int batch, int videoTokens, int audioTokens, int contextTokens,
         long residentBytes, CancellationToken ct = default)
     {
+        CheckTokens(accelerator, batch, videoTokens, audioTokens, contextTokens);       // before the weights load, not after
         static int BlockOf(string n)
         {
             if (n.StartsWith("transformer_blocks.", StringComparison.Ordinal)) { int dot = n.IndexOf('.', 19); return int.Parse(n.AsSpan(19, dot - 19)); }
@@ -574,14 +592,15 @@ public sealed class Ltx2Transformer : IDisposable
         string tag = StageSeconds != null ? p.Split('.')[^2] : "";
         Stage("norm / gate");
         Lin(w, xq, p + "to_q", _q.View, B * Nq, dq, C);
-        Lin(w, xkv, p + "to_k", _part.View, B * Nk, dkv, C); _f.CopyCols(_part.View, _kv.View, B * Nk, C, C, 2 * C, 0);
-        Lin(w, xkv, p + "to_v", _part.View, B * Nk, dkv, C); _f.CopyCols(_part.View, _kv.View, B * Nk, C, C, 2 * C, C);
-        Stage(tag + ": q / k / v projections");
         _u.RmsNormHeads(_q.View, w.BF16(p + "q_norm.weight"), B * Nq, C, 0, 1, C, QkEps);               // over the whole inner dim, with weights
-        _u.RmsNormHeads(_kv.View, w.BF16(p + "k_norm.weight"), B * Nk, 2 * C, 0, 1, C, QkEps);
         for (int b = 0; b < B; b++)
         {
-            var qb = _q.View.SubView((long)b * Nq * C, (long)Nq * C); var kvb = _kv.View.SubView((long)b * Nk * 2 * C, (long)Nk * 2 * C);
+            // k | v of this batch item only (attention never mixes items): the k / v buffer is one item's
+            var xkvb = xkv.SubView((long)b * Nk * dkv, (long)Nk * dkv); var kvb = _kv.View.SubView(0, (long)Nk * 2 * C); var pb = _part.View.SubView(0, (long)Nk * C);
+            Lin(w, xkvb, p + "to_k", pb, Nk, dkv, C); _f.CopyCols(pb, kvb, Nk, C, C, 2 * C, 0);
+            Lin(w, xkvb, p + "to_v", pb, Nk, dkv, C); _f.CopyCols(pb, kvb, Nk, C, C, 2 * C, C);
+            _u.RmsNormHeads(kvb, w.BF16(p + "k_norm.weight"), Nk, 2 * C, 0, 1, C, QkEps);
+            var qb = _q.View.SubView((long)b * Nq * C, (long)Nq * C);
             if (ropeQ is { } rq) _l.RopeSplit(qb, rq.Cos, rq.Sin, Nq, C, 0, H, D);
             if (ropeK is { } rk) _l.RopeSplit(kvb, rk.Cos, rk.Sin, Nk, 2 * C, 0, H, D);
             if (biasSplit is { } split)
@@ -592,7 +611,7 @@ public sealed class Ltx2Transformer : IDisposable
             }
             else _k.Attention(qb, C, 0, kvb, 2 * C, 0, C, _scores.View, _o.View.SubView((long)b * Nq * C, (long)Nq * C), Nq, Nk, H, D);
         }
-        Stage(tag + ": norms, RoPE, attention");
+        Stage(tag + ": k / v projections, norms, RoPE, attention");
         Lin(w, _o.View, p + "to_out.0", o, B * Nq, C, dout);
         Stage(tag + ": out projection");
     }

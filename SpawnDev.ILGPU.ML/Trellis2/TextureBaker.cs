@@ -22,6 +22,24 @@ public sealed class TextureBaker
     private readonly SparseKernels _sk;
     public TextureBaker(Accelerator accelerator, SparseKernels sparse) { _acc = accelerator; _sk = sparse; }
 
+    /// <summary>
+    /// The largest texture side this device bakes: the bake's two attribute buffers hold 6 floats a texel, within the device's buffer limit
+    /// (<see cref="Accelerator.MaxBufferLengthInBytes"/>: 9,459 on WebGPU's 2 GiB) and int dispatch sizes (18,918 at most). 12-07 size audit: a larger
+    /// <c>TextureSize</c> failed after the whole generation.
+    /// </summary>
+    public static int MaxTextureSize(Accelerator accelerator)
+    {
+        long texels = Math.Min(Ltx.LtxDecodeTiling.Limit(accelerator, null) / 4 / 6, int.MaxValue / 6);
+        return (int)Math.Sqrt(texels);
+    }
+
+    /// <summary>Throws when <paramref name="size"/> is outside 1 to <see cref="MaxTextureSize"/>: called before a generation starts, not after it.</summary>
+    public static void CheckTextureSize(Accelerator accelerator, int size)
+    {
+        int max = MaxTextureSize(accelerator);
+        if (size < 1 || size > max) throw new ArgumentOutOfRangeException(nameof(size), size, $"TextureSize must be 1 to {max} on this device ({accelerator.AcceleratorType}: 6 floats a texel within its {accelerator.MaxBufferLengthInBytes:N0}-byte buffer limit)");
+    }
+
     /// <summary>The baked atlas: two RGBA8 images (row 0 first, little-endian packed R|G&lt;&lt;8|B&lt;&lt;16|A&lt;&lt;24) read to the host (a terminal file sink).</summary>
     public sealed class Textures
     {
@@ -218,6 +236,7 @@ public sealed class TextureBaker
     /// <param name="project">when given, each texel's colour is read where the nearest point of THAT mesh (the original, before remesh and simplification) lies, not at the texel's own position on the unwrapped mesh: the reference's <c>bvh.unsigned_distance</c> before <c>grid_sample_3d</c></param>
     public async Task<Textures> BakeAsync(FV positions, FV uvs, IV faces, int faceCount, IV voxelCoords, FV voxelAttrs, int voxelCount, int grid, int size, int dilation = 8, MeshDistanceGrid? project = null)
     {
+        CheckTextureSize(_acc, size);
         _raster ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, IV, IV, FV, int, int>(RasterImpl);
         _rasterNear ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, IV, IV, FV, int, int>(RasterNearImpl);
         _bake ??= _acc.LoadAutoGroupedStreamKernel<Index1D, IV, FV, IV, FV, IV, IV, FV, FV, int, int, int>(BakeImpl);

@@ -25,8 +25,9 @@ no buffer may hold more than int.MaxValue elements on any backend.
 
 Numbers are from the audit agent's reading (file:line cited there were opened and match); recompute before quoting.
 
-1. (DONE 12-07, decoder AND encoder: row bands, `SdVae_RowBands_MatchOneBand`; OPEN: pipelines checking `DecodeBandBytes` / `EncodeBandBytes`
-   against free memory before sampling) **Z-Image / FLUX.1 VAE (`StableDiffusion/SdVae.cs`) above ~2.1 MP** (1536^2, 2048x1152): two work slots of H W 256 floats (1 KiB a pixel).
+1. (DONE 12-07, decoder AND encoder: row bands, `SdVae_RowBands_MatchOneBand`. The bound is `DecodeBandBytes` / `EncodeBandBytes`: no library
+   pipeline decodes through SdVae (SpawnGen's graph loads it, Lore told), so the before-sampling check is the graph's. Flux2Pipeline's own ONNX VAE:
+   audited 12-07, fine: always decoded in fixed 512 px tiles, only the 3-channel sums grow) **Z-Image / FLUX.1 VAE (`StableDiffusion/SdVae.cs`) above ~2.1 MP** (1536^2, 2048x1152): two work slots of H W 256 floats (1 KiB a pixel).
    GroupNorm dispatches cast `(int)((long)rows * C)` (`SdKernels.cs:93/101/752`) and wrap above 8.4 MP.
    Design: GroupNorm is GLOBAL per level (statistics over the whole map), so depth-first exact tiles do not exist. Run layer by layer with every
    activation held as ROW BANDS (each band a buffer within the limit): a 3x3 conv reads its band plus a 1-row halo gathered from the neighbours;
@@ -39,23 +40,26 @@ Numbers are from the audit agent's reading (file:line cited there were opened an
    Design: the fused `to_qkv_mlp_proj` output splits into q/k/v (needed for all tokens at once: N x 9,216 floats, 2 GiB at 58k tokens) and the MLP
    part (row-local): project the MLP rows of the weight in token chunks, swiglu + to_out per chunk. Needs `Flux2Weights` row ranges for the q4 / q8
    formats too. Same for the double blocks' `_gateUp` / `_act`. Flux3 (`Flux3Transformer`) has the same layout: check its buffers in the same pass.
-3. (FFN part DONE 12-07: row chunks, `_hid` / `_xs` / `_loraU` sized to a chunk; the attention buffers B x rows x Dv remain) **LTX-2 transformer `_hid` / `_xs` B x nv x 16,384 floats** (`Ltx2/Ltx2Transformer.cs:274`): 4.28 GB at 1920x1088x121 with CFG (B = 2).
+3. (DONE 12-07: FFN row chunks; k | v per batch item (was 2.14 GB); the other B x rows x Dv buffers are 1.07 GB at 1920x1088x121, under the limit) **LTX-2 transformer `_hid` / `_xs` B x nv x 16,384 floats** (`Ltx2/Ltx2Transformer.cs:274`): 4.28 GB at 1920x1088x121 with CFG (B = 2).
    Unguarded int products at `Ltx2Transformer.cs:341/354/356/638` and `DiTKernels.cs:775` wrap at (F + 1) hw >= 262,144. Row chunks (rows are
    independent outside attention), and long arithmetic for the products.
-4. **TRELLIS.2** (`Trellis2/`): token cap only for the cascade and only on WebGPU, from `MemorySize` (not the binding limit: use
+4. (BOUNDS DONE 12-07: buffer-derived token cap on every backend before the flows; `TextureBaker.MaxTextureSize` checked before sampling.
+   OPEN: chunking the decoder's last level to raise the token cap) **TRELLIS.2** (`Trellis2/`): token cap only for the cascade and only on WebGPU, from `MemorySize` (not the binding limit: use
    `MaxBufferLengthInBytes`); the step-down loop exits at 1024 still over the cap (`Trellis2Pipeline.cs:410`); plain `Resolution = 1024` has no cap
    (64^3 tokens). Decoder last level [m4, 64] (`SparseVaeDecoder.cs:195/216/220/242`, 256 B a voxel) is over 2 GiB at ~23k tokens: the sparse
    decoder is fully local, so exact chunks with a 1-2 voxel halo. Texture bake `a` / `b` 24 B a texel (`TextureBaker.cs:237`): `TextureSize` above
    9,459 fails on WebGPU, int wraps at 18,918, `int texels = size * size` at 46,341: bound the option (or bake in row bands).
 5. (PARTLY DONE 12-07: VAE causal convs in row pieces when [cache | chunk] passes a buffer, DiT feed-forward in token chunks, device frame parts;
-   OPEN: exact automatic tiles replacing the blended TiledDecode) **Wan 2.2 at 1920x1088** (any frame count): VAE stage-3 concat `Tmp((long)(cnt + T) * hw * cin)` (`Wan/WanVae.cs:90`) 3.2 GB; DiT `_mlp`
+   12-07 later: exact automatic tiles DONE (TiledUpAndHeadAsync, halo 13; gate Wan_VaeTiles_MatchWholeFrame). After the row pieces the largest Wan VAE buffer at 1920x1088 is stage 1's output,
+   4 frames x 272 x 480 x 1024 floats = 2,139,095,040 bytes: UNDER WebGPU's 2,147,483,644 by 8 MB, so any wider picture breaks it: the tiles are the fix)
+   **Wan 2.2 at 1920x1088** (any frame count): VAE stage-3 concat `Tmp((long)(cnt + T) * hw * cin)` (`Wan/WanVae.cs:90`) 3.2 GB; DiT `_mlp`
    N x 14,336 (`WanDiT.cs:129`) from 73 frames; whole-clip `DeviceFrames` (`WanVae.cs:462/586`) from 89 frames: needs `DeviceFrameParts` like LTX.
    The VAE's frame slicing estimate (`WanVae.cs:733`) is 4x its own comment. The VAE's norms are per-voxel (`ChannelRmsNorm`): exact spatial halo
    tiles are possible below the mid block (whose attention is at latent resolution, small). `TiledDecode` today is diffusers' BLENDED mode (1.8e-2 off):
    replace by the exact one and make it automatic.
 6. (DONE 12-07: token chunks, gates run chunked) **Qwen-Image transformer `_mlp`** max(I, T) x 12,288 floats: over 2 GiB from 3360^2 (earlier with references). **Z-Image `_gateUp`** N x 20,480 from
    2576^2. Row chunks (same as 2).
-7. **Flux3 references** stay host rows (`Flux3Pipeline.EncodeReferencesAsync`, cached as `float[]`): encode and keep them on the device; accept
+7. (DONE 12-07: `EncodeReferencesDeviceAsync`, device token cache, `Image01` references) **Flux3 references** stay host rows (`Flux3Pipeline.EncodeReferencesAsync`, cached as `float[]`): encode and keep them on the device; accept
    `Flux2ReferenceImage.Image01` there too.
 8. ~~**WebGL** has no flash attention: every transformer's score buffer passes its 1 GiB limit at about N > 4.7k tokens.~~ DONE: `ScoresElements` +
    query-chunked `ReferenceAttention` (`DiT_ReferenceAttention_QueryChunks_MatchWhole`).

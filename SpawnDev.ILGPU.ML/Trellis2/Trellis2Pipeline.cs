@@ -816,6 +816,7 @@ public sealed class Trellis2Pipeline : IDisposable
     /// <summary><see cref="ToGlb"/>, browser-safe (the mesh and textures are awaited readbacks).</summary>
     public async Task<byte[]> ToGlbAsync(Output output, int textureSize = 2048, int dilation = 8, int maxFaces = 150_000)
     {
+        TextureBaker.CheckTextureSize(_acc, textureSize);                                          // before the mesh work
         var sw = Stopwatch.StartNew();
         if (Remesh) return await RemeshGlbAsync(output, textureSize, dilation, maxFaces, sw);
         if (maxFaces > 0 && PreCluster && output.Mesh.FaceCount > maxFaces * 2 && Environment.GetEnvironmentVariable("TRELLIS2_NOCLUSTER") != "1")

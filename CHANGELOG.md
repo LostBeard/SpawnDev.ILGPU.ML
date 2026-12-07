@@ -4,6 +4,20 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **Wan VAE: exact spatial tiles, automatic** (`TileHalo` = 13 latent cells, `LastTileGrid`): when a frame's up path would pass the buffer limit, the
+  middle block runs on the whole frame and the up stages + head per tile, each with its own causal caches; the cores are pasted back. Bit for bit
+  the whole-frame decode (`Wan_VaeTiles_MatchWholeFrame`; a 4-cell halo control differs). 1920 x 1088 decodes whole at 2 GiB (8 MB under), wider
+  pictures tile. The blended `DecodeTiledAsync` (1.8e-2 off) stays for callers that ask for it.
+
+- **LTX-2: `Ltx2Transformer.CheckTokens` states the real bound before the weights load** (every batch x tokens x 4096 buffer within the device's
+  limit and int counts: 65,535 video tokens a stream with guidance on WebGPU; 1920 x 1088 x 121 is 32,640).
+- **LTX-2 transformer: k / v projected per batch item**: the k | v buffer was B x rows x 2 x 4096 floats (2.14 GB at 1920 x 1088 x 121 with guidance,
+  past WebGPU's 2 GiB); attention already ran one item at a time, so the projections, k-norm and RoPE now do too and the buffer is one item's.
+
+- **TRELLIS.2: `TextureSize` bounded before the generation** (`TextureBaker.MaxTextureSize` / `CheckTextureSize`): the bake holds 6 floats a texel
+  twice, so a size above 9,459 failed on WebGPU (and int dispatch sizes wrapped at 18,918) after the whole sampling. `GenerateAsync`, `ToGlbAsync`,
+  the bake and AssetGenerator's region edits reject it up front with the device's bound.
+
 - **Row-chunked loops never leave a chunk under 16 rows** (`DiTKernels.NextChunk`): `Linear` takes the tensor cores from 16 rows and a GEMV under 4,
   so a short last chunk rounded differently from the same rows in one call (LTX-2's 16-row chunk check was 5.5e-7 off one chunk; FLUX 3's 7-token
   chunks differed everywhere). The remainder joins the previous chunk (buffers hold chunk + 15 rows): chunked feed-forwards are bit-identical to one

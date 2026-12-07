@@ -87,6 +87,7 @@ public sealed class WanRequest
     /// <summary>
     /// Decode in spatial tiles (diffusers' <c>AutoencoderKLWan.enable_tiling()</c>: 256 px tiles, 192 px stride; <see cref="WanVae.DecodeTiledAsync"/>): device memory follows the
     /// tile instead of the frame, so 720p decodes on an 8 GB card. The reference's own tiled mode, not the same numbers as the untiled decode (1.8e-2 apart in the reference).
+    /// Not needed for the buffer limit: the default decode tiles EXACTLY on its own when a frame would pass it (<see cref="WanVae.TileHalo"/>, the same numbers as one frame).
     /// </summary>
     public bool TiledDecode { get; init; }
     /// <summary>

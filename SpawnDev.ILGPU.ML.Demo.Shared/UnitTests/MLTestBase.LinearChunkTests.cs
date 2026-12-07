@@ -126,4 +126,49 @@ public abstract partial class MLTestBase
         if (differ != 0 || mag < 0.01 || worst > 1e-4) throw new Exception("chunked reference attention differs from the whole or the host: " + line);
         return line;
     });
+
+    /// <summary>
+    /// 12-07 size audit: TRELLIS.2's texture bake holds 6 floats a texel twice, so <c>TextureSize</c> above 9,459 failed on WebGPU (2 GiB buffers) after the
+    /// whole generation. <see cref="TextureBaker.MaxTextureSize"/> is the bound from this device's buffer limit and int dispatch sizes; the check rejects the
+    /// size one past it and accepts it, and WebGPU's 2,147,483,644-byte limit gives 9,459.
+    /// </summary>
+    [TestMethod]
+    public async Task Trellis2_TextureSize_BoundFromDeviceLimit() => await RunTest(async accelerator =>
+    {
+        await Task.CompletedTask;
+        int max = TextureBaker.MaxTextureSize(accelerator);
+        long limit = Math.Min(accelerator.MaxBufferLengthInBytes, 4L * int.MaxValue) & ~3L;
+        long texels = (long)max * max, next = (long)(max + 1) * (max + 1);
+        Ur_Expect(texels * 6 * 4 <= limit && texels * 6 <= int.MaxValue, $"{max}: {texels * 24:N0} bytes a buffer, limit {limit:N0}");
+        Ur_Expect(next * 6 * 4 > limit || next * 6 > int.MaxValue, $"{max + 1} would fit too: the bound is not the largest");
+        TextureBaker.CheckTextureSize(accelerator, max);
+        bool threw = false;
+        try { TextureBaker.CheckTextureSize(accelerator, max + 1); } catch (ArgumentOutOfRangeException) { threw = true; }
+        Ur_Expect(threw, $"TextureSize {max + 1} was accepted");
+        if (accelerator.MaxBufferLengthInBytes == 2147483644L) Ur_Expect(max == 9459, $"WebGPU's 2 GiB limit gave {max}, not 9,459");
+        string line = $"{accelerator.AcceleratorType}: buffer limit {accelerator.MaxBufferLengthInBytes:N0} bytes -> largest TextureSize {max:N0}";
+        Console.WriteLine("[Trellis2] " + line);
+        return line;
+    });
+
+    /// <summary>
+    /// 12-07 size audit: <see cref="Ltx2.Ltx2Transformer.CheckTokens"/> states LTX-2's real bound before the weights load: 1920 x 1088 x 121 with guidance
+    /// (32,640 video tokens, batch 2) fits every device with 2 GiB buffers; the largest token count it accepts fits (B x tokens x 4096 floats within the
+    /// limit and int), and one more is rejected.
+    /// </summary>
+    [TestMethod]
+    public async Task Ltx2_CheckTokens_StatesTheBound() => await RunTest(async accelerator =>
+    {
+        await Task.CompletedTask;
+        Ltx2.Ltx2Transformer.CheckTokens(accelerator, 2, 32640, 126, 1024);
+        long limitFloats = Math.Min(Math.Min(accelerator.MaxBufferLengthInBytes, 4L * int.MaxValue) / 4, int.MaxValue);
+        int most = (int)Math.Min(limitFloats / (2L * 4096), int.MaxValue);
+        Ltx2.Ltx2Transformer.CheckTokens(accelerator, 2, most, 126, 1024);
+        bool threw = false;
+        try { Ltx2.Ltx2Transformer.CheckTokens(accelerator, 2, most + 1, 126, 1024); } catch (ArgumentOutOfRangeException) { threw = true; }
+        Ur_Expect(threw, $"{most + 1:N0} video tokens at batch 2 were accepted");
+        string line = $"{accelerator.AcceleratorType}: LTX-2 accepts up to {most:N0} video tokens a stream at batch 2 (1920 x 1088 x 121 = 32,640)";
+        Console.WriteLine("[Ltx2] " + line);
+        return line;
+    });
 }

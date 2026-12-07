@@ -184,6 +184,7 @@ public sealed class Trellis2ImageTo3D : IDisposable
     /// </summary>
     public async Task<(Trellis2Pipeline.Output Output, Trellis2Pipeline Pipeline)> GenerateAsync(IV rgba, int width, int height, Trellis2Options? options, CancellationToken ct = default)
     {
+        TextureBaker.CheckTextureSize(_acc, (options ?? new Trellis2Options()).TextureSize);       // before the sampling, not after it
         var result = await GenerateCoreAsync(rgba, width, height, options, ct).ConfigureAwait(false);
         // First complete run = this model's warm-up: free ILGPU's compiler caches once (CompilerCachePolicy, browser backends by default).
         CompilerCachePolicy.OnFirstRun(ref _compilerCachesReleased, _acc);
