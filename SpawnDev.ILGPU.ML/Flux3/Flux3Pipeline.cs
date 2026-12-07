@@ -1,3 +1,4 @@
+using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.ILGPU.ML.Flux2;
 using SpawnDev.ILGPU.ML.Hub;
@@ -24,6 +25,8 @@ public sealed class Flux3Request
     public IReadOnlyList<Flux2ReferenceImage>? References { get; init; }
     /// <summary>Called with (stage, step, steps) as the run moves along.</summary>
     public Action<string, int, int>? Progress { get; init; }
+    /// <summary>Return the picture on the device (<see cref="Flux2Image.DeviceImage"/>: ComfyUI's IMAGE, owned by the caller) instead of <see cref="Flux2Image.Rgba"/> bytes: nothing is read back.</summary>
+    public bool DeviceImage { get; init; }
 }
 
 /// <summary>
@@ -105,16 +108,36 @@ public sealed class Flux3Pipeline : IDisposable
     /// </summary>
     public async Task<(float[] Tokens, float[] Ids)> EncodeReferencesAsync(IReadOnlyList<Flux2ReferenceImage>? references, Action<int, int>? progress = null)
     {
-        if (references == null || references.Count == 0) return (Array.Empty<float>(), Array.Empty<float>());
+        var (tokens, ids) = await EncodeReferencesDeviceAsync(references, progress);
+        if (tokens == null) return (Array.Empty<float>(), ids);
+        using (tokens) return (await tokens.View.CopyToHostAsync(), ids);
+    }
+
+    /// <summary>
+    /// <see cref="EncodeReferencesAsync"/> with the tokens left on the device ([tokens, 128] of every reference back to back, a buffer the caller owns; null for none) and their position
+    /// ids (small, host). A reference given on the device (<see cref="Flux2ReferenceImage.Image01"/>) never crosses to the host.
+    /// </summary>
+    public async Task<(MemoryBuffer1D<float, Stride1D.Dense>? Tokens, float[] Ids)> EncodeReferencesDeviceAsync(IReadOnlyList<Flux2ReferenceImage>? references, Action<int, int>? progress = null)
+    {
+        if (references == null || references.Count == 0) return (null, Array.Empty<float>());
         if (references.Count > MaxReferences) throw new ArgumentException($"At most {MaxReferences} reference images");
-        var tokens = new List<float>(); var ids = new List<float>();
-        for (int r = 0; r < references.Count; r++)
+        var parts = new List<MemoryBuffer1D<float, Stride1D.Dense>>(); var ids = new List<float>();
+        try
         {
-            progress?.Invoke(r, references.Count);
-            var (t, rows, cols) = await _vae.EncodeReferenceAsync(references[r]);
-            tokens.AddRange(t); ids.AddRange(ImageIds(rows, cols, -(1 + r)));
+            for (int r = 0; r < references.Count; r++)
+            {
+                progress?.Invoke(r, references.Count);
+                var (t, rows, cols) = await _vae.EncodeReferenceToDeviceAsync(references[r]);
+                parts.Add(t); ids.AddRange(ImageIds(rows, cols, -(1 + r)));
+            }
+            if (parts.Count == 1) { var only = parts[0]; parts.Clear(); return (only, ids.ToArray()); }
+            var all = _acc.Allocate1D<float>(parts.Sum(b => b.Length));
+            long at = 0;
+            foreach (var b in parts) { all.View.SubView(at, b.Length).CopyFrom(b.View); at += b.Length; }
+            await _acc.SynchronizeAsync();                                                   // the parts go below
+            return (all, ids.ToArray());
         }
-        return (tokens.ToArray(), ids.ToArray());
+        finally { foreach (var b in parts) b.Dispose(); }
     }
 
     /// <summary>The Qwen3-VL chat template for a caption: user turn, generation prompt, no thinking block.</summary>
@@ -149,26 +172,35 @@ public sealed class Flux3Pipeline : IDisposable
     }
 
     private string? _cachedCaption;
-    private (float[] Rows, int Tokens)? _cachedText;
+    private MemoryBuffer1D<float, Stride1D.Dense>? _cachedTextDev; private int _cachedTextTokens;     // the last caption's rows, on the device (6.5 MB at 80 tokens, 335 MB at 4096)
     private Flux2ReferenceImage[]? _cachedRefs;
-    private (float[] Tokens, float[] Ids) _cachedRefTokens;
+    private (MemoryBuffer1D<float, Stride1D.Dense>? Tokens, float[] Ids) _cachedRefTokens = (null, Array.Empty<float>());     // on the device (a few MB per reference)
 
-    private async Task<(float[] Rows, int Tokens)> CacheTextAsync(string caption)
+    private async Task CacheTextAsync(string caption)
     {
-        var encoded = await EncodeTextAsync(caption);
-        _cachedCaption = caption; _cachedText = encoded;
-        return encoded;
+        var (rows, tokens) = await EncodeTextDeviceAsync(caption);
+        _cachedTextDev?.Dispose();
+        _cachedCaption = caption; _cachedTextDev = rows; _cachedTextTokens = tokens;
     }
 
     /// <summary>The caption's conditioning rows [tokens, 20480] and the token count (the text encoder is loaded for the call and freed after it).</summary>
     public async Task<(float[] Rows, int Tokens)> EncodeTextAsync(string caption)
     {
+        var (rows, tokens) = await EncodeTextDeviceAsync(caption);
+        using (rows) return (await rows.View.CopyToHostAsync(), tokens);
+    }
+
+    /// <summary><see cref="EncodeTextAsync"/> with the rows left on the device, in a buffer the caller owns.</summary>
+    public async Task<(MemoryBuffer1D<float, Stride1D.Dense> Rows, int Tokens)> EncodeTextDeviceAsync(string caption)
+    {
         var (ids, real) = Tokenize(caption);
         using var w = await _textWeights();
         using var enc = new Flux3TextEncoder(_acc, w, ids.Length);
         enc.Encode(ids, real);
-        await _acc.SynchronizeAsync();
-        return (await enc.Output.SubView(0, (long)ids.Length * Flux3TextEncoder.EmbedWidth).CopyToHostAsync(), ids.Length);
+        var rows = _acc.Allocate1D<float>((long)ids.Length * Flux3TextEncoder.EmbedWidth);
+        rows.View.CopyFrom(enc.Output.SubView(0, rows.Length));
+        await _acc.SynchronizeAsync();                                                       // the encoder is disposed on return
+        return (rows, ids.Length);
     }
 
     public Task<Flux2Image> RunAsync(Flux3Request request) => RunAsync(request, null);
@@ -195,15 +227,23 @@ public sealed class Flux3Pipeline : IDisposable
         void Lap(string stage) { double now = clock.Elapsed.TotalSeconds; timings.Add((stage, now - mark)); mark = now; }
         Report("text encoder", 0, 1);
         // the conditioning of the last caption is kept (host memory, 6.5 MB for 80 tokens): further pictures of the same caption (other seeds) skip loading and running the 2.3 GB text encoder
-        var (textRows, nTxt) = text ?? (_cachedCaption == request.Caption && _cachedText != null ? _cachedText.Value : await CacheTextAsync(request.Caption));
+        // given rows (tests feed the reference's) go up once for this call; otherwise the caption's rows on the device
+        using var givenText = text is { } tx ? _acc.Allocate1D(tx.Rows) : null;
+        if (givenText == null && (_cachedCaption != request.Caption || _cachedTextDev == null)) await CacheTextAsync(request.Caption);
+        var textDev = givenText?.View ?? _cachedTextDev!.View.SubView(0, (long)_cachedTextTokens * Flux3TextEncoder.EmbedWidth);
+        int nTxt = text?.Tokens ?? _cachedTextTokens;
 
-        // likewise the reference pictures' tokens, while the same picture objects are passed
-        (float[] condRows, float[] condIdArray) refs;
-        if (request.References != null && _cachedRefs != null && request.References.Count == _cachedRefs.Length && request.References.Zip(_cachedRefs, ReferenceEquals).All(x => x)) refs = _cachedRefTokens;
-        else { refs = await EncodeReferencesAsync(request.References, (i, n) => Report("reference", i, n)); _cachedRefs = request.References?.ToArray(); _cachedRefTokens = refs; }
-        var (condRows, condIdArray) = refs;
+        // likewise the reference pictures' tokens (kept on the device), while the same picture objects are passed
+        bool sameRefs = request.References != null && _cachedRefs != null && request.References.Count == _cachedRefs.Length && request.References.Zip(_cachedRefs, ReferenceEquals).All(x => x);
+        if (!sameRefs)
+        {
+            var encoded = await EncodeReferencesDeviceAsync(request.References, (i, n) => Report("reference", i, n));
+            _cachedRefTokens.Tokens?.Dispose();
+            _cachedRefs = request.References?.ToArray(); _cachedRefTokens = encoded;
+        }
+        var (condDev, condIdArray) = _cachedRefTokens;
         Lap("text + references");
-        int nCond = condRows.Length / Flux3Config.InChannels;
+        int nCond = (int)((condDev?.Length ?? 0) / Flux3Config.InChannels);
 
         var latents = request.Noise?.ToArray() ?? Flux2Pipeline.GaussianNoise(nImg * Flux3Config.InChannels, request.Seed);
         var imageIds = ImageIds(rows, cols);
@@ -213,12 +253,13 @@ public sealed class Flux3Pipeline : IDisposable
         ModelLease<Flux2Weights>? lease = Residency == null ? null : await Residency.AcquireAsync(ResidencyKey, _ditWeights, tag: _residencyTag);
         var w = lease?.Model ?? _resident ?? await _ditWeights();
         Lap("transformer weights (load)");
+        MemoryBuffer1D<float, Stride1D.Dense> vaeIn;
         try
         {
             if (lease == null && KeepTransformerResident) _resident = w;
             using var tr = new Flux3Transformer(_acc, w, _config, nImg, nCond, nTxt);
             // the caption, references and rotary tables go up once; the latents stay on the device through every step (an Euler kernel updates them): nothing crosses to the CPU until the picture is done
-            tr.Prepare(condRows, textRows, imageIds, condIdArray, textIds);
+            tr.Prepare(condDev?.View ?? default, textDev, imageIds, condIdArray, textIds);
             tr.UploadLatents(latents);
             for (int i = 0; i < request.Steps; i++)
             {
@@ -227,7 +268,8 @@ public sealed class Flux3Pipeline : IDisposable
                 tr.Euler((float)(schedule[i + 1] - schedule[i]));
                 await _acc.SynchronizeAsync();                       // a wait, not a read-back: paces the command queue and lets the page report the step
             }
-            latents = await tr.Latents.CopyToHostAsync();
+            vaeIn = _vae.ToVaeInput(tr.Latents, rows, cols);                 // the latents stay on the device into the decoder's input (they were read back and uploaded again)
+            await _acc.SynchronizeAsync();                                   // the transformer is disposed below: its latents are read first
             Lap($"{request.Steps} steps");
         }
         finally
@@ -236,7 +278,8 @@ public sealed class Flux3Pipeline : IDisposable
             else if (!KeepTransformerResident) { if (ReferenceEquals(w, _resident)) _resident = null; w.Dispose(); }
         }
         Report("vae", 0, 1);
-        var picture = await _vae.DecodeAsync(_vae.ToVaeInput(latents, rows, cols), rows, cols);
+        Flux2Image picture;
+        using (vaeIn) picture = request.DeviceImage ? await _vae.DecodeDeviceImageAsync(vaeIn.View, rows, cols) : await _vae.DecodeDeviceAsync(vaeIn.View, rows, cols);
         _vae.ReleaseDecoderMemory();                                     // the decoder's feature maps would stay parked beside the next picture's transformer
         Lap("vae decode");
         LastTimings = timings;
@@ -271,5 +314,5 @@ public sealed class Flux3Pipeline : IDisposable
     /// <summary>Free the transformer weights kept by <see cref="KeepTransformerResident"/>.</summary>
     public void ReleaseResident() { _resident?.Dispose(); _resident = null; }
 
-    public void Dispose() { Residency?.ReleaseLater(_residencyTag); ReleaseResident(); _vae.Dispose(); }
+    public void Dispose() { Residency?.ReleaseLater(_residencyTag); ReleaseResident(); _cachedRefTokens.Tokens?.Dispose(); _cachedRefTokens = (null, Array.Empty<float>()); _cachedRefs = null; _cachedTextDev?.Dispose(); _cachedTextDev = null; _vae.Dispose(); }
 }

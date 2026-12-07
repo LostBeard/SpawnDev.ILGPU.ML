@@ -60,9 +60,26 @@ public sealed class DiTKernels
     private bool UseMma(int M, int K, int N)
         => EnableTensorCores && SpawnDev.ILGPU.ML.Kernels.CudaCaps.TensorCores(_acc) && K % MmaGemm.BK == 0 && N >= 64 && N % 2 == 0 && M >= 16;    // sm_80 PTX (Kernels/CudaCaps)
 
-    /// <summary>nn.Linear with a bf16 weight [N,K] and optional bf16 bias [N]; x is [M,K] fp32.</summary>
+    /// <summary>
+    /// The most elements one <see cref="Linear"/> call's input or output may hold before it runs in row chunks (every kernel below indexes and dispatches with int: past int.MaxValue the
+    /// fallback's <c>M * N</c> extent wrapped silently). Internal so a test can force chunks at a size a device holds.
+    /// </summary>
+    internal static long LinearChunkElements { get; set; } = int.MaxValue - 1;
+
+    /// <summary>nn.Linear with a bf16 weight [N,K] and optional bf16 bias [N]; x is [M,K] fp32. Any M: rows past int.MaxValue elements of input or output run in chunks (exact: rows are independent).</summary>
     public void Linear(FV x, BV w, BV? bias, FV o, int M, int K, int N, Act act = Act.None)
     {
+        long widest = Math.Max(K, N);
+        if ((long)M * widest > LinearChunkElements)
+        {
+            int rows = (int)Math.Max(1, LinearChunkElements / widest);
+            for (int r0 = 0; r0 < M; r0 += rows)
+            {
+                int rr = Math.Min(rows, M - r0);
+                Linear(x.SubView((long)r0 * K, (long)rr * K), w, bias, o.SubView((long)r0 * N, (long)rr * N), rr, K, N, act);
+            }
+            return;
+        }
         EnsureDummies();
         var b = bias ?? _dummyB!.View;   // never read when hasBias == 0 (a separate buffer: WebGPU forbids binding w twice)
         if (UseGemv(M))

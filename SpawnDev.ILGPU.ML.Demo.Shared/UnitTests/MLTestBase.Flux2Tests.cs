@@ -375,6 +375,43 @@ public abstract partial class MLTestBase
         await Task.CompletedTask;
     });
 
+    /// <summary>
+    /// <see cref="Flux2Pipeline.DecodeDeviceImageAsync"/> (Lore 12-07: the picture as ComfyUI's IMAGE on the device, no RGBA through the .NET heap) against the host path's raw [-1, 1] planes through
+    /// clamp((x + 1) / 2): the 512 px decode in one graph run, bit for bit, and the tiled 1024 px decode (the blend divided out in TileFinalizeImage01), within 1e-6 (a GPU may fuse sum * inv + 1).
+    /// </summary>
+    [TestMethod(Timeout = 600000, Category = "HeavyModel")]
+    public async Task Flux2_DeviceImage_MatchesHostPlanes() => await RunTest(async accelerator =>
+    {
+        var dir = F2_Require(accelerator); var g = Path.Combine(dir, "golden", "cat");
+        var (vaeIn, _) = Ur_Npy<float>(Path.Combine(g, "vae_in.npy"));
+        var big = new float[32 * 128 * 128];
+        for (int c = 0; c < 32; c++) for (int y = 0; y < 128; y++) for (int x = 0; x < 128; x++) big[(c * 128 + y) * 128 + x] = vaeIn[(c * 64 + y % 64) * 64 + x % 64];
+        using var tile = InferenceSession.CreateFromFile(accelerator, File.ReadAllBytes(Path.Combine(dir, "weights", "vae_decoder.onnx")), inputShapes: new Dictionary<string, int[]> { ["latents"] = new[] { 1, 32, 64, 64 } });
+        var pipe = new Flux2Pipeline(accelerator, null!, null!, null!, tile, F2_Norm(dir));
+        var report = new List<string>();
+        foreach (var (input, side, label) in new[] { (vaeIn, 32, "512 px, one graph run"), (big, 64, "1024 px, tiled") })
+        {
+            int px = 16 * side, pixels = px * px;
+            var planes = new float[3 * pixels];
+            var host = await pipe.DecodeAsync(input, side, planes);
+            using var inDev = accelerator.Allocate1D(input);
+            using var dev = await pipe.DecodeDeviceImageAsync(inDev.View, side, side);
+            Ur_Expect(dev.DeviceImage != null && dev.Rgba.Length == 0 && dev.Width == px && dev.Height == px, $"{label}: a device picture only, {px} px");
+            var got = await dev.DeviceImage!.View.CopyToHostAsync();
+            double worst = 0; long differ = 0;
+            for (int p = 0; p < pixels; p++)
+                for (int c = 0; c < 3; c++)
+                {
+                    float want = Ltx.LtxKernels.ToImage01(planes[c * pixels + p]), g2 = got[(long)p * 3 + c];
+                    if (BitConverter.SingleToInt32Bits(want) != BitConverter.SingleToInt32Bits(g2)) { differ++; worst = Math.Max(worst, Math.Abs(want - g2)); }
+                }
+            report.Add($"{label}: {differ} of {3L * pixels} values differ, max |d| {worst:E2}");
+            Ur_Expect(side == 32 ? differ == 0 : worst <= 1e-6, $"{label}: the device IMAGE differs from the host planes ({differ} values, max |d| {worst:E2})");
+        }
+        Console.WriteLine($"[Flux2] device IMAGE on {accelerator.AcceleratorType}: " + string.Join("; ", report));
+        return string.Join("; ", report);
+    });
+
     /// <summary>A picture larger than 512 px (768 and 1024) from the 4-bit stages: the right size, not flat, and the time it took. Pictures are written beside the goldens for a look.</summary>
     [TestMethod(Timeout = 3600000, Category = "HeavyModel")]
     public async Task Flux2_LargerPictures_Draw() => await RunTest(async accelerator =>

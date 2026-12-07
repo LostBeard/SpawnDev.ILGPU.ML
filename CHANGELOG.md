@@ -4,6 +4,21 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **FLUX.2 / FLUX 3 pictures as ComfyUI's IMAGE on the device**: `Flux2Request.DeviceImage` / `Flux3Request.DeviceImage`,
+  `Flux2Pipeline.DecodeDeviceImageAsync`, `Flux2Image.DeviceImage` / `TakeDeviceImage` (`Flux2Image` is now `IDisposable`): no RGBA through the
+  .NET heap (Lore 12-07). The tiled decode divides its blend straight into the IMAGE (`TileFinalizeImage01`).
+- **FLUX.2 reference pictures from the device**: `Flux2ReferenceImage.FromDevice` / `Image01`, prepared on the device exactly as the bytes are
+  (`Flux2ReferencePrep.PrepareDeviceAsync`: Pillow Lanczos with 8-bit passes above 1 MP, centre crop).
+- **FLUX 3: the latents go into the VAE on the device** (they were read back to the host and uploaded again).
+- **FLUX 3: reference tokens stay on the device** (`Flux3Pipeline.EncodeReferencesDeviceAsync`, `Flux3Transformer.Prepare(FV ...)`; the cache of the last
+  references is kept there); `Flux2ReferenceImage.Image01` works for FLUX 3 too.
+- **`HubModelSource.ListCachedFilesAsync`**: every complete hub file a browser holds as (repo, file, size, content id), from the cache alone (the
+  hive advertises what a peer holds; Lore 12-07). A file is listed only when the URL recorded with it gives back its own cache key.
+- **LTX preview made on the device**: `LtxPipeline.PreviewRgba` (`LtxPreviewRgba`, `LatentPreview.DeviceRenderer`): only the preview's RGBA comes
+  back, not the x0 latent (15.5 MB a step at 1344x960 x 185).
+- **`DiTKernels.Linear` in row chunks past int.MaxValue elements**: the fallback kernel's `M * N` extent wrapped silently on CUDA / OpenCL.
+- Plans/size-limits-audit-2026-12-07.md: what still breaks at sizes the APIs accept, with a design for each.
+
 - **LTX-Video VAE decode at any size the API accepts (automatic, exact tiles).** 1024x768 x 185 frames with Upscale (second pass 1344x960) asked
   WebGPU for 7.6 GB buffers (limit 2 GiB) and failed with 55 validation errors. `LtxVae` now plans every decode from the device's real limits
   (`Accelerator.MaxBufferLengthInBytes`, SpawnDev.ILGPU 5.4.66, and the free memory): one pass when it fits (unchanged), otherwise the decoder runs

@@ -926,6 +926,14 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
         public string? Sha256, Commit;   // the content id of a COMPLETE entry (IContentIdStore); every new record from SetStateAsync / PutAsync leaves them out
     }
 
+    /// <summary>The URL a complete entry was downloaded for (the requested one, recorded with it); null for an absent or incomplete entry or one stored without a URL.</summary>
+    public async Task<string?> GetSourceUrlAsync(string cacheKey)
+    {
+        if (!await IsCompleteAsync(cacheKey).ConfigureAwait(false)) return null;
+        var meta = await ReadMetaAsync(cacheKey).ConfigureAwait(false);
+        return string.IsNullOrEmpty(meta?.Url) ? null : meta.Url;
+    }
+
     /// <inheritdoc/>
     public async Task<ModelContentId?> GetContentIdAsync(string key, CancellationToken cancellationToken = default)
     {

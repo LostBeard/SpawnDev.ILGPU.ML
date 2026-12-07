@@ -70,13 +70,23 @@ public sealed class Flux2VaeNorm
     }
 }
 
-/// <summary>One picture from <see cref="Flux2Pipeline"/>.</summary>
-public sealed class Flux2Image
+/// <summary>One picture from <see cref="Flux2Pipeline"/> (or <see cref="Flux3.Flux3Pipeline"/>).</summary>
+public sealed class Flux2Image : IDisposable
 {
     public int Width { get; init; }
     public int Height { get; init; }
-    /// <summary>RGBA, 8 bits per channel.</summary>
+    /// <summary>RGBA, 8 bits per channel. Empty when the picture was asked for on the device (<see cref="DeviceImage"/>).</summary>
     public byte[] Rgba { get; init; } = Array.Empty<byte>();
+    /// <summary>
+    /// The picture on the pipeline's accelerator when the request asked for it (<see cref="Flux2Request.DeviceImage"/>): ComfyUI's IMAGE [Height, Width, 3] channel-last in 0..1 =
+    /// clamp((x + 1) / 2, 0, 1) of the decoder's [-1, 1] output; nothing was read back to the host. The caller owns it: <see cref="Dispose"/> frees it unless taken.
+    /// </summary>
+    public MemoryBuffer1D<float, Stride1D.Dense>? DeviceImage { get => _device; init => _device = value; }
+    private MemoryBuffer1D<float, Stride1D.Dense>? _device;
+    /// <summary>Hands <see cref="DeviceImage"/> over to the caller (so <see cref="Dispose"/> no longer frees it); null when there is none or it was taken.</summary>
+    public MemoryBuffer1D<float, Stride1D.Dense>? TakeDeviceImage() { var b = _device; _device = null; return b; }
+    /// <summary>Frees <see cref="DeviceImage"/> unless it was taken.</summary>
+    public void Dispose() { _device?.Dispose(); _device = null; }
 }
 
 /// <summary>What to draw.</summary>
@@ -101,6 +111,8 @@ public sealed class Flux2Request
     public float[]? Noise { get; init; }
     /// <summary>Called with (stage, step, steps) as the run moves along.</summary>
     public Action<string, int, int>? Progress { get; init; }
+    /// <summary>Return each picture on the device (<see cref="Flux2Image.DeviceImage"/>: ComfyUI's IMAGE, owned by the caller) instead of <see cref="Flux2Image.Rgba"/> bytes: nothing is read back.</summary>
+    public bool DeviceImage { get; init; }
 }
 
 /// <summary>
@@ -255,7 +267,8 @@ public sealed class Flux2Pipeline : IDisposable
     public async Task<(MemoryBuffer1D<float, Stride1D.Dense> Tokens, int Rows, int Columns)> EncodeReferenceToDeviceAsync(Flux2ReferenceImage reference)
     {
         var factory = VaeEncoderFactory ?? throw new InvalidOperationException("This pipeline has no VAE encoder (VaeEncoderFactory): reference images need " + VaeEncoderFile + ".");
-        var (chw, w, h) = Flux2ReferencePrep.Prepare(reference);
+        // the picture prepared on the device when it is given there (ComfyUI's IMAGE), else from its bytes on the host
+        var (img, w, h) = reference.Image01 != null ? await Flux2ReferencePrep.PrepareDeviceAsync(_acc, reference) : PrepareHost(reference);
         // the encoder graph is fixed-shape: the last one is kept, so several pictures of one size (or the same picture again) rebuild nothing
         if (_encoder == null || _encoderKey != (h, w))
         {
@@ -263,7 +276,7 @@ public sealed class Flux2Pipeline : IDisposable
             _encoder = await factory(h, w); _encoderKey = (h, w);
         }
         var enc = _encoder;
-        using var img = _acc.Allocate1D(chw);
+        using var _ = img;
         var outputs = await enc.RunAsync(new Dictionary<string, Tensor> { [enc.InputNames[0]] = new Tensor(img.View, new[] { 1, 3, h, w }, enc.InputNames[0]) });
         int lh = h / 8, lw = w / 8;
         int rows = h / 16, cols = w / 16;
@@ -272,6 +285,12 @@ public sealed class Flux2Pipeline : IDisposable
         F2.RefTokens(outputs[enc.OutputNames[0]].Data.SubView(0, 32L * lh * lw), _meanDev!.View, _stdDev!.View, tokens.View, lh, lw);
         await _acc.SynchronizeAsync();                       // the encoder's output belongs to its session: finished with it before the next run, and `img` outlives the launch
         return (tokens, rows, cols);
+    }
+
+    private (MemoryBuffer1D<float, Stride1D.Dense> Chw, int Width, int Height) PrepareHost(Flux2ReferenceImage reference)
+    {
+        var (chw, w, h) = Flux2ReferencePrep.Prepare(reference);
+        return (_acc.Allocate1D(chw), w, h);
     }
 
     /// <summary>Free the decoder's parked feature maps (3.2 GB after a 512 px picture); the next decode allocates them again. Returns the bytes freed.</summary>
@@ -291,14 +310,30 @@ public sealed class Flux2Pipeline : IDisposable
     /// <see cref="DecodeAsync(float[], int, int, float[])"/> for latents already on the device ([32, 2 * rows, 2 * columns], <see cref="ToVaeInput(FV, int, int)"/>). The only thing that comes back is the finished picture
     /// (and the raw planes when <paramref name="image"/> is given).
     /// </summary>
-    public async Task<Flux2Image> DecodeDeviceAsync(FV vaeInput, int rows, int columns, float[]? image = null)
+    public Task<Flux2Image> DecodeDeviceAsync(FV vaeInput, int rows, int columns, float[]? image = null) => DecodeCoreAsync(vaeInput, rows, columns, image, false);
+
+    /// <summary>
+    /// <see cref="DecodeDeviceAsync"/> to ComfyUI's IMAGE on the device (<see cref="Flux2Image.DeviceImage"/>, [height, width, 3] in 0..1, owned by the caller): nothing is read back (rule 4: SpawnGen's IMAGE takes it as is).
+    /// </summary>
+    public Task<Flux2Image> DecodeDeviceImageAsync(FV vaeInput, int rows, int columns) => DecodeCoreAsync(vaeInput, rows, columns, null, true);
+
+    private ImageTensorKernels? _ik;
+
+    private async Task<Flux2Image> DecodeCoreAsync(FV vaeInput, int rows, int columns, float[]? image, bool device)
     {
-        if (rows != columns) return await DecodeTiledAsync(vaeInput, rows * 2, columns * 2, image);
+        if (rows != columns) return await DecodeTiledAsync(vaeInput, rows * 2, columns * 2, image, device);
         int side = rows;
         int lat = side * 2, size = lat * 8, pixels = size * size;
-        if (lat > VaeTileLatent) return await DecodeTiledAsync(vaeInput, lat, lat, image);
+        if (lat > VaeTileLatent) return await DecodeTiledAsync(vaeInput, lat, lat, image, device);
         var outputs = await _vae.RunAsync(new Dictionary<string, Tensor> { [_vae.InputNames[0]] = new Tensor(vaeInput, new[] { 1, 32, lat, lat }, _vae.InputNames[0]) });
         var vaeOut = outputs[_vae.OutputNames[0]];
+        if (device)
+        {
+            var img = _acc.Allocate1D<float>(3L * pixels);
+            (_ik ??= new ImageTensorKernels(_acc)).ToImage01(vaeOut.Data.SubView(0, 3L * pixels), img.View, 1, pixels);
+            await _acc.SynchronizeAsync();                                       // the decoder's output belongs to its session: finished with it before the next run
+            return new Flux2Image { Width = size, Height = size, DeviceImage = img };
+        }
         if (image != null) { var planes = await vaeOut.Data.SubView(0, 3L * pixels).CopyToHostAsync(); Array.Copy(planes, image, planes.Length); }
         using var rgbaBuf = _acc.Allocate1D<int>(pixels);
         ElementWise.NchwDenormToRgba(vaeOut.Data.SubView(0, 3 * pixels), rgbaBuf.View, pixels);
@@ -330,7 +365,7 @@ public sealed class Flux2Pipeline : IDisposable
     public int VaeTileOverlap { get; set; } = 16;
 
     /// <summary>The tiled decode on the device: each tile is gathered, decoded and blended into weighted sums that stay there, and one kernel turns the sums into the picture.</summary>
-    private async Task<Flux2Image> DecodeTiledAsync(FV vaeInput, int latH, int latW, float[]? image)
+    private async Task<Flux2Image> DecodeTiledAsync(FV vaeInput, int latH, int latW, float[]? image, bool device)
     {
         int T = VaeTileLatent, O = Math.Min(VaeTileOverlap, T / 2), stride = T - O, tilePx = T * 8, ramp = O * 8;
         int height = latH * 8, width = latW * 8;
@@ -349,6 +384,13 @@ public sealed class Flux2Pipeline : IDisposable
                 int flags = (firstY ? 1 : 0) | (lastY ? 2 : 0) | (firstX ? 4 : 0) | (lastX ? 8 : 0);
                 F2.TileBlend(outputs[_vae.OutputNames[0]].Data.SubView(0, 3L * tilePx * tilePx), sum.View, wsum.View, tilePx, width, height, x0 * 8, y0 * 8, ramp, flags);
             }
+        if (device)
+        {
+            var img = _acc.Allocate1D<float>(3L * pixels);
+            F2.TileFinalizeImage01(sum.View, wsum.View, img.View, (int)pixels);                // the blend divided out straight into ComfyUI's IMAGE
+            await _acc.SynchronizeAsync();                                                      // sum / wsum are disposed on return
+            return new Flux2Image { Width = width, Height = height, DeviceImage = img };
+        }
         using var rgbaBuf = _acc.Allocate1D<int>(pixels);
         using var planes = _acc.Allocate1D<float>(image != null ? 3 * pixels : 1);
         F2.TileFinalize(sum.View, wsum.View, rgbaBuf.View, planes.View, (int)pixels, image != null ? 1 : 0);
@@ -469,7 +511,7 @@ public sealed class Flux2Pipeline : IDisposable
             }
             Report("vae", n, seeds.Length);
             using var vaeIn = ToVaeInput(tr.InputLatents.SubView(0, nLat), rows, cols);
-            var image = await DecodeDeviceAsync(vaeIn.View, rows, cols);
+            var image = await DecodeCoreAsync(vaeIn.View, rows, cols, null, request.DeviceImage);
             images.Add(image);
             if (onImage != null) await onImage(n, image);
         }

@@ -87,6 +87,12 @@ public sealed class LtxCondition
 /// </summary>
 public sealed record LtxPreview(string Pass, int Step, int Steps, float[] X0, int Frames, int Height, int Width);
 
+/// <summary>
+/// One denoising step's preview made on the device (<see cref="LatentPreview.DeviceRenderer"/>: x0 and the colour map there): <see cref="Rgba"/> holds every latent frame's picture, <see cref="Width"/> x
+/// <see cref="Height"/> pixels (one per latent voxel), frame after frame. Only these bytes cross to the host, not the latent (at 1344x960 x 185 the x0 of <see cref="LtxPreview"/> is 15.5 MB a step).
+/// </summary>
+public sealed record LtxPreviewRgba(string Pass, int Step, int Steps, byte[] Rgba, int Frames, int Height, int Width);
+
 /// <summary>What to generate.</summary>
 public sealed class LtxRequest
 {
@@ -169,9 +175,21 @@ public sealed class LtxPipeline : IDisposable
     private UnigramTokenizer? _tok;
 
     /// <summary>
-    /// Called after every denoising step with the sampler's x0 estimate (a live preview: the latent is read back once per step, which costs a few milliseconds). Null = no preview.
+    /// Called after every denoising step with the sampler's x0 estimate as host floats: the whole latent is read back every step. For a picture prefer <see cref="PreviewRgba"/> (made on the
+    /// device; only the preview's bytes come back). Null = no preview.
     /// </summary>
     public Action<LtxPreview>? Preview { get; set; }
+
+    /// <summary>Called after every denoising step with the preview made on the device (<see cref="LtxPreviewRgba"/>: <see cref="LatentPreview.Ltx"/>'s colours, nothing else read back). Null = none.</summary>
+    public Action<LtxPreviewRgba>? PreviewRgba { get; set; }
+
+    private LatentPreview.DeviceRenderer? _previewRenderer;
+    private async Task PreviewRgbaAsync(ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> v, float[] frameSigma, int h, int w, int channelStride, int voxelStride, int offset, int step, int steps)
+    {
+        _previewRenderer ??= new LatentPreview.DeviceRenderer(_acc, LatentPreview.Ltx);
+        var rgba = await _previewRenderer.FramesRgbaAsync(x, v, frameSigma, h * w, channelStride, voxelStride, offset);
+        PreviewRgba!(new LtxPreviewRgba(_pass, step, steps, rgba, frameSigma.Length, h, w));
+    }
     private string _pass = "";
 
     /// <summary>Test hook of the conditioned sampler: (step, the DiT's token-major input [tokens, 128], its prediction) after each step's forward; valid only during the call.</summary>
@@ -246,7 +264,7 @@ public sealed class LtxPipeline : IDisposable
     }
 
     /// <summary>Frees the weights <see cref="KeepLoaded"/> kept on the device (the accelerator is the application's and is not touched).</summary>
-    public void Dispose() { Residency?.ReleaseLater(_residencyTag); ReleaseKept(); }
+    public void Dispose() { Residency?.ReleaseLater(_residencyTag); ReleaseKept(); _previewRenderer?.Dispose(); _previewRenderer = null; }
 
     // the last few prompts' T5 outputs: the encoder streams 5 GB of weights per prompt (in the browser about half of a short clip's time), so a new seed, another mode or an
     // extension with the same prompt skips it (an embedding is at most 128 x 4096 floats)
@@ -498,6 +516,7 @@ public sealed class LtxPipeline : IDisposable
                 for (long i = 0; i < xs.Length; i++) xs[i] -= sg * vs[i];
                 Preview(new LtxPreview(_pass, s + 1, steps, xs, Fz, h, w));
             }
+            if (PreviewRgba != null) await PreviewRgbaAsync(lat.View, v.View, Enumerable.Repeat(sigmas[s], Fz).ToArray(), h, w, N, 1, 0, s + 1, steps);   // channel-first [128, N]
             lk.Axpy(lat.View, v.View, sigmas[s + 1] - sigmas[s], noise.Length);
             await _acc.SynchronizeAsync();                                               // one step at a time: the browser queue must not run ahead
             Report("denoise", (s + 1.0) / steps, $"step {s + 1} of {steps}");
@@ -707,6 +726,12 @@ public sealed class LtxPipeline : IDisposable
                         for (int c = 0; c < 128; c++) x0[(long)c * N + k - extraTokens] = xs[(long)k * 128 + c] - sg * vs[(long)k * 128 + c];
                 }
                 Preview(new LtxPreview(_pass, s + 1, steps, x0, Fz, h, w));
+            }
+            if (PreviewRgba != null)
+            {
+                var fs = new float[Fz];
+                for (int f = 0; f < Fz; f++) fs[f] = Math.Min(t, (1f - frameMask[f]) * 1000f) / 1000f;            // each latent frame's own sigma: 0 for a hard-conditioned one
+                await PreviewRgbaAsync(lat.View, v.View, fs, h, w, 1, 128, extraTokens * 128, s + 1, steps);       // token-major [Nt, 128], the video after the extras
             }
             foreach (var r in runs)
             {

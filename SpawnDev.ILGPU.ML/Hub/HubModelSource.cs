@@ -2,6 +2,9 @@ using SpawnDev.SpawnJS;
 
 namespace SpawnDev.ILGPU.ML.Hub;
 
+/// <summary>One complete hub file in a browser's model cache (<see cref="HubModelSource.ListCachedFilesAsync"/>): repo id, path in the repo, bytes held, content id when one was recorded.</summary>
+public sealed record CachedModelFile(string Repo, string File, long SizeBytes, string? ContentId);
+
 /// <summary>
 /// Serves models over plain HTTP from the SpawnDev models host (<see cref="ModelsHost"/>: https://models.spawndev.com), cached in OPFS - <b>no WebTorrent</b>.
 /// </summary>
@@ -269,9 +272,52 @@ public class HubModelSource : ICachingModelSource, IDisposable
             ?? (await ModelsHost.HuggingFaceContentIdAsync(repoId, filePath, Revision).ConfigureAwait(false))?.Id;
     }
 
+    /// <summary>
+    /// Every complete hub file this cache holds, as (repo, file, size, content id): what a browser can advertise it has (Lore 12-07: the hive's planner charges a
+    /// download for a model a peer does not list). Read from the cache alone, no request: the repo and path come from the URL recorded with each entry and are kept
+    /// only when they give back the entry's own key (<see cref="CacheKey"/> at this source's <see cref="Revision"/>), so a key is never guessed from its lossy name.
+    /// The content id is the one recorded with the copy (<see cref="GetContentIdAsync"/>'s first answer), null when none was. Partial downloads, Ollama layers and
+    /// files cached under other keys (<see cref="OpenUrlAsync"/>) are not listed.
+    /// </summary>
+    public async Task<IReadOnlyList<CachedModelFile>> ListCachedFilesAsync(CancellationToken cancellationToken = default)
+    {
+        var o = new List<CachedModelFile>();
+        foreach (var (key, size, complete) in await _cache.ListCachedAsync().ConfigureAwait(false))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!complete || !key.StartsWith("hf_", StringComparison.Ordinal)) continue;
+            if (await _cache.GetSourceUrlAsync(key).ConfigureAwait(false) is not { } url || ParseRepoFile(url, key, Revision) is not { } rf) continue;
+            var id = await _cache.GetContentIdAsync(key, cancellationToken).ConfigureAwait(false);
+            o.Add(new CachedModelFile(rf.Repo, rf.File, size, id?.Id));
+        }
+        return o;
+    }
+
+    // {base}/{repo}/resolve/{revision}/{file} (Hugging Face or the models host; a base with a path of its own: the repo is the shortest tail that gives back the key)
+    internal static (string Repo, string File)? ParseRepoFile(string url, string key, string revision)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return null;
+        var path = Uri.UnescapeDataString(uri.AbsolutePath);
+        int r = path.IndexOf("/resolve/", StringComparison.Ordinal);
+        if (r < 0) return null;
+        var head = path[..r].Trim('/').Split('/');
+        var rest = path[(r + "/resolve/".Length)..];
+        int slash = rest.IndexOf('/');
+        if (slash <= 0 || rest[..slash] != revision) return null;
+        var file = rest[(slash + 1)..];
+        for (int k = 1; k <= head.Length; k++)
+        {
+            var repo = string.Join('/', head[^k..]);
+            if (KeyFor(repo, file, revision) == key) return (repo, file);
+        }
+        return null;
+    }
+
     /// <summary>The OPFS cache key for a repo file. Stable across runs, and distinct per revision.</summary>
-    public string CacheKey(string repoId, string filePath)
-        => $"hf_{repoId.Replace('/', '_')}_{Revision}_{filePath.Replace('/', '_')}";
+    public string CacheKey(string repoId, string filePath) => KeyFor(repoId, filePath, Revision);
+
+    internal static string KeyFor(string repoId, string filePath, string revision)
+        => $"hf_{repoId.Replace('/', '_')}_{revision}_{filePath.Replace('/', '_')}";
 
     /// <summary>The OPFS cache key for an Ollama layer.</summary>
     public static string OllamaCacheKey(string model, string tag, string layer)

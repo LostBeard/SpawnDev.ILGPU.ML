@@ -169,6 +169,19 @@ public sealed class Flux3Transformer : IDisposable
     {
         if (_nCond > 0) _inCond.View.SubView(0, cond.Length).CopyFromCPU(cond);
         _inTxt.View.SubView(0, text.Length).CopyFromCPU(text);
+        PrepareIds(imageIds, condIds, textIds);
+    }
+
+    /// <summary><see cref="Prepare(float[], float[], float[], float[], float[])"/> with the references' tokens ([condTokens, 128]) and the caption's rows already on the device (copied there, read only).</summary>
+    public void Prepare(FV cond, FV text, float[] imageIds, float[] condIds, float[] textIds)
+    {
+        if (_nCond > 0) _inCond.View.SubView(0, cond.Length).CopyFrom(cond);
+        _inTxt.View.SubView(0, text.Length).CopyFrom(text);
+        PrepareIds(imageIds, condIds, textIds);
+    }
+
+    private void PrepareIds(float[] imageIds, float[] condIds, float[] textIds)
+    {
         var ids = new float[_n * 4];
         Array.Copy(imageIds, 0, ids, 0, _nImg * 4); Array.Copy(condIds, 0, ids, _nImg * 4, _nCond * 4); Array.Copy(textIds, 0, ids, (_nImg + _nCond) * 4, _nTxt * 4);
         var (cos, sin) = RopeTables(ids, _n, _c.Theta);

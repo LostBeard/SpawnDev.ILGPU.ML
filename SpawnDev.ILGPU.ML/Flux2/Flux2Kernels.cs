@@ -382,6 +382,23 @@ public sealed class Flux2Kernels
         rgba[i] = b0 | (b1 << 8) | (b2 << 16) | (255 << 24);
         if (writeImage != 0) { image[i] = v0; image[pixels + i] = v1; image[2 * pixels + i] = v2; }
     }
+    private Action<Index1D, FV, FV, FV, int>? _tileFinalizeImage01;
+    private static void TileFinalizeImage01Impl(Index1D i, FV sum, FV wsum, FV o, int pixels)
+    {
+        float inv = 1f / wsum[i];
+        for (int c = 0; c < 3; c++)
+        {
+            float q = (sum[(long)c * pixels + (int)i] * inv + 1f) * 0.5f;
+            o[(long)(int)i * 3 + c] = q < 0f ? 0f : (q > 1f ? 1f : q);
+        }
+    }
+    /// <summary>The blended picture: sum / weight straight to ComfyUI's IMAGE [H, W, 3] in 0..1 (clamp((x + 1) / 2, 0, 1), the formula of ImageTensorKernels.ToImage01).</summary>
+    public void TileFinalizeImage01(FV sum, FV wsum, FV o, int pixels)
+    {
+        _tileFinalizeImage01 ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, int>(TileFinalizeImage01Impl);
+        _tileFinalizeImage01(pixels, sum, wsum, o, pixels);
+    }
+
     /// <summary>The blended picture: sum / weight to packed RGBA (alpha 255); the raw [-1, 1] planes go to <paramref name="image"/> when <paramref name="writeImage"/> is non-zero.</summary>
     public void TileFinalize(FV sum, FV wsum, IV rgba, FV image, int pixels, int writeImage)
     {
