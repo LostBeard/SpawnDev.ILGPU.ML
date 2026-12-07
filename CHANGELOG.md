@@ -4,6 +4,13 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **Fix: LTX-Video denoise hung slower GPUs in the browser (Windows TDR, DXGI_ERROR_DEVICE_HUNG)** at the node's own default 704x480 x 121 on an
+  RTX 2060 in Chrome (Lore 12-07; since at least 5.8.50): a whole DiT step went to the GPU as one command buffer, and Windows resets a GPU whose one
+  submission runs past ~2 s. The DiT now submits a command buffer per block third (`DeviceSync.Submit`, as TRELLIS.2 and Wan do), the portable
+  attention submits each query chunk on its own, and `DiTKernels.Linear` splits a product past `MaxLinearFlopsPerSubmit` (2^37 flops) into row chunks
+  submitted separately, as does `SparseKernels.ConvTaps` (the LTX / Wan / TRELLIS VAE convolutions: one at 704x480 x 121 is ~2.3 TFLOP) (browser
+  only; exact: rows are independent). Desktop backends are unchanged (each launch is its own submission there).
+
 - **FLUX.2 / FLUX 3 pictures as ComfyUI's IMAGE on the device**: `Flux2Request.DeviceImage` / `Flux3Request.DeviceImage`,
   `Flux2Pipeline.DecodeDeviceImageAsync`, `Flux2Image.DeviceImage` / `TakeDeviceImage` (`Flux2Image` is now `IDisposable`): no RGBA through the
   .NET heap (Lore 12-07). The tiled decode divides its blend straight into the IMAGE (`TileFinalizeImage01`).

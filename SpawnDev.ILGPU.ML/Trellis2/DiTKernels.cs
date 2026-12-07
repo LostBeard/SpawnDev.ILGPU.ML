@@ -66,17 +66,27 @@ public sealed class DiTKernels
     /// </summary>
     internal static long LinearChunkElements { get; set; } = int.MaxValue - 1;
 
+    /// <summary>
+    /// Browser only: the most multiply-adds x 2 one <see cref="Linear"/> puts in one command buffer (default 2^37, ~1.4e11 flops: a fraction of a second on a slow GPU).
+    /// A larger product runs in row chunks, each submitted on its own (<see cref="DeviceSync.Submit"/>): Windows resets a GPU whose one submission runs past ~2 s
+    /// (TDR, DXGI_ERROR_DEVICE_HUNG), and an LTX-Video feed-forward at 30k tokens is ~1 TFLOP (Lore 12-07, RTX 2060 in Chrome). Exact: rows are independent.
+    /// </summary>
+    public static long MaxLinearFlopsPerSubmit { get; set; } = 1L << 37;
+
     /// <summary>nn.Linear with a bf16 weight [N,K] and optional bf16 bias [N]; x is [M,K] fp32. Any M: rows past int.MaxValue elements of input or output run in chunks (exact: rows are independent).</summary>
     public void Linear(FV x, BV w, BV? bias, FV o, int M, int K, int N, Act act = Act.None)
     {
         long widest = Math.Max(K, N);
-        if ((long)M * widest > LinearChunkElements)
+        bool browser = _acc.IsBrowser();
+        long rowsByWork = browser ? Math.Max(1, MaxLinearFlopsPerSubmit / (2L * K * N)) : long.MaxValue;
+        if ((long)M * widest > LinearChunkElements || M > rowsByWork)
         {
-            int rows = (int)Math.Max(1, LinearChunkElements / widest);
+            int rows = (int)Math.Max(1, Math.Min(LinearChunkElements / widest, rowsByWork));
             for (int r0 = 0; r0 < M; r0 += rows)
             {
                 int rr = Math.Min(rows, M - r0);
                 Linear(x.SubView((long)r0 * K, (long)rr * K), w, bias, o.SubView((long)r0 * N, (long)rr * N), rr, K, N, act);
+                if (browser) _acc.Submit();                                          // each chunk its own command buffer (the GPU watchdog)
             }
             return;
         }
@@ -792,6 +802,7 @@ public sealed class DiTKernels
                 int qo = qOff + r0 * qStride;                                       // the kernel reads query i at q[i * qStride + qOff + h * D]: rows start at r0
                 if (self) selfK!(Cfg(rows, H), q, oc, rows, Nk, H, qStride, qo, kvStride, kOff, vOff);   // q and k/v are slices of one buffer: one binding
                 else crossK!(Cfg(rows, H), q, kv, oc, rows, Nk, H, qStride, qo, kvStride, kOff, vOff);
+                if (rows < Nq) _acc.Submit();                                       // browser: each chunk its own command buffer (the ~2 s GPU watchdog)
             }
             return;
         }

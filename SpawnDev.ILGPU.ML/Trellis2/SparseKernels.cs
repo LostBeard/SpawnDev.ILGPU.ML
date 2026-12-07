@@ -152,6 +152,27 @@ public sealed class SparseKernels
     /// </summary>
     public void ConvTaps(FV x, IV nbr, HV weight, HV bias, FV o, int M, int cin, int cout, int taps)
     {
+        // browser: one command buffer per at most DiTKernels.MaxLinearFlopsPerSubmit of work (Windows resets a GPU whose one submission runs past ~2 s; an LTX VAE
+        // convolution at 704x480 x 121 is ~2.3 TFLOP, seconds on an RTX 2060). Output rows are independent (each reads its own table rows): the chunks are exact.
+        if (_acc.IsBrowser())
+        {
+            long rows = Math.Max(1, DiTKernels.MaxLinearFlopsPerSubmit / (2L * taps * cin * cout));
+            if (M > rows)
+            {
+                for (int r0 = 0; r0 < M; r0 += (int)rows)
+                {
+                    int rr = (int)Math.Min(rows, M - r0);
+                    ConvTapsCore(x, nbr.SubView((long)r0 * taps, (long)rr * taps), weight, bias, o.SubView((long)r0 * cout, (long)rr * cout), rr, cin, cout, taps);
+                    _acc.Submit();
+                }
+                return;
+            }
+        }
+        ConvTapsCore(x, nbr, weight, bias, o, M, cin, cout, taps);
+    }
+
+    private void ConvTapsCore(FV x, IV nbr, HV weight, HV bias, FV o, int M, int cin, int cout, int taps)
+    {
         if (Cuda && cin % MmaGemm.BK == 0 && cout % 2 == 0)
         {
             _mmaConv ??= _acc.LoadStreamKernel<ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, HV, FV, FV, IV, int, int, int, int, int, int, int>(MmaGemm.KernelF16Gather);

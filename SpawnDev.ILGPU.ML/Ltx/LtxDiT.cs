@@ -221,6 +221,8 @@ public sealed class LtxDiT : IDisposable
             _k.Attention(_qkv, 3 * C, 0, _qkv, 3 * C, 1 * C, 2 * C, _scores, _attn, N, N, H, D);
             _mat.Linear(_k, _attn, p + "self_attn.o.weight", _w.BF16(p + "self_attn.o.bias"), _proj, N, C, C);
             for (int i = 0; i < seg.Length; i++) _k.GateResidual(Rows(_hid, i), Rows(_proj, i), seg[i].Mod, 2 * C, segments[i].Count * C, C);
+            _acc.Submit();   // browser: a command buffer per block third (DeviceSync.Submit: Windows resets a GPU whose one submission runs past ~2 s; a whole
+                             // step at 704x480 x 121 (5,280 tokens) hung an RTX 2060 in Chrome, Lore 12-07)
 
             // cross attention: on the raw residual stream (no norm, no modulation, no RoPE), plain residual
             _mat.Linear(_k, _hid, p + "cross_attn.q.weight", _w.BF16(p + "cross_attn.q.bias"), _q, N, C, C);
@@ -228,12 +230,14 @@ public sealed class LtxDiT : IDisposable
             _k.Attention(_q, C, 0, _crossKv[slot][b], 2 * C, 0, C, _scores, _attn, N, L, H, D);
             _mat.Linear(_k, _attn, p + "cross_attn.o.weight", _w.BF16(p + "cross_attn.o.bias"), _proj, N, C, C);
             _k.GateResidual(_hid, _proj, default, -1, N * C, C);
+            _acc.Submit();
 
             // feed forward
             for (int i = 0; i < seg.Length; i++) _lk.RmsNormModulate(Rows(_hid, i), Rows(_hn, i), seg[i].Mod, 3 * C, 4 * C, segments[i].Count, C, 1e-6f);
             _mat.Linear(_k, _hn, p + "ffn.0.weight", _w.BF16(p + "ffn.0.bias"), _mlp, N, C, _ffn, DiTKernels.Act.GeluTanh);
             _mat.Linear(_k, _mlp, p + "ffn.2.weight", _w.BF16(p + "ffn.2.bias"), _proj, N, _ffn, C);
             for (int i = 0; i < seg.Length; i++) _k.GateResidual(Rows(_hid, i), Rows(_proj, i), seg[i].Mod, 5 * C, segments[i].Count * C, C);
+            _acc.Submit();
 
             if (Tap != null && Array.IndexOf(TapBlocks, b) >= 0) Tap($"block_{b}", _hid, N * C);
         }
