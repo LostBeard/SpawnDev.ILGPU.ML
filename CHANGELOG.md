@@ -4,6 +4,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **TRELLIS.2 device remesh: temporaries freed at their last use** (corner hash and slots, corner points and ids, distances after the quad count;
+  voxel hash, quad flags / offsets, edge directions and the band voxels after the vertex count): all of them lived until the method returned, ~11.6 GB
+  at 41.2M band voxels (the 46,668-token measurement), about a third less at the peak now.
+
 - **TRELLIS.2: the token cap on WebGPU rises from 20,971 to the reference's 49,152.** The sparse decoders hold a level's per-voxel maps as row bands
   when one buffer would pass the device's limit (the last level at 1024 was 16.1M voxels x 64 channels = 4.1 GB at 46,668 tokens): each band's 3x3x3
   conv reads exactly the rows its neighbour table names (marked, compacted, gathered from the bands, renumbered), everything else is row-local or

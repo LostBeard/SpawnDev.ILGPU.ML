@@ -328,6 +328,10 @@ public sealed class DeviceRemesher
         quadFlag(nv * 3, coords.View, voxHash.Keys.View, voxHash.Vals.View, dir.View, qflag.View, resolution, voxHash.Mask, voxHash.Shift);
         using var qoff = _acc.Allocate1D<int>((long)nv * 3 + 1);
         int nq = await _sk.ExclusiveScanAsync(qflag.View, nv * 3, qoff.View);
+        // 12-07: free each temporary at the first readback after its last use (every one of them was alive until the method returned: ~11.6 GB at 41.2M band
+        // voxels, now a peak of about two thirds of that). The readback above waited for every dispatch queued before it; DisposeBase makes the using's second
+        // Dispose a no-op.
+        cornerKeys.Dispose(); slotFlags.Dispose(); slotOffsets.Dispose(); pts.Dispose(); cornerId.Dispose(); dist.Dispose();
         if (nq == 0) return result;
         using var qc = _acc.Allocate1D<int>((long)nq * 4);
         using var qdir = _acc.Allocate1D<int>(nq);
@@ -338,6 +342,7 @@ public sealed class DeviceRemesher
         markQuad(nq, qc.View, used.View);
         using var uoff = _acc.Allocate1D<int>(nv + 1L);
         int nOut = await _sk.ExclusiveScanAsync(used.View, nv, uoff.View);
+        voxHash.Dispose(); qflag.Dispose(); qoff.Dispose(); dir.Dispose(); coordsOwner.Dispose();     // last read by quadCompact, before the readback above
         using var outPos = _acc.Allocate1D<float>((long)nOut * 3);
         outPositions(nv, used.View, uoff.View, dual.View, outPos.View, resolution, (float)scale);
         using var tris = _acc.Allocate1D<int>((long)nq * 6);
