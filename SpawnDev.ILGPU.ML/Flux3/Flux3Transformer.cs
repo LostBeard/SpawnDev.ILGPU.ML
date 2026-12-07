@@ -47,7 +47,11 @@ public sealed class Flux3Transformer : IDisposable
     private readonly Flux2Kernels _f;
     private readonly List<IDisposable> _owned = new();
     private readonly int _nImg, _nCond, _nTxt, _n, _dim, _heads, _mlp, _cols;
-    private readonly MemoryBuffer1D<float, Stride1D.Dense> _x, _norm, _fused, _attn, _gateUp, _scores, _cos, _sin, _out, _inImg, _inCond, _inTxt;
+    private readonly MemoryBuffer1D<float, Stride1D.Dense> _x, _norm, _qkv, _mlpF, _attn, _gateUp, _scores, _cos, _sin, _out, _inImg, _inCond, _inTxt;
+    private readonly int _chunkRows;
+
+    /// <summary>The most floats one MLP chunk's gate|up activations hold (2^27: 512 MB). Internal so a test can force several chunks.</summary>
+    internal static long MlpChunkFloats { get; set; } = 1L << 27;
     private readonly MemoryBuffer1D<float, Stride1D.Dense> _tin, _thid, _tact, _vecImg, _vecOther, _vecRef, _vecAct, _modBuf, _finalMod;
     private readonly MemoryBuffer1D<float, Stride1D.Dense>[] _early = new MemoryBuffer1D<float, Stride1D.Dense>[3], _single = new MemoryBuffer1D<float, Stride1D.Dense>[3];
 
@@ -64,7 +68,10 @@ public sealed class Flux3Transformer : IDisposable
         _dim = config.Dim; _heads = config.Heads; _mlp = config.MlpHidden; _cols = 3 * _dim + 2 * _mlp;
         _k = new DiTKernels(accelerator); _u = new SkinTokensKernels(accelerator); _f = new Flux2Kernels(accelerator);
         long N = _n, D = _dim;
-        _x = Alloc(N * D); _norm = Alloc(N * D); _fused = Alloc(N * _cols); _attn = Alloc(N * D); _gateUp = Alloc(N * (D + _mlp));
+        // q | k | v for every token (attention needs them all); the MLP part of the fused projection in token chunks (MlpChunkFloats): it was N x (3 Dim + 2 Mlp) floats,
+        // past 2 GiB well below the 4096 x 4096 pictures this model accepts (12-07 audit)
+        _chunkRows = (int)Math.Max(1, Math.Min(N, MlpChunkFloats / (2L * _mlp)));
+        _x = Alloc(N * D); _norm = Alloc(N * D); _qkv = Alloc(N * 3 * D); _mlpF = Alloc((long)Math.Min(N, _chunkRows + SpawnDev.ILGPU.ML.Trellis2.DiTKernels.ChunkSlack) * 2 * _mlp); _attn = Alloc(N * D); _gateUp = Alloc((long)Math.Min(N, _chunkRows + SpawnDev.ILGPU.ML.Trellis2.DiTKernels.ChunkSlack) * (D + _mlp));
         _scores = Alloc(_k.ScoresElements(Flux3Config.HeadDim, _heads, N, N));
         _cos = Alloc(N * Flux3Config.HeadDim); _sin = Alloc(N * Flux3Config.HeadDim); _out = Alloc((long)Math.Max(1, _nImg) * Flux3Config.InChannels);
         _inImg = Alloc((long)Math.Max(1, _nImg) * Flux3Config.InChannels); _inCond = Alloc((long)Math.Max(1, _nCond) * Flux3Config.InChannels); _inTxt = Alloc((long)Math.Max(1, _nTxt) * _c.TextChannels);
@@ -122,6 +129,15 @@ public sealed class Flux3Transformer : IDisposable
         _acc.Synchronize();
         Profile.TryGetValue(name, out var e);
         Profile[name] = (e.Calls + 1, e.Ms + sw.Elapsed.TotalMilliseconds);
+    }
+
+    // the output rows [n0, n0 + count) of the matrix [N, K]: every output is the same sum it is in the whole product
+    private void LinRows(FV x, string weight, int n0, int count, FV o, int rows, int K)
+    {
+        BV m = default;
+        T("weights (dequant)", () => m = _w.Matrix(weight).SubView((long)n0 * K, (long)count * K));
+        if (rows == 1) T("gemv", () => _u.Gemv(x, m, null, o, K, count));
+        else T("gemm " + (count >= 2 * _dim ? "wide" : "narrow"), () => _k.Linear(x, m, null, o, rows, K, count));
     }
 
     private void Lin(FV x, string weight, FV o, int rows, int K, int N)
@@ -275,21 +291,28 @@ public sealed class Flux3Transformer : IDisposable
         const float Eps = 1e-6f;
         foreach (var (row, rows, mod) in segments)
             T("norm + modulate", () => _k.LayerNormModulate(_x.View.SubView((long)row * D, (long)rows * D), _norm.View.SubView((long)row * D, (long)rows * D), mod, 0, D, rows, D, Eps));   // shift, scale
-        var fused = _fused.View.SubView(0, n * cols);
-        Lin(_norm.View.SubView(r0 * D, n * D), prefix + ".qkv_mlp.weight", fused, attnRows, D, cols);                              // q | k | v | gate | up
+        string fusedW = prefix + ".qkv_mlp.weight";                                                                                   // rows: q | k | v | gate | up
+        var qkv = _qkv.View.SubView(0, n * 3 * D);
+        LinRows(_norm.View.SubView(r0 * D, n * D), fusedW, 0, 3 * D, qkv, attnRows, D);
         T("qk norm + rope", () =>
         {
-            _u.RmsNormHeads(fused, _w.Vector(prefix + ".norm_q.weight"), attnRows, cols, 0, _heads, Flux3Config.HeadDim, Eps);
-            _u.RmsNormHeads(fused, _w.Vector(prefix + ".norm_k.weight"), attnRows, cols, D, _heads, Flux3Config.HeadDim, Eps);
+            _u.RmsNormHeads(qkv, _w.Vector(prefix + ".norm_q.weight"), attnRows, 3 * D, 0, _heads, Flux3Config.HeadDim, Eps);
+            _u.RmsNormHeads(qkv, _w.Vector(prefix + ".norm_k.weight"), attnRows, 3 * D, D, _heads, Flux3Config.HeadDim, Eps);
             var cs = _cos.View.SubView(r0 * Flux3Config.HeadDim, n * Flux3Config.HeadDim); var sn = _sin.View.SubView(r0 * Flux3Config.HeadDim, n * Flux3Config.HeadDim);
-            _f.RopeInterleaved(fused, cs, sn, attnRows, cols, 0, _heads, Flux3Config.HeadDim);
-            _f.RopeInterleaved(fused, cs, sn, attnRows, cols, D, _heads, Flux3Config.HeadDim);
+            _f.RopeInterleaved(qkv, cs, sn, attnRows, 3 * D, 0, _heads, Flux3Config.HeadDim);
+            _f.RopeInterleaved(qkv, cs, sn, attnRows, 3 * D, D, _heads, Flux3Config.HeadDim);
         });
         var attn = _attn.View.SubView(0, n * D);
-        T("attention", () => _k.Attention(fused, cols, 0, fused, cols, D, 2 * D, _scores.View, attn, attnRows, attnRows, _heads, Flux3Config.HeadDim));
-        var gu = _gateUp.View.SubView(0, n * (D + M));
-        T("swiglu + copy", () => { _f.SwigluCols(fused, cols, 3 * D, gu, D + M, D, attnRows, M); _f.CopyCols(attn, gu, attnRows, D, D, D + M, 0); });
-        Lin(gu, prefix + ".out.weight", attn, attnRows, D + M, D);                                                                   // attn_out | mlp_out
+        T("attention", () => _k.Attention(qkv, 3 * D, 0, qkv, 3 * D, D, 2 * D, _scores.View, attn, attnRows, attnRows, _heads, Flux3Config.HeadDim));
+        // the MLP rows a token chunk at a time: [attention | swiglu(mlp)] -> out, written over the chunk's attention rows (already copied)
+        for (int c0 = 0, rr; c0 < attnRows; c0 += rr)
+        {
+            rr = SpawnDev.ILGPU.ML.Trellis2.DiTKernels.NextChunk(attnRows - c0, _chunkRows);
+            var mlp = _mlpF.View.SubView(0, (long)rr * 2 * M); var gu = _gateUp.View.SubView(0, (long)rr * (D + M)); var att = attn.SubView((long)c0 * D, (long)rr * D);
+            LinRows(_norm.View.SubView((r0 + c0) * D, (long)rr * D), fusedW, 3 * D, 2 * M, mlp, rr, D);
+            T("swiglu + copy", () => { _f.SwigluCols(mlp, 2 * M, 0, gu, D + M, D, rr, M); _f.CopyCols(att, gu, rr, D, D, D + M, 0); });
+            Lin(gu, prefix + ".out.weight", att, rr, D + M, D);                                                                      // attn_out | mlp_out
+        }
         foreach (var (row, rows, mod) in segments)
             T("gate residual", () => _k.GateResidual(_x.View.SubView((long)row * D, (long)rows * D), attn.SubView((long)(row - attnRow) * D, (long)rows * D), mod, 2 * D, rows * D, D));
     }

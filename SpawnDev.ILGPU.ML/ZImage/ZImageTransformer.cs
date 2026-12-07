@@ -48,16 +48,22 @@ public sealed class ZImageTransformer : IDisposable, IDeviceSized
         _nCap = maxCaptionTokens; _nCapPad = Padded(maxCaptionTokens); _n = _nImgPad + _nCapPad;
         long N = _n;                                                                        // every buffer holds the longest caption
         _h = Alloc(N * Dim); _norm = Alloc(N * Dim); _qkv = Alloc(N * 3 * Dim); _attn = Alloc(N * Dim); _proj = Alloc(N * Dim);
-        _gateUp = Alloc(N * 2 * Ffn); _act = Alloc(N * Ffn);
+        // the feed-forward runs in token chunks (MlpChunkFloats): gate|up was N x 20,480 floats, past 2 GiB from 2576^2 (12-07 audit)
+        _chunkRows = (int)Math.Max(1, Math.Min(N, MlpChunkFloats / (2L * Ffn)));
+        _gateUp = Alloc((long)Math.Min(N, _chunkRows + SpawnDev.ILGPU.ML.Trellis2.DiTKernels.ChunkSlack) * 2 * Ffn); _act = Alloc((long)Math.Min(N, _chunkRows + SpawnDev.ILGPU.ML.Trellis2.DiTKernels.ChunkSlack) * Ffn);
         _scores = Alloc(_k.ScoresElements(HeadDim, Heads, N, N));
         _cosT = Alloc(N * HeadDim); _sinT = Alloc(N * HeadDim); _out = Alloc(N * InChannels);
         _tproj = Alloc(TimeChannels); _thid = Alloc(1024); _c = Alloc(AdaDim); _cAct = Alloc(AdaDim); _mod = Alloc(4 * Dim); _modOut = Alloc(2 * Dim);
         _capIn = Alloc((long)_nCapPad * CapDim);
-        _xs = Alloc(w.HasScales ? N * Ffn : 1);                                                // the widest scaled input: w2's [rows, 10240]
+        _xs = Alloc(w.HasScales ? Math.Max(N * Dim, (long)Math.Min(N, _chunkRows + SpawnDev.ILGPU.ML.Trellis2.DiTKernels.ChunkSlack) * Ffn) : 1);                // the widest scaled input: a whole-sequence [rows, Dim] or a w2 chunk [chunk, 10240]
         SetPositions();
     }
 
     private MemoryBuffer1D<float, Stride1D.Dense> Alloc(long n) { var b = _acc.Allocate1D<float>(Math.Max(1, n)); _owned.Add(b); return b; }
+
+    /// <summary>The most floats one feed-forward chunk's gate|up activations hold (2^27: 512 MB). Internal so a test can force several chunks.</summary>
+    internal static long MlpChunkFloats { get; set; } = 1L << 27;
+    private readonly int _chunkRows;
 
     /// <summary>Block 0..1 = noise_refiner, 2..3 = context_refiner, 4..33 = layers.</summary>
     private static int BlockOf(string n)
@@ -234,10 +240,14 @@ public sealed class ZImageTransformer : IDisposable, IDeviceSized
         // feed-forward: w2(silu(w1 h) * w3 h) with h = ffn_norm1(x) * scale_mlp
         _u.RmsNorm(x, n, w.BF16(b + "ffn_norm1.weight"), rows, Dim, NormEps);
         if (modulated) _z.ScaleCols(n, _mod.View, 2 * Dim, rows, Dim);
-        var gu = _gateUp.View.SubView(0, (long)rows * 2 * Ffn); var act = _act.View.SubView(0, (long)rows * Ffn);
-        Lin(w, n, b + "feed_forward.w13", gu, rows, Dim, 2 * Ffn, false);
-        _u.Swiglu(gu, act, rows, Ffn);
-        Lin(w, act, b + "feed_forward.w2", proj, rows, Ffn, Dim, false);
+        for (int r0 = 0, rr; r0 < rows; r0 += rr)                                          // token chunks: rows are independent
+        {
+            rr = SpawnDev.ILGPU.ML.Trellis2.DiTKernels.NextChunk(rows - r0, _chunkRows);
+            var gu = _gateUp.View.SubView(0, (long)rr * 2 * Ffn); var act = _act.View.SubView(0, (long)rr * Ffn);
+            Lin(w, n.SubView((long)r0 * Dim, (long)rr * Dim), b + "feed_forward.w13", gu, rr, Dim, 2 * Ffn, false);
+            _u.Swiglu(gu, act, rr, Ffn);
+            Lin(w, act, b + "feed_forward.w2", proj.SubView((long)r0 * Dim, (long)rr * Dim), rr, Ffn, Dim, false);
+        }
         _u.RmsNorm(proj, proj, w.BF16(b + "ffn_norm2.weight"), rows, Dim, NormEps);
         if (modulated) _k.GateResidual(x, proj, _mod.View, 3 * Dim, rows * Dim, Dim); else _f1.AddInto(x, proj, rows * Dim);
     }

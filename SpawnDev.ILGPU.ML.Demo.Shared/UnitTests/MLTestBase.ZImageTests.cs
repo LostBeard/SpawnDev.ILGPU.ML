@@ -25,7 +25,13 @@ public abstract partial class MLTestBase
         double residentGb = double.TryParse(Environment.GetEnvironmentVariable("ZI_RESIDENT_GB"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var g) ? g : 7.0;
         const int rows = 16, cols = 16, capRows = 15, emptyRows = 8, maxCaption = 40;           // 40 pads to 64 rows, 15 and 8 to 32: the per-call length really changes the layout
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        using var tr = await ZImageTransformer.OpenAsync(accelerator, new LocalFolderModelSource(comfy), "", file, rows, cols, maxCaption, (long)(residentGb * 1e9));
+        // the feed-forward in 64-token chunks through this whole gate (12-07: chunked by token so gate|up never passes a buffer; exact by construction, so the ComfyUI
+        // bound holds the chunked path at the model's real size). The chunk size is read when the transformer is built.
+        long savedChunk = ZImageTransformer.MlpChunkFloats;
+        ZImageTransformer tr0;
+        try { ZImageTransformer.MlpChunkFloats = 64L * 2 * ZImageTransformer.Ffn; tr0 = await ZImageTransformer.OpenAsync(accelerator, new LocalFolderModelSource(comfy), "", file, rows, cols, maxCaption, (long)(residentGb * 1e9)); }
+        finally { ZImageTransformer.MlpChunkFloats = savedChunk; }
+        using var tr = tr0;
         var report = new List<string> { $"weights: {tr.ResidentBlocks} of 34 blocks resident, {tr.ResidentBytes / 1e9:F2} GB on the device, {tr.StreamedBytesPerForward / 1e9:F2} GB streamed per call; opened in {sw.Elapsed.TotalSeconds:F1} s" };
         var z = new ZImageKernels(accelerator);
         using var cap = accelerator.Allocate1D(F2_Raw(Path.Combine(d, "z_cond_0_cond_f32_1x15x2560.raw"), capRows * 2560L));

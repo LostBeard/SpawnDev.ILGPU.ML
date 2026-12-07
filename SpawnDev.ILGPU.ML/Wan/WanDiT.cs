@@ -95,6 +95,10 @@ public sealed class WanDiT : IDisposable
         if (_headDim != 128) throw new NotSupportedException("WanDiT: head dim 128 (the flash attention kernels) only");
     }
 
+    /// <summary>The most floats one feed-forward chunk's hidden activations hold (2^27: 512 MB). Internal so a test can force several chunks.</summary>
+    internal static long MlpChunkFloats { get; set; } = 1L << 27;
+    private int _chunkRows;
+
     private FV Alloc(long n)
     {
         var b = _acc.Allocate1D<float>(n);
@@ -126,7 +130,10 @@ public sealed class WanDiT : IDisposable
         _tFreq = Alloc(_freqDim); _tHidden = Alloc(C); _eA = Alloc(C); _eB = Alloc(C); _eAct = Alloc(C);
         _e0A = Alloc(6 * C); _e0B = Alloc(6 * C); _modA = Alloc(6 * C); _modB = Alloc(6 * C); _hmA = Alloc(2 * C); _hmB = Alloc(2 * C);
         _patches = Alloc((long)N * _inCh * 4); _hid = Alloc((long)N * C); _hn = Alloc((long)N * C); _qkv = Alloc((long)N * 3 * C); _q = Alloc((long)N * C);
-        _kv = Alloc((long)_textLen * 2 * C); _attn = Alloc((long)N * C); _proj = Alloc((long)N * C); _mlp = Alloc((long)N * _ffn);
+        _kv = Alloc((long)_textLen * 2 * C); _attn = Alloc((long)N * C); _proj = Alloc((long)N * C);
+        // the feed-forward in token chunks (MlpChunkFloats): its hidden was N x 13,824 / 14,336 floats, past 2 GiB at 1920 x 1088 from 73 frames (12-07 audit)
+        _chunkRows = (int)Math.Max(1, Math.Min(N, MlpChunkFloats / _ffn));
+        _mlp = Alloc((long)Math.Min(N, _chunkRows + SpawnDev.ILGPU.ML.Trellis2.DiTKernels.ChunkSlack) * _ffn);
         _scores = Alloc(_k.ScoresElements(_headDim, _heads, N, Math.Max(N, _textLen)));
         _headOut = Alloc((long)N * _outCh * 4);
         _ctxIn = Alloc((long)_textLen * _textDim); _ctxHid = Alloc((long)_textLen * C);
@@ -239,8 +246,13 @@ public sealed class WanDiT : IDisposable
 
             // feed forward
             Segments((r0, r1, mod) => _k.LayerNormModulate(Rows(_hid, r0, r1 - r0), Rows(_hn, r0, r1 - r0), mod, 3 * C, 4 * C, r1 - r0, C, 1e-6f));
-            _mat.Linear(_k, _hn, p + "ffn.0.weight", _w.BF16(p + "ffn.0.bias"), _mlp, N, C, _ffn, DiTKernels.Act.GeluTanh);
-            _mat.Linear(_k, _mlp, p + "ffn.2.weight", _w.BF16(p + "ffn.2.bias"), _proj, N, _ffn, C);
+            for (int r0 = 0, rr; r0 < N; r0 += rr)                                     // token chunks: rows are independent (W8A8 quantises blocks of 32 within a row)
+            {
+                rr = SpawnDev.ILGPU.ML.Trellis2.DiTKernels.NextChunk(N - r0, _chunkRows);
+                var hmid = _mlp.SubView(0, (long)rr * _ffn);
+                _mat.Linear(_k, Rows(_hn, r0, rr), p + "ffn.0.weight", _w.BF16(p + "ffn.0.bias"), hmid, rr, C, _ffn, DiTKernels.Act.GeluTanh);
+                _mat.Linear(_k, hmid, p + "ffn.2.weight", _w.BF16(p + "ffn.2.bias"), Rows(_proj, r0, rr), rr, _ffn, C);
+            }
             Segments((r0, r1, mod) => _k.GateResidual(Rows(_hid, r0, r1 - r0), Rows(_proj, r0, r1 - r0), mod, 5 * C, (r1 - r0) * C, C));
 
             if (Tap != null && Array.IndexOf(TapBlocks, b) >= 0) Tap($"block_{b}", _hid, N * C);

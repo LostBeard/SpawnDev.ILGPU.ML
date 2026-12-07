@@ -37,8 +37,9 @@ public sealed class SdKernels
     // no cancellation), then the elementwise part with fp16 gamma / beta and an optional SiLU.
     // ---------------------------------------------------------------------------------------------------
     private const int GnThreads = 256, GnChunkElems = 16384;
-    private Action<KernelConfig, FV, FV, FV, int, int, int, int, int, int>? _gnPartial;
-    private static void GnPartialImpl(FV x, FV stats, FV partial, int C, int cg, int rows, int rowsPerChunk, int chunks, int centred)
+    private Action<KernelConfig, FV, FV, FV, int, int, int, int, int, int, int, int>? _gnPartial;
+    // partial[g * partialStride + chunkOffset + chunk]: a row band's chunks land where a single pass over the whole map puts them (GroupNormStatsBands)
+    private static void GnPartialImpl(FV x, FV stats, FV partial, int C, int cg, int rows, int rowsPerChunk, int chunks, int centred, int partialStride, int chunkOffset)
     {
         // the group is GnThreads on the GPUs, fewer where the accelerator caps it (the CPU accelerator: 64); always a power of two
         int g = Grid.IdxX / chunks, chunk = Grid.IdxX - g * chunks, t = Group.IdxX, threads = Group.DimX;
@@ -56,7 +57,7 @@ public sealed class SdKernels
         sh[t] = s;
         Group.Barrier();
         for (int st = threads / 2; st > 0; st >>= 1) { if (t < st) sh[t] += sh[t + st]; Group.Barrier(); }
-        if (t == 0) partial[Grid.IdxX] = sh[0];
+        if (t == 0) partial[g * partialStride + chunkOffset + chunk] = sh[0];
     }
     private Action<Index1D, FV, FV, int, int, float, int>? _gnFinal;
     private static void GnFinalImpl(Index1D g, FV partial, FV stats, int chunks, int count, float eps, int centred)
@@ -111,16 +112,71 @@ public sealed class SdKernels
         long need = (long)groups * chunks;
         if (_partial == null || _partial.Length < need) { _acc.Fence(); _partial?.Dispose(); _partial = _acc.Allocate1D<float>(Math.Max(need, 4096)); }
         if (_stats == null || _stats.Length < 2L * groups) { _acc.Fence(); _stats?.Dispose(); _stats = _acc.Allocate1D<float>(Math.Max(2L * groups, 256)); }
-        _gnPartial ??= _acc.LoadStreamKernel<FV, FV, FV, int, int, int, int, int, int>(GnPartialImpl);
+        _gnPartial ??= _acc.LoadStreamKernel<FV, FV, FV, int, int, int, int, int, int, int, int>(GnPartialImpl);
         _gnFinal ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int, float, int>(GnFinalImpl);
         int count = rows * cg;
         int threads = GnThreads;
         while (threads > _acc.MaxNumThreadsPerGroup) threads >>= 1;             // the CPU accelerator allows 64 threads per group
         var cfg = new KernelConfig((int)need, threads);
-        _gnPartial(cfg, x, _stats.View, _partial.View, C, cg, rows, rowsPerChunk, chunks, 0);
+        _gnPartial(cfg, x, _stats.View, _partial.View, C, cg, rows, rowsPerChunk, chunks, 0, chunks, 0);
         _gnFinal(groups, _partial.View, _stats.View, chunks, count, eps, 0);
-        _gnPartial(cfg, x, _stats.View, _partial.View, C, cg, rows, rowsPerChunk, chunks, 1);
+        _gnPartial(cfg, x, _stats.View, _partial.View, C, cg, rows, rowsPerChunk, chunks, 1, chunks, 0);
         _gnFinal(groups, _partial.View, _stats.View, chunks, count, eps, 1);
+    }
+
+    /// <summary>
+    /// The whole image rows one GroupNorm chunk holds for a map <paramref name="W"/> pixels wide (about <c>GnChunkElems</c> elements a group, at least one row).
+    /// <see cref="GroupNormStatsBands"/> sums chunks of whole rows, so any banding whose band heights are multiples of this sums every group in the same order.
+    /// </summary>
+    internal static int GnChunkRows(int W, int C, int groups) => Math.Max(1, GnChunkElems / (C / groups) / W);
+
+    /// <summary>
+    /// The per-group mean and inverse standard deviation (into the stats <see cref="GroupNormApply(FV, FV, FV, FV, int, int, int, bool)"/> reads) of a channel-last
+    /// map held as row bands: <paramref name="bands"/> in order, each (view, pixels), <paramref name="W"/> the map's width. Chunks are <see cref="GnChunkRows"/>
+    /// whole rows; every band but the last must hold a multiple of them. Bit-identical for any such banding (one band included): each chunk is reduced by one
+    /// group in the same order, and the chunks are summed in the same order.
+    /// </summary>
+    public void GroupNormStatsBands(IReadOnlyList<(FV View, int Pixels)> bands, int W, int C, int groups, float eps)
+    {
+        int cg = C / groups, chunkPx = GnChunkRows(W, C, groups) * W;
+        int total = 0; long pixels = 0;
+        for (int b = 0; b < bands.Count; b++)
+        {
+            if (b + 1 < bands.Count && bands[b].Pixels % chunkPx != 0) throw new ArgumentException($"band {b} holds {bands[b].Pixels} pixels, not a multiple of the {chunkPx}-pixel GroupNorm chunk");
+            total += (bands[b].Pixels + chunkPx - 1) / chunkPx; pixels += bands[b].Pixels;
+        }
+        long need = (long)groups * total;
+        if (_partial == null || _partial.Length < need) { _acc.Fence(); _partial?.Dispose(); _partial = _acc.Allocate1D<float>(Math.Max(need, 4096)); }
+        if (_stats == null || _stats.Length < 2L * groups) { _acc.Fence(); _stats?.Dispose(); _stats = _acc.Allocate1D<float>(Math.Max(2L * groups, 256)); }
+        _gnPartial ??= _acc.LoadStreamKernel<FV, FV, FV, int, int, int, int, int, int, int, int>(GnPartialImpl);
+        _gnFinal ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int, float, int>(GnFinalImpl);
+        int threads = GnThreads;
+        while (threads > _acc.MaxNumThreadsPerGroup) threads >>= 1;
+        for (int centred = 0; centred < 2; centred++)
+        {
+            int offset = 0;
+            foreach (var (view, px) in bands)
+            {
+                int chunks = (px + chunkPx - 1) / chunkPx;
+                _gnPartial(new KernelConfig(groups * chunks, threads), view, _stats.View, _partial.View, C, cg, px, chunkPx, chunks, centred, total, offset);
+                offset += chunks;
+            }
+            _gnFinal(groups, _partial.View, _stats.View, total, (int)(pixels * cg), eps, centred);
+        }
+    }
+
+    /// <summary>o = (x - mean) * inv_std * gamma + beta (then SiLU) with the statistics the last <see cref="GroupNormStatsBands"/> left: x and o channel-last [rows, C], not aliased.</summary>
+    public void GroupNormApply(FV x, FV o, HV gamma, HV beta, int rows, int C, int groups, bool silu)
+    {
+        _gnApply ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, HV, HV, int, int, int>(GnApplyImpl);
+        _gnApply((int)((long)rows * C), x, o, _stats!.View, gamma, beta, C, C / groups, silu ? 1 : 0);
+    }
+
+    /// <summary><see cref="GroupNormApply(FV, FV, HV, HV, int, int, int, bool)"/> with fp32 gamma / beta.</summary>
+    public void GroupNormApply(FV x, FV o, FV gamma, FV beta, int rows, int C, int groups, bool silu)
+    {
+        _gnApplyF32 ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, FV, FV, int, int, int>(GnApplyF32Impl);
+        _gnApplyF32((int)((long)rows * C), x, o, _stats!.View, gamma, beta, C, C / groups, silu ? 1 : 0);
     }
 
     // ---------------------------------------------------------------------------------------------------
@@ -162,6 +218,42 @@ public sealed class SdKernels
         int sy = up > 1 ? XMath.Min((int)XMath.Floor(iy * scaleY), inH - 1) : iy;
         int sx = up > 1 ? XMath.Min((int)XMath.Floor(ix * scaleX), inW - 1) : ix;
         nbr[m * 27 + t] = inside ? sy * inW + sx : -1;
+    }
+
+    private Action<Index1D, IV, int, int, int, int, int, int, int, int, int, int, float, float>? _bandTable;
+    // TableImpl for a band of output rows [outRow0, + outRows) reading an input buffer that holds the rows [inRow0, ...) of the (inH, inW) map:
+    // the same source pixel (and the same padding) as the whole map's table, indexed in the band's buffer
+    private static void BandTableImpl(Index1D idx, IV nbr, int inRow0, int inH, int inW, int outRow0, int outH, int outW, int k, int pad, int up, int stride, float scaleY, float scaleX)
+    {
+        int taps = k * k;
+        int t = idx % taps, m = idx / taps;
+        int ox = m % outW, oy = outRow0 + m / outW;
+        int ky = t / k, kx = t - ky * k;
+        int iy = oy * stride - pad + ky, ix = ox * stride - pad + kx;
+        int H = up > 1 ? outH : inH, W = up > 1 ? outW : inW;
+        bool inside = iy >= 0 && iy < H && ix >= 0 && ix < W;
+        int sy = up > 1 ? XMath.Min((int)XMath.Floor(iy * scaleY), inH - 1) : iy;
+        int sx = up > 1 ? XMath.Min((int)XMath.Floor(ix * scaleX), inW - 1) : ix;
+        nbr[m * 27 + t] = inside ? (sy - inRow0) * inW + sx : -1;
+    }
+
+    /// <summary>
+    /// <see cref="BuildTable"/> for the output rows [<paramref name="outRow0"/>, + <paramref name="outRows"/>) of an (outH, outW) map whose input buffer
+    /// holds the rows from <paramref name="inRow0"/> of the (inH, inW) map: a row band's convolution, the same taps as the whole map's.
+    /// </summary>
+    public void BuildBandTable(IV nbr, int inRow0, int inH, int inW, int outRow0, int outRows, int outH, int outW, int k, int pad, int up, int stride)
+    {
+        _bandTable ??= _acc.LoadAutoGroupedStreamKernel<Index1D, IV, int, int, int, int, int, int, int, int, int, int, float, float>(BandTableImpl);
+        float scaleY = up > 1 ? (float)inH / outH : 0f, scaleX = up > 1 ? (float)inW / outW : 0f;
+        _bandTable(outRows * outW * k * k, nbr, inRow0, inH, inW, outRow0, outH, outW, k, pad, up, stride, scaleY, scaleX);
+    }
+
+    /// <summary>The input rows [first, last] an upsampling (<paramref name="up"/> = 2) 3 x 3 band table reads for the output rows [o0, o1): the kernel's own float arithmetic, on the host.</summary>
+    internal static (int First, int Last) UpsampleSourceRows(int inH, int outH, int o0, int o1)
+    {
+        float scaleY = (float)inH / outH;
+        int lo = Math.Max(0, o0 - 1), hi = Math.Min(outH - 1, o1);
+        return (Math.Min((int)MathF.Floor(lo * scaleY), inH - 1), Math.Min((int)MathF.Floor(hi * scaleY), inH - 1));
     }
 
     /// <summary>Fill a neighbour table for a k x k convolution (k = 1 or 3): output size (outH, outW) for an input of (inH, inW).</summary>

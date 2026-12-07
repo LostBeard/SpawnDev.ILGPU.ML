@@ -754,6 +754,23 @@ public abstract partial class MLTestBase
                 double e = F2_RelRms(den, T("guide_call_0_output", (long)B * P)); worst = Math.Max(worst, e); ran++;
                 report.Add($"{folder}: call 0 {e:E2} (frame mask [{string.Join(", ", frameMask[..F])}])");
                 await accelerator.SynchronizeAsync();
+                if (ran == 1)
+                {
+                    // the feed-forwards in row chunks (12-07: B x nv x 16384 hidden floats were 4.28 GB at 1920x1088 x 121): 16 rows a chunk here, against the one-chunk call
+                    long saved = Ltx2Transformer.FfnChunkFloats;
+                    float[] den2;
+                    try { Ltx2Transformer.FfnChunkFloats = 16L * Ltx2Transformer.Fv; den2 = await model.DenoiseAsync(T("guide_call_0_input", (long)B * P), new[] { sigma[0], sigma[1] }, ctx.View, 25f, new Ltx2Guide(gf, kf, strength, frameMask, tokens)); }
+                    finally { Ltx2Transformer.FfnChunkFloats = saved; }
+                    // the same unchunked call again: whether one call repeats bit for bit (the chunked call can only be held to what the call itself repeats to)
+                    var den3 = await model.DenoiseAsync(T("guide_call_0_input", (long)B * P), new[] { sigma[0], sigma[1] }, ctx.View, 25f, new Ltx2Guide(gf, kf, strength, frameMask, tokens));
+                    double c = F2_RelRms(den2, den), self = F2_RelRms(den3, den), e2 = F2_RelRms(den2, T("guide_call_0_output", (long)B * P));
+                    int cBits = Dv_BitDiff(den, den2), selfBits = Dv_BitDiff(den, den3);
+                    report.Add($"{folder} with the feed-forwards in 16-row chunks: {c:E2} ({cBits} values) from one chunk, the one-chunk call repeated {self:E2} ({selfBits} values), {e2:E2} from ComfyUI");
+                    // Not bit for bit: LTX-2 runs PreciseActivations, whose fp16 hi + lo split takes a power-of-two scale from max|x| of the CALL (DiTKernels.PrepareGemmScales);
+                    // a chunk's max is its own (never larger: the same or a finer scale). Measured 12-07: 3.9e-7 from one chunk, while the call repeats bit for bit.
+                    Ur_Expect(selfBits == 0 && c < 1e-6 && e2 < 1e-4, report[^1]);
+                    await accelerator.SynchronizeAsync();
+                }
             }
         }
         string line = string.Join("; ", report);

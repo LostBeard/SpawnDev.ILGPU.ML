@@ -181,6 +181,52 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// 12-07 size audit: SdVae's up levels run on row bands within the device's buffer limit (two full-size work slots of H W 256 floats passed WebGPU's
+    /// 2 GiB from ~2.1 MP; the encoder's first levels too). A 192 x 168 decode and encode with the bands forced to 4 MB (several bands a level, pieces inside the bands, an upsample reading across
+    /// band edges) against the same decode in one band: bit for bit (GroupNorm sums chunks of whole rows either way; every conv output is the same sum).
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "HeavyModel")]
+    public async Task SdVae_RowBands_MatchOneBand() => await RunTest(async accelerator =>
+    {
+        SdCheckpoint ck;
+        var opts = new SdCheckpointOptions { LoadUNet = false, LoadTextEncoder = false };
+        if (OperatingSystem.IsBrowser())
+        {
+            if (accelerator.AcceleratorType != AcceleratorType.WebGPU) throw new UnsupportedTestException("the banded VAE decode runs on WebGPU in the browser (the 2 GiB buffer limit); WebGL / Wasm are the slow lanes");
+            var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+            try { ck = await SdCheckpoint.LoadAsync(accelerator, new SdRangeSource(http), "", Sd15File, opts); }
+            catch (HttpRequestException e) { throw new UnsupportedTestException($"the local file server is not running ({e.Message}): node tools/unirig-harness/serve-files.mjs D:/Projects/sd 8769"); }
+        }
+        else ck = await SdLoad(accelerator, RequireSdFile(accelerator, Sd15File), opts);
+        using var ckOwned = ck;
+        var vae = ck.Vae!;
+        const int h = 24, w = 21;
+        var z = Wan22Pipeline.Gaussian(4L * h * w, 7);
+        var (_, picture) = Dv_Picture(1, 8 * h, 8 * w);
+        var whole = await vae.DecodeAsync(z, h, w);
+        int one = vae.LastBandCount;
+        var wholeEnc = await vae.EncodeAsync(picture, 8 * h, 8 * w);
+        int oneEnc = vae.LastBandCount;
+        float[] banded, bandedEnc; int bands, bandsEnc;
+        try
+        {
+            vae.BandBytesOverride = 48L * 168 * 128 * 4;
+            banded = await vae.DecodeAsync(z, h, w); bands = vae.LastBandCount;
+            bandedEnc = await vae.EncodeAsync(picture, 8 * h, 8 * w); bandsEnc = vae.LastBandCount;
+        }
+        finally { vae.BandBytesOverride = null; }
+        int differ = Dv_BitDiff(whole, banded), differEnc = Dv_BitDiff(wholeEnc, bandedEnc);
+        double mb = vae.DecodeBandBytes(256, 256) / 1048576.0, mbEnc = vae.EncodeBandBytes(2048, 2048) / 1048576.0;
+        string line = $"192 x 168, one band vs 4 MB bands: decode {one} vs {bands} bands, {differ} of {whole.Length} values differ; encode {oneEnc} vs {bandsEnc} bands, {differEnc} of {wholeEnc.Length} differ. "
+            + $"2048 x 2048 on this device: decode up levels {mb:N0} MiB, encode down levels {mbEnc:N0} MiB";
+        Console.WriteLine("[SdVae] " + line);
+        Ur_Expect(one == 1 && oneEnc == 1, $"the default runs used {one} / {oneEnc} bands at 192 x 168");
+        Ur_Expect(bands >= 4 && bandsEnc >= 4, $"the forced band size gave only {bands} / {bandsEnc} bands");
+        Ur_Expect(differ == 0 && differEnc == 0, line);
+        return line;
+    });
+
+    /// <summary>
     /// SdVae (vae-ft-mse) and SdTaesd: DecodeImage01Async against the host DecodeAsync through ComfyUI's IMAGE formula, and EncodeImage01Async against the host
     /// EncodeAsync, bit for bit (the same kernels on the same values).
     /// </summary>

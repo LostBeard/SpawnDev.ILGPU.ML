@@ -209,6 +209,24 @@ public sealed class WanKernels
             nbr[m * 27 + kk] = c >= 0 && hh >= 0 && hh < H && ww >= 0 && ww < W ? (c * H + hh) * W + ww : -1;
         }
     }
+    private Action<Index1D, IV, int, int, int, int, int, int, int, int>? _causalBandTable;
+    // CausalTableImpl for the output rows [y0, + rows) of output frame t, reading a buffer of all the input frames' rows [i0, + inRows) ([frames][inRows][W])
+    private static void CausalBandTableImpl(Index1D m, IV nbr, int t, int H, int W, int cnt, int y0, int rows, int i0, int inRows)
+    {
+        int p = m, h = y0 + p / W, w = p % W;
+        for (int kk = 0; kk < 27; kk++)
+        {
+            int dt = kk / 9, hh = h + (kk / 3) % 3 - 1, ww = w + kk % 3 - 1, c = cnt + t - 2 + dt;
+            nbr[m * 27 + kk] = c >= 0 && hh >= 0 && hh < H && ww >= 0 && ww < W ? (c * inRows + hh - i0) * W + ww : -1;
+        }
+    }
+    /// <summary>The 3x3x3 causal table of output frame <paramref name="t"/>'s rows [y0, + rows), over a gathered buffer of every input frame's rows [i0, + inRows).</summary>
+    public void CausalBandTable(IV nbr, int t, int H, int W, int cnt, int y0, int rows, int i0, int inRows)
+    {
+        _causalBandTable ??= _acc.LoadAutoGroupedStreamKernel<Index1D, IV, int, int, int, int, int, int, int, int>(CausalBandTableImpl);
+        _causalBandTable(rows * W, nbr, t, H, W, cnt, y0, rows, i0, inRows);
+    }
+
     /// <summary>3x3x3 causal convolution table over T output frames of H x W voxels.</summary>
     public void CausalTable(IV nbr, int T, int H, int W, int cnt)
     {

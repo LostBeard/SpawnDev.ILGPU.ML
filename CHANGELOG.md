@@ -4,6 +4,39 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **Row-chunked loops never leave a chunk under 16 rows** (`DiTKernels.NextChunk`): `Linear` takes the tensor cores from 16 rows and a GEMV under 4,
+  so a short last chunk rounded differently from the same rows in one call (LTX-2's 16-row chunk check was 5.5e-7 off one chunk; FLUX 3's 7-token
+  chunks differed everywhere). The remainder joins the previous chunk (buffers hold chunk + 15 rows): chunked feed-forwards are bit-identical to one
+  call, except with `PreciseActivations` (LTX-2), whose fp16 split scales by max|x| of the call: a chunk's own max, 3.9e-7 relative. SdVae bands default to 512 MB (or the device limit, if smaller): a one-band decode of 2048^2 on CUDA planned 14.8 GB.
+
+- **Wan VAE: causal convolutions in row pieces when the cached + chunk frames pass a buffer** (`ConvCausalRows`): stage 3 at 1920 x 1088
+  concatenated 3 frames of 544 x 960 x 512 floats (3.2 GB) even one frame at a time. Each piece gathers its rows plus a one-row halo of every frame
+  (cache frames unpacked from their halves as before); the new cache is written from the same halves after the last piece. Bit for bit
+  (`Wan_VaeDeviceFrames_MatchHostPath` runs its frame-parts decode with 1-3-row pieces).
+
+- **SdVae (SD 1.x / 2.x / XL, FLUX.1, Z-Image, FLUX.2 VAEs): the decoder's up levels and the encoder's down levels on row bands.** Two full-size work slots of H x W x 256 floats
+  passed WebGPU's 2 GiB buffer limit from about 2.1 megapixels (1536^2, 2048 x 1152), and the GroupNorm dispatch size wrapped int above 8.4 MP.
+  Each map is now held as bands within the device's buffer limit; a 3 x 3 conv gathers its rows plus a one-row halo from the bands, normalising
+  them on the way (the normalised map is never stored), and GroupNorm sums chunks of whole rows (`SdKernels.GroupNormStatsBands`), so any banding
+  is bit-identical to one band. Three full maps live at once instead of five. `DecodeBandBytes(h, w)` / `EncodeBandBytes(H, W)` give the memory those levels hold;
+  `LastBandCount` what the last decode used. The one-band results move at float-order level (GroupNorm's chunks are whole rows now).
+
+- **Z-Image, Qwen-Image and Wan 2.2 transformers: feed-forwards in token chunks** (`MlpChunkFloats`): Wan's hidden was N x 14,336 floats (past 2 GiB at
+  1920 x 1088 from 73 frames; W8A8 quantises blocks within a row, so chunks stay exact); Z-Image's gate|up was N x 20,480 floats (past 2 GiB
+  from 2576^2), Qwen-Image's MLP hidden max(I, T) x 12,288 (from 3360^2, earlier with references); the scaled-input buffers shrink with them. Their
+  ComfyUI gates now run with 64-token chunks forced.
+
+- **FLUX.2 / FLUX 3 transformers: the fused single-block projection split, the MLPs in token chunks** (`MlpChunkFloats`, 2^27 floats): the
+  q | k | v rows of `to_qkv_mlp_proj` / `qkv_mlp` project for every token (attention needs them all), the MLP rows a token chunk at a time
+  (projection, SwiGLU, `to_out` into the chunk's rows); the double blocks' feed-forwards are chunked too. FLUX.2 held N x 27,648 floats (past 2 GiB
+  at 1024^2 with four one-megapixel references, within its 10-reference limit), FLUX 3 N x (3 Dim + 2 Mlp) up to its 4096 x 4096 pictures. Bit for
+  bit: each output is the same sum it was in the fused product (forced-chunk checks in the transformer tests).
+
+- **LTX-2 transformer feed-forwards in row chunks** (`Ltx2Transformer.FfnChunkFloats`, 2^27 hidden floats a chunk): the hidden activations, the
+  scaled-input buffer and the LoRA product were each B x nv x 16384 floats (4.28 GB at 1920x1088 x 121 with guidance, three of them with the distilled
+  LoRA on); now one chunk's. Rows are independent; the precise split-activation path's scale is per call, so chunks may round the low half
+  differently (held to the ComfyUI gate and 1e-6 of the one-chunk call).
+
 - **Fix: reference attention never ran on WebGL** (every model's attention there, since WebGL has no flash kernel): its row softmax rewrote a whole row
   from one thread, and WebGL's transform feedback captures one element per store site per thread ("a store site ... wrote two different elements in
   one thread"). WebGL now runs the flat form (row max and 1 / sum from one thread a row, then each element normalised in place: the same arithmetic);

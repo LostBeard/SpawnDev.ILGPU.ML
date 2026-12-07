@@ -112,6 +112,24 @@ public abstract partial class MLTestBase
         };
         tr.Forward(noise, embeds, ts[0], imgIds, txtIds);
         var got0 = await tr.Output.SubView(0, (long)nImg * Flux2Transformer.InChannels).CopyToHostAsync();
+        string chunkLine;
+        {
+            // the MLPs in token chunks (12-07: the single block's fused projection was N x 27,648 floats, past 2 GiB at 1024^2 + 4 references): 37-token chunks against one
+            long saved = Flux2Transformer.MlpChunkFloats;
+            float[] chunked;
+            try
+            {
+                Flux2Transformer.MlpChunkFloats = 37L * 2 * Flux2Transformer.MlpHidden;
+                using var tr2 = new Flux2Transformer(accelerator, weights, nTxt, nImg);
+                tr2.Forward(noise, embeds, ts[0], imgIds, txtIds);
+                chunked = await tr2.Output.SubView(0, (long)nImg * Flux2Transformer.InChannels).CopyToHostAsync();
+            }
+            finally { Flux2Transformer.MlpChunkFloats = saved; }
+            int differ = 0; for (int i = 0; i < got0.Length; i++) if (BitConverter.SingleToInt32Bits(got0[i]) != BitConverter.SingleToInt32Bits(chunked[i])) differ++;
+            chunkLine = $"MLPs in 37-token chunks: {differ} of {got0.Length} prediction values differ from one chunk";
+            Console.WriteLine("[Flux2] " + chunkLine);
+            Ur_Expect(differ == 0, chunkLine);
+        }
         {
             using var dl = accelerator.Allocate1D(noise); using var de = accelerator.Allocate1D(embeds);
             Console.WriteLine("[Flux2] " + await Dv_CallerView(accelerator, tr.Output, v => { tr.Forward(dl.View, de.View, ts[0], v); return Task.CompletedTask; }));

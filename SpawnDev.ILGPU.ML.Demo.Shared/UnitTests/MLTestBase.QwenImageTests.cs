@@ -277,7 +277,12 @@ public abstract partial class MLTestBase
         double residentGb = double.TryParse(Environment.GetEnvironmentVariable("QI_RESIDENT_GB"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var g) ? g : 7.0;
         const int rows = 16, cols = 16, lat = 16 * 32 * 32;
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        using var tr = await QwenImage.QwenImageTransformer.OpenAsync(accelerator, new LocalFolderModelSource(Path.GetDirectoryName(path)!), "", Path.GetFileName(path), 12, rows, cols, (long)(residentGb * 1e9));
+        // the MLPs in 64-token chunks through this whole gate (12-07: exact by construction; the ComfyUI bound holds the chunked path at the model's real size)
+        long savedChunk = QwenImage.QwenImageTransformer.MlpChunkFloats;
+        QwenImage.QwenImageTransformer tr0;
+        try { QwenImage.QwenImageTransformer.MlpChunkFloats = 64L * QwenImage.QwenImageTransformer.MlpHidden; tr0 = await QwenImage.QwenImageTransformer.OpenAsync(accelerator, new LocalFolderModelSource(Path.GetDirectoryName(path)!), "", Path.GetFileName(path), 12, rows, cols, (long)(residentGb * 1e9)); }
+        finally { QwenImage.QwenImageTransformer.MlpChunkFloats = savedChunk; }
+        using var tr = tr0;
         var report = new List<string> { $"weights: {tr.ResidentBlocks} of 60 blocks resident, {tr.ResidentBytes / 1e9:F2} GB on the device, {tr.StreamedBytesPerForward / 1e9:F2} GB streamed per call; opened in {sw.Elapsed.TotalSeconds:F1} s" };
         var k = new Flux1.Flux1Kernels(accelerator);
         using var x = accelerator.Allocate1D<float>(lat); using var zero = accelerator.Allocate1D<float>(lat); zero.MemSetToZero();

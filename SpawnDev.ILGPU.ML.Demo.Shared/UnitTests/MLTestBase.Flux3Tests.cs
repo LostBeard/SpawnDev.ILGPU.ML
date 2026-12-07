@@ -65,6 +65,22 @@ public abstract partial class MLTestBase
         Ur_Expect(relS1 < tol, $"single block 1 relRMS {relS1:E2}");
         Ur_Expect(relSL < tol, $"last single block relRMS {relSL:E2}");
         Ur_Expect(rel < tol, $"velocity relRMS {rel:E2}");
+        // the MLPs in token chunks (12-07: the fused projection was N x (3 Dim + 2 Mlp) floats): 16-token chunks against one, bit for bit
+        long savedChunk = Flux3Transformer.MlpChunkFloats;
+        float[] chunked;
+        try
+        {
+            Flux3Transformer.MlpChunkFloats = 16L * 2 * cfg.MlpHidden;                      // 16: the tensor-core GEMM's least rows (DiTKernels.NextChunk)
+            using var tr2 = new Flux3Transformer(accelerator, w, cfg, nImg, nCond, nTxt) { RoundTimestepToBf16 = false };
+            tr2.Forward(image, cond, text, t, tNext, imageIds, condIds, textIds);
+            await accelerator.SynchronizeAsync();
+            chunked = await tr2.Output.SubView(0, (long)nImg * 128).CopyToHostAsync();
+        }
+        finally { Flux3Transformer.MlpChunkFloats = savedChunk; }
+        int chunkDiffer = 0; for (int i = 0; i < got.Length; i++) if (BitConverter.SingleToInt32Bits(got[i]) != BitConverter.SingleToInt32Bits(chunked[i])) chunkDiffer++;
+        Console.WriteLine($"[Flux3] MLPs in 16-token chunks: {chunkDiffer} of {got.Length} velocity values differ from one chunk");
+        Ur_Expect(nImg + nCond + nTxt > 16 + 15, $"the joint sequence ({nImg + nCond + nTxt} tokens) is one 16-token chunk: the chunk check is vacuous");
+        Ur_Expect(chunkDiffer == 0, $"the chunked MLPs differ from one chunk in {chunkDiffer} values");
     });
 
     // ---- the real checkpoint (gated; golden/t2i written by golden_flux3.py, weights by quantize_flux3.py / quantize_flux3_text.py / export_flux3_vae.py) -----------------------------------------

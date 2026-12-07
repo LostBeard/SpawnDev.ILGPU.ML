@@ -81,10 +81,12 @@ public sealed class DiTKernels
         long rowsByWork = browser ? Math.Max(1, MaxLinearFlopsPerSubmit / (2L * K * N)) : long.MaxValue;
         if ((long)M * widest > LinearChunkElements || M > rowsByWork)
         {
-            int rows = (int)Math.Max(1, Math.Min(LinearChunkElements / widest, rowsByWork));
-            for (int r0 = 0; r0 < M; r0 += rows)
+            int cap = (int)Math.Max(1, Math.Min(LinearChunkElements / widest, rowsByWork));
+            // NextChunk folds a short remainder into the last chunk (the same kernel as one call); nominal chunks leave it room under the cap, so no chunk re-chunks
+            int rows = cap > 2 * ChunkSlack ? cap - ChunkSlack : cap;
+            for (int r0 = 0, rr; r0 < M; r0 += rr)
             {
-                int rr = Math.Min(rows, M - r0);
+                rr = cap > 2 * ChunkSlack ? NextChunk(M - r0, rows) : Math.Min(rows, M - r0);
                 Linear(x.SubView((long)r0 * K, (long)rr * K), w, bias, o.SubView((long)r0 * N, (long)rr * N), rr, K, N, act);
                 if (browser) _acc.Submit();                                          // each chunk its own command buffer (the GPU watchdog)
             }
@@ -176,6 +178,17 @@ public sealed class DiTKernels
     private const int GemvThreads = 256, GemvCols = 8;
     /// <summary>Linears with fewer rows than this run the GEMV (<see cref="EnableGemv"/>).</summary>
     public const int GemvMaxRows = 4;
+
+    /// <summary>
+    /// The rows a row-chunked loop's next chunk takes: <paramref name="chunk"/>, or every remaining row when fewer than 16 would be left after it. A chunk is
+    /// then never shorter than the tensor-core GEMM's 16 rows (nor a GEMV's 1 to 3) unless the whole span is: <see cref="Linear"/> picks its kernel by row
+    /// count, so a short last chunk would round differently from the same rows in one call. Chunked loops stay bit-identical to one call, except on the
+    /// <see cref="PreciseActivations"/> fp16-split path, whose scale is max|x| of the call (a chunk takes its own: ~4e-7 relative, LTX-2). Buffers for one chunk
+    /// hold <paramref name="chunk"/> + <see cref="ChunkSlack"/> rows.
+    /// </summary>
+    internal static int NextChunk(int remaining, int chunk) => remaining <= chunk + ChunkSlack ? remaining : chunk;
+    /// <summary>The rows a chunk may take past its nominal size (<see cref="NextChunk"/>).</summary>
+    internal const int ChunkSlack = 15;
     /// <summary>The small-M GEMV path (env ML_GEMV=0 turns it off for A/B).</summary>
     public static bool EnableGemv { get; set; } = Environment.GetEnvironmentVariable("ML_GEMV") != "0";
     private Action<KernelConfig, FV, BV, BV, FV, int, int, int, int>? _gemv;

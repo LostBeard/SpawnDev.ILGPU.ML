@@ -541,7 +541,8 @@ public abstract partial class MLTestBase
         var one = await dev.View.CopyToHostAsync();
         string line = DeviceFramesCheck(host, one, 4 * Fz - 3, 16 * h, 16 * w);
         // the same clip in frame parts (12-07: 1920x1088 frames passed one 2 GiB WebGPU buffer from 89 frames): a buffer limit of 2 frames splits 5 frames into 3 parts that
-        // straddle the decoder's chunks (1 frame, then 4); concatenated, bit for bit the one-buffer frames
+        // straddle the decoder's chunks (1 frame, then 4); concatenated, bit for bit the one-buffer frames. The same limit sends every causal conv whose [cache | chunk] frames pass it
+        // through ConvCausalRows (12-07: stage 3 at 1920 x 1088 concatenated 3.2 GB): row pieces of 1-3 rows here, so this also checks those bit for bit
         long frameBytes = 12L * 16 * h * 16 * w;
         vae.MaxBufferBytes = 2 * frameBytes;
         var parts = await vae.DecodeDeviceFramePartsAsync(z, Fz, h, w);
@@ -550,7 +551,7 @@ public abstract partial class MLTestBase
         foreach (var p in parts) { cat.AddRange(await p.View.CopyToHostAsync()); p.Dispose(); }
         int differ = 0; for (int i = 0; i < one.Length; i++) if (BitConverter.SingleToInt32Bits(one[i]) != BitConverter.SingleToInt32Bits(cat[i])) differ++;
         Ur_Expect(parts.Count == 3 && cat.Count == one.Length && differ == 0, $"frame parts: {parts.Count} parts, {cat.Count} floats, {differ} differ from the one buffer");
-        return line + $"; in 3 frame parts: bit for bit";
+        return line + $"; in 3 frame parts with row-piece causal convs: bit for bit";
     });
 
     /// <summary>
@@ -1194,6 +1195,8 @@ public abstract partial class MLTestBase
     /// and both noise predictions (conditional and the default negative prompt), with and without a clean first latent frame (the TI2V image conditioning, per-token timesteps).
     /// The reference runs in bf16 (activations too); ours keeps fp32 activations with bf16 weights, so the comparison is a relative RMS against bf16 noise, printed per stage.
     /// </summary>
+    private sealed class Wan_OnDispose(Action onDispose) : IDisposable { public void Dispose() => onDispose(); }
+
     [TestMethod(Timeout = 1800000, Category = "HeavyModel")]
     public async Task Wan_DiT_MatchesReference() => await RunTest(async accelerator =>
     {
@@ -1210,6 +1213,11 @@ public abstract partial class MLTestBase
         using var t5n = ZipFile.OpenRead(Path.Combine(t5Dir, "t5_neg.npz"));
         var (ctx0, cs0) = WanNpz(t50, "context"); var (ctxN, csN) = WanNpz(t5n, "context");
 
+        // the feed-forward in 64-token chunks through this whole gate (12-07: chunked by token so its hidden never passes a buffer; exact by construction, so the
+        // reference bound holds the chunked path at the model's real size). The chunk size is read when SetGrid allocates.
+        long savedChunk = WanDiT.MlpChunkFloats;
+        WanDiT.MlpChunkFloats = 64L * 14336;
+        using var restoreChunk = new Wan_OnDispose(() => WanDiT.MlpChunkFloats = savedChunk);
         using var weights = GpuWeights.LoadFile(accelerator, weightsPath);
         using var dit = new WanDiT(accelerator, new DiTKernels(accelerator), weights);
         var report = new List<string>();

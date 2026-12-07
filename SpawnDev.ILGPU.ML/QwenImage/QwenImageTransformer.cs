@@ -72,16 +72,34 @@ public sealed class QwenImageTransformer : IDisposable, IDeviceSized
         _k = new DiTKernels(acc) { PreciseActivations = true }; _u = new SkinTokensKernels(acc); _f = new Flux2Kernels(acc);
         long N = _n, I = _nImg, T = _nTxt;
         _img = Alloc(I * Dim); _txt = Alloc(T * Dim); _normI = Alloc(I * Dim); _normT = Alloc(T * Dim); _txtIn = Alloc(T * TxtDim);
-        _qkv = Alloc(N * 3 * Dim); _attn = Alloc(N * Dim); _attnImg = Alloc(I * Dim); _attnTxt = Alloc(T * Dim); _mlp = Alloc(Math.Max(I, T) * MlpHidden);
+        // the MLPs run in token chunks (MlpChunkFloats): the hidden was max(I, T) x 12,288 floats, past 2 GiB from 3360^2, earlier with references (12-07 audit)
+        _chunkRows = (int)Math.Max(1, Math.Min(Math.Max(I, T), MlpChunkFloats / MlpHidden));
+        _qkv = Alloc(N * 3 * Dim); _attn = Alloc(N * Dim); _attnImg = Alloc(I * Dim); _attnTxt = Alloc(T * Dim); _mlp = Alloc((long)Math.Min(Math.Max(I, T), _chunkRows + SpawnDev.ILGPU.ML.Trellis2.DiTKernels.ChunkSlack) * MlpHidden);
         _scores = Alloc(_k.ScoresElements(HeadDim, Heads, N, N));
         _temb = Alloc(Dim); _tembAct = Alloc(Dim); _tproj = Alloc(TimeChannels); _hid = Alloc(Dim);
         _modImg = Alloc(6 * Dim); _modTxt = Alloc(6 * Dim); _modOut = Alloc(2 * Dim);
         _temb0 = Alloc(Dim); _tembAct0 = Alloc(Dim); _modImg0 = Alloc(6 * Dim);
         _cosT = Alloc(N * HeadDim); _sinT = Alloc(N * HeadDim); _out = Alloc((long)_nOut * InChannels);
-        _xs = Alloc(w.HasScales ? Math.Max(I, T) * MlpHidden : 1);                             // the widest scaled input: an MLP's second matrix [rows, 12288]
+        _xs = Alloc(w.HasScales ? Math.Max(N * Dim, (long)Math.Min(Math.Max(I, T), _chunkRows + SpawnDev.ILGPU.ML.Trellis2.DiTKernels.ChunkSlack) * MlpHidden) : 1);        // the widest scaled input: a whole-sequence [rows, Dim] or an MLP chunk [chunk, 12288]
     }
 
     private MemoryBuffer1D<float, Stride1D.Dense> Alloc(long n) { var b = _acc.Allocate1D<float>(Math.Max(1, n)); _owned.Add(b); return b; }
+
+    /// <summary>The most floats one MLP chunk's hidden activations hold (2^27: 512 MB). Internal so a test can force several chunks.</summary>
+    internal static long MlpChunkFloats { get; set; } = 1L << 27;
+    private readonly int _chunkRows;
+
+    // an MLP (up with GELU, down) over `rows` tokens in token chunks: rows are independent
+    private void Mlp(GpuWeights w, FV x, string up, string down, FV o, int rows)
+    {
+        for (int r0 = 0, rr; r0 < rows; r0 += rr)
+        {
+            rr = SpawnDev.ILGPU.ML.Trellis2.DiTKernels.NextChunk(rows - r0, _chunkRows);
+            var h = _mlp.View.SubView(0, (long)rr * MlpHidden);
+            Lin(w, x.SubView((long)r0 * Dim, (long)rr * Dim), up, h, rr, Dim, MlpHidden, DiTKernels.Act.GeluTanh);
+            Lin(w, h, down, o.SubView((long)r0 * Dim, (long)rr * Dim), rr, MlpHidden, Dim);
+        }
+    }
 
     private static int BlockOf(string n)
     {
@@ -364,12 +382,10 @@ public sealed class QwenImageTransformer : IDisposable, IDeviceSized
         ImgGate(2 * Dim);
         _k.GateResidual(_txt.View, _attnTxt.View, _modTxt.View, 2 * Dim, _nTxt * Dim, Dim);
         ImgModulate(3 * Dim, 4 * Dim);
-        Lin(w, _normI.View, b + "img_mlp.net.0.proj", _mlp.View, _nImg, Dim, MlpHidden, DiTKernels.Act.GeluTanh);
-        Lin(w, _mlp.View, b + "img_mlp.net.2", _attnImg.View, _nImg, MlpHidden, Dim);
+        Mlp(w, _normI.View, b + "img_mlp.net.0.proj", b + "img_mlp.net.2", _attnImg.View, _nImg);
         ImgGate(5 * Dim);
         _k.LayerNormModulate(_txt.View, _normT.View, _modTxt.View, 3 * Dim, 4 * Dim, _nTxt, Dim, Eps);
-        Lin(w, _normT.View, b + "txt_mlp.net.0.proj", _mlp.View, _nTxt, Dim, MlpHidden, DiTKernels.Act.GeluTanh);
-        Lin(w, _mlp.View, b + "txt_mlp.net.2", _attnTxt.View, _nTxt, MlpHidden, Dim);
+        Mlp(w, _normT.View, b + "txt_mlp.net.0.proj", b + "txt_mlp.net.2", _attnTxt.View, _nTxt);
         _k.GateResidual(_txt.View, _attnTxt.View, _modTxt.View, 5 * Dim, _nTxt * Dim, Dim);
     }
 

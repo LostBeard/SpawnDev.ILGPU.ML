@@ -31,7 +31,7 @@ public sealed class WanVae : IDisposable
 
     /// <summary>The last (up to) two input frames of a causal convolution, channel-last [frames * H * W, C]; <see cref="Rep"/> = the "Rep" marker of upsample3d's first call.</summary>
     /// <summary>The last two input frames of a causal convolution, stored as fp16 pairs (half the memory of fp32: at 720p the caches are the largest resident tensors).</summary>
-    private sealed class Cache { public MemoryBuffer1D<uint, Stride1D.Dense>? Packed; public int Frames; public bool Rep; }
+    private sealed class Cache { public MemoryBuffer1D<uint, Stride1D.Dense>? Packed, Spare; public int Frames; public bool Rep; }
 
     /// <summary>Test hook: (stage name, activation view, frames, height, width, channels), called per chunk; valid only during the call.</summary>
     public Action<string, FV, int, int, int, int>? Tap { get; set; }
@@ -123,12 +123,67 @@ public sealed class WanVae : IDisposable
     {
         int hw = H * W;
         _caches.TryGetValue(name, out var c);
-        int cnt = c?.Frames ?? 0;
+        int cnt = c?.Packed == null ? 0 : c.Frames;
+        if ((long)(cnt + T) * hw * cin * 4 > Ltx.LtxDecodeTiling.Limit(_acc, MaxBufferBytes)) return ConvCausalRows(name, c, cnt, x, T, H, W, cin, cout);
         var xcat = Concat(c, cnt, x, T, hw, cin);
         if (_cacheEnabled) StoreCache(name, xcat, cnt + T, hw, cin);
         var y = Tmp((long)T * hw * cout);
         TraceConv(name, (long)T * hw, cin, cout, 27, () => _sk.ConvTaps(xcat.View, Table(0, T, H, W, cnt).View, _w.F16(name + ".weight"), _w.F16(name + ".bias"), y.View, T * hw, cin, cout, 27));
         if (!ReferenceEquals(xcat, x)) Drop(xcat);
+        return y;
+    }
+
+    /// <summary>
+    /// <see cref="ConvCausal"/> when the cached frames + the chunk's frames pass a buffer (12-07 size audit: stage 3 at 1920 x 1088 concatenated 3 frames of
+    /// 544 x 960 x 512 = 3.2 GB): row pieces of every frame, each gathering its rows plus a one-row halo of all those frames (cache frames unpacked from their
+    /// halves, as the concat does), so every output is the same sum. The new cache is written after the last piece read the old one, from the same halves.
+    /// </summary>
+    private Buf ConvCausalRows(string name, Cache? c, int cnt, Buf x, int T, int H, int W, int cin, int cout)
+    {
+        int hw = H * W, F = cnt + T;
+        long limit = Ltx.LtxDecodeTiling.Limit(_acc, MaxBufferBytes) / 4;
+        int P = (int)Math.Max(1, Math.Min(H, limit / ((long)F * W * cin) - 2));
+        var y = Tmp((long)T * hw * cout);
+        var sub = Tmp((long)F * Math.Min(H, P + 2) * W * cin);
+        var tb = _acc.Allocate1D<int>((long)P * W * 27);
+        for (int y0 = 0; y0 < H; y0 += P)
+        {
+            int y1 = Math.Min(H, y0 + P), i0 = Math.Max(0, y0 - 1), i1 = Math.Min(H, y1 + 1), inRows = i1 - i0;
+            long piece = (long)inRows * W * cin;
+            for (int f = 0; f < F; f++)
+            {
+                long src = ((long)(f < cnt ? f : f - cnt) * hw + (long)i0 * W) * cin;
+                var to = sub.View.SubView(f * piece, piece);
+                if (f < cnt) _wk.UnpackHalf2(c!.Packed!.View.SubView(src / 2, piece / 2), to, (int)(piece / 2));
+                else to.CopyFrom(x.View.SubView(src, piece));
+            }
+            var subView = sub.View.SubView(0, F * piece);
+            for (int t = 0; t < T; t++)
+            {
+                var tbv = tb.View.SubView(0, (long)(y1 - y0) * W * 27);
+                _wk.CausalBandTable(tbv, t, H, W, cnt, y0, y1 - y0, i0, inRows);
+                int rows = (y1 - y0) * W;
+                _sk.ConvTaps(subView, tbv, _w.F16(name + ".weight"), _w.F16(name + ".bias"), y.View.SubView(((long)t * hw + (long)y0 * W) * cout, (long)rows * cout), rows, cin, cout, 27);
+                _acc.Submit();
+            }
+        }
+        if (_cacheEnabled)
+        {
+            // the last min(2, F) frames of [cache | chunk], as StoreCache keeps them: packed cache frames copied as they are, chunk frames packed
+            int keep = Math.Min(2, F);
+            if (c == null) _caches[name] = c = new Cache();
+            long frameU = (long)hw * cin / 2;
+            var np = c.Spare ??= _acc.Allocate1D<uint>(2 * frameU);
+            for (int j = 0; j < keep; j++)
+            {
+                int f = F - keep + j;
+                if (f < cnt) np.View.SubView(j * frameU, frameU).CopyFrom(c.Packed!.View.SubView(f * frameU, frameU));
+                else _wk.PackHalf2(x.View.SubView((long)(f - cnt) * hw * cin, 2 * frameU), np.View.SubView(j * frameU, frameU), (int)frameU);
+            }
+            c.Spare = c.Packed; c.Packed = np; c.Frames = keep; c.Rep = false;
+        }
+        Drop(sub);
+        _acc.Fence(); tb.Dispose();
         return y;
     }
 
@@ -802,7 +857,7 @@ public sealed class WanVae : IDisposable
             Flush(); await _acc.SynchronizeAsync();
         }
         zIn.Dispose(); Drop(zBuf); Flush();
-        foreach (var c in _caches.Values) c.Packed?.Dispose();
+        foreach (var c in _caches.Values) { c.Packed?.Dispose(); c.Spare?.Dispose(); }
         _caches.Clear();
     }
 
@@ -919,7 +974,7 @@ public sealed class WanVae : IDisposable
             Flush(); await _acc.SynchronizeAsync();
         }
         Drop(zBuf); Flush();
-        foreach (var c in _caches.Values) c.Packed?.Dispose();
+        foreach (var c in _caches.Values) { c.Packed?.Dispose(); c.Spare?.Dispose(); }
         _caches.Clear();
     }
 
@@ -958,7 +1013,7 @@ public sealed class WanVae : IDisposable
         _pool.Dispose();
         foreach (var t in _tables.Values) t.Dispose();
         _tables.Clear();
-        foreach (var c in _caches.Values) c.Packed?.Dispose();
+        foreach (var c in _caches.Values) { c.Packed?.Dispose(); c.Spare?.Dispose(); }
         _caches.Clear();
         _scores?.Dispose(); _attnQ?.Dispose(); _attnKT?.Dispose(); _attnV?.Dispose();
     }

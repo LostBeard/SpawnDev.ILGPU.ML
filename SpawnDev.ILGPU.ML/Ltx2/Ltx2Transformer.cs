@@ -77,7 +77,7 @@ public sealed class Ltx2Transformer : IDisposable
         int rank = _loras.Max(l => l.Rank);
         long rows = (long)_B * Math.Max(_nv, Math.Max(_na, _L));
         if (_loraT == null || _loraT.Length < rows * rank) { _loraT?.Dispose(); _loraT = _acc.Allocate1D<float>(rows * rank); }
-        _loraU ??= _acc.Allocate1D<float>((long)_B * Math.Max((long)_nv * Fv, Math.Max((long)_na * Fa, (long)_L * Dv)));
+        _loraU ??= _acc.Allocate1D<float>(Math.Max(_hidFloats, (long)_B * Math.Max((long)_nv * Dv, Math.Max((long)_na * Da, (long)_L * Dv))));   // the largest Linear output: a feed-forward chunk or rows x Dv
     }
 
     /// <summary>Stop applying <paramref name="lora"/> (it stays open; the caller disposes it).</summary>
@@ -271,7 +271,10 @@ public sealed class Ltx2Transformer : IDisposable
         _v = Alloc(B * nv * Dv); _a = Alloc(B * na * Da); _vn = Alloc(B * nv * Dv); _an = Alloc(B * na * Da);
         _vctx = Alloc(B * L * Dv); _actx = Alloc(B * L * Da);
         _q = Alloc(B * rows * Dv); _kv = Alloc(B * rows * 2 * Dv); _part = Alloc(B * rows * Dv); _o = Alloc(B * rows * Dv);
-        _hid = Alloc(B * Math.Max(nv * Fv, Math.Max(na * Fa, L * Dv))); _xs = Alloc(B * Math.Max(nv * Fv, Math.Max(na * Fa, L * Math.Max(Caption, Dv))));   // L x Dv: the text cross-attention's k / v input, once its matrix carries a scale
+        // the feed-forwards run in row chunks (FfnRows): the hidden activations are one chunk's, not B x nv x 16384 (4.28 GB at 1920x1088 x 121 with guidance, again for the
+        // scaled input and the LoRA product: 12-07 audit); _xs also holds every other Linear's scaled input (rows x Dv, the caption x max(Caption, Dv): the text cross-attention's k / v input)
+        _hidFloats = Math.Max(FfnBufferRows(B * nv, Fv) * Fv, Math.Max(FfnBufferRows(B * na, Fa) * Fa, B * L * Dv));
+        _hid = Alloc(_hidFloats); _xs = Alloc(Math.Max(_hidFloats, Math.Max(B * nv * Dv, Math.Max(B * na * Da, B * L * Math.Max(Caption, Dv)))));
         // the score matrix exists only where no flash attention runs (the reference kernels): at a real clip's token count it is gigabytes (32 heads x 6144^2
         // floats = 4.8 GB), so a flash-capable backend gets a placeholder
         bool flash = _k.UsesFlashAttention(HeadV) && _k.UsesFlashAttention(HeadA) && _k.UsesFlashBiasedAttention(HeadV);
@@ -665,20 +668,36 @@ public sealed class Ltx2Transformer : IDisposable
         // 4. feed-forwards: adaLN 3 shift, 4 scale, 5 gate
         for (int b = 0; b < B; b++) for (int g = 0; g < G; g++) { int r = b * G + g; _x.RmsNormModulate(VRows(_v, b, g, Dv), VRows(_vn, b, g, Dv), _modV.View, r * 6 * Dv + 3 * Dv, r * 6 * Dv + 4 * Dv, _rpg, Dv, Eps); }
         Stage("norm / gate");
-        Lin(w, _vn.View, p + "ff.net.0.proj", _hid.View, B * nv, Dv, Fv, DiTKernels.Act.GeluTanh);
-        Stage("video ff.0 (4096 -> 16384)");
-        Lin(w, _hid.View, p + "ff.net.2", _part.View, B * nv, Fv, Dv);
-        Stage("video ff.2 (16384 -> 4096)");
+        Ffn(w, _vn.View, p + "ff.net.0.proj", p + "ff.net.2", B * nv, Dv, Fv);
+        Stage("video ff (4096 -> 16384 -> 4096)");
         for (int b = 0; b < B; b++) for (int g = 0; g < G; g++) { int r = b * G + g; _k.GateResidual(VRows(_v, b, g, Dv), VPart(b, g), _modV.View, r * 6 * Dv + 5 * Dv, _rpg * Dv, Dv); }
         for (int b = 0; b < B; b++) _x.RmsNormModulate(Rows(_a, b, na, Da), Rows(_an, b, na, Da), _modA.View, b * 6 * Da + 3 * Da, b * 6 * Da + 4 * Da, na, Da, Eps);
         Stage("norm / gate");
-        Lin(w, _an.View, p + "audio_ff.net.0.proj", _hid.View, B * na, Da, Fa, DiTKernels.Act.GeluTanh);
-        Lin(w, _hid.View, p + "audio_ff.net.2", _part.View, B * na, Fa, Da);
+        Ffn(w, _an.View, p + "audio_ff.net.0.proj", p + "audio_ff.net.2", B * na, Da, Fa);
         Stage("audio ff");
         for (int b = 0; b < B; b++) _k.GateResidual(Rows(_a, b, na, Da), _part.View.SubView((long)b * na * Da, (long)na * Da), _modA.View, b * 6 * Da + 5 * Da, na * Da, Da);
     }
 
     private static FV Rows(MemoryBuffer1D<float, Stride1D.Dense> buf, int b, int n, int C) => buf.View.SubView((long)b * n * C, (long)n * C);
+
+    /// <summary>The most hidden floats one feed-forward chunk holds (2^27: 512 MB). Internal so a test can force several chunks.</summary>
+    internal static long FfnChunkFloats { get; set; } = 1L << 27;
+    private static long FfnRows(long rows, int width) => Math.Min(rows, Math.Max(1, FfnChunkFloats / width));
+    private static long FfnBufferRows(long rows, int width) => Math.Min(rows, FfnRows(rows, width) + SpawnDev.ILGPU.ML.Trellis2.DiTKernels.ChunkSlack);   // NextChunk's longest chunk
+    private readonly long _hidFloats;
+
+    // a feed-forward (up with GELU, down) over `rows` tokens in row chunks: rows are independent, the hidden activations are one chunk's
+    private void Ffn(GpuWeights w, FV x, string up, string down, int rows, int C, int F)
+    {
+        int R = (int)FfnRows(rows, F);
+        for (int r0 = 0, rr; r0 < rows; r0 += rr)
+        {
+            rr = SpawnDev.ILGPU.ML.Trellis2.DiTKernels.NextChunk(rows - r0, R);
+            var h = _hid.View.SubView(0, (long)rr * F);
+            Lin(w, x.SubView((long)r0 * C, (long)rr * C), up, h, rr, C, F, DiTKernels.Act.GeluTanh);
+            Lin(w, h, down, _part.View.SubView((long)r0 * C, (long)rr * C), rr, F, C);
+        }
+    }
 
     public void Dispose()
     {

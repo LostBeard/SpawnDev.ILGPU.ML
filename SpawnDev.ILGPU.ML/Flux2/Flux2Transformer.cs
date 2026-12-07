@@ -37,7 +37,8 @@ public sealed class Flux2Transformer : IDisposable, IDeviceSized
     private readonly Flux2Kernels _f;
     private readonly int _nTxt, _nImg, _n;
     private readonly List<IDisposable> _owned = new();
-    private readonly MemoryBuffer1D<float, Stride1D.Dense> _img, _txt, _normI, _normT, _qkv, _attn, _attnImg, _attnTxt, _proj, _gateUp, _act, _single, _scores;
+    private readonly MemoryBuffer1D<float, Stride1D.Dense> _img, _txt, _normI, _normT, _qkv, _attn, _attnImg, _attnTxt, _proj, _gateUp, _act, _mlpS, _normS, _scores;
+    private readonly int _chunkRows;
     private readonly MemoryBuffer1D<float, Stride1D.Dense> _temb, _tembAct, _tproj, _thid, _modImg, _modTxt, _modSingle, _modOut, _cosT, _sinT, _out, _inLat, _inTxt;
 
     /// <summary>
@@ -53,8 +54,12 @@ public sealed class Flux2Transformer : IDisposable, IDeviceSized
         long N = _n, I = _nImg, T = _nTxt;
         _img = Alloc<float>(I * Dim); _txt = Alloc<float>(T * Dim); _normI = Alloc<float>(I * Dim); _normT = Alloc<float>(T * Dim);
         _qkv = Alloc<float>(N * 3 * Dim); _attn = Alloc<float>(N * Dim); _attnImg = Alloc<float>(I * Dim); _attnTxt = Alloc<float>(T * Dim);
-        _proj = Alloc<float>(N * Dim); _gateUp = Alloc<float>(N * 2 * MlpHidden); _act = Alloc<float>(N * MlpHidden);
-        _single = Alloc<float>(N * (3 * Dim + 2 * MlpHidden)); _scores = Alloc<float>(_k.ScoresElements(HeadDim, Heads, N, N));   // the flash kernels (tensor-core on CUDA, portable tiled elsewhere) need no score matrix
+        // the MLPs run in token chunks (MlpChunkFloats): the single block's fused projection was N x 27,648 floats (2 GiB at 19,419 tokens: 1024^2 with four one-megapixel
+        // references, within the 10-reference limit; 12-07 audit) and the double blocks' gate|up N x 18,432; now one chunk's. q / k / v stay whole (attention needs every token)
+        _chunkRows = (int)Math.Max(1, Math.Min(N, MlpChunkFloats / (2 * MlpHidden)));
+        _proj = Alloc<float>(N * Dim); _gateUp = Alloc<float>((long)Math.Min(N, _chunkRows + SpawnDev.ILGPU.ML.Trellis2.DiTKernels.ChunkSlack) * 2 * MlpHidden); _act = Alloc<float>((long)Math.Min(N, _chunkRows + SpawnDev.ILGPU.ML.Trellis2.DiTKernels.ChunkSlack) * MlpHidden);
+        _mlpS = Alloc<float>((long)Math.Min(N, _chunkRows + SpawnDev.ILGPU.ML.Trellis2.DiTKernels.ChunkSlack) * 2 * MlpHidden); _normS = Alloc<float>(N * Dim);
+        _scores = Alloc<float>(_k.ScoresElements(HeadDim, Heads, N, N));   // the flash kernels (tensor-core on CUDA, portable tiled elsewhere) need no score matrix
         _temb = Alloc<float>(Dim); _tembAct = Alloc<float>(Dim); _tproj = Alloc<float>(TimeChannels); _thid = Alloc<float>(Dim);
         _modImg = Alloc<float>(6 * Dim); _modTxt = Alloc<float>(6 * Dim); _modSingle = Alloc<float>(3 * Dim); _modOut = Alloc<float>(2 * Dim);
         _cosT = Alloc<float>(N * HeadDim); _sinT = Alloc<float>(N * HeadDim); _out = Alloc<float>(I * InChannels);
@@ -122,6 +127,30 @@ public sealed class Flux2Transformer : IDisposable, IDeviceSized
     {
         if (rows == 1) _u.Gemv(x, _w.Matrix(weight), null, o, K, N);
         else _k.Linear(x, _w.Matrix(weight), null, o, rows, K, N);
+    }
+
+    // the output rows [n0, n0 + count) of the matrix [N, K] (a slice of the bf16 or dequantised weight: every output is the same sum it is in the whole product)
+    private void LinRows(FV x, string weight, int n0, int count, FV o, int rows, int K)
+    {
+        var m = _w.Matrix(weight).SubView((long)n0 * K, (long)count * K);
+        if (rows == 1) _u.Gemv(x, m, null, o, K, count);
+        else _k.Linear(x, m, null, o, rows, K, count);
+    }
+
+    /// <summary>The most floats one MLP chunk's gate|up activations hold (2^27: 512 MB). Internal so a test can force several chunks.</summary>
+    internal static long MlpChunkFloats { get; set; } = 1L << 27;
+
+    // a double block's MLP over `rows` tokens, in token chunks: linear_in, swiglu, linear_out into o
+    private void Mlp(FV x, string linIn, string linOut, FV o, int rows)
+    {
+        for (int r0 = 0, rr; r0 < rows; r0 += rr)
+        {
+            rr = SpawnDev.ILGPU.ML.Trellis2.DiTKernels.NextChunk(rows - r0, _chunkRows);
+            var gu = _gateUp.View.SubView(0, (long)rr * 2 * MlpHidden); var act = _act.View.SubView(0, (long)rr * MlpHidden);
+            Lin(x.SubView((long)r0 * Dim, (long)rr * Dim), linIn, gu, rr, Dim, 2 * MlpHidden);
+            _u.Swiglu(gu, act, rr, MlpHidden);
+            Lin(act, linOut, o.SubView((long)r0 * Dim, (long)rr * Dim), rr, MlpHidden, Dim);
+        }
     }
 
     /// <summary>
@@ -223,34 +252,37 @@ public sealed class Flux2Transformer : IDisposable, IDeviceSized
         _k.GateResidual(_txt.View, _attnTxt.View, _modTxt.View, 2 * Dim, _nTxt * Dim, Dim);
         // MLPs
         _k.LayerNormModulate(_img.View, _normI.View, _modImg.View, 3 * Dim, 4 * Dim, _nImg, Dim, Eps);
-        Lin(_normI.View, b + "ff.linear_in.weight", _gateUp.View, _nImg, Dim, 2 * MlpHidden);
-        _u.Swiglu(_gateUp.View, _act.View, _nImg, MlpHidden);
-        Lin(_act.View, b + "ff.linear_out.weight", _attnImg.View, _nImg, MlpHidden, Dim);
+        Mlp(_normI.View, b + "ff.linear_in.weight", b + "ff.linear_out.weight", _attnImg.View, _nImg);
         _k.GateResidual(_img.View, _attnImg.View, _modImg.View, 5 * Dim, _nImg * Dim, Dim);
         _k.LayerNormModulate(_txt.View, _normT.View, _modTxt.View, 3 * Dim, 4 * Dim, _nTxt, Dim, Eps);
-        Lin(_normT.View, b + "ff_context.linear_in.weight", _gateUp.View, _nTxt, Dim, 2 * MlpHidden);
-        _u.Swiglu(_gateUp.View, _act.View, _nTxt, MlpHidden);
-        Lin(_act.View, b + "ff_context.linear_out.weight", _attnTxt.View, _nTxt, MlpHidden, Dim);
+        Mlp(_normT.View, b + "ff_context.linear_in.weight", b + "ff_context.linear_out.weight", _attnTxt.View, _nTxt);
         _k.GateResidual(_txt.View, _attnTxt.View, _modTxt.View, 5 * Dim, _nTxt * Dim, Dim);
     }
 
     private void SingleBlock(int l)
     {
         string b = $"single_transformer_blocks.{l}.";
-        int cols = 3 * Dim + 2 * MlpHidden;                                           // q | k | v | gate | up
-        var h = _proj.View;
-        _k.LayerNormModulate(h, _attn.View, _modSingle.View, 0, Dim, _n, Dim, Eps);   // shift, scale, gate
-        // fused projection [N, 27648] into _single (viewed N x cols): needs N * cols floats
-        Lin(_attn.View, b + "attn.to_qkv_mlp_proj.weight", _single.View, _n, Dim, cols);
-        _u.RmsNormHeads(_single.View, _w.Vector(b + "attn.norm_q.weight"), _n, cols, 0, Heads, HeadDim, Eps);
-        _u.RmsNormHeads(_single.View, _w.Vector(b + "attn.norm_k.weight"), _n, cols, Dim, Heads, HeadDim, Eps);
-        _f.RopeInterleaved(_single.View, _cosT.View, _sinT.View, _n, cols, 0, Heads, HeadDim);
-        _f.RopeInterleaved(_single.View, _cosT.View, _sinT.View, _n, cols, Dim, Heads, HeadDim);
-        _k.Attention(_single.View, cols, 0, _single.View, cols, Dim, 2 * Dim, _scores.View, _attn.View, _n, _n, Heads, HeadDim);
-        // [attention | swiglu(mlp)] -> to_out
-        _f.SwigluCols(_single.View, cols, 3 * Dim, _gateUp.View, Dim + MlpHidden, Dim, _n, MlpHidden);
-        _f.CopyCols(_attn.View, _gateUp.View, _n, Dim, Dim, Dim + MlpHidden, 0);
-        Lin(_gateUp.View, b + "attn.to_out.weight", _attn.View, _n, Dim + MlpHidden, Dim);
+        var h = _proj.View;                                                           // the fused matrix's rows: q | k | v | gate | up
+        string fused = b + "attn.to_qkv_mlp_proj.weight";
+        _k.LayerNormModulate(h, _normS.View, _modSingle.View, 0, Dim, _n, Dim, Eps);   // shift, scale, gate
+        // the fused projection's q | k | v rows for every token (attention needs them all) ...
+        LinRows(_normS.View, fused, 0, 3 * Dim, _qkv.View, _n, Dim);
+        _u.RmsNormHeads(_qkv.View, _w.Vector(b + "attn.norm_q.weight"), _n, 3 * Dim, 0, Heads, HeadDim, Eps);
+        _u.RmsNormHeads(_qkv.View, _w.Vector(b + "attn.norm_k.weight"), _n, 3 * Dim, Dim, Heads, HeadDim, Eps);
+        _f.RopeInterleaved(_qkv.View, _cosT.View, _sinT.View, _n, 3 * Dim, 0, Heads, HeadDim);
+        _f.RopeInterleaved(_qkv.View, _cosT.View, _sinT.View, _n, 3 * Dim, Dim, Heads, HeadDim);
+        _k.Attention(_qkv.View, 3 * Dim, 0, _qkv.View, 3 * Dim, Dim, 2 * Dim, _scores.View, _attn.View, _n, _n, Heads, HeadDim);
+        // ... then, a token chunk at a time, its MLP rows: [attention | swiglu(mlp)] -> to_out, written over the chunk's attention rows (already copied)
+        for (int r0 = 0, rr; r0 < _n; r0 += rr)
+        {
+            rr = SpawnDev.ILGPU.ML.Trellis2.DiTKernels.NextChunk(_n - r0, _chunkRows);
+            var mlp = _mlpS.View.SubView(0, (long)rr * 2 * MlpHidden); var gu = _gateUp.View.SubView(0, (long)rr * (Dim + MlpHidden));
+            var att = _attn.View.SubView((long)r0 * Dim, (long)rr * Dim);
+            LinRows(_normS.View.SubView((long)r0 * Dim, (long)rr * Dim), fused, 3 * Dim, 2 * MlpHidden, mlp, rr, Dim);
+            _f.SwigluCols(mlp, 2 * MlpHidden, 0, gu, Dim + MlpHidden, Dim, rr, MlpHidden);
+            _f.CopyCols(att, gu, rr, Dim, Dim, Dim + MlpHidden, 0);
+            Lin(gu, b + "attn.to_out.weight", att, rr, Dim + MlpHidden, Dim);
+        }
         _k.GateResidual(h, _attn.View, _modSingle.View, 2 * Dim, _n * Dim, Dim);
     }
 
