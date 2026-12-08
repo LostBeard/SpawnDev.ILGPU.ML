@@ -120,6 +120,19 @@ All heads in one dispatch with per-head scales (run 28 5/0): 8x9216 D40 11.1 -> 
 
 Lore's RTX 2060 (sm_75), local.16: 75 s whole run (local.15 79 s), pictures the same compositions, clean (30 SMs: per-head launches starved it less).
 
+## Browser track summary (12-08, Lore's RTX 2060, Chrome, one warm 768 b1 UNet call, GPU ms from ?unetprofile=1)
+
+| local | change | call | conv | D40 attn | fused linear | MatMul | whole 768 b2 run |
+|---|---|---|---|---|---|---|---|
+| 16 | (start) | 1453 | 654 | 310 | 254 | 83 | 167 s |
+| 17 | conv hoist + prefetch | 1435 | 647 | 305 | 250 | 81 | 171 s |
+| 18 | 128x128 / 8x8 conv (min 64 tiles) | 1278 | 483 | 310 | 250 | 83 | 156 s |
+| 18 + 16 | large conv for every conv | 1238 | 445 | | | | 147 s |
+| 19 | D40 4 lanes x 2 queries | 1201 | 443 | 276 | 249 | 80 | 147 s |
+| 20 | 128x128 fused linear | 1072 | 447 | 267 | 122 | 81 | 143 s |
+| 21 | 128x128 MatMul | 1036 | 446 | 267 | 122 | 52 | 138 s |
+| 22 | 3x3 patch conv (input staged once) | pending | | | | | |
+
 ## Browser track: Chrome WebGPU on Lore's RTX 2060 (12-08, local.16; no subgroup-matrix there, so no tensor cores)
 
 SD 1.5 768 b2 cfg: whole run 167 s (local.11 176 s), KSampler 6.4 s a step = 4 UNet calls at batch 1 (SpawnGen's ONNX path), ~1.6 s each.
