@@ -875,6 +875,19 @@ public sealed class DiTKernels
     /// tensor-core path): the caller keeps its own kernel. 12-07, Lore: the SD 1.5 ONNX UNet's 40 / 80-wide heads fell to FusedAttention's
     /// per-query kernel, 92.5% of a 768 x 768 batch-4 call (50 s on an RTX 4070, 22 min for 20 steps on an RTX 2060).
     /// </summary>
+    /// <summary>Tests / benchmarks: when set, <see cref="TryAttentionHeadMajor"/> and the width kernels' <see cref="Attention"/> synchronize after each phase and
+    /// add its milliseconds here (pack, prepare, kernel, unpad). Null (the default) costs one check a call.</summary>
+    internal static Dictionary<string, double>? PhaseMs;
+    private long _phaseT;
+    private void Phase(string name)
+    {
+        if (PhaseMs == null) return;
+        _acc.Synchronize();
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (name.Length > 0) PhaseMs[name] = PhaseMs.GetValueOrDefault(name) + (now - _phaseT) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        _phaseT = now;
+    }
+
     public bool TryAttentionHeadMajor(FV q, FV k, FV v, FV o, int heads, int Sq, int Sk, int D, float scale)
     {
         if (UsesMmaExactAttention(D) || UsesMmaAttention(D) || !(UsesTiledAttention(D) || UsesMmaWidthAttention(D))) return false;
@@ -889,8 +902,10 @@ public sealed class DiTKernels
         if (padOut) Grow(ref _hmO, heads * qPitch);
         _hmScale ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int, float>(HmScaleImpl);
         _hmPack ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, int, int, int>(HmPackImpl);
+        Phase("");
         _hmScale((int)(heads * qPer), q, _hmQ!.View, (int)qPer, (int)qPitch, r);
         _hmPack(heads * Sk * D, k, v, _hmKv!.View, Sk, D, (int)kvPitch);
+        Phase("pack");
         for (int h = 0; h < heads; h++)
         {
             var oh = padOut ? _hmO!.View.SubView(h * qPitch, qPer) : o.SubView(h * qPer, qPer);
@@ -900,6 +915,7 @@ public sealed class DiTKernels
         {
             _hmUnpad ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int>(HmUnpadImpl);
             _hmUnpad((int)(heads * qPer), _hmO!.View, o, (int)qPer, (int)qPitch);
+            Phase("unpad");
         }
         return true;
     }
@@ -923,6 +939,7 @@ public sealed class DiTKernels
         {
             bool sm75 = WidthSm75;
             PrepareExact(q, qStride, qOff, kv, kvStride, kOff, vOff, Nq, Nk, H, D, sm75, WidthMeanKeys);
+            Phase("prepare");
             int wi = 2 * Array.IndexOf(MmaAttentionWidths.Widths, D) + (sm75 ? 1 : 0);
             _flashWidth[wi] ??= _acc.LoadStreamKernel<FV, UV, FV, UV, int, int, int, int, int, int, int, int>(wi switch
             {
@@ -932,6 +949,7 @@ public sealed class DiTKernels
             });
             _flashWidth[wi]!(new KernelConfig(((Nq + MmaAttentionWidths.QTile - 1) / MmaAttentionWidths.QTile) * H, MmaAttentionWidths.Threads),
                 q, _kvSplit!.View, o, _scl!.View, Nq, Nk, H, qStride, qOff, kvStride, kOff, vOff);
+            Phase("kernel");
             return;
         }
         if (!UsesMmaAttention(D) && UsesTiledAttention(D))

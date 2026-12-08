@@ -102,6 +102,19 @@ Lore's RTX 2060 (REAL sm_75), local.14, SD 1.5 768 b2 cfg 20 steps on CUDA: 123 
 177 s), ~4.6 s a step vs ~7.2; both pictures clean, the first the same composition as local.11's. (local.13 failed there: the sm_80 SplitPairs was
 loaded on the Turing path; fixed 996ddf42, and the test now asserts no sm_80 kernel loads on a forced Turing run.)
 
+## Attention phase breakdown (run 27, Attn_WidthTensorCores_PhaseBreakdown, RTX 4070, synced per phase)
+
+| heads x tokens, width | call | pack | prepare (all heads) | kernel (all heads) | kernel useful TFLOP/s |
+|---|---|---|---|---|---|
+| 8 x 9216, 40 | 11.1 ms | 0.16 | 0.85 | 10.45 | 10.4 |
+| 8 x 2304, 80 | 2.7 ms | 0.08 | 0.53 | 2.42 | 5.6 |
+| 8 x 576, 160 | 1.8 ms | 0.03 | 0.46 | 1.69 | 1.0 |
+| 32 x 9216, 40 (b4) | 44.7 ms | 0.62 | 2.63 | 40.68 | 10.7 |
+
+The kernel is 88-94%; the setup passes are not the lever. The per-HEAD launch is: at 576 tokens a head is 5 query tiles = 5 groups for 46 SMs, at
+2304 tokens 18. All heads in ONE dispatch (head-major strides in the kernel instead of h * D) fills the card at the low-resolution blocks.
+Red check (pmt-27r): the forced-sm75 GEMM test fails with the sm_80 kernel loaded, as it must.
+
 ## Where the remaining gap to PyTorch fp16 comes from (12-08, measured basis)
 
 PyTorch fp16 runs ONE fp16 MMA per product at fp16 accuracy (~11 bits). Our tensor-core paths run THREE (hi hi + lo hi + hi lo) to keep fp32 accuracy

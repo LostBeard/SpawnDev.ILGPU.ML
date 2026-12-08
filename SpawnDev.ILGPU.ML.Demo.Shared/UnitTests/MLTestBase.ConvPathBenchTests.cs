@@ -8,6 +8,43 @@ namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
 public abstract partial class MLTestBase
 {
     /// <summary>
+    /// Where the SD UNet's tensor-core attention time goes (DiTKernels.TryAttentionHeadMajor on MmaAttentionWidths, 12-08): pack (q copy at the scale ratio,
+    /// k | v packing), prepare (key mean, three MaxAbs, split, per head), the kernel (per head), unpad; each phase synchronized (DiTKernels.PhaseMs), after a
+    /// warm call, at SD 1.5 768 x 768 shapes for batch 1 (8 heads) and batch 4 (32 heads). The useful TFLOP/s counts 4 Sq Sk D a head once. CUDA sm_75+.
+    /// </summary>
+    [TestMethod]
+    public async Task<string> Attn_WidthTensorCores_PhaseBreakdown() => await RunTest(async accelerator =>
+    {
+        if (!SpawnDev.ILGPU.ML.Kernels.CudaCaps.TuringTensorCores(accelerator)) throw new UnsupportedTestException("CUDA sm_75+ tensor cores");
+        var dit = new Trellis2.DiTKernels(accelerator);
+        var shapes = new (int Heads, int S, int D)[] { (8, 9216, 40), (8, 2304, 80), (8, 576, 160), (32, 9216, 40) };
+        var rng = new Random(7);
+        var lines = new List<string>();
+        foreach (var (H, S, D) in shapes)
+        {
+            float[] R(long n) { var a = new float[n]; for (long i = 0; i < n; i++) a[i] = (float)(rng.NextDouble() * 2 - 1); return a; }
+            long n = (long)H * S * D;
+            using var q = accelerator.Allocate1D(R(n)); using var k = accelerator.Allocate1D(R(n)); using var v = accelerator.Allocate1D(R(n));
+            using var o = accelerator.Allocate1D<float>(n);
+            bool Run() => dit.TryAttentionHeadMajor(q.View, k.View, v.View, o.View, H, S, S, D, 0f);
+            if (!Run()) throw new Exception($"D={D}: declined");
+            await accelerator.SynchronizeAsync();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            for (int r = 0; r < 3; r++) Run();
+            await accelerator.SynchronizeAsync();
+            double whole = sw.Elapsed.TotalMilliseconds / 3;
+            Trellis2.DiTKernels.PhaseMs = new Dictionary<string, double>();
+            for (int r = 0; r < 3; r++) Run();
+            var ph = Trellis2.DiTKernels.PhaseMs; Trellis2.DiTKernels.PhaseMs = null;
+            double tflop = 4.0 * S * S * D * H / 1e12;
+            lines.Add($"{H}x{S} D{D} ({tflop * 1000:F0} GFLOP): {whole:F2} ms unsynced; " + string.Join(", ", ph.Select(p => $"{p.Key} {p.Value / 3:F2}"))
+                + $"; kernel {tflop / (ph["kernel"] / 3 / 1000):F1} TFLOP/s");
+        }
+        Console.WriteLine("[AttnPhase] " + string.Join(" | ", lines));
+        return string.Join(" | ", lines);
+    });
+
+    /// <summary>
     /// Where an fp32-weight tensor-core convolution's time goes (Conv2DGemm.RunF32TensorCores, 12-08): each phase synchronized and timed (Conv2DGemm.PhaseMs)
     /// at the SD 1.5 UNet's 768 x 768 batch-1 shapes, after a warm call; the GEMM's TFLOP/s counts the three MMAs' useful flops once. The UNet's 97 convs
     /// were 151 ms of a 0.34 s call (RTX 4070), about 2x the GEMM rate alone would give. CUDA sm_80+.
