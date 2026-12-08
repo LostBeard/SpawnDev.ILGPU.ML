@@ -24,12 +24,17 @@ public abstract partial class MLTestBase
             (32, 16, 112, 112, 1), (96, 24, 56, 56, 1), (144, 32, 28, 28, 1), (192, 64, 14, 14, 1), (384, 96, 14, 14, 1), (576, 160, 7, 7, 1), (960, 320, 7, 7, 1), (320, 1280, 7, 7, 1),
             (64, 64, 56, 56, 3), (128, 128, 28, 28, 3), (256, 256, 14, 14, 3), (512, 512, 7, 7, 3),
             (128, 128, 128, 128, 3), (256, 256, 64, 64, 3), (512, 512, 64, 64, 3), (256, 256, 128, 128, 3),
+            // a 768 x 768 SD VAE decode's high-resolution convs (12-07: the a420 SD 1.5 VAE's fp32 convs took 1182 ms on the direct kernel where the fp16-weight
+            // export's took 380 ms on the GEMM; the heaviest, 256 -> 256 at 768^2, 148 vs 64 ms)
+            (512, 512, 192, 192, 3), (256, 256, 384, 384, 3), (128, 128, 768, 768, 3), (256, 128, 768, 768, 3), (256, 256, 768, 768, 3),
         };
         const int reps = 11;
         var rng = new Random(11);
         var lines = new List<string>();
         foreach (var (inC, outC, H, W, k) in shapes)
         {
+            // the browser's heap holds a few buffers of these at once: the 768^2 VAE shapes (600+ MB each) ran WebGPU out of memory (12-07); desktop lanes only
+            if (OperatingSystem.IsBrowser() && (long)H * W * Math.Max(inC, outC) * 4 > 256L << 20) { lines.Add($"{inC}->{outC} {H}x{W} k{k}: skipped in the browser (buffers over 256 MB)"); continue; }
             int pad = k / 2;
             if (!tiled.SupportsExact(1, inC, H, W, outC, k, k, H, W)) { lines.Add($"{inC}->{outC} {H}x{W} k{k}: tiled path does not take it"); continue; }
             var xs = new float[inC * H * W]; for (int i = 0; i < xs.Length; i++) xs[i] = (float)(rng.NextDouble() * 2 - 1);

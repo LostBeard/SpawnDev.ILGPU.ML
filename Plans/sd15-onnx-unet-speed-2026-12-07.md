@@ -45,7 +45,11 @@ Lore (RTX 2060, Chrome, GPU-honest node times): SD-Turbo's ONNX VAE decode ~3.5 
 | a420 SD 1.5 vae_decoder (fp32 weights, 198 MB) | 1.46 s | 1182 ms (81%) | 89 ms | 108 ms (FusedAttention, width 512) |
 
 The same architecture's convs are 3.1x slower with fp32 weights than with fp16 ones: the ONNX Conv takes a different path by weight type (the
-heaviest, up_blocks.2 upsampler conv: 148 vs 64 ms). Convs are the lever for the VAEs as for the UNet (item 2 below).
+heaviest, up_blocks.2 upsampler conv: 148 vs 64 ms). Convs are the lever for the VAEs as for the UNet (item 2 below). MEASURED next (run 20, Conv_DirectVsTiled_Crossover with the VAE's
+shapes, RTX 4070 CUDA): for fp32 weights the tiled GEMM (Conv2DGemm.RunF32) is NOT the answer at these sizes: 1.33x at 512->512 192^2, 1.05x
+at 256->256 384^2, 0.81-0.85x at 768^2 (256->256 768^2: direct 147 ms, tiled 174 ms). The fp16-weight export's 64 ms for that conv comes from the
+half-weight kernel (Conv2DGemm.Run with HV weights); matching it for fp32 weights without losing precision = a tensor-core conv with exact hi / lo
+weight halves (as SdKernels.ConvTapsExactSplit does for the native SD VAE), not a routing change.
 
 ## Next (open)
 
