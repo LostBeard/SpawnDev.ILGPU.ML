@@ -156,6 +156,9 @@ So the browser conv's limit is not index math or load latency: next candidates a
 local.18 on the 2060 (Lore, Chrome, ?unetprofile=1, 768 b1): GPU 1278 ms (local.17 1435). Conv 483 ms (647): Conv2DImplicitGemmLargeImpl 243 ms over 51
 convs, the 64x64 kernel 240 ms over the 47 low-res convs below the 64-tile cutoff. CrossD40 310, FusedRegBlockedLinearActivation 250, RegBlocked 83 unchanged.
 Whole run 156 s (171). Next: the low-res convs (Lore A/B of LargeTileMinGroups 0 / 16 first, then split-K for the portable kernel), then D40 attention.
+D40 attention idea (portable TiledAttention, gen_tiled_attention.py): its shuffle shape is global (ATT_CFG "8,4,...": 8 lanes share a query, 4 queries a
+thread), so at D = 40 a lane owns 5 dims: 5 FMAs a key per query against 3 shuffle steps. A per-width shape (D40: 4 lanes x 4 queries = 10 dims a lane, 2
+shuffles) halves the shuffle cost per FMA. Only the 2060's Chrome profile can judge it (the 4070 under-reports browser kernel gains).
 
 ## Where the remaining gap to PyTorch fp16 comes from (12-08, measured basis)
 
