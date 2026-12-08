@@ -290,11 +290,20 @@ public abstract partial class MLTestBase
 
         bool hasPast = session.InputNames.Any(n => n.Contains("past_key_values"));
         bool hasPresent = session.OutputNames.Any(n => n.StartsWith("present"));
-        if (!hasPast)
-            throw new Exception($"merged model has NO past_key_values inputs — inputs: {string.Join(",", session.InputNames)}");
+        // Since 12-01 (Onnx.IfSplice) the merged decoder's If on use_cache_branch is compiled per value at parse time: the session's base compile is
+        // the PREFILL branch (use_cache_branch = false), whose graph has no past_key_values inputs (pruned with the other branch), so InputNames
+        // cannot show them. The cache interface is now: use_cache_branch as a branch input (SetInputValue picks the with-past graph), present.*
+        // outputs from the prefill. (12-07: this test still asserted the old If form's past inputs and failed on every lane.) The with-past runs
+        // themselves are gated by the merged-decoder tests (Whisper V13, the GPT-2 decode pipelines).
+        Console.WriteLine($"[merged] BranchInputs: [{string.Join(", ", session.BranchInputs)}]");
+        if (!session.BranchInputs.Contains("use_cache_branch"))
+            throw new Exception($"merged model has no use_cache_branch branch input (BranchInputs: [{string.Join(",", session.BranchInputs)}]); inputs: {string.Join(",", session.InputNames)}");
+        if (hasPast)
+            throw new Exception($"the prefill compile (use_cache_branch = false) still lists past_key_values inputs: {string.Join(",", session.InputNames)}");
         if (!hasPresent)
             throw new Exception($"merged model has NO present outputs — outputs: {string.Join(",", session.OutputNames)}");
-        Console.WriteLine($"[merged] past inputs + present outputs both present — incremental decode is wireable.");
+        session.SetInputValue("use_cache_branch", true);   // the with-past graph exists and can be chosen
+        Console.WriteLine($"[merged] use_cache_branch is a branch input, prefill has present outputs: incremental decode is wireable.");
     });
 
     // Proves the STREAMING load path (InferenceSession.CreateFromOnnxStreamAsync) works on a real
