@@ -135,6 +135,11 @@ Lore's RTX 2060 (sm_75), local.16: 75 s whole run (local.15 79 s), pictures the 
 
 local.22's patch kernel is WORSE on the 2060 (the 4070's WebGPU said 5.6x at 96^2): default off, opt-in kept. Per-grid on the 2060: 216 wg ~8.7 ms (11x), 60 wg ~9.0
 (11x), 90 wg ~8.3 (10x), 20 wg ~6.2 (14x: starving 30 SMs). The 4070 is not a proxy for the 2060's WebGPU: every browser kernel change goes to Lore first.
+Per-shape A/B (Lore, local.22, Use3x3PatchKernel off -> on, the same 49 3x3 convs): wg 216 (96^2) 8.57 -> 8.72 (noise), wg 90 8.01 -> 7.93 (noise), wg 60 8.70
+-> 9.06 (+4%), wg 20 5.60 -> 6.37 (+14%), single 180 / 360 / 72 +5% / +6% / same. It wins nowhere on Turing. CONCLUSION: the 2060's WebGPU conv is NOT gather-bound
+(the 128x128 implicit GEMM already runs the 3x3s about as fast as a staged patch there); run 37's 1.6-2.2x conv/linear gap was the 4070's WebGPU (its 320 96^2
+large conv at 0.66-0.87 TFLOP/s looks pathological on that card alone; open, low priority: Chrome users on Ada would see it). The 2060's next browser levers are
+elsewhere: the conv's per-FMA rate itself (~2.2 TFLOP/s of ~6.5) and D40 attention (267 ms).
 
 ## Browser track: Chrome WebGPU on Lore's RTX 2060 (12-08, local.16; no subgroup-matrix there, so no tensor cores)
 
