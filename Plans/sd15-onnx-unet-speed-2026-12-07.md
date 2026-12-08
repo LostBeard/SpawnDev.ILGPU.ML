@@ -163,6 +163,9 @@ shuffles) halves the shuffle cost per FMA. Only the 2060's Chrome profile can ju
 local.19 on the 2060 (Lore, Chrome): GPU 1201 ms a 768 b1 call (local.18 + 16: 1238). CrossD40 276 ms (310) with 4 lanes x 2 queries; conv 443 (all large);
 FusedRegBlockedLinearActivation 249 (next: the same 128x128 / 8x8 change, tools/gen_linear_large.py), RegBlocked 80. Whole 768 b2 run 147 s; pictures clean.
 
+local.20 on the 2060 (Lore, Chrome): GPU 1072 ms a 768 b1 call. Fused linear 249 -> 122 ms (128x128 / 8x8); conv 447, CrossD40 267, RegBlocked (MatMul) 81
+(next: the same change), CrossD80 38, CrossD160 19. Whole 768 b2 run 143 s (local.11 176 s). The linear halved where the conv gained ~25%: conv headroom likely.
+
 ## Where the remaining gap to PyTorch fp16 comes from (12-08, measured basis)
 
 PyTorch fp16 runs ONE fp16 MMA per product at fp16 accuracy (~11 bits). Our tensor-core paths run THREE (hi hi + lo hi + hi lo) to keep fp32 accuracy
