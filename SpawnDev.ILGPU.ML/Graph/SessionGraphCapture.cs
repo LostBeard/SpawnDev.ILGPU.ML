@@ -76,6 +76,25 @@ public sealed class SessionGraphCapture : IDisposable
     /// </remarks>
     public bool? KeepDrains { get; set; }
 
+    /// <summary>WebGPU: the storage bytes the live capture added (pinned for the plan's life), measured around the capture; 0 before one or on CUDA.</summary>
+    public long CapturePinnedBytes { get; private set; }
+
+    /// <summary>
+    /// WebGPU: a capture WITHOUT drains that pins more than this many bytes gets a warning in <see cref="CaptureStatus"/> and on the console. MEASURED
+    /// 2026-12-08 (Lore, Chrome on an RTX 2060, SD 1.5's 768 x 768 ONNX UNet): replays without drains took 5.2-5.5 s, with drains 1.46 s (eager also 1.46 s):
+    /// every intermediate pinned for the plan's life, and the driver paged. A warning, not a refusal: whether a graph replays right WITH drains is per graph
+    /// (<see cref="KeepDrains"/>), so the fix is to verify it and opt in. Settable.
+    /// </summary>
+    public static long PinnedWarnBytes { get; set; } = 1L << 30;
+
+    private string PinnedWarning()
+    {
+        if (_webGpu == null || (KeepDrains ?? WebGPUGraphCapture.KeepDrainsDuringCapture) || CapturePinnedBytes <= PinnedWarnBytes) return "";
+        return $"; WARNING: captured without KeepDrains and {CapturePinnedBytes / 1048576} MiB of intermediates stay pinned for the plan's life: a graph this "
+            + "size can replay several times slower than a plain forward in the browser (SD 1.5 768 UNet, 12-08: 5.2 s vs 1.46 s). Verify the graph replays "
+            + "bit-identical with KeepDrains = true and opt in.";
+    }
+
     public SessionGraphCapture(InferenceSession session, Accelerator accelerator)
     {
         _session = session;
@@ -281,7 +300,12 @@ public sealed class SessionGraphCapture : IDisposable
             bool statusWrittenByThrow = false;
             // The implicit-GEMM Conv owns scratch buffers it allocates on first use and grows: not something to run inside a recording window (a device allocation there is fatal on CUDA), and a
             // recorded WebGPU plan of it replayed 6x SLOWER than the direct run (SDTurbo_WebGPU_Capture_Replay: 85 s vs 14 s). Recording uses the direct convolution kernels, as it always did.
-            Kernels.Conv2DGemm.SuspendCount++;
+            // CUDA (12-08): NOT suspended. Its warm passes (CudaGraphCapture) run the forward before recording, so the GEMM paths' scratch is allocated and their kernels
+            // loaded there, and the capture refuses to record while the warm passes still allocate. Suspending them made the replay a different computation from the
+            // direct forward once fp32-weight convolutions took the tensor cores (Warm_MobileNetV2_DirectVsCapture: 1987 of 2000 values differed) and ran the
+            // recording on the slower direct kernels.
+            bool suspendGemm = _accelerator.AcceleratorType != AcceleratorType.Cuda;
+            if (suspendGemm) Kernels.Conv2DGemm.SuspendCount++;
             try
             {
                 if (_accelerator.AcceleratorType == AcceleratorType.Cuda)
@@ -291,7 +315,11 @@ public sealed class SessionGraphCapture : IDisposable
                     _cuda = await CudaGraphCapture.TryCaptureAsync(_session, stable, !refuseControlFlow)
                         .ConfigureAwait(false);
                 else
+                {
+                    long storage0 = global::SpawnDev.ILGPU.WebGPU.WebGPUBufferAccounting.LiveStorageBytes;
                     _webGpu = await WebGPUGraphCapture.TryCaptureAsync(_session, stable, KeepDrains).ConfigureAwait(false);
+                    CapturePinnedBytes = _webGpu != null ? Math.Max(0, global::SpawnDev.ILGPU.WebGPU.WebGPUBufferAccounting.LiveStorageBytes - storage0) : 0;
+                }
             }
             catch (Exception ex)
             {
@@ -301,7 +329,7 @@ public sealed class SessionGraphCapture : IDisposable
                 statusWrittenByThrow = true;
                 Console.WriteLine($"[SessionGraphCapture] capture failed - running direct: {ex.Message}");
             }
-            finally { Kernels.Conv2DGemm.SuspendCount--; }
+            finally { if (suspendGemm) Kernels.Conv2DGemm.SuspendCount--; }
 
             // ⚠️ TryCapture returning NULL is the one outcome that prints nothing and throws nothing, so
             // without this the loudest signal for the commonest silent failure is no signal at all.
@@ -319,10 +347,11 @@ public sealed class SessionGraphCapture : IDisposable
             // reports its FIRST outcome describes the wrong event for every call after it.
             if (!statusWrittenByThrow)
                 CaptureStatus = IsCaptured
-                    ? $"live on {_accelerator.AcceleratorType} ({DispatchCount} dispatches)"
+                    ? $"live on {_accelerator.AcceleratorType} ({DispatchCount} dispatches)" + PinnedWarning()
                     : $"TryCapture returned null on {_accelerator.AcceleratorType}: "
                     + (CudaGraphCapture.LastRefusalReason ?? "no reason recorded - the graph was ineligible "
                       + "to record and the backend left no explanation");
+            if (IsCaptured && !statusWrittenByThrow && CaptureStatus.Contains("WARNING")) Console.WriteLine($"[SessionGraphCapture] {CaptureStatus}");
         }
 
         // Recorded only once a capture is live, so it describes a graph that actually exists.

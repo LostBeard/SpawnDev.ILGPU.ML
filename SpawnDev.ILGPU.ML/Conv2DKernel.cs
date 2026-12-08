@@ -190,36 +190,69 @@ public class Conv2DKernel : IDisposable
         float c20 = 0, c21 = 0, c22 = 0, c23 = 0;
         float c30 = 0, c31 = 0, c32 = 0, c33 = 0;
 
+        // 12-08 (Lore, Chrome on an RTX 2060: this kernel was 45% of an SD 1.5 768 UNet call, ~1.4 of the card's ~6.5 fp32 TFLOP/s): the same tiles, k order and
+        // FMAs (the same bits), but (1) each thread's 4 output pixels are decoded ONCE (they do not change along k; the loop did 3 integer divisions per element
+        // per k tile) and the tap (ic, ky, kx) once per k tile instead of once per element, and (2) the next k tile's 8 values are fetched into registers
+        // while this one computes, so the global latency hides behind the FMAs.
+        int nBase = tileCol * RbTile + threadCol * RbReg;
+        int oy0 = nBase / outW, ox0 = nBase - oy0 * outW;
+        int oy1 = (nBase + 1) / outW, ox1 = (nBase + 1) - oy1 * outW;
+        int oy2 = (nBase + 2) / outW, ox2 = (nBase + 2) - oy2 * outW;
+        int oy3 = (nBase + 3) / outW, ox3 = (nBase + 3) - oy3 * outW;
+        int iyB0 = oy0 * strideH - padTop, ixB0 = ox0 * strideW - padLeft;
+        int iyB1 = oy1 * strideH - padTop, ixB1 = ox1 * strideW - padLeft;
+        int iyB2 = oy2 * strideH - padTop, ixB2 = ox2 * strideW - padLeft;
+        int iyB3 = oy3 * strideH - padTop, ixB3 = ox3 * strideW - padLeft;
+        bool nOk0 = nBase < N, nOk1 = nBase + 1 < N, nOk2 = nBase + 2 < N, nOk3 = nBase + 3 < N;
+        int kHWn = kH * kW;
+        int ocBase = tileRow * RbTile + threadRow * RbReg;
+
+        // registers for the next tile: A (4 weights) and B (4 patch values)
+        float pa0 = 0f, pa1 = 0f, pa2 = 0f, pa3 = 0f, pb0 = 0f, pb1 = 0f, pb2 = 0f, pb3 = 0f;
         int numKTiles = (K + RbBlock - 1) / RbBlock;
-        for (int t = 0; t < numKTiles; t++)
+        for (int t = -1; t < numKTiles; t++)
         {
-            // A tile: plain weight loads (row-major [outC, K] - coalesced along k).
-            for (int r = 0; r < RbReg; r++)
+            if (t >= 0)
             {
-                int oc = tileRow * RbTile + threadRow * RbReg + r;
-                int kk = t * RbBlock + threadCol;
-                int sIdx = (threadRow * RbReg + r) * RbBlock + threadCol;
-                aTile[sIdx] = (oc < outC && kk < K) ? weight[oc * K + kk] : 0f;
+                aTile[(threadRow * RbReg + 0) * RbBlock + threadCol] = pa0;
+                aTile[(threadRow * RbReg + 1) * RbBlock + threadCol] = pa1;
+                aTile[(threadRow * RbReg + 2) * RbBlock + threadCol] = pa2;
+                aTile[(threadRow * RbReg + 3) * RbBlock + threadCol] = pa3;
+                bTile[threadRow * RbTile + threadCol * RbReg + 0] = pb0;
+                bTile[threadRow * RbTile + threadCol * RbReg + 1] = pb1;
+                bTile[threadRow * RbTile + threadCol * RbReg + 2] = pb2;
+                bTile[threadRow * RbTile + threadCol * RbReg + 3] = pb3;
+                Group.Barrier();
             }
-            // B tile: implicit im2col - decode (k -> ic,ky,kx) and (n -> oy,ox), bounds-checked padded read.
-            for (int r = 0; r < RbReg; r++)
+            int tn = t + 1;
+            if (tn < numKTiles)
             {
-                int kk = t * RbBlock + threadRow;
-                int n = tileCol * RbTile + threadCol * RbReg + r;
-                int sIdx = threadRow * RbTile + threadCol * RbReg + r;
-                int ic = kk / (kH * kW);
-                int rem = kk - ic * (kH * kW);
+                // A: plain weight loads (row-major [outC, K], coalesced along k)
+                int kka = tn * RbBlock + threadCol;
+                bool kaOk = kka < K;
+                pa0 = (ocBase + 0 < outC && kaOk) ? weight[(ocBase + 0) * K + kka] : 0f;
+                pa1 = (ocBase + 1 < outC && kaOk) ? weight[(ocBase + 1) * K + kka] : 0f;
+                pa2 = (ocBase + 2 < outC && kaOk) ? weight[(ocBase + 2) * K + kka] : 0f;
+                pa3 = (ocBase + 3 < outC && kaOk) ? weight[(ocBase + 3) * K + kka] : 0f;
+                // B: implicit im2col, the tap decoded once for this thread's k
+                int kk = tn * RbBlock + threadRow;
+                bool kOk = kk < K;
+                int ic = kk / kHWn;
+                int rem = kk - ic * kHWn;
                 int ky = rem / kW;
                 int kx = rem - ky * kW;
-                int oy = n / outW;
-                int ox = n - oy * outW;
-                int iy = oy * strideH + ky * dilationH - padTop;
-                int ix = ox * strideW + kx * dilationW - padLeft;
-                bTile[sIdx] = (kk < K && n < N && iy >= 0 && iy < inH && ix >= 0 && ix < inW)
-                    ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
+                int dy = ky * dilationH, dx = kx * dilationW;
+                int chBase = inBatchBase + ic * inH * inW;
+                int iy = iyB0 + dy, ix = ixB0 + dx;
+                pb0 = (kOk && nOk0 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[chBase + iy * inW + ix] : 0f;
+                iy = iyB1 + dy; ix = ixB1 + dx;
+                pb1 = (kOk && nOk1 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[chBase + iy * inW + ix] : 0f;
+                iy = iyB2 + dy; ix = ixB2 + dx;
+                pb2 = (kOk && nOk2 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[chBase + iy * inW + ix] : 0f;
+                iy = iyB3 + dy; ix = ixB3 + dx;
+                pb3 = (kOk && nOk3 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[chBase + iy * inW + ix] : 0f;
             }
-
-            Group.Barrier();
+            if (t < 0) continue;
 
             for (int k = 0; k < RbBlock; k++)
             {

@@ -1,6 +1,7 @@
 using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.ILGPU.ML.Kernels;
+using SpawnDev.ILGPU.ML.Operators;
 using SpawnDev.ILGPU.ML.Tensors;
 using SpawnDev.UnitTesting;
 
@@ -101,6 +102,47 @@ public abstract partial class MLTestBase
         }
         finally { Conv2DGemm.ForceKSplits = savedSplits; }
         Console.WriteLine("[ConvGemm] linear tensor cores: " + string.Join("; ", report));
+        return string.Join("; ", report);
+    });
+
+    /// <summary>
+    /// The ONNX MatMul operator with a shared 2-D fp32 weight (the bias-less Linear: SD's q / k / v projections) on the tensor-core linear route (12-08), via the
+    /// registry: 2-D and batched (rank-3) activations at K a multiple of 32, and a K = 40 shape that must keep the portable kernel; all against float64,
+    /// relRMS below 2e-5. Runs on every backend (only CUDA takes the tensor-core route; the others check the same operator).
+    /// </summary>
+    [TestMethod]
+    public async Task Op_MatMul_SharedWeight_TensorCoreRoute_MatchesFloat64() => await RunTest(async accelerator =>
+    {
+        using var registry = new OperatorRegistry(accelerator);
+        using var pool = new BufferPool(accelerator);
+        var op = registry.Resolve("MatMul");
+        var cases = new (int[] AShape, int K, int N)[] { (new[] { 150, 320 }, 320, 320), (new[] { 2, 77, 768 }, 768, 320), (new[] { 33, 40 }, 40, 64) };
+        var rng = new Random(31);
+        var report = new List<string>();
+        foreach (var (aShape, K, N) in cases)
+        {
+            int rows = aShape.Aggregate(1, (x, y) => x * y) / K;
+            var a = new float[rows * K]; for (int i = 0; i < a.Length; i++) a[i] = (float)(rng.NextDouble() * 2 - 1);
+            var b = new float[K * N]; for (int i = 0; i < b.Length; i++) b[i] = (float)((rng.NextDouble() * 2 - 1) * 0.05);
+            var at = pool.AllocatePermanent(a, aShape);
+            var bt = pool.AllocatePermanent(b, new[] { K, N });
+            var outShape = aShape.Take(aShape.Length - 1).Append(N).ToArray();
+            var ot = pool.Rent(outShape);
+            op.Execute(new OnnxOpContext { Inputs = new[] { at, bt }, Outputs = new[] { ot }, Attributes = new Dictionary<string, object>(), Pool = pool });
+            await accelerator.SynchronizeAsync();
+            var got = await ot.Data.SubView(0, (long)rows * N).CopyToHostAsync();
+            double se = 0, sr = 0;
+            for (int m = 0; m < rows; m++)
+                for (int n = 0; n < N; n++)
+                {
+                    double w = 0; for (int k = 0; k < K; k++) w += (double)a[m * K + k] * b[k * N + n];
+                    double d = got[m * N + n] - w; se += d * d; sr += w * w;
+                }
+            double rel = Math.Sqrt(se / Math.Max(1e-30, sr));
+            report.Add($"[{string.Join(",", aShape)}] x [{K},{N}] (TC {registry.ConvGemm.SupportsLinearF32TensorCores(rows, K, N)}): relRMS {rel:E2}");
+            if (!(rel < 2e-5)) throw new Exception($"MatMul {string.Join(",", aShape)} x {K},{N} on {accelerator.AcceleratorType}: relRMS {rel:E2}. " + string.Join("; ", report));
+        }
+        Console.WriteLine("[ConvGemm] MatMul op: " + string.Join("; ", report));
         return string.Join("; ", report);
     });
 

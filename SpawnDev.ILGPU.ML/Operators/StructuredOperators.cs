@@ -147,6 +147,10 @@ public partial class MatMulOperator(OperatorRegistry reg) : IOnnxOperator
             // Linear blew up to ~1e19. Flattening rows is the correct + zero-risk form (batch=1 → mRows==M).
             int mRows = K > 0 ? a.ElementCount / K : M;
             if (LowPWeightDispatch.IsLowP(b)) LowPWeightDispatch.MatMul(reg.MatMul, a.Data, b, c.Data, mRows, K, N);
+            // fp32 on a tensor-core card (12-08): the fp32-accurate tensor-core linear (activations and weights fp16 hi + lo, three MMAs a step) with a zero
+            // bias; the SD 1.5 UNet's bias-less q / k / v projections were 24 ms of a 0.30 s 768 call on the kernel below
+            else if (reg.ConvGemm.SupportsLinearF32TensorCores(mRows, K, N))
+                reg.ConvGemm.LinearF32TensorCores(a.Data.SubView(0, (long)mRows * K), b.Data.SubView(0, (long)K * N), true, reg.GetOrCreateZeroBias(N), c.Data.SubView(0, (long)mRows * N), mRows, K, N);
             else reg.MatMul.MatMul(a.Data, b.Data, c.Data, mRows, K, N);
         }
         else
