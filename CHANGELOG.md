@@ -4,6 +4,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **SpawnDev.ILGPU 5.4.67**: its Wasm backend saves a barrier kernel's locals once per function instead of at every barrier site (Data: `TiledAttention.CrossD80`
+  18,130,194 -> 186,113 bytes of WebAssembly, under V8's 7,654,321 limit), so the WORKAROUND in `DiTKernels.TryAttentionHeadMajor` is removed: FusedAttention takes the
+  portable flash kernels on Wasm again. `AttnOp_FusedAttention_TiledFlashRoute_MatchesCPU` on the Wasm lane: 3/0 (run 43, on 5.4.67-local.2, the same fix as the stable).
+
 ## 5.8.59
 
 SD 1.5 768 x 768: one UNet call on an RTX 4070 (CUDA) 0.69 -> 0.29 s at batch 1, 2.69 -> 0.99 s at batch 4; a 20-step batch-2 run on an RTX 2060 (CUDA; 5.8.58 ran

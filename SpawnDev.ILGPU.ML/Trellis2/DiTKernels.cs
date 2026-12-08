@@ -918,11 +918,6 @@ public sealed class DiTKernels
     public bool TryAttentionHeadMajor(FV q, FV k, FV v, FV o, int heads, int Sq, int Sk, int D, float scale)
     {
         if (UsesMmaExactAttention(D) || UsesMmaAttention(D) || !(UsesTiledAttention(D) || UsesMmaWidthAttention(D))) return false;
-        // WORKAROUND: Wasm: the tiled flash kernels' WebAssembly functions pass the engine's function-size limit (the 5.8.59 release gate: CrossD80
-        // 18,129,273 bytes > 7,654,321, "WebAssembly.compile(): maximum function size"), so the caller keeps its own kernel there, as before 12-07.
-        // Library item (Data, 12-08): SpawnDev.ILGPU Plans/wasm-barrier-kernel-function-size-2026-12-08.md (every barrier saves every multi-block local;
-        // every Warp.ShuffleXor site takes a new shared region). Remove when the Wasm backend keeps such kernels under the limit.
-        if (_acc.AcceleratorType == AcceleratorType.Wasm) return false;
         if (UsesMmaWidthAttention(D))
         {
             // all heads in ONE dispatch (12-08, run 27: per-head launches left the low-resolution blocks at 5 / 18 groups for 46 SMs): q and k | v laid
