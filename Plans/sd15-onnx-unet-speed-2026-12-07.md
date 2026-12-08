@@ -165,6 +165,10 @@ FusedRegBlockedLinearActivation 249 (next: the same 128x128 / 8x8 change, tools/
 
 local.20 on the 2060 (Lore, Chrome): GPU 1072 ms a 768 b1 call. Fused linear 249 -> 122 ms (128x128 / 8x8); conv 447, CrossD40 267, RegBlocked (MatMul) 81
 (next: the same change), CrossD80 38, CrossD160 19. Whole 768 b2 run 143 s (local.11 176 s). The linear halved where the conv gained ~25%: conv headroom likely.
+Conv headroom hypothesis (unmeasured): the implicit-GEMM conv's B tile is an im2col gather, so a 3x3 conv reads every input value from global memory 9 times
+(once a tap); the linear's B reads each weight once. A direct-conv tile (each group stages an input patch, its pixel block plus a 1-pixel halo, for a few input
+channels in shared memory and forms the 9 taps from it) cuts the global reads ~6x for 3x3. Check first: the large conv kernel's rate against the large linear's on
+the same card (CUDA bench: conv 256->256 768^2 88 ms = 7.9 TFLOP/s on the 4070); if the linear runs much faster per flop, the gather is the limit.
 
 ## Where the remaining gap to PyTorch fp16 comes from (12-08, measured basis)
 
