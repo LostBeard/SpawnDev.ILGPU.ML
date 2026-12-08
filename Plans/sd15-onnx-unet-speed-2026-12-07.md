@@ -148,6 +148,11 @@ Replay contract VERIFIED (Lore, local.16, KeepDrains): 0 of 36864 values differ 
 eager A vs B differ in all). SpawnGen stays eager (no gain); capture is opt-in there (?unetcapture=1, ?unetreplaycheck=1 for future locals).
 OPEN: whether a capture WITHOUT KeepDrains should be refused / warned above some pinned-bytes size in the browser (it costs ~3x there at this size).
 
+local.17 on the 2060 (Lore): Chrome warm call 1435 ms (local.16 1453); Conv2DImplicitGemm 647 ms (654: the hoist + prefetch gave ~1% there, 10-13% on CUDA's
+portable path), the rest within noise. CUDA whole run 72 s (local.16 75 s), clean. The pinned-capture warning fires: 9959 MiB pinned without KeepDrains.
+So the browser conv's limit is not index math or load latency: next candidates are the 4x4 micro-tile's shared-memory traffic per FMA (8 shared loads for
+16 FMAs) -> an 8x4 / 8x8 micro-tile, and vectorised shared loads; measure each on the 2060 (Lore's ?unetprofile=1) before keeping it.
+
 ## Where the remaining gap to PyTorch fp16 comes from (12-08, measured basis)
 
 PyTorch fp16 runs ONE fp16 MMA per product at fp16 accuracy (~11 bits). Our tensor-core paths run THREE (hi hi + lo hi + hi lo) to keep fp32 accuracy

@@ -12,9 +12,9 @@ Notable changes per release. Pre-stable; API will change between preview drops.
   suspends (its replay of the GEMM conv was 6x slower). CUDA capture tests: run 32 11/0.
 - **The portable implicit-GEMM Conv2D** (`Conv2DImplicitGemmImpl`): each thread's output pixels decoded once and the tap once per k tile, the next k tile
   prefetched into registers. The same FMAs in the same order: bit-identical (`ConvSmallTile_MatchesTheLargeTileKernel_BitForBit`; run 31 30/0 on WebGPU +
-  CUDA). 10-13% on CUDA's portable path; the target is Chrome on an RTX 2060, where this kernel was 45% of an SD 1.5 768 UNet call.
+  CUDA). 10-13% on CUDA's portable path, but only ~1% on the target (Lore, Chrome on an RTX 2060, SD 1.5 768 UNet call: 654 -> 647 ms; still ~1.4 TFLOP/s).
 - **SessionGraphCapture.CapturePinnedBytes** and a warning (status + console) when a WebGPU capture WITHOUT KeepDrains pins more than `PinnedWarnBytes`
-  (1 GiB): Lore 12-08, the SD 1.5 768 UNet replayed in 5.2 s pinned vs 1.46 s with drains. (WebGPU part not yet run in a test.)
+  (1 GiB): Lore 12-08, the SD 1.5 768 UNet replayed in 5.2 s pinned vs 1.46 s with drains. Verified by Lore on local.17: it fires with 9959 MiB pinned.
 
 - **Tensor cores for the SD 1.x UNet at fp32 accuracy (CUDA)**: SD 1.5 768 x 768 UNet call on an RTX 4070 0.69 -> 0.36 s at batch 1, 2.69 -> 1.25 s at
   batch 4 (PyTorch on the same card: fp16 0.065 / 0.259 s, fp32 0.223 / 0.863 s).
