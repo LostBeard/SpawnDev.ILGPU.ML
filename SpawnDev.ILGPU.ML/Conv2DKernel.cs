@@ -425,9 +425,11 @@ public partial class Conv2DKernel : IDisposable
     /// The 128x128-tile grid (workgroups, batch included) at or above which a convolution the 1x1 kernel does not take runs on the 128x128 / 8x8 kernel
     /// (Conv2DImplicitGemmLargeImpl, tools/gen_conv2d_large.py: the same results bit for bit, half the shared-memory loads per FMA); int.MaxValue = never, 0 = always.
     /// 12-08: for the browser's big convolutions (Lore, Chrome on an RTX 2060: the 64x64 kernel was 45% of an SD 1.5 768 UNet call at ~1.4 TFLOP/s).
+    /// MEASURED (Lore, Chrome on an RTX 2060, SD 1.5 768 UNet call): at 64, conv 483 ms (51 convs large, 47 low-res ones on the 64x64 kernel); at 16 (every conv
+    /// large) 445 ms, whole 768 b2 run 156 -> 147 s; at 0 449 ms. So 16 in the browser; 64 on the desktop, where the small shapes are not measured yet.
     /// Settable (A/B runs and tests).
     /// </summary>
-    public static int LargeTileMinGroups = 64;
+    public static int LargeTileMinGroups = OperatingSystem.IsBrowser() ? 16 : 64;
     private Action<KernelConfig,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,

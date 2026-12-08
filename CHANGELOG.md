@@ -9,6 +9,7 @@ Notable changes per release. Pre-stable; API will change between preview drops.
   so bit-identical (`ConvSmallTile_MatchesTheLargeTileKernel_BitForBit` gains it and two multi-tile shapes; run 33 44/0 on WebGPU, CUDA, OpenCL). Direct-conv
   bench: CUDA 256->256 768^2 129 -> 88 ms (1.47x), OpenCL ~83 ms; WebGPU on an RTX 4070 512->512 192^2 31.0 -> 29.6 ms. On the target (Lore, Chrome on an
   RTX 2060, local.18, SD 1.5 768 UNet call): conv 647 -> 483 ms, call 1435 -> 1278 ms GPU, whole 768 b2 run 171 -> 156 s, picture check passed.
+  Browser default `LargeTileMinGroups` 16 (every SD conv on the large kernel): Lore measured conv 483 -> 445 ms, run 156 -> 147 s; desktop stays 64.
 
 - **ONNX MatMul with a shared 2-D fp32 weight on the CUDA tensor cores** (the same fp32-accurate linear as FusedLinear, zero bias): SD 1.5 768 UNet
   MatMul 24 -> 21 ms (b1), 82 -> 54 ms (b4); call 0.29 s / 0.99 s on an RTX 4070. `Op_MatMul_SharedWeight_TensorCoreRoute_MatchesFloat64` (relRMS 2.3e-7).
