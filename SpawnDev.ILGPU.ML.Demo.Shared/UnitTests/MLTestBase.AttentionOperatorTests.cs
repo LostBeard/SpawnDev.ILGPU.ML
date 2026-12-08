@@ -179,15 +179,21 @@ public abstract partial class MLTestBase
     {
         if (!SpawnDev.ILGPU.ML.Kernels.CudaCaps.TuringTensorCores(accelerator)) throw new UnsupportedTestException("CUDA sm_75+ tensor cores");
         var notes = new List<string>();
-        var cases = new (int H, int Sq, int Sk, int D, float Scale)[] { (2, 150, 150, 40, 0f), (3, 137, 70, 80, 0f), (2, 129, 161, 160, 0.05f), (1, 33, 9, 40, 1f), (1, 40, 600, 80, 0f) };   // 600 keys: past the centring mean's 256-key sample
+        var cases = new (int H, int Sq, int Sk, int D, float Scale)[] { (2, 150, 150, 40, 0f), (3, 137, 70, 80, 0f), (2, 129, 161, 160, 0.05f), (1, 33, 9, 40, 1f), (1, 40, 600, 80, 0f), (3, 150, 150, 80, -1f) };   // 600 keys: past the centring mean's 256-key sample; scale -1: the last head 256x quieter (per-head scales)
         bool saved = Trellis2.DiTKernels.ForceSm75WidthKernels;
         try
         {
-            foreach (var (H, Sq, Sk, D, scale) in cases)
+            foreach (var (H, Sq, Sk, D, scaleIn) in cases)
             {
                 var rng = new Random(1000 + D + Sq);
                 float[] R(int n, float off) { var a = new float[n]; for (int i = 0; i < n; i++) a[i] = (float)(rng.NextDouble() * 2 - 1) * 1.5f + off; return a; }
                 var q = R(H * Sq * D, 0f); var k = R(H * Sk * D, 3f); var v = R(H * Sk * D, 0f);
+                bool quiet = scaleIn < 0; float scale = quiet ? 0f : scaleIn;
+                if (quiet)      // the last head's q, k, v all 256x smaller: one scale shared across heads would leave it 8 bits short
+                {
+                    for (int i = (H - 1) * Sq * D; i < H * Sq * D; i++) q[i] *= 1f / 256f;
+                    for (int i = (H - 1) * Sk * D; i < H * Sk * D; i++) { k[i] *= 1f / 256f; v[i] *= 1f / 256f; }
+                }
                 double sc = scale > 0 ? scale : 1 / Math.Sqrt(D);
                 var expected = new double[q.Length];
                 for (int h = 0; h < H; h++)
@@ -218,12 +224,18 @@ public abstract partial class MLTestBase
                     // SplitPairs' cvt.rn.f16x2.f32 failed at the first SD attention on a 2060)
                     if (tensorCores && sm75 && dit.LoadedSm80ExactKernels) throw new Exception($"D={D}: the sm_75 path loaded an sm_80-only kernel");
                     var got = await ob.CopyToHostAsync<float>();
-                    double err = 0; for (int i = 0; i < got.Length; i++) err = Math.Max(err, Math.Abs(got[i] - expected[i]));
+                    // max error relative to each head's own largest |output| (a quiet head's absolute error would hide among the loud ones')
+                    double err = 0;
+                    for (int h = 0; h < H; h++)
+                    {
+                        double mx = 1e-30; for (int i = h * Sq * D; i < (h + 1) * Sq * D; i++) mx = Math.Max(mx, Math.Abs(expected[i]));
+                        for (int i = h * Sq * D; i < (h + 1) * Sq * D; i++) err = Math.Max(err, Math.Abs(got[i] - expected[i]) / mx);
+                    }
                     return err;
                 }
                 double ePortable = await Run(false, false), eSm80 = await Run(true, false), eSm75 = await Run(true, true);
-                notes.Add($"H{H} {Sq}x{Sk} D{D} scale {scale}: max |err| portable fp32 {ePortable:E2}, tensor cores sm80 {eSm80:E2}, sm75 {eSm75:E2}");
-                double tol = Math.Max(2 * ePortable, 1e-6);
+                notes.Add($"H{H} {Sq}x{Sk} D{D} scale {scale}{(quiet ? " quiet head" : "")}: max rel err portable fp32 {ePortable:E2}, tensor cores sm80 {eSm80:E2}, sm75 {eSm75:E2}");
+                double tol = Math.Max(2 * ePortable, 2e-6);
                 if (eSm80 > tol || eSm75 > tol) throw new Exception($"D={D}: tensor-core error over {tol:E2}. " + string.Join("; ", notes));
             }
         }

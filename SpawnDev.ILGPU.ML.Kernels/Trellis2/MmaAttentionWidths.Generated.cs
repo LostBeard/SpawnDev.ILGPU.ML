@@ -11,8 +11,8 @@ using UV = ArrayView1D<uint, Stride1D.Dense>;
 
 /// <summary>
 /// <see cref="MmaAttention.KernelExact"/> (fp32 accuracy from fp16 hi / lo halves on the tensor cores) at the SD 1.x UNet's head widths 40 / 80 / 160:
-/// KernelD{width} for sm_80+, KernelD{width}Sm75 for Turing (m16n8k8 only). Inputs prepared as for KernelExact (MaxAbs into Scl, KeyMean, SplitPairs or
-/// <see cref="SplitPairsSm75"/> into KV).
+/// KernelD{width} for sm_80+, KernelD{width}Sm75 for Turing (m16n8k8 only). Inputs as for KernelExact (KeyMean) but with PER-HEAD scales: Scl[3h + 0 / 1 / 2]
+/// (MaxAbs of head h's q, centred k and v) and KV split by <see cref="SplitPairsHeads"/> / <see cref="SplitPairsHeadsSm75"/>.
 /// </summary>
 internal static class MmaAttentionWidths
 {
@@ -37,28 +37,47 @@ internal static class MmaAttentionWidths
         return d;
     }
 
-    /// <summary><see cref="MmaAttention.SplitPairs"/> for Turing (its pack is sm_80 PTX): the same words.</summary>
-    public static void SplitPairsSm75(Index1D p, FV src, UV dst, FV mean, UV scl, int kvStride, int kOff, int vOff, int cols, int Nk)
+    /// <summary><see cref="MmaAttention.SplitPairs"/> with per-head scales: a k (v) column c of head c / D is scaled by Pow2Scale(scl[3 (c / D) + 1 (2)]).
+    /// sm_80+.</summary>
+    public static void SplitPairsHeads(Index1D p, FV src, UV dst, FV mean, UV scl, int kvStride, int kOff, int vOff, int cols, int Nk, int D)
     {
         long e = 2L * p.X;
         float a = src[e], b = src[e + 1];
         long rk = e - kOff, rv = e - vOff;
         int col = rk >= 0 && rk / kvStride < Nk ? (int)(rk % kvStride) : -1;
         int vcol = rv >= 0 && rv / kvStride < Nk ? (int)(rv % kvStride) : -1;
-        if (col >= 0 && col < cols) { float s = MmaAttention.Pow2Scale(scl[1]); a = (a - mean[col]) * s; b = (b - mean[col + 1]) * s; }
-        else if (vcol >= 0 && vcol < cols) { float s = MmaAttention.Pow2Scale(scl[2]); a *= s; b *= s; }
+        if (col >= 0 && col < cols) { float s = MmaAttention.Pow2Scale(scl[3 * (col / D) + 1]); a = (a - mean[col]) * s; b = (b - mean[col + 1]) * s; }
+        else if (vcol >= 0 && vcol < cols) { float s = MmaAttention.Pow2Scale(scl[3 * (vcol / D) + 2]); a *= s; b *= s; }
+        float ha = R16(a), hb = R16(b);
+        dst[e] = Pack16(ha, hb);
+        dst[e + 1] = Pack16(a - ha, b - hb);
+    }
+
+    /// <summary><see cref="MmaAttention.SplitPairs"/> with per-head scales: a k (v) column c of head c / D is scaled by Pow2Scale(scl[3 (c / D) + 1 (2)]).
+    /// Turing: its pack is two cvt.rn.f16.f32 (cvt.rn.f16x2.f32 is sm_80).</summary>
+    public static void SplitPairsHeadsSm75(Index1D p, FV src, UV dst, FV mean, UV scl, int kvStride, int kOff, int vOff, int cols, int Nk, int D)
+    {
+        long e = 2L * p.X;
+        float a = src[e], b = src[e + 1];
+        long rk = e - kOff, rv = e - vOff;
+        int col = rk >= 0 && rk / kvStride < Nk ? (int)(rk % kvStride) : -1;
+        int vcol = rv >= 0 && rv / kvStride < Nk ? (int)(rv % kvStride) : -1;
+        if (col >= 0 && col < cols) { float s = MmaAttention.Pow2Scale(scl[3 * (col / D) + 1]); a = (a - mean[col]) * s; b = (b - mean[col + 1]) * s; }
+        else if (vcol >= 0 && vcol < cols) { float s = MmaAttention.Pow2Scale(scl[3 * (vcol / D) + 2]); a *= s; b *= s; }
         float ha = R16(a), hb = R16(b);
         dst[e] = Pack16Sm75(ha, hb);
         dst[e + 1] = Pack16Sm75(a - ha, b - hb);
     }
 
+
     /// <summary>MmaAttention.KernelExact at head width 40 (sm_80+). grid = ceil(Nq / 128) * H, group = 256.</summary>
     public static void KernelD40(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
     {
-        float sQ = MmaAttention.Pow2Scale(Scl[0]), sK = MmaAttention.Pow2Scale(Scl[1]), sV = MmaAttention.Pow2Scale(Scl[2]);
+        int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
+        // every head its own power-of-two scales (Scl[3h + 0 / 1 / 2] = max |q|, |centred k|, |v| of head h): a head quieter than the others keeps its bits
+        float sQ = MmaAttention.Pow2Scale(Scl[3 * h]), sK = MmaAttention.Pow2Scale(Scl[3 * h + 1]), sV = MmaAttention.Pow2Scale(Scl[3 * h + 2]);
         float sc = 0.22811011491194377f * (1f / sQ) * (1f / sK);
         float outScale = 1f / (16384f * sV);
-        int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
         int tid = Group.IdxX, warp = tid >> 5, lane = tid & 31;
         int g = lane >> 2, t = lane & 3;
         var ksh = SharedMemory.Allocate<uint>(32 * 28);
@@ -501,10 +520,11 @@ internal static class MmaAttentionWidths
     /// <summary>MmaAttention.KernelExact at head width 40 for Turing (sm_75: m16n8k8 only). grid = ceil(Nq / 128) * H, group = 256.</summary>
     public static void KernelD40Sm75(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
     {
-        float sQ = MmaAttention.Pow2Scale(Scl[0]), sK = MmaAttention.Pow2Scale(Scl[1]), sV = MmaAttention.Pow2Scale(Scl[2]);
+        int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
+        // every head its own power-of-two scales (Scl[3h + 0 / 1 / 2] = max |q|, |centred k|, |v| of head h): a head quieter than the others keeps its bits
+        float sQ = MmaAttention.Pow2Scale(Scl[3 * h]), sK = MmaAttention.Pow2Scale(Scl[3 * h + 1]), sV = MmaAttention.Pow2Scale(Scl[3 * h + 2]);
         float sc = 0.22811011491194377f * (1f / sQ) * (1f / sK);
         float outScale = 1f / (16384f * sV);
-        int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
         int tid = Group.IdxX, warp = tid >> 5, lane = tid & 31;
         int g = lane >> 2, t = lane & 3;
         var ksh = SharedMemory.Allocate<uint>(32 * 28);
@@ -1173,10 +1193,11 @@ internal static class MmaAttentionWidths
     /// <summary>MmaAttention.KernelExact at head width 80 (sm_80+). grid = ceil(Nq / 128) * H, group = 256.</summary>
     public static void KernelD80(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
     {
-        float sQ = MmaAttention.Pow2Scale(Scl[0]), sK = MmaAttention.Pow2Scale(Scl[1]), sV = MmaAttention.Pow2Scale(Scl[2]);
+        int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
+        // every head its own power-of-two scales (Scl[3h + 0 / 1 / 2] = max |q|, |centred k|, |v| of head h): a head quieter than the others keeps its bits
+        float sQ = MmaAttention.Pow2Scale(Scl[3 * h]), sK = MmaAttention.Pow2Scale(Scl[3 * h + 1]), sV = MmaAttention.Pow2Scale(Scl[3 * h + 2]);
         float sc = 0.16129820911147802f * (1f / sQ) * (1f / sK);
         float outScale = 1f / (16384f * sV);
-        int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
         int tid = Group.IdxX, warp = tid >> 5, lane = tid & 31;
         int g = lane >> 2, t = lane & 3;
         var ksh = SharedMemory.Allocate<uint>(32 * 44);
@@ -1905,10 +1926,11 @@ internal static class MmaAttentionWidths
     /// <summary>MmaAttention.KernelExact at head width 80 for Turing (sm_75: m16n8k8 only). grid = ceil(Nq / 128) * H, group = 256.</summary>
     public static void KernelD80Sm75(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
     {
-        float sQ = MmaAttention.Pow2Scale(Scl[0]), sK = MmaAttention.Pow2Scale(Scl[1]), sV = MmaAttention.Pow2Scale(Scl[2]);
+        int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
+        // every head its own power-of-two scales (Scl[3h + 0 / 1 / 2] = max |q|, |centred k|, |v| of head h): a head quieter than the others keeps its bits
+        float sQ = MmaAttention.Pow2Scale(Scl[3 * h]), sK = MmaAttention.Pow2Scale(Scl[3 * h + 1]), sV = MmaAttention.Pow2Scale(Scl[3 * h + 2]);
         float sc = 0.16129820911147802f * (1f / sQ) * (1f / sK);
         float outScale = 1f / (16384f * sV);
-        int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
         int tid = Group.IdxX, warp = tid >> 5, lane = tid & 31;
         int g = lane >> 2, t = lane & 3;
         var ksh = SharedMemory.Allocate<uint>(32 * 44);
@@ -3131,10 +3153,11 @@ internal static class MmaAttentionWidths
     /// <summary>MmaAttention.KernelExact at head width 160 (sm_80+). grid = ceil(Nq / 128) * H, group = 256.</summary>
     public static void KernelD160(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
     {
-        float sQ = MmaAttention.Pow2Scale(Scl[0]), sK = MmaAttention.Pow2Scale(Scl[1]), sV = MmaAttention.Pow2Scale(Scl[2]);
+        int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
+        // every head its own power-of-two scales (Scl[3h + 0 / 1 / 2] = max |q|, |centred k|, |v| of head h): a head quieter than the others keeps its bits
+        float sQ = MmaAttention.Pow2Scale(Scl[3 * h]), sK = MmaAttention.Pow2Scale(Scl[3 * h + 1]), sV = MmaAttention.Pow2Scale(Scl[3 * h + 2]);
         float sc = 0.11405505745597189f * (1f / sQ) * (1f / sK);
         float outScale = 1f / (16384f * sV);
-        int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
         int tid = Group.IdxX, warp = tid >> 5, lane = tid & 31;
         int g = lane >> 2, t = lane & 3;
         var ksh = SharedMemory.Allocate<uint>(32 * 84);
@@ -4487,10 +4510,11 @@ internal static class MmaAttentionWidths
     /// <summary>MmaAttention.KernelExact at head width 160 for Turing (sm_75: m16n8k8 only). grid = ceil(Nq / 128) * H, group = 256.</summary>
     public static void KernelD160Sm75(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
     {
-        float sQ = MmaAttention.Pow2Scale(Scl[0]), sK = MmaAttention.Pow2Scale(Scl[1]), sV = MmaAttention.Pow2Scale(Scl[2]);
+        int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
+        // every head its own power-of-two scales (Scl[3h + 0 / 1 / 2] = max |q|, |centred k|, |v| of head h): a head quieter than the others keeps its bits
+        float sQ = MmaAttention.Pow2Scale(Scl[3 * h]), sK = MmaAttention.Pow2Scale(Scl[3 * h + 1]), sV = MmaAttention.Pow2Scale(Scl[3 * h + 2]);
         float sc = 0.11405505745597189f * (1f / sQ) * (1f / sK);
         float outScale = 1f / (16384f * sV);
-        int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
         int tid = Group.IdxX, warp = tid >> 5, lane = tid & 31;
         int g = lane >> 2, t = lane & 3;
         var ksh = SharedMemory.Allocate<uint>(32 * 84);

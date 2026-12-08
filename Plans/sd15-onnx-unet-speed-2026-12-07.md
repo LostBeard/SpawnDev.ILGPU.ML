@@ -115,6 +115,9 @@ The kernel is 88-94%; the setup passes are not the lever. The per-HEAD launch is
 2304 tokens 18. All heads in ONE dispatch (head-major strides in the kernel instead of h * D) fills the card at the low-resolution blocks.
 Red check (pmt-27r): the forced-sm75 GEMM test fails with the sm_80 kernel loaded, as it must.
 
+All heads in one dispatch with per-head scales (run 28 5/0): 8x9216 D40 11.1 -> 9.15 ms (12.9 TFLOP/s), 8x2304 D80 2.72 -> 1.59 (11.2), 8x576 D160
+1.82 -> 0.49 (7.7), 32x9216 D40 44.7 -> 35.4 (13.2). UNet b1 0.30 s (Conv 133, Add 65, attn 53, MatMul 24); b4 1.02 s (Conv 409, Add 211, attn 208).
+
 ## Where the remaining gap to PyTorch fp16 comes from (12-08, measured basis)
 
 PyTorch fp16 runs ONE fp16 MMA per product at fp16 accuracy (~11 bits). Our tensor-core paths run THREE (hi hi + lo hi + hi lo) to keep fp32 accuracy

@@ -22,6 +22,9 @@ Notable changes per release. Pre-stable; API will change between preview drops.
   - Turing (sm_75) variants of that GEMM (m16n8k8, `KernelF16x3GatherSm75` / `SplitKSm75`): RTX 20 cards get the conv / linear path too. Gated forced
     on an sm_89 card with an assertion that no sm_80-only kernel loads (`Conv2DGemm_Fp32Weights_TensorCores_Sm75_MatchesCpuReference`, run 26 7/0).
     Verified on a real RTX 2060 (Lore, local.15): SD 1.5 768 b2 cfg 20 steps 79 s whole run (local.14 123 s, local.11 177 s), pictures clean.
+  - Width TC attention: all heads in ONE dispatch (token-major layout) with PER-HEAD power-of-two scales (`SplitPairsHeads`, Scl[3h..]): a quiet head keeps
+    its bits. SD attentions 8 x 2304 D80 2.72 -> 1.59 ms, 8 x 576 D160 1.82 -> 0.49 ms; UNet attention 75 -> 53 ms (b1), 307 -> 208 ms (b4); call 0.30 s /
+    1.02 s. Oracle adds a 256x-quieter head, per-head relative error (run 28 5/0).
 
 - **ShaderCacheStore: `MaxBytes` 8 -> 32 MB, and every import logs its size and time** (`LastImportBytes`, `LastImportMs`). Lore 12-07: a SpawnGen
   page that used several models had ~14 MB of shaders (393 kernels), so it stored nothing and every visit regenerated all of them. The 8 MB cap guarded
