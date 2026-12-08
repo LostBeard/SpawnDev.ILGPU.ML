@@ -133,6 +133,27 @@ public class FusedLinearOperator : IOnnxOperator, IDisposable
                 $"weight reached the FP32 linear path but is not in ctx.QuantizedWeights — the quantized byte-view map " +
                 "was not wired into this executor.");
 
+        // fp32 weights on a tensor-core card (12-08): Conv2DGemm.LinearF32TensorCores, activations and weights each fp16 hi + lo, three MMAs a step: fp32
+        // accuracy. The SD 1.5 ONNX UNet's FusedLinear nodes were 23% of a 768 call on the kernel below once its attention and convolutions moved. The
+        // weight is [K, N] (what the kernel below reads); the activation runs after, as on the quantized path.
+        if (_registry.ConvGemm.SupportsLinearF32TensorCores(M, K, N))
+        {
+            var outView = output.Data.SubView(0, M * N);
+            _registry.ConvGemm.LinearF32TensorCores(input.Data.SubView(0, M * K), weights.Data.SubView(0, K * N), true, bias.Data.SubView(0, N), outView, M, K, N);
+            int nMN = M * N;
+            switch (activation)
+            {
+                case FusedActivation.None: break;
+                case FusedActivation.ReLU: _registry.ElementWise.ReLUInPlace(outView, nMN); break;
+                case FusedActivation.GELU: _registry.ElementWise.GELUInPlace(outView, nMN); break;
+                case FusedActivation.Sigmoid: _registry.Activations.SigmoidInPlace(outView, nMN); break;
+                case FusedActivation.Tanh: _registry.Activations.TanhInPlace(outView, nMN); break;
+                case FusedActivation.SiLU: _registry.Activations.SiLUInPlace(outView, nMN); break;
+                default: throw new NotSupportedException($"FusedLinear tensor-core path: activation {activation} not supported.");
+            }
+            return;
+        }
+
         _kernel.Forward(
             input.Data.SubView(0, M * K),
             weights.Data.SubView(0, K * N),

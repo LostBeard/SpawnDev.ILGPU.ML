@@ -13,6 +13,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
   - fp32-weight NCHW convolutions (`Conv2DGemm.RunF32TensorCores`, `MmaGemm.KernelF16x3Gather`): activations and weights each fp16 hi + lo at
     power-of-two scales, three MMAs a step; relRMS 1.6e-7 to 2.6e-7 vs float64 (`Conv2DGemm_Fp32Weights_TensorCores_MatchesCpuReference`). sm_80+,
     inC a multiple of 32. 234 -> 152 ms a call. Off: `Conv2DGemm.F32TensorCores` / env CONV_F32_TC=0.
+  - fp32-weight ONNX FusedLinear (`Conv2DGemm.LinearF32TensorCores`): the same kernel as a one-tap gather (row m reads row m), weight [K, N] split to
+    [N, K] hi / lo, the activation applied after (the same erf GELU). relRMS 1.1e-7 to 2.4e-7 (`Linear_Fp32Weights_TensorCores_MatchesCpuReference`); every
+    FusedLinear test passes on the route (run 24 13/0). SD UNet "Add" (FusedLinear) 84 -> 67 ms at b1, 322 -> 209 ms at b4: call 0.34 s / 1.13 s.
+  - Verified on a real RTX 2060 (sm_75, Lore): SD 1.5 768 b2 cfg 20 steps 174 -> 123 s, pictures clean.
 
 - **ShaderCacheStore: `MaxBytes` 8 -> 32 MB, and every import logs its size and time** (`LastImportBytes`, `LastImportMs`). Lore 12-07: a SpawnGen
   page that used several models had ~14 MB of shaders (393 kernels), so it stored nothing and every visit regenerated all of them. The 8 MB cap guarded

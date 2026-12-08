@@ -30,6 +30,45 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 600000)]
     public async Task Conv2DGemm_Fp32Weights_TensorCores_MatchesCpuReference() => await RunTest(accelerator => Conv2DGemmCheck(accelerator, true, tensorCores: true));
 
+    /// <summary>
+    /// The dense fp32-weight linear on the tensor cores (Conv2DGemm.LinearF32TensorCores, 12-08: the ONNX FusedLinear path): y = x W + bias with W [K, N],
+    /// against float64 on the unrounded values, relRMS below 2e-5 (the fp32-activation bound of the convolution tests). Shapes: SD 1.5's GEGLU projection
+    /// (320 -> 2560) at a ragged row count, a 1280-wide square, and a small one crossing no tile. CUDA sm_80+.
+    /// </summary>
+    [TestMethod(Timeout = 600000)]
+    public async Task Linear_Fp32Weights_TensorCores_MatchesCpuReference() => await RunTest(async accelerator =>
+    {
+        using var conv = new Conv2DGemm(accelerator);
+        var cases = new (int M, int K, int N)[] { (150, 320, 2560), (77, 1280, 1280), (9, 64, 40) };
+        var report = new List<string>();
+        var rng = new Random(12);
+        foreach (var (M, K, N) in cases)
+        {
+            if (!conv.SupportsLinearF32TensorCores(M, K, N)) throw new UnsupportedTestException($"no tensor-core linear on {accelerator.AcceleratorType}");
+            var x = new float[M * K]; for (int i = 0; i < x.Length; i++) x[i] = (float)(rng.NextDouble() * 2 - 1);
+            var w = new float[K * N]; for (int i = 0; i < w.Length; i++) w[i] = (float)((rng.NextDouble() * 2 - 1) * 0.05);
+            var b = new float[N]; for (int i = 0; i < N; i++) b[i] = (float)(rng.NextDouble() - 0.5);
+            var want = new double[M * N];
+            for (int m = 0; m < M; m++)
+                for (int n = 0; n < N; n++)
+                {
+                    double acc = b[n];
+                    for (int k = 0; k < K; k++) acc += (double)x[m * K + k] * w[k * N + n];
+                    want[m * N + n] = acc;
+                }
+            using var xb = accelerator.Allocate1D(x); using var wb = accelerator.Allocate1D(w); using var bb = accelerator.Allocate1D(b);
+            using var yb = accelerator.Allocate1D<float>(M * N);
+            conv.LinearF32TensorCores(xb.View, wb.View, true, bb.View, yb.View, M, K, N);
+            var got = await yb.View.CopyToHostAsync();
+            double se = 0, sr = 0; for (int i = 0; i < want.Length; i++) { double d = got[i] - want[i]; se += d * d; sr += want[i] * want[i]; }
+            double rel = Math.Sqrt(se / Math.Max(1e-30, sr));
+            report.Add($"{M}x{K}x{N}: relRMS {rel:E2}");
+            if (!(rel < 2e-5)) throw new Exception($"{M}x{K}x{N}: relRMS {rel:E2}. " + string.Join("; ", report));
+        }
+        Console.WriteLine("[ConvGemm] linear tensor cores: " + string.Join("; ", report));
+        return string.Join("; ", report);
+    });
+
     private async Task<string> Conv2DGemmCheck(Accelerator accelerator, bool f32Weights, bool tensorCores = false)
     {
         using var conv = new Conv2DGemm(accelerator);

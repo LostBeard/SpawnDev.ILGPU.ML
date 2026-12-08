@@ -82,6 +82,10 @@ vs float64 5.4e-8 to 9.2e-7 (portable fp32 1.5e-7 to 1.4e-6), the sm_75 kernels 
 Open: Conv is still 41% (152 ms for ~0.9 TFLOP at b1: the per-call MaxAbs over the activation, the weight split, NCHW <-> NHWC, and no sm_75 variant yet);
 "Add" (the FusedLinear) 23% on the portable kernel: the dense form of KernelF16x3Gather is next; Turing needs the conv's m16n8k8 variant.
 
++ fp32-weight TC FusedLinear (run 24 13/0, same day): b1 0.34 s (Conv 151, attn 75, Add 67, MatMul 24), b4 1.13 s (Conv 417, attn 307, Add 209,
+MatMul 82). 5.2x off PyTorch fp16 at b1, 4.4x at b4. Next levers: Conv's per-call overhead (MaxAbs over the activation, the weight split, NCHW <-> NHWC
+copies around every conv), the attention at b4 (307 ms: per-head setup passes), the GEMM's sm_75 (m16n8k8) variant for Turing.
+
 Lore's RTX 2060 (REAL sm_75), local.14, SD 1.5 768 b2 cfg 20 steps on CUDA: 123 s whole run incl. ~30 s load (ML_MMA_WIDTHS=0: 174 s; local.11:
 177 s), ~4.6 s a step vs ~7.2; both pictures clean, the first the same composition as local.11's. (local.13 failed there: the sm_80 SplitPairs was
 loaded on the Turing path; fixed 996ddf42, and the test now asserts no sm_80 kernel loads on a forced Turing run.)

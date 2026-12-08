@@ -172,6 +172,57 @@ public sealed class Conv2DGemm : IDisposable
         FromNhwc<T>(on, y, outC, outHW, M * outC);
     }
 
+    /// <summary>True when <see cref="LinearF32TensorCores"/> takes a dense y[M,N] = x[M,K] W + bias: CUDA sm_80+, K a multiple of 32, N even.</summary>
+    public bool SupportsLinearF32TensorCores(int M, int K, int N)
+        => Enabled && F32TensorCores && SuspendCount == 0 && DiTKernels.EnableTensorCores && CudaCaps.TensorCores(_acc)
+           && K % MmaGemm.BK == 0 && N >= 8 && (N & 1) == 0 && (long)M * 27 < int.MaxValue && (long)M * K < int.MaxValue && (long)M * N < int.MaxValue && (long)K * N < int.MaxValue;
+
+    private MemoryBuffer1D<int, Stride1D.Dense>? _rowTable;
+    private int _rowTableRows;
+    private Action<Index1D, IV>? _rowTableKernel;
+    private Action<Index1D, FV, HV, HV, ArrayView1D<uint, Stride1D.Dense>, int, int, int>? _tcSplitLinear;
+    private static void RowTableImpl(Index1D m, IV nbr) => nbr[(long)m.X * 27] = m.X;
+    // w -> fp16 hi / lo [N][K] of w * Pow2Scale(scl[1]); kn != 0: w is [K][N] (ONNX MatMul's), else already [N][K]
+    private static void SplitLinearImpl(Index1D idx, FV src, HV hi, HV lo, ArrayView1D<uint, Stride1D.Dense> scl, int K, int N, int kn)
+    {
+        int k = idx % K, n = idx / K;
+        float v = src[kn != 0 ? (long)k * N + n : (long)idx.X] * MmaAttention.Pow2Scale(scl[1]);
+        float h = R16(v);
+        hi[idx] = (global::ILGPU.Half)h;
+        lo[idx] = (global::ILGPU.Half)(v - h);
+    }
+
+    /// <summary>
+    /// y[M,N] = x[M,K] W + bias on the tensor cores at fp32 accuracy (12-08: the SD 1.5 ONNX UNet's FusedLinear nodes, 23% of a call on the portable kernel
+    /// once its attention and convolutions moved): <see cref="RunF32TensorCores{T}"/>'s kernel (MmaGemm.KernelF16x3Gather) as a one-tap gather in which row m
+    /// reads row m. <paramref name="weightKN"/>: W is [K, N] (ONNX MatMul / FusedLinear), else [N, K]. No activation: the caller applies it. Needs
+    /// <see cref="SupportsLinearF32TensorCores"/>.
+    /// </summary>
+    public void LinearF32TensorCores(FV x, FV w, bool weightKN, FV bias, FV y, int M, int K, int N)
+    {
+        long nW = (long)K * N;
+        var hi = Grow(ref _wPerm, nW).View.SubView(0, nW); var lo = Grow(ref _wLo, nW).View.SubView(0, nW);
+        _tcScl ??= _acc.Allocate1D<uint>(4);
+        _tcDummy ??= _acc.Allocate1D<float>(4);
+        if (_rowTable == null || _rowTableRows < M)
+        {
+            Grow(ref _rowTable, (long)M * 27);
+            _rowTableKernel ??= _acc.LoadAutoGroupedStreamKernel<Index1D, IV>(RowTableImpl);
+            _rowTableKernel(M, _rowTable!.View);
+            _rowTableRows = M;
+        }
+        _tcMaxAbs ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int, int>(MmaAttention.MaxAbs);
+        _tcScl.MemSetToZero();
+        _tcMaxAbs(MmaAttention.MaxAbsThreads, x, _tcDummy.View, _tcScl.View, 0, M, K, 0, K, 0);
+        _tcMaxAbs(MmaAttention.MaxAbsThreads, w, _tcDummy.View, _tcScl.View, 1, K, N, 0, N, 0);
+        _tcSplitLinear ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, HV, HV, ArrayView1D<uint, Stride1D.Dense>, int, int, int>(SplitLinearImpl);
+        _tcSplitLinear((int)nW, w, hi, lo, _tcScl.View, K, N, weightKN ? 1 : 0);
+        _tcConv ??= _acc.LoadStreamKernel<ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF16x3Gather);
+        int tiles = ((M + MmaGemm.BM - 1) / MmaGemm.BM) * ((N + MmaGemm.BN - 1) / MmaGemm.BN);
+        _tcConv(new KernelConfig(tiles, MmaGemm.Threads), x.Cast<float, F4>(), hi.Cast<global::ILGPU.Half, U4>(), lo.Cast<global::ILGPU.Half, U4>(), bias, y, _rowTable!.View, _tcScl.View,
+            M, K, N, K, 1);
+    }
+
     // fp32 weight [co][ci][taps] -> two fp16 weights [co][taps][ci]: hi = half(w), lo = half((w - hi) * 2048); hi + lo / 2048 carries 22 bits of the mantissa
     private Action<Index1D, FV, HV, HV, int, int>? _splitKernel;
     private static void SplitImpl(Index1D idx, FV src, HV hi, HV lo, int cin, int taps)
@@ -284,8 +335,8 @@ public sealed class Conv2DGemm : IDisposable
     {
         foreach (var r in _retired) r.Dispose();
         _retired.Clear();
-        _xNhwc?.Dispose(); _oNhwc?.Dispose(); _table?.Dispose(); _wPerm?.Dispose(); _biasHalf?.Dispose(); _wLo?.Dispose(); _oLo?.Dispose(); _tcScl?.Dispose(); _tcDummy?.Dispose();
-        _tcScl = null; _tcDummy = null;
+        _xNhwc?.Dispose(); _oNhwc?.Dispose(); _table?.Dispose(); _wPerm?.Dispose(); _biasHalf?.Dispose(); _wLo?.Dispose(); _oLo?.Dispose(); _tcScl?.Dispose(); _tcDummy?.Dispose(); _rowTable?.Dispose();
+        _tcScl = null; _tcDummy = null; _rowTable = null; _rowTableRows = 0;
         _xNhwc = _oNhwc = null; _table = null; _wPerm = _biasHalf = _wLo = null; _oLo = null;
     }
 }
