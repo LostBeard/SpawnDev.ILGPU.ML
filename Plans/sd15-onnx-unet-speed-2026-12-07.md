@@ -140,6 +140,9 @@ Per-shape A/B (Lore, local.22, Use3x3PatchKernel off -> on, the same 49 3x3 conv
 (the 128x128 implicit GEMM already runs the 3x3s about as fast as a staged patch there); run 37's 1.6-2.2x conv/linear gap was the 4070's WebGPU (its 320 96^2
 large conv at 0.66-0.87 TFLOP/s looks pathological on that card alone; open, low priority: Chrome users on Ada would see it). The 2060's next browser levers are
 elsewhere: the conv's per-FMA rate itself (~2.2 TFLOP/s of ~6.5) and D40 attention (267 ms).
+D40 shape sweep on the 2060 (Lore): 8 lanes x 4 queries 310 ms, 4 x 2 267 ms (committed), 2 x 1 451 ms (local.23, discarded: +69%; call 1223 ms). Fewer queries
+a thread loses more K/V-load reuse than the shuffles save, so the shape is at its optimum among the 128-query-a-group shapes; further D40 gains need a different
+structure (more queries a thread with fewer lanes would raise QueriesPerGroup: a host change).
 
 ## Browser track: Chrome WebGPU on Lore's RTX 2060 (12-08, local.16; no subgroup-matrix there, so no tensor cores)
 
