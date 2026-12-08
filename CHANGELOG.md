@@ -2,6 +2,8 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## Unreleased
+
 ## 5.8.59
 
 SD 1.5 768 x 768: one UNet call on an RTX 4070 (CUDA) 0.69 -> 0.29 s at batch 1, 2.69 -> 0.99 s at batch 4; a 20-step batch-2 run on an RTX 2060 (CUDA; 5.8.58 ran
