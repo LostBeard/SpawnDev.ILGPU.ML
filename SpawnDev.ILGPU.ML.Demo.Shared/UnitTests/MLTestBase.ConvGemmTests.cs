@@ -30,6 +30,34 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 600000)]
     public async Task Conv2DGemm_Fp32Weights_TensorCores_MatchesCpuReference() => await RunTest(accelerator => Conv2DGemmCheck(accelerator, true, tensorCores: true));
 
+    /// <summary>The same with the GEMM split three ways along K (Conv2DGemm.ForceKSplits: the low-resolution SD blocks' split-K path, partials reduced in
+    /// split order with the bias): the same bound.</summary>
+    [TestMethod(Timeout = 600000)]
+    public async Task Conv2DGemm_Fp32Weights_TensorCores_SplitK_MatchesCpuReference() => await RunTest(async accelerator =>
+    {
+        int saved = Conv2DGemm.ForceKSplits;
+        Conv2DGemm.ForceKSplits = 3;
+        try { return await Conv2DGemmCheck(accelerator, true, tensorCores: true); }
+        finally { Conv2DGemm.ForceKSplits = saved; }
+    });
+
+    /// <summary>The Turing (sm_75, m16n8k8) kernels, forced on any tensor-core card, unsplit and split: the same bound, and no sm_80-only kernel may be loaded
+    /// (an RTX 20 card's driver JIT rejects their PTX; the sm_89 JIT accepts it, which is how local.13's attention shipped one).</summary>
+    [TestMethod(Timeout = 600000)]
+    public async Task Conv2DGemm_Fp32Weights_TensorCores_Sm75_MatchesCpuReference() => await RunTest(async accelerator =>
+    {
+        bool saved75 = Conv2DGemm.ForceSm75; int savedSplits = Conv2DGemm.ForceKSplits;
+        Conv2DGemm.ForceSm75 = true;
+        try
+        {
+            var r1 = await Conv2DGemmCheck(accelerator, true, tensorCores: true, assertNoSm80: true);
+            Conv2DGemm.ForceKSplits = 3;
+            var r2 = await Conv2DGemmCheck(accelerator, true, tensorCores: true, assertNoSm80: true);
+            return r1 + "; split 3: " + r2;
+        }
+        finally { Conv2DGemm.ForceSm75 = saved75; Conv2DGemm.ForceKSplits = savedSplits; }
+    });
+
     /// <summary>
     /// The dense fp32-weight linear on the tensor cores (Conv2DGemm.LinearF32TensorCores, 12-08: the ONNX FusedLinear path): y = x W + bias with W [K, N],
     /// against float64 on the unrounded values, relRMS below 2e-5 (the fp32-activation bound of the convolution tests). Shapes: SD 1.5's GEGLU projection
@@ -42,8 +70,13 @@ public abstract partial class MLTestBase
         var cases = new (int M, int K, int N)[] { (150, 320, 2560), (77, 1280, 1280), (9, 64, 40) };
         var report = new List<string>();
         var rng = new Random(12);
+        int savedSplits = Conv2DGemm.ForceKSplits;
+        try
+        {
+        foreach (int forced in new[] { 0, 3 })      // 0: the chosen split (none at these sizes on a big card), 3: the split-K path
         foreach (var (M, K, N) in cases)
         {
+            Conv2DGemm.ForceKSplits = forced;
             if (!conv.SupportsLinearF32TensorCores(M, K, N)) throw new UnsupportedTestException($"no tensor-core linear on {accelerator.AcceleratorType}");
             var x = new float[M * K]; for (int i = 0; i < x.Length; i++) x[i] = (float)(rng.NextDouble() * 2 - 1);
             var w = new float[K * N]; for (int i = 0; i < w.Length; i++) w[i] = (float)((rng.NextDouble() * 2 - 1) * 0.05);
@@ -62,14 +95,16 @@ public abstract partial class MLTestBase
             var got = await yb.View.CopyToHostAsync();
             double se = 0, sr = 0; for (int i = 0; i < want.Length; i++) { double d = got[i] - want[i]; se += d * d; sr += want[i] * want[i]; }
             double rel = Math.Sqrt(se / Math.Max(1e-30, sr));
-            report.Add($"{M}x{K}x{N}: relRMS {rel:E2}");
+            report.Add($"{M}x{K}x{N}{(forced > 0 ? $" split {forced}" : "")}: relRMS {rel:E2}");
             if (!(rel < 2e-5)) throw new Exception($"{M}x{K}x{N}: relRMS {rel:E2}. " + string.Join("; ", report));
         }
+        }
+        finally { Conv2DGemm.ForceKSplits = savedSplits; }
         Console.WriteLine("[ConvGemm] linear tensor cores: " + string.Join("; ", report));
         return string.Join("; ", report);
     });
 
-    private async Task<string> Conv2DGemmCheck(Accelerator accelerator, bool f32Weights, bool tensorCores = false)
+    private async Task<string> Conv2DGemmCheck(Accelerator accelerator, bool f32Weights, bool tensorCores = false, bool assertNoSm80 = false)
     {
         using var conv = new Conv2DGemm(accelerator);
         var cases = new (string Name, int N, int C, int H, int W, int O, int KH, int KW, int SH, int SW, int PT, int PL, int PB, int PR, int DH, int DW)[]
@@ -149,6 +184,7 @@ public abstract partial class MLTestBase
             }
         }
         if (ran == 0) throw new UnsupportedTestException($"no GEMM path for these convolutions on {accelerator.AcceleratorType}");
+        if (assertNoSm80 && conv.LoadedSm80Kernels) throw new Exception("the forced sm_75 path loaded an sm_80-only kernel");
         Console.WriteLine($"[ConvGemm] {(tensorCores ? "tensor cores " : "")}{(f32Weights ? "fp32 weights " : "")}{accelerator.AcceleratorType}: {string.Join("; ", report)}");
         return $"{ran} convolutions";
     }

@@ -99,12 +99,12 @@ public sealed class Conv2DGemm : IDisposable
     }
 
     /// <summary>
-    /// True when <see cref="RunF32TensorCores{T}"/> takes this fp32-weight convolution: CUDA sm_80+ (<see cref="CudaCaps.TensorCores"/>), inC a multiple of the
+    /// True when <see cref="RunF32TensorCores{T}"/> takes this fp32-weight convolution: CUDA sm_75+ (<see cref="CudaCaps.TuringTensorCores"/>: m16n8k8 kernels on Turing), inC a multiple of the
     /// tensor-core K tile (32: a tile never straddles a tap), and the shapes of <see cref="Supports"/>. Off with <see cref="F32TensorCores"/> = false.
     /// </summary>
     public bool SupportsF32TensorCores(int batch, int inC, int inH, int inW, int outC, int kH, int kW, int outH, int outW)
     {
-        if (!Enabled || !F32TensorCores || SuspendCount > 0 || !DiTKernels.EnableTensorCores || !CudaCaps.TensorCores(_acc)) return false;
+        if (!Enabled || !F32TensorCores || SuspendCount > 0 || !DiTKernels.EnableTensorCores || !CudaCaps.TuringTensorCores(_acc)) return false;
         int taps = kH * kW;
         if (taps < 1 || taps > 27 || inC % MmaGemm.BK != 0 || outC < 8 || (outC & 1) != 0) return false;
         long M = (long)batch * outH * outW, rows = (long)batch * inH * inW;
@@ -183,21 +183,70 @@ public sealed class Conv2DGemm : IDisposable
         _tcSplit ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, HV, HV, ArrayView1D<uint, Stride1D.Dense>, int, int>(SplitScaledImpl);
         _tcSplit((int)nW, w, hi, lo, _tcScl.View, inC, taps);
         Phase("split");
-        _tcConv ??= _acc.LoadStreamKernel<ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF16x3Gather);
-        int tiles = ((M + MmaGemm.BM - 1) / MmaGemm.BM) * ((outC + MmaGemm.BN - 1) / MmaGemm.BN);
-        _tcConv(new KernelConfig(tiles, MmaGemm.Threads), xn.Cast<float, F4>(), hi.Cast<global::ILGPU.Half, U4>(), lo.Cast<global::ILGPU.Half, U4>(), bias, on, table, _tcScl.View,
-            M, K, outC, inC, 1);
+        X3Gemm(xn.Cast<float, F4>(), hi.Cast<global::ILGPU.Half, U4>(), lo.Cast<global::ILGPU.Half, U4>(), bias, on, table, M, K, outC, inC);
         Phase("gemm");
         FromNhwc<T>(on, y, outC, outHW, M * outC);
         Phase("fromNhwc");
     }
 
-    /// <summary>True when <see cref="LinearF32TensorCores"/> takes a dense y[M,N] = x[M,K] W + bias: CUDA sm_80+, K a multiple of 32, N even.</summary>
+    /// <summary>True when <see cref="LinearF32TensorCores"/> takes a dense y[M,N] = x[M,K] W + bias: CUDA sm_75+, K a multiple of 32, N even.</summary>
     public bool SupportsLinearF32TensorCores(int M, int K, int N)
-        => Enabled && F32TensorCores && SuspendCount == 0 && DiTKernels.EnableTensorCores && CudaCaps.TensorCores(_acc)
+        => Enabled && F32TensorCores && SuspendCount == 0 && DiTKernels.EnableTensorCores && CudaCaps.TuringTensorCores(_acc)
            && K % MmaGemm.BK == 0 && N >= 8 && (N & 1) == 0 && (long)M * 27 < int.MaxValue && (long)M * K < int.MaxValue && (long)M * N < int.MaxValue && (long)K * N < int.MaxValue;
 
     private MemoryBuffer1D<int, Stride1D.Dense>? _rowTable;
+    private MemoryBuffer1D<float, Stride1D.Dense>? _partials;
+    private Action<KernelConfig, ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>? _tcConvSplit;
+    private Action<Index1D, FV, FV, FV, int, int, int>? _reduceSplits;
+    /// <summary>Tests: force the K split of the tensor-core GEMM (0 = choose from the SM count, 1 = never split).</summary>
+    internal static int ForceKSplits;
+    /// <summary>Tests: run the Turing (m16n8k8) kernels on an sm_80+ card too, so their arithmetic is gated where no RTX 20 card is.</summary>
+    internal static bool ForceSm75;
+    private Action<KernelConfig, ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>? _tcConvSm75;
+    private Action<KernelConfig, ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>? _tcConvSplitSm75;
+    /// <summary>Tests: whether an sm_80-only GEMM kernel was loaded (a Turing run must load none: its driver JIT rejects their PTX; Lore 12-08, local.13).</summary>
+    internal bool LoadedSm80Kernels => _tcConv != null || _tcConvSplit != null;
+    private static void ReduceSplitsImpl(Index1D idx, FV part, FV bias, FV y, int MN, int N, int splits)
+    {
+        float v = bias[idx % N];
+        for (int s = 0; s < splits; s++) v += part[(long)s * MN + idx];      // split order: deterministic
+        y[idx] = v;
+    }
+
+    // the K split for a tensor-core GEMM of `tiles` output tiles: enough groups for two per SM where the tiles alone are fewer, each split at least
+    // 8 K tiles (below that the partials' traffic outweighs the gain); kChunk a multiple of BK
+    private (int Splits, int KChunk) KSplit(int tiles, int K)
+    {
+        int kTiles = (K + MmaGemm.BK - 1) / MmaGemm.BK;
+        int want = ForceKSplits > 0 ? ForceKSplits : (tiles >= 2 * _acc.NumMultiprocessors ? 1 : (2 * _acc.NumMultiprocessors + tiles - 1) / tiles);
+        int splits = Math.Max(1, Math.Min(want, ForceKSplits > 0 ? kTiles : kTiles / 8));
+        int chunk = (kTiles + splits - 1) / splits * MmaGemm.BK;
+        return ((K + chunk - 1) / chunk, chunk);
+    }
+
+    // C = A W (+ bias) on KernelF16x3Gather, split along K when the tiles are too few (partials in _partials, reduced in split order with the bias)
+    private void X3Gemm(ArrayView1D<F4, Stride1D.Dense> a, ArrayView1D<U4, Stride1D.Dense> wh, ArrayView1D<U4, Stride1D.Dense> wl, FV bias, FV c, IV table, int M, int K, int N, int cin)
+    {
+        int tiles = ((M + MmaGemm.BM - 1) / MmaGemm.BM) * ((N + MmaGemm.BN - 1) / MmaGemm.BN);
+        var (splits, kChunk) = KSplit(tiles, K);
+        bool sm75 = ForceSm75 || !CudaCaps.TensorCores(_acc);
+        if (splits <= 1)
+        {
+            var k = sm75
+                ? (_tcConvSm75 ??= _acc.LoadStreamKernel<ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF16x3GatherSm75))
+                : (_tcConv ??= _acc.LoadStreamKernel<ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF16x3Gather));
+            k(new KernelConfig(tiles, MmaGemm.Threads), a, wh, wl, bias, c, table, _tcScl!.View, M, K, N, cin, 1);
+            return;
+        }
+        long mn = (long)M * N;
+        var part = Grow(ref _partials, splits * mn).View;
+        var ks = sm75
+            ? (_tcConvSplitSm75 ??= _acc.LoadStreamKernel<ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF16x3GatherSplitKSm75))
+            : (_tcConvSplit ??= _acc.LoadStreamKernel<ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF16x3GatherSplitK));
+        ks(new KernelConfig(tiles * splits, MmaGemm.Threads), a, wh, wl, part, table, _tcScl!.View, M, K, N, cin, kChunk);
+        _reduceSplits ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, int, int, int>(ReduceSplitsImpl);
+        _reduceSplits((int)mn, part, bias, c, (int)mn, N, splits);
+    }
     private int _rowTableRows;
     private Action<Index1D, IV>? _rowTableKernel;
     private Action<Index1D, FV, HV, HV, ArrayView1D<uint, Stride1D.Dense>, int, int, int>? _tcSplitLinear;
@@ -237,10 +286,7 @@ public sealed class Conv2DGemm : IDisposable
         _tcMaxAbs(MmaAttention.MaxAbsThreads, w, _tcDummy.View, _tcScl.View, 1, K, N, 0, N, 0);
         _tcSplitLinear ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, HV, HV, ArrayView1D<uint, Stride1D.Dense>, int, int, int>(SplitLinearImpl);
         _tcSplitLinear((int)nW, w, hi, lo, _tcScl.View, K, N, weightKN ? 1 : 0);
-        _tcConv ??= _acc.LoadStreamKernel<ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF16x3Gather);
-        int tiles = ((M + MmaGemm.BM - 1) / MmaGemm.BM) * ((N + MmaGemm.BN - 1) / MmaGemm.BN);
-        _tcConv(new KernelConfig(tiles, MmaGemm.Threads), x.Cast<float, F4>(), hi.Cast<global::ILGPU.Half, U4>(), lo.Cast<global::ILGPU.Half, U4>(), bias, y, _rowTable!.View, _tcScl.View,
-            M, K, N, K, 1);
+        X3Gemm(x.Cast<float, F4>(), hi.Cast<global::ILGPU.Half, U4>(), lo.Cast<global::ILGPU.Half, U4>(), bias, y, _rowTable!.View, M, K, N, K);
     }
 
     // fp32 weight [co][ci][taps] -> two fp16 weights [co][taps][ci]: hi = half(w), lo = half((w - hi) * 2048); hi + lo / 2048 carries 22 bits of the mantissa
@@ -355,8 +401,8 @@ public sealed class Conv2DGemm : IDisposable
     {
         foreach (var r in _retired) r.Dispose();
         _retired.Clear();
-        _xNhwc?.Dispose(); _oNhwc?.Dispose(); _table?.Dispose(); _wPerm?.Dispose(); _biasHalf?.Dispose(); _wLo?.Dispose(); _oLo?.Dispose(); _tcScl?.Dispose(); _tcDummy?.Dispose(); _rowTable?.Dispose();
-        _tcScl = null; _tcDummy = null; _rowTable = null; _rowTableRows = 0;
+        _xNhwc?.Dispose(); _oNhwc?.Dispose(); _table?.Dispose(); _wPerm?.Dispose(); _biasHalf?.Dispose(); _wLo?.Dispose(); _oLo?.Dispose(); _tcScl?.Dispose(); _tcDummy?.Dispose(); _rowTable?.Dispose(); _partials?.Dispose();
+        _tcScl = null; _tcDummy = null; _rowTable = null; _partials = null; _rowTableRows = 0;
         _xNhwc = _oNhwc = null; _table = null; _wPerm = _biasHalf = _wLo = null; _oLo = null;
     }
 }

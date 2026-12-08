@@ -1566,7 +1566,7 @@ kernel_packed_v6("F16", swiglu=True)
 kernel_packed_v6("F16", splitk=True)
 kernel_packed_v6("F16", splitk=True, small=True)
 kernel_packed_v6("Bf16", epi=True)
-def kernel_x3_gather():
+def kernel_x3_gather(splitk=False, sm75=False):
     """KernelF16x3Gather (2026-12-08): the implicit-GEMM convolution (Gather A source, 27-stride tap table) at fp32 accuracy for fp32 WEIGHTS: the
     activations staged as fp16 hi + lo at the power-of-two scale sA (KernelF16x2Dense's split), the weight pre-split by the host's split pass into fp16
     hi (Wh) and lo (Wl) words at its own power-of-two scale sW (already applied), and three MMAs a k16 step and tile: Ah Wh from zero, + Al Wh, + Ah Wl,
@@ -1575,15 +1575,35 @@ def kernel_x3_gather():
     than the fp16-weight export's tensor-core convs, the UNet's convs 33% of a call); PyTorch fp16 is 10.6x faster on the same card. Shared: four
     128 x 20-word tiles (40 KB)."""
     mma = "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};"
-    w("    /// <summary>The Gather convolution at fp32 accuracy for an fp32 weight: fp16 hi + lo activations (scale from Scl[0] = max|A|) and the weight's fp16 hi / lo")
-    w("    /// words (Wh, Wl, pre-scaled by the scale of Scl[1] = max|W|; [N][K] like Wu), three MMAs a step. grid / group as KernelF16Gather; fp32 bias.</summary>")
-    w("    public static void KernelF16x3Gather(F4V A, U4V Wh, U4V Wl, FV bias, FV C, IV nbr, UV Scl, int M, int K, int N, int cin, int hasBias)")
+    # sm_75 (Turing): m16n8k8 only, and no cvt.rn.f16x2.f32. A k16 step is two k8 steps: A (a0, a1) with b0, then A (a2, a3) with b1 (the fragments
+    # of m16n8k16 are those of two m16n8k8); each k8 step runs its own three MMAs from zero and its own fp32 add.
+    mma8 = "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};"
+    sfx = "Sm75" if sm75 else ""
+    pack = "PackF16Sm75" if sm75 else "PackF16"
+    if splitk:
+        w("    /// <summary>KernelF16x3Gather split along K (12-08: the SD UNet's 24^2 / 12^2 convolutions had 50 / 20 output tiles for 46 SMs): group s of a tile")
+        w("    /// covers k in [s kChunk, min(K, (s + 1) kChunk)) (kChunk a multiple of BK) and writes its scaled partial sum, no bias, to C[s M N + m N + n];")
+        w("    /// grid = tiles * splits (the split index is the slow one). The caller adds the partials in split order plus the bias: deterministic.</summary>")
+        w(f"    public static void KernelF16x3GatherSplitK{sfx}(F4V A, U4V Wh, U4V Wl, FV C, IV nbr, UV Scl, int M, int K, int N, int cin, int kChunk)")
+    else:
+        w("    /// <summary>The Gather convolution at fp32 accuracy for an fp32 weight: fp16 hi + lo activations (scale from Scl[0] = max|A|) and the weight's fp16 hi / lo")
+        w("    /// words (Wh, Wl, pre-scaled by the scale of Scl[1] = max|W|; [N][K] like Wu), three MMAs a step. grid / group as KernelF16Gather; fp32 bias.</summary>")
+        w(f"    public static void KernelF16x3Gather{sfx}(F4V A, U4V Wh, U4V Wl, FV bias, FV C, IV nbr, UV Scl, int M, int K, int N, int cin, int hasBias)")
     w("    {")
     w("        float sA = MmaAttention.Pow2Scale(Scl[0]), sW = MmaAttention.Pow2Scale(Scl[1]);")
     w("        float outScale = (1f / sA) * (1f / sW);")
     w("        int numTilesN = (N + BN - 1) / BN;")
-    w("        int tileRow = Grid.IdxX / numTilesN;")
-    w("        int tileCol = Grid.IdxX % numTilesN;")
+    if splitk:
+        w("        int numTiles = ((M + BM - 1) / BM) * numTilesN;")
+        w("        int split = Grid.IdxX / numTiles, tileIdx = Grid.IdxX % numTiles;")
+        w("        int kBegin = split * kChunk, kEnd = kBegin + kChunk < K ? kBegin + kChunk : K;")
+        w("        int tileRow = tileIdx / numTilesN;")
+        w("        int tileCol = tileIdx % numTilesN;")
+        w("        long cOff = (long)split * M * N;")
+    else:
+        w("        int kBegin = 0, kEnd = K;")
+        w("        int tileRow = Grid.IdxX / numTilesN;")
+        w("        int tileCol = Grid.IdxX % numTilesN;")
     w("        int tid = Group.IdxX;")
     w("        int warp = tid >> 5, lane = tid & 31;")
     w("        int g = lane >> 2, t = lane & 3;")
@@ -1613,20 +1633,20 @@ def kernel_x3_gather():
             lines.append(f"pbh{i} = bOk{i} != 0 ? Wh[bBase{i} + (({kt_expr}) >> 3)] : default(U4); pbl{i} = bOk{i} != 0 ? Wl[bBase{i} + (({kt_expr}) >> 3)] : default(U4);")
         return lines
     w("        {")
-    for l in load("0"):
+    for l in load("kBegin"):
         w("            " + l)
     w("        }")
-    w("        for (int kt = 0; kt < K; kt += BK)")
+    w("        for (int kt = kBegin; kt < kEnd; kt += BK)")
     w("        {")
     for i in range(4):
         for (half, x, y) in ((0, "X", "Y"), (1, "Z", "W")):
             idx = f"(arow + {32 * i}) * RowWords + a4 * 2 + {half}"
-            w(f"            {{ float x0 = pa{i}.{x} * sA, x1 = pa{i}.{y} * sA; float h0 = R16(x0), h1 = R16(x1); aS[{idx}] = PackF16(h0, h1); aL[{idx}] = PackF16(x0 - h0, x1 - h1); }}")
+            w(f"            {{ float x0 = pa{i}.{x} * sA, x1 = pa{i}.{y} * sA; float h0 = R16(x0), h1 = R16(x1); aS[{idx}] = {pack}(h0, h1); aL[{idx}] = {pack}(x0 - h0, x1 - h1); }}")
     for i in range(2):
         for j, c in enumerate("XYZW"):
             w(f"            bS[(brow + {64 * i}) * RowWords + b4 * 4 + {j}] = pbh{i}.{c}; bL[(brow + {64 * i}) * RowWords + b4 * 4 + {j}] = pbl{i}.{c};")
     w("            Group.Barrier();")
-    w("            if (kt + BK < K)")
+    w("            if (kt + BK < kEnd)")
     w("            {")
     for l in load("kt + BK"):
         w("                " + l)
@@ -1646,6 +1666,18 @@ def kernel_x3_gather():
             w(f"                uint a{sfx}{mt}3 = {src}[ar{mt} + 8 * RowWords + 4];")
     for mt in range(MT):
         for nt in range(NT):
+            if sm75:
+                for (a0, a1, bi) in (("0", "1", "0"), ("2", "3", "1")):
+                    w("                {")
+                    w(f'                CudaAsm.Emit("{mma8}",')
+                    w(f"                    out float e0, out float e1, out float e2, out float e3, ah{mt}{a0}, ah{mt}{a1}, bh{nt}{bi}, 0f, 0f, 0f, 0f);")
+                    w(f'                CudaAsm.Emit("{mma8}",')
+                    w(f"                    out float f0, out float f1, out float f2, out float f3, al{mt}{a0}, al{mt}{a1}, bh{nt}{bi}, e0, e1, e2, e3);")
+                    w(f'                CudaAsm.Emit("{mma8}",')
+                    w(f"                    out float d0, out float d1, out float d2, out float d3, ah{mt}{a0}, ah{mt}{a1}, bl{nt}{bi}, f0, f1, f2, f3);")
+                    w(f"                c{mt}{nt}0 += d0; c{mt}{nt}1 += d1; c{mt}{nt}2 += d2; c{mt}{nt}3 += d3;")
+                    w("                }")
+                continue
             w("                {")
             w(f'                CudaAsm.Emit("{mma}",')
             w(f"                    out float e0, out float e1, out float e2, out float e3, ah{mt}0, ah{mt}1, ah{mt}2, ah{mt}3, bh{nt}0, bh{nt}1, 0f, 0f, 0f, 0f);")
@@ -1663,14 +1695,18 @@ def kernel_x3_gather():
             w("        {")
             w(f"            int m0 = tileRow * BM + wm * 64 + {mt * 16} + g, m1 = m0 + 8;")
             w(f"            int n0 = tileCol * BN + wn * 32 + {nt * 8} + 2 * t, n1 = n0 + 1;")
-            w("            float bias0 = 0f, bias1 = 0f;")
-            w("            if (hasBias != 0) { if (n0 < N) bias0 = bias[n0]; if (n1 < N) bias1 = bias[n1]; }")
+            if not splitk:
+                w("            float bias0 = 0f, bias1 = 0f;")
+                w("            if (hasBias != 0) { if (n0 < N) bias0 = bias[n0]; if (n1 < N) bias1 = bias[n1]; }")
             for (mrow, ci0, ci1) in (("m0", 0, 1), ("m1", 2, 3)):
                 w(f"            if ({mrow} < M)")
                 w("            {")
                 for (ncol, ci) in (("n0", ci0), ("n1", ci1)):
-                    b = "bias0" if ncol == "n0" else "bias1"
-                    w(f"                if ({ncol} < N) C[(long){mrow} * N + {ncol}] = c{mt}{nt}{ci} * outScale + {b};")
+                    if splitk:
+                        w(f"                if ({ncol} < N) C[cOff + (long){mrow} * N + {ncol}] = c{mt}{nt}{ci} * outScale;")
+                    else:
+                        b = "bias0" if ncol == "n0" else "bias1"
+                        w(f"                if ({ncol} < N) C[(long){mrow} * N + {ncol}] = c{mt}{nt}{ci} * outScale + {b};")
                 w("            }")
             w("        }")
     w("    }")
@@ -1678,6 +1714,9 @@ def kernel_x3_gather():
 
 
 kernel_x3_gather()
+kernel_x3_gather(splitk=True)
+kernel_x3_gather(sm75=True)
+kernel_x3_gather(splitk=True, sm75=True)
 w("    // silu(g) u for two columns, rounded to f16 and packed (low half = the first): ActivationKernels.SwiGLUImpl's expression, PackA16Impl's rounding")
 w("    private static uint SwiPack(float g0, float u0, float g1, float u1)")
 w("    {")

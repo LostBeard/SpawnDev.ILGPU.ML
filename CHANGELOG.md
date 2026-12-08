@@ -17,6 +17,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
     [N, K] hi / lo, the activation applied after (the same erf GELU). relRMS 1.1e-7 to 2.4e-7 (`Linear_Fp32Weights_TensorCores_MatchesCpuReference`); every
     FusedLinear test passes on the route (run 24 13/0). SD UNet "Add" (FusedLinear) 84 -> 67 ms at b1, 322 -> 209 ms at b4: call 0.34 s / 1.13 s.
   - Verified on a real RTX 2060 (sm_75, Lore): SD 1.5 768 b2 cfg 20 steps 174 -> 123 s, pictures clean.
+  - The fp32-weight conv / linear GEMM split along K where its output tiles are fewer than two per SM (`KernelF16x3GatherSplitK`, partials added in
+    split order with the bias: deterministic): the SD UNet's 24^2 / 12^2 convs 2.53 -> 1.98 / 1.37 -> 0.74 ms; Conv 151 -> 133 ms a b1 call (0.32 s).
+  - Turing (sm_75) variants of that GEMM (m16n8k8, `KernelF16x3GatherSm75` / `SplitKSm75`): RTX 20 cards get the conv / linear path too. Gated forced
+    on an sm_89 card with an assertion that no sm_80-only kernel loads (`Conv2DGemm_Fp32Weights_TensorCores_Sm75_MatchesCpuReference`, run 26 7/0).
 
 - **ShaderCacheStore: `MaxBytes` 8 -> 32 MB, and every import logs its size and time** (`LastImportBytes`, `LastImportMs`). Lore 12-07: a SpawnGen
   page that used several models had ~14 MB of shaders (393 kernels), so it stored nothing and every visit regenerated all of them. The 8 MB cap guarded
