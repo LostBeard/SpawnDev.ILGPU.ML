@@ -135,8 +135,12 @@ One warm call, GPU timestamps (SessionGraphCapture.ProfileReplayAsync, KeepDrain
 
 ~1.4 TFLOP/s on the convs against the 2060's ~6.5 fp32 TFLOP/s: the portable conv kernel's efficiency is the browser's first lever, then D40 attention,
 then the linear. (fp16 arithmetic does not help at fp32 accuracy: three fp16 products per product cost 1.5x fp32 at Turing's 2x fp16 rate.)
-OPEN, Lore: the timestamped replay WITHOUT KeepDrains lost the device (one 2418-dispatch submission past the ~2 s TDR?); check whether a plain
-SessionGraphCapture replay of a 768 UNet call can hit the same (the eager path submits per heavy node; does replay?).
+OPEN (capture), Lore 12-08: a plain SessionGraphCapture replay of the 768 UNet at b1 in Chrome (no KeepDrains, no profiling) does NOT lose the device
+(no event 4101) but is SLOW: capture 10.8 s, replays 5.46 / 5.16 s (LastReplaySplit (0.1, 5.6, 0) / (0, 3.1, 0) / (0.1, 6.6, 0)) against ~1.6 s for plain
+session.RunAsync and 1.45 s of GPU span in the KeepDrains profile replay. So a big graph captured without KeepDrains is ~3x slower than not capturing.
+Lore's guess (unverified): without drains every intermediate stays pinned for the plan's life (GBs at 768) and D3D12 residency / paging eats the time;
+that would also explain the profile replay's device loss without KeepDrains. To measure: the plan's pinned bytes vs the eager pool's peak at this
+size, and the replay with KeepDrains but no timestamps. Repro: SpawnGen ?unetprofile=1&unetreplay=1 (Lore runs it on any local).
 
 ## Where the remaining gap to PyTorch fp16 comes from (12-08, measured basis)
 
