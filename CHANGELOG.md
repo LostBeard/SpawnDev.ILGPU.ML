@@ -4,6 +4,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **The plain register-blocked MatMul gets the 128x128 / 8x8 kernel too** (`RegisterBlockedMatMul.RegBlockedLargeImpl`, tools/gen_linear_large.py matmul;
+  `RegisterBlockedMatMul.LargeTileMinGroups` 16 in the browser, 64 on the desktop): bit-identical to the 64x64 one (`FusedLinear_LargeTile_MatchesRegBlocked_BitForBit`
+  now covers it; run 36 23/0 on WebGPU / OpenCL / CUDA). For Chrome on an RTX 2060 (Lore: RegBlocked 81 ms of a 1072 ms SD 1.5 768 UNet call).
+
 - **A 128x128 / 8x8 register-blocked fused linear** (`FusedRegBlockedLargeLinearActivation`, tools/gen_linear_large.py) for grids of at least
   `FusedLinearKernel.LargeTileMinGroups` (16 in the browser, 64 on the desktop) 128x128 tiles: the portable Conv2D's change, bit-identical to the 64x64 kernel
   for None / ReLU / GELU / SiLU (`FusedLinear_LargeTile_MatchesRegBlocked_BitForBit`; run 35 29/0 on WebGPU / OpenCL / CUDA). For Chrome on an RTX 2060,

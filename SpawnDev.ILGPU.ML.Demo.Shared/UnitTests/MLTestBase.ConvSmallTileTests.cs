@@ -114,6 +114,28 @@ public abstract partial class MLTestBase
             }
         }
         finally { SpawnDev.ILGPU.ML.Kernels.FusedLinearKernel.LargeTileMinGroups = saved; }
+        // the plain register-blocked MatMul's 128x128 kernel (RegisterBlockedMatMul.LargeTileMinGroups) against its 64x64 one, the same way
+        var mm = new SpawnDev.ILGPU.ML.Kernels.RegisterBlockedMatMul(accelerator);
+        int savedMm = SpawnDev.ILGPU.ML.Kernels.RegisterBlockedMatMul.LargeTileMinGroups;
+        try
+        {
+            foreach (var (M, K, N) in cases)
+            {
+                var x = new float[M * K]; for (int i = 0; i < x.Length; i++) x[i] = (float)(rng.NextDouble() * 2 - 1);
+                var wt = new float[K * N]; for (int i = 0; i < wt.Length; i++) wt[i] = (float)((rng.NextDouble() * 2 - 1) * 0.1);
+                using var xb = accelerator.Allocate1D(x); using var wb = accelerator.Allocate1D(wt);
+                using var y64 = accelerator.Allocate1D<float>(M * N); using var y128 = accelerator.Allocate1D<float>(M * N);
+                SpawnDev.ILGPU.ML.Kernels.RegisterBlockedMatMul.LargeTileMinGroups = int.MaxValue;
+                mm.MatMul(xb.View, wb.View, y64.View, M, K, N);
+                SpawnDev.ILGPU.ML.Kernels.RegisterBlockedMatMul.LargeTileMinGroups = 0;
+                mm.MatMul(xb.View, wb.View, y128.View, M, K, N);
+                var r64 = await y64.View.CopyToHostAsync(); var r128 = await y128.View.CopyToHostAsync();
+                int differ = 0; for (int i = 0; i < r64.Length; i++) if (BitConverter.SingleToInt32Bits(r64[i]) != BitConverter.SingleToInt32Bits(r128[i])) differ++;
+                if (differ != 0) throw new Exception($"MatMul {M}x{K}x{N}: {differ} of {r64.Length} outputs of the 128x128 kernel differ from the 64x64 one");
+                report.Add($"MatMul {M}x{K}x{N}: identical");
+            }
+        }
+        finally { SpawnDev.ILGPU.ML.Kernels.RegisterBlockedMatMul.LargeTileMinGroups = savedMm; }
         Console.WriteLine("[LinearLarge] " + string.Join("; ", report));
     });
 

@@ -18,7 +18,7 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 ///
 /// Target: 200+ GFLOPS (current tiled: 92-101 GFLOPS)
 /// </summary>
-public class RegisterBlockedMatMul
+public partial class RegisterBlockedMatMul
 {
     private const int BLOCK = 16;   // Thread block: 16x16 = 256 threads
     private const int REG = 4;      // Each thread computes REG x REG output elements
@@ -27,6 +27,15 @@ public class RegisterBlockedMatMul
     private readonly Accelerator _accelerator;
     private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, int, int, int, int>? _kernel;
+    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+        ArrayView1D<float, Stride1D.Dense>, int, int, int, int>? _largeKernel;
+
+    /// <summary>
+    /// The 128x128-tile grid at or above which <see cref="MatMul"/> runs on the 128x128 / 8x8 kernel (RegBlockedLargeImpl, tools/gen_linear_large.py matmul:
+    /// bit-identical, half the shared-memory loads per FMA); int.MaxValue = never. 12-08: the same change to the fused linear took it 249 -> 122 ms in an SD 1.5
+    /// 768 UNet call in Chrome on an RTX 2060 (Lore); this kernel was 81 ms of that call. 16 in the browser, 64 on the desktop (unmeasured there). Settable.
+    /// </summary>
+    public static int LargeTileMinGroups = OperatingSystem.IsBrowser() ? 16 : 64;
 
     public RegisterBlockedMatMul(Accelerator accelerator) => _accelerator = accelerator;
 
@@ -49,6 +58,16 @@ public class RegisterBlockedMatMul
                 ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
                 ArrayView1D<float, Stride1D.Dense>, int, int, int>(SimpleMatMulImpl);
             simple(M * N, A, B, C, M, K, N);
+            return;
+        }
+
+        int lgM = (M + LgTile - 1) / LgTile, lgN = (N + LgTile - 1) / LgTile;
+        if ((long)lgM * lgN >= LargeTileMinGroups)
+        {
+            _largeKernel ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
+                ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                int, int, int, int>(RegBlockedLargeImpl);
+            _largeKernel(new KernelConfig(new Index1D(lgM * lgN), new Index1D(BLOCK * BLOCK)), A, B, C, M, K, N, lgN);
             return;
         }
 

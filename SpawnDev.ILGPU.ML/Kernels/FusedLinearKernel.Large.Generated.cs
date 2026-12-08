@@ -110,7 +110,7 @@ public partial class FusedLinearKernel
             }
             Group.Barrier();
         }
-        // fused bias-Add + activation in the write-back, as FusedRegBlockedLinearActivation
+        // the write-back: fused bias-Add + activation, as FusedRegBlockedLinearActivation
         { int row = rowBase + ty + 0;
           if (row < M)
           {
