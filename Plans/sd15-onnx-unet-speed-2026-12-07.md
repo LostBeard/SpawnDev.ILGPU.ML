@@ -169,6 +169,10 @@ Conv headroom hypothesis (unmeasured): the implicit-GEMM conv's B tile is an im2
 (once a tap); the linear's B reads each weight once. A direct-conv tile (each group stages an input patch, its pixel block plus a 1-pixel halo, for a few input
 channels in shared memory and forms the 9 taps from it) cuts the global reads ~6x for 3x3. Check first: the large conv kernel's rate against the large linear's on
 the same card (CUDA bench: conv 256->256 768^2 88 ms = 7.9 TFLOP/s on the 4070); if the linear runs much faster per flop, the gather is the limit.
+CHECKED (run 37, Bench_LargeConv_VsLargeLinear_SameGemm, RTX 4070, the same GEMM on both 128x128 kernels): WebGPU conv/linear 2.22x at 320 96^2 (0.66 vs 1.47
+TFLOP/s), 1.58x at 640 48^2, 1.79x at 1280 24^2; CUDA 1.28-1.30x. So in the browser the gather costs up to half the conv's time: the shared-memory input patch
+is the lever (target: the linear's rate, i.e. the 2060's conv 446 ms toward ~250).
+local.21 on the 2060 (Lore): call 1036 ms; MatMul 81 -> 52 ms (41 large + 11 small); conv 446 = 43% of the call; whole 768 b2 run 138 s.
 
 ## Where the remaining gap to PyTorch fp16 comes from (12-08, measured basis)
 

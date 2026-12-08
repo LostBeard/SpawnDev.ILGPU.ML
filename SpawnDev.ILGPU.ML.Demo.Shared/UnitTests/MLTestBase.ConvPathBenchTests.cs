@@ -45,6 +45,54 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// Is the portable conv limited by its im2col gather? (12-08: the 128x128 kernel took the browser's fused linear 249 -> 122 ms but its conv only 647 -> 445.)
+    /// The large conv kernel and the large linear kernel timed at the SAME GEMM: a 3x3 conv inC -> outC at H x W is M = outC, K = 9 inC, N = H W; the linear
+    /// runs X [H W, 9 inC] x W [9 inC, outC] (the same flops, the same tile math). A conv much slower per flop than the linear = the gather (each input read 9x
+    /// from global) is the limit. Medians of 5 after a warm call, synced; prints "[ConvVsLinear] ...". Every backend with 256-thread groups.
+    /// </summary>
+    [TestMethod]
+    public async Task<string> Bench_LargeConv_VsLargeLinear_SameGemm() => await RunTest(async accelerator =>
+    {
+        if (accelerator.MaxNumThreadsPerGroup < 256 || accelerator.AcceleratorType == AcceleratorType.WebGL) throw new UnsupportedTestException("256-thread groups");
+        var conv = new Conv2DKernel(accelerator);
+        using var lin = new Kernels.FusedLinearKernel(accelerator);
+        int savedC = Conv2DKernel.LargeTileMinGroups, savedL = Kernels.FusedLinearKernel.LargeTileMinGroups;
+        Conv2DKernel.LargeTileMinGroups = 0; Kernels.FusedLinearKernel.LargeTileMinGroups = 0;
+        var shapes = new (int InC, int OutC, int H)[] { (320, 320, 96), (640, 640, 48), (1280, 1280, 24) };
+        var rng = new Random(9);
+        var lines = new List<string>();
+        try
+        {
+            foreach (var (inC, outC, H) in shapes)
+            {
+                if (OperatingSystem.IsBrowser() && (long)H * H * 9 * inC * 4 > 256L << 20) { lines.Add($"{inC}->{outC} {H}^2: skipped (linear X over 256 MB)"); continue; }
+                float[] R(long n) { var a = new float[n]; for (long i = 0; i < n; i++) a[i] = (float)(rng.NextDouble() * 2 - 1); return a; }
+                int K = 9 * inC, N = H * H;
+                using var x = accelerator.Allocate1D(R((long)inC * H * H)); using var wc = accelerator.Allocate1D(R((long)outC * K)); using var bc = accelerator.Allocate1D(R(outC));
+                using var yc = accelerator.Allocate1D<float>((long)outC * N);
+                using var xl = accelerator.Allocate1D(R((long)N * K)); using var wl = accelerator.Allocate1D(R((long)K * outC)); using var yl = accelerator.Allocate1D<float>((long)N * outC);
+                void Conv() => conv.ForwardPadded(x.View, wc.View, bc.View, yc.View, inC, H, H, outC, 3, 3, 1, 1, 1, 1, 1);
+                void Lin() => lin.Forward(xl.View, wl.View, bc.View, yl.View, N, K, outC, Kernels.FusedActivation.None);
+                async Task<double> Time(Action f)
+                {
+                    f(); await accelerator.SynchronizeAsync();
+                    var t = new List<double>();
+                    for (int r = 0; r < 5; r++) { var sw = System.Diagnostics.Stopwatch.StartNew(); f(); await accelerator.SynchronizeAsync(); t.Add(sw.Elapsed.TotalMilliseconds); }
+                    t.Sort(); return t[2];
+                }
+                double tc = await Time(Conv), tl = await Time(Lin), tc2 = await Time(Conv), tl2 = await Time(Lin);
+                tc = Math.Min(tc, tc2); tl = Math.Min(tl, tl2);
+                double gflop = 2.0 * outC * K * N / 1e9;
+                lines.Add($"{inC}->{outC} {H}^2 ({gflop:F0} GFLOP): conv {tc:F2} ms ({gflop / tc:F2} TFLOP/s), linear {tl:F2} ms ({gflop / tl:F2} TFLOP/s), conv/linear {tc / tl:F2}x");
+            }
+        }
+        finally { Conv2DKernel.LargeTileMinGroups = savedC; Kernels.FusedLinearKernel.LargeTileMinGroups = savedL; }
+        var line = $"{accelerator.AcceleratorType}: " + string.Join("; ", lines);
+        Console.WriteLine("[ConvVsLinear] " + line);
+        return line;
+    });
+
+    /// <summary>
     /// Where an fp32-weight tensor-core convolution's time goes (Conv2DGemm.RunF32TensorCores, 12-08): each phase synchronized and timed (Conv2DGemm.PhaseMs)
     /// at the SD 1.5 UNet's 768 x 768 batch-1 shapes, after a warm call; the GEMM's TFLOP/s counts the three MMAs' useful flops once. The UNet's 97 convs
     /// were 151 ms of a 0.34 s call (RTX 4070), about 2x the GEMM rate alone would give. CUDA sm_80+.
