@@ -172,7 +172,7 @@ public abstract partial class MLTestBase
     /// against a float64 oracle, the sm_80 kernels (m16n8k16 with an m16n8k8 tail at 40) and the Turing ones (m16n8k8 only, forced on an sm_80+ card so
     /// their arithmetic is gated where no RTX 20 card is). Shapes cross both tiles (128 queries, 32 keys) with ragged ends, self- and cross-shaped, an
     /// explicit scale, and keys with a large common part (what the centring is for; 600 keys: more than its 256-key sample). The portable fp32 flash kernel (the tensor cores off) is the
-    /// control: the tensor-core error must be no worse than twice it. CUDA sm_75+.
+    /// control: the tensor-core error must be no worse than twice it. The forced Turing run must load no sm_80-only kernel. CUDA sm_75+.
     /// </summary>
     [TestMethod]
     public async Task Attn_WidthTensorCores_MatchFloat64() => await RunTest(async accelerator =>
@@ -214,6 +214,9 @@ public abstract partial class MLTestBase
                     var dit = new Trellis2.DiTKernels(accelerator) { WidthTensorCoreAttention = tensorCores };
                     ob.MemSetToZero();
                     if (!dit.TryAttentionHeadMajor(qb.View, kb.View, vb.View, ob.View, H, Sq, Sk, D, scale)) throw new Exception($"D={D}: TryAttentionHeadMajor declined");
+                    // the Turing path must not LOAD any sm_80 kernel: this card's JIT accepts their PTX, an RTX 20 card's does not (Lore 12-08, local.13:
+                    // SplitPairs' cvt.rn.f16x2.f32 failed at the first SD attention on a 2060)
+                    if (tensorCores && sm75 && dit.LoadedSm80ExactKernels) throw new Exception($"D={D}: the sm_75 path loaded an sm_80-only kernel");
                     var got = await ob.CopyToHostAsync<float>();
                     double err = 0; for (int i = 0; i < got.Length; i++) err = Math.Max(err, Math.Abs(got[i] - expected[i]));
                     return err;

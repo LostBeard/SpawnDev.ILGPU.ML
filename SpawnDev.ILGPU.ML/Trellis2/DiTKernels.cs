@@ -717,6 +717,8 @@ public sealed class DiTKernels
     internal static bool ForceSm75WidthKernels { get; set; }
     /// <summary>The keys the width kernels' centring mean is taken over (the first ones; see PrepareExact): 256 removes a common part as well as all of them would.</summary>
     internal const int WidthMeanKeys = 256;
+    /// <summary>Tests: whether an sm_80-only kernel of the exact attention was loaded (an sm_75 run must load none: the driver JIT rejects their PTX).</summary>
+    internal bool LoadedSm80ExactKernels => _splitPairs != null || _flashExact != null || _flashWidth[0] != null || _flashWidth[2] != null || _flashWidth[4] != null;
     private bool UsesMmaWidthAttention(int headDim)
         => EnableTensorCores && WidthTensorCoreAttention && Array.IndexOf(MmaAttentionWidths.Widths, headDim) >= 0
            && SpawnDev.ILGPU.ML.Kernels.CudaCaps.TuringTensorCores(_acc);
@@ -825,7 +827,8 @@ public sealed class DiTKernels
     private void PrepareExact(FV q, int qStride, int qOff, FV kv, int kvStride, int kOff, int vOff, int Nq, int Nk, int H, int D, bool sm75 = false, int meanKeys = 0)
     {
         if ((kvStride & 1) != 0 || (kOff & 1) != 0 || (vOff & 1) != 0) throw new ArgumentException("the tensor-core attention reads k / v as pairs: kvStride, kOff and vOff must be even");
-        _splitPairs ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, UV, FV, UV, int, int, int, int, int>(MmaAttention.SplitPairs);
+        // only the split kernel this device runs is loaded: loading compiles it, and MmaAttention.SplitPairs packs with cvt.rn.f16x2.f32 (sm_80), which
+        // an sm_75 driver JIT rejects (Lore 12-08, RTX 2060: "Feature 'cvt.f16x2.f32' requires .target sm_80 or higher" at the first SD attention)
         _keyMean ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int, int>(MmaAttention.KeyMean);
         _maxAbs ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, UV, int, int, int, int, int, int>(MmaAttention.MaxAbs);
         long pairs = ((long)(Nk - 1) * kvStride + Math.Max(kOff, vOff) + H * D + 1) / 2;
@@ -842,7 +845,11 @@ public sealed class DiTKernels
             _splitPairsSm75 ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, UV, FV, UV, int, int, int, int, int>(MmaAttentionWidths.SplitPairsSm75);
             _splitPairsSm75((int)pairs, kv, _kvSplit.View, _kMean.View, _scl.View, kvStride, kOff, vOff, H * D, Nk);
         }
-        else _splitPairs((int)pairs, kv, _kvSplit.View, _kMean.View, _scl.View, kvStride, kOff, vOff, H * D, Nk);
+        else
+        {
+            _splitPairs ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, UV, FV, UV, int, int, int, int, int>(MmaAttention.SplitPairs);
+            _splitPairs((int)pairs, kv, _kvSplit.View, _kMean.View, _scl.View, kvStride, kOff, vOff, H * D, Nk);
+        }
     }
 
     // ---- head-major attention on the portable flash kernels (the ONNX FusedAttention operator's layout) ----
