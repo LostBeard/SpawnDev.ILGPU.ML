@@ -35,6 +35,22 @@ run 18 (WebGPU + WebGL) pending.
 So on the export's own runtime we are ~14x faster at batch 1 and ORT cannot run Lore's case. The open yardstick is PyTorch (fp16, fused SDPA) /
 ComfyUI on the same card: not measured yet (torch here is CPU-only; a CUDA torch venv on F: would do it).
 
+## Yardstick: PyTorch on the SAME RTX 4070 (12-08 01:40, GPU exclusive)
+
+torch 2.11.0+cu128, diffusers 0.43.0 UNet2DConditionModel from D:/Projects/sd/v1-5-pruned-emaonly.safetensors (the same SD 1.5 weights),
+latent 96 x 96 (768 x 768), 77 text tokens, 2 warm calls then best / median of 5, synced (scratchpad torch_unet_bench.py). Ours re-timed in the same
+slot (sdprof, second call, no per-op sync).
+
+| one UNet call | PyTorch fp32 (convs TF32: cudnn.allow_tf32 defaults True) | PyTorch fp16 (ComfyUI's default) | ours (fp32) | ours vs fp32 / fp16 |
+|---|---|---|---|---|
+| batch 1 | 0.223 s | 0.065 s | 0.69 s | 3.1x / 10.6x slower |
+| batch 4 | 0.863 s | 0.259 s | 2.69 s | 3.1x / 10.4x slower |
+
+Ours at batch 1: self-attention 322 ms (46%, more than PyTorch fp32's whole call), Conv 234 ms (33%), Add/FusedLinear 85 ms (12%).
+Note: PyTorch's "fp32" runs its convs in TF32 (10-bit mantissa), so it is not an fp32-precision yardstick; fp16 is what ComfyUI runs by default and
+is the speed target TJ's rule points at. Our route to it without a quality loss is the tensor cores with exact hi / lo fp16 splits (items 1 and 2):
+attention first (the bigger share), then Conv / Linear.
+
 ## VAE decoders (12-07 22:45, RTX 4070 CUDA, one 768 x 768 picture = latent 96 x 96 batch 1, per-op synced; scratchpad vaeprof/vaeprof.cs)
 
 Lore (RTX 2060, Chrome, GPU-honest node times): SD-Turbo's ONNX VAE decode ~3.5 s a 768 picture warm, more than the whole UNet step.
@@ -61,4 +77,4 @@ weight halves (as SdKernels.ConvTapsExactSplit does for the native SD VAE), not 
    40 / 80 / 160 plus the SD 1.5 profile (sdprof) before / after.
 2. Conv and Linear at ~4.5-5.5 TFLOP/s fp32: the ONNX Conv / FusedLinear path on the tensor cores (TF32 or fp16 with an exact split, as the
    native SD VAE / DiT paths do), measured against PyTorch on the same card before and after.
-3. Measure the same model in PyTorch / ComfyUI on the 4070 (and Lore's 2060) for the real yardstick before declaring a target.
+3. DONE on the 4070 (table above): target = PyTorch fp16, 0.065 s a 768 call at batch 1 (we are 10.6x off). Lore's 2060: same script when useful.
