@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.58</Version>
-		<PackageReleaseNotes>v5.8.58 - SpawnDev.ILGPU 5.4.65 and SpawnDev.SpawnJS 3.0.13. No code change. Full history: CHANGELOG.md</PackageReleaseNotes>
+		<Version>5.8.59</Version>
+		<PackageReleaseNotes>v5.8.59 - SD 1.x speed: fp32-accurate tensor-core attention / conv / linear on CUDA (sm_80 and Turing), 128x128 portable conv / linear / MatMul kernels for the browser; SpawnDev.ILGPU 5.4.66. Full history: CHANGELOG.md</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>

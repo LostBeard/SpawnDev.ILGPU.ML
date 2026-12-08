@@ -2,7 +2,11 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
-## Unreleased
+## 5.8.59
+
+SD 1.5 768 x 768: one UNet call on an RTX 4070 (CUDA) 0.69 -> 0.29 s at batch 1, 2.69 -> 0.99 s at batch 4; a 20-step batch-2 run on an RTX 2060 (CUDA; 5.8.58 ran
+out of memory there) ~1314 s on the first build that ran it -> 72 s, and in Chrome on the same card 167 -> 138 s. Every tensor-core path keeps fp32 accuracy (values
+split into fp16 hi / lo halves). Depends on SpawnDev.ILGPU 5.4.66 (forks 2.4.48). Release gate: all lanes 8359 passed (run 41) + its 3 failures fixed (rerun 61/0).
 
 - **A 3x3 / stride 1 portable conv with the input staged once** (`Conv2D3x3PatchImpl`, tools/gen_conv3x3_patch.py; `Conv2DKernel.Use3x3PatchKernel`): per
   8-channel chunk each group loads its 10 x 18 input patch into shared memory and forms the 9 taps from it, instead of gathering every input 9 times from
