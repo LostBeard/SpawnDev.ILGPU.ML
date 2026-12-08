@@ -27,9 +27,11 @@ public abstract partial class MLTestBase
             (1, 24, 15, 15, 33, 3, 2, 0, 0, 1, 1, 1, Conv2DKernel.ActNone),       // stride 2, SAME pads [0,0,1,1]
             (2, 17, 9, 10, 20, 3, 1, 2, 2, 2, 2, 2, Conv2DKernel.ActRelu6),       // batch 2, dilation 2
             (1, 64, 5, 5, 70, 5, 1, 2, 1, 2, 3, 1, Conv2DKernel.ActRelu),         // 5x5, asymmetric pads
+            (1, 320, 24, 24, 320, 3, 1, 1, 1, 1, 1, 1, Conv2DKernel.ActNone),     // SD UNet-like: several 128x128 tiles (the large kernel)
+            (2, 45, 19, 23, 200, 3, 2, 0, 1, 1, 0, 1, Conv2DKernel.ActRelu),      // ragged 128 tiles, batch 2, stride 2, asymmetric pads
         };
         var rng = new Random(23);
-        int savedSmall = Conv2DKernel.SmallTileMaxGroups, savedSmall1x1 = Conv2DKernel.SmallTileMaxGroups1x1;
+        int savedSmall = Conv2DKernel.SmallTileMaxGroups, savedSmall1x1 = Conv2DKernel.SmallTileMaxGroups1x1, savedLarge = Conv2DKernel.LargeTileMinGroups;
         Conv2DKernel.SmallTileMaxGroups1x1 = int.MaxValue;   // the 1x1 shapes too
         var report = new List<string>();
         try
@@ -44,12 +46,22 @@ public abstract partial class MLTestBase
                 using var x = accelerator.Allocate1D(xs); using var wt = accelerator.Allocate1D(ws); using var bias = accelerator.Allocate1D(bs);
                 int outLen = b * outC * outH * outW;
                 using var yLarge = accelerator.Allocate1D<float>(outLen); using var ySmall = accelerator.Allocate1D<float>(outLen);
+                using var y128 = accelerator.Allocate1D<float>(outLen);
+                Conv2DKernel.LargeTileMinGroups = int.MaxValue;     // the 64x64 and 32x32 kernels first
                 Conv2DKernel.SmallTileMaxGroups = 0;
                 conv.ForwardPadded(x.View, wt.View, bias.View, yLarge.View, inC, h, w, outC, k, k, s, pt, pl, pb, pr, d, d, b, s, act);
                 Conv2DKernel.SmallTileMaxGroups = int.MaxValue;
                 conv.ForwardPadded(x.View, wt.View, bias.View, ySmall.View, inC, h, w, outC, k, k, s, pt, pl, pb, pr, d, d, b, s, act);
+                // the 128x128 / 8x8 kernel (12-08), wherever the 1x1 kernel does not take the shape
+                Conv2DKernel.SmallTileMaxGroups = 0; Conv2DKernel.LargeTileMinGroups = 0;
+                conv.ForwardPadded(x.View, wt.View, bias.View, y128.View, inC, h, w, outC, k, k, s, pt, pl, pb, pr, d, d, b, s, act);
+                Conv2DKernel.LargeTileMinGroups = int.MaxValue;
                 var large = await yLarge.View.CopyToHostAsync();
                 var small = await ySmall.View.CopyToHostAsync();
+                var big = await y128.View.CopyToHostAsync();
+                int differ128 = 0;
+                for (int i = 0; i < outLen; i++) if (BitConverter.SingleToInt32Bits(large[i]) != BitConverter.SingleToInt32Bits(big[i])) differ128++;
+                if (differ128 != 0) throw new Exception($"{inC}->{outC} {h}x{w} k{k}: {differ128} of {outLen} outputs of the 128x128 kernel differ from the 64x64 kernel");
                 int differ = 0, first = -1;
                 for (int i = 0; i < outLen; i++)
                     if (BitConverter.SingleToInt32Bits(large[i]) != BitConverter.SingleToInt32Bits(small[i])) { differ++; if (first < 0) first = i; }
@@ -59,7 +71,7 @@ public abstract partial class MLTestBase
                 report.Add($"{name}: {outLen} identical");
             }
         }
-        finally { Conv2DKernel.SmallTileMaxGroups = savedSmall; Conv2DKernel.SmallTileMaxGroups1x1 = savedSmall1x1; }
+        finally { Conv2DKernel.SmallTileMaxGroups = savedSmall; Conv2DKernel.SmallTileMaxGroups1x1 = savedSmall1x1; Conv2DKernel.LargeTileMinGroups = savedLarge; }
         Console.WriteLine("[ConvSmallTile] " + string.Join("; ", report));
     });
 

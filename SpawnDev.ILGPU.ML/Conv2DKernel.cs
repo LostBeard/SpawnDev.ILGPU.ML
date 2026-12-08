@@ -16,7 +16,7 @@ namespace SpawnDev.ILGPU.ML;
 /// (Lambda Kernels). No shared params buffer = no params-buffer race under async
 /// dispatch on Wasm.
 /// </summary>
-public class Conv2DKernel : IDisposable
+public partial class Conv2DKernel : IDisposable
 {
     private readonly Accelerator _accelerator;
 
@@ -422,6 +422,18 @@ public class Conv2DKernel : IDisposable
     public static int SmallTileMaxGroups = OperatingSystem.IsBrowser() ? 0 : 32;
 
     /// <summary>
+    /// The 128x128-tile grid (workgroups, batch included) at or above which a convolution the 1x1 kernel does not take runs on the 128x128 / 8x8 kernel
+    /// (Conv2DImplicitGemmLargeImpl, tools/gen_conv2d_large.py: the same results bit for bit, half the shared-memory loads per FMA); int.MaxValue = never, 0 = always.
+    /// 12-08: for the browser's big convolutions (Lore, Chrome on an RTX 2060: the 64x64 kernel was 45% of an SD 1.5 768 UNet call at ~1.4 TFLOP/s).
+    /// Settable (A/B runs and tests).
+    /// </summary>
+    public static int LargeTileMinGroups = 64;
+    private Action<KernelConfig,
+        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+        int, int, int, int, int, int, int, int, int, int>? _implicitGemmLargeKernel;
+
+    /// <summary>
     /// The limit for a convolution the 1x1 kernel would take (<see cref="Use1x1Kernel"/>), which skips the general kernel's im2col decode: the 32x32 kernel beats it only on the
     /// smallest grids. MEASURED (RTX 4070, CUDA / OpenCL, ConvSmallTile_DesktopAB): 960->160 at 7x7 (3 groups) 1.12x / 0.98x, 576->96 at 14x14 (8) 1.20x / 1.08x, 384->64 at
     /// 14x14 (4) 1.20x / 1.09x; but 160->960 at 7x7 (15) 0.91x / 0.90x, 320->1280 (20) 0.88x / 0.80x, 96->576 at 14x14 (36) 0.80x / 0.78x.
@@ -753,6 +765,19 @@ public class Conv2DKernel : IDisposable
                     inC, inH, inW, outC, Pack16(kH, kW, "kernel size"),
                     (stride << 24) | (strideW << 16) | (dilationH << 8) | dilationW,
                     Pack16(padTop, padLeft, "begin pads"), outH, outW, ConvActPack(smN, activation));
+                return;
+            }
+            int lgM = (outC + LgTile - 1) / LgTile, lgN = (gemmN + LgTile - 1) / LgTile;
+            if (!takes1x1 && (long)lgM * lgN * batch >= LargeTileMinGroups)
+            {
+                var large = _implicitGemmLargeKernel ??= _accelerator.LoadStreamKernel<
+                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                    int, int, int, int, int, int, int, int, int, int>(Conv2DImplicitGemmLargeImpl);
+                large(new KernelConfig(new Index2D(lgM * lgN, batch), new Index2D(RbBlock * RbBlock, 1)), input, weight, bias, output,
+                    inC, inH, inW, outC, Pack16(kH, kW, "kernel size"),
+                    (stride << 24) | (strideW << 16) | (dilationH << 8) | dilationW,
+                    Pack16(padTop, padLeft, "begin pads"), outH, outW, ConvActPack(lgN, activation));
                 return;
             }
             var gemm = Use1x1Kernel && Conv2D1x1Applies(kH, kW, stride, strideW, padTop, padLeft, padBottom, padRight, inH, inW, outH, outW)
