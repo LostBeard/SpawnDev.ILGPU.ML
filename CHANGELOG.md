@@ -21,6 +21,7 @@ Notable changes per release. Pre-stable; API will change between preview drops.
     split order with the bias: deterministic): the SD UNet's 24^2 / 12^2 convs 2.53 -> 1.98 / 1.37 -> 0.74 ms; Conv 151 -> 133 ms a b1 call (0.32 s).
   - Turing (sm_75) variants of that GEMM (m16n8k8, `KernelF16x3GatherSm75` / `SplitKSm75`): RTX 20 cards get the conv / linear path too. Gated forced
     on an sm_89 card with an assertion that no sm_80-only kernel loads (`Conv2DGemm_Fp32Weights_TensorCores_Sm75_MatchesCpuReference`, run 26 7/0).
+    Verified on a real RTX 2060 (Lore, local.15): SD 1.5 768 b2 cfg 20 steps 79 s whole run (local.14 123 s, local.11 177 s), pictures clean.
 
 - **ShaderCacheStore: `MaxBytes` 8 -> 32 MB, and every import logs its size and time** (`LastImportBytes`, `LastImportMs`). Lore 12-07: a SpawnGen
   page that used several models had ~14 MB of shaders (393 kernels), so it stored nothing and every visit regenerated all of them. The 8 MB cap guarded

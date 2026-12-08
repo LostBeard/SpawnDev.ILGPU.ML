@@ -95,7 +95,8 @@ it doubles the conv weights' memory: costed against the 2060's 6 GB first), not 
 
 Split-K (run 26 7/0, same day): 24^2 / 12^2 conv GEMMs 2.53 -> 1.98 / 1.37 -> 0.74 ms (8.6 / 5.8 TFLOP/s); UNet b1 0.32 s (Conv 133 ms), b4 1.12 s.
 At 12^2 the per-call weight split + scales (0.59 ms) now rival the GEMM: caching the split per weight is the next conv lever there (memory costed first).
-Turing GEMM variants (m16n8k8) added and gated forced; Lore's 2060 run is the real check.
+Turing GEMM variants (m16n8k8) added and gated forced. VERIFIED on Lore's real RTX 2060 (local.15, SD 1.5 768 b2 cfg 20 steps, CUDA): 79 s whole run
+incl. load (local.14 123 s, local.11 177 s, local.9 ~1314 s), ~2.5 s a step; both pictures the same compositions as local.14's, clean.
 
 Lore's RTX 2060 (REAL sm_75), local.14, SD 1.5 768 b2 cfg 20 steps on CUDA: 123 s whole run incl. ~30 s load (ML_MMA_WIDTHS=0: 174 s; local.11:
 177 s), ~4.6 s a step vs ~7.2; both pictures clean, the first the same composition as local.11's. (local.13 failed there: the sm_80 SplitPairs was
