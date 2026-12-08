@@ -430,6 +430,19 @@ public partial class Conv2DKernel : IDisposable
     /// Settable (A/B runs and tests).
     /// </summary>
     public static int LargeTileMinGroups = OperatingSystem.IsBrowser() ? 16 : 64;
+
+    /// <summary>
+    /// 3x3 / stride 1 / dilation 1 convolutions on Conv2D3x3PatchImpl (tools/gen_conv3x3_patch.py): the input staged once per 8-channel chunk instead of
+    /// gathered 9 times (run 37: at the same GEMM the implicit-GEMM conv was 1.6-2.2x slower than the linear in WebGPU). Settable (A/B runs and tests).
+    /// MEASURED (run 38, RTX 4070, the same GEMM): WebGPU 320->320 at 96^2 19.6 -> 3.5 ms (the linear's 3.4), 1280 at 24^2 6.8 -> 5.5, 640 at 48^2 even;
+    /// OpenCL 20-25% faster (the linear's rate); CUDA 1-3% slower, so the CUDA accelerator keeps the implicit-GEMM kernels (its fp32 convs are mostly on the
+    /// tensor cores anyway). Bit-identical (ConvSmallTile_MatchesTheLargeTileKernel_BitForBit).
+    /// </summary>
+    public static bool Use3x3PatchKernel = true;
+    private Action<KernelConfig,
+        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+        int, int, int, int, int, int, int, int, int>? _patch3x3Kernel;
     private Action<KernelConfig,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
@@ -767,6 +780,18 @@ public partial class Conv2DKernel : IDisposable
                     inC, inH, inW, outC, Pack16(kH, kW, "kernel size"),
                     (stride << 24) | (strideW << 16) | (dilationH << 8) | dilationW,
                     Pack16(padTop, padLeft, "begin pads"), outH, outW, ConvActPack(smN, activation));
+                return;
+            }
+            if (Use3x3PatchKernel && _accelerator.AcceleratorType != global::ILGPU.Runtime.AcceleratorType.Cuda && kH == 3 && kW == 3 && stride == 1 && strideW == 1 && dilationH == 1 && dilationW == 1)
+            {
+                int tilesW = (outW + PatchTileW - 1) / PatchTileW, tilesH = (outH + PatchTileH - 1) / PatchTileH;
+                int cTiles = (outC + PatchTileC - 1) / PatchTileC;
+                var patchK = _patch3x3Kernel ??= _accelerator.LoadStreamKernel<
+                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                    int, int, int, int, int, int, int, int, int>(Conv2D3x3PatchImpl);
+                patchK(new KernelConfig(new Index2D(cTiles * tilesW * tilesH, batch), new Index2D(RbBlock * RbBlock, 1)), input, weight, bias, output,
+                    inC, inH, inW, outC, Pack16(padTop, padLeft, "begin pads"), outH, outW, tilesW * tilesH, ConvActPack(tilesW, activation));
                 return;
             }
             int lgM = (outC + LgTile - 1) / LgTile, lgN = (gemmN + LgTile - 1) / LgTile;

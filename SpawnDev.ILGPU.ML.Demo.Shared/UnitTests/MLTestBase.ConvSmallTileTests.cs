@@ -32,6 +32,8 @@ public abstract partial class MLTestBase
         };
         var rng = new Random(23);
         int savedSmall = Conv2DKernel.SmallTileMaxGroups, savedSmall1x1 = Conv2DKernel.SmallTileMaxGroups1x1, savedLarge = Conv2DKernel.LargeTileMinGroups;
+        bool savedPatch = Conv2DKernel.Use3x3PatchKernel;
+        Conv2DKernel.Use3x3PatchKernel = false;     // the 64x64 / 32x32 / 128x128 comparisons first; the 3x3 patch kernel is compared below
         Conv2DKernel.SmallTileMaxGroups1x1 = int.MaxValue;   // the 1x1 shapes too
         var report = new List<string>();
         try
@@ -56,6 +58,18 @@ public abstract partial class MLTestBase
                 Conv2DKernel.SmallTileMaxGroups = 0; Conv2DKernel.LargeTileMinGroups = 0;
                 conv.ForwardPadded(x.View, wt.View, bias.View, y128.View, inC, h, w, outC, k, k, s, pt, pl, pb, pr, d, d, b, s, act);
                 Conv2DKernel.LargeTileMinGroups = int.MaxValue;
+                // the 3x3 patch kernel (12-08) where it applies (3x3, stride 1, dilation 1): against the 64x64 kernel
+                if (k == 3 && s == 1 && d == 1)
+                {
+                    using var yPatch = accelerator.Allocate1D<float>(outLen);
+                    Conv2DKernel.Use3x3PatchKernel = true;
+                    conv.ForwardPadded(x.View, wt.View, bias.View, yPatch.View, inC, h, w, outC, k, k, s, pt, pl, pb, pr, d, d, b, s, act);
+                    Conv2DKernel.Use3x3PatchKernel = false;
+                    var lg = await yLarge.View.CopyToHostAsync(); var pt3 = await yPatch.View.CopyToHostAsync();
+                    int differP = 0, firstP = -1;
+                    for (int i = 0; i < outLen; i++) if (BitConverter.SingleToInt32Bits(lg[i]) != BitConverter.SingleToInt32Bits(pt3[i])) { differP++; if (firstP < 0) firstP = i; }
+                    if (differP != 0) throw new Exception($"{inC}->{outC} {h}x{w} 3x3: {differP} of {outLen} outputs of the 3x3 patch kernel differ from the 64x64 kernel (first at {firstP}: {lg[firstP]:R} vs {pt3[firstP]:R})");
+                }
                 var large = await yLarge.View.CopyToHostAsync();
                 var small = await ySmall.View.CopyToHostAsync();
                 var big = await y128.View.CopyToHostAsync();
@@ -71,7 +85,7 @@ public abstract partial class MLTestBase
                 report.Add($"{name}: {outLen} identical");
             }
         }
-        finally { Conv2DKernel.SmallTileMaxGroups = savedSmall; Conv2DKernel.SmallTileMaxGroups1x1 = savedSmall1x1; Conv2DKernel.LargeTileMinGroups = savedLarge; }
+        finally { Conv2DKernel.SmallTileMaxGroups = savedSmall; Conv2DKernel.SmallTileMaxGroups1x1 = savedSmall1x1; Conv2DKernel.LargeTileMinGroups = savedLarge; Conv2DKernel.Use3x3PatchKernel = savedPatch; }
         Console.WriteLine("[ConvSmallTile] " + string.Join("; ", report));
     });
 

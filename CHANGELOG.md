@@ -4,6 +4,12 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **A 3x3 / stride 1 portable conv with the input staged once** (`Conv2D3x3PatchImpl`, tools/gen_conv3x3_patch.py; `Conv2DKernel.Use3x3PatchKernel`): per
+  8-channel chunk each group loads its 10 x 18 input patch into shared memory and forms the 9 taps from it, instead of gathering every input 9 times from
+  global. The same FMAs in the same order: bit-identical to the 64x64 kernel (`ConvSmallTile_MatchesTheLargeTileKernel_BitForBit`; run 38 29/0 on WebGPU /
+  OpenCL / CUDA). At the same GEMM as the large linear (Bench_LargeConv_VsLargeLinear_SameGemm, RTX 4070): WebGPU 320->320 96^2 19.6 -> 3.5 ms (the linear's
+  rate), 1280 24^2 6.8 -> 5.5; OpenCL 20-25% faster. Not on CUDA (1-3% slower there). For Chrome on an RTX 2060 (conv 446 ms of a 1036 ms SD 1.5 768 call).
+
 - **The plain register-blocked MatMul gets the 128x128 / 8x8 kernel too** (`RegisterBlockedMatMul.RegBlockedLargeImpl`, tools/gen_linear_large.py matmul;
   `RegisterBlockedMatMul.LargeTileMinGroups` 16 in the browser, 64 on the desktop): bit-identical to the 64x64 one (`FusedLinear_LargeTile_MatchesRegBlocked_BitForBit`
   now covers it; run 36 23/0 on WebGPU / OpenCL / CUDA). For Chrome on an RTX 2060 (Lore: RegBlocked 81 ms of a 1072 ms SD 1.5 768 UNet call); measured on local.21: 81 -> 52 ms, call 1036 ms, run 138 s, pictures clean).

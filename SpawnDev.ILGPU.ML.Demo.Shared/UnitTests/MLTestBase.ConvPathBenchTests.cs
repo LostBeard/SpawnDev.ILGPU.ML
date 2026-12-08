@@ -80,10 +80,23 @@ public abstract partial class MLTestBase
                     for (int r = 0; r < 5; r++) { var sw = System.Diagnostics.Stopwatch.StartNew(); f(); await accelerator.SynchronizeAsync(); t.Add(sw.Elapsed.TotalMilliseconds); }
                     t.Sort(); return t[2];
                 }
-                double tc = await Time(Conv), tl = await Time(Lin), tc2 = await Time(Conv), tl2 = await Time(Lin);
-                tc = Math.Min(tc, tc2); tl = Math.Min(tl, tl2);
+                bool savedPatch = Conv2DKernel.Use3x3PatchKernel;
+                double tp, tc, tl;
+                try
+                {
+                    Conv2DKernel.Use3x3PatchKernel = false;
+                    tc = await Time(Conv); tl = await Time(Lin);
+                    Conv2DKernel.Use3x3PatchKernel = true;
+                    tp = await Time(Conv);
+                    Conv2DKernel.Use3x3PatchKernel = false;
+                    tc = Math.Min(tc, await Time(Conv)); tl = Math.Min(tl, await Time(Lin));
+                    Conv2DKernel.Use3x3PatchKernel = true;
+                    tp = Math.Min(tp, await Time(Conv));
+                }
+                finally { Conv2DKernel.Use3x3PatchKernel = savedPatch; }
                 double gflop = 2.0 * outC * K * N / 1e9;
-                lines.Add($"{inC}->{outC} {H}^2 ({gflop:F0} GFLOP): conv {tc:F2} ms ({gflop / tc:F2} TFLOP/s), linear {tl:F2} ms ({gflop / tl:F2} TFLOP/s), conv/linear {tc / tl:F2}x");
+                lines.Add($"{inC}->{outC} {H}^2 ({gflop:F0} GFLOP): large conv {tc:F2} ms ({gflop / tc:F2} TFLOP/s), 3x3 patch conv {tp:F2} ms ({gflop / tp:F2}), "
+                    + $"linear {tl:F2} ms ({gflop / tl:F2}); large/linear {tc / tl:F2}x, patch/linear {tp / tl:F2}x");
             }
         }
         finally { Conv2DKernel.LargeTileMinGroups = savedC; Kernels.FusedLinearKernel.LargeTileMinGroups = savedL; }
