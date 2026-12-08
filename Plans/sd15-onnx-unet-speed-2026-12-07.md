@@ -18,6 +18,13 @@ head-major) runs on DiTKernels' portable flash kernels (TiledAttention: 128, 64,
 (K | V packed per head, scale via a copy of q at the ratio, 256-byte-aligned per-head pitches for WebGPU). Gates: run 17 (CPU + CUDA) 50/0;
 run 18 (WebGPU + WebGL) pending.
 
+## Lore's RTX 2060 with local.11 (12-07 22:15): SD 1.5 768 x 768 batch 2, 20 steps dpmpp_2m karras cfg 7, whole run incl. load
+
+| | before (local.9) | local.11 |
+|---|---|---|
+| CUDA | ~1314 s | 177 s (picture checked: clean) |
+| Chrome WebGPU | 1193 s | 176 s (no TDR): load 32.5 s, KSampler 122.4 s = 6.1 s a step, VAE decode 0.45 s, Save Image 16.3 s (2 PNGs, first use) |
+
 ## Yardstick: onnxruntime-gpu 1.32 (CUDA EP, cudnn EXHAUSTIVE) on the SAME model.onnx, same RTX 4070 (Bones's quality chain sharing the GPU)
 
 | one UNet call, latent 96 x 96 | ours (GraphExecutor, tiled route) | ONNX Runtime CUDA |
