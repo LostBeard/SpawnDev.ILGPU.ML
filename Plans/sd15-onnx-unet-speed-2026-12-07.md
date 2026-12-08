@@ -91,7 +91,7 @@ layout copies, table, scales and the weight split are 0.2-0.6 ms together. GEMM 
 1280->1280 24^2 6.7, 1280->1280 12^2 3.1, 640->320 1x1 96^2 9.2. The three MMAs make ~3x that on the tensor cores, so the big shapes run near half of
 the 4070's fp16 rate; the 24^2 / 12^2 shapes have 576 / 144 rows = 5 / 2 row tiles x 10 column tiles: too few groups for the 46 SMs. So the conv levers
 are (1) split-K (or smaller tiles) for the low-resolution blocks, (2) the weight split cached per weight instead of per call (0.33 ms at 1280^2 k3, but
-it doubles the conv weights' memory: costed against the 2060's 6 GB first), not the layout copies.
+it doubles the conv weights' memory: costed first: Lore's 2060 is the 12 GB model, a 6 GB RTX 20 card is the modest case), not the layout copies.
 
 Split-K (run 26 7/0, same day): 24^2 / 12^2 conv GEMMs 2.53 -> 1.98 / 1.37 -> 0.74 ms (8.6 / 5.8 TFLOP/s); UNet b1 0.32 s (Conv 133 ms), b4 1.12 s.
 At 12^2 the per-call weight split + scales (0.59 ms) now rival the GEMM: caching the split per weight is the next conv lever there (memory costed first).
