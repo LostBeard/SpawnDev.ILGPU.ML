@@ -437,8 +437,10 @@ public partial class Conv2DKernel : IDisposable
     /// MEASURED (run 38, RTX 4070, the same GEMM): WebGPU 320->320 at 96^2 19.6 -> 3.5 ms (the linear's 3.4), 1280 at 24^2 6.8 -> 5.5, 640 at 48^2 even;
     /// OpenCL 20-25% faster (the linear's rate); CUDA 1-3% slower, so the CUDA accelerator keeps the implicit-GEMM kernels (its fp32 convs are mostly on the
     /// tensor cores anyway). Bit-identical (ConvSmallTile_MatchesTheLargeTileKernel_BitForBit).
+    /// OFF by default (12-08): on the target, Chrome on an RTX 2060 (Lore, local.22), the 3x3 convs of an SD 1.5 768 UNet call went 394 -> 413 ms against the
+    /// 128x128 implicit-GEMM kernel (call 1036 -> 1050 ms): the 4070's WebGPU gain did not carry over. Kept as an opt-in while the per-shape A/B is open.
     /// </summary>
-    public static bool Use3x3PatchKernel = true;
+    public static bool Use3x3PatchKernel = false;
     private Action<KernelConfig,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,

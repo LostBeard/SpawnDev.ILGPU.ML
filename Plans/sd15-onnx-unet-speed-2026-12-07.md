@@ -131,7 +131,10 @@ Lore's RTX 2060 (sm_75), local.16: 75 s whole run (local.15 79 s), pictures the 
 | 19 | D40 4 lanes x 2 queries | 1201 | 443 | 276 | 249 | 80 | 147 s |
 | 20 | 128x128 fused linear | 1072 | 447 | 267 | 122 | 81 | 143 s |
 | 21 | 128x128 MatMul | 1036 | 446 | 267 | 122 | 52 | 138 s |
-| 22 | 3x3 patch conv (input staged once) | pending | | | | | |
+| 22 | 3x3 patch conv (input staged once) | 1050 | 465 (3x3s 394 -> 413) | 267 | 122 | 52 | 139 s |
+
+local.22's patch kernel is WORSE on the 2060 (the 4070's WebGPU said 5.6x at 96^2): default off, opt-in kept. Per-grid on the 2060: 216 wg ~8.7 ms (11x), 60 wg ~9.0
+(11x), 90 wg ~8.3 (10x), 20 wg ~6.2 (14x: starving 30 SMs). The 4070 is not a proxy for the 2060's WebGPU: every browser kernel change goes to Lore first.
 
 ## Browser track: Chrome WebGPU on Lore's RTX 2060 (12-08, local.16; no subgroup-matrix there, so no tensor cores)
 
