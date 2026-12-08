@@ -22,7 +22,15 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 600000)]
     public async Task Conv2DGemm_Fp32Weights_MatchesCpuReference() => await RunTest(accelerator => Conv2DGemmCheck(accelerator, true));
 
-    private async Task<string> Conv2DGemmCheck(Accelerator accelerator, bool f32Weights)
+    /// <summary>
+    /// The fp32-weight convolution on the tensor cores (Conv2DGemm.RunF32TensorCores, 12-08: fp16 hi + lo activations and weights, three MMAs a step): the same
+    /// shapes plus a 128-channel one (several K tiles a tap), against the float64 reference on the unrounded weights; it must reach the portable split path's
+    /// fp32-activation bound (relRMS below 2e-5). CUDA sm_80+ with inC a multiple of 32 (the others skip).
+    /// </summary>
+    [TestMethod(Timeout = 600000)]
+    public async Task Conv2DGemm_Fp32Weights_TensorCores_MatchesCpuReference() => await RunTest(accelerator => Conv2DGemmCheck(accelerator, true, tensorCores: true));
+
+    private async Task<string> Conv2DGemmCheck(Accelerator accelerator, bool f32Weights, bool tensorCores = false)
     {
         using var conv = new Conv2DGemm(accelerator);
         var cases = new (string Name, int N, int C, int H, int W, int O, int KH, int KW, int SH, int SW, int PT, int PL, int PB, int PR, int DH, int DW)[]
@@ -32,6 +40,7 @@ public abstract partial class MLTestBase
             ("3x3 dilation 2", 1, 32, 19, 19, 32, 3, 3, 1, 1, 2, 2, 2, 2, 2, 2),
             ("1x1", 2, 64, 9, 11, 32, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1),
             ("3x3 stride 2 x 1", 1, 32, 16, 20, 40, 3, 3, 2, 1, 1, 1, 1, 1, 1, 1),
+            ("3x3 128 -> 64", 1, 128, 12, 13, 64, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1),
         };
         var rng = new Random(3);
         var report = new List<string>();
@@ -40,7 +49,8 @@ public abstract partial class MLTestBase
         {
             int taps = c.KH * c.KW, effKH = c.DH * (c.KH - 1) + 1, effKW = c.DW * (c.KW - 1) + 1;
             int outH = (c.H + c.PT + c.PB - effKH) / c.SH + 1, outW = (c.W + c.PL + c.PR - effKW) / c.SW + 1;
-            if (!(f32Weights ? conv.SupportsExact(c.N, c.C, c.H, c.W, c.O, c.KH, c.KW, outH, outW) : conv.Supports(c.N, c.C, c.H, c.W, c.O, c.KH, c.KW, outH, outW))) continue;
+            if (!(tensorCores ? conv.SupportsF32TensorCores(c.N, c.C, c.H, c.W, c.O, c.KH, c.KW, outH, outW)
+                : f32Weights ? conv.SupportsExact(c.N, c.C, c.H, c.W, c.O, c.KH, c.KW, outH, outW) : conv.Supports(c.N, c.C, c.H, c.W, c.O, c.KH, c.KW, outH, outW))) continue;
             ran++;
             var x = new float[(long)c.N * c.C * c.H * c.W]; for (int i = 0; i < x.Length; i++) x[i] = (float)(rng.NextDouble() * 2 - 1);
             var w = new float[(long)c.O * c.C * taps]; for (int i = 0; i < w.Length; i++) w[i] = (float)((rng.NextDouble() * 2 - 1) * 0.1);
@@ -79,7 +89,8 @@ public abstract partial class MLTestBase
                 if (!halfAct)
                 {
                     using var xBuf = accelerator.Allocate1D(x); using var yBuf = accelerator.Allocate1D<float>(want.Length);
-                    if (f32Weights) conv.RunF32<float>(xBuf.View, wBuf.View, biasBuf.View, yBuf.View, c.N, c.C, c.H, c.W, c.O, c.KH, c.KW, c.SH, c.SW, c.PT, c.PL, c.DH, c.DW, outH, outW); else conv.Run<float>(xBuf.View, wHalf.View, biasBuf.View, yBuf.View, c.N, c.C, c.H, c.W, c.O, c.KH, c.KW, c.SH, c.SW, c.PT, c.PL, c.DH, c.DW, outH, outW);
+                    if (tensorCores) conv.RunF32TensorCores<float>(xBuf.View, wBuf.View, biasBuf.View, yBuf.View, c.N, c.C, c.H, c.W, c.O, c.KH, c.KW, c.SH, c.SW, c.PT, c.PL, c.DH, c.DW, outH, outW);
+                    else if (f32Weights) conv.RunF32<float>(xBuf.View, wBuf.View, biasBuf.View, yBuf.View, c.N, c.C, c.H, c.W, c.O, c.KH, c.KW, c.SH, c.SW, c.PT, c.PL, c.DH, c.DW, outH, outW); else conv.Run<float>(xBuf.View, wHalf.View, biasBuf.View, yBuf.View, c.N, c.C, c.H, c.W, c.O, c.KH, c.KW, c.SH, c.SW, c.PT, c.PL, c.DH, c.DW, outH, outW);
                     got = await yBuf.View.CopyToHostAsync();
                 }
                 else
@@ -87,7 +98,8 @@ public abstract partial class MLTestBase
                     using var xf = accelerator.Allocate1D(x); using var xh = accelerator.Allocate1D<global::ILGPU.Half>(x.Length); using var yh = accelerator.Allocate1D<global::ILGPU.Half>(want.Length);
                     using var yf = accelerator.Allocate1D<float>(want.Length);
                     cvt.FloatToHalf(xf.View, xh.View, x.Length);
-                    if (f32Weights) conv.RunF32<global::ILGPU.Half>(xh.View, wBuf.View, biasBuf.View, yh.View, c.N, c.C, c.H, c.W, c.O, c.KH, c.KW, c.SH, c.SW, c.PT, c.PL, c.DH, c.DW, outH, outW); else conv.Run<global::ILGPU.Half>(xh.View, wHalf.View, biasBuf.View, yh.View, c.N, c.C, c.H, c.W, c.O, c.KH, c.KW, c.SH, c.SW, c.PT, c.PL, c.DH, c.DW, outH, outW);
+                    if (tensorCores) conv.RunF32TensorCores<global::ILGPU.Half>(xh.View, wBuf.View, biasBuf.View, yh.View, c.N, c.C, c.H, c.W, c.O, c.KH, c.KW, c.SH, c.SW, c.PT, c.PL, c.DH, c.DW, outH, outW);
+                    else if (f32Weights) conv.RunF32<global::ILGPU.Half>(xh.View, wBuf.View, biasBuf.View, yh.View, c.N, c.C, c.H, c.W, c.O, c.KH, c.KW, c.SH, c.SW, c.PT, c.PL, c.DH, c.DW, outH, outW); else conv.Run<global::ILGPU.Half>(xh.View, wHalf.View, biasBuf.View, yh.View, c.N, c.C, c.H, c.W, c.O, c.KH, c.KW, c.SH, c.SW, c.PT, c.PL, c.DH, c.DW, outH, outW);
                     cvt.HalfToFloat(yh.View, yf.View, want.Length);
                     got = await yf.View.CopyToHostAsync();
                 }
@@ -98,7 +110,7 @@ public abstract partial class MLTestBase
             }
         }
         if (ran == 0) throw new UnsupportedTestException($"no GEMM path for these convolutions on {accelerator.AcceleratorType}");
-        Console.WriteLine($"[ConvGemm] {(f32Weights ? "fp32 weights " : "")}{accelerator.AcceleratorType}: {string.Join("; ", report)}");
+        Console.WriteLine($"[ConvGemm] {(tensorCores ? "tensor cores " : "")}{(f32Weights ? "fp32 weights " : "")}{accelerator.AcceleratorType}: {string.Join("; ", report)}");
         return $"{ran} convolutions";
     }
 }

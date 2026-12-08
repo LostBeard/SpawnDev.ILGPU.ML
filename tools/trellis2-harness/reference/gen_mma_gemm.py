@@ -1566,6 +1566,118 @@ kernel_packed_v6("F16", swiglu=True)
 kernel_packed_v6("F16", splitk=True)
 kernel_packed_v6("F16", splitk=True, small=True)
 kernel_packed_v6("Bf16", epi=True)
+def kernel_x3_gather():
+    """KernelF16x3Gather (2026-12-08): the implicit-GEMM convolution (Gather A source, 27-stride tap table) at fp32 accuracy for fp32 WEIGHTS: the
+    activations staged as fp16 hi + lo at the power-of-two scale sA (KernelF16x2Dense's split), the weight pre-split by the host's split pass into fp16
+    hi (Wh) and lo (Wl) words at its own power-of-two scale sW (already applied), and three MMAs a k16 step and tile: Ah Wh from zero, + Al Wh, + Ah Wl,
+    then an fp32 add (the dropped Al Wl is 2^-22 of the product; MmaAttention.KernelExact's arithmetic). The epilogue multiplies by 1 / (sA sW) (a power
+    of two: exact) and adds the fp32 bias. 12-08: the SD 1.5 ONNX export's fp32-weight convolutions ran on the portable direct kernel (the VAE 3.1x slower
+    than the fp16-weight export's tensor-core convs, the UNet's convs 33% of a call); PyTorch fp16 is 10.6x faster on the same card. Shared: four
+    128 x 20-word tiles (40 KB)."""
+    mma = "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};"
+    w("    /// <summary>The Gather convolution at fp32 accuracy for an fp32 weight: fp16 hi + lo activations (scale from Scl[0] = max|A|) and the weight's fp16 hi / lo")
+    w("    /// words (Wh, Wl, pre-scaled by the scale of Scl[1] = max|W|; [N][K] like Wu), three MMAs a step. grid / group as KernelF16Gather; fp32 bias.</summary>")
+    w("    public static void KernelF16x3Gather(F4V A, U4V Wh, U4V Wl, FV bias, FV C, IV nbr, UV Scl, int M, int K, int N, int cin, int hasBias)")
+    w("    {")
+    w("        float sA = MmaAttention.Pow2Scale(Scl[0]), sW = MmaAttention.Pow2Scale(Scl[1]);")
+    w("        float outScale = (1f / sA) * (1f / sW);")
+    w("        int numTilesN = (N + BN - 1) / BN;")
+    w("        int tileRow = Grid.IdxX / numTilesN;")
+    w("        int tileCol = Grid.IdxX % numTilesN;")
+    w("        int tid = Group.IdxX;")
+    w("        int warp = tid >> 5, lane = tid & 31;")
+    w("        int g = lane >> 2, t = lane & 3;")
+    w("        int wm = warp >> 2, wn = warp & 3;")
+    w("        var aS = SharedMemory.Allocate<uint>(BM * RowWords);")
+    w("        var aL = SharedMemory.Allocate<uint>(BM * RowWords);")
+    w("        var bS = SharedMemory.Allocate<uint>(BN * RowWords);")
+    w("        var bL = SharedMemory.Allocate<uint>(BN * RowWords);")
+    for mt in range(MT):
+        for nt in range(NT):
+            w(f"        float c{mt}{nt}0 = 0f, c{mt}{nt}1 = 0f, c{mt}{nt}2 = 0f, c{mt}{nt}3 = 0f;")
+    w("        int arow = tid >> 3, a4 = tid & 7;")
+    w("        int brow = tid >> 2, b4 = tid & 3;")
+    for i in range(4):
+        w(f"        int aRg{i} = tileRow * BM + arow + {32 * i}; int aOk{i} = aRg{i} < M ? 1 : 0;")
+        w(f"        long nbrBase{i} = (long)aRg{i} * 27;")
+    for i in range(2):
+        w(f"        int bRg{i} = tileCol * BN + brow + {64 * i}; int bOk{i} = bRg{i} < N ? 1 : 0;")
+        w(f"        long bBase{i} = (long)bRg{i} * (K >> 3) + b4;")
+    w("        F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;")
+    w("        U4 pbh0 = default, pbh1 = default, pbl0 = default, pbl1 = default;")
+    def load(kt_expr):
+        lines = [f"int kkL = ({kt_expr}) / cin, c0L = ({kt_expr}) - kkL * cin;"]
+        for i in range(4):
+            lines.append(f"{{ int src = aOk{i} != 0 ? nbr[nbrBase{i} + kkL] : -1; pa{i} = src >= 0 ? A[(long)src * (cin >> 2) + (c0L >> 2) + a4] : default(F4); }}")
+        for i in range(2):
+            lines.append(f"pbh{i} = bOk{i} != 0 ? Wh[bBase{i} + (({kt_expr}) >> 3)] : default(U4); pbl{i} = bOk{i} != 0 ? Wl[bBase{i} + (({kt_expr}) >> 3)] : default(U4);")
+        return lines
+    w("        {")
+    for l in load("0"):
+        w("            " + l)
+    w("        }")
+    w("        for (int kt = 0; kt < K; kt += BK)")
+    w("        {")
+    for i in range(4):
+        for (half, x, y) in ((0, "X", "Y"), (1, "Z", "W")):
+            idx = f"(arow + {32 * i}) * RowWords + a4 * 2 + {half}"
+            w(f"            {{ float x0 = pa{i}.{x} * sA, x1 = pa{i}.{y} * sA; float h0 = R16(x0), h1 = R16(x1); aS[{idx}] = PackF16(h0, h1); aL[{idx}] = PackF16(x0 - h0, x1 - h1); }}")
+    for i in range(2):
+        for j, c in enumerate("XYZW"):
+            w(f"            bS[(brow + {64 * i}) * RowWords + b4 * 4 + {j}] = pbh{i}.{c}; bL[(brow + {64 * i}) * RowWords + b4 * 4 + {j}] = pbl{i}.{c};")
+    w("            Group.Barrier();")
+    w("            if (kt + BK < K)")
+    w("            {")
+    for l in load("kt + BK"):
+        w("                " + l)
+    w("            }")
+    w("            for (int s = 0; s < 2; s++)")
+    w("            {")
+    w("                int kw = s * 8;")
+    for nt in range(NT):
+        w(f"                int br{nt} = (wn * 32 + {nt * 8} + g) * RowWords + kw + t;")
+        w(f"                uint bh{nt}0 = bS[br{nt}], bh{nt}1 = bS[br{nt} + 4], bl{nt}0 = bL[br{nt}], bl{nt}1 = bL[br{nt} + 4];")
+    for mt in range(MT):
+        w(f"                int ar{mt} = (wm * 64 + {mt * 16} + g) * RowWords + kw + t;")
+        for (src, sfx) in (("aS", "h"), ("aL", "l")):
+            w(f"                uint a{sfx}{mt}0 = {src}[ar{mt}];")
+            w(f"                uint a{sfx}{mt}1 = {src}[ar{mt} + 8 * RowWords];")
+            w(f"                uint a{sfx}{mt}2 = {src}[ar{mt} + 4];")
+            w(f"                uint a{sfx}{mt}3 = {src}[ar{mt} + 8 * RowWords + 4];")
+    for mt in range(MT):
+        for nt in range(NT):
+            w("                {")
+            w(f'                CudaAsm.Emit("{mma}",')
+            w(f"                    out float e0, out float e1, out float e2, out float e3, ah{mt}0, ah{mt}1, ah{mt}2, ah{mt}3, bh{nt}0, bh{nt}1, 0f, 0f, 0f, 0f);")
+            w(f'                CudaAsm.Emit("{mma}",')
+            w(f"                    out float f0, out float f1, out float f2, out float f3, al{mt}0, al{mt}1, al{mt}2, al{mt}3, bh{nt}0, bh{nt}1, e0, e1, e2, e3);")
+            w(f'                CudaAsm.Emit("{mma}",')
+            w(f"                    out float d0, out float d1, out float d2, out float d3, ah{mt}0, ah{mt}1, ah{mt}2, ah{mt}3, bl{nt}0, bl{nt}1, f0, f1, f2, f3);")
+            w(f"                c{mt}{nt}0 += d0; c{mt}{nt}1 += d1; c{mt}{nt}2 += d2; c{mt}{nt}3 += d3;")
+            w("                }")
+    w("            }")
+    w("            Group.Barrier();")
+    w("        }")
+    for mt in range(MT):
+        for nt in range(NT):
+            w("        {")
+            w(f"            int m0 = tileRow * BM + wm * 64 + {mt * 16} + g, m1 = m0 + 8;")
+            w(f"            int n0 = tileCol * BN + wn * 32 + {nt * 8} + 2 * t, n1 = n0 + 1;")
+            w("            float bias0 = 0f, bias1 = 0f;")
+            w("            if (hasBias != 0) { if (n0 < N) bias0 = bias[n0]; if (n1 < N) bias1 = bias[n1]; }")
+            for (mrow, ci0, ci1) in (("m0", 0, 1), ("m1", 2, 3)):
+                w(f"            if ({mrow} < M)")
+                w("            {")
+                for (ncol, ci) in (("n0", ci0), ("n1", ci1)):
+                    b = "bias0" if ncol == "n0" else "bias1"
+                    w(f"                if ({ncol} < N) C[(long){mrow} * N + {ncol}] = c{mt}{nt}{ci} * outScale + {b};")
+                w("            }")
+            w("        }")
+    w("    }")
+    w("")
+
+
+kernel_x3_gather()
 w("    // silu(g) u for two columns, rounded to f16 and packed (low half = the first): ActivationKernels.SwiGLUImpl's expression, PackA16Impl's rounding")
 w("    private static uint SwiPack(float g0, float u0, float g1, float u1)")
 w("    {")

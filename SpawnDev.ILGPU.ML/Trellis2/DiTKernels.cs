@@ -668,7 +668,8 @@ public sealed class DiTKernels
     private Action<KernelConfig, FV, UV, FV, UV, int, int, int, int, int, int, int, int>? _flashExact;
     private Action<KernelConfig, FV, UV, FV, FV, int, int, int, int, int, int, int, int, int>? _flashBias;   // BiasedAttention on the tensor cores
     private Action<KernelConfig, FV, UV, FV, FV, UV, int, int, int, int, int, int, int, int, int>? _flashExactBias;
-    private Action<Index1D, FV, UV, FV, UV, int, int, int, int, int>? _splitPairs;
+    private Action<Index1D, FV, UV, FV, UV, int, int, int, int, int>? _splitPairs, _splitPairsSm75;
+    private readonly Action<KernelConfig, FV, UV, FV, UV, int, int, int, int, int, int, int, int>?[] _flashWidth = new Action<KernelConfig, FV, UV, FV, UV, int, int, int, int, int, int, int, int>?[6];
     private Action<Index1D, FV, FV, UV, int, int, int, int, int, int>? _maxAbs;
     private Action<Index1D, FV, FV, int, int, int>? _keyMean;
     private MemoryBuffer1D<uint, Stride1D.Dense>? _kvSplit;
@@ -686,7 +687,7 @@ public sealed class DiTKernels
     public static long MaxAttentionPairsPerDispatch { get; set; } = long.TryParse(Environment.GetEnvironmentVariable("TRELLIS2_ATTN_PAIRS"), out var ap) && ap > 0 ? ap : 1L << 28;
 
     /// <summary>True when <see cref="Attention"/> runs a flash kernel (no score matrix, <c>scores</c> may be default): the tensor-core one or the portable one.</summary>
-    public bool UsesFlashAttention(int headDim) => UsesMmaAttention(headDim) || UsesMmaExactAttention(headDim) || UsesTiledAttention(headDim);
+    public bool UsesFlashAttention(int headDim) => UsesMmaAttention(headDim) || UsesMmaExactAttention(headDim) || UsesMmaWidthAttention(headDim) || UsesTiledAttention(headDim);
     /// <summary>
     /// With <see cref="PreciseActivations"/> on a tensor-core card: run head-width-128 attention on <see cref="MmaAttention.KernelExact"/> (q, k, v and the
     /// probabilities as hi + lo fp16 halves at power-of-two scales, three MMAs per product, fp32 sums: fp32 accuracy) instead of the portable fp32 kernel.
@@ -704,6 +705,22 @@ public sealed class DiTKernels
     public static bool CenterAttentionKeys { get; set; } = Environment.GetEnvironmentVariable("TRELLIS2_ATTN_CENTER") != "0";
     private bool UsesMmaExactAttention(int headDim)
         => EnableTensorCores && PreciseActivations && ExactTensorCoreAttention && SpawnDev.ILGPU.ML.Kernels.CudaCaps.TensorCores(_acc) && headDim == MmaAttention.HeadDim;
+    /// <summary>
+    /// The SD 1.x UNet's head widths (40 / 80 / 160) on the tensor cores at fp32 accuracy (<see cref="MmaAttentionWidths"/>: <see cref="MmaAttention.KernelExact"/>'s
+    /// fp16 hi / lo form, so on regardless of <see cref="PreciseActivations"/>): sm_80+ and Turing (sm_75, m16n8k8). Default true; env ML_MMA_WIDTHS=0 turns it off
+    /// for new instances (A/B runs). 12-08: those widths were 46% of an SD 1.5 768 UNet call on the portable fp32 kernels, PyTorch fp16 10.6x faster overall.
+    /// </summary>
+    public bool WidthTensorCoreAttention { get; set; } = DefaultWidthTensorCoreAttention;
+    /// <summary>The default of <see cref="WidthTensorCoreAttention"/> for new instances.</summary>
+    public static bool DefaultWidthTensorCoreAttention { get; set; } = Environment.GetEnvironmentVariable("ML_MMA_WIDTHS") != "0";
+    /// <summary>Tests: run the Turing (m16n8k8) width kernels on an sm_80+ card too, so their arithmetic is gated where no Turing card is.</summary>
+    internal static bool ForceSm75WidthKernels { get; set; }
+    /// <summary>The keys the width kernels' centring mean is taken over (the first ones; see PrepareExact): 256 removes a common part as well as all of them would.</summary>
+    internal const int WidthMeanKeys = 256;
+    private bool UsesMmaWidthAttention(int headDim)
+        => EnableTensorCores && WidthTensorCoreAttention && Array.IndexOf(MmaAttentionWidths.Widths, headDim) >= 0
+           && SpawnDev.ILGPU.ML.Kernels.CudaCaps.TuringTensorCores(_acc);
+    private bool WidthSm75 => ForceSm75WidthKernels || !SpawnDev.ILGPU.ML.Kernels.CudaCaps.TensorCores(_acc);
     private bool UsesMmaAttention(int headDim)
         => EnableTensorCores && !PreciseActivations && SpawnDev.ILGPU.ML.Kernels.CudaCaps.TensorCores(_acc) && headDim == MmaAttention.HeadDim;    // sm_80 PTX (Kernels/CudaCaps); bf16 q / k / v
     /// <summary>Portable flash attention (<see cref="TiledAttention"/>): needs 256-thread groups and warp shuffles over groups of 4 lanes.</summary>
@@ -802,7 +819,10 @@ public sealed class DiTKernels
     // The exact tensor-core kernels' inputs (MmaAttention.KernelExact / KernelExactBias): the keys' mean (when CenterAttentionKeys), the largest |value| of q,
     // of the centred k and of v (MmaAttention.MaxAbs into _scl), then k / v as (hi, lo) fp16 pair words at those power-of-two scales (MmaAttention.SplitPairs):
     // one split pass here instead of one per query tile inside the kernel. All on the stream: no host round trip.
-    private void PrepareExact(FV q, int qStride, int qOff, FV kv, int kvStride, int kOff, int vOff, int Nq, int Nk, int H, int D)
+    // meanKeys: how many keys (from the first) the centring mean is taken over; 0 = all. Any vector common to every key gives the same attention (a
+    // softmax does not see a per-query shift): the mean only has to remove the keys' common part so the hi / lo halves spend their bits on the variation.
+    // KeyMean is one thread a column looping over the keys, so all 9216 of an SD 768 attention cost a serial pass a head.
+    private void PrepareExact(FV q, int qStride, int qOff, FV kv, int kvStride, int kOff, int vOff, int Nq, int Nk, int H, int D, bool sm75 = false, int meanKeys = 0)
     {
         if ((kvStride & 1) != 0 || (kOff & 1) != 0 || (vOff & 1) != 0) throw new ArgumentException("the tensor-core attention reads k / v as pairs: kvStride, kOff and vOff must be even");
         _splitPairs ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, UV, FV, UV, int, int, int, int, int>(MmaAttention.SplitPairs);
@@ -812,12 +832,17 @@ public sealed class DiTKernels
         if (_kvSplit == null || _kvSplit.Length < 2 * pairs) { _kvSplit?.Dispose(); _kvSplit = _acc.Allocate1D<uint>(2 * pairs); }
         if (_kMean == null || _kMean.Length < H * D) { _kMean?.Dispose(); _kMean = _acc.Allocate1D<float>(H * D); }
         _scl ??= _acc.Allocate1D<uint>(4);
-        if (CenterAttentionKeys) _keyMean(H * D, kv, _kMean.View, Nk, kvStride, kOff); else _kMean.MemSetToZero();
+        if (CenterAttentionKeys) _keyMean(H * D, kv, _kMean.View, meanKeys > 0 ? Math.Min(Nk, meanKeys) : Nk, kvStride, kOff); else _kMean.MemSetToZero();
         _scl.MemSetToZero();
         _maxAbs(MmaAttention.MaxAbsThreads, q, _kMean.View, _scl.View, 0, Nq, qStride, qOff, H * D, 0);
         _maxAbs(MmaAttention.MaxAbsThreads, kv, _kMean.View, _scl.View, 1, Nk, kvStride, kOff, H * D, 1);
         _maxAbs(MmaAttention.MaxAbsThreads, kv, _kMean.View, _scl.View, 2, Nk, kvStride, vOff, H * D, 0);
-        _splitPairs((int)pairs, kv, _kvSplit.View, _kMean.View, _scl.View, kvStride, kOff, vOff, H * D, Nk);
+        if (sm75)
+        {
+            _splitPairsSm75 ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, UV, FV, UV, int, int, int, int, int>(MmaAttentionWidths.SplitPairsSm75);
+            _splitPairsSm75((int)pairs, kv, _kvSplit.View, _kMean.View, _scl.View, kvStride, kOff, vOff, H * D, Nk);
+        }
+        else _splitPairs((int)pairs, kv, _kvSplit.View, _kMean.View, _scl.View, kvStride, kOff, vOff, H * D, Nk);
     }
 
     // ---- head-major attention on the portable flash kernels (the ONNX FusedAttention operator's layout) ----
@@ -845,7 +870,7 @@ public sealed class DiTKernels
     /// </summary>
     public bool TryAttentionHeadMajor(FV q, FV k, FV v, FV o, int heads, int Sq, int Sk, int D, float scale)
     {
-        if (UsesMmaExactAttention(D) || UsesMmaAttention(D) || !UsesTiledAttention(D)) return false;
+        if (UsesMmaExactAttention(D) || UsesMmaAttention(D) || !(UsesTiledAttention(D) || UsesMmaWidthAttention(D))) return false;
         long qPer = (long)Sq * D, kvPer = (long)Sk * 2 * D;
         if (heads * qPer > int.MaxValue || heads * (long)Sk * D > int.MaxValue) return false;
         long qPitch = (qPer + 63) / 64 * 64, kvPitch = (kvPer + 63) / 64 * 64;      // 256-byte-aligned heads (WebGPU binds views only there)
@@ -884,6 +909,21 @@ public sealed class DiTKernels
             PrepareExact(q, qStride, qOff, kv, kvStride, kOff, vOff, Nq, Nk, H, D);
             _flashExact ??= _acc.LoadStreamKernel<FV, UV, FV, UV, int, int, int, int, int, int, int, int>(MmaAttention.KernelExact);
             _flashExact(new KernelConfig(((Nq + MmaAttention.QTile - 1) / MmaAttention.QTile) * H, MmaAttention.Threads),
+                q, _kvSplit!.View, o, _scl!.View, Nq, Nk, H, qStride, qOff, kvStride, kOff, vOff);
+            return;
+        }
+        if (UsesMmaWidthAttention(D))
+        {
+            bool sm75 = WidthSm75;
+            PrepareExact(q, qStride, qOff, kv, kvStride, kOff, vOff, Nq, Nk, H, D, sm75, WidthMeanKeys);
+            int wi = 2 * Array.IndexOf(MmaAttentionWidths.Widths, D) + (sm75 ? 1 : 0);
+            _flashWidth[wi] ??= _acc.LoadStreamKernel<FV, UV, FV, UV, int, int, int, int, int, int, int, int>(wi switch
+            {
+                0 => MmaAttentionWidths.KernelD40, 1 => MmaAttentionWidths.KernelD40Sm75,
+                2 => MmaAttentionWidths.KernelD80, 3 => MmaAttentionWidths.KernelD80Sm75,
+                4 => MmaAttentionWidths.KernelD160, _ => MmaAttentionWidths.KernelD160Sm75,
+            });
+            _flashWidth[wi]!(new KernelConfig(((Nq + MmaAttentionWidths.QTile - 1) / MmaAttentionWidths.QTile) * H, MmaAttentionWidths.Threads),
                 q, _kvSplit!.View, o, _scl!.View, Nq, Nk, H, qStride, qOff, kvStride, kOff, vOff);
             return;
         }

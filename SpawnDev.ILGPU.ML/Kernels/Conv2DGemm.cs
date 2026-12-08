@@ -1,6 +1,7 @@
 using System.Numerics;
 using ILGPU;
 using ILGPU.Runtime;
+using ILGPU.Runtime.Cuda;
 using SpawnDev.ILGPU.ML.Tensors;
 using SpawnDev.ILGPU.ML.Trellis2;
 
@@ -95,6 +96,80 @@ public sealed class Conv2DGemm : IDisposable
         long M = (long)batch * outH * outW, rows = (long)batch * inH * inW;
         if (M * 27 >= int.MaxValue || rows * inC >= int.MaxValue || M * outC >= int.MaxValue || (long)outC * taps * inC >= int.MaxValue) return false;
         return _sk.ConvTapsExactOk((int)M, taps, inC, outC, rows);
+    }
+
+    /// <summary>
+    /// True when <see cref="RunF32TensorCores{T}"/> takes this fp32-weight convolution: CUDA sm_80+ (<see cref="CudaCaps.TensorCores"/>), inC a multiple of the
+    /// tensor-core K tile (32: a tile never straddles a tap), and the shapes of <see cref="Supports"/>. Off with <see cref="F32TensorCores"/> = false.
+    /// </summary>
+    public bool SupportsF32TensorCores(int batch, int inC, int inH, int inW, int outC, int kH, int kW, int outH, int outW)
+    {
+        if (!Enabled || !F32TensorCores || SuspendCount > 0 || !DiTKernels.EnableTensorCores || !CudaCaps.TensorCores(_acc)) return false;
+        int taps = kH * kW;
+        if (taps < 1 || taps > 27 || inC % MmaGemm.BK != 0 || outC < 8 || (outC & 1) != 0) return false;
+        long M = (long)batch * outH * outW, rows = (long)batch * inH * inW;
+        return M * 27 < int.MaxValue && rows * inC < int.MaxValue && M * outC < int.MaxValue && (long)outC * taps * inC < int.MaxValue;
+    }
+
+    /// <summary>Off switch for the fp32-weight tensor-core convolution (env <c>CONV_F32_TC=0</c>): A/B runs and tests.</summary>
+    public static bool F32TensorCores = Environment.GetEnvironmentVariable("CONV_F32_TC") != "0";
+
+    private MemoryBuffer1D<uint, Stride1D.Dense>? _tcScl;
+    private MemoryBuffer1D<float, Stride1D.Dense>? _tcDummy;
+    private Action<Index1D, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int, int>? _tcMaxAbs;
+    private Action<Index1D, FV, HV, HV, ArrayView1D<uint, Stride1D.Dense>, int, int>? _tcSplit;
+    private Action<KernelConfig, ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>? _tcConv;
+
+    // x rounded to fp16 (nearest even) as a float; PTX, so no compiler can fold the round trip away
+    private static float R16(float x)
+    {
+        CudaAsm.Emit("{ .reg .f16 r16t; cvt.rn.f16.f32 r16t, %1; cvt.f32.f16 %0, r16t; }", out float r, x);
+        return r;
+    }
+    // fp32 weight [co][ci][taps] -> fp16 hi / lo [co][taps][ci] of w * Pow2Scale(scl[1]) (max |w| in [2^14, 2^15): both halves in fp16's normal range for
+    // every weight within 2^-24 of the largest): hi = fp16(x), lo = fp16(x - hi), x - hi exact in fp32
+    private static void SplitScaledImpl(Index1D idx, FV src, HV hi, HV lo, ArrayView1D<uint, Stride1D.Dense> scl, int cin, int taps)
+    {
+        int ci = idx % cin, t = idx / cin % taps, co = idx / (cin * taps);
+        float v = src[((long)co * cin + ci) * taps + t] * MmaAttention.Pow2Scale(scl[1]);
+        float h = R16(v);
+        hi[idx] = (global::ILGPU.Half)h;
+        lo[idx] = (global::ILGPU.Half)(v - h);
+    }
+
+    /// <summary>
+    /// <see cref="RunF32"/> on the tensor cores (MmaGemm.KernelF16x3Gather, 12-08): the activation as fp16 hi + lo at a power-of-two scale, the fp32 weight as fp16
+    /// hi + lo at its own, three MMAs a step and fp32 accumulation: fp32 accuracy (MmaAttention.KernelExact's arithmetic). The SD 1.5 ONNX export's fp32-weight
+    /// convolutions ran on the portable direct kernel: its VAE 3.1x slower than the fp16-weight export's tensor-core convs (RTX 4070), its UNet's convs 33% of a call.
+    /// Needs <see cref="SupportsF32TensorCores"/>.
+    /// </summary>
+    public void RunF32TensorCores<T>(ArrayView1D<T, Stride1D.Dense> x, FV w, FV bias, ArrayView1D<T, Stride1D.Dense> y,
+        int batch, int inC, int inH, int inW, int outC, int kH, int kW, int strideH, int strideW, int padTop, int padLeft, int dilH, int dilW, int outH, int outW)
+        where T : unmanaged, INumber<T>
+    {
+        int taps = kH * kW, inHW = inH * inW, outHW = outH * outW;
+        int M = batch * outHW, K = taps * inC;
+        long nX = (long)batch * inHW * inC, nO = (long)M * outC, nW = (long)outC * taps * inC;
+        var xn = Grow(ref _xNhwc, nX).View.SubView(0, nX); var on = Grow(ref _oNhwc, nO).View.SubView(0, nO);
+        var table = Grow(ref _table, (long)M * 27).View.SubView(0, (long)M * 27);
+        var hi = Grow(ref _wPerm, nW).View.SubView(0, nW); var lo = Grow(ref _wLo, nW).View.SubView(0, nW);
+        _tcScl ??= _acc.Allocate1D<uint>(4);
+        _tcDummy ??= _acc.Allocate1D<float>(4);
+
+        ToNhwc<T>(x, xn, inC, inHW, batch * inHW * inC);
+        _tableKernel2 ??= _acc.LoadAutoGroupedStreamKernel<Index1D, IV, int, int, int, int, int, int, int, int, int, int, int>(Table2Impl);
+        _tableKernel2(M * taps, table, inH, inW, outH, outW, kH, kW, strideH, strideW, padTop, padLeft, (dilH << 8) | dilW);
+        _tcMaxAbs ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int, int>(MmaAttention.MaxAbs);
+        _tcScl.MemSetToZero();
+        _tcMaxAbs(MmaAttention.MaxAbsThreads, xn, _tcDummy.View, _tcScl.View, 0, batch * inHW, inC, 0, inC, 0);
+        _tcMaxAbs(MmaAttention.MaxAbsThreads, w, _tcDummy.View, _tcScl.View, 1, outC, K, 0, K, 0);
+        _tcSplit ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, HV, HV, ArrayView1D<uint, Stride1D.Dense>, int, int>(SplitScaledImpl);
+        _tcSplit((int)nW, w, hi, lo, _tcScl.View, inC, taps);
+        _tcConv ??= _acc.LoadStreamKernel<ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF16x3Gather);
+        int tiles = ((M + MmaGemm.BM - 1) / MmaGemm.BM) * ((outC + MmaGemm.BN - 1) / MmaGemm.BN);
+        _tcConv(new KernelConfig(tiles, MmaGemm.Threads), xn.Cast<float, F4>(), hi.Cast<global::ILGPU.Half, U4>(), lo.Cast<global::ILGPU.Half, U4>(), bias, on, table, _tcScl.View,
+            M, K, outC, inC, 1);
+        FromNhwc<T>(on, y, outC, outHW, M * outC);
     }
 
     // fp32 weight [co][ci][taps] -> two fp16 weights [co][taps][ci]: hi = half(w), lo = half((w - hi) * 2048); hi + lo / 2048 carries 22 bits of the mantissa
@@ -209,7 +284,8 @@ public sealed class Conv2DGemm : IDisposable
     {
         foreach (var r in _retired) r.Dispose();
         _retired.Clear();
-        _xNhwc?.Dispose(); _oNhwc?.Dispose(); _table?.Dispose(); _wPerm?.Dispose(); _biasHalf?.Dispose(); _wLo?.Dispose(); _oLo?.Dispose();
+        _xNhwc?.Dispose(); _oNhwc?.Dispose(); _table?.Dispose(); _wPerm?.Dispose(); _biasHalf?.Dispose(); _wLo?.Dispose(); _oLo?.Dispose(); _tcScl?.Dispose(); _tcDummy?.Dispose();
+        _tcScl = null; _tcDummy = null;
         _xNhwc = _oNhwc = null; _table = null; _wPerm = _biasHalf = _wLo = null; _oLo = null;
     }
 }

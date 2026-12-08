@@ -167,6 +167,68 @@ public abstract partial class MLTestBase
         await FusedAttnOpOracle(accelerator, nHeads: 2, kvHeads: 2, seqQ: 17, seqKV: 19, headDim: 160, causal: false, window: 0, scale: 0.05f, kvOffset: 0);
     });
 
+    /// <summary>
+    /// The SD 1.x head widths (40 / 80 / 160) on the tensor cores at fp32 accuracy (Trellis2.MmaAttentionWidths, 12-08): DiTKernels.TryAttentionHeadMajor
+    /// against a float64 oracle, the sm_80 kernels (m16n8k16 with an m16n8k8 tail at 40) and the Turing ones (m16n8k8 only, forced on an sm_80+ card so
+    /// their arithmetic is gated where no RTX 20 card is). Shapes cross both tiles (128 queries, 32 keys) with ragged ends, self- and cross-shaped, an
+    /// explicit scale, and keys with a large common part (what the centring is for; 600 keys: more than its 256-key sample). The portable fp32 flash kernel (the tensor cores off) is the
+    /// control: the tensor-core error must be no worse than twice it. CUDA sm_75+.
+    /// </summary>
+    [TestMethod]
+    public async Task Attn_WidthTensorCores_MatchFloat64() => await RunTest(async accelerator =>
+    {
+        if (!SpawnDev.ILGPU.ML.Kernels.CudaCaps.TuringTensorCores(accelerator)) throw new UnsupportedTestException("CUDA sm_75+ tensor cores");
+        var notes = new List<string>();
+        var cases = new (int H, int Sq, int Sk, int D, float Scale)[] { (2, 150, 150, 40, 0f), (3, 137, 70, 80, 0f), (2, 129, 161, 160, 0.05f), (1, 33, 9, 40, 1f), (1, 40, 600, 80, 0f) };   // 600 keys: past the centring mean's 256-key sample
+        bool saved = Trellis2.DiTKernels.ForceSm75WidthKernels;
+        try
+        {
+            foreach (var (H, Sq, Sk, D, scale) in cases)
+            {
+                var rng = new Random(1000 + D + Sq);
+                float[] R(int n, float off) { var a = new float[n]; for (int i = 0; i < n; i++) a[i] = (float)(rng.NextDouble() * 2 - 1) * 1.5f + off; return a; }
+                var q = R(H * Sq * D, 0f); var k = R(H * Sk * D, 3f); var v = R(H * Sk * D, 0f);
+                double sc = scale > 0 ? scale : 1 / Math.Sqrt(D);
+                var expected = new double[q.Length];
+                for (int h = 0; h < H; h++)
+                    for (int i = 0; i < Sq; i++)
+                    {
+                        var sj = new double[Sk]; double m = double.NegativeInfinity;
+                        for (int j = 0; j < Sk; j++)
+                        {
+                            double dot = 0; for (int e = 0; e < D; e++) dot += (double)q[(h * Sq + i) * D + e] * k[(h * Sk + j) * D + e];
+                            sj[j] = dot * sc; m = Math.Max(m, sj[j]);
+                        }
+                        double z = 0; for (int j = 0; j < Sk; j++) { sj[j] = Math.Exp(sj[j] - m); z += sj[j]; }
+                        for (int e = 0; e < D; e++)
+                        {
+                            double acc = 0; for (int j = 0; j < Sk; j++) acc += sj[j] * v[(h * Sk + j) * D + e];
+                            expected[(h * Sq + i) * D + e] = acc / z;
+                        }
+                    }
+                using var qb = accelerator.Allocate1D(q); using var kb = accelerator.Allocate1D(k); using var vb = accelerator.Allocate1D(v);
+                using var ob = accelerator.Allocate1D<float>(q.Length);
+                async Task<double> Run(bool tensorCores, bool sm75)
+                {
+                    Trellis2.DiTKernels.ForceSm75WidthKernels = sm75;
+                    var dit = new Trellis2.DiTKernels(accelerator) { WidthTensorCoreAttention = tensorCores };
+                    ob.MemSetToZero();
+                    if (!dit.TryAttentionHeadMajor(qb.View, kb.View, vb.View, ob.View, H, Sq, Sk, D, scale)) throw new Exception($"D={D}: TryAttentionHeadMajor declined");
+                    var got = await ob.CopyToHostAsync<float>();
+                    double err = 0; for (int i = 0; i < got.Length; i++) err = Math.Max(err, Math.Abs(got[i] - expected[i]));
+                    return err;
+                }
+                double ePortable = await Run(false, false), eSm80 = await Run(true, false), eSm75 = await Run(true, true);
+                notes.Add($"H{H} {Sq}x{Sk} D{D} scale {scale}: max |err| portable fp32 {ePortable:E2}, tensor cores sm80 {eSm80:E2}, sm75 {eSm75:E2}");
+                double tol = Math.Max(2 * ePortable, 1e-6);
+                if (eSm80 > tol || eSm75 > tol) throw new Exception($"D={D}: tensor-core error over {tol:E2}. " + string.Join("; ", notes));
+            }
+        }
+        finally { Trellis2.DiTKernels.ForceSm75WidthKernels = saved; }
+        Console.WriteLine("[WidthTC] " + string.Join("; ", notes));
+        return string.Join("; ", notes);
+    });
+
     [TestMethod]
     public async Task AttnOp_FusedAttention_ExplicitScale_MatchesCPU() => await RunTest(async accelerator =>
         // gemma's query_pre_attn_scalar path: scale != 1/sqrt(headDim).

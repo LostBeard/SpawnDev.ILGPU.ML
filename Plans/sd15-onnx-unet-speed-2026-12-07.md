@@ -46,6 +46,9 @@ slot (sdprof, second call, no per-op sync).
 | batch 1 | 0.223 s | 0.065 s | 0.69 s | 3.1x / 10.6x slower |
 | batch 4 | 0.863 s | 0.259 s | 2.69 s | 3.1x / 10.4x slower |
 
+Lore's RTX 2060 (sm_75, no TF32 so its fp32 is plain FP32), the same script: fp32 b1 0.465 s, b4 1.788 s; fp16 b1 0.162 s, b4 0.566 s. Ours there
+(local.11, 768 b2 with cfg = b4 a call): ~6.1 s a step in Chrome, ~7 s on CUDA: ~3.4x off fp32 and ~11x off fp16, the 4070's ratios.
+
 Ours at batch 1: self-attention 322 ms (46%, more than PyTorch fp32's whole call), Conv 234 ms (33%), Add/FusedLinear 85 ms (12%).
 Note: PyTorch's "fp32" runs its convs in TF32 (10-bit mantissa), so it is not an fp32-precision yardstick; fp16 is what ComfyUI runs by default and
 is the speed target TJ's rule points at. Our route to it without a quality loss is the tensor cores with exact hi / lo fp16 splits (items 1 and 2):
@@ -67,6 +70,18 @@ at 256->256 384^2, 0.81-0.85x at 768^2 (256->256 768^2: direct 147 ms, tiled 174
 half-weight kernel (Conv2DGemm.Run with HV weights); matching it for fp32 weights without losing precision = a tensor-core conv with exact hi / lo
 weight halves (as SdKernels.ConvTapsExactSplit does for the native SD VAE), not a routing change.
 
+## 12-08 tensor cores at fp32 accuracy (RTX 4070 CUDA, same slot, sdprof second call, latent 96)
+
+| one UNet call | before | + width TC attention | + fp32-weight TC conv |
+|---|---|---|---|
+| batch 1 | 0.69 s (attn 320 ms, Conv 234, Add 84) | 0.45 s (attn 76 ms) | 0.36 s (Conv 152 ms, Add 84, attn 75) |
+| batch 4 | 2.69 s | | 1.25 s (Conv 421, Add 322, attn 307) |
+
+Now 5.5x off PyTorch fp16 at b1 (0.065 s), 4.8x at b4 (0.259 s); 1.45-1.6x off its TF32 fp32. Accuracy gates (run 22 / 22b, CUDA): attention max error
+vs float64 5.4e-8 to 9.2e-7 (portable fp32 1.5e-7 to 1.4e-6), the sm_75 kernels forced on the 4070; conv relRMS 1.6e-7 to 2.6e-7 (portable split 1.2e-7 to 5.7e-7).
+Open: Conv is still 41% (152 ms for ~0.9 TFLOP at b1: the per-call MaxAbs over the activation, the weight split, NCHW <-> NHWC, and no sm_75 variant yet);
+"Add" (the FusedLinear) 23% on the portable kernel: the dense form of KernelF16x3Gather is next; Turing needs the conv's m16n8k8 variant.
+
 ## Hardware reach (12-08, Lore's RTX 2060 = Turing sm_75)
 
 Every tensor-core path we have (MmaGemm, MmaAttention, its exact form) gates on CudaCaps.TensorCores = sm_80: they emit mma m16n8k16 (bf16, or f16
@@ -83,6 +98,12 @@ no tensor-core route there: its gains come from the portable kernels (shader-f16
    (exact); P.V's n-dimension in steps of 8 (40 / 80 / 160 fine); the exact split (KernelExact: fp16 hi / lo pairs) for PreciseActivations.
    CUDA only; then DiTKernels.TryAttentionHeadMajor prefers it where UsesMmaAttention(D) for the new widths. Gate: the head-major oracle test at
    40 / 80 / 160 plus the SD 1.5 profile (sdprof) before / after.
-2. Conv and Linear at ~4.5-5.5 TFLOP/s fp32: the ONNX Conv / FusedLinear path on the tensor cores (TF32 or fp16 with an exact split, as the
+2. (12-08 scoping) What exists: the fp16-WEIGHT ONNX Conv runs Conv2DGemm.Run -> SparseKernels.ConvTaps -> MmaGemm.KernelF16Gather on CUDA sm_80
+   (implicit GEMM through the tap table; it rounds the ACTIVATIONS to fp16, a precision cut that the fp16-weight exports already accepted). The DiT
+   Linear has the exact-activation form: MmaGemm.KernelF16x2Dense (activations fp16 hi + lo at a power-of-two scale, two MMA passes, fp16 weights).
+   For fp32 weights at fp32 accuracy the missing kernel is a GATHER form with the weights split too (hi + lo fp16, as Conv2DGemm.RunF32 splits them
+   for the portable path): three MMAs a k-step (Ah Wh + Al Wh + Ah Wl, from zero, fp32 add: the exact attention's arithmetic), plus an sm_75 (m16n8k8)
+   variant. Generator: gen_mma_gemm.py (kernel_split). The same kernel in dense form serves the ONNX FusedLinear (the "Add" share).
+   Was: Conv and Linear at ~4.5-5.5 TFLOP/s fp32: the ONNX Conv / FusedLinear path on the tensor cores (TF32 or fp16 with an exact split, as the
    native SD VAE / DiT paths do), measured against PyTorch on the same card before and after.
 3. DONE on the 4070 (table above): target = PyTorch fp16, 0.065 s a 768 call at batch 1 (we are 10.6x off). Lore's 2060: same script when useful.
