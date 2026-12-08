@@ -76,6 +76,48 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// The 128x128 / 8x8 register-blocked fused linear (FusedLinearKernel.LargeTileMinGroups, tools/gen_linear_large.py, 12-08) against the 64x64 / 4x4 one:
+    /// bit for bit (the same FMAs in the same order, the same epilogue) for every activation it fuses, at shapes with several 128 tiles and ragged edges
+    /// (K not a multiple of the k block). Shapes are chosen so split-K does not take them. Every backend with 256-thread groups.
+    /// </summary>
+    [TestMethod]
+    public async Task FusedLinear_LargeTile_MatchesRegBlocked_BitForBit() => await RunTest(async accelerator =>
+    {
+        if (accelerator.MaxNumThreadsPerGroup < 256 || accelerator.AcceleratorType == AcceleratorType.WebGL)
+            throw new UnsupportedTestException("the register-blocked linear needs 256-thread groups");
+        using var lin = new SpawnDev.ILGPU.ML.Kernels.FusedLinearKernel(accelerator);
+        var cases = new (int M, int K, int N)[] { (300, 320, 1280), (130, 77, 200), (257, 640, 129) };
+        var acts = new[] { SpawnDev.ILGPU.ML.Kernels.FusedActivation.None, SpawnDev.ILGPU.ML.Kernels.FusedActivation.ReLU, SpawnDev.ILGPU.ML.Kernels.FusedActivation.GELU, SpawnDev.ILGPU.ML.Kernels.FusedActivation.SiLU };
+        var rng = new Random(41);
+        int saved = SpawnDev.ILGPU.ML.Kernels.FusedLinearKernel.LargeTileMinGroups;
+        var report = new List<string>();
+        try
+        {
+            foreach (var (M, K, N) in cases)
+            {
+                var x = new float[M * K]; for (int i = 0; i < x.Length; i++) x[i] = (float)(rng.NextDouble() * 2 - 1);
+                var wt = new float[K * N]; for (int i = 0; i < wt.Length; i++) wt[i] = (float)((rng.NextDouble() * 2 - 1) * 0.1);
+                var b = new float[N]; for (int i = 0; i < N; i++) b[i] = (float)(rng.NextDouble() - 0.5);
+                using var xb = accelerator.Allocate1D(x); using var wb = accelerator.Allocate1D(wt); using var bb = accelerator.Allocate1D(b);
+                using var y64 = accelerator.Allocate1D<float>(M * N); using var y128 = accelerator.Allocate1D<float>(M * N);
+                foreach (var act in acts)
+                {
+                    SpawnDev.ILGPU.ML.Kernels.FusedLinearKernel.LargeTileMinGroups = int.MaxValue;
+                    lin.Forward(xb.View, wb.View, bb.View, y64.View, M, K, N, act);
+                    SpawnDev.ILGPU.ML.Kernels.FusedLinearKernel.LargeTileMinGroups = 0;
+                    lin.Forward(xb.View, wb.View, bb.View, y128.View, M, K, N, act);
+                    var r64 = await y64.View.CopyToHostAsync(); var r128 = await y128.View.CopyToHostAsync();
+                    int differ = 0; for (int i = 0; i < r64.Length; i++) if (BitConverter.SingleToInt32Bits(r64[i]) != BitConverter.SingleToInt32Bits(r128[i])) differ++;
+                    if (differ != 0) throw new Exception($"{M}x{K}x{N} {act}: {differ} of {r64.Length} outputs of the 128x128 kernel differ from the 64x64 one");
+                    report.Add($"{M}x{K}x{N} {act}: identical");
+                }
+            }
+        }
+        finally { SpawnDev.ILGPU.ML.Kernels.FusedLinearKernel.LargeTileMinGroups = saved; }
+        Console.WriteLine("[LinearLarge] " + string.Join("; ", report));
+    });
+
+    /// <summary>
     /// The 32x32-tile kernel against what MobileNetV2's small-grid convolutions take without it (the 64x64 kernel, or the 1x1 kernel where <see cref="Conv2DKernel.Use1x1Kernel"/>
     /// is on) on the desktop backends: 51 calls per sample queued between two syncs (the sync is amortised), medians of 9 samples, off and on alternated. A measurement.
     /// </summary>

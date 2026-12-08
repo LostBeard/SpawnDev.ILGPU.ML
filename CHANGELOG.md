@@ -4,6 +4,11 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **A 128x128 / 8x8 register-blocked fused linear** (`FusedRegBlockedLargeLinearActivation`, tools/gen_linear_large.py) for grids of at least
+  `FusedLinearKernel.LargeTileMinGroups` (16 in the browser, 64 on the desktop) 128x128 tiles: the portable Conv2D's change, bit-identical to the 64x64 kernel
+  for None / ReLU / GELU / SiLU (`FusedLinear_LargeTile_MatchesRegBlocked_BitForBit`; run 35 29/0 on WebGPU / OpenCL / CUDA). For Chrome on an RTX 2060,
+  where the 64x64 one was 249 ms of a 1201 ms SD 1.5 768 UNet call (Lore); measured on the next local.
+
 - **Portable D40 attention** (`TiledAttention.CrossD40` / `SelfD40`, gen_tiled_attention.py): 4 lanes x 2 queries a thread instead of 8 x 4 (the same
   128 queries a group): a lane owns 10 dims of the 40-wide head, 4 shuffles a key instead of 12. Flash oracle (D40 self + cross), the FusedAttention route
   and the width test's portable control pass on WebGPU / OpenCL / CUDA (run 34 9/0). For Chrome on an RTX 2060 (Lore: CrossD40 310 ms of a 1278 ms SD

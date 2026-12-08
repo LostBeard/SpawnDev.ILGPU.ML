@@ -22,7 +22,7 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// below. The register-blocked GELU is the erf approximation (A&amp;S 5-term) — bit-faithful to
 /// <c>ElementWiseKernels.GELUImpl</c> and the per-element path here, so it preserves the ORT-matched logits.
 /// </summary>
-public class FusedLinearKernel : IDisposable
+public partial class FusedLinearKernel : IDisposable
 {
     // Register-blocked tile geometry — must match RegisterBlockedMatMul (BLOCK=16 → 256-thread group,
     // REG=4 per thread, 64×64 output tile). Kept in sync so the fused GEMM has identical launch shape.
@@ -36,6 +36,17 @@ public class FusedLinearKernel : IDisposable
     private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         int, int, int, int, int>? _fusedRegBlockedKernel;
+    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+        int, int, int, int, int>? _fusedRegBlockedLargeKernel;
+
+    /// <summary>
+    /// The 128x128-tile grid at or above which the register-blocked fused linear runs on the 128x128 / 8x8 kernel (FusedRegBlockedLargeLinearActivation,
+    /// tools/gen_linear_large.py: bit-identical, half the shared-memory loads per FMA); int.MaxValue = never. 12-08: the same change to the portable Conv2D took
+    /// an SD 1.5 768 UNet call's convs 647 -> 445 ms in Chrome on an RTX 2060 (Lore); this kernel was 249 ms of that call. 16 in the browser (the conv's
+    /// measured threshold), 64 on the desktop (unmeasured there). Settable.
+    /// </summary>
+    public static int LargeTileMinGroups = OperatingSystem.IsBrowser() ? 16 : 64;
 
     // One kernel per activation type to avoid branching inside the hot loop
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
@@ -293,6 +304,16 @@ public class FusedLinearKernel : IDisposable
                 _ => 0,
             };
             if (TryForwardSplitK(input, weights, bias, output, M, K, N, activationCode)) return;
+            int lgM = (M + LgTile - 1) / LgTile, lgN = (N + LgTile - 1) / LgTile;
+            if ((long)lgM * lgN >= LargeTileMinGroups)
+            {
+                _fusedRegBlockedLargeKernel ??= _accelerator.LoadStreamKernel<
+                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                    int, int, int, int, int>(FusedRegBlockedLargeLinearActivation);
+                _fusedRegBlockedLargeKernel(new KernelConfig(new Index1D(lgM * lgN), new Index1D(RbBlock * RbBlock)), input, weights, bias, output, M, K, N, lgN, activationCode);
+                return;
+            }
             _fusedRegBlockedKernel ??= _accelerator.LoadStreamKernel<
                 ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
                 ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
