@@ -15,6 +15,7 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 300000)]
     public async Task Wan_SpatialAttention_ChunkedMatchesWhole() => await RunTest(async accelerator =>
     {
+        RequireAtomicsAndScatter(accelerator);   // its row softmax writes a whole row from one thread (the 5.8.59 release gate's WebGL lane: "a store site ... wrote two different elements")
         const int N = 300, D = 64, R = 37;
         var rng = new Random(7);
         var qkv = new float[N * 3 * D];

@@ -54,6 +54,7 @@ public abstract partial class MLTestBase
     public async Task<string> Bench_LargeConv_VsLargeLinear_SameGemm() => await RunTest(async accelerator =>
     {
         if (accelerator.MaxNumThreadsPerGroup < 256 || accelerator.AcceleratorType == AcceleratorType.WebGL) throw new UnsupportedTestException("256-thread groups");
+        if (accelerator.AcceleratorType is AcceleratorType.Wasm or AcceleratorType.CPU) throw new UnsupportedTestException("a GPU benchmark (Wasm passed its 30 s timeout in the 5.8.59 release gate)");
         var conv = new Conv2DKernel(accelerator);
         using var lin = new Kernels.FusedLinearKernel(accelerator);
         int savedC = Conv2DKernel.LargeTileMinGroups, savedL = Kernels.FusedLinearKernel.LargeTileMinGroups;
