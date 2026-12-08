@@ -104,7 +104,8 @@ public static class ShaderCacheStore
     /// The largest store written (the import cost grows with it: 201 KB imports in 11-28 ms); a larger export is skipped and logged. 32 MB since 12-07
     /// (Lore: a SpawnGen page that used several models had ~14 MB of shaders, 393 kernels, so it stored nothing and every visit regenerated all of them).
     /// The 8 MB cap guarded the page's heap when the export was a string (~3x its size at once); ILGPU 5.4.54 writes UTF-8 straight into one buffer.
-    /// At the measured rates 14 MB imports in roughly 1-2 s against ~35 ms a kernel to generate (~14 s for 393): every import logs its real time
+    /// MEASURED (Lore, 12-07, RTX 2060, Chrome WebGPU, local.12): a page that ran SD-Turbo, FLUX.2, LTX, four LLMs, Kokoro and Parakeet stored
+    /// 341 kernels, and the next visit imported them (14,517 KB) in 650 ms, against ~35 ms a kernel to generate. Every import logs its time
     /// (<see cref="LastImportMs"/>), which is what this bound answers to.
     /// </summary>
     public static int MaxBytes { get; set; } = 32 * 1024 * 1024;
