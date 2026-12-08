@@ -184,6 +184,64 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator
             return;
         }
 
+        // Browser: one dispatch of nHeads x seqQ x seqKV query-key pairs can pass the ~2 s GPU watchdog (Lore 12-07, RTX 2060 in Chrome: SD 1.5 at
+        // 768 x 768, batch 4 with guidance = 32 x 9216 x 9216 pairs a self-attention, DXGI_ERROR_DEVICE_HUNG on the first step). Above
+        // DiTKernels.MaxAttentionPairsPerDispatch it runs as chunks of whole heads (whole grouped-query groups), and a head larger than the cap as
+        // chunks of its queries (kv_offset moved with them: causal / windowed masks stay right), each chunk its own submission. Every query is the
+        // same computation as in one dispatch (the kernel variant can differ with the chunk's size: float order only).
+        var browserAcc = reg.Accelerator;
+        long cap = Trellis2.DiTKernels.MaxAttentionPairsPerDispatch, perHead = (long)seqQ * seqKV;
+        // WebGPU / WebGL only: their GPU work runs in queue order (a pooled temp returned after a chunk is reused only by later work) and a GPU
+        // watchdog applies; the Wasm backend runs on the CPU's worker pool (no watchdog, no queue order)
+        if (browserAcc.AcceleratorType is AcceleratorType.WebGPU or AcceleratorType.WebGL && (long)nHeads * perHead > cap && !seqMajor && !seqMajorQ && !seqMajorKV && nHeads % kvHeads == 0)
+        {
+            int group = nHeads / kvHeads;
+            var qd = q.Data; var kd = k.Data; var vd = v.Data; var od = ctx.Outputs[0].Data;
+            // WebGPU binds a storage view only at a 256-byte-aligned offset (12-07: a kv-group slice at 640 bytes read the wrong rows); a slice that is
+            // not aligned goes through a pooled copy (copies need 4-byte alignment only), an unaligned output is copied back after its chunk
+            var temps = new List<Tensor>();
+            ArrayView1D<float, Stride1D.Dense> In(ArrayView1D<float, Stride1D.Dense> src, long off, long len)
+            {
+                if (off * 4 % 256 == 0) return src.SubView(off, len);
+                var t = ctx.Pool.Rent(new[] { (int)len }, "_fa_chunk_in"); temps.Add(t);
+                var tv = t.Data.SubView(0, len); tv.CopyFrom(src.SubView(off, len));
+                return tv;
+            }
+            void Chunk(long qOff, long qLen, long kvOff, long kvLen, int nh, int nkv, int rows, int kvOff0, int h0)
+            {
+                bool outAligned = qOff * 4 % 256 == 0;
+                Tensor? ot = outAligned ? null : ctx.Pool.Rent(new[] { (int)qLen }, "_fa_chunk_out");
+                var outV = outAligned ? od.SubView(qOff, qLen) : ot!.Data.SubView(0, qLen);
+                reg.FusedAttention.Forward(In(qd, qOff, qLen), In(kd, kvOff, kvLen), In(vd, kvOff, kvLen), outV,
+                    nh, nkv, rows, seqKV, headDim, causal, effWindow, kvOff0, scale,
+                    sinks: sinksView?.SubView(h0, nh), sinkCount: sinkCount > 0 ? nh : 0);
+                if (ot != null) { od.SubView(qOff, qLen).CopyFrom(outV); temps.Add(ot); }
+                Trellis2.DeviceSync.Submit(browserAcc);
+                foreach (var t in temps) ctx.Pool.Return(t);                          // reused only by work queued after this chunk's
+                temps.Clear();
+            }
+            if (perHead * group <= cap)
+            {
+                int hc = (int)Math.Max(group, cap / perHead / group * group);         // whole kv groups a chunk
+                for (int h0 = 0; h0 < nHeads; h0 += hc)
+                {
+                    int nh = Math.Min(hc, nHeads - h0), kv0 = h0 / group, nkv = nh / group;
+                    Chunk((long)h0 * seqQ * headDim, (long)nh * seqQ * headDim, (long)kv0 * seqKV * headDim, (long)nkv * seqKV * headDim, nh, nkv, seqQ, kvOffset, h0);
+                }
+            }
+            else
+            {
+                int rowsPer = (int)Math.Max(1, cap / seqKV);                          // queries a chunk, one head at a time
+                for (int h = 0; h < nHeads; h++)
+                    for (int r0 = 0; r0 < seqQ; r0 += rowsPer)
+                    {
+                        int rows = Math.Min(rowsPer, seqQ - r0);
+                        Chunk(((long)h * seqQ + r0) * headDim, (long)rows * headDim, (long)(h / group) * seqKV * headDim, (long)seqKV * headDim, 1, 1, rows, kvOffset + r0, h);
+                    }
+            }
+            return;
+        }
+
         reg.FusedAttention.Forward(q.Data, k.Data, v.Data, ctx.Outputs[0].Data,
             nHeads, kvHeads, seqQ, seqKV, headDim, causal, effWindow, kvOffset, scale,
             sinks: sinksView, sinkCount: sinkCount, seqMajorOut: seqMajor, seqMajorQ: seqMajorQ, seqMajorKV: seqMajorKV);

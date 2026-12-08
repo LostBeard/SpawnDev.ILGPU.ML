@@ -4,6 +4,13 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **Browser GPU watchdog in the ONNX executor** (Lore 12-07, RTX 2060 in Chrome: SD 1.5 at 768 x 768 batch 2, once its attentions fused,
+  hung the device on the first step, DXGI_ERROR_DEVICE_HUNG): `GraphExecutor` ends the command buffer after every heavy node (MatMul, Gemm, Conv,
+  FusedAttention, ...; a submit, no wait), and the FusedAttention operator splits a dispatch above `DiTKernels.MaxAttentionPairsPerDispatch` into
+  chunks of whole heads (whole grouped-query groups), or a too-large head into query-row chunks (kv_offset moved with them), each submitted on
+  its own; a slice off WebGPU's 256-byte binding alignment goes through a pooled copy. WebGPU and WebGL only (the Wasm backend has no GPU
+  watchdog); `AttnOp_FusedAttention_BrowserChunks_MatchCPU`.
+
 - **ONNX attention fusion: torch's decomposed `scaled_dot_product_attention` form** (Lore 12-07: the a420/stable-diffusion-v1-5_onnx UNet at
   768 x 768 batch 2 asked WebGPU for a 4 GB scores tensor; 0 of its 32 attentions fused). K^T made in one transpose from the [B, S, H, D] reshape
   (perm [0,2,3,1]) and THEN pre-scaled by sqrt(scale) now fuses: the transpose is rewritten to give K and the scalar Mul kept. All 32 fuse

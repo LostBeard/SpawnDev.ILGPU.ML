@@ -132,6 +132,27 @@ public abstract partial class MLTestBase
         await FusedAttnOpOracle(accelerator, nHeads: 4, kvHeads: 2, seqQ: 10, seqKV: 10,
             headDim: 16, causal: true, window: 4, scale: 0f, kvOffset: 0));
 
+    /// <summary>
+    /// The browser's GPU-watchdog chunking of the FusedAttention operator (Lore 12-07: SD 1.5's 32 x 9216 x 9216 self-attention hung an RTX 2060 in
+    /// Chrome): with <see cref="Trellis2.DiTKernels.MaxAttentionPairsPerDispatch"/> forced small, the gemma4-shaped GQA + causal + window case runs as
+    /// chunks of whole kv groups (cap = one group) and then as query-row chunks of single heads (cap below one head: kv_offset moves with the rows),
+    /// each against the CPU oracle. Desktop backends take the one-dispatch path (the chunking is browser-only), so they pass trivially.
+    /// </summary>
+    [TestMethod]
+    public async Task AttnOp_FusedAttention_BrowserChunks_MatchCPU() => await RunTest(async accelerator =>
+    {
+        long saved = Trellis2.DiTKernels.MaxAttentionPairsPerDispatch;
+        try
+        {
+            Trellis2.DiTKernels.MaxAttentionPairsPerDispatch = 2L * 10 * 10;      // one kv group (2 query heads x 10 x 10): head chunks
+            await FusedAttnOpOracle(accelerator, nHeads: 4, kvHeads: 2, seqQ: 10, seqKV: 10, headDim: 16, causal: true, window: 4, scale: 0f, kvOffset: 0);
+            Trellis2.DiTKernels.MaxAttentionPairsPerDispatch = 3L * 10;             // 3 query rows of one head: row chunks
+            await FusedAttnOpOracle(accelerator, nHeads: 4, kvHeads: 2, seqQ: 10, seqKV: 10, headDim: 16, causal: true, window: 4, scale: 0f, kvOffset: 0);
+            await FusedAttnOpOracle(accelerator, nHeads: 2, kvHeads: 2, seqQ: 7, seqKV: 12, headDim: 16, causal: true, window: 0, scale: 0f, kvOffset: 5);
+        }
+        finally { Trellis2.DiTKernels.MaxAttentionPairsPerDispatch = saved; }
+    });
+
     [TestMethod]
     public async Task AttnOp_FusedAttention_ExplicitScale_MatchesCPU() => await RunTest(async accelerator =>
         // gemma's query_pre_attn_scalar path: scale != 1/sqrt(headDim).

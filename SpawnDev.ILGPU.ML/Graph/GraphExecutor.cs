@@ -671,6 +671,16 @@ public class GraphExecutor : IDisposable
     /// </remarks>
     public int? SyncIntervalNodesOverride { get; set; }
 
+    /// <summary>
+    /// Ops that can carry seconds of GPU work: in the browser each one ends its command buffer (a submit, no wait). The drains above stay on their
+    /// cadence; this only keeps one submission under the ~2 s watchdog Windows enforces (Lore 12-07, RTX 2060 in Chrome: SD 1.5's UNet at 768 x 768
+    /// batch 4 went to the GPU as one submission and hung the device; LtxDiT had the same). Elementwise nodes between two of these are cheap.
+    /// </summary>
+    private static readonly HashSet<string> HeavyOps = new(StringComparer.Ordinal)
+    { "MatMul", "Gemm", "Conv", "ConvTranspose", "FusedAttention", "FusedLinear", "BatchedMatMul", "Einsum", "MatMulInteger", "QLinearMatMul", "Attention", "MultiHeadAttention" };
+    private bool _browserSubmits => _browserSubmitsCache ??= Trellis2.DeviceSync.IsBrowser(_accelerator);
+    private bool? _browserSubmitsCache;
+
     /// <summary>The drain cadence in force for this executor.</summary>
     private int EffectiveSyncInterval => SyncIntervalNodesOverride is > 0 ? SyncIntervalNodesOverride.Value
                                                                           : SyncIntervalNodes;
@@ -2589,6 +2599,7 @@ public class GraphExecutor : IDisposable
             // dispatching over a zero extent - which is where Expand divided by its own output count.
             // Skipping is not a shortcut here: an empty tensor carries no data by definition.
             if (!AllOutputsEmpty(nodeOutputs)) node.Operator.Execute(ctx);
+            if (_browserSubmits && HeavyOps.Contains(node.OpType)) _accelerator.Flush();   // see HeavyOps
             if (VerboseLogging && nodeSw != null)
             {
                 _accelerator.Flush();   // submit (4.12.0: Synchronize() throws on browser)
@@ -5285,6 +5296,7 @@ public class GraphExecutor : IDisposable
                 {
                     if (DiagBindingLog != null) LogBindings(nodeIdx, node, nodeInputs, nodeOutputs);
                     await node.Operator.ExecuteAsync(ctx);
+                    if (_browserSubmits && HeavyOps.Contains(node.OpType)) _accelerator.Flush();   // see HeavyOps
                     if (CaptureTraceFile != null && SuppressDrains && _accelerator.DefaultStream is global::ILGPU.Runtime.Cuda.CudaStream cs2)
                         try { System.IO.File.AppendAllText(CaptureTraceFile, $"   -> executed [capture {cs2.CaptureStatus}]\n"); } catch { }
                 }
