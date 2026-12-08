@@ -4,6 +4,11 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **ONNX attention fusion: torch's decomposed `scaled_dot_product_attention` form** (Lore 12-07: the a420/stable-diffusion-v1-5_onnx UNet at
+  768 x 768 batch 2 asked WebGPU for a 4 GB scores tensor; 0 of its 32 attentions fused). K^T made in one transpose from the [B, S, H, D] reshape
+  (perm [0,2,3,1]) and THEN pre-scaled by sqrt(scale) now fuses: the transpose is rewritten to give K and the scalar Mul kept. All 32 fuse
+  (checked on the real graph); `AttentionFusion_TorchSdpaForm_PreScaledSeqMajorK_FusedMatchesCpu_AllBackends`.
+
 - **TRELLIS.2 device remesh: temporaries freed at their last use** (corner hash and slots, corner points and ids, distances after the quad count;
   voxel hash, quad flags / offsets, edge directions and the band voxels after the vertex count): all of them lived until the method returned, ~11.6 GB
   at 41.2M band voxels (the 46,668-token measurement), about a third less at the peak now.

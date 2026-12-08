@@ -248,6 +248,94 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// torch's decomposed <c>scaled_dot_product_attention</c> export (a420/stable-diffusion-v1-5_onnx, 12-07: SD 1.5 at 768^2 batch 2 asked WebGPU for a
+    /// 4 GB scores tensor because this form was not fused): Q and K arrive as [B, S, H, D] reshapes; Q = Transpose([0,2,1,3]) * sqrt(scale), K^T made in
+    /// ONE transpose (perm [0,2,3,1]) and THEN multiplied by sqrt(scale); MatMul straight into Softmax. The fusion must rewrite the K transpose to
+    /// [0,2,1,3] (K itself), keep both scale Muls (a scalar commutes with the transpose) and emit scale 1. Numeric gate against the CPU reference
+    /// at the total scale 1/sqrt(hd).
+    /// </summary>
+    [TestMethod]
+    public async Task AttentionFusion_TorchSdpaForm_PreScaledSeqMajorK_FusedMatchesCpu_AllBackends() => await RunTest(async accelerator =>
+    {
+        const int heads = 2, seq = 6, hd = 4;
+        var axisNeg1 = JsonSerializer.SerializeToElement(-1);
+        var graph = new ModelGraph
+        {
+            Name = "attn_fuse_torch_sdpa",
+            Inputs = new()
+            {
+                new() { Name = "Q4", Shape = new[] { 1, seq, heads, hd } },
+                new() { Name = "K4", Shape = new[] { 1, seq, heads, hd } },
+                new() { Name = "V", Shape = new[] { 1, heads, seq, hd } },
+            },
+            Outputs = new() { new() { Name = "attn_out", Shape = new[] { 1, heads, seq, hd } } },
+            Initializers = new() { ["c_idx3"] = new[] { 1 }, ["c_one"] = new[] { 1 } },
+            Nodes = new()
+            {
+                // s = sqrt(1 / sqrt(head_dim)) at runtime from Shape(K4) (the export computes it from the head dim the same way)
+                N("Shape", new[] { "K4" }, new[] { "kshape" }),
+                N("Gather", new[] { "kshape", "c_idx3" }, new[] { "hd_i" }, new() { ["axis"] = JsonSerializer.SerializeToElement(0) }),
+                N("Cast", new[] { "hd_i" }, new[] { "hd_f" }, new() { ["to"] = JsonSerializer.SerializeToElement(1) }),
+                N("Sqrt", new[] { "hd_f" }, new[] { "sqrt_hd" }),
+                N("Div", new[] { "c_one", "sqrt_hd" }, new[] { "inv_sqrt_hd" }),
+                N("Sqrt", new[] { "inv_sqrt_hd" }, new[] { "s" }),
+                N("Transpose", new[] { "Q4" }, new[] { "qt" }, new() { ["perm"] = JsonSerializer.SerializeToElement(new[] { 0, 2, 1, 3 }) }),
+                N("Mul", new[] { "qt", "s" }, new[] { "qs" }),
+                N("Transpose", new[] { "K4" }, new[] { "kt" }, new() { ["perm"] = JsonSerializer.SerializeToElement(new[] { 0, 2, 3, 1 }) }),
+                N("Mul", new[] { "kt", "s" }, new[] { "kts" }),
+                N("MatMul", new[] { "qs", "kts" }, new[] { "scores" }),
+                N("Softmax", new[] { "scores" }, new[] { "probs" }, new() { ["axis"] = axisNeg1 }),
+                N("MatMul", new[] { "probs", "V" }, new[] { "attn_out" }),
+            },
+            ConstantData = new() { ["c_idx3"] = new[] { 3 }, ["c_one"] = new[] { 1 } },
+            FloatConstantData = new() { ["c_idx3"] = new[] { 3f }, ["c_one"] = new[] { 1f } },
+        };
+
+        var optimized = GraphOptimizer.Optimize(graph);
+        int fused = optimized.Nodes.Count(n => n.OpType == "FusedAttention");
+        if (fused != 1) throw new Exception($"expected 1 FusedAttention node, got {fused} on {BackendName}");
+        if (optimized.Nodes.Any(n => n.OpType == "Softmax")) throw new Exception($"fusion left the Softmax behind on {BackendName}");
+        var fa = optimized.Nodes.First(n => n.OpType == "FusedAttention");
+        if (fa.Inputs[0] != "qs" || fa.Inputs[1] != "kts" || fa.Inputs[2] != "V")
+            throw new Exception($"FusedAttention wiring wrong: in=[{string.Join(",", fa.Inputs)}] on {BackendName}");
+        float faScale = fa.Attributes!["scale"].GetSingle();
+        if (MathF.Abs(faScale - 1f) > 1e-6f) throw new Exception($"pre-scaled form must fuse with scale=1.0, got {faScale} on {BackendName}");
+        var kT = optimized.Nodes.First(n => n.OpType == "Transpose" && n.Outputs[0] == "kt");
+        var perm = kT.Attributes!["perm"].EnumerateArray().Select(e => e.GetInt32()).ToArray();
+        if (!perm.SequenceEqual(new[] { 0, 2, 1, 3 })) throw new Exception($"K transpose not rewritten to [0,2,1,3]: [{string.Join(",", perm)}] on {BackendName}");
+
+        var rng = new Random(4242);
+        var q4 = RandFloats(seq * heads * hd, rng); var k4 = RandFloats(seq * heads * hd, rng); var v = RandFloats(heads * seq * hd, rng);
+        // the reference's [heads, seq, hd] layout from the [seq, heads, hd] inputs
+        float[] ToHsd(float[] x) { var o = new float[x.Length]; for (int si = 0; si < seq; si++) for (int h = 0; h < heads; h++) for (int d = 0; d < hd; d++) o[(h * seq + si) * hd + d] = x[(si * heads + h) * hd + d]; return o; }
+        var expected = AttentionCpu(ToHsd(q4), ToHsd(k4), v, heads, seq, hd, 1f / MathF.Sqrt(hd));
+
+        var registry = new OperatorRegistry(accelerator);
+        var compiled = new GraphCompiler(registry).Compile(graph);
+        using var pool = new BufferPool(accelerator);
+        using var cIdx3 = accelerator.Allocate1D(new[] { 3f });
+        using var cOne = accelerator.Allocate1D(new[] { 1f });
+        var weights = new Dictionary<string, Tensor> { ["c_idx3"] = new Tensor(cIdx3.View, new[] { 1 }), ["c_one"] = new Tensor(cOne.View, new[] { 1 }) };
+        using var ex = new GraphExecutor(accelerator, compiled, weights);
+        using var qB = accelerator.Allocate1D(q4); using var kB = accelerator.Allocate1D(k4); using var vB = accelerator.Allocate1D(v);
+        int n = heads * seq * hd;
+        using var host = accelerator.Allocate1D<float>(n);
+        var outs = await ex.RunAsync(new Dictionary<string, Tensor>
+        {
+            ["Q4"] = new Tensor(qB.View, new[] { 1, seq, heads, hd }),
+            ["K4"] = new Tensor(kB.View, new[] { 1, seq, heads, hd }),
+            ["V"] = new Tensor(vB.View, new[] { 1, heads, seq, hd }),
+        });
+        await host.View.CopyFromAsync(outs["attn_out"].Data.SubView(0, n));
+        await accelerator.SynchronizeAsync();
+        var got = await host.CopyToHostAsync<float>(0, n);
+        float worst = 0;
+        for (int i = 0; i < n; i++) worst = MathF.Max(worst, MathF.Abs(got[i] - expected[i]));
+        if (worst > 2e-3f) throw new Exception($"torch-SDPA-form fused attention diverged from CPU ref (worst |Δ|={worst:E3}) on {BackendName}");
+        Console.WriteLine($"[AttentionFusion] torch SDPA form (pre-scaled, seq-major K transpose) fused graph matches CPU ref (worst |Δ|={worst:E3}) on {BackendName}");
+    });
+
+    /// <summary>
     /// OPTIMIZER-ONLY gate for the EXACT DAv3 scale-chain structure: s comes from
     /// Shape(K) → Slice(starts=-1, ends=INT64MAX, step=1) → Cast → Sqrt → Div → Sqrt (the `IsProvablyScalar`
     /// Slice-of-Shape rule with int64-MAX sentinel ends). Asserts the fusion FIRES and rewires correctly.

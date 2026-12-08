@@ -1531,6 +1531,7 @@ public static class GraphOptimizer
             int retargetMulIdx = -1, retargetSlot = -1, retargetTransposeIdx = -1;
             string retargetNewInput = "";
             int[]? kPermRewrite = null;
+            int kPermRewriteIdx = pKT;                      // the Transpose whose perm the rewrite edits
             if (nodes[pKT].OpType == "Transpose" && nodes[pKT].Inputs.Count >= 1 && IsSwapLastTwoPerm(nodes[pKT]))
             {
                 kName = nodes[pKT].Inputs[0];
@@ -1558,14 +1559,38 @@ public static class GraphOptimizer
                     if (cand >= 0 && nodes[cand].OpType == "Transpose" && IsSwapLastTwoPerm(nodes[cand]))
                     { tSlot = mi; pT = cand; break; }
                 }
-                if (tSlot < 0) continue;
-                if (consumerCount.GetValueOrDefault(mulK.Inputs[tSlot], 0) != 1) continue;
-                if (!IsProvablyScalar(mulK.Inputs[1 - tSlot], 0)) continue;
-                // Defer: retarget mulK.Inputs[tSlot] -> Transpose's input; remove the Transpose.
-                retargetMulIdx = pKT; retargetSlot = tSlot; retargetTransposeIdx = pT;
-                retargetNewInput = nodes[pT].Inputs[0];
-                kName = kTName; // the Mul's output = pre-scaled, un-transposed K (after the retarget)
-                kPreScaled = true;
+                if (tSlot >= 0)
+                {
+                    if (consumerCount.GetValueOrDefault(mulK.Inputs[tSlot], 0) != 1) continue;
+                    if (!IsProvablyScalar(mulK.Inputs[1 - tSlot], 0)) continue;
+                    // Defer: retarget mulK.Inputs[tSlot] -> Transpose's input; remove the Transpose.
+                    retargetMulIdx = pKT; retargetSlot = tSlot; retargetTransposeIdx = pT;
+                    retargetNewInput = nodes[pT].Inputs[0];
+                    kName = kTName; // the Mul's output = pre-scaled, un-transposed K (after the retarget)
+                    kPreScaled = true;
+                }
+                else
+                {
+                    // torch's decomposed scaled_dot_product_attention (a420/stable-diffusion-v1-5_onnx, 12-07: 768^2 batch 2 asked for a 4 GB scores
+                    // tensor): K^T made in ONE transpose from the [B, S, H, D] reshape (perm [0,2,3,1], the BERT form above) and THEN pre-scaled by
+                    // sqrt(scale), Q pre-scaled the same way. Rewrite that Transpose's perm to give K itself ([0,2,1,3]: its last two entries
+                    // swapped) and keep the Mul: a provably-scalar multiply commutes with the transpose, so the Mul's output is the pre-scaled K.
+                    int pTg = -1, gSlot = -1;
+                    for (int mi = 0; mi < 2; mi++)
+                    {
+                        int cand = Prod(mulK.Inputs[mi]);
+                        if (cand >= 0 && nodes[cand].OpType == "Transpose" && nodes[cand].Inputs.Count >= 1 && TransposePerm(nodes[cand]) is { Length: >= 2 })
+                        { gSlot = mi; pTg = cand; break; }
+                    }
+                    if (gSlot < 0) continue;
+                    if (consumerCount.GetValueOrDefault(mulK.Inputs[gSlot], 0) != 1) continue;
+                    if (!IsProvablyScalar(mulK.Inputs[1 - gSlot], 0)) continue;
+                    kPermRewrite = (int[])TransposePerm(nodes[pTg])!.Clone();
+                    (kPermRewrite[^1], kPermRewrite[^2]) = (kPermRewrite[^2], kPermRewrite[^1]);
+                    kPermRewriteIdx = pTg;
+                    kName = kTName;   // the Mul's output: the pre-scaled K once the perm is rewritten
+                    kPreScaled = true;
+                }
             }
             else continue;
 
@@ -1599,11 +1624,14 @@ public static class GraphOptimizer
 
             // Full pattern matched - NOW apply the deferred K-side rewrites.
             if (kPermRewrite != null)
-                nodes[pKT].Attributes!["perm"] = MLJson.ToElement(kPermRewrite);
-            if (kPreScaled)
+                nodes[kPermRewriteIdx].Attributes!["perm"] = MLJson.ToElement(kPermRewrite);
+            if (kPreScaled && retargetMulIdx >= 0)
             {
                 nodes[retargetMulIdx].Inputs[retargetSlot] = retargetNewInput;
                 between.Add(retargetTransposeIdx);
+            }
+            if (kPreScaled)
+            {
                 // The graph's scaling lives in the q/k pre-scale Muls (now feeding the fused node's
                 // tensors), so the kernel must NOT add its 1/sqrt(hd) default on top. An explicit
                 // between-scale node, if one was also found, still folds in as usual.
