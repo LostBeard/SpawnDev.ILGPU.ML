@@ -86,6 +86,13 @@ Open: Conv is still 41% (152 ms for ~0.9 TFLOP at b1: the per-call MaxAbs over t
 MatMul 82). 5.2x off PyTorch fp16 at b1, 4.4x at b4. Next levers: Conv's per-call overhead (MaxAbs over the activation, the weight split, NCHW <-> NHWC
 copies around every conv), the attention at b4 (307 ms: per-head setup passes), the GEMM's sm_75 (m16n8k8) variant for Turing.
 
+Conv phase breakdown (run 25, Conv_F32TensorCores_PhaseBreakdown, RTX 4070, synced per phase, SD 768 b1 shapes): the GEMM is 80-90% of every conv;
+layout copies, table, scales and the weight split are 0.2-0.6 ms together. GEMM rate (useful flops): 320->320 96^2 10.0 TFLOP/s, 640->640 48^2 12.4,
+1280->1280 24^2 6.7, 1280->1280 12^2 3.1, 640->320 1x1 96^2 9.2. The three MMAs make ~3x that on the tensor cores, so the big shapes run near half of
+the 4070's fp16 rate; the 24^2 / 12^2 shapes have 576 / 144 rows = 5 / 2 row tiles x 10 column tiles: too few groups for the 46 SMs. So the conv levers
+are (1) split-K (or smaller tiles) for the low-resolution blocks, (2) the weight split cached per weight instead of per call (0.33 ms at 1280^2 k3, but
+it doubles the conv weights' memory: costed against the 2060's 6 GB first), not the layout copies.
+
 Lore's RTX 2060 (REAL sm_75), local.14, SD 1.5 768 b2 cfg 20 steps on CUDA: 123 s whole run incl. ~30 s load (ML_MMA_WIDTHS=0: 174 s; local.11:
 177 s), ~4.6 s a step vs ~7.2; both pictures clean, the first the same composition as local.11's. (local.13 failed there: the sm_80 SplitPairs was
 loaded on the Turing path; fixed 996ddf42, and the test now asserts no sm_80 kernel loads on a forced Turing run.)

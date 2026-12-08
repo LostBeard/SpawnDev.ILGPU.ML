@@ -8,6 +8,42 @@ namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
 public abstract partial class MLTestBase
 {
     /// <summary>
+    /// Where an fp32-weight tensor-core convolution's time goes (Conv2DGemm.RunF32TensorCores, 12-08): each phase synchronized and timed (Conv2DGemm.PhaseMs)
+    /// at the SD 1.5 UNet's 768 x 768 batch-1 shapes, after a warm call; the GEMM's TFLOP/s counts the three MMAs' useful flops once. The UNet's 97 convs
+    /// were 151 ms of a 0.34 s call (RTX 4070), about 2x the GEMM rate alone would give. CUDA sm_80+.
+    /// </summary>
+    [TestMethod]
+    public async Task<string> Conv_F32TensorCores_PhaseBreakdown() => await RunTest(async accelerator =>
+    {
+        using var conv = new Kernels.Conv2DGemm(accelerator);
+        var shapes = new (int InC, int OutC, int H, int K)[] { (320, 320, 96, 3), (640, 640, 48, 3), (1280, 1280, 24, 3), (1280, 1280, 12, 3), (640, 320, 96, 1) };
+        var rng = new Random(5);
+        var lines = new List<string>();
+        foreach (var (inC, outC, H, k) in shapes)
+        {
+            if (!conv.SupportsF32TensorCores(1, inC, H, H, outC, k, k, H, H)) throw new UnsupportedTestException("no fp32-weight tensor-core conv here");
+            float[] R(long n) { var a = new float[n]; for (long i = 0; i < n; i++) a[i] = (float)(rng.NextDouble() * 2 - 1); return a; }
+            using var x = accelerator.Allocate1D(R((long)inC * H * H)); using var w = accelerator.Allocate1D(R((long)outC * inC * k * k));
+            using var b = accelerator.Allocate1D(R(outC)); using var y = accelerator.Allocate1D<float>((long)outC * H * H);
+            int pad = k / 2;
+            void Run() => conv.RunF32TensorCores<float>(x.View, w.View, b.View, y.View, 1, inC, H, H, outC, k, k, 1, 1, pad, pad, 1, 1, H, H);
+            Run(); await accelerator.SynchronizeAsync();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            for (int r = 0; r < 5; r++) Run();
+            await accelerator.SynchronizeAsync();
+            double whole = sw.Elapsed.TotalMilliseconds / 5;
+            Kernels.Conv2DGemm.PhaseMs = new Dictionary<string, double>();
+            try { for (int r = 0; r < 5; r++) Run(); } finally { }
+            var ph = Kernels.Conv2DGemm.PhaseMs; Kernels.Conv2DGemm.PhaseMs = null;
+            double gflop = 2.0 * H * H * outC * inC * k * k / 1e9;
+            lines.Add($"{inC}->{outC} {H}^2 k{k} ({gflop:F1} GFLOP): {whole:F2} ms unsynced; " + string.Join(", ", ph.Select(p => $"{p.Key} {p.Value / 5:F2}"))
+                + $"; GEMM {gflop / (ph["gemm"] / 5):F1} TFLOP/s");
+        }
+        Console.WriteLine("[ConvPhase] " + string.Join(" | ", lines));
+        return string.Join(" | ", lines);
+    });
+
+    /// <summary>
     /// Where the fp32 convolution should leave the direct kernel for the tiled GEMM (<see cref="Kernels.Conv2DGemm.RunF32"/>): both paths timed (median of several, after a warm call) over
     /// MobileNetV2's pointwise convolutions, ResNet-sized 3x3 ones and SD-VAE-sized ones. MEASURED first on MobileNetV2 in the browser (2026-11-25): the tiled path made the model's
     /// second run 94 ms against 30 ms on the direct kernels, and its 308 KB shader is 3.9 s of Chrome's cold compile. A measurement: the rule comes from these numbers.

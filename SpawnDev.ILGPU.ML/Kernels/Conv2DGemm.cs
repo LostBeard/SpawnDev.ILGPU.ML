@@ -143,10 +143,24 @@ public sealed class Conv2DGemm : IDisposable
     /// convolutions ran on the portable direct kernel: its VAE 3.1x slower than the fp16-weight export's tensor-core convs (RTX 4070), its UNet's convs 33% of a call.
     /// Needs <see cref="SupportsF32TensorCores"/>.
     /// </summary>
+    /// <summary>Tests / benchmarks: when set, <see cref="RunF32TensorCores{T}"/> synchronizes after each phase and adds its milliseconds here (to NHWC,
+    /// table, scales, weight split, GEMM, from NHWC). Null (the default) costs one check a call.</summary>
+    internal static Dictionary<string, double>? PhaseMs;
+    private long _phaseT;
+    private void Phase(string name)
+    {
+        if (PhaseMs == null) return;
+        _acc.Synchronize();
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (name.Length > 0) PhaseMs[name] = PhaseMs.GetValueOrDefault(name) + (now - _phaseT) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        _phaseT = now;
+    }
+
     public void RunF32TensorCores<T>(ArrayView1D<T, Stride1D.Dense> x, FV w, FV bias, ArrayView1D<T, Stride1D.Dense> y,
         int batch, int inC, int inH, int inW, int outC, int kH, int kW, int strideH, int strideW, int padTop, int padLeft, int dilH, int dilW, int outH, int outW)
         where T : unmanaged, INumber<T>
     {
+        Phase("");
         int taps = kH * kW, inHW = inH * inW, outHW = outH * outW;
         int M = batch * outHW, K = taps * inC;
         long nX = (long)batch * inHW * inC, nO = (long)M * outC, nW = (long)outC * taps * inC;
@@ -157,19 +171,25 @@ public sealed class Conv2DGemm : IDisposable
         _tcDummy ??= _acc.Allocate1D<float>(4);
 
         ToNhwc<T>(x, xn, inC, inHW, batch * inHW * inC);
+        Phase("toNhwc");
         _tableKernel2 ??= _acc.LoadAutoGroupedStreamKernel<Index1D, IV, int, int, int, int, int, int, int, int, int, int, int>(Table2Impl);
         _tableKernel2(M * taps, table, inH, inW, outH, outW, kH, kW, strideH, strideW, padTop, padLeft, (dilH << 8) | dilW);
+        Phase("table");
         _tcMaxAbs ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int, int>(MmaAttention.MaxAbs);
         _tcScl.MemSetToZero();
         _tcMaxAbs(MmaAttention.MaxAbsThreads, xn, _tcDummy.View, _tcScl.View, 0, batch * inHW, inC, 0, inC, 0);
         _tcMaxAbs(MmaAttention.MaxAbsThreads, w, _tcDummy.View, _tcScl.View, 1, outC, K, 0, K, 0);
+        Phase("scales");
         _tcSplit ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, HV, HV, ArrayView1D<uint, Stride1D.Dense>, int, int>(SplitScaledImpl);
         _tcSplit((int)nW, w, hi, lo, _tcScl.View, inC, taps);
+        Phase("split");
         _tcConv ??= _acc.LoadStreamKernel<ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF16x3Gather);
         int tiles = ((M + MmaGemm.BM - 1) / MmaGemm.BM) * ((outC + MmaGemm.BN - 1) / MmaGemm.BN);
         _tcConv(new KernelConfig(tiles, MmaGemm.Threads), xn.Cast<float, F4>(), hi.Cast<global::ILGPU.Half, U4>(), lo.Cast<global::ILGPU.Half, U4>(), bias, on, table, _tcScl.View,
             M, K, outC, inC, 1);
+        Phase("gemm");
         FromNhwc<T>(on, y, outC, outHW, M * outC);
+        Phase("fromNhwc");
     }
 
     /// <summary>True when <see cref="LinearF32TensorCores"/> takes a dense y[M,N] = x[M,K] W + bias: CUDA sm_80+, K a multiple of 32, N even.</summary>
