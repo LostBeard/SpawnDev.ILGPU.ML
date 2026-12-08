@@ -4,6 +4,11 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **ShaderCacheStore: `MaxBytes` 8 -> 32 MB, and every import logs its size and time** (`LastImportBytes`, `LastImportMs`). Lore 12-07: a SpawnGen
+  page that used several models had ~14 MB of shaders (393 kernels), so it stored nothing and every visit regenerated all of them. The 8 MB cap guarded
+  the heap when the export was a string; ILGPU 5.4.54 writes it straight into one buffer. At the measured rates 14 MB imports in ~1-2 s against
+  ~14 s to regenerate; the import log is the measurement this bound answers to.
+
 - **ONNX FusedAttention on the portable flash kernels** (Lore 12-07: SD 1.5 768 x 768 batch 2, 20 steps took ~22 min on CUDA and 1193 s in Chrome
   on an RTX 2060): plain attention (no mask / window / offset / sinks / grouped heads) at head widths 128 / 64 / 160 / 80 / 40 runs on DiTKernels'
   tiled flash kernels (`DiTKernels.TryAttentionHeadMajor`: k | v packed per head, a scale other than 1/sqrt(D) on a copy of q, 256-byte-aligned

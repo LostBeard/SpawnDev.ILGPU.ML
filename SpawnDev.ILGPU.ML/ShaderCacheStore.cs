@@ -33,6 +33,11 @@ public static class ShaderCacheStore
     /// <summary>The last export's size in bytes (0: none yet).</summary>
     public static int LastExportBytes { get; private set; }
 
+    /// <summary>The last import's file size and time (read + parse + register), 0 before one.</summary>
+    public static long LastImportBytes { get; private set; }
+    /// <inheritdoc cref="LastImportBytes"/>
+    public static double LastImportMs { get; private set; }
+
     private static Task? _import;
     private static int _bytesPerKernel = 29 * 1024;   // MobileNetV2: 201 KB for 7 kernels; refined by every export
     private static long _exportedAtMisses = -1;
@@ -71,11 +76,16 @@ public static class ShaderCacheStore
             if (stream == null) return;
             // the file is small (MaxBytes): one large read out of OPFS, then the import from memory. Reading it through the OPFS stream in the parser's own small
             // pieces crossed into JS for each (Bones, 2026-11-26: ~72 ms at the start of a return visit's session create, against 11-28 ms from memory)
+            var sw = System.Diagnostics.Stopwatch.StartNew();
             var bytes = new MemoryStream();
             await using (stream.ConfigureAwait(false))
                 await stream.CopyToAsync(bytes, 1 << 20).ConfigureAwait(false);
+            long size = bytes.Length;
             bytes.Position = 0;
             LastImported = await ShaderArtifactSerializer.ImportCacheFromAsync(bytes).ConfigureAwait(false);
+            LastImportBytes = size; LastImportMs = sw.Elapsed.TotalMilliseconds;
+            // measured on every visit: the store's size is bounded by MaxBytes on the strength of this number (12-07: raised from 8 to 32 MB on extrapolation)
+            Console.WriteLine($"[ShaderCacheStore] imported {LastImported} kernels ({size / 1024} KB) in {LastImportMs:F0} ms");
             _exportedAtMisses = ShaderArtifactCache.Misses;   // what is stored is what the page has: export again only when it generates more
         }
         catch (Exception e) { Console.WriteLine($"[ShaderCacheStore] import failed, shaders will be generated: {e.GetType().Name}: {e.Message}"); }
@@ -90,8 +100,14 @@ public static class ShaderCacheStore
     public static int FirstExportQuietMs { get; set; } = 250;
     private static bool _exportedThisPage;
 
-    /// <summary>The largest store written (the import cost grows with it: 201 KB imports in 11-28 ms); a larger export is skipped and logged.</summary>
-    public static int MaxBytes { get; set; } = 8 * 1024 * 1024;
+    /// <summary>
+    /// The largest store written (the import cost grows with it: 201 KB imports in 11-28 ms); a larger export is skipped and logged. 32 MB since 12-07
+    /// (Lore: a SpawnGen page that used several models had ~14 MB of shaders, 393 kernels, so it stored nothing and every visit regenerated all of them).
+    /// The 8 MB cap guarded the page's heap when the export was a string (~3x its size at once); ILGPU 5.4.54 writes UTF-8 straight into one buffer.
+    /// At the measured rates 14 MB imports in roughly 1-2 s against ~35 ms a kernel to generate (~14 s for 393): every import logs its real time
+    /// (<see cref="LastImportMs"/>), which is what this bound answers to.
+    /// </summary>
+    public static int MaxBytes { get; set; } = 32 * 1024 * 1024;
 
     /// <summary>After a run: when ILGPU generated shaders the store lacks, rewrite it in the background once no new ones have appeared for <see cref="ExportQuietMs"/>.</summary>
     public static void NoteRun(Accelerator accelerator)
