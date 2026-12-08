@@ -160,6 +160,9 @@ D40 attention idea (portable TiledAttention, gen_tiled_attention.py): its shuffl
 thread), so at D = 40 a lane owns 5 dims: 5 FMAs a key per query against 3 shuffle steps. A per-width shape (D40: 4 lanes x 4 queries = 10 dims a lane, 2
 shuffles) halves the shuffle cost per FMA. Only the 2060's Chrome profile can judge it (the 4070 under-reports browser kernel gains).
 
+local.19 on the 2060 (Lore, Chrome): GPU 1201 ms a 768 b1 call (local.18 + 16: 1238). CrossD40 276 ms (310) with 4 lanes x 2 queries; conv 443 (all large);
+FusedRegBlockedLinearActivation 249 (next: the same 128x128 / 8x8 change, tools/gen_linear_large.py), RegBlocked 80. Whole 768 b2 run 147 s; pictures clean.
+
 ## Where the remaining gap to PyTorch fp16 comes from (12-08, measured basis)
 
 PyTorch fp16 runs ONE fp16 MMA per product at fp16 accuracy (~11 bits). Our tensor-core paths run THREE (hi hi + lo hi + hi lo) to keep fp32 accuracy
