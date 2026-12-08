@@ -102,6 +102,14 @@ Lore's RTX 2060 (REAL sm_75), local.14, SD 1.5 768 b2 cfg 20 steps on CUDA: 123 
 177 s), ~4.6 s a step vs ~7.2; both pictures clean, the first the same composition as local.11's. (local.13 failed there: the sm_80 SplitPairs was
 loaded on the Turing path; fixed 996ddf42, and the test now asserts no sm_80 kernel loads on a forced Turing run.)
 
+## Where the remaining gap to PyTorch fp16 comes from (12-08, measured basis)
+
+PyTorch fp16 runs ONE fp16 MMA per product at fp16 accuracy (~11 bits). Our tensor-core paths run THREE (hi hi + lo hi + hi lo) to keep fp32 accuracy
+(~22 bits; TJ's rule: speed never by reducing quality), and stream fp32 activations (twice fp16's bytes). So on the same tensor cores the arithmetic
+floor of the fp32-accurate path is ~3x PyTorch fp16's, before any kernel inefficiency: 0.065 s x 3 ~ 0.2 s a b1 call against our 0.32 s. The measured
+remainder (0.32 vs ~0.2) is kernel efficiency: the conv GEMM at 6-12 useful TFLOP/s (run 25 / 26), the attention's per-head setup (run 27). Against
+PyTorch's fp32 (TF32 convs, 10-bit mantissa: below our accuracy) 0.223 s we are 1.4x.
+
 ## Hardware reach (12-08, Lore's RTX 2060 = Turing sm_75)
 
 Every tensor-core path we have (MmaGemm, MmaAttention, its exact form) gates on CudaCaps.TensorCores = sm_80: they emit mma m16n8k16 (bf16, or f16
