@@ -141,10 +141,12 @@ session.RunAsync and 1.45 s of GPU span in the KeepDrains profile replay. So a b
 Lore's guess (unverified): without drains every intermediate stays pinned for the plan's life (GBs at 768) and D3D12 residency / paging eats the time;
 that would also explain the profile replay's device loss without KeepDrains. To measure: the plan's pinned bytes vs the eager pool's peak at this
 size, and the replay with KeepDrains but no timestamps. Repro: SpawnGen ?unetprofile=1&unetreplay=1 (Lore runs it on any local).
-MEASURED (Lore, same setup, KeepDrains ON, no timestamps): capture 6.74 s, replays 1.467 / 1.459 s (LastReplaySplit (0, 3.4, 0) / (0.1, 4.3, 0)): the drains
-cost nothing; the 3x was the pinned intermediates. With drains the replay runs ~9% under the uncaptured call (1.6 s) and matches the 1453 ms GPU span.
-NEXT: (1) verify the SD UNet's replayed output against eager with KeepDrains (the KeepDrains contract is per graph) -> then SpawnGen can capture
-(~0.15 s a call); (2) decide whether a capture without KeepDrains should be refused / warned above some pinned-bytes size in the browser.
+MEASURED (Lore, same setup, KeepDrains ON, no timestamps): capture 6.74 s, replays 1.467 / 1.459 s: the drains cost nothing; the 3x was the pinned
+intermediates. (Lore's correction: the eager call is also ~1.46 s warm; the earlier 1.6 s included a first call's shader compile. Whole-run KSampler eager vs
+captured: 512 b1 30.2 vs 29.4 s, 768 b2 116.9 vs 122.4 s: replay saves ~nothing on this GPU-bound UNet and the capture costs ~5 s once.)
+Replay contract VERIFIED (Lore, local.16, KeepDrains): 0 of 36864 values differ bitwise (capture run vs eager A, replay A, replay B vs eager B, A again;
+eager A vs B differ in all). SpawnGen stays eager (no gain); capture is opt-in there (?unetcapture=1, ?unetreplaycheck=1 for future locals).
+OPEN: whether a capture WITHOUT KeepDrains should be refused / warned above some pinned-bytes size in the browser (it costs ~3x there at this size).
 
 ## Where the remaining gap to PyTorch fp16 comes from (12-08, measured basis)
 
