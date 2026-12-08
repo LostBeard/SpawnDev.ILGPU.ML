@@ -48,7 +48,7 @@ public class OperatorRegistry : IDisposable
         "Abs", "Acos", "Acosh", "Add", "AddRMSNorm", "AffineGrid", "And", "ArgMax", "ArgMin",
         "Asin", "Asinh", "Atan", "Atanh", "AveragePool", "BatchNormalization", "Bernoulli", "BitShift",
         "BitwiseAnd", "BitwiseNot", "BitwiseOr", "BitwiseXor", "BlackmanWindow", "Cast", "CastLike", "Ceil",
-        "Celu", "CenterCropPad", "Clip", "Col2Im", "Compress", "Concat", "ConcatFromSequence", "Constant",
+        "Celu", "CenterCropPad", "ChunkedAttention", "Clip", "Col2Im", "Compress", "Concat", "ConcatFromSequence", "Constant",
         "ConstantOfShape", "Conv", "ConvInteger", "ConvTranspose", "Cos", "Cosh", "CumSum", "DFT",
         "DeformConv", "DepthToSpace", "DequantizeLinear", "Det", "Div", "Dropout", "DynamicQuantizeLinear", "Einsum",
         "Elu", "Equal", "Erf", "Exp", "Expand", "EyeLike", "Flatten", "Floor",
@@ -462,6 +462,7 @@ public class OperatorRegistry : IDisposable
         // gemma4 fused-attention layer (graph builder emits per-layer nodes)
         Register(new RoPEOperator(this));
         Register(new FusedAttentionOperator(this));
+        Register(new ChunkedAttentionOperator(this));
         // True RMSNorm (every RMS decoder: llama/mistral/qwen/gemma). Distinct from the
         // mean-centered LayerNormalization — see RMSNormOperator.
         Register(new RMSNormOperator(this));

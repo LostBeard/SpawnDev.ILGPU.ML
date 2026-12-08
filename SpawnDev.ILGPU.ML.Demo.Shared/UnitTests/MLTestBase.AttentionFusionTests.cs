@@ -555,7 +555,7 @@ public abstract partial class MLTestBase
     /// Found 2026-10-10: the pass dropped the mask as a "zero bias" (padded tokens attended, unrelated sentences
     /// embedded at 0.86-0.95 cosine vs onnxruntime's 0.19-0.26) AND fed the [B,S,H,D] tensor as K.
     /// </summary>
-    private async Task BertFormAttention(Accelerator accelerator, bool withMask)
+    private async Task BertFormAttention(Accelerator accelerator, bool withMask, long? chunkFloats = null)
     {
         const int heads = 2, seq = 6, hd = 4;
         const float scale = 0.5f; // 1/sqrt(4), applied by a Div by 2 like the export
@@ -600,6 +600,14 @@ public abstract partial class MLTestBase
             throw new Exception($"a REAL mask bias was fused away ({fused} FusedAttention) on {BackendName} - FusedAttention has no mask input");
         if (!withMask && fused != 1)
             throw new Exception($"expected the unmasked BERT form to fuse (1 FusedAttention), got {fused} on {BackendName}");
+        // a real mask: the chain becomes ONE ChunkedAttention node (the same operators, chunked past the buffer limit)
+        int chunkedNodes = optimized.Nodes.Count(n => n.OpType == "ChunkedAttention");
+        if (withMask && (chunkedNodes != 1 || optimized.Nodes.Any(n => n.OpType == "Softmax")))
+            throw new Exception($"expected the masked BERT form as 1 ChunkedAttention node, got {chunkedNodes} (Softmax left: {optimized.Nodes.Any(n => n.OpType == "Softmax")}) on {BackendName}");
+        var savedChunk = SpawnDev.ILGPU.ML.Operators.ChunkedAttentionOperator.ScoreFloatsOverride;
+        SpawnDev.ILGPU.ML.Operators.ChunkedAttentionOperator.ScoreFloatsOverride = chunkFloats;
+        try
+        {
 
         // CPU reference: K in [H, S, D] from the [S, H, D] input; the mask on the keys.
         var kHsd = new float[heads * seq * hd];
@@ -657,11 +665,21 @@ public abstract partial class MLTestBase
         for (int i2 = 0; i2 < n; i2++) worst = MathF.Max(worst, MathF.Abs(got[i2] - expected[i2]));
         if (worst > 2e-3f)
             throw new Exception($"BERT-form attention ({(withMask ? "masked" : "unmasked")}) diverged from CPU ref (worst |Δ|={worst:E3}) on {BackendName}");
-        Console.WriteLine($"[AttentionFusion] BERT form, {(withMask ? "masked: kept unfused" : "unmasked: fused")}, matches CPU ref (worst |Δ|={worst:E3}) on {BackendName}");
+        Console.WriteLine($"[AttentionFusion] BERT form, {(withMask ? (chunkFloats is long cf ? $"masked, ChunkedAttention in {cf}-float pieces" : "masked: ChunkedAttention whole") : "unmasked: fused")}, matches CPU ref (worst |Δ|={worst:E3}) on {BackendName}");
+        }
+        finally { SpawnDev.ILGPU.ML.Operators.ChunkedAttentionOperator.ScoreFloatsOverride = savedChunk; }
     }
 
     [TestMethod]
     public async Task AttentionFusion_BertForm_RealMaskIsNeverFusedAway_AllBackends() => await RunTest(async accelerator => await BertFormAttention(accelerator, withMask: true));
+
+    /// <summary>
+    /// 12-07 (Lore: an unfused attention past the buffer limit is the general form of SD 1.5's 4 GB scores): the masked BERT attention as a
+    /// ChunkedAttention node with the score budget forced to 7 floats, so every head runs as query-row chunks of one row (6 keys a row) with the mask
+    /// sliced to each chunk, against the CPU reference.
+    /// </summary>
+    [TestMethod]
+    public async Task AttentionFusion_BertForm_RealMask_ChunkedMatchesCpu_AllBackends() => await RunTest(async accelerator => await BertFormAttention(accelerator, withMask: true, chunkFloats: 7));
 
     [TestMethod]
     public async Task AttentionFusion_BertForm_SeqMajorKTranspose_FusedMatchesCpu_AllBackends() => await RunTest(async accelerator => await BertFormAttention(accelerator, withMask: false));

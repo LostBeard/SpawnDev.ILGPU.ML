@@ -4,6 +4,13 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **`ChunkedAttention`: attention the flash fusion cannot take, chunked past the limits** (Lore 12-07: an unfused attention is the general form
+  of SD 1.5's 4 GB scores). A new optimizer pass folds scores = A·B → elementwise steps (Mul / Div / Add / Sub / Cast / Where, any other inputs:
+  real masks, biases) → Softmax(−1) → [Cast] → probs·V into one node carrying the original nodes. While the scores fit (the buffer limit; on
+  WebGPU / WebGL the per-dispatch pair cap) it runs those operators on the whole tensors: the same result. Past that, per leading index and
+  query-row chunk with each mask / bias sliced by its broadcast shape, a submission each in the browser. Takes DistilBERT, GPT-2 / DistilGPT2 and
+  the DDPM UNet's attention among the demo models (their ONNX Runtime gates pass); the SD 1.5 UNet stays on flash attention (32/32).
+
 - **Browser GPU watchdog in the ONNX executor** (Lore 12-07, RTX 2060 in Chrome: SD 1.5 at 768 x 768 batch 2, once its attentions fused,
   hung the device on the first step, DXGI_ERROR_DEVICE_HUNG): `GraphExecutor` ends the command buffer after every heavy node (MatMul, Gemm, Conv,
   FusedAttention, ...; a submit, no wait), and the FusedAttention operator splits a dispatch above `DiTKernels.MaxAttentionPairsPerDispatch` into

@@ -122,6 +122,11 @@ public static class GraphOptimizer
         // Pass 6: Re-run identity elimination (strength reduction may create new Identity nodes)
         if (!skip.Contains("identity")) eliminated += EliminateIdentityNodes(optimized);
 
+        // Pass 6b: an attention the flash fusion left (a real mask / bias, Where, an unknown form) -> ONE ChunkedAttention node carrying the original
+        // nodes: the same operators on the whole tensors while the scores fit, query-row chunks past the buffer limit / browser dispatch cap
+        // (ChunkedAttentionOperator). After FuseScaledMatMul and strength reduction, so the chain holds their final ops.
+        int chunkedAttn = noAttnFusion || skip.Contains("chunkedattention") ? 0 : FuseChunkableAttention(optimized);
+
         // Pass 7: Drop Constant nodes the loader already turned into initializers - a third of every graph
         // measured here, all of it walked by the executor for an empty Execute. See EliminateConstantNodes.
         // ⚠️ Restricted to Constants whose initializer is exactly [1] - the only case where removal is
@@ -132,7 +137,7 @@ public static class GraphOptimizer
         // Pass 8: Remove dead nodes (outputs never consumed)
         int dead = skip.Contains("dead") ? 0 : EliminateDeadNodes(optimized);
 
-        int totalOpt = fusedLinear + fusedScaled + fusedAttn + eliminated + dead + folded + reduced + constNodes + fusedLayerNorm + fusedAtan2 + fusedInstNorm + fusedGelu + fusedGroupNorm;
+        int totalOpt = chunkedAttn + fusedLinear + fusedScaled + fusedAttn + eliminated + dead + folded + reduced + constNodes + fusedLayerNorm + fusedAtan2 + fusedInstNorm + fusedGelu + fusedGroupNorm;
         if (InferenceSession.VerboseLogging && totalOpt > 0)
             Console.WriteLine($"[GraphOptimizer] {totalOpt} optimizations: {folded} folded, {eliminated} identity, {fusedLinear} fused-linear, {fusedScaled} fused-scaled, {fusedAttn} fused-attention, {fusedLayerNorm} fused-layernorm, {fusedInstNorm} fused-instancenorm, {fusedAtan2} fused-atan2, {reduced} strength-reduced, {constNodes} constant-nodes, {dead} dead");
 
@@ -1658,6 +1663,117 @@ public static class GraphOptimizer
 
         foreach (var idx in remove.OrderByDescending(i => i)) nodes.RemoveAt(idx);
         return fusedCount;
+    }
+
+    /// <summary>
+    /// Fold an attention the flash fusion did not take into ONE <c>ChunkedAttention</c> node (see <see cref="Operators.ChunkedAttentionOperator"/>):
+    ///   A, B → MatMul | FusedScaledMatMul (both activations) → [Mul | Div | Add | Sub | Cast | Where, each with any other inputs]* → Softmax(axis −1)
+    ///   → [Cast] → MatMul(probs, V)
+    /// Every fused tensor must have one consumer. The node's inputs are [A, B, V, the chain's other inputs...]; the original nodes travel in the
+    /// <c>subgraph</c> attribute (JSON) with their inputs as "$" (the previous step) or "#k" (input k), and run unchanged while the scores fit:
+    /// the graph's result is the same. Falls through on any mismatch.
+    /// </summary>
+    private static int FuseChunkableAttention(ModelGraph graph)
+    {
+        var nodes = graph.Nodes;
+        var producer = new Dictionary<string, int>();
+        for (int i = 0; i < nodes.Count; i++)
+            foreach (var o in nodes[i].Outputs)
+                if (!string.IsNullOrEmpty(o)) producer[o] = i;
+        var consumerCount = new Dictionary<string, int>();
+        foreach (var n in nodes)
+            foreach (var inp in n.Inputs)
+                if (!string.IsNullOrEmpty(inp)) consumerCount[inp] = consumerCount.GetValueOrDefault(inp, 0) + 1;
+        bool IsActivation(string name) => !string.IsNullOrEmpty(name) && !graph.Initializers.ContainsKey(name);
+        int Prod(string name) => producer.TryGetValue(name, out var idx) ? idx : -1;
+        bool IsScores(int p) => p >= 0 && nodes[p].OpType is "MatMul" or "FusedScaledMatMul" && nodes[p].Inputs.Count >= 2 && IsActivation(nodes[p].Inputs[0]) && IsActivation(nodes[p].Inputs[1]);
+        bool ReachesScores(string name, int depth)
+        {
+            if (depth > 8) return false;
+            int p = Prod(name);
+            if (p < 0) return false;
+            if (IsScores(p)) return true;
+            if (nodes[p].OpType is "Mul" or "Div" or "Add" or "Sub" or "Cast" or "Where")
+                foreach (var inp in nodes[p].Inputs) if (IsActivation(inp) && ReachesScores(inp, depth + 1)) return true;
+            return false;
+        }
+        int SingleConsumer(string name) { for (int i = 0; i < nodes.Count; i++) if (nodes[i].Inputs.Contains(name)) return i; return -1; }
+
+        var remove = new HashSet<int>();
+        int fused = 0;
+        for (int si = 0; si < nodes.Count; si++)
+        {
+            if (remove.Contains(si)) continue;
+            var softmax = nodes[si];
+            if (softmax.OpType != "Softmax" || softmax.Inputs.Count < 1 || softmax.Outputs.Count < 1) continue;
+            if (softmax.Attributes == null || !softmax.Attributes.TryGetValue("axis", out var ax) || ax.ValueKind != JsonValueKind.Number || ax.GetInt64() != -1) continue;
+
+            // backwards: the elementwise chain down to the scores product
+            var chain = new List<(int Node, int Slot)>();
+            string cur = softmax.Inputs[0];
+            int pScores = -1; bool ok = true;
+            for (int depth = 0; depth < 8; depth++)
+            {
+                if (consumerCount.GetValueOrDefault(cur, 0) != 1) { ok = false; break; }
+                int p = Prod(cur);
+                if (p < 0 || remove.Contains(p)) { ok = false; break; }
+                if (IsScores(p)) { pScores = p; break; }
+                var n = nodes[p];
+                if (n.OpType is not ("Mul" or "Div" or "Add" or "Sub" or "Cast" or "Where")) { ok = false; break; }
+                int slot = -1;
+                for (int j = 0; j < n.Inputs.Count; j++) if (IsActivation(n.Inputs[j]) && ReachesScores(n.Inputs[j], 0)) { slot = j; break; }
+                if (slot < 0) { ok = false; break; }
+                chain.Insert(0, (p, slot));
+                cur = n.Inputs[slot];
+            }
+            if (!ok || pScores < 0) continue;
+            if (consumerCount.GetValueOrDefault(nodes[pScores].Outputs[0], 0) != 1) continue;
+
+            // forwards: probs -> [Cast] -> MatMul(probs, V), probs as A
+            string probs = softmax.Outputs[0];
+            if (consumerCount.GetValueOrDefault(probs, 0) != 1) continue;
+            int cIdx = SingleConsumer(probs);
+            int castIdx = -1;
+            if (cIdx >= 0 && nodes[cIdx].OpType == "Cast")
+            {
+                castIdx = cIdx; probs = nodes[cIdx].Outputs[0];
+                if (consumerCount.GetValueOrDefault(probs, 0) != 1) continue;
+                cIdx = SingleConsumer(probs);
+            }
+            if (cIdx < 0 || nodes[cIdx].OpType != "MatMul" || nodes[cIdx].Inputs.Count != 2 || nodes[cIdx].Inputs[0] != probs || !IsActivation(nodes[cIdx].Inputs[1])) continue;
+
+            // the fused node's inputs and the sub-nodes
+            var sc = nodes[pScores];
+            var fin = new List<string> { sc.Inputs[0], sc.Inputs[1], nodes[cIdx].Inputs[1] };
+            string RefOf(string name) { int k = fin.IndexOf(name, 3); if (k < 0) { k = fin.Count; fin.Add(name); } return "#" + k; }
+            GraphNode Sub(GraphNode n, Func<int, string> map) => new()
+            {
+                OpType = n.OpType,
+                Inputs = Enumerable.Range(0, n.Inputs.Count).Select(map).ToList(),
+                Outputs = new List<string> { "_" },
+                Attributes = n.Attributes == null ? null : new Dictionary<string, JsonElement>(n.Attributes),
+            };
+            var sub = new List<GraphNode> { Sub(sc, j => j == 0 ? "#0" : j == 1 ? "#1" : RefOf(sc.Inputs[j])) };
+            foreach (var (node, slot) in chain) { var n = nodes[node]; sub.Add(Sub(n, j => j == slot ? "$" : RefOf(n.Inputs[j]))); }
+            sub.Add(Sub(softmax, _ => "$"));
+            if (castIdx >= 0) sub.Add(Sub(nodes[castIdx], _ => "$"));
+            sub.Add(Sub(nodes[cIdx], j => j == 0 ? "$" : "#2"));
+
+            var fusedNode = new GraphNode
+            {
+                OpType = "ChunkedAttention",
+                Inputs = fin,
+                Outputs = new List<string>(nodes[cIdx].Outputs),
+                Attributes = new Dictionary<string, JsonElement> { ["subgraph"] = MLJson.ToElement(new ModelGraph { Nodes = sub }.ToJson()) },
+            };
+            nodes[cIdx] = fusedNode;
+            remove.Add(pScores); remove.Add(si);
+            foreach (var (node, _) in chain) remove.Add(node);
+            if (castIdx >= 0) remove.Add(castIdx);
+            fused++;
+        }
+        foreach (var idx in remove.OrderByDescending(i => i)) nodes.RemoveAt(idx);
+        return fused;
     }
 
     /// <summary>Transpose whose perm is identity except the LAST TWO axes swapped (any rank >= 2) -
