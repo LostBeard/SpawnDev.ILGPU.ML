@@ -153,6 +153,20 @@ public abstract partial class MLTestBase
         finally { Trellis2.DiTKernels.MaxAttentionPairsPerDispatch = saved; }
     });
 
+    /// <summary>
+    /// Plain attention at the portable-flash head widths runs on DiTKernels' tiled kernels (12-07: the SD 1.5 ONNX UNet's 40 / 80-wide heads were 92.5% of
+    /// a 768 x 768 call on the per-query kernel). Against the CPU oracle: widths 40 / 80 / 160, odd sequence lengths (the 256-byte-aligned per-head
+    /// copies pad, and the output is copied back), self- and cross-shaped (Sq != Sk), the default scale and an explicit one (the pre-scaled export's
+    /// scale = 1 path goes through the q copy at the ratio). Where those kernels do not run (WebGL, the CPU accelerator) the operator keeps its own.
+    /// </summary>
+    [TestMethod]
+    public async Task AttnOp_FusedAttention_TiledFlashRoute_MatchesCPU() => await RunTest(async accelerator =>
+    {
+        await FusedAttnOpOracle(accelerator, nHeads: 3, kvHeads: 3, seqQ: 33, seqKV: 33, headDim: 40, causal: false, window: 0, scale: 0f, kvOffset: 0);
+        await FusedAttnOpOracle(accelerator, nHeads: 2, kvHeads: 2, seqQ: 29, seqKV: 7, headDim: 80, causal: false, window: 0, scale: 1f, kvOffset: 0);
+        await FusedAttnOpOracle(accelerator, nHeads: 2, kvHeads: 2, seqQ: 17, seqKV: 19, headDim: 160, causal: false, window: 0, scale: 0.05f, kvOffset: 0);
+    });
+
     [TestMethod]
     public async Task AttnOp_FusedAttention_ExplicitScale_MatchesCPU() => await RunTest(async accelerator =>
         // gemma's query_pre_attn_scalar path: scale != 1/sqrt(headDim).

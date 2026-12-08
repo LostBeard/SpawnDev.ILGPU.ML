@@ -4,6 +4,13 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **ONNX FusedAttention on the portable flash kernels** (Lore 12-07: SD 1.5 768 x 768 batch 2, 20 steps took ~22 min on CUDA and 1193 s in Chrome
+  on an RTX 2060): plain attention (no mask / window / offset / sinks / grouped heads) at head widths 128 / 64 / 160 / 80 / 40 runs on DiTKernels'
+  tiled flash kernels (`DiTKernels.TryAttentionHeadMajor`: k | v packed per head, a scale other than 1/sqrt(D) on a copy of q, 256-byte-aligned
+  per-head pitches). SD 1.5's 40 / 80-wide heads fell to FusedAttentionKernel's per-query kernel: 92.5% of a UNet call. RTX 4070, one call at
+  96 x 96 latent: batch 4 50.2 -> 7.4 s; batch 1 0.83 s against onnxruntime-gpu's 11.8 s on the same file (which cannot run batch 4: its unfused
+  scores are 2.7e9 floats). `FusedAttentionOperator.UseTiledFlash` / ML_FA_TILED=0 switch it off.
+
 - **`ChunkedAttention`: attention the flash fusion cannot take, chunked past the limits** (Lore 12-07: an unfused attention is the general form
   of SD 1.5's 4 GB scores). A new optimizer pass folds scores = A·B → elementwise steps (Mul / Div / Add / Sub / Cast / Where, any other inputs:
   real masks, biases) → Softmax(−1) → [Cast] → probs·V into one node carrying the original nodes. While the scores fit (the buffer limit; on

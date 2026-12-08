@@ -820,6 +820,58 @@ public sealed class DiTKernels
         _splitPairs((int)pairs, kv, _kvSplit.View, _kMean.View, _scl.View, kvStride, kOff, vOff, H * D, Nk);
     }
 
+    // ---- head-major attention on the portable flash kernels (the ONNX FusedAttention operator's layout) ----
+    private MemoryBuffer1D<float, Stride1D.Dense>? _hmQ, _hmKv, _hmO;
+    private Action<Index1D, FV, FV, int, int, float>? _hmScale;
+    private Action<Index1D, FV, FV, FV, int, int, int>? _hmPack;
+    private Action<Index1D, FV, FV, int, int>? _hmUnpad;
+    private static void HmScaleImpl(Index1D idx, FV src, FV dst, int per, int pitch, float r) { int h = idx / per, i = idx - h * per; dst[(long)h * pitch + i] = src[idx] * r; }
+    private static void HmPackImpl(Index1D idx, FV k, FV v, FV dst, int Sk, int D, int pitch)
+    {
+        int perK = Sk * D, h = idx / perK, rr = idx - h * perK, j = rr / D, c = rr - j * D;
+        long b = (long)h * pitch + (long)j * 2 * D;
+        dst[b + c] = k[idx]; dst[b + D + c] = v[idx];
+    }
+    private static void HmUnpadImpl(Index1D idx, FV src, FV dst, int per, int pitch) { int h = idx / per, i = idx - h * per; dst[idx] = src[(long)h * pitch + i]; }
+    private void Grow(ref MemoryBuffer1D<float, Stride1D.Dense>? b, long n) { if (b == null || b.Length < n) { _acc.Fence(); b?.Dispose(); b = _acc.Allocate1D<float>(Math.Max(n, 64)); } }
+
+    /// <summary>
+    /// Attention over HEAD-MAJOR q [heads, Sq, D], k / v [heads, Sk, D] (no mask, all heads their own k / v) into o [heads, Sq, D] at
+    /// <paramref name="scale"/> (&lt;= 0: 1/sqrt(D)), on the portable flash kernels (<see cref="TiledAttention"/>: head widths 128, 64, 160, 80, 40, the
+    /// browser-safe query chunks of <see cref="Attention"/>). Each head is one call with k | v packed into one row ([Sk, 2D]); a scale other than the
+    /// kernel's built-in 1/sqrt(D) goes on a copy of q (the ratio). Returns false where those kernels do not run (another width, WebGL, the
+    /// tensor-core path): the caller keeps its own kernel. 12-07, Lore: the SD 1.5 ONNX UNet's 40 / 80-wide heads fell to FusedAttention's
+    /// per-query kernel, 92.5% of a 768 x 768 batch-4 call (50 s on an RTX 4070, 22 min for 20 steps on an RTX 2060).
+    /// </summary>
+    public bool TryAttentionHeadMajor(FV q, FV k, FV v, FV o, int heads, int Sq, int Sk, int D, float scale)
+    {
+        if (UsesMmaExactAttention(D) || UsesMmaAttention(D) || !UsesTiledAttention(D)) return false;
+        long qPer = (long)Sq * D, kvPer = (long)Sk * 2 * D;
+        if (heads * qPer > int.MaxValue || heads * (long)Sk * D > int.MaxValue) return false;
+        long qPitch = (qPer + 63) / 64 * 64, kvPitch = (kvPer + 63) / 64 * 64;      // 256-byte-aligned heads (WebGPU binds views only there)
+        if (heads * qPitch > int.MaxValue || heads * kvPitch > int.MaxValue) return false;
+        float s0 = (float)(1.0 / Math.Sqrt(D));                                      // the kernels' own constant
+        float r = scale <= 0f ? 1f : scale / s0;
+        Grow(ref _hmQ, heads * qPitch); Grow(ref _hmKv, heads * kvPitch);
+        bool padOut = qPitch != qPer;
+        if (padOut) Grow(ref _hmO, heads * qPitch);
+        _hmScale ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int, float>(HmScaleImpl);
+        _hmPack ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, int, int, int>(HmPackImpl);
+        _hmScale((int)(heads * qPer), q, _hmQ!.View, (int)qPer, (int)qPitch, r);
+        _hmPack(heads * Sk * D, k, v, _hmKv!.View, Sk, D, (int)kvPitch);
+        for (int h = 0; h < heads; h++)
+        {
+            var oh = padOut ? _hmO!.View.SubView(h * qPitch, qPer) : o.SubView(h * qPer, qPer);
+            Attention(_hmQ.View.SubView(h * qPitch, qPer), D, 0, _hmKv.View.SubView(h * kvPitch, kvPer), 2 * D, 0, D, oh, oh, Sq, Sk, 1, D);
+        }
+        if (padOut)
+        {
+            _hmUnpad ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int>(HmUnpadImpl);
+            _hmUnpad((int)(heads * qPer), _hmO!.View, o, (int)qPer, (int)qPitch);
+        }
+        return true;
+    }
+
     /// <summary>
     /// Multi-head attention, no mask. q at q[i*qStride + qOff + h*D], k at kv[j*kvStride + kOff + h*D], v at
     /// kv[j*kvStride + vOff + h*D]; o is [Nq, H*D]. Flash kernel on CUDA (bf16 tensor cores, O(1) extra memory);

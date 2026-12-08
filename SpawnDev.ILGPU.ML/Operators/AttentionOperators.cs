@@ -73,6 +73,10 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator
 {
     public string OpType => "FusedAttention";
 
+    /// <summary>Plain attention at a portable-flash head width runs on DiTKernels' tiled kernels (default true). Settable for A/B runs and tests.</summary>
+    public static bool UseTiledFlash { get; set; } = Environment.GetEnvironmentVariable("ML_FA_TILED") != "0";
+    private Trellis2.DiTKernels? _dit;
+
     public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
         => new[] { inputs[0] };
 
@@ -183,6 +187,12 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator
             ctx.Pool.Return(vc);
             return;
         }
+
+        // Plain attention (no mask, window, offset, sinks or grouped heads) at a head width with a portable flash kernel (DiTKernels.TryAttentionHeadMajor:
+        // 128, 64, 160, 80, 40) runs there: the per-query kernel below took 92.5% of an SD 1.5 768 x 768 UNet call at head widths 40 / 80 (12-07).
+        if (UseTiledFlash && !causal && effWindow == int.MaxValue && kvOffset == 0 && sinkCount == 0 && nHeads == kvHeads && !seqMajor && !seqMajorQ && !seqMajorKV
+            && (_dit ??= new Trellis2.DiTKernels(reg.Accelerator)).TryAttentionHeadMajor(q.Data, k.Data, v.Data, ctx.Outputs[0].Data, nHeads, seqQ, seqKV, headDim, scale))
+            return;
 
         // Browser: one dispatch of nHeads x seqQ x seqKV query-key pairs can pass the ~2 s GPU watchdog (Lore 12-07, RTX 2060 in Chrome: SD 1.5 at
         // 768 x 768, batch 4 with guidance = 32 x 9216 x 9216 pairs a self-attention, DXGI_ERROR_DEVICE_HUNG on the first step). Above
