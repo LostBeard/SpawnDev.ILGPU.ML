@@ -118,6 +118,26 @@ Red check (pmt-27r): the forced-sm75 GEMM test fails with the sm_80 kernel loade
 All heads in one dispatch with per-head scales (run 28 5/0): 8x9216 D40 11.1 -> 9.15 ms (12.9 TFLOP/s), 8x2304 D80 2.72 -> 1.59 (11.2), 8x576 D160
 1.82 -> 0.49 (7.7), 32x9216 D40 44.7 -> 35.4 (13.2). UNet b1 0.30 s (Conv 133, Add 65, attn 53, MatMul 24); b4 1.02 s (Conv 409, Add 211, attn 208).
 
+Lore's RTX 2060 (sm_75), local.16: 75 s whole run (local.15 79 s), pictures the same compositions, clean (30 SMs: per-head launches starved it less).
+
+## Browser track: Chrome WebGPU on Lore's RTX 2060 (12-08, local.16; no subgroup-matrix there, so no tensor cores)
+
+SD 1.5 768 b2 cfg: whole run 167 s (local.11 176 s), KSampler 6.4 s a step = 4 UNet calls at batch 1 (SpawnGen's ONNX path), ~1.6 s each.
+One warm call, GPU timestamps (SessionGraphCapture.ProfileReplayAsync, KeepDrains = true), 1453 ms over 2418 dispatches:
+
+| op | GPU ms | share | calls (max) |
+|---|---|---|---|
+| Conv2DImplicitGemm (the portable fp32 direct conv) | 654 | 45% | 98 (40.8) |
+| attention CrossD40 / D80 / D160 (portable tiled flash) | 310 / 37 / 21 = 368 | 25% | 80 (8.3) |
+| FusedRegBlockedLinearActivation | 254 | 17% | 61 (10.2) |
+| RegBlocked (MatMul) | 83 | 6% | 96 |
+| everything else | ~95 | | |
+
+~1.4 TFLOP/s on the convs against the 2060's ~6.5 fp32 TFLOP/s: the portable conv kernel's efficiency is the browser's first lever, then D40 attention,
+then the linear. (fp16 arithmetic does not help at fp32 accuracy: three fp16 products per product cost 1.5x fp32 at Turing's 2x fp16 rate.)
+OPEN, Lore: the timestamped replay WITHOUT KeepDrains lost the device (one 2418-dispatch submission past the ~2 s TDR?); check whether a plain
+SessionGraphCapture replay of a 768 UNet call can hit the same (the eager path submits per heavy node; does replay?).
+
 ## Where the remaining gap to PyTorch fp16 comes from (12-08, measured basis)
 
 PyTorch fp16 runs ONE fp16 MMA per product at fp16 accuracy (~11 bits). Our tensor-core paths run THREE (hi hi + lo hi + hi lo) to keep fp32 accuracy
