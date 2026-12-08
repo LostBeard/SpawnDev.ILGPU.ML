@@ -153,6 +153,10 @@ portable path), the rest within noise. CUDA whole run 72 s (local.16 75 s), clea
 So the browser conv's limit is not index math or load latency: next candidates are the 4x4 micro-tile's shared-memory traffic per FMA (8 shared loads for
 16 FMAs) -> an 8x4 / 8x8 micro-tile, and vectorised shared loads; measure each on the 2060 (Lore's ?unetprofile=1) before keeping it.
 
+local.18 on the 2060 (Lore, Chrome, ?unetprofile=1, 768 b1): GPU 1278 ms (local.17 1435). Conv 483 ms (647): Conv2DImplicitGemmLargeImpl 243 ms over 51
+convs, the 64x64 kernel 240 ms over the 47 low-res convs below the 64-tile cutoff. CrossD40 310, FusedRegBlockedLinearActivation 250, RegBlocked 83 unchanged.
+Whole run 156 s (171). Next: the low-res convs (Lore A/B of LargeTileMinGroups 0 / 16 first, then split-K for the portable kernel), then D40 attention.
+
 ## Where the remaining gap to PyTorch fp16 comes from (12-08, measured basis)
 
 PyTorch fp16 runs ONE fp16 MMA per product at fp16 accuracy (~11 bits). Our tensor-core paths run THREE (hi hi + lo hi + hi lo) to keep fp32 accuracy
