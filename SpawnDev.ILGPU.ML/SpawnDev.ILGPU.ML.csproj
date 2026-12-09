@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.59</Version>
-		<PackageReleaseNotes>v5.8.59 - SD 1.x speed: fp32-accurate tensor-core attention / conv / linear on CUDA (sm_80 and Turing), 128x128 portable conv / linear / MatMul kernels for the browser; SpawnDev.ILGPU 5.4.66. Full history: CHANGELOG.md</PackageReleaseNotes>
+		<Version>5.8.60</Version>
+		<PackageReleaseNotes>v5.8.60 - SpawnDev.ILGPU 5.4.67: the portable flash attention runs on Wasm again (its kernels now fit the engine's function-size limit). Otherwise as 5.8.59. Full history: CHANGELOG.md</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>
