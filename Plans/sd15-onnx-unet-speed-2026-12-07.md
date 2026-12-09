@@ -120,6 +120,11 @@ All heads in one dispatch with per-head scales (run 28 5/0): 8x9216 D40 11.1 -> 
 
 Lore's RTX 2060 (sm_75), local.16: 75 s whole run (local.15 79 s), pictures the same compositions, clean (30 SMs: per-head launches starved it less).
 
+## Shipped (12-08): ML 5.8.60 on nuget.org (SpawnDev.ILGPU 5.4.67)
+
+Lore's SpawnGen big-clips on the nuget.org packages: Engine 91/91, Nodes 3091/3091 (3 skipped); SD 1.5 768 b2 cfg 20 steps on the RTX 2060: 70 s on CUDA
+(5.8.58: out of memory; first build that ran it ~1314 s), 132 s in Chrome (local.11: 176 s).
+
 ## Browser track summary (12-08, Lore's RTX 2060, Chrome, one warm 768 b1 UNet call, GPU ms from ?unetprofile=1)
 
 | local | change | call | conv | D40 attn | fused linear | MatMul | whole 768 b2 run |
