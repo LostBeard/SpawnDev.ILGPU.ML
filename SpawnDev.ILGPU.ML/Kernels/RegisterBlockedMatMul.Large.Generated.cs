@@ -18,6 +18,7 @@ public partial class RegisterBlockedMatMul
     {
         var aT = SharedMemory.Allocate<float>(16 * 128);   // X tile, transposed: aT[k * 128 + row]
         var bT = SharedMemory.Allocate<float>(16 * 128);   // W tile: bT[k * 128 + column]
+        var aT4 = aT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>(); var bT4 = bT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>();   // 16-byte views
         int tileRow = Grid.IdxX / numTilesN, tileCol = Grid.IdxX % numTilesN;
         int rowBase = tileRow * 128, colBase = tileCol * 128;
         int tid = Group.IdxX;
@@ -82,22 +83,24 @@ public partial class RegisterBlockedMatMul
             if (t < 0) continue;
             for (int k = 0; k < 16; k++)
             {
-                float a0 = aT[k * 128 + ty + 0];
-                float a1 = aT[k * 128 + ty + 16];
-                float a2 = aT[k * 128 + ty + 32];
-                float a3 = aT[k * 128 + ty + 48];
-                float a4 = aT[k * 128 + ty + 64];
-                float a5 = aT[k * 128 + ty + 80];
-                float a6 = aT[k * 128 + ty + 96];
-                float a7 = aT[k * 128 + ty + 112];
-                float b0 = bT[k * 128 + tx + 0];
-                float b1 = bT[k * 128 + tx + 16];
-                float b2 = bT[k * 128 + tx + 32];
-                float b3 = bT[k * 128 + tx + 48];
-                float b4 = bT[k * 128 + tx + 64];
-                float b5 = bT[k * 128 + tx + 80];
-                float b6 = bT[k * 128 + tx + 96];
-                float b7 = bT[k * 128 + tx + 112];
+                var qa0 = aT4.AsAligned16()[k * 32 + ty]; var qa1 = aT4.AsAligned16()[k * 32 + 16 + ty];
+                var qb0 = bT4.AsAligned16()[k * 32 + tx]; var qb1 = bT4.AsAligned16()[k * 32 + 16 + tx];
+                float a0 = qa0.X;
+                float a1 = qa0.Y;
+                float a2 = qa0.Z;
+                float a3 = qa0.W;
+                float a4 = qa1.X;
+                float a5 = qa1.Y;
+                float a6 = qa1.Z;
+                float a7 = qa1.W;
+                float b0 = qb0.X;
+                float b1 = qb0.Y;
+                float b2 = qb0.Z;
+                float b3 = qb0.W;
+                float b4 = qb1.X;
+                float b5 = qb1.Y;
+                float b6 = qb1.Z;
+                float b7 = qb1.W;
                 c00 = float.MultiplyAddEstimate(a0, b0, c00); c01 = float.MultiplyAddEstimate(a0, b1, c01); c02 = float.MultiplyAddEstimate(a0, b2, c02); c03 = float.MultiplyAddEstimate(a0, b3, c03); c04 = float.MultiplyAddEstimate(a0, b4, c04); c05 = float.MultiplyAddEstimate(a0, b5, c05); c06 = float.MultiplyAddEstimate(a0, b6, c06); c07 = float.MultiplyAddEstimate(a0, b7, c07);
                 c10 = float.MultiplyAddEstimate(a1, b0, c10); c11 = float.MultiplyAddEstimate(a1, b1, c11); c12 = float.MultiplyAddEstimate(a1, b2, c12); c13 = float.MultiplyAddEstimate(a1, b3, c13); c14 = float.MultiplyAddEstimate(a1, b4, c14); c15 = float.MultiplyAddEstimate(a1, b5, c15); c16 = float.MultiplyAddEstimate(a1, b6, c16); c17 = float.MultiplyAddEstimate(a1, b7, c17);
                 c20 = float.MultiplyAddEstimate(a2, b0, c20); c21 = float.MultiplyAddEstimate(a2, b1, c21); c22 = float.MultiplyAddEstimate(a2, b2, c22); c23 = float.MultiplyAddEstimate(a2, b3, c23); c24 = float.MultiplyAddEstimate(a2, b4, c24); c25 = float.MultiplyAddEstimate(a2, b5, c25); c26 = float.MultiplyAddEstimate(a2, b6, c26); c27 = float.MultiplyAddEstimate(a2, b7, c27);
@@ -110,108 +113,108 @@ public partial class RegisterBlockedMatMul
             Group.Barrier();
         }
         // the write-back: a plain store, as RegBlockedImpl
-        { int row = rowBase + ty + 0;
+        { int row = rowBase + 0 + 4 * ty + 0;
           if (row < M)
           {
-            { int col = colBase + tx + 0; if (col < N) Y[row * N + col] = c00; }
-            { int col = colBase + tx + 16; if (col < N) Y[row * N + col] = c01; }
-            { int col = colBase + tx + 32; if (col < N) Y[row * N + col] = c02; }
-            { int col = colBase + tx + 48; if (col < N) Y[row * N + col] = c03; }
-            { int col = colBase + tx + 64; if (col < N) Y[row * N + col] = c04; }
-            { int col = colBase + tx + 80; if (col < N) Y[row * N + col] = c05; }
-            { int col = colBase + tx + 96; if (col < N) Y[row * N + col] = c06; }
-            { int col = colBase + tx + 112; if (col < N) Y[row * N + col] = c07; }
+            { int col = colBase + 0 + 4 * tx + 0; if (col < N) Y[row * N + col] = c00; }
+            { int col = colBase + 0 + 4 * tx + 1; if (col < N) Y[row * N + col] = c01; }
+            { int col = colBase + 0 + 4 * tx + 2; if (col < N) Y[row * N + col] = c02; }
+            { int col = colBase + 0 + 4 * tx + 3; if (col < N) Y[row * N + col] = c03; }
+            { int col = colBase + 64 + 4 * tx + 0; if (col < N) Y[row * N + col] = c04; }
+            { int col = colBase + 64 + 4 * tx + 1; if (col < N) Y[row * N + col] = c05; }
+            { int col = colBase + 64 + 4 * tx + 2; if (col < N) Y[row * N + col] = c06; }
+            { int col = colBase + 64 + 4 * tx + 3; if (col < N) Y[row * N + col] = c07; }
           }
         }
-        { int row = rowBase + ty + 16;
+        { int row = rowBase + 0 + 4 * ty + 1;
           if (row < M)
           {
-            { int col = colBase + tx + 0; if (col < N) Y[row * N + col] = c10; }
-            { int col = colBase + tx + 16; if (col < N) Y[row * N + col] = c11; }
-            { int col = colBase + tx + 32; if (col < N) Y[row * N + col] = c12; }
-            { int col = colBase + tx + 48; if (col < N) Y[row * N + col] = c13; }
-            { int col = colBase + tx + 64; if (col < N) Y[row * N + col] = c14; }
-            { int col = colBase + tx + 80; if (col < N) Y[row * N + col] = c15; }
-            { int col = colBase + tx + 96; if (col < N) Y[row * N + col] = c16; }
-            { int col = colBase + tx + 112; if (col < N) Y[row * N + col] = c17; }
+            { int col = colBase + 0 + 4 * tx + 0; if (col < N) Y[row * N + col] = c10; }
+            { int col = colBase + 0 + 4 * tx + 1; if (col < N) Y[row * N + col] = c11; }
+            { int col = colBase + 0 + 4 * tx + 2; if (col < N) Y[row * N + col] = c12; }
+            { int col = colBase + 0 + 4 * tx + 3; if (col < N) Y[row * N + col] = c13; }
+            { int col = colBase + 64 + 4 * tx + 0; if (col < N) Y[row * N + col] = c14; }
+            { int col = colBase + 64 + 4 * tx + 1; if (col < N) Y[row * N + col] = c15; }
+            { int col = colBase + 64 + 4 * tx + 2; if (col < N) Y[row * N + col] = c16; }
+            { int col = colBase + 64 + 4 * tx + 3; if (col < N) Y[row * N + col] = c17; }
           }
         }
-        { int row = rowBase + ty + 32;
+        { int row = rowBase + 0 + 4 * ty + 2;
           if (row < M)
           {
-            { int col = colBase + tx + 0; if (col < N) Y[row * N + col] = c20; }
-            { int col = colBase + tx + 16; if (col < N) Y[row * N + col] = c21; }
-            { int col = colBase + tx + 32; if (col < N) Y[row * N + col] = c22; }
-            { int col = colBase + tx + 48; if (col < N) Y[row * N + col] = c23; }
-            { int col = colBase + tx + 64; if (col < N) Y[row * N + col] = c24; }
-            { int col = colBase + tx + 80; if (col < N) Y[row * N + col] = c25; }
-            { int col = colBase + tx + 96; if (col < N) Y[row * N + col] = c26; }
-            { int col = colBase + tx + 112; if (col < N) Y[row * N + col] = c27; }
+            { int col = colBase + 0 + 4 * tx + 0; if (col < N) Y[row * N + col] = c20; }
+            { int col = colBase + 0 + 4 * tx + 1; if (col < N) Y[row * N + col] = c21; }
+            { int col = colBase + 0 + 4 * tx + 2; if (col < N) Y[row * N + col] = c22; }
+            { int col = colBase + 0 + 4 * tx + 3; if (col < N) Y[row * N + col] = c23; }
+            { int col = colBase + 64 + 4 * tx + 0; if (col < N) Y[row * N + col] = c24; }
+            { int col = colBase + 64 + 4 * tx + 1; if (col < N) Y[row * N + col] = c25; }
+            { int col = colBase + 64 + 4 * tx + 2; if (col < N) Y[row * N + col] = c26; }
+            { int col = colBase + 64 + 4 * tx + 3; if (col < N) Y[row * N + col] = c27; }
           }
         }
-        { int row = rowBase + ty + 48;
+        { int row = rowBase + 0 + 4 * ty + 3;
           if (row < M)
           {
-            { int col = colBase + tx + 0; if (col < N) Y[row * N + col] = c30; }
-            { int col = colBase + tx + 16; if (col < N) Y[row * N + col] = c31; }
-            { int col = colBase + tx + 32; if (col < N) Y[row * N + col] = c32; }
-            { int col = colBase + tx + 48; if (col < N) Y[row * N + col] = c33; }
-            { int col = colBase + tx + 64; if (col < N) Y[row * N + col] = c34; }
-            { int col = colBase + tx + 80; if (col < N) Y[row * N + col] = c35; }
-            { int col = colBase + tx + 96; if (col < N) Y[row * N + col] = c36; }
-            { int col = colBase + tx + 112; if (col < N) Y[row * N + col] = c37; }
+            { int col = colBase + 0 + 4 * tx + 0; if (col < N) Y[row * N + col] = c30; }
+            { int col = colBase + 0 + 4 * tx + 1; if (col < N) Y[row * N + col] = c31; }
+            { int col = colBase + 0 + 4 * tx + 2; if (col < N) Y[row * N + col] = c32; }
+            { int col = colBase + 0 + 4 * tx + 3; if (col < N) Y[row * N + col] = c33; }
+            { int col = colBase + 64 + 4 * tx + 0; if (col < N) Y[row * N + col] = c34; }
+            { int col = colBase + 64 + 4 * tx + 1; if (col < N) Y[row * N + col] = c35; }
+            { int col = colBase + 64 + 4 * tx + 2; if (col < N) Y[row * N + col] = c36; }
+            { int col = colBase + 64 + 4 * tx + 3; if (col < N) Y[row * N + col] = c37; }
           }
         }
-        { int row = rowBase + ty + 64;
+        { int row = rowBase + 64 + 4 * ty + 0;
           if (row < M)
           {
-            { int col = colBase + tx + 0; if (col < N) Y[row * N + col] = c40; }
-            { int col = colBase + tx + 16; if (col < N) Y[row * N + col] = c41; }
-            { int col = colBase + tx + 32; if (col < N) Y[row * N + col] = c42; }
-            { int col = colBase + tx + 48; if (col < N) Y[row * N + col] = c43; }
-            { int col = colBase + tx + 64; if (col < N) Y[row * N + col] = c44; }
-            { int col = colBase + tx + 80; if (col < N) Y[row * N + col] = c45; }
-            { int col = colBase + tx + 96; if (col < N) Y[row * N + col] = c46; }
-            { int col = colBase + tx + 112; if (col < N) Y[row * N + col] = c47; }
+            { int col = colBase + 0 + 4 * tx + 0; if (col < N) Y[row * N + col] = c40; }
+            { int col = colBase + 0 + 4 * tx + 1; if (col < N) Y[row * N + col] = c41; }
+            { int col = colBase + 0 + 4 * tx + 2; if (col < N) Y[row * N + col] = c42; }
+            { int col = colBase + 0 + 4 * tx + 3; if (col < N) Y[row * N + col] = c43; }
+            { int col = colBase + 64 + 4 * tx + 0; if (col < N) Y[row * N + col] = c44; }
+            { int col = colBase + 64 + 4 * tx + 1; if (col < N) Y[row * N + col] = c45; }
+            { int col = colBase + 64 + 4 * tx + 2; if (col < N) Y[row * N + col] = c46; }
+            { int col = colBase + 64 + 4 * tx + 3; if (col < N) Y[row * N + col] = c47; }
           }
         }
-        { int row = rowBase + ty + 80;
+        { int row = rowBase + 64 + 4 * ty + 1;
           if (row < M)
           {
-            { int col = colBase + tx + 0; if (col < N) Y[row * N + col] = c50; }
-            { int col = colBase + tx + 16; if (col < N) Y[row * N + col] = c51; }
-            { int col = colBase + tx + 32; if (col < N) Y[row * N + col] = c52; }
-            { int col = colBase + tx + 48; if (col < N) Y[row * N + col] = c53; }
-            { int col = colBase + tx + 64; if (col < N) Y[row * N + col] = c54; }
-            { int col = colBase + tx + 80; if (col < N) Y[row * N + col] = c55; }
-            { int col = colBase + tx + 96; if (col < N) Y[row * N + col] = c56; }
-            { int col = colBase + tx + 112; if (col < N) Y[row * N + col] = c57; }
+            { int col = colBase + 0 + 4 * tx + 0; if (col < N) Y[row * N + col] = c50; }
+            { int col = colBase + 0 + 4 * tx + 1; if (col < N) Y[row * N + col] = c51; }
+            { int col = colBase + 0 + 4 * tx + 2; if (col < N) Y[row * N + col] = c52; }
+            { int col = colBase + 0 + 4 * tx + 3; if (col < N) Y[row * N + col] = c53; }
+            { int col = colBase + 64 + 4 * tx + 0; if (col < N) Y[row * N + col] = c54; }
+            { int col = colBase + 64 + 4 * tx + 1; if (col < N) Y[row * N + col] = c55; }
+            { int col = colBase + 64 + 4 * tx + 2; if (col < N) Y[row * N + col] = c56; }
+            { int col = colBase + 64 + 4 * tx + 3; if (col < N) Y[row * N + col] = c57; }
           }
         }
-        { int row = rowBase + ty + 96;
+        { int row = rowBase + 64 + 4 * ty + 2;
           if (row < M)
           {
-            { int col = colBase + tx + 0; if (col < N) Y[row * N + col] = c60; }
-            { int col = colBase + tx + 16; if (col < N) Y[row * N + col] = c61; }
-            { int col = colBase + tx + 32; if (col < N) Y[row * N + col] = c62; }
-            { int col = colBase + tx + 48; if (col < N) Y[row * N + col] = c63; }
-            { int col = colBase + tx + 64; if (col < N) Y[row * N + col] = c64; }
-            { int col = colBase + tx + 80; if (col < N) Y[row * N + col] = c65; }
-            { int col = colBase + tx + 96; if (col < N) Y[row * N + col] = c66; }
-            { int col = colBase + tx + 112; if (col < N) Y[row * N + col] = c67; }
+            { int col = colBase + 0 + 4 * tx + 0; if (col < N) Y[row * N + col] = c60; }
+            { int col = colBase + 0 + 4 * tx + 1; if (col < N) Y[row * N + col] = c61; }
+            { int col = colBase + 0 + 4 * tx + 2; if (col < N) Y[row * N + col] = c62; }
+            { int col = colBase + 0 + 4 * tx + 3; if (col < N) Y[row * N + col] = c63; }
+            { int col = colBase + 64 + 4 * tx + 0; if (col < N) Y[row * N + col] = c64; }
+            { int col = colBase + 64 + 4 * tx + 1; if (col < N) Y[row * N + col] = c65; }
+            { int col = colBase + 64 + 4 * tx + 2; if (col < N) Y[row * N + col] = c66; }
+            { int col = colBase + 64 + 4 * tx + 3; if (col < N) Y[row * N + col] = c67; }
           }
         }
-        { int row = rowBase + ty + 112;
+        { int row = rowBase + 64 + 4 * ty + 3;
           if (row < M)
           {
-            { int col = colBase + tx + 0; if (col < N) Y[row * N + col] = c70; }
-            { int col = colBase + tx + 16; if (col < N) Y[row * N + col] = c71; }
-            { int col = colBase + tx + 32; if (col < N) Y[row * N + col] = c72; }
-            { int col = colBase + tx + 48; if (col < N) Y[row * N + col] = c73; }
-            { int col = colBase + tx + 64; if (col < N) Y[row * N + col] = c74; }
-            { int col = colBase + tx + 80; if (col < N) Y[row * N + col] = c75; }
-            { int col = colBase + tx + 96; if (col < N) Y[row * N + col] = c76; }
-            { int col = colBase + tx + 112; if (col < N) Y[row * N + col] = c77; }
+            { int col = colBase + 0 + 4 * tx + 0; if (col < N) Y[row * N + col] = c70; }
+            { int col = colBase + 0 + 4 * tx + 1; if (col < N) Y[row * N + col] = c71; }
+            { int col = colBase + 0 + 4 * tx + 2; if (col < N) Y[row * N + col] = c72; }
+            { int col = colBase + 0 + 4 * tx + 3; if (col < N) Y[row * N + col] = c73; }
+            { int col = colBase + 64 + 4 * tx + 0; if (col < N) Y[row * N + col] = c74; }
+            { int col = colBase + 64 + 4 * tx + 1; if (col < N) Y[row * N + col] = c75; }
+            { int col = colBase + 64 + 4 * tx + 2; if (col < N) Y[row * N + col] = c76; }
+            { int col = colBase + 64 + 4 * tx + 3; if (col < N) Y[row * N + col] = c77; }
           }
         }
     }

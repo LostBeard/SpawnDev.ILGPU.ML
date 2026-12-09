@@ -19,6 +19,7 @@ public partial class FusedLinearKernel
     {
         var aT = SharedMemory.Allocate<float>(16 * 128);   // X tile, transposed: aT[k * 128 + row]
         var bT = SharedMemory.Allocate<float>(16 * 128);   // W tile: bT[k * 128 + column]
+        var aT4 = aT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>(); var bT4 = bT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>();   // 16-byte views
         int tileRow = Grid.IdxX / numTilesN, tileCol = Grid.IdxX % numTilesN;
         int rowBase = tileRow * 128, colBase = tileCol * 128;
         int tid = Group.IdxX;
@@ -83,22 +84,24 @@ public partial class FusedLinearKernel
             if (t < 0) continue;
             for (int k = 0; k < 16; k++)
             {
-                float a0 = aT[k * 128 + ty + 0];
-                float a1 = aT[k * 128 + ty + 16];
-                float a2 = aT[k * 128 + ty + 32];
-                float a3 = aT[k * 128 + ty + 48];
-                float a4 = aT[k * 128 + ty + 64];
-                float a5 = aT[k * 128 + ty + 80];
-                float a6 = aT[k * 128 + ty + 96];
-                float a7 = aT[k * 128 + ty + 112];
-                float b0 = bT[k * 128 + tx + 0];
-                float b1 = bT[k * 128 + tx + 16];
-                float b2 = bT[k * 128 + tx + 32];
-                float b3 = bT[k * 128 + tx + 48];
-                float b4 = bT[k * 128 + tx + 64];
-                float b5 = bT[k * 128 + tx + 80];
-                float b6 = bT[k * 128 + tx + 96];
-                float b7 = bT[k * 128 + tx + 112];
+                var qa0 = aT4.AsAligned16()[k * 32 + ty]; var qa1 = aT4.AsAligned16()[k * 32 + 16 + ty];
+                var qb0 = bT4.AsAligned16()[k * 32 + tx]; var qb1 = bT4.AsAligned16()[k * 32 + 16 + tx];
+                float a0 = qa0.X;
+                float a1 = qa0.Y;
+                float a2 = qa0.Z;
+                float a3 = qa0.W;
+                float a4 = qa1.X;
+                float a5 = qa1.Y;
+                float a6 = qa1.Z;
+                float a7 = qa1.W;
+                float b0 = qb0.X;
+                float b1 = qb0.Y;
+                float b2 = qb0.Z;
+                float b3 = qb0.W;
+                float b4 = qb1.X;
+                float b5 = qb1.Y;
+                float b6 = qb1.Z;
+                float b7 = qb1.W;
                 c00 = float.MultiplyAddEstimate(a0, b0, c00); c01 = float.MultiplyAddEstimate(a0, b1, c01); c02 = float.MultiplyAddEstimate(a0, b2, c02); c03 = float.MultiplyAddEstimate(a0, b3, c03); c04 = float.MultiplyAddEstimate(a0, b4, c04); c05 = float.MultiplyAddEstimate(a0, b5, c05); c06 = float.MultiplyAddEstimate(a0, b6, c06); c07 = float.MultiplyAddEstimate(a0, b7, c07);
                 c10 = float.MultiplyAddEstimate(a1, b0, c10); c11 = float.MultiplyAddEstimate(a1, b1, c11); c12 = float.MultiplyAddEstimate(a1, b2, c12); c13 = float.MultiplyAddEstimate(a1, b3, c13); c14 = float.MultiplyAddEstimate(a1, b4, c14); c15 = float.MultiplyAddEstimate(a1, b5, c15); c16 = float.MultiplyAddEstimate(a1, b6, c16); c17 = float.MultiplyAddEstimate(a1, b7, c17);
                 c20 = float.MultiplyAddEstimate(a2, b0, c20); c21 = float.MultiplyAddEstimate(a2, b1, c21); c22 = float.MultiplyAddEstimate(a2, b2, c22); c23 = float.MultiplyAddEstimate(a2, b3, c23); c24 = float.MultiplyAddEstimate(a2, b4, c24); c25 = float.MultiplyAddEstimate(a2, b5, c25); c26 = float.MultiplyAddEstimate(a2, b6, c26); c27 = float.MultiplyAddEstimate(a2, b7, c27);
@@ -111,108 +114,108 @@ public partial class FusedLinearKernel
             Group.Barrier();
         }
         // the write-back: fused bias-Add + activation, as FusedRegBlockedLinearActivation
-        { int row = rowBase + ty + 0;
+        { int row = rowBase + 0 + 4 * ty + 0;
           if (row < M)
           {
-            { int col = colBase + tx + 0; if (col < N) Y[row * N + col] = FusedActivate(c00, Bias[col], activation); }
-            { int col = colBase + tx + 16; if (col < N) Y[row * N + col] = FusedActivate(c01, Bias[col], activation); }
-            { int col = colBase + tx + 32; if (col < N) Y[row * N + col] = FusedActivate(c02, Bias[col], activation); }
-            { int col = colBase + tx + 48; if (col < N) Y[row * N + col] = FusedActivate(c03, Bias[col], activation); }
-            { int col = colBase + tx + 64; if (col < N) Y[row * N + col] = FusedActivate(c04, Bias[col], activation); }
-            { int col = colBase + tx + 80; if (col < N) Y[row * N + col] = FusedActivate(c05, Bias[col], activation); }
-            { int col = colBase + tx + 96; if (col < N) Y[row * N + col] = FusedActivate(c06, Bias[col], activation); }
-            { int col = colBase + tx + 112; if (col < N) Y[row * N + col] = FusedActivate(c07, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 0; if (col < N) Y[row * N + col] = FusedActivate(c00, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 1; if (col < N) Y[row * N + col] = FusedActivate(c01, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 2; if (col < N) Y[row * N + col] = FusedActivate(c02, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 3; if (col < N) Y[row * N + col] = FusedActivate(c03, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 0; if (col < N) Y[row * N + col] = FusedActivate(c04, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 1; if (col < N) Y[row * N + col] = FusedActivate(c05, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 2; if (col < N) Y[row * N + col] = FusedActivate(c06, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 3; if (col < N) Y[row * N + col] = FusedActivate(c07, Bias[col], activation); }
           }
         }
-        { int row = rowBase + ty + 16;
+        { int row = rowBase + 0 + 4 * ty + 1;
           if (row < M)
           {
-            { int col = colBase + tx + 0; if (col < N) Y[row * N + col] = FusedActivate(c10, Bias[col], activation); }
-            { int col = colBase + tx + 16; if (col < N) Y[row * N + col] = FusedActivate(c11, Bias[col], activation); }
-            { int col = colBase + tx + 32; if (col < N) Y[row * N + col] = FusedActivate(c12, Bias[col], activation); }
-            { int col = colBase + tx + 48; if (col < N) Y[row * N + col] = FusedActivate(c13, Bias[col], activation); }
-            { int col = colBase + tx + 64; if (col < N) Y[row * N + col] = FusedActivate(c14, Bias[col], activation); }
-            { int col = colBase + tx + 80; if (col < N) Y[row * N + col] = FusedActivate(c15, Bias[col], activation); }
-            { int col = colBase + tx + 96; if (col < N) Y[row * N + col] = FusedActivate(c16, Bias[col], activation); }
-            { int col = colBase + tx + 112; if (col < N) Y[row * N + col] = FusedActivate(c17, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 0; if (col < N) Y[row * N + col] = FusedActivate(c10, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 1; if (col < N) Y[row * N + col] = FusedActivate(c11, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 2; if (col < N) Y[row * N + col] = FusedActivate(c12, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 3; if (col < N) Y[row * N + col] = FusedActivate(c13, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 0; if (col < N) Y[row * N + col] = FusedActivate(c14, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 1; if (col < N) Y[row * N + col] = FusedActivate(c15, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 2; if (col < N) Y[row * N + col] = FusedActivate(c16, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 3; if (col < N) Y[row * N + col] = FusedActivate(c17, Bias[col], activation); }
           }
         }
-        { int row = rowBase + ty + 32;
+        { int row = rowBase + 0 + 4 * ty + 2;
           if (row < M)
           {
-            { int col = colBase + tx + 0; if (col < N) Y[row * N + col] = FusedActivate(c20, Bias[col], activation); }
-            { int col = colBase + tx + 16; if (col < N) Y[row * N + col] = FusedActivate(c21, Bias[col], activation); }
-            { int col = colBase + tx + 32; if (col < N) Y[row * N + col] = FusedActivate(c22, Bias[col], activation); }
-            { int col = colBase + tx + 48; if (col < N) Y[row * N + col] = FusedActivate(c23, Bias[col], activation); }
-            { int col = colBase + tx + 64; if (col < N) Y[row * N + col] = FusedActivate(c24, Bias[col], activation); }
-            { int col = colBase + tx + 80; if (col < N) Y[row * N + col] = FusedActivate(c25, Bias[col], activation); }
-            { int col = colBase + tx + 96; if (col < N) Y[row * N + col] = FusedActivate(c26, Bias[col], activation); }
-            { int col = colBase + tx + 112; if (col < N) Y[row * N + col] = FusedActivate(c27, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 0; if (col < N) Y[row * N + col] = FusedActivate(c20, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 1; if (col < N) Y[row * N + col] = FusedActivate(c21, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 2; if (col < N) Y[row * N + col] = FusedActivate(c22, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 3; if (col < N) Y[row * N + col] = FusedActivate(c23, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 0; if (col < N) Y[row * N + col] = FusedActivate(c24, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 1; if (col < N) Y[row * N + col] = FusedActivate(c25, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 2; if (col < N) Y[row * N + col] = FusedActivate(c26, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 3; if (col < N) Y[row * N + col] = FusedActivate(c27, Bias[col], activation); }
           }
         }
-        { int row = rowBase + ty + 48;
+        { int row = rowBase + 0 + 4 * ty + 3;
           if (row < M)
           {
-            { int col = colBase + tx + 0; if (col < N) Y[row * N + col] = FusedActivate(c30, Bias[col], activation); }
-            { int col = colBase + tx + 16; if (col < N) Y[row * N + col] = FusedActivate(c31, Bias[col], activation); }
-            { int col = colBase + tx + 32; if (col < N) Y[row * N + col] = FusedActivate(c32, Bias[col], activation); }
-            { int col = colBase + tx + 48; if (col < N) Y[row * N + col] = FusedActivate(c33, Bias[col], activation); }
-            { int col = colBase + tx + 64; if (col < N) Y[row * N + col] = FusedActivate(c34, Bias[col], activation); }
-            { int col = colBase + tx + 80; if (col < N) Y[row * N + col] = FusedActivate(c35, Bias[col], activation); }
-            { int col = colBase + tx + 96; if (col < N) Y[row * N + col] = FusedActivate(c36, Bias[col], activation); }
-            { int col = colBase + tx + 112; if (col < N) Y[row * N + col] = FusedActivate(c37, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 0; if (col < N) Y[row * N + col] = FusedActivate(c30, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 1; if (col < N) Y[row * N + col] = FusedActivate(c31, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 2; if (col < N) Y[row * N + col] = FusedActivate(c32, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 3; if (col < N) Y[row * N + col] = FusedActivate(c33, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 0; if (col < N) Y[row * N + col] = FusedActivate(c34, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 1; if (col < N) Y[row * N + col] = FusedActivate(c35, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 2; if (col < N) Y[row * N + col] = FusedActivate(c36, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 3; if (col < N) Y[row * N + col] = FusedActivate(c37, Bias[col], activation); }
           }
         }
-        { int row = rowBase + ty + 64;
+        { int row = rowBase + 64 + 4 * ty + 0;
           if (row < M)
           {
-            { int col = colBase + tx + 0; if (col < N) Y[row * N + col] = FusedActivate(c40, Bias[col], activation); }
-            { int col = colBase + tx + 16; if (col < N) Y[row * N + col] = FusedActivate(c41, Bias[col], activation); }
-            { int col = colBase + tx + 32; if (col < N) Y[row * N + col] = FusedActivate(c42, Bias[col], activation); }
-            { int col = colBase + tx + 48; if (col < N) Y[row * N + col] = FusedActivate(c43, Bias[col], activation); }
-            { int col = colBase + tx + 64; if (col < N) Y[row * N + col] = FusedActivate(c44, Bias[col], activation); }
-            { int col = colBase + tx + 80; if (col < N) Y[row * N + col] = FusedActivate(c45, Bias[col], activation); }
-            { int col = colBase + tx + 96; if (col < N) Y[row * N + col] = FusedActivate(c46, Bias[col], activation); }
-            { int col = colBase + tx + 112; if (col < N) Y[row * N + col] = FusedActivate(c47, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 0; if (col < N) Y[row * N + col] = FusedActivate(c40, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 1; if (col < N) Y[row * N + col] = FusedActivate(c41, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 2; if (col < N) Y[row * N + col] = FusedActivate(c42, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 3; if (col < N) Y[row * N + col] = FusedActivate(c43, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 0; if (col < N) Y[row * N + col] = FusedActivate(c44, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 1; if (col < N) Y[row * N + col] = FusedActivate(c45, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 2; if (col < N) Y[row * N + col] = FusedActivate(c46, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 3; if (col < N) Y[row * N + col] = FusedActivate(c47, Bias[col], activation); }
           }
         }
-        { int row = rowBase + ty + 80;
+        { int row = rowBase + 64 + 4 * ty + 1;
           if (row < M)
           {
-            { int col = colBase + tx + 0; if (col < N) Y[row * N + col] = FusedActivate(c50, Bias[col], activation); }
-            { int col = colBase + tx + 16; if (col < N) Y[row * N + col] = FusedActivate(c51, Bias[col], activation); }
-            { int col = colBase + tx + 32; if (col < N) Y[row * N + col] = FusedActivate(c52, Bias[col], activation); }
-            { int col = colBase + tx + 48; if (col < N) Y[row * N + col] = FusedActivate(c53, Bias[col], activation); }
-            { int col = colBase + tx + 64; if (col < N) Y[row * N + col] = FusedActivate(c54, Bias[col], activation); }
-            { int col = colBase + tx + 80; if (col < N) Y[row * N + col] = FusedActivate(c55, Bias[col], activation); }
-            { int col = colBase + tx + 96; if (col < N) Y[row * N + col] = FusedActivate(c56, Bias[col], activation); }
-            { int col = colBase + tx + 112; if (col < N) Y[row * N + col] = FusedActivate(c57, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 0; if (col < N) Y[row * N + col] = FusedActivate(c50, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 1; if (col < N) Y[row * N + col] = FusedActivate(c51, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 2; if (col < N) Y[row * N + col] = FusedActivate(c52, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 3; if (col < N) Y[row * N + col] = FusedActivate(c53, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 0; if (col < N) Y[row * N + col] = FusedActivate(c54, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 1; if (col < N) Y[row * N + col] = FusedActivate(c55, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 2; if (col < N) Y[row * N + col] = FusedActivate(c56, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 3; if (col < N) Y[row * N + col] = FusedActivate(c57, Bias[col], activation); }
           }
         }
-        { int row = rowBase + ty + 96;
+        { int row = rowBase + 64 + 4 * ty + 2;
           if (row < M)
           {
-            { int col = colBase + tx + 0; if (col < N) Y[row * N + col] = FusedActivate(c60, Bias[col], activation); }
-            { int col = colBase + tx + 16; if (col < N) Y[row * N + col] = FusedActivate(c61, Bias[col], activation); }
-            { int col = colBase + tx + 32; if (col < N) Y[row * N + col] = FusedActivate(c62, Bias[col], activation); }
-            { int col = colBase + tx + 48; if (col < N) Y[row * N + col] = FusedActivate(c63, Bias[col], activation); }
-            { int col = colBase + tx + 64; if (col < N) Y[row * N + col] = FusedActivate(c64, Bias[col], activation); }
-            { int col = colBase + tx + 80; if (col < N) Y[row * N + col] = FusedActivate(c65, Bias[col], activation); }
-            { int col = colBase + tx + 96; if (col < N) Y[row * N + col] = FusedActivate(c66, Bias[col], activation); }
-            { int col = colBase + tx + 112; if (col < N) Y[row * N + col] = FusedActivate(c67, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 0; if (col < N) Y[row * N + col] = FusedActivate(c60, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 1; if (col < N) Y[row * N + col] = FusedActivate(c61, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 2; if (col < N) Y[row * N + col] = FusedActivate(c62, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 3; if (col < N) Y[row * N + col] = FusedActivate(c63, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 0; if (col < N) Y[row * N + col] = FusedActivate(c64, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 1; if (col < N) Y[row * N + col] = FusedActivate(c65, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 2; if (col < N) Y[row * N + col] = FusedActivate(c66, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 3; if (col < N) Y[row * N + col] = FusedActivate(c67, Bias[col], activation); }
           }
         }
-        { int row = rowBase + ty + 112;
+        { int row = rowBase + 64 + 4 * ty + 3;
           if (row < M)
           {
-            { int col = colBase + tx + 0; if (col < N) Y[row * N + col] = FusedActivate(c70, Bias[col], activation); }
-            { int col = colBase + tx + 16; if (col < N) Y[row * N + col] = FusedActivate(c71, Bias[col], activation); }
-            { int col = colBase + tx + 32; if (col < N) Y[row * N + col] = FusedActivate(c72, Bias[col], activation); }
-            { int col = colBase + tx + 48; if (col < N) Y[row * N + col] = FusedActivate(c73, Bias[col], activation); }
-            { int col = colBase + tx + 64; if (col < N) Y[row * N + col] = FusedActivate(c74, Bias[col], activation); }
-            { int col = colBase + tx + 80; if (col < N) Y[row * N + col] = FusedActivate(c75, Bias[col], activation); }
-            { int col = colBase + tx + 96; if (col < N) Y[row * N + col] = FusedActivate(c76, Bias[col], activation); }
-            { int col = colBase + tx + 112; if (col < N) Y[row * N + col] = FusedActivate(c77, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 0; if (col < N) Y[row * N + col] = FusedActivate(c70, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 1; if (col < N) Y[row * N + col] = FusedActivate(c71, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 2; if (col < N) Y[row * N + col] = FusedActivate(c72, Bias[col], activation); }
+            { int col = colBase + 0 + 4 * tx + 3; if (col < N) Y[row * N + col] = FusedActivate(c73, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 0; if (col < N) Y[row * N + col] = FusedActivate(c74, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 1; if (col < N) Y[row * N + col] = FusedActivate(c75, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 2; if (col < N) Y[row * N + col] = FusedActivate(c76, Bias[col], activation); }
+            { int col = colBase + 64 + 4 * tx + 3; if (col < N) Y[row * N + col] = FusedActivate(c77, Bias[col], activation); }
           }
         }
     }
