@@ -4,6 +4,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+## 5.8.61
+
+Release gate: all lanes 8359 passed + the 1 network-timeout failure passing on rerun (run 49 + run 50, SpawnDev.ILGPU 5.4.67).
+
 - **The 128x128 fused linear and MatMul read shared memory 16 bytes at a time too** (gen_linear_large.py, LIN_VEC4 default on): bit-identical
   (`FusedLinear_LargeTile_MatchesRegBlocked_BitForBit`, run 47 30/0). RTX 4070: 18-22% faster on CUDA and OpenCL (run 48); Chrome on an RTX 2060 (Lore): fused linear
   122 -> 115 ms a 768 UNet call (-6%), MatMul neutral.
