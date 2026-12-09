@@ -4,6 +4,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+## 5.8.62
+
+Release gate: all lanes 8360 passed, 0 failed (run 52, SpawnDev.ILGPU 5.4.69).
+
 - **ShaderCacheStore now fronts SpawnDev.ILGPU's own store** (`SpawnDev.ILGPU.PersistentShaderCache`, SpawnDev.ILGPU 5.4.69): ML's store, lifted into ILGPU by Data,
   so a page that loads several SpawnDev libraries keeps ONE store for all of them instead of one per library writing the same set; ILGPU also stamps every entry
   with its kernel's source, so a kernel changed in any library is regenerated. The API is unchanged (every member forwards; still on by default in the browser);

@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.61</Version>
-		<PackageReleaseNotes>v5.8.61 - The portable 128x128 conv / fused linear / MatMul kernels read shared memory 16 bytes at a time (bit-identical; 18-22% faster on CUDA and OpenCL's portable path, ~1.5% a SD 1.5 768 UNet call in Chrome on an RTX 2060). Full history: CHANGELOG.md</PackageReleaseNotes>
+		<Version>5.8.62</Version>
+		<PackageReleaseNotes>v5.8.62 - SpawnDev.ILGPU 5.4.69: ShaderCacheStore now fronts SpawnDev.ILGPU.PersistentShaderCache, so a page that loads several SpawnDev libraries keeps one shader store (same API, on by default in the browser). Full history: CHANGELOG.md</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>
