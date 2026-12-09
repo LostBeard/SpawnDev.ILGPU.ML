@@ -141,6 +141,10 @@ public abstract partial class MLTestBase
             int differ = 0;
             for (int i = 0; i < v1.Out.Length; i++) if (BitConverter.SingleToInt32Bits(v1.Out[i]) != BitConverter.SingleToInt32Bits(v2.Out[i])) differ++;
             if (differ != 0) throw new Exception($"{differ} of {v1.Out.Length} outputs differ between the visits.");
+            // ONE store a page (12-09: ML's own store retired for SpawnDev.ILGPU.PersistentShaderCache): ML's old directory must hold nothing
+            await ShaderCacheStore.FlushAsync();
+            int legacyFiles = await ShaderCacheStore.LegacyFileCountAsync();
+            if (legacyFiles != 0) throw new Exception($"ML's pre-12-09 shader store still holds {legacyFiles} file(s) beside ILGPU's: the page keeps two stores.");
             var report = $"MobileNetV2 WebGPU: first visit {v1.First:F0} ms ({v1.Misses} shaders generated, {v1.Hits} hits), stored " +
                          $"{ShaderCacheStore.LastExportBytes / 1024} KB as {ShaderCacheStore.Key} {exportLatency:F0} ms after the run; return visit (fresh accelerator, same page) {v2.First:F0} ms, " +
                          $"{ShaderCacheStore.LastImported} kernels imported, {v2.Hits} hits, 0 misses; outputs identical";

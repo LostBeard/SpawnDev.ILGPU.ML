@@ -1,170 +1,104 @@
-using System.Reflection;
-using System.Text;
 using ILGPU.Runtime;
 using SpawnDev.ILGPU.ML.Hub;
 
 namespace SpawnDev.ILGPU.ML;
 
 /// <summary>
-/// Keeps the WebGPU shaders ILGPU generated in one visit for the next (ILGPU's session export / import, Docs/precompiled-shaders.md in SpawnDev.ILGPU), in the
-/// browser's OPFS. Translating a kernel from .NET to WGSL runs in the browser's .NET and is most of a model's cold first run; an imported kernel skips it (and
-/// ILGPU's IR). MEASURED (RTX 4070, Chrome, MobileNetV2, ColdStart_MobileNetV2_ShaderCacheImport): a fresh accelerator's first run 279-326 ms with the cache
-/// cleared, 45-60 ms with the previous export imported (7 of 7 kernels hit, IR skipped); the export is 201 KB, 30 ms; the import 11-28 ms.
+/// Keeps the WebGPU shaders ILGPU generated in one visit for the next. Since 2026-12-09 this is a thin front for SpawnDev.ILGPU's own store,
+/// <see cref="global::SpawnDev.ILGPU.PersistentShaderCache"/> (5.4.68: ML's store lifted into ILGPU by Data), so a page that loads several SpawnDev libraries
+/// (SpawnGen: Codecs + ML + its own kernels) keeps ONE store instead of one per library writing the same set. The API is unchanged; every member forwards.
+/// MEASURED with ML's original store (RTX 4070, Chrome, MobileNetV2): a fresh accelerator's first run 279-326 ms with the cache cleared, 45-60 ms with the previous
+/// export imported; (Lore, RTX 2060, Chrome) 341 kernels / 14.5 MB imported in 650 ms against ~35 ms a kernel to generate.
 /// </summary>
 /// <remarks>
-/// <para>Automatic in the browser on WebGPU (<see cref="Enabled"/>): every async session factory and <see cref="InferenceSession.RunAsync"/> import once per page
-/// before kernels load; after a run that made ILGPU generate new shaders, the store is rewritten in the background. Nothing on the desktop (the cache is WebGPU).</para>
-/// <para>STALENESS. ILGPU keys an entry by the kernel's signature, the device profile and the ILGPU build, not by the kernel's code: a kernel changed and rebuilt
-/// without an ILGPU change would import its OLD shader. So the file is named by a hash of the ILGPU build and the build identities (MVID, new on every compile)
-/// of this assembly, SpawnDev.ILGPU.ML.Kernels and the app's entry assembly; any rebuild of those starts a fresh file. A kernel in another library changed without
-/// an app rebuild is not covered; raised with SpawnDev.ILGPU (an MVID or IL hash in the entry key) 2026-11-26.</para>
+/// <para>On by default in the browser on WebGPU (<see cref="Enabled"/>, as before): ML turns ILGPU's store on and imports it before its kernels load, so an app
+/// that created its accelerator before ML ran still gets the import. ILGPU notes new shaders itself and rewrites the store in the background.</para>
+/// <para>STALENESS. ILGPU keys the store by its own build and the entry assembly's build, and stamps every entry with its kernel's source, so a kernel changed in any
+/// library is regenerated (ML's old key covered only ML, ML.Kernels and the entry assembly).</para>
 /// </remarks>
 public static class ShaderCacheStore
 {
-    /// <summary>On by default in the browser. Off: no import, no export (pure runtime generation, ILGPU's in-page cache only).</summary>
-    public static bool Enabled { get; set; } = OperatingSystem.IsBrowser();
+    /// <summary>On by default in the browser. Off: ML neither turns ILGPU's store on nor imports it (an app may still enable
+    /// <see cref="global::SpawnDev.ILGPU.PersistentShaderCache"/> itself).</summary>
+    public static bool Enabled
+    {
+        get => _enabled;
+        set
+        {
+            _enabled = value;
+            // off again: undo what ML turned on (an app that enabled ILGPU's store itself keeps it)
+            if (!value && _turnedOn) { global::SpawnDev.ILGPU.PersistentShaderCache.Enabled = false; _turnedOn = false; }
+        }
+    }
+    private static bool _enabled = OperatingSystem.IsBrowser();
+    private static bool _turnedOn;
 
-    /// <summary>The OPFS directory the store lives in (its own, so the model cache never lists or trims it).</summary>
+    /// <summary>The OPFS directory ML's own store used before 2026-12-09; removed once per page (its files can never be imported again).</summary>
     public const string DirectoryName = "ilgpu-ml-shaders";
 
-    /// <summary>Kernels the last import registered (0: none stored, another build's, or not imported).</summary>
-    public static int LastImported { get; private set; }
+    /// <summary>Kernels the last import registered (ILGPU's store).</summary>
+    public static int LastImported => global::SpawnDev.ILGPU.PersistentShaderCache.LastImported;
+    /// <summary>The last export's size in bytes (ILGPU's store).</summary>
+    public static int LastExportBytes => (int)global::SpawnDev.ILGPU.PersistentShaderCache.LastExportBytes;
+    /// <summary>The last import's file size (ILGPU's store).</summary>
+    public static long LastImportBytes => global::SpawnDev.ILGPU.PersistentShaderCache.LastImportBytes;
+    /// <summary>The last import's time (ILGPU's store).</summary>
+    public static double LastImportMs => global::SpawnDev.ILGPU.PersistentShaderCache.LastImportMs;
+    /// <summary>The store's file name (ILGPU's store).</summary>
+    public static string Key => global::SpawnDev.ILGPU.PersistentShaderCache.Key;
 
-    /// <summary>The last export's size in bytes (0: none yet).</summary>
-    public static int LastExportBytes { get; private set; }
-
-    /// <summary>The last import's file size and time (read + parse + register), 0 before one.</summary>
-    public static long LastImportBytes { get; private set; }
-    /// <inheritdoc cref="LastImportBytes"/>
-    public static double LastImportMs { get; private set; }
-
-    private static Task? _import;
-    private static int _bytesPerKernel = 29 * 1024;   // MobileNetV2: 201 KB for 7 kernels; refined by every export
-    private static long _exportedAtMisses = -1;
-    private static Task? _export;
-    private static OpfsModelCache? _store;
-
-    private static string? _key;
-    /// <summary>The store's file name: a hash of the ILGPU build and the MVIDs of ML, ML.Kernels and the entry assembly (see the remarks).</summary>
-    public static string Key => _key ??= ComputeKey();
-
-    private static string ComputeKey()
-    {
-        var sb = new StringBuilder(ShaderArtifactSerializer.LibraryVersion);
-        sb.Append('|').Append(typeof(ShaderCacheStore).Assembly.ManifestModule.ModuleVersionId);
-        Guid kernels = Guid.Empty;
-        try { kernels = Assembly.Load("SpawnDev.ILGPU.ML.Kernels").ManifestModule.ModuleVersionId; } catch { /* not deployed: only ML's own kernels then */ }
-        sb.Append('|').Append(kernels);
-        sb.Append('|').Append(Assembly.GetEntryAssembly()?.ManifestModule.ModuleVersionId.ToString() ?? "-");
-        uint h = 2166136261u;
-        foreach (char c in sb.ToString()) { h ^= c; h *= 16777619u; }
-        return $"shaders-{h:x8}.json";
-    }
+    /// <summary>How long no new shaders must appear before the store is rewritten (ILGPU's store).</summary>
+    public static int ExportQuietMs { get => global::SpawnDev.ILGPU.PersistentShaderCache.ExportQuietMs; set => global::SpawnDev.ILGPU.PersistentShaderCache.ExportQuietMs = value; }
+    /// <summary>The quiet period before a page's first export (ILGPU's store).</summary>
+    public static int FirstExportQuietMs { get => global::SpawnDev.ILGPU.PersistentShaderCache.FirstExportQuietMs; set => global::SpawnDev.ILGPU.PersistentShaderCache.FirstExportQuietMs = value; }
+    /// <summary>The largest store written (ILGPU's store).</summary>
+    public static int MaxBytes { get => (int)global::SpawnDev.ILGPU.PersistentShaderCache.MaxBytes; set => global::SpawnDev.ILGPU.PersistentShaderCache.MaxBytes = value; }
 
     private static bool Applies(Accelerator accelerator) => Enabled && OperatingSystem.IsBrowser() && accelerator.AcceleratorType == AcceleratorType.WebGPU;
+    private static Task? _legacyCleanup;
 
-    private static OpfsModelCache Store => _store ??= new OpfsModelCache(SpawnDev.SpawnJS.SpawnJSRuntime.Instance!) { CacheDirectoryName = DirectoryName };
+    /// <summary>Turns ILGPU's store on and imports it once per page (later calls return the same task); a failure is logged by ILGPU and ignored.</summary>
+    public static Task ImportOnceAsync(Accelerator accelerator)
+    {
+        if (!Applies(accelerator)) return Task.CompletedTask;
+        if (!global::SpawnDev.ILGPU.PersistentShaderCache.Enabled) { global::SpawnDev.ILGPU.PersistentShaderCache.Enabled = true; _turnedOn = true; }
+        _legacyCleanup ??= RemoveLegacyStoreAsync();
+        return global::SpawnDev.ILGPU.PersistentShaderCache.ImportOnceAsync();
+    }
 
-    /// <summary>Imports the stored shaders once per page (later calls return the same task). A failure is logged and ignored: the shaders are then generated as before.</summary>
-    public static Task ImportOnceAsync(Accelerator accelerator) => Applies(accelerator) ? _import ??= ImportAsync() : Task.CompletedTask;
-
-    private static async Task ImportAsync()
+    // ML's own store (before 12-09) lived in its own OPFS directory under a different key: nothing can import those files again
+    private static async Task RemoveLegacyStoreAsync()
     {
         try
         {
-            var stream = await ((IModelStore)Store).OpenReadAsync(Key).ConfigureAwait(false);
-            if (stream == null) return;
-            // the file is small (MaxBytes): one large read out of OPFS, then the import from memory. Reading it through the OPFS stream in the parser's own small
-            // pieces crossed into JS for each (Bones, 2026-11-26: ~72 ms at the start of a return visit's session create, against 11-28 ms from memory)
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            var bytes = new MemoryStream();
-            await using (stream.ConfigureAwait(false))
-                await stream.CopyToAsync(bytes, 1 << 20).ConfigureAwait(false);
-            long size = bytes.Length;
-            bytes.Position = 0;
-            LastImported = await ShaderArtifactSerializer.ImportCacheFromAsync(bytes).ConfigureAwait(false);
-            LastImportBytes = size; LastImportMs = sw.Elapsed.TotalMilliseconds;
-            // measured on every visit: the store's size is bounded by MaxBytes on the strength of this number (12-07: raised from 8 to 32 MB on extrapolation)
-            Console.WriteLine($"[ShaderCacheStore] imported {LastImported} kernels ({size / 1024} KB) in {LastImportMs:F0} ms");
-            _exportedAtMisses = ShaderArtifactCache.Misses;   // what is stored is what the page has: export again only when it generates more
+            var legacy = new OpfsModelCache(SpawnDev.SpawnJS.SpawnJSRuntime.Instance!) { CacheDirectoryName = DirectoryName };
+            await ((IModelStore)legacy).ClearAsync().ConfigureAwait(false);
         }
-        catch (Exception e) { Console.WriteLine($"[ShaderCacheStore] import failed, shaders will be generated: {e.GetType().Name}: {e.Message}"); }
+        catch { /* best effort: an old file left behind only costs space */ }
     }
 
-    /// <summary>How long no new shaders must appear before the store is rewritten: a page that keeps compiling (a test suite, a model being explored) exports
-    /// once it settles, not after every run (an export writes the whole set).</summary>
-    public static int ExportQuietMs { get; set; } = 3000;
+    /// <summary>Kept for compatibility: ILGPU notes new shaders itself, so this does nothing.</summary>
+    public static void NoteRun(Accelerator accelerator) { }
 
-    /// <summary>The quiet period before a page's FIRST export: short, because a tab may close soon after its first answer (Bones, 2026-11-26: a page closed
-    /// within 3 s of its first run stored nothing, so its next visit generated every shader again; a closing page cannot finish an async OPFS write).</summary>
-    public static int FirstExportQuietMs { get; set; } = 250;
-    private static bool _exportedThisPage;
+    /// <summary>Waits for a background export in progress (ILGPU's store).</summary>
+    public static Task FlushAsync() => global::SpawnDev.ILGPU.PersistentShaderCache.FlushAsync();
 
-    /// <summary>
-    /// The largest store written (the import cost grows with it: 201 KB imports in 11-28 ms); a larger export is skipped and logged. 32 MB since 12-07
-    /// (Lore: a SpawnGen page that used several models had ~14 MB of shaders, 393 kernels, so it stored nothing and every visit regenerated all of them).
-    /// The 8 MB cap guarded the page's heap when the export was a string (~3x its size at once); ILGPU 5.4.54 writes UTF-8 straight into one buffer.
-    /// MEASURED (Lore, 12-07, RTX 2060, Chrome WebGPU, local.12): a page that ran SD-Turbo, FLUX.2, LTX, four LLMs, Kokoro and Parakeet stored
-    /// 341 kernels, and the next visit imported them (14,517 KB) in 650 ms, against ~35 ms a kernel to generate. Every import logs its time
-    /// (<see cref="LastImportMs"/>), which is what this bound answers to.
-    /// </summary>
-    public static int MaxBytes { get; set; } = 32 * 1024 * 1024;
+    /// <summary>Tests: forget this page's import, so the next session imports the stored file again as a new visit would (with ShaderArtifactCache.Clear()).</summary>
+    internal static void ResetImportForTest() => global::SpawnDev.ILGPU.PersistentShaderCache.ResetForTest();
 
-    /// <summary>After a run: when ILGPU generated shaders the store lacks, rewrite it in the background once no new ones have appeared for <see cref="ExportQuietMs"/>.</summary>
-    public static void NoteRun(Accelerator accelerator)
+    /// <summary>Tests: the files in ML's pre-12-09 store directory (0 once the legacy store is removed).</summary>
+    internal static async Task<int> LegacyFileCountAsync()
     {
-        if (!Applies(accelerator) || ShaderArtifactCache.Misses == _exportedAtMisses) return;
-        if (_export is { IsCompleted: false }) return;   // a pending export re-checks the count when its quiet period ends
-        _export = ExportWhenQuietAsync();
+        if (!OperatingSystem.IsBrowser()) return 0;
+        var legacy = new OpfsModelCache(SpawnDev.SpawnJS.SpawnJSRuntime.Instance!) { CacheDirectoryName = DirectoryName };
+        return (await ((IModelStore)legacy).ListAsync().ConfigureAwait(false)).Count();
     }
 
-    private static async Task ExportWhenQuietAsync()
-    {
-        try
-        {
-            long seen;
-            do { seen = ShaderArtifactCache.Misses; await Task.Delay(_exportedThisPage ? ExportQuietMs : FirstExportQuietMs).ConfigureAwait(false); }
-            while (ShaderArtifactCache.Misses != seen);
-            _exportedAtMisses = seen;
-            // estimate first and build nothing MaxBytes would reject (MEASURED: a test page that compiled hundreds of kernels exported 4.35 MB at a time; built as a
-            // string then UTF-8 bytes, ~3x that at once, it ran the page's heap out). ILGPU 5.4.54 writes the export as UTF-8 straight into one buffer.
-            long estimate = (long)ShaderArtifactCache.Count * _bytesPerKernel;
-            if (estimate > MaxBytes)
-            {
-                Console.WriteLine($"[ShaderCacheStore] ~{estimate / 1024} KB of shaders ({ShaderArtifactCache.Count} kernels) exceeds MaxBytes ({MaxBytes / 1024} KB): not stored");
-                return;
-            }
-            var buffer = new MemoryStream();
-            ShaderArtifactSerializer.ExportCacheTo(buffer);
-            int length = (int)buffer.Length;
-            if (ShaderArtifactCache.Count > 0) _bytesPerKernel = Math.Max(1, length / ShaderArtifactCache.Count);
-            if (length > MaxBytes)
-            {
-                Console.WriteLine($"[ShaderCacheStore] {length / 1024} KB of shaders exceeds MaxBytes ({MaxBytes / 1024} KB): not stored");
-                return;
-            }
-            buffer.Position = 0;
-            await Store.PutAsync(Key, buffer).ConfigureAwait(false);
-            LastExportBytes = length;
-            _exportedThisPage = true;
-            // files of other builds can never be imported again (their key no longer matches): remove them
-            foreach (var e in await ((IModelStore)Store).ListAsync().ConfigureAwait(false))
-                if (e.Key != Key) await Store.RemoveAsync(e.Key).ConfigureAwait(false);
-        }
-        catch (Exception e) { Console.WriteLine($"[ShaderCacheStore] export failed: {e.GetType().Name}: {e.Message}"); }
-    }
-
-    /// <summary>Waits for a background export in progress, quiet period included (tests, or a page about to close).</summary>
-    public static Task FlushAsync() => _export ?? Task.CompletedTask;
-
-    /// <summary>Tests: forget this page's import, so the next session imports the stored file again as a new visit would.</summary>
-    internal static void ResetImportForTest() { _import = null; _exportedAtMisses = -1; LastImported = 0; _exportedThisPage = false; }
-
-    /// <summary>Deletes every stored shader file (all builds' keys).</summary>
+    /// <summary>Deletes every stored shader file (ILGPU's store, and ML's pre-12-09 directory).</summary>
     public static async Task ClearAsync()
     {
         if (!OperatingSystem.IsBrowser()) return;
-        await ((IModelStore)Store).ClearAsync().ConfigureAwait(false);
-        _import = null; _exportedAtMisses = -1; LastImported = 0;
+        await global::SpawnDev.ILGPU.PersistentShaderCache.ClearAsync().ConfigureAwait(false);
+        await RemoveLegacyStoreAsync().ConfigureAwait(false);
     }
 }

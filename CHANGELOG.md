@@ -4,6 +4,12 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **ShaderCacheStore now fronts SpawnDev.ILGPU's own store** (`SpawnDev.ILGPU.PersistentShaderCache`, SpawnDev.ILGPU 5.4.69): ML's store, lifted into ILGPU by Data,
+  so a page that loads several SpawnDev libraries keeps ONE store for all of them instead of one per library writing the same set; ILGPU also stamps every entry
+  with its kernel's source, so a kernel changed in any library is regenerated. The API is unchanged (every member forwards; still on by default in the browser);
+  ML's pre-12-09 OPFS directory is removed once per page. `ShaderCacheStore_RoundTrip_ReturnVisitImportsEveryKernel` (now also checking the old directory is empty)
+  + the ColdStart set on WebGPU: 8/0 (run 51): MobileNetV2 first visit 801 ms / 6 generated, return visit 55 ms / 0 generated.
+
 ## 5.8.61
 
 Release gate: all lanes 8359 passed + the 1 network-timeout failure passing on rerun (run 49 + run 50, SpawnDev.ILGPU 5.4.67).
