@@ -125,6 +125,9 @@ Lore's RTX 2060 (sm_75), local.16: 75 s whole run (local.15 79 s), pictures the 
 Lore's SpawnGen big-clips on the nuget.org packages: Engine 91/91, Nodes 3091/3091 (3 skipped); SD 1.5 768 b2 cfg 20 steps on the RTX 2060: 70 s on CUDA
 (5.8.58: out of memory; first build that ran it ~1314 s), 132 s in Chrome (local.11: 176 s).
 
+5.8.61 on nuget.org (12-09), Lore: all SpawnGen projects green; SD 1.5 768 b2 on the 2060: CUDA 70 s, Chrome 124 s whole run (KSampler 86.4 s; 5.8.60 ~91-98).
+The first run after a package change compiles the kernels again (81 s / 161 s): expected once a version.
+
 ## Browser track summary (12-08, Lore's RTX 2060, Chrome, one warm 768 b1 UNet call, GPU ms from ?unetprofile=1)
 
 | local | change | call | conv | D40 attn | fused linear | MatMul | whole 768 b2 run |
