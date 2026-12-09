@@ -16,8 +16,9 @@ import sys
 import os
 # CONV_VEC4=1 (experiment, 12-09): the compute loop reads shared memory 16 bytes at a time (an in-kernel ViewCast of the workgroup arrays to F4, as
 # SgemmVecExperiment): thread (ty, tx) owns channels 4 ty .. 4 ty + 3 and 64 + 4 ty .. + 3 and pixels 4 tx .. + 3 and 64 + 4 tx .. + 3 (two 16-byte reads each a
-# k instead of eight 4-byte ones). The same FMAs in the same order per output: bit-identical. Default off until measured on the target (Chrome on an RTX 2060).
-VEC4 = os.environ.get("CONV_VEC4") == "1"
+# k instead of eight 4-byte ones). The same FMAs in the same order per output: bit-identical. DEFAULT ON (12-09): run 46 (RTX 4070) CUDA's portable path 14-20%
+# faster, OpenCL 8-12%; on the target, Chrome on an RTX 2060 (Lore, same-session control), conv 449.3 -> 441.0 ms: neutral (noise level). CONV_VEC4=0: the old reads.
+VEC4 = os.environ.get("CONV_VEC4", "1") != "0"
 T = 128      # tile
 R = 8        # micro-tile
 KB = 16      # k block

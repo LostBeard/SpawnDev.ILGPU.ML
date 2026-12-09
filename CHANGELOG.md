@@ -4,6 +4,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **The 128x128 portable conv reads shared memory 16 bytes at a time** (gen_conv2d_large.py, CONV_VEC4 default on): bit-identical
+  (`ConvSmallTile_MatchesTheLargeTileKernel_BitForBit`, run 46 29/0). RTX 4070: CUDA's portable path 14-20% faster, OpenCL 8-12%; Chrome on an RTX 2060 (Lore): neutral
+  (449 -> 441 ms a 768 UNet call's convs, at the noise level).
+
 ## 5.8.60
 
 Release gate: all lanes 8360 passed, 0 failed (run 44, SpawnDev.ILGPU 5.4.67, forks 2.4.48).

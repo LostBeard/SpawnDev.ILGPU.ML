@@ -31,6 +31,7 @@ public partial class Conv2DKernel
         int outBatchBase = batch * outC * N;
         var aT = SharedMemory.Allocate<float>(16 * 128);   // weights, transposed: aT[k * 128 + row]
         var bT = SharedMemory.Allocate<float>(16 * 128);   // patches: bT[k * 128 + pixel]
+        var aT4 = aT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>(); var bT4 = bT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>();   // 16-byte views
         int tileRow = Grid.IdxX / numTilesN, tileCol = Grid.IdxX % numTilesN;
         int rowBase = tileRow * 128, colBase = tileCol * 128;
         int tid = Group.IdxX;
@@ -144,22 +145,24 @@ public partial class Conv2DKernel
 
             for (int k = 0; k < 16; k++)
             {
-                float a0 = aT[k * 128 + ty + 0];
-                float a1 = aT[k * 128 + ty + 16];
-                float a2 = aT[k * 128 + ty + 32];
-                float a3 = aT[k * 128 + ty + 48];
-                float a4 = aT[k * 128 + ty + 64];
-                float a5 = aT[k * 128 + ty + 80];
-                float a6 = aT[k * 128 + ty + 96];
-                float a7 = aT[k * 128 + ty + 112];
-                float b0 = bT[k * 128 + tx + 0];
-                float b1 = bT[k * 128 + tx + 16];
-                float b2 = bT[k * 128 + tx + 32];
-                float b3 = bT[k * 128 + tx + 48];
-                float b4 = bT[k * 128 + tx + 64];
-                float b5 = bT[k * 128 + tx + 80];
-                float b6 = bT[k * 128 + tx + 96];
-                float b7 = bT[k * 128 + tx + 112];
+                var qa0 = aT4.AsAligned16()[k * 32 + ty]; var qa1 = aT4.AsAligned16()[k * 32 + 16 + ty];
+                var qb0 = bT4.AsAligned16()[k * 32 + tx]; var qb1 = bT4.AsAligned16()[k * 32 + 16 + tx];
+                float a0 = qa0.X;
+                float a1 = qa0.Y;
+                float a2 = qa0.Z;
+                float a3 = qa0.W;
+                float a4 = qa1.X;
+                float a5 = qa1.Y;
+                float a6 = qa1.Z;
+                float a7 = qa1.W;
+                float b0 = qb0.X;
+                float b1 = qb0.Y;
+                float b2 = qb0.Z;
+                float b3 = qb0.W;
+                float b4 = qb1.X;
+                float b5 = qb1.Y;
+                float b6 = qb1.Z;
+                float b7 = qb1.W;
                 c00 = float.MultiplyAddEstimate(a0, b0, c00); c01 = float.MultiplyAddEstimate(a0, b1, c01); c02 = float.MultiplyAddEstimate(a0, b2, c02); c03 = float.MultiplyAddEstimate(a0, b3, c03); c04 = float.MultiplyAddEstimate(a0, b4, c04); c05 = float.MultiplyAddEstimate(a0, b5, c05); c06 = float.MultiplyAddEstimate(a0, b6, c06); c07 = float.MultiplyAddEstimate(a0, b7, c07);
                 c10 = float.MultiplyAddEstimate(a1, b0, c10); c11 = float.MultiplyAddEstimate(a1, b1, c11); c12 = float.MultiplyAddEstimate(a1, b2, c12); c13 = float.MultiplyAddEstimate(a1, b3, c13); c14 = float.MultiplyAddEstimate(a1, b4, c14); c15 = float.MultiplyAddEstimate(a1, b5, c15); c16 = float.MultiplyAddEstimate(a1, b6, c16); c17 = float.MultiplyAddEstimate(a1, b7, c17);
                 c20 = float.MultiplyAddEstimate(a2, b0, c20); c21 = float.MultiplyAddEstimate(a2, b1, c21); c22 = float.MultiplyAddEstimate(a2, b2, c22); c23 = float.MultiplyAddEstimate(a2, b3, c23); c24 = float.MultiplyAddEstimate(a2, b4, c24); c25 = float.MultiplyAddEstimate(a2, b5, c25); c26 = float.MultiplyAddEstimate(a2, b6, c26); c27 = float.MultiplyAddEstimate(a2, b7, c27);
@@ -173,116 +176,116 @@ public partial class Conv2DKernel
         }
 
         // epilogue: C[oc, n] = acc + bias[oc], then the fused activation (ConvAct), as Conv2DImplicitGemmImpl
-        { int oc = rowBase + ty + 0;
+        { int oc = rowBase + 0 + 4 * ty + 0;
           if (oc < outC)
           {
             float bb = bias[oc];
-            { int n = colBase + tx + 0; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c00 + bb, act); }
-            { int n = colBase + tx + 16; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c01 + bb, act); }
-            { int n = colBase + tx + 32; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c02 + bb, act); }
-            { int n = colBase + tx + 48; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c03 + bb, act); }
-            { int n = colBase + tx + 64; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c04 + bb, act); }
-            { int n = colBase + tx + 80; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c05 + bb, act); }
-            { int n = colBase + tx + 96; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c06 + bb, act); }
-            { int n = colBase + tx + 112; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c07 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 0; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c00 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 1; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c01 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 2; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c02 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 3; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c03 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 0; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c04 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 1; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c05 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 2; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c06 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 3; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c07 + bb, act); }
           }
         }
-        { int oc = rowBase + ty + 16;
+        { int oc = rowBase + 0 + 4 * ty + 1;
           if (oc < outC)
           {
             float bb = bias[oc];
-            { int n = colBase + tx + 0; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c10 + bb, act); }
-            { int n = colBase + tx + 16; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c11 + bb, act); }
-            { int n = colBase + tx + 32; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c12 + bb, act); }
-            { int n = colBase + tx + 48; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c13 + bb, act); }
-            { int n = colBase + tx + 64; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c14 + bb, act); }
-            { int n = colBase + tx + 80; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c15 + bb, act); }
-            { int n = colBase + tx + 96; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c16 + bb, act); }
-            { int n = colBase + tx + 112; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c17 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 0; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c10 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 1; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c11 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 2; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c12 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 3; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c13 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 0; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c14 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 1; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c15 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 2; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c16 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 3; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c17 + bb, act); }
           }
         }
-        { int oc = rowBase + ty + 32;
+        { int oc = rowBase + 0 + 4 * ty + 2;
           if (oc < outC)
           {
             float bb = bias[oc];
-            { int n = colBase + tx + 0; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c20 + bb, act); }
-            { int n = colBase + tx + 16; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c21 + bb, act); }
-            { int n = colBase + tx + 32; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c22 + bb, act); }
-            { int n = colBase + tx + 48; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c23 + bb, act); }
-            { int n = colBase + tx + 64; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c24 + bb, act); }
-            { int n = colBase + tx + 80; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c25 + bb, act); }
-            { int n = colBase + tx + 96; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c26 + bb, act); }
-            { int n = colBase + tx + 112; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c27 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 0; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c20 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 1; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c21 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 2; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c22 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 3; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c23 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 0; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c24 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 1; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c25 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 2; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c26 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 3; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c27 + bb, act); }
           }
         }
-        { int oc = rowBase + ty + 48;
+        { int oc = rowBase + 0 + 4 * ty + 3;
           if (oc < outC)
           {
             float bb = bias[oc];
-            { int n = colBase + tx + 0; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c30 + bb, act); }
-            { int n = colBase + tx + 16; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c31 + bb, act); }
-            { int n = colBase + tx + 32; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c32 + bb, act); }
-            { int n = colBase + tx + 48; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c33 + bb, act); }
-            { int n = colBase + tx + 64; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c34 + bb, act); }
-            { int n = colBase + tx + 80; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c35 + bb, act); }
-            { int n = colBase + tx + 96; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c36 + bb, act); }
-            { int n = colBase + tx + 112; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c37 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 0; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c30 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 1; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c31 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 2; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c32 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 3; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c33 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 0; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c34 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 1; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c35 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 2; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c36 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 3; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c37 + bb, act); }
           }
         }
-        { int oc = rowBase + ty + 64;
+        { int oc = rowBase + 64 + 4 * ty + 0;
           if (oc < outC)
           {
             float bb = bias[oc];
-            { int n = colBase + tx + 0; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c40 + bb, act); }
-            { int n = colBase + tx + 16; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c41 + bb, act); }
-            { int n = colBase + tx + 32; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c42 + bb, act); }
-            { int n = colBase + tx + 48; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c43 + bb, act); }
-            { int n = colBase + tx + 64; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c44 + bb, act); }
-            { int n = colBase + tx + 80; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c45 + bb, act); }
-            { int n = colBase + tx + 96; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c46 + bb, act); }
-            { int n = colBase + tx + 112; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c47 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 0; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c40 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 1; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c41 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 2; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c42 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 3; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c43 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 0; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c44 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 1; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c45 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 2; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c46 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 3; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c47 + bb, act); }
           }
         }
-        { int oc = rowBase + ty + 80;
+        { int oc = rowBase + 64 + 4 * ty + 1;
           if (oc < outC)
           {
             float bb = bias[oc];
-            { int n = colBase + tx + 0; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c50 + bb, act); }
-            { int n = colBase + tx + 16; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c51 + bb, act); }
-            { int n = colBase + tx + 32; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c52 + bb, act); }
-            { int n = colBase + tx + 48; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c53 + bb, act); }
-            { int n = colBase + tx + 64; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c54 + bb, act); }
-            { int n = colBase + tx + 80; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c55 + bb, act); }
-            { int n = colBase + tx + 96; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c56 + bb, act); }
-            { int n = colBase + tx + 112; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c57 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 0; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c50 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 1; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c51 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 2; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c52 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 3; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c53 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 0; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c54 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 1; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c55 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 2; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c56 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 3; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c57 + bb, act); }
           }
         }
-        { int oc = rowBase + ty + 96;
+        { int oc = rowBase + 64 + 4 * ty + 2;
           if (oc < outC)
           {
             float bb = bias[oc];
-            { int n = colBase + tx + 0; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c60 + bb, act); }
-            { int n = colBase + tx + 16; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c61 + bb, act); }
-            { int n = colBase + tx + 32; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c62 + bb, act); }
-            { int n = colBase + tx + 48; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c63 + bb, act); }
-            { int n = colBase + tx + 64; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c64 + bb, act); }
-            { int n = colBase + tx + 80; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c65 + bb, act); }
-            { int n = colBase + tx + 96; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c66 + bb, act); }
-            { int n = colBase + tx + 112; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c67 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 0; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c60 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 1; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c61 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 2; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c62 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 3; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c63 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 0; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c64 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 1; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c65 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 2; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c66 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 3; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c67 + bb, act); }
           }
         }
-        { int oc = rowBase + ty + 112;
+        { int oc = rowBase + 64 + 4 * ty + 3;
           if (oc < outC)
           {
             float bb = bias[oc];
-            { int n = colBase + tx + 0; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c70 + bb, act); }
-            { int n = colBase + tx + 16; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c71 + bb, act); }
-            { int n = colBase + tx + 32; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c72 + bb, act); }
-            { int n = colBase + tx + 48; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c73 + bb, act); }
-            { int n = colBase + tx + 64; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c74 + bb, act); }
-            { int n = colBase + tx + 80; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c75 + bb, act); }
-            { int n = colBase + tx + 96; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c76 + bb, act); }
-            { int n = colBase + tx + 112; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c77 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 0; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c70 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 1; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c71 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 2; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c72 + bb, act); }
+            { int n = colBase + 0 + 4 * tx + 3; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c73 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 0; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c74 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 1; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c75 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 2; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c76 + bb, act); }
+            { int n = colBase + 64 + 4 * tx + 3; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c77 + bb, act); }
           }
         }
     }
