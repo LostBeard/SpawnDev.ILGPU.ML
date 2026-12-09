@@ -13,6 +13,11 @@ read neighbouring shared words (A stored transposed, aT[k * 128 + row]). Loads p
 """
 import sys
 
+import os
+# CONV_VEC4=1 (experiment, 12-09): the compute loop reads shared memory 16 bytes at a time (an in-kernel ViewCast of the workgroup arrays to F4, as
+# SgemmVecExperiment): thread (ty, tx) owns channels 4 ty .. 4 ty + 3 and 64 + 4 ty .. + 3 and pixels 4 tx .. + 3 and 64 + 4 tx .. + 3 (two 16-byte reads each a
+# k instead of eight 4-byte ones). The same FMAs in the same order per output: bit-identical. Default off until measured on the target (Chrome on an RTX 2060).
+VEC4 = os.environ.get("CONV_VEC4") == "1"
 T = 128      # tile
 R = 8        # micro-tile
 KB = 16      # k block
@@ -53,6 +58,8 @@ w("        int inBatchBase = batch * inC * inH * inW;")
 w("        int outBatchBase = batch * outC * N;")
 w(f"        var aT = SharedMemory.Allocate<float>({KB} * {T});   // weights, transposed: aT[k * {T} + row]")
 w(f"        var bT = SharedMemory.Allocate<float>({KB} * {T});   // patches: bT[k * {T} + pixel]")
+if VEC4:
+    w("        var aT4 = aT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>(); var bT4 = bT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>();   // 16-byte views")
 w("        int tileRow = Grid.IdxX / numTilesN, tileCol = Grid.IdxX % numTilesN;")
 w(f"        int rowBase = tileRow * {T}, colBase = tileCol * {T};")
 w("        int tid = Group.IdxX;")
@@ -101,9 +108,18 @@ w("            if (t < 0) continue;")
 w("")
 w(f"            for (int k = 0; k < {KB}; k++)")
 w("            {")
-for i in range(R):
+if VEC4:
+    w(f"                var qa0 = aT4.AsAligned16()[k * {T // 4} + ty]; var qa1 = aT4.AsAligned16()[k * {T // 4} + 16 + ty];")
+    w(f"                var qb0 = bT4.AsAligned16()[k * {T // 4} + tx]; var qb1 = bT4.AsAligned16()[k * {T // 4} + 16 + tx];")
+    comp = "XYZW"
+    for i in range(R):
+        w(f"                float a{i} = qa{i // 4}.{comp[i % 4]};")
+    for j in range(R):
+        w(f"                float b{j} = qb{j // 4}.{comp[j % 4]};")
+else:
+  for i in range(R):
     w(f"                float a{i} = aT[k * {T} + ty + {16 * i}];")
-for j in range(R):
+  for j in range(R):
     w(f"                float b{j} = bT[k * {T} + tx + {16 * j}];")
 for i in range(R):
     w("                " + " ".join(f"c{i}{j} = float.MultiplyAddEstimate(a{i}, b{j}, c{i}{j});" for j in range(R)))
@@ -112,13 +128,15 @@ w("            Group.Barrier();")
 w("        }")
 w("")
 w("        // epilogue: C[oc, n] = acc + bias[oc], then the fused activation (ConvAct), as Conv2DImplicitGemmImpl")
+def own(i, t):   # the channel (pixel) offset in the tile that this thread's i-th row (column) is
+    return f"{64 * (i // 4)} + 4 * {t} + {i % 4}" if VEC4 else f"{t} + {16 * i}"
 for i in range(R):
-    w(f"        {{ int oc = rowBase + ty + {16 * i};")
+    w(f"        {{ int oc = rowBase + {own(i, 'ty')};")
     w("          if (oc < outC)")
     w("          {")
     w("            float bb = bias[oc];")
     for j in range(R):
-        w(f"            {{ int n = colBase + tx + {16 * j}; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c{i}{j} + bb, act); }}")
+        w(f"            {{ int n = colBase + {own(j, 'tx')}; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c{i}{j} + bb, act); }}")
     w("          }")
     w("        }")
 w("    }")
