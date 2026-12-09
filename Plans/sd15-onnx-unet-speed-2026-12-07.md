@@ -151,6 +151,8 @@ structure (more queries a thread with fewer lanes would raise QueriesPerGroup: a
 12-08: the host change is in (no behaviour change): TiledAttention.QueriesPerGroupFor(D) sizes the shuffle kernels' grid per width, so ATT_D40 may now pick
 a shape with another group size. Next experiment for Lore: ATT_D40=4,4 (4 lanes x 4 queries = 256 queries a group; 10 dims a lane, 4 queries reusing every K/V
 load) as a test-only local after the oracles pass (Trellis2_FlashAttention_MatchesHostReference, AttnOp_FusedAttention_TiledFlashRoute_MatchesCPU incl. Wasm).
+RESULT (Lore, 12-09, same-session control): 4 x 4 CrossD40 296.9 ms vs 4 x 2 268.9 (+10%), call 1065 vs 1038 ms. The 2060's D40 sweep: 8x4 310 / 4x2 267-269 /
+2x1 451 / 4x4 297. 4 x 2 is the best shape; D40 shape tuning is done. Further D40 gains need a different algorithm, not a lane / query split.
 
 ## Browser track: Chrome WebGPU on Lore's RTX 2060 (12-08, local.16; no subgroup-matrix there, so no tensor cores)
 
