@@ -788,9 +788,9 @@ public sealed class DiTKernels
         null => "not resolved",
     };
 
-    private KernelConfig Cfg(int Nq, int H)
+    private KernelConfig Cfg(int Nq, int H, int D = 128)
     {
-        int qpg = _shuffleOk == true ? TiledAttention.QueriesPerGroup : TiledAttention.QueriesPerGroupSmem;
+        int qpg = _shuffleOk == true ? TiledAttention.QueriesPerGroupFor(D) : TiledAttention.QueriesPerGroupSmem;
         return new KernelConfig(((Nq + qpg - 1) / qpg) * H, TiledAttention.Threads);
     }
 
@@ -1011,7 +1011,7 @@ public sealed class DiTKernels
             // One dispatch costs Nq * Nk * H * D * 4 flops: at 20k tokens that is 2.4 TFLOP, seconds on a portable kernel, and Windows kills a GPU
             // dispatch that runs past ~2 s (the browser then loses the device: DXGI_ERROR_DEVICE_HUNG). The queries are split into dispatches
             // of at most MaxAttentionPairsPerDispatch (query x key x head) each; every query's result is the same computation as in one dispatch.
-            int qpg = _shuffleOk == true ? TiledAttention.QueriesPerGroup : TiledAttention.QueriesPerGroupSmem;
+            int qpg = _shuffleOk == true ? TiledAttention.QueriesPerGroupFor(D) : TiledAttention.QueriesPerGroupSmem;
             long perRow = Math.Max(1L, (long)Nk * H);
             int chunk = (int)Math.Min(Nq, Math.Max(qpg, MaxAttentionPairsPerDispatch / perRow / qpg * qpg));
             for (int r0 = 0; r0 < Nq; r0 += chunk)
@@ -1019,8 +1019,8 @@ public sealed class DiTKernels
                 int rows = Math.Min(chunk, Nq - r0);
                 var oc = r0 == 0 && rows == Nq ? o : o.SubView((long)r0 * H * D, (long)rows * H * D);
                 int qo = qOff + r0 * qStride;                                       // the kernel reads query i at q[i * qStride + qOff + h * D]: rows start at r0
-                if (self) selfK!(Cfg(rows, H), q, oc, rows, Nk, H, qStride, qo, kvStride, kOff, vOff);   // q and k/v are slices of one buffer: one binding
-                else crossK!(Cfg(rows, H), q, kv, oc, rows, Nk, H, qStride, qo, kvStride, kOff, vOff);
+                if (self) selfK!(Cfg(rows, H, D), q, oc, rows, Nk, H, qStride, qo, kvStride, kOff, vOff);   // q and k/v are slices of one buffer: one binding
+                else crossK!(Cfg(rows, H, D), q, kv, oc, rows, Nk, H, qStride, qo, kvStride, kOff, vOff);
                 if (rows < Nq) _acc.Submit();                                       // browser: each chunk its own command buffer (the ~2 s GPU watchdog)
             }
             return;

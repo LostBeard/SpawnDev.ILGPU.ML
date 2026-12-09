@@ -11,6 +11,8 @@ internal static class TiledAttention
 {
     /// <summary>Queries per group: shuffle kernels (8 lanes x 4 queries per thread), *Smem kernels.</summary>
     public const int QueriesPerGroup = 128, QueriesPerGroupSmem = 64, Threads = 256, LanesPerQuery = 8;
+    /// <summary>The queries a group of the shuffle kernel at head width <paramref name="D"/> (per-width shapes; the grid is ceil(Nq / this) * H).</summary>
+    public static int QueriesPerGroupFor(int D) => D switch { 40 => 128, _ => QueriesPerGroup };
 
     /// <summary>D = 128, Q and K/V in separate buffers. grid = ceil(Nq / 128) * H, group = 256.</summary>
     public static void CrossD128(FV Q, FV KV, FV O, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)

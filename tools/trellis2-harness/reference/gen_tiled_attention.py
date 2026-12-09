@@ -38,13 +38,14 @@ import os
 # log2(SP) shuffles per key). ATT_CFG="P,QT,BKT128,BKT64" overrides for experiments.
 _cfg = [int(v) for v in os.environ.get("ATT_CFG", "8,4,8,16").split(",")]
 SP, SQT, SBKT128, SBKT64 = _cfg
-# Per-width shapes (lanes a query, queries a thread), each keeping (256 / lanes) * queries = QueriesPerGroup so the host's grid is unchanged. 12-08 (Lore, Chrome on
+# Per-width shapes (lanes a query, queries a thread). The queries a group, (256 / lanes) * queries, may differ per width: the host sizes the grid with
+# QueriesPerGroupFor(D) (emitted below). 12-08 (Lore, Chrome on
 # an RTX 2060): D40 attention was 310 ms of a 1278 ms SD 1.5 768 UNet call; at 8 lanes a lane owned 5 dims of a 40-wide head: 5 FMAs a key per query against 3
 # shuffles. 4 lanes x 2 queries: 10 dims a lane, 2 shuffles a key per query (4 a key, against 12). ATT_D40="P,QT" overrides for experiments.
 _d40 = [int(v) for v in os.environ.get("ATT_D40", "4,2").split(",")]
 SHAPES = {40: (_d40[0], _d40[1])}
 for _d, (_p, _qt) in SHAPES.items():
-    assert (256 // _p) * _qt == (256 // SP) * SQT, f"D{_d}: shape {_p}x{_qt} changes QueriesPerGroup"
+    assert _p in (1, 2, 4, 8) and _qt >= 1, f"D{_d}: shape {_p}x{_qt}"
 
 # The *Bias variants (two-group additive score bias, self-attention over one token set): tokens from `split` on are group 1, the rest group 0; a score whose
 # query and key are in DIFFERENT groups gets TB[query] + TB[key] (TB: a bias per token, 0 for group 0), before the softmax. LTX-2's keyframe guides: TB =
@@ -241,6 +242,8 @@ w("internal static class TiledAttention")
 w("{")
 w(f"    /// <summary>Queries per group: shuffle kernels ({SP} lanes x {SQT} queries per thread), *Smem kernels.</summary>")
 w(f"    public const int QueriesPerGroup = {(TH // SP) * SQT}, QueriesPerGroupSmem = {QPG}, Threads = {TH}, LanesPerQuery = {SP};")
+w("    /// <summary>The queries a group of the shuffle kernel at head width <paramref name=\"D\"/> (per-width shapes; the grid is ceil(Nq / this) * H).</summary>")
+w("    public static int QueriesPerGroupFor(int D) => D switch { " + "".join(f"{d} => {(TH // p) * qt}, " for d, (p, qt) in SHAPES.items()) + "_ => QueriesPerGroup };")
 w("")
 for D in (128, 64, 160, 80, 40):   # 160 / 80 / 40: the SD 1.x UNet's head widths (8 heads over 1280 / 640 / 320 channels)
     for sh in (True, False):

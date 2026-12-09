@@ -148,6 +148,9 @@ elsewhere: the conv's per-FMA rate itself (~2.2 TFLOP/s of ~6.5) and D40 attenti
 D40 shape sweep on the 2060 (Lore): 8 lanes x 4 queries 310 ms, 4 x 2 267 ms (committed), 2 x 1 451 ms (local.23, discarded: +69%; call 1223 ms). Fewer queries
 a thread loses more K/V-load reuse than the shuffles save, so the shape is at its optimum among the 128-query-a-group shapes; further D40 gains need a different
 structure (more queries a thread with fewer lanes would raise QueriesPerGroup: a host change).
+12-08: the host change is in (no behaviour change): TiledAttention.QueriesPerGroupFor(D) sizes the shuffle kernels' grid per width, so ATT_D40 may now pick
+a shape with another group size. Next experiment for Lore: ATT_D40=4,4 (4 lanes x 4 queries = 256 queries a group; 10 dims a lane, 4 queries reusing every K/V
+load) as a test-only local after the oracles pass (Trellis2_FlashAttention_MatchesHostReference, AttnOp_FusedAttention_TiledFlashRoute_MatchesCPU incl. Wasm).
 
 ## Browser track: Chrome WebGPU on Lore's RTX 2060 (12-08, local.16; no subgroup-matrix there, so no tensor cores)
 
