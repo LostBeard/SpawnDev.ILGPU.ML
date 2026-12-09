@@ -153,6 +153,10 @@ a shape with another group size. Next experiment for Lore: ATT_D40=4,4 (4 lanes 
 load) as a test-only local after the oracles pass (Trellis2_FlashAttention_MatchesHostReference, AttnOp_FusedAttention_TiledFlashRoute_MatchesCPU incl. Wasm).
 RESULT (Lore, 12-09, same-session control): 4 x 4 CrossD40 296.9 ms vs 4 x 2 268.9 (+10%), call 1065 vs 1038 ms. The 2060's D40 sweep: 8x4 310 / 4x2 267-269 /
 2x1 451 / 4x4 297. 4 x 2 is the best shape; D40 shape tuning is done. Further D40 gains need a different algorithm, not a lane / query split.
+NEXT browser conv candidate (2060 at ~2.2 of ~6.5 fp32 TFLOP/s): 16-byte (vec4) shared-memory reads in the 128x128 / 8x8 kernels. Prior art in this repo:
+Bench_TiledGemm_VecSharedReads / SgemmVecExperiment (TiledGemm with vec4 shared reads: CUDA 1.40-1.50x, NVIDIA OpenCL 0.90-0.99x, WebGPU runs since ILGPU 5.4.59 via
+ViewCast of a workgroup array, unmeasured there). Needs a per-thread-contiguous tile layout (the 8x8 kernels read with a stride of 16 for bank-conflict-free
+scalar loads), so it is a generator rewrite; judge it on the 2060 in Chrome only.
 
 ## Browser track: Chrome WebGPU on Lore's RTX 2060 (12-08, local.16; no subgroup-matrix there, so no tensor cores)
 
