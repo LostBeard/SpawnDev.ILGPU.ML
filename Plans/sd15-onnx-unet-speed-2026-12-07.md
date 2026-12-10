@@ -240,6 +240,10 @@ bit-identical; fp32 accuracy unchanged) and A reads at stride 9 (or a one-time [
 is not its limit either (as local.17's hoist found at 4x4) and the conv lever is elsewhere (gather coalescing: each input value is read 9 times at +-1
 offsets).
 
+Tap-major experiment built (7459a93e, Conv2DKernel.UseLarge3x3TapMajor, default off; inC % 16 == 0): run 56 (4070) WebGPU 320 96^2 4.44 -> 3.47 ms,
+1280 24^2 6.44 -> 4.59, 640 48^2 same; CUDA ~same; OpenCL 4-14% slower than the 3x3 form; rel diff ~3e-6 (another sum order). Lore A/B asked on
+5.8.63-local.3. If the 2060 likes it: the 64x64 kernel takes the same order (bit-identity between the tiles), then default on for WebGPU.
+
 ## 12-09: register-blocked D40 attention (TiledAttention.CrossD40Rb / SelfD40Rb, e3003310)
 
 Why: the D40 shuffle kernel (4 lanes x 2 queries) issues ~40 FMAs a key a thread against ~20 scalar shared loads + 4 shuffles + 2 exps (each of a query's
