@@ -269,6 +269,9 @@ RESULT (Lore, 12-10, Chrome on the RTX 2060, ?unetprofile=1, SD 1.5 768 b1, one 
 Tap-major per grid (B -> C / B -> D): wins at wg 20 (81.4 / 77.4) and 216 (98.1 / 96.9), loses at 50, 90 and the singles: net +1.7%, stays OFF
 (experiment kept, opt-in). Defaults as shipped: register-blocked D40 on, 3x3 form on. The 2060's call: 998.7 -> 919.7 ms (-8%), whole run 95.2 -> 88.2 s.
 
+SHIPPED 5.8.63 (12-10, 622cfc77). Lore, SpawnGen on 5.8.63, RTX 2060, SD 1.5 768 b2: Chrome KSampler 83.0 s (5.8.62 ~86-88), CUDA 69 s; both
+Chrome pictures clean (same compositions as every earlier run); all SpawnGen test projects green; SpawnGen main 8eb8e40 deploying with it.
+
 ## Hardware reach (12-08, Lore's RTX 2060 = Turing sm_75)
 
 Every tensor-core path we have (MmaGemm, MmaAttention, its exact form) gates on CudaCaps.TensorCores = sm_80: they emit mma m16n8k16 (bf16, or f16
