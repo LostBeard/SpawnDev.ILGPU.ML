@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.62</Version>
-		<PackageReleaseNotes>v5.8.62 - SpawnDev.ILGPU 5.4.69: ShaderCacheStore now fronts SpawnDev.ILGPU.PersistentShaderCache, so a page that loads several SpawnDev libraries keeps one shader store (same API, on by default in the browser). Full history: CHANGELOG.md</PackageReleaseNotes>
+		<Version>5.8.63</Version>
+		<PackageReleaseNotes>v5.8.63 - browser SD 1.x 8% faster a UNet call (RTX 2060, Chrome): register-blocked D = 40 flash attention and a 3x3-specialised conv. Full history: CHANGELOG.md</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>

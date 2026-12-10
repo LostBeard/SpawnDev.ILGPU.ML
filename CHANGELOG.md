@@ -4,6 +4,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+## 5.8.63
+
+Release gate: all lanes 8363 passed, 0 failed (run 57, SpawnDev.ILGPU 5.4.69).
+
 - **Browser SD 1.x: -8% a UNet call on an RTX 2060 in Chrome** (998.7 -> 919.7 ms at 768, 20-step run 95.2 -> 88.2 s; Lore's same-session A/B):
   - **Register-blocked D = 40 flash attention** (`TiledAttention.CrossD40Rb / SelfD40Rb`): the scores as a 4 x 4 micro-tile GEMM a thread, one exp a score,
     ~3.5 FMAs a shared / shuffle op against ~1.7. 30 KB of shared memory: taken where the backend shuffles and a group may hold it (desktop browsers),
