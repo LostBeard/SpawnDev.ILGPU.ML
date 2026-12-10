@@ -22,7 +22,7 @@ public sealed record LtxDecodePlan(bool Tiled, int Start, int TilesT, int TilesY
 }
 
 /// <summary>A decoder's layers from checkpoint <paramref name="from"/> to <paramref name="to"/> on a box T x H x W (updated to the end level); <paramref name="xOwned"/>, when given, is consumed.</summary>
-internal delegate Buf LtxDecoderRange(FV x, Buf? xOwned, int from, int to, ref int T, ref int H, ref int W);
+internal delegate Task<(Buf X, int T, int H, int W)> LtxDecoderRange(FV x, Buf? xOwned, int from, int to, int T, int H, int W);
 
 /// <summary>
 /// The size planning and the exact tiled decode shared by the LTX-family video decoders. Both decoders are conv_in to 1024 channels, a mid block of five resnets, three stages of (a
@@ -184,7 +184,8 @@ internal sealed class LtxDecodeTiling
     {
         int s = plan.Start, level = Math.Max(s, 0), m = 1 << (3 - level);
         int Ts = Fz, Hs = h, Ws = w;
-        Buf xs = s == -1 ? x0 : run(x0.View, x0, -1, s, ref Ts, ref Hs, ref Ws);                      // the prefix, whole
+        Buf xs = x0;
+        if (s != -1) (xs, Ts, Hs, Ws) = await run(x0.View, x0, -1, s, Ts, Hs, Ws);                       // the prefix, whole
         int Cs = Channels(s), Hp = 32 * h, Wp = 32 * w;
         await _acc.SynchronizeAsync();
         _clearTables();
@@ -211,7 +212,8 @@ internal sealed class LtxDecodeTiling
                         FV xin; Buf? own = null;
                         if (H == Hs && W == Ws) xin = xs.View.SubView((long)ta * Hs * Ws * Cs, (long)T * Hs * Ws * Cs);  // a whole-frame slab is contiguous: read in place
                         else { own = _temps.Get((long)T * H * W * Cs); _lk.BoxChannelLast(xs.View, own.View, Hs, Ws, ta, ya, xa, T, H, W, Cs); xin = own.View; }
-                        var x = run(xin, own, s, 3, ref T, ref H, ref W);
+                        Buf x;
+                        (x, T, H, W) = await run(xin, own, s, 3, T, H, W);
                         var video = head(x, T, H, W);                                                   // [3, T, 4H, 4W] of the box
                         // the core: output frames [f0, f0 + nf) are the box's local frames from f0 - m * ta (the box's first doubled frame is dropped like the clip's); pixels 4 m apart per cell
                         _lk.BoxPlanes(video.View, T, 4 * H, 4 * W, f0 - m * ta, 4 * m * (y0 - ya), 4 * m * (x0c - xa),

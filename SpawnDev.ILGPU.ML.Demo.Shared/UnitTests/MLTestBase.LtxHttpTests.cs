@@ -119,6 +119,19 @@ public abstract partial class MLTestBase
             var m = WanCompare(video, WanNpz(fx, "video").Data);
             report.Add($"VAE decode {m.RelRms:E2} in {sw.Elapsed.TotalSeconds:F1} s");
             ok &= m.RelRms < 0.02;
+            // the decode with a GPU wait after every convolution / resnet (12-10: LtxVae.BrowserYieldFlops; Chrome blocked submit on the page thread for 5-6.5 s a tile row at
+            // 1024x768 x 257): the same dispatches, the same bits
+            double savedVaeYield = Ltx.LtxVae.BrowserYieldFlops;
+            try
+            {
+                Ltx.LtxVae.BrowserYieldFlops = 1;
+                var videoY = await vae.DecodeAsync(latent, ls[1], ls[2], ls[3], tArr[0]);
+                int differ = 0;
+                for (int i = 0; i < video.Length; i++) if (BitConverter.SingleToInt32Bits(video[i]) != BitConverter.SingleToInt32Bits(videoY[i])) differ++;
+                report.Add($"VAE decode with a GPU wait after every conv / resnet == without: {differ} of {video.Length} values differ");
+                ok &= differ == 0;
+            }
+            finally { Ltx.LtxVae.BrowserYieldFlops = savedVaeYield; }
             // the RGBA frames converted on the device (the demo's path) against the host conversion of the float frames
             var frames = await vae.DecodeRgbaFramesAsync(latent, ls[1], ls[2], ls[3], tArr[0]);
             var asFloat = new Wan.WanVideo { Data = video, Width = 32 * ls[3], Height = 32 * ls[2], Frames = frames.Length };

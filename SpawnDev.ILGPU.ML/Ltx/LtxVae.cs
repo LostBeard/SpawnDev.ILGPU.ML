@@ -171,17 +171,42 @@ public sealed class LtxVae : IDisposable
     /// The decoder from checkpoint <paramref name="from"/> to checkpoint <paramref name="to"/> on a box of T x H x W at <paramref name="from"/>'s level. <paramref name="xOwned"/> (the buffer
     /// behind <paramref name="x"/>, when the decode owns it) is consumed; a view into a buffer the caller keeps (a tile slice of a whole checkpoint) is only read.
     /// </summary>
-    private Buf RunRange(FV x, Buf? xOwned, int from, int to, ref int T, ref int H, ref int W, Embeddings emb)
+    /// <summary>
+    /// Browser: the GPU work (flops) a decode queues between two waits for the GPU (default 1e12, about a quarter of a second on an RTX 2060 in Chrome); 0 or less: no waits
+    /// inside a range. 12-10 (Lore, Chrome on an RTX 2060, LTX 1024x768 x 257): a tile row (four tiles) and the whole-clip prefix were queued without a wait, and Chrome blocked
+    /// GPUQueue.submit on the page thread for 5-6.5 s every ~45 s (past the hive's 6 s heartbeat). The same dispatches, the same results.
+    /// </summary>
+    public static double BrowserYieldFlops { get; set; } = 1e12;
+    private double _queuedFlops;
+
+    /// <summary>Count <paramref name="flops"/> of queued work; in the browser, wait for the GPU once <see cref="BrowserYieldFlops"/> have been queued since the last wait.</summary>
+    private async ValueTask YieldAsync(double flops)
+    {
+        if (!OperatingSystem.IsBrowser() || BrowserYieldFlops <= 0) return;
+        _queuedFlops += flops;
+        if (_queuedFlops < BrowserYieldFlops) return;
+        _queuedFlops = 0;
+        await _acc.SynchronizeAsync();
+    }
+
+    private static double ConvFlops(int T, int H, int W, int cin, int cout) => 2.0 * T * H * W * cin * cout * 27;
+
+    private async Task<(Buf X, int T, int H, int W)> RunRangeAsync(FV x, Buf? xOwned, int from, int to, int T, int H, int W, Embeddings emb)
     {
         Buf cur;
         if (from == -1)
         {
             cur = Conv("conv_in", x, T, H, W, LatentChannels, 1024); if (xOwned != null) Drop(xOwned); Flush();
             Tapped("conv_in", cur, T, H, W, 1024);
-            cur = Resnets("up_blocks.0", cur, emb.Mid, T, H, W, 1024, ResnetsPerBlock);                       // mid block: five resnets at 1024 channels
+            await YieldAsync(ConvFlops(T, H, W, LatentChannels, 1024));
+            for (int j = 0; j < ResnetsPerBlock; j++)                                                       // mid block: five resnets at 1024 channels
+            {
+                cur = Resnet($"up_blocks.0.res_blocks.{j}.", cur, emb.Mid, T, H, W, 1024);
+                await YieldAsync(2 * ConvFlops(T, H, W, 1024, 1024));
+            }
             Tapped("mid_block", cur, T, H, W, 1024);
             from = 0;
-            if (to == 0) return cur;
+            if (to == 0) return (cur, T, H, W);
             x = cur.View; xOwned = cur;
         }
         // stages: (upsampler at up_blocks.{1,3,5}, five resnets at up_blocks.{2,4,6})
@@ -189,13 +214,19 @@ public sealed class LtxVae : IDisposable
         for (int stage = from; stage < to; stage++)
         {
             int c = Channels(stage);
+            double upFlops = ConvFlops(T, H, W, c, 4 * c);
             cur = Upsample($"up_blocks.{2 * stage + 1}.", x, xOwned, ref T, ref H, ref W, c);
+            await YieldAsync(upFlops);
             c /= 2;
-            cur = Resnets($"up_blocks.{2 * stage + 2}", cur, emb.Stages[stage], T, H, W, c, ResnetsPerBlock);
+            for (int j = 0; j < ResnetsPerBlock; j++)
+            {
+                cur = Resnet($"up_blocks.{2 * stage + 2}.res_blocks.{j}.", cur, emb.Stages[stage], T, H, W, c);
+                await YieldAsync(2 * ConvFlops(T, H, W, c, c));
+            }
             Tapped($"up_{stage}", cur, T, H, W, c);
             x = cur.View; xOwned = cur;
         }
-        return cur;
+        return (cur, T, H, W);
     }
 
     /// <summary>Output: pixel norm modulated by (last_scale_shift_table + embedding), SiLU, conv to 48 channels, unpatchify -> video [3, T, 4H, 4W] (consumes <paramref name="x"/>).</summary>
@@ -285,8 +316,7 @@ public sealed class LtxVae : IDisposable
         {
             if (!plan.Tiled)
             {
-                int T = Fz, H = h, W = w;
-                var x = RunRange(x0.View, x0, -1, 3, ref T, ref H, ref W, emb);
+                var (x, T, H, W) = await RunRangeAsync(x0.View, x0, -1, 3, Fz, h, w, emb);
                 var video = Head(x, T, H, W, emb);
                 if (zIn != null || nIn != null) await _acc.SynchronizeAsync();                       // the uploads are disposed on return: nothing queued may still read them (Wasm)
                 await sink(video.View, 0, T);
@@ -294,7 +324,7 @@ public sealed class LtxVae : IDisposable
                 return;
             }
             await _tiler.TiledAsync(plan, x0, Fz, h, w,
-                (FV x, Buf? own, int from, int to, ref int T, ref int H, ref int W) => RunRange(x, own, from, to, ref T, ref H, ref W, emb),
+                (x, own, from, to, T, H, W) => RunRangeAsync(x, own, from, to, T, H, W, emb),
                 (x, T, H, W) => Head(x, T, H, W, emb), sink);
         }
         finally

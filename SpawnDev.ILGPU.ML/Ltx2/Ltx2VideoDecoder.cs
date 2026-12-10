@@ -157,30 +157,55 @@ public sealed class Ltx2VideoDecoder : IDisposable
     private void Tapped(string name, Buf x, int T, int H, int W, int C) { if (!_tiler.Tiling) Tap?.Invoke(name, x.View, T, H, W, C); }     // a tile's activations are not the clip's
 
     // the decoder from checkpoint `from` to `to` (Ltx.LtxDecodeTiling's checkpoints: -1 the latent voxels, 0 after the mid block, k after stage k - 1)
-    private Buf RunRange(FV x, Buf? xOwned, int from, int to, ref int T, ref int H, ref int W)
+    private double _queuedFlops;
+
+    /// <summary>Browser: wait for the GPU once <see cref="Ltx.LtxVae.BrowserYieldFlops"/> of work has been queued since the last wait (see there: Chrome blocks submit on the page thread).</summary>
+    private async ValueTask YieldAsync(double flops)
+    {
+        if (!OperatingSystem.IsBrowser() || Ltx.LtxVae.BrowserYieldFlops <= 0) return;
+        _queuedFlops += flops;
+        if (_queuedFlops < Ltx.LtxVae.BrowserYieldFlops) return;
+        _queuedFlops = 0;
+        await _acc.SynchronizeAsync();
+    }
+
+    private static double ConvFlops(int T, int H, int W, int cin, int cout) => 2.0 * T * H * W * cin * cout * 27;
+
+    private async Task<(Buf X, int T, int H, int W)> RunRangeAsync(FV x, Buf? xOwned, int from, int to, int T, int H, int W)
     {
         Buf cur;
         if (from == -1)
         {
             cur = Conv("conv_in", x, T, H, W, LatentChannels, 1024); if (xOwned != null) Drop(xOwned); Flush();
             Tapped("conv_in", cur, T, H, W, 1024);
-            for (int j = 0; j < ResnetsPerBlock; j++) cur = Resnet($"up_blocks.0.res_blocks.{j}.", cur, T, H, W, 1024);
+            await YieldAsync(ConvFlops(T, H, W, LatentChannels, 1024));
+            for (int j = 0; j < ResnetsPerBlock; j++)
+            {
+                cur = Resnet($"up_blocks.0.res_blocks.{j}.", cur, T, H, W, 1024);
+                await YieldAsync(2 * ConvFlops(T, H, W, 1024, 1024));
+            }
             Tapped("up_blocks.0", cur, T, H, W, 1024);
             from = 0;
-            if (to == 0) return cur;
+            if (to == 0) return (cur, T, H, W);
             x = cur.View; xOwned = cur;
         }
         cur = xOwned!;
         for (int stage = from; stage < to; stage++)
         {
             int c = Ltx.LtxDecodeTiling.Channels(stage);
+            double upFlops = ConvFlops(T, H, W, c, 4 * c);
             cur = Upsample($"up_blocks.{2 * stage + 1}.", x, xOwned, ref T, ref H, ref W, c);
+            await YieldAsync(upFlops);
             c /= 2;
-            for (int j = 0; j < ResnetsPerBlock; j++) cur = Resnet($"up_blocks.{2 * stage + 2}.res_blocks.{j}.", cur, T, H, W, c);
+            for (int j = 0; j < ResnetsPerBlock; j++)
+            {
+                cur = Resnet($"up_blocks.{2 * stage + 2}.res_blocks.{j}.", cur, T, H, W, c);
+                await YieldAsync(2 * ConvFlops(T, H, W, c, c));
+            }
             Tapped($"up_blocks.{2 * stage + 2}", cur, T, H, W, c);
             x = cur.View; xOwned = cur;
         }
-        return cur;
+        return (cur, T, H, W);
     }
 
     // pixel norm, SiLU, conv_out, unpatchify -> video [3, T, 4H, 4W] (consumes x)
@@ -244,15 +269,14 @@ public sealed class Ltx2VideoDecoder : IDisposable
         {
             if (!plan.Tiled)
             {
-                int T = Fz, H = h, W = w;
-                var x = RunRange(x0.View, x0, -1, 3, ref T, ref H, ref W);
+                var (x, T, H, W) = await RunRangeAsync(x0.View, x0, -1, 3, Fz, h, w);
                 var video = Head(x, T, H, W);
                 if (zIn != null) await _acc.SynchronizeAsync();                                         // zIn is disposed on return: nothing queued may still read it
                 await sink(video.View, 0, T);
                 Drop(video); Flush();
                 return;
             }
-            await _tiler.TiledAsync(plan, x0, Fz, h, w, RunRange, Head, sink);
+            await _tiler.TiledAsync(plan, x0, Fz, h, w, RunRangeAsync, Head, sink);
         }
         finally
         {

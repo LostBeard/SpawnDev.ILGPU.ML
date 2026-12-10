@@ -4,6 +4,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **LTX / LTX-2 video decode: the page keeps breathing** (`LtxVae.BrowserYieldFlops`): the decode queued the whole-clip prefix and a row of tiles without a wait,
+  and Chrome blocked `GPUQueue.submit` on the page thread for 5-6.5 s every ~45 s at 1024x768 x 257 (Lore). The decoder ranges are async now and wait for the
+  GPU every ~1e12 flops in the browser (both VAEs share the tiler). The same dispatches and bits: in Chrome a decode with a wait after every conv / resnet equals one
+  without (0 of 1253376 values differ); tiled == one pass, bitwise, for LTX (Chrome) and LTX-2 (CUDA).
 - **LTX-Video no longer freezes the page at large sizes** (`LtxDiT.ForwardAsync`, used by `LtxPipeline`): a whole denoise step was queued in one synchronous
   `Forward`, and at ~25k tokens (1024x768 x 257, second pass) Chrome blocked `GPUQueue.submit` on the page thread until the GPU drained: 97% of a 148.7 s long task
   was self time in `submit` ("Page Unresponsive"; Lore's CPU profile, RTX 2060). The async form waits for the GPU between groups of blocks in the browser
