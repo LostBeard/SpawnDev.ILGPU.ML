@@ -4,6 +4,15 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **Browser SD 1.x: -8% a UNet call on an RTX 2060 in Chrome** (998.7 -> 919.7 ms at 768, 20-step run 95.2 -> 88.2 s; Lore's same-session A/B):
+  - **Register-blocked D = 40 flash attention** (`TiledAttention.CrossD40Rb / SelfD40Rb`): the scores as a 4 x 4 micro-tile GEMM a thread, one exp a score,
+    ~3.5 FMAs a shared / shuffle op against ~1.7. 30 KB of shared memory: taken where the backend shuffles and a group may hold it (desktop browsers),
+    else the previous kernels. CrossD40 262.9 -> 203.1 ms on the 2060; 4070 WebGPU 1.23x, CUDA portable 1.86x. `DiTKernels.UseRegisterBlockedD40`
+    (default on). Gate: `Trellis2_FlashAttentionD40_RegisterBlocked_MatchesReference` (float64 oracle).
+  - **3x3-specialised 128 x 128 conv** (`Conv2DKernel.UseLarge3x3Kernel`, default on): kH = kW = 3 constants, same bits; conv -5% on the 2060, OpenCL
+    18-20%, CUDA ~5%.
+  - Experiment, opt-in: `Conv2DKernel.UseLarge3x3TapMajor` (tap-major k order; another sum order): net +1.7% on the 2060, so off.
+
 ## 5.8.62
 
 Release gate: all lanes 8360 passed, 0 failed (run 52, SpawnDev.ILGPU 5.4.69).

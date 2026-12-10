@@ -259,6 +259,16 @@ expected; tensor cores off so CUDA gates it) + the existing flash / fused-route 
 4070 WebGPU 21.0 -> 17.1 ms (1.23x: 5.2 -> 6.4 TFLOP/s), CUDA portable 33.7 -> 18.1 ms (1.86x). The 2060 Chrome verdict: Lore, 5.8.63-local.2 (asked
 12-09, with the 3x3 conv A/B).
 
+RESULT (Lore, 12-10, Chrome on the RTX 2060, ?unetprofile=1, SD 1.5 768 b1, one warm call a page, 5.8.63-local.3):
+| page | switches | call ms | CrossD40 | conv | KSampler (20 steps) |
+|---|---|---|---|---|---|
+| A | Rb40 off, 3x3 off, tap off | 998.7 | 262.9 | 428.1 | 95.2 s |
+| B | Rb40 on | 938.4 (-6%) | 203.1 (-23%) | 430.6 | 87.8 s |
+| C | Rb40 + 3x3 (the defaults) | 919.7 | 203.9 | 408.7 (-5%) | 88.2 s |
+| D | + tap-major | 928.3 | | 415.6 (+1.7% vs C) | 88.8 s |
+Tap-major per grid (B -> C / B -> D): wins at wg 20 (81.4 / 77.4) and 216 (98.1 / 96.9), loses at 50, 90 and the singles: net +1.7%, stays OFF
+(experiment kept, opt-in). Defaults as shipped: register-blocked D40 on, 3x3 form on. The 2060's call: 998.7 -> 919.7 ms (-8%), whole run 95.2 -> 88.2 s.
+
 ## Hardware reach (12-08, Lore's RTX 2060 = Turing sm_75)
 
 Every tensor-core path we have (MmaGemm, MmaAttention, its exact form) gates on CudaCaps.TensorCores = sm_80: they emit mma m16n8k16 (bf16, or f16
