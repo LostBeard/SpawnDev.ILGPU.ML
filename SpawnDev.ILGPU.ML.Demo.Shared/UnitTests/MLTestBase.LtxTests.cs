@@ -416,11 +416,13 @@ public abstract partial class MLTestBase
             report.Add($"vs {tag} prediction [128, {ls[1]}, {ls[2]}, {ls[3]}]: relRMS {mp.RelRms:E2}, maxAbs {mp.MaxAbs:F3} of {mp.RefMaxAbs:F2}; first forward {ms:F0} ms");
             worst[idx] = mp.RelRms;
         }
-        // the bf16 pipeline against its own exact math, for the record
+        // the bf16 pipeline against its own exact math, for the record; it also bounds our bf16 forward below
+        double bf16Floor = double.NaN;
         if (File.Exists(Path.Combine(LtxDir, "ref", $"dit_{fixtureTag}_fp32.npz")))
         {
             using var a32 = ZipFile.OpenRead(Path.Combine(LtxDir, "ref", $"dit_{fixtureTag}_fp32.npz")); using var a16 = ZipFile.OpenRead(fxPath);
             var floor = WanCompare(WanNpz(a16, "step0_pred").Data, WanNpz(a32, "step0_pred").Data);
+            bf16Floor = floor.RelRms;
             report.Add($"the bf16 reference vs the fp32 reference (its own rounding): relRMS {floor.RelRms:E2}");
         }
         // The port itself, free of precision noise: the same forward with the bf16 tensor cores OFF (fp32 GEMMs) must sit on the exact math. The tensor-core forward above rounds
@@ -444,7 +446,13 @@ public abstract partial class MLTestBase
             finally { DiTKernels.EnableTensorCores = saved; }
         }
         LtxLog("DiT " + fixtureTag, report);
-        if (!(worst[0] < 0.02 && worst[1] < 0.15) || !(double.IsNaN(exactRel) || exactRel < 2e-3)) throw new Exception("the DiT deviates from the reference: " + string.Join("; ", report));
+        // The bf16 forward (activations rounded to bf16, as the reference's own bf16 run) may be no further from the fp32 reference than that bf16 run is (12-10: was a fixed
+        // 0.02, which sits inside bf16 rounding noise: the more accurate small-M GEMV, 2c1706f9, moved the modulation inputs by ~1e-7 and the bf16 forward from 1.46e-2 to
+        // 2.53e-2 around the middle blocks' ~2500-sized activations, against the reference bf16 run's own 5.19e-2; ML_GEMV=0 restores 1.46e-2, run 61). A logic error is caught
+        // by the fp32 forward (tensor cores off), held to 2e-3 and at 4e-5.
+        double bf16Limit = double.IsNaN(bf16Floor) ? 0.02 : bf16Floor;
+        report.Add($"bf16 forward limit vs the fp32 reference: {bf16Limit:E2} (the reference's own bf16 rounding)");
+        if (!(worst[0] < bf16Limit && worst[1] < 0.15) || !(double.IsNaN(exactRel) || exactRel < 2e-3)) throw new Exception("the DiT deviates from the reference: " + string.Join("; ", report));
         return string.Join("; ", report);
     }
 
