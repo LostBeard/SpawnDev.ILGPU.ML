@@ -229,6 +229,97 @@ def kernel(D, self_attn, shuffle, bias=False):
     w("    }")
     w("")
 
+# Register-blocked D = 40 (12-09): the shuffle kernels at D = 40 issue ~40 FMAs a key against ~20 shared loads + 4 shuffles + 2 exps a thread (every lane of a query
+# recomputes the exp): ~1.7 FMA a shared/shuffle op, under the 2 Turing needs to be FMA-bound (2060 Chrome: CrossD40 ~2.0 TFLOP/s). This form computes the scores as
+# a small GEMM: a group owns RB_Q = 128 queries of a head, keys in tiles of RB_K = 32; a thread owns 4 queries x 4 keys of the score tile (16 FMAs a d from two 16-byte
+# shared reads) and 4 queries x 5 output dims (dims ct + 8 t: conflict-free V reads). The 8 threads of a row group (consecutive lanes) share their queries' max
+# with 3 xor-shuffles and pass the probabilities to each other with broadcast shuffles (4 a key) for P V. One exp a score. ~3.5 FMAs a shared/shuffle op.
+# Shared memory: Q (scaled, transposed) 20 KB + K (transposed) 5 KB + V 5 KB = 30 KB: the host takes it where MaxSharedMemoryPerGroup allows (WebGPU adapters on
+# desktop GPUs: 32 KB) and the backend shuffles; otherwise the D = 40 shuffle / Smem kernels above. Same grid as the D = 40 shuffle kernel (128 queries a group).
+RB_D, RB_Q, RB_K = 40, 128, 32
+
+def kernel_rb40(self_attn):
+    D = RB_D
+    name = f"{'Self' if self_attn else 'Cross'}D40Rb"
+    if self_attn:
+        w(f"    /// <summary>D = 40 register-blocked, Q and K/V in one buffer. grid = ceil(Nq / {RB_Q}) * H, group = {TH}; {(RB_Q * D + 2 * RB_K * D) * 4} bytes of shared memory.</summary>")
+        w(f"    public static void {name}(FV S, FV O, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)")
+        Q = KV = "S"
+    else:
+        w(f"    /// <summary>D = 40 register-blocked, Q and K/V in separate buffers. grid = ceil(Nq / {RB_Q}) * H, group = {TH}; {(RB_Q * D + 2 * RB_K * D) * 4} bytes of shared memory.</summary>")
+        w(f"    public static void {name}(FV Q, FV KV, FV O, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)")
+        Q, KV = "Q", "KV"
+    w("    {")
+    w("        int qTile = Grid.IdxX / H, h = Grid.IdxX - qTile * H;")
+    w("        int tid = Group.IdxX, ct = tid & 7, rg = tid >> 3;   // ct: key / dim column of the row group; rg: queries 4 rg .. 4 rg + 3")
+    w("        int lane0 = Warp.LaneIdx & ~7;                       // the row group's first lane (its 8 threads are consecutive lanes)")
+    w(f"        var qs = SharedMemory.Allocate<float>({D * RB_Q});   // qs[d * {RB_Q} + query], scaled by 1 / sqrt(D)")
+    w(f"        var ks = SharedMemory.Allocate<float>({D * RB_K});   // ks[d * {RB_K} + key]")
+    w(f"        var vs = SharedMemory.Allocate<float>({RB_K * D});   // vs[key * {D} + d]")
+    w("        var qs4 = qs.Cast<F4>(); var ks4 = ks.Cast<F4>();")
+    w(f"        const float scale = {1.0 / (D ** 0.5)!r}f;")
+    w(f"        int qBase = qTile * {RB_Q};")
+    w("        // the group's queries, once: element e = tid + 256 i -> query e / 40, d e % 40 (coalesced reads)")
+    for i in range(RB_Q * D // TH):
+        w(f"        {{ int e = {i * TH} + tid; int qq = e / {D}, d = e - qq * {D}; int gq = qBase + qq; qs[d * {RB_Q} + qq] = gq < Nq ? {Q}[gq * qStride + qOff + h * {D} + d] * scale : 0f; }}")
+    for r in range(4):
+        w(f"        float m{r} = -1e30f, l{r} = 0f;")
+        w("        " + " ".join(f"float o{r}_{t} = 0f;" for t in range(5)))
+    w(f"        for (int kb = 0; kb < Nk; kb += {RB_K})")
+    w("        {")
+    w(f"            // K, transposed: item it = (key it & 31, dims 4 (it >> 5) .. +3); {RB_K * D // 4} items")
+    for i in range(-(-(RB_K * D // 4) // TH)):
+        lo = i * TH
+        cond = "" if lo + TH <= RB_K * D // 4 else f"if (tid < {RB_K * D // 4 - lo}) "
+        w(f"            {cond}{{ int it = {lo} + tid; int key = it & {RB_K - 1}, d4 = (it >> 5) * 4; int gk = kb + key; bool kOk = gk < Nk; int kbse = gk * kvStride + kOff + h * {D} + d4;")
+        w(f"              ks[d4 * {RB_K} + key] = kOk ? {KV}[kbse] : 0f; ks[(d4 + 1) * {RB_K} + key] = kOk ? {KV}[kbse + 1] : 0f;")
+        w(f"              ks[(d4 + 2) * {RB_K} + key] = kOk ? {KV}[kbse + 2] : 0f; ks[(d4 + 3) * {RB_K} + key] = kOk ? {KV}[kbse + 3] : 0f; }}")
+    w(f"            // V: element e -> key e / 40, d e % 40 (coalesced)")
+    for i in range(RB_K * D // TH):
+        w(f"            {{ int e = {i * TH} + tid; int key = e / {D}, d = e - key * {D}; int gk = kb + key; vs[e] = gk < Nk ? {KV}[gk * kvStride + vOff + h * {D} + d] : 0f; }}")
+    w("            Group.Barrier();")
+    for r in range(4):
+        w("            " + " ".join(f"float s{r}_{j} = 0f;" for j in range(4)))
+    w(f"            for (int d = 0; d < {D}; d++)")
+    w("            {")
+    w(f"                var qa = qs4.AsAligned16()[d * {RB_Q // 4} + rg]; var kk = ks4.AsAligned16()[d * {RB_K // 4} + ct];")
+    comp = "XYZW"
+    for r in range(4):
+        w("                " + " ".join(f"s{r}_{j} = float.MultiplyAddEstimate(qa.{comp[r]}, kk.{comp[j]}, s{r}_{j});" for j in range(4)))
+    w("            }")
+    w(f"            int key0 = kb + ct * 4;")
+    for j in range(4):
+        w(f"            if (key0 + {j} >= Nk) {{ " + " ".join(f"s{r}_{j} = -1e30f;" for r in range(4)) + " }")
+    for r in range(4):
+        w(f"            {{ float mx = MathF.Max(MathF.Max(s{r}_0, s{r}_1), MathF.Max(s{r}_2, s{r}_3));")
+        w("              mx = MathF.Max(mx, Warp.ShuffleXor(mx, 1)); mx = MathF.Max(mx, Warp.ShuffleXor(mx, 2)); mx = MathF.Max(mx, Warp.ShuffleXor(mx, 4));")
+        w(f"              float mn = MathF.Max(m{r}, mx); float corr = MathF.Exp(m{r} - mn); m{r} = mn;")
+        w("              " + " ".join(f"s{r}_{j} = MathF.Exp(s{r}_{j} - mn);" for j in range(4)))
+        w(f"              l{r} = l{r} * corr + ((s{r}_0 + s{r}_1) + (s{r}_2 + s{r}_3));")
+        w("              " + " ".join(f"o{r}_{t} *= corr;" for t in range(5)) + " }")
+    w("            // P V: key c's probabilities live in lane c / 4 of the row group (s_r_(c % 4))")
+    for c in range(RB_K):
+        src, j = c >> 2, c & 3
+        w(f"            {{ " + " ".join(f"float p{r} = Warp.Shuffle(s{r}_{j}, lane0 + {src});" for r in range(4)))
+        w("              " + " ".join(f"float v{t} = vs[{c * D + 8 * t} + ct];" for t in range(5)))
+        for r in range(4):
+            w("              " + " ".join(f"o{r}_{t} = float.MultiplyAddEstimate(p{r}, v{t}, o{r}_{t});" for t in range(5)))
+        w("            }")
+    w("            Group.Barrier();")
+    w("        }")
+    for r in range(4):
+        w(f"        l{r} += Warp.ShuffleXor(l{r}, 1); l{r} += Warp.ShuffleXor(l{r}, 2); l{r} += Warp.ShuffleXor(l{r}, 4);")
+        w(f"        {{ int row = qBase + rg * 4 + {r};")
+        w("          if (row < Nq)")
+        w("          {")
+        w(f"            float inv = 1f / l{r};")
+        w(f"            int ob = row * H * {D} + h * {D} + ct;")
+        w("            " + " ".join(f"O[ob + {8 * t}] = o{r}_{t} * inv;" for t in range(5)))
+        w("          }")
+        w("        }")
+    w("    }")
+    w("")
+
 w("// <auto-generated> by tools/trellis2-harness/reference/gen_tiled_attention.py - edit the generator, not this file. </auto-generated>")
 w("using ILGPU;")
 w("using ILGPU.Runtime;")
@@ -244,6 +335,9 @@ w(f"    /// <summary>Queries per group: shuffle kernels ({SP} lanes x {SQT} quer
 w(f"    public const int QueriesPerGroup = {(TH // SP) * SQT}, QueriesPerGroupSmem = {QPG}, Threads = {TH}, LanesPerQuery = {SP};")
 w("    /// <summary>The queries a group of the shuffle kernel at head width <paramref name=\"D\"/> (per-width shapes; the grid is ceil(Nq / this) * H).</summary>")
 w("    public static int QueriesPerGroupFor(int D) => D switch { " + "".join(f"{d} => {(TH // p) * qt}, " for d, (p, qt) in SHAPES.items()) + "_ => QueriesPerGroup };")
+w(f"    /// <summary>The register-blocked D = 40 kernels (CrossD40Rb / SelfD40Rb): queries a group, and the shared memory they need (the host checks MaxSharedMemoryPerGroup).</summary>")
+w(f"    public const int QueriesPerGroupRb40 = {RB_Q}, SharedBytesRb40 = {(RB_Q * RB_D + 2 * RB_K * RB_D) * 4};")
+w("")
 w("")
 for D in (128, 64, 160, 80, 40):   # 160 / 80 / 40: the SD 1.x UNet's head widths (8 heads over 1280 / 640 / 320 channels)
     for sh in (True, False):
@@ -252,6 +346,8 @@ for D in (128, 64, 160, 80, 40):   # 160 / 80 / 40: the SD 1.x UNet's head width
 for sh in (True, False):               # the two-group bias variants (D = 128: LTX-2's video self-attention with keyframe guides); appended, so the kernels above stay as they were
     kernel(128, False, sh, bias=True)
     kernel(128, True, sh, bias=True)
+kernel_rb40(False)                      # appended: the register-blocked D = 40 pair
+kernel_rb40(True)
 w("}")
 
 open(sys.argv[1], "w", encoding="utf-8", newline="\n").write("\n".join(out) + "\n")

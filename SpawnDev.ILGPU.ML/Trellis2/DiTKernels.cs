@@ -742,6 +742,24 @@ public sealed class DiTKernels
     private bool? _shuffleOk;
 
     /// <summary>
+    /// D = 40 takes the register-blocked kernels (TiledAttention.CrossD40Rb / SelfD40Rb: the scores as a 4 x 4 GEMM micro-tile a thread, one exp a score, ~3.5 FMAs
+    /// a shared / shuffle op against ~1.7) where the backend shuffles and a group may hold their 30 KB of shared memory; otherwise the D = 40 shuffle / shared-memory
+    /// kernels. The SD 1.x UNet's 96^2 self-attention (12-09: ~26% of a 768 call on the 2060's Chrome). Settable (A/B runs).
+    /// </summary>
+    public static bool UseRegisterBlockedD40 = Environment.GetEnvironmentVariable("TRELLIS2_RB40") != "0";
+    /// <summary>Null until the first D = 40 attention: whether the register-blocked D = 40 kernels run here.</summary>
+    private bool? _rb40Ok;
+    private Action<KernelConfig, FV, FV, FV, int, int, int, int, int, int, int, int>? _rb40Cross;   // own slots: flipping UseRegisterBlockedD40 takes effect on the next call
+    private Action<KernelConfig, FV, FV, int, int, int, int, int, int, int, int>? _rb40Self;
+    private const int Rb40Index = 4;   // TiledWidths index of D = 40
+    /// <summary>Whether the last D = 40 attention here ran the register-blocked kernels (tests).</summary>
+    internal bool RanRegisterBlockedD40 => _rb40Ok == true && Rb40Fits;
+    private bool Rb40Fits => UseRegisterBlockedD40 && _rb40Ok != false && _acc.MaxSharedMemoryPerGroup >= TiledAttention.SharedBytesRb40 && _acc.WarpSize >= 8;
+    /// <summary>The queries a group of the portable kernel this backend runs at width <paramref name="D"/> (sets the grid).</summary>
+    private int TiledQueriesPerGroup(int D)
+        => _shuffleOk != true ? TiledAttention.QueriesPerGroupSmem : D == 40 && _rb40Ok == true && Rb40Fits ? TiledAttention.QueriesPerGroupRb40 : TiledAttention.QueriesPerGroupFor(D);
+
+    /// <summary>
     /// WebGPU: build the pipelines of the large generated kernels (bf16 tiled GEMM; flash attention self/cross at D 128 and self at D 64, in
     /// the variant this backend runs) in the background, in parallel, before their first launch. Their first launches otherwise compile one
     /// at a time, each blocking the queue for seconds (MEASURED: the tiled GEMM 3.8 s). No-op on other backends.
@@ -790,7 +808,7 @@ public sealed class DiTKernels
 
     private KernelConfig Cfg(int Nq, int H, int D = 128)
     {
-        int qpg = _shuffleOk == true ? TiledAttention.QueriesPerGroupFor(D) : TiledAttention.QueriesPerGroupSmem;
+        int qpg = TiledQueriesPerGroup(D);
         return new KernelConfig(((Nq + qpg - 1) / qpg) * H, TiledAttention.Threads);
     }
 
@@ -798,8 +816,14 @@ public sealed class DiTKernels
     // spans) gets the shared-memory reduction variant.
     private Action<KernelConfig, FV, FV, FV, int, int, int, int, int, int, int, int> CrossKernel(int key)
     {
-        if (_tiledCross[key] != null) return _tiledCross[key]!;
+        if (key / 2 == Rb40Index && Rb40Fits && _rb40Cross != null) return _rb40Cross;
+        if (_tiledCross[key] != null && !(key / 2 == Rb40Index && Rb40Fits && _rb40Cross == null && _rb40Ok != false)) return _tiledCross[key]!;
         if (_acc.WarpSize < TiledAttention.LanesPerQuery || !global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffle(_acc)) _shuffleOk = false;   // a fixed warp whose lanes exchange values (not WebGPU without subgroups)
+        if (_shuffleOk != false && key / 2 == Rb40Index && Rb40Fits)
+        {
+            try { _rb40Cross = _acc.LoadStreamKernel<FV, FV, FV, int, int, int, int, int, int, int, int>(TiledAttention.CrossD40Rb); _shuffleOk = true; _rb40Ok = true; return _rb40Cross; }
+            catch (Exception ex) when (ex is global::ILGPU.InternalCompilerException || ex.InnerException is global::ILGPU.Backends.InvalidCodeGenerationException || ex is NotSupportedException) { _rb40Ok = false; }
+        }
         if (_shuffleOk != false)
         {
             try { _tiledCross[key] = _acc.LoadStreamKernel<FV, FV, FV, int, int, int, int, int, int, int, int>((Action<FV, FV, FV, int, int, int, int, int, int, int, int>)CrossShuffle[key / 2]); _shuffleOk = true; return _tiledCross[key]!; }
@@ -809,8 +833,14 @@ public sealed class DiTKernels
     }
     private Action<KernelConfig, FV, FV, int, int, int, int, int, int, int, int> SelfKernel(int key)
     {
-        if (_tiledSelf[key] != null) return _tiledSelf[key]!;
+        if (key / 2 == Rb40Index && Rb40Fits && _rb40Self != null) return _rb40Self;
+        if (_tiledSelf[key] != null && !(key / 2 == Rb40Index && Rb40Fits && _rb40Self == null && _rb40Ok != false)) return _tiledSelf[key]!;
         if (_acc.WarpSize < TiledAttention.LanesPerQuery || !global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffle(_acc)) _shuffleOk = false;   // a fixed warp whose lanes exchange values (not WebGPU without subgroups)
+        if (_shuffleOk != false && key / 2 == Rb40Index && Rb40Fits)
+        {
+            try { _rb40Self = _acc.LoadStreamKernel<FV, FV, int, int, int, int, int, int, int, int>(TiledAttention.SelfD40Rb); _shuffleOk = true; _rb40Ok = true; return _rb40Self; }
+            catch (Exception ex) when (ex is global::ILGPU.InternalCompilerException || ex.InnerException is global::ILGPU.Backends.InvalidCodeGenerationException || ex is NotSupportedException) { _rb40Ok = false; }
+        }
         if (_shuffleOk != false)
         {
             try { _tiledSelf[key] = _acc.LoadStreamKernel<FV, FV, int, int, int, int, int, int, int, int>((Action<FV, FV, int, int, int, int, int, int, int, int>)SelfShuffle[key / 2]); _shuffleOk = true; return _tiledSelf[key]!; }
@@ -1011,7 +1041,7 @@ public sealed class DiTKernels
             // One dispatch costs Nq * Nk * H * D * 4 flops: at 20k tokens that is 2.4 TFLOP, seconds on a portable kernel, and Windows kills a GPU
             // dispatch that runs past ~2 s (the browser then loses the device: DXGI_ERROR_DEVICE_HUNG). The queries are split into dispatches
             // of at most MaxAttentionPairsPerDispatch (query x key x head) each; every query's result is the same computation as in one dispatch.
-            int qpg = _shuffleOk == true ? TiledAttention.QueriesPerGroupFor(D) : TiledAttention.QueriesPerGroupSmem;
+            int qpg = TiledQueriesPerGroup(D);
             long perRow = Math.Max(1L, (long)Nk * H);
             int chunk = (int)Math.Min(Nq, Math.Max(qpg, MaxAttentionPairsPerDispatch / perRow / qpg * qpg));
             for (int r0 = 0; r0 < Nq; r0 += chunk)

@@ -364,6 +364,109 @@ public abstract partial class MLTestBase
     private static void SamplerTestModelImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> v, float a, float b) => v[i] = a * x[i] + b;
 
     /// <summary>
+    /// The register-blocked D = 40 flash kernels (TiledAttention.CrossD40Rb / SelfD40Rb, 12-09: the SD 1.x UNet's 96^2 self-attention) against a float64 host
+    /// reference, next to the D = 40 shuffle kernel they replace (DiTKernels.UseRegisterBlockedD40 off): several 128-query groups and a ragged 32-key tile (Nq 300,
+    /// Nk 333, 3 heads), self- and cross-shaped. Where the backend shuffles and a group may hold 30 KB of shared memory the register-blocked kernel must be the one
+    /// that ran (tensor cores off: CUDA's own D = 40 path is MmaAttentionWidths). GPU backends also time both at the SD 1.5 768 shape (9216 tokens, 8 heads, self): [AttnD40].
+    /// </summary>
+    [TestMethod]
+    public async Task Trellis2_FlashAttentionD40_RegisterBlocked_MatchesReference() => await RunTest(async accelerator =>
+    {
+        RequireTrellisBackend(accelerator);
+        var dk = new DiTKernels(accelerator);
+        const int D = 40;
+        if (!dk.UsesFlashAttention(D)) throw new UnsupportedTestException("no flash attention for D=40 on this backend");
+        bool saved = DiTKernels.UseRegisterBlockedD40, savedTc = DiTKernels.EnableTensorCores;
+        DiTKernels.EnableTensorCores = false;   // CUDA sm_75+ takes D = 40 on the tensor cores (MmaAttentionWidths): off, so CUDA gates the portable kernels' arithmetic too
+        var report = new List<string>();
+        try
+        {
+            foreach (bool packed in new[] { false, true })
+            {
+                const int Nq = 300, Nk = 333, H = 3;
+                int C = H * D;
+                var rng = new Random(4040 + (packed ? 1 : 0));
+                float[] Rand(int count) { var a = new float[count]; for (int i = 0; i < count; i++) a[i] = (float)(rng.NextDouble() * 4 - 2); return a; }
+                int qStride = packed ? 3 * C : C, kvStride = packed ? 3 * C : 2 * C, kOff = packed ? C : 0, vOff = packed ? 2 * C : C;
+                var qh = Rand((packed ? Math.Max(Nq, Nk) : Nq) * qStride);
+                var kvh = packed ? qh : Rand(Nk * kvStride);
+                using var qb = accelerator.Allocate1D(qh);
+                using var kvb = packed ? null : accelerator.Allocate1D(kvh);
+                var want = new double[Nq * C];
+                var p = new double[Nk];
+                double scale = 1 / Math.Sqrt(D);
+                for (int h = 0; h < H; h++)
+                    for (int i = 0; i < Nq; i++)
+                    {
+                        double mx = double.MinValue;
+                        for (int j = 0; j < Nk; j++)
+                        {
+                            double s = 0;
+                            for (int d = 0; d < D; d++) s += (double)qh[i * qStride + h * D + d] * kvh[j * kvStride + kOff + h * D + d];
+                            p[j] = s * scale; mx = Math.Max(mx, p[j]);
+                        }
+                        double sum = 0; for (int j = 0; j < Nk; j++) { p[j] = Math.Exp(p[j] - mx); sum += p[j]; }
+                        for (int d = 0; d < D; d++)
+                        {
+                            double acc = 0; for (int j = 0; j < Nk; j++) acc += p[j] * kvh[j * kvStride + vOff + h * D + d];
+                            want[i * C + h * D + d] = acc / sum;
+                        }
+                    }
+                async Task<(double err, bool rb)> Run(bool rb)
+                {
+                    DiTKernels.UseRegisterBlockedD40 = rb;
+                    using var o = accelerator.Allocate1D<float>((long)Nq * C);
+                    dk.Attention(qb.View, qStride, 0, packed ? qb.View : kvb!.View, kvStride, kOff, vOff, default, o.View, Nq, Nk, H, D);
+                    var got = await o.View.CopyToHostAsync();
+                    double e = 0;
+                    for (int i = 0; i < got.Length; i++) e = Math.Max(e, Math.Abs(got[i] - want[i]));
+                    return (e, dk.RanRegisterBlockedD40);
+                }
+                var (eOld, _) = await Run(false);
+                var (eRb, ranRb) = await Run(true);
+                bool expectRb = accelerator.MaxSharedMemoryPerGroup >= TiledAttention.SharedBytesRb40 && accelerator.WarpSize >= 8
+                                && global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffle(accelerator);
+                if (expectRb && !ranRb) throw new Exception($"the register-blocked D=40 kernel did not run on {accelerator.AcceleratorType} (shared {accelerator.MaxSharedMemoryPerGroup} B, warp {accelerator.WarpSize})");
+                if (eRb > 1e-4) throw new Exception($"register-blocked D=40 {(packed ? "self" : "cross")} max |err| {eRb:E2} (the shuffle kernel: {eOld:E2}) on {accelerator.AcceleratorType}");
+                if (eOld > 1e-4) throw new Exception($"D=40 shuffle kernel {(packed ? "self" : "cross")} max |err| {eOld:E2} on {accelerator.AcceleratorType}");
+                report.Add($"{(packed ? "self" : "cross")} rb {(ranRb ? "ran" : "not here")} {eRb:E1} (shuffle {eOld:E1})");
+            }
+            // timing at the SD 1.5 768 self-attention (9216 tokens, 8 heads of 40): GPU backends only
+            if (accelerator.AcceleratorType is AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.WebGPU)
+            {
+                const int N = 9216, H = 8; int C = H * D;
+                var big = new float[N * 3 * C];
+                var r2 = new Random(7);
+                for (int i = 0; i < big.Length; i++) big[i] = (float)(r2.NextDouble() * 2 - 1);
+                using var sb = accelerator.Allocate1D(big);
+                using var ob = accelerator.Allocate1D<float>((long)N * C);
+                async Task<double> Time(bool rb)
+                {
+                    DiTKernels.UseRegisterBlockedD40 = rb;
+                    dk.Attention(sb.View, 3 * C, 0, sb.View, 3 * C, C, 2 * C, default, ob.View, N, N, H, D);   // warm (compile)
+                    await accelerator.SynchronizeAsync();
+                    double best = double.MaxValue;
+                    for (int rep = 0; rep < 3; rep++)
+                    {
+                        var sw = System.Diagnostics.Stopwatch.StartNew();
+                        dk.Attention(sb.View, 3 * C, 0, sb.View, 3 * C, C, 2 * C, default, ob.View, N, N, H, D);
+                        await accelerator.SynchronizeAsync();
+                        best = Math.Min(best, sw.Elapsed.TotalMilliseconds);
+                    }
+                    return best;
+                }
+                double tOld = await Time(false), tRb = await Time(true);
+                double gflop = 4.0 * N * N * C / 1e9;
+                var line = $"{accelerator.AcceleratorType}: 9216 tokens x 8 heads D40 self ({gflop:F0} GFLOP): shuffle {tOld:F1} ms ({gflop / tOld:F2} TFLOP/s), register-blocked {tRb:F1} ms ({gflop / tRb:F2}); {tOld / tRb:F2}x";
+                Console.WriteLine("[AttnD40] " + line);
+                report.Add(line);
+            }
+        }
+        finally { DiTKernels.UseRegisterBlockedD40 = saved; DiTKernels.EnableTensorCores = savedTc; }
+        return "D40 flash: " + string.Join("; ", report);
+    });
+
+    /// <summary>
     /// <see cref="FlowSampler.SampleAsync"/> (a real device wait after every step: what keeps a 25 s-per-call flow from queueing all its steps in the
     /// browser) runs the same steps as <see cref="FlowSampler.Sample"/>: identical numbers, guidance + rescale included, and the sample really moved.
     /// </summary>
