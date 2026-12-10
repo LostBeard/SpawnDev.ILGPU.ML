@@ -449,6 +449,17 @@ public partial class Conv2DKernel : IDisposable
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         int, int, int, int, int, int, int, int, int, int>? _implicitGemmLargeKernel;
+    private Action<KernelConfig,
+        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+        int, int, int, int, int, int, int, int, int, int>? _implicitGemmLarge3x3Kernel;
+
+    /// <summary>
+    /// 3x3 convolutions on the large kernel take its 3x3-specialised form (Conv2DImplicitGemmLarge3x3Impl: kH = kW = 3 compile-time constants, so the im2col
+    /// decode divides by constants instead of runtime values; the same bits). 12-09: the 2060's Chrome conv ran at ~2.15 TFLOP/s against the large linear's ~3.7
+    /// on the same tile. Settable (A/B runs).
+    /// </summary>
+    public static bool UseLarge3x3Kernel = true;
 
     /// <summary>
     /// The limit for a convolution the 1x1 kernel would take (<see cref="Use1x1Kernel"/>), which skips the general kernel's im2col decode: the 32x32 kernel beats it only on the
@@ -799,10 +810,16 @@ public partial class Conv2DKernel : IDisposable
             int lgM = (outC + LgTile - 1) / LgTile, lgN = (gemmN + LgTile - 1) / LgTile;
             if (!takes1x1 && (long)lgM * lgN * batch >= LargeTileMinGroups)
             {
-                var large = _implicitGemmLargeKernel ??= _accelerator.LoadStreamKernel<
-                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                    int, int, int, int, int, int, int, int, int, int>(Conv2DImplicitGemmLargeImpl);
+                bool k3 = UseLarge3x3Kernel && kH == 3 && kW == 3;
+                var large = k3
+                    ? (_implicitGemmLarge3x3Kernel ??= _accelerator.LoadStreamKernel<
+                        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                        int, int, int, int, int, int, int, int, int, int>(Conv2DImplicitGemmLarge3x3Impl))
+                    : (_implicitGemmLargeKernel ??= _accelerator.LoadStreamKernel<
+                        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                        int, int, int, int, int, int, int, int, int, int>(Conv2DImplicitGemmLargeImpl));
                 large(new KernelConfig(new Index2D(lgM * lgN, batch), new Index2D(RbBlock * RbBlock, 1)), input, weight, bias, output,
                     inC, inH, inW, outC, Pack16(kH, kW, "kernel size"),
                     (stride << 24) | (strideW << 16) | (dilationH << 8) | dilationW,
