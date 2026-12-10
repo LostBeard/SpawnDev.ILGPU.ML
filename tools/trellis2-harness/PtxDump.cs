@@ -16,7 +16,8 @@ internal static class PtxDump
         var (ctx, accel) = Gpu.Create();
         using var _c = ctx; using var _a = accel;
         if (accel is not CudaAccelerator cuda) { Console.WriteLine("CUDA only"); return 2; }
-        var type = typeof(DiTKernels).Assembly.GetType("SpawnDev.ILGPU.ML.Trellis2." + typeName) ?? throw new ArgumentException("type " + typeName);
+        // a bare name is a Trellis2 type; a dotted one is a full type name in ML (e.g. SpawnDev.ILGPU.ML.Conv2DKernel)
+        var type = typeof(DiTKernels).Assembly.GetType(typeName.Contains('.') ? typeName : "SpawnDev.ILGPU.ML.Trellis2." + typeName) ?? throw new ArgumentException("type " + typeName);
         var method = type.GetMethod(methodName, BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic) ?? throw new ArgumentException("method " + methodName);
         var entry = EntryPointDescription.FromExplicitlyGroupedKernel(method);
         var kernel = (ILGPU.Backends.PTX.PTXCompiledKernel)cuda.Backend.Compile(entry, default);

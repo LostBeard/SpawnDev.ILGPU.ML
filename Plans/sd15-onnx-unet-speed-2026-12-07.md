@@ -223,7 +223,24 @@ floor of the fp32-accurate path is ~3x PyTorch fp16's, before any kernel ineffic
 remainder (0.32 vs ~0.2) is kernel efficiency: the conv GEMM at 6-12 useful TFLOP/s (run 25 / 26), the attention's per-head setup (run 27). Against
 PyTorch's fp32 (TF32 convs, 10-bit mantissa: below our accuracy) 0.223 s we are 1.4x.
 
-## Hardware reach (12-08, Lore's RTX 2060 = Turing sm_75)
+## 12-09: why the conv trails the linear on the same tile (FLOPs, registers, SASS)
+
+FLOPs a 768 b1 UNet call (tools: scratchpad sd15_flops.py, diffusers SD 1.5 architecture at 96^2 latent): 3x3 conv 901 GFLOP, 1x1 shortcut 41, linear
+(attention projections + GEGLU FF) 579, attention 628 (self D40 544, D80 68, D160 9). On the 2060's Chrome (5.8.61 profile): conv ~440 ms = ~2.1 TFLOP/s,
+linear + MatMul ~174 ms = ~3.3, CrossD40 ~266 ms = ~2.0. So the conv runs ~1.6x under the linear on the same 128x128 / 8x8 structure; ConvVsLinear
+(run 53) shows the same gap everywhere (CUDA 1.35x, 4070 WebGPU 1.3-1.48x), so it is the kernel, not WebGPU.
+Not occupancy: ptxas -v (harness `ptx SpawnDev.ILGPU.ML.Conv2DKernel <method> <out>`; sm_75 target): conv 122 registers, 3x3 form 119, linear 117 (all
+<= 128: 2 groups of 256 an SM). Both inner loops are 64 FFMA + 4 LDS.128 a k. The difference is the B gather: SASS IMAD 530 / other int 605 (conv) vs
+168 / 526 (linear); per k-tile each of the 8 B loads decodes (ic, ky, kx), bounds-checks 4 ways and builds a 3-term address.
+3x3 form (70322238, UseLarge3x3Kernel default on; constant divisors, same bits): -11% int instructions; run 53 (4070): CUDA ~5%, OpenCL 18-20%, WebGPU
+neutral. Lore's 2060 A/B of it (5.8.63-local.1) requested 12-09: if 11% less decode moves the 2060, the decode is its limit and the NEXT step is a
+k order of (tap, ic) instead of (ic, tap): a 16-k tile then shares one (ky, kx) when inC % 16 == 0 (every SD conv), so the bounds check + spatial
+offset become once a tile and each load is base + ic * inH * inW. Costs: a different sum order (the 64x64 kernel must take the same order to stay
+bit-identical; fp32 accuracy unchanged) and A reads at stride 9 (or a one-time [oc][tap][ic] weight copy: memory). If the 2060 is neutral, the decode
+is not its limit either (as local.17's hoist found at 4x4) and the conv lever is elsewhere (gather coalescing: each input value is read 9 times at +-1
+offsets).
+
+
 
 Every tensor-core path we have (MmaGemm, MmaAttention, its exact form) gates on CudaCaps.TensorCores = sm_80: they emit mma m16n8k16 (bf16, or f16
 for the exact form), which needs sm_80. On sm_75 none of them run. Turing has mma.sync m16n8k8 with f16 inputs and f32 accumulate (no bf16, no TF32),
