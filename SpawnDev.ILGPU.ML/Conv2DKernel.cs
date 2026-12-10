@@ -460,6 +460,17 @@ public partial class Conv2DKernel : IDisposable
     /// on the same tile. Settable (A/B runs).
     /// </summary>
     public static bool UseLarge3x3Kernel = true;
+    private Action<KernelConfig,
+        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+        int, int, int, int, int, int, int, int, int, int>? _implicitGemmLarge3x3TapMajorKernel;
+
+    /// <summary>
+    /// EXPERIMENT (12-09, default off): 3x3 convolutions with inC % 16 == 0 on the large kernel run its tap-major form (Conv2DImplicitGemmLarge3x3TapMajorImpl: a
+    /// 16-k tile shares one kernel tap, so the gather's bounds check and spatial offset are once a tile). A different sum order: not the same bits as the other
+    /// conv kernels (fp32 accuracy unchanged), so it stays off until a 2060 measurement says it is worth making the 64x64 kernel follow it.
+    /// </summary>
+    public static bool UseLarge3x3TapMajor = false;
 
     /// <summary>
     /// The limit for a convolution the 1x1 kernel would take (<see cref="Use1x1Kernel"/>), which skips the general kernel's im2col decode: the 32x32 kernel beats it only on the
@@ -811,7 +822,12 @@ public partial class Conv2DKernel : IDisposable
             if (!takes1x1 && (long)lgM * lgN * batch >= LargeTileMinGroups)
             {
                 bool k3 = UseLarge3x3Kernel && kH == 3 && kW == 3;
-                var large = k3
+                var large = k3 && UseLarge3x3TapMajor && inC % 16 == 0
+                    ? (_implicitGemmLarge3x3TapMajorKernel ??= _accelerator.LoadStreamKernel<
+                        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                        int, int, int, int, int, int, int, int, int, int>(Conv2DImplicitGemmLarge3x3TapMajorImpl))
+                    : k3
                     ? (_implicitGemmLarge3x3Kernel ??= _accelerator.LoadStreamKernel<
                         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
                         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,

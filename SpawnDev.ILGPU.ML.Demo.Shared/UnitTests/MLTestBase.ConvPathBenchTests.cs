@@ -81,8 +81,8 @@ public abstract partial class MLTestBase
                     for (int r = 0; r < 5; r++) { var sw = System.Diagnostics.Stopwatch.StartNew(); f(); await accelerator.SynchronizeAsync(); t.Add(sw.Elapsed.TotalMilliseconds); }
                     t.Sort(); return t[2];
                 }
-                bool savedPatch = Conv2DKernel.Use3x3PatchKernel, saved3x3 = Conv2DKernel.UseLarge3x3Kernel;
-                double tp, tc, tl, tg;
+                bool savedPatch = Conv2DKernel.Use3x3PatchKernel, saved3x3 = Conv2DKernel.UseLarge3x3Kernel, savedTm = Conv2DKernel.UseLarge3x3TapMajor;
+                double tp, tc, tl, tg, tt, tmErr = 0;
                 try
                 {
                     Conv2DKernel.Use3x3PatchKernel = false;
@@ -95,10 +95,18 @@ public abstract partial class MLTestBase
                     tp = Math.Min(tp, await Time(Conv));
                     Conv2DKernel.Use3x3PatchKernel = false; Conv2DKernel.UseLarge3x3Kernel = false;   // the large kernel's general form (runtime kH / kW)
                     tg = await Time(Conv); tg = Math.Min(tg, await Time(Conv));
+                    var refOut = await yc.View.CopyToHostAsync();
+                    Conv2DKernel.UseLarge3x3Kernel = true; Conv2DKernel.UseLarge3x3TapMajor = true;   // the tap-major experiment (another sum order: compared, not bitwise)
+                    tt = await Time(Conv); tt = Math.Min(tt, await Time(Conv));
+                    var tmOut = await yc.View.CopyToHostAsync();
+                    double refMax = 1e-30;
+                    for (int i = 0; i < refOut.Length; i++) { refMax = Math.Max(refMax, Math.Abs(refOut[i])); tmErr = Math.Max(tmErr, Math.Abs(tmOut[i] - refOut[i])); }
+                    tmErr /= refMax;
+                    if (!(tmErr < 1e-5)) throw new Exception($"tap-major conv {inC}->{outC} {H}^2: max |diff| / max |out| {tmErr:E2} against the (ic, tap) kernel");
                 }
-                finally { Conv2DKernel.Use3x3PatchKernel = savedPatch; Conv2DKernel.UseLarge3x3Kernel = saved3x3; }
+                finally { Conv2DKernel.Use3x3PatchKernel = savedPatch; Conv2DKernel.UseLarge3x3Kernel = saved3x3; Conv2DKernel.UseLarge3x3TapMajor = savedTm; }
                 double gflop = 2.0 * outC * K * N / 1e9;
-                lines.Add($"{inC}->{outC} {H}^2 ({gflop:F0} GFLOP): large conv {tc:F2} ms ({gflop / tc:F2} TFLOP/s; general form {tg:F2} ms), 3x3 patch conv {tp:F2} ms ({gflop / tp:F2}), "
+                lines.Add($"{inC}->{outC} {H}^2 ({gflop:F0} GFLOP): large conv {tc:F2} ms ({gflop / tc:F2} TFLOP/s; general form {tg:F2} ms; tap-major {tt:F2} ms = {gflop / tt:F2}, rel diff {tmErr:E1}), 3x3 patch conv {tp:F2} ms ({gflop / tp:F2}), "
                     + $"linear {tl:F2} ms ({gflop / tl:F2}); large/linear {tc / tl:F2}x, patch/linear {tp / tl:F2}x");
             }
         }

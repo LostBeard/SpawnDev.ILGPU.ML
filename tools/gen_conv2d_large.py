@@ -37,11 +37,16 @@ w("{")
 w(f"    /// <summary>The large kernel's output tile (channels and pixels): {T}.</summary>")
 w(f"    internal const int LgTile = {T};")
 w("")
-def kernel(name, k3):
+def kernel(name, k3, tapmajor=False):
+    # tapmajor (12-09 experiment, needs inC % 16 == 0 and a 3 x 3 kernel; the host checks): the k loop runs tap-major, k tile t = (tap t / (inC / 16), channels
+    # 16 (t % (inC / 16)) ..), so one tile shares (ky, kx): the bounds check and spatial offset are once a tile a thread and each B load is base + ic * inH * inW
+    # (the per-load (ic, ky, kx) decode was the conv's extra integer work over the linear on the same tile). A different sum order: NOT the same bits as the
+    # (ic, tap) kernels (fp32 accuracy unchanged); the weights are read at weight[oc * K + ic * 9 + tap] (stride 9 in k).
     # k3: kH = kW = 3 as compile-time constants (12-09: the im2col decode's divisions by runtime kH * kW and kW, 16 a k tile a thread, become divisions
     # by constants; the 2060's Chrome conv ran at ~2.15 TFLOP/s against the large linear's ~3.7 on the same tile). Otherwise identical: the same bits.
     w("    /// <summary>Conv2DImplicitGemmImpl with a 128 x 128 tile and 8 x 8 outputs a thread: the same parameters, the same bits (see tools/gen_conv2d_large.py)."
-      + (" Specialised for 3 x 3 kernels (kH = kW = 3 constants)." if k3 else "") + "</summary>")
+      + (" Specialised for 3 x 3 kernels (kH = kW = 3 constants)." if k3 else "")
+      + (" Tap-major k order (inC % 16 == 0): NOT the same bits as the (ic, tap) kernels." if tapmajor else "") + "</summary>")
     w(f"    private static void {name}(")
     w("        ArrayView1D<float, Stride1D.Dense> input,")
     w("        ArrayView1D<float, Stride1D.Dense> weight,")
@@ -97,17 +102,28 @@ def kernel(name, k3):
     w("            int tn = t + 1;")
     w("            if (tn < numKTiles)")
     w("            {")
-    w(f"                int kka = tn * {KB} + ak;")
-    w("                bool kaOk = kka < K;")
-    for i in range(R):
-        w(f"                {{ int oc = rowBase + ar0 + {16 * i}; pa{i} = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }}")
-    for i in range(R):
-        w("                {")
-        w(f"                    int kk = tn * {KB} + bk0 + {2 * i};")
-        w("                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;")
-        w("                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;")
-        w(f"                    pb{i} = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;")
-        w("                }")
+    if tapmajor:
+        w(f"                int icTiles = inC >> 4, tap = tn / icTiles, ic0 = (tn - tap * icTiles) << 4, ky = tap / 3, kx = tap - ky * 3;")
+        w(f"                int kka = (ic0 + ak) * 9 + tap;")
+        for i in range(R):
+            w(f"                {{ int oc = rowBase + ar0 + {16 * i}; pa{i} = oc < outC ? weight[oc * K + kka] : 0f; }}")
+        w("                int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;")
+        w("                bool bOk = bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW;")
+        w("                int inHW = inH * inW, bBase = inBatchBase + (ic0 + bk0) * inHW + iy * inW + ix;")
+        for i in range(R):
+            w(f"                pb{i} = bOk ? input[bBase + {2 * i} * inHW] : 0f;")
+    else:
+        w(f"                int kka = tn * {KB} + ak;")
+        w("                bool kaOk = kka < K;")
+        for i in range(R):
+            w(f"                {{ int oc = rowBase + ar0 + {16 * i}; pa{i} = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }}")
+        for i in range(R):
+            w("                {")
+            w(f"                    int kk = tn * {KB} + bk0 + {2 * i};")
+            w("                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;")
+            w("                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;")
+            w(f"                    pb{i} = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;")
+            w("                }")
     w("            }")
     w("            if (t < 0) continue;")
     w("")
@@ -148,6 +164,7 @@ def kernel(name, k3):
 
 kernel("Conv2DImplicitGemmLargeImpl", False)
 kernel("Conv2DImplicitGemmLarge3x3Impl", True)
+kernel("Conv2DImplicitGemmLarge3x3TapMajorImpl", True, tapmajor=True)
 w("}")
 open(sys.argv[1], "w", encoding="utf-8", newline="\n").write("\n".join(out) + "\n")
 print("wrote", sys.argv[1], len(out), "lines")
