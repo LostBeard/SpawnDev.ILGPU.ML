@@ -240,7 +240,22 @@ bit-identical; fp32 accuracy unchanged) and A reads at stride 9 (or a one-time [
 is not its limit either (as local.17's hoist found at 4x4) and the conv lever is elsewhere (gather coalescing: each input value is read 9 times at +-1
 offsets).
 
+## 12-09: register-blocked D40 attention (TiledAttention.CrossD40Rb / SelfD40Rb, e3003310)
 
+Why: the D40 shuffle kernel (4 lanes x 2 queries) issues ~40 FMAs a key a thread against ~20 scalar shared loads + 4 shuffles + 2 exps (each of a query's
+4 lanes recomputes the exp): ~1.7 FMAs a shared / shuffle op, under the ~2 Turing needs to be FMA-bound (an SM issues 2 warp FMAs a clock, 1 shared /
+shuffle). The new form: 128 queries a group (the same grid), 32-key tiles; a thread owns 4 queries x 4 keys of the scores (one 16-byte Q read + one
+16-byte K read a d for 16 FMAs; Q scaled and transposed in shared memory once a group, K transposed a tile) and 4 queries x 5 dims of the output (dims
+ct + 8 t: conflict-free V reads); the 8 lanes of a row group share the max (3 xor-shuffles a query) and pass probabilities by broadcast shuffles (4 a key)
+for P V; one exp a score. ~3.5 FMAs a shared / shuffle op. 30 KB of shared memory (Q 20 + K 5 + V 5): taken where MaxSharedMemoryPerGroup >= 30720 and
+the backend shuffles (ILGPU requests the adapter's limit: 32 KB on desktop Chrome); else the D40 shuffle / Smem kernels. DiTKernels.UseRegisterBlockedD40
+(default on; TRELLIS2_RB40=0) with its own kernel slots so a same-session flip takes effect.
+Gate: Trellis2_FlashAttentionD40_RegisterBlocked_MatchesReference (float64 oracle, Nq 300 / Nk 333 / 3 heads, self + cross, must have run where
+expected; tensor cores off so CUDA gates it) + the existing flash / fused-route oracles: runs 54-55 green. 9216 tokens x 8 heads self (109 GFLOP):
+4070 WebGPU 21.0 -> 17.1 ms (1.23x: 5.2 -> 6.4 TFLOP/s), CUDA portable 33.7 -> 18.1 ms (1.86x). The 2060 Chrome verdict: Lore, 5.8.63-local.2 (asked
+12-09, with the 3x3 conv A/B).
+
+## Hardware reach (12-08, Lore's RTX 2060 = Turing sm_75)
 
 Every tensor-core path we have (MmaGemm, MmaAttention, its exact form) gates on CudaCaps.TensorCores = sm_80: they emit mma m16n8k16 (bf16, or f16
 for the exact form), which needs sm_80. On sm_75 none of them run. Turing has mma.sync m16n8k8 with f16 inputs and f32 accumulate (no bf16, no TF32),
