@@ -508,7 +508,7 @@ public sealed class LtxPipeline : IDisposable
         for (int s = 0; s < steps; s++)
         {
             ct.ThrowIfCancellationRequested();
-            dit.Forward(lat.View, LtxSampler.Timestep(sigmas[s]), 0, v.View);
+            await dit.ForwardAsync(lat.View, LtxSampler.Timestep(sigmas[s]), 0, v.View);
             if (Preview != null)
             {
                 var xs = await lat.View.CopyToHostAsync(); var vs = await v.View.CopyToHostAsync();
@@ -713,7 +713,7 @@ public sealed class LtxPipeline : IDisposable
                 if (segs.Count > 0 && segs[^1].Timestep == tt) segs[^1] = segs[^1] with { Count = segs[^1].Count + r.Count };
                 else segs.Add(new LtxTimestepSegment(r.Start, r.Count, tt));
             }
-            dit.Forward(lat.View, segs, 0, v.View, tokenMajor: true);
+            await dit.ForwardAsync(lat.View, segs, 0, v.View, tokenMajor: true);
             StepTap?.Invoke(s, lat.View, v.View);
             if (Preview != null)
             {

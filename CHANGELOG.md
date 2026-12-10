@@ -4,6 +4,12 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **LTX-Video no longer freezes the page at large sizes** (`LtxDiT.ForwardAsync`, used by `LtxPipeline`): a whole denoise step was queued in one synchronous
+  `Forward`, and at ~25k tokens (1024x768 x 257, second pass) Chrome blocked `GPUQueue.submit` on the page thread until the GPU drained: 97% of a 148.7 s long task
+  was self time in `submit` ("Page Unresponsive"; Lore's CPU profile, RTX 2060). The async form waits for the GPU between groups of blocks in the browser
+  (`LtxDiT.BrowserYieldFlops`, default 1e12: one block a wait at that size, a few waits a step at small sizes). The same dispatches and the same bits: the LTX
+  stages test in Chrome runs it with a wait after every block, 0 of 76800 values differ.
+
 ## 5.8.63
 
 Release gate: all lanes 8363 passed, 0 failed (run 57, SpawnDev.ILGPU 5.4.69).

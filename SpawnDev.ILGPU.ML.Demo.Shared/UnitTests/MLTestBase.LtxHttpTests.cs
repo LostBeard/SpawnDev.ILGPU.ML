@@ -88,6 +88,23 @@ public abstract partial class MLTestBase
             var m = WanCompare(got, WanNpz(fx, "step0_pred").Data);
             report.Add($"DiT q8 step 0 [128, {ls[1]}, {ls[2]}, {ls[3]}] vs fp32 {m.RelRms:E2} in {sw.Elapsed.TotalSeconds:F1} s");
             ok &= m.RelRms < 0.06;
+            // ForwardAsync (12-10): a GPU wait between blocks so Chrome never blocks GPUQueue.submit on the page thread (148 s a step at ~25k tokens); forced after every
+            // block here: the same bits as Forward, and the waits really happen in the browser
+            double savedYield = LtxDiT.BrowserYieldFlops;
+            try
+            {
+                LtxDiT.BrowserYieldFlops = 1;
+                using var lOut2 = accelerator.Allocate1D<float>(lat.Length);
+                int every = dit.BlocksPerYield();
+                var swa = System.Diagnostics.Stopwatch.StartNew();
+                await dit.ForwardAsync(lIn.View, tArr[0], 0, lOut2.View);
+                var got2 = await lOut2.View.CopyToHostAsync();
+                int differ = 0;
+                for (int i = 0; i < got.Length; i++) if (BitConverter.SingleToInt32Bits(got[i]) != BitConverter.SingleToInt32Bits(got2[i])) differ++;
+                report.Add($"DiT ForwardAsync (a GPU wait every {every} block(s)) == Forward: {differ} of {got.Length} values differ, {swa.Elapsed.TotalSeconds:F1} s");
+                ok &= differ == 0 && every == 1;
+            }
+            finally { LtxDiT.BrowserYieldFlops = savedYield; }
         }
         // VAE decode
         {

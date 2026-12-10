@@ -379,6 +379,23 @@ public abstract partial class MLTestBase
         double ms = sw.Elapsed.TotalMilliseconds;
         dit.Tap = null;
         var report = new List<string>();
+        // ForwardAsync (12-10): the same dispatches, with a GPU wait between blocks in the browser so the page thread is never held (Chrome blocked GPUQueue.submit for
+        // ~148 s a step at ~25k tokens); forced after EVERY block here. It must give the same bits as Forward (on desktop it runs the same split without the waits).
+        double savedYield = LtxDiT.BrowserYieldFlops;
+        try
+        {
+            LtxDiT.BrowserYieldFlops = 1;
+            using var lOut2 = accelerator.Allocate1D<float>(lat.Length);
+            int every = dit.BlocksPerYield();
+            await dit.ForwardAsync(lIn.View, tArr[0], 0, lOut2.View);
+            var got2 = await lOut2.View.CopyToHostAsync();
+            int differ = 0;
+            for (int i = 0; i < got.Length; i++) if (BitConverter.SingleToInt32Bits(got[i]) != BitConverter.SingleToInt32Bits(got2[i])) differ++;
+            if (differ != 0) throw new Exception($"ForwardAsync differs from Forward in {differ} of {got.Length} values (waits every {every} blocks) on {accelerator.AcceleratorType}");
+            if (OperatingSystem.IsBrowser() && every != 1) throw new Exception($"in the browser a 1-flop budget must wait after every block, got every {every}");
+            report.Add($"ForwardAsync == Forward bitwise ({(every > 0 ? $"a GPU wait every {every} block(s)" : "no waits off the browser")})");
+        }
+        finally { LtxDiT.BrowserYieldFlops = savedYield; }
         // two references on the same inputs: the exact math (float32 on the same bf16 weights) and the pipeline as it runs (bf16 activations, which is itself far from the exact math here)
         double[] worst = new double[2];
         foreach (var (idx, tag, file) in new[] { (0, "fp32 reference", $"dit_{fixtureTag}_fp32.npz"), (1, "bf16 reference", $"dit_{fixtureTag}.npz") })

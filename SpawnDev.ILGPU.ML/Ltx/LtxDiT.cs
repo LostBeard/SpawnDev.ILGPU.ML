@@ -186,6 +186,53 @@ public sealed class LtxDiT : IDisposable
     /// </summary>
     public void Forward(FV latent, IReadOnlyList<LtxTimestepSegment> segments, int slot, FV o, bool tokenMajor = false)
     {
+        var seg = ForwardBegin(latent, segments, slot, tokenMajor);
+        for (int b = 0; b < _blocks; b++) ForwardBlock(b, seg, segments, slot);
+        ForwardEnd(seg, segments, o, tokenMajor);
+    }
+
+    /// <summary>
+    /// <see cref="Forward(FV, double, int, FV)"/> for async callers: in the browser it waits for the GPU between groups of blocks (<see cref="BrowserYieldFlops"/>), so the page
+    /// thread is never held. 12-10 (Lore, Chrome on an RTX 2060, LTX 1024x768 x 257, ~25k tokens): a step queued in one synchronous Forward made Chrome block GPUQueue.submit
+    /// on the page thread until the GPU drained (97% of a 148.7 s long task was self time in submit; "Page Unresponsive"). The same dispatches, the same results.
+    /// </summary>
+    public Task ForwardAsync(FV latent, double t, int slot, FV o) => ForwardAsync(latent, new[] { new LtxTimestepSegment(0, _n, t) }, slot, o);
+
+    /// <summary>The async form of <see cref="Forward(FV, IReadOnlyList{LtxTimestepSegment}, int, FV, bool)"/> (see <see cref="ForwardAsync(FV, double, int, FV)"/>).</summary>
+    public async Task ForwardAsync(FV latent, IReadOnlyList<LtxTimestepSegment> segments, int slot, FV o, bool tokenMajor = false)
+    {
+        var seg = ForwardBegin(latent, segments, slot, tokenMajor);
+        int every = BlocksPerYield();
+        for (int b = 0; b < _blocks; b++)
+        {
+            ForwardBlock(b, seg, segments, slot);
+            if (every > 0 && (b + 1) % every == 0 && b + 1 < _blocks) await _acc.SynchronizeAsync();
+        }
+        ForwardEnd(seg, segments, o, tokenMajor);
+    }
+
+    /// <summary>
+    /// Browser: the GPU work (flops) <see cref="ForwardAsync(FV, double, int, FV)"/> queues between two waits (default 1e12: about a quarter of a second on an RTX 2060 in Chrome).
+    /// 0 or less: never wait inside a step (the caller's per-step drain only).
+    /// </summary>
+    public static double BrowserYieldFlops { get; set; } = 1e12;
+
+    /// <summary>Blocks queued between two waits in the browser (0 = no waits inside a step): enough blocks for <see cref="BrowserYieldFlops"/>, at least one.</summary>
+    internal int BlocksPerYield()
+    {
+        if (!OperatingSystem.IsBrowser() || BrowserYieldFlops <= 0) return 0;
+        double n = _n, c = _dim;
+        double perBlock = 4.0 * n * n * c                                   // self-attention (QK^T + PV)
+                        + 2.0 * n * (5.0 * c * c + 2.0 * c * _ffn)            // qkv, o, cross q / o, feed-forward
+                        + 4.0 * n * _textLen * c;                             // cross-attention
+        return (int)Math.Clamp(Math.Floor(BrowserYieldFlops / perBlock), 1, _blocks);
+    }
+
+    private FV Rows(FV v, IReadOnlyList<LtxTimestepSegment> segments, int i) => v.SubView((long)segments[i].Start * _dim, (long)segments[i].Count * _dim);
+
+    /// <summary>Forward up to the first block: checks, the time embeddings, the patch projection. Returns the runs' buffers.</summary>
+    private SegmentBuffers[] ForwardBegin(FV latent, IReadOnlyList<LtxTimestepSegment> segments, int slot, bool tokenMajor)
+    {
         if (_n == 0) throw new InvalidOperationException("SetGrid or SetPositions must be called before Forward");
         if (_textEmb[slot].Length == 0) throw new InvalidOperationException($"SetContext({slot}) must be called before Forward");
         int N = _n, C = _dim, H = _heads, D = _headDim, L = _rows[slot];
@@ -198,55 +245,63 @@ public sealed class LtxDiT : IDisposable
         Tap?.Invoke("time_embedding", seg[0].E, C);
         Tap?.Invoke("time_projection", seg[0].E0, 6 * C);
         Tap?.Invoke("text_embedding", _textEmb[slot], L * C);
-        FV Rows(FV v, int i) => v.SubView((long)segments[i].Start * C, (long)segments[i].Count * C);
 
         // tokens: [128, N] -> [N, 128], then the patch projection (a linear layer)
         if (!tokenMajor) _k.Transpose(latent, _tokens, _inCh, N);
         _mat.Linear(_k, tokenMajor ? latent : _tokens, "patch_embedding.weight", _w.BF16("patch_embedding.bias"), _hid, N, _inCh, C);
         Tap?.Invoke("patch_embedding", _hid, N * C);
+        return seg;
+    }
 
-        for (int b = 0; b < _blocks; b++)
-        {
-            string p = $"blocks.{b}.";
-            for (int i = 0; i < seg.Length; i++)
-                _k.AddBf16(_w.BF16(p + "modulation"), seg[i].E0, seg[i].Mod, 6 * C);   // scale_shift_table + temb: shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp
+    /// <summary>Transformer block <paramref name="b"/> (self-attention, cross-attention, feed-forward; a command buffer each in the browser).</summary>
+    private void ForwardBlock(int b, SegmentBuffers[] seg, IReadOnlyList<LtxTimestepSegment> segments, int slot)
+    {
+        int N = _n, C = _dim, H = _heads, D = _headDim, L = _rows[slot];
+        string p = $"blocks.{b}.";
+        for (int i = 0; i < seg.Length; i++)
+            _k.AddBf16(_w.BF16(p + "modulation"), seg[i].E0, seg[i].Mod, 6 * C);   // scale_shift_table + temb: shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp
 
-            // self attention
-            for (int i = 0; i < seg.Length; i++) _lk.RmsNormModulate(Rows(_hid, i), Rows(_hn, i), seg[i].Mod, 0 * C, 1 * C, segments[i].Count, C, 1e-6f);
-            _mat.Linear(_k, _hn, p + "self_attn.qkv.weight", _w.BF16(p + "self_attn.qkv.bias"), _qkv, N, C, 3 * C);
-            _wk.RowRmsNorm(_qkv, _w.BF16(p + "self_attn.norm_q.weight"), N, 3 * C, 0 * C, C, 1e-5f);
-            _wk.RowRmsNorm(_qkv, _w.BF16(p + "self_attn.norm_k.weight"), N, 3 * C, 1 * C, C, 1e-5f);
-            _wk.RopeApply(_qkv, _phases!.View, N, 3 * C, 0 * C, 1, C);          // the rotation runs over the whole q / k vector: one "head" of width C
-            _wk.RopeApply(_qkv, _phases.View, N, 3 * C, 1 * C, 1, C);
-            _k.Attention(_qkv, 3 * C, 0, _qkv, 3 * C, 1 * C, 2 * C, _scores, _attn, N, N, H, D);
-            _mat.Linear(_k, _attn, p + "self_attn.o.weight", _w.BF16(p + "self_attn.o.bias"), _proj, N, C, C);
-            for (int i = 0; i < seg.Length; i++) _k.GateResidual(Rows(_hid, i), Rows(_proj, i), seg[i].Mod, 2 * C, segments[i].Count * C, C);
-            _acc.Submit();   // browser: a command buffer per block third (DeviceSync.Submit: Windows resets a GPU whose one submission runs past ~2 s; a whole
-                             // step at 704x480 x 121 (5,280 tokens) hung an RTX 2060 in Chrome, Lore 12-07)
+        // self attention
+        for (int i = 0; i < seg.Length; i++) _lk.RmsNormModulate(Rows(_hid, segments, i), Rows(_hn, segments, i), seg[i].Mod, 0 * C, 1 * C, segments[i].Count, C, 1e-6f);
+        _mat.Linear(_k, _hn, p + "self_attn.qkv.weight", _w.BF16(p + "self_attn.qkv.bias"), _qkv, N, C, 3 * C);
+        _wk.RowRmsNorm(_qkv, _w.BF16(p + "self_attn.norm_q.weight"), N, 3 * C, 0 * C, C, 1e-5f);
+        _wk.RowRmsNorm(_qkv, _w.BF16(p + "self_attn.norm_k.weight"), N, 3 * C, 1 * C, C, 1e-5f);
+        _wk.RopeApply(_qkv, _phases!.View, N, 3 * C, 0 * C, 1, C);          // the rotation runs over the whole q / k vector: one "head" of width C
+        _wk.RopeApply(_qkv, _phases.View, N, 3 * C, 1 * C, 1, C);
+        _k.Attention(_qkv, 3 * C, 0, _qkv, 3 * C, 1 * C, 2 * C, _scores, _attn, N, N, H, D);
+        _mat.Linear(_k, _attn, p + "self_attn.o.weight", _w.BF16(p + "self_attn.o.bias"), _proj, N, C, C);
+        for (int i = 0; i < seg.Length; i++) _k.GateResidual(Rows(_hid, segments, i), Rows(_proj, segments, i), seg[i].Mod, 2 * C, segments[i].Count * C, C);
+        _acc.Submit();   // browser: a command buffer per block third (DeviceSync.Submit: Windows resets a GPU whose one submission runs past ~2 s; a whole
+                         // step at 704x480 x 121 (5,280 tokens) hung an RTX 2060 in Chrome, Lore 12-07)
 
-            // cross attention: on the raw residual stream (no norm, no modulation, no RoPE), plain residual
-            _mat.Linear(_k, _hid, p + "cross_attn.q.weight", _w.BF16(p + "cross_attn.q.bias"), _q, N, C, C);
-            _wk.RowRmsNorm(_q, _w.BF16(p + "cross_attn.norm_q.weight"), N, C, 0, C, 1e-5f);
-            _k.Attention(_q, C, 0, _crossKv[slot][b], 2 * C, 0, C, _scores, _attn, N, L, H, D);
-            _mat.Linear(_k, _attn, p + "cross_attn.o.weight", _w.BF16(p + "cross_attn.o.bias"), _proj, N, C, C);
-            _k.GateResidual(_hid, _proj, default, -1, N * C, C);
-            _acc.Submit();
+        // cross attention: on the raw residual stream (no norm, no modulation, no RoPE), plain residual
+        _mat.Linear(_k, _hid, p + "cross_attn.q.weight", _w.BF16(p + "cross_attn.q.bias"), _q, N, C, C);
+        _wk.RowRmsNorm(_q, _w.BF16(p + "cross_attn.norm_q.weight"), N, C, 0, C, 1e-5f);
+        _k.Attention(_q, C, 0, _crossKv[slot][b], 2 * C, 0, C, _scores, _attn, N, L, H, D);
+        _mat.Linear(_k, _attn, p + "cross_attn.o.weight", _w.BF16(p + "cross_attn.o.bias"), _proj, N, C, C);
+        _k.GateResidual(_hid, _proj, default, -1, N * C, C);
+        _acc.Submit();
 
-            // feed forward
-            for (int i = 0; i < seg.Length; i++) _lk.RmsNormModulate(Rows(_hid, i), Rows(_hn, i), seg[i].Mod, 3 * C, 4 * C, segments[i].Count, C, 1e-6f);
-            _mat.Linear(_k, _hn, p + "ffn.0.weight", _w.BF16(p + "ffn.0.bias"), _mlp, N, C, _ffn, DiTKernels.Act.GeluTanh);
-            _mat.Linear(_k, _mlp, p + "ffn.2.weight", _w.BF16(p + "ffn.2.bias"), _proj, N, _ffn, C);
-            for (int i = 0; i < seg.Length; i++) _k.GateResidual(Rows(_hid, i), Rows(_proj, i), seg[i].Mod, 5 * C, segments[i].Count * C, C);
-            _acc.Submit();
+        // feed forward
+        for (int i = 0; i < seg.Length; i++) _lk.RmsNormModulate(Rows(_hid, segments, i), Rows(_hn, segments, i), seg[i].Mod, 3 * C, 4 * C, segments[i].Count, C, 1e-6f);
+        _mat.Linear(_k, _hn, p + "ffn.0.weight", _w.BF16(p + "ffn.0.bias"), _mlp, N, C, _ffn, DiTKernels.Act.GeluTanh);
+        _mat.Linear(_k, _mlp, p + "ffn.2.weight", _w.BF16(p + "ffn.2.bias"), _proj, N, _ffn, C);
+        for (int i = 0; i < seg.Length; i++) _k.GateResidual(Rows(_hid, segments, i), Rows(_proj, segments, i), seg[i].Mod, 5 * C, segments[i].Count * C, C);
+        _acc.Submit();
 
-            if (Tap != null && Array.IndexOf(TapBlocks, b) >= 0) Tap($"block_{b}", _hid, N * C);
-        }
+        if (Tap != null && Array.IndexOf(TapBlocks, b) >= 0) Tap($"block_{b}", _hid, N * C);
+    }
+
+    /// <summary>Forward after the last block: the modulated head and the output projection.</summary>
+    private void ForwardEnd(SegmentBuffers[] seg, IReadOnlyList<LtxTimestepSegment> segments, FV o, bool tokenMajor)
+    {
+        int N = _n, C = _dim;
 
         // head: LayerNorm (no affine) modulated by (scale_shift_table + e): shift = row 0, scale = row 1, then the output projection
         for (int i = 0; i < seg.Length; i++)
         {
             _wk.AddBroadcastBf16(_w.BF16("head.modulation"), seg[i].E, seg[i].Hm, 2 * C, C);
-            _k.LayerNormModulate(Rows(_hid, i), Rows(_hn, i), seg[i].Hm, 0, C, segments[i].Count, C, 1e-6f);
+            _k.LayerNormModulate(Rows(_hid, segments, i), Rows(_hn, segments, i), seg[i].Hm, 0, C, segments[i].Count, C, 1e-6f);
         }
         var head = tokenMajor ? o : _headOut;
         _mat.Linear(_k, _hn, "head.head.weight", _w.BF16("head.head.bias"), head, N, C, _outCh);
