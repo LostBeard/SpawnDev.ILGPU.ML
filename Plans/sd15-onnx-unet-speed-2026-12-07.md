@@ -316,6 +316,16 @@ Page yields (GraphExecutor.BrowserYieldMs 200), Lore, cold visit (store cleared)
 IL -> WGSL generation (ILGPU: compile off the page thread or yield inside codegen; asked Data). Warm (next page load): UNet first call 7.8 s (run 1.8 + read 6.0),
 KSampler 41.4 s: the ~6 s read is pipeline creation, which the warm-up (PrecompileStoredShadersAsync) targets: Lore's A/B pending.
 
+## 12-11: the first UNet call's ~5.5 s GPU wait: pipelines built inside the queue (3b654760, dde56692)
+
+Lore's Chrome trace of call 1 (warm store, pipelines prebuilt): ~5.5 s in nine GPU-process HandleDawnCommands batches (130-1,026 ms; call 2: max 22 ms), one per heavy
+kernel. Cause (Data): explicitly grouped kernels loaded without a KernelSpecialization compile @workgroup_size(64); every 256-thread dispatch patched the WGSL into
+text nobody prebuilt, so its pipeline (Tint -> HLSL -> DXC) was built inside the queue, and stored / prebuilt / precompiled shaders were never used. Fix: every
+heavy explicitly grouped load specialized at 256; build-time precompile with GroupSize = 256 (SpawnDev.ILGPU 5.4.72-local.4, Embedded in ML's DLLs).
+MEASURED (Lore, 2060 Chrome, warm store, new pages, 5.8.65-local.5): UNet call 1 7.2-7.5 s -> 2.2 s (read 5.2-5.6 -> 0.5 s); CLIP first run ~4.5 -> 0.9 s; KSampler
+40.0-40.8 -> 35.9 s (-11%); worst page block 1.75 s. Left in call 1: the host's first-time run (~1.7 s vs ~0.25 steady: bind groups / first lookups).
+Cold visit (cache key changed once): CLIP 8.8 s, UNet#1 10.8 s; the build-time precompiled shaders (dde56692) remove most of that generation.
+
 ## Hardware reach (12-08, Lore's RTX 2060 = Turing sm_75)
 
 Every tensor-core path we have (MmaGemm, MmaAttention, its exact form) gates on CudaCaps.TensorCores = sm_80: they emit mma m16n8k16 (bf16, or f16

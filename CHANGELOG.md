@@ -4,6 +4,12 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **SD 1.5 in Chrome: the first UNet call 7.2-7.5 s -> 2.2 s, a 20-step run -11%** (RTX 2060, Lore): the heavy explicitly grouped kernels (large conv / linear /
+  matmul, tiled attention) load with `KernelSpecialization(256)`, so their WGSL is the one dispatched (before, each 256-thread dispatch patched a @workgroup_size(64)
+  shader and built its pipeline inside the queue: nine GPU-process stalls, ~5.5 s), and their WGSL is precompiled at build time and embedded in the DLLs
+  (`[PrecompiledKernel(..., GroupSize = 256)]`, SpawnDev.ILGPU's Embedded packaging: a cold page generates none of them). `ShaderCacheStore.WarmOnceAsync` prebuilds
+  the stored / embedded pipelines before the first run.
+
 - **Cold first runs give the browser page turns** (`GraphExecutor.BrowserYieldMs`, 200 ms): `RunAsync` hands the page a 1 ms timer between nodes once that much host time
   has passed (never inside a capture). A cold first run generates each node's kernels synchronously inside it: SD 1.5's first UNet call blocked Chrome's page 8.2 s,
   CLIP's 4.8 s (Lore). A warm run rarely reaches it. Outputs unchanged (a yield at every node vs none: bitwise, Chrome).
