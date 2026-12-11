@@ -460,6 +460,14 @@ public partial class Conv2DKernel : IDisposable
     /// on the same tile. Settable (A/B runs).
     /// </summary>
     public static bool UseLarge3x3Kernel = true;
+
+    // Loaded with the group size it always dispatches with (12-11, Data / Lore's Chrome trace): an explicitly grouped kernel loaded without a KernelSpecialization
+    // compiles @workgroup_size(64) and every 256-thread dispatch patches the WGSL into text nobody prebuilt, so its first dispatch built a pipeline inside the
+    // queue (SD 1.5's first UNet call: nine GPU-process stalls, ~5.5 s) and the stored / precompiled shaders were never used. Specialized, the WGSL is
+    // generated at 256 and the dispatch's patch is a no-op.
+    // Every 256-thread conv kernel loads with it, not only the large ones: a specialized and an unspecialized kernel round differently on WebGPU (12-11, run 83:
+    // the 128x128 kernel 6e-7 relative off the 64x64 one), and the tile kernels must stay bit for bit (a device's tile choice must not change the result).
+    private static readonly KernelSpecialization LargeSpec = new(RbBlock * RbBlock, null);
     private Action<KernelConfig,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
@@ -798,7 +806,7 @@ public partial class Conv2DKernel : IDisposable
                 var small = _implicitGemmSmallKernel ??= _accelerator.LoadStreamKernel<
                     ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
                     ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                    int, int, int, int, int, int, int, int, int, int>(Conv2DImplicitGemmSmallImpl);
+                    int, int, int, int, int, int, int, int, int, int>(Conv2DImplicitGemmSmallImpl, LargeSpec);
                 int smM = (outC + SmTile - 1) / SmTile, smN = (gemmN + SmTile - 1) / SmTile;
                 small(new KernelConfig(new Index2D(smM * smN, batch), new Index2D(RbBlock * RbBlock, 1)), input, weight, bias, output,
                     inC, inH, inW, outC, Pack16(kH, kW, "kernel size"),
@@ -813,7 +821,7 @@ public partial class Conv2DKernel : IDisposable
                 var patchK = _patch3x3Kernel ??= _accelerator.LoadStreamKernel<
                     ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
                     ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                    int, int, int, int, int, int, int, int, int>(Conv2D3x3PatchImpl);
+                    int, int, int, int, int, int, int, int, int>(Conv2D3x3PatchImpl, LargeSpec);
                 patchK(new KernelConfig(new Index2D(cTiles * tilesW * tilesH, batch), new Index2D(RbBlock * RbBlock, 1)), input, weight, bias, output,
                     inC, inH, inW, outC, Pack16(padTop, padLeft, "begin pads"), outH, outW, tilesW * tilesH, ConvActPack(tilesW, activation));
                 return;
@@ -826,16 +834,16 @@ public partial class Conv2DKernel : IDisposable
                     ? (_implicitGemmLarge3x3TapMajorKernel ??= _accelerator.LoadStreamKernel<
                         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
                         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                        int, int, int, int, int, int, int, int, int, int>(Conv2DImplicitGemmLarge3x3TapMajorImpl))
+                        int, int, int, int, int, int, int, int, int, int>(Conv2DImplicitGemmLarge3x3TapMajorImpl, LargeSpec))
                     : k3
                     ? (_implicitGemmLarge3x3Kernel ??= _accelerator.LoadStreamKernel<
                         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
                         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                        int, int, int, int, int, int, int, int, int, int>(Conv2DImplicitGemmLarge3x3Impl))
+                        int, int, int, int, int, int, int, int, int, int>(Conv2DImplicitGemmLarge3x3Impl, LargeSpec))
                     : (_implicitGemmLargeKernel ??= _accelerator.LoadStreamKernel<
                         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
                         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                        int, int, int, int, int, int, int, int, int, int>(Conv2DImplicitGemmLargeImpl));
+                        int, int, int, int, int, int, int, int, int, int>(Conv2DImplicitGemmLargeImpl, LargeSpec));
                 // split-K where the grid cannot fill the GPU (not the tap-major experiment, not inside a capture: the scratch may need to grow)
                 int numKTilesL = (inC * kH * kW + 15) / 16;
                 long groupsL = (long)lgM * lgN * batch;
@@ -859,11 +867,11 @@ public partial class Conv2DKernel : IDisposable
                                 ? (_implicitGemmLarge3x3SplitKKernel ??= _accelerator.LoadStreamKernel<
                                     ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
                                     ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                                    int, int, int, int, int, int, int, int, int, int>(Conv2DImplicitGemmLarge3x3SplitKImpl))
+                                    int, int, int, int, int, int, int, int, int, int>(Conv2DImplicitGemmLarge3x3SplitKImpl, LargeSpec))
                                 : (_implicitGemmLargeSplitKKernel ??= _accelerator.LoadStreamKernel<
                                     ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
                                     ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                                    int, int, int, int, int, int, int, int, int, int>(Conv2DImplicitGemmLargeSplitKImpl));
+                                    int, int, int, int, int, int, int, int, int, int>(Conv2DImplicitGemmLargeSplitKImpl, LargeSpec));
                             var partial = _splitScratch!.View.SubView(0, need);
                             splitK(new KernelConfig(new Index2D(lgM * lgN * S, batch), new Index2D(RbBlock * RbBlock, 1)), input, weight, bias, partial,
                                 inC, inH, inW, outC, Pack16(kH, kW, "kernel size"),
@@ -887,11 +895,11 @@ public partial class Conv2DKernel : IDisposable
                 ? (_implicitGemm1x1Kernel ??= _accelerator.LoadStreamKernel<
                     ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
                     ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                    int, int, int, int, int, int, int, int, int, int>(Conv2D1x1GemmImpl))
+                    int, int, int, int, int, int, int, int, int, int>(Conv2D1x1GemmImpl, LargeSpec))
                 : (_implicitGemmKernel ??= _accelerator.LoadStreamKernel<
                     ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
                     ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                    int, int, int, int, int, int, int, int, int, int>(Conv2DImplicitGemmImpl));
+                    int, int, int, int, int, int, int, int, int, int>(Conv2DImplicitGemmImpl, LargeSpec));
             int numTilesM = (outC + RbTile - 1) / RbTile;
             int numTilesN = (gemmN + RbTile - 1) / RbTile;
             var cfg = new KernelConfig(

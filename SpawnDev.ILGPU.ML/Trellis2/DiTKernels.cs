@@ -749,6 +749,11 @@ public sealed class DiTKernels
     public static bool UseRegisterBlockedD40 = Environment.GetEnvironmentVariable("TRELLIS2_RB40") != "0";
     /// <summary>Null until the first D = 40 attention: whether the register-blocked D = 40 kernels run here.</summary>
     private bool? _rb40Ok;
+    // Loaded with the group size it always dispatches with (12-11, Data / Lore's Chrome trace): an explicitly grouped kernel loaded without a KernelSpecialization
+    // compiles @workgroup_size(64) and every 256-thread dispatch patches the WGSL into text nobody prebuilt, so its first dispatch built a pipeline inside the
+    // queue (SD 1.5's first UNet call: nine GPU-process stalls, ~5.5 s) and the stored / precompiled shaders were never used. Specialized, the WGSL is
+    // generated at 256 and the dispatch's patch is a no-op.
+    private static readonly KernelSpecialization TiledSpec = new(TiledAttention.Threads, null);
     private Action<KernelConfig, FV, FV, FV, int, int, int, int, int, int, int, int>? _rb40Cross;   // own slots: flipping UseRegisterBlockedD40 takes effect on the next call
     private Action<KernelConfig, FV, FV, int, int, int, int, int, int, int, int>? _rb40Self;
     private const int Rb40Index = 4;   // TiledWidths index of D = 40
@@ -821,15 +826,15 @@ public sealed class DiTKernels
         if (_acc.WarpSize < TiledAttention.LanesPerQuery || !global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffle(_acc)) _shuffleOk = false;   // a fixed warp whose lanes exchange values (not WebGPU without subgroups)
         if (_shuffleOk != false && key / 2 == Rb40Index && Rb40Fits)
         {
-            try { _rb40Cross = _acc.LoadStreamKernel<FV, FV, FV, int, int, int, int, int, int, int, int>(TiledAttention.CrossD40Rb); _shuffleOk = true; _rb40Ok = true; return _rb40Cross; }
+            try { _rb40Cross = _acc.LoadStreamKernel<FV, FV, FV, int, int, int, int, int, int, int, int>(TiledAttention.CrossD40Rb, TiledSpec); _shuffleOk = true; _rb40Ok = true; return _rb40Cross; }
             catch (Exception ex) when (ex is global::ILGPU.InternalCompilerException || ex.InnerException is global::ILGPU.Backends.InvalidCodeGenerationException || ex is NotSupportedException) { _rb40Ok = false; }
         }
         if (_shuffleOk != false)
         {
-            try { _tiledCross[key] = _acc.LoadStreamKernel<FV, FV, FV, int, int, int, int, int, int, int, int>((Action<FV, FV, FV, int, int, int, int, int, int, int, int>)CrossShuffle[key / 2]); _shuffleOk = true; return _tiledCross[key]!; }
+            try { _tiledCross[key] = _acc.LoadStreamKernel<FV, FV, FV, int, int, int, int, int, int, int, int>((Action<FV, FV, FV, int, int, int, int, int, int, int, int>)CrossShuffle[key / 2], TiledSpec); _shuffleOk = true; return _tiledCross[key]!; }
             catch (Exception ex) when (ex is global::ILGPU.InternalCompilerException || ex.InnerException is global::ILGPU.Backends.InvalidCodeGenerationException || ex is NotSupportedException) { _shuffleOk = false; }
         }
-        return _tiledCross[key] = _acc.LoadStreamKernel<FV, FV, FV, int, int, int, int, int, int, int, int>((Action<FV, FV, FV, int, int, int, int, int, int, int, int>)CrossSmem[key / 2]);
+        return _tiledCross[key] = _acc.LoadStreamKernel<FV, FV, FV, int, int, int, int, int, int, int, int>((Action<FV, FV, FV, int, int, int, int, int, int, int, int>)CrossSmem[key / 2], TiledSpec);
     }
     private Action<KernelConfig, FV, FV, int, int, int, int, int, int, int, int> SelfKernel(int key)
     {
@@ -838,15 +843,15 @@ public sealed class DiTKernels
         if (_acc.WarpSize < TiledAttention.LanesPerQuery || !global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffle(_acc)) _shuffleOk = false;   // a fixed warp whose lanes exchange values (not WebGPU without subgroups)
         if (_shuffleOk != false && key / 2 == Rb40Index && Rb40Fits)
         {
-            try { _rb40Self = _acc.LoadStreamKernel<FV, FV, int, int, int, int, int, int, int, int>(TiledAttention.SelfD40Rb); _shuffleOk = true; _rb40Ok = true; return _rb40Self; }
+            try { _rb40Self = _acc.LoadStreamKernel<FV, FV, int, int, int, int, int, int, int, int>(TiledAttention.SelfD40Rb, TiledSpec); _shuffleOk = true; _rb40Ok = true; return _rb40Self; }
             catch (Exception ex) when (ex is global::ILGPU.InternalCompilerException || ex.InnerException is global::ILGPU.Backends.InvalidCodeGenerationException || ex is NotSupportedException) { _rb40Ok = false; }
         }
         if (_shuffleOk != false)
         {
-            try { _tiledSelf[key] = _acc.LoadStreamKernel<FV, FV, int, int, int, int, int, int, int, int>((Action<FV, FV, int, int, int, int, int, int, int, int>)SelfShuffle[key / 2]); _shuffleOk = true; return _tiledSelf[key]!; }
+            try { _tiledSelf[key] = _acc.LoadStreamKernel<FV, FV, int, int, int, int, int, int, int, int>((Action<FV, FV, int, int, int, int, int, int, int, int>)SelfShuffle[key / 2], TiledSpec); _shuffleOk = true; return _tiledSelf[key]!; }
             catch (Exception ex) when (ex is global::ILGPU.InternalCompilerException || ex.InnerException is global::ILGPU.Backends.InvalidCodeGenerationException || ex is NotSupportedException) { _shuffleOk = false; }
         }
-        return _tiledSelf[key] = _acc.LoadStreamKernel<FV, FV, int, int, int, int, int, int, int, int>((Action<FV, FV, int, int, int, int, int, int, int, int>)SelfSmem[key / 2]);
+        return _tiledSelf[key] = _acc.LoadStreamKernel<FV, FV, int, int, int, int, int, int, int, int>((Action<FV, FV, int, int, int, int, int, int, int, int>)SelfSmem[key / 2], TiledSpec);
     }
 
     // The exact tensor-core kernels' inputs (MmaAttention.KernelExact / KernelExactBias): the keys' mean (when CenterAttentionKeys), the largest |value| of q,
@@ -1089,10 +1094,10 @@ public sealed class DiTKernels
         if (_acc.WarpSize < TiledAttention.LanesPerQuery || !global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffle(_acc)) _shuffleOk = false;
         if (_shuffleOk != false)
         {
-            try { _biasCross = _acc.LoadStreamKernel<FV, FV, FV, FV, int, int, int, int, int, int, int, int, int, int>(TiledAttention.CrossD128Bias); _shuffleOk = true; return _biasCross; }
+            try { _biasCross = _acc.LoadStreamKernel<FV, FV, FV, FV, int, int, int, int, int, int, int, int, int, int>(TiledAttention.CrossD128Bias, TiledSpec); _shuffleOk = true; return _biasCross; }
             catch (Exception ex) when (ex is global::ILGPU.InternalCompilerException || ex.InnerException is global::ILGPU.Backends.InvalidCodeGenerationException || ex is NotSupportedException) { _shuffleOk = false; }
         }
-        return _biasCross = _acc.LoadStreamKernel<FV, FV, FV, FV, int, int, int, int, int, int, int, int, int, int>(TiledAttention.CrossD128BiasSmem);
+        return _biasCross = _acc.LoadStreamKernel<FV, FV, FV, FV, int, int, int, int, int, int, int, int, int, int>(TiledAttention.CrossD128BiasSmem, TiledSpec);
     }
     private Action<KernelConfig, FV, FV, FV, int, int, int, int, int, int, int, int, int, int> BiasSelfKernel()
     {
@@ -1100,10 +1105,10 @@ public sealed class DiTKernels
         if (_acc.WarpSize < TiledAttention.LanesPerQuery || !global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffle(_acc)) _shuffleOk = false;
         if (_shuffleOk != false)
         {
-            try { _biasSelf = _acc.LoadStreamKernel<FV, FV, FV, int, int, int, int, int, int, int, int, int, int>(TiledAttention.SelfD128Bias); _shuffleOk = true; return _biasSelf; }
+            try { _biasSelf = _acc.LoadStreamKernel<FV, FV, FV, int, int, int, int, int, int, int, int, int, int>(TiledAttention.SelfD128Bias, TiledSpec); _shuffleOk = true; return _biasSelf; }
             catch (Exception ex) when (ex is global::ILGPU.InternalCompilerException || ex.InnerException is global::ILGPU.Backends.InvalidCodeGenerationException || ex is NotSupportedException) { _shuffleOk = false; }
         }
-        return _biasSelf = _acc.LoadStreamKernel<FV, FV, FV, int, int, int, int, int, int, int, int, int, int>(TiledAttention.SelfD128BiasSmem);
+        return _biasSelf = _acc.LoadStreamKernel<FV, FV, FV, int, int, int, int, int, int, int, int, int, int>(TiledAttention.SelfD128BiasSmem, TiledSpec);
     }
 
     private Action<Index1D, FV, FV, int, int>? _scoreBias;

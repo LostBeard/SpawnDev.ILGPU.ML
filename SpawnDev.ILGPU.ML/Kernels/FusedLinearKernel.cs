@@ -27,6 +27,11 @@ public partial class FusedLinearKernel : IDisposable
     // Register-blocked tile geometry — must match RegisterBlockedMatMul (BLOCK=16 → 256-thread group,
     // REG=4 per thread, 64×64 output tile). Kept in sync so the fused GEMM has identical launch shape.
     private const int RbBlock = 16;
+    // Loaded with the group size it always dispatches with (12-11, Data / Lore's Chrome trace): an explicitly grouped kernel loaded without a KernelSpecialization
+    // compiles @workgroup_size(64) and every 256-thread dispatch patches the WGSL into text nobody prebuilt, so its first dispatch built a pipeline inside the
+    // queue (SD 1.5's first UNet call: nine GPU-process stalls, ~5.5 s) and the stored / precompiled shaders were never used. Specialized, the WGSL is
+    // generated at 256 and the dispatch's patch is a no-op.
+    private static readonly KernelSpecialization LargeSpec = new(RbBlock * RbBlock, null);
     private const int RbReg = 4;
     private const int RbTile = RbBlock * RbReg; // 64
 
@@ -310,7 +315,7 @@ public partial class FusedLinearKernel : IDisposable
                 _fusedRegBlockedLargeKernel ??= _accelerator.LoadStreamKernel<
                     ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
                     ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                    int, int, int, int, int>(FusedRegBlockedLargeLinearActivation);
+                    int, int, int, int, int>(FusedRegBlockedLargeLinearActivation, LargeSpec);
                 _fusedRegBlockedLargeKernel(new KernelConfig(new Index1D(lgM * lgN), new Index1D(RbBlock * RbBlock)), input, weights, bias, output, M, K, N, lgN, activationCode);
                 return;
             }

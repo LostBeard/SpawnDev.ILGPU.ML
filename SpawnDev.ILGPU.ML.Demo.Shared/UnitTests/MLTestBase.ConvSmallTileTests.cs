@@ -33,6 +33,8 @@ public abstract partial class MLTestBase
         var rng = new Random(23);
         int savedSmall = Conv2DKernel.SmallTileMaxGroups, savedSmall1x1 = Conv2DKernel.SmallTileMaxGroups1x1, savedLarge = Conv2DKernel.LargeTileMinGroups;
         bool savedPatch = Conv2DKernel.Use3x3PatchKernel;
+        int savedSplit = Conv2DKernel.LargeSplitKBelowGroups;
+        Conv2DKernel.LargeSplitKBelowGroups = 0;   // split-K sums in another order by design (its own test, Conv_LargeSplitK_MatchesUnsplit); the browser enables it below 32 groups
         Conv2DKernel.Use3x3PatchKernel = false;     // the 64x64 / 32x32 / 128x128 comparisons first; the 3x3 patch kernel is compared below
         Conv2DKernel.SmallTileMaxGroups1x1 = int.MaxValue;   // the 1x1 shapes too
         var report = new List<string>();
@@ -73,9 +75,17 @@ public abstract partial class MLTestBase
                 var large = await yLarge.View.CopyToHostAsync();
                 var small = await ySmall.View.CopyToHostAsync();
                 var big = await y128.View.CopyToHostAsync();
-                int differ128 = 0;
-                for (int i = 0; i < outLen; i++) if (BitConverter.SingleToInt32Bits(large[i]) != BitConverter.SingleToInt32Bits(big[i])) differ128++;
-                if (differ128 != 0) throw new Exception($"{inC}->{outC} {h}x{w} k{k}: {differ128} of {outLen} outputs of the 128x128 kernel differ from the 64x64 kernel");
+                int differ128 = 0; double maxD128 = 0, maxRef128 = 1e-30; int maxUlp128 = 0;
+                for (int i = 0; i < outLen; i++)
+                {
+                    maxRef128 = Math.Max(maxRef128, Math.Abs(large[i]));
+                    if (BitConverter.SingleToInt32Bits(large[i]) != BitConverter.SingleToInt32Bits(big[i]))
+                    {
+                        differ128++; maxD128 = Math.Max(maxD128, Math.Abs(large[i] - big[i]));
+                        maxUlp128 = Math.Max(maxUlp128, Math.Abs(BitConverter.SingleToInt32Bits(large[i]) - BitConverter.SingleToInt32Bits(big[i])));
+                    }
+                }
+                if (differ128 != 0) throw new Exception($"{inC}->{outC} {h}x{w} k{k}: {differ128} of {outLen} outputs of the 128x128 kernel differ from the 64x64 kernel (max |d| {maxD128:E2} of max |y| {maxRef128:E2}, up to {maxUlp128} ulp)");
                 int differ = 0, first = -1;
                 for (int i = 0; i < outLen; i++)
                     if (BitConverter.SingleToInt32Bits(large[i]) != BitConverter.SingleToInt32Bits(small[i])) { differ++; if (first < 0) first = i; }
@@ -85,7 +95,7 @@ public abstract partial class MLTestBase
                 report.Add($"{name}: {outLen} identical");
             }
         }
-        finally { Conv2DKernel.SmallTileMaxGroups = savedSmall; Conv2DKernel.SmallTileMaxGroups1x1 = savedSmall1x1; Conv2DKernel.LargeTileMinGroups = savedLarge; Conv2DKernel.Use3x3PatchKernel = savedPatch; }
+        finally { Conv2DKernel.SmallTileMaxGroups = savedSmall; Conv2DKernel.SmallTileMaxGroups1x1 = savedSmall1x1; Conv2DKernel.LargeTileMinGroups = savedLarge; Conv2DKernel.Use3x3PatchKernel = savedPatch; Conv2DKernel.LargeSplitKBelowGroups = savedSplit; }
         Console.WriteLine("[ConvSmallTile] " + string.Join("; ", report));
     });
 

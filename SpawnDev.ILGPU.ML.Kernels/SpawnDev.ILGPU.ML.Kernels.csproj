@@ -14,6 +14,11 @@
 	-->
 
 	<PropertyGroup>
+		<!-- ILGPU's build-time precompiler (the [PrecompiledKernel] attention kernels CrossD40Rb / CrossD80 / CrossD160), embedded in this DLL: see SpawnDev.ILGPU.ML.csproj. -->
+		<SpawnDevPrecompileShaders>true</SpawnDevPrecompileShaders>
+		<SpawnDevPrecompilePackaging>Embedded</SpawnDevPrecompilePackaging>
+    <!-- the precompiler's staging files go to obj, not wwwroot: Embedded ships them inside the DLL (a wwwroot copy would also ship as static web assets) -->
+    <SpawnDevPrecompileOutDir>$(MSBuildProjectDirectory)\obj\_shaders</SpawnDevPrecompileOutDir>
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
@@ -30,7 +35,7 @@
 	</PropertyGroup>
 
 	<ItemGroup>
-		<PackageReference Include="SpawnDev.ILGPU" Version="5.4.72-local.1" />
+		<PackageReference Include="SpawnDev.ILGPU" Version="5.4.72-local.3" />
 	</ItemGroup>
 
 	<ItemGroup>

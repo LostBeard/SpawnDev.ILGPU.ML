@@ -21,6 +21,11 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 public partial class RegisterBlockedMatMul
 {
     private const int BLOCK = 16;   // Thread block: 16x16 = 256 threads
+    // Loaded with the group size it always dispatches with (12-11, Data / Lore's Chrome trace): an explicitly grouped kernel loaded without a KernelSpecialization
+    // compiles @workgroup_size(64) and every 256-thread dispatch patches the WGSL into text nobody prebuilt, so its first dispatch built a pipeline inside the
+    // queue (SD 1.5's first UNet call: nine GPU-process stalls, ~5.5 s) and the stored / precompiled shaders were never used. Specialized, the WGSL is
+    // generated at 256 and the dispatch's patch is a no-op.
+    private static readonly KernelSpecialization LargeSpec = new(BLOCK * BLOCK, null);
     private const int REG = 4;      // Each thread computes REG x REG output elements
     private const int TILE = BLOCK * REG; // Output tile: 64x64
 
@@ -66,7 +71,7 @@ public partial class RegisterBlockedMatMul
         {
             _largeKernel ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>,
                 ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                int, int, int, int>(RegBlockedLargeImpl);
+                int, int, int, int>(RegBlockedLargeImpl, LargeSpec);
             _largeKernel(new KernelConfig(new Index1D(lgM * lgN), new Index1D(BLOCK * BLOCK)), A, B, C, M, K, N, lgN);
             return;
         }
