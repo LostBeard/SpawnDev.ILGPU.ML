@@ -333,6 +333,22 @@ AOT (the Pages build, Lore, 3 new pages, warm store): call 1 run 606-631 + read 
 (interpreted 35.9); CLIP first run ~0.7 s; no long tasks during KSampler. Call 1 = call 2 + ~0.5 s of first-time GPU setup: the host side is DONE. From here the
 total is the steady GPU time (~0.84 s a call): kernel work.
 
+## 12-11: Winograd F(2x2, 3x3) for the 3x3 convs (the conv is 40% of the steady call, ~367 ms on the 2060)
+
+ACCURACY FIRST (scratchpad winograd_acc.py / winograd_acc2.py, numpy, fp64 reference, our direct conv emulated exactly: sequential fma over k = (ic, tap)):
+Winograd fp32 (U = G g G^T, V = B^T d B, M = sum_c U V sequential fma, Y = A^T M A) has 0.30-0.55x the direct conv's MAX error and 0.37-0.64x its RMS
+error on every data tried (normal, offset 3 + 0.1n, SiLU, Student-t df 2, smooth image; C 64-1280). The sum per output runs over C terms, not 9C. So it is
+an accuracy GAIN, not a cut (F(2x2,3x3) only: F(4x4,3x3)'s larger coefficients are not this).
+MEMORY: SD 1.5's 3x3 conv weights ~541M params (2.16 GB fp32); a stored U (16/9) would add ~1.7 GB: not on a 6 GB 2060. So U is transformed per call into a
+scratch (largest 1280 x 2560 x 16 = 210 MB; ~18 ms traffic a call over the UNet), then fusing the weight transform into the GEMM's A load is the follow-up.
+SHAPE: (1) weight transform -> U[16][O][C]; (2) input transform -> V[16][C][T] (T = batch x tiles); (3) 16 batched GEMMs M[16][O][T] = U V on the 128x128
+large matmul (~3.8 TFLOP/s on the 2060 vs the conv's 2.45); (4) output transform + bias + activation. Estimate: 900 GFLOP -> 400 GFLOP a call, conv
+367 -> ~135 ms (-230 ms of ~840, ~27%). The 12^2 convs gain occupancy too (16 component GEMMs: 160 groups, not 20).
+Gate: an fp64 CPU reference test where Winograd's error must be <= the direct conv's (SD shapes, odd sizes, batch 2, bias + ReLU), then Lore's 2060 A/B.
+RUN 88 (RTX 4070, 16/0): Conv_Winograd3x3_AtLeastAsAccurateAsDirect green on WebGPU / CUDA / OpenCL (max and RMS error vs fp64 <= direct's). Bench (direct large
+conv vs Winograd, SD shapes, one dispatch chain each): WebGPU 320^2@96 4.42 -> 2.60 ms (1.70x), 640@48 9.59 -> 3.22 (2.98x), 1280@24 6.71 -> 2.69 (2.49x);
+CUDA portable 2.35 / 2.11 / 2.48x; OpenCL 1.88 / 1.72 / 2.05x. Winograd vs direct 2.4-4.2e-6 relative. Default ON in the browser; desktop off for now.
+
 ## Hardware reach (12-08, Lore's RTX 2060 = Turing sm_75)
 
 Every tensor-core path we have (MmaGemm, MmaAttention, its exact form) gates on CudaCaps.TensorCores = sm_80: they emit mma m16n8k16 (bf16, or f16

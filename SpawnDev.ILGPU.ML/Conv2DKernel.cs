@@ -829,6 +829,10 @@ public partial class Conv2DKernel : IDisposable
             int lgM = (outC + LgTile - 1) / LgTile, lgN = (gemmN + LgTile - 1) / LgTile;
             if (!takes1x1 && (long)lgM * lgN * batch >= LargeTileMinGroups)
             {
+                // Winograd F(2x2, 3x3) (12-11, Conv2DKernel.Winograd.cs): 16 GEMMs on the large matmul, more accurate than the direct kernels in fp32
+                if (UseWinograd3x3 && kH == 3 && kW == 3 && stride == 1 && strideW == 1 && dilationH == 1 && dilationW == 1
+                    && TryWinograd3x3(input, weight, bias, output, batch, inC, inH, inW, outC, padTop, padLeft, outH, outW, activation))
+                    return;
                 bool k3 = UseLarge3x3Kernel && kH == 3 && kW == 3;
                 var large = k3 && UseLarge3x3TapMajor && inC % 16 == 0
                     ? (_implicitGemmLarge3x3TapMajorKernel ??= _accelerator.LoadStreamKernel<
@@ -1279,6 +1283,7 @@ public partial class Conv2DKernel : IDisposable
     public void Dispose()
     {
         _splitScratch?.Dispose(); _splitScratch = null;
+        _wgU?.Dispose(); _wgU = null; _wgV?.Dispose(); _wgV = null; _wgM?.Dispose(); _wgM = null;
         foreach (var b in _retiredSplitScratch) { try { b.Dispose(); } catch { } }
         _retiredSplitScratch.Clear();
     }

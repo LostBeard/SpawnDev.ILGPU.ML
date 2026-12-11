@@ -17,11 +17,13 @@ public abstract partial class MLTestBase
         if (accelerator.MaxNumThreadsPerGroup < 256 || accelerator.AcceleratorType == AcceleratorType.WebGL) throw new UnsupportedTestException("256-thread groups");
         var conv = new Conv2DKernel(accelerator);
         int savedBelow = Conv2DKernel.LargeSplitKBelowGroups, savedMin = Conv2DKernel.LargeTileMinGroups, savedSmall = Conv2DKernel.SmallTileMaxGroups;
+        bool savedWg = Conv2DKernel.UseWinograd3x3;
         var report = new List<string>();
         var rng = new Random(7070);
         float[] R(long n) { var a = new float[n]; for (long i = 0; i < n; i++) a[i] = (float)(rng.NextDouble() * 2 - 1); return a; }
         try
         {
+            Conv2DKernel.UseWinograd3x3 = false;   // the direct large kernel's split-K (Winograd would take the stride-1 3x3 in the browser)
             Conv2DKernel.LargeTileMinGroups = 0; Conv2DKernel.SmallTileMaxGroups = 0;   // the browser's routing: tiny grids reach the large kernel (desktop sends them to the small-tile one)
             var shapes = new (int InC, int OutC, int H, int W, int Batch, int Stride, int Act)[] { (1280, 1280, 12, 12, 1, 1, Conv2DKernel.ActNone), (40, 136, 7, 9, 2, 2, Conv2DKernel.ActRelu) };
             foreach (var (inC, outC, H, W, batch, stride, act) in shapes)
@@ -48,7 +50,7 @@ public abstract partial class MLTestBase
                 report.Add($"{inC}->{outC} {H}x{W} b{batch} s{stride}: split-K vs unsplit {rel:E1} relative ({differ} of {a0.Length} values differ in the last bits)");
             }
         }
-        finally { Conv2DKernel.LargeSplitKBelowGroups = savedBelow; Conv2DKernel.LargeTileMinGroups = savedMin; Conv2DKernel.SmallTileMaxGroups = savedSmall; conv.Dispose(); }
+        finally { Conv2DKernel.LargeSplitKBelowGroups = savedBelow; Conv2DKernel.LargeTileMinGroups = savedMin; Conv2DKernel.SmallTileMaxGroups = savedSmall; Conv2DKernel.UseWinograd3x3 = savedWg; conv.Dispose(); }
         return string.Join("; ", report);
     });
 }

@@ -172,12 +172,13 @@ public abstract partial class MLTestBase
     {
         if (accelerator is not WebGPUAccelerator) throw new UnsupportedTestException("the precompiled WGSL is for WebGPU");
         string[] precompiled = { "Conv2DImplicitGemmLarge3x3Impl", "Conv2DImplicitGemmLargeImpl", "Conv2DImplicitGemmLargeSplitKImpl", "Conv2DImplicitGemmLarge3x3SplitKImpl",
-            "FusedRegBlockedLargeLinearActivation", "RegBlockedLargeImpl", "CrossD40Rb", "CrossD80", "CrossD160" };
+            "FusedRegBlockedLargeLinearActivation", "RegBlockedLargeImpl", "RegBlockedLargeBatchedImpl", "CrossD40Rb", "CrossD80", "CrossD160" };
         var generated = new List<string>();
         var prevHook = global::SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.OnShaderCompiled;
         bool storeWas = ShaderCacheStore.Enabled;
         int savedBelow = Conv2DKernel.LargeSplitKBelowGroups, savedMin = Conv2DKernel.LargeTileMinGroups, savedSmall = Conv2DKernel.SmallTileMaxGroups;
         int savedLinMin = Kernels.FusedLinearKernel.LargeTileMinGroups, savedMmMin = Kernels.RegisterBlockedMatMul.LargeTileMinGroups;
+        bool savedWg = Conv2DKernel.UseWinograd3x3;
         var b = MLContext.Create(); await b.WebGPU(); using var ctx = b.ToContext();
         try
         {
@@ -193,12 +194,15 @@ public abstract partial class MLTestBase
             var conv = new Conv2DKernel(acc);
             using var x = acc.Allocate1D(R(64L * 16 * 16)); using var y = acc.Allocate1D<float>(128L * 16 * 16);
             using var w3 = acc.Allocate1D(R(128L * 64 * 9)); using var w13 = acc.Allocate1D(R(128L * 64 * 3)); using var bias = acc.Allocate1D(R(128));
+            Conv2DKernel.UseWinograd3x3 = false;   // the direct 3x3 forms first
             foreach (int split in new[] { 0, 100000 })
             {
                 Conv2DKernel.LargeSplitKBelowGroups = split;
                 conv.ForwardPadded(x.View, w3.View, bias.View, y.View, 64, 16, 16, 128, 3, 3, 1, 1, 1, 1, 1);                // 3x3 (split / unsplit)
                 conv.ForwardPadded(x.View, w13.View, bias.View, y.View, 64, 16, 16, 128, 1, 3, 1, 0, 1, 0, 1);               // 1x3: the general form
             }
+            Conv2DKernel.UseWinograd3x3 = true;    // Winograd: RegBlockedLargeBatchedImpl (the transforms are small auto-grouped kernels, generated)
+            conv.ForwardPadded(x.View, w3.View, bias.View, y.View, 64, 16, 16, 128, 3, 3, 1, 1, 1, 1, 1);
             using var la = acc.Allocate1D(R(256L * 256)); using var lb = acc.Allocate1D(R(256L * 256)); using var lc = acc.Allocate1D<float>(256L * 256);
             using (var lin = new Kernels.FusedLinearKernel(acc)) lin.Forward(la.View, lb.View, bias.View.SubView(0, 128), lc.View.SubView(0, 256L * 128), 256, 256, 128);
             new Kernels.RegisterBlockedMatMul(acc).MatMul(la.View, lb.View, lc.View, 256, 256, 256);
@@ -212,7 +216,7 @@ public abstract partial class MLTestBase
             await acc.SynchronizeAsync();
             string[] hit;
             lock (generated) hit = precompiled.Where(p => generated.Any(g => g.Contains(p))).ToArray();
-            var report = $"cold load of the nine precompiled kernels: {generated.Count} kernels generated in all ({string.Join(", ", generated.Select(g => g.Split('.').Last()).Distinct().Take(12))}), " +
+            var report = $"cold load of the precompiled kernels: {generated.Count} kernels generated in all ({string.Join(", ", generated.Select(g => g.Split('.').Last()).Distinct().Take(12))}), " +
                          $"cache {ShaderArtifactCache.Hits - h0} hits / {ShaderArtifactCache.Misses - m0} misses; precompiled kernels generated anyway: {(hit.Length == 0 ? "none" : string.Join(", ", hit))}";
             Console.WriteLine("[ColdStart] " + report);
             if (hit.Length != 0)
@@ -237,7 +241,7 @@ public abstract partial class MLTestBase
             global::SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.OnShaderCompiled = prevHook;
             ShaderCacheStore.Enabled = storeWas;
             Conv2DKernel.LargeSplitKBelowGroups = savedBelow; Conv2DKernel.LargeTileMinGroups = savedMin; Conv2DKernel.SmallTileMaxGroups = savedSmall;
-            Kernels.FusedLinearKernel.LargeTileMinGroups = savedLinMin; Kernels.RegisterBlockedMatMul.LargeTileMinGroups = savedMmMin;
+            Kernels.FusedLinearKernel.LargeTileMinGroups = savedLinMin; Kernels.RegisterBlockedMatMul.LargeTileMinGroups = savedMmMin; Conv2DKernel.UseWinograd3x3 = savedWg;
         }
     });
 

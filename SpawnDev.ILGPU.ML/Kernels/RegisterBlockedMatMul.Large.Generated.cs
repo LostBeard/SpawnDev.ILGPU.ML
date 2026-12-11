@@ -219,4 +219,215 @@ public partial class RegisterBlockedMatMul
           }
         }
     }
+    /// <summary>RegBlockedLargeImpl batched: C[b] = A[b] B[b], b = Grid.IdxY (A [M, K], B [K, N], C [M, N] a batch, contiguous). The same FMAs per output.</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]
+    internal static void RegBlockedLargeBatchedImpl(
+        ArrayView1D<float, Stride1D.Dense> X,
+        ArrayView1D<float, Stride1D.Dense> W,
+        ArrayView1D<float, Stride1D.Dense> Y,
+        int M, int K, int N, int numTilesN)
+    {
+        var aT = SharedMemory.Allocate<float>(16 * 128);   // X tile, transposed: aT[k * 128 + row]
+        var bT = SharedMemory.Allocate<float>(16 * 128);   // W tile: bT[k * 128 + column]
+        var aT4 = aT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>(); var bT4 = bT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>();   // 16-byte views
+        int tileRow = Grid.IdxX / numTilesN, tileCol = Grid.IdxX % numTilesN;
+        int rowBase = tileRow * 128, colBase = tileCol * 128;
+        int tid = Group.IdxX;
+        int ty = tid >> 4, tx = tid & 15;
+        int bIdx = Grid.IdxY, xOff = bIdx * M * K, wOff = bIdx * K * N, yOff = bIdx * M * N;
+        int ak = tid & 15, ar0 = tid >> 4;          // X loads: k, first row
+        int bk0 = tid >> 7, bc = tid & 127;            // W loads: first k, column
+        int bcol = colBase + bc; bool bcOk = bcol < N;
+        float c00 = 0f; float c01 = 0f; float c02 = 0f; float c03 = 0f; float c04 = 0f; float c05 = 0f; float c06 = 0f; float c07 = 0f;
+        float c10 = 0f; float c11 = 0f; float c12 = 0f; float c13 = 0f; float c14 = 0f; float c15 = 0f; float c16 = 0f; float c17 = 0f;
+        float c20 = 0f; float c21 = 0f; float c22 = 0f; float c23 = 0f; float c24 = 0f; float c25 = 0f; float c26 = 0f; float c27 = 0f;
+        float c30 = 0f; float c31 = 0f; float c32 = 0f; float c33 = 0f; float c34 = 0f; float c35 = 0f; float c36 = 0f; float c37 = 0f;
+        float c40 = 0f; float c41 = 0f; float c42 = 0f; float c43 = 0f; float c44 = 0f; float c45 = 0f; float c46 = 0f; float c47 = 0f;
+        float c50 = 0f; float c51 = 0f; float c52 = 0f; float c53 = 0f; float c54 = 0f; float c55 = 0f; float c56 = 0f; float c57 = 0f;
+        float c60 = 0f; float c61 = 0f; float c62 = 0f; float c63 = 0f; float c64 = 0f; float c65 = 0f; float c66 = 0f; float c67 = 0f;
+        float c70 = 0f; float c71 = 0f; float c72 = 0f; float c73 = 0f; float c74 = 0f; float c75 = 0f; float c76 = 0f; float c77 = 0f;
+        float pa0 = 0f; float pa1 = 0f; float pa2 = 0f; float pa3 = 0f; float pa4 = 0f; float pa5 = 0f; float pa6 = 0f; float pa7 = 0f;
+        float pb0 = 0f; float pb1 = 0f; float pb2 = 0f; float pb3 = 0f; float pb4 = 0f; float pb5 = 0f; float pb6 = 0f; float pb7 = 0f;
+        int numKTiles = (K + 15) / 16;
+        for (int t = -1; t < numKTiles; t++)
+        {
+            if (t >= 0)
+            {
+                aT[ak * 128 + ar0 + 0] = pa0;
+                aT[ak * 128 + ar0 + 16] = pa1;
+                aT[ak * 128 + ar0 + 32] = pa2;
+                aT[ak * 128 + ar0 + 48] = pa3;
+                aT[ak * 128 + ar0 + 64] = pa4;
+                aT[ak * 128 + ar0 + 80] = pa5;
+                aT[ak * 128 + ar0 + 96] = pa6;
+                aT[ak * 128 + ar0 + 112] = pa7;
+                bT[(bk0 + 0) * 128 + bc] = pb0;
+                bT[(bk0 + 2) * 128 + bc] = pb1;
+                bT[(bk0 + 4) * 128 + bc] = pb2;
+                bT[(bk0 + 6) * 128 + bc] = pb3;
+                bT[(bk0 + 8) * 128 + bc] = pb4;
+                bT[(bk0 + 10) * 128 + bc] = pb5;
+                bT[(bk0 + 12) * 128 + bc] = pb6;
+                bT[(bk0 + 14) * 128 + bc] = pb7;
+                Group.Barrier();
+            }
+            int tn = t + 1;
+            if (tn < numKTiles)
+            {
+                int kka = tn * 16 + ak; bool kaOk = kka < K;
+                { int row = rowBase + ar0 + 0; pa0 = (row < M && kaOk) ? X[xOff + row * K + kka] : 0f; }
+                { int row = rowBase + ar0 + 16; pa1 = (row < M && kaOk) ? X[xOff + row * K + kka] : 0f; }
+                { int row = rowBase + ar0 + 32; pa2 = (row < M && kaOk) ? X[xOff + row * K + kka] : 0f; }
+                { int row = rowBase + ar0 + 48; pa3 = (row < M && kaOk) ? X[xOff + row * K + kka] : 0f; }
+                { int row = rowBase + ar0 + 64; pa4 = (row < M && kaOk) ? X[xOff + row * K + kka] : 0f; }
+                { int row = rowBase + ar0 + 80; pa5 = (row < M && kaOk) ? X[xOff + row * K + kka] : 0f; }
+                { int row = rowBase + ar0 + 96; pa6 = (row < M && kaOk) ? X[xOff + row * K + kka] : 0f; }
+                { int row = rowBase + ar0 + 112; pa7 = (row < M && kaOk) ? X[xOff + row * K + kka] : 0f; }
+                { int kk = tn * 16 + bk0 + 0; pb0 = (kk < K && bcOk) ? W[wOff + kk * N + bcol] : 0f; }
+                { int kk = tn * 16 + bk0 + 2; pb1 = (kk < K && bcOk) ? W[wOff + kk * N + bcol] : 0f; }
+                { int kk = tn * 16 + bk0 + 4; pb2 = (kk < K && bcOk) ? W[wOff + kk * N + bcol] : 0f; }
+                { int kk = tn * 16 + bk0 + 6; pb3 = (kk < K && bcOk) ? W[wOff + kk * N + bcol] : 0f; }
+                { int kk = tn * 16 + bk0 + 8; pb4 = (kk < K && bcOk) ? W[wOff + kk * N + bcol] : 0f; }
+                { int kk = tn * 16 + bk0 + 10; pb5 = (kk < K && bcOk) ? W[wOff + kk * N + bcol] : 0f; }
+                { int kk = tn * 16 + bk0 + 12; pb6 = (kk < K && bcOk) ? W[wOff + kk * N + bcol] : 0f; }
+                { int kk = tn * 16 + bk0 + 14; pb7 = (kk < K && bcOk) ? W[wOff + kk * N + bcol] : 0f; }
+            }
+            if (t < 0) continue;
+            for (int k = 0; k < 16; k++)
+            {
+                var qa0 = aT4.AsAligned16()[k * 32 + ty]; var qa1 = aT4.AsAligned16()[k * 32 + 16 + ty];
+                var qb0 = bT4.AsAligned16()[k * 32 + tx]; var qb1 = bT4.AsAligned16()[k * 32 + 16 + tx];
+                float a0 = qa0.X;
+                float a1 = qa0.Y;
+                float a2 = qa0.Z;
+                float a3 = qa0.W;
+                float a4 = qa1.X;
+                float a5 = qa1.Y;
+                float a6 = qa1.Z;
+                float a7 = qa1.W;
+                float b0 = qb0.X;
+                float b1 = qb0.Y;
+                float b2 = qb0.Z;
+                float b3 = qb0.W;
+                float b4 = qb1.X;
+                float b5 = qb1.Y;
+                float b6 = qb1.Z;
+                float b7 = qb1.W;
+                c00 = float.MultiplyAddEstimate(a0, b0, c00); c01 = float.MultiplyAddEstimate(a0, b1, c01); c02 = float.MultiplyAddEstimate(a0, b2, c02); c03 = float.MultiplyAddEstimate(a0, b3, c03); c04 = float.MultiplyAddEstimate(a0, b4, c04); c05 = float.MultiplyAddEstimate(a0, b5, c05); c06 = float.MultiplyAddEstimate(a0, b6, c06); c07 = float.MultiplyAddEstimate(a0, b7, c07);
+                c10 = float.MultiplyAddEstimate(a1, b0, c10); c11 = float.MultiplyAddEstimate(a1, b1, c11); c12 = float.MultiplyAddEstimate(a1, b2, c12); c13 = float.MultiplyAddEstimate(a1, b3, c13); c14 = float.MultiplyAddEstimate(a1, b4, c14); c15 = float.MultiplyAddEstimate(a1, b5, c15); c16 = float.MultiplyAddEstimate(a1, b6, c16); c17 = float.MultiplyAddEstimate(a1, b7, c17);
+                c20 = float.MultiplyAddEstimate(a2, b0, c20); c21 = float.MultiplyAddEstimate(a2, b1, c21); c22 = float.MultiplyAddEstimate(a2, b2, c22); c23 = float.MultiplyAddEstimate(a2, b3, c23); c24 = float.MultiplyAddEstimate(a2, b4, c24); c25 = float.MultiplyAddEstimate(a2, b5, c25); c26 = float.MultiplyAddEstimate(a2, b6, c26); c27 = float.MultiplyAddEstimate(a2, b7, c27);
+                c30 = float.MultiplyAddEstimate(a3, b0, c30); c31 = float.MultiplyAddEstimate(a3, b1, c31); c32 = float.MultiplyAddEstimate(a3, b2, c32); c33 = float.MultiplyAddEstimate(a3, b3, c33); c34 = float.MultiplyAddEstimate(a3, b4, c34); c35 = float.MultiplyAddEstimate(a3, b5, c35); c36 = float.MultiplyAddEstimate(a3, b6, c36); c37 = float.MultiplyAddEstimate(a3, b7, c37);
+                c40 = float.MultiplyAddEstimate(a4, b0, c40); c41 = float.MultiplyAddEstimate(a4, b1, c41); c42 = float.MultiplyAddEstimate(a4, b2, c42); c43 = float.MultiplyAddEstimate(a4, b3, c43); c44 = float.MultiplyAddEstimate(a4, b4, c44); c45 = float.MultiplyAddEstimate(a4, b5, c45); c46 = float.MultiplyAddEstimate(a4, b6, c46); c47 = float.MultiplyAddEstimate(a4, b7, c47);
+                c50 = float.MultiplyAddEstimate(a5, b0, c50); c51 = float.MultiplyAddEstimate(a5, b1, c51); c52 = float.MultiplyAddEstimate(a5, b2, c52); c53 = float.MultiplyAddEstimate(a5, b3, c53); c54 = float.MultiplyAddEstimate(a5, b4, c54); c55 = float.MultiplyAddEstimate(a5, b5, c55); c56 = float.MultiplyAddEstimate(a5, b6, c56); c57 = float.MultiplyAddEstimate(a5, b7, c57);
+                c60 = float.MultiplyAddEstimate(a6, b0, c60); c61 = float.MultiplyAddEstimate(a6, b1, c61); c62 = float.MultiplyAddEstimate(a6, b2, c62); c63 = float.MultiplyAddEstimate(a6, b3, c63); c64 = float.MultiplyAddEstimate(a6, b4, c64); c65 = float.MultiplyAddEstimate(a6, b5, c65); c66 = float.MultiplyAddEstimate(a6, b6, c66); c67 = float.MultiplyAddEstimate(a6, b7, c67);
+                c70 = float.MultiplyAddEstimate(a7, b0, c70); c71 = float.MultiplyAddEstimate(a7, b1, c71); c72 = float.MultiplyAddEstimate(a7, b2, c72); c73 = float.MultiplyAddEstimate(a7, b3, c73); c74 = float.MultiplyAddEstimate(a7, b4, c74); c75 = float.MultiplyAddEstimate(a7, b5, c75); c76 = float.MultiplyAddEstimate(a7, b6, c76); c77 = float.MultiplyAddEstimate(a7, b7, c77);
+            }
+            Group.Barrier();
+        }
+        // the write-back: a plain store, as RegBlockedImpl
+        { int row = rowBase + 0 + 4 * ty + 0;
+          if (row < M)
+          {
+            { int col = colBase + 0 + 4 * tx + 0; if (col < N) Y[yOff + row * N + col] = c00; }
+            { int col = colBase + 0 + 4 * tx + 1; if (col < N) Y[yOff + row * N + col] = c01; }
+            { int col = colBase + 0 + 4 * tx + 2; if (col < N) Y[yOff + row * N + col] = c02; }
+            { int col = colBase + 0 + 4 * tx + 3; if (col < N) Y[yOff + row * N + col] = c03; }
+            { int col = colBase + 64 + 4 * tx + 0; if (col < N) Y[yOff + row * N + col] = c04; }
+            { int col = colBase + 64 + 4 * tx + 1; if (col < N) Y[yOff + row * N + col] = c05; }
+            { int col = colBase + 64 + 4 * tx + 2; if (col < N) Y[yOff + row * N + col] = c06; }
+            { int col = colBase + 64 + 4 * tx + 3; if (col < N) Y[yOff + row * N + col] = c07; }
+          }
+        }
+        { int row = rowBase + 0 + 4 * ty + 1;
+          if (row < M)
+          {
+            { int col = colBase + 0 + 4 * tx + 0; if (col < N) Y[yOff + row * N + col] = c10; }
+            { int col = colBase + 0 + 4 * tx + 1; if (col < N) Y[yOff + row * N + col] = c11; }
+            { int col = colBase + 0 + 4 * tx + 2; if (col < N) Y[yOff + row * N + col] = c12; }
+            { int col = colBase + 0 + 4 * tx + 3; if (col < N) Y[yOff + row * N + col] = c13; }
+            { int col = colBase + 64 + 4 * tx + 0; if (col < N) Y[yOff + row * N + col] = c14; }
+            { int col = colBase + 64 + 4 * tx + 1; if (col < N) Y[yOff + row * N + col] = c15; }
+            { int col = colBase + 64 + 4 * tx + 2; if (col < N) Y[yOff + row * N + col] = c16; }
+            { int col = colBase + 64 + 4 * tx + 3; if (col < N) Y[yOff + row * N + col] = c17; }
+          }
+        }
+        { int row = rowBase + 0 + 4 * ty + 2;
+          if (row < M)
+          {
+            { int col = colBase + 0 + 4 * tx + 0; if (col < N) Y[yOff + row * N + col] = c20; }
+            { int col = colBase + 0 + 4 * tx + 1; if (col < N) Y[yOff + row * N + col] = c21; }
+            { int col = colBase + 0 + 4 * tx + 2; if (col < N) Y[yOff + row * N + col] = c22; }
+            { int col = colBase + 0 + 4 * tx + 3; if (col < N) Y[yOff + row * N + col] = c23; }
+            { int col = colBase + 64 + 4 * tx + 0; if (col < N) Y[yOff + row * N + col] = c24; }
+            { int col = colBase + 64 + 4 * tx + 1; if (col < N) Y[yOff + row * N + col] = c25; }
+            { int col = colBase + 64 + 4 * tx + 2; if (col < N) Y[yOff + row * N + col] = c26; }
+            { int col = colBase + 64 + 4 * tx + 3; if (col < N) Y[yOff + row * N + col] = c27; }
+          }
+        }
+        { int row = rowBase + 0 + 4 * ty + 3;
+          if (row < M)
+          {
+            { int col = colBase + 0 + 4 * tx + 0; if (col < N) Y[yOff + row * N + col] = c30; }
+            { int col = colBase + 0 + 4 * tx + 1; if (col < N) Y[yOff + row * N + col] = c31; }
+            { int col = colBase + 0 + 4 * tx + 2; if (col < N) Y[yOff + row * N + col] = c32; }
+            { int col = colBase + 0 + 4 * tx + 3; if (col < N) Y[yOff + row * N + col] = c33; }
+            { int col = colBase + 64 + 4 * tx + 0; if (col < N) Y[yOff + row * N + col] = c34; }
+            { int col = colBase + 64 + 4 * tx + 1; if (col < N) Y[yOff + row * N + col] = c35; }
+            { int col = colBase + 64 + 4 * tx + 2; if (col < N) Y[yOff + row * N + col] = c36; }
+            { int col = colBase + 64 + 4 * tx + 3; if (col < N) Y[yOff + row * N + col] = c37; }
+          }
+        }
+        { int row = rowBase + 64 + 4 * ty + 0;
+          if (row < M)
+          {
+            { int col = colBase + 0 + 4 * tx + 0; if (col < N) Y[yOff + row * N + col] = c40; }
+            { int col = colBase + 0 + 4 * tx + 1; if (col < N) Y[yOff + row * N + col] = c41; }
+            { int col = colBase + 0 + 4 * tx + 2; if (col < N) Y[yOff + row * N + col] = c42; }
+            { int col = colBase + 0 + 4 * tx + 3; if (col < N) Y[yOff + row * N + col] = c43; }
+            { int col = colBase + 64 + 4 * tx + 0; if (col < N) Y[yOff + row * N + col] = c44; }
+            { int col = colBase + 64 + 4 * tx + 1; if (col < N) Y[yOff + row * N + col] = c45; }
+            { int col = colBase + 64 + 4 * tx + 2; if (col < N) Y[yOff + row * N + col] = c46; }
+            { int col = colBase + 64 + 4 * tx + 3; if (col < N) Y[yOff + row * N + col] = c47; }
+          }
+        }
+        { int row = rowBase + 64 + 4 * ty + 1;
+          if (row < M)
+          {
+            { int col = colBase + 0 + 4 * tx + 0; if (col < N) Y[yOff + row * N + col] = c50; }
+            { int col = colBase + 0 + 4 * tx + 1; if (col < N) Y[yOff + row * N + col] = c51; }
+            { int col = colBase + 0 + 4 * tx + 2; if (col < N) Y[yOff + row * N + col] = c52; }
+            { int col = colBase + 0 + 4 * tx + 3; if (col < N) Y[yOff + row * N + col] = c53; }
+            { int col = colBase + 64 + 4 * tx + 0; if (col < N) Y[yOff + row * N + col] = c54; }
+            { int col = colBase + 64 + 4 * tx + 1; if (col < N) Y[yOff + row * N + col] = c55; }
+            { int col = colBase + 64 + 4 * tx + 2; if (col < N) Y[yOff + row * N + col] = c56; }
+            { int col = colBase + 64 + 4 * tx + 3; if (col < N) Y[yOff + row * N + col] = c57; }
+          }
+        }
+        { int row = rowBase + 64 + 4 * ty + 2;
+          if (row < M)
+          {
+            { int col = colBase + 0 + 4 * tx + 0; if (col < N) Y[yOff + row * N + col] = c60; }
+            { int col = colBase + 0 + 4 * tx + 1; if (col < N) Y[yOff + row * N + col] = c61; }
+            { int col = colBase + 0 + 4 * tx + 2; if (col < N) Y[yOff + row * N + col] = c62; }
+            { int col = colBase + 0 + 4 * tx + 3; if (col < N) Y[yOff + row * N + col] = c63; }
+            { int col = colBase + 64 + 4 * tx + 0; if (col < N) Y[yOff + row * N + col] = c64; }
+            { int col = colBase + 64 + 4 * tx + 1; if (col < N) Y[yOff + row * N + col] = c65; }
+            { int col = colBase + 64 + 4 * tx + 2; if (col < N) Y[yOff + row * N + col] = c66; }
+            { int col = colBase + 64 + 4 * tx + 3; if (col < N) Y[yOff + row * N + col] = c67; }
+          }
+        }
+        { int row = rowBase + 64 + 4 * ty + 3;
+          if (row < M)
+          {
+            { int col = colBase + 0 + 4 * tx + 0; if (col < N) Y[yOff + row * N + col] = c70; }
+            { int col = colBase + 0 + 4 * tx + 1; if (col < N) Y[yOff + row * N + col] = c71; }
+            { int col = colBase + 0 + 4 * tx + 2; if (col < N) Y[yOff + row * N + col] = c72; }
+            { int col = colBase + 0 + 4 * tx + 3; if (col < N) Y[yOff + row * N + col] = c73; }
+            { int col = colBase + 64 + 4 * tx + 0; if (col < N) Y[yOff + row * N + col] = c74; }
+            { int col = colBase + 64 + 4 * tx + 1; if (col < N) Y[yOff + row * N + col] = c75; }
+            { int col = colBase + 64 + 4 * tx + 2; if (col < N) Y[yOff + row * N + col] = c76; }
+            { int col = colBase + 64 + 4 * tx + 3; if (col < N) Y[yOff + row * N + col] = c77; }
+          }
+        }
+    }
 }

@@ -4,6 +4,12 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **Winograd F(2x2, 3x3) for stride-1 3x3 convolutions** (`Conv2DKernel.UseWinograd3x3`, browser on): 16 GEMMs on the 128x128 matmul (new
+  `RegBlockedLargeBatchedImpl`) plus three light transforms; the weights are transformed each call into a scratch (no stored copy: SD 1.5's would be +1.7 GB).
+  MORE accurate than the direct kernels in fp32 (each output sums C terms, not 9C; 0.30-0.55x the max error vs fp64 in numpy; `Conv_Winograd3x3_AtLeastAsAccurateAsDirect`
+  holds it to <= the direct kernel's max and RMS error on WebGPU, CUDA and OpenCL). RTX 4070 WebGPU, SD shapes: 1.7-3.0x the direct large conv.
+- SpawnDev.ILGPU 5.4.72.
+
 - **SD 1.5 in Chrome: the first UNet call 7.2-7.5 s -> 2.2 s, a 20-step run -11%** (RTX 2060, Lore): the heavy explicitly grouped kernels (large conv / linear /
   matmul, tiled attention) load with `KernelSpecialization(256)`, so their WGSL is the one dispatched (before, each 256-thread dispatch patched a @workgroup_size(64)
   shader and built its pipeline inside the queue: nine GPU-process stalls, ~5.5 s), and their WGSL is precompiled at build time and embedded in the DLLs

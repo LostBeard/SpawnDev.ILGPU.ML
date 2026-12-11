@@ -35,92 +35,101 @@ w("{")
 w(f"    /// <summary>The large kernel's output tile (rows and columns): {T}.</summary>")
 w(f"    internal const int LgTile = {T};")
 w("")
-if MATMUL:
-    w("    /// <summary>RegBlockedImpl (C = A B) with a 128 x 128 tile and 8 x 8 outputs a thread: the same FMAs, the same bits (tools/gen_linear_large.py matmul).</summary>")
-    w('    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]')
-    w("    private static void RegBlockedLargeImpl(")
-    w("        ArrayView1D<float, Stride1D.Dense> X,")
-    w("        ArrayView1D<float, Stride1D.Dense> W,")
-    w("        ArrayView1D<float, Stride1D.Dense> Y,")
-    w("        int M, int K, int N, int numTilesN)")
-else:
-    w("    /// <summary>FusedRegBlockedLinearActivation with a 128 x 128 tile and 8 x 8 outputs a thread: the same parameters, the same bits (tools/gen_linear_large.py).</summary>")
-    w('    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]')
-    w("    private static void FusedRegBlockedLargeLinearActivation(")
-    w("        ArrayView1D<float, Stride1D.Dense> X,")
-    w("        ArrayView1D<float, Stride1D.Dense> W,")
-    w("        ArrayView1D<float, Stride1D.Dense> Bias,")
-    w("        ArrayView1D<float, Stride1D.Dense> Y,")
-    w("        int M, int K, int N, int numTilesN, int activation)")
-w("    {")
-w(f"        var aT = SharedMemory.Allocate<float>({KB} * {T});   // X tile, transposed: aT[k * {T} + row]")
-w(f"        var bT = SharedMemory.Allocate<float>({KB} * {T});   // W tile: bT[k * {T} + column]")
-if VEC4:
-    w("        var aT4 = aT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>(); var bT4 = bT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>();   // 16-byte views")
-w("        int tileRow = Grid.IdxX / numTilesN, tileCol = Grid.IdxX % numTilesN;")
-w(f"        int rowBase = tileRow * {T}, colBase = tileCol * {T};")
-w("        int tid = Group.IdxX;")
-w("        int ty = tid >> 4, tx = tid & 15;")
-w(f"        int ak = tid & {KB - 1}, ar0 = tid >> 4;          // X loads: k, first row")
-w(f"        int bk0 = tid >> 7, bc = tid & {T - 1};            // W loads: first k, column")
-w("        int bcol = colBase + bc; bool bcOk = bcol < N;")
-for i in range(R):
-    w("        " + " ".join(f"float c{i}{j} = 0f;" for j in range(R)))
-w("        " + " ".join(f"float pa{i} = 0f;" for i in range(R)))
-w("        " + " ".join(f"float pb{i} = 0f;" for i in range(R)))
-w(f"        int numKTiles = (K + {KB - 1}) / {KB};")
-w("        for (int t = -1; t < numKTiles; t++)")
-w("        {")
-w("            if (t >= 0)")
-w("            {")
-for i in range(R):
-    w(f"                aT[ak * {T} + ar0 + {16 * i}] = pa{i};")
-for i in range(R):
-    w(f"                bT[(bk0 + {2 * i}) * {T} + bc] = pb{i};")
-w("                Group.Barrier();")
-w("            }")
-w("            int tn = t + 1;")
-w("            if (tn < numKTiles)")
-w("            {")
-w(f"                int kka = tn * {KB} + ak; bool kaOk = kka < K;")
-for i in range(R):
-    w(f"                {{ int row = rowBase + ar0 + {16 * i}; pa{i} = (row < M && kaOk) ? X[row * K + kka] : 0f; }}")
-for i in range(R):
-    w(f"                {{ int kk = tn * {KB} + bk0 + {2 * i}; pb{i} = (kk < K && bcOk) ? W[kk * N + bcol] : 0f; }}")
-w("            }")
-w("            if (t < 0) continue;")
-w(f"            for (int k = 0; k < {KB}; k++)")
-w("            {")
-if VEC4:
-    w(f"                var qa0 = aT4.AsAligned16()[k * {T // 4} + ty]; var qa1 = aT4.AsAligned16()[k * {T // 4} + 16 + ty];")
-    w(f"                var qb0 = bT4.AsAligned16()[k * {T // 4} + tx]; var qb1 = bT4.AsAligned16()[k * {T // 4} + 16 + tx];")
+def emit(batched):
+    # batched (12-11, Winograd): RegBlockedLargeBatchedImpl, C[b] = A[b] B[b] for b = Grid.IdxY (whole-matrix offsets); per output the same FMAs as the unbatched kernel
+    xo, wo, yo = ("xOff + ", "wOff + ", "yOff + ") if batched else ("", "", "")
+    if MATMUL:
+        w("    /// <summary>RegBlockedImpl (C = A B) with a 128 x 128 tile and 8 x 8 outputs a thread: the same FMAs, the same bits (tools/gen_linear_large.py matmul).</summary>" if not batched else
+          "    /// <summary>RegBlockedLargeImpl batched: C[b] = A[b] B[b], b = Grid.IdxY (A [M, K], B [K, N], C [M, N] a batch, contiguous). The same FMAs per output.</summary>")
+        w('    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]')
+        w("    internal static void RegBlockedLargeBatchedImpl(" if batched else "    private static void RegBlockedLargeImpl(")
+        w("        ArrayView1D<float, Stride1D.Dense> X,")
+        w("        ArrayView1D<float, Stride1D.Dense> W,")
+        w("        ArrayView1D<float, Stride1D.Dense> Y,")
+        w("        int M, int K, int N, int numTilesN)")
+    else:
+        w("    /// <summary>FusedRegBlockedLinearActivation with a 128 x 128 tile and 8 x 8 outputs a thread: the same parameters, the same bits (tools/gen_linear_large.py).</summary>")
+        w('    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]')
+        w("    private static void FusedRegBlockedLargeLinearActivation(")
+        w("        ArrayView1D<float, Stride1D.Dense> X,")
+        w("        ArrayView1D<float, Stride1D.Dense> W,")
+        w("        ArrayView1D<float, Stride1D.Dense> Bias,")
+        w("        ArrayView1D<float, Stride1D.Dense> Y,")
+        w("        int M, int K, int N, int numTilesN, int activation)")
+    w("    {")
+    w(f"        var aT = SharedMemory.Allocate<float>({KB} * {T});   // X tile, transposed: aT[k * {T} + row]")
+    w(f"        var bT = SharedMemory.Allocate<float>({KB} * {T});   // W tile: bT[k * {T} + column]")
+    if VEC4:
+        w("        var aT4 = aT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>(); var bT4 = bT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>();   // 16-byte views")
+    w("        int tileRow = Grid.IdxX / numTilesN, tileCol = Grid.IdxX % numTilesN;")
+    w(f"        int rowBase = tileRow * {T}, colBase = tileCol * {T};")
+    w("        int tid = Group.IdxX;")
+    w("        int ty = tid >> 4, tx = tid & 15;")
+    if batched:
+        w("        int bIdx = Grid.IdxY, xOff = bIdx * M * K, wOff = bIdx * K * N, yOff = bIdx * M * N;")
+    w(f"        int ak = tid & {KB - 1}, ar0 = tid >> 4;          // X loads: k, first row")
+    w(f"        int bk0 = tid >> 7, bc = tid & {T - 1};            // W loads: first k, column")
+    w("        int bcol = colBase + bc; bool bcOk = bcol < N;")
     for i in range(R):
-        w(f"                float a{i} = qa{i // 4}.{'XYZW'[i % 4]};")
-    for j in range(R):
-        w(f"                float b{j} = qb{j // 4}.{'XYZW'[j % 4]};")
-else:
-  for i in range(R):
-    w(f"                float a{i} = aT[k * {T} + ty + {16 * i}];")
-  for j in range(R):
-    w(f"                float b{j} = bT[k * {T} + tx + {16 * j}];")
-for i in range(R):
-    w("                " + " ".join(f"c{i}{j} = float.MultiplyAddEstimate(a{i}, b{j}, c{i}{j});" for j in range(R)))
-w("            }")
-w("            Group.Barrier();")
-w("        }")
-w("        // the write-back: " + ("a plain store, as RegBlockedImpl" if MATMUL else "fused bias-Add + activation, as FusedRegBlockedLinearActivation"))
-def own(i, t):
-    return f"{64 * (i // 4)} + 4 * {t} + {i % 4}" if VEC4 else f"{t} + {16 * i}"
-for i in range(R):
-    w(f"        {{ int row = rowBase + {own(i, 'ty')};")
-    w("          if (row < M)")
-    w("          {")
-    for j in range(R):
-        store = f"c{i}{j}" if MATMUL else f"FusedActivate(c{i}{j}, Bias[col], activation)"
-        w(f"            {{ int col = colBase + {own(j, 'tx')}; if (col < N) Y[row * N + col] = {store}; }}")
-    w("          }")
+        w("        " + " ".join(f"float c{i}{j} = 0f;" for j in range(R)))
+    w("        " + " ".join(f"float pa{i} = 0f;" for i in range(R)))
+    w("        " + " ".join(f"float pb{i} = 0f;" for i in range(R)))
+    w(f"        int numKTiles = (K + {KB - 1}) / {KB};")
+    w("        for (int t = -1; t < numKTiles; t++)")
+    w("        {")
+    w("            if (t >= 0)")
+    w("            {")
+    for i in range(R):
+        w(f"                aT[ak * {T} + ar0 + {16 * i}] = pa{i};")
+    for i in range(R):
+        w(f"                bT[(bk0 + {2 * i}) * {T} + bc] = pb{i};")
+    w("                Group.Barrier();")
+    w("            }")
+    w("            int tn = t + 1;")
+    w("            if (tn < numKTiles)")
+    w("            {")
+    w(f"                int kka = tn * {KB} + ak; bool kaOk = kka < K;")
+    for i in range(R):
+        w(f"                {{ int row = rowBase + ar0 + {16 * i}; pa{i} = (row < M && kaOk) ? X[{xo}row * K + kka] : 0f; }}")
+    for i in range(R):
+        w(f"                {{ int kk = tn * {KB} + bk0 + {2 * i}; pb{i} = (kk < K && bcOk) ? W[{wo}kk * N + bcol] : 0f; }}")
+    w("            }")
+    w("            if (t < 0) continue;")
+    w(f"            for (int k = 0; k < {KB}; k++)")
+    w("            {")
+    if VEC4:
+        w(f"                var qa0 = aT4.AsAligned16()[k * {T // 4} + ty]; var qa1 = aT4.AsAligned16()[k * {T // 4} + 16 + ty];")
+        w(f"                var qb0 = bT4.AsAligned16()[k * {T // 4} + tx]; var qb1 = bT4.AsAligned16()[k * {T // 4} + 16 + tx];")
+        for i in range(R):
+            w(f"                float a{i} = qa{i // 4}.{'XYZW'[i % 4]};")
+        for j in range(R):
+            w(f"                float b{j} = qb{j // 4}.{'XYZW'[j % 4]};")
+    else:
+      for i in range(R):
+        w(f"                float a{i} = aT[k * {T} + ty + {16 * i}];")
+      for j in range(R):
+        w(f"                float b{j} = bT[k * {T} + tx + {16 * j}];")
+    for i in range(R):
+        w("                " + " ".join(f"c{i}{j} = float.MultiplyAddEstimate(a{i}, b{j}, c{i}{j});" for j in range(R)))
+    w("            }")
+    w("            Group.Barrier();")
     w("        }")
-w("    }")
+    w("        // the write-back: " + ("a plain store, as RegBlockedImpl" if MATMUL else "fused bias-Add + activation, as FusedRegBlockedLinearActivation"))
+    def own(i, t):
+        return f"{64 * (i // 4)} + 4 * {t} + {i % 4}" if VEC4 else f"{t} + {16 * i}"
+    for i in range(R):
+        w(f"        {{ int row = rowBase + {own(i, 'ty')};")
+        w("          if (row < M)")
+        w("          {")
+        for j in range(R):
+            store = f"c{i}{j}" if MATMUL else f"FusedActivate(c{i}{j}, Bias[col], activation)"
+            w(f"            {{ int col = colBase + {own(j, 'tx')}; if (col < N) Y[{yo}row * N + col] = {store}; }}")
+        w("          }")
+        w("        }")
+    w("    }")
+emit(False)
+if MATMUL:
+    emit(True)
 w("}")
 open(sys.argv[1], "w", encoding="utf-8", newline="\n").write("\n".join(out) + "\n")
 print("wrote", sys.argv[1], len(out), "lines")

@@ -34,7 +34,9 @@ public abstract partial class MLTestBase
         int savedSmall = Conv2DKernel.SmallTileMaxGroups, savedSmall1x1 = Conv2DKernel.SmallTileMaxGroups1x1, savedLarge = Conv2DKernel.LargeTileMinGroups;
         bool savedPatch = Conv2DKernel.Use3x3PatchKernel;
         int savedSplit = Conv2DKernel.LargeSplitKBelowGroups;
-        Conv2DKernel.LargeSplitKBelowGroups = 0;   // split-K sums in another order by design (its own test, Conv_LargeSplitK_MatchesUnsplit); the browser enables it below 32 groups
+        Conv2DKernel.LargeSplitKBelowGroups = 0;
+        bool savedWg = Conv2DKernel.UseWinograd3x3;
+        Conv2DKernel.UseWinograd3x3 = false;   // Winograd is another algorithm (its own test, Conv_Winograd3x3_AtLeastAsAccurateAsDirect); the browser enables it   // split-K sums in another order by design (its own test, Conv_LargeSplitK_MatchesUnsplit); the browser enables it below 32 groups
         Conv2DKernel.Use3x3PatchKernel = false;     // the 64x64 / 32x32 / 128x128 comparisons first; the 3x3 patch kernel is compared below
         Conv2DKernel.SmallTileMaxGroups1x1 = int.MaxValue;   // the 1x1 shapes too
         var report = new List<string>();
@@ -95,7 +97,7 @@ public abstract partial class MLTestBase
                 report.Add($"{name}: {outLen} identical");
             }
         }
-        finally { Conv2DKernel.SmallTileMaxGroups = savedSmall; Conv2DKernel.SmallTileMaxGroups1x1 = savedSmall1x1; Conv2DKernel.LargeTileMinGroups = savedLarge; Conv2DKernel.Use3x3PatchKernel = savedPatch; Conv2DKernel.LargeSplitKBelowGroups = savedSplit; }
+        finally { Conv2DKernel.SmallTileMaxGroups = savedSmall; Conv2DKernel.SmallTileMaxGroups1x1 = savedSmall1x1; Conv2DKernel.LargeTileMinGroups = savedLarge; Conv2DKernel.Use3x3PatchKernel = savedPatch; Conv2DKernel.LargeSplitKBelowGroups = savedSplit; Conv2DKernel.UseWinograd3x3 = savedWg; }
         Console.WriteLine("[ConvSmallTile] " + string.Join("; ", report));
     });
 
