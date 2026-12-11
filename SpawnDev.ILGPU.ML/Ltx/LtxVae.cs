@@ -301,6 +301,9 @@ public sealed class LtxVae : IDisposable
     /// <summary>Tests: whole frames per RGBA part (at most what the buffer limit allows), so a small clip splits into several parts without limiting the decode's own buffers.</summary>
     internal int? RgbaFramesPerPart { get; set; }
 
+    /// <summary>Tests: whole frames per part of a two-level decode's checkpoint store (<see cref="LtxDecodeTiling.StoreFramesPerPart"/>).</summary>
+    internal int? StoreFramesPerPart { get => _tiler.StoreFramesPerPart; set => _tiler.StoreFramesPerPart = value; }
+
     /// <summary>Whole frames per device frame buffer for a clip of <paramref name="pixels"/> pixels a frame: as many as fit the buffer limit (and int.MaxValue elements).</summary>
     public int FramesPerDeviceBuffer(int pixels) => LtxDecodeTiling.FramesPerDeviceBuffer(LtxDecodeTiling.Limit(_acc, MaxBufferBytes), pixels);
 

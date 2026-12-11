@@ -115,6 +115,41 @@ public abstract partial class MLTestBase
             report.Add($"from checkpoint {c.S}, latent {c.Fz}x{c.H}x{c.W} ({8 * (c.Fz - 1) + 1} frames {32 * c.W}x{32 * c.H}), {c.TT}x{c.TY}x{c.TX} tiles, halo {h0}/{h1}/{hs}: " +
                 $"max |d| {m.MaxAbs:E2} ({differ} of {one.Length} values differ), one cell short {n.MaxAbs:E2}; one pass {oneMs:F0} ms, tiled {tiledMs:F0} ms{(pass ? "" : " FAIL")}");
         }
+        // two-level (12-10, Plans/ltx-decode-two-level-tiling-2026-12-10.md): the prefix whole to checkpoint p, then p -> s in tiles whose cores fill a checkpoint store of whole-frame
+        // parts, then the stage tiles from s (reading boxes across parts). Grids big enough that the prefix tiles cut in time and space; the store in several parts.
+        var twoLevel = new (int S, int P, int Fz, int H, int W, int TT, int TY, int TX, int PT, int PY, int PX, int PerPart)[]
+        {
+            (2, 1, 12, 10, 10, 2, 2, 2, 2, 2, 2, 10),  // checkpoint 1 grid 23 x 20 x 20 -> checkpoint 2 45 x 40 x 40 in parts of 10 frames
+            (1, 0, 16, 16, 16, 2, 2, 2, 2, 2, 2, 9),   // checkpoint 0 grid 16 x 16 x 16 -> checkpoint 1 31 x 32 x 32 in parts of 9 frames
+        };
+        try
+        {
+            foreach (var c in twoLevel)
+            {
+                var latent = LtxPipeline.Gaussian(128L * c.Fz * c.H * c.W, 4321 + c.S);
+                vae.PlanOverride = null; vae.StoreFramesPerPart = null;
+                var one = await vae.DecodeAsync(latent, c.Fz, c.H, c.W);
+                if (vae.LastPlan!.Tiled) throw new Exception($"the reference decode of {c} was tiled: {vae.LastPlan}");
+                var (h0, h1, hs) = LtxDecodeTiling.Halos(c.S);
+                var (p0, p1, ps) = LtxDecodeTiling.Halos(c.P, c.S, false);
+                LtxDecodePlan Two(int d) => new(true, c.S, c.TT, c.TY, c.TX, h0, h1, hs, 0, 0, 0, 0, c.PT, c.PY, c.PX, Math.Max(0, p0 - d), Math.Max(0, p1 - d), Math.Max(0, ps - d), c.P);
+                vae.StoreFramesPerPart = c.PerPart;
+                vae.PlanOverride = Two(0);
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var tiled = await vae.DecodeAsync(latent, c.Fz, c.H, c.W);
+                double tiledMs = sw.Elapsed.TotalMilliseconds;
+                vae.PlanOverride = Two(1);
+                var shortHalo = await vae.DecodeAsync(latent, c.Fz, c.H, c.W);
+                vae.PlanOverride = null;
+                var m = WanCompare(tiled, one); var n = WanCompare(shortHalo, one);
+                long differ = 0; for (long i = 0; i < one.Length; i++) if (tiled[i] != one[i]) differ++;
+                bool pass = m.MaxAbs <= 1e-5 && n.MaxAbs > 0 && n.MaxAbs > 10 * m.MaxAbs;
+                ok &= pass;
+                report.Add($"two-level: whole to checkpoint {c.P}, {c.PT}x{c.PY}x{c.PX} prefix tiles (halo {p0}/{p1}/{ps}) to checkpoint {c.S} in parts of {c.PerPart} frames, then {c.TT}x{c.TY}x{c.TX} tiles; " +
+                    $"latent {c.Fz}x{c.H}x{c.W}: max |d| {m.MaxAbs:E2} ({differ} of {one.Length} values differ), prefix halo one cell short {n.MaxAbs:E2}; tiled {tiledMs:F0} ms{(pass ? "" : " FAIL")}");
+            }
+        }
+        finally { vae.PlanOverride = null; vae.StoreFramesPerPart = null; }
         // the automatic plan under a small buffer limit, frames returned on the device in several buffers
         {
             int Fz = 6, H = 5, W = 7, frames = 8 * (Fz - 1) + 1, pixels = 32 * H * 32 * W;

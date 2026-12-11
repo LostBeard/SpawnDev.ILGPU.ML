@@ -13,11 +13,22 @@ using Buf = MemoryBuffer1D<float, Stride1D.Dense>;
 /// frames before / after and <paramref name="HaloS"/> rows and columns around it. <paramref name="PeakBytes"/> and <paramref name="LargestBufferBytes"/> are the plan's own arithmetic;
 /// <paramref name="BudgetBytes"/> and <paramref name="LimitBytes"/> what it was held to.
 /// </summary>
-public sealed record LtxDecodePlan(bool Tiled, int Start, int TilesT, int TilesY, int TilesX, int HaloT0, int HaloT1, int HaloS, long PeakBytes, long LargestBufferBytes, long BudgetBytes, long LimitBytes)
+public sealed record LtxDecodePlan(bool Tiled, int Start, int TilesT, int TilesY, int TilesX, int HaloT0, int HaloT1, int HaloS, long PeakBytes, long LargestBufferBytes, long BudgetBytes, long LimitBytes,
+    int PrefixTilesT = 0, int PrefixTilesY = 0, int PrefixTilesX = 0, int PrefixHaloT0 = 0, int PrefixHaloT1 = 0, int PrefixHaloS = 0, int PrefixFrom = -1)
 {
+    /// <summary>
+    /// Two-level: the prefix runs whole to checkpoint <see cref="PrefixFrom"/> (-1: the latent itself), then from there to checkpoint <see cref="Start"/> in <see cref="PrefixTilesT"/> x
+    /// <see cref="PrefixTilesY"/> x <see cref="PrefixTilesX"/> tiles of <see cref="PrefixFrom"/>'s grid (halos <see cref="PrefixHaloT0"/> / <see cref="PrefixHaloT1"/> frames, <see cref="PrefixHaloS"/>
+    /// cells: <see cref="LtxDecodeTiling.Halos(int, int, bool)"/> of that range) whose exact cores fill a checkpoint store of whole-frame parts, instead of one whole-clip pass to
+    /// <see cref="Start"/> (12-10: at 1344x960 x 257 the whole-clip prefix to checkpoint 2 does not fit 6 GiB; from the latent the halos are ~20 cells, so the tiles start later).
+    /// </summary>
+    public bool PrefixTiled => PrefixTilesT > 0;
+
     /// <summary>One line for logs: the plan and its arithmetic.</summary>
     public override string ToString() => Tiled
-        ? $"tiled from checkpoint {Start}: {TilesT} x {TilesY} x {TilesX} tiles, halo {HaloT0}/{HaloT1} frames {HaloS} px; peak {PeakBytes / 1048576} MiB of {BudgetBytes / 1048576}, largest buffer {LargestBufferBytes / 1048576} MiB of {LimitBytes / 1048576}"
+        ? $"tiled from checkpoint {Start}: {TilesT} x {TilesY} x {TilesX} tiles, halo {HaloT0}/{HaloT1} frames {HaloS} px" +
+          (PrefixTiled ? $" (prefix: whole to checkpoint {PrefixFrom}, then {PrefixTilesT} x {PrefixTilesY} x {PrefixTilesX} tiles, halo {PrefixHaloT0}/{PrefixHaloT1} frames {PrefixHaloS} cells)" : "") +
+          $"; peak {PeakBytes / 1048576} MiB of {BudgetBytes / 1048576}, largest buffer {LargestBufferBytes / 1048576} MiB of {LimitBytes / 1048576}"
         : $"one pass; peak {PeakBytes / 1048576} MiB of {BudgetBytes / 1048576}, largest buffer {LargestBufferBytes / 1048576} MiB of {LimitBytes / 1048576}";
 }
 
@@ -223,9 +234,20 @@ internal sealed class LtxDecodeTiling
     {
         int s = plan.Start, level = Math.Max(s, 0), m = 1 << (3 - level);
         int Ts = Fz, Hs = h, Ws = w;
-        Buf xs = x0;
-        if (s != -1) (xs, Ts, Hs, Ws) = await run(x0.View, x0, -1, s, Ts, Hs, Ws);                       // the prefix, whole
         int Cs = Channels(s), Hp = 32 * h, Wp = 32 * w;
+        // checkpoint s: one buffer (the prefix whole, or the latent itself), or consecutive parts of whole frames (the prefix in tiles)
+        var store = new List<(Buf B, int F0, int N)>();
+        if (s != -1 && plan.PrefixTiled)
+        {
+            await PrefixTiledAsync(plan, x0, Fz, h, w, run, store);
+            Ts = store.Sum(p => p.N); Hs = h << s; Ws = w << s;
+        }
+        else
+        {
+            Buf xs = x0;
+            if (s != -1) (xs, Ts, Hs, Ws) = await run(x0.View, x0, -1, s, Ts, Hs, Ws);                   // the prefix, whole
+            store.Add((xs, 0, Ts));
+        }
         await _acc.SynchronizeAsync();
         _clearTables();
         _temps.Trim();
@@ -249,8 +271,20 @@ internal sealed class LtxDecodeTiling
                         int T = tb - ta, H = yb - ya, W = xb - xa;
                         if (shape != (T, H, W)) { await _acc.SynchronizeAsync(); _clearTables(); shape = (T, H, W); }   // one shape's tables at a time
                         FV xin; Buf? own = null;
-                        if (H == Hs && W == Ws) xin = xs.View.SubView((long)ta * Hs * Ws * Cs, (long)T * Hs * Ws * Cs);  // a whole-frame slab is contiguous: read in place
-                        else { own = _temps.Get((long)T * H * W * Cs); _lk.BoxChannelLast(xs.View, own.View, Hs, Ws, ta, ya, xa, T, H, W, Cs); xin = own.View; }
+                        int inPart = store.FindIndex(p => p.F0 <= ta && tb <= p.F0 + p.N);
+                        if (H == Hs && W == Ws && inPart >= 0)                                          // a whole-frame slab inside one part is contiguous: read in place
+                            xin = store[inPart].B.View.SubView((long)(ta - store[inPart].F0) * Hs * Ws * Cs, (long)T * Hs * Ws * Cs);
+                        else
+                        {
+                            own = _temps.Get((long)T * H * W * Cs);
+                            foreach (var p in store)
+                            {
+                                int fs = Math.Max(ta, p.F0), fe = Math.Min(tb, p.F0 + p.N);
+                                if (fs >= fe) continue;
+                                _lk.BoxChannelLast(p.B.View, own.View.SubView((long)(fs - ta) * H * W * Cs, (long)(fe - fs) * H * W * Cs), Hs, Ws, fs - p.F0, ya, xa, fe - fs, H, W, Cs);
+                            }
+                            xin = own.View;
+                        }
                         Buf x;
                         (x, T, H, W) = await run(xin, own, s, 3, T, H, W);
                         var video = head(x, T, H, W);                                                   // [3, T, 4H, 4W] of the box
@@ -266,7 +300,77 @@ internal sealed class LtxDecodeTiling
         finally
         {
             Tiling = false;
-            _temps.Drop(chunk); _temps.Drop(xs); _temps.Flush();
+            _temps.Drop(chunk); foreach (var p in store) _temps.Drop(p.B); _temps.Flush();
+        }
+    }
+
+    /// <summary>Tests: whole frames per part of a tiled prefix's checkpoint store (at most what the buffer limit allows), so a small clip splits into several parts.</summary>
+    internal int? StoreFramesPerPart { get; set; }
+
+    /// <summary>
+    /// The two-level decode's prefix: the decoder from the latent voxels <paramref name="x0"/> [Fz, h, w, 128] (consumed) whole to checkpoint p = <paramref name="plan"/>.PrefixFrom, then from p
+    /// to s = Start in tiles of p's grid with the halos of that range; each tile's exact core goes into <paramref name="store"/>, consecutive parts of whole frames of checkpoint s (channel-last),
+    /// each within the buffer limit. With m = 2^(stages from p to s): global frame f is the box's local frame f - m * ta (the box's first doubled frame is dropped, as the clip's); rows and columns scale by m.
+    /// </summary>
+    private async Task PrefixTiledAsync(LtxDecodePlan plan, Buf x0, int Fz, int h, int w, LtxDecoderRange run, List<(Buf B, int F0, int N)> store)
+    {
+        int s = plan.Start, pf = plan.PrefixFrom, mp = 1 << (s - Math.Max(pf, 0)), Cs = Channels(s), Cp = Channels(pf);
+        int Ts = Fz; for (int k = 0; k < s; k++) Ts = 2 * Ts - 1;
+        int Hs = h << s, Ws = w << s;
+        Buf src = x0; int Tp = Fz, Hq = h, Wq = w;
+        if (pf != -1)
+        {
+            (src, Tp, Hq, Wq) = await run(x0.View, x0, -1, pf, Fz, h, w);                                // whole to p (x0 is consumed)
+            await _acc.SynchronizeAsync(); _clearTables(); _temps.Trim();
+        }
+        long limit = plan.LimitBytes > 0 ? plan.LimitBytes : Limit(_acc, null);
+        long perPartL = Math.Max(1, Math.Min(limit / 4, int.MaxValue) / ((long)Hs * Ws * Cs));
+        int perPart = (int)Math.Min(StoreFramesPerPart is int sp ? Math.Clamp(sp, 1, perPartL) : perPartL, Ts);
+        try
+        {
+            for (int f0 = 0; f0 < Ts; f0 += perPart) store.Add((_temps.GetFresh((long)Math.Min(perPart, Ts - f0) * Hs * Ws * Cs), f0, Math.Min(perPart, Ts - f0)));
+            var tR = Ranges(Tp, plan.PrefixTilesT); var yR = Ranges(Hq, plan.PrefixTilesY); var xR = Ranges(Wq, plan.PrefixTilesX);
+            (int, int, int) shape = default;
+            Tiling = true;
+            foreach (var (a, b) in tR)
+            {
+                var (f0c, nfc) = OutFrames(a, b, mp);
+                int ta = Math.Max(0, a - plan.PrefixHaloT0), tb = Math.Min(Tp, b + plan.PrefixHaloT1);
+                foreach (var (y0, y1) in yR)
+                {
+                    int ya = Math.Max(0, y0 - plan.PrefixHaloS), yb = Math.Min(Hq, y1 + plan.PrefixHaloS);
+                    foreach (var (x0c, x1c) in xR)
+                    {
+                        int xa = Math.Max(0, x0c - plan.PrefixHaloS), xb = Math.Min(Wq, x1c + plan.PrefixHaloS);
+                        int T = tb - ta, H = yb - ya, W = xb - xa;
+                        if (shape != (T, H, W)) { await _acc.SynchronizeAsync(); _clearTables(); shape = (T, H, W); }   // one shape's tables at a time
+                        var own = _temps.Get((long)T * H * W * Cp);
+                        _lk.BoxChannelLast(src.View, own.View, Hq, Wq, ta, ya, xa, T, H, W, Cp);
+                        Buf x;
+                        (x, T, H, W) = await run(own.View, own, pf, s, T, H, W);                         // own is consumed
+                        foreach (var p in store)
+                        {
+                            int fs = Math.Max(f0c, p.F0), fe = Math.Min(f0c + nfc, p.F0 + p.N);
+                            if (fs >= fe) continue;
+                            _lk.PutBoxChannelLast(x.View, p.B.View, H, W, fs - mp * ta, mp * (y0 - ya), mp * (x0c - xa), fe - fs, mp * (y1 - y0), mp * (x1c - x0c),
+                                Hs, Ws, fs - p.F0, mp * y0, mp * x0c, Cs);
+                        }
+                        _temps.Drop(x); _temps.Flush();
+                    }
+                }
+            }
+        }
+        catch
+        {
+            await _acc.SynchronizeAsync();
+            foreach (var p in store) _temps.Drop(p.B);
+            store.Clear();
+            throw;
+        }
+        finally
+        {
+            Tiling = false;
+            _temps.Drop(src); _temps.Flush();
         }
     }
 
