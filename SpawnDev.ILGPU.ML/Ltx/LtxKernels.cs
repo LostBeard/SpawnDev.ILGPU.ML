@@ -527,6 +527,27 @@ public sealed class LtxKernels
         _boxChannelLast(nT * nY * nX * C, src, dst, sH, sW, t0, y0, x0, nY, nX, C);
     }
 
+    // the core [nT, nY, nX, C] of a box [*, bY, bX, C] (at (ct, cy, cx) inside it) into a channel-last store [*, dH, dW, C] at (t0, y0, x0): a prefix tile's exact
+    // core into the checkpoint store of the two-level tiled decode (Plans/ltx-decode-two-level-tiling-2026-12-10.md). Packed pairs: (hi << 16) | lo (dims < 65536).
+    private Action<Index1D, FV, FV, int, int, int, int, int, int, int, int, int, int>? _putBoxChannelLast;
+    private static void PutBoxChannelLastImpl(Index1D i, FV box, FV dst, int dH, int dW, int t0, int yx0, int bY, int bX, int ct, int cyx, int nYX, int C)
+    {
+        int nY = nYX >> 16, nX = nYX & 0xFFFF, y0 = yx0 >> 16, x0 = yx0 & 0xFFFF, cy = cyx >> 16, cx = cyx & 0xFFFF;
+        int c = i % C, r = i / C, x = r % nX; r /= nX;
+        int y = r % nY, t = r / nY;
+        dst[(((long)(t0 + t) * dH + y0 + y) * dW + x0 + x) * C + c] = box[(((long)(ct + t) * bY + cy + y) * bX + cx + x) * C + c];
+    }
+    /// <summary>
+    /// Copy the core [<paramref name="nT"/>, <paramref name="nY"/>, <paramref name="nX"/>, C] at (<paramref name="ct"/>, <paramref name="cy"/>, <paramref name="cx"/>) of the channel-last box
+    /// [*, <paramref name="bY"/>, <paramref name="bX"/>, C] into the channel-last <paramref name="dst"/> [*, <paramref name="dH"/>, <paramref name="dW"/>, C] at (<paramref name="t0"/>, <paramref name="y0"/>, <paramref name="x0"/>).
+    /// </summary>
+    public void PutBoxChannelLast(FV box, FV dst, int bY, int bX, int ct, int cy, int cx, int nT, int nY, int nX, int dH, int dW, int t0, int y0, int x0, int C)
+    {
+        if (bY >= 65536 || bX >= 65536 || dH >= 65536 || dW >= 65536) throw new ArgumentException("PutBoxChannelLast packs rows and columns in 16 bits");
+        _putBoxChannelLast ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int, int, int, int, int, int, int, int, int>(PutBoxChannelLastImpl);
+        _putBoxChannelLast(nT * nY * nX * C, box, dst, dH, dW, t0, (y0 << 16) | x0, bY, bX, ct, (cy << 16) | cx, (nY << 16) | nX, C);
+    }
+
     // a box [3, nF, nY, nX] of channel-first planes copied between two videos: src at element sBase of each plane (planes sPlane apart, frames sFrame apart, rows sW apart), dst likewise
     private Action<Index1D, FV, FV, int, int, int, int, int, int, int, int, int, int, int>? _boxPlanes;
     private static void BoxPlanesImpl(Index1D i, FV src, FV dst, int sPlane, int sBase, int sFrame, int sW, int dPlane, int dBase, int dFrame, int dW, int nF, int nY, int nX)

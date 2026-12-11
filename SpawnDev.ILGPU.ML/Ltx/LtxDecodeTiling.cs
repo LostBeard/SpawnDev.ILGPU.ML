@@ -292,24 +292,33 @@ internal sealed class LtxDecodeTiling
     /// How far a wrong value at a tile's cut spreads by the end of the decoder, in output-level cells, for a run from checkpoint <paramref name="from"/>: each 3x3x3 convolution adds one
     /// cell, each upsampler doubles the reach (in time: the first doubled frame is dropped, so the reach from the start becomes 2c - 1, from the end 2c).
     /// </summary>
-    internal static (int Start, int End, int Space) Reach(int from)
+    internal static (int Start, int End, int Space) Reach(int from) => Reach(from, 3, true);
+
+    /// <summary>
+    /// <see cref="Reach(int)"/> for the decoder from checkpoint <paramref name="from"/> to checkpoint <paramref name="to"/> (in cells of <paramref name="to"/>'s level), then the head's conv_out
+    /// when <paramref name="head"/>: the two-level tiled decode's prefix tiles (latent -> checkpoint s) run a part of the decoder and need only its reach.
+    /// </summary>
+    internal static (int Start, int End, int Space) Reach(int from, int to, bool head)
     {
         int cs = 0, ce = 0, c = 0;
         if (from == -1) { cs += 1 + 2 * ResnetsPerBlock; ce = cs; c = cs; }                            // conv_in + the mid block's convolutions
-        for (int stage = Math.Max(from, 0); stage < 3; stage++)
+        for (int stage = Math.Max(from, 0); stage < to; stage++)
         {
             cs += 1; ce += 1; c += 1;                                                                   // the upsampler's convolution
             cs = 2 * cs - 1; ce *= 2; c *= 2;
             cs += 2 * ResnetsPerBlock; ce += 2 * ResnetsPerBlock; c += 2 * ResnetsPerBlock;
         }
-        return (cs + 1, ce + 1, c + 1);                                                                 // conv_out
+        return head ? (cs + 1, ce + 1, c + 1) : (cs, ce, c);                                            // conv_out
     }
 
-    /// <summary>The halos at checkpoint <paramref name="from"/>'s level that cover <see cref="Reach"/>: (frames before, frames after, rows / columns).</summary>
-    internal static (int T0, int T1, int S) Halos(int from)
+    /// <summary>The halos at checkpoint <paramref name="from"/>'s level that cover <see cref="Reach(int)"/>: (frames before, frames after, rows / columns).</summary>
+    internal static (int T0, int T1, int S) Halos(int from) => Halos(from, 3, true);
+
+    /// <summary>The halos at checkpoint <paramref name="from"/>'s level that cover <see cref="Reach(int, int, bool)"/> of the run to <paramref name="to"/> (the prefix tiles of a two-level decode).</summary>
+    internal static (int T0, int T1, int S) Halos(int from, int to, bool head)
     {
-        var (cs, ce, c) = Reach(from);
-        int m = 1 << (3 - Math.Max(from, 0));
+        var (cs, ce, c) = Reach(from, to, head);
+        int m = 1 << (Math.Max(to, 0) - Math.Max(from, 0));                                             // to's cells a from cell becomes (time: the first doubled frame is dropped)
         // the core's first output frame is local m * halo - m + 1 (OutFrames): it must be past the cs frames the cut spoils; its last is m * halo frames before the box's end
         return ((cs + m - 1 + m - 1) / m, (ce + m - 1) / m, (c + m - 1) / m);
     }
