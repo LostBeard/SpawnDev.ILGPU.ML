@@ -1084,6 +1084,12 @@ public class GraphExecutor : IDisposable
     /// measured and ruled out.
     /// </para>
     /// </remarks>
+    /// <summary>
+    /// Browser: <see cref="RunAsync"/> gives the page a turn (a 1 ms timer) between nodes once this much host time has passed since the last one (0 = never). A warm run
+    /// rarely reaches it; a cold one (kernels generated synchronously inside each node's first Execute) is cut into page-sized pieces instead of one multi-second block.
+    /// </summary>
+    public static int BrowserYieldMs { get; set; } = 200;
+
     public static bool KeepDrainsDuringCapture
     {
         get => _keepDrainsDuringCapture && InCaptureFlow;
@@ -3983,8 +3989,14 @@ public class GraphExecutor : IDisposable
         int[]? warmOrder = foldWarm && FoldWarmSkipFolded ? _foldWarmOrder : null;
         int loopCount = warmOrder?.Length ?? loopNodes.Length;
         if (warmOrder != null) LastRunFoldedNodes += _foldWarmSkipped;
+        bool yieldToPage = _browserSubmits && BrowserYieldMs > 0 && !SuppressDrains;
+        var yieldSw = yieldToPage ? System.Diagnostics.Stopwatch.StartNew() : null;
         for (int loopPos = 0; loopPos < loopCount; loopPos++)
         {
+            // Browser: hand the page a turn between nodes once BrowserYieldMs of host time has passed (a cold run generates each node's kernels synchronously inside
+            // its Execute: SD 1.5's first UNet call blocked Chrome's page thread 8.2 s, CLIP's 4.8 s; Lore 12-11). A timer (a real browser task), not Task.Yield,
+            // which can continue without the event loop's turn. Never inside a capture (SuppressDrains).
+            if (yieldSw != null && yieldSw.ElapsedMilliseconds >= BrowserYieldMs) { await Task.Delay(1); yieldSw.Restart(); }
             var node = loopNodes[warmOrder != null ? warmOrder[loopPos] : loopPos];
             if (opProf != null) OpProfileMark(node.OpType);
             if (opProf != null) PhaseMark(0);

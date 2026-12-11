@@ -160,6 +160,64 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// A cold first run gives the page turns (GraphExecutor.BrowserYieldMs, 12-11: SD 1.5's first UNet call blocked Chrome's page thread 8.2 s, all of it kernels generated
+    /// synchronously inside the nodes): a cold MobileNetV2 first run (fresh accelerator, in-memory kernels cleared) with the yields off, then forced at every node (1 ms):
+    /// the same outputs, bit for bit. The page-side effect is measured where it matters, by SpawnGen's long-task observer (Lore): a .NET heartbeat task cannot see
+    /// the page thread here (run 76: Task.Run's loop kept 10 ms gaps with the yields off).
+    /// </summary>
+    [TestMethod(Timeout = 600000, Category = "HeavyCpu")]
+    public async Task<string> ColdStart_MobileNetV2_FirstRunYieldsToPage() => await RunTest(async accelerator =>
+    {
+        if (accelerator is not WebGPUAccelerator) throw new UnsupportedTestException("the browser's page thread");
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        var bytes = await http.GetByteArrayAsync("models/mobilenetv2/model.onnx");
+        var input = new float[3 * 224 * 224];
+        var rng = new Random(11);
+        for (int i = 0; i < input.Length; i++) input[i] = (float)(rng.NextDouble() * 2 - 1);
+        var contexts = new List<Context>();
+        async Task<Accelerator> Fresh() { var b = MLContext.Create(); await b.WebGPU(); var ctx = b.ToContext(); contexts.Add(ctx); return await ctx.CreatePreferredAcceleratorAsync(); }
+        int savedYield = Graph.GraphExecutor.BrowserYieldMs;
+        bool storeWas = ShaderCacheStore.Enabled;
+        ShaderCacheStore.Enabled = false;
+        async Task<(double MaxGapMs, float[] Out)> ColdRun(int yieldMs)
+        {
+            Graph.GraphExecutor.BrowserYieldMs = yieldMs;
+            ShaderArtifactCache.Clear();
+            using var acc = await Fresh();
+            using var session = await InferenceSession.CreateFromStreamAsync(acc, new MemoryStream(bytes, writable: false));
+            using var t = OwnedTensor<float>.FromHost(acc, input, new[] { 1, 3, 224, 224 });
+            bool done = false; double maxGap = 0;
+            var beat = Task.Run(async () =>
+            {
+                var sw = Stopwatch.StartNew(); double last = 0;
+                while (!done) { await Task.Delay(10); double now = sw.Elapsed.TotalMilliseconds; maxGap = Math.Max(maxGap, now - last); last = now; }
+            });
+            float[] o;
+            using (var outs = await session.RunOwnedAsync(new Dictionary<string, Tensor<float>> { [session.InputNames[0]] = t }))
+                o = await outs[session.OutputNames[0]].ToHostAsync();
+            done = true; await beat;
+            return (maxGap, o);
+        }
+        try
+        {
+            var off = await ColdRun(0);
+            var on = await ColdRun(1);
+            int differ = 0;
+            for (int i = 0; i < off.Out.Length; i++) if (BitConverter.SingleToInt32Bits(off.Out[i]) != BitConverter.SingleToInt32Bits(on.Out[i])) differ++;
+            var report = $"cold first run with a page yield at every node vs none: {differ} of {off.Out.Length} outputs differ";
+            Console.WriteLine("[ColdStart] " + report);
+            if (differ != 0) throw new Exception(report);
+            return report;
+        }
+        finally
+        {
+            Graph.GraphExecutor.BrowserYieldMs = savedYield;
+            ShaderCacheStore.Enabled = storeWas;
+            foreach (var c in contexts) c.Dispose();
+        }
+    });
+
+    /// <summary>
     /// Session creation from the OPFS-backed stream a page gets from <see cref="Hub.ModelHub.OpenStreamFromUrlAsync"/> against a MemoryStream of the same file,
     /// alternated three times after one warm-up create, each split by its progress stages (Bones, 2026-11-26: in the demo page upload took ~240 ms against PMT's 57
     /// from memory). A measurement.

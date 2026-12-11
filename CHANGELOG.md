@@ -4,6 +4,12 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **Cold first runs give the browser page turns** (`GraphExecutor.BrowserYieldMs`, 200 ms): `RunAsync` hands the page a 1 ms timer between nodes once that much host time
+  has passed (never inside a capture). A cold first run generates each node's kernels synchronously inside it: SD 1.5's first UNet call blocked Chrome's page 8.2 s,
+  CLIP's 4.8 s (Lore). A warm run rarely reaches it. Outputs unchanged (a yield at every node vs none: bitwise, Chrome).
+- Split-K measured on the RTX 2060 (Lore): -31 ms GPU a UNet call (869.7 -> 838.5), pictures within one 8-bit level on 0.1% of pixels; the steady calls are GPU-bound,
+  so it reaches the wall clock. WebGPU: `Conv_LargeSplitK_MatchesUnsplit` green.
+
 - **Large conv split-K where its grid cannot fill the GPU** (`Conv2DKernel.LargeSplitKBelowGroups`, browser 32 groups, desktop off; target 96): the K tiles in ranges, one
   a group, raw partial sums, then an ordered reduce (+ bias, activation). The browser's SD 12^2 convs ran 20 groups at ~1 TFLOP/s on an RTX 2060 (Lore's eager
   timestamps). Another sum order than the unsplit kernels (fp32 rounding only): `Conv_LargeSplitK_MatchesUnsplit` (SD 1280 -> 1280 at 12^2 and an odd batched,
