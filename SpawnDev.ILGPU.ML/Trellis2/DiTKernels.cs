@@ -945,10 +945,17 @@ public sealed class DiTKernels
         _phaseT = now;
     }
 
+    /// <summary>
+    /// The portable flash kernels take every head in one dispatch too (the token-major pack the tensor-core width kernels use) instead of a dispatch a head.
+    /// 12-11 (Lore, eager timestamps, Chrome on an RTX 2060, SD 1.5 768): a head of 9216 queries was 72 groups (2.4 waves on 30 SMs), at 48^2 18 and at 24^2 5;
+    /// all heads: 576 / 144 / 40. The same kernel and per-query arithmetic: the same bits. Settable (A/B).
+    /// </summary>
+    public static bool TiledAllHeads = Environment.GetEnvironmentVariable("ML_TILED_ALL_HEADS") != "0";
+
     public bool TryAttentionHeadMajor(FV q, FV k, FV v, FV o, int heads, int Sq, int Sk, int D, float scale)
     {
         if (UsesMmaExactAttention(D) || UsesMmaAttention(D) || !(UsesTiledAttention(D) || UsesMmaWidthAttention(D))) return false;
-        if (UsesMmaWidthAttention(D))
+        if (UsesMmaWidthAttention(D) || (TiledAllHeads && UsesTiledAttention(D)))
         {
             // all heads in ONE dispatch (12-08, run 27: per-head launches left the low-resolution blocks at 5 / 18 groups for 46 SMs): q and k | v laid
             // out token-major ([S, H D], [S, 2 H D]: the kernel's own layout), the output back to head-major

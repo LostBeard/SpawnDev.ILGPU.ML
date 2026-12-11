@@ -364,6 +364,55 @@ public abstract partial class MLTestBase
     private static void SamplerTestModelImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> v, float a, float b) => v[i] = a * x[i] + b;
 
     /// <summary>
+    /// DiTKernels.TryAttentionHeadMajor (the ONNX attention operator's route at the SD widths) with the portable kernels: all heads in one dispatch (TiledAllHeads, 12-11)
+    /// against a dispatch a head, bitwise, and both against a float64 reference, at D 40 / 80 / 160 (8 heads, 300 queries x 333 keys). Tensor cores off, so CUDA gates it too.
+    /// </summary>
+    [TestMethod]
+    public async Task Trellis2_HeadMajorAttention_AllHeadsOneDispatch_MatchesPerHead() => await RunTest(async accelerator =>
+    {
+        RequireTrellisBackend(accelerator);
+        var dk = new DiTKernels(accelerator);
+        bool savedAll = DiTKernels.TiledAllHeads, savedTc = DiTKernels.EnableTensorCores;
+        DiTKernels.EnableTensorCores = false;
+        var report = new List<string>();
+        try
+        {
+            foreach (int D in new[] { 40, 80, 160 })
+            {
+                if (!dk.UsesFlashAttention(D)) throw new UnsupportedTestException($"no flash attention for D={D} on this backend");
+                const int H = 8, Sq = 300, Sk = 333;
+                var rng = new Random(1100 + D);
+                float[] Rand(long n) { var a = new float[n]; for (long i = 0; i < n; i++) a[i] = (float)(rng.NextDouble() * 4 - 2); return a; }
+                var qh = Rand((long)H * Sq * D); var kh = Rand((long)H * Sk * D); var vh = Rand((long)H * Sk * D);   // head-major [H, S, D]
+                using var qb = accelerator.Allocate1D(qh); using var kb = accelerator.Allocate1D(kh); using var vb = accelerator.Allocate1D(vh);
+                async Task<float[]> Run(bool all)
+                {
+                    DiTKernels.TiledAllHeads = all;
+                    using var ob = accelerator.Allocate1D<float>((long)H * Sq * D);
+                    if (!dk.TryAttentionHeadMajor(qb.View, kb.View, vb.View, ob.View, H, Sq, Sk, D, 0f)) throw new Exception($"TryAttentionHeadMajor declined D={D}");
+                    return await ob.View.CopyToHostAsync();
+                }
+                var perHead = await Run(false); var allHeads = await Run(true);
+                int differ = 0; for (int i = 0; i < perHead.Length; i++) if (BitConverter.SingleToInt32Bits(perHead[i]) != BitConverter.SingleToInt32Bits(allHeads[i])) differ++;
+                double maxErr = 0, scale = 1 / Math.Sqrt(D); var p = new double[Sk];
+                for (int h = 0; h < H; h++)
+                    for (int i = 0; i < Sq; i += 7)                                                       // every 7th query: enough to catch a layout error
+                    {
+                        double mx = double.MinValue;
+                        for (int j = 0; j < Sk; j++) { double s = 0; for (int d = 0; d < D; d++) s += (double)qh[((long)h * Sq + i) * D + d] * kh[((long)h * Sk + j) * D + d]; p[j] = s * scale; mx = Math.Max(mx, p[j]); }
+                        double sum = 0; for (int j = 0; j < Sk; j++) { p[j] = Math.Exp(p[j] - mx); sum += p[j]; }
+                        for (int d = 0; d < D; d++) { double acc = 0; for (int j = 0; j < Sk; j++) acc += p[j] * vh[((long)h * Sk + j) * D + d]; maxErr = Math.Max(maxErr, Math.Abs(allHeads[((long)h * Sq + i) * D + d] - acc / sum)); }
+                    }
+                if (differ != 0) throw new Exception($"D={D}: all heads in one dispatch differs from a dispatch a head in {differ} of {perHead.Length} values on {accelerator.AcceleratorType}");
+                if (maxErr > 1e-4) throw new Exception($"D={D}: max |err| {maxErr:E2} vs float64 on {accelerator.AcceleratorType}");
+                report.Add($"D{D} all heads == per head bitwise, {maxErr:E1} vs float64");
+            }
+        }
+        finally { DiTKernels.TiledAllHeads = savedAll; DiTKernels.EnableTensorCores = savedTc; }
+        return string.Join("; ", report);
+    });
+
+    /// <summary>
     /// The register-blocked D = 40 flash kernels (TiledAttention.CrossD40Rb / SelfD40Rb, 12-09: the SD 1.x UNet's 96^2 self-attention) against a float64 host
     /// reference, next to the D = 40 shuffle kernel they replace (DiTKernels.UseRegisterBlockedD40 off): several 128-query groups and a ragged 32-key tile (Nq 300,
     /// Nk 333, 3 heads), self- and cross-shaped. Where the backend shuffles and a group may hold 30 KB of shared memory the register-blocked kernel must be the one

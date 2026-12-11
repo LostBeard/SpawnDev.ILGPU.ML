@@ -4,6 +4,11 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **Portable flash attention: all heads in one dispatch** (`DiTKernels.TiledAllHeads`, default on): the ONNX attention route ran a dispatch a head, so on an RTX 2060
+  (30 SMs) a 96^2 head of 9216 queries was 72 groups (2.4 waves), 48^2 18, 24^2 5 (Lore's eager timestamps); now the token-major pack the tensor-core width kernels use
+  feeds every head to one dispatch (576 / 144 / 40 groups). The same kernel and per-query arithmetic: all heads == a dispatch a head, bitwise, at D 40 / 80 / 160 on
+  WebGPU, CUDA and OpenCL (`Trellis2_HeadMajorAttention_AllHeadsOneDispatch_MatchesPerHead`).
+
 ## 5.8.64
 
 Release gate: all lanes 8363 passed, 0 failed (run 72, SpawnDev.ILGPU 5.4.69).
