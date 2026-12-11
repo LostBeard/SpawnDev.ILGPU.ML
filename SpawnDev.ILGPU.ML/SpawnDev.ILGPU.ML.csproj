@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.63</Version>
-		<PackageReleaseNotes>v5.8.63 - browser SD 1.x 8% faster a UNet call (RTX 2060, Chrome): register-blocked D = 40 flash attention and a 3x3-specialised conv. Full history: CHANGELOG.md</PackageReleaseNotes>
+		<Version>5.8.64</Version>
+		<PackageReleaseNotes>v5.8.64 - LTX in the browser: no page freezes (GPU waits in the DiT and decode), device RGBA frames (ComfyUI rounding option), two-level decode tiling (TJ's 1344x960 x 257 decode 60+ min to 3 min on an RTX 2060). Full history: CHANGELOG.md</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>

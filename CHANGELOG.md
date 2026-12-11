@@ -4,6 +4,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+## 5.8.64
+
+Release gate: all lanes 8363 passed, 0 failed (run 72, SpawnDev.ILGPU 5.4.69).
+
 - **LTX / LTX-2 decode: two-level tiling** (Plans/ltx-decode-two-level-tiling-2026-12-10.md): where the whole-clip prefix to a checkpoint does not fit, the planner runs
   it whole to an earlier checkpoint, then in tiles (that range's halos) whose exact cores fill a checkpoint store of whole-frame parts, then the stage tiles read boxes
   across the parts. TJ's 1344x960 x 257 with device RGBA in Chrome's 6 GiB: checkpoint 2 with 6 x 2 x 4 stage tiles (halo 7) after 2 x 1 x 2 prefix tiles from
