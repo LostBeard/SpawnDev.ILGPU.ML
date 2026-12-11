@@ -284,6 +284,21 @@ public sealed class LtxVae : IDisposable
     public Task<IReadOnlyList<MemoryBuffer1D<float, Stride1D.Dense>>> DecodeDeviceFramePartsAsync(FV z, int Fz, int h, int w, float timestep = 0.05f, float noiseScale = 0f, float[]? noise = null)
         => Parts(null, z, Fz, h, w, timestep, noiseScale, noise, single: false);
 
+    /// <summary>
+    /// <see cref="DecodeAsync"/> into device buffers the caller owns, as packed RGBA8: one int a pixel (little-endian R, G, B, A; A = 255), <see cref="DecodeRgbaFramesAsync"/>'s rounding,
+    /// in consecutive buffers of whole frames within the device's buffer limit. Nothing is read back. A third of <see cref="DecodeDeviceFramePartsAsync(float[], int, int, int, float, float, float[])"/>'s
+    /// memory, which the decode plan gets back (fewer, larger tiles at large sizes).
+    /// </summary>
+    public Task<IReadOnlyList<MemoryBuffer1D<int, Stride1D.Dense>>> DecodeDeviceRgbaPartsAsync(float[] z, int Fz, int h, int w, float timestep = 0.05f, float noiseScale = 0f, float[]? noise = null)
+        => _tiler.RgbaPartsAsync(Fz, h, w, LtxDecodeTiling.Limit(_acc, MaxBufferBytes), (sinkBytes, sink) => DecodeCoreAsync(z, null, Fz, h, w, timestep, noiseScale, noise, sinkBytes, sink), RgbaFramesPerPart);
+
+    /// <summary><see cref="DecodeDeviceRgbaPartsAsync(float[], int, int, int, float, float, float[])"/> from a device latent [128, Fz, h, w] (read, not modified): nothing crosses to the host.</summary>
+    public Task<IReadOnlyList<MemoryBuffer1D<int, Stride1D.Dense>>> DecodeDeviceRgbaPartsAsync(FV z, int Fz, int h, int w, float timestep = 0.05f, float noiseScale = 0f, float[]? noise = null)
+        => _tiler.RgbaPartsAsync(Fz, h, w, LtxDecodeTiling.Limit(_acc, MaxBufferBytes), (sinkBytes, sink) => DecodeCoreAsync(null, z, Fz, h, w, timestep, noiseScale, noise, sinkBytes, sink), RgbaFramesPerPart);
+
+    /// <summary>Tests: whole frames per RGBA part (at most what the buffer limit allows), so a small clip splits into several parts without limiting the decode's own buffers.</summary>
+    internal int? RgbaFramesPerPart { get; set; }
+
     /// <summary>Whole frames per device frame buffer for a clip of <paramref name="pixels"/> pixels a frame: as many as fit the buffer limit (and int.MaxValue elements).</summary>
     public int FramesPerDeviceBuffer(int pixels) => LtxDecodeTiling.FramesPerDeviceBuffer(LtxDecodeTiling.Limit(_acc, MaxBufferBytes), pixels);
 

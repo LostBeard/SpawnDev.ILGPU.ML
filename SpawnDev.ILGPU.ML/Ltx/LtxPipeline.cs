@@ -139,6 +139,12 @@ public sealed class LtxRequest
     /// device, nothing read back. Takes precedence over <see cref="RgbaFrames"/>.
     /// </summary>
     public bool DeviceFrames { get; init; }
+    /// <summary>
+    /// Return the frames on the device as packed RGBA8 (<see cref="WanVideo.DeviceRgbaParts"/>: one int a pixel, owned by the caller) instead of floats: a third of
+    /// <see cref="DeviceFrames"/>' memory, and the decode plan gets the difference (TJ's 1344x960 x 257 in Chrome: 108 tiles instead of 3,080). Nothing read back.
+    /// Takes precedence over <see cref="DeviceFrames"/> and <see cref="RgbaFrames"/>.
+    /// </summary>
+    public bool DeviceRgbaFrames { get; init; }
 
     /// <summary>
     /// Pictures / clips to condition on (empty or null: text to video). With conditions the pipeline follows LTXConditionPipeline: per-token timesteps, the causal time positions
@@ -352,7 +358,7 @@ public sealed class LtxPipeline : IDisposable
     {
         if (req.Upscale) return await GenerateMultiScaleAsync(req, progress, ct);
         int Fz = (req.Frames - 1) / TemporalRatio + 1, h = req.Height / SpatialRatio, w = req.Width / SpatialRatio;
-        if (req.DeviceFrames)
+        if (req.DeviceFrames || req.DeviceRgbaFrames)
         {
             using var dl = await DenoiseDeviceAsync(req, progress, ct);
             return await DecodeDeviceLatentAsync(req, dl, Fz, h, w, progress, ct);
@@ -366,19 +372,20 @@ public sealed class LtxPipeline : IDisposable
         progress?.Report(new WanProgress("decode", 0, "loading the VAE"));
         LtxDecodePlan? plan;
         float[] video = Array.Empty<float>();
-        byte[][]? rgba = null; IReadOnlyList<MemoryBuffer1D<float, Stride1D.Dense>>? deviceFrames = null;
+        byte[][]? rgba = null; IReadOnlyList<MemoryBuffer1D<float, Stride1D.Dense>>? deviceFrames = null; IReadOnlyList<MemoryBuffer1D<int, Stride1D.Dense>>? rgbaParts = null;
         var decodeNoise = req.DecodeNoiseScale != 0f ? Gaussian(latent.Length, req.Seed + 104729L) : null;
         using (var vw = await AcquireAsync(_paths.Vae, ct))
         using (var vae = new LtxVae(_acc, vw.W))
         {
             progress?.Report(new WanProgress("decode", 0, "decoding the video"));
-            if (req.DeviceFrames) deviceFrames = await vae.DecodeDeviceFramePartsAsync(latent, Fz, h, w, req.DecodeTimestep, req.DecodeNoiseScale, decodeNoise);
+            if (req.DeviceRgbaFrames) rgbaParts = await vae.DecodeDeviceRgbaPartsAsync(latent, Fz, h, w, req.DecodeTimestep, req.DecodeNoiseScale, decodeNoise);
+            else if (req.DeviceFrames) deviceFrames = await vae.DecodeDeviceFramePartsAsync(latent, Fz, h, w, req.DecodeTimestep, req.DecodeNoiseScale, decodeNoise);
             else if (req.RgbaFrames) rgba = await vae.DecodeRgbaFramesAsync(latent, Fz, h, w, req.DecodeTimestep, req.DecodeNoiseScale, decodeNoise);
             else video = await vae.DecodeAsync(latent, Fz, h, w, req.DecodeTimestep, req.DecodeNoiseScale, decodeNoise);
             plan = vae.LastPlan;
         }
         progress?.Report(new WanProgress("decode", 1, $"done ({plan})"));
-        return new WanVideo { Data = video, FramesRgba = rgba, DeviceFrameParts = deviceFrames, Width = SpatialRatio * w, Height = SpatialRatio * h, Frames = TemporalRatio * (Fz - 1) + 1, Latent = latent };
+        return new WanVideo { Data = video, FramesRgba = rgba, DeviceFrameParts = deviceFrames, DeviceRgbaParts = rgbaParts, Width = SpatialRatio * w, Height = SpatialRatio * h, Frames = TemporalRatio * (Fz - 1) + 1, Latent = latent };
     }
 
     // DeviceFrames: the decode reads the latent on the device (WanVideo.Latent stays null, as Wan's device run)
@@ -386,17 +393,19 @@ public sealed class LtxPipeline : IDisposable
     {
         progress?.Report(new WanProgress("decode", 0, "loading the VAE"));
         var decodeNoise = req.DecodeNoiseScale != 0f ? Gaussian(latent.Length, req.Seed + 104729L) : null;
-        IReadOnlyList<MemoryBuffer1D<float, Stride1D.Dense>> frames;
+        IReadOnlyList<MemoryBuffer1D<float, Stride1D.Dense>>? frames = null;
+        IReadOnlyList<MemoryBuffer1D<int, Stride1D.Dense>>? rgbaParts = null;
         LtxDecodePlan? plan;
         using (var vw = await AcquireAsync(_paths.Vae, ct))
         using (var vae = new LtxVae(_acc, vw.W))
         {
             progress?.Report(new WanProgress("decode", 0, "decoding the video"));
-            frames = await vae.DecodeDeviceFramePartsAsync(latent.View, Fz, h, w, req.DecodeTimestep, req.DecodeNoiseScale, decodeNoise);
+            if (req.DeviceRgbaFrames) rgbaParts = await vae.DecodeDeviceRgbaPartsAsync(latent.View, Fz, h, w, req.DecodeTimestep, req.DecodeNoiseScale, decodeNoise);
+            else frames = await vae.DecodeDeviceFramePartsAsync(latent.View, Fz, h, w, req.DecodeTimestep, req.DecodeNoiseScale, decodeNoise);
             plan = vae.LastPlan;
         }
         progress?.Report(new WanProgress("decode", 1, $"done ({plan})"));
-        return new WanVideo { Data = Array.Empty<float>(), DeviceFrameParts = frames, Width = SpatialRatio * w, Height = SpatialRatio * h, Frames = TemporalRatio * (Fz - 1) + 1 };
+        return new WanVideo { Data = Array.Empty<float>(), DeviceFrameParts = frames, DeviceRgbaParts = rgbaParts, Width = SpatialRatio * w, Height = SpatialRatio * h, Frames = TemporalRatio * (Fz - 1) + 1 };
     }
 
     private static LtxRequest Pass(LtxRequest r, int width, int height, float[]? sigmas, float[]? latents, long seed, float[] embedding) => new()
@@ -438,7 +447,7 @@ public sealed class LtxPipeline : IDisposable
         _pass = "";
         using (dl)
         {
-            if (req.DeviceFrames) return await DecodeDeviceLatentAsync(req, dl, Fz, 2 * h1 / SpatialRatio, 2 * w1 / SpatialRatio, progress, ct);
+            if (req.DeviceFrames || req.DeviceRgbaFrames) return await DecodeDeviceLatentAsync(req, dl, Fz, 2 * h1 / SpatialRatio, 2 * w1 / SpatialRatio, progress, ct);
             return await DecodeAsync(req, await dl.View.CopyToHostAsync(), Fz, 2 * h1 / SpatialRatio, 2 * w1 / SpatialRatio, progress, ct);   // WanVideo.Latent: the host result keeps it
         }
     }

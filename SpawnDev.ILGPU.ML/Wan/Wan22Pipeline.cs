@@ -141,8 +141,23 @@ public sealed class WanVideo : IDisposable
     }
     /// <summary>Hands <see cref="DeviceFrameParts"/> over to the caller (see <see cref="TakeDeviceFrames"/>). Null when there are none or they were taken already.</summary>
     public IReadOnlyList<MemoryBuffer1D<float, Stride1D.Dense>>? TakeDeviceFrameParts() { var p = _parts; _parts = null; return p; }
-    /// <summary>Frees the device frames unless they were taken (<see cref="TakeDeviceFrames"/>, <see cref="TakeDeviceFrameParts"/>); nothing else here holds device memory.</summary>
-    public void Dispose() { if (_parts != null) foreach (var b in _parts) b.Dispose(); _parts = null; }
+    /// <summary>
+    /// The frames on the device as packed RGBA8 when the request asked for them (<c>DeviceRgbaFrames</c>): consecutive buffers of whole frames, each [n, Height, Width] of one int a
+    /// pixel (little-endian R, G, B, A; A = 255; <see cref="GetFrameRgba"/>'s rounding), within the device's buffer limit. A third of the float frames' memory, nothing read back.
+    /// The caller owns them: <see cref="Dispose"/> frees them unless taken (<see cref="TakeDeviceRgbaParts"/>).
+    /// </summary>
+    public IReadOnlyList<MemoryBuffer1D<int, Stride1D.Dense>>? DeviceRgbaParts { get => _rgbaParts; init => _rgbaParts = value; }
+    private IReadOnlyList<MemoryBuffer1D<int, Stride1D.Dense>>? _rgbaParts;
+    /// <summary>Hands <see cref="DeviceRgbaParts"/> over to the caller (see <see cref="TakeDeviceFrames"/>). Null when there are none or they were taken already.</summary>
+    public IReadOnlyList<MemoryBuffer1D<int, Stride1D.Dense>>? TakeDeviceRgbaParts() { var p = _rgbaParts; _rgbaParts = null; return p; }
+    /// <summary>Frees the device frames unless they were taken (<see cref="TakeDeviceFrames"/>, <see cref="TakeDeviceFrameParts"/>, <see cref="TakeDeviceRgbaParts"/>); nothing else here holds device memory.</summary>
+    public void Dispose()
+    {
+        if (_parts != null) foreach (var b in _parts) b.Dispose();
+        _parts = null;
+        if (_rgbaParts != null) foreach (var b in _rgbaParts) b.Dispose();
+        _rgbaParts = null;
+    }
     /// <summary>
     /// The frames as RGBA bytes, one array per frame, when the request asked for them (<c>RgbaFrames</c>): converted on the device and read back a frame at a time, a quarter of
     /// the float data's size and no array of hundreds of megabytes (the browser's .NET heap runs out after a few 704x480 x97 clips of floats).

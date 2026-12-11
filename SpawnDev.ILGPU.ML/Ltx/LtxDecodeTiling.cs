@@ -150,6 +150,45 @@ internal sealed class LtxDecodeTiling
         return parts;
     }
 
+    /// <summary>
+    /// The frames as packed RGBA8 on the device (one int a pixel, <see cref="LtxKernels.FrameRgba"/>'s rounding) in consecutive buffers of whole frames within <paramref name="limit"/>:
+    /// the sink holds 4 bytes a pixel instead of the float frames' 12, so the decode plan gets the difference (12-10: TJ's 1344x960 x 257 planned 3,080 tiles around 3.8 GB of float
+    /// frames; 108 around 1.3 GB of RGBA).
+    /// </summary>
+    public async Task<IReadOnlyList<MemoryBuffer1D<int, Stride1D.Dense>>> RgbaPartsAsync(int Fz, int h, int w, long limit, Func<long, Func<FV, int, int, Task>, Task> core, int? framesPerPart = null)
+    {
+        int frames = 8 * (Fz - 1) + 1, pixels = 32 * h * 32 * w;
+        long perPartL = Math.Min(limit / 4, int.MaxValue) / pixels;
+        if (perPartL < 1) throw new ArgumentException($"one {pixels}-pixel RGBA frame ({4L * pixels} bytes) is larger than the device's largest buffer ({limit} bytes)");
+        int perPart = framesPerPart is int fp ? Math.Clamp(fp, 1, (int)perPartL) : (int)perPartL;
+        var parts = new List<MemoryBuffer1D<int, Stride1D.Dense>>();
+        try
+        {
+            await core(4L * frames * pixels, (video, first, count) =>
+            {
+                if (parts.Count == 0)
+                {
+                    _temps.Trim();                                                                      // no idle activation beside the frames the caller keeps
+                    for (int f0 = 0; f0 < frames; f0 += perPart) parts.Add(_acc.Allocate1D<int>((long)Math.Min(perPart, frames - f0) * pixels));
+                }
+                for (int f = 0; f < count; f++)
+                {
+                    int g = first + f, part = g / perPart, at = g - part * perPart;
+                    _lk.FrameRgba(video, parts[part].View.SubView((long)at * pixels, pixels), count, pixels, f);
+                }
+                return Task.CompletedTask;
+            });
+            await _acc.SynchronizeAsync();                                                              // the decoded video went back to the pool: drain before the caller uses the frames
+        }
+        catch
+        {
+            await _acc.SynchronizeAsync();
+            foreach (var p in parts) p.Dispose();
+            throw;
+        }
+        return parts;
+    }
+
     /// <summary>The clip's frame buffers: consecutive buffers of <paramref name="perPart"/> whole frames ([n, pixels, 3] each), the last one shorter.</summary>
     public static List<Buf> AllocateFrameParts(Accelerator acc, int frames, int pixels, int perPart)
     {

@@ -138,6 +138,28 @@ public abstract partial class MLTestBase
             int worst = 0; long off = 0;
             for (int f = 0; f < frames.Length; f++) { var hostRgba = asFloat.GetFrameRgba(f); for (int i = 0; i < hostRgba.Length; i++) { int d = Math.Abs(hostRgba[i] - frames[f][i]); if (d > 0) off++; worst = Math.Max(worst, d); } }
             report.Add($"RGBA frames on the device vs the host conversion: {frames.Length} frames, {off} bytes differ, by at most {worst}");
+            // DeviceRgbaParts (12-10): the same packed RGBA, kept on the device in parts of whole frames; one part, then parts of 5 frames
+            foreach (int? perPart in new int?[] { null, 5 })
+            {
+                vae.RgbaFramesPerPart = perPart;
+                var parts = await vae.DecodeDeviceRgbaPartsAsync(latent, ls[1], ls[2], ls[3], tArr[0]);
+                try
+                {
+                    int px = 32 * ls[2] * 32 * ls[3], fi = 0, partDiff = 0;
+                    foreach (var part in parts)
+                    {
+                        var ints = await part.View.CopyToHostAsync();
+                        for (int k = 0; k < ints.Length / px; k++, fi++)
+                        {
+                            var b = new byte[px * 4]; Buffer.BlockCopy(ints, k * px * 4, b, 0, b.Length);
+                            for (int i = 0; i < b.Length; i++) if (b[i] != frames[fi][i]) partDiff++;
+                        }
+                    }
+                    report.Add($"device RGBA parts ({parts.Count} part(s){(perPart is int pp ? $" of {pp} frames" : "")}) vs RGBA frames: {fi} frames, {partDiff} bytes differ");
+                    ok &= partDiff == 0 && fi == frames.Length && (perPart == null ? parts.Count == 1 : parts.Count > 1);
+                }
+                finally { foreach (var part in parts) part.Dispose(); vae.RgbaFramesPerPart = null; }
+            }
             ok &= worst <= 1 && frames.Length == 8 * (ls[1] - 1) + 1;
         }
         foreach (var l in report) Console.WriteLine($"[Ltx] browser {l}");
