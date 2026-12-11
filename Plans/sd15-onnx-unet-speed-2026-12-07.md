@@ -309,6 +309,13 @@ CORRECTION (Lore, ?unetwall=1, 40 calls, eager): steady calls ARE GPU-bound (hos
 steady calls, a slower first (11.5 s). LEVER: precreate pipelines async (createComputePipelineAsync) before the first call: asked Data whether PersistentShaderCache
 can do it for every imported entry; else ML's session warm-up drives it.
 
+## 12-11: cold start in the browser (page yields 86afa685, pipeline warm-up 53be7dc9)
+
+Page yields (GraphExecutor.BrowserYieldMs 200), Lore, cold visit (store cleared): CLIP's first run one 4.8-5.1 s page block -> 2.15 s; the UNet's first call one
+8.2-8.5 s block -> 2.26 / 1.04 / 1.58 / 1.51 s. Worst 2.26 s (under the 5 s line and the hive's 6 s heartbeat). The pieces left are single kernels' synchronous
+IL -> WGSL generation (ILGPU: compile off the page thread or yield inside codegen; asked Data). Warm (next page load): UNet first call 7.8 s (run 1.8 + read 6.0),
+KSampler 41.4 s: the ~6 s read is pipeline creation, which the warm-up (PrecompileStoredShadersAsync) targets: Lore's A/B pending.
+
 ## Hardware reach (12-08, Lore's RTX 2060 = Turing sm_75)
 
 Every tensor-core path we have (MmaGemm, MmaAttention, its exact form) gates on CudaCaps.TensorCores = sm_80: they emit mma m16n8k16 (bf16, or f16
