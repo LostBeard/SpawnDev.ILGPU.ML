@@ -12,6 +12,18 @@ using IV = ArrayView1D<int, Stride1D.Dense>;
 /// The rotation itself reuses <see cref="Wan.WanKernels.RopeApply"/>: LTX rotates adjacent pairs of the WHOLE 2048-wide q / k vector with a per-token phase per pair (not per
 /// head), which is the Wan kernel with one head of width 2048.
 /// </summary>
+/// <summary>How decoded [-1, 1] video becomes RGBA bytes.</summary>
+public enum RgbaRounding
+{
+    /// <summary>round((v + 1) * 127.5) clamped to 0..255 (<see cref="Wan.WanVideo.GetFrameRgba"/>; the default).</summary>
+    Round,
+    /// <summary>
+    /// (int)(255 * clamp((v + 1) / 2, 0, 1)) in float32: ComfyUI's VAE decode to IMAGE (clamp((x + 1) / 2, 0, 1)) followed by its savers' np.clip(255. * image, 0, 255).astype(np.uint8),
+    /// byte for byte. Matches truncating the float device frames (<see cref="LtxRequest.DeviceFrames"/>) by 255.
+    /// </summary>
+    Truncate01,
+}
+
 public sealed class LtxKernels
 {
     private readonly Accelerator _acc;
@@ -442,19 +454,33 @@ public sealed class LtxKernels
     }
 
     // video [3, F, H, W] channel-first in [-1, 1] -> one frame as packed RGBA (R in the low byte, alpha 255): round((v + 1) * 127.5) clamped to 0..255, as WanVideo.GetFrameRgba
-    private Action<Index1D, FV, IV, int, int, int>? _frameRgba;
-    private static void FrameRgbaImpl(Index1D p, FV video, IV o, int frames, int pixels, int frame)
+    private Action<Index1D, FV, IV, int, int, int, int>? _frameRgba;
+    private static void FrameRgbaImpl(Index1D p, FV video, IV o, int frames, int pixels, int frame, int truncate01)
     {
         long plane = (long)frames * pixels, at = (long)frame * pixels + p;
-        int r = Clamp255(video[at]), g = Clamp255(video[plane + at]), b = Clamp255(video[2 * plane + at]);
+        int r = ToByte(video[at], truncate01), g = ToByte(video[plane + at], truncate01), b = ToByte(video[2 * plane + at], truncate01);
         o[p] = r | (g << 8) | (b << 16) | unchecked((int)0xFF000000);
     }
-    private static int Clamp255(float v) { int q = (int)MathF.Round((v + 1f) * 127.5f); return q < 0 ? 0 : (q > 255 ? 255 : q); }
-    /// <summary>Frame <paramref name="frame"/> of the channel-first video as packed RGBA (one int per pixel, little-endian R, G, B, A).</summary>
-    public void FrameRgba(FV video, IV o, int frames, int pixels, int frame)
+    private static int ToByte(float v, int truncate01)
     {
-        _frameRgba ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, IV, int, int, int>(FrameRgbaImpl);
-        _frameRgba(pixels, video, o, frames, pixels, frame);
+        if (truncate01 != 0)
+        {
+            // ComfyUI: the IMAGE value clamp((v + 1) / 2, 0, 1) (ImageTensorKernels.ToImage01Impl's expression, float32), then a saver's uint8(255 * x): truncation
+            float q = (v + 1f) * 0.5f;
+            q = q < 0f ? 0f : (q > 1f ? 1f : q);
+            return (int)(255f * q);
+        }
+        int n = (int)MathF.Round((v + 1f) * 127.5f);
+        return n < 0 ? 0 : (n > 255 ? 255 : n);
+    }
+    /// <summary>
+    /// Frame <paramref name="frame"/> of the channel-first video as packed RGBA (one int per pixel, little-endian R, G, B, A): <see cref="RgbaRounding.Round"/> = round((v + 1) * 127.5)
+    /// clamped (<see cref="Wan.WanVideo.GetFrameRgba"/>), <see cref="RgbaRounding.Truncate01"/> = (int)(255 * clamp((v + 1) / 2, 0, 1)) in float32 (ComfyUI's IMAGE then its savers).
+    /// </summary>
+    public void FrameRgba(FV video, IV o, int frames, int pixels, int frame, RgbaRounding rounding = RgbaRounding.Round)
+    {
+        _frameRgba ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, IV, int, int, int, int>(FrameRgbaImpl);
+        _frameRgba(pixels, video, o, frames, pixels, frame, rounding == RgbaRounding.Truncate01 ? 1 : 0);
     }
 
     // video [3, F, H, W] channel-first in [-1, 1] -> frames [F, H, W, 3] channel-last in 0..1 at frame offset `first`: clamp((v + 1) / 2, 0, 1),

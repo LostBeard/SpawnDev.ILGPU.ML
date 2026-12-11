@@ -160,6 +160,27 @@ public abstract partial class MLTestBase
                 }
                 finally { foreach (var part in parts) part.Dispose(); vae.RgbaFramesPerPart = null; }
             }
+            // RgbaRounding.Truncate01 (ComfyUI's savers on its IMAGE): the device RGBA parts == (int)(255f * x) of the float device frames, x in 0..1, bit for bit
+            {
+                var floatParts = await vae.DecodeDeviceFramePartsAsync(latent, ls[1], ls[2], ls[3], tArr[0]);
+                var truncParts = await vae.DecodeDeviceRgbaPartsAsync(latent, ls[1], ls[2], ls[3], tArr[0], rounding: Ltx.RgbaRounding.Truncate01);
+                try
+                {
+                    var img = new List<float>(); foreach (var fp in floatParts) img.AddRange(await fp.View.CopyToHostAsync());
+                    var packed = new List<int>(); foreach (var tp in truncParts) packed.AddRange(await tp.View.CopyToHostAsync());
+                    int px = 32 * ls[2] * 32 * ls[3], truncDiff = 0, vsRound = 0;
+                    for (int q = 0; q < packed.Count; q++)
+                        for (int c = 0; c < 3; c++)
+                        {
+                            int want = (int)(255f * img[q * 3 + c]), got = (packed[q] >> (8 * c)) & 0xFF;
+                            if (got != want) truncDiff++;
+                            if (got != frames[q / px][(q % px) * 4 + c]) vsRound++;
+                        }
+                    report.Add($"device RGBA Truncate01 vs (int)(255 * DeviceFrames): {packed.Count} pixels, {truncDiff} channel values differ ({vsRound} differ from Round, as expected)");
+                    ok &= truncDiff == 0 && packed.Count == img.Count / 3;
+                }
+                finally { foreach (var b in floatParts) b.Dispose(); foreach (var b in truncParts) b.Dispose(); }
+            }
             ok &= worst <= 1 && frames.Length == 8 * (ls[1] - 1) + 1;
         }
         foreach (var l in report) Console.WriteLine($"[Ltx] browser {l}");

@@ -8,6 +8,8 @@ Notable changes per release. Pre-stable; API will change between preview drops.
   of whole frames, nothing read back, a third of the float frames' memory, and the decode plan gets the difference. TJ's 1344x960 x 257 in Chrome planned 3,080 tiles
   around 3.8 GB of float frames (~140x halo recompute; the GPU ran at full speed doing ~35x the work, Lore's eager timestamps); around 1.3 GB of RGBA it plans 108.
   `LtxVae` logs each decode's plan and its inputs. Same bytes as `RgbaFrames` (Chrome: one part and parts of 5 frames, 0 bytes differ).
+  `LtxRequest.RgbaRounding = RgbaRounding.Truncate01`: ComfyUI's IMAGE + savers byte for byte ((int)(255 * clamp((v + 1) / 2, 0, 1)) in float32): equal to truncating
+  the float device frames, 0 of 1253376 channel values differ (Chrome).
 - **LTX / LTX-2 video decode: the page keeps breathing** (`LtxVae.BrowserYieldFlops`): the decode queued the whole-clip prefix and a row of tiles without a wait,
   and Chrome blocked `GPUQueue.submit` on the page thread for 5-6.5 s every ~45 s at 1024x768 x 257 (Lore). The decoder ranges are async now and wait for the
   GPU every ~1e12 flops in the browser (both VAEs share the tiler). The same dispatches and bits: in Chrome a decode with a wait after every conv / resnet equals one

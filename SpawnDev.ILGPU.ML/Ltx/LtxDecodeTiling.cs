@@ -155,7 +155,7 @@ internal sealed class LtxDecodeTiling
     /// the sink holds 4 bytes a pixel instead of the float frames' 12, so the decode plan gets the difference (12-10: TJ's 1344x960 x 257 planned 3,080 tiles around 3.8 GB of float
     /// frames; 108 around 1.3 GB of RGBA).
     /// </summary>
-    public async Task<IReadOnlyList<MemoryBuffer1D<int, Stride1D.Dense>>> RgbaPartsAsync(int Fz, int h, int w, long limit, Func<long, Func<FV, int, int, Task>, Task> core, int? framesPerPart = null)
+    public async Task<IReadOnlyList<MemoryBuffer1D<int, Stride1D.Dense>>> RgbaPartsAsync(int Fz, int h, int w, long limit, Func<long, Func<FV, int, int, Task>, Task> core, int? framesPerPart = null, RgbaRounding rounding = RgbaRounding.Round)
     {
         int frames = 8 * (Fz - 1) + 1, pixels = 32 * h * 32 * w;
         long perPartL = Math.Min(limit / 4, int.MaxValue) / pixels;
@@ -174,7 +174,7 @@ internal sealed class LtxDecodeTiling
                 for (int f = 0; f < count; f++)
                 {
                     int g = first + f, part = g / perPart, at = g - part * perPart;
-                    _lk.FrameRgba(video, parts[part].View.SubView((long)at * pixels, pixels), count, pixels, f);
+                    _lk.FrameRgba(video, parts[part].View.SubView((long)at * pixels, pixels), count, pixels, f, rounding);
                 }
                 return Task.CompletedTask;
             });

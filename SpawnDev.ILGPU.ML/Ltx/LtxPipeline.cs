@@ -145,6 +145,8 @@ public sealed class LtxRequest
     /// Takes precedence over <see cref="DeviceFrames"/> and <see cref="RgbaFrames"/>.
     /// </summary>
     public bool DeviceRgbaFrames { get; init; }
+    /// <summary>How <see cref="DeviceRgbaFrames"/> rounds: <see cref="Ltx.RgbaRounding.Truncate01"/> matches ComfyUI's IMAGE + savers (and truncating <see cref="DeviceFrames"/>) byte for byte.</summary>
+    public RgbaRounding RgbaRounding { get; init; } = RgbaRounding.Round;
 
     /// <summary>
     /// Pictures / clips to condition on (empty or null: text to video). With conditions the pipeline follows LTXConditionPipeline: per-token timesteps, the causal time positions
@@ -378,7 +380,7 @@ public sealed class LtxPipeline : IDisposable
         using (var vae = new LtxVae(_acc, vw.W))
         {
             progress?.Report(new WanProgress("decode", 0, "decoding the video"));
-            if (req.DeviceRgbaFrames) rgbaParts = await vae.DecodeDeviceRgbaPartsAsync(latent, Fz, h, w, req.DecodeTimestep, req.DecodeNoiseScale, decodeNoise);
+            if (req.DeviceRgbaFrames) rgbaParts = await vae.DecodeDeviceRgbaPartsAsync(latent, Fz, h, w, req.DecodeTimestep, req.DecodeNoiseScale, decodeNoise, req.RgbaRounding);
             else if (req.DeviceFrames) deviceFrames = await vae.DecodeDeviceFramePartsAsync(latent, Fz, h, w, req.DecodeTimestep, req.DecodeNoiseScale, decodeNoise);
             else if (req.RgbaFrames) rgba = await vae.DecodeRgbaFramesAsync(latent, Fz, h, w, req.DecodeTimestep, req.DecodeNoiseScale, decodeNoise);
             else video = await vae.DecodeAsync(latent, Fz, h, w, req.DecodeTimestep, req.DecodeNoiseScale, decodeNoise);
@@ -400,7 +402,7 @@ public sealed class LtxPipeline : IDisposable
         using (var vae = new LtxVae(_acc, vw.W))
         {
             progress?.Report(new WanProgress("decode", 0, "decoding the video"));
-            if (req.DeviceRgbaFrames) rgbaParts = await vae.DecodeDeviceRgbaPartsAsync(latent.View, Fz, h, w, req.DecodeTimestep, req.DecodeNoiseScale, decodeNoise);
+            if (req.DeviceRgbaFrames) rgbaParts = await vae.DecodeDeviceRgbaPartsAsync(latent.View, Fz, h, w, req.DecodeTimestep, req.DecodeNoiseScale, decodeNoise, req.RgbaRounding);
             else frames = await vae.DecodeDeviceFramePartsAsync(latent.View, Fz, h, w, req.DecodeTimestep, req.DecodeNoiseScale, decodeNoise);
             plan = vae.LastPlan;
         }
