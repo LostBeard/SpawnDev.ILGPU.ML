@@ -10,6 +10,11 @@ device frames (3.8 GB) sat inside the 6 GiB fallback budget (WebGPU reports no f
 Shipped so far (ML 5.8.64-local.5, master): DeviceRgbaFrames (1.3 GB sink instead of 3.8; RgbaRounding.Truncate01 for ComfyUI parity) -> 9 x 2 x 6 =
 108 tiles, still from checkpoint 1 (~25x).
 
+MEASURED (Lore, 12-10, Chrome on the RTX 2060, ML 5.8.64-local.5): TJ's 257-frame upscale run FINISHES for the first time. The [LtxVae] line shows exactly
+the 9 x 2 x 6 plan (sink 1264 MiB). Decode 13.5 min (30,359 dispatches, 785 s GPU; before: > 28 min unfinished at 3,080 tiles); 1 long task (2.6 s) in the
+36-min run. Per frame 3.2 s vs 0.45 s at 65 frames (one pass): ~7x left, the gap two-level tiling targets. Packed and float saves are the same file
+(sha256 equal, 65 frames). Whole run 2,172 s: LTX node 1,532 s, Save Animated WEBP 639 s (Lore -> Geordi).
+
 ## The binding constraint
 
 PlanFor (LtxDecodeTiling) runs the PREFIX (latent -> checkpoint s) over the whole clip in one pass and keeps checkpoint s whole. At this size the prefix
