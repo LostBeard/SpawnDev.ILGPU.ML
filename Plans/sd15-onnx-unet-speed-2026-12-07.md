@@ -303,7 +303,11 @@ A/B on the 2060 (Lore, Chrome, ?unetprofile=1, separate loads): call 869.7 -> 83
 Pictures off vs on: max diff 1 (8-bit), 583 of 589,824 pixels (0.1%). BUT the unprofiled 20-step KSampler is 41.18 s off vs 41.14 s on: no wall gain. A call is ~1.03 s
 wall vs ~0.85 s GPU: ~170 ms a call is NOT GPU and now decides. Suspect: per-dispatch host cost (1,400-2,400 WebGPU dispatches a call, each a .NET -> JS
 interop with its bind group / uniform write) not overlapping the GPU. Asked Lore for a CDP CPU profile of a warm KSampler + per-call wall vs GPU (?unetts).
-Until that answers, further GPU-only kernel wins will not reach the user.
+CORRECTION (Lore, ?unetwall=1, 40 calls, eager): steady calls ARE GPU-bound (host queuing 170-205 ms overlaps the GPU; split-K off 885.9 / 882.9 ms a call, on
+853.8 / 852.5: the -31 ms is fully in the wall clock). The ~170 ms "gap" was the FIRST call averaged in: 6.6 s (off) / 7.6 s (on) even with a warm shader store
+(host 1.7-1.9 s, GPU wait 5.8-6.0 s): pipeline creation on first use. Split-K's two new kernels add ~1 s there, eating most of its 39 x 31 ms. Capture/replay: same
+steady calls, a slower first (11.5 s). LEVER: precreate pipelines async (createComputePipelineAsync) before the first call: asked Data whether PersistentShaderCache
+can do it for every imported entry; else ML's session warm-up drives it.
 
 ## Hardware reach (12-08, Lore's RTX 2060 = Turing sm_75)
 
