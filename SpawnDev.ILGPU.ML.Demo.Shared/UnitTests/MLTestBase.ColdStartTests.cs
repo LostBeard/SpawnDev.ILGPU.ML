@@ -149,7 +149,7 @@ public abstract partial class MLTestBase
             if (legacyFiles != 0) throw new Exception($"ML's pre-12-09 shader store still holds {legacyFiles} file(s) beside ILGPU's: the page keeps two stores.");
             var report = $"MobileNetV2 WebGPU: first visit {v1.First:F0} ms ({v1.Misses} shaders generated, {v1.Hits} hits), stored " +
                          $"{ShaderCacheStore.LastExportBytes / 1024} KB as {ShaderCacheStore.Key} {exportLatency:F0} ms after the run; return visit (fresh accelerator, same page) {v2.First:F0} ms, " +
-                         $"{ShaderCacheStore.LastImported} kernels imported, {ShaderCacheStore.LastPrecompiled} pipelines prebuilt, {v2.Hits} hits, 0 misses; outputs identical";
+                         $"{ShaderCacheStore.LastImported} kernels imported, {ShaderCacheStore.LastPrecompiled} pipelines prebuilt (warm-up: import {ShaderCacheStore.LastWarmImportMs:F0} ms, then pipelines {ShaderCacheStore.LastWarmPrecompileMs:F0} ms), {v2.Hits} hits, 0 misses; outputs identical";
             Console.WriteLine("[ColdStart] " + report);
             return report;
         }

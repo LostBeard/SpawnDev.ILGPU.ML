@@ -66,6 +66,10 @@ public static class ShaderCacheStore
     public static bool PrecompileStoredPipelines { get; set; } = true;
     /// <summary>The pipelines the last warm-up asked for (0 before one ran).</summary>
     public static int LastPrecompiled { get; private set; }
+    /// <summary>The last warm-up's import wait and pipeline-build wait, in ms (diagnostics: the first run awaits both).</summary>
+    public static double LastWarmImportMs { get; private set; }
+    /// <inheritdoc cref="LastWarmImportMs"/>
+    public static double LastWarmPrecompileMs { get; private set; }
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Accelerator, Task> _warm = new();
 
     /// <summary>
@@ -84,8 +88,10 @@ public static class ShaderCacheStore
         }
         static async Task WarmAsync(global::SpawnDev.ILGPU.WebGPU.WebGPUAccelerator w)
         {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
             await ImportOnceAsync(w).ConfigureAwait(false);
-            try { LastPrecompiled = await w.PrecompileStoredShadersAsync().ConfigureAwait(false); }
+            LastWarmImportMs = sw.Elapsed.TotalMilliseconds; sw.Restart();
+            try { LastPrecompiled = await w.PrecompileStoredShadersAsync().ConfigureAwait(false); LastWarmPrecompileMs = sw.Elapsed.TotalMilliseconds; }
             catch (Exception e) { Console.WriteLine($"[ShaderCacheStore] pipeline warm-up failed (first dispatches build them instead): {e.Message}"); }
         }
     }
@@ -116,7 +122,7 @@ public static class ShaderCacheStore
     public static Task FlushAsync() => global::SpawnDev.ILGPU.PersistentShaderCache.FlushAsync();
 
     /// <summary>Tests: forget this page's import, so the next session imports the stored file again as a new visit would (with ShaderArtifactCache.Clear()).</summary>
-    internal static void ResetImportForTest() { global::SpawnDev.ILGPU.PersistentShaderCache.ResetForTest(); lock (_warm) _warm.Clear(); LastPrecompiled = 0; }
+    internal static void ResetImportForTest() { global::SpawnDev.ILGPU.PersistentShaderCache.ResetForTest(); lock (_warm) _warm.Clear(); LastPrecompiled = 0; LastWarmImportMs = LastWarmPrecompileMs = 0; }
 
     /// <summary>Tests: the files in ML's pre-12-09 store directory (0 once the legacy store is removed).</summary>
     internal static async Task<int> LegacyFileCountAsync()
