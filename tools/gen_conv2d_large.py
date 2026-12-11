@@ -11,6 +11,8 @@ read neighbouring shared words (A stored transposed, aT[k * 128 + row]). Loads p
 (coalesced along k); B element e = tid + 256 i -> k e / 128 = tid / 128 + 2 i, pixel e % 128 = tid % 128: ONE pixel a thread, decoded once. The next tile's
 16 values are fetched into registers while this one computes.
 """
+# [PrecompiledKernel] (12-11): ILGPU's build-time precompiler generates this kernel's WGSL for Chrome-class WebGPU, so a cold browser visit skips IL->WGSL for it
+# (Lore, SD 1.5 cold visit on an RTX 2060: 0.5-2 s a kernel, each a page block). Inert until the project enables <SpawnDevPrecompileShaders>.
 import sys
 
 import os
@@ -52,6 +54,8 @@ def kernel(name, k3, tapmajor=False, splitk=False):
       + (" Specialised for 3 x 3 kernels (kH = kW = 3 constants)." if k3 else "")
       + (" Tap-major k order (inC % 16 == 0): NOT the same bits as the (ic, tap) kernels." if tapmajor else "")
       + (" Split-K partial sums (kps in numTilesN's bits 12..23; output = the partial scratch [S, batches, outC, N])." if splitk else "") + "</summary>")
+    if not tapmajor:
+        w('    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]')
     w(f"    private static void {name}(")
     w("        ArrayView1D<float, Stride1D.Dense> input,")
     w("        ArrayView1D<float, Stride1D.Dense> weight,")

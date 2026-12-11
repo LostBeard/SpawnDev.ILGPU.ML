@@ -10,6 +10,8 @@ Layout: thread (ty, tx) = (tid / 16, tid % 16) owns rows rowBase + ty + 16 i and
 e = tid + 256 i -> row e / 16, k e % 16 (coalesced along k), stored transposed aT[k * 128 + row]; W element e = tid + 256 i -> k e / 128 = tid / 128 + 2 i,
 column e % 128 (coalesced along N). The next tile's 16 values are fetched into registers while this one computes.
 """
+# [PrecompiledKernel] (12-11): ILGPU's build-time precompiler generates this kernel's WGSL for Chrome-class WebGPU, so a cold browser visit skips IL->WGSL for it
+# (Lore, SD 1.5 cold visit on an RTX 2060: 0.5-2 s a kernel, each a page block). Inert until the project enables <SpawnDevPrecompileShaders>.
 import sys
 
 T, R, KB, TH = 128, 8, 16, 256
@@ -35,6 +37,7 @@ w(f"    internal const int LgTile = {T};")
 w("")
 if MATMUL:
     w("    /// <summary>RegBlockedImpl (C = A B) with a 128 x 128 tile and 8 x 8 outputs a thread: the same FMAs, the same bits (tools/gen_linear_large.py matmul).</summary>")
+    w('    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]')
     w("    private static void RegBlockedLargeImpl(")
     w("        ArrayView1D<float, Stride1D.Dense> X,")
     w("        ArrayView1D<float, Stride1D.Dense> W,")
@@ -42,6 +45,7 @@ if MATMUL:
     w("        int M, int K, int N, int numTilesN)")
 else:
     w("    /// <summary>FusedRegBlockedLinearActivation with a 128 x 128 tile and 8 x 8 outputs a thread: the same parameters, the same bits (tools/gen_linear_large.py).</summary>")
+    w('    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]')
     w("    private static void FusedRegBlockedLargeLinearActivation(")
     w("        ArrayView1D<float, Stride1D.Dense> X,")
     w("        ArrayView1D<float, Stride1D.Dense> W,")

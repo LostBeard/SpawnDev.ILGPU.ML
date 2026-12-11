@@ -13,6 +13,8 @@ Two entry points: Cross (Q and KV in different buffers) and Self (one buffer hol
 *Smem variants: for backends without warp shuffles (NVIDIA's OpenCL, browsers without the subgroups feature) the quad's partial dots meet in
 shared memory instead (red[key][lane][query]: 8 KB; key tiles of 8 so Ks + Vs + red stay within 16 KB).
 """
+# [PrecompiledKernel] (12-11): ILGPU's build-time precompiler generates this kernel's WGSL for Chrome-class WebGPU, so a cold browser visit skips IL->WGSL for it
+# (Lore, SD 1.5 cold visit on an RTX 2060: 0.5-2 s a kernel, each a page block). Inert until the project enables <SpawnDevPrecompileShaders>.
 import sys
 
 P = 4
@@ -69,6 +71,8 @@ def kernel_shuffle(D, self_attn, bias=False):
         Q = KV = "S"
     else:
         w(f"    /// <summary>D = {D}, Q and K/V in separate buffers. grid = ceil(Nq / {QG}) * H, group = {TH}.{doc}</summary>")
+        if D in (80, 160) and not bias:
+            w('    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]')
         w(f"    public static void {name}(FV Q, FV KV, FV O{tb}, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff{args})")
         Q, KV = "Q", "KV"
     w("    {")
@@ -247,6 +251,7 @@ def kernel_rb40(self_attn):
         Q = KV = "S"
     else:
         w(f"    /// <summary>D = 40 register-blocked, Q and K/V in separate buffers. grid = ceil(Nq / {RB_Q}) * H, group = {TH}; {(RB_Q * D + 2 * RB_K * D) * 4} bytes of shared memory.</summary>")
+        w('    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]')
         w(f"    public static void {name}(FV Q, FV KV, FV O, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)")
         Q, KV = "Q", "KV"
     w("    {")
