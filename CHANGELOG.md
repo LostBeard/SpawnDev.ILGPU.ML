@@ -8,7 +8,8 @@ Notable changes per release. Pre-stable; API will change between preview drops.
   matmul, tiled attention) load with `KernelSpecialization(256)`, so their WGSL is the one dispatched (before, each 256-thread dispatch patched a @workgroup_size(64)
   shader and built its pipeline inside the queue: nine GPU-process stalls, ~5.5 s), and their WGSL is precompiled at build time and embedded in the DLLs
   (`[PrecompiledKernel(..., GroupSize = 256)]`, SpawnDev.ILGPU's Embedded packaging: a cold page generates none of them). `ShaderCacheStore.WarmOnceAsync` prebuilds
-  the stored / embedded pipelines before the first run.
+  the last visit's stored pipelines, in parallel, before the first run (SpawnDev.ILGPU 5.4.72 `PrecompileStoredShadersAsync`). A first-ever visit still builds
+  each new pipeline at its first dispatch; SpawnDev.ILGPU 5.4.73's deferred pipeline builds take that out of the queue with no ML change.
 
 - **Cold first runs give the browser page turns** (`GraphExecutor.BrowserYieldMs`, 200 ms): `RunAsync` hands the page a 1 ms timer between nodes once that much host time
   has passed (never inside a capture). A cold first run generates each node's kernels synchronously inside it: SD 1.5's first UNet call blocked Chrome's page 8.2 s,
