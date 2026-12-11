@@ -329,6 +329,9 @@ Call 1's remaining host time (Lore, CPU profile + WebGPU counters, interpreted R
 interpreter loop, plus jiterpreter trace compiles; first-time work: 501 createBuffer (call 2: 11), 696 copies, 1,295 bind groups, the weight-prep dispatches.
 No single WebGPU API dominates. The live site is AOT: Lore re-measures call 1 on an AOT publish before any change here. Side finding (Data, low priority):
 steady-state createBindGroup varies 715 / 119 / 912 for identical calls 2-4 (a bind-group cache that misses).
+AOT (the Pages build, Lore, 3 new pages, warm store): call 1 run 606-631 + read ~710 = 1.33 s; call 2 run ~122 + read ~712 = 0.84 s; KSampler 34.1-34.3 s
+(interpreted 35.9); CLIP first run ~0.7 s; no long tasks during KSampler. Call 1 = call 2 + ~0.5 s of first-time GPU setup: the host side is DONE. From here the
+total is the steady GPU time (~0.84 s a call): kernel work.
 
 ## Hardware reach (12-08, Lore's RTX 2060 = Turing sm_75)
 
