@@ -4,6 +4,11 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **LTX / LTX-2 decode: two-level tiling** (Plans/ltx-decode-two-level-tiling-2026-12-10.md): where the whole-clip prefix to a checkpoint does not fit, the planner runs
+  it whole to an earlier checkpoint, then in tiles (that range's halos) whose exact cores fill a checkpoint store of whole-frame parts, then the stage tiles read boxes
+  across the parts. TJ's 1344x960 x 257 with device RGBA in Chrome's 6 GiB: checkpoint 2 with 6 x 2 x 4 stage tiles (halo 7) after 2 x 1 x 2 prefix tiles from
+  checkpoint 1 (halo 6), instead of 9 x 2 x 6 tiles from checkpoint 1 (halo 10): ~2.2x one-pass work instead of ~13x by recompute arithmetic. Every plan that fits
+  today is unchanged. Bitwise == one pass: forced two-level plans (CUDA, Chrome) and the planner's own (200 MiB budget, CUDA and Chrome); LTX-2's tiled decode unchanged.
 - **LTX: frames as packed RGBA8 on the device** (`LtxRequest.DeviceRgbaFrames`, `WanVideo.DeviceRgbaParts`, `LtxVae.DecodeDeviceRgbaPartsAsync`): one int a pixel in parts
   of whole frames, nothing read back, a third of the float frames' memory, and the decode plan gets the difference. TJ's 1344x960 x 257 in Chrome planned 3,080 tiles
   around 3.8 GB of float frames (~140x halo recompute; the GPU ran at full speed doing ~35x the work, Lore's eager timestamps); around 1.3 GB of RGBA it plans 108.

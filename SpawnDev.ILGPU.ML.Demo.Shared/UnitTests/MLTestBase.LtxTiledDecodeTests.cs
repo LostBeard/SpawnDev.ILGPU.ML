@@ -126,6 +126,8 @@ public abstract partial class MLTestBase
         {
             foreach (var c in twoLevel)
             {
+                // the browser keeps three host copies of each decode in the .NET heap: the 95M-value case runs on desktop backends only (12-10, run 70: Out of memory in Chrome)
+                if (OperatingSystem.IsBrowser() && 8L * (c.Fz - 1) * 32 * c.H * 32 * c.W * 3 > 40_000_000) { report.Add($"two-level case {c} skipped in the browser (heap)"); continue; }
                 var latent = LtxPipeline.Gaussian(128L * c.Fz * c.H * c.W, 4321 + c.S);
                 vae.PlanOverride = null; vae.StoreFramesPerPart = null;
                 var one = await vae.DecodeAsync(latent, c.Fz, c.H, c.W);
@@ -148,8 +150,23 @@ public abstract partial class MLTestBase
                 report.Add($"two-level: whole to checkpoint {c.P}, {c.PT}x{c.PY}x{c.PX} prefix tiles (halo {p0}/{p1}/{ps}) to checkpoint {c.S} in parts of {c.PerPart} frames, then {c.TT}x{c.TY}x{c.TX} tiles; " +
                     $"latent {c.Fz}x{c.H}x{c.W}: max |d| {m.MaxAbs:E2} ({differ} of {one.Length} values differ), prefix halo one cell short {n.MaxAbs:E2}; tiled {tiledMs:F0} ms{(pass ? "" : " FAIL")}");
             }
+            // the planner's own two-level plan: latent 12 x 10 x 10 under a 200 MiB budget (offline PlanFor: whole to checkpoint 1, 4 x 2 x 2 prefix tiles, 12 x 2 x 7 stage tiles)
+            {
+                var latent = LtxPipeline.Gaussian(128L * 12 * 10 * 10, 777);
+                vae.PlanOverride = null; vae.StoreFramesPerPart = null; vae.MemoryBudgetBytes = null;
+                var one = await vae.DecodeAsync(latent, 12, 10, 10);
+                if (vae.LastPlan!.Tiled) throw new Exception($"the reference decode was tiled: {vae.LastPlan}");
+                vae.MemoryBudgetBytes = 200L << 20;
+                var auto = await vae.DecodeAsync(latent, 12, 10, 10);
+                var plan = vae.LastPlan!;
+                vae.MemoryBudgetBytes = null;
+                long differ = 0; for (long i = 0; i < one.Length; i++) if (auto[i] != one[i]) differ++;
+                bool pass = plan.Tiled && plan.PrefixTiled && differ == 0;
+                ok &= pass;
+                report.Add($"automatic two-level under a 200 MiB budget: {plan}: {differ} of {one.Length} values differ{(pass ? "" : " FAIL")}");
+            }
         }
-        finally { vae.PlanOverride = null; vae.StoreFramesPerPart = null; }
+        finally { vae.PlanOverride = null; vae.StoreFramesPerPart = null; vae.MemoryBudgetBytes = null; }
         // the automatic plan under a small buffer limit, frames returned on the device in several buffers
         {
             int Fz = 6, H = 5, W = 7, frames = 8 * (Fz - 1) + 1, pixels = 32 * H * 32 * W;

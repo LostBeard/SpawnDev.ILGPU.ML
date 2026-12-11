@@ -473,47 +473,81 @@ internal sealed class LtxDecodeTiling
         var one = Footprint(-1, 3, true, Fz, h, w, 0, sinkBytes);
         if (Fits(one)) return new LtxDecodePlan(false, 3, 1, 1, 1, 0, 0, 0, one.Peak, one.Largest, budget, limit);
         int Hp = 32 * h, Wp = 32 * w;
+        // per axis and tile count: the largest box and the sum of the boxes (the recomputed volume is the product of the sums)
+        static (long Max, long Sum)[] Axis(long n, int before, int after)
+        {
+            var o = new (long, long)[n + 1];
+            for (int k = 1; k <= n; k++)
+            {
+                long core = (n + k - 1) / k, mx = 0, sum = 0;
+                for (long a = 0; a < n; a += core) { long box = Math.Min(n, a + core + after) - Math.Max(0, a - before); mx = Math.Max(mx, box); sum += box; }
+                o[k] = (mx, sum);
+            }
+            return o;
+        }
+        // the cheapest tiling (least recomputed volume) of a T x H x W grid whose worst tile fits: for each Y x X split, the fewest frame tiles that fit (fewer = less halo)
+        static (int T, int Y, int X)? Search((long Max, long Sum)[] at, (long Max, long Sum)[] ay, (long Max, long Sum)[] ax, long T, long H, long W, Func<int, int, int, bool> fits)
+        {
+            (int T, int Y, int X)? best = null; double bestCost = double.MaxValue;
+            for (int nY = 1; nY <= H; nY++)
+                for (int nX = 1; nX <= W; nX++)
+                {
+                    if (!fits((int)T, nY, nX)) continue;
+                    int lo = 1, hi = (int)T;
+                    while (lo < hi) { int mid = (lo + hi) / 2; if (fits(mid, nY, nX)) hi = mid; else lo = mid + 1; }
+                    double cost = (double)at[lo].Sum * ay[nY].Sum * ax[nX].Sum;
+                    if (cost < bestCost) { bestCost = cost; best = (lo, nY, nX); }
+                }
+            return best;
+        }
+        static long Frames(int Fz, int s) => s <= 0 ? Fz : (1L << s) * (Fz - 1) + 1;
         for (int s = 2; s >= -1; s--)
         {
             int level = Math.Max(s, 0), m = 1 << (3 - level);
-            long Ts = s <= 0 ? Fz : (1L << s) * (Fz - 1) + 1, Hs = (long)h << level, Ws = (long)w << level;
-            var prefix = Footprint(-1, s, false, Fz, h, w, 0, 0);
-            if (!Fits(prefix)) continue;
+            long Ts = Frames(Fz, s), Hs = (long)h << level, Ws = (long)w << level;
             long xsBytes = Ts * Hs * Ws * Channels(s) * 4;
             var (h0, h1, hs) = Halos(s);
-            // per axis and tile count: the largest box and the sum of the boxes (the recomputed volume is the product of the sums)
-            static (long Max, long Sum)[] Axis(long n, int before, int after)
-            {
-                var o = new (long, long)[n + 1];
-                for (int k = 1; k <= n; k++)
-                {
-                    long core = (n + k - 1) / k, mx = 0, sum = 0;
-                    for (long a = 0; a < n; a += core) { long box = Math.Min(n, a + core + after) - Math.Max(0, a - before); mx = Math.Max(mx, box); sum += box; }
-                    o[k] = (mx, sum);
-                }
-                return o;
-            }
             var at = Axis(Ts, h0, h1); var ay = Axis(Hs, hs, hs); var ax = Axis(Ws, hs, hs);
-            bool TileFits(int nT, int nY, int nX)
+            // the stage tiles from s with `resident` held (checkpoint s and whatever else lives through them)
+            bool StageFits(int nT, int nY, int nX)
             {
                 long coreT = (Ts + nT - 1) / nT, chunk = 3L * m * coreT * Hp * Wp * 4;
                 if (chunk > limit) return false;
                 return Fits(Footprint(s, 3, true, at[nT].Max, ay[nY].Max, ax[nX].Max, xsBytes + chunk + sinkBytes, 0));
             }
-            (int T, int Y, int X)? best = null; double bestCost = double.MaxValue;
-            for (int nY = 1; nY <= Hs; nY++)
-                for (int nX = 1; nX <= Ws; nX++)
-                {
-                    if (!TileFits((int)Ts, nY, nX)) continue;
-                    int lo = 1, hi = (int)Ts;                                                           // the fewest frame tiles that fit (fewer = less halo)
-                    while (lo < hi) { int mid = (lo + hi) / 2; if (TileFits(mid, nY, nX)) hi = mid; else lo = mid + 1; }
-                    double cost = (double)at[lo].Sum * ay[nY].Sum * ax[nX].Sum;
-                    if (cost < bestCost) { bestCost = cost; best = (lo, nY, nX); }
-                }
-            if (best is not { } bt) continue;
-            long coreTb = (Ts + bt.T - 1) / bt.T, chunkB = 3L * m * coreTb * Hp * Wp * 4;
-            var f = Footprint(s, 3, true, at[bt.T].Max, ay[bt.Y].Max, ax[bt.X].Max, xsBytes + chunkB + sinkBytes, 0);
-            return new LtxDecodePlan(true, s, bt.T, bt.Y, bt.X, h0, h1, hs, Math.Max(prefix.Peak, f.Peak), Math.Max(prefix.Largest, f.Largest), budget, limit);
+            (long Peak, long Largest) StageFootprint((int T, int Y, int X) b)
+            {
+                long coreTb = (Ts + b.T - 1) / b.T, chunkB = 3L * m * coreTb * Hp * Wp * 4;
+                return Footprint(s, 3, true, at[b.T].Max, ay[b.Y].Max, ax[b.X].Max, xsBytes + chunkB + sinkBytes, 0);
+            }
+            var prefix = Footprint(-1, s, false, Fz, h, w, 0, 0);
+            if (Fits(prefix))
+            {
+                if (Search(at, ay, ax, Ts, Hs, Ws, StageFits) is not { } bt) continue;
+                var f = StageFootprint(bt);
+                return new LtxDecodePlan(true, s, bt.T, bt.Y, bt.X, h0, h1, hs, Math.Max(prefix.Peak, f.Peak), Math.Max(prefix.Largest, f.Largest), budget, limit);
+            }
+            // Two-level (12-10, Plans/ltx-decode-two-level-tiling-2026-12-10.md): the whole-clip prefix to s does not fit, so run it whole only to an earlier checkpoint p and from p to s
+            // in tiles whose cores fill a store of checkpoint s in whole-frame parts (each frame within the limit); then the stage tiles from s, holding the store.
+            if (s < 1 || Hs * Ws * Channels(s) * 4 > limit) continue;
+            var stage = Search(at, ay, ax, Ts, Hs, Ws, StageFits);
+            if (stage is not { } st) continue;
+            for (int pf = s - 1; pf >= -1; pf--)
+            {
+                (long Peak, long Largest) whole = pf == -1 ? ((long)Fz * h * w * 128 * 4, (long)Fz * h * w * 128 * 4) : Footprint(-1, pf, false, Fz, h, w, 0, 0);   // to -1: just the latent
+                if (!Fits(whole)) continue;
+                int lp = Math.Max(pf, 0);
+                long Tq = Frames(Fz, pf), Hq = (long)h << lp, Wq = (long)w << lp, xpBytes = Tq * Hq * Wq * Channels(pf) * 4;
+                var (q0, q1, qs) = Halos(pf, s, false);
+                var pt = Axis(Tq, q0, q1); var py = Axis(Hq, qs, qs); var px = Axis(Wq, qs, qs);
+                int pfc = pf;
+                bool PrefixFits(int nT, int nY, int nX) => Fits(Footprint(pfc, s, false, pt[nT].Max, py[nY].Max, px[nX].Max, xpBytes + xsBytes, 0));
+                if (Search(pt, py, px, Tq, Hq, Wq, PrefixFits) is not { } pb) continue;
+                var fp = Footprint(pf, s, false, pt[pb.T].Max, py[pb.Y].Max, px[pb.X].Max, xpBytes + xsBytes, 0);
+                var fs = StageFootprint(st);
+                return new LtxDecodePlan(true, s, st.T, st.Y, st.X, h0, h1, hs, Math.Max(whole.Peak, Math.Max(fp.Peak, fs.Peak)), Math.Max(whole.Largest, Math.Max(fp.Largest, fs.Largest)),
+                    budget, limit, pb.T, pb.Y, pb.X, q0, q1, qs, pf);
+            }
         }
         throw new InvalidOperationException($"{what} cannot decode a {32 * w}x{32 * h} x {8 * (Fz - 1) + 1} clip within {budget} bytes of device memory and {limit}-byte buffers: " +
             $"even its smallest tiles do not fit (one pass needs {one.Peak} bytes, buffers of {one.Largest})");
