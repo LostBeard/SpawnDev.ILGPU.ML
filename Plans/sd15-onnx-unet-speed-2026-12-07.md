@@ -297,6 +297,14 @@ Lore's eager timestamps showed the ONNX attention route running the portable ker
 alternating page loads): D40 204.5 -> 170.2 ms (-17%), D80 36.9 -> 24.3 (-34%), D160 18.2 -> 4.5 (-75%); the call 922.7 -> 869.6 ms (-5.8%, ~2.1 s a 20-step run).
 Next: split-K for the large conv where its grid cannot fill the GPU (the 12^2 convs: 20 groups, ~1 TFLOP/s, ~75 ms a call).
 
+## 12-11: split-K for the 12^2 convs (c2a97ffe) and the wall-clock wall
+
+A/B on the 2060 (Lore, Chrome, ?unetprofile=1, separate loads): call 869.7 -> 838.5 ms GPU (-31 ms, -3.6%); the 16 split 3x3 dispatches 49.5 ms vs ~81 unsplit.
+Pictures off vs on: max diff 1 (8-bit), 583 of 589,824 pixels (0.1%). BUT the unprofiled 20-step KSampler is 41.18 s off vs 41.14 s on: no wall gain. A call is ~1.03 s
+wall vs ~0.85 s GPU: ~170 ms a call is NOT GPU and now decides. Suspect: per-dispatch host cost (1,400-2,400 WebGPU dispatches a call, each a .NET -> JS
+interop with its bind group / uniform write) not overlapping the GPU. Asked Lore for a CDP CPU profile of a warm KSampler + per-call wall vs GPU (?unetts).
+Until that answers, further GPU-only kernel wins will not reach the user.
+
 ## Hardware reach (12-08, Lore's RTX 2060 = Turing sm_75)
 
 Every tensor-core path we have (MmaGemm, MmaAttention, its exact form) gates on CudaCaps.TensorCores = sm_80: they emit mma m16n8k16 (bf16, or f16
