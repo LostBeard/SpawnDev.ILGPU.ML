@@ -290,6 +290,13 @@ linear (misaligned +-1 / +-row loads, 9 reads of each input value from L2); (2) 
 Q/K/V; a 32 KB budget does not allow larger Q tiles, so more reuse needs Q in registers across a key loop (8 queries x 40 dims = 320 regs: no) or fp16
 storage (a precision cut: no). (3) the ~100 ms of small ops (Transpose 184x, Scale 369x, Mul 111x): fusion into neighbours.
 
+## 12-11: attention all heads in one dispatch (fcafc7f5, DiTKernels.TiledAllHeads)
+
+Lore's eager timestamps showed the ONNX attention route running the portable kernels a dispatch a head: a 96^2 D40 head 72 groups (2.4 waves on 30 SMs), 48^2 18,
+24^2 5. All heads (the token-major pack the tensor-core width kernels use): 576 / 144 / 40 groups, bitwise the same. A/B on the 2060 (Chrome, ?unetprofile=1,
+alternating page loads): D40 204.5 -> 170.2 ms (-17%), D80 36.9 -> 24.3 (-34%), D160 18.2 -> 4.5 (-75%); the call 922.7 -> 869.6 ms (-5.8%, ~2.1 s a 20-step run).
+Next: split-K for the large conv where its grid cannot fill the GPU (the 12^2 convs: 20 groups, ~1 TFLOP/s, ~75 ms a call).
+
 ## Hardware reach (12-08, Lore's RTX 2060 = Turing sm_75)
 
 Every tensor-core path we have (MmaGemm, MmaAttention, its exact form) gates on CudaCaps.TensorCores = sm_80: they emit mma m16n8k16 (bf16, or f16
