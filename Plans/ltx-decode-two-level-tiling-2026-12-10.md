@@ -15,6 +15,11 @@ the 9 x 2 x 6 plan (sink 1264 MiB). Decode 13.5 min (30,359 dispatches, 785 s GP
 36-min run. Per frame 3.2 s vs 0.45 s at 65 frames (one pass): ~7x left, the gap two-level tiling targets. Packed and float saves are the same file
 (sha256 equal, 65 frames). Whole run 2,172 s: LTX node 1,532 s, Save Animated WEBP 639 s (Lore -> Geordi).
 
+SHIPPED to Lore as 5.8.64-local.6 (3bfd7140) and MEASURED (12-10 23:06, Chrome on the RTX 2060, TJ's 257-frame upscale, packed RGBA + Truncate01): the plan is
+"tiled from checkpoint 2: 6 x 2 x 4 tiles, halo 7/7 (prefix: whole to checkpoint 1, then 2 x 1 x 2 tiles, halo 6/6); peak 6138 MiB of 6143". Decode 2 min 58.5 s
+(local.5: 13.5 min, 4.5x; 5.8.63: > 60 min); 0.69 s a frame vs 0.45 at 65 frames one pass. Saved WebP the same size as local.5's. LTX node 915 s (1,532),
+whole run 1,435 s (2,172). 9 long tasks, worst 3.1 s.
+
 ## The binding constraint
 
 PlanFor (LtxDecodeTiling) runs the PREFIX (latent -> checkpoint s) over the whole clip in one pass and keeps checkpoint s whole. At this size the prefix
