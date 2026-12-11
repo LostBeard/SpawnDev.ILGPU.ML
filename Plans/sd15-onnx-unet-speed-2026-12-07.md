@@ -272,6 +272,24 @@ Tap-major per grid (B -> C / B -> D): wins at wg 20 (81.4 / 77.4) and 216 (98.1 
 SHIPPED 5.8.63 (12-10, 622cfc77). Lore, SpawnGen on 5.8.63, RTX 2060, SD 1.5 768 b2: Chrome KSampler 83.0 s (5.8.62 ~86-88), CUDA 69 s; both
 Chrome pictures clean (same compositions as every earlier run); all SpawnGen test projects green; SpawnGen main 8eb8e40 deploying with it.
 
+## 12-11: 5.8.64 on the 2060 (Lore, Chrome, ?unetprofile=1, SD 1.5 768 b1, one call 922.0 ms GPU)
+
+| kernel | ms | count | rate (GFLOP from the 12-09 FLOP count) |
+|---|---|---|---|
+| Conv2DImplicitGemmLarge3x3 | 367.3 | 52 | ~2.45 TFLOP/s (900 GFLOP incl. the large 3x3s) |
+| CrossD40Rb | 206.2 | 80 | ~2.6 TFLOP/s (544 GFLOP) |
+| FusedRegBlockedLargeLinearActivation + RegBlockedLarge | 152.5 | 125 | ~3.8 TFLOP/s (579 GFLOP) |
+| Conv2DImplicitGemmLarge (1x1 + small) | 42.0 | 46 | |
+| CrossD80 / CrossD160 | 36.9 / 17.9 | 80 / 96 | |
+| the rest (Transpose 16.4, LayerNorm 11.4, Slice 9.5, Mul 9.1, norms, ...) | ~100 | | |
+
+Real run (no profiler): 20 steps dpmpp_2m cfg 7 at 768: KSampler 44.1 s (~1.1 s a UNet call incl. CFG batch), whole run 69.8 s, worst page block 1.7 s.
+Every heavy kernel sits at 40-60% of the 2060's ~6.5 TFLOP/s fp32. The conv is still ~1.55x under the linear on the same tile family (staged patch and
+tap-major were neutral / worse on Turing, constant divisors -5%). Candidates next: (1) the conv's B gather: the one structural difference left vs the
+linear (misaligned +-1 / +-row loads, 9 reads of each input value from L2); (2) D40 at ~2.6 TFLOP/s: 4 queries x 4 keys a thread with the 30 KB of
+Q/K/V; a 32 KB budget does not allow larger Q tiles, so more reuse needs Q in registers across a key loop (8 queries x 40 dims = 320 regs: no) or fp16
+storage (a precision cut: no). (3) the ~100 ms of small ops (Transpose 184x, Scale 369x, Mul 111x): fusion into neighbours.
+
 ## Hardware reach (12-08, Lore's RTX 2060 = Turing sm_75)
 
 Every tensor-core path we have (MmaGemm, MmaAttention, its exact form) gates on CudaCaps.TensorCores = sm_80: they emit mma m16n8k16 (bf16, or f16
