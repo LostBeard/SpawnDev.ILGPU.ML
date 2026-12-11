@@ -72,7 +72,7 @@ def kernel_shuffle(D, self_attn, bias=False):
     else:
         w(f"    /// <summary>D = {D}, Q and K/V in separate buffers. grid = ceil(Nq / {QG}) * H, group = {TH}.{doc}</summary>")
         if D in (80, 160) and not bias:
-            w('    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]')
+            w('    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]')
         w(f"    public static void {name}(FV Q, FV KV, FV O{tb}, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff{args})")
         Q, KV = "Q", "KV"
     w("    {")
@@ -251,7 +251,7 @@ def kernel_rb40(self_attn):
         Q = KV = "S"
     else:
         w(f"    /// <summary>D = 40 register-blocked, Q and K/V in separate buffers. grid = ceil(Nq / {RB_Q}) * H, group = {TH}; {(RB_Q * D + 2 * RB_K * D) * 4} bytes of shared memory.</summary>")
-        w('    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]')
+        w('    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]')
         w(f"    public static void {name}(FV Q, FV KV, FV O, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)")
         Q, KV = "Q", "KV"
     w("    {")

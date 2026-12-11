@@ -10,7 +10,7 @@ public partial class FusedLinearKernel
     internal const int LgTile = 128;
 
     /// <summary>FusedRegBlockedLinearActivation with a 128 x 128 tile and 8 x 8 outputs a thread: the same parameters, the same bits (tools/gen_linear_large.py).</summary>
-    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]
     private static void FusedRegBlockedLargeLinearActivation(
         ArrayView1D<float, Stride1D.Dense> X,
         ArrayView1D<float, Stride1D.Dense> W,

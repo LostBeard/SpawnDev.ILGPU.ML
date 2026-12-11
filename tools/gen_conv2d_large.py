@@ -55,7 +55,7 @@ def kernel(name, k3, tapmajor=False, splitk=False):
       + (" Tap-major k order (inC % 16 == 0): NOT the same bits as the (ic, tap) kernels." if tapmajor else "")
       + (" Split-K partial sums (kps in numTilesN's bits 12..23; output = the partial scratch [S, batches, outC, N])." if splitk else "") + "</summary>")
     if not tapmajor:
-        w('    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]')
+        w('    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]')
     w(f"    private static void {name}(")
     w("        ArrayView1D<float, Stride1D.Dense> input,")
     w("        ArrayView1D<float, Stride1D.Dense> weight,")

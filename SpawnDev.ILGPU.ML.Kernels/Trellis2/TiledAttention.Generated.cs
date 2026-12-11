@@ -2826,7 +2826,7 @@ internal static class TiledAttention
     }
 
     /// <summary>D = 160, Q and K/V in separate buffers. grid = ceil(Nq / 128) * H, group = 256.</summary>
-    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]
     public static void CrossD160(FV Q, FV KV, FV O, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
     {
         int qTile = Grid.IdxX / H, h = Grid.IdxX - qTile * H;
@@ -4133,7 +4133,7 @@ internal static class TiledAttention
     }
 
     /// <summary>D = 80, Q and K/V in separate buffers. grid = ceil(Nq / 128) * H, group = 256.</summary>
-    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]
     public static void CrossD80(FV Q, FV KV, FV O, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
     {
         int qTile = Grid.IdxX / H, h = Grid.IdxX - qTile * H;
@@ -8028,7 +8028,7 @@ internal static class TiledAttention
     }
 
     /// <summary>D = 40 register-blocked, Q and K/V in separate buffers. grid = ceil(Nq / 128) * H, group = 256; 30720 bytes of shared memory.</summary>
-    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]
     public static void CrossD40Rb(FV Q, FV KV, FV O, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
     {
         int qTile = Grid.IdxX / H, h = Grid.IdxX - qTile * H;

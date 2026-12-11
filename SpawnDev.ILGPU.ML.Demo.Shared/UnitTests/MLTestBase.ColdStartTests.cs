@@ -162,6 +162,86 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// The nine kernels a cold SD 1.5 visit spent 0.5-2 s each generating (Lore 12-11) are precompiled at build time and embedded in ML's DLLs (SpawnDev.ILGPU's Embedded
+    /// packaging, 5.4.72): on a fresh accelerator with the in-memory shader cache cleared and the store off, loading each must NOT generate its WGSL (ILGPU registers the
+    /// embedded bundle on first use). Collects every kernel generated (WebGPUBackend.OnShaderCompiled fires on generation only) while the large 3x3 / general / split-K
+    /// convs, the large linear and matmul and the D 40 / 80 / 160 attention run; none of the nine may be among them.
+    /// </summary>
+    [TestMethod(Timeout = 600000, Category = "HeavyCpu")]
+    public async Task<string> ColdStart_PrecompiledKernels_LoadWithoutGenerating() => await RunTest(async accelerator =>
+    {
+        if (accelerator is not WebGPUAccelerator) throw new UnsupportedTestException("the precompiled WGSL is for WebGPU");
+        string[] precompiled = { "Conv2DImplicitGemmLarge3x3Impl", "Conv2DImplicitGemmLargeImpl", "Conv2DImplicitGemmLargeSplitKImpl", "Conv2DImplicitGemmLarge3x3SplitKImpl",
+            "FusedRegBlockedLargeLinearActivation", "RegBlockedLargeImpl", "CrossD40Rb", "CrossD80", "CrossD160" };
+        var generated = new List<string>();
+        var prevHook = global::SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.OnShaderCompiled;
+        bool storeWas = ShaderCacheStore.Enabled;
+        int savedBelow = Conv2DKernel.LargeSplitKBelowGroups, savedMin = Conv2DKernel.LargeTileMinGroups, savedSmall = Conv2DKernel.SmallTileMaxGroups;
+        int savedLinMin = Kernels.FusedLinearKernel.LargeTileMinGroups, savedMmMin = Kernels.RegisterBlockedMatMul.LargeTileMinGroups;
+        var b = MLContext.Create(); await b.WebGPU(); using var ctx = b.ToContext();
+        try
+        {
+            ShaderCacheStore.Enabled = false;
+            ShaderArtifactCache.Clear();
+            using var acc = await ctx.CreatePreferredAcceleratorAsync();
+            long h0 = ShaderArtifactCache.Hits, m0 = ShaderArtifactCache.Misses;
+            global::SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.OnShaderCompiled = (name, wgsl, entry) => { lock (generated) generated.Add(name); };
+            var rng = new Random(3);
+            float[] R(long n) { var a = new float[n]; for (long i = 0; i < n; i++) a[i] = (float)(rng.NextDouble() * 2 - 1); return a; }
+            Conv2DKernel.LargeTileMinGroups = 0; Conv2DKernel.SmallTileMaxGroups = 0;
+            Kernels.FusedLinearKernel.LargeTileMinGroups = 0; Kernels.RegisterBlockedMatMul.LargeTileMinGroups = 0;
+            var conv = new Conv2DKernel(acc);
+            using var x = acc.Allocate1D(R(64L * 16 * 16)); using var y = acc.Allocate1D<float>(128L * 16 * 16);
+            using var w3 = acc.Allocate1D(R(128L * 64 * 9)); using var w13 = acc.Allocate1D(R(128L * 64 * 3)); using var bias = acc.Allocate1D(R(128));
+            foreach (int split in new[] { 0, 100000 })
+            {
+                Conv2DKernel.LargeSplitKBelowGroups = split;
+                conv.ForwardPadded(x.View, w3.View, bias.View, y.View, 64, 16, 16, 128, 3, 3, 1, 1, 1, 1, 1);                // 3x3 (split / unsplit)
+                conv.ForwardPadded(x.View, w13.View, bias.View, y.View, 64, 16, 16, 128, 1, 3, 1, 0, 1, 0, 1);               // 1x3: the general form
+            }
+            using var la = acc.Allocate1D(R(256L * 256)); using var lb = acc.Allocate1D(R(256L * 256)); using var lc = acc.Allocate1D<float>(256L * 256);
+            using (var lin = new Kernels.FusedLinearKernel(acc)) lin.Forward(la.View, lb.View, bias.View.SubView(0, 128), lc.View.SubView(0, 256L * 128), 256, 256, 128);
+            new Kernels.RegisterBlockedMatMul(acc).MatMul(la.View, lb.View, lc.View, 256, 256, 256);
+            var dk = new SpawnDev.ILGPU.ML.Trellis2.DiTKernels(acc);
+            foreach (int D in new[] { 40, 80, 160 })
+            {
+                const int H = 8, S = 300;
+                using var q = acc.Allocate1D(R((long)H * S * D)); using var k = acc.Allocate1D(R((long)H * S * D)); using var v = acc.Allocate1D(R((long)H * S * D)); using var o = acc.Allocate1D<float>((long)H * S * D);
+                if (!dk.TryAttentionHeadMajor(q.View, k.View, v.View, o.View, H, S, S, D, 0f)) throw new Exception($"no head-major attention at D={D}");
+            }
+            await acc.SynchronizeAsync();
+            string[] hit;
+            lock (generated) hit = precompiled.Where(p => generated.Any(g => g.Contains(p))).ToArray();
+            var report = $"cold load of the nine precompiled kernels: {generated.Count} kernels generated in all ({string.Join(", ", generated.Select(g => g.Split('.').Last()).Distinct().Take(12))}), " +
+                         $"cache {ShaderArtifactCache.Hits - h0} hits / {ShaderArtifactCache.Misses - m0} misses; precompiled kernels generated anyway: {(hit.Length == 0 ? "none" : string.Join(", ", hit))}";
+            Console.WriteLine("[ColdStart] " + report);
+            if (hit.Length != 0)
+            {
+                // why: the device's key against each assembly's embedded bundle (Data: the key, the entries' ProfileCacheKey + Wildcards)
+                string devKey = global::SpawnDev.ILGPU.CapabilityProfiles.FromAccelerator(acc).ToCacheKeyString();
+                Console.WriteLine("[ColdStart] device key: " + devKey);
+                foreach (var asm in new[] { typeof(Conv2DKernel).Assembly, typeof(SpawnDev.ILGPU.ML.Trellis2.TiledAttention).Assembly })
+                {
+                    var bundle = global::SpawnDev.ILGPU.EmbeddedShaderBundles.Get(asm);
+                    Console.WriteLine($"[ColdStart] {asm.GetName().Name}: bundle {(bundle == null ? "MISSING" : $"codegen {bundle.CodegenVersion}, {bundle.Entries.Count} entries")}; resources: {string.Join(", ", asm.GetManifestResourceNames().Where(n => n.Contains("Shader")))}");
+                    if (bundle != null)
+                        foreach (var e in bundle.Entries.Take(4))
+                            Console.WriteLine($"[ColdStart]   {e.Meta.KernelId?.Split('(')[0]?.Split('.').Last()}: key {e.Meta.ProfileCacheKey}; wildcards {string.Join(",", e.Wildcards ?? new List<string>())}");
+                }
+                throw new Exception(report);
+            }
+            return report;
+        }
+        finally
+        {
+            global::SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.OnShaderCompiled = prevHook;
+            ShaderCacheStore.Enabled = storeWas;
+            Conv2DKernel.LargeSplitKBelowGroups = savedBelow; Conv2DKernel.LargeTileMinGroups = savedMin; Conv2DKernel.SmallTileMaxGroups = savedSmall;
+            Kernels.FusedLinearKernel.LargeTileMinGroups = savedLinMin; Kernels.RegisterBlockedMatMul.LargeTileMinGroups = savedMmMin;
+        }
+    });
+
+    /// <summary>
     /// A cold first run gives the page turns (GraphExecutor.BrowserYieldMs, 12-11: SD 1.5's first UNet call blocked Chrome's page thread 8.2 s, all of it kernels generated
     /// synchronously inside the nodes): a cold MobileNetV2 first run (fresh accelerator, in-memory kernels cleared) with the yields off, then forced at every node (1 ms):
     /// the same outputs, bit for bit. The page-side effect is measured where it matters, by SpawnGen's long-task observer (Lore): a .NET heartbeat task cannot see

@@ -10,7 +10,7 @@ public partial class Conv2DKernel
     internal const int LgTile = 128;
 
     /// <summary>Conv2DImplicitGemmImpl with a 128 x 128 tile and 8 x 8 outputs a thread: the same parameters, the same bits (see tools/gen_conv2d_large.py).</summary>
-    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]
     private static void Conv2DImplicitGemmLargeImpl(
         ArrayView1D<float, Stride1D.Dense> input,
         ArrayView1D<float, Stride1D.Dense> weight,
@@ -291,7 +291,7 @@ public partial class Conv2DKernel
         }
     }
     /// <summary>Conv2DImplicitGemmImpl with a 128 x 128 tile and 8 x 8 outputs a thread: the same parameters, the same bits (see tools/gen_conv2d_large.py). Specialised for 3 x 3 kernels (kH = kW = 3 constants).</summary>
-    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]
     private static void Conv2DImplicitGemmLarge3x3Impl(
         ArrayView1D<float, Stride1D.Dense> input,
         ArrayView1D<float, Stride1D.Dense> weight,
@@ -815,7 +815,7 @@ public partial class Conv2DKernel
         }
     }
     /// <summary>Conv2DImplicitGemmImpl with a 128 x 128 tile and 8 x 8 outputs a thread: the same parameters, the same bits (see tools/gen_conv2d_large.py). Split-K partial sums (kps in numTilesN's bits 12..23; output = the partial scratch [S, batches, outC, N]).</summary>
-    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]
     private static void Conv2DImplicitGemmLargeSplitKImpl(
         ArrayView1D<float, Stride1D.Dense> input,
         ArrayView1D<float, Stride1D.Dense> weight,
@@ -1099,7 +1099,7 @@ public partial class Conv2DKernel
         }
     }
     /// <summary>Conv2DImplicitGemmImpl with a 128 x 128 tile and 8 x 8 outputs a thread: the same parameters, the same bits (see tools/gen_conv2d_large.py). Specialised for 3 x 3 kernels (kH = kW = 3 constants). Split-K partial sums (kps in numTilesN's bits 12..23; output = the partial scratch [S, batches, outC, N]).</summary>
-    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]
     private static void Conv2DImplicitGemmLarge3x3SplitKImpl(
         ArrayView1D<float, Stride1D.Dense> input,
         ArrayView1D<float, Stride1D.Dense> weight,

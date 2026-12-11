@@ -37,7 +37,7 @@ w(f"    internal const int LgTile = {T};")
 w("")
 if MATMUL:
     w("    /// <summary>RegBlockedImpl (C = A B) with a 128 x 128 tile and 8 x 8 outputs a thread: the same FMAs, the same bits (tools/gen_linear_large.py matmul).</summary>")
-    w('    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]')
+    w('    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]')
     w("    private static void RegBlockedLargeImpl(")
     w("        ArrayView1D<float, Stride1D.Dense> X,")
     w("        ArrayView1D<float, Stride1D.Dense> W,")
@@ -45,7 +45,7 @@ if MATMUL:
     w("        int M, int K, int N, int numTilesN)")
 else:
     w("    /// <summary>FusedRegBlockedLinearActivation with a 128 x 128 tile and 8 x 8 outputs a thread: the same parameters, the same bits (tools/gen_linear_large.py).</summary>")
-    w('    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]')
+    w('    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]')
     w("    private static void FusedRegBlockedLargeLinearActivation(")
     w("        ArrayView1D<float, Stride1D.Dense> X,")
     w("        ArrayView1D<float, Stride1D.Dense> W,")
