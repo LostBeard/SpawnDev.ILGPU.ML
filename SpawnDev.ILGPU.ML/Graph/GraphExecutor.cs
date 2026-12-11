@@ -3425,7 +3425,7 @@ public class GraphExecutor : IDisposable
         _pool.BeginPlannedRun(this, PlannedReuseEligible);
         try
         {
-            await ShaderCacheStore.ImportOnceAsync(_accelerator);   // browser WebGPU: the stored shaders, once per page, before this run loads kernels
+            await ShaderCacheStore.WarmOnceAsync(_accelerator);   // browser WebGPU: the stored shaders, once per page, and their pipelines built, before this run loads kernels
             var result = await RunAsyncCore(inputs);
             ShaderCacheStore.NoteRun(_accelerator);                 // new shaders generated: stored in the background once the page settles
             return result;

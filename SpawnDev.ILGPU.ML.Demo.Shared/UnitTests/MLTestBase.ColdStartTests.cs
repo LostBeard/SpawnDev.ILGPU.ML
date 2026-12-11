@@ -137,6 +137,8 @@ public abstract partial class MLTestBase
             using var acc2 = await Fresh();
             var v2 = await Visit(acc2);
             if (ShaderCacheStore.LastImported == 0) throw new Exception("The return visit imported nothing from the store.");
+            // 12-11: the return visit's warm-up also built the stored shaders' pipelines before the first run (PrecompileStoredShadersAsync)
+            if (ShaderCacheStore.PrecompileStoredPipelines && ShaderCacheStore.LastPrecompiled == 0) throw new Exception("The return visit's warm-up built no pipelines from the store.");
             if (v2.Misses != 0) throw new Exception($"The return visit generated {v2.Misses} shaders the store should have had ({v2.Hits} hits).");
             int differ = 0;
             for (int i = 0; i < v1.Out.Length; i++) if (BitConverter.SingleToInt32Bits(v1.Out[i]) != BitConverter.SingleToInt32Bits(v2.Out[i])) differ++;
@@ -147,7 +149,7 @@ public abstract partial class MLTestBase
             if (legacyFiles != 0) throw new Exception($"ML's pre-12-09 shader store still holds {legacyFiles} file(s) beside ILGPU's: the page keeps two stores.");
             var report = $"MobileNetV2 WebGPU: first visit {v1.First:F0} ms ({v1.Misses} shaders generated, {v1.Hits} hits), stored " +
                          $"{ShaderCacheStore.LastExportBytes / 1024} KB as {ShaderCacheStore.Key} {exportLatency:F0} ms after the run; return visit (fresh accelerator, same page) {v2.First:F0} ms, " +
-                         $"{ShaderCacheStore.LastImported} kernels imported, {v2.Hits} hits, 0 misses; outputs identical";
+                         $"{ShaderCacheStore.LastImported} kernels imported, {ShaderCacheStore.LastPrecompiled} pipelines prebuilt, {v2.Hits} hits, 0 misses; outputs identical";
             Console.WriteLine("[ColdStart] " + report);
             return report;
         }

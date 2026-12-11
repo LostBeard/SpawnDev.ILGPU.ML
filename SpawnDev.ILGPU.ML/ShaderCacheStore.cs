@@ -58,6 +58,38 @@ public static class ShaderCacheStore
     private static Task? _legacyCleanup;
 
     /// <summary>Turns ILGPU's store on and imports it once per page (later calls return the same task); a failure is logged by ILGPU and ignored.</summary>
+    /// <summary>
+    /// After the stored shaders' import, build their WebGPU pipelines in parallel in the background (SpawnDev.ILGPU's PrecompileStoredShadersAsync: the shaders the previous
+    /// visit used). 12-11 (Lore, Chrome on an RTX 2060): even with every shader stored, SD 1.5's first UNet call took 6.6-7.6 s, ~5.8 s of it the GPU process building
+    /// pipelines one by one on first use. Default on; settable.
+    /// </summary>
+    public static bool PrecompileStoredPipelines { get; set; } = true;
+    /// <summary>The pipelines the last warm-up asked for (0 before one ran).</summary>
+    public static int LastPrecompiled { get; private set; }
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Accelerator, Task> _warm = new();
+
+    /// <summary>
+    /// <see cref="ImportOnceAsync"/>, then (WebGPU, <see cref="PrecompileStoredPipelines"/>) the stored shaders' pipelines built in parallel, once per accelerator. Sessions start it
+    /// while the model loads; the first run awaits it, so its dispatches find their pipelines ready instead of building each on first use.
+    /// </summary>
+    public static Task WarmOnceAsync(Accelerator accelerator)
+    {
+        if (!Applies(accelerator) || !PrecompileStoredPipelines || accelerator is not global::SpawnDev.ILGPU.WebGPU.WebGPUAccelerator web) return ImportOnceAsync(accelerator);
+        lock (_warm)
+        {
+            if (_warm.TryGetValue(accelerator, out var t)) return t;
+            t = WarmAsync(web);
+            _warm.Add(accelerator, t);
+            return t;
+        }
+        static async Task WarmAsync(global::SpawnDev.ILGPU.WebGPU.WebGPUAccelerator w)
+        {
+            await ImportOnceAsync(w).ConfigureAwait(false);
+            try { LastPrecompiled = await w.PrecompileStoredShadersAsync().ConfigureAwait(false); }
+            catch (Exception e) { Console.WriteLine($"[ShaderCacheStore] pipeline warm-up failed (first dispatches build them instead): {e.Message}"); }
+        }
+    }
+
     public static Task ImportOnceAsync(Accelerator accelerator)
     {
         if (!Applies(accelerator)) return Task.CompletedTask;
@@ -84,7 +116,7 @@ public static class ShaderCacheStore
     public static Task FlushAsync() => global::SpawnDev.ILGPU.PersistentShaderCache.FlushAsync();
 
     /// <summary>Tests: forget this page's import, so the next session imports the stored file again as a new visit would (with ShaderArtifactCache.Clear()).</summary>
-    internal static void ResetImportForTest() => global::SpawnDev.ILGPU.PersistentShaderCache.ResetForTest();
+    internal static void ResetImportForTest() { global::SpawnDev.ILGPU.PersistentShaderCache.ResetForTest(); lock (_warm) _warm.Clear(); LastPrecompiled = 0; }
 
     /// <summary>Tests: the files in ML's pre-12-09 store directory (0 once the legacy store is removed).</summary>
     internal static async Task<int> LegacyFileCountAsync()
