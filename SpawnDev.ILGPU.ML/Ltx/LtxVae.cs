@@ -304,6 +304,11 @@ public sealed class LtxVae : IDisposable
         long limit = LtxDecodeTiling.Limit(_acc, MaxBufferBytes), budget = LtxDecodeTiling.Budget(_acc, MemoryBudgetBytes, limit);
         var plan = PlanOverride ?? LtxDecodeTiling.PlanFor(Fz, h, w, sinkBytes, limit, budget);
         LastPlan = plan;
+        // one line a decode: the plan and every input it came from (12-10: a 1024x768 x 257 decode in SpawnGen ran a far finer plan than these inputs give offline)
+        bool freeKnown = _acc.TryGetFreeMemory(out long freeNow);
+        Console.WriteLine($"[LtxVae] decode {8 * (Fz - 1) + 1} frames {32 * w}x{32 * h} (latent {Fz}x{h}x{w}): {plan}; budget {budget >> 20} MiB (override {(MemoryBudgetBytes is long mb ? (mb >> 20) + " MiB" : "none")}, " +
+            $"free {(freeKnown ? (freeNow >> 20) + " MiB" : "unknown")}, device budget {(_acc.DeviceMemoryBudgetBytes is long db ? (db >> 20) + " MiB" : "none")}, allocated {_acc.AllocatedDeviceBytes >> 20} MiB), " +
+            $"limit {limit >> 20} MiB (override {(MaxBufferBytes is long xb ? (xb >> 20) + " MiB" : "none")}, device {_acc.MaxBufferLengthInBytes >> 20} MiB), sink {sinkBytes >> 20} MiB{(PlanOverride != null ? ", PlanOverride" : "")}");
         var scaleHost = await _w.F32("timestep_scale_multiplier").CopyToHostAsync();
         double tScaled = timestep * scaleHost[0];
 
