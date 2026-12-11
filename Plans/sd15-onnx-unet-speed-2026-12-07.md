@@ -325,6 +325,10 @@ heavy explicitly grouped load specialized at 256; build-time precompile with Gro
 MEASURED (Lore, 2060 Chrome, warm store, new pages, 5.8.65-local.5): UNet call 1 7.2-7.5 s -> 2.2 s (read 5.2-5.6 -> 0.5 s); CLIP first run ~4.5 -> 0.9 s; KSampler
 40.0-40.8 -> 35.9 s (-11%); worst page block 1.75 s. Left in call 1: the host's first-time run (~1.7 s vs ~0.25 steady: bind groups / first lookups).
 Cold visit (cache key changed once): CLIP 8.8 s, UNet#1 10.8 s; the build-time precompiled shaders (dde56692) remove most of that generation.
+Call 1's remaining host time (Lore, CPU profile + WebGPU counters, interpreted Release publish): run 1,776 ms vs call 2's 266. 45% of samples in the Mono
+interpreter loop, plus jiterpreter trace compiles; first-time work: 501 createBuffer (call 2: 11), 696 copies, 1,295 bind groups, the weight-prep dispatches.
+No single WebGPU API dominates. The live site is AOT: Lore re-measures call 1 on an AOT publish before any change here. Side finding (Data, low priority):
+steady-state createBindGroup varies 715 / 119 / 912 for identical calls 2-4 (a bind-group cache that misses).
 
 ## Hardware reach (12-08, Lore's RTX 2060 = Turing sm_75)
 
