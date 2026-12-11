@@ -37,7 +37,11 @@ w("{")
 w(f"    /// <summary>The large kernel's output tile (channels and pixels): {T}.</summary>")
 w(f"    internal const int LgTile = {T};")
 w("")
-def kernel(name, k3, tapmajor=False):
+def kernel(name, k3, tapmajor=False, splitk=False):
+    # splitk (12-11): the K tiles in kps-tile ranges, one range a group: the grid is tiles x S, group g = split * tiles + tile; the epilogue writes the raw partial
+    # sums (no bias, no activation) to output = the partial scratch [S, batches, outC, N], and Conv2DKernel's ordered reduce adds them (+ bias, activation).
+    # kps rides in numTilesN's bits 12..23 (the loader takes 14 parameters; the kernel already has 14). For grids that cannot fill the GPU (12-11, Lore: the 2060's
+    # 12^2 convs at 20 groups ran ~1 TFLOP/s). Another sum order than the unsplit kernels: not their bits (fp32 accuracy unchanged).
     # tapmajor (12-09 experiment, needs inC % 16 == 0 and a 3 x 3 kernel; the host checks): the k loop runs tap-major, k tile t = (tap t / (inC / 16), channels
     # 16 (t % (inC / 16)) ..), so one tile shares (ky, kx): the bounds check and spatial offset are once a tile a thread and each B load is base + ic * inH * inW
     # (the per-load (ic, ky, kx) decode was the conv's extra integer work over the linear on the same tile). A different sum order: NOT the same bits as the
@@ -46,7 +50,8 @@ def kernel(name, k3, tapmajor=False):
     # by constants; the 2060's Chrome conv ran at ~2.15 TFLOP/s against the large linear's ~3.7 on the same tile). Otherwise identical: the same bits.
     w("    /// <summary>Conv2DImplicitGemmImpl with a 128 x 128 tile and 8 x 8 outputs a thread: the same parameters, the same bits (see tools/gen_conv2d_large.py)."
       + (" Specialised for 3 x 3 kernels (kH = kW = 3 constants)." if k3 else "")
-      + (" Tap-major k order (inC % 16 == 0): NOT the same bits as the (ic, tap) kernels." if tapmajor else "") + "</summary>")
+      + (" Tap-major k order (inC % 16 == 0): NOT the same bits as the (ic, tap) kernels." if tapmajor else "")
+      + (" Split-K partial sums (kps in numTilesN's bits 12..23; output = the partial scratch [S, batches, outC, N])." if splitk else "") + "</summary>")
     w(f"    private static void {name}(")
     w("        ArrayView1D<float, Stride1D.Dense> input,")
     w("        ArrayView1D<float, Stride1D.Dense> weight,")
@@ -56,6 +61,8 @@ def kernel(name, k3, tapmajor=False):
     w("        int strideDilHW, int padTL, int outH, int outW, int numTilesN)")
     w("    {")
     w("        int act = numTilesN >> 24; numTilesN &= 0xFFFFFF;")
+    if splitk:
+        w("        int kps = numTilesN >> 12; numTilesN &= 0xFFF;")
     w("        int strideH = strideDilHW >> 24, strideW = (strideDilHW >> 16) & 0xFF;")
     w("        const int kH = 3, kW = 3;" if k3 else "        int kH = kHW >> 16, kW = kHW & 0xFFFF;")
     w("        int padTop = padTL >> 16, padLeft = padTL & 0xFFFF;")
@@ -70,7 +77,11 @@ def kernel(name, k3, tapmajor=False):
     w(f"        var bT = SharedMemory.Allocate<float>({KB} * {T});   // patches: bT[k * {T} + pixel]")
     if VEC4:
         w("        var aT4 = aT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>(); var bT4 = bT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>();   // 16-byte views")
-    w("        int tileRow = Grid.IdxX / numTilesN, tileCol = Grid.IdxX % numTilesN;")
+    if splitk:
+        w(f"        int tilesAll = ((outC + {T - 1}) / {T}) * numTilesN, split = Grid.IdxX / tilesAll, tileIdx = Grid.IdxX - split * tilesAll;")
+        w("        int tileRow = tileIdx / numTilesN, tileCol = tileIdx % numTilesN;")
+    else:
+        w("        int tileRow = Grid.IdxX / numTilesN, tileCol = Grid.IdxX % numTilesN;")
     w(f"        int rowBase = tileRow * {T}, colBase = tileCol * {T};")
     w("        int tid = Group.IdxX;")
     w("        int ty = tid >> 4, tx = tid & 15;")
@@ -89,9 +100,13 @@ def kernel(name, k3, tapmajor=False):
     w("        " + " ".join(f"float pa{i} = 0f;" for i in range(R)))
     w("        " + " ".join(f"float pb{i} = 0f;" for i in range(R)))
     w(f"        int numKTiles = (K + {KB - 1}) / {KB};")
-    w("        for (int t = -1; t < numKTiles; t++)")
+    if splitk:
+        w("        int kt0 = split * kps, kt1 = Math.Min(numKTiles, kt0 + kps);")
+        w("        for (int t = kt0 - 1; t < kt1; t++)")
+    else:
+        w("        for (int t = -1; t < numKTiles; t++)")
     w("        {")
-    w("            if (t >= 0)")
+    w("            if (t >= kt0)" if splitk else "            if (t >= 0)")
     w("            {")
     for i in range(R):
         w(f"                aT[ak * {T} + ar0 + {16 * i}] = pa{i};")
@@ -100,7 +115,7 @@ def kernel(name, k3, tapmajor=False):
     w("                Group.Barrier();")
     w("            }")
     w("            int tn = t + 1;")
-    w("            if (tn < numKTiles)")
+    w("            if (tn < kt1)" if splitk else "            if (tn < numKTiles)")
     w("            {")
     if tapmajor:
         w(f"                int icTiles = inC >> 4, tap = tn / icTiles, ic0 = (tn - tap * icTiles) << 4, ky = tap / 3, kx = tap - ky * 3;")
@@ -125,7 +140,7 @@ def kernel(name, k3, tapmajor=False):
             w(f"                    pb{i} = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;")
             w("                }")
     w("            }")
-    w("            if (t < 0) continue;")
+    w("            if (t < kt0) continue;" if splitk else "            if (t < 0) continue;")
     w("")
     w(f"            for (int k = 0; k < {KB}; k++)")
     w("            {")
@@ -155,9 +170,14 @@ def kernel(name, k3, tapmajor=False):
         w(f"        {{ int oc = rowBase + {own(i, 'ty')};")
         w("          if (oc < outC)")
         w("          {")
-        w("            float bb = bias[oc];")
-        for j in range(R):
-            w(f"            {{ int n = colBase + {own(j, 'tx')}; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c{i}{j} + bb, act); }}")
+        if splitk:
+            w("            long pBase = ((long)(split * Grid.DimY + batch) * outC + oc) * N;")
+            for j in range(R):
+                w(f"            {{ int n = colBase + {own(j, 'tx')}; if (n < N) output[pBase + n] = c{i}{j}; }}")
+        else:
+            w("            float bb = bias[oc];")
+            for j in range(R):
+                w(f"            {{ int n = colBase + {own(j, 'tx')}; if (n < N) output[outBatchBase + oc * N + n] = ConvAct(c{i}{j} + bb, act); }}")
         w("          }")
         w("        }")
     w("    }")
@@ -165,6 +185,8 @@ def kernel(name, k3, tapmajor=False):
 kernel("Conv2DImplicitGemmLargeImpl", False)
 kernel("Conv2DImplicitGemmLarge3x3Impl", True)
 kernel("Conv2DImplicitGemmLarge3x3TapMajorImpl", True, tapmajor=True)
+kernel("Conv2DImplicitGemmLargeSplitKImpl", False, splitk=True)
+kernel("Conv2DImplicitGemmLarge3x3SplitKImpl", True, splitk=True)
 w("}")
 open(sys.argv[1], "w", encoding="utf-8", newline="\n").write("\n".join(out) + "\n")
 print("wrote", sys.argv[1], len(out), "lines")

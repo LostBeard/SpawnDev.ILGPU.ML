@@ -836,6 +836,47 @@ public partial class Conv2DKernel : IDisposable
                         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
                         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
                         int, int, int, int, int, int, int, int, int, int>(Conv2DImplicitGemmLargeImpl));
+                // split-K where the grid cannot fill the GPU (not the tap-major experiment, not inside a capture: the scratch may need to grow)
+                int numKTilesL = (inC * kH * kW + 15) / 16;
+                long groupsL = (long)lgM * lgN * batch;
+                if (LargeSplitKBelowGroups > 0 && groupsL < LargeSplitKBelowGroups && !(k3 && UseLarge3x3TapMajor && inC % 16 == 0))
+                {
+                    int S = (int)Math.Min((LargeSplitKTargetGroups + groupsL - 1) / groupsL, numKTilesL / 8);
+                    if (S >= 2)
+                    {
+                        int kps = (numKTilesL + S - 1) / S;
+                        S = (numKTilesL + kps - 1) / kps;
+                        long total = (long)batch * outC * gemmN, need = S * total;
+                        bool haveScratch = _splitScratch != null && _splitScratch.Length >= need;
+                        if (kps < 4096 && lgN < 4096 && need <= int.MaxValue && (haveScratch || !Graph.GraphExecutor.SuppressDrains))
+                        {
+                            if (!haveScratch)
+                            {
+                                if (_splitScratch != null) _retiredSplitScratch.Add(_splitScratch);   // queued work may still read it: freed on Dispose
+                                _splitScratch = _accelerator.Allocate1D<float>(Math.Max(need, 1 << 16));
+                            }
+                            var splitK = k3
+                                ? (_implicitGemmLarge3x3SplitKKernel ??= _accelerator.LoadStreamKernel<
+                                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                                    int, int, int, int, int, int, int, int, int, int>(Conv2DImplicitGemmLarge3x3SplitKImpl))
+                                : (_implicitGemmLargeSplitKKernel ??= _accelerator.LoadStreamKernel<
+                                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                                    int, int, int, int, int, int, int, int, int, int>(Conv2DImplicitGemmLargeSplitKImpl));
+                            var partial = _splitScratch!.View.SubView(0, need);
+                            splitK(new KernelConfig(new Index2D(lgM * lgN * S, batch), new Index2D(RbBlock * RbBlock, 1)), input, weight, bias, partial,
+                                inC, inH, inW, outC, Pack16(kH, kW, "kernel size"),
+                                (stride << 24) | (strideW << 16) | (dilationH << 8) | dilationW,
+                                Pack16(padTop, padLeft, "begin pads"), outH, outW, ConvActPack(lgN | (kps << 12), 0));
+                            _splitKReduce ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                                ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>(ConvSplitKReduceImpl);
+                            _splitKReduce((int)total, partial, bias, output, (int)total, outC * gemmN, gemmN, S, activation);
+                            LargeSplitKCalls++;
+                            return;
+                        }
+                    }
+                }
                 large(new KernelConfig(new Index2D(lgM * lgN, batch), new Index2D(RbBlock * RbBlock, 1)), input, weight, bias, output,
                     inC, inH, inW, outC, Pack16(kH, kW, "kernel size"),
                     (stride << 24) | (strideW << 16) | (dilationH << 8) | dilationW,
@@ -1227,5 +1268,37 @@ public partial class Conv2DKernel : IDisposable
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int, int, int, int, int, int> Conv2dNHWCKernel => _conv2dNHWCKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int, int, int, int, int, int>(Conv2DNHWCImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int, int, int, int, int> DepthwiseNHWCKernel => _depthwiseNHWCKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int, int, int, int, int>(DepthwiseConv2DNHWCImpl);
 
-    public void Dispose() { /* no buffers owned */ }
+    public void Dispose()
+    {
+        _splitScratch?.Dispose(); _splitScratch = null;
+        foreach (var b in _retiredSplitScratch) { try { b.Dispose(); } catch { } }
+        _retiredSplitScratch.Clear();
+    }
+
+    /// <summary>
+    /// The large conv kernel splits K when its grid has fewer than this many groups (0 = never): the browser's 12^2 SD convs ran 20 groups, ~1 TFLOP/s on an RTX 2060
+    /// (12-11, Lore's eager timestamps; 30 SMs). Browser 32, desktop off (CUDA's SD convs take the tensor cores). Settable (A/B). Another sum order: not the unsplit bits.
+    /// </summary>
+    public static int LargeSplitKBelowGroups = OperatingSystem.IsBrowser() ? 32 : 0;
+    /// <summary>The groups a split-K large conv aims for (the split count is ceil(this / groups), at most a split per 8 K tiles).</summary>
+    public static int LargeSplitKTargetGroups = 96;
+    /// <summary>Large convs that ran split-K (tests).</summary>
+    public long LargeSplitKCalls { get; private set; }
+    private MemoryBuffer1D<float, Stride1D.Dense>? _splitScratch;
+    private readonly List<MemoryBuffer1D<float, Stride1D.Dense>> _retiredSplitScratch = new();
+    private Action<KernelConfig,
+        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+        int, int, int, int, int, int, int, int, int, int>? _implicitGemmLargeSplitKKernel, _implicitGemmLarge3x3SplitKKernel;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>? _splitKReduce;
+
+    // y[i] = act(sum over s of P[s * total + i] + bias[oc]) in split order (deterministic): i over [batch][outC][N], the partials [S][batch][outC][N]
+    private static void ConvSplitKReduceImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> P, ArrayView1D<float, Stride1D.Dense> bias, ArrayView1D<float, Stride1D.Dense> y,
+        int total, int outCN, int N, int S, int act)
+    {
+        float acc = P[i];
+        for (int s = 1; s < S; s++) acc += P[(long)s * total + i];
+        int oc = (i % outCN) / N;
+        y[i] = ConvAct(acc + bias[oc], act);
+    }
 }

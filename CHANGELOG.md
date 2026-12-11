@@ -4,6 +4,11 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **Large conv split-K where its grid cannot fill the GPU** (`Conv2DKernel.LargeSplitKBelowGroups`, browser 32 groups, desktop off; target 96): the K tiles in ranges, one
+  a group, raw partial sums, then an ordered reduce (+ bias, activation). The browser's SD 12^2 convs ran 20 groups at ~1 TFLOP/s on an RTX 2060 (Lore's eager
+  timestamps). Another sum order than the unsplit kernels (fp32 rounding only): `Conv_LargeSplitK_MatchesUnsplit` (SD 1280 -> 1280 at 12^2 and an odd batched,
+  strided, ReLU shape) on CUDA and OpenCL; the unsplit kernels regenerate byte for byte.
+
 - **Portable flash attention: all heads in one dispatch** (`DiTKernels.TiledAllHeads`, default on): the ONNX attention route ran a dispatch a head, so on an RTX 2060
   (30 SMs) a 96^2 head of 9216 queries was 72 groups (2.4 waves), 48^2 18, 24^2 5 (Lore's eager timestamps); now the token-major pack the tensor-core width kernels use
   feeds every head to one dispatch (576 / 144 / 40 groups). The same kernel and per-query arithmetic: all heads == a dispatch a head, bitwise, at D 40 / 80 / 160 on
