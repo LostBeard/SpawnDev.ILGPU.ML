@@ -387,6 +387,20 @@ dispatches).
   96^2, 2.58 / 2.98 at 48^2, 2.90 / 3.48 at 24^2, 2.55 / 2.95 at 12^2 (CUDA, OpenCL: 64 slower or equal). The columns wasted at small N are not the limit.
   Reverted (no dead switch). Next: the small ops (fusion), or the 2060-specific GEMM rate.
 
+## 12-12: the small ops (CUDA sdops profile, b1, 96^2; scratchpad sdops/sdops.cs) and the plan for the attention transposes
+
+Where the ~1,200 small dispatches come from: (1) attention head split / merge: per module Q = Reshape(to_q, [B,-1,H,D]) -> Transpose(0,2,1,3) -> Mul(d^-1/4),
+K = Reshape -> Transpose(0,2,3,1) (FuseAttention rewrites it to 0,2,1,3) -> Mul(d^-1/4), V = Reshape -> Transpose(0,2,1,3), out = Transpose(0,2,1,3) -> Reshape
+[B,S,C] -> Cast -> to_out: 4 transposes x 32 modules (Transpose 16.8 ms / 184 on the 2060), then DiTKernels' all-heads path repacks head-major to token-major
+(TmScale 2.3, TmPack 2.4, TmUnpack 2.1 ms); (2) GEGLU (ff/net.0: two Slices with SHAPE-DERIVED bounds (torch chunk), erf-Gelu, Mul): Slice 9.5 + GELU 3.3 ms;
+(3) SiLU = Sigmoid + Mul (47): DONE (e505f4ac, FuseSiLU, bit-identical); (4) per-attention scalar shape math (Sqrt x3, Div, Cast): < 2 ms.
+PLAN (attention transposes, ~21 ms a call): (a) optimizer pass after FuseAttention: Q's Reshape -> Transpose -> Mul(s) becomes Mul(Xq, s) on [B,S,C] (a scalar Mul is
+layout-free), the same for K, V's Reshape -> Transpose becomes Xv, the output Transpose -> Reshape is dropped; the node gets seq_major_q / seq_major_kv /
+seq_major_out and n_heads (the Reshape's constant H); single consumers only. (b) DiTKernels.TryAttentionTokenMajor: the tiled kernel already runs token-major
+(q stride H*D, kv one buffer stride 2HD): q passed as is when scale = the default (else one scaled copy), K | V interleaved by one copy (as TmPack), the output
+written token-major (no unpack); batch B > 1 as a loop (tokens of one image only). (c) Later: fuse to_k / to_v into one [C, 2C] linear whose output IS the
+interleaved K | V (no copy, one GEMM). Gate: a hand-built ONNX fixture of the diffusers attention (both scale forms, B = 2, cross-shaped) vs onnxruntime, plus SD.
+
 ## Hardware reach (12-08, Lore's RTX 2060 = Turing sm_75)
 
 Every tensor-core path we have (MmaGemm, MmaAttention, its exact form) gates on CudaCaps.TensorCores = sm_80: they emit mma m16n8k16 (bf16, or f16
