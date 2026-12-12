@@ -10,7 +10,7 @@ Notable changes per release. Pre-stable; API will change between preview drops.
   holds it to <= the direct kernel's max and RMS error on WebGPU, CUDA and OpenCL). RTX 4070 WebGPU, SD shapes: 1.7-3.0x the direct large conv; RTX 2060 Chrome
   (Lore): an SD 1.5 768 UNet call 839.6 -> 684.2 ms GPU (-18.5%), a 20-step run -5.8 s. Scratch capped at `Conv2DKernel.WinogradScratchMaxBytes` (256 MB): the
   tiles run in chunks (bit-identical to one piece) and the scratch grows geometrically, so an SD VAE decoder's 768^2 convs no longer allocate (and retain) GBs.
-- SpawnDev.ILGPU 5.4.72.
+- SpawnDev.ILGPU 5.4.73 (its shader store records the embedded shaders a visit used, so the next visit prebuilds their pipelines).
 
 - **SD 1.5 in Chrome: the first UNet call 7.2-7.5 s -> 2.2 s, a 20-step run -11%** (RTX 2060, Lore): the heavy explicitly grouped kernels (large conv / linear /
   matmul, tiled attention) load with `KernelSpecialization(256)`, so their WGSL is the one dispatched (before, each 256-thread dispatch patched a @workgroup_size(64)
