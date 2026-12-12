@@ -121,6 +121,17 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>torch's GroupNorm export fuses into one GroupNormalization and matches onnxruntime.</summary>
+    /// <summary>
+    /// Mul(x, Sigmoid(x)) in both operand orders fuses into SiLU (GraphOptimizer.FuseSiLU: the SD 1.5 UNet's 47 activations, two dispatches each); a Sigmoid
+    /// whose output has a second consumer stays. Results match onnxruntime (the tails at +-100 and the signed zero included).
+    /// </summary>
+    [TestMethod(Timeout = 180000)]
+    public async Task Fusion_SiLU_MatchesOnnxRuntime() => await FusionFixture("silu",
+        ops => !ops.Contains("SiLU") ? "no SiLU: Mul(x, Sigmoid(x)) was not fused"
+             : !ops.Contains("Sigmoid") ? "the Sigmoid with a second consumer was fused"
+             : GraphOptimizer.LastSiLUFused != 2 ? $"FuseSiLU claimed {GraphOptimizer.LastSiLUFused} pairs, want 2"
+             : null);
+
     [TestMethod(Timeout = 180000)]
     public async Task Fusion_GroupNorm_MatchesOnnxRuntime() => await FusionFixture("group_norm",
         ops => ops.Contains("InstanceNormalization") || !ops.Contains("GroupNormalization")

@@ -126,3 +126,23 @@ _spec.loader.exec_module(_fp16)
 _fp16.to_fp16_weights(hl, min_elements=1024)
 save("half_linear_fp16w", hl, {"X": xh})
 print("wrote", OUT)
+# ── silu: Mul(x, Sigmoid(x)) in both operand orders (GraphOptimizer.FuseSiLU -> SiLU), plus a Sigmoid with a second consumer (must stay) ──
+nodes = [
+    helper.make_node("Sigmoid", ["X"], ["s1"]),
+    helper.make_node("Mul", ["X", "s1"], ["Y1"]),                 # fuses
+    helper.make_node("Neg", ["X"], ["xn"]),
+    helper.make_node("Sigmoid", ["xn"], ["s2"]),
+    helper.make_node("Mul", ["s2", "xn"], ["Y2"]),                # fuses (operand order reversed)
+    helper.make_node("Relu", ["X"], ["xr"]),
+    helper.make_node("Sigmoid", ["xr"], ["s3"]),
+    helper.make_node("Mul", ["xr", "s3"], ["Y3"]),                # does NOT fuse: s3 also feeds Y4
+    helper.make_node("Add", ["s3", "xr"], ["Y4"]),
+]
+sg = helper.make_graph(nodes, "silu",
+                       [helper.make_tensor_value_info("X", TensorProto.FLOAT, [2, 8, 5, 5])],
+                       [helper.make_tensor_value_info(n, TensorProto.FLOAT, [2, 8, 5, 5]) for n in ("Y1", "Y2", "Y3", "Y4")])
+smod = helper.make_model(sg, opset_imports=[helper.make_opsetid("", 13)])
+smod.ir_version = 8
+xs = (rng.standard_normal((2, 8, 5, 5)) * 6).astype(np.float32)
+xs.flat[:4] = [100.0, -100.0, 0.0, -0.0]                          # the tails and signed zero
+save("silu", smod, {"X": xs})

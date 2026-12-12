@@ -4,6 +4,8 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **Mul(x, Sigmoid(x)) fuses into one SiLU** (`GraphOptimizer.FuseSiLU`, `ML_OPT_SKIP=silu`): the SD 1.5 UNet's 47 resnet / time-embedding activations, two
+  dispatches and an intermediate each. Bit-identical (the SiLU kernel uses the Sigmoid kernel's expression). `Fusion_SiLU_MatchesOnnxRuntime`.
 - SpawnDev.ILGPU 5.4.74: deferred pipeline builds ON (a first dispatch's pipeline builds in parallel with the rest of the run instead of inside the
   queue; Lore, RTX 2060 Chrome, a TRUE first visit: SD 1.5's first UNet call 7.55 -> 3.62 s, the 20-step run 34.5 -> 30.6 s). No ML change.
 

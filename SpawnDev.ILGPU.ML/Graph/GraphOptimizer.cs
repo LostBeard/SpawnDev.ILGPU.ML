@@ -93,6 +93,10 @@ public static class GraphOptimizer
         int fusedGelu = skip.Contains("gelu") ? 0 : FuseErfGelu(optimized);
         // Pass 3b3: torch's GroupNorm export (Reshape, InstanceNorm, Shape, Reshape, Mul, Add) -> ONE GroupNormalization.
         int fusedGroupNorm = skip.Contains("groupnorm") ? 0 : FuseGroupNorm(optimized);
+        // Pass 3b4: Mul(x, Sigmoid(x)) -> ONE SiLU (the SD UNet's 47 resnet / time-embedding activations: two dispatches and an intermediate each). Bit-identical:
+        // the SiLU kernel computes x * sigmoid(x) with the Sigmoid kernel's own expression. NOT folded into a FusedLinear epilogue (its SiLU is v / (1 + exp(-v)),
+        // other bits).
+        LastSiLUFused = skip.Contains("silu") ? 0 : FuseSiLU(optimized);
 
         int fusedLinear = skip.Contains("linear") ? 0 : FuseLinearLayers(optimized);
 
@@ -364,6 +368,49 @@ public static class GraphOptimizer
 
         foreach (var idx in remove.OrderByDescending(v => v)) graph.Nodes.RemoveAt(idx);
         LastErfGeluFused = fused;
+        return fused;
+    }
+
+    /// <summary>How many Mul(x, Sigmoid(x)) pairs the last FuseSiLU run claimed.</summary>
+    public static int LastSiLUFused;
+
+    /// <summary>
+    /// Mul(x, Sigmoid(x)) (either operand order) -> SiLU(x), when the Sigmoid's output feeds only that Mul and is not a graph output. The SiLU kernel computes
+    /// x * sigmoid(x) with ActivationKernels.SigmoidImpl's expression, and a float product does not depend on operand order: the same bits as the pair.
+    /// </summary>
+    private static int FuseSiLU(ModelGraph graph)
+    {
+        var consumers = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var n in graph.Nodes)
+            foreach (var inp in n.Inputs)
+                if (!string.IsNullOrEmpty(inp)) consumers[inp] = consumers.GetValueOrDefault(inp, 0) + 1;
+        var graphOutputs = new HashSet<string>(graph.Outputs.Select(o => o.Name), StringComparer.Ordinal);
+        var remove = new HashSet<int>();
+        int fused = 0;
+        for (int i = 0; i < graph.Nodes.Count; i++)
+        {
+            var sig = graph.Nodes[i];
+            if (sig.OpType != "Sigmoid" || sig.Inputs.Count != 1 || sig.Outputs.Count != 1) continue;
+            string x = sig.Inputs[0], so = sig.Outputs[0];
+            if (string.IsNullOrEmpty(x) || consumers.GetValueOrDefault(so, 0) != 1 || graphOutputs.Contains(so)) continue;
+            int m = -1;
+            for (int j = i + 1; j < graph.Nodes.Count; j++)
+                if (graph.Nodes[j].Inputs.Contains(so)) { m = j; break; }
+            if (m < 0) continue;
+            var mul = graph.Nodes[m];
+            if (mul.OpType != "Mul" || mul.Inputs.Count != 2 || mul.Outputs.Count != 1) continue;
+            if (!((mul.Inputs[0] == x && mul.Inputs[1] == so) || (mul.Inputs[1] == x && mul.Inputs[0] == so))) continue;
+            graph.Nodes[m] = new GraphNode
+            {
+                OpType = "SiLU",
+                Inputs = new List<string> { x },
+                Outputs = new List<string> { mul.Outputs[0] },
+                Attributes = new Dictionary<string, JsonElement>(),
+            };
+            remove.Add(i);
+            fused++;
+        }
+        foreach (var idx in remove.OrderByDescending(v => v)) graph.Nodes.RemoveAt(idx);
         return fused;
     }
 
