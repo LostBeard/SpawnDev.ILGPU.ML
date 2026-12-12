@@ -957,6 +957,34 @@ public sealed class DiTKernels
     /// </summary>
     public static bool TiledAllHeads = Environment.GetEnvironmentVariable("ML_TILED_ALL_HEADS") != "0";
 
+    /// <summary>
+    /// Attention over TOKEN-MAJOR inputs, read in place (12-12, the SD UNet's packed projections): q at q[i * qStride + qOff + h * D], k at kv[j * kvStride + kOff + h * D],
+    /// v at kv[j * kvStride + vOff + h * D] (one buffer: a packed QKV [S, 3 H D] passes itself for both, a packed KV [Sk, 2 H D] for kv), into o [Sq, H * D]
+    /// token-major. No head-major transposes or repacks: the tiled / width kernels' own layout. A scale other than the kernels' 1/sqrt(D) (&lt;= 0 = that default)
+    /// goes on a dense copy of q. Returns false where those kernels do not run (another width, WebGL, the exact tensor-core paths): the caller keeps its own route.
+    /// </summary>
+    public bool TryAttentionTokenMajor(FV q, int qStride, int qOff, FV kv, int kvStride, int kOff, int vOff, FV o, int heads, int Sq, int Sk, int D, float scale)
+    {
+        if (UsesMmaExactAttention(D) || UsesMmaAttention(D) || !(UsesTiledAttention(D) || UsesMmaWidthAttention(D))) return false;
+        long nq = (long)heads * Sq * D;
+        if (nq > int.MaxValue || (long)Sq * qStride > int.MaxValue || (long)Sk * kvStride > int.MaxValue) return false;
+        float s0 = (float)(1.0 / Math.Sqrt(D));
+        if (scale > 0f && scale != s0)
+        {
+            // the kernels apply 1/sqrt(D): q * (scale / (1/sqrt(D))) on a dense copy
+            Grow(ref _hmQ, nq);
+            _tmStridedScale ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int, int, float>(TmStridedScaleImpl);
+            _tmStridedScale((int)nq, q, _hmQ!.View, heads * D, qStride, qOff, scale / s0);
+            q = _hmQ.View.SubView(0, nq); qStride = heads * D; qOff = 0;
+        }
+        Attention(q, qStride, qOff, kv, kvStride, kOff, vOff, o, o.SubView(0, nq), Sq, Sk, heads, D);
+        return true;
+    }
+    private Action<Index1D, FV, FV, int, int, int, float>? _tmStridedScale;
+    // dst [S, HD] dense = src[i * stride + off + c] * r
+    private static void TmStridedScaleImpl(Index1D idx, FV src, FV dst, int hd, int stride, int off, float r)
+    { int i = idx / hd, c = idx - i * hd; dst[idx] = src[(long)i * stride + off + c] * r; }
+
     public bool TryAttentionHeadMajor(FV q, FV k, FV v, FV o, int heads, int Sq, int Sk, int D, float scale)
     {
         if (UsesMmaExactAttention(D) || UsesMmaAttention(D) || !(UsesTiledAttention(D) || UsesMmaWidthAttention(D))) return false;

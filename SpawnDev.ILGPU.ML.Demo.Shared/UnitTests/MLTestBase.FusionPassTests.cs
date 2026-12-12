@@ -132,6 +132,19 @@ public abstract partial class MLTestBase
              : GraphOptimizer.LastSiLUFused != 2 ? $"FuseSiLU claimed {GraphOptimizer.LastSiLUFused} pairs, want 2"
              : null);
 
+    /// <summary>
+    /// The diffusers / SD UNet attention as torch exports it (per-head Reshape + Transpose of to_q / to_k / to_v, torch's sqrt(1/sqrt(D)) pre-scale, the output
+    /// Transpose + Reshape back) becomes one FusedAttention that owns its projections and reads them token-major (GraphOptimizer.FuseAttentionPackedProjections):
+    /// a self-attention at head width 40 (the tiled kernels' in-place route) and a cross-attention at width 24 (the unpack fallback), batch 2. Both must fuse,
+    /// no Transpose may be left, and the outputs match onnxruntime.
+    /// </summary>
+    [TestMethod(Timeout = 180000)]
+    public async Task Fusion_PackedAttention_MatchesOnnxRuntime() => await FusionFixture("sd_attention",
+        ops => GraphOptimizer.LastAttentionPackedFused != 2 ? $"FuseAttentionPackedProjections claimed {GraphOptimizer.LastAttentionPackedFused} modules, want 2"
+             : ops.Contains("Transpose") ? "a head Transpose was left in the graph"
+             : !ops.Contains("FusedAttention") ? "no FusedAttention"
+             : null, tolerance: 1e-4);
+
     [TestMethod(Timeout = 180000)]
     public async Task Fusion_GroupNorm_MatchesOnnxRuntime() => await FusionFixture("group_norm",
         ops => ops.Contains("InstanceNormalization") || !ops.Contains("GroupNormalization")

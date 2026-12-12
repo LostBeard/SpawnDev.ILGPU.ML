@@ -146,3 +146,53 @@ smod.ir_version = 8
 xs = (rng.standard_normal((2, 8, 5, 5)) * 6).astype(np.float32)
 xs.flat[:4] = [100.0, -100.0, 0.0, -0.0]                          # the tails and signed zero
 save("silu", smod, {"X": xs})
+# ── sd_attention: the diffusers / SD UNet attention as torch exports it (GraphOptimizer.FuseAttention, then FuseAttentionPackedProjections):
+# block A self-attention at head width 40 (the tiled kernels read it in place), block B cross-attention at width 24 (no tiled kernel: the unpack fallback).
+# Per-head Reshape via a Concat of [B, -1, H, D] (D computed from the shape), Transpose 0213 (K: 0231), q / k pre-scaled by torch's sqrt(1 / sqrt(D)) chain,
+# the output Transpose 0213 -> Reshape [B, -1, H * D] (computed) -> Cast. B = 2.
+def sd_attn(nodes, inits, p, xq, xkv, cin_q, cin_kv, H, D, out):
+    C = H * D
+    inits += [numpy_helper.from_array((rng.standard_normal((cin_q, C)) * 0.2).astype(np.float32), p + "Wq"),
+              numpy_helper.from_array((rng.standard_normal((cin_kv, C)) * 0.2).astype(np.float32), p + "Wk"),
+              numpy_helper.from_array((rng.standard_normal((cin_kv, C)) * 0.2).astype(np.float32), p + "Wv")]
+    def const(name, arr):
+        nodes.append(helper.make_node("Constant", [], [p + name], value=numpy_helper.from_array(np.asarray(arr), p + name + "_v")))
+        return p + name
+    nodes += [helper.make_node("MatMul", [xq, p + "Wq"], [p + "q"]), helper.make_node("MatMul", [xkv, p + "Wk"], [p + "k"]),
+              helper.make_node("MatMul", [xkv, p + "Wv"], [p + "v"]),
+              helper.make_node("Shape", [xq], [p + "shx"]), helper.make_node("Gather", [p + "shx", const("i0", np.array(0, dtype=np.int64))], [p + "B"], axis=0),
+              helper.make_node("Shape", [p + "k"], [p + "shk"]), helper.make_node("Gather", [p + "shk", const("i2", np.array(2, dtype=np.int64))], [p + "Cdim"], axis=0),
+              helper.make_node("Div", [p + "Cdim", const("h", np.array(H, dtype=np.int64))], [p + "Dd"]),
+              helper.make_node("Cast", [p + "Dd"], [p + "Dc"], to=7), helper.make_node("Cast", [p + "Dc"], [p + "Dc1"], to=7),
+              helper.make_node("Unsqueeze", [p + "B", const("ax0", np.array([0], dtype=np.int64))], [p + "Bu"]),
+              helper.make_node("Unsqueeze", [p + "Dc1", const("ax0b", np.array([0], dtype=np.int64))], [p + "Du"])]
+    shape4 = p + "shape4"
+    nodes += [helper.make_node("Concat", [p + "Bu", const("m1", np.array([-1], dtype=np.int64)), const("hh", np.array([H], dtype=np.int64)), p + "Du"], [shape4], axis=0)]
+    for t, perm in (("q", [0, 2, 1, 3]), ("k", [0, 2, 3, 1]), ("v", [0, 2, 1, 3])):
+        nodes += [helper.make_node("Reshape", [p + t, shape4], [p + t + "r"]), helper.make_node("Transpose", [p + t + "r"], [p + t + "t"], perm=perm)]
+    nodes += [helper.make_node("Shape", [p + "qt"], [p + "shq"]),
+              helper.make_node("Slice", [p + "shq", const("s0", np.array([-1], dtype=np.int64)), const("s1", np.array([9223372036854775807], dtype=np.int64))], [p + "dlast"]),
+              helper.make_node("Cast", [p + "dlast"], [p + "dlf"], to=1), helper.make_node("Sqrt", [p + "dlf"], [p + "sd"]),
+              helper.make_node("Div", [const("one", np.array(1.0, dtype=np.float32)), p + "sd"], [p + "inv"]),
+              helper.make_node("Cast", [p + "inv"], [p + "invf"], to=1),
+              helper.make_node("Sqrt", [p + "invf"], [p + "sq"]), helper.make_node("Mul", [p + "qt", p + "sq"], [p + "qs"]),
+              helper.make_node("Sqrt", [p + "invf"], [p + "sk"]), helper.make_node("Mul", [p + "kt", p + "sk"], [p + "ks"]),
+              helper.make_node("MatMul", [p + "qs", p + "ks"], [p + "sc"]), helper.make_node("Softmax", [p + "sc"], [p + "pr"], axis=-1),
+              helper.make_node("MatMul", [p + "pr", p + "vt"], [p + "av"]), helper.make_node("Transpose", [p + "av"], [p + "avt"], perm=[0, 2, 1, 3]),
+              helper.make_node("Mul", [p + "Dc1", const("h2", np.array(H, dtype=np.int64))], [p + "HD"]),
+              helper.make_node("Unsqueeze", [p + "HD", const("ax0c", np.array([0], dtype=np.int64))], [p + "HDu"]),
+              helper.make_node("Concat", [p + "Bu", const("m1b", np.array([-1], dtype=np.int64)), p + "HDu"], [p + "shape3"], axis=0),
+              helper.make_node("Reshape", [p + "avt", p + "shape3"], [p + "o3"]), helper.make_node("Cast", [p + "o3"], [out], to=1)]
+
+nodes, inits = [], []
+sd_attn(nodes, inits, "a_", "XA", "XA", 80, 80, 2, 40, "YA")      # self, width 40
+sd_attn(nodes, inits, "b_", "XB", "EB", 48, 24, 2, 24, "YB")      # cross, width 24
+ag = helper.make_graph(nodes, "sd_attention",
+                       [helper.make_tensor_value_info("XA", TensorProto.FLOAT, [2, 36, 80]), helper.make_tensor_value_info("XB", TensorProto.FLOAT, [2, 20, 48]),
+                        helper.make_tensor_value_info("EB", TensorProto.FLOAT, [2, 7, 24])],
+                       [helper.make_tensor_value_info("YA", TensorProto.FLOAT, [2, 36, 80]), helper.make_tensor_value_info("YB", TensorProto.FLOAT, [2, 20, 48])],
+                       initializer=inits)
+amod = helper.make_model(ag, opset_imports=[helper.make_opsetid("", 17)])
+amod.ir_version = 8
+save("sd_attention", amod, {"XA": rng.standard_normal((2, 36, 80)).astype(np.float32), "XB": rng.standard_normal((2, 20, 48)).astype(np.float32),
+                            "EB": rng.standard_normal((2, 7, 24)).astype(np.float32)})

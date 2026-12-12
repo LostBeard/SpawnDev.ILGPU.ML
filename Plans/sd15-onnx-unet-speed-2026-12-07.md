@@ -400,6 +400,10 @@ seq_major_out and n_heads (the Reshape's constant H); single consumers only. (b)
 (q stride H*D, kv one buffer stride 2HD): q passed as is when scale = the default (else one scaled copy), K | V interleaved by one copy (as TmPack), the output
 written token-major (no unpack); batch B > 1 as a loop (tokens of one image only). (c) Later: fuse to_k / to_v into one [C, 2C] linear whose output IS the
 interleaved K | V (no copy, one GEMM). Gate: a hand-built ONNX fixture of the diffusers attention (both scale forms, B = 2, cross-shaped) vs onnxruntime, plus SD.
+DONE (12-12, runs 98-100): the node owns its projections instead (SD's weights are external data: packed once on the GPU, cached per weight buffer),
+packed QKV for self-attention (the tiled Self kernel reads q and k | v from one view), q + packed KV for cross; liveness-checked removal of torch's Shape ->
+scale / reshape-shape arithmetic. SD 1.5 UNet (CUDA sdops, b1, 96^2): 32 modules fused, 1,024 -> 689 nodes, Transposes 160 -> 32, one call 0.36 -> 0.28 s on
+the 4070. Browser (2060) measurement: next local to Lore.
 
 ## Hardware reach (12-08, Lore's RTX 2060 = Turing sm_75)
 

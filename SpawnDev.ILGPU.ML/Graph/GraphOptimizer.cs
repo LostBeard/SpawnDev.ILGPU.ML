@@ -117,6 +117,11 @@ public static class GraphOptimizer
         int fusedAttnEinsum = noAttnFusion ? 0 : FuseAttentionEinsum(optimized);
         fusedAttn += fusedAttnEinsum;
 
+        // Pass 3d: a FusedAttention fed by torch's per-head Reshape -> Transpose of plain to_q / to_k / to_v MatMuls, its output Transpose -> Reshape back
+        // (the diffusers / SD UNet form) -> one node that owns the projections (packed into one GEMM) and reads them token-major: no head transposes, no
+        // repacks. See FuseAttentionPackedProjections.
+        LastAttentionPackedFused = noAttnFusion || skip.Contains("attnpack") ? 0 : FuseAttentionPackedProjections(optimized);
+
         // Pass 4: Fuse MatMul → Mul/Div (scale) into FusedScaledMatMul (attention Q*K^T/sqrt(d))
         int fusedScaled = skip.Contains("scaled") ? 0 : FuseScaledMatMul(optimized);
 
@@ -368,6 +373,257 @@ public static class GraphOptimizer
 
         foreach (var idx in remove.OrderByDescending(v => v)) graph.Nodes.RemoveAt(idx);
         LastErfGeluFused = fused;
+        return fused;
+    }
+
+    /// <summary>How many attention modules the last FuseAttentionPackedProjections run claimed.</summary>
+    public static int LastAttentionPackedFused;
+
+    /// <summary>
+    /// The diffusers / SD UNet attention after FuseAttention: q = Mul(Transpose(Reshape(MatMul(Xq, Wq), [B, -1, H, D]), 0213), s), k the same from Xkv (FuseAttention
+    /// rewrote its perm to 0213), v = Transpose(Reshape(MatMul(Xkv, Wv))), the FusedAttention's output -> Transpose(0213) -> Reshape [B, -1, C]. Becomes ONE
+    /// FusedAttention (layout tm_qkv_proj when Xq == Xkv, else tm_q_kv_proj; inputs X(s) and the raw weights) whose operator packs the weights once, runs one
+    /// GEMM and the tiled kernels read q / k / v token-major in place (12-12: ~184 head transposes + the TmScale / TmPack / TmUnpack repacks of an SD 1.5 768 UNet
+    /// call, ~25 ms on an RTX 2060). The q / k pre-scale must be torch's SDPA decomposition, sqrt(1 / sqrt(D)) computed from a shape whose last dim is D (proved
+    /// node by node), so the kernels' own 1/sqrt(D) replaces it (scale 0); with no pre-scale the node's own scale carries over. Every intermediate has one
+    /// consumer and is not a graph output; weights are rank-2 initializers. The left-over scale nodes go with the dead-node pass.
+    /// </summary>
+    private static int FuseAttentionPackedProjections(ModelGraph graph)
+    {
+        int fused = 0;
+        var graphOutputs = new HashSet<string>(graph.Outputs.Select(o => o.Name), StringComparer.Ordinal);
+        bool progress = true;
+        while (progress)
+        {
+            progress = false;
+            var nodes = graph.Nodes;
+            var producer = new Dictionary<string, int>(StringComparer.Ordinal);
+            var consumers = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (int i = 0; i < nodes.Count; i++)
+            {
+                foreach (var o in nodes[i].Outputs) if (!string.IsNullOrEmpty(o)) producer[o] = i;
+                foreach (var inp in nodes[i].Inputs) if (!string.IsNullOrEmpty(inp)) consumers[inp] = consumers.GetValueOrDefault(inp, 0) + 1;
+            }
+            int Prod(string n) => !string.IsNullOrEmpty(n) && producer.TryGetValue(n, out var j) ? j : -1;
+            bool Sole(string n) => consumers.GetValueOrDefault(n, 0) == 1 && !graphOutputs.Contains(n);
+            // one real consumer; any others are Shape nodes (their chains die with the rewrite: checked below)
+            bool SoleButShapes(string n)
+            {
+                if (graphOutputs.Contains(n)) return false;
+                int real = 0;
+                for (int j = 0; j < nodes.Count; j++)
+                    if (nodes[j].Inputs.Contains(n) && nodes[j].OpType != "Shape") real++;
+                return real == 1;
+            }
+            int ConsumerOf(string n) { for (int j = 0; j < nodes.Count; j++) if (nodes[j].Inputs.Contains(n) && nodes[j].OpType != "Shape") return j; return -1; }
+            bool ConstIs(string n, double v)
+            {
+                if (string.IsNullOrEmpty(n)) return false;
+                if (graph.FloatConstantData != null && graph.FloatConstantData.TryGetValue(n, out var f) && f.Length == 1) return Math.Abs(f[0] - v) < 1e-6;
+                if (graph.ConstantData != null && graph.ConstantData.TryGetValue(n, out var c) && c.Length == 1) return c[0] == v;
+                return false;
+            }
+            int? ConstInt(string n)
+            {
+                if (graph.ConstantData != null && graph.ConstantData.TryGetValue(n, out var c) && c.Length == 1) return c[0];
+                int pi = Prod(n);   // Unsqueeze of a scalar constant
+                if (pi >= 0 && nodes[pi].OpType == "Unsqueeze" && graph.ConstantData != null && graph.ConstantData.TryGetValue(nodes[pi].Inputs[0], out var u) && u.Length == 1) return u[0];
+                return null;
+            }
+            int[]? Perm(GraphNode t)
+            {
+                if (t.Attributes == null || !t.Attributes.TryGetValue("perm", out var pe) || pe.ValueKind != JsonValueKind.Array) return null;
+                return pe.EnumerateArray().Select(e => e.GetInt32()).ToArray();
+            }
+            bool Is0213(GraphNode t) => t.OpType == "Transpose" && Perm(t) is { Length: 4 } pp && pp[0] == 0 && pp[1] == 2 && pp[2] == 1 && pp[3] == 3;
+            // the reshape to [B, -1, H, D]: a 4-input Concat (or a 4-element constant) whose third entry is the constant H
+            int? HeadsOf(GraphNode reshape)
+            {
+                if (reshape.OpType != "Reshape" || reshape.Inputs.Count < 2) return null;
+                string sh = reshape.Inputs[1];
+                if (graph.ConstantData != null && graph.ConstantData.TryGetValue(sh, out var cs) && cs.Length == 4) return cs[2] > 0 ? cs[2] : null;
+                int ci = Prod(sh);
+                if (ci < 0 || nodes[ci].OpType != "Concat" || nodes[ci].Inputs.Count != 4) return null;
+                var h = ConstInt(nodes[ci].Inputs[2]);
+                return h is > 0 ? h : null;
+            }
+            // name -> (X, W, scale input or null, the chain's node indices); requires the single-consumer chain MatMul -> Reshape -> Transpose(0213) [-> Mul(s)]
+            (string X, string W, string? S, int H, List<int> Chain, string T)? Proj(string name, bool allowScale)
+            {
+                var chain = new List<int>();
+                string? sName = null;
+                int ti = Prod(name);
+                if (ti < 0) return null;
+                if (nodes[ti].OpType == "Mul" && nodes[ti].Inputs.Count == 2 && allowScale)
+                {
+                    int a = Prod(nodes[ti].Inputs[0]), b = Prod(nodes[ti].Inputs[1]);
+                    int slot = a >= 0 && nodes[a].OpType == "Transpose" ? 0 : b >= 0 && nodes[b].OpType == "Transpose" ? 1 : -1;
+                    if (slot < 0) return null;
+                    sName = nodes[ti].Inputs[1 - slot];
+                    chain.Add(ti);
+                    if (!SoleButShapes(nodes[ti].Inputs[slot])) return null;
+                    ti = Prod(nodes[ti].Inputs[slot]);
+                }
+                if (ti < 0 || !Is0213(nodes[ti]) || nodes[ti].Inputs.Count != 1) return null;
+                chain.Add(ti);
+                string tOut = nodes[ti].Outputs[0];
+                int ri = Prod(nodes[ti].Inputs[0]);
+                if (ri < 0 || !SoleButShapes(nodes[ti].Inputs[0])) return null;
+                var heads = HeadsOf(nodes[ri]);
+                if (heads == null) return null;
+                chain.Add(ri);
+                int mi = Prod(nodes[ri].Inputs[0]);
+                if (mi < 0 || !SoleButShapes(nodes[ri].Inputs[0]) || nodes[mi].OpType != "MatMul" || nodes[mi].Inputs.Count != 2) return null;
+                string w = nodes[mi].Inputs[1];
+                if (!graph.Initializers.TryGetValue(w, out var wShape) || wShape.Length != 2) return null;
+                chain.Add(mi);
+                return (nodes[mi].Inputs[0], w, sName, heads.Value, chain, tOut);
+            }
+            // s = Sqrt(Cast?(Div(1, Sqrt(Cast?(Slice(Shape(t), [-1]))))))  with t's last dim = D: torch's sqrt(1 / sqrt(D))
+            bool IsQuarterRoot(string sName, HashSet<string> dTensors)
+            {
+                int a = Prod(sName);
+                if (a < 0 || nodes[a].OpType != "Sqrt") return false;
+                int b = Prod(nodes[a].Inputs[0]);
+                if (b >= 0 && nodes[b].OpType == "Cast") b = Prod(nodes[b].Inputs[0]);
+                if (b < 0 || nodes[b].OpType != "Div" || nodes[b].Inputs.Count != 2 || !ConstIs(nodes[b].Inputs[0], 1.0)) return false;
+                int c = Prod(nodes[b].Inputs[1]);
+                if (c < 0 || nodes[c].OpType != "Sqrt") return false;
+                int d = Prod(nodes[c].Inputs[0]);
+                if (d >= 0 && nodes[d].OpType == "Cast") d = Prod(nodes[d].Inputs[0]);
+                if (d < 0 || nodes[d].OpType != "Slice" || nodes[d].Inputs.Count < 3 || !ConstIs(nodes[d].Inputs[1], -1)) return false;
+                if (nodes[d].Inputs.Count > 3 && !string.IsNullOrEmpty(nodes[d].Inputs[3]) && !ConstIs(nodes[d].Inputs[3], 0)) return false;
+                int e = Prod(nodes[d].Inputs[0]);
+                return e >= 0 && nodes[e].OpType == "Shape" && nodes[e].Inputs.Count >= 1 && dTensors.Contains(nodes[e].Inputs[0]);
+            }
+
+            for (int fi = 0; fi < nodes.Count; fi++)
+            {
+                var f = nodes[fi];
+                if (f.OpType != "FusedAttention" || f.Inputs.Count != 3 || f.Outputs.Count != 1) continue;
+                var at = f.Attributes ?? new Dictionary<string, JsonElement>();
+                if (at.ContainsKey("layout") || at.ContainsKey("n_kv_heads") || at.ContainsKey("kv_offset")) continue;
+                if (at.TryGetValue("causal", out var ca) && ca.ValueKind == JsonValueKind.Number && ca.GetInt32() != 0) continue;
+                if (at.TryGetValue("window", out var wi) && wi.ValueKind == JsonValueKind.Number && wi.GetInt32() != 0) continue;
+                float fScale = at.TryGetValue("scale", out var sc) && sc.ValueKind == JsonValueKind.Number ? sc.GetSingle() : 0f;
+                string fo0 = f.Outputs[0];
+
+                void Why(string reason) { if (OptTrace) Console.WriteLine($"[GraphOptimizer] attnpack: skip {fo0}: {reason}"); }
+                var q = Proj(f.Inputs[0], true); var k = Proj(f.Inputs[1], true); var v = Proj(f.Inputs[2], false);
+                if (q == null || k == null || v == null) { Why($"projection chain not matched (q {q != null}, k {k != null}, v {v != null})"); continue; }
+                if (k.Value.X != v.Value.X || q.Value.H != k.Value.H || q.Value.H != v.Value.H) { Why("k / v inputs or heads differ"); continue; }
+                if (!SoleButShapes(f.Inputs[0]) || !SoleButShapes(f.Inputs[1]) || !SoleButShapes(f.Inputs[2])) { Why("an input has other consumers"); continue; }
+                int H = q.Value.H;
+                int C = graph.Initializers[q.Value.W][1];
+                if (graph.Initializers[k.Value.W][1] != C || graph.Initializers[v.Value.W][1] != C || C % H != 0) continue;
+                if (graph.Initializers[k.Value.W][0] != graph.Initializers[v.Value.W][0]) continue;
+                int D = C / H;
+
+                // the scale: both pre-scaled by torch's sqrt(1/sqrt(D)) (the node then carries scale 1) -> the kernels' default; or neither pre-scaled
+                float newScale;
+                if (q.Value.S != null || k.Value.S != null)
+                {
+                    if (q.Value.S == null || k.Value.S == null || Math.Abs(fScale - 1f) > 1e-6f) { Why($"pre-scale on one side only, or node scale {fScale}"); continue; }
+                    var dTensors = new HashSet<string>(StringComparer.Ordinal) { q.Value.T, k.Value.T, v.Value.T };
+                    foreach (var ci in q.Value.Chain.Concat(k.Value.Chain).Concat(v.Value.Chain))
+                        if (nodes[ci].OpType == "Reshape") dTensors.Add(nodes[ci].Outputs[0]);
+                    if (!IsQuarterRoot(q.Value.S, dTensors) || !IsQuarterRoot(k.Value.S, dTensors)) { Why("the pre-scale is not torch's sqrt(1/sqrt(D)) chain"); continue; }
+                    newScale = 0f;
+                }
+                else newScale = fScale;
+
+                // the output: Transpose(0213) -> Reshape to [_, -1, C]
+                string fo = f.Outputs[0];
+                if (!SoleButShapes(fo)) { Why("the output has other consumers"); continue; }
+                int toi = ConsumerOf(fo);
+                if (toi < 0 || !Is0213(nodes[toi]) || !SoleButShapes(nodes[toi].Outputs[0])) { Why("no output Transpose(0213)"); continue; }
+                int roi = ConsumerOf(nodes[toi].Outputs[0]);
+                if (roi < 0 || nodes[roi].OpType != "Reshape" || nodes[roi].Inputs.Count < 2) continue;
+                bool outShapeOk = false;
+                string osh = nodes[roi].Inputs[1];
+                if (graph.ConstantData != null && graph.ConstantData.TryGetValue(osh, out var ocs)) outShapeOk = ocs.Length == 3 && ocs[2] == C;
+                else
+                {
+                    int oci = Prod(osh);
+                    if (oci >= 0 && nodes[oci].OpType == "Concat" && nodes[oci].Inputs.Count == 3 && ConstIs(nodes[oci].Inputs[1], -1))
+                    {
+                        var last = ConstInt(nodes[oci].Inputs[2]);
+                        if (last == C) outShapeOk = true;
+                        else
+                        {
+                            int ui = Prod(nodes[oci].Inputs[2]);   // Unsqueeze(Mul(x, H)): heads * head_dim
+                            int mu = ui >= 0 && nodes[ui].OpType == "Unsqueeze" ? Prod(nodes[ui].Inputs[0]) : -1;
+                            outShapeOk = mu >= 0 && nodes[mu].OpType == "Mul" && nodes[mu].Inputs.Count == 2 && (ConstIs(nodes[mu].Inputs[0], H) || ConstIs(nodes[mu].Inputs[1], H));
+                        }
+                    }
+                }
+                if (!outShapeOk) { Why("the output Transpose -> Reshape [_, -1, C] not matched"); continue; }
+
+                // everything the rewrite removes, plus the nodes that die with it (torch's Shape -> scale / reshape-shape arithmetic): liveness from the graph
+                // outputs through the rewritten node, then every node reachable forward from the removed chain that is not live
+                bool selfAttn = q.Value.X == k.Value.X;
+                var newInputs = selfAttn ? new List<string> { q.Value.X, q.Value.W, k.Value.W, v.Value.W }
+                                         : new List<string> { q.Value.X, q.Value.W, k.Value.X, k.Value.W, v.Value.W };
+                var chainSet = new HashSet<int>(q.Value.Chain.Concat(k.Value.Chain).Concat(v.Value.Chain)) { toi, roi };
+                string finalOut = nodes[roi].Outputs[0];
+                var liveNodes = new HashSet<int>();
+                var seenT = new HashSet<string>(StringComparer.Ordinal);
+                var work = new Stack<string>(graphOutputs);
+                bool needsRemoved = false;
+                while (work.Count > 0 && !needsRemoved)
+                {
+                    var t = work.Pop();
+                    if (string.IsNullOrEmpty(t) || !seenT.Add(t)) continue;
+                    if (t == finalOut) { foreach (var ni in newInputs) work.Push(ni); continue; }
+                    int pj = Prod(t);
+                    if (pj < 0) continue;                                  // a graph input or initializer
+                    if (pj == fi || chainSet.Contains(pj)) { needsRemoved = true; Why($"needed tensor {t} comes from removed {nodes[pj].OpType}"); break; }
+                    if (liveNodes.Add(pj)) foreach (var inp in nodes[pj].Inputs) work.Push(inp);
+                }
+                if (needsRemoved) { Why("a live node needs a tensor the rewrite removes"); continue; }
+                var remove = new HashSet<int>(chainSet);
+                var frontier = new Queue<string>(chainSet.SelectMany(ci2 => nodes[ci2].Outputs).Concat(nodes[fi].Outputs).Where(o => o != finalOut));   // the new node produces finalOut
+                var seenF = new HashSet<string>(StringComparer.Ordinal);
+                while (frontier.Count > 0)
+                {
+                    var t = frontier.Dequeue();
+                    if (!seenF.Add(t)) continue;
+                    for (int j = 0; j < nodes.Count; j++)
+                        if (j != fi && !remove.Contains(j) && nodes[j].Inputs.Contains(t))
+                        {
+                            if (liveNodes.Contains(j)) { needsRemoved = true; break; }
+                            remove.Add(j);
+                            foreach (var o in nodes[j].Outputs) frontier.Enqueue(o);
+                        }
+                    if (needsRemoved) break;
+                }
+                if (needsRemoved) { Why("a live node still reads a tensor the rewrite removes"); continue; }
+
+                bool self = selfAttn;
+                var inputs = newInputs;
+                nodes[fi] = new GraphNode
+                {
+                    OpType = "FusedAttention",
+                    Inputs = inputs,
+                    Outputs = new List<string> { nodes[roi].Outputs[0] },
+                    Attributes = new Dictionary<string, JsonElement>
+                    {
+                        ["layout"] = MLJson.ToElement(self ? "tm_qkv_proj" : "tm_q_kv_proj"),
+                        ["n_heads"] = MLJson.ToElement(H),
+                        ["head_dim"] = MLJson.ToElement(D),
+                        ["scale"] = MLJson.ToElement(newScale),
+                        ["causal"] = MLJson.ToElement(0),
+                        ["window"] = MLJson.ToElement(0),
+                    },
+                };
+                if (OptTrace)
+                    Console.WriteLine($"[GraphOptimizer] attnpack: {(self ? "self" : "cross")} H={H} D={D} scale={newScale} -> {nodes[fi].Outputs[0]}");
+                foreach (var idx in remove.OrderByDescending(x => x)) nodes.RemoveAt(idx);
+                fused++;
+                progress = true;
+                break;   // indices moved: rebuild the maps
+            }
+        }
         return fused;
     }
 

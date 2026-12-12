@@ -69,7 +69,7 @@ public class RoPEOperator(OperatorRegistry reg) : IOnnxOperator
 ///        query_pre_attn_scalar-derived value), kv_offset:i (default 0)
 /// out: [attn] [n_heads, seqQ, head_dim] (same layout as q).
 /// </summary>
-public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator
+public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
 {
     public string OpType => "FusedAttention";
 
@@ -79,10 +79,38 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator
     private Kernels.GemmAttention? _gemmAttn;
 
     public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
-        => new[] { inputs[0] };
+    {
+        // token-major packed layouts (GraphOptimizer.FuseAttentionPackedProjections): qkv [.., S, 3C] -> [.., S, C]; q [.., Sq, C] (+ kv [.., Sk, 2C]) -> q's shape
+        if (attrs.TryGetValue("layout", out var lo))
+        {
+            string layoutName = AttrString(lo);
+            if (layoutName == "tm_qkv")
+            {
+                var outShape = (int[])inputs[0].Clone();
+                outShape[^1] /= 3;
+                return new[] { outShape };
+            }
+            if (layoutName is "tm_qkv_proj" or "tm_q_kv_proj")
+            {
+                var outShape = (int[])inputs[0].Clone();
+                outShape[^1] = inputs[1][^1];   // C = Wq's output width
+                return new[] { outShape };
+            }
+        }
+        return new[] { inputs[0] };
+    }
+
+    private static string AttrString(object o) => o switch
+    {
+        string str => str,
+        System.Text.Json.JsonElement je when je.ValueKind == System.Text.Json.JsonValueKind.String => je.GetString() ?? "",
+        _ => o?.ToString() ?? "",
+    };
 
     public void Execute(OnnxOpContext ctx)
     {
+        string layout = ctx.GetString("layout", "");
+        if (layout.Length > 0) { ExecuteTokenMajor(ctx, layout); return; }
         var q = ctx.Inputs[0];
         var k = ctx.Inputs[1];
         var v = ctx.Inputs[2];
@@ -276,6 +304,165 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator
         reg.FusedAttention.Forward(q.Data, k.Data, v.Data, ctx.Outputs[0].Data,
             nHeads, kvHeads, seqQ, seqKV, headDim, causal, effWindow, kvOffset, scale,
             sinks: sinksView, sinkCount: sinkCount, seqMajorOut: seqMajor, seqMajorQ: seqMajorQ, seqMajorKV: seqMajorKV);
+    }
+
+    /// <summary>
+    /// Plain attention over TOKEN-MAJOR packed projections (12-12, the SD UNet): layout "tm_qkv" = inputs[0] qkv [B, S, 3C] (q | k | v per token, one fused
+    /// projection), layout "tm_q_kv" = inputs[0] q [B, Sq, C] + inputs[1] kv [B, Sk, 2C] (k | v per token); output [B, Sq, C] token-major; attrs n_heads, head_dim
+    /// (C = n_heads * head_dim), scale (&lt;= 0 = 1/sqrt(head_dim)). The tiled / width flash kernels read these in place (DiTKernels.TryAttentionTokenMajor): no
+    /// head transposes, no repacks. Elsewhere the tensors are unpacked to head-major and the operator's own route runs.
+    /// </summary>
+    private void ExecuteTokenMajor(OnnxOpContext ctx, string layout)
+    {
+        int H = ctx.GetInt("n_heads", 0), D = ctx.GetInt("head_dim", 0);
+        float scale = ctx.GetFloat("scale", 0f);
+        if (H <= 0 || D <= 0) throw new InvalidOperationException($"FusedAttention layout '{layout}' needs n_heads and head_dim (got {H}, {D})");
+        int C = H * D;
+        if (layout is "tm_qkv_proj" or "tm_q_kv_proj")
+        {
+            // the node owns its projections: inputs [X, Wq, Wk, Wv] (self) or [Xq, Wq, Xkv, Wk, Wv] (cross); W* [Cin, C], packed once into [Cin, 3C] / [Cin, 2C]
+            bool selfProj = layout == "tm_qkv_proj";
+            var xq = ctx.Inputs[0];
+            var xkv = selfProj ? xq : ctx.Inputs[2];
+            var wq = ctx.Inputs[1];
+            var wk = ctx.Inputs[selfProj ? 2 : 3];
+            var wv = ctx.Inputs[selfProj ? 3 : 4];
+            int cinQ = wq.ElementCount / C, cinKv = wk.ElementCount / C;
+            if (cinQ * C != wq.ElementCount || cinKv * C != wk.ElementCount || wv.ElementCount != wk.ElementCount)
+                throw new InvalidOperationException($"FusedAttention {layout}: weights {wq.ElementCount} / {wk.ElementCount} / {wv.ElementCount} do not fit C={C}");
+            int rowsQ = xq.ElementCount / cinQ, rowsKv = xkv.ElementCount / cinKv;
+            int Bp = xq.Shape.Length >= 3 ? xq.Shape[0] : 1;
+            if (selfProj)
+            {
+                var wqkv = PackedWeight(wq, wk, wv, cinQ, C, 3);
+                var qkv = ctx.Pool.Rent(Concat(xq.Shape[..^1], 3 * C), "_fa_tm_qkv");
+                reg.MatMul.MatMul(xq.Data, wqkv, qkv.Data, rowsQ, cinQ, 3 * C);
+                AttendTokenMajor(ctx, qkv, qkv, true, Bp, H, D, scale);
+                ctx.Pool.Return(qkv);
+            }
+            else
+            {
+                var wkv = PackedWeight(wk, wv, null, cinKv, C, 2);
+                var qT = ctx.Pool.Rent(Concat(xq.Shape[..^1], C), "_fa_tm_qp");
+                var kvT2 = ctx.Pool.Rent(Concat(xkv.Shape[..^1], 2 * C), "_fa_tm_kvp");
+                reg.MatMul.MatMul(xq.Data, wq.Data, qT.Data, rowsQ, cinQ, C);
+                reg.MatMul.MatMul(xkv.Data, wkv, kvT2.Data, rowsKv, cinKv, 2 * C);
+                AttendTokenMajor(ctx, qT, kvT2, false, Bp, H, D, scale);
+                ctx.Pool.Return(qT); ctx.Pool.Return(kvT2);
+            }
+            return;
+        }
+        bool packedIn = layout == "tm_qkv";
+        if (!(packedIn || layout == "tm_q_kv")) throw new InvalidOperationException($"FusedAttention: unknown layout '{layout}'");
+        AttendTokenMajor(ctx, ctx.Inputs[0], packedIn ? ctx.Inputs[0] : ctx.Inputs[1], packedIn, ctx.Inputs[0].Shape.Length >= 3 ? ctx.Inputs[0].Shape[0] : 1, H, D, scale);
+    }
+
+    private static int[] Concat(int[] lead, int last) { var r = new int[lead.Length + 1]; lead.CopyTo(r, 0); r[^1] = last; return r; }
+
+    // packed projection weights, built once per weight buffer (session lifetime; disposed with the registry)
+    private readonly Dictionary<(MemoryBuffer, long), MemoryBuffer1D<float, Stride1D.Dense>> _packedWeights = new();
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _packCols;
+    private ArrayView1D<float, Stride1D.Dense> PackedWeight(Tensor w0, Tensor w1, Tensor? w2, int cin, int C, int parts)
+    {
+        var bv = (IContiguousArrayView)w0.Data.BaseView;
+        var key = (bv.Buffer, bv.Index);
+        if (!_packedWeights.TryGetValue(key, out var buf))
+        {
+            buf = reg.Accelerator.Allocate1D<float>((long)cin * parts * C);
+            if (w2 != null)
+            {
+                _packCols ??= reg.Accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(PackColsImpl);
+                _packCols(cin * parts * C, w0.Data, w1.Data, w2.Data, buf.View, C, parts);
+            }
+            else
+            {
+                // two parts: its own kernel (binding one buffer to two storage slots is an aliasing error on WebGPU)
+                _packCols2 ??= reg.Accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(PackCols2Impl);
+                _packCols2(cin * 2 * C, w0.Data, w1.Data, buf.View, C);
+            }
+            _packedWeights[key] = buf;
+        }
+        return buf.View;
+    }
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>? _packCols2;
+    // dst [cin, 2C]: row r = w0[r, :] | w1[r, :]
+    private static void PackCols2Impl(Index1D idx, ArrayView1D<float, Stride1D.Dense> w0, ArrayView1D<float, Stride1D.Dense> w1, ArrayView1D<float, Stride1D.Dense> dst, int C)
+    {
+        int r = idx / (2 * C), j = idx - r * 2 * C;
+        dst[idx] = j < C ? w0[(long)r * C + j] : w1[(long)r * C + j - C];
+    }
+    // dst [cin, parts*C]: row r = w0[r, :] | w1[r, :] | w2[r, :]
+    private static void PackColsImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> w0, ArrayView1D<float, Stride1D.Dense> w1, ArrayView1D<float, Stride1D.Dense> w2,
+        ArrayView1D<float, Stride1D.Dense> dst, int C, int parts)
+    {
+        int width = parts * C, r = idx / width, j = idx - r * width, part = j / C, c = j - part * C;
+        long src = (long)r * C + c;
+        dst[idx] = part == 0 ? w0[src] : part == 1 ? w1[src] : w2[src];
+    }
+
+    /// <summary>Frees the packed projection weights.</summary>
+    public void Dispose()
+    {
+        foreach (var b in _packedWeights.Values) { try { b.Dispose(); } catch { } }
+        _packedWeights.Clear();
+    }
+
+    // the in-place token-major attention: x0 = q (or packed qkv), kvT = kv (or the same packed qkv); output [B, Sq, C]
+    private void AttendTokenMajor(OnnxOpContext ctx, Tensor x0, Tensor kvT, bool packed, int B, int H, int D, float scale)
+    {
+        int C = H * D;
+        var o = ctx.Outputs[0];
+        int qWidth = packed ? 3 * C : C, kvWidth = packed ? 3 * C : 2 * C;
+        int Sq = x0.ElementCount / (B * qWidth), Sk = kvT.ElementCount / (B * kvWidth);
+        string layout = packed ? "packed qkv" : "q + kv";
+        if ((long)B * Sq * qWidth != x0.ElementCount || (long)B * Sk * kvWidth != kvT.ElementCount)
+            throw new InvalidOperationException($"FusedAttention {layout}: input sizes {x0.ElementCount} / {kvT.ElementCount} do not fit B={B}, n_heads={H}, head_dim={D}");
+        int kOff = packed ? C : 0, vOff = packed ? 2 * C : C;
+        var acc = reg.Accelerator;
+        // every per-batch view must start on WebGPU's 256-byte binding alignment (C % 64 == 0 guarantees it; the fusion pass requires it)
+        bool aligned = B == 1 || ((long)Sq * qWidth * 4 % 256 == 0 && (long)Sk * kvWidth * 4 % 256 == 0 && (long)Sq * C * 4 % 256 == 0);
+        _dit ??= new Trellis2.DiTKernels(acc);
+        if (aligned)
+        {
+            bool all = true;
+            for (int b = 0; b < B && all; b++)
+            {
+                var qb = x0.Data.SubView((long)b * Sq * qWidth, (long)Sq * qWidth);
+                var kvb = packed ? qb : kvT.Data.SubView((long)b * Sk * kvWidth, (long)Sk * kvWidth);
+                var ob = o.Data.SubView((long)b * Sq * C, (long)Sq * C);
+                all = _dit.TryAttentionTokenMajor(qb, qWidth, 0, kvb, kvWidth, kOff, vOff, ob, H, Sq, Sk, D, scale);
+                if (!all && b > 0) throw new InvalidOperationException("FusedAttention token-major route declined after its first batch");
+            }
+            if (all) return;
+        }
+        // elsewhere: head-major copies, the operator's own route, back to token-major
+        _tmToHm ??= acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>(TmToHmImpl);
+        _hmToTm ??= acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(HmToTmImpl);
+        var qh = ctx.Pool.Rent(new[] { B * H, Sq, D }, "_fa_tm_q");
+        var kh = ctx.Pool.Rent(new[] { B * H, Sk, D }, "_fa_tm_k");
+        var vh = ctx.Pool.Rent(new[] { B * H, Sk, D }, "_fa_tm_v");
+        var oh = ctx.Pool.Rent(new[] { B * H, Sq, D }, "_fa_tm_o");
+        _tmToHm(B * Sq * C, x0.Data, qh.Data, Sq, H, D, qWidth, 0);
+        _tmToHm(B * Sk * C, kvT.Data, kh.Data, Sk, H, D, kvWidth, kOff);
+        _tmToHm(B * Sk * C, kvT.Data, vh.Data, Sk, H, D, kvWidth, vOff);
+        reg.FusedAttention.Forward(qh.Data, kh.Data, vh.Data, oh.Data, B * H, B * H, Sq, Sk, D, false, int.MaxValue, 0, scale);
+        _hmToTm(B * Sq * C, oh.Data, o.Data, Sq, H, D);
+        ctx.Pool.Return(qh); ctx.Pool.Return(kh); ctx.Pool.Return(vh); ctx.Pool.Return(oh);
+    }
+
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>? _tmToHm;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>? _hmToTm;
+    // dst [B*H, S, D] head-major <- src [B, S, width] at column off + h * D + d
+    private static void TmToHmImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> src, ArrayView1D<float, Stride1D.Dense> dst, int S, int H, int D, int width, int off)
+    {
+        int C = H * D, b = idx / (S * C), r = idx - b * S * C, i = r / C, c = r - i * C, h = c / D, d = c - h * D;
+        dst[(((long)b * H + h) * S + i) * D + d] = src[((long)b * S + i) * width + off + c];
+    }
+    // dst [B, S, H*D] token-major <- src [B*H, S, D]
+    private static void HmToTmImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> src, ArrayView1D<float, Stride1D.Dense> dst, int S, int H, int D)
+    {
+        int C = H * D, b = idx / (S * C), r = idx - b * S * C, i = r / C, c = r - i * C, h = c / D, d = c - h * D;
+        dst[idx] = src[(((long)b * H + h) * S + i) * D + d];
     }
 
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<uint, Stride1D.Dense>>? _toF16;

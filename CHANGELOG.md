@@ -4,6 +4,13 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **Packed-projection attention** (`GraphOptimizer.FuseAttentionPackedProjections`, `ML_OPT_SKIP=attnpack`): the diffusers / SD UNet attention as torch exports
+  it (per-head Reshape + Transpose of to_q / to_k / to_v, torch's sqrt(1/sqrt(D)) pre-scale, the output Transpose + Reshape back) becomes ONE `FusedAttention`
+  that owns its projections: the weights packed once ([C, 3C] self, [C, 2C] k | v cross), one GEMM, and the tiled / width flash kernels read q / k / v
+  token-major in place (`DiTKernels.TryAttentionTokenMajor`; new layouts `tm_qkv(_proj)` / `tm_q_kv(_proj)`; elsewhere an unpack fallback). The pre-scale is
+  matched node by node before the kernels' 1/sqrt(D) replaces it. SD 1.5's UNet: 32 modules, 1,024 -> 689 nodes, 160 -> 32 Transposes; RTX 4070 CUDA one 768
+  call 0.36 -> 0.28 s. `Fusion_PackedAttention_MatchesOnnxRuntime` (self at width 40, cross at width 24, batch 2).
+
 - **Mul(x, Sigmoid(x)) fuses into one SiLU** (`GraphOptimizer.FuseSiLU`, `ML_OPT_SKIP=silu`): the SD 1.5 UNet's 47 resnet / time-embedding activations, two
   dispatches and an intermediate each. Bit-identical (the SiLU kernel uses the Sigmoid kernel's expression). `Fusion_SiLU_MatchesOnnxRuntime`.
 - SpawnDev.ILGPU 5.4.74: deferred pipeline builds ON (a first dispatch's pipeline builds in parallel with the rest of the run instead of inside the
