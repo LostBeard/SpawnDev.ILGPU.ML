@@ -2,7 +2,10 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
-## Unreleased
+## 5.8.66
+
+Release gate: all lanes 8401 passed, 0 failed (run 102, SpawnDev.ILGPU 5.4.74). SD 1.5 768 on an RTX 2060 in Chrome (Lore, 5.8.66-local.2): a 20-step run
+28.10 -> 26.6 s, one UNet call 682 -> 637 ms GPU, GPU dispatches -45%, SD's ONNX UNet 1,024 -> 641 nodes.
 
 - **GEGLU fuses into one `GeGLU`** (`GraphOptimizer.FuseGeGLU`, `ML_OPT_SKIP=geglu`): diffusers' feed-forward gate as torch exports it (chunk(2) as two
   Slices with shape-derived bounds, erf-GELU, Mul) when the bounds are proved to be the two halves (int64 evaluation from the projection's width). The SD 1.5

@@ -4,14 +4,14 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.65</Version>
+		<Version>5.8.66</Version>
     <!-- ILGPU's build-time precompiler: the [PrecompiledKernel] kernels' WGSL embedded in this DLL, registered by ILGPU on first use (no app setup). 12-11: a cold
          SD 1.5 visit in Chrome spent 0.5-2 s generating each of the large conv / linear / matmul kernels, each a page block. -->
     <SpawnDevPrecompileShaders>true</SpawnDevPrecompileShaders>
     <SpawnDevPrecompilePackaging>Embedded</SpawnDevPrecompilePackaging>
     <!-- the precompiler's staging files go to obj, not wwwroot: Embedded ships them inside the DLL (a wwwroot copy would also ship as static web assets) -->
     <SpawnDevPrecompileOutDir>$(MSBuildProjectDirectory)\obj\_shaders</SpawnDevPrecompileOutDir>
-		<PackageReleaseNotes>v5.8.65 - SD 1.5 in the browser: Winograd 3x3 convs (more accurate in fp32), GEMM attention for the VAE, specialized + precompiled heavy kernels (first UNet call 7.3 to 1.2 s), split-K, all-heads flash attention; RTX 2060 Chrome 20 steps 34.2 to 28.1 s. See CHANGELOG.md.</PackageReleaseNotes>
+		<PackageReleaseNotes>v5.8.66 - SD UNet graph fusions: packed-projection attention (one projection GEMM, token-major, no head transposes), GeGLU, SiLU; RTX 2060 Chrome 20 steps 28.1 to 26.6 s. See CHANGELOG.md.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>
