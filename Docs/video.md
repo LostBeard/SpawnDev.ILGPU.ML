@@ -243,6 +243,22 @@ So both fit an 8 GB card with room for the desktop. The decode was 6.5 / 9.2 GB 
 full-size activations live instead of five; same results bit for bit, and the browser decode got faster: two-pass 103 -> 92 s). Longer or larger clips grow the decode linearly
 with the pixels; the denoise stages grow with the token count. Not yet verified on an 8 GB card or measured inside the browser.
 
+## Long and large clips in the browser
+
+- **Frames on the device as packed RGBA8** (`LtxRequest.DeviceRgbaFrames`; `LtxVae.DecodeDeviceRgbaPartsAsync`; Wan: `WanVideo.DeviceRgbaParts`): one int a
+  pixel, in parts of whole frames, nothing read back: a third of the float frames' memory, and the decode planner gets the difference (TJ's 1344x960 x 257 in
+  Chrome: 108 tiles instead of 3,080). `LtxRequest.RgbaRounding = RgbaRounding.Truncate01` gives ComfyUI's IMAGE + savers byte for byte
+  ((int)(255 * clamp((v + 1) / 2, 0, 1)) in float32); the default rounds to nearest.
+- **The decode planner** picks how the VAE decode is split to fit the device budget: one pass where it fits; else the clip runs whole to a checkpoint and then
+  in tiles with halos; where even that prefix does not fit, **two-level tiling**: the prefix whole to an earlier checkpoint, then tiles whose exact cores fill a
+  checkpoint store of whole-frame parts, then the stage tiles read across those parts (TJ's 1344x960 x 257 in Chrome's 6 GiB: ~2.2x one-pass work instead of
+  ~13x). Every plan gives the one-pass result bit for bit. `LtxVae` logs each decode's plan and its inputs.
+- **The page keeps breathing**: the DiT step (`LtxDiT.ForwardAsync`) and the decoder ranges wait for the GPU every `LtxDiT.BrowserYieldFlops` /
+  `LtxVae.BrowserYieldFlops` (default 1e12) in the browser, so Chrome never blocks `GPUQueue.submit` on the page thread for seconds. Same dispatches, same bits.
+
+Measured (Lore, RTX 2060, Chrome): TJ's 1344x960 x 257 decode 60+ min -> 2 min 58 s, worst page block 3.1 s (5.8.64). General browser switches (shader store,
+memory release, kernel routes): [browser-performance.md](browser-performance.md).
+
 ## Licence
 
 The weights are under the LTXV Open Weights License 0.X (Lightricks, 2025-04-15; it covers every LTXV release since 0.9.6, so 0.9.8): free use under its use-based restrictions (Attachment A); redistribution of the model or of modified files only with a copy of the licence, the Attachment A restrictions passed on as enforceable terms, prominent notices on changed files and the original notices kept (its section 3). Entities with annual revenues of at least $10,000,000 must obtain a paid commercial licence from Lightricks (its section 2). The x2 latent upscaler (`ltxv-spatial-upscaler-0.9.8`) carries the same terms in a version dated 2025-05-05, hosted beside it as LICENSE-spatial-upscaler.txt. The T5-v1.1-XXL encoder is Apache 2.0.
