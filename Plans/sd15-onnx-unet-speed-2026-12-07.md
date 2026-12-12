@@ -375,6 +375,18 @@ or off, and ILGPU's AllocatedDeviceBytes (4.4-5.0 GB after) was right throughout
 CLIP's cold first run (~5.4 s, a TRUE first visit only): ~4.6 s of Dawn worker pipeline compiles (Lore's trace; 0.85 s of IL->WGSL): Chrome's disk cache covers
 later visits; nothing for ML.
 
+## 12-12: 5.8.65 live (SpawnGen, Lore: 20 steps 28.05 s, call 1 1.17 s); the next lever
+
+Full ?unetprofile (live, AOT, 2060), one call 682 ms GPU: CrossD40Rb 170.2/20, RegBlockedLargeBatched (Winograd GEMM) 148.4/55, FusedRegBlockedLargeLinear
+112.8/61, RegBlockedLarge 39.7/64, Conv2DImplicitGemmLarge (1x1) 37.5/41, CrossD80 24.2/10, WinogradWeightTransform 22.3/49, Transpose 16.8/184, LayerNorm 11.2/48,
+Slice 9.5/34, InstanceNorm 8.2/61, Mul 8.1/111, WinogradInput 7.1/55, BroadcastMul 6.7/119, AddInPlace 5.9/86, WinogradOutput 5.5/55, ... (small ops ~52 ms in ~1,200
+dispatches).
+- Winograd weight-transform cache: REJECTED for memory (16/9 of the 3x3 weights, ~1.7 GB more, beside a 11.7 GB VAE peak on a 12 GB card); the transform is
+  bandwidth-bound (~6 GB a call).
+- Winograd GEMM small-N tile (64x64 batched kernel for 24^2 / 12^2's 144 / 36 tiles): MEASURED NO WIN (run 96, RTX 4070): WebGPU 128 vs 64 tile 2.75 / 2.65 ms at
+  96^2, 2.58 / 2.98 at 48^2, 2.90 / 3.48 at 24^2, 2.55 / 2.95 at 12^2 (CUDA, OpenCL: 64 slower or equal). The columns wasted at small N are not the limit.
+  Reverted (no dead switch). Next: the small ops (fusion), or the 2060-specific GEMM rate.
+
 ## Hardware reach (12-08, Lore's RTX 2060 = Turing sm_75)
 
 Every tensor-core path we have (MmaGemm, MmaAttention, its exact form) gates on CudaCaps.TensorCores = sm_80: they emit mma m16n8k16 (bf16, or f16

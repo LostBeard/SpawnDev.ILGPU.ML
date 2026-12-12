@@ -465,8 +465,8 @@ public partial class Conv2DKernel : IDisposable
     // compiles @workgroup_size(64) and every 256-thread dispatch patches the WGSL into text nobody prebuilt, so its first dispatch built a pipeline inside the
     // queue (SD 1.5's first UNet call: nine GPU-process stalls, ~5.5 s) and the stored / precompiled shaders were never used. Specialized, the WGSL is
     // generated at 256 and the dispatch's patch is a no-op.
-    // Every 256-thread conv kernel loads with it, not only the large ones: a specialized and an unspecialized kernel round differently on WebGPU (12-11, run 83:
-    // the 128x128 kernel 6e-7 relative off the 64x64 one), and the tile kernels must stay bit for bit (a device's tile choice must not change the result).
+    // Every 256-thread conv kernel loads with it, not only the large ones, so none of them pays the dispatch-time patch. (12-11: a 6e-7 relative difference between
+    // the 128x128 and 64x64 kernels on WebGPU, first blamed on the specialization, was the browser's split-K summing in another order: run 85, ILGPU 5.4.69.)
     private static readonly KernelSpecialization LargeSpec = new(RbBlock * RbBlock, null);
     private Action<KernelConfig,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
