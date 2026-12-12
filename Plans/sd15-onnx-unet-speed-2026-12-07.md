@@ -411,6 +411,9 @@ steady call 683 -> 655 ms; KSampler 28.10 -> 27.47 s; pictures max 1 (8-bit) on 
 SPLIT (Lore): deferral costs ~0.15 s of a warm call 1 (3 pipelines nothing prebuilt; Data's 5.4.75 records dispatched group sizes so the warm-up prebuilds them);
 the rest was FuseAttentionPackedProjections' O(n^2) node scans inside call 1 (SD compiles at the first run: dynamic shapes): fixed with a consumer index
 (CUDA first call 7.86 -> 6.12 s, below 5.8.65's 6.45). GEGLU fused too (FuseGeGLU, 16 in SD; Slices 34 -> 2): SD UNet 1,024 -> 641 nodes.
+MEASURED local.2 (Lore, 2060 Chrome, CLEAN AOT, + ILGPU 5.4.75-local.1 group-size store): one call 636.7 ms GPU (live 5.8.65: 682), steady 643-647 ms (683),
+KSampler 26.5-26.7 s (28.10: -5.5%), call 1 1.18-1.35 s (1.30; local.1's +0.4 s gone), CLIP first run ~0.4 s (0.64), deferredPipelines 0 on a warm visit (Data's
+5.4.75 closes it), Slice 9.5 -> 0.01 ms, GeGLU 4.4 ms (was GELU 3.3 + Slices 9.5 + Mul), pictures max 1 (8-bit) on 0.07% of pixels.
 
 ## Hardware reach (12-08, Lore's RTX 2060 = Turing sm_75)
 
