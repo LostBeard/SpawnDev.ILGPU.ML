@@ -2,6 +2,11 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## Unreleased
+
+- SpawnDev.ILGPU 5.4.74: deferred pipeline builds ON (a first dispatch's pipeline builds in parallel with the rest of the run instead of inside the
+  queue; Lore, RTX 2060 Chrome, a TRUE first visit: SD 1.5's first UNet call 7.55 -> 3.62 s, the 20-step run 34.5 -> 30.6 s). No ML change.
+
 ## 5.8.65
 
 Release gate: all lanes 8380 passed, 0 failed (run 94, SpawnDev.ILGPU 5.4.73). SD 1.5 768 on an RTX 2060 in Chrome (Lore): a 20-step run 34.2 -> 28.1 s,
