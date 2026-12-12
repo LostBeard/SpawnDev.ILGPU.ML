@@ -404,6 +404,10 @@ DONE (12-12, runs 98-100): the node owns its projections instead (SD's weights a
 packed QKV for self-attention (the tiled Self kernel reads q and k | v from one view), q + packed KV for cross; liveness-checked removal of torch's Shape ->
 scale / reshape-shape arithmetic. SD 1.5 UNet (CUDA sdops, b1, 96^2): 32 modules fused, 1,024 -> 689 nodes, Transposes 160 -> 32, one call 0.36 -> 0.28 s on
 the 4070. Browser (2060) measurement: next local to Lore.
+MEASURED (Lore, 2060 Chrome AOT, 5.8.66-local.1 = packed attention + SiLU on ILGPU 5.4.74, vs live 5.8.65): one call 681.9 -> 649.9 ms GPU (-4.7%), passes
+2,158 -> 1,246 (-43%); Transpose 16.8 -> 7.6 ms (184 -> 56), TmPack / TmScale / TmUnpack gone, Sigmoid gone (SiLU 2.4 ms / 47), Scale 369 -> 113 dispatches;
+steady call 683 -> 655 ms; KSampler 28.10 -> 27.47 s; pictures max 1 (8-bit) on 0.07% of pixels. First call 1.30 -> ~1.78 s (host-side run +0.4 s): split pending
+(deferral on 5.4.74 vs the first-call weight packing). The first AOT publish failed to boot: a stale AOT object in the worktree's obj (clean publish boots).
 
 ## Hardware reach (12-08, Lore's RTX 2060 = Turing sm_75)
 
