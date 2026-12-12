@@ -2,7 +2,10 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
-## Unreleased
+## 5.8.65
+
+Release gate: all lanes 8380 passed, 0 failed (run 94, SpawnDev.ILGPU 5.4.73). SD 1.5 768 on an RTX 2060 in Chrome (Lore): a 20-step run 34.2 -> 28.1 s,
+the first UNet call 7.3 -> 1.2 s, the VAE decode's GPU time 2.5 -> 1.2 s.
 
 - **Plain attention at other head widths as GEMMs** (`Kernels.GemmAttention`, the FusedAttention operator's route after the tiled flash widths; widths a
   multiple of 64, >= 1M query-key pairs a head): per head, kT once, then per chunk of query rows (scores <= 64 MB) q kT on the register-blocked matmul, a

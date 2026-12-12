@@ -368,8 +368,12 @@ Memory (GPU counters, 12 GB card): the VAE's pool holds ~6 GB at 768^2 and never
 after each decode.
 local.9 (+ ILGPU 5.4.74-local.1): VAE GPU 2,506 -> 1,214 ms (attention 1,358 -> 56 ms: RegBlockedLarge 49.2 + softmax 6.6); decode node 4.2 s (timestamps on),
 2.7 s for a second decode; KSampler 28.1 s. Data's deferred pipeline builds (5.4.74, true first visit, every Chrome GPU cache deleted): UNet call 1 7.55 ->
-3.62 s, KSampler 34.5 -> 30.6 s; warm visit no regression. OPEN: ReleaseWorkingMemory reports 8 GB freed but the card stays at ~11.7 GB on local.9 (ML 5.8.64
-+ ILGPU 5.4.72: 5.0 GB); deferral off too. Bisect (Lore): ML 5.8.64 on 5.4.74-local.1. Re-gate run 94 green (8380/0/809).
+3.62 s, KSampler 34.5 -> 30.6 s; warm visit no regression. Memory: RESOLVED, no leak. "Card stays full after the release" was a sampling artifact (Lore: the
+after-node samples landed inside the next node's peak); at ~1.5 s cadence the card returns to ~3.7 GB within 0.5-1.5 s of each ReleaseWorkingMemory, Winograd on
+or off, and ILGPU's AllocatedDeviceBytes (4.4-5.0 GB after) was right throughout. Open (later): the decode's PEAK is ~11.7 GB on a 12 GB card in every build
+(5.8.64 too), the VAE's 768^2 working set: an 8 GB card needs VAE tiling. Re-gate run 94 green (8380/0/809).
+CLIP's cold first run (~5.4 s, a TRUE first visit only): ~4.6 s of Dawn worker pipeline compiles (Lore's trace; 0.85 s of IL->WGSL): Chrome's disk cache covers
+later visits; nothing for ML.
 
 ## Hardware reach (12-08, Lore's RTX 2060 = Turing sm_75)
 
