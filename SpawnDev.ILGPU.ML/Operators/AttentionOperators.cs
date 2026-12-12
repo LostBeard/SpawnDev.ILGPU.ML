@@ -76,6 +76,7 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator
     /// <summary>Plain attention at a portable-flash head width runs on DiTKernels' tiled kernels (default true). Settable for A/B runs and tests.</summary>
     public static bool UseTiledFlash { get; set; } = Environment.GetEnvironmentVariable("ML_FA_TILED") != "0";
     private Trellis2.DiTKernels? _dit;
+    private Kernels.GemmAttention? _gemmAttn;
 
     public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
         => new[] { inputs[0] };
@@ -193,6 +194,26 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator
         if (UseTiledFlash && !causal && effWindow == int.MaxValue && kvOffset == 0 && sinkCount == 0 && nHeads == kvHeads && !seqMajor && !seqMajorQ && !seqMajorKV
             && (_dit ??= new Trellis2.DiTKernels(reg.Accelerator)).TryAttentionHeadMajor(q.Data, k.Data, v.Data, ctx.Outputs[0].Data, nHeads, seqQ, seqKV, headDim, scale))
             return;
+
+        // Plain attention at another head width, with enough pairs, as GEMMs (Kernels.GemmAttention, 12-12): an SD 1.5 VAE decoder's 9,216-token, 512-wide
+        // mid-block attention was 1,358 ms in one per-query dispatch on an RTX 2060 in Chrome (54% of the decode's GPU time).
+        if (!causal && effWindow == int.MaxValue && kvOffset == 0 && sinkCount == 0 && nHeads == kvHeads && !seqMajor && !seqMajorQ && !seqMajorKV)
+        {
+            float effScale = scale > 0f ? scale : 1f / MathF.Sqrt(headDim);
+            _gemmAttn ??= new Kernels.GemmAttention(reg.Accelerator, reg.MatMul, reg.ElementWise);
+            if (_gemmAttn.Applies(headDim, seqQ, seqKV, effScale))
+            {
+                int rows = Kernels.GemmAttention.RowsPerChunk(seqQ, seqKV);
+                var kT = ctx.Pool.Rent(new[] { nHeads * seqKV * headDim }, "_fa_gemm_kT");
+                var sc = ctx.Pool.Rent(new[] { rows * seqKV }, "_fa_gemm_scores");
+                var acc = reg.Accelerator;
+                Action? submit = acc.AcceleratorType is AcceleratorType.WebGPU ? () => Trellis2.DeviceSync.Submit(acc) : null;   // the browser's GPU watchdog: a chunk a submission
+                _gemmAttn.Run(q.Data, k.Data, v.Data, ctx.Outputs[0].Data, kT.Data, sc.Data, nHeads, seqQ, seqKV, headDim, effScale, submit);
+                ctx.Pool.Return(kT);
+                ctx.Pool.Return(sc);
+                return;
+            }
+        }
 
         // Browser: one dispatch of nHeads x seqQ x seqKV query-key pairs can pass the ~2 s GPU watchdog (Lore 12-07, RTX 2060 in Chrome: SD 1.5 at
         // 768 x 768, batch 4 with guidance = 32 x 9216 x 9216 pairs a self-attention, DXGI_ERROR_DEVICE_HUNG on the first step). Above

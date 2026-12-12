@@ -3115,6 +3115,7 @@ public class InferenceSession : IDisposable, IDeviceSized
     public long ReleaseWorkingMemory()
     {
         long freed = ReleaseRetiredScratch();
+        freed += _registry.Conv2D.ReleaseScratch();   // Winograd / split-K scratch (12-12: a once-a-prompt SD VAE decoder kept it, beside a ~6 GB pool, on a full 12 GB card)
         freed += _executor.ReleaseWorkingMemory();
         foreach (var exec in _shapeExecutors.Values) freed += exec.ReleaseWorkingMemory();
         freed += _pool.ReleaseFreeBuffers();

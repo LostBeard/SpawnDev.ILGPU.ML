@@ -18,7 +18,7 @@ public abstract partial class MLTestBase
         if (accelerator.MaxNumThreadsPerGroup < 256 || accelerator.AcceleratorType == AcceleratorType.WebGL) throw new UnsupportedTestException("256-thread groups");
         var conv = new Conv2DKernel(accelerator);
         bool savedWg = Conv2DKernel.UseWinograd3x3;
-        long savedCap = Conv2DKernel.WinogradScratchMaxBytes;
+        long savedCap = Conv2DKernel.WinogradScratchMaxBytes, savedCapU = Conv2DKernel.WinogradWeightScratchMaxBytes;
         int savedBelow = Conv2DKernel.LargeSplitKBelowGroups, savedMin = Conv2DKernel.LargeTileMinGroups, savedSmall = Conv2DKernel.SmallTileMaxGroups;
         var report = new List<string>();
         var rng = new Random(9090);
@@ -58,7 +58,7 @@ public abstract partial class MLTestBase
                 // the same conv with the scratch capped so the tiles run in several chunks (the SD VAE's big convs): the same bits (the chunks split N, not the sums)
                 long tiles = (long)batch * ((outH + 1) / 2) * ((outW + 1) / 2);
                 long chunksBefore = conv.WinogradChunks;
-                Conv2DKernel.WinogradScratchMaxBytes = Math.Max(16L * outC * inC, 16L * Math.Max(inC, outC) * 128) * sizeof(float);   // U fits; 128 tiles a chunk
+                Conv2DKernel.WinogradScratchMaxBytes = 16L * Math.Max(inC, outC) * 128 * sizeof(float);   // 128 tiles a chunk (the weights have their own cap)
                 using var yC = accelerator.Allocate1D<float>(outLen);
                 conv.ForwardPadded(x.View, wt.View, b.View, yC.View, inC, H, W, outC, 3, 3, 1, pad, pad, pad, pad, batch: batch, activation: act);
                 Conv2DKernel.WinogradScratchMaxBytes = savedCap;
@@ -67,11 +67,21 @@ public abstract partial class MLTestBase
                 int chunkDiffer = 0;
                 for (long i = 0; i < outLen; i++) if (BitConverter.SingleToInt32Bits(dC[i]) != BitConverter.SingleToInt32Bits(dW[i])) chunkDiffer++;
                 // the chunk the kernel picks: the cap over 16 x max(C, O) floats a tile, a multiple of 128 when it does not take every tile
-                long capElems = Math.Max(16L * outC * inC, 16L * Math.Max(inC, outC) * 128), tc = Math.Min(tiles, capElems / (16L * Math.Max(inC, outC)));
+                long capElems = 16L * Math.Max(inC, outC) * 128, tc = Math.Min(tiles, capElems / (16L * Math.Max(inC, outC)));
                 if (tc < tiles) tc -= tc % 128;
                 long wantChunks = (tiles + tc - 1) / tc;
                 if (chunks != wantChunks) throw new Exception($"{inC}->{outC} {H}x{W}: capped scratch ran {chunks} chunks, want {wantChunks} ({tiles} tiles)");
                 if (chunkDiffer != 0) throw new Exception($"{inC}->{outC} {H}x{W}: {chunkDiffer} of {outLen} outputs differ between chunked and one-piece Winograd on {accelerator.AcceleratorType}");
+                // ReleaseScratch (InferenceSession.ReleaseWorkingMemory) after every launch finished (the readbacks above): it frees memory, and the next conv
+                // allocates again and gives the same bits
+                long freedScratch = conv.ReleaseScratch();
+                if (freedScratch <= 0) throw new Exception($"{inC}->{outC} {H}x{W}: ReleaseScratch freed nothing after a Winograd conv on {accelerator.AcceleratorType}");
+                using var yR = accelerator.Allocate1D<float>(outLen);
+                conv.ForwardPadded(x.View, wt.View, b.View, yR.View, inC, H, W, outC, 3, 3, 1, pad, pad, pad, pad, batch: batch, activation: act);
+                var dR = await yR.View.CopyToHostAsync();
+                int releaseDiffer = 0;
+                for (long i = 0; i < outLen; i++) if (BitConverter.SingleToInt32Bits(dR[i]) != BitConverter.SingleToInt32Bits(dW[i])) releaseDiffer++;
+                if (releaseDiffer != 0) throw new Exception($"{inC}->{outC} {H}x{W}: {releaseDiffer} of {outLen} outputs differ after ReleaseScratch on {accelerator.AcceleratorType}");
 
                 // fp64 reference on a fixed sample of outputs (every output when small)
                 int samples = (int)Math.Min(outLen, 3000);
@@ -104,7 +114,7 @@ public abstract partial class MLTestBase
         }
         finally
         {
-            Conv2DKernel.UseWinograd3x3 = savedWg; Conv2DKernel.WinogradScratchMaxBytes = savedCap; Conv2DKernel.LargeSplitKBelowGroups = savedBelow; Conv2DKernel.LargeTileMinGroups = savedMin; Conv2DKernel.SmallTileMaxGroups = savedSmall;
+            Conv2DKernel.UseWinograd3x3 = savedWg; Conv2DKernel.WinogradScratchMaxBytes = savedCap; Conv2DKernel.WinogradWeightScratchMaxBytes = savedCapU; Conv2DKernel.LargeSplitKBelowGroups = savedBelow; Conv2DKernel.LargeTileMinGroups = savedMin; Conv2DKernel.SmallTileMaxGroups = savedSmall;
             conv.Dispose();
         }
         return string.Join("; ", report);

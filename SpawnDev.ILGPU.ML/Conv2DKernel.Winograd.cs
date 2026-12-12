@@ -17,10 +17,14 @@ public partial class Conv2DKernel
     /// </summary>
     public static bool UseWinograd3x3 = OperatingSystem.IsBrowser();
     /// <summary>
-    /// The largest Winograd scratch buffer, in bytes (256 MB). The tiles run in chunks so the transformed input and products stay under it (an SD VAE decoder's
-    /// 128-channel 768^2 conv would need 1.2 GB in one piece); a conv whose transformed weights alone exceed it runs on the direct kernel. Settable (tests).
+    /// The largest Winograd tile-chunk buffer (the transformed input and the products), in bytes (64 MB): the tiles run in chunks under it. An SD VAE decoder's
+    /// 128-channel 768^2 conv would need 1.2 GB in one piece; 64 MB is still >= 8K tiles a chunk there (the GEMM's N), and it keeps a session's Winograd memory small
+    /// (12-12, Lore, RTX 2060 12 GB: the UNet phase held +850 MB with 256 MB chunks, beside a VAE pool that already filled the card). Settable (tests).
     /// </summary>
-    public static long WinogradScratchMaxBytes = 256L << 20;
+    public static long WinogradScratchMaxBytes = 64L << 20;
+    /// <summary>The largest transformed-weight buffer (16 x outC x inC floats), in bytes (256 MB: SD 1.5's largest is 2560 -> 1280, 210 MB); a conv over it runs on
+    /// the direct kernel. Settable (tests).</summary>
+    public static long WinogradWeightScratchMaxBytes = 256L << 20;
     /// <summary>3x3 convolutions that ran as Winograd (tests).</summary>
     public long WinogradCalls { get; private set; }
 
@@ -46,6 +50,20 @@ public partial class Conv2DKernel
         return true;
     }
 
+    /// <summary>
+    /// Frees the Winograd and split-K scratch and every retired scratch buffer; the next conv that needs one allocates again. Call only when every launch issued so
+    /// far has finished (InferenceSession.ReleaseWorkingMemory's contract). Returns the bytes freed.
+    /// </summary>
+    public long ReleaseScratch()
+    {
+        long freed = 0;
+        void Free(ref MemoryBuffer1D<float, Stride1D.Dense>? b) { if (b != null) { freed += b.LengthInBytes; b.Dispose(); b = null; } }
+        Free(ref _wgU); Free(ref _wgV); Free(ref _wgM); Free(ref _splitScratch);
+        foreach (var b in _retiredSplitScratch) { freed += b.LengthInBytes; try { b.Dispose(); } catch { } }
+        _retiredSplitScratch.Clear();
+        return freed;
+    }
+
     /// <summary>Runs a stride-1, dilation-1 3x3 convolution as Winograd F(2x2, 3x3); false (nothing dispatched) when a scratch cannot be had.</summary>
     private bool TryWinograd3x3(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> bias,
         ArrayView1D<float, Stride1D.Dense> output, int batch, int inC, int inH, int inW, int outC, int padTop, int padLeft, int outH, int outW, int activation)
@@ -53,14 +71,15 @@ public partial class Conv2DKernel
         int tilesH = (outH + 1) >> 1, tilesW = (outW + 1) >> 1;
         long T = (long)batch * tilesH * tilesW;
         long capElems = Math.Min(WinogradScratchMaxBytes, _accelerator.MaxBufferLengthInBytes) / sizeof(float);
+        long capU = Math.Min(WinogradWeightScratchMaxBytes, _accelerator.MaxBufferLengthInBytes) / sizeof(float);
         long needU = 16L * outC * inC;
-        if (needU > capElems || needU > int.MaxValue) return false;
+        if (needU > capU || needU > int.MaxValue) return false;
         // tiles a chunk: V [16][C][Tc] and M [16][O][Tc] under the cap; a multiple of the GEMM's 128-wide tile unless one chunk takes them all
         long perTile = 16L * Math.Max(inC, outC);
         long tc = Math.Min(T, capElems / perTile);
         if (tc < T) tc -= tc % LgTile;
         if (tc < 1) return false;
-        if (!WinogradScratch(ref _wgU, needU, capElems) || !WinogradScratch(ref _wgV, 16L * inC * tc, capElems) || !WinogradScratch(ref _wgM, 16L * outC * tc, capElems)) return false;
+        if (!WinogradScratch(ref _wgU, needU, capU) || !WinogradScratch(ref _wgV, 16L * inC * tc, capElems) || !WinogradScratch(ref _wgM, 16L * outC * tc, capElems)) return false;
         var U = _wgU!.View.SubView(0, needU);
 
         _wgWeightTransform ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(WinogradWeightTransformImpl);

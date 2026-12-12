@@ -4,6 +4,14 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **Plain attention at other head widths as GEMMs** (`Kernels.GemmAttention`, the FusedAttention operator's route after the tiled flash widths; widths a
+  multiple of 64, >= 1M query-key pairs a head): per head, kT once, then per chunk of query rows (scores <= 64 MB) q kT on the register-blocked matmul, a
+  group-per-row softmax with the scale inside, and scores v. An SD 1.5 VAE decoder's 9,216-token 512-wide mid-block attention was ONE 1,358 ms per-query dispatch on
+  an RTX 2060 in Chrome (54% of the decode's GPU time; Lore). The same fp32 attention in another sum order; `AttnOp_FusedAttention_GemmRoute_MatchesCPU`.
+- **Winograd memory**: input/output chunks capped at 64 MB (`WinogradScratchMaxBytes`), the transformed weights at 256 MB (`WinogradWeightScratchMaxBytes`); and
+  `InferenceSession.ReleaseWorkingMemory()` now also frees the session's Winograd / split-K scratch (`Conv2DKernel.ReleaseScratch`). For a once-a-prompt model
+  (an SD VAE decoder: ~6 GB of pooled 768^2 activations kept on a 12 GB card, Lore), call `ReleaseWorkingMemory()` after its run.
+
 - **Winograd F(2x2, 3x3) for stride-1 3x3 convolutions** (`Conv2DKernel.UseWinograd3x3`, browser on): 16 GEMMs on the 128x128 matmul (new
   `RegBlockedLargeBatchedImpl`) plus three light transforms; the weights are transformed each call into a scratch (no stored copy: SD 1.5's would be +1.7 GB).
   MORE accurate than the direct kernels in fp32 (each output sums C terms, not 9C; 0.30-0.55x the max error vs fp64 in numpy; `Conv_Winograd3x3_AtLeastAsAccurateAsDirect`
