@@ -348,6 +348,14 @@ Gate: an fp64 CPU reference test where Winograd's error must be <= the direct co
 RUN 88 (RTX 4070, 16/0): Conv_Winograd3x3_AtLeastAsAccurateAsDirect green on WebGPU / CUDA / OpenCL (max and RMS error vs fp64 <= direct's). Bench (direct large
 conv vs Winograd, SD shapes, one dispatch chain each): WebGPU 320^2@96 4.42 -> 2.60 ms (1.70x), 640@48 9.59 -> 3.22 (2.98x), 1280@24 6.71 -> 2.69 (2.49x);
 CUDA portable 2.35 / 2.11 / 2.48x; OpenCL 1.88 / 1.72 / 2.05x. Winograd vs direct 2.4-4.2e-6 relative. Default ON in the browser; desktop off for now.
+MEASURED on the 2060 (Lore, 5.8.65-local.6 + ILGPU 5.4.72, AOT, Chrome, SD 1.5 768 b1): unetprofile 839.6 -> 684.2 ms GPU (-18.5%; the 3x3 convs ~342 -> ~187 ms,
+1.8x: batched GEMM 147.3, weight transform 21.8, input 7.1, output 5.2); steady calls 841-845 -> 684-695 ms; KSampler 39.2-39.4 -> 33.4-33.6 s (-5.8 s, both arms
+carrying the first-call regression below); pictures max 1 (8-bit) on 0.6% of pixels, each arm deterministic. No OOM (12 GB card). BUT the VAE decode 4.6 -> 10.2 s:
+one-piece scratch per larger VAE conv (128ch@768^2 = 1.2 GB) with every old one retired until Dispose. Fixed (uncommitted, run 89 pending): 256 MB cap, tiles
+in chunks (bitwise = one piece), geometric growth. Next lever after that: fuse the weight transform (21.8 ms a call) into the GEMM's A load, or keep U when memory allows.
+REGRESSION in ILGPU 5.4.72 (not ML): the store never records embedded-shader hits and the warm-up skips embedded shaders, so the GroupSize = 256 heavy kernels'
+pipelines are built in the queue again (UNet call 1 read 5.7-6.0 s, CLIP 4.0-4.3 s). Data fixes it in 5.4.73 (used embedded shaders recorded source-free and
+prebuilt next visit). ML 5.8.65 waits for it.
 
 ## Hardware reach (12-08, Lore's RTX 2060 = Turing sm_75)
 
