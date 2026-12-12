@@ -358,6 +358,19 @@ REGRESSION in ILGPU 5.4.72 (not ML): the store never records embedded-shader hit
 pipelines are built in the queue again (UNet call 1 read 5.7-6.0 s, CLIP 4.0-4.3 s). Data fixes it in 5.4.73 (used embedded shaders recorded source-free and
 prebuilt next visit). ML 5.8.65 waits for it.
 
+## 12-12: the VAE decoder (Lore, 2060 Chrome, AOT)
+
+local.7 (Winograd, ILGPU 5.4.73): first-call stall gone (call 1 1.17-1.20 s), KSampler 28.1 s (34.2 off). VAE profile (?vaets=1): Winograd wins 683 ms GPU, but
+one FusedAttentionPerQueryRegisterF32Impl dispatch (the mid-block self-attention, 9,216 tokens, one 512-wide head) was 1,358 ms = 54% of the decode's GPU time.
+Memory (GPU counters, 12 GB card): the VAE's pool holds ~6 GB at 768^2 and never shrinks (a once-a-prompt model never reaches planned reuse), so the card ran at
+11.8 GB from the first decode on, in both modes. Fixes (1afc57b6, 4110e15c): Kernels.GemmAttention (plain attention at widths % 64 as blocked GEMMs), Winograd
+64 MB chunks + a 256 MB weight cap, ReleaseWorkingMemory (session AND executor) frees the conv scratch; SpawnGen calls Vae.Executor.ReleaseWorkingMemory()
+after each decode.
+local.9 (+ ILGPU 5.4.74-local.1): VAE GPU 2,506 -> 1,214 ms (attention 1,358 -> 56 ms: RegBlockedLarge 49.2 + softmax 6.6); decode node 4.2 s (timestamps on),
+2.7 s for a second decode; KSampler 28.1 s. Data's deferred pipeline builds (5.4.74, true first visit, every Chrome GPU cache deleted): UNet call 1 7.55 ->
+3.62 s, KSampler 34.5 -> 30.6 s; warm visit no regression. OPEN: ReleaseWorkingMemory reports 8 GB freed but the card stays at ~11.7 GB on local.9 (ML 5.8.64
++ ILGPU 5.4.72: 5.0 GB); deferral off too. Bisect (Lore): ML 5.8.64 on 5.4.74-local.1. Re-gate run 94 green (8380/0/809).
+
 ## Hardware reach (12-08, Lore's RTX 2060 = Turing sm_75)
 
 Every tensor-core path we have (MmaGemm, MmaAttention, its exact form) gates on CudaCaps.TensorCores = sm_80: they emit mma m16n8k16 (bf16, or f16

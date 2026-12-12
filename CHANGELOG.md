@@ -8,6 +8,7 @@ Notable changes per release. Pre-stable; API will change between preview drops.
   multiple of 64, >= 1M query-key pairs a head): per head, kT once, then per chunk of query rows (scores <= 64 MB) q kT on the register-blocked matmul, a
   group-per-row softmax with the scale inside, and scores v. An SD 1.5 VAE decoder's 9,216-token 512-wide mid-block attention was ONE 1,358 ms per-query dispatch on
   an RTX 2060 in Chrome (54% of the decode's GPU time; Lore). The same fp32 attention in another sum order; `AttnOp_FusedAttention_GemmRoute_MatchesCPU`.
+  Measured (Lore, 2060): the VAE decode's GPU time 2,506 -> 1,214 ms (the attention 1,358 -> 56 ms).
 - **Winograd memory**: input/output chunks capped at 64 MB (`WinogradScratchMaxBytes`), the transformed weights at 256 MB (`WinogradWeightScratchMaxBytes`); and
   `InferenceSession.ReleaseWorkingMemory()` now also frees the session's Winograd / split-K scratch (`Conv2DKernel.ReleaseScratch`). For a once-a-prompt model
   (an SD VAE decoder: ~6 GB of pooled 768^2 activations kept on a 12 GB card, Lore), call `ReleaseWorkingMemory()` after its run.
