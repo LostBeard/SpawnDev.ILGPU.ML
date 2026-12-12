@@ -295,6 +295,7 @@ Self-contained projects under [`Examples/`](Examples/README.md), each runnable w
 |---|---|
 | [Demo and model status](Docs/DEMO_AND_MODEL_STATUS.md) | What is verified, partial or work in progress, with evidence |
 | [Operators](Docs/operators.md) | ONNX operator support and implementation tiers |
+| [Browser performance](Docs/browser-performance.md) | Shader store and warm-up, precompiled kernels, page yields, memory between prompts, kernel-route switches |
 | [TRELLIS.2](Docs/trellis2.md) | Text and image to 3D: pipeline, API, browser design, numbers |
 | [FLUX 3 Image Klein](Docs/flux3.md) / [FLUX.2 klein](Docs/flux2.md) | Image generation and reference editing |
 | [Training](Docs/training.md) | LoRA fine-tuning of GGUF language models, adapters at inference, the gates, speed |
