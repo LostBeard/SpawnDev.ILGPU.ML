@@ -408,6 +408,9 @@ MEASURED (Lore, 2060 Chrome AOT, 5.8.66-local.1 = packed attention + SiLU on ILG
 2,158 -> 1,246 (-43%); Transpose 16.8 -> 7.6 ms (184 -> 56), TmPack / TmScale / TmUnpack gone, Sigmoid gone (SiLU 2.4 ms / 47), Scale 369 -> 113 dispatches;
 steady call 683 -> 655 ms; KSampler 28.10 -> 27.47 s; pictures max 1 (8-bit) on 0.07% of pixels. First call 1.30 -> ~1.78 s (host-side run +0.4 s): split pending
 (deferral on 5.4.74 vs the first-call weight packing). The first AOT publish failed to boot: a stale AOT object in the worktree's obj (clean publish boots).
+SPLIT (Lore): deferral costs ~0.15 s of a warm call 1 (3 pipelines nothing prebuilt; Data's 5.4.75 records dispatched group sizes so the warm-up prebuilds them);
+the rest was FuseAttentionPackedProjections' O(n^2) node scans inside call 1 (SD compiles at the first run: dynamic shapes): fixed with a consumer index
+(CUDA first call 7.86 -> 6.12 s, below 5.8.65's 6.45). GEGLU fused too (FuseGeGLU, 16 in SD; Slices 34 -> 2): SD UNet 1,024 -> 641 nodes.
 
 ## Hardware reach (12-08, Lore's RTX 2060 = Turing sm_75)
 

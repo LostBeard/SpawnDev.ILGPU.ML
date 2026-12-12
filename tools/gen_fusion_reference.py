@@ -196,3 +196,39 @@ amod = helper.make_model(ag, opset_imports=[helper.make_opsetid("", 17)])
 amod.ir_version = 8
 save("sd_attention", amod, {"XA": rng.standard_normal((2, 36, 80)).astype(np.float32), "XB": rng.standard_normal((2, 20, 48)).astype(np.float32),
                             "EB": rng.standard_normal((2, 7, 24)).astype(np.float32)})
+# ── geglu: diffusers' GEGLU as torch exports it (GraphOptimizer.FuseGeGLU): proj = Add(bias, MatMul(x, W)); h, gate = chunk(2) as two Slices whose bounds come
+# from Shape(proj) (Gather [-1], Add 1, Div 2, Mul 1 / Mul 2: the SD 1.5 export's own constants); torch's erf-GELU on gate; Mul(h, gelu). Block A (2F = 24) fuses;
+# block B is the same but its gelu is ALSO a graph output (a second consumer) and must stay.
+def geglu(nodes, inits, p, x, cin, width, out):
+    inits += [numpy_helper.from_array((rng.standard_normal((cin, width)) * 0.5).astype(np.float32), p + "W"),
+              numpy_helper.from_array((rng.standard_normal(width) * 0.1).astype(np.float32), p + "b")]
+    def const(name, arr):
+        nodes.append(helper.make_node("Constant", [], [p + name], value=numpy_helper.from_array(np.asarray(arr), p + name + "_v")))
+        return p + name
+    nodes += [helper.make_node("MatMul", [x, p + "W"], [p + "mm"]), helper.make_node("Add", [p + "b", p + "mm"], [p + "proj"]),
+              helper.make_node("Shape", [p + "proj"], [p + "sh"]),
+              helper.make_node("Gather", [p + "sh", const("ax", np.array([-1], dtype=np.int64))], [p + "n"], axis=0),
+              helper.make_node("Add", [p + "n", const("c1", np.array([1], dtype=np.int64))], [p + "n1"]),
+              helper.make_node("Div", [p + "n1", const("c2", np.array([2], dtype=np.int64))], [p + "hf"]),
+              helper.make_node("Mul", [p + "hf", const("c3", np.array([1], dtype=np.int64))], [p + "e0"]),
+              helper.make_node("Slice", [p + "proj", const("z", np.array([0], dtype=np.int64)), p + "e0", p + "ax"], [p + "h"]),
+              helper.make_node("Mul", [p + "hf", const("c4", np.array([2], dtype=np.int64))], [p + "e1"]),
+              helper.make_node("Slice", [p + "proj", p + "e0", p + "e1", p + "ax"], [p + "g"]),
+              helper.make_node("Div", [p + "g", const("s2", np.array(1.4142135381698608, dtype=np.float32))], [p + "gd"]),
+              helper.make_node("Erf", [p + "gd"], [p + "ge"]),
+              helper.make_node("Add", [p + "ge", const("one", np.array(1.0, dtype=np.float32))], [p + "ga"]),
+              helper.make_node("Mul", [p + "g", p + "ga"], [p + "gm"]),
+              helper.make_node("Mul", [p + "gm", const("half", np.array(0.5, dtype=np.float32))], [p + "gelu"]),
+              helper.make_node("Mul", [p + "h", p + "gelu"], [out])]
+
+nodes, inits = [], []
+geglu(nodes, inits, "a_", "X", 16, 24, "YA")
+geglu(nodes, inits, "b_", "X", 16, 24, "YB")
+gg = helper.make_graph(nodes, "geglu", [helper.make_tensor_value_info("X", TensorProto.FLOAT, [2, 10, 16])],
+                       [helper.make_tensor_value_info("YA", TensorProto.FLOAT, [2, 10, 12]), helper.make_tensor_value_info("YB", TensorProto.FLOAT, [2, 10, 12]),
+                        helper.make_tensor_value_info("b_gelu", TensorProto.FLOAT, [2, 10, 12])],
+                       initializer=inits)
+gmod = helper.make_model(gg, opset_imports=[helper.make_opsetid("", 17)])
+gmod.ir_version = 8
+xg = (rng.standard_normal((2, 10, 16)) * 2).astype(np.float32)
+save("geglu", gmod, {"X": xg})

@@ -279,6 +279,63 @@ public class SwiGLUOperator(OperatorRegistry reg) : IOnnxOperator
     }
 }
 
+/// <summary>
+/// GeGLU (diffusers' GEGLU feed-forward): x [.., 2F] -> x[.., :F] * gelu(x[.., F:]) in ONE kernel (GraphOptimizer.FuseGeGLU: torch's chunk(2) as two Slices with
+/// shape-derived bounds, the erf-Gelu and the Mul; 12-12, the SD 1.5 UNet's 16 feed-forwards: Slice 9.5 + GELU 3.3 ms a 768 call on an RTX 2060). The gate
+/// uses ElementWiseKernels.GELUImpl's expression and multiplies the first half by it, as Gelu then Mul did.
+/// </summary>
+public class GeGLUOperator(OperatorRegistry reg) : IOnnxOperator
+{
+    public string OpType => "GeGLU";
+    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
+    {
+        var o = (int[])inputs[0].Clone();
+        o[^1] /= 2;
+        return new[] { o };
+    }
+    public void Execute(OnnxOpContext ctx)
+    {
+        var x = ctx.Inputs[0];
+        int twoF = x.Shape[^1];
+        if (twoF % 2 != 0) throw new InvalidOperationException($"GeGLU needs an even last dimension, got {twoF}");
+        _k ??= reg.Accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(GeGLUImpl);
+        _k(ctx.Outputs[0].ElementCount, x.Data, ctx.Outputs[0].Data, twoF / 2);
+    }
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>? _k;
+    private static void GeGLUImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int F)
+    {
+        int r = idx / F, j = idx - r * F;
+        long b = (long)r * 2 * F;
+        float a = input[b + j];
+        float x = input[b + F + j];
+        float g;
+        if (x > 10f) g = x;
+        else if (x < -10f) g = 0f;
+        else
+        {
+            // ElementWiseKernels.GELUImpl, verbatim
+            const float INV_SQRT2 = 0.7071067811865475f;
+            float z = x * INV_SQRT2;
+            float az = z < 0f ? -z : z;
+            const float p = 0.3275911f;
+            const float a1 = 0.254829592f;
+            const float a2 = -0.284496736f;
+            const float a3 = 1.421413741f;
+            const float a4 = -1.453152027f;
+            const float a5 = 1.061405429f;
+            float t = 1f / (1f + p * az);
+            float t2 = t * t;
+            float t3 = t2 * t;
+            float t4 = t3 * t;
+            float t5 = t4 * t;
+            float erfAbs = 1f - (a1 * t + a2 * t2 + a3 * t3 + a4 * t4 + a5 * t5) * MathF.Exp(-az * az);
+            float erf = z < 0f ? -erfAbs : erfAbs;
+            g = 0.5f * x * (1f + erf);
+        }
+        output[idx] = a * g;
+    }
+}
+
 public class LeakyReluOperator(OperatorRegistry reg) : IOnnxOperator
 {
     public string OpType => "LeakyRelu";

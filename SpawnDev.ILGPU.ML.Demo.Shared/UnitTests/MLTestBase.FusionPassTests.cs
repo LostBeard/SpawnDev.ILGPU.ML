@@ -145,6 +145,18 @@ public abstract partial class MLTestBase
              : !ops.Contains("FusedAttention") ? "no FusedAttention"
              : null, tolerance: 1e-4);
 
+    /// <summary>
+    /// diffusers' GEGLU as torch exports it (chunk(2) as two Slices with shape-derived bounds, erf-GELU on the second half, Mul) fuses into one GeGLU
+    /// (GraphOptimizer.FuseGeGLU: the SD 1.5 UNet's 16 feed-forwards); the same chain whose gelu is also a graph output stays. Matches onnxruntime; bit-identical to
+    /// the unfused Gelu + Mul (checked with ML_OPT_SKIP=geglu on the CPU accelerator, 12-12).
+    /// </summary>
+    [TestMethod(Timeout = 180000)]
+    public async Task Fusion_GeGLU_MatchesOnnxRuntime() => await FusionFixture("geglu",
+        ops => GraphOptimizer.LastGeGLUFused != 1 ? $"FuseGeGLU claimed {GraphOptimizer.LastGeGLUFused} chains, want 1"
+             : !ops.Contains("GeGLU") ? "no GeGLU"
+             : !ops.Contains("Gelu") ? "the chain whose gelu is a graph output was fused"
+             : null);
+
     [TestMethod(Timeout = 180000)]
     public async Task Fusion_GroupNorm_MatchesOnnxRuntime() => await FusionFixture("group_norm",
         ops => ops.Contains("InstanceNormalization") || !ops.Contains("GroupNormalization")

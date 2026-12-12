@@ -97,6 +97,9 @@ public static class GraphOptimizer
         // the SiLU kernel computes x * sigmoid(x) with the Sigmoid kernel's own expression. NOT folded into a FusedLinear epilogue (its SiLU is v / (1 + exp(-v)),
         // other bits).
         LastSiLUFused = skip.Contains("silu") ? 0 : FuseSiLU(optimized);
+        // Pass 3b5: torch's chunk(2) GEGLU (two Slices of x with shape-derived bounds, Gelu on the second half, Mul) -> ONE GeGLU. After FuseErfGelu (it needs the
+        // Gelu node), before FuseLinearLayers. See FuseGeGLU.
+        LastGeGLUFused = skip.Contains("geglu") ? 0 : FuseGeGLU(optimized);
 
         int fusedLinear = skip.Contains("linear") ? 0 : FuseLinearLayers(optimized);
 
@@ -399,11 +402,19 @@ public static class GraphOptimizer
             var nodes = graph.Nodes;
             var producer = new Dictionary<string, int>(StringComparer.Ordinal);
             var consumers = new Dictionary<string, int>(StringComparer.Ordinal);
+            var consumerIdx = new Dictionary<string, List<int>>(StringComparer.Ordinal);   // tensor -> the nodes reading it (one index an iteration: the scans were O(n^2) a module)
             for (int i = 0; i < nodes.Count; i++)
             {
                 foreach (var o in nodes[i].Outputs) if (!string.IsNullOrEmpty(o)) producer[o] = i;
-                foreach (var inp in nodes[i].Inputs) if (!string.IsNullOrEmpty(inp)) consumers[inp] = consumers.GetValueOrDefault(inp, 0) + 1;
+                foreach (var inp in nodes[i].Inputs)
+                {
+                    if (string.IsNullOrEmpty(inp)) continue;
+                    consumers[inp] = consumers.GetValueOrDefault(inp, 0) + 1;
+                    if (!consumerIdx.TryGetValue(inp, out var cl)) consumerIdx[inp] = cl = new List<int>();
+                    if (cl.Count == 0 || cl[^1] != i) cl.Add(i);
+                }
             }
+            List<int> ReadersOf(string n) => consumerIdx.TryGetValue(n, out var cl) ? cl : new List<int>();
             int Prod(string n) => !string.IsNullOrEmpty(n) && producer.TryGetValue(n, out var j) ? j : -1;
             bool Sole(string n) => consumers.GetValueOrDefault(n, 0) == 1 && !graphOutputs.Contains(n);
             // one real consumer; any others are Shape nodes (their chains die with the rewrite: checked below)
@@ -411,11 +422,10 @@ public static class GraphOptimizer
             {
                 if (graphOutputs.Contains(n)) return false;
                 int real = 0;
-                for (int j = 0; j < nodes.Count; j++)
-                    if (nodes[j].Inputs.Contains(n) && nodes[j].OpType != "Shape") real++;
+                foreach (var j in ReadersOf(n)) if (nodes[j].OpType != "Shape") real++;
                 return real == 1;
             }
-            int ConsumerOf(string n) { for (int j = 0; j < nodes.Count; j++) if (nodes[j].Inputs.Contains(n) && nodes[j].OpType != "Shape") return j; return -1; }
+            int ConsumerOf(string n) { foreach (var j in ReadersOf(n)) if (nodes[j].OpType != "Shape") return j; return -1; }
             bool ConstIs(string n, double v)
             {
                 if (string.IsNullOrEmpty(n)) return false;
@@ -588,8 +598,8 @@ public static class GraphOptimizer
                 {
                     var t = frontier.Dequeue();
                     if (!seenF.Add(t)) continue;
-                    for (int j = 0; j < nodes.Count; j++)
-                        if (j != fi && !remove.Contains(j) && nodes[j].Inputs.Contains(t))
+                    foreach (var j in ReadersOf(t))
+                        if (j != fi && !remove.Contains(j))
                         {
                             if (liveNodes.Contains(j)) { needsRemoved = true; break; }
                             remove.Add(j);
@@ -624,6 +634,120 @@ public static class GraphOptimizer
                 break;   // indices moved: rebuild the maps
             }
         }
+        return fused;
+    }
+
+    /// <summary>How many GEGLU chains the last FuseGeGLU run claimed.</summary>
+    public static int LastGeGLUFused;
+
+    /// <summary>
+    /// diffusers' GEGLU as torch exports it: h, gate = x.chunk(2, -1) becomes Slice(x, 0, H, -1) and Slice(x, H, E, -1) with H and E computed from Shape(x)
+    /// (Gather the same axis -1, Add, Div, Mul), then Mul(h, Gelu(gate)). Becomes ONE GeGLU(x) when the bounds are PROVED to be the two halves: x's last dimension
+    /// N is known from its producer (the bias of an Add, or a MatMul's weight), and H and E evaluate (int64 arithmetic) to N / 2 and >= N. Every intermediate has
+    /// one consumer; the shape arithmetic is left for EliminateDeadNodes (it reads x, which stays). 12-12: the SD 1.5 UNet's 16 feed-forwards.
+    /// </summary>
+    private static int FuseGeGLU(ModelGraph graph)
+    {
+        int fused = 0;
+        var graphOutputs = new HashSet<string>(graph.Outputs.Select(o => o.Name), StringComparer.Ordinal);
+        var nodes = graph.Nodes;
+        var producer = new Dictionary<string, int>(StringComparer.Ordinal);
+        var consumers = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (int i = 0; i < nodes.Count; i++)
+        {
+            foreach (var o in nodes[i].Outputs) if (!string.IsNullOrEmpty(o)) producer[o] = i;
+            foreach (var inp in nodes[i].Inputs) if (!string.IsNullOrEmpty(inp)) consumers[inp] = consumers.GetValueOrDefault(inp, 0) + 1;
+        }
+        int Prod(string n) => !string.IsNullOrEmpty(n) && producer.TryGetValue(n, out var j) ? j : -1;
+        bool Sole(string n) => consumers.GetValueOrDefault(n, 0) == 1 && !graphOutputs.Contains(n);
+        long? ConstL(string n)
+        {
+            if (string.IsNullOrEmpty(n)) return null;
+            if (graph.ConstantData != null && graph.ConstantData.TryGetValue(n, out var c) && c.Length == 1) return c[0];
+            return null;
+        }
+        // the last dimension of x from its producer
+        long? LastDim(string x)
+        {
+            int pi = Prod(x);
+            if (pi < 0) return null;
+            var pn = nodes[pi];
+            if (pn.OpType == "Add" && pn.Inputs.Count == 2)
+                foreach (var inp in pn.Inputs)
+                    if (graph.Initializers.TryGetValue(inp, out var bs) && bs.Length == 1) return bs[0];
+            if (pn.OpType == "MatMul" && pn.Inputs.Count == 2 && graph.Initializers.TryGetValue(pn.Inputs[1], out var ws) && ws.Length == 2) return ws[1];
+            return null;
+        }
+        // int64 evaluation of the bound arithmetic: constants, Gather(Shape(x), -1) = N, and Add / Sub / Mul / Div of evaluable values
+        long? Eval(string n, string x, long N, int depth = 0)
+        {
+            if (depth > 8) return null;
+            var c = ConstL(n);
+            if (c != null) return c;
+            int pi = Prod(n);
+            if (pi < 0) return null;
+            var pn = nodes[pi];
+            if (pn.OpType == "Gather" && pn.Inputs.Count == 2 && ConstL(pn.Inputs[1]) == -1)
+            {
+                int si = Prod(pn.Inputs[0]);
+                return si >= 0 && nodes[si].OpType == "Shape" && nodes[si].Inputs.Count >= 1 && nodes[si].Inputs[0] == x ? N : null;
+            }
+            if (pn.OpType is "Add" or "Sub" or "Mul" or "Div" && pn.Inputs.Count == 2)
+            {
+                var a = Eval(pn.Inputs[0], x, N, depth + 1); var b = Eval(pn.Inputs[1], x, N, depth + 1);
+                if (a == null || b == null) return null;
+                return pn.OpType switch
+                {
+                    "Add" => a + b,
+                    "Sub" => a - b,
+                    "Mul" => a * b,
+                    _ => b == 0 ? null : a / b,
+                };
+            }
+            if (pn.OpType == "Cast" && pn.Inputs.Count == 1) return Eval(pn.Inputs[0], x, N, depth + 1);
+            return null;
+        }
+        bool AxisLastUnitStep(GraphNode sl)
+            => sl.Inputs.Count >= 4 && ConstL(sl.Inputs[3]) == -1 && (sl.Inputs.Count < 5 || string.IsNullOrEmpty(sl.Inputs[4]) || ConstL(sl.Inputs[4]) == 1);
+
+        var remove = new HashSet<int>();
+        for (int mi = 0; mi < nodes.Count; mi++)
+        {
+            var m = nodes[mi];
+            if (m.OpType != "Mul" || m.Inputs.Count != 2 || m.Outputs.Count != 1 || remove.Contains(mi)) continue;
+            int gi = -1, ai = -1;
+            for (int slot = 0; slot < 2 && gi < 0; slot++)
+            {
+                int g = Prod(m.Inputs[slot]), a = Prod(m.Inputs[1 - slot]);
+                if (g >= 0 && a >= 0 && nodes[g].OpType == "Gelu" && nodes[a].OpType == "Slice") { gi = g; ai = a; }
+            }
+            if (gi < 0) continue;
+            var gelu = nodes[gi]; var sA = nodes[ai];
+            if (gelu.Inputs.Count != 1 || !Sole(gelu.Outputs[0]) || !Sole(sA.Outputs[0])) continue;
+            int bi = Prod(gelu.Inputs[0]);
+            if (bi < 0 || nodes[bi].OpType != "Slice" || !Sole(gelu.Inputs[0])) continue;
+            var sB = nodes[bi];
+            string x = sA.Inputs[0];
+            if (sB.Inputs[0] != x || !AxisLastUnitStep(sA) || !AxisLastUnitStep(sB)) continue;
+            if (ConstL(sA.Inputs[1]) != 0 || sA.Inputs[2] != sB.Inputs[1]) continue;
+            var N = LastDim(x);
+            if (N == null || N.Value % 2 != 0) continue;
+            var half = Eval(sA.Inputs[2], x, N.Value);
+            var end = Eval(sB.Inputs[2], x, N.Value);
+            if (half != N.Value / 2 || end == null || end.Value < N.Value) continue;
+
+            nodes[mi] = new GraphNode
+            {
+                OpType = "GeGLU",
+                Inputs = new List<string> { x },
+                Outputs = new List<string> { m.Outputs[0] },
+                Attributes = new Dictionary<string, JsonElement>(),
+            };
+            if (OptTrace) Console.WriteLine($"[GraphOptimizer] geglu: {x} [{N}] -> {m.Outputs[0]}");
+            remove.Add(ai); remove.Add(bi); remove.Add(gi);
+            fused++;
+        }
+        foreach (var idx in remove.OrderByDescending(v => v)) nodes.RemoveAt(idx);
         return fused;
     }
 

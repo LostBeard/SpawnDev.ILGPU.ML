@@ -52,7 +52,7 @@ public class OperatorRegistry : IDisposable
         "ConstantOfShape", "Conv", "ConvInteger", "ConvTranspose", "Cos", "Cosh", "CumSum", "DFT",
         "DeformConv", "DepthToSpace", "DequantizeLinear", "Det", "Div", "Dropout", "DynamicQuantizeLinear", "Einsum",
         "Elu", "Equal", "Erf", "Exp", "Expand", "EyeLike", "Flatten", "Floor",
-        "FusedAtan2", "FusedAttention", "FusedInstanceNorm", "FusedLinear", "FusedScaledMatMul", "GRU", "Gather", "GatherElements", "GatherND", "Gelu", "Gemm",
+        "FusedAtan2", "FusedAttention", "FusedInstanceNorm", "FusedLinear", "FusedScaledMatMul", "GRU", "Gather", "GatherElements", "GatherND", "Gelu", "GeGLU", "Gemm",
         "GlobalAveragePool", "GlobalLpPool", "GlobalMaxPool", "Greater", "GreaterOrEqual", "GridSample", "GroupNormalization", "HammingWindow",
         "HannWindow", "HardSigmoid", "HardSwish", "Hardmax", "Identity", "If", "ImageDecoder", "InstanceNormalization",
         "IsInf", "IsNaN", "LRN", "LSTM", "LayerNormalization", "LeakyRelu", "Less", "LessOrEqual",
@@ -311,6 +311,7 @@ public class OperatorRegistry : IDisposable
         Register(new ShapeOperator(this));
         Register(new SiLUOperator(this));
         Register(new SwiGLUOperator(this));
+        Register(new GeGLUOperator(this));
         Register(new LeakyReluOperator(this));
         Register(new ExpandOperator(this));
         Register(new TileOperator(this));

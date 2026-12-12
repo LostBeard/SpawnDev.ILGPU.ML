@@ -4,6 +4,12 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **GEGLU fuses into one `GeGLU`** (`GraphOptimizer.FuseGeGLU`, `ML_OPT_SKIP=geglu`): diffusers' feed-forward gate as torch exports it (chunk(2) as two
+  Slices with shape-derived bounds, erf-GELU, Mul) when the bounds are proved to be the two halves (int64 evaluation from the projection's width). The SD 1.5
+  UNet's 16; bit-identical to the unfused Gelu + Mul (CPU accelerator, `ML_OPT_SKIP=geglu` A/B). `Fusion_GeGLU_MatchesOnnxRuntime`.
+- `FuseAttentionPackedProjections` indexes consumers once an iteration: SD's graph is optimized inside the FIRST run (dynamic input shapes), and the pass's
+  per-question node scans had added ~1.4 s to SD's first CUDA call (6.45 -> 7.86 s; now 6.12 s with all three new fusions).
+
 - **Packed-projection attention** (`GraphOptimizer.FuseAttentionPackedProjections`, `ML_OPT_SKIP=attnpack`): the diffusers / SD UNet attention as torch exports
   it (per-head Reshape + Transpose of to_q / to_k / to_v, torch's sqrt(1/sqrt(D)) pre-scale, the output Transpose + Reshape back) becomes ONE `FusedAttention`
   that owns its projections: the weights packed once ([C, 3C] self, [C, 2C] k | v cross), one GEMM, and the tiled / width flash kernels read q / k / v
