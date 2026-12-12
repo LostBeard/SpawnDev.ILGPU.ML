@@ -16,23 +16,33 @@ public partial class Conv2DKernel
     /// multiplies). Browser on; desktop off (CUDA's SD convs take the tensor cores). Settable (A/B).
     /// </summary>
     public static bool UseWinograd3x3 = OperatingSystem.IsBrowser();
+    /// <summary>
+    /// The largest Winograd scratch buffer, in bytes (256 MB). The tiles run in chunks so the transformed input and products stay under it (an SD VAE decoder's
+    /// 128-channel 768^2 conv would need 1.2 GB in one piece); a conv whose transformed weights alone exceed it runs on the direct kernel. Settable (tests).
+    /// </summary>
+    public static long WinogradScratchMaxBytes = 256L << 20;
     /// <summary>3x3 convolutions that ran as Winograd (tests).</summary>
     public long WinogradCalls { get; private set; }
 
     private MemoryBuffer1D<float, Stride1D.Dense>? _wgU, _wgV, _wgM;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _wgWeightTransform;
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int, int, int>? _wgInputTransform;
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int, int>? _wgOutputTransform;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int, int, int, int>? _wgInputTransform;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int, int, int>? _wgOutputTransform;
+    /// <summary>Winograd tile chunks dispatched (tests: a capped scratch must split the tiles).</summary>
+    public long WinogradChunks { get; private set; }
     private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>? _wgGemm;
 
     // grows a scratch only when no capture is recording (a capture's plan cannot allocate); a replaced buffer may still be read by queued work: freed on Dispose
-    private bool WinogradScratch(ref MemoryBuffer1D<float, Stride1D.Dense>? buf, long need)
+    // grows geometrically (at least double, at most the cap): a run of ever-larger convs (an SD VAE decoder, 96^2 -> 768^2) retires a few buffers, not one a conv
+    // (Lore, 12-11: one-piece scratch for each larger VAE conv, every old one held until Dispose: the decode ran 10.2 s vs 4.6 s direct)
+    private bool WinogradScratch(ref MemoryBuffer1D<float, Stride1D.Dense>? buf, long need, long capElems)
     {
         if (buf != null && buf.Length >= need) return true;
         if (Graph.GraphExecutor.SuppressDrains) return false;
         if (need * sizeof(float) > _accelerator.MaxBufferLengthInBytes) return false;
+        long size = Math.Max(need, Math.Min(capElems, 2 * (buf?.Length ?? 0)));
         if (buf != null) _retiredSplitScratch.Add(buf);
-        buf = _accelerator.Allocate1D<float>(Math.Max(need, 1 << 16));
+        buf = _accelerator.Allocate1D<float>(Math.Max(size, 1 << 16));
         return true;
     }
 
@@ -42,25 +52,36 @@ public partial class Conv2DKernel
     {
         int tilesH = (outH + 1) >> 1, tilesW = (outW + 1) >> 1;
         long T = (long)batch * tilesH * tilesW;
-        long needU = 16L * outC * inC, needV = 16L * inC * T, needM = 16L * outC * T;
-        if (needU > int.MaxValue || needV > int.MaxValue || needM > int.MaxValue || (long)outC * T > int.MaxValue || (long)inC * T > int.MaxValue) return false;
-        if (!WinogradScratch(ref _wgU, needU) || !WinogradScratch(ref _wgV, needV) || !WinogradScratch(ref _wgM, needM)) return false;
+        long capElems = Math.Min(WinogradScratchMaxBytes, _accelerator.MaxBufferLengthInBytes) / sizeof(float);
+        long needU = 16L * outC * inC;
+        if (needU > capElems || needU > int.MaxValue) return false;
+        // tiles a chunk: V [16][C][Tc] and M [16][O][Tc] under the cap; a multiple of the GEMM's 128-wide tile unless one chunk takes them all
+        long perTile = 16L * Math.Max(inC, outC);
+        long tc = Math.Min(T, capElems / perTile);
+        if (tc < T) tc -= tc % LgTile;
+        if (tc < 1) return false;
+        if (!WinogradScratch(ref _wgU, needU, capElems) || !WinogradScratch(ref _wgV, 16L * inC * tc, capElems) || !WinogradScratch(ref _wgM, 16L * outC * tc, capElems)) return false;
         var U = _wgU!.View.SubView(0, needU);
-        var V = _wgV!.View.SubView(0, needV);
-        var M = _wgM!.View.SubView(0, needM);
-        int t = (int)T;
 
         _wgWeightTransform ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(WinogradWeightTransformImpl);
-        _wgInputTransform ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int, int, int>(WinogradInputTransformImpl);
-        _wgOutputTransform ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int, int>(WinogradOutputTransformImpl);
+        _wgInputTransform ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int, int, int, int>(WinogradInputTransformImpl);
+        _wgOutputTransform ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int, int, int>(WinogradOutputTransformImpl);
         _wgGemm ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(
             global::SpawnDev.ILGPU.ML.Kernels.RegisterBlockedMatMul.RegBlockedLargeBatchedImpl, LargeSpec);
 
         _wgWeightTransform(outC * inC, weight, U, outC, inC);
-        _wgInputTransform(inC * t, input, V, inC, inH, inW, tilesH, tilesW, t, (padTop << 16) | padLeft);
-        int tilesM = (outC + LgTile - 1) / LgTile, tilesN = (t + LgTile - 1) / LgTile;
-        _wgGemm(new KernelConfig(new Index2D(tilesM * tilesN, 16), new Index2D(RbBlock * RbBlock, 1)), U, V, M, outC, inC, t, tilesN);
-        _wgOutputTransform(outC * t, M, bias, output, outC, t, tilesH, tilesW, (outH << 16) | outW, activation);
+        int tilesM = (outC + LgTile - 1) / LgTile;
+        for (long t0 = 0; t0 < T; t0 += tc)
+        {
+            int tn = (int)Math.Min(tc, T - t0);
+            var V = _wgV!.View.SubView(0, 16L * inC * tn);
+            var M = _wgM!.View.SubView(0, 16L * outC * tn);
+            _wgInputTransform(inC * tn, input, V, inC, inH, inW, tilesH, tilesW, tn, (int)t0, (padTop << 16) | padLeft);
+            int tilesN = (tn + LgTile - 1) / LgTile;
+            _wgGemm(new KernelConfig(new Index2D(tilesM * tilesN, 16), new Index2D(RbBlock * RbBlock, 1)), U, V, M, outC, inC, tn, tilesN);
+            _wgOutputTransform(outC * tn, M, bias, output, outC, tn, (int)t0, tilesH, tilesW, (outH << 16) | outW, activation);
+            WinogradChunks++;
+        }
         WinogradCalls++;
         return true;
     }
@@ -85,11 +106,11 @@ public partial class Conv2DKernel
     }
 
     // V[comp][c][t] = (B^T d B)[comp] over the 4 x 4 input tile at (2 ty - padTop, 2 tx - padLeft) (zero outside the image = the conv's zero padding);
-    // B^T = [[1, 0, -1, 0], [0, 1, 1, 0], [0, -1, 1, 0], [0, 1, 0, -1]]; i = c * T + t, t = (b * tilesH + ty) * tilesW + tx
+    // B^T = [[1, 0, -1, 0], [0, 1, 1, 0], [0, -1, 1, 0], [0, 1, 0, -1]]; i = c * T + tl over this chunk's T tiles, tile t = tBase + tl = (b * tilesH + ty) * tilesW + tx
     private static void WinogradInputTransformImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> V,
-        int C, int inH, int inW, int tilesH, int tilesW, int T, int padTL)
+        int C, int inH, int inW, int tilesH, int tilesW, int T, int tBase, int padTL)
     {
-        int c = i / T, t = i - c * T;
+        int c = i / T, t = tBase + (i - c * T);
         int tilesHW = tilesH * tilesW;
         int b = t / tilesHW, r = t - b * tilesHW, ty = r / tilesW, tx = r - ty * tilesW;
         int iy0 = 2 * ty - (padTL >> 16), ix0 = 2 * tx - (padTL & 0xFFFF);
@@ -118,11 +139,11 @@ public partial class Conv2DKernel
         V[12 * plane + o] = s30 - s32; V[13 * plane + o] = s31 + s32; V[14 * plane + o] = s32 - s31; V[15 * plane + o] = s31 - s33;
     }
 
-    // y = act(A^T m A + bias) for the 2 x 2 output tile; A^T = [[1, 1, 1, 0], [0, 1, -1, -1]]; i = o * T + t
+    // y = act(A^T m A + bias) for the 2 x 2 output tile; A^T = [[1, 1, 1, 0], [0, 1, -1, -1]]; i = o * T + tl over this chunk's T tiles, tile t = tBase + tl
     private static void WinogradOutputTransformImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> M, ArrayView1D<float, Stride1D.Dense> bias, ArrayView1D<float, Stride1D.Dense> yv,
-        int O, int T, int tilesH, int tilesW, int outHW, int act)
+        int O, int T, int tBase, int tilesH, int tilesW, int outHW, int act)
     {
-        int oc = i / T, t = i - oc * T;
+        int oc = i / T, t = tBase + (i - oc * T);
         long plane = (long)O * T;
         long o = i;
         float m00 = M[o], m01 = M[plane + o], m02 = M[2 * plane + o], m03 = M[3 * plane + o];

@@ -352,7 +352,8 @@ MEASURED on the 2060 (Lore, 5.8.65-local.6 + ILGPU 5.4.72, AOT, Chrome, SD 1.5 7
 1.8x: batched GEMM 147.3, weight transform 21.8, input 7.1, output 5.2); steady calls 841-845 -> 684-695 ms; KSampler 39.2-39.4 -> 33.4-33.6 s (-5.8 s, both arms
 carrying the first-call regression below); pictures max 1 (8-bit) on 0.6% of pixels, each arm deterministic. No OOM (12 GB card). BUT the VAE decode 4.6 -> 10.2 s:
 one-piece scratch per larger VAE conv (128ch@768^2 = 1.2 GB) with every old one retired until Dispose. Fixed (uncommitted, run 89 pending): 256 MB cap, tiles
-in chunks (bitwise = one piece), geometric growth. Next lever after that: fuse the weight transform (21.8 ms a call) into the GEMM's A load, or keep U when memory allows.
+in chunks (bitwise = one piece), geometric growth (COMMITTED after run 90). 12^2 (run 89, RTX 4070): Winograd 2.62x the direct conv on WebGPU, 2.49x CUDA, 1.95x
+OpenCL: small N does not hurt it much. Next lever after that: fuse the weight transform (21.8 ms a call) into the GEMM's A load, or keep U when memory allows.
 REGRESSION in ILGPU 5.4.72 (not ML): the store never records embedded-shader hits and the warm-up skips embedded shaders, so the GroupSize = 256 heavy kernels'
 pipelines are built in the queue again (UNet call 1 read 5.7-6.0 s, CLIP 4.0-4.3 s). Data fixes it in 5.4.73 (used embedded shaders recorded source-free and
 prebuilt next visit). ML 5.8.65 waits for it.

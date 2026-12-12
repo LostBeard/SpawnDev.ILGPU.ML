@@ -59,7 +59,7 @@ public abstract partial class MLTestBase
         using var lin = new Kernels.FusedLinearKernel(accelerator);
         int savedC = Conv2DKernel.LargeTileMinGroups, savedL = Kernels.FusedLinearKernel.LargeTileMinGroups;
         Conv2DKernel.LargeTileMinGroups = 0; Kernels.FusedLinearKernel.LargeTileMinGroups = 0;
-        var shapes = new (int InC, int OutC, int H)[] { (320, 320, 96), (640, 640, 48), (1280, 1280, 24) };
+        var shapes = new (int InC, int OutC, int H)[] { (320, 320, 96), (640, 640, 48), (1280, 1280, 24), (1280, 1280, 12) };   // 12^2: Winograd's small-N case (36 tiles in a 128-wide GEMM tile)
         var rng = new Random(9);
         var lines = new List<string>();
         try
