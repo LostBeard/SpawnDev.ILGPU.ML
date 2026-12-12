@@ -1327,7 +1327,12 @@ public class GraphExecutor : IDisposable
     /// trigger the under-pressure reclaim - <c>createBuffer</c> never throws synchronously, the GPU
     /// process just dies. Pending dispatches are flushed first so nothing in flight is destroyed.
     /// </summary>
-    public long ReleaseWorkingMemory() => _pool.ReleaseFreeBuffers();
+    public long ReleaseWorkingMemory()
+    {
+        long freed = _pool.ReleaseFreeBuffers();               // submits (browser) / waits for (desktop) the pending work before it frees
+        freed += _registry?.Conv2D.ReleaseScratch() ?? 0;      // the Winograd / split-K scratch (12-12: SpawnGen releases its SD VAE executor after each decode)
+        return freed;
+    }
 
     /// <summary>Quantized weight byte buffers on GPU (Q4_0, Q8_0, etc.)
     /// for fused dequantization during MatMul.</summary>
