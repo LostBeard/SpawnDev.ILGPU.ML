@@ -85,7 +85,25 @@ These use `OperatorInputReader.Require` (sync readback on desktop; throws if unr
 | `SimplifiedLayerNormalization` | ORT contrib ≈ RMSNorm + optional bias. |
 | `LayerNormalization` | Mean-centered — not interchangeable with the above. |
 
-Internal (not ONNX / not ORT contrib): `FusedAttention`, `FusedLinear`, `FusedScaledMatMul`, `RoPE`, `ShortConv`, `GatedDeltaNet`, `AddRMSNorm`, `SiLU`, `SwiGLU`, etc. These do **not** satisfy inspector checks for ORT names like `Attention` or `RotaryEmbedding`.
+Internal (not ONNX / not ORT contrib): `FusedAttention`, `FusedLinear`, `FusedScaledMatMul`, `RoPE`, `ShortConv`, `GatedDeltaNet`, `AddRMSNorm`, `SiLU`, `SwiGLU`, `GeGLU`, etc. These do **not** satisfy inspector checks for ORT names like `Attention` or `RotaryEmbedding`.
+
+### Graph fusions (`GraphOptimizer`)
+
+ONNX graphs are rewritten before they run (`InferenceSession` with optimization on, the default). Each pass below changes what executes, never the result
+beyond float rounding (the ones marked bit-identical give the same bits). A graph with dynamic input shapes is optimized inside its first run.
+`ML_OPT_SKIP=<pass>[,<pass>..]` skips passes (desktop: environment variable) and `ML_OPT_TRACE=1` prints each rewrite (and why a candidate was skipped).
+
+| Pass (`ML_OPT_SKIP` name) | Matches | Becomes |
+|---|---|---|
+| `FuseErfGelu` (`gelu`) | torch's exact GELU: Div(sqrt 2), Erf, Add 1, Mul, Mul 0.5 | `Gelu` (then folds into a preceding `FusedLinear`) |
+| `FuseGroupNorm` (`groupnorm`) | torch's GroupNorm export (Reshape, InstanceNormalization, Reshape, Mul, Add) | `GroupNormalization` |
+| `FuseSiLU` (`silu`) | Mul(x, Sigmoid(x)), either operand order, the Sigmoid read only there | `SiLU`, bit-identical |
+| `FuseGeGLU` (`geglu`) | diffusers' GEGLU: chunk(2) as two Slices with shape-derived bounds (proved to be the two halves from the projection's width), Gelu on the second half, Mul | `GeGLU`, bit-identical |
+| `FuseLinearLayers` (`linear`) | MatMul + bias Add (+ Relu / Gelu / Sigmoid / Tanh) | `FusedLinear` |
+| `FuseAttention` (`attention`, also `ML_NO_ATTN_FUSION=1`) | decomposed attention (Q·Kᵀ, scale, Softmax, ·V; MatMul and Einsum forms) | `FusedAttention` |
+| `FuseAttentionPackedProjections` (`attnpack`) | a `FusedAttention` fed by per-head Reshape + Transpose of plain to_q / to_k / to_v MatMuls (torch's sqrt(1/sqrt(D)) pre-scale proved node by node), output Transpose + Reshape back: the diffusers / SD UNet form | one `FusedAttention` (layout `tm_qkv_proj` / `tm_q_kv_proj`) that packs the projection weights once, runs one GEMM and reads q / k / v token-major in place |
+
+On SD 1.5's ONNX UNet these took a call from 1,024 to 641 executed nodes (12-12; RTX 2060 in Chrome: 682 -> 650 ms GPU a 768 call, dispatches -43%).
 
 ---
 

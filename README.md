@@ -247,6 +247,7 @@ Measured on an RTX 4070 12 GB, models cached. Full methodology and the other num
 | One idea to a narrated three-shot story, 10.7 s of video | Chrome, WebGPU | 4.3 min | [video.md](Docs/video.md) |
 | Wan 2.2, 640x352, 17 frames, 50 steps | CUDA | 75 s, 54 s with MagCache | [video.md](Docs/video.md) |
 | Stable Diffusion 1.5, one 1024 px UNet step | CUDA | 606 ms, 294 ms with ToDo | [stable-diffusion.md](Docs/stable-diffusion.md) |
+| Stable Diffusion 1.5 (ONNX), 768 px, 20 steps, on an RTX 2060 | Chrome, WebGPU, AOT build | about 28 s (SpawnGen, live); the first UNet call 1.2 s | [CHANGELOG 5.8.65](CHANGELOG.md) |
 | Auto-rig a character (SkinTokens) | CUDA | about 6 s | [rigging.md](Docs/rigging.md) |
 | LoRA training step, llama3.1:8b Q4_K_M, 1,600 tokens | CUDA | 1.78 s (4.53 s on an RTX 2060) | [training.md](Docs/training.md) |
 | LLM decode, qwen3:1.7b Q8_0, short prompt | Chrome, WebGPU | 166 tok/s | [CHANGELOG 5.8.6](CHANGELOG.md) |
