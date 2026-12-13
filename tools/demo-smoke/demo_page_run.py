@@ -4,6 +4,8 @@ Why this exists (2026-11-27): the live /video demo was released without being dr
 and every interrupted attempt downloaded its multi-GB file again from byte 0 while the earlier attempt's bytes stayed on disk, until his OS drive was
 nearly full. No unit test runs a demo page's own default path. ML CLAUDE.md: every page with a default action of its own needs a driver before its
 deploy is done; PAGES below is that list (video, generate, image-to-3d, text-gen, ai-chat).
+After a Pages deploy run verify_pages_assets.py FIRST: Pages once served a third of _framework as 0 bytes (12-13) and a profile holding the
+previous build passes regardless.
 
     python demo_page_run.py --profile F:/_ml_demo_profile --url https://lostbeard.github.io/SpawnDev.ILGPU.ML/generate --log run.jsonl --kill-after-gb 1
 
