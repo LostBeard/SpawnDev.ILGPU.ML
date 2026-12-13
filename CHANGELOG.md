@@ -4,6 +4,15 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
+- **FIX: LTX two-pass clips in the browser came out as a flat grid in bands of frames** (TJ 12-13: 1024x768 x 257 with upscale, Chrome; CUDA clean).
+  `SparseKernels.ConvTaps`' browser-only row chunks (a command buffer per 2^37 flops, the GPU watchdog) sliced the neighbour table at `taps` ints a row, but
+  every gather kernel reads `nbr[m * 27 + tap]` (`SparseKernels.NbrStride`). A 27-tap convolution was unaffected; the latent upsampler's 9-tap conv (10,395 rows,
+  chunks of 7,281) read past chunk 1's slice from row 2,427 (garbage: latent frames 8-22) and chunk 2 convolved the wrong voxels until its slice ran out
+  (a displaced picture in 23-26, garbage from 27). Now sliced at the row stride. Any browser `ConvTaps` with fewer than 27 taps past one chunk was exposed
+  (ONNX fp16-weight convs through `Conv2DGemm` above ~683^2 at 128 channels); `SdKernels.Conv` chunks itself correctly first. Found with the new per-frame
+  stats (`[LtxStats] upscaled`: frames 8-22 / 27+ at half the spread). Tests: `ConvTaps_BrowserChunks_9And27Taps_MatchOneCall` (browser chunks == one call,
+  float64 reference; red-checked: fails at row 26 with the old slice), `Ltx_LatentUpsampler_257Frames_FramesUniform` (TJ's size, every stage's frames uniform;
+  failed on WebGPU before the fix, run 110), `Ltx_FirstPass_257Frames_KeepsEveryFrame`, `Ltx_Upscale_257Frames_NoGridFrames` (the whole clip, Lore's grid score).
 - **LTX two-pass output at the requested size** (`LtxRequest.ResizeToRequest`, default true; `LtxVae.ResizeTo`): the official `LTXMultiScalePipeline` resizes the second
   pass's frames to the request (`F.interpolate` bilinear, align_corners false, no antialias, on the clamped 0..1 frames); we returned the second-pass size (TJ asked for
   1024x768 and got 1344x960). Fused into every result form's frame kernel on the device (`FrameRgbaResized`, `ChunkFramesNhwc01Resized`, `FramePlanesResized`).
