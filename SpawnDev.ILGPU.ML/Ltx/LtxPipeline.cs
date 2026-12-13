@@ -121,10 +121,17 @@ public sealed class LtxRequest
     /// <summary>
     /// The distilled model's multi-scale recipe (configs/ltxv-2b-0.9.8-distilled.yaml): a first pass at 2/3 of <see cref="Width"/> x <see cref="Height"/> (times 0.6666666, rounded
     /// down to multiples of 32, as the official code), the x2 latent upscaler with AdaIN, and a second pass at twice the first-pass size with <see cref="SecondPassSigmas"/>, then the
-    /// decode. The video comes out at the second-pass size (896x576 for 704x480: 480 x 0.6666666 floors to 319, then 288; the official script then resizes the frames to the request). Conditions must be given as
+    /// decode. The second pass runs at twice the first-pass size (896x576 for 704x480: 480 x 0.6666666 floors to 319, then 288); with <see cref="ResizeToRequest"/> (the default) the frames
+    /// are then resized to <see cref="Width"/> x <see cref="Height"/> as the official script does. Conditions must be given as
     /// <see cref="LtxCondition.Rgb"/> (each pass resizes them); the noise overrides are not used.
     /// </summary>
     public bool Upscale { get; init; }
+    /// <summary>
+    /// With <see cref="Upscale"/>: resize the decoded frames from the second-pass size to <see cref="Width"/> x <see cref="Height"/> on the device, the official LTXMultiScalePipeline's last
+    /// step (F.interpolate bilinear, align_corners false, no antialias, on the clamped 0..1 frames; then each result form's own rounding: <see cref="Ltx.RgbaRounding.Truncate01"/> is the
+    /// official script's uint8 save). Default true (12-13: TJ asked for 1024x768 and got the second pass's 1344x960). False: the frames stay at the second-pass size.
+    /// </summary>
+    public bool ResizeToRequest { get; init; } = true;
     /// <summary>The second pass's sigmas; null = the recipe's (0.9094, 0.7250, 0.4219).</summary>
     public float[]? SecondPassSigmas { get; init; }
     /// <summary>The upscaler's AdaIN blend (each channel's statistics moved to the first pass's): 1 in the recipe.</summary>
@@ -202,6 +209,38 @@ public sealed class LtxPipeline : IDisposable
 
     /// <summary>Test hook of the conditioned sampler: (step, the DiT's token-major input [tokens, 128], its prediction) after each step's forward; valid only during the call.</summary>
     public Action<int, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? StepTap { get; set; }
+
+    /// <summary>
+    /// Diagnostics: after every denoising step and after the x2 upscaler, one console line <c>[LtxStats]</c> with each latent frame's mean and its spatial standard deviation,
+    /// both averaged over the 128 channels (a frame that lost its picture shows a deviation near 0). Computed on the device; two floats a channel and frame come back.
+    /// 12-13: TJ's 1024x768 x 257 upscale clip came out as a constant grid in bands of whole latent frames; this says at which step and in which frames a run goes wrong.
+    /// Off by default; env LTX_FRAME_STATS=1 turns it on for new pipelines.
+    /// </summary>
+    public bool LatentFrameStats { get; set; } = Environment.GetEnvironmentVariable("LTX_FRAME_STATS") == "1";
+    private LtxKernels? _statsKernels;
+
+    // x: [128, Fz, hw] channel-first, or token-major [extraTokens + Fz * hw, 128] (the conditioned sampler; its video tokens after the extras)
+    private async Task LogFrameStatsAsync(string what, ArrayView1D<float, Stride1D.Dense> x, int Fz, int hw, bool tokenMajor, int extraTokens)
+    {
+        var lk = _statsKernels ??= new LtxKernels(_acc);
+        int rows = 128 * Fz;
+        using var st = _acc.Allocate1D<float>(2L * rows);
+        using var am = _acc.Allocate1D<float>(rows); using var asd = _acc.Allocate1D<float>(rows);   // unread (affine off), but real buffers of the rows' size
+        if (!tokenMajor) lk.ChannelStats(x, st.View, am.View, asd.View, rows, hw, hw, 1, affine: false);   // row c * Fz + f = channel c of frame f: hw values in a run
+        else
+            for (int f = 0; f < Fz; f++)
+                lk.ChannelStats(x.SubView((long)(extraTokens + f * hw) * 128, (long)hw * 128), st.View.SubView((long)f * 256, 256), am.View, asd.View, 128, hw, 1, 128, affine: false);
+        var s = await st.View.CopyToHostAsync();
+        var sb = new System.Text.StringBuilder($"[LtxStats] {what} ({Fz} latent frames x {hw} tokens) frame:mean/sd");
+        for (int f = 0; f < Fz; f++)
+        {
+            double m = 0, d = 0;
+            for (int c = 0; c < 128; c++) { long r = tokenMajor ? (long)f * 128 + c : (long)c * Fz + f; m += s[2 * r]; d += s[2 * r + 1]; }
+            sb.Append($" {f}:{m / 128:F3}/{d / 128:F3}");
+        }
+        Console.WriteLine(sb.ToString());
+    }
+    private string StatsLabel => _pass.Length > 0 ? _pass : "denoise";
 
     /// <summary>The model repo the SpawnDev models host serves the exports from (https://models.spawndev.com/&lt;repo&gt;/resolve/main/&lt;file&gt;).</summary>
     public const string DefaultRepo = "LostBeard/LTX-Video-2B-0.9.8-distilled-ILGPU";
@@ -369,7 +408,7 @@ public sealed class LtxPipeline : IDisposable
         return await DecodeAsync(req, latent, Fz, h, w, progress, ct);
     }
 
-    private async Task<WanVideo> DecodeAsync(LtxRequest req, float[] latent, int Fz, int h, int w, IProgress<WanProgress>? progress, CancellationToken ct)
+    private async Task<WanVideo> DecodeAsync(LtxRequest req, float[] latent, int Fz, int h, int w, IProgress<WanProgress>? progress, CancellationToken ct, (int Width, int Height)? resize = null)
     {
         progress?.Report(new WanProgress("decode", 0, "loading the VAE"));
         LtxDecodePlan? plan;
@@ -377,7 +416,7 @@ public sealed class LtxPipeline : IDisposable
         byte[][]? rgba = null; IReadOnlyList<MemoryBuffer1D<float, Stride1D.Dense>>? deviceFrames = null; IReadOnlyList<MemoryBuffer1D<int, Stride1D.Dense>>? rgbaParts = null;
         var decodeNoise = req.DecodeNoiseScale != 0f ? Gaussian(latent.Length, req.Seed + 104729L) : null;
         using (var vw = await AcquireAsync(_paths.Vae, ct))
-        using (var vae = new LtxVae(_acc, vw.W))
+        using (var vae = new LtxVae(_acc, vw.W) { ResizeTo = resize })
         {
             progress?.Report(new WanProgress("decode", 0, "decoding the video"));
             if (req.DeviceRgbaFrames) rgbaParts = await vae.DecodeDeviceRgbaPartsAsync(latent, Fz, h, w, req.DecodeTimestep, req.DecodeNoiseScale, decodeNoise, req.RgbaRounding);
@@ -387,11 +426,13 @@ public sealed class LtxPipeline : IDisposable
             plan = vae.LastPlan;
         }
         progress?.Report(new WanProgress("decode", 1, $"done ({plan})"));
-        return new WanVideo { Data = video, FramesRgba = rgba, DeviceFrameParts = deviceFrames, DeviceRgbaParts = rgbaParts, Width = SpatialRatio * w, Height = SpatialRatio * h, Frames = TemporalRatio * (Fz - 1) + 1, Latent = latent };
+        return new WanVideo { Data = video, FramesRgba = rgba, DeviceFrameParts = deviceFrames, DeviceRgbaParts = rgbaParts, Width = resize?.Width ?? SpatialRatio * w, Height = resize?.Height ?? SpatialRatio * h,
+            Frames = TemporalRatio * (Fz - 1) + 1, Latent = latent };
     }
 
     // DeviceFrames: the decode reads the latent on the device (WanVideo.Latent stays null, as Wan's device run)
-    private async Task<WanVideo> DecodeDeviceLatentAsync(LtxRequest req, MemoryBuffer1D<float, Stride1D.Dense> latent, int Fz, int h, int w, IProgress<WanProgress>? progress, CancellationToken ct)
+    private async Task<WanVideo> DecodeDeviceLatentAsync(LtxRequest req, MemoryBuffer1D<float, Stride1D.Dense> latent, int Fz, int h, int w, IProgress<WanProgress>? progress, CancellationToken ct,
+        (int Width, int Height)? resize = null)
     {
         progress?.Report(new WanProgress("decode", 0, "loading the VAE"));
         var decodeNoise = req.DecodeNoiseScale != 0f ? Gaussian(latent.Length, req.Seed + 104729L) : null;
@@ -399,7 +440,7 @@ public sealed class LtxPipeline : IDisposable
         IReadOnlyList<MemoryBuffer1D<int, Stride1D.Dense>>? rgbaParts = null;
         LtxDecodePlan? plan;
         using (var vw = await AcquireAsync(_paths.Vae, ct))
-        using (var vae = new LtxVae(_acc, vw.W))
+        using (var vae = new LtxVae(_acc, vw.W) { ResizeTo = resize })
         {
             progress?.Report(new WanProgress("decode", 0, "decoding the video"));
             if (req.DeviceRgbaFrames) rgbaParts = await vae.DecodeDeviceRgbaPartsAsync(latent.View, Fz, h, w, req.DecodeTimestep, req.DecodeNoiseScale, decodeNoise, req.RgbaRounding);
@@ -407,7 +448,8 @@ public sealed class LtxPipeline : IDisposable
             plan = vae.LastPlan;
         }
         progress?.Report(new WanProgress("decode", 1, $"done ({plan})"));
-        return new WanVideo { Data = Array.Empty<float>(), DeviceFrameParts = frames, DeviceRgbaParts = rgbaParts, Width = SpatialRatio * w, Height = SpatialRatio * h, Frames = TemporalRatio * (Fz - 1) + 1 };
+        return new WanVideo { Data = Array.Empty<float>(), DeviceFrameParts = frames, DeviceRgbaParts = rgbaParts, Width = resize?.Width ?? SpatialRatio * w, Height = resize?.Height ?? SpatialRatio * h,
+            Frames = TemporalRatio * (Fz - 1) + 1 };
     }
 
     private static LtxRequest Pass(LtxRequest r, int width, int height, float[]? sigmas, float[]? latents, long seed, float[] embedding) => new()
@@ -436,6 +478,7 @@ public sealed class LtxPipeline : IDisposable
         {
             Report("upscale", 0, "x2 latent upscaler");
             up = await UpsampleLatentDeviceAsync(first.View, Fz, h1 / SpatialRatio, w1 / SpatialRatio, req.AdainFactor, ct);   // drained: the first latent may go
+            if (LatentFrameStats) await LogFrameStatsAsync("upscaled", up.View, Fz, 4 * (h1 / SpatialRatio) * (w1 / SpatialRatio), false, 0);
             Report("upscale", 1, "done");
         }
         var inner2 = progress == null ? null : new Progress<WanProgress>(p => progress.Report(p.Stage == "denoise" ? p with { Message = "second pass: " + p.Message } : p));
@@ -447,10 +490,11 @@ public sealed class LtxPipeline : IDisposable
             dl = await DenoiseDeviceCoreAsync(pass2, up.View, inner2, ct);
         }
         _pass = "";
+        (int Width, int Height)? resize = req.ResizeToRequest && (req.Width != 2 * w1 || req.Height != 2 * h1) ? (req.Width, req.Height) : null;   // the official script's last step
         using (dl)
         {
-            if (req.DeviceFrames || req.DeviceRgbaFrames) return await DecodeDeviceLatentAsync(req, dl, Fz, 2 * h1 / SpatialRatio, 2 * w1 / SpatialRatio, progress, ct);
-            return await DecodeAsync(req, await dl.View.CopyToHostAsync(), Fz, 2 * h1 / SpatialRatio, 2 * w1 / SpatialRatio, progress, ct);   // WanVideo.Latent: the host result keeps it
+            if (req.DeviceFrames || req.DeviceRgbaFrames) return await DecodeDeviceLatentAsync(req, dl, Fz, 2 * h1 / SpatialRatio, 2 * w1 / SpatialRatio, progress, ct, resize);
+            return await DecodeAsync(req, await dl.View.CopyToHostAsync(), Fz, 2 * h1 / SpatialRatio, 2 * w1 / SpatialRatio, progress, ct, resize);   // WanVideo.Latent: the host result keeps it
         }
     }
 
@@ -529,6 +573,7 @@ public sealed class LtxPipeline : IDisposable
             }
             if (PreviewRgba != null) await PreviewRgbaAsync(lat.View, v.View, Enumerable.Repeat(sigmas[s], Fz).ToArray(), h, w, N, 1, 0, s + 1, steps);   // channel-first [128, N]
             lk.Axpy(lat.View, v.View, sigmas[s + 1] - sigmas[s], noise.Length);
+            if (LatentFrameStats) await LogFrameStatsAsync($"{StatsLabel} step {s + 1}/{steps}", lat.View, Fz, h * w, false, 0);
             await _acc.SynchronizeAsync();                                               // one step at a time: the browser queue must not run ahead
             Report("denoise", (s + 1.0) / steps, $"step {s + 1} of {steps}");
         }
@@ -752,6 +797,7 @@ public sealed class LtxPipeline : IDisposable
                 foreach (var sg in sigmas) if (sg < cur - 1e-6f && sg > next) next = sg;          // the next lower sigma of the schedule (FlowMatchEulerDiscreteScheduler, per-token)
                 lk.Axpy(lat.View.SubView((long)r.Start * 128, (long)r.Count * 128), v.View.SubView((long)r.Start * 128, (long)r.Count * 128), next - cur, r.Count * 128);
             }
+            if (LatentFrameStats) await LogFrameStatsAsync($"{StatsLabel} step {s + 1}/{steps}", lat.View, Fz, hw, true, extraTokens);
             await _acc.SynchronizeAsync();
             Report("denoise", (s + 1.0) / steps, $"step {s + 1} of {steps}");
         }

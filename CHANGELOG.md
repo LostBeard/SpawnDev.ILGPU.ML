@@ -2,6 +2,19 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## Unreleased
+
+- **LTX two-pass output at the requested size** (`LtxRequest.ResizeToRequest`, default true; `LtxVae.ResizeTo`): the official `LTXMultiScalePipeline` resizes the second
+  pass's frames to the request (`F.interpolate` bilinear, align_corners false, no antialias, on the clamped 0..1 frames); we returned the second-pass size (TJ asked for
+  1024x768 and got 1344x960). Fused into every result form's frame kernel on the device (`FrameRgbaResized`, `ChunkFramesNhwc01Resized`, `FramePlanesResized`).
+  `Ltx_ResizeToRequest_MatchesTorchInterpolate` (vs torch 2.14's output), `Ltx_ResizeToRequest_FrontEnds_ChunksAndParts`.
+- **`LtxPipeline.LatentFrameStats`** (env `LTX_FRAME_STATS=1`): per-step and post-upscaler `[LtxStats]` console lines with each latent frame's mean and spatial deviation
+  (diagnosing TJ's 257-frame clip, whole latent frames flat).
+- **`Ltx_DiTSelfAttention_ProductionSize_MatchesHostReference`**: LTX's DiT self-attention at 10,395 and 41,580 tokens (32 x 64, packed qkv, the portable kernel's
+  query chunks) vs float64; chunked == one dispatch (runs 103/104: 4e-7 on WebGPU, CUDA, OpenCL).
+- **`Ltx_DiTLinear_ProductionSize_MatchesHostReference`**: LTX's qkv / feed-forward linears at 10,395 tokens (bf16 weights) vs float64 on rows at every browser row-chunk
+  edge; chunked == one call (runs 106/107: WebGPU 3.5e-6 with edges 4,081 / 5,446 / 8,162, OpenCL 3.5e-6, CUDA's bf16-activation path 6.2e-3).
+
 ## 5.8.66
 
 Release gate: all lanes 8401 passed, 0 failed (run 102, SpawnDev.ILGPU 5.4.74). SD 1.5 768 on an RTX 2060 in Chrome (Lore, 5.8.66-local.2): a 20-step run

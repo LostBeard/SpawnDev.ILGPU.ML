@@ -566,6 +566,85 @@ public sealed class LtxKernels
         _boxPlanes(3 * nF * nY * nX, src, dst, sF * sH * sW, (sf * sH + sy) * sW + sx, sH * sW, sW, dF * dH * dW, (df * dH + dy) * dW + dx, dH * dW, dW, nF, nY, nX);
     }
 
+    // ---- the final resize of the multi-scale recipe (12-13): the official LTXMultiScalePipeline runs F.interpolate(videos, size=(height, width), mode="bilinear",
+    // align_corners=False) (no antialias) on diffusers' postprocessed frames clamp(x * 0.5 + 0.5, 0, 1), then inference.py saves uint8(255 * x). These kernels resample the
+    // clamped 0..1 values of a decoded chunk [3, frames, sH, sW] in [-1, 1] straight into the frame forms (torch's CPU arithmetic order, float32).
+    private static float Clamp01(float v) { float q = (v + 1f) * 0.5f; return q < 0f ? 0f : (q > 1f ? 1f : q); }
+    // the bilinear value at output (y, x) of one channel-frame plane starting at `b` (scale = (float)in / out, torch's area_pixel_compute_source_index)
+    private static float Resample01(FV v, long b, int sH, int sW, int y, int x, float scY, float scX)
+    {
+        float ry = scY * (y + 0.5f) - 0.5f; if (ry < 0f) ry = 0f;
+        int y0 = (int)ry, yp = y0 < sH - 1 ? 1 : 0; float ly1 = ry - y0, ly0 = 1f - ly1;
+        float rx = scX * (x + 0.5f) - 0.5f; if (rx < 0f) rx = 0f;
+        int x0 = (int)rx, xp = x0 < sW - 1 ? 1 : 0; float lx1 = rx - x0, lx0 = 1f - lx1;
+        long r0 = b + (long)y0 * sW + x0, r1 = r0 + (long)yp * sW;
+        return ly0 * (lx0 * Clamp01(v[r0]) + lx1 * Clamp01(v[r0 + xp])) + ly1 * (lx0 * Clamp01(v[r1]) + lx1 * Clamp01(v[r1 + xp]));
+    }
+    private static int Byte01(float q, int truncate01)
+    {
+        if (truncate01 != 0) return (int)(255f * q);
+        int n = (int)MathF.Round(q * 255f);
+        return n < 0 ? 0 : (n > 255 ? 255 : n);
+    }
+
+    private Action<Index1D, FV, IV, int, int, int, int, int, float, float, int>? _frameRgbaResized;
+    private static void FrameRgbaResizedImpl(Index1D p, FV video, IV o, int frames, int sH, int sW, int frame, int oW, float scY, float scX, int truncate01)
+    {
+        int y = p / oW, x = p - y * oW;
+        long plane = (long)frames * sH * sW, b = (long)frame * sH * sW;
+        int r = Byte01(Resample01(video, b, sH, sW, y, x, scY, scX), truncate01);
+        int g = Byte01(Resample01(video, plane + b, sH, sW, y, x, scY, scX), truncate01);
+        int bl = Byte01(Resample01(video, 2 * plane + b, sH, sW, y, x, scY, scX), truncate01);
+        o[p] = r | (g << 8) | (bl << 16) | unchecked((int)0xFF000000);
+    }
+    /// <summary>
+    /// <see cref="FrameRgba"/> resized to <paramref name="oW"/> x <paramref name="oH"/>: bilinear (align_corners false, no antialias) over clamp((v + 1) / 2, 0, 1), then <paramref name="rounding"/>
+    /// on that value (<see cref="RgbaRounding.Truncate01"/> = (int)(255 x) as the official LTX script's uint8 save). The video is [3, <paramref name="frames"/>, sH, sW].
+    /// </summary>
+    public void FrameRgbaResized(FV video, IV o, int frames, int sH, int sW, int frame, int oH, int oW, RgbaRounding rounding = RgbaRounding.Round)
+    {
+        _frameRgbaResized ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, IV, int, int, int, int, int, float, float, int>(FrameRgbaResizedImpl);
+        _frameRgbaResized(oH * oW, video, o, frames, sH, sW, frame, oW, (float)sH / oH, (float)sW / oW, rounding == RgbaRounding.Truncate01 ? 1 : 0);
+    }
+
+    private Action<Index1D, FV, FV, int, int, int, int, int, int, int, float, float>? _chunkFramesNhwc01Resized;
+    private static void ChunkFramesNhwc01ResizedImpl(Index1D i, FV video, FV o, int srcFrames, int srcFirst, int sH, int sW, int oPixels, int oW, int dstFirst, float scY, float scX)
+    {
+        int c = i % 3, p = (i / 3) % oPixels, f = i / (3 * oPixels), y = p / oW, x = p - y * oW;
+        long b = ((long)c * srcFrames + srcFirst + f) * sH * sW;
+        o[((long)(dstFirst + f) * oPixels + p) * 3 + c] = Resample01(video, b, sH, sW, y, x, scY, scX);
+    }
+    /// <summary><see cref="ChunkFramesNhwc01"/> resized to <paramref name="oW"/> x <paramref name="oH"/> (bilinear over the clamped 0..1 values: the official recipe's final resize).</summary>
+    public void ChunkFramesNhwc01Resized(FV video, FV o, int srcFrames, int srcFirst, int count, int sH, int sW, int oH, int oW, int dstFirst)
+    {
+        _chunkFramesNhwc01Resized ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int, int, int, int, int, int, float, float>(ChunkFramesNhwc01ResizedImpl);
+        _chunkFramesNhwc01Resized(3 * count * oH * oW, video, o, srcFrames, srcFirst, sH, sW, oH * oW, oW, dstFirst, (float)sH / oH, (float)sW / oW);
+    }
+
+    private Action<Index1D, FV, FV, int, int, int, int, int, int, float, float>? _framePlanesResized;
+    private static void FramePlanesResizedImpl(Index1D i, FV video, FV o, int srcFrames, int frame, int sH, int sW, int oPixels, int oW, float scY, float scX)
+    {
+        int c = i / oPixels, p = i - c * oPixels, y = p / oW, x = p - y * oW;
+        o[i] = 2f * Resample01(video, ((long)c * srcFrames + frame) * sH * sW, sH, sW, y, x, scY, scX) - 1f;
+    }
+    /// <summary>One frame of a chunk [3, <paramref name="srcFrames"/>, sH, sW] in [-1, 1], resized (the official bilinear over the clamped 0..1 values), as planes [3, oH, oW] back in [-1, 1].</summary>
+    public void FramePlanesResized(FV video, FV o, int srcFrames, int frame, int sH, int sW, int oH, int oW)
+    {
+        _framePlanesResized ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int, int, int, int, int, float, float>(FramePlanesResizedImpl);
+        _framePlanesResized(3 * oH * oW, video, o, srcFrames, frame, sH, sW, oH * oW, oW, (float)sH / oH, (float)sW / oW);
+    }
+
+    /// <summary>The host twin of <see cref="Resample01"/> for a plane [sH, sW] in [-1, 1] (tests).</summary>
+    public static float Resample01Host(float[] v, long b, int sH, int sW, int y, int x, float scY, float scX)
+    {
+        float ry = scY * (y + 0.5f) - 0.5f; if (ry < 0f) ry = 0f;
+        int y0 = (int)ry, yp = y0 < sH - 1 ? 1 : 0; float ly1 = ry - y0, ly0 = 1f - ly1;
+        float rx = scX * (x + 0.5f) - 0.5f; if (rx < 0f) rx = 0f;
+        int x0 = (int)rx, xp = x0 < sW - 1 ? 1 : 0; float lx1 = rx - x0, lx0 = 1f - lx1;
+        long r0 = b + (long)y0 * sW + x0, r1 = r0 + (long)yp * sW;
+        return ly0 * (lx0 * Clamp01(v[r0]) + lx1 * Clamp01(v[r0 + xp])) + ly1 * (lx0 * Clamp01(v[r1]) + lx1 * Clamp01(v[r1 + xp]));
+    }
+
     /// <summary>The host twin of <see cref="FramesNhwc01"/>'s formula (tests compare the device frames with the host path through it).</summary>
     public static float ToImage01(float v) { float q = (v + 1f) * 0.5f; return q < 0f ? 0f : (q > 1f ? 1f : q); }
 

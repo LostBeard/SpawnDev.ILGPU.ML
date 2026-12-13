@@ -178,8 +178,15 @@ as the recipe does). A 704x480 clip of 97 frames is only 4,290 tokens, which is 
 **The two-pass recipe** (`LtxRequest.Upscale`, configs/ltxv-2b-0.9.8-distilled.yaml): a first pass at 2/3 of the size (side x 0.6666666, floored to a multiple of 32, as the
 official script), the x2 spatial latent upscaler (`LtxLatentUpsampler`: ltxv-spatial-upscaler-0.9.8, 3D convolutions to 512 channels, GroupNorm resblocks, a per-frame 2x2 pixel shuffle,
 then AdaIN to the first pass's per-channel statistics), and a second pass at twice the first-pass size from the upsampled latent re-noised to sigma 0.9094 (`LtxRequest.Latents`,
-sigmas 0.9094 / 0.7250 / 0.4219). 704x480 comes out at 896x576 (the official script then resizes the frames to the request). The prompt is encoded once; conditions are resized for
+sigmas 0.9094 / 0.7250 / 0.4219). The second pass of 704x480 runs at 896x576; `LtxRequest.ResizeToRequest` (default true) then resizes the decoded frames to the request on the
+device, as the official `LTXMultiScalePipeline` does: `F.interpolate(..., mode="bilinear", align_corners=False)` (no antialias) on the clamped 0..1 frames, then each result form's own
+rounding (`RgbaRounding.Truncate01` is the official script's `uint8(255 x)` save). The resize is fused into the frame kernels of every result form (`LtxVae.ResizeTo`;
+`Ltx_ResizeToRequest_MatchesTorchInterpolate` holds them to torch's own output); false keeps the second-pass size. The prompt is encoded once; conditions are resized for
 each pass. `UpsampleLatentAsync` and `DenoiseAsync` with `Latents` / `Sigmas` expose the stages.
+
+**Per-frame latent statistics** (`LtxPipeline.LatentFrameStats`, or env `LTX_FRAME_STATS=1` on the desktop): after every denoising step and after the upscaler, one console line
+`[LtxStats] <pass> step k/n (F latent frames x N tokens) frame:mean/sd ...` with each latent frame's channel-averaged mean and spatial standard deviation, computed on the device. A frame
+that lost its picture (12-13: TJ's 257-frame clip came out as a flat grid in bands of whole latent frames) shows a deviation near 0, and the step where it starts.
 
 **Conditioning** (diffusers' `LTXConditionPipeline`): `LtxRequest.Conditions` takes pictures or clips (`LtxCondition`: RGB bytes, scaled to cover the size and centre-cropped, or ready pixels;
 `FrameIndex`, `Strength`). `LtxCondition.Image(rgb, w, h)` at frame 0 is image to video: the VAE encoder (`LtxVaeEncoder`, the causal 3D encoder, 694M parameters, fp16) turns the picture into the

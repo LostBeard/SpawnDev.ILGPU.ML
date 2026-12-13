@@ -53,6 +53,12 @@ public sealed class LtxVae : IDisposable
     /// <summary>How the last decode ran (one pass or tiles, and the arithmetic behind the choice).</summary>
     public LtxDecodePlan? LastPlan { get; private set; }
 
+    /// <summary>
+    /// Resize every decoded frame to this size (null, or the decoded 32 w x 32 h: none) on the device, as the official multi-scale recipe does after its second pass
+    /// (LTXMultiScalePipeline: F.interpolate bilinear, align_corners false, on the clamped 0..1 frames). Applies to every result form; the decode itself is unchanged.
+    /// </summary>
+    public (int Width, int Height)? ResizeTo { get; set; }
+
     /// <summary>Test hook: decode with this plan instead of the automatic one (its start, tile counts and halos are used as given).</summary>
     internal LtxDecodePlan? PlanOverride { get; set; }
 
@@ -252,14 +258,14 @@ public sealed class LtxVae : IDisposable
     /// A clip of more than <see cref="Array.MaxLength"/> floats does not fit a .NET array: use <see cref="DecodeRgbaFramesAsync"/> or <see cref="DecodeDeviceFramePartsAsync(float[], int, int, int, float, float, float[])"/>.
     /// </summary>
     public Task<float[]> DecodeAsync(float[] z, int Fz, int h, int w, float timestep = 0.05f, float noiseScale = 0f, float[]? noise = null)
-        => _tiler.HostAsync(Fz, h, w, (sinkBytes, sink) => DecodeCoreAsync(z, null, Fz, h, w, timestep, noiseScale, noise, sinkBytes, sink));
+        => _tiler.HostAsync(Fz, h, w, (sinkBytes, sink) => DecodeCoreAsync(z, null, Fz, h, w, timestep, noiseScale, noise, sinkBytes, sink), ResizeTo);
 
     /// <summary>
     /// <see cref="DecodeAsync"/> to RGBA bytes, one array per frame (converted on the device and read back a frame at a time: no float array of the whole clip on the host).
     /// The conversion is <see cref="Wan.WanVideo.GetFrameRgba"/>'s: round((v + 1) * 127.5) clamped.
     /// </summary>
     public Task<byte[][]> DecodeRgbaFramesAsync(float[] z, int Fz, int h, int w, float timestep = 0.05f, float noiseScale = 0f, float[]? noise = null)
-        => _tiler.RgbaAsync(Fz, h, w, (sinkBytes, sink) => DecodeCoreAsync(z, null, Fz, h, w, timestep, noiseScale, noise, sinkBytes, sink));
+        => _tiler.RgbaAsync(Fz, h, w, (sinkBytes, sink) => DecodeCoreAsync(z, null, Fz, h, w, timestep, noiseScale, noise, sinkBytes, sink), ResizeTo);
 
     /// <summary>
     /// <see cref="DecodeAsync"/> into a device buffer the caller owns: frames [8 (Fz - 1) + 1, H, W, 3] channel-last in 0..1 = clamp((x + 1) / 2, 0, 1) (ComfyUI's IMAGE),
@@ -291,12 +297,12 @@ public sealed class LtxVae : IDisposable
     /// </summary>
     public Task<IReadOnlyList<MemoryBuffer1D<int, Stride1D.Dense>>> DecodeDeviceRgbaPartsAsync(float[] z, int Fz, int h, int w, float timestep = 0.05f, float noiseScale = 0f, float[]? noise = null,
         RgbaRounding rounding = RgbaRounding.Round)
-        => _tiler.RgbaPartsAsync(Fz, h, w, LtxDecodeTiling.Limit(_acc, MaxBufferBytes), (sinkBytes, sink) => DecodeCoreAsync(z, null, Fz, h, w, timestep, noiseScale, noise, sinkBytes, sink), RgbaFramesPerPart, rounding);
+        => _tiler.RgbaPartsAsync(Fz, h, w, LtxDecodeTiling.Limit(_acc, MaxBufferBytes), (sinkBytes, sink) => DecodeCoreAsync(z, null, Fz, h, w, timestep, noiseScale, noise, sinkBytes, sink), RgbaFramesPerPart, rounding, ResizeTo);
 
     /// <summary><see cref="DecodeDeviceRgbaPartsAsync(float[], int, int, int, float, float, float[])"/> from a device latent [128, Fz, h, w] (read, not modified): nothing crosses to the host.</summary>
     public Task<IReadOnlyList<MemoryBuffer1D<int, Stride1D.Dense>>> DecodeDeviceRgbaPartsAsync(FV z, int Fz, int h, int w, float timestep = 0.05f, float noiseScale = 0f, float[]? noise = null,
         RgbaRounding rounding = RgbaRounding.Round)
-        => _tiler.RgbaPartsAsync(Fz, h, w, LtxDecodeTiling.Limit(_acc, MaxBufferBytes), (sinkBytes, sink) => DecodeCoreAsync(null, z, Fz, h, w, timestep, noiseScale, noise, sinkBytes, sink), RgbaFramesPerPart, rounding);
+        => _tiler.RgbaPartsAsync(Fz, h, w, LtxDecodeTiling.Limit(_acc, MaxBufferBytes), (sinkBytes, sink) => DecodeCoreAsync(null, z, Fz, h, w, timestep, noiseScale, noise, sinkBytes, sink), RgbaFramesPerPart, rounding, ResizeTo);
 
     /// <summary>Tests: whole frames per RGBA part (at most what the buffer limit allows), so a small clip splits into several parts without limiting the decode's own buffers.</summary>
     internal int? RgbaFramesPerPart { get; set; }
@@ -309,7 +315,7 @@ public sealed class LtxVae : IDisposable
 
     private Task<IReadOnlyList<MemoryBuffer1D<float, Stride1D.Dense>>> Parts(float[]? z, FV? zDev, int Fz, int h, int w, float timestep, float noiseScale, float[]? noise, bool single)
         => _tiler.PartsAsync(Fz, h, w, LtxDecodeTiling.Limit(_acc, MaxBufferBytes), single, nameof(DecodeDeviceFramePartsAsync),
-            (sinkBytes, sink) => DecodeCoreAsync(z, zDev, Fz, h, w, timestep, noiseScale, noise, sinkBytes, sink));
+            (sinkBytes, sink) => DecodeCoreAsync(z, zDev, Fz, h, w, timestep, noiseScale, noise, sinkBytes, sink), ResizeTo);
 
     // ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     // The decode: one pass, or tiles (LtxDecodeTiling); `sink` receives the video in frame order as channel-first chunks [3, count, 32 h, 32 w]

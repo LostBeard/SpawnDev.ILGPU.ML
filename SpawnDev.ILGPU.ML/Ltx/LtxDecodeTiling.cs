@@ -84,29 +84,60 @@ internal sealed class LtxDecodeTiling
     // ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     // Front ends: the three result forms over a decode core (sinkBytes = the device memory the sink holds, so the plan counts it)
 
-    /// <summary>The video [3, F, 32 h, 32 w] as one host array (one pass: the read-back array itself; tiles: each chunk's planes read straight into place).</summary>
-    public async Task<float[]> HostAsync(int Fz, int h, int w, Func<long, Func<FV, int, int, Task>, Task> core)
+    /// <summary>
+    /// The output size of a decode resized to <paramref name="resize"/> (null or the decoded size: none): the official multi-scale recipe's final resize (see <see cref="LtxKernels.FrameRgbaResized"/>).
+    /// </summary>
+    private static (bool On, int H, int W) Out(int h, int w, (int Width, int Height)? resize)
     {
-        int frames = 8 * (Fz - 1) + 1, pixels = 32 * h * 32 * w;
+        if (resize is not { } r || (r.Width == 32 * w && r.Height == 32 * h)) return (false, 32 * h, 32 * w);
+        if (r.Width < 1 || r.Height < 1) throw new ArgumentException($"resize to {r.Width}x{r.Height}: both sides must be positive");
+        return (true, r.Height, r.Width);
+    }
+
+    /// <summary>
+    /// The video [3, F, 32 h, 32 w] as one host array (one pass: the read-back array itself; tiles: each chunk's planes read straight into place); with <paramref name="resize"/>, [3, F, H, W] at that size
+    /// (the recipe's bilinear over the clamped 0..1 frames, back in [-1, 1]), a frame at a time through one device frame.
+    /// </summary>
+    public async Task<float[]> HostAsync(int Fz, int h, int w, Func<long, Func<FV, int, int, Task>, Task> core, (int Width, int Height)? resize = null)
+    {
+        var (rs, oH, oW) = Out(h, w, resize);
+        int frames = 8 * (Fz - 1) + 1, pixels = oH * oW;
         long total = 3L * frames * pixels;
-        if (total > Array.MaxLength) throw new ArgumentException($"a {32 * w}x{32 * h} x {frames} clip is {total} floats, more than one .NET array holds: decode to RGBA frames or to device frame parts");
+        if (total > Array.MaxLength) throw new ArgumentException($"a {oW}x{oH} x {frames} clip is {total} floats, more than one .NET array holds: decode to RGBA frames or to device frame parts");
         float[]? result = null;
         long plane = (long)frames * pixels;
-        await core(0, async (video, first, count) =>
+        Buf? one = null;
+        try
         {
-            await _acc.SynchronizeAsync();
-            if (first == 0 && count == frames) { result = await video.CopyToHostAsync(); return; }
-            result ??= new float[total];
-            for (int c = 0; c < 3; c++)
-                await video.SubView((long)c * count * pixels, (long)count * pixels).CopyToHostAsync(result, c * plane + (long)first * pixels);
-        });
+            await core(rs ? 12L * pixels : 0, async (video, first, count) =>
+            {
+                await _acc.SynchronizeAsync();
+                if (rs)
+                {
+                    result ??= new float[total];
+                    one ??= _acc.Allocate1D<float>(3L * pixels);
+                    for (int f = 0; f < count; f++)
+                    {
+                        _lk.FramePlanesResized(video, one.View, count, f, 32 * h, 32 * w, oH, oW);
+                        for (int c = 0; c < 3; c++) await one.View.SubView((long)c * pixels, pixels).CopyToHostAsync(result, c * plane + (long)(first + f) * pixels);
+                    }
+                    return;
+                }
+                if (first == 0 && count == frames) { result = await video.CopyToHostAsync(); return; }
+                result ??= new float[total];
+                for (int c = 0; c < 3; c++)
+                    await video.SubView((long)c * count * pixels, (long)count * pixels).CopyToHostAsync(result, c * plane + (long)first * pixels);
+            });
+        }
+        finally { one?.Dispose(); }                                                                     // drained: its last frame was read back
         return result!;
     }
 
     /// <summary>RGBA bytes, one array per frame, converted on the device and read back a frame at a time (<see cref="Wan.WanVideo.GetFrameRgba"/>'s rounding).</summary>
-    public async Task<byte[][]> RgbaAsync(int Fz, int h, int w, Func<long, Func<FV, int, int, Task>, Task> core)
+    public async Task<byte[][]> RgbaAsync(int Fz, int h, int w, Func<long, Func<FV, int, int, Task>, Task> core, (int Width, int Height)? resize = null)
     {
-        int frames = 8 * (Fz - 1) + 1, pixels = 32 * h * 32 * w;
+        var (rs, oH, oW) = Out(h, w, resize);
+        int frames = 8 * (Fz - 1) + 1, pixels = oH * oW;
         var o = new byte[frames][];
         MemoryBuffer1D<int, Stride1D.Dense>? packed = null;
         try
@@ -116,7 +147,8 @@ internal sealed class LtxDecodeTiling
                 packed ??= _acc.Allocate1D<int>(pixels);
                 for (int f = 0; f < count; f++)
                 {
-                    _lk.FrameRgba(video, packed.View, count, pixels, f);
+                    if (rs) _lk.FrameRgbaResized(video, packed.View, count, 32 * h, 32 * w, f, oH, oW);
+                    else _lk.FrameRgba(video, packed.View, count, pixels, f);
                     var ints = await packed.View.CopyToHostAsync();
                     o[first + f] = new byte[pixels * 4];
                     Buffer.BlockCopy(ints, 0, o[first + f], 0, o[first + f].Length);
@@ -131,12 +163,13 @@ internal sealed class LtxDecodeTiling
     /// The frames [F, 32 h, 32 w, 3] in 0..1 (ComfyUI's IMAGE) on the device in consecutive buffers of whole frames within <paramref name="limit"/> each (one when the clip fits one);
     /// <paramref name="single"/> throws up front when it would take more than one.
     /// </summary>
-    public async Task<IReadOnlyList<Buf>> PartsAsync(int Fz, int h, int w, long limit, bool single, string partsApi, Func<long, Func<FV, int, int, Task>, Task> core)
+    public async Task<IReadOnlyList<Buf>> PartsAsync(int Fz, int h, int w, long limit, bool single, string partsApi, Func<long, Func<FV, int, int, Task>, Task> core, (int Width, int Height)? resize = null)
     {
-        int frames = 8 * (Fz - 1) + 1, pixels = 32 * h * 32 * w;
+        var (rs, oH, oW) = Out(h, w, resize);
+        int frames = 8 * (Fz - 1) + 1, pixels = oH * oW;
         int perPart = FramesPerDeviceBuffer(limit, pixels);
         if (single && perPart < frames)
-            throw new ArgumentException($"the {32 * w}x{32 * h} x {frames} frames ({12L * frames * pixels} bytes) are larger than one device buffer ({limit} bytes): use {partsApi}");
+            throw new ArgumentException($"the {oW}x{oH} x {frames} frames ({12L * frames * pixels} bytes) are larger than one device buffer ({limit} bytes): use {partsApi}");
         var parts = new List<Buf>();
         try
         {
@@ -147,7 +180,8 @@ internal sealed class LtxDecodeTiling
                     _temps.Trim();                                                                      // no idle activation beside the frames the caller keeps
                     parts.AddRange(AllocateFrameParts(_acc, frames, pixels, perPart));
                 }
-                WriteFrames(_lk, video, first, count, pixels, parts, perPart, frames);
+                if (rs) WriteFramesResized(_lk, video, first, count, 32 * h, 32 * w, oH, oW, parts, perPart);
+                else WriteFrames(_lk, video, first, count, pixels, parts, perPart, frames);
                 return Task.CompletedTask;
             });
             await _acc.SynchronizeAsync();                                                              // the decoded video went back to the pool: drain before the caller uses the frames
@@ -166,9 +200,11 @@ internal sealed class LtxDecodeTiling
     /// the sink holds 4 bytes a pixel instead of the float frames' 12, so the decode plan gets the difference (12-10: TJ's 1344x960 x 257 planned 3,080 tiles around 3.8 GB of float
     /// frames; 108 around 1.3 GB of RGBA).
     /// </summary>
-    public async Task<IReadOnlyList<MemoryBuffer1D<int, Stride1D.Dense>>> RgbaPartsAsync(int Fz, int h, int w, long limit, Func<long, Func<FV, int, int, Task>, Task> core, int? framesPerPart = null, RgbaRounding rounding = RgbaRounding.Round)
+    public async Task<IReadOnlyList<MemoryBuffer1D<int, Stride1D.Dense>>> RgbaPartsAsync(int Fz, int h, int w, long limit, Func<long, Func<FV, int, int, Task>, Task> core, int? framesPerPart = null, RgbaRounding rounding = RgbaRounding.Round,
+        (int Width, int Height)? resize = null)
     {
-        int frames = 8 * (Fz - 1) + 1, pixels = 32 * h * 32 * w;
+        var (rs, oH, oW) = Out(h, w, resize);
+        int frames = 8 * (Fz - 1) + 1, pixels = oH * oW;
         long perPartL = Math.Min(limit / 4, int.MaxValue) / pixels;
         if (perPartL < 1) throw new ArgumentException($"one {pixels}-pixel RGBA frame ({4L * pixels} bytes) is larger than the device's largest buffer ({limit} bytes)");
         int perPart = framesPerPart is int fp ? Math.Clamp(fp, 1, (int)perPartL) : (int)perPartL;
@@ -185,7 +221,9 @@ internal sealed class LtxDecodeTiling
                 for (int f = 0; f < count; f++)
                 {
                     int g = first + f, part = g / perPart, at = g - part * perPart;
-                    _lk.FrameRgba(video, parts[part].View.SubView((long)at * pixels, pixels), count, pixels, f, rounding);
+                    var dst = parts[part].View.SubView((long)at * pixels, pixels);
+                    if (rs) _lk.FrameRgbaResized(video, dst, count, 32 * h, 32 * w, f, oH, oW, rounding);
+                    else _lk.FrameRgba(video, dst, count, pixels, f, rounding);
                 }
                 return Task.CompletedTask;
             });
@@ -219,6 +257,17 @@ internal sealed class LtxDecodeTiling
         {
             int part = f / perPart, at = f - part * perPart, n = Math.Min(first + count - f, perPart - at);
             lk.ChunkFramesNhwc01(chunk, parts[part].View, count, f - first, n, pixels, at);
+            f += n;
+        }
+    }
+
+    /// <summary><see cref="WriteFrames"/> resized from <paramref name="sH"/> x <paramref name="sW"/> to the parts' <paramref name="oH"/> x <paramref name="oW"/> (the recipe's final bilinear resize).</summary>
+    public static void WriteFramesResized(LtxKernels lk, FV chunk, int first, int count, int sH, int sW, int oH, int oW, IReadOnlyList<Buf> parts, int perPart)
+    {
+        for (int f = first; f < first + count;)
+        {
+            int part = f / perPart, at = f - part * perPart, n = Math.Min(first + count - f, perPart - at);
+            lk.ChunkFramesNhwc01Resized(chunk, parts[part].View, count, f - first, n, sH, sW, oH, oW, at);
             f += n;
         }
     }
