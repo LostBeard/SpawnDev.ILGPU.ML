@@ -2,7 +2,12 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
-## Unreleased
+## 5.8.67
+
+Release gate: all lanes 8424 passed, 0 failed (run 114, SpawnDev.ILGPU 5.4.74). Verified in SpawnGen by Lore on 5.8.67-local.2: TJ's 1024x768 x 257 upscale
+clip in Chrome (RTX 2060) every latent frame uniform after the upscaler, 0 of 33 sampled frames grid, 257 frames at 1024x768 (19 min 40 s, was 22 min 28 s
+broken); the same on CUDA (0 grid frames); 10 of 10 large example variants on WebGPU (LTX, LTX i2v, SD-Turbo, SD 1.5, FLUX.2 / FLUX 3 Klein, LLM) passing with
+every sampled frame scored.
 
 - **FIX: LTX two-pass clips in the browser came out as a flat grid in bands of frames** (TJ 12-13: 1024x768 x 257 with upscale, Chrome; CUDA clean).
   `SparseKernels.ConvTaps`' browser-only row chunks (a command buffer per 2^37 flops, the GPU watchdog) sliced the neighbour table at `taps` ints a row, but
