@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>1.0.4</Version>
-		<PackageReleaseNotes>v1.0.4 - On SpawnDev.ILGPU.ML 5.8.56 (SpawnDev.ILGPU 5.4.63) and SpawnDev.WebTorrent 4.2.13 (tracker stats fixed; tracker-issued TURN credentials, opt-in). No changes in this package.</PackageReleaseNotes>
+		<Version>1.0.5</Version>
+		<PackageReleaseNotes>v1.0.5 - On SpawnDev.ILGPU.ML 5.8.67 and SpawnDev.WebTorrent 4.2.15 (SpawnDev.RTC 2.5.16 on ASP.NET Core 10.0.16: CVE-2026-136568, Microsoft.Extensions.Validation, no longer pulled in). No changes in this package.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>
@@ -37,7 +37,7 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<PackageReference Include="SpawnDev.WebTorrent" Version="4.2.13" />
+		<PackageReference Include="SpawnDev.WebTorrent" Version="4.2.15" />
 	</ItemGroup>
 
 	<ItemGroup>
