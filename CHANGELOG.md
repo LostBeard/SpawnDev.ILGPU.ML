@@ -2,6 +2,32 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## 5.8.70
+
+On SpawnDev.ILGPU 5.4.77 (5.4.76's shared-memory race fix + 5.4.77's Metal accuracy: on Apple GPUs WGSL let Metal regroup the accurate math's
+error-free transforms, so sin / cos lost up to 24 ulp, sinh(88.7) was NaN, cosh 53 ulp, pow 14 ulp; now guarded there, unchanged elsewhere).
+
+- **Correct on Apple GPUs (TJ's DAv3 Mac depth bug).** On a BrowserStack Mac (Apple Silicon, Chrome) DAv3's depth was uncorrelated with
+  onnxruntime (corr 0.04), and the 128 x 128 linear and the D40 flash attention were wrong. Cause (Data, ILGPU): threads wrote single floats
+  into shared tiles that the compute loop reads as 16-byte vectors, and in WGSL lanes of one vec4 written by different invocations race
+  (spec 8.5.1.3); Metal turned the lane stores into whole-vector read-modify-writes and lost writes. SpawnDev.ILGPU 5.4.76 scalar-backs any
+  such shared array on every GPU (correct everywhere).
+- **The hot kernels keep their 16-byte shared reads.** ML's large linear / matmul (`gen_linear_large.py`), large convs (`gen_conv2d_large.py`)
+  and the D40 register-blocked attention (`gen_tiled_attention.py`) now allocate their tiles as F4 and store WHOLE F4s (each thread loads 4
+  consecutive rows / channels / pixels / keys at one k), so 5.4.76 keeps array<vec4> for them. Same values in the same places, same sums in
+  the same order: bit-identical (FusedLinear_LargeTile_MatchesRegBlocked_BitForBit, ConvSmallTile_MatchesTheLargeTileKernel_BitForBit,
+  Sd_ConvExact_MatchesFloat64 on WebGPU, CUDA, OpenCL). The new load order also coalesces better: SD's D40 self-attention 15.6 -> 13.5 ms
+  (MathCost_MLHotPaths_Bench, RTX 4070 WebGPU); the large conv ~5 TFLOP/s on 5.4.76.
+- **The portable tiled GEMM has a WebGPU form of its own (VecW):** the DiT linears and the sparse / VAE convs. Its Vec form (16-byte reads of
+  both tiles) writes single lanes and is scalar-backed by 5.4.76+ on WebGPU (the DiT linear 12.5 -> 14.7 ms); a whole-F4 B tile cost CUDA
+  10-40%, so CUDA / OpenCL keep Vec and WebGPU takes VecW: A stored as whole F4s and read 16 bytes at a time, B scalar. RTX 4070 WebGPU: DiT
+  linear 4096 x 2048 -> 8192 12.52 ms (Vec 14.68; 5.4.75 12.45-12.59); SD VAE decoder convs sum 104 ms fp16 (Vec ~112), 117 ms with the low
+  halves (Vec ~124). Bit-identical (output hashes unchanged). `TiledGemm.EnableVecW` = the A/B switch.
+- Demo: every generated WGSL kernel with a scalar-backed shared array prints `[ScalarBacked] <kernel>: <reason>` (PMT_CONSOLE_LOG=ScalarBacked).
+- Release gate: all lanes 8440 passed, 0 failed (run 146, SpawnDev.ILGPU 5.4.77); the Apple set on a BrowserStack Mac 20/20 (run 143, 5.4.76).
+- Tests: Bench_LargeConv_VsLargeLinear_SameGemm fills its inputs on the device; Ltx_DiTLinear_ProductionSize_MatchesHostReference skips
+  Velocity (its message always said GPU backends); MathCost_MLHotPaths_Bench ramps GPU clocks before timing.
+
 ## 5.8.69
 
 - **TRELLIS.2 no longer loses the WebGPU device on slower GPUs.** The mesh tail (DeviceMeshDenoiser: 4 rounds x (1 + 5 + 12) passes over the

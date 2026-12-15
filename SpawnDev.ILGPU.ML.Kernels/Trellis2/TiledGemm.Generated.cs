@@ -25,7 +25,10 @@ internal static class TiledGemm
     public static bool EnableVec = System.Environment.GetEnvironmentVariable("TILED_GEMM_VEC") != "0";
     private static bool UseVec(Accelerator accelerator) => EnableVec && accelerator.AcceleratorType is AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.WebGPU;
     /// <summary>WebGPU takes the VecW forms (A as whole-F4 stores + 16-byte reads, B scalar): vec's lane stores into a vec4-read tile race in WGSL, so
-    /// SpawnDev.ILGPU 5.4.76 scalar-backs them there. Env TILED_GEMM_VECW=0 keeps vec on WebGPU (the A/B).</summary>
+    /// SpawnDev.ILGPU 5.4.76 scalar-backs them there. Env TILED_GEMM_VECW=0 keeps vec on WebGPU (the A/B).
+    /// OPEN MEASUREMENT (12-15, Data: no backend-specific kernel variants unless one form is impossible): VecW itself has not been timed on CUDA / OpenCL yet
+    /// (only the whole-F4-B restage was, and it cost CUDA 10-40%). Next: VecW on every Vec backend behind EnableVecW, A/B in MathCost_MLHotPaths_Bench /
+    /// Sd_VaeConv_Benchmark on CUDA and OpenCL; within noise -> VecW everywhere and Vec removed, else these numbers here as the exception's evidence.</summary>
     public static bool EnableVecW = System.Environment.GetEnvironmentVariable("TILED_GEMM_VECW") != "0";
     private static bool UseVecW(Accelerator accelerator) => EnableVec && EnableVecW && accelerator.AcceleratorType == AcceleratorType.WebGPU;
 
