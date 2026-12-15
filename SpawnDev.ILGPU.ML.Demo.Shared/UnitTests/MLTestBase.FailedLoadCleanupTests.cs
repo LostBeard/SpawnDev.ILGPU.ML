@@ -32,8 +32,9 @@ public abstract partial class MLTestBase
         if (failure == null) throw new Exception("the load from a stream that fails half-way succeeded: the test proves nothing");
         if (!failure.Contains(FailAfterStream.Message, StringComparison.Ordinal)) throw new Exception($"the failed load reported something else: {failure[..Math.Min(300, failure.Length)]}");
 
-        // what the next load's build does before its uploads (InferenceSession: GC.Collect + WaitForPendingFinalizers): finalize anything abandoned
-        GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+        // finalize anything the failed load abandoned. Browser .NET runs finalizers only when the page yields to the event loop (Data, 12-15: without
+        // the yields GC.WaitForPendingFinalizers alone finalizes nothing there, and this test could not reproduce the failure)
+        for (int round = 0; round < 3; round++) { GC.Collect(); GC.WaitForPendingFinalizers(); await Task.Delay(50); }
 
         using var ms = new MemoryStream(bytes, writable: false);
         using var session = await InferenceSession.CreateFromOnnxStreamAsync(accelerator, ms, streamThreshold: 4096);
