@@ -1,3 +1,6 @@
+using SpawnDev.SpawnJS;
+using SpawnDev.SpawnJS.JSObjects;
+
 namespace SpawnDev.ILGPU.ML.Hub;
 
 /// <summary>
@@ -36,19 +39,51 @@ public static class ModelDownloadRetry
             || m.Contains("ERR_", StringComparison.Ordinal);
     }
 
+    /// <summary>The store refused a write because the origin's storage quota is full (the browser's QuotaExceededError: "The operation failed because it
+    /// would cause the application to exceed its storage quota"). Matched by the DOMException's name and by its message, so it holds however it is wrapped.</summary>
+    internal static bool IsQuotaExceeded(Exception ex)
+    {
+        for (var e = ex; e != null; e = e.InnerException)
+        {
+            if (e is JSException j && j.Name == "QuotaExceededError") return true;
+            if (e.Message.Contains("QuotaExceeded", StringComparison.OrdinalIgnoreCase) || e.Message.Contains("exceed its storage quota", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>Make-room rounds a download may take after a full quota before it gives up (each must free something). Default 3.</summary>
+    public static int MaxQuotaRecoveries { get; set; } = 3;
+
     /// <summary>
     /// Runs <paramref name="attempt"/> (given the byte to resume from) until it succeeds, retrying transient failures with <paramref name="bytesHeld"/> read
     /// after each failure as the next resume point. <paramref name="onRetry"/> runs once per retry, so the count survives a download that finally gives up.
+    /// A full storage quota (<see cref="IsQuotaExceeded"/>, 12-15: Lore, a fresh BrowserStack Mac profile, the third model of a session failed with it) calls
+    /// <paramref name="makeRoom"/> (given the bytes held; returns the bytes it freed, e.g. evicting least-recently-used cache entries other than this one) and
+    /// resumes from the last durable byte; when nothing can be freed the download fails with a message that says the storage is full.
     /// </summary>
-    internal static async Task RunAsync(string key, long resumeFrom, Func<long, Task> attempt, Func<Task<long>> bytesHeld, Action? onRetry, CancellationToken ct)
+    internal static async Task RunAsync(string key, long resumeFrom, Func<long, Task> attempt, Func<Task<long>> bytesHeld, Action? onRetry, CancellationToken ct,
+        Func<long, Task<long>>? makeRoom = null)
     {
-        int stalled = 0;
+        int stalled = 0, quotaRounds = 0;
         for (int n = 1; ; n++)
         {
             try
             {
                 await attempt(resumeFrom).ConfigureAwait(false);
                 return;
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested && IsQuotaExceeded(ex))
+            {
+                long held = await bytesHeld().ConfigureAwait(false);
+                long freed = makeRoom != null && quotaRounds < MaxQuotaRecoveries ? await makeRoom(held).ConfigureAwait(false) : 0;
+                quotaRounds++;
+                if (freed <= 0)
+                    throw new IOException($"The browser's storage for this site is full: {key} could not be stored ({held:N0} bytes held) and nothing else in the " +
+                        $"model cache could be removed to make room. Free some disk space or clear the site's stored models, then load again. ({ex.Message})", ex);
+                onRetry?.Invoke();
+                Console.WriteLine($"[ModelDownload] {key}: storage quota full at {held:N0} bytes; freed {freed:N0} bytes of other cached models, resuming");
+                resumeFrom = held;
             }
             catch (Exception ex) when (!ct.IsCancellationRequested && IsTransient(ex))
             {

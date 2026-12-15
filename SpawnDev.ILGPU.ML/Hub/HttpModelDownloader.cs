@@ -189,7 +189,19 @@ public class HttpModelDownloader
                 var s = first ? state : await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false);
                 first = false;
                 await DownloadAsync(url, key, from, s.ETag, progress, cancellationToken).ConfigureAwait(false);
-            }, async () => (await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false)).BytesWritten, () => LastRetries++, cancellationToken).ConfigureAwait(false);
+            }, async () => (await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false)).BytesWritten, () => LastRetries++, cancellationToken,
+            makeRoom: async held =>
+            {
+                // a full quota: evict least-recently-used entries other than this one (OpfsModelCache.TrimAsync: partial downloads first) until the rest of
+                // this file fits, as far as the cache's own bytes allow
+                if (_store is not OpfsModelCache cache) return 0;
+                var st = await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false);
+                long need = st.TotalBytes > 0 ? Math.Max(1, st.TotalBytes - held) : 64L << 20;
+                long stored = await ((IModelStore)cache).GetTotalSizeAsync(cancellationToken).ConfigureAwait(false);
+                var (_, freed) = await cache.TrimAsync(Math.Max(0, stored - need), new[] { key }, cancellationToken).ConfigureAwait(false);
+                LastQuotaEvictedBytes += freed;
+                return freed;
+            }).ConfigureAwait(false);
             await RecordContentIdAsync(key, cancellationToken).ConfigureAwait(false);
             return await OpenOrThrowAsync(key, cancellationToken).ConfigureAwait(false);
         }
@@ -235,6 +247,9 @@ public class HttpModelDownloader
             Console.WriteLine($"[HttpModelDownloader] {key}: no content id recorded ({ex.Message})");   // the model is fine; only cross-peer sharing of it is off
         }
     }
+
+    /// <summary>Bytes of other cached models evicted to make room after a full storage quota, over this downloader's life.</summary>
+    public long LastQuotaEvictedBytes { get; private set; }
 
     /// <summary>Attempts retried after a transient failure (<see cref="ModelDownloadRetry"/>), over this downloader's life.</summary>
     public int LastRetries { get; private set; }
