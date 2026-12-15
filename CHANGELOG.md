@@ -2,6 +2,21 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## 5.8.72
+
+On SpawnDev.ILGPU 5.4.77. With SpawnDev.ILGPU.ML.WebTorrent 1.0.8.
+
+- **SpawnDev.ILGPU.ML.WebTorrent 1.0.8: HubModelStream no longer uses hub.spawndev.com's model proxy.** TJ (12-15): the hub is a WebTorrent tracker
+  only; its Hugging Face proxy (`/magnet`, `/hf`, `/ollama`, `/model`) is retired. Files and web seeds come from models.spawndev.com
+  (`ModelsBaseUrl`), and `GetMagnetAsync` / `GetOllamaMagnetAsync` build the magnet from the `{file}.torrent` beside each mirrored file (BEP 52
+  hybrid, the info-hashes the hub's magnets carried; `xs` = the .torrent, `ws` = the file, `tr` = the hub tracker). A file without a .torrent
+  throws `FileNotFoundException` (no hub fallback). Versions up to 1.0.7 stop working once the hub proxy is retired.
+- PMT: a page whose main thread never yields can no longer stall a lane (`WaitForConditionAsync` bounds each poll; the single-pass runner has a host
+  clock backstop); `Tensor_CopyToStreamAsync_SurvivesABusyDevice` yields to the browser's event loop (it livelocked the WebGPU lane for an hour once).
+- Release gate: all lanes 8451 passed, 0 failed (run 157, SpawnDev.ILGPU 5.4.77).
+- **SystemOne: batched choice.** `SystemOneDecisionHead.ChooseBatchAsync` answers many states in one forward (each row as `ChooseAsync` would);
+  the Snake demo's policy evaluation plays its games in lockstep with it: WebGPU 49.3 -> 6.6 s, WebGL 42.2 -> 6.1 s, identical games.
+
 ## 5.8.71
 
 On SpawnDev.ILGPU 5.4.77.
