@@ -75,6 +75,21 @@ public abstract partial class MLTestBase
             double plain = await Time(() => dk.Linear(x.View, wv, bv, y.View, M, K, Nn));
             double gelu = await Time(() => dk.Linear(x.View, wv, bv, y.View, M, K, Nn, DiTKernels.Act.GeluTanh));
             notes.Add($"linear 4096x2048->8192 {plain:F2} ms, +GELU-tanh {gelu:F2} ms");
+            if (accelerator.AcceleratorType == AcceleratorType.WebGPU)
+            {
+                // the A/B for the WebGPU tiled-GEMM form (12-15): TiledGemm's Vec kernels (lane stores into a vec4-read tile, scalar-backed by SpawnDev.ILGPU
+                // 5.4.76 on WebGPU) against the VecW kernels the default takes there (A stored as whole F4s, B scalar); a DiTKernels of its own (the kernel is
+                // chosen once, at first use)
+                bool was = TiledGemm.EnableVecW;
+                TiledGemm.EnableVecW = false;
+                try
+                {
+                    var dkVec = new DiTKernels(accelerator);
+                    double vecPlain = await Time(() => dkVec.Linear(x.View, wv, bv, y.View, M, K, Nn));
+                    notes.Add($"linear with the Vec form (no VecW) {vecPlain:F2} ms");
+                }
+                finally { TiledGemm.EnableVecW = was; }
+            }
         }
         string line = $"{accelerator.AcceleratorType}: " + string.Join("; ", notes);
         Console.WriteLine("[MathCost] " + line);

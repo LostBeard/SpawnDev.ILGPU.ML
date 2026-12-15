@@ -111,6 +111,9 @@ public abstract partial class MLTestBase
             .Split(',').Select(t => t.Split('x').Select(int.Parse).ToArray()).ToArray();
         int reps = int.TryParse(Environment.GetEnvironmentVariable("SD_CONV_REPS"), out var r) ? r : 3;
         var k = new SdKernels(accelerator);
+        // WebGPU (12-15): the same convolutions also through TiledGemm's Vec form (no VecW; scalar-backed by SpawnDev.ILGPU 5.4.76+) for the A/B against the
+        // VecW form the default takes there; an SdKernels of its own (its GEMM is loaded at first use, with VecW off)
+        var kVec = accelerator.AcceleratorType == AcceleratorType.WebGPU ? new SdKernels(accelerator) : null;
         var rng = new Random(7);
         var report = new List<string>();
         double totalHi = 0, totalLo = 0;
@@ -131,15 +134,22 @@ public abstract partial class MLTestBase
             using var nbr = accelerator.Allocate1D<int>((long)M * 27);
             k.BuildTable(nbr.View, H, W, H, W, 3, 1, 1, 1);
             double flop = 2.0 * M * 9 * C * C;
-            async Task<double> Time(bool lo)
+            async Task<double> Time(bool lo, SdKernels? kk = null)
             {
-                k.Conv(x.View, nbr.View, whi.View, bhi.View, y.View, M, C, C, 9, exact: true, lo ? wlo.View : null, lo ? blo.View : null);   // warm (compile)
+                kk ??= k;
+                bool vecWas = Trellis2.TiledGemm.EnableVecW;
+                if (kk == kVec) Trellis2.TiledGemm.EnableVecW = false;   // kVec's GEMM is chosen on its first call
+                try { kk.Conv(x.View, nbr.View, whi.View, bhi.View, y.View, M, C, C, 9, exact: true, lo ? wlo.View : null, lo ? blo.View : null); }   // warm (compile)
+                finally { Trellis2.TiledGemm.EnableVecW = vecWas; }
                 await accelerator.SynchronizeAsync();
+                // ~1 s busy first: short synced bursts leave an NVIDIA GPU at P8/P5 clocks (see MathCost_MLHotPaths_Bench)
+                var ramp = System.Diagnostics.Stopwatch.StartNew();
+                while (ramp.ElapsedMilliseconds < 1000) { kk.Conv(x.View, nbr.View, whi.View, bhi.View, y.View, M, C, C, 9, exact: true, lo ? wlo.View : null, lo ? blo.View : null); await accelerator.SynchronizeAsync(); }
                 var times = new List<double>();
                 for (int i = 0; i < reps; i++)
                 {
                     var sw = System.Diagnostics.Stopwatch.StartNew();
-                    k.Conv(x.View, nbr.View, whi.View, bhi.View, y.View, M, C, C, 9, exact: true, lo ? wlo.View : null, lo ? blo.View : null);
+                    kk.Conv(x.View, nbr.View, whi.View, bhi.View, y.View, M, C, C, 9, exact: true, lo ? wlo.View : null, lo ? blo.View : null);
                     await accelerator.SynchronizeAsync();
                     times.Add(sw.Elapsed.TotalMilliseconds);
                 }
@@ -153,7 +163,9 @@ public abstract partial class MLTestBase
             foreach (var v in outHi) { hash ^= BitConverter.SingleToUInt32Bits(v); hash *= 1099511628211UL; }
             double tLo = await Time(true);
             totalHi += tHi; totalLo += tLo;
-            report.Add($"{H}x{W}x{C}: fp16 {tHi:F1} ms ({flop / tHi / 1e9:F2} TFLOPS, output hash {hash:x16}), +lo {tLo:F1} ms ({flop / tLo / 1e9:F2} TFLOPS effective)");
+            string vecNote = "";
+            if (kVec != null) { double vHi = await Time(false, kVec), vLo = await Time(true, kVec); vecNote = $", Vec form (no VecW) fp16 {vHi:F1} / +lo {vLo:F1} ms"; }
+            report.Add($"{H}x{W}x{C}: fp16 {tHi:F1} ms ({flop / tHi / 1e9:F2} TFLOPS, output hash {hash:x16}), +lo {tLo:F1} ms ({flop / tLo / 1e9:F2} TFLOPS effective){vecNote}");
         }
         string line = $"{accelerator.AcceleratorType} ({accelerator.Name}) median of {reps}: " + string.Join("; ", report) + $"; sum fp16 {totalHi:F0} ms, +lo {totalLo:F0} ms";
         Console.WriteLine("[SdConvBench] " + line);
