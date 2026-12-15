@@ -30,22 +30,25 @@ public partial class Conv2DKernel
         int batch = Grid.IdxY;
         int inBatchBase = batch * inC * inH * inW;
         int outBatchBase = batch * outC * N;
-        var aT = SharedMemory.Allocate<float>(16 * 128);   // weights, transposed: aT[k * 128 + row]
-        var bT = SharedMemory.Allocate<float>(16 * 128);   // patches: bT[k * 128 + pixel]
-        var aT4 = aT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>(); var bT4 = bT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>();   // 16-byte views
+        var aT4 = SharedMemory.Allocate<global::SpawnDev.ILGPU.ML.Trellis2.F4>(16 * 32);   // weights, transposed: float aT[k * 128 + row] = aT4[k * 32 + row / 4]
+        var bT4 = SharedMemory.Allocate<global::SpawnDev.ILGPU.ML.Trellis2.F4>(16 * 32);   // patches: float bT[k * 128 + pixel] = bT4[k * 32 + pixel / 4]
         int tileRow = Grid.IdxX / numTilesN, tileCol = Grid.IdxX % numTilesN;
         int rowBase = tileRow * 128, colBase = tileCol * 128;
         int tid = Group.IdxX;
         int ty = tid >> 4, tx = tid & 15;
 
-        // this thread's B pixel (the same for all its loads), decoded once
-        int bn = colBase + (tid & 127);
-        bool bnOk = bn < N;
-        int boy = bn / outW, box = bn - boy * outW;
-        int iyB = boy * strideH - padTop, ixB = box * strideW - padLeft;
-        int bk0 = tid >> 7;   // the first of this thread's B k rows (then + 2 i)
-        // this thread's A rows / k: element e = tid + 256 i -> row e / 16 = tid / 16 + 16 i, k = tid % 16
-        int ak = tid & 15, ar0 = tid >> 4;
+        // this thread's 4 B pixels colBase + 4 c4 .. + 3 (the same for all its loads), decoded once; its B k rows: kb and kb + 8
+        int c4 = tid & 31, kb = tid >> 5;
+        int bn0 = colBase + 4 * c4 + 0; bool bnOk0 = bn0 < N; int boy0 = bn0 / outW, box0 = bn0 - boy0 * outW;
+        int iyB0 = boy0 * strideH - padTop, ixB0 = box0 * strideW - padLeft;
+        int bn1 = colBase + 4 * c4 + 1; bool bnOk1 = bn1 < N; int boy1 = bn1 / outW, box1 = bn1 - boy1 * outW;
+        int iyB1 = boy1 * strideH - padTop, ixB1 = box1 * strideW - padLeft;
+        int bn2 = colBase + 4 * c4 + 2; bool bnOk2 = bn2 < N; int boy2 = bn2 / outW, box2 = bn2 - boy2 * outW;
+        int iyB2 = boy2 * strideH - padTop, ixB2 = box2 * strideW - padLeft;
+        int bn3 = colBase + 4 * c4 + 3; bool bnOk3 = bn3 < N; int boy3 = bn3 / outW, box3 = bn3 - boy3 * outW;
+        int iyB3 = boy3 * strideH - padTop, ixB3 = box3 * strideW - padLeft;
+        // this thread's A rows: output channels 4 rg .. + 3 and 64 + 4 rg .. + 3, at k = tid % 16
+        int ak = tid & 15, rg = tid >> 4;
 
         float c00 = 0f; float c01 = 0f; float c02 = 0f; float c03 = 0f; float c04 = 0f; float c05 = 0f; float c06 = 0f; float c07 = 0f;
         float c10 = 0f; float c11 = 0f; float c12 = 0f; float c13 = 0f; float c14 = 0f; float c15 = 0f; float c16 = 0f; float c17 = 0f;
@@ -62,22 +65,10 @@ public partial class Conv2DKernel
         {
             if (t >= 0)
             {
-                aT[ak * 128 + ar0 + 0] = pa0;
-                aT[ak * 128 + ar0 + 16] = pa1;
-                aT[ak * 128 + ar0 + 32] = pa2;
-                aT[ak * 128 + ar0 + 48] = pa3;
-                aT[ak * 128 + ar0 + 64] = pa4;
-                aT[ak * 128 + ar0 + 80] = pa5;
-                aT[ak * 128 + ar0 + 96] = pa6;
-                aT[ak * 128 + ar0 + 112] = pa7;
-                bT[(bk0 + 0) * 128 + (tid & 127)] = pb0;
-                bT[(bk0 + 2) * 128 + (tid & 127)] = pb1;
-                bT[(bk0 + 4) * 128 + (tid & 127)] = pb2;
-                bT[(bk0 + 6) * 128 + (tid & 127)] = pb3;
-                bT[(bk0 + 8) * 128 + (tid & 127)] = pb4;
-                bT[(bk0 + 10) * 128 + (tid & 127)] = pb5;
-                bT[(bk0 + 12) * 128 + (tid & 127)] = pb6;
-                bT[(bk0 + 14) * 128 + (tid & 127)] = pb7;
+                aT4.AsAligned16()[ak * 32 + rg] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pa0, Y = pa1, Z = pa2, W = pa3 };
+                aT4.AsAligned16()[ak * 32 + 16 + rg] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pa4, Y = pa5, Z = pa6, W = pa7 };
+                bT4.AsAligned16()[kb * 32 + c4] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pb0, Y = pb1, Z = pb2, W = pb3 };
+                bT4.AsAligned16()[(kb + 8) * 32 + c4] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pb4, Y = pb5, Z = pb6, W = pb7 };
                 Group.Barrier();
             }
             int tn = t + 1;
@@ -85,61 +76,39 @@ public partial class Conv2DKernel
             {
                 int kka = tn * 16 + ak;
                 bool kaOk = kka < K;
-                { int oc = rowBase + ar0 + 0; pa0 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 16; pa1 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 32; pa2 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 48; pa3 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 64; pa4 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 80; pa5 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 96; pa6 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 112; pa7 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 0 + 4 * rg + 0; pa0 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 0 + 4 * rg + 1; pa1 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 0 + 4 * rg + 2; pa2 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 0 + 4 * rg + 3; pa3 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 64 + 4 * rg + 0; pa4 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 64 + 4 * rg + 1; pa5 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 64 + 4 * rg + 2; pa6 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 64 + 4 * rg + 3; pa7 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
                 {
-                    int kk = tn * 16 + bk0 + 0;
+                    int kk = tn * 16 + kb + 0; bool kOk = kk < K;
                     int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb0 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
+                    int icBase = inBatchBase + ic * inH * inW;
+                    { int iy = iyB0 + ky * dilationH, ix = ixB0 + kx * dilationW;
+                      pb0 = (kOk && bnOk0 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
+                    { int iy = iyB1 + ky * dilationH, ix = ixB1 + kx * dilationW;
+                      pb1 = (kOk && bnOk1 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
+                    { int iy = iyB2 + ky * dilationH, ix = ixB2 + kx * dilationW;
+                      pb2 = (kOk && bnOk2 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
+                    { int iy = iyB3 + ky * dilationH, ix = ixB3 + kx * dilationW;
+                      pb3 = (kOk && bnOk3 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
                 }
                 {
-                    int kk = tn * 16 + bk0 + 2;
+                    int kk = tn * 16 + kb + 8; bool kOk = kk < K;
                     int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb1 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
-                }
-                {
-                    int kk = tn * 16 + bk0 + 4;
-                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb2 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
-                }
-                {
-                    int kk = tn * 16 + bk0 + 6;
-                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb3 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
-                }
-                {
-                    int kk = tn * 16 + bk0 + 8;
-                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb4 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
-                }
-                {
-                    int kk = tn * 16 + bk0 + 10;
-                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb5 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
-                }
-                {
-                    int kk = tn * 16 + bk0 + 12;
-                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb6 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
-                }
-                {
-                    int kk = tn * 16 + bk0 + 14;
-                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb7 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
+                    int icBase = inBatchBase + ic * inH * inW;
+                    { int iy = iyB0 + ky * dilationH, ix = ixB0 + kx * dilationW;
+                      pb4 = (kOk && bnOk0 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
+                    { int iy = iyB1 + ky * dilationH, ix = ixB1 + kx * dilationW;
+                      pb5 = (kOk && bnOk1 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
+                    { int iy = iyB2 + ky * dilationH, ix = ixB2 + kx * dilationW;
+                      pb6 = (kOk && bnOk2 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
+                    { int iy = iyB3 + ky * dilationH, ix = ixB3 + kx * dilationW;
+                      pb7 = (kOk && bnOk3 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
                 }
             }
             if (t < 0) continue;
@@ -311,22 +280,25 @@ public partial class Conv2DKernel
         int batch = Grid.IdxY;
         int inBatchBase = batch * inC * inH * inW;
         int outBatchBase = batch * outC * N;
-        var aT = SharedMemory.Allocate<float>(16 * 128);   // weights, transposed: aT[k * 128 + row]
-        var bT = SharedMemory.Allocate<float>(16 * 128);   // patches: bT[k * 128 + pixel]
-        var aT4 = aT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>(); var bT4 = bT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>();   // 16-byte views
+        var aT4 = SharedMemory.Allocate<global::SpawnDev.ILGPU.ML.Trellis2.F4>(16 * 32);   // weights, transposed: float aT[k * 128 + row] = aT4[k * 32 + row / 4]
+        var bT4 = SharedMemory.Allocate<global::SpawnDev.ILGPU.ML.Trellis2.F4>(16 * 32);   // patches: float bT[k * 128 + pixel] = bT4[k * 32 + pixel / 4]
         int tileRow = Grid.IdxX / numTilesN, tileCol = Grid.IdxX % numTilesN;
         int rowBase = tileRow * 128, colBase = tileCol * 128;
         int tid = Group.IdxX;
         int ty = tid >> 4, tx = tid & 15;
 
-        // this thread's B pixel (the same for all its loads), decoded once
-        int bn = colBase + (tid & 127);
-        bool bnOk = bn < N;
-        int boy = bn / outW, box = bn - boy * outW;
-        int iyB = boy * strideH - padTop, ixB = box * strideW - padLeft;
-        int bk0 = tid >> 7;   // the first of this thread's B k rows (then + 2 i)
-        // this thread's A rows / k: element e = tid + 256 i -> row e / 16 = tid / 16 + 16 i, k = tid % 16
-        int ak = tid & 15, ar0 = tid >> 4;
+        // this thread's 4 B pixels colBase + 4 c4 .. + 3 (the same for all its loads), decoded once; its B k rows: kb and kb + 8
+        int c4 = tid & 31, kb = tid >> 5;
+        int bn0 = colBase + 4 * c4 + 0; bool bnOk0 = bn0 < N; int boy0 = bn0 / outW, box0 = bn0 - boy0 * outW;
+        int iyB0 = boy0 * strideH - padTop, ixB0 = box0 * strideW - padLeft;
+        int bn1 = colBase + 4 * c4 + 1; bool bnOk1 = bn1 < N; int boy1 = bn1 / outW, box1 = bn1 - boy1 * outW;
+        int iyB1 = boy1 * strideH - padTop, ixB1 = box1 * strideW - padLeft;
+        int bn2 = colBase + 4 * c4 + 2; bool bnOk2 = bn2 < N; int boy2 = bn2 / outW, box2 = bn2 - boy2 * outW;
+        int iyB2 = boy2 * strideH - padTop, ixB2 = box2 * strideW - padLeft;
+        int bn3 = colBase + 4 * c4 + 3; bool bnOk3 = bn3 < N; int boy3 = bn3 / outW, box3 = bn3 - boy3 * outW;
+        int iyB3 = boy3 * strideH - padTop, ixB3 = box3 * strideW - padLeft;
+        // this thread's A rows: output channels 4 rg .. + 3 and 64 + 4 rg .. + 3, at k = tid % 16
+        int ak = tid & 15, rg = tid >> 4;
 
         float c00 = 0f; float c01 = 0f; float c02 = 0f; float c03 = 0f; float c04 = 0f; float c05 = 0f; float c06 = 0f; float c07 = 0f;
         float c10 = 0f; float c11 = 0f; float c12 = 0f; float c13 = 0f; float c14 = 0f; float c15 = 0f; float c16 = 0f; float c17 = 0f;
@@ -343,22 +315,10 @@ public partial class Conv2DKernel
         {
             if (t >= 0)
             {
-                aT[ak * 128 + ar0 + 0] = pa0;
-                aT[ak * 128 + ar0 + 16] = pa1;
-                aT[ak * 128 + ar0 + 32] = pa2;
-                aT[ak * 128 + ar0 + 48] = pa3;
-                aT[ak * 128 + ar0 + 64] = pa4;
-                aT[ak * 128 + ar0 + 80] = pa5;
-                aT[ak * 128 + ar0 + 96] = pa6;
-                aT[ak * 128 + ar0 + 112] = pa7;
-                bT[(bk0 + 0) * 128 + (tid & 127)] = pb0;
-                bT[(bk0 + 2) * 128 + (tid & 127)] = pb1;
-                bT[(bk0 + 4) * 128 + (tid & 127)] = pb2;
-                bT[(bk0 + 6) * 128 + (tid & 127)] = pb3;
-                bT[(bk0 + 8) * 128 + (tid & 127)] = pb4;
-                bT[(bk0 + 10) * 128 + (tid & 127)] = pb5;
-                bT[(bk0 + 12) * 128 + (tid & 127)] = pb6;
-                bT[(bk0 + 14) * 128 + (tid & 127)] = pb7;
+                aT4.AsAligned16()[ak * 32 + rg] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pa0, Y = pa1, Z = pa2, W = pa3 };
+                aT4.AsAligned16()[ak * 32 + 16 + rg] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pa4, Y = pa5, Z = pa6, W = pa7 };
+                bT4.AsAligned16()[kb * 32 + c4] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pb0, Y = pb1, Z = pb2, W = pb3 };
+                bT4.AsAligned16()[(kb + 8) * 32 + c4] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pb4, Y = pb5, Z = pb6, W = pb7 };
                 Group.Barrier();
             }
             int tn = t + 1;
@@ -366,61 +326,39 @@ public partial class Conv2DKernel
             {
                 int kka = tn * 16 + ak;
                 bool kaOk = kka < K;
-                { int oc = rowBase + ar0 + 0; pa0 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 16; pa1 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 32; pa2 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 48; pa3 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 64; pa4 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 80; pa5 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 96; pa6 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 112; pa7 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 0 + 4 * rg + 0; pa0 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 0 + 4 * rg + 1; pa1 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 0 + 4 * rg + 2; pa2 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 0 + 4 * rg + 3; pa3 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 64 + 4 * rg + 0; pa4 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 64 + 4 * rg + 1; pa5 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 64 + 4 * rg + 2; pa6 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 64 + 4 * rg + 3; pa7 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
                 {
-                    int kk = tn * 16 + bk0 + 0;
+                    int kk = tn * 16 + kb + 0; bool kOk = kk < K;
                     int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb0 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
+                    int icBase = inBatchBase + ic * inH * inW;
+                    { int iy = iyB0 + ky * dilationH, ix = ixB0 + kx * dilationW;
+                      pb0 = (kOk && bnOk0 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
+                    { int iy = iyB1 + ky * dilationH, ix = ixB1 + kx * dilationW;
+                      pb1 = (kOk && bnOk1 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
+                    { int iy = iyB2 + ky * dilationH, ix = ixB2 + kx * dilationW;
+                      pb2 = (kOk && bnOk2 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
+                    { int iy = iyB3 + ky * dilationH, ix = ixB3 + kx * dilationW;
+                      pb3 = (kOk && bnOk3 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
                 }
                 {
-                    int kk = tn * 16 + bk0 + 2;
+                    int kk = tn * 16 + kb + 8; bool kOk = kk < K;
                     int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb1 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
-                }
-                {
-                    int kk = tn * 16 + bk0 + 4;
-                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb2 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
-                }
-                {
-                    int kk = tn * 16 + bk0 + 6;
-                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb3 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
-                }
-                {
-                    int kk = tn * 16 + bk0 + 8;
-                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb4 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
-                }
-                {
-                    int kk = tn * 16 + bk0 + 10;
-                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb5 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
-                }
-                {
-                    int kk = tn * 16 + bk0 + 12;
-                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb6 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
-                }
-                {
-                    int kk = tn * 16 + bk0 + 14;
-                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb7 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
+                    int icBase = inBatchBase + ic * inH * inW;
+                    { int iy = iyB0 + ky * dilationH, ix = ixB0 + kx * dilationW;
+                      pb4 = (kOk && bnOk0 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
+                    { int iy = iyB1 + ky * dilationH, ix = ixB1 + kx * dilationW;
+                      pb5 = (kOk && bnOk1 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
+                    { int iy = iyB2 + ky * dilationH, ix = ixB2 + kx * dilationW;
+                      pb6 = (kOk && bnOk2 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
+                    { int iy = iyB3 + ky * dilationH, ix = ixB3 + kx * dilationW;
+                      pb7 = (kOk && bnOk3 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
                 }
             }
             if (t < 0) continue;
@@ -591,22 +529,25 @@ public partial class Conv2DKernel
         int batch = Grid.IdxY;
         int inBatchBase = batch * inC * inH * inW;
         int outBatchBase = batch * outC * N;
-        var aT = SharedMemory.Allocate<float>(16 * 128);   // weights, transposed: aT[k * 128 + row]
-        var bT = SharedMemory.Allocate<float>(16 * 128);   // patches: bT[k * 128 + pixel]
-        var aT4 = aT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>(); var bT4 = bT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>();   // 16-byte views
+        var aT4 = SharedMemory.Allocate<global::SpawnDev.ILGPU.ML.Trellis2.F4>(16 * 32);   // weights, transposed: float aT[k * 128 + row] = aT4[k * 32 + row / 4]
+        var bT4 = SharedMemory.Allocate<global::SpawnDev.ILGPU.ML.Trellis2.F4>(16 * 32);   // patches: float bT[k * 128 + pixel] = bT4[k * 32 + pixel / 4]
         int tileRow = Grid.IdxX / numTilesN, tileCol = Grid.IdxX % numTilesN;
         int rowBase = tileRow * 128, colBase = tileCol * 128;
         int tid = Group.IdxX;
         int ty = tid >> 4, tx = tid & 15;
 
-        // this thread's B pixel (the same for all its loads), decoded once
-        int bn = colBase + (tid & 127);
-        bool bnOk = bn < N;
-        int boy = bn / outW, box = bn - boy * outW;
-        int iyB = boy * strideH - padTop, ixB = box * strideW - padLeft;
-        int bk0 = tid >> 7;   // the first of this thread's B k rows (then + 2 i)
-        // this thread's A rows / k: element e = tid + 256 i -> row e / 16 = tid / 16 + 16 i, k = tid % 16
-        int ak = tid & 15, ar0 = tid >> 4;
+        // this thread's 4 B pixels colBase + 4 c4 .. + 3 (the same for all its loads), decoded once; its B k rows: kb and kb + 8
+        int c4 = tid & 31, kb = tid >> 5;
+        int bn0 = colBase + 4 * c4 + 0; bool bnOk0 = bn0 < N; int boy0 = bn0 / outW, box0 = bn0 - boy0 * outW;
+        int iyB0 = boy0 * strideH - padTop, ixB0 = box0 * strideW - padLeft;
+        int bn1 = colBase + 4 * c4 + 1; bool bnOk1 = bn1 < N; int boy1 = bn1 / outW, box1 = bn1 - boy1 * outW;
+        int iyB1 = boy1 * strideH - padTop, ixB1 = box1 * strideW - padLeft;
+        int bn2 = colBase + 4 * c4 + 2; bool bnOk2 = bn2 < N; int boy2 = bn2 / outW, box2 = bn2 - boy2 * outW;
+        int iyB2 = boy2 * strideH - padTop, ixB2 = box2 * strideW - padLeft;
+        int bn3 = colBase + 4 * c4 + 3; bool bnOk3 = bn3 < N; int boy3 = bn3 / outW, box3 = bn3 - boy3 * outW;
+        int iyB3 = boy3 * strideH - padTop, ixB3 = box3 * strideW - padLeft;
+        // this thread's A rows: output channels 4 rg .. + 3 and 64 + 4 rg .. + 3, at k = tid % 16
+        int ak = tid & 15, rg = tid >> 4;
 
         float c00 = 0f; float c01 = 0f; float c02 = 0f; float c03 = 0f; float c04 = 0f; float c05 = 0f; float c06 = 0f; float c07 = 0f;
         float c10 = 0f; float c11 = 0f; float c12 = 0f; float c13 = 0f; float c14 = 0f; float c15 = 0f; float c16 = 0f; float c17 = 0f;
@@ -623,22 +564,10 @@ public partial class Conv2DKernel
         {
             if (t >= 0)
             {
-                aT[ak * 128 + ar0 + 0] = pa0;
-                aT[ak * 128 + ar0 + 16] = pa1;
-                aT[ak * 128 + ar0 + 32] = pa2;
-                aT[ak * 128 + ar0 + 48] = pa3;
-                aT[ak * 128 + ar0 + 64] = pa4;
-                aT[ak * 128 + ar0 + 80] = pa5;
-                aT[ak * 128 + ar0 + 96] = pa6;
-                aT[ak * 128 + ar0 + 112] = pa7;
-                bT[(bk0 + 0) * 128 + (tid & 127)] = pb0;
-                bT[(bk0 + 2) * 128 + (tid & 127)] = pb1;
-                bT[(bk0 + 4) * 128 + (tid & 127)] = pb2;
-                bT[(bk0 + 6) * 128 + (tid & 127)] = pb3;
-                bT[(bk0 + 8) * 128 + (tid & 127)] = pb4;
-                bT[(bk0 + 10) * 128 + (tid & 127)] = pb5;
-                bT[(bk0 + 12) * 128 + (tid & 127)] = pb6;
-                bT[(bk0 + 14) * 128 + (tid & 127)] = pb7;
+                aT4.AsAligned16()[ak * 32 + rg] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pa0, Y = pa1, Z = pa2, W = pa3 };
+                aT4.AsAligned16()[ak * 32 + 16 + rg] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pa4, Y = pa5, Z = pa6, W = pa7 };
+                bT4.AsAligned16()[kb * 32 + c4] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pb0, Y = pb1, Z = pb2, W = pb3 };
+                bT4.AsAligned16()[(kb + 8) * 32 + c4] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pb4, Y = pb5, Z = pb6, W = pb7 };
                 Group.Barrier();
             }
             int tn = t + 1;
@@ -646,25 +575,31 @@ public partial class Conv2DKernel
             {
                 int icTiles = inC >> 4, tap = tn / icTiles, ic0 = (tn - tap * icTiles) << 4, ky = tap / 3, kx = tap - ky * 3;
                 int kka = (ic0 + ak) * 9 + tap;
-                { int oc = rowBase + ar0 + 0; pa0 = oc < outC ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 16; pa1 = oc < outC ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 32; pa2 = oc < outC ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 48; pa3 = oc < outC ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 64; pa4 = oc < outC ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 80; pa5 = oc < outC ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 96; pa6 = oc < outC ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 112; pa7 = oc < outC ? weight[oc * K + kka] : 0f; }
-                int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                bool bOk = bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW;
-                int inHW = inH * inW, bBase = inBatchBase + (ic0 + bk0) * inHW + iy * inW + ix;
-                pb0 = bOk ? input[bBase + 0 * inHW] : 0f;
-                pb1 = bOk ? input[bBase + 2 * inHW] : 0f;
-                pb2 = bOk ? input[bBase + 4 * inHW] : 0f;
-                pb3 = bOk ? input[bBase + 6 * inHW] : 0f;
-                pb4 = bOk ? input[bBase + 8 * inHW] : 0f;
-                pb5 = bOk ? input[bBase + 10 * inHW] : 0f;
-                pb6 = bOk ? input[bBase + 12 * inHW] : 0f;
-                pb7 = bOk ? input[bBase + 14 * inHW] : 0f;
+                { int oc = rowBase + 0 + 4 * rg + 0; pa0 = oc < outC ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 0 + 4 * rg + 1; pa1 = oc < outC ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 0 + 4 * rg + 2; pa2 = oc < outC ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 0 + 4 * rg + 3; pa3 = oc < outC ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 64 + 4 * rg + 0; pa4 = oc < outC ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 64 + 4 * rg + 1; pa5 = oc < outC ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 64 + 4 * rg + 2; pa6 = oc < outC ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 64 + 4 * rg + 3; pa7 = oc < outC ? weight[oc * K + kka] : 0f; }
+                int inHW = inH * inW;
+                int iy0 = iyB0 + ky * dilationH, ix0 = ixB0 + kx * dilationW;
+                bool bOk0 = bnOk0 && iy0 >= 0 && iy0 < inH && ix0 >= 0 && ix0 < inW; int bBase0 = inBatchBase + (ic0 + kb) * inHW + iy0 * inW + ix0;
+                int iy1 = iyB1 + ky * dilationH, ix1 = ixB1 + kx * dilationW;
+                bool bOk1 = bnOk1 && iy1 >= 0 && iy1 < inH && ix1 >= 0 && ix1 < inW; int bBase1 = inBatchBase + (ic0 + kb) * inHW + iy1 * inW + ix1;
+                int iy2 = iyB2 + ky * dilationH, ix2 = ixB2 + kx * dilationW;
+                bool bOk2 = bnOk2 && iy2 >= 0 && iy2 < inH && ix2 >= 0 && ix2 < inW; int bBase2 = inBatchBase + (ic0 + kb) * inHW + iy2 * inW + ix2;
+                int iy3 = iyB3 + ky * dilationH, ix3 = ixB3 + kx * dilationW;
+                bool bOk3 = bnOk3 && iy3 >= 0 && iy3 < inH && ix3 >= 0 && ix3 < inW; int bBase3 = inBatchBase + (ic0 + kb) * inHW + iy3 * inW + ix3;
+                pb0 = bOk0 ? input[bBase0 + 0 * inHW] : 0f;
+                pb1 = bOk1 ? input[bBase1 + 0 * inHW] : 0f;
+                pb2 = bOk2 ? input[bBase2 + 0 * inHW] : 0f;
+                pb3 = bOk3 ? input[bBase3 + 0 * inHW] : 0f;
+                pb4 = bOk0 ? input[bBase0 + 8 * inHW] : 0f;
+                pb5 = bOk1 ? input[bBase1 + 8 * inHW] : 0f;
+                pb6 = bOk2 ? input[bBase2 + 8 * inHW] : 0f;
+                pb7 = bOk3 ? input[bBase3 + 8 * inHW] : 0f;
             }
             if (t < 0) continue;
 
@@ -836,23 +771,26 @@ public partial class Conv2DKernel
         int batch = Grid.IdxY;
         int inBatchBase = batch * inC * inH * inW;
         int outBatchBase = batch * outC * N;
-        var aT = SharedMemory.Allocate<float>(16 * 128);   // weights, transposed: aT[k * 128 + row]
-        var bT = SharedMemory.Allocate<float>(16 * 128);   // patches: bT[k * 128 + pixel]
-        var aT4 = aT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>(); var bT4 = bT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>();   // 16-byte views
+        var aT4 = SharedMemory.Allocate<global::SpawnDev.ILGPU.ML.Trellis2.F4>(16 * 32);   // weights, transposed: float aT[k * 128 + row] = aT4[k * 32 + row / 4]
+        var bT4 = SharedMemory.Allocate<global::SpawnDev.ILGPU.ML.Trellis2.F4>(16 * 32);   // patches: float bT[k * 128 + pixel] = bT4[k * 32 + pixel / 4]
         int tilesAll = ((outC + 127) / 128) * numTilesN, split = Grid.IdxX / tilesAll, tileIdx = Grid.IdxX - split * tilesAll;
         int tileRow = tileIdx / numTilesN, tileCol = tileIdx % numTilesN;
         int rowBase = tileRow * 128, colBase = tileCol * 128;
         int tid = Group.IdxX;
         int ty = tid >> 4, tx = tid & 15;
 
-        // this thread's B pixel (the same for all its loads), decoded once
-        int bn = colBase + (tid & 127);
-        bool bnOk = bn < N;
-        int boy = bn / outW, box = bn - boy * outW;
-        int iyB = boy * strideH - padTop, ixB = box * strideW - padLeft;
-        int bk0 = tid >> 7;   // the first of this thread's B k rows (then + 2 i)
-        // this thread's A rows / k: element e = tid + 256 i -> row e / 16 = tid / 16 + 16 i, k = tid % 16
-        int ak = tid & 15, ar0 = tid >> 4;
+        // this thread's 4 B pixels colBase + 4 c4 .. + 3 (the same for all its loads), decoded once; its B k rows: kb and kb + 8
+        int c4 = tid & 31, kb = tid >> 5;
+        int bn0 = colBase + 4 * c4 + 0; bool bnOk0 = bn0 < N; int boy0 = bn0 / outW, box0 = bn0 - boy0 * outW;
+        int iyB0 = boy0 * strideH - padTop, ixB0 = box0 * strideW - padLeft;
+        int bn1 = colBase + 4 * c4 + 1; bool bnOk1 = bn1 < N; int boy1 = bn1 / outW, box1 = bn1 - boy1 * outW;
+        int iyB1 = boy1 * strideH - padTop, ixB1 = box1 * strideW - padLeft;
+        int bn2 = colBase + 4 * c4 + 2; bool bnOk2 = bn2 < N; int boy2 = bn2 / outW, box2 = bn2 - boy2 * outW;
+        int iyB2 = boy2 * strideH - padTop, ixB2 = box2 * strideW - padLeft;
+        int bn3 = colBase + 4 * c4 + 3; bool bnOk3 = bn3 < N; int boy3 = bn3 / outW, box3 = bn3 - boy3 * outW;
+        int iyB3 = boy3 * strideH - padTop, ixB3 = box3 * strideW - padLeft;
+        // this thread's A rows: output channels 4 rg .. + 3 and 64 + 4 rg .. + 3, at k = tid % 16
+        int ak = tid & 15, rg = tid >> 4;
 
         float c00 = 0f; float c01 = 0f; float c02 = 0f; float c03 = 0f; float c04 = 0f; float c05 = 0f; float c06 = 0f; float c07 = 0f;
         float c10 = 0f; float c11 = 0f; float c12 = 0f; float c13 = 0f; float c14 = 0f; float c15 = 0f; float c16 = 0f; float c17 = 0f;
@@ -870,22 +808,10 @@ public partial class Conv2DKernel
         {
             if (t >= kt0)
             {
-                aT[ak * 128 + ar0 + 0] = pa0;
-                aT[ak * 128 + ar0 + 16] = pa1;
-                aT[ak * 128 + ar0 + 32] = pa2;
-                aT[ak * 128 + ar0 + 48] = pa3;
-                aT[ak * 128 + ar0 + 64] = pa4;
-                aT[ak * 128 + ar0 + 80] = pa5;
-                aT[ak * 128 + ar0 + 96] = pa6;
-                aT[ak * 128 + ar0 + 112] = pa7;
-                bT[(bk0 + 0) * 128 + (tid & 127)] = pb0;
-                bT[(bk0 + 2) * 128 + (tid & 127)] = pb1;
-                bT[(bk0 + 4) * 128 + (tid & 127)] = pb2;
-                bT[(bk0 + 6) * 128 + (tid & 127)] = pb3;
-                bT[(bk0 + 8) * 128 + (tid & 127)] = pb4;
-                bT[(bk0 + 10) * 128 + (tid & 127)] = pb5;
-                bT[(bk0 + 12) * 128 + (tid & 127)] = pb6;
-                bT[(bk0 + 14) * 128 + (tid & 127)] = pb7;
+                aT4.AsAligned16()[ak * 32 + rg] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pa0, Y = pa1, Z = pa2, W = pa3 };
+                aT4.AsAligned16()[ak * 32 + 16 + rg] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pa4, Y = pa5, Z = pa6, W = pa7 };
+                bT4.AsAligned16()[kb * 32 + c4] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pb0, Y = pb1, Z = pb2, W = pb3 };
+                bT4.AsAligned16()[(kb + 8) * 32 + c4] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pb4, Y = pb5, Z = pb6, W = pb7 };
                 Group.Barrier();
             }
             int tn = t + 1;
@@ -893,61 +819,39 @@ public partial class Conv2DKernel
             {
                 int kka = tn * 16 + ak;
                 bool kaOk = kka < K;
-                { int oc = rowBase + ar0 + 0; pa0 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 16; pa1 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 32; pa2 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 48; pa3 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 64; pa4 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 80; pa5 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 96; pa6 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 112; pa7 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 0 + 4 * rg + 0; pa0 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 0 + 4 * rg + 1; pa1 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 0 + 4 * rg + 2; pa2 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 0 + 4 * rg + 3; pa3 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 64 + 4 * rg + 0; pa4 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 64 + 4 * rg + 1; pa5 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 64 + 4 * rg + 2; pa6 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 64 + 4 * rg + 3; pa7 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
                 {
-                    int kk = tn * 16 + bk0 + 0;
+                    int kk = tn * 16 + kb + 0; bool kOk = kk < K;
                     int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb0 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
+                    int icBase = inBatchBase + ic * inH * inW;
+                    { int iy = iyB0 + ky * dilationH, ix = ixB0 + kx * dilationW;
+                      pb0 = (kOk && bnOk0 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
+                    { int iy = iyB1 + ky * dilationH, ix = ixB1 + kx * dilationW;
+                      pb1 = (kOk && bnOk1 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
+                    { int iy = iyB2 + ky * dilationH, ix = ixB2 + kx * dilationW;
+                      pb2 = (kOk && bnOk2 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
+                    { int iy = iyB3 + ky * dilationH, ix = ixB3 + kx * dilationW;
+                      pb3 = (kOk && bnOk3 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
                 }
                 {
-                    int kk = tn * 16 + bk0 + 2;
+                    int kk = tn * 16 + kb + 8; bool kOk = kk < K;
                     int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb1 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
-                }
-                {
-                    int kk = tn * 16 + bk0 + 4;
-                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb2 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
-                }
-                {
-                    int kk = tn * 16 + bk0 + 6;
-                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb3 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
-                }
-                {
-                    int kk = tn * 16 + bk0 + 8;
-                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb4 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
-                }
-                {
-                    int kk = tn * 16 + bk0 + 10;
-                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb5 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
-                }
-                {
-                    int kk = tn * 16 + bk0 + 12;
-                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb6 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
-                }
-                {
-                    int kk = tn * 16 + bk0 + 14;
-                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb7 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
+                    int icBase = inBatchBase + ic * inH * inW;
+                    { int iy = iyB0 + ky * dilationH, ix = ixB0 + kx * dilationW;
+                      pb4 = (kOk && bnOk0 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
+                    { int iy = iyB1 + ky * dilationH, ix = ixB1 + kx * dilationW;
+                      pb5 = (kOk && bnOk1 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
+                    { int iy = iyB2 + ky * dilationH, ix = ixB2 + kx * dilationW;
+                      pb6 = (kOk && bnOk2 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
+                    { int iy = iyB3 + ky * dilationH, ix = ixB3 + kx * dilationW;
+                      pb7 = (kOk && bnOk3 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
                 }
             }
             if (t < kt0) continue;
@@ -1120,23 +1024,26 @@ public partial class Conv2DKernel
         int batch = Grid.IdxY;
         int inBatchBase = batch * inC * inH * inW;
         int outBatchBase = batch * outC * N;
-        var aT = SharedMemory.Allocate<float>(16 * 128);   // weights, transposed: aT[k * 128 + row]
-        var bT = SharedMemory.Allocate<float>(16 * 128);   // patches: bT[k * 128 + pixel]
-        var aT4 = aT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>(); var bT4 = bT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>();   // 16-byte views
+        var aT4 = SharedMemory.Allocate<global::SpawnDev.ILGPU.ML.Trellis2.F4>(16 * 32);   // weights, transposed: float aT[k * 128 + row] = aT4[k * 32 + row / 4]
+        var bT4 = SharedMemory.Allocate<global::SpawnDev.ILGPU.ML.Trellis2.F4>(16 * 32);   // patches: float bT[k * 128 + pixel] = bT4[k * 32 + pixel / 4]
         int tilesAll = ((outC + 127) / 128) * numTilesN, split = Grid.IdxX / tilesAll, tileIdx = Grid.IdxX - split * tilesAll;
         int tileRow = tileIdx / numTilesN, tileCol = tileIdx % numTilesN;
         int rowBase = tileRow * 128, colBase = tileCol * 128;
         int tid = Group.IdxX;
         int ty = tid >> 4, tx = tid & 15;
 
-        // this thread's B pixel (the same for all its loads), decoded once
-        int bn = colBase + (tid & 127);
-        bool bnOk = bn < N;
-        int boy = bn / outW, box = bn - boy * outW;
-        int iyB = boy * strideH - padTop, ixB = box * strideW - padLeft;
-        int bk0 = tid >> 7;   // the first of this thread's B k rows (then + 2 i)
-        // this thread's A rows / k: element e = tid + 256 i -> row e / 16 = tid / 16 + 16 i, k = tid % 16
-        int ak = tid & 15, ar0 = tid >> 4;
+        // this thread's 4 B pixels colBase + 4 c4 .. + 3 (the same for all its loads), decoded once; its B k rows: kb and kb + 8
+        int c4 = tid & 31, kb = tid >> 5;
+        int bn0 = colBase + 4 * c4 + 0; bool bnOk0 = bn0 < N; int boy0 = bn0 / outW, box0 = bn0 - boy0 * outW;
+        int iyB0 = boy0 * strideH - padTop, ixB0 = box0 * strideW - padLeft;
+        int bn1 = colBase + 4 * c4 + 1; bool bnOk1 = bn1 < N; int boy1 = bn1 / outW, box1 = bn1 - boy1 * outW;
+        int iyB1 = boy1 * strideH - padTop, ixB1 = box1 * strideW - padLeft;
+        int bn2 = colBase + 4 * c4 + 2; bool bnOk2 = bn2 < N; int boy2 = bn2 / outW, box2 = bn2 - boy2 * outW;
+        int iyB2 = boy2 * strideH - padTop, ixB2 = box2 * strideW - padLeft;
+        int bn3 = colBase + 4 * c4 + 3; bool bnOk3 = bn3 < N; int boy3 = bn3 / outW, box3 = bn3 - boy3 * outW;
+        int iyB3 = boy3 * strideH - padTop, ixB3 = box3 * strideW - padLeft;
+        // this thread's A rows: output channels 4 rg .. + 3 and 64 + 4 rg .. + 3, at k = tid % 16
+        int ak = tid & 15, rg = tid >> 4;
 
         float c00 = 0f; float c01 = 0f; float c02 = 0f; float c03 = 0f; float c04 = 0f; float c05 = 0f; float c06 = 0f; float c07 = 0f;
         float c10 = 0f; float c11 = 0f; float c12 = 0f; float c13 = 0f; float c14 = 0f; float c15 = 0f; float c16 = 0f; float c17 = 0f;
@@ -1154,22 +1061,10 @@ public partial class Conv2DKernel
         {
             if (t >= kt0)
             {
-                aT[ak * 128 + ar0 + 0] = pa0;
-                aT[ak * 128 + ar0 + 16] = pa1;
-                aT[ak * 128 + ar0 + 32] = pa2;
-                aT[ak * 128 + ar0 + 48] = pa3;
-                aT[ak * 128 + ar0 + 64] = pa4;
-                aT[ak * 128 + ar0 + 80] = pa5;
-                aT[ak * 128 + ar0 + 96] = pa6;
-                aT[ak * 128 + ar0 + 112] = pa7;
-                bT[(bk0 + 0) * 128 + (tid & 127)] = pb0;
-                bT[(bk0 + 2) * 128 + (tid & 127)] = pb1;
-                bT[(bk0 + 4) * 128 + (tid & 127)] = pb2;
-                bT[(bk0 + 6) * 128 + (tid & 127)] = pb3;
-                bT[(bk0 + 8) * 128 + (tid & 127)] = pb4;
-                bT[(bk0 + 10) * 128 + (tid & 127)] = pb5;
-                bT[(bk0 + 12) * 128 + (tid & 127)] = pb6;
-                bT[(bk0 + 14) * 128 + (tid & 127)] = pb7;
+                aT4.AsAligned16()[ak * 32 + rg] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pa0, Y = pa1, Z = pa2, W = pa3 };
+                aT4.AsAligned16()[ak * 32 + 16 + rg] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pa4, Y = pa5, Z = pa6, W = pa7 };
+                bT4.AsAligned16()[kb * 32 + c4] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pb0, Y = pb1, Z = pb2, W = pb3 };
+                bT4.AsAligned16()[(kb + 8) * 32 + c4] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pb4, Y = pb5, Z = pb6, W = pb7 };
                 Group.Barrier();
             }
             int tn = t + 1;
@@ -1177,61 +1072,39 @@ public partial class Conv2DKernel
             {
                 int kka = tn * 16 + ak;
                 bool kaOk = kka < K;
-                { int oc = rowBase + ar0 + 0; pa0 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 16; pa1 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 32; pa2 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 48; pa3 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 64; pa4 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 80; pa5 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 96; pa6 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
-                { int oc = rowBase + ar0 + 112; pa7 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 0 + 4 * rg + 0; pa0 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 0 + 4 * rg + 1; pa1 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 0 + 4 * rg + 2; pa2 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 0 + 4 * rg + 3; pa3 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 64 + 4 * rg + 0; pa4 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 64 + 4 * rg + 1; pa5 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 64 + 4 * rg + 2; pa6 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
+                { int oc = rowBase + 64 + 4 * rg + 3; pa7 = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }
                 {
-                    int kk = tn * 16 + bk0 + 0;
+                    int kk = tn * 16 + kb + 0; bool kOk = kk < K;
                     int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb0 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
+                    int icBase = inBatchBase + ic * inH * inW;
+                    { int iy = iyB0 + ky * dilationH, ix = ixB0 + kx * dilationW;
+                      pb0 = (kOk && bnOk0 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
+                    { int iy = iyB1 + ky * dilationH, ix = ixB1 + kx * dilationW;
+                      pb1 = (kOk && bnOk1 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
+                    { int iy = iyB2 + ky * dilationH, ix = ixB2 + kx * dilationW;
+                      pb2 = (kOk && bnOk2 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
+                    { int iy = iyB3 + ky * dilationH, ix = ixB3 + kx * dilationW;
+                      pb3 = (kOk && bnOk3 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
                 }
                 {
-                    int kk = tn * 16 + bk0 + 2;
+                    int kk = tn * 16 + kb + 8; bool kOk = kk < K;
                     int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb1 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
-                }
-                {
-                    int kk = tn * 16 + bk0 + 4;
-                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb2 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
-                }
-                {
-                    int kk = tn * 16 + bk0 + 6;
-                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb3 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
-                }
-                {
-                    int kk = tn * 16 + bk0 + 8;
-                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb4 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
-                }
-                {
-                    int kk = tn * 16 + bk0 + 10;
-                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb5 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
-                }
-                {
-                    int kk = tn * 16 + bk0 + 12;
-                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb6 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
-                }
-                {
-                    int kk = tn * 16 + bk0 + 14;
-                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;
-                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;
-                    pb7 = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;
+                    int icBase = inBatchBase + ic * inH * inW;
+                    { int iy = iyB0 + ky * dilationH, ix = ixB0 + kx * dilationW;
+                      pb4 = (kOk && bnOk0 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
+                    { int iy = iyB1 + ky * dilationH, ix = ixB1 + kx * dilationW;
+                      pb5 = (kOk && bnOk1 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
+                    { int iy = iyB2 + ky * dilationH, ix = ixB2 + kx * dilationW;
+                      pb6 = (kOk && bnOk2 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
+                    { int iy = iyB3 + ky * dilationH, ix = ixB3 + kx * dilationW;
+                      pb7 = (kOk && bnOk3 && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }
                 }
             }
             if (t < kt0) continue;

@@ -21,6 +21,10 @@ import os
 # k instead of eight 4-byte ones). The same FMAs in the same order per output: bit-identical. DEFAULT ON (12-09): run 46 (RTX 4070) CUDA's portable path 14-20%
 # faster, OpenCL 8-12%; on the target, Chrome on an RTX 2060 (Lore, same-session control), conv 449.3 -> 441.0 ms: neutral (noise level). CONV_VEC4=0: the old reads.
 VEC4 = os.environ.get("CONV_VEC4", "1") != "0"
+# 12-15: with VEC4 the tiles are F4 arrays STORED as whole F4s. Weights: a thread loads 4 consecutive output channels at one k (as gen_linear_large.py);
+# patches: a thread decodes 4 consecutive pixels once and loads them at k rows kb and kb + 8. Before, threads wrote single floats into the tiles the compute
+# loop read as F4: a WGSL data race (8.5.1.3) that Apple Metal exposed (TJ's DAv3 Mac depth bug) and that SpawnDev.ILGPU 5.4.76 answers by scalar-backing
+# the arrays. Same values in the same places, same FMAs in the same order: bit-identical.
 T = 128      # tile
 R = 8        # micro-tile
 KB = 16      # k block
@@ -77,10 +81,12 @@ def kernel(name, k3, tapmajor=False, splitk=False):
     w("        int batch = Grid.IdxY;")
     w("        int inBatchBase = batch * inC * inH * inW;")
     w("        int outBatchBase = batch * outC * N;")
-    w(f"        var aT = SharedMemory.Allocate<float>({KB} * {T});   // weights, transposed: aT[k * {T} + row]")
-    w(f"        var bT = SharedMemory.Allocate<float>({KB} * {T});   // patches: bT[k * {T} + pixel]")
     if VEC4:
-        w("        var aT4 = aT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>(); var bT4 = bT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>();   // 16-byte views")
+        w(f"        var aT4 = SharedMemory.Allocate<global::SpawnDev.ILGPU.ML.Trellis2.F4>({KB} * {T // 4});   // weights, transposed: float aT[k * {T} + row] = aT4[k * {T // 4} + row / 4]")
+        w(f"        var bT4 = SharedMemory.Allocate<global::SpawnDev.ILGPU.ML.Trellis2.F4>({KB} * {T // 4});   // patches: float bT[k * {T} + pixel] = bT4[k * {T // 4} + pixel / 4]")
+    else:
+        w(f"        var aT = SharedMemory.Allocate<float>({KB} * {T});   // weights, transposed: aT[k * {T} + row]")
+        w(f"        var bT = SharedMemory.Allocate<float>({KB} * {T});   // patches: bT[k * {T} + pixel]")
     if splitk:
         w(f"        int tilesAll = ((outC + {T - 1}) / {T}) * numTilesN, split = Grid.IdxX / tilesAll, tileIdx = Grid.IdxX - split * tilesAll;")
         w("        int tileRow = tileIdx / numTilesN, tileCol = tileIdx % numTilesN;")
@@ -90,14 +96,23 @@ def kernel(name, k3, tapmajor=False, splitk=False):
     w("        int tid = Group.IdxX;")
     w("        int ty = tid >> 4, tx = tid & 15;")
     w("")
-    w("        // this thread's B pixel (the same for all its loads), decoded once")
-    w(f"        int bn = colBase + (tid & {T - 1});")
-    w("        bool bnOk = bn < N;")
-    w("        int boy = bn / outW, box = bn - boy * outW;")
-    w("        int iyB = boy * strideH - padTop, ixB = box * strideW - padLeft;")
-    w(f"        int bk0 = tid >> 7;   // the first of this thread's B k rows (then + 2 i)")
-    w("        // this thread's A rows / k: element e = tid + 256 i -> row e / 16 = tid / 16 + 16 i, k = tid % 16")
-    w(f"        int ak = tid & {KB - 1}, ar0 = tid >> 4;")
+    if VEC4:
+        w("        // this thread's 4 B pixels colBase + 4 c4 .. + 3 (the same for all its loads), decoded once; its B k rows: kb and kb + 8")
+        w("        int c4 = tid & 31, kb = tid >> 5;")
+        for c in range(4):
+            w(f"        int bn{c} = colBase + 4 * c4 + {c}; bool bnOk{c} = bn{c} < N; int boy{c} = bn{c} / outW, box{c} = bn{c} - boy{c} * outW;")
+            w(f"        int iyB{c} = boy{c} * strideH - padTop, ixB{c} = box{c} * strideW - padLeft;")
+        w("        // this thread's A rows: output channels 4 rg .. + 3 and 64 + 4 rg .. + 3, at k = tid % 16")
+        w(f"        int ak = tid & {KB - 1}, rg = tid >> 4;")
+    else:
+        w("        // this thread's B pixel (the same for all its loads), decoded once")
+        w(f"        int bn = colBase + (tid & {T - 1});")
+        w("        bool bnOk = bn < N;")
+        w("        int boy = bn / outW, box = bn - boy * outW;")
+        w("        int iyB = boy * strideH - padTop, ixB = box * strideW - padLeft;")
+        w(f"        int bk0 = tid >> 7;   // the first of this thread's B k rows (then + 2 i)")
+        w("        // this thread's A rows / k: element e = tid + 256 i -> row e / 16 = tid / 16 + 16 i, k = tid % 16")
+        w(f"        int ak = tid & {KB - 1}, ar0 = tid >> 4;")
     w("")
     for i in range(R):
         w("        " + " ".join(f"float c{i}{j} = 0f;" for j in range(R)))
@@ -112,9 +127,16 @@ def kernel(name, k3, tapmajor=False, splitk=False):
     w("        {")
     w("            if (t >= kt0)" if splitk else "            if (t >= 0)")
     w("            {")
-    for i in range(R):
+    if VEC4:
+        F4 = "global::SpawnDev.ILGPU.ML.Trellis2.F4"
+        w(f"                aT4.AsAligned16()[ak * {T // 4} + rg] = new {F4} {{ X = pa0, Y = pa1, Z = pa2, W = pa3 }};")
+        w(f"                aT4.AsAligned16()[ak * {T // 4} + 16 + rg] = new {F4} {{ X = pa4, Y = pa5, Z = pa6, W = pa7 }};")
+        w(f"                bT4.AsAligned16()[kb * {T // 4} + c4] = new {F4} {{ X = pb0, Y = pb1, Z = pb2, W = pb3 }};")
+        w(f"                bT4.AsAligned16()[(kb + 8) * {T // 4} + c4] = new {F4} {{ X = pb4, Y = pb5, Z = pb6, W = pb7 }};")
+    else:
+      for i in range(R):
         w(f"                aT[ak * {T} + ar0 + {16 * i}] = pa{i};")
-    for i in range(R):
+      for i in range(R):
         w(f"                bT[(bk0 + {2 * i}) * {T} + (tid & {T - 1})] = pb{i};")
     w("                Group.Barrier();")
     w("            }")
@@ -124,25 +146,49 @@ def kernel(name, k3, tapmajor=False, splitk=False):
     if tapmajor:
         w(f"                int icTiles = inC >> 4, tap = tn / icTiles, ic0 = (tn - tap * icTiles) << 4, ky = tap / 3, kx = tap - ky * 3;")
         w(f"                int kka = (ic0 + ak) * 9 + tap;")
-        for i in range(R):
-            w(f"                {{ int oc = rowBase + ar0 + {16 * i}; pa{i} = oc < outC ? weight[oc * K + kka] : 0f; }}")
-        w("                int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;")
-        w("                bool bOk = bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW;")
-        w("                int inHW = inH * inW, bBase = inBatchBase + (ic0 + bk0) * inHW + iy * inW + ix;")
-        for i in range(R):
-            w(f"                pb{i} = bOk ? input[bBase + {2 * i} * inHW] : 0f;")
+        if VEC4:
+            for i in range(R):
+                w(f"                {{ int oc = rowBase + {64 * (i // 4)} + 4 * rg + {i % 4}; pa{i} = oc < outC ? weight[oc * K + kka] : 0f; }}")
+            w("                int inHW = inH * inW;")
+            for c in range(4):
+                w(f"                int iy{c} = iyB{c} + ky * dilationH, ix{c} = ixB{c} + kx * dilationW;")
+                w(f"                bool bOk{c} = bnOk{c} && iy{c} >= 0 && iy{c} < inH && ix{c} >= 0 && ix{c} < inW; int bBase{c} = inBatchBase + (ic0 + kb) * inHW + iy{c} * inW + ix{c};")
+            for i in range(R):
+                c, h = i % 4, i // 4
+                w(f"                pb{i} = bOk{c} ? input[bBase{c} + {8 * h} * inHW] : 0f;")
+        else:
+            for i in range(R):
+                w(f"                {{ int oc = rowBase + ar0 + {16 * i}; pa{i} = oc < outC ? weight[oc * K + kka] : 0f; }}")
+            w("                int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;")
+            w("                bool bOk = bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW;")
+            w("                int inHW = inH * inW, bBase = inBatchBase + (ic0 + bk0) * inHW + iy * inW + ix;")
+            for i in range(R):
+                w(f"                pb{i} = bOk ? input[bBase + {2 * i} * inHW] : 0f;")
     else:
         w(f"                int kka = tn * {KB} + ak;")
         w("                bool kaOk = kka < K;")
-        for i in range(R):
-            w(f"                {{ int oc = rowBase + ar0 + {16 * i}; pa{i} = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }}")
-        for i in range(R):
-            w("                {")
-            w(f"                    int kk = tn * {KB} + bk0 + {2 * i};")
-            w("                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;")
-            w("                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;")
-            w(f"                    pb{i} = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;")
-            w("                }")
+        if VEC4:
+            for i in range(R):
+                w(f"                {{ int oc = rowBase + {64 * (i // 4)} + 4 * rg + {i % 4}; pa{i} = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }}")
+            for h in range(2):
+                w("                {")
+                w(f"                    int kk = tn * {KB} + kb + {8 * h}; bool kOk = kk < K;")
+                w("                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;")
+                w("                    int icBase = inBatchBase + ic * inH * inW;")
+                for c in range(4):
+                    w(f"                    {{ int iy = iyB{c} + ky * dilationH, ix = ixB{c} + kx * dilationW;")
+                    w(f"                      pb{4 * h + c} = (kOk && bnOk{c} && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[icBase + iy * inW + ix] : 0f; }}")
+                w("                }")
+        else:
+            for i in range(R):
+                w(f"                {{ int oc = rowBase + ar0 + {16 * i}; pa{i} = (oc < outC && kaOk) ? weight[oc * K + kka] : 0f; }}")
+            for i in range(R):
+                w("                {")
+                w(f"                    int kk = tn * {KB} + bk0 + {2 * i};")
+                w("                    int ic = kk / kHWn, rem = kk - ic * kHWn, ky = rem / kW, kx = rem - ky * kW;")
+                w("                    int iy = iyB + ky * dilationH, ix = ixB + kx * dilationW;")
+                w(f"                    pb{i} = (kk < K && bnOk && iy >= 0 && iy < inH && ix >= 0 && ix < inW) ? input[inBatchBase + (ic * inH + iy) * inW + ix] : 0f;")
+                w("                }")
     w("            }")
     w("            if (t < kt0) continue;" if splitk else "            if (t < 0) continue;")
     w("")
