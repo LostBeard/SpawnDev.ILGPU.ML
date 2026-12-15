@@ -90,6 +90,24 @@ public abstract partial class MLTestBase
                 }
                 finally { TiledGemm.EnableVecW = was; }
             }
+            else if (accelerator.AcceleratorType is AcceleratorType.Cuda or AcceleratorType.OpenCL)
+            {
+                // the open measurement (12-15, Data: one kernel form unless one is impossible): the portable tiled GEMM (tensor cores off) in its Vec form
+                // against VecW on CUDA / OpenCL; fresh DiTKernels each (the kernel is chosen at first use)
+                bool tc = DiTKernels.EnableTensorCores, vw = TiledGemm.VecWOnCudaOpenCL;
+                DiTKernels.EnableTensorCores = false;
+                try
+                {
+                    TiledGemm.VecWOnCudaOpenCL = false;
+                    var dkV = new DiTKernels(accelerator) { PreciseActivations = true };
+                    double tV = await Time(() => dkV.Linear(x.View, wv, bv, y.View, M, K, Nn));
+                    TiledGemm.VecWOnCudaOpenCL = true;
+                    var dkW = new DiTKernels(accelerator) { PreciseActivations = true };
+                    double tW = await Time(() => dkW.Linear(x.View, wv, bv, y.View, M, K, Nn));
+                    notes.Add($"tiled-GEMM linear (no tensor cores) Vec {tV:F2} ms, VecW {tW:F2} ms");
+                }
+                finally { DiTKernels.EnableTensorCores = tc; TiledGemm.VecWOnCudaOpenCL = vw; }
+            }
         }
         string line = $"{accelerator.AcceleratorType}: " + string.Join("; ", notes);
         Console.WriteLine("[MathCost] " + line);

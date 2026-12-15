@@ -113,7 +113,9 @@ public abstract partial class MLTestBase
         var k = new SdKernels(accelerator);
         // WebGPU (12-15): the same convolutions also through TiledGemm's Vec form (no VecW; scalar-backed by SpawnDev.ILGPU 5.4.76+) for the A/B against the
         // VecW form the default takes there; an SdKernels of its own (its GEMM is loaded at first use, with VecW off)
-        var kVec = accelerator.AcceleratorType == AcceleratorType.WebGPU ? new SdKernels(accelerator) : null;
+        // CUDA / OpenCL: the other way round, the alternate is VecW (TiledGemm.VecWOnCudaOpenCL; the open measurement, Data's one-form rule)
+        bool altIsVecW = accelerator.AcceleratorType is AcceleratorType.Cuda or AcceleratorType.OpenCL;
+        var kVec = new SdKernels(accelerator);
         var rng = new Random(7);
         var report = new List<string>();
         double totalHi = 0, totalLo = 0;
@@ -137,10 +139,10 @@ public abstract partial class MLTestBase
             async Task<double> Time(bool lo, SdKernels? kk = null)
             {
                 kk ??= k;
-                bool vecWas = Trellis2.TiledGemm.EnableVecW;
-                if (kk == kVec) Trellis2.TiledGemm.EnableVecW = false;   // kVec's GEMM is chosen on its first call
+                bool vecWas = Trellis2.TiledGemm.EnableVecW, wcWas = Trellis2.TiledGemm.VecWOnCudaOpenCL;
+                if (kk == kVec) { if (altIsVecW) Trellis2.TiledGemm.VecWOnCudaOpenCL = true; else Trellis2.TiledGemm.EnableVecW = false; }   // kVec's GEMM is chosen on its first call
                 try { kk.Conv(x.View, nbr.View, whi.View, bhi.View, y.View, M, C, C, 9, exact: true, lo ? wlo.View : null, lo ? blo.View : null); }   // warm (compile)
-                finally { Trellis2.TiledGemm.EnableVecW = vecWas; }
+                finally { Trellis2.TiledGemm.EnableVecW = vecWas; Trellis2.TiledGemm.VecWOnCudaOpenCL = wcWas; }
                 await accelerator.SynchronizeAsync();
                 // ~1 s busy first: short synced bursts leave an NVIDIA GPU at P8/P5 clocks (see MathCost_MLHotPaths_Bench)
                 var ramp = System.Diagnostics.Stopwatch.StartNew();
@@ -164,7 +166,7 @@ public abstract partial class MLTestBase
             double tLo = await Time(true);
             totalHi += tHi; totalLo += tLo;
             string vecNote = "";
-            if (kVec != null) { double vHi = await Time(false, kVec), vLo = await Time(true, kVec); vecNote = $", Vec form (no VecW) fp16 {vHi:F1} / +lo {vLo:F1} ms"; }
+            if (kVec != null) { double vHi = await Time(false, kVec), vLo = await Time(true, kVec); vecNote = $", {(altIsVecW ? "VecW form" : "Vec form (no VecW)")} fp16 {vHi:F1} / +lo {vLo:F1} ms"; }
             report.Add($"{H}x{W}x{C}: fp16 {tHi:F1} ms ({flop / tHi / 1e9:F2} TFLOPS, output hash {hash:x16}), +lo {tLo:F1} ms ({flop / tLo / 1e9:F2} TFLOPS effective){vecNote}");
         }
         string line = $"{accelerator.AcceleratorType} ({accelerator.Name}) median of {reps}: " + string.Join("; ", report) + $"; sum fp16 {totalHi:F0} ms, +lo {totalLo:F0} ms";

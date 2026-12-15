@@ -26,11 +26,17 @@ internal static class TiledGemm
     private static bool UseVec(Accelerator accelerator) => EnableVec && accelerator.AcceleratorType is AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.WebGPU;
     /// <summary>WebGPU takes the VecW forms (A as whole-F4 stores + 16-byte reads, B scalar): vec's lane stores into a vec4-read tile race in WGSL, so
     /// SpawnDev.ILGPU 5.4.76 scalar-backs them there. Env TILED_GEMM_VECW=0 keeps vec on WebGPU (the A/B).
-    /// OPEN MEASUREMENT (12-15, Data: no backend-specific kernel variants unless one form is impossible): VecW itself has not been timed on CUDA / OpenCL yet
-    /// (only the whole-F4-B restage was, and it cost CUDA 10-40%). Next: VecW on every Vec backend behind EnableVecW, A/B in MathCost_MLHotPaths_Bench /
-    /// Sd_VaeConv_Benchmark on CUDA and OpenCL; within noise -> VecW everywhere and Vec removed, else these numbers here as the exception's evidence.</summary>
+    /// WHY TWO FORMS (12-15, Data's rule: no backend-specific kernel variants unless one form is impossible): measured, run 147, RTX 4070, warmed clocks,
+    /// nothing else on the GPU (MathCost_MLHotPaths_Bench / Sd_VaeConv_Benchmark time both forms in one run). VecW is the faster form on WebGPU only:
+    ///   WebGPU (run 145b): DiT linear 4096x2048->8192 VecW 12.52 ms, Vec 14.68 (Vec scalar-backed there); VAE convs fp16 sum 104 vs ~112 ms.
+    ///   CUDA:   tiled-GEMM linear (no tensor cores) Vec 9.29 ms, VecW 11.18 (+20%); VAE conv 256x256x512 fp16 Vec 27.5, VecW 34.0 (+24%).
+    ///   OpenCL: Vec 8.76 ms, VecW 9.24 (+5%); VAE conv 256x256x512 fp16 Vec 26.2, VecW 27.7, with the low halves 31.9 vs 38.7 (+21%).
+    /// So CUDA / OpenCL keep Vec (no WGSL race there) and WebGPU takes VecW. VecWOnCudaOpenCL is the A/B switch for re-measuring.</summary>
     public static bool EnableVecW = System.Environment.GetEnvironmentVariable("TILED_GEMM_VECW") != "0";
-    private static bool UseVecW(Accelerator accelerator) => EnableVec && EnableVecW && accelerator.AcceleratorType == AcceleratorType.WebGPU;
+    /// <summary>A/B switch: true = CUDA and OpenCL take VecW too (measured slower there, run 147: see above). Default false.</summary>
+    public static bool VecWOnCudaOpenCL = false;
+    private static bool UseVecW(Accelerator accelerator) => EnableVec && EnableVecW && (accelerator.AcceleratorType == AcceleratorType.WebGPU
+        || VecWOnCudaOpenCL && accelerator.AcceleratorType is AcceleratorType.Cuda or AcceleratorType.OpenCL);
 
     /// <summary>The gathered-rows GEMM with BF16 weights (<see cref="GemmGatherBf16"/>): a kernel of its own, so <see cref="Gemm"/> keeps three k-loops.</summary>
     public static Action<FV, UV, UV, FV, FV, IV, int, int, int, int, int, int, int, int> ForGatherBf16(Accelerator accelerator) => UseVecW(accelerator) ? GemmGatherBf16VecW : UseVec(accelerator) ? GemmGatherBf16Vec : GemmGatherBf16;
