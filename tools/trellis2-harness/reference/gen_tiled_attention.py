@@ -123,10 +123,10 @@ def kernel_shuffle(D, self_attn, bias=False):
         for j in range(1, BKT):
             mx = f"MathF.Max({mx}, s{r}_{j})"
         w(f"            float mn{r} = MathF.Max(m{r}, {mx});")
-        w(f"            float corr{r} = MathF.Exp(m{r} - mn{r});")
+        w(f"            float corr{r} = IntrinsicMath.Fast.Exp(m{r} - mn{r});")
         w(f"            m{r} = mn{r};")
         for j in range(BKT):
-            w(f"            float p{r}_{j} = MathF.Exp(s{r}_{j} - mn{r});")
+            w(f"            float p{r}_{j} = IntrinsicMath.Fast.Exp(s{r}_{j} - mn{r});")
         w(f"            l{r} = l{r} * corr{r} + (" + " + ".join(f"p{r}_{j}" for j in range(BKT)) + ");")
         w("            " + " ".join(f"o{r}_{t} *= corr{r};" for t in range(DT)))
     for j in range(BKT):
@@ -213,10 +213,10 @@ def kernel(D, self_attn, shuffle, bias=False):
     for j in range(1, BKT):
         mx = f"MathF.Max({mx}, s{j})"
     w(f"            float mn = MathF.Max(m, {mx});")
-    w("            float corr = MathF.Exp(m - mn);")
+    w("            float corr = IntrinsicMath.Fast.Exp(m - mn);")
     w("            m = mn;")
     for j in range(BKT):
-        w(f"            float p{j} = MathF.Exp(s{j} - mn);")
+        w(f"            float p{j} = IntrinsicMath.Fast.Exp(s{j} - mn);")
     w("            l = l * corr + (" + " + ".join(f"p{j}" for j in range(BKT)) + ");")
     for t in range(DT):
         terms = mac_chain(((f"p{j}", f"vs[{j * D} + {P * t} + p]") for j in range(BKT)), seed=f"o{t} * corr")
@@ -240,6 +240,9 @@ def kernel(D, self_attn, shuffle, bias=False):
 # with 3 xor-shuffles and pass the probabilities to each other with broadcast shuffles (4 a key) for P V. One exp a score. ~3.5 FMAs a shared/shuffle op.
 # Shared memory: Q (scaled, transposed) 20 KB + K (transposed) 5 KB + V 5 KB = 30 KB: the host takes it where MaxSharedMemoryPerGroup allows (WebGPU adapters on
 # desktop GPUs: 32 KB) and the backend shuffles; otherwise the D = 40 shuffle / Smem kernels above. Same grid as the D = 40 shuffle kernel (128 queries a group).
+# exp (12-14): every score's exp and the running-max correction use IntrinsicMath.Fast.Exp (SpawnDev.ILGPU 5.4.75: the hardware exp2, within
+# 4 + 1.25|x| ulp; arguments here are s - max <= 0). MathF.Exp became the accurate exp in 5.4.75 and made these kernels 2.6-2.8x slower on WebGPU
+# (MathCost_MLHotPaths_Bench, RTX 4070: D40 self 17.05 -> 44.83 ms, D64 28.04 -> 79.14 ms); FlashAttention / PyTorch SDPA use the hardware exp too.
 RB_D, RB_Q, RB_K = 40, 128, 32
 
 def kernel_rb40(self_attn):
@@ -298,8 +301,8 @@ def kernel_rb40(self_attn):
     for r in range(4):
         w(f"            {{ float mx = MathF.Max(MathF.Max(s{r}_0, s{r}_1), MathF.Max(s{r}_2, s{r}_3));")
         w("              mx = MathF.Max(mx, Warp.ShuffleXor(mx, 1)); mx = MathF.Max(mx, Warp.ShuffleXor(mx, 2)); mx = MathF.Max(mx, Warp.ShuffleXor(mx, 4));")
-        w(f"              float mn = MathF.Max(m{r}, mx); float corr = MathF.Exp(m{r} - mn); m{r} = mn;")
-        w("              " + " ".join(f"s{r}_{j} = MathF.Exp(s{r}_{j} - mn);" for j in range(4)))
+        w(f"              float mn = MathF.Max(m{r}, mx); float corr = IntrinsicMath.Fast.Exp(m{r} - mn); m{r} = mn;")
+        w("              " + " ".join(f"s{r}_{j} = IntrinsicMath.Fast.Exp(s{r}_{j} - mn);" for j in range(4)))
         w(f"              l{r} = l{r} * corr + ((s{r}_0 + s{r}_1) + (s{r}_2 + s{r}_3));")
         w("              " + " ".join(f"o{r}_{t} *= corr;" for t in range(5)) + " }")
     w("            // P V: key c's probabilities live in lane c / 4 of the row group (s_r_(c % 4))")

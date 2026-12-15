@@ -2,6 +2,27 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## 5.8.68
+
+On SpawnDev.ILGPU 5.4.75 (accurate default math: MathF exp / tanh / pow / atan2 ... accurate on WebGPU, and on CUDA without the toolkit; WebGL keeps GLSL's own,
+an NVIDIA D3D11 driver miscompiles the accurate exp next to a log). Release gate: ML full gate on 5.4.75's code (local.3 = tag bc0ff0b5's library) 8440 passed,
+1 failed (a new test's bound, fixed and green: run 125) (run 124). Third opinion for 5.4.75 (TJ's request to Data): ML's A/B and its WebGL catch are below.
+
+- **Attention keeps the hardware exp** (`IntrinsicMath.Fast.Exp`, new in 5.4.75: exp2(x log2 e), within 4 + 1.25|x| ulp; arguments here are score - max <= 0):
+  the generated portable flash kernels (gen_tiled_attention.py, 672 sites), FusedAttention (46), SD's native attention and the reference-attention softmax. With the
+  accurate default these kernels ran 2.6-2.8x slower on WebGPU. MathCost_MLHotPaths_Bench, RTX 4070 WebGPU, 5.4.74 / 5.4.75 accurate / 5.4.75 + Fast.Exp:
+  SD 1.5 768 self-attention (9216 x 9216 x 8, D40) 17.05 / 44.83 / 17.77 ms; a D64 self-attention (4096 x 4096 x 16) 28.04 / 79.14 / 13.6-15.5 ms (faster than
+  5.4.74: the native exp2). Softmax, SiLU and the GELU-tanh epilogue are memory-bound and unchanged; everything elementwise stays on the accurate MathF. CUDA with
+  the toolkit: D40 unchanged, D64 19.9 -> 13.0 ms. 17 attention tests (float64 / CPU / ORT oracles, LTX at 10k and 41k tokens, D40 register-blocked, biased,
+  GQA / SWA, packed-attention fusion) green on all 6 lanes.
+- **Pow with a constant exponent** (ONNX `Pow`, `ElementWiseKernels.PowScalar`): exponent 2 = x * x, 0.5 = sqrt with pow's edges, -1 = 1 / x, 1 = a copy, 3 =
+  x * x * x (GELU-tanh exports carry Pow(x, 3)): exact or within 2 ulp in every math mode, instead of the general pow. `PowScalar_SpecialExponents_MatchCorrectlyRoundedPow`.
+  It also found that 5.4.74's NATIVE pow on WebGPU / WebGL is wrong for negative bases (pow(-1, 2.5) = 1, want NaN); 5.4.75's pow is right.
+- **New tests**: `MathEdge_ExpLogTanh_SpecialValues_MatchDotNet` (exp / log / tanh / sigmoid on -inf, -1e30, ..., 0, 88, 89, +inf, NaN, subnormals, every lane;
+  WebGL's GLSL exp within its documented 3 + 2|x| ulp), `MathCost_MLHotPaths_Bench`, `DA3Small_EmulatedF16_MatchesNativeF16` (WebGPU: the Apple path, Half
+  emulated: bit-identical for the fp32 DA3-Small). ML's full gate on 5.4.75-local.2 caught 7 WebGL NaN failures (training losses, SystemOne) from the accurate
+  exp in the cross-entropy kernel; 5.4.75 ships with WebGL's GLSL exp because of it.
+
 ## 5.8.67
 
 Release gate: all lanes 8424 passed, 0 failed (run 114, SpawnDev.ILGPU 5.4.74). Verified in SpawnGen by Lore on 5.8.67-local.2: TJ's 1024x768 x 257 upscale

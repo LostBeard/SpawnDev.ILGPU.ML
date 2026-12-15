@@ -1,6 +1,8 @@
 using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
+using SpawnDev.ILGPU.ML.Hub;
+using SpawnDev.ILGPU.ML.Tensors;
 using SpawnDev.ILGPU.WebGPU;
 using SpawnDev.ILGPU.WebGPU.Backend;
 using SpawnDev.UnitTesting;
@@ -89,4 +91,54 @@ public class WebGPUTests : MLTestBase
         finally { WebGPUBackend.VerboseLogging = prevVerbose; }
     });
 
+
+    /// <summary>
+    /// The Mac path on any PC (12-14, Data: on Apple Metal ILGPU's probe finds native f16 unrounded, so Half runs EMULATED; TJ's BrowserStack Mac run of
+    /// the deployed demo gave a "totally bad" DAv3 depth map): DA3-Small (the demo's onnx-community model, 224 gradient input as DA3Small_DepthMap_NotFlat)
+    /// on an accelerator created with <see cref="WebGPUBackend.ForceEmulatedF16"/> must match the same model on the normal accelerator (relative max error
+    /// 1e-3 of the output range). A WGSL compile failure on the emulated path (Data's "cannot assign to 'let'") fails the run outright.
+    /// </summary>
+    [TestMethod(Timeout = 600000, Category = "HeavyModel")]
+    public async Task<string> DA3Small_EmulatedF16_MatchesNativeF16() => await RunTest(async accelerator =>
+    {
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        var onnxBytes = await InferenceSession.DownloadBytesChunkedAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx"));
+        var extDataBytes = await InferenceSession.DownloadBytesChunkedAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx_data"));
+        var inputData = new float[3 * 224 * 224];
+        for (int c = 0; c < 3; c++) for (int y = 0; y < 224; y++) for (int x = 0; x < 224; x++) inputData[c * 224 * 224 + y * 224 + x] = (x / 223f) * 2f - 1f + 0.3f * MathF.Sin(y * 0.07f);
+        async Task<float[]> Depth(Accelerator acc)
+        {
+            using var session = InferenceSession.CreateFromOnnx(acc, onnxBytes, inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 1, 3, 224, 224 } }, externalData: extDataBytes);
+            using var inputBuf = acc.Allocate1D(inputData);
+            var outputs = await session.RunAsync(new Dictionary<string, Tensor> { [session.InputNames[0]] = new Tensor(inputBuf.View, new[] { 1, 1, 3, 224, 224 }) });
+            var output = outputs[session.OutputNames[0]];
+            int elems = output.ElementCount;
+            using var readBuf = acc.Allocate1D<float>(elems);
+            new ElementWiseKernels(acc).Scale(output.Data.SubView(0, elems), readBuf.View, elems, 1f);
+            await acc.SynchronizeAsync();
+            return await readBuf.CopyToHostAsync<float>(0, elems);
+        }
+        var native = await Depth(accelerator);
+        float[] emulated;
+        bool saved = WebGPUBackend.ForceEmulatedF16;
+        WebGPUBackend.ForceEmulatedF16 = true;
+        try
+        {
+            var (ctx2, acc2) = await CreateAcceleratorAsync();
+            using (ctx2) using (acc2) { emulated = await Depth(acc2); }
+        }
+        finally { WebGPUBackend.ForceEmulatedF16 = saved; }
+        float min = float.MaxValue, max = float.MinValue; double worst = 0; int nan = 0;
+        for (int i = 0; i < native.Length; i++) { min = MathF.Min(min, native[i]); max = MathF.Max(max, native[i]); }
+        for (int i = 0; i < native.Length; i++)
+        {
+            if (!float.IsFinite(emulated[i])) { nan++; continue; }
+            worst = Math.Max(worst, Math.Abs(emulated[i] - native[i]));
+        }
+        double rel = worst / Math.Max(1e-6, max - min);
+        string line = $"DA3-Small 224: emulated-f16 vs the normal accelerator: max |diff| {worst:E2} = {rel:E2} of the range [{min:F3}, {max:F3}], {nan} non-finite";
+        Console.WriteLine("[DA3F16] " + line);
+        if (nan > 0 || rel > 1e-3) throw new Exception(line);
+        return line;
+    });
 }

@@ -606,7 +606,7 @@ public sealed class DiTKernels
         float mx = float.NegativeInfinity;
         for (int j = 0; j < Nk; j++) mx = MathF.Max(mx, s[b + j]);
         float sum = 0f;
-        for (int j = 0; j < Nk; j++) { float e = MathF.Exp(s[b + j] - mx); s[b + j] = e; sum += e; }
+        for (int j = 0; j < Nk; j++) { float e = IntrinsicMath.Fast.Exp(s[b + j] - mx); s[b + j] = e; sum += e; }
         float inv = 1f / sum;
         for (int j = 0; j < Nk; j++) s[b + j] *= inv;
     }
@@ -620,14 +620,14 @@ public sealed class DiTKernels
         float mx = float.NegativeInfinity;
         for (int j = 0; j < Nk; j++) mx = MathF.Max(mx, s[b + j]);
         float sum = 0f;
-        for (int j = 0; j < Nk; j++) sum += MathF.Exp(s[b + j] - mx);
+        for (int j = 0; j < Nk; j++) sum += IntrinsicMath.Fast.Exp(s[b + j] - mx);
         stats[2 * row] = mx;
         stats[2 * row + 1] = 1f / sum;
     }
     private static void RowNormalizeImpl(Index1D i, FV s, FV stats, int Nk)
     {
         long row = (long)(int)i / Nk;
-        s[i] = MathF.Exp(s[i] - stats[2 * row]) * stats[2 * row + 1];
+        s[i] = IntrinsicMath.Fast.Exp(s[i] - stats[2 * row]) * stats[2 * row + 1];
     }
     private MemoryBuffer1D<float, Stride1D.Dense>? _rowStatsBuf;
     private readonly List<MemoryBuffer1D<float, Stride1D.Dense>> _retiredRowStats = new();   // outgrown: queued launches may still read them

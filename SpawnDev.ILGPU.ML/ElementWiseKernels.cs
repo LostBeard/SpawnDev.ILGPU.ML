@@ -1148,9 +1148,22 @@ public class ElementWiseKernels : IDisposable
     // (WebGPU): 62 Pow nodes, 1,144.8 ms of the 2,126 ms new-shape penalty (96% of everything attributable
     // to nodes) and the bulk of 215 MB of managed allocation per utterance, on a non-concurrent WASM GC.
     // Bulk data built in .NET and shoved at the GPU is exactly what the zero-copy rule forbids.
+    // mode (uniform, chosen on the host from the exponent): 1 = x^2 as x * x (one correctly rounded product: pow's exact result), 2 = x^0.5 as sqrt
+    // with pow's edges (pow(-0, 0.5) = +0, pow(-inf, 0.5) = +inf, where sqrt gives -0 / NaN), 3 = x^-1 as 1 / x, 4 = x^3 as x * x * x (two roundings:
+    // within ~2 ulp; GELU-tanh exports carry Pow(x, 3) over activations), else the general pow. 12-14: ILGPU
+    // 5.4.75 makes MathF.Pow accurate on WebGPU / WebGL (~0.3 ns a call against ~0.001 native, RTX 4070) and the normalisations' Pow(x, 2) runs over
+    // whole activations; the special forms are exact in every math mode.
     private static void PowScalarImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> a, float exponent,
-        ArrayView1D<float, Stride1D.Dense> output)
-    { output[idx] = MathF.Pow(a[idx], exponent); }
+        ArrayView1D<float, Stride1D.Dense> output, int mode)
+    {
+        float x = a[idx];
+        if (mode == 1) output[idx] = x * x;
+        else if (mode == 2) output[idx] = x == 0f ? 0f : (float.IsNegativeInfinity(x) ? float.PositiveInfinity : MathF.Sqrt(x));
+        else if (mode == 3) output[idx] = 1f / x;
+        else if (mode == 4) output[idx] = x * x * x;
+        else output[idx] = MathF.Pow(x, exponent);
+    }
+    internal static int PowScalarMode(float exponent) => exponent == 2f ? 1 : exponent == 0.5f ? 2 : exponent == -1f ? 3 : exponent == 3f ? 4 : 0;
 
     private static void AbsImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output)
     { float x = input[idx]; output[idx] = x < 0f ? -x : x; }
@@ -2081,12 +2094,13 @@ public class ElementWiseKernels : IDisposable
     public void PowScalar(ArrayView1D<float, Stride1D.Dense> a, float exponent,
         ArrayView1D<float, Stride1D.Dense> output, int count)
     {
+        if (exponent == 1f) { output.SubView(0, count).CopyFrom(a.SubView(0, count)); return; }      // x^1 = x (pow(NaN, 1) = NaN too)
         _powScalarKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D,
-            ArrayView1D<float, Stride1D.Dense>, float, ArrayView1D<float, Stride1D.Dense>>(PowScalarImpl);
-        _powScalarKernel(count, a, exponent, output);
+            ArrayView1D<float, Stride1D.Dense>, float, ArrayView1D<float, Stride1D.Dense>, int>(PowScalarImpl);
+        _powScalarKernel(count, a, exponent, output, PowScalarMode(exponent));
     }
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, float,
-        ArrayView1D<float, Stride1D.Dense>>? _powScalarKernel;
+        ArrayView1D<float, Stride1D.Dense>, int>? _powScalarKernel;
     public void Abs(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int count)
     { AbsKernel(count, input, output); }
     public void Neg(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int count)

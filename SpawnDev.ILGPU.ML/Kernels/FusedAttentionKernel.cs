@@ -594,8 +594,8 @@ public class FusedAttentionKernel : IDisposable
             // Branch-free online softmax: when score <= runningMax the correction is
             // exp(0) = 1 and nothing shifts; otherwise the running terms rescale.
             float newMax = MathF.Max(runningMax, score);
-            float correction = MathF.Exp(runningMax - newMax);
-            float weight = MathF.Exp(score - newMax);
+            float correction = IntrinsicMath.Fast.Exp(runningMax - newMax);
+            float weight = IntrinsicMath.Fast.Exp(score - newMax);
             runningSum = runningSum * correction + weight;
             weightedV = weightedV * correction + weight * V[kBase + d];
             runningMax = newMax;
@@ -609,8 +609,8 @@ public class FusedAttentionKernel : IDisposable
         {
             float sink = sinks[bh % sinkCount];
             float newMax = MathF.Max(runningMax, sink);
-            float correction = MathF.Exp(runningMax - newMax);
-            runningSum = runningSum * correction + MathF.Exp(sink - newMax);
+            float correction = IntrinsicMath.Fast.Exp(runningMax - newMax);
+            runningSum = runningSum * correction + IntrinsicMath.Fast.Exp(sink - newMax);
             weightedV = weightedV * correction; // sink contributes 0 to the value sum
             runningMax = newMax;
         }
@@ -678,8 +678,8 @@ public class FusedAttentionKernel : IDisposable
             score = score * valid + -1e30f * (1 - valid);
 
             float newMax = MathF.Max(runningMax, score);
-            float correction = MathF.Exp(runningMax - newMax);
-            float weight = MathF.Exp(score - newMax);
+            float correction = IntrinsicMath.Fast.Exp(runningMax - newMax);
+            float weight = IntrinsicMath.Fast.Exp(score - newMax);
             runningSum = runningSum * correction + weight;
             weightedV = weightedV * correction + weight * PrecisionConvert.ConvertToSingle(V[kBase + d]);
             runningMax = newMax;
@@ -689,8 +689,8 @@ public class FusedAttentionKernel : IDisposable
         {
             float sink = sinks[bh % sinkCount];
             float newMax = MathF.Max(runningMax, sink);
-            float correction = MathF.Exp(runningMax - newMax);
-            runningSum = runningSum * correction + MathF.Exp(sink - newMax);
+            float correction = IntrinsicMath.Fast.Exp(runningMax - newMax);
+            runningSum = runningSum * correction + IntrinsicMath.Fast.Exp(sink - newMax);
             weightedV = weightedV * correction;
             runningMax = newMax;
         }
@@ -778,8 +778,8 @@ public class FusedAttentionKernel : IDisposable
             score = score * valid + -1e30f * (1 - valid);
 
             float newMax = MathF.Max(runningMax, score);
-            float correction = MathF.Exp(runningMax - newMax);
-            float weight = MathF.Exp(score - newMax);
+            float correction = IntrinsicMath.Fast.Exp(runningMax - newMax);
+            float weight = IntrinsicMath.Fast.Exp(score - newMax);
             runningSum = runningSum * correction + weight;
             for (int dd = 0; dd < D; dd++)
                 sh[accBase + dd] = sh[accBase + dd] * correction + weight * PrecisionConvert.ConvertToSingle(V[kBase + dd]);
@@ -790,8 +790,8 @@ public class FusedAttentionKernel : IDisposable
         {
             float sink = sinks[bh % sinkCount];
             float newMax = MathF.Max(runningMax, sink);
-            float correction = MathF.Exp(runningMax - newMax);
-            runningSum = runningSum * correction + MathF.Exp(sink - newMax);
+            float correction = IntrinsicMath.Fast.Exp(runningMax - newMax);
+            runningSum = runningSum * correction + IntrinsicMath.Fast.Exp(sink - newMax);
             for (int dd = 0; dd < D; dd++) sh[accBase + dd] = sh[accBase + dd] * correction;
             runningMax = newMax;
         }
@@ -888,12 +888,12 @@ public class FusedAttentionKernel : IDisposable
             float m = -1e30f;
             for (int j = 0; j < LsKeys; j++) m = MathF.Max(m, sc[qlC * LsKeys + j]);
             float newMax = MathF.Max(runningMax, m);
-            float correction = MathF.Exp(runningMax - newMax);
+            float correction = IntrinsicMath.Fast.Exp(runningMax - newMax);
             runningSum *= correction;
             for (int d = 0; d < RegTileD; d++) acc[d] *= correction;
             for (int j = 0; j < LsKeys; j++)
             {
-                float w = MathF.Exp(sc[qlC * LsKeys + j] - newMax);
+                float w = IntrinsicMath.Fast.Exp(sc[qlC * LsKeys + j] - newMax);
                 runningSum += w;
                 int vBase = kvHeadBase + Math.Min(k0 + j, SKV - 1) * kvTokenStride;
                 for (int d = 0; d < RegTileD; d++)
@@ -908,8 +908,8 @@ public class FusedAttentionKernel : IDisposable
         {
             float sink = sinks[bh % sinkCount];
             float newMax = MathF.Max(runningMax, sink);
-            float correction = MathF.Exp(runningMax - newMax);
-            runningSum = runningSum * correction + MathF.Exp(sink - newMax);
+            float correction = IntrinsicMath.Fast.Exp(runningMax - newMax);
+            runningSum = runningSum * correction + IntrinsicMath.Fast.Exp(sink - newMax);
             for (int d = 0; d < RegTileD; d++) acc[d] *= correction;
         }
 
@@ -1003,12 +1003,12 @@ public class FusedAttentionKernel : IDisposable
             float m = -1e30f;
             for (int j = 0; j < LsKeys; j++) m = MathF.Max(m, sc[qlC * LsKeys + j]);
             float newMax = MathF.Max(runningMax, m);
-            float correction = MathF.Exp(runningMax - newMax);
+            float correction = IntrinsicMath.Fast.Exp(runningMax - newMax);
             runningSum *= correction;
             for (int d = 0; d < RegTileD; d++) acc[d] *= correction;
             for (int j = 0; j < LsKeys; j++)
             {
-                float w = MathF.Exp(sc[qlC * LsKeys + j] - newMax);
+                float w = IntrinsicMath.Fast.Exp(sc[qlC * LsKeys + j] - newMax);
                 runningSum += w;
                 int vBase4 = (kvHeadBase + Math.Min(k0 + j, SKV - 1) * kvTokenStride) >> 2;
                 for (int i = 0; i < RegTileD / 4; i++)
@@ -1027,8 +1027,8 @@ public class FusedAttentionKernel : IDisposable
         {
             float sink = sinks[bh % sinkCount];
             float newMax = MathF.Max(runningMax, sink);
-            float correction = MathF.Exp(runningMax - newMax);
-            runningSum = runningSum * correction + MathF.Exp(sink - newMax);
+            float correction = IntrinsicMath.Fast.Exp(runningMax - newMax);
+            runningSum = runningSum * correction + IntrinsicMath.Fast.Exp(sink - newMax);
             for (int d = 0; d < RegTileD; d++) acc[d] *= correction;
         }
 
@@ -1115,8 +1115,8 @@ public class FusedAttentionKernel : IDisposable
             score = score * valid + -1e30f * (1 - valid);
 
             float newMax = MathF.Max(runningMax, score);
-            float correction = MathF.Exp(runningMax - newMax);
-            float weight = MathF.Exp(score - newMax);
+            float correction = IntrinsicMath.Fast.Exp(runningMax - newMax);
+            float weight = IntrinsicMath.Fast.Exp(score - newMax);
             runningSum = runningSum * correction + weight;
             for (int d = 0; d < RegTileD; d++)
                 acc[d] = acc[d] * correction + weight * PrecisionConvert.ConvertToSingle(V[kBase + myDim + d]);
@@ -1127,8 +1127,8 @@ public class FusedAttentionKernel : IDisposable
         {
             float sink = sinks[bh % sinkCount];
             float newMax = MathF.Max(runningMax, sink);
-            float correction = MathF.Exp(runningMax - newMax);
-            runningSum = runningSum * correction + MathF.Exp(sink - newMax);
+            float correction = IntrinsicMath.Fast.Exp(runningMax - newMax);
+            runningSum = runningSum * correction + IntrinsicMath.Fast.Exp(sink - newMax);
             for (int d = 0; d < RegTileD; d++) acc[d] = acc[d] * correction;
             runningMax = newMax;
         }
@@ -1222,8 +1222,8 @@ public class FusedAttentionKernel : IDisposable
             score = score * valid + -1e30f * (1 - valid);
 
             float newMax = MathF.Max(runningMax, score);
-            float correction = MathF.Exp(runningMax - newMax);
-            float weight = MathF.Exp(score - newMax);
+            float correction = IntrinsicMath.Fast.Exp(runningMax - newMax);
+            float weight = IntrinsicMath.Fast.Exp(score - newMax);
             runningSum = runningSum * correction + weight;
             for (int i = 0; i < RegTileD / 4; i++)
             {
@@ -1240,8 +1240,8 @@ public class FusedAttentionKernel : IDisposable
         {
             float sink = sinks[bh % sinkCount];
             float newMax = MathF.Max(runningMax, sink);
-            float correction = MathF.Exp(runningMax - newMax);
-            runningSum = runningSum * correction + MathF.Exp(sink - newMax);
+            float correction = IntrinsicMath.Fast.Exp(runningMax - newMax);
+            runningSum = runningSum * correction + IntrinsicMath.Fast.Exp(sink - newMax);
             for (int d = 0; d < RegTileD; d++) acc[d] = acc[d] * correction;
             runningMax = newMax;
         }
@@ -1323,8 +1323,8 @@ public class FusedAttentionKernel : IDisposable
             {
                 float score = scores[kv];
                 float newMax = MathF.Max(runningMax, score);
-                float correction = MathF.Exp(runningMax - newMax);
-                float weight = MathF.Exp(score - newMax);
+                float correction = IntrinsicMath.Fast.Exp(runningMax - newMax);
+                float weight = IntrinsicMath.Fast.Exp(score - newMax);
                 runningSum = runningSum * correction + weight;
                 weightedV = weightedV * correction + weight * V[kvHead * kvHeadStride + kv * kvTokenStride + d];
                 runningMax = newMax;
@@ -1333,8 +1333,8 @@ public class FusedAttentionKernel : IDisposable
             {
                 float sink = sinks[bh % sinkCount];
                 float newMax = MathF.Max(runningMax, sink);
-                float correction = MathF.Exp(runningMax - newMax);
-                runningSum = runningSum * correction + MathF.Exp(sink - newMax);
+                float correction = IntrinsicMath.Fast.Exp(runningMax - newMax);
+                runningSum = runningSum * correction + IntrinsicMath.Fast.Exp(sink - newMax);
                 weightedV = weightedV * correction;
                 runningMax = newMax;
             }
@@ -1410,8 +1410,8 @@ public class FusedAttentionKernel : IDisposable
             {
                 float score = scores[kv];
                 float newMax = MathF.Max(runningMax, score);
-                float correction = MathF.Exp(runningMax - newMax);
-                float weight = MathF.Exp(score - newMax);
+                float correction = IntrinsicMath.Fast.Exp(runningMax - newMax);
+                float weight = IntrinsicMath.Fast.Exp(score - newMax);
                 runningSum = runningSum * correction + weight;
                 weightedV = weightedV * correction + weight * PrecisionConvert.ConvertToSingle(V[kvHead * kvHeadStride + kv * kvTokenStride + d]);
                 runningMax = newMax;
@@ -1420,8 +1420,8 @@ public class FusedAttentionKernel : IDisposable
             {
                 float sink = sinks[bh % sinkCount];
                 float newMax = MathF.Max(runningMax, sink);
-                float correction = MathF.Exp(runningMax - newMax);
-                runningSum = runningSum * correction + MathF.Exp(sink - newMax);
+                float correction = IntrinsicMath.Fast.Exp(runningMax - newMax);
+                runningSum = runningSum * correction + IntrinsicMath.Fast.Exp(sink - newMax);
                 weightedV = weightedV * correction;
                 runningMax = newMax;
             }
@@ -1530,7 +1530,7 @@ public class FusedAttentionKernel : IDisposable
             float l = 0f;
             for (int j = 0; j < SkChunk; j++)
             {
-                float w = m > -1e29f ? MathF.Exp(sc[tid * SkChunk + j] - m) : 0f;
+                float w = m > -1e29f ? IntrinsicMath.Fast.Exp(sc[tid * SkChunk + j] - m) : 0f;
                 sc[tid * SkChunk + j] = w;
                 l += w;
             }
@@ -1587,7 +1587,7 @@ public class FusedAttentionKernel : IDisposable
         {
             int b = ((kvHead * nSplits + sp) * rows + r) * (SkD + 2);
             float m = partials[b + SkD];
-            float w = m > -1e29f ? MathF.Exp(m - maxM) : 0f;
+            float w = m > -1e29f ? IntrinsicMath.Fast.Exp(m - maxM) : 0f;
             L = float.MultiplyAddEstimate(partials[b + SkD + 1], w, L);
             A = float.MultiplyAddEstimate(partials[b + d], w, A);
         }
@@ -1675,8 +1675,8 @@ public class FusedAttentionKernel : IDisposable
                 int vBase = kvHead * kvHeadStride + (blockStart + j) * kvTokenStride;
                 float score = scoresBlk[j];
                 float newMax = MathF.Max(runningMax, score);
-                float correction = MathF.Exp(runningMax - newMax);
-                float weight = MathF.Exp(score - newMax);
+                float correction = IntrinsicMath.Fast.Exp(runningMax - newMax);
+                float weight = IntrinsicMath.Fast.Exp(score - newMax);
                 runningSum = runningSum * correction + weight;
                 if (d0 < D) wV0 = wV0 * correction + weight * V[vBase + d0];
                 if (d1 < D) wV1 = wV1 * correction + weight * V[vBase + d1];
@@ -1691,8 +1691,8 @@ public class FusedAttentionKernel : IDisposable
         {
             float sink = sinks[bh % sinkCount];
             float newMax = MathF.Max(runningMax, sink);
-            float correction = MathF.Exp(runningMax - newMax);
-            runningSum = runningSum * correction + MathF.Exp(sink - newMax);
+            float correction = IntrinsicMath.Fast.Exp(runningMax - newMax);
+            runningSum = runningSum * correction + IntrinsicMath.Fast.Exp(sink - newMax);
             wV0 *= correction; wV1 *= correction; wV2 *= correction; wV3 *= correction;
             runningMax = newMax;
         }
@@ -1783,8 +1783,8 @@ public class FusedAttentionKernel : IDisposable
                 int vBase = kvHead * kvHeadStride + (blockStart + j) * kvTokenStride;
                 float score = scoresBlk[j];
                 float newMax = MathF.Max(runningMax, score);
-                float correction = MathF.Exp(runningMax - newMax);
-                float weight = MathF.Exp(score - newMax);
+                float correction = IntrinsicMath.Fast.Exp(runningMax - newMax);
+                float weight = IntrinsicMath.Fast.Exp(score - newMax);
                 runningSum = runningSum * correction + weight;
                 if (d0 < D) wV0 = wV0 * correction + weight * PrecisionConvert.ConvertToSingle(V[vBase + d0]);
                 if (d1 < D) wV1 = wV1 * correction + weight * PrecisionConvert.ConvertToSingle(V[vBase + d1]);
@@ -1799,8 +1799,8 @@ public class FusedAttentionKernel : IDisposable
         {
             float sink = sinks[bh % sinkCount];
             float newMax = MathF.Max(runningMax, sink);
-            float correction = MathF.Exp(runningMax - newMax);
-            runningSum = runningSum * correction + MathF.Exp(sink - newMax);
+            float correction = IntrinsicMath.Fast.Exp(runningMax - newMax);
+            runningSum = runningSum * correction + IntrinsicMath.Fast.Exp(sink - newMax);
             wV0 *= correction; wV1 *= correction; wV2 *= correction; wV3 *= correction;
             runningMax = newMax;
         }

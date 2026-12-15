@@ -883,7 +883,7 @@ public sealed class SdKernels
             long kb = (long)j * 3 * C + C + h * D, vb = kb + C;
             float s = 0f;
             for (int d = 0; d < D; d++) s = float.MultiplyAddEstimate(qkv[qb + d], qkv[kb + d], s);
-            float p = MathF.Exp(s * scale - mx);
+            float p = IntrinsicMath.Fast.Exp(s * scale - mx);
             sum += p;
             for (int d = 0; d < D; d++) o[ob + d] = float.MultiplyAddEstimate(p, qkv[vb + d], o[ob + d]);
         }
@@ -938,7 +938,7 @@ public sealed class SdKernels
         float mx = float.NegativeInfinity;
         for (int j = 0; j < N; j++) mx = MathF.Max(mx, s[b + j]);
         float sum = 0f;
-        for (int j = 0; j < N; j++) { float e = MathF.Exp((s[b + j] - mx) * scale); s[b + j] = e; sum += e; }
+        for (int j = 0; j < N; j++) { float e = IntrinsicMath.Fast.Exp((s[b + j] - mx) * scale); s[b + j] = e; sum += e; }
         float inv = 1f / sum;
         for (int j = 0; j < N; j++) s[b + j] *= inv;
     }
