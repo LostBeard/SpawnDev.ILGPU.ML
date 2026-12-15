@@ -250,9 +250,14 @@ public sealed class TextureBaker
         using var idMap = _acc.Allocate1D<int>(texels);
         using var bary = _acc.Allocate1D<float>((long)texels * 2);
         _zeroInt(texels, idMap.View);
+        // browser: each step below is its own command buffer (DeviceSync.Submit): the whole bake went out as one submission, and Windows resets a GPU
+        // whose one submission runs past ~2 s (TDR; TRELLIS.2 lost the device near the end of the pipeline on an RTX 2060, 2026-12-14).
         _raster(faceCount, uvs, faces, idMap.View, bary.View, size, faceCount);   // (dispatches run in order: the near pass sees every centre-covered texel)
+        _acc.Submit();
         _rasterNear(faceCount, uvs, faces, idMap.View, bary.View, size, faceCount);
+        _acc.Submit();
         using var hash = _sk.BuildHash(voxelCoords, voxelCount, grid);
+        _acc.Submit();
         var a = _acc.Allocate1D<float>((long)texels * 6);
         var b = _acc.Allocate1D<float>((long)texels * 6);
         _zeroF(texels * 6, a.View); _zeroF(texels * 6, b.View);
@@ -263,6 +268,7 @@ public sealed class TextureBaker
             _bakeAt(texels, idMap.View, at.View, hash.Keys.View, hash.Vals.View, voxelAttrs, a.View, grid, hash.Mask, hash.Shift);
         }
         else _bake(texels, idMap.View, bary.View, faces, positions, hash.Keys.View, hash.Vals.View, voxelAttrs, a.View, grid, hash.Mask, hash.Shift);
+        _acc.Submit();
         var covA = _acc.Allocate1D<int>(texels);
         var covB = _acc.Allocate1D<int>(texels);
         _coverFlag(texels, idMap.View, covA.View);
@@ -271,6 +277,7 @@ public sealed class TextureBaker
         {
             _dilate(texels, a.View, covA.View, b.View, covB.View, size);
             (a, b) = (b, a); (covA, covB) = (covB, covA);
+            _acc.Submit();
         }
         using var bc = _acc.Allocate1D<int>(texels);
         using var mr = _acc.Allocate1D<int>(texels);

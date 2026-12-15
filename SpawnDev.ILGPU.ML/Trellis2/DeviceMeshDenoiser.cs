@@ -73,10 +73,14 @@ public sealed class DeviceMeshDenoiser
         var cur = pa; var other = pb;
         for (int round = 0; round < Rounds; round++)
         {
+            // browser: every pass is its own command buffer (DeviceSync.Submit). 4 rounds x (1 + 5 + 12) passes over the full remeshed surface went out
+            // as ONE submission, and Windows resets a GPU whose one submission runs past ~2 s (TDR: TRELLIS.2 lost the device near the end of the
+            // pipeline on Lore's RTX 2060 after a Wan 2.2 run, Display event 4101, 2026-12-14). A submit costs microseconds.
             faceK(nf, cur.View, faces, fa.View, area.View);                                  // the normals of the current surface
+            _acc.Submit();
             var src = fa; var dst = fb;
-            for (int it = 0; it < NormalPasses; it++) { filter(nf, faces, vstart.View, vfaces.View, src.View, area.View, dst.View, inv); (src, dst) = (dst, src); }
-            for (int it = 0; it < VertexPasses; it++) { update(nv, cur.View, faces, vstart.View, vfaces.View, src.View, other.View); (cur, other) = (other, cur); }
+            for (int it = 0; it < NormalPasses; it++) { filter(nf, faces, vstart.View, vfaces.View, src.View, area.View, dst.View, inv); (src, dst) = (dst, src); _acc.Submit(); }
+            for (int it = 0; it < VertexPasses; it++) { update(nv, cur.View, faces, vstart.View, vfaces.View, src.View, other.View); (cur, other) = (other, cur); _acc.Submit(); }
         }
         positions.SubView(0, (long)nv * 3).CopyFrom(cur.View.SubView(0, (long)nv * 3));
         await _acc.SynchronizeAsync();

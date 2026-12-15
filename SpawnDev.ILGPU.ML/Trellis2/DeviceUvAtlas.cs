@@ -139,6 +139,7 @@ public sealed class DeviceUvAtlas
         {
             if ((it & 1) == 0) filter(nf, faces, vstart, vfaces, fa.View, area.View, fb.View, invSigma2);
             else filter(nf, faces, vstart, vfaces, fb.View, area.View, fa.View, invSigma2);
+            _acc.Submit();                                   // browser: one command buffer per pass (the ~2 s GPU watchdog, DeviceSync.Submit)
         }
         vertexK(nv, vstart, vfaces, (iterations & 1) == 1 ? fb.View : fa.View, area.View, vn);
         await _acc.SynchronizeAsync();                       // the temporaries are freed on return
@@ -592,6 +593,7 @@ public sealed class DeviceUvAtlas
             {
                 if ((it & 1) == 0) filter(nf, faces, vstart.View, vfaces.View, fn.View, area.View, fn2.View, inv);
                 else filter(nf, faces, vstart.View, vfaces.View, fn2.View, area.View, fn.View, inv);
+                _acc.Submit();                               // browser: one command buffer per pass (the ~2 s GPU watchdog, DeviceSync.Submit)
             }
             if ((chartPasses & 1) == 1) fn.View.CopyFrom(fn2.View);
             await _acc.SynchronizeAsync();
@@ -633,6 +635,7 @@ public sealed class DeviceUvAtlas
                             grow(nf, adj.View, label.View, newLabel.View, fn.View, sumN.View, frozen.View, cone.View);
                             accum(nf, label.View, newLabel.View, fn.View, wq.View, sumN.View, cnt.View);
                             (label, newLabel) = (newLabel, label);
+                            _acc.Submit();
                         }
                         labelled = (await cnt.View.CopyToHostAsync())[0];
                         if (labelled == 0) break;

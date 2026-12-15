@@ -26,8 +26,12 @@ public abstract partial class MLTestBase
         async Task<double> Time(Action run)
         {
             run(); await accelerator.SynchronizeAsync();                                            // warm (compile)
+            // clocks: short synced bursts leave an NVIDIA GPU in a power-saving state (RTX 4070 measured at 210-615 MHz, P8/P5, through a whole
+            // run of this bench, 2026-12-14: D40 attention read 32-34 ms against 17.8 at full clocks). Keep it busy ~1 s first so it reaches P0.
+            var ramp = System.Diagnostics.Stopwatch.StartNew();
+            while (ramp.ElapsedMilliseconds < 1000) { run(); await accelerator.SynchronizeAsync(); }
             double best = double.MaxValue;
-            for (int rep = 0; rep < 3; rep++)
+            for (int rep = 0; rep < 5; rep++)
             {
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 run(); await accelerator.SynchronizeAsync();

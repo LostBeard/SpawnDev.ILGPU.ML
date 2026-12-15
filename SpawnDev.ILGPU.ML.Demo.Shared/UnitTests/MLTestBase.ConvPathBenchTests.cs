@@ -74,9 +74,13 @@ public abstract partial class MLTestBase
                 using var xl = accelerator.Allocate1D(R((long)N * K)); using var wl = accelerator.Allocate1D(R((long)K * outC)); using var yl = accelerator.Allocate1D<float>((long)N * outC);
                 void Conv() => conv.ForwardPadded(x.View, wc.View, bc.View, yc.View, inC, H, H, outC, 3, 3, 1, 1, 1, 1, 1);
                 void Lin() => lin.Forward(xl.View, wl.View, bc.View, yl.View, N, K, outC, Kernels.FusedActivation.None);
+                bool clocksUp = false;
                 async Task<double> Time(Action f)
                 {
                     f(); await accelerator.SynchronizeAsync();
+                    // ~1 s of work before the FIRST measurement: short synced bursts leave an NVIDIA GPU at P8/P5 clocks (see MathCost_MLHotPaths_Bench);
+                    // once up, the back-to-back measurements keep it there (once a test: 30 s budget)
+                    if (!clocksUp) { var ramp = System.Diagnostics.Stopwatch.StartNew(); while (ramp.ElapsedMilliseconds < 1000) { f(); await accelerator.SynchronizeAsync(); } clocksUp = true; }
                     var t = new List<double>();
                     for (int r = 0; r < 5; r++) { var sw = System.Diagnostics.Stopwatch.StartNew(); f(); await accelerator.SynchronizeAsync(); t.Add(sw.Elapsed.TotalMilliseconds); }
                     t.Sort(); return t[2];
