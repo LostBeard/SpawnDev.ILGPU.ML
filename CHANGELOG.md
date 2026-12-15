@@ -2,6 +2,23 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## 5.8.71
+
+On SpawnDev.ILGPU 5.4.77.
+
+- **A full browser storage quota no longer fails a model load** (Lore, 12-15: on a fresh BrowserStack Mac profile FLUX.2 Klein failed after SD-Turbo
+  and SD 1.5 with "The operation failed because it would cause the application to exceed its storage quota"). TJ's rule: models cached by EARLIER
+  sessions are evicted, least recently used first (partials first), and the download resumes from its last durable byte; models THIS page session
+  opened are never thrown away (`OpfsModelCache.SessionStartMs`); when only those are left, the model streams uncached from the source
+  (`FetchRangeStream`: fetch ranges, bytes kept in JS, so the GPU upload stays zero-copy) and its partial is removed (a kept partial was evicted and
+  rewritten by every next download). `HttpModelDownloader.StreamUncachedWhenFull` (default true; false = fail with `ModelStoreFullException`, "The
+  browser's storage for this site is full: ..."), `LastQuotaEvictedBytes`, `LastStreamedUncached`. Lore's gate (Apple M6, fresh profile, SpawnGen):
+  SD-Turbo, SD 1.5, FLUX.2 Klein all finish, pictures identical to the known-good runs, no file of the session evicted.
+- TiledGemm: the WebGPU-only VecW form is the documented exception to the one-form rule: measured slower on CUDA (+20-24%) and OpenCL (+5-21%)
+  (run 147); `TiledGemm.VecWOnCudaOpenCL` re-measures it. MathCost_MLHotPaths_Bench and Sd_VaeConv_Benchmark time both forms on every lane.
+- Release gate: all lanes 8443 passed, 0 failed (run 152, SpawnDev.ILGPU 5.4.77); the quota tests (run 151).
+- SystemOne_Snake_BehavioralClone_AgreesWithTeacher prints its phase times (WebGL: training ~109 s, the 10 policy games ~42 s on an RTX 4070 box).
+
 ## 5.8.70
 
 On SpawnDev.ILGPU 5.4.77 (5.4.76's shared-memory race fix + 5.4.77's Metal accuracy: on Apple GPUs WGSL let Metal regroup the accurate math's
