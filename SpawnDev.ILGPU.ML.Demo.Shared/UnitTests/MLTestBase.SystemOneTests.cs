@@ -185,6 +185,51 @@ public abstract partial class MLTestBase
         Console.WriteLine($"[SystemOne] Decide latency={resp.DecisionLatencyMs:F3} ms params={head.ParameterCount}");
     });
 
+    /// <summary>
+    /// The batched decide path (one head forward for many games: SystemOneDecisionHead.ChooseBatchAsync, SnakeSystemOnePolicy.DecideBatchAsync, which the
+    /// policy evaluation now uses) gives every game the action the single-game path (DecideAsync) gives it, and the same choice probabilities: 8 games
+    /// walked to different positions by the teacher, an untrained head (the path, not the policy, is under test), plus a 70-state batch (more than the
+    /// head's 64-row max batch: the chunked forward).
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task<string> SystemOne_Snake_DecideBatch_MatchesSingle() => await RunTest(async accelerator =>
+    {
+        using var head = SnakeSystemOneSpec.CreateHead(accelerator);
+        var games = new List<SnakeGame>();
+        for (int g = 0; g < 8; g++)
+        {
+            var game = new SnakeGame(SnakeGame.DefaultGridSize, 900 + g * 17);
+            for (int s = 0; s < 5 + g * 7 && game.IsAlive; s++) { game.SetAction(SnakeTeacher.Choose(game)); game.Tick(); }
+            if (game.IsAlive) games.Add(game);
+        }
+        if (games.Count < 4) throw new Exception($"setup: only {games.Count} games alive");
+        var batched = await SnakeSystemOnePolicy.DecideBatchAsync(head, games);
+        for (int i = 0; i < games.Count; i++)
+        {
+            var (single, _, _) = await SnakeSystemOnePolicy.DecideAsync(head, games[i]);
+            if (single != batched[i]) throw new Exception($"game {i}: batched {batched[i]} != single {single}");
+        }
+        // probabilities, chunked: 70 states (head max batch 64)
+        int n = 70;
+        var states = new float[n * head.StateDim];
+        var rng = new Random(5);
+        for (int i = 0; i < states.Length; i++) states[i] = (float)(rng.NextDouble() * 2 - 1);
+        var many = await head.ChooseBatchAsync(states, n, SnakeSystemOnePolicy.MoveQuestion);
+        float worst = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            var one = new float[head.StateDim];
+            Array.Copy(states, i * head.StateDim, one, 0, head.StateDim);
+            var a = await head.ChooseAsync(one, SnakeSystemOnePolicy.MoveQuestion);
+            if (a.Choice != many[i].Choice) throw new Exception($"state {i}: batched choice {many[i].Choice} != single {a.Choice}");
+            foreach (var (k, p) in a.Probabilities) worst = Math.Max(worst, Math.Abs(p - many[i].Probabilities[k]));
+        }
+        if (worst > 1e-5f) throw new Exception($"batched probabilities differ from single by {worst:E2}");
+        var line = $"{games.Count} games: batched actions == single; {n} states (chunked at 64): choices equal, max prob diff {worst:E2}";
+        Console.WriteLine("[SystemOne] " + line);
+        return line;
+    });
+
     [TestMethod(Timeout = 300000)]
     public async Task SystemOne_Snake_BehavioralClone_AgreesWithTeacher() => await RunTest(async accelerator =>
     {

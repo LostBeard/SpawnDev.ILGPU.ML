@@ -22,6 +22,7 @@ public sealed class SystemOneDecisionHead : IDisposable
     public const int DefaultHidden = 64;
 
     private readonly TrainableModel _model;
+    private readonly int _maxBatchSize;
     private bool _disposed;
 
     public int StateDim { get; }
@@ -43,6 +44,7 @@ public sealed class SystemOneDecisionHead : IDisposable
         _model.AddReLU();
         _model.AddLinear(hidden, numOptions);
         _model.Build(maxBatchSize: maxBatchSize);
+        _maxBatchSize = maxBatchSize;
     }
 
     /// <summary>
@@ -166,6 +168,45 @@ public sealed class SystemOneDecisionHead : IDisposable
 
     public Task<ChoiceAnswer> ChooseAsync(float[] state, ChoiceQuestion question) =>
         ChooseAsync(state, question, allowedMask: null);
+
+    /// <summary>
+    /// <see cref="ChooseAsync(float[], ChoiceQuestion, bool[])"/> for many states in ONE forward each chunk of up to the head's max batch: <paramref name="states"/>
+    /// is row-major [<paramref name="count"/>, <see cref="StateDim"/>], <paramref name="allowedMasks"/> (optional, per row, a null entry = no mask). Each row's
+    /// answer equals what <see cref="ChooseAsync(float[], ChoiceQuestion, bool[])"/> gives for that state alone; one GPU round trip instead of
+    /// <paramref name="count"/> (12-15: the Snake policy evaluation spent ~45 s of round trips playing 10 games one move at a time, on every browser backend).
+    /// </summary>
+    public async Task<ChoiceAnswer[]> ChooseBatchAsync(float[] states, int count, ChoiceQuestion question, IReadOnlyList<bool[]?>? allowedMasks = null)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (count < 1) throw new ArgumentOutOfRangeException(nameof(count));
+        if (states.Length < count * StateDim)
+            throw new ArgumentException($"States hold {states.Length} values, {count} x {StateDim} needed.", nameof(states));
+        if (allowedMasks != null && allowedMasks.Count < count)
+            throw new ArgumentException($"{allowedMasks.Count} masks for {count} states.", nameof(allowedMasks));
+        var keys = question.Criteria.Keys.ToArray();
+        if (keys.Length != NumOptions)
+            throw new ArgumentException($"Choice has {keys.Length} options but this head was built for {NumOptions}.", nameof(question));
+        var answers = new ChoiceAnswer[count];
+        for (int b0 = 0; b0 < count; b0 += _maxBatchSize)
+        {
+            int n = Math.Min(_maxBatchSize, count - b0);
+            float[] chunk;
+            if (b0 == 0 && n * StateDim == states.Length) chunk = states;
+            else { chunk = new float[n * StateDim]; Array.Copy(states, b0 * StateDim, chunk, 0, n * StateDim); }
+            var probs = await _model.PredictProbsAsync(chunk, batchSize: n).ConfigureAwait(false);
+            for (int b = 0; b < n; b++)
+            {
+                var row = new float[NumOptions];
+                Array.Copy(probs, b * NumOptions, row, 0, NumOptions);
+                var raw = BuildChoice(keys, row);
+                var mask = allowedMasks?[b0 + b];
+                if (mask != null && mask.Length != NumOptions)
+                    throw new ArgumentException($"Mask length {mask.Length} != NumOptions {NumOptions}.", nameof(allowedMasks));
+                answers[b0 + b] = mask == null ? raw : SystemOneChoiceMask.Apply(raw, mask, keys);
+            }
+        }
+        return answers;
+    }
 
     /// <summary>
     /// Softmax choice, optionally masked to legal options then renormalized.

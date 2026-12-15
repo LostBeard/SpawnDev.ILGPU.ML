@@ -199,23 +199,30 @@ public static class SnakeSystemOneTrainer
         int seed = 200,
         IProgress<SnakeTrainProgress>? progress = null)
     {
+        // All games in lockstep, one batched head forward a step for every game still alive (SnakeSystemOnePolicy.DecideBatchAsync): each game makes the
+        // moves it would make alone, with one GPU round trip a step instead of one a move (12-15: ~45 s of round trips for 10 games on every browser backend).
         var scores = new int[games];
-        for (int g = 0; g < games; g++)
+        var all = new SnakeGame[games];
+        for (int g = 0; g < games; g++) all[g] = new SnakeGame(SnakeGame.DefaultGridSize, seed + g * 31);
+        var alive = new List<SnakeGame>(games);
+        for (int s = 0; s < maxSteps; s++)
         {
-            var game = new SnakeGame(SnakeGame.DefaultGridSize, seed + g * 31);
-            for (int s = 0; s < maxSteps && game.IsAlive; s++)
+            alive.Clear();
+            foreach (var game in all) if (game.IsAlive) alive.Add(game);
+            if (alive.Count == 0) break;
+            var actions = await SnakeSystemOnePolicy.DecideBatchAsync(head, alive).ConfigureAwait(false);
+            for (int i = 0; i < alive.Count; i++)
             {
-                var (action, _, _) = await SnakeSystemOnePolicy.DecideAsync(head, game).ConfigureAwait(false);
-                game.SetAction(action);
-                game.Tick();
+                alive[i].SetAction(actions[i]);
+                alive[i].Tick();
             }
-            scores[g] = game.Score;
-            progress?.Report(new SnakeTrainProgress(
-                0.92f + 0.08f * ((g + 1) / (float)games),
-                $"Evaluating policy ({g + 1}/{games})",
-                0, 0, null));
-            await Task.Yield();
+            if ((s & 63) == 0)
+            {
+                progress?.Report(new SnakeTrainProgress(0.92f + 0.08f * (s / (float)maxSteps), $"Evaluating policy (step {s}, {alive.Count}/{games} alive)", 0, 0, null));
+                await Task.Yield();
+            }
         }
+        for (int g = 0; g < games; g++) scores[g] = all[g].Score;
 
         double sum = 0;
         int max = 0;
