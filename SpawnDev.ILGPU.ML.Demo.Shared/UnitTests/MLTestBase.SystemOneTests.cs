@@ -189,6 +189,8 @@ public abstract partial class MLTestBase
     public async Task SystemOne_Snake_BehavioralClone_AgreesWithTeacher() => await RunTest(async accelerator =>
     {
         using var head = SnakeSystemOneSpec.CreateHead(accelerator);
+        // phase times in the line (12-15: WebGL ran 306.7 s against the 300 s budget on an i7-4770, Lore's NV1080 gate; which phase is the cost)
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         float loss = await SnakeSystemOneTrainer.TrainAsync(
             head,
             sampleCount: 4096,
@@ -196,10 +198,14 @@ public abstract partial class MLTestBase
             batchSize: 32,
             learningRate: 0.05f,
             seed: 7);
+        double trainMs = sw.Elapsed.TotalMilliseconds; sw.Restart();
 
         float agree = await SnakeSystemOneTrainer.AgreementAsync(head, sampleCount: 256, seed: 123);
+        double agreeMs = sw.Elapsed.TotalMilliseconds; sw.Restart();
         var (mean, max) = await SnakeSystemOneTrainer.EvaluatePolicyScoresAsync(head, games: 10, seed: 50);
-        Console.WriteLine($"[SystemOne] BC loss={loss:F4} agree={agree:P1} policy mean={mean:F1} max={max}");
+        double policyMs = sw.Elapsed.TotalMilliseconds;
+        Console.WriteLine($"[SystemOne] BC loss={loss:F4} agree={agree:P1} policy mean={mean:F1} max={max}; {accelerator.AcceleratorType} train {trainMs / 1000:F1} s, " +
+            $"agreement {agreeMs / 1000:F1} s, policy games {policyMs / 1000:F1} s");
         if (agree < 0.85f)
             throw new Exception($"Held-out teacher agreement {agree:P1} < 85%");
         if (mean < 12.0)

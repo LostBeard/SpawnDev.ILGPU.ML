@@ -209,12 +209,15 @@ public class HttpModelDownloader
             catch (ModelStoreFullException full) when (StreamUncachedWhenFull && !cancellationToken.IsCancellationRequested)
             {
                 // Full, and only this session's models (or nothing) are cached: stream THIS model straight from the source instead of failing the run (TJ 12-15,
-                // option c). The partial stays in the store, so a later session resumes it once there is room; this load reads ranges with fetch, bytes kept in JS.
+                // option c); this load reads ranges with fetch, bytes kept in JS. Its partial is REMOVED: on a full store the next download's room-making
+                // evicts partials first, so a kept partial was written, evicted and written again every model (Lore, a fresh BrowserStack Mac profile), and
+                // the room it holds is room the next file needs.
                 var st = await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false);
                 if (st.TotalBytes <= 0) throw;   // a source that hides its size cannot be streamed by ranges
+                try { await _store.RemoveAsync(key, cancellationToken).ConfigureAwait(false); } catch { /* best effort: a partial left behind is evictable */ }
                 LastStreamedUncached++;
-                Console.WriteLine($"[ModelDownload] {key}: storage full and only this session's models are cached: streaming uncached ({st.TotalBytes:N0} bytes, " +
-                    $"{full.BytesHeld:N0} kept as a partial)");
+                Console.WriteLine($"[ModelDownload] {key}: storage full and only this session's models are cached: streaming uncached ({st.TotalBytes:N0} bytes; " +
+                    $"the {full.BytesHeld:N0}-byte partial removed)");
                 progress?.Report(new ModelDownloadProgress(st.TotalBytes, st.TotalBytes, false));
                 return new FetchRangeStream(url, st.TotalBytes);
             }
@@ -272,7 +275,7 @@ public class HttpModelDownloader
 
     /// <summary>
     /// When the store is full and only this page session's models could be evicted, stream the model straight from the source (fetch ranges, bytes kept in JS)
-    /// instead of failing the load (TJ 12-15). False: such a load fails with <see cref="ModelStoreFullException"/>. Default true.
+    /// instead of failing the load (TJ 12-15); its partial download is removed. False: such a load fails with <see cref="ModelStoreFullException"/>. Default true.
     /// </summary>
     public bool StreamUncachedWhenFull { get; set; } = true;
 

@@ -154,6 +154,7 @@ public abstract partial class MLTestBase
                 if (!(await ReadAll(streamed)).AsSpan().SequenceEqual(full)) throw new Exception("(2) the uncached stream differs from the reference");
             }
             bool otherKept = await ((IModelStore)cache).ExistsAsync(other);
+            if ((await cache.GetStateAsync(key)).Exists) throw new Exception("(2) the streamed model's partial was kept: the next download would evict and rewrite it");
             notes.Add($"only this session's entry: {(otherKept ? "kept" : "EVICTED")}, streamed uncached ({cache.Downloader.LastStreamedUncached - streamedBefore}), bytes identical");
             if (!otherKept || cache.Downloader.LastQuotaEvictedBytes != evictedBefore) throw new Exception("(2) this session's entry was evicted");
             if (cache.Downloader.LastStreamedUncached - streamedBefore != 1) throw new Exception("(2) the load did not stream uncached");
