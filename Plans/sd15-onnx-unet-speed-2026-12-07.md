@@ -473,6 +473,10 @@ RegBlockedLargeBatched (Winograd) 128.8 /55, FusedRegBlockedLargeLinearActivatio
   Switch DiTKernels.UseRb40Vt; default pending a BrowserStack Apple M6 A/B (Lore).
 - Large GEMM double-buffered (2 x 16 KB tiles, one barrier a k tile; run 160, NOT committed, patch kept in the session scratchpad large-db-v1):
   bit-identical, but 4070 CUDA 1.01-1.02x, OpenCL 0.85-0.93x, WebGPU 0.83-0.91x. The barrier is not what holds these kernels; do not retry.
+- The same 4070 runs the 9216 x 320 x 1280 large linear at 11.5 TFLOP/s on CUDA and 6.9 on WebGPU. Our WGSL is not the gap (DemoConsole
+  WGSLDUMP ... grouped): RegBlockedLargeBatchedImpl's k step is 4 vec4 workgroup loads + 64 fma, no emulated 64-bit ops, 2 barriers a tile. The fused
+  linear's WGSL is ~9.7k lines, all in the activation epilogue (FusedActivate inlined per output: 128 accurate Exp_0 + 64 _f32_div_rn), branched on
+  a uniform, so it costs code size only. What is left sits below the WGSL (Tint's robustness clamps, D3D12 / DXC); measure there before changing ML.
 
 ## Next (open)
 
