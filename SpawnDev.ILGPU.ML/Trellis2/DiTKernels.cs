@@ -760,9 +760,23 @@ public sealed class DiTKernels
     /// <summary>Whether the last D = 40 attention here ran the register-blocked kernels (tests).</summary>
     internal bool RanRegisterBlockedD40 => _rb40Ok == true && Rb40Fits;
     private bool Rb40Fits => UseRegisterBlockedD40 && _rb40Ok != false && _acc.MaxSharedMemoryPerGroup >= TiledAttention.SharedBytesRb40 && _acc.WarpSize >= 8;
+    /// <summary>
+    /// 12-15, A/B until measured on Lore's RTX 2060: D = 40 takes TiledAttention.CrossD40Pv / SelfD40Pv (P through shared memory, V transposed: ~8.9 FMAs a
+    /// shared op in P V against ~2.2; 64 queries / 128 threads a group) instead of the Rb kernels. Same arithmetic in the same order (bit-identical).
+    /// Settable; TRELLIS2_RB40V=1 turns it on.
+    /// </summary>
+    public static bool UseRb40Pv = Environment.GetEnvironmentVariable("TRELLIS2_RB40V") == "1";
+    private bool? _pv40Ok;
+    private static readonly KernelSpecialization PvSpec = new(TiledAttention.ThreadsPv40, null);
+    private Action<KernelConfig, FV, FV, FV, int, int, int, int, int, int, int, int>? _pv40Cross;
+    private Action<KernelConfig, FV, FV, int, int, int, int, int, int, int, int>? _pv40Self;
+    private bool Pv40Fits => UseRb40Pv && Rb40Fits && _pv40Ok != false && _acc.MaxSharedMemoryPerGroup >= TiledAttention.SharedBytesPv40;
+    /// <summary>Whether the last D = 40 attention here ran the Pv kernels (tests).</summary>
+    internal bool RanPv40 => _pv40Ok == true && Pv40Fits;
     /// <summary>The queries a group of the portable kernel this backend runs at width <paramref name="D"/> (sets the grid).</summary>
     private int TiledQueriesPerGroup(int D)
-        => _shuffleOk != true ? TiledAttention.QueriesPerGroupSmem : D == 40 && _rb40Ok == true && Rb40Fits ? TiledAttention.QueriesPerGroupRb40 : TiledAttention.QueriesPerGroupFor(D);
+        => _shuffleOk != true ? TiledAttention.QueriesPerGroupSmem : D == 40 && RanPv40 ? TiledAttention.QueriesPerGroupPv40
+         : D == 40 && _rb40Ok == true && Rb40Fits ? TiledAttention.QueriesPerGroupRb40 : TiledAttention.QueriesPerGroupFor(D);
 
     /// <summary>
     /// WebGPU: build the pipelines of the large generated kernels (bf16 tiled GEMM; flash attention self/cross at D 128 and self at D 64, in
@@ -814,13 +828,19 @@ public sealed class DiTKernels
     private KernelConfig Cfg(int Nq, int H, int D = 128)
     {
         int qpg = TiledQueriesPerGroup(D);
-        return new KernelConfig(((Nq + qpg - 1) / qpg) * H, TiledAttention.Threads);
+        return new KernelConfig(((Nq + qpg - 1) / qpg) * H, D == 40 && _shuffleOk == true && RanPv40 ? TiledAttention.ThreadsPv40 : TiledAttention.Threads);
     }
 
     // The shuffle kernel is tried first; a backend that cannot compile Warp.ShuffleXor (or whose warps are narrower than the lanes a query
     // spans) gets the shared-memory reduction variant.
     private Action<KernelConfig, FV, FV, FV, int, int, int, int, int, int, int, int> CrossKernel(int key)
     {
+        if (key / 2 == Rb40Index && Pv40Fits && global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffle(_acc))
+        {
+            if (_pv40Cross != null) return _pv40Cross;
+            try { _pv40Cross = _acc.LoadStreamKernel<FV, FV, FV, int, int, int, int, int, int, int, int>(TiledAttention.CrossD40Pv, PvSpec); _shuffleOk = true; _pv40Ok = true; return _pv40Cross; }
+            catch (Exception ex) when (ex is global::ILGPU.InternalCompilerException || ex.InnerException is global::ILGPU.Backends.InvalidCodeGenerationException || ex is NotSupportedException) { _pv40Ok = false; }
+        }
         if (key / 2 == Rb40Index && Rb40Fits && _rb40Cross != null) return _rb40Cross;
         if (_tiledCross[key] != null && !(key / 2 == Rb40Index && Rb40Fits && _rb40Cross == null && _rb40Ok != false)) return _tiledCross[key]!;
         if (_acc.WarpSize < TiledAttention.LanesPerQuery || !global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffle(_acc)) _shuffleOk = false;   // a fixed warp whose lanes exchange values (not WebGPU without subgroups)
@@ -838,6 +858,12 @@ public sealed class DiTKernels
     }
     private Action<KernelConfig, FV, FV, int, int, int, int, int, int, int, int> SelfKernel(int key)
     {
+        if (key / 2 == Rb40Index && Pv40Fits && global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffle(_acc))
+        {
+            if (_pv40Self != null) return _pv40Self;
+            try { _pv40Self = _acc.LoadStreamKernel<FV, FV, int, int, int, int, int, int, int, int>(TiledAttention.SelfD40Pv, PvSpec); _shuffleOk = true; _pv40Ok = true; return _pv40Self; }
+            catch (Exception ex) when (ex is global::ILGPU.InternalCompilerException || ex.InnerException is global::ILGPU.Backends.InvalidCodeGenerationException || ex is NotSupportedException) { _pv40Ok = false; }
+        }
         if (key / 2 == Rb40Index && Rb40Fits && _rb40Self != null) return _rb40Self;
         if (_tiledSelf[key] != null && !(key / 2 == Rb40Index && Rb40Fits && _rb40Self == null && _rb40Ok != false)) return _tiledSelf[key]!;
         if (_acc.WarpSize < TiledAttention.LanesPerQuery || !global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffle(_acc)) _shuffleOk = false;   // a fixed warp whose lanes exchange values (not WebGPU without subgroups)

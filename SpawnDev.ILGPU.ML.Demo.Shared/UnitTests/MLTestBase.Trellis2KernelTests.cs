@@ -417,6 +417,8 @@ public abstract partial class MLTestBase
     /// reference, next to the D = 40 shuffle kernel they replace (DiTKernels.UseRegisterBlockedD40 off): several 128-query groups and a ragged 32-key tile (Nq 300,
     /// Nk 333, 3 heads), self- and cross-shaped. Where the backend shuffles and a group may hold 30 KB of shared memory the register-blocked kernel must be the one
     /// that ran (tensor cores off: CUDA's own D = 40 path is MmaAttentionWidths). GPU backends also time both at the SD 1.5 768 shape (9216 tokens, 8 heads, self): [AttnD40].
+    /// 12-15: the Pv variant (DiTKernels.UseRb40Pv: P through shared memory, V transposed) runs the same arithmetic in the same order: it must match the
+    /// register-blocked kernel bit for bit, and it is timed beside it.
     /// </summary>
     [TestMethod]
     public async Task Trellis2_FlashAttentionD40_RegisterBlocked_MatchesReference() => await RunTest(async accelerator =>
@@ -425,7 +427,7 @@ public abstract partial class MLTestBase
         var dk = new DiTKernels(accelerator);
         const int D = 40;
         if (!dk.UsesFlashAttention(D)) throw new UnsupportedTestException("no flash attention for D=40 on this backend");
-        bool saved = DiTKernels.UseRegisterBlockedD40, savedTc = DiTKernels.EnableTensorCores;
+        bool saved = DiTKernels.UseRegisterBlockedD40, savedTc = DiTKernels.EnableTensorCores, savedPv = DiTKernels.UseRb40Pv;
         DiTKernels.EnableTensorCores = false;   // CUDA sm_75+ takes D = 40 on the tensor cores (MmaAttentionWidths): off, so CUDA gates the portable kernels' arithmetic too
         var report = new List<string>();
         try
@@ -461,24 +463,34 @@ public abstract partial class MLTestBase
                             want[i * C + h * D + d] = acc / sum;
                         }
                     }
-                async Task<(double err, bool rb)> Run(bool rb)
+                async Task<(double err, bool rb, float[] got)> Run(bool rb, bool pv = false)
                 {
-                    DiTKernels.UseRegisterBlockedD40 = rb;
+                    DiTKernels.UseRegisterBlockedD40 = rb; DiTKernels.UseRb40Pv = pv;
                     using var o = accelerator.Allocate1D<float>((long)Nq * C);
                     dk.Attention(qb.View, qStride, 0, packed ? qb.View : kvb!.View, kvStride, kOff, vOff, default, o.View, Nq, Nk, H, D);
                     var got = await o.View.CopyToHostAsync();
                     double e = 0;
                     for (int i = 0; i < got.Length; i++) e = Math.Max(e, Math.Abs(got[i] - want[i]));
-                    return (e, dk.RanRegisterBlockedD40);
+                    return (e, pv ? dk.RanPv40 : dk.RanRegisterBlockedD40, got);
                 }
-                var (eOld, _) = await Run(false);
-                var (eRb, ranRb) = await Run(true);
+                var (eOld, _, _) = await Run(false);
+                var (eRb, ranRb, gotRb) = await Run(true);
+                var (ePv, ranPv, gotPv) = await Run(true, pv: true);
                 bool expectRb = accelerator.MaxSharedMemoryPerGroup >= TiledAttention.SharedBytesRb40 && accelerator.WarpSize >= 8
                                 && global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffle(accelerator);
                 if (expectRb && !ranRb) throw new Exception($"the register-blocked D=40 kernel did not run on {accelerator.AcceleratorType} (shared {accelerator.MaxSharedMemoryPerGroup} B, warp {accelerator.WarpSize})");
                 if (eRb > 1e-4) throw new Exception($"register-blocked D=40 {(packed ? "self" : "cross")} max |err| {eRb:E2} (the shuffle kernel: {eOld:E2}) on {accelerator.AcceleratorType}");
                 if (eOld > 1e-4) throw new Exception($"D=40 shuffle kernel {(packed ? "self" : "cross")} max |err| {eOld:E2} on {accelerator.AcceleratorType}");
-                report.Add($"{(packed ? "self" : "cross")} rb {(ranRb ? "ran" : "not here")} {eRb:E1} (shuffle {eOld:E1})");
+                bool expectPv = expectRb && accelerator.MaxSharedMemoryPerGroup >= TiledAttention.SharedBytesPv40;
+                if (expectPv && !ranPv) throw new Exception($"the Pv D=40 kernel did not run on {accelerator.AcceleratorType} (shared {accelerator.MaxSharedMemoryPerGroup} B)");
+                if (ePv > 1e-4) throw new Exception($"Pv D=40 {(packed ? "self" : "cross")} max |err| {ePv:E2} on {accelerator.AcceleratorType}");
+                if (ranPv && ranRb)
+                {
+                    int diff = 0, first = -1;
+                    for (int i = 0; i < gotRb.Length; i++) if (BitConverter.SingleToInt32Bits(gotRb[i]) != BitConverter.SingleToInt32Bits(gotPv[i])) { diff++; if (first < 0) first = i; }
+                    if (diff > 0) throw new Exception($"Pv D=40 {(packed ? "self" : "cross")} differs from the register-blocked kernel at {diff} of {gotRb.Length} outputs (first [{first}]: {gotRb[first]:R} vs {gotPv[first]:R}) on {accelerator.AcceleratorType}");
+                }
+                report.Add($"{(packed ? "self" : "cross")} rb {(ranRb ? "ran" : "not here")} {eRb:E1}, pv {(ranPv ? "ran, bitwise = rb" : "not here")} (shuffle {eOld:E1})");
             }
             // timing at the SD 1.5 768 self-attention (9216 tokens, 8 heads of 40): GPU backends only
             if (accelerator.AcceleratorType is AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.WebGPU)
@@ -489,11 +501,14 @@ public abstract partial class MLTestBase
                 for (int i = 0; i < big.Length; i++) big[i] = (float)(r2.NextDouble() * 2 - 1);
                 using var sb = accelerator.Allocate1D(big);
                 using var ob = accelerator.Allocate1D<float>((long)N * C);
-                async Task<double> Time(bool rb)
+                async Task<double> Time(bool rb, bool pv = false)
                 {
-                    DiTKernels.UseRegisterBlockedD40 = rb;
+                    DiTKernels.UseRegisterBlockedD40 = rb; DiTKernels.UseRb40Pv = pv;
                     dk.Attention(sb.View, 3 * C, 0, sb.View, 3 * C, C, 2 * C, default, ob.View, N, N, H, D);   // warm (compile)
                     await accelerator.SynchronizeAsync();
+                    // ~1 s busy first: NVIDIA stays at low clocks under short synced bursts (12-15: unramped timings were void)
+                    var ramp = System.Diagnostics.Stopwatch.StartNew();
+                    while (ramp.ElapsedMilliseconds < 1000) { for (int k = 0; k < 4; k++) dk.Attention(sb.View, 3 * C, 0, sb.View, 3 * C, C, 2 * C, default, ob.View, N, N, H, D); await accelerator.SynchronizeAsync(); }
                     double best = double.MaxValue;
                     for (int rep = 0; rep < 3; rep++)
                     {
@@ -504,14 +519,15 @@ public abstract partial class MLTestBase
                     }
                     return best;
                 }
-                double tOld = await Time(false), tRb = await Time(true);
-                double gflop = 4.0 * N * N * C / 1e9;
-                var line = $"{accelerator.AcceleratorType}: 9216 tokens x 8 heads D40 self ({gflop:F0} GFLOP): shuffle {tOld:F1} ms ({gflop / tOld:F2} TFLOP/s), register-blocked {tRb:F1} ms ({gflop / tRb:F2}); {tOld / tRb:F2}x";
+                double tOld = await Time(false), tRb = await Time(true), tPv = await Time(true, pv: true);
+                string pvNote = dk.RanPv40 ? $", pv {tPv:F1} ms ({gflop(tPv)}); pv/rb {tRb / tPv:F2}x" : ", pv not here";
+                var line = $"{accelerator.AcceleratorType}: 9216 tokens x 8 heads D40 self ({4.0 * N * N * C / 1e9:F0} GFLOP): shuffle {tOld:F1} ms ({gflop(tOld)} TFLOP/s), register-blocked {tRb:F1} ms ({gflop(tRb)}); {tOld / tRb:F2}x" + pvNote;
+                string gflop(double ms) => (4.0 * N * N * C / 1e9 / ms).ToString("F2");
                 Console.WriteLine("[AttnD40] " + line);
                 report.Add(line);
             }
         }
-        finally { DiTKernels.UseRegisterBlockedD40 = saved; DiTKernels.EnableTensorCores = savedTc; }
+        finally { DiTKernels.UseRegisterBlockedD40 = saved; DiTKernels.EnableTensorCores = savedTc; DiTKernels.UseRb40Pv = savedPv; }
         return "D40 flash: " + string.Join("; ", report);
     });
 
