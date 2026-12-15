@@ -97,70 +97,84 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
-    /// A full browser storage quota while a model downloads evicts other cached models (least recently used, never the one downloading) and resumes from the last
-    /// durable byte, instead of failing the load (12-15, Lore: on a fresh BrowserStack Mac profile the third model of a SpawnGen session failed with "The operation
-    /// failed because it would cause the application to exceed its storage quota"). A test hook raises the browser's quota error on one range of the download.
-    /// (1) Another cached entry exists: it is evicted, the download finishes with the reference's bytes. (2) Nothing else to evict: the load fails with a message
-    /// that says the storage is full, not the bare DOMException.
+    /// A full browser storage quota while a model downloads (12-15, Lore: on a fresh BrowserStack Mac profile the third model of a SpawnGen session failed with
+    /// "The operation failed because it would cause the application to exceed its storage quota"). TJ's rule: models from EARLIER sessions are evicted (least
+    /// recently used) to make room and the download resumes; models THIS page session opened are never thrown away: when only those are left, the model is
+    /// streamed uncached from the source instead (the run finishes, it downloads again next time). A test hook raises the browser's quota error on one range.
+    /// (1) An earlier session's entry: evicted, the download finishes with the reference's bytes. (2) Only this session's entry: kept; the load streams uncached
+    /// with the reference's bytes. (3) StreamUncachedWhenFull off: the load fails saying the storage is full (ModelStoreFullException).
     /// </summary>
     [TestMethod(Timeout = 120000)]
     public async Task<string> HttpModelDownloader_AFullQuotaEvictsAndResumes() => await RunTest(async accelerator =>
     {
         var js = RequireBrowserRuntime();
         var delayWas = ModelDownloadRetry.Delay;
+        long sessionWas = OpfsModelCache.SessionStartMs;
         using var cache = new OpfsModelCache(js) { CacheDirectoryName = "ilgpu-ml-test-quota", PartBytes = 256 * 1024 };
         if (!await cache.IsAvailableAsync()) throw new UnsupportedTestException("OPFS unavailable in this context");
         cache.Downloader.MinSegmentBytes = 64 * 1024;
         cache.Downloader.SegmentBytes = 128 * 1024;
         const string QuotaError = "QuotaExceededError: The operation failed because it would cause the application to exceed its storage quota.";
         var notes = new List<string>();
+        async Task<byte[]> ReadAll(Stream st) { var b = new byte[st.Length]; st.Position = 0; await st.ReadExactlyAsync(b); return b; }
         try
         {
             ModelDownloadRetry.Delay = _ => TimeSpan.FromMilliseconds(20);
             await ((IModelStore)cache).ClearAsync();
             string other = OpfsModelCache.UrlToCacheKey(OpfsCacheTestUrl) + ".quota-other", key = OpfsModelCache.UrlToCacheKey(OpfsCacheTestUrl) + ".quota";
             byte[] full;
-            await using (var reference = await cache.OpenOrDownloadAsync(OpfsCacheTestUrl, other))   // the entry an eviction may take
-            {
-                full = new byte[reference.Length];
-                reference.Position = 0;
-                await reference.ReadExactlyAsync(full);
-            }
+            await using (var reference = await cache.OpenOrDownloadAsync(OpfsCacheTestUrl, other)) full = await ReadAll(reference);
             long total = full.Length;
             if (total < 512 * 1024) throw new Exception($"setup: the test file is {total} bytes; the test needs several segments");
 
-            // (1) the quota fills once past the first third: the other entry is evicted, the download resumes and finishes
+            // (1) the other entry belongs to an EARLIER session (the session starts after its last use): it is evicted, the download resumes and finishes
+            OpfsModelCache.SessionStartMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 1000;
             int fired = 0;
             HttpModelDownloader.InjectFetchFailure = (k, start) => k == key && start >= total / 3 && Interlocked.Increment(ref fired) == 1 ? QuotaError : null;
             long evictedBefore = cache.Downloader.LastQuotaEvictedBytes;
+            int streamedBefore = cache.Downloader.LastStreamedUncached;
             await using (var got = await cache.OpenOrDownloadAsync(OpfsCacheTestUrl, key))
-            {
-                var bytes = new byte[got.Length];
-                got.Position = 0;
-                await got.ReadExactlyAsync(bytes);
-                if (!bytes.AsSpan().SequenceEqual(full)) throw new Exception($"the download after the full quota differs from the reference ({bytes.Length} vs {total} bytes)");
-            }
+                if (!(await ReadAll(got)).AsSpan().SequenceEqual(full)) throw new Exception("(1) the download after the full quota differs from the reference");
             long evicted = cache.Downloader.LastQuotaEvictedBytes - evictedBefore;
             bool otherGone = !await ((IModelStore)cache).ExistsAsync(other);
-            notes.Add($"full quota once: evicted {evicted:N0} bytes (the other entry {(otherGone ? "removed" : "STILL THERE")}), download finished, bytes identical");
-            if (fired < 1) throw new Exception("the injected quota error never fired: the test proves nothing");
-            if (evicted <= 0 || !otherGone) throw new Exception($"the full quota evicted {evicted:N0} bytes and the other entry is {(otherGone ? "gone" : "still cached")}: no room was made");
+            notes.Add($"earlier session's entry: evicted {evicted:N0} bytes ({(otherGone ? "removed" : "STILL THERE")}), download finished, bytes identical");
+            if (fired < 1) throw new Exception("(1) the injected quota error never fired: the test proves nothing");
+            if (evicted <= 0 || !otherGone) throw new Exception($"(1) {evicted:N0} bytes evicted, the earlier session's entry {(otherGone ? "gone" : "still cached")}: no room was made");
+            if (cache.Downloader.LastStreamedUncached != streamedBefore) throw new Exception("(1) streamed uncached although an earlier session's entry could be evicted");
 
-            // (2) nothing else to evict: a clear failure
-            await cache.RemoveAsync(key); await cache.RemoveAsync(other);
-            HttpModelDownloader.InjectFetchFailure = (k, start) => k == key && start >= total / 3 ? QuotaError : null;
-            string? failure = null;
-            try { await using var s = await cache.OpenOrDownloadAsync(OpfsCacheTestUrl, key); }
-            catch (Exception ex) { failure = ex.Message; }
-            notes.Add($"nothing to evict: {(failure == null ? "NO FAILURE" : failure.Substring(0, Math.Min(80, failure.Length)))}");
-            if (failure == null || !failure.Contains("storage for this site is full", StringComparison.Ordinal))
-                throw new Exception($"with nothing to evict the load should fail saying the storage is full; got: {failure ?? "success"}");
+            // (2) only THIS session's entry is cached: it is kept, and the load streams uncached
+            OpfsModelCache.SessionStartMs = sessionWas;
             await cache.RemoveAsync(key);
+            await using (var again = await cache.OpenOrDownloadAsync(OpfsCacheTestUrl, other)) { }   // opened now: this session's
+            HttpModelDownloader.InjectFetchFailure = (k, start) => k == key && start >= total / 3 ? QuotaError : null;
+            evictedBefore = cache.Downloader.LastQuotaEvictedBytes;
+            await using (var streamed = await cache.OpenOrDownloadAsync(OpfsCacheTestUrl, key))
+            {
+                if (streamed is not FetchRangeStream) throw new Exception($"(2) expected the uncached stream (FetchRangeStream), got {streamed.GetType().Name}");
+                if (!(await ReadAll(streamed)).AsSpan().SequenceEqual(full)) throw new Exception("(2) the uncached stream differs from the reference");
+            }
+            bool otherKept = await ((IModelStore)cache).ExistsAsync(other);
+            notes.Add($"only this session's entry: {(otherKept ? "kept" : "EVICTED")}, streamed uncached ({cache.Downloader.LastStreamedUncached - streamedBefore}), bytes identical");
+            if (!otherKept || cache.Downloader.LastQuotaEvictedBytes != evictedBefore) throw new Exception("(2) this session's entry was evicted");
+            if (cache.Downloader.LastStreamedUncached - streamedBefore != 1) throw new Exception("(2) the load did not stream uncached");
+
+            // (3) streaming uncached turned off: a clear failure
+            cache.Downloader.StreamUncachedWhenFull = false;
+            await cache.RemoveAsync(key);
+            string? failure = null;
+            try { await using var s3 = await cache.OpenOrDownloadAsync(OpfsCacheTestUrl, key); }
+            catch (ModelStoreFullException ex) { failure = ex.Message; }
+            notes.Add($"streaming off: {(failure == null ? "NO FAILURE" : failure.Substring(0, Math.Min(70, failure.Length)))}");
+            if (failure == null || !failure.Contains("storage for this site is full", StringComparison.Ordinal))
+                throw new Exception($"(3) with streaming off the load should fail saying the storage is full; got: {failure ?? "success"}");
+            await cache.RemoveAsync(key); await cache.RemoveAsync(other);
         }
         finally
         {
             HttpModelDownloader.InjectFetchFailure = null;
             ModelDownloadRetry.Delay = delayWas;
+            OpfsModelCache.SessionStartMs = sessionWas;
+            cache.Downloader.StreamUncachedWhenFull = true;
         }
         var line = string.Join("; ", notes);
         Console.WriteLine("[DownloadRetry] " + line);

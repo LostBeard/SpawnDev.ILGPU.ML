@@ -10,6 +10,15 @@ namespace SpawnDev.ILGPU.ML.Hub;
 /// error. Before 2026-11-29 one dropped connection failed the whole load ("Failed to fetch" 0.92 GB into a 6.39 GB text encoder on the live /video page) and
 /// only a reload resumed it.
 /// </summary>
+/// <summary>The store is full and nothing it may evict would make room for <see cref="Key"/> (<see cref="ModelDownloadRetry"/>).</summary>
+public sealed class ModelStoreFullException(string key, long bytesHeld, string message, Exception inner) : IOException(message, inner)
+{
+    /// <summary>The entry that could not be stored.</summary>
+    public string Key { get; } = key;
+    /// <summary>Its bytes already durable in the store (a resumable partial).</summary>
+    public long BytesHeld { get; } = bytesHeld;
+}
+
 public static class ModelDownloadRetry
 {
     /// <summary>Attempts in a row that add no bytes before a download gives up (an attempt that got further resets the count). Default 5.</summary>
@@ -79,8 +88,8 @@ public static class ModelDownloadRetry
                 long freed = makeRoom != null && quotaRounds < MaxQuotaRecoveries ? await makeRoom(held).ConfigureAwait(false) : 0;
                 quotaRounds++;
                 if (freed <= 0)
-                    throw new IOException($"The browser's storage for this site is full: {key} could not be stored ({held:N0} bytes held) and nothing else in the " +
-                        $"model cache could be removed to make room. Free some disk space or clear the site's stored models, then load again. ({ex.Message})", ex);
+                    throw new ModelStoreFullException(key, held, $"The browser's storage for this site is full: {key} could not be stored ({held:N0} bytes held) and " +
+                        $"nothing else in the model cache could be removed to make room. Free some disk space or clear the site's stored models, then load again. ({ex.Message})", ex);
                 onRetry?.Invoke();
                 Console.WriteLine($"[ModelDownload] {key}: storage quota full at {held:N0} bytes; freed {freed:N0} bytes of other cached models, resuming");
                 resumeFrom = held;

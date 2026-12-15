@@ -243,6 +243,20 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
     /// quota. A cache that plans against that estimate keeps growing until the browser clears the whole origin (it did, mid-session).
     /// </remarks>
     public async Task<(long StoredBytes, long FreedBytes)> TrimAsync(long maxBytes, IEnumerable<string>? keep = null, CancellationToken ct = default)
+        => await TrimAsync(maxBytes, keep, 0, ct).ConfigureAwait(false);
+
+    /// <summary>
+    /// When this page session started (Unix ms; the type's first use). A complete entry opened at or after it was used by THIS session
+    /// (<see cref="TrimAsync(long, IEnumerable{string}?, long, CancellationToken)"/> with <c>protectUsedSinceMs</c> keeps those). Settable for tests.
+    /// </summary>
+    public static long SessionStartMs { get; set; } = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+    /// <summary>
+    /// <see cref="TrimAsync(long, IEnumerable{string}?, CancellationToken)"/>, and complete entries last used at or after <paramref name="protectUsedSinceMs"/>
+    /// (when it is above 0) are never evicted either: a full storage quota then frees only older sessions' models (TJ 12-15: the files a session just
+    /// downloaded are not thrown away to make room for its next one).
+    /// </summary>
+    public async Task<(long StoredBytes, long FreedBytes)> TrimAsync(long maxBytes, IEnumerable<string>? keep, long protectUsedSinceMs, CancellationToken ct = default)
     {
         if (maxBytes < 0) throw new ArgumentOutOfRangeException(nameof(maxBytes));
         await EnsureInitializedAsync().ConfigureAwait(false);
@@ -263,6 +277,7 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
                 continue;
             }
             bool complete = meta is { Complete: true } && (meta.Total < 0 || meta.Total == size);
+            if (complete && protectUsedSinceMs > 0 && meta!.Used >= protectUsedSinceMs) pinned.Add(name);
             entries.Add((name, size, complete, complete ? meta!.Used : 0));
         }
         long stored = entries.Sum(e => e.Size), freed = 0;

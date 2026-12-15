@@ -184,6 +184,8 @@ public class HttpModelDownloader
             // each retry re-reads the entry this download wrote, so it resumes with that entry's ETag.
             long resumeFrom = !state.Complete && SameSource(state.SourceRef, url) ? state.BytesWritten : 0;
             bool first = true;
+            try
+            {
             await ModelDownloadRetry.RunAsync(key, resumeFrom, async from =>
             {
                 var s = first ? state : await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false);
@@ -198,10 +200,24 @@ public class HttpModelDownloader
                 var st = await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false);
                 long need = st.TotalBytes > 0 ? Math.Max(1, st.TotalBytes - held) : 64L << 20;
                 long stored = await ((IModelStore)cache).GetTotalSizeAsync(cancellationToken).ConfigureAwait(false);
-                var (_, freed) = await cache.TrimAsync(Math.Max(0, stored - need), new[] { key }, cancellationToken).ConfigureAwait(false);
+                // never this page session's own models (TJ 12-15): what a session just downloaded is not thrown away to make room for its next model
+                var (_, freed) = await cache.TrimAsync(Math.Max(0, stored - need), new[] { key }, OpfsModelCache.SessionStartMs, cancellationToken).ConfigureAwait(false);
                 LastQuotaEvictedBytes += freed;
                 return freed;
             }).ConfigureAwait(false);
+            }
+            catch (ModelStoreFullException full) when (StreamUncachedWhenFull && !cancellationToken.IsCancellationRequested)
+            {
+                // Full, and only this session's models (or nothing) are cached: stream THIS model straight from the source instead of failing the run (TJ 12-15,
+                // option c). The partial stays in the store, so a later session resumes it once there is room; this load reads ranges with fetch, bytes kept in JS.
+                var st = await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false);
+                if (st.TotalBytes <= 0) throw;   // a source that hides its size cannot be streamed by ranges
+                LastStreamedUncached++;
+                Console.WriteLine($"[ModelDownload] {key}: storage full and only this session's models are cached: streaming uncached ({st.TotalBytes:N0} bytes, " +
+                    $"{full.BytesHeld:N0} kept as a partial)");
+                progress?.Report(new ModelDownloadProgress(st.TotalBytes, st.TotalBytes, false));
+                return new FetchRangeStream(url, st.TotalBytes);
+            }
             await RecordContentIdAsync(key, cancellationToken).ConfigureAwait(false);
             return await OpenOrThrowAsync(key, cancellationToken).ConfigureAwait(false);
         }
@@ -250,6 +266,15 @@ public class HttpModelDownloader
 
     /// <summary>Bytes of other cached models evicted to make room after a full storage quota, over this downloader's life.</summary>
     public long LastQuotaEvictedBytes { get; private set; }
+
+    /// <summary>Loads served by streaming uncached because the store was full (<see cref="StreamUncachedWhenFull"/>), over this downloader's life.</summary>
+    public int LastStreamedUncached { get; private set; }
+
+    /// <summary>
+    /// When the store is full and only this page session's models could be evicted, stream the model straight from the source (fetch ranges, bytes kept in JS)
+    /// instead of failing the load (TJ 12-15). False: such a load fails with <see cref="ModelStoreFullException"/>. Default true.
+    /// </summary>
+    public bool StreamUncachedWhenFull { get; set; } = true;
 
     /// <summary>Attempts retried after a transient failure (<see cref="ModelDownloadRetry"/>), over this downloader's life.</summary>
     public int LastRetries { get; private set; }
