@@ -133,7 +133,10 @@ public abstract partial class MLTestBase
                 var keep = new List<byte[]>();
                 for (int k = 0; k < 64; k++) keep.Add(new byte[rnd.Next(4096, 65536)]);
                 GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
-                await Task.Yield();
+                // Browser: a macrotask, not Task.Yield. On the single-threaded WASM runtime Task.Yield can continue without ever returning to the event
+                // loop, so this loop starved the readback it was meant to stress (2026-12-15, run 155: the renderer spun at 100% for an hour with the
+                // GPU idle, the copy's completion never delivered). Task.Delay(1) yields to the event loop each round; the GC pressure is the same.
+                if (OperatingSystem.IsBrowser()) await Task.Delay(1); else await Task.Yield();
             }
         });
 

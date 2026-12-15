@@ -183,9 +183,19 @@ public class ProjectTest
                 // also needs traffic while a long test runs: one pending evaluation is silence to it, and it closed a WebGL
                 // session as idle ("Socket idle from a long time", 2026-12-14) under a test that takes minutes.
                 var sinceKeepAlive = System.Diagnostics.Stopwatch.StartNew();
+                var hostClock = System.Diagnostics.Stopwatch.StartNew();
                 while (true)
                 {
                     if (await Task.WhenAny(eval, Task.Delay(250)) == eval) { res = await eval; break; }
+                    // The page enforces doneTimeoutMs with its own setTimeout, which never fires while its main thread is in a busy loop
+                    // (2026-12-15, run 155: a test spun the renderer for 63 min). The host clock is the backstop: past the cap + 30 s the
+                    // test fails and the page is replaced (Data's ILGPU fix, the same shape).
+                    if (hostClock.ElapsedMilliseconds > doneTimeoutMs + 30_000)
+                    {
+                        Result = TestResult.Error;
+                        PageRuntimeDied = true;
+                        throw new TimeoutException($"The test did not finish within {doneTimeoutMs / 1000} s and the page stopped answering (its main thread never yields: a busy loop?); it is replaced.");
+                    }
                     if (sinceKeepAlive.Elapsed > TimeSpan.FromSeconds(20))
                     {
                         sinceKeepAlive.Restart();
