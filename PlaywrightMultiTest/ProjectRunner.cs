@@ -333,6 +333,14 @@ namespace PlaywrightMultiTest
                             try { if (Directory.Exists(path)) Directory.Delete(path, true); }
                             catch (Exception ex) { LogStatus($"Could not clear the profile's {cacheDir} ({ex.Message}); a corrupt entry there can stop the test page from starting"); }
                         }
+                        if (BrowserStackRemote.Enabled)
+                        {
+                            // PMT_REMOTE=browserstack: a BrowserStack browser (Apple Metal etc.) through the Local tunnel (from SpawnDev.ILGPU's PMT)
+                            (testableProject.Browser, testableProject.BrowserContext) =
+                                await BrowserStackRemote.ConnectAsync(testableProject.Playwright, LogStatus).ConfigureAwait(false);
+                        }
+                        else
+                        {
                         LogStatus($"Launching Chromium (persistent profile: {userDataDir})...");
                         testableProject.BrowserContext = await testableProject.Playwright.Chromium.LaunchPersistentContextAsync(
                             userDataDir,
@@ -349,9 +357,14 @@ namespace PlaywrightMultiTest
                                 Args = BuildChromiumArgs()
                             }).ConfigureAwait(false);
                         testableProject.Browser = testableProject.BrowserContext.Browser;
+                        }
                         // Grant all available permissions to avoid prompts
-                        await testableProject.BrowserContext.GrantPermissionsAsync(
-                            new[] { "clipboard-read", "clipboard-write", "camera", "microphone" }).ConfigureAwait(false);
+                        try
+                        {
+                            await testableProject.BrowserContext.GrantPermissionsAsync(
+                                new[] { "clipboard-read", "clipboard-write", "camera", "microphone" }).ConfigureAwait(false);
+                        }
+                        catch (Exception ex) when (BrowserStackRemote.Enabled) { LogStatus($"BrowserStack: permissions not granted ({ex.Message})"); }
                         // Temporary: capture browser console output containing WGSL dumps to a log file
                         var wgslDumpDir = Path.Combine(project.Directory, "..", "PlaywrightMultiTest", "WGSLDumps");
                         Directory.CreateDirectory(wgslDumpDir);
@@ -2099,6 +2112,7 @@ namespace PlaywrightMultiTest
                     try { if (blazorProj.Page != null) await blazorProj.Page.CloseAsync().ConfigureAwait(false); } catch { }
                     try { if (blazorProj.BrowserContext != null) await blazorProj.BrowserContext.CloseAsync().ConfigureAwait(false); } catch { }
                     try { if (blazorProj.Browser != null) await blazorProj.Browser.CloseAsync().ConfigureAwait(false); } catch { }
+                    BrowserStackRemote.Stop();
                     try { blazorProj.Playwright?.Dispose(); } catch { }
                     try { if (blazorProj.Server != null) await blazorProj.Server.Stop().ConfigureAwait(false); } catch { }
                 }
