@@ -17,16 +17,15 @@ public partial class RegisterBlockedMatMul
         ArrayView1D<float, Stride1D.Dense> Y,
         int M, int K, int N, int numTilesN)
     {
-        var aT = SharedMemory.Allocate<float>(16 * 128);   // X tile, transposed: aT[k * 128 + row]
-        var bT = SharedMemory.Allocate<float>(16 * 128);   // W tile: bT[k * 128 + column]
-        var aT4 = aT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>(); var bT4 = bT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>();   // 16-byte views
+        var aT4 = SharedMemory.Allocate<global::SpawnDev.ILGPU.ML.Trellis2.F4>(16 * 32);   // X tile, transposed: float aT[k * 128 + row] = aT4[k * 32 + row / 4]
+        var bT4 = SharedMemory.Allocate<global::SpawnDev.ILGPU.ML.Trellis2.F4>(16 * 32);   // W tile: float bT[k * 128 + column] = bT4[k * 32 + column / 4]
         int tileRow = Grid.IdxX / numTilesN, tileCol = Grid.IdxX % numTilesN;
         int rowBase = tileRow * 128, colBase = tileCol * 128;
         int tid = Group.IdxX;
         int ty = tid >> 4, tx = tid & 15;
-        int ak = tid & 15, ar0 = tid >> 4;          // X loads: k, first row
-        int bk0 = tid >> 7, bc = tid & 127;            // W loads: first k, column
-        int bcol = colBase + bc; bool bcOk = bcol < N;
+        int ak = tid & 15, rg = tid >> 4;          // X loads: k, row group (rows 4 rg .. + 3 and 64 + 4 rg .. + 3)
+        int bk0 = tid >> 5, c4 = tid & 31;            // W loads: k (bk0 and bk0 + 8), column group (columns 4 c4 .. + 3)
+        int bcol = colBase + 4 * c4;
         float c00 = 0f; float c01 = 0f; float c02 = 0f; float c03 = 0f; float c04 = 0f; float c05 = 0f; float c06 = 0f; float c07 = 0f;
         float c10 = 0f; float c11 = 0f; float c12 = 0f; float c13 = 0f; float c14 = 0f; float c15 = 0f; float c16 = 0f; float c17 = 0f;
         float c20 = 0f; float c21 = 0f; float c22 = 0f; float c23 = 0f; float c24 = 0f; float c25 = 0f; float c26 = 0f; float c27 = 0f;
@@ -42,44 +41,32 @@ public partial class RegisterBlockedMatMul
         {
             if (t >= 0)
             {
-                aT[ak * 128 + ar0 + 0] = pa0;
-                aT[ak * 128 + ar0 + 16] = pa1;
-                aT[ak * 128 + ar0 + 32] = pa2;
-                aT[ak * 128 + ar0 + 48] = pa3;
-                aT[ak * 128 + ar0 + 64] = pa4;
-                aT[ak * 128 + ar0 + 80] = pa5;
-                aT[ak * 128 + ar0 + 96] = pa6;
-                aT[ak * 128 + ar0 + 112] = pa7;
-                bT[(bk0 + 0) * 128 + bc] = pb0;
-                bT[(bk0 + 2) * 128 + bc] = pb1;
-                bT[(bk0 + 4) * 128 + bc] = pb2;
-                bT[(bk0 + 6) * 128 + bc] = pb3;
-                bT[(bk0 + 8) * 128 + bc] = pb4;
-                bT[(bk0 + 10) * 128 + bc] = pb5;
-                bT[(bk0 + 12) * 128 + bc] = pb6;
-                bT[(bk0 + 14) * 128 + bc] = pb7;
+                aT4.AsAligned16()[ak * 32 + rg] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pa0, Y = pa1, Z = pa2, W = pa3 };
+                aT4.AsAligned16()[ak * 32 + 16 + rg] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pa4, Y = pa5, Z = pa6, W = pa7 };
+                bT4.AsAligned16()[bk0 * 32 + c4] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pb0, Y = pb1, Z = pb2, W = pb3 };
+                bT4.AsAligned16()[(bk0 + 8) * 32 + c4] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pb4, Y = pb5, Z = pb6, W = pb7 };
                 Group.Barrier();
             }
             int tn = t + 1;
             if (tn < numKTiles)
             {
                 int kka = tn * 16 + ak; bool kaOk = kka < K;
-                { int row = rowBase + ar0 + 0; pa0 = (row < M && kaOk) ? X[row * K + kka] : 0f; }
-                { int row = rowBase + ar0 + 16; pa1 = (row < M && kaOk) ? X[row * K + kka] : 0f; }
-                { int row = rowBase + ar0 + 32; pa2 = (row < M && kaOk) ? X[row * K + kka] : 0f; }
-                { int row = rowBase + ar0 + 48; pa3 = (row < M && kaOk) ? X[row * K + kka] : 0f; }
-                { int row = rowBase + ar0 + 64; pa4 = (row < M && kaOk) ? X[row * K + kka] : 0f; }
-                { int row = rowBase + ar0 + 80; pa5 = (row < M && kaOk) ? X[row * K + kka] : 0f; }
-                { int row = rowBase + ar0 + 96; pa6 = (row < M && kaOk) ? X[row * K + kka] : 0f; }
-                { int row = rowBase + ar0 + 112; pa7 = (row < M && kaOk) ? X[row * K + kka] : 0f; }
-                { int kk = tn * 16 + bk0 + 0; pb0 = (kk < K && bcOk) ? W[kk * N + bcol] : 0f; }
-                { int kk = tn * 16 + bk0 + 2; pb1 = (kk < K && bcOk) ? W[kk * N + bcol] : 0f; }
-                { int kk = tn * 16 + bk0 + 4; pb2 = (kk < K && bcOk) ? W[kk * N + bcol] : 0f; }
-                { int kk = tn * 16 + bk0 + 6; pb3 = (kk < K && bcOk) ? W[kk * N + bcol] : 0f; }
-                { int kk = tn * 16 + bk0 + 8; pb4 = (kk < K && bcOk) ? W[kk * N + bcol] : 0f; }
-                { int kk = tn * 16 + bk0 + 10; pb5 = (kk < K && bcOk) ? W[kk * N + bcol] : 0f; }
-                { int kk = tn * 16 + bk0 + 12; pb6 = (kk < K && bcOk) ? W[kk * N + bcol] : 0f; }
-                { int kk = tn * 16 + bk0 + 14; pb7 = (kk < K && bcOk) ? W[kk * N + bcol] : 0f; }
+                { int row = rowBase + 0 + 4 * rg + 0; pa0 = (row < M && kaOk) ? X[row * K + kka] : 0f; }
+                { int row = rowBase + 0 + 4 * rg + 1; pa1 = (row < M && kaOk) ? X[row * K + kka] : 0f; }
+                { int row = rowBase + 0 + 4 * rg + 2; pa2 = (row < M && kaOk) ? X[row * K + kka] : 0f; }
+                { int row = rowBase + 0 + 4 * rg + 3; pa3 = (row < M && kaOk) ? X[row * K + kka] : 0f; }
+                { int row = rowBase + 64 + 4 * rg + 0; pa4 = (row < M && kaOk) ? X[row * K + kka] : 0f; }
+                { int row = rowBase + 64 + 4 * rg + 1; pa5 = (row < M && kaOk) ? X[row * K + kka] : 0f; }
+                { int row = rowBase + 64 + 4 * rg + 2; pa6 = (row < M && kaOk) ? X[row * K + kka] : 0f; }
+                { int row = rowBase + 64 + 4 * rg + 3; pa7 = (row < M && kaOk) ? X[row * K + kka] : 0f; }
+                { int kk = tn * 16 + bk0 + 0; int col = bcol + 0; pb0 = (kk < K && col < N) ? W[kk * N + col] : 0f; }
+                { int kk = tn * 16 + bk0 + 0; int col = bcol + 1; pb1 = (kk < K && col < N) ? W[kk * N + col] : 0f; }
+                { int kk = tn * 16 + bk0 + 0; int col = bcol + 2; pb2 = (kk < K && col < N) ? W[kk * N + col] : 0f; }
+                { int kk = tn * 16 + bk0 + 0; int col = bcol + 3; pb3 = (kk < K && col < N) ? W[kk * N + col] : 0f; }
+                { int kk = tn * 16 + bk0 + 8; int col = bcol + 0; pb4 = (kk < K && col < N) ? W[kk * N + col] : 0f; }
+                { int kk = tn * 16 + bk0 + 8; int col = bcol + 1; pb5 = (kk < K && col < N) ? W[kk * N + col] : 0f; }
+                { int kk = tn * 16 + bk0 + 8; int col = bcol + 2; pb6 = (kk < K && col < N) ? W[kk * N + col] : 0f; }
+                { int kk = tn * 16 + bk0 + 8; int col = bcol + 3; pb7 = (kk < K && col < N) ? W[kk * N + col] : 0f; }
             }
             if (t < 0) continue;
             for (int k = 0; k < 16; k++)
@@ -227,17 +214,16 @@ public partial class RegisterBlockedMatMul
         ArrayView1D<float, Stride1D.Dense> Y,
         int M, int K, int N, int numTilesN)
     {
-        var aT = SharedMemory.Allocate<float>(16 * 128);   // X tile, transposed: aT[k * 128 + row]
-        var bT = SharedMemory.Allocate<float>(16 * 128);   // W tile: bT[k * 128 + column]
-        var aT4 = aT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>(); var bT4 = bT.Cast<global::SpawnDev.ILGPU.ML.Trellis2.F4>();   // 16-byte views
+        var aT4 = SharedMemory.Allocate<global::SpawnDev.ILGPU.ML.Trellis2.F4>(16 * 32);   // X tile, transposed: float aT[k * 128 + row] = aT4[k * 32 + row / 4]
+        var bT4 = SharedMemory.Allocate<global::SpawnDev.ILGPU.ML.Trellis2.F4>(16 * 32);   // W tile: float bT[k * 128 + column] = bT4[k * 32 + column / 4]
         int tileRow = Grid.IdxX / numTilesN, tileCol = Grid.IdxX % numTilesN;
         int rowBase = tileRow * 128, colBase = tileCol * 128;
         int tid = Group.IdxX;
         int ty = tid >> 4, tx = tid & 15;
         int bIdx = Grid.IdxY, xOff = bIdx * M * K, wOff = bIdx * K * N, yOff = bIdx * M * N;
-        int ak = tid & 15, ar0 = tid >> 4;          // X loads: k, first row
-        int bk0 = tid >> 7, bc = tid & 127;            // W loads: first k, column
-        int bcol = colBase + bc; bool bcOk = bcol < N;
+        int ak = tid & 15, rg = tid >> 4;          // X loads: k, row group (rows 4 rg .. + 3 and 64 + 4 rg .. + 3)
+        int bk0 = tid >> 5, c4 = tid & 31;            // W loads: k (bk0 and bk0 + 8), column group (columns 4 c4 .. + 3)
+        int bcol = colBase + 4 * c4;
         float c00 = 0f; float c01 = 0f; float c02 = 0f; float c03 = 0f; float c04 = 0f; float c05 = 0f; float c06 = 0f; float c07 = 0f;
         float c10 = 0f; float c11 = 0f; float c12 = 0f; float c13 = 0f; float c14 = 0f; float c15 = 0f; float c16 = 0f; float c17 = 0f;
         float c20 = 0f; float c21 = 0f; float c22 = 0f; float c23 = 0f; float c24 = 0f; float c25 = 0f; float c26 = 0f; float c27 = 0f;
@@ -253,44 +239,32 @@ public partial class RegisterBlockedMatMul
         {
             if (t >= 0)
             {
-                aT[ak * 128 + ar0 + 0] = pa0;
-                aT[ak * 128 + ar0 + 16] = pa1;
-                aT[ak * 128 + ar0 + 32] = pa2;
-                aT[ak * 128 + ar0 + 48] = pa3;
-                aT[ak * 128 + ar0 + 64] = pa4;
-                aT[ak * 128 + ar0 + 80] = pa5;
-                aT[ak * 128 + ar0 + 96] = pa6;
-                aT[ak * 128 + ar0 + 112] = pa7;
-                bT[(bk0 + 0) * 128 + bc] = pb0;
-                bT[(bk0 + 2) * 128 + bc] = pb1;
-                bT[(bk0 + 4) * 128 + bc] = pb2;
-                bT[(bk0 + 6) * 128 + bc] = pb3;
-                bT[(bk0 + 8) * 128 + bc] = pb4;
-                bT[(bk0 + 10) * 128 + bc] = pb5;
-                bT[(bk0 + 12) * 128 + bc] = pb6;
-                bT[(bk0 + 14) * 128 + bc] = pb7;
+                aT4.AsAligned16()[ak * 32 + rg] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pa0, Y = pa1, Z = pa2, W = pa3 };
+                aT4.AsAligned16()[ak * 32 + 16 + rg] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pa4, Y = pa5, Z = pa6, W = pa7 };
+                bT4.AsAligned16()[bk0 * 32 + c4] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pb0, Y = pb1, Z = pb2, W = pb3 };
+                bT4.AsAligned16()[(bk0 + 8) * 32 + c4] = new global::SpawnDev.ILGPU.ML.Trellis2.F4 { X = pb4, Y = pb5, Z = pb6, W = pb7 };
                 Group.Barrier();
             }
             int tn = t + 1;
             if (tn < numKTiles)
             {
                 int kka = tn * 16 + ak; bool kaOk = kka < K;
-                { int row = rowBase + ar0 + 0; pa0 = (row < M && kaOk) ? X[xOff + row * K + kka] : 0f; }
-                { int row = rowBase + ar0 + 16; pa1 = (row < M && kaOk) ? X[xOff + row * K + kka] : 0f; }
-                { int row = rowBase + ar0 + 32; pa2 = (row < M && kaOk) ? X[xOff + row * K + kka] : 0f; }
-                { int row = rowBase + ar0 + 48; pa3 = (row < M && kaOk) ? X[xOff + row * K + kka] : 0f; }
-                { int row = rowBase + ar0 + 64; pa4 = (row < M && kaOk) ? X[xOff + row * K + kka] : 0f; }
-                { int row = rowBase + ar0 + 80; pa5 = (row < M && kaOk) ? X[xOff + row * K + kka] : 0f; }
-                { int row = rowBase + ar0 + 96; pa6 = (row < M && kaOk) ? X[xOff + row * K + kka] : 0f; }
-                { int row = rowBase + ar0 + 112; pa7 = (row < M && kaOk) ? X[xOff + row * K + kka] : 0f; }
-                { int kk = tn * 16 + bk0 + 0; pb0 = (kk < K && bcOk) ? W[wOff + kk * N + bcol] : 0f; }
-                { int kk = tn * 16 + bk0 + 2; pb1 = (kk < K && bcOk) ? W[wOff + kk * N + bcol] : 0f; }
-                { int kk = tn * 16 + bk0 + 4; pb2 = (kk < K && bcOk) ? W[wOff + kk * N + bcol] : 0f; }
-                { int kk = tn * 16 + bk0 + 6; pb3 = (kk < K && bcOk) ? W[wOff + kk * N + bcol] : 0f; }
-                { int kk = tn * 16 + bk0 + 8; pb4 = (kk < K && bcOk) ? W[wOff + kk * N + bcol] : 0f; }
-                { int kk = tn * 16 + bk0 + 10; pb5 = (kk < K && bcOk) ? W[wOff + kk * N + bcol] : 0f; }
-                { int kk = tn * 16 + bk0 + 12; pb6 = (kk < K && bcOk) ? W[wOff + kk * N + bcol] : 0f; }
-                { int kk = tn * 16 + bk0 + 14; pb7 = (kk < K && bcOk) ? W[wOff + kk * N + bcol] : 0f; }
+                { int row = rowBase + 0 + 4 * rg + 0; pa0 = (row < M && kaOk) ? X[xOff + row * K + kka] : 0f; }
+                { int row = rowBase + 0 + 4 * rg + 1; pa1 = (row < M && kaOk) ? X[xOff + row * K + kka] : 0f; }
+                { int row = rowBase + 0 + 4 * rg + 2; pa2 = (row < M && kaOk) ? X[xOff + row * K + kka] : 0f; }
+                { int row = rowBase + 0 + 4 * rg + 3; pa3 = (row < M && kaOk) ? X[xOff + row * K + kka] : 0f; }
+                { int row = rowBase + 64 + 4 * rg + 0; pa4 = (row < M && kaOk) ? X[xOff + row * K + kka] : 0f; }
+                { int row = rowBase + 64 + 4 * rg + 1; pa5 = (row < M && kaOk) ? X[xOff + row * K + kka] : 0f; }
+                { int row = rowBase + 64 + 4 * rg + 2; pa6 = (row < M && kaOk) ? X[xOff + row * K + kka] : 0f; }
+                { int row = rowBase + 64 + 4 * rg + 3; pa7 = (row < M && kaOk) ? X[xOff + row * K + kka] : 0f; }
+                { int kk = tn * 16 + bk0 + 0; int col = bcol + 0; pb0 = (kk < K && col < N) ? W[wOff + kk * N + col] : 0f; }
+                { int kk = tn * 16 + bk0 + 0; int col = bcol + 1; pb1 = (kk < K && col < N) ? W[wOff + kk * N + col] : 0f; }
+                { int kk = tn * 16 + bk0 + 0; int col = bcol + 2; pb2 = (kk < K && col < N) ? W[wOff + kk * N + col] : 0f; }
+                { int kk = tn * 16 + bk0 + 0; int col = bcol + 3; pb3 = (kk < K && col < N) ? W[wOff + kk * N + col] : 0f; }
+                { int kk = tn * 16 + bk0 + 8; int col = bcol + 0; pb4 = (kk < K && col < N) ? W[wOff + kk * N + col] : 0f; }
+                { int kk = tn * 16 + bk0 + 8; int col = bcol + 1; pb5 = (kk < K && col < N) ? W[wOff + kk * N + col] : 0f; }
+                { int kk = tn * 16 + bk0 + 8; int col = bcol + 2; pb6 = (kk < K && col < N) ? W[wOff + kk * N + col] : 0f; }
+                { int kk = tn * 16 + bk0 + 8; int col = bcol + 3; pb7 = (kk < K && col < N) ? W[wOff + kk * N + col] : 0f; }
             }
             if (t < 0) continue;
             for (int k = 0; k < 16; k++)
