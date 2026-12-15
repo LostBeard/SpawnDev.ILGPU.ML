@@ -408,6 +408,57 @@ public abstract partial class MLTestBase
     /// breaks only the explicit implementation fails here.
     /// </para>
     /// </remarks>
+    /// <summary>
+    /// HubModelStream builds its magnet from the models host's <c>{file}.torrent</c> (2026-12-15: hub.spawndev.com is a tracker only, its
+    /// /magnet and /hf proxy retired): the info-hashes are the .torrent's (the same ones the hub's magnets carried), xs = the .torrent URL,
+    /// ws = the models host file, tr = the hub tracker, and no hub proxy path anywhere. The magnet must resolve and deliver the file: added
+    /// to the client, its stream reads Xenova/distilgpt2 tokenizer.json whole (2,107,653 bytes, starts with '{'). A file with no .torrent
+    /// fails with FileNotFoundException, saying so.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task<string> WebTorrent_GetMagnet_BuildsFromModelsHostTorrent() => await RunTest(async accelerator =>
+    {
+        var client = GetWebTorrentClient();
+        if (client == null) throw new UnsupportedTestException("no DI WebTorrentClient on this lane");
+        var http = GetHttpClient();
+        if (http == null) throw new UnsupportedTestException("HttpClient not available");
+        var hub = new HubModelStream(client, http);
+        const string repo = "Xenova/distilgpt2", file = "tokenizer.json";
+        string fileUrl = $"{ModelsHost.BaseUrl.TrimEnd('/')}/{repo}/resolve/main/{file}";
+        var magnet = await hub.GetMagnetAsync(repo, file);
+        void Must(bool ok, string what) { if (!ok) throw new Exception($"magnet {what}: {magnet}"); }
+        Must(magnet.StartsWith("magnet:?xt=urn:btih:3dfefc8a650367ed73b3d357d8ca6c575da0365f", StringComparison.Ordinal), "lacks the v1 info-hash of tokenizer.json.torrent");
+        Must(magnet.Contains("xt=urn:btmh:12201841404edfca0915947d2f51bc288bcf0796a6348c0106764867e5e7fb8ec663", StringComparison.Ordinal), "lacks the v2 info-hash");
+        Must(magnet.Contains("xs=" + Uri.EscapeDataString(fileUrl + ".torrent"), StringComparison.Ordinal), "lacks xs = the .torrent URL");
+        Must(magnet.Contains("ws=" + Uri.EscapeDataString(fileUrl), StringComparison.Ordinal), "lacks ws = the models host file");
+        Must(magnet.Contains("tr=" + Uri.EscapeDataString("wss://hub.spawndev.com:44365/announce"), StringComparison.Ordinal), "lacks the hub tracker");
+        Must(!magnet.Contains("%2Fhf%2F", StringComparison.Ordinal) && !magnet.Contains("%2Fmagnet%2F", StringComparison.Ordinal) && !magnet.Contains(":44365%2F", StringComparison.Ordinal),
+            "still points at the hub's retired proxy");
+
+        // the magnet delivers the file
+        var torrent = await client.AddAsync(magnet, null, new CancellationTokenSource(TimeSpan.FromSeconds(60)).Token);
+        if (torrent.Files == null || torrent.Files.Length != 1) throw new Exception($"the magnet's torrent has {torrent.Files?.Length ?? 0} files");
+        long len;
+        byte first;
+        await using (var st = torrent.Files[0].CreateReadStream())
+        {
+            len = st.Length;
+            var all = new byte[len];
+            await st.ReadExactlyAsync(all);
+            first = all[0];
+        }
+        if (len != 2107653 || first != (byte)'{') throw new Exception($"read {len} bytes starting 0x{first:X2} through the magnet; want 2,107,653 starting with '{{'");
+
+        // a file the models host has no .torrent for
+        string? missing = null;
+        try { await hub.GetMagnetAsync(repo, "no-such-file-for-the-magnet-test.json"); }
+        catch (FileNotFoundException ex) { missing = ex.Message; }
+        if (missing == null || !missing.Contains("no .torrent", StringComparison.Ordinal)) throw new Exception($"a file without a .torrent should say so; got: {missing ?? "a magnet"}");
+        var line = $"magnet from the models host .torrent (btih 3dfefc8a.., btmh 1220.., xs/ws models host, tr hub); read {len:N0} bytes through it; missing .torrent: FileNotFoundException";
+        Console.WriteLine("[WebTorrent] " + line);
+        return line;
+    });
+
     [TestMethod(Timeout = 180000, Category = "HeavyCpu")]
     public async Task WebTorrent_HubModelStream_IsADropInModelSource() => await RunTest(async accelerator =>
     {

@@ -1,4 +1,5 @@
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using SpawnDev.ILGPU.ML.Onnx;
@@ -7,14 +8,15 @@ using SpawnDev.WebTorrent;
 namespace SpawnDev.ILGPU.ML.Hub;
 
 /// <summary>
-/// Opens a <b>seekable</b> <see cref="Stream"/> over a HuggingFace model file served by a SpawnDev
-/// WebTorrent hub (your own <c>SpawnDev.WebTorrent.Server.HuggingFace</c> deployment: the public
-/// <c>hub.spawndev.com</c> is the tracker only since 2026-10-20, see <see cref="DefaultHubBaseUrl"/>) — <b>without downloading the whole model</b>.
+/// Opens a <b>seekable</b> <see cref="Stream"/> over a model file mirrored on the models host (<see cref="ModelsHost"/>,
+/// <c>models.spawndev.com</c>) as a WebTorrent torrent — <b>without downloading the whole model</b>.
 /// <para>
-/// Flow: ask the hub for a magnet (<c>GET /magnet/{repoId}/{filePath}</c>, which blocks server-side
-/// only until the file is fetched + torrented once), add it to the <see cref="WebTorrentClient"/>,
-/// await metadata — resolved <b>peer-free</b> from the magnet's HTTP exact-source (<c>xs=</c>)
-/// <c>.torrent</c> — and hand back a <see cref="Torrent"/> piece stream whose pieces download on demand.
+/// 2026-12-15 (TJ): <c>hub.spawndev.com</c> is a WebTorrent TRACKER only; its old model proxy (<c>/magnet</c>, <c>/hf</c>,
+/// <c>/ollama</c>, <c>/model</c>) is retired. Every mirrored file has a <c>{file}.torrent</c> beside it on the models host (the
+/// hub's torrent shape: BEP 52 hybrid, web seeds = the models host file then Hugging Face, tracker = the hub), and this class
+/// builds the magnet itself from it: <c>xt</c> = its v1 + v2 info-hashes, <c>xs</c> = the <c>.torrent</c> URL (metadata
+/// resolved <b>peer-free</b>), <c>ws</c> = the file, <c>tr</c> = <see cref="TrackerUrl"/>. <see cref="OpenAsync"/> adds the
+/// file itself as a lazy-hash web-seed torrent, so it needs no <c>.torrent</c> at all.
 /// </para>
 /// <para>
 /// Because <see cref="ModelInspectorHelper.InspectAsync(Stream, System.Threading.CancellationToken)"/>
@@ -52,43 +54,56 @@ public class HubModelStream : IModelSource
     Task<byte[]> IModelSource.FetchBytesAsync(string repoId, string filePath, CancellationToken cancellationToken)
         => FetchBytesAsync(repoId, filePath, cancellationToken);
 
-    /// <summary>The public SpawnDev WebTorrent hub.</summary>
+    /// <summary>The public SpawnDev WebTorrent hub: the tracker the magnets announce to (<see cref="TrackerUrl"/>).</summary>
     /// <remarks>
-    /// ⚠️ Since 2026-10-20 the public hub is the WebTorrent TRACKER and no longer serves models: plain downloads come from
-    /// <see cref="ModelsHost"/> (https://models.spawndev.com). This torrent transport needs a hub that builds torrents from
-    /// Hugging Face files on demand (<c>GET /magnet</c>), which the public hub no longer does for new requests, so point
-    /// <see cref="HubBaseUrl"/> at your own <c>SpawnDev.WebTorrent.Server.HuggingFace</c> deployment to use it. The SpawnDev demos do not.
+    /// The public hub is a WebTorrent TRACKER only: since 2026-10-20 it serves no plain downloads (those come from <see cref="ModelsHost"/>,
+    /// https://models.spawndev.com), and since 2026-12-15 no torrent proxy either (<c>/magnet</c>, <c>/hf</c>, <c>/ollama</c>): the files,
+    /// their <c>{file}.torrent</c> and the web seeds all come from <see cref="ModelsBaseUrl"/>.
     /// </remarks>
     public const string DefaultHubBaseUrl = "https://hub.spawndev.com:44365";
 
     private readonly WebTorrentClient _client;
     private readonly HttpClient _http;
 
-    /// <summary>Base URL of the hub. Defaults to <see cref="DefaultHubBaseUrl"/>; point at your own deployment to override.</summary>
+    /// <summary>Base URL of the hub: the WebTorrent tracker (<see cref="TrackerUrl"/> is derived from it). Defaults to
+    /// <see cref="DefaultHubBaseUrl"/>; point at your own deployment to override.</summary>
     public string HubBaseUrl { get; set; } = DefaultHubBaseUrl;
 
-    /// <summary>
-    /// Max time to wait on the <c>/magnet</c> request. A cold-cache first request makes the hub
-    /// download + SHA-256 hash the entire file from HuggingFace before responding, so this is generous.
-    /// </summary>
-    public TimeSpan PrepareTimeout { get; set; } = TimeSpan.FromMinutes(5);
+    /// <summary>Where the model files and their <c>{file}.torrent</c> come from. Defaults to <see cref="ModelsHost.BaseUrl"/>.</summary>
+    public string ModelsBaseUrl { get; set; } = ModelsHost.BaseUrl;
+
+    /// <summary>The tracker announce URL put in the magnets this class builds. Defaults to <c>wss://{hub host}/announce</c>.</summary>
+    public string TrackerUrl
+    {
+        get => _trackerUrl ?? $"wss://{new Uri(HubBaseUrl).Authority}/announce";
+        set => _trackerUrl = value;
+    }
+    private string? _trackerUrl;
+
+    private string FileUrl(string repoId, string filePath) => $"{ModelsBaseUrl.TrimEnd('/')}/{repoId.Trim('/')}/resolve/main/{filePath.TrimStart('/')}";
+    private string OllamaUrl(string model, string tag, string layer)
+        => $"{ModelsBaseUrl.TrimEnd('/')}/ollama/{model.Trim('/')}/{tag.Trim('/')}/{model.Trim('/')}-{tag.Trim('/')}-{layer.Trim('/')}.gguf";
+
+    /// <summary>Max time to fetch a file's <c>.torrent</c> from the models host (a few KB; the hub's server-side preparation is gone).</summary>
+    public TimeSpan PrepareTimeout { get; set; } = TimeSpan.FromMinutes(1);
 
     /// <summary>Max time to wait for torrent metadata after adding the magnet (xs= fetch is normally sub-second).</summary>
     public TimeSpan MetadataTimeout { get; set; } = TimeSpan.FromSeconds(60);
 
+    /// <summary>A source over <paramref name="client"/> (the torrents) and <paramref name="http"/> (the <c>.torrent</c> files and plain web-seed reads).</summary>
     public HubModelStream(WebTorrentClient client, HttpClient http)
     {
         _client = client ?? throw new ArgumentNullException(nameof(client));
         _http = http ?? throw new ArgumentNullException(nameof(http));
     }
 
-    /// <summary>JSON shape returned by the hub's <c>/magnet</c> endpoint.</summary>
+    /// <summary>JSON shape the retired hub <c>/magnet</c> endpoint returned. Unused since 2026-12-15 (the magnet is built locally).</summary>
+    [Obsolete("The hub's /magnet endpoint is retired (2026-12-15): GetMagnetAsync builds the magnet from the models host's {file}.torrent.")]
     public sealed record HubMagnetResult(string MagnetUri, string RepoId, string FilePath, string WebSeed);
 
-    /// <summary>A model opened from the hub: a seekable read stream, plus the live torrent + file entry when it
-    /// is served over P2P. For a COLD load — the hub is still preparing the torrent — the model streams raw over
-    /// the always-serving /hf web seed and <see cref="Torrent"/> + <see cref="File"/> are null; use
-    /// <see cref="Length"/> (which falls back to the stream) and <see cref="Stream"/>.</summary>
+    /// <summary>A model opened as a torrent: a seekable read stream, plus the live torrent + file entry. <see cref="Torrent"/> +
+    /// <see cref="File"/> may be null for a stream served without a torrent; use <see cref="Length"/> (which falls back to the stream)
+    /// and <see cref="Stream"/>.</summary>
     public sealed record HubModel(Torrent? Torrent, TorrentFileInfo? File, Stream Stream)
     {
         /// <summary>Total file length — from the torrent file entry (P2P) or the stream (raw-HTTP cold load).</summary>
@@ -96,47 +111,44 @@ public class HubModelStream : IModelSource
     }
 
     /// <summary>
-    /// Ask the hub for the magnet URI for a model file. Blocks server-side until the file is fetched
-    /// from HuggingFace and a <c>.torrent</c> is built (first request on a cold cache only).
+    /// The magnet URI of a mirrored model file, built from its <c>{file}.torrent</c> on the models host (no hub round trip):
+    /// <c>xt</c> = the torrent's v1 (+ v2) info-hash, <c>xs</c> = the <c>.torrent</c> URL, <c>ws</c> = the file, <c>tr</c> = <see cref="TrackerUrl"/>.
+    /// Throws <see cref="FileNotFoundException"/> when the file has no <c>.torrent</c> yet.
     /// </summary>
-    /// <param name="repoId">HuggingFace repo id, e.g. <c>onnx-community/mobilenetv3_small_100.lamb_in1k</c>.</param>
+    /// <param name="repoId">Hugging Face repo id, e.g. <c>onnx-community/mobilenetv3_small_100.lamb_in1k</c>.</param>
     /// <param name="filePath">File path within the repo, e.g. <c>onnx/model.onnx</c>.</param>
-    public async Task<string> GetMagnetAsync(string repoId, string filePath, CancellationToken ct = default)
+    /// <param name="ct">Cancels the <c>.torrent</c> fetch.</param>
+    public Task<string> GetMagnetAsync(string repoId, string filePath, CancellationToken ct = default)
+        => BuildMagnetAsync(FileUrl(repoId, filePath), filePath.Split('/')[^1], ct);
+
+    /// <summary>The magnet for <paramref name="fileUrl"/> from the <c>.torrent</c> beside it (see <see cref="GetMagnetAsync"/>).</summary>
+    private async Task<string> BuildMagnetAsync(string fileUrl, string displayName, CancellationToken ct)
     {
-        var url = $"{HubBaseUrl.TrimEnd('/')}/magnet/{repoId.Trim('/')}/{filePath.TrimStart('/')}";
+        string torrentUrl = fileUrl + ".torrent";
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(PrepareTimeout);
-
-        // The hub builds a .torrent on first request for a file (download from HF + SHA-256 hash). For a
-        // large file (e.g. SD-Turbo's 1.7GB UNet) that server-side prep exceeds the hub's reverse-proxy
-        // gateway timeout (~25s observed), so the first requests return 504 while prep continues in the
-        // background. Retry transient gateway errors (502/503/504) with backoff until prep completes (200)
-        // or PrepareTimeout elapses. A 404 (or any other 4xx) is a real "not found" and is NOT retried.
-        var delay = TimeSpan.FromSeconds(2);
+        byte[] bytes;
         try
         {
-            while (true)
-            {
-                using var resp = await _http.GetAsync(url, cts.Token).ConfigureAwait(false);
-                if (resp.IsSuccessStatusCode)
-                {
-                    var result = await resp.Content.ReadFromJsonAsync(HubJsonContext.Default.HubMagnetResult, cts.Token).ConfigureAwait(false);
-                    if (result == null || string.IsNullOrEmpty(result.MagnetUri))
-                        throw new InvalidOperationException($"Hub returned no magnet for '{repoId}/{filePath}' ({url}).");
-                    return result.MagnetUri;
-                }
-                int status = (int)resp.StatusCode;
-                if (status != 502 && status != 503 && status != 504)
-                    throw new HttpRequestException($"Hub /magnet for '{repoId}/{filePath}' failed: HTTP {status} ({url}).");
-                // Still preparing server-side — wait and retry (bounded by PrepareTimeout via cts).
-                await Task.Delay(delay, cts.Token).ConfigureAwait(false);
-                if (delay < TimeSpan.FromSeconds(15)) delay += TimeSpan.FromSeconds(2);
-            }
+            using var resp = await _http.GetAsync(torrentUrl, cts.Token).ConfigureAwait(false);
+            if (resp.StatusCode == System.Net.HttpStatusCode.NotFound)
+                throw new FileNotFoundException($"The models host has no .torrent for {fileUrl} yet ({torrentUrl}): the mirror's --torrents step builds it.", torrentUrl);
+            resp.EnsureSuccessStatusCode();
+            bytes = await resp.Content.ReadAsByteArrayAsync(cts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            throw new TimeoutException($"Hub /magnet did not finish preparing '{repoId}/{filePath}' within {PrepareTimeout.TotalSeconds:F0}s ({url}).");
+            throw new TimeoutException($"Fetching {torrentUrl} took longer than {PrepareTimeout.TotalSeconds:F0} s.");
         }
+        var parsed = TorrentParser.Parse(bytes);
+        if (string.IsNullOrEmpty(parsed.InfoHash)) throw new InvalidDataException($"{torrentUrl} has no info-hash.");
+        var sb = new StringBuilder("magnet:?xt=urn:btih:").Append(parsed.InfoHash);
+        if (!string.IsNullOrEmpty(parsed.V2InfoHash)) sb.Append("&xt=urn:btmh:1220").Append(parsed.V2InfoHash);   // BEP 52 hybrid: 0x12 0x20 = sha2-256
+        sb.Append("&dn=").Append(Uri.EscapeDataString(displayName))
+          .Append("&tr=").Append(Uri.EscapeDataString(TrackerUrl))
+          .Append("&ws=").Append(Uri.EscapeDataString(fileUrl))
+          .Append("&xs=").Append(Uri.EscapeDataString(torrentUrl));
+        return sb.ToString();
     }
 
     /// <summary>
@@ -144,15 +156,19 @@ public class HubModelStream : IModelSource
     /// downloads torrent pieces on demand; dispose it when done. The torrent stays in the client
     /// (so a subsequent open / load reuses already-downloaded pieces).
     /// </summary>
+    /// <param name="repoId">Hugging Face repo id of the mirrored file.</param>
+    /// <param name="filePath">File path within the repo.</param>
     /// <param name="deselect">
     /// When <c>true</c>, the torrent is added DESELECTED: no piece is selected up front, so only the
     /// pieces a read actually touches are fetched (SpawnDev.WebTorrent 3.2.5 Fix B). This is what makes
     /// inspecting a multi-GB checkpoint pull only graph structure, never weights. When <c>false</c>
     /// (default) the whole file is selected so a plain read / model load downloads it in the background.
     /// </param>
+    /// <param name="ct">Cancels adding the torrent and waiting for its metadata.</param>
     public async Task<HubModel> OpenAsync(string repoId, string filePath, bool deselect = false, CancellationToken ct = default)
     {
-        // Add a LAZY-HASH torrent from the hub /hf web seed (SpawnDev.WebTorrent 3.2.11+). The model becomes a
+        // Add a LAZY-HASH torrent with the models host file as its web seed (SpawnDev.WebTorrent 3.2.11+; the hub's /hf web seed until
+        // 2026-12-15, when the hub became a tracker only: an OPFS cache keyed on the old /hf URL downloads once more). The model becomes a
         // PERSISTENT torrent from the first byte: it downloads on demand from the web seed, computes its infohash
         // as it goes, caches pieces to OPFS under a stable URL-derived key, and RESTORES on reload with ZERO
         // re-download — and it shows on the Model Cache page. This replaces the old non-persistent HttpRangeStream
@@ -160,8 +176,7 @@ public class HubModelStream : IModelSource
         // model and it never appeared on /cache. The /hf web seed serves immediately (the hub caches missing chunks
         // on demand), so the load still starts without waiting for the hub's first full server-side download.
         // (Phase 2 will adopt the hub's existing .torrent when ready to also seed P2P; the re-download fix is here.)
-        var hfUrl = $"{HubBaseUrl.TrimEnd('/')}/hf/{repoId.Trim('/')}/{filePath.TrimStart('/')}";
-        return await OpenTorrentAsync(hfUrl, repoId, filePath, deselect, ct).ConfigureAwait(false);
+        return await OpenTorrentAsync(FileUrl(repoId, filePath), repoId, filePath, deselect, ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -181,7 +196,7 @@ public class HubModelStream : IModelSource
     /// </remarks>
     public async Task<HttpRangeStream> OpenWebSeedAsync(string repoId, string filePath, CancellationToken ct = default)
     {
-        var url = $"{HubBaseUrl.TrimEnd('/')}/hf/{repoId.Trim('/')}/{filePath.TrimStart('/')}";
+        var url = FileUrl(repoId, filePath);
         long size = await ProbeSizeAsync(url, ct).ConfigureAwait(false);
         return new HttpRangeStream(_http, url, size);
     }
@@ -194,7 +209,7 @@ public class HubModelStream : IModelSource
     /// large single-file weights — that belongs on <see cref="OpenAsync"/>.</summary>
     public async Task<byte[]> FetchBytesAsync(string repoId, string filePath, CancellationToken ct = default)
     {
-        var url = $"{HubBaseUrl.TrimEnd('/')}/hf/{repoId.Trim('/')}/{filePath.TrimStart('/')}";
+        var url = FileUrl(repoId, filePath);
         using var resp = await _http.GetAsync(url, ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
         return await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
@@ -213,19 +228,6 @@ public class HubModelStream : IModelSource
             throw new InvalidOperationException($"Torrent for '{repoId}/{filePath}' resolved metadata but exposes no files.");
         var file = torrent.Files[0];
         return new HubModel(torrent, file, file.CreateReadStream());
-    }
-
-    /// <summary>Non-blocking hub status (one GET to /model | /ollama-model): "ready" (with a magnet) or
-    /// "preparing". Best-effort — any failure returns null so the caller falls back to the cold web-seed stream.</summary>
-    private async Task<HubModelResult?> GetModelStatusAsync(string url, CancellationToken ct)
-    {
-        try
-        {
-            using var resp = await _http.GetAsync(url, ct).ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode) return null;
-            return await resp.Content.ReadFromJsonAsync(HubJsonContext.Default.HubModelResult, ct).ConfigureAwait(false);
-        }
-        catch { return null; }
     }
 
     /// <summary>Total size of a hub web-seed resource via a 0-0 range probe (Content-Range '…/TOTAL').</summary>
@@ -275,65 +277,21 @@ public class HubModelStream : IModelSource
         }
     }
 
-    /// <summary>JSON shape of the hub's non-blocking /model | /ollama-model status response.</summary>
-    internal sealed record HubModelResult(string? Status, string? MagnetUri, string? WebSeed);
-
-    /// <summary>Ask the hub for the magnet URI of an OLLAMA model layer. The hub's OllamaProxy resolves the
-    /// ollama registry manifest, fetches the layer blob, and seeds it as a torrent — same retry-on-prepare
-    /// semantics as <see cref="GetMagnetAsync"/>. <paramref name="layer"/> ∈ <c>model</c> | <c>projector</c>
-    /// (the GGUF weights / the mmproj), also <c>params</c>|<c>template</c>|<c>license</c>.</summary>
-    public async Task<string> GetOllamaMagnetAsync(string model, string tag, string layer, CancellationToken ct = default)
-    {
-        // Poll the NON-BLOCKING /ollama-model endpoint (not blocking /ollama-magnet). On a cold cache a large
-        // layer (gemma4's ~6.9 GB) takes minutes to fetch+seed server-side; the blocking endpoint would hold
-        // the connection past the hub's reverse-proxy gateway timeout, and that gateway 504 carries NO CORS
-        // header — so a browser fetch reports it as a CORS error, not a retriable 504. The non-blocking
-        // endpoint instead returns a fast 200 ("preparing" until ready) every poll, always CORS-clean.
-        var url = $"{HubBaseUrl.TrimEnd('/')}/ollama-model/{model.Trim('/')}/{tag.Trim('/')}/{layer.Trim('/')}";
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(PrepareTimeout);
-        var delay = TimeSpan.FromSeconds(2);
-        try
-        {
-            while (true)
-            {
-                using var resp = await _http.GetAsync(url, cts.Token).ConfigureAwait(false);
-                if (resp.IsSuccessStatusCode)
-                {
-                    var result = await resp.Content.ReadFromJsonAsync(HubJsonContext.Default.HubOllamaPrep, cts.Token).ConfigureAwait(false);
-                    if (string.Equals(result?.Status, "ready", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(result!.MagnetUri))
-                        return result.MagnetUri;
-                    // "preparing" — the hub is still fetching/seeding the blob; wait and poll again.
-                }
-                else
-                {
-                    int status = (int)resp.StatusCode;
-                    if (status != 502 && status != 503 && status != 504)
-                        throw new HttpRequestException($"Hub /ollama-model for '{model}:{tag}/{layer}' failed: HTTP {status} ({url}).");
-                }
-                await Task.Delay(delay, cts.Token).ConfigureAwait(false);
-                if (delay < TimeSpan.FromSeconds(15)) delay += TimeSpan.FromSeconds(2);
-            }
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        {
-            throw new TimeoutException($"Hub did not finish preparing ollama '{model}:{tag}/{layer}' within {PrepareTimeout.TotalSeconds:F0}s ({url}). Large cold-cache layers can take a while; retry.");
-        }
-    }
-
-    /// <summary>Shape of the hub's non-blocking <c>/ollama-model</c> response (status + magnet when ready).</summary>
-    internal sealed record HubOllamaPrep(string? Status, string? MagnetUri);
+    /// <summary>The magnet URI of an OLLAMA model layer mirrored on the models host (<c>/ollama/{model}/{tag}/{model}-{tag}-{layer}.gguf</c>),
+    /// built from the <c>.torrent</c> beside it like <see cref="GetMagnetAsync"/>. <paramref name="layer"/>: <c>model</c> | <c>projector</c>.</summary>
+    public Task<string> GetOllamaMagnetAsync(string model, string tag, string layer, CancellationToken ct = default)
+        => BuildMagnetAsync(OllamaUrl(model, tag, layer), $"{model.Trim('/')}-{tag.Trim('/')}-{layer.Trim('/')}.gguf", ct);
 
     /// <summary>Open a seekable read stream over an OLLAMA model layer served by the hub (twin of
     /// <see cref="OpenAsync"/>). The returned file can be re-streamed with <c>HubModel.File.CreateReadStream()</c>
     /// for callers needing two concurrent readers (e.g. weight upload + token gather).</summary>
     public async Task<HubModel> OpenOllamaAsync(string model, string tag, string layer, bool deselect = false, CancellationToken ct = default)
     {
-        // Add a LAZY-HASH torrent from the /ollama web seed (SpawnDev.WebTorrent 3.2.11+): the layer becomes a
+        // Add a LAZY-HASH torrent with the models host's Ollama layer as its web seed (the hub's /ollama until 2026-12-15): the layer becomes a
         // PERSISTENT torrent — caches to OPFS, restores on reload with ZERO re-download, shows on /cache — replacing
         // the old non-persistent HttpRangeStream fallback that re-downloaded every refresh. The web seed serves
         // immediately while the hub caches missing chunks. (Hub-.torrent / P2P adoption when ready is Phase 2.)
-        var seedUrl = $"{HubBaseUrl.TrimEnd('/')}/ollama/{model.Trim('/')}/{tag.Trim('/')}/{layer.Trim('/')}";
+        var seedUrl = OllamaUrl(model, tag, layer);
         return await OpenTorrentAsync(seedUrl, model, $"{tag}/{layer}", deselect, ct).ConfigureAwait(false);
     }
 
@@ -391,12 +349,4 @@ public class HubModelStream : IModelSource
     }
 }
 
-/// <summary>
-/// Source-generated metadata for the hub's JSON replies (trim / AOT safe). Web defaults - camelCase, case-insensitive -
-/// are exactly what ReadFromJsonAsync&lt;T&gt; used before.
-/// </summary>
-[JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
-[JsonSerializable(typeof(HubModelStream.HubMagnetResult))]
-[JsonSerializable(typeof(HubModelStream.HubModelResult))]
-[JsonSerializable(typeof(HubModelStream.HubOllamaPrep))]
-internal partial class HubJsonContext : JsonSerializerContext { }
+
