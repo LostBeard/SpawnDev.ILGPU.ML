@@ -206,18 +206,21 @@ public class HttpModelDownloader
                 return freed;
             }).ConfigureAwait(false);
             }
-            catch (ModelStoreFullException full) when (StreamUncachedWhenFull && !cancellationToken.IsCancellationRequested)
+            catch (Exception storeEx) when (StreamUncachedWhenFull && !cancellationToken.IsCancellationRequested && storeEx is ModelStoreFullException or ModelStoreWriteException)
             {
+                // ModelStoreWriteException (12-15, Lore): the store failed a write for another reason ("Failed to write data to data pipe" after a quota
+                // eviction): the same answer, the run finishes on the uncached stream.
                 // Full, and only this session's models (or nothing) are cached: stream THIS model straight from the source instead of failing the run (TJ 12-15,
                 // option c); this load reads ranges with fetch, bytes kept in JS. Its partial is REMOVED: on a full store the next download's room-making
                 // evicts partials first, so a kept partial was written, evicted and written again every model (Lore, a fresh BrowserStack Mac profile), and
                 // the room it holds is room the next file needs.
                 var st = await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false);
                 if (st.TotalBytes <= 0) throw;   // a source that hides its size cannot be streamed by ranges
+                long heldBytes = storeEx is ModelStoreFullException full ? full.BytesHeld : st.BytesWritten;
+                string why = storeEx is ModelStoreFullException ? "storage full and only this session's models are cached" : $"the cache refused a write ({storeEx.InnerException?.Message ?? storeEx.Message})";
                 try { await _store.RemoveAsync(key, cancellationToken).ConfigureAwait(false); } catch { /* best effort: a partial left behind is evictable */ }
                 LastStreamedUncached++;
-                Console.WriteLine($"[ModelDownload] {key}: storage full and only this session's models are cached: streaming uncached ({st.TotalBytes:N0} bytes; " +
-                    $"the {full.BytesHeld:N0}-byte partial removed)");
+                Console.WriteLine($"[ModelDownload] {key}: {why}: streaming uncached ({st.TotalBytes:N0} bytes; the {heldBytes:N0}-byte partial removed)");
                 progress?.Report(new ModelDownloadProgress(st.TotalBytes, st.TotalBytes, false));
                 return new FetchRangeStream(url, st.TotalBytes);
             }
@@ -285,6 +288,8 @@ public class HttpModelDownloader
     /// <summary>Test hook: called before each fetch (an attempt's first request and every range after it) with (key, start byte); a non-null message makes that
     /// fetch fail as a dropped connection would.</summary>
     internal static Func<string, long, string?>? InjectFetchFailure;
+    /// <summary>Tests: given the key, an error message to throw from the store write instead of writing (null: write).</summary>
+    internal static Func<string, string?>? InjectWriteFailure;
 
     private async Task<Stream> OpenOrThrowAsync(string key, CancellationToken ct)
         => await _store.OpenReadAsync(key, ct).ConfigureAwait(false)
@@ -717,7 +722,7 @@ public class HttpModelDownloader
                         if (segLen < segExpected) atEnd = true;      // unknown total
                         if (segLen == 0) continue;
 
-                        await WriteChunkAsync(dest, segBytes, ct).ConfigureAwait(false);
+                        await WriteChunkAsync(key, dest, segBytes, ct).ConfigureAwait(false);
                         writeCount++;
                         written += segLen;
                         received += segLen;
@@ -802,7 +807,7 @@ public class HttpModelDownloader
                     if (WriteBufferSize <= 0 || chunkLength >= WriteBufferSize)
                     {
                         await FlushAsync().ConfigureAwait(false);   // keep byte order
-                        await WriteChunkAsync(dest, chunk, ct).ConfigureAwait(false);
+                        await WriteChunkAsync(key, dest, chunk, ct).ConfigureAwait(false);
                         writeCount++;
                         written += chunkLength;
                     }
@@ -878,13 +883,13 @@ public class HttpModelDownloader
                 if (bufferFill == 0 || writeBuffer == null) return;
                 if (bufferFill == WriteBufferSize)
                 {
-                    await WriteChunkAsync(dest, writeBuffer, ct).ConfigureAwait(false);
+                    await WriteChunkAsync(key, dest, writeBuffer, ct).ConfigureAwait(false);
                 }
                 else
                 {
                     // SubArray is a VIEW onto the same storage - writes the filled prefix, copies nothing.
                     using var view = writeBuffer.SubArray(0, bufferFill);
-                    await WriteChunkAsync(dest, view, ct).ConfigureAwait(false);
+                    await WriteChunkAsync(key, dest, view, ct).ConfigureAwait(false);
                 }
                 writeCount++;
                 written += bufferFill;
@@ -916,17 +921,23 @@ public class HttpModelDownloader
     /// </summary>
     /// <remarks>An <c>IJSWriteStream</c> takes the <see cref="Uint8Array"/> directly. Anything else is a
     /// non-JS store (a desktop file store), where a managed copy is the only option and is correct.</remarks>
-    private static async Task WriteChunkAsync(Stream dest, Uint8Array chunk, CancellationToken ct)
+    private static async Task WriteChunkAsync(string key, Stream dest, Uint8Array chunk, CancellationToken ct)
     {
         var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
         try
         {
+            if (InjectWriteFailure?.Invoke(key) is string injected) throw new Exception(injected);   // tests: the store refuses a write
             if (dest is SpawnDev.SpawnJS.Toolbox.IJSWriteStream js)
             {
                 await js.WriteUint8ArrayAsync(chunk, ct).ConfigureAwait(false);
                 return;
             }
             await dest.WriteAsync(chunk.ReadBytes(), ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested && ex is not OperationCanceledException && !ModelDownloadRetry.IsQuotaExceeded(ex))
+        {
+            // a full quota keeps its own path (evict, resume); any other refused write is the STORE failing, not the network: see ModelStoreWriteException
+            throw new ModelStoreWriteException($"The model cache could not store {key}: {ex.Message}", ex);
         }
         finally
         {

@@ -776,9 +776,11 @@ public sealed class DiTKernels
     /// <summary>
     /// 12-15, A/B: D = 40 takes TiledAttention.CrossD40Vt / SelfD40Vt (the register-blocked kernels with V stored transposed: 5 float4 V reads per 4 keys
     /// instead of 20 scalar ones, P still through shuffles; Rb's grid, group and occupancy, 31.4 KB shared). The Pv kernels lost 19% on Lore's RTX 2060
-    /// (half the warps an SM on Turing's 64 KB); this keeps Rb's. Bit-identical to Rb. Settable; TRELLIS2_RB40VT=1 turns it on.
+    /// (half the warps an SM on Turing's 64 KB); this keeps Rb's. Bit-identical to Rb. DEFAULT ON (12-15): RTX 4070 CUDA 1.15x / WebGPU 1.17x (run 159),
+    /// Lore's RTX 2060 (D3D12) neutral (142.5 vs 140.3 ms /15 a 768 UNet call), BrowserStack Apple M6 (Metal) 0.5% faster a whole call, bit-identical on
+    /// every one. Settable; TRELLIS2_RB40VT=0 turns it off.
     /// </summary>
-    public static bool UseRb40Vt = Environment.GetEnvironmentVariable("TRELLIS2_RB40VT") == "1";
+    public static bool UseRb40Vt = Environment.GetEnvironmentVariable("TRELLIS2_RB40VT") != "0";
     private bool? _vt40Ok;
     private Action<KernelConfig, FV, FV, FV, int, int, int, int, int, int, int, int>? _vt40Cross;
     private Action<KernelConfig, FV, FV, int, int, int, int, int, int, int, int>? _vt40Self;

@@ -19,6 +19,13 @@ public sealed class ModelStoreFullException(string key, long bytesHeld, string m
     public long BytesHeld { get; } = bytesHeld;
 }
 
+/// <summary>
+/// The store failed a WRITE for a reason other than a full quota (12-15, Lore: Chrome's OPFS writable stream threw "Failed to write data to data pipe"
+/// seconds after a quota eviction let a download resume). Not retried in place (the store, not the network, failed); the downloader streams the model
+/// uncached instead when <see cref="HttpModelDownloader.StreamUncachedWhenFull"/> is on, as for a full store.
+/// </summary>
+public sealed class ModelStoreWriteException(string message, Exception inner) : IOException(message, inner);
+
 public static class ModelDownloadRetry
 {
     /// <summary>Attempts in a row that add no bytes before a download gives up (an attempt that got further resets the count). Default 5.</summary>
@@ -41,6 +48,7 @@ public static class ModelDownloadRetry
             if (h.StatusCode is { } s) return (int)s >= 500 || (int)s == 429 || (int)s == 408;
             return true;
         }
+        if (ex is ModelStoreWriteException || ex is ModelStoreFullException) return false;
         if (ex is IOException io) return !io.Message.Contains("cannot be assembled", StringComparison.Ordinal);
         string m = ex.Message;
         return m.Contains("Failed to fetch", StringComparison.OrdinalIgnoreCase) || m.Contains("NetworkError", StringComparison.OrdinalIgnoreCase)

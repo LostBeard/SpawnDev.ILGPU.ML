@@ -584,6 +584,12 @@ public class InferenceSession : IDisposable, IDeviceSized
         await ShaderCacheStore.ImportOnceAsync(accelerator);   // compiling loads kernels (the BatchNorm fold): the stored shaders first (started before the parse)
         onProgress?.Invoke("compile", 0);
         var registry = new OperatorRegistry(accelerator);
+        // 12-15 (Lore, SpawnGen on a BrowserStack Mac): a session build that fails part-way disposes what it built. Abandoned, the weight buffers
+        // were finalized later (a GC in the NEXT load), releasing JS buffers an upload record still named; that load then failed at once
+        // ("ilgpuWebGPUPlan.submitBatch: upload target ... is not held"). Disposed, each buffer submits its pending work first.
+        BufferPool? poolOnFailure = null;
+        try
+        {
         var compiler = new GraphCompiler(registry);
         var compiled = compiler.Compile(modelGraph);
         onProgress?.Invoke("compile", 100);
@@ -592,6 +598,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         // Include both compiled initializer names AND all graph initializers
         // (Constant node outputs are stored as initializers by the extraction script)
         var pool = new BufferPool(accelerator);
+        poolOnFailure = pool;
         var weights = new Dictionary<string, Tensor>();
         var allInitNames = new HashSet<string>(compiled.InitializerNames);
         foreach (var name in modelGraph.Initializers.Keys)
@@ -654,6 +661,13 @@ public class InferenceSession : IDisposable, IDeviceSized
             // before, so every session created here left the whole model's weights on the device (2026-10-03 audit).
             _ownedBuffers = new List<IDisposable> { weightLoader },
         };
+        }
+        catch
+        {
+            try { poolOnFailure?.Dispose(); } catch { /* the build's own failure is the one to report */ }
+            try { registry.Dispose(); } catch { }
+            throw;
+        }
     }
 
     /// <summary>
@@ -694,9 +708,16 @@ public class InferenceSession : IDisposable, IDeviceSized
         }
 
         var registry = new OperatorRegistry(accelerator);
+        // 12-15 (Lore, SpawnGen on a BrowserStack Mac): a session build that fails part-way disposes what it built. Abandoned, the weight buffers
+        // were finalized later (a GC in the NEXT load), releasing JS buffers an upload record still named; that load then failed at once
+        // ("ilgpuWebGPUPlan.submitBatch: upload target ... is not held"). Disposed, each buffer submits its pending work first.
+        BufferPool? poolOnFailure = null;
+        try
+        {
         var compiler = new GraphCompiler(registry);
         var compiled = compiler.Compile(graph);
         var pool = new BufferPool(accelerator);
+        poolOnFailure = pool;
         // ⚠️ The registry MUST be passed: without it GraphExecutor._registry is null, so every operator
         // context has Registry == null, and SubgraphRunner.BuildExecutor bails immediately - which
         // silently disables ALL ONNX control flow (If/Loop/Scan) for every model loaded here. The
@@ -706,6 +727,13 @@ public class InferenceSession : IDisposable, IDeviceSized
         {
             ModelName = graph.Name
         };
+        }
+        catch
+        {
+            try { poolOnFailure?.Dispose(); } catch { /* the build's own failure is the one to report */ }
+            try { registry.Dispose(); } catch { }
+            throw;
+        }
     }
 
     /// <summary>
@@ -1339,6 +1367,12 @@ public class InferenceSession : IDisposable, IDeviceSized
         // Compile graph
         onProgress?.Invoke("compile", 0);
         var registry = new OperatorRegistry(accelerator);
+        // 12-15 (Lore, SpawnGen on a BrowserStack Mac): a session build that fails part-way disposes what it built. Abandoned, the weight buffers
+        // were finalized later (a GC in the NEXT load), releasing JS buffers an upload record still named; that load then failed at once
+        // ("ilgpuWebGPUPlan.submitBatch: upload target ... is not held"). Disposed, each buffer submits its pending work first.
+        BufferPool? poolOnFailure = null;
+        try
+        {
         // Snapshot the CLEAN constant seeds before Compile folds seq-specific values onto the graph
         // (with optimization off, folding mutates `graph` directly). Used for dynamic-shape recompile.
         var _constSeed = graph.ConstantData != null ? new Dictionary<string, int[]>(graph.ConstantData) : null;
@@ -1358,6 +1392,7 @@ public class InferenceSession : IDisposable, IDeviceSized
 
         onProgress?.Invoke("upload", 0);
         var pool = new BufferPool(accelerator);
+        poolOnFailure = pool;
         var gpuWeights = new Dictionary<string, Tensor>();
         int loaded = 0;
 
@@ -1417,6 +1452,13 @@ public class InferenceSession : IDisposable, IDeviceSized
         session.EnableShapeRecompilation(graph, _constSeed, _floatSeed, enableOptimization);
         session.InitPins(pinNames);
         return session;
+        }
+        catch
+        {
+            try { poolOnFailure?.Dispose(); } catch { /* the build's own failure is the one to report */ }
+            try { registry.Dispose(); } catch { }
+            throw;
+        }
     }
 
     /// <summary>
@@ -1490,6 +1532,12 @@ public class InferenceSession : IDisposable, IDeviceSized
 
         onProgress?.Invoke("compile", 0);
         var registry = new OperatorRegistry(accelerator);
+        // 12-15 (Lore, SpawnGen on a BrowserStack Mac): a session build that fails part-way disposes what it built. Abandoned, the weight buffers
+        // were finalized later (a GC in the NEXT load), releasing JS buffers an upload record still named; that load then failed at once
+        // ("ilgpuWebGPUPlan.submitBatch: upload target ... is not held"). Disposed, each buffer submits its pending work first.
+        BufferPool? poolOnFailure = null;
+        try
+        {
         // Snapshot the CLEAN constant seeds before Compile folds seq-specific values onto the graph
         // (with optimization off, folding mutates `graph` directly). Used for dynamic-shape recompile.
         var _constSeed = graph.ConstantData != null ? new Dictionary<string, int[]>(graph.ConstantData) : null;
@@ -1503,6 +1551,7 @@ public class InferenceSession : IDisposable, IDeviceSized
 
         onProgress?.Invoke("upload", 0);
         var pool = new BufferPool(accelerator);
+        poolOnFailure = pool;
         var gpuWeights = new Dictionary<string, Tensor>();
         int loaded = 0;
 
@@ -1557,6 +1606,13 @@ public class InferenceSession : IDisposable, IDeviceSized
         session.EnableShapeRecompilation(graph, _constSeed, _floatSeed, enableOptimization);
         session.InitPins(pinNames);
         return session;
+        }
+        catch
+        {
+            try { poolOnFailure?.Dispose(); } catch { /* the build's own failure is the one to report */ }
+            try { registry.Dispose(); } catch { }
+            throw;
+        }
     }
 
     /// <summary>
@@ -1685,6 +1741,12 @@ public class InferenceSession : IDisposable, IDeviceSized
         await ShaderCacheStore.ImportOnceAsync(accelerator);   // compiling loads kernels (the BatchNorm fold): the stored shaders first (started before the parse)
         onProgress?.Invoke("compile", 0);
         var registry = new OperatorRegistry(accelerator);
+        // 12-15 (Lore, SpawnGen on a BrowserStack Mac): a session build that fails part-way disposes what it built. Abandoned, the weight buffers
+        // were finalized later (a GC in the NEXT load), releasing JS buffers an upload record still named; that load then failed at once
+        // ("ilgpuWebGPUPlan.submitBatch: upload target ... is not held"). Disposed, each buffer submits its pending work first.
+        BufferPool? poolOnFailure = null;
+        try
+        {
         // Snapshot the CLEAN constant seeds before Compile folds seq-specific values onto the graph
         // (with optimization off, folding mutates `graph` directly). Used for dynamic-shape recompile.
         var _constSeed = graph.ConstantData != null ? new Dictionary<string, int[]>(graph.ConstantData) : null;
@@ -1698,6 +1760,7 @@ public class InferenceSession : IDisposable, IDeviceSized
 
         onProgress?.Invoke("upload", 0);
         var pool = new BufferPool(accelerator);
+        poolOnFailure = pool;
         var gpuWeights = new Dictionary<string, Tensor>();
         int loaded = 0;
         // Denominator for INCREMENTAL upload progress. This loop seeks+reads each weight from the stream,
@@ -1955,6 +2018,13 @@ public class InferenceSession : IDisposable, IDeviceSized
         session.EnableShapeRecompilation(graph, _constSeed, _floatSeed, enableOptimization);
         session.InitPins(pinNames);
         return session;
+        }
+        catch
+        {
+            try { poolOnFailure?.Dispose(); } catch { /* the build's own failure is the one to report */ }
+            try { registry.Dispose(); } catch { }
+            throw;
+        }
     }
 
     /// <summary>
@@ -2146,12 +2216,19 @@ public class InferenceSession : IDisposable, IDeviceSized
         // Compile graph
         onProgress?.Invoke("compile", 0);
         var registry = new OperatorRegistry(accelerator);
+        // 12-15 (Lore, SpawnGen on a BrowserStack Mac): a session build that fails part-way disposes what it built. Abandoned, the weight buffers
+        // were finalized later (a GC in the NEXT load), releasing JS buffers an upload record still named; that load then failed at once
+        // ("ilgpuWebGPUPlan.submitBatch: upload target ... is not held"). Disposed, each buffer submits its pending work first.
+        BufferPool? poolOnFailure = null;
+        try
+        {
         var compiled = new GraphCompiler(registry) { EnableOptimization = true }.Compile(graph);
         onProgress?.Invoke("compile", 100);
 
         // Upload weights to GPU
         onProgress?.Invoke("upload", 0);
         var pool = new BufferPool(accelerator);
+        poolOnFailure = pool;
         var gpuWeights = new Dictionary<string, Tensor>();
         int loaded = 0;
         foreach (var (name, data) in cpuWeightsAll)
@@ -2174,6 +2251,13 @@ public class InferenceSession : IDisposable, IDeviceSized
         {
             ModelName = graph.Name
         };
+        }
+        catch
+        {
+            try { poolOnFailure?.Dispose(); } catch { /* the build's own failure is the one to report */ }
+            try { registry.Dispose(); } catch { }
+            throw;
+        }
     }
 
     /// <summary>
@@ -2246,12 +2330,19 @@ public class InferenceSession : IDisposable, IDeviceSized
         // Compile graph
         onProgress?.Invoke("compile", 0);
         var registry = new OperatorRegistry(accelerator);
+        // 12-15 (Lore, SpawnGen on a BrowserStack Mac): a session build that fails part-way disposes what it built. Abandoned, the weight buffers
+        // were finalized later (a GC in the NEXT load), releasing JS buffers an upload record still named; that load then failed at once
+        // ("ilgpuWebGPUPlan.submitBatch: upload target ... is not held"). Disposed, each buffer submits its pending work first.
+        BufferPool? poolOnFailure = null;
+        try
+        {
         var compiled = new GraphCompiler(registry) { EnableOptimization = true }.Compile(graph);
         onProgress?.Invoke("compile", 100);
 
         // Upload weights to GPU
         onProgress?.Invoke("upload", 0);
         var pool = new BufferPool(accelerator);
+        poolOnFailure = pool;
         var gpuWeights = new Dictionary<string, Tensor>();
         var gpuQuantizedWeights = new Dictionary<string, ArrayView1D<byte, Stride1D.Dense>>();
         var quantizedTypes = new Dictionary<string, GGUF.GGMLType>();
@@ -2364,6 +2455,13 @@ public class InferenceSession : IDisposable, IDeviceSized
         };
         session.EnableShapeRecompilation(graph, constSeed, floatSeed, enableOptimization: true);
         return session;
+        }
+        catch
+        {
+            try { poolOnFailure?.Dispose(); } catch { /* the build's own failure is the one to report */ }
+            try { registry.Dispose(); } catch { }
+            throw;
+        }
     }
 
     /// <summary>
@@ -2439,11 +2537,18 @@ public class InferenceSession : IDisposable, IDeviceSized
         await ShaderCacheStore.ImportOnceAsync(accelerator);   // compiling loads kernels (the BatchNorm fold): the stored shaders first (started before the parse)
         onProgress?.Invoke("compile", 0);
         var registry = new OperatorRegistry(accelerator);
+        // 12-15 (Lore, SpawnGen on a BrowserStack Mac): a session build that fails part-way disposes what it built. Abandoned, the weight buffers
+        // were finalized later (a GC in the NEXT load), releasing JS buffers an upload record still named; that load then failed at once
+        // ("ilgpuWebGPUPlan.submitBatch: upload target ... is not held"). Disposed, each buffer submits its pending work first.
+        BufferPool? poolOnFailure = null;
+        try
+        {
         var compiled = new GraphCompiler(registry) { EnableOptimization = true }.Compile(graph);
         onProgress?.Invoke("compile", 100);
 
         onProgress?.Invoke("upload", 0);
         var pool = new BufferPool(accelerator);
+        poolOnFailure = pool;
         var gpuWeights = new Dictionary<string, Tensor>();
         var gpuQuantizedWeights = new Dictionary<string, ArrayView1D<byte, Stride1D.Dense>>();
         var quantizedTypes = new Dictionary<string, GGUF.GGMLType>();
@@ -2628,6 +2733,13 @@ public class InferenceSession : IDisposable, IDeviceSized
         // Hand the parsed header to the caller so nobody has to parse these bytes a second time.
         session.GgufModel = ggufModel;
         return session;
+        }
+        catch
+        {
+            try { poolOnFailure?.Dispose(); } catch { /* the build's own failure is the one to report */ }
+            try { registry.Dispose(); } catch { }
+            throw;
+        }
     }
 
     // ═══════════════════════════════════════════════════════════

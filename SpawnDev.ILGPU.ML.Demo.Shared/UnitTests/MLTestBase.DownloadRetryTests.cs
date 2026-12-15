@@ -102,7 +102,8 @@ public abstract partial class MLTestBase
     /// recently used) to make room and the download resumes; models THIS page session opened are never thrown away: when only those are left, the model is
     /// streamed uncached from the source instead (the run finishes, it downloads again next time). A test hook raises the browser's quota error on one range.
     /// (1) An earlier session's entry: evicted, the download finishes with the reference's bytes. (2) Only this session's entry: kept; the load streams uncached
-    /// with the reference's bytes. (3) StreamUncachedWhenFull off: the load fails saying the storage is full (ModelStoreFullException).
+    /// with the reference's bytes. (2b) The store refuses a write for another reason (12-15, Lore: "Failed to write data to data pipe" after an eviction):
+    /// the load streams uncached too, the partial removed. (3) StreamUncachedWhenFull off: the load fails saying the storage is full (ModelStoreFullException).
     /// </summary>
     [TestMethod(Timeout = 120000)]
     public async Task<string> HttpModelDownloader_AFullQuotaEvictsAndResumes() => await RunTest(async accelerator =>
@@ -159,6 +160,24 @@ public abstract partial class MLTestBase
             if (!otherKept || cache.Downloader.LastQuotaEvictedBytes != evictedBefore) throw new Exception("(2) this session's entry was evicted");
             if (cache.Downloader.LastStreamedUncached - streamedBefore != 1) throw new Exception("(2) the load did not stream uncached");
 
+            // (2b) a write the store refuses for another reason (Chrome's OPFS: "Failed to write data to data pipe"): streamed uncached as well
+            HttpModelDownloader.InjectFetchFailure = null;
+            await cache.RemoveAsync(key);
+            int writeFired = 0;
+            HttpModelDownloader.InjectWriteFailure = k => k == key && Interlocked.Increment(ref writeFired) == 3 ? "Failed to write data to data pipe" : null;
+            streamedBefore = cache.Downloader.LastStreamedUncached;
+            await using (var streamed = await cache.OpenOrDownloadAsync(OpfsCacheTestUrl, key))
+            {
+                if (streamed is not FetchRangeStream) throw new Exception($"(2b) expected the uncached stream after a refused write, got {streamed.GetType().Name}");
+                if (!(await ReadAll(streamed)).AsSpan().SequenceEqual(full)) throw new Exception("(2b) the uncached stream differs from the reference");
+            }
+            HttpModelDownloader.InjectWriteFailure = null;
+            if (writeFired < 3) throw new Exception("(2b) the injected write failure never fired: the test proves nothing");
+            if ((await cache.GetStateAsync(key)).Exists) throw new Exception("(2b) the partial was kept after the refused write");
+            if (cache.Downloader.LastStreamedUncached - streamedBefore != 1) throw new Exception("(2b) the load did not stream uncached");
+            notes.Add("refused write: streamed uncached, partial removed, bytes identical");
+            HttpModelDownloader.InjectFetchFailure = (k, start) => k == key && start >= total / 3 ? QuotaError : null;   // (3) needs the full quota again
+
             // (3) streaming uncached turned off: a clear failure
             cache.Downloader.StreamUncachedWhenFull = false;
             await cache.RemoveAsync(key);
@@ -173,6 +192,7 @@ public abstract partial class MLTestBase
         finally
         {
             HttpModelDownloader.InjectFetchFailure = null;
+            HttpModelDownloader.InjectWriteFailure = null;
             ModelDownloadRetry.Delay = delayWas;
             OpfsModelCache.SessionStartMs = sessionWas;
             cache.Downloader.StreamUncachedWhenFull = true;
