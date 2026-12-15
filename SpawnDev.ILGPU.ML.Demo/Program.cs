@@ -65,6 +65,22 @@ builder.Services.AddSingleton<DefaultTests>();
 builder.Services.AddSingleton(sp => new HttpClient { BaseAddress = new Uri(builder.HostEnvironment.BaseAddress) });
 builder.Services.AddSingleton<SpawnDev.ILGPU.Services.ShaderDebugService>();
 
+// Every WGSL kernel generated in this page whose shared array SpawnDev.ILGPU scalar-backs (5.4.76+: a "// scalar-backed (WGSL 8.5.1.3 ...): a scalar store
+// in M" comment on the declaration) prints "[ScalarBacked] <kernel>: <declaration + reason>". Lanes of one shared vec4 written by different invocations
+// race in WGSL; ILGPU answers with scalar backing, which costs the 16-byte LDS reads (an RTX 4070: D40 attention +19%, linear +15%), so an ML kernel listed
+// here should store whole F4s instead (tools/gen_linear_large.py, 12-15). Precompiled kernels loaded from the embedded bundle are not generated here: grep
+// the bundle for them. PMT_CONSOLE_LOG=ScalarBacked keeps the lines in the test log. The hook chains whatever was set before it.
+{
+    var prevShaderHook = SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.OnShaderCompiled;
+    SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.OnShaderCompiled = (name, wgsl, entry) =>
+    {
+        prevShaderHook?.Invoke(name, wgsl, entry);
+        if (wgsl == null || !wgsl.Contains("scalar-backed")) return;
+        foreach (var line in wgsl.Split('\n'))
+            if (line.Contains("scalar-backed")) Console.WriteLine($"[ScalarBacked] {name}: {line.Trim()}");
+    };
+}
+
 builder.RootComponents.Add<App>("#app");
 builder.RootComponents.Add<HeadOutlet>("head::after");
 

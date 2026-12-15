@@ -8034,33 +8034,22 @@ internal static class TiledAttention
         int qTile = Grid.IdxX / H, h = Grid.IdxX - qTile * H;
         int tid = Group.IdxX, ct = tid & 7, rg = tid >> 3;   // ct: key / dim column of the row group; rg: queries 4 rg .. 4 rg + 3
         int lane0 = Warp.LaneIdx & ~7;                       // the row group's first lane (its 8 threads are consecutive lanes)
-        var qs = SharedMemory.Allocate<float>(5120);   // qs[d * 128 + query], scaled by 1 / sqrt(D)
-        var ks = SharedMemory.Allocate<float>(1280);   // ks[d * 32 + key]
+        var qs4 = SharedMemory.Allocate<F4>(1280);   // float qs[d * 128 + query] = qs4[d * 32 + query / 4], scaled by 1 / sqrt(D)
+        var ks4 = SharedMemory.Allocate<F4>(320);   // float ks[d * 32 + key] = ks4[d * 8 + key / 4]
         var vs = SharedMemory.Allocate<float>(1280);   // vs[key * 40 + d]
-        var qs4 = qs.Cast<F4>(); var ks4 = ks.Cast<F4>();
         const float scale = 0.15811388300841897f;
         int qBase = qTile * 128;
-        // the group's queries, once: element e = tid + 256 i -> query e / 40, d e % 40 (coalesced reads)
-        { int e = 0 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? Q[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 256 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? Q[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 512 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? Q[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 768 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? Q[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 1024 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? Q[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 1280 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? Q[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 1536 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? Q[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 1792 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? Q[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 2048 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? Q[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 2304 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? Q[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 2560 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? Q[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 2816 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? Q[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 3072 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? Q[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 3328 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? Q[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 3584 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? Q[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 3840 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? Q[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 4096 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? Q[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 4352 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? Q[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 4608 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? Q[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 4864 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? Q[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
+        // the group's queries, once: item it = tid + 256 i -> d it % 40, queries 4 (it / 40) .. + 3 (consecutive threads: consecutive d, coalesced)
+        { int it = 0 + tid; int q4 = it / 40, d = it - q4 * 40; int gq = qBase + 4 * q4; int qa = qOff + h * 40 + d;
+          qs4.AsAligned16()[d * 32 + q4] = new F4 { X = gq + 0 < Nq ? Q[(gq + 0) * qStride + qa] * scale : 0f, Y = gq + 1 < Nq ? Q[(gq + 1) * qStride + qa] * scale : 0f, Z = gq + 2 < Nq ? Q[(gq + 2) * qStride + qa] * scale : 0f, W = gq + 3 < Nq ? Q[(gq + 3) * qStride + qa] * scale : 0f }; }
+        { int it = 256 + tid; int q4 = it / 40, d = it - q4 * 40; int gq = qBase + 4 * q4; int qa = qOff + h * 40 + d;
+          qs4.AsAligned16()[d * 32 + q4] = new F4 { X = gq + 0 < Nq ? Q[(gq + 0) * qStride + qa] * scale : 0f, Y = gq + 1 < Nq ? Q[(gq + 1) * qStride + qa] * scale : 0f, Z = gq + 2 < Nq ? Q[(gq + 2) * qStride + qa] * scale : 0f, W = gq + 3 < Nq ? Q[(gq + 3) * qStride + qa] * scale : 0f }; }
+        { int it = 512 + tid; int q4 = it / 40, d = it - q4 * 40; int gq = qBase + 4 * q4; int qa = qOff + h * 40 + d;
+          qs4.AsAligned16()[d * 32 + q4] = new F4 { X = gq + 0 < Nq ? Q[(gq + 0) * qStride + qa] * scale : 0f, Y = gq + 1 < Nq ? Q[(gq + 1) * qStride + qa] * scale : 0f, Z = gq + 2 < Nq ? Q[(gq + 2) * qStride + qa] * scale : 0f, W = gq + 3 < Nq ? Q[(gq + 3) * qStride + qa] * scale : 0f }; }
+        { int it = 768 + tid; int q4 = it / 40, d = it - q4 * 40; int gq = qBase + 4 * q4; int qa = qOff + h * 40 + d;
+          qs4.AsAligned16()[d * 32 + q4] = new F4 { X = gq + 0 < Nq ? Q[(gq + 0) * qStride + qa] * scale : 0f, Y = gq + 1 < Nq ? Q[(gq + 1) * qStride + qa] * scale : 0f, Z = gq + 2 < Nq ? Q[(gq + 2) * qStride + qa] * scale : 0f, W = gq + 3 < Nq ? Q[(gq + 3) * qStride + qa] * scale : 0f }; }
+        { int it = 1024 + tid; int q4 = it / 40, d = it - q4 * 40; int gq = qBase + 4 * q4; int qa = qOff + h * 40 + d;
+          qs4.AsAligned16()[d * 32 + q4] = new F4 { X = gq + 0 < Nq ? Q[(gq + 0) * qStride + qa] * scale : 0f, Y = gq + 1 < Nq ? Q[(gq + 1) * qStride + qa] * scale : 0f, Z = gq + 2 < Nq ? Q[(gq + 2) * qStride + qa] * scale : 0f, W = gq + 3 < Nq ? Q[(gq + 3) * qStride + qa] * scale : 0f }; }
         float m0 = -1e30f, l0 = 0f;
         float o0_0 = 0f; float o0_1 = 0f; float o0_2 = 0f; float o0_3 = 0f; float o0_4 = 0f;
         float m1 = -1e30f, l1 = 0f;
@@ -8071,13 +8060,11 @@ internal static class TiledAttention
         float o3_0 = 0f; float o3_1 = 0f; float o3_2 = 0f; float o3_3 = 0f; float o3_4 = 0f;
         for (int kb = 0; kb < Nk; kb += 32)
         {
-            // K, transposed: item it = (key it & 31, dims 4 (it >> 5) .. +3); 320 items
-            { int it = 0 + tid; int key = it & 31, d4 = (it >> 5) * 4; int gk = kb + key; bool kOk = gk < Nk; int kbse = gk * kvStride + kOff + h * 40 + d4;
-              ks[d4 * 32 + key] = kOk ? KV[kbse] : 0f; ks[(d4 + 1) * 32 + key] = kOk ? KV[kbse + 1] : 0f;
-              ks[(d4 + 2) * 32 + key] = kOk ? KV[kbse + 2] : 0f; ks[(d4 + 3) * 32 + key] = kOk ? KV[kbse + 3] : 0f; }
-            if (tid < 64) { int it = 256 + tid; int key = it & 31, d4 = (it >> 5) * 4; int gk = kb + key; bool kOk = gk < Nk; int kbse = gk * kvStride + kOff + h * 40 + d4;
-              ks[d4 * 32 + key] = kOk ? KV[kbse] : 0f; ks[(d4 + 1) * 32 + key] = kOk ? KV[kbse + 1] : 0f;
-              ks[(d4 + 2) * 32 + key] = kOk ? KV[kbse + 2] : 0f; ks[(d4 + 3) * 32 + key] = kOk ? KV[kbse + 3] : 0f; }
+            // K, transposed: item it -> d it % 40, keys 4 (it / 40) .. + 3; 320 items (consecutive threads: consecutive d, coalesced)
+            { int it = 0 + tid; int k4 = it / 40, d = it - k4 * 40; int gk = kb + 4 * k4; int ka = kOff + h * 40 + d;
+              ks4.AsAligned16()[d * 8 + k4] = new F4 { X = gk + 0 < Nk ? KV[(gk + 0) * kvStride + ka] : 0f, Y = gk + 1 < Nk ? KV[(gk + 1) * kvStride + ka] : 0f, Z = gk + 2 < Nk ? KV[(gk + 2) * kvStride + ka] : 0f, W = gk + 3 < Nk ? KV[(gk + 3) * kvStride + ka] : 0f }; }
+            if (tid < 64) { int it = 256 + tid; int k4 = it / 40, d = it - k4 * 40; int gk = kb + 4 * k4; int ka = kOff + h * 40 + d;
+              ks4.AsAligned16()[d * 8 + k4] = new F4 { X = gk + 0 < Nk ? KV[(gk + 0) * kvStride + ka] : 0f, Y = gk + 1 < Nk ? KV[(gk + 1) * kvStride + ka] : 0f, Z = gk + 2 < Nk ? KV[(gk + 2) * kvStride + ka] : 0f, W = gk + 3 < Nk ? KV[(gk + 3) * kvStride + ka] : 0f }; }
             // V: element e -> key e / 40, d e % 40 (coalesced)
             { int e = 0 + tid; int key = e / 40, d = e - key * 40; int gk = kb + key; vs[e] = gk < Nk ? KV[gk * kvStride + vOff + h * 40 + d] : 0f; }
             { int e = 256 + tid; int key = e / 40, d = e - key * 40; int gk = kb + key; vs[e] = gk < Nk ? KV[gk * kvStride + vOff + h * 40 + d] : 0f; }
@@ -8397,33 +8384,22 @@ internal static class TiledAttention
         int qTile = Grid.IdxX / H, h = Grid.IdxX - qTile * H;
         int tid = Group.IdxX, ct = tid & 7, rg = tid >> 3;   // ct: key / dim column of the row group; rg: queries 4 rg .. 4 rg + 3
         int lane0 = Warp.LaneIdx & ~7;                       // the row group's first lane (its 8 threads are consecutive lanes)
-        var qs = SharedMemory.Allocate<float>(5120);   // qs[d * 128 + query], scaled by 1 / sqrt(D)
-        var ks = SharedMemory.Allocate<float>(1280);   // ks[d * 32 + key]
+        var qs4 = SharedMemory.Allocate<F4>(1280);   // float qs[d * 128 + query] = qs4[d * 32 + query / 4], scaled by 1 / sqrt(D)
+        var ks4 = SharedMemory.Allocate<F4>(320);   // float ks[d * 32 + key] = ks4[d * 8 + key / 4]
         var vs = SharedMemory.Allocate<float>(1280);   // vs[key * 40 + d]
-        var qs4 = qs.Cast<F4>(); var ks4 = ks.Cast<F4>();
         const float scale = 0.15811388300841897f;
         int qBase = qTile * 128;
-        // the group's queries, once: element e = tid + 256 i -> query e / 40, d e % 40 (coalesced reads)
-        { int e = 0 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? S[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 256 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? S[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 512 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? S[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 768 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? S[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 1024 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? S[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 1280 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? S[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 1536 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? S[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 1792 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? S[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 2048 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? S[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 2304 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? S[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 2560 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? S[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 2816 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? S[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 3072 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? S[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 3328 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? S[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 3584 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? S[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 3840 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? S[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 4096 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? S[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 4352 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? S[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 4608 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? S[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
-        { int e = 4864 + tid; int qq = e / 40, d = e - qq * 40; int gq = qBase + qq; qs[d * 128 + qq] = gq < Nq ? S[gq * qStride + qOff + h * 40 + d] * scale : 0f; }
+        // the group's queries, once: item it = tid + 256 i -> d it % 40, queries 4 (it / 40) .. + 3 (consecutive threads: consecutive d, coalesced)
+        { int it = 0 + tid; int q4 = it / 40, d = it - q4 * 40; int gq = qBase + 4 * q4; int qa = qOff + h * 40 + d;
+          qs4.AsAligned16()[d * 32 + q4] = new F4 { X = gq + 0 < Nq ? S[(gq + 0) * qStride + qa] * scale : 0f, Y = gq + 1 < Nq ? S[(gq + 1) * qStride + qa] * scale : 0f, Z = gq + 2 < Nq ? S[(gq + 2) * qStride + qa] * scale : 0f, W = gq + 3 < Nq ? S[(gq + 3) * qStride + qa] * scale : 0f }; }
+        { int it = 256 + tid; int q4 = it / 40, d = it - q4 * 40; int gq = qBase + 4 * q4; int qa = qOff + h * 40 + d;
+          qs4.AsAligned16()[d * 32 + q4] = new F4 { X = gq + 0 < Nq ? S[(gq + 0) * qStride + qa] * scale : 0f, Y = gq + 1 < Nq ? S[(gq + 1) * qStride + qa] * scale : 0f, Z = gq + 2 < Nq ? S[(gq + 2) * qStride + qa] * scale : 0f, W = gq + 3 < Nq ? S[(gq + 3) * qStride + qa] * scale : 0f }; }
+        { int it = 512 + tid; int q4 = it / 40, d = it - q4 * 40; int gq = qBase + 4 * q4; int qa = qOff + h * 40 + d;
+          qs4.AsAligned16()[d * 32 + q4] = new F4 { X = gq + 0 < Nq ? S[(gq + 0) * qStride + qa] * scale : 0f, Y = gq + 1 < Nq ? S[(gq + 1) * qStride + qa] * scale : 0f, Z = gq + 2 < Nq ? S[(gq + 2) * qStride + qa] * scale : 0f, W = gq + 3 < Nq ? S[(gq + 3) * qStride + qa] * scale : 0f }; }
+        { int it = 768 + tid; int q4 = it / 40, d = it - q4 * 40; int gq = qBase + 4 * q4; int qa = qOff + h * 40 + d;
+          qs4.AsAligned16()[d * 32 + q4] = new F4 { X = gq + 0 < Nq ? S[(gq + 0) * qStride + qa] * scale : 0f, Y = gq + 1 < Nq ? S[(gq + 1) * qStride + qa] * scale : 0f, Z = gq + 2 < Nq ? S[(gq + 2) * qStride + qa] * scale : 0f, W = gq + 3 < Nq ? S[(gq + 3) * qStride + qa] * scale : 0f }; }
+        { int it = 1024 + tid; int q4 = it / 40, d = it - q4 * 40; int gq = qBase + 4 * q4; int qa = qOff + h * 40 + d;
+          qs4.AsAligned16()[d * 32 + q4] = new F4 { X = gq + 0 < Nq ? S[(gq + 0) * qStride + qa] * scale : 0f, Y = gq + 1 < Nq ? S[(gq + 1) * qStride + qa] * scale : 0f, Z = gq + 2 < Nq ? S[(gq + 2) * qStride + qa] * scale : 0f, W = gq + 3 < Nq ? S[(gq + 3) * qStride + qa] * scale : 0f }; }
         float m0 = -1e30f, l0 = 0f;
         float o0_0 = 0f; float o0_1 = 0f; float o0_2 = 0f; float o0_3 = 0f; float o0_4 = 0f;
         float m1 = -1e30f, l1 = 0f;
@@ -8434,13 +8410,11 @@ internal static class TiledAttention
         float o3_0 = 0f; float o3_1 = 0f; float o3_2 = 0f; float o3_3 = 0f; float o3_4 = 0f;
         for (int kb = 0; kb < Nk; kb += 32)
         {
-            // K, transposed: item it = (key it & 31, dims 4 (it >> 5) .. +3); 320 items
-            { int it = 0 + tid; int key = it & 31, d4 = (it >> 5) * 4; int gk = kb + key; bool kOk = gk < Nk; int kbse = gk * kvStride + kOff + h * 40 + d4;
-              ks[d4 * 32 + key] = kOk ? S[kbse] : 0f; ks[(d4 + 1) * 32 + key] = kOk ? S[kbse + 1] : 0f;
-              ks[(d4 + 2) * 32 + key] = kOk ? S[kbse + 2] : 0f; ks[(d4 + 3) * 32 + key] = kOk ? S[kbse + 3] : 0f; }
-            if (tid < 64) { int it = 256 + tid; int key = it & 31, d4 = (it >> 5) * 4; int gk = kb + key; bool kOk = gk < Nk; int kbse = gk * kvStride + kOff + h * 40 + d4;
-              ks[d4 * 32 + key] = kOk ? S[kbse] : 0f; ks[(d4 + 1) * 32 + key] = kOk ? S[kbse + 1] : 0f;
-              ks[(d4 + 2) * 32 + key] = kOk ? S[kbse + 2] : 0f; ks[(d4 + 3) * 32 + key] = kOk ? S[kbse + 3] : 0f; }
+            // K, transposed: item it -> d it % 40, keys 4 (it / 40) .. + 3; 320 items (consecutive threads: consecutive d, coalesced)
+            { int it = 0 + tid; int k4 = it / 40, d = it - k4 * 40; int gk = kb + 4 * k4; int ka = kOff + h * 40 + d;
+              ks4.AsAligned16()[d * 8 + k4] = new F4 { X = gk + 0 < Nk ? S[(gk + 0) * kvStride + ka] : 0f, Y = gk + 1 < Nk ? S[(gk + 1) * kvStride + ka] : 0f, Z = gk + 2 < Nk ? S[(gk + 2) * kvStride + ka] : 0f, W = gk + 3 < Nk ? S[(gk + 3) * kvStride + ka] : 0f }; }
+            if (tid < 64) { int it = 256 + tid; int k4 = it / 40, d = it - k4 * 40; int gk = kb + 4 * k4; int ka = kOff + h * 40 + d;
+              ks4.AsAligned16()[d * 8 + k4] = new F4 { X = gk + 0 < Nk ? S[(gk + 0) * kvStride + ka] : 0f, Y = gk + 1 < Nk ? S[(gk + 1) * kvStride + ka] : 0f, Z = gk + 2 < Nk ? S[(gk + 2) * kvStride + ka] : 0f, W = gk + 3 < Nk ? S[(gk + 3) * kvStride + ka] : 0f }; }
             // V: element e -> key e / 40, d e % 40 (coalesced)
             { int e = 0 + tid; int key = e / 40, d = e - key * 40; int gk = kb + key; vs[e] = gk < Nk ? S[gk * kvStride + vOff + h * 40 + d] : 0f; }
             { int e = 256 + tid; int key = e / 40, d = e - key * 40; int gk = kb + key; vs[e] = gk < Nk ? S[gk * kvStride + vOff + h * 40 + d] : 0f; }

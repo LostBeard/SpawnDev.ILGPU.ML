@@ -146,7 +146,9 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 900000)]
     public async Task<string> Ltx_DiTLinear_ProductionSize_MatchesHostReference() => await RunTest(async accelerator =>
     {
-        if (accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm or AcceleratorType.CPU)
+        // Velocity too (12-15): the guard named the GPU backends but let Velocity (SIMD CPU) through, which ran ~2 TFLOP of production-size linears and passed
+        // the 600 s console cap on an i7-4770 (Lore's NV1080 gate, 604 s)
+        if (accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm or AcceleratorType.CPU or AcceleratorType.Velocity)
             throw new UnsupportedTestException("production-size LTX linears: the LTX GPU backends (WebGPU, CUDA, OpenCL)");
         var dk = new DiTKernels(accelerator);
         var fill = accelerator.LoadAutoGroupedStreamKernel<Index1D, FV, uint>(LtxAttnFillImpl);

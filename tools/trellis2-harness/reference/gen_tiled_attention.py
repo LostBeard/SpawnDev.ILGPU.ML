@@ -261,27 +261,29 @@ def kernel_rb40(self_attn):
     w("        int qTile = Grid.IdxX / H, h = Grid.IdxX - qTile * H;")
     w("        int tid = Group.IdxX, ct = tid & 7, rg = tid >> 3;   // ct: key / dim column of the row group; rg: queries 4 rg .. 4 rg + 3")
     w("        int lane0 = Warp.LaneIdx & ~7;                       // the row group's first lane (its 8 threads are consecutive lanes)")
-    w(f"        var qs = SharedMemory.Allocate<float>({D * RB_Q});   // qs[d * {RB_Q} + query], scaled by 1 / sqrt(D)")
-    w(f"        var ks = SharedMemory.Allocate<float>({D * RB_K});   // ks[d * {RB_K} + key]")
+    # 12-15: qs / ks are F4 arrays STORED as whole F4s (4 consecutive queries / keys at one d, one thread): before, threads wrote single floats that the
+    # compute loop read as F4, a WGSL data race (8.5.1.3) that Apple Metal exposed (TJ's DAv3 Mac depth bug) and that SpawnDev.ILGPU 5.4.76 answers by
+    # scalar-backing the array (this kernel +19% on an RTX 4070). Same values in the same places: bit-identical. Global reads stay coalesced along d.
+    w(f"        var qs4 = SharedMemory.Allocate<F4>({D * RB_Q // 4});   // float qs[d * {RB_Q} + query] = qs4[d * {RB_Q // 4} + query / 4], scaled by 1 / sqrt(D)")
+    w(f"        var ks4 = SharedMemory.Allocate<F4>({D * RB_K // 4});   // float ks[d * {RB_K} + key] = ks4[d * {RB_K // 4} + key / 4]")
     w(f"        var vs = SharedMemory.Allocate<float>({RB_K * D});   // vs[key * {D} + d]")
-    w("        var qs4 = qs.Cast<F4>(); var ks4 = ks.Cast<F4>();")
     w(f"        const float scale = {1.0 / (D ** 0.5)!r}f;")
     w(f"        int qBase = qTile * {RB_Q};")
-    w("        // the group's queries, once: element e = tid + 256 i -> query e / 40, d e % 40 (coalesced reads)")
-    for i in range(RB_Q * D // TH):
-        w(f"        {{ int e = {i * TH} + tid; int qq = e / {D}, d = e - qq * {D}; int gq = qBase + qq; qs[d * {RB_Q} + qq] = gq < Nq ? {Q}[gq * qStride + qOff + h * {D} + d] * scale : 0f; }}")
+    w(f"        // the group's queries, once: item it = tid + 256 i -> d it % {D}, queries 4 (it / {D}) .. + 3 (consecutive threads: consecutive d, coalesced)")
+    for i in range(RB_Q * D // 4 // TH):
+        w(f"        {{ int it = {i * TH} + tid; int q4 = it / {D}, d = it - q4 * {D}; int gq = qBase + 4 * q4; int qa = qOff + h * {D} + d;")
+        w(f"          qs4.AsAligned16()[d * {RB_Q // 4} + q4] = new F4 {{ " + ", ".join(f"{'XYZW'[c]} = gq + {c} < Nq ? {Q}[(gq + {c}) * qStride + qa] * scale : 0f" for c in range(4)) + " }; }")
     for r in range(4):
         w(f"        float m{r} = -1e30f, l{r} = 0f;")
         w("        " + " ".join(f"float o{r}_{t} = 0f;" for t in range(5)))
     w(f"        for (int kb = 0; kb < Nk; kb += {RB_K})")
     w("        {")
-    w(f"            // K, transposed: item it = (key it & 31, dims 4 (it >> 5) .. +3); {RB_K * D // 4} items")
+    w(f"            // K, transposed: item it -> d it % {D}, keys 4 (it / {D}) .. + 3; {RB_K * D // 4} items (consecutive threads: consecutive d, coalesced)")
     for i in range(-(-(RB_K * D // 4) // TH)):
         lo = i * TH
         cond = "" if lo + TH <= RB_K * D // 4 else f"if (tid < {RB_K * D // 4 - lo}) "
-        w(f"            {cond}{{ int it = {lo} + tid; int key = it & {RB_K - 1}, d4 = (it >> 5) * 4; int gk = kb + key; bool kOk = gk < Nk; int kbse = gk * kvStride + kOff + h * {D} + d4;")
-        w(f"              ks[d4 * {RB_K} + key] = kOk ? {KV}[kbse] : 0f; ks[(d4 + 1) * {RB_K} + key] = kOk ? {KV}[kbse + 1] : 0f;")
-        w(f"              ks[(d4 + 2) * {RB_K} + key] = kOk ? {KV}[kbse + 2] : 0f; ks[(d4 + 3) * {RB_K} + key] = kOk ? {KV}[kbse + 3] : 0f; }}")
+        w(f"            {cond}{{ int it = {lo} + tid; int k4 = it / {D}, d = it - k4 * {D}; int gk = kb + 4 * k4; int ka = kOff + h * {D} + d;")
+        w(f"              ks4.AsAligned16()[d * {RB_K // 4} + k4] = new F4 {{ " + ", ".join(f"{'XYZW'[c]} = gk + {c} < Nk ? {KV}[(gk + {c}) * kvStride + ka] : 0f" for c in range(4)) + " }; }")
     w(f"            // V: element e -> key e / 40, d e % 40 (coalesced)")
     for i in range(RB_K * D // TH):
         w(f"            {{ int e = {i * TH} + tid; int key = e / {D}, d = e - key * {D}; int gk = kb + key; vs[e] = gk < Nk ? {KV}[gk * kvStride + vOff + h * {D} + d] : 0f; }}")

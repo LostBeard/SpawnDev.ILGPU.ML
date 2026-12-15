@@ -60,18 +60,21 @@ public abstract partial class MLTestBase
         int savedC = Conv2DKernel.LargeTileMinGroups, savedL = Kernels.FusedLinearKernel.LargeTileMinGroups;
         Conv2DKernel.LargeTileMinGroups = 0; Kernels.FusedLinearKernel.LargeTileMinGroups = 0;
         var shapes = new (int InC, int OutC, int H)[] { (320, 320, 96), (640, 640, 48), (1280, 1280, 24), (1280, 1280, 12) };   // 12^2: Winograd's small-N case (36 tiles in a 128-wide GEMM tile)
-        var rng = new Random(9);
+        // inputs filled ON THE DEVICE (a hash of the index, in [-2, 2): LtxAttnHash): host Random over the linear's X (up to 26.5 M floats a shape) in interpreted
+        // .NET was most of this test's time, and on an i7-4770 it ran past the 30 s budget (Lore's NV1080 gate, 12-15: 64.6 s)
+        var fill = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, uint>(LtxAttnFillImpl);
+        uint seed = 9;
+        MemoryBuffer1D<float, Stride1D.Dense> Rand(long n) { var b = accelerator.Allocate1D<float>(n); fill((int)n, b.View, seed++); return b; }
         var lines = new List<string>();
         try
         {
             foreach (var (inC, outC, H) in shapes)
             {
                 if (OperatingSystem.IsBrowser() && (long)H * H * 9 * inC * 4 > 256L << 20) { lines.Add($"{inC}->{outC} {H}^2: skipped (linear X over 256 MB)"); continue; }
-                float[] R(long n) { var a = new float[n]; for (long i = 0; i < n; i++) a[i] = (float)(rng.NextDouble() * 2 - 1); return a; }
                 int K = 9 * inC, N = H * H;
-                using var x = accelerator.Allocate1D(R((long)inC * H * H)); using var wc = accelerator.Allocate1D(R((long)outC * K)); using var bc = accelerator.Allocate1D(R(outC));
+                using var x = Rand((long)inC * H * H); using var wc = Rand((long)outC * K); using var bc = Rand(outC);
                 using var yc = accelerator.Allocate1D<float>((long)outC * N);
-                using var xl = accelerator.Allocate1D(R((long)N * K)); using var wl = accelerator.Allocate1D(R((long)K * outC)); using var yl = accelerator.Allocate1D<float>((long)N * outC);
+                using var xl = Rand((long)N * K); using var wl = Rand((long)K * outC); using var yl = accelerator.Allocate1D<float>((long)N * outC);
                 void Conv() => conv.ForwardPadded(x.View, wc.View, bc.View, yc.View, inC, H, H, outC, 3, 3, 1, 1, 1, 1, 1);
                 void Lin() => lin.Forward(xl.View, wl.View, bc.View, yl.View, N, K, outC, Kernels.FusedActivation.None);
                 async Task<double> Time(Action f)
