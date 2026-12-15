@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>1.0.6</Version>
-		<PackageReleaseNotes>v1.0.6 - On SpawnDev.ILGPU.ML 5.8.68 and SpawnDev.WebTorrent 4.2.20 (a desktop seeder to a browser 2.8 -> 17-23 MB/s; desktop peers no longer lose the browser handshake; a new downloader gets its first piece at once; a desktop crash when two wires closed together is fixed; StorageRoot keeps apps on one origin apart, ML keeps the default). No changes in this package.</PackageReleaseNotes>
+		<Version>1.0.7</Version>
+		<PackageReleaseNotes>v1.0.7 - On SpawnDev.ILGPU.ML 5.8.69 and SpawnDev.WebTorrent 4.2.21 (the piece picker no longer costs the square of the piece count: a BrowserStack Windows VM 2.5 -> 7.9 MB/s; big model torrents in interpreted WASM gain most). No changes in this package.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>
@@ -37,7 +37,7 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<PackageReference Include="SpawnDev.WebTorrent" Version="4.2.20" />
+		<PackageReference Include="SpawnDev.WebTorrent" Version="4.2.21" />
 	</ItemGroup>
 
 	<ItemGroup>

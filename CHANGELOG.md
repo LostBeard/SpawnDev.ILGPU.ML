@@ -2,6 +2,23 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## 5.8.69
+
+- **TRELLIS.2 no longer loses the WebGPU device on slower GPUs.** The mesh tail (DeviceMeshDenoiser: 4 rounds x (1 + 5 + 12) passes over the
+  full remeshed surface; DeviceUvAtlas: normal smoothing, chart-normal passes, chart-grow rounds; TextureBaker: raster, near-raster, hash, bake,
+  each dilation) never ended its command buffer, so in the browser each stage went to the GPU as ONE submission, and Windows resets a GPU whose
+  one submission runs past ~2 s. On an RTX 2060 (Lore, SpawnGen), TRELLIS.2 after a Wan 2.2 run in the same page lost the device ~215 s in
+  ("A valid external Instance reference no longer exists"; Display event 4101) in 3 of 5 runs. Now one command buffer a pass (browser only,
+  microseconds each, the same dispatches in the same order). Lore's gate: Wan 2.2 -> TRELLIS.2 x4 plus all 18 SpawnGen examples in one page,
+  all pass, 0 resets.
+- `MathCost_MLHotPaths_Bench` keeps the GPU busy ~1 s before each measurement: short synced bursts left an RTX 4070 at 210-615 MHz (P8/P5) for
+  a whole run and read SD's D40 attention at 32-34 ms instead of 15.6.
+- Release gate: all lanes 8440 passed (run 135, SpawnDev.ILGPU 5.4.75); its 2 failures were a bench overrunning its 30 s budget with the same
+  ramp (taken back out of that bench; run 136 green). Lore's TRELLIS.2 gate on an RTX 2060 above.
+- PMT: `PMT_REMOTE=browserstack` (from SpawnDev.ILGPU's PMT) runs the browser lanes on a BrowserStack Mac / Windows browser. It reproduced
+  TJ's DAv3 Mac depth bug (depth uncorrelated with onnxruntime on Apple Metal); the fix is in SpawnDev.ILGPU 5.4.76 (a WGSL data race: lanes
+  of a shared vec4 written by different threads), verified 20/20 on the Mac.
+
 ## 5.8.68
 
 On SpawnDev.ILGPU 5.4.75 (accurate default math: MathF exp / tanh / pow / atan2 ... accurate on WebGPU, and on CUDA without the toolkit; WebGL keeps GLSL's own,
