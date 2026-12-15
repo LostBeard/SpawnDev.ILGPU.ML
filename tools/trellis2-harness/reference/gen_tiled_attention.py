@@ -245,16 +245,21 @@ def kernel(D, self_attn, shuffle, bias=False):
 # (MathCost_MLHotPaths_Bench, RTX 4070: D40 self 17.05 -> 44.83 ms, D64 28.04 -> 79.14 ms); FlashAttention / PyTorch SDPA use the hardware exp too.
 RB_D, RB_Q, RB_K = 40, 128, 32
 
-def kernel_rb40(self_attn):
+VT_VLD = 9   # Vt: V row stride in F4 (36 floats), the same padding as the Pv kernels
+def rb40_shared(vt):
+    return (RB_Q * RB_D + RB_K * RB_D + (RB_D * VT_VLD * 4 if vt else RB_K * RB_D)) * 4
+
+def kernel_rb40(self_attn, vt=False):
     D = RB_D
-    name = f"{'Self' if self_attn else 'Cross'}D40Rb"
+    name = f"{'Self' if self_attn else 'Cross'}D40{'Vt' if vt else 'Rb'}"
     if self_attn:
-        w(f"    /// <summary>D = 40 register-blocked, Q and K/V in one buffer. grid = ceil(Nq / {RB_Q}) * H, group = {TH}; {(RB_Q * D + 2 * RB_K * D) * 4} bytes of shared memory.</summary>")
+        w(f"    /// <summary>D = 40 register-blocked{', V transposed' if vt else ''}, Q and K/V in one buffer. grid = ceil(Nq / {RB_Q}) * H, group = {TH}; {rb40_shared(vt)} bytes of shared memory.</summary>")
         w(f"    public static void {name}(FV S, FV O, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)")
         Q = KV = "S"
     else:
-        w(f"    /// <summary>D = 40 register-blocked, Q and K/V in separate buffers. grid = ceil(Nq / {RB_Q}) * H, group = {TH}; {(RB_Q * D + 2 * RB_K * D) * 4} bytes of shared memory.</summary>")
-        w('    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]')
+        w(f"    /// <summary>D = 40 register-blocked{', V transposed' if vt else ''}, Q and K/V in separate buffers. grid = ceil(Nq / {RB_Q}) * H, group = {TH}; {rb40_shared(vt)} bytes of shared memory.</summary>")
+        if not vt:
+            w('    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]')
         w(f"    public static void {name}(FV Q, FV KV, FV O, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)")
         Q, KV = "Q", "KV"
     w("    {")
@@ -266,7 +271,10 @@ def kernel_rb40(self_attn):
     # scalar-backing the array (this kernel +19% on an RTX 4070). Same values in the same places: bit-identical. Global reads stay coalesced along d.
     w(f"        var qs4 = SharedMemory.Allocate<F4>({D * RB_Q // 4});   // float qs[d * {RB_Q} + query] = qs4[d * {RB_Q // 4} + query / 4], scaled by 1 / sqrt(D)")
     w(f"        var ks4 = SharedMemory.Allocate<F4>({D * RB_K // 4});   // float ks[d * {RB_K} + key] = ks4[d * {RB_K // 4} + key / 4]")
-    w(f"        var vs = SharedMemory.Allocate<float>({RB_K * D});   // vs[key * {D} + d]")
+    if vt:
+        w(f"        var vt4 = SharedMemory.Allocate<F4>({D * VT_VLD});   // V transposed: float vt[d * {VT_VLD * 4} + key] = vt4[d * {VT_VLD} + key / 4] (rows padded: the 8 columns' F4 reads hit distinct banks)")
+    else:
+        w(f"        var vs = SharedMemory.Allocate<float>({RB_K * D});   // vs[key * {D} + d]")
     w(f"        const float scale = {1.0 / (D ** 0.5)!r}f;")
     w(f"        int qBase = qTile * {RB_Q};")
     w(f"        // the group's queries, once: item it = tid + 256 i -> d it % {D}, queries 4 (it / {D}) .. + 3 (consecutive threads: consecutive d, coalesced)")
@@ -284,9 +292,17 @@ def kernel_rb40(self_attn):
         cond = "" if lo + TH <= RB_K * D // 4 else f"if (tid < {RB_K * D // 4 - lo}) "
         w(f"            {cond}{{ int it = {lo} + tid; int k4 = it / {D}, d = it - k4 * {D}; int gk = kb + 4 * k4; int ka = kOff + h * {D} + d;")
         w(f"              ks4.AsAligned16()[d * {RB_K // 4} + k4] = new F4 {{ " + ", ".join(f"{'XYZW'[c]} = gk + {c} < Nk ? {KV}[(gk + {c}) * kvStride + ka] : 0f" for c in range(4)) + " }; }")
-    w(f"            // V: element e -> key e / 40, d e % 40 (coalesced)")
-    for i in range(RB_K * D // TH):
-        w(f"            {{ int e = {i * TH} + tid; int key = e / {D}, d = e - key * {D}; int gk = kb + key; vs[e] = gk < Nk ? {KV}[gk * kvStride + vOff + h * {D} + d] : 0f; }}")
+    if vt:
+        w(f"            // V, transposed like K (item it -> d it % {D}, keys 4 (it / {D}) .. + 3; whole F4 stores)")
+        for i in range(-(-(RB_K * D // 4) // TH)):
+            lo = i * TH
+            cond = "" if lo + TH <= RB_K * D // 4 else f"if (tid < {RB_K * D // 4 - lo}) "
+            w(f"            {cond}{{ int it = {lo} + tid; int k4 = it / {D}, d = it - k4 * {D}; int gk = kb + 4 * k4; int va = vOff + h * {D} + d;")
+            w(f"              vt4.AsAligned16()[d * {VT_VLD} + k4] = new F4 {{ " + ", ".join(f"{'XYZW'[c]} = gk + {c} < Nk ? {KV}[(gk + {c}) * kvStride + va] : 0f" for c in range(4)) + " }; }")
+    else:
+        w(f"            // V: element e -> key e / 40, d e % 40 (coalesced)")
+        for i in range(RB_K * D // TH):
+            w(f"            {{ int e = {i * TH} + tid; int key = e / {D}, d = e - key * {D}; int gk = kb + key; vs[e] = gk < Nk ? {KV}[gk * kvStride + vOff + h * {D} + d] : 0f; }}")
     w("            Group.Barrier();")
     for r in range(4):
         w("            " + " ".join(f"float s{r}_{j} = 0f;" for j in range(4)))
@@ -308,13 +324,23 @@ def kernel_rb40(self_attn):
         w(f"              l{r} = l{r} * corr + ((s{r}_0 + s{r}_1) + (s{r}_2 + s{r}_3));")
         w("              " + " ".join(f"o{r}_{t} *= corr;" for t in range(5)) + " }")
     w("            // P V: key c's probabilities live in lane c / 4 of the row group (s_r_(c % 4))")
-    for c in range(RB_K):
-        src, j = c >> 2, c & 3
-        w(f"            {{ " + " ".join(f"float p{r} = Warp.Shuffle(s{r}_{j}, lane0 + {src});" for r in range(4)))
-        w("              " + " ".join(f"float v{t} = vs[{c * D + 8 * t} + ct];" for t in range(5)))
-        for r in range(4):
-            w("              " + " ".join(f"o{r}_{t} = float.MultiplyAddEstimate(p{r}, v{t}, o{r}_{t});" for t in range(5)))
-        w("            }")
+    if vt:
+        for k4 in range(RB_K // 4):
+            w(f"            {{ " + " ".join(f"var v{t} = vt4.AsAligned16()[{(8 * t) * VT_VLD} + ct * {VT_VLD} + {k4}];" for t in range(5)))
+            for j in range(4):
+                w(f"              {{ " + " ".join(f"float p{r} = Warp.Shuffle(s{r}_{j}, lane0 + {k4});" for r in range(4)))
+                for r in range(4):
+                    w("                " + " ".join(f"o{r}_{t} = float.MultiplyAddEstimate(p{r}, v{t}.{'XYZW'[j]}, o{r}_{t});" for t in range(5)))
+                w("              }")
+            w("            }")
+    else:
+        for c in range(RB_K):
+            src, j = c >> 2, c & 3
+            w(f"            {{ " + " ".join(f"float p{r} = Warp.Shuffle(s{r}_{j}, lane0 + {src});" for r in range(4)))
+            w("              " + " ".join(f"float v{t} = vs[{c * D + 8 * t} + ct];" for t in range(5)))
+            for r in range(4):
+                w("              " + " ".join(f"o{r}_{t} = float.MultiplyAddEstimate(p{r}, v{t}, o{r}_{t});" for t in range(5)))
+            w("            }")
     w("            Group.Barrier();")
     w("        }")
     for r in range(4):
@@ -443,6 +469,8 @@ w(f"    /// <summary>The register-blocked D = 40 kernels (CrossD40Rb / SelfD40Rb
 w(f"    public const int QueriesPerGroupRb40 = {RB_Q}, SharedBytesRb40 = {(RB_Q * RB_D + 2 * RB_K * RB_D) * 4};")
 w(f"    /// <summary>The D = 40 kernels with P through shared memory (CrossD40Pv / SelfD40Pv): queries and threads a group, and their shared memory.</summary>")
 w(f"    public const int QueriesPerGroupPv40 = {PV_Q}, ThreadsPv40 = {PV_TH}, SharedBytesPv40 = {(PV_Q * RB_D + PV_K * RB_D + RB_D * PV_VLD * 4 + PV_K * PV_Q) * 4};")
+w(f"    /// <summary>The register-blocked D = 40 kernels with V transposed (CrossD40Vt / SelfD40Vt): the Rb grid and group, and their shared memory.</summary>")
+w(f"    public const int SharedBytesVt40 = {rb40_shared(True)};")
 w("")
 w("")
 for D in (128, 64, 160, 80, 40):   # 160 / 80 / 40: the SD 1.x UNet's head widths (8 heads over 1280 / 640 / 320 channels)
@@ -456,6 +484,8 @@ kernel_rb40(False)                      # appended: the register-blocked D = 40 
 kernel_rb40(True)
 kernel_rb40pv(False)                    # appended: the D = 40 pair with P through shared memory (12-15, A/B)
 kernel_rb40pv(True)
+kernel_rb40(False, vt=True)             # appended: the register-blocked pair with V transposed (12-15: Pv lost occupancy on Turing; this keeps Rb's)
+kernel_rb40(True, vt=True)
 w("}")
 
 open(sys.argv[1], "w", encoding="utf-8", newline="\n").write("\n".join(out) + "\n")

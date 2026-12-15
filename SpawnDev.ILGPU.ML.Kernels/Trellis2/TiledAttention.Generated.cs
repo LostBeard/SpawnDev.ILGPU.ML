@@ -17,6 +17,8 @@ internal static class TiledAttention
     public const int QueriesPerGroupRb40 = 128, SharedBytesRb40 = 30720;
     /// <summary>The D = 40 kernels with P through shared memory (CrossD40Pv / SelfD40Pv): queries and threads a group, and their shared memory.</summary>
     public const int QueriesPerGroupPv40 = 64, ThreadsPv40 = 128, SharedBytesPv40 = 29312;
+    /// <summary>The register-blocked D = 40 kernels with V transposed (CrossD40Vt / SelfD40Vt): the Rb grid and group, and their shared memory.</summary>
+    public const int SharedBytesVt40 = 31360;
 
 
     /// <summary>D = 128, Q and K/V in separate buffers. grid = ceil(Nq / 128) * H, group = 256.</summary>
@@ -9005,6 +9007,672 @@ internal static class TiledAttention
                   o2_0 = float.MultiplyAddEstimate(p.Z, v0.W, o2_0); o2_1 = float.MultiplyAddEstimate(p.Z, v1.W, o2_1); o2_2 = float.MultiplyAddEstimate(p.Z, v2.W, o2_2); o2_3 = float.MultiplyAddEstimate(p.Z, v3.W, o2_3); o2_4 = float.MultiplyAddEstimate(p.Z, v4.W, o2_4);
                   o3_0 = float.MultiplyAddEstimate(p.W, v0.W, o3_0); o3_1 = float.MultiplyAddEstimate(p.W, v1.W, o3_1); o3_2 = float.MultiplyAddEstimate(p.W, v2.W, o3_2); o3_3 = float.MultiplyAddEstimate(p.W, v3.W, o3_3); o3_4 = float.MultiplyAddEstimate(p.W, v4.W, o3_4);
                 }
+            }
+            Group.Barrier();
+        }
+        l0 += Warp.ShuffleXor(l0, 1); l0 += Warp.ShuffleXor(l0, 2); l0 += Warp.ShuffleXor(l0, 4);
+        { int row = qBase + rg * 4 + 0;
+          if (row < Nq)
+          {
+            float inv = 1f / l0;
+            int ob = row * H * 40 + h * 40 + ct;
+            O[ob + 0] = o0_0 * inv; O[ob + 8] = o0_1 * inv; O[ob + 16] = o0_2 * inv; O[ob + 24] = o0_3 * inv; O[ob + 32] = o0_4 * inv;
+          }
+        }
+        l1 += Warp.ShuffleXor(l1, 1); l1 += Warp.ShuffleXor(l1, 2); l1 += Warp.ShuffleXor(l1, 4);
+        { int row = qBase + rg * 4 + 1;
+          if (row < Nq)
+          {
+            float inv = 1f / l1;
+            int ob = row * H * 40 + h * 40 + ct;
+            O[ob + 0] = o1_0 * inv; O[ob + 8] = o1_1 * inv; O[ob + 16] = o1_2 * inv; O[ob + 24] = o1_3 * inv; O[ob + 32] = o1_4 * inv;
+          }
+        }
+        l2 += Warp.ShuffleXor(l2, 1); l2 += Warp.ShuffleXor(l2, 2); l2 += Warp.ShuffleXor(l2, 4);
+        { int row = qBase + rg * 4 + 2;
+          if (row < Nq)
+          {
+            float inv = 1f / l2;
+            int ob = row * H * 40 + h * 40 + ct;
+            O[ob + 0] = o2_0 * inv; O[ob + 8] = o2_1 * inv; O[ob + 16] = o2_2 * inv; O[ob + 24] = o2_3 * inv; O[ob + 32] = o2_4 * inv;
+          }
+        }
+        l3 += Warp.ShuffleXor(l3, 1); l3 += Warp.ShuffleXor(l3, 2); l3 += Warp.ShuffleXor(l3, 4);
+        { int row = qBase + rg * 4 + 3;
+          if (row < Nq)
+          {
+            float inv = 1f / l3;
+            int ob = row * H * 40 + h * 40 + ct;
+            O[ob + 0] = o3_0 * inv; O[ob + 8] = o3_1 * inv; O[ob + 16] = o3_2 * inv; O[ob + 24] = o3_3 * inv; O[ob + 32] = o3_4 * inv;
+          }
+        }
+    }
+
+    /// <summary>D = 40 register-blocked, V transposed, Q and K/V in separate buffers. grid = ceil(Nq / 128) * H, group = 256; 31360 bytes of shared memory.</summary>
+    public static void CrossD40Vt(FV Q, FV KV, FV O, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
+    {
+        int qTile = Grid.IdxX / H, h = Grid.IdxX - qTile * H;
+        int tid = Group.IdxX, ct = tid & 7, rg = tid >> 3;   // ct: key / dim column of the row group; rg: queries 4 rg .. 4 rg + 3
+        int lane0 = Warp.LaneIdx & ~7;                       // the row group's first lane (its 8 threads are consecutive lanes)
+        var qs4 = SharedMemory.Allocate<F4>(1280);   // float qs[d * 128 + query] = qs4[d * 32 + query / 4], scaled by 1 / sqrt(D)
+        var ks4 = SharedMemory.Allocate<F4>(320);   // float ks[d * 32 + key] = ks4[d * 8 + key / 4]
+        var vt4 = SharedMemory.Allocate<F4>(360);   // V transposed: float vt[d * 36 + key] = vt4[d * 9 + key / 4] (rows padded: the 8 columns' F4 reads hit distinct banks)
+        const float scale = 0.15811388300841897f;
+        int qBase = qTile * 128;
+        // the group's queries, once: item it = tid + 256 i -> d it % 40, queries 4 (it / 40) .. + 3 (consecutive threads: consecutive d, coalesced)
+        { int it = 0 + tid; int q4 = it / 40, d = it - q4 * 40; int gq = qBase + 4 * q4; int qa = qOff + h * 40 + d;
+          qs4.AsAligned16()[d * 32 + q4] = new F4 { X = gq + 0 < Nq ? Q[(gq + 0) * qStride + qa] * scale : 0f, Y = gq + 1 < Nq ? Q[(gq + 1) * qStride + qa] * scale : 0f, Z = gq + 2 < Nq ? Q[(gq + 2) * qStride + qa] * scale : 0f, W = gq + 3 < Nq ? Q[(gq + 3) * qStride + qa] * scale : 0f }; }
+        { int it = 256 + tid; int q4 = it / 40, d = it - q4 * 40; int gq = qBase + 4 * q4; int qa = qOff + h * 40 + d;
+          qs4.AsAligned16()[d * 32 + q4] = new F4 { X = gq + 0 < Nq ? Q[(gq + 0) * qStride + qa] * scale : 0f, Y = gq + 1 < Nq ? Q[(gq + 1) * qStride + qa] * scale : 0f, Z = gq + 2 < Nq ? Q[(gq + 2) * qStride + qa] * scale : 0f, W = gq + 3 < Nq ? Q[(gq + 3) * qStride + qa] * scale : 0f }; }
+        { int it = 512 + tid; int q4 = it / 40, d = it - q4 * 40; int gq = qBase + 4 * q4; int qa = qOff + h * 40 + d;
+          qs4.AsAligned16()[d * 32 + q4] = new F4 { X = gq + 0 < Nq ? Q[(gq + 0) * qStride + qa] * scale : 0f, Y = gq + 1 < Nq ? Q[(gq + 1) * qStride + qa] * scale : 0f, Z = gq + 2 < Nq ? Q[(gq + 2) * qStride + qa] * scale : 0f, W = gq + 3 < Nq ? Q[(gq + 3) * qStride + qa] * scale : 0f }; }
+        { int it = 768 + tid; int q4 = it / 40, d = it - q4 * 40; int gq = qBase + 4 * q4; int qa = qOff + h * 40 + d;
+          qs4.AsAligned16()[d * 32 + q4] = new F4 { X = gq + 0 < Nq ? Q[(gq + 0) * qStride + qa] * scale : 0f, Y = gq + 1 < Nq ? Q[(gq + 1) * qStride + qa] * scale : 0f, Z = gq + 2 < Nq ? Q[(gq + 2) * qStride + qa] * scale : 0f, W = gq + 3 < Nq ? Q[(gq + 3) * qStride + qa] * scale : 0f }; }
+        { int it = 1024 + tid; int q4 = it / 40, d = it - q4 * 40; int gq = qBase + 4 * q4; int qa = qOff + h * 40 + d;
+          qs4.AsAligned16()[d * 32 + q4] = new F4 { X = gq + 0 < Nq ? Q[(gq + 0) * qStride + qa] * scale : 0f, Y = gq + 1 < Nq ? Q[(gq + 1) * qStride + qa] * scale : 0f, Z = gq + 2 < Nq ? Q[(gq + 2) * qStride + qa] * scale : 0f, W = gq + 3 < Nq ? Q[(gq + 3) * qStride + qa] * scale : 0f }; }
+        float m0 = -1e30f, l0 = 0f;
+        float o0_0 = 0f; float o0_1 = 0f; float o0_2 = 0f; float o0_3 = 0f; float o0_4 = 0f;
+        float m1 = -1e30f, l1 = 0f;
+        float o1_0 = 0f; float o1_1 = 0f; float o1_2 = 0f; float o1_3 = 0f; float o1_4 = 0f;
+        float m2 = -1e30f, l2 = 0f;
+        float o2_0 = 0f; float o2_1 = 0f; float o2_2 = 0f; float o2_3 = 0f; float o2_4 = 0f;
+        float m3 = -1e30f, l3 = 0f;
+        float o3_0 = 0f; float o3_1 = 0f; float o3_2 = 0f; float o3_3 = 0f; float o3_4 = 0f;
+        for (int kb = 0; kb < Nk; kb += 32)
+        {
+            // K, transposed: item it -> d it % 40, keys 4 (it / 40) .. + 3; 320 items (consecutive threads: consecutive d, coalesced)
+            { int it = 0 + tid; int k4 = it / 40, d = it - k4 * 40; int gk = kb + 4 * k4; int ka = kOff + h * 40 + d;
+              ks4.AsAligned16()[d * 8 + k4] = new F4 { X = gk + 0 < Nk ? KV[(gk + 0) * kvStride + ka] : 0f, Y = gk + 1 < Nk ? KV[(gk + 1) * kvStride + ka] : 0f, Z = gk + 2 < Nk ? KV[(gk + 2) * kvStride + ka] : 0f, W = gk + 3 < Nk ? KV[(gk + 3) * kvStride + ka] : 0f }; }
+            if (tid < 64) { int it = 256 + tid; int k4 = it / 40, d = it - k4 * 40; int gk = kb + 4 * k4; int ka = kOff + h * 40 + d;
+              ks4.AsAligned16()[d * 8 + k4] = new F4 { X = gk + 0 < Nk ? KV[(gk + 0) * kvStride + ka] : 0f, Y = gk + 1 < Nk ? KV[(gk + 1) * kvStride + ka] : 0f, Z = gk + 2 < Nk ? KV[(gk + 2) * kvStride + ka] : 0f, W = gk + 3 < Nk ? KV[(gk + 3) * kvStride + ka] : 0f }; }
+            // V, transposed like K (item it -> d it % 40, keys 4 (it / 40) .. + 3; whole F4 stores)
+            { int it = 0 + tid; int k4 = it / 40, d = it - k4 * 40; int gk = kb + 4 * k4; int va = vOff + h * 40 + d;
+              vt4.AsAligned16()[d * 9 + k4] = new F4 { X = gk + 0 < Nk ? KV[(gk + 0) * kvStride + va] : 0f, Y = gk + 1 < Nk ? KV[(gk + 1) * kvStride + va] : 0f, Z = gk + 2 < Nk ? KV[(gk + 2) * kvStride + va] : 0f, W = gk + 3 < Nk ? KV[(gk + 3) * kvStride + va] : 0f }; }
+            if (tid < 64) { int it = 256 + tid; int k4 = it / 40, d = it - k4 * 40; int gk = kb + 4 * k4; int va = vOff + h * 40 + d;
+              vt4.AsAligned16()[d * 9 + k4] = new F4 { X = gk + 0 < Nk ? KV[(gk + 0) * kvStride + va] : 0f, Y = gk + 1 < Nk ? KV[(gk + 1) * kvStride + va] : 0f, Z = gk + 2 < Nk ? KV[(gk + 2) * kvStride + va] : 0f, W = gk + 3 < Nk ? KV[(gk + 3) * kvStride + va] : 0f }; }
+            Group.Barrier();
+            float s0_0 = 0f; float s0_1 = 0f; float s0_2 = 0f; float s0_3 = 0f;
+            float s1_0 = 0f; float s1_1 = 0f; float s1_2 = 0f; float s1_3 = 0f;
+            float s2_0 = 0f; float s2_1 = 0f; float s2_2 = 0f; float s2_3 = 0f;
+            float s3_0 = 0f; float s3_1 = 0f; float s3_2 = 0f; float s3_3 = 0f;
+            for (int d = 0; d < 40; d++)
+            {
+                var qa = qs4.AsAligned16()[d * 32 + rg]; var kk = ks4.AsAligned16()[d * 8 + ct];
+                s0_0 = float.MultiplyAddEstimate(qa.X, kk.X, s0_0); s0_1 = float.MultiplyAddEstimate(qa.X, kk.Y, s0_1); s0_2 = float.MultiplyAddEstimate(qa.X, kk.Z, s0_2); s0_3 = float.MultiplyAddEstimate(qa.X, kk.W, s0_3);
+                s1_0 = float.MultiplyAddEstimate(qa.Y, kk.X, s1_0); s1_1 = float.MultiplyAddEstimate(qa.Y, kk.Y, s1_1); s1_2 = float.MultiplyAddEstimate(qa.Y, kk.Z, s1_2); s1_3 = float.MultiplyAddEstimate(qa.Y, kk.W, s1_3);
+                s2_0 = float.MultiplyAddEstimate(qa.Z, kk.X, s2_0); s2_1 = float.MultiplyAddEstimate(qa.Z, kk.Y, s2_1); s2_2 = float.MultiplyAddEstimate(qa.Z, kk.Z, s2_2); s2_3 = float.MultiplyAddEstimate(qa.Z, kk.W, s2_3);
+                s3_0 = float.MultiplyAddEstimate(qa.W, kk.X, s3_0); s3_1 = float.MultiplyAddEstimate(qa.W, kk.Y, s3_1); s3_2 = float.MultiplyAddEstimate(qa.W, kk.Z, s3_2); s3_3 = float.MultiplyAddEstimate(qa.W, kk.W, s3_3);
+            }
+            int key0 = kb + ct * 4;
+            if (key0 + 0 >= Nk) { s0_0 = -1e30f; s1_0 = -1e30f; s2_0 = -1e30f; s3_0 = -1e30f; }
+            if (key0 + 1 >= Nk) { s0_1 = -1e30f; s1_1 = -1e30f; s2_1 = -1e30f; s3_1 = -1e30f; }
+            if (key0 + 2 >= Nk) { s0_2 = -1e30f; s1_2 = -1e30f; s2_2 = -1e30f; s3_2 = -1e30f; }
+            if (key0 + 3 >= Nk) { s0_3 = -1e30f; s1_3 = -1e30f; s2_3 = -1e30f; s3_3 = -1e30f; }
+            { float mx = MathF.Max(MathF.Max(s0_0, s0_1), MathF.Max(s0_2, s0_3));
+              mx = MathF.Max(mx, Warp.ShuffleXor(mx, 1)); mx = MathF.Max(mx, Warp.ShuffleXor(mx, 2)); mx = MathF.Max(mx, Warp.ShuffleXor(mx, 4));
+              float mn = MathF.Max(m0, mx); float corr = IntrinsicMath.Fast.Exp(m0 - mn); m0 = mn;
+              s0_0 = IntrinsicMath.Fast.Exp(s0_0 - mn); s0_1 = IntrinsicMath.Fast.Exp(s0_1 - mn); s0_2 = IntrinsicMath.Fast.Exp(s0_2 - mn); s0_3 = IntrinsicMath.Fast.Exp(s0_3 - mn);
+              l0 = l0 * corr + ((s0_0 + s0_1) + (s0_2 + s0_3));
+              o0_0 *= corr; o0_1 *= corr; o0_2 *= corr; o0_3 *= corr; o0_4 *= corr; }
+            { float mx = MathF.Max(MathF.Max(s1_0, s1_1), MathF.Max(s1_2, s1_3));
+              mx = MathF.Max(mx, Warp.ShuffleXor(mx, 1)); mx = MathF.Max(mx, Warp.ShuffleXor(mx, 2)); mx = MathF.Max(mx, Warp.ShuffleXor(mx, 4));
+              float mn = MathF.Max(m1, mx); float corr = IntrinsicMath.Fast.Exp(m1 - mn); m1 = mn;
+              s1_0 = IntrinsicMath.Fast.Exp(s1_0 - mn); s1_1 = IntrinsicMath.Fast.Exp(s1_1 - mn); s1_2 = IntrinsicMath.Fast.Exp(s1_2 - mn); s1_3 = IntrinsicMath.Fast.Exp(s1_3 - mn);
+              l1 = l1 * corr + ((s1_0 + s1_1) + (s1_2 + s1_3));
+              o1_0 *= corr; o1_1 *= corr; o1_2 *= corr; o1_3 *= corr; o1_4 *= corr; }
+            { float mx = MathF.Max(MathF.Max(s2_0, s2_1), MathF.Max(s2_2, s2_3));
+              mx = MathF.Max(mx, Warp.ShuffleXor(mx, 1)); mx = MathF.Max(mx, Warp.ShuffleXor(mx, 2)); mx = MathF.Max(mx, Warp.ShuffleXor(mx, 4));
+              float mn = MathF.Max(m2, mx); float corr = IntrinsicMath.Fast.Exp(m2 - mn); m2 = mn;
+              s2_0 = IntrinsicMath.Fast.Exp(s2_0 - mn); s2_1 = IntrinsicMath.Fast.Exp(s2_1 - mn); s2_2 = IntrinsicMath.Fast.Exp(s2_2 - mn); s2_3 = IntrinsicMath.Fast.Exp(s2_3 - mn);
+              l2 = l2 * corr + ((s2_0 + s2_1) + (s2_2 + s2_3));
+              o2_0 *= corr; o2_1 *= corr; o2_2 *= corr; o2_3 *= corr; o2_4 *= corr; }
+            { float mx = MathF.Max(MathF.Max(s3_0, s3_1), MathF.Max(s3_2, s3_3));
+              mx = MathF.Max(mx, Warp.ShuffleXor(mx, 1)); mx = MathF.Max(mx, Warp.ShuffleXor(mx, 2)); mx = MathF.Max(mx, Warp.ShuffleXor(mx, 4));
+              float mn = MathF.Max(m3, mx); float corr = IntrinsicMath.Fast.Exp(m3 - mn); m3 = mn;
+              s3_0 = IntrinsicMath.Fast.Exp(s3_0 - mn); s3_1 = IntrinsicMath.Fast.Exp(s3_1 - mn); s3_2 = IntrinsicMath.Fast.Exp(s3_2 - mn); s3_3 = IntrinsicMath.Fast.Exp(s3_3 - mn);
+              l3 = l3 * corr + ((s3_0 + s3_1) + (s3_2 + s3_3));
+              o3_0 *= corr; o3_1 *= corr; o3_2 *= corr; o3_3 *= corr; o3_4 *= corr; }
+            // P V: key c's probabilities live in lane c / 4 of the row group (s_r_(c % 4))
+            { var v0 = vt4.AsAligned16()[0 + ct * 9 + 0]; var v1 = vt4.AsAligned16()[72 + ct * 9 + 0]; var v2 = vt4.AsAligned16()[144 + ct * 9 + 0]; var v3 = vt4.AsAligned16()[216 + ct * 9 + 0]; var v4 = vt4.AsAligned16()[288 + ct * 9 + 0];
+              { float p0 = Warp.Shuffle(s0_0, lane0 + 0); float p1 = Warp.Shuffle(s1_0, lane0 + 0); float p2 = Warp.Shuffle(s2_0, lane0 + 0); float p3 = Warp.Shuffle(s3_0, lane0 + 0);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.X, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.X, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.X, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.X, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.X, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.X, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.X, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.X, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.X, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.X, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.X, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.X, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.X, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.X, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.X, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.X, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.X, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.X, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.X, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.X, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_1, lane0 + 0); float p1 = Warp.Shuffle(s1_1, lane0 + 0); float p2 = Warp.Shuffle(s2_1, lane0 + 0); float p3 = Warp.Shuffle(s3_1, lane0 + 0);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Y, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Y, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Y, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Y, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Y, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Y, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Y, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Y, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Y, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Y, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Y, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Y, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Y, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Y, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Y, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Y, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Y, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Y, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Y, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Y, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_2, lane0 + 0); float p1 = Warp.Shuffle(s1_2, lane0 + 0); float p2 = Warp.Shuffle(s2_2, lane0 + 0); float p3 = Warp.Shuffle(s3_2, lane0 + 0);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Z, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Z, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Z, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Z, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Z, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Z, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Z, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Z, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Z, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Z, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Z, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Z, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Z, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Z, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Z, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Z, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Z, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Z, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Z, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Z, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_3, lane0 + 0); float p1 = Warp.Shuffle(s1_3, lane0 + 0); float p2 = Warp.Shuffle(s2_3, lane0 + 0); float p3 = Warp.Shuffle(s3_3, lane0 + 0);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.W, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.W, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.W, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.W, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.W, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.W, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.W, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.W, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.W, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.W, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.W, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.W, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.W, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.W, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.W, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.W, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.W, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.W, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.W, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.W, o3_4);
+              }
+            }
+            { var v0 = vt4.AsAligned16()[0 + ct * 9 + 1]; var v1 = vt4.AsAligned16()[72 + ct * 9 + 1]; var v2 = vt4.AsAligned16()[144 + ct * 9 + 1]; var v3 = vt4.AsAligned16()[216 + ct * 9 + 1]; var v4 = vt4.AsAligned16()[288 + ct * 9 + 1];
+              { float p0 = Warp.Shuffle(s0_0, lane0 + 1); float p1 = Warp.Shuffle(s1_0, lane0 + 1); float p2 = Warp.Shuffle(s2_0, lane0 + 1); float p3 = Warp.Shuffle(s3_0, lane0 + 1);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.X, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.X, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.X, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.X, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.X, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.X, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.X, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.X, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.X, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.X, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.X, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.X, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.X, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.X, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.X, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.X, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.X, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.X, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.X, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.X, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_1, lane0 + 1); float p1 = Warp.Shuffle(s1_1, lane0 + 1); float p2 = Warp.Shuffle(s2_1, lane0 + 1); float p3 = Warp.Shuffle(s3_1, lane0 + 1);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Y, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Y, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Y, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Y, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Y, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Y, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Y, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Y, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Y, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Y, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Y, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Y, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Y, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Y, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Y, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Y, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Y, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Y, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Y, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Y, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_2, lane0 + 1); float p1 = Warp.Shuffle(s1_2, lane0 + 1); float p2 = Warp.Shuffle(s2_2, lane0 + 1); float p3 = Warp.Shuffle(s3_2, lane0 + 1);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Z, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Z, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Z, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Z, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Z, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Z, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Z, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Z, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Z, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Z, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Z, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Z, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Z, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Z, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Z, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Z, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Z, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Z, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Z, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Z, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_3, lane0 + 1); float p1 = Warp.Shuffle(s1_3, lane0 + 1); float p2 = Warp.Shuffle(s2_3, lane0 + 1); float p3 = Warp.Shuffle(s3_3, lane0 + 1);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.W, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.W, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.W, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.W, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.W, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.W, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.W, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.W, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.W, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.W, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.W, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.W, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.W, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.W, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.W, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.W, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.W, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.W, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.W, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.W, o3_4);
+              }
+            }
+            { var v0 = vt4.AsAligned16()[0 + ct * 9 + 2]; var v1 = vt4.AsAligned16()[72 + ct * 9 + 2]; var v2 = vt4.AsAligned16()[144 + ct * 9 + 2]; var v3 = vt4.AsAligned16()[216 + ct * 9 + 2]; var v4 = vt4.AsAligned16()[288 + ct * 9 + 2];
+              { float p0 = Warp.Shuffle(s0_0, lane0 + 2); float p1 = Warp.Shuffle(s1_0, lane0 + 2); float p2 = Warp.Shuffle(s2_0, lane0 + 2); float p3 = Warp.Shuffle(s3_0, lane0 + 2);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.X, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.X, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.X, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.X, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.X, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.X, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.X, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.X, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.X, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.X, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.X, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.X, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.X, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.X, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.X, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.X, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.X, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.X, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.X, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.X, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_1, lane0 + 2); float p1 = Warp.Shuffle(s1_1, lane0 + 2); float p2 = Warp.Shuffle(s2_1, lane0 + 2); float p3 = Warp.Shuffle(s3_1, lane0 + 2);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Y, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Y, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Y, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Y, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Y, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Y, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Y, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Y, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Y, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Y, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Y, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Y, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Y, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Y, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Y, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Y, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Y, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Y, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Y, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Y, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_2, lane0 + 2); float p1 = Warp.Shuffle(s1_2, lane0 + 2); float p2 = Warp.Shuffle(s2_2, lane0 + 2); float p3 = Warp.Shuffle(s3_2, lane0 + 2);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Z, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Z, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Z, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Z, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Z, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Z, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Z, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Z, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Z, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Z, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Z, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Z, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Z, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Z, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Z, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Z, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Z, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Z, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Z, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Z, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_3, lane0 + 2); float p1 = Warp.Shuffle(s1_3, lane0 + 2); float p2 = Warp.Shuffle(s2_3, lane0 + 2); float p3 = Warp.Shuffle(s3_3, lane0 + 2);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.W, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.W, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.W, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.W, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.W, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.W, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.W, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.W, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.W, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.W, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.W, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.W, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.W, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.W, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.W, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.W, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.W, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.W, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.W, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.W, o3_4);
+              }
+            }
+            { var v0 = vt4.AsAligned16()[0 + ct * 9 + 3]; var v1 = vt4.AsAligned16()[72 + ct * 9 + 3]; var v2 = vt4.AsAligned16()[144 + ct * 9 + 3]; var v3 = vt4.AsAligned16()[216 + ct * 9 + 3]; var v4 = vt4.AsAligned16()[288 + ct * 9 + 3];
+              { float p0 = Warp.Shuffle(s0_0, lane0 + 3); float p1 = Warp.Shuffle(s1_0, lane0 + 3); float p2 = Warp.Shuffle(s2_0, lane0 + 3); float p3 = Warp.Shuffle(s3_0, lane0 + 3);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.X, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.X, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.X, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.X, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.X, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.X, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.X, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.X, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.X, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.X, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.X, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.X, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.X, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.X, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.X, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.X, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.X, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.X, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.X, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.X, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_1, lane0 + 3); float p1 = Warp.Shuffle(s1_1, lane0 + 3); float p2 = Warp.Shuffle(s2_1, lane0 + 3); float p3 = Warp.Shuffle(s3_1, lane0 + 3);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Y, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Y, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Y, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Y, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Y, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Y, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Y, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Y, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Y, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Y, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Y, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Y, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Y, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Y, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Y, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Y, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Y, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Y, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Y, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Y, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_2, lane0 + 3); float p1 = Warp.Shuffle(s1_2, lane0 + 3); float p2 = Warp.Shuffle(s2_2, lane0 + 3); float p3 = Warp.Shuffle(s3_2, lane0 + 3);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Z, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Z, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Z, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Z, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Z, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Z, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Z, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Z, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Z, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Z, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Z, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Z, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Z, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Z, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Z, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Z, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Z, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Z, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Z, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Z, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_3, lane0 + 3); float p1 = Warp.Shuffle(s1_3, lane0 + 3); float p2 = Warp.Shuffle(s2_3, lane0 + 3); float p3 = Warp.Shuffle(s3_3, lane0 + 3);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.W, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.W, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.W, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.W, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.W, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.W, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.W, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.W, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.W, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.W, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.W, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.W, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.W, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.W, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.W, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.W, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.W, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.W, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.W, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.W, o3_4);
+              }
+            }
+            { var v0 = vt4.AsAligned16()[0 + ct * 9 + 4]; var v1 = vt4.AsAligned16()[72 + ct * 9 + 4]; var v2 = vt4.AsAligned16()[144 + ct * 9 + 4]; var v3 = vt4.AsAligned16()[216 + ct * 9 + 4]; var v4 = vt4.AsAligned16()[288 + ct * 9 + 4];
+              { float p0 = Warp.Shuffle(s0_0, lane0 + 4); float p1 = Warp.Shuffle(s1_0, lane0 + 4); float p2 = Warp.Shuffle(s2_0, lane0 + 4); float p3 = Warp.Shuffle(s3_0, lane0 + 4);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.X, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.X, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.X, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.X, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.X, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.X, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.X, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.X, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.X, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.X, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.X, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.X, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.X, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.X, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.X, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.X, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.X, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.X, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.X, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.X, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_1, lane0 + 4); float p1 = Warp.Shuffle(s1_1, lane0 + 4); float p2 = Warp.Shuffle(s2_1, lane0 + 4); float p3 = Warp.Shuffle(s3_1, lane0 + 4);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Y, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Y, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Y, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Y, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Y, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Y, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Y, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Y, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Y, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Y, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Y, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Y, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Y, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Y, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Y, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Y, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Y, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Y, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Y, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Y, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_2, lane0 + 4); float p1 = Warp.Shuffle(s1_2, lane0 + 4); float p2 = Warp.Shuffle(s2_2, lane0 + 4); float p3 = Warp.Shuffle(s3_2, lane0 + 4);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Z, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Z, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Z, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Z, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Z, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Z, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Z, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Z, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Z, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Z, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Z, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Z, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Z, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Z, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Z, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Z, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Z, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Z, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Z, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Z, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_3, lane0 + 4); float p1 = Warp.Shuffle(s1_3, lane0 + 4); float p2 = Warp.Shuffle(s2_3, lane0 + 4); float p3 = Warp.Shuffle(s3_3, lane0 + 4);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.W, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.W, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.W, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.W, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.W, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.W, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.W, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.W, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.W, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.W, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.W, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.W, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.W, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.W, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.W, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.W, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.W, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.W, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.W, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.W, o3_4);
+              }
+            }
+            { var v0 = vt4.AsAligned16()[0 + ct * 9 + 5]; var v1 = vt4.AsAligned16()[72 + ct * 9 + 5]; var v2 = vt4.AsAligned16()[144 + ct * 9 + 5]; var v3 = vt4.AsAligned16()[216 + ct * 9 + 5]; var v4 = vt4.AsAligned16()[288 + ct * 9 + 5];
+              { float p0 = Warp.Shuffle(s0_0, lane0 + 5); float p1 = Warp.Shuffle(s1_0, lane0 + 5); float p2 = Warp.Shuffle(s2_0, lane0 + 5); float p3 = Warp.Shuffle(s3_0, lane0 + 5);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.X, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.X, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.X, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.X, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.X, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.X, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.X, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.X, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.X, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.X, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.X, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.X, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.X, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.X, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.X, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.X, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.X, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.X, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.X, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.X, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_1, lane0 + 5); float p1 = Warp.Shuffle(s1_1, lane0 + 5); float p2 = Warp.Shuffle(s2_1, lane0 + 5); float p3 = Warp.Shuffle(s3_1, lane0 + 5);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Y, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Y, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Y, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Y, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Y, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Y, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Y, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Y, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Y, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Y, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Y, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Y, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Y, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Y, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Y, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Y, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Y, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Y, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Y, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Y, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_2, lane0 + 5); float p1 = Warp.Shuffle(s1_2, lane0 + 5); float p2 = Warp.Shuffle(s2_2, lane0 + 5); float p3 = Warp.Shuffle(s3_2, lane0 + 5);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Z, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Z, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Z, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Z, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Z, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Z, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Z, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Z, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Z, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Z, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Z, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Z, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Z, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Z, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Z, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Z, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Z, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Z, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Z, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Z, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_3, lane0 + 5); float p1 = Warp.Shuffle(s1_3, lane0 + 5); float p2 = Warp.Shuffle(s2_3, lane0 + 5); float p3 = Warp.Shuffle(s3_3, lane0 + 5);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.W, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.W, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.W, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.W, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.W, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.W, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.W, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.W, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.W, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.W, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.W, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.W, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.W, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.W, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.W, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.W, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.W, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.W, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.W, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.W, o3_4);
+              }
+            }
+            { var v0 = vt4.AsAligned16()[0 + ct * 9 + 6]; var v1 = vt4.AsAligned16()[72 + ct * 9 + 6]; var v2 = vt4.AsAligned16()[144 + ct * 9 + 6]; var v3 = vt4.AsAligned16()[216 + ct * 9 + 6]; var v4 = vt4.AsAligned16()[288 + ct * 9 + 6];
+              { float p0 = Warp.Shuffle(s0_0, lane0 + 6); float p1 = Warp.Shuffle(s1_0, lane0 + 6); float p2 = Warp.Shuffle(s2_0, lane0 + 6); float p3 = Warp.Shuffle(s3_0, lane0 + 6);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.X, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.X, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.X, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.X, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.X, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.X, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.X, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.X, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.X, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.X, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.X, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.X, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.X, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.X, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.X, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.X, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.X, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.X, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.X, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.X, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_1, lane0 + 6); float p1 = Warp.Shuffle(s1_1, lane0 + 6); float p2 = Warp.Shuffle(s2_1, lane0 + 6); float p3 = Warp.Shuffle(s3_1, lane0 + 6);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Y, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Y, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Y, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Y, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Y, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Y, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Y, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Y, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Y, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Y, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Y, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Y, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Y, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Y, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Y, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Y, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Y, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Y, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Y, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Y, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_2, lane0 + 6); float p1 = Warp.Shuffle(s1_2, lane0 + 6); float p2 = Warp.Shuffle(s2_2, lane0 + 6); float p3 = Warp.Shuffle(s3_2, lane0 + 6);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Z, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Z, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Z, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Z, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Z, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Z, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Z, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Z, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Z, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Z, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Z, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Z, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Z, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Z, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Z, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Z, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Z, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Z, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Z, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Z, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_3, lane0 + 6); float p1 = Warp.Shuffle(s1_3, lane0 + 6); float p2 = Warp.Shuffle(s2_3, lane0 + 6); float p3 = Warp.Shuffle(s3_3, lane0 + 6);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.W, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.W, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.W, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.W, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.W, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.W, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.W, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.W, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.W, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.W, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.W, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.W, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.W, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.W, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.W, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.W, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.W, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.W, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.W, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.W, o3_4);
+              }
+            }
+            { var v0 = vt4.AsAligned16()[0 + ct * 9 + 7]; var v1 = vt4.AsAligned16()[72 + ct * 9 + 7]; var v2 = vt4.AsAligned16()[144 + ct * 9 + 7]; var v3 = vt4.AsAligned16()[216 + ct * 9 + 7]; var v4 = vt4.AsAligned16()[288 + ct * 9 + 7];
+              { float p0 = Warp.Shuffle(s0_0, lane0 + 7); float p1 = Warp.Shuffle(s1_0, lane0 + 7); float p2 = Warp.Shuffle(s2_0, lane0 + 7); float p3 = Warp.Shuffle(s3_0, lane0 + 7);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.X, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.X, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.X, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.X, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.X, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.X, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.X, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.X, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.X, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.X, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.X, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.X, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.X, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.X, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.X, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.X, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.X, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.X, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.X, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.X, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_1, lane0 + 7); float p1 = Warp.Shuffle(s1_1, lane0 + 7); float p2 = Warp.Shuffle(s2_1, lane0 + 7); float p3 = Warp.Shuffle(s3_1, lane0 + 7);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Y, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Y, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Y, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Y, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Y, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Y, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Y, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Y, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Y, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Y, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Y, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Y, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Y, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Y, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Y, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Y, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Y, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Y, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Y, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Y, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_2, lane0 + 7); float p1 = Warp.Shuffle(s1_2, lane0 + 7); float p2 = Warp.Shuffle(s2_2, lane0 + 7); float p3 = Warp.Shuffle(s3_2, lane0 + 7);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Z, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Z, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Z, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Z, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Z, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Z, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Z, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Z, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Z, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Z, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Z, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Z, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Z, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Z, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Z, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Z, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Z, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Z, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Z, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Z, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_3, lane0 + 7); float p1 = Warp.Shuffle(s1_3, lane0 + 7); float p2 = Warp.Shuffle(s2_3, lane0 + 7); float p3 = Warp.Shuffle(s3_3, lane0 + 7);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.W, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.W, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.W, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.W, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.W, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.W, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.W, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.W, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.W, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.W, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.W, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.W, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.W, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.W, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.W, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.W, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.W, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.W, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.W, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.W, o3_4);
+              }
+            }
+            Group.Barrier();
+        }
+        l0 += Warp.ShuffleXor(l0, 1); l0 += Warp.ShuffleXor(l0, 2); l0 += Warp.ShuffleXor(l0, 4);
+        { int row = qBase + rg * 4 + 0;
+          if (row < Nq)
+          {
+            float inv = 1f / l0;
+            int ob = row * H * 40 + h * 40 + ct;
+            O[ob + 0] = o0_0 * inv; O[ob + 8] = o0_1 * inv; O[ob + 16] = o0_2 * inv; O[ob + 24] = o0_3 * inv; O[ob + 32] = o0_4 * inv;
+          }
+        }
+        l1 += Warp.ShuffleXor(l1, 1); l1 += Warp.ShuffleXor(l1, 2); l1 += Warp.ShuffleXor(l1, 4);
+        { int row = qBase + rg * 4 + 1;
+          if (row < Nq)
+          {
+            float inv = 1f / l1;
+            int ob = row * H * 40 + h * 40 + ct;
+            O[ob + 0] = o1_0 * inv; O[ob + 8] = o1_1 * inv; O[ob + 16] = o1_2 * inv; O[ob + 24] = o1_3 * inv; O[ob + 32] = o1_4 * inv;
+          }
+        }
+        l2 += Warp.ShuffleXor(l2, 1); l2 += Warp.ShuffleXor(l2, 2); l2 += Warp.ShuffleXor(l2, 4);
+        { int row = qBase + rg * 4 + 2;
+          if (row < Nq)
+          {
+            float inv = 1f / l2;
+            int ob = row * H * 40 + h * 40 + ct;
+            O[ob + 0] = o2_0 * inv; O[ob + 8] = o2_1 * inv; O[ob + 16] = o2_2 * inv; O[ob + 24] = o2_3 * inv; O[ob + 32] = o2_4 * inv;
+          }
+        }
+        l3 += Warp.ShuffleXor(l3, 1); l3 += Warp.ShuffleXor(l3, 2); l3 += Warp.ShuffleXor(l3, 4);
+        { int row = qBase + rg * 4 + 3;
+          if (row < Nq)
+          {
+            float inv = 1f / l3;
+            int ob = row * H * 40 + h * 40 + ct;
+            O[ob + 0] = o3_0 * inv; O[ob + 8] = o3_1 * inv; O[ob + 16] = o3_2 * inv; O[ob + 24] = o3_3 * inv; O[ob + 32] = o3_4 * inv;
+          }
+        }
+    }
+
+    /// <summary>D = 40 register-blocked, V transposed, Q and K/V in one buffer. grid = ceil(Nq / 128) * H, group = 256; 31360 bytes of shared memory.</summary>
+    public static void SelfD40Vt(FV S, FV O, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
+    {
+        int qTile = Grid.IdxX / H, h = Grid.IdxX - qTile * H;
+        int tid = Group.IdxX, ct = tid & 7, rg = tid >> 3;   // ct: key / dim column of the row group; rg: queries 4 rg .. 4 rg + 3
+        int lane0 = Warp.LaneIdx & ~7;                       // the row group's first lane (its 8 threads are consecutive lanes)
+        var qs4 = SharedMemory.Allocate<F4>(1280);   // float qs[d * 128 + query] = qs4[d * 32 + query / 4], scaled by 1 / sqrt(D)
+        var ks4 = SharedMemory.Allocate<F4>(320);   // float ks[d * 32 + key] = ks4[d * 8 + key / 4]
+        var vt4 = SharedMemory.Allocate<F4>(360);   // V transposed: float vt[d * 36 + key] = vt4[d * 9 + key / 4] (rows padded: the 8 columns' F4 reads hit distinct banks)
+        const float scale = 0.15811388300841897f;
+        int qBase = qTile * 128;
+        // the group's queries, once: item it = tid + 256 i -> d it % 40, queries 4 (it / 40) .. + 3 (consecutive threads: consecutive d, coalesced)
+        { int it = 0 + tid; int q4 = it / 40, d = it - q4 * 40; int gq = qBase + 4 * q4; int qa = qOff + h * 40 + d;
+          qs4.AsAligned16()[d * 32 + q4] = new F4 { X = gq + 0 < Nq ? S[(gq + 0) * qStride + qa] * scale : 0f, Y = gq + 1 < Nq ? S[(gq + 1) * qStride + qa] * scale : 0f, Z = gq + 2 < Nq ? S[(gq + 2) * qStride + qa] * scale : 0f, W = gq + 3 < Nq ? S[(gq + 3) * qStride + qa] * scale : 0f }; }
+        { int it = 256 + tid; int q4 = it / 40, d = it - q4 * 40; int gq = qBase + 4 * q4; int qa = qOff + h * 40 + d;
+          qs4.AsAligned16()[d * 32 + q4] = new F4 { X = gq + 0 < Nq ? S[(gq + 0) * qStride + qa] * scale : 0f, Y = gq + 1 < Nq ? S[(gq + 1) * qStride + qa] * scale : 0f, Z = gq + 2 < Nq ? S[(gq + 2) * qStride + qa] * scale : 0f, W = gq + 3 < Nq ? S[(gq + 3) * qStride + qa] * scale : 0f }; }
+        { int it = 512 + tid; int q4 = it / 40, d = it - q4 * 40; int gq = qBase + 4 * q4; int qa = qOff + h * 40 + d;
+          qs4.AsAligned16()[d * 32 + q4] = new F4 { X = gq + 0 < Nq ? S[(gq + 0) * qStride + qa] * scale : 0f, Y = gq + 1 < Nq ? S[(gq + 1) * qStride + qa] * scale : 0f, Z = gq + 2 < Nq ? S[(gq + 2) * qStride + qa] * scale : 0f, W = gq + 3 < Nq ? S[(gq + 3) * qStride + qa] * scale : 0f }; }
+        { int it = 768 + tid; int q4 = it / 40, d = it - q4 * 40; int gq = qBase + 4 * q4; int qa = qOff + h * 40 + d;
+          qs4.AsAligned16()[d * 32 + q4] = new F4 { X = gq + 0 < Nq ? S[(gq + 0) * qStride + qa] * scale : 0f, Y = gq + 1 < Nq ? S[(gq + 1) * qStride + qa] * scale : 0f, Z = gq + 2 < Nq ? S[(gq + 2) * qStride + qa] * scale : 0f, W = gq + 3 < Nq ? S[(gq + 3) * qStride + qa] * scale : 0f }; }
+        { int it = 1024 + tid; int q4 = it / 40, d = it - q4 * 40; int gq = qBase + 4 * q4; int qa = qOff + h * 40 + d;
+          qs4.AsAligned16()[d * 32 + q4] = new F4 { X = gq + 0 < Nq ? S[(gq + 0) * qStride + qa] * scale : 0f, Y = gq + 1 < Nq ? S[(gq + 1) * qStride + qa] * scale : 0f, Z = gq + 2 < Nq ? S[(gq + 2) * qStride + qa] * scale : 0f, W = gq + 3 < Nq ? S[(gq + 3) * qStride + qa] * scale : 0f }; }
+        float m0 = -1e30f, l0 = 0f;
+        float o0_0 = 0f; float o0_1 = 0f; float o0_2 = 0f; float o0_3 = 0f; float o0_4 = 0f;
+        float m1 = -1e30f, l1 = 0f;
+        float o1_0 = 0f; float o1_1 = 0f; float o1_2 = 0f; float o1_3 = 0f; float o1_4 = 0f;
+        float m2 = -1e30f, l2 = 0f;
+        float o2_0 = 0f; float o2_1 = 0f; float o2_2 = 0f; float o2_3 = 0f; float o2_4 = 0f;
+        float m3 = -1e30f, l3 = 0f;
+        float o3_0 = 0f; float o3_1 = 0f; float o3_2 = 0f; float o3_3 = 0f; float o3_4 = 0f;
+        for (int kb = 0; kb < Nk; kb += 32)
+        {
+            // K, transposed: item it -> d it % 40, keys 4 (it / 40) .. + 3; 320 items (consecutive threads: consecutive d, coalesced)
+            { int it = 0 + tid; int k4 = it / 40, d = it - k4 * 40; int gk = kb + 4 * k4; int ka = kOff + h * 40 + d;
+              ks4.AsAligned16()[d * 8 + k4] = new F4 { X = gk + 0 < Nk ? S[(gk + 0) * kvStride + ka] : 0f, Y = gk + 1 < Nk ? S[(gk + 1) * kvStride + ka] : 0f, Z = gk + 2 < Nk ? S[(gk + 2) * kvStride + ka] : 0f, W = gk + 3 < Nk ? S[(gk + 3) * kvStride + ka] : 0f }; }
+            if (tid < 64) { int it = 256 + tid; int k4 = it / 40, d = it - k4 * 40; int gk = kb + 4 * k4; int ka = kOff + h * 40 + d;
+              ks4.AsAligned16()[d * 8 + k4] = new F4 { X = gk + 0 < Nk ? S[(gk + 0) * kvStride + ka] : 0f, Y = gk + 1 < Nk ? S[(gk + 1) * kvStride + ka] : 0f, Z = gk + 2 < Nk ? S[(gk + 2) * kvStride + ka] : 0f, W = gk + 3 < Nk ? S[(gk + 3) * kvStride + ka] : 0f }; }
+            // V, transposed like K (item it -> d it % 40, keys 4 (it / 40) .. + 3; whole F4 stores)
+            { int it = 0 + tid; int k4 = it / 40, d = it - k4 * 40; int gk = kb + 4 * k4; int va = vOff + h * 40 + d;
+              vt4.AsAligned16()[d * 9 + k4] = new F4 { X = gk + 0 < Nk ? S[(gk + 0) * kvStride + va] : 0f, Y = gk + 1 < Nk ? S[(gk + 1) * kvStride + va] : 0f, Z = gk + 2 < Nk ? S[(gk + 2) * kvStride + va] : 0f, W = gk + 3 < Nk ? S[(gk + 3) * kvStride + va] : 0f }; }
+            if (tid < 64) { int it = 256 + tid; int k4 = it / 40, d = it - k4 * 40; int gk = kb + 4 * k4; int va = vOff + h * 40 + d;
+              vt4.AsAligned16()[d * 9 + k4] = new F4 { X = gk + 0 < Nk ? S[(gk + 0) * kvStride + va] : 0f, Y = gk + 1 < Nk ? S[(gk + 1) * kvStride + va] : 0f, Z = gk + 2 < Nk ? S[(gk + 2) * kvStride + va] : 0f, W = gk + 3 < Nk ? S[(gk + 3) * kvStride + va] : 0f }; }
+            Group.Barrier();
+            float s0_0 = 0f; float s0_1 = 0f; float s0_2 = 0f; float s0_3 = 0f;
+            float s1_0 = 0f; float s1_1 = 0f; float s1_2 = 0f; float s1_3 = 0f;
+            float s2_0 = 0f; float s2_1 = 0f; float s2_2 = 0f; float s2_3 = 0f;
+            float s3_0 = 0f; float s3_1 = 0f; float s3_2 = 0f; float s3_3 = 0f;
+            for (int d = 0; d < 40; d++)
+            {
+                var qa = qs4.AsAligned16()[d * 32 + rg]; var kk = ks4.AsAligned16()[d * 8 + ct];
+                s0_0 = float.MultiplyAddEstimate(qa.X, kk.X, s0_0); s0_1 = float.MultiplyAddEstimate(qa.X, kk.Y, s0_1); s0_2 = float.MultiplyAddEstimate(qa.X, kk.Z, s0_2); s0_3 = float.MultiplyAddEstimate(qa.X, kk.W, s0_3);
+                s1_0 = float.MultiplyAddEstimate(qa.Y, kk.X, s1_0); s1_1 = float.MultiplyAddEstimate(qa.Y, kk.Y, s1_1); s1_2 = float.MultiplyAddEstimate(qa.Y, kk.Z, s1_2); s1_3 = float.MultiplyAddEstimate(qa.Y, kk.W, s1_3);
+                s2_0 = float.MultiplyAddEstimate(qa.Z, kk.X, s2_0); s2_1 = float.MultiplyAddEstimate(qa.Z, kk.Y, s2_1); s2_2 = float.MultiplyAddEstimate(qa.Z, kk.Z, s2_2); s2_3 = float.MultiplyAddEstimate(qa.Z, kk.W, s2_3);
+                s3_0 = float.MultiplyAddEstimate(qa.W, kk.X, s3_0); s3_1 = float.MultiplyAddEstimate(qa.W, kk.Y, s3_1); s3_2 = float.MultiplyAddEstimate(qa.W, kk.Z, s3_2); s3_3 = float.MultiplyAddEstimate(qa.W, kk.W, s3_3);
+            }
+            int key0 = kb + ct * 4;
+            if (key0 + 0 >= Nk) { s0_0 = -1e30f; s1_0 = -1e30f; s2_0 = -1e30f; s3_0 = -1e30f; }
+            if (key0 + 1 >= Nk) { s0_1 = -1e30f; s1_1 = -1e30f; s2_1 = -1e30f; s3_1 = -1e30f; }
+            if (key0 + 2 >= Nk) { s0_2 = -1e30f; s1_2 = -1e30f; s2_2 = -1e30f; s3_2 = -1e30f; }
+            if (key0 + 3 >= Nk) { s0_3 = -1e30f; s1_3 = -1e30f; s2_3 = -1e30f; s3_3 = -1e30f; }
+            { float mx = MathF.Max(MathF.Max(s0_0, s0_1), MathF.Max(s0_2, s0_3));
+              mx = MathF.Max(mx, Warp.ShuffleXor(mx, 1)); mx = MathF.Max(mx, Warp.ShuffleXor(mx, 2)); mx = MathF.Max(mx, Warp.ShuffleXor(mx, 4));
+              float mn = MathF.Max(m0, mx); float corr = IntrinsicMath.Fast.Exp(m0 - mn); m0 = mn;
+              s0_0 = IntrinsicMath.Fast.Exp(s0_0 - mn); s0_1 = IntrinsicMath.Fast.Exp(s0_1 - mn); s0_2 = IntrinsicMath.Fast.Exp(s0_2 - mn); s0_3 = IntrinsicMath.Fast.Exp(s0_3 - mn);
+              l0 = l0 * corr + ((s0_0 + s0_1) + (s0_2 + s0_3));
+              o0_0 *= corr; o0_1 *= corr; o0_2 *= corr; o0_3 *= corr; o0_4 *= corr; }
+            { float mx = MathF.Max(MathF.Max(s1_0, s1_1), MathF.Max(s1_2, s1_3));
+              mx = MathF.Max(mx, Warp.ShuffleXor(mx, 1)); mx = MathF.Max(mx, Warp.ShuffleXor(mx, 2)); mx = MathF.Max(mx, Warp.ShuffleXor(mx, 4));
+              float mn = MathF.Max(m1, mx); float corr = IntrinsicMath.Fast.Exp(m1 - mn); m1 = mn;
+              s1_0 = IntrinsicMath.Fast.Exp(s1_0 - mn); s1_1 = IntrinsicMath.Fast.Exp(s1_1 - mn); s1_2 = IntrinsicMath.Fast.Exp(s1_2 - mn); s1_3 = IntrinsicMath.Fast.Exp(s1_3 - mn);
+              l1 = l1 * corr + ((s1_0 + s1_1) + (s1_2 + s1_3));
+              o1_0 *= corr; o1_1 *= corr; o1_2 *= corr; o1_3 *= corr; o1_4 *= corr; }
+            { float mx = MathF.Max(MathF.Max(s2_0, s2_1), MathF.Max(s2_2, s2_3));
+              mx = MathF.Max(mx, Warp.ShuffleXor(mx, 1)); mx = MathF.Max(mx, Warp.ShuffleXor(mx, 2)); mx = MathF.Max(mx, Warp.ShuffleXor(mx, 4));
+              float mn = MathF.Max(m2, mx); float corr = IntrinsicMath.Fast.Exp(m2 - mn); m2 = mn;
+              s2_0 = IntrinsicMath.Fast.Exp(s2_0 - mn); s2_1 = IntrinsicMath.Fast.Exp(s2_1 - mn); s2_2 = IntrinsicMath.Fast.Exp(s2_2 - mn); s2_3 = IntrinsicMath.Fast.Exp(s2_3 - mn);
+              l2 = l2 * corr + ((s2_0 + s2_1) + (s2_2 + s2_3));
+              o2_0 *= corr; o2_1 *= corr; o2_2 *= corr; o2_3 *= corr; o2_4 *= corr; }
+            { float mx = MathF.Max(MathF.Max(s3_0, s3_1), MathF.Max(s3_2, s3_3));
+              mx = MathF.Max(mx, Warp.ShuffleXor(mx, 1)); mx = MathF.Max(mx, Warp.ShuffleXor(mx, 2)); mx = MathF.Max(mx, Warp.ShuffleXor(mx, 4));
+              float mn = MathF.Max(m3, mx); float corr = IntrinsicMath.Fast.Exp(m3 - mn); m3 = mn;
+              s3_0 = IntrinsicMath.Fast.Exp(s3_0 - mn); s3_1 = IntrinsicMath.Fast.Exp(s3_1 - mn); s3_2 = IntrinsicMath.Fast.Exp(s3_2 - mn); s3_3 = IntrinsicMath.Fast.Exp(s3_3 - mn);
+              l3 = l3 * corr + ((s3_0 + s3_1) + (s3_2 + s3_3));
+              o3_0 *= corr; o3_1 *= corr; o3_2 *= corr; o3_3 *= corr; o3_4 *= corr; }
+            // P V: key c's probabilities live in lane c / 4 of the row group (s_r_(c % 4))
+            { var v0 = vt4.AsAligned16()[0 + ct * 9 + 0]; var v1 = vt4.AsAligned16()[72 + ct * 9 + 0]; var v2 = vt4.AsAligned16()[144 + ct * 9 + 0]; var v3 = vt4.AsAligned16()[216 + ct * 9 + 0]; var v4 = vt4.AsAligned16()[288 + ct * 9 + 0];
+              { float p0 = Warp.Shuffle(s0_0, lane0 + 0); float p1 = Warp.Shuffle(s1_0, lane0 + 0); float p2 = Warp.Shuffle(s2_0, lane0 + 0); float p3 = Warp.Shuffle(s3_0, lane0 + 0);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.X, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.X, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.X, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.X, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.X, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.X, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.X, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.X, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.X, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.X, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.X, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.X, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.X, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.X, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.X, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.X, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.X, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.X, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.X, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.X, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_1, lane0 + 0); float p1 = Warp.Shuffle(s1_1, lane0 + 0); float p2 = Warp.Shuffle(s2_1, lane0 + 0); float p3 = Warp.Shuffle(s3_1, lane0 + 0);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Y, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Y, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Y, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Y, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Y, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Y, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Y, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Y, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Y, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Y, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Y, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Y, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Y, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Y, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Y, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Y, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Y, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Y, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Y, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Y, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_2, lane0 + 0); float p1 = Warp.Shuffle(s1_2, lane0 + 0); float p2 = Warp.Shuffle(s2_2, lane0 + 0); float p3 = Warp.Shuffle(s3_2, lane0 + 0);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Z, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Z, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Z, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Z, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Z, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Z, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Z, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Z, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Z, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Z, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Z, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Z, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Z, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Z, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Z, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Z, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Z, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Z, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Z, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Z, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_3, lane0 + 0); float p1 = Warp.Shuffle(s1_3, lane0 + 0); float p2 = Warp.Shuffle(s2_3, lane0 + 0); float p3 = Warp.Shuffle(s3_3, lane0 + 0);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.W, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.W, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.W, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.W, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.W, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.W, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.W, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.W, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.W, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.W, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.W, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.W, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.W, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.W, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.W, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.W, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.W, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.W, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.W, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.W, o3_4);
+              }
+            }
+            { var v0 = vt4.AsAligned16()[0 + ct * 9 + 1]; var v1 = vt4.AsAligned16()[72 + ct * 9 + 1]; var v2 = vt4.AsAligned16()[144 + ct * 9 + 1]; var v3 = vt4.AsAligned16()[216 + ct * 9 + 1]; var v4 = vt4.AsAligned16()[288 + ct * 9 + 1];
+              { float p0 = Warp.Shuffle(s0_0, lane0 + 1); float p1 = Warp.Shuffle(s1_0, lane0 + 1); float p2 = Warp.Shuffle(s2_0, lane0 + 1); float p3 = Warp.Shuffle(s3_0, lane0 + 1);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.X, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.X, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.X, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.X, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.X, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.X, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.X, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.X, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.X, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.X, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.X, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.X, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.X, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.X, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.X, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.X, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.X, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.X, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.X, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.X, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_1, lane0 + 1); float p1 = Warp.Shuffle(s1_1, lane0 + 1); float p2 = Warp.Shuffle(s2_1, lane0 + 1); float p3 = Warp.Shuffle(s3_1, lane0 + 1);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Y, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Y, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Y, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Y, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Y, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Y, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Y, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Y, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Y, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Y, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Y, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Y, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Y, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Y, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Y, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Y, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Y, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Y, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Y, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Y, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_2, lane0 + 1); float p1 = Warp.Shuffle(s1_2, lane0 + 1); float p2 = Warp.Shuffle(s2_2, lane0 + 1); float p3 = Warp.Shuffle(s3_2, lane0 + 1);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Z, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Z, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Z, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Z, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Z, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Z, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Z, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Z, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Z, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Z, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Z, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Z, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Z, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Z, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Z, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Z, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Z, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Z, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Z, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Z, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_3, lane0 + 1); float p1 = Warp.Shuffle(s1_3, lane0 + 1); float p2 = Warp.Shuffle(s2_3, lane0 + 1); float p3 = Warp.Shuffle(s3_3, lane0 + 1);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.W, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.W, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.W, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.W, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.W, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.W, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.W, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.W, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.W, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.W, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.W, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.W, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.W, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.W, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.W, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.W, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.W, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.W, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.W, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.W, o3_4);
+              }
+            }
+            { var v0 = vt4.AsAligned16()[0 + ct * 9 + 2]; var v1 = vt4.AsAligned16()[72 + ct * 9 + 2]; var v2 = vt4.AsAligned16()[144 + ct * 9 + 2]; var v3 = vt4.AsAligned16()[216 + ct * 9 + 2]; var v4 = vt4.AsAligned16()[288 + ct * 9 + 2];
+              { float p0 = Warp.Shuffle(s0_0, lane0 + 2); float p1 = Warp.Shuffle(s1_0, lane0 + 2); float p2 = Warp.Shuffle(s2_0, lane0 + 2); float p3 = Warp.Shuffle(s3_0, lane0 + 2);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.X, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.X, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.X, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.X, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.X, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.X, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.X, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.X, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.X, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.X, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.X, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.X, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.X, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.X, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.X, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.X, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.X, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.X, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.X, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.X, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_1, lane0 + 2); float p1 = Warp.Shuffle(s1_1, lane0 + 2); float p2 = Warp.Shuffle(s2_1, lane0 + 2); float p3 = Warp.Shuffle(s3_1, lane0 + 2);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Y, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Y, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Y, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Y, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Y, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Y, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Y, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Y, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Y, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Y, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Y, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Y, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Y, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Y, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Y, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Y, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Y, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Y, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Y, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Y, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_2, lane0 + 2); float p1 = Warp.Shuffle(s1_2, lane0 + 2); float p2 = Warp.Shuffle(s2_2, lane0 + 2); float p3 = Warp.Shuffle(s3_2, lane0 + 2);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Z, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Z, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Z, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Z, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Z, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Z, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Z, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Z, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Z, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Z, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Z, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Z, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Z, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Z, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Z, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Z, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Z, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Z, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Z, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Z, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_3, lane0 + 2); float p1 = Warp.Shuffle(s1_3, lane0 + 2); float p2 = Warp.Shuffle(s2_3, lane0 + 2); float p3 = Warp.Shuffle(s3_3, lane0 + 2);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.W, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.W, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.W, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.W, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.W, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.W, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.W, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.W, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.W, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.W, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.W, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.W, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.W, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.W, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.W, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.W, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.W, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.W, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.W, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.W, o3_4);
+              }
+            }
+            { var v0 = vt4.AsAligned16()[0 + ct * 9 + 3]; var v1 = vt4.AsAligned16()[72 + ct * 9 + 3]; var v2 = vt4.AsAligned16()[144 + ct * 9 + 3]; var v3 = vt4.AsAligned16()[216 + ct * 9 + 3]; var v4 = vt4.AsAligned16()[288 + ct * 9 + 3];
+              { float p0 = Warp.Shuffle(s0_0, lane0 + 3); float p1 = Warp.Shuffle(s1_0, lane0 + 3); float p2 = Warp.Shuffle(s2_0, lane0 + 3); float p3 = Warp.Shuffle(s3_0, lane0 + 3);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.X, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.X, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.X, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.X, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.X, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.X, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.X, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.X, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.X, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.X, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.X, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.X, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.X, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.X, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.X, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.X, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.X, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.X, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.X, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.X, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_1, lane0 + 3); float p1 = Warp.Shuffle(s1_1, lane0 + 3); float p2 = Warp.Shuffle(s2_1, lane0 + 3); float p3 = Warp.Shuffle(s3_1, lane0 + 3);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Y, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Y, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Y, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Y, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Y, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Y, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Y, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Y, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Y, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Y, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Y, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Y, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Y, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Y, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Y, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Y, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Y, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Y, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Y, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Y, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_2, lane0 + 3); float p1 = Warp.Shuffle(s1_2, lane0 + 3); float p2 = Warp.Shuffle(s2_2, lane0 + 3); float p3 = Warp.Shuffle(s3_2, lane0 + 3);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Z, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Z, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Z, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Z, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Z, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Z, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Z, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Z, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Z, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Z, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Z, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Z, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Z, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Z, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Z, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Z, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Z, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Z, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Z, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Z, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_3, lane0 + 3); float p1 = Warp.Shuffle(s1_3, lane0 + 3); float p2 = Warp.Shuffle(s2_3, lane0 + 3); float p3 = Warp.Shuffle(s3_3, lane0 + 3);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.W, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.W, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.W, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.W, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.W, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.W, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.W, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.W, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.W, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.W, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.W, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.W, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.W, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.W, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.W, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.W, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.W, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.W, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.W, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.W, o3_4);
+              }
+            }
+            { var v0 = vt4.AsAligned16()[0 + ct * 9 + 4]; var v1 = vt4.AsAligned16()[72 + ct * 9 + 4]; var v2 = vt4.AsAligned16()[144 + ct * 9 + 4]; var v3 = vt4.AsAligned16()[216 + ct * 9 + 4]; var v4 = vt4.AsAligned16()[288 + ct * 9 + 4];
+              { float p0 = Warp.Shuffle(s0_0, lane0 + 4); float p1 = Warp.Shuffle(s1_0, lane0 + 4); float p2 = Warp.Shuffle(s2_0, lane0 + 4); float p3 = Warp.Shuffle(s3_0, lane0 + 4);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.X, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.X, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.X, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.X, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.X, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.X, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.X, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.X, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.X, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.X, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.X, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.X, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.X, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.X, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.X, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.X, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.X, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.X, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.X, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.X, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_1, lane0 + 4); float p1 = Warp.Shuffle(s1_1, lane0 + 4); float p2 = Warp.Shuffle(s2_1, lane0 + 4); float p3 = Warp.Shuffle(s3_1, lane0 + 4);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Y, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Y, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Y, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Y, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Y, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Y, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Y, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Y, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Y, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Y, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Y, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Y, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Y, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Y, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Y, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Y, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Y, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Y, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Y, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Y, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_2, lane0 + 4); float p1 = Warp.Shuffle(s1_2, lane0 + 4); float p2 = Warp.Shuffle(s2_2, lane0 + 4); float p3 = Warp.Shuffle(s3_2, lane0 + 4);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Z, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Z, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Z, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Z, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Z, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Z, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Z, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Z, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Z, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Z, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Z, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Z, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Z, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Z, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Z, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Z, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Z, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Z, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Z, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Z, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_3, lane0 + 4); float p1 = Warp.Shuffle(s1_3, lane0 + 4); float p2 = Warp.Shuffle(s2_3, lane0 + 4); float p3 = Warp.Shuffle(s3_3, lane0 + 4);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.W, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.W, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.W, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.W, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.W, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.W, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.W, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.W, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.W, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.W, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.W, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.W, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.W, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.W, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.W, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.W, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.W, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.W, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.W, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.W, o3_4);
+              }
+            }
+            { var v0 = vt4.AsAligned16()[0 + ct * 9 + 5]; var v1 = vt4.AsAligned16()[72 + ct * 9 + 5]; var v2 = vt4.AsAligned16()[144 + ct * 9 + 5]; var v3 = vt4.AsAligned16()[216 + ct * 9 + 5]; var v4 = vt4.AsAligned16()[288 + ct * 9 + 5];
+              { float p0 = Warp.Shuffle(s0_0, lane0 + 5); float p1 = Warp.Shuffle(s1_0, lane0 + 5); float p2 = Warp.Shuffle(s2_0, lane0 + 5); float p3 = Warp.Shuffle(s3_0, lane0 + 5);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.X, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.X, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.X, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.X, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.X, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.X, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.X, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.X, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.X, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.X, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.X, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.X, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.X, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.X, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.X, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.X, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.X, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.X, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.X, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.X, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_1, lane0 + 5); float p1 = Warp.Shuffle(s1_1, lane0 + 5); float p2 = Warp.Shuffle(s2_1, lane0 + 5); float p3 = Warp.Shuffle(s3_1, lane0 + 5);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Y, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Y, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Y, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Y, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Y, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Y, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Y, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Y, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Y, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Y, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Y, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Y, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Y, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Y, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Y, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Y, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Y, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Y, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Y, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Y, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_2, lane0 + 5); float p1 = Warp.Shuffle(s1_2, lane0 + 5); float p2 = Warp.Shuffle(s2_2, lane0 + 5); float p3 = Warp.Shuffle(s3_2, lane0 + 5);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Z, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Z, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Z, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Z, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Z, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Z, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Z, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Z, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Z, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Z, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Z, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Z, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Z, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Z, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Z, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Z, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Z, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Z, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Z, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Z, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_3, lane0 + 5); float p1 = Warp.Shuffle(s1_3, lane0 + 5); float p2 = Warp.Shuffle(s2_3, lane0 + 5); float p3 = Warp.Shuffle(s3_3, lane0 + 5);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.W, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.W, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.W, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.W, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.W, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.W, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.W, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.W, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.W, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.W, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.W, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.W, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.W, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.W, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.W, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.W, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.W, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.W, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.W, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.W, o3_4);
+              }
+            }
+            { var v0 = vt4.AsAligned16()[0 + ct * 9 + 6]; var v1 = vt4.AsAligned16()[72 + ct * 9 + 6]; var v2 = vt4.AsAligned16()[144 + ct * 9 + 6]; var v3 = vt4.AsAligned16()[216 + ct * 9 + 6]; var v4 = vt4.AsAligned16()[288 + ct * 9 + 6];
+              { float p0 = Warp.Shuffle(s0_0, lane0 + 6); float p1 = Warp.Shuffle(s1_0, lane0 + 6); float p2 = Warp.Shuffle(s2_0, lane0 + 6); float p3 = Warp.Shuffle(s3_0, lane0 + 6);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.X, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.X, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.X, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.X, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.X, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.X, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.X, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.X, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.X, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.X, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.X, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.X, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.X, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.X, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.X, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.X, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.X, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.X, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.X, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.X, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_1, lane0 + 6); float p1 = Warp.Shuffle(s1_1, lane0 + 6); float p2 = Warp.Shuffle(s2_1, lane0 + 6); float p3 = Warp.Shuffle(s3_1, lane0 + 6);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Y, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Y, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Y, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Y, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Y, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Y, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Y, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Y, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Y, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Y, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Y, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Y, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Y, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Y, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Y, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Y, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Y, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Y, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Y, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Y, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_2, lane0 + 6); float p1 = Warp.Shuffle(s1_2, lane0 + 6); float p2 = Warp.Shuffle(s2_2, lane0 + 6); float p3 = Warp.Shuffle(s3_2, lane0 + 6);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Z, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Z, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Z, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Z, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Z, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Z, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Z, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Z, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Z, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Z, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Z, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Z, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Z, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Z, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Z, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Z, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Z, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Z, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Z, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Z, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_3, lane0 + 6); float p1 = Warp.Shuffle(s1_3, lane0 + 6); float p2 = Warp.Shuffle(s2_3, lane0 + 6); float p3 = Warp.Shuffle(s3_3, lane0 + 6);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.W, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.W, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.W, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.W, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.W, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.W, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.W, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.W, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.W, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.W, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.W, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.W, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.W, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.W, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.W, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.W, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.W, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.W, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.W, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.W, o3_4);
+              }
+            }
+            { var v0 = vt4.AsAligned16()[0 + ct * 9 + 7]; var v1 = vt4.AsAligned16()[72 + ct * 9 + 7]; var v2 = vt4.AsAligned16()[144 + ct * 9 + 7]; var v3 = vt4.AsAligned16()[216 + ct * 9 + 7]; var v4 = vt4.AsAligned16()[288 + ct * 9 + 7];
+              { float p0 = Warp.Shuffle(s0_0, lane0 + 7); float p1 = Warp.Shuffle(s1_0, lane0 + 7); float p2 = Warp.Shuffle(s2_0, lane0 + 7); float p3 = Warp.Shuffle(s3_0, lane0 + 7);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.X, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.X, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.X, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.X, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.X, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.X, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.X, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.X, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.X, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.X, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.X, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.X, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.X, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.X, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.X, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.X, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.X, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.X, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.X, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.X, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_1, lane0 + 7); float p1 = Warp.Shuffle(s1_1, lane0 + 7); float p2 = Warp.Shuffle(s2_1, lane0 + 7); float p3 = Warp.Shuffle(s3_1, lane0 + 7);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Y, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Y, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Y, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Y, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Y, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Y, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Y, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Y, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Y, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Y, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Y, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Y, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Y, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Y, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Y, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Y, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Y, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Y, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Y, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Y, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_2, lane0 + 7); float p1 = Warp.Shuffle(s1_2, lane0 + 7); float p2 = Warp.Shuffle(s2_2, lane0 + 7); float p3 = Warp.Shuffle(s3_2, lane0 + 7);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.Z, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.Z, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.Z, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.Z, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.Z, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.Z, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.Z, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.Z, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.Z, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.Z, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.Z, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.Z, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.Z, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.Z, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.Z, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.Z, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.Z, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.Z, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.Z, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.Z, o3_4);
+              }
+              { float p0 = Warp.Shuffle(s0_3, lane0 + 7); float p1 = Warp.Shuffle(s1_3, lane0 + 7); float p2 = Warp.Shuffle(s2_3, lane0 + 7); float p3 = Warp.Shuffle(s3_3, lane0 + 7);
+                o0_0 = float.MultiplyAddEstimate(p0, v0.W, o0_0); o0_1 = float.MultiplyAddEstimate(p0, v1.W, o0_1); o0_2 = float.MultiplyAddEstimate(p0, v2.W, o0_2); o0_3 = float.MultiplyAddEstimate(p0, v3.W, o0_3); o0_4 = float.MultiplyAddEstimate(p0, v4.W, o0_4);
+                o1_0 = float.MultiplyAddEstimate(p1, v0.W, o1_0); o1_1 = float.MultiplyAddEstimate(p1, v1.W, o1_1); o1_2 = float.MultiplyAddEstimate(p1, v2.W, o1_2); o1_3 = float.MultiplyAddEstimate(p1, v3.W, o1_3); o1_4 = float.MultiplyAddEstimate(p1, v4.W, o1_4);
+                o2_0 = float.MultiplyAddEstimate(p2, v0.W, o2_0); o2_1 = float.MultiplyAddEstimate(p2, v1.W, o2_1); o2_2 = float.MultiplyAddEstimate(p2, v2.W, o2_2); o2_3 = float.MultiplyAddEstimate(p2, v3.W, o2_3); o2_4 = float.MultiplyAddEstimate(p2, v4.W, o2_4);
+                o3_0 = float.MultiplyAddEstimate(p3, v0.W, o3_0); o3_1 = float.MultiplyAddEstimate(p3, v1.W, o3_1); o3_2 = float.MultiplyAddEstimate(p3, v2.W, o3_2); o3_3 = float.MultiplyAddEstimate(p3, v3.W, o3_3); o3_4 = float.MultiplyAddEstimate(p3, v4.W, o3_4);
+              }
             }
             Group.Barrier();
         }

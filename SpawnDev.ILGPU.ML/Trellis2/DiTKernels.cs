@@ -773,6 +773,18 @@ public sealed class DiTKernels
     private bool Pv40Fits => UseRb40Pv && Rb40Fits && _pv40Ok != false && _acc.MaxSharedMemoryPerGroup >= TiledAttention.SharedBytesPv40;
     /// <summary>Whether the last D = 40 attention here ran the Pv kernels (tests).</summary>
     internal bool RanPv40 => _pv40Ok == true && Pv40Fits;
+    /// <summary>
+    /// 12-15, A/B: D = 40 takes TiledAttention.CrossD40Vt / SelfD40Vt (the register-blocked kernels with V stored transposed: 5 float4 V reads per 4 keys
+    /// instead of 20 scalar ones, P still through shuffles; Rb's grid, group and occupancy, 31.4 KB shared). The Pv kernels lost 19% on Lore's RTX 2060
+    /// (half the warps an SM on Turing's 64 KB); this keeps Rb's. Bit-identical to Rb. Settable; TRELLIS2_RB40VT=1 turns it on.
+    /// </summary>
+    public static bool UseRb40Vt = Environment.GetEnvironmentVariable("TRELLIS2_RB40VT") == "1";
+    private bool? _vt40Ok;
+    private Action<KernelConfig, FV, FV, FV, int, int, int, int, int, int, int, int>? _vt40Cross;
+    private Action<KernelConfig, FV, FV, int, int, int, int, int, int, int, int>? _vt40Self;
+    private bool Vt40Fits => UseRb40Vt && !Pv40Fits && Rb40Fits && _vt40Ok != false && _acc.MaxSharedMemoryPerGroup >= TiledAttention.SharedBytesVt40;
+    /// <summary>Whether the last D = 40 attention here ran the Vt kernels (tests).</summary>
+    internal bool RanVt40 => _vt40Ok == true && Vt40Fits;
     /// <summary>The queries a group of the portable kernel this backend runs at width <paramref name="D"/> (sets the grid).</summary>
     private int TiledQueriesPerGroup(int D)
         => _shuffleOk != true ? TiledAttention.QueriesPerGroupSmem : D == 40 && RanPv40 ? TiledAttention.QueriesPerGroupPv40
@@ -841,6 +853,12 @@ public sealed class DiTKernels
             try { _pv40Cross = _acc.LoadStreamKernel<FV, FV, FV, int, int, int, int, int, int, int, int>(TiledAttention.CrossD40Pv, PvSpec); _shuffleOk = true; _pv40Ok = true; return _pv40Cross; }
             catch (Exception ex) when (ex is global::ILGPU.InternalCompilerException || ex.InnerException is global::ILGPU.Backends.InvalidCodeGenerationException || ex is NotSupportedException) { _pv40Ok = false; }
         }
+        if (key / 2 == Rb40Index && Vt40Fits && global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffle(_acc))
+        {
+            if (_vt40Cross != null) return _vt40Cross;
+            try { _vt40Cross = _acc.LoadStreamKernel<FV, FV, FV, int, int, int, int, int, int, int, int>(TiledAttention.CrossD40Vt, TiledSpec); _shuffleOk = true; _vt40Ok = true; _rb40Ok = true; return _vt40Cross; }
+            catch (Exception ex) when (ex is global::ILGPU.InternalCompilerException || ex.InnerException is global::ILGPU.Backends.InvalidCodeGenerationException || ex is NotSupportedException) { _vt40Ok = false; }
+        }
         if (key / 2 == Rb40Index && Rb40Fits && _rb40Cross != null) return _rb40Cross;
         if (_tiledCross[key] != null && !(key / 2 == Rb40Index && Rb40Fits && _rb40Cross == null && _rb40Ok != false)) return _tiledCross[key]!;
         if (_acc.WarpSize < TiledAttention.LanesPerQuery || !global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffle(_acc)) _shuffleOk = false;   // a fixed warp whose lanes exchange values (not WebGPU without subgroups)
@@ -863,6 +881,12 @@ public sealed class DiTKernels
             if (_pv40Self != null) return _pv40Self;
             try { _pv40Self = _acc.LoadStreamKernel<FV, FV, int, int, int, int, int, int, int, int>(TiledAttention.SelfD40Pv, PvSpec); _shuffleOk = true; _pv40Ok = true; return _pv40Self; }
             catch (Exception ex) when (ex is global::ILGPU.InternalCompilerException || ex.InnerException is global::ILGPU.Backends.InvalidCodeGenerationException || ex is NotSupportedException) { _pv40Ok = false; }
+        }
+        if (key / 2 == Rb40Index && Vt40Fits && global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffle(_acc))
+        {
+            if (_vt40Self != null) return _vt40Self;
+            try { _vt40Self = _acc.LoadStreamKernel<FV, FV, int, int, int, int, int, int, int, int>(TiledAttention.SelfD40Vt, TiledSpec); _shuffleOk = true; _vt40Ok = true; _rb40Ok = true; return _vt40Self; }
+            catch (Exception ex) when (ex is global::ILGPU.InternalCompilerException || ex.InnerException is global::ILGPU.Backends.InvalidCodeGenerationException || ex is NotSupportedException) { _vt40Ok = false; }
         }
         if (key / 2 == Rb40Index && Rb40Fits && _rb40Self != null) return _rb40Self;
         if (_tiledSelf[key] != null && !(key / 2 == Rb40Index && Rb40Fits && _rb40Self == null && _rb40Ok != false)) return _tiledSelf[key]!;
