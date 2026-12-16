@@ -2,6 +2,21 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## 5.8.75
+
+On SpawnDev.ILGPU 5.4.79.
+
+- **WebGL works on Apple GPUs for the models that broke there** (TJ, the demo's benchmark page on a Mac). Apple's driver silently aborts a WebGL draw whose
+  threads loop for long; it returns zeros and every later draw in the page fails. ILGPU's new WebGL check named the kernels, and on WebGL they now split their
+  work: instance / group normalization, global pooling and reductions, attention, wide convolutions, GGUF matrix multiplies, ScatterND. Attention on WebGL
+  also does far less work (each score is computed once). ILGPU 5.4.79 reports such an abort by the kernel's name instead of returning zeros.
+  Open: ZipVoice on WebGL on a Mac no longer breaks the GPU but did not finish within 10 minutes.
+- **Loading a model from a URL in a browser keeps it out of .NET memory.** `InferenceSession.CreateFromFileAsync`, `CreateFromOnnxAsync` and
+  `CreateFromGGUFAsync` downloaded the whole file into a `byte[]`; the download now stays in JavaScript and the weights stream to the GPU (an 86 MB model:
+  7-9 MB allocated in .NET). `CreateFromTFLiteAsync` downloads the same way but still reads the file into .NET: TFLite has no streaming loader yet.
+- `atan2` of a negative zero has the right sign on Apple GPUs.
+- Demo: every page falls back to WebGL or Wasm when WebGPU is missing and says so, the Backend dropdown really switches, and errors show on the page.
+
 ## 5.8.74
 
 On SpawnDev.ILGPU 5.4.78. With SpawnDev.ILGPU.ML.WebTorrent 1.0.9.
