@@ -4,14 +4,14 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.75</Version>
+		<Version>5.8.76</Version>
     <!-- ILGPU's build-time precompiler: the [PrecompiledKernel] kernels' WGSL embedded in this DLL, registered by ILGPU on first use (no app setup). 12-11: a cold
          SD 1.5 visit in Chrome spent 0.5-2 s generating each of the large conv / linear / matmul kernels, each a page block. -->
     <SpawnDevPrecompileShaders>true</SpawnDevPrecompileShaders>
     <SpawnDevPrecompilePackaging>Embedded</SpawnDevPrecompilePackaging>
     <!-- the precompiler's staging files go to obj, not wwwroot: Embedded ships them inside the DLL (a wwwroot copy would also ship as static web assets) -->
     <SpawnDevPrecompileOutDir>$(MSBuildProjectDirectory)\obj\_shaders</SpawnDevPrecompileOutDir>
-		<PackageReleaseNotes>v5.8.75 - WebGL on Apple GPUs: long per-thread loops are split, so their driver no longer aborts ML's draws (style transfer, depth, SD-Turbo, GGUF and more). Loading a model from a URL in a browser keeps it out of the .NET heap. On SpawnDev.ILGPU 5.4.79. See CHANGELOG.md.</PackageReleaseNotes>
+		<PackageReleaseNotes>v5.8.76 - Kokoro text to speech and GGUF Qwen 3.5 run on WebGPU on Macs (two kernels bound 11 storage buffers; Apple GPUs allow 10). Attention on Wasm is back on its own faster kernel. On SpawnDev.ILGPU 5.4.80. See CHANGELOG.md.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>
@@ -45,7 +45,7 @@
 
 	<ItemGroup>
 		<PackageReference Include="SpawnDev.SpawnJS" Version="3.0.14" />
-		<PackageReference Include="SpawnDev.ILGPU" Version="5.4.79" />
+		<PackageReference Include="SpawnDev.ILGPU" Version="5.4.80" />
 	</ItemGroup>
 
 	<ItemGroup>

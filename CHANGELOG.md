@@ -2,6 +2,20 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## 5.8.76
+
+On SpawnDev.ILGPU 5.4.80 (embedded shaders rebuilt: most now serve every device, Macs included).
+
+- **Kokoro text to speech works on WebGPU on Macs.** The LSTM step bound 11 storage buffers and Chrome gives an Apple GPU 10, so every model with an LSTM
+  failed there ("requires 11 storage buffer bindings"). Peephole weights now share the bias buffer. GGUF Qwen 3.5's recurrence kernel had the same problem; its
+  parameters are scalars now. A new test generates every kernel with many buffers and fails above 10. `RecurrentKernels.LstmStep` lost its separate peephole view.
+- **Attention on Wasm uses its own barrier-free kernel again.** Since 2026-12-07 plain attention took the GPU routes there too (256-thread groups and barriers,
+  which Wasm emulates on its workers). `FusedAttentionOperator.GroupedOnWasm` brings them back for comparisons.
+- Demo: on a machine without a usable GPU, pages prefer Wasm to the WebGL Chrome emulates on the CPU (2 to 7 times faster on the live pages); Depth, Snake and
+  Speech to Text show run errors at the top of the page.
+- SpawnDev.ILGPU.ML.WebTorrent 1.0.10 on SpawnDev.WebTorrent 4.2.25: a restored torrent adds the client's default trackers, so a model cached without trackers
+  announces again after a reload.
+
 ## 5.8.75
 
 On SpawnDev.ILGPU 5.4.79.

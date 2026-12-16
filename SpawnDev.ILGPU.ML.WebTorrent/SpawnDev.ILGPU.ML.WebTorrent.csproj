@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>1.0.9</Version>
-		<PackageReleaseNotes>v1.0.9 - On SpawnDev.WebTorrent 4.2.24: browsers no longer tear down and remake every healthy peer connection each 25 s, and dropped peers close their WebRTC connection. See CHANGELOG.md.</PackageReleaseNotes>
+		<Version>1.0.10</Version>
+		<PackageReleaseNotes>v1.0.10 - On SpawnDev.WebTorrent 4.2.25: a model cached without trackers finds peers again after a reload. See CHANGELOG.md.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>
@@ -37,7 +37,7 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<PackageReference Include="SpawnDev.WebTorrent" Version="4.2.24" />
+		<PackageReference Include="SpawnDev.WebTorrent" Version="4.2.25" />
 	</ItemGroup>
 
 	<ItemGroup>
