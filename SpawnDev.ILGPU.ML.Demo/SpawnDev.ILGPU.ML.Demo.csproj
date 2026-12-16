@@ -65,12 +65,22 @@
 		     HTTP + OPFS) - nothing here requires a WebTorrentClient to load a model. -->
 		<ProjectReference Include="..\SpawnDev.ILGPU.ML.WebTorrent\SpawnDev.ILGPU.ML.WebTorrent.csproj" />
 		<ProjectReference Include="..\SpawnDev.ILGPU.ML.Demo.Shared\SpawnDev.ILGPU.ML.Demo.Shared.csproj" />
+		<ProjectReference Include="..\SpawnDev.ILGPU.ML.Demo.Games\SpawnDev.ILGPU.ML.Demo.Games.csproj" />
 	</ItemGroup>
 
 	<!-- Tests are discovered by reflection: keep the app and the shared test assembly whole. -->
 	<ItemGroup>
 		<TrimmerRootAssembly Include="SpawnDev.ILGPU.ML.Demo" />
 		<TrimmerRootAssembly Include="SpawnDev.ILGPU.ML.Demo.Shared" />
+		<TrimmerRootAssembly Include="SpawnDev.ILGPU.ML.Demo.Games" />
+	</ItemGroup>
+	<!--
+	  AOT: leave what no page runs hot to the interpreter. 2026-12-16: the Pages build's wasm-opt had grown from 7.4 GB (11-27) to 13.8 GB of the runner's
+	  16 (12-13) and the next deploy starved the runner. Of the AOT compile time there, the unit tests (Demo.Shared) were the second largest assembly
+	  (236 s), BouncyCastle 90 s and SIPSorcery 23 s (both: SpawnDev.RTC's DESKTOP WebRTC; a browser uses RTCPeerConnection).
+	-->
+	<ItemGroup>
+		<_AOT_InternalForceInterpretAssemblies Include="SpawnDev.ILGPU.ML.Demo.Shared.dll;BouncyCastle.Cryptography.dll;SIPSorcery.dll" />
 	</ItemGroup>
 	<!-- a ProjectReference gets no buildTransitive: import what the package gives its consumers (the kernel assembly left to the interpreter under AOT) -->
 	<Import Project="..\SpawnDev.ILGPU.ML\buildTransitive\SpawnDev.ILGPU.ML.targets" />

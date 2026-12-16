@@ -14,6 +14,7 @@
 
 	<ItemGroup>
 		<ProjectReference Include="..\SpawnDev.ILGPU.ML\SpawnDev.ILGPU.ML.csproj" />
+		<ProjectReference Include="..\SpawnDev.ILGPU.ML.Demo.Games\SpawnDev.ILGPU.ML.Demo.Games.csproj" />
 		<!-- the generated kernels' assembly (ML references it with PrivateAssets="all", so it does not flow here): the kernel tests use its internal classes -->
 		<ProjectReference Include="..\SpawnDev.ILGPU.ML.Kernels\SpawnDev.ILGPU.ML.Kernels.csproj" />
 		<!-- Optional WebTorrent delivery. SpawnDev.ILGPU.ML no longer references WebTorrent; the test
