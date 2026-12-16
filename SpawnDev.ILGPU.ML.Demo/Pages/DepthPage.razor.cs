@@ -60,10 +60,10 @@ public partial class DepthPage : IDisposable
                 _context = builder.ToContext();
             }
 
-            _accelerator = await CreateAcceleratorForBackendAsync(_selectedBackend);
+            (_accelerator, _selectedBackend) = await _backend.CreateAsync(_context, _selectedBackend, _backends);
             if (_accelerator == null)
             {
-                _statusMessage = $"No {_selectedBackend} device available";
+                _statusMessage = null;   // the layout shows why
                 _isModelLoading = false;
                 StateHasChanged();
                 return;
@@ -92,28 +92,6 @@ public partial class DepthPage : IDisposable
             _isModelLoading = false;
             StateHasChanged();
         }
-    }
-
-    private async Task<Accelerator?> CreateAcceleratorForBackendAsync(string backendId)
-    {
-        if (_context == null) return null;
-        try
-        {
-            return backendId switch
-            {
-                "WebGPU" => (await TryCreateAsync<WebGPUILGPUDevice>()),
-                "WebGL" => (await TryCreateAsync<SpawnDev.ILGPU.WebGL.WebGLILGPUDevice>()),
-                "Wasm" => (await TryCreateAsync<SpawnDev.ILGPU.Wasm.WasmILGPUDevice>()),
-                _ => null
-            };
-        }
-        catch { return null; }
-    }
-
-    private async Task<Accelerator?> TryCreateAsync<TDevice>() where TDevice : Device
-    {
-        var devices = _context!.GetDevices<TDevice>();
-        return devices.Count > 0 ? await devices[0].CreateAcceleratorAsync(_context) : null;
     }
 
     private async Task HandleImageLoaded(byte[] imageBytes)
@@ -161,6 +139,7 @@ public partial class DepthPage : IDisposable
 
     private async Task RunDepthEstimation()
     {
+        if (!_isModelLoaded && !_isModelLoading) await LoadBackendAndModelAsync();   // after a backend switch: the picture is still there, the model is not
         if (_pipeline == null || _rgbaJs == null || _accelerator == null) return;
         _isRunning = true;
         _statusMessage = "Running depth estimation...";
@@ -213,6 +192,7 @@ public partial class DepthPage : IDisposable
     private async Task HandleBackendChange(string backend)
     {
         if (backend == _selectedBackend && _isModelLoaded) return;
+        _backend.Pick();
         bool wasLoaded = _isModelLoaded;
         _selectedBackend = backend;
         _hasDepthResult = false;

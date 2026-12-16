@@ -50,10 +50,9 @@ public partial class ClassifyPage : IDisposable
             // Create accelerator for selected backend
             _modelProgress = 20;
             StateHasChanged();
-            _accelerator = await CreateAcceleratorForBackendAsync(_selectedBackend);
+            (_accelerator, _selectedBackend) = await _backend.CreateAsync(_context, _selectedBackend, _backends);
             if (_accelerator == null)
             {
-                _error = $"No {_selectedBackend} device available";
                 _isModelLoading = false;
                 StateHasChanged();
                 return;
@@ -87,47 +86,10 @@ public partial class ClassifyPage : IDisposable
         }
     }
 
-    private async Task<Accelerator?> CreateAcceleratorForBackendAsync(string backendId)
-    {
-        if (_context == null) return null;
-        try
-        {
-            return backendId switch
-            {
-                "WebGPU" => await CreateWebGPUAsync(),
-                "WebGL" => await CreateWebGLAsync(),
-                "Wasm" => await CreateWasmAsync(),
-                _ => null
-            };
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[Classify] Backend {backendId} failed: {ex.Message}");
-            return null;
-        }
-    }
-
-    private async Task<Accelerator?> CreateWebGPUAsync()
-    {
-        var devices = _context!.GetDevices<WebGPUILGPUDevice>();
-        return devices.Count > 0 ? await devices[0].CreateAcceleratorAsync(_context) : null;
-    }
-
-    private async Task<Accelerator?> CreateWebGLAsync()
-    {
-        var devices = _context!.GetDevices<SpawnDev.ILGPU.WebGL.WebGLILGPUDevice>();
-        return devices.Count > 0 ? await devices[0].CreateAcceleratorAsync(_context) : null;
-    }
-
-    private async Task<Accelerator?> CreateWasmAsync()
-    {
-        var devices = _context!.GetDevices<SpawnDev.ILGPU.Wasm.WasmILGPUDevice>();
-        return devices.Count > 0 ? await devices[0].CreateAcceleratorAsync(_context) : null;
-    }
-
     private async Task HandleBackendChange(string backend)
     {
         if (backend == _selectedBackend) return;
+        _backend.Pick();
         bool wasLoaded = _isModelLoaded;
         _selectedBackend = backend;
         _predictions = null;

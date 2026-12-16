@@ -118,17 +118,32 @@ public partial class BenchmarkPage : IDisposable
                     continue;
                 }
 
-                if (_runMatMul)
-                    await RunMatMulBench(accelerator, backendId);
-
-                if (_runClassification)
-                    await RunClassificationBench(accelerator, backendId);
-
-                if (_runStyleTransfer)
-                    await RunStyleTransferBench(accelerator, backendId);
-
-                if (_runSuperRes)
-                    await RunSuperResBench(accelerator, backendId);
+                var runs = new List<Func<Accelerator, string, Task>>();
+                if (_runMatMul) runs.Add(RunMatMulBench);
+                if (_runClassification) runs.Add(RunClassificationBench);
+                if (_runStyleTransfer) runs.Add(RunStyleTransferBench);
+                if (_runSuperRes) runs.Add(RunSuperResBench);
+                for (int r = 0; r < runs.Count; r++)
+                {
+                    int before = _results.Count;
+                    await runs[r](accelerator, backendId);
+                    if (r == runs.Count - 1 || !_results.Skip(before).Any(x => x.InferenceMs < 0)) continue;
+                    // A failed test can leave the device unusable (12-16, TJ on a Mac: Style Transfer broke the WebGL context and Super Resolution, which
+                    // works there, was reported as failed too): the next test gets a fresh one.
+                    _accelerators.Remove(backendId);
+                    try { accelerator.Dispose(); } catch (Exception ex) { Console.WriteLine($"[Benchmark] disposing the failed {backendId} device: {ex.Message}"); }
+                    var fresh = await GetOrCreateAcceleratorAsync(backendId);
+                    if (fresh == null)
+                    {
+                        foreach (var test in tests.Skip(r + 1))
+                        {
+                            _results.Add(new BenchResult { TestName = test, BackendName = backendId, InferenceMs = -1, Detail = "unavailable", ErrorText = $"{backendId} could not be started again after the failure above" });
+                            _completedTests++;
+                        }
+                        break;
+                    }
+                    accelerator = fresh;
+                }
             }
             catch (Exception ex)
             {
@@ -193,6 +208,7 @@ public partial class BenchmarkPage : IDisposable
                 BackendName = backendName,
                 InferenceMs = -1,
                 Detail = "error",
+                ErrorText = ErrorSummary(ex),
             });
         }
 
@@ -248,6 +264,7 @@ public partial class BenchmarkPage : IDisposable
                 BackendName = backendName,
                 InferenceMs = -1,
                 Detail = "error",
+                ErrorText = ErrorSummary(ex),
             });
         }
 
@@ -303,6 +320,7 @@ public partial class BenchmarkPage : IDisposable
                 BackendName = backendName,
                 InferenceMs = -1,
                 Detail = "error",
+                ErrorText = ErrorSummary(ex),
             });
         }
 
@@ -358,6 +376,7 @@ public partial class BenchmarkPage : IDisposable
                 BackendName = backendName,
                 InferenceMs = -1,
                 Detail = "error",
+                ErrorText = ErrorSummary(ex),
             });
         }
 
@@ -440,7 +459,7 @@ public partial class BenchmarkPage : IDisposable
                 rank++;
                 if (r.InferenceMs < 0)
                 {
-                    lines.Add($"    — {r.BackendName}: {r.Detail ?? "failed"}");
+                    lines.Add($"    — {r.BackendName}: {r.Detail ?? "failed"}{(r.ErrorText == null ? "" : $" ({r.ErrorText})")}");
                     continue;
                 }
                 var medal = rank switch { 1 => "1st", 2 => "2nd", 3 => "3rd", _ => $"{rank}th" };
@@ -509,6 +528,13 @@ public partial class BenchmarkPage : IDisposable
         _context = null;
     }
 
+    /// <summary>The error as a visitor can read it: its first line, without a shader's source (the console has all of it).</summary>
+    private static string ErrorSummary(Exception ex)
+    {
+        var text = ex.Message.Split('\n')[0].Trim();
+        return text.Length > 400 ? text[..400] + "..." : text;
+    }
+
     public class BenchResult
     {
         public string TestName { get; set; } = "";
@@ -517,5 +543,7 @@ public partial class BenchmarkPage : IDisposable
         public double ModelLoadMs { get; set; }
         /// <summary>Extra for the row (e.g. GFLOPS, or "unavailable" / "error").</summary>
         public string? Detail { get; set; }
+        /// <summary>Why the test failed, shown under its row.</summary>
+        public string? ErrorText { get; set; }
     }
 }

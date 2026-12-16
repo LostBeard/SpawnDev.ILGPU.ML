@@ -55,10 +55,9 @@ public partial class StylePage : IDisposable
             // Create accelerator if needed
             if (_accelerator == null)
             {
-                _accelerator = await CreateAcceleratorForBackendAsync(_selectedBackend);
+                (_accelerator, _selectedBackend) = await _backend.CreateAsync(_context, _selectedBackend, _backends);
                 if (_accelerator == null)
                 {
-                    Console.WriteLine($"[Style] No {_selectedBackend} device available");
                     _isModelLoading = false;
                     StateHasChanged();
                     return;
@@ -91,35 +90,13 @@ public partial class StylePage : IDisposable
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[Style] Error: {ex.Message}");
+            _backend.Fail("The model could not be loaded", ex);
         }
         finally
         {
             _isModelLoading = false;
             StateHasChanged();
         }
-    }
-
-    private async Task<Accelerator?> CreateAcceleratorForBackendAsync(string backendId)
-    {
-        if (_context == null) return null;
-        try
-        {
-            return backendId switch
-            {
-                "WebGPU" => (await TryCreateAsync<WebGPUILGPUDevice>()),
-                "WebGL" => (await TryCreateAsync<SpawnDev.ILGPU.WebGL.WebGLILGPUDevice>()),
-                "Wasm" => (await TryCreateAsync<SpawnDev.ILGPU.Wasm.WasmILGPUDevice>()),
-                _ => null
-            };
-        }
-        catch { return null; }
-    }
-
-    private async Task<Accelerator?> TryCreateAsync<TDevice>() where TDevice : Device
-    {
-        var devices = _context!.GetDevices<TDevice>();
-        return devices.Count > 0 ? await devices[0].CreateAcceleratorAsync(_context) : null;
     }
 
     private async Task HandleImageLoaded(byte[] imageBytes)
@@ -151,14 +128,14 @@ public partial class StylePage : IDisposable
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[Style] Decode error: {ex.Message}");
+            _backend.Fail("The image could not be read", ex);
         }
     }
 
     private async Task RunStyleTransfer()
     {
         if (_pipeline == null || _rgbaJs == null) return;
-        _isRunning = true;
+        _isRunning = true; _backend.ClearError();
         StateHasChanged();
         await Task.Yield();
 
@@ -174,7 +151,7 @@ public partial class StylePage : IDisposable
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[Style] Error: {ex.Message}\n{ex.StackTrace}");
+            _backend.Fail("This run failed", ex);
         }
 
         _isRunning = false;
@@ -184,6 +161,7 @@ public partial class StylePage : IDisposable
     private async Task HandleBackendChange(string backend)
     {
         if (backend == _selectedBackend && _isModelLoaded) return;
+        _backend.Pick();
         bool wasLoaded = _isModelLoaded;
         _selectedBackend = backend;
         _styledImageUrl = null;

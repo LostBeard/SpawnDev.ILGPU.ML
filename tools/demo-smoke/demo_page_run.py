@@ -265,7 +265,7 @@ class Cdp:
                 self.console.append("EXCEPTION " + json.dumps(msg["params"]["exceptionDetails"])[:800])
 
     async def eval(self, expr):
-        r = await self.call("Runtime.evaluate", expression=expr, awaitPromise=True, returnByValue=True)
+        r = await self.call("Runtime.evaluate", expression=expr, awaitPromise=True, returnByValue=True, userGesture=True)   # as a real click: without it a page that plays audio waits forever (12-16, /tts)
         if "exceptionDetails" in r: raise RuntimeError(json.dumps(r["exceptionDetails"])[:500])
         return r["result"].get("value")
 

@@ -26,7 +26,8 @@
                          SelectedBackend="@SelectedBackend"
                          SelectedBackendChanged="@SelectedBackendChanged"
                          OnBackendChange="@OnBackendChange"
-                         DeviceName="@DeviceName" />
+                         DeviceName="@DeviceName"
+                         Disabled="@(IsModelLoading || IsRunning)" />
 
         <InferenceTimer InferenceTimeMs="@InferenceTimeMs"
                         IsRunning="@IsRunning"
@@ -36,6 +37,15 @@
 
         <PrivacyBadge />
     </div>
+
+    @if (!string.IsNullOrEmpty(Backend?.Notice))
+    {
+        <div class="demo-backend-notice">@Backend.Notice</div>
+    }
+    @if (!string.IsNullOrEmpty(Backend?.Error))
+    {
+        <div class="demo-backend-error" role="alert">@Backend.Error</div>
+    }
 
     @if (ShowModelProgress)
     {
@@ -73,6 +83,8 @@
     [Parameter] public EventCallback<string> SelectedBackendChanged { get; set; }
     [Parameter] public EventCallback<string> OnBackendChange { get; set; }
     [Parameter] public string? DeviceName { get; set; }
+    /// <summary>The page's backend choice: its fallback notice and its errors show under the toolbar.</summary>
+    [Parameter] public SpawnDev.ILGPU.ML.Demo.Services.DemoBackend? Backend { get; set; }
 
     // Timer
     [Parameter] public double InferenceTimeMs { get; set; }
@@ -121,6 +133,28 @@
         padding: 0.6rem 0;
         border-top: 1px solid rgba(255, 255, 255, 0.06);
         border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    }
+
+    .demo-backend-notice,
+    .demo-backend-error {
+        margin-bottom: 1rem;
+        padding: 0.6rem 0.9rem;
+        border-radius: 8px;
+        font-size: 0.9rem;
+        line-height: 1.45;
+        overflow-wrap: anywhere;
+    }
+
+    .demo-backend-notice {
+        color: #bae6fd;
+        background: rgba(56, 189, 248, 0.08);
+        border: 1px solid rgba(56, 189, 248, 0.25);
+    }
+
+    .demo-backend-error {
+        color: #fecaca;
+        background: rgba(248, 113, 113, 0.08);
+        border: 1px solid rgba(248, 113, 113, 0.3);
     }
 
     .demo-model-progress {

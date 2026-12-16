@@ -6,7 +6,7 @@
             Description="Estimate monocular depth using Depth Anything V2 Small (26M params). Upload an image to generate a color-mapped depth map."
             AvailableBackends="@_backends"
             SelectedBackend="@_selectedBackend"
-            SelectedBackendChanged="@((v) => _selectedBackend = v)"
+            Backend="@_backend"
             OnBackendChange="@HandleBackendChange"
             InferenceTimeMs="@_inferenceMs"
             IsRunning="@_isRunning"
@@ -62,7 +62,7 @@
                        SampleImages="@_samples" />
     }
 
-    @if (_imageDataUrl != null && !_hasDepthResult && _isModelLoaded && !_isRunning)
+    @if (_imageDataUrl != null && !_hasDepthResult && !_isModelLoading && !_isRunning)
     {
         <button class="run-btn" @onclick="RunDepthEstimation">Estimate Depth</button>
     }
@@ -154,6 +154,7 @@
 @code {
     // UI state — methods in DepthPage.razor.cs
     private string _selectedBackend = "WebGPU";
+    private readonly SpawnDev.ILGPU.ML.Demo.Services.DemoBackend _backend = new();   // the fallback, its notice, load errors
     private string? _imageDataUrl;
     private string _colorPalette = "plasma";
     private bool _isRunning;

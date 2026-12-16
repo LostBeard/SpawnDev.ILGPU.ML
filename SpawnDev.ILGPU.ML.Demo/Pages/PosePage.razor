@@ -13,7 +13,7 @@
             Description="Real-time body pose detection using MoveNet. 17 keypoints tracked at high frame rates."
             AvailableBackends="@_backends"
             SelectedBackend="@_selectedBackend"
-            SelectedBackendChanged="@((v) => _selectedBackend = v)"
+            Backend="@_backend"
             OnBackendChange="@HandleBackendChange"
             InferenceTimeMs="@_inferenceMs"
             IsRunning="@_isRunning"
@@ -237,6 +237,7 @@
 
 @code {
     private string _selectedBackend = "WebGPU";
+    private readonly SpawnDev.ILGPU.ML.Demo.Services.DemoBackend _backend = new();   // the fallback, its notice, load errors
     private string _modelVariant = "lightning";
     private string _inputMode = "image"; // default: still image (webcam is opt-in)
     private bool _isRunning;
@@ -300,10 +301,9 @@
                 _context = builder.ToContext();
             }
 
-            _accelerator = await CreateAcceleratorForBackendAsync(_selectedBackend);
+            (_accelerator, _selectedBackend) = await _backend.CreateAsync(_context, _selectedBackend, _backends);
             if (_accelerator == null)
             {
-                Console.WriteLine($"[Pose] No {_selectedBackend} device available");
                 _isModelLoading = false; StateHasChanged(); return;
             }
 
@@ -319,7 +319,7 @@
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[Pose] Error: {ex.Message}");
+            _backend.Fail("The model could not be loaded", ex);
         }
         finally
         {
@@ -330,31 +330,10 @@
 
     private bool _processingFrame;
 
-    private async Task<global::ILGPU.Runtime.Accelerator?> CreateAcceleratorForBackendAsync(string backendId)
-    {
-        if (_context == null) return null;
-        try
-        {
-            return backendId switch
-            {
-                "WebGPU" => await TryCreateAsync<WebGPUILGPUDevice>(),
-                "WebGL"  => await TryCreateAsync<SpawnDev.ILGPU.WebGL.WebGLILGPUDevice>(),
-                "Wasm"   => await TryCreateAsync<SpawnDev.ILGPU.Wasm.WasmILGPUDevice>(),
-                _ => null,
-            };
-        }
-        catch { return null; }
-    }
-
-    private async Task<global::ILGPU.Runtime.Accelerator?> TryCreateAsync<TDevice>() where TDevice : global::ILGPU.Runtime.Device
-    {
-        var devices = _context!.GetDevices<TDevice>();
-        return devices.Count > 0 ? await devices[0].CreateAcceleratorAsync(_context) : null;
-    }
-
     private async Task HandleBackendChange(string backend)
     {
         if (backend == _selectedBackend && _isModelLoaded) return;
+        _backend.Pick();
         bool wasLoaded = _isModelLoaded;
         _selectedBackend = backend;
         _keypoints = null;
@@ -385,7 +364,7 @@
             var rgbaPixels = new int[frameBytes.Length / 4];
             Buffer.BlockCopy(frameBytes, 0, rgbaPixels, 0, frameBytes.Length);
 
-            _isRunning = true;
+            _isRunning = true; _backend.ClearError();
             var result = await _pipeline.EstimateAsync(rgbaPixels, 640, 480);
             _inferenceMs = result.InferenceTimeMs;
 
@@ -402,7 +381,7 @@
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[Pose] Frame error: {ex.Message}");
+            _backend.Fail("This run failed", ex);
             _isRunning = false;
         }
         finally
@@ -437,7 +416,7 @@
             _stillImageWidth = w;
             _stillImageHeight = h;
 
-            _isRunning = true;
+            _isRunning = true; _backend.ClearError();
             StateHasChanged();
 
             var result = await _pipeline.EstimateAsync(data, w, h);
@@ -470,7 +449,7 @@
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[Pose] Still image error: {ex.Message}");
+            _backend.Fail("This run failed", ex);
             _isRunning = false;
             StateHasChanged();
         }

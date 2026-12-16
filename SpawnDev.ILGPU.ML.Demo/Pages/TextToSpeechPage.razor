@@ -19,7 +19,7 @@
             Description="Type text, hear it spoken. Built-in Kokoro voices (faster than realtime) or one-shot ZipVoice cloning with saved voices — all on your GPU, no server."
             AvailableBackends="@_backends"
             SelectedBackend="@_selectedBackend"
-            SelectedBackendChanged="@((v) => _selectedBackend = v)"
+            Backend="@_backend"
             OnBackendChange="@HandleBackendChange"
             InferenceTimeMs="@_inferenceMs"
             IsRunning="@_isRunning"
@@ -233,6 +233,7 @@
     };
 
     private string _selectedBackend = "WebGPU";
+    private readonly SpawnDev.ILGPU.ML.Demo.Services.DemoBackend _backend = new();   // the fallback, its notice, load errors
     private string _mode = "kokoro";
     private string _kokoroVoice = KokoroVoicePack.DefaultVoiceName;
     private string _text = "Hello from SpawnDev. Type anything and press Speak.";
@@ -304,8 +305,8 @@
         var builder = MLContext.Create();
         await builder.AllAcceleratorsAsync();
         _context = builder.ToContext();
-        _accelerator = await _context.CreatePreferredAcceleratorAsync()
-            ?? throw new InvalidOperationException("no accelerator available");
+        (_accelerator, _selectedBackend) = await _backend.CreateAsync(_context, _selectedBackend, _backends);
+        if (_accelerator == null) throw new InvalidOperationException(_backend.Error);
     }
 
     private async Task EnsureKokoroAsync()
@@ -444,6 +445,7 @@
         _inferenceMs = audio.InferenceMs;
         var rtf = audio.InferenceMs / 1000.0 / Math.Max(audio.Seconds, 1e-6);
         _status = $"{audio.Seconds:F2}s audio in {audio.InferenceMs:F0} ms (RTF {rtf:F2}x) · {audio.Tokens} tokens · {_kokoroVoice}";
+        StateHasChanged();   // the result shows while it plays (and if the browser will not play without a click)
         await _playback!.PlayAsync(audio.Samples, audio.SampleRate);
     }
 
@@ -466,6 +468,7 @@
         _inferenceMs = result.TotalMs;
         var rtf = result.TotalMs / 1000.0 / Math.Max(result.DurationSeconds, 1e-6);
         _status = $"{result.DurationSeconds:F2}s audio in {result.TotalMs:F0} ms (RTF {rtf:F2}x) · clone '{meta.DisplayName}'";
+        StateHasChanged();   // the result shows while it plays (and if the browser will not play without a click)
         await _playback!.PlayAsync(result.Audio, result.SampleRate);
     }
 
@@ -648,6 +651,9 @@
 
     private async Task HandleBackendChange(string backend)
     {
+        if (backend == _selectedBackend) return;
+        _backend.Pick();
+        _selectedBackend = backend;
         // Opt-in: only reload if a model is already resident.
         if (!_kokoroLoaded && !_zipLoaded) return;
         DisposeModels();

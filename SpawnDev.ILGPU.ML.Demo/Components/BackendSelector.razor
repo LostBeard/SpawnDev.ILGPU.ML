@@ -1,6 +1,6 @@
 <div class="backend-selector">
     <label class="bs-label">Backend</label>
-    <select class="bs-select" value="@SelectedBackend" @onchange="HandleBackendChange">
+    <select class="bs-select" value="@SelectedBackend" @onchange="HandleBackendChange" disabled="@Disabled">
         @foreach (var backend in AvailableBackends)
         {
             <option value="@backend.Id">@backend.DisplayName</option>
@@ -18,6 +18,8 @@
     [Parameter] public EventCallback<string> OnBackendChange { get; set; }
     [Parameter] public List<BackendInfo> AvailableBackends { get; set; } = new();
     [Parameter] public string? DeviceName { get; set; }
+    /// <summary>While a model loads or runs: a switch then would free the device under it.</summary>
+    [Parameter] public bool Disabled { get; set; }
 
     private async Task HandleBackendChange(ChangeEventArgs e)
     {

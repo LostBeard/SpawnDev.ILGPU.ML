@@ -82,6 +82,10 @@
                                 @if (failed)
                                 {
                                     <span class="result-time fail">@(r.Detail ?? "failed")</span>
+                                    @if (!string.IsNullOrEmpty(r.ErrorText))
+                                    {
+                                        <span class="result-error">@r.ErrorText</span>
+                                    }
                                 }
                                 else
                                 {
@@ -174,6 +178,14 @@
     .result-bar-fill.fastest { background: linear-gradient(90deg, #3b82f6, #8b5cf6); }
     .result-time { min-width: 70px; text-align: right; color: #e2e8f0; font-size: 0.85rem; font-family: 'JetBrains Mono', monospace; font-weight: 700; }
     .result-time.fail { color: #fca5a5; font-weight: 600; text-transform: lowercase; }
+    .result-error {
+        flex-basis: 100%;
+        color: #fca5a5;
+        font-size: 0.8rem;
+        line-height: 1.4;
+        overflow-wrap: anywhere;
+    }
+
     .result-detail { min-width: 72px; text-align: right; color: #94a3b8; font-size: 0.75rem; font-family: monospace; }
     .result-ratio { min-width: 40px; text-align: right; color: #64748b; font-size: 0.75rem; font-family: monospace; }
     .result-bar-row.failed { opacity: 0.75; }

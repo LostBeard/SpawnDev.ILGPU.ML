@@ -26,6 +26,7 @@ public partial class SnakePage : IAsyncDisposable
     private PlayMode _mode = PlayMode.Human;
     private SnakeAction _displayAction = SnakeAction.Right;
     private string _selectedBackend = "WebGPU";
+    private readonly SpawnDev.ILGPU.ML.Demo.Services.DemoBackend _backend = new();   // the fallback, its notice, load errors
     private string? _status;
     private bool _ready;
     private bool _headReady;
@@ -56,12 +57,12 @@ public partial class SnakePage : IAsyncDisposable
             var builder = MLContext.Create();
             await builder.AllAcceleratorsAsync();
             _context = builder.ToContext();
-            _accelerator = await CreateAcceleratorForBackendAsync(_selectedBackend);
+            (_accelerator, _selectedBackend) = await _backend.CreateAsync(_context, _selectedBackend, _backends);
             _ready = _accelerator != null;
             if (_ready)
                 await TryLoadCachedHeadAsync();
             else
-                _status = $"No {_selectedBackend} device.";
+                _status = null;   // the layout shows why
         }
         catch (Exception ex)
         {
@@ -106,6 +107,7 @@ public partial class SnakePage : IAsyncDisposable
     private async Task HandleBackendChange(string backend)
     {
         if (backend == _selectedBackend) return;
+        _backend.Pick();
         await PausePlay();
         _selectedBackend = backend;
         _head?.Dispose();
@@ -114,51 +116,13 @@ public partial class SnakePage : IAsyncDisposable
         _accelerator?.Dispose();
         _accelerator = null;
         _ready = false;
-        _accelerator = await CreateAcceleratorForBackendAsync(backend);
+        (_accelerator, _selectedBackend) = await _backend.CreateAsync(_context, _selectedBackend, _backends);
         _ready = _accelerator != null;
         if (_ready)
             await TryLoadCachedHeadAsync();
         else
-            _status = $"No {backend} device.";
+            _status = null;
         StateHasChanged();
-    }
-
-    private async Task<Accelerator?> CreateAcceleratorForBackendAsync(string backendId)
-    {
-        if (_context == null) return null;
-        try
-        {
-            return backendId switch
-            {
-                "WebGPU" => await CreateWebGPUAsync(),
-                "WebGL" => await CreateWebGLAsync(),
-                "Wasm" => await CreateWasmAsync(),
-                _ => null,
-            };
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[Snake] Backend {backendId}: {ex.Message}");
-            return null;
-        }
-    }
-
-    private async Task<Accelerator?> CreateWebGPUAsync()
-    {
-        var devices = _context!.GetDevices<WebGPUILGPUDevice>();
-        return devices.Count > 0 ? await devices[0].CreateAcceleratorAsync(_context) : null;
-    }
-
-    private async Task<Accelerator?> CreateWebGLAsync()
-    {
-        var devices = _context!.GetDevices<SpawnDev.ILGPU.WebGL.WebGLILGPUDevice>();
-        return devices.Count > 0 ? await devices[0].CreateAcceleratorAsync(_context) : null;
-    }
-
-    private async Task<Accelerator?> CreateWasmAsync()
-    {
-        var devices = _context!.GetDevices<SpawnDev.ILGPU.Wasm.WasmILGPUDevice>();
-        return devices.Count > 0 ? await devices[0].CreateAcceleratorAsync(_context) : null;
     }
 
     private async Task TrainHeadAsync()

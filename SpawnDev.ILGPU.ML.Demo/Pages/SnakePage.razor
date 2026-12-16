@@ -9,7 +9,7 @@
             Description="A local System One decision head (probabilities, no text generation) plays Classic Snake on your GPU. Safe teacher + legal-action masking — inspired by the Jev/Laya category, not a Laya weight port. Snake helpers are demo-only; the NuGet API is generic SystemOneDecisionHead."
             AvailableBackends="@_backends"
             SelectedBackend="@_selectedBackend"
-            SelectedBackendChanged="@((v) => _selectedBackend = v)"
+            Backend="@_backend"
             OnBackendChange="@HandleBackendChange"
             InferenceTimeMs="@_decisionMs"
             IsRunning="@_isPlaying"

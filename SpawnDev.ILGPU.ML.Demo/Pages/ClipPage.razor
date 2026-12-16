@@ -6,7 +6,7 @@
             Description="Classify images into any categories you define — no training needed. Powered by CLIP."
             AvailableBackends="@_backends"
             SelectedBackend="@_selectedBackend"
-            SelectedBackendChanged="@((v) => _selectedBackend = v)"
+            Backend="@_backend"
             OnBackendChange="@HandleBackendChange"
             InferenceTimeMs="@_inferenceMs"
             IsRunning="@_isRunning"
@@ -85,6 +85,7 @@
 
 @code {
     private string _selectedBackend = "WebGPU";
+    private readonly SpawnDev.ILGPU.ML.Demo.Services.DemoBackend _backend = new();   // the fallback, its notice, load errors
     private string? _imageDataUrl;
     private string _candidateLabels = "a photo of a cat\na photo of a dog\na landscape\nfood\na vehicle";
     private bool _isRunning, _isModelLoading, _isModelLoaded;
@@ -134,7 +135,7 @@
                 _context = builder.ToContext();
             }
 
-            _accelerator = await _context.CreatePreferredAcceleratorAsync();
+            (_accelerator, _selectedBackend) = await _backend.CreateAsync(_context, _selectedBackend, _backends);
             if (_accelerator == null) { _isModelLoading = false; StateHasChanged(); return; }
 
             using var hub = new ModelHub(JS);
@@ -171,7 +172,7 @@
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[CLIP] Error: {ex.Message}");
+            _backend.Fail("The model could not be loaded", ex);
         }
         finally
         {
@@ -182,8 +183,17 @@
 
     private async Task HandleBackendChange(string backend)
     {
-        // Opt-in: only reload if the model is already in use — don't download on a pre-load backend switch.
-        if (_isModelLoaded || _isModelLoading) await LoadModelAsync();
+        if (backend == _selectedBackend) return;
+        _backend.Pick();
+        _selectedBackend = backend;
+        bool wasLoaded = _isModelLoaded;
+        _pipeline?.Dispose();
+        _pipeline = null;
+        _accelerator?.Dispose();
+        _accelerator = null;
+        _isModelLoaded = false;
+        // Opt-in: only reload if the model is already in use: a switch before the first use downloads nothing.
+        if (wasLoaded) await LoadModelAsync();
     }
 
     private async Task HandleImageLoaded(byte[] imageBytes)
@@ -210,7 +220,7 @@
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[CLIP] Image decode error: {ex.Message}");
+            _backend.Fail("The image could not be read", ex);
         }
     }
 
@@ -219,7 +229,7 @@
         if (_imageBytes == null) return;
         if (!_isModelLoaded && !_isModelLoading) await LoadModelAsync(); // opt-in: load on first run
         if (_pipeline == null) return;
-        _isRunning = true;
+        _isRunning = true; _backend.ClearError();
         StateHasChanged();
         await Task.Yield();
 
@@ -246,7 +256,7 @@
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[CLIP] Error: {ex.Message}");
+            _backend.Fail("This run failed", ex);
         }
 
         _isRunning = false;

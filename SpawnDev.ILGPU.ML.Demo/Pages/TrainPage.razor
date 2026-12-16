@@ -12,7 +12,7 @@
             Description="Teach a neural network your own shapes in a few seconds. Draw a few examples of each, train it on your GPU, then draw something new and it tells you what it is. Training runs in this tab: nothing leaves your device."
             AvailableBackends="@_backends"
             SelectedBackend="@_selectedBackend"
-            SelectedBackendChanged="@((v) => _selectedBackend = v)"
+            Backend="@_backend"
             OnBackendChange="@HandleBackendChange"
             InferenceTimeMs="@_inferenceMs"
             IsRunning="@_isRunning">
@@ -190,6 +190,7 @@
     const int CanvasSize = 280, MinPerClass = 3;
 
     private string _selectedBackend = "WebGPU";
+    private readonly SpawnDev.ILGPU.ML.Demo.Services.DemoBackend _backend = new();   // the fallback, its notice, load errors
     private string _selectedClass = "Circle";
     private string _newClassName = "";
     private int _step = 1;
@@ -239,30 +240,14 @@
     private async Task<Accelerator?> GetAcceleratorAsync()
     {
         if (_accelerator != null || _context == null) return _accelerator;
-        try
-        {
-            _accelerator = _selectedBackend switch
-            {
-                "WebGPU" => await TryCreateAsync<SpawnDev.ILGPU.WebGPU.WebGPUILGPUDevice>(),
-                "WebGL" => await TryCreateAsync<SpawnDev.ILGPU.WebGL.WebGLILGPUDevice>(),
-                "Wasm" => await TryCreateAsync<SpawnDev.ILGPU.Wasm.WasmILGPUDevice>(),
-                _ => null,
-            };
-        }
-        catch (Exception ex) { _error = $"{_selectedBackend} is not available here: {ex.Message}"; }
-        if (_accelerator == null && _error == null) _error = $"{_selectedBackend} is not available in this browser. Pick another backend.";
+        (_accelerator, _selectedBackend) = await _backend.CreateAsync(_context, _selectedBackend, _backends);
         return _accelerator;
-    }
-
-    private async Task<Accelerator?> TryCreateAsync<TDevice>() where TDevice : global::ILGPU.Runtime.Device
-    {
-        var devices = _context!.GetDevices<TDevice>();
-        return devices.Count > 0 ? await devices[0].CreateAcceleratorAsync(_context) : null;
     }
 
     private Task HandleBackendChange(string backend)
     {
-        if (_isRunning) return Task.CompletedTask;
+        if (_isRunning || backend == _selectedBackend) return Task.CompletedTask;
+        _backend.Pick();
         _selectedBackend = backend;
         // the drawings stay; the model trained on the old backend goes with its accelerator
         ResetModel();

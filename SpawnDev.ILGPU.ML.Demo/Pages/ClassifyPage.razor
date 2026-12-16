@@ -6,7 +6,7 @@
             Description="Classify images using SqueezeNet. Compare inference speed across all available backends."
             AvailableBackends="@_backends"
             SelectedBackend="@_selectedBackend"
-            SelectedBackendChanged="@((v) => _selectedBackend = v)"
+            Backend="@_backend"
             OnBackendChange="@HandleBackendChange"
             InferenceTimeMs="@_inferenceMs"
             IsRunning="@_isRunning"
@@ -210,6 +210,7 @@
     // UI state — these fields are used by the markup above.
     // Infrastructure and logic are in ClassifyPage.razor.cs (code-behind).
     private string _selectedBackend = "WebGPU";
+    private readonly SpawnDev.ILGPU.ML.Demo.Services.DemoBackend _backend = new();   // the fallback, its notice, load errors
     private string? _imageDataUrl;
     private bool _isRunning;
     private bool _isModelLoading;
