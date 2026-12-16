@@ -2,6 +2,20 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## 5.8.74
+
+On SpawnDev.ILGPU 5.4.78. With SpawnDev.ILGPU.ML.WebTorrent 1.0.9.
+
+- **A full storage quota evicts all the room a file needs, or nothing** (Lore, 12-16, live SpawnGen on a Mac with a small quota: every page load evicted
+  ~200 MB of cached models for a 3.4 GB UNet that could never fit, streamed it anyway, and the next page downloaded the 200 MB again). When everything
+  that may be evicted is smaller than the rest of the file, it all stays cached and the model streams uncached. Judged from the cache's own sizes at the
+  failure, not `navigator.storage.estimate()`.
+- **SpawnDev.ILGPU.ML.WebTorrent 1.0.9: SpawnDev.WebTorrent 4.2.24.** In Chromium browsers every healthy peer connection was torn down and remade each
+  25 s (each incoming data channel was set up twice); dropped peers now also close their WebRTC connection. 1.0.8 and earlier have both bugs.
+- Demo: the AOT publish leaves the unit tests and the desktop-only WebRTC stack to the interpreter (the Pages build had outgrown its runner); the Snake
+  and DrawToLearn logic moved to its own project. PMT clears stale publish output before each publish.
+- Release gate: all lanes 8458 passed, 0 failed (run 168, SpawnDev.ILGPU 5.4.78).
+
 ## 5.8.73
 
 On SpawnDev.ILGPU 5.4.78.
