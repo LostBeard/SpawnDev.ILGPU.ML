@@ -282,7 +282,7 @@
         }
         catch (Exception ex)
         {
-            _transcription = $"Error: {ex.Message}";
+            _transcription = null; _backend.Fail("This run failed", ex);
         }
 
         _isRunning = false;
@@ -395,7 +395,7 @@
         }
         catch (Exception ex)
         {
-            _transcription = $"Error: {ex.Message}";
+            _transcription = null; _backend.Fail("This run failed", ex);
         }
         _isRunning = false;
         StateHasChanged();

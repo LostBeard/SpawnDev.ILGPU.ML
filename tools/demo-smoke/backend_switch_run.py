@@ -96,7 +96,7 @@ async def main(a):
     try: urllib.request.urlopen(a.url, timeout=10).read(1)
     except Exception as ex: sys.exit(f"{a.url} does not answer ({ex}): no browser opened")
     chrome = subprocess.Popen([CHROME, f"--user-data-dir={a.profile}", f"--remote-debugging-port={a.port}", "--remote-allow-origins=*", "--no-first-run", "--no-default-browser-check",
-        "--window-size=1300,1100", "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows", "about:blank"])
+        "--window-size=1300,1100", "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows", *(["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] if a.software_webgl else []), "about:blank"])
     print("chrome pid", chrome.pid, flush=True)
     try:
         for _ in range(60):
@@ -147,5 +147,5 @@ async def main(a):
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     p = argparse.ArgumentParser(); p.add_argument("--url", required=True); p.add_argument("--profile", required=True); p.add_argument("--port", type=int, default=9391)
-    p.add_argument("--no-webgpu", action="store_true"); p.add_argument("--pages", default=""); p.add_argument("--backends", default=""); p.add_argument("--seconds", type=float, default=90); p.add_argument("--shots", default="")
+    p.add_argument("--no-webgpu", action="store_true"); p.add_argument("--software-webgl", action="store_true", help="Chrome emulates WebGL on the CPU, as on a machine without a usable GPU"); p.add_argument("--pages", default=""); p.add_argument("--backends", default=""); p.add_argument("--seconds", type=float, default=90); p.add_argument("--shots", default="")
     sys.exit(asyncio.run(main(p.parse_args())))

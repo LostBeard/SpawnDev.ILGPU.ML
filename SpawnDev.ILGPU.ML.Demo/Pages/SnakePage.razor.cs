@@ -66,7 +66,7 @@ public partial class SnakePage : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            _status = $"Init failed: {ex.Message}";
+            _status = "Could not start"; _backend.Fail("The demo could not start", ex);
             Console.WriteLine($"[Snake] Init: {ex.Message}");
         }
         StateHasChanged();
@@ -173,7 +173,7 @@ public partial class SnakePage : IAsyncDisposable
         catch (Exception ex)
         {
             _headReady = false;
-            _status = $"Train failed: {ex.Message}";
+            _status = "Training stopped"; _backend.Fail("Training failed", ex);
             Console.WriteLine($"[Snake] Train: {ex}");
         }
         finally

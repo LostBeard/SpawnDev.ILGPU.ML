@@ -85,7 +85,7 @@ public partial class DepthPage : IDisposable
         }
         catch (Exception ex)
         {
-            _statusMessage = $"Error loading model: {ex.Message}";
+            _statusMessage = null; _backend.Fail("The model could not be loaded", ex);
         }
         finally
         {
@@ -132,7 +132,7 @@ public partial class DepthPage : IDisposable
         }
         catch (Exception ex)
         {
-            _statusMessage = $"Image decode error: {ex.Message}";
+            _statusMessage = null; _backend.Fail("The image could not be read", ex);
             StateHasChanged();
         }
     }
@@ -142,6 +142,7 @@ public partial class DepthPage : IDisposable
         if (!_isModelLoaded && !_isModelLoading) await LoadBackendAndModelAsync();   // after a backend switch: the picture is still there, the model is not
         if (_pipeline == null || _rgbaJs == null || _accelerator == null) return;
         _isRunning = true;
+        _backend.ClearError();
         _statusMessage = "Running depth estimation...";
         StateHasChanged();
         await Task.Yield();
@@ -182,7 +183,7 @@ public partial class DepthPage : IDisposable
         }
         catch (Exception ex)
         {
-            _statusMessage = $"Inference error: {ex.Message}";
+            _statusMessage = null; _backend.Fail("This run failed", ex);
         }
 
         _isRunning = false;
