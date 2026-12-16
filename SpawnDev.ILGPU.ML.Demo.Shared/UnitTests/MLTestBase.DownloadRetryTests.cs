@@ -143,6 +143,28 @@ public abstract partial class MLTestBase
             if (evicted <= 0 || !otherGone) throw new Exception($"(1) {evicted:N0} bytes evicted, the earlier session's entry {(otherGone ? "gone" : "still cached")}: no room was made");
             if (cache.Downloader.LastStreamedUncached != streamedBefore) throw new Exception("(1) streamed uncached although an earlier session's entry could be evicted");
 
+            // (1b) an earlier session's entry too small to make the room: kept (evicting it would gain nothing), and the load streams uncached
+            HttpModelDownloader.InjectFetchFailure = null;
+            await cache.RemoveAsync(key);
+            string small = key + "-small", smallUrl = OpfsCacheTestUrl.Replace("tokenizer.json", "config.json", StringComparison.Ordinal);
+            if (smallUrl == OpfsCacheTestUrl) throw new Exception("(1b) setup: no small file beside the test file");
+            await using (var sm = await cache.OpenOrDownloadAsync(smallUrl, small))
+                if (sm.Length <= 0 || sm.Length >= total / 3) throw new Exception($"(1b) setup: the small file is {sm.Length} bytes");
+            HttpModelDownloader.InjectFetchFailure = (k, start) => k == key && start >= total / 3 ? QuotaError : null;
+            evictedBefore = cache.Downloader.LastQuotaEvictedBytes; streamedBefore = cache.Downloader.LastStreamedUncached;
+            await using (var streamed = await cache.OpenOrDownloadAsync(OpfsCacheTestUrl, key))
+            {
+                if (streamed is not FetchRangeStream) throw new Exception($"(1b) expected the uncached stream, got {streamed.GetType().Name}");
+                if (!(await ReadAll(streamed)).AsSpan().SequenceEqual(full)) throw new Exception("(1b) the uncached stream differs from the reference");
+            }
+            if (!await ((IModelStore)cache).ExistsAsync(small) || cache.Downloader.LastQuotaEvictedBytes != evictedBefore)
+                throw new Exception("(1b) an entry too small to make room was evicted");
+            if (cache.Downloader.LastStreamedUncached - streamedBefore != 1) throw new Exception("(1b) the load did not stream uncached");
+            notes.Add("earlier entry too small to make room: kept, streamed uncached");
+            HttpModelDownloader.InjectFetchFailure = null;
+            await cache.RemoveAsync(small);
+            streamedBefore = cache.Downloader.LastStreamedUncached;
+
             // (2) only THIS session's entry is cached: it is kept, and the load streams uncached
             OpfsModelCache.SessionStartMs = sessionWas;
             await cache.RemoveAsync(key);

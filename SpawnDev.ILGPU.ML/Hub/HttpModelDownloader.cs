@@ -198,7 +198,15 @@ public class HttpModelDownloader
                 // this file fits, as far as the cache's own bytes allow
                 if (_store is not OpfsModelCache cache) return 0;
                 var st = await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false);
-                long need = st.TotalBytes > 0 ? Math.Max(1, st.TotalBytes - held) : 64L << 20;
+                if (st.TotalBytes > 0)
+                {
+                    // the store is full NOW, so the rest of this file needs that much evicted: all of it or nothing (a file that cannot fit is streamed, and
+                    // the models it would have displaced stay cached). Never this page session's own models (TJ 12-15).
+                    long freedForRest = await cache.FreeAtLeastAsync(Math.Max(1, st.TotalBytes - held), new[] { key }, OpfsModelCache.SessionStartMs, cancellationToken).ConfigureAwait(false);
+                    LastQuotaEvictedBytes += freedForRest;
+                    return freedForRest;
+                }
+                long need = 64L << 20;   // a source that hides its size: make some room and try
                 long stored = await ((IModelStore)cache).GetTotalSizeAsync(cancellationToken).ConfigureAwait(false);
                 // never this page session's own models (TJ 12-15): what a session just downloaded is not thrown away to make room for its next model
                 var (_, freed) = await cache.TrimAsync(Math.Max(0, stored - need), new[] { key }, OpfsModelCache.SessionStartMs, cancellationToken).ConfigureAwait(false);
@@ -217,7 +225,7 @@ public class HttpModelDownloader
                 var st = await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false);
                 if (st.TotalBytes <= 0) throw;   // a source that hides its size cannot be streamed by ranges
                 long heldBytes = storeEx is ModelStoreFullException full ? full.BytesHeld : st.BytesWritten;
-                string why = storeEx is ModelStoreFullException ? "storage full and only this session's models are cached" : $"the cache refused a write ({storeEx.InnerException?.Message ?? storeEx.Message})";
+                string why = storeEx is ModelStoreFullException ? "storage full and evicting other sessions' models would not make enough room" : $"the cache refused a write ({storeEx.InnerException?.Message ?? storeEx.Message})";
                 try { await _store.RemoveAsync(key, cancellationToken).ConfigureAwait(false); } catch { /* best effort: a partial left behind is evictable */ }
                 LastStreamedUncached++;
                 Console.WriteLine($"[ModelDownload] {key}: {why}: streaming uncached ({st.TotalBytes:N0} bytes; the {heldBytes:N0}-byte partial removed)");

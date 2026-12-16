@@ -256,7 +256,21 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
     /// (when it is above 0) are never evicted either: a full storage quota then frees only older sessions' models (TJ 12-15: the files a session just
     /// downloaded are not thrown away to make room for its next one).
     /// </summary>
-    public async Task<(long StoredBytes, long FreedBytes)> TrimAsync(long maxBytes, IEnumerable<string>? keep, long protectUsedSinceMs, CancellationToken ct = default)
+    public Task<(long StoredBytes, long FreedBytes)> TrimAsync(long maxBytes, IEnumerable<string>? keep, long protectUsedSinceMs, CancellationToken ct = default)
+        => TrimCoreAsync(maxBytes, keep, protectUsedSinceMs, 0, ct);
+
+    /// <summary>
+    /// Frees at least <paramref name="needBytes"/> by the rules of <see cref="TrimAsync(long, IEnumerable{string}?, long, CancellationToken)"/>, or NOTHING when
+    /// everything it may evict is smaller than that (12-16, Lore: on a small quota every page load evicted ~200 MB of cached models for a 3.4 GB one that
+    /// could never fit, streamed it anyway, and the next page downloaded the 200 MB again). Returns the bytes freed.
+    /// </summary>
+    internal async Task<long> FreeAtLeastAsync(long needBytes, IEnumerable<string>? keep, long protectUsedSinceMs, CancellationToken ct)
+    {
+        long stored = await ((IModelStore)this).GetTotalSizeAsync(ct).ConfigureAwait(false);
+        return (await TrimCoreAsync(Math.Max(0, stored - needBytes), keep, protectUsedSinceMs, needBytes, ct).ConfigureAwait(false)).FreedBytes;
+    }
+
+    private async Task<(long StoredBytes, long FreedBytes)> TrimCoreAsync(long maxBytes, IEnumerable<string>? keep, long protectUsedSinceMs, long atLeast, CancellationToken ct)
     {
         if (maxBytes < 0) throw new ArgumentOutOfRangeException(nameof(maxBytes));
         await EnsureInitializedAsync().ConfigureAwait(false);
@@ -281,6 +295,7 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
             entries.Add((name, size, complete, complete ? meta!.Used : 0));
         }
         long stored = entries.Sum(e => e.Size), freed = 0;
+        if (atLeast > 0 && entries.Where(e => !pinned.Contains(e.Key)).Sum(e => e.Size) < atLeast) return (stored, 0);   // evicting cannot make the room: evict nothing
         foreach (var e in entries.Where(e => !pinned.Contains(e.Key))
                      .OrderBy(e => e.Complete).ThenBy(e => e.Used).ThenBy(e => e.Key, StringComparer.Ordinal))
         {

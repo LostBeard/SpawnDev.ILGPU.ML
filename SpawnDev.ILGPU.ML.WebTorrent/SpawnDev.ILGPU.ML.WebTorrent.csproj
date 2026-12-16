@@ -5,7 +5,7 @@
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
 		<Version>1.0.9</Version>
-		<PackageReleaseNotes>v1.0.9 - On SpawnDev.WebTorrent 4.2.23 (dropped peers close their WebRTC connection, so a peer that leaves and rejoins is no longer refused). See CHANGELOG.md.</PackageReleaseNotes>
+		<PackageReleaseNotes>v1.0.9 - On SpawnDev.WebTorrent 4.2.24: browsers no longer tear down and remake every healthy peer connection each 25 s, and dropped peers close their WebRTC connection. See CHANGELOG.md.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>
@@ -37,7 +37,7 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<PackageReference Include="SpawnDev.WebTorrent" Version="4.2.23" />
+		<PackageReference Include="SpawnDev.WebTorrent" Version="4.2.24" />
 	</ItemGroup>
 
 	<ItemGroup>

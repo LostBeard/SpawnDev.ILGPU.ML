@@ -97,7 +97,7 @@ public static class ModelDownloadRetry
                 quotaRounds++;
                 if (freed <= 0)
                     throw new ModelStoreFullException(key, held, $"The browser's storage for this site is full: {key} could not be stored ({held:N0} bytes held) and " +
-                        $"nothing else in the model cache could be removed to make room. Free some disk space or clear the site's stored models, then load again. ({ex.Message})", ex);
+                        $"removing other cached models would not make enough room. Free some disk space or clear the site's stored models, then load again. ({ex.Message})", ex);
                 onRetry?.Invoke();
                 Console.WriteLine($"[ModelDownload] {key}: storage quota full at {held:N0} bytes; freed {freed:N0} bytes of other cached models, resuming");
                 resumeFrom = held;
