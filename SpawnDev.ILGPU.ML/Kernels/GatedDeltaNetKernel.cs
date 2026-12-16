@@ -41,10 +41,7 @@ public sealed class GatedDeltaNetKernel : IDisposable
         ArrayView1D<float, Stride1D.Dense>,   // ssmDt [numVHeads]  (dt_bias)
         ArrayView1D<float, Stride1D.Dense>,   // outp  [seq, numVHeads, headVDim]
         ArrayView1D<float, Stride1D.Dense>,   // state [numVHeads, headVDim, headKDim]  (persists)
-        ArrayView1D<int, Stride1D.Dense>>? _kernel;   // params [seq, numKHeads, headKDim, numVHeads, headVDim]
-
-    /// <summary>One buffer per distinct param set - see <see cref="ParamBufferCache{T}"/>.</summary>
-    private readonly ParamBufferCache<int> _paramsCache = new();
+        int, int, int, int, int>? _kernel;   // seq, numKHeads, headKDim, numVHeads, headVDim: scalars. A tenth view made 11 storage bindings on WebGPU; an Apple GPU binds 10.
 
     public GatedDeltaNetKernel(Accelerator accelerator) => _accelerator = accelerator;
 
@@ -69,14 +66,9 @@ public sealed class GatedDeltaNetKernel : IDisposable
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(ScanImpl);
+            ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>(ScanImpl);
 
-        var p = new[] { seq, numKHeads, headKDim, numVHeads, headVDim };
-        // A fresh allocation per call is a cuMemAlloc, illegal inside a CUDA graph-capture window and
-        // fatal with an uncatchable access violation. One buffer per distinct param set instead.
-        var paramsView = _paramsCache.Get(_accelerator, p);
-
-        _kernel(numVHeads * headVDim, q, k, v, a, b, ssmA, ssmDt, outp, state, paramsView);
+        _kernel(numVHeads * headVDim, q, k, v, a, b, ssmA, ssmDt, outp, state, seq, numKHeads, headKDim, numVHeads, headVDim);
     }
 
     private static void ScanImpl(Index1D idx,
@@ -89,10 +81,8 @@ public sealed class GatedDeltaNetKernel : IDisposable
         ArrayView1D<float, Stride1D.Dense> ssmDt,
         ArrayView1D<float, Stride1D.Dense> outp,
         ArrayView1D<float, Stride1D.Dense> state,
-        ArrayView1D<int, Stride1D.Dense> p)
+        int seq, int numKHeads, int headKDim, int numVHeads, int headVDim)
     {
-        int seq = p[0], numKHeads = p[1], headKDim = p[2], numVHeads = p[3], headVDim = p[4];
-
         int hv = idx / headVDim;        // value head
         int vd = idx % headVDim;        // value-dim within the head
         // k-head for this v-head: llama.cpp expands 16 k-heads -> 32 v-heads via ggml_repeat_4d
@@ -146,8 +136,6 @@ public sealed class GatedDeltaNetKernel : IDisposable
         }
     }
 
-    public void Dispose()
-    {
-        _paramsCache.Dispose();
-    }
+    /// <summary>Nothing to free: the parameters are scalars now. Kept for callers that dispose it.</summary>
+    public void Dispose() { }
 }

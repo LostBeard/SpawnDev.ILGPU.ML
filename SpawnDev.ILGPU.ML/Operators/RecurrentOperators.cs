@@ -371,12 +371,12 @@ public class LSTMOperatorImpl(OperatorRegistry reg) : IOnnxOperator, IDisposable
     // second would otherwise churn the buffer pool for the life of the session.
     private MemoryBuffer1D<float, Stride1D.Dense>? _hA, _hB, _cA, _cB;
 
-    // Placeholders for the optional inputs (B, P) and for Y when the model asks for no Y. A kernel
-    // parameter still has to be a bindable view even when the kernel never reads it.
-    // Three DISJOINT slots of one tiny buffer, not one slot reused: WebGPU forbids binding the same
-    // buffer to two read_write slots with OVERLAPPING ranges, and reusing a single slot for B and P
-    // trips that the moment a model omits both. Disjoint ranges are fine, so this costs one allocation.
+    // Placeholder for the optional input B. A kernel parameter still has to be a bindable view even when the kernel never reads it.
     private MemoryBuffer1D<float, Stride1D.Dense>? _unused;
+
+    // Only for a model with peepholes: [B of every direction | P of every direction]. The step kernel reads both from one view: with P as a view of its own
+    // it needed 11 storage bindings on WebGPU, and an Apple GPU binds 10.
+    private MemoryBuffer1D<float, Stride1D.Dense>? _biasAndPeepholes;
 
     private ArrayView1D<float, Stride1D.Dense> Scratch(
         ref MemoryBuffer1D<float, Stride1D.Dense>? buf, int elements)
@@ -433,12 +433,16 @@ public class LSTMOperatorImpl(OperatorRegistry reg) : IOnnxOperator, IDisposable
         var cB = Scratch(ref _cB, stateSize);
 
         bool haveY = ctx.Outputs.Length > 0 && ctx.Outputs[0] != null;
-        // ⚠️ These must NOT be slices of hAll: hIn/hOut already bind it, and the overlap is an aliasing
-        // violation that WebGPU rejects outright ("binding 4 and binding 5 reference the same GPU buffer
-        // with overlapping ranges"). Separate, disjoint slots.
-        var unused = Scratch(ref _unused, 2);
-        var emptyB = unused.SubView(0, 1);
-        var emptyP = unused.SubView(1, 1);
+        int biasCount = numDir * 8 * H, peepCount = numDir * 3 * H;
+        int haveBias = bTensor == null ? 0 : Math.Min(bTensor.ElementCount, biasCount), havePeep = pTensor == null ? 0 : Math.Min(pTensor.ElementCount, peepCount);
+        ArrayView1D<float, Stride1D.Dense> bias;
+        if (havePeep > 0)
+        {
+            bias = Scratch(ref _biasAndPeepholes, biasCount + peepCount);
+            if (haveBias > 0) bias.SubView(0, haveBias).CopyFrom(bTensor!.Data.SubView(0, haveBias));
+            bias.SubView(biasCount, havePeep).CopyFrom(pTensor!.Data.SubView(0, havePeep));
+        }
+        else bias = bTensor != null ? bTensor.Data : Scratch(ref _unused, 1);
 
         for (int dir = 0; dir < numDir; dir++)
         {
@@ -467,9 +471,7 @@ public class LSTMOperatorImpl(OperatorRegistry reg) : IOnnxOperator, IDisposable
 
                 reg.Recurrent.LstmStep(
                     ctx.Inputs[0].Data, w.Data, r.Data,
-                    bTensor != null ? bTensor.Data : emptyB,
-                    pTensor != null ? pTensor.Data : emptyP,
-                    hIn, cIn, hOut, cOut,
+                    bias, hIn, cIn, hOut, cOut,
                     new Kernels.RecurrentKernels.LstmStepParams
                     {
                         Batch = batch,
@@ -479,9 +481,9 @@ public class LSTMOperatorImpl(OperatorRegistry reg) : IOnnxOperator, IDisposable
                         WOff = dir * 4 * H * inputSize,
                         ROff = dir * 4 * H * H,
                         BOff = dir * 8 * H,
-                        POff = dir * 3 * H,
-                        HasBias = (bTensor != null && bTensor.ElementCount >= (dir + 1) * 8 * H) ? 1 : 0,
-                        HasPeephole = (pTensor != null && pTensor.ElementCount >= (dir + 1) * 3 * H) ? 1 : 0,
+                        POff = biasCount + dir * 3 * H,
+                        HasBias = haveBias >= (dir + 1) * 8 * H ? 1 : 0,
+                        HasPeephole = havePeep >= (dir + 1) * 3 * H ? 1 : 0,
                     });
 
                 // Y is this step's hidden state. A native copy rather than a third kernel output: writing
@@ -516,6 +518,7 @@ public class LSTMOperatorImpl(OperatorRegistry reg) : IOnnxOperator, IDisposable
         _cA?.Dispose(); _cA = null;
         _cB?.Dispose(); _cB = null;
         _unused?.Dispose(); _unused = null;
+        _biasAndPeepholes?.Dispose(); _biasAndPeepholes = null;
         foreach (var r in _retiredScratch) r.Dispose();
         _retiredScratch.Clear();
     }

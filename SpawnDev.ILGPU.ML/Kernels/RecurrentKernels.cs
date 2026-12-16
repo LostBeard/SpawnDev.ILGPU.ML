@@ -66,8 +66,7 @@ public sealed class RecurrentKernels
         ArrayView1D<float, Stride1D.Dense>,   // x
         ArrayView1D<float, Stride1D.Dense>,   // w
         ArrayView1D<float, Stride1D.Dense>,   // r
-        ArrayView1D<float, Stride1D.Dense>,   // b        (raw ONNX B: Wb then Rb)
-        ArrayView1D<float, Stride1D.Dense>,   // p        (peepholes)
+        ArrayView1D<float, Stride1D.Dense>,   // b        (raw ONNX B: Wb then Rb; peepholes at POff)
         ArrayView1D<float, Stride1D.Dense>,   // hIn
         ArrayView1D<float, Stride1D.Dense>,   // cIn
         ArrayView1D<float, Stride1D.Dense>,   // hOut
@@ -86,7 +85,6 @@ public sealed class RecurrentKernels
         ArrayView1D<float, Stride1D.Dense> w,
         ArrayView1D<float, Stride1D.Dense> r,
         ArrayView1D<float, Stride1D.Dense> b,
-        ArrayView1D<float, Stride1D.Dense> p,
         ArrayView1D<float, Stride1D.Dense> hIn,
         ArrayView1D<float, Stride1D.Dense> cIn,
         ArrayView1D<float, Stride1D.Dense> hOut,
@@ -98,23 +96,23 @@ public sealed class RecurrentKernels
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<float, Stride1D.Dense>,
             LstmStepParams>(LstmStepImpl);
 
-        _lstmStep(prm.Batch * prm.Hidden, x, w, r, b, p, hIn, cIn, hOut, cOut, prm);
+        _lstmStep(prm.Batch * prm.Hidden, x, w, r, b, hIn, cIn, hOut, cOut, prm);
     }
 
     /// <summary>
     /// Gates for ONE hidden unit. Mirrors <c>LSTMOperator.ExecuteCore</c> exactly, including ONNX's
     /// <c>[i, o, f, c]</c> gate order and peepholes applied to the PREVIOUS cell for i/f and the NEW cell
     /// for o - the two places a reimplementation silently drifts.
+    /// The peepholes ride in <paramref name="b"/> (at POff): a ninth view made 11 storage bindings on WebGPU, and an Apple GPU binds 10 (Kokoro failed on
+    /// every Mac, 2026-12-16).
     /// </summary>
     private static void LstmStepImpl(Index1D index,
         ArrayView1D<float, Stride1D.Dense> x,
         ArrayView1D<float, Stride1D.Dense> w,
         ArrayView1D<float, Stride1D.Dense> r,
         ArrayView1D<float, Stride1D.Dense> b,
-        ArrayView1D<float, Stride1D.Dense> p,
         ArrayView1D<float, Stride1D.Dense> hIn,
         ArrayView1D<float, Stride1D.Dense> cIn,
         ArrayView1D<float, Stride1D.Dense> hOut,
@@ -179,8 +177,8 @@ public sealed class RecurrentKernels
         float cPrev = cIn[hBase + hi];
         if (hasPeep)
         {
-            gi = float.MultiplyAddEstimate(p[pOff + hi], cPrev, gi);
-            gf = float.MultiplyAddEstimate(p[pOff + 2 * H + hi], cPrev, gf);
+            gi = float.MultiplyAddEstimate(b[pOff + hi], cPrev, gi);
+            gf = float.MultiplyAddEstimate(b[pOff + 2 * H + hi], cPrev, gf);
         }
 
         float it = 1f / (1f + XMath.Exp(-gi));
@@ -188,7 +186,7 @@ public sealed class RecurrentKernels
         float newC = ft * cPrev + it * XMath.Tanh(gc);
 
         // The output gate's peephole reads the NEW cell, not the previous one.
-        if (hasPeep) go = float.MultiplyAddEstimate(p[pOff + H + hi], newC, go);
+        if (hasPeep) go = float.MultiplyAddEstimate(b[pOff + H + hi], newC, go);
         float ot = 1f / (1f + XMath.Exp(-go));
         float newH = ot * XMath.Tanh(newC);
 
