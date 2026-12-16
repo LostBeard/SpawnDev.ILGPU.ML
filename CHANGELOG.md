@@ -2,6 +2,23 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## 5.8.73
+
+On SpawnDev.ILGPU 5.4.78.
+
+- **A refused cache write no longer fails a model load** (Lore, 12-15: on a BrowserStack Mac, Chrome's OPFS threw "Failed to write data to data pipe"
+  seconds after a quota eviction let SD 1.5's UNet resume). A store write that fails for any reason other than a full quota is now
+  `ModelStoreWriteException` (never retried in place: the store failed, not the network), and the load streams that model uncached with its partial
+  removed, as for a full store (`HttpModelDownloader.StreamUncachedWhenFull`).
+- **A model load that fails part-way disposes what it built.** Every `InferenceSession` builder disposes its buffer pool and operator registry when it
+  throws. Abandoned, those buffers were finalized during a later load and released GPU buffers an upload still named ("ilgpuWebGPUPlan.submitBatch:
+  upload target ... is not held"); SpawnDev.ILGPU 5.4.78 also keeps a queued upload's target alive until submit.
+- **SD 1.x attention at head width 40: V stored transposed** (`TiledAttention.SelfD40Vt` / `CrossD40Vt`, default; `DiTKernels.UseRb40Vt = false` or
+  TRELLIS2_RB40VT=0 restores the previous kernel). Bit-identical. RTX 4070: CUDA 1.15x, WebGPU 1.17x at SD 1.5 768; Lore's RTX 2060 (Chrome,
+  D3D12) even; Apple M6 (Metal) 0.5% faster a UNet call. The variant with P through shared memory (`UseRb40Pv`, off) is faster on the 4070 but 19%
+  slower on the 2060 (it halves the warps an SM on Turing).
+- Release gate: all lanes 8458 passed, 0 failed (run 165, SpawnDev.ILGPU 5.4.78).
+
 ## 5.8.72
 
 On SpawnDev.ILGPU 5.4.77. With SpawnDev.ILGPU.ML.WebTorrent 1.0.8.

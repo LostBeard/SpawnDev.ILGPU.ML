@@ -35,7 +35,7 @@
 	</PropertyGroup>
 
 	<ItemGroup>
-		<PackageReference Include="SpawnDev.ILGPU" Version="5.4.77" />
+		<PackageReference Include="SpawnDev.ILGPU" Version="5.4.78" />
 	</ItemGroup>
 
 	<ItemGroup>
