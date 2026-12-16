@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>1.0.8</Version>
-		<PackageReleaseNotes>v1.0.8 - HubModelStream no longer uses hub.spawndev.com's model proxy (retired 2026-12-15; the hub is a tracker only): files and web seeds come from models.spawndev.com and GetMagnetAsync / GetOllamaMagnetAsync build the magnet from the {file}.torrent beside each mirrored file. Versions up to 1.0.7 stop working once the proxy is retired: update. On SpawnDev.ILGPU.ML 5.8.72.</PackageReleaseNotes>
+		<Version>1.0.9</Version>
+		<PackageReleaseNotes>v1.0.9 - On SpawnDev.WebTorrent 4.2.23 (dropped peers close their WebRTC connection, so a peer that leaves and rejoins is no longer refused). See CHANGELOG.md.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>
@@ -37,7 +37,7 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<PackageReference Include="SpawnDev.WebTorrent" Version="4.2.21" />
+		<PackageReference Include="SpawnDev.WebTorrent" Version="4.2.23" />
 	</ItemGroup>
 
 	<ItemGroup>

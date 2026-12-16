@@ -99,6 +99,26 @@ namespace PlaywrightMultiTest
         /// publish of the demo in a fresh clone (restoring every package) ran past 300 s while still progressing, and PMT then refused the whole
         /// sweep with "no browser page" (Lore, 2026-11-18; the second publish took 35 s).
         /// </summary>
+
+        /// <summary>
+        /// Every Blazor publish leaves its fingerprinted _framework files (and their .br / .gz copies) beside the previous publish's; nothing removes them.
+        /// 12-15: 25 GB here (publish 17 GB / 10,929 files + obj compressed 7.7 GB), and the Codecs demo's 62 GB filled the drive. Before a publish: the
+        /// previous publish's _framework goes (the publish copies the current files again), and compressed copies older than a week (recompressed if needed).
+        /// </summary>
+        private static void ClearStalePublishOutput(ProjectDetails project, string wwwRoot)
+        {
+            try
+            {
+                var framework = Path.Combine(wwwRoot, "_framework");
+                if (Directory.Exists(framework)) Directory.Delete(framework, recursive: true);
+                var compressed = Path.Combine(project.Directory, "obj", "Release", "net10.0", "compressed");
+                if (!Directory.Exists(compressed)) return;
+                var cutoff = DateTime.UtcNow.AddDays(-7);
+                foreach (var f in new DirectoryInfo(compressed).EnumerateFiles("*", SearchOption.AllDirectories))
+                    if (f.LastWriteTimeUtc < cutoff) f.Delete();
+            }
+            catch (Exception ex) { LogStatus($"Clearing stale publish output of {project.Name} failed (continuing): {ex.Message}"); }
+        }
         private static async Task<int> RunDotnetAsync(string args, string workingDir)
         {
             int idleSeconds = int.TryParse(Environment.GetEnvironmentVariable("PMT_DOTNET_IDLE_SECONDS"), out var idl) && idl > 0 ? idl : 600;
@@ -285,6 +305,7 @@ namespace PlaywrightMultiTest
                     // MSBuild worker nodes do not crash with MSB4166 ("Child node exited prematurely")
                     // when other crew (Riker / Tuvok) are running their own PMT sweeps in parallel.
                     LogStatus($"Publishing {project.Name}...");
+                    ClearStalePublishOutput(project, testableProject.ProjectDetails.WwwRoot);
                     var pubResult = await RunDotnetAsync($"publish \"{project.CsprojPath}\" -c Release -p:BuildInParallel=false -maxcpucount:1", project.Directory).ConfigureAwait(false);
                     LogStatus($"Publish {project.Name}: exit={pubResult}");
                     if (pubResult != 0 || !File.Exists(indexPath))
