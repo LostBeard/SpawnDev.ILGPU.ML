@@ -750,6 +750,13 @@ public class InferenceSession : IDisposable, IDeviceSized
     {
         _ = ShaderCacheStore.WarmOnceAsync(accelerator);   // starts the stored shaders' import while the model parses; the first run awaits it before its kernels load (browser WebGPU; awaiting it here put its OPFS read ahead of the parse: ~72 ms of a return visit's create, Bones 2026-11-26)
         onProgress?.Invoke("download", 0);
+        // browser: the bytes stay in JavaScript and the weights stream to the GPU (Hub.BrowserModelDownload); never the whole model in the .NET heap
+        var jsStream = await Hub.BrowserModelDownload.TryOpenAsync(http, modelUrl, onProgress);
+        if (jsStream != null)
+        {
+            onProgress?.Invoke("download", 100);
+            await using (jsStream) return await CreateFromStreamAsync(accelerator, jsStream, onProgress, inputShapes, enableOptimization);
+        }
         var bytes = await DownloadBytesChunkedAsync(http, modelUrl, onProgress);
         onProgress?.Invoke("download", 100);
 
@@ -1206,8 +1213,14 @@ public class InferenceSession : IDisposable, IDeviceSized
         Action<string, int>? onProgress = null)
     {
         _ = ShaderCacheStore.WarmOnceAsync(accelerator);   // starts the stored shaders' import while the model parses; the first run awaits it before its kernels load (browser WebGPU; awaiting it here put its OPFS read ahead of the parse: ~72 ms of a return visit's create, Bones 2026-11-26)
-        // Download .onnx file using chunked download to avoid browser WASM OOM
         onProgress?.Invoke("download", 0);
+        // browser: the bytes stay in JavaScript and the weights stream to the GPU (Hub.BrowserModelDownload); never the whole model in the .NET heap
+        var jsStream = await Hub.BrowserModelDownload.TryOpenAsync(http, onnxUrl, onProgress);
+        if (jsStream != null)
+        {
+            onProgress?.Invoke("download", 100);
+            await using (jsStream) return await CreateFromStreamAsync(accelerator, jsStream, onProgress);
+        }
         var onnxBytes = await DownloadBytesChunkedAsync(http, onnxUrl, onProgress);
         onProgress?.Invoke("download", 100);
 
@@ -2179,6 +2192,13 @@ public class InferenceSession : IDisposable, IDeviceSized
     {
         _ = ShaderCacheStore.WarmOnceAsync(accelerator);   // starts the stored shaders' import while the model parses; the first run awaits it before its kernels load (browser WebGPU; awaiting it here put its OPFS read ahead of the parse: ~72 ms of a return visit's create, Bones 2026-11-26)
         onProgress?.Invoke("download", 0);
+        // browser: the bytes stay in JavaScript and the weights stream to the GPU (Hub.BrowserModelDownload); never the whole model in the .NET heap
+        var jsStream = await Hub.BrowserModelDownload.TryOpenAsync(http, tfliteUrl, onProgress);
+        if (jsStream != null)
+        {
+            onProgress?.Invoke("download", 100);
+            await using (jsStream) return await CreateFromStreamAsync(accelerator, jsStream, onProgress);
+        }
         var tfliteBytes = await DownloadBytesChunkedAsync(http, tfliteUrl, onProgress);
         onProgress?.Invoke("download", 100);
 
@@ -2270,6 +2290,13 @@ public class InferenceSession : IDisposable, IDeviceSized
     {
         _ = ShaderCacheStore.WarmOnceAsync(accelerator);   // starts the stored shaders' import while the model parses; the first run awaits it before its kernels load (browser WebGPU; awaiting it here put its OPFS read ahead of the parse: ~72 ms of a return visit's create, Bones 2026-11-26)
         onProgress?.Invoke("download", 0);
+        // browser: the bytes stay in JavaScript and the weights stream to the GPU (Hub.BrowserModelDownload); never the whole model in the .NET heap
+        var jsStream = await Hub.BrowserModelDownload.TryOpenAsync(http, ggufUrl, onProgress);
+        if (jsStream != null)
+        {
+            onProgress?.Invoke("download", 100);
+            await using (jsStream) return await CreateFromStreamAsync(accelerator, jsStream, onProgress);
+        }
         var ggufBytes = await DownloadBytesChunkedAsync(http, ggufUrl, onProgress);
         onProgress?.Invoke("download", 100);
 
