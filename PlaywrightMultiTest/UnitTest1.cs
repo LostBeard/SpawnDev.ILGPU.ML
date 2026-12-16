@@ -6,7 +6,7 @@ namespace PlaywrightMultiTest
 {
     [Parallelizable(ParallelScope.Self)]
     [TestFixture]
-    public class Tests : PageTest
+    public class Tests   // not a PageTest: that starts a local headless browser and opens a page in it for every test, which nothing uses (Geordi, Codecs d98c07b4)
     {
         public static IEnumerable<TestCaseData> TestCases => ProjectRunner.Instance.TestCases;
 
@@ -51,6 +51,7 @@ namespace PlaywrightMultiTest
             }
 
             var sw = Stopwatch.StartNew();
+            ProjectRunner.LogTest($"RUN  {test.Name}");
             // Whether this test already has its row in the results JSON. Every exit path below is
             // guarded by it, because the outcome is recorded BEFORE the NUnit call that reports it -
             // and those calls report by THROWING.
@@ -137,6 +138,7 @@ namespace PlaywrightMultiTest
                 if (!recorded) TestResultsWriter.RecordResult(test.Name, "Fail", ex.Message, sw.Elapsed.TotalMilliseconds);
                 throw;
             }
+            finally { ProjectRunner.LogTest($"DONE {test.Name} {sw.Elapsed.TotalSeconds:F1} s"); }
         }
 
         [OneTimeTearDown]

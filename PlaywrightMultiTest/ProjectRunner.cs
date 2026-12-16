@@ -188,6 +188,14 @@ namespace PlaywrightMultiTest
         private static readonly string StatusFile = Path.Combine(
             AppContext.BaseDirectory, "..", "..", "..", "init_status.log");
         private static string? _startupBanner;
+        private static readonly object TestLogLock = new();
+        /// <summary>A line for init_status.log only: which test runs, for a run that stops answering (passing tests print nothing). Lanes log at once.</summary>
+        internal static void LogTest(string msg)
+        {
+            lock (TestLogLock)
+                try { File.AppendAllText(StatusFile, $"[{DateTime.Now:HH:mm:ss.fff}] {msg}\n"); } catch { }
+        }
+
         private static void LogStatus(string msg)
         {
             if (_startupBanner != null && msg.StartsWith("Phase A", StringComparison.Ordinal))
@@ -2078,6 +2086,7 @@ namespace PlaywrightMultiTest
         private async Task ExecuteAndCaptureCoreAsync(ProjectTest test, IPage? page)
         {
             var sw = Stopwatch.StartNew();
+            LogTest($"RUN  {test.Name}");
             try
             {
                 var run = test.TestFunc(page!);
@@ -2116,6 +2125,7 @@ namespace PlaywrightMultiTest
                 // Read it even when the test PASSED: a test can finish and still leave the runtime dead on
                 // its way out, and the page is just as unusable for the next one either way.
                 if (test.PageRuntimeDied) _pageRuntimeDied = true;
+                LogTest($"DONE {test.Name} {sw.Elapsed.TotalSeconds:F1} s");
             }
         }
 
