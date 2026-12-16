@@ -73,6 +73,13 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisp
 {
     public string OpType => "FusedAttention";
 
+    /// <summary>
+    /// A/B and tests: true lets Wasm take the GPU routes (tiled flash attention, attention as GEMMs), which need 256-thread groups, shared memory and barriers.
+    /// Wasm emulates those on its CPU workers; its own route is the barrier-free per-query kernel. The GPU routes came 12-07 / 12-12 and took Wasm along, since it
+    /// reports groups that large: the demo's Depth Anything then ran one attention past the 120 s watchdog on a 4-thread machine (12-16).
+    /// </summary>
+    public static bool GroupedOnWasm { get; set; }
+
     /// <summary>Plain attention at a portable-flash head width runs on DiTKernels' tiled kernels (default true). Settable for A/B runs and tests.</summary>
     public static bool UseTiledFlash { get; set; } = Environment.GetEnvironmentVariable("ML_FA_TILED") != "0";
     private Trellis2.DiTKernels? _dit;
@@ -219,13 +226,14 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisp
 
         // Plain attention (no mask, window, offset, sinks or grouped heads) at a head width with a portable flash kernel (DiTKernels.TryAttentionHeadMajor:
         // 128, 64, 160, 80, 40) runs there: the per-query kernel below took 92.5% of an SD 1.5 768 x 768 UNet call at head widths 40 / 80 (12-07).
-        if (UseTiledFlash && !causal && effWindow == int.MaxValue && kvOffset == 0 && sinkCount == 0 && nHeads == kvHeads && !seqMajor && !seqMajorQ && !seqMajorKV
+        bool groupedOk = GroupedOnWasm || reg.Accelerator.AcceleratorType != AcceleratorType.Wasm;
+        if (UseTiledFlash && groupedOk && !causal && effWindow == int.MaxValue && kvOffset == 0 && sinkCount == 0 && nHeads == kvHeads && !seqMajor && !seqMajorQ && !seqMajorKV
             && (_dit ??= new Trellis2.DiTKernels(reg.Accelerator)).TryAttentionHeadMajor(q.Data, k.Data, v.Data, ctx.Outputs[0].Data, nHeads, seqQ, seqKV, headDim, scale))
             return;
 
         // Plain attention at another head width, with enough pairs, as GEMMs (Kernels.GemmAttention, 12-12): an SD 1.5 VAE decoder's 9,216-token, 512-wide
         // mid-block attention was 1,358 ms in one per-query dispatch on an RTX 2060 in Chrome (54% of the decode's GPU time).
-        if (!causal && effWindow == int.MaxValue && kvOffset == 0 && sinkCount == 0 && nHeads == kvHeads && !seqMajor && !seqMajorQ && !seqMajorKV)
+        if (groupedOk && !causal && effWindow == int.MaxValue && kvOffset == 0 && sinkCount == 0 && nHeads == kvHeads && !seqMajor && !seqMajorQ && !seqMajorKV)
         {
             float effScale = scale > 0f ? scale : 1f / MathF.Sqrt(headDim);
             _gemmAttn ??= new Kernels.GemmAttention(reg.Accelerator, reg.MatMul, reg.ElementWise);
@@ -422,7 +430,7 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisp
         // every per-batch view must start on WebGPU's 256-byte binding alignment (C % 64 == 0 guarantees it; the fusion pass requires it)
         bool aligned = B == 1 || ((long)Sq * qWidth * 4 % 256 == 0 && (long)Sk * kvWidth * 4 % 256 == 0 && (long)Sq * C * 4 % 256 == 0);
         _dit ??= new Trellis2.DiTKernels(acc);
-        if (aligned)
+        if (aligned && (GroupedOnWasm || acc.AcceleratorType != AcceleratorType.Wasm))
         {
             bool all = true;
             for (int b = 0; b < B && all; b++)
