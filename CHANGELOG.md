@@ -16,6 +16,7 @@ On SpawnDev.ILGPU 5.4.79.
   7-9 MB allocated in .NET). `CreateFromTFLiteAsync` downloads the same way but still reads the file into .NET: TFLite has no streaming loader yet.
 - `atan2` of a negative zero has the right sign on Apple GPUs.
 - Demo: every page falls back to WebGL or Wasm when WebGPU is missing and says so, the Backend dropdown really switches, and errors show on the page.
+- Release gate: all lanes 8469 passed, 0 failed (run 178, SpawnDev.ILGPU 5.4.79); WebGL on three Macs 132 passed, 0 failed (run 179).
 
 ## 5.8.74
 
