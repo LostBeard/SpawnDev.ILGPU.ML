@@ -3,7 +3,7 @@
 Why this exists (2026-11-27): the live /video demo was released without being driven. TJ ran it with the defaults: it showed no download progress,
 and every interrupted attempt downloaded its multi-GB file again from byte 0 while the earlier attempt's bytes stayed on disk, until his OS drive was
 nearly full. No unit test runs a demo page's own default path. ML CLAUDE.md: every page with a default action of its own needs a driver before its
-deploy is done; PAGES below is that list (video, generate, image-to-3d, text-gen, ai-chat).
+deploy is done; PAGES below is that list (video, generate, image-to-3d, text-gen, ai-chat, whisper, depth, snake).
 After a Pages deploy run verify_pages_assets.py FIRST: Pages once served a third of _framework as 0 bytes (12-13) and a profile holding the
 previous build passes regardless.
 
@@ -26,7 +26,7 @@ runs the page's steps again. Checks, all must hold for exit code 0:
   - across the kill, each file's requested bytes stay within its size plus --slack-mb (the interrupted attempt's bytes are continued, not fetched again);
   - the profile never grows by more than the models' total size plus --slack-mb (plus 0.3 GB for the browser's own files).
 """
-import argparse, asyncio, json, os, re, shutil, subprocess, sys, time, urllib.request
+import argparse, asyncio, base64, json, os, re, shutil, subprocess, sys, time, urllib.request
 
 import websockets
 
@@ -130,6 +130,34 @@ PAGES = {
         "loading": MODEL_LOADING,
         "result": "transcript shown",
     },
+}
+
+# /depth (12-16: TJ's DAv3 Mac bug showed on a page like it): the first sample picture, then the page's own button. Done = a depth map with a real spread
+# (a broken one came out flat or NaN). Whether it LOOKS right is for a picture: --shot.
+PAGES["depth"] = {
+    "steps": [(_enabled("button.sample-btn"), _click("button.sample-btn")), (_enabled(".run-btn"), _click(".run-btn"))],
+    "optional_last_step": True,
+    "text": "((q('.model-progress') || {}).innerText || '') + ' | ' + ((q('.status-message') || {}).textContent || '')",
+    "bar": "q('.mp-fill') ? q('.mp-fill').style.width : null",
+    "error": "/error|failed/i.test((q('.status-message') || {}).textContent || '') ? q('.status-message').textContent : null",
+    "running": MODEL_LOADING,
+    "done": "parseFloat(((q('.depth-stat:nth-child(3)') || {}).textContent || '').replace(/[^0-9.]/g, '')) > 0.1",
+    "info": "[...document.querySelectorAll('.depth-stat')].map(e => e.textContent).join(' / ')",
+    "loading": MODEL_LOADING,
+    "result": "depth map shown",
+}
+# /snake: train the head, which ends with an evaluation; done = the page's own "Head ready" line with a mean score above 5 (a broken policy dies at once)
+PAGES["snake"] = {
+    "steps": [(_enabled(".ctrl-row .run-btn:last-of-type") + " && /train/i.test(document.querySelector('.ctrl-row').textContent) && /ready|cached/i.test((document.querySelector('.snake-status') || {}).textContent || '')",
+               "([...document.querySelectorAll('.ctrl-row .run-btn')].find(b => /train/i.test(b.textContent)).click(), 1)")],
+    "text": "(q('.snake-status') || {}).textContent || ''",
+    "bar": "null",
+    "error": "/failed|no .* device/i.test((q('.snake-status') || {}).textContent || '') ? q('.snake-status').textContent : null",
+    "running": "/training/i.test((q('.snake-status') || {}).textContent || '')",
+    "done": "parseFloat((/Eval mean score ([0-9.]+)/.exec((q('.snake-status') || {}).textContent || '') || [0, 0])[1]) > 5",
+    "info": "(q('.snake-status') || {}).textContent || ''",
+    "loading": "true",
+    "result": "head trained",
 }
 
 PAGES["image-to-3d"] = dict(PAGES["text-to-3d"], optional_last_step=False, steps=[
@@ -322,6 +350,10 @@ async def session(args, page, log, state, clear_first, kill_after_gb):
                 if kill_after_gb and down >= kill_after_gb * 1e9:
                     chrome.kill(); killed = True; verdict = f"killed at {down / 1e9:.2f} GB requested"; break
             if not killed:
+                if args.shot:
+                    shot = await cdp.call("Page.captureScreenshot", format="png", captureBeyondViewport=True)
+                    with open(args.shot, "wb") as f: f.write(base64.b64decode(shot["data"]))
+                    print("screenshot:", args.shot, flush=True)
                 if not args.keep: print("storage after the run:", await cdp.eval(CLEAR), flush=True)
                 try: await cdp.call("Browser.close")
                 except Exception: pass
@@ -386,6 +418,7 @@ def main(default_page=None):
     ap.add_argument("--need-gb", type=float, default=40, help="free space the profile's drive must have")
     ap.add_argument("--slack-mb", type=float, default=400, help="bytes allowed beyond a file's size: one part (128 MiB) plus the segments in flight, twice")
     ap.add_argument("--kill-after-gb", type=float, default=0, help="end Chrome the hard way once this many GB were requested, then run again on the same profile")
+    ap.add_argument("--shot", default="", help="write a PNG of the page at the end of the run (is the result RIGHT, not just there)")
     ap.add_argument("--setup", default="", help="JavaScript run before the first step (select a model, a size)")
     ap.add_argument("--keep", action="store_true", help="leave the site's storage as the run left it"); ap.add_argument("--reuse", action="store_true", help="start from the storage as it is")
     sys.exit(asyncio.run(run(ap.parse_args())))

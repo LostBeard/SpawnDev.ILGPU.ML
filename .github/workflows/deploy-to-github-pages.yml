@@ -63,6 +63,14 @@ jobs:
     - name: copy index.html to 404.html
       run: cp publish/wwwroot/index.html publish/wwwroot/404.html
 
+    # a direct link to a page (/depth) came back as GitHub Pages' 404 status with the app in its body: it worked, but logged errors and search engines skip it.
+    # Pages serves /depth from depth.html with status 200, so every parameterless @page route gets a copy of index.html
+    - name: Give every page route its own html file
+      run: |
+        grep -rhoE '^@page "/[a-z0-9-]+"' SpawnDev.ILGPU.ML.Demo --include=*.razor | sed -E 's#.*"/([a-z0-9-]+)"#\1#' | sort -u | grep -v '^not-found$' | while read -r route; do
+          cp publish/wwwroot/index.html "publish/wwwroot/$route.html"; echo "$route.html"
+        done
+
     # add .nojekyll file to tell GitHub pages to not treat this as a Jekyll project. (Allow files and folders starting with an underscore)
     - name: Add .nojekyll file
       run: touch publish/wwwroot/.nojekyll      

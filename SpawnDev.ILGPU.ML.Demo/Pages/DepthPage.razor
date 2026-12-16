@@ -41,9 +41,9 @@
                            AfterCanvasReady="OnAfterCanvasReady" />
 
         <div class="depth-stats">
-            <span class="depth-stat">Min depth: @_minDepth.ToString("F3")</span>
-            <span class="depth-stat">Max depth: @_maxDepth.ToString("F3")</span>
-            <span class="depth-stat">Range: @((_maxDepth - _minDepth).ToString("F3"))</span>
+            <span class="depth-stat">Min depth: @_gpuRawMinDepth.ToString("F3")</span>
+            <span class="depth-stat">Max depth: @_gpuRawMaxDepth.ToString("F3")</span>
+            <span class="depth-stat">Range: @((_gpuRawMaxDepth - _gpuRawMinDepth).ToString("F3"))</span>
         </div>
 
         <div class="result-actions">
@@ -161,8 +161,6 @@
     private bool _isModelLoaded;
     private double _modelProgress;
     private double _inferenceMs;
-    private float _minDepth;
-    private float _maxDepth;
     private int _depthWidth;
     private int _depthHeight;
     /// <summary>Set once inference has produced a depth result so the BeforeAfterSlider
