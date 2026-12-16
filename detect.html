@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <script>
+        var path = window.location.pathname.split('/');
+        // If hostname contains github.io AND we aren't at the root, use the subfolder
+        var isGitHubPages = window.location.hostname.includes('github.io');
+        var baseHref = (isGitHubPages && path[1] === 'SpawnDev.ILGPU.ML') ? '/SpawnDev.ILGPU.ML/' : '/';
+        document.write('<base href="' + baseHref + '" />');
+    </script>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="GPU-accelerated neural network inference for .NET. 71 ONNX operators, 6 backends (WebGPU, CUDA, OpenCL, WebGL, Wasm, CPU), runs entirely in your browser. No server, no cloud." />
+    <meta property="og:title" content="SpawnDev.ILGPU.ML — Neural Network Inference for .NET" />
+    <meta property="og:description" content="GPU-accelerated ML inference in C#. Style transfer, image classification, super resolution — all running in your browser via WebGPU. No server needed." />
+    <meta property="og:type" content="website" />
+    <title>SpawnDev.ILGPU.ML</title>
+    <link href="_framework/dotnet.oxp2uihuas.js" rel="preload" as="script" fetchpriority="high" crossorigin="anonymous" integrity="sha256-zOVns3CvyOwI4Gy3NTR/QE3riWYwoRUKno08iC1po+4=" />
+    <link rel="stylesheet" href="lib/bootstrap/dist/css/bootstrap.min.css" />
+    <link rel="stylesheet" href="css/app.css" />
+    <link rel="icon" type="image/png" href="favicon.png" />
+    <link href="SpawnDev.ILGPU.ML.Demo.styles.css" rel="stylesheet" />
+    <script type="importmap">{
+  "imports": {
+    "./_framework/blazor.webassembly.js": "./_framework/blazor.webassembly.sqtsbfbg9z.js",
+    "./_framework/dotnet.native.js": "./_framework/dotnet.native.u25vl19xup.js",
+    "./_framework/dotnet.js": "./_framework/dotnet.oxp2uihuas.js",
+    "./_framework/dotnet.runtime.js": "./_framework/dotnet.runtime.l54crp4aof.js"
+  },
+  "scopes": {},
+  "integrity": {
+    "./_framework/blazor.webassembly.js": "sha256-bENDTeVDygKcWY0OWLqeiW3G77gsr9+HwOycG+C0gYA=",
+    "./_framework/blazor.webassembly.sqtsbfbg9z.js": "sha256-bENDTeVDygKcWY0OWLqeiW3G77gsr9+HwOycG+C0gYA=",
+    "./_framework/dotnet.js": "sha256-zOVns3CvyOwI4Gy3NTR/QE3riWYwoRUKno08iC1po+4=",
+    "./_framework/dotnet.native.js": "sha256-iitFRB+OOKvwRfOYFVycMPVeEv+lxXasIPVZ9PD3XAo=",
+    "./_framework/dotnet.native.u25vl19xup.js": "sha256-iitFRB+OOKvwRfOYFVycMPVeEv+lxXasIPVZ9PD3XAo=",
+    "./_framework/dotnet.oxp2uihuas.js": "sha256-zOVns3CvyOwI4Gy3NTR/QE3riWYwoRUKno08iC1po+4=",
+    "./_framework/dotnet.runtime.js": "sha256-CV91s0qrgeRX6YQJtZMc3TAjlZUHYJFvXPEmv2nIgjE=",
+    "./_framework/dotnet.runtime.l54crp4aof.js": "sha256-CV91s0qrgeRX6YQJtZMc3TAjlZUHYJFvXPEmv2nIgjE="
+  }
+}</script>
+</head>
+
+<body>
+    <div id="app">
+        <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1rem;">
+            <svg class="loading-progress">
+                <circle r="40%" cx="50%" cy="50%" />
+                <circle r="40%" cx="50%" cy="50%" />
+            </svg>
+            <div class="loading-progress-text"></div>
+            <div style="color:#64748b;font-size:0.85rem;margin-top:0.5rem;">SpawnDev.ILGPU.ML</div>
+            <div style="color:#475569;font-size:0.75rem;">GPU-accelerated ML inference for .NET</div>
+        </div>
+    </div>
+
+    <div id="blazor-error-ui">
+        An unhandled error has occurred.
+        <a href="." class="reload">Reload</a>
+        <span class="dismiss">🗙</span>
+    </div>
+    <!-- Registers SW (COI headers). ?v= busts GH Pages/Fastly cache when the SW body changes.
+         5.2.27: unregister-all + arrayBuffer wrap (5.2.26 bypass alone left old SW controlling). -->
+    <script src="blazor-coi-serviceworker.js?v=5.2.31"></script>
+    <script src="js/glb-viewer.js"></script>
+    <script src="js/video-player.js"></script>
+    <script src="_framework/blazor.webassembly.sqtsbfbg9z.js" autostart="false"></script>
+    <script>
+        // GitHub Pages serves files exactly as stored and its branch refuses files over 100 MB: the AOT runtime (dotnet.native.wasm, ~130 MB)
+        // ships there only as its precompressed .gz copy (~37 MB). Off localhost, every boot resource except the JS modules is fetched as .gz
+        // and inflated by the browser's own DecompressionStream (native, streaming), which is also ~3.5x less to download than the raw files.
+        // (standalone blazor.webassembly.js takes loadBootResource at the top level; the webAssembly: {} nesting is blazor.web.js)
+        Blazor.start({
+            loadBootResource: function (type, name, defaultUri, integrity) {
+                if (type === 'dotnetjs' || type === 'configuration' || type === 'manifest' || location.hostname === 'localhost' || typeof DecompressionStream === 'undefined')
+                    return null;
+                return (async function () {
+                    const r = await fetch(defaultUri + '.gz');
+                    if (!r.ok) return fetch(defaultUri);                       // no compressed copy: the original
+                    const contentType = type === 'dotnetwasm' ? 'application/wasm' : 'application/octet-stream';
+                    // a server that already sent it with Content-Encoding: gzip had the browser inflate it
+                    const body = r.headers.get('content-encoding') ? r.body : r.body.pipeThrough(new DecompressionStream('gzip'));
+                    return new Response(body, { headers: { 'content-type': contentType } });
+                })();
+            }
+        });
+    </script>
+</body>
+
+</html>
