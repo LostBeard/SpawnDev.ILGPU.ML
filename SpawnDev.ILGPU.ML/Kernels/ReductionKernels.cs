@@ -27,6 +27,7 @@ public class ReductionKernels : IDisposable
     /// </remarks>
     public void Dispose()
     {
+        _chunked.Dispose();
         _maxPartials?.Dispose(); _maxPartials = null;
         _minPartials?.Dispose(); _minPartials = null;
     }
@@ -104,7 +105,8 @@ public class ReductionKernels : IDisposable
         partials[idx] = m;
     }
 
-    public ReductionKernels(Accelerator accelerator) => _accelerator = accelerator;
+    public ReductionKernels(Accelerator accelerator) { _accelerator = accelerator; _chunked = new WebGLChunkedReduce(accelerator); }
+    private readonly WebGLChunkedReduce _chunked;   // WebGL, long axes
 
     private static void ReduceSumImpl(Index1D idx,
         ArrayView1D<float, Stride1D.Dense> input,
@@ -175,6 +177,7 @@ public class ReductionKernels : IDisposable
         int outerSize, int reduceSize, int innerSize)
     {
         EnsureLoaded();
+        if (_chunked.TryReduce(input, output, outerSize, reduceSize, innerSize, WebGLChunkedReduce.Sum)) return;
         _reduceSumKernel!(outerSize * innerSize, input, output, outerSize, reduceSize, innerSize);
     }
 
@@ -183,6 +186,7 @@ public class ReductionKernels : IDisposable
         int outerSize, int reduceSize, int innerSize)
     {
         EnsureLoaded();
+        if (_chunked.TryReduce(input, output, outerSize, reduceSize, innerSize, WebGLChunkedReduce.Sum, 1f / reduceSize)) return;
         _reduceMeanKernel!(outerSize * innerSize, input, output, outerSize, reduceSize, innerSize);
     }
 
@@ -191,6 +195,7 @@ public class ReductionKernels : IDisposable
         int outerSize, int reduceSize, int innerSize)
     {
         EnsureLoaded();
+        if (_chunked.TryReduce(input, output, outerSize, reduceSize, innerSize, WebGLChunkedReduce.Max)) return;
         // Whole-tensor reduction: one output element means one thread, which is the pathological case
         // this class's own summary warns about. Split it.
         if (outerSize * innerSize == 1 && reduceSize >= TwoStageThreshold)
@@ -208,6 +213,7 @@ public class ReductionKernels : IDisposable
         int outerSize, int reduceSize, int innerSize)
     {
         EnsureLoaded();
+        if (_chunked.TryReduce(input, output, outerSize, reduceSize, innerSize, WebGLChunkedReduce.Min)) return;
         if (outerSize * innerSize == 1 && reduceSize >= TwoStageThreshold)
         {
             var partials = _minPartials!.View;
@@ -241,6 +247,7 @@ public class ReductionKernels : IDisposable
         ArrayView1D<float, Stride1D.Dense> output,
         int outerSize, int reduceSize, int innerSize)
     {
+        if (_chunked.TryReduce(input, output, outerSize, reduceSize, innerSize, WebGLChunkedReduce.Prod)) return;
         _reduceProdKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
             int, int, int>(ReduceProdImpl);

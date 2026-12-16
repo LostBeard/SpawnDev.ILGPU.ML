@@ -511,6 +511,12 @@ public class FusedAttentionKernel : IDisposable
             return;
         }
 
+        if (EnableWebGLScoredAttention && _accelerator.AcceleratorType == AcceleratorType.WebGL && (long)seqKV * headDim >= WebGLScoredMinLoop)
+        {
+            ForwardScoredWebGL(Q, K, V, output, sinksView, paramsView, nHeads * seqQ, seqKV, headDim);
+            return;
+        }
+
         if (!_stridedKernels.TryGetValue(typeof(T), out var k))
             _stridedKernels[typeof(T)] = k = _accelerator.LoadAutoGroupedStreamKernel<Index1D,
                 ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>,
@@ -521,6 +527,103 @@ public class FusedAttentionKernel : IDisposable
             ArrayView1D<T, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>)k)(
             nHeads * seqQ * headDim, Q, K, V, output, sinksView, paramsView);
+    }
+
+    // --- WebGL: the scores once, then the softmax, then the sum over V ---
+    // FusedAttentionStridedImpl gives every output ELEMENT a thread that recomputes the query's D-wide dot with every key: O(SQ * SKV * D^2) and SKV * D
+    // iterations a thread. WebGL has neither shared memory nor scattered stores, so it was the only backend left on it. 12-16 (TJ, an Apple GPU; found by
+    // ILGPU's WebGL canary): Depth Anything's 1370 x 64 loops are silently aborted by Apple's driver, after which every draw in the page returns zeros.
+    // In passes with one store a thread: scores[query, key] (D iterations), max and 1 / sum per query (SKV), output (SKV).
+    /// <summary>A/B and tests: false keeps WebGL on the per-element kernel.</summary>
+    public static bool EnableWebGLScoredAttention = true;
+    private const int WebGLScoredMinLoop = 2048;         // keys x head width: below it one per-element pass is short enough and cheaper than three
+    private const int WebGLScoredChunk = 1 << 20;        // scores (threads) a draw; more queries than fit run in chunks
+    private readonly Dictionary<Type, object> _scoreKernels = new(), _scoredOutKernels = new();
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int>? _scoreStats;
+    private MemoryBuffer1D<float, Stride1D.Dense>? _scores, _scoreMax, _scoreInvSum;
+    private readonly List<MemoryBuffer1D<float, Stride1D.Dense>> _retiredScores = new();
+
+    private ArrayView1D<float, Stride1D.Dense> ScoreScratch(ref MemoryBuffer1D<float, Stride1D.Dense>? buf, int length)
+    {
+        if (buf == null || buf.Length < length)
+        {
+            if (buf != null) _retiredScores.Add(buf);   // queued work may still read it: freed with the kernel
+            buf = _accelerator.Allocate1D<float>(length);
+        }
+        return buf.View.SubView(0, length);
+    }
+
+    private void ForwardScoredWebGL<T>(ArrayView1D<float, Stride1D.Dense> Q, ArrayView1D<T, Stride1D.Dense> K, ArrayView1D<T, Stride1D.Dense> V, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> sinks, ArrayView1D<int, Stride1D.Dense> p, int queries, int seqKV, int headDim)
+        where T : unmanaged, INumber<T>
+    {
+        if (!_scoreKernels.TryGetValue(typeof(T), out var sk))
+            _scoreKernels[typeof(T)] = sk = _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int>(AttentionScoresImpl<T>);
+        if (!_scoredOutKernels.TryGetValue(typeof(T), out var ok))
+            _scoredOutKernels[typeof(T)] = ok = _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int>(AttentionFromScoresImpl<T>);
+        _scoreStats ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int>(AttentionScoreStatsImpl);
+        var scoresOf = (Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int>)sk;
+        var outputOf = (Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int>)ok;
+        int chunk = Math.Clamp(WebGLScoredChunk / seqKV, 1, queries);
+        for (int q0 = 0; q0 < queries; q0 += chunk)
+        {
+            int n = Math.Min(chunk, queries - q0);
+            var scores = ScoreScratch(ref _scores, n * seqKV);
+            var max = ScoreScratch(ref _scoreMax, n);
+            var invSum = ScoreScratch(ref _scoreInvSum, n);
+            scoresOf(n * seqKV, Q, K, scores, p, q0);
+            _scoreStats(n, scores, sinks, max, invSum, p, q0);
+            outputOf(n * headDim, scores, max, invSum, V, output.SubView((long)q0 * headDim, (long)n * headDim), p, q0);
+        }
+    }
+
+    /// <summary>scores[(query - q0) * SKV + kv]: the scaled dot, -1e30 where masked. Queries count in OUTPUT order (p[11]).</summary>
+    private static void AttentionScoresImpl<T>(Index1D i, ArrayView1D<float, Stride1D.Dense> Q, ArrayView1D<T, Stride1D.Dense> K, ArrayView1D<float, Stride1D.Dense> scores, ArrayView1D<int, Stride1D.Dense> p, int q0)
+        where T : unmanaged, INumber<T>
+    {
+        int BH = p[0], SQ = p[1], SKV = p[2], D = p[3];
+        int query = q0 + i / SKV, kv = i % SKV;
+        int seqMajor = p[11];
+        int bh = seqMajor == 1 ? query % BH : query / SQ;
+        int sq = seqMajor == 1 ? query / BH : query % SQ;
+        int qBase = p[12] == 1 ? (sq * BH + bh) * D : (bh * SQ + sq) * D;
+        int kvHeadStride = p[13] == 1 ? D : p[10];
+        int kvTokenStride = p[13] == 1 ? (BH / p[8]) * D : D;
+        int kBase = (bh / p[8]) * kvHeadStride + kv * kvTokenStride;
+        float dot = 0f;
+        for (int dd = 0; dd < D; dd++)
+            dot = float.MultiplyAddEstimate(Q[qBase + dd], PrecisionConvert.ConvertToSingle(K[kBase + dd]), dot);
+        int qPos = p[7] + sq;
+        int valid = (1 - (p[5] & ((qPos - kv) >> 31) & 1)) & ((qPos - p[6] - kv) >> 31) & 1;
+        scores[i] = dot * Interop.IntAsFloat((uint)p[4]) * valid + -1e30f * (1 - valid);
+    }
+
+    private static void AttentionScoreStatsImpl(Index1D q, ArrayView1D<float, Stride1D.Dense> scores, ArrayView1D<float, Stride1D.Dense> sinks, ArrayView1D<float, Stride1D.Dense> max, ArrayView1D<float, Stride1D.Dense> invSum, ArrayView1D<int, Stride1D.Dense> p, int q0)
+    {
+        int BH = p[0], SQ = p[1], SKV = p[2], sinkCount = p[9];
+        int query = q0 + q, bh = p[11] == 1 ? query % BH : query / SQ, at = q * SKV;
+        float m = -1e10f;
+        for (int kv = 0; kv < SKV; kv++) m = MathF.Max(m, scores[at + kv]);
+        float sink = 0f;
+        if (sinkCount > 0) { sink = sinks[bh % sinkCount]; m = MathF.Max(m, sink); }
+        float sum = 0f;
+        for (int kv = 0; kv < SKV; kv++) sum += IntrinsicMath.Fast.Exp(scores[at + kv] - m);
+        if (sinkCount > 0) sum += IntrinsicMath.Fast.Exp(sink - m);
+        max[q] = m;
+        invSum[q] = 1f / (sum + 1e-10f);
+    }
+
+    private static void AttentionFromScoresImpl<T>(Index1D idx, ArrayView1D<float, Stride1D.Dense> scores, ArrayView1D<float, Stride1D.Dense> max, ArrayView1D<float, Stride1D.Dense> invSum, ArrayView1D<T, Stride1D.Dense> V, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<int, Stride1D.Dense> p, int q0)
+        where T : unmanaged, INumber<T>
+    {
+        int BH = p[0], SQ = p[1], SKV = p[2], D = p[3];
+        int q = idx / D, d = idx % D, query = q0 + q;
+        int bh = p[11] == 1 ? query % BH : query / SQ;
+        int kvTokenStride = p[13] == 1 ? (BH / p[8]) * D : D;
+        int vBase = (bh / p[8]) * (p[13] == 1 ? D : p[10]) + d, at = q * SKV;
+        float m = max[q], sum = 0f;
+        for (int kv = 0; kv < SKV; kv++)
+            sum = float.MultiplyAddEstimate(IntrinsicMath.Fast.Exp(scores[at + kv] - m), PrecisionConvert.ConvertToSingle(V[vBase + kv * kvTokenStride]), sum);
+        output[idx] = sum * invSum[q];
     }
 
     /// <summary>
@@ -1823,6 +1926,10 @@ public class FusedAttentionKernel : IDisposable
         _retiredCaptureSlots.Clear();
         _dummySinks?.Dispose();
         _dummySinks = null;
+        foreach (var buf in _retiredScores) { try { buf.Dispose(); } catch { } }
+        _retiredScores.Clear();
+        _scores?.Dispose(); _scoreMax?.Dispose(); _scoreInvSum?.Dispose();
+        _scores = _scoreMax = _scoreInvSum = null;
         _splitScratch?.Dispose();
         _splitScratch = null;
         foreach (var buf in _retiredSplitScratch) { try { buf.Dispose(); } catch { } }

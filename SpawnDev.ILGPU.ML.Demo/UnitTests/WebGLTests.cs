@@ -21,6 +21,7 @@ namespace SpawnDev.ILGPU.ML.Demo.UnitTests
             _http = http;
         }
 
+        private static bool _hadWebGL;
         protected override string BackendName => "WebGL";
 
         protected override System.Net.Http.HttpClient? GetHttpClient() => _http;
@@ -31,8 +32,12 @@ namespace SpawnDev.ILGPU.ML.Demo.UnitTests
             await builder.WebGL();
             var context = builder.ToContext();
             var devices = context.GetWebGLDevices();
+            // Chrome stops giving a page WebGL contexts after a few GPU resets (12-16, an Apple GPU: 1,199 tests then read as "not supported" and the run
+            // looked mostly fine). WebGL that was here and is gone is a failure, not a missing feature.
+            if (devices.Count == 0 && _hadWebGL) throw new Exception("WebGL was available earlier in this page and is gone: an earlier test broke it");
             if (devices.Count == 0)
                 throw new UnsupportedTestException("No WebGL2 devices found");
+            _hadWebGL = true;
             var accelerator = devices[0].CreateAccelerator(context);
             return (context, accelerator);
         }

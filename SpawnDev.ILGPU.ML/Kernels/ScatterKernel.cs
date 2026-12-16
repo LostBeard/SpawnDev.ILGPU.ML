@@ -143,7 +143,7 @@ public class ScatterKernel : IDisposable
         int e = idx - flatLeading * sliceSize;
 
         float value = output[idx];   // already a copy of `data`
-        for (int u = 0; u < numUpdates; u++)
+        for (int u = p[NDDimBase + MaxRank]; u < numUpdates; u++)   // this pass's updates: the last one to hit an element wins
         {
             int flatU = 0;
             int ok = 1;
@@ -166,14 +166,23 @@ public class ScatterKernel : IDisposable
         ArrayView1D<float, Stride1D.Dense> output,
         int[] dataShape, int indexDepth, int numUpdates, int sliceSize, int outputCount)
     {
-        var packed = new int[NDDimBase + MaxRank];
+        var packed = new int[NDDimBase + MaxRank + 1];   // the last: the first update of the pass
         packed[0] = indexDepth;
         packed[1] = sliceSize;
         packed[2] = numUpdates;
         for (int d = 0; d < indexDepth && d < MaxRank; d++)
             packed[NDDimBase + d] = d < dataShape.Length ? dataShape[d] : 1;
 
-        ScatterNDKernel(outputCount, indices, updates, output, RentParams(packed));
+        // Every output element walks every update. On WebGL in passes of a bounded length, in order (a later update still wins): Apple's driver silently aborts
+        // draws whose threads loop for long, and every draw after it returns zeros (12-16, ZipVoice, found by ILGPU's WebGL canary).
+        int step = _accelerator.AcceleratorType == AcceleratorType.WebGL ? Math.Max(1, 1024 / Math.Max(1, indexDepth)) : numUpdates;
+        for (int u0 = 0; u0 < numUpdates; u0 += step)
+        {
+            var pass = (int[])packed.Clone();
+            pass[NDDimBase + MaxRank] = u0;
+            pass[2] = Math.Min(u0 + step, numUpdates);
+            ScatterNDKernel(outputCount, indices, updates, output, RentParams(pass));
+        }
     }
 
     private ArrayView1D<int, Stride1D.Dense> RentParams(int[] packed)

@@ -1255,9 +1255,9 @@ public class ElementWiseKernels : IDisposable
         output[idx] = r;
     }
 
-    // `v < 0` is false for -0.0, which is exactly the case this operator exists to get right. Dividing is
-    // the branch-free test that survives ILGPU's transpilation to every backend: 1/-0.0 is -infinity.
-    private static bool IsNegative(float v) => v < 0f || (v == 0f && 1f / v < 0f);
+    // `v < 0` is false for -0.0, which is exactly the case this operator exists to get right. The sign BIT answers on every backend; the 1 / v < 0 this
+    // used to ask does not: Metal's fast math may take the reciprocal of either zero as +infinity (12-16, Apple GPU, WebGL: atan2(-0, -1) came out +pi).
+    private static bool IsNegative(float v) => (int)Interop.FloatAsInt(v) < 0;
 
     private static void MinImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> a, ArrayView1D<float, Stride1D.Dense> b, ArrayView1D<float, Stride1D.Dense> output)
     { output[idx] = a[idx] < b[idx] ? a[idx] : b[idx]; }

@@ -466,6 +466,77 @@ public class NormalizationKernels : IDisposable
         invStds[sliceIdx] = 1f / MathF.Sqrt(varSum / spatial + eps);
     }
 
+    // --- WebGL: the same two-pass statistics with no long loop in any thread ---
+    // 12-16 (TJ's benchmark on a Mac): InstanceNormMeanVarImpl at Style Transfer's first norm, 32 vertices looping 2 x 50,176 times, is silently aborted by
+    // Apple's driver (ANGLE over Metal): zeros, no GL error, and every later draw and shader compile in the page fails. ILGPU's WebGL canary named it. The
+    // cooperative form needs workgroups, which WebGL has not, so the slice is cut into chunks of ~sqrt(spatial): one thread a chunk, then one a slice over
+    // the chunks. No thread loops more than ~sqrt(spatial) times, and the partial sums are short, which float accumulation likes.
+    private static void InstanceNormChunkSumImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> partial, int spatial, int chunks, int chunk)
+    {
+        int slice = i / chunks, c = i - slice * chunks;
+        int start = c * chunk, count = IntrinsicMath.Min(chunk, spatial - start), at = slice * spatial + start;
+        float sum = 0f;
+        for (int k = 0; k < count; k++) sum += input[at + k];
+        partial[i] = sum;
+    }
+
+    private static void InstanceNormChunkMeanImpl(Index1D slice, ArrayView1D<float, Stride1D.Dense> partial, ArrayView1D<float, Stride1D.Dense> means, int spatial, int chunks)
+    {
+        float sum = 0f;
+        for (int c = 0; c < chunks; c++) sum += partial[slice * chunks + c];
+        means[slice] = sum / spatial;
+    }
+
+    private static void InstanceNormChunkSqDevImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> means, ArrayView1D<float, Stride1D.Dense> partial, int spatial, int chunks, int chunk)
+    {
+        int slice = i / chunks, c = i - slice * chunks;
+        int start = c * chunk, count = IntrinsicMath.Min(chunk, spatial - start), at = slice * spatial + start;
+        float mean = means[slice], sum = 0f;
+        for (int k = 0; k < count; k++)
+        {
+            float d = input[at + k] - mean;
+            sum = float.MultiplyAddEstimate(d, d, sum);
+        }
+        partial[i] = sum;
+    }
+
+    private static void InstanceNormChunkInvStdImpl(Index1D slice, ArrayView1D<float, Stride1D.Dense> partial, ArrayView1D<float, Stride1D.Dense> invStds, int spatial, int chunks, float eps)
+    {
+        float sum = 0f;
+        for (int c = 0; c < chunks; c++) sum += partial[slice * chunks + c];
+        invStds[slice] = 1f / MathF.Sqrt(sum / spatial + eps);
+    }
+
+    /// <summary>The longest slice one WebGL thread reduces alone; longer ones are cut into chunks.</summary>
+    internal const int WebGLSerialSliceMax = 1024;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>? _chunkSum;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _chunkMean;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>? _chunkSqDev;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, float>? _chunkInvStd;
+    private MemoryBuffer1D<float, Stride1D.Dense>? _chunkPartials;
+
+    private bool TryChunkedInstanceNormStats(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> means, ArrayView1D<float, Stride1D.Dense> invStds, int numSlices, int spatial, float epsilon)
+    {
+        if (spatial <= WebGLSerialSliceMax) return false;
+        int chunk = (int)Math.Ceiling(Math.Sqrt(spatial)), chunks = (spatial + chunk - 1) / chunk;
+        int total = checked(numSlices * chunks);
+        if (_chunkPartials == null || _chunkPartials.Length < total)
+        {
+            if (_chunkPartials != null) _allTempBufs.Add(_chunkPartials);   // queued work may still read it: freed with the kernels
+            _chunkPartials = _accelerator.Allocate1D<float>(total);
+        }
+        var partial = _chunkPartials.View.SubView(0, total);
+        _chunkSum ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(InstanceNormChunkSumImpl);
+        _chunkMean ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(InstanceNormChunkMeanImpl);
+        _chunkSqDev ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(InstanceNormChunkSqDevImpl);
+        _chunkInvStd ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, float>(InstanceNormChunkInvStdImpl);
+        _chunkSum(total, input, partial, spatial, chunks, chunk);
+        _chunkMean(numSlices, partial, means, spatial, chunks);
+        _chunkSqDev(total, input, means, partial, spatial, chunks, chunk);
+        _chunkInvStd(numSlices, partial, invStds, spatial, chunks, epsilon);
+        return true;
+    }
+
     /// <summary>
     /// InstanceNorm Pass 1, COOPERATIVE: one GROUP per (N,C) slice instead of one THREAD, with the T threads
     /// splitting the spatial loop between them and combining through shared memory. Same two-pass math and same
@@ -863,6 +934,7 @@ public class NormalizationKernels : IDisposable
         ArrayView1D<float, Stride1D.Dense> means, ArrayView1D<float, Stride1D.Dense> invStds,
         int numSlices, int spatial, float epsilon)
     {
+        if (_accelerator.AcceleratorType == AcceleratorType.WebGL) return TryChunkedInstanceNormStats(input, means, invStds, numSlices, spatial, epsilon);
         if (!CoopStatsApplies(numSlices, spatial, out int T)) return false;
         _instanceNormMeanVarCoopKernel ??= _accelerator.LoadStreamKernel<
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
@@ -1196,6 +1268,8 @@ public class NormalizationKernels : IDisposable
     {
         foreach (var b in _allTempBufs) try { b.Dispose(); } catch { }
         _allTempBufs.Clear();
+        try { _chunkPartials?.Dispose(); } catch { }
+        _chunkPartials = null;
         for (var i = 0; i < StatsRingSize; i++)
         {
             try { _statsMeansRing[i]?.Dispose(); } catch { }

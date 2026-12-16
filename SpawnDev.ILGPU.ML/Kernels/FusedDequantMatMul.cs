@@ -841,6 +841,11 @@ public class FusedDequantMatMul : IDisposable
         // All backends read bytes from packed int words (see class doc). The upload
         // must be padded to a 4-byte multiple or the tail bytes vanish in the Cast.
         var intView = weightQuant.Cast<byte, int>();
+        if (_accelerator.AcceleratorType == AcceleratorType.WebGL && K > WebGLSerialKMax)
+        {
+            ForwardChunkedWebGL(input, intView, output, M, K, N, type switch { GGMLType.F16 => 7, GGMLType.BF16 => 8, _ => TypeCode(type) });
+            return;
+        }
 
         // F16 / BF16 (two bytes a value): one row to eight on ForwardRows' kernel, more on the tiled GEMM, WebGL on the per-element kernel; all through DecodeOf
         if (type is GGMLType.F16 or GGMLType.BF16)
@@ -3995,6 +4000,84 @@ public class FusedDequantMatMul : IDisposable
 
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>? _perElementOf;
 
+    // --- WebGL, long rows: no thread walks a whole row ---
+    // Every per-element kernel here gives an output one thread that decodes and sums K weights, several texel fetches each. WebGL has no shared memory to
+    // split that with, and Apple's driver silently aborts such draws once they are long (12-16: a 4,864-wide MLP projection, found by ILGPU's WebGL canary;
+    // every later draw in the page then returned zeros). Partial sums of WebGLKChunk weights first, then one thread an output over its partials.
+    /// <summary>The longest row (weights) one WebGL thread decodes and sums alone.</summary>
+    internal const int WebGLSerialKMax = 1024;
+    private const int WebGLKChunk = 512;
+    /// <summary>
+    /// Partial sums (threads) a draw; bounds the scratch, not a known GPU limit. One draw of 589,824 threads broke an Apple GPU's context once, after two
+    /// identical ones passed (12-16, run 174, dispatch 633 of a long-lived context). Unexplained: Data ran the same shader at that size 72 times, and a
+    /// simpler one at 1,048,576 threads, without a break, in fresh contexts. ILGPU 5.4.79 reports such a break by the kernel's name.
+    /// </summary>
+    private const int WebGLPartialsMax = 1 << 20;
+    private readonly Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>?[] _glPartial = new Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>?[10];   // by TypeCode
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>? _glCombine;
+    private MemoryBuffer1D<float, Stride1D.Dense>? _glPartials;
+    private readonly List<MemoryBuffer1D<float, Stride1D.Dense>> _retiredGlPartials = new();
+
+    private void ForwardChunkedWebGL(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, int code)
+    {
+        int parts = (K + WebGLKChunk - 1) / WebGLKChunk;
+        int total = M * N, batch = Math.Clamp(WebGLPartialsMax / parts, 1, total);   // outputs a draw
+        int need = batch * parts;
+        if (_glPartials == null || _glPartials.Length < need)
+        {
+            if (_glPartials != null) _retiredGlPartials.Add(_glPartials);   // queued work may still read it: freed with the kernels
+            _glPartials = _accelerator.Allocate1D<float>(need);
+        }
+        var partialOf = _glPartial[code] ??= code switch
+        {
+            0 => LoadPartial<RowQ8_0>(), 1 => LoadPartial<RowQ4_0>(), 2 => LoadPartial<RowQ4_1>(), 3 => LoadPartial<RowQ5_0>(), 4 => LoadPartial<RowQ4K>(),
+            5 => LoadPartial<RowQ6K>(), 7 => LoadPartial<RowF16>(), 8 => LoadPartial<RowBF16>(), 9 => LoadPartial<RowQ8_0G>(), _ => LoadPartial<RowMXFP4>(),
+        };
+        _glCombine ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(CombinePartialsImpl);
+        for (int o0 = 0; o0 < total; o0 += batch)
+        {
+            int n = Math.Min(batch, total - o0);
+            var partials = _glPartials.View.SubView(0, n * parts);
+            partialOf(n * parts, input, w, partials, o0, K, N);
+            _glCombine(n, partials, output.SubView(o0, n), parts);
+        }
+        LastGemmKernel = "webgl-chunked";
+    }
+
+    // One kernel a format: with DecodeOf's switch inside the loop all ten decoders sat in one 101 KB shader, slow to compile. It runs no faster for it
+    // (MEASURED on an Apple M6, 12-16, Data: a constant format against the run-time switch, 59 vs 59 to 299 vs 299 ms: Metal does not flatten the switch).
+    private interface IRowFormat { static abstract int Code { get; } static abstract float Decode(ArrayView1D<int, Stride1D.Dense> w, int rowBase, int k); }
+    private struct RowQ8_0 : IRowFormat { public static int Code => 0; public static float Decode(ArrayView1D<int, Stride1D.Dense> w, int r, int k) => DecodeQ8_0Element(w, r, k); }
+    private struct RowQ4_0 : IRowFormat { public static int Code => 1; public static float Decode(ArrayView1D<int, Stride1D.Dense> w, int r, int k) => DecodeQ4_0Element(w, r, k); }
+    private struct RowQ4_1 : IRowFormat { public static int Code => 2; public static float Decode(ArrayView1D<int, Stride1D.Dense> w, int r, int k) => DecodeQ4_1Element(w, r, k); }
+    private struct RowQ5_0 : IRowFormat { public static int Code => 3; public static float Decode(ArrayView1D<int, Stride1D.Dense> w, int r, int k) => DecodeQ5_0Element(w, r, k); }
+    private struct RowQ4K : IRowFormat { public static int Code => 4; public static float Decode(ArrayView1D<int, Stride1D.Dense> w, int r, int k) => DecodeQ4KElement(w, r, k); }
+    private struct RowQ6K : IRowFormat { public static int Code => 5; public static float Decode(ArrayView1D<int, Stride1D.Dense> w, int r, int k) => DecodeQ6KElement(w, r, k); }
+    private struct RowMXFP4 : IRowFormat { public static int Code => 6; public static float Decode(ArrayView1D<int, Stride1D.Dense> w, int r, int k) => DecodeMXFP4Element(w, r, k); }
+    private struct RowF16 : IRowFormat { public static int Code => 7; public static float Decode(ArrayView1D<int, Stride1D.Dense> w, int r, int k) => DecodeF16Element(w, r, k); }
+    private struct RowBF16 : IRowFormat { public static int Code => 8; public static float Decode(ArrayView1D<int, Stride1D.Dense> w, int r, int k) => DecodeBF16Element(w, r, k); }
+    private struct RowQ8_0G : IRowFormat { public static int Code => 9; public static float Decode(ArrayView1D<int, Stride1D.Dense> w, int r, int k) => DecodeQ8_0GElement(w, r, k); }
+
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int> LoadPartial<TRow>() where TRow : struct, IRowFormat
+        => _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(PartialRowOfImpl<TRow>);
+
+    private static void PartialRowOfImpl<TRow>(Index1D idx, ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<float, Stride1D.Dense> partials, int o0, int K, int N) where TRow : struct, IRowFormat
+    {
+        int parts = (K + WebGLKChunk - 1) / WebGLKChunk;
+        int o = o0 + idx / parts, k0 = (idx % parts) * WebGLKChunk, k1 = IntrinsicMath.Min(k0 + WebGLKChunk, K);
+        int row = (o / N) * K, rowBase = (o % N) * RowBytesOf(TRow.Code, K);
+        float sum = 0f;
+        for (int k = k0; k < k1; k++) sum = float.MultiplyAddEstimate(input[row + k], TRow.Decode(w, rowBase, k), sum);
+        partials[idx] = sum;
+    }
+
+    private static void CombinePartialsImpl(Index1D o, ArrayView1D<float, Stride1D.Dense> partials, ArrayView1D<float, Stride1D.Dense> output, int parts)
+    {
+        float sum = 0f;
+        for (int i = 0; i < parts; i++) sum += partials[o * parts + i];
+        output[o] = sum;
+    }
+
     // a thread per output, any type through DecodeOf (F16 / BF16 on WebGL: no shared memory)
     private static void PerElementOfImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<float, Stride1D.Dense> output,
         int M, int K, int N, int code)
@@ -4579,6 +4662,9 @@ public class FusedDequantMatMul : IDisposable
 
     public void Dispose()
     {
+        _glPartials?.Dispose(); _glPartials = null;
+        foreach (var buf in _retiredGlPartials) { try { buf.Dispose(); } catch { } }
+        _retiredGlPartials.Clear();
         _scratchA16?.Dispose(); _scratchA16 = null;
         _scratchW16?.Dispose(); _scratchW16 = null;
         _repackQ8GTemp?.Dispose(); _repackQ8GTemp = null;

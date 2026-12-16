@@ -918,6 +918,8 @@ public partial class Conv2DKernel : IDisposable
 
         try
         {
+            if (TryWebGLChunked(input, weight, bias, output, totalOutputElements, inC, inH, inW, outC, kH, kW, stride, strideW, padTop, padLeft, outH, outW,
+                dilationH, dilationW, activation)) return;
             Conv2dKernel(totalOutputElements, input, weight, bias, output,
                 inC, inH, inW, outC, Pack16(kH, kW, "kernel size"), Pack16(stride, strideW, "stride"), Pack16(padTop, padLeft, "begin pads"),
                 outH, ConvActPack(outW, activation), Pack16(dilationH, dilationW, "dilation"));
@@ -977,6 +979,8 @@ public partial class Conv2DKernel : IDisposable
         if (output.Length < totalOutputElements)
             throw new InvalidOperationException(
                 $"Conv2D(low-p) NCHW output buffer too small: output.Length={output.Length} < {totalOutputElements} elements.");
+        if (TryWebGLChunked(input, weight, bias, output, totalOutputElements, inC, inH, inW, outC, kH, kW, stride, strideW, padTop, padLeft, outH, outW,
+            dilationH, dilationW, ActNone)) return;
         kernel(totalOutputElements, input, weight, bias, output,
             inC, inH, inW, outC, Pack16(kH, kW, "kernel size"), Pack16(stride, strideW, "stride"), Pack16(padTop, padLeft, "begin pads"),
             outH, outW, Pack16(dilationH, dilationW, "dilation"));
@@ -1130,23 +1134,18 @@ public partial class Conv2DKernel : IDisposable
 
         float sum = bias[oc];
 
-        int kernelSize = inC * kH * kW;
-        for (int k = 0; k < kernelSize; k++)
-        {
-            int ic = k / (kH * kW);
-            int rem2 = k % (kH * kW);
-            int ky = rem2 / kW;
-            int kx = rem2 % kW;
-
-            int iy = oy * strideH + ky * dilationH - padTop;
-            if (iy < 0 || iy >= inH) continue;
-            int ix = ox * strideW + kx * dilationW - padLeft;
-            if (ix < 0 || ix >= inW) continue;
-
-            int inIdx = inBatchBase + (iy * inW + ix) * inC + ic;
-            int wIdx = ((oc * kH + ky) * kW + kx) * inC + ic;
-            sum = float.MultiplyAddEstimate(input[inIdx], weight[wIdx], sum);
-        }
+        for (int ic = 0; ic < inC; ic++)
+            for (int ky = 0; ky < kH; ky++)
+            {
+                int iy = oy * strideH + ky * dilationH - padTop;
+                if (iy < 0 || iy >= inH) continue;
+                for (int kx = 0; kx < kW; kx++)
+                {
+                    int ix = ox * strideW + kx * dilationW - padLeft;
+                    if (ix < 0 || ix >= inW) continue;
+                    sum = float.MultiplyAddEstimate(input[inBatchBase + (iy * inW + ix) * inC + ic], weight[((oc * kH + ky) * kW + kx) * inC + ic], sum);
+                }
+            }
 
         output[idx] = sum;
     }
@@ -1184,6 +1183,8 @@ public partial class Conv2DKernel : IDisposable
                 $"Conv2D NHWC output buffer too small: output.Length={output.Length} but kernel will write {needed} elements " +
                 $"(outH={outH} outW={outW} outC={outC}, inC={inC} inH={inH} inW={inW} kH={kH} kW={kW} stride={stride} pads=[{padTop},{padLeft},{padBottom},{padRight}] dilation={dilationH}x{dilationW}). " +
                 $"Upstream shape inference allocated wrong size.");
+        if (TryWebGLChunked(input, weight, bias, output, (int)needed, inC, inH, inW, outC, kH, kW, stride, strideW, padTop, padLeft, outH, outW,
+            dilationH, dilationW, ActNone, nhwc: true)) return;
         Conv2dNHWCKernel((int)needed, input, weight, bias, output,
             inC, inH, inW, outC, Pack16(kH, kW, "kernel size"), Pack16(stride, strideW, "stride"), Pack16(padTop, padLeft, "begin pads"),
             outH, outW, Pack16(dilationH, dilationW, "dilation"));
@@ -1282,6 +1283,7 @@ public partial class Conv2DKernel : IDisposable
 
     public void Dispose()
     {
+        DisposeWebGLChunked();
         _splitScratch?.Dispose(); _splitScratch = null;
         _wgU?.Dispose(); _wgU = null; _wgV?.Dispose(); _wgV = null; _wgM?.Dispose(); _wgM = null;
         foreach (var b in _retiredSplitScratch) { try { b.Dispose(); } catch { } }

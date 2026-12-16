@@ -9,7 +9,7 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// Params are captured as scalars (Lambda Kernels) per CLAUDE.md guidance —
 /// no shared buffer state, no race risk under async dispatch.
 /// </summary>
-public class PoolingKernels
+public class PoolingKernels : IDisposable
 {
     private readonly Accelerator _accelerator;
 
@@ -217,8 +217,13 @@ public class PoolingKernels
         ArrayView1D<float, Stride1D.Dense> output,
         int N, int C, int spatial)
     {
+        if ((_chunked ??= new WebGLChunkedReduce(_accelerator)).TryReduce(input, output, N * C, spatial, 1, WebGLChunkedReduce.Sum, 1f / spatial)) return;
         GlobalAvgPoolLazy(N * C, input, output, spatial, 0);
     }
+    private WebGLChunkedReduce? _chunked;   // WebGL, large maps
+
+    /// <summary>Releases the WebGL partial-sum buffer.</summary>
+    public void Dispose() { _chunked?.Dispose(); _chunked = null; }
 
     // Each kernel loads on its first use. They were all loaded on the first call of any one: MobileNetV2's first run compiled about 30 kernels it never runs
     // (every element-wise kernel for one ReLU, every normalization for one BatchNorm; ColdStart_MobileNetV2_ShaderCompile_SerialVsParallel, 2026-11-25).
