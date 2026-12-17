@@ -3165,7 +3165,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     // merges the chunks a row's keys reach: chunk c holds keys [c ck, (c + 1) ck), live when c ck <= the row's position (the rest hold sum 0 and were
     // skipped by the test below anyway: bounding the loops is bit-identical). A captured step launches every chunk the cache holds (MaxSeq / ck), so an
     // unbounded loop read all of them for every output.
-    private static void AttnCombineImpl(Index1D i, FV part, FV ml, FV o, IV posBuf, int D, int nch, int ck, int H, int mode)
+    internal static void AttnCombineImpl(Index1D i, FV part, FV ml, FV o, IV posBuf, int D, int nch, int ck, int H, int mode)
     {
         int ii = i, d = ii % D, rh = ii / D;
         int pos = mode == 0 ? posBuf[0] + rh / H : posBuf[0];
@@ -3189,7 +3189,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     /// in the same order with the same fused multiply-adds, four partials loaded ahead: bit-identical (a max takes no rounding; each weight is the
     /// same exp of the same operands). Needs nch &lt;= CombineMaxChunks.
     /// </summary>
-    private static void AttnCombineGroupImpl(FV part, FV ml, FV o, IV posBuf, int nch, int ck, int H, int mode)
+    internal static void AttnCombineGroupImpl(FV part, FV ml, FV o, IV posBuf, int nch, int ck, int H, int mode)
     {
         var wc = SharedMemory.Allocate<float>(CombineMaxChunks);    // e^(m_c - M), 0 for a chunk without a key
         var lcs = SharedMemory.Allocate<float>(CombineMaxChunks);   // l_c

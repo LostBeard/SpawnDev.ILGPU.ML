@@ -2,7 +2,9 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
-## Unreleased
+## 5.8.78
+
+On SpawnDev.ILGPU 5.4.81 (Wasm radix sorts ~28% faster; on WebGL a host write into part of a buffer uploads only that part).
 
 - **TFLite models load from a stream without entering .NET memory.** `InferenceSession.CreateFromTFLiteStreamAsync` (and `CreateFromStreamAsync`, `CreateFromFileAsync`,
   `CreateFromTFLiteAsync` in a browser) reads the file's tables only, then sends each weight to the GPU on its own. Both TFLite loaders no longer upload a second copy of
@@ -10,6 +12,8 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 - **FIX: the smallest float16 weights of a TFLite model were read as 0** (subnormals; 191 of BlazeFace's 101,390 weights).
 - SpawnDev.ILGPU.ML.WebTorrent 1.0.11 on SpawnDev.WebTorrent 4.2.26: a browser downloading from a desktop seeder could stall for seconds to minutes after one lost
   packet, mostly past the first 60 MB.
+- Demo: the webcam works again on Object Detection, Face Detection, Pose, Style Transfer and Depth to 3D (the camera was attached before its video element existed, so
+  it never started). Text Generation and Depth to 3D run on every backend; live pages can switch backends while the camera runs.
 
 ## 5.8.77
 
