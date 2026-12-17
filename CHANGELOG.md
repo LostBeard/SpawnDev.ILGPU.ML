@@ -2,6 +2,11 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## Unreleased
+
+- **`MatMulInteger` no longer copies a weight to subtract a zero point of 0**, and subtracts the others in one dispatch: up to seven dispatches and copies a node are now
+  two. ZipVoice (int8; 298 such nodes a decoder step): 84 -> 68 s on WebGL, 80 -> 73 s on Wasm for 3 s of speech.
+
 ## 5.8.79
 
 On SpawnDev.ILGPU 5.4.81.

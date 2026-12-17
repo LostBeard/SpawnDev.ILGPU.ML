@@ -1360,6 +1360,8 @@ public class GraphExecutor : IDisposable
     /// on WebGPU GPT-2 (53 readbacks) for values nothing reads. See <see cref="BuildReadbackSkipSet"/>
     /// for the safety rules (never skips anything a value-needing op consumes).</summary>
     private readonly HashSet<string> _readbackSkipNames;
+    private Func<string, bool>? _isInitializerFunc;
+    private Func<string, bool> _isInitializer => _isInitializerFunc ??= _weights.ContainsKey;
     /// <summary>Graph inputs a node reads DIRECTLY as a host value (TopK's K, Range's bounds, a Reshape target...).
     /// Every other host value is a node output, read back after its node runs; a graph input has no producing node,
     /// so these were never read at all - TopK with K as an input ran with the compile-time upper bound (2026-10-01).
@@ -2599,6 +2601,7 @@ public class GraphExecutor : IDisposable
                 InputNames = node.InputNames,
                 OutputNames = node.OutputNames,
                 ConstantValues = runtimeConstants,
+                IsInitializer = _isInitializer,
                 IsInputTainted = IsInputTainted,
                 QuantizedWeights = _quantizedWeights,
                 Registry = _registry,
@@ -3937,6 +3940,7 @@ public class GraphExecutor : IDisposable
                 Format = Format,
                 InputNames = n.InputNames,
                 ConstantValues = runtimeConstants,
+                IsInitializer = _isInitializer,
                 IsInputTainted = IsInputTainted,
                 IntegerTensorNames = _integerTensorNames,
                 Registry = _registry,
@@ -5258,6 +5262,7 @@ public class GraphExecutor : IDisposable
                 InputNames = node.InputNames,
                 OutputNames = node.OutputNames,
                 ConstantValues = runtimeConstants,
+                IsInitializer = _isInitializer,
                 IsInputTainted = IsInputTainted,
                 QuantizedWeights = _quantizedWeights,
                 Registry = _registry,

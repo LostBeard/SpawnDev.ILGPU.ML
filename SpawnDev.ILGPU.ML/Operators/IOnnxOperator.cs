@@ -67,6 +67,17 @@ public class OnnxOpContext
     /// </summary>
     public Func<string, bool>? IsInputTainted { get; init; }
 
+    /// <summary>Is this tensor an initializer of the model (the same on every run, so a decision on its value holds for a recorded plan too)? Set by the executor.</summary>
+    public Func<string, bool>? IsInitializer { get; init; }
+
+    /// <summary>Input <paramref name="inputIndex"/> is missing, or an initializer whose known values are all 0.</summary>
+    public bool IsConstantZero(int inputIndex)
+    {
+        if (inputIndex >= Inputs.Length || Inputs[inputIndex] == null) return true;
+        return inputIndex < InputNames.Length && IsInitializer?.Invoke(InputNames[inputIndex]) == true
+            && TryGetInputValues(inputIndex) is { Length: > 0 } values && Array.TrueForAll(values, v => v == 0f);
+    }
+
     /// <summary>
     /// Host-side ONNX values (Sequence / Optional / String / Bytes) keyed by tensor name.
     /// Shared with the executor for the life of a Run — float GPU tensors stay in <see cref="Inputs"/>/

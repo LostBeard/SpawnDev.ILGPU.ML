@@ -572,91 +572,59 @@ public class MatMulIntegerOperator(OperatorRegistry reg) : IOnnxOperator
         // a batched activation against a 2-D weight. batch=1 collapses to rows == M.
         int rows = K > 0 ? (int)(a.ElementCount / K) : M;
 
-        // Subtract zero points if provided
-        var aAdj = ctx.Pool.Rent(aShape, "_mmi_a");
-        aAdj.Data.SubView(0, a.ElementCount).CopyFrom(a.Data.SubView(0, a.ElementCount));
-        if (ctx.Inputs.Length > 2 && ctx.Inputs[2] != null)
+        // Subtract the zero points, each in ONE dispatch, and only where there is something to subtract: int8 weights are quantized symmetrically (zero point 0), and
+        // until 2026-12-17 every call copied the whole weight to subtract that 0 (seven dispatches and copies a node; ZipVoice's decoder has 298 such nodes a step).
+        // ⚠️ The COUNTS come from the shapes, never from a readback: a zero point read back costs a GPU sync a node (95% of the decoder's readbacks once), and
+        // "no host value" must not mean "no correction". Only an initializer's known value may skip the work.
+        ArrayView1D<float, Stride1D.Dense> aData = a.Data, bData = b.Data;
+        Tensor? aAdj = null, bAdj = null;
+        if (!ctx.IsConstantZero(2))
         {
-            // ⚠️ THE COUNT COMES FROM THE SHAPE, NOT FROM A READBACK. This used to call
-            // TryGetInputValues(2) and branch on `azp.Length` - but every VALUE used below is read from
-            // ctx.Inputs[2].Data on the GPU; the host array was only ever consulted for its LENGTH, which
-            // is by definition ctx.Inputs[2].ElementCount.
-            //
-            // Two things that cost. First, it forced the executor to keep the eager <=64-element readback of
-            // every DynamicQuantizeLinear zero-point: MEASURED on ZipVoice's fm_decoder, ONE Euler step did
-            // 593 readbacks of which 566 were DynamicQuantizeLinear - 95% - and a whole synthesis spent
-            // 19,217 ms of ~42 s in readbacks. Each one is a full GPU sync for a number the shape already
-            // knew.
-            //
-            // ⚠️ Second, and worse: `azp != null` meant that when no host value was available the zero-point
-            // subtraction was SKIPPED ENTIRELY, silently, and the matmul returned unshifted arithmetic. A
-            // missing correction does not throw - it just produces wrong numbers. Reading the count from the
-            // shape cannot fail, so the correction now always runs.
+            // scalar, or PER-ROW of A [M, K]: one value per row of the FLATTENED matrix (rows, not M: every leading axis contributes rows)
             int azpCount = ctx.Inputs[2].ElementCount;
-            if (azpCount > 0)
+            aAdj = ctx.Pool.Rent(aShape, "_mmi_a");
+            if (azpCount == 1) reg.ElementWise.BroadcastSub(a.Data, ctx.Inputs[2].Data, aAdj.Data, a.ElementCount, 1);
+            else if (azpCount == rows && K > 0)
             {
-                // a_zero_point is scalar, or PER-ROW of A [M, K] (one value per row of the M axis).
-                // ⚠️ The per-row branch used to call the raw `Add`, which indexes BOTH operands by the
-                // dispatch index and therefore read a.ElementCount (= M*K) values out of an M-element
-                // zero-point buffer. And `AddBias` is NOT the fix: it indexes bias[i % C], which is
-                // per-COLUMN. A row-major element i belongs to row i / K, so the row form is required -
-                // the column form runs happily and computes the wrong number.
+                // BroadcastSub and AddBias index by COLUMN (i % C): the row form is a kernel of its own
                 var zpBuf = ctx.Pool.Rent(ctx.Inputs[2].Shape, "_mmi_azp");
-                reg.ElementWise.Scale(ctx.Inputs[2].Data, zpBuf.Data, ctx.Inputs[2].ElementCount, -1f);
-                if (azpCount == 1)
-                    reg.ElementWise.AddBias(aAdj.Data, zpBuf.Data, a.ElementCount, 1);
-                else if (azpCount == rows && K > 0)
-                    // rows, not M: with a batched A every leading axis contributes rows, and a per-row
-                    // zero point has one value per row of the FLATTENED matrix.
-                    reg.ElementWise.AddRowBias(aAdj.Data, zpBuf.Data, a.ElementCount, K);
-                else
-                    throw new NotSupportedException(
-                        $"MatMulInteger a_zero_point has {azpCount} values; expected 1 (per-tensor) or " +
-                        $"{rows} (per-row of A [{string.Join(",", aShape)}] flattened to [{rows},{K}]).");
+                reg.ElementWise.Scale(ctx.Inputs[2].Data, zpBuf.Data, azpCount, -1f);
+                aAdj.Data.SubView(0, a.ElementCount).CopyFrom(a.Data.SubView(0, a.ElementCount));
+                reg.ElementWise.AddRowBias(aAdj.Data, zpBuf.Data, a.ElementCount, K);
                 ctx.Pool.Return(zpBuf);
             }
+            else
+                throw new NotSupportedException(
+                    $"MatMulInteger a_zero_point has {azpCount} values; expected 1 (per-tensor) or " +
+                    $"{rows} (per-row of A [{string.Join(",", aShape)}] flattened to [{rows},{K}]).");
+            aData = aAdj.Data;
         }
-
-        var bAdj = ctx.Pool.Rent(bShape, "_mmi_b");
-        bAdj.Data.SubView(0, b.ElementCount).CopyFrom(b.Data.SubView(0, b.ElementCount));
-        if (ctx.Inputs.Length > 3 && ctx.Inputs[3] != null)
+        if (!ctx.IsConstantZero(3))
         {
-            // Same as a_zero_point above: the count is the SHAPE, and reading it back only forced a GPU
-            // sync and made a missing value silently skip the correction.
+            // scalar, or PER-COLUMN of B [K, N]
             int bzpCount = ctx.Inputs[3].ElementCount;
-            if (bzpCount > 0)
-            {
-                // b_zero_point is scalar, or PER-COLUMN of B [K, N]. Row-major element i sits in column
-                // i % N, so this one genuinely IS AddBias's bias[i % C] shape - unlike a_zero_point above.
-                // The raw `Add` it used to call read b.ElementCount (= K*N) values out of an N-element
-                // buffer.
-                var zpBuf = ctx.Pool.Rent(ctx.Inputs[3].Shape, "_mmi_bzp");
-                reg.ElementWise.Scale(ctx.Inputs[3].Data, zpBuf.Data, ctx.Inputs[3].ElementCount, -1f);
-                if (bzpCount == 1)
-                    reg.ElementWise.AddBias(bAdj.Data, zpBuf.Data, b.ElementCount, 1);
-                else if (bzpCount == N)
-                    reg.ElementWise.AddBias(bAdj.Data, zpBuf.Data, b.ElementCount, N);
-                else
-                    throw new NotSupportedException(
-                        $"MatMulInteger b_zero_point has {bzpCount} values; expected 1 (per-tensor) or " +
-                        $"{N} (per-column of B [{K},{N}]).");
-                ctx.Pool.Return(zpBuf);
-            }
+            if (bzpCount != 1 && bzpCount != N)
+                throw new NotSupportedException(
+                    $"MatMulInteger b_zero_point has {bzpCount} values; expected 1 (per-tensor) or " +
+                    $"{N} (per-column of B [{K},{N}]).");
+            bAdj = ctx.Pool.Rent(bShape, "_mmi_b");
+            reg.ElementWise.BroadcastSub(b.Data, ctx.Inputs[3].Data, bAdj.Data, b.ElementCount, bzpCount);
+            bData = bAdj.Data;
         }
 
         // A 2-D B is a shared weight: flatten all of A's rows into one [rows, K] @ [K, N]. Passing M here
         // instead of rows computed only the FIRST batch slice and left the rest of the output untouched.
         if (bShape.Length <= 2)
         {
-            reg.MatMul.MatMul(aAdj.Data, bAdj.Data, ctx.Outputs[0].Data, rows, K, N);
+            reg.MatMul.MatMul(aData, bData, ctx.Outputs[0].Data, rows, K, N);
         }
         else
         {
             int batch = (M > 0 && K > 0) ? (int)(a.ElementCount / ((long)M * K)) : 1;
-            reg.MatMul.BatchedMatMul(aAdj.Data, bAdj.Data, ctx.Outputs[0].Data, batch, M, K, N);
+            reg.MatMul.BatchedMatMul(aData, bData, ctx.Outputs[0].Data, batch, M, K, N);
         }
-        ctx.Pool.Return(aAdj);
-        ctx.Pool.Return(bAdj);
+        if (aAdj != null) ctx.Pool.Return(aAdj);
+        if (bAdj != null) ctx.Pool.Return(bAdj);
     }
 }
 
