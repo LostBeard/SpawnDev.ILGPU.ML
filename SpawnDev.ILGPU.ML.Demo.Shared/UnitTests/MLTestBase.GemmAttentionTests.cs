@@ -16,12 +16,12 @@ public abstract partial class MLTestBase
     {
         if (accelerator.MaxNumThreadsPerGroup < 256 || accelerator.AcceleratorType == AcceleratorType.WebGL) throw new UnsupportedTestException("256-thread groups with shared memory");
         bool savedWasm = SpawnDev.ILGPU.ML.Operators.FusedAttentionOperator.GroupedOnWasm;   // off by default: Wasm emulates groups (the per-query kernel is ~200x faster there)
-        bool savedOn = Kernels.GemmAttention.Enabled; long savedMin = Kernels.GemmAttention.MinPairsPerHead, savedCap = Kernels.GemmAttention.ScoreChunkMaxBytes;
+        bool savedOn = Kernels.GemmAttention.Enabled; long savedWasmMin = Kernels.GemmAttention.WasmMinPairsPerHead, savedMin = Kernels.GemmAttention.MinPairsPerHead, savedCap = Kernels.GemmAttention.ScoreChunkMaxBytes;
         var notes = new List<string>();
         try
         {
             SpawnDev.ILGPU.ML.Operators.FusedAttentionOperator.GroupedOnWasm = true;   // the route is tested there all the same
-            Kernels.GemmAttention.MinPairsPerHead = 0;
+            Kernels.GemmAttention.MinPairsPerHead = 0; Kernels.GemmAttention.WasmMinPairsPerHead = 0;
             var cases = new (int H, int Sq, int Sk, int D, float Scale)[] { (2, 300, 333, 192, 0f), (1, 257, 257, 512, 0f), (3, 70, 129, 192, 0.07f) };
             foreach (var (H, Sq, Sk, D, scale) in cases)
             {
@@ -33,7 +33,7 @@ public abstract partial class MLTestBase
                 notes.Add($"H{H} {Sq}x{Sk} D{D}: GEMM route matches the oracle ({(Sq + 63) / 64} chunks a head)");
             }
         }
-        finally { SpawnDev.ILGPU.ML.Operators.FusedAttentionOperator.GroupedOnWasm = savedWasm; Kernels.GemmAttention.Enabled = savedOn; Kernels.GemmAttention.MinPairsPerHead = savedMin; Kernels.GemmAttention.ScoreChunkMaxBytes = savedCap; }
+        finally { SpawnDev.ILGPU.ML.Operators.FusedAttentionOperator.GroupedOnWasm = savedWasm; Kernels.GemmAttention.Enabled = savedOn; Kernels.GemmAttention.MinPairsPerHead = savedMin; Kernels.GemmAttention.WasmMinPairsPerHead = savedWasmMin; Kernels.GemmAttention.ScoreChunkMaxBytes = savedCap; }
         return string.Join("; ", notes);
     });
 }

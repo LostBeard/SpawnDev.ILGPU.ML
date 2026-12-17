@@ -41,7 +41,7 @@ public abstract partial class MLTestBase
                 foreach (bool shuffle in new[] { false, true })
                 {
                     SpawnDev.ILGPU.ML.Kernels.NormalizationKernels.AddRmsShuffle = shuffle;
-                    string want = shuffle && accelerator.AcceleratorType == AcceleratorType.Cuda ? "shuffle" : "tree";
+                    string want = accelerator.AcceleratorType == AcceleratorType.Wasm ? "row" : shuffle && accelerator.AcceleratorType == AcceleratorType.Cuda ? "shuffle" : "tree";
                     resBuf.MemSetToZero(); normBuf.MemSetToZero();   // a stale result from the other kernel must not pass
                     if (!norm.AddRMSNormFused(aBuf.View, bBuf.View, resBuf.View, normBuf.View, wBuf.View, rows, C, eps, 1))
                         throw new UnsupportedTestException("AddRMSNormFused not available on this backend");

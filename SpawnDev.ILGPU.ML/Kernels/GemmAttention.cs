@@ -19,6 +19,8 @@ public sealed class GemmAttention
     public static bool Enabled = true;
     /// <summary>Query-key pairs a head at or above which the route applies (default 1M): below it the per-query kernel's single dispatch is already cheap. Settable (tests).</summary>
     public static long MinPairsPerHead = 1L << 20;
+    /// <summary>The same for Wasm, whose matrix multiplies (<see cref="WasmGemm"/>) and softmax have no thread groups. Settable (tests).</summary>
+    public static long WasmMinPairsPerHead = 1L << 14;
     /// <summary>The largest score chunk, in bytes (64 MB): the query rows run in chunks of at most this many scores. Settable (tests).</summary>
     public static long ScoreChunkMaxBytes = 64L << 20;
     /// <summary>Attention calls that ran here (tests).</summary>
@@ -29,6 +31,7 @@ public sealed class GemmAttention
     private readonly MatMulKernel _mm;
     private readonly ElementWiseKernels _ew;
     private Action<KernelConfig, FV, int, float>? _softmax;
+    private Action<Index1D, FV, int, float>? _wasmSoftmax;
 
     public GemmAttention(Accelerator accelerator, MatMulKernel matMul, ElementWiseKernels elementWise)
     {
@@ -38,9 +41,11 @@ public sealed class GemmAttention
     /// <summary>
     /// True when this route takes the call: enabled, 256-thread groups with shared memory (not WebGL), a head width that is a multiple of 64 (every per-head and
     /// per-row offset then lands on WebGPU's 256-byte binding alignment), a positive scale (the softmax folds it in after the max) and enough pairs a head.
+    /// On Wasm any head width, and no groups.
     /// </summary>
     public bool Applies(int headDim, int seqQ, int seqKV, float scale)
-        => Enabled && headDim >= 64 && headDim % 64 == 0 && scale > 0f && (long)seqQ * seqKV >= MinPairsPerHead
+        => _acc.AcceleratorType == AcceleratorType.Wasm && WasmGemm.Enabled ? Enabled && scale > 0f && (long)seqQ * seqKV >= WasmMinPairsPerHead
+         : Enabled && headDim >= 64 && headDim % 64 == 0 && scale > 0f && (long)seqQ * seqKV >= MinPairsPerHead
            && _acc.MaxNumThreadsPerGroup >= Group && _acc.AcceleratorType != AcceleratorType.WebGL;
 
     /// <summary>The query rows a chunk: the score cap over seqKV, a multiple of 64, at least 64, at most seqQ.</summary>
@@ -57,7 +62,9 @@ public sealed class GemmAttention
     /// </summary>
     public void Run(FV q, FV k, FV v, FV o, FV kT, FV scores, int nHeads, int seqQ, int seqKV, int headDim, float scale, Action? submitBetweenChunks = null)
     {
-        _softmax ??= _acc.LoadStreamKernel<FV, int, float>(SoftmaxRowsGroupImpl, new KernelSpecialization(Group, null));   // specialized: no dispatch-time WGSL patch
+        bool wasm = _acc.AcceleratorType == AcceleratorType.Wasm && WasmGemm.Enabled;
+        if (wasm) _wasmSoftmax ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, int, float>(SoftmaxRowImpl);
+        else _softmax ??= _acc.LoadStreamKernel<FV, int, float>(SoftmaxRowsGroupImpl, new KernelSpecialization(Group, null));   // specialized: no dispatch-time WGSL patch
         long qd = (long)seqQ * headDim, kd = (long)seqKV * headDim;
         _ew.TransposeLastTwo(k.SubView(0, nHeads * kd), kT.SubView(0, nHeads * kd), nHeads, seqKV, headDim);
         int R = RowsPerChunk(seqQ, seqKV);
@@ -71,12 +78,23 @@ public sealed class GemmAttention
                 var s = scores.SubView(0, (long)rr * seqKV);
                 long qo = h * qd + (long)r0 * headDim;
                 _mm.MatMul(q.SubView(qo, (long)rr * headDim), kTh, s, rr, headDim, seqKV);
-                _softmax(new KernelConfig(rr, Group), s, seqKV, scale);
+                if (wasm) _wasmSoftmax!(rr, s, seqKV, scale); else _softmax!(new KernelConfig(rr, Group), s, seqKV, scale);
                 _mm.MatMul(s, vh, o.SubView(qo, (long)rr * headDim), rr, seqKV, headDim);
                 submitBetweenChunks?.Invoke();
             }
         }
         Calls++;
+    }
+
+    // the same for Wasm: one thread a row, no group to emulate
+    private static void SoftmaxRowImpl(Index1D row, FV s, int N, float scale)
+    {
+        int b = row * N;
+        float mx = float.NegativeInfinity, sum = 0f;
+        for (int j = 0; j < N; j++) mx = MathF.Max(mx, s[b + j]);
+        for (int j = 0; j < N; j++) { float e = MathF.Exp((s[b + j] - mx) * scale); s[b + j] = e; sum += e; }
+        float inv = 1f / sum;
+        for (int j = 0; j < N; j++) s[b + j] *= inv;
     }
 
     // softmax(scale * s) over each row of N, one group per row: exp(scale (s - max s)) = exp(scale s - max(scale s)) for scale > 0 (WanKernels.SoftmaxRowsGroupImpl)

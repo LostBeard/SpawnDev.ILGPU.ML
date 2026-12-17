@@ -2,6 +2,19 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## 5.8.81
+
+On SpawnDev.ILGPU 5.4.83 (gives a Wasm launch workers by its measured time, and leaves large buffers in place between launches).
+
+**Wasm, for machines without a usable GPU: vision models are 4 to 5 times faster.** One picture on 12 threads: RMBG 1.4 (background removal) 27.1 -> 5.5 s, Depth Anything V2
+Small 13.1 -> 2.8 s. With ILGPU's older worker count the same code takes 11.9 and 6.9 s.
+
+- Convolutions never take the GPU kernels (256-thread groups, emulated on CPU workers) any more. Large ones have a new kernel: 4 output channels by 8 columns at a time over a
+  padded copy of the input (128 -> 64 channels at 512x512: 4.7 -> 0.4 s).
+- Plain attention runs as matrix multiplies (6 heads, 1,370 tokens: 580 -> 70 ms).
+- Layer and RMS norms, alone or joined with the residual add, run one thread a row (1,370 x 384: 28 -> 2 ms).
+- All backends: 2-D transposed convolutions compute which taps meet an input where they tried every one (Depth Anything on Wasm: 300 -> 60 ms). Same results.
+
 ## 5.8.80
 
 On SpawnDev.ILGPU 5.4.82 (joins neighbouring sums of one thread into vector instructions on Wasm).
@@ -10,7 +23,7 @@ On SpawnDev.ILGPU 5.4.82 (joins neighbouring sums of one thread into vector inst
   `MatMulIntegerToFloat`, which models may also contain themselves. ZipVoice's decoder: 5,950 -> 4,483 nodes a step.
 - **`MatMulInteger` no longer copies a weight to subtract a zero point of 0**, and subtracts the others in one dispatch instead of three.
 - **Wasm matrix multiplies work on 32 columns at a time and large-image convolutions have a stride-1 loop of their own**, which 5.4.82 vectorizes: 512^3 27 -> 10 ms,
-  32 channels at 256x256 83 -> 39 ms (12 threads).
+  32 channels at 256x256 83 -> 39 ms. (On one and four workers: ILGPU 5.4.82 gives a dispatch one worker per 65,536 items, whatever an item costs.)
 - `DynamicQuantizeLinear` finds the maximum and minimum together (three dispatches instead of five), and **rounds halves to even as ONNX does** (it rounded them up).
 - Together, ZipVoice (3 s of cloned speech, first synthesis): WebGPU 5.8 -> 3.6 s, WebGL 84 -> 61 s, Wasm 80 -> 47 s.
 - Release gate: all lanes 8534 passed, 0 failed (run 204, SpawnDev.ILGPU 5.4.82).

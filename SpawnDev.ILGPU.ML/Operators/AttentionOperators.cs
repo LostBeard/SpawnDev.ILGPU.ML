@@ -74,8 +74,8 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisp
     public string OpType => "FusedAttention";
 
     /// <summary>
-    /// A/B and tests: true lets Wasm take the GPU routes (tiled flash attention, attention as GEMMs), which need 256-thread groups, shared memory and barriers.
-    /// Wasm emulates those on its CPU workers; its own route is the barrier-free per-query kernel. The GPU routes came 12-07 / 12-12 and took Wasm along, since it
+    /// A/B and tests: true lets Wasm take the GPU routes (tiled flash attention), which need 256-thread groups, shared memory and barriers.
+    /// Wasm emulates those on its CPU workers; its own routes are attention as GEMMs without groups (Kernels.GemmAttention) and the barrier-free per-query kernel. The GPU routes came 12-07 / 12-12 and took Wasm along, since it
     /// reports groups that large: the demo's Depth Anything then ran one attention past the 120 s watchdog on a 4-thread machine (12-16).
     /// </summary>
     public static bool GroupedOnWasm { get; set; }
@@ -233,7 +233,8 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisp
 
         // Plain attention at another head width, with enough pairs, as GEMMs (Kernels.GemmAttention, 12-12): an SD 1.5 VAE decoder's 9,216-token, 512-wide
         // mid-block attention was 1,358 ms in one per-query dispatch on an RTX 2060 in Chrome (54% of the decode's GPU time).
-        if (groupedOk && !causal && effWindow == int.MaxValue && kvOffset == 0 && sinkCount == 0 && nHeads == kvHeads && !seqMajor && !seqMajorQ && !seqMajorKV)
+        // Wasm too, below its tiled flash route: WasmGemm has no groups to emulate (Depth Anything, 2026-12-17: the per-query kernel took 580 ms a block of 1,370 tokens)
+        if (!causal && effWindow == int.MaxValue && kvOffset == 0 && sinkCount == 0 && nHeads == kvHeads && !seqMajor && !seqMajorQ && !seqMajorKV)
         {
             float effScale = scale > 0f ? scale : 1f / MathF.Sqrt(headDim);
             _gemmAttn ??= new Kernels.GemmAttention(reg.Accelerator, reg.MatMul, reg.ElementWise);

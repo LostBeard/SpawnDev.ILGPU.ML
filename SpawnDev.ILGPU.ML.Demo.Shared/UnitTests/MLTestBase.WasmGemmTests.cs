@@ -68,9 +68,11 @@ public abstract partial class MLTestBase
         foreach (var (n, ic, h, w, oc, kh, kw, s, sw, dh, dw, t, l, b, r, act) in new[]
         {
             (1, 3, 12, 25, 4, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 0), (2, 5, 9, 33, 3, 5, 2, 2, 1, 1, 2, 2, 0, 1, 3, 1), (1, 2, 7, 6, 2, 3, 9, 1, 1, 2, 1, 4, 5, 0, 5, 2), (1, 4, 1, 40, 6, 1, 7, 1, 3, 1, 2, 0, 9, 0, 4, 0),
-            (3, 1, 16, 16, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0),
+            (3, 1, 16, 16, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0), (2, 6, 23, 19, 7, 3, 3, 2, 1, 2, 1, 2, 1, 0, 2, 1), (1, 5, 21, 121, 9, 3, 5, 1, 1, 1, 2, 1, 4, 1, 4, 2),
         })
+        foreach (long copy in new[] { 0, 16L << 20, 1 })   // without the copy, with it in one piece, and one output row at a time
         {
+            Conv2DKernel.WasmConvPacked = copy > 0; Conv2DKernel.WasmConvPackFloats = Math.Max(1, copy);
             int oh = (h + t + b - dh * (kh - 1) - 1) / s + 1, ow = (w + l + r - dw * (kw - 1) - 1) / sw + 1;
             var x = R(n * ic * h * w); var k = R(oc * ic * kh * kw); var bias = R(oc); var want = new double[n * oc * oh * ow];
             for (int i = 0; i < n; i++) for (int c = 0; c < oc; c++) for (int y = 0; y < oh; y++) for (int q = 0; q < ow; q++)
@@ -87,7 +89,7 @@ public abstract partial class MLTestBase
             conv.ForwardPadded(xB.View, kB.View, bB.View, o.View, ic, h, w, oc, kh, kw, s, t, l, b, r, dh, dw, n, sw, act);
             await CheckConv1D(accelerator, o, want, $"Conv2D n{n} {ic}->{oc} {h}x{w} k{kh}x{kw} s{s}x{sw} d{dh}x{dw} pads {t},{l},{b},{r} act {act}");
         }
-        } finally { Conv2DKernel.ForceWasmConv = false; }
+        } finally { Conv2DKernel.ForceWasmConv = false; Conv2DKernel.WasmConvPackFloats = 16L << 20; Conv2DKernel.WasmConvPacked = null; }
         var notes = new List<string>(); bool was = WasmGemm.Enabled;
         try
         {
@@ -112,6 +114,50 @@ public abstract partial class MLTestBase
             }
         }
         finally { WasmGemm.Enabled = was; Conv2DKernel.ForceWasmConv = false; }
+        return string.Join("; ", notes);
+    });
+
+    /// <summary>Wasm's row-a-thread layer and RMS norms against the GPU kernels (a 256-thread group a row, emulated on CPU workers): same values, and faster.</summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task<string> WasmNorms_MatchTheGpuKernels_AndAreFaster() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.Wasm) throw new UnsupportedTestException("Wasm's normalizations");
+        const int C = 384; var rnd = new Random(37); var notes = new List<string>();
+        float[] R(int n, float add = 0) => Enumerable.Range(0, n).Select(_ => (float)(rnd.NextDouble() * 4 - 1.5) + add).ToArray();
+        using var layer = new LayerNormKernel(accelerator); using var norms = new NormalizationKernels(accelerator);
+        bool was = WasmGemm.Enabled;
+        try
+        {
+            foreach (int rows in new[] { 1, 1370 })
+            {
+                using var a = accelerator.Allocate1D(R(rows * C)); using var b = accelerator.Allocate1D(R(rows * C)); using var g = accelerator.Allocate1D(R(C, 1)); using var h = accelerator.Allocate1D(R(C));
+                using var o = accelerator.Allocate1D<float>(rows * C); using var sum = accelerator.Allocate1D<float>(rows * C);
+                foreach (var (name, run) in new (string, Action)[]
+                {
+                    ("LayerNorm", () => layer.Forward(a.View, o.View, g.View, h.View, rows, C)),
+                    ("RMSNorm", () => norms.RMSNorm(a.View, o.View, g.View, rows, C, 1e-6f)),
+                    ("Add + RMSNorm", () => { if (!norms.AddRMSNormFused(a.View, b.View, sum.View, o.View, g.View, rows, C, 1e-6f, 1)) throw new Exception("AddRMSNormFused declined"); }),
+                })
+                {
+                    var ms = new double[2]; var got = new float[2][];
+                    for (int own = 0; own < 2; own++)
+                    {
+                        WasmGemm.Enabled = own == 1; ms[own] = double.MaxValue;
+                        for (int pass = 0; pass < 5; pass++)   // the first compiles
+                        {
+                            var sw = System.Diagnostics.Stopwatch.StartNew(); run(); await accelerator.SynchronizeAsync();
+                            if (pass > 0) ms[own] = Math.Min(ms[own], sw.Elapsed.TotalMilliseconds);
+                        }
+                        got[own] = await o.CopyToHostAsync<float>(0, rows * C);
+                    }
+                    float worst = 0; for (int i = 0; i < got[0].Length; i++) worst = Math.Max(worst, Math.Abs(got[0][i] - got[1][i]));
+                    string note = $"{name} {rows}x{C}: GPU kernel {ms[0]:F1} ms, own {ms[1]:F1}"; notes.Add(note);
+                    if (got[1].All(v => v == 0) || !(worst <= 2e-5f)) throw new Exception($"{note}: they differ by {worst:E2}");
+                    if (ms[1] > 1.2 * ms[0]) throw new Exception($"{note}: the own kernel is slower");
+                }
+            }
+        }
+        finally { WasmGemm.Enabled = was; }
         return string.Join("; ", notes);
     });
 }

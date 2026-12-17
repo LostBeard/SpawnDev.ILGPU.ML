@@ -58,7 +58,7 @@ public partial class Conv2DKernel
     {
         long freed = 0;
         void Free(ref MemoryBuffer1D<float, Stride1D.Dense>? b) { if (b != null) { freed += b.LengthInBytes; b.Dispose(); b = null; } }
-        Free(ref _wgU); Free(ref _wgV); Free(ref _wgM); Free(ref _splitScratch);
+        Free(ref _wgU); Free(ref _wgV); Free(ref _wgM); Free(ref _splitScratch); Free(ref _wasmPacked);
         foreach (var b in _retiredSplitScratch) { freed += b.LengthInBytes; try { b.Dispose(); } catch { } }
         _retiredSplitScratch.Clear();
         return freed;

@@ -1287,6 +1287,7 @@ public partial class Conv2DKernel : IDisposable
     {
         DisposeWebGLChunked();
         _splitScratch?.Dispose(); _splitScratch = null;
+        _wasmPacked?.Dispose(); _wasmPacked = null;
         _wgU?.Dispose(); _wgU = null; _wgV?.Dispose(); _wgV = null; _wgM?.Dispose(); _wgM = null;
         foreach (var b in _retiredSplitScratch) { try { b.Dispose(); } catch { } }
         _retiredSplitScratch.Clear();

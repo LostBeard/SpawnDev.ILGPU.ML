@@ -9,28 +9,27 @@ namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
 public abstract partial class MLTestBase
 {
     /// <summary>
-    /// Wasm runs plain attention on the per-query kernel, not on the GPU routes (256-thread groups with barriers, emulated on CPU workers): same result, and
-    /// faster. 2026-12-16: /depth on Wasm had one attention past the 120 s dispatch watchdog. Depth Anything's shape (6 heads of 64) with fewer tokens.
+    /// Wasm's three ways through plain attention: as matrix multiplies (its default), the per-query kernel, and the GPU route (256-thread groups with barriers, emulated
+    /// on CPU workers; 2026-12-16: /depth had one such attention past the 120 s dispatch watchdog on a 4-thread machine). Same result, and the default is the fastest.
+    /// Depth Anything's shape (6 heads of 64) with fewer tokens, its full 1,370 tokens, and the smallest shape the default takes.
     /// </summary>
     [TestMethod(Timeout = 180000)]
-    public async Task FusedAttention_Wasm_PerQueryMatchesAndBeatsTheGpuRoute() => await RunTest(async accelerator =>
+    public async Task<string> FusedAttention_Wasm_DefaultRouteMatchesAndIsTheFastest() => await RunTest(async accelerator =>
     {
         if (accelerator.AcceleratorType != AcceleratorType.Wasm) throw new UnsupportedTestException("Wasm's attention route");
-        const int H = 6, D = 64, S = 400;
-        var rnd = new Random(3);
-        float[] R() => Enumerable.Range(0, H * S * D).Select(_ => (float)(rnd.NextDouble() * 2 - 1)).ToArray();
-        using var q = accelerator.Allocate1D(R()); using var k = accelerator.Allocate1D(R()); using var v = accelerator.Allocate1D(R());
-        using var o = accelerator.Allocate1D<float>(H * S * D);
+        var rnd = new Random(3); var notes = new List<string>();
         using var reg = new OperatorRegistry(accelerator); using var pool = new BufferPool(accelerator);
         var op = reg.Resolve("FusedAttention")!;
-        async Task<(float[] Out, double Ms)> Run(bool grouped)
+        foreach (var (H, S, D, gpuToo) in new[] { (6, 400, 64, true), (6, 1370, 64, false), (6, 128, 64, false), (3, 130, 40, false) })
         {
-            bool was = FusedAttentionOperator.GroupedOnWasm;
-            FusedAttentionOperator.GroupedOnWasm = grouped;
-            try
+            float[] R() => Enumerable.Range(0, H * S * D).Select(_ => (float)(rnd.NextDouble() * 2 - 1)).ToArray();
+            using var q = accelerator.Allocate1D(R()); using var k = accelerator.Allocate1D(R()); using var v = accelerator.Allocate1D(R());
+            using var o = accelerator.Allocate1D<float>(H * S * D);
+            async Task<(float[] Out, double Ms, long Gemm)> Run(bool grouped, bool gemm)
             {
-                double ms = 0;
-                for (int pass = 0; pass < 2; pass++)   // the first pass compiles
+                FusedAttentionOperator.GroupedOnWasm = grouped; Kernels.GemmAttention.Enabled = gemm;
+                long before = Kernels.GemmAttention.Calls; double best = double.MaxValue;
+                for (int pass = 0; pass < 4; pass++)   // the first pass compiles
                 {
                     var sw = System.Diagnostics.Stopwatch.StartNew();
                     await op.ExecuteAsync(new OnnxOpContext
@@ -41,16 +40,26 @@ public abstract partial class MLTestBase
                         Pool = pool, InputNames = new[] { "q", "k", "v" }, ConstantValues = new Dictionary<string, float[]>(),
                     });
                     await accelerator.SynchronizeAsync();
-                    ms = sw.Elapsed.TotalMilliseconds;
+                    if (pass > 0) best = Math.Min(best, sw.Elapsed.TotalMilliseconds);
                 }
-                return (await o.CopyToHostAsync<float>(0, H * S * D), ms);
+                return (await o.CopyToHostAsync<float>(0, H * S * D), best, Kernels.GemmAttention.Calls - before);
             }
-            finally { FusedAttentionOperator.GroupedOnWasm = was; }
+            try
+            {
+                var own = await Run(false, true); var perQuery = await Run(false, false);
+                var gpu = gpuToo ? await Run(true, false) : default;
+                string note = $"{H} heads x {S} tokens x {D}: default {own.Ms:F1} ms, per-query {perQuery.Ms:F1}" + (gpuToo ? $", GPU route {gpu.Ms:F0}" : "");
+                notes.Add(note);
+                if (own.Gemm != 4 || perQuery.Gemm != 0) throw new Exception($"{note}: the multiply route ran {own.Gemm} / {perQuery.Gemm} times, expected 4 / 0");
+                foreach (var other in gpuToo ? new[] { perQuery, gpu } : new[] { perQuery })
+                {
+                    float worst = 0; for (int i = 0; i < own.Out.Length; i++) worst = Math.Max(worst, Math.Abs(own.Out[i] - other.Out[i]));
+                    if (own.Out.All(f => f == 0) || !(worst <= 1e-4f)) throw new Exception($"{note}: the routes differ by {worst:E2}");
+                    if (own.Ms > 1.2 * other.Ms) throw new Exception($"{note}: the default is not the fastest");
+                }
+            }
+            finally { FusedAttentionOperator.GroupedOnWasm = false; Kernels.GemmAttention.Enabled = true; }
         }
-        var gpu = await Run(true); var own = await Run(false);
-        float worst = 0; for (int i = 0; i < own.Out.Length; i++) worst = Math.Max(worst, Math.Abs(own.Out[i] - gpu.Out[i]));
-        Console.WriteLine($"[WasmAttention] {H} heads x {S} tokens x {D}: per-query {own.Ms:F0} ms, GPU route {gpu.Ms:F0} ms, max |d| {worst:E1}");
-        if (own.Out.All(f => f == 0) || !(worst <= 1e-4f)) throw new Exception($"the per-query route differs from the GPU route by {worst:E2}");
-        if (own.Ms > gpu.Ms) throw new Exception($"per-query {own.Ms:F0} ms is slower than the GPU route {gpu.Ms:F0} ms on Wasm: the routing is wrong");
+        return string.Join("; ", notes);
     });
 }

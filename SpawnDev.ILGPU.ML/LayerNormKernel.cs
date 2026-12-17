@@ -140,6 +140,20 @@ public class LayerNormKernel : IDisposable
             output[offset + i] = gamma[i] * ((input[offset + i] - mean) * invStd) + beta[i];
     }
 
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, float>? _wasmKernel;
+
+    /// <summary>The same for Wasm: one thread a row, no group to emulate, and f64 sums, which a CPU has in hardware.</summary>
+    private static void LayerNormRowImpl(Index1D row, ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> gamma, ArrayView1D<float, Stride1D.Dense> beta, int C, float epsilon)
+    {
+        int o = row * C;
+        double sum = 0.0, m2 = 0.0;
+        for (int i = 0; i < C; i++) sum += input[o + i];
+        double mean = sum / C;
+        for (int i = 0; i < C; i++) { double d = input[o + i] - mean; m2 += d * d; }
+        float m = (float)mean, invStd = 1f / MathF.Sqrt((float)(m2 / C) + epsilon);
+        for (int i = 0; i < C; i++) output[o + i] = gamma[i] * ((input[o + i] - m) * invStd) + beta[i];
+    }
+
     // Fused single-pass dispatch - same gate shape as NormalizationKernels.TryFusedRMSNorm. Returns false to
     // fall through to the two-pass path (WebGL, tiny groups).
     private bool TryFusedLayerNorm(
@@ -150,6 +164,12 @@ public class LayerNormKernel : IDisposable
         int rows, int C, float epsilon)
     {
         if (rows <= 0 || _accelerator.AcceleratorType == AcceleratorType.WebGL) return false;
+        if (Kernels.WasmGemm.Applies(_accelerator))
+        {
+            _wasmKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, float>(LayerNormRowImpl);
+            _wasmKernel(rows, input, output, gamma, beta, C, epsilon);
+            return true;
+        }
         int T = _fusedGroup != 0 ? _fusedGroup
             : (_fusedGroup = Math.Min(MaxLnGroup, (int)_accelerator.MaxNumThreadsPerGroup));
         if (T < 32) return false; // group too small to be worth it - keep the two-pass

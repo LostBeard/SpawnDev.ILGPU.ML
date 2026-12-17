@@ -4,19 +4,18 @@ using ILGPU.Runtime;
 namespace SpawnDev.ILGPU.ML;
 
 /// <summary>
-/// The NCHW convolution for Wasm, where a "thread" is a call on a CPU worker (as Kernels.WasmGemm): one thread per 16 neighbouring outputs of a row, each weight
-/// read once for all 16. No groups: the tiled kernels Wasm ran before share tiles among 256-thread groups, which it has to emulate.
+/// The NCHW convolution for Wasm, where a "thread" is a call on a CPU worker (as Kernels.WasmGemm): one thread per 8 neighbouring outputs of a row, each weight
+/// read once for all 8. No groups: the tiled kernels Wasm ran before share tiles among 256-thread groups, which it has to emulate.
 /// </summary>
 public partial class Conv2DKernel
 {
     private const int WasmCols = 8;
 
     /// <summary>
-    /// Which convolutions take it: large images, few weights an output. MEASURED 2026-12-17 (12 threads, Chrome, 3x3 unless noted), tiled kernel -> this one: 32 -> 32 channels
-    /// at 256x256 323 -> 75 ms, 16 -> 32 at 128x128 5x5 197 -> 70, 64 -> 64 at 128x128 149 -> 131; but 256 -> 256 at 32x32 96 -> 347 and 256 -> 512 at 32x32 1x1 36 -> 76:
-    /// there the tiled kernels' packed tiles (and Winograd) win over walking hundreds of small channel planes.
+    /// Which convolutions take Wasm's own kernels, this one or the packed one (Conv2DKernel.WasmPacked.cs). All, since ILGPU 5.4.83 gives a launch workers by its measured
+    /// time (before, by its item count: 256 -> 256 at 32x32 ran on one worker and lost to the tiled GPU kernels).
     /// </summary>
-    internal static bool WasmConvApplies(int inC, int kH, int kW, int outH, int outW) => (long)outH * outW >= 128 * 128 && (long)inC * kH * kW <= 64 * 9;
+    internal static bool WasmConvApplies(int inC, int kH, int kW, int outH, int outW) => true;
 
     /// <summary>Tests: every NCHW convolution on Wasm takes it.</summary>
     internal static bool ForceWasmConv { get; set; }
@@ -32,13 +31,15 @@ public partial class Conv2DKernel
         int batch, int inC, int inH, int inW, int outC, int kH, int kW, int strideH, int strideW, int padTop, int padLeft, int outH, int outW, int dilationH, int dilationW, int activation)
     {
         if (!Kernels.WasmGemm.Applies(_accelerator) || !(ForceWasmConv || WasmConvApplies(inC, kH, kW, outH, outW))) return false;
-        _wasmConv ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<float, Stride1D.Dense>, WasmConvShape>(WasmConvImpl);
-        _wasmConv(batch * outC * outH * ((outW + WasmCols - 1) / WasmCols), input, weight, bias, output, new WasmConvShape
+        var shape = new WasmConvShape
         {
             InC = inC, InH = inH, InW = inW, OutC = outC, KH = kH, KW = kW, StrideH = strideH, StrideW = strideW, PadTop = padTop, PadLeft = padLeft, OutH = outH, OutW = outW,
             DilationH = dilationH, DilationW = dilationW, Act = activation,
-        });
+        };
+        if (TryWasmPacked(input, weight, bias, output, batch, shape)) return true;
+        _wasmConv ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+            ArrayView1D<float, Stride1D.Dense>, WasmConvShape>(WasmConvImpl);
+        _wasmConv(batch * outC * outH * ((outW + WasmCols - 1) / WasmCols), input, weight, bias, output, shape);
         return true;
     }
 

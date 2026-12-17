@@ -775,6 +775,29 @@ public class NormalizationKernels : IDisposable
         }
     }
 
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, float, int>? _wasmRms;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, float, int>? _wasmAddRms;
+
+    /// <summary><see cref="RMSNormFusedImpl"/> for Wasm: one thread a row, no group to emulate.</summary>
+    private static void RMSNormRowImpl(Index1D row, ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> weight, int C, float epsilon, int hasWeight)
+    {
+        int o = row * C;
+        double sum = 0.0;
+        for (int i = 0; i < C; i++) { double v = input[o + i]; sum += v * v; }
+        float inv = 1f / MathF.Sqrt((float)(sum / C) + epsilon);
+        for (int i = 0; i < C; i++) output[o + i] = input[o + i] * inv * (hasWeight != 0 ? weight[i] : 1f);
+    }
+
+    /// <summary><see cref="AddRMSNormFusedImpl"/> for Wasm: one thread a row, no group to emulate.</summary>
+    private static void AddRMSNormRowImpl(Index1D row, ArrayView1D<float, Stride1D.Dense> a, ArrayView1D<float, Stride1D.Dense> b, ArrayView1D<float, Stride1D.Dense> residualOut, ArrayView1D<float, Stride1D.Dense> normedOut, ArrayView1D<float, Stride1D.Dense> weight, int C, float epsilon, int hasWeight)
+    {
+        int o = row * C;
+        double sum = 0.0;
+        for (int i = 0; i < C; i++) { float x = a[o + i] + b[o + i]; residualOut[o + i] = x; double v = x; sum += v * v; }
+        float inv = 1f / MathF.Sqrt((float)(sum / C) + epsilon);
+        for (int i = 0; i < C; i++) normedOut[o + i] = residualOut[o + i] * inv * (hasWeight != 0 ? weight[i] : 1f);
+    }
+
     // Single-pass fused RMSNorm on any backend with a group (everything but WebGL's TF path); fuses the
     // two-pass stats + apply into one dispatch (no second dispatch, no invRms round-trip). Returns false to
     // fall through to the two-pass path. hasWeight 0 = weightless. The whole group reduces the sum-of-squares
@@ -785,6 +808,12 @@ public class NormalizationKernels : IDisposable
         int rows, int C, float epsilon, int hasWeight)
     {
         if (rows <= 0 || _accelerator.AcceleratorType == AcceleratorType.WebGL) return false;
+        if (WasmGemm.Applies(_accelerator))
+        {
+            _wasmRms ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, float, int>(RMSNormRowImpl);
+            _wasmRms(rows, input, output, weight, C, epsilon, hasWeight);
+            return true;
+        }
         int T = _rmsFusedGroup != 0 ? _rmsFusedGroup
             : (_rmsFusedGroup = (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)Math.Min(MaxRmsGroup, (int)_accelerator.MaxNumThreadsPerGroup) + 1) >> 1);   // a power of two: the partials reduce by a tree
         if (T < 32) return false; // group too small to be worth it — keep the two-pass
@@ -803,6 +832,14 @@ public class NormalizationKernels : IDisposable
         ArrayView1D<float, Stride1D.Dense> weight, int rows, int C, float epsilon, int hasWeight)
     {
         if (rows <= 0 || _accelerator.AcceleratorType == AcceleratorType.WebGL) return false;
+        if (WasmGemm.Applies(_accelerator))
+        {
+            if (hasWeight == 0) { _dummyRmsWeight ??= _accelerator.Allocate1D(new float[1]); weight = _dummyRmsWeight.View; }
+            _wasmAddRms ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, float, int>(AddRMSNormRowImpl);
+            _wasmAddRms(rows, a, b, residualOut, normedOut, weight, C, epsilon, hasWeight);
+            LastAddRmsKernel = "row";
+            return true;
+        }
         int T = _rmsFusedGroup != 0 ? _rmsFusedGroup
             : (_rmsFusedGroup = (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)Math.Min(MaxRmsGroup, (int)_accelerator.MaxNumThreadsPerGroup) + 1) >> 1);   // a power of two: the partials reduce by a tree
         if (T < 32) return false;
