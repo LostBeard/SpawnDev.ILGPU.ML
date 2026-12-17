@@ -103,6 +103,9 @@ public static class GraphOptimizer
 
         int fusedLinear = skip.Contains("linear") ? 0 : FuseLinearLayers(optimized);
 
+        // Pass 3b6: a dynamically quantized linear layer (MatMulInteger, Cast, Mul by the scales, Add) -> ONE MatMulIntegerToFloat
+        LastMatMulIntegerFused = skip.Contains("mminteger") ? 0 : FuseMatMulIntegerToFloat(optimized);
+
         // Pass 3b: Fuse a full decomposed self-attention subgraph (Q·Kᵀ → scale → [+zero-bias] → Softmax →
         // [Cast] → probs·V) into ONE flash-style FusedAttention node — never materializes the [B·H, S, S]
         // scores. Runs BEFORE FuseScaledMatMul so the Q·Kᵀ MatMul is still raw. This is the SD-UNet memory
@@ -1618,6 +1621,61 @@ public static class GraphOptimizer
     /// Common in attention: scores = (Q * K^T) / sqrt(d_k)
     /// The Mul/Div by a constant scalar is folded into the MatMul as a scale factor.
     /// </summary>
+    /// <summary>How many layers the last FuseMatMulIntegerToFloat run claimed.</summary>
+    public static int LastMatMulIntegerFused;
+
+    /// <summary>
+    /// ONNX Runtime's quantize_dynamic writes a linear layer as five nodes after its DynamicQuantizeLinear: y = MatMulInteger(x_q, W_q, x_zp, W_zp), c = Cast(y, float),
+    /// s = Mul(x_scale, W_scale), m = Mul(c, s), out = Add(m, bias). One <c>MatMulIntegerToFloat</c> does all of it. ZipVoice's int8 decoder holds 298 of them, and on
+    /// WebGL every dispatch costs 2-4 ms whatever it computes (2026-12-17). Claimed only when y, c and m have no other reader, both scales are one value (x_scale from a
+    /// DynamicQuantizeLinear or an initializer, W_scale an initializer) and the bias is an initializer of the weight's N values; without such an Add the node keeps m's name.
+    /// </summary>
+    private static int FuseMatMulIntegerToFloat(ModelGraph graph)
+    {
+        var nodes = graph.Nodes;
+        var readers = new Dictionary<string, List<int>>(StringComparer.Ordinal); var producer = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (int j = 0; j < nodes.Count; j++)
+        {
+            foreach (var i in nodes[j].Inputs) if (!string.IsNullOrEmpty(i)) { if (!readers.TryGetValue(i, out var l)) readers[i] = l = new(); l.Add(j); }
+            foreach (var o in nodes[j].Outputs) if (!string.IsNullOrEmpty(o)) producer[o] = j;
+        }
+        var graphOutputs = new HashSet<string>(graph.Outputs.Select(o => o.Name), StringComparer.Ordinal);
+        int Only(string name, string op) => !graphOutputs.Contains(name) && readers.TryGetValue(name, out var l) && l.Count == 1 && nodes[l[0]].OpType == op ? l[0] : -1;
+        static int Count(int[] shape) => shape.Aggregate(1, (a, b) => a * b);
+        bool OneValue(string name) => graph.Initializers.TryGetValue(name, out var shape) ? Count(shape) == 1
+            : producer.TryGetValue(name, out int p) && nodes[p].OpType == "DynamicQuantizeLinear" && nodes[p].Outputs.Count > 1 && nodes[p].Outputs[1] == name;
+        var remove = new HashSet<int>(); var replace = new Dictionary<int, GraphNode>();
+        for (int i = 0; i < nodes.Count; i++)
+        {
+            var mm = nodes[i];
+            if (mm.OpType != "MatMulInteger" || mm.Inputs.Count < 2 || !graph.Initializers.TryGetValue(mm.Inputs[1], out var weight) || weight.Length != 2) continue;
+            int cast = Only(mm.Outputs[0], "Cast"); if (cast < 0) continue;
+            if (nodes[cast].Attributes == null || !nodes[cast].Attributes.TryGetValue("to", out var to) || to.ValueKind != JsonValueKind.Number || to.GetInt32() != 1) continue;
+            int mul = Only(nodes[cast].Outputs[0], "Mul"); if (mul < 0 || nodes[mul].Inputs.Count != 2) continue;
+            string scale = nodes[mul].Inputs[nodes[mul].Inputs[0] == nodes[cast].Outputs[0] ? 1 : 0];
+            if (!producer.TryGetValue(scale, out int sp) || nodes[sp].OpType != "Mul" || nodes[sp].Inputs.Count != 2) continue;
+            string sa = nodes[sp].Inputs[0], sb = nodes[sp].Inputs[1];
+            if (graph.Initializers.ContainsKey(sa) && !graph.Initializers.ContainsKey(sb)) (sa, sb) = (sb, sa);
+            if (!graph.Initializers.ContainsKey(sb) || !OneValue(sa) || !OneValue(sb)) continue;
+            int last = mul; string bias = "";
+            int add = Only(nodes[mul].Outputs[0], "Add");
+            if (add >= 0 && nodes[add].Inputs.Count == 2)
+            {
+                string other = nodes[add].Inputs[nodes[add].Inputs[0] == nodes[mul].Outputs[0] ? 1 : 0];
+                if (graph.Initializers.TryGetValue(other, out var bs) && Count(bs) == weight[1] && (bs.Length == 0 || bs[^1] == weight[1]) && bs.Length <= 1) { last = add; bias = other; }
+            }
+            string Input(int k) => mm.Inputs.Count > k ? mm.Inputs[k] : "";
+            var inputs = new List<string> { mm.Inputs[0], mm.Inputs[1], sa, sb, Input(2), Input(3) };
+            if (bias.Length > 0) inputs.Add(bias);
+            replace[last] = new GraphNode { OpType = "MatMulIntegerToFloat", Inputs = inputs, Outputs = new List<string> { nodes[last].Outputs[0] } };
+            remove.Add(i); remove.Add(cast); if (last != mul) remove.Add(mul);
+        }
+        if (replace.Count == 0) return 0;
+        graph.Nodes = nodes.Select((n, i) => replace.TryGetValue(i, out var f) ? f : n).Where((_, i) => !remove.Contains(i)).ToList();   // the scales' Mul goes with the dead nodes
+        if (OptTrace) Console.WriteLine($"[GraphOptimizer] mminteger: {replace.Count} quantized linear layers fused");
+        return replace.Count;
+    }
+
     private static int FuseScaledMatMul(ModelGraph graph)
     {
         int fusedCount = 0;

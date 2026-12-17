@@ -56,7 +56,7 @@ public class OperatorRegistry : IDisposable
         "GlobalAveragePool", "GlobalLpPool", "GlobalMaxPool", "Greater", "GreaterOrEqual", "GridSample", "GroupNormalization", "HammingWindow",
         "HannWindow", "HardSigmoid", "HardSwish", "Hardmax", "Identity", "If", "ImageDecoder", "InstanceNormalization",
         "IsInf", "IsNaN", "LRN", "LSTM", "LayerNormalization", "LeakyRelu", "Less", "LessOrEqual",
-        "Log", "LogSoftmax", "Loop", "LpNormalization", "LpPool", "MatMul", "MatMulInteger", "Max",
+        "Log", "LogSoftmax", "Loop", "LpNormalization", "LpPool", "MatMul", "MatMulInteger", "MatMulIntegerToFloat", "Max",
         "MaxPool", "MaxRoiPool", "MaxUnpool", "Mean", "MeanVarianceNormalization", "MelWeightMatrix", "Min", "Mish",
         "MoE", "Mod", "Mul", "Multinomial", "Neg", "NegativeLogLikelihoodLoss", "NonMaxSuppression", "NonZero", "Not",
         "OneHot", "Optional", "OptionalGetElement", "OptionalHasElement", "Or", "PRelu", "Pad", "Pow",
@@ -441,7 +441,7 @@ public class OperatorRegistry : IDisposable
         Register(new ImageDecoderOperator(this)); Register(new AffineGridOperator(this));
         Register(new GridSampleOperator(this)); Register(new Col2ImOperator(this));
         Register(new DeformConvOperator(this)); Register(new RoiAlignOperator(this));
-        Register(new ConvIntegerOperator(this)); Register(new MatMulIntegerOperator(this));
+        Register(new ConvIntegerOperator(this)); Register(new MatMulIntegerOperator(this)); Register(new MatMulIntegerToFloatOperator(this));
         Register(new QLinearConvOperator(this)); Register(new QLinearMatMulOperator(this));
         Register(new DFTOperatorImpl(this)); Register(new STFTOperatorImpl(this));
         Register(new MelWeightMatrixOperatorImpl(this));

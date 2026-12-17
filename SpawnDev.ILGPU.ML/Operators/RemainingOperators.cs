@@ -558,10 +558,12 @@ public class MatMulIntegerOperator(OperatorRegistry reg) : IOnnxOperator
         outShape.Add(N);
         return new[] { outShape.ToArray() };
     }
-    public void Execute(OnnxOpContext ctx)
+    // Inputs: A, B, [a_zero_point], [b_zero_point]
+    public void Execute(OnnxOpContext ctx) => Multiply(reg, ctx, 2, 3);
+
+    /// <summary>outputs[0] = matmul(A - a_zero_point, B - b_zero_point), the zero points being inputs <paramref name="azp"/> and <paramref name="bzp"/>. Returns N, the columns.</summary>
+    internal static int Multiply(OperatorRegistry reg, OnnxOpContext ctx, int azp, int bzp)
     {
-        // MatMulInteger: y = matmul(A - a_zero_point, B - b_zero_point)
-        // Inputs: A, B, [a_zero_point], [b_zero_point]
         var a = ctx.Inputs[0]; var b = ctx.Inputs[1];
         var aShape = a.Shape; var bShape = b.Shape;
         // Read the contraction dim from the LAST axis, not axis 1 - they coincide only at rank 2.
@@ -578,17 +580,17 @@ public class MatMulIntegerOperator(OperatorRegistry reg) : IOnnxOperator
         // "no host value" must not mean "no correction". Only an initializer's known value may skip the work.
         ArrayView1D<float, Stride1D.Dense> aData = a.Data, bData = b.Data;
         Tensor? aAdj = null, bAdj = null;
-        if (!ctx.IsConstantZero(2))
+        if (!ctx.IsConstantZero(azp))
         {
             // scalar, or PER-ROW of A [M, K]: one value per row of the FLATTENED matrix (rows, not M: every leading axis contributes rows)
-            int azpCount = ctx.Inputs[2].ElementCount;
+            int azpCount = ctx.Inputs[azp].ElementCount;
             aAdj = ctx.Pool.Rent(aShape, "_mmi_a");
-            if (azpCount == 1) reg.ElementWise.BroadcastSub(a.Data, ctx.Inputs[2].Data, aAdj.Data, a.ElementCount, 1);
+            if (azpCount == 1) reg.ElementWise.BroadcastSub(a.Data, ctx.Inputs[azp].Data, aAdj.Data, a.ElementCount, 1);
             else if (azpCount == rows && K > 0)
             {
                 // BroadcastSub and AddBias index by COLUMN (i % C): the row form is a kernel of its own
-                var zpBuf = ctx.Pool.Rent(ctx.Inputs[2].Shape, "_mmi_azp");
-                reg.ElementWise.Scale(ctx.Inputs[2].Data, zpBuf.Data, azpCount, -1f);
+                var zpBuf = ctx.Pool.Rent(ctx.Inputs[azp].Shape, "_mmi_azp");
+                reg.ElementWise.Scale(ctx.Inputs[azp].Data, zpBuf.Data, azpCount, -1f);
                 aAdj.Data.SubView(0, a.ElementCount).CopyFrom(a.Data.SubView(0, a.ElementCount));
                 reg.ElementWise.AddRowBias(aAdj.Data, zpBuf.Data, a.ElementCount, K);
                 ctx.Pool.Return(zpBuf);
@@ -599,16 +601,16 @@ public class MatMulIntegerOperator(OperatorRegistry reg) : IOnnxOperator
                     $"{rows} (per-row of A [{string.Join(",", aShape)}] flattened to [{rows},{K}]).");
             aData = aAdj.Data;
         }
-        if (!ctx.IsConstantZero(3))
+        if (!ctx.IsConstantZero(bzp))
         {
             // scalar, or PER-COLUMN of B [K, N]
-            int bzpCount = ctx.Inputs[3].ElementCount;
+            int bzpCount = ctx.Inputs[bzp].ElementCount;
             if (bzpCount != 1 && bzpCount != N)
                 throw new NotSupportedException(
                     $"MatMulInteger b_zero_point has {bzpCount} values; expected 1 (per-tensor) or " +
                     $"{N} (per-column of B [{K},{N}]).");
             bAdj = ctx.Pool.Rent(bShape, "_mmi_b");
-            reg.ElementWise.BroadcastSub(b.Data, ctx.Inputs[3].Data, bAdj.Data, b.ElementCount, bzpCount);
+            reg.ElementWise.BroadcastSub(b.Data, ctx.Inputs[bzp].Data, bAdj.Data, b.ElementCount, bzpCount);
             bData = bAdj.Data;
         }
 
@@ -625,8 +627,45 @@ public class MatMulIntegerOperator(OperatorRegistry reg) : IOnnxOperator
         }
         if (aAdj != null) ctx.Pool.Return(aAdj);
         if (bAdj != null) ctx.Pool.Return(bAdj);
+        return N;
     }
 }
+
+/// <summary>
+/// ONNX Runtime's fused form of a dynamically quantized linear layer (com.microsoft): Y = matmul(A - a_zero_point, B - b_zero_point) * a_scale * b_scale + bias.
+/// Inputs: A, B, a_scale, b_scale, [a_zero_point], [b_zero_point], [bias]. Scales: a_scale one value, b_scale one value or one per column. GraphOptimizer builds it
+/// from MatMulInteger, Cast, Mul (the scales), Mul, Add: two dispatches after the zero point instead of five nodes.
+/// </summary>
+public class MatMulIntegerToFloatOperator(OperatorRegistry reg) : IOnnxOperator
+{
+    private readonly MatMulIntegerOperator _shape = new(reg);
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>? _finish;
+
+    public string OpType => "MatMulIntegerToFloat";
+    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs) => _shape.InferOutputShapes(inputs, attrs);
+
+    public void Execute(OnnxOpContext ctx)
+    {
+        int N = MatMulIntegerOperator.Multiply(reg, ctx, 4, 5), count = ctx.Outputs[0].ElementCount;
+        var sa = ctx.Inputs[2]; var sb = ctx.Inputs[3];
+        bool hasBias = ctx.Inputs.Length > 6 && ctx.Inputs[6] != null;
+        if (sa.ElementCount != 1 || (sb.ElementCount != 1 && sb.ElementCount != N) || (hasBias && ctx.Inputs[6].ElementCount != N))
+            throw new NotSupportedException($"MatMulIntegerToFloat: {sa.ElementCount} a_scale, {sb.ElementCount} b_scale and {(hasBias ? ctx.Inputs[6].ElementCount : 0)} bias values for {N} columns");
+        _finish ??= reg.Accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+            ArrayView1D<float, Stride1D.Dense>, int, int, int>(FinishImpl);
+        _finish(count, ctx.Outputs[0].Data.SubView(0, count), sa.Data, sb.Data, hasBias ? ctx.Inputs[6].Data : reg.GetOrCreateZeroBias(N), N, sb.ElementCount, hasBias ? 1 : 0);
+    }
+
+    private static void FinishImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> y, ArrayView1D<float, Stride1D.Dense> aScale, ArrayView1D<float, Stride1D.Dense> bScale,
+        ArrayView1D<float, Stride1D.Dense> bias, int n, int bScales, int hasBias)
+    {
+        int col = i % n;
+        float v = y[i] * (aScale[0] * bScale[bScales == 1 ? 0 : col]);
+        if (hasBias != 0) v += bias[col];
+        y[i] = v;
+    }
+}
+
 
 public class QLinearConvOperator(OperatorRegistry reg) : IOnnxOperator
 {

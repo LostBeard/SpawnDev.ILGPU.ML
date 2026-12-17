@@ -566,7 +566,7 @@ public class GraphExecutor : IDisposable
                     return 2.0 * Elems(a) * perIn;
                 }
                 break;
-            case "MatMul": case "Gemm": case "FusedLinear": case "BatchedMatMul": case "MatMulInteger":
+            case "MatMul": case "Gemm": case "FusedLinear": case "BatchedMatMul": case "MatMulInteger": case "MatMulIntegerToFloat":
                 if (a is { Length: >= 1 } && b != null && a[^1] > 0)
                     return 2.0 * Elems(a) * Elems(b) / a[^1];
                 break;
@@ -677,7 +677,7 @@ public class GraphExecutor : IDisposable
     /// batch 4 went to the GPU as one submission and hung the device; LtxDiT had the same). Elementwise nodes between two of these are cheap.
     /// </summary>
     private static readonly HashSet<string> HeavyOps = new(StringComparer.Ordinal)
-    { "MatMul", "Gemm", "Conv", "ConvTranspose", "FusedAttention", "FusedLinear", "BatchedMatMul", "Einsum", "MatMulInteger", "QLinearMatMul", "Attention", "MultiHeadAttention" };
+    { "MatMul", "Gemm", "Conv", "ConvTranspose", "FusedAttention", "FusedLinear", "BatchedMatMul", "Einsum", "MatMulInteger", "MatMulIntegerToFloat", "QLinearMatMul", "Attention", "MultiHeadAttention" };
     private bool _browserSubmits => _browserSubmitsCache ??= Trellis2.DeviceSync.IsBrowser(_accelerator);
     private bool? _browserSubmitsCache;
 
