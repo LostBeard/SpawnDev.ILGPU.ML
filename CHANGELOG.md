@@ -2,10 +2,16 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
-## Unreleased
+## 5.8.79
+
+On SpawnDev.ILGPU 5.4.81.
 
 - **1-D convolutions no longer pay a division and a remainder for every product**: Kokoro on Wasm 40.9 s -> 9.6 s for a 1.6 s sentence (RTX 4070 PC, 12 threads).
   `Conv1D` and `ConvTranspose1D` find the taps that count once per output. Same products in the same order.
+- **Wasm has its own matrix multiply and convolution** (`Kernels.WasmGemm`, `Conv2DKernel.Wasm.cs`) instead of the GPU kernels, whose 256-thread groups it has to
+  emulate: MatMul and fused linear 1.2 to 14 times faster with the same bits; convolutions of large images with few channels up to 4 times (the others keep the tiled
+  kernels, which are faster there). Demo pages on Wasm, the same PC: Text to Speech 70 -> 19 s, Text Generation 63 -> 8 s, Background Removal 43 -> 30 s, Super
+  Resolution 8.5 -> 2.9 s, Depth 23 -> 16 s.
 - **FIX: `Conv` on [N, C, L] computed only the first item of a batch, and gave wrong results when the two ends are padded differently** (causal models).
 - Demo: Text to Speech offers WebGL, 15 times faster than Wasm on a PC with a GPU but no WebGPU.
 
