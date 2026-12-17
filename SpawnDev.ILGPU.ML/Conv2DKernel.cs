@@ -784,6 +784,8 @@ public partial class Conv2DKernel : IDisposable
                 $"(batch={batch} outH={outH} outW={outW} outC={outC}, inC={inC} inH={inH} inW={inW} kH={kH} kW={kW} stride={stride} pads=[{padTop},{padLeft},{padBottom},{padRight}] dilation={dilationH}x{dilationW}). " +
                 $"Upstream shape inference allocated wrong size.");
 
+        if (TryWasm(input, weight, bias, output, batch, inC, inH, inW, outC, kH, kW, stride, strideW, padTop, padLeft, outH, outW, dilationH, dilationW, activation)) return;
+
         // Implicit-GEMM tiled route: backends with a 256-thread group + shared memory (not WebGL, not CPU's
         // 16/axis groups), and enough work that a 64x64-tiled launch beats the naive kernel's zero-setup
         // (tiny convs keep the naive path - a 1-tile launch has no reuse to win). K/N thresholds are the

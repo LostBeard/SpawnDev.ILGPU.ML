@@ -280,6 +280,8 @@ public partial class FusedLinearKernel : IDisposable
     }
 
 
+    private WasmGemm? _wasm;
+
     /// <summary>
     /// Fused linear: output = activation(input @ weights + bias)
     /// Input: [M, K], Weights: [K, N], Bias: [N], Output: [M, N]
@@ -292,6 +294,12 @@ public partial class FusedLinearKernel : IDisposable
         int M, int K, int N,
         FusedActivation activation = FusedActivation.None)
     {
+        if (WasmGemm.Applies(_accelerator) && activation is (FusedActivation.None or FusedActivation.ReLU or FusedActivation.GELU or FusedActivation.SiLU))
+        {
+            (_wasm ??= new(_accelerator)).Linear(input, weights, bias, output, M, K, N, activation switch { FusedActivation.ReLU => 1, FusedActivation.GELU => 2, FusedActivation.SiLU => 5, _ => 0 });
+            return;
+        }
+
         // ── Fast path: register-blocked shared-memory GEMM with fused bias + activation ──
         // None / ReLU / GELU / SiLU have a register-blocked variant (the decoder-FFN + SD-ResNet/FFN lever).
         // Routes exactly like RegisterBlockedMatMul: large enough to fill a 64×64 tile AND the backend can launch
@@ -656,7 +664,7 @@ public partial class FusedLinearKernel : IDisposable
     private static float FusedActivate(float acc, float bias, int activation) => FusedActivateSum(acc + bias, activation);
 
     /// <summary>The activation of a sum that already has its bias. Call it once, in a loop: every call site is inlined into the shader.</summary>
-    private static float FusedActivateSum(float v, int activation)
+    internal static float FusedActivateSum(float v, int activation)
     {
         if (activation == 1) return v > 0f ? v : 0f;            // ReLU
         if (activation == 5) return v / (1f + XMath.Exp(-v));   // SiLU = x·sigmoid(x)

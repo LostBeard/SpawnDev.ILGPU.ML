@@ -28,7 +28,8 @@ public abstract partial class MLTestBase
             (64, 256, 768, FusedActivation.None, false),     // K below the minimum
             (512, 1024, 512, FusedActivation.None, false),   // 64 tiles: enough to fill the GPU unsplit
         };
-        bool saved = FusedLinearKernel.SplitK;
+        bool saved = FusedLinearKernel.SplitK, savedWasm = WasmGemm.Enabled;
+        WasmGemm.Enabled = false;   // Wasm has its own multiply; this tests the GPU kernels there too
         var notes = new List<string>();
         try
         {
@@ -69,7 +70,7 @@ public abstract partial class MLTestBase
                 }
             }
         }
-        finally { FusedLinearKernel.SplitK = saved; }
+        finally { FusedLinearKernel.SplitK = saved; WasmGemm.Enabled = savedWasm; }
         var line = $"[SplitK] {accelerator.AcceleratorType}: " + string.Join("; ", notes);
         Console.WriteLine(line);
         return line;

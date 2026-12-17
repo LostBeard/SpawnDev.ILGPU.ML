@@ -366,12 +366,15 @@ public class MatMulKernel
     /// Auto-selects register-blocked path (4×4 per thread, 64×64 tiles) for large matrices
     /// when the hardware supports it (≥256 threads/group). Falls back to 16×16 tiled or simple.
     /// </summary>
+    private WasmGemm? _wasm;
+
     public void MatMul(
         ArrayView1D<float, Stride1D.Dense> A,
         ArrayView1D<float, Stride1D.Dense> B,
         ArrayView1D<float, Stride1D.Dense> C,
         int M, int K, int N)
     {
+        if (WasmGemm.Applies(_accelerator)) { (_wasm ??= new(_accelerator)).Multiply(A, B, C, 1, M, K, N); return; }
         var accelerator = _accelerator;
         EnsureKernelsLoaded(accelerator);
 
@@ -521,6 +524,7 @@ public class MatMulKernel
         ArrayView1D<float, Stride1D.Dense> C,
         int batchSize, int M, int K, int N)
     {
+        if (WasmGemm.Applies(_accelerator)) { (_wasm ??= new(_accelerator)).Multiply(A, B, C, batchSize, M, K, N); return; }
         var accelerator = _accelerator;
         EnsureKernelsLoaded(accelerator);
 

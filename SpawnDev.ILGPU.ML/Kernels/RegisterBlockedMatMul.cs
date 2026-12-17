@@ -49,12 +49,15 @@ public partial class RegisterBlockedMatMul
     /// Uses register blocking for maximum throughput on large matrices.
     /// Falls back to simple kernel for matrices smaller than one tile.
     /// </summary>
+    private WasmGemm? _wasm;
+
     public void MatMul(
         ArrayView1D<float, Stride1D.Dense> A,
         ArrayView1D<float, Stride1D.Dense> B,
         ArrayView1D<float, Stride1D.Dense> C,
         int M, int K, int N)
     {
+        if (WasmGemm.Applies(_accelerator)) { (_wasm ??= new(_accelerator)).Multiply(A, B, C, 1, M, K, N); return; }
         // For small matrices, register blocking overhead isn't worth it
         if (M < TILE || N < TILE || _accelerator.MaxNumThreadsPerGroup < BLOCK * BLOCK)
         {
@@ -241,6 +244,7 @@ public partial class RegisterBlockedMatMul
         ArrayView1D<float, Stride1D.Dense> C,
         int batchSize, int M, int K, int N)
     {
+        if (WasmGemm.Applies(_accelerator)) { (_wasm ??= new(_accelerator)).Multiply(A, B, C, batchSize, M, K, N); return; }
         if (M < TILE || N < TILE || _accelerator.MaxNumThreadsPerGroup < BLOCK * BLOCK)
         {
             _simpleBatchedKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D,
