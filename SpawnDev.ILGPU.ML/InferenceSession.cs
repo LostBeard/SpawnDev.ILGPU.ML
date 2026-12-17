@@ -867,7 +867,9 @@ public class InferenceSession : IDisposable, IDeviceSized
             ModelFormat.GGUF => await CreateFromGGUFStreamAsync(
                 accelerator, stream, onProgress, ct).ConfigureAwait(false),
 
-            ModelFormat.TFLite or ModelFormat.SafeTensors or ModelFormat.PyTorch
+            ModelFormat.TFLite => await CreateFromTFLiteStreamAsync(accelerator, stream, onProgress, ct).ConfigureAwait(false),
+
+            ModelFormat.SafeTensors or ModelFormat.PyTorch
                 or ModelFormat.CoreML or ModelFormat.TFGraphDef
                 => await CreateFromFileAfterDrainAsync(
                     accelerator, stream, format, onProgress, inputShapes, enableOptimization, ct)
@@ -875,7 +877,7 @@ public class InferenceSession : IDisposable, IDeviceSized
 
             _ => throw new NotSupportedException(
                 $"Streaming load does not support format '{format}'. Supported for auto-detect create: "
-                + "ONNX, GGUF (streamed), and TFLite / SafeTensors / PyTorch / CoreML / TFGraphDef "
+                + "ONNX, GGUF, TFLite (streamed), and SafeTensors / PyTorch / CoreML / TFGraphDef "
                 + $"(drained when ≤ {MaxByteArrayLoadFromStream / (1024 * 1024)} MB)."),
         };
     }
@@ -2217,7 +2219,42 @@ public class InferenceSession : IDisposable, IDeviceSized
         onProgress?.Invoke("parse", 0);
         var (graph, cpuWeightsAll) = TFLite.TFLiteLoader.LoadModel(tfliteBytes);
         onProgress?.Invoke("parse", 100);
+        var build = BuildTFLiteAsync(accelerator, graph, cpuWeightsAll, null, onProgress);
+        return build.IsCompleted ? build.GetAwaiter().GetResult() : throw new InvalidOperationException("a TFLite build without a stream does not wait");
+    }
 
+    /// <summary>
+    /// Create an InferenceSession from a .tflite file in a seekable stream: its tables are read, then each weight goes to the GPU on its own (float32 from a browser
+    /// stream without entering .NET). Async reads only, so an OPFS / Blob stream works. The caller keeps the stream.
+    /// </summary>
+    public static async Task<InferenceSession> CreateFromTFLiteStreamAsync(
+        Accelerator accelerator, Stream stream, Action<string, int>? onProgress = null, CancellationToken ct = default)
+    {
+        if (!stream.CanSeek) throw new ArgumentException("needs a seekable stream", nameof(stream));
+        onProgress?.Invoke("parse", 0);
+        var (graph, weights, deferred, model) = await TFLite.TFLiteLoader.LoadFromStreamAsync(stream, ct).ConfigureAwait(false);
+        onProgress?.Invoke("parse", 100);
+        return await BuildTFLiteAsync(accelerator, graph, weights, async (pool, gpuWeights) =>
+        {
+            int done = 0;
+            foreach (var (name, tensor) in deferred)
+            {
+                int elements = model.ConstantElements(tensor), bytes = elements * TFLite.TFLiteModel.BytesPerElement(tensor.Type);
+                long offset = model.Buffers[tensor.BufferIndex].DataOffset;
+                int onnxType = tensor.Type switch { TFLite.TFLiteTensorType.Float32 => 1, TFLite.TFLiteTensorType.Float16 => 10, TFLite.TFLiteTensorType.Int32 => 6, _ => 0 };
+                gpuWeights[name] = onnxType != 0
+                    ? await pool.AllocatePermanentFromStreamAsync(stream, offset, bytes, onnxType, tensor.Shape, name, ct).ConfigureAwait(false)
+                    // quantized: scale and zero point applied here, one weight at a time
+                    : pool.AllocatePermanent(TFLite.TFLiteModel.Decode(tensor, await TFLite.SparseFile.ReadExactlyAsync(stream, offset, bytes, ct).ConfigureAwait(false), 0, elements)!, tensor.Shape, name);
+                onProgress?.Invoke("upload", 100 * ++done / deferred.Count);
+            }
+        }, onProgress).ConfigureAwait(false);
+    }
+
+    /// <summary>Both TFLite loaders' second half. Without <paramref name="uploadRest"/> it completes synchronously.</summary>
+    private static async Task<InferenceSession> BuildTFLiteAsync(Accelerator accelerator, ModelGraph graph, Dictionary<string, float[]> cpuWeightsAll,
+        Func<BufferPool, Dictionary<string, Tensor>, Task>? uploadRest, Action<string, int>? onProgress)
+    {
         // Extract small constant values for shape inference
         graph.ConstantData ??= new Dictionary<string, int[]>();
         var constantFloatValues = new Dictionary<string, float[]>();
@@ -2259,6 +2296,8 @@ public class InferenceSession : IDisposable, IDeviceSized
                 loaded++;
             }
         }
+        if (uploadRest != null) await uploadRest(pool, gpuWeights).ConfigureAwait(false);
+        loaded = gpuWeights.Count;
         onProgress?.Invoke("upload", 100);
 
         if (VerboseLogging) Console.WriteLine($"[InferenceSession] TFLite: {graph.Name}, {compiled.Nodes.Length} nodes, {loaded} weights uploaded");

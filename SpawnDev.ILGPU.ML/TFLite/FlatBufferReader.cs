@@ -8,29 +8,31 @@ namespace SpawnDev.ILGPU.ML.TFLite;
 public class FlatBufferReader
 {
     private readonly byte[] _data;
+    private readonly SparseFile? _sparse;   // a file read in parts (TFLiteLoader.LoadFromStreamAsync); then _data is empty
 
     public FlatBufferReader(byte[] data) => _data = data;
+    internal FlatBufferReader(SparseFile file) { _data = Array.Empty<byte>(); _sparse = file; }
 
+    /// <summary>The whole file. Empty when it is read in parts.</summary>
     public byte[] Data => _data;
-    public int Length => _data.Length;
+    public int Length => _sparse?.Length ?? _data.Length;
 
     // ── Primitive reads ──
 
-    public byte ReadByte(int offset) => _data[offset];
+    public byte ReadByte(int offset) => _sparse == null ? _data[offset] : _sparse[offset];
 
-    public short ReadInt16(int offset) =>
-        (short)(_data[offset] | (_data[offset + 1] << 8));
+    public short ReadInt16(int offset) => (short)ReadUInt16(offset);
 
     public ushort ReadUInt16(int offset) =>
-        (ushort)(_data[offset] | (_data[offset + 1] << 8));
+        (ushort)(ReadByte(offset) | (ReadByte(offset + 1) << 8));
 
     public int ReadInt32(int offset)
     {
-        if ((uint)offset + 4u > (uint)_data.Length)
+        if ((uint)offset + 4u > (uint)Length)
             throw new InvalidDataException(
-                $"FlatBuffers ReadInt32 offset {offset} is outside buffer length {_data.Length} - "
+                $"FlatBuffers ReadInt32 offset {offset} is outside buffer length {Length} - "
                 + "usually a truncated download (incomplete Content-Length stream), not a bad schema.");
-        return _data[offset] | (_data[offset + 1] << 8) | (_data[offset + 2] << 16) | (_data[offset + 3] << 24);
+        return ReadByte(offset) | (ReadByte(offset + 1) << 8) | (ReadByte(offset + 2) << 16) | (ReadByte(offset + 3) << 24);
     }
 
     public uint ReadUInt32(int offset) => (uint)ReadInt32(offset);
@@ -38,7 +40,7 @@ public class FlatBufferReader
     public long ReadInt64(int offset) =>
         (long)(uint)ReadInt32(offset) | ((long)(uint)ReadInt32(offset + 4) << 32);
 
-    public float ReadFloat32(int offset) => BitConverter.ToSingle(_data, offset);
+    public float ReadFloat32(int offset) => BitConverter.Int32BitsToSingle(ReadInt32(offset));
 
     // ── FlatBuffers navigation ──
 
@@ -90,7 +92,7 @@ public class FlatBufferReader
     {
         int vtable = GetVTableOffset(tableOffset);
         int fieldOff = GetFieldOffset(vtable, fieldIndex);
-        return fieldOff == 0 ? defaultValue : BitConverter.ToSingle(_data, tableOffset + fieldOff);
+        return fieldOff == 0 ? defaultValue : ReadFloat32(tableOffset + fieldOff);
     }
 
     public sbyte ReadFieldSByte(int tableOffset, int fieldIndex, sbyte defaultValue = 0)
@@ -157,6 +159,7 @@ public class FlatBufferReader
     {
         int len = VectorLength(vectorOffset);
         if (len == 0) return Array.Empty<byte>();
+        if (_sparse != null) return _sparse.Read(vectorOffset + 4, len);
         var result = new byte[len];
         Array.Copy(_data, vectorOffset + 4, result, 0, len);
         return result;
@@ -169,7 +172,7 @@ public class FlatBufferReader
     {
         int len = VectorLength(vectorOffset);
         if (len == 0) return ReadOnlySpan<byte>.Empty;
-        return _data.AsSpan(vectorOffset + 4, len);
+        return _sparse != null ? _sparse.Read(vectorOffset + 4, len) : _data.AsSpan(vectorOffset + 4, len);
     }
 
     /// <summary>
@@ -179,11 +182,11 @@ public class FlatBufferReader
     {
         if (stringOffset == 0) return "";
         int len = ReadInt32(stringOffset);
-        if (len < 0 || (long)stringOffset + 4 + len > _data.Length)
+        if (len < 0 || (long)stringOffset + 4 + len > Length)
             throw new InvalidDataException(
-                $"FlatBuffers ReadString at {stringOffset} wants {len} bytes past buffer length {_data.Length} - "
+                $"FlatBuffers ReadString at {stringOffset} wants {len} bytes past buffer length {Length} - "
                 + "usually a truncated download, not a bad schema.");
-        return System.Text.Encoding.UTF8.GetString(_data, stringOffset + 4, len);
+        return _sparse != null ? System.Text.Encoding.UTF8.GetString(_sparse.Read(stringOffset + 4, len)) : System.Text.Encoding.UTF8.GetString(_data, stringOffset + 4, len);
     }
 
     /// <summary>

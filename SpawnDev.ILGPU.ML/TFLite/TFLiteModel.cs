@@ -14,6 +14,30 @@ public class TFLiteModel
     /// <summary>Raw model bytes — buffers reference offsets into this.</summary>
     public byte[] RawData { get; set; } = Array.Empty<byte>();
 
+    /// <summary>The file, when it is read in parts (then <see cref="RawData"/> is empty).</summary>
+    internal SparseFile? Sparse { get; set; }
+
+    /// <summary>A reader over the file, however it is held.</summary>
+    internal FlatBufferReader Reader => Sparse != null ? new FlatBufferReader(Sparse) : new FlatBufferReader(RawData);
+
+    /// <summary>Elements of a constant, 0 when it has no data or no shape.</summary>
+    internal int ConstantElements(TFLiteTensor tensor)
+    {
+        if (tensor.BufferIndex < 0 || tensor.BufferIndex >= Buffers.Length || Buffers[tensor.BufferIndex].DataLength == 0) return 0;
+        int elements = 1;
+        foreach (var d in tensor.Shape) elements *= d;
+        return Math.Max(0, elements);
+    }
+
+    /// <summary>Bytes an element takes in the file; 0 for the types <see cref="GetTensorData"/> does not read.</summary>
+    internal static int BytesPerElement(TFLiteTensorType type) => type switch
+    {
+        TFLiteTensorType.Float32 or TFLiteTensorType.Int32 => 4,
+        TFLiteTensorType.Float16 => 2,
+        TFLiteTensorType.Int8 or TFLiteTensorType.UInt8 => 1,
+        _ => 0,
+    };
+
     /// <summary>Get the operator name for an opcode index.</summary>
     public string GetOperatorName(int opcodeIndex)
     {
@@ -26,81 +50,70 @@ public class TFLiteModel
     /// <summary>Get tensor buffer data as a float array (handles quantization).</summary>
     public float[]? GetTensorData(TFLiteTensor tensor)
     {
-        if (tensor.BufferIndex < 0 || tensor.BufferIndex >= Buffers.Length) return null;
-        var buffer = Buffers[tensor.BufferIndex];
-        if (buffer.DataLength == 0) return null;
-
-        int elements = 1;
-        foreach (var d in tensor.Shape) elements *= d;
-        if (elements <= 0) return null;
-
-        return tensor.Type switch
-        {
-            TFLiteTensorType.Float32 => ReadFloat32Buffer(buffer, elements),
-            TFLiteTensorType.Float16 => ReadFloat16Buffer(buffer, elements),
-            TFLiteTensorType.Int8 => DequantizeInt8(buffer, tensor, elements),
-            TFLiteTensorType.UInt8 => DequantizeUInt8(buffer, tensor, elements),
-            TFLiteTensorType.Int32 => ReadInt32AsFloat(buffer, elements),
-            _ => null
-        };
+        int elements = ConstantElements(tensor), size = BytesPerElement(tensor.Type);
+        if (elements == 0 || size == 0) return null;
+        int offset = Buffers[tensor.BufferIndex].DataOffset;
+        return Sparse != null ? Decode(tensor, Sparse.Read(offset, elements * size), 0, elements) : Decode(tensor, RawData, offset, elements);
     }
 
-    private float[] ReadFloat32Buffer(TFLiteBuffer buf, int count)
+    /// <summary>A constant's stored bytes (at <paramref name="offset"/> of <paramref name="raw"/>) as floats.</summary>
+    internal static float[]? Decode(TFLiteTensor tensor, byte[] raw, int offset, int elements) => tensor.Type switch
+    {
+        TFLiteTensorType.Float32 => ReadFloat32Buffer(raw, offset, elements),
+        TFLiteTensorType.Float16 => ReadFloat16Buffer(raw, offset, elements),
+        TFLiteTensorType.Int8 => DequantizeInt8(raw, offset, tensor, elements),
+        TFLiteTensorType.UInt8 => DequantizeUInt8(raw, offset, tensor, elements),
+        TFLiteTensorType.Int32 => ReadInt32AsFloat(raw, offset, elements),
+        _ => null
+    };
+
+    private static float[] ReadFloat32Buffer(byte[] raw, int offset, int count)
     {
         var result = new float[count];
-        Buffer.BlockCopy(RawData, buf.DataOffset, result, 0, count * 4);
+        Buffer.BlockCopy(raw, offset, result, 0, count * 4);
         return result;
     }
 
-    private float[] ReadFloat16Buffer(TFLiteBuffer buf, int count)
+    private static float[] ReadFloat16Buffer(byte[] raw, int offset, int count)
     {
         var result = new float[count];
         for (int i = 0; i < count; i++)
         {
-            ushort fp16 = (ushort)(RawData[buf.DataOffset + i * 2] | (RawData[buf.DataOffset + i * 2 + 1] << 8));
+            ushort fp16 = (ushort)(raw[offset + i * 2] | (raw[offset + i * 2 + 1] << 8));
             result[i] = HalfToFloat(fp16);
         }
         return result;
     }
 
-    private float[] DequantizeInt8(TFLiteBuffer buf, TFLiteTensor tensor, int count)
+    private static float[] DequantizeInt8(byte[] raw, int offset, TFLiteTensor tensor, int count)
     {
         var result = new float[count];
         float scale = tensor.Quantization?.Scale?.Length > 0 ? tensor.Quantization.Scale[0] : 1f;
         long zp = tensor.Quantization?.ZeroPoint?.Length > 0 ? tensor.Quantization.ZeroPoint[0] : 0;
         for (int i = 0; i < count; i++)
-            result[i] = ((sbyte)RawData[buf.DataOffset + i] - zp) * scale;
+            result[i] = ((sbyte)raw[offset + i] - zp) * scale;
         return result;
     }
 
-    private float[] DequantizeUInt8(TFLiteBuffer buf, TFLiteTensor tensor, int count)
+    private static float[] DequantizeUInt8(byte[] raw, int offset, TFLiteTensor tensor, int count)
     {
         var result = new float[count];
         float scale = tensor.Quantization?.Scale?.Length > 0 ? tensor.Quantization.Scale[0] : 1f / 255f;
         long zp = tensor.Quantization?.ZeroPoint?.Length > 0 ? tensor.Quantization.ZeroPoint[0] : 0;
         for (int i = 0; i < count; i++)
-            result[i] = (RawData[buf.DataOffset + i] - zp) * scale;
+            result[i] = (raw[offset + i] - zp) * scale;
         return result;
     }
 
-    private float[] ReadInt32AsFloat(TFLiteBuffer buf, int count)
+    private static float[] ReadInt32AsFloat(byte[] raw, int offset, int count)
     {
         var result = new float[count];
         for (int i = 0; i < count; i++)
-            result[i] = BitConverter.ToInt32(RawData, buf.DataOffset + i * 4);
+            result[i] = BitConverter.ToInt32(raw, offset + i * 4);
         return result;
     }
 
-    private static float HalfToFloat(ushort h)
-    {
-        int sign = (h >> 15) & 1;
-        int exp = (h >> 10) & 0x1F;
-        int mant = h & 0x3FF;
-        if (exp == 0) return sign == 0 ? 0f : -0f;
-        if (exp == 31) return mant == 0 ? (sign == 0 ? float.PositiveInfinity : float.NegativeInfinity) : float.NaN;
-        float val = MathF.Pow(2, exp - 15) * (1f + mant / 1024f);
-        return sign == 0 ? val : -val;
-    }
+    private static float HalfToFloat(ushort h) => (float)BitConverter.UInt16BitsToHalf(h);   // every value, subnormals included (until 12-17 those became 0)
 }
 
 public class TFLiteSubGraph

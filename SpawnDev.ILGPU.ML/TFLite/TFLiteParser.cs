@@ -20,7 +20,21 @@ public static class TFLiteParser
     /// </summary>
     public static TFLiteModel Parse(byte[] data)
     {
-        var fb = new FlatBufferReader(data);
+        var model = Parse(new FlatBufferReader(data));
+        model.RawData = data;
+        return model;
+    }
+
+    /// <summary>Parses a file that is read in parts: throws <see cref="MissingBytesException"/> until every table is held.</summary>
+    internal static TFLiteModel Parse(SparseFile file)
+    {
+        var model = Parse(new FlatBufferReader(file));
+        model.Sparse = file;
+        return model;
+    }
+
+    private static TFLiteModel Parse(FlatBufferReader fb)
+    {
         var model = new TFLiteModel();
 
         // Root table offset
@@ -49,17 +63,23 @@ public static class TFLiteParser
         int buffersVec = fb.ReadFieldOffset(rootOffset, 4);
         int buffersCount = fb.VectorLength(buffersVec);
         model.Buffers = new TFLiteBuffer[buffersCount];
+        List<(int, int)>? missing = null;   // a file read in parts: every buffer's table and length sit beside its weights, all over the file; ask for them together
         for (int i = 0; i < buffersCount; i++)
         {
-            int bufOffset = fb.VectorTableElement(buffersVec, i);
-            // Buffer has one field: data (vector of bytes) at index 0
-            int dataVec = fb.ReadFieldOffset(bufOffset, 0);
-            model.Buffers[i] = new TFLiteBuffer
+            try
             {
-                DataOffset = dataVec != 0 ? dataVec + 4 : 0, // skip length prefix
-                DataLength = fb.VectorLength(dataVec)
-            };
+                int bufOffset = fb.VectorTableElement(buffersVec, i);
+                // Buffer has one field: data (vector of bytes) at index 0
+                int dataVec = fb.ReadFieldOffset(bufOffset, 0);
+                model.Buffers[i] = new TFLiteBuffer
+                {
+                    DataOffset = dataVec != 0 ? dataVec + 4 : 0, // skip length prefix
+                    DataLength = fb.VectorLength(dataVec)
+                };
+            }
+            catch (MissingBytesException ex) { (missing ??= new()).AddRange(ex.Ranges); }
         }
+        if (missing != null) throw new MissingBytesException(missing);
 
         // Parse subgraphs (usually just one)
         int subgraphsVec = fb.ReadFieldOffset(rootOffset, 2);
@@ -71,7 +91,6 @@ public static class TFLiteParser
             model.Subgraphs[i] = ParseSubGraph(fb, sgOffset);
         }
 
-        model.RawData = data;
         return model;
     }
 

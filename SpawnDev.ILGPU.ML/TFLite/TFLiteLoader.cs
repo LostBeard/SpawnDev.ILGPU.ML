@@ -24,6 +24,35 @@ public static class TFLiteLoader
         return ConvertToModelGraph(model);
     }
 
+    /// <summary>A constant with more elements than this stays in the file until its upload; shapes, axes, paddings and the like are far smaller.</summary>
+    private const int ResidentElements = 1024;
+
+    /// <summary>
+    /// The graph, its small constants, and where its weights are (<c>Deferred</c>), from a seekable stream: only the tables are read. Async reads only.
+    /// </summary>
+    internal static async Task<(ModelGraph Graph, Dictionary<string, float[]> Weights, Dictionary<string, TFLiteTensor> Deferred, TFLiteModel Model)> LoadFromStreamAsync(
+        Stream stream, CancellationToken ct)
+    {
+        var file = new SparseFile(stream.Length);
+        await file.LoadAsync(stream, 0, 64 << 10, ct).ConfigureAwait(false);
+        while (true)
+        {
+            List<(int Offset, int Length)> ranges;
+            try
+            {
+                var model = TFLiteParser.Parse(file);
+                var deferred = new Dictionary<string, TFLiteTensor>();
+                var (graph, weights) = ConvertToModelGraph(model, deferred);
+                return (graph, weights, deferred, model);
+            }
+            catch (MissingBytesException ex) { ranges = ex.Ranges; }
+            int added = 0;
+            // one miss = the tables go on there: read ahead. Many = the buffers' scattered headers: a page each.
+            foreach (var (offset, length) in ranges) added += await file.LoadAsync(stream, offset, ranges.Count == 1 ? Math.Max(length, 64 << 10) : length, ct).ConfigureAwait(false);
+            if (added == 0) throw new InvalidDataException("TFLite: the parser asks for bytes it already has");
+        }
+    }
+
     /// <summary>
     /// Parse a TFLite file and return a summary string (for logging/display).
     /// </summary>
@@ -36,8 +65,11 @@ public static class TFLiteLoader
     /// <summary>
     /// Convert a parsed TFLiteModel to ModelGraph + weight dictionary.
     /// </summary>
-    public static (ModelGraph Graph, Dictionary<string, float[]> Weights) ConvertToModelGraph(TFLiteModel model)
+    public static (ModelGraph Graph, Dictionary<string, float[]> Weights) ConvertToModelGraph(TFLiteModel model) => ConvertToModelGraph(model, null);
+
+    private static (ModelGraph Graph, Dictionary<string, float[]> Weights) ConvertToModelGraph(TFLiteModel model, Dictionary<string, TFLiteTensor>? deferred)
     {
+        var aliases = new List<string>();   // the "_dequantize" names added below
         if (model.Subgraphs.Length == 0)
             throw new InvalidOperationException("TFLite model has no subgraphs");
 
@@ -128,6 +160,13 @@ public static class TFLiteLoader
             if (buffer.DataLength == 0) continue;
 
             var name = tensorNames[i];
+            if (deferred != null && model.ConstantElements(tensor) > ResidentElements && TFLiteModel.BytesPerElement(tensor.Type) > 0)
+            {
+                graph.Initializers[name] = graph.Initializers[name + "_dequantize"] = tensor.Shape;
+                deferred[name] = deferred[name + "_dequantize"] = tensor;
+                aliases.Add(name + "_dequantize");
+                continue;
+            }
 
             // Extract weight data as float[] — keep native NHWC layout
             var data = model.GetTensorData(tensor);
@@ -137,6 +176,7 @@ public static class TFLiteLoader
                 weights[name] = data;
                 weights[name + "_dequantize"] = data;
                 graph.Initializers[name + "_dequantize"] = tensor.Shape;
+                aliases.Add(name + "_dequantize");
             }
             else
             {
@@ -313,6 +353,10 @@ public static class TFLiteLoader
                 HandleFusedActivation(graph, model, op, tensorNames, fusedField);
         }
 
+        // A float16 model's nodes read "X_dequantize", the output of a DEQUANTIZE over X. Where no node does, the second name is only a second copy on the GPU.
+        var read = graph.Nodes.SelectMany(n => n.Inputs).Concat(graph.Outputs.Select(o => o.Name)).ToHashSet();
+        foreach (var alias in aliases)
+            if (!read.Contains(alias)) { graph.Initializers.Remove(alias); weights.Remove(alias); deferred?.Remove(alias); }
         return (graph, weights);
     }
 
@@ -327,7 +371,7 @@ public static class TFLiteLoader
         TFLiteModel model, TFLiteOperator op, TFLiteSubGraph sg)
     {
         var attrs = new Dictionary<string, JsonElement>();
-        var fb = new FlatBufferReader(model.RawData);
+        var fb = model.Reader;
         int builtinCode = model.OperatorCodes[op.OpcodeIndex].BuiltinCode;
         int optOffset = op.BuiltinOptionsOffset;
 
@@ -505,7 +549,7 @@ public static class TFLiteLoader
     private static void HandleFusedActivation(ModelGraph graph, TFLiteModel model,
         TFLiteOperator op, string[] tensorNames, int fusedActFieldIndex)
     {
-        var fb = new FlatBufferReader(model.RawData);
+        var fb = model.Reader;
         int optOffset = op.BuiltinOptionsOffset;
         if (optOffset == 0) return;
 
