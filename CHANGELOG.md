@@ -14,6 +14,7 @@ On SpawnDev.ILGPU 5.4.81 (Wasm radix sorts ~28% faster; on WebGL a host write in
   packet, mostly past the first 60 MB.
 - Demo: the webcam works again on Object Detection, Face Detection, Pose, Style Transfer and Depth to 3D (the camera was attached before its video element existed, so
   it never started). Text Generation and Depth to 3D run on every backend; live pages can switch backends while the camera runs.
+- Release gate: all lanes 8504 passed, 0 failed (run 189, SpawnDev.ILGPU 5.4.81).
 
 ## 5.8.77
 
