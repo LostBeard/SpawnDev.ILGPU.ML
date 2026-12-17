@@ -2,7 +2,9 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
-## Unreleased
+## 5.8.77
+
+On SpawnDev.ILGPU 5.4.80.
 
 - **First use in a browser: fused linear layers with an activation compile 12 times faster** (Depth Anything's MLPs). The activation's code stood in the shader once
   per output (64 times, 458 KB of WGSL); it now runs in one loop after the sums are stored (156 KB). Chrome, RTX 4070, the demo's /depth: first visit 27.4 s ->
