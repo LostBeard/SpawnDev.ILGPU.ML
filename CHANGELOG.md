@@ -15,6 +15,8 @@ On SpawnDev.ILGPU 5.4.80 (embedded shaders rebuilt: most now serve every device,
   Speech to Text show run errors at the top of the page.
 - SpawnDev.ILGPU.ML.WebTorrent 1.0.10 on SpawnDev.WebTorrent 4.2.25: a restored torrent adds the client's default trackers, so a model cached without trackers
   announces again after a reload.
+- Release gate: 8484 passed, 1 failed (run 182: a test that required the GPU attention route on Wasm, corrected; every attention test then passed, run 184), on
+  SpawnDev.ILGPU 5.4.80. Macs: run 181, 44 passed, 0 failed.
 
 ## 5.8.75
 
