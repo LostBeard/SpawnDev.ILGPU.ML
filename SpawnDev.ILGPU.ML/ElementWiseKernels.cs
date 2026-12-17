@@ -1940,14 +1940,14 @@ public class ElementWiseKernels : IDisposable
     private static void DynamicQuantizeImpl(Index1D idx,
         ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output,
         ArrayView1D<float, Stride1D.Dense> scaleOut, ArrayView1D<float, Stride1D.Dense> zpOut,
-        ArrayView1D<float, Stride1D.Dense> maxBuf, ArrayView1D<float, Stride1D.Dense> minBuf)
+        ArrayView1D<float, Stride1D.Dense> maxMin)
     {
         // Compute scale and zero_point from pre-reduced max/min (read from GPU buffers)
-        float xMax = maxBuf[0]; if (xMax < 0f) xMax = 0f;
-        float xMin = minBuf[0]; if (xMin > 0f) xMin = 0f;
+        float xMax = maxMin[0]; if (xMax < 0f) xMax = 0f;
+        float xMin = maxMin[1]; if (xMin > 0f) xMin = 0f;
         float yScale = (xMax - xMin) / 255f;
         if (yScale == 0f) yScale = 1f;
-        float yZeroPoint = MathF.Floor(-xMin / yScale + 0.5f);
+        float yZeroPoint = RoundHalfEven(-xMin / yScale);
         if (yZeroPoint < 0f) yZeroPoint = 0f;
         if (yZeroPoint > 255f) yZeroPoint = 255f;
         // First thread writes scale and zero_point
@@ -1957,10 +1957,20 @@ public class ElementWiseKernels : IDisposable
             zpOut[0] = yZeroPoint;
         }
         // Quantize: y = clamp(round(x / scale) + zero_point, 0, 255)
-        float val = MathF.Floor(input[idx] / yScale + 0.5f) + yZeroPoint;
+        float val = RoundHalfEven(input[idx] / yScale) + yZeroPoint;
         if (val < 0f) val = 0f;
         if (val > 255f) val = 255f;
         output[idx] = val;
+    }
+
+    // ONNX quantizes with "round half to even"; floor(v + 0.5) rounds 0.5, 2.5, 4.5 ... up
+    private static float RoundHalfEven(float v)
+    {
+        float down = MathF.Floor(v), rest = v - down;
+        if (rest < 0.5f) return down;
+        if (rest > 0.5f) return down + 1f;
+        float half = down * 0.5f;
+        return MathF.Floor(half) == half ? down : down + 1f;
     }
 
     /// <summary>Where: output[i] = condition[i] != 0 ? x[i] : y[i].</summary>
@@ -2026,7 +2036,7 @@ public class ElementWiseKernels : IDisposable
         ArrayView1D<float, Stride1D.Dense>>? _shrinkParamKernel;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _dynamicQuantizeKernel;
+        ArrayView1D<float, Stride1D.Dense>>? _dynamicQuantizeKernel;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _isNaNKernel;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>>? _triluKernel;
@@ -2225,10 +2235,10 @@ public class ElementWiseKernels : IDisposable
     public void ShrinkParam(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output,
         ArrayView1D<float, Stride1D.Dense> fparamsBuf, int count)
     { ShrinkParamKernel(count, input, output, fparamsBuf); }
+    /// <summary>DynamicQuantizeLinear from the input's maximum and minimum (<paramref name="maxMin"/>, see <see cref="Kernels.ReductionKernels.MaxMin"/>).</summary>
     public void DynamicQuantize(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output,
-        ArrayView1D<float, Stride1D.Dense> scaleOut, ArrayView1D<float, Stride1D.Dense> zpOut,
-        ArrayView1D<float, Stride1D.Dense> maxBuf, ArrayView1D<float, Stride1D.Dense> minBuf, int count)
-    { DynamicQuantizeKernel(count, input, output, scaleOut, zpOut, maxBuf, minBuf); }
+        ArrayView1D<float, Stride1D.Dense> scaleOut, ArrayView1D<float, Stride1D.Dense> zpOut, ArrayView1D<float, Stride1D.Dense> maxMin, int count)
+    { DynamicQuantizeKernel(count, input, output, scaleOut, zpOut, maxMin); }
     public void IsNaN(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int count)
     { IsNaNKernel(count, input, output); }
     public void Trilu(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output,
@@ -2329,7 +2339,7 @@ public class ElementWiseKernels : IDisposable
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, float, float> ClipKernel => _clipKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, float, float>(ClipImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, float> ThresholdedReluKernel => _thresholdedReluKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, float>(ThresholdedReluImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> ShrinkParamKernel => _shrinkParamKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(ShrinkParamImpl);
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> DynamicQuantizeKernel => _dynamicQuantizeKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(DynamicQuantizeImpl);
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> DynamicQuantizeKernel => _dynamicQuantizeKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(DynamicQuantizeImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> IsNaNKernel => _isNaNKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(IsNaNImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> TriluKernel => _triluKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(TriluImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> LrnKernel => _lrnKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(LRNImpl);

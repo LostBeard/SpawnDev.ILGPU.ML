@@ -849,14 +849,11 @@ public class DynamicQuantizeLinearOperator(OperatorRegistry reg) : IOnnxOperator
             return;
         }
 
-        // GPU path: reductions for min/max, then fused quantize kernel
-        var maxBuf = ctx.Pool.Rent(new[] { 1 });
-        var minBuf = ctx.Pool.Rent(new[] { 1 });
-        reg.Reductions.ReduceMax(input, maxBuf.Data, 1, count, 1);
-        reg.Reductions.ReduceMin(input, minBuf.Data, 1, count, 1);
-        // Fused kernel: reads max/min scalars on GPU, computes scale/zp/quantized output
-        reg.ElementWise.DynamicQuantize(input, ctx.Outputs[0].Data, ctx.Outputs[1].Data,
-            ctx.Outputs[2].Data, maxBuf.Data, minBuf.Data, count);
+        // GPU path: max and min together, then scale, zero point and the quantized values in one kernel. Three dispatches: ZipVoice's decoder runs 350 of these a step.
+        var maxMin = ctx.Pool.Rent(new[] { 2 }, "_dql_maxmin");
+        reg.Reductions.MaxMin(input, maxMin.Data, count);
+        reg.ElementWise.DynamicQuantize(input, ctx.Outputs[0].Data, ctx.Outputs[1].Data, ctx.Outputs[2].Data, maxMin.Data, count);
+        ctx.Pool.Return(maxMin);
     }
 }
 

@@ -30,6 +30,7 @@ public class ReductionKernels : IDisposable
         _chunked.Dispose();
         _maxPartials?.Dispose(); _maxPartials = null;
         _minPartials?.Dispose(); _minPartials = null;
+        _maxMinPartials?.Dispose(); _maxMinPartials = null;
     }
 
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
@@ -222,6 +223,49 @@ public class ReductionKernels : IDisposable
             return;
         }
         _reduceMinKernel!(outerSize * innerSize, input, output, outerSize, reduceSize, innerSize);
+    }
+
+    // ── Max and min of a whole tensor at once (DynamicQuantizeLinear) ──
+    private const int MaxMinParts = 4096;
+    private MemoryBuffer1D<float, Stride1D.Dense>? _maxMinPartials;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>? _maxMinPartial;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _maxMinFinal;
+
+    /// <summary>output[0] = max, output[1] = min of input[0 .. count - 1], in two dispatches (one for a small tensor) where ReduceMax and ReduceMin take four.</summary>
+    public void MaxMin(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int count)
+    {
+        _maxMinFinal ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(MaxMinFinalImpl);
+        if (count < TwoStageThreshold) { _maxMinFinal(2, input, output, count, 0); return; }
+        _maxMinPartial ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MaxMinPartialImpl);
+        _maxMinPartials ??= _accelerator.Allocate1D<float>(2 * MaxMinParts);
+        int parts = Math.Min(MaxMinParts, (int)Math.Ceiling(Math.Sqrt(count)));   // no thread loops for long (Apple's WebGL aborts such draws)
+        // a CPU worker reads its part front to back; on a GPU neighbouring threads read neighbouring elements
+        _maxMinPartial(2 * parts, input, _maxMinPartials.View, count, parts, _accelerator.AcceleratorType == AcceleratorType.Wasm ? 1 : 0);
+        _maxMinFinal(2, _maxMinPartials.View, output, parts, parts);
+    }
+
+    // the second half of the threads takes the max of the negated values: the min, negated
+    private static void MaxMinPartialImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> partials, int count, int parts, int contiguous)
+    {
+        int ii = i, part = ii < parts ? ii : ii - parts, length = (count + parts - 1) / parts;
+        float sign = ii < parts ? 1f : -1f, m = float.NegativeInfinity;
+        int at = contiguous != 0 ? part * length : part, step = contiguous != 0 ? 1 : parts;
+        int n = contiguous != 0 ? IntrinsicMath.Min(length, count - at) : (count - 1 - part) / parts + 1;
+        for (int k = 0; k < n; k++)
+        {
+            m = MathF.Max(m, sign * input[at]);
+            at += step;
+        }
+        partials[ii] = m;
+    }
+
+    // over the partials (offset = parts: the minima's half, already negated), or straight over the input (offset 0)
+    private static void MaxMinFinalImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int count, int offset)
+    {
+        int ii = i, at = ii * offset;
+        float outSign = ii == 0 ? 1f : -1f, inSign = offset != 0 ? 1f : outSign, m = float.NegativeInfinity;
+        for (int k = 0; k < count; k++) m = MathF.Max(m, inSign * input[at + k]);
+        output[ii] = outSign * m;
     }
 
     // ── ReduceProd ──
