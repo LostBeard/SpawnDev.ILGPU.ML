@@ -40,7 +40,7 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// quantized buffers padded to a 4-byte multiple or Cast truncates the tail bytes
 /// (InferenceSession.CreateFromGGUF does).
 /// </summary>
-public class FusedDequantMatMul : IDisposable
+public partial class FusedDequantMatMul : IDisposable
 {
     private readonly Accelerator _accelerator;
 
@@ -846,6 +846,8 @@ public class FusedDequantMatMul : IDisposable
             ForwardChunkedWebGL(input, intView, output, M, K, N, type switch { GGMLType.F16 => 7, GGMLType.BF16 => 8, _ => TypeCode(type) });
             return;
         }
+
+        if (TryWasm(input, intView, output, M, K, N, type switch { GGMLType.F16 => 7, GGMLType.BF16 => 8, _ => TypeCode(type) })) return;
 
         // F16 / BF16 (two bytes a value): one row to eight on ForwardRows' kernel, more on the tiled GEMM, WebGL on the per-element kernel; all through DecodeOf
         if (type is GGMLType.F16 or GGMLType.BF16)
@@ -4662,6 +4664,7 @@ public class FusedDequantMatMul : IDisposable
 
     public void Dispose()
     {
+        DisposeWasm();
         _glPartials?.Dispose(); _glPartials = null;
         foreach (var buf in _retiredGlPartials) { try { buf.Dispose(); } catch { } }
         _retiredGlPartials.Clear();
