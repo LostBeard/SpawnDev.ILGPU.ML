@@ -13,6 +13,7 @@ On SpawnDev.ILGPU 5.4.82 (joins neighbouring sums of one thread into vector inst
   32 channels at 256x256 83 -> 39 ms (12 threads).
 - `DynamicQuantizeLinear` finds the maximum and minimum together (three dispatches instead of five), and **rounds halves to even as ONNX does** (it rounded them up).
 - Together, ZipVoice (3 s of cloned speech, first synthesis): WebGPU 5.8 -> 3.6 s, WebGL 84 -> 61 s, Wasm 80 -> 47 s.
+- Release gate: all lanes 8534 passed, 0 failed (run 204, SpawnDev.ILGPU 5.4.82).
 
 ## 5.8.79
 
