@@ -10,6 +10,7 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// </summary>
 public class Conv1DKernel : IDisposable
 {
+    private Conv2DKernel? _wasm2D;
     private readonly Accelerator _accelerator;
 
     private Action<Index1D,
@@ -48,6 +49,15 @@ public class Conv1DKernel : IDisposable
         int inCPerGroup = inC / groups;
         int outCPerGroup = outC / groups;
         int totalOutput = batch * outC * outL;
+
+        // Wasm: a 1-D convolution is a 2-D one an image row high, and Conv2DKernel has kernels made for CPU workers (Kokoro's decoder, 2026-12-17: 63% of a sentence on
+        // Wasm in this kernel, 128 -> 128 channels over 7,801 samples at 120 ms). The right pad is whatever gives the requested length (ONNX pads can be uneven).
+        if (groups == 1 && WasmGemm.Applies(_accelerator))
+        {
+            int padRight = (outL - 1) * stride + dilation * (kL - 1) + 1 - inL - padding;
+            (_wasm2D ??= new Conv2DKernel(_accelerator)).ForwardPadded(input, weight, bias, output, inC, 1, inL, outC, 1, kL, 1, 0, padding, 0, padRight, 1, dilation, batch, stride);
+            return;
+        }
 
         EnsureLoaded();
 
@@ -130,6 +140,7 @@ public class Conv1DKernel : IDisposable
 
     public void Dispose()
     {
+        _wasm2D?.Dispose(); _wasm2D = null;
         _paramsCache.Dispose();
     }
 }

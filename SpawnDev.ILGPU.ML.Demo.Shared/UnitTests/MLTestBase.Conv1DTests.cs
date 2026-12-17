@@ -17,11 +17,16 @@ public abstract partial class MLTestBase
     {
         var rnd = new Random(17);
         using var reg = new OperatorRegistry(accelerator); using var pool = new BufferPool(accelerator);
-        foreach (var (n, inC, inL, outC, k, s, d, g, p0, p1) in new[]
+        var cases = new[]
         {
             (1, 3, 20, 4, 5, 1, 1, 1, 2, 2), (2, 4, 17, 6, 3, 1, 2, 2, 4, 0), (3, 2, 9, 2, 4, 2, 1, 1, 0, 3), (1, 6, 31, 6, 7, 3, 3, 6, 9, 5), (2, 5, 4, 3, 7, 1, 1, 1, 6, 6), (1, 1, 1, 1, 1, 1, 1, 1, 0, 0),
-        })
+        };
+        int at = 0;
+        try
         {
+        foreach (var (n, inC, inL, outC, k, s, d, g, p0, p1) in cases.Concat(cases))   // the second time Wasm takes its convolution with a padded copy (as long rows do)
+        {
+            Conv2DKernel.WasmConvPacked = at++ < cases.Length ? null : true;
             int outL = (inL + p0 + p1 - d * (k - 1) - 1) / s + 1, icg = inC / g, ocg = outC / g;
             float[] R(int c) => Enumerable.Range(0, c).Select(_ => (float)(rnd.NextDouble() * 2 - 1)).ToArray();
             var x = R(n * inC * inL); var w = R(outC * icg * k); var b = R(outC);
@@ -44,8 +49,10 @@ public abstract partial class MLTestBase
                 Attributes = new Dictionary<string, object> { ["strides"] = new long[] { s }, ["dilations"] = new long[] { d }, ["pads"] = new long[] { p0, p1 }, ["group"] = (long)g, ["kernel_shape"] = new long[] { k } },
                 Pool = pool, InputNames = new[] { "x", "w", "b" }, ConstantValues = new Dictionary<string, float[]>(),
             });
-            await CheckConv1D(accelerator, o, want, $"Conv1D n{n} c{inC}->{outC} L{inL} k{k} s{s} d{d} g{g} pads {p0}/{p1}");
+            await CheckConv1D(accelerator, o, want, $"Conv1D n{n} c{inC}->{outC} L{inL} k{k} s{s} d{d} g{g} pads {p0}/{p1}" + (at > cases.Length ? " (padded copy)" : ""));
         }
+        }
+        finally { Conv2DKernel.WasmConvPacked = null; }
     });
 
     /// <summary>The 1-D transposed convolution against the definition on the host, over strides, dilations, pads and kernels shorter than the stride (some outputs get no tap).</summary>
