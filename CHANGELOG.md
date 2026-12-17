@@ -2,10 +2,17 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
-## Unreleased
+## 5.8.80
 
-- **`MatMulInteger` no longer copies a weight to subtract a zero point of 0**, and subtracts the others in one dispatch: up to seven dispatches and copies a node are now
-  two. ZipVoice (int8; 298 such nodes a decoder step): 84 -> 68 s on WebGL, 80 -> 73 s on Wasm for 3 s of speech.
+On SpawnDev.ILGPU 5.4.82 (joins neighbouring sums of one thread into vector instructions on Wasm).
+
+- **Dynamically quantized (int8) linear layers are one node instead of five**: the optimizer turns `MatMulInteger`, `Cast`, `Mul`, `Mul`, `Add` into ONNX Runtime's
+  `MatMulIntegerToFloat`, which models may also contain themselves. ZipVoice's decoder: 5,950 -> 4,483 nodes a step.
+- **`MatMulInteger` no longer copies a weight to subtract a zero point of 0**, and subtracts the others in one dispatch instead of three.
+- **Wasm matrix multiplies work on 32 columns at a time and large-image convolutions have a stride-1 loop of their own**, which 5.4.82 vectorizes: 512^3 27 -> 10 ms,
+  32 channels at 256x256 83 -> 39 ms (12 threads).
+- `DynamicQuantizeLinear` finds the maximum and minimum together (three dispatches instead of five), and **rounds halves to even as ONNX does** (it rounded them up).
+- Together, ZipVoice (3 s of cloned speech, first synthesis): WebGPU 5.8 -> 3.6 s, WebGL 84 -> 61 s, Wasm 80 -> 47 s.
 
 ## 5.8.79
 

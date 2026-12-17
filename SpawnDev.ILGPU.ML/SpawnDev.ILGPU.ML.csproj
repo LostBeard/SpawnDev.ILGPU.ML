@@ -4,14 +4,14 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.79</Version>
+		<Version>5.8.80</Version>
     <!-- ILGPU's build-time precompiler: the [PrecompiledKernel] kernels' WGSL embedded in this DLL, registered by ILGPU on first use (no app setup). 12-11: a cold
          SD 1.5 visit in Chrome spent 0.5-2 s generating each of the large conv / linear / matmul kernels, each a page block. -->
     <SpawnDevPrecompileShaders>true</SpawnDevPrecompileShaders>
     <SpawnDevPrecompilePackaging>Embedded</SpawnDevPrecompilePackaging>
     <!-- the precompiler's staging files go to obj, not wwwroot: Embedded ships them inside the DLL (a wwwroot copy would also ship as static web assets) -->
     <SpawnDevPrecompileOutDir>$(MSBuildProjectDirectory)\obj\_shaders</SpawnDevPrecompileOutDir>
-		<PackageReleaseNotes>v5.8.79 - Much faster on Wasm: 1-D convolutions, matrix multiplies and large-image convolutions (Kokoro 40.9 to 8.1 s). 1-D Conv with a batch or with different pads at its two ends is right now. On SpawnDev.ILGPU 5.4.81. See CHANGELOG.md.</PackageReleaseNotes>
+		<PackageReleaseNotes>v5.8.80 - int8 models (ONNX dynamic quantization) run far fewer steps: ZipVoice is faster on every browser backend. Wasm matrix multiplies and convolutions use vector instructions. On SpawnDev.ILGPU 5.4.82. See CHANGELOG.md.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>
@@ -45,7 +45,7 @@
 
 	<ItemGroup>
 		<PackageReference Include="SpawnDev.SpawnJS" Version="3.0.14" />
-		<PackageReference Include="SpawnDev.ILGPU" Version="5.4.81" />
+		<PackageReference Include="SpawnDev.ILGPU" Version="5.4.82" />
 	</ItemGroup>
 
 	<ItemGroup>

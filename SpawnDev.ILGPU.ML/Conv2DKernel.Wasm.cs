@@ -4,8 +4,8 @@ using ILGPU.Runtime;
 namespace SpawnDev.ILGPU.ML;
 
 /// <summary>
-/// The NCHW convolution for Wasm, where a "thread" is a call on a CPU worker (as Kernels.WasmGemm): one thread per 8 neighbouring outputs of a row, their 8 sums in
-/// registers, each weight read once for all 8. No groups: the tiled kernels Wasm ran before share tiles among 256-thread groups, which it has to emulate.
+/// The NCHW convolution for Wasm, where a "thread" is a call on a CPU worker (as Kernels.WasmGemm): one thread per 16 neighbouring outputs of a row, each weight
+/// read once for all 16. No groups: the tiled kernels Wasm ran before share tiles among 256-thread groups, which it has to emulate.
 /// </summary>
 public partial class Conv2DKernel
 {
@@ -56,36 +56,69 @@ public partial class Conv2DKernel
         float bb = bias[oc];
 
         int left = ox0 * p.StrideW - p.PadLeft;
-        if (ox0 + WasmCols <= p.OutW && left >= 0 && left + (WasmCols - 1) * p.StrideW + (p.KW - 1) * p.DilationW < p.InW)   // no edge within these 8
+        if (ox0 + WasmCols <= p.OutW && left >= 0 && left + (WasmCols - 1) * p.StrideW + (p.KW - 1) * p.DilationW < p.InW)   // no edge within these 16
         {
-            float c0 = 0f; float c1 = 0f; float c2 = 0f; float c3 = 0f; float c4 = 0f; float c5 = 0f; float c6 = 0f; float c7 = 0f;
-            int s2 = 2 * p.StrideW, s3 = 3 * p.StrideW, s4 = 4 * p.StrideW, s5 = 5 * p.StrideW, s6 = 6 * p.StrideW, s7 = 7 * p.StrideW;
-            for (int ic = 0; ic < p.InC; ic++)
-                for (int ky = ky0; ky < ky1; ky++)
-                {
-                    int a = in0 + (ic * p.InH + ky * p.DilationH) * p.InW + left, w = w0 + (ic * p.KH + ky) * p.KW;
-                    for (int kx = 0; kx < p.KW; kx++)
+            if (p.StrideW == 1)   // its own loop: neighbouring loads, which ILGPU joins into vector instructions
+            {
+                float c0 = 0f; float c1 = 0f; float c2 = 0f; float c3 = 0f; float c4 = 0f; float c5 = 0f; float c6 = 0f; float c7 = 0f;
+                for (int ic = 0; ic < p.InC; ic++)
+                    for (int ky = ky0; ky < ky1; ky++)
                     {
-                        float t = weight[w + kx];
-                        c0 = float.MultiplyAddEstimate(input[a], t, c0);
-                        c1 = float.MultiplyAddEstimate(input[a + p.StrideW], t, c1);
-                        c2 = float.MultiplyAddEstimate(input[a + s2], t, c2);
-                        c3 = float.MultiplyAddEstimate(input[a + s3], t, c3);
-                        c4 = float.MultiplyAddEstimate(input[a + s4], t, c4);
-                        c5 = float.MultiplyAddEstimate(input[a + s5], t, c5);
-                        c6 = float.MultiplyAddEstimate(input[a + s6], t, c6);
-                        c7 = float.MultiplyAddEstimate(input[a + s7], t, c7);
-                        a += p.DilationW;
+                        int a = in0 + (ic * p.InH + ky * p.DilationH) * p.InW + left, w = w0 + (ic * p.KH + ky) * p.KW;
+                        for (int kx = 0; kx < p.KW; kx++)
+                        {
+                            float t = weight[w + kx];
+                            c0 = float.MultiplyAddEstimate(input[a], t, c0);
+                            c1 = float.MultiplyAddEstimate(input[a + 1], t, c1);
+                            c2 = float.MultiplyAddEstimate(input[a + 2], t, c2);
+                            c3 = float.MultiplyAddEstimate(input[a + 3], t, c3);
+                            c4 = float.MultiplyAddEstimate(input[a + 4], t, c4);
+                            c5 = float.MultiplyAddEstimate(input[a + 5], t, c5);
+                            c6 = float.MultiplyAddEstimate(input[a + 6], t, c6);
+                            c7 = float.MultiplyAddEstimate(input[a + 7], t, c7);
+                            a += p.DilationW;
+                        }
                     }
-                }
-            output[o + 0] = ConvAct(c0 + bb, p.Act);
-            output[o + 1] = ConvAct(c1 + bb, p.Act);
-            output[o + 2] = ConvAct(c2 + bb, p.Act);
-            output[o + 3] = ConvAct(c3 + bb, p.Act);
-            output[o + 4] = ConvAct(c4 + bb, p.Act);
-            output[o + 5] = ConvAct(c5 + bb, p.Act);
-            output[o + 6] = ConvAct(c6 + bb, p.Act);
-            output[o + 7] = ConvAct(c7 + bb, p.Act);
+                output[o + 0] = ConvAct(c0 + bb, p.Act);
+                output[o + 1] = ConvAct(c1 + bb, p.Act);
+                output[o + 2] = ConvAct(c2 + bb, p.Act);
+                output[o + 3] = ConvAct(c3 + bb, p.Act);
+                output[o + 4] = ConvAct(c4 + bb, p.Act);
+                output[o + 5] = ConvAct(c5 + bb, p.Act);
+                output[o + 6] = ConvAct(c6 + bb, p.Act);
+                output[o + 7] = ConvAct(c7 + bb, p.Act);
+            }
+            else
+            {
+                float c0 = 0f; float c1 = 0f; float c2 = 0f; float c3 = 0f; float c4 = 0f; float c5 = 0f; float c6 = 0f; float c7 = 0f;
+                int s1 = 1 * p.StrideW, s2 = 2 * p.StrideW, s3 = 3 * p.StrideW, s4 = 4 * p.StrideW, s5 = 5 * p.StrideW, s6 = 6 * p.StrideW, s7 = 7 * p.StrideW;
+                for (int ic = 0; ic < p.InC; ic++)
+                    for (int ky = ky0; ky < ky1; ky++)
+                    {
+                        int a = in0 + (ic * p.InH + ky * p.DilationH) * p.InW + left, w = w0 + (ic * p.KH + ky) * p.KW;
+                        for (int kx = 0; kx < p.KW; kx++)
+                        {
+                            float t = weight[w + kx];
+                            c0 = float.MultiplyAddEstimate(input[a], t, c0);
+                            c1 = float.MultiplyAddEstimate(input[a + s1], t, c1);
+                            c2 = float.MultiplyAddEstimate(input[a + s2], t, c2);
+                            c3 = float.MultiplyAddEstimate(input[a + s3], t, c3);
+                            c4 = float.MultiplyAddEstimate(input[a + s4], t, c4);
+                            c5 = float.MultiplyAddEstimate(input[a + s5], t, c5);
+                            c6 = float.MultiplyAddEstimate(input[a + s6], t, c6);
+                            c7 = float.MultiplyAddEstimate(input[a + s7], t, c7);
+                            a += p.DilationW;
+                        }
+                    }
+                output[o + 0] = ConvAct(c0 + bb, p.Act);
+                output[o + 1] = ConvAct(c1 + bb, p.Act);
+                output[o + 2] = ConvAct(c2 + bb, p.Act);
+                output[o + 3] = ConvAct(c3 + bb, p.Act);
+                output[o + 4] = ConvAct(c4 + bb, p.Act);
+                output[o + 5] = ConvAct(c5 + bb, p.Act);
+                output[o + 6] = ConvAct(c6 + bb, p.Act);
+                output[o + 7] = ConvAct(c7 + bb, p.Act);
+            }
             return;
         }
         for (int j = 0; j < WasmCols && ox0 + j < p.OutW; j++)
