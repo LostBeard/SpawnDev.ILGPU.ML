@@ -63,24 +63,19 @@ public class ConvTranspose2DKernel : IDisposable
 
         float sum = bias[oc]; // f32 accumulation (ML-standard; see Conv2DKernel). Always read — no branch (ANGLE workaround)
 
+        // The taps that meet an input: every stride-th one from (o + padding) % stride, walking the input backwards. Computed, not searched: a 4x4 kernel with stride 4 has
+        // one such tap an output, and testing all 16 (two divisions each) was most of the time (Depth Anything on Wasm, 2026-12-17: 205 ms for 48 x 148 x 148 outputs).
+        int iy0 = (oy + padding) / stride, ky0 = oy + padding - iy0 * stride;
+        int ix0 = (ox + padding) / stride, kx0 = ox + padding - ix0 * stride;
+        int fromY = IntrinsicMath.Max(0, iy0 - inH + 1), toY = IntrinsicMath.Min((kH - ky0 + stride - 1) / stride, iy0 + 1);
+        int fromX = IntrinsicMath.Max(0, ix0 - inW + 1), toX = IntrinsicMath.Min((kW - kx0 + stride - 1) / stride, ix0 + 1);
         for (int ic = 0; ic < inC; ic++)
         {
-            for (int ky = 0; ky < kH; ky++)
+            for (int ty = fromY; ty < toY; ty++)
             {
-                int diffY = oy + padding - ky;
-                if (diffY < 0 || diffY % stride != 0) continue;
-                int iy = diffY / stride;
-                if (iy >= inH) continue;
-
-                for (int kx = 0; kx < kW; kx++)
-                {
-                    int diffX = ox + padding - kx;
-                    if (diffX < 0 || diffX % stride != 0) continue;
-                    int ix = diffX / stride;
-                    if (ix >= inW) continue;
-
-                    sum += input[inBatchBase + ic * inH * inW + iy * inW + ix] * weight[ic * outC * kH * kW + oc * kH * kW + ky * kW + kx];
-                }
+                int a = inBatchBase + (ic * inH + iy0 - ty) * inW + ix0, w = ((ic * outC + oc) * kH + ky0 + ty * stride) * kW + kx0;
+                for (int tx = fromX; tx < toX; tx++)
+                    sum += input[a - tx] * weight[w + tx * stride];
             }
         }
 
