@@ -14,6 +14,7 @@ On SpawnDev.ILGPU 5.4.81.
   Resolution 8.5 -> 2.9 s, Depth 23 -> 16 s.
 - **FIX: `Conv` on [N, C, L] computed only the first item of a batch, and gave wrong results when the two ends are padded differently** (causal models).
 - Demo: Text to Speech offers WebGL, 15 times faster than Wasm on a PC with a GPU but no WebGPU.
+- Release gate: all lanes 8520 passed, 0 failed (run 194, SpawnDev.ILGPU 5.4.81).
 
 ## 5.8.78
 
