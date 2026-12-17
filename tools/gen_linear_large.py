@@ -6,6 +6,8 @@ FusedRegBlockedLargeLinearActivation (2026-12-08): FusedRegBlockedLinearActivati
 tile and an 8 x 8 micro-tile per thread (256 threads), as gen_conv2d_large.py did for the portable Conv2D (Lore, Chrome on an RTX 2060: that change took the
 UNet's convs 647 -> 445 ms). The 64 x 64 / 4 x 4 kernel was 250 ms of the same 768 UNet call. Every output still accumulates fma(x_k, w_k, c) for k = 0 .. K-1 in
 order and goes through FusedActivate(c, bias, act), so it is bit-identical to FusedRegBlockedLinearActivation.
+The write-back stores c + bias 64 times, then activates in ONE loop over the thread's 64 outputs (12-16): with FusedActivate at each store its GELU / SiLU code
+stood in the shader 64 times, 458 KB of WGSL, and /depth's first visit waited 25.8 s for this one pipeline (RTX 4070, Chrome; every later visit 8.8 s).
 Layout: thread (ty, tx) = (tid / 16, tid % 16) owns rows rowBase + ty + 16 i and columns colBase + tx + 16 j. Loads per k tile (16 deep): X element
 e = tid + 256 i -> row e / 16, k e % 16 (coalesced along k), stored transposed aT[k * 128 + row]; W element e = tid + 256 i -> k e / 128 = tid / 128 + 2 i,
 column e % 128 (coalesced along N). The next tile's 16 values are fetched into registers while this one computes.
@@ -139,7 +141,7 @@ def emit(batched):
     w("            }")
     w("            Group.Barrier();")
     w("        }")
-    w("        // the write-back: " + ("a plain store, as RegBlockedImpl" if MATMUL else "fused bias-Add + activation, as FusedRegBlockedLinearActivation"))
+    w("        // the write-back: " + ("a plain store, as RegBlockedImpl" if MATMUL else "bias-Add first; the activation after it, in one loop (one copy of its code)"))
     def own(i, t):
         return f"{64 * (i // 4)} + 4 * {t} + {i % 4}" if VEC4 else f"{t} + {16 * i}"
     for i in range(R):
@@ -147,10 +149,19 @@ def emit(batched):
         w("          if (row < M)")
         w("          {")
         for j in range(R):
-            store = f"c{i}{j}" if MATMUL else f"FusedActivate(c{i}{j}, Bias[col], activation)"
+            store = f"c{i}{j}" if MATMUL else f"c{i}{j} + Bias[col]"
             w(f"            {{ int col = colBase + {own(j, 'tx')}; if (col < N) Y[{yo}row * N + col] = {store}; }}")
         w("          }")
         w("        }")
+    if not MATMUL:
+        row = "rowBase + ((i >> 5) << 6) + 4 * ty + ((i >> 3) & 3)" if VEC4 else "rowBase + ty + 16 * (i >> 3)"
+        col = "colBase + (((i >> 2) & 1) << 6) + 4 * tx + (i & 3)" if VEC4 else "colBase + tx + 16 * (i & 7)"
+        w("        if (activation != 0)")
+        w(f"            for (int i = 0; i < {R * R}; i++)")
+        w("            {")
+        w(f"                int row = {row}, col = {col};")
+        w("                if (row < M && col < N) Y[row * N + col] = FusedActivateSum(Y[row * N + col], activation);")
+        w("            }")
     w("    }")
 emit(False)
 if MATMUL:

@@ -651,11 +651,13 @@ public partial class FusedLinearKernel : IDisposable
     // bit-equivalent to the per-element path against a CPU reference on WebGPU/Wasm/CUDA/OpenCL
     // (SpawnDev.ILGPU FusedFFN_RegBlocked* tests); CPU + WebGL are routed away from it in Forward.
 
-    // Fused bias-add + activation, shared by all 16 register write-backs. Codes match the per-element kernels
+    // Fused bias-add + activation. Codes match the per-element kernels
     // (FusedLinearLowPImpl): 0 = linear (bias only), 1 = ReLU, 2 = GELU (A&S 5-term erf), 5 = SiLU (x·sigmoid).
-    private static float FusedActivate(float acc, float bias, int activation)
+    private static float FusedActivate(float acc, float bias, int activation) => FusedActivateSum(acc + bias, activation);
+
+    /// <summary>The activation of a sum that already has its bias. Call it once, in a loop: every call site is inlined into the shader.</summary>
+    private static float FusedActivateSum(float v, int activation)
     {
-        float v = acc + bias;
         if (activation == 1) return v > 0f ? v : 0f;            // ReLU
         if (activation == 5) return v / (1f + XMath.Exp(-v));   // SiLU = x·sigmoid(x)
         if (activation == 2)
@@ -749,32 +751,39 @@ public partial class FusedLinearKernel : IDisposable
         // Fused bias-Add + activation in the write-back (bias indexed by output column).
         if (baseRow + 0 < M)
         {
-            if (baseCol + 0 < N) Y[(baseRow + 0) * N + baseCol + 0] = FusedActivate(c00, Bias[baseCol + 0], activation);
-            if (baseCol + 1 < N) Y[(baseRow + 0) * N + baseCol + 1] = FusedActivate(c01, Bias[baseCol + 1], activation);
-            if (baseCol + 2 < N) Y[(baseRow + 0) * N + baseCol + 2] = FusedActivate(c02, Bias[baseCol + 2], activation);
-            if (baseCol + 3 < N) Y[(baseRow + 0) * N + baseCol + 3] = FusedActivate(c03, Bias[baseCol + 3], activation);
+            if (baseCol + 0 < N) Y[(baseRow + 0) * N + baseCol + 0] = c00 + Bias[baseCol + 0];
+            if (baseCol + 1 < N) Y[(baseRow + 0) * N + baseCol + 1] = c01 + Bias[baseCol + 1];
+            if (baseCol + 2 < N) Y[(baseRow + 0) * N + baseCol + 2] = c02 + Bias[baseCol + 2];
+            if (baseCol + 3 < N) Y[(baseRow + 0) * N + baseCol + 3] = c03 + Bias[baseCol + 3];
         }
         if (baseRow + 1 < M)
         {
-            if (baseCol + 0 < N) Y[(baseRow + 1) * N + baseCol + 0] = FusedActivate(c10, Bias[baseCol + 0], activation);
-            if (baseCol + 1 < N) Y[(baseRow + 1) * N + baseCol + 1] = FusedActivate(c11, Bias[baseCol + 1], activation);
-            if (baseCol + 2 < N) Y[(baseRow + 1) * N + baseCol + 2] = FusedActivate(c12, Bias[baseCol + 2], activation);
-            if (baseCol + 3 < N) Y[(baseRow + 1) * N + baseCol + 3] = FusedActivate(c13, Bias[baseCol + 3], activation);
+            if (baseCol + 0 < N) Y[(baseRow + 1) * N + baseCol + 0] = c10 + Bias[baseCol + 0];
+            if (baseCol + 1 < N) Y[(baseRow + 1) * N + baseCol + 1] = c11 + Bias[baseCol + 1];
+            if (baseCol + 2 < N) Y[(baseRow + 1) * N + baseCol + 2] = c12 + Bias[baseCol + 2];
+            if (baseCol + 3 < N) Y[(baseRow + 1) * N + baseCol + 3] = c13 + Bias[baseCol + 3];
         }
         if (baseRow + 2 < M)
         {
-            if (baseCol + 0 < N) Y[(baseRow + 2) * N + baseCol + 0] = FusedActivate(c20, Bias[baseCol + 0], activation);
-            if (baseCol + 1 < N) Y[(baseRow + 2) * N + baseCol + 1] = FusedActivate(c21, Bias[baseCol + 1], activation);
-            if (baseCol + 2 < N) Y[(baseRow + 2) * N + baseCol + 2] = FusedActivate(c22, Bias[baseCol + 2], activation);
-            if (baseCol + 3 < N) Y[(baseRow + 2) * N + baseCol + 3] = FusedActivate(c23, Bias[baseCol + 3], activation);
+            if (baseCol + 0 < N) Y[(baseRow + 2) * N + baseCol + 0] = c20 + Bias[baseCol + 0];
+            if (baseCol + 1 < N) Y[(baseRow + 2) * N + baseCol + 1] = c21 + Bias[baseCol + 1];
+            if (baseCol + 2 < N) Y[(baseRow + 2) * N + baseCol + 2] = c22 + Bias[baseCol + 2];
+            if (baseCol + 3 < N) Y[(baseRow + 2) * N + baseCol + 3] = c23 + Bias[baseCol + 3];
         }
         if (baseRow + 3 < M)
         {
-            if (baseCol + 0 < N) Y[(baseRow + 3) * N + baseCol + 0] = FusedActivate(c30, Bias[baseCol + 0], activation);
-            if (baseCol + 1 < N) Y[(baseRow + 3) * N + baseCol + 1] = FusedActivate(c31, Bias[baseCol + 1], activation);
-            if (baseCol + 2 < N) Y[(baseRow + 3) * N + baseCol + 2] = FusedActivate(c32, Bias[baseCol + 2], activation);
-            if (baseCol + 3 < N) Y[(baseRow + 3) * N + baseCol + 3] = FusedActivate(c33, Bias[baseCol + 3], activation);
+            if (baseCol + 0 < N) Y[(baseRow + 3) * N + baseCol + 0] = c30 + Bias[baseCol + 0];
+            if (baseCol + 1 < N) Y[(baseRow + 3) * N + baseCol + 1] = c31 + Bias[baseCol + 1];
+            if (baseCol + 2 < N) Y[(baseRow + 3) * N + baseCol + 2] = c32 + Bias[baseCol + 2];
+            if (baseCol + 3 < N) Y[(baseRow + 3) * N + baseCol + 3] = c33 + Bias[baseCol + 3];
         }
+        // one loop, one copy of the activation's code: at each store it stood in the shader 16 times (a browser's pipeline build pays for every copy)
+        if (activation != 0)
+            for (int i = 0; i < 16; i++)
+            {
+                int row = baseRow + (i >> 2), col = baseCol + (i & 3);
+                if (row < M && col < N) Y[row * N + col] = FusedActivateSum(Y[row * N + col], activation);
+            }
     }
 
     // Register-blocked fused linear with a NATIVE low-p weight W. Identical to FusedRegBlockedLinearActivation
@@ -847,32 +856,39 @@ public partial class FusedLinearKernel : IDisposable
         int baseCol = tileCol * TILE + threadCol * REG;
         if (baseRow + 0 < M)
         {
-            if (baseCol + 0 < N) Y[(baseRow + 0) * N + baseCol + 0] = FusedActivate(c00, Bias[baseCol + 0], activation);
-            if (baseCol + 1 < N) Y[(baseRow + 0) * N + baseCol + 1] = FusedActivate(c01, Bias[baseCol + 1], activation);
-            if (baseCol + 2 < N) Y[(baseRow + 0) * N + baseCol + 2] = FusedActivate(c02, Bias[baseCol + 2], activation);
-            if (baseCol + 3 < N) Y[(baseRow + 0) * N + baseCol + 3] = FusedActivate(c03, Bias[baseCol + 3], activation);
+            if (baseCol + 0 < N) Y[(baseRow + 0) * N + baseCol + 0] = c00 + Bias[baseCol + 0];
+            if (baseCol + 1 < N) Y[(baseRow + 0) * N + baseCol + 1] = c01 + Bias[baseCol + 1];
+            if (baseCol + 2 < N) Y[(baseRow + 0) * N + baseCol + 2] = c02 + Bias[baseCol + 2];
+            if (baseCol + 3 < N) Y[(baseRow + 0) * N + baseCol + 3] = c03 + Bias[baseCol + 3];
         }
         if (baseRow + 1 < M)
         {
-            if (baseCol + 0 < N) Y[(baseRow + 1) * N + baseCol + 0] = FusedActivate(c10, Bias[baseCol + 0], activation);
-            if (baseCol + 1 < N) Y[(baseRow + 1) * N + baseCol + 1] = FusedActivate(c11, Bias[baseCol + 1], activation);
-            if (baseCol + 2 < N) Y[(baseRow + 1) * N + baseCol + 2] = FusedActivate(c12, Bias[baseCol + 2], activation);
-            if (baseCol + 3 < N) Y[(baseRow + 1) * N + baseCol + 3] = FusedActivate(c13, Bias[baseCol + 3], activation);
+            if (baseCol + 0 < N) Y[(baseRow + 1) * N + baseCol + 0] = c10 + Bias[baseCol + 0];
+            if (baseCol + 1 < N) Y[(baseRow + 1) * N + baseCol + 1] = c11 + Bias[baseCol + 1];
+            if (baseCol + 2 < N) Y[(baseRow + 1) * N + baseCol + 2] = c12 + Bias[baseCol + 2];
+            if (baseCol + 3 < N) Y[(baseRow + 1) * N + baseCol + 3] = c13 + Bias[baseCol + 3];
         }
         if (baseRow + 2 < M)
         {
-            if (baseCol + 0 < N) Y[(baseRow + 2) * N + baseCol + 0] = FusedActivate(c20, Bias[baseCol + 0], activation);
-            if (baseCol + 1 < N) Y[(baseRow + 2) * N + baseCol + 1] = FusedActivate(c21, Bias[baseCol + 1], activation);
-            if (baseCol + 2 < N) Y[(baseRow + 2) * N + baseCol + 2] = FusedActivate(c22, Bias[baseCol + 2], activation);
-            if (baseCol + 3 < N) Y[(baseRow + 2) * N + baseCol + 3] = FusedActivate(c23, Bias[baseCol + 3], activation);
+            if (baseCol + 0 < N) Y[(baseRow + 2) * N + baseCol + 0] = c20 + Bias[baseCol + 0];
+            if (baseCol + 1 < N) Y[(baseRow + 2) * N + baseCol + 1] = c21 + Bias[baseCol + 1];
+            if (baseCol + 2 < N) Y[(baseRow + 2) * N + baseCol + 2] = c22 + Bias[baseCol + 2];
+            if (baseCol + 3 < N) Y[(baseRow + 2) * N + baseCol + 3] = c23 + Bias[baseCol + 3];
         }
         if (baseRow + 3 < M)
         {
-            if (baseCol + 0 < N) Y[(baseRow + 3) * N + baseCol + 0] = FusedActivate(c30, Bias[baseCol + 0], activation);
-            if (baseCol + 1 < N) Y[(baseRow + 3) * N + baseCol + 1] = FusedActivate(c31, Bias[baseCol + 1], activation);
-            if (baseCol + 2 < N) Y[(baseRow + 3) * N + baseCol + 2] = FusedActivate(c32, Bias[baseCol + 2], activation);
-            if (baseCol + 3 < N) Y[(baseRow + 3) * N + baseCol + 3] = FusedActivate(c33, Bias[baseCol + 3], activation);
+            if (baseCol + 0 < N) Y[(baseRow + 3) * N + baseCol + 0] = c30 + Bias[baseCol + 0];
+            if (baseCol + 1 < N) Y[(baseRow + 3) * N + baseCol + 1] = c31 + Bias[baseCol + 1];
+            if (baseCol + 2 < N) Y[(baseRow + 3) * N + baseCol + 2] = c32 + Bias[baseCol + 2];
+            if (baseCol + 3 < N) Y[(baseRow + 3) * N + baseCol + 3] = c33 + Bias[baseCol + 3];
         }
+        // one loop, one copy of the activation's code: at each store it stood in the shader 16 times (a browser's pipeline build pays for every copy)
+        if (activation != 0)
+            for (int i = 0; i < 16; i++)
+            {
+                int row = baseRow + (i >> 2), col = baseCol + (i & 3);
+                if (row < M && col < N) Y[row * N + col] = FusedActivateSum(Y[row * N + col], activation);
+            }
     }
 }
 
