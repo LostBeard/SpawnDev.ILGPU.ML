@@ -13,7 +13,7 @@ On SpawnDev.ILGPU 5.4.81.
   kernels, which are faster there). Demo pages on Wasm, the same PC: Text to Speech 70 -> 19 s, Text Generation 63 -> 8 s, Background Removal 43 -> 30 s, Super
   Resolution 8.5 -> 2.9 s, Depth 23 -> 16 s.
 - **FIX: `Conv` on [N, C, L] computed only the first item of a batch, and gave wrong results when the two ends are padded differently** (causal models).
-- Demo: Text to Speech offers WebGL, 15 times faster than Wasm on a PC with a GPU but no WebGPU.
+- Demo: Text to Speech offers WebGL, for a PC with a GPU but no WebGPU (12.6 s against 19.3 s on Wasm, RTX 4070 PC).
 - Release gate: all lanes 8520 passed, 0 failed (run 194, SpawnDev.ILGPU 5.4.81).
 
 ## 5.8.78
