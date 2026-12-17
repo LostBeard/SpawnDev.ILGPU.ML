@@ -794,7 +794,7 @@ public class ConvOperator(OperatorRegistry reg) : IOnnxOperator, IPrecisionAware
             int kL = w.Shape[2];
             var dilations = ctx.GetInts("dilations"); int dilation = dilations.Length > 0 ? dilations[0] : 1;
             reg.Conv1D.Forward(x.Data, w.Data, bias, ctx.Outputs[0].Data,
-                inC, inL, outC, kL, stride, pad, dilation, group);
+                inC, inL, outC, kL, stride, pad, dilation, group, x.Shape[0], ctx.Outputs[0].Shape[^1]);
         }
         else
         {

@@ -2,6 +2,13 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## Unreleased
+
+- **1-D convolutions no longer pay a division and a remainder for every product**: Kokoro on Wasm 40.9 s -> 9.6 s for a 1.6 s sentence (RTX 4070 PC, 12 threads).
+  `Conv1D` and `ConvTranspose1D` find the taps that count once per output. Same products in the same order.
+- **FIX: `Conv` on [N, C, L] computed only the first item of a batch, and gave wrong results when the two ends are padded differently** (causal models).
+- Demo: Text to Speech offers WebGL, 15 times faster than Wasm on a PC with a GPU but no WebGPU.
+
 ## 5.8.78
 
 On SpawnDev.ILGPU 5.4.81 (Wasm radix sorts ~28% faster; on WebGL a host write into part of a buffer uploads only that part).

@@ -28,8 +28,8 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// ignores the rest - which is where a transposed convolution's characteristic zero-stuffing comes from.
 /// </para>
 /// <para>
-/// ⚠️ The inner loop is FLATTENED over (ic, kx) for the same reason <c>Conv1DKernel</c> flattens its own:
-/// the WGSL/GLSL backends miscompile triple-nested loops. See the WORKAROUND note there.
+/// Those taps are the same for every input channel: every <c>step</c>-th one, found once per thread. Until 2026-12-17 every thread tried every tap of every channel
+/// (a division, two remainders and the checks each): Kokoro's first upsampling alone took 4.5 s on Wasm. The same products in the same order: bit-identical.
 /// </para>
 /// </remarks>
 public class ConvTranspose1DKernel : IDisposable
@@ -80,7 +80,6 @@ public class ConvTranspose1DKernel : IDisposable
 
         var inCPerGroup = inC / groups;
         var outCPerGroup = outC / groups;
-        var kernelLoopSize = inCPerGroup * kL;
         var totalOutput = batch * outC * outL;
 
         EnsureLoaded();
@@ -88,7 +87,7 @@ public class ConvTranspose1DKernel : IDisposable
         var paramsData = new[]
         {
             inC, inL, outC, outL, kL, stride, padBegin, dilation,
-            inCPerGroup, outCPerGroup, kernelLoopSize,
+            inCPerGroup, outCPerGroup,
         };
         // Reuse when unchanged - see Conv1DKernel for why a fresh allocation per call makes CUDA graph
         // capture impossible (cuMemAlloc inside a capture window faults uncatchably).
@@ -98,7 +97,7 @@ public class ConvTranspose1DKernel : IDisposable
     }
 
     /// <summary>One thread per output element, gathering every input that reaches it.</summary>
-    private static void ConvTranspose1DFlatImpl(Index1D idx,
+    private static void ConvTranspose1DImpl(Index1D idx,
         ArrayView1D<float, Stride1D.Dense> input,
         ArrayView1D<float, Stride1D.Dense> weight,
         ArrayView1D<float, Stride1D.Dense> bias,
@@ -107,7 +106,7 @@ public class ConvTranspose1DKernel : IDisposable
     {
         int inC = p[0]; int inL = p[1]; int outC = p[2]; int outL = p[3];
         int kL = p[4]; int stride = p[5]; int padBegin = p[6]; int dilation = p[7];
-        int inCPerGroup = p[8]; int outCPerGroup = p[9]; int kernelLoopSize = p[10];
+        int inCPerGroup = p[8]; int outCPerGroup = p[9];
 
         int perSample = outC * outL;
         int n = idx / perSample;
@@ -119,27 +118,35 @@ public class ConvTranspose1DKernel : IDisposable
         int ocLocal = oc % outCPerGroup;
         int icStart = group * inCPerGroup;
 
-        int inputBase = n * inC * inL;
-        float sum = 0f;
-
-        for (int i = 0; i < kernelLoopSize; i++)
+        int target = ox + padBegin;                       // tap kx reads input position (target - kx * dilation) / stride, where that divides evenly
+        int step = 1;
+        while (step * dilation % stride != 0) step++;     // at most stride
+        int first = 0;
+        while (first < step && (target - first * dilation) % stride != 0) first++;
+        int taps = 0, ix0 = 0;
+        if (first < step)                                 // else no tap reaches this output
         {
-            int icLocal = i / kL;
-            int kx = i % kL;
+            int beyond = target - first * dilation - (inL - 1) * stride;              // > 0: the first taps read past the input's end
+            if (beyond > 0) first += (beyond + step * dilation - 1) / (step * dilation) * step;
+            int last = IntrinsicMath.Min(kL - 1, target / dilation);
+            if (first <= last) { taps = (last - first) / step + 1; ix0 = (target - first * dilation) / stride; }
+        }
+        int ixStep = step * dilation / stride;
 
-            // The inverse mapping: this tap contributes only when the stride divides evenly.
-            int num = ox + padBegin - kx * dilation;
-            if (num < 0) continue;
-            if (num % stride != 0) continue;
-            int ix = num / stride;
-            if (ix >= inL) continue;
-
-            int ic = icStart + icLocal;
-            float inputVal = input[inputBase + ic * inL + ix];
-            // ⚠️ WEIGHT IS [inC, outC/groups, kL] - the input channel leads. Conv's is [outC, inC/g, kL].
-            // Transposing those two in the index is a silent, plausible-sounding wrongness.
-            float weightVal = weight[ic * outCPerGroup * kL + ocLocal * kL + kx];
-            sum = float.MultiplyAddEstimate(inputVal, weightVal, sum);
+        // ⚠️ WEIGHT IS [inC, outC/groups, kL] - the input channel leads. Conv's is [outC, inC/g, kL].
+        // Transposing those two in the index is a silent, plausible-sounding wrongness.
+        int a0 = (n * inC + icStart) * inL + ix0;
+        int w0 = (icStart * outCPerGroup + ocLocal) * kL + first;
+        float sum = 0f;
+        for (int ic = 0; ic < inCPerGroup; ic++)
+        {
+            int a = a0 + ic * inL, w = w0 + ic * outCPerGroup * kL;
+            for (int t = 0; t < taps; t++)
+            {
+                sum = float.MultiplyAddEstimate(input[a], weight[w], sum);
+                a -= ixStep;
+                w += step;
+            }
         }
 
         if (bias.Length > 0) sum += bias[oc];
@@ -151,7 +158,7 @@ public class ConvTranspose1DKernel : IDisposable
         _kernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<int, Stride1D.Dense>>(ConvTranspose1DFlatImpl);
+            ArrayView1D<int, Stride1D.Dense>>(ConvTranspose1DImpl);
     }
 
     public void Dispose() => _paramsCache.Dispose();

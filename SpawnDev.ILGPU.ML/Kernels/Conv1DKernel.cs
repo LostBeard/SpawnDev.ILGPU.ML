@@ -13,23 +13,12 @@ public class Conv1DKernel : IDisposable
     private readonly Accelerator _accelerator;
 
     private Action<Index1D,
-        ArrayView1D<float, Stride1D.Dense>,  // input [inC * inL]
-        ArrayView1D<float, Stride1D.Dense>,  // weight [outC * inC/groups * kL]
-        ArrayView1D<float, Stride1D.Dense>,  // bias [outC] (or empty)
-        ArrayView1D<float, Stride1D.Dense>,  // output [outC * outL]
-        int, int, int, int, int, int, int, int>?  // inC, inL, outC, outL, kL, stride, padding, dilation, groups
-        _conv1dKernel;
-
-    // WORKAROUND: Flatten the triple loop (outC, inC/groups, kL) to single loop
-    // to avoid WGSL/GLSL triple-nested loop codegen bug.
-    // Remove this workaround once SpawnDev.ILGPU fixes GenerateLoopBody nested loop detection.
-    private Action<Index1D,
         ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<int, Stride1D.Dense>>?   // params packed as ints
-        _conv1dFlatKernel;
+        _conv1dKernel;
 
     // Per-call params buffer + deferred disposal (GatherKernel/SliceKernel pattern). Reusing ONE
     // buffer with CopyFromCPU-per-call is a batching hazard on async backends: a pending dispatch in
@@ -43,8 +32,9 @@ public class Conv1DKernel : IDisposable
 
     /// <summary>
     /// Forward pass: 1D convolution.
-    /// Input: [inC, inL], Weight: [outC, inC/groups, kL], Bias: [outC] (optional), Output: [outC, outL]
-    /// outL = (inL + 2*padding - dilation*(kL-1) - 1) / stride + 1
+    /// Input: [batch, inC, inL], Weight: [outC, inC/groups, kL], Bias: [outC] (optional), Output: [batch, outC, outL]
+    /// outL = (inL + 2*padding - dilation*(kL-1) - 1) / stride + 1, or <paramref name="outputLength"/>: give it when the end is padded differently from the begin
+    /// (<paramref name="padding"/>), as causal models do.
     /// </summary>
     public void Forward(
         ArrayView1D<float, Stride1D.Dense> input,
@@ -52,18 +42,17 @@ public class Conv1DKernel : IDisposable
         ArrayView1D<float, Stride1D.Dense> bias,
         ArrayView1D<float, Stride1D.Dense> output,
         int inC, int inL, int outC, int kL,
-        int stride = 1, int padding = 0, int dilation = 1, int groups = 1)
+        int stride = 1, int padding = 0, int dilation = 1, int groups = 1, int batch = 1, int outputLength = 0)
     {
-        int outL = (inL + 2 * padding - dilation * (kL - 1) - 1) / stride + 1;
+        int outL = outputLength > 0 ? outputLength : (inL + 2 * padding - dilation * (kL - 1) - 1) / stride + 1;
         int inCPerGroup = inC / groups;
         int outCPerGroup = outC / groups;
-        int kernelLoopSize = inCPerGroup * kL;
-        int totalOutput = outC * outL;
+        int totalOutput = batch * outC * outL;
 
         EnsureLoaded();
 
         // Pack params into int array to avoid exceeding scalar parameter limits.
-        var paramsData = new int[] { inC, inL, outC, outL, kL, stride, padding, dilation, groups, inCPerGroup, outCPerGroup, kernelLoopSize };
+        var paramsData = new int[] { inC, inL, outC, outL, kL, stride, padding, dilation, groups, inCPerGroup, outCPerGroup };
 
         // Reuse the buffer when these values are UNCHANGED, which for a fixed-shape graph means uploading
         // once for the life of the session - every param here is a pure function of the shapes.
@@ -82,15 +71,15 @@ public class Conv1DKernel : IDisposable
         // buffer for deferred disposal, because a queued dispatch may still be reading it.
         var paramsView = _paramsCache.Get(_accelerator, paramsData);
 
-        _conv1dFlatKernel!(totalOutput, input, weight, bias, output, paramsView);
+        _conv1dKernel!(totalOutput, input, weight, bias, output, paramsView);
     }
 
     /// <summary>
-    /// 1D convolution kernel with flattened inner loop.
-    /// One thread per output element (oc, ox).
-    /// Inner loop flattened: for i in 0..inCPerGroup*kL, decompose to (ic, kx).
+    /// One thread per output element (n, oc, ox): the input channels, and for each the taps that fall inside the input. The taps' range is the same for every channel,
+    /// so it is found once. Until 2026-12-17 both loops were flattened into one (a workaround for an old shader compiler bug) and every product paid a division, a
+    /// remainder and a range check: Kokoro's convolutions were 29 of its 40 s on Wasm. The same products in the same order: bit-identical.
     /// </summary>
-    private static void Conv1DFlatImpl(Index1D idx,
+    private static void Conv1DImpl(Index1D idx,
         ArrayView1D<float, Stride1D.Dense> input,
         ArrayView1D<float, Stride1D.Dense> weight,
         ArrayView1D<float, Stride1D.Dense> bias,
@@ -99,33 +88,30 @@ public class Conv1DKernel : IDisposable
     {
         int inC = p[0]; int inL = p[1]; int outC = p[2]; int outL = p[3];
         int kL = p[4]; int stride = p[5]; int padding = p[6]; int dilation = p[7];
-        int groups = p[8]; int inCPerGroup = p[9]; int outCPerGroup = p[10]; int kernelLoopSize = p[11];
+        int inCPerGroup = p[9]; int outCPerGroup = p[10];
 
-        int oc = idx / outL;
-        int ox = idx % outL;
-
+        int ii = idx, row = ii / outL, ox = ii - row * outL;
+        int n = row / outC, oc = row - n * outC;
         int group = oc / outCPerGroup;
-        int icStart = group * inCPerGroup;
 
+        int start = ox * stride - padding;                                                     // tap kx reads position start + kx * dilation
+        int first = start >= 0 ? 0 : (dilation - 1 - start) / dilation;
+        int end = start >= inL ? 0 : IntrinsicMath.Min(kL, (inL - 1 - start) / dilation + 1);
+
+        int a0 = (n * inC + group * inCPerGroup) * inL + start + first * dilation;
+        int w0 = oc * inCPerGroup * kL + first;
         float sum = 0f;
-
-        // Flattened loop over (ic_local, kx)
-        for (int i = 0; i < kernelLoopSize; i++)
+        for (int ic = 0; ic < inCPerGroup; ic++)
         {
-            int icLocal = i / kL;
-            int kx = i % kL;
-
-            int ix = ox * stride + kx * dilation - padding;
-            if (ix >= 0 && ix < inL)
+            int a = a0 + ic * inL, w = w0 + ic * kL;
+            for (int kx = first; kx < end; kx++)
             {
-                int ic = icStart + icLocal;
-                float inputVal = input[ic * inL + ix];
-                float weightVal = weight[oc * inCPerGroup * kL + icLocal * kL + kx];
-                sum = float.MultiplyAddEstimate(inputVal, weightVal, sum);
+                sum = float.MultiplyAddEstimate(input[a], weight[w], sum);
+                a += dilation;
+                w++;
             }
         }
 
-        // Add bias
         if (bias.Length > 0)
             sum += bias[oc];
 
@@ -134,12 +120,12 @@ public class Conv1DKernel : IDisposable
 
     private void EnsureLoaded()
     {
-        _conv1dFlatKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D,
+        _conv1dKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D,
             ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<int, Stride1D.Dense>>(Conv1DFlatImpl);
+            ArrayView1D<int, Stride1D.Dense>>(Conv1DImpl);
     }
 
     public void Dispose()
