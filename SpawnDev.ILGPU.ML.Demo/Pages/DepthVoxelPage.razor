@@ -6,7 +6,8 @@
             Description="Real-time webcam depth estimation rendered as a 3D voxel bust. Connects depth estimation to 3D visualization — all on GPU."
             AvailableBackends="@_backends"
             SelectedBackend="@_selectedBackend"
-            SelectedBackendChanged="@((v) => _selectedBackend = v)"
+            Backend="@_backend"
+            Live="true"
             OnBackendChange="@HandleBackendChange"
             InferenceTimeMs="@_inferenceMs"
             IsRunning="@_isRunning"
@@ -54,7 +55,7 @@
         }
 
         <div class="viewport-3d">
-            <canvas @ref="_depthCanvas" class="depth-canvas" width="518" height="518"></canvas>
+            <canvas @key="_selectedBackend" @ref="_depthCanvas" class="depth-canvas" width="518" height="518"></canvas>
             @if (_isRunning)
             {
                 <div class="fps-badge">@((1000.0 / Math.Max(1, _inferenceMs)).ToString("F0")) FPS</div>
@@ -144,13 +145,16 @@
     private string _colorMode = "rgb";
     private bool _isRunning, _isModelLoading, _isModelLoaded;
     private double _modelProgress, _inferenceMs;
-    private bool _processingFrame;
+    private bool _processingFrame, _switching;
     private ElementReference _depthCanvas;
 
     private List<BackendSelector.BackendInfo> _backends = new()
     {
         new() { Id = "WebGPU", DisplayName = "WebGPU" },
+        new() { Id = "WebGL", DisplayName = "WebGL" },
+        new() { Id = "Wasm", DisplayName = "Wasm (CPU)" },
     };
+    private readonly SpawnDev.ILGPU.ML.Demo.Services.DemoBackend _backend = new();   // the fallback, the notice and the error the page shows
 
     [Inject] SpawnJS.SpawnJSRuntime JS { get; set; } = default!;
     [Inject] HttpClient Http { get; set; } = default!;
@@ -179,7 +183,7 @@
                 _context = builder.ToContext();
             }
 
-            _accelerator = await _context.CreatePreferredAcceleratorAsync();
+            (_accelerator, _selectedBackend) = await _backend.CreateAsync(_context, _selectedBackend, _backends);
             if (_accelerator == null) { _isModelLoading = false; StateHasChanged(); return; }
 
             using var hub = new ModelHub(JS);
@@ -195,7 +199,7 @@
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[DepthVoxel] Error: {ex.Message}");
+            _backend.Fail("The model could not be loaded", ex);
         }
         finally
         {
@@ -206,6 +210,12 @@
 
     private async Task HandleBackendChange(string backend)
     {
+        if (backend == _selectedBackend || _switching) return;
+        _switching = true;                                  // no new frame starts; the one running still uses the old device
+        while (_processingFrame) await Task.Delay(20);
+        _inferenceMs = 0; _isRunning = false;               // those were the old backend's
+        _backend.Pick();
+        _selectedBackend = backend;
         bool wasLoaded = _isModelLoaded;
         _lastDepthBuffer?.Dispose();
         _lastDepthBuffer = null;
@@ -218,6 +228,7 @@
         _isModelLoaded = false;
         // Opt-in: only re-load if the model was already loaded; switching backend before
         // first use must not trigger a download.
+        _switching = false;
         if (wasLoaded)
             await LoadModelAsync();
         else
@@ -226,7 +237,7 @@
 
     private async Task HandleFrame(byte[] frameBytes)
     {
-        if (_processingFrame) return;
+        if (_processingFrame || _switching || _isModelLoading) return;
         // Opt-in load: the first captured frame (user clicked Capture) is the first engagement.
         if (!_isModelLoaded && !_isModelLoading) await LoadModelAsync();
         if (_pipeline == null || _accelerator == null) return;
@@ -256,11 +267,13 @@
             await _canvasRenderer.PresentAsync(buffer);
 
             _isRunning = true;
+            _backend.ClearError();
             StateHasChanged();
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[DepthVoxel] Frame error: {ex.Message}");
+            _backend.Fail("This frame failed", ex);
+            _isRunning = false;
         }
         finally
         {

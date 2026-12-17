@@ -13,6 +13,7 @@
             InferenceTimeMs="@_inferenceMs"
             IsRunning="@_isRunning"
             ShowFps="@_useWebcam"
+            Live="@_useWebcam"
             ShowModelProgress="true"
             ModelName="@_selectedStyle"
             IsModelLoading="@_isModelLoading"
@@ -31,8 +32,8 @@
     </div>
 
     <div class="style-mode-toggle">
-        <button class="mode-btn @(!_useWebcam ? "active" : "")" @onclick="() => _useWebcam = false">Image</button>
-        <button class="mode-btn @(_useWebcam ? "active" : "")" @onclick="() => _useWebcam = true">Live Webcam</button>
+        <button class="mode-btn @(!_useWebcam ? "active" : "")" @onclick="() => SetMode(false)">Image</button>
+        <button class="mode-btn @(_useWebcam ? "active" : "")" @onclick="() => SetMode(true)">Live Webcam</button>
     </div>
 
     @if (_useWebcam)
@@ -42,7 +43,7 @@
                            AutoCapture="true"
                            CaptureIntervalMs="50"
                            ShowCaptureButton="false" />
-            <canvas @ref="_outputCanvas" class="styled-output-canvas" width="640" height="480"></canvas>
+            <canvas @key="_selectedBackend" @ref="_outputCanvas" class="styled-output-canvas" width="640" height="480"></canvas>
         </div>
     }
     else if (_styledImageUrl != null && _imageDataUrl != null)
@@ -220,9 +221,30 @@
         if (_isModelLoaded && _rgbaJs != null)
             await RunStyleTransfer();
     }
+    private async Task SetMode(bool webcam)
+    {
+        if (webcam == _useWebcam) return;
+        _switching = true;
+        await FrameDoneAsync();
+        DropLiveView();              // its canvas leaves the page
+        _useWebcam = webcam;
+        _isRunning = false;
+        _switching = false;
+    }
+
+    /// <summary>The frame in progress still uses the current model and device: whoever replaces those waits for it.</summary>
+    private async Task FrameDoneAsync() { while (_processingFrame) await Task.Delay(10); }
+
+    /// <summary>The live view's renderer and last picture belong to one device and one canvas element (a canvas keeps its first context type for good).</summary>
+    private void DropLiveView()
+    {
+        _lastFrameBuffer?.Dispose(); _lastFrameBuffer = null;
+        _canvasRenderer?.Dispose(); _canvasRenderer = null;
+    }
+
     private async Task HandleFrame(byte[] frameBytes)
     {
-        if (_processingFrame) return;
+        if (_processingFrame || _switching || _isModelLoading) return;
         // Opt-in load: starting the live webcam is the first engagement — load the style model now.
         if (!_isModelLoaded && !_isModelLoading)
             await LoadStyle(_selectedStyle);
@@ -253,11 +275,12 @@
             await _canvasRenderer.PresentAsync(buffer);
 
             _isRunning = true;
+            _backend.ClearError();
             StateHasChanged();
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[Style] Frame error: {ex.Message}");
+            _backend.Fail("This frame failed", ex);
         }
         finally
         {

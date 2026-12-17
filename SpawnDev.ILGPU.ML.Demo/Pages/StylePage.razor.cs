@@ -30,7 +30,7 @@ public partial class StylePage : IDisposable
     // GPU-direct canvas rendering for zero-copy output
     private ElementReference _outputCanvas;
     private ICanvasRenderer? _canvasRenderer;
-    private bool _processingFrame;
+    private bool _processingFrame, _switching;
     private MemoryBuffer2D<int, Stride2D.DenseX>? _lastFrameBuffer;
 
     // OPT-IN: no style model is downloaded/loaded on page entry. It loads on the first real
@@ -40,9 +40,10 @@ public partial class StylePage : IDisposable
     {
         try
         {
-            _isModelLoading = true;
+            _isModelLoading = true;      // no new live frame starts
             _selectedStyle = styleName;
             StateHasChanged();
+            await FrameDoneAsync();
 
             // Create context with all browser backends (first time only)
             if (_context == null)
@@ -160,7 +161,12 @@ public partial class StylePage : IDisposable
 
     private async Task HandleBackendChange(string backend)
     {
-        if (backend == _selectedBackend && _isModelLoaded) return;
+        if ((backend == _selectedBackend && _isModelLoaded) || _switching) return;
+        _switching = true;
+        await FrameDoneAsync();
+        _switching = false;              // nothing awaits from here to the model's load, which holds frames back itself
+        DropLiveView();
+        _inferenceMs = 0; _isRunning = false;   // those were the old backend's
         _backend.Pick();
         bool wasLoaded = _isModelLoaded;
         _selectedBackend = backend;

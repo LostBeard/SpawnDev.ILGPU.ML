@@ -9,7 +9,7 @@
             Description="Generate text with DistilGPT-2, streamed from the SpawnDev hub. The model loads over a seekable torrent stream straight to the GPU — never held whole in memory. Runs entirely on your device; your text never leaves it."
             AvailableBackends="@_backends"
             SelectedBackend="@_selectedBackend"
-            SelectedBackendChanged="@((v) => _selectedBackend = v)"
+            Backend="@_backend"
             OnBackendChange="@HandleBackendChange"
             InferenceTimeMs="@_inferenceMs"
             IsRunning="@_isRunning"
@@ -76,13 +76,6 @@
         </div>
     }
 
-    @if (_loadError != null)
-    {
-        <div class="model-needed">
-            Could not load the model from the SpawnDev hub: @_loadError
-        </div>
-    }
-
     <PrivacyBadge />
 
 </DemoLayout>
@@ -128,7 +121,6 @@
     private int _tokensGenerated;
     private bool _isRunning, _isModelLoading, _isModelLoaded;
     private double _modelProgress, _inferenceMs;
-    private string? _loadError;
 
     // DistilGPT-2 on HuggingFace, served from our models host (models.spawndev.com) over plain HTTP and cached in OPFS.
     private const string HubRepoId = "Xenova/distilgpt2";
@@ -138,7 +130,10 @@
     private List<BackendSelector.BackendInfo> _backends = new()
     {
         new() { Id = "WebGPU", DisplayName = "WebGPU" },
+        new() { Id = "WebGL", DisplayName = "WebGL" },
+        new() { Id = "Wasm", DisplayName = "Wasm (CPU)" },
     };
+    private readonly SpawnDev.ILGPU.ML.Demo.Services.DemoBackend _backend = new();   // the fallback, the notice and the error the page shows
 
     [Inject] SpawnJS.SpawnJSRuntime JS { get; set; } = default!;
     [Inject] SpawnDev.ILGPU.ML.Hub.HubModelSource ModelSource { get; set; } = default!;
@@ -155,7 +150,6 @@
     {
         try
         {
-            _loadError = null;
             _isModelLoading = true;
             _modelProgress = 5;
             StateHasChanged();
@@ -167,7 +161,7 @@
                 _context = builder.ToContext();
             }
 
-            _accelerator = await _context.CreatePreferredAcceleratorAsync();
+            (_accelerator, _selectedBackend) = await _backend.CreateAsync(_context, _selectedBackend, _backends);
             if (_accelerator == null) { _isModelLoading = false; StateHasChanged(); return; }
 
             // Open the model file as a SEEKABLE stream from the models host, then stream it straight to the GPU.
@@ -218,8 +212,7 @@
         }
         catch (Exception ex)
         {
-            _loadError = ex.Message;
-            Console.WriteLine($"[TextGen] Error: {ex}");
+            _backend.Fail("The model could not be loaded", ex);
         }
         finally
         {
@@ -230,8 +223,17 @@
 
     private async Task HandleBackendChange(string backend)
     {
+        if (backend == _selectedBackend) return;
+        _backend.Pick();
+        _selectedBackend = backend;
+        bool wasLoaded = _isModelLoaded;
+        _pipeline?.Dispose();
+        _pipeline = null;
+        _accelerator?.Dispose();
+        _accelerator = null;
+        _isModelLoaded = false;
         // Opt-in: only reload if the model is already in use — don't download on a pre-load backend switch.
-        if (_isModelLoaded || _isModelLoading) await LoadModelAsync();
+        if (wasLoaded) await LoadModelAsync();
     }
 
     private async Task Generate()
@@ -240,6 +242,7 @@
         if (!_isModelLoaded && !_isModelLoading) await LoadModelAsync(); // opt-in: load on first run
         if (_pipeline == null) return;
         _isRunning = true;
+        _backend.ClearError();
         _generatedText = "";
         StateHasChanged();
         await Task.Yield();
@@ -278,8 +281,7 @@
         }
         catch (Exception ex)
         {
-            _generatedText = $"Error: {ex.Message}";
-            Console.WriteLine($"[TextGen] Error: {ex.Message}");
+            _backend.Fail("This run failed", ex);
         }
 
         _isRunning = false;

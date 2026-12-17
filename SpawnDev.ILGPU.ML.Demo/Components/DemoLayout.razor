@@ -27,7 +27,7 @@
                          SelectedBackendChanged="@SelectedBackendChanged"
                          OnBackendChange="@OnBackendChange"
                          DeviceName="@DeviceName"
-                         Disabled="@(IsModelLoading || IsRunning)" />
+                         Disabled="@(IsModelLoading || (IsRunning && !Live))" />
 
         <InferenceTimer InferenceTimeMs="@InferenceTimeMs"
                         IsRunning="@IsRunning"
@@ -88,6 +88,8 @@
 
     // Timer
     [Parameter] public double InferenceTimeMs { get; set; }
+    /// <summary>The page runs frame after frame: the dropdown stays usable (the page ends its current frame before it switches).</summary>
+    [Parameter] public bool Live { get; set; }
     [Parameter] public bool IsRunning { get; set; }
     [Parameter] public bool ShowFps { get; set; }
 

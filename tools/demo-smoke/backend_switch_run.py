@@ -16,7 +16,8 @@ NO_GPU = "if (navigator.gpu) GPU.prototype.requestAdapter = async () => null;"
 SAMPLE = "button.sample-btn:not([disabled])"
 # per page: how to run it
 PAGES = {"classify": "sample", "depth": "sample", "detect": "sample", "pose": "sample", "remove-bg": "sample", "super-res": "sample", "style": "sample", "face": "sample",
-         "clip": "sample", "sentiment": "text", "embeddings": "text", "snake": "snake", "whisper": "audio", "tts": "speak", "train": "train"}
+         "clip": "sample", "sentiment": "text", "embeddings": "text", "snake": "snake", "whisper": "audio", "tts": "speak", "train": "train",
+         "text-gen": "gen", "depth-voxel": "webcam", "detect:cam": "webcam", "face:cam": "webcam", "pose:cam": "webcam", "style:cam": "webcam"}
 INFER = "((document.querySelector('.timer-ms') || {}).textContent || '').trim()"   # the toolbar's time of the last run
 
 DRAW = r"""(async () => {
@@ -61,6 +62,18 @@ async def run_once(cdp, kind, limit):
         await asyncio.sleep(0.7)
         if not await wait(cdp, "!!document.querySelector('.run-btn:not([disabled])')", 10): return False, "its run button is disabled"
         await cdp.eval("(document.querySelector('.run-btn:not([disabled])').click(), 1)")
+    elif kind == "gen":        # a dozen tokens of the page's own prompt
+        await cdp.eval("(() => { const t = document.querySelector('.textgen-textarea'); t.value = 'The capital of France is'; t.dispatchEvent(new Event('change', { bubbles: true })); const n = document.querySelector('.setting-input'); n.value = 12; n.dispatchEvent(new Event('change', { bubbles: true })); return 1; })()")
+        await asyncio.sleep(0.3)
+        if not await wait(cdp, "!!document.querySelector('.run-btn:not([disabled])')", 10): return False, "Generate is disabled"
+        await cdp.eval("(document.querySelector('.run-btn:not([disabled])').click(), 1)")
+    elif kind == "webcam":     # Chrome's fake camera (the launch flags): start it once, then one frame by hand
+        if not await cdp.eval("!!document.querySelector('.webcam-container')"):    # the page opens on its picture mode
+            await cdp.eval("(() => { const b = [...document.querySelectorAll('button')].find(b => /webcam|camera|live/i.test(b.textContent)); if (b) b.click(); return 1; })()"); await asyncio.sleep(0.7)
+        if await cdp.eval("!!document.querySelector('.webcam-start-btn')"): await cdp.eval("(document.querySelector('.webcam-start-btn').click(), 1)")
+        await wait(cdp, "!!document.querySelector('.webcam-capture-btn') || !!document.querySelector('.webcam-stop-btn')", 20); await asyncio.sleep(1.5)
+        if not await cdp.eval("!!(document.querySelector('.webcam-video') || {}).videoWidth"): return False, "no picture from the camera: " + (await cdp.eval("((document.querySelector('.webcam-error') || {}).textContent || '')"))
+        await cdp.eval("((document.querySelector('.webcam-capture-btn') || { click() {} }).click(), 1)")
     elif kind == "audio":      # the site's own test clip, as /whisper's upload
         await cdp.eval("(async () => { const r = await fetch('test-audio/librispeech-1089_1089-134686-0003.wav'); const f = new File([await r.blob()], 'clip.wav', { type: 'audio/wav' }); "
                        "const dt = new DataTransfer(); dt.items.add(f); const i = document.querySelector('input.file-input'); i.files = dt.files; i.dispatchEvent(new Event('change', { bubbles: true })); return 1; })()")
@@ -96,7 +109,7 @@ async def main(a):
     try: urllib.request.urlopen(a.url, timeout=10).read(1)
     except Exception as ex: sys.exit(f"{a.url} does not answer ({ex}): no browser opened")
     chrome = subprocess.Popen([CHROME, f"--user-data-dir={a.profile}", f"--remote-debugging-port={a.port}", "--remote-allow-origins=*", "--no-first-run", "--no-default-browser-check",
-        "--window-size=1300,1100", "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows", *(["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] if a.software_webgl else []), "about:blank"])
+        "--window-size=1300,1100", "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows", "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", *(["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] if a.software_webgl else []), "about:blank"])
     print("chrome pid", chrome.pid, flush=True)
     try:
         for _ in range(60):
@@ -108,7 +121,7 @@ async def main(a):
             for page in (a.pages.split(",") if a.pages else PAGES):
                 kind = PAGES[page]
                 cdp.console.clear()
-                await cdp.call("Page.navigate", url=f"{a.url}/{page}")
+                await cdp.call("Page.navigate", url=f"{a.url}/{page.split(':')[0]}")
                 if not await wait(cdp, "!!document.querySelector('.bs-select')", 90): rows.append((page, "-", "FAIL", "page did not load")); bad += 1; continue
                 await asyncio.sleep(2)
                 options = await cdp.eval("[...document.querySelectorAll('.bs-select option')].map(o => o.value)")
@@ -133,9 +146,9 @@ async def main(a):
                     bad += not good
                     rows.append((page, pick or f"start ({start})", "ok" if good else "FAIL", f"shows {shown}, created {made}, {time.time() - t0:.0f} s, {info}" + (f" | notice: {notice}" if notice else "")))
                     print(f"{rows[-1][2]:4}  {page:11} {rows[-1][1]:16} {rows[-1][3]}", flush=True)
-                    if a.shots and (not good or pick is None):
+                    if a.shots and (not good or pick is None or kind == "webcam"):
                         shot = await cdp.call("Page.captureScreenshot", format="png")
-                        import base64; open(os.path.join(a.shots, f"{page}-{pick or 'start'}.png"), "wb").write(base64.b64decode(shot["data"]))
+                        import base64; open(os.path.join(a.shots, f"{page.replace(':', '-')}-{pick or 'start'}.png"), "wb").write(base64.b64decode(shot["data"]))
             try: await cdp.call("Browser.close")
             except Exception: pass
     finally:

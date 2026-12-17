@@ -9,6 +9,10 @@
         <button class="webcam-start-btn" @onclick="StartCamera">
             <span class="webcam-btn-icon">&#x1F4F7;</span> Enable Camera
         </button>
+        @if (_error != null)
+        {
+            <div class="webcam-error" role="alert">@_error</div>
+        }
     }
     else
     {
@@ -29,7 +33,8 @@
 
 @code {
     private ElementReference _videoRef;
-    private bool _isStreaming;
+    private bool _isStreaming, _attached;
+    private string? _error;
     private MediaStream? _stream;
 
     [Parameter] public EventCallback<byte[]> OnFrameCaptured { get; set; }
@@ -42,6 +47,7 @@
 
     private async Task StartCamera()
     {
+        _error = null;
         try
         {
             using var navigator = JS.Get<Navigator>("navigator");
@@ -56,20 +62,32 @@
                 Audio = false
             });
 
-            // Attach stream to video element
+            _attached = false;
+            _isStreaming = true;     // renders the <video>; OnAfterRender connects it (until 2026-12-17 this method did, before the element existed: no camera ever started)
+            StateHasChanged();
+        }
+        catch (Exception ex) { await FailAsync(ex); }
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!_isStreaming || _attached || _stream == null) return;
+        _attached = true;
+        try
+        {
             using var videoEl = _videoRef.As<HTMLVideoElement>();
             videoEl.SrcObject = _stream;
-
-            _isStreaming = true;
-            StateHasChanged();
-
-            if (AutoCapture)
-                _ = AutoCaptureLoop();
+            _ = AutoCaptureLoop();
         }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[WebcamCapture] Camera error: {ex.Message}");
-        }
+        catch (Exception ex) { await FailAsync(ex); }
+    }
+
+    private async Task FailAsync(Exception ex)
+    {
+        Console.WriteLine($"[WebcamCapture] Camera error: {ex}");
+        _error = $"The camera could not be started: {ex.Message}";
+        await StopCamera();          // never leave it on behind an error
+        StateHasChanged();
     }
 
     private async Task StopCamera()
@@ -100,10 +118,12 @@
             if (w == 0 || h == 0) return;
 
             using var canvas = new HTMLCanvasElement();
-            canvas.Width = w;
-            canvas.Height = h;
+            // Exactly Width x Height, whatever the camera delivers (its constraints are wishes): the pages take the frame's size for granted. Centre crop, no distortion.
+            canvas.Width = Width;
+            canvas.Height = Height;
             using var ctx = canvas.Get2DContext();
-            ctx.DrawImage(videoEl, 0, 0, w, h);
+            double scale = Math.Max(Width / (double)w, Height / (double)h), sw = Width / scale, sh = Height / scale;
+            ctx.DrawImage(videoEl, (float)((w - sw) / 2), (float)((h - sh) / 2), (float)sw, (float)sh, 0, 0, Width, Height);
 
             // Get data URL for display
             var dataUrl = canvas.ToDataURL("image/jpeg", 0.85f);
@@ -113,7 +133,7 @@
             // Get raw bytes for inference
             if (OnFrameCaptured.HasDelegate)
             {
-                using var imageData = ctx.GetImageData(0, 0, w, h);
+                using var imageData = ctx.GetImageData(0, 0, Width, Height);
                 using var data = imageData.Data;
                 var rgbaBytes = data.ReadBytes();
                 await OnFrameCaptured.InvokeAsync(rgbaBytes);
@@ -129,7 +149,7 @@
     {
         while (_isStreaming)
         {
-            await CaptureFrame();
+            if (AutoCapture) await CaptureFrame();   // looked at each time: pages turn it on once their model is loaded
             await Task.Delay(CaptureIntervalMs);
         }
     }
@@ -142,6 +162,7 @@
 }
 
 <style>
+    .webcam-error { color: #fca5a5; font-size: 0.85rem; margin-left: 0.75rem; }
     .webcam-container {
         position: relative;
         border-radius: 10px;
