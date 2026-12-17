@@ -18,6 +18,7 @@ public abstract partial class MLTestBase
         if (accelerator.MaxNumThreadsPerGroup < 256 || accelerator.AcceleratorType == AcceleratorType.WebGL) throw new UnsupportedTestException("256-thread groups");
         var conv = new Conv2DKernel(accelerator);
         bool savedWg = Conv2DKernel.UseWinograd3x3;
+        bool savedOwn = Kernels.WasmGemm.Enabled;   // Wasm has its own convolutions (Conv2DKernel.Wasm*): off, so this route runs there too
         long savedCap = Conv2DKernel.WinogradScratchMaxBytes, savedCapU = Conv2DKernel.WinogradWeightScratchMaxBytes;
         int savedBelow = Conv2DKernel.LargeSplitKBelowGroups, savedMin = Conv2DKernel.LargeTileMinGroups, savedSmall = Conv2DKernel.SmallTileMaxGroups;
         var report = new List<string>();
@@ -25,6 +26,7 @@ public abstract partial class MLTestBase
         float[] R(long n, double scale) { var a = new float[n]; for (long i = 0; i < n; i++) a[i] = (float)((rng.NextDouble() * 2 - 1) * scale); return a; }
         try
         {
+            Kernels.WasmGemm.Enabled = false;
             Conv2DKernel.LargeTileMinGroups = 0; Conv2DKernel.SmallTileMaxGroups = 0;   // every shape reaches the large route (where Winograd sits)
             Conv2DKernel.LargeSplitKBelowGroups = 0;                                     // the direct reference is the unsplit kernel
             var shapes = new (int InC, int OutC, int H, int W, int Batch, int Pad, int Act)[]
@@ -114,7 +116,7 @@ public abstract partial class MLTestBase
         }
         finally
         {
-            Conv2DKernel.UseWinograd3x3 = savedWg; Conv2DKernel.WinogradScratchMaxBytes = savedCap; Conv2DKernel.WinogradWeightScratchMaxBytes = savedCapU; Conv2DKernel.LargeSplitKBelowGroups = savedBelow; Conv2DKernel.LargeTileMinGroups = savedMin; Conv2DKernel.SmallTileMaxGroups = savedSmall;
+            Kernels.WasmGemm.Enabled = savedOwn; Conv2DKernel.UseWinograd3x3 = savedWg; Conv2DKernel.WinogradScratchMaxBytes = savedCap; Conv2DKernel.WinogradWeightScratchMaxBytes = savedCapU; Conv2DKernel.LargeSplitKBelowGroups = savedBelow; Conv2DKernel.LargeTileMinGroups = savedMin; Conv2DKernel.SmallTileMaxGroups = savedSmall;
             conv.Dispose();
         }
         return string.Join("; ", report);

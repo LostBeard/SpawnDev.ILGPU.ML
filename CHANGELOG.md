@@ -14,6 +14,8 @@ Small 13.1 -> 2.8 s. With ILGPU's older worker count the same code takes 11.9 an
 - Plain attention runs as matrix multiplies (6 heads, 1,370 tokens: 580 -> 70 ms).
 - Layer and RMS norms, alone or joined with the residual add, run one thread a row (1,370 x 384: 28 -> 2 ms).
 - All backends: 2-D transposed convolutions compute which taps meet an input where they tried every one (Depth Anything on Wasm: 300 -> 60 ms). Same results.
+- Release gate: all lanes 8540 passed, 2 failed (run 212, SpawnDev.ILGPU 5.4.83): two tests of the Winograd and split-K convolutions expected Wasm to take
+  those routes, which it no longer does; they now switch Wasm's own kernels off, as the other route tests do (run 214, all lanes: 10 passed, 0 failed).
 
 ## 5.8.80
 
