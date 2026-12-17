@@ -9,6 +9,7 @@ On SpawnDev.ILGPU 5.4.80.
 - **First use in a browser: fused linear layers with an activation compile 12 times faster** (Depth Anything's MLPs). The activation's code stood in the shader once
   per output (64 times, 458 KB of WGSL); it now runs in one loop after the sums are stored (156 KB). Chrome, RTX 4070, the demo's /depth: first visit 27.4 s ->
   4.4 s, later visits 8.7 s -> 0.9 s. Same results; the loop costs at most 0.07 ms a layer on CUDA.
+- Release gate: all lanes 8489 passed, 0 failed (run 186, SpawnDev.ILGPU 5.4.80).
 
 ## 5.8.76
 
