@@ -70,4 +70,48 @@ public abstract partial class MLTestBase
         }
         finally { await client.DisposeAsync(); }
     });
+
+    /// <summary>A measurement: the chat model's decode on Wasm with 2 workers (what ILGPU gives a 4-thread machine, as the live demo's Windows 11 test machine has),
+    /// the quantized multiply's work split both ways, and ILGPU's cost-based worker count on and off.</summary>
+    [TestMethod(Timeout = 900000, Category = "HeavyModel,WasmHeavy")]
+    public async Task<string> Profile_GgufDecode_TwoWorkers() => await RunTestWithResult(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.Wasm) throw new UnsupportedTestException("Wasm's worker count");
+        var http = GetHttpClient();
+        if (http == null) throw new UnsupportedTestException("HttpClient not available");
+        var client = new ModelsHostStreamLoader(http);
+        using var two = await global::SpawnDev.ILGPU.Wasm.WasmAccelerator.Create(accelerator.Context, new global::SpawnDev.ILGPU.Wasm.Backend.WasmBackendOptions { WorkerCount = 2 });
+        int savedRows = Kernels.FusedDequantMatMul.WasmWeightsPerThread; bool savedCost = global::SpawnDev.ILGPU.Wasm.WasmAccelerator.SizeWorkersByCost;
+        try
+        {
+            using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromMinutes(12));
+            var model = await client.OpenAsync("Qwen/Qwen2.5-0.5B-Instruct-GGUF", "qwen2.5-0.5b-instruct-q8_0.gguf", deselect: false, cts.Token);
+            await using (model.Stream)
+            using (var pipe = await SpawnDev.ILGPU.ML.Pipelines.GgufTextGenerationPipeline.CreateFromStreamAsync(two, model.Stream, maxSeqLen: 512, ct: cts.Token))
+            {
+                await pipe.GenerateAsync(new[] { ("user", "Hi") }, config: new GenerationConfig { MaxNewTokens = 4, Strategy = "greedy" }, ct: cts.Token);   // compiles
+                var lines = new List<string> { $"{two.WorkerCount} workers" };
+                foreach (var (rows, byCost) in new[] { (32768, true), (0, true), (32768, false), (0, false), (32768, true) })
+                {
+                    Kernels.FusedDequantMatMul.WasmWeightsPerThread = rows; global::SpawnDev.ILGPU.Wasm.WasmAccelerator.SizeWorkersByCost = byCost;
+                    var stamps = new List<double>(); var sw = System.Diagnostics.Stopwatch.StartNew();
+                    await pipe.GenerateAsync(new[] { ("user", "Write one sentence about the ocean.") }, config: new GenerationConfig { MaxNewTokens = 10, Strategy = "greedy" },
+                        onToken: (_, _) => { stamps.Add(sw.Elapsed.TotalMilliseconds); return Task.CompletedTask; }, ct: cts.Token);
+                    double decode = stamps.Count > 1 ? (stamps[^1] - stamps[0]) / (stamps.Count - 1) : double.NaN;
+                    lines.Add($"{(rows > 0 ? "32K weights a thread" : "N/128 rows a thread")}, workers by {(byCost ? "cost" : "items")}: {decode:F0} ms a token");
+                }
+                return string.Join("; ", lines);
+            }
+        }
+        catch (UnsupportedTestException) { throw; }
+        catch (Exception ex) when (ex.Message.Contains("No connection") || ex.Message.Contains("network") || ex is TimeoutException)
+        {
+            throw new UnsupportedTestException($"Hub/network unavailable: {ex.Message}");
+        }
+        finally
+        {
+            Kernels.FusedDequantMatMul.WasmWeightsPerThread = savedRows; global::SpawnDev.ILGPU.Wasm.WasmAccelerator.SizeWorkersByCost = savedCost;
+            await client.DisposeAsync();
+        }
+    });
 }

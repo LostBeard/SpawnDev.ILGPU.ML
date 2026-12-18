@@ -14,6 +14,9 @@ public partial class FusedDequantMatMul
     private MemoryBuffer1D<float, Stride1D.Dense>? _wasmRow;
     private readonly List<MemoryBuffer1D<float, Stride1D.Dense>> _retiredWasmRows = new();
 
+    /// <summary>Weights a thread decodes (A/B); 0: N / 128 rows a thread, as first written.</summary>
+    internal static int WasmWeightsPerThread { get; set; } = 32768;
+
     private struct WasmQuantShape { public int M, K, N, Code, RowsPerThread, RowBytes; }
 
     /// <summary>input [M, K] x weight (raw GGUF blocks, N rows of K) -> output [M, N].</summary>
@@ -23,7 +26,7 @@ public partial class FusedDequantMatMul
         // About 32K weights a thread, whatever the shape. ILGPU sizes a launch's workers by the time it measured for the same kernel and item count, else by the
         // kernel's last time per item: rows by N alone gave every shape of a model ~128 threads, so the 4,864-wide feed-forward layers and the 128-wide key and value
         // layers shared one measurement (qwen2.5 0.5B on Wasm, 2026-12-17: an 896 x 4864 Q8_0 layer 7.7-11 ms in the model against 2 ms alone).
-        int rows = Math.Clamp(32768 / K, 1, 64), threads = (N + rows - 1) / rows;
+        int rows = WasmWeightsPerThread > 0 ? Math.Clamp(WasmWeightsPerThread / K, 1, 64) : Math.Clamp(N / 128, 1, 64), threads = (N + rows - 1) / rows;
         long need = (long)threads * K;
         if (need > int.MaxValue / 4) return false;
         if (_wasmRow == null || _wasmRow.Length < need)

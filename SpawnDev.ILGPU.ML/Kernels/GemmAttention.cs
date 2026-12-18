@@ -19,8 +19,9 @@ public sealed class GemmAttention
     public static bool Enabled = true;
     /// <summary>Query-key pairs a head at or above which the route applies (default 1M): below it the per-query kernel's single dispatch is already cheap. Settable (tests).</summary>
     public static long MinPairsPerHead = 1L << 20;
-    /// <summary>The same for Wasm, whose matrix multiplies (<see cref="WasmGemm"/>) and softmax have no thread groups. Settable (tests).</summary>
-    public static long WasmMinPairsPerHead = 1L << 14;
+    /// <summary>The same for Wasm, whose matrix multiplies (<see cref="WasmGemm"/>) and softmax have no thread groups. Below it the per-query kernel wins: MEASURED
+    /// 2026-12-18 on SpawnDev.ILGPU 5.4.85 (6 heads of 64, 12 threads), 128 tokens 6.6 ms per-query against 8.3 here; 400 tokens 53 against 23 (5.4.83). Settable (tests).</summary>
+    public static long WasmMinPairsPerHead = 1L << 16;
     /// <summary>The largest score chunk, in bytes (64 MB): the query rows run in chunks of at most this many scores. Settable (tests).</summary>
     public static long ScoreChunkMaxBytes = 64L << 20;
     /// <summary>Attention calls that ran here (tests).</summary>
