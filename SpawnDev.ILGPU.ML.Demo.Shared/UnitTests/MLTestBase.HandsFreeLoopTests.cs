@@ -72,10 +72,8 @@ public abstract partial class MLTestBase
         var vadBytes = await assets.GetByteArrayAsync("references/vad/silero_vad.onnx");
 
         var whisperRepo = ModelHub.KnownModels.WhisperTiny;
-        var asrEncBytes = await InferenceSession.DownloadBytesChunkedAsync(
-            http, HuggingFaceClient.GetDownloadUrl(whisperRepo, "onnx/encoder_model.onnx"));
-        var asrDecBytes = await InferenceSession.DownloadBytesChunkedAsync(
-            http, HuggingFaceClient.GetDownloadUrl(whisperRepo, "onnx/decoder_model.onnx"));
+        await using var asrEncBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl(whisperRepo, "onnx/encoder_model.onnx"));
+        await using var asrDecBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl(whisperRepo, "onnx/decoder_model.onnx"));
         var tokenizerJson = Encoding.UTF8.GetString(await hf.DownloadFileAsync(whisperRepo, "tokenizer.json"));
 
         var ttsEncBytes = await InferenceSession.DownloadBytesChunkedAsync(
@@ -119,8 +117,8 @@ public abstract partial class MLTestBase
 
         // ── 2. UNDERSTAND ───────────────────────────────────────────────────────────────────────────
         sw.Restart();
-        using var asrEnc = InferenceSession.CreateFromFile(accelerator, asrEncBytes);
-        using var asrDec = InferenceSession.CreateFromFile(accelerator, asrDecBytes);
+        using var asrEnc = await SessionFromStreamAsync(accelerator, asrEncBytes);
+        using var asrDec = await SessionFromStreamAsync(accelerator, asrDecBytes);
         using var asr = new SpeechRecognitionPipeline(asrEnc, asrDec, accelerator);
         asr.LoadTokenizer(tokenizerJson);
         var heardText = (await asr.TranscribeAsync(turn.Samples, 16000)).Text ?? "";

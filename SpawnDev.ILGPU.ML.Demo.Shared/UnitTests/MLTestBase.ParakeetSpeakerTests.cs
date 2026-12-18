@@ -110,8 +110,8 @@ public abstract partial class MLTestBase
             .ToDictionary(p => p.Name, p => p.Value.EnumerateArray().Select(v => v.GetSingle()).ToArray());
 
         using var http = CreateHuggingFaceHttpClient();
-        var modelBytes = await InferenceSession.DownloadBytesChunkedAsync(http, HuggingFaceClient.GetDownloadUrl(SpeakerRepo, "ReDimNet2B6.onnx"));
-        using var session = InferenceSession.CreateFromFile(accelerator, modelBytes);
+        await using var modelBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl(SpeakerRepo, "ReDimNet2B6.onnx"));
+        using var session = await SessionFromStreamAsync(accelerator, modelBytes);
         using var pipeline = new SpeakerEmbeddingPipeline(session, accelerator);
 
         var ours = new System.Collections.Generic.Dictionary<string, float[]>();

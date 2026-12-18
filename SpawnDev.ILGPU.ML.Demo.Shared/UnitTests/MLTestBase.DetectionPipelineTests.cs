@@ -25,9 +25,8 @@ public abstract partial class MLTestBase
         if (http == null) throw new UnsupportedTestException("HttpClient not available");
 
         // Load model (same path as demo page)
-        var onnxBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("salim4n/yolov8n-detect-onnx", "yolov8n-onnx-web/yolov8n.onnx"));
-        using var session = InferenceSession.CreateFromOnnx(accelerator, onnxBytes);
+        await using var onnxBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("salim4n/yolov8n-detect-onnx", "yolov8n-onnx-web/yolov8n.onnx"));
+        using var session = await SessionFromStreamAsync(accelerator, onnxBytes);
 
         var pipeline = new ObjectDetectionPipeline(session, accelerator);
 
@@ -65,9 +64,8 @@ public abstract partial class MLTestBase
         if (http == null) throw new UnsupportedTestException("HttpClient not available");
 
         // Load model and run with reference input
-        var onnxBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("salim4n/yolov8n-detect-onnx", "yolov8n-onnx-web/yolov8n.onnx"));
-        using var session = InferenceSession.CreateFromOnnx(accelerator, onnxBytes);
+        await using var onnxBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("salim4n/yolov8n-detect-onnx", "yolov8n-onnx-web/yolov8n.onnx"));
+        using var session = await SessionFromStreamAsync(accelerator, onnxBytes);
 
         // Load reference input (pre-preprocessed NCHW)
         var inputBytes = await http.GetByteArrayAsync("references/yolov8n/cat_input_nchw.bin");
@@ -108,10 +106,8 @@ public abstract partial class MLTestBase
         if (http == null) throw new UnsupportedTestException("HttpClient not available");
 
         // MoveNet is TFLite format
-        var modelBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("Xenova/movenet-singlepose-lightning", "onnx/model.onnx"));
-        using var session = InferenceSession.CreateFromFile(accelerator, modelBytes,
-            inputShapes: new Dictionary<string, int[]>
+        await using var modelBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("Xenova/movenet-singlepose-lightning", "onnx/model.onnx"));
+        using var session = await SessionFromStreamAsync(accelerator, modelBytes, inputShapes: new Dictionary<string, int[]>
             {
                 ["input"] = new[] { 1, 192, 192, 3 }
             });

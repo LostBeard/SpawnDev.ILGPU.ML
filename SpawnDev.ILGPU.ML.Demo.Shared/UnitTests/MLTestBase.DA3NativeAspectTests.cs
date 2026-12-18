@@ -139,14 +139,10 @@ public abstract partial class MLTestBase
             throw new UnsupportedTestException($"{accelerator.AcceleratorType}: DAv3 pipeline gates run on CUDA/OpenCL/WebGPU");
 
         var (http, manifest) = await Da3Manifest();
-        var onnxBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl(ModelHub.KnownModels.DepthAnythingV3Small, "onnx/model.onnx"));
-        var extBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl(ModelHub.KnownModels.DepthAnythingV3Small, "onnx/model.onnx_data"));
+        await using var onnxBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl(ModelHub.KnownModels.DepthAnythingV3Small, "onnx/model.onnx"));
+        await using var extBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl(ModelHub.KnownModels.DepthAnythingV3Small, "onnx/model.onnx_data"));
         // Bound at 518 square, as SpawnScene binds it: NativeAspect must drive its own shapes from there.
-        using var session = InferenceSession.CreateFromOnnx(accelerator, onnxBytes,
-            inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 1, 3, 518, 518 } },
-            externalData: extBytes);
+        using var session = await SessionFromStreamAsync(accelerator, onnxBytes, inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 1, 3, 518, 518 } }, externalData: extBytes);
         using var pipe = new DepthEstimationPipeline(session, accelerator) { ResizeMode = DepthResizeMode.NativeAspect };
 
         var report = new StringBuilder();

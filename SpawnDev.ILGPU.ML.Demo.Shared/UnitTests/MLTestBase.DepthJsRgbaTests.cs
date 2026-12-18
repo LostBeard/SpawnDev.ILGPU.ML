@@ -27,11 +27,8 @@ public abstract partial class MLTestBase
 
         // Small compiled resolution keeps the gate under a few seconds while still exercising
         // preprocess → forward → resize → min/max for every upload path.
-        var onnxBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v2-small", "onnx/model.onnx"));
-        using var session = InferenceSession.CreateFromOnnx(
-            accelerator, onnxBytes,
-            inputShapes: new Dictionary<string, int[]>
+        await using var onnxBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v2-small", "onnx/model.onnx"));
+        using var session = await SessionFromStreamAsync(accelerator, onnxBytes, inputShapes: new Dictionary<string, int[]>
             {
                 ["pixel_values"] = new[] { 1, 3, 224, 224 }
             });

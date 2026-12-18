@@ -26,12 +26,12 @@ public abstract partial class MLTestBase
         var feats = clip.GetProperty("input_features").EnumerateArray().SelectMany(r => r.EnumerateArray().Select(v => v.GetSingle())).ToArray();
         using var http = CreateHuggingFaceHttpClient();
         http.Timeout = TimeSpan.FromMinutes(20);
-        var bytes = await InferenceSession.DownloadBytesChunkedAsync(http, "https://models.spawndev.com/Xenova/clap-htsat-unfused/resolve/main/onnx/audio_model.onnx");
+        await using var bytes = await OpenModelStreamAsync(http, "https://models.spawndev.com/Xenova/clap-htsat-unfused/resolve/main/onnx/audio_model.onnx");
         bool trackSaved = BufferPool.TrackPeaks;
         BufferPool.TrackPeaks = true;
         try
         {
-            using var session = InferenceSession.CreateFromFile(accelerator, bytes);
+            using var session = await SessionFromStreamAsync(accelerator, bytes);
             session.OutputsLiveUntilNextRun = true;   // as ClapAudioClassifier runs it
             using var featBuf = accelerator.Allocate1D(feats);
             var input = new Dictionary<string, Tensor> { [session.InputNames[0]] = new Tensor(featBuf.View, new[] { 1, 1, ClapFeatureExtractor.Frames, ClapFeatureExtractor.Mels }) };
@@ -99,7 +99,7 @@ public abstract partial class MLTestBase
         var featsB = Feats(clips.GetArrayLength() - 1);
         using var http = CreateHuggingFaceHttpClient();
         http.Timeout = TimeSpan.FromMinutes(20);
-        var bytes = await InferenceSession.DownloadBytesChunkedAsync(http, "https://models.spawndev.com/Xenova/clap-htsat-unfused/resolve/main/onnx/audio_model.onnx");
+        await using var bytes = await OpenModelStreamAsync(http, "https://models.spawndev.com/Xenova/clap-htsat-unfused/resolve/main/onnx/audio_model.onnx");
         bool webgpu = accelerator.AcceleratorType == AcceleratorType.WebGPU;
         const double MiB = 1048576.0;
         static long Storage() => global::SpawnDev.ILGPU.WebGPU.WebGPUBufferAccounting.LiveStorageBytes;
@@ -111,7 +111,7 @@ public abstract partial class MLTestBase
         var lines = new List<string>();
         foreach (var keepDrains in variants)
         {
-            using var session = InferenceSession.CreateFromFile(accelerator, bytes);
+            using var session = await SessionFromStreamAsync(accelerator, bytes);
             session.OutputsLiveUntilNextRun = true;
             using var featBuf = accelerator.Allocate1D<float>(featsA.Length);
             var shape = new[] { 1, 1, ClapFeatureExtractor.Frames, ClapFeatureExtractor.Mels };
@@ -195,8 +195,8 @@ public abstract partial class MLTestBase
         var feats = doc.RootElement.GetProperty("clips")[0].GetProperty("input_features").EnumerateArray().SelectMany(r => r.EnumerateArray().Select(v => v.GetSingle())).ToArray();
         using var http = CreateHuggingFaceHttpClient();
         http.Timeout = TimeSpan.FromMinutes(20);
-        var bytes = await InferenceSession.DownloadBytesChunkedAsync(http, "https://models.spawndev.com/Xenova/clap-htsat-unfused/resolve/main/onnx/audio_model.onnx");
-        using var session = InferenceSession.CreateFromFile(accelerator, bytes);
+        await using var bytes = await OpenModelStreamAsync(http, "https://models.spawndev.com/Xenova/clap-htsat-unfused/resolve/main/onnx/audio_model.onnx");
+        using var session = await SessionFromStreamAsync(accelerator, bytes);
         session.OutputsLiveUntilNextRun = true;
         using var featBuf = accelerator.Allocate1D(feats);
         var input = new Dictionary<string, Tensor> { [session.InputNames[0]] = new Tensor(featBuf.View, new[] { 1, 1, ClapFeatureExtractor.Frames, ClapFeatureExtractor.Mels }) };

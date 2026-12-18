@@ -123,10 +123,8 @@ public abstract partial class MLTestBase
             throw new UnsupportedTestException($"{accelerator.AcceleratorType}: DAv3 ORT parity runs on CUDA/OpenCL/WebGPU");
 
         var (http, manifest) = await Da3Manifest();
-        var onnxBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl(ModelHub.KnownModels.DepthAnythingV3Small, "onnx/model.onnx"));
-        var extBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl(ModelHub.KnownModels.DepthAnythingV3Small, "onnx/model.onnx_data"));
+        await using var onnxBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl(ModelHub.KnownModels.DepthAnythingV3Small, "onnx/model.onnx"));
+        await using var extBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl(ModelHub.KnownModels.DepthAnythingV3Small, "onnx/model.onnx_data"));
 
         string backend = accelerator.AcceleratorType.ToString();
         var report = new StringBuilder();
@@ -141,9 +139,7 @@ public abstract partial class MLTestBase
             var input = await F32(http, DemoModelFiles.TestRefUrl($"dav3/{name}.input.f32"));
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            using var session = InferenceSession.CreateFromOnnx(accelerator, onnxBytes,
-                inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = shape },
-                externalData: extBytes);
+            using var session = await SessionFromStreamAsync(accelerator, onnxBytes, inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = shape }, externalData: extBytes);
             long createMs = sw.ElapsedMilliseconds;
 
             using var inBuf = accelerator.Allocate1D(input);

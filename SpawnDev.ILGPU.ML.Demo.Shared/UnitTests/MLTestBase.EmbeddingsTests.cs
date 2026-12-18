@@ -45,9 +45,8 @@ public abstract partial class MLTestBase
             throw new Exception($"embeddings tokenizer is {tok.Tokenizer.GetType().Name}, expected WordPieceTokenizer");
 
         var modelUrl = HuggingFaceClient.GetDownloadUrl(repo, "onnx/model.onnx");
-        var modelBytes = await InferenceSession.DownloadBytesChunkedAsync(http, modelUrl);
-        using var session = InferenceSession.CreateFromFile(accelerator, modelBytes,
-            inputShapes: new Dictionary<string, int[]>
+        await using var modelBytes = await OpenModelStreamAsync(http, modelUrl);
+        using var session = await SessionFromStreamAsync(accelerator, modelBytes, inputShapes: new Dictionary<string, int[]>
             {
                 // ⚠️ ALL THREE. This model declares token_type_ids as well, and an input the session never
                 // pins is an input the pipeline would be running against an unwritten buffer.

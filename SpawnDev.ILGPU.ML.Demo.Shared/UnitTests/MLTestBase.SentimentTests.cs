@@ -36,10 +36,10 @@ public abstract partial class MLTestBase
 
         // The fp32 ONNX classifier — chunked download (robust for the big file across browser backends).
         var modelUrl = HuggingFaceClient.GetDownloadUrl(repo, "onnx/model.onnx");
-        var modelBytes = await InferenceSession.DownloadBytesChunkedAsync(http, modelUrl);
+        await using var modelBytes = await OpenModelStreamAsync(http, modelUrl);
         if (modelBytes.Length < 50_000_000)
             throw new Exception($"DistilBERT model.onnx is {modelBytes.Length:N0} bytes — too small, download likely failed");
-        using var session = InferenceSession.CreateFromFile(accelerator, modelBytes);
+        using var session = await SessionFromStreamAsync(accelerator, modelBytes);
 
         using var pipe = new TextClassificationPipeline(session, accelerator); // labels default NEGATIVE/POSITIVE
 

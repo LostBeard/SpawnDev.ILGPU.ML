@@ -121,7 +121,7 @@ public abstract partial class MLTestBase
     {
         var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
         var (px, w, h) = await StreetRgba(http);
-        var onnxBytes = await InferenceSession.DownloadBytesChunkedAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/dfine_s_coco-ONNX", "onnx/model.onnx"));
+        await using var onnxBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/dfine_s_coco-ONNX", "onnx/model.onnx"));
         using var refDoc = System.Text.Json.JsonDocument.Parse(await http.GetStringAsync("references/detr_pipeline/dfine_s_street.json"));
         var expected = refDoc.RootElement.GetProperty("detections").EnumerateArray().Select(d => (
             Score: (float)d.GetProperty("score").GetDouble(), Cls: d.GetProperty("cls").GetInt32(),
@@ -132,7 +132,7 @@ public abstract partial class MLTestBase
         foreach (bool capture in canCapture ? new[] { false, true } : new[] { false })
         {
             // The pipeline owns the session (as ObjectDetectionPipeline): disposing it frees the capture, its buffers and the session.
-            using var pipeline = new Pipelines.DetrDetectionPipeline(InferenceSession.CreateFromOnnx(accelerator, onnxBytes), accelerator) { EnableGraphCapture = capture };
+            using var pipeline = new Pipelines.DetrDetectionPipeline(await SessionFromStreamAsync(accelerator, onnxBytes), accelerator) { EnableGraphCapture = capture };
             using var rgba = accelerator.Allocate1D(px);
             DetectedObjectLike[]? first = null;
             int frames = capture ? 4 : 1;
@@ -181,11 +181,11 @@ public abstract partial class MLTestBase
             throw new UnsupportedTestException("the browser WebGPU forward is what is measured");
         var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
         var (px, w, h) = await StreetRgba(http);
-        var onnxBytes = await InferenceSession.DownloadBytesChunkedAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/dfine_s_coco-ONNX", "onnx/model.onnx"));
+        await using var onnxBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/dfine_s_coco-ONNX", "onnx/model.onnx"));
         using var rgba = accelerator.Allocate1D(px);
         foreach (bool capture in new[] { false, true })
         {
-            using var pipeline = new Pipelines.DetrDetectionPipeline(InferenceSession.CreateFromOnnx(accelerator, onnxBytes), accelerator) { EnableGraphCapture = capture };
+            using var pipeline = new Pipelines.DetrDetectionPipeline(await SessionFromStreamAsync(accelerator, onnxBytes), accelerator) { EnableGraphCapture = capture };
             var times = new List<double>();
             for (int f = 0; f < 12; f++)
             {
@@ -260,9 +260,8 @@ public abstract partial class MLTestBase
     {
         var http = GetHttpClient();
         if (http == null) throw new UnsupportedTestException("HttpClient not available");
-        var onnxBytes = await InferenceSession.DownloadBytesChunkedAsync(http, HuggingFaceClient.GetDownloadUrl(repo, "onnx/model.onnx"));
-        using var session = InferenceSession.CreateFromOnnx(accelerator, onnxBytes,
-            inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 3, 640, 640 } });
+        await using var onnxBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl(repo, "onnx/model.onnx"));
+        using var session = await SessionFromStreamAsync(accelerator, onnxBytes, inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 3, 640, 640 } });
         var inputBytes = await http.GetByteArrayAsync("references/yolov8n/cat_input_nchw.bin");
         var input = new float[inputBytes.Length / 4];
         Buffer.BlockCopy(inputBytes, 0, input, 0, inputBytes.Length);

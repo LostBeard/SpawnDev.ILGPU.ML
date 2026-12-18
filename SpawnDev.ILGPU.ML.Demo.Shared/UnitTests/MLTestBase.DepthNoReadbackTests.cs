@@ -55,11 +55,8 @@ public abstract partial class MLTestBase
         if (http == null)
             throw new UnsupportedTestException("HttpClient not available for this backend");
 
-        var onnxBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v2-small", "onnx/model.onnx"));
-        using var session = InferenceSession.CreateFromOnnx(
-            accelerator, onnxBytes,
-            inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 3, 224, 224 } });
+        await using var onnxBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v2-small", "onnx/model.onnx"));
+        using var session = await SessionFromStreamAsync(accelerator, onnxBytes, inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 3, 224, 224 } });
         using var pipeline = new DepthEstimationPipeline(session, accelerator);
         pipeline.EnableGraphCapture = false;   // the per-frame plain forward this overload is for
 

@@ -23,12 +23,12 @@ public abstract partial class MLTestBase
         if (accelerator.AcceleratorType is not (AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.WebGPU))
             throw new UnsupportedTestException("a CUDA / OpenCL / WebGPU measurement");
         using var http = CreateHuggingFaceHttpClient();
-        var modelBytes = await InferenceSession.DownloadBytesChunkedAsync(http, HuggingFaceClient.GetDownloadUrl("soniqo/ReDimNet2-B6-ONNX-FP32", "ReDimNet2B6.onnx"));
+        await using var modelBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("soniqo/ReDimNet2-B6-ONNX-FP32", "ReDimNet2B6.onnx"));
         bool trackSaved = BufferPool.TrackPeaks, compSaved = BufferPool.TrackLivePeakComposition;
         BufferPool.TrackPeaks = true; BufferPool.TrackLivePeakComposition = true;
         try
         {
-            using var session = InferenceSession.CreateFromFile(accelerator, modelBytes);
+            using var session = await SessionFromStreamAsync(accelerator, modelBytes);
             using var pipeline = new SpeakerEmbeddingPipeline(session, accelerator);
             var rng = new Random(3);
             var clip = Enumerable.Range(0, 96000).Select(i => (float)(0.3 * Math.Sin(i * 0.05) + 0.05 * (rng.NextDouble() * 2 - 1))).ToArray();
@@ -73,9 +73,9 @@ public abstract partial class MLTestBase
             throw new UnsupportedTestException("desktop CUDA / OpenCL (the ordered-queue backends whose reclaim waits)");
         if (!Graph.GraphExecutor.ImmediateRelease) throw new UnsupportedTestException("ImmediateRelease is off (ML_IMMEDIATE_RELEASE=0)");
         using var http = CreateHuggingFaceHttpClient();
-        var modelBytes = await InferenceSession.DownloadBytesChunkedAsync(http, HuggingFaceClient.GetDownloadUrl("soniqo/ReDimNet2-B6-ONNX-FP32", "ReDimNet2B6.onnx"));
-        using var sA = InferenceSession.CreateFromFile(accelerator, modelBytes);
-        using var sB = InferenceSession.CreateFromFile(accelerator, modelBytes);
+        await using var modelBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("soniqo/ReDimNet2-B6-ONNX-FP32", "ReDimNet2B6.onnx"));
+        using var sA = await SessionFromStreamAsync(accelerator, modelBytes);
+        using var sB = await SessionFromStreamAsync(accelerator, modelBytes);
         using var pA = new SpeakerEmbeddingPipeline(sA, accelerator);
         using var pB = new SpeakerEmbeddingPipeline(sB, accelerator);
         var rng = new Random(9);

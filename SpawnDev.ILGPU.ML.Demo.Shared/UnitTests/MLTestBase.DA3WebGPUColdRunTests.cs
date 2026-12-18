@@ -59,13 +59,9 @@ public abstract partial class MLTestBase
         Graph.GraphExecutor.ShapeInterpValidate = false;
         Graph.GraphExecutor.ShapeInterpElideDispatch = false;
 
-        var onnxBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx"));
-        var extDataBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx_data"));
-        using var session = InferenceSession.CreateFromOnnx(accelerator, onnxBytes,
-            inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 1, 3, 518, 518 } },
-            externalData: extDataBytes);
+        await using var onnxBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx"));
+        await using var extDataBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx_data"));
+        using var session = await SessionFromStreamAsync(accelerator, onnxBytes, inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 1, 3, 518, 518 } }, externalData: extDataBytes);
         using var pipeline = new Pipelines.DepthEstimationPipeline(session, accelerator);
 
         const int W = 518, H = 518;
@@ -222,13 +218,9 @@ public abstract partial class MLTestBase
         var http = GetHttpClient();
         if (http == null) throw new UnsupportedTestException("HttpClient not available");
 
-        var onnxBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx"));
-        var extDataBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx_data"));
-        using var session = InferenceSession.CreateFromOnnx(accelerator, onnxBytes,
-            inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 1, 3, 518, 518 } },
-            externalData: extDataBytes);
+        await using var onnxBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx"));
+        await using var extDataBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx_data"));
+        using var session = await SessionFromStreamAsync(accelerator, onnxBytes, inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 1, 3, 518, 518 } }, externalData: extDataBytes);
 
         const int W = 518, H = 518;
         var rgba = new int[W * H];
@@ -358,13 +350,9 @@ public abstract partial class MLTestBase
         Graph.GraphExecutor.ShapeInterpElideDispatch = true;
         try
         {
-            var onnxBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-                HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx"));
-            var extDataBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-                HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx_data"));
-            using var session = InferenceSession.CreateFromOnnx(accelerator, onnxBytes,
-                inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 1, 3, 518, 518 } },
-                externalData: extDataBytes);
+            await using var onnxBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx"));
+            await using var extDataBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx_data"));
+            using var session = await SessionFromStreamAsync(accelerator, onnxBytes, inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 1, 3, 518, 518 } }, externalData: extDataBytes);
             using var pipeline = new Pipelines.DepthEstimationPipeline(session, accelerator);
 
             const int W = 518, H = 518;
@@ -430,13 +418,9 @@ public abstract partial class MLTestBase
         Graph.GraphExecutor.ShapeInterpValidate = false;
         Graph.GraphExecutor.ShapeInterpElideDispatch = false;
 
-        var onnxBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx"));
-        var extDataBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx_data"));
-        using var session = InferenceSession.CreateFromOnnx(accelerator, onnxBytes,
-            inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 1, 3, 518, 518 } },
-            externalData: extDataBytes);
+        await using var onnxBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx"));
+        await using var extDataBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx_data"));
+        using var session = await SessionFromStreamAsync(accelerator, onnxBytes, inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 1, 3, 518, 518 } }, externalData: extDataBytes);
         using var pipeline = new Pipelines.DepthEstimationPipeline(session, accelerator);
 
         const int W = 518, H = 518;
@@ -502,13 +486,9 @@ public abstract partial class MLTestBase
         var http = GetHttpClient();
         if (http == null) throw new UnsupportedTestException("HttpClient not available");
 
-        var onnxBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx"));
-        var extDataBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx_data"));
-        using var session = InferenceSession.CreateFromOnnx(accelerator, onnxBytes,
-            inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 1, 3, 518, 518 } },
-            externalData: extDataBytes);
+        await using var onnxBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx"));
+        await using var extDataBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx_data"));
+        using var session = await SessionFromStreamAsync(accelerator, onnxBytes, inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 1, 3, 518, 518 } }, externalData: extDataBytes);
         using var pipeline = new Pipelines.DepthEstimationPipeline(session, accelerator);
 
         const int W = 518, H = 518;
@@ -594,13 +574,9 @@ public abstract partial class MLTestBase
         Graph.GraphExecutor.ShapeInterpElideDispatch = true;
         try
         {
-            var onnxBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-                HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx"));
-            var extDataBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-                HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx_data"));
-            using var session = InferenceSession.CreateFromOnnx(accelerator, onnxBytes,
-                inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 1, 3, 518, 518 } },
-                externalData: extDataBytes);
+            await using var onnxBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx"));
+            await using var extDataBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx_data"));
+            using var session = await SessionFromStreamAsync(accelerator, onnxBytes, inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 1, 3, 518, 518 } }, externalData: extDataBytes);
             using var pipeline = new Pipelines.DepthEstimationPipeline(session, accelerator);
 
             const int W = 518, H = 518;
@@ -645,13 +621,9 @@ public abstract partial class MLTestBase
         Graph.GraphExecutor.ShapeInterpValidate = false;
         Graph.GraphExecutor.ShapeInterpElideDispatch = false;
 
-        var onnxBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx"));
-        var extDataBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx_data"));
-        using var session = InferenceSession.CreateFromOnnx(accelerator, onnxBytes,
-            inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 1, 3, 518, 518 } },
-            externalData: extDataBytes);
+        await using var onnxBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx"));
+        await using var extDataBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx_data"));
+        using var session = await SessionFromStreamAsync(accelerator, onnxBytes, inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 1, 3, 518, 518 } }, externalData: extDataBytes);
         using var pipeline = new Pipelines.DepthEstimationPipeline(session, accelerator);
 
         const int W = 518, H = 518;
@@ -691,15 +663,11 @@ public abstract partial class MLTestBase
         Graph.GraphExecutor.ShapeInterpElideDispatch = false;
         try
         {
-            var onnxBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-                HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx"));
-            var extDataBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-                HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx_data"));
+            await using var onnxBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx"));
+            await using var extDataBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v3-small", "onnx/model.onnx_data"));
 
             var swCreate = Stopwatch.StartNew();
-            using var session = InferenceSession.CreateFromOnnx(accelerator, onnxBytes,
-                inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 1, 3, 518, 518 } },
-                externalData: extDataBytes);
+            using var session = await SessionFromStreamAsync(accelerator, onnxBytes, inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 1, 3, 518, 518 } }, externalData: extDataBytes);
             swCreate.Stop();
 
             using var pipeline = new Pipelines.DepthEstimationPipeline(session, accelerator);

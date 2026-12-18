@@ -47,12 +47,11 @@ public abstract partial class MLTestBase
         const int NumNew = 6; // ≥5 so the pool-plateau check runs; ~6 cached steps fit interpreted Wasm in the page-wait
         var expected = refGenIds.Skip(promptIds.Length).Take(NumNew).ToArray();
 
-        var modelBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "onnx/decoder_model.onnx"));
+        await using var modelBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "onnx/decoder_model.onnx"));
         var tokenizerJson = await http.GetStringAsync(
             HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "tokenizer.json"));
 
-        using var session = InferenceSession.CreateFromOnnx(accelerator, modelBytes, enableOptimization: false);
+        using var session = await SessionFromStreamAsync(accelerator, modelBytes, enableOptimization: false);
         var pipeline = new TextGenerationPipeline(session, accelerator) { UseShapeReadbackCache = true };
         pipeline.LoadTokenizer(tokenizerJson);
         pipeline.MaxNewTokens = NumNew;
@@ -95,12 +94,11 @@ public abstract partial class MLTestBase
         var http = GetHttpClient();
         if (http == null) throw new UnsupportedTestException("HttpClient not available");
 
-        var modelBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "onnx/decoder_model.onnx"));
+        await using var modelBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "onnx/decoder_model.onnx"));
         var tokenizerJson = await http.GetStringAsync(
             HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "tokenizer.json"));
 
-        using var session = InferenceSession.CreateFromOnnx(accelerator, modelBytes, enableOptimization: false);
+        using var session = await SessionFromStreamAsync(accelerator, modelBytes, enableOptimization: false);
         var pipeline = new TextGenerationPipeline(session, accelerator);
         pipeline.LoadTokenizer(tokenizerJson);
         pipeline.MaxNewTokens = 2;
@@ -135,15 +133,14 @@ public abstract partial class MLTestBase
         var http = GetHttpClient();
         if (http == null) throw new UnsupportedTestException("HttpClient not available");
 
-        var modelBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "onnx/decoder_model.onnx"));
+        await using var modelBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "onnx/decoder_model.onnx"));
         var tokenizerJson = await http.GetStringAsync(
             HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "tokenizer.json"));
 
         // Fresh session per generation (mirrors the proven TextGen_ReadbackCache pattern).
         async Task<TextGenerationResult> Gen(GenerationConfig? cfg)
         {
-            using var s = InferenceSession.CreateFromOnnx(accelerator, modelBytes, enableOptimization: false);
+            using var s = await SessionFromStreamAsync(accelerator, modelBytes, enableOptimization: false);
             var p = new TextGenerationPipeline(s, accelerator);
             p.LoadTokenizer(tokenizerJson);
             p.MaxNewTokens = 3;
@@ -172,12 +169,11 @@ public abstract partial class MLTestBase
         if (http == null) throw new UnsupportedTestException("HttpClient not available");
 
         // Load DistilGPT-2 model + tokenizer from HuggingFace
-        var modelBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "onnx/decoder_model.onnx"));
+        await using var modelBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "onnx/decoder_model.onnx"));
         var tokenizerJson = await http.GetStringAsync(
             HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "tokenizer.json"));
 
-        using var session = InferenceSession.CreateFromFile(accelerator, modelBytes);
+        using var session = await SessionFromStreamAsync(accelerator, modelBytes);
         var pipeline = new TextGenerationPipeline(session, accelerator);
         pipeline.LoadTokenizer(tokenizerJson);
         pipeline.MaxNewTokens = 5; // Just enough to verify it works
@@ -213,12 +209,11 @@ public abstract partial class MLTestBase
         var http = GetHttpClient();
         if (http == null) throw new UnsupportedTestException("HttpClient not available");
 
-        var modelBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "onnx/decoder_model.onnx"));
+        await using var modelBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "onnx/decoder_model.onnx"));
         var tokenizerJson = await http.GetStringAsync(
             HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "tokenizer.json"));
 
-        using var session = InferenceSession.CreateFromFile(accelerator, modelBytes);
+        using var session = await SessionFromStreamAsync(accelerator, modelBytes);
         var pipeline = new TextGenerationPipeline(session, accelerator);
         pipeline.LoadTokenizer(tokenizerJson);
         pipeline.MaxNewTokens = 4; // a few steady-state steps; the capture dict holds the LAST step
@@ -278,9 +273,8 @@ public abstract partial class MLTestBase
         var http = GetHttpClient();
         if (http == null) throw new UnsupportedTestException("HttpClient not available");
 
-        var modelBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "onnx/decoder_model_merged.onnx"));
-        using var session = InferenceSession.CreateFromOnnx(accelerator, modelBytes, enableOptimization: false);
+        await using var modelBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "onnx/decoder_model_merged.onnx"));
+        using var session = await SessionFromStreamAsync(accelerator, modelBytes, enableOptimization: false);
 
         Console.WriteLine($"[merged] InputNames ({session.InputNames.Length}): {string.Join(", ", session.InputNames)}");
         Console.WriteLine($"[merged] OutputNames ({session.OutputNames.Length}): {string.Join(", ", session.OutputNames)}");
@@ -783,10 +777,8 @@ public abstract partial class MLTestBase
         if (http == null) throw new UnsupportedTestException("HttpClient not available");
 
         // RMBG 1.4 from HuggingFace (~170MB)
-        var modelBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl(Hub.ModelHub.KnownModels.RMBG14, Hub.ModelHub.KnownFiles.OnnxModel));
-        using var session = InferenceSession.CreateFromFile(accelerator, modelBytes,
-            inputShapes: new Dictionary<string, int[]>
+        await using var modelBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl(Hub.ModelHub.KnownModels.RMBG14, Hub.ModelHub.KnownFiles.OnnxModel));
+        using var session = await SessionFromStreamAsync(accelerator, modelBytes, inputShapes: new Dictionary<string, int[]>
             {
                 ["input"] = new[] { 1, 3, 1024, 1024 }
             });
@@ -890,10 +882,8 @@ public abstract partial class MLTestBase
         // Use 256x256 model input — keeps the test within CI budget while exercising
         // the same pipeline path the demo uses. The pipeline's internal resize maps
         // mask back to source dimensions.
-        var modelBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl(Hub.ModelHub.KnownModels.RMBG14, Hub.ModelHub.KnownFiles.OnnxModel));
-        using var session = InferenceSession.CreateFromFile(accelerator, modelBytes,
-            inputShapes: new Dictionary<string, int[]>
+        await using var modelBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl(Hub.ModelHub.KnownModels.RMBG14, Hub.ModelHub.KnownFiles.OnnxModel));
+        using var session = await SessionFromStreamAsync(accelerator, modelBytes, inputShapes: new Dictionary<string, int[]>
             {
                 ["input"] = new[] { 1, 3, 256, 256 }
             });
@@ -959,8 +949,7 @@ public abstract partial class MLTestBase
         var http = GetHttpClient();
         if (http == null) throw new UnsupportedTestException("HttpClient not available");
 
-        var modelBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl(Hub.ModelHub.KnownModels.RMBG14, Hub.ModelHub.KnownFiles.OnnxModel));
+        await using var modelBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl(Hub.ModelHub.KnownModels.RMBG14, Hub.ModelHub.KnownFiles.OnnxModel));
 
         // 🔴 THE MODEL DOES NOT ACCEPT DYNAMIC SPATIAL DIMS. RMBG-1.4 declares
         // input: [batch_size, 3, 1024, 1024] - batch is symbolic, H and W are STATIC 1024.
@@ -972,8 +961,7 @@ public abstract partial class MLTestBase
         // side=1024 when comparing against gen_rmbg_node_reference.py. 256 is kept only because it
         // fits the per-op-capture budget on every backend.
         const int side = 256;
-        using var session = InferenceSession.CreateFromFile(accelerator, modelBytes,
-            inputShapes: new Dictionary<string, int[]>
+        using var session = await SessionFromStreamAsync(accelerator, modelBytes, inputShapes: new Dictionary<string, int[]>
             {
                 ["input"] = new[] { 1, 3, side, side }
             });
@@ -1101,10 +1089,8 @@ public abstract partial class MLTestBase
         if (http == null) throw new UnsupportedTestException("HttpClient not available");
 
         // DistilBERT for embeddings (~255MB)
-        var modelBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("Xenova/distilbert-base-uncased-finetuned-sst-2-english", "onnx/model.onnx"));
-        using var session = InferenceSession.CreateFromOnnx(accelerator, modelBytes,
-            inputShapes: new Dictionary<string, int[]>
+        await using var modelBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("Xenova/distilbert-base-uncased-finetuned-sst-2-english", "onnx/model.onnx"));
+        using var session = await SessionFromStreamAsync(accelerator, modelBytes, inputShapes: new Dictionary<string, int[]>
             {
                 ["input_ids"] = new[] { 1, 8 },
                 ["attention_mask"] = new[] { 1, 8 },

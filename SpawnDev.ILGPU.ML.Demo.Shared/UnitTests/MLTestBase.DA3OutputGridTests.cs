@@ -41,13 +41,9 @@ public abstract partial class MLTestBase
         var lb = Da3Ints(c.GetProperty("letterbox_rects")[0]);   // [contentW, contentH, padX, padY]
         int cw = lb[0], ch = lb[1], px = lb[2], py = lb[3];
 
-        var onnxBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl(ModelHub.KnownModels.DepthAnythingV3Small, "onnx/model.onnx"));
-        var extBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl(ModelHub.KnownModels.DepthAnythingV3Small, "onnx/model.onnx_data"));
-        using var session = InferenceSession.CreateFromOnnx(accelerator, onnxBytes,
-            inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 1, 3, mh, mw } },
-            externalData: extBytes);
+        await using var onnxBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl(ModelHub.KnownModels.DepthAnythingV3Small, "onnx/model.onnx"));
+        await using var extBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl(ModelHub.KnownModels.DepthAnythingV3Small, "onnx/model.onnx_data"));
+        using var session = await SessionFromStreamAsync(accelerator, onnxBytes, inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 1, 3, mh, mw } }, externalData: extBytes);
         using var pipe = new DepthEstimationPipeline(session, accelerator);   // Letterbox, the default
 
         var report = new StringBuilder();
@@ -169,9 +165,7 @@ public abstract partial class MLTestBase
 
         // ---- a non-square binding is refused: Letterbox used to read it as its WIDTH, silently ----
         {
-            using var wide = InferenceSession.CreateFromOnnx(accelerator, onnxBytes,
-                inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 1, 3, 602, 448 } },
-                externalData: extBytes);
+            using var wide = await SessionFromStreamAsync(accelerator, onnxBytes, inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 1, 3, 602, 448 } }, externalData: extBytes);
             try
             {
                 using var bad = new DepthEstimationPipeline(wide, accelerator);

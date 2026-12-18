@@ -491,13 +491,12 @@ public abstract partial class MLTestBase
             ["input_ids"] = new[] { 1, 6 },
             ["attention_mask"] = new[] { 1, 6 },
         };
-        var onnxBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("Xenova/distilbert-base-uncased-finetuned-sst-2-english", "onnx/model.onnx"));
+        await using var onnxBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("Xenova/distilbert-base-uncased-finetuned-sst-2-english", "onnx/model.onnx"));
 
         Graph.GraphExecutor.CapturedOutputs = new Dictionary<string, float[]>();
         try
         {
-            using var session = InferenceSession.CreateFromOnnx(accelerator, onnxBytes, inputShapes: shapes);
+            using var session = await SessionFromStreamAsync(accelerator, onnxBytes, inputShapes: shapes);
             var tokenIds = new float[] { 101, 1045, 2293, 2023, 3185, 102 };
             var attentionMask = new float[] { 1, 1, 1, 1, 1, 1 };
             using var idsBuf = accelerator.Allocate1D(tokenIds);
@@ -582,14 +581,13 @@ public abstract partial class MLTestBase
         };
 
         // Load from HuggingFace CDN — 255MB should not be self-hosted
-        var onnxBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("Xenova/distilbert-base-uncased-finetuned-sst-2-english", "onnx/model.onnx"));
+        await using var onnxBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("Xenova/distilbert-base-uncased-finetuned-sst-2-english", "onnx/model.onnx"));
 
         // Capture per-node outputs to find where values diverge
         Graph.GraphExecutor.CapturedOutputs = new Dictionary<string, float[]>();
         try
         {
-            using var session = InferenceSession.CreateFromOnnx(accelerator, onnxBytes, inputShapes: shapes);
+            using var session = await SessionFromStreamAsync(accelerator, onnxBytes, inputShapes: shapes);
 
             // "I love this movie" tokenized: [CLS]=101 I=1045 love=2293 this=2023 movie=3185 [SEP]=102
             var tokenIds = new float[] { 101, 1045, 2293, 2023, 3185, 102 };
@@ -666,8 +664,7 @@ public abstract partial class MLTestBase
         var http = GetHttpClient();
         if (http == null) throw new UnsupportedTestException("HttpClient not available");
 
-        var onnxBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "onnx/decoder_model.onnx"));
+        await using var onnxBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "onnx/decoder_model.onnx"));
         // ORT ground-truth intermediates: { tensorName: { shape, first[16], absmax, count } }.
         var refJson = await http.GetStringAsync("references/gpt2/distilgpt2_intermediates.json");
         using var refDoc = System.Text.Json.JsonDocument.Parse(refJson);
@@ -683,13 +680,11 @@ public abstract partial class MLTestBase
         Graph.GraphExecutor.CaptureMaxElements = 4096;
         try
         {
-            using var session = InferenceSession.CreateFromOnnx(accelerator, onnxBytes,
-                inputShapes: new Dictionary<string, int[]>
+            using var session = await SessionFromStreamAsync(accelerator, onnxBytes, inputShapes: new Dictionary<string, int[]>
                 {
                     ["input_ids"] = new[] { 1, 5 },
                     ["attention_mask"] = new[] { 1, 5 },
-                },
-                enableOptimization: false);
+                }, enableOptimization: false);
 
             var tokenIds = new float[] { 464, 3797, 3332, 319, 262 };
             var attentionMask = new float[] { 1, 1, 1, 1, 1 };
@@ -776,8 +771,7 @@ public abstract partial class MLTestBase
         var http = GetHttpClient();
         if (http == null) throw new UnsupportedTestException("HttpClient not available");
 
-        var onnxBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "onnx/decoder_model.onnx"));
+        await using var onnxBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "onnx/decoder_model.onnx"));
         var refJson = await http.GetStringAsync("references/gpt2/distilgpt2_intermediates.json");
         using var refDoc = System.Text.Json.JsonDocument.Parse(refJson);
         var ortRef = refDoc.RootElement;
@@ -789,7 +783,7 @@ public abstract partial class MLTestBase
         try
         {
             // NO inputShapes override — dynamic seq, re-inferred at runtime.
-            using var session = InferenceSession.CreateFromOnnx(accelerator, onnxBytes, enableOptimization: false);
+            using var session = await SessionFromStreamAsync(accelerator, onnxBytes, enableOptimization: false);
 
             var tokenIds = new float[] { 464, 3797, 3332, 319, 262 };
             var attentionMask = new float[] { 1, 1, 1, 1, 1 };
@@ -1177,12 +1171,11 @@ public abstract partial class MLTestBase
         if (http == null) throw new UnsupportedTestException("HttpClient not available");
 
         // Depth Anything has dynamic dims — override to 224x224 for browser-safe testing
-        var onnxBytes = await InferenceSession.DownloadBytesChunkedAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v2-small", "onnx/model.onnx"));
+        await using var onnxBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v2-small", "onnx/model.onnx"));
 
         try
         {
-            using var daSession = InferenceSession.CreateFromOnnx(accelerator, onnxBytes,
-                inputShapes: new Dictionary<string, int[]>
+            using var daSession = await SessionFromStreamAsync(accelerator, onnxBytes, inputShapes: new Dictionary<string, int[]>
                 {
                     ["pixel_values"] = new[] { 1, 3, 224, 224 }
                 });

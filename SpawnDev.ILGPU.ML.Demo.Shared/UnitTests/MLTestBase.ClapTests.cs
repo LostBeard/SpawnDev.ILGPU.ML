@@ -77,8 +77,8 @@ public abstract partial class MLTestBase
         // text tower
         var textEmbeds = new List<float[]>();
         {
-            var bytes = await InferenceSession.DownloadBytesChunkedAsync(http, Url("text_model.onnx"));
-            using var text = InferenceSession.CreateFromFile(accelerator, bytes);
+            await using var bytes = await OpenModelStreamAsync(http, Url("text_model.onnx"));
+            using var text = await SessionFromStreamAsync(accelerator, bytes);
             var wantText = root.GetProperty("text_embeds").EnumerateArray().Select(r => r.EnumerateArray().Select(v => v.GetSingle()).ToArray()).ToArray();
             int p = 0; double worst = 1;
             foreach (var ids in root.GetProperty("input_ids").EnumerateArray())
@@ -95,8 +95,8 @@ public abstract partial class MLTestBase
         }
         // audio tower: on the fixture's features, and end to end from ours
         {
-            var bytes = await InferenceSession.DownloadBytesChunkedAsync(http, Url("audio_model.onnx"));
-            using var audio = InferenceSession.CreateFromFile(accelerator, bytes);
+            await using var bytes = await OpenModelStreamAsync(http, Url("audio_model.onnx"));
+            using var audio = await SessionFromStreamAsync(accelerator, bytes);
             using var fx = new ClapFeatureExtractor(accelerator);
             float logitScale = root.GetProperty("logit_scale").GetSingle();
             using var feat = accelerator.Allocate1D<float>(ClapFeatureExtractor.Frames * ClapFeatureExtractor.Mels);

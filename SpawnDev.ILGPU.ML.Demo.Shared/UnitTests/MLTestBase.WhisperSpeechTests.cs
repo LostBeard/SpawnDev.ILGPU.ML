@@ -67,13 +67,11 @@ public abstract partial class MLTestBase
         var hf = new HuggingFaceClient(http);
         var repo = ModelHub.KnownModels.WhisperTiny;
 
-        var encoderBytes = await InferenceSession.DownloadBytesChunkedAsync(
-            http, HuggingFaceClient.GetDownloadUrl(repo, "onnx/encoder_model.onnx"));
-        var decoderBytes = await InferenceSession.DownloadBytesChunkedAsync(
-            http, HuggingFaceClient.GetDownloadUrl(repo, "onnx/decoder_model.onnx"));
+        await using var encoderBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl(repo, "onnx/encoder_model.onnx"));
+        await using var decoderBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl(repo, "onnx/decoder_model.onnx"));
 
-        using var encoder = InferenceSession.CreateFromFile(accelerator, encoderBytes);
-        using var decoder = InferenceSession.CreateFromFile(accelerator, decoderBytes);
+        using var encoder = await SessionFromStreamAsync(accelerator, encoderBytes);
+        using var decoder = await SessionFromStreamAsync(accelerator, decoderBytes);
         using var pipeline = new SpeechRecognitionPipeline(encoder, decoder, accelerator);
 
         var tokenizerJson = Encoding.UTF8.GetString(await hf.DownloadFileAsync(repo, "tokenizer.json"));
@@ -195,20 +193,17 @@ public abstract partial class MLTestBase
         var hf = new HuggingFaceClient(http);
         var repo = ModelHub.KnownModels.WhisperTiny;
 
-        var encoderBytes = await InferenceSession.DownloadBytesChunkedAsync(
-            http, HuggingFaceClient.GetDownloadUrl(repo, "onnx/encoder_model.onnx"));
-        var decoderBytes = await InferenceSession.DownloadBytesChunkedAsync(
-            http, HuggingFaceClient.GetDownloadUrl(repo, "onnx/decoder_model.onnx"));
-        var withPastBytes = await InferenceSession.DownloadBytesChunkedAsync(
-            http, HuggingFaceClient.GetDownloadUrl(repo, "onnx/decoder_with_past_model.onnx"));
+        await using var encoderBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl(repo, "onnx/encoder_model.onnx"));
+        await using var decoderBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl(repo, "onnx/decoder_model.onnx"));
+        await using var withPastBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl(repo, "onnx/decoder_with_past_model.onnx"));
 
         var tokenizerJson = Encoding.UTF8.GetString(await hf.DownloadFileAsync(repo, "tokenizer.json"));
 
         string full, cached;
 
         // Full decode: no with-past session, so every step re-feeds the prefix.
-        using (var enc = InferenceSession.CreateFromFile(accelerator, encoderBytes))
-        using (var dec = InferenceSession.CreateFromFile(accelerator, decoderBytes))
+        using (var enc = await SessionFromStreamAsync(accelerator, encoderBytes))
+        using (var dec = await SessionFromStreamAsync(accelerator, decoderBytes))
         using (var pipeline = new SpeechRecognitionPipeline(enc, dec, accelerator))
         {
             pipeline.LoadTokenizer(tokenizerJson);
@@ -218,9 +213,9 @@ public abstract partial class MLTestBase
         }
 
         // KV-cache decode: the same audio down the DecodeWithKVCacheAsync path.
-        using (var enc = InferenceSession.CreateFromFile(accelerator, encoderBytes))
-        using (var dec = InferenceSession.CreateFromFile(accelerator, decoderBytes))
-        using (var past = InferenceSession.CreateFromFile(accelerator, withPastBytes))
+        using (var enc = await SessionFromStreamAsync(accelerator, encoderBytes))
+        using (var dec = await SessionFromStreamAsync(accelerator, decoderBytes))
+        using (var past = await SessionFromStreamAsync(accelerator, withPastBytes))
         using (var pipeline = new SpeechRecognitionPipeline(enc, dec, accelerator, past))
         {
             pipeline.LoadTokenizer(tokenizerJson);
