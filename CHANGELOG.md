@@ -2,6 +2,17 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## Unreleased
+
+On SpawnDev.ILGPU 5.4.84.
+
+- **Wasm: quantized (GGUF) multiplies made for CPU workers.** Every GGUF multiply on Wasm took GPU kernels with emulated thread groups. Now a thread decodes a few
+  weight rows (Q8_0, Q4_K and Q6_K a block at a time) and takes their dot products with every input row. 1024 -> 4864 alone: Q4_K, 64 rows 121 -> 7 ms, one row
+  21 -> 2 ms. (A chat model decodes no faster yet: its time is in launching, which ILGPU is working on.)
+- **Wasm: 1-D convolutions run on the 2-D CPU kernels.** Kokoro (text to speech), 1.62 s of speech: 6.4 -> 3.5 s on 12 threads; on the live demo, a Windows 11
+  machine with 4 threads and no GPU, 58 -> 20 s.
+- Demo: AI Chat picks its backend as the other demos do, so a machine without a GPU runs it on Wasm instead of an emulated WebGL.
+
 ## 5.8.81
 
 On SpawnDev.ILGPU 5.4.83 (gives a Wasm launch workers by its measured time, and leaves large buffers in place between launches).
