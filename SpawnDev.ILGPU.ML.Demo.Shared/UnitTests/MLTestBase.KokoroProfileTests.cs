@@ -40,12 +40,15 @@ public abstract partial class MLTestBase
                 bool saved = global::SpawnDev.ILGPU.Wasm.WasmAccelerator.KeepBuffersResident; var t = new List<string>();
                 try
                 {
-                    foreach (bool on in new[] { false, true, false, true })
+                    foreach (bool on in new[] { false, false, true, true })
                     {
                         global::SpawnDev.ILGPU.Wasm.WasmAccelerator.KeepBuffersResident = on;
                         await pipeline.SpeakTokensAsync(KokoroShorterTokens, voice);   // settles
+                        var wasm = (global::SpawnDev.ILGPU.Wasm.WasmAccelerator)accelerator;
+                        string before = Residency(wasm);
                         var sw = System.Diagnostics.Stopwatch.StartNew(); await pipeline.SpeakTokensAsync(KokoroShorterTokens, voice);
                         t.Add($"{(on ? "on" : "off")} {sw.ElapsedMilliseconds}");
+                        Console.WriteLine($"[KokoroResidency] {(on ? "on" : "off")} {sw.ElapsedMilliseconds} ms | before: {before} | after: {Residency(wasm)}");
                     }
                 }
                 finally { global::SpawnDev.ILGPU.Wasm.WasmAccelerator.KeepBuffersResident = saved; }
@@ -69,4 +72,6 @@ public abstract partial class MLTestBase
             finally { GraphExecutor.PerOpSync = was; GraphExecutor.CapturedNodeTimingsMs = null; GraphExecutor.CapturedNodeInfo = null; GraphExecutor.CapturedOutputs = null; }
         }
     });
+    // ILGPU 5.4.89's residency counters, where the package has them
+    private static string Residency(object accelerator) => accelerator.GetType().GetProperty("ResidencyDiagnostic")?.GetValue(accelerator) as string ?? "(no counters in this ILGPU)";
 }
