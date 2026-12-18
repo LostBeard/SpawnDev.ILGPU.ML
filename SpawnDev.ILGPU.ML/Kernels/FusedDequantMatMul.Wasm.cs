@@ -20,7 +20,10 @@ public partial class FusedDequantMatMul
     private bool TryWasm(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<int, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, int code)
     {
         if (!WasmGemm.Applies(_accelerator)) return false;
-        int rows = Math.Clamp(N / 128, 1, 64), threads = (N + rows - 1) / rows;   // enough threads for every worker, few enough that their rows stay small
+        // About 32K weights a thread, whatever the shape. ILGPU sizes a launch's workers by the time it measured for the same kernel and item count, else by the
+        // kernel's last time per item: rows by N alone gave every shape of a model ~128 threads, so the 4,864-wide feed-forward layers and the 128-wide key and value
+        // layers shared one measurement (qwen2.5 0.5B on Wasm, 2026-12-17: an 896 x 4864 Q8_0 layer 7.7-11 ms in the model against 2 ms alone).
+        int rows = Math.Clamp(32768 / K, 1, 64), threads = (N + rows - 1) / rows;
         long need = (long)threads * K;
         if (need > int.MaxValue / 4) return false;
         if (_wasmRow == null || _wasmRow.Length < need)
