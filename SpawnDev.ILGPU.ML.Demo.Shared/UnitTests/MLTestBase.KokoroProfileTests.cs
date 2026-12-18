@@ -33,6 +33,24 @@ public abstract partial class MLTestBase
             var plain = System.Diagnostics.Stopwatch.StartNew();
             var audio = await pipeline.SpeakTokensAsync(KokoroShorterTokens, voice);
             plain.Stop();
+            // Wasm: the same sentence with ILGPU's resident buffers (5.4.87) off and on, two of each, so a difference is not one slow run
+            string resident = "";
+            if (accelerator.AcceleratorType == AcceleratorType.Wasm)
+            {
+                bool saved = global::SpawnDev.ILGPU.Wasm.WasmAccelerator.KeepBuffersResident; var t = new List<string>();
+                try
+                {
+                    foreach (bool on in new[] { false, true, false, true })
+                    {
+                        global::SpawnDev.ILGPU.Wasm.WasmAccelerator.KeepBuffersResident = on;
+                        await pipeline.SpeakTokensAsync(KokoroShorterTokens, voice);   // settles
+                        var sw = System.Diagnostics.Stopwatch.StartNew(); await pipeline.SpeakTokensAsync(KokoroShorterTokens, voice);
+                        t.Add($"{(on ? "on" : "off")} {sw.ElapsedMilliseconds}");
+                    }
+                }
+                finally { global::SpawnDev.ILGPU.Wasm.WasmAccelerator.KeepBuffersResident = saved; }
+                resident = $" (resident buffers {string.Join(", ", t)} ms)";
+            }
             bool was = GraphExecutor.PerOpSync;
             try
             {
@@ -46,7 +64,7 @@ public abstract partial class MLTestBase
                 string ops = string.Join("  ", ms.GroupBy(k => Op(k.Key)).OrderByDescending(g => g.Sum(k => k.Value)).Take(14).Select(g => $"{g.Key}={g.Sum(k => k.Value):F0}ms/{g.Count()}"));
                 static string Shapes(string s) => string.Join(" -> ", System.Text.RegularExpressions.Regex.Matches(s, @"shapes=(.*?)(?= \||$)").Select(m => m.Groups[1].Value));
                 string nodes = string.Join("\n", ms.OrderByDescending(k => k.Value).Take(25).Select(k => $"  {k.Value,8:F0} ms  {k.Key} {Shapes(info.GetValueOrDefault(k.Key) ?? "")}"));
-                return $"{accelerator.AcceleratorType}: {audio.Seconds:F2} s of speech in {plain.ElapsedMilliseconds} ms; {ms.Count} nodes, {ms.Values.Sum():F0} ms with a sync each\nBY OP: {ops}\n{nodes}";
+                return $"{accelerator.AcceleratorType}: {audio.Seconds:F2} s of speech in {plain.ElapsedMilliseconds} ms{resident}; {ms.Count} nodes, {ms.Values.Sum():F0} ms with a sync each\nBY OP: {ops}\n{nodes}";
             }
             finally { GraphExecutor.PerOpSync = was; GraphExecutor.CapturedNodeTimingsMs = null; GraphExecutor.CapturedNodeInfo = null; GraphExecutor.CapturedOutputs = null; }
         }
