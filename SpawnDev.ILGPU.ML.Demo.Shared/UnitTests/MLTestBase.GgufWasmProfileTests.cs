@@ -38,15 +38,25 @@ public abstract partial class MLTestBase
                 string launches = "";
                 if (accelerator.AcceleratorType == AcceleratorType.Wasm)
                 {
-                    bool timing = global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Enabled;
+                    bool timing = global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Enabled, resident = global::SpawnDev.ILGPU.Wasm.WasmAccelerator.KeepBuffersResident;
                     try
                     {
-                        global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Enabled = true; global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Reset();
-                        var t = System.Diagnostics.Stopwatch.StartNew();
-                        await pipe.GenerateAsync(new[] { ("user", "Write one sentence about the ocean.") }, config: new GenerationConfig { MaxNewTokens = 4, Strategy = "greedy" }, ct: cts.Token);
-                        launches = $"\nLAUNCHES (4 tokens, {t.ElapsedMilliseconds} ms): " + global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Summary();
+                        foreach (bool on in new[] { true, false, true })   // ILGPU 5.4.87: buffers keep a place in the linear memory across launches
+                        {
+                            global::SpawnDev.ILGPU.Wasm.WasmAccelerator.KeepBuffersResident = on;
+                            await pipe.GenerateAsync(new[] { ("user", "Hi") }, config: new GenerationConfig { MaxNewTokens = 2, Strategy = "greedy" }, ct: cts.Token);   // settles
+                            global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Enabled = true; global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Reset();
+                            long piped = global::SpawnDev.ILGPU.Wasm.WasmAccelerator.PipelinedDispatchCount;
+                            var st = new List<double>(); var t = System.Diagnostics.Stopwatch.StartNew();
+                            await pipe.GenerateAsync(new[] { ("user", "Write one sentence about the ocean.") }, config: new GenerationConfig { MaxNewTokens = 8, Strategy = "greedy" },
+                                onToken: (_, _) => { st.Add(t.Elapsed.TotalMilliseconds); return Task.CompletedTask; }, ct: cts.Token);
+                            global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Enabled = false;
+                            double perToken = st.Count > 1 ? (st[^1] - st[0]) / (st.Count - 1) : double.NaN;
+                            launches += $"\nRESIDENT {(on ? "on" : "off")}: decode {perToken:F0} ms a token, {(global::SpawnDev.ILGPU.Wasm.WasmAccelerator.PipelinedDispatchCount - piped)} pipelined; "
+                                + global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Summary();
+                        }
                     }
-                    finally { global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Enabled = timing; }
+                    finally { global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Enabled = timing; global::SpawnDev.ILGPU.Wasm.WasmAccelerator.KeepBuffersResident = resident; }
                 }
                 bool was = GraphExecutor.PerOpSync;
                 try

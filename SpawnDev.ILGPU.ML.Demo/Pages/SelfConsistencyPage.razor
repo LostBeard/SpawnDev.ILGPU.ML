@@ -170,6 +170,11 @@
 
     global::ILGPU.Context? _context;
     Accelerator? _accelerator;
+    readonly SpawnDev.ILGPU.ML.Demo.Services.DemoBackend _backend = new();
+    static readonly List<SpawnDev.ILGPU.ML.Demo.Components.BackendSelector.BackendInfo> Backends = new()
+    {
+        new() { Id = "WebGPU", DisplayName = "WebGPU" }, new() { Id = "WebGL", DisplayName = "WebGL" }, new() { Id = "Wasm", DisplayName = "Wasm (CPU)" },
+    };
     GgufBatchDecoder? _decoder;
     SentencePieceTokenizer? _tokenizer;
     CancellationTokenSource? _loadCts, _genCts;
@@ -188,7 +193,7 @@
 
     async Task LoadModelAsync(ModelOption model)
     {
-        _state = LoadState.Loading; _modelLabel = model.Label; _status = "Initializing WebGPU…";
+        _state = LoadState.Loading; _modelLabel = model.Label; _status = "Starting the GPU…";
         _loadCts = new CancellationTokenSource();
         await InvokeAsync(StateHasChanged);
         try
@@ -198,16 +203,18 @@
                 var builder = MLContext.Create();
                 await builder.AllAcceleratorsAsync();
                 _context = builder.ToContext();
-                _accelerator = await _context.CreatePreferredAcceleratorAsync();
-                if (_accelerator == null) { Fail("No GPU accelerator is available in this browser."); return; }
-                _acceleratorName = $"{_accelerator.Name} ({_accelerator.AcceleratorType})";
+                // the demos' shared choice: Wasm before a WebGL the browser only emulates on the CPU (see AiChatPage)
+                var (accelerator, backend) = await _backend.CreateAsync(_context, "WebGPU", Backends);
+                _accelerator = accelerator;
+                if (_accelerator == null) { Fail(_backend.Error ?? "No backend works in this browser."); return; }
+                _acceleratorName = $"{_accelerator.Name} ({backend})" + (_backend.Notice != null ? " - " + _backend.Notice : "");
             }
             var download = new Progress<ModelDownloadProgress>(p =>
             {
                 _status = p.Fraction is { } f ? $"Downloading {model.Label} ({model.Size}) — {f:P0}" : $"Downloading {model.Label} ({model.Size}) — {p.BytesReceived / 1048576} MiB";
                 InvokeAsync(StateHasChanged);
             });
-            _status = $"Streaming {model.Label} ({model.Size}) to the GPU…";
+            _status = $"Streaming {model.Label} ({model.Size}) …";
             await InvokeAsync(StateHasChanged);
             var stream = await ModelSource.OpenAsync(model.Repo, model.File, download, _loadCts.Token);
             _decoder?.Dispose();

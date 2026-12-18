@@ -180,6 +180,11 @@
     [Inject] HttpClient Http { get; set; } = default!;
 
     private global::ILGPU.Runtime.Accelerator? _accelerator;
+    readonly SpawnDev.ILGPU.ML.Demo.Services.DemoBackend _backend = new();
+    static readonly List<SpawnDev.ILGPU.ML.Demo.Components.BackendSelector.BackendInfo> Backends = new()
+    {
+        new() { Id = "WebGPU", DisplayName = "WebGPU" }, new() { Id = "WebGL", DisplayName = "WebGL" }, new() { Id = "Wasm", DisplayName = "Wasm (CPU)" },
+    };
     private global::ILGPU.Context? _context;
     private SpawnDev.ILGPU.ML.InferenceSession? _session;
     private SpawnDev.ILGPU.ML.Pipelines.ClassificationPipeline? _pipeline;
@@ -201,8 +206,11 @@
                 _context = builder.ToContext();
             }
 
-            _accelerator = await _context.CreatePreferredAcceleratorAsync();
-            if (_accelerator == null) return;
+            // the demos' shared choice: Wasm before a WebGL the browser only emulates on the CPU
+            var (accelerator, backend) = await _backend.CreateAsync(_context, "WebGPU", Backends);
+            _accelerator = accelerator;
+            if (_accelerator == null) throw new InvalidOperationException(_backend.Error ?? "No backend works in this browser.");
+            Console.WriteLine($"[Explain] running on {backend}");
 
             using var hub = new SpawnDev.ILGPU.ML.Hub.ModelHub(JS);
             // Weights are delivered as a LAZY-HASH torrent: streamable with random access, OPFS-cached
