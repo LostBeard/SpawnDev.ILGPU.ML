@@ -73,5 +73,7 @@ public abstract partial class MLTestBase
         }
     });
     // ILGPU 5.4.89's residency counters, where the package has them
+    // the browser publish trims a property nothing names: keep WasmAccelerator's public ones for this reflection read
+    [System.Diagnostics.CodeAnalysis.DynamicDependency(System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes.PublicProperties, typeof(global::SpawnDev.ILGPU.Wasm.WasmAccelerator))]
     private static string Residency(object accelerator) => accelerator.GetType().GetProperty("ResidencyDiagnostic")?.GetValue(accelerator) as string ?? "(no counters in this ILGPU)";
 }

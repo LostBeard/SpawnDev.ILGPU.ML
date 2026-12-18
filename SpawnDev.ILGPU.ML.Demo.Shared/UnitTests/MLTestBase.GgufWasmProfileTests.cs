@@ -41,7 +41,7 @@ public abstract partial class MLTestBase
                     bool timing = global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Enabled, resident = global::SpawnDev.ILGPU.Wasm.WasmAccelerator.KeepBuffersResident;
                     try
                     {
-                        foreach (bool on in new[] { true, false, true })   // ILGPU 5.4.87: buffers keep a place in the linear memory across launches
+                        foreach (bool on in new[] { false, true, false, true })   // ILGPU 5.4.87: buffers keep a place in the linear memory across launches
                         {
                             global::SpawnDev.ILGPU.Wasm.WasmAccelerator.KeepBuffersResident = on;
                             await pipe.GenerateAsync(new[] { ("user", "Hi") }, config: new GenerationConfig { MaxNewTokens = 2, Strategy = "greedy" }, ct: cts.Token);   // settles
@@ -52,7 +52,7 @@ public abstract partial class MLTestBase
                                 onToken: (_, _) => { st.Add(t.Elapsed.TotalMilliseconds); return Task.CompletedTask; }, ct: cts.Token);
                             global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Enabled = false;
                             double perToken = st.Count > 1 ? (st[^1] - st[0]) / (st.Count - 1) : double.NaN;
-                            launches += $"\nRESIDENT {(on ? "on" : "off")}: decode {perToken:F0} ms a token, {(global::SpawnDev.ILGPU.Wasm.WasmAccelerator.PipelinedDispatchCount - piped)} pipelined; "
+                            launches += $"\nRESIDENT {(on ? "on" : "off")} [{Residency(accelerator)}]: decode {perToken:F0} ms a token, {(global::SpawnDev.ILGPU.Wasm.WasmAccelerator.PipelinedDispatchCount - piped)} pipelined; "
                                 + global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Summary();
                         }
                     }
