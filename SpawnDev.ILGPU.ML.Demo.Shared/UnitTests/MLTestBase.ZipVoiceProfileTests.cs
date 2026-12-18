@@ -23,8 +23,10 @@ public abstract partial class MLTestBase
         using var http = CreateHuggingFaceHttpClient();
         Task<byte[]> Get(string url) => InferenceSession.DownloadBytesChunkedAsync(http, url);
         var tokenizer = ZipVoiceTokenizer.CreateFromTokens(Encoding.UTF8.GetString(await Get(HuggingFaceClient.GetDownloadUrl(ZipVoiceRepo, "zipvoice_distill/tokens.txt"))));
-        using var graphs = IlgpuZipVoiceGraphs.Create(accelerator, await Get(HuggingFaceClient.GetDownloadUrl(ZipVoiceRepo, "zipvoice_distill/text_encoder_int8.onnx")),
-            await Get(HuggingFaceClient.GetDownloadUrl(ZipVoiceRepo, "zipvoice_distill/fm_decoder_int8.onnx")), await Get(ArchiveMemberUrl(VocoderArchive, VocoderMember)));
+        await using var encoder = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl(ZipVoiceRepo, "zipvoice_distill/text_encoder_int8.onnx"));
+        await using var decoder = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl(ZipVoiceRepo, "zipvoice_distill/fm_decoder_int8.onnx"));
+        await using var vocoder = await OpenModelStreamAsync(http, ArchiveMemberUrl(VocoderArchive, VocoderMember));
+        using var graphs = await ZipVoiceGraphsFromStreamsAsync(accelerator, encoder, decoder, vocoder);
         using var pipeline = new ZipVoicePipeline(graphs) { NoiseSeed = 20260903 };
         const string line = "Paint the sockets in the wall dull green.";
         var plain = System.Diagnostics.Stopwatch.StartNew();

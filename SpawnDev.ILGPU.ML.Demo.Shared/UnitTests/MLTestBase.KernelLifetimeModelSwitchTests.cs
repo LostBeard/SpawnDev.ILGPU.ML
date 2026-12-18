@@ -99,9 +99,9 @@ public abstract partial class MLTestBase
             throw new UnsupportedTestException("HttpClient not available for this backend");
 
         // Downloads outside every timed step.
-        var depthBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
+        await using var depthBytes = await OpenModelStreamAsync(http,
             HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v2-small", "onnx/model.onnx"));
-        var yoloBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
+        await using var yoloBytes = await OpenModelStreamAsync(http,
             HuggingFaceClient.GetDownloadUrl("salim4n/yolov8n-detect-onnx", "yolov8n-onnx-web/yolov8n.onnx"));
 
         var a1 = await DepthStep("A1 cold", accelerator, depthBytes, release);
@@ -202,7 +202,7 @@ public abstract partial class MLTestBase
     {
         var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available for this backend");
         var hub = new ModelsHostStreamLoader(http);
-        var depthBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
+        await using var depthBytes = await OpenModelStreamAsync(http,
             HuggingFaceClient.GetDownloadUrl("onnx-community/depth-anything-v2-small", "onnx/model.onnx"));
         await CollectFromUnwoundStack();
         double heap0 = GC.GetTotalMemory(false) / 1048576.0;
@@ -276,7 +276,7 @@ public abstract partial class MLTestBase
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    async Task<(SwitchModel Result, string Detail)> DepthLoadRun(Accelerator accelerator, byte[] onnxBytes, bool release)
+    async Task<(SwitchModel Result, string Detail)> DepthLoadRun(Accelerator accelerator, Stream onnxBytes, bool release)
     {
         const int w = 64, h = 48;
         var px = new int[w * h];
@@ -284,7 +284,7 @@ public abstract partial class MLTestBase
         using var frame = accelerator.Allocate1D(px);
         long releases0 = CompilerCachePolicy.ReleaseCount;
         var sw = Stopwatch.StartNew();
-        var session = InferenceSession.CreateFromOnnx(accelerator, onnxBytes,
+        var session = await SessionFromStreamAsync(accelerator, onnxBytes,
             inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 3, 224, 224 } });
         var pipeline = new DepthEstimationPipeline(session, accelerator);
         double loadMs = sw.Elapsed.TotalMilliseconds;
@@ -306,7 +306,7 @@ public abstract partial class MLTestBase
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    async Task<ModelSwitchStep> DepthStep(string name, Accelerator accelerator, byte[] onnxBytes, bool release)
+    async Task<ModelSwitchStep> DepthStep(string name, Accelerator accelerator, Stream onnxBytes, bool release)
     {
         const int w = 64, h = 48;
         var px = new int[w * h];
@@ -319,7 +319,7 @@ public abstract partial class MLTestBase
         long c0 = accelerator.CompiledKernelCount, l0 = accelerator.LoadedKernelCount;
         long releases0 = CompilerCachePolicy.ReleaseCount;
         var sw = Stopwatch.StartNew();
-        var session = InferenceSession.CreateFromOnnx(accelerator, onnxBytes,
+        var session = await SessionFromStreamAsync(accelerator, onnxBytes,
             inputShapes: new Dictionary<string, int[]> { ["pixel_values"] = new[] { 1, 3, 224, 224 } });
         var pipeline = new DepthEstimationPipeline(session, accelerator);
         double createMs = sw.Elapsed.TotalMilliseconds;
@@ -348,7 +348,7 @@ public abstract partial class MLTestBase
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    async Task<ModelSwitchStep> YoloStep(string name, Accelerator accelerator, byte[] onnxBytes, bool release)
+    async Task<ModelSwitchStep> YoloStep(string name, Accelerator accelerator, Stream onnxBytes, bool release)
     {
         var img = new int[640 * 480];
         for (int y = 0; y < 480; y++)
@@ -360,7 +360,7 @@ public abstract partial class MLTestBase
         long c0 = accelerator.CompiledKernelCount, l0 = accelerator.LoadedKernelCount;
         long releases0 = CompilerCachePolicy.ReleaseCount;
         var sw = Stopwatch.StartNew();
-        var session = InferenceSession.CreateFromOnnx(accelerator, onnxBytes);
+        var session = await SessionFromStreamAsync(accelerator, onnxBytes);
         var pipeline = new ObjectDetectionPipeline(session, accelerator);
         double createMs = sw.Elapsed.TotalMilliseconds;
         double run1, run2;

@@ -118,17 +118,17 @@ public abstract partial class MLTestBase
             ?? throw new Exception("could not decode the reference clip");
 
         using var http = CreateHuggingFaceHttpClient();
-        var encoderBytes = await InferenceSession.DownloadBytesChunkedAsync(
+        await using var encoderBytes = await OpenModelStreamAsync(
             http, HuggingFaceClient.GetDownloadUrl(ZipVoiceRepo, "zipvoice_distill/text_encoder_int8.onnx"));
-        var decoderBytes = await InferenceSession.DownloadBytesChunkedAsync(
+        await using var decoderBytes = await OpenModelStreamAsync(
             http, HuggingFaceClient.GetDownloadUrl(ZipVoiceRepo, "zipvoice_distill/fm_decoder_int8.onnx"));
-        var vocoderBytes = await InferenceSession.DownloadBytesChunkedAsync(
+        await using var vocoderBytes = await OpenModelStreamAsync(
             http, ArchiveMemberUrl(VocoderArchive, VocoderMember));
         var tokensBytes = await InferenceSession.DownloadBytesChunkedAsync(
             http, HuggingFaceClient.GetDownloadUrl(ZipVoiceRepo, "zipvoice_distill/tokens.txt"));
         var tokenizer = ZipVoiceTokenizer.CreateFromTokens(Encoding.UTF8.GetString(tokensBytes));
 
-        using var graphs = IlgpuZipVoiceGraphs.Create(accelerator, encoderBytes, decoderBytes, vocoderBytes);
+        using var graphs = await ZipVoiceGraphsFromStreamsAsync(accelerator, encoderBytes, decoderBytes, vocoderBytes);
         using var pipeline = new ZipVoicePipeline(graphs);
 
         graphs.AllowControlFlowCapture = true;                       // the thing under test
@@ -194,12 +194,12 @@ public abstract partial class MLTestBase
         // ── the three graphs, int8, straight from HuggingFace ────────────────────────────────────────
         using var http = CreateHuggingFaceHttpClient();
         var sw = Stopwatch.StartNew();
-        var encoderBytes = await InferenceSession.DownloadBytesChunkedAsync(
+        await using var encoderBytes = await OpenModelStreamAsync(
             http, HuggingFaceClient.GetDownloadUrl(ZipVoiceRepo, "zipvoice_distill/text_encoder_int8.onnx"));
-        var decoderBytes = await InferenceSession.DownloadBytesChunkedAsync(
+        await using var decoderBytes = await OpenModelStreamAsync(
             http, HuggingFaceClient.GetDownloadUrl(ZipVoiceRepo, "zipvoice_distill/fm_decoder_int8.onnx"));
         // Through the hub rather than from HuggingFace: this file exists nowhere as a standalone download.
-        var vocoderBytes = await InferenceSession.DownloadBytesChunkedAsync(
+        await using var vocoderBytes = await OpenModelStreamAsync(
             http, ArchiveMemberUrl(VocoderArchive, VocoderMember));
         // The vocoder is 54,157,409 bytes. Checked explicitly because the failure this guards against is a
         // PLAUSIBLE wrong file rather than a missing one, and a wrong vocoder does not throw - it renders
@@ -225,7 +225,7 @@ public abstract partial class MLTestBase
         // 2026-09-03: a run with ML_CF_CAPTURE=1 exported still reported "refused: graph contains control
         // flow (If)" on WebGPU. The env var survives only as a way to turn it OFF for a desktop A/B.
 
-        using var graphs = IlgpuZipVoiceGraphs.Create(accelerator, encoderBytes, decoderBytes, vocoderBytes);
+        using var graphs = await ZipVoiceGraphsFromStreamsAsync(accelerator, encoderBytes, decoderBytes, vocoderBytes);
         // ⚠️ Capture is exercised HERE even though it defaults OFF in production, because the sample-level
         // A/B below is the thing that decides when that default may flip. A gate that only ran the shipping
         // configuration could never tell us whether replay had become faithful - it would just keep

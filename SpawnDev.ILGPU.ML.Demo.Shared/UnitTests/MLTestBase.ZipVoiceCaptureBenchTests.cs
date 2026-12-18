@@ -20,12 +20,12 @@ public abstract partial class MLTestBase
         if (accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.Cuda))
             throw new UnsupportedTestException($"graph capture is CUDA and WebGPU only; {accelerator.AcceleratorType} has nothing to replay");
         using var http = CreateHuggingFaceHttpClient();
-        var encoderBytes = await InferenceSession.DownloadBytesChunkedAsync(http, HuggingFaceClient.GetDownloadUrl(ZipVoiceRepo, "zipvoice_distill/text_encoder_int8.onnx"));
-        var decoderBytes = await InferenceSession.DownloadBytesChunkedAsync(http, HuggingFaceClient.GetDownloadUrl(ZipVoiceRepo, "zipvoice_distill/fm_decoder_int8.onnx"));
+        await using var encoderBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl(ZipVoiceRepo, "zipvoice_distill/text_encoder_int8.onnx"));
+        await using var decoderBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl(ZipVoiceRepo, "zipvoice_distill/fm_decoder_int8.onnx"));
         var tokensBytes = await InferenceSession.DownloadBytesChunkedAsync(http, HuggingFaceClient.GetDownloadUrl(ZipVoiceRepo, "zipvoice_distill/tokens.txt"));
-        var vocoderBytes = await InferenceSession.DownloadBytesChunkedAsync(http, ArchiveMemberUrl(VocoderArchive, VocoderMember));
+        await using var vocoderBytes = await OpenModelStreamAsync(http, ArchiveMemberUrl(VocoderArchive, VocoderMember));
         var tokenizer = ZipVoiceTokenizer.CreateFromTokens(Encoding.UTF8.GetString(tokensBytes));
-        using var graphs = IlgpuZipVoiceGraphs.Create(accelerator, encoderBytes, decoderBytes, vocoderBytes);
+        using var graphs = await ZipVoiceGraphsFromStreamsAsync(accelerator, encoderBytes, decoderBytes, vocoderBytes);
         var encoding = await graphs.RunEncoderAsync(tokenizer.Encode("Paint the sockets in the wall dull green."), tokenizer.Encode(LibrivoxTranscript), 96, 1.0f);
         int numFrames = encoding.NumFrames, featDim = encoding.FeatDim, count = numFrames * featDim;
         var x = Pseudo(count, 11);

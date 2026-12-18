@@ -20,4 +20,8 @@ public abstract partial class MLTestBase
         if (externalData != null) externalData.Position = 0;
         return InferenceSession.CreateFromStreamAsync(accelerator, model, inputShapes: inputShapes, enableOptimization: enableOptimization, externalDataStream: externalData);
     }
+
+    /// <summary>ZipVoice's three graphs from <see cref="OpenModelStreamAsync"/>'s streams, as the Text to Speech page loads them (IlgpuZipVoiceGraphs.Create takes byte arrays).</summary>
+    protected static async Task<Pipelines.IlgpuZipVoiceGraphs> ZipVoiceGraphsFromStreamsAsync(Accelerator accelerator, Stream encoder, Stream decoder, Stream vocoder)
+        => new(await SessionFromStreamAsync(accelerator, encoder), await SessionFromStreamAsync(accelerator, decoder), await SessionFromStreamAsync(accelerator, vocoder), accelerator);
 }

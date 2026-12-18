@@ -76,13 +76,13 @@ public abstract partial class MLTestBase
         await using var asrDecBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl(whisperRepo, "onnx/decoder_model.onnx"));
         var tokenizerJson = Encoding.UTF8.GetString(await hf.DownloadFileAsync(whisperRepo, "tokenizer.json"));
 
-        var ttsEncBytes = await InferenceSession.DownloadBytesChunkedAsync(
+        await using var ttsEncBytes = await OpenModelStreamAsync(
             http, HuggingFaceClient.GetDownloadUrl(ZipVoiceRepo, "zipvoice_distill/text_encoder_int8.onnx"));
-        var ttsDecBytes = await InferenceSession.DownloadBytesChunkedAsync(
+        await using var ttsDecBytes = await OpenModelStreamAsync(
             http, HuggingFaceClient.GetDownloadUrl(ZipVoiceRepo, "zipvoice_distill/fm_decoder_int8.onnx"));
         var tokensBytes = await InferenceSession.DownloadBytesChunkedAsync(
             http, HuggingFaceClient.GetDownloadUrl(ZipVoiceRepo, "zipvoice_distill/tokens.txt"));
-        var vocoderBytes = await InferenceSession.DownloadBytesChunkedAsync(
+        await using var vocoderBytes = await OpenModelStreamAsync(
             http, ArchiveMemberUrl(VocoderArchive, VocoderMember));
         if (vocoderBytes.Length != 54_157_409)
             throw new Exception($"the vocoder is {vocoderBytes.Length} bytes, expected 54,157,409 - a "
@@ -144,7 +144,7 @@ public abstract partial class MLTestBase
         var reply = $"You said: {heardText.Trim()}";
         sw.Restart();
         var tokenizer = ZipVoiceTokenizer.CreateFromTokens(Encoding.UTF8.GetString(tokensBytes));
-        using var ttsGraphs = IlgpuZipVoiceGraphs.Create(accelerator, ttsEncBytes, ttsDecBytes, vocoderBytes);
+        using var ttsGraphs = await ZipVoiceGraphsFromStreamsAsync(accelerator, ttsEncBytes, ttsDecBytes, vocoderBytes);
         using var tts = new ZipVoicePipeline(ttsGraphs);
         var spoken = await tts.SpeakAsync(reply, heardText, turn.Samples, 16000, tokenizer);
         double ttsMs = sw.Elapsed.TotalMilliseconds;

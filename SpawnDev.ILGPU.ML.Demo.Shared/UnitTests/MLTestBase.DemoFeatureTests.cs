@@ -316,13 +316,11 @@ public abstract partial class MLTestBase
         var http = GetHttpClient();
         if (http == null) throw new UnsupportedTestException("HttpClient not available");
 
-        var modelBytes = await InferenceSession.DownloadBytesChunkedAsync(http,
-            HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "onnx/decoder_model.onnx"));
         var tokenizerJson = await http.GetStringAsync(
             HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "tokenizer.json"));
 
         // Seekable stream + tiny threshold forces the streaming weight path (not the inline byte path).
-        using var ms = new MemoryStream(modelBytes);
+        await using var ms = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("Xenova/distilgpt2", "onnx/decoder_model.onnx"));
         using var session = await InferenceSession.CreateFromOnnxStreamAsync(
             accelerator, ms, streamThreshold: 4096);
 

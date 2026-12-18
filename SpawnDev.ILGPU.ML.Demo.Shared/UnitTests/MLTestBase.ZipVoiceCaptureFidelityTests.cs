@@ -105,9 +105,9 @@ public abstract partial class MLTestBase
         using var _captureTrace = new CaptureTraceDump(accelerator.AcceleratorType == AcceleratorType.Cuda);
 
         using var http = CreateHuggingFaceHttpClient();
-        var encoderBytes = await InferenceSession.DownloadBytesChunkedAsync(
+        await using var encoderBytes = await OpenModelStreamAsync(
             http, HuggingFaceClient.GetDownloadUrl(ZipVoiceRepo, "zipvoice_distill/text_encoder_int8.onnx"));
-        var decoderBytes = await InferenceSession.DownloadBytesChunkedAsync(
+        await using var decoderBytes = await OpenModelStreamAsync(
             http, HuggingFaceClient.GetDownloadUrl(ZipVoiceRepo, "zipvoice_distill/fm_decoder_int8.onnx"));
         var tokensBytes = await InferenceSession.DownloadBytesChunkedAsync(
             http, HuggingFaceClient.GetDownloadUrl(ZipVoiceRepo, "zipvoice_distill/tokens.txt"));
@@ -116,9 +116,9 @@ public abstract partial class MLTestBase
         // ⚠️ The vocoder is loaded but never RUN. Nothing here turns a mel into audio - the comparison is on
         // the decoder's own output tensor - but IlgpuZipVoiceGraphs owns three sessions and constructs all
         // three, so an empty byte[] here is a parse failure, not a saving.
-        var vocoderBytes = await InferenceSession.DownloadBytesChunkedAsync(
+        await using var vocoderBytes = await OpenModelStreamAsync(
             http, ArchiveMemberUrl(VocoderArchive, VocoderMember));
-        using var graphs = IlgpuZipVoiceGraphs.Create(accelerator, encoderBytes, decoderBytes, vocoderBytes);
+        using var graphs = await ZipVoiceGraphsFromStreamsAsync(accelerator, encoderBytes, decoderBytes, vocoderBytes);
 
         var promptTokens = tokenizer.Encode(LibrivoxTranscript);
         var tokens = tokenizer.Encode("Paint the sockets in the wall dull green.");
@@ -577,7 +577,7 @@ public abstract partial class MLTestBase
             WebGPUGraphCapture.ElideDispatchDuringCapture = false;
             try
             {
-                using var noElide = IlgpuZipVoiceGraphs.Create(accelerator, encoderBytes, decoderBytes, vocoderBytes);
+                using var noElide = await ZipVoiceGraphsFromStreamsAsync(accelerator, encoderBytes, decoderBytes, vocoderBytes);
                 noElide.EnableGraphCapture = true;
                 noElide.AllowControlFlowCapture = true;
                 await noElide.RunDecoderAsync(tCapture, x, encoding.TextCondition, speech, guidance, numFrames, featDim);
@@ -622,7 +622,7 @@ public abstract partial class MLTestBase
             Graph.GraphExecutor.CaptureImmediateReturn = false;
             try
             {
-                using var deferred = IlgpuZipVoiceGraphs.Create(accelerator, encoderBytes, decoderBytes, vocoderBytes);
+                using var deferred = await ZipVoiceGraphsFromStreamsAsync(accelerator, encoderBytes, decoderBytes, vocoderBytes);
                 deferred.EnableGraphCapture = true;
                 deferred.AllowControlFlowCapture = true;
                 await deferred.RunDecoderAsync(tCapture, x, encoding.TextCondition, speech, guidance, numFrames, featDim);

@@ -135,25 +135,25 @@ public abstract partial class MLTestBase
         using var http = CreateHuggingFaceHttpClient();
         var hf = new HuggingFaceClient(http);
         var repo = ModelHub.KnownModels.WhisperTiny;
-        async Task<byte[]> Get(string file) => await InferenceSession.DownloadBytesChunkedAsync(http, HuggingFaceClient.GetDownloadUrl(repo, file));
-        var encoderBytes = await Get("onnx/encoder_model.onnx");
+        Task<Stream> Get(string file) => OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl(repo, file));
+        await using var encoderBytes = await Get("onnx/encoder_model.onnx");
         var tokenizerJson = Encoding.UTF8.GetString(await hf.DownloadFileAsync(repo, "tokenizer.json"));
 
         string twoFile, merged;
         {
-            var decoderBytes = await Get("onnx/decoder_model.onnx");
-            var withPastBytes = await Get("onnx/decoder_with_past_model.onnx");
-            using var enc = InferenceSession.CreateFromFile(accelerator, encoderBytes);
-            using var dec = InferenceSession.CreateFromFile(accelerator, decoderBytes);
-            using var past = InferenceSession.CreateFromFile(accelerator, withPastBytes);
+            await using var decoderBytes = await Get("onnx/decoder_model.onnx");
+            await using var withPastBytes = await Get("onnx/decoder_with_past_model.onnx");
+            using var enc = await SessionFromStreamAsync(accelerator, encoderBytes);
+            using var dec = await SessionFromStreamAsync(accelerator, decoderBytes);
+            using var past = await SessionFromStreamAsync(accelerator, withPastBytes);
             using var pipeline = new SpeechRecognitionPipeline(enc, dec, accelerator, past);
             pipeline.LoadTokenizer(tokenizerJson);
             twoFile = ((await pipeline.TranscribeAsync(samples, 16000)).Text ?? "").Trim();
         }
         {
-            var mergedBytes = await Get(ModelHub.KnownFiles.OnnxDecoderModelMerged);
-            using var enc = InferenceSession.CreateFromFile(accelerator, encoderBytes);
-            using var dec = await InferenceSession.CreateFromOnnxStreamAsync(accelerator, new MemoryStream(mergedBytes, writable: false));
+            await using var mergedBytes = await Get(ModelHub.KnownFiles.OnnxDecoderModelMerged);
+            using var enc = await SessionFromStreamAsync(accelerator, encoderBytes);
+            using var dec = await InferenceSession.CreateFromOnnxStreamAsync(accelerator, mergedBytes);
             if (!dec.BranchInputs.Contains("use_cache_branch"))
                 throw new Exception($"the merged decoder's If was not spliced: BranchInputs = [{string.Join(",", dec.BranchInputs)}]");
             using var pipeline = new SpeechRecognitionPipeline(enc, dec, accelerator);
