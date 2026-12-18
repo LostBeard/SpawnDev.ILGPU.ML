@@ -12,6 +12,9 @@ On SpawnDev.ILGPU 5.4.85 (a Wasm kernel's measured time is kept per shape).
 - **Wasm: 1-D convolutions run on the 2-D CPU kernels.** Kokoro (text to speech), 1.62 s of speech: 6.4 -> 3.5 s on 12 threads; on the live demo, a Windows 11
   machine with 4 threads and no GPU, 58 -> 20 s.
 - Demo: AI Chat picks its backend as the other demos do, so a machine without a GPU runs it on Wasm instead of an emulated WebGL.
+- Wasm attention below 256 x 256 tokens a head stays on the per-query kernel, which is faster there since SpawnDev.ILGPU 5.4.84 (128 tokens: 6.8 against 8.3 ms).
+- Release gate: all lanes 8541 passed, 1 failed (run 219, ec0e759e): that attention test at 128 tokens, fixed above. The changes after it touch Wasm only:
+  the Wasm lane of the full gate again on them, 1214 passed, 0 failed (run 223).
 
 ## 5.8.81
 
