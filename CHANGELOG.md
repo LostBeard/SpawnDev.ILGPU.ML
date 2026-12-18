@@ -2,9 +2,9 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
-## Unreleased
+## 5.8.82
 
-On SpawnDev.ILGPU 5.4.84.
+On SpawnDev.ILGPU 5.4.85 (a Wasm kernel's measured time is kept per shape).
 
 - **Wasm: quantized (GGUF) multiplies made for CPU workers.** Every GGUF multiply on Wasm took GPU kernels with emulated thread groups. Now a thread decodes a few
   weight rows (Q8_0, Q4_K and Q6_K a block at a time) and takes their dot products with every input row. 1024 -> 4864 alone: Q4_K, 64 rows 121 -> 7 ms, one row
