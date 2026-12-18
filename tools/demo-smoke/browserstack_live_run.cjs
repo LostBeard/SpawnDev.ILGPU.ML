@@ -46,6 +46,31 @@ async function demo(page, log, name) {
   return ok;
 }
 
+// /ai-chat: the first model, one question; the page's own [AiChat-Perf] line has the speed
+async function chat(page, log) {
+  const before = log.length;
+  await page.goto(`${base}/ai-chat`, { waitUntil: 'domcontentloaded', timeout: 120000 });
+  await page.click('li.selectable', { timeout: 180000 });
+  const t0 = Date.now();
+  await page.waitForSelector('.composer textarea:not([disabled])', { timeout: limit });
+  const loaded = ((Date.now() - t0) / 1000).toFixed(0);
+  await page.fill('.composer textarea', 'In one sentence: what is a GPU?');
+  await page.click('.composer button.primary:not(.stop)', { timeout: 60000 });
+  const t1 = Date.now(); let answer = '', err = '';
+  while (Date.now() - t1 < limit) {
+    await sleep(1000);
+    err = await text(page, '.error'); if (err) break;
+    const typing = await page.$('.typing');
+    answer = await page.evaluate(() => (([...document.querySelectorAll('.msg.assistant .text')].pop() || {}).textContent || '').trim());
+    if (answer && !typing) break;
+  }
+  const accel = await text(page, '.accel'), perf = log.slice(before).filter(l => l.includes('[AiChat-Perf]')).pop() || 'no perf line';
+  const ok = !err && answer.length > 0;
+  say(`${ok ? 'ok  ' : 'FAIL'} ai-chat    on ${accel}, model loaded in ${loaded} s, answered in ${((Date.now() - t1) / 1000).toFixed(0)} s: "${answer.slice(0, 120)}"${err ? ' | error: ' + err : ''}`);
+  say('     ' + perf.replace(/^.*\[AiChat-Perf\]/, '[AiChat-Perf]'));
+  return ok;
+}
+
 async function benchmark(page) {
   await page.goto(`${base}/benchmark`, { waitUntil: 'domcontentloaded', timeout: 120000 });
   await page.waitForSelector('.bench-run-btn', { timeout: 180000 });
@@ -76,7 +101,7 @@ async function benchmark(page) {
       return `WebGL: ${g ? (e ? g.getParameter(e.UNMASKED_RENDERER_WEBGL) : 'renderer hidden') : 'none'}; ${navigator.hardwareConcurrency} CPU threads`; }));
     for (const name of pages) {
       let ok = false;
-      try { ok = name === 'benchmark' ? await benchmark(page) : await demo(page, log, name); }
+      try { ok = name === 'benchmark' ? await benchmark(page) : name === 'ai-chat' ? await chat(page, log) : await demo(page, log, name); }
       catch (e) { say(`FAIL ${name.padEnd(10)} ${clean(e).split('\n')[0].slice(0, 300)}`); }
       if (!ok) { bad++; say('     console: ' + log.slice(-6).join(' || ').slice(0, 900)); }
       if (shots) { fs.mkdirSync(shots, { recursive: true }); try { await page.screenshot({ path: path.join(shots, `${arg('os', 'win11')}-${name}.png`) }); } catch { } }
