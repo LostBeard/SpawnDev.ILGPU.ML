@@ -16,7 +16,7 @@
 <div class="ai-chat">
     <header class="hdr">
         <h1>AI Chat <span class="badge">100% on-device</span></h1>
-        <p class="sub">Chat with a quantized GGUF language model running entirely in your browser on WebGPU — your
+        <p class="sub">Chat with a quantized GGUF language model running entirely in your browser, on your GPU (WebGPU) or, without one, on the CPU (Wasm): your
             text never leaves your device. The weights stream from the SpawnDev hub and are cached
             in your browser; pick a model to begin.</p>
     </header>
@@ -130,6 +130,11 @@
 
     global::ILGPU.Context? _context;
     Accelerator? _accelerator;
+    readonly SpawnDev.ILGPU.ML.Demo.Services.DemoBackend _backend = new();
+    static readonly List<SpawnDev.ILGPU.ML.Demo.Components.BackendSelector.BackendInfo> Backends = new()
+    {
+        new() { Id = "WebGPU", DisplayName = "WebGPU" }, new() { Id = "WebGL", DisplayName = "WebGL" }, new() { Id = "Wasm", DisplayName = "Wasm (CPU)" },
+    };
     GgufTextGenerationPipeline? _pipeline;
     Stream? _openModel; // keep the model stream alive for the session
     System.Threading.CancellationTokenSource? _loadCts;
@@ -151,7 +156,7 @@
     {
         _state = LoadState.Loading;
         _modelLabel = model.Label;
-        _status = "Initializing WebGPU…";
+        _status = "Starting the GPU…";
         _loadCts = new System.Threading.CancellationTokenSource();
         await InvokeAsync(StateHasChanged);
         try
@@ -161,9 +166,12 @@
                 var builder = MLContext.Create();
                 await builder.AllAcceleratorsAsync();
                 _context = builder.ToContext();
-                _accelerator = await _context.CreatePreferredAcceleratorAsync();
-                if (_accelerator == null) { Fail("No WebGPU accelerator is available in this browser."); await InvokeAsync(StateHasChanged); return; }
-                _acceleratorName = $"{_accelerator.Name} ({_accelerator.AcceleratorType})";
+                // the demos' shared choice (WebGPU, then WebGL, then Wasm; Wasm before a WebGL the browser only emulates): CreatePreferredAcceleratorAsync took
+                // that emulated WebGL on a machine without a GPU, where the CPU kernels are several times faster
+                var (accelerator, backend) = await _backend.CreateAsync(_context, "WebGPU", Backends);
+                _accelerator = accelerator;
+                if (_accelerator == null) { Fail(_backend.Error ?? "No backend works in this browser."); await InvokeAsync(StateHasChanged); return; }
+                _acceleratorName = $"{_accelerator.Name} ({backend})" + (_backend.Notice != null ? " - " + _backend.Notice : "");
                 JS.Log($"[AiChat] accelerator: {_acceleratorName}");
             }
 
@@ -184,7 +192,7 @@
                     : $"Downloading {model.Label} ({model.Size}) — {p.BytesReceived / 1048576} MiB";
                 InvokeAsync(StateHasChanged);
             });
-            _status = $"Streaming {model.Label} ({model.Size}) from the hub to the GPU…";
+            _status = $"Streaming {model.Label} ({model.Size}) from the hub…";
             await InvokeAsync(StateHasChanged);
             _openModel?.Dispose();
             _openModel = await ModelSource.OpenAsync(model.Repo, model.File, download, _loadCts.Token);
