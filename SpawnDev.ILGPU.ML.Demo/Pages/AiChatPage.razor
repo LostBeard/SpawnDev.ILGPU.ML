@@ -131,7 +131,6 @@
     global::ILGPU.Context? _context;
     Accelerator? _accelerator;
     readonly SpawnDev.ILGPU.ML.Demo.Services.DemoBackend _backend = new();
-    bool? _residentBefore;
     static readonly List<SpawnDev.ILGPU.ML.Demo.Components.BackendSelector.BackendInfo> Backends = new()
     {
         new() { Id = "WebGPU", DisplayName = "WebGPU" }, new() { Id = "WebGL", DisplayName = "WebGL" }, new() { Id = "Wasm", DisplayName = "Wasm (CPU)" },
@@ -173,13 +172,6 @@
                 _accelerator = accelerator;
                 if (_accelerator == null) { Fail(_backend.Error ?? "No backend works in this browser."); await InvokeAsync(StateHasChanged); return; }
                 _acceleratorName = $"{_accelerator.Name} ({backend})" + (_backend.Notice != null ? " - " + _backend.Notice : "");
-                // Wasm: ILGPU's resident buffers keep this model's weights in the workers' memory between launches (qwen2.5 0.5B on 12 threads, 2026-12-18:
-                // 830 -> 628 ms a token). Off by default from ILGPU 5.4.88: they slowed Kokoro 6x. On while this page lives, restored when it goes.
-                if (backend == "Wasm" && _residentBefore == null)
-                {
-                    _residentBefore = SpawnDev.ILGPU.Wasm.WasmAccelerator.KeepBuffersResident;
-                    SpawnDev.ILGPU.Wasm.WasmAccelerator.KeepBuffersResident = true;
-                }
                 JS.Log($"[AiChat] accelerator: {_acceleratorName}");
             }
 
@@ -370,7 +362,6 @@
 
     public async ValueTask DisposeAsync()
     {
-        if (_residentBefore is bool resident) { SpawnDev.ILGPU.Wasm.WasmAccelerator.KeepBuffersResident = resident; _residentBefore = null; }
         try
         {
             _loadCts?.Cancel();
