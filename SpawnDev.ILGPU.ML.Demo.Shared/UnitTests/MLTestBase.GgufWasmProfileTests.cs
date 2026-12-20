@@ -44,7 +44,7 @@ public abstract partial class MLTestBase
                         foreach (bool on in new[] { false, true, false, true })   // ILGPU 5.4.87: buffers keep a place in the linear memory across launches
                         {
                             global::SpawnDev.ILGPU.Wasm.WasmAccelerator.KeepBuffersResident = on;
-                            await pipe.GenerateAsync(new[] { ("user", "Hi") }, config: new GenerationConfig { MaxNewTokens = 2, Strategy = "greedy" }, ct: cts.Token);   // settles
+                            await pipe.GenerateAsync(new[] { ("user", "Hi") }, config: new GenerationConfig { MaxNewTokens = 6, Strategy = "greedy" }, ct: cts.Token);   // settles: at least 5 tokens, ILGPU homes a weight at its 4th read
                             global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Enabled = true; global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Reset();
                             long piped = global::SpawnDev.ILGPU.Wasm.WasmAccelerator.PipelinedDispatchCount;
                             var st = new List<double>(); var t = System.Diagnostics.Stopwatch.StartNew();

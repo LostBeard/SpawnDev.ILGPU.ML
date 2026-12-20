@@ -33,22 +33,27 @@ public abstract partial class MLTestBase
             var plain = System.Diagnostics.Stopwatch.StartNew();
             var audio = await pipeline.SpeakTokensAsync(KokoroShorterTokens, voice);
             plain.Stop();
-            // Wasm: the same sentence with ILGPU's resident buffers (5.4.87) off and on, two of each, so a difference is not one slow run
+            // Wasm: the same sentence with ILGPU's resident buffers off and on, twice over, so a drift of the machine does not read as a difference. Each time 5
+            // sentences unmeasured, then 3 measured: ILGPU homes a buffer at its 4th read-only dispatch in a row (HomeFromUse), and a weight is read once a
+            // sentence, so a run before the 5th sentence pays for the moves without the benefit (Data, 2026-12-20). The homes count must be flat over the 3.
             string resident = "";
             if (accelerator.AcceleratorType == AcceleratorType.Wasm)
             {
                 bool saved = global::SpawnDev.ILGPU.Wasm.WasmAccelerator.KeepBuffersResident; var t = new List<string>();
                 try
                 {
-                    foreach (bool on in new[] { false, false, true, true })
+                    foreach (bool on in new[] { false, true, false, true })
                     {
                         global::SpawnDev.ILGPU.Wasm.WasmAccelerator.KeepBuffersResident = on;
-                        await pipeline.SpeakTokensAsync(KokoroShorterTokens, voice);   // settles
+                        for (int s = 0; s < 5; s++) await pipeline.SpeakTokensAsync(KokoroShorterTokens, voice);   // settles
                         var wasm = (global::SpawnDev.ILGPU.Wasm.WasmAccelerator)accelerator;
-                        string before = Residency(wasm);
-                        var sw = System.Diagnostics.Stopwatch.StartNew(); await pipeline.SpeakTokensAsync(KokoroShorterTokens, voice);
-                        t.Add($"{(on ? "on" : "off")} {sw.ElapsedMilliseconds}");
-                        Console.WriteLine($"[KokoroResidency] {(on ? "on" : "off")} {sw.ElapsedMilliseconds} ms | before: {before} | after: {Residency(wasm)}");
+                        for (int m = 1; m <= 3; m++)
+                        {
+                            string before = Residency(wasm);
+                            var sw = System.Diagnostics.Stopwatch.StartNew(); await pipeline.SpeakTokensAsync(KokoroShorterTokens, voice); sw.Stop();
+                            t.Add($"{(on ? "on" : "off")} {sw.ElapsedMilliseconds}");
+                            Console.WriteLine($"[KokoroResidency] {(on ? "on" : "off")} measured {m}/3 {sw.ElapsedMilliseconds} ms | before: {before} | after: {Residency(wasm)}");
+                        }
                     }
                 }
                 finally { global::SpawnDev.ILGPU.Wasm.WasmAccelerator.KeepBuffersResident = saved; }
