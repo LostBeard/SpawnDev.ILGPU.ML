@@ -54,6 +54,19 @@ public abstract partial class MLTestBase
                             t.Add($"{(on ? "on" : "off")} {sw.ElapsedMilliseconds}");
                             Console.WriteLine($"[KokoroResidency] {(on ? "on" : "off")} measured {m}/3 {sw.ElapsedMilliseconds} ms | before: {before} | after: {Residency(wasm)}");
                         }
+                        // where a launch's time goes, as the qwen profile prints it: one more sentence with the dispatch profile on (after the timed three, so
+                        // the profiling cannot touch their times)
+                        bool profiled = global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Enabled;
+                        try
+                        {
+                            global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Enabled = true; global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Reset();
+                            long piped = global::SpawnDev.ILGPU.Wasm.WasmAccelerator.PipelinedDispatchCount;
+                            var swp = System.Diagnostics.Stopwatch.StartNew(); await pipeline.SpeakTokensAsync(KokoroShorterTokens, voice); swp.Stop();
+                            global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Enabled = false;
+                            Console.WriteLine($"[KokoroResidency] {(on ? "on" : "off")} profiled {swp.ElapsedMilliseconds} ms, {(global::SpawnDev.ILGPU.Wasm.WasmAccelerator.PipelinedDispatchCount - piped)} pipelined [{Residency(wasm)}]: "
+                                + global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Summary());
+                        }
+                        finally { global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Enabled = profiled; }
                     }
                 }
                 finally { global::SpawnDev.ILGPU.Wasm.WasmAccelerator.KeepBuffersResident = saved; }
