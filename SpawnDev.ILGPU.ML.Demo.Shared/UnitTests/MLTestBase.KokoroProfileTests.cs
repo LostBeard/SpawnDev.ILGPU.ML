@@ -60,10 +60,10 @@ public abstract partial class MLTestBase
                         try
                         {
                             global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Enabled = true; global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Reset();
-                            long piped = global::SpawnDev.ILGPU.Wasm.WasmAccelerator.PipelinedDispatchCount;
+                            long piped = global::SpawnDev.ILGPU.Wasm.WasmAccelerator.PipelinedDispatchCount; string pbefore = Residency(wasm);
                             var swp = System.Diagnostics.Stopwatch.StartNew(); await pipeline.SpeakTokensAsync(KokoroShorterTokens, voice); swp.Stop();
                             global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Enabled = false;
-                            Console.WriteLine($"[KokoroResidency] {(on ? "on" : "off")} profiled {swp.ElapsedMilliseconds} ms, {(global::SpawnDev.ILGPU.Wasm.WasmAccelerator.PipelinedDispatchCount - piped)} pipelined [{Residency(wasm)}]: "
+                            Console.WriteLine($"[KokoroResidency] {(on ? "on" : "off")} profiled {swp.ElapsedMilliseconds} ms, {(global::SpawnDev.ILGPU.Wasm.WasmAccelerator.PipelinedDispatchCount - piped)} pipelined [before: {pbefore}] [after: {Residency(wasm)}]: "
                                 + global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Summary());
                         }
                         finally { global::SpawnDev.ILGPU.Wasm.WasmDispatchProfile.Enabled = profiled; }
