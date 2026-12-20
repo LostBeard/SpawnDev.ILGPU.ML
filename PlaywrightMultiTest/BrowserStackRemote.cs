@@ -96,19 +96,22 @@ internal static class BrowserStackRemote
         psi.ArgumentList.Add("--local-identifier"); psi.ArgumentList.Add(localId);
         psi.ArgumentList.Add("--force-local");
         var ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _local = new Process { StartInfo = psi, EnableRaisingEvents = true };
-        _local.OutputDataReceived += (_, e) =>
+        // The handlers use this local, never the static: Stop() sets _local to null on another thread, and an Exited handler that then read
+        // _local.ExitCode threw and took the test host down ("Test Run Aborted" after a run with 0 failures; Data, 2026-12-20).
+        var tunnel = new Process { StartInfo = psi, EnableRaisingEvents = true };
+        _local = tunnel;
+        tunnel.OutputDataReceived += (_, e) =>
         {
             if (e.Data == null) return;
             if (e.Data.Contains("You can now access your local server", StringComparison.OrdinalIgnoreCase)) ready.TrySetResult(true);
             else if (e.Data.Contains("[ERROR]", StringComparison.OrdinalIgnoreCase) || e.Data.Contains("Error:", StringComparison.Ordinal))
                 ready.TrySetException(new InvalidOperationException("BrowserStack Local: " + e.Data.Replace(key, "***")));
         };
-        _local.Exited += (_, _) => ready.TrySetException(new InvalidOperationException($"BrowserStack Local exited (code {_local.ExitCode})"));
+        tunnel.Exited += (_, _) => ready.TrySetException(new InvalidOperationException($"BrowserStack Local exited (code {tunnel.ExitCode})"));
         log($"BrowserStack: starting Local ({localId})...");
-        _local.Start();
-        _local.BeginOutputReadLine();
-        _local.BeginErrorReadLine();
+        tunnel.Start();
+        tunnel.BeginOutputReadLine();
+        tunnel.BeginErrorReadLine();
         await ready.Task.WaitAsync(TimeSpan.FromSeconds(60)).ConfigureAwait(false);
         log("BrowserStack: Local tunnel up.");
     }
