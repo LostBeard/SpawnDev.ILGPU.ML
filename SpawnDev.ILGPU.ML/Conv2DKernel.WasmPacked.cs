@@ -33,10 +33,90 @@ public partial class Conv2DKernel
     }
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, PackedConvShape>? _wasmPack;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, PackedConvShape>? _wasmPackedConv;
+    private Action<Index1D, ArrayView1D<global::ILGPU.Half, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, PackedConvShape>? _wasmPackHalf;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<global::ILGPU.Half, Stride1D.Dense>, PackedConvShape>? _wasmPackedConvHalf;
+    private Action<Index1D, ArrayView1D<global::ILGPU.Half, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _wasmWidenHalf;
+    private MemoryBuffer1D<float, Stride1D.Dense>? _wasmHalfWeights;
+
+    /// <summary>Tests: how many convolutions took <see cref="TryWasmPackedHalf"/> or <see cref="TryWasmPackedHalfWeight"/>.</summary>
+    internal static int WasmPackedHalfCount;
+
+    /// <summary>
+    /// fp16 activations, fp16 weights (the precision-aware path SD-Turbo's VAE and UNet run): the packed kernel, reading the input through its padded copy
+    /// (widened there) and the weights from a once-per-call fp32 copy of this convolution's weights only (a resident fp32 copy of a 2.5 GB fp16 model does not fit
+    /// Wasm's 4 GB), summing in fp32 and storing fp16 with the bias added before the rounding. MEASURED 2026-12-21 (run 249, before): SD-Turbo 256x256 on Wasm,
+    /// these convolutions took the implicit GEMM with emulated 256-thread groups, ~1.4 GFLOP/s, 293 of the picture's 303 s.
+    /// </summary>
+    internal bool TryWasmPackedHalf(ArrayView1D<global::ILGPU.Half, Stride1D.Dense> input, ArrayView1D<global::ILGPU.Half, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> bias,
+        ArrayView1D<global::ILGPU.Half, Stride1D.Dense> output, int inC, int inH, int inW, int outC, int kH, int kW, int stride, int strideW, int padTop, int padLeft,
+        int outH, int outW, int dilationH, int dilationW)
+    {
+        if (!Kernels.WasmGemm.Applies(_accelerator) || strideW != 1 || !(WasmConvPacked ?? PackedApplies(inC, kH, kW, outC, outH, outW))) return false;
+        if (WidenHalfWeights(weight, (long)outC * inC * kH * kW) is not { } wide) return false;
+        var c = new WasmConvShape
+        {
+            InC = inC, InH = inH, InW = inW, OutC = outC, KH = kH, KW = kW, StrideH = stride, StrideW = strideW, PadTop = padTop, PadLeft = padLeft, OutH = outH, OutW = outW,
+            DilationH = dilationH, DilationW = dilationW, Act = ActNone,
+        };
+        _wasmPackHalf ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<global::ILGPU.Half, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, PackedConvShape>(WasmPackImpl<global::ILGPU.Half>);
+        _wasmPackedConvHalf ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<global::ILGPU.Half, Stride1D.Dense>, PackedConvShape>(WasmPackedConvImpl<global::ILGPU.Half>);
+        if (!RunPacked(input, wide, bias, output, 1, c, _wasmPackHalf, _wasmPackedConvHalf)) return false;
+        Interlocked.Increment(ref WasmPackedHalfCount);
+        return true;
+    }
+
+    /// <summary>
+    /// fp32 activations, fp16 weights (the path SD-Turbo's VAE and UNet actually take: Operators ConvOperator, w.IsHalf -> Conv2DGemm.Run&lt;float&gt; elsewhere): this
+    /// convolution's weights widened once into the scratch, then the fp32 packed kernel unchanged. Run 250: the fp16-activation route alone left the picture at 304 s.
+    /// </summary>
+    internal bool TryWasmPackedHalfWeight(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<global::ILGPU.Half, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> bias,
+        ArrayView1D<float, Stride1D.Dense> output, int batch, int inC, int inH, int inW, int outC, int kH, int kW, int stride, int strideW, int padTop, int padLeft,
+        int outH, int outW, int dilationH, int dilationW)
+    {
+        if (!Kernels.WasmGemm.Applies(_accelerator) || strideW != 1 || !(WasmConvPacked ?? PackedApplies(inC, kH, kW, outC, outH, outW))) return false;
+        if (WidenHalfWeights(weight, (long)outC * inC * kH * kW) is not { } wide) return false;
+        var c = new WasmConvShape
+        {
+            InC = inC, InH = inH, InW = inW, OutC = outC, KH = kH, KW = kW, StrideH = stride, StrideW = strideW, PadTop = padTop, PadLeft = padLeft, OutH = outH, OutW = outW,
+            DilationH = dilationH, DilationW = dilationW, Act = ActNone,
+        };
+        if (!TryWasmPacked(input, wide, bias, output, batch, c)) return false;
+        Interlocked.Increment(ref WasmPackedHalfCount);
+        return true;
+    }
+
+    /// <summary>The fp16 weights of one convolution widened into the fp32 scratch (grown when a larger one comes); null when it cannot be had now.</summary>
+    private ArrayView1D<float, Stride1D.Dense>? WidenHalfWeights(ArrayView1D<global::ILGPU.Half, Stride1D.Dense> weight, long weights)
+    {
+        if (weight.Length < weights || weights > int.MaxValue / 4) return null;
+        if (_wasmHalfWeights == null || _wasmHalfWeights.Length < weights)
+        {
+            if (Graph.GraphExecutor.SuppressDrains) return null;
+            if (_wasmHalfWeights != null) _retiredSplitScratch.Add(_wasmHalfWeights);   // queued work may still read it
+            _wasmHalfWeights = _accelerator.Allocate1D<float>(weights);
+        }
+        var wide = _wasmHalfWeights.View.SubView(0, weights);
+        _wasmWidenHalf ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<global::ILGPU.Half, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(WasmWidenHalfImpl);
+        _wasmWidenHalf((int)weights, weight, wide);
+        return wide;
+    }
+
+    private static void WasmWidenHalfImpl(Index1D i, ArrayView1D<global::ILGPU.Half, Stride1D.Dense> src, ArrayView1D<float, Stride1D.Dense> dst) => dst[i] = (float)src[i];
 
     private bool TryWasmPacked(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> bias, ArrayView1D<float, Stride1D.Dense> output, int batch, WasmConvShape c)
     {
         if (c.StrideW != 1 || !(WasmConvPacked ?? PackedApplies(c.InC, c.KH, c.KW, c.OutC, c.OutH, c.OutW))) return false;
+        _wasmPack ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, PackedConvShape>(WasmPackImpl<float>);
+        _wasmPackedConv ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, PackedConvShape>(WasmPackedConvImpl<float>);
+        return RunPacked(input, weight, bias, output, batch, c, _wasmPack, _wasmPackedConv);
+    }
+
+    /// <summary>The copy in strips, then the convolution of each strip (any input and output element type; the copy and the sums are fp32).</summary>
+    private bool RunPacked<TIn, TOut>(ArrayView1D<TIn, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> bias, ArrayView1D<TOut, Stride1D.Dense> output,
+        int batch, WasmConvShape c, Action<Index1D, ArrayView1D<TIn, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, PackedConvShape> pack,
+        Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<TOut, Stride1D.Dense>, PackedConvShape> conv)
+        where TIn : unmanaged, System.Numerics.INumber<TIn> where TOut : unmanaged, System.Numerics.INumber<TOut>
+    {
         int blocks = (c.OutW + PackedCols - 1) / PackedCols, span = (c.KH - 1) * c.DilationH + 1;
         int rowLength = (blocks * PackedCols + (c.KW - 1) * c.DilationW + 15) / 16 * 16;   // whole cache lines
         if (rowLength % 128 == 0) rowLength += 16;                                          // not a power of two apart
@@ -50,8 +130,6 @@ public partial class Conv2DKernel
             if (_wasmPacked != null) _retiredSplitScratch.Add(_wasmPacked);   // queued work may still read it
             _wasmPacked = _accelerator.Allocate1D<float>(need);
         }
-        _wasmPack ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, PackedConvShape>(WasmPackImpl);
-        _wasmPackedConv ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, PackedConvShape>(WasmPackedConvImpl);
         var packed = _wasmPacked.View.SubView(0, need);
         for (int n = 0; n < batch; n++)
             for (int y = 0; y < c.OutH; y += strip)
@@ -63,14 +141,15 @@ public partial class Conv2DKernel
                     DilationH = c.DilationH, DilationW = c.DilationW, Act = c.Act, RowLength = rowLength, InBase = n * c.InC * c.InH * c.InW, OutBase = n * c.OutC * c.OutH * c.OutW,
                     FirstRow = y, Rows = rows,
                 };
-                _wasmPack(((rows - 1) * c.StrideH + span) * c.InC, input, packed, p);
-                _wasmPackedConv(rows * blocks * ((c.OutC + PackedChannels - 1) / PackedChannels), packed, weight, bias, output, p);
+                pack(((rows - 1) * c.StrideH + span) * c.InC, input, packed, p);
+                conv(rows * blocks * ((c.OutC + PackedChannels - 1) / PackedChannels), packed, weight, bias, output, p);
             }
         return true;
     }
 
     /// <summary>One thread per row of one channel: zeros, the part inside the image, zeros.</summary>
-    private static void WasmPackImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> packed, PackedConvShape p)
+    private static void WasmPackImpl<TIn>(Index1D i, ArrayView1D<TIn, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> packed, PackedConvShape p)
+        where TIn : unmanaged, System.Numerics.INumber<TIn>
     {
         int ii = i, r = ii / p.InC, ic = ii - r * p.InC, y = p.FirstRow * p.StrideH - p.PadTop + r, o = ii * p.RowLength;
         int from = p.RowLength, to = p.RowLength;
@@ -81,11 +160,12 @@ public partial class Conv2DKernel
         }
         for (int x = 0; x < from; x++) packed[o + x] = 0f;
         int a = p.InBase + (ic * p.InH + y) * p.InW - p.PadLeft;
-        for (int x = from; x < to; x++) packed[o + x] = input[a + x];
+        for (int x = from; x < to; x++) packed[o + x] = PrecisionConvert.ConvertToSingle(input[a + x]);
         for (int x = to; x < p.RowLength; x++) packed[o + x] = 0f;
     }
 
-    private static void WasmPackedConvImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> packed, ArrayView1D<float, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> bias, ArrayView1D<float, Stride1D.Dense> output, PackedConvShape p)
+    private static void WasmPackedConvImpl<TOut>(Index1D i, ArrayView1D<float, Stride1D.Dense> packed, ArrayView1D<float, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> bias, ArrayView1D<TOut, Stride1D.Dense> output, PackedConvShape p)
+        where TOut : unmanaged, System.Numerics.INumber<TOut>
     {
         // the four channels' weights stay while the thread numbers walk over the strip
         int blocks = (p.OutW + PackedCols - 1) / PackedCols, ii = i, perChannels = p.Rows * blocks;
@@ -143,26 +223,23 @@ public partial class Conv2DKernel
             }
         }
         int plane = p.OutH * p.OutW, o = p.OutBase + oc * plane + (p.FirstRow + row) * p.OutW + ox, cols = IntrinsicMath.Min(PackedCols, p.OutW - ox), channels = IntrinsicMath.Min(PackedChannels, p.OutC - oc);
-        StoreRow(output, o, cols, a0, a1, a2, a3, a4, a5, a6, a7);
-        if (channels > 1) StoreRow(output, o + plane, cols, b0, b1, b2, b3, b4, b5, b6, b7);
-        if (channels > 2) StoreRow(output, o + 2 * plane, cols, c0, c1, c2, c3, c4, c5, c6, c7);
-        if (channels > 3) StoreRow(output, o + 3 * plane, cols, d0, d1, d2, d3, d4, d5, d6, d7);
-        for (int q = 0; q < channels; q++)
-        {
-            float b = bias[oc + q];
-            for (int j = 0; j < cols; j++) output[o + q * plane + j] = ConvAct(output[o + q * plane + j] + b, p.Act);
-        }
+        StoreRow(output, o, cols, bias[oc], p.Act, a0, a1, a2, a3, a4, a5, a6, a7);
+        if (channels > 1) StoreRow(output, o + plane, cols, bias[oc + 1], p.Act, b0, b1, b2, b3, b4, b5, b6, b7);
+        if (channels > 2) StoreRow(output, o + 2 * plane, cols, bias[oc + 2], p.Act, c0, c1, c2, c3, c4, c5, c6, c7);
+        if (channels > 3) StoreRow(output, o + 3 * plane, cols, bias[oc + 3], p.Act, d0, d1, d2, d3, d4, d5, d6, d7);
     }
 
-    private static void StoreRow(ArrayView1D<float, Stride1D.Dense> output, int o, int cols, float c0, float c1, float c2, float c3, float c4, float c5, float c6, float c7)
+    // the bias and activation on the fp32 sum, then one rounding to the output type (fp32 output: the same bits as the former store, re-read, add)
+    private static void StoreRow<TOut>(ArrayView1D<TOut, Stride1D.Dense> output, int o, int cols, float b, int act, float c0, float c1, float c2, float c3, float c4, float c5, float c6, float c7)
+        where TOut : unmanaged, System.Numerics.INumber<TOut>
     {
-        output[o] = c0;
-        if (cols > 1) output[o + 1] = c1;
-        if (cols > 2) output[o + 2] = c2;
-        if (cols > 3) output[o + 3] = c3;
-        if (cols > 4) output[o + 4] = c4;
-        if (cols > 5) output[o + 5] = c5;
-        if (cols > 6) output[o + 6] = c6;
-        if (cols > 7) output[o + 7] = c7;
+        output[o] = PrecisionConvert.ConvertFromSingle<TOut>(ConvAct(c0 + b, act));
+        if (cols > 1) output[o + 1] = PrecisionConvert.ConvertFromSingle<TOut>(ConvAct(c1 + b, act));
+        if (cols > 2) output[o + 2] = PrecisionConvert.ConvertFromSingle<TOut>(ConvAct(c2 + b, act));
+        if (cols > 3) output[o + 3] = PrecisionConvert.ConvertFromSingle<TOut>(ConvAct(c3 + b, act));
+        if (cols > 4) output[o + 4] = PrecisionConvert.ConvertFromSingle<TOut>(ConvAct(c4 + b, act));
+        if (cols > 5) output[o + 5] = PrecisionConvert.ConvertFromSingle<TOut>(ConvAct(c5 + b, act));
+        if (cols > 6) output[o + 6] = PrecisionConvert.ConvertFromSingle<TOut>(ConvAct(c6 + b, act));
+        if (cols > 7) output[o + 7] = PrecisionConvert.ConvertFromSingle<TOut>(ConvAct(c7 + b, act));
     }
 }

@@ -567,6 +567,10 @@ public class ConvOperator(OperatorRegistry reg) : IOnnxOperator, IPrecisionAware
         if (wIn.Float.IsHalf && halfBatch == 1)
         {
             int gOutH = (inH + padTop + padBottom - (dilationH * (kH - 1) + 1)) / stride + 1, gOutW = (inW + padLeft + padRight - (dilationW * (kW - 1) + 1)) / strideW + 1;
+            // Wasm: its CPU kernel (Conv2DKernel.WasmPacked.cs), not the implicit GEMM's 256-thread groups emulated on CPU workers (SD-Turbo 256x256: 293 of 303 s, run 249)
+            if (gOutH > 0 && gOutW > 0 && reg.Conv2D.TryWasmPackedHalf(xIn.Half!.Data, wIn.Float.HalfData, bias, output.Data, inC, inH, inW, outC, kH, kW, stride, strideW,
+                    padTop, padLeft, gOutH, gOutW, dilationH, dilationW))
+                return true;
             if (gOutH > 0 && gOutW > 0 && reg.ConvGemm.Supports(1, inC, inH, inW, outC, kH, kW, gOutH, gOutW))
             {
                 // implicit GEMM (tensor cores on CUDA, the tiled kernel elsewhere): about 10x the direct kernel below on a 512x512 VAE decode
@@ -820,6 +824,10 @@ public class ConvOperator(OperatorRegistry reg) : IOnnxOperator, IPrecisionAware
                 if (fmt == DataFormat.NHWC)
                     reg.Conv2D.ForwardNHWCPadded(x.Data, w.Data, bias, ctx.Outputs[0].Data,
                         inC, inH, inW, outC, kH, kW, stride, padTop, padLeft, padBottom, padRight, dilationH, dilationW, batchN, strideW);
+                // Wasm: its CPU kernel on this conv's weights widened, not the implicit GEMM's emulated 256-thread groups (SD-Turbo 256x256 on Wasm: these convolutions
+                // were 291 of the picture's 304 s, run 250)
+                else if (w.IsHalf && ctx.Outputs[0].Shape.Length == 4 && reg.Conv2D.TryWasmPackedHalfWeight(x.Data, w.HalfData, bias, ctx.Outputs[0].Data, batchN, inC, inH, inW,
+                    outC, kH, kW, stride, strideW, padTop, padLeft, ctx.Outputs[0].Shape[2], ctx.Outputs[0].Shape[3], dilationH, dilationW)) { }
                 else if (w.IsHalf && ctx.Outputs[0].Shape.Length == 4 && reg.ConvGemm.Supports(batchN, inC, inH, inW, outC, kH, kW, ctx.Outputs[0].Shape[2], ctx.Outputs[0].Shape[3]))
                     reg.ConvGemm.Run<float>(x.Data, w.HalfData, bias, ctx.Outputs[0].Data, batchN, inC, inH, inW, outC, kH, kW, stride, strideW,
                         padTop, padLeft, dilationH, dilationW, ctx.Outputs[0].Shape[2], ctx.Outputs[0].Shape[3]);

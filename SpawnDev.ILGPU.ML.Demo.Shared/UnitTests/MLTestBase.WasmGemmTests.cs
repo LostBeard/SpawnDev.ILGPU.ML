@@ -117,6 +117,80 @@ public abstract partial class MLTestBase
         return string.Join("; ", notes);
     });
 
+    /// <summary>
+    /// Wasm's packed convolution with fp16 activations and weights (the precision-aware path of SD-Turbo's VAE and UNet): against the definition in double on the same
+    /// fp16 values, one fp16 rounding of the output allowed; and with fp32 activations and the same fp16 weights (fp32 output). Dilations, uneven pads, output channels that are no multiple of 4, the copy in one piece and a row at a time.
+    /// Then the time at VAE shapes (run 249, before: ~6.8 s each on the emulated-group implicit GEMM).
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task<string> WasmConvHalf_MatchesHost() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.Wasm) throw new UnsupportedTestException("Wasm's convolution");
+        var rnd = new Random(31);
+        global::ILGPU.Half[] H(int n) => Enumerable.Range(0, n).Select(_ => (global::ILGPU.Half)(float)(rnd.NextDouble() * 2 - 1)).ToArray();
+        using var conv = new Conv2DKernel(accelerator);
+        int before = Conv2DKernel.WasmPackedHalfCount;
+        try
+        {
+            foreach (var (ic, h, w, oc, kh, kw, s, dh, dw, t, l, bo, r) in new[]
+            {
+                (3, 12, 25, 4, 3, 3, 1, 1, 1, 1, 1, 1, 1), (5, 9, 33, 6, 5, 2, 2, 1, 2, 2, 0, 1, 3), (2, 7, 6, 3, 3, 9, 1, 2, 1, 4, 5, 0, 5), (8, 21, 40, 9, 3, 3, 1, 1, 1, 1, 1, 1, 1),
+            })
+            foreach (long copy in new[] { 16L << 20, 1 })
+            {
+                Conv2DKernel.WasmConvPacked = true; Conv2DKernel.WasmConvPackFloats = copy;
+                int oh = (h + t + bo - dh * (kh - 1) - 1) / s + 1, ow = (w + l + r - dw * (kw - 1) - 1) + 1;
+                var x = H(ic * h * w); var k = H(oc * ic * kh * kw); var bias = Enumerable.Range(0, oc).Select(_ => (float)(rnd.NextDouble() * 2 - 1)).ToArray();
+                var want = new double[oc * oh * ow];
+                for (int c = 0; c < oc; c++) for (int y = 0; y < oh; y++) for (int q = 0; q < ow; q++)
+                {
+                    double sum = bias[c];
+                    for (int m = 0; m < ic; m++) for (int u = 0; u < kh; u++) for (int v = 0; v < kw; v++)
+                    {
+                        int iy = y * s - t + u * dh, ix = q - l + v * dw;
+                        if (iy >= 0 && iy < h && ix >= 0 && ix < w) sum += (double)(float)x[(m * h + iy) * w + ix] * (float)k[((c * ic + m) * kh + u) * kw + v];
+                    }
+                    want[(c * oh + y) * ow + q] = sum;
+                }
+                using var xB = accelerator.Allocate1D(x); using var kB = accelerator.Allocate1D(k); using var bB = accelerator.Allocate1D(bias);
+                using var o = accelerator.Allocate1D<global::ILGPU.Half>(want.Length);
+                string what = $"fp16 conv {ic}->{oc} {h}x{w} k{kh}x{kw} s{s} d{dh}x{dw} pads {t},{l},{bo},{r} copy {copy}";
+                if (!conv.TryWasmPackedHalf(xB.View, kB.View, bB.View, o.View, ic, h, w, oc, kh, kw, s, 1, t, l, oh, ow, dh, dw)) throw new Exception($"{what}: did not take the route");
+                var got = await o.CopyToHostAsync();
+                for (int i = 0; i < want.Length; i++)
+                {
+                    double err = Math.Abs((float)got[i] - want[i]), tol = 2e-3 * Math.Max(1, Math.Abs(want[i]));   // one fp16 rounding (2^-11) and fp32 sums
+                    if (!(err <= tol)) throw new Exception($"{what}: element {i} = {(float)got[i]}, want {want[i]:G6}");
+                }
+                // fp32 activations with the same fp16 weights (what SD-Turbo's VAE and UNet run): fp32 sums, no output rounding
+                using var xF = accelerator.Allocate1D(x.Select(v => (float)v).ToArray()); using var oF = accelerator.Allocate1D<float>(want.Length);
+                if (!conv.TryWasmPackedHalfWeight(xF.View, kB.View, bB.View, oF.View, 1, ic, h, w, oc, kh, kw, s, 1, t, l, oh, ow, dh, dw)) throw new Exception($"{what}, fp32 activations: did not take the route");
+                var gotF = await oF.CopyToHostAsync();
+                for (int i = 0; i < want.Length; i++)
+                    if (!(Math.Abs(gotF[i] - want[i]) <= 1e-4 * Math.Max(1, Math.Abs(want[i])))) throw new Exception($"{what}, fp32 activations: element {i} = {gotF[i]}, want {want[i]:G6}");
+            }
+        }
+        finally { Conv2DKernel.WasmConvPackFloats = 16L << 20; Conv2DKernel.WasmConvPacked = null; }
+        if (Conv2DKernel.WasmPackedHalfCount - before != 16) throw new Exception($"the route counter moved {Conv2DKernel.WasmPackedHalfCount - before}, want 16");
+        var notes = new List<string>();
+        foreach (var (ic, size, oc) in new[] { (512, 32, 512), (512, 64, 512), (256, 128, 256), (128, 256, 128) })   // SD-Turbo's VAE decoder at 256x256
+        {
+            using var x = accelerator.Allocate1D(H(ic * size * size)); using var w = accelerator.Allocate1D(H(oc * ic * 9)); using var b = accelerator.Allocate1D(new float[oc]);
+            using var o = accelerator.Allocate1D<global::ILGPU.Half>(oc * size * size);
+            double ms = 0;
+            for (int pass = 0; pass < 2; pass++)   // the first compiles
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                if (!conv.TryWasmPackedHalf(x.View, w.View, b.View, o.View, ic, size, size, oc, 3, 3, 1, 1, 1, 1, size, size, 1, 1)) throw new Exception($"{ic}->{oc} {size}x{size}: did not take the route");
+                await accelerator.SynchronizeAsync(); ms = sw.Elapsed.TotalMilliseconds;
+            }
+            double gflop = 2.0 * ic * 9 * oc * size * size / 1e9;
+            notes.Add($"{ic}->{oc} {size}x{size} 3x3: {ms:F0} ms ({gflop / (ms / 1000):F1} GFLOP/s)");
+        }
+        Console.WriteLine("[WasmConvHalf] " + string.Join("; ", notes));
+        return string.Join("; ", notes);
+    });
+
     /// <summary>Wasm's row-a-thread layer and RMS norms against the GPU kernels (a 256-thread group a row, emulated on CPU workers): same values, and faster.</summary>
     [TestMethod(Timeout = 120000)]
     public async Task<string> WasmNorms_MatchTheGpuKernels_AndAreFaster() => await RunTest(async accelerator =>

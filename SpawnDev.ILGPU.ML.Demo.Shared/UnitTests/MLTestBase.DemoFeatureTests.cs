@@ -666,14 +666,8 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 1800000, Category = "HeavyModel")]
     public async Task SDTurbo_Generate_E2E() => await RunTest(async accelerator =>
     {
-        // Wasm backend: TRACKED FEATURE GAP, not a wall (Captain's correction 2026-07-03: "you just
-        // don't load it all into memory at once"). Today the backend expands weights to fp32 in the
-        // WASM heap - 2.5GB fp16 becomes ~5GB resident and the .NET runtime EXITS (code 1) mid-load.
-        // The fixes are (a) fp16-RESIDENT weights (store what the file ships -> ~2.5GB, fits a 4GB
-        // heap) and (b) OPFS-backed per-layer weight PAGING (bounds residency to the largest layer -
-        // any model size). Plan: Plans/wasm-weight-paging.md. Un-skip when either lands.
-        if (accelerator.AcceleratorType == AcceleratorType.Wasm)
-            throw new UnsupportedTestException("Wasm lane: needs fp16-resident weights / OPFS weight paging (tracked: Plans/wasm-weight-paging.md)");
+        // Wasm runs it too (2026-12-21): the weights stay fp16-resident (the July exit, fp32-expanded weights past the 4 GB heap, is gone: the set loads in ~81 s,
+        // run 247), and the fp16-weight convolutions take Wasm's own kernel (Conv2DKernel.WasmPacked.cs: 256x256 picture 304 -> 41 s, run 251).
         var http = GetHttpClient();
         if (http == null) throw new UnsupportedTestException("HttpClient not available");
 
