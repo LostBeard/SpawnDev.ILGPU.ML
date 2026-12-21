@@ -9,7 +9,7 @@
             Description="Generate images from text, or edit and combine your own pictures, on your GPU: FLUX 3 Image Klein 5.6B (16 steps), FLUX.2 klein 4B (4 steps), both with up to 10 reference images, or SD-Turbo (one step). Nothing leaves your machine."
             AvailableBackends="@_backends"
             SelectedBackend="@_selectedBackend"
-            SelectedBackendChanged="@((v) => _selectedBackend = v)"
+            Backend="@_backend"
             OnBackendChange="@HandleBackendChange"
             InferenceTimeMs="@_inferenceMs"
             IsRunning="@_isRunning"
@@ -36,8 +36,8 @@
             <div class="gen-setting">
                 <label>Model:</label>
                 <select @bind="_model" @bind:after="ModelChanged" class="gen-setting-select" disabled="@(_isRunning || _isModelLoading)">
-                    <option value="flux3">FLUX 3 Image Klein 5.6B (best, 5.9 GB, non-commercial licence)</option>
-                    <option value="flux2">FLUX.2 klein 4B (sharper, 4.6 GB)</option>
+                    <option value="flux3" disabled="@(!FluxHere)">FLUX 3 Image Klein 5.6B (best, 5.9 GB, non-commercial licence)@(FluxHere ? "" : " (WebGPU)")</option>
+                    <option value="flux2" disabled="@(!FluxHere)">FLUX.2 klein 4B (sharper, 4.6 GB)@(FluxHere ? "" : " (WebGPU)")</option>
                     <option value="sd">SD Turbo (faster, 2.5 GB)</option>
                 </select>
             </div>
@@ -361,6 +361,10 @@
     private bool _writingCaption;
     private string _liveCaption = "";
 
+    // FLUX has only been run on WebGPU (and the desktop backends); not yet measured on Wasm or WebGL, so off those it is not offered. SD Turbo is
+    // (2026-12-21, Wasm with 12 threads: 512x512 in 61 s, 256x256 in 41 s; WebGL on an RTX 4070: 256x256 in 65 s).
+    private bool FluxHere => _selectedBackend == "WebGPU";
+
     private void ModelChanged()
     {
         _pipeline?.Dispose(); _pipeline = null; _flux?.Dispose(); _flux = null; _flux3?.Dispose(); _flux3 = null;
@@ -375,9 +379,12 @@
         : !_isModelLoaded ? "Download & Generate"
         : "Generate";
 
+    private readonly SpawnDev.ILGPU.ML.Demo.Services.DemoBackend _backend = new();   // the fallback, its notice, load errors
     private List<BackendSelector.BackendInfo> _backends = new()
     {
         new() { Id = "WebGPU", DisplayName = "WebGPU" },
+        new() { Id = "WebGL", DisplayName = "WebGL" },
+        new() { Id = "Wasm", DisplayName = "Wasm (CPU)" },
     };
 
     [Inject] SpawnJS.SpawnJSRuntime JS { get; set; } = default!;
@@ -405,11 +412,14 @@
                 _context = builder.ToContext();
             }
             _accelerator?.Dispose();
-            _accelerator = await _context.CreatePreferredAcceleratorAsync();
-            if (_accelerator == null)
+            // the best backend that creates a device (the shared demo choice: WebGPU, then WebGL, then Wasm; Wasm before a WebGL the browser only emulates),
+            // or the one the visitor picked; DemoLayout shows why when it is not WebGPU
+            (_accelerator, _selectedBackend) = await _backend.CreateAsync(_context, _selectedBackend, _backends);
+            if (_accelerator == null) return;
+            if (!FluxHere && _model != "sd")
             {
-                _error = "No GPU accelerator available (need WebGPU).";
-                return;
+                _model = "sd"; _modelStatusText = ModelLabel;   // FLUX is not offered off WebGPU (FluxHere)
+                _ = _refs?.ClearAsync();
             }
 
             _pipeline?.Dispose(); _flux?.Dispose(); _flux3?.Dispose(); _pipeline = null; _flux = null; _flux3 = null;
@@ -474,7 +484,11 @@
 
     private async Task HandleBackendChange(string backend)
     {
+        if (backend == _selectedBackend) return;
+        _backend.Pick();
+        _selectedBackend = backend;
         bool wasLoaded = _isModelLoaded;
+        if (!FluxHere && _model != "sd") { _model = "sd"; ModelChanged(); }   // FLUX is not offered off WebGPU
         _pipeline?.Dispose();
         _pipeline = null;
         _accelerator?.Dispose();
