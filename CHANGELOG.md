@@ -2,6 +2,20 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## 5.8.83
+
+On SpawnDev.ILGPU 5.4.92. Its Wasm backend now keeps buffers in place between launches by default ("buffer homes"): a buffer read the same way by
+launch after launch gets one place in the workers' memory instead of being copied in each time. 5.4.92 also fixes 5.4.91's placement of a view after an
+odd-length buffer, which could trap an atomic ("unaligned access").
+
+- **Wasm: chat decode faster with no change in this package.** qwen2.5 0.5B Q8_0 on 12 threads, homes off -> on: 705-709 -> 641-677 ms a token
+  (runs 240 and 242). Kokoro (text to speech) is unchanged, 2.77-2.88 s a sentence either way. `WasmAccelerator.KeepBuffersResident = false` restores the old behaviour.
+- The chat pages (AI Chat, Self-Consistency) use ILGPU's default buffer handling again instead of setting their own.
+- Tests: 84 model downloads load as seekable streams instead of whole-file byte arrays; the Kokoro and GGUF decode profiles measure settled runs
+  (homes off / on / off / on) and print ILGPU's residency counters and per-dispatch breakdown.
+- Release gate: all lanes on SpawnDev.ILGPU 5.4.91, 8542 passed, 0 failed (run 245, 3bb90e2c, HeavyModel excluded). On 5.4.92: the Wasm lane 1214 passed,
+  0 failed, and the HeavyModel set (Kokoro, Whisper, DA3 Small) on every lane 80 passed, 0 failed (run 246).
+
 ## 5.8.82
 
 On SpawnDev.ILGPU 5.4.85 (a Wasm kernel's measured time is kept per shape).
