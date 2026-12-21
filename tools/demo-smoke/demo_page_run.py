@@ -62,10 +62,10 @@ PAGES = {
         "steps": [(_enabled("button.gen-btn"), _click("button.gen-btn"))],
         "text": "((q('.model-progress') || {}).innerText || '') + ' | ' + ((q('.gen-progress-text') || {}).textContent || '')",
         "bar": "q('.gen-progress-fill') ? q('.gen-progress-fill').style.width : (q('.mp-fill') ? q('.mp-fill').style.width : null)",
-        "error": "(q('.error-banner') || {}).textContent || null",
+        "error": "(q('.error-banner') || q('.demo-backend-error') || {}).textContent || null",
         "running": MODEL_LOADING + " || !!q('.gen-progress')",
         "done": "[...document.querySelectorAll('.gen-result img, img.gen-result-img')].some(i => i.naturalWidth > 0)",
-        "info": "[...document.querySelectorAll('.gen-info-item')].map(e => e.textContent).join(' / ')",
+        "info": "'backend ' + ((q('.bs-select') || {}).value || '?') + ', model ' + ((q('.gen-setting-select') || {}).value || '?') + ' | ' + ((q('.demo-backend-notice') || {}).textContent || 'no notice') + ' | ' + [...document.querySelectorAll('.gen-info-item')].map(e => e.textContent).join(' / ')",
         "loading": MODEL_LOADING,
         "result": "picture shown",
     },
@@ -175,7 +175,10 @@ FETCH_HOOK = r"""
     let range = null;
     try { const h = init && init.headers; range = h ? (h instanceof Headers ? h.get('Range') : (h.Range || h.range)) : null; } catch (e) {}
     let host = ''; try { host = new URL(url, location.href).host; } catch (e) {}
-    const name = url.split('?')[0].split('/').slice(-1)[0];
+    // the folder too: SD-Turbo's text encoder, UNet and VAE are all "model.onnx", and by name alone three downloads read as one file fetched three
+    // times from byte 0 (2026-12-21, /generate on Wasm: a false FAIL)
+    let name = url.split('?')[0].split('/').slice(-1)[0];
+    try { name = new URL(url, location.href).pathname.split('/').filter(Boolean).slice(-2).join('/'); } catch (e) {}
     const big = /\.(safetensors|onnx|gguf|bin|json)$/.test(name) && host !== location.host;
     const rec = big ? (window.__fx.byUrl[name] || (window.__fx.byUrl[name] = { n: 0, bytes: 0, starts: [], fails: 0 })) : null;
     if (rec) {
@@ -278,7 +281,7 @@ async def session(args, page, log, state, clear_first, kill_after_gb):
     chrome = subprocess.Popen([CHROME, f"--user-data-dir={args.profile}", f"--remote-debugging-port={args.port}", "--remote-allow-origins=*",
                                "--no-first-run", "--no-default-browser-check", "--window-size=1300,1000",
                                "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
-                               "about:blank"])
+                               *args.chrome_arg, "about:blank"])
     print(f"session {state['session']}: chrome pid {chrome.pid}", flush=True)
     verdict, killed = "timeout", False
     steps = page["steps"]; first_ready = steps[0][0]; status = status_js(page)
@@ -389,7 +392,7 @@ async def run(args):
     models = sum(state["totals"].values())
     print("\nfile: size, bytes requested per session")
     for fname, per in sorted(state["requested"].items()):
-        total = next((v for k, v in state["totals"].items() if k.endswith(fname)), None)
+        total = next((v for k, v in state["totals"].items() if k.endswith(fname.replace("/", "_"))), None)   # the cache joins the path with _
         asked = sum(per.values())
         print(f"  {fname}: {total} bytes; requested {per} = {asked}")
         if total and asked > total + slack: state["problems"].add(f"{fname}: {asked / 1e9:.2f} GB requested for a {total / 1e9:.2f} GB file (allowed: its size + {args.slack_mb} MB)")
@@ -420,6 +423,8 @@ def main(default_page=None):
     ap.add_argument("--kill-after-gb", type=float, default=0, help="end Chrome the hard way once this many GB were requested, then run again on the same profile")
     ap.add_argument("--shot", default="", help="write a PNG of the page at the end of the run (is the result RIGHT, not just there)")
     ap.add_argument("--setup", default="", help="JavaScript run before the first step (select a model, a size)")
+    ap.add_argument("--chrome-arg", action="append", default=[], help="an extra Chrome flag, repeatable: --chrome-arg=--disable-gpu is a machine without a GPU "
+                    "(no WebGPU, software WebGL), where a page must fall back on its own (2026-12-21, /generate)")
     ap.add_argument("--keep", action="store_true", help="leave the site's storage as the run left it"); ap.add_argument("--reuse", action="store_true", help="start from the storage as it is")
     sys.exit(asyncio.run(run(ap.parse_args())))
 
