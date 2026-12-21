@@ -29,6 +29,7 @@ async function demo(page, log, name) {
   const t0 = Date.now();
   if (name === 'sentiment') { await page.click('.sample-chip', { timeout: 60000 }); await page.click('.run-btn:not([disabled])', { timeout: 60000 }); }
   else if (name === 'tts') await page.click('.tts-actions .speak-btn:not([disabled])', { timeout: 60000 });
+  else if (name === 'generate') await page.click('button.gen-btn:not([disabled])', { timeout: 60000 });   // its own button; downloads the model on the first click
   else await page.click('button.sample-btn:not([disabled])', { timeout: 60000 });
   let ms = '', err = '', quiet = 0;
   while (Date.now() - t0 < limit) {
@@ -95,7 +96,7 @@ async function benchmark(page) {
   let bad = 0;
   try {
     const page = await (await browser.newContext()).newPage(), log = [];
-    page.on('console', m => log.push(m.text())); page.on('pageerror', e => log.push('pageerror ' + e));
+    page.on('console', m => log.push(m.text())); page.on('pageerror', e => { log.push('pageerror ' + e); say('     pageerror stack: ' + String(e && e.stack || e).slice(0, 3000).replace(/\n/g, ' <- ')); });   // where, not only what
     say(`${OS.join(' ')}, Chrome ${browser.version()}, ${base}`);
     say('     ' + await page.evaluate(() => { const g = document.createElement('canvas').getContext('webgl2'), e = g && g.getExtension('WEBGL_debug_renderer_info');
       return `WebGL: ${g ? (e ? g.getParameter(e.UNMASKED_RENDERER_WEBGL) : 'renderer hidden') : 'none'}; ${navigator.hardwareConcurrency} CPU threads`; }));
