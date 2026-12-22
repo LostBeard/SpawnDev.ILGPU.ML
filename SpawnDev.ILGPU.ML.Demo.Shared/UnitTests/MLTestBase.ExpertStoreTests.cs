@@ -50,7 +50,8 @@ public abstract partial class MLTestBase
     /// CUDA: a step's missing experts are uploaded on a second stream while the default stream computes (<see cref="ExpertStore.TryAdmitBeside"/>). 2 blocks x 12
     /// experts of 1.5 MB, 5 slots, 40 steps of 3, and nothing waits on the host. Each step starts with a kernel that keeps the device busy, so an upload that does
     /// not wait for the kernels before it overwrites a slot they still have to read; every read takes the END of its tensor first, so a kernel that does not wait
-    /// for its upload finds the slot's old bytes. From page-locked and from pageable host memory. Then: experts of a step that never finished are uploaded again.
+    /// for its upload finds the slot's old bytes. From page-locked and from pageable host memory, that by the driver's copy and through the ring (<see cref="UploadRing"/>), whose slots come round again
+    /// while the busy device has not read them. Then: experts of a step that never finished are uploaded again.
     /// </summary>
     [TestMethod(Timeout = 300000)]
     public async Task ExpertStore_UploadsBesideTheKernels_EveryReadSeesItsExpert() => await RunTest(async accelerator =>
@@ -62,9 +63,9 @@ public abstract partial class MLTestBase
         var busy = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, int>(ExpertBusy);
         using var work = accelerator.Allocate1D<float>(1 << 20);
         using var result = accelerator.Allocate1D<int>(Steps * PerStep * Parts * Samples);
-        foreach (bool pageable in new[] { false, true })
+        foreach (var (from, pageable, driver) in new[] { ("page-locked", false, false), ("pageable, the driver copies", true, true), ("pageable through the ring", true, false) })
         {
-            using var store = new ExpertStore(accelerator, Blocks, Experts, halfLifeTokens: 0.5) { Pageable = pageable };
+            using var store = new ExpertStore(accelerator, Blocks, Experts, halfLifeTokens: 0.5) { Pageable = pageable, DriverCopies = driver };
             for (int b = 0; b < Blocks; b++) for (int p = 0; p < Parts; p++) store.AddTensor(Name(b, p), b, Words * 4L);
             var words = new int[Experts * Words];
             for (int b = 0; b < Blocks; b++)
@@ -112,9 +113,11 @@ public abstract partial class MLTestBase
                         for (int i = 0; i < Samples; i++)
                         {
                             int have = got[((s * PerStep + k) * Parts + p) * Samples + i], want = ExpertWord(s % Blocks, p, picks[s][k], Words - 1 - i * Stride);
-                            if (have != want) throw new Exception($"{(pageable ? "pageable" : "page-locked")}, step {s}: block {s % Blocks} expert {picks[s][k]} tensor {p} word {Words - 1 - i * Stride} reads {have}, expected {want}");
+                            if (have != want) throw new Exception($"{from}, step {s}: block {s % Blocks} expert {picks[s][k]} tensor {p} word {Words - 1 - i * Stride} reads {have}, expected {want}");
                         }
             if (store.StepsBeside < Steps / 2 || mixed < 5) throw new Exception($"{store.StepsBeside} of {Steps} steps uploaded beside the kernels, {mixed} of them had an expert there: the picks do not exercise it");
+
+            if (store.RingBytes != (pageable && !driver ? store.UploadedBytes : 0)) throw new Exception($"{from}: {store.RingBytes} of {store.UploadedBytes} bytes went through the ring");
 
             // a step that ends between the calls: what it asked for was never confirmed, so it is missing again
             var never = new[] { Experts - 1, picks[^1][0] };
@@ -126,7 +129,7 @@ public abstract partial class MLTestBase
             got = await result.CopyToHostAsync<int>(0, Parts * Samples);
             for (int p = 0; p < Parts; p++) for (int i = 0; i < Samples; i++)
                 if (got[p * Samples + i] != ExpertWord(1, p, never[0], Words - 1 - i * Stride)) throw new Exception($"after an unfinished step: tensor {p}, sample {i} reads {got[p * Samples + i]}");
-            Console.WriteLine($"[ExpertStore beside] {(pageable ? "pageable" : "page-locked")}: {store.StepsBeside} steps, {mixed} with an expert there, {store.Hits} hits, {store.Misses} misses");
+            Console.WriteLine($"[ExpertStore beside] {from}: {store.StepsBeside} steps, {mixed} with an expert there, {store.Hits} hits, {store.Misses} misses");
         }
     });
 
@@ -151,9 +154,9 @@ public abstract partial class MLTestBase
         using var work = accelerator.Allocate1D<float>(cuda ? 1 << 20 : 1 << 12);
         int reads = rounds.Sum(r => Blocks * (r.First + (r.Turns - 1) * r.Later));
         using var result = accelerator.Allocate1D<int>(reads * Parts * Samples);
-        ExpertStore Filled(bool pageable)
+        ExpertStore Filled(bool pageable, bool driver)
         {
-            var filled = new ExpertStore(accelerator, Blocks, Experts) { Pageable = pageable };
+            var filled = new ExpertStore(accelerator, Blocks, Experts) { Pageable = pageable, DriverCopies = driver };
             for (int b = 0; b < Blocks; b++) for (int p = 0; p < Parts; p++) filled.AddTensor(Name(b, p), b, Words * 4L);
             var words = new int[Experts * Words];
             for (int b = 0; b < Blocks; b++)
@@ -165,9 +168,9 @@ public abstract partial class MLTestBase
             filled.Open(SlotCount * 3L * Words * 4, Batch);
             return filled;
         }
-        foreach (bool pageable in cuda ? new[] { false, true } : new[] { true })
+        foreach (var (from, pageable, driver) in cuda ? new[] { ("page-locked", false, false), ("pageable, the driver copies", true, true), ("pageable through the ring", true, false) } : new[] { ("host memory", true, true) })
         {
-            using var store = Filled(pageable);
+            using var store = Filled(pageable, driver);
 
             var rng = new Random(77); var order = new List<(int Round, int Turn, int Block, int Expert)>(); int distinct = 0, uploads = 0;
             for (int round = 0; round < rounds.Length; round++)
@@ -207,13 +210,14 @@ public abstract partial class MLTestBase
                     for (int i = 0; i < Samples; i++)
                     {
                         var (round, turn, b, e) = order[n]; int have = got[(n * Parts + p) * Samples + i], want = ExpertWord(b, p, e, Words - 1 - i * Stride);
-                        if (have != want) throw new Exception($"{(pageable ? "pageable" : "page-locked")}, round {round} block {b} part {turn} expert {e} tensor {p} sample {i}: {have:X8}, expected {want:X8}");
+                        if (have != want) throw new Exception($"{from}, round {round} block {b} part {turn} expert {e} tensor {p} sample {i}: {have:X8}, expected {want:X8}");
                     }
             if (cuda && !pageable && (store.SentAheadUsed < 10 || store.SentAhead == store.SentAheadUsed)) throw new Exception($"{store.SentAhead} experts sent ahead, {store.SentAheadUsed} of them needed: the test wants right and wrong ones");
+            if (store.RingBytes != (cuda && pageable && !driver ? store.UploadedBytes : 0)) throw new Exception($"{from}: {store.RingBytes} of {store.UploadedBytes} bytes went through the ring");
             if (pageable && uploads > distinct * 9 / 10) throw new Exception($"{uploads} uploads for {distinct} experts, counted once for all parts of a round: the walk keeps too little");
 
             // a pass that an exception ended: its experts count as resident, but the last ones were never sent. A new store: here all of them are missing
-            using var fresh = Filled(pageable);
+            using var fresh = Filled(pageable, driver);
             fresh.BeginPrompt(1, new[] { 0, 1, 2, 3, 4, 5, 6, 7 }, new[] { 1, 1, 1, 1, 1, 1, 1, 1 }, 100);
             fresh.PromptBatch(2);
             fresh.EnsureResident(1, new[] { 0, 5, 6, 7 });
@@ -222,14 +226,14 @@ public abstract partial class MLTestBase
             got = await result.CopyToHostAsync<int>(0, 4 * Samples);
             for (int i = 0; i < got.Length; i++)
                 if (got[i] != ExpertWord(1, 2, new[] { 0, 5, 6, 7 }[i / Samples], Words - 1 - i % Samples * Stride)) throw new Exception($"after a pass that did not end: expert {new[] { 0, 5, 6, 7 }[i / Samples]} sample {i % Samples} is {got[i]:X8}");
-            Console.WriteLine($"[ExpertStore walk] {(pageable ? "pageable" : "page-locked")}: {order.Count} reads of {distinct} experts, {uploads} uploads, {store.SentAhead} of them before they were asked for, {store.SentAheadUsed} right");
+            Console.WriteLine($"[ExpertStore walk] {from}: {order.Count} reads of {distinct} experts, {uploads} uploads, {store.SentAhead} of them before they were asked for, {store.SentAheadUsed} right");
         }
 
         // the next pass of the prompt, a batch of a prompt without a walk, or a decode step, that finds its experts still on their way: its reads are launched right behind the EndPrompt that sent them, on an idle default
         // stream, the last one sent first. A new store, so all eight of the next block are missing.
         if (cuda) foreach (string who in new[] { "the prompt's next pass", "a batch", "a decode step" })
         {
-            using var store = Filled(pageable: false);
+            using var store = Filled(pageable: false, driver: false);
             var all = Enumerable.Range(0, Experts).ToArray(); var once = all.Select(_ => 1).ToArray();
             for (int now = 0; now < Blocks; now += 2)
             {

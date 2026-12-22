@@ -475,7 +475,7 @@ public abstract partial class MLTestBase
         bool walkWas = ExpertStore.PromptWalk;
         try
         {
-            async Task<(float[][] Out, long Uploads, long Ahead, long Used)> Run(bool walk)
+            async Task<(float[][] Out, long Uploads, long Ahead, long Used, long Walked)> Run(bool walk)
             {
                 ExpertStore.PromptWalk = walk;
                 using var store = new ExpertStore(accelerator, Blocks, nExpert);
@@ -506,12 +506,14 @@ public abstract partial class MLTestBase
                             result[s * Blocks + b] = await outBuf.CopyToHostAsync<float>(0, T * nEmbd);
                         }
                     }
-                    return (result, store.UploadedBytes / expert, store.SentAhead, store.SentAheadUsed);
+                    return (result, store.UploadedBytes / expert, store.SentAhead, store.SentAheadUsed, store.BlocksWalked);
                 }
                 finally { await accelerator.SynchronizeAsync(); pool.Dispose(); }
             }
             var plain = await Run(false); var walked = await Run(true);
             if (cuda ? walked.Used < 5 : walked.Ahead != 0) throw new Exception($"{walked.Ahead} experts sent ahead of their block, {walked.Used} of them needed");
+            // the last part has two tokens, few enough for the kernels of a decode step: it still has to end the walk through each block, or the block keeps its slots
+            if (walked.Walked != Blocks || plain.Walked != 0) throw new Exception($"the last part ended the walk through {walked.Walked} of {Blocks} blocks ({plain.Walked} without a walk)");
             if (walked.Uploads >= plain.Uploads) throw new Exception($"{walked.Uploads} uploads along the walk, {plain.Uploads} without");
             for (int i = 0; i < plain.Out.Length; i++)
                 for (int n = 0; n < plain.Out[i].Length; n++)

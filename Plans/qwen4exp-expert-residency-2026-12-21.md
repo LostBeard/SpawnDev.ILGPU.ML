@@ -199,6 +199,57 @@ compute (estimate: 1.9 s a part with every expert resident), so about 5.5 s are 
 1,100 tokens (3.2 / 3.0 s) the 6,000 take 2.8 / 2.6 s, again 2.0 / 2.0; after 1,904 (3.2 / 3.2 s) 2.8 / 2.4, again 2.1 / 2.1. So any first prompt pays most of it, and the full model hardly more than the cut (4.0-4.6 against
 2.8-3.4 s): that fits kernel compilation, which was not measured by itself. 0.3 to 0.8 s stay with the first LONG prompt. OPEN.
 
+## A step of two to eight tokens (2026-12-22, branch `tuvok/moe-few-tokens`)
+
+For speculative decoding (a draft that is checked), a short message, the short last part of a prompt.
+
+**Before** (Lore, RTX 2060, full model; whether Lore's few-rows products, 487b23b8, were in is not recorded): such a step took the prompt's route, the rows of each expert in turn.
+
+| Tokens a step | 1 | 2 | 3 | 4 | 5 | 8 |
+|---|---|---|---|---|---|---|
+| ms a step | 47 | 110 | 133 | 152 | 173 | 245 |
+| Experts uploaded | 29 | 57 | 95 | 122 | 144 | 248 |
+
+With waits after every node, four tokens against one: MoE 84.4 / 15.8 ms, matrix products 59.4 / 28.6, all nodes 167 / 68. With every expert resident the cut needs about 1.1 ms of MoE a block for four tokens, 44 of the 84 ms;
+so about 40 are uploads (arithmetic from two models, not one measurement).
+
+**Now** (`MoEOperator.RunFewTokens`, up to `FewTokens` = 8; `GGUF_MOE_FEW_TOKENS=1` = before): the pairs of a token and one of its experts run through the same two launches as one token, so every token has the bits it has
+alone. Pairs of one expert run next to each other and read its weights at about the same time. Experts on their way: gate and up run for the pairs whose expert is there, then for the others, down once, as in a decode step.
+In a round of prompt parts the last part still ends the walk through the block (`BlocksWalked`). The slot policy counts how many tokens of the step picked an expert, as a prompt does.
+
+**Results** (Lore, RTX 2060, full model, GGUFFORCED `group=`, median ms a step, no token twice, one run each; both rows with Lore's few-rows products and `GGUF_SHAPED_ROWS=1`, which is off by default):
+
+| Tokens a step | 1 | 2 | 3 | 4 | 5 | 8 |
+|---|---|---|---|---|---|---|
+| `GGUF_MOE_FEW_TOKENS=1` | 43.2 | 89.2 | 111.5 | 135.0 | 148.9 | 229.7 |
+| 8 (the default) | 43.0 | 69.6 | 90.4 | 109.2 | 122.9 | 190.7 |
+
+An earlier pair with a larger pool gave the same picture (four tokens 132.7 -> 109.0). About 158 experts a step are still uploaded (five tokens): the biggest item left.
+
+**The limit of 8** (MEASURED, RTX 2060, `tools/llm-bench/moe_token_bench.cs`, pairs against rows by expert): Q4_K and Q6_K gain 2.2x at 4 tokens, 1.6x at 8, 1.1x at 16 and lose at 32; Q5_K gains 1.5x at 4,
+is even at 8 and loses from 12. One limit for all types: 8.
+
+## Experts in pageable memory: a page-locked ring
+
+About half of the RAM can be page-locked; the blocks filled after that upload from pageable memory. MEASURED (RTX 2060, i7-4770, `tools/llm-bench/staged_upload_bench.cs`, 2.2 MB a piece, us a piece):
+
+| pieces at once | 1 | 4 | 16 | 64 |
+|---|---|---|---|---|
+| page-locked | 294 | 258 | 256 | 248 |
+| pageable, the driver copies (caller busy) | 470 (370) | 475 (446) | 441 (434) | 444 (442) |
+| ring of 8 slots, the caller copies (caller busy) | 467 (229) | 373 (288) | 346 (300) | 343 (315) |
+
+So the ring takes 21 to 23 % off from four pieces on and nothing off a single one, where it only frees the caller earlier. One or more copy threads and slots of 256 KB were no better.
+WRITTEN, NOT MEASURED in a model: `UploadRing`, used by `ExpertStore` for blocks that are not page-locked (`GGUF_MOE_RING=0`: the driver's copy). It is taken before the first block is filled: after Windows'
+first refusal it would be refused too.
+
+Decoding one token at a time has one or two misses a block, and there the ring only frees the caller earlier. It is for steps of several tokens (about four misses a block) and for prompts.
+
+OPEN, for decoding: often-missed experts change places with page-locked ones (470 -> 294 us for a single one). SIMULATED on the traces, with the driver's copy: uploads 15.4 -> 12.7 ms a token in one long
+text, 23.5 -> 22.0 ms in new chats. Where four or more are uploaded at once the ring has already taken part of that gain. The simulation does not count what a change costs on the host. Cheapest form (DESIGN): the
+missed expert is copied into a page-locked slot for its upload anyway, so it stays there; the page-locked expert it replaces is copied to the place that became free, after the upload was queued, and
+its slot is the next free one once the device has read it. One extra host copy a change, not on the upload's path. Only between experts of the same size.
+
 ## The alternative to measure against: compute misses on the CPU
 
 llama.cpp (and the yardstick) never uploads experts: it runs them on the CPU where they sit. For one token, an
