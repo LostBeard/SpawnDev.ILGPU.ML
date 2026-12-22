@@ -207,7 +207,19 @@ public abstract partial class MLTestBase
             for (int i = 0; i < 3; i++) await System.IO.File.WriteAllBytesAsync(Path.Combine(dir, TinyPart(i)), parts[i]);
             await using var s = GGUFSplitStream.OpenFile(Path.Combine(dir, TinyPart(0)));
             var m = await GGUFParser.ParseHeaderAsync(s); m.SourceStream = s;
+            int mapped = MappedRows.Reads; bool windows = OperatingSystem.IsWindows();
             await Check("files", m);
+            if (MappedRows.Reads - mapped != (windows ? 2 : 0)) throw new Exception($"{MappedRows.Reads - mapped} of 2 reads of {rows.Distinct().Count()} rows went through a mapping, Windows: {windows}");
+            if (windows)
+            {
+                // memory that cannot be read is an answer, not the end of the process: the page after the only one of a block is not there
+                nint block = VirtualAlloc(0, 8192, 0x2000, 4); VirtualAlloc(block, 4096, 0x1000, 4);
+                bool good = MappedRows.Copy(block, new[] { 0, 55 }, 72, new byte[144]), across = MappedRows.Copy(block, new[] { 0, 56 }, 72, new byte[144]), behind = MappedRows.Copy(block, new[] { 0, 60 }, 72, new byte[144]);
+                VirtualFree(block, 0, 0x8000);
+                if (!good || across || behind) throw new Exception($"rows in the page: {good}, across its end: {across}, behind it: {behind}");
+            }
+            bool enabled = MappedRows.Enabled;
+            try { MappedRows.Enabled = false; await Check("files, read by read", m); } finally { MappedRows.Enabled = enabled; }
             await Task.WhenAll(memory.Tensors.Select(t => Task.Run(async () =>
             {
                 using var ts = m.OpenTensorStream(t.Name);
@@ -215,6 +227,72 @@ public abstract partial class MLTestBase
                 for (int at = 0; at < got.Length;) at += await ts.ReadAsync(got.AsMemory(at, Math.Min(777, got.Length - at)));
                 if (!got.AsSpan().SequenceEqual(memory.GetTensorRawBytes(t))) throw new Exception($"tensor '{t.Name}' read next to the others differs");
             })));
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    });
+
+    [System.Runtime.InteropServices.DllImport("kernel32")] private static extern nint VirtualAlloc(nint at, nuint size, uint kind, uint protection);
+    [System.Runtime.InteropServices.DllImport("kernel32")] private static extern int VirtualFree(nint at, nuint size, uint kind);
+
+    /// <summary>
+    /// A prompt in parts: the n-gram rows of all parts are read into the system's file cache from its start, at most 8 parts ahead of the one that runs, and no further once the prompt is over. The rows are
+    /// the same. A file that ends inside the table is an error in every way of reading it, and nothing keeps the file open. Windows.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task GGUFRows_OfAPrompt_AreReadAhead() => await RunPureTest(async () =>
+    {
+        if (!OperatingSystem.IsWindows()) throw new UnsupportedTestException("rows are read through a mapping on Windows only");
+        var (whole, _) = await LoadQwen4Tiny();
+        var dir = Directory.CreateTempSubdirectory("ml-gguf-ahead-").FullName; string path = Path.Combine(dir, "tiny.gguf");
+        try
+        {
+            await System.IO.File.WriteAllBytesAsync(path, whole);
+            var memory = PleEmbedSource.TryCreate(GGUFParser.Parse(whole))!;
+            var tokens = Enumerable.Range(0, 60).Select(i => i * 37 % 500).ToArray(); const int part = 4;
+            if (memory.CanReadAhead || memory.ReadAhead(tokens, 0, part) != null) throw new Exception("a model in memory has nothing to read ahead");
+            long end;
+            await using (var s = System.IO.File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                var m = await GGUFParser.ParseHeaderAsync(s); m.SourceStream = s;
+                var table = m.Tensors.First(t => t.Name == "per_layer_token_embd.weight"); end = m.GetTensorDataOffset(table) + GGMLTypes.TypeSize(table.Type, table.Dimensions[0] * table.Dimensions[1]);
+                var ple = PleEmbedSource.TryCreate(m)!; int before = MappedRows.Prefetches;
+                async Task Reaches(int parts, string when)
+                {
+                    for (int wait = 0; MappedRows.Prefetches - before < parts && wait < 500; wait++) await Task.Delay(10);
+                    await Task.Delay(100);      // and does not go on
+                    if (MappedRows.Prefetches - before != parts) throw new Exception($"{when}: {MappedRows.Prefetches - before} parts were read ahead, expected {parts}");
+                }
+                await using (ple.ReadAhead(tokens, 0, part) ?? throw new Exception("the file is not read ahead"))
+                {
+                    await Reaches(9, "the first part runs");
+                    for (int at = 0; at < 12; at += part)
+                    {
+                        var got = await ple.EmbedAsync(tokens[at..(at + part)], at); var want = await memory.EmbedAsync(tokens[at..(at + part)], at);
+                        if (!got.AsSpan().SequenceEqual(want)) throw new Exception($"the rows of tokens {at}.. differ");
+                    }
+                    await Reaches(11, "the third part runs");
+                }
+                ple.Rows(tokens.AsSpan(40, part), 40);
+                await Reaches(11, "the prompt is over");
+                await ple.ReadAhead(tokens[..8], 0, part)!.DisposeAsync();   // the file is cut right after this
+            }
+            using (var cut = System.IO.File.Open(path, FileMode.Open, FileAccess.Write, FileShare.None)) cut.SetLength(end - 40);
+            await using (var s = System.IO.File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                var m = GGUFParser.Parse(whole); m.SourceStream = s; m.RawData = Array.Empty<byte>();
+                var table = m.Tensors.First(t => t.Name == "per_layer_token_embd.weight"); var all = Enumerable.Range(0, (int)table.Dimensions[1]).ToArray();
+                bool enabled = MappedRows.Enabled;
+                try
+                {
+                    foreach (bool map in new[] { true, false })
+                    {
+                        MappedRows.Enabled = map; int reads = MappedRows.Reads;
+                        await ExpectThrows<EndOfStreamException>($"a file that ends inside the table, mapped: {map}", () => m.GetTensorRowsFloat32Async(table, all));
+                        if (MappedRows.Reads != reads) throw new Exception("rows past the end of the file were mapped");
+                    }
+                }
+                finally { MappedRows.Enabled = enabled; }
+            }
         }
         finally { Directory.Delete(dir, recursive: true); }
     });

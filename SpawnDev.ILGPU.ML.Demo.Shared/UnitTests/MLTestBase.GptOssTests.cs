@@ -90,6 +90,22 @@ public abstract partial class MLTestBase
         Console.WriteLine($"[gpt-oss tiny] both files, one pass, {(few ? 1 : 3)} decodes, and a pool of 5 slots: largest error {worst:G3}");
     });
 
+    /// <summary>GGUFGraphBuilder.UnusedTensors: nothing to report for the tiny models, and by name every tensor the graph has no place for, here one that goes by a wrong name.</summary>
+    [TestMethod]
+    public async Task GGUF_TensorsTheGraphDoesNotUse_AreReported() => await RunPureTest(async () =>
+    {
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        List<string> Unused(byte[] file) { var m = GGUFParser.Parse(file); return GGUFGraphBuilder.UnusedTensors(m, GGUFGraphBuilder.BuildGraph(m).Graph); }
+        foreach (string file in new[] { "gptoss-tiny.gguf", "gptoss-tiny-ollama.gguf", "qwen4exp-tiny.gguf" })
+            if (Unused(await http.GetByteArrayAsync("test-models/" + file)) is { Count: > 0 } none) throw new Exception($"{file}: {string.Join(", ", none)}");
+        var bytes = await http.GetByteArrayAsync("test-models/gptoss-tiny.gguf");
+        var name = System.Text.Encoding.UTF8.GetBytes("blk.1.attn_q.bias"); int at = bytes.AsSpan().IndexOf(name);
+        if (at < 0) throw new Exception("gptoss-tiny.gguf: blk.1.attn_q.bias is not where it was");
+        bytes[at + "blk.1.attn_".Length] = (byte)'x';
+        var one = Unused(bytes);
+        if (one.Count != 1 || one[0] != "blk.1.attn_x.bias") throw new Exception($"reported: {string.Join(", ", one)}");
+    });
+
     /// <summary>GGUFGraphBuilder.RopeScaling: gpt-oss' YaRN table without rounding (OpenAI's config.json) under both names, the rounded one every other model gets, "linear" for Gemma 3's global blocks only, and none without a type.</summary>
     [TestMethod]
     public async Task RopeScaling_YarnAndLinear() => await RunTest(async accelerator =>

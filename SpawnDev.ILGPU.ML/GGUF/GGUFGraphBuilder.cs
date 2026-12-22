@@ -723,6 +723,9 @@ public static class GGUFGraphBuilder
             AddNode(graph, "Mul", new[] { "logits_tanh", capName }, new[] { "logits" });
         }
 
+        var unused = UnusedTensors(model, graph);
+        if (unused.Count > 0)
+            Console.WriteLine($"[GGUF] WARNING: {model.Name} ({model.Architecture}): {unused.Count} tensors of this file are not used, so the output may not be the model's own: {string.Join(", ", unused.Take(6))}{(unused.Count > 6 ? ", ..." : "")}");
         return (graph, weights, quantizedBytes, transposeOnUpload, lowPBytes);
     }
 
@@ -740,6 +743,18 @@ public static class GGUFGraphBuilder
         => FindTensor(model, $"blk.{layer}.shortconv.in_proj.weight") != null ? LayerMixer.ShortConv
          : FindTensor(model, $"blk.{layer}.attn_qkv.weight") != null || FindTensor(model, $"blk.{layer}.attn_qkv_gate.weight") != null ? LayerMixer.GatedDeltaNet
          : LayerMixer.Attention;
+
+    /// <summary>
+    /// Tensors of the file that <paramref name="graph"/> does not use: a part of the model that is not built, or one that goes by another name. gpt-oss ran without its attention sinks for months because
+    /// llama.cpp calls them attn_sinks.weight and Ollama attn_sinks. Not counted: Qwen4's n-gram table (read row by row) and the blocks behind the trunk (speculative decoding).
+    /// </summary>
+    internal static List<string> UnusedTensors(GGUFModel model, ModelGraph graph)
+    {
+        int blocks = TrunkLayerCount(model);
+        bool BehindTheTrunk(string name) => name.StartsWith("blk.", StringComparison.Ordinal) && int.TryParse(name.AsSpan(4, Math.Max(0, name.IndexOf('.', 4) - 4)), out int block) && block >= blocks;
+        bool table = graph.Nodes.Any(n => n.OpType == "PLEEmbed");
+        return model.Tensors.Select(t => t.Name).Where(n => !graph.Initializers.ContainsKey(n) && !BehindTheTrunk(n) && !(table && n == "per_layer_token_embd.weight")).ToList();
+    }
 
     /// <summary>The blocks the text graph runs. Qwen4 (qwen4exp) counts its MTP block (blk.N + blk.N.nextn.*, speculative decoding
     /// only) in block_count: the trunk is block_count - nextn_predict_layers (llama.cpp hparams.n_layer()).</summary>

@@ -87,13 +87,15 @@ public class GGUFModel
 
     /// <summary>The file behind the source at <paramref name="offset"/> (which becomes the offset in that file), or null when the source is not
     /// made of files.</summary>
-    private Microsoft.Win32.SafeHandles.SafeFileHandle? FileAt(ref long offset)
+    private Microsoft.Win32.SafeHandles.SafeFileHandle? FileAt(ref long offset) => FileStreamAt(ref offset)?.SafeFileHandle;
+
+    private FileStream? FileStreamAt(ref long offset)
     {
-        if (SourceStream is FileStream one) return one.SafeFileHandle;
+        if (SourceStream is FileStream one) return one;
         if (SourceStream is GGUFSplitStream split)
         {
             var (part, partOffset, _) = split.Locate(offset);
-            if (part >= 0 && split.Parts[part] is FileStream f) { offset = partOffset; return f.SafeFileHandle; }
+            if (part >= 0 && split.Parts[part] is FileStream f) { offset = partOffset; return f; }
         }
         return null;
     }
@@ -232,12 +234,14 @@ public class GGUFModel
 
     /// <summary>Several rows of a 2D tensor, [rows.Length * ne0], in the order asked for. Each distinct row is read once, in file order,
     /// at its exact size; over files up to <paramref name="inFlight"/> reads run at once (a random row costs a device access, not
-    /// bandwidth: 32,768 cold rows on a SATA SSD took 7-8 s one by one, 0.9 s at 32, 0.6 s at 128). A cached browser file reads all rows in one call
+    /// bandwidth: 32,768 cold rows on a SATA SSD took 7-8 s one by one, 0.9 s at 32, 0.6 s at 128). Many rows of a file on Windows come through a mapping (<see cref="MappedRows"/>).
+    /// A cached browser file reads all rows in one call
     /// (<see cref="Hub.IRangeReadStream"/>); other browser streams have one position: there the reads run one after another.</summary>
     public async Task<float[]> GetTensorRowsFloat32Async(GGUFTensorInfo tensor, int[] rows, CancellationToken ct = default, int inFlight = 128)
     {
         var plan = new RowPlan(this, tensor, rows);
-        if (ConcurrentReads && plan.Distinct.Length > 1)
+        if (plan.ReadMapped()) { }
+        else if (ConcurrentReads && plan.Distinct.Length > 1)
         {
             int next = -1;
             async Task Reader()
@@ -258,9 +262,15 @@ public class GGUFModel
     public float[] GetTensorRowsFloat32(GGUFTensorInfo tensor, int[] rows)
     {
         var plan = new RowPlan(this, tensor, rows);
-        for (int i = 0; i < plan.Distinct.Length; i++) ReadSource(plan.Offset(i), plan.Slice(i).Span);
+        if (!plan.ReadMapped()) for (int i = 0; i < plan.Distinct.Length; i++) ReadSource(plan.Offset(i), plan.Slice(i).Span);
         return plan.Decode();
     }
+
+    /// <summary>Whether <see cref="PrefetchTensorRows"/> does anything for this tensor.</summary>
+    internal bool CanPrefetchRows(GGUFTensorInfo tensor) { long at = GetTensorDataOffset(tensor); return MappedRows.Serves(FileStreamAt(ref at)); }
+
+    /// <summary>Has the system read the pages of these rows into its file cache, so that <see cref="GetTensorRowsFloat32Async"/> finds them there. May run beside any other read.</summary>
+    internal void PrefetchTensorRows(GGUFTensorInfo tensor, int[] rows) => new RowPlan(this, tensor, rows, read: false).PrefetchMapped();
 
     private sealed class RowPlan
     {
@@ -269,11 +279,12 @@ public class GGUFModel
         private readonly byte[] _bytes;
         private readonly int _rowLen, _rowBytes;
         private readonly long _base;
+        private readonly GGUFModel _model;
         public readonly int[] Distinct;   // ascending
 
-        public RowPlan(GGUFModel model, GGUFTensorInfo tensor, int[] rows)
+        public RowPlan(GGUFModel model, GGUFTensorInfo tensor, int[] rows, bool read = true)
         {
-            _tensor = tensor; _rows = rows;
+            _model = model; _tensor = tensor; _rows = rows;
             _rowLen = (int)tensor.Dimensions[0];
             _rowBytes = (int)GGMLTypes.TypeSize(tensor.Type, _rowLen);
             _base = model.GetTensorDataOffset(tensor);
@@ -285,8 +296,17 @@ public class GGUFModel
             long have = tensor.Dimensions.Length > 1 ? tensor.Dimensions[1] : 1;
             if (n > 0 && (Distinct[0] < 0 || Distinct[^1] >= have))
                 throw new ArgumentOutOfRangeException(nameof(rows), $"rows {Distinct[0]}..{Distinct[^1]} of tensor '{tensor.Name}', which has {have}.");
-            _bytes = new byte[(long)n * _rowBytes];
+            _bytes = read ? new byte[(long)n * _rowBytes] : Array.Empty<byte>();
         }
+        // a tensor lies in one file, whole
+        private FileStream? LocalFile(out long first) { first = _base; var file = _model.FileStreamAt(ref first); return MappedRows.Serves(file) ? file : null; }
+        /// <summary>All rows through a mapping of the file; false when there are few, the source is not a file, or it cannot be read this way.</summary>
+        public bool ReadMapped()
+        {
+            if (Distinct.Length < MappedRows.Least || LocalFile(out long first) is not { } file) return false;
+            return MappedRows.Read(file.SafeFileHandle, first, Distinct, _rowBytes, _bytes);
+        }
+        public void PrefetchMapped() { if (Distinct.Length > 0 && LocalFile(out long first) is { } file) MappedRows.Prefetch(file.SafeFileHandle, first, Distinct, _rowBytes); }
         public long Offset(int i) => _base + (long)Distinct[i] * _rowBytes;
         /// <summary>All rows in one call of <paramref name="source"/>; false when there is none or it cannot (any more).</summary>
         public async Task<bool> ReadAtOnceAsync(Hub.IRangeReadStream? source, CancellationToken ct)
@@ -304,8 +324,10 @@ public class GGUFModel
         public float[] Decode()
         {
             var result = new float[(long)_rows.Length * _rowLen];
-            for (int i = 0; i < _rows.Length; i++)
-                DecodeRow(_tensor, _bytes, Array.BinarySearch(Distinct, _rows[i]) * _rowBytes, _rowLen).CopyTo(result, (long)i * _rowLen);
+            MappedRows.InPieces(_rows.Length, (from, to) =>
+            {
+                for (int i = from; i < to; i++) DecodeRow(_tensor, _bytes, Array.BinarySearch(Distinct, _rows[i]) * _rowBytes, _rowLen).CopyTo(result, (long)i * _rowLen);
+            });
             return result;
         }
     }

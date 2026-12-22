@@ -85,6 +85,7 @@ public sealed class PleEmbedSource
     public int[] Rows(ReadOnlySpan<int> tokens, int pastLen)
     {
         int end = pastLen + tokens.Length;
+        Volatile.Write(ref _reached, pastLen);
         if (end > _history.Length) Array.Resize(ref _history, Math.Max(end, _history.Length * 2));
         tokens.CopyTo(_history.AsSpan(pastLen));
         var rows = new int[tokens.Length * Heads];
@@ -127,6 +128,38 @@ public sealed class PleEmbedSource
         var rows = Rows(tokens, pastLen);
         return Place(rows, await _model.GetTensorRowsFloat32Async(_table, Stored(rows)).ConfigureAwait(false));
     }
+
+    /// <summary>
+    /// A prompt that runs in parts of <paramref name="part"/> tokens is about to start: has the system read the rows of all its parts into the file cache while the first ones run, so only the first waits for
+    /// the disk. At most 8 parts ahead of the one that runs. Dispose = the prompt is over: no part is
+    /// started any more, and the one that is being read is waited for, so nothing holds the file afterwards. Null when the model's file cannot be read this way.
+    /// </summary>
+    public IAsyncDisposable? ReadAhead(int[] tokens, int pastLen, int part)
+    {
+        if (!CanReadAhead) return null;
+        var rows = Stored(Rows(tokens, pastLen));
+        var stop = new CancellationTokenSource(); var over = stop.Token;
+        _reached = pastLen;
+        var reads = Task.Run(async () =>
+        {
+            try
+            {
+                for (int at = 0; at < tokens.Length && !over.IsCancellationRequested; at += part)
+                {
+                    while (pastLen + at > Volatile.Read(ref _reached) + 8L * part) await Task.Delay(10, over).ConfigureAwait(false);
+                    _model.PrefetchTensorRows(_table, rows[(at * Heads)..(Math.Min(at + part, tokens.Length) * Heads)]);
+                }
+            }
+            catch { }   // only a head start: the part that needs the rows reads them itself, and reports what goes wrong
+        });
+        return new Over(stop, reads);
+    }
+
+    /// <summary>Whether <see cref="ReadAhead"/> does anything with this model's file.</summary>
+    public bool CanReadAhead => _model.CanPrefetchRows(_table);
+
+    private int _reached;   // the position of the last tokens asked for
+    private sealed class Over(CancellationTokenSource stop, Task reads) : IAsyncDisposable { public async ValueTask DisposeAsync() { stop.Cancel(); await reads.ConfigureAwait(false); } }
 
     private int[] Stored(int[] rows) => _paired ? Array.ConvertAll(rows, r => r >> 1) : rows;
 
