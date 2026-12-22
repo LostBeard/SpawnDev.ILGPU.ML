@@ -133,6 +133,7 @@ if (args.Length >= 3 && args[0] == "GGUFTOP")
 //     [profile = where a decode step goes, instead of the comparison; with prefill = where the file's last prompt goes] [profile ab=<Class>.<Field> = a public static bool of the library, off against on, in turns]
 //     [dump=<path prefix>: the logits after each prompt and after its last fed token as raw fp32, <prefix><case name>.prompt|last.f32, for a comparison over the whole vocabulary]
 //     [trace=<path prefix>: of every decoded token the input of each MoE block, <prefix>moe-inputs.npy fp16 [tokens, blocks, n_embd], and its experts, <prefix>experts.npy int16 [tokens, blocks, k]]
+//     [chunk=<tokens>: a longer prompt runs in parts of that many; without it as the library chooses]
 //     [cache=<MB> of device memory for the experts of a mixture-of-experts model; without it the library chooses]
 if (args.Length >= 3 && args[0] == "GGUFFORCED")
 {
@@ -159,7 +160,10 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
     {
         Console.WriteLine($"# {acc.Name} ({acc.AcceleratorType}), K/V {precision}, card memory before the load {await Peak()}");
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        using var session = await InferenceSession.CreateFromGGUFFileAsync(acc, args[1], expertCacheBytes: expertBytes, lastPositionLogits: !self);
+        int longest = JsonDocument.Parse(File.ReadAllText(args[2])).RootElement.EnumerateArray().Max(e => e.GetProperty("prompt").GetArrayLength() + e.GetProperty("tokens").GetArrayLength());
+        int context = Math.Max(1024, (longest + 1023) / 1024 * 1024);
+        using var session = await InferenceSession.CreateFromGGUFFileAsync(acc, args[1], expertCacheBytes: expertBytes, lastPositionLogits: !self, contextTokens: context, kvPrecision: precision);
+        if (args.FirstOrDefault(a => a.StartsWith("chunk=")) is string parts) session.PromptChunk = int.Parse(parts[6..]);
         long hits = 0, misses = 0;
         string Experts()   // hits and misses since the last call
         {
@@ -170,8 +174,7 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
         Console.WriteLine($"# load {sw.Elapsed.TotalSeconds:F1} s, peak {await Peak()}");
         var gguf = session.GgufModel!;
         var (kvHeads, headDims) = SpawnDev.ILGPU.ML.GGUF.GGUFGraphBuilder.GetKvCacheGeometry(gguf);
-        int longest = JsonDocument.Parse(File.ReadAllText(args[2])).RootElement.EnumerateArray().Max(e => e.GetProperty("prompt").GetArrayLength() + e.GetProperty("tokens").GetArrayLength());
-        using var kv = new SpawnDev.ILGPU.ML.Kernels.GGUFDecodeKVCache(acc, kvHeads, headDims, maxSeqLen: Math.Max(1024, (longest + 1023) / 1024 * 1024), precision: precision);
+        using var kv = new SpawnDev.ILGPU.ML.Kernels.GGUFDecodeKVCache(acc, kvHeads, headDims, maxSeqLen: context, precision: precision);
         session.EnableGGUFDecode(kv);
         var tok = SpawnDev.ILGPU.ML.Preprocessing.SentencePieceTokenizer.FromGGUF(gguf)!;
         long ranAt = 0, waitedAt = 0;   // when the last step's run returned, and when the device was done with it
