@@ -47,11 +47,18 @@ public class MoEKernels
         ArrayView1D<float, Stride1D.Dense> output,
         float alpha, float limit)
     {
-        float xg = MathF.Min(gate[idx], limit);
-        float yu = MathF.Max(-limit, MathF.Min(up[idx], limit));
-        float glu = xg / (1f + MathF.Exp(alpha * (-xg)));
-        output[idx] = glu * (yu + 1f);
+        output[idx] = SwiGluOaiOf(gate[idx], up[idx], alpha, limit);
     }
+
+    /// <summary>One value of <see cref="SwiGluOai"/>.</summary>
+    internal static float SwiGluOaiOf(float gate, float up, float alpha, float limit)
+    {
+        float xg = MathF.Min(gate, limit);
+        float yu = MathF.Max(-limit, MathF.Min(up, limit));
+        float glu = xg / (1f + MathF.Exp(alpha * (-xg)));
+        return glu * (yu + 1f);
+    }
+
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, int, int, int, int>? _combineRows;
 

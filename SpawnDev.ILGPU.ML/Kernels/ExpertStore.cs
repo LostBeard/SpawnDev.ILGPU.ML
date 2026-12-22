@@ -242,11 +242,18 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
 
     /// <summary>Expert <paramref name="expert"/>'s bytes of tensor <paramref name="tensorName"/> on the device, padded to whole 32-bit words (the kernels read words); throws when <see cref="EnsureResident"/> did not put it there.</summary>
     public ArrayView1D<byte, Stride1D.Dense> View(string tensorName, int expert)
+        => Pool.SubView(OffsetOf(tensorName, expert), (_parts[tensorName].Bytes + 3) & ~3L);
+
+    /// <summary>All slots: what a kernel binds that reads several experts, each at its <see cref="OffsetOf"/>.</summary>
+    public ArrayView1D<byte, Stride1D.Dense> Pool => (_pool ?? throw new InvalidOperationException("the store is not open")).View;
+
+    /// <summary>Where <see cref="View"/> begins in <see cref="Pool"/>, a multiple of 256; throws when the expert is not on the device.</summary>
+    public long OffsetOf(string tensorName, int expert)
     {
         var part = _parts[tensorName];
         int slot = _policy?.SlotOf(part.Block, expert) ?? -1;
         if (slot < 0) throw new InvalidOperationException($"'{tensorName}': expert {expert} is not on the device (EnsureResident comes first)");
-        return _pool!.View.SubView(slot * SlotBytes + part.Offset, (part.Bytes + 3) & ~3L);
+        return slot * SlotBytes + part.Offset;
     }
 
     /// <summary>The model goes through <paramref name="tokens"/> tokens (1 for a decode step): the clock of the eviction policy.</summary>

@@ -70,9 +70,14 @@ public class ActivationKernels
     private static void SwiGLUImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> gate,
         ArrayView1D<float, Stride1D.Dense> up, ArrayView1D<float, Stride1D.Dense> outp)
     {
-        float g = gate[idx];
+        outp[idx] = SwiGluOf(gate[idx], up[idx]);
+    }
+
+    /// <summary>silu(gate) * up.</summary>
+    internal static float SwiGluOf(float g, float up)
+    {
         float sig = g > 80f ? 1f : (g < -80f ? 0f : 1f / (1f + MathF.Exp(-g)));
-        outp[idx] = (g * sig) * up[idx];
+        return (g * sig) * up;
     }
 
     /// <summary>LeakyReLU: max(alpha*x, x). Alpha passed via int buffer (as float bits).</summary>

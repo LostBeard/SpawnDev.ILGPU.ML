@@ -94,13 +94,12 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
     }
 
     /// <summary>Called by the registry that owns this operator.</summary>
-    public void Dispose() { _readback?.Dispose(); _readback = null; }
+    public void Dispose() { _readback?.Dispose(); _readback = null; _plan?.Dispose(); _plan = null; }
 
     // Synchronous path (CPU/CUDA/OpenCL): sync GPU->CPU readback of the tiny router logits.
     public void Execute(OnnxOpContext ctx)
     {
         var d = ReadDims(ctx);
-        reg.ElementWise.Fill(ctx.Outputs[0].Data, d.T * d.NEmbd, 0f);
         var logits = BuildLogits(ctx, d);
         var host = new float[d.T * d.NExpert];
         CopyLogitsToReadback(logits, host.Length).View.SubView(0, host.Length).CopyToCPU(host);
@@ -113,7 +112,6 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
     public async Task ExecuteAsync(OnnxOpContext ctx)
     {
         var d = ReadDims(ctx);
-        reg.ElementWise.Fill(ctx.Outputs[0].Data, d.T * d.NEmbd, 0f);
         var logits = BuildLogits(ctx, d);
         var host = await CopyLogitsToReadback(logits, d.T * d.NExpert).CopyToHostAsync<float>(0, d.T * d.NExpert).ConfigureAwait(false);
         ctx.Pool.Return(logits);
@@ -137,19 +135,17 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
             sel.AsSpan(t * k, k).Sort(w.AsSpan(t * k, k));
         }
 
+        if (T == 1 && RunOneToken(ctx, d, sel, w)) return;
+        reg.ElementWise.Fill(ctx.Outputs[0].Data, T * nEmbd, 0f);
+
         // expert e's rows are first[e] .. first[e + 1], in token order
         var first = new int[d.NExpert + 1];
         foreach (int e in sel) first[e + 1]++;
         for (int e = 0; e < d.NExpert; e++) first[e + 1] += first[e];
 
         // Experts that are not all on the device: a batch may need at most as many of them as the store has slots.
-        var store = reg.Experts;
-        int block = -1;
-        if (store != null)
-            foreach (int input in ExpertStore.ExpertInputs)
-                if (store.TryGetBlock(ctx.InputNames[input], out block)) break;
-        if (block < 0) store = null;
-        else if (block == 0) store!.NextToken(T);
+        var store = StoreOf(ctx, out int block);
+        if (block == 0) store!.NextToken(T);
         int maxExperts = store?.Slots ?? d.NExpert;
 
         // batches of whole experts (an expert has at most T rows, so it always fits)
@@ -247,6 +243,96 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
             pool.Return(planBuf); if (xRows != null) pool.Return(xRows);
             pool.Return(gate); pool.Return(up); pool.Return(act); pool.Return(down);
         }
+    }
+
+    /// <summary>The store that holds this node's experts and the node's block in it; null (block -1) when they are all on the device.</summary>
+    private ExpertStore? StoreOf(OnnxOpContext ctx, out int block)
+    {
+        block = -1;
+        if (reg.Experts is { } store)
+            foreach (int input in ExpertStore.ExpertInputs)
+                if (store.TryGetBlock(ctx.InputNames[input], out block)) return store;
+        return null;
+    }
+
+    // One token's plan (FusedDequantMatMul.ExpertsGateUp), kept between calls. The upload is queued, not waited for, so the host array must not change
+    // until it ran: it is written only after the router readback, which waits for everything queued before it - the previous block's upload too.
+    private MemoryBuffer1D<int, Stride1D.Dense>? _plan;
+    private int[] _planHost = Array.Empty<int>();
+
+    private static readonly int[] ExpertBiases = { 4, 6, 8 };
+
+    /// <summary>How the last token's experts ran: "one-launch" (<see cref="FusedDequantMatMul.ExpertsGateUp"/>) or "per-expert". Tests check their route was taken.</summary>
+    internal string LastRoute { get; private set; } = "";
+
+    /// <summary>
+    /// A decode step: all picked experts in two launches, when the three expert tensors are of types <see cref="FusedDequantMatMul.SupportsExperts"/> takes
+    /// and have no biases. False: nothing was run, the caller takes the general path.
+    /// </summary>
+    private bool RunOneToken(OnnxOpContext ctx, in Dims d, int[] sel, float[] w)
+    {
+        LastRoute = "per-expert";
+        int E = d.TopK, nEmbd = d.NEmbd, nFf = d.NFf;
+        foreach (int bias in ExpertBiases) if (bias < ctx.Inputs.Length && ctx.Inputs[bias] != null) return false;
+        if (!ExpertType(ctx, 3, out var type) || !ExpertType(ctx, 5, out var upType) || !ExpertType(ctx, 7, out var downType) || upType != type
+            || !reg.FusedDequant.SupportsExperts(type, downType, nEmbd, nFf)) return false;
+        var x = ctx.Inputs[0].Data;
+        if (!Aligned16(x)) return false;
+
+        var store = StoreOf(ctx, out int block);
+        // gate, up and down: the view a kernel binds and the bytes from one expert to the next (in the store every expert has its own place)
+        ArrayView1D<byte, Stride1D.Dense> gate, up, down;
+        long gateStep = GGMLTypes.TypeSize(type, (long)nEmbd * nFf), downStep = GGMLTypes.TypeSize(downType, (long)nEmbd * nFf);
+        if (store != null)
+        {
+            foreach (int input in ExpertStore.ExpertInputs) if (!store.Contains(ctx.InputNames[input])) return false;      // one of the three resident: general path
+            gate = up = down = store.Pool;
+        }
+        else
+        {
+            gate = ctx.QuantizedWeights![ctx.InputNames[3]]; up = ctx.QuantizedWeights[ctx.InputNames[5]]; down = ctx.QuantizedWeights[ctx.InputNames[7]];
+            if (gateStep % FusedDequantMatMul.ExpertUnit != 0 || downStep % FusedDequantMatMul.ExpertUnit != 0 || !Aligned16(up) || !Aligned16(down)) return false;
+        }
+        if (!Aligned16(gate)) return false;
+
+        if (store != null)
+        {
+            if (block == 0) store.NextToken();
+            store.EnsureResident(block, sel);
+        }
+        int n = E * FusedDequantMatMul.ExpertPlanInts;
+        if (_planHost.Length < n) { _plan?.Dispose(); _plan = null; _plan = reg.Accelerator.Allocate1D<int>(n); _planHost = GC.AllocateArray<int>(n, pinned: true); }
+        for (int i = 0; i < E; i++)
+        {
+            long At(int input, long step) => (store != null ? store.OffsetOf(ctx.InputNames[input], sel[i]) : sel[i] * step) / FusedDequantMatMul.ExpertUnit;
+            _planHost[i] = checked((int)At(3, gateStep)); _planHost[E + i] = checked((int)At(5, gateStep)); _planHost[2 * E + i] = checked((int)At(7, downStep));
+            _planHost[3 * E + i] = BitConverter.SingleToInt32Bits(w[i] * d.WScale);
+        }
+        var plan = _plan!.View.SubView(0, n);
+        plan.BaseView.CopyFromCPUUnsafeAsync(ref _planHost[0], n);
+
+        var act = ctx.Pool.Rent(new[] { E, nFf }, "_moe_act");
+        try
+        {
+            reg.FusedDequant.ExpertsGateUp(x, gate, store != null ? null : up, plan, act.Data, E, nEmbd, nFf, type, d.PlainSilu, d.Alpha, d.Limit);
+            reg.FusedDequant.ExpertsDown(act.Data, down, plan, ctx.Outputs[0].Data, E, nFf, nEmbd, downType);
+        }
+        finally { ctx.Pool.Return(act); }
+        LastRoute = "one-launch";
+        return true;
+    }
+
+    private static bool Aligned16<T>(ArrayView1D<T, Stride1D.Dense> view) where T : unmanaged => (((IContiguousArrayView)view.BaseView).IndexInBytes & 15) == 0;
+
+    /// <summary>The GGML type of expert input <paramref name="input"/>; false when it is not quantized.</summary>
+    private bool ExpertType(OnnxOpContext ctx, int input, out GGMLType type)
+    {
+        type = default;
+        if (input >= ctx.InputNames.Length) return false;
+        string name = ctx.InputNames[input];
+        if (reg.Experts?.Contains(name) != true && ctx.QuantizedWeights?.ContainsKey(name) != true) return false;
+        var types = reg.QuantizedWeightTypes ?? ctx.Registry?.QuantizedWeightTypes;
+        return types != null && types.TryGetValue(name, out type);
     }
 
     /// <summary>The sel.Length largest logits, largest first (equal ones: the lower index first), then the softmax over them. One pass over the logits: this
