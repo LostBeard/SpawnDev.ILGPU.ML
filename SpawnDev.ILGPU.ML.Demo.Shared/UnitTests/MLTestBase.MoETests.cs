@@ -282,7 +282,11 @@ public abstract partial class MLTestBase
         bool grouped = accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm) && accelerator.MaxGroupSize.X >= 256;
         int nEmbd = 512, nFf = 256, nExpert = cpu ? 4 : 7, topK = cpu ? 2 : 3, T = cpu ? 12 : 70, matrix = nEmbd * nFf;
         const float wScale = 1.25f;
+        // a card with sm_80 tensor cores runs the Turing kernels too: no other test machine would notice a mistake in them
+        bool sm80 = CudaCaps.TensorCores(accelerator), tensorCores = sm80 || CudaCaps.TuringTensorCores(accelerator), forceSaved = FusedDequantMatMul.ForceSm75Mma;
         var report = new List<string>();
+        try
+        {
         foreach (var (gateType, downType) in new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType.Q5_K, GGMLType.Q5_K), (GGMLType.Q6_K, GGMLType.Q4_K), (GGMLType.Q8_0, GGMLType.Q8_0) })
         {
             var rng = new Random(950 + (int)gateType);
@@ -326,8 +330,10 @@ public abstract partial class MLTestBase
             using var xBuf = accelerator.Allocate1D(x); using var routerBuf = accelerator.Allocate1D(router); using var biasBuf = accelerator.Allocate1D(bias);
             using var outBuf = accelerator.Allocate1D<float>(T * nEmbd); using var none = accelerator.Allocate1D<float>(4);
             using var gateBuf = AllocatePadded(accelerator, file["gate_exps"]); using var upBuf = AllocatePadded(accelerator, file["up_exps"]); using var downBuf = AllocatePadded(accelerator, file["down_exps"]);
+            foreach (bool turing in sm80 && gateType != GGMLType.Q8_0 ? new[] { false, true } : new[] { !sm80 })
             foreach (bool stored in new[] { false, true })
             {
+                FusedDequantMatMul.ForceSm75Mma = turing;
                 using var registry = new OperatorRegistry(accelerator) { QuantizedWeightTypes = new Dictionary<string, GGMLType> { ["gate_exps"] = gateType, ["up_exps"] = gateType, ["down_exps"] = downType } };
                 int slots = nExpert - 3 < topK ? topK : nExpert - 3;
                 using var store = stored ? new ExpertStore(accelerator, 1, nExpert) : null;
@@ -360,6 +366,8 @@ public abstract partial class MLTestBase
                         string route = grouped ? "expert-rows" : "per-expert", what = $"{gateType} / {downType}, {(stored ? "store" : "resident")}, run {run}";
                         if (moe.LastRoute != route) throw new Exception($"{what}: ran {moe.LastRoute}, expected {route}");
                         string kernel = registry.FusedDequant.LastGemmKernel;
+                        string wanted = tensorCores && downType != GGMLType.Q8_0 ? $"experts-mma-{downType}{(turing ? "-sm75" : "")}" : $"experts-tiled-{downType}";
+                        if (grouped && kernel != wanted) throw new Exception($"{what}: the down product ran {kernel}, expected {wanted}");
                         // the tensor cores multiply 16-bit floats: inputs and weights rounded to 11 bits each
                         double tolerance = kernel.Contains("mma") ? 1e-3 : 1e-5;
                         for (int i = 0; i < got.Length; i++)
@@ -374,6 +382,8 @@ public abstract partial class MLTestBase
                 finally { await accelerator.SynchronizeAsync(); pool.Dispose(); }
             }
         }
+        }
+        finally { FusedDequantMatMul.ForceSm75Mma = forceSaved; }
         Console.WriteLine("[MoEPromptRows] " + string.Join(", ", report));
     });
 
