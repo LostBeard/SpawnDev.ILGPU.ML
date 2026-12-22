@@ -96,13 +96,14 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
 
     /// <summary>
     /// Device memory an automatic load leaves free beside the weights and the expert pool, for contexts of up to <paramref name="contextTokens"/>: the K/V store in <paramref name="kv"/>, the state of the
-    /// recurrent and sparse-attention blocks, the scratch of a run of <see cref="PromptChunk"/> rows, and a rest of 1/32 of the device (at most 512 MB). The rest matters: once the memory a card
-    /// REPORTS as free is gone, Windows moves buffers out and in. RTX 2060, 12 GB, Qwen4-35B: 43-54 ms a token with 0.6 GB of it left, 119-135 ms with none.
+    /// recurrent and sparse-attention blocks, the scratch of a run of <see cref="PromptChunk"/> rows, and a rest of 1/16 of the device (at most 1 GB). The rest matters: Windows starts to move
+    /// buffers out and in while a card still reports free memory. RTX 2060, 12 GB, Qwen4-35B: 42-45 ms a token with 513 MB reported free, 161 with 421; it began near 490 MB, and it comes from one token to
+    /// the next. 360 MB less for experts cost nothing measurable (43.4 ms a token against 44.6).
     /// </summary>
     internal static long ReserveBytes(Accelerator accelerator, ModelGraph graph, GGUFModel model, int contextTokens, KVCachePrecision kv, out long kvBytes)
     {
         kvBytes = 0;
-        long bytes = Math.Min(accelerator.MemorySize / 32, 512L << 20) + (64L << 20);          // the rest, and what a run of one token takes
+        long bytes = Math.Min(accelerator.MemorySize / 16, 1L << 30) + (64L << 20);          // the rest, and what a run of one token takes
         var (heads, dims) = GGUFGraphBuilder.GetKvCacheGeometry(model);
         long widest = 0;
         for (int l = 0; l < heads.Length; l++)

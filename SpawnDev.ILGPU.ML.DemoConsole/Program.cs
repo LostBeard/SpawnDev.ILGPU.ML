@@ -180,6 +180,7 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
         var (kvHeads, headDims) = SpawnDev.ILGPU.ML.GGUF.GGUFGraphBuilder.GetKvCacheGeometry(gguf);
         using var kv = new SpawnDev.ILGPU.ML.Kernels.GGUFDecodeKVCache(acc, kvHeads, headDims, maxSeqLen: context, precision: precision);
         session.EnableGGUFDecode(kv);
+        session.OutputsLiveUntilNextRun = true;   // a run's logits go back to the pool with the next run; without it every step keeps 1 MB of the card
         var tok = SpawnDev.ILGPU.ML.Preprocessing.SentencePieceTokenizer.FromGGUF(gguf)!;
         long ranAt = 0, waitedAt = 0;   // when the last step's run returned, and when the device was done with it
         async Task<float[]> Step(int[] ids)
@@ -195,25 +196,46 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
             waitedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             return last.GetAsArray1D();
         }
+        if (args.FirstOrDefault(a => a.StartsWith("grow="))?[5..] is string grow)   // does a long chat take more and more device memory? so many decoded tokens of the text, one at a time
+        {
+            var ids = tok.Encode(File.ReadAllText(text![..text!.LastIndexOf(':')]))[..textTokens]; int prefix = 100, count = int.Parse(grow);
+            await Step(ids[..prefix]); acc.TryGetFreeMemory(out long start);
+            for (int i = 0; i < count; i++)
+            {
+                sw.Restart(); await Step(new[] { ids[prefix + i] });
+                if ((i + 1) % 100 != 0) continue;
+                acc.TryGetFreeMemory(out long free);
+                Console.WriteLine($"  after {i + 1,5} tokens: {(start - free) / 1048576.0,7:F1} MB more than after the prompt, {sw.Elapsed.TotalMilliseconds:F1} ms the last token");
+            }
+            return 0;
+        }
         if (args.FirstOrDefault(a => a.StartsWith("group="))?[6..] is string groups)   // what a step with several tokens costs (speculative decoding): the text's tokens in groups of each size in turn, no token twice
         {
             var sizes = groups.Split(',').Select(int.Parse).ToArray(); const int prefix = 400, share = 24;
             var ids = tok.Encode(File.ReadAllText(text![..text!.LastIndexOf(':')]))[..textTokens];
             session.ResetGGUFDecode(); await Step(ids[..prefix]); Experts();
-            var ms = sizes.ToDictionary(m => m, _ => new List<double>()); var missed = sizes.ToDictionary(m => m, _ => 0L); int at = prefix;
+            var ms = sizes.ToDictionary(m => m, _ => new List<double>()); var missed = sizes.ToDictionary(m => m, _ => 0L); int at = prefix; Dictionary<int, List<double>> first = sizes.ToDictionary(m => m, _ => new List<double>()), second = sizes.ToDictionary(m => m, _ => new List<double>());
             for (int round = 0; at + sizes.Length * share <= ids.Length; round++)
+            {
+                if (round > 1)
+                {
+                    acc.TryGetFreeMemory(out long free);
+                    Console.WriteLine($"  round {round - 1}, up to token {at,5}: ms a step {string.Join(" / ", sizes.Select(m => ms[m].TakeLast(share / m).Average().ToString("F0")))}; {free >> 20} MB free on the card, {GC.CollectionCount(2)} full collections, {GC.GetTotalPauseDuration().TotalMilliseconds:F0} ms of pauses");
+                }
                 foreach (int m in sizes)
                     for (int done = 0; done + m <= share; done += m, at += m)
                     {
                         long before = session.Experts?.Misses ?? 0;
                         sw.Restart(); await Step(ids[at..(at + m)]);
                         if (round == 0) continue;                       // compiles
+                        if (done == 0) first[m].Add(sw.Elapsed.TotalMilliseconds); else if (done == m) second[m].Add(sw.Elapsed.TotalMilliseconds);
                         ms[m].Add(sw.Elapsed.TotalMilliseconds); missed[m] += (session.Experts?.Misses ?? 0) - before;
                     }
+            }
             foreach (int m in sizes)
             {
                 var t = ms[m].Order().ToArray();
-                Console.WriteLine($"{m} tokens a step: {t.Length,4} steps, median {t[t.Length / 2],6:F1} ms, mean {t.Average(),6:F1} ms = {t.Average() / m,5:F1} a token, {missed[m] / (double)t.Length,6:F1} misses a step");
+                Console.WriteLine($"{m} tokens a step: {t.Length,4} steps, median {t[t.Length / 2],6:F1} ms, mean {t.Average(),6:F1} ms = {t.Average() / m,5:F1} a token, {missed[m] / (double)t.Length,6:F1} misses a step; right after a step of another size {first[m].Average():F0} ms, the one after it {second[m].Average():F0}");
             }
             return 0;
         }
