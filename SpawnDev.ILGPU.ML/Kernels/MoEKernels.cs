@@ -52,4 +52,31 @@ public class MoEKernels
         float glu = xg / (1f + MathF.Exp(alpha * (-xg)));
         output[idx] = glu * (yu + 1f);
     }
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+        ArrayView1D<float, Stride1D.Dense>, int, int, int, int>? _combineRows;
+
+    /// <summary>
+    /// output[t, :] += the sum of w_j * rows[row_j, :] over the rows that belong to token t: the weighted combine of a batch of experts, which ran on
+    /// their tokens' rows back to back. output is [tokens, n], rows [.., n]. The lists are in <paramref name="plan"/> (whole numbers stored as floats, so
+    /// one pooled buffer holds the operator's whole plan): at <paramref name="startsAt"/> tokens + 1 list starts, at <paramref name="rowsAt"/> the row
+    /// numbers, at <paramref name="weightsAt"/> their weights. A thread writes only its own element, so every backend runs this same kernel.
+    /// </summary>
+    public void CombineRows(ArrayView1D<float, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> rows,
+        ArrayView1D<float, Stride1D.Dense> output, int tokens, int n, int startsAt, int rowsAt, int weightsAt)
+    {
+        _combineRows ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+            ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(CombineRowsImpl);
+        _combineRows(tokens * n, plan, rows, output, n, startsAt, rowsAt, weightsAt);
+    }
+
+    private static void CombineRowsImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> rows,
+        ArrayView1D<float, Stride1D.Dense> output, int n, int startsAt, int rowsAt, int weightsAt)
+    {
+        int t = i / n, d = i % n;
+        int from = (int)plan[startsAt + t], to = (int)plan[startsAt + t + 1];
+        float acc = output[i];
+        for (int j = from; j < to; j++)
+            acc = float.MultiplyAddEstimate(plan[weightsAt + j], rows[(int)plan[rowsAt + j] * n + d], acc);
+        output[i] = acc;
+    }
 }

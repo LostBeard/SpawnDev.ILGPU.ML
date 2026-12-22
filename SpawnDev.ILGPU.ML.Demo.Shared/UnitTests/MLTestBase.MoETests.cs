@@ -108,9 +108,22 @@ public abstract partial class MLTestBase
     });
 
     [TestMethod]
-    public Task MoE_GptOss_MatchesCpuReference() => RunTest(async accelerator =>
+    public Task MoE_GptOss_MatchesCpuReference() => RunTest(accelerator => RunMoEAgainstCpuReference(accelerator, nEmbd: 8, nFf: 16, nExpert: 4, topK: 2, T: 3, batchRows: 2048));
+
+    /// <summary>
+    /// The operator runs an expert once for all the tokens that picked it, in batches of at most BatchRows (token, expert) rows. 40 tokens x top 3 = 120 rows
+    /// in batches of 48: expert 0 is picked by every token, expert 5 by none, and a token's three experts land in different batches.
+    /// </summary>
+    [TestMethod]
+    public Task MoE_GroupedRows_SeveralBatches_MatchCpuReference() => RunTest(accelerator => RunMoEAgainstCpuReference(accelerator, nEmbd: 32, nFf: 48, nExpert: 6, topK: 3, T: 40, batchRows: 48,
+        routerBias: e => e == 0 ? 50f : e == 5 ? -50f : 0f));
+
+    /// <summary>One decoded token: every picked expert reads the same row (no gather), also when the rows do not fit in one batch.</summary>
+    [TestMethod]
+    public Task MoE_OneToken_MatchesCpuReference() => RunTest(accelerator => RunMoEAgainstCpuReference(accelerator, nEmbd: 32, nFf: 48, nExpert: 6, topK: 4, T: 1, batchRows: 3));
+
+    private static async Task RunMoEAgainstCpuReference(Accelerator accelerator, int nEmbd, int nFf, int nExpert, int topK, int T, int batchRows, Func<int, float>? routerBias = null)
     {
-        int nEmbd = 8, nFf = 16, nExpert = 4, topK = 2, T = 3;
         const float alpha = 1.702f, limit = 7.0f;
         var rng = new Random(71);
         float R() => (float)(rng.NextDouble() * 2 - 1);
@@ -126,8 +139,10 @@ public abstract partial class MLTestBase
         var downExpsB = new float[nEmbd * nExpert];        // [n_embd][n_expert] -> e slice at e*nEmbd
         foreach (var a in new[] { x, gateInp, gateInpB, gateExps, gateExpsB, upExps, upExpsB, downExps, downExpsB })
             for (int i = 0; i < a.Length; i++) a[i] = R();
+        if (routerBias != null) for (int e = 0; e < nExpert; e++) gateInpB[e] += routerBias(e);
 
         // ── CPU reference ──
+        var picks = new int[nExpert];
         static float SwiGluOai(float g, float u, float al, float lim)
         {
             float xg = MathF.Min(g, lim);
@@ -150,7 +165,7 @@ public abstract partial class MLTestBase
             {
                 int best = -1; float bv = float.NegativeInfinity;
                 for (int e = 0; e < nExpert; e++) if (!used[e] && logit[e] > bv) { bv = logit[e]; best = e; }
-                used[best] = true; sel[i] = best; w[i] = bv;
+                used[best] = true; sel[i] = best; w[i] = bv; picks[best]++;
             }
             float m = float.NegativeInfinity; for (int i = 0; i < topK; i++) m = MathF.Max(m, w[i]);
             float sum = 0f; for (int i = 0; i < topK; i++) { w[i] = MathF.Exp(w[i] - m); sum += w[i]; }
@@ -181,8 +196,12 @@ public abstract partial class MLTestBase
             }
         }
 
+        if (routerBias != null && (picks[0] != T || picks[nExpert - 1] != 0))
+            throw new Exception($"the test's routing is not what it claims: picks [{string.Join(", ", picks)}]");
+
         // ── GPU via MoEOperator ──
         var registry = new OperatorRegistry(accelerator);
+        using var moe = new MoEOperator(registry) { BatchRows = batchRows };
         using var xb = accelerator.Allocate1D(x);
         using var giB = accelerator.Allocate1D(gateInp);
         using var giBb = accelerator.Allocate1D(gateInpB);
@@ -223,15 +242,14 @@ public abstract partial class MLTestBase
             };
             // ExecuteAsync = the production (GraphExecutor.RunAsync) path: browser-safe router readback via
             // CopyToHostAsync (sync Execute's GetAsArray1D throws on WebGPU/WebGL/Wasm).
-            await new MoEOperator(registry).ExecuteAsync(ctx);
+            await moe.ExecuteAsync(ctx);
             await accelerator.SynchronizeAsync();
             var gpu = await outb.CopyToHostAsync<float>(0, T * nEmbd);
 
-            float maxErr = 0f;
-            for (int i = 0; i < expected.Length; i++) maxErr = MathF.Max(maxErr, MathF.Abs(gpu[i] - expected[i]));
-            if (maxErr > 2e-4f)
-                throw new Exception($"MoE gpt-oss vs CPU reference maxErr={maxErr:E3} (expected < 2e-4)");
+            for (int i = 0; i < expected.Length; i++)
+                if (!(MathF.Abs(gpu[i] - expected[i]) <= 2e-4f))      // a NaN fails too
+                    throw new Exception($"MoE vs CPU reference: token {i / nEmbd}, value {i % nEmbd} is {gpu[i]:G7}, expected {expected[i]:G7} (tolerance 2e-4; {T} tokens, top {topK} of {nExpert}, batches of {batchRows} rows)");
         }
         finally { pool.Dispose(); }
-    });
+    }
 }

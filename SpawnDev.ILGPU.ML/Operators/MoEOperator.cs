@@ -33,7 +33,7 @@ namespace SpawnDev.ILGPU.ML.Operators;
 /// quantized expert slice feeds straight in (reads [N][K], out[m,n]=Σ_k x[m,k]·W[n,k]). The router uses the
 /// identical [N=n_expert][K=n_embd] layout.
 /// </summary>
-public class MoEOperator(OperatorRegistry reg) : IOnnxOperator
+public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
 {
     public string OpType => "MoE";
 
@@ -72,18 +72,32 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator
         return logits;
     }
 
+    /// <summary>The most expert rows (one row = one token in one expert) computed before they are combined into the output; more rows run in several
+    /// batches, so a long prompt does not need tokens x top-k rows of scratch at once.</summary>
+    internal int BatchRows { get; init; } = 2048;
+
+    // The router logits' readback buffer, kept between calls: a model runs this once a block, and a decode step would otherwise allocate and free one
+    // for each. Replacing it is safe: its last copy was waited for.
+    private MemoryBuffer1D<float, Stride1D.Dense>? _readback;
+
+    private MemoryBuffer1D<float, Stride1D.Dense> CopyLogitsToReadback(Tensor logits, int count)
+    {
+        if (_readback == null || _readback.Length < count) { _readback?.Dispose(); _readback = null; _readback = reg.Accelerator.Allocate1D<float>(count); }
+        _readback.View.SubView(0, count).CopyFrom(logits.Data.SubView(0, count));
+        return _readback;
+    }
+
+    /// <summary>Called by the registry that owns this operator.</summary>
+    public void Dispose() { _readback?.Dispose(); _readback = null; }
+
     // Synchronous path (CPU/CUDA/OpenCL): sync GPU->CPU readback of the tiny router logits.
     public void Execute(OnnxOpContext ctx)
     {
         var d = ReadDims(ctx);
         reg.ElementWise.Fill(ctx.Outputs[0].Data, d.T * d.NEmbd, 0f);
         var logits = BuildLogits(ctx, d);
-        float[] host;
-        using (var rb = reg.Accelerator.Allocate1D<float>(d.T * d.NExpert))
-        {
-            rb.View.CopyFrom(logits.Data.SubView(0, d.T * d.NExpert));
-            host = rb.GetAsArray1D();
-        }
+        var host = new float[d.T * d.NExpert];
+        CopyLogitsToReadback(logits, host.Length).View.SubView(0, host.Length).CopyToCPU(host);
         ctx.Pool.Return(logits);
         RunExperts(ctx, d, host);
     }
@@ -95,82 +109,129 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator
         var d = ReadDims(ctx);
         reg.ElementWise.Fill(ctx.Outputs[0].Data, d.T * d.NEmbd, 0f);
         var logits = BuildLogits(ctx, d);
-        float[] host;
-        using (var rb = reg.Accelerator.Allocate1D<float>(d.T * d.NExpert))
-        {
-            rb.View.CopyFrom(logits.Data.SubView(0, d.T * d.NExpert));
-            host = await rb.CopyToHostAsync<float>(0, d.T * d.NExpert).ConfigureAwait(false);
-        }
+        var host = await CopyLogitsToReadback(logits, d.T * d.NExpert).CopyToHostAsync<float>(0, d.T * d.NExpert).ConfigureAwait(false);
         ctx.Pool.Return(logits);
         RunExperts(ctx, d, host);
     }
 
-    /// <summary>Host-side top-k + softmax-over-selected per token; GPU per-expert FFN; weighted combine.
-    /// No GPU readback here (routing weights already on host) - all expert work stays on the GPU.</summary>
+    /// <summary>
+    /// Host: top-k + softmax-over-selected for every token, then the (token, expert) pairs sorted by expert. Device: each expert runs ONCE, on all rows
+    /// that picked it (a prompt's 2,048 tokens x 8 picks are ~230 expert runs a block instead of 16,384), and one kernel adds a batch's rows into the
+    /// output with their weights. No readback here: the routing is on the host already.
+    /// </summary>
     private void RunExperts(OnnxOpContext ctx, in Dims d, float[] logitsHost)
     {
-        var pool = ctx.Pool;
-        var x = ctx.Inputs[0];
-        var outData = ctx.Outputs[0].Data;
+        int T = d.T, k = d.TopK, nEmbd = d.NEmbd, nFf = d.NFf, pairs = T * k;
+        var sel = new int[pairs]; var w = new float[pairs];
+        for (int t = 0; t < T; t++)
+            TopKSoftmax(logitsHost.AsSpan(t * d.NExpert, d.NExpert), sel.AsSpan(t * k, k), w.AsSpan(t * k, k));
 
-        var gateBuf = pool.Rent(new[] { 1, d.NFf }, "_moe_gate");
-        var upBuf = pool.Rent(new[] { 1, d.NFf }, "_moe_up");
-        var actBuf = pool.Rent(new[] { 1, d.NFf }, "_moe_act");
-        var downBuf = pool.Rent(new[] { 1, d.NEmbd }, "_moe_down");
-        var sel = new int[d.TopK];
-        var selW = new float[d.TopK];
+        // expert e's rows are first[e] .. first[e + 1], in token order
+        var first = new int[d.NExpert + 1];
+        foreach (int e in sel) first[e + 1]++;
+        for (int e = 0; e < d.NExpert; e++) first[e + 1] += first[e];
+
+        // batches of whole experts (an expert has at most T rows, so it always fits)
+        int maxRows = Math.Max(T, Math.Min(pairs, BatchRows)), batchRows = 0;
+        var batches = new List<(int From, int To)>();       // expert ranges
+        for (int from = 0; from < d.NExpert;)
+        {
+            int to = from + 1;
+            while (to < d.NExpert && first[to + 1] - first[from] <= maxRows) to++;
+            int rows = first[to] - first[from];
+            if (rows > 0) { batches.Add((from, to)); batchRows = Math.Max(batchRows, rows); }
+            from = to;
+        }
+
+        // the device's copy of the plan: the token of every row (the gather), then for each batch its lists by token (MoEKernels.CombineRows)
+        var plan = new float[pairs + batches.Count * (T + 1) + 2 * pairs];
+        var rowOf = new int[pairs];
+        var next = (int[])first.Clone();
+        for (int i = 0; i < pairs; i++) { int r = next[sel[i]]++; rowOf[i] = r; plan[r] = i / k; }
+        var lists = new (int Starts, int Rows, int Weights)[batches.Count];
+        int at = pairs;
+        for (int b = 0; b < batches.Count; b++)
+        {
+            int row0 = first[batches[b].From], rows = first[batches[b].To] - row0, count = 0;
+            lists[b] = (at, at + T + 1, at + T + 1 + rows);
+            for (int t = 0; t < T; t++)
+            {
+                plan[lists[b].Starts + t] = count;
+                for (int i = t * k; i < (t + 1) * k; i++)
+                {
+                    int r = rowOf[i] - row0;
+                    if (r < 0 || r >= rows) continue;       // this pick runs in another batch
+                    plan[lists[b].Rows + count] = r; plan[lists[b].Weights + count] = w[i] * d.WScale; count++;
+                }
+            }
+            plan[lists[b].Starts + T] = count;
+            at = lists[b].Weights + rows;
+        }
+
+        var pool = ctx.Pool;
+        var x = ctx.Inputs[0].Data; var output = ctx.Outputs[0].Data;
+        var planBuf = pool.Rent(new[] { plan.Length }, "_moe_plan");
+        var xRows = T == 1 ? null : pool.Rent(new[] { batchRows, nEmbd }, "_moe_x");      // one token: every expert reads the same row, x itself
+        var gate = pool.Rent(new[] { batchRows, nFf }, "_moe_gate");
+        var up = pool.Rent(new[] { batchRows, nFf }, "_moe_up");
+        var act = pool.Rent(new[] { batchRows, nFf }, "_moe_act");
+        var down = pool.Rent(new[] { batchRows, nEmbd }, "_moe_down");
         try
         {
-            for (int t = 0; t < d.T; t++)
+            var planView = planBuf.Data.SubView(0, plan.Length);
+            planView.CopyFromCPU(plan);
+            for (int b = 0; b < batches.Count; b++)
             {
-                TopKSoftmax(logitsHost, t * d.NExpert, d.NExpert, d.TopK, sel, selW);
-                var xt = x.Data.SubView((long)t * d.NEmbd, d.NEmbd);
-                var outT = outData.SubView((long)t * d.NEmbd, d.NEmbd);
-
-                for (int s = 0; s < d.TopK; s++)
+                var (from, to) = batches[b];
+                int row0 = first[from], rows = first[to] - row0;
+                if (xRows != null) reg.Gather.GatherAxis0Float(x, planView.SubView(row0, rows), xRows.Data, rows, nEmbd, T);
+                for (int e = from; e < to; e++)
                 {
-                    int e = sel[s];
-                    float w = selW[s] * d.WScale;
-
-                    ExpertLinear(ctx, xt, 3, d.NEmbd, d.NFf, 1, d.NEmbd, d.NFf, gateBuf.Data, e);
-                    AddExpertBias(ctx, 4, e, d.NFf, gateBuf.Data);
-                    ExpertLinear(ctx, xt, 5, d.NEmbd, d.NFf, 1, d.NEmbd, d.NFf, upBuf.Data, e);
-                    AddExpertBias(ctx, 6, e, d.NFf, upBuf.Data);
-
-                    // act "silu" (Qwen MoE: llama.cpp LLM_FFN_SILU): silu(gate) * up. Default: gpt-oss SwiGLU-OAI.
-                    if (d.PlainSilu) reg.Activations.SwiGLU(gateBuf.Data, upBuf.Data, actBuf.Data, d.NFf);
-                    else reg.MoE.SwiGluOai(gateBuf.Data, upBuf.Data, actBuf.Data, d.NFf, d.Alpha, d.Limit);
-
-                    ExpertLinear(ctx, actBuf.Data, 7, d.NFf, d.NEmbd, 1, d.NFf, d.NEmbd, downBuf.Data, e);
-                    AddExpertBias(ctx, 8, e, d.NEmbd, downBuf.Data);
-
-                    reg.ElementWise.ScaleInPlace(downBuf.Data, d.NEmbd, w);
-                    reg.ElementWise.AddInPlace(outT, downBuf.Data, d.NEmbd);
+                    int r = first[e] - row0, m = first[e + 1] - first[e];
+                    if (m == 0) continue;
+                    var xe = xRows == null ? x.SubView(0, nEmbd) : xRows.Data.SubView((long)r * nEmbd, (long)m * nEmbd);
+                    var g = gate.Data.SubView((long)r * nFf, (long)m * nFf); var u = up.Data.SubView((long)r * nFf, (long)m * nFf);
+                    ExpertLinear(ctx, xe, 3, nEmbd, nFf, m, nEmbd, nFf, g, e);
+                    AddExpertBias(ctx, 4, e, nFf, g, m);
+                    ExpertLinear(ctx, xe, 5, nEmbd, nFf, m, nEmbd, nFf, u, e);
+                    AddExpertBias(ctx, 6, e, nFf, u, m);
                 }
+                // act "silu" (Qwen MoE: llama.cpp LLM_FFN_SILU): silu(gate) * up. Default: gpt-oss SwiGLU-OAI.
+                if (d.PlainSilu) reg.Activations.SwiGLU(gate.Data, up.Data, act.Data, rows * nFf);
+                else reg.MoE.SwiGluOai(gate.Data, up.Data, act.Data, rows * nFf, d.Alpha, d.Limit);
+                for (int e = from; e < to; e++)
+                {
+                    int r = first[e] - row0, m = first[e + 1] - first[e];
+                    if (m == 0) continue;
+                    var y = down.Data.SubView((long)r * nEmbd, (long)m * nEmbd);
+                    ExpertLinear(ctx, act.Data.SubView((long)r * nFf, (long)m * nFf), 7, nFf, nEmbd, m, nFf, nEmbd, y, e);
+                    AddExpertBias(ctx, 8, e, nEmbd, y, m);
+                }
+                reg.MoE.CombineRows(planView, down.Data, output, T, nEmbd, lists[b].Starts, lists[b].Rows, lists[b].Weights);
             }
         }
         finally
         {
-            pool.Return(gateBuf); pool.Return(upBuf); pool.Return(actBuf); pool.Return(downBuf);
+            pool.Return(planBuf); if (xRows != null) pool.Return(xRows);
+            pool.Return(gate); pool.Return(up); pool.Return(act); pool.Return(down);
         }
     }
 
-    /// <summary>top-k of logits[off..off+n] by value (descending), then softmax over the selected k.</summary>
-    private static void TopKSoftmax(float[] logits, int off, int n, int k, int[] sel, float[] w)
+    /// <summary>The sel.Length largest logits, largest first (equal ones: the lower index first), then the softmax over them. One pass over the logits: this
+    /// runs for every token of a prompt in every block.</summary>
+    private static void TopKSoftmax(ReadOnlySpan<float> logits, Span<int> sel, Span<float> w)
     {
-        // simple partial selection (k is small: gpt-oss top-4 of 32)
-        var used = new bool[n];
-        for (int i = 0; i < k; i++)
+        int k = sel.Length, n = 0;
+        for (int j = 0; j < logits.Length; j++)
         {
-            int best = -1; float bestV = float.NegativeInfinity;
-            for (int j = 0; j < n; j++)
-                if (!used[j] && logits[off + j] > bestV) { bestV = logits[off + j]; best = j; }
-            used[best] = true; sel[i] = best; w[i] = bestV;
+            float v = logits[j];
+            if (float.IsNaN(v)) throw new InvalidOperationException($"MoE: the router's logit for expert {j} is NaN.");
+            if (n == k && !(v > w[k - 1])) continue;
+            int at = n < k ? n++ : k - 1;
+            for (; at > 0 && v > w[at - 1]; at--) { w[at] = w[at - 1]; sel[at] = sel[at - 1]; }
+            w[at] = v; sel[at] = j;
         }
-        // softmax over selected logits
-        float m = float.NegativeInfinity;
-        for (int i = 0; i < k; i++) m = MathF.Max(m, w[i]);
-        float sum = 0f;
+        float m = w[0], sum = 0f;
         for (int i = 0; i < k; i++) { w[i] = MathF.Exp(w[i] - m); sum += w[i]; }
         float inv = 1f / sum;
         for (int i = 0; i < k; i++) w[i] *= inv;
@@ -215,13 +276,13 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator
         ctx.Pool.Return(bT);
     }
 
-    /// <summary>data[1,len] += expert <paramref name="expertIdx"/>'s bias slice (input <paramref name="inputIdx"/>,
-    /// stored [len, n_expert] -> slice of length len at expertIdx*len). Skips when the bias input is absent.</summary>
+    /// <summary>data[rows,len] += expert <paramref name="expertIdx"/>'s bias slice (input <paramref name="inputIdx"/>,
+    /// stored [len, n_expert] -> slice of length len at expertIdx*len) on every row. Skips when the bias input is absent.</summary>
     private void AddExpertBias(OnnxOpContext ctx, int inputIdx, int expertIdx, int len,
-        ArrayView1D<float, Stride1D.Dense> data)
+        ArrayView1D<float, Stride1D.Dense> data, int rows)
     {
         if (inputIdx >= ctx.Inputs.Length || ctx.Inputs[inputIdx] == null) return;
         var bias = ctx.Inputs[inputIdx].Data.SubView((long)expertIdx * len, len);
-        reg.ElementWise.AddBias(data, bias, len, len);
+        reg.ElementWise.AddBias(data, bias, rows * len, len);
     }
 }
