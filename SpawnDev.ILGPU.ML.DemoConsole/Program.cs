@@ -124,6 +124,120 @@ if (args.Length >= 3 && args[0] == "GGUFTOP")
     return 0;
 }
 
+// A GGUF model's KV-cache decode against llama.cpp's greedy tokens (tools/qwen4exp-ref/greedy_llama.py), teacher-forced: llama.cpp's tokens are fed, and at every
+// position our top token and the log-probability of llama.cpp's token are compared. llama.cpp quantizes activations, so a small lead may flip; a clear one may not.
+// Also: prefill and per-token times, and the card's peak memory in each phase (nvidia-smi, all processes, every 100 ms).
+//   dotnet run --project SpawnDev.ILGPU.ML.DemoConsole -c Release -- GGUFFORCED <model.gguf> <greedy.json> [CUDA|CPU] [f32|bf16 = the K/V store] [self = also against one pass without the decode state]
+//     [cache=<MB> of device memory for the experts of a mixture-of-experts model; without it the library chooses]
+if (args.Length >= 3 && args[0] == "GGUFFORCED")
+{
+    using var ctx = MLContext.Create().ToContext();
+    bool cuda = !(args.Length > 3 && args[3].Equals("CPU", StringComparison.OrdinalIgnoreCase));
+    using Accelerator acc = cuda ? ctx.CreateCudaAccelerator(0) : MLContext.CreateCpuAccelerator(ctx);
+    var precision = args.Length > 4 && args[4] == "bf16" ? SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.BF16 : SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.F32;
+    bool self = args.Contains("self");
+    // logits of the last position only, as the chat consumers do: for every position they are 1 GB per 1,000 tokens with a 248,320-token vocabulary
+    // (measured, 1,000 tokens: 2.7 GB of card memory for a prefill against 0.4 GB); the one-pass comparison needs them all
+    if (!self) SpawnDev.ILGPU.ML.GGUF.GGUFGraphBuilder.EnableLastPositionLogits = true;
+    long? expertBytes = args.FirstOrDefault(a => a.StartsWith("cache=")) is string cache ? long.Parse(cache[6..]) << 20 : null;
+    int peak = 0;
+    System.Diagnostics.Process? smi = null;
+    if (cuda)
+        try
+        {
+            smi = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("nvidia-smi", "--query-gpu=memory.used --format=csv,noheader,nounits -lms 100") { RedirectStandardOutput = true, UseShellExecute = false })!;
+            smi.OutputDataReceived += (_, e) => { if (int.TryParse(e.Data?.Trim(), out var mb)) { int p; while (mb > (p = Volatile.Read(ref peak)) && Interlocked.CompareExchange(ref peak, mb, p) != p) { } } };
+            smi.BeginOutputReadLine();
+        }
+        catch (System.ComponentModel.Win32Exception) { smi = null; }   // no nvidia-smi: no memory figures
+    async Task<string> Peak() { if (smi == null) return "?"; await Task.Delay(250); return $"{Interlocked.Exchange(ref peak, 0):N0} MB"; }
+    try
+    {
+        Console.WriteLine($"# {acc.Name} ({acc.AcceleratorType}), K/V {precision}, card memory before the load {await Peak()}");
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        using var session = await InferenceSession.CreateFromGGUFFileAsync(acc, args[1], expertCacheBytes: expertBytes);
+        long hits = 0, misses = 0;
+        string Experts()   // hits and misses since the last call
+        {
+            if (session.Experts is not { } e) return "";
+            var t = $", experts {e.Hits - hits:N0} hits {e.Misses - misses:N0} misses"; hits = e.Hits; misses = e.Misses;
+            return t;
+        }
+        Console.WriteLine($"# load {sw.Elapsed.TotalSeconds:F1} s, peak {await Peak()}");
+        var gguf = session.GgufModel!;
+        var (kvHeads, headDims) = SpawnDev.ILGPU.ML.GGUF.GGUFGraphBuilder.GetKvCacheGeometry(gguf);
+        using var kv = new SpawnDev.ILGPU.ML.Kernels.GGUFDecodeKVCache(acc, kvHeads, headDims, maxSeqLen: 1024, precision: precision);
+        session.EnableGGUFDecode(kv);
+        var tok = SpawnDev.ILGPU.ML.Preprocessing.SentencePieceTokenizer.FromGGUF(gguf)!;
+        async Task<float[]> Step(int[] ids)
+        {
+            using var input = acc.Allocate1D(ids.Select(i => (float)i).ToArray());
+            var o = await session.RunDecodeStepAsync(new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(input.View, new[] { 1, ids.Length }, "input_ids") });
+            var logits = o.TryGetValue("logits", out var l) ? l : o.Values.First();
+            int vocab = logits.Shape[^1], rows = logits.ElementCount / vocab;   // a decode-mode run may return only the last row
+            using var last = acc.Allocate1D<float>(vocab);
+            last.View.CopyFrom(logits.Data.SubView((rows - 1L) * vocab, vocab));
+            acc.Synchronize();
+            return last.GetAsArray1D();
+        }
+        int clear = 0, clearAgree = 0, all = 0, agree = 0; double worst = 0;
+        foreach (var c in JsonDocument.Parse(File.ReadAllText(args[2])).RootElement.EnumerateArray())
+        {
+            int[] I(string k) => c.GetProperty(k).EnumerateArray().Select(v => v.GetInt32()).ToArray();
+            int[] prompt = I("prompt"), tokens = I("tokens");
+            var lp = c.GetProperty("logprob").EnumerateArray().Select(v => v.GetDouble()).ToArray();
+            var lead = c.GetProperty("top5").EnumerateArray().Select(t => t[0][1].GetDouble() - t[1][1].GetDouble()).ToArray();
+            tokens = tokens[..Math.Min(tokens.Length, Math.Min(lp.Length, lead.Length))];   // the server can return a token without its probabilities
+            var steps = new List<float[]>();
+            session.ResetGGUFDecode();
+            sw.Restart(); var x = await Step(prompt); double prefillMs = sw.Elapsed.TotalMilliseconds; string prefillPeak = await Peak() + Experts();
+            var times = new List<double>(); int same = 0, worstAt = 0; double diff = 0; var flips = new List<string>();
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                if (self) steps.Add(x);
+                int best = 0; for (int v = 1; v < x.Length; v++) if (x[v] > x[best]) best = v;
+                double max = x[best], z = 0; foreach (var v in x) z += Math.Exp(v - max);
+                double d = Math.Abs(x[tokens[i]] - max - Math.Log(z) - lp[i]);
+                if (d > diff) { diff = d; worstAt = i; } all++;
+                if (best == tokens[i]) { same++; agree++; } else flips.Add($"{i}: {JsonSerializer.Serialize(tok.Decode(new[] { best }))} for {JsonSerializer.Serialize(tok.Decode(new[] { tokens[i] }))} (lead {lead[i]:F2})");
+                if (lead[i] >= 0.5) { clear++; if (best == tokens[i]) clearAgree++; }
+                if (i + 1 == tokens.Length) break;
+                sw.Restart(); x = await Step(new[] { tokens[i] }); times.Add(sw.Elapsed.TotalMilliseconds);
+            }
+            worst = Math.Max(worst, diff);
+            var sorted = times.Skip(2).OrderBy(t => t).ToArray();   // the first steps compile
+            Console.WriteLine($"{c.GetProperty("name").GetString()}: {same} of {tokens.Length} top tokens equal, largest log-probability difference {diff:F3} (step {worstAt}); prefill {prompt.Length} tokens {prefillMs:F0} ms (peak {prefillPeak}), "
+                + $"decode median {(sorted.Length > 0 ? sorted[sorted.Length / 2] : 0):F0} ms a token (peak {await Peak()}{Experts()})" + (flips.Count > 0 ? "\n    " + string.Join("\n    ", flips.Take(8)) : ""));
+            if (self)   // the same tokens in one pass without the decode state: every step's logits must equal that pass (which is checked against the numpy reference)
+            {
+                session.DisableGGUFDecode();
+                var ids = prompt.Concat(tokens[..^1]).ToArray();
+                using var input = acc.Allocate1D(ids.Select(i => (float)i).ToArray());
+                var o = await session.RunAsync(new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(input.View, new[] { 1, ids.Length }, "input_ids") });
+                var logits = o.TryGetValue("logits", out var l) ? l : o.Values.First();
+                int vocab = logits.Shape[^1]; double most = 0; int at = 0, tops = 0;
+                using var row = acc.Allocate1D<float>(vocab);
+                for (int i = 0; i < tokens.Length; i++)
+                {
+                    row.View.CopyFrom(logits.Data.SubView((prompt.Length - 1L + i) * vocab, vocab)); acc.Synchronize();
+                    var w = row.GetAsArray1D(); int bw = 0, bs = 0;
+                    for (int v = 0; v < vocab; v++)
+                    {
+                        double e = Math.Abs(w[v] - steps[i][v]); if (e > most) { most = e; at = i; }
+                        if (w[v] > w[bw]) bw = v; if (steps[i][v] > steps[i][bs]) bs = v;
+                    }
+                    if (bw == bs) tops++;
+                }
+                Console.WriteLine($"    decode against one pass over the same {ids.Length} tokens: {tops} of {tokens.Length} top tokens equal, largest logit difference {most:E2} (step {at})");
+                session.EnableGGUFDecode(kv);
+            }
+        }
+        Console.WriteLine($"TOTAL: {agree} of {all} equal; with a lead of 0.5 or more {clearAgree} of {clear}; largest log-probability difference {worst:F3}");
+        return clearAgree == clear ? 0 : 1;
+    }
+    finally { try { smi?.Kill(); } catch { } }
+}
+
 // Live-bug probes (NOT PMT): dump box geometry for /face portrait and /detect street.
 //   dotnet run --project SpawnDev.ILGPU.ML.DemoConsole -c Release -- FACEDETECT [CUDA]
 //   dotnet run --project SpawnDev.ILGPU.ML.DemoConsole -c Release -- DETECTPROBE [CUDA]
