@@ -12,16 +12,16 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 //
 // A chunk is 64 keys, a group its 64 threads. 1. Thread t takes key t: its dot products with all query rows of the K/V head, so nothing is added up across threads and no shuffle is needed (Firefox and
 // Safari have no subgroups, NVIDIA's OpenCL no shuffles). 2. A thread a row turns the row's 64 scores into weights. 3. Thread t adds up its 16 bytes of V over the keys, weighted, for all rows. A second
-// kernel merges the chunks of a query (log-sum-exp). K and V are read 16 bytes at a time in both store types. The barriers stand outside every loop and branch, and no thread holds an array: WebGPU wants
+// kernel merges the chunks of a query (log-sum-exp, flash-decoding). K and V are read 16 bytes at a time in both store types. The barriers stand outside every loop and branch, and no thread holds an array: WebGPU wants
 // the first, and the second keeps the registers in registers.
 public partial class FusedAttentionKernel
 {
-    /// <summary>Decode steps of up to eight queries spread their keys over many groups (WebGPU, OpenCL, CUDA). GGUF_ATTN_SPLITKEYS=0 turns it off (the A/B).</summary>
+    /// <summary>
+    /// Decode steps of up to eight queries spread their keys over many groups (WebGPU, OpenCL, CUDA). GGUF_ATTN_SPLITKEYS=0 turns it off (the A/B). CUDA had kernels of its own for heads of 64, 128 and 256
+    /// until 2026-12-22 (128 keys a block, warp shuffles). MEASURED against those (FusedAttention_DecodeStep_Benchmark, bf16): RTX 4070, one query over 64 to 4,096 keys 1.3 to 4.7 times as fast, one tie
+    /// (16 heads of 256 on 2, 4,096 keys: 111 -> 116 us), four queries 3.0 to 3.5 times, eight 3.9 to 8.6; RTX 2060 (Lore), one query 1.5 to 3.4 times (the tie: 204 -> 225 us), eight 5.2.
+    /// </summary>
     public static bool EnableSplitKeys = Environment.GetEnvironmentVariable("GGUF_ATTN_SPLITKEYS") != "0";
-    /// <summary>CUDA: these kernels also take the heads the split-KV kernels (FusedAttentionKernel.SplitKv.cs) have a shape for; GGUF_ATTN_SPLITKEYS_CUDA=0 leaves them to those. MEASURED (RTX 4070,
-    /// FusedAttention_DecodeStep_Benchmark, four head layouts, bf16, split-KV -> these): one query over 64 to 4,096 keys 1.3 to 4.7 times as fast, one tie (16 heads of 256 on 2, 4,096 keys: 111 -> 116 us);
-    /// four queries 3.0 to 3.5 times, eight 3.9 to 8.6 times.</summary>
-    public static bool SplitKeysBeforeSplitKv = Environment.GetEnvironmentVariable("GGUF_ATTN_SPLITKEYS_CUDA") != "0";
     /// <summary>The fewest keys these kernels serve; on WebGPU the keys the store has room for (see <see cref="SplitKeysChunks"/>). MEASURED (FusedAttention_DecodeStep_Benchmark, RTX 4070, WebGPU, one query,
     /// four head layouts, bf16): at 64 keys 114-235 us instead of 134-944, at 1,024 keys 108-120 instead of 1,492-1,715, 100 keys in a store for 4,096 108-120 instead of 221-246. Tests lower it.</summary>
     public static int SplitKeysMinKeys = 64;
@@ -58,6 +58,28 @@ public partial class FusedAttentionKernel
         };
     }
 
+    private MemoryBuffer1D<float, Stride1D.Dense>? _splitScratch;
+    private readonly List<MemoryBuffer1D<float, Stride1D.Dense>> _retiredSplitScratch = new();
+
+    /// <summary>The chunks' results: kept between calls. The need grows with every chunk of context, and a replaced buffer stays until Dispose (a launch may still reference it), so it doubles: all the
+    /// replaced ones together are smaller than the one in use. Grown by what was needed they came to 2.1 GB in a Qwen4 conversation of 32,000 tokens.</summary>
+    private ArrayView1D<float, Stride1D.Dense> SplitScratch(int floats)
+    {
+        if (_splitScratch == null || _splitScratch.Length < floats)
+        {
+            if (_splitScratch != null) _retiredSplitScratch.Add(_splitScratch);
+            _splitScratch = _accelerator.Allocate1D<float>(Math.Max(Math.Max(floats, 1 << 16), 2 * (_splitScratch?.Length ?? 0)));
+        }
+        return _splitScratch.View;
+    }
+
+    private void DisposeSplitScratch()
+    {
+        _splitScratch?.Dispose(); _splitScratch = null;
+        foreach (var b in _retiredSplitScratch) b.Dispose();
+        _retiredSplitScratch.Clear();
+    }
+
     private readonly Dictionary<(Type Word, Type Keys), object> _splitKeysKernels = new();
     private readonly Dictionary<Type, Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>> _splitKeysMerge = new();
 
@@ -71,7 +93,6 @@ public partial class FusedAttentionKernel
     {
         var type = _accelerator.AcceleratorType;
         if (!EnableSplitKeys || type is not (AcceleratorType.WebGPU or AcceleratorType.OpenCL or AcceleratorType.Cuda) || _accelerator.MaxGroupSize.X < StKeys) return 0;
-        if (type == AcceleratorType.Cuda && !SplitKeysBeforeSplitKv && headDim is 64 or 128 or 256) return 0;       // the split-KV kernels' heads
         int values = typeof(T) == typeof(float) ? 4 : typeof(T) == typeof(BFloat16) ? 8 : 0;
         if (values == 0 || headDim % 8 != 0 || kvRowStride % 8 != 0 || headDim / values > StKeys) return 0;
         if (seqQ > StMaxQueries || rowsPerQuery > StMaxRows) return 0;
@@ -145,8 +166,8 @@ public partial class FusedAttentionKernel
     private static void Put(ArrayView1D<float, Stride1D.Dense> to, int at, F4 x) { to[at] = x.A; to[at + 1] = x.B; to[at + 2] = x.C; to[at + 3] = x.D; }
 
     /// <summary>
-    /// Pass 1. Group = (query set, K/V head, chunk of 64 keys). Writes for each of its rows the chunk's max score, the sum of exp(score - max) and the sum of exp(score - max) * V, where
-    /// <see cref="SplitKvPartialBody{T, TShape, TKeys}"/> puts them: <c>partials[((set * chunks + chunk) * rows + row) * (dim + 2)]</c> (rows of a full set), set = query set * kvHeads + kvHead.
+    /// Pass 1. Group = (query set, K/V head, chunk of 64 keys). Writes for each of its rows the chunk's max score, the sum of exp(score - max) and the sum of exp(score - max) * V to
+    /// <c>partials[((set * chunks + chunk) * rows + row) * (dim + 2)]</c> (rows of a full set), set = query set * kvHeads + kvHead.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void SplitKeysBody<TWord, TKeys>(ArrayView<F4> Q, ArrayView<W16> K, ArrayView<W16> V, ArrayView1D<float, Stride1D.Dense> partials, ArrayView1D<int, Stride1D.Dense> p,
@@ -274,7 +295,7 @@ public partial class FusedAttentionKernel
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool Seen(bool there, int causal, int key, int qPos, int window) => there && (causal == 0 || key <= qPos) && key > qPos - window;
 
-    /// <summary>Pass 2, an output value a thread: merges the chunks of its (query, head), and the head's sink if it has one, as <see cref="SplitKvCombineBody{TShape, TKeys}"/> does. Only chunks the context
+    /// <summary>Pass 2, an output value a thread: merges the chunks of its (query, head), and the head's sink if it has one (a score without a value). Only chunks the context
     /// reaches are read.</summary>
     private static void SplitKeysMergeImpl<TKeys>(Index1D i, ArrayView1D<float, Stride1D.Dense> partials, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<int, Stride1D.Dense> p,
         ArrayView1D<float, Stride1D.Dense> sinks) where TKeys : struct, IKeyOrder

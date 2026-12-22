@@ -335,7 +335,7 @@ public partial class FusedAttentionKernel : IDisposable
                                  // PRE-attention Transpose[0,2,1,3] (step 2).
             seqMajorKV ? 1 : 0,  // p[13]: read K/V SEQ-major (kBase=(kv*kvHeads+kvHead)*D) — drops the K/V PRE-attention
                                  // transposes (step 3). For the strided decode store, the store itself is seq-major.
-            SplitChunks(Math.Min(seqKV, causal ? kvOffset + seqQ : seqKV)), // p[14]: key chunks the split-KV decode kernel uses (the keys any query here can see)
+            0,                   // p[14]: the key chunks of a decode step on the split kernels (SplitKeysChunks)
         };
 
         if (keyBlocks is { } listView) paramsData = ListedParams(paramsData, listView.Length, keyBudget, keyBlockSize);
@@ -353,14 +353,7 @@ public partial class FusedAttentionKernel : IDisposable
         _dummySinks ??= _accelerator.Allocate1D(new float[1]);
         var sinksView = sinks ?? _dummySinks.View;
 
-        // Split-KV decode attention (flash-decoding): a few queries over a long context, spread across many blocks (FusedAttentionKernel.SplitKv.cs).
-        if (splitKeys == 0 && ServesSplitKv(headDim, seqQ, nHeads / kvHeads, windowed ? walked : steps, ownKeys))
-        {
-            DispatchSplitKv(Q, K, V, output, sinksView, paramsView, keyBlocks, windowed, nHeads, kvHeads, seqQ, headDim, paramsData[14]);
-            return;
-        }
-
-        // The same with a thread a key, no subgroups, on every GPU backend but WebGL (FusedAttentionKernel.SplitKeys.cs)
+        // A few queries over many keys (a decode step), spread across many groups (FusedAttentionKernel.SplitKeys.cs).
         if (splitKeys > 0)
         {
             DispatchSplitKeys(Q, K, V, output, sinksView, paramsView, keyBlocks, windowed, nHeads, kvHeads, seqQ, headDim, splitKeys);
@@ -542,12 +535,16 @@ public partial class FusedAttentionKernel : IDisposable
     private MemoryBuffer1D<float, Stride1D.Dense>? _scores, _scoreMax, _scoreInvSum;
     private readonly List<MemoryBuffer1D<float, Stride1D.Dense>> _retiredScores = new();
 
+    /// <summary>Tests: the scratch in use whose size follows the context, and the replaced buffers that are kept until Dispose, in values.</summary>
+    internal (long InUse, long Replaced) ContextScratch => ((_splitScratch?.Length ?? 0) + (_scores?.Length ?? 0) + (_scoreMax?.Length ?? 0) + (_scoreInvSum?.Length ?? 0),
+        _retiredSplitScratch.Sum(b => b.Length) + _retiredScores.Sum(b => b.Length));
+
     private ArrayView1D<float, Stride1D.Dense> ScoreScratch(ref MemoryBuffer1D<float, Stride1D.Dense>? buf, int length)
     {
         if (buf == null || buf.Length < length)
         {
             if (buf != null) _retiredScores.Add(buf);   // queued work may still read it: freed with the kernel
-            buf = _accelerator.Allocate1D<float>(length);
+            buf = _accelerator.Allocate1D<float>(Math.Max(length, 2 * (buf?.Length ?? 0)));     // doubles: a decode step needs a little more than the one before it
         }
         return buf.View.SubView(0, length);
     }
@@ -1899,6 +1896,6 @@ public partial class FusedAttentionKernel : IDisposable
         _retiredScores.Clear();
         _scores?.Dispose(); _scoreMax?.Dispose(); _scoreInvSum?.Dispose();
         _scores = _scoreMax = _scoreInvSum = null;
-        DisposeSplitKv();
+        DisposeSplitScratch();
     }
 }

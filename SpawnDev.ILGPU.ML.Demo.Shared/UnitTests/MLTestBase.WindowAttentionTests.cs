@@ -55,7 +55,7 @@ public abstract partial class MLTestBase
                     {
                         FusedAttentionKernel.EnableWindowKeys = walk;
                         float[] Store(float[] a) { a = (float[])a.Clone(); for (int h = 0; h < KvH; h++) for (int j = 0; j < maxSeq; j++) if (j < firstSeen || j >= seqKV) Array.Fill(a, unseen, KvAt(h, j), D); return a; }
-                        long before = fa.WindowedCalls, split = fa.SplitKvCalls, shared = fa.GroupRowCalls, few = fa.SplitKeysCalls; ArrayView1D<float, Stride1D.Dense>? sv = sinks > 0 ? sb.View : (ArrayView1D<float, Stride1D.Dense>?)null;
+                        long before = fa.WindowedCalls, shared = fa.GroupRowCalls, few = fa.SplitKeysCalls; ArrayView1D<float, Stride1D.Dense>? sv = sinks > 0 ? sb.View : (ArrayView1D<float, Stride1D.Dense>?)null;
                         ob.MemSetToZero();
                         float[] got;
                         if (low)
@@ -71,9 +71,7 @@ public abstract partial class MLTestBase
                             await accelerator.SynchronizeAsync(); got = await ob.CopyToHostAsync<float>(0, want.Length);
                         }
                         if (fa.WindowedCalls - before != (walk ? 1 : 0)) throw new Exception($"{kernels}, window {window} at {kvOffset}: {fa.WindowedCalls - before} attentions walked their window, wanted {(walk ? 1 : 0)}");
-                        bool splits = kernels == "split" && walk && seqQ <= 4 && (D == 64 || D == 128 || D == 256);
-                        if (walk && fa.SplitKvCalls - split != (splits ? 1 : 0)) throw new Exception($"{kernels}, {seqQ} queries, heads of {D}: the split kernels ran {fa.SplitKvCalls - split} times");
-                        if (walk && fa.SplitKeysCalls - few != (kernels == "keys" && seqQ <= 8 ? 1 : 0)) throw new Exception($"{kernels}, {seqQ} queries, heads of {D}: the split kernels without subgroups ran {fa.SplitKeysCalls - few} times");
+                        if (walk && fa.SplitKeysCalls - few != (kernels == "keys" && seqQ <= 8 ? 1 : 0)) throw new Exception($"{kernels}, {seqQ} queries, heads of {D}: the split kernels ran {fa.SplitKeysCalls - few} times");
                         if (fa.GroupRowCalls - shared != (kernels == "rows" && D != 48 ? 1 : 0)) throw new Exception($"{kernels}, {seqQ} queries, heads of {D}: the kernels for shared keys ran {fa.GroupRowCalls - shared} times");
                         return got;
                     }
@@ -87,12 +85,12 @@ public abstract partial class MLTestBase
                     }
                     var walked = await Run(true, float.NaN); Check(walked, "its window walked");
                     var all = await Run(false, 0f); Check(all, "every key walked");
-                    if (kernels is "split" or "rows" or "keys" || (D >= 128 && kernels != "a thread a query")) continue;   // sums in tiles that begin elsewhere: these, and maybe the lane-split kernel
+                    if (kernels is "rows" or "keys" || (D >= 128 && kernels != "a thread a query")) continue;   // sums in tiles that begin elsewhere: these, and maybe the lane-split kernel
                     for (int i = 0; i < all.Length; i++)
                         if (BitConverter.SingleToInt32Bits(all[i]) != BitConverter.SingleToInt32Bits(walked[i])) throw new Exception($"{what}: value {i} is {walked[i]:R}, {all[i]:R} when every key is walked");
                     bits += all.Length;
                 }
-            }, split: accelerator.AcceleratorType == AcceleratorType.Cuda, rows: accelerator.AcceleratorType == AcceleratorType.Cuda, keys: accelerator.AcceleratorType is AcceleratorType.WebGPU or AcceleratorType.OpenCL or AcceleratorType.Cuda);
+            }, rows: accelerator.AcceleratorType == AcceleratorType.Cuda, keys: accelerator.AcceleratorType is AcceleratorType.WebGPU or AcceleratorType.OpenCL or AcceleratorType.Cuda);
         }
         finally { FusedAttentionKernel.EnableWindowKeys = was; }
         Console.WriteLine($"[Window] {accelerator.AcceleratorType}: {runs} attentions, largest difference to float64 {worst:E1}; {bits} values with the bits of all keys walked");
