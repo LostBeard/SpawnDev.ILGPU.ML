@@ -81,8 +81,21 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
     /// </summary>
     public int LiveNamedCount => _namedBuffers.Count;
 
-    /// <summary>Buffers rented and not returned, also those whose name another tensor has rented since.</summary>
-    internal int LiveBufferCount { get { lock (_sync) return _live.Count + _liveHalf.Count; } }
+    /// <summary>Buffers this pool allocated that are not free (weights and unnamed scratch included), with their names ("" = none): neither in a bucket nor an idle slot of a reuse plan. As many
+    /// before as after a run whose outputs were returned = the run kept nothing.</summary>
+    internal Dictionary<MemoryBuffer, string> RentedBuffers()
+    {
+        lock (_sync)
+        {
+            var rented = new Dictionary<MemoryBuffer, string>(ReferenceEqualityComparer.Instance);
+            foreach (var b in _allBuffers) rented[b.Buffer] = _live.TryGetValue(b.Buffer, out var r) ? r.Name ?? "" : "";
+            foreach (var b in _allHalfBuffers) rented[b.Buffer] = _liveHalf.TryGetValue(b.Buffer, out var r) ? r.Name ?? "" : "";
+            foreach (var free in _buckets.Values) foreach (var b in free) rented.Remove(b.Buffer);
+            foreach (var free in _halfBuckets.Values) foreach (var b in free) rented.Remove(b.Buffer);
+            foreach (var (b, slot) in _slotOf) if (!slot.Busy) rented.Remove(b);
+            return rented;
+        }
+    }
 
     /// <summary>The rented (not yet Returned) fp32 buffers by name and size, largest first. Diagnostic: diff it across runs to name a rent that never comes back.</summary>
     public List<(string Name, long Bytes)> LiveNamedBuffers()

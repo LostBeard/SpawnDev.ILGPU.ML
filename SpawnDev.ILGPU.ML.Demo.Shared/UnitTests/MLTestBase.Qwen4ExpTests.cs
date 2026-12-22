@@ -165,14 +165,22 @@ public abstract partial class MLTestBase
                 session.EnableGGUFDecode(kv);
                 try
                 {
+                    Dictionary<global::ILGPU.Runtime.MemoryBuffer, string>? rented = null;
                     async Task<(float[] Logits, long Uploads)> Run(int part, int turns)
                     {
+                        // another text first, over the whole K/V store: the run before this one left the right keys and values there, and a part at the wrong position would go unnoticed
+                        session.ResetGGUFDecode(); session.PromptChunk = 40; Kernels.ExpertStore.PartsTogether = 1;
+                        await Row(Enumerable.Range(0, 39).Select(i => tokens[(i * 7 + 3) % tokens.Length]).ToArray());
                         session.ResetGGUFDecode(); session.PromptChunk = part; Kernels.ExpertStore.PartsTogether = turns;
                         long before = store.UploadedBytes;
                         var all = new List<float>(await Row(tokens[..prompt]));
                         long uploads = (store.UploadedBytes - before) / slot;
                         if (session.DecodePastLen != prompt || session.RecurrentState!.StatePos != prompt) throw new Exception($"parts of {part}, {turns} together: the cursor is at {session.DecodePastLen}, the state at {session.RecurrentState!.StatePos}");
                         for (int pos = prompt; pos < tokens.Length; pos++) all.AddRange(await Row(new[] { tokens[pos] }));
+                        var now = session.Executor.Pool.RentedBuffers(); rented ??= now;
+                        if (now.Count != rented.Count)
+                            throw new Exception($"{slots} slots, parts of {part}, {turns} together: {now.Count} buffers are rented after the run, {rented.Count} after the first. New: "
+                                + string.Join(", ", now.Where(x => !rented.ContainsKey(x.Key)).Select(x => $"'{x.Value}' {x.Key.Length}")) + "; gone: " + string.Join(", ", rented.Where(x => !now.ContainsKey(x.Key)).Select(x => $"'{x.Value}' {x.Key.Length}")));
                         return (all.ToArray(), uploads);
                     }
                     async Task<float[]> Row(float[] ids)
@@ -182,6 +190,7 @@ public abstract partial class MLTestBase
                         using var read = accelerator.Allocate1D<float>(vocab);
                         await read.View.CopyFromAsync(o.Values.First().Data.SubView(0, vocab));
                         await accelerator.SynchronizeAsync();
+                        session.ReturnOutputs(o);
                         return await read.CopyToHostAsync<float>(0, vocab);
                     }
                     void SameBits(string what, float[] got, float[] want)

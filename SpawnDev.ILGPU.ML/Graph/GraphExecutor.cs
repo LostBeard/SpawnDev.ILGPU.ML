@@ -536,13 +536,34 @@ public class GraphExecutor : IDisposable
 
     private double EffectiveSubmitWorkBudget => SubmitWorkBudgetFlopsOverride ?? SubmitWorkBudgetFlops;
 
-    /// <summary>DIAGNOSTIC: command buffers submitted in the most recent run because the estimated work reached
-    /// <see cref="SubmitWorkBudgetFlops"/> (WebGPU). Reset per run.</summary>
+    /// <summary>
+    /// WebGPU: a node of <see cref="HeavyOps"/> first submits what is queued if that is at least this much estimated work (floating-point operations), so two
+    /// heavy nodes share a command buffer only while they are small. 0 = before every heavy node (the rule from 12-07 until 12-22, which cost a small model a submit
+    /// for each of its convolutions and linears). No effect while <see cref="SubmitWorkBudgetFlops"/> is off: then every heavy node submits.
+    /// </summary>
+    public static double HeavySubmitFlops = 8e9;
+
+    // End the command buffer BEFORE a node that would take the queued work past the budget, so that none can outrun a slow GPU's driver watchdog.
+    private void SubmitByWork(string opType, int[]?[] inputShapes, ref double workSinceSubmit)
+    {
+        double cost = EstimateNodeFlops(opType, inputShapes);
+        if (workSinceSubmit > 0 && (workSinceSubmit + cost > EffectiveSubmitWorkBudget || workSinceSubmit >= HeavySubmitFlops && HeavyOps.Contains(opType)))
+        {
+            _accelerator.Flush();
+            LastRunWorkSubmitCount++;
+            workSinceSubmit = 0;
+        }
+        workSinceSubmit += cost;
+    }
+
+    /// <summary>DIAGNOSTIC: command buffers submitted in the most recent run because of the estimated work in them
+    /// (<see cref="SubmitWorkBudgetFlops"/>, <see cref="HeavySubmitFlops"/>; WebGPU). Reset per run.</summary>
     public static int LastRunWorkSubmitCount;
 
     /// <summary>
     /// Rough floating-point operations of one node from its input shapes (null = unknown). Conv / ConvTranspose: 2 x the multiply-adds of the
     /// input resolution (stride ignored: an over-estimate, which only submits earlier). MatMul-like: 2 x M x K x N. Attention: 4 x Q x keys.
+    /// Another of <see cref="HeavyOps"/>, or one of these with an unknown shape: infinite, so that it gets a command buffer of its own.
     /// Everything else: the largest input's element count (memory-bound, small next to the budget).
     /// </summary>
     internal static double EstimateNodeFlops(string opType, int[]?[] inputShapes)
@@ -575,6 +596,7 @@ public class GraphExecutor : IDisposable
                     return 4.0 * Elems(a) * Math.Max(b[^2], 1);
                 break;
         }
+        if (HeavyOps.Contains(opType)) return double.PositiveInfinity;
         double max = 0; foreach (var sh in inputShapes) max = Math.Max(max, Elems(sh));
         return max;
     }
@@ -672,7 +694,8 @@ public class GraphExecutor : IDisposable
     public int? SyncIntervalNodesOverride { get; set; }
 
     /// <summary>
-    /// Ops that can carry seconds of GPU work: in the browser each one ends its command buffer (a submit, no wait). The drains above stay on their
+    /// Ops that can carry seconds of GPU work: on WebGPU they share a command buffer only while they are small (<see cref="HeavySubmitFlops"/>), elsewhere in the browser
+    /// each one ends its command buffer (a submit, no wait). The drains above stay on their
     /// cadence; this only keeps one submission under the ~2 s watchdog Windows enforces (Lore 12-07, RTX 2060 in Chrome: SD 1.5's UNet at 768 x 768
     /// batch 4 went to the GPU as one submission and hung the device; LtxDiT had the same). Elementwise nodes between two of these are cheap.
     /// </summary>
@@ -1411,6 +1434,9 @@ public class GraphExecutor : IDisposable
         public long Dispatches;
         public int Readbacks;
         public int Drains;
+        /// <summary>WebGPU: submits during the node's iteration, the host ms in them, and the host ms in SpawnDev.ILGPU's launch call.</summary>
+        public long Submits;
+        public double SubmitMs, LaunchMs;
         /// <summary>Managed bytes allocated on this thread during the node's iteration (GC pressure).</summary>
         public long AllocBytes;
     }
@@ -1683,11 +1709,13 @@ public class GraphExecutor : IDisposable
         string? prevOp = CurrentRunOpType;
         var prevSink = _pool.SwapScratchSink(SuppressDrains || UseCaptureParamSlots ? null : nodeScratch);
         _pool.BeginPlannedRun(this, PlannedReuseEligible);
-        try { return RunCore(inputs, nodeScratch); }
+        var held = new HeldByRun();
+        try { return RunCore(inputs, nodeScratch, held); }
+        catch when (held.GiveBack != null) { held.GiveBack(); throw; }        // reused in order, as after each node of this path
         finally { _pool.EndPlannedRun(this); CurrentRunNodeIndex = prevNode; CurrentRunOpType = prevOp; _pool.SwapScratchSink(prevSink); }
     }
 
-    private Dictionary<string, Tensor> RunCore(Dictionary<string, Tensor> inputs, List<MemoryBuffer1D<float, Stride1D.Dense>> nodeScratch)
+    private Dictionary<string, Tensor> RunCore(Dictionary<string, Tensor> inputs, List<MemoryBuffer1D<float, Stride1D.Dense>> nodeScratch, HeldByRun held)
     {
         // Tensor registry: maps value names to tensors
         var tensors = new Dictionary<string, Tensor>();
@@ -1724,6 +1752,14 @@ public class GraphExecutor : IDisposable
         foreach (var name in inputs.Keys)
             refCounts[name] = int.MaxValue;
 
+        Tensor?[]? running = null;     // the outputs of the node that runs, until they are in `tensors`
+        if (!SuppressDrains) held.GiveBack = () =>
+        {
+            foreach (var b in nodeScratch) _pool.ReturnScratch(b);
+            foreach (var (name, t) in tensors)
+                if (refCounts.TryGetValue(name, out int uses) && uses > 0 && (uses < int.MaxValue || outputNameSet.Contains(name) && !inputs.ContainsKey(name) && !_weights.ContainsKey(name))) _pool.Return(t);
+            foreach (var t in running ?? Array.Empty<Tensor?>()) if (t != null) _pool.Return(t);
+        };
 
         // Runtime constant values: starts with initializer constants, grows as small
         // intermediate tensors (shape vectors, scalars) are captured back to CPU.
@@ -2554,7 +2590,7 @@ public class GraphExecutor : IDisposable
                 }
             }
 
-            var nodeOutputs = new Tensor[node.OutputShapes.Length];
+            var nodeOutputs = new Tensor[node.OutputShapes.Length]; running = nodeOutputs;
             for (int i = 0; i < node.OutputShapes.Length; i++)
             {
                 // Copy before touching it. These arrays are the COMPILED shapes; the clamp below used to
@@ -2580,18 +2616,12 @@ public class GraphExecutor : IDisposable
 
             // Work-based submit (WebGPU, see SubmitWorkBudgetFlops): end the command buffer BEFORE a node that would take the queued work
             // past the budget - the same rule as RunAsync, so no command buffer can outrun a slow GPU's driver watchdog.
-            if (EffectiveSubmitWorkBudget > 0 && _accelerator.AcceleratorType == AcceleratorType.WebGPU)
+            bool byWork = EffectiveSubmitWorkBudget > 0 && _accelerator.AcceleratorType == AcceleratorType.WebGPU;
+            if (byWork)
             {
                 var workShapes = new int[]?[nodeInputs.Length];
                 for (int wi = 0; wi < workShapes.Length; wi++) workShapes[wi] = nodeInputs[wi]?.Shape;
-                double workCost = EstimateNodeFlops(node.OpType, workShapes);
-                if (workSinceSubmit > 0 && workSinceSubmit + workCost > EffectiveSubmitWorkBudget)
-                {
-                    _accelerator.Flush();
-                    LastRunWorkSubmitCount++;
-                    workSinceSubmit = 0;
-                }
-                workSinceSubmit += workCost;
+                SubmitByWork(node.OpType, workShapes, ref workSinceSubmit);
             }
 
             // Execute operator
@@ -2617,7 +2647,7 @@ public class GraphExecutor : IDisposable
             // dispatching over a zero extent - which is where Expand divided by its own output count.
             // Skipping is not a shortcut here: an empty tensor carries no data by definition.
             if (!AllOutputsEmpty(nodeOutputs)) node.Operator.Execute(ctx);
-            if (_browserSubmits && HeavyOps.Contains(node.OpType)) _accelerator.Flush();   // see HeavyOps
+            if (_browserSubmits && !byWork && HeavyOps.Contains(node.OpType)) _accelerator.Flush();   // see HeavyOps
             if (VerboseLogging && nodeSw != null)
             {
                 _accelerator.Flush();   // submit (4.12.0: Synchronize() throws on browser)
@@ -2638,6 +2668,7 @@ public class GraphExecutor : IDisposable
             // Register outputs
             for (int i = 0; i < node.OutputNames.Length; i++)
                 tensors[node.OutputNames[i]] = nodeOutputs[i];
+            running = null;
 
             DumpNodeOutputs(nodeIdx, node, nodeOutputs);
 
@@ -3486,7 +3517,7 @@ public class GraphExecutor : IDisposable
         finally { _pool.EndPlannedRun(this); CurrentRunNodeIndex = prevNode; CurrentRunOpType = prevOp; _pool.SwapScratchSink(prevSink); }
     }
 
-    // what a run that ends with an exception returns to the pool: everything it rented, which nobody else knows of
+    // what a run that ends with an exception returns to the pool: everything it rented, which nobody else knows of (null in a capture)
     private sealed class HeldByRun { public Action? GiveBack; }
 
     private async Task<Dictionary<string, Tensor>> RunAsyncCore(Dictionary<string, Tensor> inputs, RunPauses? pauses, HeldByRun held)
@@ -4022,6 +4053,9 @@ public class GraphExecutor : IDisposable
         string? opProfPrev = null;
         long opProfT0 = 0, opProfD0 = 0, opProfA0 = 0;
         int opProfR0 = 0, opProfS0 = 0;
+        long opProfB0 = 0; double opProfBms0 = 0, opProfL0 = 0;
+        static double LaunchMsSoFar() => SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.ProfileCpuShaderResolveMs + SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.ProfileCpuArgBuildMs
+            + SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.ProfileCpuBindGroupMs + SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.ProfileCpuEncodeMs;
         void OpProfileMark(string? nextOp)
         {
             long now = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -4034,9 +4068,13 @@ public class GraphExecutor : IDisposable
                 e.Dispatches += d - opProfD0;
                 e.Readbacks += LastRunReadbackCount - opProfR0;
                 e.Drains += LastRunSyncDrainCount - opProfS0;
+                e.Submits += SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.ProfileBatchSubmitCount - opProfB0;
+                e.SubmitMs += SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.ProfileBatchSubmitMs - opProfBms0;
+                e.LaunchMs += LaunchMsSoFar() - opProfL0;
                 e.AllocBytes += GC.GetAllocatedBytesForCurrentThread() - opProfA0;
             }
             opProfPrev = nextOp; opProfT0 = now; opProfD0 = d; opProfR0 = LastRunReadbackCount; opProfS0 = LastRunSyncDrainCount;
+            opProfB0 = SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.ProfileBatchSubmitCount; opProfBms0 = SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.ProfileBatchSubmitMs; opProfL0 = LaunchMsSoFar();
             opProfA0 = GC.GetAllocatedBytesForCurrentThread();
         }
 
@@ -4225,7 +4263,8 @@ public class GraphExecutor : IDisposable
             // Work-based submit (WebGPU): end the command buffer BEFORE a node that would take the queued work past the budget, so no
             // single command buffer can outrun a slow GPU's driver watchdog. Same capture rule as the drains: skipped while a CUDA-style
             // capture suppresses drains, kept for a WebGPU forward capture (KeepDrainsDuringCapture).
-            if (EffectiveSubmitWorkBudget > 0 && _accelerator.AcceleratorType == AcceleratorType.WebGPU && !(SuppressDrains && !KeepDrainsDuringCapture))
+            bool byWork = EffectiveSubmitWorkBudget > 0 && _accelerator.AcceleratorType == AcceleratorType.WebGPU && !(SuppressDrains && !KeepDrainsDuringCapture);
+            if (byWork)
             {
                 var shapes = new int[]?[node.InputNames.Length];
                 for (int i = 0; i < shapes.Length; i++)
@@ -4235,14 +4274,7 @@ public class GraphExecutor : IDisposable
                     if (tensors.TryGetValue(n, out var t)) shapes[i] = t.Shape;
                     else if (halfTensors.TryGetValue(n, out var h)) shapes[i] = h.Shape;
                 }
-                double cost = EstimateNodeFlops(node.OpType, shapes);
-                if (workSinceSubmit > 0 && workSinceSubmit + cost > EffectiveSubmitWorkBudget)
-                {
-                    _accelerator.Flush();
-                    LastRunWorkSubmitCount++;
-                    workSinceSubmit = 0;
-                }
-                workSinceSubmit += cost;
+                SubmitByWork(node.OpType, shapes, ref workSinceSubmit);
             }
 
             // ── F16 precision-aware pass-through (approach i) ──
@@ -5394,7 +5426,7 @@ public class GraphExecutor : IDisposable
                 {
                     if (DiagBindingLog != null) LogBindings(nodeIdx, node, nodeInputs, nodeOutputs);
                     await node.Operator.ExecuteAsync(ctx);
-                    if (_browserSubmits && HeavyOps.Contains(node.OpType)) _accelerator.Flush();   // see HeavyOps
+                    if (_browserSubmits && !byWork && HeavyOps.Contains(node.OpType)) _accelerator.Flush();   // see HeavyOps
                     if (CaptureTraceFile != null && SuppressDrains && _accelerator.DefaultStream is global::ILGPU.Runtime.Cuda.CudaStream cs2)
                         try { System.IO.File.AppendAllText(CaptureTraceFile, $"   -> executed [capture {cs2.CaptureStatus}]\n"); } catch { }
                 }

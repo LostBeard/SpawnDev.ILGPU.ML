@@ -71,6 +71,73 @@ public abstract partial class MLTestBase
         }
     });
 
+    /// <summary>y = b + f(a), and e = -x is an output too: when f throws, a, b, e, f's own output and its scratch buffer are rented.</summary>
+    private sealed class ThrowsOnDemand : Operators.IOnnxOperator
+    {
+        public bool Throw;
+        public string OpType => "TestThrowsOnDemand";
+        public int[][] InferOutputShapes(int[][] inputShapes, Dictionary<string, object> attributes) => new[] { inputShapes[0] };
+        public void Execute(Operators.OnnxOpContext ctx)
+        {
+            var scratch = ctx.Pool.Rent(ctx.Inputs[0].Shape);
+            scratch.Data.SubView(0, ctx.Inputs[0].ElementCount).CopyFrom(ctx.Inputs[0].Data.SubView(0, ctx.Inputs[0].ElementCount));
+            if (Throw) throw new IOException("the test's operator throws");
+            ctx.Outputs[0].Data.SubView(0, ctx.Inputs[0].ElementCount).CopyFrom(scratch.Data.SubView(0, ctx.Inputs[0].ElementCount));
+        }
+    }
+
+    /// <summary>A run that ends with an exception gives back everything it rented, on both paths (it kept every live tensor: a decode step that failed kept 2 to 8 buffers, for good),
+    /// and the next run is right.</summary>
+    [TestMethod]
+    public async Task PoolScratch_ANodeThatThrows_LeavesNothingRented() => await RunTest(async accelerator =>
+    {
+        const int n = 700;
+        var graph = new ModelGraph
+        {
+            Name = "throws",
+            Inputs = { new GraphValueInfo { Name = "x", Shape = new[] { 1, n } } },
+            Outputs = { new GraphValueInfo { Name = "e", Shape = new[] { 1, n } }, new GraphValueInfo { Name = "y", Shape = new[] { 1, n } } },
+            Nodes =
+            {
+                new GraphNode { OpType = "Neg", Inputs = { "x" }, Outputs = { "e" } },
+                new GraphNode { OpType = "Relu", Inputs = { "x" }, Outputs = { "a" } },
+                new GraphNode { OpType = "Abs", Inputs = { "x" }, Outputs = { "b" } },
+                new GraphNode { OpType = "TestThrowsOnDemand", Inputs = { "a" }, Outputs = { "f" } },
+                new GraphNode { OpType = "Add", Inputs = { "b", "f" }, Outputs = { "y" } },
+            },
+        };
+        var registry = new Operators.OperatorRegistry(accelerator); var op = new ThrowsOnDemand(); registry.Register(op);
+        using var executor = new GraphExecutor(accelerator, new GraphCompiler(registry).Compile(graph), new Dictionary<string, Tensor>());
+        var x = RandomFloats(n, seed: 43);
+        using var xBuf = accelerator.Allocate1D(x);
+        var feed = new Dictionary<string, Tensor> { ["x"] = new Tensor(xBuf.View, new[] { 1, n }, "x") };
+        int Rented() => executor.Pool.RentedBuffers().Count;
+        foreach (bool sync in new[] { false, true })
+        {
+            string path = sync ? "Run" : "RunAsync";
+            async Task Good(string tag)
+            {
+                var outs = sync ? executor.Run(feed) : await executor.RunAsync(feed);
+                await accelerator.SynchronizeAsync();
+                AssertClose(x.Select(v => MathF.Abs(v) + MathF.Max(0f, v)).ToArray(), await outs["y"].Data.SubView(0, n).CopyToHostAsync(), 0f, $"{path}, {tag}, y: ");
+                AssertClose(x.Select(v => -v).ToArray(), await outs["e"].Data.SubView(0, n).CopyToHostAsync(), 0f, $"{path}, {tag}, e: ");
+                executor.ReturnOutputs(outs.Values);
+            }
+            await Good("first"); await Good("second");
+            int before = Rented();
+            for (int i = 0; i < 3; i++)
+            {
+                op.Throw = true;
+                try { if (sync) executor.Run(feed); else await executor.RunAsync(feed); throw new Exception($"{path}: the operator did not throw"); }
+                catch (Exception e) when (e.ToString().Contains("the test's operator throws")) { }
+                finally { op.Throw = false; }
+                if (Rented() != before) throw new Exception($"{path}: {Rented()} buffers are rented after failure {i + 1}, {before} before");
+            }
+            await Good("after three failures");
+            if (Rented() != before) throw new Exception($"{path}: {Rented()} buffers are rented after the good run, {before} before");
+        }
+    });
+
     [TestMethod]
     public async Task PoolScratch_EscapedSequencePieceIsNotRecycled() => await RunTest(async accelerator =>
     {

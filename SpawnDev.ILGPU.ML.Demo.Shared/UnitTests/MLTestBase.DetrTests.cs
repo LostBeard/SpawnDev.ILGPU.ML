@@ -184,8 +184,13 @@ public abstract partial class MLTestBase
         var (px, w, h) = await StreetRgba(http);
         await using var onnxBytes = await OpenModelStreamAsync(http, HuggingFaceClient.GetDownloadUrl("onnx-community/dfine_s_coco-ONNX", "onnx/model.onnx"));
         using var rgba = accelerator.Allocate1D(px);
-        foreach (bool capture in new[] { false, true })
+        double savedHeavy = Graph.GraphExecutor.HeavySubmitFlops;
+        try
         {
+        // direct with a submit before every heavy node (the rule until 12-22) against the submit by work, twice in turn; then the replay
+        foreach (var (capture, heavy) in new[] { (false, 0.0), (false, savedHeavy), (false, 0.0), (false, savedHeavy), (true, savedHeavy) })
+        {
+            Graph.GraphExecutor.HeavySubmitFlops = heavy;
             using var pipeline = new Pipelines.DetrDetectionPipeline(await SessionFromStreamAsync(accelerator, onnxBytes), accelerator) { EnableGraphCapture = capture };
             var times = new List<double>();
             for (int f = 0; f < 40; f++)
@@ -203,13 +208,17 @@ public abstract partial class MLTestBase
                     long launches = SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.ProfileCpuDispatchCount; double nodes = p.Values.Sum(e => e.WallMs), launch = shader + args + bind + encode;
                     Console.WriteLine($"[DETR] profile frame {f}: {r.InferenceTimeMs:F1} ms, {p.Values.Sum(e => e.Dispatches)} dispatches, {p.Values.Sum(e => e.Count)} nodes; host time in the nodes {nodes:F1} ms, "
                         + $"of it ILGPU's launches {launch:F1} ms ({launches} launches, {1000 * launch / Math.Max(1, launches):F1} us each: shader {shader:F1}, arguments {args:F1}, bind group {bind:F1}, encode {encode:F1} ms), ML around them {nodes - launch:F1} ms");
+                    Console.WriteLine($"[DETR] submits {SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.ProfileBatchSubmitCount}, {SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.ProfileBatchSubmitMs:F1} ms in them; by "
+                        + string.Join("; ", SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.ProfileBatchSubmitCallers.OrderByDescending(kv => kv.Value).Take(5).Select(kv => $"{kv.Value} x {kv.Key}")));
                     foreach (var (op, e) in p.OrderByDescending(kv => kv.Value.Dispatches).Take(15))
-                        Console.WriteLine($"[DETR] OP {op,-22} n={e.Count,5} dispatches={e.Dispatches,6} wall={e.WallMs,7:F1} ms");
+                        Console.WriteLine($"[DETR] OP {op,-22} n={e.Count,5} dispatches={e.Dispatches,6} wall={e.WallMs,7:F1} ms, launches {e.LaunchMs,6:F1}, submits {e.Submits,4} {e.SubmitMs,6:F1} ms");
                 }
             }
             times.Sort();
-            Console.WriteLine($"[DETR] D-FINE-S WebGPU capture={capture}: median {times[times.Count / 2]:F1} ms (min {times[0]:F1}, max {times[^1]:F1}) over {times.Count} frames, {pipeline.CaptureStatus}");
+            Console.WriteLine($"[DETR] D-FINE-S WebGPU capture={capture} heavy-node limit {heavy:E1}: median {times[times.Count / 2]:F1} ms (min {times[0]:F1}, max {times[^1]:F1}) over {times.Count} frames, {pipeline.CaptureStatus}");
         }
+        }
+        finally { Graph.GraphExecutor.HeavySubmitFlops = savedHeavy; }
     });
 
     /// <summary>

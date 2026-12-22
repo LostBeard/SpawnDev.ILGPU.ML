@@ -276,12 +276,11 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
-    /// CUDA: a decode step uploads experts ahead for the block after it, guessed with that block's router on its own input (MoEOperator.AheadMost). Three blocks, a pool
-    /// for 10 of their 36 experts, 16 tokens; the routers resemble each other, so guesses are right often but not always. Whatever was guessed, every output has the bits it has
-    /// without guessing and with every upload waited for.
+    /// CUDA: a decode step whose missing experts are uploaded beside its kernels (<see cref="ExpertStore.TryAdmitBeside"/>). Three blocks, a pool for 10 of their 36 experts, 16 tokens: every output has
+    /// the bits it has when every upload is waited for.
     /// </summary>
     [TestMethod(Timeout = 300000)]
-    public Task MoE_OneToken_ExpertsSentAhead_SameBits() => RunTest(async accelerator =>
+    public Task MoE_OneToken_UploadsBesideTheKernels_SameBits() => RunTest(async accelerator =>
     {
         if (accelerator.AcceleratorType != AcceleratorType.Cuda) throw new UnsupportedTestException("uploads on a second stream: CUDA only");
         const int Blocks = 3, nEmbd = 1024, nFf = 512, nExpert = 12, topK = 4, Tokens = 16, SlotCount = 10, matrix = nEmbd * nFf;
@@ -296,12 +295,12 @@ public abstract partial class MLTestBase
         using var none = accelerator.Allocate1D<float>(4); using var outBuf = accelerator.Allocate1D<float>(nEmbd);
         var routerBufs = routers.Select(r => accelerator.Allocate1D(r)).ToArray();
         var xs = Enumerable.Range(0, Tokens).Select(_ => accelerator.Allocate1D(Enumerable.Range(0, nEmbd).Select(_ => (float)(rng.NextDouble() * 2 - 1) * 2e-3f).ToArray())).ToArray();
-        int mostWas = MoEOperator.AheadMost, depthWas = MoEOperator.AheadDepth; bool besideWas = ExpertStore.UploadBeside;
+        bool besideWas = ExpertStore.UploadBeside;
         try
         {
-            async Task<(float[][] Out, long Ahead, long Used, long Misses)> Run(int most, bool beside)
+            async Task<(float[][] Out, long Beside, long Misses)> Run(bool beside)
             {
-                MoEOperator.AheadMost = most; MoEOperator.AheadDepth = 6; ExpertStore.UploadBeside = beside;
+                ExpertStore.UploadBeside = beside;
                 using var store = new ExpertStore(accelerator, Blocks, nExpert, halfLifeTokens: 0.5);
                 foreach (var (name, bytes) in file) store.AddTensor(name, name[^1] - '0', bytes.Length / nExpert);
                 foreach (var (name, bytes) in file) store.Fill(name, bytes);
@@ -326,23 +325,21 @@ public abstract partial class MLTestBase
                             if (moe.LastRoute != "one-launch") throw new Exception($"ran {moe.LastRoute}");
                             result.Add(await outBuf.CopyToHostAsync<float>(0, nEmbd));
                         }
-                    return (result.ToArray(), store.SentAhead, store.SentAheadUsed, store.Misses);
+                    return (result.ToArray(), store.StepsBeside, store.Misses);
                 }
                 finally { await accelerator.SynchronizeAsync(); pool.Dispose(); }
             }
-            var plain = await Run(0, beside: false); var beside = await Run(0, beside: true); var ahead = await Run(3, beside: true);
-            if (plain.Ahead != 0 || beside.Ahead != 0) throw new Exception("experts were sent ahead with AheadMost 0");
-            if (ahead.Used < 10 || ahead.Ahead <= ahead.Used || ahead.Misses >= beside.Misses) throw new Exception($"{ahead.Ahead} experts sent ahead, {ahead.Used} of them picked, {ahead.Misses} misses instead of {beside.Misses}: the test needs right and wrong guesses");
-            foreach (var (what, got) in new[] { ("beside", beside.Out), ("sent ahead", ahead.Out) })
-                for (int i = 0; i < plain.Out.Length; i++)
-                    for (int n = 0; n < nEmbd; n++)
-                        if (BitConverter.SingleToInt32Bits(got[i][n]) != BitConverter.SingleToInt32Bits(plain.Out[i][n]))
-                            throw new Exception($"{what}, token {i / Blocks} block {i % Blocks}: value {n} is {got[i][n]:G9}, with every upload waited for {plain.Out[i][n]:G9}");
-            Console.WriteLine($"[MoE ahead] {Tokens} tokens x {Blocks} blocks: {beside.Misses} misses, with guessing {ahead.Misses}; {ahead.Ahead} sent ahead, {ahead.Used} of them picked; same bits");
+            var plain = await Run(beside: false); var beside = await Run(beside: true);
+            if (plain.Beside != 0 || beside.Beside < Tokens * Blocks / 2 || beside.Misses != plain.Misses) throw new Exception($"{beside.Beside} of {Tokens * Blocks} steps uploaded beside the kernels ({plain.Beside} with that off), {beside.Misses} misses ({plain.Misses})");
+            for (int i = 0; i < plain.Out.Length; i++)
+                for (int n = 0; n < nEmbd; n++)
+                    if (BitConverter.SingleToInt32Bits(beside.Out[i][n]) != BitConverter.SingleToInt32Bits(plain.Out[i][n]))
+                        throw new Exception($"token {i / Blocks} block {i % Blocks}: value {n} is {beside.Out[i][n]:G9}, with every upload waited for {plain.Out[i][n]:G9}");
+            Console.WriteLine($"[MoE beside] {Tokens} tokens x {Blocks} blocks: {beside.Misses} misses, {beside.Beside} steps uploaded beside the kernels; same bits");
         }
         finally
         {
-            MoEOperator.AheadMost = mostWas; MoEOperator.AheadDepth = depthWas; ExpertStore.UploadBeside = besideWas;
+            ExpertStore.UploadBeside = besideWas;
             foreach (var b in routerBufs) b.Dispose(); foreach (var b in xs) b.Dispose();
         }
     });

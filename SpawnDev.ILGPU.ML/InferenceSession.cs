@@ -2604,7 +2604,7 @@ public class InferenceSession : IDisposable, IDeviceSized
     /// <summary>The routed experts of a model that keeps only part of them on the device; null when all of them are.</summary>
     internal Kernels.ExpertStore? Experts => _registry.Experts;
     /// <summary>Tensors rented from the session's pool and not given back.</summary>
-    internal int LivePoolBuffers => _executor.Pool.LiveBufferCount;
+    internal int LivePoolBuffers => _executor.Pool.RentedBuffers().Count;
 
     /// <summary>
     /// Create an InferenceSession from a SEEKABLE .gguf stream by STREAMING the weights to the GPU — never

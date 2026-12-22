@@ -67,33 +67,10 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
             ctx.GetString("act", "swiglu_oai") == "silu");
     }
 
-    /// <summary>A/B: how many experts a decode step uploads ahead for the block after it (env GGUF_MOE_AHEAD, 0 = none), looked for among the
-    /// <see cref="AheadDepth"/> best of that block's router on THIS block's input (GGUF_MOE_AHEAD_DEPTH).</summary>
-    internal static int AheadMost = int.TryParse(Environment.GetEnvironmentVariable("GGUF_MOE_AHEAD"), out int most) ? most : 2;
-    internal static int AheadDepth = int.TryParse(Environment.GetEnvironmentVariable("GGUF_MOE_AHEAD_DEPTH"), out int depth) ? depth : 12;
-
-    // Block b's router and bias as its last run bound them (weights stay where they are for the life of the session). The block before it reads them to guess what
-    // block b will pick: a residual stream changes little from one block to the next.
-    private readonly Dictionary<int, (ArrayView1D<float, Stride1D.Dense> Weight, ArrayView1D<float, Stride1D.Dense>? Bias)> _routers = new();
-
-    /// <summary>Router matmul + bias into a pool tensor [T, n_expert] (caller returns it). <paramref name="ahead"/>: a second row holds the next block's logits for
-    /// this block's input (a decode step whose experts are uploaded beside its kernels).</summary>
-    private Tensor BuildLogits(OnnxOpContext ctx, in Dims d, out bool ahead)
+    /// <summary>Router matmul + bias into a pool tensor [T, n_expert] (caller returns it).</summary>
+    private Tensor BuildLogits(OnnxOpContext ctx, in Dims d)
     {
-        ahead = false;
-        (ArrayView1D<float, Stride1D.Dense> Weight, ArrayView1D<float, Stride1D.Dense>? Bias) next = default;
-        if (d.T == 1 && AheadMost > 0 && StoreOf(ctx, out int block) is { CanSendAhead: true } && ctx.QuantizedWeights?.ContainsKey(ctx.InputNames[1]) != true)
-        {
-            _routers[block] = (ctx.Inputs[1].Data, ctx.Inputs.Length > 2 && ctx.Inputs[2] != null ? ctx.Inputs[2].Data : null);
-            ahead = _routers.TryGetValue(block + 1, out next) && next.Weight.Length == ctx.Inputs[1].Data.Length;
-        }
-        var logits = ctx.Pool.Rent(new[] { ahead ? 2 : d.T, d.NExpert }, "_moe_logits");
-        if (ahead)
-        {
-            var row = logits.Data.SubView(d.NExpert, d.NExpert);
-            if (!reg.FusedDequant.TryF32Row(ctx.Inputs[0].Data, next.Weight, row, d.NEmbd, d.NExpert)) ahead = false;
-            else if (next.Bias is { } bias) reg.ElementWise.AddBias(row, bias, d.NExpert, d.NExpert);
-        }
+        var logits = ctx.Pool.Rent(new[] { d.T, d.NExpert }, "_moe_logits");
         // router weight is [n_expert][n_embd] (same transposed-read layout as an expert), so it's one linear.
         ExpertLinear(ctx, ctx.Inputs[0].Data, 1, d.NEmbd, d.NExpert, d.T, d.NEmbd, d.NExpert, logits.Data);
         if (ctx.Inputs.Length > 2 && ctx.Inputs[2] != null)
@@ -127,8 +104,8 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
     public void Execute(OnnxOpContext ctx)
     {
         var d = ReadDims(ctx);
-        var logits = BuildLogits(ctx, d, out bool ahead);
-        var host = new float[(ahead ? 2 : d.T) * d.NExpert];
+        var logits = BuildLogits(ctx, d);
+        var host = new float[d.T * d.NExpert];
         CopyLogitsToReadback(logits, host.Length).View.SubView(0, host.Length).CopyToCPU(host);
         ctx.Pool.Return(logits);
         RunExperts(ctx, d, host);
@@ -139,8 +116,8 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
     public async Task ExecuteAsync(OnnxOpContext ctx)
     {
         var d = ReadDims(ctx);
-        var logits = BuildLogits(ctx, d, out bool ahead);
-        int count = (ahead ? 2 : d.T) * d.NExpert;
+        var logits = BuildLogits(ctx, d);
+        int count = d.T * d.NExpert;
         var host = await CopyLogitsToReadback(logits, count).CopyToHostAsync<float>(0, count).ConfigureAwait(false);
         ctx.Pool.Return(logits);
         RunExperts(ctx, d, host);
@@ -164,7 +141,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         }
 
         Trace?.Invoke(ctx.Inputs[0].Data, T, nEmbd, sel);
-        if (T == 1 && RunOneToken(ctx, d, sel, w, logitsHost.AsSpan(d.NExpert))) return;
+        if (T == 1 && RunOneToken(ctx, d, sel, w)) return;
         reg.ElementWise.Fill(ctx.Outputs[0].Data, T * nEmbd, 0f);
 
         // expert e's rows are first[e] .. first[e + 1], in token order
@@ -381,8 +358,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
     /// A decode step: all picked experts in two launches, when the three expert tensors are of types <see cref="FusedDequantMatMul.SupportsExperts"/> takes
     /// and have no biases. False: nothing was run, the caller takes the general path.
     /// </summary>
-    /// <param name="nextLogits">The next block's router on this block's input (<see cref="BuildLogits"/>), or empty.</param>
-    private bool RunOneToken(OnnxOpContext ctx, in Dims d, int[] sel, float[] w, ReadOnlySpan<float> nextLogits)
+    private bool RunOneToken(OnnxOpContext ctx, in Dims d, int[] sel, float[] w)
     {
         LastRoute = "per-expert";
         int E = d.TopK, nEmbd = d.NEmbd, nFf = d.NFf;
@@ -448,12 +424,6 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
             reg.FusedDequant.ExpertsDown(act.Data, down, plan, ctx.Outputs[0].Data, E, nFf, nEmbd, downType);
         }
         finally { ctx.Pool.Return(act); }
-        if (store != null && nextLogits.Length == d.NExpert)
-        {
-            Span<int> best = stackalloc int[Math.Clamp(AheadDepth, 1, d.NExpert)]; Span<float> weight = stackalloc float[best.Length];
-            TopKSoftmax(nextLogits, best, weight);
-            store.SendAhead(block + 1, best, AheadMost);
-        }
         LastRoute = "one-launch";
         return true;
     }

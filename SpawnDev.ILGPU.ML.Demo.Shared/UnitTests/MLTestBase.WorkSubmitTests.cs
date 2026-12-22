@@ -30,6 +30,10 @@ public abstract partial class MLTestBase
         // Add: the larger input's elements; an unknown (null) input is skipped
         double add = GraphExecutor.EstimateNodeFlops("Add", new int[]?[] { new[] { 1, 64, 32, 32 }, null, new[] { 64, 1, 1 } });
         if (add != 64 * 32 * 32) throw new Exception($"Add estimate {add}, expected {64 * 32 * 32}");
+        // A heavy op the estimator cannot size gets a command buffer of its own: an infinite estimate, not its element count
+        foreach (var (op, shapes) in new (string, int[]?[])[] { ("Einsum", new int[]?[] { new[] { 1, 64, 64 }, new[] { 1, 64, 64 } }), ("MultiHeadAttention", new int[]?[] { new[] { 1, 64, 64 } }),
+            ("Conv", new int[]?[] { new[] { 1, 8, 32, 32 }, null }), ("MatMul", new int[]?[] { null, new[] { 64, 64 } }) })
+            if (!double.IsPositiveInfinity(GraphExecutor.EstimateNodeFlops(op, shapes))) throw new Exception($"{op} without a known size is estimated at {GraphExecutor.EstimateNodeFlops(op, shapes):E3}");
         await Task.CompletedTask;
     });
 
@@ -73,14 +77,16 @@ public abstract partial class MLTestBase
         const int outN = C * H * W;
         double perConv = GraphExecutor.EstimateNodeFlops("Conv", new int[]?[] { new[] { 1, C, H, W }, new[] { C, C, 3, 3 } });
 
+        long streamSubmits = 0;                                    // of the forward alone: WebGPU's own count
         async Task<(float[] Data, int Submits)> Run(double budget, bool sync = false)
         {
             using var ex = new GraphExecutor(accelerator, compiled, weights) { SubmitWorkBudgetFlopsOverride = budget };
             using var inBuf = accelerator.Allocate1D(inData);
             using var hostBuf = accelerator.Allocate1D<float>(outN);
             var feeds = new Dictionary<string, Tensor> { ["x"] = new Tensor(inBuf.View, new[] { 1, C, H, W }) };
+            var gpu = accelerator as global::SpawnDev.ILGPU.WebGPU.WebGPUAccelerator; await accelerator.SynchronizeAsync(); streamSubmits = gpu?.StreamSubmitCount ?? 0;
             var outs = sync ? ex.Run(feeds) : await ex.RunAsync(feeds);
-            int submits = GraphExecutor.LastRunWorkSubmitCount;
+            int submits = GraphExecutor.LastRunWorkSubmitCount; streamSubmits = (gpu?.StreamSubmitCount ?? 0) - streamSubmits;
             await hostBuf.View.CopyFromAsync(outs[$"r{Layers - 1}"].Data.SubView(0, outN));
             await accelerator.SynchronizeAsync();
             return (await hostBuf.CopyToHostAsync<float>(0, outN), submits);
@@ -98,6 +104,24 @@ public abstract partial class MLTestBase
                 throw new Exception($"{BackendName}: output[{i}] = {tiny.Data[i]} with submits, {off.Data[i]} without: a submit changed the math");
         // Negative control: the stack is not trivially constant (a broken graph returning zeros would compare equal).
         if (off.Data.All(v => v == 0f)) throw new Exception($"{BackendName}: the conv stack produced all zeros - the comparison proves nothing");
+
+        // Heavy nodes (the convs) share a command buffer while they are small: none is submitted alone at the default, every conv after the first at 0, every second one when two fill it.
+        double savedHeavy = GraphExecutor.HeavySubmitFlops; var quietBy = new Dictionary<bool, long>();
+        try
+        {
+            foreach (var (heavy, want) in new[] { (savedHeavy, 0), (0.0, Layers - 1), (perConv * 1.5, (Layers - 1) / 2) })
+                foreach (bool sync in new[] { false, true })
+                {
+                    GraphExecutor.HeavySubmitFlops = heavy;
+                    var r = await Run(GraphExecutor.SubmitWorkBudgetFlops, sync);
+                    if (r.Submits != (webgpu ? want : 0)) throw new Exception($"{BackendName}: {(sync ? "Run" : "RunAsync")} with a heavy-node limit of {heavy:E2} submitted {r.Submits} time(s), expected {(webgpu ? want : 0)}");
+                    if (heavy == savedHeavy) quietBy[sync] = streamSubmits; else if (webgpu && heavy == 0 && streamSubmits - quietBy[sync] != want) throw new Exception($"{BackendName}: {(sync ? "Run" : "RunAsync")} submitted {streamSubmits} time(s) with a submit before every conv, {quietBy[sync]} without: {want} more expected");
+                    for (int i = 0; i < outN; i++)
+                        if (BitConverter.SingleToInt32Bits(off.Data[i]) != BitConverter.SingleToInt32Bits(r.Data[i]))
+                            throw new Exception($"{BackendName}: heavy-node limit {heavy:E2}: output[{i}] = {r.Data[i]}, {off.Data[i]} without submits");
+                }
+        }
+        finally { GraphExecutor.HeavySubmitFlops = savedHeavy; }
 
         // The synchronous Run path has its own loop and its own work-based submit: same contract.
         var syncTiny = await Run(perConv * 1.5, sync: true);

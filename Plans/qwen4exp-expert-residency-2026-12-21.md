@@ -124,7 +124,7 @@ off 55 / 50 / 43 / 47 and 53 / 49 / 42 / 46 ms, on 52 / 47 / 40 / 44 and 51 / 49
 
 **The prefetch by the next router, replayed on the full model's trace** (2026-12-22, `--slots 3279 --only ..`, the last 179 tokens; misses the device waits for / uploads nobody used / idle ms a token):
 none 62.7 / 0 / 12.3; 1 of the best 8 47.4 / 20 / 10.1; 2 of 8 40.2 / 36 / 9.2; **2 of 12 38.0 / 50 / 8.9**; 3 of 8 36.9 / 46 / 9.5; 3 of 12 33.1 / 72 / 9.4; 4 of 12 30.1 / 88 / 11.0; perfect knowledge, 3 at most: 7.8 / 0 / 2.1.
-More than two do not fit in the time between two routings, and only 30 % of them are right. Built that way: `ExpertStore.SendAhead`, `MoEOperator.AheadMost` = 2 (env GGUF_MOE_AHEAD, 0 = off), `AheadDepth` = 12.
+More than two do not fit in the time between two routings, and only 30 % of them are right. Built that way, measured, and taken out again (below).
 Tried on the same trace and worse: how often an expert was picked lately as a prior (11.5-12.3 ms: what is not on the device is by its nature rarely picked), a per-expert correction learned from
 the picks (9.6, 10.6), a threshold on the chance by rank (9.5-11.5).
 
@@ -141,13 +141,18 @@ PEAK below ~11 GB, so it has to count what is allocated after it.
 | the same part of every block | 15.0 | 23.7 |
 | experts that miss change places with ones that miss less (at most 4 a token) | 12.7 (1.6 changes) | 22.0 (3.8 changes) |
 
-**The next block's router: BUILT, no gain measured yet** (Lore, full model, four chats: 47.5 ms a token without, 47.3 with 2 a block; the replay above had said 3 ms). On the full trace router l + 1, applied to block l's MoE input, names 4.51 of the 8 experts of block l + 1 (5.89 in its best 16). What counts are the ones that miss:
-`sim_expert_prefetch.py .. --next` replays it once the logits are there. Design:
-- The graph gives MoE node l the router (and bias) of block l + 1 as optional inputs; one more row product, and both rows of logits come back in the one readback.
-- After its own uploads, block l's step sends the best candidates that are not on the device on the second stream. They take slots by the same policy, never one of block l's experts, at a priority below a
-  real use, so a wrong guess is the first to go.
-- In block l + 1 a preloaded expert counts as "on its way": it runs in the second launch, behind the event. Anything else that uploads or reads a slot on the default stream first waits for the second one.
-- Only from page-locked memory: a copy from pageable memory can hold the host, which has kernels to launch.
+**The next block's router: built, measured, removed (2026-12-22).** The device read block l + 1's router on block l's input along with its own, and sent the two best candidates that were not there on the
+second stream. Decode, full model, RTX 2060, automatic pool, median ms a token for plain / code / chat / chat with thinking, alternated twice (Lore, cea86904):
+
+| | round 1 | round 2 | average |
+|---|---|---|---|
+| without | 52.5 / 46.8 / 41.9 / 44.7 | 53.9 / 47.7 / 42.5 / 45.8 | 47.0 |
+| two a block | 51.8 / 49.0 / 43.3 / 45.4 | 52.1 / 48.4 / 43.0 / 45.0 | 47.3 |
+
+Means per chat: 49.8 without, 50.4 with. The rounds without it differ by 1.0 ms, so: no gain. Sent / used / misses (misses without): plain 2,220 / 638 / 1,600 (2,556), code 169 / 56 / 2,458 (2,539),
+chat 105 / 11 / 1,093 (1,109), chat with thinking 1 / 0 / 2,237 (2,237). Where it sends, 960 misses fewer bring 1.3 ms in the median and nothing in the mean, for 7.9 instead of 5.3 GB of uploads. In the other
+chats it hardly sends (assumed: the rule finds no slot it may take; not looked into), so this says nothing about a prefetch that would send there. The replay had promised 3 ms. A prefetch that is right more often than 30 % would be another matter; the code is in cea86904
+(`ExpertStore.SendAhead`, `ExpertSlotPolicy.Reserve`, `MoEOperator.AheadMost`). What a PROMPT sends ahead stays (next section): there most of a block's experts are needed, so nearly every one is right.
 
 ## A long prompt: all parts through one block, then the next (2026-12-22, branch `tuvok/expert-overlap`)
 
@@ -173,7 +178,26 @@ a round, 10,240 for 4,096 tokens. Between two blocks a part keeps its residual o
   first). The last round: what was used rarely goes first, and what decoding will ask for stays.
 - A part that fails: the others give their buffers back and the recurrent state is void; only a new sequence can follow.
 
-Tiny model, 17 of 32 slots, 22 tokens in four parts: 11 uploads against 42 one after the other, the same bits, also with every rented buffer filled with NaN. **The full model is not measured yet.**
+Tiny model, 17 of 32 slots, 22 tokens in four parts: 11 uploads against 42 one after the other, the same bits, also with every rented buffer filled with NaN.
+
+**The full model** (RTX 2060, automatic pool, 6,000 tokens; Lore, 2026-12-22; each pair of columns alternated twice):
+
+| order | prompt | misses | sent ahead (used) | uploaded |
+|---|---|---|---|---|
+| one after the other, no walk (a98d2d68) | 33.7 s | 51,002 | - | 106.5 GB |
+| one after the other, walk (a98d2d68) | 25.4 s | 12,258 | 29,293 (26,005) | 84.8 GB |
+| one after the other, walk (bf28f9fe) | 26.0 / 26.3 s | 19,670 | 22,622 (17,846) | 87.7 GB |
+| four parts in turn (bf28f9fe) | **21.8 / 21.0 s** | 6,329 | 12,194 (10,107) | 38.4 GB |
+
+The logits of one and of four parts together are the same bits (248,320 values after the prompt and after the last token, long and short chat). Decode after it: 52 / 51 against 52 / 53 ms. Peak card memory
+11,065 MB in all.
+
+**The same prompt again in the session** (Lore, cea86904, a short chat in between): four in turn 20.7 s, then **16.7 s** (33.8 GB uploaded); one after the other 26.1 s, then 21.6 s (81.0 GB). About 11 s of that is
+compute (estimate: 1.9 s a part with every expert resident), so about 5.5 s are left; the uploads alone take 4 to 5 s at the measured rate, so little of them seems hidden yet. OPEN.
+
+**What the first prompt of a session pays** (3-block cut, every expert resident, four in turn / one after the other, a new session each time): 6,000 tokens first 5.9 / 4.9 s, again 2.5 / 2.1. After a first prompt of
+1,100 tokens (3.2 / 3.0 s) the 6,000 take 2.8 / 2.6 s, again 2.0 / 2.0; after 1,904 (3.2 / 3.2 s) 2.8 / 2.4, again 2.1 / 2.1. So any first prompt pays most of it, and the full model hardly more than the cut (4.0-4.6 against
+2.8-3.4 s): that fits kernel compilation, which was not measured by itself. 0.3 to 0.8 s stay with the first LONG prompt. OPEN.
 
 ## The alternative to measure against: compute misses on the CPU
 

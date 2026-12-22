@@ -49,46 +49,6 @@ public abstract partial class MLTestBase
         }
     }
 
-    /// <summary>Slots given ahead of use (<see cref="ExpertSlotPolicy.Reserve"/>): free ones first, then those of the least wanted experts, never one that this token used, also right after a prompt
-    /// has filled the pool; no hit or miss is counted; and a wrong guess is evicted before an expert that was used since.</summary>
-    [TestMethod]
-    public Task ExpertSlotPolicy_Reserve_TakesOnlyWhatIsLessWanted()
-    {
-        static string S(IEnumerable<int> x) => string.Join(",", x);
-        var policy = new ExpertSlotPolicy(blocks: 2, experts: 16, slots: 6, halfLifeTokens: 4);
-        var slots = new int[4]; var missed = new bool[4]; var chosen = new int[4]; var given = new int[4];
-        policy.Admit(0, new[] { 1, 2, 3, 4 }, slots, missed);
-        // two free slots, everything else used just now: two guesses fit, the third does not
-        int n = policy.Reserve(1, new[] { 5, 6, 7 }, chosen.AsSpan(0, 3), given.AsSpan(0, 3));
-        if (n != 2 || chosen[0] != 5 || chosen[1] != 6 || slots.Contains(given[0]) || slots.Contains(given[1])) throw new Exception($"free slots: {n} given, experts {S(chosen)}, slots {S(given)}, in use {S(slots)}");
-        if (policy.Hits != 0 || policy.Misses != 4) throw new Exception($"{policy.Hits} hits and {policy.Misses} misses: a guess was counted");
-        // right: a hit in the slot it was given; experts already there are skipped
-        int five = policy.SlotOf(1, 5);
-        if (policy.Admit(1, new[] { 5 }, slots, missed) != 0 || slots[0] != five) throw new Exception("a guess that was right is a miss");
-        // 12 tokens later 1..4 and 6 are old. 1 and 2 run now, so the guesses may take the slots of 3, 4 and 6 only, and not of 5
-        for (int t = 0; t < 12; t++) policy.NextToken();
-        policy.Admit(1, new[] { 5 }, slots, missed);
-        policy.Admit(0, new[] { 1, 2 }, slots, missed);
-        n = policy.Reserve(1, new[] { 5, 8, 9, 10, 11 }, chosen, given);
-        if (n != 3 || S(chosen.Take(3)) != "8,9,10") throw new Exception($"{n} given to {S(chosen)}, expected three: 8,9,10");
-        if (policy.SlotOf(0, 1) < 0 || policy.SlotOf(0, 2) < 0 || policy.SlotOf(1, 5) < 0) throw new Exception("a guess took the slot of an expert in use");
-        if (policy.SlotOf(0, 3) >= 0 || policy.SlotOf(0, 4) >= 0 || policy.SlotOf(1, 6) >= 0) throw new Exception("an old expert kept its slot");
-        // all wrong: the next three misses go into exactly these slots
-        var wrong = given.Take(3).Order().ToArray();
-        if (policy.Admit(0, new[] { 12, 13, 14 }, slots, missed) != 3 || !slots.Take(3).Order().SequenceEqual(wrong)) throw new Exception($"misses went into slots {S(slots.Take(3))}, the wrong guesses hold {S(wrong)}");
-
-        // a prompt of two tokens has just filled the pool. The next token runs 0 and 3: a guess may take the slots of what the prompt used once, 1 and 2, but not of 0 (used now) nor of 3, 4, 5 (used twice)
-        var full = new ExpertSlotPolicy(blocks: 2, experts: 16, slots: 6, halfLifeTokens: 4);
-        full.NextToken(2);
-        full.AdmitPrompt(0, new[] { 0, 1, 2, 3, 4, 5 }, new[] { 1, 1, 1, 2, 2, 2 }, 2, full.Token, false, false, new int[6], new bool[6]);
-        full.NextToken();
-        full.Admit(0, new[] { 0, 3 }, slots, missed);
-        n = full.Reserve(1, new[] { 7, 8, 9, 10 }, chosen, given);
-        var there = Enumerable.Range(0, 6).Where(e => full.SlotOf(0, e) >= 0).ToArray();
-        if (n != 2 || S(there) != "0,3,4,5") throw new Exception($"after a prompt: {n} guesses got a slot, expected 2; of the prompt's experts {S(there)} are there, expected 0,3,4,5");
-        return Task.CompletedTask;
-    }
-
     /// <summary>
     /// A prompt in parts walks all blocks in circles (<see cref="ExpertSlotPolicy.AdmitPrompt"/>). 6 blocks of 8 experts, all needed in every pass, 32 slots: evicting the least recently used one misses
     /// everything in every pass; what is needed last must go instead. Blocks that are dear to bring back stay once they are there. After the last pass the experts used most are on the device,

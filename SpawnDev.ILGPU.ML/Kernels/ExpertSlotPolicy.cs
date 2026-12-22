@@ -121,41 +121,10 @@ internal sealed class ExpertSlotPolicy
     }
 
     /// <summary>
-    /// Slots for experts that <paramref name="block"/>'s next step will probably pick: the first of <paramref name="candidates"/> (best first) that are not on the
-    /// device, at most <paramref name="slots"/>.Length. <paramref name="chosen"/>[i] = the expert the caller uploads into <paramref name="slots"/>[i]. Each gets the
-    /// priority of a use one half-life ago, so a wrong guess is among the first to go. It takes the place of the least wanted expert, but never of one worth a use at the current token: the slots the
-    /// running step reads are safe. (It used to take only what was not worth a use one half-life ago: after a prompt of 18 tokens that was nothing, and a whole chat went by without a guess.)
-    /// Neither a hit nor a miss is counted. Returns how many were given a slot.
-    /// </summary>
-    public int Reserve(int block, ReadOnlySpan<int> candidates, Span<int> chosen, Span<int> slots)
-    {
-        double now = _token / _halfLife, given = now - 1;
-        int n = 0;
-        foreach (int e in candidates)
-        {
-            if (n == slots.Length) break;
-            if (_slotOf[Key(block, e)] < 0) chosen[n++] = e;
-        }
-        if (n == 0) return 0;
-        int victims = n > _free.Count ? FindVictims(n - _free.Count) : 0, v = 0, done = 0;
-        for (; done < n; done++)
-        {
-            if (!_free.TryPop(out int s))
-            {
-                if (v == victims || !(_victimPriority[v] < now)) break;
-                s = _victimSlot[v++]; _slotOf[_keyOf[s]] = -1;
-            }
-            int key = Key(block, chosen[done]);
-            _priority[key] = Math.Max(_priority[key], given);
-            _keyOf[s] = key; _slotOf[key] = s; _slotPriority[s] = _priority[key] + _dearness[block]; slots[done] = s;
-        }
-        return done;
-    }
-
-    /// <summary>
-    /// Slots for the experts that a prompt will probably need later in the block it is in, or in the next one (after <see cref="AdmitPrompt"/>): like <see cref="Reserve"/>, but it takes the
-    /// place only of experts behind the walk, never of one this block or a block ahead needs. Their priority stays what earlier uses made it: a wrong guess is the first to go afterwards.
-    /// Nothing in a short prompt (<see cref="AdmitPrompt"/> evicted as in decoding): there the running block's experts are not held.
+    /// Slots for the experts that a prompt will probably need later in the block it is in, or in the next one (after <see cref="AdmitPrompt"/>): the first of <paramref name="candidates"/> that are not
+    /// on the device, at most <paramref name="slots"/>.Length. <paramref name="chosen"/>[i] = the expert the caller uploads into <paramref name="slots"/>[i]. It takes the place only of experts behind
+    /// the walk, never of one this block or a block ahead needs. Their priority stays what earlier uses made it: a wrong guess is the first to go afterwards. Neither a hit nor a miss is counted.
+    /// Nothing in a short prompt (<see cref="AdmitPrompt"/> evicted as in decoding): there the running block's experts are not held. Returns how many were given a slot.
     /// </summary>
     public int ReservePrompt(int next, ReadOnlySpan<int> candidates, Span<int> chosen, Span<int> slots)
     {
