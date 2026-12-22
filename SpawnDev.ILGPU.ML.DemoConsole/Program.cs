@@ -26,6 +26,38 @@ if (args.Length >= 4 && args[0] == "WGSLDUMP")
     return 0;
 }
 
+// A GGUF's byte-level BPE against ids from llama.cpp (tools/qwen4exp-ref/make_tokenizer_fixture.py --merges 0 --texts corpus.json: the full vocabulary).
+//   dotnet run --project SpawnDev.ILGPU.ML.DemoConsole -c Release -- BPECHECK <model.gguf> <expected.json>
+if (args.Length >= 3 && args[0] == "BPECHECK")
+{
+    using var fs = File.OpenRead(args[1]);
+    var gguf = SpawnDev.ILGPU.ML.GGUF.GGUFParser.ParseHeader(fs);
+    var expected = JsonDocument.Parse(File.ReadAllText(args[2])).RootElement;
+    var texts = expected.GetProperty("texts").EnumerateArray().Select(t => t.GetString()!).ToArray();
+    int bad = 0;
+    foreach (var pre in expected.GetProperty("ids").EnumerateObject())
+    {
+        gguf.Metadata["tokenizer.ggml.pre"] = pre.Name;
+        var tok = SpawnDev.ILGPU.ML.Preprocessing.SentencePieceTokenizer.FromGGUF(gguf)!;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        int n = 0, wrong = 0; long ids = 0;
+        foreach (var w in pre.Value.EnumerateArray())
+        {
+            var want = w.EnumerateArray().Select(v => v.GetInt32()).ToArray(); var got = tok.Encode(texts[n]); ids += got.Length;
+            if (!got.SequenceEqual(want) && wrong++ < 12)
+            {
+                int at = 0; while (at < got.Length && at < want.Length && got[at] == want[at]) at++;
+                string P(int[] a) => JsonSerializer.Serialize(string.Join("|", a.Skip(Math.Max(0, at - 2)).Take(8).Select(i => tok.Decode(new[] { i }))));
+                Console.WriteLine($"  text {n}, id {at}: got {P(got)}, llama.cpp {P(want)}");
+            }
+            n++;
+        }
+        bad += wrong;
+        Console.WriteLine($"{pre.Name}: {n - wrong} of {n} texts equal, {ids:N0} ids in {sw.ElapsedMilliseconds} ms");
+    }
+    return bad == 0 ? 0 : 1;
+}
+
 // Live-bug probes (NOT PMT): dump box geometry for /face portrait and /detect street.
 //   dotnet run --project SpawnDev.ILGPU.ML.DemoConsole -c Release -- FACEDETECT [CUDA]
 //   dotnet run --project SpawnDev.ILGPU.ML.DemoConsole -c Release -- DETECTPROBE [CUDA]
