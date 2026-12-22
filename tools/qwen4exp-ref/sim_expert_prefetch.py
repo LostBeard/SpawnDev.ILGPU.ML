@@ -1,6 +1,7 @@
 """Can the experts of the NEXT block be loaded while this block computes? (Plans/qwen4exp-expert-residency-2026-12-21.md, step 4)
 
-usage: py -3.13 sim_expert_prefetch.py TRACE.npy [TRACE2.npy ..] [--next NEXT.npy] [--slots 2925] [--warm 1000] [--us 267] [--block-us 850] [--moe-us 280]
+usage: py -3.13 sim_expert_prefetch.py TRACE.npy [TRACE2.npy ..] [--next NEXT.npy] [--only KIND:MOST:LEAST ..] [--slots 2925] [--warm 1000] [--us 230] [--block-us 850] [--moe-us 110]
+The defaults for an upload and a block's experts are what expert_miss_bench.cs gives on an RTX 2060 (2026-12-22: 173 us a block with its router, 403 with one expert missing).
 TRACE.npy: int array [T, L, k], as for sim_expert_cache.py; several run one after the other, and the last one is scored. The cache is the engine's: one pool, decayed frequency with a half-life of 32 tokens.
 
 When block l's routing is known, a predictor scores the experts of block l + 1; the best ones that are not on the device (at most N) are uploaded on a second stream while
@@ -22,10 +23,11 @@ import numpy as np
 
 ap = argparse.ArgumentParser()
 ap.add_argument('trace', nargs='+'); ap.add_argument('--next'); ap.add_argument('--slots', type=int, default=2925); ap.add_argument('--warm', type=int, default=None)
-ap.add_argument('--us', type=float, default=267.0, help='one upload'); ap.add_argument('--block-us', type=float, default=850.0, help='from one routing to the next')
-ap.add_argument('--moe-us', type=float, default=280.0, help='the MoE of a block, all experts'); ap.add_argument('--half', type=float, default=32.0)
+ap.add_argument('--us', type=float, default=230.0, help='one upload'); ap.add_argument('--block-us', type=float, default=850.0, help='from one routing to the next')
+ap.add_argument('--moe-us', type=float, default=110.0, help='the MoE of a block, all experts'); ap.add_argument('--half', type=float, default=32.0)
 ap.add_argument('--gate-up', type=float, default=2 / 3)
 ap.add_argument('--quick', action='store_true', help='only the run without a predictor')
+ap.add_argument('--only', nargs='+', metavar='KIND:MOST:LEAST', help='only these runs, for example router:3:12 none:0:0 (several processes side by side)')
 a = ap.parse_args()
 files = [np.load(f).astype(np.int64) for f in a.trace]; trace = np.concatenate(files); T, L, k = trace.shape; E = int(trace.max()) + 1
 warm = a.warm if a.warm is not None else T // 2 if len(files) == 1 else T - len(files[-1])
@@ -87,6 +89,9 @@ def run(kind, most, least):
     if kind == 'none': print('         blocks a token by their number of misses: ' + ', '.join(f'{m}: {c / n:.1f}' for m, c in enumerate(blocks) if c))
 
 
+if a.only:
+    for x in a.only: kind, most, least = x.split(':'); run(kind, int(most), float(least))
+    raise SystemExit
 run('none', 0, 0.0)
 if a.quick: raise SystemExit
 for kind in ('across', 'before', 'both'):

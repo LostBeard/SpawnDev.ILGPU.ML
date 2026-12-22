@@ -91,6 +91,37 @@ internal sealed class ExpertSlotPolicy
         return misses;
     }
 
+    /// <summary>
+    /// Slots for experts that <paramref name="block"/>'s next step will probably pick: the first of <paramref name="candidates"/> (best first) that are not on the
+    /// device, at most <paramref name="slots"/>.Length. <paramref name="chosen"/>[i] = the expert the caller uploads into <paramref name="slots"/>[i]. Each gets the
+    /// priority of a use one half-life ago, so a wrong guess is among the first to go, and it only takes the place of an expert below that. An expert used at the current
+    /// token is above it, so the slots the running step reads are safe. Neither a hit nor a miss is counted. Returns how many were given a slot.
+    /// </summary>
+    public int Reserve(int block, ReadOnlySpan<int> candidates, Span<int> chosen, Span<int> slots)
+    {
+        double given = _token / _halfLife - 1;
+        int n = 0;
+        foreach (int e in candidates)
+        {
+            if (n == slots.Length) break;
+            if (_slotOf[Key(block, e)] < 0) chosen[n++] = e;
+        }
+        if (n == 0) return 0;
+        int victims = n > _free.Count ? FindVictims(n - _free.Count) : 0, v = 0, done = 0;
+        for (; done < n; done++)
+        {
+            if (!_free.TryPop(out int s))
+            {
+                if (v == victims || !(_victimPriority[v] < given)) break;
+                s = _victimSlot[v++]; _slotOf[_keyOf[s]] = -1;
+            }
+            int key = Key(block, chosen[done]);
+            _priority[key] = Math.Max(_priority[key], given);
+            _keyOf[s] = key; _slotOf[key] = s; _slotPriority[s] = _priority[key]; slots[done] = s;
+        }
+        return done;
+    }
+
     /// <summary>The expert is not on the device after all (its upload failed): frees its slot.</summary>
     public void Forget(int block, int expert)
     {
@@ -102,7 +133,7 @@ internal sealed class ExpertSlotPolicy
 
     // The `count` lowest-priority slots, in one pass over the pool (ties: the lower (block, expert) first, so a run is reproducible). Only called with
     // no free slot left, so every slot holds an expert; this step's own experts sit at +infinity and `count` never reaches them (count + theirs <= Slots).
-    private void FindVictims(int count)
+    private int FindVictims(int count)
     {
         if (_victimSlot.Length < count) { _victimSlot = new int[count]; _victimPriority = new double[count]; }
         int found = 0;
@@ -118,6 +149,7 @@ internal sealed class ExpertSlotPolicy
             }
             _victimPriority[at] = p; _victimSlot[at] = s;
         }
+        return found;
     }
 
     private bool Before(double p, int slot, double q, int other) => p < q || (p == q && _keyOf[slot] < _keyOf[other]);

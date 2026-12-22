@@ -276,6 +276,78 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// CUDA: a decode step uploads experts ahead for the block after it, guessed with that block's router on its own input (MoEOperator.AheadMost). Three blocks, a pool
+    /// for 10 of their 36 experts, 16 tokens; the routers resemble each other, so guesses are right often but not always. Whatever was guessed, every output has the bits it has
+    /// without guessing and with every upload waited for.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public Task MoE_OneToken_ExpertsSentAhead_SameBits() => RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.Cuda) throw new UnsupportedTestException("uploads on a second stream: CUDA only");
+        const int Blocks = 3, nEmbd = 1024, nFf = 512, nExpert = 12, topK = 4, Tokens = 16, SlotCount = 10, matrix = nEmbd * nFf;
+        const GGMLType gateUp = GGMLType.Q4_K, downType = GGMLType.Q6_K;
+        var rng = new Random(77);
+        var types = new Dictionary<string, GGMLType>(); var file = new Dictionary<string, byte[]>();
+        for (int b = 0; b < Blocks; b++)
+            foreach (var (part, type) in new[] { ("gate", gateUp), ("up", gateUp), ("down", downType) }) { types[$"{part}{b}"] = type; file[$"{part}{b}"] = MakeBlocks(type, nExpert * matrix, rng); }
+        var routers = new float[Blocks][];
+        routers[0] = Enumerable.Range(0, nExpert * nEmbd).Select(_ => (float)(rng.NextDouble() * 2 - 1) * 100f).ToArray();
+        for (int b = 1; b < Blocks; b++) routers[b] = routers[b - 1].Select(v => v + (float)(rng.NextDouble() * 2 - 1) * 60f).ToArray();
+        using var none = accelerator.Allocate1D<float>(4); using var outBuf = accelerator.Allocate1D<float>(nEmbd);
+        var routerBufs = routers.Select(r => accelerator.Allocate1D(r)).ToArray();
+        var xs = Enumerable.Range(0, Tokens).Select(_ => accelerator.Allocate1D(Enumerable.Range(0, nEmbd).Select(_ => (float)(rng.NextDouble() * 2 - 1) * 2e-3f).ToArray())).ToArray();
+        int mostWas = MoEOperator.AheadMost, depthWas = MoEOperator.AheadDepth; bool besideWas = ExpertStore.UploadBeside;
+        try
+        {
+            async Task<(float[][] Out, long Ahead, long Used, long Misses)> Run(int most, bool beside)
+            {
+                MoEOperator.AheadMost = most; MoEOperator.AheadDepth = 6; ExpertStore.UploadBeside = beside;
+                using var store = new ExpertStore(accelerator, Blocks, nExpert, halfLifeTokens: 0.5);
+                foreach (var (name, bytes) in file) store.AddTensor(name, name[^1] - '0', bytes.Length / nExpert);
+                foreach (var (name, bytes) in file) store.Fill(name, bytes);
+                store.Open(SlotCount * Enumerable.Range(0, 3).Sum(i => (file[new[] { "gate0", "up0", "down0" }[i]].Length / nExpert + 255L) / 256 * 256), topK);
+                if (store.Slots != SlotCount) throw new Exception($"{store.Slots} slots, expected {SlotCount}");
+                using var registry = new OperatorRegistry(accelerator) { QuantizedWeightTypes = types, Experts = store };
+                using var moe = new MoEOperator(registry);
+                var pool = new BufferPool(accelerator); var result = new List<float[]>();
+                try
+                {
+                    for (int t = 0; t < Tokens; t++)
+                        for (int b = 0; b < Blocks; b++)
+                        {
+                            var blank = new Tensor(none.View, new[] { 1, 4 }, "blank");
+                            await moe.ExecuteAsync(new OnnxOpContext
+                            {
+                                Inputs = new Tensor[] { new(xs[t].View, new[] { 1, nEmbd }, "x"), new(routerBufs[b].View, new[] { nExpert, nEmbd }, $"router{b}"), null!, blank, null!, blank, null!, blank, null! },
+                                Outputs = new[] { new Tensor(outBuf.View, new[] { 1, nEmbd }, "out") },
+                                Attributes = new Dictionary<string, object> { ["n_expert"] = (long)nExpert, ["n_expert_used"] = (long)topK, ["n_ff"] = (long)nFf, ["act"] = "silu" },
+                                Pool = pool, InputNames = new[] { "x", $"router{b}", "", $"gate{b}", "", $"up{b}", "", $"down{b}", "" }, Registry = registry,
+                            });
+                            if (moe.LastRoute != "one-launch") throw new Exception($"ran {moe.LastRoute}");
+                            result.Add(await outBuf.CopyToHostAsync<float>(0, nEmbd));
+                        }
+                    return (result.ToArray(), store.SentAhead, store.SentAheadUsed, store.Misses);
+                }
+                finally { await accelerator.SynchronizeAsync(); pool.Dispose(); }
+            }
+            var plain = await Run(0, beside: false); var beside = await Run(0, beside: true); var ahead = await Run(3, beside: true);
+            if (plain.Ahead != 0 || beside.Ahead != 0) throw new Exception("experts were sent ahead with AheadMost 0");
+            if (ahead.Used < 10 || ahead.Ahead <= ahead.Used || ahead.Misses >= beside.Misses) throw new Exception($"{ahead.Ahead} experts sent ahead, {ahead.Used} of them picked, {ahead.Misses} misses instead of {beside.Misses}: the test needs right and wrong guesses");
+            foreach (var (what, got) in new[] { ("beside", beside.Out), ("sent ahead", ahead.Out) })
+                for (int i = 0; i < plain.Out.Length; i++)
+                    for (int n = 0; n < nEmbd; n++)
+                        if (BitConverter.SingleToInt32Bits(got[i][n]) != BitConverter.SingleToInt32Bits(plain.Out[i][n]))
+                            throw new Exception($"{what}, token {i / Blocks} block {i % Blocks}: value {n} is {got[i][n]:G9}, with every upload waited for {plain.Out[i][n]:G9}");
+            Console.WriteLine($"[MoE ahead] {Tokens} tokens x {Blocks} blocks: {beside.Misses} misses, with guessing {ahead.Misses}; {ahead.Ahead} sent ahead, {ahead.Used} of them picked; same bits");
+        }
+        finally
+        {
+            MoEOperator.AheadMost = mostWas; MoEOperator.AheadDepth = depthWas; ExpertStore.UploadBeside = besideWas;
+            foreach (var b in routerBufs) b.Dispose(); foreach (var b in xs) b.Dispose();
+        }
+    });
+
+    /// <summary>
     /// A prompt through QUANTIZED experts: the rows of all experts of a batch in one launch a matrix (FusedDequantMatMul.ForwardExpertRows), against a double
     /// reference. One expert is picked by every token (more rows than a tile holds), one by none, the others by uneven numbers; the rows run in several batches,
     /// from resident tensors and from an <see cref="ExpertStore"/> with fewer slots than experts. Where the grouped launch does not apply (WebGL, Wasm, groups

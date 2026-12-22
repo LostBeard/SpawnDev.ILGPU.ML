@@ -113,7 +113,24 @@ token, so 11 to 20 ms of each token are uploads. Peak card memory 9,986 MB. With
 **Overlap (branch `tuvok/expert-overlap`).** `ExpertStore.TryAdmitBeside` / `JoinFirstPart` / `JoinLastPart`: a missing expert arrives in two parts, gate + up and then down. The device runs gate + up of the
 experts that are there, waits (an event, not the host) for the first parts, runs gate + up of the others, waits for the last parts, and runs down once for all of them in the order of the picks. Splitting
 down as well would sum in another order, so the bits would depend on what was on the card. Simulated: "parts" 7.5 ms on the trace above against 6.8 for the full split. RTX 4070, `expert_miss_bench.cs`:
-12-21 us a block saved with 1-4 misses from page-locked memory (a block's experts are ~40 us of work there), nothing from pageable memory. The RTX 2060 decides.
+12-21 us a block saved with 1-4 misses from page-locked memory (a block's experts are ~40 us of work there), nothing from pageable memory.
+
+RTX 2060 (Lore), us a block and token, uploads stop the stream / beside the kernels: 0 missing 173 / 179, 1: 403 / 356, 2: 604 / 581, 3: 824 / 820, 4: 1,045 / 1,062. So a miss costs ~220 us and the
+overlap hides 47 us of one, 23 of two, nothing of more: **about 1 ms a token, not the 5 the tables here promise.** They assume 280 us of work for a block's experts; with the router and its readback the
+whole block takes 173. The simulator's defaults are the measured values now. The second stream is still needed for what follows.
+
+**The full model gains more than the bench said: the overlap stays.** RTX 2060, 7,200 MB pool, alternated twice (Lore, 5c965abb), decode medians for plain / code / chat / chat with thinking:
+off 55 / 50 / 43 / 47 and 53 / 49 / 42 / 46 ms, on 52 / 47 / 40 / 44 and 51 / 49 / 41 / 44 ms. 0 to 3 ms a token less, 2 on average (medians in whole milliseconds); the same 180 of 183 tokens.
+
+**The prefetch by the next router, replayed on the full model's trace** (2026-12-22, `--slots 3279 --only ..`, the last 179 tokens; misses the device waits for / uploads nobody used / idle ms a token):
+none 62.7 / 0 / 12.3; 1 of the best 8 47.4 / 20 / 10.1; 2 of 8 40.2 / 36 / 9.2; **2 of 12 38.0 / 50 / 8.9**; 3 of 8 36.9 / 46 / 9.5; 3 of 12 33.1 / 72 / 9.4; 4 of 12 30.1 / 88 / 11.0; perfect knowledge, 3 at most: 7.8 / 0 / 2.1.
+More than two do not fit in the time between two routings, and only 30 % of them are right. Built that way: `ExpertStore.SendAhead`, `MoEOperator.AheadMost` = 2 (env GGUF_MOE_AHEAD, 0 = off), `AheadDepth` = 12.
+Tried on the same trace and worse: how often an expert was picked lately as a prior (9.6-12.3 ms: what is not on the device is by its nature rarely picked), a per-expert correction learned from
+the picks (9.6, 10.6), a threshold on the chance by rank (9.5-11.5).
+
+**Pool size on the 12 GB card** (Lore, one run each, plain / code / chat / chat with thinking, ms a token): 6,144 MB 55 / 54 / 44 / 49, 6,700 MB 55 / 51 / 46 / 47, 7,200 MB 54 / 49 / 43 / 47,
+7,900 MB 134 / 119 / 120 / 135. Peak card memory 9,986, 10,540, 11,042, 11,726 of 12,288 MB, with a K/V store for 1,024 tokens. The automatic size (free memory less 1,536 MB after the weights) must keep the
+PEAK below ~11 GB, so it has to count what is allocated after it.
 
 **Page-locked memory is not enough for all experts**: 15.3 of 20.4 GB on NV1080, and an upload from the rest takes 494 instead of 267 us. `sim_expert_pagelock.py`, 75 % locked, cost of all uploads a token:
 

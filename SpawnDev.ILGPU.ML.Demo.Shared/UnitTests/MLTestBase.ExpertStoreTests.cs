@@ -23,7 +23,8 @@ public abstract partial class MLTestBase
     /// CUDA: a step's missing experts are uploaded on a second stream while the default stream computes (<see cref="ExpertStore.TryAdmitBeside"/>). 2 blocks x 12
     /// experts of 1.5 MB, 5 slots, 40 steps of 3, and nothing waits on the host. Each step starts with a kernel that keeps the device busy, so an upload that does
     /// not wait for the kernels before it overwrites a slot they still have to read; every read takes the END of its tensor first, so a kernel that does not wait
-    /// for its upload finds the slot's old bytes. From page-locked and from pageable host memory. Then: experts of a step that never finished are uploaded again.
+    /// for its upload finds the slot's old bytes. From page-locked and from pageable host memory; from the former, each step also sends experts ahead for the next one
+    /// (<see cref="ExpertStore.SendAhead"/>), one that it will pick and one that it will not. Then: experts of a step that never finished are uploaded again.
     /// </summary>
     [TestMethod(Timeout = 300000)]
     public async Task ExpertStore_UploadsBesideTheKernels_EveryReadSeesItsExpert() => await RunTest(async accelerator =>
@@ -37,7 +38,7 @@ public abstract partial class MLTestBase
         using var result = accelerator.Allocate1D<int>(Steps * PerStep * Parts * Samples);
         foreach (bool pageable in new[] { false, true })
         {
-            using var store = new ExpertStore(accelerator, Blocks, Experts) { Pageable = pageable };
+            using var store = new ExpertStore(accelerator, Blocks, Experts, halfLifeTokens: 0.5) { Pageable = pageable };
             for (int b = 0; b < Blocks; b++) for (int p = 0; p < Parts; p++) store.AddTensor(Name(b, p), b, Words * 4L);
             var words = new int[Experts * Words];
             for (int b = 0; b < Blocks; b++)
@@ -54,12 +55,17 @@ public abstract partial class MLTestBase
             int mixed = 0;
             for (int s = 0; s < Steps; s++)
             {
-                int b = s % Blocks;
                 picks[s] = Enumerable.Range(0, Experts - 1).OrderBy(_ => rng.Next()).Take(PerStep).ToArray();
                 if (s >= Blocks && s % 3 != 0) picks[s] = picks[s - Blocks].Take(1).Concat(picks[s].Where(e => e != picks[s - Blocks][0])).Take(PerStep).ToArray();     // one that may be there
+            }
+            for (int s = 0; s < Steps; s++)
+            {
+                int b = s % Blocks;
                 busy((int)work.Length, work.View, 4000);
                 void Read(int k, int p) => read(Samples, store.View(Name(b, p), picks[s][k]).Cast<byte, int>(), result.View.SubView((long)((s * PerStep + k) * Parts + p) * Samples, Samples), Stride);
-                bool beside = store.TryAdmitBeside(b, picks[s], Name(b, Parts - 1), out var missed);
+                bool beside = false; ReadOnlySpan<bool> missed = default;
+                if (s % 7 == 6) store.EnsureResident(b, picks[s]);                       // as a prompt does: on the default stream, after what is still arriving on the second one
+                else beside = store.TryAdmitBeside(b, picks[s], Name(b, Parts - 1), out missed);
                 if (beside)
                 {
                     int there = 0;
@@ -70,7 +76,12 @@ public abstract partial class MLTestBase
                     store.JoinLastPart();
                 }
                 for (int k = 0; k < PerStep; k++) for (int p = beside ? Parts - 1 : 0; p < Parts; p++) Read(k, p);
-                if (b == Blocks - 1) store.NextToken();
+                if (s + 1 < Steps)
+                {
+                    int next = (b + 1) % Blocks, wrong = Enumerable.Range(0, Experts - 1).First(e => !picks[s + 1].Contains(e) && (s + 2 >= Steps || !picks[s + 2].Contains(e)));
+                    store.SendAhead(next, new[] { picks[s + 1][s % PerStep], wrong }, 2);
+                }
+                store.NextToken();
             }
             await accelerator.SynchronizeAsync();
             var got = await result.CopyToHostAsync<int>(0, result.Length);
@@ -84,6 +95,9 @@ public abstract partial class MLTestBase
                         }
             if (store.StepsBeside < Steps / 2 || mixed < 5) throw new Exception($"{store.StepsBeside} of {Steps} steps uploaded beside the kernels, {mixed} of them had an expert there: the picks do not exercise it");
 
+            if (pageable ? store.SentAhead != 0 : store.SentAheadUsed < 10 || store.SentAhead < store.SentAheadUsed + 10)
+                throw new Exception($"{(pageable ? "pageable" : "page-locked")}: {store.SentAhead} experts sent ahead, {store.SentAheadUsed} of them picked");
+
             // a step that ends between the calls: what it asked for was never confirmed, so it is missing again
             var never = new[] { Experts - 1, picks[^1][0] };
             if (!store.TryAdmitBeside(1, never, Name(1, Parts - 1), out var first) || !first[0]) throw new Exception($"expert {never[0]} was never asked for, yet it is on the device");
@@ -94,7 +108,7 @@ public abstract partial class MLTestBase
             got = await result.CopyToHostAsync<int>(0, Parts * Samples);
             for (int p = 0; p < Parts; p++) for (int i = 0; i < Samples; i++)
                 if (got[p * Samples + i] != ExpertWord(1, p, never[0], Words - 1 - i * Stride)) throw new Exception($"after an unfinished step: tensor {p}, sample {i} reads {got[p * Samples + i]}");
-            Console.WriteLine($"[ExpertStore beside] {(pageable ? "pageable" : "page-locked")}: {store.StepsBeside} steps, {mixed} with an expert there, {store.Hits} hits, {store.Misses} uploads");
+            Console.WriteLine($"[ExpertStore beside] {(pageable ? "pageable" : "page-locked")}: {store.StepsBeside} steps, {mixed} with an expert there, {store.Hits} hits, {store.Misses} misses, {store.SentAhead} sent ahead, {store.SentAheadUsed} of them picked");
         }
     });
 

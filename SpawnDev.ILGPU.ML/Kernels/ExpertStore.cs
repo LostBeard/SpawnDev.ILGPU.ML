@@ -66,8 +66,12 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     public long Misses => _policy?.Misses ?? 0;
     public long UploadedBytes { get; private set; }
 
-    public ExpertStore(Accelerator accelerator, int blocks, int experts)
+    private readonly double _halfLife;
+
+    /// <param name="halfLifeTokens">See <see cref="ExpertSlotPolicy"/>; tests of a few tokens pass a short one.</param>
+    public ExpertStore(Accelerator accelerator, int blocks, int experts, double halfLifeTokens = 32)
     {
+        _halfLife = halfLifeTokens;
         if (blocks <= 0 || experts <= 0) throw new ArgumentOutOfRangeException(nameof(blocks), $"blocks {blocks}, experts {experts}");
         _acc = accelerator; Blocks = blocks; Experts = experts;
         _host = new HostBlock[blocks];
@@ -213,7 +217,8 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         if (slots < minSlots)
             throw new InvalidOperationException($"{deviceBytes >> 20} MB of device memory holds {slots} experts of {SlotBytes} bytes; a step needs {minSlots}");
         _pool = _acc.Allocate1D<byte>(slots * SlotBytes);
-        _policy = new ExpertSlotPolicy(Blocks, Experts, (int)slots);
+        _policy = new ExpertSlotPolicy(Blocks, Experts, (int)slots, _halfLife);
+        _atOnce = minSlots;
     }
 
     /// <summary>
@@ -224,7 +229,8 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     {
         var policy = _policy ?? throw new InvalidOperationException("the store is not open");
         ObjectDisposedException.ThrowIf(_disposed, this);
-        AbandonOpenStep();
+        AbandonOpenStep(); _stepBlock = -1;
+        if (_arriving.Count > 0) JoinSide();           // sent ahead on the second stream: the caller's kernels may read them, and this step's uploads may take their slots
         int n = experts.Length;
         if (_slots.Length < n) { _slots = new int[n]; _missed = new bool[n]; }
         if (policy.Admit(block, experts, _slots, _missed) == 0) return;
@@ -259,10 +265,13 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     private int[] _openExperts = Array.Empty<int>();
     private int _openCount;
     private bool _firstPartSent;
+    private bool[] _late = Array.Empty<bool>();       // the open step's experts that kernels must wait for: its misses, and what SendAhead sent and nothing waited for yet
+    private readonly List<int> _arriving = new();     // the slots of the latter
+    private int _stepBlock = -1;                      // the block of the running step, when it began with TryAdmitBeside
 
     /// <summary>
-    /// <see cref="EnsureResident"/> for a step that can start with the experts that are there. True: <paramref name="missed"/> (valid until the next step)
-    /// marks the ones that are not, and they arrive in two parts, every tensor before <paramref name="last"/> and then <paramref name="last"/>. The caller
+    /// <see cref="EnsureResident"/> for a step that can start with the experts that are there. True: <paramref name="late"/> (valid until the next step)
+    /// marks the ones that are not yet, and they arrive in two parts, every tensor before <paramref name="last"/> and then <paramref name="last"/>. The caller
     /// launches what needs no missing expert, calls <see cref="JoinFirstPart"/>, launches what reads their first tensors, calls <see cref="JoinLastPart"/>, launches
     /// the rest: all on the default stream, which waits for the parts on the device. False: every expert can be used at once, as after <see cref="EnsureResident"/>.
     /// </summary>
@@ -270,9 +279,9 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     /// The second stream first waits for what the default stream was given so far, so a slot is not overwritten under a kernel that still reads it. That
     /// wait is queued BEFORE the caller's launches: an upload from pageable memory may block the host until its stream is idle.
     /// </remarks>
-    public bool TryAdmitBeside(int block, ReadOnlySpan<int> experts, string last, out ReadOnlySpan<bool> missed)
+    public bool TryAdmitBeside(int block, ReadOnlySpan<int> experts, string last, out ReadOnlySpan<bool> late)
     {
-        missed = default;
+        late = default; _stepBlock = -1;
         var h = _host[block];
         if (!UploadBeside || _acc.DefaultStream is not CudaStream main || h.LastOffset == 0 || _parts[last].Offset != h.LastOffset)
         {
@@ -285,13 +294,24 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         int n = experts.Length;
         if (_slots.Length < n) { _slots = new int[n]; _missed = new bool[n]; }
         if (_openExperts.Length < n) _openExperts = new int[n];
-        if (policy.Admit(block, experts, _slots, _missed) == 0) return false;
-        experts.CopyTo(_openExperts); _openCount = n; _openBlock = block; _firstPartSent = false;
+        if (_late.Length < n) _late = new bool[n];
+        experts.CopyTo(_openExperts); _openCount = n;
+        int misses = policy.Admit(block, experts, _slots, _missed), lates = misses;
+        for (int i = 0; i < n; i++)
+        {
+            _late[i] = _missed[i];
+            if (!_missed[i] && _arriving.Contains(_slots[i])) { _late[i] = true; lates++; SentAheadUsed++; }
+        }
+        _openBlock = misses > 0 ? block : -1;         // from here on an exception must not leave its misses marked as resident
+        _firstPartSent = misses == 0;
         _side ??= (CudaStream)_acc.CreateStream();
-        _side.WaitFor(main);
-        if (h.Lock != null) SendFirstPart();          // page-locked: the call returns at once and the copy runs from here on
+        _side.WaitFor(main);                          // also without a miss: what SendAhead sends during this step takes slots that earlier kernels may still read
+        _stepBlock = block;
+        if (lates == 0) return false;
+        _openBlock = block;
+        if (h.Lock != null && misses > 0) SendFirstPart();     // page-locked: the call returns at once and the copy runs from here on
         StepsBeside++;
-        missed = _missed.AsSpan(0, n);
+        late = _late.AsSpan(0, n);
         return true;
     }
 
@@ -300,7 +320,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     {
         if (_openBlock < 0) throw new InvalidOperationException("no step is open (TryAdmitBeside returned false)");
         if (!_firstPartSent) SendFirstPart();
-        ((CudaStream)_acc.DefaultStream).WaitFor(_side!);
+        JoinSide();
         Send(_host[_openBlock].LastOffset, _host[_openBlock].ExpertBytes);
     }
 
@@ -308,8 +328,46 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     public void JoinLastPart()
     {
         if (_openBlock < 0) throw new InvalidOperationException("no step is open (TryAdmitBeside returned false)");
-        ((CudaStream)_acc.DefaultStream).WaitFor(_side!);
+        JoinSide();
         _openBlock = -1;
+    }
+
+    // the default stream waits for everything the second one was given so far
+    private void JoinSide() { ((CudaStream)_acc.DefaultStream).WaitFor(_side!); _arriving.Clear(); }
+
+    /// <summary>Whether <see cref="SendAhead"/> can do anything here: a second stream, and slots to spare beyond one step's experts.</summary>
+    public bool CanSendAhead => UploadBeside && _acc.DefaultStream is CudaStream && PageLockedBytes > 0 && Slots >= 2 * _atOnce;
+
+    /// <summary>Experts <see cref="SendAhead"/> uploaded, and how many of them the step they were meant for picked.</summary>
+    public long SentAhead { get; private set; }
+    public long SentAheadUsed { get; private set; }
+
+    /// <summary>
+    /// Uploads experts that <paramref name="block"/>'s next step will probably pick, at most <paramref name="most"/>: the first of <paramref name="candidates"/>
+    /// (best first) that are not on the device. Called in the step of ANOTHER block, after its <see cref="TryAdmitBeside"/> and joins; the copies run on the second stream
+    /// beside its kernels. None of that step's experts gives up its slot (<see cref="ExpertSlotPolicy.Reserve"/>). Only from page-locked memory: a copy from pageable memory may hold the host, which has kernels to launch.
+    /// </summary>
+    public void SendAhead(int block, ReadOnlySpan<int> candidates, int most)
+    {
+        if (_stepBlock < 0 || _stepBlock == block || _openBlock >= 0 || most <= 0) return;
+        var h = _host[block];
+        if (h.Lock == null) return;
+        most = Math.Min(most, candidates.Length);
+        Span<int> chosen = stackalloc int[most], slots = stackalloc int[most];
+        int n = _policy!.Reserve(block, candidates, chosen, slots), done = 0;
+        try
+        {
+            for (; done < n; done++)
+            {
+                _pool!.View.SubView(slots[done] * SlotBytes, h.ExpertBytes).BaseView.CopyFromCPUUnsafeAsync(_side!, ref h.Bytes[chosen[done] * h.ExpertBytes], h.ExpertBytes);
+                _arriving.Add(slots[done]); UploadedBytes += h.ExpertBytes; SentAhead++;
+            }
+        }
+        catch
+        {
+            for (int i = done; i < n; i++) _policy.Forget(block, chosen[i]);
+            throw;
+        }
     }
 
     private void SendFirstPart() { Send(0, _host[_openBlock].LastOffset); _firstPartSent = true; }
@@ -332,7 +390,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         if (_openBlock < 0) return;
         for (int i = 0; i < _openCount; i++) if (_missed[i]) _policy!.Forget(_openBlock, _openExperts[i]);
         _openBlock = -1;
-        if (_side != null) ((CudaStream)_acc.DefaultStream).WaitFor(_side);        // uploads into the freed slots may still run
+        if (_side != null) JoinSide();                // uploads into the freed slots may still run
     }
 
     /// <summary>Expert <paramref name="expert"/>'s bytes of tensor <paramref name="tensorName"/> on the device, padded to whole 32-bit words (the kernels read words); throws when <see cref="EnsureResident"/> did not put it there.</summary>
