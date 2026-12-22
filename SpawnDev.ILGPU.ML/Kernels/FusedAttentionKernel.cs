@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using ILGPU;
 using ILGPU.Runtime;
 using System.Numerics;
@@ -33,7 +34,7 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// multiplies the WebGL GLSL emitter's block duplication catastrophically (31.5MB shader
 /// OOM - measured 2026-06-11, repro filed to the ILGPU lane; see FusedDequantMatMul).
 /// </summary>
-public class FusedAttentionKernel : IDisposable
+public partial class FusedAttentionKernel : IDisposable
 {
     private readonly Accelerator _accelerator;
 
@@ -62,7 +63,7 @@ public class FusedAttentionKernel : IDisposable
     // batch depth. Each slot is allocated ONCE (at ParamSize) and reused via CopyFromCPU; an earlier version did
     // a fresh Allocate1D per call (~48 attention nodes/token => ~48 tiny GPU allocs/token).
     private const int RingSize = 64;
-    private const int ParamSize = 16; // >= the largest params array (ForwardStrided = 11 ints); kernel reads only the prefix
+    private const int ParamSize = 24; // >= the largest params array (ForwardStrided with a key list = 18 ints); kernel reads only the prefix
     private readonly MemoryBuffer1D<int, Stride1D.Dense>?[] _paramsRing
         = new MemoryBuffer1D<int, Stride1D.Dense>?[RingSize];
     private int _ringNext;
@@ -182,6 +183,13 @@ public class FusedAttentionKernel : IDisposable
     public static bool EnableRegisterAttention =
         Environment.GetEnvironmentVariable("GGUF_ATTN_REG") != "0";
     private static bool IsPowerOfTwo(int n) => n > 0 && (n & (n - 1)) == 0;
+    private bool UseRegister(int headDim) => EnableRegisterAttention && headDim % RegTileD == 0 && IsPowerOfTwo(headDim / RegTileD)
+        && global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffleLanes(_accelerator, 32)
+        && _accelerator.AcceleratorType is AcceleratorType.Cuda or AcceleratorType.WebGPU;
+    /// <summary>fp32 keys and values, and Q, K and V all start on a 16-byte boundary: the 128-bit loads may be used (AsAligned16 is an assertion, not a check).</summary>
+    private static bool Vec4Views<T>(ArrayView1D<float, Stride1D.Dense> Q, ArrayView1D<T, Stride1D.Dense> K, ArrayView1D<T, Stride1D.Dense> V) where T : unmanaged
+        => typeof(T) == typeof(float) && (((IContiguousArrayView)Q.BaseView).IndexInBytes & 15) == 0
+            && (((IContiguousArrayView)K.BaseView).IndexInBytes & 15) == 0 && (((IContiguousArrayView)V.BaseView).IndexInBytes & 15) == 0;
     private const int RegTileD = 16; // per-lane register tile width (≤16 scalar-replaces; divides 64/128/256)
     /// <summary>Threads a group of the lane-split attention kernel (<see cref="FusedAttentionLaneSplitImpl{T}"/>).</summary>
     private const int LsGroup = 128;
@@ -200,34 +208,6 @@ public class FusedAttentionKernel : IDisposable
     public static bool EnableLaneSplitVec4 = Environment.GetEnvironmentVariable("GGUF_ATTN_LANESPLIT_VEC4") != "0";
     private bool UseLaneSplit(int headDim) => EnableLaneSplitAttention && headDim % RegTileD == 0 && headDim / RegTileD >= LsMinLanes
         && headDim / RegTileD <= LsGroup && _accelerator.MaxNumThreadsPerGroup >= LsGroup && _accelerator.AcceleratorType != AcceleratorType.WebGL;
-
-    // ---- Split-KV decode attention (flash-decoding) ------------------------------------------------------------------------------------------
-    // A decode step has ONE query per head. The grouped kernel gives each head a single 64-thread block that walks the whole context, so a 3,165-token context used 32 blocks
-    // and took 0.53 ms per layer where the bandwidth floor is ~0.03 ms (MEASURED 2026-10-16, RTX 4070, bfloat16 KV). Here the keys are cut into chunks of SkChunk: one block per (kv head,
-    // chunk) scores its 128 keys (one key per thread, every query row of the kv group at once), softmaxes them, accumulates V (one dim per thread) and writes (max, sum, accumulator);
-    // a second small kernel merges the chunks of each query with the usual log-sum-exp rescale. CUDA, head dim 128, no sinks, at most SkMaxRows query rows (queries x group) over at least
-    // SkMinKeys keys. GGUF_ATTN_SPLITKV=0 turns it off (the A/B).
-    public static bool EnableSplitKvDecode = Environment.GetEnvironmentVariable("GGUF_ATTN_SPLITKV") != "0";
-    private const int SkChunk = 128;   // keys per block (= SkGroup: one key per thread)
-    private const int SkGroup = 128;
-    private const int SkD = 128;       // the head dim served (one dim per thread in the V pass)
-    private const int SkMaxRows = 16;  // query rows per block: queries x heads per kv group
-    private const int SkMinKeys = 512;
-    private readonly Dictionary<Type, object> _splitKernels = new();
-    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>? _splitCombine;
-    private MemoryBuffer1D<float, Stride1D.Dense>? _splitScratch;
-    private readonly List<MemoryBuffer1D<float, Stride1D.Dense>> _retiredSplitScratch = new();
-
-    /// <summary>The partial results of the split-KV kernel: kept between calls and grown when needed (a replaced buffer is kept until Dispose: a launch may still reference it).</summary>
-    private ArrayView1D<float, Stride1D.Dense> SplitScratch(int floats)
-    {
-        if (_splitScratch == null || _splitScratch.Length < floats)
-        {
-            if (_splitScratch != null) _retiredSplitScratch.Add(_splitScratch);
-            _splitScratch = _accelerator.Allocate1D<float>(Math.Max(floats, 1 << 16));
-        }
-        return _splitScratch.View;
-    }
 
     private readonly Dictionary<Type, object> _groupedStridedKernels = new();
     private readonly Dictionary<Type, object> _tiledStridedKernels = new();
@@ -317,6 +297,8 @@ public class FusedAttentionKernel : IDisposable
     /// <c>kvRowStride = maxSeq*hd</c>) instead of repacking + bf16→f32-widening the whole history into a
     /// contiguous f32 buffer every token. Q stays f32; output is f32. With <c>T=float</c> and
     /// <c>kvRowStride = seqKV*headDim</c> this is byte-identical to <see cref="Forward(ArrayView1D{float,Stride1D.Dense},ArrayView1D{float,Stride1D.Dense},ArrayView1D{float,Stride1D.Dense},ArrayView1D{float,Stride1D.Dense},int,int,int,int,int,bool,int,int,float,ArrayView1D{float,Stride1D.Dense}?,int)"/>.
+    /// <para>With <paramref name="keyBlocks"/> [seqQ, <paramref name="keyBudget"/>] the query in row q attends only to the blocks of <paramref name="keyBlockSize"/>
+    /// positions its row names (ascending; its first min(budget, complete blocks up to q) entries are read) and to the incomplete block it stands in.</para>
     /// </summary>
     public void ForwardStrided<T>(
         ArrayView1D<float, Stride1D.Dense> Q,
@@ -326,7 +308,8 @@ public class FusedAttentionKernel : IDisposable
         int nHeads, int kvHeads, int seqQ, int seqKV, int headDim,
         bool causal, int window, int kvOffset, float scale, int kvRowStride,
         ArrayView1D<float, Stride1D.Dense>? sinks = null, int sinkCount = 0,
-        bool seqMajorOut = false, bool seqMajorQ = false, bool seqMajorKV = false)
+        bool seqMajorOut = false, bool seqMajorQ = false, bool seqMajorKV = false,
+        ArrayView1D<float, Stride1D.Dense>? keyBlocks = null, int keyBudget = 0, int keyBlockSize = 0)
         where T : unmanaged, INumber<T>
     {
         if (window <= 0) throw new ArgumentOutOfRangeException(nameof(window), "window must be positive");
@@ -350,31 +333,24 @@ public class FusedAttentionKernel : IDisposable
                                  // PRE-attention Transpose[0,2,1,3] (step 2).
             seqMajorKV ? 1 : 0,  // p[13]: read K/V SEQ-major (kBase=(kv*kvHeads+kvHead)*D) — drops the K/V PRE-attention
                                  // transposes (step 3). For the strided decode store, the store itself is seq-major.
-            (Math.Min(seqKV, causal ? kvOffset + seqQ : seqKV) + SkChunk - 1) / SkChunk, // p[14]: key chunks the split-KV decode kernel uses (the keys any query here can see)
+            SplitChunks(Math.Min(seqKV, causal ? kvOffset + seqQ : seqKV)), // p[14]: key chunks the split-KV decode kernel uses (the keys any query here can see)
         };
+
+        if (keyBlocks is { } listView) paramsData = ListedParams(paramsData, listView.Length, keyBudget, keyBlockSize);
 
         var paramsView = RentParamsSlot(paramsData);
 
         _dummySinks ??= _accelerator.Allocate1D(new float[1]);
         var sinksView = sinks ?? _dummySinks.View;
 
-        // Split-KV decode attention (flash-decoding): a few queries over a long context, spread across many blocks (see FusedAttentionSplitKvPartialImpl).
-        if (EnableSplitKvDecode && _accelerator.AcceleratorType == AcceleratorType.Cuda && headDim == SkD && sinkCount == 0
-            && seqKV >= SkMinKeys && seqQ * (nHeads / kvHeads) <= SkMaxRows)
+        // Split-KV decode attention (flash-decoding): a few queries over a long context, spread across many blocks (FusedAttentionKernel.SplitKv.cs).
+        if (ServesSplitKv(headDim, seqQ, nHeads / kvHeads, paramsData[2], sinkCount, keyBlocks.HasValue))
         {
-            int rows = seqQ * (nHeads / kvHeads), nSplits = paramsData[14];
-            var scratch = SplitScratch(kvHeads * nSplits * rows * (SkD + 2));
-            if (!_splitKernels.TryGetValue(typeof(T), out var sk))
-                _splitKernels[typeof(T)] = sk = _accelerator.LoadStreamKernel<
-                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>,
-                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(FusedAttentionSplitKvPartialImpl<T>);
-            _splitCombine ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(SplitKvCombineImpl);
-            ((Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>,
-                ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>)sk)(
-                new KernelConfig(kvHeads * nSplits, SkGroup), Q, K, V, scratch, paramsView);
-            _splitCombine(new KernelConfig(nHeads * seqQ, SkGroup), scratch, output, paramsView);
+            DispatchSplitKv(Q, K, V, output, paramsView, keyBlocks, nHeads, kvHeads, seqQ, headDim, paramsData[14]);
             return;
         }
+
+        if (keyBlocks is { } list) { DispatchListed(Q, K, V, output, sinksView, paramsView, list, nHeads * seqQ, paramsData[2], headDim); return; }
 
         // Grouped-per-query path (bit-identical, opt-in, non-browser-GPU) — this is the prefill hotpath (the
         // KV-cache strided bf16 read). SKV ≤ cap = fast single-pass kernel; larger SKV = KV-tiled (unbounded).
@@ -412,9 +388,7 @@ public class FusedAttentionKernel : IDisposable
         // Heads of 80 (T=5), 96 (T=6), 112 (T=7) were wrong the same way; 16/32/64/128/256 are unaffected.
         // 32-thread groups, lane = Group.IdxX, xor offsets < 32, no Warp.WarpSize / LaneIdx: runs on any subgroup that is a multiple of 32 lanes wide
         // (SupportsWarpShuffleLanes), e.g. an RX 590's 64 on WebGPU, which the exact-width SupportsWarpShuffle(acc, 32) refused from SpawnDev.ILGPU 5.4.56.
-        if (EnableRegisterAttention && headDim % RegTileD == 0 && IsPowerOfTwo(headDim / RegTileD) && global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffleLanes(_accelerator, 32)
-            && (_accelerator.AcceleratorType == AcceleratorType.Cuda
-                || _accelerator.AcceleratorType == AcceleratorType.WebGPU))
+        if (UseRegister(headDim))
         {
             int regT = headDim / RegTileD, regQPerWarp = 32 / regT;
             int regWarps = (nHeads * seqQ + regQPerWarp - 1) / regQPerWarp;
@@ -423,10 +397,7 @@ public class FusedAttentionKernel : IDisposable
             // the frame-dominant kv loop. Requires 16-byte-aligned view offsets (AsAligned16 is an
             // alignment ASSERTION); pool tensors are 256-aligned in practice, but gate at runtime
             // and fall through to the scalar generic form when any view is offset-misaligned.
-            if (typeof(T) == typeof(float)
-                && (((IContiguousArrayView)Q.BaseView).IndexInBytes & 15) == 0
-                && (((IContiguousArrayView)K.BaseView).IndexInBytes & 15) == 0
-                && (((IContiguousArrayView)V.BaseView).IndexInBytes & 15) == 0)
+            if (Vec4Views(Q, K, V))
             {
                 _perQueryRegisterF32Kernel ??= _accelerator.LoadStreamKernel<
                     ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>,
@@ -460,10 +431,7 @@ public class FusedAttentionKernel : IDisposable
             int lsQ = LsGroup / (headDim / RegTileD);
             int lsB = (nHeads * seqQ + lsQ - 1) / lsQ;
             // F32 with 16-byte-aligned views: the same kernel with 128-bit K / V / Q loads (as the register kernel's F32 route)
-            if (EnableLaneSplitVec4 && typeof(T) == typeof(float)
-                && (((IContiguousArrayView)Q.BaseView).IndexInBytes & 15) == 0
-                && (((IContiguousArrayView)K.BaseView).IndexInBytes & 15) == 0
-                && (((IContiguousArrayView)V.BaseView).IndexInBytes & 15) == 0)
+            if (EnableLaneSplitVec4 && Vec4Views(Q, K, V))
             {
                 _laneSplitF32Kernel ??= _accelerator.LoadStreamKernel<
                     ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>,
@@ -831,6 +799,29 @@ public class FusedAttentionKernel : IDisposable
         ArrayView1D<float, Stride1D.Dense> sinks,
         ArrayView1D<int, Stride1D.Dense> p)
         where T : unmanaged, INumber<T>
+        => FusedAttentionPerQueryStridedBody<T, AllKeys>(Q, K, V, output, sinks, p, sinks);
+
+    private static void FusedAttentionPerQueryStridedListedImpl<T>(
+        ArrayView1D<float, Stride1D.Dense> Q,
+        ArrayView1D<T, Stride1D.Dense> K,
+        ArrayView1D<T, Stride1D.Dense> V,
+        ArrayView1D<float, Stride1D.Dense> output,
+        ArrayView1D<float, Stride1D.Dense> sinks,
+        ArrayView1D<int, Stride1D.Dense> p,
+        ArrayView1D<float, Stride1D.Dense> list)
+        where T : unmanaged, INumber<T>
+        => FusedAttentionPerQueryStridedBody<T, ListedKeys>(Q, K, V, output, sinks, p, list);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]   // into its two kernels, whatever its size: the dense one must stay the code it was
+    private static void FusedAttentionPerQueryStridedBody<T, TKeys>(
+        ArrayView1D<float, Stride1D.Dense> Q,
+        ArrayView1D<T, Stride1D.Dense> K,
+        ArrayView1D<T, Stride1D.Dense> V,
+        ArrayView1D<float, Stride1D.Dense> output,
+        ArrayView1D<float, Stride1D.Dense> sinks,
+        ArrayView1D<int, Stride1D.Dense> p,
+        ArrayView1D<float, Stride1D.Dense> list)
+        where T : unmanaged, INumber<T> where TKeys : struct, IKeyOrder
     {
         int BH = p[0], SQ = p[1], SKV = p[2], D = p[3];
         float scale = Interop.IntAsFloat((uint)p[4]);
@@ -840,6 +831,7 @@ public class FusedAttentionKernel : IDisposable
         int gqaGroup = p[8];
         int sinkCount = p[9];
         int kvStride = p[10];
+        int keyBudget = TKeys.Param(p, 15), keyShift = TKeys.Param(p, 16), lastSlot = TKeys.Param(p, 17);
 
         int query = Grid.IdxX * Group.DimX + Group.IdxX;   // global query index = (bh, sq); the group is PerQueryGroup(D) threads
         if (query >= BH * SQ) return;
@@ -854,6 +846,7 @@ public class FusedAttentionKernel : IDisposable
         int qBase = p[12] == 1 ? sBase : hBase;
         int oBase = p[11] == 1 ? sBase : hBase;
         int qPos = kvOffset + sq;
+        int keyRow = sq * keyBudget, blocks = TKeys.Blocks(keyBudget, keyShift, qPos);
         // K/V layout (p[13]=1 seq-major store [kv,kvHeads,hd]: head offset D, token stride kvHeads*D; else head-major
         // strided: head offset kvStride, token D). Drops the K/V pre-attention transposes (step 3).
         int kvHeadStride = p[13] == 1 ? D : kvStride;
@@ -867,9 +860,10 @@ public class FusedAttentionKernel : IDisposable
         float runningMax = -1e10f;
         float runningSum = 0f;
 
-        for (int kv = 0; kv < SKV; kv++)
+        for (int key = 0; key < SKV; key++)
         {
-            int kBase = kvHead * kvHeadStride + kv * kvTokenStride;
+            int kv = TKeys.Key(list, keyRow, keyShift, blocks, qPos, key), slot = TKeys.Slot(kv, lastSlot);
+            int kBase = kvHead * kvHeadStride + slot * kvTokenStride;
             float dot = 0f;
             for (int dd = 0; dd < D; dd++)
                 dot = float.MultiplyAddEstimate(Q[qBase + dd], PrecisionConvert.ConvertToSingle(K[kBase + dd]), dot);
@@ -923,10 +917,36 @@ public class FusedAttentionKernel : IDisposable
         ArrayView1D<int, Stride1D.Dense> p,
         int SKV)
         where T : unmanaged, INumber<T>
+        => FusedAttentionLaneSplitBody<T, AllKeys>(Q, K, V, output, sinks, p, SKV, sinks);
+
+    private static void FusedAttentionLaneSplitListedImpl<T>(
+        ArrayView1D<float, Stride1D.Dense> Q,
+        ArrayView1D<T, Stride1D.Dense> K,
+        ArrayView1D<T, Stride1D.Dense> V,
+        ArrayView1D<float, Stride1D.Dense> output,
+        ArrayView1D<float, Stride1D.Dense> sinks,
+        ArrayView1D<int, Stride1D.Dense> p,
+        int SKV,
+        ArrayView1D<float, Stride1D.Dense> list)
+        where T : unmanaged, INumber<T>
+        => FusedAttentionLaneSplitBody<T, ListedKeys>(Q, K, V, output, sinks, p, SKV, list);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]   // into its two kernels, whatever its size: the dense one must stay the code it was
+    private static void FusedAttentionLaneSplitBody<T, TKeys>(
+        ArrayView1D<float, Stride1D.Dense> Q,
+        ArrayView1D<T, Stride1D.Dense> K,
+        ArrayView1D<T, Stride1D.Dense> V,
+        ArrayView1D<float, Stride1D.Dense> output,
+        ArrayView1D<float, Stride1D.Dense> sinks,
+        ArrayView1D<int, Stride1D.Dense> p,
+        int SKV,
+        ArrayView1D<float, Stride1D.Dense> list)
+        where T : unmanaged, INumber<T> where TKeys : struct, IKeyOrder
     {
         int BH = p[0], SQ = p[1], D = p[3];
         float scale = Interop.IntAsFloat((uint)p[4]);
         int causal = p[5], window = p[6], kvOffset = p[7], gqaGroup = p[8], sinkCount = p[9], kvStride = p[10];
+        int keyBudget = TKeys.Param(p, 15), keyShift = TKeys.Param(p, 16), lastSlot = TKeys.Param(p, 17);
 
         int tid = Group.IdxX;
         int nLanes = D / RegTileD;
@@ -940,6 +960,7 @@ public class FusedAttentionKernel : IDisposable
         int sq = query % SQ, bh = query / SQ, kvHead = bh / gqaGroup;
         int hBase = (bh * SQ + sq) * D, sBase = (sq * BH + bh) * D;
         int qBase = p[12] == 1 ? sBase : hBase;
+        int ownPos = kvOffset + sq, keyRow = sq * keyBudget, blocks = TKeys.Blocks(keyBudget, keyShift, ownPos);
         int oBase = p[11] == 1 ? sBase : hBase;
         int kvHeadStride = p[13] == 1 ? D : kvStride;
         int kvTokenStride = p[13] == 1 ? (BH / gqaGroup) * D : D;
@@ -963,7 +984,7 @@ public class FusedAttentionKernel : IDisposable
             // 1. this lane's partial dots for the tile (keys past the end read the last key; their scores are masked in step 2)
             for (int j = 0; j < LsKeys; j++)
             {
-                int kBase = kvHeadBase + Math.Min(k0 + j, SKV - 1) * kvTokenStride;
+                int kBase = kvHeadBase + TKeys.Slot(TKeys.Key(list, keyRow, keyShift, blocks, ownPos, Math.Min(k0 + j, SKV - 1)), lastSlot) * kvTokenStride;
                 float pd = 0f;
                 for (int d = 0; d < RegTileD; d++)
                     pd = float.MultiplyAddEstimate(qr[d], PrecisionConvert.ConvertToSingle(K[kBase + d]), pd);
@@ -978,11 +999,11 @@ public class FusedAttentionKernel : IDisposable
                 int row = j * LsPartStride + q * nLanes;
                 for (int u = 0; u < nLanes; u++) s += part[row + u];
                 int rq = Grid.IdxX * qpg + q;
-                int qPos = kvOffset + (rq < BH * SQ ? rq : 0) % SQ;
-                int kv = k0 + j;
+                int rs = (rq < BH * SQ ? rq : 0) % SQ, qPos = kvOffset + rs;
+                int key = k0 + j, kv = TKeys.Key(list, rs * keyBudget, keyShift, TKeys.Blocks(keyBudget, keyShift, qPos), qPos, key);
                 int causalOk = 1 - (causal & ((qPos - kv) >> 31) & 1);
                 int windowOk = ((qPos - window - kv) >> 31) & 1;
-                int inRange = ((kv - SKV) >> 31) & 1;
+                int inRange = ((key - SKV) >> 31) & 1;
                 int valid = causalOk & windowOk & inRange;
                 sc[i] = s * scale * valid + -1e30f * (1 - valid);
             }
@@ -998,7 +1019,7 @@ public class FusedAttentionKernel : IDisposable
             {
                 float w = IntrinsicMath.Fast.Exp(sc[qlC * LsKeys + j] - newMax);
                 runningSum += w;
-                int vBase = kvHeadBase + Math.Min(k0 + j, SKV - 1) * kvTokenStride;
+                int vBase = kvHeadBase + TKeys.Slot(TKeys.Key(list, keyRow, keyShift, blocks, ownPos, Math.Min(k0 + j, SKV - 1)), lastSlot) * kvTokenStride;
                 for (int d = 0; d < RegTileD; d++)
                     acc[d] = float.MultiplyAddEstimate(w, PrecisionConvert.ConvertToSingle(V[vBase + d]), acc[d]);
             }
@@ -1033,10 +1054,35 @@ public class FusedAttentionKernel : IDisposable
         ArrayView1D<float, Stride1D.Dense> sinks,
         ArrayView1D<int, Stride1D.Dense> p,
         int SKV)
+        => FusedAttentionLaneSplitF32Body<AllKeys>(Q4, K4, V4, output, sinks, p, SKV, sinks);
+
+    private static void FusedAttentionLaneSplitF32ListedImpl(
+        ArrayView<Vec4LoadMatMul.F4> Q4,
+        ArrayView<Vec4LoadMatMul.F4> K4,
+        ArrayView<Vec4LoadMatMul.F4> V4,
+        ArrayView1D<float, Stride1D.Dense> output,
+        ArrayView1D<float, Stride1D.Dense> sinks,
+        ArrayView1D<int, Stride1D.Dense> p,
+        int SKV,
+        ArrayView1D<float, Stride1D.Dense> list)
+        => FusedAttentionLaneSplitF32Body<ListedKeys>(Q4, K4, V4, output, sinks, p, SKV, list);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]   // into its two kernels, whatever its size: the dense one must stay the code it was
+    private static void FusedAttentionLaneSplitF32Body<TKeys>(
+        ArrayView<Vec4LoadMatMul.F4> Q4,
+        ArrayView<Vec4LoadMatMul.F4> K4,
+        ArrayView<Vec4LoadMatMul.F4> V4,
+        ArrayView1D<float, Stride1D.Dense> output,
+        ArrayView1D<float, Stride1D.Dense> sinks,
+        ArrayView1D<int, Stride1D.Dense> p,
+        int SKV,
+        ArrayView1D<float, Stride1D.Dense> list)
+        where TKeys : struct, IKeyOrder
     {
         int BH = p[0], SQ = p[1], D = p[3];
         float scale = Interop.IntAsFloat((uint)p[4]);
         int causal = p[5], window = p[6], kvOffset = p[7], gqaGroup = p[8], sinkCount = p[9], kvStride = p[10];
+        int keyBudget = TKeys.Param(p, 15), keyShift = TKeys.Param(p, 16), lastSlot = TKeys.Param(p, 17);
 
         int tid = Group.IdxX;
         int nLanes = D / RegTileD;
@@ -1050,6 +1096,7 @@ public class FusedAttentionKernel : IDisposable
         int sq = query % SQ, bh = query / SQ, kvHead = bh / gqaGroup;
         int hBase = (bh * SQ + sq) * D, sBase = (sq * BH + bh) * D;
         int qBase = p[12] == 1 ? sBase : hBase;
+        int ownPos = kvOffset + sq, keyRow = sq * keyBudget, blocks = TKeys.Blocks(keyBudget, keyShift, ownPos);
         int oBase = p[11] == 1 ? sBase : hBase;
         int kvHeadStride = p[13] == 1 ? D : kvStride;
         int kvTokenStride = p[13] == 1 ? (BH / gqaGroup) * D : D;
@@ -1074,7 +1121,7 @@ public class FusedAttentionKernel : IDisposable
         {
             for (int j = 0; j < LsKeys; j++)
             {
-                int kBase4 = (kvHeadBase + Math.Min(k0 + j, SKV - 1) * kvTokenStride) >> 2;
+                int kBase4 = (kvHeadBase + TKeys.Slot(TKeys.Key(list, keyRow, keyShift, blocks, ownPos, Math.Min(k0 + j, SKV - 1)), lastSlot) * kvTokenStride) >> 2;
                 float pd = 0f;
                 for (int i = 0; i < RegTileD / 4; i++)
                 {
@@ -1094,11 +1141,11 @@ public class FusedAttentionKernel : IDisposable
                 int row = j * LsPartStride + q * nLanes;
                 for (int u = 0; u < nLanes; u++) s += part[row + u];
                 int rq = Grid.IdxX * qpg + q;
-                int qPos = kvOffset + (rq < BH * SQ ? rq : 0) % SQ;
-                int kv = k0 + j;
+                int rs = (rq < BH * SQ ? rq : 0) % SQ, qPos = kvOffset + rs;
+                int key = k0 + j, kv = TKeys.Key(list, rs * keyBudget, keyShift, TKeys.Blocks(keyBudget, keyShift, qPos), qPos, key);
                 int causalOk = 1 - (causal & ((qPos - kv) >> 31) & 1);
                 int windowOk = ((qPos - window - kv) >> 31) & 1;
-                int inRange = ((kv - SKV) >> 31) & 1;
+                int inRange = ((key - SKV) >> 31) & 1;
                 int valid = causalOk & windowOk & inRange;
                 sc[i] = s * scale * valid + -1e30f * (1 - valid);
             }
@@ -1113,7 +1160,7 @@ public class FusedAttentionKernel : IDisposable
             {
                 float w = IntrinsicMath.Fast.Exp(sc[qlC * LsKeys + j] - newMax);
                 runningSum += w;
-                int vBase4 = (kvHeadBase + Math.Min(k0 + j, SKV - 1) * kvTokenStride) >> 2;
+                int vBase4 = (kvHeadBase + TKeys.Slot(TKeys.Key(list, keyRow, keyShift, blocks, ownPos, Math.Min(k0 + j, SKV - 1)), lastSlot) * kvTokenStride) >> 2;
                 for (int i = 0; i < RegTileD / 4; i++)
                 {
                     var v4 = V4.AsAligned16()[vBase4 + i];
@@ -1157,6 +1204,29 @@ public class FusedAttentionKernel : IDisposable
         ArrayView1D<float, Stride1D.Dense> sinks,
         ArrayView1D<int, Stride1D.Dense> p)
         where T : unmanaged, INumber<T>
+        => FusedAttentionPerQueryRegisterBody<T, AllKeys>(Q, K, V, output, sinks, p, sinks);
+
+    private static void FusedAttentionPerQueryRegisterListedImpl<T>(
+        ArrayView1D<float, Stride1D.Dense> Q,
+        ArrayView1D<T, Stride1D.Dense> K,
+        ArrayView1D<T, Stride1D.Dense> V,
+        ArrayView1D<float, Stride1D.Dense> output,
+        ArrayView1D<float, Stride1D.Dense> sinks,
+        ArrayView1D<int, Stride1D.Dense> p,
+        ArrayView1D<float, Stride1D.Dense> list)
+        where T : unmanaged, INumber<T>
+        => FusedAttentionPerQueryRegisterBody<T, ListedKeys>(Q, K, V, output, sinks, p, list);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]   // into its two kernels, whatever its size: the dense one must stay the code it was
+    private static void FusedAttentionPerQueryRegisterBody<T, TKeys>(
+        ArrayView1D<float, Stride1D.Dense> Q,
+        ArrayView1D<T, Stride1D.Dense> K,
+        ArrayView1D<T, Stride1D.Dense> V,
+        ArrayView1D<float, Stride1D.Dense> output,
+        ArrayView1D<float, Stride1D.Dense> sinks,
+        ArrayView1D<int, Stride1D.Dense> p,
+        ArrayView1D<float, Stride1D.Dense> list)
+        where T : unmanaged, INumber<T> where TKeys : struct, IKeyOrder
     {
         int BH = p[0], SQ = p[1], SKV = p[2], D = p[3];
         float scale = Interop.IntAsFloat((uint)p[4]);
@@ -1166,6 +1236,7 @@ public class FusedAttentionKernel : IDisposable
         int gqaGroup = p[8];
         int sinkCount = p[9];
         int kvStride = p[10];
+        int keyBudget = TKeys.Param(p, 15), keyShift = TKeys.Param(p, 16), lastSlot = TKeys.Param(p, 17);
 
         int lane = Group.IdxX;          // 0..31 (block = one 32-lane warp)
         int nLanes = D / RegTileD;      // lanes cooperating per query (4/8/16)
@@ -1187,6 +1258,7 @@ public class FusedAttentionKernel : IDisposable
         int qBase = p[12] == 1 ? sBase : hBase;
         int oBase = p[11] == 1 ? sBase : hBase;
         int qPos = kvOffset + sq;
+        int keyRow = sq * keyBudget, blocks = TKeys.Blocks(keyBudget, keyShift, qPos);
         int kvHeadStride = p[13] == 1 ? D : kvStride;
         int kvTokenStride = p[13] == 1 ? (BH / gqaGroup) * D : D;
         int myDim = t * RegTileD;       // first head-dim this lane owns
@@ -1202,9 +1274,10 @@ public class FusedAttentionKernel : IDisposable
         float runningMax = -1e10f;
         float runningSum = 0f;
 
-        for (int kv = 0; kv < SKV; kv++)
+        for (int key = 0; key < SKV; key++)
         {
-            int kBase = kvHead * kvHeadStride + kv * kvTokenStride;
+            int kv = TKeys.Key(list, keyRow, keyShift, blocks, qPos, key), slot = TKeys.Slot(kv, lastSlot);
+            int kBase = kvHead * kvHeadStride + slot * kvTokenStride;
             float pd = 0f;
             for (int d = 0; d < RegTileD; d++)
                 pd = float.MultiplyAddEstimate(qr[d], PrecisionConvert.ConvertToSingle(K[kBase + myDim + d]), pd);
@@ -1258,6 +1331,28 @@ public class FusedAttentionKernel : IDisposable
         ArrayView1D<float, Stride1D.Dense> output,
         ArrayView1D<float, Stride1D.Dense> sinks,
         ArrayView1D<int, Stride1D.Dense> p)
+        => FusedAttentionPerQueryRegisterF32Body<AllKeys>(Q4, K4, V4, output, sinks, p, sinks);
+
+    private static void FusedAttentionPerQueryRegisterF32ListedImpl(
+        ArrayView<Vec4LoadMatMul.F4> Q4,
+        ArrayView<Vec4LoadMatMul.F4> K4,
+        ArrayView<Vec4LoadMatMul.F4> V4,
+        ArrayView1D<float, Stride1D.Dense> output,
+        ArrayView1D<float, Stride1D.Dense> sinks,
+        ArrayView1D<int, Stride1D.Dense> p,
+        ArrayView1D<float, Stride1D.Dense> list)
+        => FusedAttentionPerQueryRegisterF32Body<ListedKeys>(Q4, K4, V4, output, sinks, p, list);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]   // into its two kernels, whatever its size: the dense one must stay the code it was
+    private static void FusedAttentionPerQueryRegisterF32Body<TKeys>(
+        ArrayView<Vec4LoadMatMul.F4> Q4,
+        ArrayView<Vec4LoadMatMul.F4> K4,
+        ArrayView<Vec4LoadMatMul.F4> V4,
+        ArrayView1D<float, Stride1D.Dense> output,
+        ArrayView1D<float, Stride1D.Dense> sinks,
+        ArrayView1D<int, Stride1D.Dense> p,
+        ArrayView1D<float, Stride1D.Dense> list)
+        where TKeys : struct, IKeyOrder
     {
         // Q/K/V arrive PRE-CAST to F4 (host-side Cast<F4>()) because the WGSL backend has no
         // in-kernel ViewCast lowering (fail-loud NotSupportedException; same reason Vec4LoadImpl
@@ -1271,6 +1366,7 @@ public class FusedAttentionKernel : IDisposable
         int gqaGroup = p[8];
         int sinkCount = p[9];
         int kvStride = p[10];
+        int keyBudget = TKeys.Param(p, 15), keyShift = TKeys.Param(p, 16), lastSlot = TKeys.Param(p, 17);
 
         int lane = Group.IdxX;
         int nLanes = D / RegTileD;
@@ -1287,6 +1383,7 @@ public class FusedAttentionKernel : IDisposable
         int qBase = p[12] == 1 ? sBase : hBase;
         int oBase = p[11] == 1 ? sBase : hBase;
         int qPos = kvOffset + sq;
+        int keyRow = sq * keyBudget, blocks = TKeys.Blocks(keyBudget, keyShift, qPos);
         int kvHeadStride = p[13] == 1 ? D : kvStride;
         int kvTokenStride = p[13] == 1 ? (BH / gqaGroup) * D : D;
         int myDim = t * RegTileD;
@@ -1304,9 +1401,10 @@ public class FusedAttentionKernel : IDisposable
         float runningMax = -1e10f;
         float runningSum = 0f;
 
-        for (int kv = 0; kv < SKV; kv++)
+        for (int key = 0; key < SKV; key++)
         {
-            int kBase4 = (kvHead * kvHeadStride + kv * kvTokenStride + myDim) >> 2;
+            int kv = TKeys.Key(list, keyRow, keyShift, blocks, qPos, key), slot = TKeys.Slot(kv, lastSlot);
+            int kBase4 = (kvHead * kvHeadStride + slot * kvTokenStride + myDim) >> 2;
             float pd = 0f;
             for (int i = 0; i < RegTileD / 4; i++)
             {
@@ -1530,172 +1628,6 @@ public class FusedAttentionKernel : IDisposable
             }
             output[oBase + d] = weightedV / (runningSum + 1e-10f);
         }
-    }
-
-    /// <summary>
-    /// Split-KV decode, pass 1 (see <see cref="EnableSplitKvDecode"/>). Block = (kv head, chunk of 128 keys); the rows are (query, head of this kv group) pairs, at most 16. Writes per
-    /// row: the chunk's max score, the sum of exp(score - max), and the accumulator sum exp(score - max) * V, to <c>partials[((kvHead * nSplits + chunk) * rows + row) * (128 + 2)]</c>.
-    /// </summary>
-    private static void FusedAttentionSplitKvPartialImpl<T>(
-        ArrayView1D<float, Stride1D.Dense> Q,
-        ArrayView1D<T, Stride1D.Dense> K,
-        ArrayView1D<T, Stride1D.Dense> V,
-        ArrayView1D<float, Stride1D.Dense> partials,
-        ArrayView1D<int, Stride1D.Dense> p)
-        where T : unmanaged, INumber<T>
-    {
-        int BH = p[0], SQ = p[1], SKV = p[2];
-        float scale = Interop.IntAsFloat((uint)p[4]);
-        int causal = p[5];
-        int window = p[6];
-        int kvOffset = p[7];
-        int gqaGroup = p[8];
-        int kvStride = p[10];
-        int nSplits = p[14];
-
-        int kvHeads = BH / gqaGroup;
-        int rows = SQ * gqaGroup;
-        int g = Grid.IdxX;
-        int kvHead = g / nSplits;
-        int split = g % nSplits;
-        int tid = Group.IdxX;
-        int kvHeadStride = p[13] == 1 ? SkD : kvStride;
-        int kvTokenStride = p[13] == 1 ? kvHeads * SkD : SkD;
-
-        var qs = SharedMemory.Allocate<float>(SkMaxRows * SkD);
-        var sc = SharedMemory.Allocate<float>(SkMaxRows * SkChunk);
-        var rowM = SharedMemory.Allocate<float>(SkMaxRows);
-        var rowL = SharedMemory.Allocate<float>(SkMaxRows);
-
-        for (int i = tid; i < rows * SkD; i += SkGroup)
-        {
-            int r = i / SkD, d = i % SkD;
-            int sq = r / gqaGroup;
-            int bh = kvHead * gqaGroup + r % gqaGroup;
-            int qBase = p[12] == 1 ? (sq * BH + bh) * SkD : (bh * SQ + sq) * SkD;
-            qs[i] = Q[qBase + d] * scale;
-        }
-        Group.Barrier();
-
-        // Scores. A warp takes one key at a time and its 32 lanes read the key's 128 dims together (4 each: one coalesced 256-byte row), dot them with the query rows they
-        // hold in registers, and add the lanes up with butterfly shuffles; lane r then keeps row r's score. 4 warps x 32 keys = the chunk's 128 keys.
-        int lane = tid % 32, warp = tid / 32;
-        var qr = new float[SkMaxRows * 4];
-        for (int r = 0; r < SkMaxRows; r++)
-            for (int i = 0; i < 4; i++) qr[r * 4 + i] = qs[r * SkD + lane * 4 + i];
-        for (int jj = 0; jj < 32; jj++)
-        {
-            int j = warp * 32 + jj;
-            int kv = split * SkChunk + j;
-            var red = new float[SkMaxRows];
-            if (kv < SKV)
-            {
-                int kBase = kvHead * kvHeadStride + kv * kvTokenStride + lane * 4;
-                float k0 = PrecisionConvert.ConvertToSingle(K[kBase]);
-                float k1 = PrecisionConvert.ConvertToSingle(K[kBase + 1]);
-                float k2 = PrecisionConvert.ConvertToSingle(K[kBase + 2]);
-                float k3 = PrecisionConvert.ConvertToSingle(K[kBase + 3]);
-                for (int r = 0; r < SkMaxRows; r++)
-                    if (r < rows) red[r] = qr[r * 4] * k0 + qr[r * 4 + 1] * k1 + qr[r * 4 + 2] * k2 + qr[r * 4 + 3] * k3;
-            }
-            else
-                for (int r = 0; r < SkMaxRows; r++) red[r] = 0f;
-            for (int r = 0; r < SkMaxRows; r++)
-            {
-                if (r < rows)       // uniform across the block, so every lane of a warp takes the shuffles together
-                {
-                    float x = red[r];
-                    x += Warp.ShuffleXor(x, 16);
-                    x += Warp.ShuffleXor(x, 8);
-                    x += Warp.ShuffleXor(x, 4);
-                    x += Warp.ShuffleXor(x, 2);
-                    x += Warp.ShuffleXor(x, 1);
-                    red[r] = x;
-                }
-            }
-            for (int r = 0; r < SkMaxRows; r++)
-            {
-                if (lane == r && r < rows)
-                {
-                    int qPos = kvOffset + r / gqaGroup;
-                    bool valid = kv < SKV && (causal == 0 || kv <= qPos) && kv > qPos - window;
-                    sc[r * SkChunk + j] = valid ? red[r] : -1e30f;
-                }
-            }
-        }
-        Group.Barrier();
-
-        // Per row: the chunk's max, then the weights exp(score - max) and their sum.
-        if (tid < SkMaxRows)
-        {
-            float m = -1e30f;
-            for (int j = 0; j < SkChunk; j++) m = MathF.Max(m, sc[tid * SkChunk + j]);
-            float l = 0f;
-            for (int j = 0; j < SkChunk; j++)
-            {
-                float w = m > -1e29f ? IntrinsicMath.Fast.Exp(sc[tid * SkChunk + j] - m) : 0f;
-                sc[tid * SkChunk + j] = w;
-                l += w;
-            }
-            rowM[tid] = m;
-            rowL[tid] = l;
-        }
-        Group.Barrier();
-
-        // V: this thread's dim, summed over the chunk's keys for every row.
-        var acc = new float[SkMaxRows];
-        for (int r = 0; r < SkMaxRows; r++) acc[r] = 0f;
-        for (int j = 0; j < SkChunk; j++)
-        {
-            int kvj = split * SkChunk + j;
-            if (kvj < SKV)
-            {
-                float vv = PrecisionConvert.ConvertToSingle(V[kvHead * kvHeadStride + kvj * kvTokenStride + tid]);
-                for (int r = 0; r < SkMaxRows; r++)
-                    if (r < rows) acc[r] = float.MultiplyAddEstimate(sc[r * SkChunk + j], vv, acc[r]);
-            }
-        }
-        for (int r = 0; r < SkMaxRows; r++)
-            if (r < rows) partials[((kvHead * nSplits + split) * rows + r) * (SkD + 2) + tid] = acc[r];
-        if (tid < rows)
-        {
-            int b = ((kvHead * nSplits + split) * rows + tid) * (SkD + 2) + SkD;
-            partials[b] = rowM[tid];
-            partials[b + 1] = rowL[tid];
-        }
-    }
-
-    /// <summary>Split-KV decode, pass 2: one block per (head, query); merges the key chunks with a log-sum-exp rescale and writes the output (layout flags as the other kernels).</summary>
-    private static void SplitKvCombineImpl(
-        ArrayView1D<float, Stride1D.Dense> partials,
-        ArrayView1D<float, Stride1D.Dense> output,
-        ArrayView1D<int, Stride1D.Dense> p)
-    {
-        int BH = p[0], SQ = p[1];
-        int gqaGroup = p[8];
-        int nSplits = p[14];
-        int rows = SQ * gqaGroup;
-        int g = Grid.IdxX;
-        int bh = g / SQ;
-        int sq = g % SQ;
-        int kvHead = bh / gqaGroup;
-        int r = sq * gqaGroup + bh % gqaGroup;
-        int d = Group.IdxX;
-
-        float maxM = -1e30f;
-        for (int sp = 0; sp < nSplits; sp++)
-            maxM = MathF.Max(maxM, partials[((kvHead * nSplits + sp) * rows + r) * (SkD + 2) + SkD]);
-        float L = 0f, A = 0f;
-        for (int sp = 0; sp < nSplits; sp++)
-        {
-            int b = ((kvHead * nSplits + sp) * rows + r) * (SkD + 2);
-            float m = partials[b + SkD];
-            float w = m > -1e29f ? IntrinsicMath.Fast.Exp(m - maxM) : 0f;
-            L = float.MultiplyAddEstimate(partials[b + SkD + 1], w, L);
-            A = float.MultiplyAddEstimate(partials[b + d], w, A);
-        }
-        int oBase = p[11] == 1 ? (sq * BH + bh) * SkD : (bh * SQ + sq) * SkD;
-        output[oBase + d] = A / (L + 1e-10f);
     }
 
     /// <summary>
@@ -1930,9 +1862,6 @@ public class FusedAttentionKernel : IDisposable
         _retiredScores.Clear();
         _scores?.Dispose(); _scoreMax?.Dispose(); _scoreInvSum?.Dispose();
         _scores = _scoreMax = _scoreInvSum = null;
-        _splitScratch?.Dispose();
-        _splitScratch = null;
-        foreach (var buf in _retiredSplitScratch) { try { buf.Dispose(); } catch { } }
-        _retiredSplitScratch.Clear();
+        DisposeSplitKv();
     }
 }

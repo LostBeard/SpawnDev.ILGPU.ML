@@ -17,11 +17,11 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// <item>POSITIONAL IDENTITY: <see cref="StatePos"/> is the only cursor the state describes; a KV-prefix reuse at
 /// any other position must fall back to a full prefill.</item>
 /// </list>
-/// Histories are keyed by (layer, slot): slot 0 = a Gated DeltaNet block's conv input, slot 1 = a PLE conv input.
+/// Histories are keyed by (layer, slot): slot 0 = a Gated DeltaNet block's conv input, slot 1 = a PLE conv input, slot 2 = the summed inputs of a sparse-attention block that is not complete yet.
 /// </summary>
 public sealed class RecurrentStateCache : IDisposable
 {
-    public const int SlotGdnConv = 0, SlotPleConv = 1;
+    public const int SlotGdnConv = 0, SlotPleConv = 1, SlotBlockInput = 2;
 
     private readonly Accelerator _accelerator;
 
@@ -35,7 +35,13 @@ public sealed class RecurrentStateCache : IDisposable
     private readonly Dictionary<(int Layer, int Slot), Hist> _hist = new();
     private readonly Dictionary<int, MemoryBuffer1D<float, Stride1D.Dense>> _scan = new();
 
+    private readonly Dictionary<int, MemoryBuffer1D<float, Stride1D.Dense>> _blockKeys = new();
+    private readonly List<MemoryBuffer1D<float, Stride1D.Dense>> _retired = new();   // outgrown block keys: freed with the cache, never while it is in use
+
     public RecurrentStateCache(Accelerator accelerator) => _accelerator = accelerator;
+
+    /// <summary>The longest context the state is for: what <see cref="BlockKeys"/> has room for. The session sets it to the K/V cache's length.</summary>
+    public int MaxPositions { get; set; } = 2048;
 
     /// <summary>Number of buffers holding state (0 = the model has no such block).</summary>
     public int NumStates => _hist.Count + _scan.Count;
@@ -90,6 +96,19 @@ public sealed class RecurrentStateCache : IDisposable
         return b.View;
     }
 
+    /// <summary>The keys of the finished blocks of a sparse-attention layer, for MaxPositions / ratio blocks, as <see cref="SparseAttentionKernels.Store"/> lays them out. Like the K/V rows they are addressed by position:
+    /// a run from an earlier cursor writes over what came after it, so snapshots do not hold them.</summary>
+    public ArrayView1D<float, Stride1D.Dense> BlockKeys(int layer, int ratio, int width)
+    {
+        long n = SparseAttentionKernels.StoreLength(Math.Max(1, MaxPositions / ratio), width);
+        if (_blockKeys.TryGetValue(layer, out var b))
+        {
+            if (b.Length >= n) return b.View;                                               // the length follows the K/V cache's, which a session may change between chats
+            _retired.Add(b);                                                                // work of the sequence before may still be queued on it
+        }
+        return (_blockKeys[layer] = _accelerator.Allocate1D<float>(n)).View;
+    }
+
     /// <summary>Record the cursor the state now describes (a block without a history still advances it).</summary>
     public void Advance(int pastLen, int seq) => StatePos = pastLen + seq;
 
@@ -135,6 +154,8 @@ public sealed class RecurrentStateCache : IDisposable
     {
         foreach (var h in _hist.Values) { h.Active.Dispose(); h.Scratch.Dispose(); }
         foreach (var b in _scan.Values) b.Dispose();
-        _hist.Clear(); _scan.Clear(); StatePos = 0;
+        foreach (var b in _blockKeys.Values) b.Dispose();
+        foreach (var b in _retired) b.Dispose();
+        _retired.Clear(); _hist.Clear(); _scan.Clear(); _blockKeys.Clear(); StatePos = 0;
     }
 }
