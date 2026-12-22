@@ -6,7 +6,8 @@ namespace SpawnDev.ILGPU.ML.Operators;
 
 /// <summary>
 /// The sparse attention's selection (custom op "BlockSelect", Qwen4): which blocks of the context each position of this step attends to.
-/// in: [x, qProj, kProj, qNorm, kNorm] - x [1, seq, n] the attention block's input; qProj [n, heads * width] and kProj [n, width] the indexer's projections (any type a MatMul takes); norms [width].
+/// in: [x, qProj, kProj, qNorm, kNorm] - x [1, seq, n] the attention block's input; qProj [n, heads * width] and kProj [n, width] the indexer's projections (any type a MatMul takes,
+/// or with q_as_stored / k_as_stored = 1 fp32 the other way round, [out][in], as GGUF stores it: one row is then a product of its own); norms [width].
 /// attrs: layer, heads, width, ratio (positions a block), budget (blocks kept), epsilon, rope_base, rotary_dim, past_len (the executor sets it in decode mode).
 /// out: [seq, budget], ascending block numbers as whole fp32 numbers; only the first min(budget, (p + 1) / ratio) of a row are defined, and nothing is written at all
 /// while every block still fits (<see cref="NeedsSelection"/>): the attention then attends everything.
@@ -40,6 +41,15 @@ public sealed class BlockSelectOperator(OperatorRegistry reg) : IOnnxOperator, I
         Tensors.Tensor Project(Tensors.Tensor rows, int count, int weight, int to, string name)
         {
             var o = Rent(name, 1, count, to);
+            if (ctx.GetInt(weight == 1 ? "q_as_stored" : "k_as_stored", 0) == 1)             // fp32 [to][n], as the file has it
+            {
+                var w = ctx.Inputs[weight].Data;
+                if (count == 1 && reg.FusedDequant.TryF32Row(rows.Data, w, o.Data, n, to)) return o;
+                var turned = Rent(name + "_w", n, to);
+                reg.Transpose.Transpose(w.SubView(0, (long)n * to), turned.Data, new[] { to, n }, new[] { 1, 0 });
+                reg.MatMul.MatMul(rows.Data, turned.Data, o.Data, count, n, to);
+                return o;
+            }
             reg.Resolve("MatMul")!.Execute(new OnnxOpContext
             {
                 Inputs = new[] { rows, ctx.Inputs[weight] }, InputNames = new[] { rows.Name ?? name, ctx.InputNames[weight] }, Outputs = new[] { o }, OutputNames = new[] { name }, Attributes = new Dictionary<string, object>(),

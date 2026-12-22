@@ -162,6 +162,21 @@ OPEN, in this order:
    has more blocks than it may keep. OPEN: a decode step's attention is serial over up to 2,051 keys, 1.7 ms a block on an RTX 2060 (17 ms a token): Tuvok.
 6. Later: MTP / dflash, vision.
 
+Decode speed, measured (RTX 2060, i7-4770, blocks 0, 1, 3 of UD-Q4_K_XL, fp32 K/V, all experts resident, `GGUFFORCED ... profile`, step = median of 20, 0.8 ms of it the tool's
+own logits copy; 2026-12-22):
+
+| state | after 40 tokens | at 2,900 tokens |
+|---|---|---|
+| master before the split attention kernel and the readback fix (461cb575 with GGUF_ATTN_SPLITKV=0) | 8.0-8.2 ms | 13.2-14.5 ms |
+| master de897b5f | 8.0-8.2 ms | 8.4-8.8 ms |
+| + grouped expert launches and shaped rows (Tuvok) | 7.0-7.7 ms | 7.3-7.5 ms |
+
+- ALWAYS measure after a long prompt too: a readback of the whole buffer instead of its range cost about 15 ms a token over 40 blocks and showed only there.
+- Projection to 40 blocks from the last row: about 46 ms a token, plus what expert misses cost (12.3 ms today, Plans/qwen4exp-expert-residency-2026-12-21.md). Not a measurement.
+- Two medians of 13.4 and 13.8 ms among 7.3: both within a minute after a build, cause not proven. Seven runs in a row without a build, clocks and throttle reasons logged: 7.1-7.5 ms,
+  no outlier. Pause between a build and a measurement.
+- BlockSelect above 2,051 tokens: 0.30 -> 0.15 ms an attention block with its float projections kept as the file stores them (one row through TryF32Row); costs 25 MB over 10 blocks.
+
 Oracle recipe (NV1080): llama-server is `C:\Users\TJ\.unsloth\llama.cpp\build\bin\Release\llama-server.exe`
 (`--device none -ngl 0 --flash-attn off --spec-type none --no-mmproj-auto`, `/completion` with `n_probs`); it never
 loaded CUDA from a plain shell and that is fine: use an F32 cut for exact numbers. Python: `L:\Projects\_qwen4-ref-venv`
