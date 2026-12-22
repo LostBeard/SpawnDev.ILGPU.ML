@@ -1,7 +1,7 @@
 """Can the experts of the NEXT block be loaded while this block computes? (Plans/qwen4exp-expert-residency-2026-12-21.md, step 4)
 
-usage: py -3.13 sim_expert_prefetch.py TRACE.npy [--slots 2925] [--warm 1000] [--us 267] [--block-us 850] [--moe-us 280]
-TRACE.npy: int array [T, L, k], as for sim_expert_cache.py. The cache is the engine's: one pool, decayed frequency with a half-life of 32 tokens.
+usage: py -3.13 sim_expert_prefetch.py TRACE.npy [TRACE2.npy ..] [--next NEXT.npy] [--slots 2925] [--warm 1000] [--us 267] [--block-us 850] [--moe-us 280]
+TRACE.npy: int array [T, L, k], as for sim_expert_cache.py; several run one after the other, and the last one is scored. The cache is the engine's: one pool, decayed frequency with a half-life of 32 tokens.
 
 When block l's routing is known, a predictor scores the experts of block l + 1; the best ones that are not on the device (at most N) are uploaded on a second stream while
 the device computes. What it knows are earlier tokens only (counts are updated after each token):
@@ -9,6 +9,7 @@ the device computes. What it knows are earlier tokens only (counts are updated a
   before    how often it ran one token after the ones block l + 1 picked at the token before
   both      the sum of the two log ratios
   oracle    the experts block l + 1 will pick (the bound)
+  router    (--next, for the last trace) router l + 1 applied to block l's input, [T, L - 1, E] logits: the best D experts by it, the ones not on the device in that order
 Printed for each: misses a token that still wait for their upload, uploads that were not used, the part of the predicted ones that were right, and the device's idle time a token:
   serial    every miss stops the device for its upload (today)
   overlap   the experts that are there run first, the missing ones are uploaded meanwhile: only what is longer than their work is idle
@@ -20,14 +21,15 @@ import argparse
 import numpy as np
 
 ap = argparse.ArgumentParser()
-ap.add_argument('trace'); ap.add_argument('--slots', type=int, default=2925); ap.add_argument('--warm', type=int, default=1000)
+ap.add_argument('trace', nargs='+'); ap.add_argument('--next'); ap.add_argument('--slots', type=int, default=2925); ap.add_argument('--warm', type=int, default=None)
 ap.add_argument('--us', type=float, default=267.0, help='one upload'); ap.add_argument('--block-us', type=float, default=850.0, help='from one routing to the next')
 ap.add_argument('--moe-us', type=float, default=280.0, help='the MoE of a block, all experts'); ap.add_argument('--half', type=float, default=32.0)
 ap.add_argument('--gate-up', type=float, default=2 / 3)
 ap.add_argument('--quick', action='store_true', help='only the run without a predictor')
 a = ap.parse_args()
-trace = np.load(a.trace).astype(np.int64); T, L, k = trace.shape; E = int(trace.max()) + 1
-warm = min(a.warm, T // 2)
+files = [np.load(f).astype(np.int64) for f in a.trace]; trace = np.concatenate(files); T, L, k = trace.shape; E = int(trace.max()) + 1
+warm = a.warm if a.warm is not None else T // 2 if len(files) == 1 else T - len(files[-1])
+ahead = np.load(a.next).astype(np.float32) if a.next else None
 print(f'{T} tokens, {L} blocks, top {k} of {E}; {a.slots} slots; scored on the last {T - warm} tokens; an upload {a.us:.0f} us, {a.block_us:.0f} us between routings')
 
 
@@ -46,7 +48,7 @@ def run(kind, most, least):
                 there[int(p.argmin())] = False; held -= 1
             there[i] = True; held += 1
     for t in range(T):
-        score = t >= warm
+        score = t >= warm; busy = 0.0
         for l in range(L):
             ids = l * E + trace[t, l]
             late = fetched.pop(l, None)                                            # what was loaded ahead for this block
@@ -54,8 +56,8 @@ def run(kind, most, least):
             if late is not None:
                 hit = np.isin(late, ids)
                 if score: asked += len(late); right += int(hit.sum()); wasted += int((~hit).sum())
-                spill = max(0.0, len(late) * a.us - a.block_us)
-            missing = ids[~there[ids]]
+                spill = max(0.0, busy + len(late) * a.us - a.block_us)             # the block before uploaded its own misses first
+            missing = ids[~there[ids]]; busy = len(missing) * a.us
             if score:
                 waits += len(missing); up = len(missing) * a.us + spill
                 serial += up; overlap += max(0.0, up - a.moe_us * (k - len(missing)) / k)
@@ -66,6 +68,7 @@ def run(kind, most, least):
             if most and l + 1 < L:
                 n = l + 1; base = n * E
                 if kind == 'oracle': want = trace[t, n]; want = want[~there[base + want]][:most]
+                elif kind == 'router': want = np.argsort(-ahead[t - warm, l])[:int(least)] if score else trace[t, n][:0]; want = want[~there[base + want]][:most]
                 else:
                     f = (seen[n] + 0.5) / (t + 1.0); s = np.zeros(E)
                     if kind in ('across', 'both'): s += np.log((across[l][trace[t, l]] + 4 * f) / (seen[l][trace[t, l]][:, None] + 4) / f).mean(0)
@@ -88,4 +91,6 @@ run('none', 0, 0.0)
 if a.quick: raise SystemExit
 for kind in ('across', 'before', 'both'):
     for most, least in ((2, 0.3), (3, 0.15), (3, 0.05)): run(kind, most, least)
-run('oracle', 3, 0.0)
+for most in (1, 2, 3, 4): run('oracle', most, 0.0)
+if ahead is not None:
+    for most, depth in ((1, 8), (2, 8), (3, 8), (2, 12), (3, 12), (3, 16), (4, 16)): run('router', most, depth)

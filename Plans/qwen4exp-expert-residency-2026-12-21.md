@@ -105,6 +105,33 @@ What the device waits for uploads in a token, 2,925 slots (6 GB), 267 us an uplo
 - **Then, if the full run confirms it: the next block's router on this block's MoE input**, read back with this block's logits. The gap to perfect knowledge is up to 6 ms. Needs the MoE inputs of
   all blocks from a decode run (Lore adds a hook before the full run).
 
+### The full model, and what is built (2026-12-22)
+
+Lore, RTX 2060, UD-Q4_K_XL, 6,144 MB of slots, master 37d0617f (uploads still stop the stream): plain text 55 ms a token, code 54, chat 44, chat with thinking 49; the yardstick is 49.5. 40 to 66 misses a
+token, so 11 to 20 ms of each token are uploads. Peak card memory 9,986 MB. With 7,900 MB of slots there are fewer misses, and a token takes 119-135 ms: the card was full and (assumed) Windows paged.
+
+**Overlap (branch `tuvok/expert-overlap`).** `ExpertStore.TryAdmitBeside` / `JoinFirstPart` / `JoinLastPart`: a missing expert arrives in two parts, gate + up and then down. The device runs gate + up of the
+experts that are there, waits (an event, not the host) for the first parts, runs gate + up of the others, waits for the last parts, and runs down once for all of them in the order of the picks. Splitting
+down as well would sum in another order, so the bits would depend on what was on the card. Simulated: "parts" 7.5 ms on the trace above against 6.8 for the full split. RTX 4070, `expert_miss_bench.cs`:
+12-21 us a block saved with 1-4 misses from page-locked memory (a block's experts are ~40 us of work there), nothing from pageable memory. The RTX 2060 decides.
+
+**Page-locked memory is not enough for all experts**: 15.3 of 20.4 GB on NV1080, and an upload from the rest takes 494 instead of 267 us. `sim_expert_pagelock.py`, 75 % locked, cost of all uploads a token:
+
+| what is page-locked | one long text (46 misses) | four new chats after it (72 misses) |
+|---|---|---|
+| everything (impossible there) | 12.3 ms | 19.3 ms |
+| the first blocks of the file (today) | 15.4 | 23.5 |
+| the same part of every block | 15.0 | 23.7 |
+| experts that miss change places with ones that miss less (at most 4 a token) | 12.7 (1.6 changes) | 22.0 (3.8 changes) |
+
+**Next: the next block's router.** On the full trace router l + 1, applied to block l's MoE input, names 4.51 of the 8 experts of block l + 1 (5.89 in its best 16). What counts are the ones that miss:
+`sim_expert_prefetch.py .. --next` replays it once the logits are there. Design:
+- The graph gives MoE node l the router (and bias) of block l + 1 as optional inputs; one more row product, and both rows of logits come back in the one readback.
+- After its own uploads, block l's step sends the best candidates that are not on the device on the second stream. They take slots by the same policy, never one of block l's experts, at a priority below a
+  real use, so a wrong guess is the first to go.
+- In block l + 1 a preloaded expert counts as "on its way": it runs in the second launch, behind the event. Anything else that uploads or reads a slot on the default stream first waits for the second one.
+- Only from page-locked memory: a copy from pageable memory can hold the host, which has kernels to launch.
+
 ## The alternative to measure against: compute misses on the CPU
 
 llama.cpp (and the yardstick) never uploads experts: it runs them on the CPU where they sit. For one token, an
