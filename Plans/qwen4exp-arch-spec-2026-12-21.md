@@ -1,0 +1,104 @@
+# Qwen4 (GGUF arch "qwen4exp") - implementation spec
+
+Lore 2026-12-21. Sources: llama.cpp `src/models/qwen4exp.cpp` (MIT; Unsloth's tree b13171), the GGUF header of
+unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_XL, and the numpy reference `tools/qwen4exp-ref/qwen4exp_ref.py`.
+
+**Proof of this spec:** the numpy reference matches llama.cpp to 0.0003 in log-probability (top 20, 10-token
+prompt) on an F32 cut of the real model (blocks 0, 1, 3 + the PLE table, `make_truncated_gguf.py --pick 0,1,3
+--f32`). Each convention below was red-checked by flipping it in the reference: the smallest change moved the
+result by 0.055 (180x the match), most by far more. On the quantized file llama.cpp's CPU path agrees only to
+about 0.05-0.2: ggml quantizes the ACTIVATIONS to the weight's dot type (Q8_0 / Q8_K / BF16) in every matmul,
+so a quantized llama.cpp run is a cross-check, never a float oracle. Not covered by the proof: context past
+the all-fit limit (QSA), the MTP block, vision, blocks other than 0/1/3 (same code, different weights; the
+full 40-block run gives " Paris" at -1.23 vs llama's -1.11 with the same top-20 set).
+
+## Model (Qwen4-35B-A3B)
+41 blocks = 40 trunk + 1 MTP block (`nextn_predict_layers` = 1, blk.40 + `blk.40.nextn.*`). n_embd 2048, vocab
+248320, tokenizer gpt2 / pre "qwen4", no BOS. Files: split GGUF (file 2 holds only `per_layer_token_embd`),
+mmproj (qwen3vl_merger), MTP/dflash drafter (arch "dflash"). Types: F32 F16 BF16 Q8_0 Q4_K Q5_K Q6_K IQ4_NL.
+`attention.recurrent_layers[il]` true = Gated DeltaNet block, false = full attention (every 4th: 3, 7, ... 39).
+There are NO layer norms and no output_norm: hyper-connections do that job.
+
+## Forward (T tokens; weights W[n_out, n_in] = ggml ne [n_in, n_out])
+```
+x   = token_embd[tokens]                         [T, 2048]
+res = 4 copies of x                              [T, hc=4, 2048]
+ple = PLE rows (below)                           [T, 2048]
+for il in 0..39:
+    if il in ple.layers (only 1):  res = PLE(ple, res)
+    cur, inj = HCmix(res, blk.il.hc_attn_*)
+    cur = GDN(cur) or ATTN(cur)
+    res = res + cur[:, None, :] * 2*sigmoid(inj)[:, :, None]
+    cur, inj = HCmix(res, blk.il.hc_ffn_*)
+    cur = FFN(cur)
+    res = res + cur[:, None, :] * 2*sigmoid(inj)[:, :, None]
+cur, _ = HCmix(res, output_hc_*)                 (no inject rows; this IS the output norm)
+logits = output.weight @ cur
+```
+
+### HCmix(res, p)  (rms eps = attention.layer_norm_rms_epsilon = 1e-6)
+```
+xn   = rmsnorm(res, per stream over 2048) * gamma       gamma = p_norm.weight [8192] as [hc, 2048]; (1+w) is folded in
+xn   = flat [T, 8192]
+li   = (p_down_inject @ xn) / hc                        [T, 260]; lo = li[:, :256], inj = li[:, 256:]
+       (head: p_down [8192->256] only, lo = (p_down @ xn) / hc, no inj)
+gate = p_up @ silu(lo)                                  [T, 8192]
+cur  = mean over the hc streams of xn * sigmoid(gate)   [T, 2048]
+```
+
+### GDN (qwen35's Gated DeltaNet, see qwen35-qwen3next-arch-spec-2026-07-14.md) - three differences
+- merged projections: `attn_qkv_gate` [2048->12288] = rows [qkv 8192 | z 4096]; `ssm_beta_alpha` [2048->64] =
+  rows [beta 32 | alpha 32]. (Separate attn_qkv/attn_gate, ssm_beta/ssm_alpha are the fallback names.)
+- output gate is `rmsnorm(scan) * ssm_norm * SIGMOID(z)` (qwen35: silu).
+- bias tensor is named `ssm_dt.bias`.
+Everything else as qwen35: conv k=4 + SiLU over [q|k|v], L2 norm of q and k, k-head = v-head % 16, q scaled by
+1/sqrt(128), g = softplus(alpha + dt) * ssm_a, beta = sigmoid, then `ssm_out`.
+
+### ATTN (as qwen35's gated attention)
+attn_q [2048->8192] = per head [q 256 | gate 256]; 16 heads, 2 KV heads (head h reads KV h/8), head dim 256.
+q, k: per-head RMSNorm with attn_q_norm / attn_k_norm, then RoPE (NeoX pairs (i, i+32) over the first 64 dims,
+base 1e7; IMROPE sections [11,11,10,0], for text all sections carry the token position). Causal softmax
+attention, scale 1/16. out * sigmoid(gate) -> attn_output [4096->2048].
+QSA indexer (`blk.N.indexer.*`, compress ratio 4, top_k 2048): scores blocks of 4 cells and attends the top
+512 blocks plus the incomplete tail. While the context has <= 512 complete blocks every block is kept
+(llama.cpp's all-fit path) = plain dense attention. Dense is exact to about 2048 tokens; past that the
+indexer is REQUIRED (not built yet).
+
+### FFN = MoE + shared expert (no biases anywhere)
+```
+p    = softmax(ffn_gate_inp @ x)                 over all 256 experts
+sel  = top 8 of p;  w = p[sel] / sum(p[sel])
+moe  = sum_e w_e * down_e @ (silu(gate_e @ x) * (up_e @ x))        expert e = slice e of ffn_*_exps [.., 256]
+sh   = ffn_down_shexp @ (silu(ffn_gate_shexp @ x) * (ffn_up_shexp @ x))
+out  = moe + sh * sigmoid(ffn_gate_inp_shexp . x)                  one scalar gate per token
+```
+
+### PLE (per-layer n-gram hash embedding; layer 1 only)
+Rows, host side (uint64 wraparound): ctx = [t_i, t_{i-1}, t_{i-2}]; a missing predecessor, or anything at or
+before an EOS (`ple.eos_token_id`) in the window, reads as EOS; the token's own EOS does not cut.
+```
+for n in 2..ngram_size(3):  mixed = (ctx[0]*m[0]) ^ ... ^ (ctx[n-1]*m[n-1])        m = ple.layer_multipliers
+    for g in 0..7:  h = (n-2)*8 + g;  row[h] = mixed % head_vocab_sizes[h] + head_offsets[h]
+ple[t] = concat over h of per_layer_token_embd[row[h]]            16 x 128 = 2048
+```
+Table: 160,003,584 rows x 128, IQ4_NL, 11.5 GB: 16 rows per token, read on demand, never resident whole.
+(A K-quant table is stored row-paired, ne0 = 256: stored row r = rows 2r, 2r+1.)
+```
+key   = gnorm(ple_key @ ple, ple_norm_key)        [T, 4, 2048]   gnorm = per-stream rmsnorm * gamma[4, 2048]
+query = gnorm(res, ple_norm_query)
+s     = sum(key * query, over 2048) / sqrt(2048)  [T, 4]
+gate  = sigmoid(sign(s) * sqrt(max(|s|, 1e-6)))
+gated = (ple_value @ ple)[:, None, :] * gate[:, :, None]
+conv  = silu(depthwise causal conv over the 8192 channels of gnorm(gated, ple_norm_conv), kernel 4, DILATION 3)
+        out[t, c] = sum_k w[c, k] * x[t - (3 - k)*3, c]      (history 9 tokens, zero before the start)
+res   = res + gated + conv
+```
+Decode state: the last 9 rows of the conv input [9, 8192], and the last 2 tokens for the hash.
+
+## Per-step state for KV-cache decode
+GDN blocks: conv history [3, 8192] + scan state [32, 128, 128] (as qwen35). Attention blocks: K/V (after
+norm + RoPE). PLE block: conv history [9, 8192]. Host: previous 2 token ids.
+
+## Not built yet
+QSA indexer (context past ~2K), MTP block and dflash drafter (speculative decoding only), mmproj vision,
+expert residency for 12 GB cards (Tuvok).
