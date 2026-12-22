@@ -138,6 +138,10 @@ public sealed class WebGPUDecodeCapture : IDisposable
     {
         var acc = session.Accelerator;
         if (acc is not WebGPUAccelerator webGpu) return null;
+        // No plan for a graph whose host code decides something per token (Qwen4's PLE hash reads back the id and
+        // uploads rows), or that keeps recurrent state this capture does not snapshot around its probes (Gated
+        // DeltaNet / PLE: RecurrentStateCache). Such a session decodes through the normal per-step path.
+        if (session.HasHostSteppedNodes || session.RecurrentState != null) return null;
 
         int p0 = session.DecodePastLen;
         session.CacheShapeReadbacks = true;

@@ -15,6 +15,9 @@ public sealed class GatedDeltaNetOps : IDisposable
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>? _conv;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>? _convHist;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>? _l2;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>>? _zero;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
@@ -66,6 +69,44 @@ public sealed class GatedDeltaNetOps : IDisposable
         else v[t * vDim + (c - qDim - kDim)] = silu;
     }
 
+    /// <summary><see cref="CausalConvSiluSplit"/> with the L-1 rows that precede this call: <paramref name="hist"/> is
+    /// [L-1, C], oldest first (zeros at the start of a sequence). A 1-token decode step then sees the same window as
+    /// the token would in a full pass (RecurrentStateCache holds the history between steps).</summary>
+    public void CausalConvSiluSplitWithHistory(ArrayView1D<float, Stride1D.Dense> qkv, ArrayView1D<float, Stride1D.Dense> weight,
+        ArrayView1D<float, Stride1D.Dense> hist,
+        ArrayView1D<float, Stride1D.Dense> q, ArrayView1D<float, Stride1D.Dense> k, ArrayView1D<float, Stride1D.Dense> v,
+        int seq, int qDim, int kDim, int vDim, int L)
+    {
+        _convHist ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>,
+            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(ConvHistImpl);
+        int C = qDim + kDim + vDim;
+        var p = new[] { seq, C, L, qDim, kDim };
+        _convHist(seq * C, qkv, weight, hist, q, k, v, Params.Get(p));
+    }
+
+    private static void ConvHistImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> qkv,
+        ArrayView1D<float, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> hist, ArrayView1D<float, Stride1D.Dense> q,
+        ArrayView1D<float, Stride1D.Dense> k, ArrayView1D<float, Stride1D.Dense> v,
+        ArrayView1D<int, Stride1D.Dense> p)
+    {
+        int C = p[1], L = p[2], qDim = p[3], kDim = p[4];
+        int vDim = C - qDim - kDim;
+        int t = idx / C, c = idx % C;
+        int wBase = c * L;
+        float acc = 0f;
+        for (int j = 0; j < L; j++)
+        {
+            int tt = t - (L - 1) + j;
+            float x = tt >= 0 ? qkv[tt * C + c] : hist[(L - 1 + tt) * C + c];
+            acc = float.MultiplyAddEstimate(weight[wBase + j], x, acc);
+        }
+        float silu = acc / (1f + MathF.Exp(-acc));
+        if (c < qDim) q[t * qDim + c] = silu;
+        else if (c < qDim + kDim) k[t * kDim + (c - qDim)] = silu;
+        else v[t * vDim + (c - qDim - kDim)] = silu;
+    }
+
     /// <summary>Zero the first <paramref name="n"/> elements of <paramref name="v"/> (recurrent-state reset for
     /// a fresh prefill; browser-safe write-index==thread-index fill).</summary>
     public void Zero(ArrayView1D<float, Stride1D.Dense> v, int n)
@@ -100,12 +141,14 @@ public sealed class GatedDeltaNetOps : IDisposable
     /// <summary>Gated RMSNorm per value-head: rmsnorm(scan_head, <paramref name="normW"/>[D], eps 1e-6) elementwise-×
     /// silu(<paramref name="z"/>_head). Produces [seq, numVHeads*D].</summary>
     public void GatedRmsNorm(ArrayView1D<float, Stride1D.Dense> scan, ArrayView1D<float, Stride1D.Dense> normW,
-        ArrayView1D<float, Stride1D.Dense> z, ArrayView1D<float, Stride1D.Dense> outp, int rows, int D)
+        ArrayView1D<float, Stride1D.Dense> z, ArrayView1D<float, Stride1D.Dense> outp, int rows, int D, bool sigmoidGate = false)
     {
         _grms ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GrmsImpl);
-        var p = new[] { D };
+        // p[1]: the output gate. 0 = silu(z) (Qwen3-Next / qwen35), 1 = sigmoid(z) (Qwen4 / qwen4exp: llama.cpp
+        // qwen4exp.cpp build_norm_gated, "the one numerical difference from Qwen3.5's GDN").
+        var p = new[] { D, sigmoidGate ? 1 : 0 };
         _grms(rows, scan, normW, z, outp, Params.Get(p));   // one thread per (seq*numVHeads) head vector
     }
 
@@ -114,6 +157,8 @@ public sealed class GatedDeltaNetOps : IDisposable
         ArrayView1D<float, Stride1D.Dense> outp, ArrayView1D<int, Stride1D.Dense> p)
     {
         int D = p[0];
+        float gMul = p[1] != 0 ? 0f : 1f;      // sigmoid gate: 1 * sig; silu gate: g * sig
+        float gAdd = p[1] != 0 ? 1f : 0f;
         int baseI = idx * D;
         float s2 = 0f;
         for (int d = 0; d < D; d++) { float val = scan[baseI + d]; s2 = float.MultiplyAddEstimate(val, val, s2); }
@@ -122,8 +167,8 @@ public sealed class GatedDeltaNetOps : IDisposable
         {
             float normed = scan[baseI + d] * inv * normW[d];
             float g = z[baseI + d];
-            float silu = g / (1f + MathF.Exp(-g));
-            outp[baseI + d] = normed * silu;
+            float gate = (g * gMul + gAdd) / (1f + MathF.Exp(-g));
+            outp[baseI + d] = normed * gate;
         }
     }
 

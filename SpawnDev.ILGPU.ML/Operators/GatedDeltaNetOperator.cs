@@ -14,11 +14,11 @@ namespace SpawnDev.ILGPU.ML.Operators;
 ///            convW (ssm_conv1d [C,L]), ssmA (ssm_a [numVHeads]), ssmDt (ssm_dt [numVHeads]),
 ///            ssmNorm (ssm_norm [head_v_dim])
 ///   output:  o [1,seq,vDim]  (feeds the ssm_out projection)
-///   attrs:   num_k_heads, head_k_dim, num_v_heads, head_v_dim
+///   attrs:   num_k_heads, head_k_dim, num_v_heads, head_v_dim, gate_sigmoid (1 = Qwen4's sigmoid(z) output gate; default silu)
 ///
-/// This first version is FULL-RECOMPUTE (prefill semantics): the recurrent state is zeroed each call and
-/// discarded. A GatedDeltaNetStateCache (the recurrent analogue of ShortConvStateCache) for O(1) KV-decode
-/// is the follow-up, wired via a GraphExecutor intercept like ShortConv.
+/// Full recompute by default (state zeroed each call). In a decode-mode run the session puts a
+/// <see cref="Kernels.RecurrentStateCache"/> on the registry and the executor passes the cursor (attr past_len): the conv
+/// history and the scan state then carry over between calls, so a 1-token step costs O(1).
 /// </summary>
 public sealed class GatedDeltaNetOperator(OperatorRegistry reg) : IOnnxOperator
 {
@@ -57,26 +57,45 @@ public sealed class GatedDeltaNetOperator(OperatorRegistry reg) : IOnnxOperator
         var k = ctx.Pool.Rent(new[] { 1, seq, kDim }, "gdn_k");
         var v = ctx.Pool.Rent(new[] { 1, seq, vDim }, "gdn_v");
         var scanOut = ctx.Pool.Rent(new[] { 1, seq, vDim }, "gdn_scan");
-        var state = ctx.Pool.Rent(new[] { numVHeads, headVDim, headKDim }, "gdn_state");
+        // Incremental decode (RecurrentStateCache on the registry, set by the session for a decode-mode run): the
+        // conv history and the scan state live in the cache between steps; past_len is the absolute position of this
+        // call's first token (0 = a fresh sequence: both start from zero). Without a cache: full recompute.
+        var cache = reg.RecurrentState;
+        int layer = ctx.GetInt("layer", -1), pastLen = ctx.GetInt("past_len", 0);
+        bool stateful = cache != null && layer >= 0;
+        int stateElems = numVHeads * headVDim * headKDim, histRows = L - 1;
+        var stateRent = stateful ? null : ctx.Pool.Rent(new[] { numVHeads, headVDim, headKDim }, "gdn_state");
+        var histRent = stateful ? null : ctx.Pool.Rent(new[] { Math.Max(1, histRows), C }, "gdn_hist0");
+        var stateView = stateful ? cache!.ScanState(layer, stateElems) : stateRent!.Data;
+        var histView = stateful ? cache!.History(layer, Kernels.RecurrentStateCache.SlotGdnConv, histRows, C) : histRent!.Data;
         try
         {
-            // conv(k=4)+SiLU on [q|k|v], split to contiguous q/k/v.
-            ops.CausalConvSiluSplit(qkv.Data, convW.Data, q.Data, k.Data, v.Data, seq, qDim, kDim, vDim, L);
+            if (!stateful || pastLen == 0)
+            {
+                // fresh sequence: zero conv history and scan state (dispatches, so they stay in command order)
+                if (histRows > 0) ops.Zero(histView.SubView(0, (long)histRows * C), histRows * C);
+                ops.Zero(stateView.SubView(0, stateElems), stateElems);
+            }
+            // conv(k=4)+SiLU on [q|k|v] with the preceding L-1 rows, split to contiguous q/k/v.
+            ops.CausalConvSiluSplitWithHistory(qkv.Data, convW.Data, histView, q.Data, k.Data, v.Data, seq, qDim, kDim, vDim, L);
             // per-head L2 norm of q and k (over head_k_dim).
             ops.L2NormHeads(q.Data, seq * numKHeads, headKDim);
             ops.L2NormHeads(k.Data, seq * numKHeads, headKDim);
-            // fresh recurrent state (prefill/full-recompute).
-            ops.Zero(state.Data, numVHeads * headVDim * headKDim);
             // delta-rule scan (gates g/beta folded in from a,b,ssm_a,ssm_dt).
             scan.Forward(q.Data, k.Data, v.Data, a.Data, b.Data, ssmA.Data, ssmDt.Data,
-                scanOut.Data, state.Data, seq, numKHeads, headKDim, numVHeads, headVDim);
+                scanOut.Data, stateView, seq, numKHeads, headKDim, numVHeads, headVDim);
             // gated RMSNorm: rmsnorm(scan_head, ssm_norm) * silu(z_head).
-            ops.GatedRmsNorm(scanOut.Data, ssmNorm.Data, z.Data, ctx.Outputs[0].Data, seq * numVHeads, headVDim);
+            ops.GatedRmsNorm(scanOut.Data, ssmNorm.Data, z.Data, ctx.Outputs[0].Data, seq * numVHeads, headVDim,
+                sigmoidGate: ctx.GetInt("gate_sigmoid", 0) != 0);
+            // advance the conv history AFTER the conv that read it (the copies are ordered behind that dispatch)
+            if (stateful) cache!.Push(layer, Kernels.RecurrentStateCache.SlotGdnConv, qkv.Data, seq, pastLen);
         }
         finally
         {
             ctx.Pool.Return(q); ctx.Pool.Return(k); ctx.Pool.Return(v);
-            ctx.Pool.Return(scanOut); ctx.Pool.Return(state);
+            ctx.Pool.Return(scanOut);
+            if (stateRent != null) ctx.Pool.Return(stateRent);
+            if (histRent != null) ctx.Pool.Return(histRent);
         }
     }
 }

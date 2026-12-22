@@ -5210,6 +5210,12 @@ public class GraphExecutor : IDisposable
                 {
                     decodeAttrs = new Dictionary<string, object>(node.Attributes) { ["kv_offset"] = (long)DecodePastLen };
                 }
+                else if (node.OpType is "GatedDeltaNet" or "PLEConv" or "PLEEmbed")
+                {
+                    // Recurrent mixers and the PLE hash keep per-step state addressed by the cursor (RecurrentStateCache,
+                    // PleEmbedSource): tell them the absolute position of this run's first token.
+                    decodeAttrs = new Dictionary<string, object>(node.Attributes) { ["past_len"] = (long)DecodePastLen };
+                }
                 else if (node.OpType == "FusedAttention"
                     && node.Attributes.TryGetValue("layer", out var _dLayerEl)
                     && nodeInputs.Length >= 3 && nodeInputs[1] != null && nodeInputs[2] != null)

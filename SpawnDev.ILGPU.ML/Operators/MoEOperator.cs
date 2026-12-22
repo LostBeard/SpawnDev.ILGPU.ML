@@ -22,7 +22,10 @@ namespace SpawnDev.ILGPU.ML.Operators;
 ///   6 ffn_up_exps.bias [n_ff, n_expert]             fp32
 ///   7 ffn_down_exps [n_ff, n_embd, n_expert]        fp32 or quantized
 ///   8 ffn_down_exps.bias [n_embd, n_expert]         fp32
-/// Attributes: n_expert, n_expert_used (top-k), n_ff (expert hidden), alpha=1.702, limit=7.0, w_scale=1.
+/// Attributes: n_expert, n_expert_used (top-k), n_ff (expert hidden), alpha=1.702, limit=7.0, w_scale=1,
+/// act ("swiglu_oai" default; "silu" = plain silu(gate)*up, the Qwen MoE). Every bias input is optional ("" = none).
+/// Qwen's gating (softmax over ALL experts, top-k, weights renormalised over the k: llama.cpp SOFTMAX + norm_w) is the
+/// same number as the softmax over the k selected logits computed here, so it needs no second gating mode.
 /// Output 0: [T, n_embd].
 ///
 /// WEIGHT ORIENTATION: each expert weight is stored ggml-contiguous [.., n_expert] with the per-expert slice
@@ -40,7 +43,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator
         return new[] { (int[])inputs[0].Clone() };
     }
 
-    private readonly record struct Dims(int T, int NEmbd, int NExpert, int TopK, int NFf, float Alpha, float Limit, float WScale);
+    private readonly record struct Dims(int T, int NEmbd, int NExpert, int TopK, int NFf, float Alpha, float Limit, float WScale, bool PlainSilu);
 
     private Dims ReadDims(OnnxOpContext ctx)
     {
@@ -54,7 +57,8 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator
             throw new InvalidOperationException($"MoE: bad attrs n_expert={nExpert} n_expert_used={topK} n_ff={nFf}.");
         if (topK > nExpert) topK = nExpert;
         return new Dims(T, nEmbd, nExpert, topK, nFf,
-            ctx.GetFloat("alpha", 1.702f), ctx.GetFloat("limit", 7.0f), ctx.GetFloat("w_scale", 1.0f));
+            ctx.GetFloat("alpha", 1.702f), ctx.GetFloat("limit", 7.0f), ctx.GetFloat("w_scale", 1.0f),
+            ctx.GetString("act", "swiglu_oai") == "silu");
     }
 
     /// <summary>Router matmul + bias into a pool tensor [T, n_expert] (caller returns it).</summary>
@@ -133,7 +137,9 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator
                     ExpertLinear(ctx, xt, 5, d.NEmbd, d.NFf, 1, d.NEmbd, d.NFf, upBuf.Data, e);
                     AddExpertBias(ctx, 6, e, d.NFf, upBuf.Data);
 
-                    reg.MoE.SwiGluOai(gateBuf.Data, upBuf.Data, actBuf.Data, d.NFf, d.Alpha, d.Limit);
+                    // act "silu" (Qwen MoE: llama.cpp LLM_FFN_SILU): silu(gate) * up. Default: gpt-oss SwiGLU-OAI.
+                    if (d.PlainSilu) reg.Activations.SwiGLU(gateBuf.Data, upBuf.Data, actBuf.Data, d.NFf);
+                    else reg.MoE.SwiGluOai(gateBuf.Data, upBuf.Data, actBuf.Data, d.NFf, d.Alpha, d.Limit);
 
                     ExpertLinear(ctx, actBuf.Data, 7, d.NFf, d.NEmbd, 1, d.NFf, d.NEmbd, downBuf.Data, e);
                     AddExpertBias(ctx, 8, e, d.NEmbd, downBuf.Data);
@@ -185,11 +191,17 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator
 
         if (name != null && ctx.QuantizedWeights != null && ctx.QuantizedWeights.TryGetValue(name, out var qAll))
         {
-            var qType = ctx.Registry?.QuantizedWeightTypes != null
-                && ctx.Registry.QuantizedWeightTypes.TryGetValue(name, out var qt) ? qt
+            // The operator's OWN registry holds the types (as MatMul / Gather read them). ctx.Registry is only set on
+            // some executors: a decode-step executor (RunDecodeStepAsync, a shape recompile) left it null, so every MoE
+            // model threw here on its first decode step while its prefill ran (found with qwen4exp-tiny, 2026-12-21).
+            var types = reg.QuantizedWeightTypes ?? ctx.Registry?.QuantizedWeightTypes;
+            var qType = types != null && types.TryGetValue(name, out var qt) ? qt
                 : throw new InvalidOperationException($"MoE: quantized expert '{name}' has no GGMLType registered.");
             long bytesPerExpert = GGMLTypes.TypeSize(qType, perExpertElems);
-            var qView = expertIdx < 0 ? qAll : qAll.SubView(expertIdx * bytesPerExpert, bytesPerExpert);
+            // One seam for expert residency (OperatorRegistry.MoEExpertResolver): a cache hands back the expert's bytes
+            // wherever they live on the device; without one the expert is a slice of the resident tensor.
+            var qView = expertIdx < 0 ? qAll
+                : reg.MoEExpertResolver?.Invoke(name, expertIdx) ?? qAll.SubView(expertIdx * bytesPerExpert, bytesPerExpert);
             reg.FusedDequant.Forward(a, qView, outView, M, K, N, qType);
             return;
         }

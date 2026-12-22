@@ -251,6 +251,9 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     private int ConvStateAllowsReuse(int P)
     {
         if (P <= 0) return P;
+        // Gated DeltaNet / PLE state (Qwen3-Next, Qwen4) describes one cursor as well: same veto.
+        var rec = _session.RecurrentState;
+        if (rec != null && rec.NumStates > 0 && P != rec.StatePos) return 0;
         var conv = _session.ConvStateCache;
         if (conv == null || conv.NumLayers == 0) return P;   // no conv state (qwen/gemma): reuse is valid
         return P == conv.StatePos ? P : 0;

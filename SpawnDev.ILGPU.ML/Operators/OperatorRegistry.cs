@@ -62,7 +62,7 @@ public class OperatorRegistry : IDisposable
         "OneHot", "Optional", "OptionalGetElement", "OptionalHasElement", "Or", "PRelu", "Pad", "Pow",
         "QLinearConv", "QLinearMatMul", "QuantizeLinear", "RNN", "RandomNormal", "RandomNormalLike", "RandomUniform", "RandomUniformLike",
         "Range", "Reciprocal", "ReduceL1", "ReduceL2", "ReduceLogSum", "ReduceLogSumExp", "ReduceMax", "ReduceMean",
-        "RoPE", "ShortConv", "GatedDeltaNet",
+        "RoPE", "ShortConv", "GatedDeltaNet", "HCExpand", "HCNorm", "HCGate", "HCMix", "HCCombine", "PLEEmbed", "PLEGate", "PLEConv",
         // gradient ops emitted by the training autograd (Training/BackwardKernels.cs)
         "RMSNormGrad", "SwiGLUGrad", "RoPEGrad", "SoftmaxCrossEntropyLossGrad", "FusedAttentionGrad", "MatMulGradInput", "GatherRowsGrad", "LoraLinear", "LoraLinearGrad", "MatMulGroup", "GateUpSwiGLUDown",
         "ReduceMin", "ReduceProd", "ReduceSum", "ReduceSumSquare", "Relu", "Reshape", "Resize", "ReverseSequence",
@@ -123,6 +123,19 @@ public class OperatorRegistry : IDisposable
     public ShortConvKernel ShortConv { get; }
     public GatedDeltaNetKernel GatedDeltaNetScan { get; }
     public GatedDeltaNetOps GatedDeltaNetOps { get; }
+    /// <summary>Qwen4 hyper-connection kernels (stateless; nothing to dispose).</summary>
+    public HyperConnectionKernels HyperConnection { get; }
+    /// <summary>Qwen4 PLE kernels (stateless).</summary>
+    public PleKernels Ple { get; }
+    /// <summary>Per-step state of the recurrent mixers (Gated DeltaNet scan + conv history, PLE conv history). Set by the
+    /// session for the duration of a decode-mode run; null = those operators recompute from a zero state.</summary>
+    public RecurrentStateCache? RecurrentState { get; set; }
+    /// <summary>Host side of Qwen4's PLE (n-gram hash + row reads); set by the session for a model with a PLE table, else null.</summary>
+    public GGUF.PleEmbedSource? PleSource { get; set; }
+    /// <summary>Optional seam for expert residency: given an expert tensor's name and an expert index, the bytes of that
+    /// expert's slice on the device (same layout as the slice of the resident tensor), or null to read the resident tensor.
+    /// The MoE operator asks it for every routed expert; unset = every expert tensor is resident whole.</summary>
+    public Func<string, int, ArrayView1D<byte, Stride1D.Dense>?>? MoEExpertResolver { get; set; }
     public ActivationKernels Activations { get; }
     public ReductionKernels Reductions { get; }
     public PoolingKernels Pooling { get; }
@@ -182,6 +195,8 @@ public class OperatorRegistry : IDisposable
         ShortConv = new ShortConvKernel(accelerator);
         GatedDeltaNetScan = new GatedDeltaNetKernel(accelerator);
         GatedDeltaNetOps = new GatedDeltaNetOps(accelerator);
+        HyperConnection = new HyperConnectionKernels(accelerator);
+        Ple = new PleKernels(accelerator);
         Activations = new ActivationKernels(accelerator);
         Reductions = new ReductionKernels(accelerator);
         Pooling = new PoolingKernels(accelerator);
@@ -483,6 +498,14 @@ public class OperatorRegistry : IDisposable
         Register(new SimplifiedLayerNormalizationOperator(this));
         Register(new ShortConvOperator(this));
         Register(new GatedDeltaNetOperator(this));
+        Register(new HCExpandOperator(this));
+        Register(new HCNormOperator(this));
+        Register(new HCGateOperator(this));
+        Register(new HCMixOperator(this));
+        Register(new HCCombineOperator(this));
+        Register(new PLEEmbedOperator(this));
+        Register(new PLEGateOperator(this));
+        Register(new PLEConvOperator(this));
         Register(new AddRMSNormOperator(this));
     }
 
