@@ -25,11 +25,11 @@ public abstract partial class MLTestBase
             float[] R() => Enumerable.Range(0, H * S * D).Select(_ => (float)(rnd.NextDouble() * 2 - 1)).ToArray();
             using var q = accelerator.Allocate1D(R()); using var k = accelerator.Allocate1D(R()); using var v = accelerator.Allocate1D(R());
             using var o = accelerator.Allocate1D<float>(H * S * D);
-            async Task<(float[] Out, double Ms, long Gemm)> Run(bool grouped, bool gemm)
+            async Task<(float[] Out, double Ms, long Gemm)> Run(bool grouped, bool gemm, int passes = 4)
             {
                 FusedAttentionOperator.GroupedOnWasm = grouped; Kernels.GemmAttention.Enabled = gemm;
                 long before = Kernels.GemmAttention.Calls; double best = double.MaxValue;
-                for (int pass = 0; pass < 4; pass++)   // the first pass compiles
+                for (int pass = 0; pass < passes; pass++)   // the first pass compiles
                 {
                     var sw = System.Diagnostics.Stopwatch.StartNew();
                     await op.ExecuteAsync(new OnnxOpContext
@@ -47,7 +47,7 @@ public abstract partial class MLTestBase
             try
             {
                 var own = await Run(false, true); var perQuery = await Run(false, false);
-                var gpu = gpuToo ? await Run(true, false) : default;
+                var gpu = gpuToo ? await Run(true, false, passes: 2) : default;   // ~12.6 s a pass on 12 threads against 0.03 s: one timed pass decides that (four took a 4-core PC past the time limit)
                 string note = $"{H} heads x {S} tokens x {D}: default {own.Ms:F1} ms, per-query {perQuery.Ms:F1}" + (gpuToo ? $", GPU route {gpu.Ms:F0}" : "");
                 notes.Add(note);
                 long wantGemm = (long)S * S >= Kernels.GemmAttention.WasmMinPairsPerHead ? 4 : 0;   // below the limit the per-query kernel is the default
