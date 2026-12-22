@@ -234,7 +234,7 @@ public class GGUFModel
 
     /// <summary>Several rows of a 2D tensor, [rows.Length * ne0], in the order asked for. Each distinct row is read once, in file order,
     /// at its exact size; over files up to <paramref name="inFlight"/> reads run at once (a random row costs a device access, not
-    /// bandwidth: 32,768 cold rows on a SATA SSD took 7-8 s one by one, 0.9 s at 32, 0.6 s at 128). Many rows of a local file on Windows come through a mapping (<see cref="MappedRows"/>).
+    /// bandwidth: 32,768 cold rows on a SATA SSD took 7-8 s one by one, 0.9 s at 32, 0.6 s at 128). Many rows of a file on Windows come through a mapping (<see cref="MappedRows"/>).
     /// A cached browser file reads all rows in one call
     /// (<see cref="Hub.IRangeReadStream"/>); other browser streams have one position: there the reads run one after another.</summary>
     public async Task<float[]> GetTensorRowsFloat32Async(GGUFTensorInfo tensor, int[] rows, CancellationToken ct = default, int inFlight = 128)
@@ -300,12 +300,11 @@ public class GGUFModel
         }
         // a tensor lies in one file, whole
         private FileStream? LocalFile(out long first) { first = _base; var file = _model.FileStreamAt(ref first); return MappedRows.Serves(file) ? file : null; }
-        /// <summary>All rows through a mapping of the file; false when there are few, or the source is not a local file.</summary>
+        /// <summary>All rows through a mapping of the file; false when there are few, the source is not a file, or it cannot be read this way.</summary>
         public bool ReadMapped()
         {
             if (Distinct.Length < MappedRows.Least || LocalFile(out long first) is not { } file) return false;
-            MappedRows.Read(file.SafeFileHandle, first, Distinct, _rowBytes, _bytes);
-            return true;
+            return MappedRows.Read(file.SafeFileHandle, first, Distinct, _rowBytes, _bytes);
         }
         public void PrefetchMapped() { if (Distinct.Length > 0 && LocalFile(out long first) is { } file) MappedRows.Prefetch(file.SafeFileHandle, first, Distinct, _rowBytes); }
         public long Offset(int i) => _base + (long)Distinct[i] * _rowBytes;

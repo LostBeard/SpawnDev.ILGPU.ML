@@ -3599,7 +3599,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         {
             // all parts but the last only leave their state behind: nobody reads their logits
             int all = ids.Shape[^1], at = 0;
-            using var rowsAhead = await ReadRowsAheadAsync(ids);
+            await using var rowsAhead = await ReadRowsAheadAsync(ids);
             Dictionary<string, Tensor> Part(int n) { var shape = (int[])ids.Shape.Clone(); shape[^1] = n; return new() { ["input_ids"] = new Tensor(ids.Data.SubView(at, n), shape, "input_ids") }; }
             if (Experts != null && Kernels.ExpertStore.PartsTogether > 1)
                 for (; ; )
@@ -3622,7 +3622,7 @@ public class InferenceSession : IDisposable, IDeviceSized
     }
 
     /// <summary>Qwen4's n-gram rows of a prompt in parts, read from the file while its first parts run (<see cref="GGUF.PleEmbedSource.ReadAhead"/>).</summary>
-    private async Task<IDisposable?> ReadRowsAheadAsync(Tensor ids)
+    private async Task<IAsyncDisposable?> ReadRowsAheadAsync(Tensor ids)
     {
         if (_registry.PleSource is not { CanReadAhead: true } rows) return null;
         int n = ids.Shape[^1];
