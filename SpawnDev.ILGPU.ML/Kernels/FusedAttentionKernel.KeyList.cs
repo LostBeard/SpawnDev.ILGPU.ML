@@ -19,6 +19,8 @@ public partial class FusedAttentionKernel
         static abstract int Key(ArrayView1D<float, Stride1D.Dense> list, int row, int shift, int blocks, int qPos, int i);
         /// <summary>Where to read that key: always a slot in use.</summary>
         static abstract int Slot(int key, int last);
+        /// <summary>How many of a step's queries read the same keys, so that a block can score them together.</summary>
+        static abstract int SharedBy(int queries);
     }
 
     private struct AllKeys : IKeyOrder
@@ -27,6 +29,7 @@ public partial class FusedAttentionKernel
         public static int Blocks(int budget, int shift, int qPos) => 0;
         public static int Key(ArrayView1D<float, Stride1D.Dense> list, int row, int shift, int blocks, int qPos, int i) => i;
         public static int Slot(int key, int last) => key;
+        public static int SharedBy(int queries) => queries;
     }
 
     private struct ListedKeys : IKeyOrder
@@ -42,6 +45,7 @@ public partial class FusedAttentionKernel
         }
         // never outside the store, whatever the list holds: a NaN upstream may give a wrong answer, not a read that takes the device down
         public static int Slot(int key, int last) => IntrinsicMath.Max(IntrinsicMath.Min(key, last), 0);
+        public static int SharedBy(int queries) => 1;
     }
 
     /// <summary>
@@ -56,7 +60,7 @@ public partial class FusedAttentionKernel
     private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int, ArrayView1D<float, Stride1D.Dense>>? _laneSplitF32ListedKernel;
 
-    /// <summary>The kernel the last attention over a key list ran on: "register-f32", "register", "lanes-f32", "lanes" or "per-query" (tests).</summary>
+    /// <summary>The kernel the last attention over a key list ran on: "split", "register-f32", "register", "lanes-f32", "lanes" or "per-query" (tests).</summary>
     public string? LastListedKernel { get; private set; }
 
     /// <summary>
@@ -73,6 +77,7 @@ public partial class FusedAttentionKernel
         var p = new int[18];
         dense.CopyTo(p, 0);
         p[2] = checked((budget + 1) * blockSize - 1);
+        p[14] = SplitChunks(p[2]);
         p[15] = budget; p[16] = BitOperations.Log2((uint)blockSize); p[17] = seqKV - 1;
         return p;
     }

@@ -12,18 +12,21 @@ public abstract partial class MLTestBase
 {
     // Attention over a list of key blocks (Qwen4's sparse attention): FusedAttentionKernel.KeyList.cs.
 
-    /// <summary>Runs <paramref name="body"/> on each kernel this device can take for these heads: the default one, without shuffles, a thread a query.</summary>
-    private static async Task OnEachAttentionKernel(Func<string, Task> body)
+    /// <summary>Runs <paramref name="body"/> on each kernel this device can take for these heads: the default one, without shuffles, a thread a query, and with
+    /// <paramref name="split"/> the one that spreads a few queries' keys over many groups (CUDA; at any length here).</summary>
+    private static async Task OnEachAttentionKernel(Func<string, Task> body, bool split = false)
     {
-        bool reg = FusedAttentionKernel.EnableRegisterAttention, lanes = FusedAttentionKernel.EnableLaneSplitAttention, split = FusedAttentionKernel.EnableSplitKvDecode;
+        int minKeys = FusedAttentionKernel.SplitKvMinKeys;
+        bool reg = FusedAttentionKernel.EnableRegisterAttention, lanes = FusedAttentionKernel.EnableLaneSplitAttention, splitKv = FusedAttentionKernel.EnableSplitKvDecode;
         try
         {
+            if (split) { FusedAttentionKernel.EnableSplitKvDecode = true; FusedAttentionKernel.SplitKvMinKeys = 1; await body("split"); }
             FusedAttentionKernel.EnableSplitKvDecode = false;   // its sums run in another order: not the dense counterpart of any of these
             await body("default");
             FusedAttentionKernel.EnableRegisterAttention = false; await body("no shuffles");
             FusedAttentionKernel.EnableLaneSplitAttention = false; await body("a thread a query");
         }
-        finally { FusedAttentionKernel.EnableRegisterAttention = reg; FusedAttentionKernel.EnableLaneSplitAttention = lanes; FusedAttentionKernel.EnableSplitKvDecode = split; }
+        finally { FusedAttentionKernel.EnableRegisterAttention = reg; FusedAttentionKernel.EnableLaneSplitAttention = lanes; FusedAttentionKernel.EnableSplitKvDecode = splitKv; FusedAttentionKernel.SplitKvMinKeys = minKeys; }
     }
 
     /// <summary>One attention step over given lists against numpy (test-models/qsa-attention, float64): every tail length, fewer blocks than the budget, exactly the budget, more.
@@ -72,7 +75,7 @@ public abstract partial class MLTestBase
         using var kLow = accelerator.Allocate1D(k.Select(x => (BFloat16)x).ToArray()); using var vLow = accelerator.Allocate1D(v.Select(x => (BFloat16)x).ToArray());
         using var qb = accelerator.Allocate1D(q); using var qAllB = accelerator.Allocate1D(qAll); using var listAllB = accelerator.Allocate1D(listAll);
         using var outAll = accelerator.Allocate1D<float>(T * row); using var outOne = accelerator.Allocate1D<float>(row);
-        var lines = new List<string>(); double worst = 0;
+        var lines = new List<string>(); double worst = 0; long splitWas = 0;
 
         double Error(float[] got, int at, int i)
         {
@@ -108,9 +111,10 @@ public abstract partial class MLTestBase
                 var got = await outAll.CopyToHostAsync<float>(0, T * row);
                 for (int i = 0; i < positions.Length; i++) all = Math.Max(all, Error(got, positions[i] * row, i));
                 worst = Math.Max(worst, Math.Max(one, all));
-                lines.Add($"{fa.LastListedKernel} {store}: {one:E1} / {all:E1}");
+                if (kernels == "split" && fa.SplitKvCalls != (splitWas += positions.Length)) throw new Exception($"{fa.SplitKvCalls} of {splitWas} single queries ran on the split kernels");
+                lines.Add($"{(kernels == "split" ? "split, then " : "")}{fa.LastListedKernel} {store}: {one:E1} / {all:E1}");
             }
-        });
+        }, split: accelerator.AcceleratorType == AcceleratorType.Cuda);
 
         // Through the operator, as the graph runs it: once on the cache's store, once without a cache
         using (var registry = new OperatorRegistry(accelerator))
