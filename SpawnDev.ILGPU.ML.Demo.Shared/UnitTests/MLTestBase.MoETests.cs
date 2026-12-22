@@ -348,6 +348,78 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// A prompt in three parts, the last one short, and four decoded tokens through three blocks whose 36 experts share 26 slots (ExpertStore.BeginPrompt: evictions follow the walk through the blocks, and on CUDA the
+    /// uploads run beside the kernels, the next block's before its routing is known). Every output has the bits it has when each batch waits for its own uploads and the least used expert goes.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public Task MoE_Prompt_WalkThroughTheBlocks_SameBits() => RunTest(async accelerator =>
+    {
+        bool cuda = accelerator.AcceleratorType == AcceleratorType.Cuda;
+        int nEmbd = cuda ? 1024 : 256, nFf = cuda ? 512 : 256, matrix = nEmbd * nFf;
+        const int Blocks = 3, nExpert = 12, topK = 4, Rows = 48, Parts = 3, Tokens = 4, SlotCount = 26;
+        const GGMLType gateUp = GGMLType.Q4_K, downType = GGMLType.Q6_K;
+        var rng = new Random(78);
+        var types = new Dictionary<string, GGMLType>(); var file = new Dictionary<string, byte[]>();
+        for (int b = 0; b < Blocks; b++)
+            foreach (var (part, type) in new[] { ("gate", gateUp), ("up", gateUp), ("down", downType) }) { types[$"{part}{b}"] = type; file[$"{part}{b}"] = MakeBlocks(type, nExpert * matrix, rng); }
+        float[] Values(int n, float scale) => Enumerable.Range(0, n).Select(_ => (float)(rng.NextDouble() * 2 - 1) * scale).ToArray();
+        using var none = accelerator.Allocate1D<float>(4); using var outBuf = accelerator.Allocate1D<float>(Rows * nEmbd);
+        var routerBufs = Enumerable.Range(0, Blocks).Select(_ => accelerator.Allocate1D(Values(nExpert * nEmbd, 100f))).ToArray();
+        var steps = Enumerable.Range(0, Parts + Tokens).Select(i => i < Parts - 1 ? Rows : i < Parts ? 2 : 1).ToArray();
+        var xs = steps.Select(t => accelerator.Allocate1D(Values(t * nEmbd, 2e-3f))).ToArray();
+        bool walkWas = ExpertStore.PromptWalk;
+        try
+        {
+            async Task<(List<float[]> Out, long Uploads, long Ahead, long Used)> Run(bool walk)
+            {
+                ExpertStore.PromptWalk = walk;
+                using var store = new ExpertStore(accelerator, Blocks, nExpert);
+                foreach (var (name, bytes) in file) store.AddTensor(name, name[^1] - '0', bytes.Length / nExpert);
+                foreach (var (name, bytes) in file) store.Fill(name, bytes);
+                long expert = new[] { "gate0", "up0", "down0" }.Sum(n => (file[n].Length / nExpert + 255L) / 256 * 256);
+                store.Open(SlotCount * expert, topK);
+                using var registry = new OperatorRegistry(accelerator) { QuantizedWeightTypes = types, Experts = store };
+                using var moe = new MoEOperator(registry) { BatchRows = 64 };                 // several batches a block
+                var pool = new BufferPool(accelerator); var result = new List<float[]>();
+                try
+                {
+                    for (int s = 0; s < steps.Length; s++)
+                    {
+                        store.BeginPart(s < Parts ? s : 0, s < Parts ? Parts : 1);
+                        for (int b = 0; b < Blocks; b++)
+                        {
+                            int T = steps[s];
+                            var blank = new Tensor(none.View, new[] { 1, 4 }, "blank");
+                            await moe.ExecuteAsync(new OnnxOpContext
+                            {
+                                Inputs = new Tensor[] { new(xs[s].View, new[] { T, nEmbd }, "x"), new(routerBufs[b].View, new[] { nExpert, nEmbd }, $"router{b}"), null!, blank, null!, blank, null!, blank, null! },
+                                Outputs = new[] { new Tensor(outBuf.View.SubView(0, T * nEmbd), new[] { T, nEmbd }, "out") },
+                                Attributes = new Dictionary<string, object> { ["n_expert"] = (long)nExpert, ["n_expert_used"] = (long)topK, ["n_ff"] = (long)nFf, ["act"] = "silu" },
+                                Pool = pool, InputNames = new[] { "x", $"router{b}", "", $"gate{b}", "", $"up{b}", "", $"down{b}", "" }, Registry = registry,
+                            });
+                            result.Add(await outBuf.CopyToHostAsync<float>(0, T * nEmbd));
+                        }
+                    }
+                    return (result, store.UploadedBytes / expert, store.SentAhead, store.SentAheadUsed);
+                }
+                finally { await accelerator.SynchronizeAsync(); pool.Dispose(); }
+            }
+            var plain = await Run(false); var walked = await Run(true);
+            if (cuda ? walked.Used < 5 : walked.Ahead != 0) throw new Exception($"{walked.Ahead} experts sent ahead of their block, {walked.Used} of them needed");
+            for (int i = 0; i < plain.Out.Count; i++)
+                for (int n = 0; n < plain.Out[i].Length; n++)
+                    if (BitConverter.SingleToInt32Bits(walked.Out[i][n]) != BitConverter.SingleToInt32Bits(plain.Out[i][n]))
+                        throw new Exception($"step {i / Blocks} block {i % Blocks}: value {n} is {walked.Out[i][n]:G9}, {plain.Out[i][n]:G9} when every batch waits for its uploads");
+            Console.WriteLine($"[MoE walk] {Parts} parts of {Rows} rows (the last: 2) and {Tokens} tokens through {Blocks} blocks: {plain.Uploads} uploads, along the walk {walked.Uploads}; {walked.Ahead} ahead of their block, {walked.Used} right; same bits");
+        }
+        finally
+        {
+            ExpertStore.PromptWalk = walkWas;
+            foreach (var b in routerBufs) b.Dispose(); foreach (var b in xs) b.Dispose();
+        }
+    });
+
+    /// <summary>
     /// A prompt through QUANTIZED experts: the rows of all experts of a batch in one launch a matrix (FusedDequantMatMul.ForwardExpertRows), against a double
     /// reference. One expert is picked by every token (more rows than a tile holds), one by none, the others by uneven numbers; the rows run in several batches,
     /// from resident tensors and from an <see cref="ExpertStore"/> with fewer slots than experts. Where the grouped launch does not apply (WebGL, Wasm, groups

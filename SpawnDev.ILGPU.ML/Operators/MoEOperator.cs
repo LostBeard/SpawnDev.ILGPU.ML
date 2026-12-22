@@ -221,6 +221,14 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         var pool = ctx.Pool;
         var x = ctx.Inputs[0].Data; var output = ctx.Outputs[0].Data;
         var resident = store != null ? new int[Math.Min(maxExperts, d.NExpert)] : Array.Empty<int>();
+        // a prompt: the store learns at once what the block needs, and the batches take it in order
+        bool walk = false; int taken = 0;
+        if (store != null && T > 1)
+        {
+            var needed = new int[d.NExpert]; var uses = new int[d.NExpert]; int n = 0;
+            for (int e = 0; e < d.NExpert; e++) if (first[e + 1] > first[e]) { needed[n] = e; uses[n++] = first[e + 1] - first[e]; }
+            walk = store.BeginPrompt(block, needed.AsSpan(0, n), uses.AsSpan(0, n), T);
+        }
         var planBuf = pool.Rent(new[] { plan.Length }, "_moe_plan");
         var xRows = T == 1 ? null : pool.Rent(new[] { batchRows, nEmbd }, "_moe_x");      // one token: every expert reads the same row, x itself
         var gate = pool.Rent(new[] { batchRows, nFf }, "_moe_gate");
@@ -250,7 +258,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
                 {
                     int n = 0;
                     for (int e = from; e < to; e++) if (first[e + 1] > first[e]) resident[n++] = e;
-                    store.EnsureResident(block, resident.AsSpan(0, n));
+                    if (walk) store.PromptBatch(taken += n); else store.EnsureResident(block, resident.AsSpan(0, n));
                 }
                 if (xRows != null) reg.Gather.GatherAxis0Float(x, planView.SubView(row0, rows), xRows.Data, rows, nEmbd, T);
                 ArrayView1D<int, Stride1D.Dense> tilePlan = default;
@@ -290,6 +298,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
                 }
                 reg.MoE.CombineRows(planView, down.Data, output, T, nEmbd, lists[b].Starts, lists[b].Rows, lists[b].Weights);
             }
+            if (walk) store!.EndPrompt();
         }
         finally
         {

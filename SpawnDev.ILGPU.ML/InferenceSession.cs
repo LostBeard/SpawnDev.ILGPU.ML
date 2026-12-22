@@ -3598,12 +3598,19 @@ public class InferenceSession : IDisposable, IDeviceSized
             // all parts but the last only leave their state behind: nobody reads their logits
             int all = ids.Shape[^1], at = 0;
             Dictionary<string, Tensor> Part(int n) { var shape = (int[])ids.Shape.Clone(); shape[^1] = n; return new() { ["input_ids"] = new Tensor(ids.Data.SubView(at, n), shape, "input_ids") }; }
-            for (; all - at > PromptChunk; at += PromptChunk)
+            int parts = (all + PromptChunk - 1) / PromptChunk;
+            try
             {
-                var unread = await RunDecodePartAsync(Part(PromptChunk));
-                if (!OutputsLiveUntilNextRun) ReturnOutputs(unread);
+                for (; all - at > PromptChunk; at += PromptChunk)
+                {
+                    Experts?.BeginPart(at / PromptChunk, parts);
+                    var unread = await RunDecodePartAsync(Part(PromptChunk));
+                    if (!OutputsLiveUntilNextRun) ReturnOutputs(unread);
+                }
+                Experts?.BeginPart(parts - 1, parts);
+                return await RunDecodePartAsync(Part(all - at));
             }
-            return await RunDecodePartAsync(Part(all - at));
+            finally { Experts?.BeginPart(0, 1); }
         }
         return await RunDecodePartAsync(inputs);
     }

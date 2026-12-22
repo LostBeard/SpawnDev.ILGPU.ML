@@ -2,7 +2,7 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 
 /// <summary>
 /// Which MoE experts stay on the device when they do not all fit: maps (block, expert) to a slot of one shared pool and picks what to evict. Host
-/// bookkeeping only; the caller owns the slot memory and uploads what <see cref="Admit"/> reports missing.
+/// bookkeeping only; the caller owns the slot memory and uploads what <see cref="Admit(int, ReadOnlySpan{int}, Span{int}, Span{bool})"/> reports missing.
 /// </summary>
 /// <remarks>
 /// Eviction = lowest DECAYED FREQUENCY: every use counts 1, and a use loses half its weight every <c>halfLifeTokens</c> tokens. MEASURED 2026-12-21 on a
@@ -18,7 +18,10 @@ internal sealed class ExpertSlotPolicy
     private readonly double[] _priority;
     private readonly int[] _slotOf;                 // (block, expert) -> slot, -1 = not on the device
     private readonly int[] _keyOf;                  // slot -> (block, expert), -1 = free
-    private readonly double[] _slotPriority;        // _priority by slot (the eviction scan reads this one array); +infinity while a step needs the slot
+    private readonly double[] _slotPriority;        // _priority by slot, plus the block's Dearness (the eviction scan reads this one array); +infinity while a step needs the slot
+    private readonly double[] _dearness;            // by block
+    private int _walkBlock = -1;                    // the block of a prompt's pass (AdmitPrompt); its evictions follow the walk through the blocks, see WalkOrder
+    private bool _walkAgain;                        // another pass over all blocks follows this one
     private readonly Stack<int> _free = new();
     private double[] _victimPriority = new double[8];
     private int[] _victimSlot = new int[8];
@@ -41,9 +44,12 @@ internal sealed class ExpertSlotPolicy
         Array.Fill(_slotOf, -1);
         _keyOf = new int[slots];
         Array.Fill(_keyOf, -1);
-        _slotPriority = new double[slots];
+        _slotPriority = new double[slots]; _dearness = new double[blocks];
         for (int s = slots - 1; s >= 0; s--) _free.Push(s);
     }
+
+    /// <summary>What an upload of this block's experts costs more than the cheapest block's, as log2 of the ratio: what is dear to bring back stays longer. Set before the first step.</summary>
+    public void SetDearness(int block, double log2Ratio) => _dearness[block] = log2Ratio;
 
     /// <summary>The slot holding this expert, or -1.</summary>
     public int SlotOf(int block, int expert) => _slotOf[Key(block, expert)];
@@ -56,17 +62,34 @@ internal sealed class ExpertSlotPolicy
     /// expert i into <paramref name="slots"/>[i] before the block's kernels read it. None of this step's experts is evicted for another of them.
     /// Returns the number of misses. If an upload then fails, call <see cref="Forget"/> for it, or a later step reads a slot that was never filled.
     /// </summary>
-    public int Admit(int block, ReadOnlySpan<int> experts, Span<int> slots, Span<bool> missed)
+    public int Admit(int block, ReadOnlySpan<int> experts, Span<int> slots, Span<bool> missed) { _walkBlock = -1; return Admit(block, experts, default, 1, slots, missed); }
+
+    /// <summary>
+    /// <see cref="Admit(int, ReadOnlySpan{int}, Span{int}, Span{bool})"/> for all experts one block needs for <paramref name="tokens"/> tokens at once; <paramref name="uses"/>[i] = how many of them
+    /// picked expert i. A prompt walks the blocks in order, in several passes when it runs in parts, so what is needed last is known, and "least recently used" would evict exactly what the next
+    /// pass needs first. <paramref name="again"/> (another pass follows): the blocks just behind go first, and dear ones only when nothing cheap is left. The last pass: behind the walk
+    /// goes what was used rarely, then what is still ahead, and last what the decoding that follows will ask for all the time. Neither <paramref name="again"/> nor <paramref name="most"/> (a block needs most of its experts):
+    /// a short prompt, evicted for as in decoding.
+    /// </summary>
+    public int AdmitPrompt(int block, ReadOnlySpan<int> experts, ReadOnlySpan<int> uses, int tokens, bool again, bool most, Span<int> slots, Span<bool> missed)
+    {
+        _walkBlock = again || most ? block : -1; _walkAgain = again;
+        return Admit(block, experts, uses, tokens, slots, missed);
+    }
+
+    private int Admit(int block, ReadOnlySpan<int> experts, ReadOnlySpan<int> uses, int tokens, Span<int> slots, Span<bool> missed)
     {
         int n = experts.Length;
         if (n > Slots) throw new ArgumentException($"a step needs {n} experts at once, the pool has {Slots} slots", nameof(experts));
         double now = _token / _halfLife;
+        // m uses spread over the last `tokens` tokens count m times the mean of their decay
+        double spread = tokens <= 1 ? 0 : Math.Log2(_halfLife / Math.Log(2) / tokens * (1 - Math.Pow(2, -tokens / _halfLife)));
         int misses = 0;
         for (int i = 0; i < n; i++)
         {
             int key = Key(block, experts[i]);
-            double old = _priority[key];
-            _priority[key] = double.IsNegativeInfinity(old) ? now : Math.Max(old, now) + Math.Log2(1 + Math.Pow(2, -Math.Abs(old - now)));
+            double old = _priority[key], use = uses.IsEmpty ? now : now + spread + Math.Log2(uses[i]);
+            _priority[key] = double.IsNegativeInfinity(old) ? use : Math.Max(old, use) + Math.Log2(1 + Math.Pow(2, -Math.Abs(old - use)));
             int s = _slotOf[key];
             slots[i] = s;
             missed[i] = s < 0;
@@ -86,7 +109,7 @@ internal sealed class ExpertSlotPolicy
                 _keyOf[s] = key; _slotOf[key] = s; slots[i] = s;
             }
         }
-        for (int i = 0; i < n; i++) _slotPriority[slots[i]] = _priority[_keyOf[slots[i]]];
+        for (int i = 0; i < n; i++) _slotPriority[slots[i]] = _walkBlock >= 0 ? double.PositiveInfinity : _priority[_keyOf[slots[i]]] + _dearness[block];      // a prompt's stay taken until EndPrompt
         Hits += n - misses; Misses += misses;
         return misses;
     }
@@ -117,9 +140,58 @@ internal sealed class ExpertSlotPolicy
             }
             int key = Key(block, chosen[done]);
             _priority[key] = Math.Max(_priority[key], given);
-            _keyOf[s] = key; _slotOf[key] = s; _slotPriority[s] = _priority[key]; slots[done] = s;
+            _keyOf[s] = key; _slotOf[key] = s; _slotPriority[s] = _priority[key] + _dearness[block]; slots[done] = s;
         }
         return done;
+    }
+
+    /// <summary>
+    /// Slots for the experts that the next block of a prompt's walk will probably need, in the pass of the block before it (after <see cref="AdmitPrompt"/>): like <see cref="Reserve"/>, but it takes the
+    /// place only of experts behind the walk, never of one this block or a block ahead needs. Their priority stays what earlier uses made it: a wrong guess is the first to go afterwards.
+    /// Nothing in a short prompt (<see cref="AdmitPrompt"/> evicted as in decoding): there the running block's experts are not held.
+    /// </summary>
+    public int ReservePrompt(int next, ReadOnlySpan<int> candidates, Span<int> chosen, Span<int> slots)
+    {
+        if (_walkBlock < 0) return 0;
+        int n = 0;
+        foreach (int e in candidates)
+        {
+            if (n == slots.Length) break;
+            if (_slotOf[Key(next, e)] < 0) chosen[n++] = e;
+        }
+        if (n == 0) return 0;
+        int victims = n > _free.Count ? FindVictims(n - _free.Count) : 0, v = 0, done = 0;
+        for (; done < n; done++)
+        {
+            if (!_free.TryPop(out int s))
+            {
+                if (v == victims || !(_walkAgain ? _victimPriority[v] <= -_blocks / 2.0 : _victimPriority[v] < Ahead - _blocks)) break;     // behind the walk, and cheap when it comes round again
+                s = _victimSlot[v++]; _slotOf[_keyOf[s]] = -1;
+            }
+            int key = Key(next, chosen[done]);
+            _keyOf[s] = key; _slotOf[key] = s; _slotPriority[s] = _priority[key] + _dearness[next]; slots[done] = s;
+        }
+        return done;
+    }
+
+    /// <summary>The kernels of a prompt's block are queued and its uploads sent: its experts may give up their slots again.</summary>
+    public void EndPrompt(ReadOnlySpan<int> experts)
+    {
+        if (_walkBlock < 0) return;
+        foreach (int e in experts) if (_slotOf[Key(_walkBlock, e)] is >= 0 and int s) _slotPriority[s] = _priority[Key(_walkBlock, e)] + _dearness[_walkBlock];
+    }
+
+    // Eviction order during a prompt's walk, smallest first. Every block needs most of its experts in every pass, so an expert's worth is the upload it saves at its next use, if it stays that long.
+    private const double Ahead = 1e9, Often = 1.5;    // Often: a decayed count of 2.8, picked by one token in 16 at a half-life of 32
+    private double WalkOrder(int slot)
+    {
+        double p = _slotPriority[slot];
+        if (double.IsPositiveInfinity(p)) return p;
+        int b = _keyOf[slot] / _experts, blocksUntil = (b - _walkBlock - 1 + _blocks) % _blocks;
+        double far = (_dearness[b] > 0 ? 2 * _blocks : 0) - blocksUntil;
+        if (_walkAgain) return far;
+        // the last pass: behind the walk, what decoding will rarely ask for; then what is still ahead (one upload each, which can hide behind kernels); last what decoding asks for all the time
+        return b > _walkBlock ? Ahead + far : p < _token / _halfLife + Often ? p : 2 * Ahead + p;
     }
 
     /// <summary>The expert is not on the device after all (its upload failed): frees its slot.</summary>
@@ -139,8 +211,8 @@ internal sealed class ExpertSlotPolicy
         int found = 0;
         for (int s = 0; s < _slotPriority.Length; s++)
         {
-            double p = _slotPriority[s];
             if (_keyOf[s] < 0) continue;
+            double p = _walkBlock < 0 ? _slotPriority[s] : WalkOrder(s);
             if (found == count && !Before(p, s, _victimPriority[count - 1], _victimSlot[count - 1])) continue;
             int at = found < count ? found++ : count - 1;
             while (at > 0 && Before(p, s, _victimPriority[at - 1], _victimSlot[at - 1]))

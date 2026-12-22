@@ -253,6 +253,8 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         _pool = _acc.Allocate1D<byte>(slots * SlotBytes);
         _policy = new ExpertSlotPolicy(Blocks, Experts, (int)slots, _halfLife);
         _atOnce = minSlots;
+        // page-locked and pageable blocks in one store: the latter cost about twice as much to bring back (RTX 2060: 220 against 440 us)
+        if (PageLockedBytes > 0) for (int b = 0; b < Blocks; b++) if (_host[b].Lock == null && _host[b].ExpertBytes > 0) _policy.SetDearness(b, 1);
     }
 
     /// <summary>
@@ -388,20 +390,8 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         if (h.Lock == null) return;
         most = Math.Min(most, candidates.Length);
         Span<int> chosen = stackalloc int[most], slots = stackalloc int[most];
-        int n = _policy!.Reserve(block, candidates, chosen, slots), done = 0;
-        try
-        {
-            for (; done < n; done++)
-            {
-                _pool!.View.SubView(slots[done] * SlotBytes, h.ExpertBytes).BaseView.CopyFromCPUUnsafeAsync(_side!, ref h.Bytes[chosen[done] * h.ExpertBytes], h.ExpertBytes);
-                _arriving.Add(slots[done]); UploadedBytes += h.ExpertBytes; SentAhead++;
-            }
-        }
-        catch
-        {
-            for (int i = done; i < n; i++) _policy.Forget(block, chosen[i]);
-            throw;
-        }
+        int n = _policy!.Reserve(block, candidates, chosen, slots);
+        SendReserved(block, chosen[..n], slots);
     }
 
     private void SendFirstPart() { Send(0, _host[_openBlock].LastOffset); _firstPartSent = true; }
@@ -418,9 +408,126 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         }
     }
 
-    // a step that an exception ended before JoinLastPart: the policy counts its misses as resident, but they may not have been written
+    // ---- a prompt ----
+    private int _promptBlock = -1, _promptSent;       // a block's pass between BeginPrompt and EndPrompt, and how many of its experts were looked at for their upload
+    private bool _promptMost;                         // the open block needs three quarters of its experts or more
+    private int _promptPart, _promptParts = 1;
+    private bool[][]? _needed;                        // by block: the experts the prompt's part before this one needed
+
+    /// <summary>The prompt runs in <paramref name="parts"/> parts, one after another, and part <paramref name="part"/> is next. (0, 1): prompts in one piece, and decoding.</summary>
+    public void BeginPart(int part, int parts)
+    {
+        _promptPart = part; _promptParts = parts;
+        if (part == 0) _needed = parts > 1 ? new bool[Blocks][] : null;
+    }
+
+    /// <summary>
+    /// <see cref="EnsureResident"/> for all experts (<paramref name="uses"/>[i] of the <paramref name="tokens"/> tokens picked expert i) that a block needs for a prompt, or a part of it. The caller goes
+    /// through the list in batches, <see cref="PromptBatch"/> before the kernels of each, and <see cref="EndPrompt"/> after the last. On CUDA the uploads run on the second stream: of the batches still to
+    /// come beside the kernels of the ones before, and, from EndPrompt on, of the next block beside everything until its routing is known. Evictions follow the walk through the blocks
+    /// (<see cref="ExpertSlotPolicy.AdmitPrompt"/>). False: the pool is too small to hold two blocks' experts at once; nothing was done, call <see cref="EnsureResident"/> for each batch.
+    /// </summary>
+    public bool BeginPrompt(int block, ReadOnlySpan<int> experts, ReadOnlySpan<int> uses, int tokens)
+    {
+        int n = experts.Length;
+        if (2 * n > Slots || !PromptWalk) return false;
+        var policy = _policy ?? throw new InvalidOperationException("the store is not open");
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        AbandonOpenStep(); _stepBlock = -1;
+        if (_slots.Length < n) { _slots = new int[n]; _missed = new bool[n]; }
+        if (_openExperts.Length < n) _openExperts = new int[n];
+        experts.CopyTo(_openExperts); _openCount = n;
+        _promptMost = 4 * n >= 3 * Experts;
+        policy.AdmitPrompt(block, experts, uses, tokens, again: _promptPart + 1 < _promptParts, _promptMost, _slots, _missed);
+        _promptBlock = block; _promptSent = 0;
+        if (UploadBeside && _acc.DefaultStream is CudaStream main)
+        {
+            _side ??= (CudaStream)_acc.CreateStream();
+            // whoever gave up a slot for this block or the next is read by no kernel launched after this
+            _side.WaitFor(main);
+            if (_arriving.Count > 0) for (int i = 0; i < n; i++) if (!_missed[i] && _arriving.Contains(_slots[i])) SentAheadUsed++;
+        }
+        return true;
+    }
+
+    /// <summary>A/B: false = a prompt's batches go through <see cref="EnsureResident"/> (env GGUF_MOE_PROMPT_WALK=0).</summary>
+    internal static bool PromptWalk = Environment.GetEnvironmentVariable("GGUF_MOE_PROMPT_WALK") != "0";
+
+    /// <summary>Kernels launched on the default stream from now on see the first <paramref name="count"/> experts of <see cref="BeginPrompt"/>'s list.</summary>
+    public void PromptBatch(int count)
+    {
+        if (_promptBlock < 0 || count > _openCount) throw new InvalidOperationException($"{count} of {_openCount} experts, block {_promptBlock}: BeginPrompt comes first");
+        bool beside = UploadBeside && _acc.DefaultStream is CudaStream, sent = _arriving.Count > 0;
+        var h = _host[_promptBlock];
+        for (; _promptSent < count; _promptSent++)
+        {
+            if (!_missed[_promptSent]) continue;
+            var to = _pool!.View.SubView(_slots[_promptSent] * SlotBytes, h.ExpertBytes).BaseView; ref byte from = ref h.Bytes[_openExperts[_promptSent] * h.ExpertBytes];
+            if (beside) to.CopyFromCPUUnsafeAsync(_side!, ref from, h.ExpertBytes); else to.CopyFromCPUUnsafeAsync(ref from, h.ExpertBytes);
+            UploadedBytes += h.ExpertBytes; sent = true;
+        }
+        if (beside && sent) JoinSide();
+    }
+
+    /// <summary>
+    /// The block's kernels are all launched. The next block's experts start their way now when most of them will be needed: the ones the part before needed (in a Qwen4 trace 93 % of what a part of
+    /// 1,000 tokens needs), or in the first part all of them, when this block needed three quarters of its own. A short last part sends nothing: it needs few, and which is not known. Only from
+    /// page-locked memory. The next block's first batch waits for all of them.
+    /// </summary>
+    public void EndPrompt()
+    {
+        if (_promptBlock < 0) throw new InvalidOperationException("no prompt block is open");
+        PromptBatch(_openCount);
+        bool again = _promptPart + 1 < _promptParts;
+        int block = _promptBlock, next = block + 1 < Blocks ? block + 1 : again ? 0 : -1;
+        var was = next >= 0 ? _needed?[next] : null;
+        if (_needed != null)
+        {
+            var now = new bool[Experts];
+            for (int i = 0; i < _openCount; i++) now[_openExperts[i]] = true;
+            _needed[block] = now;
+        }
+        if (next >= 0 && UploadBeside && _acc.DefaultStream is CudaStream && _host[next].Lock != null && (_promptMost || again && was != null))
+        {
+            var candidates = new List<int>(Experts);
+            for (int e = 0; e < Experts; e++) if (was == null || was[e]) candidates.Add(e);
+            Span<int> chosen = new int[candidates.Count], slots = new int[candidates.Count];
+            int n = _policy!.ReservePrompt(next, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(candidates), chosen, slots);
+            SendReserved(next, chosen[..n], slots);
+        }
+        _policy!.EndPrompt(_openExperts.AsSpan(0, _openCount));
+        _promptBlock = -1;
+    }
+
+    // uploads experts that Reserve / ReservePrompt gave a slot, on the second stream
+    private void SendReserved(int block, ReadOnlySpan<int> chosen, ReadOnlySpan<int> slots)
+    {
+        var h = _host[block]; int done = 0;
+        try
+        {
+            for (; done < chosen.Length; done++)
+            {
+                _pool!.View.SubView(slots[done] * SlotBytes, h.ExpertBytes).BaseView.CopyFromCPUUnsafeAsync(_side!, ref h.Bytes[chosen[done] * h.ExpertBytes], h.ExpertBytes);
+                _arriving.Add(slots[done]); UploadedBytes += h.ExpertBytes; SentAhead++;
+            }
+        }
+        catch
+        {
+            for (int i = done; i < chosen.Length; i++) _policy!.Forget(block, chosen[i]);
+            throw;
+        }
+    }
+
+    // a step that an exception ended before JoinLastPart or EndPrompt: the policy counts its misses as resident, but they may not have been written
     private void AbandonOpenStep()
     {
+        if (_promptBlock >= 0)
+        {
+            for (int i = _promptSent; i < _openCount; i++) if (_missed[i]) _policy!.Forget(_promptBlock, _openExperts[i]);
+            _policy!.EndPrompt(_openExperts.AsSpan(0, _openCount));
+            _promptBlock = -1;
+            if (_side != null) JoinSide();
+        }
         if (_openBlock < 0) return;
         for (int i = 0; i < _openCount; i++) if (_missed[i]) _policy!.Forget(_openBlock, _openExperts[i]);
         _openBlock = -1;

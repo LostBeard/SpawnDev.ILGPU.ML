@@ -79,6 +79,62 @@ public abstract partial class MLTestBase
         return Task.CompletedTask;
     }
 
+    /// <summary>
+    /// A prompt in parts walks all blocks in circles (<see cref="ExpertSlotPolicy.AdmitPrompt"/>). 6 blocks of 8 experts, all needed in every pass, 32 slots: evicting the least recently used one misses
+    /// everything in every pass; what is needed last must go instead. Blocks that are dear to bring back stay once they are there. After the last pass the experts used most are on the device,
+    /// of every block. And an upload ahead for the next block takes nothing from the running block or from one ahead.
+    /// </summary>
+    [TestMethod]
+    public Task ExpertSlotPolicy_PromptWalk_EvictsWhatIsNeededLast()
+    {
+        const int Blocks = 6, Experts = 8, Slots = 32, Tokens = 64;
+        var all = Enumerable.Range(0, Experts).ToArray(); var uses = all.Select(e => e < 3 ? 40 : 1).ToArray();
+        var slots = new int[Experts]; var missed = new bool[Experts];
+        int Pass(ExpertSlotPolicy p, bool again, int from = 0)
+        {
+            int misses = 0;
+            p.NextToken(Tokens);
+            for (int b = 0; b < Blocks; b++)
+            {
+                int m = p.AdmitPrompt(b, all, uses, Tokens, again, most: true, slots, missed);
+                if (slots.Distinct().Count() != Experts || all.Any(e => p.SlotOf(b, e) != slots[e])) throw new Exception($"block {b}: slots {string.Join(",", slots)}");
+                p.EndPrompt(all);
+                if (b >= from) misses += m;
+            }
+            return misses;
+        }
+        var lru = new ExpertSlotPolicy(Blocks, Experts, Slots); int lruMisses = 0;
+        for (int t = 0; t < 3; t++) { lru.NextToken(Tokens); for (int b = 0; b < Blocks; b++) lruMisses += lru.Admit(b, all, slots, missed); }
+        if (lruMisses != 3 * Blocks * Experts) throw new Exception($"least recently used: {lruMisses} misses, this test expects all {3 * Blocks * Experts}");
+
+        var walk = new ExpertSlotPolicy(Blocks, Experts, Slots);
+        int first = Pass(walk, true), second = Pass(walk, true), third = Pass(walk, true);
+        // 32 slots hold 4 of 6 blocks; one of them has to turn over, so at best 2 to 3 blocks come back in each pass
+        if (first != Blocks * Experts || second > 3 * Experts || third > 3 * Experts) throw new Exception($"misses a pass: {first}, {second}, {third}");
+        Pass(walk, false);
+        for (int b = 0; b < Blocks; b++) for (int e = 0; e < 3; e++) if (walk.SlotOf(b, e) < 0) throw new Exception($"after the last pass: block {b}'s expert {e}, picked by 40 of {Tokens} tokens, is not on the device");
+
+        var dear = new ExpertSlotPolicy(Blocks, Experts, Slots); dear.SetDearness(4, 1); dear.SetDearness(5, 1);
+        Pass(dear, true);
+        for (int t = 0; t < 2; t++) if (Pass(dear, true, from: 4) is > 0 and int m) throw new Exception($"{m} experts of the dear blocks were evicted while cheap ones were there");
+
+        // ahead: block 3 runs, 4 is next. Behind it lie 0..2
+        var ahead = new ExpertSlotPolicy(Blocks, Experts, Slots); ahead.NextToken(Tokens);
+        foreach (int b in new[] { 5, 0, 1 }) { ahead.AdmitPrompt(b, all, uses, Tokens, true, true, slots, missed); ahead.EndPrompt(all); }
+        ahead.AdmitPrompt(3, all, uses, Tokens, true, true, slots, missed);
+        var chosen = new int[Experts]; var given = new int[Experts];
+        int n = ahead.ReservePrompt(4, all, chosen, given);
+        if (n == 0 || all.Any(e => ahead.SlotOf(3, e) < 0) || all.Any(e => ahead.SlotOf(5, e) < 0)) throw new Exception($"{n} sent ahead, block 3 has {all.Count(e => ahead.SlotOf(3, e) >= 0)} experts left, block 5 {all.Count(e => ahead.SlotOf(5, e) >= 0)}");
+        for (int i = 0; i < n; i++) if (ahead.SlotOf(4, chosen[i]) != given[i]) throw new Exception($"expert {chosen[i]} was given slot {given[i]} and has {ahead.SlotOf(4, chosen[i])}");
+
+        // a short last part holds none of the running block's slots, so nothing may be sent ahead into them
+        var brief = new ExpertSlotPolicy(Blocks, Experts, Slots); brief.NextToken(1);
+        for (int b = 0; b < 4; b++) { brief.AdmitPrompt(b, all, uses, Tokens, false, true, slots, missed); brief.EndPrompt(all); }
+        brief.AdmitPrompt(4, all.AsSpan(0, 2), new[] { 1, 1 }, 2, false, false, slots.AsSpan(0, 2), missed.AsSpan(0, 2));
+        if (brief.ReservePrompt(5, all, chosen, given) is > 0 and int taken) throw new Exception($"a short prompt gave {taken} slots to the next block");
+        return Task.CompletedTask;
+    }
+
     /// <summary>A failed upload (<see cref="ExpertSlotPolicy.Forget"/>) must be a miss again the next time, and its slot reused before anything is evicted;
     /// a step with more experts than slots is refused.</summary>
     [TestMethod]
