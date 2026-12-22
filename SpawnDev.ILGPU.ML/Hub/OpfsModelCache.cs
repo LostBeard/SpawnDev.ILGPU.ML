@@ -189,17 +189,20 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
         }
         else
         {
-            var files = await ReadPartFilesAsync(cacheKey).ConfigureAwait(false);
+            var handles = new List<FileSystemFileHandle>();
+            var files = await ReadPartFilesAsync(cacheKey, handles).ConfigureAwait(false);
             if (files == null) return null;
+            bool taken = false;
             try
             {
                 long sum = 0;
                 foreach (var f in files) sum += f.Size;
                 if (meta.Total >= 0 && meta.Total != sum) return null;
                 // one Blob over the part files: a view, nothing is copied or read until a range is asked for
-                stream = new BlobStream(files.Count == 0 ? new Blob() : new Blob((IEnumerable<Blob>)files));
+                stream = new OpfsEntryStream(files.Count == 0 ? new Blob() : new Blob((IEnumerable<Blob>)files), handles, EntryId(cacheKey));
+                taken = true;
             }
-            finally { foreach (var f in files) f.Dispose(); }
+            finally { foreach (var f in files) f.Dispose(); if (!taken) foreach (var h in handles) h.Dispose(); }
         }
         await TouchAsync(cacheKey, meta).ConfigureAwait(false);
         return stream;
@@ -301,7 +304,7 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
         {
             if (stored <= maxBytes) break;
             ct.ThrowIfCancellationRequested();
-            await RemoveAsync(e.Key).ConfigureAwait(false);
+            try { await RemoveAsync(e.Key).ConfigureAwait(false); } catch (IOException) { continue; }   // open in another tab: the next one then
             stored -= e.Size; freed += e.Size;
         }
         return (stored, freed);
@@ -591,14 +594,36 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
         }
     }
 
-    /// <summary>Delete a cache entry and its sidecar.</summary>
+    /// <summary>Delete a cache entry and its sidecar. Throws when another tab has the entry open for range reads: that locks its files, so the entry stays as it is, complete and listed.</summary>
     public async Task RemoveAsync(string cacheKey)
     {
         await EnsureInitializedAsync().ConfigureAwait(false);
         if (_cacheDir == null) return;
+        bool wasLocked = await OpfsEntryStream.CloseReadersAsync(id => id == EntryId(cacheKey)).ConfigureAwait(false);
+        if (!await RemoveDirectoryAsync(cacheKey + PartsSuffix, wasLocked).ConfigureAwait(false)) throw InUse(cacheKey);
         try { await _cacheDir.RemoveEntry(cacheKey); } catch { /* absent */ }
-        try { await _cacheDir.RemoveEntry(cacheKey + PartsSuffix, recursive: true); } catch { /* absent */ }
         try { await _cacheDir.RemoveEntry(cacheKey + MetaSuffix); } catch { /* absent */ }
+    }
+
+    // this cache's entries among the open streams of the page
+    private string EntryId(string cacheKey) => CacheDirectoryName + "/" + cacheKey;
+
+    private static IOException InUse(string what) => new($"'{what}' is open in another tab or page, which locks its files: it cannot be deleted now.");
+
+    /// <summary>Removes a directory with all it holds; true when it is gone (or never was). A range reader closed just before gives its file locks back a moment later: then it is tried
+    /// again for up to two seconds. False: someone else holds a file. The caller must keep the sidecar then, or gigabytes would stay that nothing lists any more.</summary>
+    private async Task<bool> RemoveDirectoryAsync(string name, bool wasLocked)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try { await _cacheDir!.RemoveEntry(name, recursive: true).ConfigureAwait(false); return true; }
+            catch
+            {
+                try { (await _cacheDir!.GetDirectoryHandle(name).ConfigureAwait(false)).Dispose(); } catch { return true; }
+                if (attempt >= (wasLocked ? 40 : 2)) return false;
+                await Task.Delay(50).ConfigureAwait(false);
+            }
+        }
     }
 
     /// <summary>Every cached entry with its real on-disk size and whether it is complete.</summary>
@@ -644,13 +669,17 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
     {
         await EnsureInitializedAsync().ConfigureAwait(false);
         if (_cacheDir == null) return;
+        bool wasLocked = await OpfsEntryStream.CloseReadersAsync(id => id.StartsWith(EntryId(""), StringComparison.Ordinal)).ConfigureAwait(false);
 
         var entries = await WithDirectoryAsync(d => d.ValuesList()).ConfigureAwait(false);
-        foreach (var entry in entries)
+        var held = new List<string>();
+        foreach (var entry in entries.OrderBy(e => e is FileSystemDirectoryHandle ? 0 : 1).ToList())   // the parts first: the sidecar of an entry that must stay stays too
         {
             using var handle = entry;
-            try { await _cacheDir.RemoveEntry(handle.Name, recursive: true); } catch { /* raced with a delete */ }
+            if (handle is FileSystemDirectoryHandle) { if (!await RemoveDirectoryAsync(handle.Name, wasLocked).ConfigureAwait(false)) held.Add(handle.Name[..^PartsSuffix.Length]); }
+            else if (!held.Any(h => handle.Name == h + MetaSuffix)) try { await _cacheDir.RemoveEntry(handle.Name); } catch { /* raced with a delete */ }
         }
+        if (held.Count > 0) throw InUse(string.Join("', '", held));
     }
 
     /// <summary>Derive a flat, filesystem-safe cache key from a URL's path.</summary>
@@ -724,9 +753,9 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
     /// <summary>
     /// The committed parts of an entry in order, as File objects the caller disposes; null when the entry has no parts directory. Parts count from
     /// index 0 up to the first one missing or empty: a part under its name is always whole (see <see cref="PartBytes"/>), an empty one was created and
-    /// never committed.
+    /// never committed. <paramref name="keep"/> receives the handles of those files, which the caller then disposes too.
     /// </summary>
-    private async Task<List<SpawnDev.SpawnJS.JSObjects.File>?> ReadPartFilesAsync(string cacheKey)
+    private async Task<List<SpawnDev.SpawnJS.JSObjects.File>?> ReadPartFilesAsync(string cacheKey, List<FileSystemFileHandle>? keep = null)
     {
         FileSystemDirectoryHandle dir;
         try { dir = await _cacheDir!.GetDirectoryHandle(cacheKey + PartsSuffix).ConfigureAwait(false); }
@@ -752,10 +781,12 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
                     try { return await h.GetFile().ConfigureAwait(false); } catch { return null; }  // raced with a delete
                 })).ConfigureAwait(false);
                 bool ended = false;
-                foreach (var f in got)
+                for (int i = 0; i < got.Length; i++)
                 {
+                    var f = got[i];
                     if (ended || f == null || f.Size <= 0) { ended = true; f?.Dispose(); continue; }   // an empty part was created and never committed
                     files.Add(f);
+                    if (keep != null) { keep.Add(ordered[i]); byIndex.Remove(i); }
                 }
             }
             finally { foreach (var h in byIndex.Values) h.Dispose(); }
