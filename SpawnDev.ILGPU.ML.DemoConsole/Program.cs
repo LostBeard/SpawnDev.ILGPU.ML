@@ -351,6 +351,7 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
             var ids = tok.Encode(File.ReadAllText(text![..text!.LastIndexOf(':')]))[..textTokens];
             session.ResetGGUFDecode(); await Step(ids[..prefix]); Experts();
             var ms = sizes.ToDictionary(m => m, _ => new List<double>()); var missed = sizes.ToDictionary(m => m, _ => 0L); int at = prefix; Dictionary<int, List<double>> first = sizes.ToDictionary(m => m, _ => new List<double>()), second = sizes.ToDictionary(m => m, _ => new List<double>());
+            var why = new Dictionary<(int M, int Which), List<(double Ms, long Misses, int Allocs, double AllocMs, int Gcs)>>();      // the first, the second and the later steps of a size
             for (int round = 0; at + sizes.Length * share <= ids.Length; round++)
             {
                 if (round > 1)
@@ -361,9 +362,11 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
                 foreach (int m in sizes)
                     for (int done = 0; done + m <= share; done += m, at += m)
                     {
-                        long before = session.Experts?.Misses ?? 0;
+                        long before = session.Experts?.Misses ?? 0; int allocs = BufferPool.TotalDeviceAllocations; double allocMs = BufferPool.TotalDeviceAllocationMs; int gcs = GC.CollectionCount(0);
                         sw.Restart(); await Step(ids[at..(at + m)]);
                         if (round == 0) continue;                       // compiles
+                        int which = Math.Min(done / m, 2); if (!why.TryGetValue((m, which), out var w)) why[(m, which)] = w = new();
+                        w.Add((sw.Elapsed.TotalMilliseconds, (session.Experts?.Misses ?? 0) - before, BufferPool.TotalDeviceAllocations - allocs, BufferPool.TotalDeviceAllocationMs - allocMs, GC.CollectionCount(0) - gcs));
                         if (done == 0) first[m].Add(sw.Elapsed.TotalMilliseconds); else if (done == m) second[m].Add(sw.Elapsed.TotalMilliseconds);
                         ms[m].Add(sw.Elapsed.TotalMilliseconds); missed[m] += (session.Experts?.Misses ?? 0) - before;
                     }
@@ -373,6 +376,9 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
                 var t = ms[m].Order().ToArray();
                 Console.WriteLine($"{m} tokens a step: {t.Length,4} steps, median {t[t.Length / 2],6:F1} ms, mean {t.Average(),6:F1} ms = {t.Average() / m,5:F1} a token, {missed[m] / (double)t.Length,6:F1} misses a step; right after a step of another size {first[m].Average():F0} ms, the one after it {second[m].Average():F0}");
             }
+            foreach (int m in sizes)
+                Console.WriteLine($"  {m} tokens: " + string.Join(" | ", why.Where(e => e.Key.M == m).OrderBy(e => e.Key.Which).Select(e => $"{(e.Key.Which == 0 ? "first" : e.Key.Which == 1 ? "second" : "later")} {e.Value.Average(v => v.Ms):F1} ms, {e.Value.Average(v => v.Misses):F0} misses, "
+                    + $"{e.Value.Average(v => v.Allocs):F1} new buffers in {e.Value.Average(v => v.AllocMs):F1} ms, {e.Value.Average(v => v.Gcs):F1} GCs")));
             return 0;
         }
         if (args.Contains("profile"))   // where a decode step goes: by op type, by block, and the nodes outside the blocks (what does not grow with the block count)
