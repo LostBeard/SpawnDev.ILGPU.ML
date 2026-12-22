@@ -89,7 +89,6 @@ public partial class FusedAttentionKernel
         var p = new int[18];
         dense.CopyTo(p, 0);
         p[2] = _accelerator.AcceleratorType == AcceleratorType.WebGL ? walked : dense[6];   // WebGL's score passes size their launches by it (and nothing is captured there)
-        p[14] = SplitChunks(walked);
         p[15] = dense[6];
         return p;
     }
@@ -106,7 +105,7 @@ public partial class FusedAttentionKernel
     private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int, ArrayView1D<float, Stride1D.Dense>>? _laneSplitF32ListedKernel;
 
-    /// <summary>The kernel the last attention over a key list ran on: "split", "keys", "rows", "register-f32", "register", "lanes-f32", "lanes" or "per-query" (tests).</summary>
+    /// <summary>The kernel the last attention over a key list ran on: "keys", "rows", "register-f32", "register", "lanes-f32", "lanes" or "per-query" (tests).</summary>
     public string? LastListedKernel { get; private set; }
 
     /// <summary>
@@ -123,7 +122,6 @@ public partial class FusedAttentionKernel
         var p = new int[18];
         dense.CopyTo(p, 0);
         p[2] = checked((budget + 1) * blockSize - 1);
-        p[14] = SplitChunks(p[2]);
         p[15] = budget; p[16] = BitOperations.Log2((uint)blockSize); p[17] = seqKV - 1;
         return p;
     }

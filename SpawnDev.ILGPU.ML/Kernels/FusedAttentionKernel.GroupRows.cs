@@ -11,18 +11,46 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 //
 // A tile: 1. A warp takes one key, its lanes read the key's dims together and dot them with all rows; a halving exchange (8 rows: 4 + 2 + 1 + 1 + 1 shuffles instead of 8 x 5) leaves each row's
 // score on its own lanes. 2. Thread t turns the scores of key t into weights, against the row's running max. 3. Thread t adds its dims of V, weighted, for all rows. The earlier tiles' sums are
-// rescaled when the max grows (online softmax). CUDA, as the split kernels, whose shapes these are.
+// rescaled when the max grows (online softmax). CUDA only.
 public partial class FusedAttentionKernel
 {
-    /// <summary>Prompts read each key once for all rows that share it (CUDA). GGUF_ATTN_GROUP_ROWS=0 turns it off (the A/B).</summary>
-    public static bool EnableGroupRows = Environment.GetEnvironmentVariable("GGUF_ATTN_GROUP_ROWS") != "0";
+    /// <summary>
+    /// Prompts read each key once for all rows that share it (CUDA). OFF by default, GGUF_ATTN_GROUP_ROWS=1 turns it on: it reads less but is slower. MEASURED by Lore 2026-12-22 (RTX 2060,
+    /// Qwen4's attention, 16 heads of 256 on 2 K/V heads, ms on / off): 1,024 tokens 118 / 36, 2,048 tokens 358 / 70, 880 queries over key lists 426 / 61. The cause is not known yet.
+    /// </summary>
+    public static bool EnableGroupRows = Environment.GetEnvironmentVariable("GGUF_ATTN_GROUP_ROWS") == "1";
     /// <summary>Attentions of this instance that ran on the kernels for rows that share their keys (tests).</summary>
     public long GroupRowCalls { get; private set; }
 
-    /// <summary>The fewest queries these kernels serve: below it is a decode step, for the split kernels (many keys) or a warp a query (few). Tests lower it.</summary>
+    /// <summary>The fewest queries these kernels serve: below it is a decode step, for the split kernels (FusedAttentionKernel.SplitKeys.cs). Tests lower it.</summary>
     public static int GroupRowsMinQueries = 5;
     /// <summary>The fewest rows a block has to share its reads between. Tests lower it.</summary>
     public static int GroupRowsMinRows = 4;
+
+    private const int SkChunk = 128;     // keys per tile
+    private const int SkFloats = 2048;   // the most query values per block (rows x head dim) any shape has
+    private const int SkMaxRows = 16;    // the most query rows any shape has
+
+    /// <summary>Head width and the query rows (queries x heads per kv group) a block holds; rows x width is at most <see cref="SkFloats"/>.</summary>
+    private interface ISplitShape
+    {
+        static abstract int Dim();
+        static abstract int Rows();
+        /// <summary>Dims of a key each of a warp's 32 lanes reads at once when scoring.</summary>
+        static abstract int LaneDims();
+        /// <summary>Dims a block handles at once, 32 lanes x <see cref="LaneDims"/>, and its threads: one a dim for V.</summary>
+        static abstract int Pass();
+        static abstract int Passes();
+        /// <summary>Keys a warp scores: the chunk over the block's warps.</summary>
+        static abstract int WarpKeys();
+        /// <summary>The row whose score a lane holds after the rows were traded, whether it is the first of the lanes that hold it, and the sum over those.</summary>
+        static abstract int RowOf(int lane);
+        static abstract bool Leads(int lane);
+        static abstract float SumRest(float x);
+    }
+    private struct Split64 : ISplitShape { public static int RowOf(int lane) => lane >> 1; public static bool Leads(int lane) => (lane & 1) == 0; public static float SumRest(float x) => x + Warp.ShuffleXor(x, 1); public static int Dim() => 64; public static int Rows() => 16; public static int LaneDims() => 2; public static int Pass() => 64; public static int Passes() => 1; public static int WarpKeys() => 64; }
+    private struct Split128 : ISplitShape { public static int RowOf(int lane) => lane >> 1; public static bool Leads(int lane) => (lane & 1) == 0; public static float SumRest(float x) => x + Warp.ShuffleXor(x, 1); public static int Dim() => 128; public static int Rows() => 16; public static int LaneDims() => 4; public static int Pass() => 128; public static int Passes() => 1; public static int WarpKeys() => 32; }
+    private struct Split256 : ISplitShape { public static int RowOf(int lane) => lane >> 2; public static bool Leads(int lane) => (lane & 3) == 0; public static float SumRest(float x) { x += Warp.ShuffleXor(x, 2); return x + Warp.ShuffleXor(x, 1); } public static int Dim() => 256; public static int Rows() => 8; public static int LaneDims() => 4; public static int Pass() => 128; public static int Passes() => 2; public static int WarpKeys() => 32; }
 
     private readonly Dictionary<(Type Value, Type Shape, Type Keys), object> _groupRowKernels = new();
 
