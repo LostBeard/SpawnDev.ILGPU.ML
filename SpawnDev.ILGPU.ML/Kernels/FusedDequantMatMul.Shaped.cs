@@ -1,0 +1,149 @@
+using ILGPU;
+using ILGPU.Runtime;
+using SpawnDev.ILGPU.ML.GGUF;
+
+namespace SpawnDev.ILGPU.ML.Kernels;
+
+// One row times a quantized matrix, the group laid out by the matrix's SHAPE. The vector kernels give 32 lanes to four outputs whatever the shape is:
+//  - a short row has fewer units than lanes (K = 256: 4 of 64 values), so most lanes compute nothing;
+//  - a few long rows make few warps (8192 -> 260: 65), so most of the card computes nothing.
+// MEASURED 2026-12-22 (RTX 2060, tools/llm-bench/gguf_row_products_bench.cs, Qwen4-35B-A3B): Q8_0 256 -> 8192 at 81 GB/s and 8192 -> 260 at 127 GB/s, where
+// 2048 -> 12288 runs at 260; the model has 80 of each. Here a group holds several SETS of four outputs for short rows, or up to four warps on one set for long ones.
+public partial class FusedDequantMatMul
+{
+    /// <summary>
+    /// One row times a Q8_0 / Q4_K / Q5_K / Q6_K matrix on the kernel laid out by shape. Off (false) until measured; true runs it wherever
+    /// <see cref="ShapeOf"/> finds a layout. Env GGUF_SHAPED_ROWS=1.
+    /// </summary>
+    public static bool ShapedRows = Environment.GetEnvironmentVariable("GGUF_SHAPED_ROWS") == "1";
+    private const int ShapedMaxThreads = 128;
+
+    /// <summary>
+    /// The group for one row times a [<paramref name="N"/>][<paramref name="K"/>] matrix: <c>Sets</c> sets of four outputs, <c>Lanes</c> threads each; (0, 0)
+    /// where the kernel does not apply. A row's unit is 64 values (Q6_K: 16).
+    /// </summary>
+    internal static (int Lanes, int Sets) ShapeOf(GGMLType type, int K, int N)
+    {
+        if (type is not (GGMLType.Q8_0 or GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K) || N % 4 != 0 || K % (type == GGMLType.Q8_0 ? 64 : 256) != 0) return (0, 0);
+        int units = type == GGMLType.Q6_K ? K / 16 : K / 64;
+        if (units >= 32) return N / 4 <= 512 ? (Math.Min((units + 31) / 32, ShapedMaxThreads / 32) * 32, 1) : (32, 2);      // few rows: a row over several warps
+        int lanes = 4;                                                  // short rows: a lane a unit (at least 4: a set's four sums are added by four threads)
+        while (lanes < units) lanes *= 2;
+        return (lanes, 64 / lanes);
+    }
+
+    private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>? _shapedQ8, _shapedQ6;
+    private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>? _shapedQ4, _shapedQ5;
+
+    /// <summary>output[N] = weight [N][K] x input[K] on the shaped kernel; false, and nothing launched, where it is off or does not apply.</summary>
+    private bool TryShapedRow(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> output, int K, int N, GGMLType type)
+    {
+        if (!ShapedRows || ForceGenericRows || _accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm) return false;
+        var (lanes, sets) = ShapeOf(type, K, N);
+        bool wide = type is GGMLType.Q4_K or GGMLType.Q5_K;             // 16-byte weight loads
+        if (lanes == 0 || lanes * sets > _accelerator.MaxNumThreadsPerGroup || (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) != 0
+            || (((IContiguousArrayView)weight.BaseView).IndexInBytes & (wide ? 15 : 3)) != 0) return false;
+        var config = new KernelConfig((N / 4 + sets - 1) / sets, lanes * sets);
+        var x4 = input.SubView(0, K).BaseView.Cast<Vec4LoadMatMul.F4>();
+        if (wide)
+        {
+            bool q4 = type == GGMLType.Q4_K;
+            ref var kernel = ref (q4 ? ref _shapedQ4 : ref _shapedQ5);
+            kernel ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(q4 ? ShapedQ4Impl : ShapedQ5Impl);
+            kernel(config, x4, weight.BaseView.Cast<W16>(), output, K, N, lanes, sets);
+        }
+        else
+        {
+            bool q8 = type == GGMLType.Q8_0;
+            ref var kernel = ref (q8 ? ref _shapedQ8 : ref _shapedQ6);
+            kernel ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(q8 ? ShapedQ8Impl : ShapedQ6Impl);
+            kernel(config, x4, weight.Cast<byte, int>(), output, K, N, lanes, sets);
+        }
+        LastRowsKernel = $"shaped-{type}-{lanes}x{sets}";
+        return true;
+    }
+
+    // Q8_0, unit = two blocks (64 values, 17 words): the first row's at word wi, rows rowI words apart, inputs at float4 index xb
+    private static Vec4LoadMatMul.F4 Unit4Q8(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView1D<int, Stride1D.Dense> w, int wi, int rowI, int xb)
+    {
+        var a0 = x4.AsAligned16()[xb]; var a1 = x4.AsAligned16()[xb + 1]; var a2 = x4.AsAligned16()[xb + 2]; var a3 = x4.AsAligned16()[xb + 3];
+        var a4 = x4.AsAligned16()[xb + 4]; var a5 = x4.AsAligned16()[xb + 5]; var a6 = x4.AsAligned16()[xb + 6]; var a7 = x4.AsAligned16()[xb + 7];
+        var b0 = x4.AsAligned16()[xb + 8]; var b1 = x4.AsAligned16()[xb + 9]; var b2 = x4.AsAligned16()[xb + 10]; var b3 = x4.AsAligned16()[xb + 11];
+        var b4 = x4.AsAligned16()[xb + 12]; var b5 = x4.AsAligned16()[xb + 13]; var b6 = x4.AsAligned16()[xb + 14]; var b7 = x4.AsAligned16()[xb + 15];
+        return new Vec4LoadMatMul.F4
+        {
+            A = Q8Pair(w, wi, a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7),
+            B = Q8Pair(w, wi + rowI, a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7),
+            C = Q8Pair(w, wi + 2 * rowI, a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7),
+            D = Q8Pair(w, wi + 3 * rowI, a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7),
+        };
+    }
+
+    // a set's sums, one per lane and output, added up after one barrier: thread 4 * set + r writes output r of the set
+    private static void StoreShaped(float a, float b, float c, float d, ArrayView1D<float, Stride1D.Dense> output, int N, int lanes, int sets)
+    {
+        int tid = Group.IdxX;
+        var sh = SharedMemory.Allocate<float>(ShapedMaxThreads * 4);
+        sh[4 * tid] = a; sh[4 * tid + 1] = b; sh[4 * tid + 2] = c; sh[4 * tid + 3] = d;
+        Group.Barrier();
+        int set = tid >> 2, r = tid & 3, n = (Grid.IdxX * sets + set) * 4 + r;
+        if (set < sets && n < N)
+        {
+            float o = 0f;
+            for (int i = 0; i < lanes; i++) o += sh[4 * (set * lanes + i) + r];
+            output[n] = o;
+        }
+    }
+
+    private static void ShapedQ8Impl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<float, Stride1D.Dense> output, int K, int N, int lanes, int sets)
+    {
+        int set = Group.IdxX / lanes, lane = Group.IdxX - set * lanes, n0 = (Grid.IdxX * sets + set) * 4, units = K >> 6, rowI = units * 17;
+        float a = 0f, b = 0f, c = 0f, d = 0f;
+        if (n0 < N)
+            for (int u = lane; u < units; u += lanes)
+            {
+                var s = Unit4Q8(x4, w, n0 * rowI + u * 17, rowI, u << 4);
+                a += s.A; b += s.B; c += s.C; d += s.D;
+            }
+        StoreShaped(a, b, c, d, output, N, lanes, sets);
+    }
+    private static void ShapedQ4Impl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView<W16> w, ArrayView1D<float, Stride1D.Dense> output, int K, int N, int lanes, int sets)
+    {
+        int set = Group.IdxX / lanes, lane = Group.IdxX - set * lanes, n0 = (Grid.IdxX * sets + set) * 4, units = K >> 6, rowW = (K >> 8) * 9;
+        float a = 0f, b = 0f, c = 0f, d = 0f;
+        if (n0 < N)
+            for (int u = lane; u < units; u += lanes)
+            {
+                int sb = u >> 2, t = u & 3;
+                var s = Unit4Q4K(x4, w, n0 * rowW + sb * 9, rowW, t, u << 4);
+                a += s.A; b += s.B; c += s.C; d += s.D;
+            }
+        StoreShaped(a, b, c, d, output, N, lanes, sets);
+    }
+    private static void ShapedQ5Impl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView<W16> w, ArrayView1D<float, Stride1D.Dense> output, int K, int N, int lanes, int sets)
+    {
+        int set = Group.IdxX / lanes, lane = Group.IdxX - set * lanes, n0 = (Grid.IdxX * sets + set) * 4, units = K >> 6, rowW = (K >> 8) * 11;
+        float a = 0f, b = 0f, c = 0f, d = 0f;
+        if (n0 < N)
+            for (int u = lane; u < units; u += lanes)
+            {
+                int sb = u >> 2, t = u & 3;
+                var s = Unit4Q5K(x4, w, n0 * rowW + sb * 11, rowW, t, u << 4);
+                a += s.A; b += s.B; c += s.C; d += s.D;
+            }
+        StoreShaped(a, b, c, d, output, N, lanes, sets);
+    }
+    private static void ShapedQ6Impl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<float, Stride1D.Dense> output, int K, int N, int lanes, int sets)
+    {
+        int set = Group.IdxX / lanes, lane = Group.IdxX - set * lanes, n0 = (Grid.IdxX * sets + set) * 4, units = K >> 4, rowB = (K >> 8) * 210;
+        float a = 0f, b = 0f, c = 0f, d = 0f;
+        if (n0 < N)
+            for (int u = lane; u < units; u += lanes)
+            {
+                int sb = u >> 4, h = (u >> 3) & 1, l = (u & 7) << 2;
+                var s = Unit4Q6K(x4, w, n0 * rowB + sb * 210, rowB, h, l, ((sb << 8) + (h << 7) + l) >> 2);
+                a += s.A; b += s.B; c += s.C; d += s.D;
+            }
+        StoreShaped(a, b, c, d, output, N, lanes, sets);
+    }
+}

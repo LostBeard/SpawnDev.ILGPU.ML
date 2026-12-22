@@ -147,6 +147,57 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// One row times a matrix on the kernel whose group is laid out by the matrix's shape (<see cref="FusedDequantMatMul.ShapedRows"/>), against the reference:
+    /// rows of 4, 8, 32 and 128 units, output counts that fill the last group and that leave sets of it empty, and the matrix at an offset in its buffer.
+    /// WebGL and Wasm keep their own kernels; the numbers must hold there too.
+    /// </summary>
+    [TestMethod(Timeout = 600000)]
+    public async Task FusedDequantMatMul_ShapedRows_MatchOracle() => await RunTest(async accelerator =>
+    {
+        bool saved = FusedDequantMatMul.ShapedRows, runs = accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm);
+        using var fused = new FusedDequantMatMul(accelerator);
+        var report = new List<string>();
+        try
+        {
+            FusedDequantMatMul.ShapedRows = true;
+            foreach (var type in new[] { GGMLType.Q8_0, GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K })
+                foreach (var (K, N) in new[] { (256, 128), (512, 68), (2048, 132), (8192, 20) })
+                {
+                    const int offset = 768;
+                    var rng = new Random(700 + (int)type + K);
+                    int rowBytes = RowBytes(type, K);
+                    var weights = MakeBlocks(type, N * K, rng);
+                    var pool = new byte[offset + weights.Length + 1024];
+                    rng.NextBytes(pool);
+                    weights.CopyTo(pool, offset);
+                    var input = RandomFloats(K, seed: 710 + K);
+                    using var weightBuf = AllocatePadded(accelerator, pool); using var inputBuf = accelerator.Allocate1D(input); using var outBuf = accelerator.Allocate1D<float>(N + 16);
+                    outBuf.View.CopyFromCPU(Enumerable.Repeat(-7f, N + 16).ToArray());
+                    fused.Forward(inputBuf.View, weightBuf.View.SubView(offset, weights.Length), outBuf.View, 1, K, N, type);
+                    var (lanes, sets) = FusedDequantMatMul.ShapeOf(type, K, N);
+                    if (runs && fused.LastRowsKernel != $"shaped-{type}-{lanes}x{sets}") throw new Exception($"{type} {K} -> {N}: ran {fused.LastRowsKernel}, expected {lanes} lanes x {sets} sets");
+                    await accelerator.SynchronizeAsync();
+                    var got = await outBuf.CopyToHostAsync<float>(0, N + 16);
+                    double worst = 0;
+                    for (int n = 0; n < N; n++)
+                    {
+                        if (n >= 8 && n < N - 8 && n % 5 != 0) continue;         // the first and last rows, and every fifth between them
+                        var row = ReferenceDequant(type, weights.AsSpan(n * rowBytes, rowBytes).ToArray(), K);
+                        double sum = 0, abs = 0;
+                        for (int k = 0; k < K; k++) { double v = (double)input[k] * row[k]; sum += v; abs += Math.Abs(v); }
+                        double err = Math.Abs(got[n] - sum) / abs;
+                        if (!(err <= 1e-6)) throw new Exception($"{type} {K} -> {N} ({fused.LastRowsKernel}): output {n} is {got[n]}, the reference gives {sum} ({err:E2} of the sum of |terms|)");
+                        worst = Math.Max(worst, err);
+                    }
+                    for (int n = N; n < N + 16; n++) if (got[n] != -7f) throw new Exception($"{type} {K} -> {N}: wrote past the last output ({n})");
+                    report.Add($"{type} {K}->{N} {lanes}x{sets} {worst:E1}");
+                }
+        }
+        finally { FusedDequantMatMul.ShapedRows = saved; }
+        Console.WriteLine("[ShapedRows] " + string.Join(", ", report));
+    });
+
+    /// <summary>
     /// With <see cref="FusedDequantMatMul.EnableWebGPUGemv"/> on (what the AI Chat and Image Generation pages set) every fused type must still COMPILE and match the oracle at M = 1 (decode) and M = 5 (prefill):
     /// WebGPU rejects WGSL that puts a barrier under data-dependent control flow (found with Qwen3-4B Q4_K_M / Q4_0 in Chrome).
     /// </summary>

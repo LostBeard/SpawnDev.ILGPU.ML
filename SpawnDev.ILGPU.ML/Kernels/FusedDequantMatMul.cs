@@ -2801,6 +2801,7 @@ public partial class FusedDequantMatMul : IDisposable
         if (M < 1 || M > RowsMax) throw new ArgumentOutOfRangeException(nameof(M), $"1..{RowsMax}");
         if (!Accepts(type)) throw new NotSupportedException($"ForwardRows: {type}");
         if (_accelerator.AcceleratorType == AcceleratorType.WebGL) { Forward(input, weightQuant, output, M, K, N, type); return; }
+        if (M == 1 && TryShapedRow(input, weightQuant, output, K, N, type)) return;
         int code = TypeCode(type);
         if (!_rowsParams.TryGetValue((M, K, N, code), out var pb)) { pb = _accelerator.Allocate1D(new[] { M, K, N, code }); _rowsParams[(M, K, N, code)] = pb; }
         var kernel = ForceGenericRows ? null : type switch
