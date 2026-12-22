@@ -16,8 +16,9 @@ namespace SpawnDev.ILGPU.ML.Operators;
 public sealed class BlockSelectOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
 {
     public string OpType => "BlockSelect";
-    private MemoryBuffer1D<float, Stride1D.Dense>? _perBlock;   // RoPE's frequency factors: 1 / ratio turns a block number into the block's first position
-    private int _perBlockRatio;
+    // RoPE's frequency factors by (ratio, rotated pairs): 1 / ratio turns a block number into the block's first position. All are kept: layers may differ in their ratio, and
+    // work of the layer before may still be queued on its buffer.
+    private readonly Dictionary<(int Ratio, int Pairs), MemoryBuffer1D<float, Stride1D.Dense>> _perBlock = new();
 
     public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs) => new[] { new[] { inputs[0][^2], HC.Int(attrs, "budget") } };
 
@@ -57,12 +58,11 @@ public sealed class BlockSelectOperator(OperatorRegistry reg) : IOnnxOperator, I
                 var means = Rent("qsa_means", 1, fresh, n); var normed = Rent("qsa_normed", fresh, width); var rotated = Rent("qsa_rotated", fresh, width);
                 reg.SparseAttention.Means(x.Data, sum, means.Data, done, fresh, past, ratio, n);
                 reg.HyperConnection.NormScale(Project(means, fresh, 2, width, "qsa_raw").Data, ctx.Inputs[4].Data, normed.Data, fresh, width, 1, eps);
-                if (_perBlock == null || _perBlockRatio != ratio || _perBlock.Length < rotary / 2)
+                if (!_perBlock.TryGetValue((ratio, rotary / 2), out var perBlock))
                 {
-                    _perBlock?.Dispose();
-                    _perBlock = reg.Accelerator.Allocate1D(Enumerable.Repeat(1f / ratio, rotary / 2).ToArray()); _perBlockRatio = ratio;
+                    _perBlock[(ratio, rotary / 2)] = perBlock = reg.Accelerator.Allocate1D(Enumerable.Repeat(1f / ratio, rotary / 2).ToArray());
                 }
-                reg.RoPE.Apply(normed.Data, rotated.Data, fresh, width, done, ropeBase, rotary, interleaved: false, rowsPerPosition: 1, _perBlock.View);
+                reg.RoPE.Apply(normed.Data, rotated.Data, fresh, width, done, ropeBase, rotary, interleaved: false, rowsPerPosition: 1, perBlock.View);
                 reg.SparseAttention.Store(rotated.Data, keys, done, fresh, width);
             }
             if (cache != null) { reg.SparseAttention.Carry(x.Data, sum, seq, past, ratio, n); cache.Advance(past, seq); }
@@ -77,5 +77,5 @@ public sealed class BlockSelectOperator(OperatorRegistry reg) : IOnnxOperator, I
         finally { foreach (var t in rents) ctx.Pool.Return(t); }
     }
 
-    public void Dispose() { _perBlock?.Dispose(); _perBlock = null; }
+    public void Dispose() { foreach (var b in _perBlock.Values) b.Dispose(); _perBlock.Clear(); }
 }
