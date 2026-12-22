@@ -170,7 +170,7 @@ public abstract partial class MLTestBase
                 }
             }
         }
-        var text = $"[KeyList] one query / all positions, difference to float64: {string.Join(", ", lines.Distinct())}";
+        var text = $"[KeyList] {accelerator.AcceleratorType}: one query / all positions, difference to float64: {string.Join(", ", lines.Distinct())}";
         Console.WriteLine(text);
         if (!(worst < 2e-6)) throw new Exception(text);   // the limit of FusedAttention_WideHeads: fp32 sums against float64
     });
@@ -232,6 +232,6 @@ public abstract partial class MLTestBase
             catch (ArgumentException) { refused = true; }
             if (!refused) throw new Exception($"a key list with {why} was not refused");
         }
-        Console.WriteLine($"[KeyList] every block listed: the dense bits in {compared} values on {string.Join(", ", ran)}");
+        Console.WriteLine($"[KeyList] {accelerator.AcceleratorType}: every block listed: the dense bits in {compared} values on {string.Join(", ", ran)}");
     });
 }
