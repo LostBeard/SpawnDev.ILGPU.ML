@@ -168,7 +168,7 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
         int longest = JsonDocument.Parse(File.ReadAllText(args[2])).RootElement.EnumerateArray().Max(e => e.GetProperty("prompt").GetArrayLength() + e.GetProperty("tokens").GetArrayLength());
         string? text = args.FirstOrDefault(a => a.StartsWith("text="))?[5..]; int textTokens = text == null ? 0 : int.Parse(text[(text.LastIndexOf(':') + 1)..]);
         int context = Math.Max(1024, (Math.Max(longest, textTokens) + 1023) / 1024 * 1024);
-        using var session = await InferenceSession.CreateFromGGUFFileAsync(acc, args[1], expertCacheBytes: expertBytes, lastPositionLogits: !self, contextTokens: context, kvPrecision: precision, withMtp: args.Any(a => a.StartsWith("mtp=")));
+        using var session = await InferenceSession.CreateFromGGUFFileAsync(acc, args[1], expertCacheBytes: expertBytes, lastPositionLogits: !self, contextTokens: context, kvPrecision: precision, withMtp: args.Any(a => a.StartsWith("mtp=") || a.StartsWith("rounds=")));
         if (args.FirstOrDefault(a => a.StartsWith("chunk=")) is string parts) session.PromptChunk = int.Parse(parts[6..]);
         long hits = 0, misses = 0, sent = 0, sentUsed = 0, uploaded = 0;
         string Experts()   // hits and misses since the last call
@@ -198,6 +198,47 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
             acc.Synchronize();
             waitedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             return last.GetAsArray1D();
+        }
+        if (args.FirstOrDefault(a => a.StartsWith("rounds="))?[7..] is string how)   // generation with the MTP block's drafts against one token at a time, by the clock: rounds=<sure>:<most>[:<tokens>]
+        {
+            var h = how.Split(':'); double sure = double.Parse(h[0], System.Globalization.CultureInfo.InvariantCulture); int most = int.Parse(h[1]), count = h.Length > 2 ? int.Parse(h[2]) : 160; double plainAll = 0, draftAll = 0; using var finder = new SpawnDev.ILGPU.ML.Kernels.TopChance(acc);
+            var cases = JsonDocument.Parse(File.ReadAllText(args[2])).RootElement.EnumerateArray().Select(c => (Name: c.GetProperty("name").GetString(), Prompt: c.GetProperty("prompt").EnumerateArray().Select(v => v.GetInt32()).ToArray())).ToArray();
+            for (int round = 0; round < 2; round++)      // the first compiles
+                foreach (var (name, prompt) in round == 0 ? cases[..1] : cases)
+                {
+                    var plain = new List<int>(); var drafted = new List<int>(); double plainMs = 0, draftMs = 0; InferenceSession.MtpRounds? rounds = null; long m0 = 0, m1 = 0;
+                    foreach (bool with in round == 0 || Array.FindIndex(cases, c => c.Name == name) % 2 == 0 ? new[] { false, true } : new[] { true, false })      // in turns: the second finds the text's experts on the card
+                    {
+                        session.ResetGGUFDecode(); long before = session.Experts?.Misses ?? 0;
+                        if (with)
+                        {
+                            rounds = new InferenceSession.MtpRounds(session) { Sure = sure, Most = most };
+                            drafted.Add(await rounds.StartAsync(prompt)); sw.Restart();
+                            while (drafted.Count < count) drafted.AddRange(await rounds.NextAsync());
+                            draftMs = sw.Elapsed.TotalMilliseconds / (drafted.Count - 1); m1 = (session.Experts?.Misses ?? 0) - before;
+                        }
+                        else
+                        {
+                            async Task<int> Greedy(int[] t)      // the best token found on the card, as the rounds do it: reading a row of logits takes 1-2 ms
+                            {
+                                using var ids = acc.Allocate1D(t.Select(i => (float)i).ToArray());
+                                var l = (await session.RunDecodeStepAsync(new() { ["input_ids"] = new Tensor(ids.View, new[] { 1, t.Length }, "input_ids") }))["logits"]; int vocab = l.Shape[^1];
+                                return (await finder.TopAsync(l.Data.SubView(l.ElementCount - vocab, vocab), 1, vocab))[0].Index;
+                            }
+                            plain.Add(await Greedy(prompt)); sw.Restart(); double end = 0;
+                            while (plain.Count < count) { plain.Add(await Greedy(new[] { plain[^1] })); end = sw.Elapsed.TotalMilliseconds; }
+                            plainMs = end / (plain.Count - 1); m0 = (session.Experts?.Misses ?? 0) - before;
+                        }
+                    }
+                    if (round == 0) continue;
+                    int same = 0; while (same < count && plain[same] == drafted[same]) same++;
+                    plainAll += plainMs; draftAll += draftMs;
+                    Console.WriteLine($"{name}: one at a time {plainMs:F1} ms a token, with drafts {draftMs:F1} ({plainMs / draftMs:F2}x); {rounds!.Steps} steps for {drafted.Count} tokens, {rounds.Right} of {rounds.Drafted} drafts right; misses {m0:N0} / {m1:N0}; "
+                        + $"a step: first draft {rounds.FirstDraftMs / rounds.Steps:F1} ms, more {rounds.MoreDraftsMs / rounds.Steps:F1}, check {rounds.CheckMs / rounds.Steps:F1}, reading it {rounds.ReadCheckMs / rounds.Steps:F1}, taking back {rounds.TakeBackMs / rounds.Steps:F1}; "
+                        + (same == count ? "the same tokens" : $"the same tokens up to {same}: {JsonSerializer.Serialize(tok.Decode(plain.Skip(same).Take(4).ToArray()))} / {JsonSerializer.Serialize(tok.Decode(drafted.Skip(same).Take(4).ToArray()))}"));
+                }
+            Console.WriteLine($"mean: {plainAll / cases.Length:F1} / {draftAll / cases.Length:F1} ms a token");
+            return 0;
         }
         if (args.FirstOrDefault(a => a.StartsWith("mtp="))?[4..] is string drafts)   // how many of the MTP block's drafts are right: at every token of the file's answers the block drafts up to <mtp=n> tokens
         {

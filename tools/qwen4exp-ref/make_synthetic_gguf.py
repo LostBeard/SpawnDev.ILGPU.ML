@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import qwen4exp_ref as R
 
 ap = argparse.ArgumentParser(); ap.add_argument('--out-dir', required=True); ap.add_argument('--seed', type=int, default=4)
+ap.add_argument('--mtp', action='store_true', help='another model, qwen4exp-tiny-mtp: an MTP block behind the trunk, and a sparse attention that selects from 12 tokens on')
 a = ap.parse_args()
 rng = np.random.default_rng(a.seed)
 A = 'qwen4exp'
@@ -29,21 +30,22 @@ NE, NU, FF = 8, 2, 32                                 # experts, used, expert hi
 NGRAM, PER, PK, PD = 3, 8, 4, E // 16                 # PLE: n-gram size, heads per n-gram, conv kernel, head dim
 IH, ID = 2, 16                                        # indexer heads / key length (tensors only; dense below the all-fit limit)
 EOS = 3
-RECR = [True, True, True, False]
-out = os.path.join(a.out_dir, 'qwen4exp-tiny.gguf')
+MTP = int(a.mtp); TOPK = 8 if MTP else 2048
+RECR = [True, True, True, False] + [False] * MTP
+out = os.path.join(a.out_dir, 'qwen4exp-tiny-mtp.gguf' if MTP else 'qwen4exp-tiny.gguf')
 w = gguf.GGUFWriter(out, arch=A)
 w.add_name('qwen4exp-tiny (synthetic test model)')
 u32 = lambda k, v: w.add_uint32(f'{A}.{k}', v)
-u32('block_count', NB); u32('context_length', 4096); u32('embedding_length', E)
+u32('block_count', NB + MTP); u32('context_length', 4096); u32('embedding_length', E)
 u32('attention.head_count', H); u32('attention.head_count_kv', KV)
 w.add_array(f'{A}.rope.dimension_sections', [6, 5, 5, 0]); w.add_float32(f'{A}.rope.freq_base', 1e7)
 w.add_float32(f'{A}.attention.layer_norm_rms_epsilon', 1e-6)
 u32('expert_count', NE); u32('expert_used_count', NU); u32('attention.key_length', HD); u32('attention.value_length', HD)
-u32('expert_feed_forward_length', FF); u32('expert_shared_feed_forward_length', FF); u32('nextn_predict_layers', 0)
+u32('expert_feed_forward_length', FF); u32('expert_shared_feed_forward_length', FF); u32('nextn_predict_layers', MTP)
 u32('ssm.conv_kernel', CK); u32('ssm.state_size', S); u32('ssm.group_count', KH); u32('ssm.time_step_rank', VH); u32('ssm.inner_size', VH * S)
 w.add_array(f'{A}.attention.recurrent_layers', RECR); u32('full_attention_interval', 4); u32('rope.dimension_count', NROT)
 u32('hyper_connection.count', HC); u32('hyper_connection.low_rank', LR)
-u32('attention.indexer.head_count', IH); u32('attention.indexer.key_length', ID); u32('attention.indexer.top_k', 2048)
+u32('attention.indexer.head_count', IH); u32('attention.indexer.key_length', ID); u32('attention.indexer.top_k', TOPK)
 w.add_array(f'{A}.attention.compress_ratios', [0 if r else 4 for r in RECR])
 w.add_array(f'{A}.ple.layers', [1]); u32('ple.ngram_size', NGRAM); u32('ple.heads_per_ngram', PER); u32('ple.conv_kernel', PK)
 u32('ple.eos_token_id', EOS); u32('embedding_length_per_layer_input', PD)
@@ -85,8 +87,11 @@ raw('token_embd.weight', (VOC, E), Q.IQ4_NL)
 raw('output.weight', (VOC, E), Q.Q8_0)
 f32('output_hc_norm.weight', HC * E, scale=0.1, mean=1.0); lin('output_hc_down', HC * E, LR); lin('output_hc_up', LR, HC * E)
 f32('per_layer_token_embd.weight', sum(voc), PD, scale=1.0)
-for il in range(NB):
+for il in range(NB + MTP):
     p = f'blk.{il}'
+    if il == NB:
+        f32(f'{p}.nextn.hnorm.weight', HC * E, scale=0.1, mean=1.0); f32(f'{p}.nextn.enorm.weight', E, scale=0.1, mean=1.0); lin(f'{p}.nextn.eh_proj', 2 * E, E, Q.Q8_0)
+        f32(f'{p}.nextn.hc_head_norm.weight', HC * E, scale=0.1, mean=1.0); lin(f'{p}.nextn.hc_head_down', HC * E, LR); lin(f'{p}.nextn.hc_head_up', LR, HC * E)
     for k in ('attn', 'ffn'):
         f32(f'{p}.hc_{k}_norm.weight', HC * E, scale=0.1, mean=1.0); lin(f'{p}.hc_{k}_up', LR, HC * E)
         lin(f'{p}.hc_{k}_down_inject', HC * E, LR + HC, Q.Q4_K if (il in (0, 2) and k == 'ffn') else None)
@@ -114,6 +119,17 @@ for il in range(NB):
         else: raw(f'{p}.ffn_{k}_exps.weight', shp, q)
     lin(f'{p}.ffn_gate_shexp', E, FF); lin(f'{p}.ffn_up_shexp', E, FF); lin(f'{p}.ffn_down_shexp', FF, E)
 w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
+
+if MTP:     # the MTP block's logits at every position, from the trunk's residual one position earlier, and three drafts after the last token, each from the block's own residual
+    tokens = [int(t) for t in np.random.default_rng(a.seed + 1).integers(4, VOC, 26)]; tokens[9] = EOS
+    ref = R.Ref(R.Model(out)); ref.want_all = True; ref.forward(tokens); h = ref.res_after[-1]; prev = np.concatenate([np.zeros_like(h[:1]), h[:-1]])
+    logits, res = ref.mtp(tokens, prev); seq, hs, drafts = list(tokens), prev, []; own = res; last = logits
+    for _ in range(3):
+        drafts.append(int(last[-1].argmax())); seq.append(drafts[-1]); hs = np.concatenate([hs, own[-1:]]); last, own = ref.mtp(seq, hs)
+    jp = os.path.join(a.out_dir, 'qwen4exp-tiny-mtp.expected.json')
+    json.dump({'model': os.path.basename(out), 'generator': 'tools/qwen4exp-ref/make_synthetic_gguf.py --mtp', 'tokens': tokens, 'drafts': drafts, 'logits': [[round(float(v), 6) for v in r] for r in logits]},
+              open(jp, 'w', newline='\n'), separators=(',', ':'))
+    print(f'{out}: {os.path.getsize(out)} bytes; {jp}: {os.path.getsize(jp)} bytes; drafts {drafts}'); sys.exit()
 
 # ── expected values from the numpy reference ──
 tokens = [17, 301, 45, 9, EOS, 120, 121, 7, 500, 64, 64, 233]     # EOS at 4: positions 5 and 6 see it in their window

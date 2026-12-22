@@ -142,9 +142,11 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     /// a <see cref="Training.LoraRuntime"/> this generator owns; the session engine gets the adapters inserted into its graph at load
     /// (<see cref="Training.GraphAutograd.AddLora"/>), the same unmerged math. Null = the base model.</param>
     /// <param name="expertCacheBytes">Mixture-of-experts models: device memory for the routed experts, see <see cref="InferenceSession.CreateFromGGUFStreamAsync"/>.</param>
+    /// <param name="drafts">Load the model's own block for speculative decoding when it has one (Qwen4's MTP block; about 550 MB more host memory there) and use it for greedy generation: the same tokens, sooner,
+    /// see <see cref="UseDrafts"/>. Not together with <paramref name="lora"/>: the block does not know the adapter.</param>
     public static async Task<GgufGenerator> CreateAsync(Accelerator accelerator, Stream gguf, int maxSeqLen = 4096, GGUFModel? model = null,
         Action<string, int>? onProgress = null, GgufEngine engine = GgufEngine.Auto, bool ownsStream = false, CancellationToken ct = default,
-        Training.LoraAdapterSet? lora = null, long? expertCacheBytes = null)
+        Training.LoraAdapterSet? lora = null, long? expertCacheBytes = null, bool drafts = false)
     {
         if (!gguf.CanSeek) throw new ArgumentException("GgufGenerator.CreateAsync requires a seekable stream.", nameof(gguf));
         if (model == null)
@@ -168,7 +170,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
             if (engine == GgufEngine.BatchDecoder) throw new NotSupportedException("GgufEngine.BatchDecoder: " + reason);
         }
         gguf.Seek(0, SeekOrigin.Begin);
-        var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, gguf, onProgress, ct, parsedHeader: model, expertCacheBytes: expertCacheBytes, lastPositionLogits: true, contextTokens: maxSeqLen,
+        var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, gguf, onProgress, ct, parsedHeader: model, expertCacheBytes: expertCacheBytes, lastPositionLogits: true, withMtp: drafts && lora == null, contextTokens: maxSeqLen,
             graphTransform: lora == null ? null : (graph, weights) => Training.GraphAutograd.AddLora(graph, weights, lora.GgufTargets, lora.Rank, lora.Alpha * lora.Strength, lora.Tensors))
             .ConfigureAwait(false);
         return new GgufGenerator(session, accelerator, model, maxSeqLen) { _ownedSession = session, _ownedStream = ownsStream ? gguf : null, EngineReason = reason };
@@ -260,6 +262,18 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
         if (conv == null || conv.NumLayers == 0) return P;   // no conv state (qwen/gemma): reuse is valid
         return P == conv.StatePos ? P : 0;
     }
+
+    /// <summary>
+    /// Greedy generation uses the model's own drafts when they were loaded (<see cref="CreateAsync"/>, drafts: true). The tokens are those of plain greedy decoding. Qwen4-35B-A3B on an RTX 2060, five texts:
+    /// 42.5 -> 38.3 ms a token, code 44.8 -> 36.0. Sampling and a repetition penalty decode one token at a time.
+    /// </summary>
+    public bool UseDrafts { get; set; } = true;
+
+    /// <summary>Tests: settings of the next answers' rounds.</summary>
+    internal Action<InferenceSession.MtpRounds>? ConfigureRounds { get; set; }
+
+    /// <summary>The last answer's steps with drafts, the tokens drafted for them, and how many were right; null when it was decoded one token at a time.</summary>
+    public (int Steps, int Drafted, int Right)? LastDrafts { get; private set; }
 
     /// <summary>Last request's reused-prefix length P (0 = no reuse / full prefill). Diagnostic for tests.</summary>
     public int LastReusedPrefix { get; private set; }
@@ -417,9 +431,36 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
         double firstTokenMs = -1;   // Stats: when step 0's token was known on the host (after its readback: the GPU work is done)
         int prefilled = stepIds.Length;
 
+        // Greedy generation with the model's own drafts (UseDrafts): the prompt runs through the MTP block as well, then rounds of drafts and checks give one to a few tokens each.
+        bool drafting = UseDrafts && _session.HasMtp && config?.Strategy is not ("top_k" or "top_p") && !(config?.RepetitionPenalty is float penalty && penalty != 1.0f);
+        InferenceSession.MtpRounds? rounds = null;
+        var ahead = new Queue<int>(); int used = 1;      // tokens of the last round that are not taken yet, and how many are (Begin's token counts as one)
+        LastDrafts = null;
+
+        // One more token of the answer. False: it ends the turn.
+        async Task<bool> TakeAsync(int next)
+        {
+            if (firstTokenMs < 0) firstTokenMs = clock.Elapsed.TotalMilliseconds;
+            // Stop tokens (EOS + caller list) end the turn WITHOUT contributing text.
+            if (next == _eosId) { stop = StopReason.Eos; stopTokenId = next; return false; }
+            if (stopTokenIds != null && stopTokenIds.Contains(next)) { stop = StopReason.StopToken; stopTokenId = next; return false; }
+            generated.Add(next);
+            // the text: a stop string cuts it at its first match and ends the turn; what cannot still start one is streamed
+            if (!await text.PushAsync(next)) { stop = StopReason.StopString; return false; }
+            return true;
+        }
+
         for (int step = 0; step < maxNew; step++)
         {
             if (ct.IsCancellationRequested) { stop = StopReason.Cancelled; break; }
+
+            if (rounds != null)
+            {
+                if (ahead.Count == 0) { foreach (int t in await rounds.NextAsync()) ahead.Enqueue(t); used = 0; }
+                used++;
+                if (!await TakeAsync(ahead.Dequeue())) break;
+                continue;
+            }
 
             IReadOnlyDictionary<string, Tensor>? outputs;
             int? fastToken = null;        // greedy single-fence replay token (skips the logits section)
@@ -499,8 +540,13 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
                 async Task<IReadOnlyDictionary<string, Tensor>> RunDirectAsync()
                 {
                     var idView = UploadInputIds(stepIds);
-                    return await _session.RunDecodeStepAsync(new Dictionary<string, Tensor>
-                    { ["input_ids"] = new Tensor(idView, new[] { 1, stepIds.Length }, "input_ids") });
+                    _session.MtpFollows = drafting;
+                    try
+                    {
+                        return await _session.RunDecodeStepAsync(new Dictionary<string, Tensor>
+                        { ["input_ids"] = new Tensor(idView, new[] { 1, stepIds.Length }, "input_ids") });
+                    }
+                    finally { _session.MtpFollows = false; }
                 }
 
             written += stepIds.Length;   // this step ran: its tokens are now in the K/V cache
@@ -567,21 +613,21 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
             }
             }   // end !fastToken (logits path)
 
-            if (firstTokenMs < 0) firstTokenMs = clock.Elapsed.TotalMilliseconds;
-            // Stop tokens (EOS + caller list) end the turn WITHOUT contributing text.
-            if (next == _eosId) { stop = StopReason.Eos; stopTokenId = next; break; }
-            if (stopTokenIds != null && stopTokenIds.Contains(next)) { stop = StopReason.StopToken; stopTokenId = next; break; }
-
-            generated.Add(next);
-            // the text: a stop string cuts it at its first match and ends the turn; what cannot still start one is streamed
-            if (!await text.PushAsync(next)) { stop = StopReason.StopString; break; }
+            if (!await TakeAsync(next)) break;
 
             stepIds = new[] { next }; // incremental decode: after the prefill, feed only the new token
+            if (drafting && _session.MtpReady) { rounds = new InferenceSession.MtpRounds(_session); ConfigureRounds?.Invoke(rounds); rounds.Begin(next); }
             }
             // _inputIdsBuf / _logitsReadBuf are instance-owned — disposed in Dispose(), never per-token
         }
 
         double totalMs = clock.Elapsed.TotalMilliseconds;
+        if (rounds != null)
+        {
+            LastDrafts = (rounds.Steps, rounds.Drafted, rounds.Right);
+            await rounds.FinishAsync(used);        // what the last round ran beyond the end is taken back
+            written = _session.DecodePastLen;
+        }
         // Flush the detokenizer + any held-back safe tail (a no-op after a stop string).
         await text.FinishAsync();
 

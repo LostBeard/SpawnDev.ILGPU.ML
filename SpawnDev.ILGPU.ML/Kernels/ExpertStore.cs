@@ -129,17 +129,17 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     /// <summary>
     /// A store with the quantized expert tensors of <paramref name="graph"/>'s MoE nodes declared (the n-th node is block n), or null when the experts stay
     /// in device memory whole. <paramref name="cacheBytes"/>: 0 = always whole; a size = always a pool of that size; null = a pool only when the device
-    /// reports its free memory and the whole model with <see cref="ReserveBytes"/> for <paramref name="contextTokens"/> does not fit in it. The loader fills the tensors, then calls
+    /// reports its free memory and the whole model with <see cref="ReserveBytes"/> for <paramref name="contextTokens"/> does not fit in it. <paramref name="besides"/>: more to keep free, for what else runs with the model. The loader fills the tensors, then calls
     /// <see cref="OpenFor"/>.
     /// </summary>
-    public static ExpertStore? ForModel(Accelerator accelerator, ModelGraph graph, GGUFModel model, IReadOnlyDictionary<string, GGUFQuantizedWeight> quantized, long? cacheBytes, int contextTokens = 4096, KVCachePrecision kv = KVCachePrecision.BF16)
+    public static ExpertStore? ForModel(Accelerator accelerator, ModelGraph graph, GGUFModel model, IReadOnlyDictionary<string, GGUFQuantizedWeight> quantized, long? cacheBytes, int contextTokens = 4096, KVCachePrecision kv = KVCachePrecision.BF16, long besides = 0)
     {
         if (cacheBytes == 0) return null;
         var nodes = graph.Nodes.Where(n => n.OpType == "MoE").ToArray();
         if (nodes.Length == 0) return null;
         var tensors = model.Tensors.ToDictionary(t => t.Name);
         long SizeOf(GGUFTensorInfo t) => GGMLTypes.TypeSize(t.Type, model.GetTensorElementCount(t));
-        long reserve = ReserveBytes(accelerator, graph, model, contextTokens, kv, out long kvBytes);
+        long reserve = ReserveBytes(accelerator, graph, model, contextTokens, kv, out long kvBytes) + besides;
         if (cacheBytes == null)
         {
             if (!accelerator.TryGetFreeMemory(out long free)) return null;

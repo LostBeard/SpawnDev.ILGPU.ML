@@ -72,6 +72,7 @@ public sealed class RecurrentStateCache : IDisposable
     {
         StatePos = pastLen + seq;
         if (!_hist.TryGetValue((layer, slot), out var h) || h.Rows <= 0) return;
+        Keep(layer, slot, h.Active.View, seq, (rows, inputs) => Push(layer, slot, inputs[0], rows, pastLen), (x, h.Width));
         long w = h.Width, all = h.Rows * w, add = seq * w;
         if (seq >= h.Rows) { h.Active.View.CopyFrom(x.SubView(add - all, all)); return; }
         // Shift the kept rows down through Scratch (a buffer cannot be copied onto itself), then append x. FIXED bindings,
@@ -80,6 +81,59 @@ public sealed class RecurrentStateCache : IDisposable
         h.Scratch.View.SubView(0, keep).CopyFrom(h.Active.View.SubView(add, keep));
         h.Active.View.SubView(0, keep).CopyFrom(h.Scratch.View.SubView(0, keep));
         h.Active.View.SubView(keep, add).CopyFrom(x.SubView(0, add));
+    }
+
+    // ---- a step of a few tokens of which only the first may count (speculative decoding) ----
+    private sealed class Kept
+    {
+        public MemoryBuffer1D<float, Stride1D.Dense>? Before;
+        public MemoryBuffer1D<float, Stride1D.Dense>?[] Inputs = Array.Empty<MemoryBuffer1D<float, Stride1D.Dense>?>();   // a buffer each: WebGPU binds no buffer twice in one kernel
+        public ArrayView1D<float, Stride1D.Dense> State;
+        public ArrayView1D<float, Stride1D.Dense>[] Rows = Array.Empty<ArrayView1D<float, Stride1D.Dense>>();
+        public Action<int, ArrayView1D<float, Stride1D.Dense>[]> Replay = null!;
+    }
+    private readonly Dictionary<(int Layer, int Slot), Kept> _kept = new();
+    private readonly List<(int Layer, int Slot)> _keptNow = new();
+    private int _keepSeq;
+    internal const int SlotScan = 3;
+
+    /// <summary>The next run may be taken back in part: every state it changes keeps what it was and the rows it changes with, until <see cref="TakeBack"/> or the next call.</summary>
+    internal void KeepNextStep(int seq) { _keepSeq = seq; _keptNow.Clear(); }
+
+    /// <summary>
+    /// Called before a state is changed by <paramref name="seq"/> rows: copies the state and the rows (<paramref name="inputs"/>: rows x width) when the step is one to keep. <paramref name="replay"/> changes the
+    /// state by the first n of the copied rows, the way the step does with all of them.
+    /// </summary>
+    internal void Keep(int layer, int slot, ArrayView1D<float, Stride1D.Dense> state, int seq, Action<int, ArrayView1D<float, Stride1D.Dense>[]> replay, params (ArrayView1D<float, Stride1D.Dense> Rows, long Width)[] inputs)
+    {
+        if (_keepSeq != seq) return;
+        if (!_kept.TryGetValue((layer, slot), out var k)) _kept[(layer, slot)] = k = new Kept();
+        if (k.Before == null || k.Before.Length < state.Length) { k.Before?.Dispose(); k.Before = _accelerator.Allocate1D<float>(state.Length); }
+        if (k.Inputs.Length != inputs.Length) k.Inputs = new MemoryBuffer1D<float, Stride1D.Dense>?[inputs.Length];
+        k.Before.View.SubView(0, state.Length).CopyFrom(state);
+        k.State = state; k.Replay = replay; k.Rows = new ArrayView1D<float, Stride1D.Dense>[inputs.Length];
+        for (int i = 0; i < inputs.Length; i++)
+        {
+            long n = seq * inputs[i].Width;
+            if (k.Inputs[i] is not { } b || b.Length < n) { k.Inputs[i]?.Dispose(); k.Inputs[i] = b = _accelerator.Allocate1D<float>(n); }
+            k.Rows[i] = b.View.SubView(0, n); k.Rows[i].CopyFrom(inputs[i].Rows.SubView(0, n));
+        }
+        _keptNow.Add((layer, slot));
+    }
+
+    /// <summary>The state after only the first <paramref name="rows"/> tokens of the step that <see cref="KeepNextStep"/> announced, which began at <paramref name="pastLen"/>.</summary>
+    internal void TakeBack(int rows, int pastLen)
+    {
+        int seq = _keepSeq; _keepSeq = 0;      // the replays below are not steps to keep
+        if (rows < 0 || rows > seq || StatePos != pastLen + seq) throw new InvalidOperationException($"{rows} tokens of a step of {seq} at {pastLen}: the state is at {StatePos}.");
+        if (rows < seq)
+            foreach (var key in _keptNow)
+            {
+                var k = _kept[key];
+                k.State.CopyFrom(k.Before!.View.SubView(0, k.State.Length));
+                if (rows > 0) k.Replay(rows, k.Rows);
+            }
+        _keptNow.Clear(); StatePos = pastLen + rows;
     }
 
     /// <summary>The persistent scan state of a Gated DeltaNet block (updated in place by the scan kernel).</summary>
@@ -173,6 +227,8 @@ public sealed class RecurrentStateCache : IDisposable
         foreach (var b in _scan.Values) b.Dispose();
         foreach (var b in _blockKeys.Values) b.Dispose();
         foreach (var b in _retired) b.Dispose();
+        foreach (var k in _kept.Values) { k.Before?.Dispose(); foreach (var b in k.Inputs) b?.Dispose(); }
+        _kept.Clear(); _keptNow.Clear(); _keepSeq = 0;
         _retired.Clear(); _hist.Clear(); _scan.Clear(); _blockKeys.Clear(); StatePos = 0;
     }
 }

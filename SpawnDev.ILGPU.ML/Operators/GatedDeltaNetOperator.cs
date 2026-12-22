@@ -82,6 +82,14 @@ public sealed class GatedDeltaNetOperator(OperatorRegistry reg) : IOnnxOperator
             ops.L2NormHeads(q.Data, seq * numKHeads, headKDim);
             ops.L2NormHeads(k.Data, seq * numKHeads, headKDim);
             // delta-rule scan (gates g/beta folded in from a,b,ssm_a,ssm_dt).
+            if (stateful)
+                cache!.Keep(layer, Kernels.RecurrentStateCache.SlotScan, stateView.SubView(0, stateElems), seq, (rows, kept) =>
+                {
+                    // the state only: what the scan puts out for these rows has been used already
+                    var unread = ctx.Pool.Rent(new[] { 1, rows, vDim }, "gdn_scan_again");
+                    scan.Forward(kept[0], kept[1], kept[2], kept[3], kept[4], ssmA.Data, ssmDt.Data, unread.Data, stateView, rows, numKHeads, headKDim, numVHeads, headVDim);
+                    ctx.Pool.Return(unread);
+                }, (q.Data, qDim), (k.Data, kDim), (v.Data, vDim), (a.Data, a.ElementCount / seq), (b.Data, b.ElementCount / seq));
             scan.Forward(q.Data, k.Data, v.Data, a.Data, b.Data, ssmA.Data, ssmDt.Data,
                 scanOut.Data, stateView, seq, numKHeads, headKDim, numVHeads, headVDim);
             // gated RMSNorm: rmsnorm(scan_head, ssm_norm) * silu(z_head).

@@ -75,7 +75,11 @@ public sealed class BlockSelectOperator(OperatorRegistry reg) : IOnnxOperator, I
                 reg.RoPE.Apply(normed.Data, rotated.Data, fresh, width, done, ropeBase, rotary, interleaved: false, rowsPerPosition: 1, perBlock.View);
                 reg.SparseAttention.Store(rotated.Data, keys, done, fresh, width);
             }
-            if (cache != null) { reg.SparseAttention.Carry(x.Data, sum, seq, past, ratio, n); cache.Advance(past, seq); }
+            if (cache != null)
+            {
+                cache.Keep(layer, RecurrentStateCache.SlotBlockInput, sum.SubView(0, n), seq, (rows, kept) => reg.SparseAttention.Carry(kept[0], sum, rows, past, ratio, n), (x.Data, n));
+                reg.SparseAttention.Carry(x.Data, sum, seq, past, ratio, n); cache.Advance(past, seq);
+            }
             if (NeedsSelection(past + seq, ratio, budget))
             {
                 var q = Rent("qsa_q", seq * heads, width); var qRotated = Rent("qsa_q_rotated", seq * heads, width);

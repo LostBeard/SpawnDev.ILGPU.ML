@@ -2745,7 +2745,9 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         double _wlQuantMs = 0, _wlLowPMs = 0, _wlHostMs = 0, _wlTransposeMs = 0;
         var _wlHostWorst = new List<(string Name, long Bytes, double Ms)>();
         int _wlTotal = cpuWeightsAll.Count, _wlLastPct = -1;
-        experts = Kernels.ExpertStore.ForModel(accelerator, loadedGraph, ggufModel, quantizedWeightsTyped, expertCacheBytes, contextTokens, kvPrecision);
+        // with the MTP block: its own K/V store, and the trunk's residual of the parts of a prompt that run together
+        long besides = !withMtp ? 0 : MtpBlock.DeviceBytes(ggufModel, contextTokens, kvPrecision);
+        experts = Kernels.ExpertStore.ForModel(accelerator, loadedGraph, ggufModel, quantizedWeightsTyped, expertCacheBytes, contextTokens, kvPrecision, besides);
 
         foreach (var (name, data) in cpuWeightsAll)
         {
@@ -2903,7 +2905,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         session._denseAttentionLimit = GGUF.GGUFGraphBuilder.DenseAttentionLimit(ggufModel);
         session._lastPositionLogits = lastPositionLogits ?? GGUF.GGUFGraphBuilder.EnableLastPositionLogits;
         if (graph.Nodes.Any(n => n.OpType == "MoE")) session.PromptChunk = Kernels.ExpertStore.PromptChunk;
-        if (mtpGraph != null) session._mtp = new MtpBlock(mtpGraph, cpuWeightsAll, ggufModel);
+        if (mtpGraph != null) session._mtp = new MtpBlock(mtpGraph, graph, cpuWeightsAll, ggufModel);
         return session;
         }
         catch
@@ -3585,7 +3587,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     }
 
     /// <summary>Reset the decode cursor to begin a fresh sequence (reuses the cache allocation).</summary>
-    public void ResetGGUFDecode() { DecodePastLen = 0; ContextWarning = null; _convStateCache?.Reset(); _recurrentState?.Reset(); _mtp?.State?.Reset(); }
+    public void ResetGGUFDecode() { DecodePastLen = 0; ContextWarning = null; _convStateCache?.Reset(); _recurrentState?.Reset(); if (_mtp != null) { _mtp.State?.Reset(); _mtp.Upto = 0; } }
 
     /// <summary>Set the decode cursor to <paramref name="p"/> WITHOUT clearing the KV-cache contents — the
     /// prefix-cache reuse path. When tokens 0..p-1 already hold the bit-identical K/V from a previous request
@@ -3664,6 +3666,16 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     /// </summary>
     private async Task<Dictionary<string, Tensor>> RunPartsTogetherAsync(Dictionary<string, Tensor>[] parts, bool again)
     {
+        if (!MtpFollows || _mtp == null || !OutputsLiveUntilNextRun) return await RunPartsTogetherAsync(parts, again, null);
+        // the MTP block goes over the parts when none of their runs is paused any more
+        var residuals = new List<(Tensor Ids, Tensor Residual, int Past)>();
+        var result = await RunPartsTogetherAsync(parts, again, residuals);
+        foreach (var (ids, h, past) in residuals) await FollowMtpAsync(ids, h, past).ConfigureAwait(false);
+        return result;
+    }
+
+    private async Task<Dictionary<string, Tensor>> RunPartsTogetherAsync(Dictionary<string, Tensor>[] parts, bool again, List<(Tensor Ids, Tensor Residual, int Past)>? residuals)
+    {
         int start = DecodePastLen, total = parts.Sum(StepLength), node = GraphExecutor.CurrentRunNodeIndex; string? op = GraphExecutor.CurrentRunOpType;
         var runs = new List<PausedRun>(); BufferPool? pool = null; List<MemoryBuffer1D<float, Stride1D.Dense>>? sink = null;
         try
@@ -3687,6 +3699,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                     AfterRun(run.Exec, result);
                     LastExecutorBufferCount = run.Exec.AllocatedBufferCount;
                     DecodePastLen = run.Past + length;
+                    residuals?.Add((run.Inputs["input_ids"], result[TrunkResidualName!], run.Past));
                     if (p == runs.Count - 1) return result;
                     if (!OutputsLiveUntilNextRun) run.Exec.ReturnOutputs(result.Values);      // nobody reads these logits
                 }
@@ -3741,6 +3754,14 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     }
 
     private async Task<Dictionary<string, Tensor>> RunDecodePartAsync(Dictionary<string, Tensor> inputs)
+    {
+        int past = DecodePastLen;
+        var outputs = await RunDecodePartAloneAsync(inputs);
+        if (MtpFollows && _mtp != null) await FollowMtpAsync(inputs["input_ids"], outputs[TrunkResidualName!], past).ConfigureAwait(false);
+        return outputs;
+    }
+
+    private async Task<Dictionary<string, Tensor>> RunDecodePartAloneAsync(Dictionary<string, Tensor> inputs)
     {
         inputs = await TakePinInputsAsync(inputs);
         var exec = ResolveExecutor(inputs);
