@@ -61,8 +61,19 @@ base 1e7; IMROPE sections [11,11,10,0], for text all sections carry the token po
 attention, scale 1/16. out * sigmoid(gate) -> attn_output [4096->2048].
 QSA indexer (`blk.N.indexer.*`, compress ratio 4, top_k 2048): scores blocks of 4 cells and attends the top
 512 blocks plus the incomplete tail. While the context has <= 512 complete blocks every block is kept
-(llama.cpp's all-fit path) = plain dense attention. Dense is exact to about 2048 tokens; past that the
-indexer is REQUIRED (not built yet).
+(llama.cpp's all-fit path) = plain dense attention. Dense is exact to 2,051 tokens; past that the indexer is
+REQUIRED (being built, 2026-12-22; until then `InferenceSession.ContextWarning` says so).
+```
+raw_t   = indexer.k_proj @ x_t                         [128], x = the attention block's input
+key_b   = rope(rmsnorm(mean of raw over 4b..4b+3) * indexer.k_norm, position 4b)       64 rotated dims, base as the attention's
+q_t     = rope(rmsnorm(indexer.q_proj @ x_t, per head) * indexer.q_norm, position t)   [4 heads, 128]
+score   = sum over the heads of max(0, q . key_b) / sqrt(128)
+```
+Position t sees the (t + 1) // 4 blocks that end at or before it, keeps the 512 best (equal scores: the lower block, llama.cpp cmp_top_k), and
+always attends its last (t + 1) % 4 positions. PROVEN against llama.cpp (CPU, no flash attention), largest log-probability difference in its top 20:
+real blocks 0, 1, 3 as F32: 1.4e-4 at 3,000 tokens (2.4e-2 when everything is attended), 3.8e-4 at 2,600 (5.0e-3), 3e-5 at 1,900 (below the limit);
+the tiny model with a budget of two blocks, every length from 11 to 30: at most 0.005 (its CPU path quantizes activations), 0.014-0.064 without the
+selection from 12 on. Fixtures: `make_qsa_fixture.py` (logits and lists), `make_qsa_attention_fixture.py` (the attention step alone).
 
 ### FFN = MoE + shared expert (no biases anywhere)
 ```
@@ -144,7 +155,10 @@ OPEN, in this order:
    Split models through the hub: done (`IModelSource.OpenGgufAsync`, `Hub/GgufModelSource.cs`).
 4. Full model: needs Tuvok's expert residency (Plans/qwen4exp-expert-residency-2026-12-21.md). Then 50 greedy tokens vs llama.cpp
    top-1, and a DECODE routing trace [T,40,8] int16 for Tuvok.
-5. Later: Q5_K tensor-core GEMM, QSA indexer (context past ~2K), MTP / dflash, vision.
+5. QSA (context past 2,051 tokens): block keys, scores and lists are Lore's (`Kernels/SparseAttentionKernels.cs`), the attention over a list Tuvok's
+   (FusedAttention input [rows, budget], ascending block numbers, only the first min(budget, (p + 1) / block) of a row are defined). State between steps:
+   the finished keys by block, 128 values each = 1.3 KB a token over 10 layers as fp32 (160 MB at 128K tokens), and the last 3 raw keys (in snapshots).
+6. Later: MTP / dflash, vision.
 
 Oracle recipe (NV1080): llama-server is `C:\Users\TJ\.unsloth\llama.cpp\build\bin\Release\llama-server.exe`
 (`--device none -ngl 0 --flash-attn off --spec-type none --no-mmproj-auto`, `/completion` with `n_probs`); it never

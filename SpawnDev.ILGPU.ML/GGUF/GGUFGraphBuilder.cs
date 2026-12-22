@@ -706,6 +706,21 @@ public static class GGUFGraphBuilder
             ? (int)model.GetMetadataInt($"{model.Architecture}.nextn_predict_layers", 0) : 0);
 
     /// <summary>
+    /// The longest context, in tokens, for which attending every position is what the model does; <see cref="int.MaxValue"/> for a model without sparse
+    /// attention. Qwen4 scores blocks of compress_ratio positions and keeps the best indexer.top_k / compress_ratio of them plus the incomplete tail, so up
+    /// to that many complete blocks nothing is dropped (2,051 tokens at top_k 2048, ratio 4). The selection is not built yet: past this length the output differs from the model's.
+    /// </summary>
+    public static int DenseAttentionLimit(GGUFModel model)
+    {
+        long topK = model.GetMetadataInt($"{model.Architecture}.attention.indexer.top_k");
+        if (topK <= 0) return int.MaxValue;
+        long ratio = 1;
+        if (model.Metadata.TryGetValue($"{model.Architecture}.attention.compress_ratios", out var v) && v is Array ratios)
+            foreach (var r in ratios) ratio = Math.Max(ratio, Convert.ToInt64(r));
+        return (int)Math.Min(int.MaxValue, (topK / ratio + 1) * ratio - 1);
+    }
+
+    /// <summary>
     /// The per-block K/V geometry a <see cref="Kernels.GGUFDecodeKVCache"/> for this model needs: one entry per trunk block, 0 heads for
     /// a block that keeps no K/V (short conv, Gated DeltaNet), so the cache allocates nothing for it. In Qwen4 that is 30 of 40 blocks:
     /// 8 MB each at 4096 tokens (bf16), which a 12 GB card needs for its experts.

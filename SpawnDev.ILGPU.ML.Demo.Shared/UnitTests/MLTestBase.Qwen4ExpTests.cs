@@ -23,6 +23,57 @@ public abstract partial class MLTestBase
         return (gguf, JsonDocument.Parse(json).RootElement);
     }
 
+    /// <summary>The tiny model with another sparse-attention budget (attention.indexer.top_k, 2048 in the file): 8 keeps two blocks of 4, so 12 tokens already need the selection.</summary>
+    private static byte[] Qwen4WithTopK(byte[] gguf, uint topK)
+    {
+        var key = System.Text.Encoding.UTF8.GetBytes("qwen4exp.attention.indexer.top_k");
+        int at = gguf.AsSpan().IndexOf(key) + key.Length;                                   // then the value's type (4 = uint32) and the value
+        if (at < key.Length || BitConverter.ToUInt32(gguf, at) != 4 || BitConverter.ToUInt32(gguf, at + 4) != 2048) throw new Exception("qwen4exp-tiny.gguf: indexer.top_k is not where it was");
+        var copy = (byte[])gguf.Clone();
+        BitConverter.TryWriteBytes(copy.AsSpan(at + 4), topK);
+        return copy;
+    }
+
+    /// <summary>Until the sparse attention is built, a context past the length where it starts must say so, once, whether it is reached step by step or in one pass; below it nothing is said.</summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Qwen4Exp_ContextPastTheDenseLimit_Warns() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator);
+        using var _simt = PinSimtGemm();
+        var (file, expected) = await LoadQwen4Tiny();
+        var bytes = Qwen4WithTopK(file, 8);
+        var tokens = expected.GetProperty("tokens").EnumerateArray().Select(t => (float)t.GetInt32()).ToArray();
+        int vocab = Qwen4Logits(expected)[0].Length;
+        foreach (var (model, want) in new[] { (file, 2051), (bytes, 11) })
+        {
+            int limit = SpawnDev.ILGPU.ML.GGUF.GGUFGraphBuilder.DenseAttentionLimit(SpawnDev.ILGPU.ML.GGUF.GGUFParser.Parse(model));
+            if (limit != want) throw new Exception($"the dense limit is {limit}, expected {want}");
+        }
+        using (var session = InferenceSession.CreateFromGGUF(accelerator, bytes))
+        {
+            using var kv = Qwen4KvCache(accelerator, bytes, 64);
+            session.EnableGGUFDecode(kv);
+            try
+            {
+                await Qwen4DecodeStep(accelerator, session, tokens[..5], vocab);
+                for (int pos = 5; pos < 11; pos++) await Qwen4DecodeStep(accelerator, session, new[] { tokens[pos] }, vocab);
+                if (session.ContextWarning != null) throw new Exception($"11 tokens are within the limit: {session.ContextWarning}");
+                await Qwen4DecodeStep(accelerator, session, new[] { tokens[11] }, vocab);
+                if (session.ContextWarning?.Contains("passed 11 tokens") != true) throw new Exception($"no warning at 12 tokens: {session.ContextWarning ?? "null"}");
+            }
+            finally { session.DisableGGUFDecode(); }
+        }
+        foreach (var (model, warns, streamed) in new[] { (bytes, true, false), (file, false, false), (bytes, true, true), (file, false, true) })
+        {
+            using var stream = new MemoryStream(model);
+            using var session = streamed ? await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream) : InferenceSession.CreateFromGGUF(accelerator, model);
+            using var input = accelerator.Allocate1D(tokens);
+            await session.RunAsync(new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(input.View, new[] { 1, tokens.Length }, "input_ids") });
+            await accelerator.SynchronizeAsync();
+            if (session.ContextWarning != null != warns) throw new Exception($"one pass over 12 tokens, {(streamed ? "streamed" : "from bytes")}: {(warns ? "no warning" : session.ContextWarning)}");
+        }
+    });
+
     private static float[][] Qwen4Logits(JsonElement expected)
         => expected.GetProperty("logits").EnumerateArray().Select(r => r.EnumerateArray().Select(v => v.GetSingle()).ToArray()).ToArray();
 
