@@ -147,6 +147,88 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// The rows of several experts in one launch (<see cref="FusedDequantMatMul.ForwardExpertRows"/>), called directly for each of the plan's three matrices: every
+    /// supported type, on the tensor cores both generations. The tensor cores round the rows and the unpacked weights to 16 bits, and so does the reference; with the
+    /// rows given exactly nothing else can round differently, so the limit needs no allowance (MoE_PromptRows_QuantizedExperts_MatchReference, where the activations come
+    /// from the device, needs one). An expert has more rows than a tile, one a single row, one none; the outputs do not fill the last tile; the values around
+    /// the output must stay as they were.
+    /// </summary>
+    [TestMethod(Timeout = 600000)]
+    public async Task FusedDequantMatMul_ExpertRows_MatchOracle() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm || accelerator.MaxGroupSize.X < 256)
+            throw new UnsupportedTestException("the grouped launch needs shared memory and groups of 256 threads");
+        bool sm80 = CudaCaps.TensorCores(accelerator), cores = sm80 || CudaCaps.TuringTensorCores(accelerator), forceSaved = FusedDequantMatMul.ForceSm75Mma;
+        const int N = 136, Experts = 4, Matrices = 3 * Experts, Before = 7, Ints = FusedDequantMatMul.ExpertTileInts;
+        const float Untouched = -777f;
+        static int Slot(int posAt, int expert) => (posAt * Experts + expert) * 7 % Matrices;      // the matrices lie in the buffer in no useful order
+        var report = new List<string>();
+        try
+        {
+            foreach (var type in new[] { GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K, GGMLType.Q8_0, GGMLType.Q4_0, GGMLType.Q4_1, GGMLType.Q5_0, GGMLType.MXFP4, GGMLType.IQ4_NL })
+            {
+                bool mma = cores && type is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K;
+                int K = mma ? 512 : 256;
+                var rng = new Random(1200 + (int)type);
+                long matrix = (long)RowBytes(type, K) * N;
+                var blocks = MakeBlocks(type, Matrices * N * K, rng);
+                var file = new byte[16 + blocks.Length]; blocks.CopyTo(file, 16);                 // the first matrix does not start at 0
+                float Round(float v) => mma ? (float)(System.Half)v : v;
+                var w = ReferenceDequant(type, blocks, Matrices * N * K).Select(Round).ToArray();
+                using var wBuf = AllocatePadded(accelerator, file);
+                foreach (bool turing in mma && sm80 ? new[] { false, true } : new[] { !sm80 })
+                {
+                    FusedDequantMatMul.ForceSm75Mma = turing;
+                    using var mm = new FusedDequantMatMul(accelerator);
+                    int tile = mm.ExpertTileRows(type, K);
+                    if (tile <= 0) throw new Exception($"{type}: no grouped launch here");
+                    var rowsOf = new[] { tile + 3, 1, 0, 9 };
+                    var expertOf = Enumerable.Range(0, Experts).SelectMany(e => Enumerable.Repeat(e, rowsOf[e])).ToArray();
+                    int M = expertOf.Length;
+                    var plan = Enumerable.Repeat(-1, Ints).ToList();                              // the plan does not start at 0 either
+                    for (int e = 0, first = 0; e < Experts; first += rowsOf[e++])
+                        for (int r = 0; r < rowsOf[e]; r += tile)
+                        {
+                            for (int p = 0; p < 3; p++) plan.Add((int)((16 + Slot(p, e) * matrix) / FusedDequantMatMul.ExpertUnit));
+                            plan.Add(first + r); plan.Add(Math.Min(tile, rowsOf[e] - r));
+                        }
+                    int tiles = plan.Count / Ints - 1;
+                    var x = Enumerable.Range(0, 4 + M * K).Select(_ => (float)(rng.NextDouble() * 2 - 1)).ToArray();
+                    var blank = Enumerable.Repeat(Untouched, Before + (M + 1) * N).ToArray();
+                    using var xBuf = accelerator.Allocate1D(x); using var planBuf = accelerator.Allocate1D(plan.ToArray()); using var outBuf = accelerator.Allocate1D<float>(blank.Length);
+                    double worst = 0;
+                    for (int posAt = 0; posAt < 3; posAt++)
+                    {
+                        outBuf.View.CopyFromCPU(blank);
+                        mm.ForwardExpertRows(xBuf.View.SubView(4, (long)M * K), wBuf.View, outBuf.View.SubView(Before, (long)M * N), planBuf.View.SubView(Ints, tiles * Ints), posAt, tiles, K, N, type);
+                        await accelerator.SynchronizeAsync();
+                        var got = await outBuf.CopyToHostAsync<float>(0, blank.Length);
+                        string what = $"{type}, matrix {posAt} ({mm.LastGemmKernel})", wanted = mma ? $"experts-mma-{type}{(turing ? "-sm75" : "")}" : $"experts-tiled-{type}";
+                        if (mm.LastGemmKernel != wanted) throw new Exception($"{what}: expected {wanted}");
+                        for (int i = 0; i < got.Length; i++)
+                            if ((i < Before || i >= Before + M * N) && got[i] != Untouched) throw new Exception($"{what}: wrote {got[i]:G7} at {i - Before}, outside the output of {M} x {N}");
+                        for (int m = 0; m < M; m++)
+                        {
+                            int at = Slot(posAt, expertOf[m]) * N * K;
+                            for (int n = 0; n < N; n++)
+                            {
+                                double sum = 0, abs = 0;
+                                for (int k = 0; k < K; k++) { double v = (double)Round(x[4 + m * K + k]) * w[at + n * K + k]; sum += v; abs += Math.Abs(v); }
+                                double err = Math.Abs(got[Before + m * N + n] - sum) / abs;
+                                if (!(err <= 1e-5)) throw new Exception($"{what}: row {m} (expert {expertOf[m]}), output {n} is {got[Before + m * N + n]:G7}, the reference gives {sum:G7} ({err:E2} of the sum of |terms|)");
+                                worst = Math.Max(worst, err);
+                            }
+                        }
+                    }
+                    report.Add($"{mm.LastGemmKernel} {worst:E1}");
+                }
+            }
+        }
+        finally { FusedDequantMatMul.ForceSm75Mma = forceSaved; }
+        Console.WriteLine("[ExpertRows] " + string.Join(", ", report));
+    });
+
+    /// <summary>
     /// One row times a matrix on the kernel whose group is laid out by the matrix's shape (<see cref="FusedDequantMatMul.ShapedRows"/>), against the reference:
     /// rows of 4, 8, 32 and 128 units, output counts that fill the last group and that leave sets of it empty, and the matrix at an offset in its buffer.
     /// WebGL and Wasm keep their own kernels; the numbers must hold there too.
