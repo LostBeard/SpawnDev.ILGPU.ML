@@ -63,6 +63,30 @@ costs only its transfer, not GPU time. Both the DMA engine and a CPU expert GEMV
 yardstick's 20 tok/s x ~670 MB = ~13 GB/s says llama.cpp's CPU MoE runs near that limit. Host traffic per token is
 (1 - hit rate) x 670 MB on either path, so the HIT RATE is the whole game on this machine.
 
+## Measured hit rates (step 1, `sim_expert_cache.py` on Lore's trace, 2026-12-21)
+
+Trace: 2,000 tokens (7 KB of MoEOperator.cs + a question), all 40 blocks, top 8. Scored on the second 1,000 tokens, so every
+policy starts warm. One trace of one prompt, and prompt text, not generated text: repeat on a decode trace once the engine runs.
+
+| Cache | LRU (all blocks) | static, chosen on the first half | decayed frequency, 32-token half-life | farthest next use (bound) |
+|---|---|---|---|---|
+| 2 GB (975 slots) | 54.4% | 50.4% | 58.9% | 75.6% |
+| 4 GB (1,950) | 72.7% | 68.7% | 76.3% | 87.5% |
+| 6 GB (2,925) | 83.7% | 80.2% | 85.6% | 93.0% |
+| 8 GB (3,900) | 90.0% | 87.1% | 91.1% | 95.9% |
+
+- **Policy: decayed frequency (half-life 32 tokens), one pool over all blocks.** It beats LRU by 1-5 points and a static choice by
+  4-9. A static top-N only looks as good as LRU when it is chosen with the whole trace in hand.
+- At 6 GB on NV1080: 46 misses a token (p95 88) = 12.3 ms of upload (p95 23.4), an 81 tok/s ceiling from transfer alone against the
+  20.2 tok/s yardstick. Transfer no longer decides; the 40 routing readbacks and the kernels do. The CPU-miss path (below) is
+  not needed for decode on these numbers.
+- 25.6 of 40 blocks have at least one miss, so a miss-free fast path covers only a third of the blocks: batch each block's
+  misses into one upload, and overlap it with that block's hits and shared expert.
+- **Prefill needs big chunks.** Distinct experts a block: 194 per 512 tokens, 213 per 1,000, 230 per 2,000. With nothing cached
+  the upload ceiling is 248 / 441 / 818 tok/s, against the yardstick's 439: a 512-token chunk cannot reach it, 2,048 can.
+  Walking 40 blocks in order through an LRU smaller than one pass evicts exactly what the next chunk needs first, so prefill
+  keeps the resident set and streams the rest through a small ring of slots.
+
 ## The alternative to measure against: compute misses on the CPU
 
 llama.cpp (and the yardstick) never uploads experts: it runs them on the CPU where they sit. For one token, an
@@ -73,7 +97,7 @@ measured hit rate leaves transfer as the bottleneck.
 
 ## Steps (each measured before the next)
 
-1. **Routing trace (decides the cache).** Selected expert ids per block per token over a real coding prompt +
+1. **DONE (above). Routing trace (decides the cache).** Selected expert ids per block per token over a real coding prompt +
    generation (~2K tokens), from Lore's numpy reference or our engine once the graph runs. Simulate LRU / LFU /
    per-block-static caches at 2, 4, 6, 8 GB: hit rate per policy and size. Also: does block k's routing predict
    block k+1's (a prefetch signal)?
