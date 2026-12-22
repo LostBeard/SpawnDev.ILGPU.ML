@@ -211,6 +211,15 @@ public sealed class SessionGraphCapture : IDisposable
         {
             _captureAttempted = true;
 
+            // 🔴 Data-dependent dispatch (MoE routing) is refused for good: a replay would run the recorded input's experts for every later input.
+            var dataDispatched = _session.DataDispatchedOperatorTypes;
+            if (dataDispatched.Length > 0)
+            {
+                CaptureStatus = $"refused: dispatches depend on data read back during the run ({string.Join(", ", dataDispatched)}); "
+                              + "a recorded plan cannot follow it";
+                return await _session.RunAsync(inputs).ConfigureAwait(false);
+            }
+
             // ⚠️ Control flow is refused HERE, for EVERY backend - not inside the CUDA path.
             //
             // If/Loop/Scan run their bodies through SubgraphRunner, which calls BuildExecutor on every

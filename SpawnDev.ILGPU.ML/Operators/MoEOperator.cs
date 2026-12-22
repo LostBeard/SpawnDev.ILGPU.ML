@@ -34,6 +34,11 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator
 {
     public string OpType => "MoE";
 
+    /// <summary>The router's top-k is read back and picks the expert slices every following dispatch binds: a recorded plan would replay the
+    /// recorded token's experts for every later token. Measured without the refusal (12-21, this readback allocated per call): a CUDA capture crashes the
+    /// process (0xC0000005), a WebGPU replay fails with a GPU validation error.</summary>
+    public bool DispatchDependsOnData => true;
+
     public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
     {
         // out has x's shape (last dim n_embd preserved).

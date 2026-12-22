@@ -138,6 +138,15 @@ public sealed class WebGPUDecodeCapture : IDisposable
     {
         var acc = session.Accelerator;
         if (acc is not WebGPUAccelerator webGpu) return null;
+        // 🔴 Data-dependent dispatch (MoE routing). The P0 / P0+1 diff below cannot see it: both probes run the SAME token, so the routing either
+        // matches (the plan then keeps this token's experts for every later token) or differs (and is fitted as if it were linear in the cursor).
+        var dataDispatched = session.DataDispatchedOperatorTypes;
+        if (dataDispatched.Length > 0)
+        {
+            Console.WriteLine($"[capture] decode capture refused: dispatches depend on data read back during the run "
+                + $"({string.Join(", ", dataDispatched)}); decoding directly.");
+            return null;
+        }
 
         int p0 = session.DecodePastLen;
         session.CacheShapeReadbacks = true;

@@ -101,11 +101,13 @@ measured hit rate leaves transfer as the bottleneck.
    generation (~2K tokens), from Lore's numpy reference or our engine once the graph runs. Simulate LRU / LFU /
    per-block-static caches at 2, 4, 6, 8 GB: hit rate per policy and size. Also: does block k's routing predict
    block k+1's (a prefetch signal)?
-2. **Transfer measurement on NV1080 (CUDA):** page-locked host -> device at 2 MB granularity, single and batched
-   (8 at once), with and without overlap of a concurrent GEMV. The number in the cost model above is a guess
-   until this runs.
-3. **ExpertStore + slot cache + `slotOf` indirection** in the MoE operator (Lore's qwen4 MoE variant reads the
-   weights through it). Tests: tiny synthetic GGUF (Lore's fixture) with a cache SMALLER than the expert count, so
+2. **DONE (above). Transfer measurement on NV1080 (CUDA):** page-locked host -> device at 2 MB granularity, single and batched
+   (8 at once), with and without overlap of a concurrent GEMV. OPEN: how much host memory Windows lets CUDA page-lock
+   (the store needs 20.5 GB of NV1080's 32).
+3. **ExpertStore + slot cache.** Built and red-checked on all lanes (12-21): `Kernels/ExpertSlotPolicy.cs` (decayed frequency, the
+   simulator's miss counts on the real trace) and `Kernels/ExpertStore.cs` (host blocks, slot pool, one upload a miss, no wait).
+   A slot is as large as the largest block's expert. NOT connected yet: the MoE operator binds `ExpertStore.View` instead of a
+   device `slotOf` table (the routing is on the host anyway), and the GGUF loader has to fill the store. Tests once it is connected: tiny synthetic GGUF (Lore's fixture) with a cache SMALLER than the expert count, so
    every forward path runs through evictions; result bit-identical to the all-resident run; red check: a stale
    `slotOf` entry must fail it.
 4. **Prefill streaming** (grouped experts per chunk, upload/compute overlap).
@@ -117,8 +119,8 @@ measured hit rate leaves transfer as the bottleneck.
 - No buffer an in-flight dispatch reads may be overwritten: a slot evicted while the previous token's MoE kernel
   still reads it is a silent wrong answer. Uploads into a slot are ordered after the last kernel that read it
   (same stream, or an event).
-- Graph capture (CUDA graphs / WebGPU decode capture) replays a FIXED plan: per-token routing changes which slots
-  are read, so the MoE node reads `slotOf` (device data), never baked offsets, and uploads happen outside the
-  captured region.
+- Graph capture (CUDA graphs / WebGPU decode capture) replays a FIXED plan, and per-token routing changes which slots are read.
+  Every capture refuses a graph with a MoE node (`IOnnxOperator.DispatchDependsOnData`, 12-21); without the refusal a CUDA
+  capture crashed the process and a WebGPU replay failed with a GPU error. Capturing the parts between the MoE nodes is open.
 - Desktop CUDA first (the only place 36 GB fits). OpenCL can follow on the same design; browsers are out of scope
   for this model.

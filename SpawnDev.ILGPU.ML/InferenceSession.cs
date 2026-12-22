@@ -149,6 +149,11 @@ public class InferenceSession : IDisposable, IDeviceSized
     /// <summary>Distinct operator types used in this model.</summary>
     public string[] OperatorTypes => _compiled.Nodes.Select(n => n.OpType).Distinct().OrderBy(s => s).ToArray();
 
+    /// <summary>Operator types in this model whose dispatches follow data read back during the run (<see cref="IOnnxOperator.DispatchDependsOnData"/>).
+    /// Not empty = no recorded plan can replay this session, so every capture refuses it.</summary>
+    public string[] DataDispatchedOperatorTypes =>
+        _compiled.Nodes.Where(n => n.Operator.DispatchDependsOnData).Select(n => n.OpType).Distinct().OrderBy(s => s).ToArray();
+
     /// <summary>Get the OpType + first output name for a node by index. Diagnostic only.</summary>
     public (string opType, string outputName) GetNodeInfo(int idx)
     {

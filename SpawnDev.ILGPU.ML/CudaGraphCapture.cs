@@ -109,6 +109,16 @@ public sealed class CudaGraphCapture : IDisposable
             return null;
         }
 
+        // 🔴 REFUSE data-dependent dispatch (MoE routing): the recorded graph would run the recorded input's experts for every later input. The
+        // operator's readback buffer is also a cuMemAlloc inside the capture window (0xC0000005, uncatchable). No caller can lift this one.
+        var dataDispatched = session.DataDispatchedOperatorTypes;
+        if (dataDispatched.Length > 0)
+        {
+            LastRefusalReason = $"dispatches depend on data read back during the run ({string.Join(", ", dataDispatched)})";
+            Console.WriteLine($"[CudaGraphCapture] {LastRefusalReason}: a recorded graph cannot follow it; running direct forward.");
+            return null;
+        }
+
         // ⚠️ REFUSE control flow. If/Loop/Scan run their bodies through SubgraphRunner, which calls
         // BuildExecutor on EVERY execution and allocates permanent buffers there - a device allocation
         // inside the capture window. That is not a catchable failure: a mid-capture cuMemAlloc is an
