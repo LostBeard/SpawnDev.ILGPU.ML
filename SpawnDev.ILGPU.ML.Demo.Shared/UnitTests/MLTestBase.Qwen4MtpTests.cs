@@ -223,7 +223,7 @@ public abstract partial class MLTestBase
         using var _simt = PinSimtGemm();
         var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
         var bytes = await http.GetByteArrayAsync("test-models/qwen4exp-tiny-mtp.gguf");
-        using var plain = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 128, ownsStream: true);
+        using var plain = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 128, ownsStream: true, drafts: false);
         using var drafted = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 128, ownsStream: true, drafts: true);
         if (plain.Session.HasMtp || !drafted.Session.HasMtp) throw new Exception("the block loads when it is asked for, and only then");
         bool few = accelerator.AcceleratorType == AcceleratorType.CPU, saved = Pipelines.GgufGenerator.EnablePrefixCache;
@@ -286,7 +286,7 @@ public abstract partial class MLTestBase
         using var _simt = PinSimtGemm();
         var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
         var bytes = await http.GetByteArrayAsync("test-models/qwen4exp-tiny-mtp.gguf");
-        using var plain = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 128, ownsStream: true);
+        using var plain = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 128, ownsStream: true, drafts: false);
         using var drafted = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 128, ownsStream: true, drafts: true);
         bool few = accelerator.AcceleratorType == AcceleratorType.CPU, saved = Pipelines.GgufGenerator.EnablePrefixCache; const int count = 24;
         var rnd = new Random(12); var prompt = Enumerable.Range(0, 14).Select(_ => rnd.Next(4, 512)).ToArray(); int right = 0, wrong = 0; var greedy = new List<int>();
@@ -311,5 +311,46 @@ public abstract partial class MLTestBase
             Console.WriteLine($"[qwen4 mtp] sampled answers with and without drafts are the same, {right} right and {wrong} wrong drafts");
         }
         finally { Pipelines.GgufGenerator.EnablePrefixCache = saved; }
+    });
+
+    /// <summary>
+    /// GgufGenerator loads and uses the block by itself only where drafts change nothing but the speed: on CUDA with the shaped kernels for several rows. True asks for it everywhere, false never gets it, and a file
+    /// without the block loads as ever. The answers are the same in all cases.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Qwen4Mtp_Drafts_OnByThemselvesOnlyWhereTokensStay() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator);
+        using var _simt = PinSimtGemm();
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        var with = await http.GetByteArrayAsync("test-models/qwen4exp-tiny-mtp.gguf"); var without = await http.GetByteArrayAsync("test-models/qwen4exp-tiny.gguf");
+        bool cuda = accelerator.AcceleratorType == AcceleratorType.Cuda, few = accelerator.AcceleratorType == AcceleratorType.CPU, saved = Kernels.FusedDequantMatMul.ShapedRows;
+        var rnd = new Random(13); var prompt = Enumerable.Range(0, 9).Select(_ => rnd.Next(4, 512)).ToArray(); int[]? want = null; int[]? wantDrawn = null;
+        try
+        {
+            foreach (var (shaped, drafts, expected) in new (bool, bool?, bool)[] { (true, false, false), (true, null, cuda), (false, null, false), (false, true, true) })
+            {
+                Kernels.FusedDequantMatMul.ShapedRows = shaped; string what = $"shaped rows {shaped}, drafts {drafts?.ToString() ?? "null"}";
+                using var gen = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(with), 64, ownsStream: true, drafts: drafts);
+                if (gen.Session.HasMtp != expected) throw new Exception($"{what}: the block is {(expected ? "not " : "")}loaded");
+                gen.ConfigureRounds = r => r.Sure = 0;       // the tiny model's block is never sure
+                async Task<int[]> Answer(string? strategy) => (await gen.GenerateAsync(prompt, new Preprocessing.GenerationConfig { MaxNewTokens = few ? 6 : 12, Strategy = strategy, TopK = 6, Seed = 5 })).GeneratedTokenIds;
+                var got = await Answer("greedy");
+                if ((gen.LastDrafts is { Drafted: > 0 }) != expected) throw new Exception($"{what}: {gen.LastDrafts?.Drafted ?? 0} drafts");
+                want ??= got; if (!got.SequenceEqual(want)) throw new Exception($"{what}: {string.Join(" ", got)}, without drafts {string.Join(" ", want)}");
+                if (few) continue;
+                var drawn = await Answer("top_k");
+                wantDrawn ??= drawn; if (!drawn.SequenceEqual(wantDrawn)) throw new Exception($"{what}, sampled: {string.Join(" ", drawn)}, without drafts {string.Join(" ", wantDrawn)}");
+            }
+            Kernels.FusedDequantMatMul.ShapedRows = true;
+            foreach (bool? drafts in new bool?[] { null, true })
+            {
+                using var none = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(without), 64, ownsStream: true, drafts: drafts);
+                if (none.Session.HasMtp) throw new Exception("a block in a file that has none");
+                if ((await none.GenerateAsync(prompt, new Preprocessing.GenerationConfig { MaxNewTokens = 3 })).GeneratedTokenIds.Length == 0 || none.LastDrafts != null) throw new Exception($"no answer from a file without the block (drafts {drafts})");
+            }
+            Console.WriteLine($"[qwen4 mtp] {accelerator.AcceleratorType}: drafts by themselves: {(cuda ? "with shaped rows only" : "never")}");
+        }
+        finally { Kernels.FusedDequantMatMul.ShapedRows = saved; }
     });
 }
