@@ -77,6 +77,52 @@ public abstract partial class MLTestBase
         finally { session.DisableGGUFDecode(); }
     });
 
+    /// <summary>A prompt in parts (InferenceSession.PromptChunk) leaves the state of the prompt in one piece behind: conv histories, scan state, n-gram memory, K/V rows, block keys and the sums of
+    /// unfinished blocks. The logits after it and of every decoded token are the reference's, with parts that cut blocks, on the model that has to choose its blocks.</summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Qwen4Exp_PromptInParts_MatchesReference() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator);
+        using var _simt = PinSimtGemm();
+        var (file, _) = await LoadQwen4Tiny();
+        var expected = JsonDocument.Parse(await GetHttpClient()!.GetStringAsync("test-models/qwen4exp-tiny-qsa.expected.json")).RootElement;
+        var bytes = Qwen4WithTopK(file, (uint)expected.GetProperty("top_k").GetInt32());
+        var tokens = expected.GetProperty("tokens").EnumerateArray().Select(t => (float)t.GetInt32()).ToArray();
+        var want = Qwen4Logits(expected);
+        var margins = expected.GetProperty("top1_margin").EnumerateArray().Select(m => m.GetSingle()).ToArray();
+        int vocab = want[0].Length, T = tokens.Length, prompt = 22; float worst = 0f;
+        using var stream = new MemoryStream(bytes);
+        using var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, lastPositionLogits: true);
+        if (session.PromptChunk != 1024) throw new Exception($"a mixture-of-experts model runs its prompts in parts of {session.PromptChunk}");
+        using var kv = Qwen4KvCache(accelerator, bytes, 64);
+        session.EnableGGUFDecode(kv);
+        async Task<float[]> Step(float[] ids)   // one row of logits, however many tokens
+        {
+            using var input = accelerator.Allocate1D(ids);
+            var o = await session.RunDecodeStepAsync(new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(input.View, new[] { 1, ids.Length }, "input_ids") });
+            var l = o.TryGetValue("logits", out var t) ? t : o.Values.First();
+            if (l.ElementCount != vocab) throw new Exception($"{l.ElementCount} logits after {ids.Length} tokens, one row has {vocab}");
+            using var read = accelerator.Allocate1D<float>(vocab);
+            await read.View.CopyFromAsync(l.Data.SubView(0, vocab));
+            await accelerator.SynchronizeAsync();
+            return await read.CopyToHostAsync<float>(0, vocab);
+        }
+        try
+        {
+            foreach (int part in new[] { int.MaxValue, 7, 11, 1 })
+            {
+                session.ResetGGUFDecode(); session.PromptChunk = part;
+                string what = $"prompt in parts of {part}";
+                var row = await Step(tokens[..prompt]);
+                if (session.DecodePastLen != prompt) throw new Exception($"{what}: the cursor is at {session.DecodePastLen}");
+                worst = MathF.Max(worst, Qwen4CompareLogits(what, prompt - 1, row, want[prompt - 1], margins[prompt - 1]));
+                for (int pos = prompt; pos < T; pos++) worst = MathF.Max(worst, Qwen4CompareLogits(what, pos, await Step(new[] { tokens[pos] }), want[pos], margins[pos]));
+            }
+            Console.WriteLine($"[qwen4exp parts] a prompt of {prompt} in parts of 7, 11 and 1 and in one piece, largest error {worst:G3}");
+        }
+        finally { session.DisableGGUFDecode(); }
+    });
+
     /// <summary>A model whose sparse attention is not built must say so, once a sequence, when its context passes the length where that starts; below it nothing is said. Here: the tiny model
     /// with its block keys' projection renamed, so the builder cannot find it.</summary>
     [TestMethod(Timeout = 300000)]
@@ -330,24 +376,32 @@ public abstract partial class MLTestBase
     public async Task Qwen4Exp_ExpertCache_FollowsTheFreeMemory() => await RunTest(async accelerator =>
     {
         var (bytes, _) = await LoadQwen4Tiny();
-        long slot, rest;
+        long slot, rest, reserve, reserveLong; const int Long = 1 << 20;
         using (var stream = new MemoryStream(bytes))   // the in-memory loader keeps its transpose temporaries in a browser
         using (var probe = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, expertCacheBytes: 1 << 28))
         {
             await accelerator.SynchronizeAsync();
-            slot = probe.Experts!.SlotBytes; rest = probe.DeviceBytes - probe.Experts.DeviceBytes;
+            slot = probe.Experts!.SlotBytes; rest = probe.DeviceBytes - probe.Experts.DeviceBytes; reserve = probe.Experts.Reserve;
         }
+        using (var stream = new MemoryStream(bytes))
+        using (var probe = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, expertCacheBytes: 1 << 28, contextTokens: Long)) reserveLong = probe.Experts!.Reserve;
+        // one attention block with one K/V head of 32: bf16 keys and values and the store's scratch, 192 bytes a token
+        if (reserveLong - reserve < 192L * (Long - 4096)) throw new Exception($"room for {Long} tokens is {reserveLong - reserve} bytes more than for 4,096");
         long? before = accelerator.DeviceMemoryBudgetBytes;
         try
         {
-            accelerator.DeviceMemoryBudgetBytes = accelerator.AllocatedDeviceBytes + Kernels.ExpertStore.WorkingBytes + rest + 5 * slot + slot / 2;
+            accelerator.DeviceMemoryBudgetBytes = accelerator.AllocatedDeviceBytes + reserve + rest + 5 * slot + slot / 2;
             using (var stream = new MemoryStream(bytes))
             using (var tight = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream))
             {
                 if (tight.Experts == null) throw new Exception("the model does not fit the budget, yet every expert is resident");
                 if (tight.Experts.Slots != 5) throw new Exception($"{tight.Experts.Slots} slots, the budget leaves room for 5");
             }
-            accelerator.DeviceMemoryBudgetBytes = accelerator.AllocatedDeviceBytes + Kernels.ExpertStore.WorkingBytes + (1 << 28);
+            accelerator.DeviceMemoryBudgetBytes = accelerator.AllocatedDeviceBytes + reserveLong + rest + 3 * slot + slot / 2;
+            using (var stream = new MemoryStream(bytes))
+            using (var longer = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, contextTokens: Long))
+                if (longer.Experts?.Slots != 3) throw new Exception($"{longer.Experts?.Slots.ToString() ?? "no pool, all"} slots for a context of {Long} tokens, the budget leaves room for 3");
+            accelerator.DeviceMemoryBudgetBytes = accelerator.AllocatedDeviceBytes + reserve + (1 << 28);
             using var roomy = InferenceSession.CreateFromGGUF(accelerator, bytes);
             if (roomy.Experts != null) throw new Exception("the model fits the budget, yet its experts are in a pool");
         }

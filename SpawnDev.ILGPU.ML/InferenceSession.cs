@@ -2582,14 +2582,14 @@ public class InferenceSession : IDisposable, IDeviceSized
     public static async Task<InferenceSession> CreateFromGGUFFileAsync(
         Accelerator accelerator, string ggufPath,
         Action<string, int>? onProgress = null, CancellationToken ct = default, bool acceptInputsEmbeds = false,
-        Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null, long? expertCacheBytes = null, bool? lastPositionLogits = null)
+        Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null, long? expertCacheBytes = null, bool? lastPositionLogits = null, int contextTokens = 4096, Kernels.KVCachePrecision kvPrecision = Kernels.KVCachePrecision.BF16)
     {
         _ = ShaderCacheStore.WarmOnceAsync(accelerator);   // starts the stored shaders' import while the model parses; the first run awaits it before its kernels load (browser WebGPU; awaiting it here put its OPFS read ahead of the parse: ~72 ms of a return visit's create, Bones 2026-11-26)
         var source = GGUF.GGUFSplitStream.OpenFile(ggufPath);
         bool keep = false;
         try
         {
-            var session = await CreateFromGGUFStreamAsync(accelerator, source, onProgress, ct, acceptInputsEmbeds, graphTransform: graphTransform, expertCacheBytes: expertCacheBytes, lastPositionLogits: lastPositionLogits).ConfigureAwait(false);
+            var session = await CreateFromGGUFStreamAsync(accelerator, source, onProgress, ct, acceptInputsEmbeds, graphTransform: graphTransform, expertCacheBytes: expertCacheBytes, lastPositionLogits: lastPositionLogits, contextTokens: contextTokens, kvPrecision: kvPrecision).ConfigureAwait(false);
             keep = session.ReadsGgufSource;
             if (keep) (session._ownedBuffers ??= new()).Add(source);
             return session;
@@ -2619,10 +2619,12 @@ public class InferenceSession : IDisposable, IDeviceSized
     /// host memory, and the ones a token needs are uploaded when they are missing. The output is the same either way.</param>
     /// <param name="lastPositionLogits">True: the logits output has one row, the last position's (all that sampling reads; every position's logits are
     /// 1 GB per 1,000 prompt tokens with a 248,320-token vocabulary). Null = <see cref="GGUF.GGUFGraphBuilder.EnableLastPositionLogits"/>.</param>
+    /// <param name="contextTokens">The longest context the session is for: a pool of experts whose size is chosen here leaves room for the K/V store and state of that many tokens.</param>
+    /// <param name="kvPrecision">What that K/V store will hold (<see cref="Kernels.GGUFDecodeKVCache"/>).</param>
     public static async Task<InferenceSession> CreateFromGGUFStreamAsync(
         Accelerator accelerator, Stream stream,
         Action<string, int>? onProgress = null, CancellationToken ct = default, bool acceptInputsEmbeds = false, GGUF.GGUFModel? parsedHeader = null,
-        Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null, long? expertCacheBytes = null, bool? lastPositionLogits = null)
+        Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null, long? expertCacheBytes = null, bool? lastPositionLogits = null, int contextTokens = 4096, Kernels.KVCachePrecision kvPrecision = Kernels.KVCachePrecision.BF16)
     {
         _ = ShaderCacheStore.WarmOnceAsync(accelerator);   // starts the stored shaders' import while the model parses; the first run awaits it before its kernels load (browser WebGPU; awaiting it here put its OPFS read ahead of the parse: ~72 ms of a return visit's create, Bones 2026-11-26)
         if (!stream.CanSeek)
@@ -2721,7 +2723,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         double _wlQuantMs = 0, _wlLowPMs = 0, _wlHostMs = 0, _wlTransposeMs = 0;
         var _wlHostWorst = new List<(string Name, long Bytes, double Ms)>();
         int _wlTotal = cpuWeightsAll.Count, _wlLastPct = -1;
-        experts = Kernels.ExpertStore.ForModel(accelerator, graph, ggufModel, quantizedWeightsTyped, expertCacheBytes);
+        experts = Kernels.ExpertStore.ForModel(accelerator, graph, ggufModel, quantizedWeightsTyped, expertCacheBytes, contextTokens, kvPrecision);
 
         foreach (var (name, data) in cpuWeightsAll)
         {
@@ -2877,6 +2879,8 @@ public class InferenceSession : IDisposable, IDeviceSized
         // Hand the parsed header to the caller so nobody has to parse these bytes a second time.
         session.GgufModel = ggufModel;
         session._denseAttentionLimit = GGUF.GGUFGraphBuilder.DenseAttentionLimit(ggufModel);
+        session._lastPositionLogits = lastPositionLogits ?? GGUF.GGUFGraphBuilder.EnableLastPositionLogits;
+        if (graph.Nodes.Any(n => n.OpType == "MoE")) session.PromptChunk = Kernels.ExpertStore.PromptChunk;
         return session;
         }
         catch
@@ -3541,6 +3545,9 @@ public class InferenceSession : IDisposable, IDeviceSized
     {
         _decodeCache = cache ?? throw new ArgumentNullException(nameof(cache));
         DecodePastLen = 0; ContextWarning = null;
+        if (Experts is { } pool && cache.DeviceBytes > pool.KvReserve)
+            Console.WriteLine($"[ExpertStore] WARNING: this K/V store ({cache.MaxSeqLen:N0} tokens, {cache.Precision}) takes {cache.DeviceBytes >> 20:N0} MB, the expert pool left room for {pool.KvReserve >> 20:N0}. When a card "
+                + "runs out of free memory every token gets several times slower: pass the loader this store's contextTokens and kvPrecision.");
         // Short-conv mixer models (LFM2): decode needs a conv-state cache so ShortConv layers see the prior
         // L-1 tokens' history (else every 1-token decode step zero-pads and diverges from full-recompute).
         // Auto-detect from the graph; inert (never created) for pure-attention models like gemma/qwen.
@@ -3586,6 +3593,28 @@ public class InferenceSession : IDisposable, IDeviceSized
         if (_decodeCache == null)
             throw new InvalidOperationException("Call EnableGGUFDecode(cache) before RunDecodeStepAsync.");
         CheckContextLength((long)DecodePastLen + StepLength(inputs));
+        if (_lastPositionLogits && StepLength(inputs) > PromptChunk && inputs.Count == 1 && inputs.TryGetValue("input_ids", out var ids))
+        {
+            // all parts but the last only leave their state behind: nobody reads their logits
+            int all = ids.Shape[^1], at = 0;
+            Dictionary<string, Tensor> Part(int n) { var shape = (int[])ids.Shape.Clone(); shape[^1] = n; return new() { ["input_ids"] = new Tensor(ids.Data.SubView(at, n), shape, "input_ids") }; }
+            for (; all - at > PromptChunk; at += PromptChunk)
+            {
+                var unread = await RunDecodePartAsync(Part(PromptChunk));
+                if (!OutputsLiveUntilNextRun) ReturnOutputs(unread);
+            }
+            return await RunDecodePartAsync(Part(all - at));
+        }
+        return await RunDecodePartAsync(inputs);
+    }
+
+    /// <summary>A prompt with more tokens than this runs in parts of so many, one after another, when the graph gives the last position's logits only: the result is the same, and what a run needs
+    /// on the device no longer grows with the prompt. <see cref="int.MaxValue"/> = always in one piece. The GGUF loader sets it for mixture-of-experts models, whose experts want that memory.</summary>
+    public int PromptChunk { get; set; } = int.MaxValue;
+    private bool _lastPositionLogits;
+
+    private async Task<Dictionary<string, Tensor>> RunDecodePartAsync(Dictionary<string, Tensor> inputs)
+    {
         inputs = await TakePinInputsAsync(inputs);
         var exec = ResolveExecutor(inputs);
         exec.DecodeKVCache = _decodeCache;

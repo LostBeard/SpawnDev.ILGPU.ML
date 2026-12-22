@@ -86,34 +86,62 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
 
     internal MemoryBuffer? DeviceBuffer => _pool;
 
+    /// <summary>Tokens of a prompt that run in one piece on a mixture-of-experts model (<see cref="InferenceSession.PromptChunk"/>). What a run needs grows with its rows, 0.37 MB each in Qwen4
+    /// (measured, 16 to 8,192 rows, a straight line): a prompt of 8,192 tokens in one piece took 3 GB that experts could have had. In parts of this size it is as fast.</summary>
+    internal const int PromptChunk = 1024;
+
     /// <summary>
-    /// Device memory an automatic load leaves free beside the weights and the expert pool: K/V cache, recurrent state and the scratch of a run. Not
-    /// measured on a model of the size this is for yet; a caller that knows better passes the pool's size itself.
+    /// Device memory an automatic load leaves free beside the weights and the expert pool, for contexts of up to <paramref name="contextTokens"/>: the K/V store in <paramref name="kv"/>, the state of the
+    /// recurrent and sparse-attention blocks, the scratch of a run of <see cref="PromptChunk"/> rows, and a rest of 1/32 of the device (at most 512 MB). The rest matters: once the memory a card
+    /// REPORTS as free is gone, Windows moves buffers out and in. RTX 2060, 12 GB, Qwen4-35B: 43-54 ms a token with 0.6 GB of it left, 119-135 ms with none.
     /// </summary>
-    internal const long WorkingBytes = 1536L << 20;
+    internal static long ReserveBytes(Accelerator accelerator, ModelGraph graph, GGUFModel model, int contextTokens, KVCachePrecision kv, out long kvBytes)
+    {
+        kvBytes = 0;
+        long bytes = Math.Min(accelerator.MemorySize / 32, 512L << 20) + (64L << 20);          // the rest, and what a run of one token takes
+        var (heads, dims) = GGUFGraphBuilder.GetKvCacheGeometry(model);
+        long widest = 0;
+        for (int l = 0; l < heads.Length; l++)
+        {
+            long row = (long)heads[l] * dims[l] * (kv == KVCachePrecision.F32 ? 4 : 2);      // a token's keys, and as many bytes of its values
+            kvBytes += 2 * row * contextTokens; widest = Math.Max(widest, row * contextTokens);
+            var (ratio, _) = GGUFGraphBuilder.SparseBlocks(model, l);
+            if (ratio > 0) bytes += 4 * SparseAttentionKernels.StoreLength(Math.Max(1, contextTokens / ratio), (int)model.GetMetadataInt($"{model.Architecture}.attention.indexer.key_length"));
+        }
+        if (kv == KVCachePrecision.BF16) kvBytes += widest;                                  // the store's conversion scratch
+        bytes += kvBytes;
+        foreach (var n in graph.Nodes.Where(n => n.OpType == "GatedDeltaNet"))
+        {
+            long A(string key) => n.Attributes![key].GetInt64();
+            long v = A("num_v_heads") * A("head_v_dim"), k = A("num_k_heads") * A("head_k_dim");
+            bytes += 4 * (v * A("head_k_dim") + 2 * 3 * (2 * k + v));                        // the scan state, and a history of three rows with its staging copy
+        }
+        return bytes + 48 * 4 * model.EmbeddingLength * Math.Min(contextTokens, PromptChunk);   // 0.37 MB a row at 2,048 values: 48 rows of the model's width
+    }
 
     /// <summary>
     /// A store with the quantized expert tensors of <paramref name="graph"/>'s MoE nodes declared (the n-th node is block n), or null when the experts stay
     /// in device memory whole. <paramref name="cacheBytes"/>: 0 = always whole; a size = always a pool of that size; null = a pool only when the device
-    /// reports its free memory and the whole model with <see cref="WorkingBytes"/> does not fit in it. The loader fills the tensors, then calls
+    /// reports its free memory and the whole model with <see cref="ReserveBytes"/> for <paramref name="contextTokens"/> does not fit in it. The loader fills the tensors, then calls
     /// <see cref="OpenFor"/>.
     /// </summary>
-    public static ExpertStore? ForModel(Accelerator accelerator, ModelGraph graph, GGUFModel model, IReadOnlyDictionary<string, GGUFQuantizedWeight> quantized, long? cacheBytes)
+    public static ExpertStore? ForModel(Accelerator accelerator, ModelGraph graph, GGUFModel model, IReadOnlyDictionary<string, GGUFQuantizedWeight> quantized, long? cacheBytes, int contextTokens = 4096, KVCachePrecision kv = KVCachePrecision.BF16)
     {
         if (cacheBytes == 0) return null;
         var nodes = graph.Nodes.Where(n => n.OpType == "MoE").ToArray();
         if (nodes.Length == 0) return null;
         var tensors = model.Tensors.ToDictionary(t => t.Name);
         long SizeOf(GGUFTensorInfo t) => GGMLTypes.TypeSize(t.Type, model.GetTensorElementCount(t));
+        long reserve = ReserveBytes(accelerator, graph, model, contextTokens, kv, out long kvBytes);
         if (cacheBytes == null)
         {
             if (!accelerator.TryGetFreeMemory(out long free)) return null;
             long whole = graph.Initializers.Keys.Sum(n => tensors.TryGetValue(n, out var t) ? SizeOf(t) : 0);
-            if (whole + WorkingBytes <= free) return null;
+            if (whole + reserve <= free) return null;
         }
         int Attr(GraphNode n, string key) => n.Attributes![key].GetInt32();
         int experts = Attr(nodes[0], "n_expert");
-        var store = new ExpertStore(accelerator, nodes.Length, experts);
+        var store = new ExpertStore(accelerator, nodes.Length, experts) { Reserve = reserve, KvReserve = cacheBytes == null ? kvBytes : long.MaxValue };
         for (int b = 0; b < nodes.Length; b++)
         {
             if (Attr(nodes[b], "n_expert") != experts) throw new NotSupportedException($"MoE block {b} has {Attr(nodes[b], "n_expert")} experts, block 0 has {experts}");
@@ -128,13 +156,19 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     public static readonly int[] ExpertInputs = { 3, 5, 7 };
     private int _atOnce = 1;   // experts one token needs
 
+    /// <summary>What <see cref="OpenFor"/> leaves free when it chooses the pool's size (<see cref="ReserveBytes"/>).</summary>
+    internal long Reserve { get; private init; }
+
+    /// <summary>The part of it that is for the K/V store; <see cref="long.MaxValue"/> when the caller chose the pool's size, and with it what is left.</summary>
+    internal long KvReserve { get; private init; } = long.MaxValue;
+
     /// <summary>Opens a store made by <see cref="ForModel"/>, after everything else of the model is on the device: a pool of <paramref name="cacheBytes"/>, or
-    /// (null) of what is free now less <see cref="WorkingBytes"/>.</summary>
+    /// (null) of what is free now less <see cref="Reserve"/>.</summary>
     public void OpenFor(long? cacheBytes)
     {
         long bytes;
         if (cacheBytes is long given) bytes = given;
-        else if (_acc.TryGetFreeMemory(out long free)) bytes = free - WorkingBytes;
+        else if (_acc.TryGetFreeMemory(out long free)) bytes = free - Reserve;
         else throw new InvalidOperationException("the device no longer reports its free memory");
         Open(bytes, _atOnce);
         Console.WriteLine($"[ExpertStore] {Slots} of {Blocks * Experts} experts on the device ({DeviceBytes >> 20} MB, {SlotBytes} bytes a slot); all of them in {HostBytes >> 20} MB of host memory, {PageLockedBytes >> 20} MB page-locked");

@@ -13,16 +13,25 @@ public abstract partial class MLTestBase
     /// each must give the tokens of a generator that never reuses anything.
     /// </summary>
     [TestMethod(Timeout = 300000)]
-    public async Task GgufGenerator_RecurrentState_ReusesThePrefixOnlyWhereItEnded() => await RunTest(async accelerator =>
+    public async Task GgufGenerator_RecurrentState_ReusesThePrefixOnlyWhereItEnded()
+    {
+        await RecurrentPrefixReuse(promptChunk: null, topK: null);
+        await RecurrentPrefixReuse(promptChunk: 5, topK: 8);                                 // prompts in parts that end inside a block, on a model that has to choose its blocks
+    }
+
+    private async Task RecurrentPrefixReuse(int? promptChunk, uint? topK) => await RunTest(async accelerator =>
     {
         RequireAtomicsAndScatter(accelerator);   // the Gated DeltaNet scan
         using var _simt = PinSimtGemm();
         var (gguf, _) = await LoadQwen4Tiny();
+        if (topK is uint k) gguf = Qwen4WithTopK(gguf, k);
         bool saved = GgufGenerator.EnablePrefixCache;
         try
         {
             using var fresh = await GgufGenerator.CreateAsync(accelerator, new MemoryStream(gguf), maxSeqLen: 128, ownsStream: true);
             using var reusing = await GgufGenerator.CreateAsync(accelerator, new MemoryStream(gguf), maxSeqLen: 128, ownsStream: true);
+            fresh.Session.PromptChunk = int.MaxValue;
+            if (promptChunk is int part) reusing.Session.PromptChunk = part;
             var rnd = new Random(9);
             int[] Ids(int n) => Enumerable.Range(0, n).Select(_ => rnd.Next(4, 512)).ToArray();   // 3 is the EOS
             async Task<int[]> Run(GgufGenerator g, bool prefixCache, int[] prompt)
@@ -49,7 +58,7 @@ public abstract partial class MLTestBase
             var edited = first[..20].Concat(Ids(9)).ToArray();
             var other = await Turn("a prompt that shares 20 tokens", edited, 0);
             if (other.SequenceEqual(answer)) throw new Exception("the prompts give the same tokens: this test cannot see a wrong state");
-            Console.WriteLine($"[qwen4exp reuse] reuse only for the follow-up ({first.Length + answer.Length - 1} tokens); all four turns equal a run without reuse");
+            Console.WriteLine($"[qwen4exp reuse] reuse only for the follow-up ({first.Length + answer.Length - 1} tokens); all four turns equal a run without reuse{(promptChunk is int n ? $" and in one piece, with prompts in parts of {n}" : "")}");
         }
         finally { GgufGenerator.EnablePrefixCache = saved; }
     });
