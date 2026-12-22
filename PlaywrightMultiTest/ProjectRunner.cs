@@ -376,6 +376,11 @@ namespace PlaywrightMultiTest
                             new BrowserTypeLaunchPersistentContextOptions
                             {
                                 Headless = false,
+                                // The static server's test certificate (assets/testcert.pfx) is trusted only on machines where
+                                // someone installed it. On any other PC (NV1080, 2026-12-21) the page was Chrome's certificate
+                                // warning, no browser lane ran, and every scoped desktop run left that window on the user's
+                                // screen. The BrowserStack path below already sets this.
+                                IgnoreHTTPSErrors = true,
                                 // Installed Chrome, NOT Playwright's bundled Chromium: the bundled build
                                 // only ever exposes the SwiftShader SOFTWARE WebGPU adapter on this
                                 // machine (probe: vendor=google arch=swiftshader isFallbackAdapter=true,
