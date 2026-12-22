@@ -130,6 +130,7 @@ if (args.Length >= 3 && args[0] == "GGUFTOP")
 //   dotnet run --project SpawnDev.ILGPU.ML.DemoConsole -c Release -- GGUFFORCED <model.gguf> <greedy.json> [CUDA|CPU] [f32|bf16 = the K/V store] [self = also against one pass without the decode state]
 //     [profile = where a decode step goes, instead of the comparison; with prefill = where the file's last prompt goes] [profile ab=<Class>.<Field> = a public static bool of the library, off against on, in turns]
 //     [dump=<path prefix>: the logits after each prompt and after its last fed token as raw fp32, <prefix><case name>.prompt|last.f32, for a comparison over the whole vocabulary]
+//     [trace=<path prefix>: of every decoded token the input of each MoE block, <prefix>moe-inputs.npy fp16 [tokens, blocks, n_embd], and its experts, <prefix>experts.npy int16 [tokens, blocks, k]]
 //     [cache=<MB> of device memory for the experts of a mixture-of-experts model; without it the library chooses]
 if (args.Length >= 3 && args[0] == "GGUFFORCED")
 {
@@ -258,6 +259,22 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
             Console.WriteLine($"\nbaseline again: median of {few} {await Median(few):F1} ms{Experts()}");
             return 0;
         }
+        string? trace = args.FirstOrDefault(a => a.StartsWith("trace="))?[6..]; var moeInputs = new List<System.Half[]>(); var moeExperts = new List<short[]>();
+        if (trace != null)
+            SpawnDev.ILGPU.ML.Operators.MoEOperator.Trace = (x, rows, n, experts) =>
+            {
+                if (rows != 1) return;   // decoded tokens, not the prompts
+                var host = new float[n]; x.SubView(0, n).CopyToCPU(host);
+                moeInputs.Add(System.Array.ConvertAll(host, v => (System.Half)v)); moeExperts.Add(System.Array.ConvertAll(experts, e => (short)e));
+            };
+        void Npy<T>(string path, string type, List<T[]> rows, int blocks) where T : unmanaged
+        {
+            using var f = File.Create(path);
+            string head = $"{{'descr': '{type}', 'fortran_order': False, 'shape': ({rows.Count / blocks}, {blocks}, {rows[0].Length}), }}";
+            head = head.PadRight((10 + head.Length + 1 + 63) / 64 * 64 - 11) + "\n";
+            f.Write(new byte[] { 0x93, (byte)'N', (byte)'U', (byte)'M', (byte)'P', (byte)'Y', 1, 0, (byte)(head.Length & 255), (byte)(head.Length >> 8) }); f.Write(System.Text.Encoding.ASCII.GetBytes(head));
+            foreach (var r in rows) f.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes<T>(r));
+        }
         int clear = 0, clearAgree = 0, all = 0, agree = 0; double worst = 0;
         foreach (var c in JsonDocument.Parse(File.ReadAllText(args[2])).RootElement.EnumerateArray())
         {
@@ -312,6 +329,14 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
                 Console.WriteLine($"    decode against one pass over the same {ids.Length} tokens: {tops} of {tokens.Length} top tokens equal, largest logit difference {most:E2} (step {at})");
                 session.EnableGGUFDecode(kv);
             }
+        }
+        if (trace != null)
+        {
+            SpawnDev.ILGPU.ML.Operators.MoEOperator.Trace = null;
+            int blocks = Enumerable.Range(0, (int)(gguf.GetMetadataInt($"{gguf.Architecture}.block_count") - gguf.GetMetadataInt($"{gguf.Architecture}.nextn_predict_layers"))).Count(l => gguf.Tensors.Any(t => t.Name == $"blk.{l}.ffn_gate_exps.weight"));
+            if (moeInputs.Count == 0 || moeInputs.Count % blocks != 0) throw new Exception($"trace: {moeInputs.Count} MoE runs for {blocks} blocks");
+            Npy(trace + "moe-inputs.npy", "<f2", moeInputs, blocks); Npy(trace + "experts.npy", "<i2", moeExperts, blocks);
+            Console.WriteLine($"trace: {moeInputs.Count / blocks} tokens x {blocks} MoE blocks in {trace}moe-inputs.npy and {trace}experts.npy");
         }
         Console.WriteLine($"TOTAL: {agree} of {all} equal; with a lead of 0.5 or more {clearAgree} of {clear}; largest log-probability difference {worst:F3}");
         return clearAgree == clear ? 0 : 1;

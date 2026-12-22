@@ -146,6 +146,43 @@ public abstract partial class MLTestBase
         return worst;
     }
 
+    /// <summary>The MoE trace (GGUFFORCED trace=) hands out every block's input and the experts it chose: the reference's experts for each token, rows of finite values, and nothing any more once it is off.</summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Qwen4Exp_MoETrace_GivesTheReferencesExperts() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator);
+        if (accelerator.AcceleratorType is AcceleratorType.WebGPU or AcceleratorType.Wasm) throw new UnsupportedTestException("the trace's reader copies synchronously (a desktop diagnostic)");
+        using var _simt = PinSimtGemm();
+        var (bytes, expected) = await LoadQwen4Tiny();
+        var tokens = expected.GetProperty("tokens").EnumerateArray().Select(t => (float)t.GetInt32()).ToArray();
+        var want = expected.GetProperty("experts").EnumerateArray().Select(block => block.EnumerateArray().Select(t => t.EnumerateArray().Select(e => e.GetInt32()).ToArray()).ToArray()).ToArray();
+        using var session = InferenceSession.CreateFromGGUF(accelerator, bytes);
+        using var ids = accelerator.Allocate1D(tokens);
+        var feed = new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(ids.View, new[] { 1, tokens.Length }, "input_ids") };
+        var got = new List<(float[] X, int Rows, int N, int[] Experts)>();
+        try
+        {
+            SpawnDev.ILGPU.ML.Operators.MoEOperator.Trace = (x, rows, n, experts) => { var h = new float[rows * n]; x.SubView(0, h.Length).CopyToCPU(h); got.Add((h, rows, n, experts.ToArray())); };
+            await session.RunAsync(feed);
+        }
+        finally { SpawnDev.ILGPU.ML.Operators.MoEOperator.Trace = null; }
+        await accelerator.SynchronizeAsync();
+        int calls = got.Count;
+        await session.RunAsync(feed);
+        await accelerator.SynchronizeAsync();
+        if (calls != want.Length || got.Count != calls) throw new Exception($"{calls} MoE runs traced for {want.Length} blocks, {got.Count - calls} more after the trace was off");
+        for (int b = 0; b < calls; b++)
+        {
+            var (x, rows, n, experts) = got[b];
+            if (rows != tokens.Length || x.Any(v => !float.IsFinite(v)) || x.All(v => v == 0)) throw new Exception($"block {b}: {rows} rows of {n}, not all finite or all zero");
+            for (int t = 0; t < rows; t++)
+            {
+                int k = experts.Length / rows;
+                if (!experts.AsSpan(t * k, k).ToArray().Order().SequenceEqual(want[b][t])) throw new Exception($"block {b}, token {t}: experts {string.Join(",", experts.AsSpan(t * k, k).ToArray())}, the reference has {string.Join(",", want[b][t])}");
+            }
+        }
+    });
+
     /// <summary>One prefill pass over the 12-token prompt (an EOS inside the n-gram window): the logits of every position
     /// match the numpy reference.</summary>
     [TestMethod(Timeout = 300000)]
