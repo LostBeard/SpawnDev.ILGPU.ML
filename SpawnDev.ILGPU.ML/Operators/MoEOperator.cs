@@ -118,7 +118,10 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         var d = ReadDims(ctx);
         var logits = BuildLogits(ctx, d);
         int count = d.T * d.NExpert;
-        var host = await CopyLogitsToReadback(logits, count).CopyToHostAsync<float>(0, count).ConfigureAwait(false);
+        var read = CopyLogitsToReadback(logits, count);
+        ExpertStore.Mark?.Invoke("read", -1);
+        var host = await read.CopyToHostAsync<float>(0, count).ConfigureAwait(false);
+        ExpertStore.Mark?.Invoke("routed", -1);
         ctx.Pool.Return(logits);
         RunExperts(ctx, d, host);
     }
@@ -226,6 +229,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         try
         {
             var planView = planBuf.Data.SubView(0, plan.Length);
+            ExpertStore.Mark?.Invoke("launch", block);
             planView.CopyFromCPU(plan);
             for (int b = 0; b < batches.Count; b++)
             {
@@ -276,6 +280,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
                 reg.MoE.CombineRows(planView, down.Data, output, T, nEmbd, lists[b].Starts, lists[b].Rows, lists[b].Weights);
             }
             if (walk) store!.EndPrompt();
+            ExpertStore.Mark?.Invoke("done", block);
         }
         finally
         {

@@ -130,14 +130,15 @@ if (args.Length >= 3 && args[0] == "GGUFTOP")
 // position our top token and the log-probability of llama.cpp's token are compared. llama.cpp quantizes activations, so a small lead may flip; a clear one may not.
 // Also: prefill and per-token times, and the card's peak memory in each phase (nvidia-smi, all processes, every 100 ms).
 //   dotnet run --project SpawnDev.ILGPU.ML.DemoConsole -c Release -- GGUFFORCED <model.gguf> <greedy.json> [CUDA|CPU] [f32|bf16 = the K/V store] [self = also against one pass without the decode state]
-//     [profile = where a decode step goes, instead of the comparison; with prefill = where the file's last prompt goes] [profile ab=<Class>.<Field> = a public static bool of the library, off against on, in turns]
+//     [profile = where a decode step goes, instead of the comparison; with prefill = where the file's last prompt goes, or with text=<file>:<n> that text's first n tokens; and with moe = by the parts of
+//     each MoE block, CUDA: what the device computes, waits for uploads, or waits for the host] [profile ab=<Class>.<Field> = a public static bool of the library, off against on, in turns]
 //     [dump=<path prefix>: the logits after each prompt and after its last fed token as raw fp32, <prefix><case name>.prompt|last.f32, for a comparison over the whole vocabulary]
 //     [trace=<path prefix>: of every decoded token the input of each MoE block, <prefix>moe-inputs.npy fp16 [tokens, blocks, n_embd], and its experts, <prefix>experts.npy int16 [tokens, blocks, k]]
 //     [chunk=<tokens>: a longer prompt runs in parts of that many; without it as the library chooses]
 //     [cache=<MB> of device memory for the experts of a mixture-of-experts model; without it the library chooses]
 if (args.Length >= 3 && args[0] == "GGUFFORCED")
 {
-    using var ctx = MLContext.Create().ToContext();
+    using var ctx = (args.Contains("moe") ? MLContext.Create().Profiling() : MLContext.Create()).ToContext();
     bool cuda = !(args.Length > 3 && args[3].Equals("CPU", StringComparison.OrdinalIgnoreCase));
     using Accelerator acc = cuda ? ctx.CreateCudaAccelerator(0) : MLContext.CreateCpuAccelerator(ctx);
     var precision = args.Length > 4 && args[4] == "bf16" ? SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.BF16 : SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.F32;
@@ -161,7 +162,8 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
         Console.WriteLine($"# {acc.Name} ({acc.AcceleratorType}), K/V {precision}, card memory before the load {await Peak()}");
         var sw = System.Diagnostics.Stopwatch.StartNew();
         int longest = JsonDocument.Parse(File.ReadAllText(args[2])).RootElement.EnumerateArray().Max(e => e.GetProperty("prompt").GetArrayLength() + e.GetProperty("tokens").GetArrayLength());
-        int context = Math.Max(1024, (longest + 1023) / 1024 * 1024);
+        string? text = args.FirstOrDefault(a => a.StartsWith("text="))?[5..]; int textTokens = text == null ? 0 : int.Parse(text[(text.LastIndexOf(':') + 1)..]);
+        int context = Math.Max(1024, (Math.Max(longest, textTokens) + 1023) / 1024 * 1024);
         using var session = await InferenceSession.CreateFromGGUFFileAsync(acc, args[1], expertCacheBytes: expertBytes, lastPositionLogits: !self, contextTokens: context, kvPrecision: precision);
         if (args.FirstOrDefault(a => a.StartsWith("chunk=")) is string parts) session.PromptChunk = int.Parse(parts[6..]);
         long hits = 0, misses = 0;
@@ -197,6 +199,11 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
             var cases = JsonDocument.Parse(File.ReadAllText(args[2])).RootElement;
             var c = cases[prefill ? cases.GetArrayLength() - 1 : 0];
             var promptIds = c.GetProperty("prompt").EnumerateArray().Select(v => v.GetInt32()).ToArray();
+            if (text != null)
+            {
+                promptIds = tok.Encode(File.ReadAllText(text[..text.LastIndexOf(':')])).Take(textTokens).ToArray();
+                if (promptIds.Length < textTokens) throw new ArgumentException($"{text}: the text has {promptIds.Length} tokens");
+            }
             var feed = new Queue<int>(c.GetProperty("tokens").EnumerateArray().Select(v => v.GetInt32()));
             int Next() { int t = feed.Dequeue(); feed.Enqueue(t); return t; }
             Task<float[]> One() { if (!prefill) return Step(new[] { Next() }); session.ResetGGUFDecode(); return Step(promptIds); }
@@ -227,6 +234,35 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
                     }
                     string Q(List<double> l) { var q = l.Order().ToArray(); return $"median {q[q.Length / 2]:F3} ms, quartiles {q[q.Length / 4]:F3} - {q[q.Length * 3 / 4]:F3}"; }
                     Console.WriteLine($"round {round}: off {Q(t[0])};  on {Q(t[1])}");
+                }
+                return 0;
+            }
+            if (args.Contains("moe") && prefill && cuda)
+            {
+                var store = session.Experts ?? throw new ArgumentException("moe: this model has no expert store");
+                for (int run = 0; run < 3; run++)
+                {
+                    var marks = new List<(string Name, int Block, long Host, ProfilingMarker At)>();
+                    void Mark(string name, int block) => marks.Add((name, block, System.Diagnostics.Stopwatch.GetTimestamp(), acc.DefaultStream.AddProfilingMarker()));
+                    long uploaded = store.UploadedBytes, missed = store.Misses, ahead = store.SentAhead;
+                    SpawnDev.ILGPU.ML.Kernels.ExpertStore.Mark = Mark;
+                    Mark("start", -1);
+                    try { await One(); Mark("end", -1); } finally { SpawnDev.ILGPU.ML.Kernels.ExpertStore.Mark = null; }
+                    // what lies between a point and the next one, on the device and on the host
+                    string What(int i) => marks[i].Name switch
+                    {
+                        "start" or "done" => "other layers launched", "read" => "waiting for the routing", "routed" => "the host plans the batches", "batch" => "uploads launched", "send" => "uploads sent ahead",
+                        "wait" => store.IsPageLocked(marks[i].Block) ? "the device waits, page-locked block" : "the device waits, pageable block", _ => "experts launched",
+                    };
+                    var sums = new Dictionary<string, (double Device, double Host, int Count)>();
+                    for (int i = 0; i + 1 < marks.Count; i++)
+                    {
+                        var (d, h, n) = sums.GetValueOrDefault(What(i));
+                        sums[What(i)] = (d + marks[i + 1].At.MeasureFrom(marks[i].At).TotalMilliseconds, h + System.Diagnostics.Stopwatch.GetElapsedTime(marks[i].Host, marks[i + 1].Host).TotalMilliseconds, n + 1);
+                    }
+                    Console.WriteLine($"\n=== prompt of {promptIds.Length} tokens, {marks[^1].At.MeasureFrom(marks[0].At).TotalSeconds:F2} s; {store.Slots} slots, {store.Misses - missed:N0} misses, {store.SentAhead - ahead:N0} sent ahead, {(store.UploadedBytes - uploaded) / 1e9:F1} GB uploaded");
+                    foreach (var (what, (d, h, n)) in sums.OrderByDescending(s => s.Value.Device)) Console.WriteLine($"  {what,-36} device {d,8:F0} ms   host {h,8:F0} ms   n={n}");
+                    foreach (var m in marks) m.At.Dispose();
                 }
                 return 0;
             }

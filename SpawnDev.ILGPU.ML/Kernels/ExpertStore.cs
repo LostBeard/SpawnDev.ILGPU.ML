@@ -456,6 +456,12 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
 
     private bool NeedsMost => 4 * _neededCount >= 3 * Experts;
 
+    /// <summary>Diagnostics (GGUFFORCED profile prefill moe): called at the points of a prompt's pass through a MoE block with the point's name and the block (-1: not known yet), on the host, between the
+    /// launches before and after it. Null: nothing happens.</summary>
+    internal static Action<string, int>? Mark;
+    /// <summary>Whether a block's experts are in page-locked host memory.</summary>
+    internal bool IsPageLocked(int block) => _host[block].Lock != null;
+
     /// <summary>A/B: false = a prompt's batches go through <see cref="EnsureResident"/> (env GGUF_MOE_PROMPT_WALK=0).</summary>
     internal static bool PromptWalk = Environment.GetEnvironmentVariable("GGUF_MOE_PROMPT_WALK") != "0";
 
@@ -465,6 +471,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         if (_promptBlock < 0 || count > _openCount) throw new InvalidOperationException($"{count} of {_openCount} experts, block {_promptBlock}: BeginPrompt comes first");
         bool beside = UploadBeside && _acc.DefaultStream is CudaStream, wait = false;
         var h = _host[_promptBlock];
+        Mark?.Invoke("batch", _promptBlock);
         for (; _promptSent < count; _promptSent++)
         {
             if (!_missed[_promptSent]) { wait |= _arriving.Contains(_slots[_promptSent]); continue; }
@@ -472,7 +479,8 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
             if (beside) to.CopyFromCPUUnsafeAsync(_side!, ref from, h.ExpertBytes); else to.CopyFromCPUUnsafeAsync(ref from, h.ExpertBytes);
             UploadedBytes += h.ExpertBytes; wait = true;
         }
-        if (beside && wait) JoinSide();
+        if (beside && wait) { Mark?.Invoke("wait", _promptBlock); JoinSide(); }
+        Mark?.Invoke("waited", _promptBlock);
     }
 
     /// <summary>
@@ -488,8 +496,10 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         if (UploadBeside && _acc.DefaultStream is CudaStream && NeedsMost)
         {
             // joined at once: a later part would otherwise wait for the next block's experts too, which are sent behind these
-            if (!last && SendRest(block)) JoinSide();
+            Mark?.Invoke("send", block);
+            if (!last && SendRest(block)) { Mark?.Invoke("wait", block); JoinSide(); Mark?.Invoke("send", block); }
             if (next >= 0) SendRest(next);
+            Mark?.Invoke("waited", block);
         }
         if (last) _policy!.EndPrompt();
         _promptBlock = -1;

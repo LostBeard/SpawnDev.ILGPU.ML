@@ -138,6 +138,65 @@ public abstract partial class MLTestBase
         }
     });
 
+    /// <summary>Two runs of one executor take turns (GraphExecutor.RunWithPausesAsync): both results are right, and each run also returns the scratch its nodes rent after the pause. The first
+    /// one ends before the second goes on, and an ending run takes its list of scratch buffers with it.</summary>
+    [TestMethod]
+    public async Task PoolScratch_RunsThatTakeTurns_ReturnTheirScratch() => await RunTest(async accelerator =>
+    {
+        const int n = 700, Runs = 2;
+        var graph = new ModelGraph
+        {
+            Name = "turns",
+            Inputs = { new GraphValueInfo { Name = "x", Shape = new[] { 1, n } } },
+            Outputs = { new GraphValueInfo { Name = "y", Shape = new[] { 1, n } } },
+            Nodes =
+            {
+                new GraphNode { OpType = "Abs", Inputs = { "x" }, Outputs = { "b" } },
+                new GraphNode { OpType = "TestThrowsOnDemand", Inputs = { "x" }, Outputs = { "f" } },
+                new GraphNode { OpType = "TestThrowsOnDemand", Inputs = { "f" }, Outputs = { "g" } },
+                new GraphNode { OpType = "Add", Inputs = { "b", "g" }, Outputs = { "y" } },
+            },
+        };
+        var registry = new Operators.OperatorRegistry(accelerator); registry.Register(new ThrowsOnDemand());
+        using var executor = new GraphExecutor(accelerator, new GraphCompiler(registry).Compile(graph), new Dictionary<string, Tensor>());
+        var cuts = executor.CutsBetween("TestThrowsOnDemand").ToHashSet();
+        if (cuts.Count != 1) throw new Exception($"{cuts.Count} pauses, expected one between the two nodes that rent scratch");
+        var xs = Enumerable.Range(0, Runs).Select(r => RandomFloats(n, seed: 50 + r)).ToArray();
+        var bufs = xs.Select(x => accelerator.Allocate1D(x)).ToArray();
+        try
+        {
+            int before = -1;
+            for (int pass = 0; pass < 4; pass++)
+            {
+                TaskCompletionSource[] Signals() => Enumerable.Range(0, Runs).Select(_ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+                var go = Signals(); var paused = Signals(); var runs = new Task<Dictionary<string, Tensor>>[Runs];
+                var sink = executor.Pool.SwapScratchSink(null);
+                try
+                {
+                    for (int r = 0; r < Runs; r++)
+                    {
+                        int me = r;
+                        runs[r] = executor.RunWithPausesAsync(new() { ["x"] = new Tensor(bufs[r].View, new[] { 1, n }, "x") }, new(cuts, () => { paused[me].SetResult(); return go[me].Task; }));
+                        await await Task.WhenAny(runs[r], paused[r].Task);
+                        if (runs[r].IsCompleted) throw new Exception($"run {r} did not pause");
+                    }
+                    for (int r = 0; r < Runs; r++)
+                    {
+                        go[r].SetResult();
+                        var outs = await runs[r];
+                        await accelerator.SynchronizeAsync();
+                        AssertClose(xs[r].Select(v => MathF.Abs(v) + v).ToArray(), await outs["y"].Data.SubView(0, n).CopyToHostAsync(), 0f, $"pass {pass}, run {r}: ");
+                        executor.ReturnOutputs(outs.Values);
+                    }
+                }
+                finally { executor.Pool.SwapScratchSink(sink); }
+                int rented = executor.Pool.RentedBuffers().Count;
+                if (before < 0) before = rented; else if (rented != before) throw new Exception($"{rented} buffers are rented after pass {pass}, {before} after the first");
+            }
+        }
+        finally { foreach (var buf in bufs) buf.Dispose(); }
+    });
+
     [TestMethod]
     public async Task PoolScratch_EscapedSequencePieceIsNotRecycled() => await RunTest(async accelerator =>
     {

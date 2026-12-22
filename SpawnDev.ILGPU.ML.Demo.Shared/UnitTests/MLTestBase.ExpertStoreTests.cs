@@ -185,11 +185,12 @@ public abstract partial class MLTestBase
             if (cuda && !pageable && (store.SentAheadUsed < 10 || store.SentAhead == store.SentAheadUsed)) throw new Exception($"{store.SentAhead} experts sent ahead, {store.SentAheadUsed} of them needed: the test wants right and wrong ones");
             if (pageable && uploads > distinct * 9 / 10) throw new Exception($"{uploads} uploads for {distinct} experts, counted once for all parts of a round: the walk keeps too little");
 
-            // a pass that an exception ended: its experts count as resident, but the last ones were never sent
-            store.BeginPrompt(1, new[] { 0, 1, 2, 3, 4, 5, 6, 7 }, new[] { 1, 1, 1, 1, 1, 1, 1, 1 }, 100);
-            store.PromptBatch(2);
-            store.EnsureResident(1, new[] { 0, 5, 6, 7 });
-            for (int k = 0; k < 4; k++) read(Samples, store.View(Name(1, 2), new[] { 0, 5, 6, 7 }[k]).Cast<byte, int>(), result.View.SubView((long)k * Samples, Samples), Stride);
+            // a pass that an exception ended: its experts count as resident, but the last ones were never sent. A new store: here all of them are missing
+            using var fresh = Filled(pageable);
+            fresh.BeginPrompt(1, new[] { 0, 1, 2, 3, 4, 5, 6, 7 }, new[] { 1, 1, 1, 1, 1, 1, 1, 1 }, 100);
+            fresh.PromptBatch(2);
+            fresh.EnsureResident(1, new[] { 0, 5, 6, 7 });
+            for (int k = 0; k < 4; k++) read(Samples, fresh.View(Name(1, 2), new[] { 0, 5, 6, 7 }[k]).Cast<byte, int>(), result.View.SubView((long)k * Samples, Samples), Stride);
             await accelerator.SynchronizeAsync();
             got = await result.CopyToHostAsync<int>(0, 4 * Samples);
             for (int i = 0; i < got.Length; i++)
@@ -197,9 +198,9 @@ public abstract partial class MLTestBase
             Console.WriteLine($"[ExpertStore walk] {(pageable ? "pageable" : "page-locked")}: {order.Count} reads of {distinct} experts, {uploads} uploads, {store.SentAhead} of them before they were asked for, {store.SentAheadUsed} right");
         }
 
-        // a decode step (beside), or a batch of a prompt without a walk, that finds its experts still on their way: its reads are launched right behind the EndPrompt that sent them, on an idle default
+        // the next pass of the prompt, a batch of a prompt without a walk, or a decode step, that finds its experts still on their way: its reads are launched right behind the EndPrompt that sent them, on an idle default
         // stream, the last one sent first. A new store, so all eight of the next block are missing.
-        if (cuda) foreach (bool step in new[] { false, true })
+        if (cuda) foreach (string who in new[] { "the prompt's next pass", "a batch", "a decode step" })
         {
             using var store = Filled(pageable: false);
             var all = Enumerable.Range(0, Experts).ToArray(); var once = all.Select(_ => 1).ToArray();
@@ -211,7 +212,9 @@ public abstract partial class MLTestBase
                 await accelerator.SynchronizeAsync();
                 store.EndPrompt();
                 if (store.SentAhead != before + Experts) throw new Exception($"{store.SentAhead - before} experts of block {next} were sent ahead, the test needs all {Experts} on their way");
-                if (!step) store.EnsureResident(next, all); else if (store.TryAdmitBeside(next, all, Name(next, Parts - 1), out var onTheWay)) late = onTheWay.ToArray();
+                if (who == "a batch") store.EnsureResident(next, all);
+                else if (who != "a decode step") { store.BeginPrompt(next, all, once, 100); store.PromptBatch(Experts); }
+                else if (store.TryAdmitBeside(next, all, Name(next, Parts - 1), out var onTheWay)) late = onTheWay.ToArray();
                 void Read(int e, int part) => read(Samples, store.View(Name(next, part), e).Cast<byte, int>(), result.View.SubView((long)((now / 2 * Experts + e) * Parts + part) * Samples, Samples), Stride);
                 if (late.Length > 0)
                 {
@@ -222,13 +225,14 @@ public abstract partial class MLTestBase
                     for (int e = Experts - 1; e >= 0; e--) if (late[e]) Read(e, Parts - 1);
                 }
                 else for (int e = Experts - 1; e >= 0; e--) for (int part = 0; part < Parts; part++) Read(e, part);
+                if (who == "the prompt's next pass") store.EndPrompt();
             }
             await accelerator.SynchronizeAsync();
             var got = await result.CopyToHostAsync<int>(0, Blocks / 2 * Experts * Parts * Samples);
             for (int i = 0; i < got.Length; i++)
             {
                 int part = i / Samples % Parts, e = i / (Parts * Samples) % Experts, next = i / (Experts * Parts * Samples) * 2 + 1, want = ExpertWord(next, part, e, Words - 1 - i % Samples * Stride);
-                if (got[i] != want) throw new Exception($"{(step ? "a decode step" : "a batch")} right after experts were sent ahead: block {next} expert {e} tensor {part} sample {i % Samples} is {got[i]:X8}, expected {want:X8}");
+                if (got[i] != want) throw new Exception($"{who} right after experts were sent ahead: block {next} expert {e} tensor {part} sample {i % Samples} is {got[i]:X8}, expected {want:X8}");
             }
         }
     });
