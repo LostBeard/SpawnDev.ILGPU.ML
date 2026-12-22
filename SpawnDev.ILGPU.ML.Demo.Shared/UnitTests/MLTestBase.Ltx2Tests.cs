@@ -1189,8 +1189,10 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 900000, Category = "HeavyModel")]
     public async Task Ltx2_AttentionKernels_Benchmark() => await RunTest(async accelerator =>
     {
-        const int H = 32, D = 128, C = H * D, L = 1024;
-        int N = int.TryParse(Environment.GetEnvironmentVariable("LTX2_ATTN_TOKENS"), out var nt) ? nt : 6144;
+        // 6144 tokens are 618 GFLOP in one launch: more than the CPU's cores do in the 120 s the Wasm backend gives a launch
+        bool wasm = accelerator.AcceleratorType == AcceleratorType.Wasm;
+        const int H = 32, D = 128, C = H * D; int L = wasm ? 256 : 1024;
+        int N = int.TryParse(Environment.GetEnvironmentVariable("LTX2_ATTN_TOKENS"), out var nt) ? nt : wasm ? 512 : 6144;
         var precise = new Trellis2.DiTKernels(accelerator) { PreciseActivations = true, ExactTensorCoreAttention = false };   // the portable fp32 kernel, whatever the env says
         var fast = new Trellis2.DiTKernels(accelerator);
         if (!precise.UsesFlashAttention(D)) throw new UnsupportedTestException($"{accelerator.AcceleratorType}: no flash attention for head width {D}");

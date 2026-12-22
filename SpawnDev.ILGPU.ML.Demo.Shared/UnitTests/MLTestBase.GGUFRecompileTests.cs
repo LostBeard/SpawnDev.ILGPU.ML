@@ -99,7 +99,7 @@ public abstract partial class MLTestBase
     /// K-quant super-block per row keeps every backend fast while still exercising the full
     /// fused-dequant path end-to-end.</summary>
     private static byte[] BuildTinyQuantizedLlamaGGUF(int embd, int vocab, int ffn, int ctx, Random rng,
-        string arch = "llama")
+        string arch = "llama", int slidingWindow = 0)
     {
         // ── Tensor payloads (GGUF storage order: [N rows][K contiguous], ne fastest-first) ──
         byte[] F32Bytes(int count, float center = 0f, float spread = 0.5f)
@@ -146,6 +146,8 @@ public abstract partial class MLTestBase
             ($"{arch}.feed_forward_length", (uint)ffn),
             ($"{arch}.context_length", (uint)ctx),
         };
+        if (slidingWindow > 0)   // every second block global: this model's only block is windowed
+            metadata = metadata.Append(($"{arch}.attention.sliding_window", (uint)slidingWindow)).Append(($"{arch}.attention.sliding_window_pattern", 2u)).ToArray();
 
         return SerializeGGUF(tensors, metadata);
     }

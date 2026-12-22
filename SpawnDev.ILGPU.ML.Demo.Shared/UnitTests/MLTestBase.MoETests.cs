@@ -352,10 +352,12 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 300000)]
     public Task MoE_Prompt_WalkThroughTheBlocks_SameBits() => RunTest(async accelerator =>
     {
-        bool cuda = accelerator.AcceleratorType == AcceleratorType.Cuda;
-        int nEmbd = cuda ? 1024 : 256, nFf = cuda ? 512 : 256, matrix = nEmbd * nFf;
-        const int Blocks = 3, nExpert = 12, topK = 4, Rows = 48, Parts = 3, Tokens = 4, SlotCount = 26;
-        const GGMLType gateUp = GGMLType.Q4_K, downType = GGMLType.Q6_K;
+        // On the CPU accelerator every output value of a row's product is a group of 64 threads, about 1 ms: 8 rows a part of 256 x 256 matrices took 426 s. Small matrices, then, and block types that allow them
+        bool cuda = accelerator.AcceleratorType == AcceleratorType.Cuda, cpu = accelerator.AcceleratorType == AcceleratorType.CPU;
+        int nEmbd = cuda ? 1024 : cpu ? 64 : 256, nFf = cuda ? 512 : cpu ? 32 : 256, matrix = nEmbd * nFf;
+        const int Blocks = 3, nExpert = 12, topK = 4, Parts = 3, Tokens = 4, SlotCount = 26;
+        int Rows = cpu ? 8 : 48;
+        GGMLType gateUp = cpu ? GGMLType.Q4_0 : GGMLType.Q4_K, downType = cpu ? GGMLType.Q8_0 : GGMLType.Q6_K;
         var rng = new Random(78);
         var types = new Dictionary<string, GGMLType>(); var file = new Dictionary<string, byte[]>();
         for (int b = 0; b < Blocks; b++)
@@ -377,7 +379,7 @@ public abstract partial class MLTestBase
                 long expert = new[] { "gate0", "up0", "down0" }.Sum(n => (file[n].Length / nExpert + 255L) / 256 * 256);
                 store.Open(SlotCount * expert, topK);
                 using var registry = new OperatorRegistry(accelerator) { QuantizedWeightTypes = types, Experts = store };
-                using var moe = new MoEOperator(registry) { BatchRows = 64 };                 // several batches a block
+                using var moe = new MoEOperator(registry) { BatchRows = cpu ? 12 : 64 };      // several batches a block
                 var pool = new BufferPool(accelerator); var result = new float[steps.Length * Blocks][];
                 var order = Enumerable.Range(0, steps.Length * Blocks).Select(i => (Step: i / Blocks, Block: i % Blocks));
                 if (walk) order = order.OrderBy(o => o.Step < Parts ? o.Block * Parts + o.Step : o.Step * 1000 + o.Block).ToArray();       // all parts through a block, then the next block

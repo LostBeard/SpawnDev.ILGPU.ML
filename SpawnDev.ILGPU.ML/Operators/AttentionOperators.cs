@@ -164,7 +164,7 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisp
                 $"FusedAttention shape mismatch: q={q.ElementCount} elems vs n_heads={nHeads}*head_dim={headDim}; " +
                 $"k={k.ElementCount} elems vs n_kv_heads={kvHeads}*head_dim={headDim}.");
 
-        // Contract: window 0 OR >= seqKV both mean global (no window constraint).
+        // 0 = no window. A window longer than the keys goes on as it is: it hides nothing yet, but a captured decode step is replayed over a longer context.
         int effWindow = window <= 0 ? int.MaxValue : window;
 
         // Optional 4th input = per-head attention sinks (gpt-oss attn_sinks, [n_head]): a learned logit

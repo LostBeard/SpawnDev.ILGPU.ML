@@ -138,9 +138,17 @@ public abstract partial class MLTestBase
         }
     });
 
+    private sealed class CopyingUnsqueeze : Operators.IOnnxOperator
+    {
+        public int Runs;
+        public string OpType => "Unsqueeze";
+        public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs) => new[] { inputs[0].Prepend(1).ToArray() };
+        public void Execute(Operators.OnnxOpContext ctx) { Runs++; int n = ctx.Inputs[0].ElementCount; ctx.Outputs[0].Data.SubView(0, n).CopyFrom(ctx.Inputs[0].Data.SubView(0, n)); }
+    }
+
     /// <summary>Two runs of one executor take turns (GraphExecutor.RunWithPausesAsync): both results are right, and each run also returns the scratch its nodes rent after the pause. The first
     /// one ends before the second goes on, and an ending run takes its list of scratch buffers with it. b lives over the pause and then only changes its shape: its buffer is handed on, not the one the
-    /// other run has rented under the same name since.</summary>
+    /// other run has rented under the same name since (that would cost the other run a copy).</summary>
     [TestMethod]
     public async Task PoolScratch_RunsThatTakeTurns_ReturnTheirScratch() => await RunTest(async accelerator =>
     {
@@ -161,6 +169,7 @@ public abstract partial class MLTestBase
             },
         };
         var registry = new Operators.OperatorRegistry(accelerator); registry.Register(new ThrowsOnDemand());
+        var copies = new CopyingUnsqueeze(); registry.Register(copies);                     // only runs when the executor could not hand the buffer on
         using var executor = new GraphExecutor(accelerator, new GraphCompiler(registry).Compile(graph), new Dictionary<string, Tensor>());
         var cuts = executor.CutsBetween("TestThrowsOnDemand").ToHashSet();
         if (cuts.Count != 1) throw new Exception($"{cuts.Count} pauses, expected one between the two nodes that rent scratch");
@@ -195,6 +204,7 @@ public abstract partial class MLTestBase
                 finally { executor.Pool.SwapScratchSink(sink); }
                 int rented = executor.Pool.RentedBuffers().Count;
                 if (before < 0) before = rented; else if (rented != before) throw new Exception($"{rented} buffers are rented after pass {pass}, {before} after the first");
+                if (copies.Runs > 0) throw new Exception($"pass {pass}: {copies.Runs} buffers were copied to change their shape instead of handed on");
             }
         }
         finally { foreach (var buf in bufs) buf.Dispose(); }

@@ -8,10 +8,12 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 // Split-KV decode attention (flash-decoding). A decode step has ONE query per head. The grouped kernel gives each head a single 64-thread block that walks the whole context, so a
 // 3,165-token context used 32 blocks and took 0.53 ms per layer where the bandwidth floor is ~0.03 ms (MEASURED 2026-10-16, RTX 4070, bfloat16 KV). Here the keys are cut into chunks of
 // SkChunk: one block per (kv head, chunk) scores its 128 keys (every query row of the kv group at once), softmaxes them, accumulates V and writes (max, sum, accumulator); a second small
-// kernel merges the chunks of each query with the usual log-sum-exp rescale. CUDA, heads of 128 or 256, no sinks, a few queries over at least SplitKvMinKeys keys.
+// kernel merges the chunks of each query with the usual log-sum-exp rescale. CUDA, heads of 128 or 256, a few queries over at least SplitKvMinKeys keys.
 //
 // Heads of 256 and key lists (2026-12-22, Qwen4: 16 query heads of 256 on 2 K/V heads): the register kernel gives a decode step 8 warps that walk 2,051 keys one after another, 1.73 ms a
 // block (MEASURED by Lore, RTX 2060, fp32 KV) where reading the 8.4 MB takes 0.025. A block holds half as many query rows of twice the width: the same shared memory and registers.
+//
+// Sinks (2026-12-22): a sink is one more score of the query, without a value: it joins where the chunks are merged.
 public partial class FusedAttentionKernel
 {
     /// <summary>Decode steps spread their keys over many blocks (CUDA). GGUF_ATTN_SPLITKV=0 turns it off (the A/B).</summary>
@@ -22,24 +24,28 @@ public partial class FusedAttentionKernel
     public long SplitKvCalls { get; private set; }
 
     private const int SkChunk = 128;     // keys per block
-    private const int SkGroup = 128;     // threads per block: 4 warps
-    private const int SkPass = 128;      // dims a block handles at once: 4 a lane when scoring, one a thread for V
-    private const int SkFloats = 2048;   // query values per block: rows x head dim, the same for both shapes
+    private const int SkFloats = 2048;   // the most query values per block (rows x head dim) any shape has
     private const int SkMaxRows = 16;    // the most query rows any shape has
     private const int SkListQueries = 4; // over a key list each query has its own blocks, so this many share nothing but the launch
 
-    /// <summary>Head width and the query rows (queries x heads per kv group) a block holds; rows x width = <see cref="SkFloats"/>.</summary>
+    /// <summary>Head width and the query rows (queries x heads per kv group) a block holds; rows x width is at most <see cref="SkFloats"/>.</summary>
     private interface ISplitShape
     {
         static abstract int Dim();
         static abstract int Rows();
+        /// <summary>Dims of a key each of a warp's 32 lanes reads at once when scoring.</summary>
+        static abstract int LaneDims();
+        /// <summary>Dims a block handles at once, 32 lanes x <see cref="LaneDims"/>, and its threads: one a dim for V.</summary>
+        static abstract int Pass();
         static abstract int Passes();
+        /// <summary>Keys a warp scores: the chunk over the block's warps.</summary>
+        static abstract int WarpKeys();
     }
-    private struct Split128 : ISplitShape { public static int Dim() => 128; public static int Rows() => 16; public static int Passes() => 1; }
-    private struct Split256 : ISplitShape { public static int Dim() => 256; public static int Rows() => 8; public static int Passes() => 2; }
+    private struct Split128 : ISplitShape { public static int Dim() => 128; public static int Rows() => 16; public static int LaneDims() => 4; public static int Pass() => 128; public static int Passes() => 1; public static int WarpKeys() => 32; }
+    private struct Split256 : ISplitShape { public static int Dim() => 256; public static int Rows() => 8; public static int LaneDims() => 4; public static int Pass() => 128; public static int Passes() => 2; public static int WarpKeys() => 32; }
 
-    private readonly Dictionary<(Type, int Dim, bool Listed), object> _splitKernels = new();
-    private readonly Dictionary<(int Dim, bool Listed), Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>> _splitCombine = new();
+    private readonly Dictionary<(Type Value, Type Shape, Type Keys), object> _splitKernels = new();
+    private readonly Dictionary<(Type Shape, Type Keys), Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>> _splitCombine = new();
     private MemoryBuffer1D<float, Stride1D.Dense>? _splitScratch;
     private readonly List<MemoryBuffer1D<float, Stride1D.Dense>> _retiredSplitScratch = new();
 
@@ -56,45 +62,54 @@ public partial class FusedAttentionKernel
 
     private static int SplitChunks(int keys) => (keys + SkChunk - 1) / SkChunk;
 
-    /// <summary>Whether the split-KV kernels take this attention. <paramref name="keys"/>: the keys a query walks (with a key list its steps).</summary>
-    private bool ServesSplitKv(int headDim, int seqQ, int rowsPerQuery, int keys, int sinkCount, bool listed)
+    /// <summary>Whether the split-KV kernels take this attention. <paramref name="keys"/>: the keys a query walks. <paramref name="ownKeys"/>: each query has its own (a key list, a window).</summary>
+    private bool ServesSplitKv(int headDim, int seqQ, int rowsPerQuery, int keys, bool ownKeys)
     {
-        if (!EnableSplitKvDecode || _accelerator.AcceleratorType != AcceleratorType.Cuda || sinkCount != 0 || keys < SplitKvMinKeys || headDim is not (128 or 256)) return false;
-        int maxRows = SkFloats / headDim;
-        return listed ? seqQ <= SkListQueries && rowsPerQuery <= maxRows : (long)seqQ * rowsPerQuery <= maxRows;
+        if (!EnableSplitKvDecode || _accelerator.AcceleratorType != AcceleratorType.Cuda || keys < SplitKvMinKeys) return false;
+        int maxRows = headDim switch { 128 => Split128.Rows(), 256 => Split256.Rows(), _ => 0 };
+        return ownKeys ? seqQ <= SkListQueries && rowsPerQuery <= maxRows : (long)seqQ * rowsPerQuery <= maxRows;
     }
 
     private void DispatchSplitKv<T>(ArrayView1D<float, Stride1D.Dense> Q, ArrayView1D<T, Stride1D.Dense> K, ArrayView1D<T, Stride1D.Dense> V, ArrayView1D<float, Stride1D.Dense> output,
-        ArrayView1D<int, Stride1D.Dense> p, ArrayView1D<float, Stride1D.Dense>? list, int nHeads, int kvHeads, int seqQ, int headDim, int chunks)
+        ArrayView1D<float, Stride1D.Dense> sinks, ArrayView1D<int, Stride1D.Dense> p, ArrayView1D<float, Stride1D.Dense>? list, bool windowed, int nHeads, int kvHeads, int seqQ, int headDim, int chunks)
         where T : unmanaged, INumber<T>
     {
-        bool listed = list.HasValue, wide = headDim == 256;
-        int blocks = kvHeads * chunks * (listed ? seqQ : 1);                       // a block's rows share their keys: with a list those are the heads of one query
-        int rows = nHeads / kvHeads * (listed ? 1 : seqQ);
-        var scratch = SplitScratch(checked(blocks * rows * (headDim + 2)));
-        var config = new KernelConfig(blocks, SkGroup);
-        if (list is { } l)
-        {
-            if (!_splitKernels.TryGetValue((typeof(T), headDim, true), out var k))
-                _splitKernels[(typeof(T), headDim, true)] = k = _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>,
-                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(wide ? SplitKvPartial256ListedImpl<T> : SplitKvPartial128ListedImpl<T>);
-            ((Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>)k)(config, Q, K, V, scratch, p, l);
-            LastListedKernel = "split";
-        }
-        else
-        {
-            if (!_splitKernels.TryGetValue((typeof(T), headDim, false), out var k))
-                _splitKernels[(typeof(T), headDim, false)] = k = _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>,
-                    ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(wide ? SplitKvPartial256Impl<T> : SplitKvPartial128Impl<T>);
-            ((Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                ArrayView1D<int, Stride1D.Dense>>)k)(config, Q, K, V, scratch, p);
-        }
-        if (!_splitCombine.TryGetValue((headDim, listed), out var combine))
-            _splitCombine[(headDim, listed)] = combine = _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(
-                (wide, listed) switch { (false, false) => SplitKvCombine128Impl, (false, true) => SplitKvCombine128ListedImpl, (true, false) => SplitKvCombine256Impl, _ => SplitKvCombine256ListedImpl });
-        combine(new KernelConfig(nHeads * seqQ, SkGroup), scratch, output, p);
+        if (headDim == 128) Shape<Split128>(); else Shape<Split256>();
         SplitKvCalls++;
+
+        void Shape<TShape>() where TShape : struct, ISplitShape
+        {
+            if (list.HasValue) Keys<TShape, ListedKeys>(); else if (windowed) Keys<TShape, WindowKeys>(); else Keys<TShape, AllKeys>();
+        }
+        void Keys<TShape, TKeys>() where TShape : struct, ISplitShape where TKeys : struct, IKeyOrder
+        {
+            int shared = TKeys.SharedBy(seqQ);                                          // a block's rows read the same keys: where each query has its own, they are the heads of one
+            int blocks = kvHeads * chunks * (seqQ / shared), rows = nHeads / kvHeads * shared;
+            var scratch = SplitScratch(checked(blocks * rows * (headDim + 2)));
+            var config = new KernelConfig(blocks, TShape.Pass());
+            var key = (typeof(T), typeof(TShape), typeof(TKeys));
+            if (list is { } l)
+            {
+                if (!_splitKernels.TryGetValue(key, out var k))
+                    _splitKernels[key] = k = _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>,
+                        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(SplitKvPartialListedImpl<T, TShape>);
+                ((Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                    ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>)k)(config, Q, K, V, scratch, p, l);
+                LastListedKernel = "split";
+            }
+            else
+            {
+                if (!_splitKernels.TryGetValue(key, out var k))
+                    _splitKernels[key] = k = _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>,
+                        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(SplitKvPartialImpl<T, TShape, TKeys>);
+                ((Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+                    ArrayView1D<int, Stride1D.Dense>>)k)(config, Q, K, V, scratch, p);
+            }
+            if (!_splitCombine.TryGetValue((typeof(TShape), typeof(TKeys)), out var combine))
+                _splitCombine[(typeof(TShape), typeof(TKeys))] = combine = _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>,
+                    ArrayView1D<float, Stride1D.Dense>>(SplitKvCombineImpl<TShape, TKeys>);
+            combine(new KernelConfig(nHeads * seqQ, TShape.Pass()), scratch, output, p, sinks);
+        }
     }
 
     private void DisposeSplitKv()
@@ -104,19 +119,12 @@ public partial class FusedAttentionKernel
         _retiredSplitScratch.Clear();
     }
 
-    private static void SplitKvPartial128Impl<T>(ArrayView1D<float, Stride1D.Dense> Q, ArrayView1D<T, Stride1D.Dense> K, ArrayView1D<T, Stride1D.Dense> V, ArrayView1D<float, Stride1D.Dense> partials,
-        ArrayView1D<int, Stride1D.Dense> p) where T : unmanaged, INumber<T> => SplitKvPartialBody<T, Split128, AllKeys>(Q, K, V, partials, p, Q);
-    private static void SplitKvPartial256Impl<T>(ArrayView1D<float, Stride1D.Dense> Q, ArrayView1D<T, Stride1D.Dense> K, ArrayView1D<T, Stride1D.Dense> V, ArrayView1D<float, Stride1D.Dense> partials,
-        ArrayView1D<int, Stride1D.Dense> p) where T : unmanaged, INumber<T> => SplitKvPartialBody<T, Split256, AllKeys>(Q, K, V, partials, p, Q);
-    private static void SplitKvPartial128ListedImpl<T>(ArrayView1D<float, Stride1D.Dense> Q, ArrayView1D<T, Stride1D.Dense> K, ArrayView1D<T, Stride1D.Dense> V, ArrayView1D<float, Stride1D.Dense> partials,
-        ArrayView1D<int, Stride1D.Dense> p, ArrayView1D<float, Stride1D.Dense> list) where T : unmanaged, INumber<T> => SplitKvPartialBody<T, Split128, ListedKeys>(Q, K, V, partials, p, list);
-    private static void SplitKvPartial256ListedImpl<T>(ArrayView1D<float, Stride1D.Dense> Q, ArrayView1D<T, Stride1D.Dense> K, ArrayView1D<T, Stride1D.Dense> V, ArrayView1D<float, Stride1D.Dense> partials,
-        ArrayView1D<int, Stride1D.Dense> p, ArrayView1D<float, Stride1D.Dense> list) where T : unmanaged, INumber<T> => SplitKvPartialBody<T, Split256, ListedKeys>(Q, K, V, partials, p, list);
-
-    private static void SplitKvCombine128Impl(ArrayView1D<float, Stride1D.Dense> partials, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<int, Stride1D.Dense> p) => SplitKvCombineBody<Split128, AllKeys>(partials, output, p);
-    private static void SplitKvCombine256Impl(ArrayView1D<float, Stride1D.Dense> partials, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<int, Stride1D.Dense> p) => SplitKvCombineBody<Split256, AllKeys>(partials, output, p);
-    private static void SplitKvCombine128ListedImpl(ArrayView1D<float, Stride1D.Dense> partials, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<int, Stride1D.Dense> p) => SplitKvCombineBody<Split128, ListedKeys>(partials, output, p);
-    private static void SplitKvCombine256ListedImpl(ArrayView1D<float, Stride1D.Dense> partials, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<int, Stride1D.Dense> p) => SplitKvCombineBody<Split256, ListedKeys>(partials, output, p);
+    private static void SplitKvPartialImpl<T, TShape, TKeys>(ArrayView1D<float, Stride1D.Dense> Q, ArrayView1D<T, Stride1D.Dense> K, ArrayView1D<T, Stride1D.Dense> V, ArrayView1D<float, Stride1D.Dense> partials,
+        ArrayView1D<int, Stride1D.Dense> p) where T : unmanaged, INumber<T> where TShape : struct, ISplitShape where TKeys : struct, IKeyOrder
+        => SplitKvPartialBody<T, TShape, TKeys>(Q, K, V, partials, p, Q);
+    private static void SplitKvPartialListedImpl<T, TShape>(ArrayView1D<float, Stride1D.Dense> Q, ArrayView1D<T, Stride1D.Dense> K, ArrayView1D<T, Stride1D.Dense> V, ArrayView1D<float, Stride1D.Dense> partials,
+        ArrayView1D<int, Stride1D.Dense> p, ArrayView1D<float, Stride1D.Dense> list) where T : unmanaged, INumber<T> where TShape : struct, ISplitShape
+        => SplitKvPartialBody<T, TShape, ListedKeys>(Q, K, V, partials, p, list);
 
     /// <summary>
     /// Pass 1. Block = (query set, kv head, chunk of 128 keys); its rows are the (query, head of this kv group) pairs that read the same keys. Writes per row the chunk's max score, the sum
@@ -127,7 +135,7 @@ public partial class FusedAttentionKernel
         ArrayView1D<float, Stride1D.Dense> partials, ArrayView1D<int, Stride1D.Dense> p, ArrayView1D<float, Stride1D.Dense> list)
         where T : unmanaged, INumber<T> where TShape : struct, ISplitShape where TKeys : struct, IKeyOrder
     {
-        int BH = p[0], SQ = p[1], steps = p[2];
+        int BH = p[0], SQ = p[1], steps = TKeys.Steps(p[2], p[7] + p[1]);
         float scale = Interop.IntAsFloat((uint)p[4]);
         int causal = p[5];
         int window = p[6];
@@ -155,7 +163,7 @@ public partial class FusedAttentionKernel
         var rowM = SharedMemory.Allocate<float>(SkMaxRows);
         var rowL = SharedMemory.Allocate<float>(SkMaxRows);
 
-        for (int i = tid; i < rows * TShape.Dim(); i += SkGroup)
+        for (int i = tid; i < rows * TShape.Dim(); i += TShape.Pass())
         {
             int r = i / TShape.Dim(), d = i % TShape.Dim();
             int sq = firstQuery + r / gqaGroup;
@@ -165,36 +173,35 @@ public partial class FusedAttentionKernel
         }
         Group.Barrier();
 
-        // Scores. A warp takes one key at a time and its 32 lanes read 128 of the key's dims together (4 each: one coalesced row), dot them with the query rows they hold in registers, and
-        // add the lanes up with butterfly shuffles; lane r then keeps row r's score. 4 warps x 32 keys = the chunk's 128 keys. (shfl.sync: every thread of the warp takes part, so what
+        // Scores. A warp takes one key at a time and its 32 lanes read 128 of the key's dims together (4 each: one coalesced row), dot them with the query rows they hold
+        // in registers, and add the lanes up with butterfly shuffles; lane r then keeps row r's score. 4 warps x 32 keys = the chunk's 128 keys. (shfl.sync: every thread of the warp takes part, so what
         // surrounds the shuffles may depend on the block and the warp, never on the lane.)
         int lane = tid % 32, warp = tid / 32;
         var qr = new float[SkFloats / 32];
         for (int r = 0; r < TShape.Rows(); r++)
             for (int n = 0; n < TShape.Passes(); n++)
-                for (int i = 0; i < 4; i++) qr[(r * TShape.Passes() + n) * 4 + i] = qs[r * TShape.Dim() + n * SkPass + lane * 4 + i];
-        for (int jj = 0; jj < 32; jj++)
+                for (int i = 0; i < TShape.LaneDims(); i++) qr[(r * TShape.Passes() + n) * TShape.LaneDims() + i] = qs[r * TShape.Dim() + n * TShape.Pass() + lane * TShape.LaneDims() + i];
+        for (int jj = 0; jj < TShape.WarpKeys(); jj++)
         {
-            int j = warp * 32 + jj;
+            int j = warp * TShape.WarpKeys() + jj;
             int step = split * SkChunk + j;
             int key = TKeys.Key(list, keyRow, keyShift, blocks, firstPos, step);
             var red = new float[SkMaxRows];
             for (int r = 0; r < TShape.Rows(); r++) red[r] = 0f;
             if (step < steps)
             {
-                int kBase = kvHead * kvHeadStride + TKeys.Slot(key, lastSlot) * kvTokenStride + lane * 4;
+                int kBase = kvHead * kvHeadStride + TKeys.Slot(key, lastSlot) * kvTokenStride + lane * TShape.LaneDims();
                 for (int n = 0; n < TShape.Passes(); n++)
                 {
-                    float k0 = PrecisionConvert.ConvertToSingle(K[kBase + n * SkPass]);
-                    float k1 = PrecisionConvert.ConvertToSingle(K[kBase + n * SkPass + 1]);
-                    float k2 = PrecisionConvert.ConvertToSingle(K[kBase + n * SkPass + 2]);
-                    float k3 = PrecisionConvert.ConvertToSingle(K[kBase + n * SkPass + 3]);
+                    var kd = new float[4];
+                    for (int i = 0; i < TShape.LaneDims(); i++) kd[i] = PrecisionConvert.ConvertToSingle(K[kBase + n * TShape.Pass() + i]);
                     for (int r = 0; r < TShape.Rows(); r++)
                     {
-                        int at = (r * TShape.Passes() + n) * 4;
+                        int at = (r * TShape.Passes() + n) * TShape.LaneDims();
                         if (r < rows)
                         {
-                            float dot = qr[at] * k0 + qr[at + 1] * k1 + qr[at + 2] * k2 + qr[at + 3] * k3;
+                            float dot = qr[at] * kd[0];
+                            for (int i = 1; i < TShape.LaneDims(); i++) dot += qr[at + i] * kd[i];
                             red[r] = n == 0 ? dot : red[r] + dot;
                         }
                     }
@@ -253,7 +260,7 @@ public partial class FusedAttentionKernel
                 int vBase = kvHead * kvHeadStride + TKeys.Slot(TKeys.Key(list, keyRow, keyShift, blocks, firstPos, step), lastSlot) * kvTokenStride + tid;
                 for (int n = 0; n < TShape.Passes(); n++)
                 {
-                    float vv = PrecisionConvert.ConvertToSingle(V[vBase + n * SkPass]);
+                    float vv = PrecisionConvert.ConvertToSingle(V[vBase + n * TShape.Pass()]);
                     for (int r = 0; r < TShape.Rows(); r++)
                         if (r < rows) acc[r * TShape.Passes() + n] = float.MultiplyAddEstimate(sc[r * SkChunk + j], vv, acc[r * TShape.Passes() + n]);
                 }
@@ -262,7 +269,7 @@ public partial class FusedAttentionKernel
         int first = (set * nSplits + split) * rows;
         for (int r = 0; r < TShape.Rows(); r++)
             if (r < rows)
-                for (int n = 0; n < TShape.Passes(); n++) partials[(first + r) * (TShape.Dim() + 2) + n * SkPass + tid] = acc[r * TShape.Passes() + n];
+                for (int n = 0; n < TShape.Passes(); n++) partials[(first + r) * (TShape.Dim() + 2) + n * TShape.Pass() + tid] = acc[r * TShape.Passes() + n];
         if (tid < rows)
         {
             int b = (first + tid) * (TShape.Dim() + 2) + TShape.Dim();
@@ -271,9 +278,14 @@ public partial class FusedAttentionKernel
         }
     }
 
-    /// <summary>Pass 2: one block per (head, query); merges the key chunks with a log-sum-exp rescale and writes the output (layout flags as the other kernels).</summary>
+    private static void SplitKvCombineImpl<TShape, TKeys>(ArrayView1D<float, Stride1D.Dense> partials, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<int, Stride1D.Dense> p,
+        ArrayView1D<float, Stride1D.Dense> sinks) where TShape : struct, ISplitShape where TKeys : struct, IKeyOrder
+        => SplitKvCombineBody<TShape, TKeys>(partials, output, p, sinks);
+
+    /// <summary>Pass 2: one block per (head, query); merges the key chunks, and the head's sink if it has one, with a log-sum-exp rescale and writes the output (layout flags as the other kernels).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void SplitKvCombineBody<TShape, TKeys>(ArrayView1D<float, Stride1D.Dense> partials, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<int, Stride1D.Dense> p)
+    private static void SplitKvCombineBody<TShape, TKeys>(ArrayView1D<float, Stride1D.Dense> partials, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<int, Stride1D.Dense> p,
+        ArrayView1D<float, Stride1D.Dense> sinks)
         where TShape : struct, ISplitShape where TKeys : struct, IKeyOrder
     {
         int BH = p[0], SQ = p[1];
@@ -292,6 +304,13 @@ public partial class FusedAttentionKernel
         for (int sp = 0; sp < nSplits; sp++)
             maxM = MathF.Max(maxM, partials[((set * nSplits + sp) * rows + r) * (TShape.Dim() + 2) + TShape.Dim()]);
         float L = 0f;
+        int sinkCount = p[9];
+        if (sinkCount > 0)
+        {
+            float sink = sinks[bh % sinkCount];
+            maxM = MathF.Max(maxM, sink);
+            L = IntrinsicMath.Fast.Exp(sink - maxM);
+        }
         var A = new float[2];
         A[0] = 0f; A[1] = 0f;
         for (int sp = 0; sp < nSplits; sp++)
@@ -300,9 +319,9 @@ public partial class FusedAttentionKernel
             float m = partials[b + TShape.Dim()];
             float w = m > -1e29f ? IntrinsicMath.Fast.Exp(m - maxM) : 0f;
             L = float.MultiplyAddEstimate(partials[b + TShape.Dim() + 1], w, L);
-            for (int n = 0; n < TShape.Passes(); n++) A[n] = float.MultiplyAddEstimate(partials[b + n * SkPass + d], w, A[n]);
+            for (int n = 0; n < TShape.Passes(); n++) A[n] = float.MultiplyAddEstimate(partials[b + n * TShape.Pass() + d], w, A[n]);
         }
         int oBase = p[11] == 1 ? (sq * BH + bh) * TShape.Dim() : (bh * SQ + sq) * TShape.Dim();
-        for (int n = 0; n < TShape.Passes(); n++) output[oBase + n * SkPass + d] = A[n] / (L + 1e-10f);
+        for (int n = 0; n < TShape.Passes(); n++) output[oBase + n * TShape.Pass() + d] = A[n] / (L + 1e-10f);
     }
 }

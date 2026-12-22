@@ -13,6 +13,8 @@ public partial class FusedAttentionKernel
     private interface IKeyOrder
     {
         static abstract int Param(ArrayView1D<int, Stride1D.Dense> p, int index);
+        /// <summary>The keys a query walks: <paramref name="most"/> (p[2]), where <paramref name="end"/> is the position after the call's last query.</summary>
+        static abstract int Steps(int most, int end);
         /// <summary>The listed blocks of the query at position <paramref name="qPos"/>: every complete block up to it, at most the budget.</summary>
         static abstract int Blocks(int budget, int shift, int qPos);
         /// <summary>The position of the i-th key. Past the query's last one it is a position after the query, which the causal mask drops.</summary>
@@ -26,6 +28,7 @@ public partial class FusedAttentionKernel
     private struct AllKeys : IKeyOrder
     {
         public static int Param(ArrayView1D<int, Stride1D.Dense> p, int index) => 0;
+        public static int Steps(int most, int end) => most;
         public static int Blocks(int budget, int shift, int qPos) => 0;
         public static int Key(ArrayView1D<float, Stride1D.Dense> list, int row, int shift, int blocks, int qPos, int i) => i;
         public static int Slot(int key, int last) => key;
@@ -35,6 +38,7 @@ public partial class FusedAttentionKernel
     private struct ListedKeys : IKeyOrder
     {
         public static int Param(ArrayView1D<int, Stride1D.Dense> p, int index) => p[index];
+        public static int Steps(int most, int end) => most;
         public static int Blocks(int budget, int shift, int qPos) => IntrinsicMath.Min(budget, (qPos + 1) >> shift);
         public static int Key(ArrayView1D<float, Stride1D.Dense> list, int row, int shift, int blocks, int qPos, int i)
         {
@@ -46,6 +50,43 @@ public partial class FusedAttentionKernel
         // never outside the store, whatever the list holds: a NaN upstream may give a wrong answer, not a read that takes the device down
         public static int Slot(int key, int last) => IntrinsicMath.Max(IntrinsicMath.Min(key, last), 0);
         public static int SharedBy(int queries) => 1;
+    }
+
+    /// <summary>
+    /// The keys inside a causal sliding window: the query at qPos starts at its own first visible key ("blocks" here) and walks the window's length (p[15] and p[2]), or all there is while the
+    /// context is shorter. That bound is taken in the kernel: a captured decode step can replay values that grow with the cursor, not the smaller of two. No step is past the call's last query.
+    /// </summary>
+    private struct WindowKeys : IKeyOrder
+    {
+        public static int Param(ArrayView1D<int, Stride1D.Dense> p, int index) => p[index];
+        public static int Steps(int most, int end) => IntrinsicMath.Min(most, end);
+        public static int Blocks(int budget, int shift, int qPos) => IntrinsicMath.Max(qPos - budget + 1, 0);
+        public static int Key(ArrayView1D<float, Stride1D.Dense> list, int row, int shift, int blocks, int qPos, int i) => blocks + i;
+        public static int Slot(int key, int last) => key;
+        public static int SharedBy(int queries) => 1;
+    }
+
+    /// <summary>A causal window smaller than the store: each query walks its window instead of every key (2026-12-22). GGUF_ATTN_WINDOW=0 turns it off (the A/B).</summary>
+    public static bool EnableWindowKeys = Environment.GetEnvironmentVariable("GGUF_ATTN_WINDOW") != "0";
+    /// <summary>Attentions of this instance whose queries walked their window only (tests).</summary>
+    public long WindowedCalls { get; private set; }
+
+    /// <summary>
+    /// Whether the queries walk their window instead of all keys. In a chat gpt-oss (window 128) walked 2,500 keys in its windowed blocks to use 128 of them, and the
+    /// parts of a long prompt did the same for every query. The size of the STORE decides, not today's length: a captured decode step keeps the kernel it was
+    /// captured with, and the context grows past the window later.
+    /// </summary>
+    private static bool WalksWindow(bool causal, int window, int kvOffset, int seqQ, int seqKV, long storeKeys)
+        => EnableWindowKeys && causal && kvOffset >= 0 && (long)kvOffset + seqQ <= seqKV && window < storeKeys;
+
+    private int[] WindowParams(int[] dense, int walked)
+    {
+        var p = new int[18];
+        dense.CopyTo(p, 0);
+        p[2] = _accelerator.AcceleratorType == AcceleratorType.WebGL ? walked : dense[6];   // WebGL's score passes size their launches by it (and nothing is captured there)
+        p[14] = SplitChunks(walked);
+        p[15] = dense[6];
+        return p;
     }
 
     /// <summary>
