@@ -80,6 +80,10 @@ public static class GGUFGraphBuilder
         int vocabSize = (int)model.VocabSize;
         int embedDim = (int)model.EmbeddingLength;
         int nLayers = (int)model.BlockCount;
+        // Qwen4 (qwen4exp) counts its MTP block (blk.N + blk.N.nextn.*, speculative decoding only) in block_count:
+        // the trunk is block_count - nextn_predict_layers (llama.cpp hparams.n_layer()).
+        if (arch == "qwen4exp")
+            nLayers -= (int)model.GetMetadataInt($"{model.Architecture}.nextn_predict_layers", 0);
         int nHeads = (int)model.AttentionHeadCount;
         int nKVHeads = (int)model.AttentionHeadCountKV;
         if (nKVHeads == 0) nKVHeads = nHeads;
@@ -156,6 +160,29 @@ public static class GGUFGraphBuilder
             }
         }
 
+        // ── Qwen4 (qwen4exp) hyper-connections: hc parallel residual streams [1, seq, hc*n_embd] replace every
+        //    layer norm and the output norm (Plans/qwen4exp-arch-spec-2026-12-21.md). The wide residual starts as
+        //    hc copies of the embedding. Presence-based: blk.0.hc_attn_norm. ──
+        bool isHC = FindTensor(model, "blk.0.hc_attn_norm.weight") != null;
+        int hcCount = isHC ? (int)model.GetMetadataInt($"{model.Architecture}.hyper_connection.count", 4) : 1;
+        float hcEps = model.GetMetadataFloat($"{model.Architecture}.attention.layer_norm_rms_epsilon", 1e-6f);
+        string? pleEmbd = null;
+        if (isHC)
+        {
+            if (acceptInputsEmbeds)
+                throw new NotSupportedException("qwen4exp: inputs_embeds entry is not supported yet (the PLE n-gram hash needs the token ids).");
+            AddNode(graph, "HCExpand", new[] { prevOutput }, new[] { "hc_init" }, Attrs("hc", (long)hcCount));
+            prevOutput = "hc_init";
+            // PLE n-gram hash embeddings: gathered on the host from the token ids (PleEmbedSource), one node for
+            // the whole model; the PLE block(s) below read it.
+            var pleSrc = PleEmbedSource.TryCreate(model);
+            if (pleSrc != null)
+            {
+                pleEmbd = "ple_embd";
+                AddNode(graph, "PLEEmbed", new[] { "input_ids" }, new[] { pleEmbd }, Attrs("dim", (long)pleSrc.Dim));
+            }
+        }
+
         // ═══════════════════════════════════════════════════════════
         //  2. Transformer blocks
         // ═══════════════════════════════════════════════════════════
@@ -164,9 +191,16 @@ public static class GGUFGraphBuilder
             string pfx = $"blk.{layer}";
             string layerIn = prevOutput;
 
-            // ── Attention norm ──
+            // ── Attention norm (hyper-connection models: the PLE block, then the stream mixer) ──
             string normOut = $"{pfx}_attn_norm";
-            AddNorm(graph, model, weights, $"{pfx}.attn_norm", layerIn, normOut, embedDim, useRMSNorm);
+            string? hcInjectAttn = null, hcInjectFfn = null;
+            if (isHC)
+            {
+                if (pleEmbd != null && FindTensor(model, $"{pfx}.ple_key.weight") != null)
+                    layerIn = AddPle(graph, model, weights, pfx, layer, layerIn, pleEmbd, hcCount, hcEps, quantizedBytes, transposeOnUpload, lowPBytes);
+                hcInjectAttn = AddHCMix(graph, model, weights, $"{pfx}.hc_attn", layerIn, normOut, hcCount, hcEps, quantizedBytes, transposeOnUpload, lowPBytes);
+            }
+            else AddNorm(graph, model, weights, $"{pfx}.attn_norm", layerIn, normOut, embedDim, useRMSNorm);
 
             // ── Mixer selection ── LFM2 interleaves short-conv layers (blk.N.shortconv.*) with attention
             // layers. A short-conv layer replaces the whole attention sublayer with the gated causal
@@ -187,7 +221,7 @@ public static class GGUFGraphBuilder
                 AddLinear(graph, model, weights, $"{pfx}.shortconv.out_proj", convY, scOut, quantizedBytes, transposeOnUpload, lowPBytes);
                 attnResInput = scOut;
             }
-            else if (FindTensor(model, $"{pfx}.attn_qkv.weight") != null)
+            else if (FindTensor(model, $"{pfx}.attn_qkv.weight") != null || FindTensor(model, $"{pfx}.attn_qkv_gate.weight") != null)
             {
                 // ── Qwen3-Next Gated DeltaNet (linear-attention) mixer ── the 24 non-full-attn layers of arch
                 // qwen35. Projections are graph MatMul nodes; the GatedDeltaNet node does conv+SiLU / L2norm /
@@ -199,10 +233,33 @@ public static class GGUFGraphBuilder
                 int gdnVHeads = gdnHeadDim > 0 ? gdnInner / gdnHeadDim : 32;
 
                 string qkv = $"{pfx}_gdn_qkv", zGate = $"{pfx}_gdn_z", aProj = $"{pfx}_gdn_a", bProj = $"{pfx}_gdn_b";
-                AddLinear(graph, model, weights, $"{pfx}.attn_qkv", normOut, qkv, quantizedBytes, transposeOnUpload, lowPBytes);
-                AddLinear(graph, model, weights, $"{pfx}.attn_gate", normOut, zGate, quantizedBytes, transposeOnUpload, lowPBytes);
-                AddLinear(graph, model, weights, $"{pfx}.ssm_alpha", normOut, aProj, quantizedBytes, transposeOnUpload, lowPBytes);
-                AddLinear(graph, model, weights, $"{pfx}.ssm_beta", normOut, bProj, quantizedBytes, transposeOnUpload, lowPBytes);
+                // Qwen4 (qwen4exp) merges the projections that read the same input: attn_qkv_gate = rows [qkv | z],
+                // ssm_beta_alpha = rows [beta | alpha]. One MatMul each, then a Split on the last axis.
+                if (FindTensor(model, $"{pfx}.attn_qkv_gate.weight") != null)
+                {
+                    string qkvz = $"{pfx}_gdn_qkvz";
+                    AddLinear(graph, model, weights, $"{pfx}.attn_qkv_gate", normOut, qkvz, quantizedBytes, transposeOnUpload, lowPBytes);
+                    long cDim = 2L * gdnKHeads * gdnHeadDim + (long)gdnVHeads * gdnHeadDim, zDim = (long)gdnVHeads * gdnHeadDim;
+                    AddNode(graph, "Split", new[] { qkvz }, new[] { qkv, zGate }, new Dictionary<string, JsonElement>
+                    { ["axis"] = MLJson.ToElement(-1L), ["split"] = MLJson.ToElement(new long[] { cDim, zDim }) });
+                }
+                else
+                {
+                    AddLinear(graph, model, weights, $"{pfx}.attn_qkv", normOut, qkv, quantizedBytes, transposeOnUpload, lowPBytes);
+                    AddLinear(graph, model, weights, $"{pfx}.attn_gate", normOut, zGate, quantizedBytes, transposeOnUpload, lowPBytes);
+                }
+                if (FindTensor(model, $"{pfx}.ssm_beta_alpha.weight") != null)
+                {
+                    string ba = $"{pfx}_gdn_ba";
+                    AddLinear(graph, model, weights, $"{pfx}.ssm_beta_alpha", normOut, ba, quantizedBytes, transposeOnUpload, lowPBytes);
+                    AddNode(graph, "Split", new[] { ba }, new[] { bProj, aProj }, new Dictionary<string, JsonElement>
+                    { ["axis"] = MLJson.ToElement(-1L), ["split"] = MLJson.ToElement(new long[] { gdnVHeads, gdnVHeads }) });
+                }
+                else
+                {
+                    AddLinear(graph, model, weights, $"{pfx}.ssm_alpha", normOut, aProj, quantizedBytes, transposeOnUpload, lowPBytes);
+                    AddLinear(graph, model, weights, $"{pfx}.ssm_beta", normOut, bProj, quantizedBytes, transposeOnUpload, lowPBytes);
+                }
 
                 // Raw F32 side tensors (conv weight + per-head A_log/dt_bias + the gated-norm weight).
                 string RawTensor(string name)
@@ -213,7 +270,7 @@ public static class GGUFGraphBuilder
                 }
                 string convWName = RawTensor($"{pfx}.ssm_conv1d.weight");
                 string ssmAName = RawTensor($"{pfx}.ssm_a");
-                string ssmDtName = RawTensor($"{pfx}.ssm_dt");
+                string ssmDtName = RawTensor(FindTensor(model, $"{pfx}.ssm_dt.bias") != null ? $"{pfx}.ssm_dt.bias" : $"{pfx}.ssm_dt");
                 string ssmNormName = RawTensor($"{pfx}.ssm_norm.weight");
 
                 string gdnOut = $"{pfx}_gdn_out";
@@ -224,6 +281,8 @@ public static class GGUFGraphBuilder
                     ["num_v_heads"] = MLJson.ToElement((long)gdnVHeads),
                     ["head_v_dim"] = MLJson.ToElement((long)gdnHeadDim),
                     ["layer"] = MLJson.ToElement((long)layer),
+                    // Qwen4: the output gate is sigmoid(z) (Qwen3-Next: silu(z)).
+                    ["gate_sigmoid"] = MLJson.ToElement(arch == "qwen4exp" ? 1L : 0L),
                 };
                 AddNode(graph, "GatedDeltaNet",
                     new[] { qkv, zGate, aProj, bProj, convWName, ssmAName, ssmDtName, ssmNormName },
@@ -260,7 +319,7 @@ public static class GGUFGraphBuilder
             //    (HF Qwen3NextAttention: attn_output * torch.sigmoid(gate)). numpy-ref verified.
             string qForAttn = qOut;
             string? qwen35GateFlat = null;
-            if (arch == "qwen35")
+            if (arch == "qwen35" || arch == "qwen4exp")
             {
                 string qg4d = $"{pfx}_qg_4d";        // [1,seq,nHeads,2*hd]
                 AddNode(graph, "Reshape", new[] { qOut }, new[] { qg4d },
@@ -436,7 +495,14 @@ public static class GGUFGraphBuilder
             // Keep the residual Add UNFUSED only for the true gemma sandwich (so its wiring stays explicit).
             bool gemmaSandwich = hasFfnNorm && FindTensor(model, $"{pfx}.post_attention_norm.weight") != null;
             var ffnNormW = (useRMSNorm && !gemmaSandwich) ? FindTensor(model, $"{ffnNormPrefix}.weight") : null;
-            if (ffnNormW != null)
+            if (isHC)
+            {
+                // Hyper-connections: add the mixer output back to every stream with its own weight, then mix the
+                // streams down again for the FFN.
+                AddNode(graph, "HCCombine", new[] { layerIn, attnResInput, hcInjectAttn! }, new[] { residual1 }, Attrs("hc", (long)hcCount));
+                hcInjectFfn = AddHCMix(graph, model, weights, $"{pfx}.hc_ffn", residual1, ffnNormOut, hcCount, hcEps, quantizedBytes, transposeOnUpload, lowPBytes);
+            }
+            else if (ffnNormW != null)
             {
                 ExtractWeight(model, ffnNormW, weights);
                 graph.Initializers[ffnNormW.Name] = ffnNormW.Shape;
@@ -455,7 +521,29 @@ public static class GGUFGraphBuilder
             string ffnOut = $"{pfx}_ffn_out";
             if (FindTensor(model, $"{pfx}.ffn_gate_inp.weight") != null)
             {
-                AddMoEFFN(graph, model, weights, pfx, ffnNormOut, ffnOut, quantizedBytes, transposeOnUpload);
+                bool sharedExpert = FindTensor(model, $"{pfx}.ffn_gate_shexp.weight") != null;
+                string moeOut = sharedExpert ? $"{pfx}_moe_out" : ffnOut;
+                AddMoEFFN(graph, model, weights, pfx, ffnNormOut, moeOut, quantizedBytes, transposeOnUpload);
+                if (sharedExpert)
+                {
+                    // Shared expert (Qwen3-Next / Qwen4): a dense SwiGLU FFN every token runs, scaled by its own
+                    // gate sigmoid(ffn_gate_inp_shexp . x) (one value per token), added to the routed experts.
+                    string shGate = $"{pfx}_shexp_gate", shUp = $"{pfx}_shexp_up", shAct = $"{pfx}_shexp_act", shOut = $"{pfx}_shexp_out";
+                    AddLinear(graph, model, weights, $"{pfx}.ffn_gate_shexp", ffnNormOut, shGate, quantizedBytes, transposeOnUpload, lowPBytes);
+                    AddLinear(graph, model, weights, $"{pfx}.ffn_up_shexp", ffnNormOut, shUp, quantizedBytes, transposeOnUpload, lowPBytes);
+                    AddNode(graph, "SwiGLU", new[] { shGate, shUp }, new[] { shAct });
+                    AddLinear(graph, model, weights, $"{pfx}.ffn_down_shexp", shAct, shOut, quantizedBytes, transposeOnUpload, lowPBytes);
+                    var gw = FindTensor(model, $"{pfx}.ffn_gate_inp_shexp.weight")
+                        ?? throw new InvalidDataException($"MoE layer '{pfx}': shared expert without ffn_gate_inp_shexp.weight.");
+                    // 1-D [n_embd] in the file: declared as a [n_embd, 1] MatMul B (same element order).
+                    ExtractWeight(model, gw, weights);
+                    graph.Initializers[gw.Name] = new[] { embedDim, 1 };
+                    string shLogit = $"{pfx}_shexp_logit", shSig = $"{pfx}_shexp_sig", shGated = $"{pfx}_shexp_gated";
+                    AddNode(graph, "MatMul", new[] { ffnNormOut, gw.Name }, new[] { shLogit });
+                    AddNode(graph, "Sigmoid", new[] { shLogit }, new[] { shSig });
+                    AddNode(graph, "Mul", new[] { shOut, shSig }, new[] { shGated });
+                    AddNode(graph, "Add", new[] { moeOut, shGated }, new[] { ffnOut });
+                }
             }
             else
             {
@@ -495,7 +583,8 @@ public static class GGUFGraphBuilder
 
             // ── Residual 2 ──
             string layerOut = $"block_{layer}_out";
-            AddNode(graph, "Add", new[] { residual1, ffnResInput }, new[] { layerOut });
+            if (isHC) AddNode(graph, "HCCombine", new[] { residual1, ffnResInput, hcInjectFfn! }, new[] { layerOut }, Attrs("hc", (long)hcCount));
+            else AddNode(graph, "Add", new[] { residual1, ffnResInput }, new[] { layerOut });
 
             // ── Per-layer output scalar (gemma4 layer_output_scale) ──
             // llama.cpp: `if (out_scale) cur *= out_scale` — a per-layer [1] scalar multiply on the WHOLE
@@ -539,7 +628,9 @@ public static class GGUFGraphBuilder
         }
 
         string finalNormOut = "final_norm_out";
-        AddNorm(graph, model, weights, "output_norm", headInput, finalNormOut, embedDim, useRMSNorm);
+        // Hyper-connection models have no output_norm: the final stream mixer (output_hc_*, no inject rows) is it.
+        if (isHC) AddHCMix(graph, model, weights, "output_hc", headInput, finalNormOut, hcCount, hcEps, quantizedBytes, transposeOnUpload, lowPBytes);
+        else AddNorm(graph, model, weights, "output_norm", headInput, finalNormOut, embedDim, useRMSNorm);
 
         // ═══════════════════════════════════════════════════════════
         //  4. LM head (output projection)
@@ -991,6 +1082,78 @@ public static class GGUFGraphBuilder
     }
 
     /// <summary>
+    /// Emit one hyper-connection stream mixer (Qwen4; llama.cpp build_hc_mix): res [1, seq, hc*n] -> mixedOut
+    /// [1, seq, n]. Returns the name of the scatter weights [1, seq, hc] (2*sigmoid(inject), for HCCombine), or
+    /// null for a mixer without inject rows (the head). <paramref name="tp"/> is the tensor prefix up to the
+    /// underscore: "blk.3.hc_attn", "blk.3.hc_ffn", "output_hc".
+    /// </summary>
+    private static string? AddHCMix(ModelGraph graph, GGUFModel model, Dictionary<string, float[]> weights,
+        string tp, string res, string mixedOut, int hc, float eps,
+        Dictionary<string, GGUFQuantizedWeight> quantizedBytes, HashSet<string> transposeOnUpload, Dictionary<string, GGUFLowPWeight> lowPBytes)
+    {
+        var gamma = FindTensor(model, $"{tp}_norm.weight")
+            ?? throw new InvalidDataException($"hyper-connection mixer '{tp}': {tp}_norm.weight missing.");
+        if (!weights.ContainsKey(gamma.Name)) { ExtractWeight(model, gamma, weights); graph.Initializers[gamma.Name] = gamma.Shape; }
+        string n = tp.Replace('.', '_');
+        string xn = $"{n}_xn", li = $"{n}_li", lo = $"{n}_lo", gate = $"{n}_gate";
+        AddNode(graph, "HCNorm", new[] { res, gamma.Name }, new[] { xn }, new Dictionary<string, JsonElement>
+        { ["hc"] = MLJson.ToElement((long)hc), ["epsilon"] = MLJson.ToElement(eps) });
+
+        // The converter merges hc_down and hc_inject (both read xn) into one matrix: rows [down | inject].
+        bool merged = FindTensor(model, $"{tp}_down_inject.weight") != null;
+        bool separateInject = !merged && FindTensor(model, $"{tp}_inject.weight") != null;
+        if (separateInject)
+        {
+            string d = $"{n}_down", j = $"{n}_inj";
+            AddLinear(graph, model, weights, $"{tp}_down", xn, d, quantizedBytes, transposeOnUpload, lowPBytes);
+            AddLinear(graph, model, weights, $"{tp}_inject", xn, j, quantizedBytes, transposeOnUpload, lowPBytes);
+            AddNode(graph, "Concat", new[] { d, j }, new[] { li }, Attrs("axis", -1L));
+        }
+        else AddLinear(graph, model, weights, merged ? $"{tp}_down_inject" : $"{tp}_down", xn, li, quantizedBytes, transposeOnUpload, lowPBytes);
+
+        bool hasInject = merged || separateInject;
+        string? w = hasInject ? $"{n}_w" : null;
+        AddNode(graph, "HCGate", new[] { li }, hasInject ? new[] { lo, w! } : new[] { lo }, new Dictionary<string, JsonElement>
+        { ["hc"] = MLJson.ToElement((long)hc), ["inject"] = MLJson.ToElement(hasInject ? (long)hc : 0L) });
+        AddLinear(graph, model, weights, $"{tp}_up", lo, gate, quantizedBytes, transposeOnUpload, lowPBytes);
+        AddNode(graph, "HCMix", new[] { xn, gate }, new[] { mixedOut }, Attrs("hc", (long)hc));
+        return w;
+    }
+
+    /// <summary>
+    /// Emit Qwen4's PLE block (llama.cpp build_ple): res [1, seq, hc*n] plus the n-gram hash embeddings ->
+    /// res + gated value + conv. Returns the new residual's name.
+    /// </summary>
+    private static string AddPle(ModelGraph graph, GGUFModel model, Dictionary<string, float[]> weights,
+        string pfx, int layer, string res, string pleEmbd, int hc, float eps,
+        Dictionary<string, GGUFQuantizedWeight> quantizedBytes, HashSet<string> transposeOnUpload, Dictionary<string, GGUFLowPWeight> lowPBytes)
+    {
+        string Raw(string name)
+        {
+            var t = FindTensor(model, name) ?? throw new InvalidDataException($"PLE block '{pfx}': {name} missing.");
+            if (!weights.ContainsKey(t.Name)) { ExtractWeight(model, t, weights); graph.Initializers[t.Name] = t.Shape; }
+            return t.Name;
+        }
+        Dictionary<string, JsonElement> Norm() => new() { ["hc"] = MLJson.ToElement((long)hc), ["epsilon"] = MLJson.ToElement(eps) };
+        string key = $"{pfx}_ple_key", value = $"{pfx}_ple_value", keyN = $"{pfx}_ple_key_n", queryN = $"{pfx}_ple_query_n";
+        string gated = $"{pfx}_ple_gated", convIn = $"{pfx}_ple_conv_in", outp = $"{pfx}_ple_out";
+        AddLinear(graph, model, weights, $"{pfx}.ple_key", pleEmbd, key, quantizedBytes, transposeOnUpload, lowPBytes);
+        AddLinear(graph, model, weights, $"{pfx}.ple_value", pleEmbd, value, quantizedBytes, transposeOnUpload, lowPBytes);
+        AddNode(graph, "HCNorm", new[] { key, Raw($"{pfx}.ple_norm_key.weight") }, new[] { keyN }, Norm());
+        AddNode(graph, "HCNorm", new[] { res, Raw($"{pfx}.ple_norm_query.weight") }, new[] { queryN }, Norm());
+        AddNode(graph, "PLEGate", new[] { keyN, queryN, value }, new[] { gated }, Attrs("hc", (long)hc));
+        AddNode(graph, "HCNorm", new[] { gated, Raw($"{pfx}.ple_norm_conv.weight") }, new[] { convIn }, Norm());
+        string a = model.Architecture;
+        AddNode(graph, "PLEConv", new[] { convIn, Raw($"{pfx}.ple_conv1d.weight"), res, gated }, new[] { outp }, new Dictionary<string, JsonElement>
+        {
+            // the conv is dilated by the n-gram size (llama.cpp: "depthwise causal conv, dilated by the n-gram size")
+            ["dilation"] = MLJson.ToElement(model.GetMetadataInt($"{a}.ple.ngram_size", 1)),
+            ["layer"] = MLJson.ToElement((long)layer),
+        });
+        return outp;
+    }
+
+    /// <summary>
     /// Emit a Mixture-of-Experts FFN block (gpt-oss / OpenAI-MoE) as one fused "MoE" node. Extracts the
     /// router (ffn_gate_inp +bias, F32) and the per-expert gate/up/down weights (+biases) — the expert
     /// weights are typically MXFP4 (stay raw, decode in-register via FusedDequantMatMul; the MoEOperator
@@ -1024,13 +1187,15 @@ public static class GGUFGraphBuilder
         if (nFf <= 0 || nExpert <= 0 || nExpertUsed <= 0)
             throw new InvalidDataException($"MoE layer '{pfx}': bad shape/hparams n_ff={nFf} n_expert={nExpert} n_expert_used={nExpertUsed}.");
 
+        // Biases are optional: gpt-oss has all four, the Qwen MoEs none ("" = absent input).
+        string Opt(string suffix) => FindTensor(model, $"{pfx}.{suffix}") != null ? Reg(suffix) : "";
         var inputs = new[]
         {
             input,
-            Reg("ffn_gate_inp.weight"), Reg("ffn_gate_inp.bias"),
-            Reg("ffn_gate_exps.weight"), Reg("ffn_gate_exps.bias"),
-            Reg("ffn_up_exps.weight"), Reg("ffn_up_exps.bias"),
-            Reg("ffn_down_exps.weight"), Reg("ffn_down_exps.bias"),
+            Reg("ffn_gate_inp.weight"), Opt("ffn_gate_inp.bias"),
+            Reg("ffn_gate_exps.weight"), Opt("ffn_gate_exps.bias"),
+            Reg("ffn_up_exps.weight"), Opt("ffn_up_exps.bias"),
+            Reg("ffn_down_exps.weight"), Opt("ffn_down_exps.bias"),
         };
         var attrs = new Dictionary<string, JsonElement>
         {
@@ -1038,6 +1203,10 @@ public static class GGUFGraphBuilder
             ["n_expert_used"] = MLJson.ToElement((long)nExpertUsed),
             ["n_ff"] = MLJson.ToElement((long)nFf),
         };
+        // gpt-oss: SwiGLU-OAI (the operator's default). Every other MoE here (Qwen) is plain SwiGLU: silu(gate) * up
+        // (llama.cpp build_moe_ffn with LLM_FFN_SILU).
+        if (!a.Equals("gptoss", StringComparison.OrdinalIgnoreCase) && !a.Equals("gpt-oss", StringComparison.OrdinalIgnoreCase))
+            attrs["act"] = MLJson.ToElement("silu");
         AddNode(graph, "MoE", inputs, new[] { output }, attrs);
     }
 }

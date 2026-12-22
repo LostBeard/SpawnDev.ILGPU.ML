@@ -2396,6 +2396,8 @@ public class InferenceSession : IDisposable, IDeviceSized
         // Compile graph
         onProgress?.Invoke("compile", 0);
         var registry = new OperatorRegistry(accelerator);
+        // Qwen4: the PLE n-gram hash + row reads run on the host; the PLEEmbed node asks the registry for them.
+        if (graph.Nodes.Any(n => n.OpType == "PLEEmbed")) registry.PleSource = GGUF.PleEmbedSource.TryCreate(ggufModel);
         // 12-15 (Lore, SpawnGen on a BrowserStack Mac): a session build that fails part-way disposes what it built. Abandoned, the weight buffers
         // were finalized later (a GC in the NEXT load), releasing JS buffers an upload record still named; that load then failed at once
         // ("ilgpuWebGPUPlan.submitBatch: upload target ... is not held"). Disposed, each buffer submits its pending work first.
@@ -2603,6 +2605,8 @@ public class InferenceSession : IDisposable, IDeviceSized
         await ShaderCacheStore.ImportOnceAsync(accelerator);   // compiling loads kernels (the BatchNorm fold): the stored shaders first (started before the parse)
         onProgress?.Invoke("compile", 0);
         var registry = new OperatorRegistry(accelerator);
+        // Qwen4: the PLE n-gram hash + row reads run on the host; the PLEEmbed node asks the registry for them.
+        if (graph.Nodes.Any(n => n.OpType == "PLEEmbed")) registry.PleSource = GGUF.PleEmbedSource.TryCreate(ggufModel);
         // 12-15 (Lore, SpawnGen on a BrowserStack Mac): a session build that fails part-way disposes what it built. Abandoned, the weight buffers
         // were finalized later (a GC in the NEXT load), releasing JS buffers an upload record still named; that load then failed at once
         // ("ilgpuWebGPUPlan.submitBatch: upload target ... is not held"). Disposed, each buffer submits its pending work first.
@@ -3441,6 +3445,20 @@ public class InferenceSession : IDisposable, IDeviceSized
     /// unlike the KV cache, re-running a cursor here is NOT idempotent.</summary>
     internal Kernels.ShortConvStateCache? ConvStateCache => _convStateCache;
 
+    // Gated DeltaNet (Qwen3-Next / Qwen4) and PLE (Qwen4) blocks: scan state + conv histories. Auto-created in
+    // EnableGGUFDecode when the graph carries such nodes; handed to the operators through the registry for the
+    // duration of a decode-mode run.
+    private Kernels.RecurrentStateCache? _recurrentState;
+
+    /// <summary>The live recurrent-state cache (Gated DeltaNet / PLE models), or null. Like <see cref="ConvStateCache"/>
+    /// it describes exactly one cursor (<see cref="Kernels.RecurrentStateCache.StatePos"/>): callers that move the
+    /// cursor or run it twice must check that or snapshot/restore.</summary>
+    internal Kernels.RecurrentStateCache? RecurrentState => _recurrentState;
+
+    /// <summary>True when the graph has a node whose HOST code decides something per token (Qwen4's PLE n-gram hash).
+    /// A recorded WebGPU decode plan cannot replay that, so decode capture must not be used for this session.</summary>
+    internal bool HasHostSteppedNodes => _recompileGraph?.Nodes.Any(n => n.OpType is "PLEEmbed") ?? false;
+
     /// <summary>Enable incremental KV-cache decode with a caller-built full-precision cache (per-layer
     /// kvHeads/headDim matching the model's attention geometry). Turns the O(n^2) full-recompute decode
     /// into O(n): each step only computes the new token's K/V and attends it against the cached history.
@@ -3457,10 +3475,13 @@ public class InferenceSession : IDisposable, IDeviceSized
         if (hasShortConv)
             (_convStateCache ??= new Kernels.ShortConvStateCache(_accelerator, _registry.ShortConv)).Reset();
         else { _convStateCache?.Dispose(); _convStateCache = null; }
+        bool hasRecurrent = _recompileGraph?.Nodes.Any(n => n.OpType is "GatedDeltaNet" or "PLEConv") ?? false;
+        if (hasRecurrent) (_recurrentState ??= new Kernels.RecurrentStateCache(_accelerator)).Reset();
+        else { _recurrentState?.Dispose(); _recurrentState = null; }
     }
 
     /// <summary>Reset the decode cursor to begin a fresh sequence (reuses the cache allocation).</summary>
-    public void ResetGGUFDecode() { DecodePastLen = 0; _convStateCache?.Reset(); }
+    public void ResetGGUFDecode() { DecodePastLen = 0; _convStateCache?.Reset(); _recurrentState?.Reset(); }
 
     /// <summary>Set the decode cursor to <paramref name="p"/> WITHOUT clearing the KV-cache contents — the
     /// prefix-cache reuse path. When tokens 0..p-1 already hold the bit-identical K/V from a previous request
@@ -3479,7 +3500,7 @@ public class InferenceSession : IDisposable, IDeviceSized
 
     /// <summary>Detach the KV-cache: clears the session's reference and resets the cursor. Call before
     /// disposing the cache so the session never holds a dangling reference to freed GPU buffers.</summary>
-    public void DisableGGUFDecode() { _decodeCache = null; DecodePastLen = 0; _convStateCache?.Dispose(); _convStateCache = null; }
+    public void DisableGGUFDecode() { _decodeCache = null; DecodePastLen = 0; _convStateCache?.Dispose(); _convStateCache = null; _recurrentState?.Dispose(); _recurrentState = null; }
 
     /// <summary>Run ONE decode/prefill step with the KV-cache active. The step's tokens are written at
     /// the current <see cref="DecodePastLen"/> and attended against all cached history; the cursor then
@@ -3496,6 +3517,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         exec.DecodeKVCache = _decodeCache;
         exec.ConvStateCache = _convStateCache;   // LFM2 short-conv history (null for pure-attention models)
         exec.DecodePastLen = DecodePastLen;
+        _registry.RecurrentState = _recurrentState;   // Gated DeltaNet / PLE state (null for models without them)
         try
         {
             BeforeRun(exec, inputs);
@@ -3510,7 +3532,7 @@ public class InferenceSession : IDisposable, IDeviceSized
             DecodePastLen += seq;
             return result;
         }
-        finally { exec.DecodeKVCache = null; exec.ConvStateCache = null; }
+        finally { exec.DecodeKVCache = null; exec.ConvStateCache = null; _registry.RecurrentState = null; }
     }
 
     /// <summary>
