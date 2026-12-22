@@ -24,6 +24,7 @@ public sealed class HyperConnectionKernels
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _expand;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, int, int, float>? _norm;
+    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, float>? _normGroup;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, int, int, float>? _gate;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, float>? _silu;
@@ -53,9 +54,45 @@ public sealed class HyperConnectionKernels
     public void NormScale(ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> gamma,
         ArrayView1D<float, Stride1D.Dense> xn, int rows, int n, int hc, float eps)
     {
+        if (UseGroups(_accelerator))
+        {
+            _normGroup ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, float>(NormGroupImpl);
+            _normGroup(new KernelConfig(rows * hc, NormGroup), x, gamma, xn, n, hc, eps);
+            return;
+        }
         _norm ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, float>(NormImpl);
         _norm(rows * hc, x, gamma, xn, n, hc, eps);   // one thread per (row, stream)
+    }
+
+    // GPU backends: a group of 256 threads per (row, stream). With one thread each, a decode step (one row) ran 4 threads over 2,048 values: 0.55 ms on an
+    // RTX 2060, 81 times a token in Qwen4-35B, the largest device cost of a step (measured 2026-12-21).
+    private const int NormGroup = 256;
+    internal static bool UseGroups(Accelerator a) => a.AcceleratorType is AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.WebGPU && a.MaxGroupSize.X >= NormGroup;
+
+    private static void NormGroupImpl(ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> gamma,
+        ArrayView1D<float, Stride1D.Dense> xn, int n, int hc, float eps)
+    {
+        int g = Grid.IdxX, tid = Group.IdxX;
+        int b = g * n, gb = (g % hc) * n;
+        float s2 = 0f;
+        for (int d = tid; d < n; d += NormGroup) { float v = x[b + d]; s2 = float.MultiplyAddEstimate(v, v, s2); }
+        float inv = 1f / MathF.Sqrt(GroupSum(s2, tid) / n + eps);
+        for (int d = tid; d < n; d += NormGroup) xn[b + d] = x[b + d] * inv * gamma[gb + d];
+    }
+
+    /// <summary>The sum of <paramref name="part"/> over the <see cref="NormGroup"/> threads of the group, on every thread.</summary>
+    internal static float GroupSum(float part, int tid)
+    {
+        var sh = SharedMemory.Allocate<float>(NormGroup);
+        sh[tid] = part;
+        Group.Barrier();
+        for (int stride = NormGroup / 2; stride > 0; stride >>= 1)
+        {
+            if (tid < stride) sh[tid] += sh[tid + stride];
+            Group.Barrier();
+        }
+        return sh[0];
     }
 
     private static void NormImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> gamma,
