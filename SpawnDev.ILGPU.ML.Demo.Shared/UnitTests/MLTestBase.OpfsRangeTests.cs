@@ -1,0 +1,151 @@
+using SpawnDev.ILGPU.ML.GGUF;
+using SpawnDev.ILGPU.ML.Hub;
+using SpawnDev.SpawnJS.Toolbox;
+using SpawnDev.UnitTesting;
+
+namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
+
+public abstract partial class MLTestBase
+{
+    private async Task<OpfsModelCache> RangeTestCache(string name, long partBytes)
+    {
+        var cache = new OpfsModelCache(RequireBrowserRuntime()) { CacheDirectoryName = name, PartBytes = partBytes };
+        if (!await cache.IsAvailableAsync()) throw new UnsupportedTestException("OPFS unavailable in this context");
+        await cache.ClearAllAsync();
+        return cache;
+    }
+
+    /// <summary>Many small ranges of a cached entry in one call: any order, across the borders of its part files, with the sync handles and without them. An open reader locks the files, so
+    /// deleting the entry (or all of them) while it is open must still remove every byte; afterwards the stream says it cannot read ranges any more.</summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task OpfsModelCache_RangeReads_AndDeleteWhileOpen() => await RunTest(async accelerator =>
+    {
+        const int Size = 1_000_003, Part = 100_000, Count = 72;
+        using var cache = await RangeTestCache("ilgpu-ml-test-ranges", Part);
+        var file = new byte[Size]; new Random(3).NextBytes(file);
+        var rnd = new Random(4);
+        var offsets = Enumerable.Range(0, 400).Select(_ => (long)rnd.Next(Size - Count)).Concat(Enumerable.Range(1, 9).Select(p => (long)p * Part - Count / 2)).Concat(new long[] { 0, Size - Count }).OrderBy(_ => rnd.Next()).ToArray();
+        try
+        {
+            foreach (bool sync in new[] { true, false })
+            {
+                OPFSRangeReader.SyncAccessEnabled = sync;
+                foreach (bool all in new[] { false, true })
+                {
+                    await cache.PutAsync("ranges", new MemoryStream(file));
+                    await using var stream = await cache.OpenCachedAsync("ranges") ?? throw new Exception("the entry is not there");
+                    var ranges = stream as IRangeReadStream ?? throw new Exception($"{stream.GetType().Name} reads no ranges");
+                    using (var got = await ranges.ReadRangesAsync(offsets, Count) ?? throw new Exception("no ranges from an open entry"))
+                    {
+                        var bytes = got.ReadBytes();
+                        for (int i = 0; i < offsets.Length; i++)
+                            if (!bytes.AsSpan(i * Count, Count).SequenceEqual(file.AsSpan((int)offsets[i], Count))) throw new Exception($"sync {sync}: the range at {offsets[i]} is wrong");
+                    }
+                    var front = new byte[5000]; stream.Position = 99_000; await stream.ReadExactlyAsync(front);    // the stream itself, beside the reader
+                    if (!front.AsSpan().SequenceEqual(file.AsSpan(99_000, 5000))) throw new Exception("the stream reads something else beside the reader");
+                    if (all) await cache.ClearAllAsync(); else await cache.RemoveAsync("ranges");
+                    long left = await cache.GetCacheSizeAsync();
+                    if (left != 0 || await cache.IsCompleteAsync("ranges")) throw new Exception($"sync {sync}, {(all ? "all" : "one")} removed with a reader open: {left} bytes are left");
+                    if (await ranges.ReadRangesAsync(offsets, Count) != null) throw new Exception("ranges from a removed entry");
+                }
+            }
+        }
+        finally { OPFSRangeReader.SyncAccessEnabled = true; await cache.ClearAllAsync(); }
+    });
+
+    /// <summary>The same entry open somewhere else, as in a second tab (here: a worker of its own). Held for reading: ranges still go through sync handles. Held exclusively: they come from Blob
+    /// slices, with the same bytes. Either way a delete fails, says so, and leaves the entry whole, also when only ONE of its files is held (a tab opens a file at its first range). The other side then dies without closing anything (a crashed tab): its locks go
+    /// with it, ranges are fast again and the delete works.</summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task OpfsModelCache_RangeReads_WhileAnotherPageHoldsTheFiles() => await RunTest(async accelerator =>
+    {
+        const int Size = 300_000, Part = 100_000, Count = 72;
+        using var cache = await RangeTestCache("ilgpu-ml-test-ranges-held", Part);
+        var file = new byte[Size]; new Random(5).NextBytes(file);
+        var offsets = Enumerable.Range(0, 100).Select(i => (long)(i * 2971 % (Size - Count))).ToArray();
+        var notes = new List<string>();
+        async Task<bool> Ranges(string what)   // right bytes; true = through sync handles
+        {
+            await using var stream = (OpfsEntryStream)(await cache.OpenCachedAsync("held") ?? throw new Exception($"{what}: the entry is gone"));
+            using var got = await stream.ReadRangesAsync(offsets, Count) ?? throw new Exception($"{what}: no ranges");
+            var bytes = got.ReadBytes();
+            for (int i = 0; i < offsets.Length; i++) if (!bytes.AsSpan(i * Count, Count).SequenceEqual(file.AsSpan((int)offsets[i], Count))) throw new Exception($"{what}: the range at {offsets[i]} is wrong");
+            return stream.UsesSyncAccess == true;
+        }
+        try
+        {
+            foreach (var (mode, onlyMiddle) in new[] { ("read-only", false), ("readwrite", false), ("read-only", true), ("readwrite", true) })
+            {
+                string held = onlyMiddle ? mode + ", one of three files" : mode;
+                await cache.PutAsync("held", new MemoryStream(file));
+                using var other = QuickWorker.CreateWorkerFromJS("""
+                    const held = [];
+                    self.onmessage = async ({ data: [mode, files] }) => {
+                        try { for (const f of files) held.push(await f.createSyncAccessHandle({ mode })); self.postMessage('held'); } catch (e) { self.postMessage(`${e}`); }
+                    };
+                    """);
+                var answer = new TaskCompletionSource<string>();
+                other.OnMessage += e => answer.TrySetResult(e.GetData<string>());
+                await using (var s = (OpfsEntryStream)(await cache.OpenCachedAsync("held"))!)
+                {
+                    other.PostMessage(new object[] { mode, onlyMiddle ? new[] { s.Files![1] } : s.Files!.ToArray() });
+                    if (await answer.Task.WaitAsync(TimeSpan.FromSeconds(10)) is var a && a != "held") throw new Exception($"{mode}: the other side could not open the files: {a}");
+                }
+                bool sync = await Ranges($"held {held}");
+                if (sync != (mode == "read-only")) throw new Exception($"held {held}: ranges through {(sync ? "sync handles" : "slices")}");
+                string? refused = null;
+                try { await cache.RemoveAsync("held"); } catch (IOException e) { refused = e.Message; }
+                if (refused?.Contains("another tab") != true) throw new Exception($"held {held}: the delete did not say why it cannot: {refused ?? "no error"}");
+                if (!await cache.IsCompleteAsync("held") || await cache.GetCacheSizeAsync() < Size) throw new Exception($"held {held}: the refused delete left {await cache.GetCacheSizeAsync()} bytes, complete {await cache.IsCompleteAsync("held")}");
+                await Ranges($"held {held}, after the refused delete");
+
+                other.Terminate();                                                          // no close(): a crash
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                while (!await Ranges("after the crash")) { if (sw.ElapsedMilliseconds > 5000) throw new Exception($"held {held}: 5 s after the other side died its lock is still there"); await Task.Delay(50); }
+                notes.Add($"{held}: free again {sw.ElapsedMilliseconds} ms after the crash");
+                await cache.RemoveAsync("held");
+                if (await cache.GetCacheSizeAsync() != 0) throw new Exception($"held {held}: the entry is still there after the crash");
+            }
+            Console.WriteLine("[OpfsRanges] " + string.Join("; ", notes));
+        }
+        finally { await cache.ClearAllAsync(); }
+    });
+
+    /// <summary>Rows of a cached GGUF's n-gram table (what every Qwen4 token needs 16 of) through the range reader: the values of the same rows from memory, for a model in one file and in
+    /// three, and with the reader closed for a delete in between, when the rows come one by one again.</summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task GgufRows_FromTheBrowserCache_InOneCall() => await RunTest(async accelerator =>
+    {
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        using var cache = await RangeTestCache("ilgpu-ml-test-rows", 64 * 1024);
+        try
+        {
+            var memory = GGUFParser.Parse(await http.GetByteArrayAsync("test-models/qwen4exp-tiny.gguf"));
+            foreach (var names in new[] { new[] { "qwen4exp-tiny.gguf" }, Enumerable.Range(1, 3).Select(i => $"qwen4exp-tiny-split-{i:D5}-of-00003.gguf").ToArray() })
+            {
+                var parts = new List<Stream>();
+                foreach (var n in names)
+                {
+                    await cache.PutAsync(n, new MemoryStream(await http.GetByteArrayAsync("test-models/" + n)));
+                    parts.Add(await cache.OpenCachedAsync(n) ?? throw new Exception($"{n} is not in the cache"));
+                }
+                await using var source = parts.Count == 1 ? parts[0] : GGUFSplitStream.Create(parts);
+                var model = await GGUFParser.ParseHeaderAsync(source); model.SourceStream = source;
+                GGUFTensorInfo Table(GGUFModel m) => m.Tensors.First(t => t.Name == "per_layer_token_embd.weight");
+                var rnd = new Random(names.Length); int have = (int)Table(memory).Dimensions[1];
+                var rows = Enumerable.Range(0, 300).Select(_ => rnd.Next(have)).ToArray();
+                var want = memory.GetTensorRowsFloat32(Table(memory), rows);
+                foreach (bool open in new[] { true, false })
+                {
+                    if (!open) await OpfsEntryStream.CloseReadersAsync(id => id.StartsWith("ilgpu-ml-test-rows/"));
+                    int calls = OpfsEntryStream.RangeCalls;
+                    var got = await model.GetTensorRowsFloat32Async(Table(model), rows);
+                    calls = OpfsEntryStream.RangeCalls - calls;
+                    if (calls != (open ? 1 : 0)) throw new Exception($"{names.Length} files, reader {(open ? "open" : "closed")}: {calls} range calls");
+                    if (!got.AsSpan().SequenceEqual(want)) throw new Exception($"{names.Length} files, reader {(open ? "open" : "closed")}: the rows differ from those in memory");
+                }
+            }
+        }
+        finally { await cache.ClearAllAsync(); }
+    });
+}

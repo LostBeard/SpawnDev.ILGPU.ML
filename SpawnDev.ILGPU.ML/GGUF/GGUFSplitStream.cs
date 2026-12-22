@@ -151,8 +151,24 @@ public class GGUFSplitStream : Stream
         base.Dispose(disposing);
     }
 
-    private sealed class JSGGUFSplitStream(Stream[] parts, bool leaveOpen) : GGUFSplitStream(parts, leaveOpen), IJSReadStream
+    private sealed class JSGGUFSplitStream(Stream[] parts, bool leaveOpen) : GGUFSplitStream(parts, leaveOpen), IJSReadStream, Hub.IRangeReadStream
     {
+        /// <summary>Ranges inside one file of the model (the rows of one tensor always are) go to that file; null when they are spread or the file cannot do it.</summary>
+        public async Task<Uint8Array?> ReadRangesAsync(long[] offsets, int count, CancellationToken cancellationToken = default)
+        {
+            if (offsets.Length == 0) return new Uint8Array(0);
+            var (part, first, _) = Locate(offsets[0]);
+            if (part < 0 || Parts[part] is not Hub.IRangeReadStream file) return null;
+            long start = offsets[0] - first, length = Parts[part].Length;
+            var inFile = new long[offsets.Length];
+            for (int i = 0; i < offsets.Length; i++)
+            {
+                inFile[i] = offsets[i] - start;
+                if (inFile[i] < 0 || inFile[i] + count > length) return null;
+            }
+            return await file.ReadRangesAsync(inFile, count, cancellationToken).ConfigureAwait(false);
+        }
+
         public bool CanReadSync => Parts.All(p => ((IJSReadStream)p).CanReadSync);
 
         public async Task<Uint8Array> ReadUint8ArrayAsync(int count, CancellationToken cancellationToken = default)

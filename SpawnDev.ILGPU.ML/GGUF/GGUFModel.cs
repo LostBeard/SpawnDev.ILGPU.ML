@@ -232,7 +232,8 @@ public class GGUFModel
 
     /// <summary>Several rows of a 2D tensor, [rows.Length * ne0], in the order asked for. Each distinct row is read once, in file order,
     /// at its exact size; over files up to <paramref name="inFlight"/> reads run at once (a random row costs a device access, not
-    /// bandwidth: 32,768 cold rows on a SATA SSD took 7-8 s one by one, 0.9 s at 32, 0.6 s at 128). Browser streams have one position: there the reads run one after another.</summary>
+    /// bandwidth: 32,768 cold rows on a SATA SSD took 7-8 s one by one, 0.9 s at 32, 0.6 s at 128). A cached browser file reads all rows in one call
+    /// (<see cref="Hub.IRangeReadStream"/>); other browser streams have one position: there the reads run one after another.</summary>
     public async Task<float[]> GetTensorRowsFloat32Async(GGUFTensorInfo tensor, int[] rows, CancellationToken ct = default, int inFlight = 128)
     {
         var plan = new RowPlan(this, tensor, rows);
@@ -248,7 +249,7 @@ public class GGUFModel
             for (int r = 0; r < readers.Length; r++) readers[r] = Reader();
             await Task.WhenAll(readers).ConfigureAwait(false);
         }
-        else
+        else if (plan.Distinct.Length < 2 || !await plan.ReadAtOnceAsync(SourceStream as Hub.IRangeReadStream, ct).ConfigureAwait(false))
             for (int i = 0; i < plan.Distinct.Length; i++) await ReadSourceAsync(plan.Offset(i), plan.Slice(i), ct).ConfigureAwait(false);
         return plan.Decode();
     }
@@ -287,6 +288,18 @@ public class GGUFModel
             _bytes = new byte[(long)n * _rowBytes];
         }
         public long Offset(int i) => _base + (long)Distinct[i] * _rowBytes;
+        /// <summary>All rows in one call of <paramref name="source"/>; false when there is none or it cannot (any more).</summary>
+        public async Task<bool> ReadAtOnceAsync(Hub.IRangeReadStream? source, CancellationToken ct)
+        {
+            if (source == null) return false;
+            var offsets = new long[Distinct.Length];
+            for (int i = 0; i < offsets.Length; i++) offsets[i] = Offset(i);
+            using var all = await source.ReadRangesAsync(offsets, _rowBytes, ct).ConfigureAwait(false);
+            if (all == null) return false;
+            if (all.Length != _bytes.Length) throw new EndOfStreamException($"{all.Length} bytes for {Distinct.Length} rows of {_rowBytes}.");
+            all.ReadBytes().CopyTo(_bytes, 0);
+            return true;
+        }
         public Memory<byte> Slice(int i) => _bytes.AsMemory(i * _rowBytes, _rowBytes);
         public float[] Decode()
         {

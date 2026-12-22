@@ -140,21 +140,20 @@ Done and proven:
 - No capture records this graph: MoE and PLEEmbed say `DispatchDependsOnData`, and WebGPU decode capture also refuses recurrent state.
 
 OPEN, in this order:
-1. The full model on NV1080 (item 4). Experts that do not fit the card run from `ExpertStore`'s slots: `expertCacheBytes` on the GGUF loaders,
-   `GgufGenerator` and the text pipeline (null = automatic, a size = that pool, 0 = all on the device). Tiny model: 3 and 2 of 32 slots give the
-   resident model's bits. For the first full run pass the size (6 GB); what the automatic choice leaves free (1.5 GB) is not measured yet.
+1. The full model on NV1080: DONE (2026-12-22). UD-Q4_K_XL, 40 blocks, RTX 2060 12 GB, 7.2 GB of experts on the card, all in host memory: 43-54 ms a token on four prompts,
+   180 of 183 of llama.cpp's greedy tokens, 173 of 174 where its lead is 0.5 or more. Unsloth's llama.cpp on the same PC: 50 ms.
 2. The prefix-reuse veto of the recurrent state has no test of its own yet.
-3. Browser PLE rows (Lore; waits for a SpawnJS package from Data). MEASURED, NV1080, Chrome, 72-byte rows of a 1 GB OPFS file: a blob
-   slice costs 0.9-2 ms, one by one, 32 at once or gathered in one Blob alike, so about 35 s for a 2,048-token prompt (32,768 rows) and
-   15-19 ms a generated token. A read-only sync access handle in a worker: 7.7 us a row, 32,768 rows in 0.26-0.87 s round trip, 16 rows
-   1.6 ms. Data builds it as `SpawnDev.SpawnJS.Toolbox.OPFSRangeReader`: `Open(IReadOnlyList<FileSystemFileHandle> files)` (one address space
-   over the files), `ReadRangesAsync(long[] offsets, int count | int[] counts)` -> Uint8Array back to back, `Length`, `UsesSyncAccess`,
-   `Dispose()`; it falls back to blob slices by itself. The files are needed because `OpfsModelCache` stores a download as 128 MiB parts
-   (this table: about 90). ML side to write: `OpfsModelCache.OpenCachedAsync` returns a stream that also carries the reader, and
-   `GGUFModel.GetTensorRowsFloat32Async` uses it (through `GGUFSplitStream`, whose parts are such streams). Until then the slow path is correct.
-   Split models through the hub: done (`IModelSource.OpenGgufAsync`, `Hub/GgufModelSource.cs`).
-4. Full model: needs Tuvok's expert residency (Plans/qwen4exp-expert-residency-2026-12-21.md). Then 50 greedy tokens vs llama.cpp
-   top-1, and a DECODE routing trace [T,40,8] int16 for Tuvok.
+3. Browser PLE rows: DONE (2026-12-22). A cached entry's stream also reads many ranges in one call (`Hub/OpfsEntryStream.cs`, `IRangeReadStream`), through
+   SpawnDev.SpawnJS 3.0.17's `OPFSRangeReader`: read-only sync access handles in 8 workers, one file a worker. `GGUFModel.GetTensorRowsFloat32Async` uses it, also inside
+   a split model; every other stream reads row by row as before. MEASURED, NV1080, SATA SSD, Chrome, 11.8 GB in 88 parts, 72-byte rows:
+   | | 32,768 rows | 16 rows (a token) |
+   |---|---|---|
+   | Blob slices, before | about 35 s | 15-19 ms |
+   | 1 worker, in the system's cache / cold | 0.35 / 7.3-8.3 s | 0.6 / 4.5 ms |
+   | 8 workers, cold | 1.3-1.7 s (16,384 rows in 0.66-0.84) | 1.9-2.1 ms, the first ten calls 8-220 ms while files open |
+   An open reader locks its files. The cache closes its own readers before it deletes an entry; when ANOTHER tab holds them `RemoveAsync` throws and the entry stays complete
+   and listed. A second tab can read at the same time; a crashed worker's locks were gone after 24 ms.
+4. Traces of that run for expert prefetching: `_qwen4_ref_dump/traces/full_*.npy` (GGUFFORCED trace=).
 5. QSA: DONE (2026-12-22, selection Lore, attention over the list Tuvok). The tiny model with a budget of two blocks equals the reference at all 30 positions in one pass
    and in five decode orders (3e-6, five lanes); real blocks 0, 1, 3 (quantized), 3,000 tokens: logits within 0.0011 over the whole vocabulary, attending everything is 0.059 off.
    State between steps: the finished keys by block, 128 values each = 1.3 KB a token over 10 layers as fp32 (160 MB at 128K tokens), and the summed inputs of the unfinished block
