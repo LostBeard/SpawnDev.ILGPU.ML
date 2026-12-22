@@ -47,10 +47,10 @@ foreach (int tokens in new[] { 2051, 3000, 32000, 131072 })
             }
             return ms.Order().ElementAt(ms.Count / 2);
         }
-        foreach (string kernels in new[] { "split", "register", "lanes", "per query" })
+        foreach (string kernels in new[] { "keys", "split", "register", "lanes", "per query" })
         {
-            if (kernels == "split" && rows > 4 || kernels == "per query" && !args.Contains("all")) continue;
-            FusedAttentionKernel.EnableSplitKvDecode = kernels == "split";
+            if (kernels == "keys" && rows > 8 || kernels == "split" && rows > 4 || kernels == "per query" && !args.Contains("all")) continue;
+            FusedAttentionKernel.EnableSplitKvDecode = kernels == "split"; FusedAttentionKernel.EnableSplitKeys = kernels == "keys";
             FusedAttentionKernel.EnableRegisterAttention = kernels is "split" or "register"; FusedAttentionKernel.EnableLaneSplitAttention = kernels != "per query";
             double chosen = Time(true), dense = rows <= 4 || tokens <= 3000 ? Time(false) : double.NaN;   // 1,000 dense rows over a long context run for seconds
             Console.WriteLine($"{tokens,7:N0} tokens, {rows,5:N0} rows, {kernels,-9} ({fa.LastListedKernel}): listed {chosen,9:F3} ms a block, dense {(double.IsNaN(dense) ? "      -" : $"{dense,9:F3}")}");

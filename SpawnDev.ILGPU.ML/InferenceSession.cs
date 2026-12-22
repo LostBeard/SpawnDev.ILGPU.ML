@@ -23,6 +23,8 @@ public class InferenceSession : IDisposable, IDeviceSized
 {
     private readonly Accelerator _accelerator;
     private readonly OperatorRegistry _registry;
+    /// <summary>The attention kernels of this session (tests read which of them served it).</summary>
+    internal Kernels.FusedAttentionKernel FusedAttention => _registry.FusedAttention;
     private readonly GraphExecutor _executor;
     private readonly CompiledGraph _compiled;
     private readonly BufferPool _pool;
