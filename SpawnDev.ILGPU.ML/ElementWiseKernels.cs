@@ -2568,9 +2568,10 @@ public class ElementWiseKernels : IDisposable
         float sum = 0f, max = 0f;
         for (int i = p; i < count; i += ComparePartials)
         {
-            float d = actual[i] - expected[i];
+            float a = actual[i], e = expected[i];
+            float d = a == e ? 0f : a - e;   // equal infinities are a match (inf - inf is NaN)
             if (d < 0f) d = -d;
-            sum += d;
+            sum += d;                        // a NaN never raises max, but it sticks in the sum: CompareOnGpuAsync reads it there
             if (d > max) max = d;
         }
         partialSums[p] = sum;
@@ -2609,7 +2610,8 @@ public class ElementWiseKernels : IDisposable
     // a second implementation of one job is where a fix lands on only one of them.)
 
     /// <summary>
-    /// Compare two GPU buffers and return (meanError, maxError).
+    /// Compare two GPU buffers and return (meanError, maxError). A NaN in either buffer returns (+Infinity, +Infinity),
+    /// so a caller's "maxError &gt; tolerance" fails: before 2026-12-21 a NaN left maxError at 0 and an all-NaN output passed.
     /// On atomics-capable backends (WebGPU/Wasm/CUDA/OpenCL/CPU) the reduction
     /// runs on GPU via Atomic.Add+Atomic.Max and only 2 floats read back.
     /// WebGL has no atomics so we use a per-element absDiff kernel + CPU
@@ -2651,6 +2653,7 @@ public class ElementWiseKernels : IDisposable
         await _accelerator.SynchronizeAsync();
 
         var results = await _compareResultBuf.CopyToHostAsync<float>(0, 2);
+        if (float.IsNaN(results[0]) || float.IsNaN(results[1])) return (float.PositiveInfinity, float.PositiveInfinity);
         return (results[0] / count, results[1]);
     }
 
