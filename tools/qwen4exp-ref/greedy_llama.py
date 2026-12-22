@@ -7,6 +7,7 @@ import argparse, json, subprocess, time, urllib.request
 ap = argparse.ArgumentParser()
 ap.add_argument('--gguf', required=True); ap.add_argument('--server', required=True); ap.add_argument('--out', required=True)
 ap.add_argument('--n', type=int, default=50); ap.add_argument('--port', type=int, default=8095); ap.add_argument('--threads', type=int, default=4)
+ap.add_argument('--text', help='a text file: its first --text-tokens tokens are one more case, "long"'); ap.add_argument('--text-tokens', type=int, default=2500)
 a = ap.parse_args()
 CASES = [
     ('plain', {'raw': 'The capital of France is'}),
@@ -14,8 +15,9 @@ CASES = [
     ('chat, no thinking', {'messages': [{'role': 'user', 'content': 'Name the planets of the solar system in order, one per line.'}], 'chat_template_kwargs': {'enable_thinking': False}}),
     ('chat, thinking', {'messages': [{'role': 'user', 'content': '¿Cuánto es 17 por 23?'}]}),
 ]
+if a.text: CASES.append(('long', {'raw': open(a.text, encoding='utf-8').read(), 'cut': a.text_tokens}))
 log = open(a.out + '.server.log', 'w')
-p = subprocess.Popen([a.server, '-m', a.gguf, '--port', str(a.port), '--device', 'none', '-ngl', '0', '-c', '1024', '-np', '1', '-t', str(a.threads), '--flash-attn', 'off',
+p = subprocess.Popen([a.server, '-m', a.gguf, '--port', str(a.port), '--device', 'none', '-ngl', '0', '-c', str(1024 + (a.text_tokens if a.text else 0)), '-np', '1', '-t', str(a.threads), '--flash-attn', 'off',
                       '--spec-type', 'none', '--no-mmproj-auto', '--no-warmup', '--jinja'], stdout=subprocess.DEVNULL, stderr=log)
 def post(path, body, timeout=900):
     q = urllib.request.Request(f'http://127.0.0.1:{a.port}{path}', json.dumps(body).encode(), {'Content-Type': 'application/json'})
@@ -30,7 +32,7 @@ try:
     out = []
     for name, c in CASES:
         prompt = c.get('raw') or post('/apply-template', c)['prompt']
-        ids = post('/tokenize', {'content': prompt, 'add_special': False, 'parse_special': True})['tokens']
+        ids = post('/tokenize', {'content': prompt, 'add_special': False, 'parse_special': True})['tokens'][:c.get('cut')]
         t = time.time()
         r = post('/completion', {'prompt': ids, 'n_predict': a.n, 'temperature': 0, 'n_probs': 5, 'cache_prompt': False, 'return_tokens': True})
         pr = r['completion_probabilities']

@@ -98,7 +98,7 @@ public static class GGUFGraphBuilder
         // by prefix so a new Qwen arch doesn't silently fall through to the 2-input LayerNorm path (which reads
         // an absent bias -> IndexOutOfRange). qwen3 (arch "qwen3") hit exactly that before this.
         bool useRMSNorm = isGemma || arch.StartsWith("qwen", StringComparison.Ordinal)
-            || arch is "llama" or "mistral" or "mistral3" or "gptoss" or "lfm2";
+            || arch is "llama" or "mistral" or "mistral3" or "lfm2" || IsGptOss(arch);
         bool useSiLU = !isGemma
             && arch is not "phi" and not "phi3" and not "gpt2" and not "falcon" and not "bloom" and not "mpt";
 
@@ -361,6 +361,18 @@ public static class GGUFGraphBuilder
                     freqFactors = rf.Name;
                 }
             }
+            // rope.scaling (YaRN, linear): the same per-frequency input, and what YaRN multiplies the rotated Q and K with
+            var (ropeFactors, ropeMagnitude) = RopeScaling(model, cfg);
+            if (ropeFactors != null)
+            {
+                string name = $"rope_scaling_{(freqFactors != null ? "freqs_" : "")}{cfg.RopeBase:R}_{cfg.RotaryDim}";
+                if (!weights.ContainsKey(name))
+                {
+                    if (freqFactors != null) { var own = weights[freqFactors]; for (int i = 0; i < ropeFactors.Length; i++) ropeFactors[i] *= own[i]; }
+                    weights[name] = ropeFactors; graph.Initializers[name] = new[] { ropeFactors.Length };
+                }
+                freqFactors = name;
+            }
 
             // Q/K/V: reshape → (QK-norm/weightless-norm) → (RoPE) — ALL drop their PRE-attention transpose now
             // (steps 2+3): FusedAttention reads Q/K/V seq-major (seq_major_q/seq_major_kv below), and the decode
@@ -422,9 +434,14 @@ public static class GGUFGraphBuilder
                     : 1f / MathF.Sqrt(model.GetMetadataFloat($"{model.Architecture}.attention.query_pre_attn_scalar", hd));
                 faAttrs["scale"] = MLJson.ToElement(gemmaScale);
             }
+            // Q and K are both longer by the magnitude, so every score is by its square. The sinks below are not scores and stay as they are.
+            if (ropeMagnitude != 1f)
+                faAttrs["scale"] = MLJson.ToElement((faAttrs.TryGetValue("scale", out var own) ? own.GetSingle() : 1f / MathF.Sqrt(hd)) * ropeMagnitude * ropeMagnitude);
             // Attention sinks (gpt-oss): a per-head learned logit ([n_head]) added to the softmax
             // denominator (0 value contribution). Presence-based 4th input; absent elsewhere.
-            var sinksTensor = FindTensor(model, $"{pfx}.attn_sinks");
+            // "attn_sinks.weight" in llama.cpp's files, "attn_sinks" in Ollama's.
+            var sinksTensor = FindTensor(model, $"{pfx}.attn_sinks.weight") ?? FindTensor(model, $"{pfx}.attn_sinks");
+            if (sinksTensor == null && IsGptOss(arch)) throw new InvalidDataException($"{pfx}: gpt-oss without attn_sinks.");
             string[] faInputs;
             if (sinksTensor != null)
             {
@@ -809,6 +826,7 @@ public static class GGUFGraphBuilder
         int swaPeriod = (int)model.GetMetadataInt($"{a}.attention.sliding_window_pattern", 0);
         bool isGemmaSwa = a is "gemma2" or "gemma3";
         if (swaPeriod <= 0 && slidingWindow > 0 && isGemmaSwa) swaPeriod = 6;
+        if (swaPeriod <= 0 && slidingWindow > 0 && IsGptOss(a)) swaPeriod = 2;   // gpt-oss: blocks 0, 2, 4, ... are windowed; the file does not say so either
 
         bool isGlobal;
         if (pattern != null && layer < pattern.Length) isGlobal = !pattern[layer];
@@ -843,6 +861,49 @@ public static class GGUFGraphBuilder
         if (rotaryDim <= 0) rotaryDim = headDim;
 
         return new LayerAttnConfig(isGlobal, window, ropeBase, rotaryDim, nkv, headDim);
+    }
+
+    /// <summary>gpt-oss under both names its files use: "gpt-oss" (llama.cpp's converter) and "gptoss" (Ollama's).</summary>
+    public static bool IsGptOss(string arch) => arch.Equals("gpt-oss", StringComparison.OrdinalIgnoreCase) || arch.Equals("gptoss", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>A/B: YaRN with its frequency range rounded to whole numbers (env GGUF_YARN_TRUNCATE 0/1), instead of what the model says. llama.cpp always rounds: 1 for a comparison of gpt-oss with it.</summary>
+    internal static bool? YarnTruncate = Environment.GetEnvironmentVariable("GGUF_YARN_TRUNCATE") is { Length: > 0 } t ? t != "0" : null;
+
+    /// <summary>
+    /// The file's rope.scaling for a layer: rotary_dim/2 factors that divide the angles (the RoPE node's freq_factors, null = none) and the factor on the rotated values.
+    /// "linear": every frequency divided by the factor. "yarn" (Peng et al. 2023; the formulas as in ggml's rope and openai/gpt-oss' torch/model.py): the slow frequencies divided by it, the
+    /// fast ones left alone, a ramp between them, and the rotated values multiplied with 0.1 ln(factor) + 1. It holds from the first token on, not only past the original context length.
+    /// The range of the ramp is rounded to whole numbers except for gpt-oss, whose config.json says "truncate": false; a GGUF file has no key for it.
+    /// Gemma 3's windowed layers are not scaled, gpt-oss' are.
+    /// </summary>
+    public static (float[]? Factors, float Magnitude) RopeScaling(GGUFModel model, in LayerAttnConfig cfg)
+    {
+        string a = model.Architecture;
+        string? type = model.GetMetadataString($"{a}.rope.scaling.type") ?? (IsGptOss(a) ? "yarn" : null);   // Ollama's gpt-oss files have the factor only
+        float factor = model.GetMetadataFloat($"{a}.rope.scaling.factor", model.GetMetadataFloat($"{a}.rope.scale_linear", 0f));
+        if (type is not ("yarn" or "linear") || factor <= 0f || factor == 1f || !(cfg.IsGlobal || IsGptOss(a))) return (null, 1f);
+        int half = cfg.RotaryDim / 2;
+        var factors = new float[half];
+        if (type == "linear") { Array.Fill(factors, factor); return (factors, 1f); }
+
+        if (cfg.RotaryDim != cfg.HeadDim) throw new NotSupportedException($"{a}: YaRN with {cfg.RotaryDim} rotated of {cfg.HeadDim} head dimensions is not built (its magnitude is applied to the attention scores, which holds only when all are rotated).");
+        double context = model.GetMetadataInt($"{a}.rope.scaling.original_context_length", model.GetMetadataInt($"{a}.context_length", 0));
+        if (context <= 0 && IsGptOss(a)) context = 4096;
+        if (context <= 0) throw new InvalidDataException($"{a}: YaRN without rope.scaling.original_context_length.");
+        double span = cfg.RotaryDim / (2 * Math.Log(cfg.RopeBase));
+        double Turns(double n) => span * Math.Log(context / (n * 2 * Math.PI));   // the frequency that turns n times within the original context
+        double low = Turns(model.GetMetadataFloat($"{a}.rope.scaling.yarn_beta_fast", 32f)), high = Turns(model.GetMetadataFloat($"{a}.rope.scaling.yarn_beta_slow", 1f));
+        if (YarnTruncate ?? !IsGptOss(a)) { low = Math.Floor(low); high = Math.Ceiling(high); }
+        low = Math.Max(0, low); high = Math.Min(cfg.RotaryDim - 1, high);
+        double ext = model.GetMetadataFloat($"{a}.rope.scaling.yarn_ext_factor", 1f);
+        for (int i = 0; i < half; i++)
+        {
+            double keep = (1 - Math.Clamp((i - low) / Math.Max(0.001, high - low), 0, 1)) * ext;
+            factors[i] = (float)(1 / ((1 - keep) / factor + keep));
+        }
+        double Magnitude(double m) => factor <= 1f ? 1 : 0.1 * m * Math.Log(factor) + 1;
+        double all = model.GetMetadataFloat($"{a}.rope.scaling.yarn_log_multiplier", 0f), given = model.GetMetadataFloat($"{a}.rope.scaling.attn_factor", 1f);
+        return (factors, (float)((ext == 0 ? 1 : Magnitude(1) / (all != 0 ? Magnitude(all) : 1)) * given));
     }
 
     /// <summary>
@@ -1291,7 +1352,7 @@ public static class GGUFGraphBuilder
         };
         // gpt-oss: SwiGLU-OAI (the operator's default). Every other MoE here (Qwen) is plain SwiGLU: silu(gate) * up
         // (llama.cpp build_moe_ffn with LLM_FFN_SILU).
-        if (!a.Equals("gptoss", StringComparison.OrdinalIgnoreCase) && !a.Equals("gpt-oss", StringComparison.OrdinalIgnoreCase))
+        if (!IsGptOss(a))
             attrs["act"] = MLJson.ToElement("silu");
         AddNode(graph, "MoE", inputs, new[] { output }, attrs);
     }
