@@ -193,12 +193,7 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
         _turnO = Id("<|turn>"); _turnC = Id("<turn|>"); _eos = Id("<eos>"); _bos = Id("<bos>"); _think = Id("<|think|>");
         _imgBegin = Id("<|image>"); _imgEnd = Id("<image|>"); _audBegin = Id("<|audio>"); _audEnd = Id("<audio|>");
 
-        int nLayers = (int)model.BlockCount, nHeads = (int)model.AttentionHeadCount;
-        int defNKV = (int)model.AttentionHeadCountKV; if (defNKV == 0) defNKV = nHeads;
-        int defHd = nHeads > 0 ? _nEmbd / nHeads : 0;
-        var kvHeads = new int[nLayers]; var hd = new int[nLayers];
-        for (int L = 0; L < nLayers; L++)
-        { var cfg = GGUFGraphBuilder.GetLayerAttnConfig(model, L, nHeads, defNKV, defHd); kvHeads[L] = cfg.NKVHeads; hd[L] = cfg.HeadDim; }
+        var (kvHeads, hd) = GGUFGraphBuilder.GetKvCacheGeometry(model);
         // bf16 KV cache (the default — ~½ KV VRAM). Geordi's BFloat16 CUDA store/load fix shipped in
         // SpawnDev.ILGPU 4.13.0-local.4; bf16 store/load is now correct on CUDA/OpenCL/WebGPU/WebGL/Wasm.
         _cache = new GGUFDecodeKVCache(accelerator, kvHeads, hd, maxSeqLen);

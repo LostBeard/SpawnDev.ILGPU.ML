@@ -103,7 +103,8 @@ public sealed class GGUFDecodeKVCache : IDisposable
     /// <summary>
     /// Allocate the cache. <paramref name="kvHeadsPerLayer"/> / <paramref name="headDimPerLayer"/> are the
     /// per-layer attention geometry (gemma4 interleaves sliding/global with different values).
-    /// <paramref name="precision"/> defaults to bf16 (the production VRAM win — half the KV footprint).
+    /// A block with 0 KV heads (short conv, Gated DeltaNet) gets no store, and using it throws; <see cref="GGUF.GGUFGraphBuilder.GetKvCacheGeometry"/>
+    /// makes both arrays from a model. <paramref name="precision"/> defaults to bf16 (the production VRAM win — half the KV footprint).
     /// </summary>
     public GGUFDecodeKVCache(Accelerator accelerator, int[] kvHeadsPerLayer, int[] headDimPerLayer,
         int maxSeqLen = 4096, KVCachePrecision precision = KVCachePrecision.BF16)
@@ -120,6 +121,8 @@ public sealed class GGUFDecodeKVCache : IDisposable
             int kvHeads = kvHeadsPerLayer[i], hd = headDimPerLayer[i];
             long elems = (long)kvHeads * maxSeqLen * hd;
             var lc = new LayerCache { KvHeads = kvHeads, HeadDim = hd };
+            _layers[i] = lc;
+            if (kvHeads == 0) continue;   // a block without attention keeps no K/V: nothing to allocate
             if (precision == KVCachePrecision.BF16)
             {
                 lc.Kb = accelerator.Allocate1D<BFloat16>(elems);   // bf16 = half the f32 footprint
@@ -130,7 +133,6 @@ public sealed class GGUFDecodeKVCache : IDisposable
                 lc.Kf = accelerator.Allocate1D<float>(elems);
                 lc.Vf = accelerator.Allocate1D<float>(elems);
             }
-            _layers[i] = lc;
         }
     }
 
@@ -162,7 +164,7 @@ public sealed class GGUFDecodeKVCache : IDisposable
     /// </summary>
     public async Task WriteAsync(int layer, ArrayView1D<float, Stride1D.Dense> k, ArrayView1D<float, Stride1D.Dense> v, int atToken, int nTokens)
     {
-        var lc = _layers[layer];
+        var lc = Layer(layer);
         if (atToken + nTokens > _maxSeqLen)
             throw new InvalidOperationException($"GGUFDecodeKVCache overflow: {atToken}+{nTokens} > {_maxSeqLen}. Increase maxSeqLen or add a sliding window.");
         int hd = lc.HeadDim, kvHeads = lc.KvHeads;
@@ -202,7 +204,7 @@ public sealed class GGUFDecodeKVCache : IDisposable
 
     private async Task<ArrayView1D<float, Stride1D.Dense>> PackedAsync(int layer, int totalLen, bool isKey)
     {
-        var lc = _layers[layer];
+        var lc = Layer(layer);
         int hd = lc.HeadDim, kvHeads = lc.KvHeads;
         EnsurePackCapacity(lc, totalLen);
         var pack = (isKey ? lc.PackK : lc.PackV)!.View;
@@ -309,6 +311,9 @@ public sealed class GGUFDecodeKVCache : IDisposable
         dst[idx] = (float)src[idx];
     }
 
+    private LayerCache Layer(int layer) => _layers[layer] is { KvHeads: > 0 } lc ? lc
+        : throw new InvalidOperationException($"GGUFDecodeKVCache: block {layer} was declared without attention (0 KV heads), so it has no K/V store.");
+
     /// <summary>Per-layer kvHeads (for the FusedAttention attrs at read time).</summary>
     public int KvHeads(int layer) => _layers[layer].KvHeads;
     /// <summary>Per-layer head_dim.</summary>
@@ -319,9 +324,9 @@ public sealed class GGUFDecodeKVCache : IDisposable
     /// <c>FusedAttention.ForwardStrided</c> with a per-head element stride of <c>maxSeq*hd</c> (derived from this
     /// shape) — NO per-token repack/bf16→f32-widen. The caller passes the LIVE history length via the node's
     /// <c>kv_seq_len</c> attr (the store is maxSeq-padded; only the first <c>kv_seq_len</c> tokens are attended).</summary>
-    public Tensor StoreK(int layer, string name) => StoreTensor(_layers[layer], isKey: true, name);
+    public Tensor StoreK(int layer, string name) => StoreTensor(Layer(layer), isKey: true, name);
     /// <summary>V counterpart of <see cref="StoreK"/>.</summary>
-    public Tensor StoreV(int layer, string name) => StoreTensor(_layers[layer], isKey: false, name);
+    public Tensor StoreV(int layer, string name) => StoreTensor(Layer(layer), isKey: false, name);
 
     private Tensor StoreTensor(LayerCache lc, bool isKey, string name)
     {

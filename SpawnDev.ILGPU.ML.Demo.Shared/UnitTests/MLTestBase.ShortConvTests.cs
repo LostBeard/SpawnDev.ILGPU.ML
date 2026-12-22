@@ -208,15 +208,10 @@ public abstract partial class MLTestBase
         var bytes = BuildTinyLfm2GGUF(embd, vocab, ffn, ctx, L, new Random(11));
         var model = SpawnDev.ILGPU.ML.GGUF.GGUFParser.Parse(bytes);
 
-        int nLayers = (int)model.BlockCount, nHeads = (int)model.AttentionHeadCount;
-        int defNKV = (int)model.AttentionHeadCountKV; if (defNKV == 0) defNKV = nHeads;
-        int defHd = embd / nHeads;
-        var kvHeadsArr = new int[nLayers]; var hdArr = new int[nLayers];
-        for (int i = 0; i < nLayers; i++)
-        {
-            var cfg = SpawnDev.ILGPU.ML.GGUF.GGUFGraphBuilder.GetLayerAttnConfig(model, i, nHeads, defNKV, defHd);
-            kvHeadsArr[i] = cfg.NKVHeads; hdArr[i] = cfg.HeadDim;
-        }
+        // the cache as production sizes it: no K/V store for the short-conv block
+        var (kvHeadsArr, hdArr) = SpawnDev.ILGPU.ML.GGUF.GGUFGraphBuilder.GetKvCacheGeometry(model);
+        if (kvHeadsArr.Count(h => h == 0) != 1 || kvHeadsArr.Count(h => h > 0) != 1)
+            throw new Exception($"[LFM2 decode] KV heads [{string.Join(", ", kvHeadsArr)}]: one short-conv block (0) and one attention block expected");
 
         // Longer than L so the conv history actually spans decode-step boundaries (the whole point).
         var seq = new float[] { 3, 9, 21, 5, 17, 2 };

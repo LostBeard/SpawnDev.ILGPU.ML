@@ -313,15 +313,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
         _tokenizer = SentencePieceTokenizer.FromGGUF(model)
             ?? throw new InvalidOperationException("GGUF model has no SentencePiece tokenizer metadata.");
 
-        int nLayers = (int)model.BlockCount, nHeads = (int)model.AttentionHeadCount;
-        int defNKV = (int)model.AttentionHeadCountKV; if (defNKV == 0) defNKV = nHeads;
-        int defHd = nHeads > 0 ? (int)model.EmbeddingLength / nHeads : 0;
-        var kvHeadsArr = new int[nLayers]; var hdArr = new int[nLayers];
-        for (int L = 0; L < nLayers; L++)
-        {
-            var cfg = GGUFGraphBuilder.GetLayerAttnConfig(model, L, nHeads, defNKV, defHd);
-            kvHeadsArr[L] = cfg.NKVHeads; hdArr[L] = cfg.HeadDim;
-        }
+        var (kvHeadsArr, hdArr) = GGUFGraphBuilder.GetKvCacheGeometry(model);
         _cache = new GGUFDecodeKVCache(accelerator, kvHeadsArr, hdArr, maxSeqLen);
         _session.EnableGGUFDecode(_cache);
         _session.CacheShapeReadbacks = true; // recycle fixed-shape decode buffers + warm-cache stable readbacks

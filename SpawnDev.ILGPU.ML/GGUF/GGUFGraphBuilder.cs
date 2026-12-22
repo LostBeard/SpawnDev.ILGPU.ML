@@ -79,11 +79,7 @@ public static class GGUFGraphBuilder
         // Extract architecture hyperparameters
         int vocabSize = (int)model.VocabSize;
         int embedDim = (int)model.EmbeddingLength;
-        int nLayers = (int)model.BlockCount;
-        // Qwen4 (qwen4exp) counts its MTP block (blk.N + blk.N.nextn.*, speculative decoding only) in block_count:
-        // the trunk is block_count - nextn_predict_layers (llama.cpp hparams.n_layer()).
-        if (arch == "qwen4exp")
-            nLayers -= (int)model.GetMetadataInt($"{model.Architecture}.nextn_predict_layers", 0);
+        int nLayers = TrunkLayerCount(model);
         int nHeads = (int)model.AttentionHeadCount;
         int nKVHeads = (int)model.AttentionHeadCountKV;
         if (nKVHeads == 0) nKVHeads = nHeads;
@@ -207,7 +203,8 @@ public static class GGUFGraphBuilder
             // short-conv: in_proj -> ShortConv(B*x gated, causal depthwise conv, then C-gated) -> out_proj.
             // Everything else (and LFM2's own attention layers) takes the attention path in the else below.
             string attnResInput;
-            if (FindTensor(model, $"{pfx}.shortconv.in_proj.weight") != null)
+            var mixer = MixerOf(model, layer);
+            if (mixer == LayerMixer.ShortConv)
             {
                 string bcx = $"{pfx}_sc_bcx";
                 AddLinear(graph, model, weights, $"{pfx}.shortconv.in_proj", normOut, bcx, quantizedBytes, transposeOnUpload, lowPBytes);
@@ -221,7 +218,7 @@ public static class GGUFGraphBuilder
                 AddLinear(graph, model, weights, $"{pfx}.shortconv.out_proj", convY, scOut, quantizedBytes, transposeOnUpload, lowPBytes);
                 attnResInput = scOut;
             }
-            else if (FindTensor(model, $"{pfx}.attn_qkv.weight") != null || FindTensor(model, $"{pfx}.attn_qkv_gate.weight") != null)
+            else if (mixer == LayerMixer.GatedDeltaNet)
             {
                 // ── Qwen3-Next Gated DeltaNet (linear-attention) mixer ── the 24 non-full-attn layers of arch
                 // qwen35. Projections are graph MatMul nodes; the GatedDeltaNet node does conv+SiLU / L2norm /
@@ -690,6 +687,42 @@ public static class GGUFGraphBuilder
 
     private static GGUFTensorInfo? FindTensor(GGUFModel model, string name)
         => model.Tensors.FirstOrDefault(t => t.Name == name);
+
+    /// <summary>How a block mixes tokens. Only <see cref="Attention"/> blocks keep keys and values between decode steps.</summary>
+    public enum LayerMixer { Attention, ShortConv, GatedDeltaNet }
+
+    /// <summary>The mixer of block <paramref name="layer"/>, from the tensors it has (LFM2: shortconv.*; Qwen3-Next: attn_qkv;
+    /// Qwen4: attn_qkv_gate). The graph builder and <see cref="GetKvCacheGeometry"/> both use it, so they cannot disagree.</summary>
+    public static LayerMixer MixerOf(GGUFModel model, int layer)
+        => FindTensor(model, $"blk.{layer}.shortconv.in_proj.weight") != null ? LayerMixer.ShortConv
+         : FindTensor(model, $"blk.{layer}.attn_qkv.weight") != null || FindTensor(model, $"blk.{layer}.attn_qkv_gate.weight") != null ? LayerMixer.GatedDeltaNet
+         : LayerMixer.Attention;
+
+    /// <summary>The blocks the text graph runs. Qwen4 (qwen4exp) counts its MTP block (blk.N + blk.N.nextn.*, speculative decoding
+    /// only) in block_count: the trunk is block_count - nextn_predict_layers (llama.cpp hparams.n_layer()).</summary>
+    public static int TrunkLayerCount(GGUFModel model)
+        => (int)model.BlockCount - (model.Architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase)
+            ? (int)model.GetMetadataInt($"{model.Architecture}.nextn_predict_layers", 0) : 0);
+
+    /// <summary>
+    /// The per-block K/V geometry a <see cref="Kernels.GGUFDecodeKVCache"/> for this model needs: one entry per trunk block, 0 heads for
+    /// a block that keeps no K/V (short conv, Gated DeltaNet), so the cache allocates nothing for it. In Qwen4 that is 30 of 40 blocks:
+    /// 8 MB each at 4096 tokens (bf16), which a 12 GB card needs for its experts.
+    /// </summary>
+    public static (int[] KvHeads, int[] HeadDims) GetKvCacheGeometry(GGUFModel model)
+    {
+        int nLayers = TrunkLayerCount(model), nHeads = (int)model.AttentionHeadCount;
+        int defaultNKV = (int)model.AttentionHeadCountKV; if (defaultNKV == 0) defaultNKV = nHeads;
+        int defaultHeadDim = nHeads > 0 ? (int)model.EmbeddingLength / nHeads : 0;
+        var kvHeads = new int[nLayers]; var headDims = new int[nLayers];
+        for (int layer = 0; layer < nLayers; layer++)
+        {
+            var cfg = GetLayerAttnConfig(model, layer, nHeads, defaultNKV, defaultHeadDim);
+            headDims[layer] = cfg.HeadDim;
+            kvHeads[layer] = MixerOf(model, layer) == LayerMixer.Attention ? cfg.NKVHeads : 0;
+        }
+        return (kvHeads, headDims);
+    }
 
     /// <summary>Per-layer attention configuration for archs with interleaved sliding-window/global
     /// attention (gemma3/gemma4). Each field is the value the RoPE + FusedAttention node attributes use.</summary>

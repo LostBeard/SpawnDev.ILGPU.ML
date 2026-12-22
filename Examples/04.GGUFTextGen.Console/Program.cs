@@ -500,12 +500,7 @@ async Task<int> GenerateAsync(string path, string prompt, bool raw, int maxNew)
     GGUFDecodeKVCache? kvCache = null;
     if (useKV)
     {
-        int nLayers = (int)gm.BlockCount, nH = (int)gm.AttentionHeadCount;
-        int defNKV = (int)gm.AttentionHeadCountKV; if (defNKV == 0) defNKV = nH;
-        int embd = (int)gm.EmbeddingLength, defHd = embd / nH;
-        var kvHeadsArr = new int[nLayers]; var hdArr = new int[nLayers];
-        for (int L = 0; L < nLayers; L++)
-        { var cfg = GGUFGraphBuilder.GetLayerAttnConfig(gm, L, nH, defNKV, defHd); kvHeadsArr[L] = cfg.NKVHeads; hdArr[L] = cfg.HeadDim; }
+        var (kvHeadsArr, hdArr) = GGUFGraphBuilder.GetKvCacheGeometry(gm);
         // GGUF_GEN_MAXSEQ overrides the cache size — the SERVER runs at 16384 (for agentic clients' big
         // prompts), which exposes a gemma4 large-context decode slowdown that the tight default hides.
         int defMaxSeq = ids.Count + maxNew + 8;
@@ -787,11 +782,7 @@ async Task<int> DecodeEquivTestAsync(string path, string prompt, int maxNew)
     }
 
     // ── Path B: KV-cache greedy (conv-STATE cache; the O(n) production path) ──
-    int nLayers = (int)gm.BlockCount, nH = (int)gm.AttentionHeadCount;
-    int defNKV = (int)gm.AttentionHeadCountKV; if (defNKV == 0) defNKV = nH;
-    int embd = (int)gm.EmbeddingLength, defHd = embd / nH;
-    var kvHeadsArr = new int[nLayers]; var hdArr = new int[nLayers];
-    for (int L = 0; L < nLayers; L++) { var c = GGUFGraphBuilder.GetLayerAttnConfig(gm, L, nH, defNKV, defHd); kvHeadsArr[L] = c.NKVHeads; hdArr[L] = c.HeadDim; }
+    var (kvHeadsArr, hdArr) = GGUFGraphBuilder.GetKvCacheGeometry(gm);
     using var kv = new GGUFDecodeKVCache(accelerator, kvHeadsArr, hdArr, maxSeqLen: promptIds.Count + maxNew + 8);
     session.EnableGGUFDecode(kv);
     session.CacheShapeReadbacks = true;

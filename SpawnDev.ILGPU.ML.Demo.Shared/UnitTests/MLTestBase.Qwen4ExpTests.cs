@@ -72,20 +72,38 @@ public abstract partial class MLTestBase
         Console.WriteLine($"[qwen4exp prefill] {T} positions x {vocab} logits match the reference, largest error {worst:G3}");
     });
 
-    /// <summary>Per-layer KV geometry for the decode cache (Gated DeltaNet blocks keep no K/V; their rows are unused).</summary>
+    /// <summary>The decode cache as production sizes it (<see cref="GGUF.GGUFGraphBuilder.GetKvCacheGeometry"/>). F32: these tests compare
+    /// with the reference at 1e-4; the default bf16 store rounds every K and V by up to 0.4%.</summary>
     private static Kernels.GGUFDecodeKVCache Qwen4KvCache(Accelerator accelerator, byte[] bytes, int maxSeq)
     {
-        var model = SpawnDev.ILGPU.ML.GGUF.GGUFParser.Parse(bytes);
-        int nLayers = (int)model.BlockCount, nHeads = (int)model.AttentionHeadCount;
-        int defNKV = (int)model.AttentionHeadCountKV; if (defNKV == 0) defNKV = nHeads;
-        var kv = new int[nLayers]; var hd = new int[nLayers];
-        for (int i = 0; i < nLayers; i++)
-        {
-            var cfg = SpawnDev.ILGPU.ML.GGUF.GGUFGraphBuilder.GetLayerAttnConfig(model, i, nHeads, defNKV, (int)model.EmbeddingLength / nHeads);
-            kv[i] = cfg.NKVHeads; hd[i] = cfg.HeadDim;
-        }
-        return new Kernels.GGUFDecodeKVCache(accelerator, kv, hd, maxSeqLen: maxSeq);
+        var (kv, hd) = SpawnDev.ILGPU.ML.GGUF.GGUFGraphBuilder.GetKvCacheGeometry(SpawnDev.ILGPU.ML.GGUF.GGUFParser.Parse(bytes));
+        return new Kernels.GGUFDecodeKVCache(accelerator, kv, hd, maxSeqLen: maxSeq, precision: Kernels.KVCachePrecision.F32);
     }
+
+    /// <summary>
+    /// The decode cache holds K/V for the attention blocks only: the tiny model has 3 Gated DeltaNet blocks and 1 attention block (1 KV
+    /// head x 32), so 64 tokens cost one block's K and V. Asking for a DeltaNet block's store throws, and an MTP block is not counted.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Qwen4Exp_KvCache_OnlyAttentionBlocksTakeMemory() => await RunTest(async accelerator =>
+    {
+        var (bytes, _) = await LoadQwen4Tiny();
+        var model = SpawnDev.ILGPU.ML.GGUF.GGUFParser.Parse(bytes);
+        var (kv, hd) = SpawnDev.ILGPU.ML.GGUF.GGUFGraphBuilder.GetKvCacheGeometry(model);
+        if (string.Join(",", kv) != "0,0,0,1" || hd[3] != 32) throw new Exception($"KV heads [{string.Join(",", kv)}], head dims [{string.Join(",", hd)}]: expected heads 0,0,0,1 and head dim 32 on block 3");
+
+        using var cache = Qwen4KvCache(accelerator, bytes, 64);
+        const long want = 2L * 64 * 1 * 32 * sizeof(float);
+        if (cache.DeviceBytes != want) throw new Exception($"the cache holds {cache.DeviceBytes} bytes, one attention block needs {want}");
+        cache.StoreK(3, "k3");
+        bool threw = false;
+        try { cache.StoreK(0, "k0"); } catch (InvalidOperationException) { threw = true; }
+        if (!threw) throw new Exception("StoreK of a Gated DeltaNet block returned a store");
+
+        model.Metadata["qwen4exp.nextn_predict_layers"] = 1u;   // the real file counts its MTP block in block_count
+        int trunk = SpawnDev.ILGPU.ML.GGUF.GGUFGraphBuilder.GetKvCacheGeometry(model).KvHeads.Length;
+        if (trunk != 3) throw new Exception($"with one MTP block of 4 the cache covers {trunk} blocks, expected 3");
+    });
 
     private static async Task<float[]> Qwen4DecodeStep(Accelerator accelerator, InferenceSession session, float[] tokens, int vocab)
     {
