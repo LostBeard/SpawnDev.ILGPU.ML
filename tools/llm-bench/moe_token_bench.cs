@@ -3,7 +3,7 @@
 // One decoded token through one mixture-of-experts block (MoEOperator, resident experts, the router readback included) at qwen4exp's sizes: 2048 -> 512 -> 2048,
 // top 8. The two launches of FusedDequantMatMul.ExpertsGateUp / ExpertsDown against one GEMV per expert matrix, alternating, for both of the model's type mixes.
 //
-//   dotnet run moe_token_bench.cs -c Release -- [cuda|opencl] [reps=200] [experts=64]
+//   dotnet run moe_token_bench.cs -c Release -- [cuda|opencl] [reps=200] [experts=256]
 using ILGPU;
 using ILGPU.Runtime;
 using ILGPU.Runtime.Cuda;
@@ -15,7 +15,7 @@ using SpawnDev.ILGPU.ML.Operators;
 using SpawnDev.ILGPU.ML.Tensors;
 
 string which = args.Length > 0 ? args[0] : "cuda";
-int reps = args.Length > 1 ? int.Parse(args[1]) : 200, nExpert = args.Length > 2 ? int.Parse(args[2]) : 64;
+int reps = args.Length > 1 ? int.Parse(args[1]) : 200, nExpert = args.Length > 2 ? int.Parse(args[2]) : 256;
 const int nEmbd = 2048, nFf = 512, topK = 8;
 using var context = MLContext.Create().ToContext();
 using var acc = which == "opencl" ? context.GetCLDevices()[0].CreateAccelerator(context) : context.GetCudaDevices()[0].CreateAccelerator(context);
@@ -67,9 +67,11 @@ foreach (var (gateUp, down) in new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType
     Console.WriteLine($"--- gate / up {gateUp}, down {down}: {read / 1048576.0:F1} MiB of weights a token");
     for (int round = 0; round < 3; round++)
     {
+        FusedDequantMatMul.F32RowKernel = false;
         FusedDequantMatMul.ExpertsOneLaunch = false; double old = Time(() => moe.Execute(ctx), reps);
-        FusedDequantMatMul.ExpertsOneLaunch = true; double now = Time(() => moe.Execute(ctx), reps);
-        Console.WriteLine($"block: a GEMV a matrix {old,6:F0} us, two launches {now,6:F0} us ({old / now:F1}x)");
+        FusedDequantMatMul.ExpertsOneLaunch = true; double two = Time(() => moe.Execute(ctx), reps);
+        FusedDequantMatMul.F32RowKernel = true; double now = Time(() => moe.Execute(ctx), reps);
+        Console.WriteLine($"block: a GEMV a matrix {old,6:F0} us, two launches {two,6:F0} us, and the router read as stored {now,6:F0} us ({old / now:F1}x)");
     }
     // the parts: the two kernels alone, and the router with its readback (what is left of a block when the experts cost nothing)
     using var act = acc.Allocate1D<float>(topK * nFf);
@@ -86,7 +88,14 @@ foreach (var (gateUp, down) in new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType
     double k1 = Time(() => mm.ExpertsGateUp(x.View, g.View, u.View, plan.View, act.View, topK, nEmbd, nFf, gateUp, true, 0, 0), reps * 5);
     double k2 = Time(() => mm.ExpertsDown(act.View, d.View, plan.View, output.View, topK, nFf, nEmbd, down), reps * 5);
     var logits = new float[nExpert];
-    using var lb = acc.Allocate1D<float>(nExpert);
+    using var lb = acc.Allocate1D<float>(nExpert); using var routerT = acc.Allocate1D<float>(nExpert * nEmbd);
+    double transposed = Time(() =>
+    {
+        registry.Transpose.Transpose(router.View, routerT.View, new[] { nExpert, nEmbd }, new[] { 1, 0 });
+        registry.MatMul.MatMul(x.View, routerT.View, lb.View, 1, nEmbd, nExpert);
+    }, reps * 5);
+    double asStored = Time(() => mm.TryF32Row(x.View, router.View, lb.View, nEmbd, nExpert), reps * 5);
+    Console.WriteLine($"router: transpose + matmul {transposed:F1} us, as stored {asStored:F1} us");
     double sync = Time(() => { lb.View.CopyFrom(router.View.SubView(0, nExpert)); lb.View.CopyToCPU(logits); }, reps * 5);
     Console.WriteLine($"parts: gate + up + act {k1:F1} us, down + sum {k2:F1} us ({read / ((k1 + k2) * 1e3):F0} GB/s together); a copy and its readback {sync:F0} us");
 }

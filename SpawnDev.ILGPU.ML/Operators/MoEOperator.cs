@@ -358,8 +358,8 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
     /// <summary>
     /// out[M,N] = A[M,K] · W^T where W is the expert <paramref name="inputIdx"/>'s slice stored [N rows][K]
     /// (ggml ne1 rows of ne0). expertIdx selects the slice within a 3D expert tensor (-1 = whole tensor, for
-    /// the 2D router). Quantized experts go through FusedDequantMatMul (reads [N][K] natively); fp32 experts
-    /// transpose the slice to [K,N] and use the plain matmul.
+    /// the 2D router). Quantized experts go through FusedDequantMatMul (reads [N][K] natively), and so does one row
+    /// times an fp32 slice; several rows transpose the fp32 slice to [K,N] and use the plain matmul.
     /// </summary>
     private void ExpertLinear(OnnxOpContext ctx, ArrayView1D<float, Stride1D.Dense> a,
         int inputIdx, int K, int N, int M, int kCheck, int nCheck,
@@ -384,9 +384,10 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
             return;
         }
 
-        // fp32 expert weight slice: [N rows][K] row-major -> transpose to [K, N] for the plain matmul.
+        // fp32 weight slice: [N rows][K] row-major. One row of input reads it as it is; several transpose it to [K, N] for the plain matmul.
         var wT = ctx.Inputs[inputIdx];
         var slice = expertIdx < 0 ? wT.Data : wT.Data.SubView(expertIdx * perExpertElems, perExpertElems);
+        if (M == 1 && reg.FusedDequant.TryF32Row(a, slice, outView, K, N)) return;
         var bT = ctx.Pool.Rent(new[] { K, N }, "_moe_wT");
         reg.Transpose.Transpose(slice, bT.Data, new[] { N, K }, new[] { 1, 0 });
         reg.MatMul.MatMul(a, bT.Data, outView, M, K, N);

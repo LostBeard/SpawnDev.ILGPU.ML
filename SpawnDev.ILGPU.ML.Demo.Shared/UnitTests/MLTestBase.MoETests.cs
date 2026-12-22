@@ -125,6 +125,39 @@ public abstract partial class MLTestBase
     public Task MoE_OneToken_MatchesCpuReference() => RunTest(accelerator => RunMoEAgainstCpuReference(accelerator, nEmbd: 32, nFf: 48, nExpert: 6, topK: 4, T: 1, batchRows: 3));
 
     /// <summary>
+    /// One row times an fp32 matrix read as stored (the MoE router of a decode step), against a double reference: rows shorter than a pass of the group, one
+    /// pass, and several with a rest; the matrix at an offset in its buffer, as an expert's slice is. Row lengths it cannot read are refused, not computed.
+    /// </summary>
+    [TestMethod]
+    public Task MoE_F32Row_MatchesReference() => RunTest(async accelerator =>
+    {
+        using var mm = new FusedDequantMatMul(accelerator);
+        bool runs = accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm);
+        double worst = 0;
+        foreach (var (K, N) in new[] { (32, 6), (256, 5), (2048 + 36, 9) })
+        {
+            const int offset = 64;
+            float[] x = RandomFloats(K, seed: 40 + K), w = RandomFloats(offset + N * K + 64, seed: 41 + K);
+            using var xb = accelerator.Allocate1D(x); using var wb = accelerator.Allocate1D(w); using var o = accelerator.Allocate1D<float>(N);
+            bool ran = mm.TryF32Row(xb.View, wb.View.SubView(offset, N * K), o.View, K, N);
+            if (ran != runs) throw new Exception($"{K} x {N}: {(ran ? "ran" : "refused")} on {accelerator.AcceleratorType}");
+            if (mm.TryF32Row(xb.View, wb.View.SubView(offset, N * K), o.View, K - 2, N)) throw new Exception($"a row of {K - 2} values was not refused");
+            if (!ran) continue;
+            await accelerator.SynchronizeAsync();
+            var got = await o.CopyToHostAsync<float>(0, N);
+            for (int n = 0; n < N; n++)
+            {
+                double sum = 0, abs = 0;
+                for (int k = 0; k < K; k++) { double v = (double)x[k] * w[offset + n * K + k]; sum += v; abs += Math.Abs(v); }
+                double err = Math.Abs(got[n] - sum) / abs;
+                if (!(err <= 1e-6)) throw new Exception($"{K} x {N}: output {n} is {got[n]:G7}, the reference gives {sum:G7} ({err:E2} of the sum of |terms|)");
+                worst = Math.Max(worst, err);
+            }
+        }
+        Console.WriteLine($"[F32Row] {(runs ? $"worst {worst:E1} of the sum of |terms|" : "refused here, as it should be")}");
+    });
+
+    /// <summary>
     /// One decoded token through QUANTIZED experts, as qwen4exp stores them: all picked experts in two launches (FusedDequantMatMul.ExpertsGateUp / ExpertsDown),
     /// with the experts resident and from an <see cref="ExpertStore"/> that has one slot more than a token picks, against a double reference. Several tokens in a
     /// row, so the picks change, slots are given away and the plan is rewritten. WebGL and Wasm take the one-GEMV-a-matrix path; the numbers must hold there too.

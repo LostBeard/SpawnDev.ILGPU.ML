@@ -102,6 +102,46 @@ public partial class FusedDequantMatMul
         kernel(config, x4, down.BaseView.Cast<W16>(), plan, output, experts, K, N, threads);
     }
 
+    /// <summary>A/B: false makes one row times an fp32 matrix transpose the matrix first (env GGUF_F32_ROW=0).</summary>
+    public static bool F32RowKernel = Environment.GetEnvironmentVariable("GGUF_F32_ROW") != "0";
+    private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<float, Stride1D.Dense>, int>? _f32Row;
+    private const int F32RowThreads = 64;
+
+    /// <summary>
+    /// output[n] = the sum over k of x[k] * w[n, k] for an fp32 matrix stored as GGUF stores it, [<paramref name="N"/>][<paramref name="K"/>]: a group an
+    /// output, a thread four values. The plain matmul wants [K, N], so a decode step transposed the whole matrix first (a 256-expert router: 524,288 values
+    /// a block and token). False, and nothing launched, where it does not apply: WebGL (no shared memory), Wasm (interpreted barriers), K not a multiple of
+    /// 4, or a view that does not start at a multiple of 16 bytes.
+    /// </summary>
+    public bool TryF32Row(ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> w, ArrayView1D<float, Stride1D.Dense> output, int K, int N)
+    {
+        if (!F32RowKernel || _accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm || K % 4 != 0
+            || (((IContiguousArrayView)x.BaseView).IndexInBytes & 15) != 0 || (((IContiguousArrayView)w.BaseView).IndexInBytes & 15) != 0) return false;
+        _f32Row ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<float, Stride1D.Dense>, int>(F32RowImpl);
+        _f32Row(new KernelConfig(N, F32RowThreads), x.SubView(0, K).BaseView.Cast<Vec4LoadMatMul.F4>(), w.SubView(0, (long)N * K).BaseView.Cast<Vec4LoadMatMul.F4>(), output, K >> 2);
+        return true;
+    }
+
+    private static void F32RowImpl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView<Vec4LoadMatMul.F4> w4, ArrayView1D<float, Stride1D.Dense> output, int quads)
+    {
+        int tid = Group.IdxX, row = Grid.IdxX * quads;
+        float s = 0f;
+        for (int q = tid; q < quads; q += F32RowThreads)
+        {
+            var a = x4.AsAligned16()[q]; var b = w4.AsAligned16()[row + q];
+            s += a.A * b.A + a.B * b.B + a.C * b.C + a.D * b.D;
+        }
+        var sh = SharedMemory.Allocate<float>(F32RowThreads);
+        sh[tid] = s;
+        Group.Barrier();
+        if (tid == 0)
+        {
+            float o = 0f;
+            for (int i = 0; i < F32RowThreads; i++) o += sh[i];
+            output[Grid.IdxX] = o;
+        }
+    }
+
     // ---- one unit of four consecutive rows: the unit's inputs are read once for all four ----
 
     // Q4_K, unit = 64 values (sub-blocks 2t, 2t + 1): the super-block of the first row at W16 index so, rows rowW apart, inputs at float4 index xb
