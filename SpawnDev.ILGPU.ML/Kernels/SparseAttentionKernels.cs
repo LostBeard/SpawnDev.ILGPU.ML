@@ -5,11 +5,12 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 
 /// <summary>
 /// Which blocks of its context a position attends to (Qwen4's QSA; llama.cpp build_qsa_sel, MIT). Every complete block of <c>ratio</c> positions has one key: the
-/// mean of its raw indexer keys, RMS-normed and rotated to the block's first position. A position p sees the (p + 1) / ratio blocks that end at or before it and keeps
+/// projection of the mean of its inputs (llama.cpp averages the projected keys: the same, the projection is linear), RMS-normed and rotated to the block's first position. A position p sees the (p + 1) / ratio blocks that end at or before it and keeps
 /// the <c>budget</c> with the largest score, sum over the indexer heads of max(0, q . key) / sqrt(width); equal scores go to the lower block. The positions behind its last
 /// complete block it always attends, so nothing here lists them.
 /// <code>
-///   BlockKeys   raw keys of a step + the rows before it -> the keys of the blocks the step completes (then rotated: RoPEKernel)
+///   Means       a step's inputs + the sum of the unfinished block's -> the mean input of each block the step completes (then projected, normed, rotated)
+///   Carry       the sum of the inputs behind the last complete block, for the next step
 ///   Store       puts them where Select reads them
 ///   Select      queries, keys -> per query row the kept blocks, ascending
 /// </code>
@@ -17,7 +18,8 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// </summary>
 public sealed class SparseAttentionKernels(Accelerator accelerator)
 {
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float>? _key;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>? _means;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>? _carry;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>? _score;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>? _select;
     private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>? _selectGroup;
@@ -29,37 +31,34 @@ public sealed class SparseAttentionKernels(Accelerator accelerator)
     public static int ScoreRoom(int rows, int blocks, int most = 4 << 20)
         => (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)Math.Max(Math.Min((long)rows * blocks, most), Math.Max(1, blocks)));
 
-    /// <summary>
-    /// The keys, not rotated yet, of blocks [<paramref name="first"/>, <paramref name="first"/> + <paramref name="blocks"/>), which end inside this step. raw: the step's
-    /// indexer keys [seq, width], its first row at position <paramref name="past"/>; before: the ratio - 1 rows in front of it, oldest first; weight: [width]; keys: [blocks, width].
-    /// </summary>
-    public void BlockKeys(ArrayView1D<float, Stride1D.Dense> raw, ArrayView1D<float, Stride1D.Dense> before, ArrayView1D<float, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> keys,
-        int first, int blocks, int past, int ratio, int width, float eps)
+    /// <summary>The mean input [blocks, width] of the blocks <paramref name="first"/>.. that end inside this step. x: the step's inputs, its first row at position <paramref name="past"/>;
+    /// sum: the summed inputs of the block that began before it (<see cref="Carry"/>).</summary>
+    public void Means(ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> sum, ArrayView1D<float, Stride1D.Dense> means, int first, int blocks, int past, int ratio, int width)
     {
-        _key ??= accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float>(KeyImpl);
-        _key(blocks, raw, before, weight, keys, first, past, ratio, width, eps);
+        _means ??= accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(MeansImpl);
+        _means(blocks * width, x, sum, means, first * ratio - past, ratio, width);
     }
 
-    private static void KeyImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> raw, ArrayView1D<float, Stride1D.Dense> before, ArrayView1D<float, Stride1D.Dense> weight,
-        ArrayView1D<float, Stride1D.Dense> keys, int first, int past, int ratio, int width, float eps)
+    private static void MeansImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> sum, ArrayView1D<float, Stride1D.Dense> means, int start, int ratio, int width)
     {
-        int start = (first + i) * ratio - past;                                             // the block's first row in this step; negative: in `before`
-        float s2 = 0f;
-        for (int d = 0; d < width; d++)
-        {
-            float sum = 0f;
-            for (int j = 0; j < ratio; j++)
-            {
-                int row = start + j;
-                sum += row < 0 ? before[(row + ratio - 1) * width + d] : raw[row * width + d];
-            }
-            float mean = sum / ratio;
-            keys[i * width + d] = mean;
-            s2 += mean * mean;
-        }
-        float inv = 1f / MathF.Sqrt(s2 / width + eps);
-        for (int d = 0; d < width; d++) keys[i * width + d] = keys[i * width + d] * inv * weight[d];
+        int row = start + i / width * ratio, d = i % width;                                 // the block's first row in this step; negative: it began before
+        float s = row < 0 ? sum[d] : 0f;
+        for (int r = Math.Max(row, 0); r < row + ratio; r++) s += x[r * width + d];
+        means[i] = s / ratio;
+    }
+
+    /// <summary>Leaves in <paramref name="sum"/> [width] the summed inputs of the block that is unfinished after this step of <paramref name="seq"/> rows. After the <see cref="Means"/> that read it.</summary>
+    public void Carry(ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> sum, int seq, int past, int ratio, int width)
+    {
+        _carry ??= accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(CarryImpl);
+        _carry(width, x, sum, (past + seq) / ratio * ratio - past, seq, width);
+    }
+
+    private static void CarryImpl(Index1D d, ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> sum, int start, int seq, int width)
+    {
+        float s = start < 0 ? sum[d] : 0f;
+        for (int r = Math.Max(start, 0); r < seq; r++) s += x[r * width + d];
+        sum[d] = s;
     }
 
     /// <summary>The store holds 32 blocks interleaved: value d of all 32, then value d + 1. Threads next to each other score blocks next to each other, so a warp reads one memory line at a time.

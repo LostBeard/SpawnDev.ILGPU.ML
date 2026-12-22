@@ -34,13 +34,59 @@ public abstract partial class MLTestBase
         return copy;
     }
 
-    /// <summary>Until the sparse attention is built, a context past the length where it starts must say so, once, whether it is reached step by step or in one pass; below it nothing is said.</summary>
+    /// <summary>The logits of every position with a budget of two blocks, where 19 of 30 positions choose, against the numpy reference (equal to llama.cpp within its own rounding at every length):
+    /// in one pass, token by token, and with prompts that end inside a block and on both sides of the limit.</summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Qwen4Exp_SparseAttention_MatchesReference() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator);
+        using var _simt = PinSimtGemm();
+        var (file, _) = await LoadQwen4Tiny();
+        var expected = JsonDocument.Parse(await GetHttpClient()!.GetStringAsync("test-models/qwen4exp-tiny-qsa.expected.json")).RootElement;
+        var bytes = Qwen4WithTopK(file, (uint)expected.GetProperty("top_k").GetInt32());
+        var tokens = expected.GetProperty("tokens").EnumerateArray().Select(t => (float)t.GetInt32()).ToArray();
+        var want = Qwen4Logits(expected);
+        var margins = expected.GetProperty("top1_margin").EnumerateArray().Select(m => m.GetSingle()).ToArray();
+        int vocab = want[0].Length, T = tokens.Length; float worst = 0f;
+        using var session = InferenceSession.CreateFromGGUF(accelerator, bytes);
+        using (var input = accelerator.Allocate1D(tokens))
+        {
+            var o = await session.RunAsync(new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(input.View, new[] { 1, T }, "input_ids") });
+            var logits = o.TryGetValue("logits", out var l) ? l : o.Values.First();
+            using var read = accelerator.Allocate1D<float>(T * vocab);
+            await read.View.CopyFromAsync(logits.Data.SubView(0, T * vocab));
+            await accelerator.SynchronizeAsync();
+            var got = await read.CopyToHostAsync<float>(0, T * vocab);
+            for (int pos = 0; pos < T; pos++) worst = MathF.Max(worst, Qwen4CompareLogits("sparse, one pass", pos, got.AsSpan(pos * vocab, vocab), want[pos], margins[pos]));
+        }
+        using var kv = Qwen4KvCache(accelerator, bytes, 64);
+        session.EnableGGUFDecode(kv);
+        try
+        {
+            foreach (int prefill in new[] { 1, 6, 11, 12, 19 })
+            {
+                session.ResetGGUFDecode();
+                string what = $"sparse, prefill {prefill} + decode";
+                var first = await Qwen4DecodeStep(accelerator, session, tokens[..prefill], vocab);
+                for (int pos = 0; pos < prefill; pos++) worst = MathF.Max(worst, Qwen4CompareLogits(what, pos, first.AsSpan(pos * vocab, vocab), want[pos], margins[pos]));
+                for (int pos = prefill; pos < T; pos++) worst = MathF.Max(worst, Qwen4CompareLogits(what, pos, await Qwen4DecodeStep(accelerator, session, new[] { tokens[pos] }, vocab), want[pos], margins[pos]));
+            }
+            if (session.ContextWarning != null) throw new Exception($"the selection is built, but: {session.ContextWarning}");
+            Console.WriteLine($"[qwen4exp sparse] one pass and 5 decodes x {T} positions match the reference, largest error {worst:G3}");
+        }
+        finally { session.DisableGGUFDecode(); }
+    });
+
+    /// <summary>A model whose sparse attention is not built must say so, once a sequence, when its context passes the length where that starts; below it nothing is said. Here: the tiny model
+    /// with its block keys' projection renamed, so the builder cannot find it.</summary>
     [TestMethod(Timeout = 300000)]
     public async Task Qwen4Exp_ContextPastTheDenseLimit_Warns() => await RunTest(async accelerator =>
     {
         RequireAtomicsAndScatter(accelerator);
         using var _simt = PinSimtGemm();
-        var (file, expected) = await LoadQwen4Tiny();
+        var (whole, expected) = await LoadQwen4Tiny();
+        var file = (byte[])whole.Clone(); var name = System.Text.Encoding.UTF8.GetBytes("blk.3.indexer.k_proj.weight");
+        file[file.AsSpan().IndexOf(name) + 14] = (byte)'x';
         var bytes = Qwen4WithTopK(file, 8);
         var tokens = expected.GetProperty("tokens").EnumerateArray().Select(t => (float)t.GetInt32()).ToArray();
         int vocab = Qwen4Logits(expected)[0].Length;

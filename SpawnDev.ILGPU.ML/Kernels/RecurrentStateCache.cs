@@ -17,11 +17,11 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// <item>POSITIONAL IDENTITY: <see cref="StatePos"/> is the only cursor the state describes; a KV-prefix reuse at
 /// any other position must fall back to a full prefill.</item>
 /// </list>
-/// Histories are keyed by (layer, slot): slot 0 = a Gated DeltaNet block's conv input, slot 1 = a PLE conv input, slot 2 = the raw keys of a sparse-attention block.
+/// Histories are keyed by (layer, slot): slot 0 = a Gated DeltaNet block's conv input, slot 1 = a PLE conv input, slot 2 = the summed inputs of a sparse-attention block that is not complete yet.
 /// </summary>
 public sealed class RecurrentStateCache : IDisposable
 {
-    public const int SlotGdnConv = 0, SlotPleConv = 1, SlotBlockKeys = 2;
+    public const int SlotGdnConv = 0, SlotPleConv = 1, SlotBlockInput = 2;
 
     private readonly Accelerator _accelerator;
 

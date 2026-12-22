@@ -6,11 +6,12 @@ namespace SpawnDev.ILGPU.ML.Operators;
 
 /// <summary>
 /// The sparse attention's selection (custom op "BlockSelect", Qwen4): which blocks of the context each position of this step attends to.
-/// in: [q, kRaw, kNorm] - q [1, seq, heads, width] indexer queries, normed and rotated; kRaw [1, seq, width] raw indexer keys; kNorm [width].
-/// attrs: layer, ratio (positions a block), budget (blocks kept), epsilon, rope_base, rotary_dim, past_len (the executor sets it in decode mode).
+/// in: [x, qProj, kProj, qNorm, kNorm] - x [1, seq, n] the attention block's input; qProj [n, heads * width] and kProj [n, width] the indexer's projections (any type a MatMul takes); norms [width].
+/// attrs: layer, heads, width, ratio (positions a block), budget (blocks kept), epsilon, rope_base, rotary_dim, past_len (the executor sets it in decode mode).
 /// out: [seq, budget], ascending block numbers as whole fp32 numbers; only the first min(budget, (p + 1) / ratio) of a row are defined, and nothing is written at all
 /// while every block still fits (<see cref="NeedsSelection"/>): the attention then attends everything.
-/// Between steps the <see cref="RecurrentStateCache"/> keeps the finished block keys (by block number) and the last ratio - 1 raw keys (a block can end in a later step).
+/// A short context pays for the keys only, and a key needs one product a block, not one a token: the mean is taken before the projection. The queries are projected when there is something to choose.
+/// Between steps the <see cref="RecurrentStateCache"/> keeps the finished block keys (by block number) and the summed inputs of the unfinished block.
 /// </summary>
 public sealed class BlockSelectOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
 {
@@ -18,42 +19,60 @@ public sealed class BlockSelectOperator(OperatorRegistry reg) : IOnnxOperator, I
     private MemoryBuffer1D<float, Stride1D.Dense>? _perBlock;   // RoPE's frequency factors: 1 / ratio turns a block number into the block's first position
     private int _perBlockRatio;
 
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs) => new[] { new[] { inputs[0][^3], HC.Int(attrs, "budget") } };
+    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs) => new[] { new[] { inputs[0][^2], HC.Int(attrs, "budget") } };
 
-    /// <summary>True when the last of <paramref name="positions"/> positions sees more complete blocks than it may keep.</summary>
-    public static bool NeedsSelection(int positions, int ratio, int budget) => positions / ratio > budget;
+    /// <summary>True when the last of <paramref name="positions"/> positions sees more complete blocks than it may keep: the attention's own condition for reading the list.</summary>
+    public static bool NeedsSelection(int positions, int ratio, int budget) => FusedAttentionKernel.NeedsKeyList(positions, ratio, budget);
 
     public void Execute(OnnxOpContext ctx)
     {
-        Tensors.Tensor q = ctx.Inputs[0], raw = ctx.Inputs[1], norm = ctx.Inputs[2];
-        int seq = q.Shape[^3], heads = q.Shape[^2], width = q.Shape[^1], ratio = ctx.GetInt("ratio"), budget = ctx.GetInt("budget"), past = ctx.GetInt("past_len", 0), layer = ctx.GetInt("layer", -1);
-        int rotary = ctx.GetInt("rotary_dim", width), done = past / ratio, blocks = (past + seq) / ratio;
-        if (ratio < 2 || budget < 1 || raw.ElementCount != seq * width || norm.ElementCount != width) throw new InvalidOperationException($"BlockSelect: q [{string.Join(",", q.Shape)}], raw keys [{string.Join(",", raw.Shape)}], ratio {ratio}, budget {budget}.");
+        var x = ctx.Inputs[0];
+        int n = x.Shape[^1], seq = x.Shape[^2], heads = ctx.GetInt("heads"), width = ctx.GetInt("width"), ratio = ctx.GetInt("ratio"), budget = ctx.GetInt("budget");
+        int past = ctx.GetInt("past_len", 0), layer = ctx.GetInt("layer", -1), rotary = ctx.GetInt("rotary_dim", width), done = past / ratio, blocks = (past + seq) / ratio;
+        float eps = ctx.GetFloat("epsilon", 1e-6f), ropeBase = ctx.GetFloat("rope_base", 10000f);
+        if (ratio < 2 || budget < 1 || ctx.Inputs[3].ElementCount != width || ctx.Inputs[4].ElementCount != width) throw new InvalidOperationException($"BlockSelect: x [{string.Join(",", x.Shape)}], norms of {ctx.Inputs[3].ElementCount} and {ctx.Inputs[4].ElementCount}, width {width}, ratio {ratio}, budget {budget}.");
         var cache = layer >= 0 ? reg.RecurrentState : null;
         if (cache == null && past > 0) throw new InvalidOperationException("BlockSelect: a step at a later position needs the state of the steps before it.");
         var rents = new List<Tensors.Tensor>();
-        ArrayView1D<float, Stride1D.Dense> Rent(int n, string name) { var t = ctx.Pool.Rent(new[] { n }, name); rents.Add(t); return t.Data; }
+        Tensors.Tensor Rent(string name, params int[] shape) { var t = ctx.Pool.Rent(shape, name); rents.Add(t); return t; }
+        // [rows, n] times projection `weight`, whatever type it has: the MatMul operator's own routes
+        Tensors.Tensor Project(Tensors.Tensor rows, int count, int weight, int to, string name)
+        {
+            var o = Rent(name, 1, count, to);
+            reg.Resolve("MatMul")!.Execute(new OnnxOpContext
+            {
+                Inputs = new[] { rows, ctx.Inputs[weight] }, InputNames = new[] { rows.Name ?? name, ctx.InputNames[weight] }, Outputs = new[] { o }, OutputNames = new[] { name }, Attributes = new Dictionary<string, object>(),
+                Pool = ctx.Pool, QuantizedWeights = ctx.QuantizedWeights, Registry = ctx.Registry, IsInitializer = ctx.IsInitializer, ConstantValues = ctx.ConstantValues, Format = ctx.Format,
+            });
+            return o;
+        }
         try
         {
-            var keys = cache != null ? cache.BlockKeys(layer, ratio, width) : Rent((int)SparseAttentionKernels.StoreLength(Math.Max(1, blocks), width), "qsa_keys");
+            var keys = cache != null ? cache.BlockKeys(layer, ratio, width) : Rent("qsa_keys", (int)SparseAttentionKernels.StoreLength(Math.Max(1, blocks), width)).Data;
             if (SparseAttentionKernels.StoreLength(blocks, width) > keys.Length) throw new InvalidOperationException($"BlockSelect: {past + seq} positions, the block keys have room for {keys.Length / width * ratio}.");
-            var before = cache != null ? cache.History(layer, RecurrentStateCache.SlotBlockKeys, ratio - 1, width) : Rent((ratio - 1) * width, "qsa_before");
+            var sum = cache != null ? cache.History(layer, RecurrentStateCache.SlotBlockInput, 1, n) : Rent("qsa_sum", n).Data;
             if (blocks > done)
             {
-                int n = blocks - done;
-                var fresh = Rent(n * width, "qsa_fresh"); var rotated = Rent(n * width, "qsa_rotated");
-                reg.SparseAttention.BlockKeys(raw.Data, before, norm.Data, fresh, done, n, past, ratio, width, ctx.GetFloat("epsilon", 1e-6f));
+                int fresh = blocks - done;
+                var means = Rent("qsa_means", 1, fresh, n); var normed = Rent("qsa_normed", fresh, width); var rotated = Rent("qsa_rotated", fresh, width);
+                reg.SparseAttention.Means(x.Data, sum, means.Data, done, fresh, past, ratio, n);
+                reg.HyperConnection.NormScale(Project(means, fresh, 2, width, "qsa_raw").Data, ctx.Inputs[4].Data, normed.Data, fresh, width, 1, eps);
                 if (_perBlock == null || _perBlockRatio != ratio || _perBlock.Length < rotary / 2)
                 {
                     _perBlock?.Dispose();
                     _perBlock = reg.Accelerator.Allocate1D(Enumerable.Repeat(1f / ratio, rotary / 2).ToArray()); _perBlockRatio = ratio;
                 }
-                reg.RoPE.Apply(fresh, rotated, n, width, done, ctx.GetFloat("rope_base", 10000f), rotary, interleaved: false, rowsPerPosition: 1, _perBlock.View);
-                reg.SparseAttention.Store(rotated, keys, done, n, width);
+                reg.RoPE.Apply(normed.Data, rotated.Data, fresh, width, done, ropeBase, rotary, interleaved: false, rowsPerPosition: 1, _perBlock.View);
+                reg.SparseAttention.Store(rotated.Data, keys, done, fresh, width);
             }
-            cache?.Push(layer, RecurrentStateCache.SlotBlockKeys, raw.Data, seq, past);      // after the keys that read the rows before this step
+            if (cache != null) { reg.SparseAttention.Carry(x.Data, sum, seq, past, ratio, n); cache.Advance(past, seq); }
             if (NeedsSelection(past + seq, ratio, budget))
-                reg.SparseAttention.Select(q.Data, keys, ctx.Outputs[0].Data, Rent(SparseAttentionKernels.ScoreRoom(seq, blocks), "qsa_scores"), seq, past, heads, width, ratio, budget);
+            {
+                var q = Rent("qsa_q", seq * heads, width); var qRotated = Rent("qsa_q_rotated", seq * heads, width);
+                reg.HyperConnection.NormScale(Project(x, seq, 1, heads * width, "qsa_q_raw").Data, ctx.Inputs[3].Data, q.Data, seq * heads, width, 1, eps);
+                reg.RoPE.Apply(q.Data, qRotated.Data, seq * heads, width, past, ropeBase, rotary, interleaved: false, rowsPerPosition: heads, null);
+                reg.SparseAttention.Select(qRotated.Data, keys, ctx.Outputs[0].Data, Rent("qsa_scores", SparseAttentionKernels.ScoreRoom(seq, blocks)).Data, seq, past, heads, width, ratio, budget);
+            }
         }
         finally { foreach (var t in rents) ctx.Pool.Return(t); }
     }

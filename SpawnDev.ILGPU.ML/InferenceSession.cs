@@ -198,7 +198,7 @@ public class InferenceSession : IDisposable, IDeviceSized
     public GGUF.GGUFModel? GgufModel { get; private set; }
 
     /// <summary>Why the output of this session is no longer the model's own, or null (again after <see cref="ResetGGUFDecode"/>). Set (and written to the console, once a sequence) when the context of a GGUF model
-    /// passes <see cref="GGUF.GGUFGraphBuilder.DenseAttentionLimit"/>: the model's sparse attention is not built yet, every position is attended instead.</summary>
+    /// passes <see cref="GGUF.GGUFGraphBuilder.DenseAttentionLimit"/>: the model has a sparse attention that is not built, every position is attended instead.</summary>
     public string? ContextWarning { get; private set; }
 
     private int _denseAttentionLimit = int.MaxValue;   // kept by itself: GgufModel is null for a model loaded from bytes (it would hold on to them)
@@ -207,7 +207,7 @@ public class InferenceSession : IDisposable, IDeviceSized
     {
         if (tokens <= _denseAttentionLimit || ContextWarning != null) return;
         ContextWarning = $"{ModelName}: the context has passed {_denseAttentionLimit:N0} tokens. From there on this model attends only to a selection of its context (sparse attention). "
-            + "That is not built yet: every position is attended instead, so the output differs from the model's own.";
+            + "That is not built for this model: every position is attended instead, so the output differs from the model's own.";
         Console.WriteLine($"[InferenceSession] WARNING: {ContextWarning}");
     }
 

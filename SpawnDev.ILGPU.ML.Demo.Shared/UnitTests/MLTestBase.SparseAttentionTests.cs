@@ -65,37 +65,43 @@ public abstract partial class MLTestBase
     public async Task SparseAttention_BlockSelect_WholeAndInSteps_MatchesHost() => await RunTest(async accelerator =>
     {
         RequireAtomicsAndScatter(accelerator);
-        const int T = 61, Heads = 2, Width = 16, Ratio = 4, Budget = 3, Rotary = 8; const float Base = 1e4f, Eps = 1e-6f;
+        const int T = 61, Heads = 2, Width = 16, N = 24, Ratio = 4, Budget = 3, Rotary = 8; const float Base = 1e4f, Eps = 1e-6f;
         var rnd = new Random(77);
         float[] R(int n, double at = 0) => Enumerable.Range(0, n).Select(_ => (float)(at + rnd.NextDouble() * 2 - 1)).ToArray();
-        var q = R(T * Heads * Width); var raw = R(T * Width); var norm = R(Width, 2);
+        var x = R(T * N); var qProj = R(N * Heads * Width); var kProj = R(N * Width); var qNorm = R(Width, 2); var norm = R(Width, 2);
+        double[] Times(int t, float[] w, int to) => Enumerable.Range(0, to).Select(o => Enumerable.Range(0, N).Sum(k => (double)x[t * N + k] * w[k * to + o])).ToArray();     // a weight is [in, out]
+        void Rotate(double[] m, int position)
+        {
+            for (int i = 0; i < Rotary / 2; i++)
+            {
+                double a = position * Math.Pow(Base, -2.0 * i / Rotary), u = m[i], v = m[i + Rotary / 2];
+                m[i] = u * Math.Cos(a) - v * Math.Sin(a); m[i + Rotary / 2] = u * Math.Sin(a) + v * Math.Cos(a);
+            }
+        }
+        double[] Norm(double[] m, float[] w) { double inv = 1 / Math.Sqrt(m.Sum(v => v * v) / Width + Eps); return m.Select((v, d) => v * inv * w[d]).ToArray(); }
 
         var keys = new double[T / Ratio][];
         for (int b = 0; b < keys.Length; b++)
         {
-            var m = new double[Width];
-            for (int d = 0; d < Width; d++) for (int j = 0; j < Ratio; j++) m[d] += raw[(b * Ratio + j) * Width + d] / (double)Ratio;
-            double inv = 1 / Math.Sqrt(m.Sum(v => v * v) / Width + Eps);
-            for (int d = 0; d < Width; d++) m[d] *= inv * norm[d];
-            for (int i = 0; i < Rotary / 2; i++)
-            {
-                double a = b * Ratio * Math.Pow(Base, -2.0 * i / Rotary), x = m[i], y = m[i + Rotary / 2];
-                m[i] = x * Math.Cos(a) - y * Math.Sin(a); m[i + Rotary / 2] = x * Math.Sin(a) + y * Math.Cos(a);
-            }
+            var m = new double[Width];                                                      // as llama.cpp: the mean of the projected keys
+            for (int j = 0; j < Ratio; j++) { var raw = Times(b * Ratio + j, kProj, Width); for (int d = 0; d < Width; d++) m[d] += raw[d] / Ratio; }
+            m = Norm(m, norm); Rotate(m, b * Ratio);
             keys[b] = m;
         }
         var want = new int[T][]; double gap = double.MaxValue;
         for (int t = 0; t < T; t++)
         {
             int seen = (t + 1) / Ratio;
-            var score = Enumerable.Range(0, seen).Select(b => Enumerable.Range(0, Heads).Sum(h => Math.Max(0, Enumerable.Range(0, Width).Sum(d => q[(t * Heads + h) * Width + d] * keys[b][d])))).ToArray();
+            var all = Times(t, qProj, Heads * Width);
+            var q = Enumerable.Range(0, Heads).Select(h => { var m = Norm(all[(h * Width)..((h + 1) * Width)], qNorm); Rotate(m, t); return m; }).ToArray();
+            var score = Enumerable.Range(0, seen).Select(b => Enumerable.Range(0, Heads).Sum(h => Math.Max(0, Enumerable.Range(0, Width).Sum(d => q[h][d] * keys[b][d])))).ToArray();
             var order = Enumerable.Range(0, seen).OrderByDescending(b => score[b]).ThenBy(b => b).ToArray();
             want[t] = order.Take(Budget).OrderBy(b => b).ToArray();
             if (seen > Budget && score[order[Budget]] > 0) gap = Math.Min(gap, score[order[Budget - 1]] - score[order[Budget]]);
         }
         if (gap < 1e-4) throw new Exception($"the seed gives a gap of {gap:E1} at the cut: fp32 may order it the other way");
 
-        using var qB = accelerator.Allocate1D(q); using var rB = accelerator.Allocate1D(raw); using var nB = accelerator.Allocate1D(norm);
+        using var xB = accelerator.Allocate1D(x); using var qP = accelerator.Allocate1D(qProj); using var kP = accelerator.Allocate1D(kProj); using var qN = accelerator.Allocate1D(qNorm); using var kN = accelerator.Allocate1D(norm);
         using var registry = new OperatorRegistry(accelerator); using var op = new BlockSelectOperator(registry); using var state = new RecurrentStateCache(accelerator) { MaxPositions = 64 };
         var pool = new BufferPool(accelerator);
         async Task Step(string what, int past, int seq)
@@ -107,9 +113,9 @@ public abstract partial class MLTestBase
         void Launch(MemoryBuffer1D<float, Stride1D.Dense> lists, int past, int seq)
             => op.Execute(new OnnxOpContext
             {
-                Inputs = new Tensor[] { new(qB.View.SubView(past * Heads * Width, seq * Heads * Width), new[] { 1, seq, Heads, Width }, "q"), new(rB.View.SubView(past * Width, seq * Width), new[] { 1, seq, Width }, "raw"), new(nB.View, new[] { Width }, "norm") },
-                Outputs = new[] { new Tensor(lists.View, new[] { seq, Budget }, "lists") }, Pool = pool, InputNames = new[] { "q", "raw", "norm" }, Registry = registry,
-                Attributes = new Dictionary<string, object> { ["layer"] = 5L, ["ratio"] = (long)Ratio, ["budget"] = (long)Budget, ["epsilon"] = Eps, ["rope_base"] = Base, ["rotary_dim"] = (long)Rotary, ["past_len"] = (long)past },
+                Inputs = new Tensor[] { new(xB.View.SubView(past * N, seq * N), new[] { 1, seq, N }, "x"), new(qP.View, new[] { N, Heads * Width }, "qProj"), new(kP.View, new[] { N, Width }, "kProj"), new(qN.View, new[] { Width }, "qNorm"), new(kN.View, new[] { Width }, "kNorm") },
+                Outputs = new[] { new Tensor(lists.View, new[] { seq, Budget }, "lists") }, Pool = pool, InputNames = new[] { "x", "qProj", "kProj", "qNorm", "kNorm" }, Registry = registry,
+                Attributes = new Dictionary<string, object> { ["layer"] = 5L, ["heads"] = (long)Heads, ["width"] = (long)Width, ["ratio"] = (long)Ratio, ["budget"] = (long)Budget, ["epsilon"] = Eps, ["rope_base"] = Base, ["rotary_dim"] = (long)Rotary, ["past_len"] = (long)past },
             });
         async Task Check(string what, MemoryBuffer1D<float, Stride1D.Dense> lists, int past, int seq)
         {

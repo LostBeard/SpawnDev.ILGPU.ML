@@ -433,6 +433,28 @@ public static class GGUFGraphBuilder
                 faInputs = new[] { qReshaped, kReshaped, vReshaped, sinksTensor.Name };
             }
             else faInputs = new[] { qReshaped, kReshaped, vReshaped };
+            // Sparse attention (Qwen4's QSA): the blocks each position attends to, once its context holds more than it may keep. See BlockSelectOperator.
+            var (blockRatio, blockBudget) = SparseBlocks(model, layer);
+            if (blockRatio > 0)
+            {
+                string keyBlocks = $"{pfx}_key_blocks";
+                string Weight(string name, bool projection)
+                {
+                    var t = FindTensor(model, $"{pfx}.indexer.{name}.weight") ?? throw new InvalidDataException($"{pfx}.indexer.{name}.weight is missing.");
+                    if (projection) ExtractWeight(model, t, weights, quantizedBytes, transposeOnUpload, isLinearB: true, lowPBytes: lowPBytes); else ExtractWeight(model, t, weights);
+                    graph.Initializers[t.Name] = t.Shape;
+                    return t.Name;
+                }
+                AddNode(graph, "BlockSelect", new[] { normOut, Weight("q_proj", true), Weight("k_proj", true), Weight("q_norm", false), Weight("k_norm", false) }, new[] { keyBlocks }, new Dictionary<string, JsonElement>
+                {
+                    ["layer"] = MLJson.ToElement((long)layer), ["ratio"] = MLJson.ToElement((long)blockRatio), ["budget"] = MLJson.ToElement((long)blockBudget),
+                    ["heads"] = MLJson.ToElement(model.GetMetadataInt($"{model.Architecture}.attention.indexer.head_count")), ["width"] = MLJson.ToElement(model.GetMetadataInt($"{model.Architecture}.attention.indexer.key_length")),
+                    ["epsilon"] = MLJson.ToElement(model.GetMetadataFloat($"{model.Architecture}.attention.layer_norm_rms_epsilon", 1e-6f)),
+                    ["rope_base"] = MLJson.ToElement(cfg.RopeBase), ["rotary_dim"] = MLJson.ToElement((long)cfg.RotaryDim),
+                });
+                faInputs = new[] { qReshaped, kReshaped, vReshaped, faInputs.Length > 3 ? faInputs[3] : "", keyBlocks };
+                faAttrs["key_block_size"] = MLJson.ToElement((long)blockRatio);
+            }
             AddNode(graph, "FusedAttention", faInputs, new[] { attnValues }, faAttrs);
 
             // ── Merge heads: [1, seq, nHeads, hd] → [1, seq, nHeads*hd] ──
@@ -705,15 +727,27 @@ public static class GGUFGraphBuilder
         => (int)model.BlockCount - (model.Architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase)
             ? (int)model.GetMetadataInt($"{model.Architecture}.nextn_predict_layers", 0) : 0);
 
+    /// <summary>The sparse attention of block <paramref name="layer"/>: positions a block and blocks kept, or (0, 0) when the block attends everything.</summary>
+    internal static (int Ratio, int Budget) SparseBlocks(GGUFModel model, int layer)
+    {
+        long topK = model.GetMetadataInt($"{model.Architecture}.attention.indexer.top_k");
+        if (topK <= 0 || !model.Metadata.TryGetValue($"{model.Architecture}.attention.compress_ratios", out var v) || v is not Array ratios || layer >= ratios.Length) return (0, 0);
+        int ratio = Convert.ToInt32(ratios.GetValue(layer));
+        return ratio > 1 && FindTensor(model, $"blk.{layer}.indexer.k_proj.weight") != null ? (ratio, (int)(topK / ratio)) : (0, 0);
+    }
+
     /// <summary>
-    /// The longest context, in tokens, for which attending every position is what the model does; <see cref="int.MaxValue"/> for a model without sparse
-    /// attention. Qwen4 scores blocks of compress_ratio positions and keeps the best indexer.top_k / compress_ratio of them plus the incomplete tail, so up
-    /// to that many complete blocks nothing is dropped (2,051 tokens at top_k 2048, ratio 4). The selection is not built yet: past this length the output differs from the model's.
+    /// The longest context, in tokens, for which the graph built here attends to what the model attends to; <see cref="int.MaxValue"/> when that is every context: a model without sparse
+    /// attention, or one whose selection is built (<see cref="SparseBlocks"/>). Qwen4 scores blocks of compress_ratio positions and keeps the best indexer.top_k / compress_ratio of them plus the incomplete tail, so up
+    /// to that many complete blocks nothing is dropped (2,051 tokens at top_k 2048, ratio 4). Other sparse attentions (an indexer.top_k without block keys) are not built: past this length their output differs from the model's.
     /// </summary>
     public static int DenseAttentionLimit(GGUFModel model)
     {
         long topK = model.GetMetadataInt($"{model.Architecture}.attention.indexer.top_k");
         if (topK <= 0) return int.MaxValue;
+        bool built = true;
+        for (int l = 0; l < TrunkLayerCount(model); l++) if (MixerOf(model, l) == LayerMixer.Attention && SparseBlocks(model, l).Ratio == 0) built = false;
+        if (built) return int.MaxValue;
         long ratio = 1;
         if (model.Metadata.TryGetValue($"{model.Architecture}.attention.compress_ratios", out var v) && v is Array ratios)
             foreach (var r in ratios) ratio = Math.Max(ratio, Convert.ToInt64(r));
