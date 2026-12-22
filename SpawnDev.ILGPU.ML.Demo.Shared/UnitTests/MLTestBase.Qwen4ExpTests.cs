@@ -60,6 +60,10 @@ public abstract partial class MLTestBase
                 if (session.ContextWarning != null) throw new Exception($"11 tokens are within the limit: {session.ContextWarning}");
                 await Qwen4DecodeStep(accelerator, session, new[] { tokens[11] }, vocab);
                 if (session.ContextWarning?.Contains("passed 11 tokens") != true) throw new Exception($"no warning at 12 tokens: {session.ContextWarning ?? "null"}");
+                session.ResetGGUFDecode();
+                if (session.ContextWarning != null) throw new Exception("a new sequence starts with the warning of the one before");
+                await Qwen4DecodeStep(accelerator, session, tokens[..12], vocab);
+                if (session.ContextWarning == null) throw new Exception("the second long sequence is not announced");
             }
             finally { session.DisableGGUFDecode(); }
         }

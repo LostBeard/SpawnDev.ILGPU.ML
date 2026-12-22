@@ -197,7 +197,7 @@ public class InferenceSession : IDisposable, IDeviceSized
     /// </summary>
     public GGUF.GGUFModel? GgufModel { get; private set; }
 
-    /// <summary>Why the output of this session is no longer the model's own, or null. Set (and written to the console, once) when the context of a GGUF model
+    /// <summary>Why the output of this session is no longer the model's own, or null (again after <see cref="ResetGGUFDecode"/>). Set (and written to the console, once a sequence) when the context of a GGUF model
     /// passes <see cref="GGUF.GGUFGraphBuilder.DenseAttentionLimit"/>: the model's sparse attention is not built yet, every position is attended instead.</summary>
     public string? ContextWarning { get; private set; }
 
@@ -3540,7 +3540,7 @@ public class InferenceSession : IDisposable, IDeviceSized
     public void EnableGGUFDecode(Kernels.GGUFDecodeKVCache cache)
     {
         _decodeCache = cache ?? throw new ArgumentNullException(nameof(cache));
-        DecodePastLen = 0;
+        DecodePastLen = 0; ContextWarning = null;
         // Short-conv mixer models (LFM2): decode needs a conv-state cache so ShortConv layers see the prior
         // L-1 tokens' history (else every 1-token decode step zero-pads and diverges from full-recompute).
         // Auto-detect from the graph; inert (never created) for pure-attention models like gemma/qwen.
@@ -3549,12 +3549,12 @@ public class InferenceSession : IDisposable, IDeviceSized
             (_convStateCache ??= new Kernels.ShortConvStateCache(_accelerator, _registry.ShortConv)).Reset();
         else { _convStateCache?.Dispose(); _convStateCache = null; }
         bool hasRecurrent = _recompileGraph?.Nodes.Any(n => n.OpType is "GatedDeltaNet" or "PLEConv") ?? false;
-        if (hasRecurrent) (_recurrentState ??= new Kernels.RecurrentStateCache(_accelerator)).Reset();
+        if (hasRecurrent) { (_recurrentState ??= new Kernels.RecurrentStateCache(_accelerator)).Reset(); _recurrentState.MaxPositions = cache.MaxSeqLen; }
         else { _recurrentState?.Dispose(); _recurrentState = null; }
     }
 
     /// <summary>Reset the decode cursor to begin a fresh sequence (reuses the cache allocation).</summary>
-    public void ResetGGUFDecode() { DecodePastLen = 0; _convStateCache?.Reset(); _recurrentState?.Reset(); }
+    public void ResetGGUFDecode() { DecodePastLen = 0; ContextWarning = null; _convStateCache?.Reset(); _recurrentState?.Reset(); }
 
     /// <summary>Set the decode cursor to <paramref name="p"/> WITHOUT clearing the KV-cache contents — the
     /// prefix-cache reuse path. When tokens 0..p-1 already hold the bit-identical K/V from a previous request
