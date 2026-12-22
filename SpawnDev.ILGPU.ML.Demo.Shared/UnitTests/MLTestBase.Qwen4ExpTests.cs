@@ -319,7 +319,7 @@ public abstract partial class MLTestBase
         var got = new List<(float[] X, int Rows, int N, int[] Experts)>();
         try
         {
-            SpawnDev.ILGPU.ML.Operators.MoEOperator.Trace = (x, rows, n, experts) => { var h = new float[rows * n]; x.SubView(0, h.Length).CopyToCPU(h); got.Add((h, rows, n, experts.ToArray())); };
+            SpawnDev.ILGPU.ML.Operators.MoEOperator.Trace = (_, x, rows, n, experts) => { var h = new float[rows * n]; x.SubView(0, h.Length).CopyToCPU(h); got.Add((h, rows, n, experts.ToArray())); };
             await session.RunAsync(feed);
         }
         finally { SpawnDev.ILGPU.ML.Operators.MoEOperator.Trace = null; }
