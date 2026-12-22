@@ -122,7 +122,7 @@ public static class ServerEndpoints
             if (tools != null || !stream)
             {
                 var (text, res) = await GenerateOnce(registry, model, messages, cfg, stops, ctx.RequestAborted, tools);
-                var toolCalls = tools != null ? ChatTemplates.ParseToolCalls(text) : new List<ChatTemplates.ParsedToolCall>();
+                var toolCalls = tools != null ? ChatTemplates.ParseToolCalls(text, tools) : new List<ChatTemplates.ParsedToolCall>();
                 object message = toolCalls.Count > 0
                     ? new { role = "assistant", content = (string?)null, tool_calls = toolCalls.Select((tc, ix) => new { id = $"call_{ix}_{Guid.NewGuid().ToString("N")[..8]}", type = "function", function = new { name = tc.Name, arguments = tc.ArgumentsJson } }).ToArray() }
                     : new { role = "assistant", content = (string?)text };
@@ -256,7 +256,7 @@ public static class ServerEndpoints
                 if (!stream)
                 {
                     var (genText, gres) = await GenerateOnce(registry, model, messages, cfg, stops, ctx.RequestAborted, tools);
-                    var calls0 = ChatTemplates.ParseToolCalls(genText);
+                    var calls0 = ChatTemplates.ParseToolCalls(genText, tools);
                     bool hasTool0 = calls0.Count > 0;
                     string preamble0 = StripToolCalls(genText).Trim();
                     var content = new List<object>();

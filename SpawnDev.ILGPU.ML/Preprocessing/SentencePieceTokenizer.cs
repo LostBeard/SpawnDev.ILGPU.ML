@@ -488,6 +488,13 @@ public class SentencePieceTokenizer : ITokenizer
     }
 
     /// <summary>
+    /// Tags inside a reply that its reader needs: where the reasoning ends, where a tool call is. Most vocabularies hold them as user-defined
+    /// pieces, which decode as text; Qwen4's holds them as control tokens. Hidden like a turn marker, the reasoning would run into the answer and a
+    /// tool call could not be found (llama.cpp's server keeps the same tags visible: its chat formats' preserved_tokens).
+    /// </summary>
+    private static readonly string[] ReplyTags = { "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>" };
+
+    /// <summary>
     /// The raw bytes a single token contributes to the decoded output stream \u2014 the building block for
     /// incremental/streaming detokenization. Control tokens (type 2) and out-of-range ids contribute
     /// nothing. Byte-fallback tokens (&lt;0xHH&gt;) contribute their single raw byte. Normal pieces
@@ -499,7 +506,8 @@ public class SentencePieceTokenizer : ITokenizer
     {
         if (id < 0 || id >= _vocab.Length) return Array.Empty<byte>();
         int tokenType = id < _tokenTypes.Length ? _tokenTypes[id] : 0;
-        if (tokenType == TypeControl) return Array.Empty<byte>(); // control token (BOS/EOS/turn markers): no text, as llama.cpp renders it
+        // control token (BOS/EOS/turn markers): no text, as llama.cpp renders it, except the tags that split a reply into its parts
+        if (tokenType == TypeControl) return Array.IndexOf(ReplyTags, _vocab[id]) >= 0 ? System.Text.Encoding.UTF8.GetBytes(_vocab[id]) : Array.Empty<byte>();
 
         string token = _vocab[id];
 
