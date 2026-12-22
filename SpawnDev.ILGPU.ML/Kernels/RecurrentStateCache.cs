@@ -108,14 +108,15 @@ public sealed class RecurrentStateCache : IDisposable
     {
         if (_keepSeq != seq) return;
         if (!_kept.TryGetValue((layer, slot), out var k)) _kept[(layer, slot)] = k = new Kept();
-        if (k.Before == null || k.Before.Length < state.Length) { k.Before?.Dispose(); k.Before = _accelerator.Allocate1D<float>(state.Length); }
+        // outgrown buffers are retired: a replay of the round before may still be queued on them
+        if (k.Before == null || k.Before.Length < state.Length) { if (k.Before != null) _retired.Add(k.Before); k.Before = _accelerator.Allocate1D<float>(state.Length); }
         if (k.Inputs.Length != inputs.Length) k.Inputs = new MemoryBuffer1D<float, Stride1D.Dense>?[inputs.Length];
         k.Before.View.SubView(0, state.Length).CopyFrom(state);
         k.State = state; k.Replay = replay; k.Rows = new ArrayView1D<float, Stride1D.Dense>[inputs.Length];
         for (int i = 0; i < inputs.Length; i++)
         {
             long n = seq * inputs[i].Width;
-            if (k.Inputs[i] is not { } b || b.Length < n) { k.Inputs[i]?.Dispose(); k.Inputs[i] = b = _accelerator.Allocate1D<float>(n); }
+            if (k.Inputs[i] is not { } b || b.Length < n) { if (k.Inputs[i] is { } old) _retired.Add(old); k.Inputs[i] = b = _accelerator.Allocate1D<float>(n); }
             k.Rows[i] = b.View.SubView(0, n); k.Rows[i].CopyFrom(inputs[i].Rows.SubView(0, n));
         }
         _keptNow.Add((layer, slot));
