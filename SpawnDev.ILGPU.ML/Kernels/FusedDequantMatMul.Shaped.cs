@@ -39,7 +39,7 @@ public partial class FusedDequantMatMul
     private bool TryShapedRow(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> output, int K, int N, GGMLType type)
     {
         if (!ShapedRows || ForceGenericRows || _accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm) return false;
-        var (lanes, sets) = ShapeOf(type, K, N, _accelerator.MaxNumThreadsPerGroup);
+        var (lanes, sets) = ShapeOf(type, K, N, _accelerator.MaxGroupSize.X);
         bool wide = type is GGMLType.Q4_K or GGMLType.Q5_K;             // 16-byte weight loads
         if (lanes == 0 || (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) != 0
             || (((IContiguousArrayView)weight.BaseView).IndexInBytes & (wide ? 15 : 3)) != 0) return false;

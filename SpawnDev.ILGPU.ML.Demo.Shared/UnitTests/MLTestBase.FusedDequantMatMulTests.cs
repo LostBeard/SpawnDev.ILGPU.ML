@@ -174,7 +174,7 @@ public abstract partial class MLTestBase
                     using var weightBuf = AllocatePadded(accelerator, pool); using var inputBuf = accelerator.Allocate1D(stored); using var outBuf = accelerator.Allocate1D<float>(N + 16);
                     outBuf.View.CopyFromCPU(Enumerable.Repeat(-7f, N + 16).ToArray());
                     fused.Forward(inputBuf.View.SubView(xAt, K), weightBuf.View.SubView(offset, weights.Length), outBuf.View, 1, K, N, type);
-                    var (lanes, sets) = FusedDequantMatMul.ShapeOf(type, K, N, accelerator.MaxNumThreadsPerGroup);
+                    var (lanes, sets) = FusedDequantMatMul.ShapeOf(type, K, N, accelerator.MaxGroupSize.X);
                     if (runs && fused.LastRowsKernel != $"shaped-{type}-{lanes}x{sets}") throw new Exception($"{type} {K} -> {N}: ran {fused.LastRowsKernel}, expected {lanes} lanes x {sets} sets");
                     await accelerator.SynchronizeAsync();
                     var got = await outBuf.CopyToHostAsync<float>(0, N + 16);
