@@ -3498,7 +3498,7 @@ public class GraphExecutor : IDisposable
         int prevNode = CurrentRunNodeIndex;
         string? prevOp = CurrentRunOpType;
         var prevSink = _pool.SwapScratchSink(null);
-        // never planned with pauses: a plan gives a tensor the same buffer in every run, and here several runs hold theirs at once
+        // not planned with pauses: the rents of several runs mix, so a recorded order seldom comes again (it would be safe: a slot that is taken falls back to the buckets)
         _pool.BeginPlannedRun(this, PlannedReuseEligible && pauses == null);
         var held = new HeldByRun();
         try

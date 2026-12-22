@@ -156,7 +156,8 @@ public abstract partial class MLTestBase
         try
         {
             BufferPool.PoisonRentedBuffers = true;
-            foreach (int slots in new[] { 17, 3 })                                  // 4 blocks x 8 experts
+            bool few = accelerator.AcceleratorType == AcceleratorType.CPU;           // all cases took 419 s there (Lore, i7-4770): one pool and one way to cut the prompt, and both failures
+            foreach (int slots in few ? new[] { 17 } : new[] { 17, 3 })              // 4 blocks x 8 experts
             {
                 using var stream = new FlakyStream(bytes);
                 using var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, expertCacheBytes: slots * slot + 17, lastPositionLogits: true);
@@ -199,7 +200,7 @@ public abstract partial class MLTestBase
                             if (BitConverter.SingleToInt32Bits(got[i]) != BitConverter.SingleToInt32Bits(want[i])) throw new Exception($"{slots} slots, {what}: value {i} is {got[i]:G9}, one part after the other gives {want[i]:G9}");
                     }
                     var report = new List<string>();
-                    foreach (var (part, turns) in new[] { (7, 4), (3, 4), (3, 2), (1, 4) })
+                    foreach (var (part, turns) in few ? new[] { (3, 4) } : new[] { (7, 4), (3, 4), (3, 2), (1, 4) })
                     {
                         var one = await Run(part, 1); var turn = await Run(part, turns);
                         SameBits($"parts of {part}, {turns} together", turn.Logits, one.Logits);

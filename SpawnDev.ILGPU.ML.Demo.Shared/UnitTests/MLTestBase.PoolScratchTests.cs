@@ -139,7 +139,8 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>Two runs of one executor take turns (GraphExecutor.RunWithPausesAsync): both results are right, and each run also returns the scratch its nodes rent after the pause. The first
-    /// one ends before the second goes on, and an ending run takes its list of scratch buffers with it.</summary>
+    /// one ends before the second goes on, and an ending run takes its list of scratch buffers with it. b lives over the pause and then only changes its shape: its buffer is handed on, not the one the
+    /// other run has rented under the same name since.</summary>
     [TestMethod]
     public async Task PoolScratch_RunsThatTakeTurns_ReturnTheirScratch() => await RunTest(async accelerator =>
     {
@@ -148,13 +149,15 @@ public abstract partial class MLTestBase
         {
             Name = "turns",
             Inputs = { new GraphValueInfo { Name = "x", Shape = new[] { 1, n } } },
-            Outputs = { new GraphValueInfo { Name = "y", Shape = new[] { 1, n } } },
+            Outputs = { new GraphValueInfo { Name = "y", Shape = new[] { 1, 1, n } } },
             Nodes =
             {
                 new GraphNode { OpType = "Abs", Inputs = { "x" }, Outputs = { "b" } },
                 new GraphNode { OpType = "TestThrowsOnDemand", Inputs = { "x" }, Outputs = { "f" } },
                 new GraphNode { OpType = "TestThrowsOnDemand", Inputs = { "f" }, Outputs = { "g" } },
-                new GraphNode { OpType = "Add", Inputs = { "b", "g" }, Outputs = { "y" } },
+                new GraphNode { OpType = "Unsqueeze", Inputs = { "b" }, Outputs = { "c" }, Attributes = new() { ["axes"] = JsonSerializer.SerializeToElement(new[] { 0 }) } },
+                new GraphNode { OpType = "Unsqueeze", Inputs = { "g" }, Outputs = { "h" }, Attributes = new() { ["axes"] = JsonSerializer.SerializeToElement(new[] { 0 }) } },
+                new GraphNode { OpType = "Add", Inputs = { "c", "h" }, Outputs = { "y" } },
             },
         };
         var registry = new Operators.OperatorRegistry(accelerator); registry.Register(new ThrowsOnDemand());
