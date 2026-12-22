@@ -17,7 +17,7 @@ public partial class FusedAttentionKernel
         static abstract int Blocks(int budget, int shift, int qPos);
         /// <summary>The position of the i-th key. Past the query's last one it is a position after the query, which the causal mask drops.</summary>
         static abstract int Key(ArrayView1D<float, Stride1D.Dense> list, int row, int shift, int blocks, int qPos, int i);
-        /// <summary>Where to read that key: the last slot in use for a position past it.</summary>
+        /// <summary>Where to read that key: always a slot in use.</summary>
         static abstract int Slot(int key, int last);
     }
 
@@ -40,7 +40,8 @@ public partial class FusedAttentionKernel
             int block = b < blocks ? (int)list[row + b] : ((qPos + 1) >> shift) + b - blocks;
             return (block << shift) + (i & ((1 << shift) - 1));
         }
-        public static int Slot(int key, int last) => IntrinsicMath.Min(key, last);
+        // never outside the store, whatever the list holds: a NaN upstream may give a wrong answer, not a read that takes the device down
+        public static int Slot(int key, int last) => IntrinsicMath.Max(IntrinsicMath.Min(key, last), 0);
     }
 
     /// <summary>

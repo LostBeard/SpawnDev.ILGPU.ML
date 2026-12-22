@@ -209,6 +209,18 @@ public abstract partial class MLTestBase
                 ran.Add(fa.LastListedKernel!); compared += a.Length;
             }
         });
+        // Nonsense in the list (a NaN upstream) may give a wrong answer, but never reads outside the store: every kernel runs on it, then the device still works
+        await OnEachAttentionKernel(async kernels =>
+        {
+            const int H = 2, D = 256, T = 40, budget = 3, block = 4;
+            using var q = accelerator.Allocate1D(R(H * T * D)); using var k = accelerator.Allocate1D(R(H * T * D)); using var v = accelerator.Allocate1D(R(H * T * D)); using var o = accelerator.Allocate1D<float>(H * T * D);
+            using var bad = accelerator.Allocate1D(Enumerable.Range(0, T * budget).Select(i => (i % 4) switch { 0 => float.NaN, 1 => -1e8f, 2 => 1e30f, _ => float.NegativeInfinity }).ToArray());
+            void Run(ArrayView1D<float, Stride1D.Dense>? list) => fa.ForwardStrided<float>(q.View, k.View, v.View, o.View, H, H, T, T, D, true, int.MaxValue, 0, 0f, T * D, null, 0, true, true, true, list, budget, block);
+            Run(null); await accelerator.SynchronizeAsync(); var before = await o.View.CopyToHostAsync();
+            Run(bad.View); await accelerator.SynchronizeAsync();
+            Run(null); await accelerator.SynchronizeAsync(); var after = await o.View.CopyToHostAsync();
+            if (!before.AsSpan().SequenceEqual(after)) throw new Exception($"{kernels}: dense attention differs after a run over a nonsense list");
+        });
         // A list the kernel cannot honour is refused, not attended some other way
         using var small = accelerator.Allocate1D<float>(64 * 4);
         foreach (var (causal, budget, block, why) in new[] { (false, 2, 4, "not causal"), (true, 2, 3, "a block size of 3"), (true, 9, 4, "a list too short"), (true, 0, 4, "a budget of 0") })
