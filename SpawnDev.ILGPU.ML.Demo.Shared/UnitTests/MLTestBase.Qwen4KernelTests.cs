@@ -64,7 +64,11 @@ public abstract partial class MLTestBase
         using var xB = accelerator.Allocate1D(x); using var gB = accelerator.Allocate1D(gamma); using var o = accelerator.Allocate1D<float>(x.Length);
         new HyperConnectionKernels(accelerator).NormScale(xB.View, gB.View, o.View, Q4Rows, Q4N, Q4Hc, eps);
         await accelerator.SynchronizeAsync();
-        Console.WriteLine($"[Qwen4Kernel] HCNorm {await AssertCloseGpu(accelerator, o.View, want, 1e-5f, "HCNorm: "):E2}");
+        float all = await AssertCloseGpu(accelerator, o.View, want, 1e-5f, "HCNorm: ");
+        using var one = accelerator.Allocate1D<float>(Q4Width);   // a decode step: one row
+        new HyperConnectionKernels(accelerator).NormScale(xB.View.SubView(Q4Width, Q4Width), gB.View, one.View, 1, Q4N, Q4Hc, eps);
+        await accelerator.SynchronizeAsync();
+        Console.WriteLine($"[Qwen4Kernel] HCNorm {all:E2}, one row {await AssertCloseGpu(accelerator, one.View, want[Q4Width..(2 * Q4Width)], 1e-5f, "HCNorm, one row: "):E2}");
     });
 
     [TestMethod(Timeout = 120000)]
@@ -142,7 +146,11 @@ public abstract partial class MLTestBase
         using var o = accelerator.Allocate1D<float>(want.Length);
         new PleKernels(accelerator).Gate(kB.View, qB.View, vB.View, o.View, Q4Rows, Q4N, Q4Hc);
         await accelerator.SynchronizeAsync();
-        Console.WriteLine($"[Qwen4Kernel] PLEGate {await AssertCloseGpu(accelerator, o.View, want, 1e-5f, "PLEGate: "):E2}");
+        float all = await AssertCloseGpu(accelerator, o.View, want, 1e-5f, "PLEGate: ");
+        using var one = accelerator.Allocate1D<float>(Q4Width);   // a decode step: one row
+        new PleKernels(accelerator).Gate(kB.View.SubView(0, Q4Width), qB.View.SubView(0, Q4Width), vB.View.SubView(0, Q4N), one.View, 1, Q4N, Q4Hc);
+        await accelerator.SynchronizeAsync();
+        Console.WriteLine($"[Qwen4Kernel] PLEGate {all:E2}, one row {await AssertCloseGpu(accelerator, one.View, want[..Q4Width], 1e-5f, "PLEGate, one row: "):E2}");
     });
 
     /// <summary>

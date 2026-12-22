@@ -128,6 +128,7 @@ if (args.Length >= 3 && args[0] == "GGUFTOP")
 // position our top token and the log-probability of llama.cpp's token are compared. llama.cpp quantizes activations, so a small lead may flip; a clear one may not.
 // Also: prefill and per-token times, and the card's peak memory in each phase (nvidia-smi, all processes, every 100 ms).
 //   dotnet run --project SpawnDev.ILGPU.ML.DemoConsole -c Release -- GGUFFORCED <model.gguf> <greedy.json> [CUDA|CPU] [f32|bf16 = the K/V store] [self = also against one pass without the decode state]
+//     [profile = where a decode step goes, instead of the comparison]
 //     [cache=<MB> of device memory for the experts of a mixture-of-experts model; without it the library chooses]
 if (args.Length >= 3 && args[0] == "GGUFFORCED")
 {
@@ -178,6 +179,46 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
             last.View.CopyFrom(logits.Data.SubView((rows - 1L) * vocab, vocab));
             acc.Synchronize();
             return last.GetAsArray1D();
+        }
+        if (args.Contains("profile"))   // where a decode step goes: by op type, by block, and the nodes outside the blocks (what does not grow with the block count)
+        {
+            var c = JsonDocument.Parse(File.ReadAllText(args[2])).RootElement[0];
+            var feed = new Queue<int>(c.GetProperty("tokens").EnumerateArray().Select(v => v.GetInt32()));
+            int Next() { int t = feed.Dequeue(); feed.Enqueue(t); return t; }
+            await Step(c.GetProperty("prompt").EnumerateArray().Select(v => v.GetInt32()).ToArray());
+            for (int i = 0; i < 10; i++) await Step(new[] { Next() });
+            async Task<double> Median(int n)
+            {
+                var ms = new List<double>();
+                for (int i = 0; i < n; i++) { sw.Restart(); await Step(new[] { Next() }); ms.Add(sw.Elapsed.TotalMilliseconds); }
+                return ms.Order().ElementAt(n / 2);
+            }
+            Experts();
+            Console.WriteLine($"baseline: median of 20 steps {await Median(20):F1} ms{Experts()}");
+            foreach (bool sync in new[] { false, true })
+            {
+                var perNode = new Dictionary<string, List<double>>(); var step = new List<double>();
+                SpawnDev.ILGPU.ML.Graph.GraphExecutor.PerOpSync = sync;
+                for (int i = 0; i < 9; i++)
+                {
+                    SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeTimingsMs = new();
+                    sw.Restart(); await Step(new[] { Next() }); step.Add(sw.Elapsed.TotalMilliseconds);
+                    foreach (var (k, ms) in SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeTimingsMs!) (perNode.TryGetValue(k, out var l) ? l : perNode[k] = new()).Add(ms);
+                }
+                SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeTimingsMs = null; SpawnDev.ILGPU.ML.Graph.GraphExecutor.PerOpSync = false;
+                var node = perNode.ToDictionary(k => k.Key, k => k.Value.Order().ElementAt(k.Value.Count / 2));
+                double sum = node.Values.Sum();
+                string Op(string k) => k.Split('_', 3) is { Length: >= 2 } a ? a[1] : k;
+                string Block(string k) => System.Text.RegularExpressions.Regex.Match(k, @"bl(?:k[._]|ock_)(\d+)") is { Success: true } m ? "block " + m.Groups[1].Value : "outside";
+                Console.WriteLine($"\n=== {(sync ? "a wait after every node: device time per node, waits included" : "host time per node, no waits")}: step {step.Order().ElementAt(4):F1} ms, {node.Count} nodes {sum:F2} ms (medians of 9 steps){Experts()}");
+                foreach (var g in node.GroupBy(k => Op(k.Key)).OrderByDescending(g => g.Sum(k => k.Value)))
+                    Console.WriteLine($"  {g.Key,-22} {g.Sum(k => k.Value),7:F2} ms  n={g.Count(),3}  {100 * g.Sum(k => k.Value) / sum,5:F1} %   by block: {string.Join("  ", g.GroupBy(k => Block(k.Key)).OrderBy(b => b.Key).Select(b => $"{b.Key} {b.Sum(k => k.Value):F2}"))}");
+                Console.WriteLine("  sums: " + string.Join(", ", node.GroupBy(k => Block(k.Key)).OrderBy(b => b.Key).Select(b => $"{b.Key} {b.Sum(k => k.Value):F2} ms in {b.Count()} nodes")));
+                Console.WriteLine("  outside the blocks: " + string.Join(", ", node.Where(k => Block(k.Key) == "outside").OrderByDescending(k => k.Value).Select(k => $"{k.Key} {k.Value:F2}")));
+                Console.WriteLine("  ten largest: " + string.Join(", ", node.OrderByDescending(k => k.Value).Take(10).Select(k => $"{k.Key} {k.Value:F2}")));
+            }
+            Console.WriteLine($"\nbaseline again: median of 20 steps {await Median(20):F1} ms{Experts()}");
+            return 0;
         }
         int clear = 0, clearAgree = 0, all = 0, agree = 0; double worst = 0;
         foreach (var c in JsonDocument.Parse(File.ReadAllText(args[2])).RootElement.EnumerateArray())

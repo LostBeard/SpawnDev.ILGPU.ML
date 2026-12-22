@@ -24,12 +24,20 @@ public sealed class PleKernels
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, int, int, int, int>? _conv;
 
+    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _gateGroup;
+
     public PleKernels(Accelerator accelerator) => _accelerator = accelerator;
 
     /// <summary>key, query: [rows, hc, n] (already normed); value: [rows, n]; gated: [rows, hc, n].</summary>
     public void Gate(ArrayView1D<float, Stride1D.Dense> key, ArrayView1D<float, Stride1D.Dense> query,
         ArrayView1D<float, Stride1D.Dense> value, ArrayView1D<float, Stride1D.Dense> gated, int rows, int n, int hc)
     {
+        if (HyperConnectionKernels.UseGroups(_accelerator))
+        {
+            _gateGroup ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(GateGroupImpl);
+            _gateGroup(new KernelConfig(rows * hc, GateGroup), key, query, value, gated, n, hc);   // a group per (row, stream), see HyperConnectionKernels.NormGroupImpl
+            return;
+        }
         _gate ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(GateImpl);
         _gate(rows * hc, key, query, value, gated, n, hc);   // one thread per (row, stream)
@@ -43,11 +51,29 @@ public sealed class PleKernels
         float s = 0f;
         for (int d = 0; d < n; d++) s = float.MultiplyAddEstimate(key[b + d], query[b + d], s);
         s /= MathF.Sqrt(n);
-        // signed square root before the sigmoid
+        float g = GateOf(s);
+        for (int d = 0; d < n; d++) gated[b + d] = value[vb + d] * g;
+    }
+
+    // signed square root before the sigmoid
+    private static float GateOf(float s)
+    {
         float mag = MathF.Sqrt(MathF.Max(MathF.Abs(s), 1e-6f));
         float arg = s > 0f ? mag : (s < 0f ? -mag : 0f);
-        float g = 1f / (1f + MathF.Exp(-arg));
-        for (int d = 0; d < n; d++) gated[b + d] = value[vb + d] * g;
+        return 1f / (1f + MathF.Exp(-arg));
+    }
+
+    private const int GateGroup = 256;   // the group HyperConnectionKernels.GroupSum reduces over
+
+    private static void GateGroupImpl(ArrayView1D<float, Stride1D.Dense> key, ArrayView1D<float, Stride1D.Dense> query,
+        ArrayView1D<float, Stride1D.Dense> value, ArrayView1D<float, Stride1D.Dense> gated, int n, int hc)
+    {
+        int idx = Grid.IdxX, tid = Group.IdxX;
+        int b = idx * n, vb = (idx / hc) * n;
+        float s = 0f;
+        for (int d = tid; d < n; d += GateGroup) s = float.MultiplyAddEstimate(key[b + d], query[b + d], s);
+        float g = GateOf(HyperConnectionKernels.GroupSum(s, tid) / MathF.Sqrt(n));
+        for (int d = tid; d < n; d += GateGroup) gated[b + d] = value[vb + d] * g;
     }
 
     /// <summary>out[seq, C] = res + gated + silu(dilated causal depthwise conv of x). x, res, gated, out: [seq, C];
