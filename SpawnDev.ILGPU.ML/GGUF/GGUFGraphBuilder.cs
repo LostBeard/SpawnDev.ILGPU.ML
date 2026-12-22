@@ -67,6 +67,31 @@ public static class GGUFGraphBuilder
         Dictionary<string, GGUFQuantizedWeight> QuantizedWeights,
         HashSet<string> TransposeOnUpload,
         Dictionary<string, GGUFLowPWeight> LowPWeights) BuildGraph(GGUFModel model, bool acceptInputsEmbeds = false, bool? lastPositionLogits = null)
+        => Build(model, acceptInputsEmbeds, lastPositionLogits, residualOutput: false, mtp: false);
+
+    /// <summary>Whether the file has a block for speculative decoding that <see cref="BuildMtpGraph"/> can build (Qwen4: blk.N with nextn.* tensors behind the trunk).</summary>
+    public static bool HasMtp(GGUFModel model) => FindTensor(model, $"blk.{TrunkLayerCount(model)}.nextn.eh_proj.weight") != null && FindTensor(model, "blk.0.hc_attn_norm.weight") != null;
+
+    /// <summary>The name of a hyper-connection model's residual after its last trunk block, before the final mixer: [1, seq, streams * n_embd]. The MTP block starts from it.</summary>
+    internal static string ResidualName(GGUFModel model) => $"block_{TrunkLayerCount(model) - 1}_out";
+    /// <summary>The same of the MTP block: what the next draft starts from.</summary>
+    internal static string MtpResidualName(GGUFModel model) => $"block_{TrunkLayerCount(model)}_out";
+    internal const string MtpResidualInput = "mtp_h", MtpLogits = "mtp_logits";
+
+    /// <summary>The trunk with a second output, <see cref="ResidualName"/>, for every position.</summary>
+    internal static (ModelGraph Graph, Dictionary<string, float[]> Weights, Dictionary<string, GGUFQuantizedWeight> QuantizedWeights, HashSet<string> TransposeOnUpload,
+        Dictionary<string, GGUFLowPWeight> LowPWeights) BuildTrunkForMtp(GGUFModel model, bool? lastPositionLogits) => Build(model, false, lastPositionLogits, residualOutput: true, mtp: false);
+
+    /// <summary>
+    /// The MTP block as a graph of its own (llama.cpp qwen4exp.cpp graph_mtp). Inputs: input_ids [1, seq] and <see cref="MtpResidualInput"/> [1, seq, streams * n_embd], the residual at the position BEFORE each
+    /// token (zero before the first). Outputs: <see cref="MtpLogits"/> of the last position, for the token after next, and <see cref="MtpResidualName"/>. It shares token_embd and output with the trunk by name.
+    /// </summary>
+    internal static (ModelGraph Graph, Dictionary<string, float[]> Weights, Dictionary<string, GGUFQuantizedWeight> QuantizedWeights, HashSet<string> TransposeOnUpload,
+        Dictionary<string, GGUFLowPWeight> LowPWeights) BuildMtpGraph(GGUFModel model) => HasMtp(model) ? Build(model, false, true, residualOutput: true, mtp: true)
+            : throw new NotSupportedException($"{model.Architecture}: the file has no MTP block.");
+
+    private static (ModelGraph Graph, Dictionary<string, float[]> Weights, Dictionary<string, GGUFQuantizedWeight> QuantizedWeights, HashSet<string> TransposeOnUpload,
+        Dictionary<string, GGUFLowPWeight> LowPWeights) Build(GGUFModel model, bool acceptInputsEmbeds, bool? lastPositionLogits, bool residualOutput, bool mtp)
     {
         var arch = model.Architecture.ToLowerInvariant();
         var graph = new ModelGraph { Name = $"{model.Name} ({arch})" };
@@ -102,7 +127,8 @@ public static class GGUFGraphBuilder
         bool useSiLU = !isGemma
             && arch is not "phi" and not "phi3" and not "gpt2" and not "falcon" and not "bloom" and not "mpt";
 
-        graph.Outputs.Add(new GraphValueInfo { Name = "logits", Shape = new[] { 1, -1, vocabSize } });
+        graph.Outputs.Add(new GraphValueInfo { Name = mtp ? MtpLogits : "logits", Shape = new[] { 1, -1, vocabSize } });
+        int firstLayer = mtp ? nLayers : 0, endLayer = mtp ? nLayers + 1 : nLayers;     // the trunk, or the one block behind it
 
         // ═══════════════════════════════════════════════════════════
         //  1. Token embedding lookup (or pre-computed inputs_embeds)
@@ -168,11 +194,29 @@ public static class GGUFGraphBuilder
         {
             if (acceptInputsEmbeds)
                 throw new NotSupportedException("qwen4exp: inputs_embeds entry is not supported yet (the PLE n-gram hash needs the token ids).");
-            AddNode(graph, "HCExpand", new[] { prevOutput }, new[] { "hc_init" }, Attrs("hc", (long)hcCount));
-            prevOutput = "hc_init";
+            if (mtp)
+            {
+                // eh_proj over [enorm(token) ; hnorm(h) of the stream], stream by stream. hnorm is ONE norm over all streams.
+                string nx = $"blk.{nLayers}.nextn"; int wide = hcCount * embedDim;
+                graph.Inputs.Add(new GraphValueInfo { Name = MtpResidualInput, Shape = new[] { 1, -1, wide } });
+                AddNorm(graph, model, weights, $"{nx}.hnorm", MtpResidualInput, "mtp_hnorm", wide, useRMSNorm: true);
+                AddNorm(graph, model, weights, $"{nx}.enorm", prevOutput, "mtp_enorm", embedDim, useRMSNorm: true);
+                AddNode(graph, "HCExpand", new[] { "mtp_enorm" }, new[] { "mtp_enorm_streams" }, Attrs("hc", (long)hcCount));
+                AddNode(graph, "Reshape", new[] { "mtp_enorm_streams" }, new[] { "mtp_e_rows" }, Attrs("shape", new long[] { 1, -1, embedDim }));
+                AddNode(graph, "Reshape", new[] { "mtp_hnorm" }, new[] { "mtp_h_rows" }, Attrs("shape", new long[] { 1, -1, embedDim }));
+                AddNode(graph, "Concat", new[] { "mtp_e_rows", "mtp_h_rows" }, new[] { "mtp_eh" }, Attrs("axis", -1L));
+                AddLinear(graph, model, weights, $"{nx}.eh_proj", "mtp_eh", "mtp_eh_proj", quantizedBytes, transposeOnUpload, lowPBytes);
+                AddNode(graph, "Reshape", new[] { "mtp_eh_proj" }, new[] { "mtp_in" }, Attrs("shape", new long[] { 1, -1, wide }));
+                prevOutput = "mtp_in";
+            }
+            else
+            {
+                AddNode(graph, "HCExpand", new[] { prevOutput }, new[] { "hc_init" }, Attrs("hc", (long)hcCount));
+                prevOutput = "hc_init";
+            }
             // PLE n-gram hash embeddings: gathered on the host from the token ids (PleEmbedSource), one node for
             // the whole model; the PLE block(s) below read it.
-            var pleSrc = PleEmbedSource.TryCreate(model);
+            var pleSrc = mtp ? null : PleEmbedSource.TryCreate(model);
             if (pleSrc != null)
             {
                 pleEmbd = "ple_embd";
@@ -183,7 +227,7 @@ public static class GGUFGraphBuilder
         // ═══════════════════════════════════════════════════════════
         //  2. Transformer blocks
         // ═══════════════════════════════════════════════════════════
-        for (int layer = 0; layer < nLayers; layer++)
+        for (int layer = firstLayer; layer < endLayer; layer++)
         {
             string pfx = $"blk.{layer}";
             string layerIn = prevOutput;
@@ -653,6 +697,7 @@ public static class GGUFGraphBuilder
         // scales with prompt length. Slice on axis 1 (seq) with start=-1 → the last row, resolved against the
         // concrete seq dim each shape-recompile (so it is [1,1,n_embd] at any prefill length and a no-op at
         // seq=1 decode). RMSNorm is per-row, so slice-then-norm == norm-then-slice for the kept row.
+        if (residualOutput) graph.Outputs.Add(new GraphValueInfo { Name = prevOutput, Shape = new[] { 1, -1, hcCount * embedDim } });
         string headInput = prevOutput;
         if (lastPositionLogits ?? EnableLastPositionLogits)
         {
@@ -669,7 +714,7 @@ public static class GGUFGraphBuilder
 
         string finalNormOut = "final_norm_out";
         // Hyper-connection models have no output_norm: the final stream mixer (output_hc_*, no inject rows) is it.
-        if (isHC) AddHCMix(graph, model, weights, "output_hc", headInput, finalNormOut, hcCount, hcEps, quantizedBytes, transposeOnUpload, lowPBytes);
+        if (isHC) AddHCMix(graph, model, weights, mtp ? $"blk.{nLayers}.nextn.hc_head" : "output_hc", headInput, finalNormOut, hcCount, hcEps, quantizedBytes, transposeOnUpload, lowPBytes);
         else AddNorm(graph, model, weights, "output_norm", headInput, finalNormOut, embedDim, useRMSNorm);
 
         // ═══════════════════════════════════════════════════════════
@@ -678,7 +723,7 @@ public static class GGUFGraphBuilder
         // gemma2/gemma4 soft-cap the final logits: logits = cap * tanh(logits / cap). When present
         // (cap > 0) the LM head writes a pre-cap tensor and the cap is applied below to produce "logits".
         float logitCap = model.GetMetadataFloat($"{model.Architecture}.final_logit_softcapping", 0f);
-        string lmHead = logitCap > 0f ? "logits_presoftcap" : "logits";
+        string lmHead = logitCap > 0f ? "logits_presoftcap" : mtp ? MtpLogits : "logits";
         var outputWeight = FindTensor(model, "output.weight");
         if (outputWeight != null)
         {
@@ -723,7 +768,7 @@ public static class GGUFGraphBuilder
             AddNode(graph, "Mul", new[] { "logits_tanh", capName }, new[] { "logits" });
         }
 
-        var unused = UnusedTensors(model, graph);
+        var unused = mtp ? new List<string>() : UnusedTensors(model, graph);
         if (unused.Count > 0)
             Console.WriteLine($"[GGUF] WARNING: {model.Name} ({model.Architecture}): {unused.Count} tensors of this file are not used, so the output may not be the model's own: {string.Join(", ", unused.Take(6))}{(unused.Count > 6 ? ", ..." : "")}");
         return (graph, weights, quantizedBytes, transposeOnUpload, lowPBytes);
@@ -794,9 +839,14 @@ public static class GGUFGraphBuilder
     /// a block that keeps no K/V (short conv, Gated DeltaNet), so the cache allocates nothing for it. In Qwen4 that is 30 of 40 blocks:
     /// 8 MB each at 4096 tokens (bf16), which a 12 GB card needs for its experts.
     /// </summary>
-    public static (int[] KvHeads, int[] HeadDims) GetKvCacheGeometry(GGUFModel model)
+    public static (int[] KvHeads, int[] HeadDims) GetKvCacheGeometry(GGUFModel model) => KvGeometry(model, 0, TrunkLayerCount(model));
+
+    /// <summary>The same for the MTP block's own store: the trunk's blocks keep nothing in it.</summary>
+    internal static (int[] KvHeads, int[] HeadDims) GetMtpKvGeometry(GGUFModel model) => KvGeometry(model, TrunkLayerCount(model), TrunkLayerCount(model) + 1);
+
+    private static (int[] KvHeads, int[] HeadDims) KvGeometry(GGUFModel model, int first, int nLayers)
     {
-        int nLayers = TrunkLayerCount(model), nHeads = (int)model.AttentionHeadCount;
+        int nHeads = (int)model.AttentionHeadCount;
         int defaultNKV = (int)model.AttentionHeadCountKV; if (defaultNKV == 0) defaultNKV = nHeads;
         int defaultHeadDim = nHeads > 0 ? (int)model.EmbeddingLength / nHeads : 0;
         var kvHeads = new int[nLayers]; var headDims = new int[nLayers];
@@ -804,7 +854,7 @@ public static class GGUFGraphBuilder
         {
             var cfg = GetLayerAttnConfig(model, layer, nHeads, defaultNKV, defaultHeadDim);
             headDims[layer] = cfg.HeadDim;
-            kvHeads[layer] = MixerOf(model, layer) == LayerMixer.Attention ? cfg.NKVHeads : 0;
+            kvHeads[layer] = layer >= first && MixerOf(model, layer) == LayerMixer.Attention ? cfg.NKVHeads : 0;
         }
         return (kvHeads, headDims);
     }

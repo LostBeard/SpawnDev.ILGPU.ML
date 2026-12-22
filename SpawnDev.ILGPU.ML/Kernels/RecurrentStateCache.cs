@@ -137,6 +137,20 @@ public sealed class RecurrentStateCache : IDisposable
         return s;
     }
 
+    /// <summary><see cref="CreateSnapshot"/> into the buffers of an earlier one, for a state that is saved again and again (a round of drafts).</summary>
+    internal void Save(ref Snapshot? into)
+    {
+        var s = into;
+        if (s == null || _hist.Any(h => !s.Hist.TryGetValue(h.Key, out var b) || b.Length != h.Value.Active.Length) || _scan.Any(c => !s.Scan.TryGetValue(c.Key, out var b) || b.Length != c.Value.Length))
+        {
+            s?.Dispose(); into = CreateSnapshot();
+            return;
+        }
+        foreach (var (k, h) in _hist) s.Hist[k].View.CopyFrom(h.Active.View);
+        foreach (var (k, st) in _scan) s.Scan[k].View.CopyFrom(st.View);
+        s.StatePos = StatePos;
+    }
+
     public void RestoreSnapshot(Snapshot s)
     {
         foreach (var (k, b) in s.Hist) if (_hist.TryGetValue(k, out var h)) h.Active.View.CopyFrom(b.View);

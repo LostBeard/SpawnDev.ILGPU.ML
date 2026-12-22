@@ -390,6 +390,19 @@ class Ref:
             json.dump(self.dumped, open(os.path.join(self.dump_dir, 'shapes.json'), 'w'), indent=1)
         return logits
 
+    # The MTP block (llama.cpp graph_mtp): row p takes the token at p and h[p - 1], the trunk's residual before its final mixer (zero for p = 0),
+    # and predicts the token at p + 1, which the trunk only predicts once it has run p itself. tokens [T], h [T, hc, n_embd] already shifted. Returns the logits [T, vocab] and the block's own residual, the h of the next draft.
+    def mtp(self, tokens, h):
+        tokens = np.asarray(tokens, dtype=np.int64); T = len(tokens); il = self.n_layer; p = f'blk.{il}'; n = self.n_embd; pos = np.arange(T)
+        flat = h.reshape(T, self.hc * n)
+        hn = (rms(flat, self.eps) * self.md.w(f'{p}.nextn.hnorm.weight').reshape(-1)).reshape(T, self.hc, n)
+        en = rms(self.md.rows('token_embd.weight', tokens), self.eps) * self.md.w(f'{p}.nextn.enorm.weight').reshape(-1)
+        res = self.lin(f'{p}.nextn.eh_proj', np.concatenate([np.repeat(en[:, None, :], self.hc, axis=1), hn], axis=-1).reshape(T * self.hc, 2 * n)).reshape(T, self.hc, n)
+        cur, inj = self.hc_mix(res, f'{p}.hc_attn', 'mtp_attn'); res = self.hc_combine(res, self.attn(cur, il, pos), inj)
+        cur, inj = self.hc_mix(res, f'{p}.hc_ffn', 'mtp_ffn'); res = self.hc_combine(res, self.ffn(cur, il), inj)
+        cur, _ = self.hc_mix(res, f'{p}.nextn.hc_head', 'mtp_head')
+        return cur @ self.md.w('output.weight').T, res
+
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
     ap.add_argument('--gguf', required=True); ap.add_argument('--tokens', help='comma separated ids, or @file')

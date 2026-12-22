@@ -2,7 +2,7 @@
 
 Keeps the embeddings, the chosen trunk blocks (renumbered 0..n-1), the head (output_hc_*, output.weight) and,
 when a PLE layer is among them, the n-gram table. Per-layer metadata arrays are cut to match, the MTP block is
-dropped (nextn_predict_layers = 0). llama.cpp loads the result, so it is an oracle after exactly those layers,
+dropped (nextn_predict_layers = 0) unless --mtp. llama.cpp loads the result, so it is an oracle after exactly those layers,
 and it is small enough to be a test fixture.
 
   --layers N        the first N blocks            --pick 1,3     these blocks, in this order
@@ -10,6 +10,7 @@ and it is small enough to be a test fixture.
   --f32             store every weight but the PLE table as F32 (dequantized here). ggml's CPU mul_mat quantizes
                     the ACTIVATIONS to the weight's dot type (Q8_0 / Q8_K / BF16), so only an F32 file makes
                     llama.cpp a float oracle; the quantized file agrees to about 0.05 in log-probability.
+  --mtp             keep the MTP block (speculative decoding) behind the chosen ones
 A cut needs at least one full-attention block (llama.cpp asserts on an empty KV cache).
 
   python make_truncated_gguf.py --gguf <...-00001-of-00002.gguf> --pick 1,3 --f32 --out qwen4-L1-3-f32.gguf
@@ -22,16 +23,17 @@ from gguf import quants
 ap = argparse.ArgumentParser()
 ap.add_argument('--gguf', required=True); ap.add_argument('--layers', type=int); ap.add_argument('--pick')
 ap.add_argument('--out', required=True); ap.add_argument('--no-ple-table', action='store_true')
-ap.add_argument('--f32', action='store_true')
+ap.add_argument('--f32', action='store_true'); ap.add_argument('--mtp', action='store_true')
 a = ap.parse_args()
 pick = [int(x) for x in a.pick.split(',')] if a.pick else list(range(a.layers))
-new_of = {old: new for new, old in enumerate(pick)}
 
 r0 = gguf.GGUFReader(a.gguf)
 fld = lambda k: r0.get_field(k).contents() if r0.get_field(k) else None
 arch = fld('general.architecture')
 readers = [r0] + [gguf.GGUFReader(a.gguf.replace('-00001-of-', f'-{i + 1:05d}-of-')) for i in range(1, fld('split.count') or 1)]
 n_all = fld(f'{arch}.block_count')
+if a.mtp: pick.append(n_all - 1)
+new_of = {old: new for new, old in enumerate(pick)}
 ple_layers = fld(f'{arch}.ple.layers') or []
 keep_ple = (not a.no_ple_table) and any(l in new_of for l in ple_layers)
 
@@ -43,7 +45,7 @@ for f in r0.fields.values():
     vt = f.types[0]; st = f.types[-1] if vt == gguf.GGUFValueType.ARRAY else None
     v = f.contents()
     if k == f'{arch}.block_count': v = len(pick)
-    elif k == f'{arch}.nextn_predict_layers': v = 0
+    elif k == f'{arch}.nextn_predict_layers': v = int(a.mtp)
     elif k == f'{arch}.ple.layers': v = [new_of[l] for l in v if l in new_of]
     elif k == 'general.file_type' and a.f32: v = 0
     elif vt == gguf.GGUFValueType.ARRAY and len(v) == n_all and k.startswith(arch + '.'): v = [v[l] for l in pick]

@@ -132,6 +132,9 @@ if (args.Length >= 3 && args[0] == "GGUFTOP")
 //   dotnet run --project SpawnDev.ILGPU.ML.DemoConsole -c Release -- GGUFFORCED <model.gguf> <greedy.json> [CUDA|CPU] [f32|bf16 = the K/V store] [self = also against one pass without the decode state]
 //     [profile = where a decode step goes, instead of the comparison; with prefill = where the file's last prompt goes, or with text=<file>:<n> that text's first n tokens; and with moe = by the parts of
 //     each MoE block, CUDA: what the device computes, waits for uploads, or waits for the host] [profile ab=<Class>.<Field> = a public static bool of the library, off against on, in turns]
+//     [mtp=<n>: loads the model's MTP block and drafts up to n tokens at every token of the file's answers: how many are right by position, tokens a step for each draft length; record=<file.json>: the hits and
+//      the chance the block gives each draft, for a simulation of when to stop]
+//     [group=1,2,4 text=<file>:<n>: what a step of so many tokens costs; grow=<n> text=...: whether n decoded tokens take device memory]
 //     [dump=<path prefix>: the logits after each prompt and after its last fed token as raw fp32, <prefix><case name>.prompt|last.f32, for a comparison over the whole vocabulary]
 //     [trace=<path prefix>: of every decoded token the input of each MoE block, <prefix>moe-inputs.npy fp16 [tokens, blocks, n_embd], and its experts, <prefix>experts.npy int16 [tokens, blocks, k];
 //      and the experts of the prompts' tokens, <prefix>prompt-experts.npy, the same shape, all prompts one after another; a prompt or a last part of ONE token counts as decoded]
@@ -165,7 +168,7 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
         int longest = JsonDocument.Parse(File.ReadAllText(args[2])).RootElement.EnumerateArray().Max(e => e.GetProperty("prompt").GetArrayLength() + e.GetProperty("tokens").GetArrayLength());
         string? text = args.FirstOrDefault(a => a.StartsWith("text="))?[5..]; int textTokens = text == null ? 0 : int.Parse(text[(text.LastIndexOf(':') + 1)..]);
         int context = Math.Max(1024, (Math.Max(longest, textTokens) + 1023) / 1024 * 1024);
-        using var session = await InferenceSession.CreateFromGGUFFileAsync(acc, args[1], expertCacheBytes: expertBytes, lastPositionLogits: !self, contextTokens: context, kvPrecision: precision);
+        using var session = await InferenceSession.CreateFromGGUFFileAsync(acc, args[1], expertCacheBytes: expertBytes, lastPositionLogits: !self, contextTokens: context, kvPrecision: precision, withMtp: args.Any(a => a.StartsWith("mtp=")));
         if (args.FirstOrDefault(a => a.StartsWith("chunk=")) is string parts) session.PromptChunk = int.Parse(parts[6..]);
         long hits = 0, misses = 0, sent = 0, sentUsed = 0, uploaded = 0;
         string Experts()   // hits and misses since the last call
@@ -195,6 +198,51 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
             acc.Synchronize();
             waitedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             return last.GetAsArray1D();
+        }
+        if (args.FirstOrDefault(a => a.StartsWith("mtp="))?[4..] is string drafts)   // how many of the MTP block's drafts are right: at every token of the file's answers the block drafts up to <mtp=n> tokens
+        {
+            if (!session.HasMtp) throw new NotSupportedException("the model has no MTP block");
+            int n = int.Parse(drafts), vocab = 0; double sure = 0;
+            int Top(Tensor t) { using var r = acc.Allocate1D<float>(vocab = t.Shape[^1]); r.View.CopyFrom(t.Data.SubView(t.ElementCount - vocab, vocab)); var l = r.GetAsArray1D(); int b = 0; for (int v = 1; v < l.Length; v++) if (l[v] > l[b]) b = v; double z = 0; foreach (float v in l) z += Math.Exp(v - l[b]); sure = 1 / z; return b; }
+            var recorded = new List<object>();
+            async Task<Tensor> Feed(int[] ids) { using var input = acc.Allocate1D(ids.Select(i => (float)i).ToArray()); return (await session.RunDecodeStepAsync(new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(input.View, new[] { 1, ids.Length }, "input_ids") }))[session.TrunkResidualName!]; }
+            foreach (var c in JsonDocument.Parse(File.ReadAllText(args[2])).RootElement.EnumerateArray())
+            {
+                int[] prompt = c.GetProperty("prompt").EnumerateArray().Select(v => v.GetInt32()).ToArray(), tokens = c.GetProperty("tokens").EnumerateArray().Select(v => v.GetInt32()).ToArray();
+                session.ResetGGUFDecode();
+                var h = await Feed(prompt); int wide = h.Shape[^1], at = prompt.Length;
+                using var last = acc.Allocate1D<float>(wide); last.View.CopyFrom(h.Data.SubView((at - 1L) * wide, wide));
+                using (var shifted = acc.Allocate1D<float>((long)at * wide)) using (var ids = acc.Allocate1D(prompt.Select(i => (float)i).ToArray()))
+                {
+                    shifted.View.SubView(0, wide).MemSetToZero(); if (at > 1) shifted.View.SubView(wide, (at - 1L) * wide).CopyFrom(h.Data.SubView(0, (at - 1L) * wide));
+                    await session.RunMtpAsync(new Tensor(ids.View, new[] { 1, at }, "input_ids"), new Tensor(shifted.View, new[] { 1, at, wide }, "h"), 0);
+                }
+                var right = new int[tokens.Length - 1]; var chances = right.Select(_ => new List<double>()).ToArray(); var draftMs = new List<double>();
+                for (int i = 0; i + 1 < tokens.Length; i++)
+                {
+                    sw.Restart(); int next = tokens[i]; Tensor from = new(last.View, new[] { 1, 1, wide }, "h"); bool good = true;
+                    for (int k = 0; k < n && i + k + 1 < tokens.Length; k++)
+                    {
+                        using var one = acc.Allocate1D(new[] { (float)next });
+                        var (l, own) = await session.RunMtpAsync(new Tensor(one.View, new[] { 1, 1 }, "input_ids"), from, at + i + k);
+                        if (k == 0) session.KeepMtp();
+                        next = Top(l); from = own; chances[i].Add(Math.Round(sure, 4));
+                        if (good && next == tokens[i + k + 1]) right[i]++; else good = false;
+                    }
+                    session.TakeBackMtp(); draftMs.Add(sw.Elapsed.TotalMilliseconds / n);
+                    last.View.CopyFrom((await Feed(new[] { tokens[i] })).Data.SubView(0, wide));
+                }
+                string line = "";
+                for (int m = 1; m <= n; m++)
+                {
+                    int steps = 0; for (int i = 0; i < right.Length; i += 1 + Math.Min(m, right[i])) steps++;
+                    line += $"  {m}: {right.Count(r => r >= m) / (double)right.Length:P0}, {right.Length / (double)steps:F2} tokens a step;";
+                }
+                recorded.Add(new { name = c.GetProperty("name").GetString(), right, chances });
+                if (args.FirstOrDefault(a => a.StartsWith("record=")) is string record) File.WriteAllText(record[7..], JsonSerializer.Serialize(recorded));   // for a simulation of when to stop drafting
+                Console.WriteLine($"{c.GetProperty("name").GetString()}: drafts right up to position{line} a draft {draftMs.Skip(3).Order().ElementAt(draftMs.Count / 2 - 2):F1} ms");
+            }
+            return 0;
         }
         if (args.FirstOrDefault(a => a.StartsWith("grow="))?[5..] is string grow)   // does a long chat take more and more device memory? so many decoded tokens of the text, one at a time
         {

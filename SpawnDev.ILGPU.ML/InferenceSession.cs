@@ -19,7 +19,7 @@ namespace SpawnDev.ILGPU.ML;
 ///   weights_fp16.bin — FP16 weight blob
 ///   manifest_fp16.json — Weight tensor manifest
 /// </summary>
-public class InferenceSession : IDisposable, IDeviceSized
+public partial class InferenceSession : IDisposable, IDeviceSized
 {
     private readonly Accelerator _accelerator;
     private readonly OperatorRegistry _registry;
@@ -447,20 +447,22 @@ public class InferenceSession : IDisposable, IDeviceSized
     /// compiler clones the graph internally, so mutating the stored graph's input shapes here is
     /// safe and reused across recompiles.
     /// </summary>
-    private GraphExecutor RecompileForShapes(Dictionary<string, Tensor> inputs)
+    private GraphExecutor RecompileForShapes(Dictionary<string, Tensor> inputs) => CompileForShapes(_recompileGraph!, _recompileConstSeed, _recompileFloatSeed, _pins, inputs);
+
+    // the same for any graph over this session's weights (the MTP block)
+    private GraphExecutor CompileForShapes(ModelGraph graph, Dictionary<string, int[]>? constSeed, Dictionary<string, float[]>? floatSeed, IReadOnlyDictionary<string, bool>? pins, Dictionary<string, Tensor> inputs)
     {
         var recompileSw = System.Diagnostics.Stopwatch.StartNew();
-        var graph = _recompileGraph!;
         // Reset to the clean pre-fold constant seeds (the prior compile may have folded seq-specific
         // values onto the graph when optimization is off), then pin the actual input shapes.
-        graph.ConstantData = _recompileConstSeed != null ? new Dictionary<string, int[]>(_recompileConstSeed) : new();
-        graph.FloatConstantData = _recompileFloatSeed != null ? new Dictionary<string, float[]>(_recompileFloatSeed) : new();
+        graph.ConstantData = constSeed != null ? new Dictionary<string, int[]>(constSeed) : new();
+        graph.FloatConstantData = floatSeed != null ? new Dictionary<string, float[]>(floatSeed) : new();
         foreach (var inp in graph.Inputs)
             if (inputs.TryGetValue(inp.Name, out var t))
                 inp.Shape = t.Shape.ToArray();
 
         var compiled = new GraphCompiler(_registry) { EnableOptimization = _recompileEnableOptimization }
-            .Compile(_pins != null ? Onnx.IfSplice.Resolve(graph, _pins) : graph);   // a spliced If: this run's branch values
+            .Compile(pins != null ? Onnx.IfSplice.Resolve(graph, pins) : graph);   // a spliced If: this run's branch values
         // The recompiled executor must carry the SAME quantized byte-view map as the base executor:
         // quantized weights are session-lifetime GPU buffers (uploaded once at load), and without the
         // map every quantized MatMul/Gather silently falls back to the F32 path against a ShapeOnly
@@ -480,7 +482,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         // ⚠️ Safe because these executors run one at a time (a session serialises its forwards) and every
         // Rent rebinds a name to the buffer it just handed out. The base executor keeps ownership: it
         // created the pool, it disposes it, and an evicted shape executor must not take it down with it.
-        var exec = new GraphExecutor(_accelerator, compiled, _weights, _recompileFloatSeed,
+        var exec = new GraphExecutor(_accelerator, compiled, _weights, floatSeed,
             quantizedWeights: _executor.QuantizedWeights, registry: _registry,
             sharedPool: _executor.Pool)
         {
@@ -2582,14 +2584,15 @@ public class InferenceSession : IDisposable, IDeviceSized
     public static async Task<InferenceSession> CreateFromGGUFFileAsync(
         Accelerator accelerator, string ggufPath,
         Action<string, int>? onProgress = null, CancellationToken ct = default, bool acceptInputsEmbeds = false,
-        Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null, long? expertCacheBytes = null, bool? lastPositionLogits = null, int contextTokens = 4096, Kernels.KVCachePrecision kvPrecision = Kernels.KVCachePrecision.BF16)
+        Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null, long? expertCacheBytes = null, bool? lastPositionLogits = null, int contextTokens = 4096, Kernels.KVCachePrecision kvPrecision = Kernels.KVCachePrecision.BF16,
+        bool withMtp = false)
     {
         _ = ShaderCacheStore.WarmOnceAsync(accelerator);   // starts the stored shaders' import while the model parses; the first run awaits it before its kernels load (browser WebGPU; awaiting it here put its OPFS read ahead of the parse: ~72 ms of a return visit's create, Bones 2026-11-26)
         var source = GGUF.GGUFSplitStream.OpenFile(ggufPath);
         bool keep = false;
         try
         {
-            var session = await CreateFromGGUFStreamAsync(accelerator, source, onProgress, ct, acceptInputsEmbeds, graphTransform: graphTransform, expertCacheBytes: expertCacheBytes, lastPositionLogits: lastPositionLogits, contextTokens: contextTokens, kvPrecision: kvPrecision).ConfigureAwait(false);
+            var session = await CreateFromGGUFStreamAsync(accelerator, source, onProgress, ct, acceptInputsEmbeds, graphTransform: graphTransform, expertCacheBytes: expertCacheBytes, lastPositionLogits: lastPositionLogits, contextTokens: contextTokens, kvPrecision: kvPrecision, withMtp: withMtp).ConfigureAwait(false);
             keep = session.ReadsGgufSource;
             if (keep) (session._ownedBuffers ??= new()).Add(source);
             return session;
@@ -2626,7 +2629,8 @@ public class InferenceSession : IDisposable, IDeviceSized
     public static async Task<InferenceSession> CreateFromGGUFStreamAsync(
         Accelerator accelerator, Stream stream,
         Action<string, int>? onProgress = null, CancellationToken ct = default, bool acceptInputsEmbeds = false, GGUF.GGUFModel? parsedHeader = null,
-        Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null, long? expertCacheBytes = null, bool? lastPositionLogits = null, int contextTokens = 4096, Kernels.KVCachePrecision kvPrecision = Kernels.KVCachePrecision.BF16)
+        Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null, long? expertCacheBytes = null, bool? lastPositionLogits = null, int contextTokens = 4096, Kernels.KVCachePrecision kvPrecision = Kernels.KVCachePrecision.BF16,
+        bool withMtp = false)
     {
         _ = ShaderCacheStore.WarmOnceAsync(accelerator);   // starts the stored shaders' import while the model parses; the first run awaits it before its kernels load (browser WebGPU; awaiting it here put its OPFS read ahead of the parse: ~72 ms of a return visit's create, Bones 2026-11-26)
         if (!stream.CanSeek)
@@ -2644,7 +2648,21 @@ public class InferenceSession : IDisposable, IDeviceSized
         // Stream.Read throws on an async-only browser stream. They are read async right after, and only they: the quantized and native F16 / BF16
         // linear weights stream to the device later. (Until 2026-11-29 every non-quantized tensor was pre-read into byte[] and kept: audit V1.)
         ggufModel.DeferredHostReads = new();
-        var (graph, cpuWeightsAll, quantizedWeightsTyped, transposeOnUpload, lowPWeightsTyped) = GGUF.GGUFGraphBuilder.BuildGraph(ggufModel, acceptInputsEmbeds, lastPositionLogits);
+        withMtp &= GGUF.GGUFGraphBuilder.HasMtp(ggufModel);
+        var (graph, cpuWeightsAll, quantizedWeightsTyped, transposeOnUpload, lowPWeightsTyped) = withMtp ? GGUF.GGUFGraphBuilder.BuildTrunkForMtp(ggufModel, lastPositionLogits)
+            : GGUF.GGUFGraphBuilder.BuildGraph(ggufModel, acceptInputsEmbeds, lastPositionLogits);
+        // The MTP block is a graph of its own; its weights load with the trunk's. "loaded" is what the upload and the expert store see: both graphs' nodes and weights.
+        ModelGraph? mtpGraph = null; var loadedGraph = graph;
+        if (withMtp)
+        {
+            var mtp = GGUF.GGUFGraphBuilder.BuildMtpGraph(ggufModel); mtpGraph = mtp.Graph;
+            foreach (var (n, w) in mtp.Weights) cpuWeightsAll.TryAdd(n, w);
+            foreach (var (n, w) in mtp.QuantizedWeights) quantizedWeightsTyped.TryAdd(n, w);
+            foreach (var (n, w) in mtp.LowPWeights) lowPWeightsTyped.TryAdd(n, w);
+            transposeOnUpload.UnionWith(mtp.TransposeOnUpload);
+            loadedGraph = new ModelGraph { Name = graph.Name }; loadedGraph.Nodes.AddRange(graph.Nodes); loadedGraph.Nodes.AddRange(mtpGraph.Nodes);
+            foreach (var (n, shape) in graph.Initializers.Concat(mtpGraph.Initializers)) loadedGraph.Initializers.TryAdd(n, shape);
+        }
         await ggufModel.FillDeferredHostReadsAsync(cpuWeightsAll, ct).ConfigureAwait(false);
         graphTransform?.Invoke(graph, cpuWeightsAll);   // as CreateFromGGUF(..., graphTransform): before compile and upload
         onProgress?.Invoke("build_graph", 100);
@@ -2725,12 +2743,12 @@ public class InferenceSession : IDisposable, IDeviceSized
         double _wlQuantMs = 0, _wlLowPMs = 0, _wlHostMs = 0, _wlTransposeMs = 0;
         var _wlHostWorst = new List<(string Name, long Bytes, double Ms)>();
         int _wlTotal = cpuWeightsAll.Count, _wlLastPct = -1;
-        experts = Kernels.ExpertStore.ForModel(accelerator, graph, ggufModel, quantizedWeightsTyped, expertCacheBytes, contextTokens, kvPrecision);
+        experts = Kernels.ExpertStore.ForModel(accelerator, loadedGraph, ggufModel, quantizedWeightsTyped, expertCacheBytes, contextTokens, kvPrecision);
 
         foreach (var (name, data) in cpuWeightsAll)
         {
             long _wlT0 = System.Diagnostics.Stopwatch.GetTimestamp();
-            if (!graph.Initializers.TryGetValue(name, out var shape)) continue;
+            if (!loadedGraph.Initializers.TryGetValue(name, out var shape)) continue;
 
             if (experts?.Contains(name) == true)
             {
@@ -2883,6 +2901,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         session._denseAttentionLimit = GGUF.GGUFGraphBuilder.DenseAttentionLimit(ggufModel);
         session._lastPositionLogits = lastPositionLogits ?? GGUF.GGUFGraphBuilder.EnableLastPositionLogits;
         if (graph.Nodes.Any(n => n.OpType == "MoE")) session.PromptChunk = Kernels.ExpertStore.PromptChunk;
+        if (mtpGraph != null) session._mtp = new MtpBlock(mtpGraph, cpuWeightsAll, ggufModel);
         return session;
         }
         catch
@@ -3560,10 +3579,11 @@ public class InferenceSession : IDisposable, IDeviceSized
         bool hasRecurrent = _recompileGraph?.Nodes.Any(n => n.OpType is "GatedDeltaNet" or "PLEConv" or "BlockSelect") ?? false;
         if (hasRecurrent) { (_recurrentState ??= new Kernels.RecurrentStateCache(_accelerator)).Reset(); _recurrentState.MaxPositions = cache.MaxSeqLen; }
         else { _recurrentState?.Dispose(); _recurrentState = null; }
+        _mtp?.Open(_accelerator, cache);
     }
 
     /// <summary>Reset the decode cursor to begin a fresh sequence (reuses the cache allocation).</summary>
-    public void ResetGGUFDecode() { DecodePastLen = 0; ContextWarning = null; _convStateCache?.Reset(); _recurrentState?.Reset(); }
+    public void ResetGGUFDecode() { DecodePastLen = 0; ContextWarning = null; _convStateCache?.Reset(); _recurrentState?.Reset(); _mtp?.State?.Reset(); }
 
     /// <summary>Set the decode cursor to <paramref name="p"/> WITHOUT clearing the KV-cache contents — the
     /// prefix-cache reuse path. When tokens 0..p-1 already hold the bit-identical K/V from a previous request
@@ -3582,7 +3602,7 @@ public class InferenceSession : IDisposable, IDeviceSized
 
     /// <summary>Detach the KV-cache: clears the session's reference and resets the cursor. Call before
     /// disposing the cache so the session never holds a dangling reference to freed GPU buffers.</summary>
-    public void DisableGGUFDecode() { _decodeCache = null; DecodePastLen = 0; _convStateCache?.Dispose(); _convStateCache = null; _recurrentState?.Dispose(); _recurrentState = null; }
+    public void DisableGGUFDecode() { _decodeCache = null; DecodePastLen = 0; _convStateCache?.Dispose(); _convStateCache = null; _recurrentState?.Dispose(); _recurrentState = null; _mtp?.Close(); }
 
     /// <summary>Run ONE decode/prefill step with the KV-cache active. The step's tokens are written at
     /// the current <see cref="DecodePastLen"/> and attended against all cached history; the cursor then
@@ -3972,6 +3992,8 @@ public class InferenceSession : IDisposable, IDeviceSized
     {
         IsDisposed = true;
         _convStateCache?.Dispose(); _convStateCache = null;   // session-owned conv-state buffers (LFM2 decode)
+        _recurrentState?.Dispose(); _recurrentState = null;
+        _mtp?.Dispose(); _mtp = null;
         _executor.Dispose();
         // Dispose per-shape recompiled executors (each owns its own intermediate buffer pool).
         foreach (var exec in _shapeExecutors.Values)
