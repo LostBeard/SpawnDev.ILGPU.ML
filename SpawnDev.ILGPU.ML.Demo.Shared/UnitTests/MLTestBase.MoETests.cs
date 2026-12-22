@@ -278,16 +278,17 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 600000)]
     public Task MoE_PromptRows_QuantizedExperts_MatchReference() => RunTest(async accelerator =>
     {
-        bool cpu = accelerator.AcceleratorType == AcceleratorType.CPU;
         bool grouped = accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm) && accelerator.MaxGroupSize.X >= 256;
-        int nEmbd = 512, nFf = 256, nExpert = cpu ? 4 : 7, topK = cpu ? 2 : 3, T = cpu ? 12 : 70, matrix = nEmbd * nFf;
+        // expert by expert (no grouped launch): one mix, small and once; MoE_OneToken_QuantizedExperts_MatchReference covers the types there
+        int nEmbd = 512, nFf = 256, nExpert = grouped ? 7 : 4, topK = grouped ? 3 : 2, T = grouped ? 70 : 12, matrix = nEmbd * nFf;
         const float wScale = 1.25f;
         // a card with sm_80 tensor cores runs the Turing kernels too: no other test machine would notice a mistake in them
         bool sm80 = CudaCaps.TensorCores(accelerator), tensorCores = sm80 || CudaCaps.TuringTensorCores(accelerator), forceSaved = FusedDequantMatMul.ForceSm75Mma;
         var report = new List<string>();
         try
         {
-        foreach (var (gateType, downType) in new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType.Q5_K, GGMLType.Q5_K), (GGMLType.Q6_K, GGMLType.Q4_K), (GGMLType.Q8_0, GGMLType.Q8_0) })
+        var mixes = new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType.Q5_K, GGMLType.Q5_K), (GGMLType.Q6_K, GGMLType.Q4_K), (GGMLType.Q8_0, GGMLType.Q8_0) };
+        foreach (var (gateType, downType) in grouped ? mixes : mixes[..1])
         {
             var rng = new Random(950 + (int)gateType);
             string[] names = { "x", "gate_inp", "gate_inp_b", "gate_exps", "", "up_exps", "", "down_exps", "" };
@@ -297,33 +298,51 @@ public abstract partial class MLTestBase
             var bias = Enumerable.Range(0, nExpert).Select(e => e == 1 ? 30f : e == nExpert - 1 ? -30f : 0.4f * e).ToArray();
             var x = Enumerable.Range(0, T * nEmbd).Select(_ => (float)(rng.NextDouble() * 2 - 1) * 2e-3f).ToArray();
 
-            // ── reference, in double ──
-            var expected = new double[T * nEmbd]; var scale = new double[T * nEmbd]; var rows = new int[nExpert];
-            var act = new double[nFf];
-            for (int t = 0; t < T; t++)
+            // ── reference, in double. The tensor cores multiply 16-bit floats, so for them a second one rounds where the kernel does: the row, the unpacked
+            // weights and the activations. An activation the device's fp32 sums may put on the other side of a rounding boundary counts as one 16-bit step
+            // of slack; every other rounding must come out the same. ──
+            var rows = new int[nExpert];
+            (double[] Values, double[] Scale, double[] Slack) Reference(bool rounded)
             {
-                var logit = new double[nExpert];
-                for (int e = 0; e < nExpert; e++) { double sum0 = bias[e]; for (int k = 0; k < nEmbd; k++) sum0 += (double)x[t * nEmbd + k] * router[e * nEmbd + k]; logit[e] = sum0; }
-                var sel = Enumerable.Range(0, nExpert).OrderByDescending(e => logit[e]).Take(topK).ToArray();
-                double sum = sel.Sum(e => Math.Exp(logit[e] - logit[sel[0]]));
-                foreach (int e in sel)
+                double H(double v) => rounded ? (double)(System.Half)(float)v : v;
+                const double Fp32Sum = 2e-7, Fp32Act = 3e-7;                                // how far off an fp32 sum of 512 products is, as a part of its |terms| (1e-7 at most in 140,000 simulated ones), and the silu and product after it
+                Array.Clear(rows);
+                double[] values = new double[T * nEmbd], scale = new double[T * nEmbd], slack = new double[T * nEmbd], act = new double[nFf], step = new double[nFf];
+                for (int t = 0; t < T; t++)
                 {
-                    rows[e]++;
-                    double w = Math.Exp(logit[e] - logit[sel[0]]) / sum * wScale;
-                    for (int n = 0; n < nFf; n++)
+                    var logit = new double[nExpert];
+                    for (int e = 0; e < nExpert; e++) { double sum0 = bias[e]; for (int k = 0; k < nEmbd; k++) sum0 += (double)x[t * nEmbd + k] * router[e * nEmbd + k]; logit[e] = sum0; }
+                    var sel = Enumerable.Range(0, nExpert).OrderByDescending(e => logit[e]).Take(topK).ToArray();
+                    double sum = sel.Sum(e => Math.Exp(logit[e] - logit[sel[0]]));
+                    foreach (int e in sel)
                     {
-                        double g = 0, u = 0; int at = e * matrix + n * nEmbd;
-                        for (int k = 0; k < nEmbd; k++) { double v = x[t * nEmbd + k]; g += v * gate[at + k]; u += v * up[at + k]; }
-                        act[n] = g / (1 + Math.Exp(-g)) * u;
-                    }
-                    for (int n = 0; n < nEmbd; n++)
-                    {
-                        double y = 0, abs = 0; int at = e * matrix + n * nFf;
-                        for (int k = 0; k < nFf; k++) { double v = act[k] * down[at + k]; y += v; abs += Math.Abs(v); }
-                        expected[t * nEmbd + n] += w * y; scale[t * nEmbd + n] += w * abs;
+                        rows[e]++;
+                        double w = Math.Exp(logit[e] - logit[sel[0]]) / sum * wScale;
+                        for (int n = 0; n < nFf; n++)
+                        {
+                            double g = 0, u = 0, gAbs = 0, uAbs = 0; int at = e * matrix + n * nEmbd;
+                            for (int k = 0; k < nEmbd; k++)
+                            {
+                                double v = H(x[t * nEmbd + k]), gv = v * H(gate[at + k]), uv = v * H(up[at + k]);
+                                g += gv; u += uv; gAbs += Math.Abs(gv); uAbs += Math.Abs(uv);
+                            }
+                            double silu = g / (1 + Math.Exp(-g)), a = silu * u;
+                            act[n] = H(a);
+                            double off = (1.1 * Math.Abs(u) * gAbs + Math.Abs(silu) * uAbs) * Fp32Sum + Math.Abs(a) * Fp32Act;     // |silu'| < 1.1
+                            step[n] = Math.Max(Math.Abs(H(a + off) - act[n]), Math.Abs(H(a - off) - act[n]));
+                        }
+                        for (int n = 0; n < nEmbd; n++)
+                        {
+                            double y = 0, abs = 0, may = 0; int at = e * matrix + n * nFf;
+                            for (int k = 0; k < nFf; k++) { double d = H(down[at + k]), v = act[k] * d; y += v; abs += Math.Abs(v); may += step[k] * Math.Abs(d); }
+                            values[t * nEmbd + n] += w * y; scale[t * nEmbd + n] += w * abs; slack[t * nEmbd + n] += w * may;
+                        }
                     }
                 }
+                return (values, scale, slack);
             }
+            var exact = Reference(false);
+            var cores = tensorCores && downType != GGMLType.Q8_0 ? Reference(true) : default;
             if (rows[1] != T || rows[nExpert - 1] != 0 || rows.Where(r => r > 0).Distinct().Count() < 2)
                 throw new Exception($"the experts got {string.Join(", ", rows)} rows: one of {T}, one of 0 and uneven ones are needed");
 
@@ -357,8 +376,7 @@ public abstract partial class MLTestBase
                         Pool = pool, InputNames = names, Registry = registry,
                         QuantizedWeights = stored ? null : new() { ["gate_exps"] = gateBuf.View, ["up_exps"] = upBuf.View, ["down_exps"] = downBuf.View },
                     };
-                    double worst = 0;
-                    for (int run = 0; run < 2; run++)                                       // the second time over the plan and the slots the first one left
+                    for (int run = 0; run < (grouped ? 2 : 1); run++)                                       // the second time over the plan and the slots the first one left
                     {
                         await moe.ExecuteAsync(ctx);
                         await accelerator.SynchronizeAsync();
@@ -368,15 +386,22 @@ public abstract partial class MLTestBase
                         string kernel = registry.FusedDequant.LastGemmKernel;
                         string wanted = tensorCores && downType != GGMLType.Q8_0 ? $"experts-mma-{downType}{(turing ? "-sm75" : "")}" : $"experts-tiled-{downType}";
                         if (grouped && kernel != wanted) throw new Exception($"{what}: the down product ran {kernel}, expected {wanted}");
-                        // the tensor cores multiply 16-bit floats: inputs and weights rounded to 11 bits each
-                        double tolerance = kernel.Contains("mma") ? 1e-3 : 1e-5;
+                        bool mma = kernel.Contains("mma");
+                        var (want, scale, slack) = mma ? cores : exact;
+                        double tolerance = mma ? 2e-5 : 1e-5, unrounded = 0, raw = 0, tieMax = 0, tieMean = 0;
+                        int over = 0, overAt = 0; double most = 0;
                         for (int i = 0; i < got.Length; i++)
                         {
-                            double err = Math.Abs(got[i] - expected[i]) / scale[i];
-                            if (!(err <= tolerance)) throw new Exception($"{what} ({kernel}): token {i / nEmbd}, value {i % nEmbd} is {got[i]:G7}, the reference gives {expected[i]:G7} ({err:E2} of the sum of |terms|); rows {string.Join(" ", rows)}");
-                            worst = Math.Max(worst, err);
+                            double off = Math.Abs(got[i] - want[i]), err = Math.Max(0, off - (mma ? slack[i] : 0)) / scale[i];
+                            unrounded = Math.Max(unrounded, Math.Abs(got[i] - exact.Values[i]) / exact.Scale[i]);
+                            raw = Math.Max(raw, off / scale[i]);
+                            tieMax = Math.Max(tieMax, slack[i] / scale[i]); tieMean += slack[i] / scale[i] / got.Length;
+                            if (!(err <= most)) { most = err; overAt = i; }
+                            if (!(err <= tolerance)) over++;
                         }
-                        if (run == 1) report.Add($"{gateType}/{downType} {(stored ? "store" : "resident")} {worst:E1} {kernel}");
+                        string numbers = $"{most:E1}" + (mma ? $" (with the ties {raw:E1}, for which {tieMean:E1} is allowed on average and {tieMax:E1} at most; from the exact one {unrounded:E1})" : "");
+                        if (over > 0) throw new Exception($"{what} ({kernel}): {over} of {got.Length} values are off; token {overAt / nEmbd}, value {overAt % nEmbd} is {got[overAt]:G7}, the reference gives {want[overAt]:G7}; {numbers} of the sum of |terms|; rows {string.Join(" ", rows)}");
+                        if (run == 0) report.Add($"{gateType}/{downType} {(stored ? "store" : "resident")} {numbers} {kernel}");
                     }
                 }
                 finally { await accelerator.SynchronizeAsync(); pool.Dispose(); }
