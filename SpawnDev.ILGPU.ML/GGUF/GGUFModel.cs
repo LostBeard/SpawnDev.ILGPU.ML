@@ -232,8 +232,8 @@ public class GGUFModel
 
     /// <summary>Several rows of a 2D tensor, [rows.Length * ne0], in the order asked for. Each distinct row is read once, in file order,
     /// at its exact size; over files up to <paramref name="inFlight"/> reads run at once (a random row costs a device access, not
-    /// bandwidth). Browser streams have one position: there the reads run one after another.</summary>
-    public async Task<float[]> GetTensorRowsFloat32Async(GGUFTensorInfo tensor, int[] rows, CancellationToken ct = default, int inFlight = 32)
+    /// bandwidth: 32,768 cold rows on a SATA SSD took 7-8 s one by one, 0.9 s at 32, 0.6 s at 128). Browser streams have one position: there the reads run one after another.</summary>
+    public async Task<float[]> GetTensorRowsFloat32Async(GGUFTensorInfo tensor, int[] rows, CancellationToken ct = default, int inFlight = 128)
     {
         var plan = new RowPlan(this, tensor, rows);
         if (ConcurrentReads && plan.Distinct.Length > 1)
