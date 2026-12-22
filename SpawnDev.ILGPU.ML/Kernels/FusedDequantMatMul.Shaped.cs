@@ -146,4 +146,68 @@ public partial class FusedDequantMatMul
             }
         StoreShaped(a, b, c, d, output, N, lanes, sets);
     }
+
+    // ---- 2 to 8 rows of input (several tokens a step): a unit's weights times every row before the next unit, so they come from the cache for all rows but the first ----
+    // MEASURED (RTX 2060, all Q8_0 products of Qwen4-35B-A3B's 40 blocks): 4 rows 24.8 ms, 5 rows 31.1, 8 rows 47.2; the word-wise rows kernel 42.8 / 48.9 / 66.7, one row after another 34.7 / 43.3 / 69.5.
+    private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>? _shapedRowsQ8;
+
+    /// <summary>output [M, N] = weight [N][K] x input [M, K] for 2..<see cref="RowsMax"/> rows of a Q8_0 matrix, the group laid out as for one row and each row with the bits it has
+    /// alone; false where it is off or does not apply.</summary>
+    private bool TryShapedRows(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, GGMLType type)
+    {
+        if (!ShapedRows || ForceGenericRows || type != GGMLType.Q8_0 || _accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm) return false;
+        var (lanes, sets) = ShapeOf(type, K, N, _accelerator.MaxGroupSize.X);
+        if (lanes == 0 || (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) != 0 || (((IContiguousArrayView)weight.BaseView).IndexInBytes & 3) != 0) return false;
+        _shapedRowsQ8 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>(ShapedRowsQ8Impl);
+        _shapedRowsQ8(new KernelConfig((N / 4 + sets - 1) / sets, lanes * sets), input.SubView(0, (long)M * K).BaseView.Cast<Vec4LoadMatMul.F4>(), weight.Cast<byte, int>(), output, M, K, N, lanes, sets);
+        LastRowsKernel = $"shaped-rows-{type}-{lanes}x{sets}";
+        return true;
+    }
+
+    // Every row stands behind its own condition, the second too although there always is one: without it the compiler puts the first two into one block, keeps both rows' inputs in registers and runs
+    // out of them. MEASURED (RTX 2060, 2048 -> 12288): 497 us for 2 rows then, 182 with the condition, 126 for one row. Holding the weights in registers for all rows was slower still (520).
+    private static void ShapedRowsQ8Impl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, int lanes, int sets)
+    {
+        int tid = Group.IdxX, set = tid / lanes, lane = tid - set * lanes, n0 = (Grid.IdxX * sets + set) * 4, units = K >> 6, rowI = units * 17, rowX = K >> 2;
+        float a0 = 0f, b0 = 0f, c0 = 0f, d0 = 0f, a1 = 0f, b1 = 0f, c1 = 0f, d1 = 0f, a2 = 0f, b2 = 0f, c2 = 0f, d2 = 0f, a3 = 0f, b3 = 0f, c3 = 0f, d3 = 0f, a4 = 0f, b4 = 0f, c4 = 0f, d4 = 0f, a5 = 0f, b5 = 0f, c5 = 0f, d5 = 0f, a6 = 0f, b6 = 0f, c6 = 0f, d6 = 0f, a7 = 0f, b7 = 0f, c7 = 0f, d7 = 0f;
+        if (n0 < N)
+            for (int u = lane; u < units; u += lanes)
+            {
+                int wi = n0 * rowI + u * 17, xb = u << 4;
+                { var s = Unit4Q8(x4, w, wi, rowI, xb); a0 += s.A; b0 += s.B; c0 += s.C; d0 += s.D; }
+                if (M > 1) { var s = Unit4Q8(x4, w, wi, rowI, xb + 1 * rowX); a1 += s.A; b1 += s.B; c1 += s.C; d1 += s.D; }
+                if (M > 2) { var s = Unit4Q8(x4, w, wi, rowI, xb + 2 * rowX); a2 += s.A; b2 += s.B; c2 += s.C; d2 += s.D; }
+                if (M > 3) { var s = Unit4Q8(x4, w, wi, rowI, xb + 3 * rowX); a3 += s.A; b3 += s.B; c3 += s.C; d3 += s.D; }
+                if (M > 4) { var s = Unit4Q8(x4, w, wi, rowI, xb + 4 * rowX); a4 += s.A; b4 += s.B; c4 += s.C; d4 += s.D; }
+                if (M > 5) { var s = Unit4Q8(x4, w, wi, rowI, xb + 5 * rowX); a5 += s.A; b5 += s.B; c5 += s.C; d5 += s.D; }
+                if (M > 6) { var s = Unit4Q8(x4, w, wi, rowI, xb + 6 * rowX); a6 += s.A; b6 += s.B; c6 += s.C; d6 += s.D; }
+                if (M > 7) { var s = Unit4Q8(x4, w, wi, rowI, xb + 7 * rowX); a7 += s.A; b7 += s.B; c7 += s.C; d7 += s.D; }
+            }
+        // the sums of one row after another through the shared memory of one
+        var sh = SharedMemory.Allocate<float>(ShapedMaxThreads * 4);
+        StoreRow(sh, a0, b0, c0, d0, 0, output, N, lanes, sets);
+        if (M > 1) StoreRow(sh, a1, b1, c1, d1, 1, output, N, lanes, sets);
+        if (M > 2) StoreRow(sh, a2, b2, c2, d2, 2, output, N, lanes, sets);
+        if (M > 3) StoreRow(sh, a3, b3, c3, d3, 3, output, N, lanes, sets);
+        if (M > 4) StoreRow(sh, a4, b4, c4, d4, 4, output, N, lanes, sets);
+        if (M > 5) StoreRow(sh, a5, b5, c5, d5, 5, output, N, lanes, sets);
+        if (M > 6) StoreRow(sh, a6, b6, c6, d6, 6, output, N, lanes, sets);
+        if (M > 7) StoreRow(sh, a7, b7, c7, d7, 7, output, N, lanes, sets);
+    }
+
+    // StoreShaped for row m, in the same order, so a row has the bits it has alone
+    private static void StoreRow(ArrayView<float> sh, float a, float b, float c, float d, int m, ArrayView1D<float, Stride1D.Dense> output, int N, int lanes, int sets)
+    {
+        int tid = Group.IdxX;
+        sh[4 * tid] = a; sh[4 * tid + 1] = b; sh[4 * tid + 2] = c; sh[4 * tid + 3] = d;
+        Group.Barrier();
+        int set = tid >> 2, r = tid & 3, n = (Grid.IdxX * sets + set) * 4 + r;
+        if (set < sets && n < N)
+        {
+            float o = 0f;
+            for (int i = 0; i < lanes; i++) o += sh[4 * (set * lanes + i) + r];
+            output[(long)m * N + n] = o;
+        }
+        Group.Barrier();
+    }
 }
