@@ -1189,10 +1189,10 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 900000, Category = "HeavyModel")]
     public async Task Ltx2_AttentionKernels_Benchmark() => await RunTest(async accelerator =>
     {
-        // 6144 tokens are 618 GFLOP in one launch: more than the CPU's cores do in the 120 s the Wasm backend gives a launch
+        // 6144 tokens are 618 GFLOP in one launch: more than the CPU's cores do in the 120 s the Wasm backend gives a launch; 36 launches of 512 to 896 tokens (4 to 13 GFLOP) did not end within 600 s
         bool wasm = accelerator.AcceleratorType == AcceleratorType.Wasm;
-        const int H = 32, D = 128, C = H * D; int L = wasm ? 256 : 1024;
-        int N = int.TryParse(Environment.GetEnvironmentVariable("LTX2_ATTN_TOKENS"), out var nt) ? nt : wasm ? 512 : 6144;
+        const int H = 32, D = 128, C = H * D; int L = wasm ? 32 : 1024, guide = wasm ? 32 : 384;
+        int N = int.TryParse(Environment.GetEnvironmentVariable("LTX2_ATTN_TOKENS"), out var nt) ? nt : wasm ? 64 : 6144;
         var precise = new Trellis2.DiTKernels(accelerator) { PreciseActivations = true, ExactTensorCoreAttention = false };   // the portable fp32 kernel, whatever the env says
         var fast = new Trellis2.DiTKernels(accelerator);
         if (!precise.UsesFlashAttention(D)) throw new UnsupportedTestException($"{accelerator.AcceleratorType}: no flash attention for head width {D}");
@@ -1224,7 +1224,7 @@ public abstract partial class MLTestBase
         }
         // the keyframe-guided self-attention (BiasedAttention): the video tokens + one guide frame's 384 tokens at ln 0.6, on each kernel kind
         {
-            int Ng = N + 384, split = N;
+            int Ng = N + guide, split = N;
             var tb = new float[Ng]; for (int i = split; i < Ng; i++) tb[i] = MathF.Log(0.6f);
             using var tbv = accelerator.Allocate1D(tb);
             using var qg = accelerator.Allocate1D(Rand((long)Ng * C)); using var kvg = accelerator.Allocate1D(Rand((long)Ng * 2 * C)); using var og = accelerator.Allocate1D<float>((long)Ng * C);
@@ -1239,7 +1239,7 @@ public abstract partial class MLTestBase
                 if (hostB == null) { hostB = got; tPort = t; parts.Add($"{name} {t:F1} ms ({flops / t / 1e9:F1} TFLOPS)"); }
                 else parts.Add($"{name} {t:F1} ms ({flops / t / 1e9:F1} TFLOPS, {tPort / t:F1}x; vs portable {F2_RelRms(got, hostB):E2})");
             }
-            report.Add($"biased self {Ng} x {Ng} (guide frame of 384 at ln 0.6): " + string.Join(", ", parts));
+            report.Add($"biased self {Ng} x {Ng} (guide frame of {guide} at ln 0.6): " + string.Join(", ", parts));
         }
         string line = $"{accelerator.AcceleratorType}, {H} heads x {D}: " + string.Join(" | ", report);
         Console.WriteLine("[Benchmark] Ltx2 attention kernels: " + line);

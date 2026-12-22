@@ -15,6 +15,8 @@ public partial class FusedAttentionKernel
         static abstract int Param(ArrayView1D<int, Stride1D.Dense> p, int index);
         /// <summary>The keys a query walks: <paramref name="most"/> (p[2]), where <paramref name="end"/> is the position after the call's last query.</summary>
         static abstract int Steps(int most, int end);
+        /// <summary>The steps after which the query at <paramref name="qPos"/>, and every earlier one that reads the same keys, has seen all of its keys.</summary>
+        static abstract int StepsTo(int steps, int causal, int blocks, int shift, int qPos);
         /// <summary>The listed blocks of the query at position <paramref name="qPos"/>: every complete block up to it, at most the budget.</summary>
         static abstract int Blocks(int budget, int shift, int qPos);
         /// <summary>The position of the i-th key. Past the query's last one it is a position after the query, which the causal mask drops.</summary>
@@ -29,6 +31,7 @@ public partial class FusedAttentionKernel
     {
         public static int Param(ArrayView1D<int, Stride1D.Dense> p, int index) => 0;
         public static int Steps(int most, int end) => most;
+        public static int StepsTo(int steps, int causal, int blocks, int shift, int qPos) => causal == 0 ? steps : IntrinsicMath.Min(steps, qPos + 1);
         public static int Blocks(int budget, int shift, int qPos) => 0;
         public static int Key(ArrayView1D<float, Stride1D.Dense> list, int row, int shift, int blocks, int qPos, int i) => i;
         public static int Slot(int key, int last) => key;
@@ -39,6 +42,7 @@ public partial class FusedAttentionKernel
     {
         public static int Param(ArrayView1D<int, Stride1D.Dense> p, int index) => p[index];
         public static int Steps(int most, int end) => most;
+        public static int StepsTo(int steps, int causal, int blocks, int shift, int qPos) => (blocks << shift) + ((qPos + 1) & ((1 << shift) - 1));
         public static int Blocks(int budget, int shift, int qPos) => IntrinsicMath.Min(budget, (qPos + 1) >> shift);
         public static int Key(ArrayView1D<float, Stride1D.Dense> list, int row, int shift, int blocks, int qPos, int i)
         {
@@ -60,6 +64,7 @@ public partial class FusedAttentionKernel
     {
         public static int Param(ArrayView1D<int, Stride1D.Dense> p, int index) => p[index];
         public static int Steps(int most, int end) => IntrinsicMath.Min(most, end);
+        public static int StepsTo(int steps, int causal, int blocks, int shift, int qPos) => qPos - blocks + 1;
         public static int Blocks(int budget, int shift, int qPos) => IntrinsicMath.Max(qPos - budget + 1, 0);
         public static int Key(ArrayView1D<float, Stride1D.Dense> list, int row, int shift, int blocks, int qPos, int i) => blocks + i;
         public static int Slot(int key, int last) => key;
@@ -101,7 +106,7 @@ public partial class FusedAttentionKernel
     private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int, ArrayView1D<float, Stride1D.Dense>>? _laneSplitF32ListedKernel;
 
-    /// <summary>The kernel the last attention over a key list ran on: "split", "register-f32", "register", "lanes-f32", "lanes" or "per-query" (tests).</summary>
+    /// <summary>The kernel the last attention over a key list ran on: "split", "keys", "rows", "register-f32", "register", "lanes-f32", "lanes" or "per-query" (tests).</summary>
     public string? LastListedKernel { get; private set; }
 
     /// <summary>

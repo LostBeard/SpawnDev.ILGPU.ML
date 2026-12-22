@@ -29,7 +29,7 @@ foreach (var (model, H, KvH, D, window, sinks) in new[] { ("gpt-oss", 64, 8, 64,
             using var q = acc.Allocate1D(R(rows * H * D)); using var o = acc.Allocate1D<float>(rows * H * D);
             double Time(int w, bool now)
             {
-                FusedAttentionKernel.EnableWindowKeys = FusedAttentionKernel.EnableSplitKvDecode = now;
+                FusedAttentionKernel.EnableWindowKeys = FusedAttentionKernel.EnableSplitKvDecode = FusedAttentionKernel.EnableSplitKeys = now;
                 ArrayView1D<float, Stride1D.Dense>? s = sinks > 0 ? sink.View : (ArrayView1D<float, Stride1D.Dense>?)null;
                 void Run()
                 {

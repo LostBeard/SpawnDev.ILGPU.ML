@@ -13,20 +13,24 @@ public abstract partial class MLTestBase
     // Attention over a list of key blocks (Qwen4's sparse attention): FusedAttentionKernel.KeyList.cs.
 
     /// <summary>Runs <paramref name="body"/> on each kernel this device can take for these heads: the default one, without shuffles, a thread a query, and with
-    /// <paramref name="split"/> the one that spreads a few queries' keys over many groups (CUDA; at any length here).</summary>
-    private static async Task OnEachAttentionKernel(Func<string, Task> body, bool split = false)
+    /// <paramref name="split"/> the one that spreads a few queries' keys over many groups (CUDA; at any length here), with <paramref name="keys"/> its counterpart without subgroups.</summary>
+    private static async Task OnEachAttentionKernel(Func<string, Task> body, bool split = false, bool rows = false, bool keys = false)
     {
-        int minKeys = FusedAttentionKernel.SplitKvMinKeys;
-        bool reg = FusedAttentionKernel.EnableRegisterAttention, lanes = FusedAttentionKernel.EnableLaneSplitAttention, splitKv = FusedAttentionKernel.EnableSplitKvDecode;
+        int minKeys = FusedAttentionKernel.SplitKvMinKeys, minQueries = FusedAttentionKernel.GroupRowsMinQueries, minRows = FusedAttentionKernel.GroupRowsMinRows, minSplitKeys = FusedAttentionKernel.SplitKeysMinKeys;
+        bool splitKeys = FusedAttentionKernel.EnableSplitKeys;
+        bool reg = FusedAttentionKernel.EnableRegisterAttention, lanes = FusedAttentionKernel.EnableLaneSplitAttention, splitKv = FusedAttentionKernel.EnableSplitKvDecode, groupRows = FusedAttentionKernel.EnableGroupRows;
         try
         {
+            FusedAttentionKernel.EnableGroupRows = FusedAttentionKernel.EnableSplitKeys = false;
             if (split) { FusedAttentionKernel.EnableSplitKvDecode = true; FusedAttentionKernel.SplitKvMinKeys = 1; await body("split"); }
             FusedAttentionKernel.EnableSplitKvDecode = false;   // its sums run in another order: not the dense counterpart of any of these
+            if (rows) { FusedAttentionKernel.EnableGroupRows = true; FusedAttentionKernel.GroupRowsMinQueries = FusedAttentionKernel.GroupRowsMinRows = 1; await body("rows"); FusedAttentionKernel.EnableGroupRows = false; }
+            if (keys) { FusedAttentionKernel.EnableSplitKeys = true; FusedAttentionKernel.SplitKeysMinKeys = 1; await body("keys"); FusedAttentionKernel.EnableSplitKeys = false; }
             await body("default");
             FusedAttentionKernel.EnableRegisterAttention = false; await body("no shuffles");
             FusedAttentionKernel.EnableLaneSplitAttention = false; await body("a thread a query");
         }
-        finally { FusedAttentionKernel.EnableRegisterAttention = reg; FusedAttentionKernel.EnableLaneSplitAttention = lanes; FusedAttentionKernel.EnableSplitKvDecode = splitKv; FusedAttentionKernel.SplitKvMinKeys = minKeys; }
+        finally { FusedAttentionKernel.EnableSplitKeys = splitKeys; FusedAttentionKernel.SplitKeysMinKeys = minSplitKeys; FusedAttentionKernel.EnableRegisterAttention = reg; FusedAttentionKernel.EnableLaneSplitAttention = lanes; FusedAttentionKernel.EnableSplitKvDecode = splitKv; FusedAttentionKernel.SplitKvMinKeys = minKeys; FusedAttentionKernel.EnableGroupRows = groupRows; FusedAttentionKernel.GroupRowsMinQueries = minQueries; FusedAttentionKernel.GroupRowsMinRows = minRows; }
     }
 
     /// <summary>One attention step over given lists against numpy (test-models/qsa-attention, float64): every tail length, fewer blocks than the budget, exactly the budget, more.
@@ -75,7 +79,7 @@ public abstract partial class MLTestBase
         using var kLow = accelerator.Allocate1D(k.Select(x => (BFloat16)x).ToArray()); using var vLow = accelerator.Allocate1D(v.Select(x => (BFloat16)x).ToArray());
         using var qb = accelerator.Allocate1D(q); using var qAllB = accelerator.Allocate1D(qAll); using var listAllB = accelerator.Allocate1D(listAll);
         using var outAll = accelerator.Allocate1D<float>(T * row); using var outOne = accelerator.Allocate1D<float>(row);
-        var lines = new List<string>(); double worst = 0; long splitWas = 0;
+        var lines = new List<string>(); double worst = 0; long splitWas = 0, keysWas = 0;
 
         double Error(float[] got, int at, int i)
         {
@@ -112,9 +116,10 @@ public abstract partial class MLTestBase
                 for (int i = 0; i < positions.Length; i++) all = Math.Max(all, Error(got, positions[i] * row, i));
                 worst = Math.Max(worst, Math.Max(one, all));
                 if (kernels == "split" && fa.SplitKvCalls != (splitWas += positions.Length)) throw new Exception($"{fa.SplitKvCalls} of {splitWas} single queries ran on the split kernels");
-                lines.Add($"{(kernels == "split" ? "split, then " : "")}{fa.LastListedKernel} {store}: {one:E1} / {all:E1}");
+                if (kernels == "keys" && fa.SplitKeysCalls != (keysWas += store == "f32 off by 4 bytes" ? 0 : positions.Length)) throw new Exception($"{store}: {fa.SplitKeysCalls} of {keysWas} single queries ran on the split kernels without subgroups");
+                lines.Add($"{(kernels is "split" or "keys" ? kernels + ", then " : "")}{fa.LastListedKernel} {store}: {one:E1} / {all:E1}");
             }
-        }, split: accelerator.AcceleratorType == AcceleratorType.Cuda);
+        }, split: accelerator.AcceleratorType == AcceleratorType.Cuda, rows: accelerator.AcceleratorType == AcceleratorType.Cuda, keys: accelerator.AcceleratorType is AcceleratorType.WebGPU or AcceleratorType.OpenCL or AcceleratorType.Cuda);
 
         // Through the operator, as the graph runs it: once on the cache's store, once without a cache
         using (var registry = new OperatorRegistry(accelerator))
@@ -204,8 +209,11 @@ public abstract partial class MLTestBase
                 using var l = accelerator.Allocate1D(list); using var sink = accelerator.Allocate1D(R(Math.Max(1, sinks)));
                 using var dense = accelerator.Allocate1D<float>(H * seqQ * D); using var listed = accelerator.Allocate1D<float>(H * seqQ * D);
                 ArrayView1D<float, Stride1D.Dense>? sinkView = sinks > 0 ? sink.View : (ArrayView1D<float, Stride1D.Dense>?)null;
+                long start = fa.SplitKeysCalls;
                 fa.ForwardStrided<float>(q.View, k.View, v.View, dense.View, H, KvH, seqQ, seqKV, D, true, int.MaxValue, kvOffset, 0f, maxSeq * D, sinkView, sinks, seqMajor, seqMajor, seqMajor);
+                long denseRan = fa.SplitKeysCalls - start;
                 fa.ForwardStrided<float>(q.View, k.View, v.View, listed.View, H, KvH, seqQ, seqKV, D, true, int.MaxValue, kvOffset, 0f, maxSeq * D, sinkView, sinks, seqMajor, seqMajor, seqMajor, l.View, budget, block);
+                if (fa.SplitKeysCalls - start != 2 * denseRan) throw new Exception($"{kernels}, {H} / {KvH} heads of {D}, {seqQ} queries: dense and listed attention ran on different kernels, so their bits cannot be compared");
                 await accelerator.SynchronizeAsync();
                 var a = await dense.View.CopyToHostAsync(); var b2 = await listed.View.CopyToHostAsync();
                 if (a.All(x => x == 0f)) throw new Exception($"{kernels}, {H} heads of {D}: dense attention gave only zeros");
@@ -214,7 +222,7 @@ public abstract partial class MLTestBase
                         throw new Exception($"{fa.LastListedKernel}, {H} / {KvH} heads of {D}, {seqQ} queries over {seqKV} keys: value {i} is {b2[i]:R} with every block listed and {a[i]:R} dense");
                 ran.Add(fa.LastListedKernel!); compared += a.Length;
             }
-        });
+        }, rows: accelerator.AcceleratorType == AcceleratorType.Cuda, keys: accelerator.AcceleratorType is AcceleratorType.WebGPU or AcceleratorType.OpenCL or AcceleratorType.Cuda);
         // Nonsense in the list (a NaN upstream) may give a wrong answer, but never reads outside the store: every kernel runs on it, then the device still works
         await OnEachAttentionKernel(async kernels =>
         {
@@ -224,9 +232,13 @@ public abstract partial class MLTestBase
             void Run(ArrayView1D<float, Stride1D.Dense>? list) => fa.ForwardStrided<float>(q.View, k.View, v.View, o.View, H, H, T, T, D, true, int.MaxValue, 0, 0f, T * D, null, 0, true, true, true, list, budget, block);
             Run(null); await accelerator.SynchronizeAsync(); var before = await o.View.CopyToHostAsync();
             Run(bad.View); await accelerator.SynchronizeAsync();
+            long few = fa.SplitKeysCalls;
+            fa.ForwardStrided<float>(q.View, k.View, v.View, o.View, H, H, 2, T, D, true, int.MaxValue, T - 2, 0f, T * D, null, 0, true, true, true, bad.View, budget, block);   // a decode step's few queries
+            await accelerator.SynchronizeAsync();
+            if (fa.SplitKeysCalls - few != (kernels == "keys" ? 1 : 0)) throw new Exception($"{kernels}: two queries over a nonsense list ran {fa.SplitKeysCalls - few} times on the split kernels without subgroups");
             Run(null); await accelerator.SynchronizeAsync(); var after = await o.View.CopyToHostAsync();
             if (!before.AsSpan().SequenceEqual(after)) throw new Exception($"{kernels}: dense attention differs after a run over a nonsense list");
-        });
+        }, rows: accelerator.AcceleratorType == AcceleratorType.Cuda, keys: accelerator.AcceleratorType is AcceleratorType.WebGPU or AcceleratorType.OpenCL or AcceleratorType.Cuda);
         // A list the kernel cannot honour is refused, not attended some other way
         using var small = accelerator.Allocate1D<float>(64 * 4);
         foreach (var (causal, budget, block, why) in new[] { (false, 2, 4, "not causal"), (true, 2, 3, "a block size of 3"), (true, 9, 4, "a list too short"), (true, 0, 4, "a budget of 0") })

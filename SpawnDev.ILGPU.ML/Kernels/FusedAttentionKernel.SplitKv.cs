@@ -8,12 +8,13 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 // Split-KV decode attention (flash-decoding). A decode step has ONE query per head. The grouped kernel gives each head a single 64-thread block that walks the whole context, so a
 // 3,165-token context used 32 blocks and took 0.53 ms per layer where the bandwidth floor is ~0.03 ms (MEASURED 2026-10-16, RTX 4070, bfloat16 KV). Here the keys are cut into chunks of
 // SkChunk: one block per (kv head, chunk) scores its 128 keys (every query row of the kv group at once), softmaxes them, accumulates V and writes (max, sum, accumulator); a second small
-// kernel merges the chunks of each query with the usual log-sum-exp rescale. CUDA, heads of 128 or 256, a few queries over at least SplitKvMinKeys keys.
+// kernel merges the chunks of each query with the usual log-sum-exp rescale. CUDA, heads of 64, 128 or 256, a few queries over at least SplitKvMinKeys keys.
 //
 // Heads of 256 and key lists (2026-12-22, Qwen4: 16 query heads of 256 on 2 K/V heads): the register kernel gives a decode step 8 warps that walk 2,051 keys one after another, 1.73 ms a
 // block (MEASURED by Lore, RTX 2060, fp32 KV) where reading the 8.4 MB takes 0.025. A block holds half as many query rows of twice the width: the same shared memory and registers.
 //
-// Sinks (2026-12-22): a sink is one more score of the query, without a value: it joins where the chunks are merged.
+// Heads of 64 and sinks (2026-12-22, gpt-oss: 64 query heads of 64 on 8 K/V heads): 1.60 ms a block after 2,500 tokens on the register kernel (MEASURED by Lore, RTX 2060, bf16 KV), 0.17
+// after 100. A block of 64 threads: a lane reads two of a key's 64 dims. The sink is one more score of the query, without a value: it joins where the chunks are merged.
 public partial class FusedAttentionKernel
 {
     /// <summary>Decode steps spread their keys over many blocks (CUDA). GGUF_ATTN_SPLITKV=0 turns it off (the A/B).</summary>
@@ -40,9 +41,14 @@ public partial class FusedAttentionKernel
         static abstract int Passes();
         /// <summary>Keys a warp scores: the chunk over the block's warps.</summary>
         static abstract int WarpKeys();
+        /// <summary>The row whose score a lane holds after the rows were traded (FusedAttentionKernel.GroupRows.cs), whether it is the first of the lanes that hold it, and the sum over those.</summary>
+        static abstract int RowOf(int lane);
+        static abstract bool Leads(int lane);
+        static abstract float SumRest(float x);
     }
-    private struct Split128 : ISplitShape { public static int Dim() => 128; public static int Rows() => 16; public static int LaneDims() => 4; public static int Pass() => 128; public static int Passes() => 1; public static int WarpKeys() => 32; }
-    private struct Split256 : ISplitShape { public static int Dim() => 256; public static int Rows() => 8; public static int LaneDims() => 4; public static int Pass() => 128; public static int Passes() => 2; public static int WarpKeys() => 32; }
+    private struct Split64 : ISplitShape { public static int RowOf(int lane) => lane >> 1; public static bool Leads(int lane) => (lane & 1) == 0; public static float SumRest(float x) => x + Warp.ShuffleXor(x, 1); public static int Dim() => 64; public static int Rows() => 16; public static int LaneDims() => 2; public static int Pass() => 64; public static int Passes() => 1; public static int WarpKeys() => 64; }
+    private struct Split128 : ISplitShape { public static int RowOf(int lane) => lane >> 1; public static bool Leads(int lane) => (lane & 1) == 0; public static float SumRest(float x) => x + Warp.ShuffleXor(x, 1); public static int Dim() => 128; public static int Rows() => 16; public static int LaneDims() => 4; public static int Pass() => 128; public static int Passes() => 1; public static int WarpKeys() => 32; }
+    private struct Split256 : ISplitShape { public static int RowOf(int lane) => lane >> 2; public static bool Leads(int lane) => (lane & 3) == 0; public static float SumRest(float x) { x += Warp.ShuffleXor(x, 2); return x + Warp.ShuffleXor(x, 1); } public static int Dim() => 256; public static int Rows() => 8; public static int LaneDims() => 4; public static int Pass() => 128; public static int Passes() => 2; public static int WarpKeys() => 32; }
 
     private readonly Dictionary<(Type Value, Type Shape, Type Keys), object> _splitKernels = new();
     private readonly Dictionary<(Type Shape, Type Keys), Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>> _splitCombine = new();
@@ -66,7 +72,7 @@ public partial class FusedAttentionKernel
     private bool ServesSplitKv(int headDim, int seqQ, int rowsPerQuery, int keys, bool ownKeys)
     {
         if (!EnableSplitKvDecode || _accelerator.AcceleratorType != AcceleratorType.Cuda || keys < SplitKvMinKeys) return false;
-        int maxRows = headDim switch { 128 => Split128.Rows(), 256 => Split256.Rows(), _ => 0 };
+        int maxRows = headDim switch { 64 => Split64.Rows(), 128 => Split128.Rows(), 256 => Split256.Rows(), _ => 0 };
         return ownKeys ? seqQ <= SkListQueries && rowsPerQuery <= maxRows : (long)seqQ * rowsPerQuery <= maxRows;
     }
 
@@ -74,7 +80,7 @@ public partial class FusedAttentionKernel
         ArrayView1D<float, Stride1D.Dense> sinks, ArrayView1D<int, Stride1D.Dense> p, ArrayView1D<float, Stride1D.Dense>? list, bool windowed, int nHeads, int kvHeads, int seqQ, int headDim, int chunks)
         where T : unmanaged, INumber<T>
     {
-        if (headDim == 128) Shape<Split128>(); else Shape<Split256>();
+        if (headDim == 64) Shape<Split64>(); else if (headDim == 128) Shape<Split128>(); else Shape<Split256>();
         SplitKvCalls++;
 
         void Shape<TShape>() where TShape : struct, ISplitShape
@@ -173,8 +179,8 @@ public partial class FusedAttentionKernel
         }
         Group.Barrier();
 
-        // Scores. A warp takes one key at a time and its 32 lanes read 128 of the key's dims together (4 each: one coalesced row), dot them with the query rows they hold
-        // in registers, and add the lanes up with butterfly shuffles; lane r then keeps row r's score. 4 warps x 32 keys = the chunk's 128 keys. (shfl.sync: every thread of the warp takes part, so what
+        // Scores. A warp takes one key at a time and its 32 lanes read 128 of the key's dims together (4 each: one coalesced row; a head of 64: 2 each), dot them with the query rows they hold
+        // in registers, and add the lanes up with butterfly shuffles; lane r then keeps row r's score. 4 warps x 32 keys (2 x 64) = the chunk's 128 keys. (shfl.sync: every thread of the warp takes part, so what
         // surrounds the shuffles may depend on the block and the warp, never on the lane.)
         int lane = tid % 32, warp = tid / 32;
         var qr = new float[SkFloats / 32];

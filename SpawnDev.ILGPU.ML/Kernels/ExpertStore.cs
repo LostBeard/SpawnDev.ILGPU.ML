@@ -178,7 +178,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         else if (_acc.TryGetFreeMemory(out long free)) bytes = free - Reserve;
         else throw new InvalidOperationException("the device no longer reports its free memory");
         Open(bytes, _atOnce);
-        Console.WriteLine($"[ExpertStore] {Slots} of {Blocks * Experts} experts on the device ({DeviceBytes >> 20} MB, {SlotBytes} bytes a slot); all of them in {HostBytes >> 20} MB of host memory, {PageLockedBytes >> 20} MB page-locked");
+        Console.WriteLine($"[ExpertStore] {Slots} of {Blocks * Experts} experts on the device ({DeviceBytes >> 20} MB, {SlotBytes} bytes a slot); all of them in {HostBytes >> 20} MB of host memory, {PageLockedBytes >> 20} MB page-locked{(_ring == null ? "" : $", the others through a page-locked ring of {_ring.Bytes >> 20} MB")}");
     }
 
     /// <summary>Declares one of <paramref name="block"/>'s expert tensors: <see cref="Experts"/> x <paramref name="bytesPerExpert"/> bytes, expert after expert.</summary>
@@ -220,10 +220,25 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     /// <summary>A/B and tests: this store's host memory stays pageable, as after a refusal. Set before the first tensor is filled.</summary>
     internal bool Pageable { set => _lockRefused = value; }
 
+    private const int RingSlots = 8;
+    private UploadRing? _ring;                        // CUDA: the way to the device for blocks that are not page-locked
+    private bool _ringTried = Environment.GetEnvironmentVariable("GGUF_MOE_RING") == "0";
+    /// <summary>A/B and tests: experts in pageable memory are left to the driver's own copy, as with GGUF_MOE_RING=0. Set before the first tensor is filled.</summary>
+    internal bool DriverCopies { set => _ringTried = value; }
+    /// <summary>Bytes uploaded from pageable memory through a page-locked ring (<see cref="UploadRing"/>).</summary>
+    public long RingBytes { get; private set; }
+
     private void AllocateHost(HostBlock h, int block)
     {
         long bytes = h.ExpertBytes * Experts;
         if (bytes > Array.MaxLength) throw new NotSupportedException($"block {block}'s experts are {bytes} bytes; one block is one host array (at most {Array.MaxLength})");
+        // before the first block: once Windows has refused to lock more, it refuses the ring too. Whether a block will need it is known only when all are filled (Open)
+        if (!_ringTried && _acc is CudaAccelerator cuda)
+        {
+            _ringTried = true;
+            try { _ring = new UploadRing(cuda, checked((int)_host.Max(b => b.ExpertBytes)), RingSlots); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { Console.WriteLine($"[ExpertStore] no page-locked ring ({ex.Message}): the driver copies what is in pageable memory"); }
+        }
         if (_acc.AcceleratorType == AcceleratorType.Cuda && !_lockRefused)
         {
             try
@@ -253,6 +268,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         long slots = Math.Min(deviceBytes / SlotBytes, (long)Blocks * Experts);
         if (slots < minSlots)
             throw new InvalidOperationException($"{deviceBytes >> 20} MB of device memory holds {slots} experts of {SlotBytes} bytes; a step needs {minSlots}");
+        if (_ring != null && _host.All(h => h.Lock != null || h.ExpertBytes == 0)) { _ring.Dispose(); _ring = null; }      // never used
         _pool = _acc.Allocate1D<byte>(slots * SlotBytes);
         _policy = new ExpertSlotPolicy(Blocks, Experts, (int)slots, _halfLife);
         _atOnce = minSlots;
@@ -282,8 +298,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
             for (; done < n; done++)
             {
                 if (!_missed[done]) continue;
-                _pool!.View.SubView(_slots[done] * SlotBytes, h.ExpertBytes).BaseView.CopyFromCPUUnsafeAsync(ref h.Bytes[experts[done] * h.ExpertBytes], h.ExpertBytes);
-                UploadedBytes += h.ExpertBytes;
+                Upload(null, h, experts[done], _slots[done], 0, h.ExpertBytes);
             }
         }
         catch
@@ -292,6 +307,20 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
             for (int i = done; i < n; i++) if (_missed[i]) policy.Forget(block, experts[i]);
             throw;
         }
+    }
+
+    // Queues the upload of an expert's bytes [from, from + bytes) to its slot, on the default stream (null) or another one
+    private void Upload(CudaStream? stream, HostBlock h, int expert, int slot, long from, long bytes)
+    {
+        var to = _pool!.View.SubView(slot * SlotBytes + from, bytes).BaseView; long at = expert * h.ExpertBytes + from;
+        if (h.Lock == null && _ring != null)
+        {
+            _ring.Upload(stream ?? (CudaStream)_acc.DefaultStream, h.Bytes.AsSpan((int)at, (int)bytes), to);
+            RingBytes += bytes;
+        }
+        else if (stream != null) to.CopyFromCPUUnsafeAsync(stream, ref h.Bytes[at], bytes);
+        else to.CopyFromCPUUnsafeAsync(ref h.Bytes[at], bytes);
+        UploadedBytes += bytes;
     }
 
     // ---- a decode step's misses on a second stream, while the default stream computes (CUDA) ----
@@ -305,7 +334,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     private int _openBlock = -1;                      // a step between TryAdmitBeside and JoinLastPart; its slots and misses are in _slots and _missed
     private int[] _openExperts = Array.Empty<int>();
     private int _openCount;
-    private bool _firstPartSent;
+    private bool _firstPartSent, _lastPartSent;
     private bool[] _late = Array.Empty<bool>();       // the open step's experts that kernels must wait for: its misses, and what a prompt sent ahead and nothing waited for yet
     private readonly List<int> _arriving = new();     // the slots of the latter
     private readonly HashSet<int> _unasked = new();   // slots filled ahead for a prompt whose expert no part has asked for (the count SentAheadUsed)
@@ -345,7 +374,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         }
         _unasked.Clear();
         _openBlock = misses > 0 ? block : -1;         // from here on an exception must not leave its misses marked as resident
-        _firstPartSent = misses == 0;
+        _firstPartSent = _lastPartSent = misses == 0;
         _side ??= (CudaStream)_acc.CreateStream();
         if (misses > 0) _side.WaitFor(main);          // whoever gave up a slot is read by no kernel launched after this
         if (lates == 0) return false;
@@ -362,13 +391,14 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         if (_openBlock < 0) throw new InvalidOperationException("no step is open (TryAdmitBeside returned false)");
         if (!_firstPartSent) SendFirstPart();
         JoinSide();
-        Send(_host[_openBlock].LastOffset, _host[_openBlock].ExpertBytes);
+        if (_host[_openBlock].Lock != null) SendLastPart();     // costs the host nothing. From pageable memory the host copies: the caller launches first what needs the first part only
     }
 
     /// <summary>Kernels launched on the default stream from now on see all of the step's experts.</summary>
     public void JoinLastPart()
     {
         if (_openBlock < 0) throw new InvalidOperationException("no step is open (TryAdmitBeside returned false)");
+        if (!_lastPartSent) SendLastPart();
         JoinSide();
         _openBlock = -1;
     }
@@ -379,8 +409,11 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     /// <summary>Experts a prompt uploaded before their block asked for them (<see cref="EndPrompt"/>), and how many of them it, or the decode step after it, then needed.</summary>
     public long SentAhead { get; private set; }
     public long SentAheadUsed { get; private set; }
+    /// <summary>Blocks that a prompt passed with all of its parts, up to the last one's <see cref="EndPrompt"/>: only then may the block's experts be evicted again.</summary>
+    public long BlocksWalked { get; private set; }
 
     private void SendFirstPart() { Send(0, _host[_openBlock].LastOffset); _firstPartSent = true; }
+    private void SendLastPart() { Send(_host[_openBlock].LastOffset, _host[_openBlock].ExpertBytes); _lastPartSent = true; }
 
     // bytes [from, to) of every missing expert of the open step
     private void Send(long from, long to)
@@ -388,9 +421,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         var h = _host[_openBlock];
         for (int i = 0; i < _openCount; i++)
         {
-            if (!_missed[i]) continue;
-            _pool!.View.SubView(_slots[i] * SlotBytes + from, to - from).BaseView.CopyFromCPUUnsafeAsync(_side!, ref h.Bytes[_openExperts[i] * h.ExpertBytes + from], to - from);
-            UploadedBytes += to - from;
+            if (_missed[i]) Upload(_side!, h, _openExperts[i], _slots[i], from, to - from);
         }
     }
 
@@ -480,9 +511,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         for (; _promptSent < count; _promptSent++)
         {
             if (!_missed[_promptSent]) { wait |= _arriving.Contains(_slots[_promptSent]); continue; }
-            var to = _pool!.View.SubView(_slots[_promptSent] * SlotBytes, h.ExpertBytes).BaseView; ref byte from = ref h.Bytes[_openExperts[_promptSent] * h.ExpertBytes];
-            if (beside) to.CopyFromCPUUnsafeAsync(_side!, ref from, h.ExpertBytes); else to.CopyFromCPUUnsafeAsync(ref from, h.ExpertBytes);
-            UploadedBytes += h.ExpertBytes; wait = true;
+            Upload(beside ? _side : null, h, _openExperts[_promptSent], _slots[_promptSent], 0, h.ExpertBytes); wait = true;
         }
         if (beside && wait) { Mark?.Invoke("wait", _promptBlock); JoinSide(); }
         Mark?.Invoke("waited", _promptBlock);
@@ -506,7 +535,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
             if (next >= 0) SendRest(next);
             Mark?.Invoke("waited", block);
         }
-        if (last) _policy!.EndPrompt();
+        if (last) { _policy!.EndPrompt(); BlocksWalked++; }
         _promptBlock = -1;
     }
 
@@ -529,8 +558,8 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         {
             for (; done < chosen.Length; done++)
             {
-                _pool!.View.SubView(slots[done] * SlotBytes, h.ExpertBytes).BaseView.CopyFromCPUUnsafeAsync(_side!, ref h.Bytes[chosen[done] * h.ExpertBytes], h.ExpertBytes);
-                _arriving.Add(slots[done]); _unasked.Add(slots[done]); UploadedBytes += h.ExpertBytes; SentAhead++;
+                Upload(_side!, h, chosen[done], slots[done], 0, h.ExpertBytes);
+                _arriving.Add(slots[done]); _unasked.Add(slots[done]); SentAhead++;
             }
         }
         catch
@@ -582,7 +611,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         _disposed = true;
         // desktop: a queued upload still reads the host blocks released below (the browser backends take the bytes when the copy is called)
         if (_acc.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.WebGL or AcceleratorType.Wasm)) _acc.Synchronize();
-        _side?.Synchronize(); _side?.Dispose(); _side = null;
+        _side?.Synchronize(); _ring?.Dispose(); _ring = null; _side?.Dispose(); _side = null;
         _pool?.Dispose(); _pool = null;
         foreach (var h in _host) { h.Lock?.Dispose(); h.Lock = null; h.Bytes = Array.Empty<byte>(); }
     }

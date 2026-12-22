@@ -339,10 +339,14 @@ public partial class FusedAttentionKernel : IDisposable
         };
 
         if (keyBlocks is { } listView) paramsData = ListedParams(paramsData, listView.Length, keyBudget, keyBlockSize);
-        bool windowed = keyBlocks == null && WalksWindow(causal, effWindow, kvOffset, seqQ, seqKV, K.Length / ((long)kvHeads * headDim));
+        long storeKeys = K.Length / ((long)kvHeads * headDim);
+        bool windowed = keyBlocks == null && WalksWindow(causal, effWindow, kvOffset, seqQ, seqKV, storeKeys);
         int end = kvOffset + seqQ, walked = windowed ? WindowKeys.Steps(effWindow, end) : seqKV;
         if (windowed) { paramsData = WindowParams(paramsData, walked); WindowedCalls++; }
         int steps = paramsData[2];   // the keys a query's loop walks at most
+        bool ownKeys = keyBlocks.HasValue || windowed;
+        int splitKeys = SplitKeysChunks(Q, K, V, headDim, kvRowStride, seqQ, nHeads / kvHeads, windowed ? walked : steps, ownKeys ? steps : storeKeys, ownKeys);
+        if (splitKeys > 0) paramsData[14] = splitKeys;
 
         var paramsView = RentParamsSlot(paramsData);
 
@@ -350,9 +354,22 @@ public partial class FusedAttentionKernel : IDisposable
         var sinksView = sinks ?? _dummySinks.View;
 
         // Split-KV decode attention (flash-decoding): a few queries over a long context, spread across many blocks (FusedAttentionKernel.SplitKv.cs).
-        if (ServesSplitKv(headDim, seqQ, nHeads / kvHeads, windowed ? walked : steps, keyBlocks.HasValue || windowed))
+        if (splitKeys == 0 && ServesSplitKv(headDim, seqQ, nHeads / kvHeads, windowed ? walked : steps, ownKeys))
         {
             DispatchSplitKv(Q, K, V, output, sinksView, paramsView, keyBlocks, windowed, nHeads, kvHeads, seqQ, headDim, paramsData[14]);
+            return;
+        }
+
+        // The same with a thread a key, no subgroups, on every GPU backend but WebGL (FusedAttentionKernel.SplitKeys.cs)
+        if (splitKeys > 0)
+        {
+            DispatchSplitKeys(Q, K, V, output, sinksView, paramsView, keyBlocks, windowed, nHeads, kvHeads, seqQ, headDim, splitKeys);
+            return;
+        }
+
+        if (ServesGroupRows(headDim, seqQ, nHeads / kvHeads, ownKeys))
+        {
+            DispatchGroupRows(Q, K, V, output, sinksView, paramsView, keyBlocks, windowed, nHeads, kvHeads, seqQ, headDim);
             return;
         }
 
