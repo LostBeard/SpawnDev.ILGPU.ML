@@ -15,6 +15,18 @@ public class GGUFModel
     public long DataStartOffset { get; set; }
     public byte[] RawData { get; set; } = Array.Empty<byte>();
 
+    /// <summary>How many files this header was read from: more than 1 for a split model parsed from a <see cref="GGUFSplitStream"/>.</summary>
+    public int FileCount { get; internal set; } = 1;
+
+    /// <summary>Throws when this is the header of one file of a split model: its tensors are only part of the weights.</summary>
+    internal void RequireAllFiles()
+    {
+        long count = GetMetadataInt("split.count", 1);
+        if (count > FileCount)
+            throw new InvalidDataException($"This GGUF is file {GetMetadataInt("split.no", 0) + 1} of {count} of a split model. Load it by path "
+                + "(CreateFromGGUFFileAsync finds the other files next to it) or combine its files with GGUFSplitStream.Create / OpenAsync.");
+    }
+
     /// <summary>
     /// Streaming-load source. When set (and <see cref="RawData"/> is empty), small F32/F16 tensors are read
     /// on demand by seeking this stream instead of indexing a multi-GB in-memory <see cref="RawData"/> byte[]
@@ -40,15 +52,64 @@ public class GGUFModel
             return (hit, 0);
         if (SourceStream == null) return (RawData, (int)absOffset);
         var buf = new byte[byteCount];
-        SourceStream.Seek(absOffset, SeekOrigin.Begin);
-        int got = 0;
-        while (got < byteCount)
-        {
-            int n = SourceStream.Read(buf, got, byteCount - got);
-            if (n == 0) throw new EndOfStreamException($"GGUF stream ended {byteCount - got} bytes short at offset {absOffset}.");
-            got += n;
-        }
+        ReadSource(absOffset, buf);
         return (buf, 0);
+    }
+
+    /// <summary>Fill <paramref name="dst"/> from absolute offset <paramref name="offset"/> of the source. Over files this is a positional
+    /// read (no shared seek position): any number may run at once. Over any other stream it seeks: one at a time.</summary>
+    internal void ReadSource(long offset, Span<byte> dst)
+    {
+        if (SourceStream == null) { RawData.AsSpan(checked((int)offset), dst.Length).CopyTo(dst); return; }
+        var file = FileAt(ref offset);
+        if (file == null) SourceStream.Seek(offset, SeekOrigin.Begin);
+        while (dst.Length > 0)
+        {
+            int n = file != null ? RandomAccess.Read(file, dst, offset) : SourceStream.Read(dst);
+            if (n == 0) throw new EndOfStreamException($"GGUF stream ended {dst.Length} bytes short at offset {offset}.");
+            offset += n; dst = dst[n..];
+        }
+    }
+
+    /// <summary>Async twin of <see cref="ReadSource"/>: browser streams are async-only.</summary>
+    internal async ValueTask ReadSourceAsync(long offset, Memory<byte> dst, CancellationToken ct = default)
+    {
+        if (SourceStream == null) { RawData.AsMemory(checked((int)offset), dst.Length).CopyTo(dst); return; }
+        var file = FileAt(ref offset);
+        if (file == null) SourceStream.Seek(offset, SeekOrigin.Begin);
+        while (dst.Length > 0)
+        {
+            int n = file != null ? await RandomAccess.ReadAsync(file, dst, offset, ct).ConfigureAwait(false) : await SourceStream.ReadAsync(dst, ct).ConfigureAwait(false);
+            if (n == 0) throw new EndOfStreamException($"GGUF stream ended {dst.Length} bytes short at offset {offset}.");
+            offset += n; dst = dst[n..];
+        }
+    }
+
+    /// <summary>The file behind the source at <paramref name="offset"/> (which becomes the offset in that file), or null when the source is not
+    /// made of files.</summary>
+    private Microsoft.Win32.SafeHandles.SafeFileHandle? FileAt(ref long offset)
+    {
+        if (SourceStream is FileStream one) return one.SafeFileHandle;
+        if (SourceStream is GGUFSplitStream split)
+        {
+            var (part, partOffset, _) = split.Locate(offset);
+            if (part >= 0 && split.Parts[part] is FileStream f) { offset = partOffset; return f.SafeFileHandle; }
+        }
+        return null;
+    }
+
+    /// <summary>True when reads at different offsets may run at the same time (memory or files).</summary>
+    internal bool ConcurrentReads => SourceStream is null or FileStream || SourceStream is GGUFSplitStream split && split.Parts.All(p => p is FileStream);
+
+    /// <summary>
+    /// The raw bytes of tensor <paramref name="name"/> as a stream: position 0 is the tensor's first byte, its length the
+    /// tensor's size, whichever file of a split model holds it. The model's source must stay open while it is read. Over
+    /// files, streams of different tensors may be read at the same time; over any other source one read at a time.
+    /// </summary>
+    public Stream OpenTensorStream(string name)
+    {
+        var t = Array.Find(Tensors, x => x.Name == name) ?? throw new KeyNotFoundException($"The GGUF model has no tensor '{name}'.");
+        return GGUFTensorStream.Create(this, GetTensorDataOffset(t), GGMLTypes.TypeSize(t.Type, GetTensorElementCount(t)));
     }
 
     /// <summary>Async twin of <see cref="SourceBytes"/> for browser streams (TorrentReadStream etc. are
@@ -57,14 +118,7 @@ public class GGUFModel
     {
         if (SourceStream == null) return (RawData, (int)absOffset);
         var buf = new byte[byteCount];
-        SourceStream.Seek(absOffset, SeekOrigin.Begin);
-        int got = 0;
-        while (got < byteCount)
-        {
-            int n = await SourceStream.ReadAsync(buf.AsMemory(got, byteCount - got));
-            if (n == 0) throw new EndOfStreamException($"GGUF stream ended {byteCount - got} bytes short at offset {absOffset}.");
-            got += n;
-        }
+        await ReadSourceAsync(absOffset, buf).ConfigureAwait(false);
         return (buf, 0);
     }
 
@@ -172,22 +226,79 @@ public class GGUFModel
         int rowLen = (int)tensor.Dimensions[0];
         if (rowLen <= 0) return null;
         long rowBytes = GGMLTypes.TypeSize(tensor.Type, rowLen);
-        long absOffset = GetTensorDataOffset(tensor) + (long)rowIndex * rowBytes;
-        var (buf, b) = await SourceBytesAsync(absOffset, (int)rowBytes);
-        return tensor.Type switch
-        {
-            GGMLType.F32 => RowF32(buf, b, rowLen),
-            GGMLType.F16 => RowF16(buf, b, rowLen),
-            GGMLType.BF16 => RowBF16(buf, b, rowLen),
-            GGMLType.Q6_K => RowQ6_K(buf, b, rowLen),
-            GGMLType.Q8_0 => RowQ8_0(buf, b, rowLen),
-            GGMLType.MXFP4 => RowMXFP4(buf, b, rowLen),
-            GGMLType.IQ4_NL => RowIQ4_NL(buf, b, rowLen),
-            _ => throw new NotSupportedException(
-                $"GetTensorRowFloat32Async: per-row dequant not implemented for {tensor.Type} (tensor '{tensor.Name}'). " +
-                $"Supported: F32, F16, BF16, Q6_K, Q8_0, MXFP4, IQ4_NL.")
-        };
+        var (buf, b) = await SourceBytesAsync(GetTensorDataOffset(tensor) + (long)rowIndex * rowBytes, (int)rowBytes).ConfigureAwait(false);
+        return DecodeRow(tensor, buf, b, rowLen);
     }
+
+    /// <summary>Several rows of a 2D tensor, [rows.Length * ne0], in the order asked for. Each distinct row is read once, in file order,
+    /// at its exact size; over files up to <paramref name="inFlight"/> reads run at once (a random row costs a device access, not
+    /// bandwidth). Browser streams have one position: there the reads run one after another.</summary>
+    public async Task<float[]> GetTensorRowsFloat32Async(GGUFTensorInfo tensor, int[] rows, CancellationToken ct = default, int inFlight = 32)
+    {
+        var plan = new RowPlan(this, tensor, rows);
+        if (ConcurrentReads && plan.Distinct.Length > 1)
+        {
+            int next = -1;
+            async Task Reader()
+            {
+                for (int i; (i = Interlocked.Increment(ref next)) < plan.Distinct.Length;)
+                    await ReadSourceAsync(plan.Offset(i), plan.Slice(i), ct).ConfigureAwait(false);
+            }
+            var readers = new Task[Math.Min(Math.Max(1, inFlight), plan.Distinct.Length)];
+            for (int r = 0; r < readers.Length; r++) readers[r] = Reader();
+            await Task.WhenAll(readers).ConfigureAwait(false);
+        }
+        else
+            for (int i = 0; i < plan.Distinct.Length; i++) await ReadSourceAsync(plan.Offset(i), plan.Slice(i), ct).ConfigureAwait(false);
+        return plan.Decode();
+    }
+
+    /// <summary>Synchronous <see cref="GetTensorRowsFloat32Async"/> (one read at a time).</summary>
+    public float[] GetTensorRowsFloat32(GGUFTensorInfo tensor, int[] rows)
+    {
+        var plan = new RowPlan(this, tensor, rows);
+        for (int i = 0; i < plan.Distinct.Length; i++) ReadSource(plan.Offset(i), plan.Slice(i).Span);
+        return plan.Decode();
+    }
+
+    private sealed class RowPlan
+    {
+        private readonly GGUFTensorInfo _tensor;
+        private readonly int[] _rows;
+        private readonly byte[] _bytes;
+        private readonly int _rowLen, _rowBytes;
+        private readonly long _base;
+        public readonly int[] Distinct;   // ascending
+
+        public RowPlan(GGUFModel model, GGUFTensorInfo tensor, int[] rows)
+        {
+            _tensor = tensor; _rows = rows;
+            _rowLen = (int)tensor.Dimensions[0];
+            _rowBytes = (int)GGMLTypes.TypeSize(tensor.Type, _rowLen);
+            _base = model.GetTensorDataOffset(tensor);
+            Distinct = (int[])rows.Clone();
+            Array.Sort(Distinct);
+            int n = 0;
+            for (int i = 0; i < Distinct.Length; i++) if (i == 0 || Distinct[i] != Distinct[i - 1]) Distinct[n++] = Distinct[i];
+            Array.Resize(ref Distinct, n);
+            long have = tensor.Dimensions.Length > 1 ? tensor.Dimensions[1] : 1;
+            if (n > 0 && (Distinct[0] < 0 || Distinct[^1] >= have))
+                throw new ArgumentOutOfRangeException(nameof(rows), $"rows {Distinct[0]}..{Distinct[^1]} of tensor '{tensor.Name}', which has {have}.");
+            _bytes = new byte[(long)n * _rowBytes];
+        }
+        public long Offset(int i) => _base + (long)Distinct[i] * _rowBytes;
+        public Memory<byte> Slice(int i) => _bytes.AsMemory(i * _rowBytes, _rowBytes);
+        public float[] Decode()
+        {
+            var result = new float[(long)_rows.Length * _rowLen];
+            for (int i = 0; i < _rows.Length; i++)
+                DecodeRow(_tensor, _bytes, Array.BinarySearch(Distinct, _rows[i]) * _rowBytes, _rowLen).CopyTo(result, (long)i * _rowLen);
+            return result;
+        }
+    }
+
+    private static float[] DecodeRow(GGUFTensorInfo tensor, byte[] buf, int b, int rowLen) => Decodes(tensor.Type) ? Decode(tensor.Type, buf, b, rowLen)
+        : throw new NotSupportedException($"GGUF row read: no host decoder for {tensor.Type} (tensor '{tensor.Name}').");
 
     // ── Metadata helpers ──
 
@@ -310,21 +421,8 @@ public class GGUFModel
         int rowLen = (int)tensor.Dimensions[0];
         if (rowLen <= 0) return null;
         long rowBytes = GGMLTypes.TypeSize(tensor.Type, rowLen);
-        long absOffset = GetTensorDataOffset(tensor) + (long)rowIndex * rowBytes;
-        var (buf, b) = SourceBytes(absOffset, (int)rowBytes);
-        return tensor.Type switch
-        {
-            GGMLType.F32 => RowF32(buf, b, rowLen),
-            GGMLType.F16 => RowF16(buf, b, rowLen),
-            GGMLType.BF16 => RowBF16(buf, b, rowLen),
-            GGMLType.Q6_K => RowQ6_K(buf, b, rowLen),
-            GGMLType.Q8_0 => RowQ8_0(buf, b, rowLen),
-            GGMLType.MXFP4 => RowMXFP4(buf, b, rowLen),
-            GGMLType.IQ4_NL => RowIQ4_NL(buf, b, rowLen),
-            _ => throw new NotSupportedException(
-                $"GetTensorRowFloat32: per-row dequant not implemented for {tensor.Type} (tensor '{tensor.Name}'). " +
-                $"Supported: F32, F16, BF16, Q6_K, Q8_0, MXFP4, IQ4_NL. Add the window dequant for this type if a model needs it.")
-        };
+        var (buf, b) = SourceBytes(GetTensorDataOffset(tensor) + (long)rowIndex * rowBytes, (int)rowBytes);
+        return DecodeRow(tensor, buf, b, rowLen);
     }
 
     private static float[] RowF32(byte[] buf, int b, int n)
@@ -341,23 +439,15 @@ public class GGUFModel
         return r;
     }
 
+    /// <summary>
+    /// Read BF16 (GGML type 30) as float32. BF16 is simply the upper 16 bits of an IEEE-754 float32
+    /// (1 sign, 8 exponent, 7 mantissa bits), so widening is a pure left-shift into the high half — no
+    /// table, no rounding. Used by gemma4's mmproj projection weights (mm.input_projection / mm.a.input_projection).
+    /// </summary>
     private static float[] RowBF16(byte[] buf, int b, int n)
     {
         var r = new float[n];
         for (int i = 0; i < n; i++) r[i] = BitConverter.Int32BitsToSingle((buf[b + i * 2] | (buf[b + i * 2 + 1] << 8)) << 16);
-        return r;
-    }
-
-    private static float[] RowQ8_0(byte[] buf, int b, int n)
-    {
-        var r = new float[n];
-        int blocks = n / 32;
-        for (int blk = 0; blk < blocks; blk++)
-        {
-            int o = b + blk * 34;
-            float scale = HalfToFloat((ushort)(buf[o] | (buf[o + 1] << 8)));
-            for (int i = 0; i < 32; i++) r[blk * 32 + i] = (sbyte)buf[o + 2 + i] * scale;
-        }
         return r;
     }
 
@@ -387,55 +477,6 @@ public class GGUFModel
         return r;
     }
 
-    private static float[] RowMXFP4(byte[] buf, int b, int n)
-    {
-        var r = new float[n];
-        int blocks = n / 32;
-        for (int blk = 0; blk < blocks; blk++)
-        {
-            int o = b + blk * 17;
-            float d = Float8E8M0Extensions.RawBitsToFloat(buf[o]); // E8M0 scale 2^(e-127) (verified library decode)
-            for (int i = 0; i < 16; i++)
-            {
-                r[blk * 32 + i] = Float4E2M1Extensions.RawBitsToFloat(buf[o + 1 + i] & 0x0F) * d;
-                r[blk * 32 + i + 16] = Float4E2M1Extensions.RawBitsToFloat(buf[o + 1 + i] >> 4) * d;
-            }
-        }
-        return r;
-    }
-
-    /// <summary>Q6_K window dequant — a byte-window port of <see cref="DequantizeQ6_K"/> (same block math).</summary>
-    private static float[] RowQ6_K(byte[] buf, int b, int n)
-    {
-        var r = new float[n];
-        int blocks = n / 256;
-        for (int blk = 0; blk < blocks; blk++)
-        {
-            int bOff = b + blk * 210;
-            float d = HalfToFloat((ushort)(buf[bOff + 208] | (buf[bOff + 209] << 8)));
-            int ql = bOff, qh = bOff + 128, sc = bOff + 192;
-            int y = blk * 256;
-            for (int seg = 0; seg < 256; seg += 128)
-            {
-                for (int l = 0; l < 32; l++)
-                {
-                    int isIdx = l / 16;
-                    int hbits = buf[qh + l];
-                    int q1 = ((buf[ql + l] & 0x0F) | (((hbits >> 0) & 3) << 4)) - 32;
-                    int q2 = ((buf[ql + l + 32] & 0x0F) | (((hbits >> 2) & 3) << 4)) - 32;
-                    int q3 = ((buf[ql + l] >> 4) | (((hbits >> 4) & 3) << 4)) - 32;
-                    int q4 = ((buf[ql + l + 32] >> 4) | (((hbits >> 6) & 3) << 4)) - 32;
-                    r[y + l] = d * (sbyte)buf[sc + isIdx] * q1;
-                    r[y + l + 32] = d * (sbyte)buf[sc + isIdx + 2] * q2;
-                    r[y + l + 64] = d * (sbyte)buf[sc + isIdx + 4] * q3;
-                    r[y + l + 96] = d * (sbyte)buf[sc + isIdx + 6] * q4;
-                }
-                y += 128; ql += 64; qh += 32; sc += 8;
-            }
-        }
-        return r;
-    }
-
     /// <summary>Get tensor data as float32 (dequantizes if needed).</summary>
     public float[]? GetTensorFloat32(GGUFTensorInfo tensor)
     {
@@ -446,55 +487,55 @@ public class GGUFModel
         // RawData bound only applies to the in-memory path; streaming reads on demand from SourceStream.
         if (SourceStream == null && offset + GGMLTypes.TypeSize(tensor.Type, elements) > RawData.Length) return null;
 
-        return tensor.Type switch
-        {
-            GGMLType.F32 => ReadF32(offset, elements),
-            GGMLType.F16 => ReadF16(offset, elements),
-            GGMLType.BF16 => ReadBF16(offset, elements),
-            GGMLType.Q8_0 => DequantizeQ8_0(offset, elements),
-            GGMLType.Q4_0 => DequantizeQ4_0(offset, elements),
-            GGMLType.IQ4_NL => DequantizeIQ4_NL(offset, elements),
-            GGMLType.Q4_1 => DequantizeQ4_1(offset, elements),
-            GGMLType.Q5_0 => DequantizeQ5_0(offset, elements),
-            GGMLType.Q5_1 => DequantizeQ5_1(offset, elements),
-            GGMLType.Q8_1 => DequantizeQ8_1(offset, elements),
-            GGMLType.Q2_K => DequantizeQ2_K(offset, elements),
-            GGMLType.Q3_K => DequantizeQ3_K(offset, elements),
-            GGMLType.Q4_K => DequantizeQ4_K(offset, elements),
-            GGMLType.Q5_K => DequantizeQ5_K(offset, elements),
-            GGMLType.Q6_K => DequantizeQ6_K(offset, elements),
-            GGMLType.MXFP4 => DequantizeMXFP4(offset, elements),
-            _ => null // IQ types not yet supported
-        };
+        if (!Decodes(tensor.Type)) return null;
+        var (src, at) = SourceBytes(offset, checked((int)GGMLTypes.TypeSize(tensor.Type, elements)));
+        return Decode(tensor.Type, src, at, elements);
     }
 
-    private float[] ReadF32(long offset, long count)
+    /// <summary>True for the types <see cref="GetTensorFloat32"/> and the row reads decode on the host (every GGUF weight type but the other IQ types).</summary>
+    public static bool Decodes(GGMLType type) => type is GGMLType.F32 or GGMLType.F16 or GGMLType.BF16 || IsQuantized(type);
+
+    // One decoder per type, for a whole tensor and for a row (rows are whole blocks), from memory or from bytes read off the source.
+    private static float[] Decode(GGMLType type, byte[] src, long offset, long elements) => type switch
     {
-        var result = new float[count];
-        var (bytes, b) = SourceBytes(offset, (int)count * 4);
-        Buffer.BlockCopy(bytes, b, result, 0, (int)count * 4);
-        return result;
-    }
+        GGMLType.F32 => RowF32(src, (int)offset, (int)elements),
+        GGMLType.F16 => RowF16(src, (int)offset, (int)elements),
+        GGMLType.BF16 => RowBF16(src, (int)offset, (int)elements),
+        GGMLType.IQ4_NL => RowIQ4_NL(src, (int)offset, (int)elements),
+        GGMLType.Q8_0 => DequantizeQ8_0(src, offset, elements),
+        GGMLType.Q4_0 => DequantizeQ4_0(src, offset, elements),
+        GGMLType.Q4_1 => DequantizeQ4_1(src, offset, elements),
+        GGMLType.Q5_0 => DequantizeQ5_0(src, offset, elements),
+        GGMLType.Q5_1 => DequantizeQ5_1(src, offset, elements),
+        GGMLType.Q8_1 => DequantizeQ8_1(src, offset, elements),
+        GGMLType.Q2_K => DequantizeQ2_K(src, offset, elements),
+        GGMLType.Q3_K => DequantizeQ3_K(src, offset, elements),
+        GGMLType.Q4_K => DequantizeQ4_K(src, offset, elements),
+        GGMLType.Q5_K => DequantizeQ5_K(src, offset, elements),
+        GGMLType.Q6_K => DequantizeQ6_K(src, offset, elements),
+        GGMLType.MXFP4 => DequantizeMXFP4(src, offset, elements),
+        _ => throw new NotSupportedException($"GGUF: no host decoder for {type}."),
+    };
 
     /// <summary>
     /// Dequantize Q8_0: 32 elements per block.
     /// Block layout: [scale:float16] [quants:int8 × 32]
     /// Block size: 2 + 32 = 34 bytes
     /// </summary>
-    private float[] DequantizeQ8_0(long offset, long elements)
+    private static float[] DequantizeQ8_0(byte[] src, long offset, long elements)
     {
         var result = new float[elements];
         int numBlocks = (int)(elements / 32);
         for (int block = 0; block < numBlocks; block++)
         {
             int blockOffset = (int)offset + block * 34;
-            ushort scaleHalf = (ushort)(RawData[blockOffset] | (RawData[blockOffset + 1] << 8));
+            ushort scaleHalf = (ushort)(src[blockOffset] | (src[blockOffset + 1] << 8));
             float scale = HalfToFloat(scaleHalf);
 
             int resultBase = block * 32;
             for (int i = 0; i < 32; i++)
             {
-                sbyte q = (sbyte)RawData[blockOffset + 2 + i];
+                sbyte q = (sbyte)src[blockOffset + 2 + i];
                 result[resultBase + i] = q * scale;
             }
         }
@@ -507,26 +548,20 @@ public class GGUFModel
     /// Block size: 2 + 16 = 18 bytes
     /// Each byte holds two 4-bit values (low nibble first, unsigned, offset by -8)
     /// </summary>
-    private float[] DequantizeIQ4_NL(long offset, long elements)
-    {
-        var (buf, b) = SourceBytes(offset, (int)GGMLTypes.TypeSize(GGMLType.IQ4_NL, elements));
-        return RowIQ4_NL(buf, b, (int)elements);
-    }
-
-    private float[] DequantizeQ4_0(long offset, long elements)
+    private static float[] DequantizeQ4_0(byte[] src, long offset, long elements)
     {
         var result = new float[elements];
         int numBlocks = (int)(elements / 32);
         for (int block = 0; block < numBlocks; block++)
         {
             int blockOffset = (int)offset + block * 18;
-            ushort scaleHalf = (ushort)(RawData[blockOffset] | (RawData[blockOffset + 1] << 8));
+            ushort scaleHalf = (ushort)(src[blockOffset] | (src[blockOffset + 1] << 8));
             float scale = HalfToFloat(scaleHalf);
 
             int resultBase = block * 32;
             for (int i = 0; i < 16; i++)
             {
-                byte packed = RawData[blockOffset + 2 + i];
+                byte packed = src[blockOffset + 2 + i];
                 int lo = (packed & 0x0F) - 8; // unsigned 4-bit, offset by -8
                 int hi = (packed >> 4) - 8;
                 result[resultBase + i] = lo * scale;
@@ -546,18 +581,18 @@ public class GGUFModel
     /// independent CPU oracle the GPU kernels are asserted against is the literal kvalues table in the
     /// unit tests (RefMXFP4), not this production path.
     /// </summary>
-    private float[] DequantizeMXFP4(long offset, long elements)
+    private static float[] DequantizeMXFP4(byte[] src, long offset, long elements)
     {
         var result = new float[elements];
         int numBlocks = (int)(elements / 32);
         for (int block = 0; block < numBlocks; block++)
         {
             int blockOffset = (int)offset + block * 17;
-            float d = Float8E8M0Extensions.RawBitsToFloat(RawData[blockOffset]); // E8M0 scale 2^(e-127) (verified library decode)
+            float d = Float8E8M0Extensions.RawBitsToFloat(src[blockOffset]); // E8M0 scale 2^(e-127) (verified library decode)
             int resultBase = block * 32;
             for (int i = 0; i < 16; i++)
             {
-                byte packed = RawData[blockOffset + 1 + i];
+                byte packed = src[blockOffset + 1 + i];
                 result[resultBase + i] = Float4E2M1Extensions.RawBitsToFloat(packed & 0x0F) * d;
                 result[resultBase + i + 16] = Float4E2M1Extensions.RawBitsToFloat(packed >> 4) * d;
             }
@@ -572,22 +607,22 @@ public class GGUFModel
     /// Each byte holds two 4-bit unsigned values (no offset)
     /// value = quant * scale + min
     /// </summary>
-    private float[] DequantizeQ4_1(long offset, long elements)
+    private static float[] DequantizeQ4_1(byte[] src, long offset, long elements)
     {
         var result = new float[elements];
         int numBlocks = (int)(elements / 32);
         for (int block = 0; block < numBlocks; block++)
         {
             int blockOffset = (int)offset + block * 20;
-            ushort scaleHalf = (ushort)(RawData[blockOffset] | (RawData[blockOffset + 1] << 8));
-            ushort minHalf = (ushort)(RawData[blockOffset + 2] | (RawData[blockOffset + 3] << 8));
+            ushort scaleHalf = (ushort)(src[blockOffset] | (src[blockOffset + 1] << 8));
+            ushort minHalf = (ushort)(src[blockOffset + 2] | (src[blockOffset + 3] << 8));
             float scale = HalfToFloat(scaleHalf);
             float min = HalfToFloat(minHalf);
 
             int resultBase = block * 32;
             for (int i = 0; i < 16; i++)
             {
-                byte packed = RawData[blockOffset + 4 + i];
+                byte packed = src[blockOffset + 4 + i];
                 int lo = packed & 0x0F;
                 int hi = packed >> 4;
                 result[resultBase + i] = lo * scale + min;
@@ -603,24 +638,24 @@ public class GGUFModel
     /// Block size: 2 + 4 + 16 = 22 bytes
     /// 4-bit base + 1 high bit per element
     /// </summary>
-    private float[] DequantizeQ5_0(long offset, long elements)
+    private static float[] DequantizeQ5_0(byte[] src, long offset, long elements)
     {
         var result = new float[elements];
         int numBlocks = (int)(elements / 32);
         for (int block = 0; block < numBlocks; block++)
         {
             int blockOffset = (int)offset + block * 22;
-            ushort scaleHalf = (ushort)(RawData[blockOffset] | (RawData[blockOffset + 1] << 8));
+            ushort scaleHalf = (ushort)(src[blockOffset] | (src[blockOffset + 1] << 8));
             float scale = HalfToFloat(scaleHalf);
 
             // High bits packed in 4 bytes (32 bits for 32 elements)
-            uint highBits = (uint)(RawData[blockOffset + 2] | (RawData[blockOffset + 3] << 8)
-                | (RawData[blockOffset + 4] << 16) | (RawData[blockOffset + 5] << 24));
+            uint highBits = (uint)(src[blockOffset + 2] | (src[blockOffset + 3] << 8)
+                | (src[blockOffset + 4] << 16) | (src[blockOffset + 5] << 24));
 
             int resultBase = block * 32;
             for (int i = 0; i < 16; i++)
             {
-                byte packed = RawData[blockOffset + 6 + i];
+                byte packed = src[blockOffset + 6 + i];
                 int lo = packed & 0x0F;
                 int hi = packed >> 4;
 
@@ -641,25 +676,25 @@ public class GGUFModel
     /// Block size: 2 + 2 + 4 + 16 = 24 bytes
     /// value = quant * scale + min (unsigned 5-bit)
     /// </summary>
-    private float[] DequantizeQ5_1(long offset, long elements)
+    private static float[] DequantizeQ5_1(byte[] src, long offset, long elements)
     {
         var result = new float[elements];
         int numBlocks = (int)(elements / 32);
         for (int block = 0; block < numBlocks; block++)
         {
             int blockOffset = (int)offset + block * 24;
-            ushort scaleHalf = (ushort)(RawData[blockOffset] | (RawData[blockOffset + 1] << 8));
-            ushort minHalf = (ushort)(RawData[blockOffset + 2] | (RawData[blockOffset + 3] << 8));
+            ushort scaleHalf = (ushort)(src[blockOffset] | (src[blockOffset + 1] << 8));
+            ushort minHalf = (ushort)(src[blockOffset + 2] | (src[blockOffset + 3] << 8));
             float scale = HalfToFloat(scaleHalf);
             float min = HalfToFloat(minHalf);
 
-            uint highBits = (uint)(RawData[blockOffset + 4] | (RawData[blockOffset + 5] << 8)
-                | (RawData[blockOffset + 6] << 16) | (RawData[blockOffset + 7] << 24));
+            uint highBits = (uint)(src[blockOffset + 4] | (src[blockOffset + 5] << 8)
+                | (src[blockOffset + 6] << 16) | (src[blockOffset + 7] << 24));
 
             int resultBase = block * 32;
             for (int i = 0; i < 16; i++)
             {
-                byte packed = RawData[blockOffset + 8 + i];
+                byte packed = src[blockOffset + 8 + i];
                 int lo = packed & 0x0F;
                 int hi = packed >> 4;
 
@@ -673,37 +708,6 @@ public class GGUFModel
         return result;
     }
 
-    private float[] ReadF16(long offset, long count)
-    {
-        var result = new float[count];
-        var (bytes, b) = SourceBytes(offset, (int)count * 2);
-        for (long i = 0; i < count; i++)
-        {
-            int pos = b + (int)(i * 2);
-            ushort fp16 = (ushort)(bytes[pos] | (bytes[pos + 1] << 8));
-            result[i] = HalfToFloat(fp16);
-        }
-        return result;
-    }
-
-    /// <summary>
-    /// Read BF16 (GGML type 30) as float32. BF16 is simply the upper 16 bits of an IEEE-754 float32
-    /// (1 sign, 8 exponent, 7 mantissa bits), so widening is a pure left-shift into the high half — no
-    /// table, no rounding. Used by gemma4's mmproj projection weights (mm.input_projection / mm.a.input_projection).
-    /// </summary>
-    private float[] ReadBF16(long offset, long count)
-    {
-        var result = new float[count];
-        var (bytes, b) = SourceBytes(offset, (int)count * 2);
-        for (long i = 0; i < count; i++)
-        {
-            int pos = b + (int)(i * 2);
-            ushort bf16 = (ushort)(bytes[pos] | (bytes[pos + 1] << 8));
-            result[i] = BitConverter.Int32BitsToSingle(bf16 << 16);
-        }
-        return result;
-    }
-
     /// <summary>
     /// Dequantize Q8_1: 32 elements per block.
     /// Block layout: [d:float16] [s:float16] [quants:int8 × 32]
@@ -713,19 +717,19 @@ public class GGUFModel
     /// and Q8_1 never appears as a GGUF weight type (it is an activation format).
     /// Kept for completeness; previously this wrongly added s as a per-element min.
     /// </summary>
-    private float[] DequantizeQ8_1(long offset, long elements)
+    private static float[] DequantizeQ8_1(byte[] src, long offset, long elements)
     {
         var result = new float[elements];
         int numBlocks = (int)(elements / 32);
         for (int block = 0; block < numBlocks; block++)
         {
             int blockOffset = (int)offset + block * 36;
-            ushort scaleHalf = (ushort)(RawData[blockOffset] | (RawData[blockOffset + 1] << 8));
+            ushort scaleHalf = (ushort)(src[blockOffset] | (src[blockOffset + 1] << 8));
             float scale = HalfToFloat(scaleHalf);
             int resultBase = block * 32;
             for (int i = 0; i < 32; i++)
             {
-                sbyte q = (sbyte)RawData[blockOffset + 4 + i];
+                sbyte q = (sbyte)src[blockOffset + 4 + i];
                 result[resultBase + i] = q * scale;
             }
         }
@@ -746,15 +750,15 @@ public class GGUFModel
     /// per chunk via get_scale_min_k4). NOT a per-16-byte lo/hi split - getting this
     /// order wrong permutes the weights inside every super-block.
     /// </summary>
-    private float[] DequantizeQ4_K(long offset, long elements)
+    private static float[] DequantizeQ4_K(byte[] src, long offset, long elements)
     {
         var result = new float[elements];
         int numBlocks = (int)(elements / 256);
         for (int block = 0; block < numBlocks; block++)
         {
             int bOff = (int)offset + block * 144;
-            float d = HalfToFloat((ushort)(RawData[bOff] | (RawData[bOff + 1] << 8)));
-            float dmin = HalfToFloat((ushort)(RawData[bOff + 2] | (RawData[bOff + 3] << 8)));
+            float d = HalfToFloat((ushort)(src[bOff] | (src[bOff + 1] << 8)));
+            float dmin = HalfToFloat((ushort)(src[bOff + 2] | (src[bOff + 3] << 8)));
             int scaleOff = bOff + 4;
             int q = bOff + 16; // 4 + 12 scales = 16
             int y = block * 256;
@@ -762,14 +766,14 @@ public class GGUFModel
 
             for (int j = 0; j < 256; j += 64) // four 64-element chunks per super-block
             {
-                GetScaleMinK4(isIdx + 0, scaleOff, out int sc1, out int m1);
+                GetScaleMinK4(src, isIdx + 0, scaleOff, out int sc1, out int m1);
                 float d1 = d * sc1; float min1 = dmin * m1;
-                GetScaleMinK4(isIdx + 1, scaleOff, out int sc2, out int m2);
+                GetScaleMinK4(src, isIdx + 1, scaleOff, out int sc2, out int m2);
                 float d2 = d * sc2; float min2 = dmin * m2;
 
                 for (int l = 0; l < 32; l++)
                 {
-                    byte packed = RawData[q + l];
+                    byte packed = src[q + l];
                     result[y + l] = d1 * (packed & 0x0F) - min1;
                     result[y + 32 + l] = d2 * (packed >> 4) - min2;
                 }
@@ -783,17 +787,17 @@ public class GGUFModel
     /// ggml get_scale_min_k4: decode the j-th 6-bit (scale, min) pair from the
     /// 12-byte packed scales array of a Q4_K/Q5_K super-block.
     /// </summary>
-    private void GetScaleMinK4(int j, int scaleOff, out int sc, out int m)
+    private static void GetScaleMinK4(byte[] src, int j, int scaleOff, out int sc, out int m)
     {
         if (j < 4)
         {
-            sc = RawData[scaleOff + j] & 63;
-            m = RawData[scaleOff + j + 4] & 63;
+            sc = src[scaleOff + j] & 63;
+            m = src[scaleOff + j + 4] & 63;
         }
         else
         {
-            sc = (RawData[scaleOff + j + 4] & 0xF) | ((RawData[scaleOff + j - 4] >> 6) << 4);
-            m = (RawData[scaleOff + j + 4] >> 4) | ((RawData[scaleOff + j] >> 6) << 4);
+            sc = (src[scaleOff + j + 4] & 0xF) | ((src[scaleOff + j - 4] >> 6) << 4);
+            m = (src[scaleOff + j + 4] >> 4) | ((src[scaleOff + j] >> 6) << 4);
         }
     }
 
@@ -806,14 +810,14 @@ public class GGUFModel
     /// qh[l] bits 2-3; element l+64 = ql[l].hi + qh[l] bits 4-5; element l+96 =
     /// ql[l+32].hi + qh[l] bits 6-7; all minus 32, scale = sc[l/16 + {0,2,4,6}].
     /// </summary>
-    private float[] DequantizeQ6_K(long offset, long elements)
+    private static float[] DequantizeQ6_K(byte[] src, long offset, long elements)
     {
         var result = new float[elements];
         int numBlocks = (int)(elements / 256);
         for (int block = 0; block < numBlocks; block++)
         {
             int bOff = (int)offset + block * 210;
-            float d = HalfToFloat((ushort)(RawData[bOff + 208] | (RawData[bOff + 209] << 8)));
+            float d = HalfToFloat((ushort)(src[bOff + 208] | (src[bOff + 209] << 8)));
             int ql = bOff;
             int qh = bOff + 128;
             int sc = bOff + 192;
@@ -824,15 +828,15 @@ public class GGUFModel
                 for (int l = 0; l < 32; l++)
                 {
                     int isIdx = l / 16;
-                    int hbits = RawData[qh + l];
-                    int q1 = ((RawData[ql + l] & 0x0F) | (((hbits >> 0) & 3) << 4)) - 32;
-                    int q2 = ((RawData[ql + l + 32] & 0x0F) | (((hbits >> 2) & 3) << 4)) - 32;
-                    int q3 = ((RawData[ql + l] >> 4) | (((hbits >> 4) & 3) << 4)) - 32;
-                    int q4 = ((RawData[ql + l + 32] >> 4) | (((hbits >> 6) & 3) << 4)) - 32;
-                    result[y + l] = d * (sbyte)RawData[sc + isIdx] * q1;
-                    result[y + l + 32] = d * (sbyte)RawData[sc + isIdx + 2] * q2;
-                    result[y + l + 64] = d * (sbyte)RawData[sc + isIdx + 4] * q3;
-                    result[y + l + 96] = d * (sbyte)RawData[sc + isIdx + 6] * q4;
+                    int hbits = src[qh + l];
+                    int q1 = ((src[ql + l] & 0x0F) | (((hbits >> 0) & 3) << 4)) - 32;
+                    int q2 = ((src[ql + l + 32] & 0x0F) | (((hbits >> 2) & 3) << 4)) - 32;
+                    int q3 = ((src[ql + l] >> 4) | (((hbits >> 4) & 3) << 4)) - 32;
+                    int q4 = ((src[ql + l + 32] >> 4) | (((hbits >> 6) & 3) << 4)) - 32;
+                    result[y + l] = d * (sbyte)src[sc + isIdx] * q1;
+                    result[y + l + 32] = d * (sbyte)src[sc + isIdx + 2] * q2;
+                    result[y + l + 64] = d * (sbyte)src[sc + isIdx + 4] * q3;
+                    result[y + l + 96] = d * (sbyte)src[sc + isIdx + 6] * q4;
                 }
                 y += 128; ql += 64; qh += 32; sc += 8;
             }
@@ -848,15 +852,15 @@ public class GGUFModel
     /// 16-element runs alternating bytes q[0..15] / q[16..31]. Scale byte per run:
     /// low nibble × d, high nibble × dmin.
     /// </summary>
-    private float[] DequantizeQ2_K(long offset, long elements)
+    private static float[] DequantizeQ2_K(byte[] src, long offset, long elements)
     {
         var result = new float[elements];
         int numBlocks = (int)(elements / 256);
         for (int block = 0; block < numBlocks; block++)
         {
             int bOff = (int)offset + block * 84;
-            float d = HalfToFloat((ushort)(RawData[bOff + 80] | (RawData[bOff + 81] << 8)));
-            float dmin = HalfToFloat((ushort)(RawData[bOff + 82] | (RawData[bOff + 83] << 8)));
+            float d = HalfToFloat((ushort)(src[bOff + 80] | (src[bOff + 81] << 8)));
+            float dmin = HalfToFloat((ushort)(src[bOff + 82] | (src[bOff + 83] << 8)));
             int q = bOff + 16;
             int y = block * 256;
             int isIdx = 0;
@@ -866,15 +870,15 @@ public class GGUFModel
                 int shift = 0;
                 for (int j = 0; j < 4; j++)
                 {
-                    byte sc = RawData[bOff + isIdx++];
+                    byte sc = src[bOff + isIdx++];
                     float dl = d * (sc & 0x0F); float ml = dmin * (sc >> 4);
                     for (int l = 0; l < 16; l++)
-                        result[y++] = dl * ((RawData[q + l] >> shift) & 3) - ml;
+                        result[y++] = dl * ((src[q + l] >> shift) & 3) - ml;
 
-                    sc = RawData[bOff + isIdx++];
+                    sc = src[bOff + isIdx++];
                     dl = d * (sc & 0x0F); ml = dmin * (sc >> 4);
                     for (int l = 0; l < 16; l++)
-                        result[y++] = dl * ((RawData[q + l + 16] >> shift) & 3) - ml;
+                        result[y++] = dl * ((src[q + l + 16] >> shift) & 3) - ml;
 
                     shift += 2;
                 }
@@ -894,7 +898,7 @@ public class GGUFModel
     /// scales unpack via the ggml kmask aux-word scheme (low 4 bits from bytes 0..7,
     /// high 2 bits from bytes 8..11), then -32.
     /// </summary>
-    private float[] DequantizeQ3_K(long offset, long elements)
+    private static float[] DequantizeQ3_K(byte[] src, long offset, long elements)
     {
         var result = new float[elements];
         int numBlocks = (int)(elements / 256);
@@ -906,12 +910,12 @@ public class GGUFModel
             int hm = bOff;          // high-bit mask: 32 bytes
             int q = bOff + 32;      // quants: 64 bytes (2 bits each)
             int scOff = bOff + 96;  // scales: 12 bytes
-            float d = HalfToFloat((ushort)(RawData[bOff + 108] | (RawData[bOff + 109] << 8)));
+            float d = HalfToFloat((ushort)(src[bOff + 108] | (src[bOff + 109] << 8)));
 
             // ggml kmask scale unpack: aux[0..1] = low nibbles source, aux[2] = high-2-bit source
-            uint a0 = (uint)(RawData[scOff] | (RawData[scOff + 1] << 8) | (RawData[scOff + 2] << 16) | (RawData[scOff + 3] << 24));
-            uint a1 = (uint)(RawData[scOff + 4] | (RawData[scOff + 5] << 8) | (RawData[scOff + 6] << 16) | (RawData[scOff + 7] << 24));
-            uint tmp = (uint)(RawData[scOff + 8] | (RawData[scOff + 9] << 8) | (RawData[scOff + 10] << 16) | (RawData[scOff + 11] << 24));
+            uint a0 = (uint)(src[scOff] | (src[scOff + 1] << 8) | (src[scOff + 2] << 16) | (src[scOff + 3] << 24));
+            uint a1 = (uint)(src[scOff + 4] | (src[scOff + 5] << 8) | (src[scOff + 6] << 16) | (src[scOff + 7] << 24));
+            uint tmp = (uint)(src[scOff + 8] | (src[scOff + 9] << 8) | (src[scOff + 10] << 16) | (src[scOff + 11] << 24));
             const uint kmask1 = 0x03030303, kmask2 = 0x0f0f0f0f;
             aux[2] = ((a0 >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
             aux[3] = ((a1 >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
@@ -930,11 +934,11 @@ public class GGUFModel
                 {
                     float dl = d * (scales[isIdx++] - 32);
                     for (int l = 0; l < 16; l++)
-                        result[y++] = dl * (((RawData[q + l] >> shift) & 3) - ((RawData[hm + l] & mBit) != 0 ? 0 : 4));
+                        result[y++] = dl * (((src[q + l] >> shift) & 3) - ((src[hm + l] & mBit) != 0 ? 0 : 4));
 
                     dl = d * (scales[isIdx++] - 32);
                     for (int l = 0; l < 16; l++)
-                        result[y++] = dl * (((RawData[q + l + 16] >> shift) & 3) - ((RawData[hm + l + 16] & mBit) != 0 ? 0 : 4));
+                        result[y++] = dl * (((src[q + l + 16] >> shift) & 3) - ((src[hm + l + 16] & mBit) != 0 ? 0 : 4));
 
                     shift += 2;
                     mBit <<= 1;
@@ -953,15 +957,15 @@ public class GGUFModel
     /// for element l of a chunk comes from qh[l] (qh does NOT advance) under bit-plane
     /// masks u1/u2 that shift left 2 each chunk (lo: 1,4,16,64; hi: 2,8,32,128).
     /// </summary>
-    private float[] DequantizeQ5_K(long offset, long elements)
+    private static float[] DequantizeQ5_K(byte[] src, long offset, long elements)
     {
         var result = new float[elements];
         int numBlocks = (int)(elements / 256);
         for (int block = 0; block < numBlocks; block++)
         {
             int bOff = (int)offset + block * 176;
-            float d = HalfToFloat((ushort)(RawData[bOff] | (RawData[bOff + 1] << 8)));
-            float dmin = HalfToFloat((ushort)(RawData[bOff + 2] | (RawData[bOff + 3] << 8)));
+            float d = HalfToFloat((ushort)(src[bOff] | (src[bOff + 1] << 8)));
+            float dmin = HalfToFloat((ushort)(src[bOff + 2] | (src[bOff + 3] << 8)));
             int scOff = bOff + 4;
             int qh = bOff + 16;  // 4 header + 12 scales = 16
             int ql = bOff + 48;  // 16 + 32 high bits = 48
@@ -971,16 +975,16 @@ public class GGUFModel
 
             for (int j = 0; j < 256; j += 64)
             {
-                GetScaleMinK4(isIdx + 0, scOff, out int sc1, out int m1);
+                GetScaleMinK4(src, isIdx + 0, scOff, out int sc1, out int m1);
                 float d1 = d * sc1; float min1 = dmin * m1;
-                GetScaleMinK4(isIdx + 1, scOff, out int sc2, out int m2);
+                GetScaleMinK4(src, isIdx + 1, scOff, out int sc2, out int m2);
                 float d2 = d * sc2; float min2 = dmin * m2;
 
                 for (int l = 0; l < 32; l++)
                 {
-                    int hbits = RawData[qh + l];
-                    result[y + l] = d1 * ((RawData[ql + l] & 0x0F) + ((hbits & u1) != 0 ? 16 : 0)) - min1;
-                    result[y + 32 + l] = d2 * ((RawData[ql + l] >> 4) + ((hbits & u2) != 0 ? 16 : 0)) - min2;
+                    int hbits = src[qh + l];
+                    result[y + l] = d1 * ((src[ql + l] & 0x0F) + ((hbits & u1) != 0 ? 16 : 0)) - min1;
+                    result[y + 32 + l] = d2 * ((src[ql + l] >> 4) + ((hbits & u2) != 0 ? 16 : 0)) - min2;
                 }
                 y += 64; ql += 32; isIdx += 2;
                 u1 <<= 2; u2 <<= 2;

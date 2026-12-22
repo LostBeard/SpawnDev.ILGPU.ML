@@ -2366,6 +2366,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         // Parse GGUF
         onProgress?.Invoke("parse", 0);
         var ggufModel = GGUF.GGUFParser.Parse(ggufBytes);
+        ggufModel.RequireAllFiles();
         onProgress?.Invoke("parse", 100);
 
         // Build transformer graph from architecture metadata
@@ -2535,7 +2536,9 @@ public class InferenceSession : IDisposable, IDeviceSized
     /// <summary>
     /// Create an InferenceSession from a .gguf FILE PATH by STREAMING — the only way to load a model larger
     /// than ~2 GB (a single byte[] caps there; gemma4:12b is 7 GB). Opens an async, seekable FileStream and
-    /// delegates to <see cref="CreateFromGGUFStreamAsync"/>.
+    /// delegates to <see cref="CreateFromGGUFStreamAsync"/>. The path may be any one file of a split model
+    /// (name-00001-of-00003.gguf): the others are opened from the same folder. The files are closed when the load is
+    /// done, or with the session when the model reads them during inference (<see cref="ReadsGgufSource"/>).
     /// </summary>
     public static async Task<InferenceSession> CreateFromGGUFFileAsync(
         Accelerator accelerator, string ggufPath,
@@ -2543,17 +2546,29 @@ public class InferenceSession : IDisposable, IDeviceSized
         Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null)
     {
         _ = ShaderCacheStore.WarmOnceAsync(accelerator);   // starts the stored shaders' import while the model parses; the first run awaits it before its kernels load (browser WebGPU; awaiting it here put its OPFS read ahead of the parse: ~72 ms of a return visit's create, Bones 2026-11-26)
-        await using var fs = new FileStream(ggufPath, FileMode.Open, FileAccess.Read, FileShare.Read,
-            bufferSize: 1 << 20, useAsync: true);
-        return await CreateFromGGUFStreamAsync(accelerator, fs, onProgress, ct, acceptInputsEmbeds, graphTransform: graphTransform);
+        var source = GGUF.GGUFSplitStream.OpenFile(ggufPath);
+        bool keep = false;
+        try
+        {
+            var session = await CreateFromGGUFStreamAsync(accelerator, source, onProgress, ct, acceptInputsEmbeds, graphTransform: graphTransform).ConfigureAwait(false);
+            keep = session.ReadsGgufSource;
+            if (keep) (session._ownedBuffers ??= new()).Add(source);
+            return session;
+        }
+        finally { if (!keep) await source.DisposeAsync().ConfigureAwait(false); }
     }
+
+    /// <summary>True when the model reads its GGUF source during inference, not only while loading (Qwen4 gathers 16 rows of an 11.5 GB
+    /// n-gram table per token): the stream given to <see cref="CreateFromGGUFStreamAsync"/> must then stay open as long as the session.</summary>
+    public bool ReadsGgufSource => _registry.PleSource != null;
 
     /// <summary>
     /// Create an InferenceSession from a SEEKABLE .gguf stream by STREAMING the weights to the GPU — never
     /// materializing the whole model as a byte[] (impossible past ~2 GB). The header is parsed async; small
     /// F32/F16 tensors (norms/scales) are read on demand; the bulk quantized weights (Q4_K/Q6_K, the 7 GB)
     /// stream tensor-by-tensor straight to GPU byte buffers via <see cref="BufferPool.AllocateQuantizedBytesFromStreamAsync"/>.
-    /// The stream must outlive this call (it is read here) and be seekable. Mirrors <see cref="CreateFromGGUF"/>
+    /// The stream must outlive this call (it is read here) and be seekable; when <see cref="ReadsGgufSource"/> is true for the
+    /// returned session it must outlive the session. A split model: <see cref="GGUF.GGUFSplitStream"/>. Mirrors <see cref="CreateFromGGUF"/>
     /// (byte[]); the only difference is the quantized upload path.
     /// </summary>
     public static async Task<InferenceSession> CreateFromGGUFStreamAsync(
@@ -2568,6 +2583,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         onProgress?.Invoke("parse", 0);
         // parsedHeader: the caller already parsed this stream's header (GgufGenerator.CreateAsync chose its engine from it): the bytes are not parsed twice
         var ggufModel = parsedHeader ?? await GGUF.GGUFParser.ParseHeaderAsync(stream, ct).ConfigureAwait(false);
+        ggufModel.RequireAllFiles();
         ggufModel.SourceStream = stream;
         onProgress?.Invoke("parse", 100);
 

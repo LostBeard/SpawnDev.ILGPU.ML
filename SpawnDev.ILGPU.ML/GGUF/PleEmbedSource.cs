@@ -5,7 +5,7 @@ namespace SpawnDev.ILGPU.ML.GGUF;
 /// rows of <c>per_layer_token_embd</c> and reads those rows from the model. llama.cpp does the same on the host
 /// (qwen4exp.cpp llm_graph_input_qwen4exp_ple: "ggml has no int64 and no xor"); WebGPU has no 64-bit integers
 /// either. The table of Qwen4-35B-A3B is 160M rows x 128 (11.5 GB of IQ4_NL): a token needs 16 rows, so the rows
-/// are read on demand through <see cref="GGUFModel.GetTensorRowFloat32"/> and the table is never resident.
+/// are read on demand through <see cref="GGUFModel.GetTensorRowsFloat32Async"/> and the table is never resident.
 /// <code>
 ///   ctx = [t_i, t_{i-1}, .. t_{i-ngram+1}]     a missing predecessor, or anything at or before an EOS in the
 ///                                              window, reads as EOS; the token's own EOS does not cut
@@ -118,23 +118,24 @@ public sealed class PleEmbedSource
     public float[] Embed(ReadOnlySpan<int> tokens, int pastLen)
     {
         var rows = Rows(tokens, pastLen);
-        var e = new float[tokens.Length * Dim];
-        for (int k = 0; k < rows.Length; k++) Place(rows[k], _model.GetTensorRowFloat32(_table, _paired ? rows[k] >> 1 : rows[k]), e, k);
-        return e;
+        return Place(rows, _model.GetTensorRowsFloat32(_table, Stored(rows)));
     }
 
     /// <summary>Async twin of <see cref="Embed"/> for sources that only read asynchronously (browser streams).</summary>
     public async Task<float[]> EmbedAsync(int[] tokens, int pastLen)
     {
         var rows = Rows(tokens, pastLen);
-        var e = new float[tokens.Length * Dim];
-        for (int k = 0; k < rows.Length; k++) Place(rows[k], await _model.GetTensorRowFloat32Async(_table, _paired ? rows[k] >> 1 : rows[k]).ConfigureAwait(false), e, k);
-        return e;
+        return Place(rows, await _model.GetTensorRowsFloat32Async(_table, Stored(rows)).ConfigureAwait(false));
     }
 
-    private void Place(int row, float[]? stored, float[] e, int k)
+    private int[] Stored(int[] rows) => _paired ? Array.ConvertAll(rows, r => r >> 1) : rows;
+
+    // the head's half of each stored row (a paired table), or the rows as they are
+    private float[] Place(int[] rows, float[] stored)
     {
-        if (stored == null) throw new InvalidDataException($"PLE: row {row} could not be read.");
-        Array.Copy(stored, _paired ? (row & 1) * HeadDim : 0, e, k * HeadDim, HeadDim);
+        if (!_paired) return stored;
+        var e = new float[rows.Length * HeadDim];
+        for (int k = 0; k < rows.Length; k++) Array.Copy(stored, (2 * k + (rows[k] & 1)) * HeadDim, e, k * HeadDim, HeadDim);
+        return e;
     }
 }

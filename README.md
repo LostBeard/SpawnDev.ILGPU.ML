@@ -113,7 +113,7 @@ using var outputs = await session.RunOwnedAsync(new Dictionary<string, Tensor<fl
 float[] logits = await outputs[session.OutputNames[0]].ToHostAsync();
 ```
 
-Large models should not be read into a `byte[]`. `InferenceSession.CreateFromStreamAsync(accelerator, stream)` takes any seekable stream (a file, an OPFS entry, a ranged HTTP stream) and sends ONNX and GGUF weights to the GPU tensor by tensor. Pipelines such as `ClassificationPipeline`, `DepthEstimationPipeline`, `SpeechRecognitionPipeline` (Whisper) and `TextGenerationPipeline` wrap a session with the pre- and post-processing for a task.
+Large models should not be read into a `byte[]`. `InferenceSession.CreateFromStreamAsync(accelerator, stream)` takes any seekable stream (a file, an OPFS entry, a ranged HTTP stream) and sends ONNX and GGUF weights to the GPU tensor by tensor. A GGUF model split into several files (`name-00001-of-00003.gguf`, ...) loads from the path of any one of them with `InferenceSession.CreateFromGGUFFileAsync`; from streams, combine them with `GGUFSplitStream`. Pipelines such as `ClassificationPipeline`, `DepthEstimationPipeline`, `SpeechRecognitionPipeline` (Whisper) and `TextGenerationPipeline` wrap a session with the pre- and post-processing for a task.
 
 ### 3. Generate images
 
