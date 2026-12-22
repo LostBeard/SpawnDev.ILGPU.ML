@@ -1231,6 +1231,7 @@ public partial class FusedDequantMatMul : IDisposable
             _tiledGemm ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
                 int, int, int, int>(TiledGemmImpl);
             _tiledGemm(new KernelConfig(((M + TgM - 1) / TgM) * ((N + TgN - 1) / TgN), TgThreads), input, intView, output, M, K, N, TypeCode(type));
+            LastGemmKernel = "tiled";
             return;
         }
 

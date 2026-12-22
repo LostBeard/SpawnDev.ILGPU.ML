@@ -134,23 +134,26 @@ public abstract partial class MLTestBase
         using var mm = new FusedDequantMatMul(accelerator);
         bool runs = accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm);
         double worst = 0;
+        // where x, the matrix and the output start in their buffers, in values. 48 is where an expert's row of 48 hidden values starts: 16-byte aligned, but
+        // not on WebGPU's 256-byte binding grid, where the start reaches the shader as an offset of its own (wrong there up to ILGPU 5.4.94)
+        foreach (var (xAt, offset, oAt) in new[] { (0, 64, 0), (48, 4, 7), (4, 48, 48) })
         foreach (var (K, N) in new[] { (32, 6), (256, 5), (2048 + 36, 9) })
         {
-            const int offset = 64;
-            float[] x = RandomFloats(K, seed: 40 + K), w = RandomFloats(offset + N * K + 64, seed: 41 + K);
-            using var xb = accelerator.Allocate1D(x); using var wb = accelerator.Allocate1D(w); using var o = accelerator.Allocate1D<float>(N);
-            bool ran = mm.TryF32Row(xb.View, wb.View.SubView(offset, N * K), o.View, K, N);
+            float[] xAll = RandomFloats(xAt + K, seed: 40 + K), x = xAll[xAt..], w = RandomFloats(offset + N * K + 64, seed: 41 + K);
+            using var xBuf = accelerator.Allocate1D(xAll); using var wb = accelerator.Allocate1D(w); using var o = accelerator.Allocate1D<float>(oAt + N);
+            var xb = xBuf.View.SubView(xAt, K); var oView = o.View.SubView(oAt, N);
+            bool ran = mm.TryF32Row(xb, wb.View.SubView(offset, N * K), oView, K, N);
             if (ran != runs) throw new Exception($"{K} x {N}: {(ran ? "ran" : "refused")} on {accelerator.AcceleratorType}");
-            if (mm.TryF32Row(xb.View, wb.View.SubView(offset, N * K), o.View, K - 2, N)) throw new Exception($"a row of {K - 2} values was not refused");
+            if (mm.TryF32Row(xb, wb.View.SubView(offset, N * K), oView, K - 2, N)) throw new Exception($"a row of {K - 2} values was not refused");
             if (!ran) continue;
             await accelerator.SynchronizeAsync();
-            var got = await o.CopyToHostAsync<float>(0, N);
+            var got = await o.CopyToHostAsync<float>(oAt, N);
             for (int n = 0; n < N; n++)
             {
                 double sum = 0, abs = 0;
                 for (int k = 0; k < K; k++) { double v = (double)x[k] * w[offset + n * K + k]; sum += v; abs += Math.Abs(v); }
                 double err = Math.Abs(got[n] - sum) / abs;
-                if (!(err <= 1e-6)) throw new Exception($"{K} x {N}: output {n} is {got[n]:G7}, the reference gives {sum:G7} ({err:E2} of the sum of |terms|)");
+                if (!(err <= 1e-6)) throw new Exception($"{K} x {N}, starts {xAt} / {offset} / {oAt}: output {n} is {got[n]:G7}, the reference gives {sum:G7} ({err:E2} of the sum of |terms|)");
                 worst = Math.Max(worst, err);
             }
         }

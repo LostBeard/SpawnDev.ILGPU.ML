@@ -31,7 +31,7 @@ public partial class FusedDequantMatMul
     public bool SupportsExperts(GGMLType gateUp, GGMLType down, int nEmbd, int nFf) =>
         ExpertsOneLaunch && !ForceGenericRows && _accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm)
         && gateUp is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K && down is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K
-        && nEmbd % 256 == 0 && nFf % 256 == 0 && _accelerator.MaxNumThreadsPerGroup >= ExpertDownMaxThreads;
+        && nEmbd % 256 == 0 && nFf % 256 == 0 && _accelerator.MaxNumThreadsPerGroup >= ExpertGateUpThreads;
 
     private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView<W16>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float, float>? _expGateUpQ4, _expGateUpQ5;
     private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float, float>? _expGateUpQ4One, _expGateUpQ5One;
@@ -86,7 +86,7 @@ public partial class FusedDequantMatMul
         ArrayView1D<float, Stride1D.Dense> output, int experts, int K, int N, GGMLType type)
     {
         int units = experts * (K >> 8) * (type == GGMLType.Q6_K ? 16 : 4);
-        int threads = Math.Clamp((units + 63) / 64, 1, ExpertDownMaxThreads / 32) * 32;     // about two units a thread
+        int threads = Math.Clamp((units + 63) / 64, 1, Math.Min(ExpertDownMaxThreads, _accelerator.MaxNumThreadsPerGroup) / 32) * 32;     // about two units a thread; more where the device's groups are smaller
         var config = new KernelConfig(N / 4, threads);
         var x4 = act.SubView(0, (long)experts * K).BaseView.Cast<Vec4LoadMatMul.F4>();
         if (type == GGMLType.Q6_K)
@@ -115,7 +115,7 @@ public partial class FusedDequantMatMul
     /// </summary>
     public bool TryF32Row(ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> w, ArrayView1D<float, Stride1D.Dense> output, int K, int N)
     {
-        if (!F32RowKernel || _accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm || K % 4 != 0
+        if (!F32RowKernel || _accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm || _accelerator.MaxNumThreadsPerGroup < F32RowThreads || K % 4 != 0
             || (((IContiguousArrayView)x.BaseView).IndexInBytes & 15) != 0 || (((IContiguousArrayView)w.BaseView).IndexInBytes & 15) != 0) return false;
         _f32Row ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<float, Stride1D.Dense>, int>(F32RowImpl);
         _f32Row(new KernelConfig(N, F32RowThreads), x.SubView(0, K).BaseView.Cast<Vec4LoadMatMul.F4>(), w.SubView(0, (long)N * K).BaseView.Cast<Vec4LoadMatMul.F4>(), output, K >> 2);

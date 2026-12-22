@@ -163,18 +163,18 @@ public abstract partial class MLTestBase
             foreach (var type in new[] { GGMLType.Q8_0, GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K })
                 foreach (var (K, N) in new[] { (256, 128), (512, 68), (2048, 132), (8192, 20) })
                 {
-                    const int offset = 768;
+                    const int offset = 784, xAt = 12;        // 16-byte aligned, but not on WebGPU's 256-byte binding grid
                     var rng = new Random(700 + (int)type + K);
                     int rowBytes = RowBytes(type, K);
                     var weights = MakeBlocks(type, N * K, rng);
                     var pool = new byte[offset + weights.Length + 1024];
                     rng.NextBytes(pool);
                     weights.CopyTo(pool, offset);
-                    var input = RandomFloats(K, seed: 710 + K);
-                    using var weightBuf = AllocatePadded(accelerator, pool); using var inputBuf = accelerator.Allocate1D(input); using var outBuf = accelerator.Allocate1D<float>(N + 16);
+                    float[] stored = RandomFloats(xAt + K, seed: 710 + K), input = stored[xAt..];
+                    using var weightBuf = AllocatePadded(accelerator, pool); using var inputBuf = accelerator.Allocate1D(stored); using var outBuf = accelerator.Allocate1D<float>(N + 16);
                     outBuf.View.CopyFromCPU(Enumerable.Repeat(-7f, N + 16).ToArray());
-                    fused.Forward(inputBuf.View, weightBuf.View.SubView(offset, weights.Length), outBuf.View, 1, K, N, type);
-                    var (lanes, sets) = FusedDequantMatMul.ShapeOf(type, K, N);
+                    fused.Forward(inputBuf.View.SubView(xAt, K), weightBuf.View.SubView(offset, weights.Length), outBuf.View, 1, K, N, type);
+                    var (lanes, sets) = FusedDequantMatMul.ShapeOf(type, K, N, accelerator.MaxNumThreadsPerGroup);
                     if (runs && fused.LastRowsKernel != $"shaped-{type}-{lanes}x{sets}") throw new Exception($"{type} {K} -> {N}: ran {fused.LastRowsKernel}, expected {lanes} lanes x {sets} sets");
                     await accelerator.SynchronizeAsync();
                     var got = await outBuf.CopyToHostAsync<float>(0, N + 16);

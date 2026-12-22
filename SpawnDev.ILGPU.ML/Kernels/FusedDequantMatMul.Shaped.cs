@@ -20,13 +20,13 @@ public partial class FusedDequantMatMul
 
     /// <summary>
     /// The group for one row times a [<paramref name="N"/>][<paramref name="K"/>] matrix: <c>Sets</c> sets of four outputs, <c>Lanes</c> threads each; (0, 0)
-    /// where the kernel does not apply. A row's unit is 64 values (Q6_K: 16).
+    /// where the kernel does not apply. A row's unit is 64 values (Q6_K: 16). <paramref name="maxThreads"/>: the device's largest group.
     /// </summary>
-    internal static (int Lanes, int Sets) ShapeOf(GGMLType type, int K, int N)
+    internal static (int Lanes, int Sets) ShapeOf(GGMLType type, int K, int N, int maxThreads)
     {
-        if (type is not (GGMLType.Q8_0 or GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K) || N % 4 != 0 || K % (type == GGMLType.Q8_0 ? 64 : 256) != 0) return (0, 0);
+        if (type is not (GGMLType.Q8_0 or GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K) || maxThreads < 64 || N % 4 != 0 || K % (type == GGMLType.Q8_0 ? 64 : 256) != 0) return (0, 0);
         int units = type == GGMLType.Q6_K ? K / 16 : K / 64;
-        if (units >= 32) return N / 4 <= 512 ? (Math.Min((units + 31) / 32, ShapedMaxThreads / 32) * 32, 1) : (32, 2);      // few rows: a row over several warps
+        if (units >= 32) return N / 4 <= 512 ? (Math.Min((units + 31) / 32, Math.Min(maxThreads, ShapedMaxThreads) / 32) * 32, 1) : (32, 2);      // few rows: a row over several warps
         int lanes = 4;                                                  // short rows: a lane a unit (at least 4: a set's four sums are added by four threads)
         while (lanes < units) lanes *= 2;
         return (lanes, 64 / lanes);
@@ -39,9 +39,9 @@ public partial class FusedDequantMatMul
     private bool TryShapedRow(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> output, int K, int N, GGMLType type)
     {
         if (!ShapedRows || ForceGenericRows || _accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm) return false;
-        var (lanes, sets) = ShapeOf(type, K, N);
+        var (lanes, sets) = ShapeOf(type, K, N, _accelerator.MaxNumThreadsPerGroup);
         bool wide = type is GGMLType.Q4_K or GGMLType.Q5_K;             // 16-byte weight loads
-        if (lanes == 0 || lanes * sets > _accelerator.MaxNumThreadsPerGroup || (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) != 0
+        if (lanes == 0 || (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) != 0
             || (((IContiguousArrayView)weight.BaseView).IndexInBytes & (wide ? 15 : 3)) != 0) return false;
         var config = new KernelConfig((N / 4 + sets - 1) / sets, lanes * sets);
         var x4 = input.SubView(0, K).BaseView.Cast<Vec4LoadMatMul.F4>();
