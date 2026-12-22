@@ -325,14 +325,6 @@ namespace PlaywrightMultiTest
 
                     try
                     {
-                        LogStatus("Installing Playwright browsers...");
-                        var exitCode = Microsoft.Playwright.Program.Main(new[] { "install" });
-
-                        if (exitCode != 0)
-                        {
-                            throw new Exception($"Playwright browser installation failed with exit code {exitCode}");
-                        }
-
                         // start a static file server to serve the published output
                         // Fixed port so IndexedDB persists across runs (same origin = same IDB)
                         var baseUrl = MlBaseUrl;
@@ -341,6 +333,26 @@ namespace PlaywrightMultiTest
                         testableProject.Server.Start();
                         // Desktop DemoConsole subprocesses load models/test data via HTTP.
                         Environment.SetEnvironmentVariable("TEST_SERVER_URL", baseUrl);
+
+                        // PMT_LANES without a browser lane (PMT_LANES=cuda,cpu): no browser. It used to open Chrome on the
+                        // user's screen for every scoped desktop run and schedule nothing in it (TJ, NV1080, 2026-12-21). The
+                        // server above stays: the desktop subprocesses read their test files from it.
+                        var browserClasses = project.TestClassNames();
+                        if (laneFilter != null && browserClasses.Count > 0 && !browserClasses.Any(n => MatchesLane(laneFilter, n)))
+                        {
+                            testableProject.BrowserNotNeeded = true;
+                            _enumeratedTypeNames.AddRange(browserClasses);
+                            LogStatus($"PMT_LANES selects no browser lane: the browser is not started (browser test classes: {string.Join(", ", browserClasses)})");
+                            continue;
+                        }
+
+                        LogStatus("Installing Playwright browsers...");
+                        var exitCode = Microsoft.Playwright.Program.Main(new[] { "install" });
+
+                        if (exitCode != 0)
+                        {
+                            throw new Exception($"Playwright browser installation failed with exit code {exitCode}");
+                        }
 
                         // create a playwright browser, navigate to the app, and enumerate the tests
                         LogStatus("Creating Playwright instance...");
@@ -1730,7 +1742,7 @@ namespace PlaywrightMultiTest
             // Skipping it silently is what made a startup race look like a hang for a whole morning: the
             // desktop lanes scheduled and ran, no Chromium ever appeared, and the sweep would have reported
             // ~2,500 desktop results and zero browser results as though that were a normal run. Say it.
-            if (blazor != null && blazor.Page == null)
+            if (blazor != null && blazor.Page == null && !blazor.BrowserNotNeeded)
             {
                 LogStatus("*** NO BROWSER PAGE. A Blazor WASM project was discovered but its page is null, so "
                         + "EVERY browser test (WebGPU/WebGL/Wasm) would be silently skipped. This is a setup "

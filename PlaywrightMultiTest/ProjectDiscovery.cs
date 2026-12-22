@@ -216,6 +216,28 @@ public class ProjectDetails
         }
     }
     public string WwwRoot{ get; }
+    /// <summary>
+    /// The test classes (types named *Tests) of the app's own assembly, read from the metadata of its last Release
+    /// build without loading it. Empty when the assembly is missing or unreadable: the caller must then assume that
+    /// any lane may be in it.
+    /// </summary>
+    public List<string> TestClassNames()
+    {
+        var names = new List<string>();
+        try
+        {
+            using var pe = new System.Reflection.PortableExecutable.PEReader(
+                File.OpenRead(Path.Combine(Directory, $"bin/Release/{TargetFramework}", $"{Name}.dll")));
+            var md = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(pe);
+            foreach (var h in md.TypeDefinitions)
+            {
+                var name = md.GetString(md.GetTypeDefinition(h).Name);
+                if (name.EndsWith("Tests", StringComparison.Ordinal)) names.Add(name);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or BadImageFormatException or InvalidOperationException) { names.Clear(); }
+        return names;
+    }
     public ProjectDetails(string csprojPath)
     {
         Name = Path.GetFileNameWithoutExtension(csprojPath);
