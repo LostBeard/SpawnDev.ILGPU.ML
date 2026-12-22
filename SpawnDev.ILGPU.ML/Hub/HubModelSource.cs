@@ -124,8 +124,10 @@ public class HubModelSource : ICachingModelSource, IDisposable
         {
             long got = stream.Length;
             await stream.DisposeAsync().ConfigureAwait(false);
-            await _cache.RemoveAsync(cacheKey).ConfigureAwait(false);
-            throw new InvalidDataException($"'{url}' is {got} bytes, expected {expectedBytes}: the cached copy was removed (a truncated or stale body); reload to download it again.");
+            string then;
+            try { await _cache.RemoveAsync(cacheKey).ConfigureAwait(false); then = "the cached copy was removed (a truncated or stale body); reload to download it again."; }
+            catch (IOException) { then = "and the cached copy is open in another tab or page, so it could not be removed: close that tab and load the model again."; }
+            throw new InvalidDataException($"'{url}' is {got} bytes, expected {expectedBytes}: {then}");
         }
         return stream;
     }

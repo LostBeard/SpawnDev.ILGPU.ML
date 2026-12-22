@@ -54,7 +54,7 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>The same entry open somewhere else, as in a second tab (here: a worker of its own). Held for reading: ranges still go through sync handles. Held exclusively: they come from Blob
-    /// slices, with the same bytes. Either way a delete fails, says so, and leaves the entry whole. The other side then dies without closing anything (a crashed tab): its locks go
+    /// slices, with the same bytes. Either way a delete fails, says so, and leaves the entry whole, also when only ONE of its files is held (a tab opens a file at its first range). The other side then dies without closing anything (a crashed tab): its locks go
     /// with it, ranges are fast again and the delete works.</summary>
     [TestMethod(Timeout = 120000)]
     public async Task OpfsModelCache_RangeReads_WhileAnotherPageHoldsTheFiles() => await RunTest(async accelerator =>
@@ -74,8 +74,9 @@ public abstract partial class MLTestBase
         }
         try
         {
-            foreach (string mode in new[] { "read-only", "readwrite" })
+            foreach (var (mode, onlyMiddle) in new[] { ("read-only", false), ("readwrite", false), ("read-only", true), ("readwrite", true) })
             {
+                string held = onlyMiddle ? mode + ", one of three files" : mode;
                 await cache.PutAsync("held", new MemoryStream(file));
                 using var other = QuickWorker.CreateWorkerFromJS("""
                     const held = [];
@@ -87,23 +88,23 @@ public abstract partial class MLTestBase
                 other.OnMessage += e => answer.TrySetResult(e.GetData<string>());
                 await using (var s = (OpfsEntryStream)(await cache.OpenCachedAsync("held"))!)
                 {
-                    other.PostMessage(new object[] { mode, s.Files!.ToArray() });
+                    other.PostMessage(new object[] { mode, onlyMiddle ? new[] { s.Files![1] } : s.Files!.ToArray() });
                     if (await answer.Task.WaitAsync(TimeSpan.FromSeconds(10)) is var a && a != "held") throw new Exception($"{mode}: the other side could not open the files: {a}");
                 }
-                bool sync = await Ranges($"held {mode}");
-                if (sync != (mode == "read-only")) throw new Exception($"held {mode}: ranges through {(sync ? "sync handles" : "slices")}");
+                bool sync = await Ranges($"held {held}");
+                if (sync != (mode == "read-only")) throw new Exception($"held {held}: ranges through {(sync ? "sync handles" : "slices")}");
                 string? refused = null;
                 try { await cache.RemoveAsync("held"); } catch (IOException e) { refused = e.Message; }
-                if (refused?.Contains("another tab") != true) throw new Exception($"held {mode}: the delete did not say why it cannot: {refused ?? "no error"}");
-                if (!await cache.IsCompleteAsync("held") || await cache.GetCacheSizeAsync() < Size) throw new Exception($"held {mode}: the refused delete left {await cache.GetCacheSizeAsync()} bytes, complete {await cache.IsCompleteAsync("held")}");
-                await Ranges($"held {mode}, after the refused delete");
+                if (refused?.Contains("another tab") != true) throw new Exception($"held {held}: the delete did not say why it cannot: {refused ?? "no error"}");
+                if (!await cache.IsCompleteAsync("held") || await cache.GetCacheSizeAsync() < Size) throw new Exception($"held {held}: the refused delete left {await cache.GetCacheSizeAsync()} bytes, complete {await cache.IsCompleteAsync("held")}");
+                await Ranges($"held {held}, after the refused delete");
 
                 other.Terminate();                                                          // no close(): a crash
                 var sw = System.Diagnostics.Stopwatch.StartNew();
-                while (!await Ranges("after the crash")) { if (sw.ElapsedMilliseconds > 5000) throw new Exception($"held {mode}: 5 s after the other side died its lock is still there"); await Task.Delay(50); }
-                notes.Add($"{mode}: free again {sw.ElapsedMilliseconds} ms after the crash");
+                while (!await Ranges("after the crash")) { if (sw.ElapsedMilliseconds > 5000) throw new Exception($"held {held}: 5 s after the other side died its lock is still there"); await Task.Delay(50); }
+                notes.Add($"{held}: free again {sw.ElapsedMilliseconds} ms after the crash");
                 await cache.RemoveAsync("held");
-                if (await cache.GetCacheSizeAsync() != 0) throw new Exception($"held {mode}: the entry is still there after the crash");
+                if (await cache.GetCacheSizeAsync() != 0) throw new Exception($"held {held}: the entry is still there after the crash");
             }
             Console.WriteLine("[OpfsRanges] " + string.Join("; ", notes));
         }
