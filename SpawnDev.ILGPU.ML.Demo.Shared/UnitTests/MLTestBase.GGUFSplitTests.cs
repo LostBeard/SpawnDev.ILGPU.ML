@@ -65,6 +65,7 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 300000)]
     public async Task GGUFSplit_TinyModel_MatchesReference() => await RunTest(async accelerator =>
     {
+        RequireAtomicsAndScatter(accelerator);   // the Gated DeltaNet scan: each thread writes its column of the state
         using var _simt = PinSimtGemm();
         var (whole, expected) = await LoadQwen4Tiny();
         var parts = await LoadTinyParts();

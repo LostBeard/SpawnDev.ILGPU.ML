@@ -103,13 +103,13 @@ norm + RoPE). PLE block: conv history [9, 8192]. Host: previous 2 token ids.
 QSA indexer (context past ~2K), MTP block and dflash drafter (speculative decoding only), mmproj vision,
 expert residency for 12 GB cards (Tuvok).
 
-## Port status (Lore, 2026-12-21 21:50, branch lore/qwen4exp) - READ THIS FIRST WHEN RESUMING
+## Port status (Lore + Tuvok, 2026-12-21 22:25, branch lore/qwen4exp) - READ THIS FIRST WHEN RESUMING
 Done and proven:
 - Reference + fixture (above). Routing trace for Tuvok's expert cache: `_qwen4_ref_dump/traces/csharp-moe-2000tok.npy`.
 - Library: qwen4exp routing in `GGUF/GGUFGraphBuilder.cs` (isHC branches, AddHCMix, AddPle, shared expert, trunk =
   block_count - nextn_predict_layers); ops HCExpand/HCNorm/HCGate/HCMix/HCCombine (`Kernels/HyperConnectionKernels.cs`),
   PLEEmbed/PLEGate/PLEConv (`Kernels/PleKernels.cs`, host hash + row reads in `GGUF/PleEmbedSource.cs`), GatedDeltaNet
-  `gate_sigmoid` + conv with history, MoE `act=silu` + optional biases + `OperatorRegistry.MoEExpertResolver`.
+  `gate_sigmoid` + conv with history, MoE `act=silu` + optional biases; an expert runs once for all the tokens that picked it.
 - `Qwen4Exp_TinyModel_PrefillMatchesReference`: CPU and CUDA (NV1080), largest logit error 2e-6.
 - Every new kernel at the real dimensions against the host (`MLTestBase.Qwen4KernelTests`), convs also in decode-sized steps
   through `RecurrentStateCache` and around a snapshot.
@@ -123,13 +123,16 @@ Done and proven:
 - Q5_K (65 tensors, 8.8 GB of the Unsloth file) in FusedDequantMatMul / Gather / the Wasm rows. No tensor-core GEMM for it yet.
 - Tokenizer `pre = qwen4` (Qwen3.5's word split + whole words first) and 65 other pre-tokenizer names (13 patterns, 12 checked): `Preprocessing/BpePreTokenizer.cs`,
   1,575 of 1,575 texts equal to llama.cpp on the full vocabulary. Chat template: `ChatFormat.Qwen4`, id by id against llama.cpp's rendering.
+- Decode: the tiny model equals the reference token by token, after a prefill, after a reset and around a state snapshot, on CPU, CUDA, OpenCL,
+  Velocity, WebGPU and Wasm. The 2.5e-4 seen at cursor 0 was the default BF16 K/V cache (red check: BF16 brings it back); the tests use F32. The K/V
+  cache holds the attention blocks only (`GGUFGraphBuilder.GetKvCacheGeometry`). WebGL cannot run the Gated DeltaNet scan (several stores a thread).
+- No capture records this graph: MoE and PLEEmbed say `DispatchDependsOnData`, and WebGPU decode capture also refuses recurrent state.
 
 OPEN, in this order:
-1. Decode tests (`Qwen4Exp_TinyModel_DecodeMatchesReference`, `..._StateSnapshotRestoresTheCursor`): Tuvok, with the KV cache at F32 in the
-   test helper (the default BF16 cache rounds V, which is the 2.5e-4 seen at cursor 0). Then state across steps, prefix-reuse veto.
-2. DispatchDependsOnData on PLEEmbed (Tuvok, with his master change).
+1. Experts that do not fit the card: `ExpertStore` in the MoE operator and both GGUF loaders (Tuvok, in work; `expertCacheBytes`).
+2. The prefix-reuse veto of the recurrent state has no test of its own yet.
 3. Browser: PLE rows are read one after another there (one stream position): 32,768 reads for a 2,048-token prompt. Measure, then batch.
-   No browser lane has run on this branch yet (WebGPU, Wasm); the hub needs `GGUFSplitStream.OpenAsync` where it opens a model by name.
+   The hub needs `GGUFSplitStream.OpenAsync` where it opens a model by name.
 4. Full model: needs Tuvok's expert residency (Plans/qwen4exp-expert-residency-2026-12-21.md). Then 50 greedy tokens vs llama.cpp
    top-1, and a DECODE routing trace [T,40,8] int16 for Tuvok.
 5. Later: Q5_K tensor-core GEMM, QSA indexer (context past ~2K), MTP / dflash, vision.
