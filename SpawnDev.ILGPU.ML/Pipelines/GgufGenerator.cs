@@ -264,8 +264,9 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     }
 
     /// <summary>
-    /// Answers use the model's own drafts when they were loaded (<see cref="CreateAsync"/>, drafts: true). The tokens are those of decoding one at a time: greedy, and sampled ones for the same
-    /// <see cref="GenerationConfig.Seed"/>. Qwen4-35B-A3B on an RTX 2060, five texts, greedy: 42.0 -> 36.8 ms a token, code 44.4 -> 34.5.
+    /// Answers use the model's own drafts when they were loaded (<see cref="CreateAsync"/>, drafts: true). The tokens are those of decoding one at a time, greedy or
+    /// sampled with the same <see cref="GenerationConfig.Seed"/>, as far as a step of several tokens gives each the logits it has alone. It does bit for bit on CUDA with GGUF_SHAPED_ROWS=1 (off by default). Elsewhere
+    /// other kernels round differently (up to 5e-5 in a logit measured): a near tie, or a draw next to a boundary, can then fall the other way, and the answer goes on differently from there. Qwen4-35B-A3B on an RTX 2060, five texts, greedy: 42.0 -> 36.8 ms a token, code 44.4 -> 34.5.
     /// </summary>
     public bool UseDrafts { get; set; } = true;
 

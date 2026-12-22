@@ -166,6 +166,53 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// What a check step of several tokens and a draft cost against a step of one token, on the tiny model: its products are nothing, so this is what issuing a graph's dispatches costs on each backend. Neither
+    /// is captured on WebGPU (experts and recurrent state refuse it), plain decoding of this architecture runs directly there too. Lines [qwen4 mtp].
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Qwen4Mtp_StepCost_Benchmark() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator);
+        if (accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.OpenCL or AcceleratorType.Cuda)) throw new UnsupportedTestException("the cost of dispatches matters on the GPU backends");
+        using var _simt = PinSimtGemm();
+        var (session, kv, _, tokens) = await LoadQwen4Mtp(accelerator);
+        using var _s = session; using var _k = kv;
+        const int prompt = 9, warm = 4, runs = 20; var clock = new System.Diagnostics.Stopwatch(); var line = new List<string>();
+        try
+        {
+            foreach (int m in new[] { 1, 2, 5, 8 })
+            {
+                var ms = new List<double>();
+                using var first = accelerator.Allocate1D(tokens[..prompt].Select(i => (float)i).ToArray()); using var ids = accelerator.Allocate1D(tokens[..m].Select(i => (float)i).ToArray());
+                var x = new Tensor(ids.View, new[] { 1, m }, "input_ids");
+                for (int i = 0; i < warm + runs; i++)
+                {
+                    if (i == 0 || session.DecodePastLen + m > 26) { session.ResetGGUFDecode(); await session.RunDecodeStepAsync(new() { ["input_ids"] = new Tensor(first.View, new[] { 1, prompt }, "input_ids") }); await accelerator.SynchronizeAsync(); }
+                    clock.Restart();
+                    if (m == 1) await session.RunDecodeStepAsync(new() { ["input_ids"] = x }); else await session.RunCheckStepAsync(x);
+                    await accelerator.SynchronizeAsync();
+                    if (i >= warm) ms.Add(clock.Elapsed.TotalMilliseconds);
+                }
+                ms.Sort(); line.Add($"{m} token{(m > 1 ? "s" : "")} {ms[ms.Count / 2]:F1}");
+            }
+            session.ResetGGUFDecode();
+            var rounds = new InferenceSession.MtpRounds(session) { Sure = 0, Most = 3 }; await rounds.StartAsync(tokens[..prompt]);
+            for (int i = 0; i < warm; i++) await rounds.NextAsync();
+            // medians: a first use of some kernel took 3.5 s of a round in the browser
+            var firsts = new List<double>(); var mores = new List<double>(); var backs = new List<double>();
+            for (int i = 0; i < 11; i++)
+            {
+                double f = rounds.FirstDraftMs, more = rounds.MoreDraftsMs, back = rounds.TakeBackMs;
+                await rounds.NextAsync();
+                firsts.Add(rounds.FirstDraftMs - f); mores.Add((rounds.MoreDraftsMs - more) / 3); backs.Add(rounds.TakeBackMs - back);
+            }
+            double Median(List<double> l) => l.OrderBy(v => v).ElementAt(l.Count / 2);
+            Console.WriteLine($"[qwen4 mtp] {accelerator.AcceleratorType}, ms a step: {string.Join(", ", line)}; the first draft {Median(firsts):F1}, each more {Median(mores):F1}, taking back {Median(backs):F1}");
+        }
+        finally { session.DisableGGUFDecode(); }
+    });
+
+    /// <summary>
     /// GgufGenerator with drafts, many of them right: the answers of plain greedy decoding, whatever place of a round they end at (length, stop token), with prompts in one piece and in parts. The next prompt goes
     /// on from where the answer ended, as after plain decoding, and the block then drafts what it drafts after a prompt it has read whole: nothing is missing in its own store.
     /// </summary>
@@ -230,6 +277,7 @@ public abstract partial class MLTestBase
     /// <summary>
     /// Sampled answers with drafts have the tokens of sampled answers without, for the same seed: top-k, top-p and a repetition penalty (whose window has to include the tokens of the round that is being chosen), drawn
     /// on the device and on the host. Every token takes one random number, so one draw too many or too few would change all that follow.
+    /// Red-checked with the penalty's window without the round's tokens (few candidates and a strong penalty, or it goes unnoticed) and with one more random number now and then.
     /// </summary>
     [TestMethod(Timeout = 600000)]
     public async Task Qwen4Mtp_Sampling_SameTokensForTheSameSeed() => await RunTest(async accelerator =>
@@ -242,12 +290,12 @@ public abstract partial class MLTestBase
         using var drafted = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 128, ownsStream: true, drafts: true);
         bool few = accelerator.AcceleratorType == AcceleratorType.CPU, saved = Pipelines.GgufGenerator.EnablePrefixCache; const int count = 24;
         var rnd = new Random(12); var prompt = Enumerable.Range(0, 14).Select(_ => rnd.Next(4, 512)).ToArray(); int right = 0, wrong = 0; var greedy = new List<int>();
-        Preprocessing.GenerationConfig Config(string? strategy, float penalty, int seed) => new() { MaxNewTokens = count, Strategy = strategy, TopK = 6, TopP = 0.02f, Temperature = 1.1f, RepetitionPenalty = penalty, RepeatLastN = 8, Seed = seed };
+        Preprocessing.GenerationConfig Config(string? strategy, float penalty, int seed) => new() { MaxNewTokens = count, Strategy = strategy, TopK = penalty > 1 ? 2 : 6, TopP = 0.02f, Temperature = 1.1f, RepetitionPenalty = penalty, RepeatLastN = 8, Seed = seed };
         try
         {
             Pipelines.GgufGenerator.EnablePrefixCache = false;
             foreach (bool device in few ? new[] { false } : new[] { true, false })
-                foreach (var (strategy, penalty) in few ? new[] { ("top_k", 1.6f) } : new[] { ("top_k", 1f), ("top_p", 1f), ("top_k", 1.6f), (null, 1.6f) })
+                foreach (var (strategy, penalty) in few ? new[] { ("top_k", 3f) } : new[] { ("top_k", 3f), (null, 1.6f), ("top_k", 1f), ("top_p", 1f) })
                 {
                     plain.DeviceSampling = drafted.DeviceSampling = device;
                     var config = Config(strategy, penalty, 40 + (int)(penalty * 10)); string what = $"{strategy ?? "greedy"}, penalty {penalty}, drawn on the {(device ? "device" : "host")}";
