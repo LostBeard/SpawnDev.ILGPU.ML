@@ -1,5 +1,7 @@
 using ILGPU;
 using ILGPU.Runtime;
+using SpawnDev.ILGPU.ML.GGUF;
+using SpawnDev.ILGPU.ML.Graph;
 
 namespace SpawnDev.ILGPU.ML.Kernels;
 
@@ -72,6 +74,69 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     /// <summary>True when this tensor's experts live here instead of in one resident device buffer.</summary>
     public bool Contains(string tensorName) => _parts.ContainsKey(tensorName);
 
+    /// <summary>The block <see cref="AddTensor"/> declared this tensor for; false when its experts are not here.</summary>
+    public bool TryGetBlock(string tensorName, out int block)
+    {
+        block = _parts.TryGetValue(tensorName, out var part) ? part.Block : -1;
+        return part != null;
+    }
+
+    internal MemoryBuffer? DeviceBuffer => _pool;
+
+    /// <summary>
+    /// Device memory an automatic load leaves free beside the weights and the expert pool: K/V cache, recurrent state and the scratch of a run. Not
+    /// measured on a model of the size this is for yet; a caller that knows better passes the pool's size itself.
+    /// </summary>
+    internal const long WorkingBytes = 1536L << 20;
+
+    /// <summary>
+    /// A store with the quantized expert tensors of <paramref name="graph"/>'s MoE nodes declared (the n-th node is block n), or null when the experts stay
+    /// in device memory whole. <paramref name="cacheBytes"/>: 0 = always whole; a size = always a pool of that size; null = a pool only when the device
+    /// reports its free memory and the whole model with <see cref="WorkingBytes"/> does not fit in it. The loader fills the tensors, then calls
+    /// <see cref="OpenFor"/>.
+    /// </summary>
+    public static ExpertStore? ForModel(Accelerator accelerator, ModelGraph graph, GGUFModel model, IReadOnlyDictionary<string, GGUFQuantizedWeight> quantized, long? cacheBytes)
+    {
+        if (cacheBytes == 0) return null;
+        var nodes = graph.Nodes.Where(n => n.OpType == "MoE").ToArray();
+        if (nodes.Length == 0) return null;
+        var tensors = model.Tensors.ToDictionary(t => t.Name);
+        long SizeOf(GGUFTensorInfo t) => GGMLTypes.TypeSize(t.Type, model.GetTensorElementCount(t));
+        if (cacheBytes == null)
+        {
+            if (!accelerator.TryGetFreeMemory(out long free)) return null;
+            long whole = graph.Initializers.Keys.Sum(n => tensors.TryGetValue(n, out var t) ? SizeOf(t) : 0);
+            if (whole + WorkingBytes <= free) return null;
+        }
+        int Attr(GraphNode n, string key) => n.Attributes![key].GetInt32();
+        int experts = Attr(nodes[0], "n_expert");
+        var store = new ExpertStore(accelerator, nodes.Length, experts);
+        for (int b = 0; b < nodes.Length; b++)
+        {
+            if (Attr(nodes[b], "n_expert") != experts) throw new NotSupportedException($"MoE block {b} has {Attr(nodes[b], "n_expert")} experts, block 0 has {experts}");
+            store._atOnce = Math.Max(store._atOnce, Attr(nodes[b], "n_expert_used"));
+            foreach (int input in ExpertInputs)
+                if (quantized.ContainsKey(nodes[b].Inputs[input])) store.AddTensor(nodes[b].Inputs[input], b, SizeOf(tensors[nodes[b].Inputs[input]]) / experts);
+        }
+        return store._parts.Count > 0 ? store : null;
+    }
+
+    /// <summary>The MoE node inputs that hold one matrix an expert: gate, up and down.</summary>
+    public static readonly int[] ExpertInputs = { 3, 5, 7 };
+    private int _atOnce = 1;   // experts one token needs
+
+    /// <summary>Opens a store made by <see cref="ForModel"/>, after everything else of the model is on the device: a pool of <paramref name="cacheBytes"/>, or
+    /// (null) of what is free now less <see cref="WorkingBytes"/>.</summary>
+    public void OpenFor(long? cacheBytes)
+    {
+        long bytes;
+        if (cacheBytes is long given) bytes = given;
+        else if (_acc.TryGetFreeMemory(out long free)) bytes = free - WorkingBytes;
+        else throw new InvalidOperationException("the device no longer reports its free memory");
+        Open(bytes, _atOnce);
+        Console.WriteLine($"[ExpertStore] {Slots} of {Blocks * Experts} experts on the device ({DeviceBytes >> 20} MB, {SlotBytes} bytes a slot); all of them in {HostBytes >> 20} MB of host memory, {PageLockedBytes >> 20} MB page-locked");
+    }
+
     /// <summary>Declares one of <paramref name="block"/>'s expert tensors: <see cref="Experts"/> x <paramref name="bytesPerExpert"/> bytes, expert after expert.</summary>
     public void AddTensor(string name, int block, long bytesPerExpert)
     {
@@ -90,6 +155,17 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         if (h.Bytes.Length == 0) AllocateHost(h, part.Block);
         for (int e = 0; e < Experts; e++)
             await source.ReadExactlyAsync(h.Bytes.AsMemory((int)(e * h.ExpertBytes + part.Offset), (int)part.Bytes), ct).ConfigureAwait(false);
+        part.Filled = true;
+    }
+
+    /// <summary><see cref="FillAsync"/> from a tensor that is in memory already.</summary>
+    public void Fill(string name, ReadOnlySpan<byte> bytes)
+    {
+        var part = _parts[name];
+        if (bytes.Length != part.Bytes * Experts) throw new ArgumentException($"'{name}': {bytes.Length} bytes, expected {Experts} experts of {part.Bytes}", nameof(bytes));
+        var h = _host[part.Block];
+        if (h.Bytes.Length == 0) AllocateHost(h, part.Block);
+        for (int e = 0; e < Experts; e++) bytes.Slice((int)(e * part.Bytes), (int)part.Bytes).CopyTo(h.Bytes.AsSpan((int)(e * h.ExpertBytes + part.Offset)));
         part.Filled = true;
     }
 
@@ -159,17 +235,17 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         }
     }
 
-    /// <summary>Expert <paramref name="expert"/>'s bytes of tensor <paramref name="tensorName"/> on the device; throws when <see cref="EnsureResident"/> did not put it there.</summary>
+    /// <summary>Expert <paramref name="expert"/>'s bytes of tensor <paramref name="tensorName"/> on the device, padded to whole 32-bit words (the kernels read words); throws when <see cref="EnsureResident"/> did not put it there.</summary>
     public ArrayView1D<byte, Stride1D.Dense> View(string tensorName, int expert)
     {
         var part = _parts[tensorName];
         int slot = _policy?.SlotOf(part.Block, expert) ?? -1;
         if (slot < 0) throw new InvalidOperationException($"'{tensorName}': expert {expert} is not on the device (EnsureResident comes first)");
-        return _pool!.View.SubView(slot * SlotBytes + part.Offset, part.Bytes);
+        return _pool!.View.SubView(slot * SlotBytes + part.Offset, (part.Bytes + 3) & ~3L);
     }
 
-    /// <summary>One token decoded: the clock of the eviction policy.</summary>
-    public void NextToken() => _policy?.NextToken();
+    /// <summary>The model goes through <paramref name="tokens"/> tokens (1 for a decode step): the clock of the eviction policy.</summary>
+    public void NextToken(int tokens = 1) => _policy?.NextToken(tokens);
 
     /// <summary>Frees the pool and the host copies. As for every device buffer: await the accelerator's queued work first.</summary>
     public void Dispose()

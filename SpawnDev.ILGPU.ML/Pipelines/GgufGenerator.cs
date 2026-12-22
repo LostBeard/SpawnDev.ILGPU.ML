@@ -140,9 +140,10 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     /// <param name="lora">A LoRA adapter to apply at every step (<see cref="Training.LoraAdapterSet.Load"/>), on either engine: the batch decoder gets
     /// a <see cref="Training.LoraRuntime"/> this generator owns; the session engine gets the adapters inserted into its graph at load
     /// (<see cref="Training.GraphAutograd.AddLora"/>), the same unmerged math. Null = the base model.</param>
+    /// <param name="expertCacheBytes">Mixture-of-experts models: device memory for the routed experts, see <see cref="InferenceSession.CreateFromGGUFStreamAsync"/>.</param>
     public static async Task<GgufGenerator> CreateAsync(Accelerator accelerator, Stream gguf, int maxSeqLen = 4096, GGUFModel? model = null,
         Action<string, int>? onProgress = null, GgufEngine engine = GgufEngine.Auto, bool ownsStream = false, CancellationToken ct = default,
-        Training.LoraAdapterSet? lora = null)
+        Training.LoraAdapterSet? lora = null, long? expertCacheBytes = null)
     {
         if (!gguf.CanSeek) throw new ArgumentException("GgufGenerator.CreateAsync requires a seekable stream.", nameof(gguf));
         if (model == null)
@@ -166,7 +167,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
             if (engine == GgufEngine.BatchDecoder) throw new NotSupportedException("GgufEngine.BatchDecoder: " + reason);
         }
         gguf.Seek(0, SeekOrigin.Begin);
-        var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, gguf, onProgress, ct, parsedHeader: model,
+        var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, gguf, onProgress, ct, parsedHeader: model, expertCacheBytes: expertCacheBytes,
             graphTransform: lora == null ? null : (graph, weights) => Training.GraphAutograd.AddLora(graph, weights, lora.GgufTargets, lora.Rank, lora.Alpha * lora.Strength, lora.Tensors))
             .ConfigureAwait(false);
         return new GgufGenerator(session, accelerator, model, maxSeqLen) { _ownedSession = session, _ownedStream = ownsStream ? gguf : null, EngineReason = reason };

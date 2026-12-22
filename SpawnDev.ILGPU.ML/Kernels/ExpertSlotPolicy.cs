@@ -48,8 +48,8 @@ internal sealed class ExpertSlotPolicy
     /// <summary>The slot holding this expert, or -1.</summary>
     public int SlotOf(int block, int expert) => _slotOf[Key(block, expert)];
 
-    /// <summary>Call once per decoded token, after its last block: the clock the decay runs on.</summary>
-    public void NextToken() => _token++;
+    /// <summary>Moves the clock the decay runs on: by one for a decoded token, by its length for a prompt.</summary>
+    public void NextToken(int tokens = 1) => _token += tokens;
 
     /// <summary>
     /// One block's step: gives every expert in <paramref name="experts"/> (distinct ids) a slot. <paramref name="missed"/>[i] = the caller must upload

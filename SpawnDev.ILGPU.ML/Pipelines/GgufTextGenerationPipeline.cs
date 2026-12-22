@@ -139,10 +139,10 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
     /// <see cref="Dispose"/>. Mirrors Transformers.js <c>pipeline('text-generation', path)</c>.
     /// </summary>
     public static async Task<GgufTextGenerationPipeline> CreateFromFileAsync(Accelerator accelerator, string ggufPath,
-        int maxSeqLen = 4096, Action<string, int>? onProgress = null, CancellationToken ct = default, GgufEngine engine = GgufEngine.Auto)
+        int maxSeqLen = 4096, Action<string, int>? onProgress = null, CancellationToken ct = default, GgufEngine engine = GgufEngine.Auto, long? expertCacheBytes = null)
     {
-        var fs = new FileStream(ggufPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, useAsync: true);
-        try { return new GgufTextGenerationPipeline(await GgufGenerator.CreateAsync(accelerator, fs, maxSeqLen, null, onProgress, engine, ownsStream: true, ct).ConfigureAwait(false)); }
+        var fs = GGUFSplitStream.OpenFile(ggufPath);   // any file of a split model opens all of them
+        try { return new GgufTextGenerationPipeline(await GgufGenerator.CreateAsync(accelerator, fs, maxSeqLen, null, onProgress, engine, ownsStream: true, ct, expertCacheBytes: expertCacheBytes).ConfigureAwait(false)); }
         catch { fs.Dispose(); throw; }
     }
 
@@ -153,11 +153,11 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
     /// demand; the batch engine disposes it with itself).
     /// </summary>
     public static async Task<GgufTextGenerationPipeline> CreateFromStreamAsync(Accelerator accelerator, Stream seekableGguf,
-        int maxSeqLen = 4096, Action<string, int>? onProgress = null, CancellationToken ct = default, GgufEngine engine = GgufEngine.Auto)
+        int maxSeqLen = 4096, Action<string, int>? onProgress = null, CancellationToken ct = default, GgufEngine engine = GgufEngine.Auto, long? expertCacheBytes = null)
     {
         if (!seekableGguf.CanSeek)
             throw new ArgumentException("CreateFromStreamAsync requires a seekable stream.", nameof(seekableGguf));
-        return new GgufTextGenerationPipeline(await GgufGenerator.CreateAsync(accelerator, seekableGguf, maxSeqLen, null, onProgress, engine, ownsStream: false, ct).ConfigureAwait(false));
+        return new GgufTextGenerationPipeline(await GgufGenerator.CreateAsync(accelerator, seekableGguf, maxSeqLen, null, onProgress, engine, ownsStream: false, ct, expertCacheBytes: expertCacheBytes).ConfigureAwait(false));
     }
 
     /// <summary>

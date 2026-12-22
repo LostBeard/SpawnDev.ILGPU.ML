@@ -132,10 +132,9 @@ public class OperatorRegistry : IDisposable
     public RecurrentStateCache? RecurrentState { get; set; }
     /// <summary>Host side of Qwen4's PLE (n-gram hash + row reads); set by the session for a model with a PLE table, else null.</summary>
     public GGUF.PleEmbedSource? PleSource { get; set; }
-    /// <summary>Optional seam for expert residency: given an expert tensor's name and an expert index, the bytes of that
-    /// expert's slice on the device (same layout as the slice of the resident tensor), or null to read the resident tensor.
-    /// The MoE operator asks it for every routed expert; unset = every expert tensor is resident whole.</summary>
-    public Func<string, int, ArrayView1D<byte, Stride1D.Dense>?>? MoEExpertResolver { get; set; }
+    /// <summary>The experts of a model whose expert tensors are not on the device whole (the session owns it and sets it at load); null = they are.
+    /// The MoE operator makes the experts its router picked resident there and reads them from its slots.</summary>
+    internal ExpertStore? Experts { get; set; }
     public ActivationKernels Activations { get; }
     public ReductionKernels Reductions { get; }
     public PoolingKernels Pooling { get; }

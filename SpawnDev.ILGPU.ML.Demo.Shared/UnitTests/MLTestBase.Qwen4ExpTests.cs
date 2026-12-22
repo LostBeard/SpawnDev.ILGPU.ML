@@ -109,6 +109,113 @@ public abstract partial class MLTestBase
         if (trunk != 3) throw new Exception($"with one MTP block of 4 the cache covers {trunk} blocks, expected 3");
     });
 
+    private static async Task<float[]> Qwen4Prefill(Accelerator accelerator, InferenceSession session, float[] tokens, int vocab)
+    {
+        using var ids = accelerator.Allocate1D(tokens);
+        var o = await session.RunAsync(new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(ids.View, new[] { 1, tokens.Length }, "input_ids") });
+        var t = o.TryGetValue("logits", out var l) ? l : o.Values.First();
+        int n = tokens.Length * vocab;
+        using var read = accelerator.Allocate1D<float>(n);
+        await read.View.CopyFromAsync(t.Data.SubView(0, n));
+        await accelerator.SynchronizeAsync();
+        return await read.CopyToHostAsync<float>(0, n);
+    }
+
+    /// <summary>
+    /// Experts that do not all fit on the device: with a pool of 3 of the 32 experts (4 blocks x 8), and with the 2 one token needs, prefill and decode give the
+    /// exact bits of the model with every expert resident. Both loaders; a pool too small for one token is refused at load.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Qwen4Exp_ExpertCache_GivesTheBitsOfTheResidentModel() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator);   // the Gated DeltaNet scan: each thread writes its column of the state
+        using var _simt = PinSimtGemm();
+        var (bytes, expected) = await LoadQwen4Tiny();
+        var tokens = expected.GetProperty("tokens").EnumerateArray().Select(t => (float)t.GetInt32()).ToArray();
+        int vocab = Qwen4Logits(expected)[0].Length, T = tokens.Length;
+
+        async Task<(float[] Prefill, float[] Decode)> RunBoth(InferenceSession session)
+        {
+            var prefill = await Qwen4Prefill(accelerator, session, tokens, vocab);
+            using var kv = Qwen4KvCache(accelerator, bytes, 64);
+            session.EnableGGUFDecode(kv);
+            try
+            {
+                var steps = new List<float>(await Qwen4DecodeStep(accelerator, session, tokens[..5], vocab));
+                for (int pos = 5; pos < T; pos++) steps.AddRange(await Qwen4DecodeStep(accelerator, session, new[] { tokens[pos] }, vocab));
+                return (prefill, steps.ToArray());
+            }
+            finally { session.DisableGGUFDecode(); }
+        }
+        static void SameBits(string what, float[] got, float[] want)
+        {
+            for (int i = 0; i < want.Length; i++)
+                if (BitConverter.SingleToInt32Bits(got[i]) != BitConverter.SingleToInt32Bits(want[i])) throw new Exception($"{what}: value {i} is {got[i]:G9}, with every expert resident {want[i]:G9}");
+        }
+
+        (float[] Prefill, float[] Decode) want;
+        long residentBytes, slot;
+        using (var resident = InferenceSession.CreateFromGGUF(accelerator, bytes, null, false, null, expertCacheBytes: 0))
+        {
+            if (resident.Experts != null) throw new Exception("expertCacheBytes: 0 must keep every expert on the device");
+            want = await RunBoth(resident);
+            residentBytes = resident.DeviceBytes;
+        }
+        using (var all = InferenceSession.CreateFromGGUF(accelerator, bytes, null, false, null, expertCacheBytes: 1 << 28))
+        {
+            var store = all.Experts ?? throw new Exception("a given pool size must be used");
+            if (store.Slots != 32) throw new Exception($"{store.Slots} slots, the model has 32 experts");
+            slot = store.SlotBytes;
+            var got = await RunBoth(all);
+            SameBits("32 slots, prefill", got.Prefill, want.Prefill); SameBits("32 slots, decode", got.Decode, want.Decode);
+            if (store.Misses > 32) throw new Exception($"{store.Misses} uploads with a slot for each of the 32 experts");
+        }
+        foreach (int slots in new[] { 3, 2 })
+        {
+            using var stream = new MemoryStream(bytes);
+            using var cached = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, expertCacheBytes: slots * slot + 17);
+            var store = cached.Experts!;
+            if (store.Slots != slots) throw new Exception($"{store.Slots} slots, expected {slots}");
+            var got = await RunBoth(cached);
+            SameBits($"{slots} slots, prefill", got.Prefill, want.Prefill); SameBits($"{slots} slots, decode", got.Decode, want.Decode);
+            if (store.Misses <= 32) throw new Exception($"{slots} slots: only {store.Misses} uploads, nothing was evicted");
+            if (cached.DeviceBytes >= residentBytes) throw new Exception($"{slots} slots: {cached.DeviceBytes} device bytes, all resident {residentBytes}");
+            Console.WriteLine($"[qwen4exp experts] {slots} of 32 slots: {store.Hits} hits, {store.Misses} uploads, same bits; {cached.DeviceBytes} device bytes, {residentBytes} with all experts resident");
+        }
+        try { using var tooSmall = InferenceSession.CreateFromGGUF(accelerator, bytes, null, false, null, expertCacheBytes: slot); }
+        catch (InvalidOperationException ex) when (ex.Message.Contains("a step needs 2")) { return; }
+        throw new Exception("a pool of one slot was accepted for a model that runs 2 experts a token");
+    });
+
+    /// <summary>With no pool size given, the free device memory decides: every expert is resident when the model fits, else the pool takes what the rest of the model left.</summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Qwen4Exp_ExpertCache_FollowsTheFreeMemory() => await RunTest(async accelerator =>
+    {
+        var (bytes, _) = await LoadQwen4Tiny();
+        long slot, rest;
+        using (var stream = new MemoryStream(bytes))   // the in-memory loader keeps its transpose temporaries in a browser
+        using (var probe = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, expertCacheBytes: 1 << 28))
+        {
+            await accelerator.SynchronizeAsync();
+            slot = probe.Experts!.SlotBytes; rest = probe.DeviceBytes - probe.Experts.DeviceBytes;
+        }
+        long? before = accelerator.DeviceMemoryBudgetBytes;
+        try
+        {
+            accelerator.DeviceMemoryBudgetBytes = accelerator.AllocatedDeviceBytes + Kernels.ExpertStore.WorkingBytes + rest + 5 * slot + slot / 2;
+            using (var stream = new MemoryStream(bytes))
+            using (var tight = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream))
+            {
+                if (tight.Experts == null) throw new Exception("the model does not fit the budget, yet every expert is resident");
+                if (tight.Experts.Slots != 5) throw new Exception($"{tight.Experts.Slots} slots, the budget leaves room for 5");
+            }
+            accelerator.DeviceMemoryBudgetBytes = accelerator.AllocatedDeviceBytes + Kernels.ExpertStore.WorkingBytes + (1 << 28);
+            using var roomy = InferenceSession.CreateFromGGUF(accelerator, bytes);
+            if (roomy.Experts != null) throw new Exception("the model fits the budget, yet its experts are in a pool");
+        }
+        finally { accelerator.DeviceMemoryBudgetBytes = before; }
+    });
+
     private static async Task<float[]> Qwen4DecodeStep(Accelerator accelerator, InferenceSession session, float[] tokens, int vocab)
     {
         using var ids = accelerator.Allocate1D(tokens);

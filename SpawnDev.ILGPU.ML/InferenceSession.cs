@@ -2363,10 +2363,14 @@ public class InferenceSession : IDisposable, IDeviceSized
     /// reachable with <see cref="TryGetWeight"/>), nodes and inputs/outputs it adds are compiled, and shape recompiles reuse the
     /// transformed graph. The training path (<see cref="Training.GraphAutograd"/>) adds LoRA adapters and the backward pass here.
     /// </summary>
+    /// <param name="expertCacheBytes">Mixture-of-experts models: the device memory for the routed experts. Null = all of them on the device when the model
+    /// fits its free memory, otherwise a pool in what is left (desktop CUDA and AMD OpenCL report free memory; elsewhere only with
+    /// <see cref="Accelerator.DeviceMemoryBudgetBytes"/>). A size = a pool of that size. 0 = always all on the device. With a pool every expert also stays in
+    /// host memory, and the ones a token needs are uploaded when they are missing. The output is the same either way.</param>
     public static InferenceSession CreateFromGGUF(
         Accelerator accelerator, byte[] ggufBytes,
         Action<string, int>? onProgress, bool acceptInputsEmbeds,
-        Action<ModelGraph, Dictionary<string, float[]>>? graphTransform)
+        Action<ModelGraph, Dictionary<string, float[]>>? graphTransform, long? expertCacheBytes = null)
     {
         // Parse GGUF
         onProgress?.Invoke("parse", 0);
@@ -2408,6 +2412,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         // were finalized later (a GC in the NEXT load), releasing JS buffers an upload record still named; that load then failed at once
         // ("ilgpuWebGPUPlan.submitBatch: upload target ... is not held"). Disposed, each buffer submits its pending work first.
         BufferPool? poolOnFailure = null;
+        Kernels.ExpertStore? experts = null;
         try
         {
         var compiled = new GraphCompiler(registry) { EnableOptimization = true }.Compile(graph);
@@ -2431,11 +2436,18 @@ public class InferenceSession : IDisposable, IDeviceSized
         var uploadedQuant = new Dictionary<byte[], ArrayView1D<byte, Stride1D.Dense>>(
             ReferenceEqualityComparer.Instance);
         int loaded = 0;
+        experts = Kernels.ExpertStore.ForModel(accelerator, graph, ggufModel, quantizedWeightsTyped, expertCacheBytes);
         foreach (var (name, data) in cpuWeightsAll)
         {
             if (graph.Initializers.TryGetValue(name, out var shape))
             {
-                if (quantizedWeightsTyped.TryGetValue(name, out var qw))
+                if (experts?.Contains(name) == true)
+                {
+                    experts.Fill(name, quantizedWeightsTyped[name].Bytes);
+                    quantizedTypes[name] = quantizedWeightsTyped[name].Type;
+                    gpuWeights[name] = Tensor.ShapeOnly(shape, name);
+                }
+                else if (quantizedWeightsTyped.TryGetValue(name, out var qw))
                 {
                     if (!uploadedQuant.TryGetValue(qw.Bytes, out var qView))
                     {
@@ -2522,6 +2534,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         onProgress?.Invoke("ready", 100);
 
         var ownedDisposables = quantizedBuffers.Cast<IDisposable>().Concat(transposeTemps).Concat(lowPBuffers).ToList();
+        if (experts != null) { experts.OpenFor(expertCacheBytes); registry.Experts = experts; ownedDisposables.Add(experts); }
         var session = new InferenceSession(accelerator, registry, compiled, executor, pool, gpuWeights)
         {
             ModelName = graph.Name,
@@ -2533,6 +2546,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         catch
         {
             try { poolOnFailure?.Dispose(); } catch { /* the build's own failure is the one to report */ }
+            try { experts?.Dispose(); } catch { }
             try { registry.Dispose(); } catch { }
             throw;
         }
@@ -2548,14 +2562,14 @@ public class InferenceSession : IDisposable, IDeviceSized
     public static async Task<InferenceSession> CreateFromGGUFFileAsync(
         Accelerator accelerator, string ggufPath,
         Action<string, int>? onProgress = null, CancellationToken ct = default, bool acceptInputsEmbeds = false,
-        Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null)
+        Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null, long? expertCacheBytes = null)
     {
         _ = ShaderCacheStore.WarmOnceAsync(accelerator);   // starts the stored shaders' import while the model parses; the first run awaits it before its kernels load (browser WebGPU; awaiting it here put its OPFS read ahead of the parse: ~72 ms of a return visit's create, Bones 2026-11-26)
         var source = GGUF.GGUFSplitStream.OpenFile(ggufPath);
         bool keep = false;
         try
         {
-            var session = await CreateFromGGUFStreamAsync(accelerator, source, onProgress, ct, acceptInputsEmbeds, graphTransform: graphTransform).ConfigureAwait(false);
+            var session = await CreateFromGGUFStreamAsync(accelerator, source, onProgress, ct, acceptInputsEmbeds, graphTransform: graphTransform, expertCacheBytes: expertCacheBytes).ConfigureAwait(false);
             keep = session.ReadsGgufSource;
             if (keep) (session._ownedBuffers ??= new()).Add(source);
             return session;
@@ -2567,6 +2581,9 @@ public class InferenceSession : IDisposable, IDeviceSized
     /// n-gram table per token): the stream given to <see cref="CreateFromGGUFStreamAsync"/> must then stay open as long as the session.</summary>
     public bool ReadsGgufSource => _registry.PleSource != null;
 
+    /// <summary>The routed experts of a model that keeps only part of them on the device; null when all of them are.</summary>
+    internal Kernels.ExpertStore? Experts => _registry.Experts;
+
     /// <summary>
     /// Create an InferenceSession from a SEEKABLE .gguf stream by STREAMING the weights to the GPU — never
     /// materializing the whole model as a byte[] (impossible past ~2 GB). The header is parsed async; small
@@ -2576,10 +2593,14 @@ public class InferenceSession : IDisposable, IDeviceSized
     /// returned session it must outlive the session. A split model: <see cref="GGUF.GGUFSplitStream"/>. Mirrors <see cref="CreateFromGGUF"/>
     /// (byte[]); the only difference is the quantized upload path.
     /// </summary>
+    /// <param name="expertCacheBytes">Mixture-of-experts models: the device memory for the routed experts. Null = all of them on the device when the model
+    /// fits its free memory, otherwise a pool in what is left (desktop CUDA and AMD OpenCL report free memory; elsewhere only with
+    /// <see cref="Accelerator.DeviceMemoryBudgetBytes"/>). A size = a pool of that size. 0 = always all on the device. With a pool every expert also stays in
+    /// host memory, and the ones a token needs are uploaded when they are missing. The output is the same either way.</param>
     public static async Task<InferenceSession> CreateFromGGUFStreamAsync(
         Accelerator accelerator, Stream stream,
         Action<string, int>? onProgress = null, CancellationToken ct = default, bool acceptInputsEmbeds = false, GGUF.GGUFModel? parsedHeader = null,
-        Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null)
+        Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null, long? expertCacheBytes = null)
     {
         _ = ShaderCacheStore.WarmOnceAsync(accelerator);   // starts the stored shaders' import while the model parses; the first run awaits it before its kernels load (browser WebGPU; awaiting it here put its OPFS read ahead of the parse: ~72 ms of a return visit's create, Bones 2026-11-26)
         if (!stream.CanSeek)
@@ -2632,6 +2653,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         // were finalized later (a GC in the NEXT load), releasing JS buffers an upload record still named; that load then failed at once
         // ("ilgpuWebGPUPlan.submitBatch: upload target ... is not held"). Disposed, each buffer submits its pending work first.
         BufferPool? poolOnFailure = null;
+        Kernels.ExpertStore? experts = null;
         try
         {
         var compiled = new GraphCompiler(registry) { EnableOptimization = true }.Compile(graph);
@@ -2677,13 +2699,20 @@ public class InferenceSession : IDisposable, IDeviceSized
         double _wlQuantMs = 0, _wlLowPMs = 0, _wlHostMs = 0, _wlTransposeMs = 0;
         var _wlHostWorst = new List<(string Name, long Bytes, double Ms)>();
         int _wlTotal = cpuWeightsAll.Count, _wlLastPct = -1;
+        experts = Kernels.ExpertStore.ForModel(accelerator, graph, ggufModel, quantizedWeightsTyped, expertCacheBytes);
 
         foreach (var (name, data) in cpuWeightsAll)
         {
             long _wlT0 = System.Diagnostics.Stopwatch.GetTimestamp();
             if (!graph.Initializers.TryGetValue(name, out var shape)) continue;
 
-            if (quantizedWeightsTyped.TryGetValue(name, out var qw))
+            if (experts?.Contains(name) == true)
+            {
+                await using (var bytes = ggufModel.OpenTensorStream(name)) await experts.FillAsync(name, bytes, ct).ConfigureAwait(false);
+                quantizedTypes[name] = quantizedWeightsTyped[name].Type;
+                gpuWeights[name] = Tensor.ShapeOnly(shape, name);
+            }
+            else if (quantizedWeightsTyped.TryGetValue(name, out var qw))
             {
                 object dedupKey = qw.StreamOffset >= 0 ? qw.StreamOffset : qw.Bytes;
                 if (!uploadedQuant.TryGetValue(dedupKey, out var qView))
@@ -2810,6 +2839,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         registry.QuantizedWeightTypes = quantizedTypes.Count > 0 ? quantizedTypes : null;
         var executor = new GraphExecutor(accelerator, compiled, gpuWeights, constantFloatValues,
             quantizedWeights: gpuQuantizedWeights.Count > 0 ? gpuQuantizedWeights : null);
+        if (experts != null) { experts.OpenFor(expertCacheBytes); registry.Experts = experts; }   // last: the pool takes what the rest of the model left
         onProgress?.Invoke("ready", 100);
 
         var session = new InferenceSession(accelerator, registry, compiled, executor, pool, gpuWeights)
@@ -2818,6 +2848,7 @@ public class InferenceSession : IDisposable, IDeviceSized
             _ownedBuffers = (quantizedBuffers.Count > 0 || lowPBuffers.Count > 0)
                 ? quantizedBuffers.Cast<IDisposable>().Concat(lowPBuffers).ToList() : null
         };
+        if (experts != null) (session._ownedBuffers ??= new()).Add(experts);
         // Dynamic-shape recompilation: a Run at a growing decode length recompiles (CPU-only; GPU weights
         // are reused) rather than running the seq=1 compile shape and dropping all but the first token.
         session.EnableShapeRecompilation(graph, constSeed, floatSeed, enableOptimization: true);
@@ -2828,6 +2859,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         catch
         {
             try { poolOnFailure?.Dispose(); } catch { /* the build's own failure is the one to report */ }
+            try { experts?.Dispose(); } catch { }
             try { registry.Dispose(); } catch { }
             throw;
         }
@@ -3771,6 +3803,7 @@ public class InferenceSession : IDisposable, IDeviceSized
                 {
                     if (owned is MemoryBuffer mb) buffers.Add(Tensors.BufferPool.RawBuffer(mb));
                     else if (owned is WeightLoader { DeviceBuffer: { } wb }) buffers.Add(Tensors.BufferPool.RawBuffer(wb));
+                    else if (owned is Kernels.ExpertStore { DeviceBuffer: { } eb }) buffers.Add(Tensors.BufferPool.RawBuffer(eb));
                 }
             long total = 0;
             foreach (var b in buffers) if (!b.IsDisposed) total += b.LengthInBytes;

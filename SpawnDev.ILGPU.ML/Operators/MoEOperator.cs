@@ -1,6 +1,7 @@
 using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.ILGPU.ML.GGUF;
+using SpawnDev.ILGPU.ML.Kernels;
 using SpawnDev.ILGPU.ML.Tensors;
 
 namespace SpawnDev.ILGPU.ML.Operators;
@@ -129,20 +130,39 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         int T = d.T, k = d.TopK, nEmbd = d.NEmbd, nFf = d.NFf, pairs = T * k;
         var sel = new int[pairs]; var w = new float[pairs];
         for (int t = 0; t < T; t++)
+        {
             TopKSoftmax(logitsHost.AsSpan(t * d.NExpert, d.NExpert), sel.AsSpan(t * k, k), w.AsSpan(t * k, k));
+            // by expert, the order of the rows: a token's experts then add up in the same order however the rows are cut into batches, so neither the
+            // batch size nor the expert store's slot count changes a bit of the output
+            sel.AsSpan(t * k, k).Sort(w.AsSpan(t * k, k));
+        }
 
         // expert e's rows are first[e] .. first[e + 1], in token order
         var first = new int[d.NExpert + 1];
         foreach (int e in sel) first[e + 1]++;
         for (int e = 0; e < d.NExpert; e++) first[e + 1] += first[e];
 
+        // Experts that are not all on the device: a batch may need at most as many of them as the store has slots.
+        var store = reg.Experts;
+        int block = -1;
+        if (store != null)
+            foreach (int input in ExpertStore.ExpertInputs)
+                if (store.TryGetBlock(ctx.InputNames[input], out block)) break;
+        if (block < 0) store = null;
+        else if (block == 0) store!.NextToken(T);
+        int maxExperts = store?.Slots ?? d.NExpert;
+
         // batches of whole experts (an expert has at most T rows, so it always fits)
         int maxRows = Math.Max(T, Math.Min(pairs, BatchRows)), batchRows = 0;
         var batches = new List<(int From, int To)>();       // expert ranges
         for (int from = 0; from < d.NExpert;)
         {
-            int to = from + 1;
-            while (to < d.NExpert && first[to + 1] - first[from] <= maxRows) to++;
+            int to = from + 1, picked = first[to] > first[from] ? 1 : 0;
+            while (to < d.NExpert && first[to + 1] - first[from] <= maxRows)
+            {
+                if (first[to + 1] > first[to] && ++picked > maxExperts) break;
+                to++;
+            }
             int rows = first[to] - first[from];
             if (rows > 0) { batches.Add((from, to)); batchRows = Math.Max(batchRows, rows); }
             from = to;
@@ -175,6 +195,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
 
         var pool = ctx.Pool;
         var x = ctx.Inputs[0].Data; var output = ctx.Outputs[0].Data;
+        var resident = store != null ? new int[Math.Min(maxExperts, d.NExpert)] : Array.Empty<int>();
         var planBuf = pool.Rent(new[] { plan.Length }, "_moe_plan");
         var xRows = T == 1 ? null : pool.Rent(new[] { batchRows, nEmbd }, "_moe_x");      // one token: every expert reads the same row, x itself
         var gate = pool.Rent(new[] { batchRows, nFf }, "_moe_gate");
@@ -189,6 +210,12 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
             {
                 var (from, to) = batches[b];
                 int row0 = first[from], rows = first[to] - row0;
+                if (store != null)
+                {
+                    int n = 0;
+                    for (int e = from; e < to; e++) if (first[e + 1] > first[e]) resident[n++] = e;
+                    store.EnsureResident(block, resident.AsSpan(0, n));
+                }
                 if (xRows != null) reg.Gather.GatherAxis0Float(x, planView.SubView(row0, rows), xRows.Data, rows, nEmbd, T);
                 for (int e = from; e < to; e++)
                 {
@@ -255,19 +282,18 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         string? name = inputIdx < ctx.InputNames.Length ? ctx.InputNames[inputIdx] : null;
         long perExpertElems = (long)K * N;
 
-        if (name != null && ctx.QuantizedWeights != null && ctx.QuantizedWeights.TryGetValue(name, out var qAll))
+        ArrayView1D<byte, Stride1D.Dense> qAll = default;
+        bool stored = expertIdx >= 0 && name != null && reg.Experts?.Contains(name) == true;
+        if (stored || (name != null && ctx.QuantizedWeights != null && ctx.QuantizedWeights.TryGetValue(name, out qAll)))
         {
             // The operator's OWN registry holds the types (as MatMul / Gather read them). ctx.Registry is only set on
             // some executors: a decode-step executor (RunDecodeStepAsync, a shape recompile) left it null, so every MoE
             // model threw here on its first decode step while its prefill ran (found with qwen4exp-tiny, 2026-12-21).
             var types = reg.QuantizedWeightTypes ?? ctx.Registry?.QuantizedWeightTypes;
-            var qType = types != null && types.TryGetValue(name, out var qt) ? qt
+            var qType = types != null && types.TryGetValue(name!, out var qt) ? qt
                 : throw new InvalidOperationException($"MoE: quantized expert '{name}' has no GGMLType registered.");
             long bytesPerExpert = GGMLTypes.TypeSize(qType, perExpertElems);
-            // One seam for expert residency (OperatorRegistry.MoEExpertResolver): a cache hands back the expert's bytes
-            // wherever they live on the device; without one the expert is a slice of the resident tensor.
-            var qView = expertIdx < 0 ? qAll
-                : reg.MoEExpertResolver?.Invoke(name, expertIdx) ?? qAll.SubView(expertIdx * bytesPerExpert, bytesPerExpert);
+            var qView = stored ? reg.Experts!.View(name!, expertIdx) : expertIdx < 0 ? qAll : qAll.SubView(expertIdx * bytesPerExpert, bytesPerExpert);
             reg.FusedDequant.Forward(a, qView, outView, M, K, N, qType);
             return;
         }
