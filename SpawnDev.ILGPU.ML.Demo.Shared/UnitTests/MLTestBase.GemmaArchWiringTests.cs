@@ -68,6 +68,12 @@ public abstract partial class MLTestBase
             ("gemma3.attention.sliding_window", (uint)slidingWindow),
             ("gemma3.rope.freq_base", ropeFreqBase),
         };
+        return BuildMetadataOnlyGGUF(meta);
+    }
+
+    /// <summary>A GGUF file with these keys and no tensors.</summary>
+    private static byte[] BuildMetadataOnlyGGUF((string Key, object Value)[] meta)
+    {
         using var ms = new MemoryStream();
         using var bw = new BinaryWriter(ms);
         bw.Write((byte)'G'); bw.Write((byte)'G'); bw.Write((byte)'U'); bw.Write((byte)'F');
