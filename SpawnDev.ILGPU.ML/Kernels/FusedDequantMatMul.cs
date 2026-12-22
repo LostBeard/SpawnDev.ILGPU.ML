@@ -900,10 +900,10 @@ public partial class FusedDequantMatMul : IDisposable
         // 3x the Q6_K one. They barrier only in the final reduction (WebGPU-uniform), so WebGPU takes them too instead of the per-element kernel. The opt-in CUDA dp4a /
         // warp kernels keep precedence when enabled; GGUF_GEMV_ROWS_GENERIC=1 restores the per-type GEMVs.
         bool cudaOptIn = (EnableDp4aGemv && CudaCaps.Dp4a(_accelerator)) || (EnableWarpGemv && _accelerator.AcceleratorType == AcceleratorType.Cuda);
-        if (M == 1 && !ForceGenericRows && !ForcePerElementGemv && !cudaOptIn && _accelerator.AcceleratorType != AcceleratorType.WebGL
+        if ((M == 1 || M <= RowsMax && FewRows) && !ForceGenericRows && !ForcePerElementGemv && !cudaOptIn && _accelerator.AcceleratorType != AcceleratorType.WebGL
             && (type is GGMLType.Q8_0 or GGMLType.Q8_0G or GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K))
         {
-            ForwardRows(input, weightQuant, output, 1, K, N, type);
+            ForwardRows(input, weightQuant, output, M, K, N, type);
             return;
         }
         if (M == 1 && !gpuBrowser && !ForcePerElementGemv)
@@ -2771,6 +2771,8 @@ public partial class FusedDequantMatMul : IDisposable
     }
 
     // ── multi-row GEMV (M = 2..8): the GEMV's group-per-column shape with each decoded weight multiplied into M rows ──
+    /// <summary>A/B: <see cref="Forward"/> takes <see cref="ForwardRows"/> for 2..<see cref="RowsMax"/> rows too, not for one only (env GGUF_FEW_ROWS=0).</summary>
+    public static bool FewRows = Environment.GetEnvironmentVariable("GGUF_FEW_ROWS") != "0";
     /// <summary>The most rows <see cref="ForwardRows"/> takes.</summary>
     public const int RowsMax = 8;
     private readonly Dictionary<(int M, int K, int N, int T), MemoryBuffer1D<int, Stride1D.Dense>> _rowsParams = new();

@@ -195,6 +195,28 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
             waitedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             return last.GetAsArray1D();
         }
+        if (args.FirstOrDefault(a => a.StartsWith("group="))?[6..] is string groups)   // what a step with several tokens costs (speculative decoding): the text's tokens in groups of each size in turn, no token twice
+        {
+            var sizes = groups.Split(',').Select(int.Parse).ToArray(); const int prefix = 400, share = 24;
+            var ids = tok.Encode(File.ReadAllText(text![..text!.LastIndexOf(':')]))[..textTokens];
+            session.ResetGGUFDecode(); await Step(ids[..prefix]); Experts();
+            var ms = sizes.ToDictionary(m => m, _ => new List<double>()); var missed = sizes.ToDictionary(m => m, _ => 0L); int at = prefix;
+            for (int round = 0; at + sizes.Length * share <= ids.Length; round++)
+                foreach (int m in sizes)
+                    for (int done = 0; done + m <= share; done += m, at += m)
+                    {
+                        long before = session.Experts?.Misses ?? 0;
+                        sw.Restart(); await Step(ids[at..(at + m)]);
+                        if (round == 0) continue;                       // compiles
+                        ms[m].Add(sw.Elapsed.TotalMilliseconds); missed[m] += (session.Experts?.Misses ?? 0) - before;
+                    }
+            foreach (int m in sizes)
+            {
+                var t = ms[m].Order().ToArray();
+                Console.WriteLine($"{m} tokens a step: {t.Length,4} steps, median {t[t.Length / 2],6:F1} ms, mean {t.Average(),6:F1} ms = {t.Average() / m,5:F1} a token, {missed[m] / (double)t.Length,6:F1} misses a step");
+            }
+            return 0;
+        }
         if (args.Contains("profile"))   // where a decode step goes: by op type, by block, and the nodes outside the blocks (what does not grow with the block count)
         {
             bool prefill = args.Contains("prefill");   // the prompt of the file's last entry, from an empty state every time, instead of one token
@@ -208,7 +230,8 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
             }
             var feed = new Queue<int>(c.GetProperty("tokens").EnumerateArray().Select(v => v.GetInt32()));
             int Next() { int t = feed.Dequeue(); feed.Enqueue(t); return t; }
-            Task<float[]> One() { if (!prefill) return Step(new[] { Next() }); session.ResetGGUFDecode(); return Step(promptIds); }
+            int width = args.FirstOrDefault(a => a.StartsWith("step="))?[5..] is string w ? int.Parse(w) : 1;   // tokens a decode step
+            Task<float[]> One() { if (!prefill) return Step(Enumerable.Range(0, width).Select(_ => Next()).ToArray()); session.ResetGGUFDecode(); return Step(promptIds); }
             int few = prefill ? 5 : 20;
             await Step(promptIds);
             for (int i = 0; i < few / 2; i++) await One();
