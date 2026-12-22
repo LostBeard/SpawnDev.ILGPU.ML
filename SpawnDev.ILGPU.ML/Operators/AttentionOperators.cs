@@ -67,6 +67,11 @@ public class RoPEOperator(OperatorRegistry reg) : IOnnxOperator
 ///        causal:i (default 1), window:i (0 or >= seqKV = global/no window),
 ///        scale:f (default/&lt;= 0 = 1/sqrt(head_dim); gemma passes its
 ///        query_pre_attn_scalar-derived value), kv_offset:i (default 0)
+/// Optional: in[3] sinks [n_heads]; in[4] key_blocks [seqQ, budget] with key_block_size:i (sparse attention, Qwen4): row q names the blocks of
+///     key_block_size positions that query q attends to, for all heads, ascending, as whole numbers in fp32. It attends to them and to the incomplete
+///     block it stands in. Its first min(budget, complete blocks up to q) entries are read, the rest may hold anything. Causal only.
+///     The graph always has the input; while the step's last query still has all its blocks (FusedAttentionKernel.NeedsKeyList) it is not read and may
+///     hold anything: attention is dense then, which gives the same bits.
 /// out: [attn] [n_heads, seqQ, head_dim] (same layout as q).
 /// </summary>
 public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
@@ -168,6 +173,17 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisp
         ArrayView1D<float, Stride1D.Dense>? sinksView = sinksT != null ? sinksT.Data : (ArrayView1D<float, Stride1D.Dense>?)null;
         int sinkCount = sinksT?.ElementCount ?? 0;
 
+        // Optional 5th input = the key blocks each query attends to (sparse attention); see the class summary. Without it every key is attended.
+        var keysT = ctx.Inputs.Length > 4 && ctx.Inputs[4] != null && ctx.Inputs[4].ElementCount > 0 ? ctx.Inputs[4] : null;
+        ArrayView1D<float, Stride1D.Dense>? keyBlocks = keysT != null ? keysT.Data : (ArrayView1D<float, Stride1D.Dense>?)null;
+        int keyBudget = keysT != null ? keysT.Shape[^1] : 0, keyBlockSize = ctx.GetInt("key_block_size", 0);
+        if (keysT != null)
+        {
+            if (keysT.ElementCount != (long)seqQ * keyBudget || keyBlockSize <= 0)
+                throw new InvalidOperationException($"FusedAttention key_blocks must be [{seqQ}, budget], one row per query position, with key_block_size > 0; got [{string.Join(",", keysT.Shape)}] and {keyBlockSize}.");
+            if (!Kernels.FusedAttentionKernel.NeedsKeyList((long)kvOffset + seqQ, keyBlockSize, keyBudget)) keyBlocks = null;
+        }
+
         // seq_major_out: the graph builder sets this when it has DROPPED the post-attention Transpose[0,2,1,3],
         // so FusedAttention must write its output directly in seq-major [1,seq,heads,hd] layout (p[11]).
         bool seqMajor = ctx.GetInt("seq_major_out", 0) == 1;
@@ -188,10 +204,16 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisp
             int kvRowStride = k.Shape[^2] * k.Shape[^1]; // maxSeq * hd — the store's per-head element pitch
             if (LowPWeightDispatch.IsLowP(k))
                 reg.FusedAttention.ForwardStrided(q.Data, k.AsView<BFloat16>(), v.AsView<BFloat16>(), ctx.Outputs[0].Data,
-                    nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV);
+                    nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize);
             else
                 reg.FusedAttention.ForwardStrided(q.Data, k.Data, v.Data, ctx.Outputs[0].Data,
-                    nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV);
+                    nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize);
+            return;
+        }
+        if (keyBlocks != null)   // one pass without a cache: K / V are contiguous
+        {
+            reg.FusedAttention.ForwardStrided(q.Data, k.Data, v.Data, ctx.Outputs[0].Data,
+                nHeads, kvHeads, seqQ, seqKV, headDim, causal, effWindow, kvOffset, scale, seqKV * headDim, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize);
             return;
         }
 
