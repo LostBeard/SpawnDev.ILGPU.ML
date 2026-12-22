@@ -222,10 +222,45 @@ public abstract partial class MLTestBase
                 }
             }
             if (right < answers) throw new Exception($"{right} drafts were right in {answers} answers: the test does not test much");
-            // sampling and penalties decode one token at a time
-            var sampled = await drafted.GenerateAsync(Ids(12), new SpawnDev.ILGPU.ML.Preprocessing.GenerationConfig { MaxNewTokens = 4, Strategy = "top_k", TopK = 4, Temperature = 1f, Seed = 3 });
-            if (drafted.LastDrafts != null || sampled.GeneratedTokenIds.Length == 0) throw new Exception("sampling used drafts");
             Console.WriteLine($"[qwen4 mtp] {answers} answers and their follow-ups as plain greedy, {right} right drafts");
+        }
+        finally { Pipelines.GgufGenerator.EnablePrefixCache = saved; }
+    });
+
+    /// <summary>
+    /// Sampled answers with drafts have the tokens of sampled answers without, for the same seed: top-k, top-p and a repetition penalty (whose window has to include the tokens of the round that is being chosen), drawn
+    /// on the device and on the host. Every token takes one random number, so one draw too many or too few would change all that follow.
+    /// </summary>
+    [TestMethod(Timeout = 600000)]
+    public async Task Qwen4Mtp_Sampling_SameTokensForTheSameSeed() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator);
+        using var _simt = PinSimtGemm();
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        var bytes = await http.GetByteArrayAsync("test-models/qwen4exp-tiny-mtp.gguf");
+        using var plain = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 128, ownsStream: true);
+        using var drafted = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 128, ownsStream: true, drafts: true);
+        bool few = accelerator.AcceleratorType == AcceleratorType.CPU, saved = Pipelines.GgufGenerator.EnablePrefixCache; const int count = 24;
+        var rnd = new Random(12); var prompt = Enumerable.Range(0, 14).Select(_ => rnd.Next(4, 512)).ToArray(); int right = 0, wrong = 0; var greedy = new List<int>();
+        Preprocessing.GenerationConfig Config(string? strategy, float penalty, int seed) => new() { MaxNewTokens = count, Strategy = strategy, TopK = 6, TopP = 0.02f, Temperature = 1.1f, RepetitionPenalty = penalty, RepeatLastN = 8, Seed = seed };
+        try
+        {
+            Pipelines.GgufGenerator.EnablePrefixCache = false;
+            foreach (bool device in few ? new[] { false } : new[] { true, false })
+                foreach (var (strategy, penalty) in few ? new[] { ("top_k", 1.6f) } : new[] { ("top_k", 1f), ("top_p", 1f), ("top_k", 1.6f), (null, 1.6f) })
+                {
+                    plain.DeviceSampling = drafted.DeviceSampling = device;
+                    var config = Config(strategy, penalty, 40 + (int)(penalty * 10)); string what = $"{strategy ?? "greedy"}, penalty {penalty}, drawn on the {(device ? "device" : "host")}";
+                    var want = (await plain.GenerateAsync(prompt, config)).GeneratedTokenIds;
+                    if (want.Length < 12 || want.Distinct().Count() < 6) throw new Exception($"{what}: {string.Join(" ", want)}: an answer that tests little");
+                    drafted.ConfigureRounds = r => r.Oracle = p => p - prompt.Length is >= 0 and var i && i < want.Length && i % 5 != 4 ? want[i] : 7;
+                    var got = (await drafted.GenerateAsync(prompt, config)).GeneratedTokenIds;
+                    if (!got.SequenceEqual(want)) throw new Exception($"{what}: {string.Join(" ", got)}, without drafts {string.Join(" ", want)}");
+                    if (drafted.LastDrafts is not { } d) throw new Exception($"{what}: no drafts");
+                    right += d.Right; wrong += d.Drafted - d.Right;
+                }
+            if (right < 12 || wrong == 0) throw new Exception($"{right} right and {wrong} wrong drafts test little");
+            Console.WriteLine($"[qwen4 mtp] sampled answers with and without drafts are the same, {right} right and {wrong} wrong drafts");
         }
         finally { Pipelines.GgufGenerator.EnablePrefixCache = saved; }
     });

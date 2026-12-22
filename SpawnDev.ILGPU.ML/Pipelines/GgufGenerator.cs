@@ -142,7 +142,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     /// a <see cref="Training.LoraRuntime"/> this generator owns; the session engine gets the adapters inserted into its graph at load
     /// (<see cref="Training.GraphAutograd.AddLora"/>), the same unmerged math. Null = the base model.</param>
     /// <param name="expertCacheBytes">Mixture-of-experts models: device memory for the routed experts, see <see cref="InferenceSession.CreateFromGGUFStreamAsync"/>.</param>
-    /// <param name="drafts">Load the model's own block for speculative decoding when it has one (Qwen4's MTP block; about 550 MB more host memory there) and use it for greedy generation: the same tokens, sooner,
+    /// <param name="drafts">Load the model's own block for speculative decoding when it has one (Qwen4's MTP block; about 550 MB more host memory there) and use it: the same tokens, sooner,
     /// see <see cref="UseDrafts"/>. Not together with <paramref name="lora"/>: the block does not know the adapter.</param>
     public static async Task<GgufGenerator> CreateAsync(Accelerator accelerator, Stream gguf, int maxSeqLen = 4096, GGUFModel? model = null,
         Action<string, int>? onProgress = null, GgufEngine engine = GgufEngine.Auto, bool ownsStream = false, CancellationToken ct = default,
@@ -264,8 +264,8 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     }
 
     /// <summary>
-    /// Greedy generation uses the model's own drafts when they were loaded (<see cref="CreateAsync"/>, drafts: true). The tokens are those of plain greedy decoding. Qwen4-35B-A3B on an RTX 2060, five texts:
-    /// 42.5 -> 38.3 ms a token, code 44.8 -> 36.0. Sampling and a repetition penalty decode one token at a time.
+    /// Answers use the model's own drafts when they were loaded (<see cref="CreateAsync"/>, drafts: true). The tokens are those of decoding one at a time: greedy, and sampled ones for the same
+    /// <see cref="GenerationConfig.Seed"/>. Qwen4-35B-A3B on an RTX 2060, five texts, greedy: 42.0 -> 36.8 ms a token, code 44.4 -> 34.5.
     /// </summary>
     public bool UseDrafts { get; set; } = true;
 
@@ -431,11 +431,53 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
         double firstTokenMs = -1;   // Stats: when step 0's token was known on the host (after its readback: the GPU work is done)
         int prefilled = stepIds.Length;
 
-        // Greedy generation with the model's own drafts (UseDrafts): the prompt runs through the MTP block as well, then rounds of drafts and checks give one to a few tokens each.
-        bool drafting = UseDrafts && _session.HasMtp && config?.Strategy is not ("top_k" or "top_p") && !(config?.RepetitionPenalty is float penalty && penalty != 1.0f);
+        // Generation with the model's own drafts (UseDrafts): the prompt runs through the MTP block as well, then rounds of drafts and checks give one to a few tokens each.
+        bool drafting = UseDrafts && _session.HasMtp;
+        bool sampling = config?.Strategy is "top_k" or "top_p", penalizing = config?.RepetitionPenalty is float penalty && penalty != 1.0f;
+        var chosen = new List<int>();      // with drafts: the answer so far with the tokens of the round that is being chosen, for the penalty
         InferenceSession.MtpRounds? rounds = null;
         var ahead = new Queue<int>(); int used = 1;      // tokens of the last round that are not taken yet, and how many are (Begin's token counts as one)
         LastDrafts = null;
+
+        // The settings of a draw on the device, for the token after `said`; 0 when there is none.
+        double Stage(List<int> said) => UseDeviceSampling && (sampling || penalizing && said.Count > 0) ? StageDeviceSample(config, said, rng) : 0.0;
+
+        // The next token from one row of logits: penalty, strategy and random number as the settings say. `staged`: what Stage returned for it.
+        async Task<int> ChooseAsync(ArrayView1D<float, Stride1D.Dense> lastLogits, int vocab, List<int> said, double staged)
+        {
+            bool repPen = penalizing && said.Count > 0;
+            if (!sampling && !repPen)
+            {
+                return await _argmax.ArgMaxAsync(lastLogits, vocab); // greedy on the GPU, read back one int
+            }
+            else if (UseDeviceSampling)
+            {
+                // penalty, candidates and draw on the device: one int read (it used to copy the row, synchronise, then read the
+                // whole vocabulary: two waits and ~vocab*4 bytes per token)
+                var (tok, row) = await DeviceSampleAsync(lastLogits, vocab, staged);
+                return tok ?? (config?.Strategy switch
+                {
+                    "top_k" => TextGenerationSampler.TopK(row!, config.TopK, config.Temperature, _fallbackRng),
+                    "top_p" => TextGenerationSampler.TopP(row!, config.TopP, config.Temperature, _fallbackRng),
+                    _ => TextGenerationSampler.Greedy(row!),
+                });
+            }
+            else
+            {
+                var read = EnsureLogitsReadBuf(vocab);
+                await read.View.SubView(0, vocab).CopyFromAsync(lastLogits);
+                await _accelerator.SynchronizeAsync();
+                var logits = await read.CopyToHostAsync<float>(0, vocab);
+                if (repPen)
+                    TextGenerationSampler.ApplyRepetitionPenalty(logits, RepeatWindow(said, config!.RepeatLastN), config!.RepetitionPenalty);
+                return config?.Strategy switch
+                {
+                    "top_k" => TextGenerationSampler.TopK(logits, config.TopK, config.Temperature, rng),
+                    "top_p" => TextGenerationSampler.TopP(logits, config.TopP, config.Temperature, rng),
+                    _ => TextGenerationSampler.Greedy(logits),
+                };
+            }
+        }
 
         // One more token of the answer. False: it ends the turn.
         async Task<bool> TakeAsync(int next)
@@ -466,10 +508,9 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
             int? fastToken = null;        // greedy single-fence replay token (skips the logits section)
             float[]? fastLogits = null;   // sampled single-fence replay logits (host array, skips the GPU read)
             bool penaltyApplied = false;  // the device sampler already penalised the row these logits came from
-            bool wantSampling = config?.Strategy is "top_k" or "top_p";
-            bool wantRepPen = config?.RepetitionPenalty is float rpv && rpv != 1.0f;
+            bool wantSampling = sampling, wantRepPen = penalizing;
             // a device draw this step: its settings go up NOW, before the forward is queued (on CUDA/OpenCL a later upload waits for the forward)
-            double stagedU = UseDeviceSampling && (wantSampling || (wantRepPen && generated.Count > 0)) ? StageDeviceSample(config, generated, rng) : 0.0;
+            double stagedU = Stage(generated);
             {
                 if (EnableWebGPUDecodeCapture && stepIds.Length == 1)
                 {
@@ -578,45 +619,24 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
             long lastOff = (long)(seqOut - 1) * vocab;
             var lastLogits = logitsT.Data.SubView(lastOff, vocab);
 
-            bool sampling = wantSampling;
-            bool repPen = wantRepPen && generated.Count > 0;
-            if (!sampling && !repPen)
-            {
-                next = await _argmax.ArgMaxAsync(lastLogits, vocab); // greedy on the GPU, read back one int
-            }
-            else if (UseDeviceSampling)
-            {
-                // penalty, candidates and draw on the device: one int read (it used to copy the row, synchronise, then read the
-                // whole vocabulary: two waits and ~vocab*4 bytes per token)
-                var (tok, row) = await DeviceSampleAsync(lastLogits, vocab, stagedU);
-                next = tok ?? (config?.Strategy switch
-                {
-                    "top_k" => TextGenerationSampler.TopK(row!, config.TopK, config.Temperature, _fallbackRng),
-                    "top_p" => TextGenerationSampler.TopP(row!, config.TopP, config.Temperature, _fallbackRng),
-                    _ => TextGenerationSampler.Greedy(row!),
-                });
-            }
-            else
-            {
-                var read = EnsureLogitsReadBuf(vocab);
-                await read.View.SubView(0, vocab).CopyFromAsync(lastLogits);
-                await _accelerator.SynchronizeAsync();
-                var logits = await read.CopyToHostAsync<float>(0, vocab);
-                if (repPen)
-                    TextGenerationSampler.ApplyRepetitionPenalty(logits, RepeatWindow(generated, config!.RepeatLastN), config!.RepetitionPenalty);
-                next = config?.Strategy switch
-                {
-                    "top_k" => TextGenerationSampler.TopK(logits, config.TopK, config.Temperature, rng),
-                    "top_p" => TextGenerationSampler.TopP(logits, config.TopP, config.Temperature, rng),
-                    _ => TextGenerationSampler.Greedy(logits),
-                };
-            }
+            next = await ChooseAsync(lastLogits, vocab, generated, stagedU);
             }   // end !fastToken (logits path)
 
             if (!await TakeAsync(next)) break;
 
             stepIds = new[] { next }; // incremental decode: after the prefill, feed only the new token
-            if (drafting && _session.MtpReady) { rounds = new InferenceSession.MtpRounds(_session); ConfigureRounds?.Invoke(rounds); rounds.Begin(next); }
+            if (drafting && _session.MtpReady)
+            {
+                rounds = new InferenceSession.MtpRounds(_session); ConfigureRounds?.Invoke(rounds); rounds.Begin(next);
+                chosen.AddRange(generated);
+                if (sampling || penalizing)
+                    rounds.Choose = async (row, vocab) =>
+                    {
+                        int token = await ChooseAsync(row, vocab, chosen, Stage(chosen));
+                        chosen.Add(token);
+                        return token;
+                    };
+            }
             }
             // _inputIdsBuf / _logitsReadBuf are instance-owned — disposed in Dispose(), never per-token
         }

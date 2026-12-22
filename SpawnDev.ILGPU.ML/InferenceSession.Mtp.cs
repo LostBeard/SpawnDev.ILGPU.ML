@@ -119,13 +119,16 @@ public partial class InferenceSession
     }
 
     /// <summary>
-    /// Greedy generation with the MTP block's drafts: the tokens are the trunk's own greedy choices, only sooner. The block drafts on while it gives all its drafts so far a chance of <see cref="Sure"/> to be right
+    /// Generation with the MTP block's drafts: the tokens are the trunk's own choices, only sooner: its greedy ones, or whatever <see cref="Choose"/> draws from each row of its logits, in order, as without
+    /// drafts. A draft counts when it is the token that was chosen; so a sampled answer has the same tokens for the same random numbers. The block drafts on while it gives all its drafts so far a chance of <see cref="Sure"/> to be right
     /// (Plans/qwen4-mtp-2026-12-22.md: no text gets slower that way), at most <see cref="Most"/> tokens; then one step of the trunk checks them. Unsure from the start = a plain decode step.
     /// </summary>
     internal sealed class MtpRounds(InferenceSession session)
     {
         public double Sure { get; set; } = 0.9;
         public int Most { get; set; } = 4;
+        /// <summary>Chooses the token of one row of the trunk's logits (row, vocabulary); called for one token after another until one is not the draft. Null: the best one.</summary>
+        internal Func<ArrayView1D<float, Stride1D.Dense>, int, Task<int>>? Choose;
         /// <summary>Tests: the draft for a position instead of the block's own (which still runs), and every draft of the block in order.</summary>
         internal Func<int, int>? Oracle;
         internal List<int>? Log;
@@ -152,7 +155,9 @@ public partial class InferenceSession
             session.MtpFollows = true;
             try { logits = (await session.RunDecodeStepAsync(new() { ["input_ids"] = ids.Tensor }).ConfigureAwait(false))["logits"]; }
             finally { session.MtpFollows = false; }
-            int first = (await TopAsync(logits, 1).ConfigureAwait(false))[0].Token;
+            int vocab = logits.Shape[^1];
+            int first = Choose == null ? (await TopAsync(logits, 1).ConfigureAwait(false))[0].Token
+                : await Choose(logits.Data.SubView(logits.ElementCount - vocab, vocab), vocab).ConfigureAwait(false);
             Begin(first);
             return first;
         }
@@ -229,13 +234,27 @@ public partial class InferenceSession
             using var step = Upload(drafts.ToArray());
             var o = m == 1 ? await session.RunDecodeStepAsync(new() { ["input_ids"] = step.Tensor }).ConfigureAwait(false) : await session.RunCheckStepAsync(step.Tensor).ConfigureAwait(false);
             await session._accelerator.SynchronizeAsync().ConfigureAwait(false); Lap(ref CheckMs);
-            var own1 = await TopAsync(o["logits"], m).ConfigureAwait(false);
+            int right = 0, next;
+            if (Choose == null)
+            {
+                var best = await TopAsync(o["logits"], m).ConfigureAwait(false);
+                while (right < m - 1 && best[right].Token == drafts[right + 1]) right++;
+                next = best[right].Token;
+            }
+            else
+            {
+                var l = o["logits"]; int vocab = l.Shape[^1]; long at = l.ElementCount - (long)m * vocab;
+                while (true)
+                {
+                    next = await Choose(l.Data.SubView(at + (long)right * vocab, vocab), vocab).ConfigureAwait(false);
+                    if (right == m - 1 || next != drafts[right + 1]) break;
+                    right++;
+                }
+            }
             Lap(ref ReadCheckMs);
-            int right = 0;
-            while (right < m - 1 && own1[right].Token == drafts[right + 1]) right++;
             Right += right;
             _step = m; _ran = true;         // the wrong ones are taken back when it is known how many of the right ones are used
-            _new = drafts.Skip(1).Take(right).Append(own1[right].Token).ToArray(); _h = o[session.TrunkResidualName!];
+            _new = drafts.Skip(1).Take(right).Append(next).ToArray(); _h = o[session.TrunkResidualName!];
             return _new;
         }
 
