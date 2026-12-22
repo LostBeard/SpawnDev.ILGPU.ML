@@ -103,38 +103,36 @@ norm + RoPE). PLE block: conv history [9, 8192]. Host: previous 2 token ids.
 QSA indexer (context past ~2K), MTP block and dflash drafter (speculative decoding only), mmproj vision,
 expert residency for 12 GB cards (Tuvok).
 
-## Port status (Lore, 2026-12-21 21:10, branch lore/qwen4exp) - READ THIS FIRST WHEN RESUMING
+## Port status (Lore, 2026-12-21 21:50, branch lore/qwen4exp) - READ THIS FIRST WHEN RESUMING
 Done and proven:
 - Reference + fixture (above). Routing trace for Tuvok's expert cache: `_qwen4_ref_dump/traces/csharp-moe-2000tok.npy`.
 - Library: qwen4exp routing in `GGUF/GGUFGraphBuilder.cs` (isHC branches, AddHCMix, AddPle, shared expert, trunk =
   block_count - nextn_predict_layers); ops HCExpand/HCNorm/HCGate/HCMix/HCCombine (`Kernels/HyperConnectionKernels.cs`),
   PLEEmbed/PLEGate/PLEConv (`Kernels/PleKernels.cs`, host hash + row reads in `GGUF/PleEmbedSource.cs`), GatedDeltaNet
   `gate_sigmoid` + conv with history, MoE `act=silu` + optional biases + `OperatorRegistry.MoEExpertResolver`.
-- `Qwen4Exp_TinyModel_PrefillMatchesReference`: GREEN on CPU and CUDA (NV1080), largest logit error 2e-6.
+- `Qwen4Exp_TinyModel_PrefillMatchesReference`: CPU and CUDA (NV1080), largest logit error 2e-6.
+- Every new kernel at the real dimensions against the host (`MLTestBase.Qwen4KernelTests`), convs also in decode-sized steps
+  through `RecurrentStateCache` and around a snapshot.
+- **REAL WEIGHTS on CUDA**: the quantized cut of blocks 0, 1, 3 (`_qwen4_ref_dump/qwen4-L013-q4.gguf`: Q4_K / Q5_K / Q6_K experts, Q8_0,
+  BF16, F16 conv, the PLE table read from the file) gives the numpy reference's top 20 in the same order, largest log-probability
+  difference 0.00035, at 12 and at 79 tokens. Recipe: DemoConsole `GGUFTOP <gguf> <ids|text:...> CUDA`, then `qwen4exp_ref.py` with the
+  printed ids (PYTHONIOENCODING=utf-8).
+- Split GGUF: `GGUF/GGUFSplitStream.cs` (all files as one stream, one address space); `CreateFromGGUFFileAsync` takes any one file's path;
+  `GGUFModel.OpenTensorStream(name)` for the expert store. The session owns the files of a model that reads them during inference
+  (`InferenceSession.ReadsGgufSource`). PLE rows: distinct, sorted, exact size, 32 reads in flight (`GetTensorRowsFloat32Async`), every weight type.
+- Q5_K (65 tensors, 8.8 GB of the Unsloth file) in FusedDequantMatMul / Gather / the Wasm rows. No tensor-core GEMM for it yet.
+- Tokenizer `pre = qwen4` (Qwen3.5's word split + whole words first) and 65 other pre-tokenizer names (13 patterns, 12 checked): `Preprocessing/BpePreTokenizer.cs`,
+  1,575 of 1,575 texts equal to llama.cpp on the full vocabulary. Chat template: `ChatFormat.Qwen4`, id by id against llama.cpp's rendering.
 
 OPEN, in this order:
-1. **Decode tests are RED** (`Qwen4Exp_TinyModel_DecodeMatchesReference`, `..._StateSnapshotRestoresTheCursor`), same on
-   CPU and CUDA: the very first 1-token step at cursor 0 gives logit -0.1764073 where the reference (and our own
-   prefill) gives -0.176156: 2.5e-4, tolerance 1e-4. Position 0 uses no carried state (history and scan state are
-   zero, attention sees one token), so this is NOT the RecurrentStateCache: it is something the seq=1 decode
-   executor computes differently from the seq=12 prefill (candidates, none checked yet: an M=1 GEMV route of
-   FusedDequantMatMul for Q8_0 / Q4_K / IQ4_NL, the KV-cache FusedAttention path at one token, a shape-recompile
-   difference). First step: run the SAME single token through `RunAsync` (no decode mode) and compare; then
-   bisect by node (`GraphExecutor.TraceShapesPrefix` / extra graph outputs). The LFM2 decode test accepts 2e-3,
-   so the library may always have had this; find the cause before touching the tolerance.
-   Not yet exercised at all because of it: state across steps, snapshot/restore, prefix-reuse veto.
-2. Kernel tests at real dims against a host oracle (HC kernels n=2048 hc=4 lr=256; PLE gate/conv with history
-   C=8192 K=4 dilation 3; GDN conv with history), plus a red check of the tiny-model tests (flip gate_sigmoid).
-3. After Tuvok's master change (IOnnxOperator.DispatchDependsOnData): rebase, set it true on PLEEmbed, drop the
-   PLEEmbed check in WebGPUDecodeCapture.TryCaptureAsync (keep the RecurrentStateCache one).
-4. Split GGUF (`-00001-of-00002`): the loader must open file 2 for `per_layer_token_embd` (PleEmbedSource reads
-   rows through GGUFModel.GetTensorRowFloat32; today the model only knows file 1).
-5. Real weights in C#: run the quantized cut of blocks 0,1,3 (`make_truncated_gguf.py --pick 0,1,3`, 14 GB with the
-   table) on CUDA and compare with `qwen4exp_ref.py` logits (real dims, Q4_K/Q5_K experts, BF16, F16 conv).
-6. Tokenizer `pre = qwen4` and the chat template against llama-server `/tokenize` / `/apply-template`.
-7. Full model: needs Tuvok's expert residency (Plans/qwen4exp-expert-residency-2026-12-21.md). Then 50 greedy
-   tokens vs llama.cpp top-1, and a DECODE routing trace [T,40,8] int16 for Tuvok.
-8. Later: QSA indexer (context past ~2K), MTP / dflash, vision.
+1. Decode tests (`Qwen4Exp_TinyModel_DecodeMatchesReference`, `..._StateSnapshotRestoresTheCursor`): Tuvok, with the KV cache at F32 in the
+   test helper (the default BF16 cache rounds V, which is the 2.5e-4 seen at cursor 0). Then state across steps, prefix-reuse veto.
+2. DispatchDependsOnData on PLEEmbed (Tuvok, with his master change).
+3. Browser: PLE rows are read one after another there (one stream position): 32,768 reads for a 2,048-token prompt. Measure, then batch.
+   No browser lane has run on this branch yet (WebGPU, Wasm); the hub needs `GGUFSplitStream.OpenAsync` where it opens a model by name.
+4. Full model: needs Tuvok's expert residency (Plans/qwen4exp-expert-residency-2026-12-21.md). Then 50 greedy tokens vs llama.cpp
+   top-1, and a DECODE routing trace [T,40,8] int16 for Tuvok.
+5. Later: Q5_K tensor-core GEMM, QSA indexer (context past ~2K), MTP / dflash, vision.
 
 Oracle recipe (NV1080): llama-server is `C:\Users\TJ\.unsloth\llama.cpp\build\bin\Release\llama-server.exe`
 (`--device none -ngl 0 --flash-attn off --spec-type none --no-mmproj-auto`, `/completion` with `n_probs`); it never
