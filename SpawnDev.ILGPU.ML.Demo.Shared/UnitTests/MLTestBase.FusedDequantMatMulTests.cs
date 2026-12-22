@@ -84,9 +84,66 @@ public abstract partial class MLTestBase
     [TestMethod]
     public async Task FusedDequantMatMul_MatchesOracle_IQ4_NL() => await FusedMatMulOracle(GGMLType.IQ4_NL);
     [TestMethod]
+    public async Task FusedDequantMatMul_MatchesOracle_Q5_K() => await FusedMatMulOracle(GGMLType.Q5_K);
+    [TestMethod]
     public async Task FusedDequantMatMul_MultiRow_MatchesOracle_IQ4_NL() => await MultiRowMatMulOracle(GGMLType.IQ4_NL, 40);
     [TestMethod]
+    public async Task FusedDequantMatMul_MultiRow_MatchesOracle_Q5_K() => await MultiRowMatMulOracle(GGMLType.Q5_K, 40);
+    [TestMethod]
     public async Task FusedDequantMatMul_RegBlocked_MatchesOracle_IQ4_NL() => await MultiRowMatMulOracle(GGMLType.IQ4_NL, 80);
+    [TestMethod]
+    public async Task FusedDequantMatMul_RegBlocked_MatchesOracle_Q5_K() => await MultiRowMatMulOracle(GGMLType.Q5_K, 80);
+
+    /// <summary>
+    /// One MoE expert as Qwen4's expert store runs it: gate / up 2048 -> 512 and down 512 -> 2048, for one token, a few and more than a GEMM tile, on the default
+    /// kernels, with the weights at a 256-byte aligned offset inside a bigger buffer of other bytes. Q4_K, Q5_K and Q6_K are what its files mix. The error is
+    /// measured against the sum of |terms| (every eighth output and the last, so the host oracle stays cheap in a browser).
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task FusedDequantMatMul_ExpertShapes_AtAnOffset_MatchOracle() => await RunTest(async accelerator =>
+    {
+        using var fused = new FusedDequantMatMul(accelerator);
+        // The CPU backend emulates 64- and 256-thread groups: at the full sizes this took minutes on 8 threads and starved the lanes beside it (2026-12-21).
+        // There: an eighth of the outputs and no 70-row case (TiledGemm_AllTypes covers that kernel); row lengths, types and offset stay.
+        bool cpu = accelerator.AcceleratorType == AcceleratorType.CPU;
+        var rowCounts = cpu ? new[] { 1, 5 } : new[] { 1, 5, 70 };
+        foreach (var type in new[] { GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K })
+            foreach (var (K, N) in cpu ? new[] { (2048, 64), (512, 256) } : new[] { (2048, 512), (512, 2048) })
+            {
+                const int offset = 768;
+                // CUDA runs Q4_K / Q6_K on the tensor cores, whose weights are rounded to f16 (the bound of MmaKQuantGemmTests); every other route is fp32 (measured 1.3e-7)
+                double bound = accelerator.AcceleratorType == AcceleratorType.Cuda && type != GGMLType.Q5_K ? 2e-3 : 1e-6;
+                var rng = new Random(300 + (int)type + K);
+                int rowBytes = RowBytes(type, K);
+                var weights = MakeBlocks(type, N * K, rng);
+                var pool = new byte[offset + weights.Length + 1024];
+                rng.NextBytes(pool);
+                weights.CopyTo(pool, offset);
+                var columns = Enumerable.Range(0, N).Where(n => n % 8 == 0 || n == N - 1).ToArray();
+                var rows = columns.Select(n => ReferenceDequant(type, weights.AsSpan(n * rowBytes, rowBytes).ToArray(), K)).ToArray();
+                using var weightBuf = AllocatePadded(accelerator, pool);
+                foreach (int M in rowCounts)
+                {
+                    var input = RandomFloats(M * K, seed: 310 + M);
+                    using var inputBuf = accelerator.Allocate1D(input); using var outBuf = accelerator.Allocate1D<float>(M * N);
+                    fused.Forward(inputBuf.View, weightBuf.View.SubView(offset, weights.Length), outBuf.View, M, K, N, type);
+                    await accelerator.SynchronizeAsync();
+                    var got = await outBuf.CopyToHostAsync<float>(0, M * N);
+                    double worst = 0;
+                    for (int m = 0; m < M; m++)
+                        for (int c = 0; c < columns.Length; c++)
+                        {
+                            double sum = 0, abs = 0;
+                            for (int k = 0; k < K; k++) { double v = (double)input[m * K + k] * rows[c][k]; sum += v; abs += Math.Abs(v); }
+                            double err = Math.Abs(got[m * N + columns[c]] - sum) / abs;
+                            if (!(err <= bound)) throw new Exception($"{type} {K} -> {N}, M = {M}: output [{m}, {columns[c]}] is {got[m * N + columns[c]]}, the reference gives {sum} ({err:E2} of the sum of |terms|)");
+                            worst = Math.Max(worst, err);
+                        }
+                    report.Add($"{type} {K}->{N} M={M} {worst:E1}");
+                }
+            }
+        Console.WriteLine("[ExpertShapes] " + string.Join(", ", report));
+    });
 
     /// <summary>
     /// With <see cref="FusedDequantMatMul.EnableWebGPUGemv"/> on (what the AI Chat and Image Generation pages set) every fused type must still COMPILE and match the oracle at M = 1 (decode) and M = 5 (prefill):
@@ -101,7 +158,7 @@ public abstract partial class MLTestBase
         try
         {
             FusedDequantMatMul.EnableWebGPUGemv = true;
-            foreach (var type in new[] { GGMLType.Q4_0, GGMLType.Q4_1, GGMLType.Q5_0, GGMLType.Q8_0, GGMLType.Q4_K, GGMLType.Q6_K, GGMLType.IQ4_NL })
+            foreach (var type in new[] { GGMLType.Q4_0, GGMLType.Q4_1, GGMLType.Q5_0, GGMLType.Q8_0, GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K, GGMLType.IQ4_NL })
                 foreach (int M in new[] { 1, 5 })
                 {
                     const int K = 512, N = 8;
@@ -151,7 +208,7 @@ public abstract partial class MLTestBase
         {
             FusedDequantMatMul.EnableWebGPUGemv = true;
             FusedDequantMatMul.ForceGenericRows = true;
-            foreach (var type in new[] { GGMLType.Q8_0, GGMLType.Q4_K, GGMLType.Q6_K, GGMLType.IQ4_NL })
+            foreach (var type in new[] { GGMLType.Q8_0, GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K, GGMLType.IQ4_NL })
             {
                 const int K = 512, N = 70;   // N past one group and not a multiple of it
                 var rng = new Random(1700 + (int)type);
@@ -313,6 +370,8 @@ public abstract partial class MLTestBase
     public async Task FusedDequantGather_MatchesOracle_MXFP4() => await FusedGatherOracle(GGMLType.MXFP4);
     [TestMethod]
     public async Task FusedDequantGather_MatchesOracle_IQ4_NL() => await FusedGatherOracle(GGMLType.IQ4_NL);
+    [TestMethod]
+    public async Task FusedDequantGather_MatchesOracle_Q5_K() => await FusedGatherOracle(GGMLType.Q5_K);
     // F16 / BF16 raw tables (smollm2's token_embd; 2026-11-29: they stay two bytes a value on the device instead of a host-widened float[])
     [TestMethod]
     public async Task FusedDequantGather_MatchesOracle_F16() => await FusedGatherOracle(GGMLType.F16);
