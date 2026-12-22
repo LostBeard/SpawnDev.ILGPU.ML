@@ -169,11 +169,15 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         part.Filled = true;
     }
 
+    // Windows lets the GPU lock about half of the RAM (NV1080: refused after 15.0 GB of 31.9). One refusal is the answer for the rest: every further try
+    // allocates its array before CUDA refuses it, and that garbage comes on top of a load that fills the RAM.
+    private bool _lockRefused;
+
     private void AllocateHost(HostBlock h, int block)
     {
         long bytes = h.ExpertBytes * Experts;
         if (bytes > Array.MaxLength) throw new NotSupportedException($"block {block}'s experts are {bytes} bytes; one block is one host array (at most {Array.MaxLength})");
-        if (_acc.AcceleratorType == AcceleratorType.Cuda)
+        if (_acc.AcceleratorType == AcceleratorType.Cuda && !_lockRefused)
         {
             try
             {
@@ -183,7 +187,8 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-                Console.WriteLine($"[ExpertStore] block {block}: {bytes >> 20} MB not page-locked after {PageLockedBytes >> 20} MB ({ex.Message}); uploads from pageable memory");
+                _lockRefused = true;
+                Console.WriteLine($"[ExpertStore] block {block}: {bytes >> 20} MB not page-locked after {PageLockedBytes >> 20} MB ({ex.Message}); this block and the ones filled after it upload from pageable memory");
             }
         }
         if (h.Bytes.Length == 0) h.Bytes = GC.AllocateUninitializedArray<byte>((int)bytes, pinned: true);
