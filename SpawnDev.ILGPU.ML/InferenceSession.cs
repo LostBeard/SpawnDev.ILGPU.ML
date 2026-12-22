@@ -3609,7 +3609,7 @@ public class InferenceSession : IDisposable, IDeviceSized
     }
 
     /// <summary>A prompt with more tokens than this runs in parts of so many, one after another, when the graph gives the last position's logits only: the result is the same, and what a run needs
-    /// on the device no longer grows with the prompt. <see cref="int.MaxValue"/> = always in one piece. The GGUF loader sets it for mixture-of-experts models, whose experts want that memory.</summary>
+    /// on the device no longer grows with the prompt. <see cref="int.MaxValue"/> = always in one piece. The GGUF loader sets it for mixture-of-experts models, whose experts want that memory. If a later part fails, the cursor stays behind the parts that ran: call <see cref="ResetGGUFDecode"/>.</summary>
     public int PromptChunk { get; set; } = int.MaxValue;
     private bool _lastPositionLogits;
 
