@@ -28,7 +28,7 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// reference (GGUFModel.Dequantize*) implements the same layouts; the unit tests assert
 /// GPU == CPU per type.
 ///
-/// Supported here: Q4_0 (18B/32), Q8_0 (34B/32), Q4_K (144B/256), Q6_K (210B/256) —
+/// Supported here: Q4_0 (18B/32), Q8_0 (34B/32), Q4_K (144B/256), Q5_K (176B/256), Q6_K (210B/256) —
 /// the gemma4 Q4_K_M mix plus the common legacy types. Anything else must be
 /// CPU-dequantized to F32 at load (see GGUFGraphBuilder.ExtractWeight); the loader
 /// gates on <see cref="Supports"/> so an unsupported type can never reach Forward.
@@ -588,7 +588,7 @@ public partial class FusedDequantMatMul : IDisposable
     /// loader routes only these to the fused path; everything else dequantizes to F32
     /// on the CPU at load time.</summary>
     public static bool Supports(GGMLType type) =>
-        type is GGMLType.Q4_0 or GGMLType.Q4_1 or GGMLType.Q5_0 or GGMLType.Q8_0 or GGMLType.Q4_K or GGMLType.Q6_K or GGMLType.MXFP4 or GGMLType.IQ4_NL;
+        type is GGMLType.Q4_0 or GGMLType.Q4_1 or GGMLType.Q5_0 or GGMLType.Q8_0 or GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K or GGMLType.MXFP4 or GGMLType.IQ4_NL;
 
     /// <summary>
     /// Every type <see cref="Forward"/> / <see cref="ForwardRows"/> multiply by: <see cref="Supports"/>'s block types and F16 / BF16 (two bytes a value; Ollama's
@@ -599,7 +599,7 @@ public partial class FusedDequantMatMul : IDisposable
 
     /// <summary>Elements per quantization block for a supported type.</summary>
     private static int BlockElements(GGMLType type) =>
-        type is GGMLType.Q4_K or GGMLType.Q6_K or GGMLType.Q8_0G ? 256 : type is GGMLType.F16 or GGMLType.BF16 ? 2 : 32;      // F16 / BF16: rows of whole words
+        type is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K or GGMLType.Q8_0G ? 256 : type is GGMLType.F16 or GGMLType.BF16 ? 2 : 32;      // F16 / BF16: rows of whole words
 
     /// <summary>
     /// MatMul with a GGUF-quantized weight matrix.
@@ -901,7 +901,7 @@ public partial class FusedDequantMatMul : IDisposable
         // warp kernels keep precedence when enabled; GGUF_GEMV_ROWS_GENERIC=1 restores the per-type GEMVs.
         bool cudaOptIn = (EnableDp4aGemv && CudaCaps.Dp4a(_accelerator)) || (EnableWarpGemv && _accelerator.AcceleratorType == AcceleratorType.Cuda);
         if (M == 1 && !ForceGenericRows && !ForcePerElementGemv && !cudaOptIn && _accelerator.AcceleratorType != AcceleratorType.WebGL
-            && (type is GGMLType.Q8_0 or GGMLType.Q8_0G or GGMLType.Q4_K or GGMLType.Q6_K))
+            && (type is GGMLType.Q8_0 or GGMLType.Q8_0G or GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K))
         {
             ForwardRows(input, weightQuant, output, 1, K, N, type);
             return;
@@ -1296,6 +1296,7 @@ public partial class FusedDequantMatMul : IDisposable
         {
             case GGMLType.Q8_0G:
             case GGMLType.IQ4_NL:
+            case GGMLType.Q5_K:
                 _perElementOf ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>,
                     ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(PerElementOfImpl);
                 _perElementOf(M * N, input, intView, output, M, K, N, TypeCode(type));
@@ -2720,6 +2721,25 @@ public partial class FusedDequantMatMul : IDisposable
         v3 = ds * (((isHigh == 1 ? b3 >> 4 : b3 & 0xF) | (((h3 >> qsh) & 3) << 4)) - 32);
     }
 
+    /// <summary>Q5_K value <paramref name="col"/> of the row at byte <paramref name="rowByteBase"/>: 176 B/256 = [d, dmin: fp16][12 packed scale bytes, as Q4_K]
+    /// [32 high-bit bytes][128 nibble bytes]. Sub-block j (32 values): nibbles as Q4_K, bit 4 of lane l = bit j of high-bit byte l (ggml dequantize_row_q5_K).
+    /// Integer arithmetic only, no branch or select, like <see cref="DecodeQ4KElement"/>.</summary>
+    internal static float DecodeQ5KElement(ArrayView1D<int, Stride1D.Dense> w, int rowByteBase, int col)
+    {
+        int sbOff = rowByteBase + (col >> 8) * 176;
+        int r = col & 255, j = r >> 5, l = r & 31;
+        float d = HalfToFloatFinite(ReadByte(w, sbOff) | (ReadByte(w, sbOff + 1) << 8));
+        float dmin = HalfToFloatFinite(ReadByte(w, sbOff + 2) | (ReadByte(w, sbOff + 3) << 8));
+        int scOff = sbOff + 4;
+        int lowBit = ((j - 4) >> 31) & 1, hiBit = 1 - lowBit;   // get_scale_min_k4, see DecodeQ4KElement
+        int bj = ReadByte(w, scOff + j), bj4 = ReadByte(w, scOff + j + 4), bjAlt = ReadByte(w, scOff + j - 4 * hiBit);
+        int sc = lowBit * (bj & 63) + hiBit * ((bj4 & 0xF) | ((bjAlt >> 6) << 4));
+        int mn = lowBit * (bj4 & 63) + hiBit * ((bj4 >> 4) | ((bj >> 6) << 4));
+        int nibble = (ReadByte(w, sbOff + 48 + 32 * (j >> 1) + l) >> (4 * (j & 1))) & 0xF;
+        int high = (ReadByte(w, sbOff + 16 + l) >> j) & 1;
+        return d * sc * (nibble | (high << 4)) - dmin * mn;
+    }
+
     internal static float DecodeQ6KElement(
         ArrayView1D<int, Stride1D.Dense> w, int rowByteBase, int col)
     {
@@ -2788,6 +2808,7 @@ public partial class FusedDequantMatMul : IDisposable
             GGMLType.Q8_0 => _gemvRowsQ8_0 ??= LoadRows(GemvRowsQ8_0Impl),
             GGMLType.Q8_0G => _gemvRowsQ8G ??= LoadRows(GemvRowsQ8_0GImpl),
             GGMLType.Q4_K => _gemvRowsQ4_K ??= LoadRows(GemvRowsQ4_KImpl),
+            GGMLType.Q5_K => _gemvRowsQ5_K ??= LoadRows(GemvRowsQ5_KImpl),
             GGMLType.Q6_K => _gemvRowsQ6_K ??= LoadRows(GemvRowsQ6_KImpl),
             _ => null,
         };
@@ -2940,7 +2961,7 @@ public partial class FusedDequantMatMul : IDisposable
     private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>? _gemvRowsQ6Split;
     /// <summary>A/B switch (env GGUF_GEMV_ROWS_GENERIC=1): <see cref="ForwardRows"/> on its per-element kernel for every type instead of the word-wise Q8_0 / Q4_K / Q6_K ones.</summary>
     public static bool ForceGenericRows = Environment.GetEnvironmentVariable("GGUF_GEMV_ROWS_GENERIC") == "1";
-    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>? _gemvRowsQ8_0, _gemvRowsQ4_K, _gemvRowsQ6_K, _gemvRowsQ8G;
+    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>? _gemvRowsQ8_0, _gemvRowsQ4_K, _gemvRowsQ5_K, _gemvRowsQ6_K, _gemvRowsQ8G;
     private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>? _gemvQ8GVec;
     private Action<Index1D, ArrayView<ushort>, ArrayView<W16>, int, int>? _deqQ8G;
     private Action<KernelConfig, ArrayView1D<int, Stride1D.Dense>, int>? _repackQ8G;
@@ -3510,6 +3531,44 @@ public partial class FusedDequantMatMul : IDisposable
         ReduceRows(output, M, N, n, tid, a0, a1, a2, a3, a4, a5, a6, a7);
     }
 
+    // Q5_K: Q4_K's walk (the same header and packed scales, 176 bytes a super-block) with bit 4 of every value from the 32 bytes at +16.
+    private static void GemvRowsQ5_KImpl(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<int, Stride1D.Dense> p)
+    {
+        int M = p[0], K = p[1], N = p[2];
+        int n = Grid.IdxX, tid = Group.IdxX;
+        float a0 = 0f, a1 = 0f, a2 = 0f, a3 = 0f, a4 = 0f, a5 = 0f, a6 = 0f, a7 = 0f;
+        if (n < N)
+        {
+            int nsb = K >> 8, rowBase = n * nsb * 176, words = nsb * 32;
+            for (int u = tid; u < words; u += GemvGroupSize)
+            {
+                int sb = u >> 5, t = (u >> 3) & 3, j = u & 7, so = rowBase + sb * 176;
+                int dw = w[so >> 2];
+                float d = HalfBits(dw & 0xFFFF), dmin = HalfBits((dw >> 16) & 0xFFFF);
+                int sm0 = GetScaleMinK4(w, so + 4, 2 * t), sm1 = GetScaleMinK4(w, so + 4, 2 * t + 1);
+                float c0 = d * (sm0 & 0xFF), m0 = dmin * (sm0 >> 8), c1 = d * (sm1 & 0xFF), m1 = dmin * (sm1 >> 8);
+                int k0 = (sb << 8) + 64 * t;
+                {
+                    int q = w[((so + 48 + 32 * t) >> 2) + j], hb = w[((so + 16) >> 2) + j] >> (2 * t);   // byte i of hb: bit 0 tops the low nibble, bit 1 the high one
+                    float l0 = c0 * (((q >> 0) & 0xF) | (((hb >> 0) & 1) << 4)) - m0, l1 = c0 * (((q >> 8) & 0xF) | (((hb >> 8) & 1) << 4)) - m0;
+                    float l2 = c0 * (((q >> 16) & 0xF) | (((hb >> 16) & 1) << 4)) - m0, l3 = c0 * (((q >> 24) & 0xF) | (((hb >> 24) & 1) << 4)) - m0;
+                    float h0 = c1 * (((q >> 4) & 0xF) | (((hb >> 1) & 1) << 4)) - m1, h1 = c1 * (((q >> 12) & 0xF) | (((hb >> 9) & 1) << 4)) - m1;
+                    float h2 = c1 * (((q >> 20) & 0xF) | (((hb >> 17) & 1) << 4)) - m1, h3 = c1 * (((q >> 28) & 0xF) | (((hb >> 25) & 1) << 4)) - m1;
+                    int k = k0 + 4 * j;
+                    a0 += Dot4(input, k, l0, l1, l2, l3) + Dot4(input, k + 32, h0, h1, h2, h3);
+                    if (M > 1) a1 += Dot4(input, K + k, l0, l1, l2, l3) + Dot4(input, K + k + 32, h0, h1, h2, h3);
+                    if (M > 2) a2 += Dot4(input, 2 * K + k, l0, l1, l2, l3) + Dot4(input, 2 * K + k + 32, h0, h1, h2, h3);
+                    if (M > 3) a3 += Dot4(input, 3 * K + k, l0, l1, l2, l3) + Dot4(input, 3 * K + k + 32, h0, h1, h2, h3);
+                    if (M > 4) a4 += Dot4(input, 4 * K + k, l0, l1, l2, l3) + Dot4(input, 4 * K + k + 32, h0, h1, h2, h3);
+                    if (M > 5) a5 += Dot4(input, 5 * K + k, l0, l1, l2, l3) + Dot4(input, 5 * K + k + 32, h0, h1, h2, h3);
+                    if (M > 6) a6 += Dot4(input, 6 * K + k, l0, l1, l2, l3) + Dot4(input, 6 * K + k + 32, h0, h1, h2, h3);
+                    if (M > 7) a7 += Dot4(input, 7 * K + k, l0, l1, l2, l3) + Dot4(input, 7 * K + k + 32, h0, h1, h2, h3);
+                }
+            }
+        }
+        ReduceRows(output, M, N, n, tid, a0, a1, a2, a3, a4, a5, a6, a7);
+    }
+
     // byte i (0..11) of a Q4_K super-block's scale bytes, held in the header's last three words
     private static int ScaleByte(int b0, int b1, int b2, int i)
     {
@@ -3905,10 +3964,11 @@ public partial class FusedDequantMatMul : IDisposable
 
     /// <summary>The block type as the code <see cref="DecodeOf"/> and <see cref="RowBytesOf"/> take (one kernel for every supported type).</summary>
     internal static int TypeCode(GGMLType type) => type switch { GGMLType.Q8_0 => 0, GGMLType.Q4_0 => 1, GGMLType.Q4_1 => 2, GGMLType.Q5_0 => 3, GGMLType.Q4_K => 4, GGMLType.Q6_K => 5,
-        GGMLType.F16 => 7, GGMLType.BF16 => 8, GGMLType.Q8_0G => 9, GGMLType.IQ4_NL => 10, _ => 6 };
+        GGMLType.F16 => 7, GGMLType.BF16 => 8, GGMLType.Q8_0G => 9, GGMLType.IQ4_NL => 10, GGMLType.Q5_K => 11, _ => 6 };
+    private const int TypeCodes = 12;   // one past the largest
     /// <summary>Bytes of one row of K values of the block type <paramref name="code"/>.</summary>
     internal static int RowBytesOf(int code, int K) => code switch { 0 or 9 => K / 32 * 34, 1 => K / 32 * 18, 2 => K / 32 * 20, 3 => K / 32 * 22, 4 => K / 256 * 144, 5 => K / 256 * 210,
-        7 or 8 => K * 2, 10 => K / 32 * 18, _ => K / 32 * 17 };
+        7 or 8 => K * 2, 10 => K / 32 * 18, 11 => K / 256 * 176, _ => K / 32 * 17 };
     /// <summary>Value <paramref name="k"/> of the row starting at byte <paramref name="rowBase"/> of block type <paramref name="code"/> (callable from other kernels).</summary>
     internal static float DecodeOf(int code, ArrayView1D<int, Stride1D.Dense> w, int rowBase, int k) => code switch
     {
@@ -3922,6 +3982,7 @@ public partial class FusedDequantMatMul : IDisposable
         8 => DecodeBF16Element(w, rowBase, k),
         9 => DecodeQ8_0GElement(w, rowBase, k),
         10 => DecodeIQ4NLElement(w, rowBase, k),
+        11 => DecodeQ5KElement(w, rowBase, k),
         _ => DecodeMXFP4Element(w, rowBase, k),
     };
 
@@ -4017,7 +4078,7 @@ public partial class FusedDequantMatMul : IDisposable
     /// simpler one at 1,048,576 threads, without a break, in fresh contexts. ILGPU 5.4.79 reports such a break by the kernel's name.
     /// </summary>
     private const int WebGLPartialsMax = 1 << 20;
-    private readonly Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>?[] _glPartial = new Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>?[10];   // by TypeCode
+    private readonly Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>?[] _glPartial = new Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>?[TypeCodes];   // by TypeCode
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>? _glCombine;
     private MemoryBuffer1D<float, Stride1D.Dense>? _glPartials;
     private readonly List<MemoryBuffer1D<float, Stride1D.Dense>> _retiredGlPartials = new();
@@ -4035,7 +4096,7 @@ public partial class FusedDequantMatMul : IDisposable
         var partialOf = _glPartial[code] ??= code switch
         {
             0 => LoadPartial<RowQ8_0>(), 1 => LoadPartial<RowQ4_0>(), 2 => LoadPartial<RowQ4_1>(), 3 => LoadPartial<RowQ5_0>(), 4 => LoadPartial<RowQ4K>(),
-            5 => LoadPartial<RowQ6K>(), 7 => LoadPartial<RowF16>(), 8 => LoadPartial<RowBF16>(), 9 => LoadPartial<RowQ8_0G>(), 10 => LoadPartial<RowIQ4NL>(), _ => LoadPartial<RowMXFP4>(),
+            5 => LoadPartial<RowQ6K>(), 7 => LoadPartial<RowF16>(), 8 => LoadPartial<RowBF16>(), 9 => LoadPartial<RowQ8_0G>(), 10 => LoadPartial<RowIQ4NL>(), 11 => LoadPartial<RowQ5K>(), _ => LoadPartial<RowMXFP4>(),
         };
         _glCombine ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(CombinePartialsImpl);
         for (int o0 = 0; o0 < total; o0 += batch)
@@ -4062,6 +4123,7 @@ public partial class FusedDequantMatMul : IDisposable
     private struct RowBF16 : IRowFormat { public static int Code => 8; public static float Decode(ArrayView1D<int, Stride1D.Dense> w, int r, int k) => DecodeBF16Element(w, r, k); }
     private struct RowQ8_0G : IRowFormat { public static int Code => 9; public static float Decode(ArrayView1D<int, Stride1D.Dense> w, int r, int k) => DecodeQ8_0GElement(w, r, k); }
     private struct RowIQ4NL : IRowFormat { public static int Code => 10; public static float Decode(ArrayView1D<int, Stride1D.Dense> w, int r, int k) => DecodeIQ4NLElement(w, r, k); }
+    private struct RowQ5K : IRowFormat { public static int Code => 11; public static float Decode(ArrayView1D<int, Stride1D.Dense> w, int r, int k) => DecodeQ5KElement(w, r, k); }
 
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int> LoadPartial<TRow>() where TRow : struct, IRowFormat
         => _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(PartialRowOfImpl<TRow>);

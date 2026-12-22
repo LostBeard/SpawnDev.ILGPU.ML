@@ -56,6 +56,7 @@ public partial class FusedDequantMatMul
             if (p.Code == 4) WasmRowQ4K(weight, w, row, s, p.K);
             else if (p.Code == 5) WasmRowQ6K(weight, w, row, s, p.K);
             else if (p.Code == 0) WasmRowQ8(weight, w, row, s, p.K);
+            else if (p.Code == 11) WasmRowQ5K(weight, w, row, s, p.K);
             else for (int k = 0; k < p.K; k++) row[s + k] = DecodeOf(p.Code, weight, w, k);
 
             for (int m = 0; m < p.M; m++)
@@ -90,7 +91,7 @@ public partial class FusedDequantMatMul
         }
     }
 
-    // The three formats models mostly use, a block at a time: its scales are read once, not once a value as in DecodeOf. The same values.
+    // The formats models mostly use, a block at a time: its scales are read once, not once a value as in DecodeOf. The same values.
     private static void WasmRowQ8(ArrayView1D<int, Stride1D.Dense> w, int at, ArrayView1D<float, Stride1D.Dense> row, int s, int K)
     {
         for (int b = 0; b < K; b += 32)
@@ -119,6 +120,27 @@ public partial class FusedDequantMatMul
                 for (int l = 0; l < 32; l++) row[o + l] = ds * ((ReadByte(w, q + l) >> shift) & 0xF) - dm;
             }
             at += 144;
+        }
+    }
+
+    private static void WasmRowQ5K(ArrayView1D<int, Stride1D.Dense> w, int at, ArrayView1D<float, Stride1D.Dense> row, int s, int K)
+    {
+        for (int b = 0; b < K; b += 256)
+        {
+            float d = HalfToFloatFinite(ReadByte(w, at) | (ReadByte(w, at + 1) << 8)), dmin = HalfToFloatFinite(ReadByte(w, at + 2) | (ReadByte(w, at + 3) << 8));
+            for (int j = 0; j < 8; j++)   // 32 values share a scale and a minimum (ggml get_scale_min_k4)
+            {
+                int sj = ReadByte(w, at + 4 + j), sj4 = ReadByte(w, at + 8 + j), sc = sj & 63, mn = sj4 & 63;
+                if (j >= 4)
+                {
+                    sc = (sj4 & 0xF) | ((ReadByte(w, at + j) >> 6) << 4);
+                    mn = (sj4 >> 4) | ((sj >> 6) << 4);
+                }
+                float ds = d * sc, dm = dmin * mn;
+                int q = at + 48 + 32 * (j >> 1), shift = 4 * (j & 1), o = s + b + 32 * j;
+                for (int l = 0; l < 32; l++) row[o + l] = ds * (((ReadByte(w, q + l) >> shift) & 0xF) | (((ReadByte(w, at + 16 + l) >> j) & 1) << 4)) - dm;
+            }
+            at += 176;
         }
     }
 

@@ -43,6 +43,7 @@ public class SentencePieceTokenizer : ITokenizer
     // tokenization is rank-ordered BPE, NOT greedy — greedy diverges on multi-token words (e.g. "assistant"),
     // which malforms the prompt for sensitive small models. See the byte-level Encode path.
     private readonly Dictionary<(string, string), int>? _bpeRanks;
+    private readonly BpePreTokenizer? _pre;   // set with _bpeRanks
 
     /// <summary>True for byte-level BPE vocabs (GGUF <c>tokenizer.ggml.model == "gpt2"</c>: qwen2/3, llama3,
     /// most modern models). Such vocabs encode raw bytes as printable unicode via GPT-2's bytes↔unicode map
@@ -100,8 +101,10 @@ public class SentencePieceTokenizer : ITokenizer
     /// <summary>
     /// Create a SentencePiece tokenizer from GGUF metadata arrays.
     /// </summary>
+    /// <param name="preTokenizer">Byte-level BPE with <paramref name="merges"/>: the word split, by its GGUF name (<c>tokenizer.ggml.pre</c>: "qwen2",
+    /// "llama-bpe", "qwen4", ...). Null = llama.cpp's "default". A name that is not implemented throws <see cref="NotSupportedException"/>.</param>
     public SentencePieceTokenizer(string[] tokens, float[] scores, int[]? tokenTypes = null, bool byteLevelBpe = false,
-        string[]? merges = null)
+        string[]? merges = null, string? preTokenizer = null)
     {
         _vocab = tokens;
         _scores = scores;
@@ -110,6 +113,7 @@ public class SentencePieceTokenizer : ITokenizer
         // join), listed in priority order — index = rank.
         if (byteLevelBpe && merges is { Length: > 0 })
         {
+            _pre = BpePreTokenizer.For(preTokenizer);
             _bpeRanks = new Dictionary<(string, string), int>(merges.Length);
             for (int i = 0; i < merges.Length; i++)
             {
@@ -159,16 +163,14 @@ public class SentencePieceTokenizer : ITokenizer
         string normalized;
         if (_byteLevelBpe)
         {
-            // Byte-level BPE: map each UTF-8 byte of the input to its GPT-2 char, then greedy-match the vocab
-            // (stored in GPT-2-char form: space=\u0120, newline=\u010a, \u2026). No leading \u2581, no <0xHH> fallback.
-            var raw = System.Text.Encoding.UTF8.GetBytes(text);
-            var sb = new System.Text.StringBuilder(raw.Length);
-            foreach (var rb in raw) sb.Append(Gpt2ByteToChar[rb]);
-            normalized = sb.ToString();
-            // Proper rank-ordered BPE (what GPT-2/qwen/llama3/smollm actually use) when merges are present.
-            // Greedy longest-match (below) only coincides with BPE for some vocabs and diverges on multi-token
-            // words \u2014 fixing that is the whole point of loading the merges.
-            if (_bpeRanks != null) return EncodeByteLevelBpe(normalized);
+            // Rank-ordered BPE inside the pre-tokenizer's words: what GPT-2 / qwen / llama3 / smollm were trained with.
+            if (_bpeRanks != null)
+            {
+                EncodeByteLevelBpe(text, result);
+                return result.ToArray();
+            }
+            // No merges in the file: map each UTF-8 byte to its GPT-2 char and match the vocab greedily (below; space=\u0120, newline=\u010a, ...).
+            normalized = ToByteChars(text);
         }
         else
         {
@@ -238,15 +240,10 @@ public class SentencePieceTokenizer : ITokenizer
     private int[] EncodeSentencePieceBpe(string s)
     {
         if (s.Length == 0) return Array.Empty<int>();
-        _userDefined ??= Enumerable.Range(0, _vocab.Length).Where(i => i < _tokenTypes.Length && _tokenTypes[i] == TypeUserDefined && _vocab[i].Length > 0)
-            .Select(i => _vocab[i]).GroupBy(v => v[0]).ToDictionary(g => g.Key, g => g.OrderByDescending(v => v.Length).ToArray());
         var start = new List<int>(s.Length); var len = new List<int>(s.Length); var frozen = new List<bool>(s.Length);
         for (int pos = 0; pos < s.Length;)
         {
-            int ud = 0;
-            if (_userDefined.TryGetValue(s[pos], out var candidates))
-                foreach (var u in candidates)
-                    if (u.Length <= s.Length - pos && string.CompareOrdinal(s, pos, u, 0, u.Length) == 0) { ud = u.Length; break; }
+            int ud = UserDefinedAt(s, pos)?.Length ?? 0;
             if (ud > 0) { start.Add(pos); len.Add(ud); frozen.Add(true); pos += ud; continue; }
             int cl = char.IsHighSurrogate(s[pos]) && pos + 1 < s.Length && char.IsLowSurrogate(s[pos + 1]) ? 2 : 1;
             start.Add(pos); len.Add(cl); frozen.Add(false); pos += cl;
@@ -381,16 +378,59 @@ public class SentencePieceTokenizer : ITokenizer
     }
 
     /// <summary>
-    /// Byte-level BPE encode (GPT-2 / qwen / llama3 / smollm). Operates on the already byte-mapped string:
-    /// start from single-character symbols, then repeatedly merge the adjacent pair with the LOWEST merge rank
+    /// Byte-level BPE encode (GPT-2 / qwen / llama3 / smollm): user-defined pieces first, then the words of the model's pre-tokenizer
+    /// (<see cref="BpePreTokenizer"/>), each merged on its own (<see cref="MergeWord"/>): start from single-character symbols, then repeatedly merge the adjacent pair with the LOWEST merge rank
     /// (highest training priority) until no ranked pair remains — the canonical GPT-2 <c>bpe()</c> algorithm.
     /// This matches how the model was trained, unlike score-greedy longest-match which diverges on multi-token
     /// words (e.g. "assistant" → "assis"+"tan"+"t") and malforms the prompt for sensitive models. Special/control
     /// tokens are emitted by the chat-template layer as ids (not through here), so they need no special handling.
     /// </summary>
-    private int[] EncodeByteLevelBpe(string normalized)
+    private void EncodeByteLevelBpe(string text, List<int> result)
     {
-        if (normalized.Length == 0) return Array.Empty<int>();
+        // User-defined pieces (<think>, <tool_call>) are single tokens wherever they occur in text; control tokens (<|im_start|>) are not:
+        // message text must never become a turn marker (llama.cpp's tokenize with parse_special = false).
+        int from = 0;
+        for (int pos = 0; pos < text.Length;)
+        {
+            string? piece = UserDefinedAt(text, pos);
+            if (piece == null) { pos++; continue; }
+            EncodeWords(text[from..pos], result);
+            result.Add(_tokenToId[piece]);
+            pos += piece.Length; from = pos;
+        }
+        EncodeWords(from == 0 ? text : text[from..], result);
+    }
+
+    private void EncodeWords(string text, List<int> result)
+    {
+        if (text.Length == 0) return;
+        foreach (var (start, length) in _pre!.Split(text))
+        {
+            string word = ToByteChars(text.AsSpan(start, length));
+            if (_pre.WholeWords && _tokenToId.TryGetValue(word, out int whole)) result.Add(whole);
+            else MergeWord(word, result);
+        }
+    }
+
+    private static string ToByteChars(ReadOnlySpan<char> text)
+    {
+        var raw = new byte[System.Text.Encoding.UTF8.GetByteCount(text)];
+        System.Text.Encoding.UTF8.GetBytes(text, raw);
+        return string.Create(raw.Length, raw, (chars, bytes) => { for (int i = 0; i < chars.Length; i++) chars[i] = Gpt2ByteToChar[bytes[i]]; });
+    }
+
+    private string? UserDefinedAt(string s, int pos)
+    {
+        _userDefined ??= Enumerable.Range(0, _vocab.Length).Where(i => i < _tokenTypes.Length && _tokenTypes[i] == TypeUserDefined && _vocab[i].Length > 0)
+            .Select(i => _vocab[i]).GroupBy(v => v[0]).ToDictionary(g => g.Key, g => g.OrderByDescending(v => v.Length).ToArray());
+        if (_userDefined.TryGetValue(s[pos], out var candidates))
+            foreach (var u in candidates)
+                if (u.Length <= s.Length - pos && string.CompareOrdinal(s, pos, u, 0, u.Length) == 0) return u;
+        return null;
+    }
+
+    private void MergeWord(string normalized, List<int> result)
+    {
         var word = new List<string>(normalized.Length);
         foreach (var ch in normalized) word.Add(ch.ToString());
 
@@ -415,7 +455,6 @@ public class SentencePieceTokenizer : ITokenizer
             word = merged;
         }
 
-        var result = new List<int>(word.Count);
         foreach (var sym in word)
         {
             if (_tokenToId.TryGetValue(sym, out int id)) result.Add(id);
@@ -425,7 +464,6 @@ public class SentencePieceTokenizer : ITokenizer
                     else if (_unkId >= 0) result.Add(_unkId);
                 }
         }
-        return result.ToArray();
     }
 
     /// <summary>
@@ -450,6 +488,13 @@ public class SentencePieceTokenizer : ITokenizer
     }
 
     /// <summary>
+    /// Tags inside a reply that its reader needs: where the reasoning ends, where a tool call is. Most vocabularies hold them as user-defined
+    /// pieces, which decode as text; Qwen4's holds them as control tokens. Hidden like a turn marker, the reasoning would run into the answer and a
+    /// tool call could not be found (llama.cpp's server keeps the same tags visible: its chat formats' preserved_tokens).
+    /// </summary>
+    private static readonly string[] ReplyTags = { "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>" };
+
+    /// <summary>
     /// The raw bytes a single token contributes to the decoded output stream \u2014 the building block for
     /// incremental/streaming detokenization. Control tokens (type 2) and out-of-range ids contribute
     /// nothing. Byte-fallback tokens (&lt;0xHH&gt;) contribute their single raw byte. Normal pieces
@@ -461,7 +506,8 @@ public class SentencePieceTokenizer : ITokenizer
     {
         if (id < 0 || id >= _vocab.Length) return Array.Empty<byte>();
         int tokenType = id < _tokenTypes.Length ? _tokenTypes[id] : 0;
-        if (tokenType == TypeControl) return Array.Empty<byte>(); // control token (BOS/EOS/turn markers): no text, as llama.cpp renders it
+        // control token (BOS/EOS/turn markers): no text, as llama.cpp renders it, except the tags that split a reply into its parts
+        if (tokenType == TypeControl) return Array.IndexOf(ReplyTags, _vocab[id]) >= 0 ? System.Text.Encoding.UTF8.GetBytes(_vocab[id]) : Array.Empty<byte>();
 
         string token = _vocab[id];
 
@@ -522,7 +568,7 @@ public class SentencePieceTokenizer : ITokenizer
         // Byte-level BPE vocabs carry the rank-ordered merge list — required to tokenize the way the model was
         // trained (greedy longest-match diverges on multi-token words and breaks sensitive models).
         var merges = byteLevelBpe ? model.GetMetadataStringArray("tokenizer.ggml.merges") : null;
-        var tok = new SentencePieceTokenizer(tokens, scores, tokenTypes, byteLevelBpe, merges);
+        var tok = new SentencePieceTokenizer(tokens, scores, tokenTypes, byteLevelBpe, merges, model.GetMetadataString("tokenizer.ggml.pre"));
         // the GGUF's own special ids win over the guesses by name (llama 3.1: eos = <|eot_id|>, not <|end_of_text|>; gemma: bos 2, eos 1)
         int Special(string key, int current) =>
             model.Metadata.TryGetValue(key, out var v) && v is not null && Convert.ToInt64(v) is long id && id >= 0 && id < tokens.Length ? (int)id : current;

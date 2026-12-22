@@ -28,7 +28,7 @@ public class FusedDequantGather : IDisposable
 
     private Action<Index1D, ArrayView1D<int, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<int, Stride1D.Dense>>? _kernelQ4_0, _kernelQ8_0, _kernelQ4_K, _kernelQ6_K, _kernelMXFP4, _kernelQ5_0, _kernelQ4_1, _kernelF16, _kernelBF16, _kernelIQ4NL;
+        ArrayView1D<int, Stride1D.Dense>>? _kernelQ4_0, _kernelQ8_0, _kernelQ4_K, _kernelQ6_K, _kernelMXFP4, _kernelQ5_0, _kernelQ4_1, _kernelF16, _kernelBF16, _kernelIQ4NL, _kernelQ5_K;
 
     // Per-shape params cache; never disposed mid-session (WebGPU pending-dispatch rule).
     private readonly Dictionary<(int numIdx, int rowLength, int rows), MemoryBuffer1D<int, Stride1D.Dense>> _paramsBufs = new();
@@ -59,7 +59,7 @@ public class FusedDequantGather : IDisposable
         if (!Accepts(type))
             throw new NotSupportedException(
                 $"FusedDequantGather does not support GGML type {type}.");
-        int blockElems = type is GGMLType.Q4_K or GGMLType.Q6_K ? 256 : type is GGMLType.F16 or GGMLType.BF16 ? 1 : 32;
+        int blockElems = type is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K ? 256 : type is GGMLType.F16 or GGMLType.BF16 ? 1 : 32;
         if (rowLength % blockElems != 0)
             throw new ArgumentException(
                 $"rowLength={rowLength} is not a multiple of the {type} block size {blockElems}.");
@@ -94,6 +94,10 @@ public class FusedDequantGather : IDisposable
             case GGMLType.Q4_K:
                 _kernelQ4_K ??= Load(GatherQ4_KImpl);
                 _kernelQ4_K(total, intView, indices, output, paramsBuf.View);
+                break;
+            case GGMLType.Q5_K:
+                _kernelQ5_K ??= Load(GatherQ5_KImpl);
+                _kernelQ5_K(total, intView, indices, output, paramsBuf.View);
                 break;
             case GGMLType.Q6_K:
                 _kernelQ6_K ??= Load(GatherQ6_KImpl);
@@ -337,6 +341,24 @@ public class FusedDequantGather : IDisposable
 
         int bytesPerRow = rowLength / 256 * 144;
         output[idx] = FusedDequantMatMul.DecodeQ4KElement(w, row * bytesPerRow, col);
+    }
+
+    private static void GatherQ5_KImpl(Index1D idx,
+        ArrayView1D<int, Stride1D.Dense> w,
+        ArrayView1D<float, Stride1D.Dense> indices,
+        ArrayView1D<float, Stride1D.Dense> output,
+        ArrayView1D<int, Stride1D.Dense> p)
+    {
+        int numIdx = p[0], rowLength = p[1], rows = p[2];
+        int gatherIdx = idx / rowLength;
+        int col = idx % rowLength;
+        if (gatherIdx >= numIdx) return;
+        int row = (int)indices[gatherIdx];
+        if (row < 0) row += rows;
+        if (row < 0 || row >= rows) { output[idx] = 0f; return; }
+
+        int bytesPerRow = rowLength / 256 * 176;
+        output[idx] = FusedDequantMatMul.DecodeQ5KElement(w, row * bytesPerRow, col);
     }
 
     private static void GatherQ6_KImpl(Index1D idx,

@@ -26,6 +26,104 @@ if (args.Length >= 4 && args[0] == "WGSLDUMP")
     return 0;
 }
 
+// Qwen4's n-gram table (PLE): what gathering the rows of a prefill costs from disk. Every trial reads rows no other trial read (random token ids), so the
+// file cache does not answer for the disk; the last line repeats one trial from the cache.
+//   dotnet run --project SpawnDev.ILGPU.ML.DemoConsole -c Release -- PLEROWS <model.gguf> [tokens=2048]
+if (args.Length >= 2 && args[0] == "PLEROWS")
+{
+    int count = args.Length > 2 ? int.Parse(args[2]) : 2048;
+    await using var source = SpawnDev.ILGPU.ML.GGUF.GGUFSplitStream.OpenFile(args[1]);
+    var gguf = await SpawnDev.ILGPU.ML.GGUF.GGUFParser.ParseHeaderAsync(source); gguf.SourceStream = source;
+    var ple = SpawnDev.ILGPU.ML.GGUF.PleEmbedSource.TryCreate(gguf) ?? throw new Exception("no PLE table in this model");
+    var table = gguf.Tensors.First(t => t.Name == "per_layer_token_embd.weight");
+    int vocab = gguf.GetMetadataStringArray("tokenizer.ggml.tokens")?.Length ?? 248320;
+    int seed = Environment.TickCount;
+    int[] Rows() { var rnd = new Random(seed++); return ple.Rows(Enumerable.Range(0, count).Select(_ => rnd.Next(vocab)).ToArray(), 0); }
+    Console.WriteLine($"{table.Type} table of {table.Dimensions[1]:N0} rows; {count} tokens = {count * ple.Heads:N0} rows");
+    var sw = new System.Diagnostics.Stopwatch();
+    int[] last = Rows();
+    foreach (int inFlight in new[] { 1, 8, 32, 128, 1, 8, 32, 128 })
+    {
+        last = Rows();
+        if (inFlight == 1) last = last[..Math.Min(last.Length, 4096)];   // one at a time is slow: a sample
+        sw.Restart(); await gguf.GetTensorRowsFloat32Async(table, last, inFlight: inFlight); sw.Stop();
+        Console.WriteLine($"{inFlight,4} in flight: {last.Length,6:N0} rows {sw.Elapsed.TotalMilliseconds,8:F0} ms  {sw.Elapsed.TotalMilliseconds * 1000 / last.Length,7:F1} us/row");
+    }
+    sw.Restart(); await gguf.GetTensorRowsFloat32Async(table, last); sw.Stop();
+    Console.WriteLine($"same rows again (file cache): {sw.Elapsed.TotalMilliseconds:F0} ms");
+    for (int i = 0; i < 3; i++)   // a decode step: 16 rows
+    {
+        var one = Rows()[..ple.Heads];
+        sw.Restart(); await gguf.GetTensorRowsFloat32Async(table, one); sw.Stop();
+        Console.WriteLine($"one token ({one.Length} rows): {sw.Elapsed.TotalMilliseconds:F2} ms");
+    }
+    return 0;
+}
+
+// A GGUF's byte-level BPE against ids from llama.cpp (tools/qwen4exp-ref/make_tokenizer_fixture.py --merges 0 --texts corpus.json: the full vocabulary).
+//   dotnet run --project SpawnDev.ILGPU.ML.DemoConsole -c Release -- BPECHECK <model.gguf> <expected.json>
+if (args.Length >= 3 && args[0] == "BPECHECK")
+{
+    using var fs = File.OpenRead(args[1]);
+    var gguf = SpawnDev.ILGPU.ML.GGUF.GGUFParser.ParseHeader(fs);
+    var expected = JsonDocument.Parse(File.ReadAllText(args[2])).RootElement;
+    var texts = expected.GetProperty("texts").EnumerateArray().Select(t => t.GetString()!).ToArray();
+    int bad = 0;
+    foreach (var pre in expected.GetProperty("ids").EnumerateObject())
+    {
+        gguf.Metadata["tokenizer.ggml.pre"] = pre.Name;
+        var tok = SpawnDev.ILGPU.ML.Preprocessing.SentencePieceTokenizer.FromGGUF(gguf)!;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        int n = 0, wrong = 0; long ids = 0;
+        foreach (var w in pre.Value.EnumerateArray())
+        {
+            var want = w.EnumerateArray().Select(v => v.GetInt32()).ToArray(); var got = tok.Encode(texts[n]); ids += got.Length;
+            if (!got.SequenceEqual(want) && wrong++ < 12)
+            {
+                int at = 0; while (at < got.Length && at < want.Length && got[at] == want[at]) at++;
+                string P(int[] a) => JsonSerializer.Serialize(string.Join("|", a.Skip(Math.Max(0, at - 2)).Take(8).Select(i => tok.Decode(new[] { i }))));
+                Console.WriteLine($"  text {n}, id {at}: got {P(got)}, llama.cpp {P(want)}");
+            }
+            n++;
+        }
+        bad += wrong;
+        Console.WriteLine($"{pre.Name}: {n - wrong} of {n} texts equal, {ids:N0} ids in {sw.ElapsedMilliseconds} ms");
+    }
+    return bad == 0 ? 0 : 1;
+}
+
+// One prefill pass of a GGUF from a path: the top log-probabilities of the last position in the format of tools/qwen4exp-ref/qwen4exp_ref.py, to compare the two.
+//   dotnet run --project SpawnDev.ILGPU.ML.DemoConsole -c Release -- GGUFTOP <model.gguf> <id,id,...|text:...> [CUDA|CPU] [top=20]
+if (args.Length >= 3 && args[0] == "GGUFTOP")
+{
+    using var ctx = MLContext.Create().ToContext();
+    using Accelerator acc = args.Length > 3 && args[3].Equals("CPU", StringComparison.OrdinalIgnoreCase) ? MLContext.CreateCpuAccelerator(ctx) : ctx.CreateCudaAccelerator(0);
+    int top = args.Length > 4 ? int.Parse(args[4]) : 20;
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    using var session = await InferenceSession.CreateFromGGUFFileAsync(acc, args[1]);
+    var gguf = session.GgufModel!;
+    var tok = SpawnDev.ILGPU.ML.Preprocessing.SentencePieceTokenizer.FromGGUF(gguf)!;
+    var ids = args[2].StartsWith("text:") ? tok.Encode(args[2][5..]) : args[2].Split(',').Select(int.Parse).ToArray();
+    Console.WriteLine($"# {acc.Name} ({acc.AcceleratorType}), load {sw.Elapsed.TotalSeconds:F1} s, ids {string.Join(",", ids)}");
+    using var input = acc.Allocate1D(ids.Select(i => (float)i).ToArray());
+    for (int pass = 0; pass < 2; pass++)   // the second pass without kernel compiles
+    {
+        sw.Restart();
+        var o = await session.RunAsync(new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(input.View, new[] { 1, ids.Length }, "input_ids") });
+        var logits = o.TryGetValue("logits", out var l) ? l : o.Values.First();
+        int vocab = logits.Shape[^1];
+        using var row = acc.Allocate1D<float>(vocab);
+        row.View.CopyFrom(logits.Data.SubView((ids.Length - 1L) * vocab, vocab));
+        acc.Synchronize();
+        var x = row.GetAsArray1D();
+        Console.WriteLine($"# pass {pass}: {sw.Elapsed.TotalMilliseconds:F0} ms");
+        if (pass == 0) continue;
+        double max = x.Max(), z = Math.Log(x.Sum(v => Math.Exp(v - max))) + max;
+        foreach (int i in Enumerable.Range(0, vocab).OrderByDescending(i => x[i]).Take(top)) Console.WriteLine($"{i}\t{x[i] - z:F5}\t{tok.Decode(new[] { i })}");
+    }
+    return 0;
+}
+
 // Live-bug probes (NOT PMT): dump box geometry for /face portrait and /detect street.
 //   dotnet run --project SpawnDev.ILGPU.ML.DemoConsole -c Release -- FACEDETECT [CUDA]
 //   dotnet run --project SpawnDev.ILGPU.ML.DemoConsole -c Release -- DETECTPROBE [CUDA]

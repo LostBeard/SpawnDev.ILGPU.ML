@@ -568,7 +568,8 @@ public abstract partial class MLTestBase : IDisposable
         int worstIdx = -1;
         for (int i = 0; i < expected.Length; i++)
         {
-            float err = MathF.Abs(expected[i] - actual[i]);
+            float err = expected[i] == actual[i] ? 0f : MathF.Abs(expected[i] - actual[i]);
+            if (float.IsNaN(err)) err = float.PositiveInfinity;   // a NaN never matches ("NaN > x" is false: it used to pass)
             if (err > maxErr) { maxErr = err; worstIdx = i; }
         }
         if (maxErr > tolerance)
@@ -578,6 +579,7 @@ public abstract partial class MLTestBase : IDisposable
     /// <summary>
     /// GPU-side AssertClose — uploads expected to GPU, compares on GPU, reads back only 2 floats.
     /// Use instead of CopyToHostAsync + AssertClose to avoid large GPU→CPU transfers.
+    /// The actual view may be longer than expected (pool buffers are), never shorter. Returns the largest error.
     /// </summary>
     // Cached ElementWiseKernels per accelerator — avoids creating 50+ instances across tests
     private static readonly Dictionary<Accelerator, ElementWiseKernels> _ewCache = new();
@@ -594,18 +596,47 @@ public abstract partial class MLTestBase : IDisposable
         }
     }
 
-    protected static async Task AssertCloseGpu(Accelerator accelerator,
+    protected static async Task<float> AssertCloseGpu(Accelerator accelerator,
         ArrayView1D<float, Stride1D.Dense> actualGpu, float[] expected,
         float tolerance, string label = "")
     {
-        int count = Math.Min((int)actualGpu.Length, expected.Length);
+        int count = expected.Length;
+        if (actualGpu.Length < count)
+            throw new Exception($"{label}Length mismatch: expected={count}, actual={actualGpu.Length}");
         using var expectedBuf = accelerator.Allocate1D(expected);
         var ew = GetOrCreateEW(accelerator);
         var (meanErr, maxErr) = await ew.CompareOnGpuAsync(
             actualGpu.SubView(0, count), expectedBuf.View.SubView(0, count), count);
         if (maxErr > tolerance)
             throw new Exception($"{label}GPU maxErr={maxErr:E3}, meanErr={meanErr:E3} (tol={tolerance:E1})");
+        return maxErr;
     }
+
+    /// <summary>The compare helpers must be able to fail: a NaN anywhere, a too-short output and one element off by more than
+    /// the tolerance are rejected; an exact match (equal infinities included) and a longer actual buffer pass.</summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task AssertClose_RejectsNaNAndShortOutput() => await RunTest(async accelerator =>
+    {
+        const int n = 5000;   // more than ComparePartials, so the strided pass has several elements a thread
+        var expected = RandomFloats(n, seed: 77); expected[11] = float.PositiveInfinity;
+        async Task<bool> Passes(float[] actual)
+        {
+            using var buf = accelerator.Allocate1D(actual);
+            bool gpu = true, host = true;
+            try { await AssertCloseGpu(accelerator, buf.View, expected, 1e-3f); } catch (Exception ex) when (ex.Message.Contains("maxErr") || ex.Message.Contains("Length mismatch")) { gpu = false; }
+            try { AssertClose(expected, actual.Length > n ? actual[..n] : actual, 1e-3f); } catch (Exception ex) when (ex.Message.Contains("Max error") || ex.Message.Contains("Length mismatch")) { host = false; }
+            if (gpu != host) throw new Exception($"AssertCloseGpu {(gpu ? "accepts" : "rejects")} what AssertClose {(host ? "accepts" : "rejects")}");
+            return gpu;
+        }
+        float[] With(int i, float v) { var a = (float[])expected.Clone(); a[i] = v; return a; }
+        if (!await Passes((float[])expected.Clone())) throw new Exception("an exact match was rejected");
+        if (!await Passes(expected.Append(9f).ToArray())) throw new Exception("a longer actual buffer was rejected");
+        if (await Passes(With(4321, float.NaN))) throw new Exception("one NaN was accepted");
+        if (await Passes(Enumerable.Repeat(float.NaN, n).ToArray())) throw new Exception("an all-NaN output was accepted");
+        if (await Passes(With(11, 1f))) throw new Exception("a finite value for an expected infinity was accepted");
+        if (await Passes(With(0, expected[0] + 0.01f))) throw new Exception("an element 10x past the tolerance was accepted");
+        if (await Passes(expected[..(n - 1)])) throw new Exception("an output one element short was accepted");
+    });
 
     #endregion
 }

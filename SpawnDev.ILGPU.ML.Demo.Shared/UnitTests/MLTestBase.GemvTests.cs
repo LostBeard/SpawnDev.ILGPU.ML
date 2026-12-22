@@ -647,7 +647,7 @@ public abstract partial class MLTestBase
         if (accelerator.AcceleratorType == AcceleratorType.WebGL) throw new UnsupportedTestException("ForwardRows takes the per-element kernel on WebGL (no shared memory)");
         const int K = 1536, N = 97;
         using var fused = new Kernels.FusedDequantMatMul(accelerator);
-        foreach (var type in new[] { GGMLType.Q8_0, GGMLType.Q4_K, GGMLType.Q6_K, GGMLType.Q4_0, GGMLType.F16, GGMLType.BF16 })
+        foreach (var type in new[] { GGMLType.Q8_0, GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K, GGMLType.Q4_0, GGMLType.F16, GGMLType.BF16 })
         {
             var rng = new Random(53 + (int)type);
             int bytesPerRow = RowBytes(type, K);
@@ -701,7 +701,7 @@ public abstract partial class MLTestBase
         Kernels.FusedDequantMatMul.ForceTiledGemm = true;
         try
         {
-            foreach (var type in new[] { GGMLType.Q8_0, GGMLType.Q4_K, GGMLType.Q6_K, GGMLType.Q4_0, GGMLType.F16, GGMLType.BF16 })
+            foreach (var type in new[] { GGMLType.Q8_0, GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K, GGMLType.Q4_0, GGMLType.F16, GGMLType.BF16 })
                 foreach (int N in new[] { 97, 130 })
                 {
                     var rng = new Random(71 + (int)type + N);

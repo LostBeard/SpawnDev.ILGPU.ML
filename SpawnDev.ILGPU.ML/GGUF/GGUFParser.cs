@@ -281,6 +281,12 @@ public static class GGUFParser
     /// </summary>
     public static GGUFModel ParseHeader(Stream s)
     {
+        if (s is GGUFSplitStream split)
+        {
+            var parts = new GGUFModel[split.Parts.Count];
+            for (int i = 0; i < parts.Length; i++) { split.Parts[i].Position = 0; parts[i] = ParseHeader(split.Parts[i]); }
+            return Merge(split, parts);
+        }
         // Reset here too, or a sync parse leaves the previous async parse's numbers standing and the
         // next reader of LastHeader* is looking at a different call than the one they just made.
         ResetHeaderStats();
@@ -317,6 +323,12 @@ public static class GGUFParser
     /// </summary>
     public static async ValueTask<GGUFModel> ParseHeaderAsync(Stream s, CancellationToken ct = default)
     {
+        if (s is GGUFSplitStream split)
+        {
+            var parts = new GGUFModel[split.Parts.Count];
+            for (int i = 0; i < parts.Length; i++) { split.Parts[i].Position = 0; parts[i] = await ParseHeaderAsync(split.Parts[i], ct).ConfigureAwait(false); }
+            return Merge(split, parts);
+        }
         ResetHeaderStats();
         var buf = new byte[HeaderReadChunkBytes];
         int len = 0;
@@ -340,6 +352,35 @@ public static class GGUFParser
             GrowOrThrow(ref buf, len);
             LastHeaderBufferMs += MsSince(tGrow);
         }
+    }
+
+    /// <summary>
+    /// One model from the headers of a split model's files: the metadata of the first file (the others carry only split.*
+    /// keys) and every tensor, its offset rebased so that <see cref="GGUFModel.GetTensorDataOffset"/> addresses the
+    /// combined stream. A file missing, repeated or out of order is an error here, not wrong weights later.
+    /// </summary>
+    private static GGUFModel Merge(GGUFSplitStream split, GGUFModel[] parts)
+    {
+        var model = parts[0];
+        var tensors = new List<GGUFTensorInfo>();
+        var names = new HashSet<string>();
+        for (int i = 0; i < parts.Length; i++)
+        {
+            long count = parts[i].GetMetadataInt("split.count", 1), no = parts[i].GetMetadataInt("split.no", 0);
+            if (count != parts.Length || no != i)
+                throw new InvalidDataException($"Split GGUF: the file at position {i + 1} of {parts.Length} says it is file {no + 1} of {count}.");
+            foreach (var t in parts[i].Tensors)
+            {
+                if (!names.Add(t.Name)) throw new InvalidDataException($"Split GGUF: tensor '{t.Name}' is in more than one file.");
+                long absolute = split.PartStart(i) + parts[i].GetTensorDataOffset(t);
+                tensors.Add(new GGUFTensorInfo { Name = t.Name, Dimensions = t.Dimensions, Type = t.Type, DataOffset = checked((ulong)(absolute - model.DataStartOffset)) });
+            }
+        }
+        long expected = model.GetMetadataInt("split.tensors.count", tensors.Count);
+        if (tensors.Count != expected) throw new InvalidDataException($"Split GGUF: the files hold {tensors.Count} tensors, the header says {expected}.");
+        model.Tensors = tensors.ToArray();
+        model.FileCount = parts.Length;
+        return model;
     }
 
     // `Exact(buf, len)` used to live here: it sliced the buffer down to the bytes actually held, so that a

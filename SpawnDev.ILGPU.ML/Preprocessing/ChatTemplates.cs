@@ -165,6 +165,9 @@ public static class ChatTemplates
         /// <summary>gemma / gemma2 / gemma3 turn format: <c>&lt;start_of_turn&gt;role\ncontent&lt;end_of_turn&gt;\n</c>
         /// (role "model" for the assistant; no system role — a system message folds into the first user turn).</summary>
         Gemma,
+        /// <summary>Qwen4: ChatML turns behind a fixed first system turn (reasoning effort, tools), a <c>&lt;think&gt;</c> block in every
+        /// assistant turn, XML-style tool calls (<see cref="BuildQwen4PromptTokens"/>).</summary>
+        Qwen4,
     }
 
     /// <summary>Detect the chat format from the model's GGUF <c>tokenizer.chat_template</c> + architecture.</summary>
@@ -178,6 +181,7 @@ public static class ChatTemplates
         // ChatML prompt byte-splits into garbage). Detect by the template or the (non-gemma4) gemma architecture.
         if (t.Contains("<start_of_turn>") || arch.StartsWith("gemma"))
             return ChatFormat.Gemma;
+        if (t.Contains("<|im_start|>") && t.Contains("Reasoning effort is set to ")) return ChatFormat.Qwen4;
         if (t.Contains("<|im_start|>")) return ChatFormat.ChatML;
         if (t.Contains("<|start_header_id|>")) return ChatFormat.Llama3;
         return ChatFormat.Unknown;
@@ -213,6 +217,134 @@ public static class ChatTemplates
             EmitMarker(ids, tok, "</think>"); ids.AddRange(tok.Encode("\n\n"));
         }
         return ids.ToArray();
+    }
+
+    /// <summary>
+    /// Build a Qwen4 prompt exactly as the model's own template does (checked id by id against llama.cpp's rendering of it). The first turn is
+    /// always <c>system\nReasoning effort is set to high.</c> (<c>off</c> without thinking) plus the tools; the conversation's own system message
+    /// is a turn of its own after it. Every assistant turn is <c>&lt;think&gt;reasoning&lt;/think&gt;answer</c>, and the prompt ends inside an open
+    /// <c>&lt;think&gt;</c> (closed at once without thinking), so a reply starts with its reasoning. An assistant message may carry that reasoning:
+    /// everything up to <c>&lt;/think&gt;</c>.
+    /// </summary>
+    public static int[] BuildQwen4PromptTokens(SentencePieceTokenizer tok, IReadOnlyList<(string Role, string Content)> messages,
+        bool thinking = true, IReadOnlyList<string>? toolsJson = null, bool addGenerationPrompt = true)
+    {
+        var ids = new List<int>();
+        void Mark(string marker) => EmitMarker(ids, tok, marker);
+        void Text(string text) => ids.AddRange(tok.Encode(text));   // data: a "<think>" written in a message stays text
+        // the model's own output, or the template's: its tool-call tags are the real tokens
+        void Tagged(string text)
+        {
+            while (true)
+            {
+                int open = text.IndexOf("<tool_call>", StringComparison.Ordinal), close = text.IndexOf("</tool_call>", StringComparison.Ordinal);
+                bool isOpen = open >= 0 && (close < 0 || open < close);
+                int at = isOpen ? open : close;
+                if (at < 0) { Text(text); return; }
+                string tag = isOpen ? "<tool_call>" : "</tool_call>";
+                Text(text[..at]); Mark(tag);
+                text = text[(at + tag.Length)..];
+            }
+        }
+
+        // Text is encoded segment by segment between markers, as llama.cpp does with the rendered prompt: a segment is one Encode call.
+        var first = new System.Text.StringBuilder("system\nReasoning effort is set to ").Append(thinking ? "high" : "off").Append('.');
+        Mark("<|im_start|>");
+        if (toolsJson is { Count: > 0 })
+        {
+            first.Append("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+            foreach (var t in toolsJson) { AppendQwen4Tool(first, t); first.Append('\n'); }
+            Text(first.Append("</tools>\n\nIf you choose to call a function, use exactly this format:\n").ToString());
+            Tagged("<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+        }
+        else Text(first.ToString());
+        Mark("<|im_end|>"); Text("\n");
+
+        foreach (var (role, content) in messages)
+        {
+            Mark("<|im_start|>");
+            switch (role)
+            {
+                case "system" or "developer": Text("system\n" + content); break;
+                case "user": Text("user\n" + content); break;
+                case "tool": Text("tool\n" + content + "\n"); break;
+                case "assistant":
+                    string reasoning = "", answer = content;
+                    int end = content.IndexOf("</think>", StringComparison.Ordinal);
+                    if (end >= 0)
+                    {
+                        reasoning = content[..end].Trim(); answer = content[(end + "</think>".Length)..];
+                        if (reasoning.StartsWith("<think>", StringComparison.Ordinal)) reasoning = reasoning["<think>".Length..].Trim();
+                    }
+                    Text("assistant\n"); Mark("<think>"); Text(reasoning); Mark("</think>"); Tagged(answer.Trim());
+                    break;
+                default: throw new ArgumentException($"Qwen4 chat: unknown role '{role}' (system, developer, user, assistant, tool).", nameof(messages));
+            }
+            Mark("<|im_end|>"); Text("\n");
+        }
+        if (addGenerationPrompt)
+        {
+            Mark("<|im_start|>"); Text("assistant\n"); Mark("<think>");
+            if (!thinking) Mark("</think>");
+        }
+        return ids.ToArray();
+    }
+
+    // One tool as the template writes it: {"type": "function", "function": {...}} (the wrapper added when the client sent only the function),
+    // serialized like Python's json.dumps(ensure_ascii=False), which is what the model was trained on.
+    private static void AppendQwen4Tool(System.Text.StringBuilder sb, string toolJson)
+    {
+        using var doc = System.Text.Json.JsonDocument.Parse(toolJson);
+        var tool = doc.RootElement;
+        if (tool.ValueKind != System.Text.Json.JsonValueKind.Object) throw new ArgumentException("Qwen4 chat: a tool must be a JSON object.");
+        bool hasFunction = tool.TryGetProperty("function", out var function);
+        if (hasFunction && tool.TryGetProperty("type", out var type) && type.ValueKind == System.Text.Json.JsonValueKind.String && type.GetString() == "function") { AppendPythonJson(sb, tool); return; }
+        sb.Append("{\"type\": \"function\", \"function\": ");
+        AppendPythonJson(sb, hasFunction ? function : tool);
+        sb.Append('}');
+    }
+
+    private static void AppendPythonJson(System.Text.StringBuilder sb, System.Text.Json.JsonElement e)
+    {
+        bool first = true;
+        switch (e.ValueKind)
+        {
+            case System.Text.Json.JsonValueKind.Object:
+                sb.Append('{');
+                foreach (var p in e.EnumerateObject())
+                {
+                    if (!first) sb.Append(", ");
+                    first = false;
+                    AppendPythonString(sb, p.Name); sb.Append(": "); AppendPythonJson(sb, p.Value);
+                }
+                sb.Append('}');
+                break;
+            case System.Text.Json.JsonValueKind.Array:
+                sb.Append('[');
+                foreach (var v in e.EnumerateArray())
+                {
+                    if (!first) sb.Append(", ");
+                    first = false;
+                    AppendPythonJson(sb, v);
+                }
+                sb.Append(']');
+                break;
+            case System.Text.Json.JsonValueKind.String: AppendPythonString(sb, e.GetString()!); break;
+            default: sb.Append(e.GetRawText()); break;
+        }
+    }
+
+    private static void AppendPythonString(System.Text.StringBuilder sb, string s)
+    {
+        sb.Append('"');
+        foreach (char c in s)
+            sb.Append(c switch
+            {
+                '"' => "\\\"", '\\' => "\\\\", '\n' => "\\n", '\r' => "\\r", '\t' => "\\t", '\b' => "\\b", '\f' => "\\f",
+                < ' ' => $"\\u{(int)c:x4}",
+                _ => c.ToString(),
+            });
+        sb.Append('"');
     }
 
     /// <summary>Build gemma / gemma2 / gemma3 prompt token ids: <c>&lt;bos&gt;</c> then per turn
@@ -403,6 +535,8 @@ public static class ChatTemplates
         if (format == ChatFormat.Gemma4)
             return (BuildGemma4MultiTurnPromptTokens(tok, messages, thinking && !hasTools, toolsJson: hasTools ? toolsJson : null),
                     Ids(tok, "<turn|>"));
+        if (format == ChatFormat.Qwen4)   // its own first system turn and tool section: nothing below applies
+            return (BuildQwen4PromptTokens(tok, messages, thinking, hasTools ? toolsJson : null), Ids(tok, "<|im_end|>"));
 
         // Inject the model's DEFAULT system prompt (from its tokenizer.chat_template) when the conversation has
         // none. Some instruct models were tuned to ALWAYS carry a system message and DEGENERATE (loop) without it
@@ -536,7 +670,11 @@ public static class ChatTemplates
     /// <summary>Extract tool calls from generated text. Handles the <c>&lt;tool_call&gt;{json}&lt;/tool_call&gt;</c>
     /// convention (ChatML/qwen, and the default used by <see cref="BuildToolSystem"/>). Malformed blocks are
     /// skipped. Returns an empty list when the model produced plain text.</summary>
-    public static List<ParsedToolCall> ParseToolCalls(string text)
+    public static List<ParsedToolCall> ParseToolCalls(string text) => ParseToolCalls(text, null);
+
+    /// <summary><see cref="ParseToolCalls(string)"/> with the tools that were offered: the XML-style calls of Qwen3.5 / Qwen4 write every value as
+    /// plain text, so the parameter's declared type says whether <c>12</c> is a number or a string.</summary>
+    public static List<ParsedToolCall> ParseToolCalls(string text, IReadOnlyList<string>? toolsJson)
     {
         var calls = new List<ParsedToolCall>();
 
@@ -556,7 +694,9 @@ public static class ChatTemplates
             if (s < 0) break;
             int e = text.IndexOf(close, s + open.Length, StringComparison.Ordinal);
             if (e < 0) break;
-            TryAddToolCall(text.Substring(s + open.Length, e - s - open.Length).Trim(), calls);
+            var block = text.Substring(s + open.Length, e - s - open.Length).Trim();
+            if (block.StartsWith("<function=", StringComparison.Ordinal)) TryAddXmlToolCall(block, toolsJson, calls);
+            else TryAddToolCall(block, calls);
             i = e + close.Length;
         }
 
@@ -665,6 +805,54 @@ public static class ChatTemplates
     /// <summary>Parse one JSON object as a <c>{"name","arguments"}</c> tool call and append it if valid.
     /// Requires a non-empty string <c>name</c>; accepts <c>arguments</c> or <c>parameters</c> as the args object
     /// (defaults to <c>{}</c>). Malformed/non-matching JSON is silently skipped.</summary>
+    // <function=name>\n<parameter=key>\nvalue\n</parameter>\n...</function> (Qwen3.5 / Qwen4 templates). One newline on each side of a value belongs
+    // to the format. A parameter declared as a string stays text; any other takes its JSON value when it is one, else text.
+    private static void TryAddXmlToolCall(string block, IReadOnlyList<string>? toolsJson, List<ParsedToolCall> calls)
+    {
+        int nameEnd = block.IndexOf('>');
+        if (nameEnd < 0) return;
+        string name = block["<function=".Length..nameEnd].Trim();
+        if (name.Length == 0) return;
+        var args = new System.Text.StringBuilder("{");
+        const string open = "<parameter=", close = "</parameter>";
+        for (int i = nameEnd + 1; ;)
+        {
+            int s = block.IndexOf(open, i, StringComparison.Ordinal);
+            if (s < 0) break;
+            int k = block.IndexOf('>', s);
+            int e = k < 0 ? -1 : block.IndexOf(close, k, StringComparison.Ordinal);
+            if (e < 0) return;   // cut short: not a call to run
+            string key = block[(s + open.Length)..k].Trim(), value = block[(k + 1)..e];
+            if (value.StartsWith('\n')) value = value[1..];
+            if (value.EndsWith('\n')) value = value[..^1];
+            string? json = null;
+            if (!IsDeclaredString(toolsJson, name, key))
+                try { using var doc = System.Text.Json.JsonDocument.Parse(value); json = doc.RootElement.GetRawText(); }
+                catch (System.Text.Json.JsonException) { }
+            if (args.Length > 1) args.Append(", ");
+            AppendPythonString(args, key); args.Append(": ");
+            if (json != null) args.Append(json); else AppendPythonString(args, value);
+            i = e + close.Length;
+        }
+        calls.Add(new ParsedToolCall(name, args.Append('}').ToString()));
+    }
+
+    private static bool IsDeclaredString(IReadOnlyList<string>? toolsJson, string function, string parameter)
+    {
+        if (toolsJson == null) return false;
+        foreach (var t in toolsJson)
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(t);
+                var f = doc.RootElement.TryGetProperty("function", out var inner) ? inner : doc.RootElement;
+                if (f.TryGetProperty("name", out var n) && n.GetString() == function && f.TryGetProperty("parameters", out var ps) && ps.TryGetProperty("properties", out var props)
+                    && props.TryGetProperty(parameter, out var p) && p.TryGetProperty("type", out var type))
+                    return type.ValueKind == System.Text.Json.JsonValueKind.String && type.GetString() == "string";
+            }
+            catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidOperationException) { }
+        return false;
+    }
+
     private static void TryAddToolCall(string json, List<ParsedToolCall> calls)
     {
         try

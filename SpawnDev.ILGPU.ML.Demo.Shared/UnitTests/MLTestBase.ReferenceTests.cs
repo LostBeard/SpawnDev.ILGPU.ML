@@ -100,7 +100,7 @@ public abstract partial class MLTestBase
         }
         float meanErr = (float)(sumErr / expected.Length);
 
-        if (meanErr > maxMeanErr)
+        if (!(meanErr <= maxMeanErr))   // a NaN mean fails too
         {
             var a5 = string.Join(",", actual.Take(5).Select(v => v.ToString("F2")));
             var e5 = string.Join(",", expected.Take(5).Select(v => v.ToString("F2")));

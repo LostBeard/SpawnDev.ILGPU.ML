@@ -66,18 +66,14 @@ public sealed class RecurrentStateCache : IDisposable
     {
         StatePos = pastLen + seq;
         if (!_hist.TryGetValue((layer, slot), out var h) || h.Rows <= 0) return;
-        int w = h.Width, rows = h.Rows, total = rows + seq;
-        var dst = h.Scratch.View;
-        for (int i = 0; i < rows; i++)
-        {
-            int virt = total - rows + i;              // row of the virtual sequence [history ++ x]
-            var dstRow = dst.SubView((long)i * w, w);
-            if (virt < rows) dstRow.CopyFrom(h.Active.View.SubView((long)virt * w, w));
-            else dstRow.CopyFrom(x.SubView((long)(virt - rows) * w, w));
-        }
-        // Commit Scratch -> Active: FIXED bindings, never a swap (a captured WebGPU decode plan re-executes these
-        // copies with the bindings it recorded).
-        h.Active.View.CopyFrom(h.Scratch.View);
+        long w = h.Width, all = h.Rows * w, add = seq * w;
+        if (seq >= h.Rows) { h.Active.View.CopyFrom(x.SubView(add - all, all)); return; }
+        // Shift the kept rows down through Scratch (a buffer cannot be copied onto itself), then append x. FIXED bindings,
+        // never a swap: a captured WebGPU decode plan re-executes these copies with the bindings it recorded.
+        long keep = all - add;
+        h.Scratch.View.SubView(0, keep).CopyFrom(h.Active.View.SubView(add, keep));
+        h.Active.View.SubView(0, keep).CopyFrom(h.Scratch.View.SubView(0, keep));
+        h.Active.View.SubView(keep, add).CopyFrom(x.SubView(0, add));
     }
 
     /// <summary>The persistent scan state of a Gated DeltaNet block (updated in place by the scan kernel).</summary>

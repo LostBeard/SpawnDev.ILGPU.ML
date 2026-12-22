@@ -457,6 +457,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         CancellationToken ct = default)
     {
         if (!gguf.CanSeek) throw new ArgumentException("the GGUF stream must be seekable");
+        model.RequireAllFiles();
         model.SourceStream = gguf;
         var d = new GgufBatchDecoder(accelerator, model, gguf, maxSeq, maxBatch) { _progress = onProgress };
         foreach (var t in model.Tensors) d._totalBytes += GGMLTypes.TypeSize(t.Type, model.GetTensorElementCount(t));
