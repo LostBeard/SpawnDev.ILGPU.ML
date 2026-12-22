@@ -62,7 +62,7 @@ attention, scale 1/16. out * sigmoid(gate) -> attn_output [4096->2048].
 QSA indexer (`blk.N.indexer.*`, compress ratio 4, top_k 2048): scores blocks of 4 cells and attends the top
 512 blocks plus the incomplete tail. While the context has <= 512 complete blocks every block is kept
 (llama.cpp's all-fit path) = plain dense attention. Dense is exact to 2,051 tokens; past that the indexer is
-REQUIRED (being built, 2026-12-22; until then `InferenceSession.ContextWarning` says so).
+REQUIRED. BUILT 2026-12-22: `BlockSelect` (Kernels/SparseAttentionKernels.cs) lists the blocks, FusedAttention reads them (input `key_blocks`).
 ```
 raw_t   = indexer.k_proj @ x_t                         [128], x = the attention block's input
 key_b   = rope(rmsnorm(mean of raw over 4b..4b+3) * indexer.k_norm, position 4b)       64 rotated dims, base as the attention's
@@ -155,9 +155,11 @@ OPEN, in this order:
    Split models through the hub: done (`IModelSource.OpenGgufAsync`, `Hub/GgufModelSource.cs`).
 4. Full model: needs Tuvok's expert residency (Plans/qwen4exp-expert-residency-2026-12-21.md). Then 50 greedy tokens vs llama.cpp
    top-1, and a DECODE routing trace [T,40,8] int16 for Tuvok.
-5. QSA (context past 2,051 tokens): block keys, scores and lists are Lore's (`Kernels/SparseAttentionKernels.cs`), the attention over a list Tuvok's
-   (FusedAttention input [rows, budget], ascending block numbers, only the first min(budget, (p + 1) / block) of a row are defined). State between steps:
-   the finished keys by block, 128 values each = 1.3 KB a token over 10 layers as fp32 (160 MB at 128K tokens), and the last 3 raw keys (in snapshots).
+5. QSA: DONE (2026-12-22, selection Lore, attention over the list Tuvok). The tiny model with a budget of two blocks equals the reference at all 30 positions in one pass
+   and in five decode orders (3e-6, five lanes); real blocks 0, 1, 3 (quantized), 3,000 tokens: logits within 0.0011 over the whole vocabulary, attending everything is 0.059 off.
+   State between steps: the finished keys by block, 128 values each = 1.3 KB a token over 10 layers as fp32 (160 MB at 128K tokens), and the summed inputs of the unfinished block
+   (in snapshots). The key's projection is linear, so the four inputs are averaged first: one product a block instead of one a token; queries are projected only when a position
+   has more blocks than it may keep. OPEN: a decode step's attention is serial over up to 2,051 keys, 1.7 ms a block on an RTX 2060 (17 ms a token): Tuvok.
 6. Later: MTP / dflash, vision.
 
 Oracle recipe (NV1080): llama-server is `C:\Users\TJ\.unsloth\llama.cpp\build\bin\Release\llama-server.exe`

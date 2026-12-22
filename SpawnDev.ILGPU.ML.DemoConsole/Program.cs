@@ -129,6 +129,7 @@ if (args.Length >= 3 && args[0] == "GGUFTOP")
 // Also: prefill and per-token times, and the card's peak memory in each phase (nvidia-smi, all processes, every 100 ms).
 //   dotnet run --project SpawnDev.ILGPU.ML.DemoConsole -c Release -- GGUFFORCED <model.gguf> <greedy.json> [CUDA|CPU] [f32|bf16 = the K/V store] [self = also against one pass without the decode state]
 //     [profile = where a decode step goes, instead of the comparison; with prefill = where the file's last prompt goes] [profile ab=<Class>.<Field> = a public static bool of the library, off against on, in turns]
+//     [dump=<path prefix>: the logits after each prompt and after its last fed token as raw fp32, <prefix><case name>.prompt|last.f32, for a comparison over the whole vocabulary]
 //     [cache=<MB> of device memory for the experts of a mixture-of-experts model; without it the library chooses]
 if (args.Length >= 3 && args[0] == "GGUFFORCED")
 {
@@ -166,7 +167,8 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
         Console.WriteLine($"# load {sw.Elapsed.TotalSeconds:F1} s, peak {await Peak()}");
         var gguf = session.GgufModel!;
         var (kvHeads, headDims) = SpawnDev.ILGPU.ML.GGUF.GGUFGraphBuilder.GetKvCacheGeometry(gguf);
-        using var kv = new SpawnDev.ILGPU.ML.Kernels.GGUFDecodeKVCache(acc, kvHeads, headDims, maxSeqLen: 1024, precision: precision);
+        int longest = JsonDocument.Parse(File.ReadAllText(args[2])).RootElement.EnumerateArray().Max(e => e.GetProperty("prompt").GetArrayLength() + e.GetProperty("tokens").GetArrayLength());
+        using var kv = new SpawnDev.ILGPU.ML.Kernels.GGUFDecodeKVCache(acc, kvHeads, headDims, maxSeqLen: Math.Max(1024, (longest + 1023) / 1024 * 1024), precision: precision);
         session.EnableGGUFDecode(kv);
         var tok = SpawnDev.ILGPU.ML.Preprocessing.SentencePieceTokenizer.FromGGUF(gguf)!;
         long ranAt = 0, waitedAt = 0;   // when the last step's run returned, and when the device was done with it
@@ -267,6 +269,8 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
             var steps = new List<float[]>();
             session.ResetGGUFDecode();
             sw.Restart(); var x = await Step(prompt); double prefillMs = sw.Elapsed.TotalMilliseconds; string prefillPeak = await Peak() + Experts();
+            void Dump(string when) { if (args.FirstOrDefault(a => a.StartsWith("dump=")) is string dump) File.WriteAllBytes($"{dump[5..]}{c.GetProperty("name").GetString()}.{when}.f32", System.Runtime.InteropServices.MemoryMarshal.AsBytes<float>(x).ToArray()); }
+            Dump("prompt");
             var times = new List<double>(); int same = 0, worstAt = 0; double diff = 0; var flips = new List<string>();
             for (int i = 0; i < tokens.Length; i++)
             {
@@ -280,6 +284,7 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
                 if (i + 1 == tokens.Length) break;
                 sw.Restart(); x = await Step(new[] { tokens[i] }); times.Add(sw.Elapsed.TotalMilliseconds);
             }
+            Dump("last");
             worst = Math.Max(worst, diff);
             var sorted = times.Skip(2).OrderBy(t => t).ToArray();   // the first steps compile
             Console.WriteLine($"{c.GetProperty("name").GetString()}: {same} of {tokens.Length} top tokens equal, largest log-probability difference {diff:F3} (step {worstAt}); prefill {prompt.Length} tokens {prefillMs:F0} ms (peak {prefillPeak}), "

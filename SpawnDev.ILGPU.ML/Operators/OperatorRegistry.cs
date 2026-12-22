@@ -62,7 +62,7 @@ public class OperatorRegistry : IDisposable
         "OneHot", "Optional", "OptionalGetElement", "OptionalHasElement", "Or", "PRelu", "Pad", "Pow",
         "QLinearConv", "QLinearMatMul", "QuantizeLinear", "RNN", "RandomNormal", "RandomNormalLike", "RandomUniform", "RandomUniformLike",
         "Range", "Reciprocal", "ReduceL1", "ReduceL2", "ReduceLogSum", "ReduceLogSumExp", "ReduceMax", "ReduceMean",
-        "RoPE", "ShortConv", "GatedDeltaNet", "HCExpand", "HCNorm", "HCGate", "HCMix", "HCCombine", "PLEEmbed", "PLEGate", "PLEConv",
+        "RoPE", "ShortConv", "GatedDeltaNet", "HCExpand", "HCNorm", "HCGate", "HCMix", "HCCombine", "PLEEmbed", "PLEGate", "PLEConv", "BlockSelect",
         // gradient ops emitted by the training autograd (Training/BackwardKernels.cs)
         "RMSNormGrad", "SwiGLUGrad", "RoPEGrad", "SoftmaxCrossEntropyLossGrad", "FusedAttentionGrad", "MatMulGradInput", "GatherRowsGrad", "LoraLinear", "LoraLinearGrad", "MatMulGroup", "GateUpSwiGLUDown",
         "ReduceMin", "ReduceProd", "ReduceSum", "ReduceSumSquare", "Relu", "Reshape", "Resize", "ReverseSequence",
@@ -125,6 +125,8 @@ public class OperatorRegistry : IDisposable
     public GatedDeltaNetOps GatedDeltaNetOps { get; }
     /// <summary>Qwen4 hyper-connection kernels (stateless; nothing to dispose).</summary>
     public HyperConnectionKernels HyperConnection { get; }
+    /// <summary>Block keys, scores and selection of Qwen4's sparse attention (stateless).</summary>
+    public SparseAttentionKernels SparseAttention { get; }
     /// <summary>Qwen4 PLE kernels (stateless).</summary>
     public PleKernels Ple { get; }
     /// <summary>Per-step state of the recurrent mixers (Gated DeltaNet scan + conv history, PLE conv history). Set by the
@@ -195,6 +197,7 @@ public class OperatorRegistry : IDisposable
         GatedDeltaNetScan = new GatedDeltaNetKernel(accelerator);
         GatedDeltaNetOps = new GatedDeltaNetOps(accelerator);
         HyperConnection = new HyperConnectionKernels(accelerator);
+        SparseAttention = new SparseAttentionKernels(accelerator);
         Ple = new PleKernels(accelerator);
         Activations = new ActivationKernels(accelerator);
         Reductions = new ReductionKernels(accelerator);
@@ -503,6 +506,7 @@ public class OperatorRegistry : IDisposable
         Register(new HCMixOperator(this));
         Register(new HCCombineOperator(this));
         Register(new PLEEmbedOperator(this));
+        Register(new BlockSelectOperator(this));
         Register(new PLEGateOperator(this));
         Register(new PLEConvOperator(this));
         Register(new AddRMSNormOperator(this));
