@@ -438,15 +438,18 @@ public static class GGUFGraphBuilder
             if (blockRatio > 0)
             {
                 string keyBlocks = $"{pfx}_key_blocks";
+                // float projections stay as the file has them, [out][in] in fp32: a decode step multiplies one row, and over the transposed matrix that takes ten times as long
+                bool AsStored(string name) => FindTensor(model, $"{pfx}.indexer.{name}.weight")?.Type is GGMLType.F32 or GGMLType.F16 or GGMLType.BF16;
                 string Weight(string name, bool projection)
                 {
                     var t = FindTensor(model, $"{pfx}.indexer.{name}.weight") ?? throw new InvalidDataException($"{pfx}.indexer.{name}.weight is missing.");
-                    if (projection) ExtractWeight(model, t, weights, quantizedBytes, transposeOnUpload, isLinearB: true, lowPBytes: lowPBytes); else ExtractWeight(model, t, weights);
+                    if (projection && !AsStored(name)) ExtractWeight(model, t, weights, quantizedBytes, transposeOnUpload, isLinearB: true, lowPBytes: lowPBytes); else ExtractWeight(model, t, weights);
                     graph.Initializers[t.Name] = t.Shape;
                     return t.Name;
                 }
                 AddNode(graph, "BlockSelect", new[] { normOut, Weight("q_proj", true), Weight("k_proj", true), Weight("q_norm", false), Weight("k_norm", false) }, new[] { keyBlocks }, new Dictionary<string, JsonElement>
                 {
+                    ["q_as_stored"] = MLJson.ToElement(AsStored("q_proj") ? 1L : 0L), ["k_as_stored"] = MLJson.ToElement(AsStored("k_proj") ? 1L : 0L),
                     ["layer"] = MLJson.ToElement((long)layer), ["ratio"] = MLJson.ToElement((long)blockRatio), ["budget"] = MLJson.ToElement((long)blockBudget),
                     ["heads"] = MLJson.ToElement(model.GetMetadataInt($"{model.Architecture}.attention.indexer.head_count")), ["width"] = MLJson.ToElement(model.GetMetadataInt($"{model.Architecture}.attention.indexer.key_length")),
                     ["epsilon"] = MLJson.ToElement(model.GetMetadataFloat($"{model.Architecture}.attention.layer_norm_rms_epsilon", 1e-6f)),

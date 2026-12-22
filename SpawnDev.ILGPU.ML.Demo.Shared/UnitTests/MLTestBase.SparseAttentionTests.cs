@@ -62,7 +62,13 @@ public abstract partial class MLTestBase
     /// <summary>The operator: block keys (mean, norm, rotation to the block's first position), scores and lists against a double reference, for a prompt in one pass, token by token,
     /// in uneven steps that cut blocks, and again from a snapshot taken in the middle of a block.</summary>
     [TestMethod(Timeout = 300000)]
-    public async Task SparseAttention_BlockSelect_WholeAndInSteps_MatchesHost() => await RunTest(async accelerator =>
+    public async Task SparseAttention_BlockSelect_WholeAndInSteps_MatchesHost()
+    {
+        await BlockSelectMatchesHost(asStored: false);
+        await BlockSelectMatchesHost(asStored: true);
+    }
+
+    private async Task BlockSelectMatchesHost(bool asStored) => await RunTest(async accelerator =>
     {
         RequireAtomicsAndScatter(accelerator);
         const int T = 61, Heads = 2, Width = 16, N = 24, Ratio = 4, Budget = 3, Rotary = 8; const float Base = 1e4f, Eps = 1e-6f;
@@ -101,7 +107,8 @@ public abstract partial class MLTestBase
         }
         if (gap < 1e-4) throw new Exception($"the seed gives a gap of {gap:E1} at the cut: fp32 may order it the other way");
 
-        using var xB = accelerator.Allocate1D(x); using var qP = accelerator.Allocate1D(qProj); using var kP = accelerator.Allocate1D(kProj); using var qN = accelerator.Allocate1D(qNorm); using var kN = accelerator.Allocate1D(norm);
+        float[] Laid(float[] w, int to) => asStored ? Enumerable.Range(0, to * N).Select(i => w[i % N * to + i / N]).ToArray() : w;     // [out][in] as a GGUF stores it
+        using var xB = accelerator.Allocate1D(x); using var qP = accelerator.Allocate1D(Laid(qProj, Heads * Width)); using var kP = accelerator.Allocate1D(Laid(kProj, Width)); using var qN = accelerator.Allocate1D(qNorm); using var kN = accelerator.Allocate1D(norm);
         using var registry = new OperatorRegistry(accelerator); using var op = new BlockSelectOperator(registry); using var state = new RecurrentStateCache(accelerator) { MaxPositions = 64 };
         var pool = new BufferPool(accelerator);
         async Task Step(string what, int past, int seq)
@@ -115,7 +122,7 @@ public abstract partial class MLTestBase
             {
                 Inputs = new Tensor[] { new(xB.View.SubView(past * N, seq * N), new[] { 1, seq, N }, "x"), new(qP.View, new[] { N, Heads * Width }, "qProj"), new(kP.View, new[] { N, Width }, "kProj"), new(qN.View, new[] { Width }, "qNorm"), new(kN.View, new[] { Width }, "kNorm") },
                 Outputs = new[] { new Tensor(lists.View, new[] { seq, Budget }, "lists") }, Pool = pool, InputNames = new[] { "x", "qProj", "kProj", "qNorm", "kNorm" }, Registry = registry,
-                Attributes = new Dictionary<string, object> { ["layer"] = 5L, ["heads"] = (long)Heads, ["width"] = (long)Width, ["ratio"] = (long)Ratio, ["budget"] = (long)Budget, ["epsilon"] = Eps, ["rope_base"] = Base, ["rotary_dim"] = (long)Rotary, ["past_len"] = (long)past },
+                Attributes = new Dictionary<string, object> { ["layer"] = 5L, ["q_as_stored"] = asStored ? 1L : 0L, ["k_as_stored"] = asStored ? 1L : 0L, ["heads"] = (long)Heads, ["width"] = (long)Width, ["ratio"] = (long)Ratio, ["budget"] = (long)Budget, ["epsilon"] = Eps, ["rope_base"] = Base, ["rotary_dim"] = (long)Rotary, ["past_len"] = (long)past },
             });
         async Task Check(string what, MemoryBuffer1D<float, Stride1D.Dense> lists, int past, int seq)
         {
