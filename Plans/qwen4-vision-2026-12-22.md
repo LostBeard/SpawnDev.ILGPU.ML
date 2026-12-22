@@ -6,6 +6,18 @@ Unsloth's `mmproj-F16.gguf` (858 MB, 334 tensors; also BF16 and F32), and in the
 State 2026-12-22 18:35: the tower's reference values stand. `tools/qwen4exp-ref/qwen4_vision_ref.py` (numpy, fp32) against llama.cpp's own library (`vision_llama.py`, mtmd.dll on the CPU), a drawn picture of 256 x 192,
 48 tokens: difference 0.0011 rms of 0.065, cosine of a token 0.998 to 1.000, and 0.00003 / 0.99999 once the reference rounds the patch input and the GELU to 16 bits as ggml does. So the difference is llama.cpp's rounding.
 
+The tower itself is built: `GGUF/GGUFGraphBuilder.Qwen3Vision.cs` (the graph), `Pipelines/Qwen3VisionEncoder.cs` (its inputs, and running it). Real tower, CUDA, against numpy (GGUFVISION <mmproj> <npz>), RTX 2060:
+
+| picture | patches | difference rms / of | smallest cosine of a token | time |
+|---|---|---|---|---|
+| 256 x 192 | 192 | 3.2e-6 / 0.065 | 1.0000000 | 0.26 s |
+| 992 x 416 | 1,612 | 7.7e-7 / 0.050 | 1.0000000 | 9.2 s |
+| 768 x 768 | 2,304 | 1.6e-6 / 0.056 | 0.9999999 | 18.1 s |
+
+The time grows with the square of the patches: heads of 72 get the per-query attention kernel today. Tuvok builds the fast one for them (whole prompts and no mask on the SplitKeys kernel).
+Tiny tower with heads of 72 (`tools/qwen4exp-ref/make_tiny_vision.py`, tests `Qwen3Vision_*`): right to 1.2e-6 on CUDA, WebGPU, OpenCL, CPU and Wasm. WebGL has not been run.
+On the way: our `Gelu` operator ignored ONNX's `approximate = "tanh"`; it does both forms now. The GGUF graph of the Gemma family still asks for the exact one where the originals have tanh: Tuvok changes that.
+
 ## The vision tower (`clip.projector_type = qwen3vl_merger`, `tools/mtmd/models/qwen3vl.cpp`)
 
 | | |
@@ -32,7 +44,7 @@ The original allows 65,536 to 16,777,216 pixels (64 to 16,384 tokens), llama.cpp
    starts at position p has time p, row p + y, column p + x for all its tokens, and the text goes on at p + max(rows, columns), NOT at p + tokens.
    From then on a token's rope position is no longer its index. Both are needed: the index for the K/V store and the recurrent state, the position for the rope.
 4. The rope is applied in the 10 attention blocks (q, k), in the sparse attention's selection (query, and the averaged key of a block of tokens, which gets the position of its FIRST token, all three parts:
-   `qwen4exp.cpp:1016`), and in the MTP block.
+   `qwen4exp.cpp:1016`; the original does the same, "group-start M-RoPE"), and in the MTP block.
 5. Gated DeltaNet has no positions: nothing to do.
 6. Prefix reuse compares token ids. Two pictures of one size have the same ids: the picture itself has to be part of the comparison, or the second one is answered with the first.
 

@@ -43,7 +43,7 @@ public class RoPEOperator(OperatorRegistry reg) : IOnnxOperator
         int rowsPerPosition = ctx.GetInt("rows_per_position", 1);
 
         global::ILGPU.Runtime.ArrayView1D<float, global::ILGPU.Stride1D.Dense>? freqFactors = null;
-        if (ctx.Inputs.Length > 1 && ctx.Inputs[1].ElementCount > 0)
+        if (ctx.Inputs.Length > 1 && ctx.Inputs[1] != null && ctx.Inputs[1].ElementCount > 0)
         {
             var ff = ctx.Inputs[1];
             if (ff.ElementCount < rotaryDim / 2)
@@ -52,6 +52,12 @@ public class RoPEOperator(OperatorRegistry reg) : IOnnxOperator
             freqFactors = ff.Data;
         }
 
+        // in[2]: the angles as a table [positions, rotary_dim] (RoPEKernel.ApplyTable) in place of the running number kv_offset + row
+        if (ctx.Inputs.Length > 2 && ctx.Inputs[2] != null && ctx.Inputs[2].ElementCount > 0)
+        {
+            reg.RoPE.ApplyTable(x.Data, ctx.Outputs[0].Data, ctx.Inputs[2].Data, rows, headDim, rotaryDim, interleaved, rowsPerPosition);
+            return;
+        }
         reg.RoPE.Apply(x.Data, ctx.Outputs[0].Data, rows, headDim, kvOffset,
             ropeBase, rotaryDim, interleaved, rowsPerPosition, freqFactors);
     }

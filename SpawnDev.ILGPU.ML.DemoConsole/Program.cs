@@ -94,6 +94,39 @@ if (args.Length >= 3 && args[0] == "BPECHECK")
     return bad == 0 ? 0 : 1;
 }
 
+// Qwen3-VL's / Qwen4's vision tower against its numpy reference: GGUFVISION <mmproj.gguf> <qwen4_vision_ref.py --dump .npz> [CUDA|CPU|OPENCL] [times]
+if (args.Length >= 3 && args[0] == "GGUFVISION")
+{
+    using var zip = System.IO.Compression.ZipFile.OpenRead(args[2]);
+    byte[] Entry(string name) { using var from = (zip.GetEntry(name + ".npy") ?? throw new InvalidDataException($"no '{name}' in {args[2]}")).Open(); using var ms = new MemoryStream(); from.CopyTo(ms); return ms.ToArray(); }
+    (byte[] Data, int[] Shape) Npy(string name)
+    {
+        var raw = Entry(name); int head = BitConverter.ToUInt16(raw, 8); string text = System.Text.Encoding.ASCII.GetString(raw, 10, head);
+        if (raw[6] != 1 || text.Contains("'fortran_order': True")) throw new InvalidDataException($"'{name}' is no plain .npy");
+        return (raw[(10 + head)..], System.Text.RegularExpressions.Regex.Match(text, @"'shape': \(([^)]*)\)").Groups[1].Value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(int.Parse).ToArray());
+    }
+    var (rgb, size) = Npy("picture"); var (raw, outShape) = Npy("out"); var want = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(raw).ToArray();
+    string on = args.Length > 3 ? args[3].ToUpperInvariant() : "CUDA";
+    using var ctx = MLContext.Create().ToContext();
+    using var acc = on == "CPU" ? ctx.GetPreferredDevice(preferCPU: true).CreateAccelerator(ctx) : ctx.Devices.First(d => d.AcceleratorType.ToString().Equals(on, StringComparison.OrdinalIgnoreCase)).CreateAccelerator(ctx);
+    var clock = System.Diagnostics.Stopwatch.StartNew(); using var file = File.OpenRead(args[1]);
+    using var tower = await SpawnDev.ILGPU.ML.Pipelines.Qwen3VisionEncoder.CreateAsync(acc, file);
+    Console.WriteLine($"# {acc.Name} ({acc.AcceleratorType}), load {clock.Elapsed.TotalSeconds:F1} s; picture {size[1]} x {size[0]} -> {string.Join(" x ", outShape)}");
+    for (int run = 0; run < (args.Length > 4 ? int.Parse(args[4]) : 2); run++)
+    {
+        clock.Restart(); var (rows, tr, tc) = await tower.EncodeAsync(rgb, size[1], size[0]); double ms = clock.Elapsed.TotalMilliseconds; using var _ = rows;
+        var got = rows.GetAsArray1D(); int wide = outShape[1]; double sum = 0, big = 0, all = 0, cosine = 2;
+        for (int r = 0; r < outShape[0]; r++)
+        {
+            double dot = 0, a = 0, b = 0;
+            for (int i = r * wide; i < (r + 1) * wide; i++) { double d = got[i] - want[i]; sum += d * d; big = Math.Max(big, Math.Abs(d)); all += (double)want[i] * want[i]; dot += (double)got[i] * want[i]; a += (double)got[i] * got[i]; b += (double)want[i] * want[i]; }
+            cosine = Math.Min(cosine, dot / Math.Sqrt(a * b));
+        }
+        Console.WriteLine($"run {run}: {tr} x {tc} tokens in {ms:F0} ms; difference rms {Math.Sqrt(sum / want.Length):E2} of {Math.Sqrt(all / want.Length):F4}, largest {big:E2}, smallest cosine of a token {cosine:F7}");
+    }
+    return 0;
+}
+
 // One prefill pass of a GGUF from a path: the top log-probabilities of the last position in the format of tools/qwen4exp-ref/qwen4exp_ref.py, to compare the two.
 //   dotnet run --project SpawnDev.ILGPU.ML.DemoConsole -c Release -- GGUFTOP <model.gguf> <id,id,...|text:...> [CUDA|CPU] [top=20]
 if (args.Length >= 3 && args[0] == "GGUFTOP")
