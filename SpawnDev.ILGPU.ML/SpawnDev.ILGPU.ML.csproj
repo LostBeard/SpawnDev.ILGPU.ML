@@ -92,6 +92,7 @@
   <ItemGroup>
     <!-- FaceDetectionPipeline.DetectBothWaysAsync: GPU decode vs the managed reference, for the parity test only -->
     <InternalsVisibleTo Include="SpawnDev.ILGPU.ML.Demo.Shared" />
+    <InternalsVisibleTo Include="SpawnDev.ILGPU.ML.DemoConsole" />
   </ItemGroup>
 	<!-- A stable package must carry its own release notes: 5.8.2 - 5.8.4 shipped 5.8.1's (found by Data on nuget.org, 2026-11-06). -local builds are exempt. -->
 	<Target Name="CheckReleaseNotesMatchVersion" BeforeTargets="GenerateNuspec" Condition="!$(Version.Contains('-'))">
