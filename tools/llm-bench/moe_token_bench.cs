@@ -2,6 +2,8 @@
 #:property PublishAot=false
 // One decoded token through one mixture-of-experts block (MoEOperator, resident experts, the router readback included) at qwen4exp's sizes: 2048 -> 512 -> 2048,
 // top 8. The two launches of FusedDequantMatMul.ExpertsGateUp / ExpertsDown against one GEMV per expert matrix, alternating, for both of the model's type mixes.
+// Then steps of several tokens, which share experts as neighbours in a text do: the same two launches over pairs of a token and an expert (MoEOperator.FewTokens)
+// against the prompt's route (the rows of each expert, FusedDequantMatMul.ForwardExpertRows), and against that many steps of one token.
 //
 //   dotnet run moe_token_bench.cs -c Release -- [cuda|opencl] [reps=200] [experts=256]
 using ILGPU;
@@ -36,7 +38,8 @@ MemoryBuffer1D<byte, Stride1D.Dense> Blocks(GGMLType type)
 }
 
 using var x = acc.Allocate1D(Enumerable.Range(0, nEmbd).Select(_ => (float)(rng.NextDouble() - 0.5)).ToArray());
-using var router = acc.Allocate1D(Enumerable.Range(0, nExpert * nEmbd).Select(_ => (float)(rng.NextDouble() - 0.5)).ToArray());
+float[] routerHost = Enumerable.Range(0, nExpert * nEmbd).Select(_ => (float)(rng.NextDouble() - 0.5)).ToArray();
+using var router = acc.Allocate1D(routerHost);
 using var output = acc.Allocate1D<float>(nEmbd);
 using var blank = acc.Allocate1D<float>(4);
 foreach (var (gateUp, down) in new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType.Q5_K, GGMLType.Q5_K) })
@@ -75,18 +78,18 @@ foreach (var (gateUp, down) in new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType
     }
     // the parts: the two kernels alone, and the router with its readback (what is left of a block when the experts cost nothing)
     using var act = acc.Allocate1D<float>(topK * nFf);
-    var at = new int[topK * FusedDequantMatMul.ExpertPlanInts];
+    int[] up3 = new int[topK * FusedDequantMatMul.ExpertGateUpPlanInts], at = new int[topK * FusedDequantMatMul.ExpertDownPlanInts];
     for (int e = 0; e < topK; e++)
     {
         int id = e * (nExpert / topK);
-        at[e] = at[topK + e] = (int)(id * GGMLTypes.TypeSize(gateUp, (long)nEmbd * nFf) / FusedDequantMatMul.ExpertUnit);
-        at[2 * topK + e] = (int)(id * GGMLTypes.TypeSize(down, (long)nEmbd * nFf) / FusedDequantMatMul.ExpertUnit);
-        at[3 * topK + e] = BitConverter.SingleToInt32Bits(1f / topK); at[4 * topK + e] = e;
+        up3[e] = up3[topK + e] = (int)(id * GGMLTypes.TypeSize(gateUp, (long)nEmbd * nFf) / FusedDequantMatMul.ExpertUnit);
+        at[e] = (int)(id * GGMLTypes.TypeSize(down, (long)nEmbd * nFf) / FusedDequantMatMul.ExpertUnit);
+        at[topK + e] = BitConverter.SingleToInt32Bits(1f / topK); at[2 * topK + e] = e;
     }
-    using var plan = acc.Allocate1D(at);
+    using var plan = acc.Allocate1D(at); using var upPlan = acc.Allocate1D(up3);
     var mm = registry.FusedDequant;
-    double k1 = Time(() => mm.ExpertsGateUp(x.View, g.View, u.View, plan.View, act.View, topK, nEmbd, nFf, gateUp, true, 0, 0), reps * 5);
-    double k2 = Time(() => mm.ExpertsDown(act.View, d.View, plan.View, output.View, topK, nFf, nEmbd, down), reps * 5);
+    double k1 = Time(() => mm.ExpertsGateUp(x.View, g.View, u.View, upPlan.View, act.View, topK, nEmbd, nFf, gateUp, true, 0, 0), reps * 5);
+    double k2 = Time(() => mm.ExpertsDown(act.View, d.View, plan.View, output.View, 1, topK, nFf, nEmbd, down), reps * 5);
     var logits = new float[nExpert];
     using var lb = acc.Allocate1D<float>(nExpert); using var routerT = acc.Allocate1D<float>(nExpert * nEmbd);
     double transposed = Time(() =>
@@ -94,8 +97,36 @@ foreach (var (gateUp, down) in new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType
         registry.Transpose.Transpose(router.View, routerT.View, new[] { nExpert, nEmbd }, new[] { 1, 0 });
         registry.MatMul.MatMul(x.View, routerT.View, lb.View, 1, nEmbd, nExpert);
     }, reps * 5);
-    double asStored = Time(() => mm.TryF32Row(x.View, router.View, lb.View, nEmbd, nExpert), reps * 5);
+    double asStored = Time(() => mm.TryF32Rows(x.View, router.View, lb.View, 1, nEmbd, nExpert), reps * 5);
     Console.WriteLine($"router: transpose + matmul {transposed:F1} us, as stored {asStored:F1} us");
     double sync = Time(() => { lb.View.CopyFrom(router.View.SubView(0, nExpert)); lb.View.CopyToCPU(logits); }, reps * 5);
     Console.WriteLine($"parts: gate + up + act {k1:F1} us, down + sum {k2:F1} us ({read / ((k1 + k2) * 1e3):F0} GB/s together); a copy and its readback {sync:F0} us");
+
+    // several tokens: a common direction and one of their own
+    int fewWas = MoEOperator.FewTokens;
+    foreach (int T in new[] { 2, 3, 4, 6, 8, 12, 16, 32 })
+    {
+        float[] common = Enumerable.Range(0, nEmbd).Select(_ => (float)(rng.NextDouble() - 0.5)).ToArray();
+        var rows = Enumerable.Range(0, T * nEmbd).Select(i => 0.75f * common[i % nEmbd] + 0.66f * (float)(rng.NextDouble() - 0.5)).ToArray();
+        var picks = new HashSet<int>();
+        for (int t = 0; t < T; t++)
+        {
+            var logit = Enumerable.Range(0, nExpert).Select(e => { float s = 0; for (int k = 0; k < nEmbd; k++) s += rows[t * nEmbd + k] * routerHost[e * nEmbd + k]; return s; }).ToArray();
+            picks.UnionWith(Enumerable.Range(0, nExpert).OrderByDescending(e => logit[e]).Take(topK));
+        }
+        using var xs = acc.Allocate1D(rows); using var outs = acc.Allocate1D<float>(T * nEmbd);
+        var many = new OnnxOpContext
+        {
+            Inputs = new Tensor[] { new(xs.View, new[] { T, nEmbd }, "x"), ctx.Inputs[1], null!, none, null!, none, null!, none, null! }, Outputs = new[] { new Tensor(outs.View, new[] { T, nEmbd }, "out") },
+            Attributes = ctx.Attributes, Pool = pool, InputNames = ctx.InputNames, Registry = registry, QuantizedWeights = ctx.QuantizedWeights,
+        };
+        double pairs = double.MaxValue, prompt = double.MaxValue, single = double.MaxValue;
+        for (int round = 0; round < 3; round++)
+        {
+            MoEOperator.FewTokens = 0; prompt = Math.Min(prompt, Time(() => moe.Execute(many), reps / 2));
+            MoEOperator.FewTokens = T; pairs = Math.Min(pairs, Time(() => moe.Execute(many), reps / 2)); single = Math.Min(single, Time(() => moe.Execute(ctx), reps / 2));
+        }
+        Console.WriteLine($"{T,3} tokens, {picks.Count,3} experts for {T * topK,3} picks: pairs {pairs,6:F0} us, by expert {prompt,6:F0} us ({prompt / pairs:F1}x); one token {single,4:F0} us, {T} of them {T * single,6:F0} us");
+    }
+    MoEOperator.FewTokens = fewWas;
 }

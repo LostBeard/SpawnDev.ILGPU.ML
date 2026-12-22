@@ -144,7 +144,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         }
 
         Trace?.Invoke(ctx.InputNames[1], ctx.Inputs[0].Data, T, nEmbd, sel);
-        if (T == 1 && RunOneToken(ctx, d, sel, w)) return;
+        if (T <= FewTokens && RunFewTokens(ctx, d, sel, w)) return;
         reg.ElementWise.Fill(ctx.Outputs[0].Data, T * nEmbd, 0f);
 
         // expert e's rows are first[e] .. first[e + 1], in token order
@@ -343,7 +343,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         return null;
     }
 
-    // One token's plan (FusedDequantMatMul.ExpertsGateUp), or a prompt's tiles (ForwardExpertRows), kept between calls. The upload is queued, not waited for, so the host array must not change
+    // A few tokens' plans (FusedDequantMatMul.ExpertsGateUp and ExpertsDown), or a prompt's tiles (ForwardExpertRows), kept between calls. The upload is queued, not waited for, so the host array must not change
     // until it ran: it is written only after the router readback, which waits for everything queued before it - the previous block's upload too.
     private MemoryBuffer1D<int, Stride1D.Dense>? _plan;
     private int[] _planHost = Array.Empty<int>();
@@ -356,22 +356,39 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
 
     private static readonly int[] ExpertBiases = { 4, 6, 8 };
 
-    /// <summary>How the last token's experts ran: "one-launch" (<see cref="FusedDequantMatMul.ExpertsGateUp"/>) or "per-expert". Tests check their route was taken.</summary>
+    /// <summary>How the last step's experts ran: "one-launch" (<see cref="FusedDequantMatMul.ExpertsGateUp"/>), "expert-rows" (<see cref="FusedDequantMatMul.ForwardExpertRows"/>) or "per-expert".
+    /// Tests check their route was taken.</summary>
     internal string LastRoute { get; private set; } = "";
 
+    /// <summary>The most tokens whose experts run as pairs of a token and an expert (<see cref="RunFewTokens"/>); more are a prompt, multiplied expert by expert. Env GGUF_MOE_FEW_TOKENS.</summary>
+    public static int FewTokens = int.TryParse(Environment.GetEnvironmentVariable("GGUF_MOE_FEW_TOKENS"), out int few) ? few : 8;
+
     /// <summary>
-    /// A decode step: all picked experts in two launches, when the three expert tensors are of types <see cref="FusedDequantMatMul.SupportsExperts"/> takes
-    /// and have no biases. False: nothing was run, the caller takes the general path.
+    /// A decode step, of one token or of a few (a draft that is checked, a short message): all their experts in two launches, when the three expert tensors are of types
+    /// <see cref="FusedDequantMatMul.SupportsExperts"/> takes and have no biases. Every token's output has the bits it has when the token runs alone. False: nothing was run, the caller takes
+    /// the general path.
     /// </summary>
-    private bool RunOneToken(OnnxOpContext ctx, in Dims d, int[] sel, float[] w)
+    private bool RunFewTokens(OnnxOpContext ctx, in Dims d, int[] sel, float[] w)
     {
         LastRoute = "per-expert";
-        int E = d.TopK, nEmbd = d.NEmbd, nFf = d.NFf;
+        int T = d.T, E = d.TopK, pairs = T * E, nEmbd = d.NEmbd, nFf = d.NFf;
         foreach (int bias in ExpertBiases) if (bias < ctx.Inputs.Length && ctx.Inputs[bias] != null) return false;
         if (!ExpertType(ctx, 3, out var type) || !ExpertType(ctx, 5, out var upType) || !ExpertType(ctx, 7, out var downType) || upType != type
             || !reg.FusedDequant.SupportsExperts(type, downType, nEmbd, nFf)) return false;
-        var x = ctx.Inputs[0].Data;
+        var x = ctx.Inputs[0].Data.SubView(0, (long)T * nEmbd);
         if (!Aligned16(x)) return false;
+
+        // The pairs sorted by expert: pairs of one expert run next to each other. And every expert once, with the number of tokens that picked it.
+        int[] byExpert = new int[pairs], expertOf = new int[pairs], experts = new int[pairs], uses = new int[pairs];
+        for (int i = 0; i < pairs; i++) byExpert[i] = sel[i] * pairs + i;
+        Array.Sort(byExpert);
+        int distinct = 0;
+        for (int j = 0; j < pairs; j++)
+        {
+            int e = byExpert[j] / pairs, i = byExpert[j] % pairs;
+            if (distinct == 0 || experts[distinct - 1] != e) experts[distinct++] = e;
+            uses[distinct - 1]++; expertOf[i] = distinct - 1; byExpert[j] = i;
+        }
 
         var store = StoreOf(ctx, out int block);
         // gate, up and down: the view a kernel binds and the bytes from one expert to the next (in the store every expert has its own place)
@@ -380,6 +397,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         if (store != null)
         {
             foreach (int input in ExpertStore.ExpertInputs) if (!store.Contains(ctx.InputNames[input])) return false;      // one of the three resident: general path
+            if (distinct > store.Slots) return false;                                                                      // not all at once: general path, in batches
             gate = up = down = store.Pool;
         }
         else
@@ -389,44 +407,45 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         }
         if (!Aligned16(gate)) return false;
 
-        bool beside = false; ReadOnlySpan<bool> missed = default;
+        bool beside = false, walk = false; ReadOnlySpan<bool> missed = default;
         if (store != null)
         {
-            if (block == 0) store.NextToken();
-            beside = store.TryAdmitBeside(block, sel, ctx.InputNames[7], out missed);
+            if (block == 0) store.NextToken(T);
+            // the short last part of a prompt whose parts take turns: its uploads belong to the walk through the blocks
+            walk = store.PartsTakeTurns && store.BeginPrompt(block, experts.AsSpan(0, distinct), uses.AsSpan(0, distinct), T);
+            if (walk) store.PromptBatch(distinct);
+            else beside = store.TryAdmitBeside(block, experts.AsSpan(0, distinct), ctx.InputNames[7], out missed, uses.AsSpan(0, distinct), T);
         }
-        // Experts still on their way: gate and up run first for the ones that are there, then for the others, which have the rows of act behind them. Each of the two
-        // launches has a plan of its own (gate, up) behind the full one. Down is one launch in the order of sel, so the sum has the same bits either way.
-        int here = E, full = E * FusedDequantMatMul.ExpertPlanInts, n = full;
-        if (beside) { n += 2 * E; foreach (bool m in missed) if (m) here--; }
-        int late = E - here, nextHere = 0, nextLate = here;
-        GrowPlan(full + 2 * E);
-        for (int i = 0; i < E; i++)
+        // Experts still on their way: gate and up run first for the pairs whose expert is there, then for the others, which have the rows of act behind them. Each of the two launches has
+        // a plan of its own. Down is one launch, and its plan has a token's experts in the order of sel, so the sum has the same bits either way.
+        int here = pairs;
+        if (beside) foreach (int e in expertOf) if (missed[e]) here--;
+        int late = pairs - here, nextHere = 0, nextLate = here;
+        const int GateUpInts = FusedDequantMatMul.ExpertGateUpPlanInts, DownInts = FusedDequantMatMul.ExpertDownPlanInts;
+        int hereAt = DownInts * pairs, lateAt = hereAt + GateUpInts * here, ints = lateAt + GateUpInts * late;
+        GrowPlan(ints);
+        foreach (int i in byExpert)
         {
             long At(int input, long step) => (store != null ? store.OffsetOf(ctx.InputNames[input], sel[i]) : sel[i] * step) / FusedDequantMatMul.ExpertUnit;
-            _planHost[i] = checked((int)At(3, gateStep)); _planHost[E + i] = checked((int)At(5, gateStep)); _planHost[2 * E + i] = checked((int)At(7, downStep));
-            _planHost[3 * E + i] = BitConverter.SingleToInt32Bits(w[i] * d.WScale);
-            int row = !beside ? i : missed[i] ? nextLate++ : nextHere++;
-            _planHost[4 * E + i] = row;
-            if (!beside) continue;
-            int own = row < here ? full + row : full + 2 * here + (row - here), count = row < here ? here : late;
-            _planHost[own] = _planHost[i]; _planHost[own + count] = _planHost[E + i];
+            bool waits = beside && missed[expertOf[i]];
+            int row = waits ? nextLate++ : nextHere++, own = waits ? lateAt + row - here : hereAt + row, count = waits ? late : here;
+            _planHost[own] = checked((int)At(3, gateStep)); _planHost[own + count] = checked((int)At(5, gateStep)); _planHost[own + 2 * count] = i / E;
+            _planHost[i] = checked((int)At(7, downStep)); _planHost[pairs + i] = BitConverter.SingleToInt32Bits(w[i] * d.WScale); _planHost[2 * pairs + i] = row;
         }
-        var plan = _plan!.View.SubView(0, full);
-        _plan.View.SubView(0, n).BaseView.CopyFromCPUUnsafeAsync(ref _planHost[0], n);
+        _plan!.View.SubView(0, ints).BaseView.CopyFromCPUUnsafeAsync(ref _planHost[0], ints);
 
-        var act = ctx.Pool.Rent(new[] { E, nFf }, "_moe_act");
+        var act = ctx.Pool.Rent(new[] { pairs, nFf }, "_moe_act");
         try
         {
+            if (here > 0) reg.FusedDequant.ExpertsGateUp(x, gate, store != null ? null : up, _plan.View.SubView(hereAt, GateUpInts * here), act.Data, here, nEmbd, nFf, type, d.PlainSilu, d.Alpha, d.Limit);
             if (beside)
             {
-                if (here > 0) reg.FusedDequant.ExpertsGateUp(x, gate, null, _plan.View.SubView(full, 2 * here), act.Data, here, nEmbd, nFf, type, d.PlainSilu, d.Alpha, d.Limit);
                 store!.JoinFirstPart();
-                reg.FusedDequant.ExpertsGateUp(x, gate, null, _plan.View.SubView(full + 2 * here, 2 * late), act.Data.SubView((long)here * nFf, (long)late * nFf), late, nEmbd, nFf, type, d.PlainSilu, d.Alpha, d.Limit);
+                reg.FusedDequant.ExpertsGateUp(x, gate, null, _plan.View.SubView(lateAt, GateUpInts * late), act.Data.SubView((long)here * nFf, (long)late * nFf), late, nEmbd, nFf, type, d.PlainSilu, d.Alpha, d.Limit);
                 store.JoinLastPart();
             }
-            else reg.FusedDequant.ExpertsGateUp(x, gate, store != null ? null : up, plan, act.Data, E, nEmbd, nFf, type, d.PlainSilu, d.Alpha, d.Limit);
-            reg.FusedDequant.ExpertsDown(act.Data, down, plan, ctx.Outputs[0].Data, E, nFf, nEmbd, downType);
+            reg.FusedDequant.ExpertsDown(act.Data, down, _plan.View.SubView(0, DownInts * pairs), ctx.Outputs[0].Data, T, E, nFf, nEmbd, downType);
+            if (walk) store!.EndPrompt();
         }
         finally { ctx.Pool.Return(act); }
         LastRoute = "one-launch";
@@ -469,8 +488,8 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
     /// <summary>
     /// out[M,N] = A[M,K] · W^T where W is the expert <paramref name="inputIdx"/>'s slice stored [N rows][K]
     /// (ggml ne1 rows of ne0). expertIdx selects the slice within a 3D expert tensor (-1 = whole tensor, for
-    /// the 2D router). Quantized experts go through FusedDequantMatMul (reads [N][K] natively), and so does one row
-    /// times an fp32 slice; several rows transpose the fp32 slice to [K,N] and use the plain matmul.
+    /// the 2D router). Quantized experts go through FusedDequantMatMul (reads [N][K] natively), and so do a few
+    /// rows times an fp32 slice; more rows transpose the fp32 slice to [K,N] and use the plain matmul.
     /// </summary>
     private void ExpertLinear(OnnxOpContext ctx, ArrayView1D<float, Stride1D.Dense> a,
         int inputIdx, int K, int N, int M, int kCheck, int nCheck,
@@ -495,10 +514,10 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
             return;
         }
 
-        // fp32 weight slice: [N rows][K] row-major. One row of input reads it as it is; several transpose it to [K, N] for the plain matmul.
+        // fp32 weight slice: [N rows][K] row-major. A few rows of input read it as it is; more transpose it to [K, N] for the plain matmul.
         var wT = ctx.Inputs[inputIdx];
         var slice = expertIdx < 0 ? wT.Data : wT.Data.SubView(expertIdx * perExpertElems, perExpertElems);
-        if (M == 1 && reg.FusedDequant.TryF32Row(a, slice, outView, K, N)) return;
+        if (reg.FusedDequant.TryF32Rows(a, slice, outView, M, K, N)) return;
         var bT = ctx.Pool.Rent(new[] { K, N }, "_moe_wT");
         reg.Transpose.Transpose(slice, bT.Data, new[] { N, K }, new[] { 1, 0 });
         reg.MatMul.MatMul(a, bT.Data, outView, M, K, N);

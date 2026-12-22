@@ -125,8 +125,9 @@ public abstract partial class MLTestBase
     public Task MoE_OneToken_MatchesCpuReference() => RunTest(accelerator => RunMoEAgainstCpuReference(accelerator, nEmbd: 32, nFf: 48, nExpert: 6, topK: 4, T: 1, batchRows: 3));
 
     /// <summary>
-    /// One row times an fp32 matrix read as stored (the MoE router of a decode step), against a double reference: rows shorter than a pass of the group, one
-    /// pass, and several with a rest; the matrix at an offset in its buffer, as an expert's slice is. Row lengths it cannot read are refused, not computed.
+    /// One row and a few rows times an fp32 matrix read as stored (the MoE router of a decode step), against a double reference: rows shorter than a pass of
+    /// the group, one pass, and several with a rest; the matrix at an offset in its buffer, as an expert's slice is. Row lengths it cannot read, and more rows
+    /// than it is meant for, are refused, not computed.
     /// </summary>
     [TestMethod]
     public Task MoE_F32Row_MatchesReference() => RunTest(async accelerator =>
@@ -137,23 +138,24 @@ public abstract partial class MLTestBase
         // where x, the matrix and the output start in their buffers, in values. 48 is where an expert's row of 48 hidden values starts: 16-byte aligned, but
         // not on WebGPU's 256-byte binding grid, where the start reaches the shader as an offset of its own (wrong there up to ILGPU 5.4.94)
         foreach (var (xAt, offset, oAt) in new[] { (0, 64, 0), (48, 4, 7), (4, 48, 48) })
-        foreach (var (K, N) in new[] { (32, 6), (256, 5), (2048 + 36, 9) })
+        foreach (var (M, K, N) in new[] { (1, 32, 6), (3, 32, 6), (1, 256, 5), (1, 2048 + 36, 9), (FusedDequantMatMul.F32RowsMax, 2048 + 36, 9) })
         {
-            float[] xAll = RandomFloats(xAt + K, seed: 40 + K), x = xAll[xAt..], w = RandomFloats(offset + N * K + 64, seed: 41 + K);
-            using var xBuf = accelerator.Allocate1D(xAll); using var wb = accelerator.Allocate1D(w); using var o = accelerator.Allocate1D<float>(oAt + N);
-            var xb = xBuf.View.SubView(xAt, K); var oView = o.View.SubView(oAt, N);
-            bool ran = mm.TryF32Row(xb, wb.View.SubView(offset, N * K), oView, K, N);
-            if (ran != runs) throw new Exception($"{K} x {N}: {(ran ? "ran" : "refused")} on {accelerator.AcceleratorType}");
-            if (mm.TryF32Row(xb, wb.View.SubView(offset, N * K), oView, K - 2, N)) throw new Exception($"a row of {K - 2} values was not refused");
+            float[] xAll = RandomFloats(xAt + M * K, seed: 40 + K), x = xAll[xAt..], w = RandomFloats(offset + N * K + 64, seed: 41 + K);
+            using var xBuf = accelerator.Allocate1D(xAll); using var wb = accelerator.Allocate1D(w); using var o = accelerator.Allocate1D<float>(oAt + M * N);
+            var xb = xBuf.View.SubView(xAt, M * K); var oView = o.View.SubView(oAt, M * N);
+            bool ran = mm.TryF32Rows(xb, wb.View.SubView(offset, N * K), oView, M, K, N);
+            if (ran != runs) throw new Exception($"{M} x {K} x {N}: {(ran ? "ran" : "refused")} on {accelerator.AcceleratorType}");
+            if (mm.TryF32Rows(xb, wb.View.SubView(offset, N * K), oView, M, K - 2, N)) throw new Exception($"a row of {K - 2} values was not refused");
+            if (mm.TryF32Rows(xb, wb.View.SubView(offset, N * K), oView, FusedDequantMatMul.F32RowsMax + 1, K, N)) throw new Exception($"{FusedDequantMatMul.F32RowsMax + 1} rows were not refused");
             if (!ran) continue;
             await accelerator.SynchronizeAsync();
-            var got = await o.CopyToHostAsync<float>(oAt, N);
-            for (int n = 0; n < N; n++)
+            var got = await o.CopyToHostAsync<float>(oAt, M * N);
+            for (int i = 0; i < M * N; i++)
             {
-                double sum = 0, abs = 0;
-                for (int k = 0; k < K; k++) { double v = (double)x[k] * w[offset + n * K + k]; sum += v; abs += Math.Abs(v); }
-                double err = Math.Abs(got[n] - sum) / abs;
-                if (!(err <= 1e-6)) throw new Exception($"{K} x {N}, starts {xAt} / {offset} / {oAt}: output {n} is {got[n]:G7}, the reference gives {sum:G7} ({err:E2} of the sum of |terms|)");
+                int m = i / N, n = i % N; double sum = 0, abs = 0;
+                for (int k = 0; k < K; k++) { double v = (double)x[m * K + k] * w[offset + n * K + k]; sum += v; abs += Math.Abs(v); }
+                double err = Math.Abs(got[i] - sum) / abs;
+                if (!(err <= 1e-6)) throw new Exception($"{M} x {K} x {N}, starts {xAt} / {offset} / {oAt}: row {m}, output {n} is {got[i]:G7}, the reference gives {sum:G7} ({err:E2} of the sum of |terms|)");
                 worst = Math.Max(worst, err);
             }
         }
@@ -273,6 +275,109 @@ public abstract partial class MLTestBase
             }
         }
         Console.WriteLine($"[MoEOneToken] {(oneLaunch ? "two launches" : "one GEMV a matrix")}: " + string.Join(", ", report));
+    });
+
+    /// <summary>
+    /// A step of several tokens (a draft that is checked, a short message) runs its experts as pairs of a token and an expert, in the launches of one token: every token's output must have the bits
+    /// it has when the token runs alone, which <see cref="MoE_OneToken_QuantizedExperts_MatchReference"/> holds against a double reference. Two blocks in turns, steps of different lengths over one
+    /// plan, tokens that share experts, with the experts resident and from an <see cref="ExpertStore"/> that cannot keep both blocks, so experts arrive while the step runs. Behind the output
+    /// nothing may be written.
+    /// </summary>
+    [TestMethod(Timeout = 600000)]
+    public Task MoE_FewTokens_SameBitsAsOneByOne() => RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm) throw new UnsupportedTestException("no launch over several experts here: every expert is multiplied on its own");
+        bool cpu = accelerator.AcceleratorType == AcceleratorType.CPU, browser = accelerator.AcceleratorType == AcceleratorType.WebGPU;
+        int nEmbd = cpu || browser ? 512 : 1024, nFf = cpu ? 256 : 512, nExpert = cpu ? 5 : 14, topK = cpu ? 2 : 4, matrix = nEmbd * nFf;
+        const int Blocks = 2, Tail = 8;
+        int[] steps = cpu ? new[] { 3, 1 } : new[] { 4, 1, MoEOperator.FewTokens, 2, 3 };
+        int tokens = steps.Sum();
+        var report = new List<string>(); var traceWas = MoEOperator.Trace; int[] picked = Array.Empty<int>();
+        MoEOperator.Trace = (_, _, _, _, sel) => picked = sel;
+        try
+        {
+            foreach (var (gateUp, downType) in new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType.Q5_K, GGMLType.Q5_K), (GGMLType.Q6_K, GGMLType.Q4_K) })
+            {
+                var rng = new Random(300 + (int)gateUp);
+                var types = new Dictionary<string, GGMLType>(); var file = new Dictionary<string, byte[]>();
+                for (int b = 0; b < Blocks; b++)
+                    foreach (var (part, type) in new[] { ("gate", gateUp), ("up", gateUp), ("down", downType) }) { types[$"{part}{b}"] = type; file[$"{part}{b}"] = MakeBlocks(type, nExpert * matrix, rng); }
+                float[] Values(int n, float scale) => Enumerable.Range(0, n).Select(_ => (float)(rng.NextDouble() * 2 - 1) * scale).ToArray();
+                var xs = Values(tokens * nEmbd, 2e-3f);
+                using var none = accelerator.Allocate1D<float>(4);
+                var routers = Enumerable.Range(0, Blocks).Select(_ => accelerator.Allocate1D(Values(nExpert * nEmbd, 100f))).ToArray();
+                var resident = file.ToDictionary(f => f.Key, f => AllocatePadded(accelerator, f.Value));
+                try
+                {
+                    async Task<float[]> Step(MoEOperator moe, OperatorRegistry registry, BufferPool pool, int block, int from, int T)
+                    {
+                        using var xBuf = accelerator.Allocate1D(xs[(from * nEmbd)..((from + T) * nEmbd)]);
+                        using var outBuf = accelerator.Allocate1D(Enumerable.Repeat(float.NaN, T * nEmbd + Tail).ToArray());
+                        var blank = new Tensor(none.View, new[] { 1, 4 }, "blank");
+                        await moe.ExecuteAsync(new OnnxOpContext
+                        {
+                            Inputs = new Tensor[] { new(xBuf.View, new[] { T, nEmbd }, "x"), new(routers[block].View, new[] { nExpert, nEmbd }, $"router{block}"), null!, blank, null!, blank, null!, blank, null! },
+                            Outputs = new[] { new Tensor(outBuf.View.SubView(0, T * nEmbd), new[] { T, nEmbd }, "out") },
+                            Attributes = new Dictionary<string, object> { ["n_expert"] = (long)nExpert, ["n_expert_used"] = (long)topK, ["n_ff"] = (long)nFf, ["w_scale"] = 1.25f, ["act"] = "silu" },
+                            Pool = pool, InputNames = new[] { "x", $"router{block}", "", $"gate{block}", "", $"up{block}", "", $"down{block}", "" }, Registry = registry,
+                            QuantizedWeights = registry.Experts != null ? null : resident.ToDictionary(r => r.Key, r => (ArrayView1D<byte, Stride1D.Dense>)r.Value.View),
+                        });
+                        if (moe.LastRoute != "one-launch") throw new Exception($"{gateUp} / {downType}, {T} tokens: ran {moe.LastRoute}");
+                        await accelerator.SynchronizeAsync();
+                        return await outBuf.CopyToHostAsync<float>(0, T * nEmbd + Tail);
+                    }
+
+                    var alone = new float[Blocks][];
+                    foreach (bool stored in new[] { false, true })
+                    {
+                        using var store = stored ? new ExpertStore(accelerator, Blocks, nExpert) : null;
+                        if (store != null)
+                        {
+                            foreach (var (name, bytes) in file) store.AddTensor(name, name[^1] - '0', bytes.Length / nExpert);
+                            foreach (var (name, bytes) in file) store.Fill(name, bytes);
+                            store.Open((nExpert + 2) * new[] { "gate0", "up0", "down0" }.Sum(n => (file[n].Length / nExpert + 255L) / 256 * 256), topK);
+                            if (store.Slots != nExpert + 2) throw new Exception($"{store.Slots} slots, expected {nExpert + 2}");
+                        }
+                        using var registry = new OperatorRegistry(accelerator) { QuantizedWeightTypes = types, Experts = store };
+                        using var moe = new MoEOperator(registry);
+                        var pool = new BufferPool(accelerator);
+                        try
+                        {
+                            if (!stored)
+                                for (int b = 0; b < Blocks; b++)
+                                {
+                                    alone[b] = new float[tokens * nEmbd];
+                                    for (int t = 0; t < tokens; t++) (await Step(moe, registry, pool, b, t, 1)).AsSpan(0, nEmbd).CopyTo(alone[b].AsSpan(t * nEmbd));
+                                }
+                            int shared = 0, from = 0;
+                            foreach (int T in steps)
+                            {
+                                for (int b = 0; b < Blocks; b++)
+                                {
+                                    var got = await Step(moe, registry, pool, b, from, T);
+                                    int distinct = picked.Distinct().Count();
+                                    if (T > 1 && distinct > topK && distinct < picked.Length) shared++;
+                                    string what = $"{gateUp} / {downType}, {(stored ? "store" : "resident")}, block {b}, tokens {from} to {from + T - 1}";
+                                    for (int i = 0; i < T * nEmbd; i++)
+                                        if (BitConverter.SingleToInt32Bits(got[i]) != BitConverter.SingleToInt32Bits(alone[b][from * nEmbd + i]))
+                                            throw new Exception($"{what}: value {i % nEmbd} of token {from + i / nEmbd} is {got[i]:G9}, alone {alone[b][from * nEmbd + i]:G9}");
+                                    for (int i = T * nEmbd; i < got.Length; i++) if (!float.IsNaN(got[i])) throw new Exception($"{what}: {got[i]:G9} was written behind the output");
+                                }
+                                from += T;
+                            }
+                            if (shared < Blocks) throw new Exception("no step had tokens that share some of their experts and not all");
+                            if (store != null && (store.Misses <= nExpert || accelerator.AcceleratorType == AcceleratorType.Cuda && store.StepsBeside < 3))
+                                throw new Exception($"{store.Misses} uploads, {store.StepsBeside} steps with uploads beside the kernels");
+                            report.Add($"{gateUp}/{downType} {(stored ? $"store ({store!.Misses} uploads, {store.StepsBeside} steps beside)" : "resident")}");
+                        }
+                        finally { await accelerator.SynchronizeAsync(); pool.Dispose(); }
+                    }
+                }
+                finally { foreach (var r in routers) r.Dispose(); foreach (var r in resident.Values) r.Dispose(); }
+            }
+        }
+        finally { MoEOperator.Trace = traceWas; }
+        Console.WriteLine($"[MoE few tokens] steps of {string.Join(", ", steps)} tokens, the bits of one token at a time: {string.Join(", ", report)}");
     });
 
     /// <summary>
