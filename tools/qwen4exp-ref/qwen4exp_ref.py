@@ -7,6 +7,8 @@ Dense attention is exact while the context holds no more than indexer.top_k / co
 blocks (llama.cpp's "all-fit" path), about 2048 tokens for Qwen4-35B-A3B. The QSA indexer, the MTP block
 and vision are not modelled.
 
+--trace FILE saves the routed expert ids (expert-cache studies).
+
 Usage (gguf-py from a llama.cpp tree that knows IQ4_NL must be importable):
   python qwen4exp_ref.py --gguf <...-00001-of-00002.gguf> --tokens 1,2,3 [--top 20] [--dump DIR] [--layers N]
 Weights are memory-mapped and dequantized per use; only the selected experts are decoded.
@@ -143,6 +145,10 @@ class Ref:
         self.is_recr = [bool(x) for x in recr] if recr is not None else [(i + 1) % g('full_attention_interval', 4) != 0 for i in range(self.n_layer_all)]
         self.ple_layers = list(g('ple.layers', []) or [])
         self.dumped = {}
+        self.want_all = False    # also keep the logits of every position (tiny models only)
+        self.res_after = []      # the residual [T, hc, n_embd] after each block
+        self.rows = None         # PLE rows [T, n_heads]
+        self.trace = []          # per block: the selected expert ids [T, n_used]
 
     def d(self, name, x):
         if self.dump_dir:
@@ -265,7 +271,7 @@ class Ref:
                 h = silu(ge @ xg[t]) * (up @ xu[t])
                 out[t] += wt * (dn @ self.aq(f'{p}.ffn_down_exps.weight', h))
         self.d(f'l{il}_moe', out)
-        self.sel = sel
+        self.sel = sel; self.trace.append(sel.astype(np.int16))
         sh = self.lin(f'{p}.ffn_down_shexp', silu(self.lin(f'{p}.ffn_gate_shexp', x)) * self.lin(f'{p}.ffn_up_shexp', x))
         sg = sigmoid(x @ self.md.w(f'{p}.ffn_gate_inp_shexp.weight').reshape(-1))[:, None]
         return out + sh * sg
@@ -293,7 +299,7 @@ class Ref:
         return np.array(rows, dtype=np.int64)
 
     def ple_embd(self, tokens):
-        rows = self.ple_rows(tokens); T, NH = rows.shape
+        rows = self.ple_rows(tokens); T, NH = rows.shape; self.rows = rows
         name = 'per_layer_token_embd.weight'; ne0 = self.md.index[name][1][0]
         hd = self.md.m('embedding_length_per_layer_input')
         if ne0 == 2 * hd:   # row-paired table: stored row r holds rows 2r, 2r+1
@@ -339,11 +345,13 @@ class Ref:
             cur, inj = self.hc_mix(res, f'{p}.hc_ffn', f'l{il}_ffn')
             cur = self.ffn(cur, il); self.d(f'l{il}_ffn_out', cur)
             self.d(f'l{il}_sel', self.sel.astype(np.float32))
-            res = self.hc_combine(res, cur, inj); self.d(f'l{il}_out', res)
+            res = self.hc_combine(res, cur, inj); self.d(f'l{il}_out', res); self.res_after.append(res.copy())
             print(f'layer {il:2d} {"gdn " if self.is_recr[il] else "attn"} |res| {np.abs(res).mean():.5f}', file=sys.stderr, flush=True)
         cur, _ = self.hc_mix(res, 'output_hc', 'head')
         out_name = 'output.weight' if self.md.has('output.weight') else 'token_embd.weight'
         # Only the last row's logits: the output matrix is 2048 x 248320.
+        self.block_res = getattr(self, 'block_res', None)
+        self.all_logits = (self.aq(out_name, cur) @ self.md.w(out_name).T) if self.want_all else None
         logits = self.md.w(out_name) @ self.aq(out_name, cur[-1])
         self.d('logits_last', logits)
         if self.dump_dir:
@@ -352,13 +360,16 @@ class Ref:
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
-    ap.add_argument('--gguf', required=True); ap.add_argument('--tokens', required=True)
+    ap.add_argument('--gguf', required=True); ap.add_argument('--tokens', help='comma separated ids, or @file')
+    ap.add_argument('--trace', help='save the routed expert ids as .npy int16 [T, n_blocks, n_used]')
     ap.add_argument('--top', type=int, default=20); ap.add_argument('--dump'); ap.add_argument('--layers', type=int)
     a = ap.parse_args()
     md = Model(a.gguf); ref = Ref(md, a.dump)
-    toks = [int(t) for t in a.tokens.split(',')]
+    src = open(a.tokens[1:]).read() if a.tokens.startswith('@') else a.tokens
+    toks = [int(t) for t in src.replace('\n', ',').split(',') if t.strip()]
     logits = ref.forward(toks, a.layers).astype(np.float64)
     lp = logits - (logits.max() + np.log(np.exp(logits - logits.max()).sum()))
+    if a.trace: np.save(a.trace, np.stack(ref.trace, axis=1))
     vocab = md.meta.get('tokenizer.ggml.tokens')
     for i in np.argsort(-lp)[:a.top]:
         print(f'{int(i)}\t{lp[i]:.5f}\t{vocab[i]!r}')
