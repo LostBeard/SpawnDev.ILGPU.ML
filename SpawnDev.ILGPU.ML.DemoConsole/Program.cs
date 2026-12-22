@@ -137,8 +137,7 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
     var precision = args.Length > 4 && args[4] == "bf16" ? SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.BF16 : SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.F32;
     bool self = args.Contains("self");
     // logits of the last position only, as the chat consumers do: for every position they are 1 GB per 1,000 tokens with a 248,320-token vocabulary
-    // (measured, 1,000 tokens: 2.7 GB of card memory for a prefill against 0.4 GB); the one-pass comparison needs them all
-    if (!self) SpawnDev.ILGPU.ML.GGUF.GGUFGraphBuilder.EnableLastPositionLogits = true;
+    // (measured, 1,000 tokens: 2.7 GB of card memory for a prefill against 0.4 GB); the one-pass comparison (self) needs them all
     long? expertBytes = args.FirstOrDefault(a => a.StartsWith("cache=")) is string cache ? long.Parse(cache[6..]) << 20 : null;
     int peak = 0;
     System.Diagnostics.Process? smi = null;
@@ -155,7 +154,7 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
     {
         Console.WriteLine($"# {acc.Name} ({acc.AcceleratorType}), K/V {precision}, card memory before the load {await Peak()}");
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        using var session = await InferenceSession.CreateFromGGUFFileAsync(acc, args[1], expertCacheBytes: expertBytes);
+        using var session = await InferenceSession.CreateFromGGUFFileAsync(acc, args[1], expertCacheBytes: expertBytes, lastPositionLogits: !self);
         long hits = 0, misses = 0;
         string Experts()   // hits and misses since the last call
         {

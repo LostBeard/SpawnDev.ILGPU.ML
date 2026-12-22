@@ -136,7 +136,8 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     /// JS -> GPU, never the .NET heap). Keep <paramref name="gguf"/> open until this generator is disposed: the session engine reads it on demand; the batch
     /// engine disposes it with itself. <paramref name="ownsStream"/>: dispose it with this generator on either engine.
     /// </summary>
-    /// <remarks>Seeded sampling is reproducible on each engine, not across them (the batch decoder's device draws take their uniform from seed, sequence and position).</remarks>
+    /// <remarks>Seeded sampling is reproducible on each engine, not across them (the batch decoder's device draws take their uniform from seed, sequence and position).
+    /// The session engine's graph computes the logits of the last position only: <see cref="Session"/> gives one row, however long its input.</remarks>
     /// <param name="lora">A LoRA adapter to apply at every step (<see cref="Training.LoraAdapterSet.Load"/>), on either engine: the batch decoder gets
     /// a <see cref="Training.LoraRuntime"/> this generator owns; the session engine gets the adapters inserted into its graph at load
     /// (<see cref="Training.GraphAutograd.AddLora"/>), the same unmerged math. Null = the base model.</param>
@@ -167,7 +168,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
             if (engine == GgufEngine.BatchDecoder) throw new NotSupportedException("GgufEngine.BatchDecoder: " + reason);
         }
         gguf.Seek(0, SeekOrigin.Begin);
-        var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, gguf, onProgress, ct, parsedHeader: model, expertCacheBytes: expertCacheBytes,
+        var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, gguf, onProgress, ct, parsedHeader: model, expertCacheBytes: expertCacheBytes, lastPositionLogits: true,
             graphTransform: lora == null ? null : (graph, weights) => Training.GraphAutograd.AddLora(graph, weights, lora.GgufTargets, lora.Rank, lora.Alpha * lora.Strength, lora.Tensors))
             .ConfigureAwait(false);
         return new GgufGenerator(session, accelerator, model, maxSeqLen) { _ownedSession = session, _ownedStream = ownsStream ? gguf : null, EngineReason = reason };

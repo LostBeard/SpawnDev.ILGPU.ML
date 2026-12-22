@@ -3,6 +3,7 @@ using ILGPU.Runtime;
 using SpawnDev.ILGPU.ML;
 using SpawnDev.ILGPU.ML.GGUF;
 using SpawnDev.ILGPU.ML.Kernels;
+using SpawnDev.ILGPU.ML.Pipelines;
 using SpawnDev.ILGPU.ML.Tensors;
 using SpawnDev.UnitTesting;
 
@@ -194,6 +195,71 @@ public partial class MLTestBase
 
         await RunPrecision(KVCachePrecision.F32, relTol: 2e-3f, absFloor: 2e-3f);   // exact store: tight layout gate
         await RunPrecision(KVCachePrecision.BF16, relTol: 6e-2f, absFloor: 6e-2f);  // bf16 store: argmax-strict, bf16 tol
+    });
+
+    /// <summary>A generator's own graph computes one row of logits for a prompt, a session loaded without asking for that computes them all; the row is the last one.</summary>
+    [TestMethod]
+    public async Task GgufGenerator_ComputesTheLastPositionsLogitsOnly() => await RunTest(async accelerator =>
+    {
+        using var _simt = PinSimtGemm();
+        var assets = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        var bytes = await assets.GetByteArrayAsync("test-train/tiny-llama-f16.gguf");   // a generator needs a model with a tokenizer
+        var seq = new float[] { 3, 9, 21, 5, 17 };
+        int vocab = 0;
+        bool saved = GGUFGraphBuilder.EnableLastPositionLogits;
+        try
+        {
+            GGUFGraphBuilder.EnableLastPositionLogits = false;   // the library's default, whatever the environment says
+            async Task<float[]> Logits(InferenceSession session, bool decode)
+            {
+                using var ids = accelerator.Allocate1D(seq);
+                var input = new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(ids.View, new[] { 1, seq.Length }, "input_ids") };
+                var o = decode ? await session.RunDecodeStepAsync(input) : await session.RunAsync(input);   // a generator prefills with a decode step
+                var t = o.TryGetValue("logits", out var l) ? l : o.Values.First();
+                vocab = t.Shape[^1];
+                using var read = accelerator.Allocate1D<float>(t.ElementCount);
+                await read.View.CopyFromAsync(t.Data.SubView(0, t.ElementCount));
+                await accelerator.SynchronizeAsync();
+                return await read.CopyToHostAsync<float>(0, t.ElementCount);
+            }
+            void Same(string what, float[] got, float[] want, float tol)
+            {
+                if (got.Length != want.Length) throw new Exception($"{what}: {got.Length / vocab} rows of logits, expected 1");
+                if (Array.IndexOf(want, want.Max()) != Array.IndexOf(got, got.Max())) throw new Exception($"{what}: a different top token");
+                float worst = 0;
+                for (int v = 0; v < vocab; v++)
+                {
+                    float e = Math.Abs(got[v] - want[v]) / Math.Max(1f, Math.Abs(want[v]));
+                    if (!(e <= tol)) throw new Exception($"{what}: logit {v} is {got[v]:G9}, in the full output {want[v]:G9}");
+                    worst = Math.Max(worst, e);
+                }
+                Console.WriteLine($"[last position] {what}: largest relative difference {worst:G3}");
+            }
+
+            float[] want;
+            using (var stream = new MemoryStream(bytes))
+            using (var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream))
+            {
+                var all = await Logits(session, decode: false);
+                if (all.Length != seq.Length * vocab) throw new Exception($"the plain session gave {all.Length / vocab} rows of logits, expected {seq.Length}");
+                want = all[^vocab..];
+            }
+            // another reduction order (a GEMV head), not other numbers: in one pass and as a decode step on an F32 K/V cache
+            using (var stream = new MemoryStream(bytes))
+            using (var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, lastPositionLogits: true))
+            {
+                Same("one pass", await Logits(session, decode: false), want, 1e-4f);
+                var (heads, dims) = GGUFGraphBuilder.GetKvCacheGeometry(session.GgufModel!);
+                using var kv = new GGUFDecodeKVCache(accelerator, heads, dims, maxSeqLen: 64, precision: KVCachePrecision.F32);
+                session.EnableGGUFDecode(kv);
+                try { Same("decode step, F32 cache", await Logits(session, decode: true), want, 1e-4f); }
+                finally { session.DisableGGUFDecode(); }
+            }
+            // the generator: its cache is BF16, which rounds the values the attention reads
+            using (var gen = await GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 64, engine: GgufEngine.Generator, ownsStream: true))
+                Same("generator", await Logits(gen.Session, decode: true), want, 2e-2f);
+        }
+        finally { GGUFGraphBuilder.EnableLastPositionLogits = saved; }
     });
 
     /// <summary>

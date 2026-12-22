@@ -2562,14 +2562,14 @@ public class InferenceSession : IDisposable, IDeviceSized
     public static async Task<InferenceSession> CreateFromGGUFFileAsync(
         Accelerator accelerator, string ggufPath,
         Action<string, int>? onProgress = null, CancellationToken ct = default, bool acceptInputsEmbeds = false,
-        Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null, long? expertCacheBytes = null)
+        Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null, long? expertCacheBytes = null, bool? lastPositionLogits = null)
     {
         _ = ShaderCacheStore.WarmOnceAsync(accelerator);   // starts the stored shaders' import while the model parses; the first run awaits it before its kernels load (browser WebGPU; awaiting it here put its OPFS read ahead of the parse: ~72 ms of a return visit's create, Bones 2026-11-26)
         var source = GGUF.GGUFSplitStream.OpenFile(ggufPath);
         bool keep = false;
         try
         {
-            var session = await CreateFromGGUFStreamAsync(accelerator, source, onProgress, ct, acceptInputsEmbeds, graphTransform: graphTransform, expertCacheBytes: expertCacheBytes).ConfigureAwait(false);
+            var session = await CreateFromGGUFStreamAsync(accelerator, source, onProgress, ct, acceptInputsEmbeds, graphTransform: graphTransform, expertCacheBytes: expertCacheBytes, lastPositionLogits: lastPositionLogits).ConfigureAwait(false);
             keep = session.ReadsGgufSource;
             if (keep) (session._ownedBuffers ??= new()).Add(source);
             return session;
@@ -2597,10 +2597,12 @@ public class InferenceSession : IDisposable, IDeviceSized
     /// fits its free memory, otherwise a pool in what is left (desktop CUDA and AMD OpenCL report free memory; elsewhere only with
     /// <see cref="Accelerator.DeviceMemoryBudgetBytes"/>). A size = a pool of that size. 0 = always all on the device. With a pool every expert also stays in
     /// host memory, and the ones a token needs are uploaded when they are missing. The output is the same either way.</param>
+    /// <param name="lastPositionLogits">True: the logits output has one row, the last position's (all that sampling reads; every position's logits are
+    /// 1 GB per 1,000 prompt tokens with a 248,320-token vocabulary). Null = <see cref="GGUF.GGUFGraphBuilder.EnableLastPositionLogits"/>.</param>
     public static async Task<InferenceSession> CreateFromGGUFStreamAsync(
         Accelerator accelerator, Stream stream,
         Action<string, int>? onProgress = null, CancellationToken ct = default, bool acceptInputsEmbeds = false, GGUF.GGUFModel? parsedHeader = null,
-        Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null, long? expertCacheBytes = null)
+        Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null, long? expertCacheBytes = null, bool? lastPositionLogits = null)
     {
         _ = ShaderCacheStore.WarmOnceAsync(accelerator);   // starts the stored shaders' import while the model parses; the first run awaits it before its kernels load (browser WebGPU; awaiting it here put its OPFS read ahead of the parse: ~72 ms of a return visit's create, Bones 2026-11-26)
         if (!stream.CanSeek)
@@ -2618,7 +2620,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         // Stream.Read throws on an async-only browser stream. They are read async right after, and only they: the quantized and native F16 / BF16
         // linear weights stream to the device later. (Until 2026-11-29 every non-quantized tensor was pre-read into byte[] and kept: audit V1.)
         ggufModel.DeferredHostReads = new();
-        var (graph, cpuWeightsAll, quantizedWeightsTyped, transposeOnUpload, lowPWeightsTyped) = GGUF.GGUFGraphBuilder.BuildGraph(ggufModel, acceptInputsEmbeds);
+        var (graph, cpuWeightsAll, quantizedWeightsTyped, transposeOnUpload, lowPWeightsTyped) = GGUF.GGUFGraphBuilder.BuildGraph(ggufModel, acceptInputsEmbeds, lastPositionLogits);
         await ggufModel.FillDeferredHostReadsAsync(cpuWeightsAll, ct).ConfigureAwait(false);
         graphTransform?.Invoke(graph, cpuWeightsAll);   // as CreateFromGGUF(..., graphTransform): before compile and upload
         onProgress?.Invoke("build_graph", 100);

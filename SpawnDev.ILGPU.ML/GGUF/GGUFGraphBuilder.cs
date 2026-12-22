@@ -50,8 +50,8 @@ public static class GGUFGraphBuilder
     /// GEMV. For autoregressive generation only the last token's logits are sampled, so this is a pure waste
     /// elimination that SCALES with prompt length (the logits node is qwen's single biggest prefill node, and
     /// grows linearly with context). Decode (seq=1) is unaffected (Slice of the last of 1 row is a no-op).
-    /// Opt-in (env <c>GGUF_LAST_POS=1</c>) until the full sweep promotes it; the generation consumers
-    /// (<c>GgufGenerator</c>, Example 04) already read only the last position, so output is token-identical.
+    /// This switch (env <c>GGUF_LAST_POS=1</c>) is the default of a build that does not say which it wants;
+    /// <c>GgufGenerator.CreateAsync</c> asks for the last position only.
     /// Do NOT enable for a graph whose ALL-position logits are needed (e.g. perplexity/eval over the prompt).
     /// </summary>
     public static bool EnableLastPositionLogits =
@@ -62,10 +62,11 @@ public static class GGUFGraphBuilder
     /// full embedding sequence (text rows gathered+scaled host-side, multimodal rows = RAW projected
     /// embeddings — gemma4 splices media embeddings unscaled). The default false path is the unchanged
     /// input_ids text path.</param>
+    /// <param name="lastPositionLogits">Compute the logits of the last sequence position only; null = <see cref="EnableLastPositionLogits"/>.</param>
     public static (ModelGraph Graph, Dictionary<string, float[]> Weights,
         Dictionary<string, GGUFQuantizedWeight> QuantizedWeights,
         HashSet<string> TransposeOnUpload,
-        Dictionary<string, GGUFLowPWeight> LowPWeights) BuildGraph(GGUFModel model, bool acceptInputsEmbeds = false)
+        Dictionary<string, GGUFLowPWeight> LowPWeights) BuildGraph(GGUFModel model, bool acceptInputsEmbeds = false, bool? lastPositionLogits = null)
     {
         var arch = model.Architecture.ToLowerInvariant();
         var graph = new ModelGraph { Name = $"{model.Name} ({arch})" };
@@ -611,7 +612,7 @@ public static class GGUFGraphBuilder
         // concrete seq dim each shape-recompile (so it is [1,1,n_embd] at any prefill length and a no-op at
         // seq=1 decode). RMSNorm is per-row, so slice-then-norm == norm-then-slice for the kept row.
         string headInput = prevOutput;
-        if (EnableLastPositionLogits)
+        if (lastPositionLogits ?? EnableLastPositionLogits)
         {
             AddNode(graph, "Slice", new[] { prevOutput }, new[] { "last_token_hidden" },
                 new Dictionary<string, JsonElement>
