@@ -138,8 +138,8 @@ public abstract partial class MLTestBase
     /// <summary>
     /// Experts that do not all fit, and a prompt in parts: the parts take turns, all through one block, then all through the next (ExpertStore.PartsTogether). Prompt and decoded tokens have the bits
     /// they have when one part follows the other, with a pool that holds two blocks and with one of 3 slots, in rounds of 4 and of 2 parts, down to parts of one token, and every buffer is filled with
-    /// NaN when it is rented. Fewer uploads than one after the other. When a part fails, in the first block (the file cannot be read) or in the last (the K/V store is full), the parts that wait give
-    /// their buffers back, and a new sequence gives the same bits again.
+    /// NaN when it is rented. Fewer uploads than one after the other. When a part fails, in the first block (the file cannot be read) or in the last (the K/V store is full), it and the parts that wait
+    /// give every buffer back, and a new sequence gives the same bits again.
     /// </summary>
     [TestMethod(Timeout = 300000)]
     public async Task Qwen4Exp_PromptPartsTakeTurns_SameBits() => await RunTest(async accelerator =>
@@ -223,7 +223,7 @@ public abstract partial class MLTestBase
                     {
                         int alone = await Leak(1, readError), waiting = await Leak(4, readError);
                         report.Add($"{(readError ? "read error" : "K/V overflow")}: {waiting} buffers stay rented, {alone} when no part waited");
-                        if (waiting > alone) throw new Exception($"{slots} slots, {report[^1]}");
+                        if (waiting != 0 || alone != 0) throw new Exception($"{slots} slots, {report[^1]}");
                         SameBits("after a prompt that failed", (await Run(12, 4)).Logits, good.Logits);
                     }
                     Console.WriteLine($"[qwen4exp turns] {slots} of 32 slots: {string.Join("; ", report)}; same bits");

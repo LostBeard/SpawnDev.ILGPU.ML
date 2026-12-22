@@ -3469,17 +3469,27 @@ public class GraphExecutor : IDisposable
         var prevSink = _pool.SwapScratchSink(null);
         // never planned with pauses: a plan gives a tensor the same buffer in every run, and here several runs hold theirs at once
         _pool.BeginPlannedRun(this, PlannedReuseEligible && pauses == null);
+        var held = new HeldByRun();
         try
         {
             await ShaderCacheStore.WarmOnceAsync(_accelerator);   // browser WebGPU: the stored shaders, once per page, and their pipelines built, before this run loads kernels
-            var result = await RunAsyncCore(inputs, pauses);
+            var result = await RunAsyncCore(inputs, pauses, held);
             ShaderCacheStore.NoteRun(_accelerator);                 // new shaders generated: stored in the background once the page settles
             return result;
+        }
+        catch when (held.GiveBack != null)
+        {
+            try { await _accelerator.SynchronizeAsync(); } catch { /* the first exception tells more */ }      // kernels that were launched may still use the buffers
+            held.GiveBack();
+            throw;
         }
         finally { _pool.EndPlannedRun(this); CurrentRunNodeIndex = prevNode; CurrentRunOpType = prevOp; _pool.SwapScratchSink(prevSink); }
     }
 
-    private async Task<Dictionary<string, Tensor>> RunAsyncCore(Dictionary<string, Tensor> inputs, RunPauses? pauses)
+    // what a run that ends with an exception returns to the pool: everything it rented, which nobody else knows of
+    private sealed class HeldByRun { public Action? GiveBack; }
+
+    private async Task<Dictionary<string, Tensor>> RunAsyncCore(Dictionary<string, Tensor> inputs, RunPauses? pauses, HeldByRun held)
     {
         // Pool state at the START of a capture pass. A miss COUNT says the capture allocated; this says
         // WHY - an empty pool (warm primed nothing that survived) reads very differently from a pool full
@@ -3603,6 +3613,21 @@ public class GraphExecutor : IDisposable
         // Empty + untouched when ActivationDtype == F32 (the whole path is guarded), so F32 is unchanged.
         var halfTensors = new Dictionary<string, HalfTensor>();
         var pendingHalfReleases = new List<HalfTensor>();
+        Tensor?[]? running = null;     // the outputs of the node that runs, until they are in `tensors`
+        // not in a capture: whoever records one decides what happens to its buffers
+        if (!SuppressDrains) held.GiveBack = () =>
+        {
+            foreach (var b in nodeScratch) _pool.ReturnScratch(b);
+            foreach (var b in pendingScratch) _pool.ReturnScratch(b);
+            foreach (var t in pendingReleases) _pool.Return(t);
+            foreach (var h in pendingHalfReleases) _pool.ReturnHalf(h);
+            // counted uses left, or an output of the graph; the others belong to the caller, the model or the shape cache
+            bool Ours(string name) => refCounts.TryGetValue(name, out int uses) && uses > 0
+                && (uses < int.MaxValue || _graph.OutputNames.Contains(name) && !inputs.ContainsKey(name) && !_weights.ContainsKey(name) && _shapeBufferCache?.ContainsKey(name) != true);
+            foreach (var (name, h) in halfTensors) if (Ours(name)) _pool.ReturnHalf(h);
+            foreach (var (name, t) in tensors) if (Ours(name)) _pool.Return(t);
+            foreach (var t in running ?? Array.Empty<Tensor?>()) if (t?.Name != null && !(_shapeBufferCache?.TryGetValue(t.Name, out var kept) == true && ReferenceEquals(kept.Buf, t))) _pool.Return(t);
+        };
 
         // Input-independent folding (see FoldInputIndependentNodes).
         if (_foldPendingBuffers != null)
@@ -4064,13 +4089,7 @@ public class GraphExecutor : IDisposable
             if (pauses != null && pauses.Before.Contains(foldLoopIdx))
             {
                 if (pendingReleaseBytes > 0) { drainNow = true; await DrainPointAsync(); drainNow = false; }
-                try { await pauses.Paused(); }
-                catch
-                {
-                    foreach (var (nm, t) in tensors) if (refCounts.TryGetValue(nm, out var rc) && rc > 0 && rc < int.MaxValue) _pool.Return(t);
-                    foreach (var (nm, h) in halfTensors) if (refCounts.TryGetValue(nm, out var rc) && rc > 0 && rc < int.MaxValue) _pool.ReturnHalf(h);
-                    throw;
-                }
+                await pauses.Paused();
                 _pool.SwapScratchSink(SuppressDrains || UseCaptureParamSlots ? null : nodeScratch);     // another run's since
             }
             scratchNode = node;
@@ -5218,7 +5237,7 @@ public class GraphExecutor : IDisposable
             }
 
             if (opProf != null) PhaseMark(3);
-            var nodeOutputs = new Tensor[node.OutputShapes.Length];
+            var nodeOutputs = new Tensor[node.OutputShapes.Length]; running = nodeOutputs;
             for (int i = 0; i < node.OutputShapes.Length; i++)
             {
                 // Copy before touching it. These arrays are the COMPILED shapes; the clamp below used to
@@ -5427,6 +5446,7 @@ public class GraphExecutor : IDisposable
 
             for (int i = 0; i < node.OutputNames.Length; i++)
                 if (UnboundOutputName(node, i) == null) tensors[node.OutputNames[i]] = nodeOutputs[i];
+            running = null;
 
             if (_dumpMatch != null) await DumpNodeOutputsAsync(nodeIdx, node, nodeOutputs);
 

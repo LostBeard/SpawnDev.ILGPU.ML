@@ -49,8 +49,8 @@ public abstract partial class MLTestBase
         }
     }
 
-    /// <summary>Slots given ahead of use (<see cref="ExpertSlotPolicy.Reserve"/>): free ones first, then only those of experts less wanted than a use one half-life ago,
-    /// never those of the step that is running; no hit or miss is counted; and a wrong guess is evicted before an expert that was used since.</summary>
+    /// <summary>Slots given ahead of use (<see cref="ExpertSlotPolicy.Reserve"/>): free ones first, then those of the least wanted experts, never one that this token used, also right after a prompt
+    /// has filled the pool; no hit or miss is counted; and a wrong guess is evicted before an expert that was used since.</summary>
     [TestMethod]
     public Task ExpertSlotPolicy_Reserve_TakesOnlyWhatIsLessWanted()
     {
@@ -76,6 +76,16 @@ public abstract partial class MLTestBase
         // all wrong: the next three misses go into exactly these slots
         var wrong = given.Take(3).Order().ToArray();
         if (policy.Admit(0, new[] { 12, 13, 14 }, slots, missed) != 3 || !slots.Take(3).Order().SequenceEqual(wrong)) throw new Exception($"misses went into slots {S(slots.Take(3))}, the wrong guesses hold {S(wrong)}");
+
+        // a prompt of two tokens has just filled the pool. The next token runs 0 and 3: a guess may take the slots of what the prompt used once, 1 and 2, but not of 0 (used now) nor of 3, 4, 5 (used twice)
+        var full = new ExpertSlotPolicy(blocks: 2, experts: 16, slots: 6, halfLifeTokens: 4);
+        full.NextToken(2);
+        full.AdmitPrompt(0, new[] { 0, 1, 2, 3, 4, 5 }, new[] { 1, 1, 1, 2, 2, 2 }, 2, full.Token, false, false, new int[6], new bool[6]);
+        full.NextToken();
+        full.Admit(0, new[] { 0, 3 }, slots, missed);
+        n = full.Reserve(1, new[] { 7, 8, 9, 10 }, chosen, given);
+        var there = Enumerable.Range(0, 6).Where(e => full.SlotOf(0, e) >= 0).ToArray();
+        if (n != 2 || S(there) != "0,3,4,5") throw new Exception($"after a prompt: {n} guesses got a slot, expected 2; of the prompt's experts {S(there)} are there, expected 0,3,4,5");
         return Task.CompletedTask;
     }
 

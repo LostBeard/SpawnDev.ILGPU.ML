@@ -123,12 +123,13 @@ internal sealed class ExpertSlotPolicy
     /// <summary>
     /// Slots for experts that <paramref name="block"/>'s next step will probably pick: the first of <paramref name="candidates"/> (best first) that are not on the
     /// device, at most <paramref name="slots"/>.Length. <paramref name="chosen"/>[i] = the expert the caller uploads into <paramref name="slots"/>[i]. Each gets the
-    /// priority of a use one half-life ago, so a wrong guess is among the first to go, and it only takes the place of an expert below that. An expert used at the current
-    /// token is above it, so the slots the running step reads are safe. Neither a hit nor a miss is counted. Returns how many were given a slot.
+    /// priority of a use one half-life ago, so a wrong guess is among the first to go. It takes the place of the least wanted expert, but never of one worth a use at the current token: the slots the
+    /// running step reads are safe. (It used to take only what was not worth a use one half-life ago: after a prompt of 18 tokens that was nothing, and a whole chat went by without a guess.)
+    /// Neither a hit nor a miss is counted. Returns how many were given a slot.
     /// </summary>
     public int Reserve(int block, ReadOnlySpan<int> candidates, Span<int> chosen, Span<int> slots)
     {
-        double given = _token / _halfLife - 1;
+        double now = _token / _halfLife, given = now - 1;
         int n = 0;
         foreach (int e in candidates)
         {
@@ -141,7 +142,7 @@ internal sealed class ExpertSlotPolicy
         {
             if (!_free.TryPop(out int s))
             {
-                if (v == victims || !(_victimPriority[v] < given)) break;
+                if (v == victims || !(_victimPriority[v] < now)) break;
                 s = _victimSlot[v++]; _slotOf[_keyOf[s]] = -1;
             }
             int key = Key(block, chosen[done]);
