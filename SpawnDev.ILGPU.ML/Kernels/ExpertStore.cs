@@ -1,5 +1,6 @@
 using ILGPU;
 using ILGPU.Runtime;
+using ILGPU.Runtime.Cuda;
 using SpawnDev.ILGPU.ML.GGUF;
 using SpawnDev.ILGPU.ML.Graph;
 
@@ -16,7 +17,8 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// <see cref="FillAsync"/> for each, then <see cref="Open"/>. In host memory an expert's tensors are placed next to each other, so a miss is ONE upload.</para>
 /// <para>Ordering: uploads go on the accelerator's default stream, the stream the operators launch on, so an upload into a slot runs after every kernel
 /// already queued on it, and before every kernel queued after it. A slot can therefore be given away while the previous block's kernels still read it.
-/// Kernels launched on another stream have no such guarantee.</para>
+/// Kernels launched on another stream have no such guarantee. On CUDA a decode step's misses go on a second stream instead, ordered by events:
+/// <see cref="TryAdmitBeside"/>.</para>
 /// <para>Uploads do not wait: <c>CopyFromCPU</c> ends in a wait for the whole stream on desktop (46 misses a token would be 46 drains), so this uses the
 /// unsynchronized copy. Its source must stay pinned and unchanged until the copy ran: the host blocks are pinned arrays that live as long as the store.</para>
 /// </remarks>
@@ -35,6 +37,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     private sealed class HostBlock
     {
         public long ExpertBytes;
+        public long LastOffset;                       // of the tensor declared last
         public byte[] Bytes = Array.Empty<byte>();
         public PageLockedArray1D<byte>? Lock;         // CUDA: the registration behind Bytes
     }
@@ -144,6 +147,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         if (bytesPerExpert <= 0) throw new ArgumentOutOfRangeException(nameof(bytesPerExpert), $"'{name}': {bytesPerExpert} bytes an expert");
         var h = _host[block];
         _parts.Add(name, new Part { Block = block, Bytes = bytesPerExpert, Offset = h.ExpertBytes });
+        h.LastOffset = h.ExpertBytes;
         h.ExpertBytes += (bytesPerExpert + Align - 1) / Align * Align;
     }
 
@@ -171,7 +175,9 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
 
     // Windows lets the GPU lock about half of the RAM (NV1080: refused after 15.0 GB of 31.9). One refusal is the answer for the rest: every further try
     // allocates its array before CUDA refuses it, and that garbage comes on top of a load that fills the RAM.
-    private bool _lockRefused;
+    private bool _lockRefused = Environment.GetEnvironmentVariable("GGUF_MOE_PAGELOCK") == "0";
+    /// <summary>A/B and tests: this store's host memory stays pageable, as after a refusal. Set before the first tensor is filled.</summary>
+    internal bool Pageable { set => _lockRefused = value; }
 
     private void AllocateHost(HostBlock h, int block)
     {
@@ -218,6 +224,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     {
         var policy = _policy ?? throw new InvalidOperationException("the store is not open");
         ObjectDisposedException.ThrowIf(_disposed, this);
+        AbandonOpenStep();
         int n = experts.Length;
         if (_slots.Length < n) { _slots = new int[n]; _missed = new bool[n]; }
         if (policy.Admit(block, experts, _slots, _missed) == 0) return;
@@ -238,6 +245,94 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
             for (int i = done; i < n; i++) if (_missed[i]) policy.Forget(block, experts[i]);
             throw;
         }
+    }
+
+    // ---- a decode step's misses on a second stream, while the default stream computes (CUDA) ----
+
+    /// <summary>A/B: false uploads every miss on the default stream, which computes nothing meanwhile (env GGUF_MOE_OVERLAP=0).</summary>
+    internal static bool UploadBeside = Environment.GetEnvironmentVariable("GGUF_MOE_OVERLAP") != "0";
+    /// <summary>Steps whose misses were uploaded beside the default stream's kernels.</summary>
+    public long StepsBeside { get; private set; }
+
+    private CudaStream? _side;
+    private int _openBlock = -1;                      // a step between TryAdmitBeside and JoinLastPart; its slots and misses are in _slots and _missed
+    private int[] _openExperts = Array.Empty<int>();
+    private int _openCount;
+    private bool _firstPartSent;
+
+    /// <summary>
+    /// <see cref="EnsureResident"/> for a step that can start with the experts that are there. True: <paramref name="missed"/> (valid until the next step)
+    /// marks the ones that are not, and they arrive in two parts, every tensor before <paramref name="last"/> and then <paramref name="last"/>. The caller
+    /// launches what needs no missing expert, calls <see cref="JoinFirstPart"/>, launches what reads their first tensors, calls <see cref="JoinLastPart"/>, launches
+    /// the rest: all on the default stream, which waits for the parts on the device. False: every expert can be used at once, as after <see cref="EnsureResident"/>.
+    /// </summary>
+    /// <remarks>
+    /// The second stream first waits for what the default stream was given so far, so a slot is not overwritten under a kernel that still reads it. That
+    /// wait is queued BEFORE the caller's launches: an upload from pageable memory may block the host until its stream is idle.
+    /// </remarks>
+    public bool TryAdmitBeside(int block, ReadOnlySpan<int> experts, string last, out ReadOnlySpan<bool> missed)
+    {
+        missed = default;
+        var h = _host[block];
+        if (!UploadBeside || _acc.DefaultStream is not CudaStream main || h.LastOffset == 0 || _parts[last].Offset != h.LastOffset)
+        {
+            EnsureResident(block, experts);
+            return false;
+        }
+        var policy = _policy ?? throw new InvalidOperationException("the store is not open");
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        AbandonOpenStep();
+        int n = experts.Length;
+        if (_slots.Length < n) { _slots = new int[n]; _missed = new bool[n]; }
+        if (_openExperts.Length < n) _openExperts = new int[n];
+        if (policy.Admit(block, experts, _slots, _missed) == 0) return false;
+        experts.CopyTo(_openExperts); _openCount = n; _openBlock = block; _firstPartSent = false;
+        _side ??= (CudaStream)_acc.CreateStream();
+        _side.WaitFor(main);
+        if (h.Lock != null) SendFirstPart();          // page-locked: the call returns at once and the copy runs from here on
+        StepsBeside++;
+        missed = _missed.AsSpan(0, n);
+        return true;
+    }
+
+    /// <summary>Kernels launched on the default stream from now on see the missing experts' tensors before the last one.</summary>
+    public void JoinFirstPart()
+    {
+        if (_openBlock < 0) throw new InvalidOperationException("no step is open (TryAdmitBeside returned false)");
+        if (!_firstPartSent) SendFirstPart();
+        ((CudaStream)_acc.DefaultStream).WaitFor(_side!);
+        Send(_host[_openBlock].LastOffset, _host[_openBlock].ExpertBytes);
+    }
+
+    /// <summary>Kernels launched on the default stream from now on see all of the step's experts.</summary>
+    public void JoinLastPart()
+    {
+        if (_openBlock < 0) throw new InvalidOperationException("no step is open (TryAdmitBeside returned false)");
+        ((CudaStream)_acc.DefaultStream).WaitFor(_side!);
+        _openBlock = -1;
+    }
+
+    private void SendFirstPart() { Send(0, _host[_openBlock].LastOffset); _firstPartSent = true; }
+
+    // bytes [from, to) of every missing expert of the open step
+    private void Send(long from, long to)
+    {
+        var h = _host[_openBlock];
+        for (int i = 0; i < _openCount; i++)
+        {
+            if (!_missed[i]) continue;
+            _pool!.View.SubView(_slots[i] * SlotBytes + from, to - from).BaseView.CopyFromCPUUnsafeAsync(_side!, ref h.Bytes[_openExperts[i] * h.ExpertBytes + from], to - from);
+            UploadedBytes += to - from;
+        }
+    }
+
+    // a step that an exception ended before JoinLastPart: the policy counts its misses as resident, but they may not have been written
+    private void AbandonOpenStep()
+    {
+        if (_openBlock < 0) return;
+        for (int i = 0; i < _openCount; i++) if (_missed[i]) _policy!.Forget(_openBlock, _openExperts[i]);
+        _openBlock = -1;
+        if (_side != null) ((CudaStream)_acc.DefaultStream).WaitFor(_side);        // uploads into the freed slots may still run
     }
 
     /// <summary>Expert <paramref name="expert"/>'s bytes of tensor <paramref name="tensorName"/> on the device, padded to whole 32-bit words (the kernels read words); throws when <see cref="EnsureResident"/> did not put it there.</summary>
@@ -266,6 +361,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         _disposed = true;
         // desktop: a queued upload still reads the host blocks released below (the browser backends take the bytes when the copy is called)
         if (_acc.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.WebGL or AcceleratorType.Wasm)) _acc.Synchronize();
+        _side?.Synchronize(); _side?.Dispose(); _side = null;
         _pool?.Dispose(); _pool = null;
         foreach (var h in _host) { h.Lock?.Dispose(); h.Lock = null; h.Bytes = Array.Empty<byte>(); }
     }

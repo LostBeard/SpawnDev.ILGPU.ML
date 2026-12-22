@@ -216,6 +216,7 @@ public abstract partial class MLTestBase
 
             using var routerBuf = accelerator.Allocate1D(router); using var outBuf = accelerator.Allocate1D<float>(nEmbd); using var none = accelerator.Allocate1D<float>(4);
             using var gateBuf = AllocatePadded(accelerator, file["gate_exps"]); using var upBuf = AllocatePadded(accelerator, file["up_exps"]); using var downBuf = AllocatePadded(accelerator, file["down_exps"]);
+            var residentRun = new float[tokens][];
             foreach (bool stored in new[] { false, true })
             {
                 using var registry = new OperatorRegistry(accelerator) { QuantizedWeightTypes = new Dictionary<string, GGMLType> { ["gate_exps"] = gateUpType, ["up_exps"] = gateUpType, ["down_exps"] = downType } };
@@ -253,6 +254,10 @@ public abstract partial class MLTestBase
                         var got = await outBuf.CopyToHostAsync<float>(0, nEmbd);
                         string route = oneLaunch ? "one-launch" : "per-expert", what = $"{gateUpType} / {downType}, {(stored ? "store" : "resident")}, token {t}";
                         if (moe.LastRoute != route) throw new Exception($"{what}: ran {moe.LastRoute}, expected {route}");
+                        // which experts had to be uploaded, and that gate and up then ran in two launches, must not show in the result
+                        if (!stored) residentRun[t] = got;
+                        else for (int n = 0; n < nEmbd; n++)
+                            if (BitConverter.SingleToInt32Bits(got[n]) != BitConverter.SingleToInt32Bits(residentRun[t][n])) throw new Exception($"{what}: value {n} is {got[n]:G9}, with every expert resident {residentRun[t][n]:G9}");
                         for (int n = 0; n < nEmbd; n++)
                         {
                             double err = Math.Abs(got[n] - expected[t][n]) / scale[t][n];
@@ -261,6 +266,7 @@ public abstract partial class MLTestBase
                         }
                     }
                     if (store != null && store.Misses <= topK) throw new Exception($"{store.Misses} uploads: no expert was brought in after the first token");
+                    if (store != null && accelerator.AcceleratorType == AcceleratorType.Cuda && store.StepsBeside < 2) throw new Exception($"{store.StepsBeside} tokens uploaded their experts beside the kernels");
                     report.Add($"{gateUpType}/{downType} {(stored ? "store" : "resident")} {worst:E1}");
                 }
                 finally { await accelerator.SynchronizeAsync(); pool.Dispose(); }

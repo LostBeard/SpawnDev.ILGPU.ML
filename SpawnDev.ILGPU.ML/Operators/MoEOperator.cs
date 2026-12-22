@@ -374,26 +374,43 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         }
         if (!Aligned16(gate)) return false;
 
+        bool beside = false; ReadOnlySpan<bool> missed = default;
         if (store != null)
         {
             if (block == 0) store.NextToken();
-            store.EnsureResident(block, sel);
+            beside = store.TryAdmitBeside(block, sel, ctx.InputNames[7], out missed);
         }
-        int n = E * FusedDequantMatMul.ExpertPlanInts;
-        GrowPlan(n);
+        // Experts still on their way: gate and up run first for the ones that are there, then for the others, which have the rows of act behind them. Each of the two
+        // launches has a plan of its own (gate, up) behind the full one. Down is one launch in the order of sel, so the sum has the same bits either way.
+        int here = E, full = E * FusedDequantMatMul.ExpertPlanInts, n = full;
+        if (beside) { n += 2 * E; foreach (bool m in missed) if (m) here--; }
+        int late = E - here, nextHere = 0, nextLate = here;
+        GrowPlan(full + 2 * E);
         for (int i = 0; i < E; i++)
         {
             long At(int input, long step) => (store != null ? store.OffsetOf(ctx.InputNames[input], sel[i]) : sel[i] * step) / FusedDequantMatMul.ExpertUnit;
             _planHost[i] = checked((int)At(3, gateStep)); _planHost[E + i] = checked((int)At(5, gateStep)); _planHost[2 * E + i] = checked((int)At(7, downStep));
             _planHost[3 * E + i] = BitConverter.SingleToInt32Bits(w[i] * d.WScale);
+            int row = !beside ? i : missed[i] ? nextLate++ : nextHere++;
+            _planHost[4 * E + i] = row;
+            if (!beside) continue;
+            int own = row < here ? full + row : full + 2 * here + (row - here), count = row < here ? here : late;
+            _planHost[own] = _planHost[i]; _planHost[own + count] = _planHost[E + i];
         }
-        var plan = _plan!.View.SubView(0, n);
-        plan.BaseView.CopyFromCPUUnsafeAsync(ref _planHost[0], n);
+        var plan = _plan!.View.SubView(0, full);
+        _plan.View.SubView(0, n).BaseView.CopyFromCPUUnsafeAsync(ref _planHost[0], n);
 
         var act = ctx.Pool.Rent(new[] { E, nFf }, "_moe_act");
         try
         {
-            reg.FusedDequant.ExpertsGateUp(x, gate, store != null ? null : up, plan, act.Data, E, nEmbd, nFf, type, d.PlainSilu, d.Alpha, d.Limit);
+            if (beside)
+            {
+                if (here > 0) reg.FusedDequant.ExpertsGateUp(x, gate, null, _plan.View.SubView(full, 2 * here), act.Data, here, nEmbd, nFf, type, d.PlainSilu, d.Alpha, d.Limit);
+                store!.JoinFirstPart();
+                reg.FusedDequant.ExpertsGateUp(x, gate, null, _plan.View.SubView(full + 2 * here, 2 * late), act.Data.SubView((long)here * nFf, (long)late * nFf), late, nEmbd, nFf, type, d.PlainSilu, d.Alpha, d.Limit);
+                store.JoinLastPart();
+            }
+            else reg.FusedDequant.ExpertsGateUp(x, gate, store != null ? null : up, plan, act.Data, E, nEmbd, nFf, type, d.PlainSilu, d.Alpha, d.Limit);
             reg.FusedDequant.ExpertsDown(act.Data, down, plan, ctx.Outputs[0].Data, E, nFf, nEmbd, downType);
         }
         finally { ctx.Pool.Return(act); }

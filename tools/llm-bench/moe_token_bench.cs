@@ -81,7 +81,7 @@ foreach (var (gateUp, down) in new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType
         int id = e * (nExpert / topK);
         at[e] = at[topK + e] = (int)(id * GGMLTypes.TypeSize(gateUp, (long)nEmbd * nFf) / FusedDequantMatMul.ExpertUnit);
         at[2 * topK + e] = (int)(id * GGMLTypes.TypeSize(down, (long)nEmbd * nFf) / FusedDequantMatMul.ExpertUnit);
-        at[3 * topK + e] = BitConverter.SingleToInt32Bits(1f / topK);
+        at[3 * topK + e] = BitConverter.SingleToInt32Bits(1f / topK); at[4 * topK + e] = e;
     }
     using var plan = acc.Allocate1D(at);
     var mm = registry.FusedDequant;

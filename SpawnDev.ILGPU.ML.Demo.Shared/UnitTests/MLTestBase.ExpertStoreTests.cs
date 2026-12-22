@@ -10,6 +10,94 @@ public abstract partial class MLTestBase
     // byte i of one expert's tensor: every (block, tensor, expert) differs from every other in most bytes
     private static byte ExpertByte(int block, int part, int expert, int i) => (byte)((i * 7 + 1) * (block * 48 + part * 16 + expert + 1) + (i >> 3) + part);
 
+    private static int ExpertWord(int block, int part, int expert, int i) => (block * 3 + part + 1) * 1_000_003 * (expert + 1) + i;
+    private static void ExpertSample(Index1D i, ArrayView1D<int, Stride1D.Dense> src, ArrayView1D<int, Stride1D.Dense> dst, int step) => dst[i] = src[src.IntLength - 1 - i * step];
+    private static void ExpertBusy(Index1D i, ArrayView1D<float, Stride1D.Dense> a, int loops)
+    {
+        float v = a[i];
+        for (int k = 0; k < loops; k++) v = v * 0.999f + 0.5f;
+        a[i] = v;
+    }
+
+    /// <summary>
+    /// CUDA: a step's missing experts are uploaded on a second stream while the default stream computes (<see cref="ExpertStore.TryAdmitBeside"/>). 2 blocks x 12
+    /// experts of 1.5 MB, 5 slots, 40 steps of 3, and nothing waits on the host. Each step starts with a kernel that keeps the device busy, so an upload that does
+    /// not wait for the kernels before it overwrites a slot they still have to read; every read takes the END of its tensor first, so a kernel that does not wait
+    /// for its upload finds the slot's old bytes. From page-locked and from pageable host memory. Then: experts of a step that never finished are uploaded again.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task ExpertStore_UploadsBesideTheKernels_EveryReadSeesItsExpert() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.Cuda) throw new UnsupportedTestException("uploads on a second stream: CUDA only");
+        const int Blocks = 2, Experts = 12, Parts = 3, Steps = 40, PerStep = 3, SlotCount = 5, Words = 131072, Samples = 64, Stride = Words / Samples;
+        static string Name(int b, int p) => $"blk.{b}.part{p}";
+        var read = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int>(ExpertSample);
+        var busy = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, int>(ExpertBusy);
+        using var work = accelerator.Allocate1D<float>(1 << 20);
+        using var result = accelerator.Allocate1D<int>(Steps * PerStep * Parts * Samples);
+        foreach (bool pageable in new[] { false, true })
+        {
+            using var store = new ExpertStore(accelerator, Blocks, Experts) { Pageable = pageable };
+            for (int b = 0; b < Blocks; b++) for (int p = 0; p < Parts; p++) store.AddTensor(Name(b, p), b, Words * 4L);
+            var words = new int[Experts * Words];
+            for (int b = 0; b < Blocks; b++)
+                for (int p = 0; p < Parts; p++)
+                {
+                    for (int e = 0; e < Experts; e++) for (int i = 0; i < Words; i++) words[e * Words + i] = ExpertWord(b, p, e, i);
+                    store.Fill(Name(b, p), System.Runtime.InteropServices.MemoryMarshal.AsBytes<int>(words));
+                }
+            store.Open(SlotCount * 3L * Words * 4, PerStep);
+            if (store.PageLockedBytes != (pageable ? 0 : store.HostBytes)) throw new Exception($"{store.PageLockedBytes} of {store.HostBytes} host bytes are page-locked");
+
+            var rng = new Random(31);
+            var picks = new int[Steps][];
+            int mixed = 0;
+            for (int s = 0; s < Steps; s++)
+            {
+                int b = s % Blocks;
+                picks[s] = Enumerable.Range(0, Experts - 1).OrderBy(_ => rng.Next()).Take(PerStep).ToArray();
+                if (s >= Blocks && s % 3 != 0) picks[s] = picks[s - Blocks].Take(1).Concat(picks[s].Where(e => e != picks[s - Blocks][0])).Take(PerStep).ToArray();     // one that may be there
+                busy((int)work.Length, work.View, 4000);
+                void Read(int k, int p) => read(Samples, store.View(Name(b, p), picks[s][k]).Cast<byte, int>(), result.View.SubView((long)((s * PerStep + k) * Parts + p) * Samples, Samples), Stride);
+                bool beside = store.TryAdmitBeside(b, picks[s], Name(b, Parts - 1), out var missed);
+                if (beside)
+                {
+                    int there = 0;
+                    for (int k = 0; k < PerStep; k++) if (!missed[k]) { there++; for (int p = 0; p < Parts - 1; p++) Read(k, p); }
+                    if (there > 0) mixed++;
+                    store.JoinFirstPart();
+                    for (int k = 0; k < PerStep; k++) if (missed[k]) for (int p = 0; p < Parts - 1; p++) Read(k, p);
+                    store.JoinLastPart();
+                }
+                for (int k = 0; k < PerStep; k++) for (int p = beside ? Parts - 1 : 0; p < Parts; p++) Read(k, p);
+                if (b == Blocks - 1) store.NextToken();
+            }
+            await accelerator.SynchronizeAsync();
+            var got = await result.CopyToHostAsync<int>(0, result.Length);
+            for (int s = 0; s < Steps; s++)
+                for (int k = 0; k < PerStep; k++)
+                    for (int p = 0; p < Parts; p++)
+                        for (int i = 0; i < Samples; i++)
+                        {
+                            int have = got[((s * PerStep + k) * Parts + p) * Samples + i], want = ExpertWord(s % Blocks, p, picks[s][k], Words - 1 - i * Stride);
+                            if (have != want) throw new Exception($"{(pageable ? "pageable" : "page-locked")}, step {s}: block {s % Blocks} expert {picks[s][k]} tensor {p} word {Words - 1 - i * Stride} reads {have}, expected {want}");
+                        }
+            if (store.StepsBeside < Steps / 2 || mixed < 5) throw new Exception($"{store.StepsBeside} of {Steps} steps uploaded beside the kernels, {mixed} of them had an expert there: the picks do not exercise it");
+
+            // a step that ends between the calls: what it asked for was never confirmed, so it is missing again
+            var never = new[] { Experts - 1, picks[^1][0] };
+            if (!store.TryAdmitBeside(1, never, Name(1, Parts - 1), out var first) || !first[0]) throw new Exception($"expert {never[0]} was never asked for, yet it is on the device");
+            if (!store.TryAdmitBeside(1, never, Name(1, Parts - 1), out var again) || !again[0]) throw new Exception("the experts of a step that never finished count as resident");
+            store.JoinFirstPart(); store.JoinLastPart();
+            for (int p = 0; p < Parts; p++) read(Samples, store.View(Name(1, p), never[0]).Cast<byte, int>(), result.View.SubView((long)p * Samples, Samples), Stride);
+            await accelerator.SynchronizeAsync();
+            got = await result.CopyToHostAsync<int>(0, Parts * Samples);
+            for (int p = 0; p < Parts; p++) for (int i = 0; i < Samples; i++)
+                if (got[p * Samples + i] != ExpertWord(1, p, never[0], Words - 1 - i * Stride)) throw new Exception($"after an unfinished step: tensor {p}, sample {i} reads {got[p * Samples + i]}");
+            Console.WriteLine($"[ExpertStore beside] {(pageable ? "pageable" : "page-locked")}: {store.StepsBeside} steps, {mixed} with an expert there, {store.Hits} hits, {store.Misses} uploads");
+        }
+    });
+
     private static void ExpertBytesToInt(Index1D i, ArrayView1D<byte, Stride1D.Dense> src, ArrayView1D<int, Stride1D.Dense> dst) => dst[i] = src[i];
 
     /// <summary>

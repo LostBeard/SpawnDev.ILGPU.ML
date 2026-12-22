@@ -11,11 +11,12 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 public partial class FusedDequantMatMul
 {
     /// <summary>
-    /// The plan <see cref="ExpertsGateUp"/> and <see cref="ExpertsDown"/> read, for E experts: 4 * E ints. Expert e's gate, up and down matrices begin at
+    /// The plan <see cref="ExpertsGateUp"/> and <see cref="ExpertsDown"/> read, for E experts: 5 * E ints. Expert e's gate, up and down matrices begin at
     /// <c>[e]</c>, <c>[E + e]</c> and <c>[2E + e]</c>, in units of <see cref="ExpertUnit"/> bytes from the start of the view passed for them;
-    /// <c>[3E + e]</c> holds the bits of its weight (a float) in the sum.
+    /// <c>[3E + e]</c> holds the bits of its weight (a float) in the sum, <c>[4E + e]</c> its row of act. Gate and up read only the first 2 * E ints and write
+    /// expert e to row e, so they can run in several launches over parts of the experts; down sums in the plan's order, whatever rows the experts have.
     /// </summary>
-    public const int ExpertPlanInts = 4;
+    public const int ExpertPlanInts = 5;
     /// <summary>The unit of the plan's positions: with 16 bytes an int reaches 32 GB.</summary>
     public const int ExpertUnit = 16;
     private const int ExpertGateUpThreads = 64;      // a group's threads 0..31 compute four gate outputs, 32..63 the same four of up
@@ -78,7 +79,7 @@ public partial class FusedDequantMatMul
     }
 
     /// <summary>
-    /// output[:] = the sum over the plan's experts of weight_e * (down_e act[e, :]); act is [experts, <paramref name="K"/>], output has <paramref name="N"/>
+    /// output[:] = the sum over the plan's experts of weight_e * (down_e act[row_e, :]); act is [experts, <paramref name="K"/>], output has <paramref name="N"/>
     /// values and is overwritten. An expert's rows are short (qwen4exp: 512 values, two super-blocks, fewer than a warp's lanes), so a group's threads share
     /// out the units of ALL the experts instead of one row's.
     /// </summary>
@@ -331,7 +332,7 @@ public partial class FusedDequantMatMul
         {
             int e = u / row, v = u - e * row, sb = v >> 2, t = v & 3;
             float we = Interop.IntAsFloat((uint)plan[3 * E + e]);
-            var s = Unit4Q4K(x4, w, plan[2 * E + e] + n0 * rowW + sb * 9, rowW, t, e * (K >> 2) + (sb << 6) + 16 * t);
+            var s = Unit4Q4K(x4, w, plan[2 * E + e] + n0 * rowW + sb * 9, rowW, t, plan[4 * E + e] * (K >> 2) + (sb << 6) + 16 * t);
             a += we * s.A; b += we * s.B; c += we * s.C; d += we * s.D;
         }
         SumOfGroup(new Vec4LoadMatMul.F4 { A = a, B = b, C = c, D = d }, output, n0, threads);
@@ -344,7 +345,7 @@ public partial class FusedDequantMatMul
         {
             int e = u / row, v = u - e * row, sb = v >> 2, t = v & 3;
             float we = Interop.IntAsFloat((uint)plan[3 * E + e]);
-            var s = Unit4Q5K(x4, w, plan[2 * E + e] + n0 * rowW + sb * 11, rowW, t, e * (K >> 2) + (sb << 6) + 16 * t);
+            var s = Unit4Q5K(x4, w, plan[2 * E + e] + n0 * rowW + sb * 11, rowW, t, plan[4 * E + e] * (K >> 2) + (sb << 6) + 16 * t);
             a += we * s.A; b += we * s.B; c += we * s.C; d += we * s.D;
         }
         SumOfGroup(new Vec4LoadMatMul.F4 { A = a, B = b, C = c, D = d }, output, n0, threads);
@@ -358,7 +359,7 @@ public partial class FusedDequantMatMul
             int e = u / row, v = u - e * row, sb = v >> 4, h = (v >> 3) & 1, l = (v & 7) << 2;
             float we = Interop.IntAsFloat((uint)plan[3 * E + e]);
             var m = w.SubView((long)plan[2 * E + e] * (ExpertUnit / 4), (long)N * rowB / 4);
-            var s = Unit4Q6K(x4, m, n0 * rowB + sb * 210, rowB, h, l, e * (K >> 2) + (((sb << 8) + (h << 7) + l) >> 2));
+            var s = Unit4Q6K(x4, m, n0 * rowB + sb * 210, rowB, h, l, plan[4 * E + e] * (K >> 2) + (((sb << 8) + (h << 7) + l) >> 2));
             a += we * s.A; b += we * s.B; c += we * s.C; d += we * s.D;
         }
         SumOfGroup(new Vec4LoadMatMul.F4 { A = a, B = b, C = c, D = d }, output, n0, threads);

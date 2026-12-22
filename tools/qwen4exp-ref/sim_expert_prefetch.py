@@ -12,6 +12,8 @@ the device computes. What it knows are earlier tokens only (counts are updated a
 Printed for each: misses a token that still wait for their upload, uploads that were not used, the part of the predicted ones that were right, and the device's idle time a token:
   serial    every miss stops the device for its upload (today)
   overlap   the experts that are there run first, the missing ones are uploaded meanwhile: only what is longer than their work is idle
+  parts     as overlap, but the down matrices of all experts still run in one launch (the sum over the experts keeps its order, so its bits): gate and up of the experts
+            that are there, then of the missing ones once those two matrices have arrived, then down once the last one has (--gate-up: their share of bytes and work)
 A prefetch that does not fit in the time between two routings (--block-us) delays the block that needs it by the rest.
 """
 import argparse
@@ -21,6 +23,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument('trace'); ap.add_argument('--slots', type=int, default=2925); ap.add_argument('--warm', type=int, default=1000)
 ap.add_argument('--us', type=float, default=267.0, help='one upload'); ap.add_argument('--block-us', type=float, default=850.0, help='from one routing to the next')
 ap.add_argument('--moe-us', type=float, default=280.0, help='the MoE of a block, all experts'); ap.add_argument('--half', type=float, default=32.0)
+ap.add_argument('--gate-up', type=float, default=2 / 3)
+ap.add_argument('--quick', action='store_true', help='only the run without a predictor')
 a = ap.parse_args()
 trace = np.load(a.trace).astype(np.int64); T, L, k = trace.shape; E = int(trace.max()) + 1
 warm = min(a.warm, T // 2)
@@ -30,7 +34,7 @@ print(f'{T} tokens, {L} blocks, top {k} of {E}; {a.slots} slots; scored on the l
 def run(kind, most, least):
     prio = np.full(L * E, -np.inf); there = np.zeros(L * E, bool); held = 0
     across = np.zeros((L, E, E), np.float32); before = np.zeros((L, E, E), np.float32); seen = np.zeros((L, E), np.float32)
-    waits = wasted = right = asked = 0; serial = overlap = 0.0; fetched = {}
+    waits = wasted = right = asked = 0; serial = overlap = parts = 0.0; fetched = {}; blocks = np.zeros(k + 1, int)
     def touch(ids, t):
         x = t / a.half; old = prio[ids]
         prio[ids] = np.where(np.isinf(old), x, np.maximum(old, x) + np.log2(1 + 2.0 ** -np.abs(np.where(np.isinf(old), x, old) - x)))
@@ -55,6 +59,9 @@ def run(kind, most, least):
             if score:
                 waits += len(missing); up = len(missing) * a.us + spill
                 serial += up; overlap += max(0.0, up - a.moe_us * (k - len(missing)) / k)
+                m = len(missing); g = a.gate_up; blocks[m] += 1
+                at = max(a.moe_us * g * (k - m) / k, spill + m * a.us * g) + a.moe_us * g * m / k          # gate + up done, of all experts
+                parts += max(at, up) - a.moe_us * g
             touch(ids, t); admit(missing, ids)
             if most and l + 1 < L:
                 n = l + 1; base = n * E
@@ -73,10 +80,12 @@ def run(kind, most, least):
             if l + 1 < L: across[l][np.ix_(trace[t, l], trace[t, l + 1])] += 1
             if t: before[l][np.ix_(trace[t - 1, l], trace[t, l])] += 1
     n = T - warm
-    print(f'{kind:>7} {most} from {least:4.2f}: {waits / n:5.1f} misses wait, {wasted / n:5.1f} uploads unused, {100.0 * right / max(1, asked):3.0f} % right; idle a token: serial {serial / n / 1000:5.2f} ms, overlap {overlap / n / 1000:5.2f} ms')
+    print(f'{kind:>7} {most} from {least:4.2f}: {waits / n:5.1f} misses wait, {wasted / n:5.1f} uploads unused, {100.0 * right / max(1, asked):3.0f} % right; idle a token: serial {serial / n / 1000:5.2f} ms, overlap {overlap / n / 1000:5.2f} ms, parts {parts / n / 1000:5.2f} ms')
+    if kind == 'none': print('         blocks a token by their number of misses: ' + ', '.join(f'{m}: {c / n:.1f}' for m, c in enumerate(blocks) if c))
 
 
 run('none', 0, 0.0)
+if a.quick: raise SystemExit
 for kind in ('across', 'before', 'both'):
     for most, least in ((2, 0.3), (3, 0.15), (3, 0.05)): run(kind, most, least)
 run('oracle', 3, 0.0)
