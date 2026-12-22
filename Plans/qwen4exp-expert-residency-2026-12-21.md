@@ -1,0 +1,82 @@
+# Qwen4 (qwen4exp) expert residency: a 36 GB MoE on a 12 GB card
+
+Tuvok 2026-12-21. Companion to `qwen4exp-arch-spec-2026-12-21.md` (Lore: the graph and ops). This file is the weight side.
+
+## The numbers (UD-Q4_K_XL header, read 2026-12-21)
+
+| Part | Types | Size |
+|---|---|---|
+| Routed experts (`ffn_{gate,up,down}_exps`, 41 blocks x 256) | gate/up Q4_K (24 blocks) or Q5_K (17), down Q6_K (24) or Q5_K (17) | ~20.5 GB |
+| One expert (gate + up + down, 2048 x 512 each) | | ~2.0 MB (Q4_K/Q6_K blocks), ~2.2 MB (Q5_K blocks) |
+| Everything else (attention, GDN, shared experts, routers, hc, output, token_embd) | Q8_0, F32, BF16, Q6_K, IQ4_NL | ~2.5 GB |
+| PLE table (`per_layer_token_embd`, file 2) | IQ4_NL | 11.5 GB, 16 rows (1.2 KB) a token: host row reads |
+
+A decoded token uses 8 experts in each of 40 trunk blocks: 320 experts, ~670 MB of expert weights.
+
+Yardstick (TJ's Unsloth runs, same machine, NV1080 = RTX 2060 12 GB, 32 GB RAM): experts in system RAM, computed by
+llama.cpp on the CPU, everything else on the GPU: **20.2 tok/s decode, 439 tok/s prompt** at 256K context; 35.7 tok/s
+with the MTP draft head at 32K.
+
+## Where the bytes live
+
+- **Device, permanent:** everything that is not a routed expert (~2.5 GB) + KV / GDN state + scratch.
+- **Host, permanent:** every routed expert, as its raw GGUF bytes, in page-locked memory on CUDA (the
+  `StreamedModelWeights` pattern: `AllocatePageLocked1D`, measured faster uploads since SpawnDev.ILGPU 5.4.37). 20.5 GB
+  of 32 GB RAM; read once from the file at load.
+- **Device, cache:** a pool of fixed-size expert SLOTS (one slot = one expert's three matrices; slot size = the
+  largest expert, 2.2 MB). Budget = free VRAM after the permanent part (12 GB card: ~6-8 GB = ~3,000-3,600 slots,
+  30-35% of all experts). A per-block map expert -> slot, and a device table `slotOf[block][expert]` the MoE kernel reads.
+
+## Per decoded token, per MoE block
+
+1. Router on the device (`ffn_gate_inp`, softmax, top 8, renormalise) -> 8 expert ids.
+2. **Read back the 8 ids** (32 bytes; one small sync a block, 40 a token).
+3. Host: hits are already in slots; misses take the least-recently-used slots and are uploaded from the host store
+   (async copy). Update `slotOf`.
+4. MoE kernel: for each selected expert, gate/up/down GEMVs on the weights at `slotOf[id]` (the fused dequant GEMV
+   per weight type), weighted sum + the shared expert.
+
+Cost model, decode: a miss costs one ~2.1 MB upload (PCIe 3.0 x16 ~12 GB/s: ~175 us). At a 50% hit rate, 160 misses x
+175 us = 28 ms a token from transfer alone: ~25-30 tok/s at best before compute. So the HIT RATE decides whether
+this beats the yardstick, and it has to be measured, not assumed (step 1 below).
+
+Prefill (many tokens): nearly every expert of a block is used by some token, so a prefill chunk streams the block's
+experts it needs once per chunk (all of them, ~0.5 GB a block, 20.5 GB a chunk: ~1.7 s on PCIe 3.0) and runs each
+expert over the tokens that chose it (grouped GEMM). A 512-token chunk then costs ~1.7 s of transfer: ~300 tok/s
+before overlap. Overlap upload of block k+1 with compute of block k.
+
+## The alternative to measure against: compute misses on the CPU
+
+llama.cpp (and the yardstick) never uploads experts: it runs them on the CPU where they sit. For one token, an
+expert's GEMV reads 2.1 MB of RAM (~100 us at ~20 GB/s), about the same as uploading it. A hybrid (GPU computes the
+hits, the CPU computes the misses in parallel, results summed on the device) avoids the transfer entirely. This needs
+a real SIMD CPU quantized GEMV (the ILGPU CPU accelerator is the debug backend, not a candidate). Build it only if the
+measured hit rate leaves transfer as the bottleneck.
+
+## Steps (each measured before the next)
+
+1. **Routing trace (decides the cache).** Selected expert ids per block per token over a real coding prompt +
+   generation (~2K tokens), from Lore's numpy reference or our engine once the graph runs. Simulate LRU / LFU /
+   per-block-static caches at 2, 4, 6, 8 GB: hit rate per policy and size. Also: does block k's routing predict
+   block k+1's (a prefetch signal)?
+2. **Transfer measurement on NV1080 (CUDA):** page-locked host -> device at 2 MB granularity, single and batched
+   (8 at once), with and without overlap of a concurrent GEMV. The number in the cost model above is a guess
+   until this runs.
+3. **ExpertStore + slot cache + `slotOf` indirection** in the MoE operator (Lore's qwen4 MoE variant reads the
+   weights through it). Tests: tiny synthetic GGUF (Lore's fixture) with a cache SMALLER than the expert count, so
+   every forward path runs through evictions; result bit-identical to the all-resident run; red check: a stale
+   `slotOf` entry must fail it.
+4. **Prefill streaming** (grouped experts per chunk, upload/compute overlap).
+5. Decide on the CPU-miss path from 1 + 2.
+6. End check: full model on NV1080, 50 greedy tokens vs llama.cpp top-1, tok/s vs the yardstick.
+
+## Contracts this must keep
+
+- No buffer an in-flight dispatch reads may be overwritten: a slot evicted while the previous token's MoE kernel
+  still reads it is a silent wrong answer. Uploads into a slot are ordered after the last kernel that read it
+  (same stream, or an event).
+- Graph capture (CUDA graphs / WebGPU decode capture) replays a FIXED plan: per-token routing changes which slots
+  are read, so the MoE node reads `slotOf` (device data), never baked offsets, and uploads happen outside the
+  captured region.
+- Desktop CUDA first (the only place 36 GB fits). OpenCL can follow on the same design; browsers are out of scope
+  for this model.
