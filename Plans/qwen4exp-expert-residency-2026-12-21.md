@@ -106,10 +106,11 @@ measured hit rate leaves transfer as the bottleneck.
    (the store needs 20.5 GB of NV1080's 32).
 3. **ExpertStore + slot cache.** Built and red-checked on all lanes (12-21): `Kernels/ExpertSlotPolicy.cs` (decayed frequency, the
    simulator's miss counts on the real trace) and `Kernels/ExpertStore.cs` (host blocks, slot pool, one upload a miss, no wait).
-   A slot is as large as the largest block's expert. NOT connected yet: the MoE operator binds `ExpertStore.View` instead of a
-   device `slotOf` table (the routing is on the host anyway), and the GGUF loader has to fill the store. Tests once it is connected: tiny synthetic GGUF (Lore's fixture) with a cache SMALLER than the expert count, so
-   every forward path runs through evictions; result bit-identical to the all-resident run; red check: a stale
-   `slotOf` entry must fail it.
+   A slot is as large as the largest block's expert. **CONNECTED (12-21, run 277, all lanes)**: the MoE operator makes a batch's experts resident
+   and binds `ExpertStore.View` (no device `slotOf` table: the routing is on the host anyway); a batch holds at most `Slots` experts; both GGUF
+   loaders fill the store (`expertCacheBytes`). `Qwen4Exp_ExpertCache_GivesTheBitsOfTheResidentModel`: 3 and 2 of 32 slots, prefill and decode,
+   exact bits (not on WebGL: the Gated DeltaNet scan). A token's experts add up in expert order; in order of their weights the sum depended on how
+   the rows were cut into batches (red check D1). OPEN: `ExpertStore.WorkingBytes`, what the automatic pool leaves free, is not measured.
 4. **Prefill streaming** (grouped experts per chunk, upload/compute overlap).
 5. Decide on the CPU-miss path from 1 + 2.
 6. End check: full model on NV1080, 50 greedy tokens vs llama.cpp top-1, tok/s vs the yardstick.

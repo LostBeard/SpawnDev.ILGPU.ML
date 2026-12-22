@@ -129,7 +129,9 @@ Done and proven:
 - No capture records this graph: MoE and PLEEmbed say `DispatchDependsOnData`, and WebGPU decode capture also refuses recurrent state.
 
 OPEN, in this order:
-1. Experts that do not fit the card: `ExpertStore` in the MoE operator and both GGUF loaders (Tuvok, in work; `expertCacheBytes`).
+1. The full model on NV1080 (item 4). Experts that do not fit the card run from `ExpertStore`'s slots: `expertCacheBytes` on the GGUF loaders,
+   `GgufGenerator` and the text pipeline (null = automatic, a size = that pool, 0 = all on the device). Tiny model: 3 and 2 of 32 slots give the
+   resident model's bits. For the first full run pass the size (6 GB); what the automatic choice leaves free (1.5 GB) is not measured yet.
 2. The prefix-reuse veto of the recurrent state has no test of its own yet.
 3. Browser PLE rows (Lore; waits for a SpawnJS package from Data). MEASURED, NV1080, Chrome, 72-byte rows of a 1 GB OPFS file: a blob
    slice costs 0.9-2 ms, one by one, 32 at once or gathered in one Blob alike, so about 35 s for a 2,048-token prompt (32,768 rows) and
