@@ -19,6 +19,33 @@ public abstract partial class MLTestBase
         a[i] = v;
     }
 
+    /// <summary>A step of several tokens says how many of them picked each expert, and the store keeps the ones picked by most: also when the uploads run beside the kernels (CUDA).</summary>
+    [TestMethod]
+    public Task ExpertStore_StepOfSeveralTokens_KeepsWhatMostPicked() => RunTest(async accelerator =>
+    {
+        foreach (bool beside in new[] { false, true })
+        {
+            using var store = new ExpertStore(accelerator, 1, 8);
+            foreach (var name in new[] { "first", "last" }) store.AddTensor(name, 0, 256);
+            foreach (var name in new[] { "first", "last" }) store.Fill(name, new byte[8 * 256]);
+            store.Open(4 * 512, 4);
+            if (store.Slots != 4) throw new Exception($"{store.Slots} slots, expected 4");
+            void Step(int tokens, int[] experts, params int[] uses)
+            {
+                store.NextToken(tokens);
+                if (!beside) store.EnsureResident(0, experts, uses, tokens);
+                else if (store.TryAdmitBeside(0, experts, "last", out _, uses, tokens)) { store.JoinFirstPart(); store.JoinLastPart(); }
+            }
+            bool Here(int expert) { try { store.OffsetOf("first", expert); return true; } catch (InvalidOperationException) { return false; } }
+            Step(4, new[] { 0, 1, 2 }, 4, 1, 2);
+            Step(1, new[] { 5 }, 1);                    // the free slot
+            Step(1, new[] { 5, 6 }, 1, 1);              // expert 1 goes: one use; by age alone it would be expert 0
+            string here = string.Join(", ", Enumerable.Range(0, 8).Where(Here));
+            await accelerator.SynchronizeAsync();
+            if (here != "0, 2, 5, 6") throw new Exception($"experts {here} are on the device, expected 0, 2, 5, 6{(beside ? " (uploads beside the kernels)" : "")}");
+        }
+    });
+
     /// <summary>
     /// CUDA: a step's missing experts are uploaded on a second stream while the default stream computes (<see cref="ExpertStore.TryAdmitBeside"/>). 2 blocks x 12
     /// experts of 1.5 MB, 5 slots, 40 steps of 3, and nothing waits on the host. Each step starts with a kernel that keeps the device busy, so an upload that does

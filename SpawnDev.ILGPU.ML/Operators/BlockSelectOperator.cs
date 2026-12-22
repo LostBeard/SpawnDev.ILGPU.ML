@@ -44,7 +44,7 @@ public sealed class BlockSelectOperator(OperatorRegistry reg) : IOnnxOperator, I
             if (ctx.GetInt(weight == 1 ? "q_as_stored" : "k_as_stored", 0) == 1)             // fp32 [to][n], as the file has it
             {
                 var w = ctx.Inputs[weight].Data;
-                if (count == 1 && reg.FusedDequant.TryF32Row(rows.Data, w, o.Data, n, to)) return o;
+                if (reg.FusedDequant.TryF32Rows(rows.Data, w, o.Data, count, n, to)) return o;
                 var turned = Rent(name + "_w", n, to);
                 reg.Transpose.Transpose(w.SubView(0, (long)n * to), turned.Data, new[] { to, n }, new[] { 1, 0 });
                 reg.MatMul.MatMul(rows.Data, turned.Data, o.Data, count, n, to);

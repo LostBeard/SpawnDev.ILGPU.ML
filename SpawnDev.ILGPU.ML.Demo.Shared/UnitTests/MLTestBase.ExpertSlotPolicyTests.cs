@@ -117,6 +117,25 @@ public abstract partial class MLTestBase
         return Task.CompletedTask;
     }
 
+    /// <summary>A step of several tokens counts how many of them picked an expert: the one picked once goes before the ones picked by most.</summary>
+    [TestMethod]
+    public Task ExpertSlotPolicy_StepOfSeveralTokens_CountsUses()
+    {
+        var policy = new ExpertSlotPolicy(blocks: 1, experts: 8, slots: 4);
+        var slots = new int[4]; var missed = new bool[4];
+        policy.NextToken(4);
+        if (policy.Admit(0, new[] { 0, 1, 2 }, slots, missed, new[] { 4, 1, 2 }, tokens: 4) != 3) throw new Exception("an empty pool must miss all three");
+        foreach (var (expert, goes) in new[] { (5, -1), (6, 1), (7, 6) })              // the free slot, then expert 1 (one use), then 6 (one use, a token ago) before expert 2 (two, longer ago)
+        {
+            policy.NextToken();
+            var before = Enumerable.Range(0, 8).Where(e => policy.SlotOf(0, e) >= 0).ToArray();
+            policy.Admit(0, new[] { 5, expert }.Distinct().ToArray(), slots, missed);
+            var gone = before.Where(e => policy.SlotOf(0, e) < 0).ToArray();
+            if (!gone.SequenceEqual(goes < 0 ? Array.Empty<int>() : new[] { goes })) throw new Exception($"expert {expert} took the slot of [{string.Join(", ", gone)}], expected {goes}");
+        }
+        return Task.CompletedTask;
+    }
+
     /// <summary>A failed upload (<see cref="ExpertSlotPolicy.Forget"/>) must be a miss again the next time, and its slot reused before anything is evicted;
     /// a step with more experts than slots is refused.</summary>
     [TestMethod]

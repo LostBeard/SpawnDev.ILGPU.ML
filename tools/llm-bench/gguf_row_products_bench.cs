@@ -93,7 +93,7 @@ foreach (var g in groups)
     }
     else bestUs += us * count;
     // an fp32 matrix read as [N, K] (what the MoE router does since 12-22): what a loader that keeps the file's layout would get
-    double native = wf != null && K % 4 == 0 ? Time(() => registry.FusedDequant.TryF32Row(x.View, wf.View, o.View, K, N)) : 0;
+    double native = wf != null && K % 4 == 0 ? Time(() => registry.FusedDequant.TryF32Rows(x.View, wf.View, o.View, 1, K, N)) : 0;
     totalUs += us * count; totalBytes += bytes * count;
     rows.Add((us * count, $"{type,-7} {K,6} -> {N,-7} x{count,-4} {bytes / 1048576.0,8:F2} MiB {us,8:F1} us {bytes / (us * 1e3),5:F0} GB/s {us * count / 1000,8:F2} ms a token   {(native > 0 ? $"as stored {native:F1} us  " : "")}{kernel}   {shaped}{string.Join(", ", g.Select(t => t.Name.StartsWith("blk.") ? t.Name.Split('.')[2] : "output").Distinct().Take(6))}"));
     wq?.Dispose(); wf?.Dispose();

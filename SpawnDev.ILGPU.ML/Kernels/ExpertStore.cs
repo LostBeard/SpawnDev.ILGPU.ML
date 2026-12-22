@@ -261,9 +261,10 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
 
     /// <summary>
     /// Puts the experts this step of <paramref name="block"/> runs (distinct ids) on the device: hits cost nothing, misses are queued as uploads. Their
-    /// <see cref="View"/>s stay valid for kernels launched before the next call.
+    /// <see cref="View"/>s stay valid for kernels launched before the next call. A step of several <paramref name="tokens"/>: <paramref name="uses"/>[i] of
+    /// them picked expert i.
     /// </summary>
-    public void EnsureResident(int block, ReadOnlySpan<int> experts)
+    public void EnsureResident(int block, ReadOnlySpan<int> experts, ReadOnlySpan<int> uses = default, int tokens = 1)
     {
         var policy = _policy ?? throw new InvalidOperationException("the store is not open");
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -272,7 +273,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         if (_arriving.Count > 0) JoinSide();           // sent ahead on the second stream: the caller's kernels may read them, and this step's uploads may take their slots
         int n = experts.Length;
         if (_slots.Length < n) { _slots = new int[n]; _missed = new bool[n]; }
-        if (policy.Admit(block, experts, _slots, _missed) == 0) return;
+        if (policy.Admit(block, experts, _slots, _missed, uses, tokens) == 0) return;
         var h = _host[block];
         int done = 0;
         try
@@ -318,13 +319,13 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     /// The second stream first waits for what the default stream was given so far, so a slot is not overwritten under a kernel that still reads it. That
     /// wait is queued BEFORE the caller's launches: an upload from pageable memory may block the host until its stream is idle.
     /// </remarks>
-    public bool TryAdmitBeside(int block, ReadOnlySpan<int> experts, string last, out ReadOnlySpan<bool> late)
+    public bool TryAdmitBeside(int block, ReadOnlySpan<int> experts, string last, out ReadOnlySpan<bool> late, ReadOnlySpan<int> uses = default, int tokens = 1)
     {
         late = default;
         var h = _host[block];
         if (!UploadBeside || _acc.DefaultStream is not CudaStream main || h.LastOffset == 0 || _parts[last].Offset != h.LastOffset)
         {
-            EnsureResident(block, experts);
+            EnsureResident(block, experts, uses, tokens);
             return false;
         }
         var policy = _policy ?? throw new InvalidOperationException("the store is not open");
@@ -335,7 +336,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         if (_openExperts.Length < n) _openExperts = new int[n];
         if (_late.Length < n) _late = new bool[n];
         experts.CopyTo(_openExperts); _openCount = n;
-        int misses = policy.Admit(block, experts, _slots, _missed), lates = misses;
+        int misses = policy.Admit(block, experts, _slots, _missed, uses, tokens), lates = misses;
         for (int i = 0; i < n; i++)
         {
             _late[i] = _missed[i];
@@ -406,6 +407,9 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     private long _roundStart = -1, _roundEnd;         // the policy's clock at the ends of the round; -1 = no round
     private bool[] _needed = Array.Empty<bool>();     // the experts the parts needed so far in the block
     private int _neededCount;
+
+    /// <summary>Several parts of a prompt pass each block together (<see cref="BeginPart"/>): what the last one leaves is known only after it, so all of them, however short, go through <see cref="BeginPrompt"/>.</summary>
+    public bool PartsTakeTurns => _partsHere > 1;
 
     /// <summary>Part <paramref name="part"/> of the <paramref name="parts"/> that take turns goes on; it ends <paramref name="tokens"/> tokens after the start of the round, which has
     /// <paramref name="roundTokens"/>. <paramref name="again"/>: the prompt is longer, another round follows.</summary>

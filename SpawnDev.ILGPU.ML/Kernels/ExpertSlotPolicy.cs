@@ -2,7 +2,7 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 
 /// <summary>
 /// Which MoE experts stay on the device when they do not all fit: maps (block, expert) to a slot of one shared pool and picks what to evict. Host
-/// bookkeeping only; the caller owns the slot memory and uploads what <see cref="Admit(int, ReadOnlySpan{int}, Span{int}, Span{bool})"/> reports missing.
+/// bookkeeping only; the caller owns the slot memory and uploads what <see cref="Admit(int, ReadOnlySpan{int}, Span{int}, Span{bool}, ReadOnlySpan{int}, int)"/> reports missing.
 /// </summary>
 /// <remarks>
 /// Eviction = lowest DECAYED FREQUENCY: every use counts 1, and a use loses half its weight every <c>halfLifeTokens</c> tokens. MEASURED 2026-12-21 on a
@@ -65,11 +65,16 @@ internal sealed class ExpertSlotPolicy
     /// One block's step: gives every expert in <paramref name="experts"/> (distinct ids) a slot. <paramref name="missed"/>[i] = the caller must upload
     /// expert i into <paramref name="slots"/>[i] before the block's kernels read it. None of this step's experts is evicted for another of them.
     /// Returns the number of misses. If an upload then fails, call <see cref="Forget"/> for it, or a later step reads a slot that was never filled.
+    /// A step of several <paramref name="tokens"/>: <paramref name="uses"/>[i] = how many of them picked expert i.
     /// </summary>
-    public int Admit(int block, ReadOnlySpan<int> experts, Span<int> slots, Span<bool> missed) { EndPrompt(); return Admit(block, experts, default, 1, slots, missed); }
+    public int Admit(int block, ReadOnlySpan<int> experts, Span<int> slots, Span<bool> missed, ReadOnlySpan<int> uses = default, int tokens = 1)
+    {
+        EndPrompt();
+        return Admit(block, experts, uses, tokens, slots, missed);
+    }
 
     /// <summary>
-    /// <see cref="Admit(int, ReadOnlySpan{int}, Span{int}, Span{bool})"/> for all experts a block needs for <paramref name="tokens"/> tokens at once; <paramref name="uses"/>[i] = how many of them
+    /// <see cref="Admit(int, ReadOnlySpan{int}, Span{int}, Span{bool}, ReadOnlySpan{int}, int)"/> for all experts a block needs for <paramref name="tokens"/> tokens at once; <paramref name="uses"/>[i] = how many of them
     /// picked expert i. With <paramref name="walk"/> the block's experts keep their slots until <see cref="EndPrompt"/> (or a call for another block), so that all parts of a prompt that are under way
     /// together find them, and evictions follow the prompt's walk through the blocks: what is needed last is known, and "least recently used" would evict exactly what the next pass needs first.
     /// <paramref name="again"/> (another pass follows): the blocks just behind go first, and dear ones only when nothing cheap is left. The last pass: behind the walk goes what was used rarely, then
