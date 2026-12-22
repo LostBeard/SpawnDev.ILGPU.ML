@@ -45,6 +45,24 @@ experts it needs once per chunk (all of them, ~0.5 GB a block, 20.5 GB a chunk: 
 expert over the tokens that chose it (grouped GEMM). A 512-token chunk then costs ~1.7 s of transfer: ~300 tok/s
 before overlap. Overlap upload of block k+1 with compute of block k.
 
+## Measured upload speed (step 2, `tools/qwen4exp-ref/probe_expert_upload.cs`, 2026-12-21)
+
+| | Yoda RTX 4070, PCIe 4.0 | NV1080 RTX 2060, PCIe 3.0, i7-4770, DDR3 (*) |
+|---|---|---|
+| 2.2 MB upload, pageable | 9.8 GB/s (225 us) | 4.5 GB/s (494 us) |
+| 2.2 MB upload, page-locked | 23.1 GB/s (95 us) | 8.3 GB/s (266 us) |
+| batch of 8 page-locked, then sync | 755 us | 2,139 us |
+| one 512 MB page-locked copy | 26.6 GB/s | 9.5 GB/s |
+| uploads beside a memory-bound kernel | hides 93% of the shorter | hides 98% of the shorter |
+
+(*) numpy was using one core and host memory bandwidth during the NV1080 run.
+
+On NV1080 a token whose 320 experts all miss costs ~85 ms of upload (12 tok/s at best), so uploading alone cannot reach
+the 20 tok/s yardstick unless the cache hits well over half the time. Uploads overlap kernels almost fully, so a miss
+costs only its transfer, not GPU time. Both the DMA engine and a CPU expert GEMV read the same DDR3 (~20 GB/s): the
+yardstick's 20 tok/s x ~670 MB = ~13 GB/s says llama.cpp's CPU MoE runs near that limit. Host traffic per token is
+(1 - hit rate) x 670 MB on either path, so the HIT RATE is the whole game on this machine.
+
 ## The alternative to measure against: compute misses on the CPU
 
 llama.cpp (and the yardstick) never uploads experts: it runs them on the CPU where they sit. For one token, an
