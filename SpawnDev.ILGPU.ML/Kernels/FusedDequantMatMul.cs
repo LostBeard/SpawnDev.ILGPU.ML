@@ -588,7 +588,7 @@ public partial class FusedDequantMatMul : IDisposable
     /// loader routes only these to the fused path; everything else dequantizes to F32
     /// on the CPU at load time.</summary>
     public static bool Supports(GGMLType type) =>
-        type is GGMLType.Q4_0 or GGMLType.Q4_1 or GGMLType.Q5_0 or GGMLType.Q8_0 or GGMLType.Q4_K or GGMLType.Q6_K or GGMLType.MXFP4;
+        type is GGMLType.Q4_0 or GGMLType.Q4_1 or GGMLType.Q5_0 or GGMLType.Q8_0 or GGMLType.Q4_K or GGMLType.Q6_K or GGMLType.MXFP4 or GGMLType.IQ4_NL;
 
     /// <summary>
     /// Every type <see cref="Forward"/> / <see cref="ForwardRows"/> multiply by: <see cref="Supports"/>'s block types and F16 / BF16 (two bytes a value; Ollama's
@@ -1295,6 +1295,7 @@ public partial class FusedDequantMatMul : IDisposable
         switch (type)
         {
             case GGMLType.Q8_0G:
+            case GGMLType.IQ4_NL:
                 _perElementOf ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>,
                     ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(PerElementOfImpl);
                 _perElementOf(M * N, input, intView, output, M, K, N, TypeCode(type));
@@ -3904,10 +3905,10 @@ public partial class FusedDequantMatMul : IDisposable
 
     /// <summary>The block type as the code <see cref="DecodeOf"/> and <see cref="RowBytesOf"/> take (one kernel for every supported type).</summary>
     internal static int TypeCode(GGMLType type) => type switch { GGMLType.Q8_0 => 0, GGMLType.Q4_0 => 1, GGMLType.Q4_1 => 2, GGMLType.Q5_0 => 3, GGMLType.Q4_K => 4, GGMLType.Q6_K => 5,
-        GGMLType.F16 => 7, GGMLType.BF16 => 8, GGMLType.Q8_0G => 9, _ => 6 };
+        GGMLType.F16 => 7, GGMLType.BF16 => 8, GGMLType.Q8_0G => 9, GGMLType.IQ4_NL => 10, _ => 6 };
     /// <summary>Bytes of one row of K values of the block type <paramref name="code"/>.</summary>
     internal static int RowBytesOf(int code, int K) => code switch { 0 or 9 => K / 32 * 34, 1 => K / 32 * 18, 2 => K / 32 * 20, 3 => K / 32 * 22, 4 => K / 256 * 144, 5 => K / 256 * 210,
-        7 or 8 => K * 2, _ => K / 32 * 17 };
+        7 or 8 => K * 2, 10 => K / 32 * 18, _ => K / 32 * 17 };
     /// <summary>Value <paramref name="k"/> of the row starting at byte <paramref name="rowBase"/> of block type <paramref name="code"/> (callable from other kernels).</summary>
     internal static float DecodeOf(int code, ArrayView1D<int, Stride1D.Dense> w, int rowBase, int k) => code switch
     {
@@ -3920,6 +3921,7 @@ public partial class FusedDequantMatMul : IDisposable
         7 => DecodeF16Element(w, rowBase, k),
         8 => DecodeBF16Element(w, rowBase, k),
         9 => DecodeQ8_0GElement(w, rowBase, k),
+        10 => DecodeIQ4NLElement(w, rowBase, k),
         _ => DecodeMXFP4Element(w, rowBase, k),
     };
 
@@ -4033,7 +4035,7 @@ public partial class FusedDequantMatMul : IDisposable
         var partialOf = _glPartial[code] ??= code switch
         {
             0 => LoadPartial<RowQ8_0>(), 1 => LoadPartial<RowQ4_0>(), 2 => LoadPartial<RowQ4_1>(), 3 => LoadPartial<RowQ5_0>(), 4 => LoadPartial<RowQ4K>(),
-            5 => LoadPartial<RowQ6K>(), 7 => LoadPartial<RowF16>(), 8 => LoadPartial<RowBF16>(), 9 => LoadPartial<RowQ8_0G>(), _ => LoadPartial<RowMXFP4>(),
+            5 => LoadPartial<RowQ6K>(), 7 => LoadPartial<RowF16>(), 8 => LoadPartial<RowBF16>(), 9 => LoadPartial<RowQ8_0G>(), 10 => LoadPartial<RowIQ4NL>(), _ => LoadPartial<RowMXFP4>(),
         };
         _glCombine ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(CombinePartialsImpl);
         for (int o0 = 0; o0 < total; o0 += batch)
@@ -4059,6 +4061,7 @@ public partial class FusedDequantMatMul : IDisposable
     private struct RowF16 : IRowFormat { public static int Code => 7; public static float Decode(ArrayView1D<int, Stride1D.Dense> w, int r, int k) => DecodeF16Element(w, r, k); }
     private struct RowBF16 : IRowFormat { public static int Code => 8; public static float Decode(ArrayView1D<int, Stride1D.Dense> w, int r, int k) => DecodeBF16Element(w, r, k); }
     private struct RowQ8_0G : IRowFormat { public static int Code => 9; public static float Decode(ArrayView1D<int, Stride1D.Dense> w, int r, int k) => DecodeQ8_0GElement(w, r, k); }
+    private struct RowIQ4NL : IRowFormat { public static int Code => 10; public static float Decode(ArrayView1D<int, Stride1D.Dense> w, int r, int k) => DecodeIQ4NLElement(w, r, k); }
 
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int> LoadPartial<TRow>() where TRow : struct, IRowFormat
         => _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(PartialRowOfImpl<TRow>);
@@ -4357,6 +4360,28 @@ public partial class FusedDequantMatMul : IDisposable
         int packed = ReadByte(w, bOff + 2 + (within & 15));
         int nib = (within >> 4) == 1 ? (packed >> 4) : (packed & 0xF);  // within>=16 -> high nibble
         return (nib - 8) * d;
+    }
+
+    /// <summary>ggml's IQ4_NL level for a 4-bit index (<c>kvalues_iq4nl</c>: -127 -104 -83 -65 -49 -35 -22 -10 1 13 25 38 53 69 89 113), read from
+    /// four packed 32-bit words (byte nib &amp; 3 of word nib &gt;&gt; 2) so every backend gets it without a constant array.</summary>
+    internal static int IQ4NLValue(int nib)
+    {
+        int q = nib >> 2;
+        int word = q == 0 ? unchecked((int)0xBFAD9881) : q == 1 ? unchecked((int)0xF6EADDCF) : q == 2 ? 0x26190D01 : 0x71594535;
+        int v = (word >> (8 * (nib & 3))) & 0xFF;
+        return v >= 128 ? v - 256 : v;
+    }
+
+    /// <summary>IQ4_NL value <paramref name="col"/> of the row at byte <paramref name="rowByteBase"/>: 18 B/32 = [d:fp16][16 nibble bytes], element j = low
+    /// nibble of byte j, j + 16 = high nibble (Q4_0's layout); value = d * <see cref="IQ4NLValue"/>(nibble) (ggml dequantize_row_iq4_nl).</summary>
+    internal static float DecodeIQ4NLElement(ArrayView1D<int, Stride1D.Dense> w, int rowByteBase, int col)
+    {
+        int within = col & 31;
+        int bOff = rowByteBase + (col >> 5) * 18;
+        float d = HalfToFloatFinite(ReadByte(w, bOff) | (ReadByte(w, bOff + 1) << 8));
+        int packed = ReadByte(w, bOff + 2 + (within & 15));
+        int nib = (within >> 4) == 1 ? (packed >> 4) : (packed & 0xF);
+        return d * IQ4NLValue(nib);
     }
 
     // ── Q4_1 GEMV (M==1): 20B/32 = [d:fp16][m:fp16][16 packed nibbles]; el j=low nibble of byte j, el j+16=high; value=nib·d+m ──

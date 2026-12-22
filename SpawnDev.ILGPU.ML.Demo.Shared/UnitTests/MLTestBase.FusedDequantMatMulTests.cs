@@ -38,7 +38,7 @@ public abstract partial class MLTestBase
         {
             GGMLType.Q4_0, GGMLType.Q4_1, GGMLType.Q5_0, GGMLType.Q5_1, GGMLType.Q8_0,
             GGMLType.Q2_K, GGMLType.Q3_K, GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K,
-            GGMLType.MXFP4,
+            GGMLType.MXFP4, GGMLType.IQ4_NL,
         };
         foreach (var type in types)
         {
@@ -59,7 +59,7 @@ public abstract partial class MLTestBase
                         $"{type}: CPU dequant diverges from the ggml reference at element {i}: " +
                         $"got {got[i]}, want {want[i]} (first divergence shown).");
         }
-        Console.WriteLine("[GGUFDequant] CPU dequant matches the ggml reference for all 11 types");
+        Console.WriteLine("[GGUFDequant] CPU dequant matches the ggml reference for all 12 types");
     });
 
     // ═════════════════════════════════════════════════════════════════════
@@ -80,6 +80,13 @@ public abstract partial class MLTestBase
     public async Task FusedDequantMatMul_MatchesOracle_Q6_K() => await FusedMatMulOracle(GGMLType.Q6_K);
     [TestMethod]
     public async Task FusedDequantMatMul_MatchesOracle_MXFP4() => await FusedMatMulOracle(GGMLType.MXFP4);
+    // IQ4_NL: Qwen4's token_embd and per-layer n-gram table (ggml's non-linear 4-bit levels on Q4_0's block layout)
+    [TestMethod]
+    public async Task FusedDequantMatMul_MatchesOracle_IQ4_NL() => await FusedMatMulOracle(GGMLType.IQ4_NL);
+    [TestMethod]
+    public async Task FusedDequantMatMul_MultiRow_MatchesOracle_IQ4_NL() => await MultiRowMatMulOracle(GGMLType.IQ4_NL, 40);
+    [TestMethod]
+    public async Task FusedDequantMatMul_RegBlocked_MatchesOracle_IQ4_NL() => await MultiRowMatMulOracle(GGMLType.IQ4_NL, 80);
 
     /// <summary>
     /// With <see cref="FusedDequantMatMul.EnableWebGPUGemv"/> on (what the AI Chat and Image Generation pages set) every fused type must still COMPILE and match the oracle at M = 1 (decode) and M = 5 (prefill):
@@ -94,7 +101,7 @@ public abstract partial class MLTestBase
         try
         {
             FusedDequantMatMul.EnableWebGPUGemv = true;
-            foreach (var type in new[] { GGMLType.Q4_0, GGMLType.Q4_1, GGMLType.Q5_0, GGMLType.Q8_0, GGMLType.Q4_K, GGMLType.Q6_K })
+            foreach (var type in new[] { GGMLType.Q4_0, GGMLType.Q4_1, GGMLType.Q5_0, GGMLType.Q8_0, GGMLType.Q4_K, GGMLType.Q6_K, GGMLType.IQ4_NL })
                 foreach (int M in new[] { 1, 5 })
                 {
                     const int K = 512, N = 8;
@@ -144,7 +151,7 @@ public abstract partial class MLTestBase
         {
             FusedDequantMatMul.EnableWebGPUGemv = true;
             FusedDequantMatMul.ForceGenericRows = true;
-            foreach (var type in new[] { GGMLType.Q8_0, GGMLType.Q4_K, GGMLType.Q6_K })
+            foreach (var type in new[] { GGMLType.Q8_0, GGMLType.Q4_K, GGMLType.Q6_K, GGMLType.IQ4_NL })
             {
                 const int K = 512, N = 70;   // N past one group and not a multiple of it
                 var rng = new Random(1700 + (int)type);
@@ -304,6 +311,8 @@ public abstract partial class MLTestBase
     public async Task FusedDequantGather_MatchesOracle_Q6_K() => await FusedGatherOracle(GGMLType.Q6_K);
     [TestMethod]
     public async Task FusedDequantGather_MatchesOracle_MXFP4() => await FusedGatherOracle(GGMLType.MXFP4);
+    [TestMethod]
+    public async Task FusedDequantGather_MatchesOracle_IQ4_NL() => await FusedGatherOracle(GGMLType.IQ4_NL);
     // F16 / BF16 raw tables (smollm2's token_embd; 2026-11-29: they stay two bytes a value on the device instead of a host-widened float[])
     [TestMethod]
     public async Task FusedDequantGather_MatchesOracle_F16() => await FusedGatherOracle(GGMLType.F16);
@@ -620,7 +629,7 @@ public abstract partial class MLTestBase
         GGMLType.Q8_0 => 34,
         GGMLType.Q2_K => 84, GGMLType.Q3_K => 110, GGMLType.Q4_K => 144,
         GGMLType.Q5_K => 176, GGMLType.Q6_K => 210,
-        GGMLType.MXFP4 => 17,
+        GGMLType.MXFP4 => 17, GGMLType.IQ4_NL => 18,
         _ => throw new ArgumentException($"no block size for {t}"),
     };
 
@@ -660,7 +669,7 @@ public abstract partial class MLTestBase
         }
         int[] halfOffsets = type switch
         {
-            GGMLType.Q4_0 or GGMLType.Q5_0 or GGMLType.Q8_0 => new[] { 0 },
+            GGMLType.Q4_0 or GGMLType.Q5_0 or GGMLType.Q8_0 or GGMLType.IQ4_NL => new[] { 0 },
             GGMLType.Q4_1 or GGMLType.Q5_1 or GGMLType.Q4_K or GGMLType.Q5_K => new[] { 0, 2 },
             GGMLType.Q2_K => new[] { 80, 82 },
             GGMLType.Q3_K => new[] { 108 },
@@ -691,6 +700,7 @@ public abstract partial class MLTestBase
         GGMLType.Q5_K => RefQ5_K(data, elements),
         GGMLType.Q6_K => RefQ6_K(data, elements),
         GGMLType.MXFP4 => RefMXFP4(data, elements),
+        GGMLType.IQ4_NL => RefIQ4_NL(data, elements),
         GGMLType.F16 => Enumerable.Range(0, elements).Select(i => (float)BitConverter.UInt16BitsToHalf((ushort)(data[2 * i] | (data[2 * i + 1] << 8)))).ToArray(),
         GGMLType.BF16 => Enumerable.Range(0, elements).Select(i => BitConverter.UInt32BitsToSingle((uint)(data[2 * i] | (data[2 * i + 1] << 8)) << 16)).ToArray(),
         _ => throw new ArgumentException($"{type}"),
@@ -713,6 +723,24 @@ public abstract partial class MLTestBase
             {
                 y[i * 32 + j] = KvaluesMXFP4[d[o + 1 + j] & 0xF] * s;
                 y[i * 32 + j + 16] = KvaluesMXFP4[d[o + 1 + j] >> 4] * s;
+            }
+        }
+        return y;
+    }
+
+    // ggml-common.h kvalues_iq4nl, copied here on purpose (the oracle must not share the library's table)
+    private static readonly int[] KvaluesIQ4NL = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+    // ggml dequantize_row_iq4_nl: y[j] = d * kvalues[qs[j] & 0xf], y[j + 16] = d * kvalues[qs[j] >> 4]
+    private static float[] RefIQ4_NL(byte[] d, int n)
+    {
+        var y = new float[n];
+        for (int i = 0; i < n / 32; i++)
+        {
+            int o = i * 18; float s = Half(d, o);
+            for (int j = 0; j < 16; j++)
+            {
+                y[i * 32 + j] = s * KvaluesIQ4NL[d[o + 2 + j] & 0xF];
+                y[i * 32 + j + 16] = s * KvaluesIQ4NL[d[o + 2 + j] >> 4];
             }
         }
         return y;

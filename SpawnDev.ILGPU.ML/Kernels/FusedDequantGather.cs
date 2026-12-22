@@ -28,7 +28,7 @@ public class FusedDequantGather : IDisposable
 
     private Action<Index1D, ArrayView1D<int, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<int, Stride1D.Dense>>? _kernelQ4_0, _kernelQ8_0, _kernelQ4_K, _kernelQ6_K, _kernelMXFP4, _kernelQ5_0, _kernelQ4_1, _kernelF16, _kernelBF16;
+        ArrayView1D<int, Stride1D.Dense>>? _kernelQ4_0, _kernelQ8_0, _kernelQ4_K, _kernelQ6_K, _kernelMXFP4, _kernelQ5_0, _kernelQ4_1, _kernelF16, _kernelBF16, _kernelIQ4NL;
 
     // Per-shape params cache; never disposed mid-session (WebGPU pending-dispatch rule).
     private readonly Dictionary<(int numIdx, int rowLength, int rows), MemoryBuffer1D<int, Stride1D.Dense>> _paramsBufs = new();
@@ -102,6 +102,10 @@ public class FusedDequantGather : IDisposable
             case GGMLType.MXFP4:
                 _kernelMXFP4 ??= Load(GatherMXFP4Impl);
                 _kernelMXFP4(total, intView, indices, output, paramsBuf.View);
+                break;
+            case GGMLType.IQ4_NL:
+                _kernelIQ4NL ??= Load(GatherIQ4NLImpl);
+                _kernelIQ4NL(total, intView, indices, output, paramsBuf.View);
                 break;
             case GGMLType.F16:
                 _kernelF16 ??= Load(GatherF16Impl);
@@ -234,6 +238,24 @@ public class FusedDequantGather : IDisposable
         int packed = FusedDequantMatMul.ReadByte(w, bOff + 1 + (i < 16 ? i : i - 16));
         int nibble = i < 16 ? (packed & 0xF) : (packed >> 4);
         output[idx] = Float4E2M1Extensions.RawBitsToFloat(nibble) * d;
+    }
+
+    // IQ4_NL (18 B/block: [d:fp16][16 nibble bytes], Q4_0's layout; value = d * the ggml level table). Long row offsets: Qwen4's per-layer n-gram table
+    // runs past 2^31 bytes in its file; a device table that size is out of reach anyway, so the int offset matches the other gathers.
+    private static void GatherIQ4NLImpl(Index1D idx,
+        ArrayView1D<int, Stride1D.Dense> w,
+        ArrayView1D<float, Stride1D.Dense> indices,
+        ArrayView1D<float, Stride1D.Dense> output,
+        ArrayView1D<int, Stride1D.Dense> p)
+    {
+        int numIdx = p[0], rowLength = p[1], rows = p[2];
+        int gatherIdx = idx / rowLength;
+        int col = idx % rowLength;
+        if (gatherIdx >= numIdx) return;
+        int row = (int)indices[gatherIdx];
+        if (row < 0) row += rows;
+        if (row < 0 || row >= rows) { output[idx] = 0f; return; }
+        output[idx] = FusedDequantMatMul.DecodeIQ4NLElement(w, row * (rowLength / 32 * 18), col);
     }
 
     // F16 / BF16 raw rows (2 B a value, [rows][rowLength]): element col of row is the 16-bit half of word (row * rowLength + col) / 2

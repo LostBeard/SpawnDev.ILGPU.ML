@@ -182,9 +182,10 @@ public class GGUFModel
             GGMLType.Q6_K => RowQ6_K(buf, b, rowLen),
             GGMLType.Q8_0 => RowQ8_0(buf, b, rowLen),
             GGMLType.MXFP4 => RowMXFP4(buf, b, rowLen),
+            GGMLType.IQ4_NL => RowIQ4_NL(buf, b, rowLen),
             _ => throw new NotSupportedException(
                 $"GetTensorRowFloat32Async: per-row dequant not implemented for {tensor.Type} (tensor '{tensor.Name}'). " +
-                $"Supported: F32, F16, BF16, Q6_K, Q8_0, MXFP4.")
+                $"Supported: F32, F16, BF16, Q6_K, Q8_0, MXFP4, IQ4_NL.")
         };
     }
 
@@ -294,7 +295,7 @@ public class GGUFModel
     public static bool IsQuantized(GGMLType type) => type is GGMLType.Q4_0 or GGMLType.Q4_1
         or GGMLType.Q5_0 or GGMLType.Q5_1 or GGMLType.Q8_0 or GGMLType.Q8_1
         or GGMLType.Q2_K or GGMLType.Q3_K or GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K
-        or GGMLType.MXFP4;
+        or GGMLType.MXFP4 or GGMLType.IQ4_NL;
 
     /// <summary>
     /// Dequantize a SINGLE row (the contiguous ne0 run) of a 2D tensor to float32, reading just that row's
@@ -319,9 +320,10 @@ public class GGUFModel
             GGMLType.Q6_K => RowQ6_K(buf, b, rowLen),
             GGMLType.Q8_0 => RowQ8_0(buf, b, rowLen),
             GGMLType.MXFP4 => RowMXFP4(buf, b, rowLen),
+            GGMLType.IQ4_NL => RowIQ4_NL(buf, b, rowLen),
             _ => throw new NotSupportedException(
                 $"GetTensorRowFloat32: per-row dequant not implemented for {tensor.Type} (tensor '{tensor.Name}'). " +
-                $"Supported: F32, F16, BF16, Q6_K, Q8_0, MXFP4. Add the window dequant for this type if a model needs it.")
+                $"Supported: F32, F16, BF16, Q6_K, Q8_0, MXFP4, IQ4_NL. Add the window dequant for this type if a model needs it.")
         };
     }
 
@@ -362,6 +364,29 @@ public class GGUFModel
     /// <summary>MXFP4 window dequant — byte-window port of <see cref="DequantizeMXFP4"/> (17 B/block:
     /// [e:E8M0][16 nibble bytes]; low nibble of byte i = element i, high nibble = element i+16).
     /// value = E2M1[nibble] · 2^(e-127) via the verified library decode (see DequantizeMXFP4).</summary>
+    /// <summary>
+    /// ggml's IQ4_NL value table (<c>kvalues_iq4nl</c>): a 4-bit index into 16 non-uniform int8 levels.
+    /// </summary>
+    internal static readonly sbyte[] IQ4NLValues = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+
+    /// <summary>IQ4_NL rows: 18-byte blocks of 32 ([d:fp16][16 nibble bytes], ggml split order: element i = low nibble of byte i,
+    /// i + 16 = high nibble), value = d * <see cref="IQ4NLValues"/>[nibble] (ggml dequantize_row_iq4_nl).</summary>
+    private static float[] RowIQ4_NL(byte[] buf, int b, int n)
+    {
+        var r = new float[n];
+        for (int blk = 0; blk < n / 32; blk++)
+        {
+            int o = b + blk * 18;
+            float d = HalfToFloat((ushort)(buf[o] | (buf[o + 1] << 8)));
+            for (int i = 0; i < 16; i++)
+            {
+                r[blk * 32 + i] = d * IQ4NLValues[buf[o + 2 + i] & 0x0F];
+                r[blk * 32 + i + 16] = d * IQ4NLValues[buf[o + 2 + i] >> 4];
+            }
+        }
+        return r;
+    }
+
     private static float[] RowMXFP4(byte[] buf, int b, int n)
     {
         var r = new float[n];
@@ -428,6 +453,7 @@ public class GGUFModel
             GGMLType.BF16 => ReadBF16(offset, elements),
             GGMLType.Q8_0 => DequantizeQ8_0(offset, elements),
             GGMLType.Q4_0 => DequantizeQ4_0(offset, elements),
+            GGMLType.IQ4_NL => DequantizeIQ4_NL(offset, elements),
             GGMLType.Q4_1 => DequantizeQ4_1(offset, elements),
             GGMLType.Q5_0 => DequantizeQ5_0(offset, elements),
             GGMLType.Q5_1 => DequantizeQ5_1(offset, elements),
@@ -481,6 +507,12 @@ public class GGUFModel
     /// Block size: 2 + 16 = 18 bytes
     /// Each byte holds two 4-bit values (low nibble first, unsigned, offset by -8)
     /// </summary>
+    private float[] DequantizeIQ4_NL(long offset, long elements)
+    {
+        var (buf, b) = SourceBytes(offset, (int)GGMLTypes.TypeSize(GGMLType.IQ4_NL, elements));
+        return RowIQ4_NL(buf, b, (int)elements);
+    }
+
     private float[] DequantizeQ4_0(long offset, long elements)
     {
         var result = new float[elements];
@@ -1043,6 +1075,7 @@ public static class GGMLTypes
         GGMLType.F16 => elements * 2,
         GGMLType.BF16 => elements * 2,
         GGMLType.Q4_0 => elements / 32 * 18,   // 32 elements per block, 18 bytes per block
+        GGMLType.IQ4_NL => elements / 32 * 18, // [d:fp16][16 nibble bytes], like Q4_0 with a value table
         GGMLType.Q4_1 => elements / 32 * 20,
         GGMLType.Q5_0 => elements / 32 * 22,
         GGMLType.Q5_1 => elements / 32 * 24,
