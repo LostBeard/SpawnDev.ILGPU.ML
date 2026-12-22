@@ -183,6 +183,10 @@ public static class GGUFGraphBuilder
         // ═══════════════════════════════════════════════════════════
         //  2. Transformer blocks
         // ═══════════════════════════════════════════════════════════
+        // gemma4 E-models (E2B/E4B, as gemma3n): the last `shared_kv_layers` blocks keep no K/V of their own (no attn_k/attn_v
+        // tensors) and attend over the K/V of an earlier block. Each block's post-norm/RoPE K and V names are recorded here so a
+        // sharing block can feed its FusedAttention the source block's tensors (see KvSourceLayer).
+        var attnKv = new Dictionary<int, (string K, string V)>();
         for (int layer = 0; layer < nLayers; layer++)
         {
             string pfx = $"blk.{layer}";
@@ -303,11 +307,15 @@ public static class GGUFGraphBuilder
             // ── Q, K, V projections (raw) ──
             string qOut = $"{pfx}_q", kOut = $"{pfx}_k", vOut = $"{pfx}_v";
             AddLinear(graph, model, weights, $"{pfx}.attn_q", normOut, qOut, quantizedBytes, transposeOnUpload, lowPBytes);
-            AddLinear(graph, model, weights, $"{pfx}.attn_k", normOut, kOut, quantizedBytes, transposeOnUpload, lowPBytes);
+            // KV sharing (gemma4 E-models): a sharing block computes only its query; its K/V come from the source block below.
+            int kvSource = KvSourceLayer(model, layer);
+            bool sharesKv = kvSource != layer;
+            if (!sharesKv)
+                AddLinear(graph, model, weights, $"{pfx}.attn_k", normOut, kOut, quantizedBytes, transposeOnUpload, lowPBytes);
             // gemma4 global layers carry no attn_v: V reuses the RAW K projection
             // (llama.cpp `Vcur = wv ? wv·x : Kcur`). All other archs always have attn_v.
             bool hasV = FindTensor(model, $"{pfx}.attn_v.weight") != null;
-            if (hasV)
+            if (hasV && !sharesKv)
                 AddLinear(graph, model, weights, $"{pfx}.attn_v", normOut, vOut, quantizedBytes, transposeOnUpload, lowPBytes);
             string vSrc = hasV ? vOut : kOut;
 
@@ -368,12 +376,25 @@ public static class GGUFGraphBuilder
             string qReshaped = EmitAttnHead(graph, model, weights, pfx, "q", qForAttn, nHeads, hd, cfg,
                 gemmaAttn ? $"{pfx}.attn_q_norm" : null, freqFactors, doRope: true, weightlessNorm: false,
                 skipTranspose: true);
-            string kReshaped = EmitAttnHead(graph, model, weights, pfx, "k", kOut, cfg.NKVHeads, hd, cfg,
-                gemmaAttn ? $"{pfx}.attn_k_norm" : null, freqFactors, doRope: true, weightlessNorm: false,
-                skipTranspose: true);
-            string vReshaped = EmitAttnHead(graph, model, weights, pfx, "v", vSrc, cfg.NKVHeads, hd, cfg,
-                qkNormTensor: null, freqFactors: null, doRope: false, weightlessNorm: gemmaVNorm,
-                skipTranspose: true);
+            string kReshaped, vReshaped;
+            if (sharesKv)
+            {
+                // The source block already projected, normed and roped this step's K/V (it runs earlier in the
+                // same forward), so attend over its tensors as they are.
+                if (!attnKv.TryGetValue(kvSource, out var src))
+                    throw new InvalidDataException($"blk.{layer} shares K/V with blk.{kvSource}, which has no K/V of its own.");
+                (kReshaped, vReshaped) = src;
+            }
+            else
+            {
+                kReshaped = EmitAttnHead(graph, model, weights, pfx, "k", kOut, cfg.NKVHeads, hd, cfg,
+                    gemmaAttn ? $"{pfx}.attn_k_norm" : null, freqFactors, doRope: true, weightlessNorm: false,
+                    skipTranspose: true);
+                vReshaped = EmitAttnHead(graph, model, weights, pfx, "v", vSrc, cfg.NKVHeads, hd, cfg,
+                    qkNormTensor: null, freqFactors: null, doRope: false, weightlessNorm: gemmaVNorm,
+                    skipTranspose: true);
+                attnKv[layer] = (kReshaped, vReshaped);
+            }
 
             // ── Fused masked attention: softmax(QKᵀ·scale [+ causal/SWA mask]) · V in one dispatch ──
             // (GQA: n_kv_heads < n_heads; window 0 = global, else sliding.)
@@ -397,7 +418,9 @@ public static class GGUFGraphBuilder
                 // layer index: lets the incremental-decode KV-cache (GGUFDecodeKVCache) associate this
                 // FusedAttention node with its per-layer K/V buffer. Unused in the default full-recompute
                 // forward; read only in decode mode. See Plans/gemma4-kvcache-decode-plan-2026-06-12.md.
-                ["layer"] = MLJson.ToElement((long)layer),
+                // A KV-sharing block names its SOURCE block: in decode it reads the source's store (and re-writes the
+                // same K/V at the same position, which is redundant but harmless).
+                ["layer"] = MLJson.ToElement((long)kvSource),
                 // seq_major_out: FusedAttention writes its output directly in seq-major [1,seq,heads,hd] layout
                 // (kernel p[11]) so we can DROP the post-attention Transpose[0,2,1,3] below — the merged Reshape
                 // then consumes the attention output directly. Universal: the group kernels scatter to the
@@ -772,9 +795,31 @@ public static class GGUFGraphBuilder
         {
             var cfg = GetLayerAttnConfig(model, layer, nHeads, defaultNKV, defaultHeadDim);
             headDims[layer] = cfg.HeadDim;
-            kvHeads[layer] = MixerOf(model, layer) == LayerMixer.Attention ? cfg.NKVHeads : 0;
+            // A KV-sharing block (gemma4 E-models) reads its source block's store and keeps none of its own.
+            kvHeads[layer] = MixerOf(model, layer) == LayerMixer.Attention && KvSourceLayer(model, layer) == layer ? cfg.NKVHeads : 0;
         }
         return (kvHeads, headDims);
+    }
+
+    /// <summary>
+    /// The block whose K/V block <paramref name="layer"/> attends over: itself, except in the gemma4 E-models (E2B/E4B, like
+    /// gemma3n), whose last <c>attention.shared_kv_layers</c> blocks carry no attn_k/attn_v and reuse the K/V of the LAST
+    /// non-sharing block of the same kind (sliding-window or global). E2B: 35 blocks, 20 shared → blocks 15..34 read block 13
+    /// (sliding) or 14 (global). llama.cpp: gemma3n `n_layer_kv_from_start`, "reuse KV cache of the last layer of the same type".
+    /// </summary>
+    public static int KvSourceLayer(GGUFModel model, int layer)
+    {
+        int shared = (int)model.GetMetadataInt($"{model.Architecture}.attention.shared_kv_layers", 0);
+        if (shared <= 0) return layer;
+        int nLayers = TrunkLayerCount(model), firstShared = nLayers - shared;
+        if (layer < firstShared || firstShared <= 0) return layer;
+        int nHeads = (int)model.AttentionHeadCount;
+        int nKv = (int)model.AttentionHeadCountKV; if (nKv == 0) nKv = nHeads;
+        int hd = nHeads > 0 ? (int)model.EmbeddingLength / nHeads : 0;
+        bool global = GetLayerAttnConfig(model, layer, nHeads, nKv, hd).IsGlobal;
+        for (int src = firstShared - 1; src >= 0; src--)
+            if (GetLayerAttnConfig(model, src, nHeads, nKv, hd).IsGlobal == global) return src;
+        return layer;
     }
 
     /// <summary>Per-layer attention configuration for archs with interleaved sliding-window/global
