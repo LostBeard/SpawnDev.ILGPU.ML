@@ -159,12 +159,14 @@ public abstract partial class MLTestBase
                 var dense = await Last(null);
                 if (length < 20)
                 {
-                    if (!dense.AsSpan().SequenceEqual(await Last(new Tensor(junk.View.SubView(0, budget), new[] { 1, budget })))) throw new Exception($"{length} tokens have at most {budget} blocks, but the list was read");
+                    var unread = await Last(new Tensor(junk.View.SubView(0, budget), new[] { 1, budget }));
+                    if (!dense.AsSpan().SequenceEqual(unread)) throw new Exception($"{length} tokens have at most {budget} blocks, but the list was read");
                 }
                 else
                 {
                     using var some = accelerator.Allocate1D(new float[] { 1, 2, 3, 4 });   // block 0 left out
-                    if (dense.AsSpan().SequenceEqual(await Last(new Tensor(some.View, new[] { 1, budget })))) throw new Exception($"{length} tokens have more than {budget} blocks, but the list was not read");
+                    var chosen = await Last(new Tensor(some.View, new[] { 1, budget }));
+                    if (dense.AsSpan().SequenceEqual(chosen)) throw new Exception($"{length} tokens have more than {budget} blocks, but the list was not read");
                 }
             }
         }
