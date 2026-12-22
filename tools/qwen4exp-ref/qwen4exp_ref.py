@@ -144,6 +144,11 @@ class Ref:
         recr = g('attention.recurrent_layers')
         self.is_recr = [bool(x) for x in recr] if recr is not None else [(i + 1) % g('full_attention_interval', 4) != 0 for i in range(self.n_layer_all)]
         self.ple_layers = list(g('ple.layers', []) or [])
+        # sparse attention (QSA): each position attends the best top_k / ratio complete blocks of `ratio` positions and its incomplete tail
+        self.qsa = os.environ.get('QWEN4_REF_DENSE', '0') != '1'                            # 1: attend everything (what the selection is measured against)
+        self.idx_heads = g('attention.indexer.head_count', 0); self.idx_dim = g('attention.indexer.key_length', 0); self.idx_top_k = g('attention.indexer.top_k', 0)
+        ratios = g('attention.compress_ratios'); self.ratio = [int(r) for r in ratios] if ratios is not None else [0] * self.n_layer_all
+        self.kept = {}           # per attention block: the kept blocks [T, n_blocks] bool, where a selection took place
         self.dumped = {}
         self.want_all = False    # also keep the logits of every position (tiny models only)
         self.res_after = []      # the residual [T, hc, n_embd] after each block
@@ -206,12 +211,39 @@ class Ref:
         grp = H // KV
         out = np.zeros((T, H, D), np.float32)
         mask = np.triu(np.full((T, T), -np.inf, np.float32), 1)
+        if self.qsa and self.ratio[il] > 1: mask = self.qsa_mask(x, il, pos, mask)
         for h in range(H):
             sc = (q[:, h] @ k[:, h // grp].T) / np.sqrt(np.float32(D)) + mask
             sc = np.exp(sc - sc.max(axis=1, keepdims=True)); sc /= sc.sum(axis=1, keepdims=True)
             out[:, h] = sc @ v[:, h // grp]
         self.d(f'l{il}_attn_pregate', out)
         return self.lin(f'{p}.attn_output', out.reshape(T, H * D) * sigmoid(gate))
+
+    def qsa_mask(self, x, il, pos, mask):
+        """QSA (llama.cpp build_qsa_sel): a block of R positions is scored by one key, the mean of its raw indexer keys, normed and rotated to its first
+        position; score = sum over the indexer heads of max(0, q . key) / sqrt(dim). Position p sees the (p + 1) // R blocks that end at or before it, keeps
+        the best top_k // R of them, and always its tail, the last (p + 1) % R positions. No more blocks than that: plain dense attention."""
+        T = x.shape[0]; R = self.ratio[il]; D = self.idx_dim; IH = self.idx_heads; p = f'blk.{il}.indexer'; budget = self.idx_top_k // R; n = T // R
+        if n <= budget: return mask
+        raw = self.lin(f'{p}.k_proj', x)
+        key = rms(raw[:n * R].reshape(n, R, D).mean(axis=1), self.eps) * self.md.w(f'{p}.k_norm.weight')
+        key = self.rope(key[:, None, :], pos[:n * R:R])[:, 0]
+        q = self.rope(rms(self.lin(f'{p}.q_proj', x).reshape(T, IH, D), self.eps) * self.md.w(f'{p}.q_norm.weight'), pos)
+        score = np.zeros((T, n), np.float32)
+        for h in range(IH): score += np.maximum(q[:, h] @ key.T, 0)
+        score /= np.sqrt(np.float32(D))
+        keep = np.arange(n)[None, :] < ((np.arange(T) + 1) // R)[:, None]                    # visible
+        margin = np.inf
+        for t in range(T):
+            v = (t + 1) // R
+            if v <= budget: continue
+            o = np.argsort(-score[t, :v], kind='stable'); keep[t] = False; keep[t, o[:budget]] = True
+            margin = min(margin, float(score[t, o[budget - 1]] - score[t, o[budget]]))
+        self.kept[il] = keep; self.d(f'l{il}_qsa_score', score)
+        print(f'layer {il:2d} QSA: {n} blocks, {budget} kept, the last position drops {int(n - keep[-1].sum())}; smallest gap at the cut {margin:.2e}', file=sys.stderr, flush=True)
+        cells = np.repeat(keep, R, axis=1); m = np.full((T, T), -np.inf, np.float32); m[:, :n * R][cells] = 0
+        for t in range(T): m[t, (t + 1) // R * R:t + 1] = 0
+        return m
 
     def gdn(self, x, il):
         T = x.shape[0]; KH, VH, S, K = self.kh, self.vh, self.sd, self.conv_k; p = f'blk.{il}'

@@ -197,6 +197,25 @@ public class InferenceSession : IDisposable, IDeviceSized
     /// </summary>
     public GGUF.GGUFModel? GgufModel { get; private set; }
 
+    /// <summary>Why the output of this session is no longer the model's own, or null. Set (and written to the console, once) when the context of a GGUF model
+    /// passes <see cref="GGUF.GGUFGraphBuilder.DenseAttentionLimit"/>: the model's sparse attention is not built yet, every position is attended instead.</summary>
+    public string? ContextWarning { get; private set; }
+
+    private int _denseAttentionLimit = int.MaxValue;   // kept by itself: GgufModel is null for a model loaded from bytes (it would hold on to them)
+
+    private void CheckContextLength(long tokens)
+    {
+        if (tokens <= _denseAttentionLimit || ContextWarning != null) return;
+        ContextWarning = $"{ModelName}: the context has passed {_denseAttentionLimit:N0} tokens. From there on this model attends only to a selection of its context (sparse attention). "
+            + "That is not built yet: every position is attended instead, so the output differs from the model's own.";
+        Console.WriteLine($"[InferenceSession] WARNING: {ContextWarning}");
+    }
+
+    // input_ids is [1, seq] (seq = last dim); the multimodal inputs_embeds path is [1, seq, n_embd] (seq = the MIDDLE dim, not n_embd)
+    private static int StepLength(Dictionary<string, Tensor> inputs) => inputs.TryGetValue("input_ids", out var t) ? t.Shape[^1]
+        : inputs.TryGetValue("inputs_embeds", out var e) ? (e.Shape.Length >= 2 ? e.Shape[^2] : 1)
+        : 1;
+
     /// <summary>Access to the underlying GraphExecutor (for KV cache management).</summary>
     public GraphExecutor Executor => _executor;
 
@@ -2538,6 +2557,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         var session = new InferenceSession(accelerator, registry, compiled, executor, pool, gpuWeights)
         {
             ModelName = graph.Name,
+            _denseAttentionLimit = GGUF.GGUFGraphBuilder.DenseAttentionLimit(ggufModel),
             _ownedBuffers = ownedDisposables.Count > 0 ? ownedDisposables : null
         };
         session.EnableShapeRecompilation(graph, constSeed, floatSeed, enableOptimization: true);
@@ -2856,6 +2876,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         session.EnableShapeRecompilation(graph, constSeed, floatSeed, enableOptimization: true);
         // Hand the parsed header to the caller so nobody has to parse these bytes a second time.
         session.GgufModel = ggufModel;
+        session._denseAttentionLimit = GGUF.GGUFGraphBuilder.DenseAttentionLimit(ggufModel);
         return session;
         }
         catch
@@ -3413,6 +3434,7 @@ public class InferenceSession : IDisposable, IDeviceSized
     /// compile-time shape.</summary>
     public async Task<Dictionary<string, Tensor>> RunAsync(Dictionary<string, Tensor> inputs)
     {
+        CheckContextLength(StepLength(inputs));
         inputs = await TakePinInputsAsync(inputs);
         var exec = ResolveExecutor(inputs);
         exec.SkipCompletionWait = SkipCompletionWait;
@@ -3563,6 +3585,7 @@ public class InferenceSession : IDisposable, IDeviceSized
     {
         if (_decodeCache == null)
             throw new InvalidOperationException("Call EnableGGUFDecode(cache) before RunDecodeStepAsync.");
+        CheckContextLength((long)DecodePastLen + StepLength(inputs));
         inputs = await TakePinInputsAsync(inputs);
         var exec = ResolveExecutor(inputs);
         exec.DecodeKVCache = _decodeCache;
@@ -3575,12 +3598,7 @@ public class InferenceSession : IDisposable, IDeviceSized
             var result = await exec.RunAsync(inputs);
             AfterRun(exec, result);
             LastExecutorBufferCount = exec.AllocatedBufferCount;
-            // Advance the KV cursor by the step's sequence length. input_ids is [1, seq] (seq = last dim);
-            // the multimodal inputs_embeds path is [1, seq, n_embd] (seq = the MIDDLE dim, not n_embd).
-            int seq = inputs.TryGetValue("input_ids", out var t) ? t.Shape[^1]
-                : inputs.TryGetValue("inputs_embeds", out var e) ? (e.Shape.Length >= 2 ? e.Shape[^2] : 1)
-                : 1;
-            DecodePastLen += seq;
+            DecodePastLen += StepLength(inputs);   // the K/V cursor
             return result;
         }
         finally { exec.DecodeKVCache = null; exec.ConvStateCache = null; _registry.RecurrentState = null; }
