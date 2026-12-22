@@ -41,6 +41,14 @@ public interface IOnnxOperator
         Execute(ctx);
         return Task.CompletedTask;
     }
+
+    /// <summary>
+    /// True when the operator reads values back to the host during the run and those values decide WHICH commands it dispatches (a MoE router
+    /// picking experts per token) or WHAT the host uploads (Qwen4's PLE rows, hashed from the token ids). A recorded plan replays one run's commands, so it cannot stand in for such a graph: every capture
+    /// (<see cref="CudaGraphCapture"/>, <see cref="WebGPUGraphCapture"/>, <see cref="WebGPUDecodeCapture"/>, <see cref="Graph.SessionGraphCapture"/>)
+    /// refuses a session that has one of these nodes. Not for operators that only read back SHAPE values: those are fixed for a fixed input shape.
+    /// </summary>
+    bool DispatchDependsOnData => false;
 }
 
 /// <summary>

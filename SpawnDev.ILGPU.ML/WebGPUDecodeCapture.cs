@@ -138,10 +138,22 @@ public sealed class WebGPUDecodeCapture : IDisposable
     {
         var acc = session.Accelerator;
         if (acc is not WebGPUAccelerator webGpu) return null;
-        // No plan for a graph whose host code decides something per token (Qwen4's PLE hash reads back the id and
-        // uploads rows), or that keeps recurrent state this capture does not snapshot around its probes (Gated
-        // DeltaNet / PLE: RecurrentStateCache). Such a session decodes through the normal per-step path.
-        if (session.HasHostSteppedNodes || session.RecurrentState != null) return null;
+        // 🔴 Data-dependent dispatch (MoE routing, Qwen4's PLE hash). The P0 / P0+1 diff below cannot see it: both probes run the SAME token, so the routing either
+        // matches (the plan then keeps this token's experts for every later token) or differs (and is fitted as if it were linear in the cursor).
+        var dataDispatched = session.DataDispatchedOperatorTypes;
+        if (dataDispatched.Length > 0)
+        {
+            Console.WriteLine($"[capture] decode capture refused: dispatches depend on data read back during the run "
+                + $"({string.Join(", ", dataDispatched)}); decoding directly.");
+            return null;
+        }
+        // Recurrent state (Gated DeltaNet / PLE conv: RecurrentStateCache): this capture runs one cursor several times to find its patch points and does not
+        // snapshot that state around them, so the plan would be fitted on a state that moved on.
+        if (session.RecurrentState != null)
+        {
+            Console.WriteLine("[capture] decode capture refused: the model keeps recurrent state (Gated DeltaNet / PLE); decoding directly.");
+            return null;
+        }
 
         int p0 = session.DecodePastLen;
         session.CacheShapeReadbacks = true;

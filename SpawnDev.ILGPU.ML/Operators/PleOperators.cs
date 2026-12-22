@@ -16,6 +16,9 @@ public sealed class PLEEmbedOperator(OperatorRegistry reg) : IOnnxOperator
 {
     public string OpType => "PLEEmbed";
 
+    /// <summary>The token ids are read back and the host uploads the rows they hash to: a recorded plan would keep the recorded token's rows.</summary>
+    public bool DispatchDependsOnData => true;
+
     public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
     {
         var s = new int[inputs[0].Length + 1];

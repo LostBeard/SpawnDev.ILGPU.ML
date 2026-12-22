@@ -239,6 +239,14 @@ public sealed class WebGPUGraphCapture : IDisposable
         bool keep = keepDrains ?? KeepDrainsDuringCapture;
         var acc = session.Accelerator;
         if (acc is not WebGPUAccelerator webGpu) return null;
+        // 🔴 Data-dependent dispatch (MoE routing): the plan would replay the recorded input's experts for every later input.
+        var dataDispatched = session.DataDispatchedOperatorTypes;
+        if (dataDispatched.Length > 0)
+        {
+            Console.WriteLine($"[WebGPUGraphCapture] dispatches depend on data read back during the run ({string.Join(", ", dataDispatched)}): "
+                + "a recorded plan cannot follow it; running direct forward.");
+            return null;
+        }
 
         // 🔴 SAVED AND RESTORED, like the CUDA path - it was set here and never put back, and the CUDA
         // path's own remarks already measured what that costs.

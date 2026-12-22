@@ -45,6 +45,48 @@ experts it needs once per chunk (all of them, ~0.5 GB a block, 20.5 GB a chunk: 
 expert over the tokens that chose it (grouped GEMM). A 512-token chunk then costs ~1.7 s of transfer: ~300 tok/s
 before overlap. Overlap upload of block k+1 with compute of block k.
 
+## Measured upload speed (step 2, `tools/qwen4exp-ref/probe_expert_upload.cs`, 2026-12-21)
+
+| | Yoda RTX 4070, PCIe 4.0 | NV1080 RTX 2060, PCIe 3.0, i7-4770, DDR3 (*) |
+|---|---|---|
+| 2.2 MB upload, pageable | 9.8 GB/s (225 us) | 4.5 GB/s (494 us) |
+| 2.2 MB upload, page-locked | 23.1 GB/s (95 us) | 8.3 GB/s (266 us) |
+| batch of 8 page-locked, then sync | 755 us | 2,139 us |
+| one 512 MB page-locked copy | 26.6 GB/s | 9.5 GB/s |
+| uploads beside a memory-bound kernel | hides 93% of the shorter | hides 98% of the shorter |
+
+(*) numpy was using one core and host memory bandwidth during the NV1080 run.
+
+On NV1080 a token whose 320 experts all miss costs ~85 ms of upload (12 tok/s at best), so uploading alone cannot reach
+the 20 tok/s yardstick unless the cache hits well over half the time. Uploads overlap kernels almost fully, so a miss
+costs only its transfer, not GPU time. Both the DMA engine and a CPU expert GEMV read the same DDR3 (~20 GB/s): the
+yardstick's 20 tok/s x ~670 MB = ~13 GB/s says llama.cpp's CPU MoE runs near that limit. Host traffic per token is
+(1 - hit rate) x 670 MB on either path, so the HIT RATE is the whole game on this machine.
+
+## Measured hit rates (step 1, `sim_expert_cache.py` on Lore's trace, 2026-12-21)
+
+Trace: 2,000 tokens (7 KB of MoEOperator.cs + a question), all 40 blocks, top 8. Scored on the second 1,000 tokens, so every
+policy starts warm. One trace of one prompt, and prompt text, not generated text: repeat on a decode trace once the engine runs.
+
+| Cache | LRU (all blocks) | static, chosen on the first half | decayed frequency, 32-token half-life | farthest next use (bound) |
+|---|---|---|---|---|
+| 2 GB (975 slots) | 54.4% | 50.4% | 58.9% | 75.6% |
+| 4 GB (1,950) | 72.7% | 68.7% | 76.3% | 87.5% |
+| 6 GB (2,925) | 83.7% | 80.2% | 85.6% | 93.0% |
+| 8 GB (3,900) | 90.0% | 87.1% | 91.1% | 95.9% |
+
+- **Policy: decayed frequency (half-life 32 tokens), one pool over all blocks.** It beats LRU by 1-5 points and a static choice by
+  4-9. A static top-N only looks as good as LRU when it is chosen with the whole trace in hand.
+- At 6 GB on NV1080: 46 misses a token (p95 88) = 12.3 ms of upload (p95 23.4), an 81 tok/s ceiling from transfer alone against the
+  20.2 tok/s yardstick. Transfer no longer decides; the 40 routing readbacks and the kernels do. The CPU-miss path (below) is
+  not needed for decode on these numbers.
+- 25.6 of 40 blocks have at least one miss, so a miss-free fast path covers only a third of the blocks: batch each block's
+  misses into one upload, and overlap it with that block's hits and shared expert.
+- **Prefill needs big chunks.** Distinct experts a block: 194 per 512 tokens, 213 per 1,000, 230 per 2,000. With nothing cached
+  the upload ceiling is 248 / 441 / 818 tok/s, against the yardstick's 439: a 512-token chunk cannot reach it, 2,048 can.
+  Walking 40 blocks in order through an LRU smaller than one pass evicts exactly what the next chunk needs first, so prefill
+  keeps the resident set and streams the rest through a small ring of slots.
+
 ## The alternative to measure against: compute misses on the CPU
 
 llama.cpp (and the yardstick) never uploads experts: it runs them on the CPU where they sit. For one token, an
@@ -55,15 +97,17 @@ measured hit rate leaves transfer as the bottleneck.
 
 ## Steps (each measured before the next)
 
-1. **Routing trace (decides the cache).** Selected expert ids per block per token over a real coding prompt +
+1. **DONE (above). Routing trace (decides the cache).** Selected expert ids per block per token over a real coding prompt +
    generation (~2K tokens), from Lore's numpy reference or our engine once the graph runs. Simulate LRU / LFU /
    per-block-static caches at 2, 4, 6, 8 GB: hit rate per policy and size. Also: does block k's routing predict
    block k+1's (a prefetch signal)?
-2. **Transfer measurement on NV1080 (CUDA):** page-locked host -> device at 2 MB granularity, single and batched
-   (8 at once), with and without overlap of a concurrent GEMV. The number in the cost model above is a guess
-   until this runs.
-3. **ExpertStore + slot cache + `slotOf` indirection** in the MoE operator (Lore's qwen4 MoE variant reads the
-   weights through it). Tests: tiny synthetic GGUF (Lore's fixture) with a cache SMALLER than the expert count, so
+2. **DONE (above). Transfer measurement on NV1080 (CUDA):** page-locked host -> device at 2 MB granularity, single and batched
+   (8 at once), with and without overlap of a concurrent GEMV. OPEN: how much host memory Windows lets CUDA page-lock
+   (the store needs 20.5 GB of NV1080's 32).
+3. **ExpertStore + slot cache.** Built and red-checked on all lanes (12-21): `Kernels/ExpertSlotPolicy.cs` (decayed frequency, the
+   simulator's miss counts on the real trace) and `Kernels/ExpertStore.cs` (host blocks, slot pool, one upload a miss, no wait).
+   A slot is as large as the largest block's expert. NOT connected yet: the MoE operator binds `ExpertStore.View` instead of a
+   device `slotOf` table (the routing is on the host anyway), and the GGUF loader has to fill the store. Tests once it is connected: tiny synthetic GGUF (Lore's fixture) with a cache SMALLER than the expert count, so
    every forward path runs through evictions; result bit-identical to the all-resident run; red check: a stale
    `slotOf` entry must fail it.
 4. **Prefill streaming** (grouped experts per chunk, upload/compute overlap).
@@ -75,8 +119,8 @@ measured hit rate leaves transfer as the bottleneck.
 - No buffer an in-flight dispatch reads may be overwritten: a slot evicted while the previous token's MoE kernel
   still reads it is a silent wrong answer. Uploads into a slot are ordered after the last kernel that read it
   (same stream, or an event).
-- Graph capture (CUDA graphs / WebGPU decode capture) replays a FIXED plan: per-token routing changes which slots
-  are read, so the MoE node reads `slotOf` (device data), never baked offsets, and uploads happen outside the
-  captured region.
+- Graph capture (CUDA graphs / WebGPU decode capture) replays a FIXED plan, and per-token routing changes which slots are read.
+  Every capture refuses a graph with a MoE node (`IOnnxOperator.DispatchDependsOnData`, 12-21); without the refusal a CUDA
+  capture crashed the process and a WebGPU replay failed with a GPU error. Capturing the parts between the MoE nodes is open.
 - Desktop CUDA first (the only place 36 GB fits). OpenCL can follow on the same design; browsers are out of scope
   for this model.

@@ -149,6 +149,11 @@ public class InferenceSession : IDisposable, IDeviceSized
     /// <summary>Distinct operator types used in this model.</summary>
     public string[] OperatorTypes => _compiled.Nodes.Select(n => n.OpType).Distinct().OrderBy(s => s).ToArray();
 
+    /// <summary>Operator types in this model whose dispatches follow data read back during the run (<see cref="IOnnxOperator.DispatchDependsOnData"/>).
+    /// Not empty = no recorded plan can replay this session, so every capture refuses it.</summary>
+    public string[] DataDispatchedOperatorTypes =>
+        _compiled.Nodes.Where(n => n.Operator.DispatchDependsOnData).Select(n => n.OpType).Distinct().OrderBy(s => s).ToArray();
+
     /// <summary>Get the OpType + first output name for a node by index. Diagnostic only.</summary>
     public (string opType, string outputName) GetNodeInfo(int idx)
     {
@@ -3454,10 +3459,6 @@ public class InferenceSession : IDisposable, IDeviceSized
     /// it describes exactly one cursor (<see cref="Kernels.RecurrentStateCache.StatePos"/>): callers that move the
     /// cursor or run it twice must check that or snapshot/restore.</summary>
     internal Kernels.RecurrentStateCache? RecurrentState => _recurrentState;
-
-    /// <summary>True when the graph has a node whose HOST code decides something per token (Qwen4's PLE n-gram hash).
-    /// A recorded WebGPU decode plan cannot replay that, so decode capture must not be used for this session.</summary>
-    internal bool HasHostSteppedNodes => _recompileGraph?.Nodes.Any(n => n.OpType is "PLEEmbed") ?? false;
 
     /// <summary>Enable incremental KV-cache decode with a caller-built full-precision cache (per-layer
     /// kvHeads/headDim matching the model's attention geometry). Turns the O(n^2) full-recompute decode

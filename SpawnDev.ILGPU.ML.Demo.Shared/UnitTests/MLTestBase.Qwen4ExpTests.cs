@@ -50,6 +50,7 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 300000)]
     public async Task Qwen4Exp_TinyModel_PrefillMatchesReference() => await RunTest(async accelerator =>
     {
+        RequireAtomicsAndScatter(accelerator);   // the Gated DeltaNet scan: each thread writes its column of the state
         using var _simt = PinSimtGemm();
         var (bytes, expected) = await LoadQwen4Tiny();
         var tokens = expected.GetProperty("tokens").EnumerateArray().Select(t => (float)t.GetInt32()).ToArray();
@@ -58,6 +59,9 @@ public abstract partial class MLTestBase
         int vocab = want[0].Length, T = tokens.Length;
 
         using var session = InferenceSession.CreateFromGGUF(accelerator, bytes);
+        // the expert routing and the PLE row lookup both follow the token: no capture may record this graph
+        string dispatched = string.Join(",", session.DataDispatchedOperatorTypes);
+        if (dispatched != "MoE,PLEEmbed") throw new Exception($"DataDispatchedOperatorTypes = '{dispatched}', expected 'MoE,PLEEmbed'");
         using var ids = accelerator.Allocate1D(tokens);
         var outputs = await session.RunAsync(new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(ids.View, new[] { 1, T }, "input_ids") });
         var logitsT = outputs.TryGetValue("logits", out var lt) ? lt : outputs.Values.First();
@@ -126,6 +130,7 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 300000)]
     public async Task Qwen4Exp_TinyModel_DecodeMatchesReference() => await RunTest(async accelerator =>
     {
+        RequireAtomicsAndScatter(accelerator);   // the Gated DeltaNet scan: each thread writes its column of the state
         using var _simt = PinSimtGemm();
         var (bytes, expected) = await LoadQwen4Tiny();
         var tokens = expected.GetProperty("tokens").EnumerateArray().Select(t => (float)t.GetInt32()).ToArray();
@@ -164,6 +169,7 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 300000)]
     public async Task Qwen4Exp_TinyModel_StateSnapshotRestoresTheCursor() => await RunTest(async accelerator =>
     {
+        RequireAtomicsAndScatter(accelerator);   // the Gated DeltaNet scan: each thread writes its column of the state
         using var _simt = PinSimtGemm();
         var (bytes, expected) = await LoadQwen4Tiny();
         var tokens = expected.GetProperty("tokens").EnumerateArray().Select(t => (float)t.GetInt32()).ToArray();
