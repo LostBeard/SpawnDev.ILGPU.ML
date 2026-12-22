@@ -36,6 +36,7 @@ public sealed class RecurrentStateCache : IDisposable
     private readonly Dictionary<int, MemoryBuffer1D<float, Stride1D.Dense>> _scan = new();
 
     private readonly Dictionary<int, MemoryBuffer1D<float, Stride1D.Dense>> _blockKeys = new();
+    private readonly List<MemoryBuffer1D<float, Stride1D.Dense>> _retired = new();   // outgrown block keys: freed with the cache, never while it is in use
 
     public RecurrentStateCache(Accelerator accelerator) => _accelerator = accelerator;
 
@@ -102,8 +103,8 @@ public sealed class RecurrentStateCache : IDisposable
         long n = SparseAttentionKernels.StoreLength(Math.Max(1, MaxPositions / ratio), width);
         if (_blockKeys.TryGetValue(layer, out var b))
         {
-            if (b.Length == n) return b.View;
-            b.Dispose(); _blockKeys.Remove(layer);
+            if (b.Length >= n) return b.View;                                               // the length follows the K/V cache's, which a session may change between chats
+            _retired.Add(b);                                                                // work of the sequence before may still be queued on it
         }
         return (_blockKeys[layer] = _accelerator.Allocate1D<float>(n)).View;
     }
@@ -154,6 +155,7 @@ public sealed class RecurrentStateCache : IDisposable
         foreach (var h in _hist.Values) { h.Active.Dispose(); h.Scratch.Dispose(); }
         foreach (var b in _scan.Values) b.Dispose();
         foreach (var b in _blockKeys.Values) b.Dispose();
-        _hist.Clear(); _scan.Clear(); _blockKeys.Clear(); StatePos = 0;
+        foreach (var b in _retired) b.Dispose();
+        _retired.Clear(); _hist.Clear(); _scan.Clear(); _blockKeys.Clear(); StatePos = 0;
     }
 }

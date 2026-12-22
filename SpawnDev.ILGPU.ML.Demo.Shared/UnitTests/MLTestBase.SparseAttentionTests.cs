@@ -101,12 +101,18 @@ public abstract partial class MLTestBase
         async Task Step(string what, int past, int seq)
         {
             using var lists = accelerator.Allocate1D(Enumerable.Repeat(-7f, seq * Budget).ToArray());
-            op.Execute(new OnnxOpContext
+            Launch(lists, past, seq);
+            await Check(what, lists, past, seq);
+        }
+        void Launch(MemoryBuffer1D<float, Stride1D.Dense> lists, int past, int seq)
+            => op.Execute(new OnnxOpContext
             {
                 Inputs = new Tensor[] { new(qB.View.SubView(past * Heads * Width, seq * Heads * Width), new[] { 1, seq, Heads, Width }, "q"), new(rB.View.SubView(past * Width, seq * Width), new[] { 1, seq, Width }, "raw"), new(nB.View, new[] { Width }, "norm") },
                 Outputs = new[] { new Tensor(lists.View, new[] { seq, Budget }, "lists") }, Pool = pool, InputNames = new[] { "q", "raw", "norm" }, Registry = registry,
                 Attributes = new Dictionary<string, object> { ["layer"] = 5L, ["ratio"] = (long)Ratio, ["budget"] = (long)Budget, ["epsilon"] = Eps, ["rope_base"] = Base, ["rotary_dim"] = (long)Rotary, ["past_len"] = (long)past },
             });
+        async Task Check(string what, MemoryBuffer1D<float, Stride1D.Dense> lists, int past, int seq)
+        {
             await accelerator.SynchronizeAsync();
             var got = await lists.CopyToHostAsync<float>(0, seq * Budget);
             bool written = BlockSelectOperator.NeedsSelection(past + seq, Ratio, Budget);
@@ -138,6 +144,16 @@ public abstract partial class MLTestBase
                     if (state.StatePos != 22) throw new Exception($"the snapshot is at {state.StatePos}");
                     await Step("from the snapshot", 22, 1); await Step("from the snapshot", 23, 2); await Step("from the snapshot", 25, 30);
                 }
+            }
+            // a chat with a longer context on the same session: the key store is replaced while the work of the chat before is still queued
+            using (var chats = new RecurrentStateCache(accelerator) { MaxPositions = 64 })
+            using (var a = accelerator.Allocate1D(Enumerable.Repeat(-7f, T * Budget).ToArray()))
+            using (var b = accelerator.Allocate1D(Enumerable.Repeat(-7f, T * Budget).ToArray()))
+            using (var c = accelerator.Allocate1D(Enumerable.Repeat(-7f, T * Budget).ToArray()))
+            {
+                registry.RecurrentState = chats;
+                Launch(a, 0, T); chats.Reset(); chats.MaxPositions = 512; Launch(b, 0, T); chats.Reset(); chats.MaxPositions = 64; Launch(c, 0, T);
+                await Check("before the longer context", a, 0, T); await Check("with the longer context", b, 0, T); await Check("back to the shorter one", c, 0, T);
             }
             Console.WriteLine($"[BlockSelect] {T} positions, smallest gap at the cut {gap:E1}");
         }

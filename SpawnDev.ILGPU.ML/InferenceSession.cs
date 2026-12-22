@@ -3548,7 +3548,7 @@ public class InferenceSession : IDisposable, IDeviceSized
         if (hasShortConv)
             (_convStateCache ??= new Kernels.ShortConvStateCache(_accelerator, _registry.ShortConv)).Reset();
         else { _convStateCache?.Dispose(); _convStateCache = null; }
-        bool hasRecurrent = _recompileGraph?.Nodes.Any(n => n.OpType is "GatedDeltaNet" or "PLEConv") ?? false;
+        bool hasRecurrent = _recompileGraph?.Nodes.Any(n => n.OpType is "GatedDeltaNet" or "PLEConv" or "BlockSelect") ?? false;
         if (hasRecurrent) { (_recurrentState ??= new Kernels.RecurrentStateCache(_accelerator)).Reset(); _recurrentState.MaxPositions = cache.MaxSeqLen; }
         else { _recurrentState?.Dispose(); _recurrentState = null; }
     }
