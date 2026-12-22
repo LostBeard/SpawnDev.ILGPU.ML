@@ -87,6 +87,24 @@ policy starts warm. One trace of one prompt, and prompt text, not generated text
   Walking 40 blocks in order through an LRU smaller than one pass evicts exactly what the next chunk needs first, so prefill
   keeps the resident set and streams the rest through a small ring of slots.
 
+## Hiding the uploads (2026-12-22, `sim_expert_prefetch.py`, same trace)
+
+What the device waits for uploads in a token, 2,925 slots (6 GB), 267 us an upload, 280 us for a block's MoE, 850 us between two routings:
+
+| | misses that wait | idle a token |
+|---|---|---|
+| today: a miss stops the stream | 46.1 | 12.3 ms |
+| the experts that are there run first, the missing ones are uploaded meanwhile (second stream) | 46.1 | 6.8 ms |
+| + load ahead what usually follows block l's picks in block l + 1 (2 a block) | 40.4, 19 uploads unused | 5.5 ms |
+| + load ahead with perfect knowledge (3 a block) | 4.2 | 0.6 ms |
+
+- **Block l's routing hardly predicts block l + 1's**: of what it loads ahead 22 % is used, of what the token before suggests 12 %. The experts that follow often are on the device already; the misses are
+  the rare ones. Not worth the second policy for 1.2 ms.
+- **First: overlap within the block**, 5.5 ms a token. An upload on a second stream is safe right after the routing readback: every kernel queued before it has finished, and the slots
+  given away are not this block's.
+- **Then, if the full run confirms it: the next block's router on this block's MoE input**, read back with this block's logits. The gap to perfect knowledge is up to 6 ms. Needs the MoE inputs of
+  all blocks from a decode run (Lore adds a hook before the full run).
+
 ## The alternative to measure against: compute misses on the CPU
 
 llama.cpp (and the yardstick) never uploads experts: it runs them on the CPU where they sit. For one token, an
