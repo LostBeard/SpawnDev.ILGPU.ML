@@ -133,7 +133,8 @@ if (args.Length >= 3 && args[0] == "GGUFTOP")
 //     [profile = where a decode step goes, instead of the comparison; with prefill = where the file's last prompt goes, or with text=<file>:<n> that text's first n tokens; and with moe = by the parts of
 //     each MoE block, CUDA: what the device computes, waits for uploads, or waits for the host] [profile ab=<Class>.<Field> = a public static bool of the library, off against on, in turns]
 //     [dump=<path prefix>: the logits after each prompt and after its last fed token as raw fp32, <prefix><case name>.prompt|last.f32, for a comparison over the whole vocabulary]
-//     [trace=<path prefix>: of every decoded token the input of each MoE block, <prefix>moe-inputs.npy fp16 [tokens, blocks, n_embd], and its experts, <prefix>experts.npy int16 [tokens, blocks, k]]
+//     [trace=<path prefix>: of every decoded token the input of each MoE block, <prefix>moe-inputs.npy fp16 [tokens, blocks, n_embd], and its experts, <prefix>experts.npy int16 [tokens, blocks, k];
+//      and the experts of the prompts' tokens, <prefix>prompt-experts.npy, the same shape, all prompts one after another; a prompt or a last part of ONE token counts as decoded]
 //     [chunk=<tokens>: a longer prompt runs in parts of that many; without it as the library chooses]
 //     [cache=<MB> of device memory for the experts of a mixture-of-experts model; without it the library chooses]
 if (args.Length >= 3 && args[0] == "GGUFFORCED")
@@ -166,11 +167,12 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
         int context = Math.Max(1024, (Math.Max(longest, textTokens) + 1023) / 1024 * 1024);
         using var session = await InferenceSession.CreateFromGGUFFileAsync(acc, args[1], expertCacheBytes: expertBytes, lastPositionLogits: !self, contextTokens: context, kvPrecision: precision);
         if (args.FirstOrDefault(a => a.StartsWith("chunk=")) is string parts) session.PromptChunk = int.Parse(parts[6..]);
-        long hits = 0, misses = 0;
+        long hits = 0, misses = 0, sent = 0, sentUsed = 0, uploaded = 0;
         string Experts()   // hits and misses since the last call
         {
             if (session.Experts is not { } e) return "";
-            var t = $", experts {e.Hits - hits:N0} hits {e.Misses - misses:N0} misses"; hits = e.Hits; misses = e.Misses;
+            var t = $", experts {e.Hits - hits:N0} hits {e.Misses - misses:N0} misses, {e.SentAhead - sent:N0} sent ahead {e.SentAheadUsed - sentUsed:N0} of them used, {(e.UploadedBytes - uploaded) / 1e9:F1} GB uploaded";
+            hits = e.Hits; misses = e.Misses; sent = e.SentAhead; sentUsed = e.SentAheadUsed; uploaded = e.UploadedBytes;
             return t;
         }
         Console.WriteLine($"# load {sw.Elapsed.TotalSeconds:F1} s, peak {await Peak()}");
@@ -244,7 +246,7 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
                 {
                     var marks = new List<(string Name, int Block, long Host, ProfilingMarker At)>();
                     void Mark(string name, int block) => marks.Add((name, block, System.Diagnostics.Stopwatch.GetTimestamp(), acc.DefaultStream.AddProfilingMarker()));
-                    long uploaded = store.UploadedBytes, missed = store.Misses, ahead = store.SentAhead;
+                    Experts();
                     SpawnDev.ILGPU.ML.Kernels.ExpertStore.Mark = Mark;
                     Mark("start", -1);
                     try { await One(); Mark("end", -1); } finally { SpawnDev.ILGPU.ML.Kernels.ExpertStore.Mark = null; }
@@ -260,7 +262,7 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
                         var (d, h, n) = sums.GetValueOrDefault(What(i));
                         sums[What(i)] = (d + marks[i + 1].At.MeasureFrom(marks[i].At).TotalMilliseconds, h + System.Diagnostics.Stopwatch.GetElapsedTime(marks[i].Host, marks[i + 1].Host).TotalMilliseconds, n + 1);
                     }
-                    Console.WriteLine($"\n=== prompt of {promptIds.Length} tokens, {marks[^1].At.MeasureFrom(marks[0].At).TotalSeconds:F2} s; {store.Slots} slots, {store.Misses - missed:N0} misses, {store.SentAhead - ahead:N0} sent ahead, {(store.UploadedBytes - uploaded) / 1e9:F1} GB uploaded");
+                    Console.WriteLine($"\n=== prompt of {promptIds.Length} tokens, {marks[^1].At.MeasureFrom(marks[0].At).TotalSeconds:F2} s; {store.Slots} slots{Experts()}");
                     foreach (var (what, (d, h, n)) in sums.OrderByDescending(s => s.Value.Device)) Console.WriteLine($"  {what,-36} device {d,8:F0} ms   host {h,8:F0} ms   n={n}");
                     foreach (var m in marks) m.At.Dispose();
                 }
@@ -301,10 +303,17 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
             return 0;
         }
         string? trace = args.FirstOrDefault(a => a.StartsWith("trace="))?[6..]; var moeInputs = new List<System.Half[]>(); var moeExperts = new List<short[]>();
+        var promptRuns = new Dictionary<string, List<short[]>>();   // by block (its router's name), one row a token: the parts of a long prompt take turns, but each block sees them in order
         if (trace != null)
-            SpawnDev.ILGPU.ML.Operators.MoEOperator.Trace = (x, rows, n, experts) =>
+            SpawnDev.ILGPU.ML.Operators.MoEOperator.Trace = (router, x, rows, n, experts) =>
             {
-                if (rows != 1) return;   // decoded tokens, not the prompts
+                if (rows != 1)
+                {
+                    if (!promptRuns.TryGetValue(router, out var own)) promptRuns[router] = own = new();
+                    int k = experts.Length / rows;
+                    for (int t = 0; t < rows; t++) own.Add(System.Array.ConvertAll(experts[(t * k)..((t + 1) * k)], e => (short)e));
+                    return;
+                }
                 var host = new float[n]; x.SubView(0, n).CopyToCPU(host);
                 moeInputs.Add(System.Array.ConvertAll(host, v => (System.Half)v)); moeExperts.Add(System.Array.ConvertAll(experts, e => (short)e));
             };
@@ -346,7 +355,7 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
             worst = Math.Max(worst, diff);
             var sorted = times.Skip(2).OrderBy(t => t).ToArray();   // the first steps compile
             Console.WriteLine($"{c.GetProperty("name").GetString()}: {same} of {tokens.Length} top tokens equal, largest log-probability difference {diff:F3} (step {worstAt}); prefill {prompt.Length} tokens {prefillMs:F0} ms (peak {prefillPeak}), "
-                + $"decode median {(sorted.Length > 0 ? sorted[sorted.Length / 2] : 0):F0} ms a token (peak {await Peak()}{Experts()})" + (flips.Count > 0 ? "\n    " + string.Join("\n    ", flips.Take(8)) : ""));
+                + $"decode median {(sorted.Length > 0 ? sorted[sorted.Length / 2] : 0):F1} ms a token, mean {(sorted.Length > 0 ? sorted.Average() : 0):F1} (peak {await Peak()}{Experts()})" + (flips.Count > 0 ? "\n    " + string.Join("\n    ", flips.Take(8)) : ""));
             if (self)   // the same tokens in one pass without the decode state: every step's logits must equal that pass (which is checked against the numpy reference)
             {
                 session.DisableGGUFDecode();
@@ -377,6 +386,13 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
             int blocks = Enumerable.Range(0, (int)(gguf.GetMetadataInt($"{gguf.Architecture}.block_count") - gguf.GetMetadataInt($"{gguf.Architecture}.nextn_predict_layers"))).Count(l => gguf.Tensors.Any(t => t.Name == $"blk.{l}.ffn_gate_exps.weight"));
             if (moeInputs.Count == 0 || moeInputs.Count % blocks != 0) throw new Exception($"trace: {moeInputs.Count} MoE runs for {blocks} blocks");
             Npy(trace + "moe-inputs.npy", "<f2", moeInputs, blocks); Npy(trace + "experts.npy", "<i2", moeExperts, blocks);
+            if (promptRuns.Count > 0)
+            {
+                var own = promptRuns.Values.ToArray();   // in the order the blocks first ran
+                if (own.Length != blocks || own.Any(r => r.Count != own[0].Count)) throw new Exception($"trace: prompt tokens by block {string.Join(", ", own.Select(r => r.Count))}, {blocks} blocks");
+                Npy(trace + "prompt-experts.npy", "<i2", Enumerable.Range(0, own[0].Count).SelectMany(t => own.Select(r => r[t])).ToList(), blocks);
+                Console.WriteLine($"trace: prompts of {own[0].Count} tokens in {trace}prompt-experts.npy");
+            }
             Console.WriteLine($"trace: {moeInputs.Count / blocks} tokens x {blocks} MoE blocks in {trace}moe-inputs.npy and {trace}experts.npy");
         }
         Console.WriteLine($"TOTAL: {agree} of {all} equal; with a lead of 0.5 or more {clearAgree} of {clear}; largest log-probability difference {worst:F3}");
