@@ -122,8 +122,55 @@ public sealed class GatedDeltaNetOps : IDisposable
     {
         _l2 ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<int, Stride1D.Dense>>(L2Impl);
+        if (D <= HeadGroup && HyperConnectionKernels.UseGroups(_accelerator))
+        {
+            _l2Group ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, int>(L2GroupImpl);
+            _l2Group(new KernelConfig(rows, HeadGroup), x, D);
+            return;
+        }
         var p = new[] { D };
         _l2(rows, x, Params.Get(p));   // one thread per (seq*H) head vector
+    }
+
+    // GPU backends: a group per head vector instead of a thread (one decoded token has 16 or 32 of them: 16 threads over 128 values took 35 us on an RTX 2060)
+    private const int HeadGroup = 128;
+    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, int>? _l2Group;
+    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _grmsGroup;
+
+    private static float HeadSum(float part, int tid)
+    {
+        var sh = SharedMemory.Allocate<float>(HeadGroup);
+        sh[tid] = part;
+        Group.Barrier();
+        for (int stride = HeadGroup / 2; stride > 0; stride >>= 1)
+        {
+            if (tid < stride) sh[tid] += sh[tid + stride];
+            Group.Barrier();
+        }
+        return sh[0];
+    }
+
+    private static void L2GroupImpl(ArrayView1D<float, Stride1D.Dense> x, int D)
+    {
+        int tid = Group.IdxX, at = Grid.IdxX * D + tid;
+        float v = 0f;
+        if (tid < D) v = x[at];
+        float inv = 1f / MathF.Sqrt(HeadSum(v * v, tid) + 1e-6f);
+        if (tid < D) x[at] = v * inv;
+    }
+
+    private static void GrmsGroupImpl(ArrayView1D<float, Stride1D.Dense> scan, ArrayView1D<float, Stride1D.Dense> normW, ArrayView1D<float, Stride1D.Dense> z, ArrayView1D<float, Stride1D.Dense> outp, int D, int sigmoid)
+    {
+        int tid = Group.IdxX, at = Grid.IdxX * D + tid;
+        float v = 0f;
+        if (tid < D) v = scan[at];
+        float inv = 1f / MathF.Sqrt(HeadSum(v * v, tid) / D + 1e-6f);
+        if (tid < D)
+        {
+            float g = z[at];
+            float gate = (sigmoid != 0 ? 1f : g) / (1f + MathF.Exp(-g));
+            outp[at] = v * inv * normW[tid] * gate;
+        }
     }
 
     private static void L2Impl(Index1D idx, ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<int, Stride1D.Dense> p)
@@ -148,6 +195,12 @@ public sealed class GatedDeltaNetOps : IDisposable
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GrmsImpl);
         // p[1]: the output gate. 0 = silu(z) (Qwen3-Next / qwen35), 1 = sigmoid(z) (Qwen4 / qwen4exp: llama.cpp
         // qwen4exp.cpp build_norm_gated, "the one numerical difference from Qwen3.5's GDN").
+        if (D <= HeadGroup && HyperConnectionKernels.UseGroups(_accelerator))
+        {
+            _grmsGroup ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(GrmsGroupImpl);
+            _grmsGroup(new KernelConfig(rows, HeadGroup), scan, normW, z, outp, D, sigmoidGate ? 1 : 0);
+            return;
+        }
         var p = new[] { D, sigmoidGate ? 1 : 0 };
         _grms(rows, scan, normW, z, outp, Params.Get(p));   // one thread per (seq*numVHeads) head vector
     }

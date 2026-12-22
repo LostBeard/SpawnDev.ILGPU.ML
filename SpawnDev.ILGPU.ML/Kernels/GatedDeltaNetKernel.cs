@@ -43,6 +43,8 @@ public sealed class GatedDeltaNetKernel : IDisposable
         ArrayView1D<float, Stride1D.Dense>,   // state [numVHeads, headVDim, headKDim]  (persists)
         int, int, int, int, int>? _kernel;   // seq, numKHeads, headKDim, numVHeads, headVDim: scalars. A tenth view made 11 storage bindings on WebGPU; an Apple GPU binds 10.
 
+    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>? _groupKernel;
+
     public GatedDeltaNetKernel(Accelerator accelerator) => _accelerator = accelerator;
 
     /// <summary>Run the delta-rule scan. q/k must be L2-normed per head already. The per-head gates are folded
@@ -61,6 +63,12 @@ public sealed class GatedDeltaNetKernel : IDisposable
         ArrayView1D<float, Stride1D.Dense> state,
         int seq, int numKHeads, int headKDim, int numVHeads, int headVDim)
     {
+        if (headKDim <= ScanGroup && HyperConnectionKernels.UseGroups(_accelerator))
+        {
+            _groupKernel ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>(ScanGroupImpl);
+            _groupKernel(new KernelConfig(numVHeads * headVDim, ScanGroup), q, k, v, a, b, ssmA, ssmDt, outp, state, seq, numKHeads, headKDim, numVHeads, headVDim);
+            return;
+        }
         _kernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
@@ -69,6 +77,58 @@ public sealed class GatedDeltaNetKernel : IDisposable
             ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>(ScanImpl);
 
         _kernel(numVHeads * headVDim, q, k, v, a, b, ssmA, ssmDt, outp, state, seq, numKHeads, headKDim, numVHeads, headVDim);
+    }
+
+    private const int ScanGroup = 128;
+
+    /// <summary>
+    /// The same recurrence for GPU backends: a group per state row S[hv][vd], a thread per column k, so a row stays in registers from the first token to the last
+    /// and the state is read once and written once a call. <see cref="ScanImpl"/> walks it four times a token: on an RTX 2060, 32 heads of 128 x 128, 0.51 ms for
+    /// one token and 224 ms a block for a 512-token prompt (measured 2026-12-22).
+    /// One reduction a token gives all it needs, with S' = g S: kv = S'k, sq = S'q, kq = k q; delta = (v - kv) beta; out = (S' + delta k) q = sq + delta kq.
+    /// </summary>
+    private static void ScanGroupImpl(ArrayView1D<float, Stride1D.Dense> q, ArrayView1D<float, Stride1D.Dense> k, ArrayView1D<float, Stride1D.Dense> v,
+        ArrayView1D<float, Stride1D.Dense> a, ArrayView1D<float, Stride1D.Dense> b, ArrayView1D<float, Stride1D.Dense> ssmA,
+        ArrayView1D<float, Stride1D.Dense> ssmDt, ArrayView1D<float, Stride1D.Dense> outp, ArrayView1D<float, Stride1D.Dense> state,
+        int seq, int numKHeads, int headKDim, int numVHeads, int headVDim)
+    {
+        int row = Grid.IdxX, tid = Group.IdxX;
+        int hv = row / headVDim, vd = row % headVDim, kh = hv % numKHeads;
+        float aCoeff = ssmA[hv], dtBias = ssmDt[hv], qScale = 1f / MathF.Sqrt(headKDim);
+        float s = 0f;
+        if (tid < headKDim) s = state[row * headKDim + tid];
+        var sh = SharedMemory.Allocate<float>(3 * ScanGroup);
+        for (int t = 0; t < seq; t++)
+        {
+            float ax = a[t * numVHeads + hv] + dtBias;
+            float sp = ax > 20f ? ax : MathF.Log(1f + MathF.Exp(ax));
+            float beta = 1f / (1f + MathF.Exp(-b[t * numVHeads + hv]));
+            float kt = 0f, qt = 0f;
+            if (tid < headKDim)
+            {
+                int at = (t * numKHeads + kh) * headKDim + tid;
+                kt = k[at]; qt = q[at];
+            }
+            s *= MathF.Exp(aCoeff * sp);
+            sh[tid] = s * kt; sh[ScanGroup + tid] = s * qt; sh[2 * ScanGroup + tid] = kt * qt;
+            Group.Barrier();
+            for (int stride = ScanGroup / 2; stride > 0; stride >>= 1)
+            {
+                if (tid < stride)
+                {
+                    sh[tid] += sh[tid + stride];
+                    sh[ScanGroup + tid] += sh[ScanGroup + tid + stride];
+                    sh[2 * ScanGroup + tid] += sh[2 * ScanGroup + tid + stride];
+                }
+                Group.Barrier();
+            }
+            int vAt = (t * numVHeads + hv) * headVDim + vd;
+            float delta = (v[vAt] - sh[0]) * beta;
+            if (tid == 0) outp[vAt] = float.MultiplyAddEstimate(delta, sh[2 * ScanGroup], sh[ScanGroup]) * qScale;
+            s = float.MultiplyAddEstimate(kt, delta, s);
+            Group.Barrier();   // the sums are read: the next token may overwrite them
+        }
+        if (tid < headKDim) state[row * headKDim + tid] = s;
     }
 
     private static void ScanImpl(Index1D idx,

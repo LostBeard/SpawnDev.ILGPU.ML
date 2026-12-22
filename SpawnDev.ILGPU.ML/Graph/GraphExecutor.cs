@@ -941,6 +941,10 @@ public class GraphExecutor : IDisposable
     /// </summary>
     public static Dictionary<string, double>? CapturedNodeTimingsMs { get; set; }
 
+    /// <summary>With <see cref="CapturedNodeTimingsMs"/>: when each node's Execute ended (<see cref="System.Diagnostics.Stopwatch.GetTimestamp"/>), same keys. A node
+    /// that waits for the device anyway (a readback, as MoE's routing) marks how far the device is: the real time between two of them, with no wait added.</summary>
+    public static Dictionary<string, long>? CapturedNodeEnds { get; set; }
+
     /// <summary>
     /// DIAGNOSTIC: when true, calls await accelerator.SynchronizeAsync() after EVERY
     /// node's Execute. Without this, async-dispatch backends (Wasm worker pool, WebGPU
@@ -5358,6 +5362,7 @@ public class GraphExecutor : IDisposable
                     // Match CapturedOutputs key format (nodeIdx is pre-increment here, same
                     // as where CapturedOutputs is written downstream).
                     CapturedNodeTimingsMs[$"{nodeIdx:D3}_{node.OpType}_{node.OutputNames[0]}"] = sw.Elapsed.TotalMilliseconds;
+                    if (CapturedNodeEnds != null) CapturedNodeEnds[$"{nodeIdx:D3}_{node.OpType}_{node.OutputNames[0]}"] = System.Diagnostics.Stopwatch.GetTimestamp();
                 }
             }
             catch (Exception ex)

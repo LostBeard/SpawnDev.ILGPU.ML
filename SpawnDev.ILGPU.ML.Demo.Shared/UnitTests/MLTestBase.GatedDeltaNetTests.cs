@@ -12,13 +12,28 @@ public abstract partial class MLTestBase
     /// heads (they tile). It had no test; its parameters became scalars on 2026-12-16 (as a view they made 11 storage bindings on WebGPU, an Apple GPU binds 10).
     /// </summary>
     [TestMethod(Timeout = 60000)]
-    public async Task GatedDeltaNet_Scan_MatchesHost() => await RunTest(async accelerator =>
+    public async Task GatedDeltaNet_Scan_MatchesHost() => await GdnScanMatchesHost(T: 6, KH: 2, KD: 5, VH: 4, VD: 3, tolerance: 1e-5);
+
+    /// <summary>The scan at the size of Qwen3-Next / Qwen4 (32 heads of 128 x 128, 16 key heads), for a decode step and for a prompt.</summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task GatedDeltaNet_Scan_RealDims_MatchesHost()
+    {
+        await GdnScanMatchesHost(T: 1, KH: 16, KD: 128, VH: 32, VD: 128, tolerance: 1e-5);
+        await GdnScanMatchesHost(T: 9, KH: 16, KD: 128, VH: 32, VD: 128, tolerance: 1e-5);
+    }
+
+    private async Task GdnScanMatchesHost(int T, int KH, int KD, int VH, int VD, double tolerance) => await RunTest(async accelerator =>
     {
         RequireAtomicsAndScatter(accelerator);   // each thread writes its column of the state
-        const int T = 6, KH = 2, KD = 5, VH = 4, VD = 3;
         var rnd = new Random(11);
         float[] R(int n, double s, double at = 0) => Enumerable.Range(0, n).Select(_ => (float)(at + (rnd.NextDouble() * 2 - 1) * s)).ToArray();
         var q = R(T * KH * KD, 0.5); var k = R(T * KH * KD, 0.5); var v = R(T * VH * VD, 1); var a = R(T * VH, 1); var b = R(T * VH, 1);
+        foreach (var x in new[] { q, k })   // the operator hands them over L2-normalised per head; without that the recurrence diverges
+            for (int h = 0; h < T * KH; h++)
+            {
+                double norm = 0; for (int j = 0; j < KD; j++) norm += (double)x[h * KD + j] * x[h * KD + j];
+                for (int j = 0; j < KD; j++) x[h * KD + j] = (float)(x[h * KD + j] / Math.Sqrt(norm));
+            }
         var ssmA = R(VH, 0.2, -0.5); var ssmDt = R(VH, 0.3);   // ssm_a is stored as -exp(A_log): negative
         var s0 = R(VH * VD * KD, 0.3);                         // a carried-over state, not zero
 
@@ -48,7 +63,7 @@ public abstract partial class MLTestBase
         foreach (var (name, got, want) in new[] { ("output", await o1.CopyToHostAsync<float>(0, expected.Length), expected), ("state", await st.CopyToHostAsync<float>(0, state.Length), state) })
         {
             int i = Enumerable.Range(0, want.Length).MaxBy(n => Math.Abs(got[n] - want[n]));
-            if (!(Math.Abs(got[i] - want[i]) <= 1e-5)) throw new Exception($"GatedDeltaNet {name}[{i}] is {got[i]:G7}, the host gives {want[i]:G7}");
+            if (!(Math.Abs(got[i] - want[i]) <= tolerance)) throw new Exception($"GatedDeltaNet {T} x {VH} x {VD} x {KD} {name}[{i}] is {got[i]:G7}, the host gives {want[i]:G7}");
         }
     });
 }

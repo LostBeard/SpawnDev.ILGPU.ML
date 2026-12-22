@@ -197,15 +197,21 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
             Console.WriteLine($"baseline: median of 20 steps {await Median(20):F1} ms{Experts()}");
             foreach (bool sync in new[] { false, true })
             {
-                var perNode = new Dictionary<string, List<double>>(); var step = new List<double>();
+                var perNode = new Dictionary<string, List<double>>(); var marks = new Dictionary<string, List<double>>(); var step = new List<double>();
                 SpawnDev.ILGPU.ML.Graph.GraphExecutor.PerOpSync = sync;
                 for (int i = 0; i < 9; i++)
                 {
-                    SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeTimingsMs = new();
+                    SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeTimingsMs = new(); SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeEnds = new();
+                    long from = System.Diagnostics.Stopwatch.GetTimestamp();
                     sw.Restart(); await Step(new[] { Next() }); step.Add(sw.Elapsed.TotalMilliseconds);
                     foreach (var (k, ms) in SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeTimingsMs!) (perNode.TryGetValue(k, out var l) ? l : perNode[k] = new()).Add(ms);
+                    // the step cut at the nodes that wait for the device by themselves (MoE's routing readback): the real time of each stretch
+                    void Mark(string name, double ms) => (marks.TryGetValue(name, out var l) ? l : marks[name] = new()).Add(ms);
+                    foreach (var (k, at) in SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeEnds!.Where(k => k.Key.Contains("_MoE_")).OrderBy(k => k.Value))
+                    { Mark("to the end of " + k, System.Diagnostics.Stopwatch.GetElapsedTime(from, at).TotalMilliseconds); from = at; }
+                    Mark("the rest: head, last wait, logits copy", System.Diagnostics.Stopwatch.GetElapsedTime(from).TotalMilliseconds);
                 }
-                SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeTimingsMs = null; SpawnDev.ILGPU.ML.Graph.GraphExecutor.PerOpSync = false;
+                SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeTimingsMs = null; SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeEnds = null; SpawnDev.ILGPU.ML.Graph.GraphExecutor.PerOpSync = false;
                 var node = perNode.ToDictionary(k => k.Key, k => k.Value.Order().ElementAt(k.Value.Count / 2));
                 double sum = node.Values.Sum();
                 string Op(string k) => k.Split('_', 3) is { Length: >= 2 } a ? a[1] : k;
@@ -215,6 +221,7 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
                     Console.WriteLine($"  {g.Key,-22} {g.Sum(k => k.Value),7:F2} ms  n={g.Count(),3}  {100 * g.Sum(k => k.Value) / sum,5:F1} %   by block: {string.Join("  ", g.GroupBy(k => Block(k.Key)).OrderBy(b => b.Key).Select(b => $"{b.Key} {b.Sum(k => k.Value):F2}"))}");
                 Console.WriteLine("  sums: " + string.Join(", ", node.GroupBy(k => Block(k.Key)).OrderBy(b => b.Key).Select(b => $"{b.Key} {b.Sum(k => k.Value):F2} ms in {b.Count()} nodes")));
                 Console.WriteLine("  outside the blocks: " + string.Join(", ", node.Where(k => Block(k.Key) == "outside").OrderByDescending(k => k.Value).Select(k => $"{k.Key} {k.Value:F2}")));
+                if (!sync) Console.WriteLine("  timeline: " + string.Join(", ", marks.Select(m => $"{m.Key} {m.Value.Order().ElementAt(m.Value.Count / 2):F2} ms")));
                 Console.WriteLine("  ten largest: " + string.Join(", ", node.OrderByDescending(k => k.Value).Take(10).Select(k => $"{k.Key} {k.Value:F2}")));
             }
             Console.WriteLine($"\nbaseline again: median of 20 steps {await Median(20):F1} ms{Experts()}");
