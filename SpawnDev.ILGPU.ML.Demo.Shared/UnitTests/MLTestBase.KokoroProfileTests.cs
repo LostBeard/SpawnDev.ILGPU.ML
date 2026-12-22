@@ -30,6 +30,7 @@ public abstract partial class MLTestBase
         using (pipeline)
         {
             await pipeline.SpeakTokensAsync(KokoroShorterTokens, voice);   // compiles
+            Console.WriteLine($"[KokoroResidency] memory after the compile sentence: {ResidencyMemory(accelerator)}");
             var plain = System.Diagnostics.Stopwatch.StartNew();
             var audio = await pipeline.SpeakTokensAsync(KokoroShorterTokens, voice);
             plain.Stop();
@@ -45,7 +46,11 @@ public abstract partial class MLTestBase
                     foreach (bool on in new[] { false, true, false, true })
                     {
                         global::SpawnDev.ILGPU.Wasm.WasmAccelerator.KeepBuffersResident = on;
-                        for (int s = 0; s < 5; s++) await pipeline.SpeakTokensAsync(KokoroShorterTokens, voice);   // settles
+                        for (int s = 0; s < 5; s++)   // settles; the memory line shows when the pages grow (Data, 12-21: held ranges creeping to the 1 GB cap)
+                        {
+                            await pipeline.SpeakTokensAsync(KokoroShorterTokens, voice);
+                            Console.WriteLine($"[KokoroResidency] {(on ? "on" : "off")} settle {s + 1}/5 memory: {ResidencyMemory(accelerator)}");
+                        }
                         var wasm = (global::SpawnDev.ILGPU.Wasm.WasmAccelerator)accelerator;
                         for (int m = 1; m <= 3; m++)
                         {
@@ -94,4 +99,11 @@ public abstract partial class MLTestBase
     // the browser publish trims a property nothing names: keep WasmAccelerator's public ones for this reflection read
     [System.Diagnostics.CodeAnalysis.DynamicDependency(System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes.PublicProperties, typeof(global::SpawnDev.ILGPU.Wasm.WasmAccelerator))]
     private static string Residency(object accelerator) => accelerator.GetType().GetProperty("ResidencyDiagnostic")?.GetValue(accelerator) as string ?? "(no counters in this ILGPU)";
+
+    /// <summary>Only the memory part of <see cref="Residency"/>: "pages N (M MB), grows G" (empty if this ILGPU prints none).</summary>
+    private static string ResidencyMemory(object accelerator)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(Residency(accelerator), @"pages \d+ \(\d+ MB\), grows \d+");
+        return m.Success ? m.Value : "(no memory counters)";
+    }
 }
