@@ -128,7 +128,7 @@ if (args.Length >= 3 && args[0] == "GGUFTOP")
 // position our top token and the log-probability of llama.cpp's token are compared. llama.cpp quantizes activations, so a small lead may flip; a clear one may not.
 // Also: prefill and per-token times, and the card's peak memory in each phase (nvidia-smi, all processes, every 100 ms).
 //   dotnet run --project SpawnDev.ILGPU.ML.DemoConsole -c Release -- GGUFFORCED <model.gguf> <greedy.json> [CUDA|CPU] [f32|bf16 = the K/V store] [self = also against one pass without the decode state]
-//     [profile = where a decode step goes, instead of the comparison]
+//     [profile = where a decode step goes, instead of the comparison; with prefill = where the file's last prompt goes] [profile ab=<Class>.<Field> = a public static bool of the library, off against on, in turns]
 //     [cache=<MB> of device memory for the experts of a mixture-of-experts model; without it the library chooses]
 if (args.Length >= 3 && args[0] == "GGUFFORCED")
 {
@@ -169,54 +169,83 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
         using var kv = new SpawnDev.ILGPU.ML.Kernels.GGUFDecodeKVCache(acc, kvHeads, headDims, maxSeqLen: 1024, precision: precision);
         session.EnableGGUFDecode(kv);
         var tok = SpawnDev.ILGPU.ML.Preprocessing.SentencePieceTokenizer.FromGGUF(gguf)!;
+        long ranAt = 0, waitedAt = 0;   // when the last step's run returned, and when the device was done with it
         async Task<float[]> Step(int[] ids)
         {
             using var input = acc.Allocate1D(ids.Select(i => (float)i).ToArray());
             var o = await session.RunDecodeStepAsync(new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(input.View, new[] { 1, ids.Length }, "input_ids") });
+            ranAt = System.Diagnostics.Stopwatch.GetTimestamp();
             var logits = o.TryGetValue("logits", out var l) ? l : o.Values.First();
             int vocab = logits.Shape[^1], rows = logits.ElementCount / vocab;   // a decode-mode run may return only the last row
             using var last = acc.Allocate1D<float>(vocab);
             last.View.CopyFrom(logits.Data.SubView((rows - 1L) * vocab, vocab));
             acc.Synchronize();
+            waitedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             return last.GetAsArray1D();
         }
         if (args.Contains("profile"))   // where a decode step goes: by op type, by block, and the nodes outside the blocks (what does not grow with the block count)
         {
-            var c = JsonDocument.Parse(File.ReadAllText(args[2])).RootElement[0];
+            bool prefill = args.Contains("prefill");   // the prompt of the file's last entry, from an empty state every time, instead of one token
+            var cases = JsonDocument.Parse(File.ReadAllText(args[2])).RootElement;
+            var c = cases[prefill ? cases.GetArrayLength() - 1 : 0];
+            var promptIds = c.GetProperty("prompt").EnumerateArray().Select(v => v.GetInt32()).ToArray();
             var feed = new Queue<int>(c.GetProperty("tokens").EnumerateArray().Select(v => v.GetInt32()));
             int Next() { int t = feed.Dequeue(); feed.Enqueue(t); return t; }
-            await Step(c.GetProperty("prompt").EnumerateArray().Select(v => v.GetInt32()).ToArray());
-            for (int i = 0; i < 10; i++) await Step(new[] { Next() });
+            Task<float[]> One() { if (!prefill) return Step(new[] { Next() }); session.ResetGGUFDecode(); return Step(promptIds); }
+            int few = prefill ? 5 : 20;
+            await Step(promptIds);
+            for (int i = 0; i < few / 2; i++) await One();
             async Task<double> Median(int n)
             {
                 var ms = new List<double>();
-                for (int i = 0; i < n; i++) { sw.Restart(); await Step(new[] { Next() }); ms.Add(sw.Elapsed.TotalMilliseconds); }
+                for (int i = 0; i < n; i++) { sw.Restart(); await One(); ms.Add(sw.Elapsed.TotalMilliseconds); }
                 return ms.Order().ElementAt(n / 2);
             }
             Experts();
-            Console.WriteLine($"baseline: median of 20 steps {await Median(20):F1} ms{Experts()}");
+            Console.WriteLine($"{(prefill ? $"prefill of {promptIds.Length} tokens" : "decode steps")}, baseline: median of {few} {await Median(few):F1} ms{Experts()}");
+            if (args.FirstOrDefault(a => a.StartsWith("ab=")) is string ab)   // one switch on and off in turns inside one process: separate runs differ by more than a kernel saves
+            {
+                var flag = typeof(InferenceSession).Assembly.GetTypes().Where(t => t.Name == ab[3..].Split('.')[0]).Select(t => t.GetField(ab[3..].Split('.')[1])).FirstOrDefault(f => f is { IsStatic: true } && f.FieldType == typeof(bool))
+                    ?? throw new ArgumentException($"{ab}: no public static bool of that name (ab=<Class>.<Field>)");
+                for (int round = 0; round < 3; round++)
+                {
+                    var t = new[] { new List<double>(), new List<double>() };
+                    for (int i = 0; i < (prefill ? 24 : 300); i++)
+                    {
+                        int on = (i >> 1) & 1;   // pairs of steps: the second of each pair is measured, so a switch never lands inside a measurement
+                        flag.SetValue(null, on == 1);
+                        long a0 = System.Diagnostics.Stopwatch.GetTimestamp(); await One();
+                        if ((i & 1) == 1) t[on].Add(System.Diagnostics.Stopwatch.GetElapsedTime(a0, waitedAt).TotalMilliseconds);
+                    }
+                    string Q(List<double> l) { var q = l.Order().ToArray(); return $"median {q[q.Length / 2]:F3} ms, quartiles {q[q.Length / 4]:F3} - {q[q.Length * 3 / 4]:F3}"; }
+                    Console.WriteLine($"round {round}: off {Q(t[0])};  on {Q(t[1])}");
+                }
+                return 0;
+            }
             foreach (bool sync in new[] { false, true })
             {
                 var perNode = new Dictionary<string, List<double>>(); var marks = new Dictionary<string, List<double>>(); var step = new List<double>();
                 SpawnDev.ILGPU.ML.Graph.GraphExecutor.PerOpSync = sync;
-                for (int i = 0; i < 9; i++)
+                for (int i = 0; i < (prefill ? 3 : 9); i++)
                 {
                     SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeTimingsMs = new(); SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeEnds = new();
                     long from = System.Diagnostics.Stopwatch.GetTimestamp();
-                    sw.Restart(); await Step(new[] { Next() }); step.Add(sw.Elapsed.TotalMilliseconds);
+                    sw.Restart(); await One(); step.Add(sw.Elapsed.TotalMilliseconds);
                     foreach (var (k, ms) in SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeTimingsMs!) (perNode.TryGetValue(k, out var l) ? l : perNode[k] = new()).Add(ms);
                     // the step cut at the nodes that wait for the device by themselves (MoE's routing readback): the real time of each stretch
                     void Mark(string name, double ms) => (marks.TryGetValue(name, out var l) ? l : marks[name] = new()).Add(ms);
                     foreach (var (k, at) in SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeEnds!.Where(k => k.Key.Contains("_MoE_")).OrderBy(k => k.Value))
                     { Mark("to the end of " + k, System.Diagnostics.Stopwatch.GetElapsedTime(from, at).TotalMilliseconds); from = at; }
-                    Mark("the rest: head, last wait, logits copy", System.Diagnostics.Stopwatch.GetElapsedTime(from).TotalMilliseconds);
+                    long end = System.Diagnostics.Stopwatch.GetTimestamp();
+                    foreach (var (name, at) in new[] { ("last node launched", SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeEnds!.Values.Max()), ("run returned", ranAt), ("device done", waitedAt), ("logits on the host (this tool's copy)", end) })
+                    { Mark(name, System.Diagnostics.Stopwatch.GetElapsedTime(from, at).TotalMilliseconds); from = at; }
                 }
                 SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeTimingsMs = null; SpawnDev.ILGPU.ML.Graph.GraphExecutor.CapturedNodeEnds = null; SpawnDev.ILGPU.ML.Graph.GraphExecutor.PerOpSync = false;
                 var node = perNode.ToDictionary(k => k.Key, k => k.Value.Order().ElementAt(k.Value.Count / 2));
                 double sum = node.Values.Sum();
                 string Op(string k) => k.Split('_', 3) is { Length: >= 2 } a ? a[1] : k;
                 string Block(string k) => System.Text.RegularExpressions.Regex.Match(k, @"bl(?:k[._]|ock_)(\d+)") is { Success: true } m ? "block " + m.Groups[1].Value : "outside";
-                Console.WriteLine($"\n=== {(sync ? "a wait after every node: device time per node, waits included" : "host time per node, no waits")}: step {step.Order().ElementAt(4):F1} ms, {node.Count} nodes {sum:F2} ms (medians of 9 steps){Experts()}");
+                Console.WriteLine($"\n=== {(sync ? "a wait after every node: device time per node, waits included" : "host time per node, no waits")}: step {step.Order().ElementAt(step.Count / 2):F1} ms, {node.Count} nodes {sum:F2} ms (medians of {step.Count}){Experts()}");
                 foreach (var g in node.GroupBy(k => Op(k.Key)).OrderByDescending(g => g.Sum(k => k.Value)))
                     Console.WriteLine($"  {g.Key,-22} {g.Sum(k => k.Value),7:F2} ms  n={g.Count(),3}  {100 * g.Sum(k => k.Value) / sum,5:F1} %   by block: {string.Join("  ", g.GroupBy(k => Block(k.Key)).OrderBy(b => b.Key).Select(b => $"{b.Key} {b.Sum(k => k.Value):F2}"))}");
                 Console.WriteLine("  sums: " + string.Join(", ", node.GroupBy(k => Block(k.Key)).OrderBy(b => b.Key).Select(b => $"{b.Key} {b.Sum(k => k.Value):F2} ms in {b.Count()} nodes")));
@@ -224,7 +253,7 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
                 if (!sync) Console.WriteLine("  timeline: " + string.Join(", ", marks.Select(m => $"{m.Key} {m.Value.Order().ElementAt(m.Value.Count / 2):F2} ms")));
                 Console.WriteLine("  ten largest: " + string.Join(", ", node.OrderByDescending(k => k.Value).Take(10).Select(k => $"{k.Key} {k.Value:F2}")));
             }
-            Console.WriteLine($"\nbaseline again: median of 20 steps {await Median(20):F1} ms{Experts()}");
+            Console.WriteLine($"\nbaseline again: median of {few} {await Median(few):F1} ms{Experts()}");
             return 0;
         }
         int clear = 0, clearAgree = 0, all = 0, agree = 0; double worst = 0;

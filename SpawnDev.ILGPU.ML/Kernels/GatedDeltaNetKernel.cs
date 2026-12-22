@@ -25,8 +25,7 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// state for a fresh prefill (it emerges holding the final state = the decode-start state); pass the carried
 /// state for a 1-token decode step. This is the recurrent analogue of ShortConvStateCache.
 ///
-/// NOTE: this first version reads/writes the state in global memory (2 passes over head_k_dim per token per
-/// thread). Correctness first; a shared/register-blocked tiling is the perf follow-up (Rule 4).
+/// GPU backends run <see cref="ScanGroupImpl"/> instead, which keeps the state in registers for the whole call.
 /// </summary>
 public sealed class GatedDeltaNetKernel : IDisposable
 {
@@ -66,7 +65,7 @@ public sealed class GatedDeltaNetKernel : IDisposable
         if (headKDim <= ScanGroup && HyperConnectionKernels.UseGroups(_accelerator))
         {
             _groupKernel ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>(ScanGroupImpl);
-            _groupKernel(new KernelConfig(numVHeads * headVDim, ScanGroup), q, k, v, a, b, ssmA, ssmDt, outp, state, seq, numKHeads, headKDim, numVHeads, headVDim);
+            _groupKernel(new KernelConfig(numVHeads * ((headVDim + ScanRows - 1) / ScanRows), ScanGroup), q, k, v, a, b, ssmA, ssmDt, outp, state, seq, numKHeads, headKDim, numVHeads, headVDim);
             return;
         }
         _kernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D,
@@ -79,56 +78,87 @@ public sealed class GatedDeltaNetKernel : IDisposable
         _kernel(numVHeads * headVDim, q, k, v, a, b, ssmA, ssmDt, outp, state, seq, numKHeads, headKDim, numVHeads, headVDim);
     }
 
-    private const int ScanGroup = 128;
+    private const int ScanGroup = 128, ScanRows = 4;
 
     /// <summary>
-    /// The same recurrence for GPU backends: a group per state row S[hv][vd], a thread per column k, so a row stays in registers from the first token to the last
-    /// and the state is read once and written once a call. <see cref="ScanImpl"/> walks it four times a token: on an RTX 2060, 32 heads of 128 x 128, 0.51 ms for
-    /// one token and 224 ms a block for a 512-token prompt (measured 2026-12-22).
+    /// The same recurrence for GPU backends: a group per <see cref="ScanRows"/> state rows S[hv][vd..], a thread per column k, so the rows stay in registers from
+    /// the first token to the last and the state is read once and written once a call. <see cref="ScanImpl"/> walks it four times a token.
     /// One reduction a token gives all it needs, with S' = g S: kv = S'k, sq = S'q, kq = k q; delta = (v - kv) beta; out = (S' + delta k) q = sq + delta kq.
+    /// Rows of one head share k, q and kq. The reduction is 128 -> 8 -> 1 per sum, all sums side by side: 4 barriers a token.
     /// </summary>
     private static void ScanGroupImpl(ArrayView1D<float, Stride1D.Dense> q, ArrayView1D<float, Stride1D.Dense> k, ArrayView1D<float, Stride1D.Dense> v,
         ArrayView1D<float, Stride1D.Dense> a, ArrayView1D<float, Stride1D.Dense> b, ArrayView1D<float, Stride1D.Dense> ssmA,
         ArrayView1D<float, Stride1D.Dense> ssmDt, ArrayView1D<float, Stride1D.Dense> outp, ArrayView1D<float, Stride1D.Dense> state,
         int seq, int numKHeads, int headKDim, int numVHeads, int headVDim)
     {
-        int row = Grid.IdxX, tid = Group.IdxX;
-        int hv = row / headVDim, vd = row % headVDim, kh = hv % numKHeads;
+        const int G = ScanGroup, Sums = 2 * ScanRows + 1, Parts = 8;
+        int perHead = (headVDim + ScanRows - 1) / ScanRows, tid = Group.IdxX;
+        int hv = Grid.IdxX / perHead, vd = Grid.IdxX % perHead * ScanRows, kh = hv % numKHeads;
+        int rows = Math.Min(ScanRows, headVDim - vd), sAt = (hv * headVDim + vd) * headKDim + tid;
+        bool col = tid < headKDim;
         float aCoeff = ssmA[hv], dtBias = ssmDt[hv], qScale = 1f / MathF.Sqrt(headKDim);
-        float s = 0f;
-        if (tid < headKDim) s = state[row * headKDim + tid];
-        var sh = SharedMemory.Allocate<float>(3 * ScanGroup);
+        float s0 = 0f, s1 = 0f, s2 = 0f, s3 = 0f;
+        if (col)
+        {
+            s0 = state[sAt];
+            if (rows > 1) s1 = state[sAt + headKDim];
+            if (rows > 2) s2 = state[sAt + 2 * headKDim];
+            if (rows > 3) s3 = state[sAt + 3 * headKDim];
+        }
+        var sh = SharedMemory.Allocate<float>(Sums * G);
         for (int t = 0; t < seq; t++)
         {
             float ax = a[t * numVHeads + hv] + dtBias;
             float sp = ax > 20f ? ax : MathF.Log(1f + MathF.Exp(ax));
             float beta = 1f / (1f + MathF.Exp(-b[t * numVHeads + hv]));
+            float decay = MathF.Exp(aCoeff * sp);
             float kt = 0f, qt = 0f;
-            if (tid < headKDim)
+            if (col)
             {
                 int at = (t * numKHeads + kh) * headKDim + tid;
                 kt = k[at]; qt = q[at];
             }
-            s *= MathF.Exp(aCoeff * sp);
-            sh[tid] = s * kt; sh[ScanGroup + tid] = s * qt; sh[2 * ScanGroup + tid] = kt * qt;
+            s0 *= decay; s1 *= decay; s2 *= decay; s3 *= decay;
+            sh[tid] = s0 * kt; sh[G + tid] = s1 * kt; sh[2 * G + tid] = s2 * kt; sh[3 * G + tid] = s3 * kt;
+            sh[4 * G + tid] = s0 * qt; sh[5 * G + tid] = s1 * qt; sh[6 * G + tid] = s2 * qt; sh[7 * G + tid] = s3 * qt;
+            sh[8 * G + tid] = kt * qt;
             Group.Barrier();
-            for (int stride = ScanGroup / 2; stride > 0; stride >>= 1)
+            if (tid < Sums * Parts)
             {
-                if (tid < stride)
-                {
-                    sh[tid] += sh[tid + stride];
-                    sh[ScanGroup + tid] += sh[ScanGroup + tid + stride];
-                    sh[2 * ScanGroup + tid] += sh[2 * ScanGroup + tid + stride];
-                }
-                Group.Barrier();
+                int at = tid / Parts * G + tid % Parts;
+                float part = 0f;
+                for (int i = 0; i < G; i += Parts) part += sh[at + i];
+                sh[at] = part;
             }
+            Group.Barrier();
+            if (tid < Sums)
+            {
+                float sum = 0f;
+                for (int i = 0; i < Parts; i++) sum += sh[tid * G + i];
+                sh[tid * G] = sum;
+            }
+            Group.Barrier();
             int vAt = (t * numVHeads + hv) * headVDim + vd;
-            float delta = (v[vAt] - sh[0]) * beta;
-            if (tid == 0) outp[vAt] = float.MultiplyAddEstimate(delta, sh[2 * ScanGroup], sh[ScanGroup]) * qScale;
-            s = float.MultiplyAddEstimate(kt, delta, s);
+            float d0 = (v[vAt] - sh[0]) * beta, d1 = 0f, d2 = 0f, d3 = 0f;
+            if (rows > 1) d1 = (v[vAt + 1] - sh[G]) * beta;
+            if (rows > 2) d2 = (v[vAt + 2] - sh[2 * G]) * beta;
+            if (rows > 3) d3 = (v[vAt + 3] - sh[3 * G]) * beta;
+            if (tid < rows)
+            {
+                float d = tid == 0 ? d0 : tid == 1 ? d1 : tid == 2 ? d2 : d3;
+                outp[vAt + tid] = float.MultiplyAddEstimate(d, sh[8 * G], sh[(ScanRows + tid) * G]) * qScale;
+            }
+            s0 = float.MultiplyAddEstimate(kt, d0, s0); s1 = float.MultiplyAddEstimate(kt, d1, s1);
+            s2 = float.MultiplyAddEstimate(kt, d2, s2); s3 = float.MultiplyAddEstimate(kt, d3, s3);
             Group.Barrier();   // the sums are read: the next token may overwrite them
         }
-        if (tid < headKDim) state[row * headKDim + tid] = s;
+        if (col)
+        {
+            state[sAt] = s0;
+            if (rows > 1) state[sAt + headKDim] = s1;
+            if (rows > 2) state[sAt + 2 * headKDim] = s2;
+            if (rows > 3) state[sAt + 3 * headKDim] = s3;
+        }
     }
 
     private static void ScanImpl(Index1D idx,
