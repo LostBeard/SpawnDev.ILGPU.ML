@@ -198,6 +198,17 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         var up = pool.Rent(new[] { batchRows, nFf }, "_moe_up");
         var act = pool.Rent(new[] { batchRows, nFf }, "_moe_act");
         var down = pool.Rent(new[] { batchRows, nEmbd }, "_moe_down");
+        // the grouped products: every batch's tiles (an expert's rows, at most tileRows of them), all batches after one another in one buffer
+        int tileRows = ExpertRowTiles(ctx, d, store, out var gateType, out var upType, out var downType);
+        int tilesAt = 0;
+        if (tileRows > 0)
+        {
+            LastRoute = "expert-rows";
+            int all = 0;
+            for (int e = 0; e < d.NExpert; e++) all += (first[e + 1] - first[e] + tileRows - 1) / tileRows;
+            GrowPlan(all * FusedDequantMatMul.ExpertTileInts);
+        }
+        else LastRoute = "per-expert";
         try
         {
             var planView = planBuf.Data.SubView(0, plan.Length);
@@ -213,26 +224,39 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
                     store.EnsureResident(block, resident.AsSpan(0, n));
                 }
                 if (xRows != null) reg.Gather.GatherAxis0Float(x, planView.SubView(row0, rows), xRows.Data, rows, nEmbd, T);
+                ArrayView1D<int, Stride1D.Dense> tilePlan = default;
+                int tiles = 0;
+                if (tileRows > 0)
+                {
+                    tiles = WriteTiles(ctx, d, store, first, from, to, tileRows, tilesAt);
+                    int at0 = tilesAt * FusedDequantMatMul.ExpertTileInts, ints = tiles * FusedDequantMatMul.ExpertTileInts;
+                    tilePlan = _plan!.View.SubView(at0, ints);
+                    tilePlan.BaseView.CopyFromCPUUnsafeAsync(ref _planHost[at0], ints);       // see _plan: this part is not written again before it ran
+                    tilesAt += tiles;
+                    reg.FusedDequant.ForwardExpertRows(xRows!.Data, ExpertBytes(ctx, store, 3), gate.Data, tilePlan, 0, tiles, nEmbd, nFf, gateType);
+                    reg.FusedDequant.ForwardExpertRows(xRows.Data, ExpertBytes(ctx, store, 5), up.Data, tilePlan, 1, tiles, nEmbd, nFf, upType);
+                }
                 for (int e = from; e < to; e++)
                 {
                     int r = first[e] - row0, m = first[e + 1] - first[e];
                     if (m == 0) continue;
                     var xe = xRows == null ? x.SubView(0, nEmbd) : xRows.Data.SubView((long)r * nEmbd, (long)m * nEmbd);
                     var g = gate.Data.SubView((long)r * nFf, (long)m * nFf); var u = up.Data.SubView((long)r * nFf, (long)m * nFf);
-                    ExpertLinear(ctx, xe, 3, nEmbd, nFf, m, nEmbd, nFf, g, e);
+                    if (tiles == 0) ExpertLinear(ctx, xe, 3, nEmbd, nFf, m, nEmbd, nFf, g, e);
                     AddExpertBias(ctx, 4, e, nFf, g, m);
-                    ExpertLinear(ctx, xe, 5, nEmbd, nFf, m, nEmbd, nFf, u, e);
+                    if (tiles == 0) ExpertLinear(ctx, xe, 5, nEmbd, nFf, m, nEmbd, nFf, u, e);
                     AddExpertBias(ctx, 6, e, nFf, u, m);
                 }
                 // act "silu" (Qwen MoE: llama.cpp LLM_FFN_SILU): silu(gate) * up. Default: gpt-oss SwiGLU-OAI.
                 if (d.PlainSilu) reg.Activations.SwiGLU(gate.Data, up.Data, act.Data, rows * nFf);
                 else reg.MoE.SwiGluOai(gate.Data, up.Data, act.Data, rows * nFf, d.Alpha, d.Limit);
+                if (tiles > 0) reg.FusedDequant.ForwardExpertRows(act.Data, ExpertBytes(ctx, store, 7), down.Data, tilePlan, 2, tiles, nFf, nEmbd, downType);
                 for (int e = from; e < to; e++)
                 {
                     int r = first[e] - row0, m = first[e + 1] - first[e];
                     if (m == 0) continue;
                     var y = down.Data.SubView((long)r * nEmbd, (long)m * nEmbd);
-                    ExpertLinear(ctx, act.Data.SubView((long)r * nFf, (long)m * nFf), 7, nFf, nEmbd, m, nFf, nEmbd, y, e);
+                    if (tiles == 0) ExpertLinear(ctx, act.Data.SubView((long)r * nFf, (long)m * nFf), 7, nFf, nEmbd, m, nFf, nEmbd, y, e);
                     AddExpertBias(ctx, 8, e, nEmbd, y, m);
                 }
                 reg.MoE.CombineRows(planView, down.Data, output, T, nEmbd, lists[b].Starts, lists[b].Rows, lists[b].Weights);
@@ -245,6 +269,50 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         }
     }
 
+    /// <summary>The bytes of expert input <paramref name="input"/>: the store's pool, or the whole resident tensor.</summary>
+    private static ArrayView1D<byte, Stride1D.Dense> ExpertBytes(OnnxOpContext ctx, ExpertStore? store, int input) => store != null ? store.Pool : ctx.QuantizedWeights![ctx.InputNames[input]];
+
+    /// <summary>
+    /// The rows a tile of FusedDequantMatMul.ForwardExpertRows holds when all three expert tensors can go through it (all quantized, all in the store or all
+    /// resident, experts starting at whole plan units); 0: every expert is multiplied on its own (one token too: its experts share the row x).
+    /// </summary>
+    private int ExpertRowTiles(OnnxOpContext ctx, in Dims d, ExpertStore? store, out GGMLType gate, out GGMLType up, out GGMLType down)
+    {
+        up = down = default;
+        if (!ExpertType(ctx, 3, out gate) || !ExpertType(ctx, 5, out up) || !ExpertType(ctx, 7, out down) || d.T == 1) return 0;
+        foreach (int input in ExpertStore.ExpertInputs)
+        {
+            string name = ctx.InputNames[input];
+            if (store != null ? !store.Contains(name) : reg.Experts?.Contains(name) == true || !Aligned16(ctx.QuantizedWeights![name])) return 0;
+        }
+        long elements = (long)d.NEmbd * d.NFf;
+        if (GGMLTypes.TypeSize(gate, elements) % FusedDequantMatMul.ExpertUnit != 0 || GGMLTypes.TypeSize(up, elements) % FusedDequantMatMul.ExpertUnit != 0
+            || GGMLTypes.TypeSize(down, elements) % FusedDequantMatMul.ExpertUnit != 0) return 0;
+        var mm = reg.FusedDequant;
+        return Math.Min(mm.ExpertTileRows(gate, d.NEmbd), Math.Min(mm.ExpertTileRows(up, d.NEmbd), mm.ExpertTileRows(down, d.NFf)));
+    }
+
+    /// <summary>Writes the tiles of experts [<paramref name="from"/>, <paramref name="to"/>) into the host plan from tile <paramref name="at"/> on; their number.</summary>
+    private int WriteTiles(OnnxOpContext ctx, in Dims d, ExpertStore? store, int[] first, int from, int to, int tileRows, int at)
+    {
+        Span<long> step = stackalloc long[3]; Span<int> pos = stackalloc int[3];
+        for (int i = 0; i < 3; i++) { ExpertType(ctx, ExpertStore.ExpertInputs[i], out var type); step[i] = GGMLTypes.TypeSize(type, (long)d.NEmbd * d.NFf); }
+        int tiles = 0, row0 = first[from];
+        for (int e = from; e < to; e++)
+        {
+            if (first[e + 1] == first[e]) continue;
+            for (int i = 0; i < 3; i++)
+                pos[i] = checked((int)((store != null ? store.OffsetOf(ctx.InputNames[ExpertStore.ExpertInputs[i]], e) : e * step[i]) / FusedDequantMatMul.ExpertUnit));
+            for (int row = first[e]; row < first[e + 1]; row += tileRows, tiles++)
+            {
+                var tile = _planHost.AsSpan((at + tiles) * FusedDequantMatMul.ExpertTileInts, FusedDequantMatMul.ExpertTileInts);
+                pos.CopyTo(tile);
+                tile[3] = row - row0; tile[4] = Math.Min(tileRows, first[e + 1] - row);
+            }
+        }
+        return tiles;
+    }
+
     /// <summary>The store that holds this node's experts and the node's block in it; null (block -1) when they are all on the device.</summary>
     private ExpertStore? StoreOf(OnnxOpContext ctx, out int block)
     {
@@ -255,10 +323,16 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         return null;
     }
 
-    // One token's plan (FusedDequantMatMul.ExpertsGateUp), kept between calls. The upload is queued, not waited for, so the host array must not change
+    // One token's plan (FusedDequantMatMul.ExpertsGateUp), or a prompt's tiles (ForwardExpertRows), kept between calls. The upload is queued, not waited for, so the host array must not change
     // until it ran: it is written only after the router readback, which waits for everything queued before it - the previous block's upload too.
     private MemoryBuffer1D<int, Stride1D.Dense>? _plan;
     private int[] _planHost = Array.Empty<int>();
+    private void GrowPlan(int ints)
+    {
+        if (_planHost.Length >= ints) return;
+        _plan?.Dispose(); _plan = null;
+        _plan = reg.Accelerator.Allocate1D<int>(ints); _planHost = GC.AllocateArray<int>(ints, pinned: true);
+    }
 
     private static readonly int[] ExpertBiases = { 4, 6, 8 };
 
@@ -301,7 +375,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
             store.EnsureResident(block, sel);
         }
         int n = E * FusedDequantMatMul.ExpertPlanInts;
-        if (_planHost.Length < n) { _plan?.Dispose(); _plan = null; _plan = reg.Accelerator.Allocate1D<int>(n); _planHost = GC.AllocateArray<int>(n, pinned: true); }
+        GrowPlan(n);
         for (int i = 0; i < E; i++)
         {
             long At(int input, long step) => (store != null ? store.OffsetOf(ctx.InputNames[input], sel[i]) : sel[i] * step) / FusedDequantMatMul.ExpertUnit;

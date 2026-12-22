@@ -20,6 +20,10 @@ t % 2 of the sub-block: one 16-byte load of the nibbles and one of the super-blo
 Two variants: Kernel (sm_80+: one m16n8k16 per 16 k, operands packed by cvt.rn.f16x2.f32) and KernelSm75 (Turing, sm_75: m16n8k16 does not exist there,
 so two m16n8k8 per 16 k - the k16 A fragment's a0/a1 and a2/a3 are exactly the two k8 A fragments, B's b0 / b1 the two k8 B fragments - and the pack is
 two cvt.rn.f16.f32 + mov.b32, cvt.rn.f16x2.f32 being sm_80+). Asked by Data for Vertex's RTX 2060 (2026-11-02).
+Experts variants (2026-12-22, {Q4K|Q5K|Q6K}{Sm75}Experts): MANY products of few rows in one launch, the rows of a mixture-of-experts batch. One expert's product
+(~31 rows of a 1,000-token prompt, 2048 -> 512) is 4 groups, so launched one by one they left most of the card idle (RTX 2060, Q4_K: 120 us at 32 rows, 167 us at
+512). A group is one 32-row A tile times one 128-row W tile; the tile's weight start, first row and row count come from a plan on the device.
+Q5_K (176 bytes per 256 values): Q4_K's header, then 32 bytes whose bit j of byte l is the fifth bit of value l of sub-block j, then Q4_K's 128 nibble bytes.
 Fragment layout (PTX ISA, m16n8k16): g = lane >> 2, t = lane & 3;
   A: a0 (g, 2t..2t+1) a1 (g+8, 2t..) a2 (g, 2t+8..) a3 (g+8, 2t+8..);  B: b0 (k 2t.., n g) b1 (k 2t+8.., n g);
   C: c0 (g, 2t) c1 (g, 2t+1) c2 (g+8, 2t) c3 (g+8, 2t+1).
@@ -97,6 +101,15 @@ for suffix in ("", "Sm75"):
     w("        // q - 32 as a float without I2F (see Pair): 2^23 + q, minus 2^23 + 32, exact")
     w("        float f0 = Interop.IntAsFloat(0x4B000000u | (uint)q0) - 8388640f, f1 = Interop.IntAsFloat(0x4B000000u | (uint)q1) - 8388640f;")
     w(f"        return PackF16{suffix}(ds * f0, ds * f1);")
+    w("    }")
+    w("")
+for suffix in ("", "Sm75"):
+    w("    // Q5_K: Pair with the fifth bits of the two values: bit j of bytes 2p and 2p + 1 of hb")
+    w(f"    private static uint Q5Pair{suffix}(int v, int hb, int p, int sh, int j, ScaleMin s)")
+    w("    {")
+    w("        int q0 = ((v >> (16 * p + sh)) & 15) | (((hb >> (16 * p + j)) & 1) << 4), q1 = ((v >> (16 * p + 8 + sh)) & 15) | (((hb >> (16 * p + 8 + j)) & 1) << 4);")
+    w("        float f0 = Interop.IntAsFloat(0x4B000000u | (uint)q0) - 8388608f, f1 = Interop.IntAsFloat(0x4B000000u | (uint)q1) - 8388608f;   // no I2F (see Pair)")
+    w(f"        return PackF16{suffix}(s.S * f0 - s.M, s.S * f1 - s.M);")
     w("    }")
     w("")
 mma8 = "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};"
@@ -235,13 +248,17 @@ def kernel(sm75, qt):
 mma = "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};"
 
 
-def kernel_v2(sm75, qt, splitk=False, small=False):
+def kernel_v2(sm75, qt, splitk=False, small=False, experts=False):
     """{Q4K|Q6K}{Sm75}V2 (2026-11-05): the same GEMM with (1) double-buffered shared tiles (one barrier per K tile; the next tile's global
     loads and weight decode overlap the current tile's MMAs) and (2) 64-bit fragment loads. Each thread stages ONE row's k16 block: A as four
     adjacent float4 (16 values), the weights as the half-sub-block it already decodes, and writes the 8 words as the pairs (w, w+4), so a0/a2,
-    a1/a3 and b0/b1 are each one ld.shared.u64. Shared rows are 10 ulongs (8 data + 2 pad). MEASURED gains: see the benchmark notes."""
+    a1/a3 and b0/b1 are each one ld.shared.u64. Shared rows are 10 ulongs (8 data + 2 pad). MEASURED gains: see the benchmark notes.
+    experts: the 32-row tile (small) with every group's weights and rows taken from a plan (see the module docstring)."""
+    assert not experts or (small and not splitk)
     sfx = "Sm75" if sm75 else ""
     q6 = qt == "q6k"
+    q5 = qt == "q5k"
+    assert experts or not q5
     kname = ("Q6K" if q6 else "Q4K") + sfx + "V2" + ("SplitK" if splitk else "")
     wtype = "ArrayView<ushort>" if q6 else "ArrayView<W16>"
     RW = 10
@@ -251,19 +268,30 @@ def kernel_v2(sm75, qt, splitk=False, small=False):
     BMx, WMr, WNc = ("BMS", 32, 16) if small else ("BM", 64, 32)
     if small:
         kname = ("Q6K" if q6 else "Q4K") + sfx + "V2M32" + ("SplitK" if splitk else "")
-    if small:
+    if experts:
+        kname = {"q4k": "Q4K", "q5k": "Q5K", "q6k": "Q6K"}[qt] + sfx + "Experts"
+        w(f"    /// <summary>{kname[0:2]}_K rows of a batch of experts in one launch: grid = tiles * ceil(N/128), group = 256. A and C hold the batch's rows, an expert's")
+        w("    /// together. plan, 5 ints a tile: [posAt] where its expert's weights start in Wq (16-byte units), [3] the tile's first row, [4] its rows (1..32).")
+        w(f"    /// K a multiple of 256; A and Wq 16-byte aligned. {'Turing (sm_75): two m16n8k8 per 16 k.' if sm75 else 'sm_80+.'}</summary>")
+        w(f"    public static void {kname}(ArrayView<F4> A, {wtype} Wq, FV C, ArrayView<int> plan, int posAt, int tiles, int K, int N)")
+    elif small:
         w(f"    /// <summary>{kname[:3]}V2 for a SHORT prompt: a 32-row A tile (8 warps of 32 x 16). grid = ceil(M/32) * ceil(N/128) * kSplit (kSplit 1: no split).</summary>")
-    w(f"    /// <summary>{'Q6_K' if q6 else 'Q4_K'}, double-buffered with 64-bit fragment loads: grid = ceil(M/128) * ceil(N/128), group = 256. K a multiple of 256; A 16-byte aligned, W {'2' if q6 else '16'}-byte aligned. {'Turing (sm_75): two m16n8k8 per 16 k.' if sm75 else 'sm_80+: m16n8k16.'}</summary>")
-    if splitk:
+    if not experts: w(f"    /// <summary>{'Q6_K' if q6 else 'Q4_K'}, double-buffered with 64-bit fragment loads: grid = ceil(M/128) * ceil(N/128), group = 256. K a multiple of 256; A 16-byte aligned, W {'2' if q6 else '16'}-byte aligned. {'Turing (sm_75): two m16n8k8 per 16 k.' if sm75 else 'sm_80+: m16n8k16.'}</summary>")
+    if experts: pass
+    elif splitk:
         w("    /// <summary>Split-K for SMALL grids (a short prompt: fewer 128 x 128 tiles than SMs): grid = tiles * kSplit; block slice s takes K [s per, (s + 1) per)")
         w("    /// and writes its partial C to C + s M N (the caller sums the slices in order: deterministic).</summary>")
         w(f"    public static void {kname}(ArrayView<F4> A, {wtype} Wq, FV C, int M, int K, int N, int kSplit)")
     else:
         w(f"    public static void {kname}(ArrayView<F4> A, {wtype} Wq, FV C, int M, int K, int N)")
     w("    {")
-    w("        // column-major block order (see the V4 kernel): each W tile is read from DRAM about once, not once per row tile")
-    w(f"        int numTilesM = (M + {BMx} - 1) / {BMx};")
-    if splitk:
+    if not experts:
+        w("        // column-major block order (see the V4 kernel): each W tile is read from DRAM about once, not once per row tile")
+        w(f"        int numTilesM = (M + {BMx} - 1) / {BMx};")
+    if experts:
+        w("        int tileCol = Grid.IdxX / tiles, tile = Grid.IdxX - tileCol * tiles;")
+        w("        int row0 = plan[5 * tile + 3], M = row0 + plan[5 * tile + 4];                 // the tile's rows are [row0, M)")
+    elif splitk:
         w("        int tilesMN = numTilesM * ((N + BN - 1) / BN), bIdx = Grid.IdxX % tilesMN, slice = Grid.IdxX / tilesMN;")
         w("        int tileRow = bIdx % numTilesM;")
         w("        int tileCol = bIdx / numTilesM;")
@@ -283,7 +311,9 @@ def kernel_v2(sm75, qt, splitk=False, small=False):
             w(f"        float c{mt}{nt}0 = 0f, c{mt}{nt}1 = 0f, c{mt}{nt}2 = 0f, c{mt}{nt}3 = 0f;")
     w("        // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W")
     w("        int sr = tid >> 1, kb = tid & 1;")
-    if small:
+    if experts:
+        w("        int aRg = row0 + sr; int aOk = sr < BMS && aRg < M ? 1 : 0;                    // threads 0..63 stage the 32 A rows")
+    elif small:
         w("        int aRg = tileRow * BMS + sr; int aOk = sr < BMS && aRg < M ? 1 : 0;            // threads 0..63 stage the 32 A rows")
     else:
         w("        int aRg = tileRow * BM + sr; int aOk = aRg < M ? 1 : 0;")
@@ -291,14 +321,18 @@ def kernel_v2(sm75, qt, splitk=False, small=False):
     w("        int brow = tid >> 1, bh = tid & 1;")
     w("        int bRg = tileCol * BN + brow; int bOk = bRg < N ? 1 : 0;")
     if q6:
-        w("        long bRow = (long)bRg * ((K >> 8) * 105);                          // a super-block is 210 bytes = 105 ushorts")
+        w("        long bRow = " + ("(long)plan[5 * tile + posAt] * 8 + " if experts else "") + "(long)bRg * ((K >> 8) * 105);                          // a super-block is 210 bytes = 105 ushorts")
+    elif q5:
+        w("        long bRow = plan[5 * tile + posAt] + (long)bRg * ((K >> 8) * 11);  // a super-block is 176 bytes = 11 W16")
+    elif experts:
+        w("        long bRow = plan[5 * tile + posAt] + (long)bRg * ((K >> 8) * 9);   // a super-block is 144 bytes = 9 W16")
     else:
         w("        long bRow = (long)bRg * ((K >> 8) * 9);                            // a super-block is 144 bytes = 9 W16")
     w("        F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;")
     if q6:
         w("        int l0 = 0, l1 = 0, l2 = 0, l3 = 0, l4 = 0, l5 = 0, l6 = 0, l7 = 0, h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0, scw = 0, dw = 0;")
     else:
-        w("        W16 ph = default, pq = default;")
+        w("        W16 ph = default, pq = default" + (", pb = default;" if q5 else ";"))
 
     def load(kt_expr, ind):
         w(f"{ind}if (aOk != 0) {{ long ab = aBase + (({kt_expr}) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }}")
@@ -309,6 +343,9 @@ def kernel_v2(sm75, qt, splitk=False, small=False):
             w(f"{ind}  " + " ".join(f"l{i} = Wq[qlL + {i}];" for i in range(8)))
             w(f"{ind}  " + " ".join(f"h{i} = Wq[qhL + {i}];" for i in range(8)))
             w(f"{ind}  scw = Wq[sbL + 96 + 4 * nL + qqL]; dw = Wq[sbL + 104]; }}")
+        elif q5:
+            w(f"{ind}if (bOk != 0) {{ int ktL = {kt_expr}; long sbL = bRow + (ktL >> 8) * 11;")
+            w(f"{ind}  ph = Wq.AsAligned16()[sbL]; pb = Wq.AsAligned16()[sbL + 1 + bh]; pq = Wq.AsAligned16()[sbL + 3 + 2 * ((ktL >> 6) & 3) + bh]; }}")
         else:
             w(f"{ind}{{ int ktL = {kt_expr}; long sbL = bRow + (ktL >> 8) * 9; int jL = (ktL >> 5) & 7;")
             w(f"{ind}  ph = bOk != 0 ? Wq.AsAligned16()[sbL] : default(W16); pq = bOk != 0 ? Wq.AsAligned16()[sbL + 1 + 2 * (jL >> 1) + bh] : default(W16); }}")
@@ -333,7 +370,10 @@ def kernel_v2(sm75, qt, splitk=False, small=False):
             w(f"{ind}    int j = (({kt_expr}) >> 5) & 7, sh = (j & 1) * 4;")
             w(f"{ind}    ScaleMin s = SubBlockScale(ph, j);")
             for wi, f in enumerate("abcd"):
-                w(f"{ind}    uint y{2 * wi} = Pair{sfx}(pq.{f}, 0, sh, s), y{2 * wi + 1} = Pair{sfx}(pq.{f}, 1, sh, s);")
+                if q5:
+                    w(f"{ind}    uint y{2 * wi} = Q5Pair{sfx}(pq.{f}, pb.{f}, 0, sh, j, s), y{2 * wi + 1} = Q5Pair{sfx}(pq.{f}, pb.{f}, 1, sh, j, s);")
+                else:
+                    w(f"{ind}    uint y{2 * wi} = Pair{sfx}(pq.{f}, 0, sh, s), y{2 * wi + 1} = Pair{sfx}(pq.{f}, 1, sh, s);")
         w(f"{ind}    int o = {buf_expr} * BN * {RW} + brow * {RW} + bh * 4;")
         w(f"{ind}    bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);")
         w(f"{ind}}}")
@@ -388,7 +428,7 @@ def kernel_v2(sm75, qt, splitk=False, small=False):
     for mt in range(MTx):
         for nt in range(NTx):
             w("        {")
-            w(f"            int m0 = tileRow * {BMx} + wm * {WMr} + {mt * 16} + g, m1 = m0 + 8;")
+            w(f"            int m0 = {'row0' if experts else f'tileRow * {BMx}'} + wm * {WMr} + {mt * 16} + g, m1 = m0 + 8;")
             w(f"            int n0 = tileCol * BN + wn * {WNc} + {nt * 8} + 2 * t, n1 = n0 + 1;")
             co = "cOff + " if splitk else ""
             w(f"            if (m0 < M) {{ if (n0 < N) C[{co}(long)m0 * N + n0] = c{mt}{nt}0; if (n1 < N) C[{co}(long)m0 * N + n1] = c{mt}{nt}1; }}")
@@ -593,6 +633,10 @@ for qt_ in ("q4k", "q6k"):
     w("")
     dequant_f16(False, qt_, rows=True)
     dequant_f16(True, qt_, rows=True)
+for qt_ in ("q4k", "q5k", "q6k"):
+    for sm75_ in (False, True):
+        w("")
+        kernel_v2(sm75_, qt_, small=True, experts=True)
 w("}")
 
 path = sys.argv[1]

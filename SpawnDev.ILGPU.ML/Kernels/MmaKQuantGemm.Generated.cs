@@ -84,6 +84,22 @@ internal static class MmaKQuantGemm
         return PackF16Sm75(ds * f0, ds * f1);
     }
 
+    // Q5_K: Pair with the fifth bits of the two values: bit j of bytes 2p and 2p + 1 of hb
+    private static uint Q5Pair(int v, int hb, int p, int sh, int j, ScaleMin s)
+    {
+        int q0 = ((v >> (16 * p + sh)) & 15) | (((hb >> (16 * p + j)) & 1) << 4), q1 = ((v >> (16 * p + 8 + sh)) & 15) | (((hb >> (16 * p + 8 + j)) & 1) << 4);
+        float f0 = Interop.IntAsFloat(0x4B000000u | (uint)q0) - 8388608f, f1 = Interop.IntAsFloat(0x4B000000u | (uint)q1) - 8388608f;   // no I2F (see Pair)
+        return PackF16(s.S * f0 - s.M, s.S * f1 - s.M);
+    }
+
+    // Q5_K: Pair with the fifth bits of the two values: bit j of bytes 2p and 2p + 1 of hb
+    private static uint Q5PairSm75(int v, int hb, int p, int sh, int j, ScaleMin s)
+    {
+        int q0 = ((v >> (16 * p + sh)) & 15) | (((hb >> (16 * p + j)) & 1) << 4), q1 = ((v >> (16 * p + 8 + sh)) & 15) | (((hb >> (16 * p + 8 + j)) & 1) << 4);
+        float f0 = Interop.IntAsFloat(0x4B000000u | (uint)q0) - 8388608f, f1 = Interop.IntAsFloat(0x4B000000u | (uint)q1) - 8388608f;   // no I2F (see Pair)
+        return PackF16Sm75(s.S * f0 - s.M, s.S * f1 - s.M);
+    }
+
     /// <summary>Q4_K: one 128 x 128 output tile per group: grid = ceil(M/128) * ceil(N/128), group = 256. K a multiple of 256; A 16-byte aligned, W 16-byte aligned. sm_80+: m16n8k16.</summary>
     public static void Q4K(ArrayView<F4> A, ArrayView<W16> Wq, FV C, int M, int K, int N)
     {
@@ -6762,4 +6778,936 @@ internal static class MmaKQuantGemm
         O.AsAligned16()[o + 1] = new W16 { a = (int)Q6PairSm75(l4, h4, lsh, hsh, ds), b = (int)Q6PairSm75(l5, h5, lsh, hsh, ds), c = (int)Q6PairSm75(l6, h6, lsh, hsh, ds), d = (int)Q6PairSm75(l7, h7, lsh, hsh, ds) };
     }
 
+
+    /// <summary>Q4_K rows of a batch of experts in one launch: grid = tiles * ceil(N/128), group = 256. A and C hold the batch's rows, an expert's
+    /// together. plan, 5 ints a tile: [posAt] where its expert's weights start in Wq (16-byte units), [3] the tile's first row, [4] its rows (1..32).
+    /// K a multiple of 256; A and Wq 16-byte aligned. sm_80+.</summary>
+    public static void Q4KExperts(ArrayView<F4> A, ArrayView<W16> Wq, FV C, ArrayView<int> plan, int posAt, int tiles, int K, int N)
+    {
+        int tileCol = Grid.IdxX / tiles, tile = Grid.IdxX - tileCol * tiles;
+        int row0 = plan[5 * tile + 3], M = row0 + plan[5 * tile + 4];                 // the tile's rows are [row0, M)
+        int tid = Group.IdxX;
+        int warp = tid >> 5, lane = tid & 31;
+        int g = lane >> 2, t = lane & 3;
+        int wm = 0, wn = warp;
+        var aS = SharedMemory.Allocate<ulong>(2 * BMS * 10);
+        var bS = SharedMemory.Allocate<ulong>(2 * BN * 10);
+        float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
+        float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
+        float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
+        float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+        // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
+        int sr = tid >> 1, kb = tid & 1;
+        int aRg = row0 + sr; int aOk = sr < BMS && aRg < M ? 1 : 0;                    // threads 0..63 stage the 32 A rows
+        long aBase = (long)aRg * (K >> 2) + kb * 4;
+        int brow = tid >> 1, bh = tid & 1;
+        int bRg = tileCol * BN + brow; int bOk = bRg < N ? 1 : 0;
+        long bRow = plan[5 * tile + posAt] + (long)bRg * ((K >> 8) * 9);   // a super-block is 144 bytes = 9 W16
+        F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
+        W16 ph = default, pq = default;
+        if (aOk != 0) { long ab = aBase + ((0) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
+        else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
+        { int ktL = 0; long sbL = bRow + (ktL >> 8) * 9; int jL = (ktL >> 5) & 7;
+          ph = bOk != 0 ? Wq.AsAligned16()[sbL] : default(W16); pq = bOk != 0 ? Wq.AsAligned16()[sbL + 1 + 2 * (jL >> 1) + bh] : default(W16); }
+        {
+            uint x0 = PackF16(pa0.A, pa0.B), x1 = PackF16(pa0.C, pa0.D), x2 = PackF16(pa1.A, pa1.B), x3 = PackF16(pa1.C, pa1.D);
+            uint x4 = PackF16(pa2.A, pa2.B), x5 = PackF16(pa2.C, pa2.D), x6 = PackF16(pa3.A, pa3.B), x7 = PackF16(pa3.C, pa3.D);
+            int o = 0 * BMS * 10 + sr * 10 + kb * 4;
+            if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
+        }
+        {
+            int j = ((0) >> 5) & 7, sh = (j & 1) * 4;
+            ScaleMin s = SubBlockScale(ph, j);
+            uint y0 = Pair(pq.a, 0, sh, s), y1 = Pair(pq.a, 1, sh, s);
+            uint y2 = Pair(pq.b, 0, sh, s), y3 = Pair(pq.b, 1, sh, s);
+            uint y4 = Pair(pq.c, 0, sh, s), y5 = Pair(pq.c, 1, sh, s);
+            uint y6 = Pair(pq.d, 0, sh, s), y7 = Pair(pq.d, 1, sh, s);
+            int o = 0 * BN * 10 + brow * 10 + bh * 4;
+            bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);
+        }
+        Group.Barrier();
+        int cur = 0;
+        for (int kt = 0; kt < K; kt += BK)
+        {
+            bool more = kt + BK < K;
+            if (more)
+            {
+                if (aOk != 0) { long ab = aBase + ((kt + BK) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
+                else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
+                { int ktL = kt + BK; long sbL = bRow + (ktL >> 8) * 9; int jL = (ktL >> 5) & 7;
+                  ph = bOk != 0 ? Wq.AsAligned16()[sbL] : default(W16); pq = bOk != 0 ? Wq.AsAligned16()[sbL + 1 + 2 * (jL >> 1) + bh] : default(W16); }
+            }
+            int aOff = cur * BMS * 10, bOff = cur * BN * 10;
+            for (int ks = 0; ks < 2; ks++)
+            {
+                ulong la0 = aS[aOff + (wm * 32 + 0 + g) * 10 + ks * 4 + t];
+                ulong lb0 = aS[aOff + (wm * 32 + 0 + g + 8) * 10 + ks * 4 + t];
+                uint a00 = (uint)la0, a02 = (uint)(la0 >> 32), a01 = (uint)lb0, a03 = (uint)(lb0 >> 32);
+                ulong la1 = aS[aOff + (wm * 32 + 16 + g) * 10 + ks * 4 + t];
+                ulong lb1 = aS[aOff + (wm * 32 + 16 + g + 8) * 10 + ks * 4 + t];
+                uint a10 = (uint)la1, a12 = (uint)(la1 >> 32), a11 = (uint)lb1, a13 = (uint)(lb1 >> 32);
+                ulong lw0 = bS[bOff + (wn * 16 + 0 + g) * 10 + ks * 4 + t];
+                uint b00 = (uint)lw0, b01 = (uint)(lw0 >> 32);
+                ulong lw1 = bS[bOff + (wn * 16 + 8 + g) * 10 + ks * 4 + t];
+                uint b10 = (uint)lw1, b11 = (uint)(lw1 >> 32);
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, a02, a03, b00, b01, c000, c001, c002, c003);
+                c000 = d0; c001 = d1; c002 = d2; c003 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, a02, a03, b10, b11, c010, c011, c012, c013);
+                c010 = d0; c011 = d1; c012 = d2; c013 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, a12, a13, b00, b01, c100, c101, c102, c103);
+                c100 = d0; c101 = d1; c102 = d2; c103 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, a12, a13, b10, b11, c110, c111, c112, c113);
+                c110 = d0; c111 = d1; c112 = d2; c113 = d3;
+                }
+            }
+            if (more)
+            {
+                {
+                    uint x0 = PackF16(pa0.A, pa0.B), x1 = PackF16(pa0.C, pa0.D), x2 = PackF16(pa1.A, pa1.B), x3 = PackF16(pa1.C, pa1.D);
+                    uint x4 = PackF16(pa2.A, pa2.B), x5 = PackF16(pa2.C, pa2.D), x6 = PackF16(pa3.A, pa3.B), x7 = PackF16(pa3.C, pa3.D);
+                    int o = (1 - cur) * BMS * 10 + sr * 10 + kb * 4;
+                    if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
+                }
+                {
+                    int j = ((kt + BK) >> 5) & 7, sh = (j & 1) * 4;
+                    ScaleMin s = SubBlockScale(ph, j);
+                    uint y0 = Pair(pq.a, 0, sh, s), y1 = Pair(pq.a, 1, sh, s);
+                    uint y2 = Pair(pq.b, 0, sh, s), y3 = Pair(pq.b, 1, sh, s);
+                    uint y4 = Pair(pq.c, 0, sh, s), y5 = Pair(pq.c, 1, sh, s);
+                    uint y6 = Pair(pq.d, 0, sh, s), y7 = Pair(pq.d, 1, sh, s);
+                    int o = (1 - cur) * BN * 10 + brow * 10 + bh * 4;
+                    bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);
+                }
+            }
+            Group.Barrier();
+            cur = 1 - cur;
+        }
+        {
+            int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000; if (n1 < N) C[(long)m0 * N + n1] = c001; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002; if (n1 < N) C[(long)m1 * N + n1] = c003; }
+        }
+        {
+            int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010; if (n1 < N) C[(long)m0 * N + n1] = c011; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012; if (n1 < N) C[(long)m1 * N + n1] = c013; }
+        }
+        {
+            int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100; if (n1 < N) C[(long)m0 * N + n1] = c101; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102; if (n1 < N) C[(long)m1 * N + n1] = c103; }
+        }
+        {
+            int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110; if (n1 < N) C[(long)m0 * N + n1] = c111; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112; if (n1 < N) C[(long)m1 * N + n1] = c113; }
+        }
+    }
+
+    /// <summary>Q4_K rows of a batch of experts in one launch: grid = tiles * ceil(N/128), group = 256. A and C hold the batch's rows, an expert's
+    /// together. plan, 5 ints a tile: [posAt] where its expert's weights start in Wq (16-byte units), [3] the tile's first row, [4] its rows (1..32).
+    /// K a multiple of 256; A and Wq 16-byte aligned. Turing (sm_75): two m16n8k8 per 16 k.</summary>
+    public static void Q4KSm75Experts(ArrayView<F4> A, ArrayView<W16> Wq, FV C, ArrayView<int> plan, int posAt, int tiles, int K, int N)
+    {
+        int tileCol = Grid.IdxX / tiles, tile = Grid.IdxX - tileCol * tiles;
+        int row0 = plan[5 * tile + 3], M = row0 + plan[5 * tile + 4];                 // the tile's rows are [row0, M)
+        int tid = Group.IdxX;
+        int warp = tid >> 5, lane = tid & 31;
+        int g = lane >> 2, t = lane & 3;
+        int wm = 0, wn = warp;
+        var aS = SharedMemory.Allocate<ulong>(2 * BMS * 10);
+        var bS = SharedMemory.Allocate<ulong>(2 * BN * 10);
+        float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
+        float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
+        float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
+        float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+        // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
+        int sr = tid >> 1, kb = tid & 1;
+        int aRg = row0 + sr; int aOk = sr < BMS && aRg < M ? 1 : 0;                    // threads 0..63 stage the 32 A rows
+        long aBase = (long)aRg * (K >> 2) + kb * 4;
+        int brow = tid >> 1, bh = tid & 1;
+        int bRg = tileCol * BN + brow; int bOk = bRg < N ? 1 : 0;
+        long bRow = plan[5 * tile + posAt] + (long)bRg * ((K >> 8) * 9);   // a super-block is 144 bytes = 9 W16
+        F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
+        W16 ph = default, pq = default;
+        if (aOk != 0) { long ab = aBase + ((0) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
+        else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
+        { int ktL = 0; long sbL = bRow + (ktL >> 8) * 9; int jL = (ktL >> 5) & 7;
+          ph = bOk != 0 ? Wq.AsAligned16()[sbL] : default(W16); pq = bOk != 0 ? Wq.AsAligned16()[sbL + 1 + 2 * (jL >> 1) + bh] : default(W16); }
+        {
+            uint x0 = PackF16Sm75(pa0.A, pa0.B), x1 = PackF16Sm75(pa0.C, pa0.D), x2 = PackF16Sm75(pa1.A, pa1.B), x3 = PackF16Sm75(pa1.C, pa1.D);
+            uint x4 = PackF16Sm75(pa2.A, pa2.B), x5 = PackF16Sm75(pa2.C, pa2.D), x6 = PackF16Sm75(pa3.A, pa3.B), x7 = PackF16Sm75(pa3.C, pa3.D);
+            int o = 0 * BMS * 10 + sr * 10 + kb * 4;
+            if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
+        }
+        {
+            int j = ((0) >> 5) & 7, sh = (j & 1) * 4;
+            ScaleMin s = SubBlockScale(ph, j);
+            uint y0 = PairSm75(pq.a, 0, sh, s), y1 = PairSm75(pq.a, 1, sh, s);
+            uint y2 = PairSm75(pq.b, 0, sh, s), y3 = PairSm75(pq.b, 1, sh, s);
+            uint y4 = PairSm75(pq.c, 0, sh, s), y5 = PairSm75(pq.c, 1, sh, s);
+            uint y6 = PairSm75(pq.d, 0, sh, s), y7 = PairSm75(pq.d, 1, sh, s);
+            int o = 0 * BN * 10 + brow * 10 + bh * 4;
+            bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);
+        }
+        Group.Barrier();
+        int cur = 0;
+        for (int kt = 0; kt < K; kt += BK)
+        {
+            bool more = kt + BK < K;
+            if (more)
+            {
+                if (aOk != 0) { long ab = aBase + ((kt + BK) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
+                else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
+                { int ktL = kt + BK; long sbL = bRow + (ktL >> 8) * 9; int jL = (ktL >> 5) & 7;
+                  ph = bOk != 0 ? Wq.AsAligned16()[sbL] : default(W16); pq = bOk != 0 ? Wq.AsAligned16()[sbL + 1 + 2 * (jL >> 1) + bh] : default(W16); }
+            }
+            int aOff = cur * BMS * 10, bOff = cur * BN * 10;
+            for (int ks = 0; ks < 2; ks++)
+            {
+                ulong la0 = aS[aOff + (wm * 32 + 0 + g) * 10 + ks * 4 + t];
+                ulong lb0 = aS[aOff + (wm * 32 + 0 + g + 8) * 10 + ks * 4 + t];
+                uint a00 = (uint)la0, a02 = (uint)(la0 >> 32), a01 = (uint)lb0, a03 = (uint)(lb0 >> 32);
+                ulong la1 = aS[aOff + (wm * 32 + 16 + g) * 10 + ks * 4 + t];
+                ulong lb1 = aS[aOff + (wm * 32 + 16 + g + 8) * 10 + ks * 4 + t];
+                uint a10 = (uint)la1, a12 = (uint)(la1 >> 32), a11 = (uint)lb1, a13 = (uint)(lb1 >> 32);
+                ulong lw0 = bS[bOff + (wn * 16 + 0 + g) * 10 + ks * 4 + t];
+                uint b00 = (uint)lw0, b01 = (uint)(lw0 >> 32);
+                ulong lw1 = bS[bOff + (wn * 16 + 8 + g) * 10 + ks * 4 + t];
+                uint b10 = (uint)lw1, b11 = (uint)(lw1 >> 32);
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, b00, c000, c001, c002, c003);
+                c000 = d0; c001 = d1; c002 = d2; c003 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a02, a03, b01, c000, c001, c002, c003);
+                c000 = d0; c001 = d1; c002 = d2; c003 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, b10, c010, c011, c012, c013);
+                c010 = d0; c011 = d1; c012 = d2; c013 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a02, a03, b11, c010, c011, c012, c013);
+                c010 = d0; c011 = d1; c012 = d2; c013 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, b00, c100, c101, c102, c103);
+                c100 = d0; c101 = d1; c102 = d2; c103 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a12, a13, b01, c100, c101, c102, c103);
+                c100 = d0; c101 = d1; c102 = d2; c103 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, b10, c110, c111, c112, c113);
+                c110 = d0; c111 = d1; c112 = d2; c113 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a12, a13, b11, c110, c111, c112, c113);
+                c110 = d0; c111 = d1; c112 = d2; c113 = d3;
+                }
+            }
+            if (more)
+            {
+                {
+                    uint x0 = PackF16Sm75(pa0.A, pa0.B), x1 = PackF16Sm75(pa0.C, pa0.D), x2 = PackF16Sm75(pa1.A, pa1.B), x3 = PackF16Sm75(pa1.C, pa1.D);
+                    uint x4 = PackF16Sm75(pa2.A, pa2.B), x5 = PackF16Sm75(pa2.C, pa2.D), x6 = PackF16Sm75(pa3.A, pa3.B), x7 = PackF16Sm75(pa3.C, pa3.D);
+                    int o = (1 - cur) * BMS * 10 + sr * 10 + kb * 4;
+                    if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
+                }
+                {
+                    int j = ((kt + BK) >> 5) & 7, sh = (j & 1) * 4;
+                    ScaleMin s = SubBlockScale(ph, j);
+                    uint y0 = PairSm75(pq.a, 0, sh, s), y1 = PairSm75(pq.a, 1, sh, s);
+                    uint y2 = PairSm75(pq.b, 0, sh, s), y3 = PairSm75(pq.b, 1, sh, s);
+                    uint y4 = PairSm75(pq.c, 0, sh, s), y5 = PairSm75(pq.c, 1, sh, s);
+                    uint y6 = PairSm75(pq.d, 0, sh, s), y7 = PairSm75(pq.d, 1, sh, s);
+                    int o = (1 - cur) * BN * 10 + brow * 10 + bh * 4;
+                    bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);
+                }
+            }
+            Group.Barrier();
+            cur = 1 - cur;
+        }
+        {
+            int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000; if (n1 < N) C[(long)m0 * N + n1] = c001; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002; if (n1 < N) C[(long)m1 * N + n1] = c003; }
+        }
+        {
+            int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010; if (n1 < N) C[(long)m0 * N + n1] = c011; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012; if (n1 < N) C[(long)m1 * N + n1] = c013; }
+        }
+        {
+            int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100; if (n1 < N) C[(long)m0 * N + n1] = c101; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102; if (n1 < N) C[(long)m1 * N + n1] = c103; }
+        }
+        {
+            int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110; if (n1 < N) C[(long)m0 * N + n1] = c111; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112; if (n1 < N) C[(long)m1 * N + n1] = c113; }
+        }
+    }
+
+    /// <summary>Q5_K rows of a batch of experts in one launch: grid = tiles * ceil(N/128), group = 256. A and C hold the batch's rows, an expert's
+    /// together. plan, 5 ints a tile: [posAt] where its expert's weights start in Wq (16-byte units), [3] the tile's first row, [4] its rows (1..32).
+    /// K a multiple of 256; A and Wq 16-byte aligned. sm_80+.</summary>
+    public static void Q5KExperts(ArrayView<F4> A, ArrayView<W16> Wq, FV C, ArrayView<int> plan, int posAt, int tiles, int K, int N)
+    {
+        int tileCol = Grid.IdxX / tiles, tile = Grid.IdxX - tileCol * tiles;
+        int row0 = plan[5 * tile + 3], M = row0 + plan[5 * tile + 4];                 // the tile's rows are [row0, M)
+        int tid = Group.IdxX;
+        int warp = tid >> 5, lane = tid & 31;
+        int g = lane >> 2, t = lane & 3;
+        int wm = 0, wn = warp;
+        var aS = SharedMemory.Allocate<ulong>(2 * BMS * 10);
+        var bS = SharedMemory.Allocate<ulong>(2 * BN * 10);
+        float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
+        float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
+        float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
+        float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+        // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
+        int sr = tid >> 1, kb = tid & 1;
+        int aRg = row0 + sr; int aOk = sr < BMS && aRg < M ? 1 : 0;                    // threads 0..63 stage the 32 A rows
+        long aBase = (long)aRg * (K >> 2) + kb * 4;
+        int brow = tid >> 1, bh = tid & 1;
+        int bRg = tileCol * BN + brow; int bOk = bRg < N ? 1 : 0;
+        long bRow = plan[5 * tile + posAt] + (long)bRg * ((K >> 8) * 11);  // a super-block is 176 bytes = 11 W16
+        F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
+        W16 ph = default, pq = default, pb = default;
+        if (aOk != 0) { long ab = aBase + ((0) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
+        else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
+        if (bOk != 0) { int ktL = 0; long sbL = bRow + (ktL >> 8) * 11;
+          ph = Wq.AsAligned16()[sbL]; pb = Wq.AsAligned16()[sbL + 1 + bh]; pq = Wq.AsAligned16()[sbL + 3 + 2 * ((ktL >> 6) & 3) + bh]; }
+        {
+            uint x0 = PackF16(pa0.A, pa0.B), x1 = PackF16(pa0.C, pa0.D), x2 = PackF16(pa1.A, pa1.B), x3 = PackF16(pa1.C, pa1.D);
+            uint x4 = PackF16(pa2.A, pa2.B), x5 = PackF16(pa2.C, pa2.D), x6 = PackF16(pa3.A, pa3.B), x7 = PackF16(pa3.C, pa3.D);
+            int o = 0 * BMS * 10 + sr * 10 + kb * 4;
+            if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
+        }
+        {
+            int j = ((0) >> 5) & 7, sh = (j & 1) * 4;
+            ScaleMin s = SubBlockScale(ph, j);
+            uint y0 = Q5Pair(pq.a, pb.a, 0, sh, j, s), y1 = Q5Pair(pq.a, pb.a, 1, sh, j, s);
+            uint y2 = Q5Pair(pq.b, pb.b, 0, sh, j, s), y3 = Q5Pair(pq.b, pb.b, 1, sh, j, s);
+            uint y4 = Q5Pair(pq.c, pb.c, 0, sh, j, s), y5 = Q5Pair(pq.c, pb.c, 1, sh, j, s);
+            uint y6 = Q5Pair(pq.d, pb.d, 0, sh, j, s), y7 = Q5Pair(pq.d, pb.d, 1, sh, j, s);
+            int o = 0 * BN * 10 + brow * 10 + bh * 4;
+            bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);
+        }
+        Group.Barrier();
+        int cur = 0;
+        for (int kt = 0; kt < K; kt += BK)
+        {
+            bool more = kt + BK < K;
+            if (more)
+            {
+                if (aOk != 0) { long ab = aBase + ((kt + BK) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
+                else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
+                if (bOk != 0) { int ktL = kt + BK; long sbL = bRow + (ktL >> 8) * 11;
+                  ph = Wq.AsAligned16()[sbL]; pb = Wq.AsAligned16()[sbL + 1 + bh]; pq = Wq.AsAligned16()[sbL + 3 + 2 * ((ktL >> 6) & 3) + bh]; }
+            }
+            int aOff = cur * BMS * 10, bOff = cur * BN * 10;
+            for (int ks = 0; ks < 2; ks++)
+            {
+                ulong la0 = aS[aOff + (wm * 32 + 0 + g) * 10 + ks * 4 + t];
+                ulong lb0 = aS[aOff + (wm * 32 + 0 + g + 8) * 10 + ks * 4 + t];
+                uint a00 = (uint)la0, a02 = (uint)(la0 >> 32), a01 = (uint)lb0, a03 = (uint)(lb0 >> 32);
+                ulong la1 = aS[aOff + (wm * 32 + 16 + g) * 10 + ks * 4 + t];
+                ulong lb1 = aS[aOff + (wm * 32 + 16 + g + 8) * 10 + ks * 4 + t];
+                uint a10 = (uint)la1, a12 = (uint)(la1 >> 32), a11 = (uint)lb1, a13 = (uint)(lb1 >> 32);
+                ulong lw0 = bS[bOff + (wn * 16 + 0 + g) * 10 + ks * 4 + t];
+                uint b00 = (uint)lw0, b01 = (uint)(lw0 >> 32);
+                ulong lw1 = bS[bOff + (wn * 16 + 8 + g) * 10 + ks * 4 + t];
+                uint b10 = (uint)lw1, b11 = (uint)(lw1 >> 32);
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, a02, a03, b00, b01, c000, c001, c002, c003);
+                c000 = d0; c001 = d1; c002 = d2; c003 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, a02, a03, b10, b11, c010, c011, c012, c013);
+                c010 = d0; c011 = d1; c012 = d2; c013 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, a12, a13, b00, b01, c100, c101, c102, c103);
+                c100 = d0; c101 = d1; c102 = d2; c103 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, a12, a13, b10, b11, c110, c111, c112, c113);
+                c110 = d0; c111 = d1; c112 = d2; c113 = d3;
+                }
+            }
+            if (more)
+            {
+                {
+                    uint x0 = PackF16(pa0.A, pa0.B), x1 = PackF16(pa0.C, pa0.D), x2 = PackF16(pa1.A, pa1.B), x3 = PackF16(pa1.C, pa1.D);
+                    uint x4 = PackF16(pa2.A, pa2.B), x5 = PackF16(pa2.C, pa2.D), x6 = PackF16(pa3.A, pa3.B), x7 = PackF16(pa3.C, pa3.D);
+                    int o = (1 - cur) * BMS * 10 + sr * 10 + kb * 4;
+                    if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
+                }
+                {
+                    int j = ((kt + BK) >> 5) & 7, sh = (j & 1) * 4;
+                    ScaleMin s = SubBlockScale(ph, j);
+                    uint y0 = Q5Pair(pq.a, pb.a, 0, sh, j, s), y1 = Q5Pair(pq.a, pb.a, 1, sh, j, s);
+                    uint y2 = Q5Pair(pq.b, pb.b, 0, sh, j, s), y3 = Q5Pair(pq.b, pb.b, 1, sh, j, s);
+                    uint y4 = Q5Pair(pq.c, pb.c, 0, sh, j, s), y5 = Q5Pair(pq.c, pb.c, 1, sh, j, s);
+                    uint y6 = Q5Pair(pq.d, pb.d, 0, sh, j, s), y7 = Q5Pair(pq.d, pb.d, 1, sh, j, s);
+                    int o = (1 - cur) * BN * 10 + brow * 10 + bh * 4;
+                    bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);
+                }
+            }
+            Group.Barrier();
+            cur = 1 - cur;
+        }
+        {
+            int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000; if (n1 < N) C[(long)m0 * N + n1] = c001; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002; if (n1 < N) C[(long)m1 * N + n1] = c003; }
+        }
+        {
+            int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010; if (n1 < N) C[(long)m0 * N + n1] = c011; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012; if (n1 < N) C[(long)m1 * N + n1] = c013; }
+        }
+        {
+            int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100; if (n1 < N) C[(long)m0 * N + n1] = c101; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102; if (n1 < N) C[(long)m1 * N + n1] = c103; }
+        }
+        {
+            int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110; if (n1 < N) C[(long)m0 * N + n1] = c111; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112; if (n1 < N) C[(long)m1 * N + n1] = c113; }
+        }
+    }
+
+    /// <summary>Q5_K rows of a batch of experts in one launch: grid = tiles * ceil(N/128), group = 256. A and C hold the batch's rows, an expert's
+    /// together. plan, 5 ints a tile: [posAt] where its expert's weights start in Wq (16-byte units), [3] the tile's first row, [4] its rows (1..32).
+    /// K a multiple of 256; A and Wq 16-byte aligned. Turing (sm_75): two m16n8k8 per 16 k.</summary>
+    public static void Q5KSm75Experts(ArrayView<F4> A, ArrayView<W16> Wq, FV C, ArrayView<int> plan, int posAt, int tiles, int K, int N)
+    {
+        int tileCol = Grid.IdxX / tiles, tile = Grid.IdxX - tileCol * tiles;
+        int row0 = plan[5 * tile + 3], M = row0 + plan[5 * tile + 4];                 // the tile's rows are [row0, M)
+        int tid = Group.IdxX;
+        int warp = tid >> 5, lane = tid & 31;
+        int g = lane >> 2, t = lane & 3;
+        int wm = 0, wn = warp;
+        var aS = SharedMemory.Allocate<ulong>(2 * BMS * 10);
+        var bS = SharedMemory.Allocate<ulong>(2 * BN * 10);
+        float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
+        float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
+        float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
+        float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+        // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
+        int sr = tid >> 1, kb = tid & 1;
+        int aRg = row0 + sr; int aOk = sr < BMS && aRg < M ? 1 : 0;                    // threads 0..63 stage the 32 A rows
+        long aBase = (long)aRg * (K >> 2) + kb * 4;
+        int brow = tid >> 1, bh = tid & 1;
+        int bRg = tileCol * BN + brow; int bOk = bRg < N ? 1 : 0;
+        long bRow = plan[5 * tile + posAt] + (long)bRg * ((K >> 8) * 11);  // a super-block is 176 bytes = 11 W16
+        F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
+        W16 ph = default, pq = default, pb = default;
+        if (aOk != 0) { long ab = aBase + ((0) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
+        else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
+        if (bOk != 0) { int ktL = 0; long sbL = bRow + (ktL >> 8) * 11;
+          ph = Wq.AsAligned16()[sbL]; pb = Wq.AsAligned16()[sbL + 1 + bh]; pq = Wq.AsAligned16()[sbL + 3 + 2 * ((ktL >> 6) & 3) + bh]; }
+        {
+            uint x0 = PackF16Sm75(pa0.A, pa0.B), x1 = PackF16Sm75(pa0.C, pa0.D), x2 = PackF16Sm75(pa1.A, pa1.B), x3 = PackF16Sm75(pa1.C, pa1.D);
+            uint x4 = PackF16Sm75(pa2.A, pa2.B), x5 = PackF16Sm75(pa2.C, pa2.D), x6 = PackF16Sm75(pa3.A, pa3.B), x7 = PackF16Sm75(pa3.C, pa3.D);
+            int o = 0 * BMS * 10 + sr * 10 + kb * 4;
+            if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
+        }
+        {
+            int j = ((0) >> 5) & 7, sh = (j & 1) * 4;
+            ScaleMin s = SubBlockScale(ph, j);
+            uint y0 = Q5PairSm75(pq.a, pb.a, 0, sh, j, s), y1 = Q5PairSm75(pq.a, pb.a, 1, sh, j, s);
+            uint y2 = Q5PairSm75(pq.b, pb.b, 0, sh, j, s), y3 = Q5PairSm75(pq.b, pb.b, 1, sh, j, s);
+            uint y4 = Q5PairSm75(pq.c, pb.c, 0, sh, j, s), y5 = Q5PairSm75(pq.c, pb.c, 1, sh, j, s);
+            uint y6 = Q5PairSm75(pq.d, pb.d, 0, sh, j, s), y7 = Q5PairSm75(pq.d, pb.d, 1, sh, j, s);
+            int o = 0 * BN * 10 + brow * 10 + bh * 4;
+            bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);
+        }
+        Group.Barrier();
+        int cur = 0;
+        for (int kt = 0; kt < K; kt += BK)
+        {
+            bool more = kt + BK < K;
+            if (more)
+            {
+                if (aOk != 0) { long ab = aBase + ((kt + BK) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
+                else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
+                if (bOk != 0) { int ktL = kt + BK; long sbL = bRow + (ktL >> 8) * 11;
+                  ph = Wq.AsAligned16()[sbL]; pb = Wq.AsAligned16()[sbL + 1 + bh]; pq = Wq.AsAligned16()[sbL + 3 + 2 * ((ktL >> 6) & 3) + bh]; }
+            }
+            int aOff = cur * BMS * 10, bOff = cur * BN * 10;
+            for (int ks = 0; ks < 2; ks++)
+            {
+                ulong la0 = aS[aOff + (wm * 32 + 0 + g) * 10 + ks * 4 + t];
+                ulong lb0 = aS[aOff + (wm * 32 + 0 + g + 8) * 10 + ks * 4 + t];
+                uint a00 = (uint)la0, a02 = (uint)(la0 >> 32), a01 = (uint)lb0, a03 = (uint)(lb0 >> 32);
+                ulong la1 = aS[aOff + (wm * 32 + 16 + g) * 10 + ks * 4 + t];
+                ulong lb1 = aS[aOff + (wm * 32 + 16 + g + 8) * 10 + ks * 4 + t];
+                uint a10 = (uint)la1, a12 = (uint)(la1 >> 32), a11 = (uint)lb1, a13 = (uint)(lb1 >> 32);
+                ulong lw0 = bS[bOff + (wn * 16 + 0 + g) * 10 + ks * 4 + t];
+                uint b00 = (uint)lw0, b01 = (uint)(lw0 >> 32);
+                ulong lw1 = bS[bOff + (wn * 16 + 8 + g) * 10 + ks * 4 + t];
+                uint b10 = (uint)lw1, b11 = (uint)(lw1 >> 32);
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, b00, c000, c001, c002, c003);
+                c000 = d0; c001 = d1; c002 = d2; c003 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a02, a03, b01, c000, c001, c002, c003);
+                c000 = d0; c001 = d1; c002 = d2; c003 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, b10, c010, c011, c012, c013);
+                c010 = d0; c011 = d1; c012 = d2; c013 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a02, a03, b11, c010, c011, c012, c013);
+                c010 = d0; c011 = d1; c012 = d2; c013 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, b00, c100, c101, c102, c103);
+                c100 = d0; c101 = d1; c102 = d2; c103 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a12, a13, b01, c100, c101, c102, c103);
+                c100 = d0; c101 = d1; c102 = d2; c103 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, b10, c110, c111, c112, c113);
+                c110 = d0; c111 = d1; c112 = d2; c113 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a12, a13, b11, c110, c111, c112, c113);
+                c110 = d0; c111 = d1; c112 = d2; c113 = d3;
+                }
+            }
+            if (more)
+            {
+                {
+                    uint x0 = PackF16Sm75(pa0.A, pa0.B), x1 = PackF16Sm75(pa0.C, pa0.D), x2 = PackF16Sm75(pa1.A, pa1.B), x3 = PackF16Sm75(pa1.C, pa1.D);
+                    uint x4 = PackF16Sm75(pa2.A, pa2.B), x5 = PackF16Sm75(pa2.C, pa2.D), x6 = PackF16Sm75(pa3.A, pa3.B), x7 = PackF16Sm75(pa3.C, pa3.D);
+                    int o = (1 - cur) * BMS * 10 + sr * 10 + kb * 4;
+                    if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
+                }
+                {
+                    int j = ((kt + BK) >> 5) & 7, sh = (j & 1) * 4;
+                    ScaleMin s = SubBlockScale(ph, j);
+                    uint y0 = Q5PairSm75(pq.a, pb.a, 0, sh, j, s), y1 = Q5PairSm75(pq.a, pb.a, 1, sh, j, s);
+                    uint y2 = Q5PairSm75(pq.b, pb.b, 0, sh, j, s), y3 = Q5PairSm75(pq.b, pb.b, 1, sh, j, s);
+                    uint y4 = Q5PairSm75(pq.c, pb.c, 0, sh, j, s), y5 = Q5PairSm75(pq.c, pb.c, 1, sh, j, s);
+                    uint y6 = Q5PairSm75(pq.d, pb.d, 0, sh, j, s), y7 = Q5PairSm75(pq.d, pb.d, 1, sh, j, s);
+                    int o = (1 - cur) * BN * 10 + brow * 10 + bh * 4;
+                    bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);
+                }
+            }
+            Group.Barrier();
+            cur = 1 - cur;
+        }
+        {
+            int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000; if (n1 < N) C[(long)m0 * N + n1] = c001; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002; if (n1 < N) C[(long)m1 * N + n1] = c003; }
+        }
+        {
+            int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010; if (n1 < N) C[(long)m0 * N + n1] = c011; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012; if (n1 < N) C[(long)m1 * N + n1] = c013; }
+        }
+        {
+            int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100; if (n1 < N) C[(long)m0 * N + n1] = c101; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102; if (n1 < N) C[(long)m1 * N + n1] = c103; }
+        }
+        {
+            int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110; if (n1 < N) C[(long)m0 * N + n1] = c111; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112; if (n1 < N) C[(long)m1 * N + n1] = c113; }
+        }
+    }
+
+    /// <summary>Q6_K rows of a batch of experts in one launch: grid = tiles * ceil(N/128), group = 256. A and C hold the batch's rows, an expert's
+    /// together. plan, 5 ints a tile: [posAt] where its expert's weights start in Wq (16-byte units), [3] the tile's first row, [4] its rows (1..32).
+    /// K a multiple of 256; A and Wq 16-byte aligned. sm_80+.</summary>
+    public static void Q6KExperts(ArrayView<F4> A, ArrayView<ushort> Wq, FV C, ArrayView<int> plan, int posAt, int tiles, int K, int N)
+    {
+        int tileCol = Grid.IdxX / tiles, tile = Grid.IdxX - tileCol * tiles;
+        int row0 = plan[5 * tile + 3], M = row0 + plan[5 * tile + 4];                 // the tile's rows are [row0, M)
+        int tid = Group.IdxX;
+        int warp = tid >> 5, lane = tid & 31;
+        int g = lane >> 2, t = lane & 3;
+        int wm = 0, wn = warp;
+        var aS = SharedMemory.Allocate<ulong>(2 * BMS * 10);
+        var bS = SharedMemory.Allocate<ulong>(2 * BN * 10);
+        float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
+        float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
+        float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
+        float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+        // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
+        int sr = tid >> 1, kb = tid & 1;
+        int aRg = row0 + sr; int aOk = sr < BMS && aRg < M ? 1 : 0;                    // threads 0..63 stage the 32 A rows
+        long aBase = (long)aRg * (K >> 2) + kb * 4;
+        int brow = tid >> 1, bh = tid & 1;
+        int bRg = tileCol * BN + brow; int bOk = bRg < N ? 1 : 0;
+        long bRow = (long)plan[5 * tile + posAt] * 8 + (long)bRg * ((K >> 8) * 105);                          // a super-block is 210 bytes = 105 ushorts
+        F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
+        int l0 = 0, l1 = 0, l2 = 0, l3 = 0, l4 = 0, l5 = 0, l6 = 0, l7 = 0, h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0, scw = 0, dw = 0;
+        if (aOk != 0) { long ab = aBase + ((0) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
+        else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
+        if (bOk != 0) { int ktL = 0; long sbL = bRow + (ktL >> 8) * 105; int oL = ktL & 255, nL = oL >> 7, qqL = (oL >> 5) & 3;
+          long qlL = sbL + 32 * nL + 16 * (qqL & 1) + 8 * bh, qhL = sbL + 64 + 16 * nL + 8 * bh;
+          l0 = Wq[qlL + 0]; l1 = Wq[qlL + 1]; l2 = Wq[qlL + 2]; l3 = Wq[qlL + 3]; l4 = Wq[qlL + 4]; l5 = Wq[qlL + 5]; l6 = Wq[qlL + 6]; l7 = Wq[qlL + 7];
+          h0 = Wq[qhL + 0]; h1 = Wq[qhL + 1]; h2 = Wq[qhL + 2]; h3 = Wq[qhL + 3]; h4 = Wq[qhL + 4]; h5 = Wq[qhL + 5]; h6 = Wq[qhL + 6]; h7 = Wq[qhL + 7];
+          scw = Wq[sbL + 96 + 4 * nL + qqL]; dw = Wq[sbL + 104]; }
+        {
+            uint x0 = PackF16(pa0.A, pa0.B), x1 = PackF16(pa0.C, pa0.D), x2 = PackF16(pa1.A, pa1.B), x3 = PackF16(pa1.C, pa1.D);
+            uint x4 = PackF16(pa2.A, pa2.B), x5 = PackF16(pa2.C, pa2.D), x6 = PackF16(pa3.A, pa3.B), x7 = PackF16(pa3.C, pa3.D);
+            int o = 0 * BMS * 10 + sr * 10 + kb * 4;
+            if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
+        }
+        {
+            int qq = ((0) >> 5) & 3, lsh = (qq >> 1) * 4, hsh = 2 * qq;
+            int scb = bh == 0 ? (scw & 0xFF) : ((scw >> 8) & 0xFF);
+            float ds = FusedDequantMatMul.HalfToFloat(dw & 0xFFFF) * (float)((scb ^ 0x80) - 0x80);   // the scale is an int8
+            uint y0 = Q6Pair(l0, h0, lsh, hsh, ds);
+            uint y1 = Q6Pair(l1, h1, lsh, hsh, ds);
+            uint y2 = Q6Pair(l2, h2, lsh, hsh, ds);
+            uint y3 = Q6Pair(l3, h3, lsh, hsh, ds);
+            uint y4 = Q6Pair(l4, h4, lsh, hsh, ds);
+            uint y5 = Q6Pair(l5, h5, lsh, hsh, ds);
+            uint y6 = Q6Pair(l6, h6, lsh, hsh, ds);
+            uint y7 = Q6Pair(l7, h7, lsh, hsh, ds);
+            int o = 0 * BN * 10 + brow * 10 + bh * 4;
+            bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);
+        }
+        Group.Barrier();
+        int cur = 0;
+        for (int kt = 0; kt < K; kt += BK)
+        {
+            bool more = kt + BK < K;
+            if (more)
+            {
+                if (aOk != 0) { long ab = aBase + ((kt + BK) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
+                else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
+                if (bOk != 0) { int ktL = kt + BK; long sbL = bRow + (ktL >> 8) * 105; int oL = ktL & 255, nL = oL >> 7, qqL = (oL >> 5) & 3;
+                  long qlL = sbL + 32 * nL + 16 * (qqL & 1) + 8 * bh, qhL = sbL + 64 + 16 * nL + 8 * bh;
+                  l0 = Wq[qlL + 0]; l1 = Wq[qlL + 1]; l2 = Wq[qlL + 2]; l3 = Wq[qlL + 3]; l4 = Wq[qlL + 4]; l5 = Wq[qlL + 5]; l6 = Wq[qlL + 6]; l7 = Wq[qlL + 7];
+                  h0 = Wq[qhL + 0]; h1 = Wq[qhL + 1]; h2 = Wq[qhL + 2]; h3 = Wq[qhL + 3]; h4 = Wq[qhL + 4]; h5 = Wq[qhL + 5]; h6 = Wq[qhL + 6]; h7 = Wq[qhL + 7];
+                  scw = Wq[sbL + 96 + 4 * nL + qqL]; dw = Wq[sbL + 104]; }
+            }
+            int aOff = cur * BMS * 10, bOff = cur * BN * 10;
+            for (int ks = 0; ks < 2; ks++)
+            {
+                ulong la0 = aS[aOff + (wm * 32 + 0 + g) * 10 + ks * 4 + t];
+                ulong lb0 = aS[aOff + (wm * 32 + 0 + g + 8) * 10 + ks * 4 + t];
+                uint a00 = (uint)la0, a02 = (uint)(la0 >> 32), a01 = (uint)lb0, a03 = (uint)(lb0 >> 32);
+                ulong la1 = aS[aOff + (wm * 32 + 16 + g) * 10 + ks * 4 + t];
+                ulong lb1 = aS[aOff + (wm * 32 + 16 + g + 8) * 10 + ks * 4 + t];
+                uint a10 = (uint)la1, a12 = (uint)(la1 >> 32), a11 = (uint)lb1, a13 = (uint)(lb1 >> 32);
+                ulong lw0 = bS[bOff + (wn * 16 + 0 + g) * 10 + ks * 4 + t];
+                uint b00 = (uint)lw0, b01 = (uint)(lw0 >> 32);
+                ulong lw1 = bS[bOff + (wn * 16 + 8 + g) * 10 + ks * 4 + t];
+                uint b10 = (uint)lw1, b11 = (uint)(lw1 >> 32);
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, a02, a03, b00, b01, c000, c001, c002, c003);
+                c000 = d0; c001 = d1; c002 = d2; c003 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, a02, a03, b10, b11, c010, c011, c012, c013);
+                c010 = d0; c011 = d1; c012 = d2; c013 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, a12, a13, b00, b01, c100, c101, c102, c103);
+                c100 = d0; c101 = d1; c102 = d2; c103 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, a12, a13, b10, b11, c110, c111, c112, c113);
+                c110 = d0; c111 = d1; c112 = d2; c113 = d3;
+                }
+            }
+            if (more)
+            {
+                {
+                    uint x0 = PackF16(pa0.A, pa0.B), x1 = PackF16(pa0.C, pa0.D), x2 = PackF16(pa1.A, pa1.B), x3 = PackF16(pa1.C, pa1.D);
+                    uint x4 = PackF16(pa2.A, pa2.B), x5 = PackF16(pa2.C, pa2.D), x6 = PackF16(pa3.A, pa3.B), x7 = PackF16(pa3.C, pa3.D);
+                    int o = (1 - cur) * BMS * 10 + sr * 10 + kb * 4;
+                    if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
+                }
+                {
+                    int qq = ((kt + BK) >> 5) & 3, lsh = (qq >> 1) * 4, hsh = 2 * qq;
+                    int scb = bh == 0 ? (scw & 0xFF) : ((scw >> 8) & 0xFF);
+                    float ds = FusedDequantMatMul.HalfToFloat(dw & 0xFFFF) * (float)((scb ^ 0x80) - 0x80);   // the scale is an int8
+                    uint y0 = Q6Pair(l0, h0, lsh, hsh, ds);
+                    uint y1 = Q6Pair(l1, h1, lsh, hsh, ds);
+                    uint y2 = Q6Pair(l2, h2, lsh, hsh, ds);
+                    uint y3 = Q6Pair(l3, h3, lsh, hsh, ds);
+                    uint y4 = Q6Pair(l4, h4, lsh, hsh, ds);
+                    uint y5 = Q6Pair(l5, h5, lsh, hsh, ds);
+                    uint y6 = Q6Pair(l6, h6, lsh, hsh, ds);
+                    uint y7 = Q6Pair(l7, h7, lsh, hsh, ds);
+                    int o = (1 - cur) * BN * 10 + brow * 10 + bh * 4;
+                    bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);
+                }
+            }
+            Group.Barrier();
+            cur = 1 - cur;
+        }
+        {
+            int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000; if (n1 < N) C[(long)m0 * N + n1] = c001; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002; if (n1 < N) C[(long)m1 * N + n1] = c003; }
+        }
+        {
+            int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010; if (n1 < N) C[(long)m0 * N + n1] = c011; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012; if (n1 < N) C[(long)m1 * N + n1] = c013; }
+        }
+        {
+            int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100; if (n1 < N) C[(long)m0 * N + n1] = c101; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102; if (n1 < N) C[(long)m1 * N + n1] = c103; }
+        }
+        {
+            int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110; if (n1 < N) C[(long)m0 * N + n1] = c111; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112; if (n1 < N) C[(long)m1 * N + n1] = c113; }
+        }
+    }
+
+    /// <summary>Q6_K rows of a batch of experts in one launch: grid = tiles * ceil(N/128), group = 256. A and C hold the batch's rows, an expert's
+    /// together. plan, 5 ints a tile: [posAt] where its expert's weights start in Wq (16-byte units), [3] the tile's first row, [4] its rows (1..32).
+    /// K a multiple of 256; A and Wq 16-byte aligned. Turing (sm_75): two m16n8k8 per 16 k.</summary>
+    public static void Q6KSm75Experts(ArrayView<F4> A, ArrayView<ushort> Wq, FV C, ArrayView<int> plan, int posAt, int tiles, int K, int N)
+    {
+        int tileCol = Grid.IdxX / tiles, tile = Grid.IdxX - tileCol * tiles;
+        int row0 = plan[5 * tile + 3], M = row0 + plan[5 * tile + 4];                 // the tile's rows are [row0, M)
+        int tid = Group.IdxX;
+        int warp = tid >> 5, lane = tid & 31;
+        int g = lane >> 2, t = lane & 3;
+        int wm = 0, wn = warp;
+        var aS = SharedMemory.Allocate<ulong>(2 * BMS * 10);
+        var bS = SharedMemory.Allocate<ulong>(2 * BN * 10);
+        float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
+        float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
+        float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
+        float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+        // staging: thread = (row sr = tid >> 1, k16 block kb = tid & 1) for A; (weight row brow = tid >> 1, half bh = tid & 1) for W
+        int sr = tid >> 1, kb = tid & 1;
+        int aRg = row0 + sr; int aOk = sr < BMS && aRg < M ? 1 : 0;                    // threads 0..63 stage the 32 A rows
+        long aBase = (long)aRg * (K >> 2) + kb * 4;
+        int brow = tid >> 1, bh = tid & 1;
+        int bRg = tileCol * BN + brow; int bOk = bRg < N ? 1 : 0;
+        long bRow = (long)plan[5 * tile + posAt] * 8 + (long)bRg * ((K >> 8) * 105);                          // a super-block is 210 bytes = 105 ushorts
+        F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
+        int l0 = 0, l1 = 0, l2 = 0, l3 = 0, l4 = 0, l5 = 0, l6 = 0, l7 = 0, h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0, scw = 0, dw = 0;
+        if (aOk != 0) { long ab = aBase + ((0) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
+        else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
+        if (bOk != 0) { int ktL = 0; long sbL = bRow + (ktL >> 8) * 105; int oL = ktL & 255, nL = oL >> 7, qqL = (oL >> 5) & 3;
+          long qlL = sbL + 32 * nL + 16 * (qqL & 1) + 8 * bh, qhL = sbL + 64 + 16 * nL + 8 * bh;
+          l0 = Wq[qlL + 0]; l1 = Wq[qlL + 1]; l2 = Wq[qlL + 2]; l3 = Wq[qlL + 3]; l4 = Wq[qlL + 4]; l5 = Wq[qlL + 5]; l6 = Wq[qlL + 6]; l7 = Wq[qlL + 7];
+          h0 = Wq[qhL + 0]; h1 = Wq[qhL + 1]; h2 = Wq[qhL + 2]; h3 = Wq[qhL + 3]; h4 = Wq[qhL + 4]; h5 = Wq[qhL + 5]; h6 = Wq[qhL + 6]; h7 = Wq[qhL + 7];
+          scw = Wq[sbL + 96 + 4 * nL + qqL]; dw = Wq[sbL + 104]; }
+        {
+            uint x0 = PackF16Sm75(pa0.A, pa0.B), x1 = PackF16Sm75(pa0.C, pa0.D), x2 = PackF16Sm75(pa1.A, pa1.B), x3 = PackF16Sm75(pa1.C, pa1.D);
+            uint x4 = PackF16Sm75(pa2.A, pa2.B), x5 = PackF16Sm75(pa2.C, pa2.D), x6 = PackF16Sm75(pa3.A, pa3.B), x7 = PackF16Sm75(pa3.C, pa3.D);
+            int o = 0 * BMS * 10 + sr * 10 + kb * 4;
+            if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
+        }
+        {
+            int qq = ((0) >> 5) & 3, lsh = (qq >> 1) * 4, hsh = 2 * qq;
+            int scb = bh == 0 ? (scw & 0xFF) : ((scw >> 8) & 0xFF);
+            float ds = FusedDequantMatMul.HalfToFloat(dw & 0xFFFF) * (float)((scb ^ 0x80) - 0x80);   // the scale is an int8
+            uint y0 = Q6PairSm75(l0, h0, lsh, hsh, ds);
+            uint y1 = Q6PairSm75(l1, h1, lsh, hsh, ds);
+            uint y2 = Q6PairSm75(l2, h2, lsh, hsh, ds);
+            uint y3 = Q6PairSm75(l3, h3, lsh, hsh, ds);
+            uint y4 = Q6PairSm75(l4, h4, lsh, hsh, ds);
+            uint y5 = Q6PairSm75(l5, h5, lsh, hsh, ds);
+            uint y6 = Q6PairSm75(l6, h6, lsh, hsh, ds);
+            uint y7 = Q6PairSm75(l7, h7, lsh, hsh, ds);
+            int o = 0 * BN * 10 + brow * 10 + bh * 4;
+            bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);
+        }
+        Group.Barrier();
+        int cur = 0;
+        for (int kt = 0; kt < K; kt += BK)
+        {
+            bool more = kt + BK < K;
+            if (more)
+            {
+                if (aOk != 0) { long ab = aBase + ((kt + BK) >> 2); pa0 = A.AsAligned16()[ab]; pa1 = A.AsAligned16()[ab + 1]; pa2 = A.AsAligned16()[ab + 2]; pa3 = A.AsAligned16()[ab + 3]; }
+                else { pa0 = default; pa1 = default; pa2 = default; pa3 = default; }
+                if (bOk != 0) { int ktL = kt + BK; long sbL = bRow + (ktL >> 8) * 105; int oL = ktL & 255, nL = oL >> 7, qqL = (oL >> 5) & 3;
+                  long qlL = sbL + 32 * nL + 16 * (qqL & 1) + 8 * bh, qhL = sbL + 64 + 16 * nL + 8 * bh;
+                  l0 = Wq[qlL + 0]; l1 = Wq[qlL + 1]; l2 = Wq[qlL + 2]; l3 = Wq[qlL + 3]; l4 = Wq[qlL + 4]; l5 = Wq[qlL + 5]; l6 = Wq[qlL + 6]; l7 = Wq[qlL + 7];
+                  h0 = Wq[qhL + 0]; h1 = Wq[qhL + 1]; h2 = Wq[qhL + 2]; h3 = Wq[qhL + 3]; h4 = Wq[qhL + 4]; h5 = Wq[qhL + 5]; h6 = Wq[qhL + 6]; h7 = Wq[qhL + 7];
+                  scw = Wq[sbL + 96 + 4 * nL + qqL]; dw = Wq[sbL + 104]; }
+            }
+            int aOff = cur * BMS * 10, bOff = cur * BN * 10;
+            for (int ks = 0; ks < 2; ks++)
+            {
+                ulong la0 = aS[aOff + (wm * 32 + 0 + g) * 10 + ks * 4 + t];
+                ulong lb0 = aS[aOff + (wm * 32 + 0 + g + 8) * 10 + ks * 4 + t];
+                uint a00 = (uint)la0, a02 = (uint)(la0 >> 32), a01 = (uint)lb0, a03 = (uint)(lb0 >> 32);
+                ulong la1 = aS[aOff + (wm * 32 + 16 + g) * 10 + ks * 4 + t];
+                ulong lb1 = aS[aOff + (wm * 32 + 16 + g + 8) * 10 + ks * 4 + t];
+                uint a10 = (uint)la1, a12 = (uint)(la1 >> 32), a11 = (uint)lb1, a13 = (uint)(lb1 >> 32);
+                ulong lw0 = bS[bOff + (wn * 16 + 0 + g) * 10 + ks * 4 + t];
+                uint b00 = (uint)lw0, b01 = (uint)(lw0 >> 32);
+                ulong lw1 = bS[bOff + (wn * 16 + 8 + g) * 10 + ks * 4 + t];
+                uint b10 = (uint)lw1, b11 = (uint)(lw1 >> 32);
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, b00, c000, c001, c002, c003);
+                c000 = d0; c001 = d1; c002 = d2; c003 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a02, a03, b01, c000, c001, c002, c003);
+                c000 = d0; c001 = d1; c002 = d2; c003 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a00, a01, b10, c010, c011, c012, c013);
+                c010 = d0; c011 = d1; c012 = d2; c013 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a02, a03, b11, c010, c011, c012, c013);
+                c010 = d0; c011 = d1; c012 = d2; c013 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, b00, c100, c101, c102, c103);
+                c100 = d0; c101 = d1; c102 = d2; c103 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a12, a13, b01, c100, c101, c102, c103);
+                c100 = d0; c101 = d1; c102 = d2; c103 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a10, a11, b10, c110, c111, c112, c113);
+                c110 = d0; c111 = d1; c112 = d2; c113 = d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, a12, a13, b11, c110, c111, c112, c113);
+                c110 = d0; c111 = d1; c112 = d2; c113 = d3;
+                }
+            }
+            if (more)
+            {
+                {
+                    uint x0 = PackF16Sm75(pa0.A, pa0.B), x1 = PackF16Sm75(pa0.C, pa0.D), x2 = PackF16Sm75(pa1.A, pa1.B), x3 = PackF16Sm75(pa1.C, pa1.D);
+                    uint x4 = PackF16Sm75(pa2.A, pa2.B), x5 = PackF16Sm75(pa2.C, pa2.D), x6 = PackF16Sm75(pa3.A, pa3.B), x7 = PackF16Sm75(pa3.C, pa3.D);
+                    int o = (1 - cur) * BMS * 10 + sr * 10 + kb * 4;
+                    if (sr < BMS) { aS[o] = (ulong)x0 | ((ulong)x4 << 32); aS[o + 1] = (ulong)x1 | ((ulong)x5 << 32); aS[o + 2] = (ulong)x2 | ((ulong)x6 << 32); aS[o + 3] = (ulong)x3 | ((ulong)x7 << 32); }
+                }
+                {
+                    int qq = ((kt + BK) >> 5) & 3, lsh = (qq >> 1) * 4, hsh = 2 * qq;
+                    int scb = bh == 0 ? (scw & 0xFF) : ((scw >> 8) & 0xFF);
+                    float ds = FusedDequantMatMul.HalfToFloat(dw & 0xFFFF) * (float)((scb ^ 0x80) - 0x80);   // the scale is an int8
+                    uint y0 = Q6PairSm75(l0, h0, lsh, hsh, ds);
+                    uint y1 = Q6PairSm75(l1, h1, lsh, hsh, ds);
+                    uint y2 = Q6PairSm75(l2, h2, lsh, hsh, ds);
+                    uint y3 = Q6PairSm75(l3, h3, lsh, hsh, ds);
+                    uint y4 = Q6PairSm75(l4, h4, lsh, hsh, ds);
+                    uint y5 = Q6PairSm75(l5, h5, lsh, hsh, ds);
+                    uint y6 = Q6PairSm75(l6, h6, lsh, hsh, ds);
+                    uint y7 = Q6PairSm75(l7, h7, lsh, hsh, ds);
+                    int o = (1 - cur) * BN * 10 + brow * 10 + bh * 4;
+                    bS[o] = (ulong)y0 | ((ulong)y4 << 32); bS[o + 1] = (ulong)y1 | ((ulong)y5 << 32); bS[o + 2] = (ulong)y2 | ((ulong)y6 << 32); bS[o + 3] = (ulong)y3 | ((ulong)y7 << 32);
+                }
+            }
+            Group.Barrier();
+            cur = 1 - cur;
+        }
+        {
+            int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c000; if (n1 < N) C[(long)m0 * N + n1] = c001; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c002; if (n1 < N) C[(long)m1 * N + n1] = c003; }
+        }
+        {
+            int m0 = row0 + wm * 32 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c010; if (n1 < N) C[(long)m0 * N + n1] = c011; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c012; if (n1 < N) C[(long)m1 * N + n1] = c013; }
+        }
+        {
+            int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 0 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c100; if (n1 < N) C[(long)m0 * N + n1] = c101; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c102; if (n1 < N) C[(long)m1 * N + n1] = c103; }
+        }
+        {
+            int m0 = row0 + wm * 32 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 16 + 8 + 2 * t, n1 = n0 + 1;
+            if (m0 < M) { if (n0 < N) C[(long)m0 * N + n0] = c110; if (n1 < N) C[(long)m0 * N + n1] = c111; }
+            if (m1 < M) { if (n0 < N) C[(long)m1 * N + n0] = c112; if (n1 < N) C[(long)m1 * N + n1] = c113; }
+        }
+    }
 }

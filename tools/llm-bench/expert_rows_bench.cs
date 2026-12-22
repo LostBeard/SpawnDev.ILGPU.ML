@@ -3,7 +3,8 @@
 // A prompt through one mixture-of-experts block at qwen4exp's sizes (2048 -> 512 -> 2048, 256 experts, top 8). A 1,000-token prompt gives every expert ~31
 // rows, so what counts is a product of FEW rows, not the GEMM at 512 rows that the prefill kernels were built for.
 //   1. one expert matrix times M rows: time, the kernel it takes, time a row, and the share of the best rate a row reaches at any M
-//   2. the whole block (MoEOperator, resident, router readback included) for T tokens with random routing, next to the sum of its products from part 1
+//   2. the whole block (MoEOperator, resident, router readback included) for T tokens with random routing: a launch an expert and matrix (next to the sum of its
+//      products from part 1) against the grouped launches (FusedDequantMatMul.ForwardExpertRows), alternating, and how far their outputs are apart
 //
 //   dotnet run expert_rows_bench.cs -c Release -- [cuda|opencl] [tokens=1000] [reps=300]
 using ILGPU;
@@ -106,7 +107,15 @@ foreach (var (gateUp, down) in new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType
         Pool = pool, InputNames = new[] { "x", "r", "", "g", "", "u", "", "d", "" }, Registry = registry,
         QuantizedWeights = new() { ["g"] = g.View, ["u"] = u.View, ["d"] = d.View },
     };
-    double first = Time(() => moe.Execute(ctx), 1, 0), block = Time(() => moe.Execute(ctx), 10, 3);
+    FusedDequantMatMul.ExpertRows = false;
+    double first = Time(() => moe.Execute(ctx), 1, 0), block = double.MaxValue, grouped = double.MaxValue;
+    float[] before = Array.Empty<float>(), after = before;
+    for (int round = 0; round < 3; round++)
+    {
+        FusedDequantMatMul.ExpertRows = false; block = Math.Min(block, Time(() => moe.Execute(ctx), 5, 2)); if (round == 0) before = output.GetAsArray1D();
+        FusedDequantMatMul.ExpertRows = true; grouped = Math.Min(grouped, Time(() => moe.Execute(ctx), 10, 3)); if (round == 0) after = output.GetAsArray1D();
+    }
+    double norm = Math.Sqrt(before.Sum(v => (double)v * v)), diff = Math.Sqrt(before.Zip(after).Sum(p => Math.Pow((double)p.First - p.Second, 2)));
     // the same routing on the host, for the sum of the products
     var rows = new int[nExpert];
     var xh = x.GetAsArray1D(); var rh = router.GetAsArray1D(); var logit = new float[nExpert]; var ids = new int[nExpert];
@@ -120,4 +129,5 @@ foreach (var (gateUp, down) in new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType
     double products = rows.Where(r => r > 0).Sum(r => 2 * Cost(gateUp, false, r) + Cost(down, true, r)) / 1000;
     Console.WriteLine($"=== {gateUp} / {down}, {tokens} tokens: {block / 1000:F1} ms a block (the first call {first / 1000:F0} ms); {rows.Count(r => r > 0)} experts of {rows.Where(r => r > 0).Min()}-{rows.Max()} rows,"
         + $" {rows.Where(r => r > 0).Distinct().Count()} different counts; their products alone {products:F1} ms by the table above; routing readback on the host included");
+    Console.WriteLine($"    grouped: {grouped / 1000:F2} ms a block ({block / grouped:F1}x, {registry.FusedDequant.LastGemmKernel}); outputs differ by {diff / norm:E1} of their norm");
 }

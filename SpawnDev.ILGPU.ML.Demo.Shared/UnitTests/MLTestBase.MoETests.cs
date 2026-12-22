@@ -269,6 +269,114 @@ public abstract partial class MLTestBase
         Console.WriteLine($"[MoEOneToken] {(oneLaunch ? "two launches" : "one GEMV a matrix")}: " + string.Join(", ", report));
     });
 
+    /// <summary>
+    /// A prompt through QUANTIZED experts: the rows of all experts of a batch in one launch a matrix (FusedDequantMatMul.ForwardExpertRows), against a double
+    /// reference. One expert is picked by every token (more rows than a tile holds), one by none, the others by uneven numbers; the rows run in several batches,
+    /// from resident tensors and from an <see cref="ExpertStore"/> with fewer slots than experts. Where the grouped launch does not apply (WebGL, Wasm, groups
+    /// under 256 threads) every expert is multiplied on its own; the numbers must hold there too.
+    /// </summary>
+    [TestMethod(Timeout = 600000)]
+    public Task MoE_PromptRows_QuantizedExperts_MatchReference() => RunTest(async accelerator =>
+    {
+        bool cpu = accelerator.AcceleratorType == AcceleratorType.CPU;
+        bool grouped = accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm) && accelerator.MaxGroupSize.X >= 256;
+        int nEmbd = 512, nFf = 256, nExpert = cpu ? 4 : 7, topK = cpu ? 2 : 3, T = cpu ? 12 : 70, matrix = nEmbd * nFf;
+        const float wScale = 1.25f;
+        var report = new List<string>();
+        foreach (var (gateType, downType) in new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType.Q5_K, GGMLType.Q5_K), (GGMLType.Q6_K, GGMLType.Q4_K), (GGMLType.Q8_0, GGMLType.Q8_0) })
+        {
+            var rng = new Random(950 + (int)gateType);
+            string[] names = { "x", "gate_inp", "gate_inp_b", "gate_exps", "", "up_exps", "", "down_exps", "" };
+            var file = new Dictionary<string, byte[]> { ["gate_exps"] = MakeBlocks(gateType, nExpert * matrix, rng), ["up_exps"] = MakeBlocks(gateType, nExpert * matrix, rng), ["down_exps"] = MakeBlocks(downType, nExpert * matrix, rng) };
+            float[] gate = ReferenceDequant(gateType, file["gate_exps"], nExpert * matrix), up = ReferenceDequant(gateType, file["up_exps"], nExpert * matrix), down = ReferenceDequant(downType, file["down_exps"], nExpert * matrix);
+            var router = Enumerable.Range(0, nExpert * nEmbd).Select(_ => (float)(rng.NextDouble() * 2 - 1) * 100f).ToArray();
+            var bias = Enumerable.Range(0, nExpert).Select(e => e == 1 ? 30f : e == nExpert - 1 ? -30f : 0.4f * e).ToArray();
+            var x = Enumerable.Range(0, T * nEmbd).Select(_ => (float)(rng.NextDouble() * 2 - 1) * 2e-3f).ToArray();
+
+            // ── reference, in double ──
+            var expected = new double[T * nEmbd]; var scale = new double[T * nEmbd]; var rows = new int[nExpert];
+            var act = new double[nFf];
+            for (int t = 0; t < T; t++)
+            {
+                var logit = new double[nExpert];
+                for (int e = 0; e < nExpert; e++) { double sum0 = bias[e]; for (int k = 0; k < nEmbd; k++) sum0 += (double)x[t * nEmbd + k] * router[e * nEmbd + k]; logit[e] = sum0; }
+                var sel = Enumerable.Range(0, nExpert).OrderByDescending(e => logit[e]).Take(topK).ToArray();
+                double sum = sel.Sum(e => Math.Exp(logit[e] - logit[sel[0]]));
+                foreach (int e in sel)
+                {
+                    rows[e]++;
+                    double w = Math.Exp(logit[e] - logit[sel[0]]) / sum * wScale;
+                    for (int n = 0; n < nFf; n++)
+                    {
+                        double g = 0, u = 0; int at = e * matrix + n * nEmbd;
+                        for (int k = 0; k < nEmbd; k++) { double v = x[t * nEmbd + k]; g += v * gate[at + k]; u += v * up[at + k]; }
+                        act[n] = g / (1 + Math.Exp(-g)) * u;
+                    }
+                    for (int n = 0; n < nEmbd; n++)
+                    {
+                        double y = 0, abs = 0; int at = e * matrix + n * nFf;
+                        for (int k = 0; k < nFf; k++) { double v = act[k] * down[at + k]; y += v; abs += Math.Abs(v); }
+                        expected[t * nEmbd + n] += w * y; scale[t * nEmbd + n] += w * abs;
+                    }
+                }
+            }
+            if (rows[1] != T || rows[nExpert - 1] != 0 || rows.Where(r => r > 0).Distinct().Count() < 2)
+                throw new Exception($"the experts got {string.Join(", ", rows)} rows: one of {T}, one of 0 and uneven ones are needed");
+
+            using var xBuf = accelerator.Allocate1D(x); using var routerBuf = accelerator.Allocate1D(router); using var biasBuf = accelerator.Allocate1D(bias);
+            using var outBuf = accelerator.Allocate1D<float>(T * nEmbd); using var none = accelerator.Allocate1D<float>(4);
+            using var gateBuf = AllocatePadded(accelerator, file["gate_exps"]); using var upBuf = AllocatePadded(accelerator, file["up_exps"]); using var downBuf = AllocatePadded(accelerator, file["down_exps"]);
+            foreach (bool stored in new[] { false, true })
+            {
+                using var registry = new OperatorRegistry(accelerator) { QuantizedWeightTypes = new Dictionary<string, GGMLType> { ["gate_exps"] = gateType, ["up_exps"] = gateType, ["down_exps"] = downType } };
+                int slots = nExpert - 3 < topK ? topK : nExpert - 3;
+                using var store = stored ? new ExpertStore(accelerator, 1, nExpert) : null;
+                if (store != null)
+                {
+                    foreach (var (name, bytes) in file) store.AddTensor(name, 0, bytes.Length / nExpert);
+                    foreach (var (name, bytes) in file) store.Fill(name, bytes);
+                    store.Open(slots * file.Values.Sum(b => (b.Length / nExpert + 255L) / 256 * 256), topK);
+                    registry.Experts = store;
+                }
+                using var moe = new MoEOperator(registry) { BatchRows = T + 20 };           // the expert with T rows shares its batch with few others
+                var pool = new BufferPool(accelerator);
+                try
+                {
+                    var blank = new Tensor(none.View, new[] { 1, 4 }, "blank");
+                    var ctx = new OnnxOpContext
+                    {
+                        Inputs = new Tensor[] { new(xBuf.View, new[] { T, nEmbd }, "x"), new(routerBuf.View, new[] { nExpert, nEmbd }, "gate_inp"), new(biasBuf.View, new[] { nExpert }, "gate_inp_b"), blank, null!, blank, null!, blank, null! },
+                        Outputs = new[] { new Tensor(outBuf.View, new[] { T, nEmbd }, "out") },
+                        Attributes = new Dictionary<string, object> { ["n_expert"] = (long)nExpert, ["n_expert_used"] = (long)topK, ["n_ff"] = (long)nFf, ["w_scale"] = wScale, ["act"] = "silu" },
+                        Pool = pool, InputNames = names, Registry = registry,
+                        QuantizedWeights = stored ? null : new() { ["gate_exps"] = gateBuf.View, ["up_exps"] = upBuf.View, ["down_exps"] = downBuf.View },
+                    };
+                    double worst = 0;
+                    for (int run = 0; run < 2; run++)                                       // the second time over the plan and the slots the first one left
+                    {
+                        await moe.ExecuteAsync(ctx);
+                        await accelerator.SynchronizeAsync();
+                        var got = await outBuf.CopyToHostAsync<float>(0, T * nEmbd);
+                        string route = grouped ? "expert-rows" : "per-expert", what = $"{gateType} / {downType}, {(stored ? "store" : "resident")}, run {run}";
+                        if (moe.LastRoute != route) throw new Exception($"{what}: ran {moe.LastRoute}, expected {route}");
+                        string kernel = registry.FusedDequant.LastGemmKernel;
+                        // the tensor cores multiply 16-bit floats: inputs and weights rounded to 11 bits each
+                        double tolerance = kernel.Contains("mma") ? 1e-3 : 1e-5;
+                        for (int i = 0; i < got.Length; i++)
+                        {
+                            double err = Math.Abs(got[i] - expected[i]) / scale[i];
+                            if (!(err <= tolerance)) throw new Exception($"{what} ({kernel}): token {i / nEmbd}, value {i % nEmbd} is {got[i]:G7}, the reference gives {expected[i]:G7} ({err:E2} of the sum of |terms|); rows {string.Join(" ", rows)}");
+                            worst = Math.Max(worst, err);
+                        }
+                        if (run == 1) report.Add($"{gateType}/{downType} {(stored ? "store" : "resident")} {worst:E1} {kernel}");
+                    }
+                }
+                finally { await accelerator.SynchronizeAsync(); pool.Dispose(); }
+            }
+        }
+        Console.WriteLine("[MoEPromptRows] " + string.Join(", ", report));
+    });
+
     private static async Task RunMoEAgainstCpuReference(Accelerator accelerator, int nEmbd, int nFf, int nExpert, int topK, int T, int batchRows, Func<int, float>? routerBias = null)
     {
         const float alpha = 1.702f, limit = 7.0f;
