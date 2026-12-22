@@ -119,7 +119,7 @@ Done and proven:
   printed ids (PYTHONIOENCODING=utf-8).
 - Split GGUF: `GGUF/GGUFSplitStream.cs` (all files as one stream, one address space); `CreateFromGGUFFileAsync` takes any one file's path;
   `GGUFModel.OpenTensorStream(name)` for the expert store. The session owns the files of a model that reads them during inference
-  (`InferenceSession.ReadsGgufSource`). PLE rows: distinct, sorted, exact size, 32 reads in flight (`GetTensorRowsFloat32Async`), every weight type.
+  (`InferenceSession.ReadsGgufSource`). PLE rows: distinct, sorted, exact size, 128 reads in flight (32,768 cold rows on a SATA SSD: 0.6 s; one by one 7-8 s) (`GetTensorRowsFloat32Async`), every weight type.
 - Q5_K (65 tensors, 8.8 GB of the Unsloth file) in FusedDequantMatMul / Gather / the Wasm rows. No tensor-core GEMM for it yet.
 - Tokenizer `pre = qwen4` (Qwen3.5's word split + whole words first) and 65 other pre-tokenizer names (13 patterns, 12 checked): `Preprocessing/BpePreTokenizer.cs`,
   1,575 of 1,575 texts equal to llama.cpp on the full vocabulary. Chat template: `ChatFormat.Qwen4`, id by id against llama.cpp's rendering.
@@ -131,8 +131,15 @@ Done and proven:
 OPEN, in this order:
 1. Experts that do not fit the card: `ExpertStore` in the MoE operator and both GGUF loaders (Tuvok, in work; `expertCacheBytes`).
 2. The prefix-reuse veto of the recurrent state has no test of its own yet.
-3. Browser: PLE rows are read one after another there (one stream position): 32,768 reads for a 2,048-token prompt. Measure, then batch.
-   The hub needs `GGUFSplitStream.OpenAsync` where it opens a model by name.
+3. Browser PLE rows (Lore; waits for a SpawnJS package from Data). MEASURED, NV1080, Chrome, 72-byte rows of a 1 GB OPFS file: a blob
+   slice costs 0.9-2 ms, one by one, 32 at once or gathered in one Blob alike, so about 35 s for a 2,048-token prompt (32,768 rows) and
+   15-19 ms a generated token. A read-only sync access handle in a worker: 7.7 us a row, 32,768 rows in 0.26-0.87 s round trip, 16 rows
+   1.6 ms. Data builds it as `SpawnDev.SpawnJS.Toolbox.OPFSRangeReader`: `Open(IReadOnlyList<FileSystemFileHandle> files)` (one address space
+   over the files), `ReadRangesAsync(long[] offsets, int count | int[] counts)` -> Uint8Array back to back, `Length`, `UsesSyncAccess`,
+   `Dispose()`; it falls back to blob slices by itself. The files are needed because `OpfsModelCache` stores a download as 128 MiB parts
+   (this table: about 90). ML side to write: `OpfsModelCache.OpenCachedAsync` returns a stream that also carries the reader, and
+   `GGUFModel.GetTensorRowsFloat32Async` uses it (through `GGUFSplitStream`, whose parts are such streams). Until then the slow path is correct.
+   Split models through the hub: done (`IModelSource.OpenGgufAsync`, `Hub/GgufModelSource.cs`).
 4. Full model: needs Tuvok's expert residency (Plans/qwen4exp-expert-residency-2026-12-21.md). Then 50 greedy tokens vs llama.cpp
    top-1, and a DECODE routing trace [T,40,8] int16 for Tuvok.
 5. Later: Q5_K tensor-core GEMM, QSA indexer (context past ~2K), MTP / dflash, vision.
