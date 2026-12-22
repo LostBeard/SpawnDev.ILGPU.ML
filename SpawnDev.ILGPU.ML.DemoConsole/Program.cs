@@ -134,6 +134,7 @@ if (args.Length >= 3 && args[0] == "GGUFTOP")
 //     each MoE block, CUDA: what the device computes, waits for uploads, or waits for the host] [profile ab=<Class>.<Field> = a public static bool of the library, off against on, in turns]
 //     [mtp=<n>: loads the model's MTP block and drafts up to n tokens at every token of the file's answers: how many are right by position, tokens a step for each draft length; record=<file.json>: the hits and
 //      the chance the block gives each draft, for a simulation of when to stop]
+//     [rounds=<sure>:<most>[:<tokens>]: generation with the block's drafts against one token at a time, by the clock; bits=2,4,8 text=<file>:<n>: has a token in a check step of several the bits it has alone?]
 //     [group=1,2,4 text=<file>:<n>: what a step of so many tokens costs; grow=<n> text=...: whether n decoded tokens take device memory]
 //     [dump=<path prefix>: the logits after each prompt and after its last fed token as raw fp32, <prefix><case name>.prompt|last.f32, for a comparison over the whole vocabulary]
 //     [trace=<path prefix>: of every decoded token the input of each MoE block, <prefix>moe-inputs.npy fp16 [tokens, blocks, n_embd], and its experts, <prefix>experts.npy int16 [tokens, blocks, k];
@@ -168,7 +169,7 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
         int longest = JsonDocument.Parse(File.ReadAllText(args[2])).RootElement.EnumerateArray().Max(e => e.GetProperty("prompt").GetArrayLength() + e.GetProperty("tokens").GetArrayLength());
         string? text = args.FirstOrDefault(a => a.StartsWith("text="))?[5..]; int textTokens = text == null ? 0 : int.Parse(text[(text.LastIndexOf(':') + 1)..]);
         int context = Math.Max(1024, (Math.Max(longest, textTokens) + 1023) / 1024 * 1024);
-        using var session = await InferenceSession.CreateFromGGUFFileAsync(acc, args[1], expertCacheBytes: expertBytes, lastPositionLogits: !self, contextTokens: context, kvPrecision: precision, withMtp: args.Any(a => a.StartsWith("mtp=") || a.StartsWith("rounds=")));
+        using var session = await InferenceSession.CreateFromGGUFFileAsync(acc, args[1], expertCacheBytes: expertBytes, lastPositionLogits: !self, contextTokens: context, kvPrecision: precision, withMtp: args.Any(a => a.StartsWith("mtp=") || a.StartsWith("rounds=") || a.StartsWith("bits=")));
         if (args.FirstOrDefault(a => a.StartsWith("chunk=")) is string parts) session.PromptChunk = int.Parse(parts[6..]);
         long hits = 0, misses = 0, sent = 0, sentUsed = 0, uploaded = 0;
         string Experts()   // hits and misses since the last call
@@ -198,6 +199,36 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
             acc.Synchronize();
             waitedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             return last.GetAsArray1D();
+        }
+        if (args.FirstOrDefault(a => a.StartsWith("bits="))?[5..] is string sizesText)   // has a token in a check step of several the bits it has in a step of its own? bits=2,4,8 text=<file>:<n>
+        {
+            var ids = tok.Encode(File.ReadAllText(text![..text!.LastIndexOf(':')]))[..textTokens]; const int prefix = 100;
+            async Task<(float[] Logits, float[] Residual)> Run(int[] t, bool check)
+            {
+                using var input = acc.Allocate1D(t.Select(i => (float)i).ToArray()); var x = new Tensor(input.View, new[] { 1, t.Length }, "input_ids");
+                var o = check ? await session.RunCheckStepAsync(x) : await session.RunDecodeStepAsync(new() { ["input_ids"] = x });
+                float[] Host(Tensor y) { using var r = acc.Allocate1D<float>(y.ElementCount); r.View.CopyFrom(y.Data.SubView(0, y.ElementCount)); return r.GetAsArray1D(); }
+                return (Host(o["logits"]), Host(o[session.TrunkResidualName!]));
+            }
+            var alone = new List<(float[] Logits, float[] Residual)>();
+            session.ResetGGUFDecode(); await Run(ids[..prefix], false); for (int i = prefix; i < ids.Length; i++) alone.Add(await Run(new[] { ids[i] }, false));
+            foreach (int m in sizesText.Split(',').Select(int.Parse))
+            {
+                session.ResetGGUFDecode(); await Run(ids[..prefix], false); int rows = 0, sameL = 0, sameH = 0; double apart = 0;
+                for (int at = prefix; at + m <= ids.Length; at += m)
+                {
+                    var (l, h) = await Run(ids[at..(at + m)], true); int vocab = l.Length / m, wide = h.Length / m;
+                    for (int r = 0; r < m; r++, rows++)
+                    {
+                        var (al, ah) = alone[at - prefix + r];
+                        bool Same(ReadOnlySpan<float> a, ReadOnlySpan<float> b) => System.Runtime.InteropServices.MemoryMarshal.AsBytes(a).SequenceEqual(System.Runtime.InteropServices.MemoryMarshal.AsBytes(b));
+                        if (Same(l.AsSpan(r * vocab, vocab), al)) sameL++; if (Same(h.AsSpan(r * wide, wide), ah)) sameH++;
+                        for (int v = 0; v < vocab; v++) apart = Math.Max(apart, Math.Abs(l[r * vocab + v] - al[v]));
+                    }
+                }
+                Console.WriteLine($"{m} tokens a step: {sameH} of {rows} rows have the residual's bits, {sameL} the logits' bits; largest logit difference {apart:E1}");
+            }
+            return 0;
         }
         if (args.FirstOrDefault(a => a.StartsWith("rounds="))?[7..] is string how)   // generation with the MTP block's drafts against one token at a time, by the clock: rounds=<sure>:<most>[:<tokens>]
         {

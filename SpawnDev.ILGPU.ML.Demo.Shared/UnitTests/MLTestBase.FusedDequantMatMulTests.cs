@@ -280,7 +280,7 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
-    /// Two to eight rows times a Q8_0 matrix on the shaped kernel: every row has the bits it has on the one-row kernel, for the same shapes (a group of several sets, one set over several warps, a last group
+    /// Two to eight rows times a Q8_0 / Q4_K / Q5_K / Q6_K matrix on the shaped kernels: every row has the bits it has on the one-row kernel, for the same shapes (a group of several sets, one set over several warps, a last group
     /// that is not full), and nothing behind the last row is written. WebGL and Wasm: their own kernels, close to the one-row result.
     /// </summary>
     [TestMethod(Timeout = 600000)]
@@ -291,29 +291,30 @@ public abstract partial class MLTestBase
         try
         {
             FusedDequantMatMul.ShapedRows = true;
-            foreach (var (K, N) in new[] { (256, 128), (512, 68), (2048, 132), (8192, 20) })
+            foreach (var type in new[] { GGMLType.Q8_0, GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K })
+            foreach (var (K, N) in type == GGMLType.Q8_0 ? new[] { (256, 128), (512, 68), (2048, 132), (8192, 20) } : new[] { (256, 128), (2048, 132) })
             {
                 const int offset = 784, most = FusedDequantMatMul.RowsMax;
-                var weights = MakeBlocks(GGMLType.Q8_0, N * K, new Random(720 + K));
+                var weights = MakeBlocks(type, N * K, new Random(720 + K));
                 var stored = new byte[offset + weights.Length + 1024]; weights.CopyTo(stored, offset);
                 using var weightBuf = AllocatePadded(accelerator, stored); using var inputBuf = accelerator.Allocate1D(RandomFloats(most * K, seed: 730 + K));
                 using var outBuf = accelerator.Allocate1D<float>(most * N + 16);
                 var weight = weightBuf.View.SubView(offset, weights.Length);
-                for (int m = 0; m < most; m++) fused.Forward(inputBuf.View.SubView(m * K, K), weight, outBuf.View.SubView(m * N, N), 1, K, N, GGMLType.Q8_0);
+                for (int m = 0; m < most; m++) fused.Forward(inputBuf.View.SubView(m * K, K), weight, outBuf.View.SubView(m * N, N), 1, K, N, type);
                 await accelerator.SynchronizeAsync();
                 var alone = await outBuf.CopyToHostAsync<float>(0, most * N);
-                foreach (int M in new[] { 2, 3, 4, 5, 6, 7, 8 })
+                foreach (int M in type == GGMLType.Q8_0 ? new[] { 2, 3, 4, 5, 6, 7, 8 } : new[] { 2, 5 })
                 {
                     outBuf.View.CopyFromCPU(Enumerable.Repeat(-7f, most * N + 16).ToArray());
-                    fused.Forward(inputBuf.View.SubView(0, M * K), weight, outBuf.View, M, K, N, GGMLType.Q8_0);
-                    if (runs && !fused.LastRowsKernel.StartsWith("shaped-rows-Q8_0-")) throw new Exception($"{M} rows, {K} -> {N}: ran {fused.LastRowsKernel}");
+                    fused.Forward(inputBuf.View.SubView(0, M * K), weight, outBuf.View, M, K, N, type);
+                    if (runs && !fused.LastRowsKernel.StartsWith(type == GGMLType.Q8_0 ? "shaped-rows-Q8_0-" : $"shaped-{type}-")) throw new Exception($"{type}, {M} rows, {K} -> {N}: ran {fused.LastRowsKernel}");
                     await accelerator.SynchronizeAsync();
                     var got = await outBuf.CopyToHostAsync<float>(0, most * N + 16);
                     for (int i = 0; i < got.Length; i++)
                     {
                         float want = i < M * N ? alone[i] : -7f;
                         if (runs || i >= M * N ? BitConverter.SingleToInt32Bits(got[i]) != BitConverter.SingleToInt32Bits(want) : !(MathF.Abs(got[i] - want) <= 1e-4f * (1f + MathF.Abs(want))))
-                            throw new Exception($"{M} rows, {K} -> {N} ({fused.LastRowsKernel}): value {i} (row {i / N}) is {got[i]:G9}, expected {want:G9}");
+                            throw new Exception($"{type}, {M} rows, {K} -> {N} ({fused.LastRowsKernel}): value {i} (row {i / N}) is {got[i]:G9}, expected {want:G9}");
                     }
                 }
             }

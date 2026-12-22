@@ -151,12 +151,20 @@ public partial class FusedDequantMatMul
     // MEASURED (RTX 2060, all Q8_0 products of Qwen4-35B-A3B's 40 blocks): 4 rows 24.8 ms, 5 rows 31.1, 8 rows 47.2; the word-wise rows kernel 42.8 / 48.9 / 66.7, one row after another 34.7 / 43.3 / 69.5.
     private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>? _shapedRowsQ8;
 
-    /// <summary>output [M, N] = weight [N][K] x input [M, K] for 2..<see cref="RowsMax"/> rows of a Q8_0 matrix, the group laid out as for one row and each row with the bits it has
-    /// alone; false where it is off or does not apply.</summary>
+    /// <summary>output [M, N] = weight [N][K] x input [M, K] for 2..<see cref="RowsMax"/> rows, the group laid out as for one row and each row with the bits it has alone; false where
+    /// it is off or does not apply. Q8_0 has a kernel for several rows. Q4_K, Q5_K and Q6_K run the one-row kernel once a row: a kernel like Q8_0's was slower for the first two (4 rows of Q5_K 2048 -> 8192:
+    /// 566 us, one by one 274) and within 8 % for Q6_K. The head of Qwen4-35B-A3B (Q6_K, 2048 -> 248,320) at 5 rows, RTX 2060: 7.7 ms, the word-wise rows kernel 11.7.</summary>
     private bool TryShapedRows(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, GGMLType type)
     {
-        if (!ShapedRows || ForceGenericRows || type != GGMLType.Q8_0 || _accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm) return false;
+        if (!ShapedRows || ForceGenericRows || _accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm) return false;
         var (lanes, sets) = ShapeOf(type, K, N, _accelerator.MaxGroupSize.X);
+        if (type != GGMLType.Q8_0)
+        {
+            for (int m = 0; m < M; m++)
+                if (!TryShapedRow(input.SubView((long)m * K, K), weight, output.SubView((long)m * N, N), K, N, type))
+                    return m == 0 ? false : throw new InvalidOperationException($"{type} {K} -> {N}: row 0 ran on the shaped kernel, row {m} does not.");
+            return true;
+        }
         if (lanes == 0 || (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) != 0 || (((IContiguousArrayView)weight.BaseView).IndexInBytes & 3) != 0) return false;
         _shapedRowsQ8 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>(ShapedRowsQ8Impl);
         _shapedRowsQ8(new KernelConfig((N / 4 + sets - 1) / sets, lanes * sets), input.SubView(0, (long)M * K).BaseView.Cast<Vec4LoadMatMul.F4>(), weight.Cast<byte, int>(), output, M, K, N, lanes, sets);
