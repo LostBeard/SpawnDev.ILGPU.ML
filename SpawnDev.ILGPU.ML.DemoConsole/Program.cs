@@ -16,7 +16,9 @@ Console.SetOut(new StreamWriter(Console.OpenStandardOutput()) { AutoFlush = true
 //   dotnet run --project SpawnDev.ILGPU.ML.DemoConsole -c Release -- WGSLDUMP SpawnDev.ILGPU.ML.Pipelines.FaceKernels DecodeImpl <out.wgsl> [grouped]
 if (args.Length >= 4 && args[0] == "WGSLDUMP")
 {
-    var type = typeof(SpawnDev.ILGPU.ML.InferenceSession).Assembly.GetType(args[1]) ?? typeof(WgslRepro).Assembly.GetType(args[1], throwOnError: true)!;
+    // ML, the generated kernels' own assembly (TiledGemm, MmaGemm, the tiled attention), then the repros here
+    var type = new[] { typeof(SpawnDev.ILGPU.ML.InferenceSession).Assembly, System.Reflection.Assembly.Load("SpawnDev.ILGPU.ML.Kernels"), typeof(WgslRepro).Assembly }.Select(a => a.GetType(args[1])).FirstOrDefault(t => t != null)
+        ?? throw new TypeLoadException($"{args[1]} is in none of ML, ML.Kernels, DemoConsole");
     var method = type.GetMethod(args[2], System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic)
         ?? throw new MissingMethodException(args[1], args[2]);
     var gen = SpawnDev.ILGPU.ShaderCompiler.Generate(method, args[3].EndsWith(".glsl") ? SpawnDev.ILGPU.CapabilityProfiles.WebGL2Baseline : SpawnDev.ILGPU.CapabilityProfiles.WebGPUFull /* out file .glsl: WebGL */, null, explicitlyGrouped: args.Length > 4 && args[4] == "grouped");

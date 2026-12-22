@@ -171,8 +171,9 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
-    /// D-FINE-S on WebGPU: warm direct forward wall time and dispatches per op type (GraphExecutor.OpProfile), then the pipeline with graph
-    /// capture (median of 10 replayed frames). Prints only; the numbers are what to compare (PMT_CONSOLE_LOG=DETR).
+    /// D-FINE-S on WebGPU: warm direct forward wall time, dispatches per op type (GraphExecutor.OpProfile) and how much of the time is SpawnDev.ILGPU's launch call
+    /// (its four phases), then the pipeline with graph capture. 40 frames each, the first 20 warm-up: a launch costs several times more in the first thousands.
+    /// The profiled frame is not in the median, its counters cost time. Prints only; the numbers are what to compare (PMT_CONSOLE_LOG=DETR).
     /// </summary>
     [TestMethod(Timeout = 900000, Category = "HeavyModel")]
     public async Task Bench_DFineS_WebGPU_Profile() => await RunTest(async accelerator =>
@@ -187,17 +188,21 @@ public abstract partial class MLTestBase
         {
             using var pipeline = new Pipelines.DetrDetectionPipeline(await SessionFromStreamAsync(accelerator, onnxBytes), accelerator) { EnableGraphCapture = capture };
             var times = new List<double>();
-            for (int f = 0; f < 12; f++)
+            for (int f = 0; f < 40; f++)
             {
-                bool prof = !capture && f == 3;
+                bool prof = !capture && f % 10 == 9 && f >= 20;
                 if (prof) { Graph.GraphExecutor.OpProfile = new(); SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.EnableDispatchProfiling = true; SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.ResetDispatchProfiling(); }
                 var r = await pipeline.DetectAsync(rgba.View, w, h, threshold: 0.5f);
-                if (f >= 2) times.Add(r.InferenceTimeMs);
+                if (f >= 20 && !prof) times.Add(r.InferenceTimeMs);
                 if (prof && Graph.GraphExecutor.OpProfile is { } p)
                 {
                     Graph.GraphExecutor.OpProfile = null;
                     SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.EnableDispatchProfiling = false;
-                    Console.WriteLine($"[DETR] profile frame: {r.InferenceTimeMs:F1} ms, {p.Values.Sum(e => e.Dispatches)} dispatches, {p.Values.Sum(e => e.Count)} nodes");
+                    double shader = SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.ProfileCpuShaderResolveMs, args = SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.ProfileCpuArgBuildMs;
+                    double bind = SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.ProfileCpuBindGroupMs, encode = SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.ProfileCpuEncodeMs;
+                    long launches = SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.ProfileCpuDispatchCount; double nodes = p.Values.Sum(e => e.WallMs), launch = shader + args + bind + encode;
+                    Console.WriteLine($"[DETR] profile frame {f}: {r.InferenceTimeMs:F1} ms, {p.Values.Sum(e => e.Dispatches)} dispatches, {p.Values.Sum(e => e.Count)} nodes; host time in the nodes {nodes:F1} ms, "
+                        + $"of it ILGPU's launches {launch:F1} ms ({launches} launches, {1000 * launch / Math.Max(1, launches):F1} us each: shader {shader:F1}, arguments {args:F1}, bind group {bind:F1}, encode {encode:F1} ms), ML around them {nodes - launch:F1} ms");
                     foreach (var (op, e) in p.OrderByDescending(kv => kv.Value.Dispatches).Take(15))
                         Console.WriteLine($"[DETR] OP {op,-22} n={e.Count,5} dispatches={e.Dispatches,6} wall={e.WallMs,7:F1} ms");
                 }

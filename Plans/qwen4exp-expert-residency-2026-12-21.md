@@ -125,7 +125,7 @@ off 55 / 50 / 43 / 47 and 53 / 49 / 42 / 46 ms, on 52 / 47 / 40 / 44 and 51 / 49
 **The prefetch by the next router, replayed on the full model's trace** (2026-12-22, `--slots 3279 --only ..`, the last 179 tokens; misses the device waits for / uploads nobody used / idle ms a token):
 none 62.7 / 0 / 12.3; 1 of the best 8 47.4 / 20 / 10.1; 2 of 8 40.2 / 36 / 9.2; **2 of 12 38.0 / 50 / 8.9**; 3 of 8 36.9 / 46 / 9.5; 3 of 12 33.1 / 72 / 9.4; 4 of 12 30.1 / 88 / 11.0; perfect knowledge, 3 at most: 7.8 / 0 / 2.1.
 More than two do not fit in the time between two routings, and only 30 % of them are right. Built that way: `ExpertStore.SendAhead`, `MoEOperator.AheadMost` = 2 (env GGUF_MOE_AHEAD, 0 = off), `AheadDepth` = 12.
-Tried on the same trace and worse: how often an expert was picked lately as a prior (9.6-12.3 ms: what is not on the device is by its nature rarely picked), a per-expert correction learned from
+Tried on the same trace and worse: how often an expert was picked lately as a prior (11.5-12.3 ms: what is not on the device is by its nature rarely picked), a per-expert correction learned from
 the picks (9.6, 10.6), a threshold on the chance by rank (9.5-11.5).
 
 **Pool size on the 12 GB card** (Lore, one run each, plain / code / chat / chat with thinking, ms a token): 6,144 MB 55 / 54 / 44 / 49, 6,700 MB 55 / 51 / 46 / 47, 7,200 MB 54 / 49 / 43 / 47,
