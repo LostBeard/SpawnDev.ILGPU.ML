@@ -2603,6 +2603,8 @@ public class InferenceSession : IDisposable, IDeviceSized
 
     /// <summary>The routed experts of a model that keeps only part of them on the device; null when all of them are.</summary>
     internal Kernels.ExpertStore? Experts => _registry.Experts;
+    /// <summary>Tensors rented from the session's pool and not given back.</summary>
+    internal int LivePoolBuffers => _executor.Pool.LiveBufferCount;
 
     /// <summary>
     /// Create an InferenceSession from a SEEKABLE .gguf stream by STREAMING the weights to the GPU — never
@@ -3598,27 +3600,112 @@ public class InferenceSession : IDisposable, IDeviceSized
             // all parts but the last only leave their state behind: nobody reads their logits
             int all = ids.Shape[^1], at = 0;
             Dictionary<string, Tensor> Part(int n) { var shape = (int[])ids.Shape.Clone(); shape[^1] = n; return new() { ["input_ids"] = new Tensor(ids.Data.SubView(at, n), shape, "input_ids") }; }
-            int parts = (all + PromptChunk - 1) / PromptChunk;
-            try
-            {
-                for (; all - at > PromptChunk; at += PromptChunk)
+            if (Experts != null && Kernels.ExpertStore.PartsTogether > 1)
+                for (; ; )
                 {
-                    Experts?.BeginPart(at / PromptChunk, parts);
-                    var unread = await RunDecodePartAsync(Part(PromptChunk));
-                    if (!OutputsLiveUntilNextRun) ReturnOutputs(unread);
+                    int here = Math.Min((all - at + PromptChunk - 1) / PromptChunk, Kernels.ExpertStore.PartsTogether); bool again = all - at > (long)here * PromptChunk;
+                    var parts = new Dictionary<string, Tensor>[here];
+                    for (int p = 0; p < here; p++) { parts[p] = Part(Math.Min(PromptChunk, all - at)); at += StepLength(parts[p]); }
+                    var outputs = await RunPartsTogetherAsync(parts, again);
+                    if (!again) return outputs;
+                    if (!OutputsLiveUntilNextRun) ReturnOutputs(outputs);
                 }
-                Experts?.BeginPart(parts - 1, parts);
-                return await RunDecodePartAsync(Part(all - at));
+            for (; all - at > PromptChunk; at += PromptChunk)
+            {
+                var unread = await RunDecodePartAsync(Part(PromptChunk));
+                if (!OutputsLiveUntilNextRun) ReturnOutputs(unread);
             }
-            finally { Experts?.BeginPart(0, 1); }
+            return await RunDecodePartAsync(Part(all - at));
         }
         return await RunDecodePartAsync(inputs);
     }
 
     /// <summary>A prompt with more tokens than this runs in parts of so many, one after another, when the graph gives the last position's logits only: the result is the same, and what a run needs
-    /// on the device no longer grows with the prompt. <see cref="int.MaxValue"/> = always in one piece. The GGUF loader sets it for mixture-of-experts models, whose experts want that memory. If a later part fails, the cursor stays behind the parts that ran: call <see cref="ResetGGUFDecode"/>.</summary>
+    /// on the device no longer grows with the prompt. <see cref="int.MaxValue"/> = always in one piece. The GGUF loader sets it for mixture-of-experts models, whose experts want that memory; when not all of them are on the device, several parts pass the blocks together. If a later part fails, the cursor stays behind the parts that ran: call <see cref="ResetGGUFDecode"/>.</summary>
     public int PromptChunk { get; set; } = int.MaxValue;
     private bool _lastPositionLogits;
+
+    /// <summary>
+    /// Parts of a prompt that take turns: all of them pass a block, then all pass the next, so experts that do not stay on the device are uploaded once for all of them
+    /// (<see cref="Kernels.ExpertStore.PartsTogether"/>). Every state a block keeps between tokens is its own, so it sees the parts in order, as when one follows the other. Returns the last part's outputs.
+    /// </summary>
+    private async Task<Dictionary<string, Tensor>> RunPartsTogetherAsync(Dictionary<string, Tensor>[] parts, bool again)
+    {
+        int start = DecodePastLen, total = parts.Sum(StepLength), node = GraphExecutor.CurrentRunNodeIndex; string? op = GraphExecutor.CurrentRunOpType;
+        var runs = new List<PausedRun>(); BufferPool? pool = null; List<MemoryBuffer1D<float, Stride1D.Dense>>? sink = null;
+        try
+        {
+            int at = start;
+            foreach (var part in parts)
+            {
+                var exec = ResolveExecutor(part);
+                if (pool == null) { pool = exec.Pool; sink = pool.SwapScratchSink(null); }
+                BeforeRun(exec, part);
+                runs.Add(new PausedRun(exec, part, at)); at += StepLength(part);
+            }
+            for (int stage = 0; ; stage++)
+                for (int p = 0; p < runs.Count; p++)
+                {
+                    var run = runs[p]; int length = StepLength(run.Inputs);
+                    Experts!.BeginPart(p, runs.Count, again, run.Past + length - start, total);
+                    run.Exec.DecodeKVCache = _decodeCache; run.Exec.ConvStateCache = _convStateCache; run.Exec.DecodePastLen = run.Past;
+                    _registry.RecurrentState = _recurrentState;
+                    if (await run.GoOnAsync() is not { } result) continue;
+                    AfterRun(run.Exec, result);
+                    LastExecutorBufferCount = run.Exec.AllocatedBufferCount;
+                    DecodePastLen = run.Past + length;
+                    if (p == runs.Count - 1) return result;
+                    if (!OutputsLiveUntilNextRun) run.Exec.ReturnOutputs(result.Values);      // nobody reads these logits
+                }
+        }
+        catch
+        {
+            foreach (var run in runs) await run.StopAsync();
+            _recurrentState?.Invalidate();      // some blocks are further than others: only a new sequence can follow
+            DecodePastLen = start;
+            throw;
+        }
+        finally
+        {
+            foreach (var run in runs) { run.Exec.DecodeKVCache = null; run.Exec.ConvStateCache = null; }
+            _registry.RecurrentState = null; Experts!.EndParts();
+            pool?.SwapScratchSink(sink); GraphExecutor.CurrentRunNodeIndex = node; GraphExecutor.CurrentRunOpType = op;
+        }
+    }
+
+    /// <summary>One part of <see cref="RunPartsTogetherAsync"/>: a run that stops between two blocks until it is told to go on.</summary>
+    private sealed class PausedRun(GraphExecutor exec, Dictionary<string, Tensor> inputs, int past)
+    {
+        public GraphExecutor Exec => exec;
+        public Dictionary<string, Tensor> Inputs => inputs;
+        public int Past => past;
+        private Task<Dictionary<string, Tensor>>? _run;
+        private TaskCompletionSource? _go, _paused;
+
+        /// <summary>Runs to the next pause (null) or to the end (the outputs).</summary>
+        public async Task<Dictionary<string, Tensor>?> GoOnAsync()
+        {
+            var paused = _paused = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (_run == null) _run = exec.RunWithPausesAsync(inputs, new(exec.CutsBetween("MoE").ToHashSet(), PauseAsync));
+            else { var go = _go!; _go = null; go.SetResult(); }
+            return await Task.WhenAny(_run, paused.Task) == _run ? await _run : null;
+        }
+
+        private Task PauseAsync()
+        {
+            _go = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _paused!.SetResult();
+            return _go.Task;
+        }
+
+        /// <summary>Another part failed: a run that waits gives its buffers back and ends.</summary>
+        public async Task StopAsync()
+        {
+            if (_run == null || _go == null) return;
+            _go.SetException(new OperationCanceledException("another part of the prompt failed"));
+            try { await _run; } catch { }
+        }
+    }
 
     private async Task<Dictionary<string, Tensor>> RunDecodePartAsync(Dictionary<string, Tensor> inputs)
     {

@@ -123,6 +123,117 @@ public abstract partial class MLTestBase
         finally { session.DisableGGUFDecode(); }
     });
 
+    /// <summary>A model file whose reads fail from read number <see cref="FailAt"/> on.</summary>
+    private sealed class FlakyStream(byte[] bytes) : MemoryStream(bytes)
+    {
+        public const string Error = "the test's read error";
+        public int Reads, FailAt = int.MaxValue;
+        private void Count() { if (Interlocked.Increment(ref Reads) >= FailAt) throw new IOException(Error); }
+        public override int Read(byte[] buffer, int offset, int count) { Count(); return base.Read(buffer, offset, count); }
+        public override int Read(Span<byte> buffer) { Count(); return base.Read(buffer); }
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancel) { Count(); return base.ReadAsync(buffer, offset, count, cancel); }
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancel = default) { Count(); return base.ReadAsync(buffer, cancel); }
+    }
+
+    /// <summary>
+    /// Experts that do not all fit, and a prompt in parts: the parts take turns, all through one block, then all through the next (ExpertStore.PartsTogether). Prompt and decoded tokens have the bits
+    /// they have when one part follows the other, with a pool that holds two blocks and with one of 3 slots, in rounds of 4 and of 2 parts, down to parts of one token, and every buffer is filled with
+    /// NaN when it is rented. Fewer uploads than one after the other. When a part fails, in the first block (the file cannot be read) or in the last (the K/V store is full), the parts that wait give
+    /// their buffers back, and a new sequence gives the same bits again.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Qwen4Exp_PromptPartsTakeTurns_SameBits() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator);
+        using var _simt = PinSimtGemm();
+        var (file, _) = await LoadQwen4Tiny();
+        var expected = JsonDocument.Parse(await GetHttpClient()!.GetStringAsync("test-models/qwen4exp-tiny-qsa.expected.json")).RootElement;
+        var bytes = Qwen4WithTopK(file, (uint)expected.GetProperty("top_k").GetInt32());
+        var tokens = expected.GetProperty("tokens").EnumerateArray().Select(t => (float)t.GetInt32()).ToArray();
+        int vocab = Qwen4Logits(expected)[0].Length, prompt = 22, together = Kernels.ExpertStore.PartsTogether; bool poison = BufferPool.PoisonRentedBuffers;
+        long slot;
+        using (var stream = new MemoryStream(bytes)) using (var probe = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, expertCacheBytes: 1 << 28)) slot = probe.Experts!.SlotBytes;
+        try
+        {
+            BufferPool.PoisonRentedBuffers = true;
+            foreach (int slots in new[] { 17, 3 })                                  // 4 blocks x 8 experts
+            {
+                using var stream = new FlakyStream(bytes);
+                using var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, expertCacheBytes: slots * slot + 17, lastPositionLogits: true);
+                var store = session.Experts!; if (store.Slots != slots) throw new Exception($"{store.Slots} slots, expected {slots}");
+                using var kv = Qwen4KvCache(accelerator, bytes, 40);
+                session.EnableGGUFDecode(kv);
+                try
+                {
+                    async Task<(float[] Logits, long Uploads)> Run(int part, int turns)
+                    {
+                        session.ResetGGUFDecode(); session.PromptChunk = part; Kernels.ExpertStore.PartsTogether = turns;
+                        long before = store.UploadedBytes;
+                        var all = new List<float>(await Row(tokens[..prompt]));
+                        long uploads = (store.UploadedBytes - before) / slot;
+                        if (session.DecodePastLen != prompt || session.RecurrentState!.StatePos != prompt) throw new Exception($"parts of {part}, {turns} together: the cursor is at {session.DecodePastLen}, the state at {session.RecurrentState!.StatePos}");
+                        for (int pos = prompt; pos < tokens.Length; pos++) all.AddRange(await Row(new[] { tokens[pos] }));
+                        return (all.ToArray(), uploads);
+                    }
+                    async Task<float[]> Row(float[] ids)
+                    {
+                        using var input = accelerator.Allocate1D(ids);
+                        var o = await session.RunDecodeStepAsync(new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(input.View, new[] { 1, ids.Length }, "input_ids") });
+                        using var read = accelerator.Allocate1D<float>(vocab);
+                        await read.View.CopyFromAsync(o.Values.First().Data.SubView(0, vocab));
+                        await accelerator.SynchronizeAsync();
+                        return await read.CopyToHostAsync<float>(0, vocab);
+                    }
+                    void SameBits(string what, float[] got, float[] want)
+                    {
+                        for (int i = 0; i < want.Length; i++)
+                            if (BitConverter.SingleToInt32Bits(got[i]) != BitConverter.SingleToInt32Bits(want[i])) throw new Exception($"{slots} slots, {what}: value {i} is {got[i]:G9}, one part after the other gives {want[i]:G9}");
+                    }
+                    var report = new List<string>();
+                    foreach (var (part, turns) in new[] { (7, 4), (3, 4), (3, 2), (1, 4) })
+                    {
+                        var one = await Run(part, 1); var turn = await Run(part, turns);
+                        SameBits($"parts of {part}, {turns} together", turn.Logits, one.Logits);
+                        report.Add($"parts of {part}, {turns} together {turn.Uploads} uploads for the prompt, one after the other {one.Uploads}");
+                        if (part == 3 && turns == 4 && turn.Uploads >= one.Uploads) throw new Exception($"{slots} slots: {report[^1]}");
+                    }
+                    float[] Long(int n) => Enumerable.Range(0, n).Select(i => tokens[i % tokens.Length]).ToArray();
+                    var good = await Run(12, 4);
+                    // four parts each time, and the last one fails. Its reads of the n-gram table are the last of the prompt; the prompt of 45 tokens does not fit the K/V store of 40
+                    async Task<int> Leak(int turns, bool readError)
+                    {
+                        session.ResetGGUFDecode(); session.PromptChunk = readError ? 9 : 12; Kernels.ExpertStore.PartsTogether = turns;
+                        if (readError)
+                        {
+                            int from = stream.Reads; await Row(Long(36)); int reads = stream.Reads - from; session.ResetGGUFDecode();
+                            if (reads < 4) throw new Exception($"{reads} reads of the file in a prompt: this test needs another way to make a part fail");
+                            stream.FailAt = stream.Reads + reads;
+                        }
+                        int live = session.LivePoolBuffers;
+                        try { await Row(Long(readError ? 36 : 45)); }
+                        catch (Exception ex) when (ex.ToString().Contains(readError ? FlakyStream.Error : "overflow"))
+                        {
+                            stream.FailAt = int.MaxValue;
+                            if (turns > 1 && (session.DecodePastLen != 0 || session.RecurrentState!.StatePos != -1)) throw new Exception($"after a part failed: cursor {session.DecodePastLen}, state {session.RecurrentState!.StatePos}");
+                            return session.LivePoolBuffers - live;
+                        }
+                        throw new Exception($"the prompt did not fail ({(readError ? "read error" : "K/V store")})");
+                    }
+                    foreach (bool readError in new[] { true, false })
+                    {
+                        int alone = await Leak(1, readError), waiting = await Leak(4, readError);
+                        report.Add($"{(readError ? "read error" : "K/V overflow")}: {waiting} buffers stay rented, {alone} when no part waited");
+                        if (waiting > alone) throw new Exception($"{slots} slots, {report[^1]}");
+                        SameBits("after a prompt that failed", (await Run(12, 4)).Logits, good.Logits);
+                    }
+                    Console.WriteLine($"[qwen4exp turns] {slots} of 32 slots: {string.Join("; ", report)}; same bits");
+                }
+                finally { session.DisableGGUFDecode(); }
+            }
+        }
+        finally { BufferPool.PoisonRentedBuffers = poison; Kernels.ExpertStore.PartsTogether = together; }
+    });
+
     /// <summary>A model whose sparse attention is not built must say so, once a sequence, when its context passes the length where that starts; below it nothing is said. Here: the tiny model
     /// with its block keys' projection renamed, so the builder cannot find it.</summary>
     [TestMethod(Timeout = 300000)]

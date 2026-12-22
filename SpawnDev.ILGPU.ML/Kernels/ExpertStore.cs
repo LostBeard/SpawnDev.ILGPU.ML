@@ -120,7 +120,9 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
             long v = A("num_v_heads") * A("head_v_dim"), k = A("num_k_heads") * A("head_k_dim");
             bytes += 4 * (v * A("head_k_dim") + 2 * 3 * (2 * k + v));                        // the scan state, and a history of three rows with its staging copy
         }
-        return bytes + 48 * 4 * model.EmbeddingLength * Math.Min(contextTokens, PromptChunk);   // 0.37 MB a row at 2,048 values: 48 rows of the model's width
+        // the parts of a prompt that wait between two blocks (PartsTogether): their residuals, and up to Qwen4's PLE block the n-gram embeddings
+        long waiting = 4 * model.EmbeddingLength * (model.GetMetadataInt($"{model.Architecture}.hyper_connection.count", 1) + 1) * Math.Max(0, Math.Min(contextTokens, (long)PartsTogether * PromptChunk) - PromptChunk);
+        return bytes + waiting + 48 * 4 * model.EmbeddingLength * Math.Min(contextTokens, PromptChunk);   // 0.37 MB a row at 2,048 values: 48 rows of the model's width
     }
 
     /// <summary>
@@ -266,6 +268,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         var policy = _policy ?? throw new InvalidOperationException("the store is not open");
         ObjectDisposedException.ThrowIf(_disposed, this);
         AbandonOpenStep(); _stepBlock = -1;
+        _unasked.Clear();
         if (_arriving.Count > 0) JoinSide();           // sent ahead on the second stream: the caller's kernels may read them, and this step's uploads may take their slots
         int n = experts.Length;
         if (_slots.Length < n) { _slots = new int[n]; _missed = new bool[n]; }
@@ -303,6 +306,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     private bool _firstPartSent;
     private bool[] _late = Array.Empty<bool>();       // the open step's experts that kernels must wait for: its misses, and what SendAhead sent and nothing waited for yet
     private readonly List<int> _arriving = new();     // the slots of the latter
+    private readonly HashSet<int> _unasked = new();   // slots filled ahead for a prompt whose expert no part has asked for (the count SentAheadUsed)
     private int _stepBlock = -1;                      // the block of the running step, when it began with TryAdmitBeside
 
     /// <summary>
@@ -338,6 +342,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
             _late[i] = _missed[i];
             if (!_missed[i] && _arriving.Contains(_slots[i])) { _late[i] = true; lates++; SentAheadUsed++; }
         }
+        _unasked.Clear();
         _openBlock = misses > 0 ? block : -1;         // from here on an exception must not leave its misses marked as resident
         _firstPartSent = misses == 0;
         _side ??= (CudaStream)_acc.CreateStream();
@@ -409,46 +414,68 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     }
 
     // ---- a prompt ----
-    private int _promptBlock = -1, _promptSent;       // a block's pass between BeginPrompt and EndPrompt, and how many of its experts were looked at for their upload
-    private bool _promptMost;                         // the open block needs three quarters of its experts or more
-    private int _promptPart, _promptParts = 1;
-    private bool[][]? _needed;                        // by block: the experts the prompt's part before this one needed
+    /// <summary>
+    /// Parts of a prompt that are under way together: all of them pass one block, then all pass the next (<see cref="InferenceSession.PromptChunk"/>). So a block's experts are uploaded once for all of
+    /// them, and the next block's travel while they compute. Between two blocks a part keeps little more than its residual, 32 KB a token in Qwen4 against 370 KB inside a run. Longer prompts take
+    /// several rounds. Env GGUF_MOE_PARTS_TOGETHER; 1 = each part through all blocks before the next one starts.
+    /// </summary>
+    internal static int PartsTogether = int.TryParse(Environment.GetEnvironmentVariable("GGUF_MOE_PARTS_TOGETHER"), out int together) && together > 0 ? together : 4;
 
-    /// <summary>The prompt runs in <paramref name="parts"/> parts, one after another, and part <paramref name="part"/> is next. (0, 1): prompts in one piece, and decoding.</summary>
-    public void BeginPart(int part, int parts)
+    private int _promptBlock = -1, _promptSent;       // a part's pass through a block, between BeginPrompt and EndPrompt, and how many of its experts were looked at for their upload
+    private int _part, _partsHere = 1;                // the part that runs, and how many take turns
+    private bool _again;                              // more rounds follow
+    private long _roundStart = -1, _roundEnd;         // the policy's clock at the ends of the round; -1 = no round
+    private bool[] _needed = Array.Empty<bool>();     // the experts the parts needed so far in the block
+    private int _neededCount;
+
+    /// <summary>Part <paramref name="part"/> of the <paramref name="parts"/> that take turns goes on; it ends <paramref name="tokens"/> tokens after the start of the round, which has
+    /// <paramref name="roundTokens"/>. <paramref name="again"/>: the prompt is longer, another round follows.</summary>
+    public void BeginPart(int part, int parts, bool again, int tokens, int roundTokens)
     {
-        _promptPart = part; _promptParts = parts;
-        if (part == 0) _needed = parts > 1 ? new bool[Blocks][] : null;
+        if (_policy == null) return;
+        if (_roundStart < 0) _roundStart = _policy.Token;
+        _part = part; _partsHere = parts; _again = again; _roundEnd = _roundStart + roundTokens;
+        _policy.Token = _roundStart + tokens;
+    }
+
+    /// <summary>The round is over, or failed.</summary>
+    public void EndParts()
+    {
+        if (_roundStart >= 0) _policy!.Token = _roundEnd;
+        _roundStart = -1; _part = 0; _partsHere = 1; _again = false;
     }
 
     /// <summary>
-    /// <see cref="EnsureResident"/> for all experts (<paramref name="uses"/>[i] of the <paramref name="tokens"/> tokens picked expert i) that a block needs for a prompt, or a part of it. The caller goes
-    /// through the list in batches, <see cref="PromptBatch"/> before the kernels of each, and <see cref="EndPrompt"/> after the last. On CUDA the uploads run on the second stream: of the batches still to
-    /// come beside the kernels of the ones before, and, from EndPrompt on, of the next block beside everything until its routing is known. Evictions follow the walk through the blocks
-    /// (<see cref="ExpertSlotPolicy.AdmitPrompt"/>). False: the pool is too small to hold two blocks' experts at once; nothing was done, call <see cref="EnsureResident"/> for each batch.
+    /// <see cref="EnsureResident"/> for all experts (<paramref name="uses"/>[i] of the <paramref name="tokens"/> tokens picked expert i) that a block needs for a prompt, or for a part of it. The caller
+    /// goes through the list in batches, <see cref="PromptBatch"/> before the kernels of each, and <see cref="EndPrompt"/> after the last. On CUDA the uploads run on the second stream, a batch's
+    /// beside the kernels of the batches before it, and from the first part's EndPrompt on the block's other experts and the next block's beside everything. Evictions follow the walk through the
+    /// blocks (<see cref="ExpertSlotPolicy.AdmitPrompt"/>). False: the pool cannot hold two blocks; nothing was done, call <see cref="EnsureResident"/> for each batch.
     /// </summary>
     public bool BeginPrompt(int block, ReadOnlySpan<int> experts, ReadOnlySpan<int> uses, int tokens)
     {
         int n = experts.Length;
-        if (2 * n > Slots || !PromptWalk) return false;
+        if (2 * Experts > Slots || !PromptWalk) return false;
         var policy = _policy ?? throw new InvalidOperationException("the store is not open");
         ObjectDisposedException.ThrowIf(_disposed, this);
         AbandonOpenStep(); _stepBlock = -1;
         if (_slots.Length < n) { _slots = new int[n]; _missed = new bool[n]; }
         if (_openExperts.Length < n) _openExperts = new int[n];
         experts.CopyTo(_openExperts); _openCount = n;
-        _promptMost = 4 * n >= 3 * Experts;
-        policy.AdmitPrompt(block, experts, uses, tokens, again: _promptPart + 1 < _promptParts, _promptMost, _slots, _missed);
+        if (_part == 0) { if (_needed.Length != Experts) _needed = new bool[Experts]; else Array.Clear(_needed); _neededCount = 0; }
+        foreach (int e in experts) if (!_needed[e]) { _needed[e] = true; _neededCount++; }
+        policy.AdmitPrompt(block, experts, uses, tokens, _roundStart < 0 ? policy.Token : _roundEnd, _again && NeedsMost, _partsHere > 1 || NeedsMost, _slots, _missed);
         _promptBlock = block; _promptSent = 0;
         if (UploadBeside && _acc.DefaultStream is CudaStream main)
         {
             _side ??= (CudaStream)_acc.CreateStream();
             // whoever gave up a slot for this block or the next is read by no kernel launched after this
             _side.WaitFor(main);
-            if (_arriving.Count > 0) for (int i = 0; i < n; i++) if (!_missed[i] && _arriving.Contains(_slots[i])) SentAheadUsed++;
         }
+        for (int i = 0; i < n; i++) if (_unasked.Remove(_slots[i]) && !_missed[i]) SentAheadUsed++;        // a miss got the slot of an expert that nobody asked for
         return true;
     }
+
+    private bool NeedsMost => 4 * _neededCount >= 3 * Experts;
 
     /// <summary>A/B: false = a prompt's batches go through <see cref="EnsureResident"/> (env GGUF_MOE_PROMPT_WALK=0).</summary>
     internal static bool PromptWalk = Environment.GetEnvironmentVariable("GGUF_MOE_PROMPT_WALK") != "0";
@@ -457,46 +484,47 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     public void PromptBatch(int count)
     {
         if (_promptBlock < 0 || count > _openCount) throw new InvalidOperationException($"{count} of {_openCount} experts, block {_promptBlock}: BeginPrompt comes first");
-        bool beside = UploadBeside && _acc.DefaultStream is CudaStream, sent = _arriving.Count > 0;
+        bool beside = UploadBeside && _acc.DefaultStream is CudaStream, wait = false;
         var h = _host[_promptBlock];
         for (; _promptSent < count; _promptSent++)
         {
-            if (!_missed[_promptSent]) continue;
+            if (!_missed[_promptSent]) { wait |= _arriving.Contains(_slots[_promptSent]); continue; }
             var to = _pool!.View.SubView(_slots[_promptSent] * SlotBytes, h.ExpertBytes).BaseView; ref byte from = ref h.Bytes[_openExperts[_promptSent] * h.ExpertBytes];
             if (beside) to.CopyFromCPUUnsafeAsync(_side!, ref from, h.ExpertBytes); else to.CopyFromCPUUnsafeAsync(ref from, h.ExpertBytes);
-            UploadedBytes += h.ExpertBytes; sent = true;
+            UploadedBytes += h.ExpertBytes; wait = true;
         }
-        if (beside && sent) JoinSide();
+        if (beside && wait) JoinSide();
     }
 
     /// <summary>
-    /// The block's kernels are all launched. The next block's experts start their way now when most of them will be needed: the ones the part before needed (in a Qwen4 trace 93 % of what a part of
-    /// 1,000 tokens needs), or in the first part all of them, when this block needed three quarters of its own. A short last part sends nothing: it needs few, and which is not known. Only from
-    /// page-locked memory. The next block's first batch waits for all of them.
+    /// The part's kernels for this block are all launched. If the parts need most of a block's experts (three quarters), the rest of this block's start their way now for the parts still to come, and
+    /// then the next block's, all of them: which ones it needs is known only after its routing. Only from page-locked memory. After the last part the block's experts may be evicted.
     /// </summary>
     public void EndPrompt()
     {
         if (_promptBlock < 0) throw new InvalidOperationException("no prompt block is open");
         PromptBatch(_openCount);
-        bool again = _promptPart + 1 < _promptParts;
-        int block = _promptBlock, next = block + 1 < Blocks ? block + 1 : again ? 0 : -1;
-        var was = next >= 0 ? _needed?[next] : null;
-        if (_needed != null)
+        int block = _promptBlock, next = block + 1 < Blocks ? block + 1 : _again ? 0 : -1;
+        bool last = _part + 1 >= _partsHere;
+        if (UploadBeside && _acc.DefaultStream is CudaStream && NeedsMost)
         {
-            var now = new bool[Experts];
-            for (int i = 0; i < _openCount; i++) now[_openExperts[i]] = true;
-            _needed[block] = now;
+            // joined at once: a later part would otherwise wait for the next block's experts too, which are sent behind these
+            if (!last && SendRest(block)) JoinSide();
+            if (next >= 0) SendRest(next);
         }
-        if (next >= 0 && UploadBeside && _acc.DefaultStream is CudaStream && _host[next].Lock != null && (_promptMost || again && was != null))
-        {
-            var candidates = new List<int>(Experts);
-            for (int e = 0; e < Experts; e++) if (was == null || was[e]) candidates.Add(e);
-            Span<int> chosen = new int[candidates.Count], slots = new int[candidates.Count];
-            int n = _policy!.ReservePrompt(next, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(candidates), chosen, slots);
-            SendReserved(next, chosen[..n], slots);
-        }
-        _policy!.EndPrompt(_openExperts.AsSpan(0, _openCount));
+        if (last) _policy!.EndPrompt();
         _promptBlock = -1;
+    }
+
+    // uploads what is missing of a block's experts, as far as there is place behind the walk
+    private bool SendRest(int block)
+    {
+        if (_host[block].Lock == null) return false;
+        Span<int> all = new int[Experts], chosen = new int[Experts], slots = new int[Experts];
+        for (int e = 0; e < Experts; e++) all[e] = e;
+        int n = _policy!.ReservePrompt(block, all, chosen, slots);
+        SendReserved(block, chosen[..n], slots);
+        return n > 0;
     }
 
     // uploads experts that Reserve / ReservePrompt gave a slot, on the second stream
@@ -508,7 +536,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
             for (; done < chosen.Length; done++)
             {
                 _pool!.View.SubView(slots[done] * SlotBytes, h.ExpertBytes).BaseView.CopyFromCPUUnsafeAsync(_side!, ref h.Bytes[chosen[done] * h.ExpertBytes], h.ExpertBytes);
-                _arriving.Add(slots[done]); UploadedBytes += h.ExpertBytes; SentAhead++;
+                _arriving.Add(slots[done]); _unasked.Add(slots[done]); UploadedBytes += h.ExpertBytes; SentAhead++;
             }
         }
         catch
@@ -524,7 +552,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         if (_promptBlock >= 0)
         {
             for (int i = _promptSent; i < _openCount; i++) if (_missed[i]) _policy!.Forget(_promptBlock, _openExperts[i]);
-            _policy!.EndPrompt(_openExperts.AsSpan(0, _openCount));
+            _policy!.EndPrompt();
             _promptBlock = -1;
             if (_side != null) JoinSide();
         }
@@ -551,7 +579,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     }
 
     /// <summary>The model goes through <paramref name="tokens"/> tokens (1 for a decode step): the clock of the eviction policy.</summary>
-    public void NextToken(int tokens = 1) => _policy?.NextToken(tokens);
+    public void NextToken(int tokens = 1) { if (_roundStart < 0) _policy?.NextToken(tokens); }     // while parts take turns, BeginPart sets the clock
 
     /// <summary>Frees the pool and the host copies. As for every device buffer: await the accelerator's queued work first.</summary>
     public void Dispose()

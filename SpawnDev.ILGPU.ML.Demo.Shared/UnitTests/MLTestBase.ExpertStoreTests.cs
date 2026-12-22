@@ -98,6 +98,31 @@ public abstract partial class MLTestBase
             if (pageable ? store.SentAhead != 0 : store.SentAheadUsed < 10 || store.SentAhead < store.SentAheadUsed + 10)
                 throw new Exception($"{(pageable ? "pageable" : "page-locked")}: {store.SentAhead} experts sent ahead, {store.SentAheadUsed} of them picked");
 
+            // a prompt's step that reads an expert still on its way, with no kernel of its own before the read: only EnsureResident's wait for the second stream can save it
+            if (!pageable)
+            {
+                const int Rounds = 4;
+                for (int r = 0; r < Rounds; r++)
+                {
+                    int b = r % Blocks, next = 1 - b; var sent = new[] { 2 * r, 2 * r + 1 };
+                    busy((int)work.Length, work.View, 4000);
+                    if (store.TryAdmitBeside(b, new[] { sent[0], sent[1], 8 }, Name(b, Parts - 1), out _)) { store.JoinFirstPart(); store.JoinLastPart(); }
+                    long before = store.SentAhead;
+                    store.SendAhead(next, sent, 2);
+                    if (store.SentAhead != before + 2) throw new Exception($"round {r}: {store.SentAhead - before} of 2 experts were sent ahead, the test needs both on their way");
+                    store.EnsureResident(next, sent[1..]);
+                    for (int p = 0; p < Parts; p++) read(Samples, store.View(Name(next, p), sent[1]).Cast<byte, int>(), result.View.SubView((long)(r * Parts + p) * Samples, Samples), Stride);
+                    store.NextToken();
+                }
+                await accelerator.SynchronizeAsync();
+                got = await result.CopyToHostAsync<int>(0, Rounds * Parts * Samples);
+                for (int i = 0; i < got.Length; i++)
+                {
+                    int r = i / (Parts * Samples), p = i / Samples % Parts, want = ExpertWord(1 - r % Blocks, p, 2 * r + 1, Words - 1 - i % Samples * Stride);
+                    if (got[i] != want) throw new Exception($"a prompt's step after experts were sent ahead: round {r}, tensor {p}, sample {i % Samples} reads {got[i]}, expected {want}");
+                }
+            }
+
             // a step that ends between the calls: what it asked for was never confirmed, so it is missing again
             var never = new[] { Experts - 1, picks[^1][0] };
             if (!store.TryAdmitBeside(1, never, Name(1, Parts - 1), out var first) || !first[0]) throw new Exception($"expert {never[0]} was never asked for, yet it is on the device");
@@ -115,20 +140,23 @@ public abstract partial class MLTestBase
     private static void ExpertBytesToInt(Index1D i, ArrayView1D<byte, Stride1D.Dense> src, ArrayView1D<int, Stride1D.Dense> dst) => dst[i] = src[i];
 
     /// <summary>
-    /// A prompt's walk through the blocks (<see cref="ExpertStore.BeginPrompt"/>): 4 blocks x 8 experts of 3 x 512 KB, 20 slots, a prompt in 4 parts, then one in one piece. Every block needs 6 or 7
-    /// experts, in batches of 2 (3 in the last part, which is short: nothing may be sent ahead there into slots its kernels read); nothing is synchronized before the end, and long kernels keep the default stream behind. CUDA uploads on its second stream, the next block's experts already
-    /// beside this block's kernels: a missing wait on either side shows as the slot's old or next bytes. A pass that never ended leaves nothing marked as resident that was not written.
+    /// A prompt's walk through the blocks (<see cref="ExpertStore.BeginPrompt"/>): 4 blocks x 8 experts of 3 x 512 KB, 20 slots. Three rounds of 3 parts that pass each block together, the last round
+    /// with few experts, then a prompt in one piece that needs most experts and one that needs few; batches of 2. Nothing is synchronized before the end, and long kernels keep the default stream
+    /// behind. CUDA uploads on its second stream, the next block's experts already beside this block's kernels: a missing wait on either side shows as the slot's old or next bytes. A pass that never
+    /// ended leaves nothing marked as resident that was not written.
     /// </summary>
     [TestMethod(Timeout = 300000)]
     public async Task ExpertStore_PromptWalk_EveryReadSeesItsExpert() => await RunTest(async accelerator =>
     {
-        const int Blocks = 4, Experts = 8, Parts = 3, Batch = 2, SlotCount = 20, Words = 131072, Samples = 64, Stride = Words / Samples, Passes = 5;
+        const int Blocks = 4, Experts = 8, Parts = 3, Batch = 2, SlotCount = 20, Words = 131072, Samples = 64, Stride = Words / Samples;
+        var rounds = new (int Turns, int First, int Later)[] { (3, 6, 4), (3, 7, 4), (3, 3, 2), (1, 7, 0), (1, 3, 0), (1, 3, 0) };     // parts that take turns, and how many experts the first and the later ones need
         static string Name(int b, int p) => $"blk.{b}.part{p}";
         bool cuda = accelerator.AcceleratorType == AcceleratorType.Cuda;
         var read = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int>(ExpertSample);
         var busy = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, int>(ExpertBusy);
         using var work = accelerator.Allocate1D<float>(cuda ? 1 << 20 : 1 << 12);
-        using var result = accelerator.Allocate1D<int>(Passes * Blocks * Experts * Parts * Samples);
+        int reads = rounds.Sum(r => Blocks * (r.First + (r.Turns - 1) * r.Later));
+        using var result = accelerator.Allocate1D<int>(reads * Parts * Samples);
         foreach (bool pageable in cuda ? new[] { false, true } : new[] { true })
         {
             using var store = new ExpertStore(accelerator, Blocks, Experts) { Pageable = pageable };
@@ -142,44 +170,48 @@ public abstract partial class MLTestBase
                 }
             store.Open(SlotCount * 3L * Words * 4, Batch);
 
-            var rng = new Random(77); int uploadsBefore = 0; long before = 0;
-            var needs = new int[Passes * Blocks][];
-            for (int s = 0; s < needs.Length; s++) needs[s] = Enumerable.Range(0, Experts).OrderBy(_ => rng.Next()).Take(s / Blocks == 3 ? 3 : 6 + s % 2).Order().ToArray();
-            for (int pass = 0; pass < Passes; pass++)
+            var rng = new Random(77); var order = new List<(int Round, int Turn, int Block, int Expert)>(); int distinct = 0;
+            for (int round = 0; round < rounds.Length; round++)
             {
-                if (pass < 4) store.BeginPart(pass, 4); else store.BeginPart(0, 1);
-                store.NextToken(100);
+                var (turns, firstNeeds, laterNeed) = rounds[round];
                 for (int b = 0; b < Blocks; b++)
                 {
-                    var need = needs[pass * Blocks + b];
-                    if (!store.BeginPrompt(b, need, need.Select(e => 1 + e * 5).ToArray(), 100)) throw new Exception($"{need.Length} experts, {store.Slots} slots: refused");
-                    for (int at = 0; at < need.Length; at += Batch)
+                    var asked = new HashSet<int>();
+                    for (int turn = 0; turn < turns; turn++)
                     {
-                        int to = Math.Min(need.Length, at + Batch);
-                        busy((int)work.Length, work.View, cuda ? 4000 : 50);
-                        store.PromptBatch(to);
-                        for (int k = at; k < to; k++)
-                            for (int p = 0; p < Parts; p++)
-                                read(Samples, store.View(Name(b, p), need[k]).Cast<byte, int>(), result.View.SubView((((long)(pass * Blocks + b) * Experts + k) * Parts + p) * Samples, Samples), Stride);
+                        var need = Enumerable.Range(0, Experts).OrderBy(_ => rng.Next()).Take(turn == 0 ? firstNeeds : laterNeed).Order().ToArray();
+                        asked.UnionWith(need);
+                        if (turns > 1) store.BeginPart(turn, turns, again: round < 2, (turn + 1) * 100, turns * 100); else if (b == 0) store.NextToken(100);
+                        if (!store.BeginPrompt(b, need, need.Select(e => 1 + e * 5).ToArray(), 100)) throw new Exception($"{need.Length} experts, {store.Slots} slots: refused");
+                        for (int at = 0; at < need.Length; at += Batch)
+                        {
+                            int to = Math.Min(need.Length, at + Batch);
+                            if (round != 5) busy((int)work.Length, work.View, cuda ? 4000 : 50);       // the last round: nothing of its own delays a read
+                            store.PromptBatch(to);
+                            for (int k = at; k < to; k++)
+                            {
+                                for (int p = 0; p < Parts; p++) read(Samples, store.View(Name(b, p), need[k]).Cast<byte, int>(), result.View.SubView(((long)order.Count * Parts + p) * Samples, Samples), Stride);
+                                order.Add((round, turn, b, need[k]));
+                            }
+                        }
+                        store.EndPrompt();
                     }
-                    store.EndPrompt();
+                    distinct += asked.Count;
                 }
-                if (pass == 0) { before = store.UploadedBytes; uploadsBefore = (int)(before / (3L * Words * 4)); }
+                if (turns > 1) store.EndParts();
             }
-            store.BeginPart(0, 1);
             await accelerator.SynchronizeAsync();
             var got = await result.CopyToHostAsync<int>(0, result.Length);
-            for (int s = 0; s < needs.Length; s++)
-                for (int k = 0; k < needs[s].Length; k++)
-                    for (int p = 0; p < Parts; p++)
-                        for (int i = 0; i < Samples; i++)
-                        {
-                            int have = got[((s * Experts + k) * Parts + p) * Samples + i], want = ExpertWord(s % Blocks, p, needs[s][k], Words - 1 - i * Stride);
-                            if (have != want) throw new Exception($"{(pageable ? "pageable" : "page-locked")}, pass {s / Blocks} block {s % Blocks} expert {needs[s][k]} part {p} sample {i}: {have:X8}, expected {want:X8}");
-                        }
-            int uploads = (int)(store.UploadedBytes / (3L * Words * 4)), needed = needs.Sum(n => n.Length);
+            for (int n = 0; n < order.Count; n++)
+                for (int p = 0; p < Parts; p++)
+                    for (int i = 0; i < Samples; i++)
+                    {
+                        var (round, turn, b, e) = order[n]; int have = got[(n * Parts + p) * Samples + i], want = ExpertWord(b, p, e, Words - 1 - i * Stride);
+                        if (have != want) throw new Exception($"{(pageable ? "pageable" : "page-locked")}, round {round} block {b} part {turn} expert {e} tensor {p} sample {i}: {have:X8}, expected {want:X8}");
+                    }
+            int uploads = (int)(store.UploadedBytes / (3L * Words * 4));
             if (cuda && !pageable && (store.SentAheadUsed < 10 || store.SentAhead == store.SentAheadUsed)) throw new Exception($"{store.SentAhead} experts sent ahead, {store.SentAheadUsed} of them needed: the test wants right and wrong ones");
-            if (uploads - uploadsBefore > (needed - needs.Take(Blocks).Sum(n => n.Length)) * 3 / 4) throw new Exception($"{uploads - uploadsBefore} uploads after the first pass for {needed} experts: the walk keeps too little");
+            if (pageable && uploads > distinct * 9 / 10) throw new Exception($"{uploads} uploads for {distinct} experts, counted once for all parts of a round: the walk keeps too little");
 
             // a pass that an exception ended: its experts count as resident, but the last ones were never sent
             store.BeginPrompt(1, new[] { 0, 1, 2, 3, 4, 5, 6, 7 }, new[] { 1, 1, 1, 1, 1, 1, 1, 1 }, 100);
@@ -190,7 +222,7 @@ public abstract partial class MLTestBase
             got = await result.CopyToHostAsync<int>(0, 4 * Samples);
             for (int i = 0; i < got.Length; i++)
                 if (got[i] != ExpertWord(1, 2, new[] { 0, 5, 6, 7 }[i / Samples], Words - 1 - i % Samples * Stride)) throw new Exception($"after a pass that did not end: expert {new[] { 0, 5, 6, 7 }[i / Samples]} sample {i % Samples} is {got[i]:X8}");
-            Console.WriteLine($"[ExpertStore walk] {(pageable ? "pageable" : "page-locked")}: {needed} experts needed, {uploads} uploads, {store.SentAhead} of them ahead of their block, {store.SentAheadUsed} right");
+            Console.WriteLine($"[ExpertStore walk] {(pageable ? "pageable" : "page-locked")}: {order.Count} reads of {distinct} experts, {uploads} uploads, {store.SentAhead} of them before they were asked for, {store.SentAheadUsed} right");
         }
     });
 

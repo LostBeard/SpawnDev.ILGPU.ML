@@ -3423,7 +3423,40 @@ public class GraphExecutor : IDisposable
         }
     }
 
-    public async Task<Dictionary<string, Tensor>> RunAsync(Dictionary<string, Tensor> inputs)
+    public Task<Dictionary<string, Tensor>> RunAsync(Dictionary<string, Tensor> inputs) => RunWithPausesAsync(inputs, null);
+
+    /// <summary>
+    /// Where a run waits for its caller: before each node of <see cref="Before"/> it awaits <see cref="Paused"/>. Several runs, of one executor or of executors that share a pool, may be under way
+    /// like this as long as only one of them is ever between two pauses: the parts of a prompt take turns, block by block (<see cref="InferenceSession.PromptChunk"/>). The caller sets what the executor
+    /// keeps as properties (<see cref="DecodePastLen"/> and the state caches) before it lets a run go on. If <see cref="Paused"/> throws, the run gives its buffers back and ends with that exception.
+    /// </summary>
+    internal sealed record RunPauses(IReadOnlySet<int> Before, Func<Task> Paused);
+
+    /// <summary>For each two successive nodes of type <paramref name="opType"/> (the last operator of a block) the node between them before which the fewest tensors of a run are alive.</summary>
+    internal int[] CutsBetween(string opType)
+    {
+        var nodes = _graph.Nodes;
+        var lastUse = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (int i = 0; i < nodes.Length; i++) foreach (var name in nodes[i].RefInputNames) if (!string.IsNullOrEmpty(name)) lastUse[name] = i;
+        foreach (var name in _graph.OutputNames) lastUse[name] = nodes.Length;
+        var change = new int[nodes.Length + 2];                                   // of the number of live tensors, by the node before which it is counted
+        for (int i = 0; i < nodes.Length; i++)
+            foreach (var name in nodes[i].OutputNames)
+                if (!string.IsNullOrEmpty(name) && lastUse.TryGetValue(name, out int last) && last > i) { change[i + 1]++; change[last + 1]--; }
+        var cuts = new List<int>();
+        for (int i = 0, alive = 0, fewest = 0, at = -1; i < nodes.Length; i++)
+        {
+            alive += change[i];
+            if (at >= 0 && (at == 0 || alive < fewest)) { fewest = alive; at = i; }
+            if (nodes[i].OpType != opType) continue;
+            if (at > 0) cuts.Add(at);
+            at = 0;                                                                // the next node is the first candidate
+        }
+        return cuts.ToArray();
+    }
+
+    /// <summary><see cref="RunAsync"/>, waiting for the caller where <paramref name="pauses"/> says.</summary>
+    internal async Task<Dictionary<string, Tensor>> RunWithPausesAsync(Dictionary<string, Tensor> inputs, RunPauses? pauses)
     {
         // Restore (not clear) the published node on exit: a subgraph executor (If/Loop/Scan body) runs INSIDE
         // an outer node, so the outer run's node is the right attribution again once the body returns. Without
@@ -3434,18 +3467,19 @@ public class GraphExecutor : IDisposable
         int prevNode = CurrentRunNodeIndex;
         string? prevOp = CurrentRunOpType;
         var prevSink = _pool.SwapScratchSink(null);
-        _pool.BeginPlannedRun(this, PlannedReuseEligible);
+        // never planned with pauses: a plan gives a tensor the same buffer in every run, and here several runs hold theirs at once
+        _pool.BeginPlannedRun(this, PlannedReuseEligible && pauses == null);
         try
         {
             await ShaderCacheStore.WarmOnceAsync(_accelerator);   // browser WebGPU: the stored shaders, once per page, and their pipelines built, before this run loads kernels
-            var result = await RunAsyncCore(inputs);
+            var result = await RunAsyncCore(inputs, pauses);
             ShaderCacheStore.NoteRun(_accelerator);                 // new shaders generated: stored in the background once the page settles
             return result;
         }
         finally { _pool.EndPlannedRun(this); CurrentRunNodeIndex = prevNode; CurrentRunOpType = prevOp; _pool.SwapScratchSink(prevSink); }
     }
 
-    private async Task<Dictionary<string, Tensor>> RunAsyncCore(Dictionary<string, Tensor> inputs)
+    private async Task<Dictionary<string, Tensor>> RunAsyncCore(Dictionary<string, Tensor> inputs, RunPauses? pauses)
     {
         // Pool state at the START of a capture pass. A miss COUNT says the capture allocated; this says
         // WHY - an empty pool (warm primed nothing that survived) reads very differently from a pool full
@@ -3828,13 +3862,14 @@ public class GraphExecutor : IDisposable
         // Periodic GPU command-buffer drain: flush + wait every SyncIntervalNodes nodes, or early when the
         // deferred-release backlog exceeds MaxPendingReleaseBytes, then return the deferred buffers. Shared by
         // both execution paths so peak GPU memory is bounded to ~(live set + cap) regardless of which path ran.
+        bool drainNow = false;     // before a pause: what this run no longer needs is for the others
         async Task DrainPointAsync()
         {
             // CUDA-graph capture records this forward; a synchronize would abort the capture. The
             // captured forward is warm, so skipping the drain leaks no buffers within the single pass.
             // A WebGPU forward capture keeps its drains - see KeepDrainsDuringCapture.
             if (SuppressDrains && !KeepDrainsDuringCapture) return;
-            if (nodeIdx % EffectiveSyncInterval == 0 || pendingReleaseBytes - pinnedBytesFloor >= EffectiveMaxPendingReleaseBytes)
+            if (drainNow || nodeIdx % EffectiveSyncInterval == 0 || pendingReleaseBytes - pinnedBytesFloor >= EffectiveMaxPendingReleaseBytes)
             {
                 if (nodeIdx % EffectiveSyncInterval != 0) LastRunSyncDrainByBytesCount++;
                 _drainSw.Restart();
@@ -4026,6 +4061,18 @@ public class GraphExecutor : IDisposable
             }
             // The previous node is finished on every path through this body (including each `continue`).
             ScheduleNodeScratch(scratchNode);
+            if (pauses != null && pauses.Before.Contains(foldLoopIdx))
+            {
+                if (pendingReleaseBytes > 0) { drainNow = true; await DrainPointAsync(); drainNow = false; }
+                try { await pauses.Paused(); }
+                catch
+                {
+                    foreach (var (nm, t) in tensors) if (refCounts.TryGetValue(nm, out var rc) && rc > 0 && rc < int.MaxValue) _pool.Return(t);
+                    foreach (var (nm, h) in halfTensors) if (refCounts.TryGetValue(nm, out var rc) && rc > 0 && rc < int.MaxValue) _pool.ReturnHalf(h);
+                    throw;
+                }
+                _pool.SwapScratchSink(SuppressDrains || UseCaptureParamSlots ? null : nodeScratch);     // another run's since
+            }
             scratchNode = node;
             CurrentRunNodeIndex = nodeIdx;   // published for BufferPool reclaim attribution (see CurrentRunNodeIndex doc)
             CurrentRunOpType = node.OpType;
@@ -5098,7 +5145,7 @@ public class GraphExecutor : IDisposable
                 {
                     var rshape = (runtimeOutputShapes.Length > 0 ? runtimeOutputShapes[0] : node.OutputShapes[0]).ToArray();
                     for (int d = 0; d < rshape.Length; d++) if (rshape[d] <= 0) rshape[d] = 1;
-                    if (TensorHelpers.ElementCount(rshape) == src.ElementCount && _pool.Rename(srcName, outName))
+                    if (TensorHelpers.ElementCount(rshape) == src.ElementCount && _pool.Rename(srcName, outName, src))
                     {
                         if (capturePinned.Contains(srcName)) capturePinned.Add(outName);   // same buffer, same replayability
                         tensors[outName] = new Tensor(src.Data, rshape, outName);
@@ -5140,7 +5187,7 @@ public class GraphExecutor : IDisposable
                     && !src.IsHalf && !nodeInputs[1].IsHalf && !nodeInputs[2].IsHalf && src.ElementCount >= 4096
                     && tensors.TryGetValue(srcName, out var st) && ReferenceEquals(st, src)
                     && refCounts.TryGetValue(srcName, out var rc) && rc == 1
-                    && !_graph.OutputNames.Contains(srcName) && _pool.Rename(srcName, outName))
+                    && !_graph.OutputNames.Contains(srcName) && _pool.Rename(srcName, outName, src))
                 {
                     var shape = src.Shape;
                     var (nN, nC, _, _) = shape.Length >= 4 ? LayoutHelper.GetDims(shape, Format)

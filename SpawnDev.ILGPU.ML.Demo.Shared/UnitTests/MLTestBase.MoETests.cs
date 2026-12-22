@@ -348,8 +348,9 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
-    /// A prompt in three parts, the last one short, and four decoded tokens through three blocks whose 36 experts share 26 slots (ExpertStore.BeginPrompt: evictions follow the walk through the blocks, and on CUDA the
-    /// uploads run beside the kernels, the next block's before its routing is known). Every output has the bits it has when each batch waits for its own uploads and the least used expert goes.
+    /// A prompt in three parts that pass each block together, the last one short, and four decoded tokens through three blocks whose 36 experts share 26 slots (ExpertStore.BeginPrompt: evictions follow
+    /// the walk through the blocks, and on CUDA the uploads run beside the kernels, the next block's before its routing is known). Every output has the bits it has when one part follows the other, each
+    /// batch waits for its own uploads and the least used expert goes.
     /// </summary>
     [TestMethod(Timeout = 300000)]
     public Task MoE_Prompt_WalkThroughTheBlocks_SameBits() => RunTest(async accelerator =>
@@ -370,7 +371,7 @@ public abstract partial class MLTestBase
         bool walkWas = ExpertStore.PromptWalk;
         try
         {
-            async Task<(List<float[]> Out, long Uploads, long Ahead, long Used)> Run(bool walk)
+            async Task<(float[][] Out, long Uploads, long Ahead, long Used)> Run(bool walk)
             {
                 ExpertStore.PromptWalk = walk;
                 using var store = new ExpertStore(accelerator, Blocks, nExpert);
@@ -380,13 +381,14 @@ public abstract partial class MLTestBase
                 store.Open(SlotCount * expert, topK);
                 using var registry = new OperatorRegistry(accelerator) { QuantizedWeightTypes = types, Experts = store };
                 using var moe = new MoEOperator(registry) { BatchRows = 64 };                 // several batches a block
-                var pool = new BufferPool(accelerator); var result = new List<float[]>();
+                var pool = new BufferPool(accelerator); var result = new float[steps.Length * Blocks][];
+                var order = Enumerable.Range(0, steps.Length * Blocks).Select(i => (Step: i / Blocks, Block: i % Blocks));
+                if (walk) order = order.OrderBy(o => o.Step < Parts ? o.Block * Parts + o.Step : o.Step * 1000 + o.Block).ToArray();       // all parts through a block, then the next block
                 try
                 {
-                    for (int s = 0; s < steps.Length; s++)
+                    foreach (var (s, b) in order)
                     {
-                        store.BeginPart(s < Parts ? s : 0, s < Parts ? Parts : 1);
-                        for (int b = 0; b < Blocks; b++)
+                        if (walk && s < Parts) store.BeginPart(s, Parts, false, steps.Take(s + 1).Sum(), steps.Take(Parts).Sum()); else store.EndParts();
                         {
                             int T = steps[s];
                             var blank = new Tensor(none.View, new[] { 1, 4 }, "blank");
@@ -397,7 +399,7 @@ public abstract partial class MLTestBase
                                 Attributes = new Dictionary<string, object> { ["n_expert"] = (long)nExpert, ["n_expert_used"] = (long)topK, ["n_ff"] = (long)nFf, ["act"] = "silu" },
                                 Pool = pool, InputNames = new[] { "x", $"router{b}", "", $"gate{b}", "", $"up{b}", "", $"down{b}", "" }, Registry = registry,
                             });
-                            result.Add(await outBuf.CopyToHostAsync<float>(0, T * nEmbd));
+                            result[s * Blocks + b] = await outBuf.CopyToHostAsync<float>(0, T * nEmbd);
                         }
                     }
                     return (result, store.UploadedBytes / expert, store.SentAhead, store.SentAheadUsed);
@@ -406,7 +408,8 @@ public abstract partial class MLTestBase
             }
             var plain = await Run(false); var walked = await Run(true);
             if (cuda ? walked.Used < 5 : walked.Ahead != 0) throw new Exception($"{walked.Ahead} experts sent ahead of their block, {walked.Used} of them needed");
-            for (int i = 0; i < plain.Out.Count; i++)
+            if (walked.Uploads >= plain.Uploads) throw new Exception($"{walked.Uploads} uploads along the walk, {plain.Uploads} without");
+            for (int i = 0; i < plain.Out.Length; i++)
                 for (int n = 0; n < plain.Out[i].Length; n++)
                     if (BitConverter.SingleToInt32Bits(walked.Out[i][n]) != BitConverter.SingleToInt32Bits(plain.Out[i][n]))
                         throw new Exception($"step {i / Blocks} block {i % Blocks}: value {n} is {walked.Out[i][n]:G9}, {plain.Out[i][n]:G9} when every batch waits for its uploads");

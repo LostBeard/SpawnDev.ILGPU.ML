@@ -141,13 +141,39 @@ PEAK below ~11 GB, so it has to count what is allocated after it.
 | the same part of every block | 15.0 | 23.7 |
 | experts that miss change places with ones that miss less (at most 4 a token) | 12.7 (1.6 changes) | 22.0 (3.8 changes) |
 
-**Next: the next block's router.** On the full trace router l + 1, applied to block l's MoE input, names 4.51 of the 8 experts of block l + 1 (5.89 in its best 16). What counts are the ones that miss:
+**The next block's router: BUILT, no gain measured yet** (Lore, full model, four chats: 47.5 ms a token without, 47.3 with 2 a block; the replay above had said 3 ms). On the full trace router l + 1, applied to block l's MoE input, names 4.51 of the 8 experts of block l + 1 (5.89 in its best 16). What counts are the ones that miss:
 `sim_expert_prefetch.py .. --next` replays it once the logits are there. Design:
 - The graph gives MoE node l the router (and bias) of block l + 1 as optional inputs; one more row product, and both rows of logits come back in the one readback.
 - After its own uploads, block l's step sends the best candidates that are not on the device on the second stream. They take slots by the same policy, never one of block l's experts, at a priority below a
   real use, so a wrong guess is the first to go.
 - In block l + 1 a preloaded expert counts as "on its way": it runs in the second launch, behind the event. Anything else that uploads or reads a slot on the default stream first waits for the second one.
 - Only from page-locked memory: a copy from pageable memory can hold the host, which has kernels to launch.
+
+## A long prompt: all parts through one block, then the next (2026-12-22, branch `tuvok/expert-overlap`)
+
+A prompt runs in parts of 1,024 tokens (`InferenceSession.PromptChunk`), and a part needs about 8,500 of the 10,240 experts. One part after the other therefore walks the whole store past a pool that holds a
+third of it, once a part. Measured, RTX 2060, 6,000 tokens (Lore, 6faff8cc and before the walk):
+
+| part | pool | prompt | uploads |
+|---|---|---|---|
+| 1,024 | 6,937 MB | 34.6 s | 51,002 |
+| 2,048 | 6,500 MB | 25.9 s | 27,593 |
+| 4,096 | 5,700 MB | 23.9 s | 18,946 |
+
+Larger parts cost the pool what they save. With every expert resident a part takes about 1.9 s, so 6,000 tokens about 11 s: the rest is uploads.
+
+**The order.** Up to four parts (`ExpertStore.PartsTogether`, env GGUF_MOE_PARTS_TOGETHER, 1 = one after the other) take turns: all of them pass a block, then all pass the next. An expert is uploaded at most once
+a round, 10,240 for 4,096 tokens. Between two blocks a part keeps its residual only (32 KB a token; `GraphExecutor.CutsBetween` finds the node with the fewest live tensors), against ~370 KB a token inside a block.
+
+- `GraphExecutor.RunWithPausesAsync` waits before the cut nodes; `InferenceSession.RunPartsTogetherAsync` lets one run at a time go on. K/V store, recurrent state and n-gram history are addressed by position or
+  by block, so each block still sees the parts in order. A run that is under way holds its buffers, so planned buffers are off, and a buffer is handed on by itself, not by its name.
+- `ExpertStore.BeginPrompt` / `PromptBatch` / `EndPrompt`: uploads run on the second stream beside the kernels (CUDA). When the parts need three quarters of a block's experts, the block's others are sent after the
+  first part, then the next block's, before its routing is known.
+- `ExpertSlotPolicy.AdmitPrompt`: a block's experts keep their slots until all parts are through. Another round follows: the blocks just behind go first (least recently used would evict what the next round needs
+  first). The last round: what was used rarely goes first, and what decoding will ask for stays.
+- A part that fails: the others give their buffers back and the recurrent state is void; only a new sequence can follow.
+
+Tiny model, 17 of 32 slots, 22 tokens in four parts: 11 uploads against 42 one after the other, the same bits, also with every rented buffer filled with NaN. **The full model is not measured yet.**
 
 ## The alternative to measure against: compute misses on the CPU
 
@@ -173,7 +199,7 @@ measured hit rate leaves transfer as the bottleneck.
    loaders fill the store (`expertCacheBytes`). `Qwen4Exp_ExpertCache_GivesTheBitsOfTheResidentModel`: 3 and 2 of 32 slots, prefill and decode,
    exact bits (not on WebGL: the Gated DeltaNet scan). A token's experts add up in expert order; in order of their weights the sum depended on how
    the rows were cut into batches (red check D1). OPEN: `ExpertStore.WorkingBytes`, what the automatic pool leaves free, is not measured.
-4. **Prefill streaming** (grouped experts per chunk, upload/compute overlap).
+4. **Prefill streaming.** BUILT (above, "A long prompt"); OPEN: the 6,000-token prompt on NV1080, and the peak of its card memory.
 5. Decide on the CPU-miss path from 1 + 2.
 6. End check: full model on NV1080, 50 greedy tokens vs llama.cpp top-1, tok/s vs the yardstick.
 

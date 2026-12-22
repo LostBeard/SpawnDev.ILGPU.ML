@@ -20,8 +20,9 @@ internal sealed class ExpertSlotPolicy
     private readonly int[] _keyOf;                  // slot -> (block, expert), -1 = free
     private readonly double[] _slotPriority;        // _priority by slot, plus the block's Dearness (the eviction scan reads this one array); +infinity while a step needs the slot
     private readonly double[] _dearness;            // by block
-    private int _walkBlock = -1;                    // the block of a prompt's pass (AdmitPrompt); its evictions follow the walk through the blocks, see WalkOrder
+    private int _walkBlock = -1;                    // the block a prompt is in (AdmitPrompt .. EndPrompt): its experts keep their slots, and evictions follow the walk through the blocks, see WalkOrder
     private bool _walkAgain;                        // another pass over all blocks follows this one
+    private double _walkEnd;                        // the clock (in half-lives) at the end of this pass
     private readonly Stack<int> _free = new();
     private double[] _victimPriority = new double[8];
     private int[] _victimSlot = new int[8];
@@ -57,23 +58,28 @@ internal sealed class ExpertSlotPolicy
     /// <summary>Moves the clock the decay runs on: by one for a decoded token, by its length for a prompt.</summary>
     public void NextToken(int tokens = 1) => _token += tokens;
 
+    /// <summary>The clock: tokens so far. Parts of a prompt that take turns set it to where each of them is.</summary>
+    public long Token { get => _token; set => _token = value; }
+
     /// <summary>
     /// One block's step: gives every expert in <paramref name="experts"/> (distinct ids) a slot. <paramref name="missed"/>[i] = the caller must upload
     /// expert i into <paramref name="slots"/>[i] before the block's kernels read it. None of this step's experts is evicted for another of them.
     /// Returns the number of misses. If an upload then fails, call <see cref="Forget"/> for it, or a later step reads a slot that was never filled.
     /// </summary>
-    public int Admit(int block, ReadOnlySpan<int> experts, Span<int> slots, Span<bool> missed) { _walkBlock = -1; return Admit(block, experts, default, 1, slots, missed); }
+    public int Admit(int block, ReadOnlySpan<int> experts, Span<int> slots, Span<bool> missed) { EndPrompt(); return Admit(block, experts, default, 1, slots, missed); }
 
     /// <summary>
-    /// <see cref="Admit(int, ReadOnlySpan{int}, Span{int}, Span{bool})"/> for all experts one block needs for <paramref name="tokens"/> tokens at once; <paramref name="uses"/>[i] = how many of them
-    /// picked expert i. A prompt walks the blocks in order, in several passes when it runs in parts, so what is needed last is known, and "least recently used" would evict exactly what the next
-    /// pass needs first. <paramref name="again"/> (another pass follows): the blocks just behind go first, and dear ones only when nothing cheap is left. The last pass: behind the walk
-    /// goes what was used rarely, then what is still ahead, and last what the decoding that follows will ask for all the time. Neither <paramref name="again"/> nor <paramref name="most"/> (a block needs most of its experts):
-    /// a short prompt, evicted for as in decoding.
+    /// <see cref="Admit(int, ReadOnlySpan{int}, Span{int}, Span{bool})"/> for all experts a block needs for <paramref name="tokens"/> tokens at once; <paramref name="uses"/>[i] = how many of them
+    /// picked expert i. With <paramref name="walk"/> the block's experts keep their slots until <see cref="EndPrompt"/> (or a call for another block), so that all parts of a prompt that are under way
+    /// together find them, and evictions follow the prompt's walk through the blocks: what is needed last is known, and "least recently used" would evict exactly what the next pass needs first.
+    /// <paramref name="again"/> (another pass follows): the blocks just behind go first, and dear ones only when nothing cheap is left. The last pass: behind the walk goes what was used rarely, then
+    /// what is still ahead, and last what the decoding that follows will ask for all the time. <paramref name="end"/>: the clock (<see cref="Token"/>) at the end of the pass. Without
+    /// <paramref name="walk"/>: a short prompt, evicted for as in decoding.
     /// </summary>
-    public int AdmitPrompt(int block, ReadOnlySpan<int> experts, ReadOnlySpan<int> uses, int tokens, bool again, bool most, Span<int> slots, Span<bool> missed)
+    public int AdmitPrompt(int block, ReadOnlySpan<int> experts, ReadOnlySpan<int> uses, int tokens, long end, bool again, bool walk, Span<int> slots, Span<bool> missed)
     {
-        _walkBlock = again || most ? block : -1; _walkAgain = again;
+        if (block != _walkBlock || !walk) EndPrompt();
+        _walkBlock = walk ? block : -1; _walkAgain = again; _walkEnd = end / _halfLife;
         return Admit(block, experts, uses, tokens, slots, missed);
     }
 
@@ -109,7 +115,7 @@ internal sealed class ExpertSlotPolicy
                 _keyOf[s] = key; _slotOf[key] = s; slots[i] = s;
             }
         }
-        for (int i = 0; i < n; i++) _slotPriority[slots[i]] = _walkBlock >= 0 ? double.PositiveInfinity : _priority[_keyOf[slots[i]]] + _dearness[block];      // a prompt's stay taken until EndPrompt
+        for (int i = 0; i < n; i++) _slotPriority[slots[i]] = _walkBlock >= 0 ? double.PositiveInfinity : _priority[_keyOf[slots[i]]] + _dearness[block];      // a prompt's keep theirs until EndPrompt
         Hits += n - misses; Misses += misses;
         return misses;
     }
@@ -146,7 +152,7 @@ internal sealed class ExpertSlotPolicy
     }
 
     /// <summary>
-    /// Slots for the experts that the next block of a prompt's walk will probably need, in the pass of the block before it (after <see cref="AdmitPrompt"/>): like <see cref="Reserve"/>, but it takes the
+    /// Slots for the experts that a prompt will probably need later in the block it is in, or in the next one (after <see cref="AdmitPrompt"/>): like <see cref="Reserve"/>, but it takes the
     /// place only of experts behind the walk, never of one this block or a block ahead needs. Their priority stays what earlier uses made it: a wrong guess is the first to go afterwards.
     /// Nothing in a short prompt (<see cref="AdmitPrompt"/> evicted as in decoding): there the running block's experts are not held.
     /// </summary>
@@ -169,16 +175,17 @@ internal sealed class ExpertSlotPolicy
                 s = _victimSlot[v++]; _slotOf[_keyOf[s]] = -1;
             }
             int key = Key(next, chosen[done]);
-            _keyOf[s] = key; _slotOf[key] = s; _slotPriority[s] = _priority[key] + _dearness[next]; slots[done] = s;
+            _keyOf[s] = key; _slotOf[key] = s; _slotPriority[s] = next == _walkBlock ? double.PositiveInfinity : _priority[key] + _dearness[next]; slots[done] = s;
         }
         return done;
     }
 
-    /// <summary>The kernels of a prompt's block are queued and its uploads sent: its experts may give up their slots again.</summary>
-    public void EndPrompt(ReadOnlySpan<int> experts)
+    /// <summary>All parts of the prompt are through the block and its uploads are sent: its experts may give up their slots again.</summary>
+    public void EndPrompt()
     {
         if (_walkBlock < 0) return;
-        foreach (int e in experts) if (_slotOf[Key(_walkBlock, e)] is >= 0 and int s) _slotPriority[s] = _priority[Key(_walkBlock, e)] + _dearness[_walkBlock];
+        for (int e = 0; e < _experts; e++) if (_slotOf[Key(_walkBlock, e)] is >= 0 and int s) _slotPriority[s] = _priority[Key(_walkBlock, e)] + _dearness[_walkBlock];
+        _walkBlock = -1;
     }
 
     // Eviction order during a prompt's walk, smallest first. Every block needs most of its experts in every pass, so an expert's worth is the upload it saves at its next use, if it stays that long.
@@ -191,7 +198,7 @@ internal sealed class ExpertSlotPolicy
         double far = (_dearness[b] > 0 ? 2 * _blocks : 0) - blocksUntil;
         if (_walkAgain) return far;
         // the last pass: behind the walk, what decoding will rarely ask for; then what is still ahead (one upload each, which can hide behind kernels); last what decoding asks for all the time
-        return b > _walkBlock ? Ahead + far : p < _token / _halfLife + Often ? p : 2 * Ahead + p;
+        return b > _walkBlock ? Ahead + far : p < _walkEnd + Often ? p : 2 * Ahead + p;
     }
 
     /// <summary>The expert is not on the device after all (its upload failed): frees its slot.</summary>

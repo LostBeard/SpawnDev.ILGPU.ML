@@ -82,7 +82,7 @@ public abstract partial class MLTestBase
     /// <summary>
     /// A prompt in parts walks all blocks in circles (<see cref="ExpertSlotPolicy.AdmitPrompt"/>). 6 blocks of 8 experts, all needed in every pass, 32 slots: evicting the least recently used one misses
     /// everything in every pass; what is needed last must go instead. Blocks that are dear to bring back stay once they are there. After the last pass the experts used most are on the device,
-    /// of every block. And an upload ahead for the next block takes nothing from the running block or from one ahead.
+    /// of every block. An upload ahead takes nothing from the running block or from one ahead, and what one part of the prompt needed in a block stays until all parts are through it.
     /// </summary>
     [TestMethod]
     public Task ExpertSlotPolicy_PromptWalk_EvictsWhatIsNeededLast()
@@ -96,9 +96,9 @@ public abstract partial class MLTestBase
             p.NextToken(Tokens);
             for (int b = 0; b < Blocks; b++)
             {
-                int m = p.AdmitPrompt(b, all, uses, Tokens, again, most: true, slots, missed);
+                int m = p.AdmitPrompt(b, all, uses, Tokens, p.Token, again, walk: true, slots, missed);
                 if (slots.Distinct().Count() != Experts || all.Any(e => p.SlotOf(b, e) != slots[e])) throw new Exception($"block {b}: slots {string.Join(",", slots)}");
-                p.EndPrompt(all);
+                p.EndPrompt();
                 if (b >= from) misses += m;
             }
             return misses;
@@ -120,18 +120,30 @@ public abstract partial class MLTestBase
 
         // ahead: block 3 runs, 4 is next. Behind it lie 0..2
         var ahead = new ExpertSlotPolicy(Blocks, Experts, Slots); ahead.NextToken(Tokens);
-        foreach (int b in new[] { 5, 0, 1 }) { ahead.AdmitPrompt(b, all, uses, Tokens, true, true, slots, missed); ahead.EndPrompt(all); }
-        ahead.AdmitPrompt(3, all, uses, Tokens, true, true, slots, missed);
+        foreach (int b in new[] { 5, 0, 1 }) { ahead.AdmitPrompt(b, all, uses, Tokens, ahead.Token, true, true, slots, missed); ahead.EndPrompt(); }
+        ahead.AdmitPrompt(3, all, uses, Tokens, ahead.Token, true, true, slots, missed);
         var chosen = new int[Experts]; var given = new int[Experts];
         int n = ahead.ReservePrompt(4, all, chosen, given);
         if (n == 0 || all.Any(e => ahead.SlotOf(3, e) < 0) || all.Any(e => ahead.SlotOf(5, e) < 0)) throw new Exception($"{n} sent ahead, block 3 has {all.Count(e => ahead.SlotOf(3, e) >= 0)} experts left, block 5 {all.Count(e => ahead.SlotOf(5, e) >= 0)}");
         for (int i = 0; i < n; i++) if (ahead.SlotOf(4, chosen[i]) != given[i]) throw new Exception($"expert {chosen[i]} was given slot {given[i]} and has {ahead.SlotOf(4, chosen[i])}");
 
-        // a short last part holds none of the running block's slots, so nothing may be sent ahead into them
+        // a short prompt holds none of the running block's slots, so nothing may be sent ahead into them
         var brief = new ExpertSlotPolicy(Blocks, Experts, Slots); brief.NextToken(1);
-        for (int b = 0; b < 4; b++) { brief.AdmitPrompt(b, all, uses, Tokens, false, true, slots, missed); brief.EndPrompt(all); }
-        brief.AdmitPrompt(4, all.AsSpan(0, 2), new[] { 1, 1 }, 2, false, false, slots.AsSpan(0, 2), missed.AsSpan(0, 2));
+        for (int b = 0; b < 4; b++) { brief.AdmitPrompt(b, all, uses, Tokens, brief.Token, false, true, slots, missed); brief.EndPrompt(); }
+        brief.AdmitPrompt(4, all.AsSpan(0, 2), new[] { 1, 1 }, 2, brief.Token, false, false, slots.AsSpan(0, 2), missed.AsSpan(0, 2));
         if (brief.ReservePrompt(5, all, chosen, given) is > 0 and int taken) throw new Exception($"a short prompt gave {taken} slots to the next block");
+
+        // two parts in block 2: what the first one needed, and what was sent for the second, stays while the second takes 16 more slots; after EndPrompt it may go
+        var held = new ExpertSlotPolicy(Blocks, 16, Slots); held.NextToken(Tokens); held.Token = 10;
+        int[] early = { 0, 1, 2, 3 }, late = { 4, 5, 6, 7 }, many = Enumerable.Range(0, 16).ToArray(), few = { 1, 1, 1, 1 };
+        void Part(int block, int[] experts) => held.AdmitPrompt(block, experts, experts.Select(_ => 1).ToArray(), Tokens, 100, false, true, new int[experts.Length], new bool[experts.Length]);
+        Part(0, many); Part(1, many); Part(2, early);
+        int rest = held.ReservePrompt(2, many.AsSpan(0, 8), new int[16], new int[16]);
+        int next = held.ReservePrompt(3, many, new int[16], new int[16]);
+        Part(2, late);
+        if (rest != 4 || next != 16 || many.Take(8).Any(e => held.SlotOf(2, e) < 0)) throw new Exception($"{rest} of 4 sent for the later part, {next} of 16 for the next block, {many.Take(8).Count(e => held.SlotOf(2, e) >= 0)} of the block's 8 are there");
+        Part(3, many); Part(4, many);
+        if (many.Take(8).Count(e => held.SlotOf(2, e) >= 0) == 8) throw new Exception("the experts of a block the prompt has left keep their slots");
         return Task.CompletedTask;
     }
 

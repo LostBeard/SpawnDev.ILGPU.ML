@@ -81,6 +81,9 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
     /// </summary>
     public int LiveNamedCount => _namedBuffers.Count;
 
+    /// <summary>Buffers rented and not returned, also those whose name another tensor has rented since.</summary>
+    internal int LiveBufferCount { get { lock (_sync) return _live.Count + _liveHalf.Count; } }
+
     /// <summary>The rented (not yet Returned) fp32 buffers by name and size, largest first. Diagnostic: diff it across runs to name a rent that never comes back.</summary>
     public List<(string Name, long Bytes)> LiveNamedBuffers()
     {
@@ -1021,14 +1024,17 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
     /// <summary>Transfer a live (rented) fp32 buffer's pool ownership from one name to another — the zero-copy
     /// Reshape ownership-handoff (the executor rebinds a single-consumer input's buffer to the reshape output
     /// instead of renting+copying). After this, <see cref="Return"/>(tensor named <paramref name="newName"/>)
-    /// frees the buffer. No-op if <paramref name="oldName"/> isn't a live named buffer. Returns true if moved.</summary>
-    public bool Rename(string oldName, string newName)
+    /// frees the buffer. No-op if <paramref name="oldName"/> isn't a live named buffer. Returns true if moved.
+    /// <paramref name="tensor"/>: the tensor handed over. When another run has rented its name since (the parts of a prompt take turns), its own buffer moves, not the one the name records.</summary>
+    public bool Rename(string oldName, string newName, Tensor? tensor = null)
     {
         if (oldName == newName) return true;
         lock (_sync)
         {
-            if (!_namedBuffers.TryGetValue(oldName, out var buf)) return false;
-            _namedBuffers.Remove(oldName);
+            MemoryBuffer1D<float, Stride1D.Dense>? buf;
+            if (tensor != null && BufferOf(tensor.Data) is { } own && _live.TryGetValue(own, out var orphaned) && orphaned.Name == null) buf = orphaned.Buffer;
+            else if (_namedBuffers.TryGetValue(oldName, out buf)) _namedBuffers.Remove(oldName);
+            else return false;
             // Overwrites any prior newName entry (the reshape never pre-rents one); a live one it displaces is orphaned.
             if (_namedBuffers.TryGetValue(newName, out var displaced) && !ReferenceEquals(displaced, buf)
                 && _live.TryGetValue(displaced.Buffer, out var orphan))

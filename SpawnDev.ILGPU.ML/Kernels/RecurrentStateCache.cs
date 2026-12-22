@@ -112,6 +112,9 @@ public sealed class RecurrentStateCache : IDisposable
     /// <summary>Record the cursor the state now describes (a block without a history still advances it).</summary>
     public void Advance(int pastLen, int seq) => StatePos = pastLen + seq;
 
+    /// <summary>A step failed half way: the state describes no cursor any more, so nothing can continue from it until <see cref="Reset"/>.</summary>
+    internal void Invalidate() => StatePos = -1;
+
     /// <summary>A device-side copy of every state buffer and the cursor they describe.</summary>
     public sealed class Snapshot : IDisposable
     {
