@@ -1,7 +1,10 @@
 # Qwen4: pictures (plan, Lore, 2026-12-22)
 
 Goal: a picture in a chat with Qwen4-35B-A3B gives the answer llama.cpp gives. Reference: llama.cpp (MIT, `C:/Users/TJ/.unsloth/llama.cpp`, attribution where code follows it). Read in its code and in the header of
-Unsloth's `mmproj-F16.gguf` (858 MB, 334 tensors; also BF16 and F32); nothing here has been run yet.
+Unsloth's `mmproj-F16.gguf` (858 MB, 334 tensors; also BF16 and F32), and in the original (transformers, `modeling_qwen4_moe.py`, Apache-2.0).
+
+State 2026-12-22 18:35: the tower's reference values stand. `tools/qwen4exp-ref/qwen4_vision_ref.py` (numpy, fp32) against llama.cpp's own library (`vision_llama.py`, mtmd.dll on the CPU), a drawn picture of 256 x 192,
+48 tokens: difference 0.0011 rms of 0.065, cosine of a token 0.998 to 1.000, and 0.00003 / 0.99999 once the reference rounds the patch input and the GELU to 16 bits as ggml does. So the difference is llama.cpp's rounding.
 
 ## The vision tower (`clip.projector_type = qwen3vl_merger`, `tools/mtmd/models/qwen3vl.cpp`)
 
@@ -15,9 +18,10 @@ Unsloth's `mmproj-F16.gguf` (858 MB, 334 tensors; also BF16 and F32); nothing he
 | merger | `post_ln`, four neighbours side by side (4608), `mm.0`, GELU, `mm.2` -> 2048 = the model's width |
 | deepstack | none: `is_deepstack_layers` is false for all 27 |
 
-`clip.use_gelu` is true: `FFN_GELU` in the blocks, and the merger has it fixed. In ggml that is the tanh form (`ggml_gelu`; the exact one is `ggml_gelu_erf`). Transformers may use the exact form in the merger: to be
-checked against its code, the two differ by up to about 1e-3 in a value.
-Size: `smart_resize` to multiples of 32 px (Python's round, half to even), aspect kept, within the smallest and largest pixel count; bicubic; mean and std 0.5. A 768 x 768 picture is 2,304 patches and 576 tokens.
+`clip.use_gelu` is true: `FFN_GELU` in the blocks, and the merger has it fixed. In ggml that is the tanh form (`ggml_gelu`; the exact one is `ggml_gelu_erf`). The original
+has the tanh form in the blocks (`gelu_pytorch_tanh`) but the EXACT one in the merger (`nn.GELU`). We follow the original.
+Size: `smart_resize` to multiples of 32 px (Python's round, half to even), aspect kept, within the smallest and largest pixel count; bicubic; mean and std 0.5.
+The original allows 65,536 to 16,777,216 pixels (64 to 16,384 tokens), llama.cpp 8 to 4,096 tokens. A 768 x 768 picture is 2,304 patches and 576 tokens.
 
 ## The language side (`src/models/qwen4exp.cpp`)
 
