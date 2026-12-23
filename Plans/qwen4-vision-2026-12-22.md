@@ -35,13 +35,44 @@ from llama.cpp's, with our picture values and with its own. So numpy computed th
 | picture question, 118 tokens | 0.015 | 0.67 | 1.17 |
 | text question, 102 tokens | 0.57 | 0.57 | 1.98 |
 
-In the text question all chosen experts are numpy's through block 8; then one choice in block 9 has a gap of 0.00007 in the router (99.7 % have a larger one) and falls the other way, and 413 of 4,080 differ in the end. Whether
-the 0.67 is the bf16 store as such or one flipped choice too is open (Tuvok's objection), as is an F16 store. One prompt each: no statistics. For comparisons with the reference take fp32 (GGUFPICTURE ... f32).
+One prompt each says little, so later that night five prompts, and the store apart from the experts it flips: numpy with K (rotated) and V rounded as the store does and every block forced to the reference's experts
+("alone"). The same measure, rms from numpy fp32; the experts chosen differently, of 25,440:
 
-Tower with Tuvok's attention for whole prompts (f55ef96c), RTX 2060 stuck at 1,200 to 1,470 MHz that evening, new / old kernels: 256 x 192 0.19 / 0.35 s, 992 x 416 2.5 / 14.7 s, 768 x 768 4.4 / 29.0 s. The table above is
-from the afternoon at 1,935 MHz.
+| prompt | tokens | ours, fp32 store | ours, bf16 store | bf16 alone | fp16 alone |
+|---|---|---|---|---|---|
+| shapes | 118 | 0.015 | 0.67 | 0.031 | 0.0033 |
+| note | 109 | 0.89 | 1.13 | 0.017 | 0.0016 |
+| bars | 109 | 0.19 | 0.38 | 0.009 | 0.0011 |
+| two pictures | 198 | 1.05 | 1.01 | 0.022 | 0.0016 |
+| no picture | 102 | 0.57 | 0.57 | 0.012 | 0.0011 |
+| experts that differ | | 14.7 % | 25.1 % | 0 | 0 |
 
-Open: the size of a flip against the store's own error; WebGL; a picture in the demo; drafts with pictures on the full model; the tower's memory beside the experts; video.
+So what is seen is flipped experts, with either store; bf16 starts them at router gaps up to 0.003, fp32 up to 0.00007. An fp16 store takes the same memory for a tenth of the error, and its range is no question: the largest
+|K| is 43.4 (block 3), the largest |V| 84.0 (block 23). Tuvok makes it the default if it is as fast. For comparisons with the reference take fp32 (GGUFPICTURE ... f32).
+
+Tower with Tuvok's attention for whole prompts (f55ef96c), RTX 2060 at 1,935 MHz: 256 x 192 0.14 s, 992 x 416 1.97 s, 768 x 768 3.57 s (the table above: the old kernels in the afternoon). The largest picture, 2048 x 2048
+(16,384 patches, 4,096 tokens), beside the full model: 150 s, 793 MB of the card left free (1,327 before). Memory is no problem, time is: attention grows with the square of the patches (86 ms a block at 2,304).
+Tuvok has tensor-core kernels for heads of 72 and the tower's fp16 matrices in his tree.
+
+The pixels stay on the device from the upload on (`EncodeAsync` for RGB bytes, packed RGBA, a JS typed array, a device view): resize, patches, rotary table and the key that tells pictures apart are kernels.
+
+Qwen3.5 (`qwen35`) takes pictures too: the same tower type, rope sections and token ids; its file does not name the picture token, the vocabulary does. Qwen3.5-0.8B (508 MB + 195 MB for the tower, heads of 64) is the
+chat page's model for pictures. The first token's log-probabilities, llama.cpp's best 100, against llama.cpp on the CPU, fp32 store:
+
+| prompt | llama.cpp with the Q4_K_M file | with the same weights as F32 |
+|---|---|---|
+| shapes | 0.34 | 0.009 |
+| note | 0.47 | 0.008 |
+| bars | 0.42 | 0.005 |
+| two pictures | 0.29 | 0.004 |
+| no picture | 0.13 | 0.003 |
+
+llama.cpp's own picture rows change nothing of that (they are 5e-4 from ours): the difference is its rounding of activations beside quantized weights. A comparison needs `llama-quantize --allow-requantize <file> <out> F32`.
+Test: `Qwen35Pictures_AnswersAsLlamaCpp` (HeavyModel; picture tokens numbered on like text: 0.12 instead of 0.015, while the note is still read right, so answers alone show nothing).
+The page: AI Chat, "Qwen3.5 0.8B with pictures". Files are decoded by the browser, at most 1,024 pixels on the long side, and go from the canvas to the GPU. `tools/drive-ai-chat-page.cs -- <url> 3` holds a conversation about two pictures.
+In Chrome on the RTX 2060: a 640 x 400 picture 0.24 s (the first 3.3 s, kernels compile), text about 50 ms a token; the decode runs without capture there (recurrent state).
+
+Open: drafts with pictures on the full model; a large picture's time; Qwen3.5's `<think>` for thinking = true (its template opens it, our ChatML prompt does not); video.
 
 ## The vision tower (`clip.projector_type = qwen3vl_merger`, `tools/mtmd/models/qwen3vl.cpp`)
 

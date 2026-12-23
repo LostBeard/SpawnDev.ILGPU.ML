@@ -199,14 +199,23 @@ public static class ChatTemplates
     /// <summary>Build ChatML prompt token ids for a multi-turn conversation.</summary>
     /// <param name="emptyThinking">After the generation prompt, an empty reasoning block (<c>&lt;think&gt;\n\n&lt;/think&gt;\n\n</c>): what Qwen3's template emits for
     /// <c>enable_thinking=false</c>, so the model answers directly instead of reasoning first.</param>
+    /// <param name="pictures">How many pictures stand before the text of each message, or null: each becomes <c>&lt;|vision_start|&gt;&lt;|image_pad|&gt;&lt;|vision_end|&gt;</c> (Qwen3.5). User messages only.</param>
     public static int[] BuildChatMLPromptTokens(SentencePieceTokenizer tok,
-        IReadOnlyList<(string Role, string Content)> messages, bool addGenerationPrompt = true, bool emptyThinking = false)
+        IReadOnlyList<(string Role, string Content)> messages, bool addGenerationPrompt = true, bool emptyThinking = false, IReadOnlyList<int>? pictures = null)
     {
-        var ids = new List<int>();
+        if (pictures != null && pictures.Count != messages.Count) throw new ArgumentException($"{messages.Count} messages, picture counts for {pictures.Count}", nameof(pictures));
+        var ids = new List<int>(); int turn = -1;
         foreach (var (role, content) in messages)
         {
-            EmitMarker(ids, tok, "<|im_start|>");
-            ids.AddRange(tok.Encode($"{role}\n{content}"));
+            EmitMarker(ids, tok, "<|im_start|>"); int shown = pictures?[++turn] ?? 0;
+            if (shown > 0)
+            {
+                if (role != "user") throw new ArgumentException($"ChatML: pictures in a message of role '{role}'", nameof(pictures));
+                ids.AddRange(tok.Encode("user\n"));
+                for (int i = 0; i < shown; i++) { EmitMarker(ids, tok, "<|vision_start|>"); EmitMarker(ids, tok, "<|image_pad|>"); EmitMarker(ids, tok, "<|vision_end|>"); }
+                ids.AddRange(tok.Encode(content));
+            }
+            else ids.AddRange(tok.Encode($"{role}\n{content}"));
             EmitMarker(ids, tok, "<|im_end|>");
             ids.AddRange(tok.Encode("\n"));
         }
@@ -528,11 +537,15 @@ public static class ChatTemplates
     /// unknown formats fall back to ChatML (the most common). The returned stop ids should be added to the
     /// generator's stop set alongside EOS.
     /// </summary>
+    /// <param name="pictures">How many pictures stand before the text of each message, or null. For models that take them (<see cref="GGUF.GGUFGraphBuilder.TakesPictures"/>); each is one <c>&lt;|image_pad|&gt;</c>.</param>
     public static (int[] PromptIds, int[] StopTokenIds) BuildChatPrompt(GGUF.GGUFModel model,
         SentencePieceTokenizer tok, IReadOnlyList<(string Role, string Content)> messages, bool thinking = true,
-        IReadOnlyList<string>? toolsJson = null)
+        IReadOnlyList<string>? toolsJson = null, IReadOnlyList<int>? pictures = null)
     {
         var format = DetectChatFormat(model);
+        if (pictures != null && pictures.Count != messages.Count) throw new ArgumentException($"{messages.Count} messages, picture counts for {pictures.Count}", nameof(pictures));
+        if (pictures?.Any(n => n > 0) != true) pictures = null;
+        else if (!GGUF.GGUFGraphBuilder.TakesPictures(model)) throw new NotSupportedException($"{model.Architecture}: this model takes no pictures here");
         bool hasTools = toolsJson != null && toolsJson.Count > 0;
 
         // gemma4 injects tools at the TOKEN level in its own declaration DSL (see
@@ -544,7 +557,7 @@ public static class ChatTemplates
             return (BuildGemma4MultiTurnPromptTokens(tok, messages, thinking && !hasTools, toolsJson: hasTools ? toolsJson : null),
                     Ids(tok, "<turn|>"));
         if (format == ChatFormat.Qwen4)   // its own first system turn and tool section: nothing below applies
-            return (BuildQwen4PromptTokens(tok, messages, thinking, hasTools ? toolsJson : null), Ids(tok, "<|im_end|>"));
+            return (BuildQwen4PromptTokens(tok, messages, thinking, hasTools ? toolsJson : null, pictures: pictures), Ids(tok, "<|im_end|>"));
 
         // Inject the model's DEFAULT system prompt (from its tokenizer.chat_template) when the conversation has
         // none. Some instruct models were tuned to ALWAYS carry a system message and DEGENERATE (loop) without it
@@ -556,7 +569,7 @@ public static class ChatTemplates
         {
             var withSys = new List<(string Role, string Content)>(messages.Count + 1) { ("system", defSys) };
             withSys.AddRange(messages);
-            messages = withSys;
+            messages = withSys; pictures = pictures?.Prepend(0).ToArray();
         }
 
         // ChatML / Llama3: advertise the tools in the system message (qwen <tools>/<tool_call> convention).
@@ -567,7 +580,7 @@ public static class ChatTemplates
             string? sys = aug.Count > 0 && aug[0].Role == "system" ? aug[0].Content : null;
             string toolSys = BuildToolSystem(format, sys, toolsJson!);
             if (aug.Count > 0 && aug[0].Role == "system") aug[0] = ("system", toolSys);
-            else aug.Insert(0, ("system", toolSys));
+            else { aug.Insert(0, ("system", toolSys)); pictures = pictures?.Prepend(0).ToArray(); }
             messages = aug;
         }
 
@@ -583,7 +596,7 @@ public static class ChatTemplates
             default:
                 // thinking=false on a template with the switch (Qwen3's enable_thinking) = its empty reasoning block; until 2026-10-31 the flag reached only gemma4, so
                 // Qwen3 reasoned whatever a caller asked
-                var chatmlIds = BuildChatMLPromptTokens(tok, messages, emptyThinking: !thinking && HasThinkingSwitch(model.GetMetadataString("tokenizer.chat_template")));
+                var chatmlIds = BuildChatMLPromptTokens(tok, messages, emptyThinking: !thinking && HasThinkingSwitch(model.GetMetadataString("tokenizer.chat_template")), pictures: pictures);
                 // Most ChatML models are BOS-less (qwen2.5/qwen3/smollm2 begin at <|im_start|>), but some
                 // declare their own BOS via add_bos_token (LFM2: add_bos_token=true, <|startoftext|>=1).
                 // A missing BOS puts the model OFF its training distribution -> coherent for a token or two

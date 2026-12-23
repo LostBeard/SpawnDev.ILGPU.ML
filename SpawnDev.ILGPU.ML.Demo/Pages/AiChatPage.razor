@@ -78,6 +78,10 @@
                 {
                     <div class="msg @msg.Role">
                         <div class="who">@(msg.Role == "user" ? "You" : "Assistant")</div>
+                        @if (msg.Pictures.Count > 0)
+                        {
+                            <div class="shown">@foreach (var p in msg.Pictures) { <img src="@p.Url" alt="@p.Name" title="@p.Name" /> }</div>
+                        }
                         <div class="text">@msg.Content</div>
                     </div>
                 }
@@ -87,16 +91,32 @@
                 }
             </div>
 
+            @if (_attached.Count > 0 || _reading != null)
+            {
+                <div class="attached">
+                    @foreach (var p in _attached)
+                    {
+                        <span class="thumb"><img src="@p.Url" alt="@p.Name" title="@p.Name, @p.Encoded.Tokens tokens" /><button @onclick="() => Detach(p)" disabled="@_busy" aria-label="Remove @p.Name">✕</button></span>
+                    }
+                    @if (_reading != null) { <span class="reading">@_reading</span> }
+                </div>
+            }
             <div class="composer">
+                @if (_pipeline?.Vision != null)
+                {
+                    <label class="attach @(_busy || _reading != null ? "off" : "")" title="Add a picture">
+                        🖼<input type="file" accept="image/*" multiple @ref="_fileRef" @onchange="AttachAsync" disabled="@(_busy || _reading != null)" />
+                    </label>
+                }
                 <textarea @bind="_input" @bind:event="oninput" @onkeydown="OnKeyDown"
-                          placeholder="Send a message…" disabled="@_busy" rows="1"></textarea>
+                          placeholder="@(_pipeline?.Vision != null ? "Ask about a picture, or just send a message…" : "Send a message…")" disabled="@_busy" rows="1"></textarea>
                 @if (_busy)
                 {
                     <button class="primary stop" @onclick="CancelGeneration">Stop</button>
                 }
                 else
                 {
-                    <button class="primary" @onclick="SendAsync" disabled="@string.IsNullOrWhiteSpace(_input)">Send</button>
+                    <button class="primary" @onclick="SendAsync" disabled="@(string.IsNullOrWhiteSpace(_input) || _reading != null)">Send</button>
                 }
             </div>
         </div>
@@ -113,7 +133,7 @@
 
     // The models served via the hub (Hugging Face GGUF repos, streamed over HTTP). HONEST status — see
     // DEMO_AND_MODEL_STATUS.md. Repo/File are the Hugging Face coordinates HubModelStream.OpenAsync streams.
-    sealed record ModelOption(string Label, string Repo, string File, string Size, string Arch, string Status, string Note);
+    sealed record ModelOption(string Label, string Repo, string File, string Size, string Arch, string Status, string Note, string? Tower = null);
     readonly List<ModelOption> _models = new()
     {
         new("Qwen2.5 0.5B Instruct (Q8_0)", "Qwen/Qwen2.5-0.5B-Instruct-GGUF", "qwen2.5-0.5b-instruct-q8_0.gguf",
@@ -124,6 +144,9 @@
         // to continue (it rambled, switched language, never stopped); Ollama's gemma3:270m, which this was verified against, is -it
         new("Gemma 3 270M IT (Q8_0)", "ggml-org/gemma-3-270m-it-GGUF", "gemma-3-270m-it-Q8_0.gguf",
             "~0.3 GB", "gemma3", "ok", "✅ coherent — forward-pass fixed (CUDA-verified vs Ollama; WebGPU graph PMT-green)"),
+        // its answers about pictures are llama.cpp's on the same weights in float: Qwen35Pictures_AnswersAsLlamaCpp
+        new("Qwen3.5 0.8B with pictures (Q4_K_M)", "unsloth/Qwen3.5-0.8B-GGUF", "Qwen3.5-0.8B-Q4_K_M.gguf",
+            "~0.7 GB", "qwen35", "ok", "🖼 answers questions about your pictures", Tower: "mmproj-F16.gguf"),
     };
 
     ElementReference _transcriptRef;
@@ -144,7 +167,12 @@
     string _chatFormat = "";
     string _engine = "";        // the decode engine the pipeline chose (BatchDecoder for qwen2 / qwen3 / llama on WebGPU)
 
-    sealed class ChatMessage { public string Role = "user"; public string Content = ""; }
+    sealed class ChatMessage { public string Role = "user"; public string Content = ""; public List<Shown> Pictures = new(); }
+    /// <summary>A picture of the conversation: what the page shows and what the model reads.</summary>
+    sealed record Shown(string Name, string Url, EncodedPicture Encoded) : IDisposable { public void Dispose() { URL.RevokeObjectURL(Url); Encoded.Dispose(); } }
+    readonly List<Shown> _attached = new();     // not sent yet
+    string? _reading;
+    ElementReference _fileRef;
     readonly List<ChatMessage> _messages = new();
 
     string _input = "";
@@ -197,8 +225,9 @@
             _openModel?.Dispose();
             _openModel = await ModelSource.OpenAsync(model.Repo, model.File, download, _loadCts.Token);
 
+            await using var tower = model.Tower == null ? null : await ModelSource.OpenAsync(model.Repo, model.Tower, download, _loadCts.Token);      // read during the load only
             _pipeline = await GgufTextGenerationPipeline.CreateFromStreamAsync(_accelerator, _openModel,
-                maxSeqLen: 4096,
+                maxSeqLen: 4096, mmproj: tower,
                 onProgress: (stage, pct) => { _status = $"{Humanize(stage)} {pct}%"; InvokeAsync(StateHasChanged); },
                 ct: _loadCts.Token);
             // WebGPU decode capture/replay (2026-07-03): the first decode step captures the graph as
@@ -211,7 +240,7 @@
             _arch = _pipeline.Architecture;
             _chatFormat = _pipeline.ChatFormat.ToString();
             _engine = _pipeline.Engine.ToString();
-            _messages.Clear();
+            Forget();
             _state = LoadState.Ready;
             _status = "";
             JS.Log($"[AiChat] ready: {model.Label} arch={_arch} format={_chatFormat} engine={_engine}{(_pipeline.EngineReason.Length > 0 ? " (" + _pipeline.EngineReason + ")" : "")}");
@@ -243,9 +272,42 @@
         _pipeline = null;
         _openModel?.Dispose();
         _openModel = null;
-        _messages.Clear();
+        Forget();
         _state = LoadState.Idle;
         _status = "";
+    }
+
+    void Forget()
+    {
+        foreach (var p in _messages.SelectMany(m => m.Pictures).Concat(_attached)) p.Dispose();
+        _messages.Clear(); _attached.Clear();
+    }
+
+    void Detach(Shown p) { _attached.Remove(p); p.Dispose(); }
+
+    /// <summary>The chosen files, decoded by the browser and read by the vision tower at once. The pixels go from the canvas to the GPU, not through .NET.</summary>
+    async Task AttachAsync()
+    {
+        if (_pipeline?.Vision is not { } vision) return;
+        using var input = _fileRef.As<HTMLInputElement>(); using var files = input.Files; int count = files?.Length ?? 0;
+        for (int i = 0; i < count; i++)
+        {
+            using var file = files![i]; string name = file.Name, url = URL.CreateObjectURL(file); _reading = $"Reading {name}…"; StateHasChanged();
+            try
+            {
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                // 1,024 pixels on the long side: at most 1,024 tokens of the 4,096 the conversation has
+                var (pixels, width, height, fullWidth, fullHeight) = await MediaInterop.FromBlobJSAsync(file, maxLongEdge: 1024);
+                using (pixels) _attached.Add(new(name, url, await vision.EncodeAsync(pixels, width, height)));
+                JS.Log($"[AiChat] picture {name}: {fullWidth} x {fullHeight}, read at {width} x {height}, {_attached[^1].Encoded.Tokens} tokens in {clock.Elapsed.TotalMilliseconds:F0} ms");
+            }
+            catch (Exception ex)
+            {
+                URL.RevokeObjectURL(url); JS.LogError($"[AiChat] picture {name}: {ex.Message}");
+                _reading = $"{name} could not be read: {ex.Message}"; input.Value = ""; StateHasChanged(); await Task.Delay(4000); 
+            }
+        }
+        input.Value = ""; _reading = null; StateHasChanged();       // the same file can be chosen again
     }
 
     async Task OnKeyDown(KeyboardEventArgs e)
@@ -255,15 +317,16 @@
 
     async Task SendAsync()
     {
-        if (_busy || _pipeline == null || string.IsNullOrWhiteSpace(_input)) return;
+        if (_busy || _pipeline == null || _reading != null || string.IsNullOrWhiteSpace(_input)) return;
         var text = _input.Trim();
         _input = "";
-        _messages.Add(new ChatMessage { Role = "user", Content = text });
+        _messages.Add(new ChatMessage { Role = "user", Content = text, Pictures = _attached.ToList() }); _attached.Clear();
         _busy = true; _streaming = "";
         StateHasChanged();
         await ScrollToBottom();
 
         var convo = _messages.Select(m => (m.Role, m.Content)).ToList();
+        var pictures = _messages.Select(m => m.Pictures.Count == 0 ? null : (IReadOnlyList<EncodedPicture>)m.Pictures.Select(p => p.Encoded).ToArray()).ToList();
         _genCts = new System.Threading.CancellationTokenSource();
         try
         {
@@ -309,7 +372,8 @@
                     }
                     return Task.CompletedTask;
                 },
-                ct: _genCts.Token);
+                ct: _genCts.Token, thinking: false,       // small models: the answer at once (only templates with the switch change)
+                pictures: _pipeline.Vision == null ? null : pictures);
             // Perf telemetry (browser console): prefill/TTFT, avg + deep-context median ms/token, and
             // the engine's own last-step split - separates GPU/engine cost from page/UI/GC cost.
             if (tokStamps.Count >= 8)
@@ -351,7 +415,7 @@
 
     void CancelGeneration() => _genCts?.Cancel();
 
-    void ResetChat() { _messages.Clear(); _streaming = ""; }
+    void ResetChat() { Forget(); _streaming = ""; }
 
     async Task ScrollToBottom()
     {
@@ -364,6 +428,7 @@
         try
         {
             _loadCts?.Cancel();
+            Forget();
             _pipeline?.Dispose();
             // The file stays in the OPFS model cache (fast later loads); just dispose our reader.
             _openModel?.Dispose();

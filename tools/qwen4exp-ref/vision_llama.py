@@ -1,7 +1,7 @@
 """llama.cpp's own embeddings of a picture (mtmd.dll through ctypes, CPU), against qwen4_vision_ref.py's.
 
 Usage: python vision_llama.py --lib <folder with llama.dll and mtmd.dll> --model <the text model, vocabulary only> --mmproj <mmproj.gguf> --npz <qwen4_vision_ref.py --dump> [--save out.npy]
-       python vision_llama.py --lib .. --model .. --mmproj .. --ppm <folder>    every .ppm there -> <name>.rows.npy, without a comparison
+       python vision_llama.py --lib .. --model .. --mmproj .. --ppm <folder> [--width 1024]    every .ppm there -> <name>.rows.npy, without a comparison
 The structs follow llama.h / mtmd.h of the tree the libraries were built from.
 """
 import argparse, ctypes as C, os
@@ -19,7 +19,7 @@ class InputText(C.Structure):
     _fields_ = [('text', C.c_char_p), ('text_len', C.c_size_t), ('add_special', C.c_bool), ('parse_special', C.c_bool)]
 
 def main():
-    a = argparse.ArgumentParser(); [a.add_argument(x, required=True) for x in ('--lib', '--model', '--mmproj')]; a.add_argument('--npz'); a.add_argument('--ppm'); a.add_argument('--save'); a = a.parse_args()
+    global WIDTH; a = argparse.ArgumentParser(); [a.add_argument(x, required=True) for x in ('--lib', '--model', '--mmproj')]; a.add_argument('--npz'); a.add_argument('--ppm'); a.add_argument('--save'); a.add_argument('--width', type=int, default=WIDTH, help="the text model's: 2048 for Qwen4-35B, 1024 for Qwen3.5-0.8B"); a = a.parse_args(); WIDTH = a.width
     os.add_dll_directory(a.lib); ggml = C.CDLL(os.path.join(a.lib, 'ggml.dll')); L = C.CDLL(os.path.join(a.lib, 'llama.dll')); M = C.CDLL(os.path.join(a.lib, 'mtmd.dll'))
     ggml.ggml_backend_load_all_from_path.argtypes = [C.c_char_p]; ggml.ggml_backend_load_all_from_path(a.lib.encode())
     L.llama_model_default_params.restype = ModelParams; L.llama_model_load_from_file.restype = C.c_void_p; L.llama_model_load_from_file.argtypes = [C.c_char_p, ModelParams]

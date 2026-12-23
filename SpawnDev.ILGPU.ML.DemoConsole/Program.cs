@@ -94,7 +94,7 @@ if (args.Length >= 3 && args[0] == "BPECHECK")
     return bad == 0 ? 0 : 1;
 }
 
-// Greedy answers about pictures against llama.cpp's (tools/qwen4exp-ref/picture_llama.py): GGUFPICTURE <model.gguf> <pictures.json> CUDA <kv: f32|bf16> mmproj=<file> [drafts] [cache=<MB>] [dump=<folder>: the first token's logits] [rows: the pictures' rows from <name>.rows.npy, llama.cpp's own (vision_llama.py --ppm)]
+// Greedy answers about pictures against llama.cpp's (tools/qwen4exp-ref/picture_llama.py): GGUFPICTURE <model.gguf> <pictures.json> CUDA <kv: f32|bf16> mmproj=<file> [drafts] [cache=<MB>] [dump=<folder>: the first token's logits, and the prompt's experts, int16 [tokens, blocks, top k]] [encode=<width>x<height>: only a made-up picture of that size through the tower, beside the loaded model] [rows: the pictures' rows from <name>.rows.npy, llama.cpp's own (vision_llama.py --ppm)]
 if (args.Length >= 6 && args[0] == "GGUFPICTURE")
 {
     using var ctx = MLContext.Create().ToContext(); using var acc = ctx.CreateCudaAccelerator(0); var clock = System.Diagnostics.Stopwatch.StartNew();
@@ -103,6 +103,18 @@ if (args.Length >= 6 && args[0] == "GGUFPICTURE")
     using var gen = await SpawnDev.ILGPU.ML.Pipelines.GgufGenerator.CreateAsync(acc, file, 2048, ownsStream: true, expertCacheBytes: cache, drafts: args.Contains("drafts"), mmproj: tower);
     var tok = SpawnDev.ILGPU.ML.Preprocessing.SentencePieceTokenizer.FromGGUF(gen.Gguf)!; acc.TryGetFreeMemory(out long free);
     Console.WriteLine($"# {acc.Name}, load {clock.Elapsed.TotalSeconds:F1} s, {free >> 20} MB free on the card"); string folder = Path.GetDirectoryName(args[2])!; var seen = new Dictionary<string, SpawnDev.ILGPU.ML.Pipelines.EncodedPicture>(); int same = 0, all = 0;
+    if (args.FirstOrDefault(a => a.StartsWith("encode=")) is string largest)
+    {
+        int[] side = largest[7..].Split('x').Select(int.Parse).ToArray(); var rgb = new byte[3 * side[0] * side[1]]; var (fw, fh) = gen.Vision!.FitSize(side[0], side[1]);
+        for (int i = 0; i < rgb.Length; i++) { int px = i / 3; rgb[i] = (byte)((px % side[0] / 7 * (i % 3 + 1) + px / side[0] / 5) & 255); }
+        for (int run = 0; run < 2; run++)
+        {
+            clock.Restart(); using var one = await gen.Vision.EncodeAsync(rgb, side[0], side[1]); await acc.SynchronizeAsync(); double ms = clock.Elapsed.TotalMilliseconds; acc.TryGetFreeMemory(out long left);
+            using var read = acc.Allocate1D<float>(one.Rows.Length); read.View.CopyFrom(one.Rows); var v = read.GetAsArray1D(); if (v.Any(f => !float.IsFinite(f))) throw new Exception("the tower's values are not finite");
+            Console.WriteLine($"encode {side[0]} x {side[1]} as {fw} x {fh}, {one.Tokens} tokens: {ms:F0} ms, {left >> 20} MB free behind it, values {Math.Sqrt(v.Average(f => (double)f * f)):F4} rms");
+        }
+        return 0;
+    }
     // f32: the first token's logits only, with a K/V store in fp32 (the generator's own is bf16)
     using var fp32 = args[4] == "f32" ? new SpawnDev.ILGPU.ML.Kernels.GGUFDecodeKVCache(acc, SpawnDev.ILGPU.ML.GGUF.GGUFGraphBuilder.GetKvCacheGeometry(gen.Gguf).Item1, SpawnDev.ILGPU.ML.GGUF.GGUFGraphBuilder.GetKvCacheGeometry(gen.Gguf).Item2, 512, SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.F32) : null;
     if (fp32 != null) gen.Session.EnableGGUFDecode(fp32);
@@ -127,12 +139,14 @@ if (args.Length >= 6 && args[0] == "GGUFPICTURE")
             shown.Add(picture);
         }
         var want = c.GetProperty("tokens").EnumerateArray().Select(t => t.GetInt32()).ToArray(); var lead = c.GetProperty("lead").EnumerateArray().Select(l => l.GetDouble()).ToArray();
-        var prompt = SpawnDev.ILGPU.ML.Preprocessing.ChatTemplates.BuildQwen4PromptTokens(tok, new[] { ("user", c.GetProperty("question").GetString()!) }, thinking: false, pictures: new[] { shown.Count });
+        var prompt = SpawnDev.ILGPU.ML.Preprocessing.ChatTemplates.BuildChatPrompt(gen.Gguf, tok, new[] { ("user", c.GetProperty("question").GetString()!) }, thinking: false, pictures: new[] { shown.Count }).PromptIds;
         // the first token's log-probabilities against llama.cpp's best hundred
         if (c.TryGetProperty("first", out var first))
         {
             var (ids, _, places) = gen.PlacePictures(prompt, shown); gen.Session.ResetGGUFDecode(); gen.Session.SetPictures(places); using var x = acc.Allocate1D(ids.Select(i => (float)i).ToArray());
-            var l = (await gen.Session.RunDecodeStepAsync(new() { ["input_ids"] = new Tensor(x.View, new[] { 1, ids.Length }, "input_ids") }))["logits"]; using var read = acc.Allocate1D<float>(l.Shape[^1]); read.View.CopyFrom(l.Data.SubView(l.ElementCount - read.Length, read.Length)); var logits = read.GetAsArray1D();
+            var chosen = new Dictionary<string, List<int>>();   // by block (its router's name), in the order the blocks first run; a long prompt's parts take turns, but each block sees them in order
+            if (args.Any(a => a.StartsWith("dump="))) SpawnDev.ILGPU.ML.Operators.MoEOperator.Trace = (router, _, _, _, experts) => { if (!chosen.TryGetValue(router, out var own)) chosen[router] = own = new(); own.AddRange(experts); };
+            var l = (await gen.Session.RunDecodeStepAsync(new() { ["input_ids"] = new Tensor(x.View, new[] { 1, ids.Length }, "input_ids") }))["logits"]; SpawnDev.ILGPU.ML.Operators.MoEOperator.Trace = null; using var read = acc.Allocate1D<float>(l.Shape[^1]); read.View.CopyFrom(l.Data.SubView(l.ElementCount - read.Length, read.Length)); var logits = read.GetAsArray1D();
             double top = logits.Max(), sum = top + Math.Log(logits.Sum(v => Math.Exp(v - top))), big = 0, square = 0; int count = 0;
             foreach (var e in first.EnumerateObject()) { double d = logits[int.Parse(e.Name)] - sum - e.Value.GetDouble(); big = Math.Max(big, Math.Abs(d)); square += d * d; count++; }
             Console.WriteLine($"   {c.GetProperty("name").GetString()}, first token: log-probabilities of llama.cpp's best {count} are {Math.Sqrt(square / count):F4} rms from ours, {big:F4} at most");
@@ -140,6 +154,9 @@ if (args.Length >= 6 && args[0] == "GGUFPICTURE")
             {
                 string at = $"{to[5..]}/{c.GetProperty("name").GetString()}"; File.WriteAllBytes(at + ".logits", System.Runtime.InteropServices.MemoryMarshal.AsBytes(logits.AsSpan()).ToArray());
                 File.WriteAllText(at + ".json", JsonSerializer.Serialize(new { ids, pictures = places.Select(p => new[] { p.Start, p.Rows, p.Columns }) }));
+                var own = chosen.Values.ToArray(); int k = own.Length == 0 ? 0 : own[0].Count / ids.Length;
+                if (own.Any(o => o.Count != ids.Length * k)) throw new Exception($"{c.GetProperty("name").GetString()}: experts by block {string.Join(", ", own.Select(o => o.Count))} for {ids.Length} tokens");
+                if (k > 0) File.WriteAllBytes(at + ".experts", System.Runtime.InteropServices.MemoryMarshal.AsBytes(Enumerable.Range(0, ids.Length).SelectMany(t => own.SelectMany(o => o.GetRange(t * k, k))).Select(e => (short)e).ToArray().AsSpan()).ToArray());
             }
         }
         if (fp32 != null) continue;

@@ -1,0 +1,85 @@
+using System.IO.Compression;
+using System.Text.Json;
+using ILGPU;
+using ILGPU.Runtime;
+using SpawnDev.ILGPU.ML.Pipelines;
+using SpawnDev.ILGPU.ML.Preprocessing;
+using SpawnDev.UnitTesting;
+
+namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
+
+public abstract partial class MLTestBase
+{
+    /// <summary>Pictures in a ChatML prompt (Qwen3.5): each one's three tokens stand before the text of its own message, text alone keeps its ids, and a picture anywhere but in a user's message is refused.</summary>
+    [TestMethod]
+    public async Task ChatML_Pictures_StandBeforeTheirText() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.CPU) throw new UnsupportedTestException("host-only check: runs on the CPU lane");
+        string[] words = { "<unk>", "<|im_start|>", "<|im_end|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>", "\u2581user", "\u2581assistant", "\u2581Hi", "\u2581Yes", "\n" };
+        var tok = new SentencePieceTokenizer(words, new float[words.Length]); int Id(string s) => System.Array.IndexOf(words, s);
+        var messages = new[] { ("user", "Hi"), ("assistant", "Yes"), ("user", "Hi") }; var plain = ChatTemplates.BuildChatMLPromptTokens(tok, messages);
+        if (!ChatTemplates.BuildChatMLPromptTokens(tok, messages, pictures: new[] { 0, 0, 0 }).SequenceEqual(plain)) throw new Exception("no pictures: the prompt changed");
+        int[] one = { Id("<|vision_start|>"), Id("<|image_pad|>"), Id("<|vision_end|>") };
+        var shown = ChatTemplates.BuildChatMLPromptTokens(tok, messages, pictures: new[] { 1, 0, 2 }); var at = Enumerable.Range(0, shown.Length).Where(i => shown[i] == one[1]).ToArray();
+        if (at.Length != 3 || at.Any(i => shown[i - 1] != one[0] || shown[i + 1] != one[2])) throw new Exception($"three pictures wanted: {string.Join(",", shown)}");
+        // by message: what stands between <|im_start|> and <|im_end|> (the words themselves are no tokens of this small vocabulary)
+        int Turn(int i) => shown.Take(i).Count(t => t == Id("<|im_start|>")) - 1; var head = tok.Encode("user\n"); var text = tok.Encode("Hi");
+        if (Turn(at[0]) != 0 || Turn(at[1]) != 2 || Turn(at[2]) != 2 || at[2] != at[1] + 3) throw new Exception($"one picture in the first message, two in the third: {string.Join(",", shown)}");
+        foreach (var (first, last) in new[] { (at[0], at[0]), (at[1], at[2]) })
+        {
+            int begin = System.Array.LastIndexOf(shown, Id("<|im_start|>"), first) + 1, end = System.Array.IndexOf(shown, Id("<|im_end|>"), last);
+            if (!shown[begin..(first - 1)].SequenceEqual(head) || !shown[(last + 2)..end].SequenceEqual(text)) throw new Exception($"role, pictures, text in this order: {string.Join(",", shown[begin..end])}");
+        }
+        void Refused(string what, Action act) { try { act(); } catch (ArgumentException) { return; } throw new Exception($"{what}: not refused"); }
+        Refused("a picture in an answer", () => ChatTemplates.BuildChatMLPromptTokens(tok, messages, pictures: new[] { 0, 1, 0 })); Refused("counts for two of three messages", () => ChatTemplates.BuildChatMLPromptTokens(tok, messages, pictures: new[] { 1, 0 }));
+        await Task.CompletedTask;
+    });
+
+    /// <summary>
+    /// Qwen3.5-0.8B with its vision tower, as the chat page runs it: greedy answers about drawn pictures, one, two and none in the prompt, against llama.cpp's on the same weights in float. A difference is only taken where
+    /// llama.cpp's own lead was small, and the first token's log-probabilities have to agree: the answers alone do not show a wrong position (with every picture token numbered on like text the note is still read).
+    /// The prompt lengths are llama.cpp's.
+    /// </summary>
+    [TestMethod(Timeout = 900000, Category = "HeavyModel,WasmHeavy")]
+    public async Task<string> Qwen35Pictures_AnswersAsLlamaCpp() => await RunTestWithResult(async accelerator =>
+    {
+        if (accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.Cuda or AcceleratorType.OpenCL)) throw new UnsupportedTestException("a real model: the GPU lanes");
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); const string repo = "unsloth/Qwen3.5-0.8B-GGUF"; const float clear = 0.3f; const double most = 0.06; bool prefixes = GgufGenerator.EnablePrefixCache;
+        var expected = JsonDocument.Parse(await http.GetStringAsync("test-models/qwen35-pictures.expected.json")).RootElement; var hub = new ModelsHostStreamLoader(http);
+        using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromMinutes(12)); var file = await hub.OpenAsync(repo, "Qwen3.5-0.8B-Q4_K_M.gguf", deselect: false, cts.Token); var tower = await hub.OpenAsync(repo, "mmproj-F16.gguf", deselect: false, cts.Token);
+        await using var fileStream = file.Stream; await using var towerStream = tower.Stream; var report = new List<string>(); var pictures = new Dictionary<string, EncodedPicture>();
+        using var pipe = await GgufTextGenerationPipeline.CreateFromStreamAsync(accelerator, fileStream, maxSeqLen: 1024, ct: cts.Token, mmproj: towerStream);
+        try
+        {
+            GgufGenerator.EnablePrefixCache = false;       // the pass for the log-probabilities goes past the generator
+            foreach (var p in expected.GetProperty("pictures").EnumerateObject())
+            {
+                using var z = new ZLibStream(new MemoryStream(Convert.FromBase64String(p.Value.GetProperty("rgb").GetString()!)), CompressionMode.Decompress); using var rgb = new MemoryStream(); z.CopyTo(rgb);
+                pictures[p.Name] = await pipe.Vision!.EncodeAsync(rgb.ToArray(), p.Value.GetProperty("width").GetInt32(), p.Value.GetProperty("height").GetInt32());
+            }
+            foreach (var c in expected.GetProperty("cases").EnumerateArray())
+            {
+                string name = c.GetProperty("name").GetString()!; var shown = c.GetProperty("pictures").EnumerateArray().Select(p => pictures[p.GetString()!]).ToArray(); var want = c.GetProperty("tokens").EnumerateArray().Select(t => t.GetInt32()).ToArray();
+                var lead = c.GetProperty("lead").EnumerateArray().Select(l => l.GetSingle()).ToArray(); var question = new[] { ("user", c.GetProperty("question").GetString()!) };
+                var (prompt, stop) = ChatTemplates.BuildChatPrompt(pipe.Generator.Gguf, pipe.Tokenizer, question, thinking: false, pictures: new[] { shown.Length });
+                int length = prompt.Length + shown.Sum(p => p.Tokens - 1); if (length != c.GetProperty("prompt_tokens").GetInt32()) throw new Exception($"{name}: a prompt of {length} tokens, llama.cpp has {c.GetProperty("prompt_tokens")}");
+                var got = (await pipe.Generator.GenerateAsync(prompt, new GenerationConfig { MaxNewTokens = want.Length }, stopTokenIds: stop, pictures: shown.Length > 0 ? shown : null)).GeneratedTokenIds;
+                int n = 0; while (n < got.Length && n < want.Length && got[n] == want[n]) n++;
+                bool ended = n == got.Length && n == want.Length - 1;      // llama.cpp's list ends with the token that ends the turn
+                if (n < want.Length && !ended && lead[n] >= clear) throw new Exception($"{name}: token {n} of {want.Length} differs where llama.cpp's lead is {lead[n]:F2}: '{pipe.Tokenizer.Decode(got)}', llama.cpp '{c.GetProperty("text").GetString()}'");
+                // the first token's log-probabilities against llama.cpp's best hundred
+                var (ids, _, places) = pipe.Generator.PlacePictures(prompt, shown); pipe.Session.ResetGGUFDecode(); pipe.Session.SetPictures(places); using var x = accelerator.Allocate1D(ids.Select(i => (float)i).ToArray());
+                var l = (await pipe.Session.RunDecodeStepAsync(new() { ["input_ids"] = new Tensors.Tensor(x.View, new[] { 1, ids.Length }, "input_ids") }))["logits"]; int vocabulary = l.Shape[^1];
+                using var last = accelerator.Allocate1D<float>(vocabulary); last.View.CopyFrom(l.Data.SubView(l.ElementCount - vocabulary, vocabulary)); var logits = await last.CopyToHostAsync<float>(0, vocabulary);
+                double top = logits.Max(), sum = top + Math.Log(logits.Sum(v => Math.Exp(v - top))), square = 0; int count = 0;
+                foreach (var e in c.GetProperty("first").EnumerateObject()) { double d = logits[int.Parse(e.Name)] - sum - e.Value.GetDouble(); square += d * d; count++; }
+                double rms = Math.Sqrt(square / count); if (!(rms < most)) throw new Exception($"{name}: the first token's log-probabilities are {rms:F4} rms from llama.cpp's, {most} at most is right");
+                report.Add($"{name}: {rms:F4} rms, {(n == want.Length || ended ? $"all {want.Length} tokens" : $"{n} of {want.Length} tokens, then a lead of {lead[n]:F3}")}");
+                // the pipeline's own way in, as the page calls it
+                if (name == "note" && !(await pipe.GenerateAsync(question, new GenerationConfig { MaxNewTokens = want.Length }, thinking: false, pictures: new IReadOnlyList<EncodedPicture>?[] { shown })).Contains("2 lemons")) throw new Exception("the pipeline's answer does not have the note's text");
+            }
+        }
+        finally { GgufGenerator.EnablePrefixCache = prefixes; foreach (var p in pictures.Values) p.Dispose(); }
+        string line = $"[qwen3.5 pictures] {accelerator.AcceleratorType}: {string.Join("; ", report)}"; Console.WriteLine(line); return line;
+    });
+}

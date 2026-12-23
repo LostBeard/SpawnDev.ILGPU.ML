@@ -1,3 +1,4 @@
+using SpawnDev.SpawnJS.JSObjects;
 using ILGPU.Runtime;
 using SpawnDev.ILGPU.ML.GGUF;
 using SpawnDev.ILGPU.ML.Preprocessing;
@@ -153,12 +154,15 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
     /// demand; the batch engine disposes it with itself).
     /// </summary>
     public static async Task<GgufTextGenerationPipeline> CreateFromStreamAsync(Accelerator accelerator, Stream seekableGguf,
-        int maxSeqLen = 4096, Action<string, int>? onProgress = null, CancellationToken ct = default, GgufEngine engine = GgufEngine.Auto, long? expertCacheBytes = null)
+        int maxSeqLen = 4096, Action<string, int>? onProgress = null, CancellationToken ct = default, GgufEngine engine = GgufEngine.Auto, long? expertCacheBytes = null, Stream? mmproj = null)
     {
         if (!seekableGguf.CanSeek)
             throw new ArgumentException("CreateFromStreamAsync requires a seekable stream.", nameof(seekableGguf));
-        return new GgufTextGenerationPipeline(await GgufGenerator.CreateAsync(accelerator, seekableGguf, maxSeqLen, null, onProgress, engine, ownsStream: false, ct, expertCacheBytes: expertCacheBytes).ConfigureAwait(false));
+        return new GgufTextGenerationPipeline(await GgufGenerator.CreateAsync(accelerator, seekableGguf, maxSeqLen, null, onProgress, engine, ownsStream: false, ct, expertCacheBytes: expertCacheBytes, mmproj: mmproj).ConfigureAwait(false));
     }
+
+    /// <summary>The model's vision tower, when it was loaded with one (mmproj): <see cref="Qwen3VisionEncoder.EncodeAsync(TypedArray, int, int)"/> makes a picture for <see cref="GenerateAsync(IReadOnlyList{ValueTuple{string, string}}, GenerationConfig?, bool, Func{int, string, Task}?, CancellationToken, IReadOnlyList{IReadOnlyList{EncodedPicture}?}?)"/>. The caller disposes the pictures.</summary>
+    public Qwen3VisionEncoder? Vision => _gen.Vision;
 
     /// <summary>
     /// Generate a response to a multi-turn <paramref name="messages"/> conversation (each entry is a
@@ -166,12 +170,15 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
     /// chat template is applied automatically and the assistant turn is generated. <paramref name="onToken"/>
     /// streams <c>(tokenCount, textSoFar)</c> after each emitted token. Returns the decoded assistant text.
     /// </summary>
+    /// <param name="pictures">For each message the pictures that stand before its text, or null for none (user messages, a model with <see cref="Vision"/>). Every call takes the whole conversation's.</param>
     public async Task<string> GenerateAsync(IReadOnlyList<(string Role, string Content)> messages,
         GenerationConfig? config = null, bool thinking = true, Func<int, string, Task>? onToken = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default, IReadOnlyList<IReadOnlyList<EncodedPicture>?>? pictures = null)
     {
-        var (promptIds, stopIds) = ChatTemplates.BuildChatPrompt(_model, _tokenizer, messages, thinking);
-        return await GenerateFromIdsAsync(promptIds, stopIds, config, onToken, ct).ConfigureAwait(false);
+        var shown = pictures?.Where(p => p != null).SelectMany(p => p!).ToArray();
+        if (shown is { Length: > 0 } && Vision == null) throw new InvalidOperationException("the pipeline was created without a vision tower (mmproj)");
+        var (promptIds, stopIds) = ChatTemplates.BuildChatPrompt(_model, _tokenizer, messages, thinking, pictures: pictures?.Select(p => p?.Count ?? 0).ToArray());
+        return await GenerateFromIdsAsync(promptIds, stopIds, config, onToken, ct, shown).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -193,7 +200,7 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
     }
 
     private async Task<string> GenerateFromIdsAsync(int[] promptIds, int[] stopIds, GenerationConfig? config,
-        Func<int, string, Task>? onToken, CancellationToken ct)
+        Func<int, string, Task>? onToken, CancellationToken ct, IReadOnlyList<EncodedPicture>? pictures = null)
     {
         // Default the token budget from the pipeline if the caller left it open, so a bare GenerateAsync("...")
         // doesn't run to the cache limit.
@@ -208,7 +215,7 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
             count++;
             await onToken(count, sb.ToString()).ConfigureAwait(false);
         };
-        var res = await _gen.GenerateAsync(promptIds, config, stopTokenIds: stopIds, onDelta: onDelta, ct: ct).ConfigureAwait(false);
+        var res = await _gen.GenerateAsync(promptIds, config, stopTokenIds: stopIds, onDelta: onDelta, ct: ct, pictures: pictures is { Count: > 0 } ? pictures : null).ConfigureAwait(false);
         LastStopReason = res.Stop;
         return res.Text;
     }
