@@ -19,14 +19,28 @@ public sealed class ContextPictures(Accelerator accelerator) : IDisposable
     private Picture[] _pictures = Array.Empty<Picture>();
     private readonly Dictionary<(int First, int Count, int Rotary, float Base), MemoryBuffer1D<float, Stride1D.Dense>> _tables = new();
     private readonly Dictionary<(int Ratio, int Rotary, float Base), (MemoryBuffer1D<float, Stride1D.Dense> Angles, int Blocks)> _blocks = new();
-    private readonly List<IDisposable> _outgrown = new();       // work may still be queued on them
+    // Buffers no table uses any more. They are filled again for the next context and never disposed before the session is: work of a cancelled answer may still be queued on them, and a launch with a disposed buffer
+    // fails on WebGPU and Wasm. (A queued launch that reads the next context's angles belongs to an answer nobody waits for.)
+    // _outgrown: tables of THIS context that a larger one has replaced; its runs may still read them, so they are free with the next context only.
+    private readonly List<MemoryBuffer1D<float, Stride1D.Dense>> _free = new(), _outgrown = new();
+    private MemoryBuffer1D<float, Stride1D.Dense> Fill(float[] angles)
+    {
+        int best = -1;
+        for (int i = 0; i < _free.Count; i++) if (_free[i].Length >= angles.Length && (best < 0 || _free[i].Length < _free[best].Length)) best = i;
+        MemoryBuffer1D<float, Stride1D.Dense> b;
+        if (best >= 0) { b = _free[best]; _free.RemoveAt(best); } else b = accelerator.Allocate1D<float>(angles.Length);
+        b.View.SubView(0, angles.Length).CopyFromCPU(angles);
+        return b;
+    }
+    /// <summary>The device buffers this holds, used and free (tests).</summary>
+    internal int Buffers => _tables.Count + _blocks.Count + _free.Count + _outgrown.Count;
 
     /// <summary>How many of the rotated pairs turn by the row and by the column (the file's rope.dimension_sections, its second and third number); the rest turns by the time.</summary>
     public (int Rows, int Columns) Sections { get; init; } = (11, 10);
     /// <summary>The context's pictures, in order.</summary>
     public IReadOnlyList<Picture> Pictures => _pictures;
 
-    /// <summary>The pictures of the context from now on. Not while a run is under way: tables of another context are let go.</summary>
+    /// <summary>The pictures of the context from now on, for the runs that follow.</summary>
     public void Set(IReadOnlyList<Picture> pictures)
     {
         int end = 0;
@@ -73,7 +87,7 @@ public sealed class ContextPictures(Accelerator accelerator) : IDisposable
     internal ArrayView1D<float, Stride1D.Dense> Table(int first, int count, int rotaryDim, float ropeBase)
     {
         if (_tables.TryGetValue((first, count, rotaryDim, ropeBase), out var known)) return known.View;
-        return (_tables[(first, count, rotaryDim, ropeBase)] = accelerator.Allocate1D(Angles(first, count, 1, rotaryDim, ropeBase))).View;
+        return (_tables[(first, count, rotaryDim, ropeBase)] = Fill(Angles(first, count, 1, rotaryDim, ropeBase))).View;
     }
 
     /// <summary>The same for the first tokens of the blocks [first, first + count) of <paramref name="ratio"/> tokens. A chat asks for one block every few tokens, so they are made ahead, twice as many each time.</summary>
@@ -84,7 +98,7 @@ public sealed class ContextPictures(Accelerator accelerator) : IDisposable
         {
             if (t.Angles != null) _outgrown.Add(t.Angles);
             int blocks = Math.Max(first + count, Math.Max(512, 2 * t.Blocks));
-            _blocks[key] = t = (accelerator.Allocate1D(Angles(0, blocks, ratio, rotaryDim, ropeBase)), blocks);
+            _blocks[key] = t = (Fill(Angles(0, blocks, ratio, rotaryDim, ropeBase)), blocks);
         }
         return t.Angles.View.SubView((long)first * rotaryDim, (long)count * rotaryDim);
     }
@@ -124,8 +138,7 @@ public sealed class ContextPictures(Accelerator accelerator) : IDisposable
 
     private void Drop()
     {
-        foreach (var t in _tables.Values) t.Dispose(); foreach (var b in _blocks.Values) b.Angles.Dispose(); foreach (var o in _outgrown) o.Dispose();
-        _tables.Clear(); _blocks.Clear(); _outgrown.Clear();
+        _free.AddRange(_tables.Values); _free.AddRange(_blocks.Values.Select(b => b.Angles)); _free.AddRange(_outgrown); _tables.Clear(); _blocks.Clear(); _outgrown.Clear();
     }
-    public void Dispose() => Drop();
+    public void Dispose() { Drop(); foreach (var b in _free) b.Dispose(); _free.Clear(); }
 }

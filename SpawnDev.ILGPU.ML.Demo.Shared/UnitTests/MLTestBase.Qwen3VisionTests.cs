@@ -24,10 +24,10 @@ public abstract partial class MLTestBase
         foreach (var picture in expected.GetProperty("pictures").EnumerateArray())
         {
             int width = picture.GetProperty("width").GetInt32(), height = picture.GetProperty("height").GetInt32(); var want = picture.GetProperty("out").EnumerateArray().Select(v => v.GetSingle()).ToArray();
-            var (rows, tokenRows, tokenColumns) = await tower.EncodeAsync(Convert.FromBase64String(picture.GetProperty("rgb").GetString()!), width, height);
-            using var _ = rows;
+            using var encoded = await tower.EncodeExactAsync(Convert.FromBase64String(picture.GetProperty("rgb").GetString()!), width, height);
+            var (rows, tokenRows, tokenColumns) = (encoded.Rows, encoded.TokenRows, encoded.TokenColumns);
             if (tokenRows != height / 32 || tokenColumns != width / 32 || rows.Length != want.Length) throw new Exception($"{width} x {height}: {tokenRows} x {tokenColumns} tokens, {rows.Length} values, expected {want.Length}");
-            var got = await rows.CopyToHostAsync<float>(0, rows.Length); tokens += tokenRows * tokenColumns;
+            var got = await rows.CopyToHostAsync(); tokens += tokenRows * tokenColumns;
             for (int i = 0; i < want.Length; i++)
             {
                 double d = Math.Abs(got[i] - want[i]); worst = Math.Max(worst, d);
@@ -35,6 +35,40 @@ public abstract partial class MLTestBase
             }
         }
         Console.WriteLine($"[qwen3 vision] {accelerator.AcceleratorType}: {tokens} tokens match the reference, largest error {worst:E2}");
+    });
+
+    /// <summary>
+    /// A picture's size and its pixels in that size: transformers' smart_resize for wide, tall, tiny and huge pictures, and torchvision's bicubic filter for smaller, larger and mixed sizes. Few values may be one or
+    /// two levels off: its weights are 16-bit whole numbers. (Going down before across would be up to 8 off, in every second value.)
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Qwen3Vision_Resize_MatchesTheOriginal() => await RunTest(async accelerator =>
+    {
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        var expected = JsonDocument.Parse(await http.GetStringAsync("test-models/qwen3vision-resize.expected.json")).RootElement;
+        foreach (var row in expected.GetProperty("sizes").EnumerateArray())
+        {
+            var v = row.EnumerateArray().Select(e => e.GetInt64()).ToArray(); var got = Pipelines.Qwen3VisionEncoder.FitSize((int)v[0], (int)v[1], 32, v[2], v[3]);
+            if (got != ((int)v[4], (int)v[5])) throw new Exception($"{v[0]} x {v[1]} within {v[2]} to {v[3]} pixels: {got.Width} x {got.Height}, the original gives {v[4]} x {v[5]}");
+        }
+        using var tower = await Pipelines.Qwen3VisionEncoder.CreateAsync(accelerator, new MemoryStream(await http.GetByteArrayAsync("test-models/qwen3vision-tiny.gguf")));
+        int width = expected.GetProperty("width").GetInt32(), height = expected.GetProperty("height").GetInt32(); var picture = Convert.FromBase64String(expected.GetProperty("rgb").GetString()!); var report = new List<string>();
+        foreach (var r in expected.GetProperty("resized").EnumerateArray())
+        {
+            int w = r.GetProperty("width").GetInt32(), h = r.GetProperty("height").GetInt32(); var want = Convert.FromBase64String(r.GetProperty("rgb").GetString()!); var got = await tower.ResizeAsync(picture, width, height, w, h);
+            int off = 0;
+            for (int i = 0; i < want.Length; i++)
+            {
+                int d = Math.Abs(got[i] - want[i]); if (d > 0) off++;
+                if (d > 2) throw new Exception($"{w} x {h}: pixel {i / 3 % w}, {i / 3 / w}, channel {i % 3} is {got[i]}, torchvision gives {want[i]}");
+            }
+            if (off > want.Length / 100) throw new Exception($"{w} x {h}: {off} of {want.Length} values are off");
+            report.Add($"{w} x {h}: {off} of {want.Length}");
+        }
+        // a picture of any size goes through: resized, and as many tokens as its size says
+        tower.MinPixels = 1024; using var encoded = await tower.EncodeAsync(picture, width, height); var (fitW, fitH) = tower.FitSize(width, height);
+        if (encoded.TokenColumns != fitW / 32 || encoded.TokenRows != fitH / 32) throw new Exception($"{encoded.TokenRows} x {encoded.TokenColumns} tokens for {fitW} x {fitH}");
+        Console.WriteLine($"[qwen3 vision] {accelerator.AcceleratorType}: values off torchvision's by a level or two: {string.Join(", ", report)}");
     });
 
     /// <summary>The GELU a graph asks for is the one it gets: exact without the attribute, the tanh form with approximate = "tanh" (until 2026-12-22 the attribute was ignored).</summary>

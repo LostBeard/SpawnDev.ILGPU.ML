@@ -49,6 +49,7 @@ u32('attention.indexer.head_count', IH); u32('attention.indexer.key_length', ID)
 w.add_array(f'{A}.attention.compress_ratios', [0 if r else 4 for r in RECR])
 w.add_array(f'{A}.ple.layers', [1]); u32('ple.ngram_size', NGRAM); u32('ple.heads_per_ngram', PER); u32('ple.conv_kernel', PK)
 u32('ple.eos_token_id', EOS); u32('embedding_length_per_layer_input', PD)
+if MTP: u32('ple.image_token_id', 7)       # the pictures' places (PAD below)
 NHEADS = (NGRAM - 1) * PER
 voc = [61 + 2 * h for h in range(NHEADS)]             # distinct sizes, so mod and offset both matter
 offs = [int(sum(voc[:h])) for h in range(NHEADS)]

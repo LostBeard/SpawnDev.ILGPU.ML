@@ -5,6 +5,24 @@ using SpawnDev.ILGPU.ML.Tensors;
 
 namespace SpawnDev.ILGPU.ML.Pipelines;
 
+/// <summary>A picture as the language model takes it: one row of its width per token, row by row. Dispose it when no answer needs it any more.</summary>
+public sealed class EncodedPicture : IDisposable
+{
+    private readonly MemoryBuffer1D<float, Stride1D.Dense> _rows;
+    internal EncodedPicture(MemoryBuffer1D<float, Stride1D.Dense> rows, int tokenRows, int tokenColumns, string key) { _rows = rows; TokenRows = tokenRows; TokenColumns = tokenColumns; Key = key; }
+    /// <summary>The picture's rows and columns of tokens.</summary>
+    public int TokenRows { get; }
+    /// <inheritdoc cref="TokenRows"/>
+    public int TokenColumns { get; }
+    /// <summary>The places it takes in the context.</summary>
+    public int Tokens => TokenRows * TokenColumns;
+    /// <summary>[<see cref="Tokens"/>, the model's width].</summary>
+    public ArrayView1D<float, Stride1D.Dense> Rows => _rows.View;
+    /// <summary>Tells pictures apart: a hash of the pixels the tower saw and their size. All tokens of all pictures have the same id.</summary>
+    internal string Key { get; }
+    public void Dispose() => _rows.Dispose();
+}
+
 /// <summary>
 /// The vision tower of Qwen3-VL and Qwen4 (an mmproj GGUF, clip.projector_type = qwen3vl_merger): a picture becomes one row of the language model's width per 32 x 32 pixels, for the places of its
 /// &lt;|image_pad|&gt; tokens. The graph is <see cref="GGUFGraphBuilder"/>'s; this class makes its inputs on the host (patches in merge order, position rows, rotary table) and runs it. See Plans/qwen4-vision-2026-12-22.md.
@@ -90,10 +108,89 @@ public sealed class Qwen3VisionEncoder : IDisposable
         return (patches, position, weight, angles);
     }
 
+    /// <summary>The fewest and the most pixels a picture has after <see cref="FitSize(int, int)"/>. Every 1,024 are one token. The original allows 65,536 to 16,777,216, llama.cpp stops at 4,194,304 (4,096 tokens), as here.</summary>
+    public long MinPixels { get; set; } = 65_536;
+    /// <inheritdoc cref="MinPixels"/>
+    public long MaxPixels { get; set; } = 4_194_304;
+
+    /// <summary>The size a picture is resized to: both sides multiples of <see cref="Block"/>, the ratio kept as well as that allows, within <see cref="MinPixels"/> and <see cref="MaxPixels"/>.</summary>
+    public (int Width, int Height) FitSize(int width, int height) => FitSize(width, height, Block, MinPixels, MaxPixels);
+
+    /// <summary>transformers' smart_resize (Qwen2VLImageProcessor), with Python's rounding: a half goes to the even neighbour.</summary>
+    public static (int Width, int Height) FitSize(int width, int height, int block, long minPixels, long maxPixels)
+    {
+        if (width <= 0 || height <= 0) throw new ArgumentException($"a picture of {width} x {height} pixels");
+        if (Math.Max(width, height) / (double)Math.Min(width, height) > 200) throw new ArgumentException($"{width} x {height}: one side is more than 200 times the other");
+        double w = width, h = height; long fitW = (long)Math.Round(w / block, MidpointRounding.ToEven) * block, fitH = (long)Math.Round(h / block, MidpointRounding.ToEven) * block;      // 0 for a thin side: then it grows below
+        if (fitW * fitH > maxPixels)
+        {
+            double by = Math.Sqrt(h * w / maxPixels); fitH = Math.Max(block, (long)Math.Floor(h / by / block) * block); fitW = Math.Max(block, (long)Math.Floor(w / by / block) * block);
+        }
+        else if (fitW * fitH < minPixels)
+        {
+            double by = Math.Sqrt(minPixels / (h * w)); fitH = (long)Math.Ceiling(h * by / block) * block; fitW = (long)Math.Ceiling(w * by / block) * block;
+        }
+        return ((int)fitW, (int)fitH);
+    }
+
+    private Action<Index1D, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int, int, int, int>? _resize;
+
     /// <summary>
-    /// The picture's rows, [Rows * Columns, <see cref="Width"/>], row by row, in a buffer the caller owns. Pixels are RGB, one byte a channel; the sides are multiples of <see cref="Block"/>.
+    /// An RGB picture in another size, as torchvision's antialiased bicubic filter gives it (a = -0.5; when the picture gets smaller the filter gets wider), across first and then down, each pass rounded to whole levels:
+    /// what the original's processor does. The order matters, up to 8 levels at hard edges.
     /// </summary>
-    public async Task<(MemoryBuffer1D<float, Stride1D.Dense> Rows, int TokenRows, int TokenColumns)> EncodeAsync(byte[] rgb, int width, int height)
+    internal async Task<byte[]> ResizeAsync(byte[] rgb, int width, int height, int toWidth, int toHeight)
+    {
+        if (rgb.Length != 3L * width * height) throw new ArgumentException($"{width} x {height} pixels of RGB are {3L * width * height} bytes, got {rgb.Length}", nameof(rgb));
+        if (width == toWidth && height == toHeight) return rgb;
+        var packed = new int[width * height]; for (int i = 0, k = 0; i < packed.Length; i++, k += 3) packed[i] = rgb[k] | rgb[k + 1] << 8 | rgb[k + 2] << 16;
+        _resize ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int, int, int, int>(ResizeImpl);
+        using var source = _accelerator.Allocate1D(packed); using var wide = _accelerator.Allocate1D<int>(toWidth * height); using var done = _accelerator.Allocate1D<int>(toWidth * toHeight);
+        _resize(toWidth * height, source.View, wide.View, toWidth, width, width, 0);
+        _resize(toWidth * toHeight, wide.View, done.View, toWidth, toWidth, height, toHeight);
+        await _accelerator.SynchronizeAsync().ConfigureAwait(false);
+        var o = await done.CopyToHostAsync<int>(0, done.Length).ConfigureAwait(false); var result = new byte[3L * o.Length];
+        for (int i = 0, k = 0; i < o.Length; i++, k += 3) { result[k] = (byte)o[i]; result[k + 1] = (byte)(o[i] >> 8); result[k + 2] = (byte)(o[i] >> 16); }
+        return result;
+    }
+
+    private static float Cubic(float x)
+    {
+        x = MathF.Abs(x);
+        if (x < 1f) return (1.5f * x - 2.5f) * x * x + 1f;
+        if (x < 2f) return ((-.5f * x + 2.5f) * x - 4f) * x + 2f;
+        return 0f;
+    }
+
+    // One pixel of one pass. toHeight 0: along the row, else down the column. from: the pixels there are along that line, stride: the source's row length.
+    private static void ResizeImpl(Index1D index, ArrayView1D<int, Stride1D.Dense> source, ArrayView1D<int, Stride1D.Dense> target, int toWidth, int stride, int from, int toHeight)
+    {
+        int y = index / toWidth, x = index - y * toWidth, at = toHeight == 0 ? x : y, to = toHeight == 0 ? toWidth : toHeight;
+        // the middle of the target pixel in the source, as a whole number and the rest: a float of its own loses the rest's last digits in large pictures
+        int twice = (2 * at + 1) * from, whole = twice / (2 * to); float rest = (twice - whole * 2 * to) / (2f * to), scale = from > to ? from / (float)to : 1f, support = 2f * scale;
+        int low = whole + (int)MathF.Floor(rest - support + .5f), high = whole + (int)MathF.Floor(rest + support + .5f);
+        if (low < 0) low = 0;
+        if (high > from) high = from;
+        float r = 0f, g = 0f, b = 0f, all = 0f;
+        for (int i = low; i < high; i++)
+        {
+            float w = Cubic((i - whole - rest + .5f) / scale); int pixel = source[toHeight == 0 ? y * stride + i : i * stride + x];
+            all += w; r += w * (pixel & 255); g += w * ((pixel >> 8) & 255); b += w * ((pixel >> 16) & 255);
+        }
+        int R = (int)MathF.Floor(r / all + .5f), G = (int)MathF.Floor(g / all + .5f), B = (int)MathF.Floor(b / all + .5f);
+        R = R < 0 ? 0 : R > 255 ? 255 : R; G = G < 0 ? 0 : G > 255 ? 255 : G; B = B < 0 ? 0 : B > 255 ? 255 : B;
+        target[index] = R | G << 8 | B << 16;
+    }
+
+    /// <summary>A picture of any size for the language model: resized to <see cref="FitSize(int, int)"/>, then through the tower. Pixels are RGB, one byte a channel, row by row.</summary>
+    public async Task<EncodedPicture> EncodeAsync(byte[] rgb, int width, int height)
+    {
+        var (w, h) = FitSize(width, height);
+        return await EncodeExactAsync(await ResizeAsync(rgb, width, height, w, h).ConfigureAwait(false), w, h).ConfigureAwait(false);
+    }
+
+    /// <summary>A picture as it is through the tower; its sides are multiples of <see cref="Block"/>.</summary>
+    internal async Task<EncodedPicture> EncodeExactAsync(byte[] rgb, int width, int height)
     {
         var (tokenRows, tokenColumns) = Tokens(width, height);
         var (patches, position, weight, angles) = Inputs(rgb, width, height);
@@ -111,12 +208,14 @@ public sealed class Qwen3VisionEncoder : IDisposable
                 inputs[GGUFGraphBuilder.VisionPosition + i] = Put(position[i], GGUFGraphBuilder.VisionPosition + i, 1, n);
                 inputs[GGUFGraphBuilder.VisionPositionWeight + i] = Put(weight[i], GGUFGraphBuilder.VisionPositionWeight + i, 1, n, 1);
             }
-            var o = (await _session.RunAsync(inputs).ConfigureAwait(false))[GGUFGraphBuilder.VisionOutput]; long count = (long)tokenRows * tokenColumns * Width;
+            var outputs = await _session.RunAsync(inputs).ConfigureAwait(false);
+            var o = outputs[GGUFGraphBuilder.VisionOutput]; long count = (long)tokenRows * tokenColumns * Width;
             if (o.ElementCount != count) throw new InvalidOperationException($"the tower gave {o.ElementCount} values for {tokenRows} x {tokenColumns} tokens of {Width}");
             var rows = _accelerator.Allocate1D<float>(count);
             rows.View.CopyFrom(o.Data.SubView(0, count));
             await _accelerator.SynchronizeAsync().ConfigureAwait(false);
-            return (rows, tokenRows, tokenColumns);
+            _session.ReturnOutputs(outputs);
+            return new EncodedPicture(rows, tokenRows, tokenColumns, $"{width}x{height}:{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(rgb))}");
         }
         finally { foreach (var b in owned) b.Dispose(); }
     }

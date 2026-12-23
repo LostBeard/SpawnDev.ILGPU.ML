@@ -94,6 +94,68 @@ if (args.Length >= 3 && args[0] == "BPECHECK")
     return bad == 0 ? 0 : 1;
 }
 
+// Greedy answers about pictures against llama.cpp's (tools/qwen4exp-ref/picture_llama.py): GGUFPICTURE <model.gguf> <pictures.json> CUDA <kv: f32|bf16> mmproj=<file> [drafts] [cache=<MB>] [dump=<folder>: the first token's logits] [rows: the pictures' rows from <name>.rows.npy, llama.cpp's own (vision_llama.py --ppm)]
+if (args.Length >= 6 && args[0] == "GGUFPICTURE")
+{
+    using var ctx = MLContext.Create().ToContext(); using var acc = ctx.CreateCudaAccelerator(0); var clock = System.Diagnostics.Stopwatch.StartNew();
+    string mmproj = args.First(a => a.StartsWith("mmproj="))[7..]; long? cache = args.FirstOrDefault(a => a.StartsWith("cache=")) is string mb ? long.Parse(mb[6..]) << 20 : null;
+    using var tower = File.OpenRead(mmproj); var file = SpawnDev.ILGPU.ML.GGUF.GGUFSplitStream.OpenFile(args[1]);
+    using var gen = await SpawnDev.ILGPU.ML.Pipelines.GgufGenerator.CreateAsync(acc, file, 2048, ownsStream: true, expertCacheBytes: cache, drafts: args.Contains("drafts"), mmproj: tower);
+    var tok = SpawnDev.ILGPU.ML.Preprocessing.SentencePieceTokenizer.FromGGUF(gen.Gguf)!; acc.TryGetFreeMemory(out long free);
+    Console.WriteLine($"# {acc.Name}, load {clock.Elapsed.TotalSeconds:F1} s, {free >> 20} MB free on the card"); string folder = Path.GetDirectoryName(args[2])!; var seen = new Dictionary<string, SpawnDev.ILGPU.ML.Pipelines.EncodedPicture>(); int same = 0, all = 0;
+    // f32: the first token's logits only, with a K/V store in fp32 (the generator's own is bf16)
+    using var fp32 = args[4] == "f32" ? new SpawnDev.ILGPU.ML.Kernels.GGUFDecodeKVCache(acc, SpawnDev.ILGPU.ML.GGUF.GGUFGraphBuilder.GetKvCacheGeometry(gen.Gguf).Item1, SpawnDev.ILGPU.ML.GGUF.GGUFGraphBuilder.GetKvCacheGeometry(gen.Gguf).Item2, 512, SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.F32) : null;
+    if (fp32 != null) gen.Session.EnableGGUFDecode(fp32);
+    foreach (var c in JsonDocument.Parse(File.ReadAllText(args[2])).RootElement.EnumerateArray())
+    {
+        var shown = new List<SpawnDev.ILGPU.ML.Pipelines.EncodedPicture>(); string sizes = "";
+        foreach (string name in c.GetProperty("pictures").EnumerateArray().Select(p => p.GetString()!))
+        {
+            if (!seen.TryGetValue(name, out var picture))
+            {
+                var raw = File.ReadAllBytes(Path.Combine(folder, name + ".ppm")); int at = 0; string Word() { while (raw[at] <= 32) at++; int from = at; while (raw[at] > 32) at++; return System.Text.Encoding.ASCII.GetString(raw, from, at - from); }
+                if (Word() != "P6") throw new InvalidDataException($"{name}.ppm is no P6"); int w = int.Parse(Word()), h = int.Parse(Word()); if (Word() != "255") throw new InvalidDataException($"{name}.ppm: levels"); at++;
+                clock.Restart(); seen[name] = picture = await gen.Vision!.EncodeAsync(raw[at..], w, h);
+                if (args.Contains("rows"))
+                {
+                    var npy = File.ReadAllBytes(Path.Combine(folder, name + ".rows.npy")); var theirs = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(npy.AsSpan(10 + BitConverter.ToUInt16(npy, 8))).ToArray();
+                    using var read = acc.Allocate1D<float>(picture.Rows.Length); read.View.CopyFrom(picture.Rows); var ours = read.GetAsArray1D(); if (theirs.Length != ours.Length) throw new InvalidDataException($"{name}: {theirs.Length} values, ours {ours.Length}");
+                    Console.WriteLine($"   {name}: llama.cpp's rows are {Math.Sqrt(ours.Zip(theirs).Average(p => Math.Pow(p.First - p.Second, 2))):E2} rms from ours, of {Math.Sqrt(ours.Average(v => (double)v * v)):F4}");
+                    seen[name] = picture = new(acc.Allocate1D(theirs), picture.TokenRows, picture.TokenColumns, name);
+                } sizes += $" {name} {w} x {h} -> {picture.TokenRows} x {picture.TokenColumns} tokens in {clock.Elapsed.TotalMilliseconds:F0} ms;";
+            }
+            shown.Add(picture);
+        }
+        var want = c.GetProperty("tokens").EnumerateArray().Select(t => t.GetInt32()).ToArray(); var lead = c.GetProperty("lead").EnumerateArray().Select(l => l.GetDouble()).ToArray();
+        var prompt = SpawnDev.ILGPU.ML.Preprocessing.ChatTemplates.BuildQwen4PromptTokens(tok, new[] { ("user", c.GetProperty("question").GetString()!) }, thinking: false, pictures: new[] { shown.Count });
+        // the first token's log-probabilities against llama.cpp's best hundred
+        if (c.TryGetProperty("first", out var first))
+        {
+            var (ids, _, places) = gen.PlacePictures(prompt, shown); gen.Session.ResetGGUFDecode(); gen.Session.SetPictures(places); using var x = acc.Allocate1D(ids.Select(i => (float)i).ToArray());
+            var l = (await gen.Session.RunDecodeStepAsync(new() { ["input_ids"] = new Tensor(x.View, new[] { 1, ids.Length }, "input_ids") }))["logits"]; using var read = acc.Allocate1D<float>(l.Shape[^1]); read.View.CopyFrom(l.Data.SubView(l.ElementCount - read.Length, read.Length)); var logits = read.GetAsArray1D();
+            double top = logits.Max(), sum = top + Math.Log(logits.Sum(v => Math.Exp(v - top))), big = 0, square = 0; int count = 0;
+            foreach (var e in first.EnumerateObject()) { double d = logits[int.Parse(e.Name)] - sum - e.Value.GetDouble(); big = Math.Max(big, Math.Abs(d)); square += d * d; count++; }
+            Console.WriteLine($"   {c.GetProperty("name").GetString()}, first token: log-probabilities of llama.cpp's best {count} are {Math.Sqrt(square / count):F4} rms from ours, {big:F4} at most");
+            if (args.FirstOrDefault(a => a.StartsWith("dump=")) is string to)
+            {
+                string at = $"{to[5..]}/{c.GetProperty("name").GetString()}"; File.WriteAllBytes(at + ".logits", System.Runtime.InteropServices.MemoryMarshal.AsBytes(logits.AsSpan()).ToArray());
+                File.WriteAllText(at + ".json", JsonSerializer.Serialize(new { ids, pictures = places.Select(p => new[] { p.Start, p.Rows, p.Columns }) }));
+            }
+        }
+        if (fp32 != null) continue;
+        var r = await gen.GenerateAsync(prompt, new() { MaxNewTokens = want.Length }, stopTokenIds: tok.Encode("<|im_end|>") is { Length: 1 } end ? end : null, pictures: shown); var got = r.GeneratedTokenIds; int n = 0;
+        while (n < got.Length && n < want.Length && got[n] == want[n]) n++;
+        int stop = want.Length > got.Length && n == got.Length ? want.Length - n : 0;       // llama.cpp's list ends with the token that ends the turn
+        bool equal = n == want.Length || stop == 1; if (equal) same++; all++;
+        Console.WriteLine($"{c.GetProperty("name").GetString()}:{sizes} prompt {prompt.Length - shown.Count + shown.Sum(p => p.Tokens)} tokens (llama.cpp {c.GetProperty("prompt_tokens").GetInt32()}), first token {r.Stats?.TimeToFirstTokenMs:F0} ms; "
+            + (equal ? $"all {want.Length} tokens equal" : $"equal up to token {n} of {want.Length}, where llama.cpp's lead was {(n < lead.Length ? lead[n] : 0):F3}") + $"\n   ours: {JsonSerializer.Serialize(r.Text)}");
+        if (!equal) Console.WriteLine($"   llama.cpp: {JsonSerializer.Serialize(c.GetProperty("text").GetString())}");
+    }
+    foreach (var p in seen.Values) p.Dispose();
+    if (fp32 != null) { gen.Session.DisableGGUFDecode(); return 0; }
+    Console.WriteLine($"TOTAL: {same} of {all} answers the same"); return 0;
+}
+
 // Qwen3-VL's / Qwen4's vision tower against its numpy reference: GGUFVISION <mmproj.gguf> <qwen4_vision_ref.py --dump .npz> [CUDA|CPU|OPENCL] [times]
 if (args.Length >= 3 && args[0] == "GGUFVISION")
 {
@@ -114,8 +176,8 @@ if (args.Length >= 3 && args[0] == "GGUFVISION")
     Console.WriteLine($"# {acc.Name} ({acc.AcceleratorType}), load {clock.Elapsed.TotalSeconds:F1} s; picture {size[1]} x {size[0]} -> {string.Join(" x ", outShape)}");
     for (int run = 0; run < (args.Length > 4 ? int.Parse(args[4]) : 2); run++)
     {
-        clock.Restart(); var (rows, tr, tc) = await tower.EncodeAsync(rgb, size[1], size[0]); double ms = clock.Elapsed.TotalMilliseconds; using var _ = rows;
-        var got = rows.GetAsArray1D(); int wide = outShape[1]; double sum = 0, big = 0, all = 0, cosine = 2;
+        clock.Restart(); using var encoded = await tower.EncodeExactAsync(rgb, size[1], size[0]); double ms = clock.Elapsed.TotalMilliseconds; int tr = encoded.TokenRows, tc = encoded.TokenColumns;
+        using var read = acc.Allocate1D<float>(encoded.Rows.Length); read.View.CopyFrom(encoded.Rows); var got = read.GetAsArray1D(); int wide = outShape[1]; double sum = 0, big = 0, all = 0, cosine = 2;
         for (int r = 0; r < outShape[0]; r++)
         {
             double dot = 0, a = 0, b = 0;

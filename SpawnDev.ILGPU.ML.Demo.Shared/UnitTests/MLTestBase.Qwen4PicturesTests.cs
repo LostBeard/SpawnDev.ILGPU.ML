@@ -69,6 +69,30 @@ public abstract partial class MLTestBase
         finally { session.DisableGGUFDecode(); foreach (var v in values) v.Dispose(); }
     });
 
+    /// <summary>
+    /// The angle tables of one context after another: right values, also in a buffer that is longer than needed, no buffer disposed (work of a cancelled answer may still be queued on it) and no more of them than the
+    /// largest context needed. Within a context a block table that was outgrown is not written again.
+    /// </summary>
+    [TestMethod]
+    public async Task ContextPictures_Tables_AreKeptAndFilledAgain() => await RunTest(async accelerator =>
+    {
+        using var pictures = new ContextPictures(accelerator) { Sections = (5, 5) }; using var values = accelerator.Allocate1D<float>(64); const int rotary = 32; const float theta = 1e6f; int most = 0;
+        async Task Check(ArrayView1D<float, Stride1D.Dense> table, int first, int count, int stride)
+        {
+            var got = await table.SubView(0, count * rotary).CopyToHostAsync(); var want = pictures.Angles(first, count, stride, rotary, theta);
+            for (int i = 0; i < want.Length; i++) if (got[i] != want[i]) throw new Exception($"angle {i % rotary} of token {first + i / rotary * stride}: {got[i]}, expected {want[i]}");
+        }
+        for (int context = 0; context < 6; context++)
+        {
+            pictures.Set(new[] { new ContextPictures.Picture(3 + context, 2, 3 + context % 2, values.View), new ContextPictures.Picture(40, 3, 2, values.View) });
+            int length = context % 2 == 0 ? 50 : 20; var small = pictures.BlockTable(0, 9, 4, rotary, theta);
+            await Check(pictures.Table(0, length, rotary, theta), 0, length, 1);
+            var large = pictures.BlockTable(500, 40, 4, rotary, theta);        // more than the first table has
+            await Check(pictures.Table(2, 7, rotary, theta), 2, 7, 1); await Check(small, 0, 9, 4); await Check(large, 500 * 4, 40, 4);
+            if (context == 1) most = pictures.Buffers; else if (context > 1 && pictures.Buffers > most) throw new Exception($"context {context}: {pictures.Buffers} buffers, {most} were enough before");
+        }
+    });
+
     /// <summary>A session loaded for pictures gives text the bits it has in one that is not, before a picture was set and after one was forgotten.</summary>
     [TestMethod(Timeout = 600000)]
     public async Task Qwen4Pictures_TextAlone_KeepsItsBits() => await RunTest(async accelerator =>
@@ -102,5 +126,63 @@ public abstract partial class MLTestBase
             Same(want, await Run(able), "after a picture");
         }
         finally { plain.DisableGGUFDecode(); able.DisableGGUFDecode(); }
+    });
+
+    /// <summary>
+    /// GgufGenerator with pictures in the prompt: an answer is the one of a generator that starts afresh, for a second picture of the same size (whose tokens have the same ids as the first one's), for a follow-up that
+    /// goes on behind the picture, for prompts in parts that end inside it, and with drafts. A prompt and its pictures that do not fit together are refused.
+    /// </summary>
+    [TestMethod(Timeout = 600000)]
+    public async Task Qwen4Pictures_Generator_TellsPicturesApart() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator);
+        using var _simt = PinSimtGemm();
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        var bytes = await http.GetByteArrayAsync("test-models/qwen4exp-tiny-mtp.gguf"); bool few = accelerator.AcceleratorType == AcceleratorType.CPU;
+        var model = GGUF.GGUFParser.ParseHeader(new MemoryStream(bytes)); int width = (int)model.EmbeddingLength, pad = (int)model.GetMetadataInt("qwen4exp.ple.image_token_id");
+        async Task<Pipelines.GgufGenerator> Make(bool drafts)
+        {
+            // no tower fits the tiny model: the session is made for pictures, their rows are made up
+            var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, new MemoryStream(bytes), parsedHeader: null, lastPositionLogits: true, withMtp: drafts, withPictures: true);
+            return new Pipelines.GgufGenerator(session, accelerator, model, 128);
+        }
+        Pipelines.EncodedPicture Picture(int seed, int rows, int columns)
+        {
+            var r = new Random(seed); return new Pipelines.EncodedPicture(accelerator.Allocate1D(Enumerable.Range(0, rows * columns * width).Select(_ => (float)(r.NextDouble() * 3 - 1.5)).ToArray()), rows, columns, $"picture {seed}");
+        }
+        var rnd = new Random(21); int[] Ids(int n) => Enumerable.Range(0, n).Select(_ => { int t; do t = rnd.Next(8, 512); while (t == pad); return t; }).ToArray();
+        using var one = Picture(1, 4, 5); using var two = Picture(2, 4, 5); using var small = Picture(3, 2, 2);
+        int[] start = Ids(18), question = Ids(4), next = Ids(3); int[] prompt = start.Concat(new[] { pad }).Concat(question).ToArray(); bool saved = Pipelines.GgufGenerator.EnablePrefixCache;
+        var config = new Preprocessing.GenerationConfig { MaxNewTokens = few ? 4 : 8 };
+        var sessions = new List<InferenceSession>();
+        try
+        {
+            Pipelines.GgufGenerator.EnablePrefixCache = true;
+            using var fresh = await Make(false); sessions.Add(fresh.Session);
+            async Task<int[]> Want(int[] p, params Pipelines.EncodedPicture[] pictures) { Pipelines.GgufGenerator.EnablePrefixCache = false; try { return (await fresh.GenerateAsync(p, config, pictures: pictures)).GeneratedTokenIds; } finally { Pipelines.GgufGenerator.EnablePrefixCache = true; } }
+            void Same(int[] got, int[] want, string what) { if (!got.SequenceEqual(want)) throw new Exception($"{what}: {string.Join(" ", got)}, afresh {string.Join(" ", want)}"); }
+            var wantOne = await Want(prompt, one); var wantTwo = await Want(prompt, two);
+            if (wantOne.SequenceEqual(wantTwo)) throw new Exception("the two pictures give one answer: this tests nothing");
+            foreach (var (drafts, chunk) in few ? new[] { (true, 7) } : new[] { (false, int.MaxValue), (false, 7), (true, int.MaxValue), (true, 7) })
+            {
+                using var gen = await Make(drafts); sessions.Add(gen.Session); gen.Session.PromptChunk = chunk; string how = $"drafts {drafts}, parts of {chunk}";
+                if (drafts) gen.ConfigureRounds = r => { r.Sure = 0; r.Most = 3; };
+                Same((await gen.GenerateAsync(prompt, config, pictures: new[] { one })).GeneratedTokenIds, wantOne, $"{how}, the first picture");
+                Same((await gen.GenerateAsync(prompt, config, pictures: new[] { two })).GeneratedTokenIds, wantTwo, $"{how}, another picture of its size");
+                if (gen.LastReusedPrefix > start.Length) throw new Exception($"{how}: {gen.LastReusedPrefix} tokens of the first picture's prompt were used for the second");
+                // the next turn, with a second picture: on from where the answer ended
+                var follow = prompt.Concat(wantTwo).Concat(next).Concat(new[] { pad }).Concat(question).ToArray();
+                Same((await gen.GenerateAsync(follow, config, pictures: new[] { two, small })).GeneratedTokenIds, await Want(follow, two, small), $"{how}, a follow-up with a second picture");
+                if (gen.LastReusedPrefix < prompt.Length + 19) throw new Exception($"{how}: the follow-up went on from token {gen.LastReusedPrefix}, not from behind the answer");
+                if (drafts && gen.LastDrafts == null) throw new Exception($"{how}: no drafts");
+            }
+            async Task Refused(Func<Task> run, string what) { try { await run(); } catch (Exception e) when (e is ArgumentException or InvalidOperationException) { return; } throw new Exception($"{what} was not refused"); }
+            await Refused(() => fresh.GenerateAsync(prompt, config, pictures: new[] { one, two }), "a picture without a place");
+            await Refused(() => fresh.GenerateAsync(question, config, pictures: new[] { one }), "a prompt without a place");
+            using var large = Picture(4, 12, 12);
+            await Refused(() => fresh.GenerateAsync(prompt, config, pictures: new[] { large }), "a picture larger than the context");
+            Console.WriteLine($"[qwen4 pictures] {accelerator.AcceleratorType}: pictures of one size get their own answers, follow-ups go on behind them");
+        }
+        finally { Pipelines.GgufGenerator.EnablePrefixCache = saved; foreach (var s in sessions) s.Dispose(); }
     });
 }
