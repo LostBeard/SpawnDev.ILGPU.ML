@@ -96,11 +96,11 @@ public abstract partial class MLTestBase
         using var vBuf = accelerator.Allocate1D(v);
         using var oBuf = accelerator.Allocate1D<float>(nHeads * SQ * D);
         var fused = new FusedAttentionKernel(accelerator);
-        bool isWebGL = accelerator.AcceleratorType == AcceleratorType.WebGL;
+        bool isWebGL = accelerator.AcceleratorType == AcceleratorType.WebGL, split = FusedAttentionKernel.EnableSplitKeys;
 
         async Task<double> TimeIt(bool perElement)
         {
-            FusedAttentionKernel.DisablePerQuery = perElement;
+            FusedAttentionKernel.DisablePerQuery = perElement; FusedAttentionKernel.EnableSplitKeys = false;
             fused.Forward(qBuf.View, kBuf.View, vBuf.View, oBuf.View, nHeads, SQ, SKV, D); // warmup
             await accelerator.SynchronizeAsync();
             double best = double.MaxValue;
@@ -129,7 +129,7 @@ public abstract partial class MLTestBase
                 Console.WriteLine($"[Benchmark] Attention {nHeads}h×{SQ}×{SKV}×{D} [{accelerator.AcceleratorType}]: per-element {perElem:F2}ms → per-query {perQuery:F2}ms = {perElem / perQuery:F2}× faster");
             }
         }
-        finally { FusedAttentionKernel.DisablePerQuery = false; }
+        finally { FusedAttentionKernel.DisablePerQuery = false; FusedAttentionKernel.EnableSplitKeys = split; }
 
         Console.WriteLine($"[Benchmark] PASS — attention per-query/per-element reported");
     });
@@ -165,7 +165,7 @@ public abstract partial class MLTestBase
 
         async Task<double> TimeIt(bool register)
         {
-            FusedAttentionKernel.EnableRegisterAttention = register;
+            FusedAttentionKernel.EnableRegisterAttention = register; FusedAttentionKernel.EnableSplitKeys = false;
             // Contiguous K/V ([nHeads, SKV, D]): kvRowStride = SKV*D, seq-major flags default off.
             fused.ForwardStrided<float>(qB.View, kB.View, vB.View, oB.View, nHeads, nHeads, SQ, SKV, D, true, int.MaxValue, 0, 0f, SKV * D); // warmup
             await accelerator.SynchronizeAsync();
@@ -181,14 +181,14 @@ public abstract partial class MLTestBase
             return best;
         }
 
-        bool saved = FusedAttentionKernel.EnableRegisterAttention;
+        bool saved = FusedAttentionKernel.EnableRegisterAttention, split = FusedAttentionKernel.EnableSplitKeys;
         try
         {
             double shared = await TimeIt(register: false);
             double reg = await TimeIt(register: true);
             Console.WriteLine($"[Benchmark] Register attention {nHeads}h×{SQ}×{SKV}×{D} [{accelerator.AcceleratorType}]: shared-slice {shared:F2}ms → register {reg:F2}ms = {shared / reg:F2}× faster");
         }
-        finally { FusedAttentionKernel.EnableRegisterAttention = saved; }
+        finally { FusedAttentionKernel.EnableRegisterAttention = saved; FusedAttentionKernel.EnableSplitKeys = split; }
 
         Console.WriteLine($"[Benchmark] PASS — register/shared-slice attention reported");
     });

@@ -105,7 +105,7 @@ public partial class FusedAttentionKernel
     private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int, ArrayView1D<float, Stride1D.Dense>>? _laneSplitF32ListedKernel;
 
-    /// <summary>The kernel the last attention over a key list ran on: "keys", "rows", "register-f32", "register", "lanes-f32", "lanes" or "per-query" (tests).</summary>
+    /// <summary>The kernel the last attention over a key list ran on: "keys", "register-f32", "register", "lanes-f32", "lanes" or "per-query" (tests).</summary>
     public string? LastListedKernel { get; private set; }
 
     /// <summary>

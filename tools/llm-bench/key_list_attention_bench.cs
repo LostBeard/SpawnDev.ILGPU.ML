@@ -2,7 +2,8 @@
 #:property PublishAot=false
 // One attention block of Qwen4 (16 query heads, 2 K/V heads, 256 a head) over its key list (512 blocks of 4 + the tail) against dense attention, at growing contexts:
 // a decode step (ten blocks a synchronize, as in a token: time a block), four rows (a speculative step) and the last 1,000 rows of a prompt. Lists are random and ascending: the keys lie all over the store.
-//   dotnet run key_list_attention_bench.cs -c Release            (ILGPU's CUDA device 0; add "bf16" for a bf16 store, "all" for the thread-a-query kernel too: ~40x slower)
+//   dotnet run key_list_attention_bench.cs -c Release            (ILGPU's CUDA device 0; add "bf16" for a bf16 store, "all" for the thread-a-query kernel too: ~40x slower, "regs" for the registers
+//   and local memory (spilled registers, arrays that stayed in memory) the driver gave each kernel)
 using System.Diagnostics;
 using ILGPU;
 using ILGPU.Runtime;
@@ -12,10 +13,11 @@ using SpawnDev.ILGPU.ML.Kernels;
 
 const int H = 16, KvH = 2, D = 256, Block = 4, Budget = 512, Layers = 10;
 bool low = args.Contains("bf16");
+if (args.Contains("regs")) { Trace.Listeners.Add(new TextWriterTraceListener(Console.Out)); Trace.AutoFlush = true; CudaAccelerator.VerboseModuleLoad = true; }
 using var context = MLContext.Create().ToContext(); using Accelerator acc = context.CreateCudaAccelerator(0);
 using var fa = new FusedAttentionKernel(acc); var rnd = new Random(1);
 Console.WriteLine($"{acc.Name}, {(low ? "bf16" : "fp32")} store");
-foreach (int tokens in new[] { 2051, 3000, 32000, 131072 })
+foreach (int tokens in new[] { 1024, 2051, 3000, 32000, 131072 })
 {
     int n = tokens * KvH * D;
     float[] R(int count) { var a = new float[count]; int own = Math.Min(count, 1 << 20); for (int i = 0; i < own; i++) a[i] = (float)(rnd.NextDouble() * 2 - 1); for (int i = own; i < count; i += own) Array.Copy(a, 0, a, i, Math.Min(own, count - i)); return a; }
@@ -33,25 +35,26 @@ foreach (int tokens in new[] { 2051, 3000, 32000, 131072 })
         using var list = acc.Allocate1D(lists);
         void Run(bool listed)
         {
-            ArrayView1D<float, Stride1D.Dense>? l = listed ? list.View : (ArrayView1D<float, Stride1D.Dense>?)null;
-            if (low) fa.ForwardStrided<BFloat16>(q.View, kb!.View, vb!.View, o.View, H, KvH, rows, tokens, D, true, int.MaxValue, tokens - rows, 0f, tokens * D, null, 0, true, true, true, l, Budget, Block);
-            else fa.ForwardStrided<float>(q.View, kf!.View, vf!.View, o.View, H, KvH, rows, tokens, D, true, int.MaxValue, tokens - rows, 0f, tokens * D, null, 0, true, true, true, l, Budget, Block);
+            ArrayView1D<float, Stride1D.Dense>? l = listed ? list.View : (ArrayView1D<float, Stride1D.Dense>?)null; int first = tokens - rows;
+            if (low) fa.ForwardStrided<BFloat16>(q.View, kb!.View, vb!.View, o.View, H, KvH, rows, tokens, D, true, int.MaxValue, first, 0f, tokens * D, null, 0, true, true, true, l, Budget, Block);
+            else fa.ForwardStrided<float>(q.View, kf!.View, vf!.View, o.View, H, KvH, rows, tokens, D, true, int.MaxValue, first, 0f, tokens * D, null, 0, true, true, true, l, Budget, Block);
         }
         double Time(bool listed)
         {
-            int blocks = rows <= 4 ? Layers : 1; var ms = new List<double>(); var sw = new Stopwatch(); var all = Stopwatch.StartNew();
+            int blocks = rows <= 4 ? Layers : 1; long before = fa.SplitKeysCalls; var ms = new List<double>(); var sw = new Stopwatch(); var all = Stopwatch.StartNew();
             for (int i = -3; i < (rows <= 4 ? 60 : 12) && (i < 3 || all.Elapsed.TotalSeconds < 1.5); i++)
             {
                 sw.Restart(); for (int b = 0; b < blocks; b++) Run(listed); acc.Synchronize();
                 if (i >= 0) ms.Add(sw.Elapsed.TotalMilliseconds / blocks);
             }
+            if (FusedAttentionKernel.EnableSplitKeys != fa.SplitKeysCalls > before) throw new Exception("not on the kernels it was meant for");
             return ms.Order().ElementAt(ms.Count / 2);
         }
-        foreach (string kernels in new[] { "keys", "split", "register", "lanes", "per query" })
+        foreach (string kernels in new[] { "keys", "register", "lanes", "per query" })
         {
-            if (kernels == "keys" && rows > 8 || kernels == "split" && rows > 4 || kernels == "per query" && !args.Contains("all")) continue;
-            FusedAttentionKernel.EnableSplitKvDecode = kernels == "split"; FusedAttentionKernel.EnableSplitKeys = kernels == "keys";
-            FusedAttentionKernel.EnableRegisterAttention = kernels is "split" or "register"; FusedAttentionKernel.EnableLaneSplitAttention = kernels != "per query";
+            if (kernels == "per query" && !args.Contains("all")) continue;
+            FusedAttentionKernel.EnableSplitKeys = kernels == "keys";
+            FusedAttentionKernel.EnableRegisterAttention = kernels == "register"; FusedAttentionKernel.EnableLaneSplitAttention = kernels != "per query";
             double chosen = Time(true), dense = rows <= 4 || tokens <= 3000 ? Time(false) : double.NaN;   // 1,000 dense rows over a long context run for seconds
             Console.WriteLine($"{tokens,7:N0} tokens, {rows,5:N0} rows, {kernels,-9} ({fa.LastListedKernel}): listed {chosen,9:F3} ms a block, dense {(double.IsNaN(dense) ? "      -" : $"{dense,9:F3}")}");
         }

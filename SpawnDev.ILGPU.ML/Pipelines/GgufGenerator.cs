@@ -143,7 +143,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     /// (<see cref="Training.GraphAutograd.AddLora"/>), the same unmerged math. Null = the base model.</param>
     /// <param name="expertCacheBytes">Mixture-of-experts models: device memory for the routed experts, see <see cref="InferenceSession.CreateFromGGUFStreamAsync"/>.</param>
     /// <param name="drafts">Whether to load the model's own block for speculative decoding (Qwen4's MTP block) and answer with it, see <see cref="UseDrafts"/>. Null: when that changes nothing but the speed, which
-    /// is on CUDA with <see cref="FusedDequantMatMul.ShapedRows"/> on. True: on every backend. False: never; the block of Qwen4-35B-A3B takes 528 MB of host memory, and prompts that run in parts about 160 MB of the
+    /// is on CUDA unless <see cref="FusedDequantMatMul.ShapedRows"/> is off. True: on every backend. False: never; the block of Qwen4-35B-A3B takes 528 MB of host memory, and prompts that run in parts about 160 MB of the
     /// device for it. Ignored for a file without such a block, by the batch decoder, and with <paramref name="lora"/>: the block does not know the adapter.</param>
     /// <param name="mmproj">The model's vision tower, a GGUF file of its own (mmproj-*.gguf, <see cref="Qwen3VisionEncoder"/>): pictures can then be part of a prompt, see <see cref="Vision"/>. Read during the call
     /// only. For Qwen4; other models refuse it.</param>
@@ -191,7 +191,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
 
     /// <summary>Whether a step of several tokens gives each the bits it has alone, so that drafts cannot change an answer: shown for CUDA with the shaped kernels for several rows
     /// (Plans/qwen4-mtp-2026-12-22.md, "Bits").</summary>
-    private static bool DraftsChangeNoToken(Accelerator accelerator) => accelerator.AcceleratorType == AcceleratorType.Cuda && FusedDequantMatMul.ShapedRows;
+    private static bool DraftsChangeNoToken(Accelerator accelerator) => accelerator.AcceleratorType == AcceleratorType.Cuda && FusedDequantMatMul.ShapedRowsServe(accelerator);
 
     private GgufGenerator(GgufBatchDecoder decoder, Accelerator accelerator, GGUFModel model)
     {
@@ -311,7 +311,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
 
     /// <summary>
     /// Answers use the model's own drafts when they were loaded (<see cref="CreateAsync"/>, drafts). The tokens are those of decoding one at a time, greedy or
-    /// sampled with the same <see cref="GenerationConfig.Seed"/>, as far as a step of several tokens gives each the logits it has alone. It does bit for bit on CUDA with GGUF_SHAPED_ROWS=1 (off by default). Elsewhere
+    /// sampled with the same <see cref="GenerationConfig.Seed"/>, as far as a step of several tokens gives each the logits it has alone. It does bit for bit on CUDA (unless GGUF_SHAPED_ROWS=0). Elsewhere
     /// other kernels round differently (up to 5e-5 in a logit measured): a near tie, or a draw next to a boundary, can then fall the other way, and the answer goes on differently from there. Qwen4-35B-A3B on an RTX 2060, five texts, greedy: 42.0 -> 36.8 ms a token, code 44.4 -> 34.5.
     /// </summary>
     public bool UseDrafts { get; set; } = true;

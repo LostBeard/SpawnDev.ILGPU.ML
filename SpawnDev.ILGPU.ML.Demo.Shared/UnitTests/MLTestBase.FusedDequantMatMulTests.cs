@@ -236,7 +236,7 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 600000)]
     public async Task FusedDequantMatMul_ShapedRows_MatchOracle() => await RunTest(async accelerator =>
     {
-        bool saved = FusedDequantMatMul.ShapedRows, runs = accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm);
+        bool? saved = FusedDequantMatMul.ShapedRows; bool runs = accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm);
         using var fused = new FusedDequantMatMul(accelerator);
         var report = new List<string>();
         try
@@ -286,7 +286,7 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 600000)]
     public async Task FusedDequantMatMul_ShapedRows_SeveralRowsHaveTheBitsOfOne() => await RunTest(async accelerator =>
     {
-        bool saved = FusedDequantMatMul.ShapedRows, runs = accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm);
+        bool? saved = FusedDequantMatMul.ShapedRows; bool runs = accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm);
         using var fused = new FusedDequantMatMul(accelerator);
         try
         {

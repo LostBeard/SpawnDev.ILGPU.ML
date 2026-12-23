@@ -476,17 +476,17 @@ public abstract partial class MLTestBase
         using var vBuf = accelerator.Allocate1D(v);
         using var outBuf = accelerator.Allocate1D<float>(expected.Length);
         using var fa = new Kernels.FusedAttentionKernel(accelerator);
-        bool saved = Kernels.FusedAttentionKernel.EnableRegisterAttention;
+        bool saved = Kernels.FusedAttentionKernel.EnableRegisterAttention, split = Kernels.FusedAttentionKernel.EnableSplitKeys;
         try
         {
-            Kernels.FusedAttentionKernel.EnableRegisterAttention = true;
+            Kernels.FusedAttentionKernel.EnableRegisterAttention = true; Kernels.FusedAttentionKernel.EnableSplitKeys = false;
             // Contiguous K/V store ([kvHeads, seqKV, hd]): kvRowStride = seqKV*hd, seq-major flags default off.
             fa.ForwardStrided<float>(qBuf.View, kBuf.View, vBuf.View, outBuf.View,
                 nHeads, kvHeads, seqQ, seqKV, headDim, causal, window <= 0 ? int.MaxValue : window,
                 kvOffset, scale, seqKV * headDim);
             await accelerator.SynchronizeAsync();
         }
-        finally { Kernels.FusedAttentionKernel.EnableRegisterAttention = saved; }
+        finally { Kernels.FusedAttentionKernel.EnableRegisterAttention = saved; Kernels.FusedAttentionKernel.EnableSplitKeys = split; }
         var got = await outBuf.CopyToHostAsync<float>(0, expected.Length);
 
         AssertCloseQuant(got, expected, 2e-3f, $"register per-query attention hd={headDim} vs CPU oracle");
