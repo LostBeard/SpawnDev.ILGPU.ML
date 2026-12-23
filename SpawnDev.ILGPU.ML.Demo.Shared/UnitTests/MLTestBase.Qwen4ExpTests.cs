@@ -158,21 +158,21 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
-    /// Qwen4 by replaying a recorded step (WebGPU): the experts are chosen on the device, a step stops where one is missing and goes on after its upload, the n-gram rows and the block keys come as in every recorded step. Two turns of a
-    /// chat, with a prompt of several tokens between them that moves experts, and past the length where sparse attention begins to choose, against a session that runs every step the ordinary way: with every expert on the device, with
-    /// a pool of 12 of the 32 experts, and with the 8 that one token needs at most.
+    /// Qwen4 by replaying a recorded step (WebGPU): the experts are chosen on the device, a step stops where one is missing and goes on after its upload, the n-gram rows and the block keys come as in every recorded step. Seven turns of
+    /// a chat, with prompts of several tokens between them that move experts, and past the length where sparse attention begins to choose, against a session that runs every step the ordinary way: with every expert on the device, with
+    /// pools of 24 to 12 of the 32 experts, and with the 8 that one token needs at most.
     /// </summary>
     [TestMethod(Timeout = 300000)]
     public async Task Qwen4Exp_RecordedSteps_MatchTheOrdinaryRun() => await RunTest(async accelerator =>
     {
-        if (accelerator is not SpawnDev.ILGPU.WebGPU.WebGPUAccelerator web) throw new UnsupportedTestException("WebGPU"); await StoppableReplay.PrepareAsync(web); using var _simt = PinSimtGemm(); const int T = 60, Prompt = 5, Answered = 26, Next = 6, vocab = 512;
+        if (accelerator is not SpawnDev.ILGPU.WebGPU.WebGPUAccelerator web) throw new UnsupportedTestException("WebGPU"); await StoppableReplay.PrepareAsync(web); using var _simt = PinSimtGemm(); const int Prompt = 5, Answered = 26, Turns = 6, Next = 12, Answer = 3, T = Answered + Turns * (Next + Answer), vocab = 512;
         // make_synthetic_gguf.py --wide: 256 values wide and every expert Q4_K, as the kernels need it that run a token's experts in one launch
         var bytes = await GetHttpClient()!.GetByteArrayAsync("test-models/qwen4exp-wide.gguf"); var rng = new Random(12); var tokens = Enumerable.Range(0, T).Select(_ => (float)rng.Next(8, vocab)).ToArray(); long slot = 0; bool enabled = Kernels.ExpertRouting.Enabled;
         async Task<(List<float[]> Logits, long Stops, long Replayed, int Plans)> Decode(bool recorded, int? slots)
         {
             Kernels.ExpertRouting.Enabled = recorded; using var stream = new MemoryStream(bytes); using var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, expertCacheBytes: slots is int s ? s < 0 ? 1 << 28 : s * slot + 17 : 0);
             if (slots < 0) { slot = session.Experts!.SlotBytes; if (session.Experts.Slots != 32) throw new Exception($"{session.Experts.Slots} slots for 32 experts"); }
-            using var kv = Qwen4KvCache(accelerator, bytes, 64); session.EnableGGUFDecode(kv); WebGPUDecodeCapture? plan = null; var logits = new List<float[]>(); long stops = 0, replayed = 0; int plans = 0;
+            using var kv = Qwen4KvCache(accelerator, bytes, 128); session.EnableGGUFDecode(kv); WebGPUDecodeCapture? plan = null; var logits = new List<float[]>(); long stops = 0, replayed = 0; int plans = 0;
             void Drop() { if (plan == null) return; stops += plan.Stopped.Stops; replayed += plan.Stopped.Steps; plan.Dispose(); plan = null; }
             try
             {
@@ -191,7 +191,9 @@ public abstract partial class MLTestBase
                     if (session.DecodePastLen != p + 1 || session.RecurrentState!.StatePos != p + 1) throw new Exception($"after token {p} the cursor is {session.DecodePastLen} and the state is at {session.RecurrentState!.StatePos}");
                 }
                 await Run(0, Prompt); for (int p = Prompt; p < Answered; p++) await Step(p);
-                await Run(Answered, Answered + Next); for (int p = Answered + Next; p < T; p++) await Step(p);
+                // Prompts of more tokens than MoEOperator.FewTokens move experts without telling the table on the device. Only the first step after one can notice, and only when its first block finds all its experts in the old
+                // table (else it stops, and that brings the table up to date): so several, and also a pool in which most experts are there.
+                for (int t = 0, at = Answered; t < Turns; t++) { await Run(at, at + Next); at += Next; for (int e = at + Answer; at < e; at++) await Step(at); }
                 await accelerator.SynchronizeAsync(); Drop(); return (logits, stops, replayed, plans);
             }
             finally { plan?.Dispose(); session.DisableGGUFDecode(); }
@@ -199,7 +201,7 @@ public abstract partial class MLTestBase
         try
         {
             var wrong = new List<string>(); var lines = new List<string>(); await Decode(false, -1); var plain = (await Decode(false, null)).Logits; float size = plain.Max(l => l.Max(MathF.Abs));
-            foreach (int? slots in new int?[] { null, 12, 8 })
+            foreach (int? slots in new int?[] { null, 24, 16, 12, 8 })
             {
                 try
                 {
@@ -207,7 +209,7 @@ public abstract partial class MLTestBase
                     for (int i = 0; i < plain.Count; i++) { worst = MathF.Max(worst, Far(plain[i], got.Logits[i])); if (Array.IndexOf(plain[i], plain[i].Max()) != Array.IndexOf(got.Logits[i], got.Logits[i].Max())) other++; }
                     lines.Add($"{what}: {got.Replayed} steps replayed from {got.Plans} recordings, {got.Stops} stops, worst {worst:G3}, {other} other top tokens");
                     if (got.Logits.Count != plain.Count || !(worst <= 1e-4f * size) || other > 0) wrong.Add($"{lines[^1]} (largest logit {size:G3})");
-                    if (slots != null && (got.Stops < got.Replayed / 2 || got.Replayed < 30) || slots == null && got.Plans < 2) wrong.Add($"{what}: this proves nothing");
+                    if (slots != null && (got.Stops < got.Replayed / 4 || got.Replayed < 30) || slots == null && got.Plans < 2) wrong.Add($"{what}: this proves nothing");
                 }
                 catch (Exception e) { wrong.Add($"{slots?.ToString() ?? "all"} slots: {e.Message}"); }
             }

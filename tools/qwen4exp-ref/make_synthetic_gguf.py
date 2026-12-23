@@ -110,7 +110,7 @@ for il in range(NB + MTP):
         lin(f'{p}.indexer.q_proj', E, IH * ID); lin(f'{p}.indexer.k_proj', E, ID)
         f32(f'{p}.indexer.q_norm.weight', ID, scale=0.1, mean=1.0); f32(f'{p}.indexer.k_norm.weight', ID, scale=0.1, mean=1.0)
     if il == 1:
-        lin(f'{p}.ple_key', E, HC * E); lin(f'{p}.ple_value', E, E)
+        lin(f'{p}.ple_key', E, HC * E, Q.Q4_K if a.wide else None); lin(f'{p}.ple_value', E, E, Q.Q4_K if a.wide else None)
         for k in ('key', 'query', 'conv'): f32(f'{p}.ple_norm_{k}.weight', HC * E, scale=0.1, mean=1.0)
         f32(f'{p}.ple_conv1d.weight', HC * E, PK, scale=0.5)
     f32(f'{p}.ffn_gate_inp.weight', NE, E, scale=1.0)       # sharp router: clear top-k margins
@@ -119,7 +119,8 @@ for il in range(NB + MTP):
     for k, shp in (('gate', (NE, FF, E)), ('up', (NE, FF, E)), ('down', (NE, E, FF))):
         if q is None: w.add_tensor(f'{p}.ffn_{k}_exps.weight', (rng.standard_normal(shp) / np.sqrt(shp[-1])).astype(np.float32))
         else: raw(f'{p}.ffn_{k}_exps.weight', shp, q)
-    lin(f'{p}.ffn_gate_shexp', E, FF); lin(f'{p}.ffn_up_shexp', E, FF); lin(f'{p}.ffn_down_shexp', FF, E)
+    q = Q.Q4_K if a.wide else None      # wide: 0.8 MB a block as fp32
+    lin(f'{p}.ffn_gate_shexp', E, FF, q); lin(f'{p}.ffn_up_shexp', E, FF, q); lin(f'{p}.ffn_down_shexp', FF, E, q)
 w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
 if a.wide: print(f'{out}: {os.path.getsize(out)} bytes'); sys.exit()
 
