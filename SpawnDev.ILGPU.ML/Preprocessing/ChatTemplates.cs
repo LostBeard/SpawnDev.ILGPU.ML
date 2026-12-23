@@ -196,13 +196,33 @@ public static class ChatTemplates
     /// <summary>True when a ChatML template can turn reasoning off (Qwen3's <c>enable_thinking</c> switch, which emits an empty <c>&lt;think&gt;</c> block).</summary>
     public static bool HasThinkingSwitch(string? chatTemplate) => chatTemplate != null && chatTemplate.Contains("enable_thinking", StringComparison.Ordinal);
 
+    /// <summary>True when a ChatML template ends the prompt inside an open <c>&lt;think&gt;\n</c> with thinking on (Qwen3.5): the reply then starts with its reasoning and has only the closing tag. Qwen3's template
+    /// leaves the tag to the model.</summary>
+    public static bool OpensThinking(string? chatTemplate)
+    {
+        int end = chatTemplate?.LastIndexOf("add_generation_prompt", StringComparison.Ordinal) ?? -1;
+        return end >= 0 && chatTemplate!.IndexOf("'<think>\\n'", end, StringComparison.Ordinal) >= 0;
+    }
+
+    /// <summary>Earlier answers without their reasoning, as templates that split it off write them (Qwen3, Qwen3.5: <c>content.split('&lt;/think&gt;')</c>): everything up to the last <c>&lt;/think&gt;</c> goes. Answers behind the
+    /// last user message stay, their turn is still running.</summary>
+    private static IReadOnlyList<(string Role, string Content)> WithoutPastReasoning(string? chatTemplate, IReadOnlyList<(string Role, string Content)> messages)
+    {
+        const string close = "</think>";
+        if (chatTemplate == null || !chatTemplate.Contains("split('</think>')", StringComparison.Ordinal) || !messages.Any(m => m.Role == "assistant" && m.Content.Contains(close, StringComparison.Ordinal))) return messages;
+        int last = messages.Count - 1; while (last >= 0 && messages[last].Role != "user") last--;
+        return messages.Select((m, i) => m.Role == "assistant" && i < last && m.Content.LastIndexOf(close, StringComparison.Ordinal) is >= 0 and int at ? (m.Role, m.Content[(at + close.Length)..].Trim()) : m).ToArray();
+    }
+
     /// <summary>Build ChatML prompt token ids for a multi-turn conversation.</summary>
     /// <param name="emptyThinking">After the generation prompt, an empty reasoning block (<c>&lt;think&gt;\n\n&lt;/think&gt;\n\n</c>): what Qwen3's template emits for
     /// <c>enable_thinking=false</c>, so the model answers directly instead of reasoning first.</param>
     /// <param name="pictures">How many pictures stand before the text of each message, or null: each becomes <c>&lt;|vision_start|&gt;&lt;|image_pad|&gt;&lt;|vision_end|&gt;</c> (Qwen3.5). User messages only.</param>
+    /// <param name="openThinking">After the generation prompt an open <c>&lt;think&gt;\n</c> (<see cref="OpensThinking"/>). Not together with <paramref name="emptyThinking"/>.</param>
     public static int[] BuildChatMLPromptTokens(SentencePieceTokenizer tok,
-        IReadOnlyList<(string Role, string Content)> messages, bool addGenerationPrompt = true, bool emptyThinking = false, IReadOnlyList<int>? pictures = null)
+        IReadOnlyList<(string Role, string Content)> messages, bool addGenerationPrompt = true, bool emptyThinking = false, IReadOnlyList<int>? pictures = null, bool openThinking = false)
     {
+        if (emptyThinking && openThinking) throw new ArgumentException("an empty reasoning block or an open one, not both", nameof(openThinking));
         if (pictures != null && pictures.Count != messages.Count) throw new ArgumentException($"{messages.Count} messages, picture counts for {pictures.Count}", nameof(pictures));
         var ids = new List<int>(); int turn = -1;
         foreach (var (role, content) in messages)
@@ -220,6 +240,7 @@ public static class ChatTemplates
             ids.AddRange(tok.Encode("\n"));
         }
         if (addGenerationPrompt) { EmitMarker(ids, tok, "<|im_start|>"); ids.AddRange(tok.Encode("assistant\n")); }
+        if (addGenerationPrompt && openThinking) { EmitMarker(ids, tok, "<think>"); ids.AddRange(tok.Encode("\n")); }
         if (addGenerationPrompt && emptyThinking)
         {
             EmitMarker(ids, tok, "<think>"); ids.AddRange(tok.Encode("\n\n"));
@@ -596,7 +617,8 @@ public static class ChatTemplates
             default:
                 // thinking=false on a template with the switch (Qwen3's enable_thinking) = its empty reasoning block; until 2026-10-31 the flag reached only gemma4, so
                 // Qwen3 reasoned whatever a caller asked
-                var chatmlIds = BuildChatMLPromptTokens(tok, messages, emptyThinking: !thinking && HasThinkingSwitch(model.GetMetadataString("tokenizer.chat_template")), pictures: pictures);
+                var template = model.GetMetadataString("tokenizer.chat_template");
+                var chatmlIds = BuildChatMLPromptTokens(tok, WithoutPastReasoning(template, messages), emptyThinking: !thinking && HasThinkingSwitch(template), pictures: pictures, openThinking: thinking && OpensThinking(template));
                 // Most ChatML models are BOS-less (qwen2.5/qwen3/smollm2 begin at <|im_start|>), but some
                 // declare their own BOS via add_bos_token (LFM2: add_bos_token=true, <|startoftext|>=1).
                 // A missing BOS puts the model OFF its training distribution -> coherent for a token or two

@@ -35,6 +35,26 @@ public abstract partial class MLTestBase
         await Task.CompletedTask;
     });
 
+    /// <summary>Qwen3.5's prompts id by id as llama.cpp renders the file's own template: thinking on (an open reasoning block at the end) and off, a system message, several turns, an earlier answer that still carries its
+    /// reasoning. Reads the model's header only.</summary>
+    [TestMethod(Timeout = 300000, Category = "HeavyModel")]
+    public async Task Qwen35Chat_MatchesTheTemplate() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType is not (AcceleratorType.CPU or AcceleratorType.WebGPU)) throw new UnsupportedTestException("no kernels: one desktop and one browser lane");
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); var expected = JsonDocument.Parse(await http.GetStringAsync("test-models/qwen35-pictures.expected.json")).RootElement;
+        var file = await new ModelsHostStreamLoader(http).OpenAsync("unsloth/Qwen3.5-0.8B-GGUF", "Qwen3.5-0.8B-Q4_K_M.gguf", deselect: false, default); await using var stream = file.Stream; int n = 0;
+        var model = await GGUF.GGUFParser.ParseHeaderAsync(stream, default); var tok = SentencePieceTokenizer.FromGGUF(model)!;
+        foreach (var p in expected.GetProperty("prompts").EnumerateArray())
+        {
+            var messages = p.GetProperty("messages").EnumerateArray().Select(m => (m[0].GetString()!, m[1].GetString()!)).ToArray(); var want = p.GetProperty("ids").EnumerateArray().Select(t => t.GetInt32()).ToArray(); bool thinking = p.GetProperty("thinking").GetBoolean();
+            var got = ChatTemplates.BuildChatPrompt(model, tok, messages, thinking).PromptIds; n++;
+            if (!got.SequenceEqual(want)) throw new Exception($"{p.GetProperty("name")}, thinking {thinking}: '{tok.Decode(got)}' ({string.Join(",", got)}), the template gives '{tok.Decode(want)}' ({string.Join(",", want)})");
+        }
+        if (n < 8) throw new Exception($"{n} prompts compared");
+        // Qwen3's template: the model writes the tag itself, only the switch is there
+        if (ChatTemplates.OpensThinking("{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}{%- if enable_thinking is defined and enable_thinking is false %}{{- '<think>\\n\\n</think>\\n\\n' }}{%- endif %}{%- endif %}")) throw new Exception("Qwen3's template opens no reasoning block");
+    });
+
     /// <summary>
     /// Qwen3.5-0.8B with its vision tower, as the chat page runs it: greedy answers about drawn pictures, one, two and none in the prompt, against llama.cpp's on the same weights in float. A difference is only taken where
     /// llama.cpp's own lead was small, and the first token's log-probabilities have to agree: the answers alone do not show a wrong position (with every picture token numbered on like text the note is still read).
