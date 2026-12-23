@@ -75,3 +75,18 @@ Decided (Tuvok, 2026-12-23): uploads through a ring of mapped buffers; the pool 
 2. Overlapping calls and arrays that stay as they are: DONE, `OpfsModelCache_RangeReads_OverlapAndStayAsTheyAre` (WebGPU and Wasm lanes).
 3. The full model through OpenCL: RUNS on the RTX 2060 (2026-12-23), UD-Q4_K_XL, 180 of 183 of llama.cpp's tokens and 173 of 174 where its lead is 0.5 or more, the same as CUDA. With a pool of 3,000 MB (NVIDIA's OpenCL takes 3.2 GB at
    most in one buffer) 83 to 97 ms a token, CUDA with the same pool 57 to 64. The RX 590's PC has 16 GB of RAM: the full model cannot run there.
+
+## Shared memory for the expert reads (2026-12-23, branch lore/shared-reads)
+
+SpawnJS 3.0.18-local.1 (Data's feed) reads ranges into a SharedArrayBuffer. OpfsEntryStream and OpfsRangeGroup ask for it; the bytes stay a Uint8Array. Both ways in one run, twice alternating, RTX 2060 PC (NV1080), Chrome 159, median of 11:
+
+| | arrays put together | shared memory |
+|---|---|---|
+| a token: 40 blocks, 60 experts of three tensors, one call a block | 73.4, 79.8 ms | 48.9, 48.4 ms |
+| the same, three calls a block | 85.3, 82.5 | 65.7, 68.3 |
+| 40 ranges of 0.45 MB in one call | 12.1, 12.5 | 5.4, 5.5 |
+| 5 ranges | 1.8 to 3.8 | 1.4, 1.4 |
+
+- Needs a page with shared memory (cross-origin isolated); elsewhere the old way runs by itself. A Blob, a TextDecoder and crypto.subtle refuse such an array; writeBuffer and set take it.
+- The tests check that the bytes ARE in shared memory where they can be (red-checked with one call left on the old way).
+- Merge into the main line when SpawnJS 3.0.18 is on nuget.org: this branch pins the local package.
