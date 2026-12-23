@@ -137,6 +137,16 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         return bytes + waiting + 48 * 4 * model.EmbeddingLength * Math.Min(contextTokens, PromptChunk);   // 0.37 MB a row at 2,048 values: 48 rows of the model's width
     }
 
+    private static long WholeBytes(ModelGraph graph, GGUFModel model)
+    {
+        var tensors = model.Tensors.ToDictionary(t => t.Name);
+        return graph.Initializers.Keys.Sum(n => tensors.TryGetValue(n, out var t) ? GGMLTypes.TypeSize(t.Type, model.GetTensorElementCount(t)) : 0);
+    }
+
+    /// <summary>What <see cref="ForModel"/> wants to be free before it keeps every expert on the device; 0 for a model without experts, whose weights have nowhere else to go. For <see cref="DeviceRoom.LimitAsync"/> before it.</summary>
+    internal static long NeedOf(Accelerator accelerator, ModelGraph graph, GGUFModel model, int contextTokens, KVCachePrecision kv, long besides) =>
+        !graph.Nodes.Any(n => n.OpType == "MoE") ? 0 : WholeBytes(graph, model) + ReserveBytes(accelerator, graph, model, contextTokens, kv, out _) + besides;
+
     /// <summary>
     /// A store with the quantized expert tensors of <paramref name="graph"/>'s MoE nodes declared (the n-th node is block n), or null when the experts stay
     /// in device memory whole. <paramref name="cacheBytes"/>: 0 = always whole; a size = always a pool of that size; null = a pool only when the device
@@ -154,8 +164,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         if (cacheBytes == null)
         {
             if (!accelerator.TryGetFreeMemory(out long free)) return null;
-            long whole = graph.Initializers.Keys.Sum(n => tensors.TryGetValue(n, out var t) ? SizeOf(t) : 0);
-            if (whole + reserve <= free) return null;
+            if (WholeBytes(graph, model) + reserve <= free) return null;
         }
         int Attr(GraphNode n, string key) => n.Attributes![key].GetInt32();
         int experts = Attr(nodes[0], "n_expert");
@@ -773,6 +782,9 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
 
     /// <summary>The experts that came to the device or left it since the last call, as block * <see cref="Experts"/> + expert (<see cref="ExpertRouting"/> keeps the device's table with it).</summary>
     internal int[] TakeMoved() => _policy?.TakeMoved() ?? Array.Empty<int>();
+
+    /// <summary>Whether experts came or left since <see cref="TakeMoved"/>.</summary>
+    internal bool HasMoved => _policy?.HasMoved ?? false;
 
     /// <summary>The model goes through <paramref name="tokens"/> tokens (1 for a decode step): the clock of the eviction policy.</summary>
     public void NextToken(int tokens = 1) { if (_roundStart < 0) _policy?.NextToken(tokens); }     // while parts take turns, BeginPart sets the clock
