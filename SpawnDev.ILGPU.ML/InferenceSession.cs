@@ -2558,6 +2558,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 
         var ownedDisposables = quantizedBuffers.Cast<IDisposable>().Concat(transposeTemps).Concat(lowPBuffers).ToList();
         if (experts != null) { experts.OpenFor(expertCacheBytes); registry.Experts = experts; ownedDisposables.Add(experts); }
+        if (Kernels.ExpertRouting.Enabled && (registry.Routing = Kernels.ExpertRouting.ForModel(accelerator, graph, Operators.MoEOperator.FewTokens)) is { } routing) ownedDisposables.Add(routing);
         var session = new InferenceSession(accelerator, registry, compiled, executor, pool, gpuWeights)
         {
             ModelName = graph.Name,
@@ -2612,6 +2613,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 
     /// <summary>The routed experts of a model that keeps only part of them on the device; null when all of them are.</summary>
     internal Kernels.ExpertStore? Experts => _registry.Experts;
+    /// <summary>The device side of the experts' choice; null: the host chooses.</summary>
+    internal Kernels.ExpertRouting? Routing => _registry.Routing;
     /// <summary>Tensors rented from the session's pool and not given back.</summary>
     internal int LivePoolBuffers => _executor.Pool.RentedBuffers().Count;
 
@@ -2903,6 +2906,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                 ? quantizedBuffers.Cast<IDisposable>().Concat(lowPBuffers).ToList() : null
         };
         if (experts != null) (session._ownedBuffers ??= new()).Add(experts);
+        if (Kernels.ExpertRouting.Enabled && (registry.Routing = Kernels.ExpertRouting.ForModel(accelerator, loadedGraph, Operators.MoEOperator.FewTokens)) is { } routing) (session._ownedBuffers ??= new()).Add(routing);
         // Dynamic-shape recompilation: a Run at a growing decode length recompiles (CPU-only; GPU weights
         // are reused) rather than running the seq=1 compile shape and dropping all but the first token.
         session.EnableShapeRecompilation(graph, constSeed, floatSeed, enableOptimization: true);

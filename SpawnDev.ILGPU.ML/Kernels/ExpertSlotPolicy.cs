@@ -17,7 +17,9 @@ internal sealed class ExpertSlotPolicy
     private readonly double _halfLife;
     // log2 of each (block, expert)'s decayed use count, measured from token 0: a use at token t adds 2^(t / halfLife), so nothing has to be aged
     private readonly double[] _priority;
-    private readonly int[] _slotOf;                 // (block, expert) -> slot, -1 = not on the device
+    private readonly int[] _slotOf;                 // (block, expert) -> slot, -1 = not on the device; written by Place only
+    private readonly bool[] _hasMoved;
+    private readonly List<int> _moved = new();      // the (block, expert)s that came or went since TakeMoved
     private readonly int[] _keyOf;                  // slot -> (block, expert), -1 = free
     private readonly double[] _slotPriority;        // _priority by slot, plus the block's Dearness (the eviction scan reads this one array); +infinity while a step needs the slot
     private readonly double[] _dearness;            // by block
@@ -55,6 +57,7 @@ internal sealed class ExpertSlotPolicy
         Array.Fill(_priority, double.NegativeInfinity);
         _slotOf = new int[blocks * experts];
         Array.Fill(_slotOf, -1);
+        _hasMoved = new bool[blocks * experts];
         _keyOf = new int[slots];
         Array.Fill(_keyOf, -1);
         _slotPriority = new double[slots]; _dearness = new double[blocks];
@@ -67,6 +70,21 @@ internal sealed class ExpertSlotPolicy
 
     /// <summary>The slot holding this expert, or -1.</summary>
     public int SlotOf(int block, int expert) => _slotOf[Key(block, expert)];
+
+    private void Place(int key, int slot)
+    {
+        _slotOf[key] = slot;
+        if (!_hasMoved[key]) { _hasMoved[key] = true; _moved.Add(key); }
+    }
+
+    /// <summary>Every expert that got a slot or lost it since the last call, as block * experts + expert, once each; where it is now says <see cref="SlotOf"/>.</summary>
+    public int[] TakeMoved()
+    {
+        var moved = _moved.ToArray();
+        foreach (int key in moved) _hasMoved[key] = false;
+        _moved.Clear();
+        return moved;
+    }
 
     /// <summary>Moves the clock the decay runs on: by one for a decoded token, by its length for a prompt.</summary>
     public void NextToken(int tokens = 1) => _token += tokens;
@@ -129,9 +147,9 @@ internal sealed class ExpertSlotPolicy
             {
                 if (!missed[i]) continue;
                 int s;
-                if (!free.TryPop(out s)) { s = _victimSlot[v++]; _slotOf[_keyOf[s]] = -1; }
+                if (!free.TryPop(out s)) { s = _victimSlot[v++]; Place(_keyOf[s], -1); }
                 int key = Key(block, experts[i]);
-                _keyOf[s] = key; _slotOf[key] = s; slots[i] = s;
+                _keyOf[s] = key; Place(key, s); slots[i] = s;
             }
         }
         for (int i = 0; i < n; i++) _slotPriority[slots[i]] = _walkBlock >= 0 ? double.PositiveInfinity : _priority[_keyOf[slots[i]]] + _dearness[block];      // a prompt's keep theirs until EndPrompt
@@ -162,10 +180,10 @@ internal sealed class ExpertSlotPolicy
             if (!free.TryPop(out int s))
             {
                 if (v == victims || !(_walkAgain ? _victimPriority[v] <= -_blocks / 2.0 : _victimPriority[v] < Ahead - _blocks)) break;     // behind the walk, and cheap when it comes round again
-                s = _victimSlot[v++]; _slotOf[_keyOf[s]] = -1;
+                s = _victimSlot[v++]; Place(_keyOf[s], -1);
             }
             int key = Key(next, chosen[done]);
-            _keyOf[s] = key; _slotOf[key] = s; _slotPriority[s] = next == _walkBlock ? double.PositiveInfinity : _priority[key] + _dearness[next]; slots[done] = s;
+            _keyOf[s] = key; Place(key, s); _slotPriority[s] = next == _walkBlock ? double.PositiveInfinity : _priority[key] + _dearness[next]; slots[done] = s;
         }
         return done;
     }
@@ -196,7 +214,7 @@ internal sealed class ExpertSlotPolicy
     {
         int key = Key(block, expert), s = _slotOf[key];
         if (s < 0) return;
-        _slotOf[key] = -1; _keyOf[s] = -1; _slotPriority[s] = 0;
+        Place(key, -1); _keyOf[s] = -1; _slotPriority[s] = 0;
         _free[_partOf[block]].Push(s);
     }
 

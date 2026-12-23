@@ -189,7 +189,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         else if (_acc.TryGetFreeMemory(out long free)) bytes = free - Reserve;
         else throw new InvalidOperationException("the device no longer reports its free memory");
         Open(bytes, _atOnce);
-        Console.WriteLine($"[ExpertStore] {Slots} of {Blocks * Experts} experts on the device ({DeviceBytes >> 20} MB: {string.Join(" + ", _poolParts.Select(p => $"{p.Slots} of {p.SlotBytes} bytes for {p.Blocks.Length} blocks"))}); {(_file != null ? "the others stay in the model's file" : $"all of them in {HostBytes >> 20} MB of host memory, {PageLockedBytes >> 20} MB page-locked")}{(_ring == null ? "" : $", the others through a page-locked ring of {_ring.Bytes >> 20} MB")}");
+        Console.WriteLine($"[ExpertStore] {Slots} of {_poolParts.Sum(p => p.Blocks.Length) * Experts} experts on the device ({DeviceBytes >> 20} MB: {string.Join(" + ", _poolParts.Select(p => $"{p.Slots} of {p.SlotBytes} bytes for {p.Blocks.Length} blocks"))}); {(_file != null ? "the others stay in the model's file" : $"all of them in {HostBytes >> 20} MB of host memory, {PageLockedBytes >> 20} MB page-locked")}{(_ring == null ? "" : $", the others through a page-locked ring of {_ring.Bytes >> 20} MB")}");
     }
 
     /// <summary>Declares one of <paramref name="block"/>'s expert tensors: <see cref="Experts"/> x <paramref name="bytesPerExpert"/> bytes, expert after expert.</summary>
@@ -767,6 +767,12 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         int p = _partOf[part.Block];
         return (slot - _firstSlot[p]) * _poolParts[p].SlotBytes + part.Offset;
     }
+
+    /// <summary>Whether this expert has a slot now.</summary>
+    internal bool IsOnDevice(int block, int expert) => (_policy?.SlotOf(block, expert) ?? -1) >= 0;
+
+    /// <summary>The experts that came to the device or left it since the last call, as block * <see cref="Experts"/> + expert (<see cref="ExpertRouting"/> keeps the device's table with it).</summary>
+    internal int[] TakeMoved() => _policy?.TakeMoved() ?? Array.Empty<int>();
 
     /// <summary>The model goes through <paramref name="tokens"/> tokens (1 for a decode step): the clock of the eviction policy.</summary>
     public void NextToken(int tokens = 1) { if (_roundStart < 0) _policy?.NextToken(tokens); }     // while parts take turns, BeginPart sets the clock
