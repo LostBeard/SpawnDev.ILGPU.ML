@@ -23,6 +23,26 @@ Pictures in the language model (steps 3 and 4) are built too: `Kernels/ContextPi
 built for pictures has one node more ("PictureRows", behind the token table, in the trunk and in the MTP block). Tiny model with an MTP block and a sparse selection, 30 tokens with two pictures, runs that end before, in
 and behind them, against numpy: 2e-6 (`Qwen4Pictures_*`; numbering the tokens on instead would be 0.1 off). Text alone keeps its bits. Red-checked: the shift, the blocks' positions, row and column swapped.
 
+Pictures in a chat (step 5): `GgufGenerator.CreateAsync(..., mmproj: stream)`, `Vision.EncodeAsync(rgb, width, height)`, `ChatTemplates.BuildQwen4PromptTokens(..., pictures: counts per message)`,
+`GenerateAsync(..., pictures: all of the prompt's)`. Resizing as torchvision does it, across first and then down (Pillow 13 picks the order by cost, up to 8 levels apart). In the prefix cache's comparison each picture has a
+number of its own in place of its pads.
+
+The full model (step 6), four questions about three drawn pictures (`tools/qwen4exp-ref/picture_llama.py`, GGUFPICTURE): all answers are right in content, a drawn shopping list is read word for word. The wording differs
+from llama.cpp's, with our picture values and with its own. So numpy computed the full model (`qwen4exp_ref.py`, 6 to 7 minutes a prompt). Log-probabilities of llama.cpp's best 100 for the first token, rms from numpy:
+
+| | ours, K/V in fp32 | ours, K/V in bf16 (the generator's) | llama.cpp |
+|---|---|---|---|
+| picture question, 118 tokens | 0.015 | 0.67 | 1.17 |
+| text question, 102 tokens | 0.57 | 0.57 | 1.98 |
+
+In the text question all chosen experts are numpy's through block 8; then one choice in block 9 has a gap of 0.00007 in the router (99.7 % have a larger one) and falls the other way, and 413 of 4,080 differ in the end. Whether
+the 0.67 is the bf16 store as such or one flipped choice too is open (Tuvok's objection), as is an F16 store. One prompt each: no statistics. For comparisons with the reference take fp32 (GGUFPICTURE ... f32).
+
+Tower with Tuvok's attention for whole prompts (f55ef96c), RTX 2060 stuck at 1,200 to 1,470 MHz that evening, new / old kernels: 256 x 192 0.19 / 0.35 s, 992 x 416 2.5 / 14.7 s, 768 x 768 4.4 / 29.0 s. The table above is
+from the afternoon at 1,935 MHz.
+
+Open: the size of a flip against the store's own error; WebGL; a picture in the demo; drafts with pictures on the full model; the tower's memory beside the experts; video.
+
 ## The vision tower (`clip.projector_type = qwen3vl_merger`, `tools/mtmd/models/qwen3vl.cpp`)
 
 | | |

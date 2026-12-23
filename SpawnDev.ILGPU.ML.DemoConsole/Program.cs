@@ -103,6 +103,9 @@ if (args.Length >= 6 && args[0] == "GGUFPICTURE")
     using var gen = await SpawnDev.ILGPU.ML.Pipelines.GgufGenerator.CreateAsync(acc, file, 2048, ownsStream: true, expertCacheBytes: cache, drafts: args.Contains("drafts"), mmproj: tower);
     var tok = SpawnDev.ILGPU.ML.Preprocessing.SentencePieceTokenizer.FromGGUF(gen.Gguf)!; acc.TryGetFreeMemory(out long free);
     Console.WriteLine($"# {acc.Name}, load {clock.Elapsed.TotalSeconds:F1} s, {free >> 20} MB free on the card"); string folder = Path.GetDirectoryName(args[2])!; var seen = new Dictionary<string, SpawnDev.ILGPU.ML.Pipelines.EncodedPicture>(); int same = 0, all = 0;
+    // f32: the first token's logits only, with a K/V store in fp32 (the generator's own is bf16)
+    using var fp32 = args[4] == "f32" ? new SpawnDev.ILGPU.ML.Kernels.GGUFDecodeKVCache(acc, SpawnDev.ILGPU.ML.GGUF.GGUFGraphBuilder.GetKvCacheGeometry(gen.Gguf).Item1, SpawnDev.ILGPU.ML.GGUF.GGUFGraphBuilder.GetKvCacheGeometry(gen.Gguf).Item2, 512, SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.F32) : null;
+    if (fp32 != null) gen.Session.EnableGGUFDecode(fp32);
     foreach (var c in JsonDocument.Parse(File.ReadAllText(args[2])).RootElement.EnumerateArray())
     {
         var shown = new List<SpawnDev.ILGPU.ML.Pipelines.EncodedPicture>(); string sizes = "";
@@ -132,13 +135,14 @@ if (args.Length >= 6 && args[0] == "GGUFPICTURE")
             var l = (await gen.Session.RunDecodeStepAsync(new() { ["input_ids"] = new Tensor(x.View, new[] { 1, ids.Length }, "input_ids") }))["logits"]; using var read = acc.Allocate1D<float>(l.Shape[^1]); read.View.CopyFrom(l.Data.SubView(l.ElementCount - read.Length, read.Length)); var logits = read.GetAsArray1D();
             double top = logits.Max(), sum = top + Math.Log(logits.Sum(v => Math.Exp(v - top))), big = 0, square = 0; int count = 0;
             foreach (var e in first.EnumerateObject()) { double d = logits[int.Parse(e.Name)] - sum - e.Value.GetDouble(); big = Math.Max(big, Math.Abs(d)); square += d * d; count++; }
-            Console.WriteLine($"   first token: log-probabilities of llama.cpp's best {count} are {Math.Sqrt(square / count):F4} rms from ours, {big:F4} at most");
+            Console.WriteLine($"   {c.GetProperty("name").GetString()}, first token: log-probabilities of llama.cpp's best {count} are {Math.Sqrt(square / count):F4} rms from ours, {big:F4} at most");
             if (args.FirstOrDefault(a => a.StartsWith("dump=")) is string to)
             {
                 string at = $"{to[5..]}/{c.GetProperty("name").GetString()}"; File.WriteAllBytes(at + ".logits", System.Runtime.InteropServices.MemoryMarshal.AsBytes(logits.AsSpan()).ToArray());
                 File.WriteAllText(at + ".json", JsonSerializer.Serialize(new { ids, pictures = places.Select(p => new[] { p.Start, p.Rows, p.Columns }) }));
             }
         }
+        if (fp32 != null) continue;
         var r = await gen.GenerateAsync(prompt, new() { MaxNewTokens = want.Length }, stopTokenIds: tok.Encode("<|im_end|>") is { Length: 1 } end ? end : null, pictures: shown); var got = r.GeneratedTokenIds; int n = 0;
         while (n < got.Length && n < want.Length && got[n] == want[n]) n++;
         int stop = want.Length > got.Length && n == got.Length ? want.Length - n : 0;       // llama.cpp's list ends with the token that ends the turn
@@ -148,6 +152,7 @@ if (args.Length >= 6 && args[0] == "GGUFPICTURE")
         if (!equal) Console.WriteLine($"   llama.cpp: {JsonSerializer.Serialize(c.GetProperty("text").GetString())}");
     }
     foreach (var p in seen.Values) p.Dispose();
+    if (fp32 != null) { gen.Session.DisableGGUFDecode(); return 0; }
     Console.WriteLine($"TOTAL: {same} of {all} answers the same"); return 0;
 }
 
