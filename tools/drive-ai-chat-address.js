@@ -11,6 +11,7 @@ if (!profile) { console.log('usage: see the top of this file'); process.exit(2);
   await new Promise(r => setTimeout(r, 700)); const before = used; const t0 = Date.now(), s = () => ((Date.now() - t0) / 1000).toFixed(1) + ' s', card = () => `card ${used} MB (peak ${peak}, before ${before})`;
   const ctx = await chromium.launchPersistentContext(profile, { executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true, viewport: { width: 1280, height: 1000 }, args: ['--enable-unsafe-webgpu'] });
   const page = ctx.pages()[0] || await ctx.newPage(); let failed = 0; const fail = m => { failed++; console.log(`FAIL ${m}`); };
+  let warmed = false; page.on('console', m => { if (/\[AiChat\] warm-up/.test(m.text())) warmed = true; });
   page.on('console', m => { const t = m.text(); if (/\[AiChat|expert|Expert|lost|Lost/.test(t) || m.type() === 'error') console.log(`  ${s()} ${m.type()}: ${t.slice(0, 420)}`); }); page.on('pageerror', e => fail('page error: ' + String(e).slice(0, 300))); page.on('crash', () => fail('the page crashed'));
   // COUNT=1: what the page asks of WebGPU for each token: dispatches, submits, uploads, waits for a buffer (each is a round trip to the card) and how long they take
   if (process.env.COUNT) await page.addInitScript(() => {
@@ -45,6 +46,7 @@ if (!profile) { console.log('usage: see the top of this file'); process.exit(2);
     while (!(await page.locator('.composer textarea, .error').count())) { await page.waitForTimeout(500); const t = (await page.locator('.loading p').first().innerText({ timeout: 1000 }).catch(() => '')).replace(/\d+(%| MiB)/, '..'); if (t && t !== last) { console.log(`  ${s()} ${t.slice(0, 120)}  ${card()}`); last = t; } }
     if (await page.locator('.error').count()) throw new Error('load: ' + (await page.locator('.error').innerText()).slice(0, 500));
     console.log(`${s()} LOADED in ${((Date.now() - loading) / 1000).toFixed(1)} s, ${card()}; ${(await page.locator('.model-tag').innerText()).replace(/\s+/g, ' ').slice(0, 160)}`);
+    if (process.env.WARM) for (let i = 0; i < 1200 && !warmed; i++) await page.waitForTimeout(250);      // WARM=1: as a visitor who types for a while; without it the question comes at once and stops the warm-up
     for (let i = 0; i < questions.length; i++) {
       const c0 = await counted(); const t = Date.now(); await page.locator('.composer textarea').fill(questions[i]); await page.locator('.composer button.primary').click(); await page.locator('.transcript .msg.assistant').nth(i).waitFor({ timeout: 60000 });
       await page.locator('.composer button.primary:not(.stop)').waitFor({ timeout: 60000 * (+process.env.TURNS_MAX_MIN || 30) }); const a = await page.locator('.transcript .msg.assistant .text').nth(i).innerText();

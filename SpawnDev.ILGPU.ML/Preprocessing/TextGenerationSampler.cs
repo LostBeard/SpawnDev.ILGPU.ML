@@ -234,6 +234,9 @@ public static class TextGenerationSampler
 /// </summary>
 public class GenerationConfig
 {
+    /// <summary>The same settings for an answer of at most <paramref name="tokens"/> tokens.</summary>
+    internal GenerationConfig ForTokens(int tokens) { var c = (GenerationConfig)MemberwiseClone(); c.MaxNewTokens = tokens; return c; }
+
     /// <summary>Maximum number of new tokens to generate. NULL (the default) means "defer to the
     /// pipeline's own MaxNewTokens" - so passing a GenerationConfig for sampling does NOT silently
     /// override an explicitly-set TextGenerationPipeline.MaxNewTokens. Set a value here only to make

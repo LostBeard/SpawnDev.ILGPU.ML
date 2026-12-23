@@ -167,6 +167,17 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
     public Qwen3VisionEncoder? Vision => _gen.Vision;
 
     /// <summary>
+    /// Does now what would otherwise keep the first answer waiting: the kernels are built, in the browser a decode step is recorded, and a mixture of experts brings the first experts to the device (Qwen4 35B in Chrome on an RTX 2060:
+    /// 30 s to the first word and 10 s of recording behind it, once). It answers a small question with <paramref name="config"/>'s settings and throws the answer away. Call it when the model is loaded, while the user is still typing;
+    /// cancel it when a message comes and wait for the task before generating (a recording that has begun runs to its end). The conversation is not affected.
+    /// </summary>
+    public async Task WarmUpAsync(GenerationConfig? config = null, int tokens = 16, CancellationToken ct = default)
+    {
+        try { await GenerateAsync(new[] { ("user", "Tell me in three sentences what you can do.") }, (config ?? new GenerationConfig()).ForTokens(Math.Max(tokens, 10)), thinking: false, ct: ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) { }
+    }
+
+    /// <summary>
     /// Generate a response to a multi-turn <paramref name="messages"/> conversation (each entry is a
     /// <c>(Role, Content)</c> pair; Role is conventionally "system" / "user" / "assistant"). The model's own
     /// chat template is applied automatically and the assistant turn is generated. <paramref name="onToken"/>
