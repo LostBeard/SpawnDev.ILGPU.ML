@@ -1,28 +1,17 @@
-"""Expert fetches a token for a pool of so many slots, from the full model's recorded choices: ExpertSlotPolicy's rule (use counts with a half-life of 32 tokens), and a second tier of JS memory behind the pool."""
-import numpy as np,glob,sys
-D='L:/Projects/_qwen4_ref_dump/traces/'; dec=np.load(D+'full_experts.npy'); pro=np.load(D+'full_prompt-experts.npy') if glob.glob(D+'full_prompt-experts.npy') else None
-print('decode',dec.shape,'prompt',None if pro is None else pro.shape)
-T,B,K=dec.shape; H=32.
-def run(slots,warm,ram=0):
-    pri=np.full((B,256),-np.inf); where=np.zeros((B,256),bool); mem=np.zeros((B,256),bool); n=m=0; miss=[]; disk=[]; t=0
-    for part,count in ((warm,False),(dec,True)):
-        for row in part:
-            a=c=0
-            for b in range(B):
-                e=np.unique(row[b]); pri[b,e]=np.logaddexp2(pri[b,e],t/H)
-                for x in e[~where[b,e]]:
-                    a+=1
-                    if n>=slots:
-                        p=np.where(where,pri,np.inf); p[b,e]=np.inf; i=np.unravel_index(p.argmin(),p.shape); where[i]=False; n-=1
-                    where[b,x]=True; n+=1
-                    if ram and not mem[b,x]:
-                        c+=1
-                        if m>=ram: p=np.where(mem,pri,np.inf); i=np.unravel_index(p.argmin(),p.shape); mem[i]=False; m-=1
-                        mem[b,x]=True; m+=1
-            if count: miss.append(a); disk.append(c)
-            t+=1
-    return np.mean(miss),np.mean(disk)
-warm=pro[-160:] if pro is not None else dec[:0]
-for name,mb in (('UD-Q4_K_XL, 2.20 MB an expert',2.195),('UD-Q2_K_XL, 1.37 MB an expert',13.7e3/10240/1.0)):
-    print(name); 
-    for gb in (2,3,4,6,8): s=int(gb*1024/mb); a,_=run(min(s,10240),warm); print(f'  pool {gb} GB = {s} slots ({100*min(1,s/10240):.0f} %): {a:.1f} fetches a token = {a*mb:.0f} MB; at 500 MB/s from disk {a*mb/.5:.0f} ms, at 4 GB/s from memory {a*mb/4:.0f} ms')
+"""Experts a token has to fetch for a pool of so many device slots, from recorded choices [tokens, blocks, 8], one token after another: ExpertSlotPolicy's rule for decode steps (use counts with a half-life of 32
+tokens, the least used slot goes, never one the block needs now). python pool_sim.py <experts.npy> [skip=<tokens>: not counted, the pool fills] <GB> ..."""
+import numpy as np,sys
+from concurrent.futures import ProcessPoolExecutor
+def run(a):
+    path,slots,skip=a; e=np.load(path); T,B,K=e.shape; pri=np.full(B*256,-1e18); slot=np.full(slots,-1); sp=np.full(slots,-np.inf); where=np.full(B*256,-1); fill=0; miss=np.zeros(T,int)
+    for t in range(T):
+        for b in range(B):
+            k=b*256+np.unique(e[t,b]); pri[k]=np.logaddexp2(pri[k],t/32.); w=where[k]; here=w[w>=0]; sp[here]=np.inf; new=k[w<0]; miss[t]+=len(new); n=min(len(new),slots-fill); to=list(range(fill,fill+n)); fill+=n; more=len(new)-n
+            if more: out=np.argpartition(sp,more-1)[:more]; where[slot[out]]=-1; to+=list(out)
+            to=np.array(to,int); slot[to]=new; where[new]=to; sp[to]=pri[new]; sp[here]=pri[slot[here]]
+    return miss[skip:].mean(),miss[-1000:].mean() if T>2000 else float('nan'),int(np.argmax(np.cumsum(miss)>=slots)) if miss.sum()>=slots else -1
+if __name__=='__main__':
+    path=sys.argv[1]; skip=next((int(x[5:]) for x in sys.argv if x.startswith('skip=')),0); gbs=[float(x) for x in sys.argv[2:] if '=' not in x]; sizes=(('UD-Q4_K_XL',2.195),('UD-Q2_K_XL',1.37)); jobs=[(n,mb,g,min(10240,int(g*1024/mb))) for n,mb in sizes for g in gbs]
+    print(path.split('/')[-1],np.load(path).shape,'first',skip,'tokens not counted')
+    with ProcessPoolExecutor(4) as p:
+        for (n,mb,g,s),(m,l,f) in zip(jobs,p.map(run,[(path,j[3],skip) for j in jobs])): print(f'{n} pool {g:g} GB = {s} slots ({s/102.4:.0f} %), full after {f} tokens: {m:.1f} fetches a token ({l:.1f} in the last 1,000) = {m*mb:.0f} MB; upload at 1.6 GB/s {m*mb/1.6:.0f} ms',flush=True)

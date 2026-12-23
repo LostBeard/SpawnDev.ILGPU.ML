@@ -290,8 +290,8 @@ if (args.Length >= 3 && args[0] == "GGUFTOP")
 if (args.Length >= 3 && args[0] == "GGUFFORCED")
 {
     using var ctx = (args.Contains("moe") ? MLContext.Create().Profiling() : MLContext.Create()).ToContext();
-    bool cuda = !(args.Length > 3 && args[3].Equals("CPU", StringComparison.OrdinalIgnoreCase));
-    using Accelerator acc = cuda ? ctx.CreateCudaAccelerator(0) : MLContext.CreateCpuAccelerator(ctx);
+    string backend = args.Length > 3 ? args[3].ToUpperInvariant() : "CUDA"; bool cuda = backend != "CPU";      // CUDA, OPENCL or CPU; the card's memory by nvidia-smi either way
+    using Accelerator acc = backend == "OPENCL" ? ctx.Devices.First(d => d.AcceleratorType == AcceleratorType.OpenCL).CreateAccelerator(ctx) : cuda ? ctx.CreateCudaAccelerator(0) : MLContext.CreateCpuAccelerator(ctx);
     var precision = (args.Length > 4 ? args[4] : "") switch { "bf16" => SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.BF16, "f16" => SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.F16, _ => SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.F32 };
     bool self = args.Contains("self");
     // logits of the last position only, as the chat consumers do: for every position they are 1 GB per 1,000 tokens with a 248,320-token vocabulary
