@@ -774,6 +774,9 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     /// <summary>The experts that came to the device or left it since the last call, as block * <see cref="Experts"/> + expert (<see cref="ExpertRouting"/> keeps the device's table with it).</summary>
     internal int[] TakeMoved() => _policy?.TakeMoved() ?? Array.Empty<int>();
 
+    /// <summary>Whether experts came or left since <see cref="TakeMoved"/>.</summary>
+    internal bool HasMoved => _policy?.HasMoved ?? false;
+
     /// <summary>The model goes through <paramref name="tokens"/> tokens (1 for a decode step): the clock of the eviction policy.</summary>
     public void NextToken(int tokens = 1) { if (_roundStart < 0) _policy?.NextToken(tokens); }     // while parts take turns, BeginPart sets the clock
 

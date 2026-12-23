@@ -86,6 +86,9 @@ internal sealed class ExpertSlotPolicy
         return moved;
     }
 
+    /// <summary>Whether <see cref="TakeMoved"/> has something to say.</summary>
+    public bool HasMoved => _moved.Count > 0;
+
     /// <summary>Moves the clock the decay runs on: by one for a decoded token, by its length for a prompt.</summary>
     public void NextToken(int tokens = 1) => _token += tokens;
 

@@ -91,6 +91,45 @@ public abstract partial class MLTestBase
         if (!(worst < 1.5e-6)) throw new Exception($"a weight is off by {worst:E2}");
     });
 
+    /// <summary>
+    /// An expert that left the pool and came back into another slot, with the device's table of places still at the old one: the router finds nothing missing and sends the products to the old slot, where another expert is by then.
+    /// No count shows that. <see cref="ExpertRouting.SettleAsync"/> has to refuse the step; after <see cref="ExpertRouting.Update"/> the same step is right.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public Task ExpertRouter_AStepWithAnOldTable_IsRefused() => RunTest(async accelerator =>
+    {
+        const int Experts = 4, Bytes = 512;
+        if (!new ExpertRouter(accelerator).Supports(Experts, 1)) throw new UnsupportedTestException("no launch over several experts here: the host chooses");
+        string[] names = { "gate0", "up0", "down0" };
+        using var store = new ExpertStore(accelerator, 1, Experts);
+        foreach (var name in names) store.AddTensor(name, 0, Bytes);
+        for (int i = 0; i < names.Length; i++) store.Fill(names[i], Enumerable.Range(0, Experts * Bytes).Select(k => (byte)(k / Bytes * 16 + i)).ToArray());
+        store.Open(2 * names.Length * Bytes, 1); if (store.Slots != 2) throw new Exception($"{store.Slots} slots, this test needs 2");
+        using var routing = new ExpertRouting(accelerator, new[] { names }, Experts, 1, 1); using var logits = accelerator.Allocate1D(new[] { 5f, 1f, 2f, 3f });      // the token picks expert 0
+        async Task<(int Missing, long Down)> Route()
+        {
+            routing.Router.Route(logits.View, routing.Places, routing.Step, routing.Plan, 0, 1, Experts, 1, 1f); await accelerator.SynchronizeAsync();
+            return ((int)(await routing.Step.SubView(0, 1).CopyToHostAsync())[0], (await routing.Plan.SubView(0, 1).CopyToHostAsync())[0] * (long)FusedDequantMatMul.ExpertUnit);
+        }
+        store.NextToken(1); store.EnsureResident(0, new[] { 0 }, new[] { 1 }); routing.Update(store); long before = store.OffsetOf("down0", 0);
+        var fresh = await Route(); if (fresh != (-1, before)) throw new Exception($"the first step: {fresh}, expected nothing missing and place {before}");
+        if (await routing.SettleAsync(store, 0, 1, 1) != -1) throw new Exception("the first step stopped");
+        // other prompts run: until expert 0 is on the device again, but not where it was
+        var rng = new Random(3); int moves = 0;
+        while (!store.IsOnDevice(0, 0) || store.OffsetOf("down0", 0) == before)
+        {
+            if (++moves > 500) throw new Exception("expert 0 always came back into its old slot, this proves nothing");
+            store.NextToken(1); store.EnsureResident(0, new[] { rng.Next(Experts) }, new[] { 1 });
+        }
+        await accelerator.SynchronizeAsync(); long now = store.OffsetOf("down0", 0);
+        var old = await Route(); if (old != (-1, before)) throw new Exception($"with the old table: {old}, expected nothing missing and the old place {before}");
+        bool refused = false; try { await routing.SettleAsync(store, 0, 1, 1); } catch (InvalidOperationException) { refused = true; }
+        if (!refused) throw new Exception($"a step was accepted that read expert 0 at {before}; it is at {now}");
+        routing.Update(store); var right = await Route(); if (right != (-1, now)) throw new Exception($"with the new table: {right}, expected nothing missing and place {now}");
+        if (await routing.SettleAsync(store, 0, 1, 1) != -1) throw new Exception("the step with the new table stopped");
+        Console.WriteLine($"[ExpertRouter] {accelerator.AcceleratorType}: expert 0 moved from {before} to {now} after {moves} steps; the step with the old table was refused");
+    });
+
     private static void AddScaledTo(Index1D i, ArrayView1D<float, Stride1D.Dense> fresh, ArrayView1D<float, Stride1D.Dense> before, ArrayView1D<float, Stride1D.Dense> x, float scale) => x[i] = fresh[i] + scale * before[i];
 
     /// <summary>

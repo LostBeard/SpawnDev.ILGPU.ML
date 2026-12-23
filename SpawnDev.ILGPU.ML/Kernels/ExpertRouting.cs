@@ -120,6 +120,7 @@ public sealed class ExpertRouting : IDisposable
         var step = await _step.CopyToHostAsync<uint>(0, ExpertRouter.StepInts(end, tokens, TopK)).ConfigureAwait(false);
         int stopped = (int)step[0];
         if (stopped != -1) Restart();                 // before anything below can fail (an expert that cannot be read): the next step must not find this one's word
+        if (store is { HasMoved: true }) throw new InvalidOperationException("experts moved after the device's table of places was written: Update belongs before every step. This one may have read another expert's values where an expert was before");
         if (stopped != -1 && (stopped < first || stopped >= end)) throw new InvalidOperationException($"the step stopped at block {stopped}; blocks {first} to {end - 1} ran");
         int last = stopped < 0 ? end - 1 : stopped, picks = tokens * TopK;
         int[] sel = new int[picks], experts = new int[picks], uses = new int[picks];
