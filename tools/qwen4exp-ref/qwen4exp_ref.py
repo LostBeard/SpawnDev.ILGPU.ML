@@ -193,9 +193,11 @@ class Ref:
         return res + out[:, None, :] * (2.0 * sigmoid(inject))[:, :, None]
 
     def rope(self, x, pos):
-        """x [T, H, D]; NeoX pairing (i, i + n_rot/2) over the first n_rot dims. Text: all mrope sections share pos."""
-        n = self.n_rot; h = n // 2
-        theta = pos[:, None].astype(np.float64) * (self.rope_base ** (-2.0 * np.arange(h) / n))[None, :]
+        """x [T, H, D]; NeoX pairing (i, i + n_rot/2) over the first n_rot dims. pos [T, 3]: time, row, column (the same number in text). Pair i turns by the row where i % 3 == 1, by the column
+        where i % 3 == 2, as far as their sections go, else by the time (interleaved M-RoPE: transformers modeling_qwen4_moe.py recomposition_frequencies)."""
+        n = self.n_rot; h = n // 2; i = np.arange(h); sec = self.md.m('rope.dimension_sections', [11, 11, 10])
+        which = np.where((i % 3 == 1) & (i < 3 * sec[1]), 1, np.where((i % 3 == 2) & (i < 3 * sec[2]), 2, 0))
+        theta = pos[:, which].astype(np.float64) * (self.rope_base ** (-2.0 * i / n))[None, :]
         c = np.cos(theta).astype(np.float32)[:, None, :]; s = np.sin(theta).astype(np.float32)[:, None, :]
         y = x.copy(); a = x[..., :h]; b = x[..., h:n]
         y[..., :h] = a * c - b * s; y[..., h:n] = a * s + b * c
@@ -360,9 +362,24 @@ class Ref:
         self.d(f'l{il}_ple_gate', gate); self.d(f'l{il}_ple_conv', conv)
         return res + gated + conv
 
-    def forward(self, tokens, max_layers=None):
-        tokens = np.asarray(tokens, dtype=np.int64); T = len(tokens); pos = np.arange(T)
-        x = self.md.rows('token_embd.weight', tokens); self.d('embd', x)
+    @staticmethod
+    def positions(T, pictures=()):
+        """[T, 3]. pictures: (first token's index, rows, columns, values). A picture at position p has time p, row p + y, column p + x; the text behind it goes on at p + max(rows, columns)."""
+        pos = np.zeros((T, 3), np.int64); at = i = 0
+        for start, rows, cols, _ in list(pictures) + [(T, 0, 0, None)]:
+            n = start - i; pos[i:start] = (at + np.arange(n))[:, None]; at += n; i = start
+            for k in range(rows * cols): pos[i + k] = (at, at + k // cols, at + k % cols)
+            i += rows * cols; at += max(rows, cols)
+        return pos
+
+    def embed(self, tokens, pictures):
+        x = self.md.rows('token_embd.weight', tokens).copy()
+        for start, rows, cols, values in pictures: x[start:start + rows * cols] = values
+        return x
+
+    def forward(self, tokens, max_layers=None, pictures=()):
+        tokens = np.asarray(tokens, dtype=np.int64); T = len(tokens); pos = self.positions(T, pictures)
+        x = self.embed(tokens, pictures); self.d('embd', x)
         res = np.repeat(x[:, None, :], self.hc, axis=1)
         ple_emb = self.ple_embd(tokens) if self.ple_layers else None
         if ple_emb is not None: self.d('ple_embd', ple_emb)
@@ -392,11 +409,11 @@ class Ref:
 
     # The MTP block (llama.cpp graph_mtp): row p takes the token at p and h[p - 1], the trunk's residual before its final mixer (zero for p = 0),
     # and predicts the token at p + 1, which the trunk only predicts once it has run p itself. tokens [T], h [T, hc, n_embd] already shifted. Returns the logits [T, vocab] and the block's own residual, the h of the next draft.
-    def mtp(self, tokens, h):
-        tokens = np.asarray(tokens, dtype=np.int64); T = len(tokens); il = self.n_layer; p = f'blk.{il}'; n = self.n_embd; pos = np.arange(T)
+    def mtp(self, tokens, h, pictures=()):
+        tokens = np.asarray(tokens, dtype=np.int64); T = len(tokens); il = self.n_layer; p = f'blk.{il}'; n = self.n_embd; pos = self.positions(T, pictures)
         flat = h.reshape(T, self.hc * n)
         hn = (rms(flat, self.eps) * self.md.w(f'{p}.nextn.hnorm.weight').reshape(-1)).reshape(T, self.hc, n)
-        en = rms(self.md.rows('token_embd.weight', tokens), self.eps) * self.md.w(f'{p}.nextn.enorm.weight').reshape(-1)
+        en = rms(self.embed(tokens, pictures), self.eps) * self.md.w(f'{p}.nextn.enorm.weight').reshape(-1)
         res = self.lin(f'{p}.nextn.eh_proj', np.concatenate([np.repeat(en[:, None, :], self.hc, axis=1), hn], axis=-1).reshape(T * self.hc, 2 * n)).reshape(T, self.hc, n)
         cur, inj = self.hc_mix(res, f'{p}.hc_attn', 'mtp_attn'); res = self.hc_combine(res, self.attn(cur, il, pos), inj)
         cur, inj = self.hc_mix(res, f'{p}.hc_ffn', 'mtp_ffn'); res = self.hc_combine(res, self.ffn(cur, il), inj)

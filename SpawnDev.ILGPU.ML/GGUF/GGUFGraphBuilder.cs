@@ -63,14 +63,21 @@ public static partial class GGUFGraphBuilder
     /// embeddings — gemma4 splices media embeddings unscaled). The default false path is the unchanged
     /// input_ids text path.</param>
     /// <param name="lastPositionLogits">Compute the logits of the last sequence position only; null = <see cref="EnableLastPositionLogits"/>.</param>
+    /// <param name="pictures">The rows of pictures can stand in the places of their tokens (<see cref="Kernels.ContextPictures"/>), for models <see cref="TakesPictures"/> names.</param>
     public static (ModelGraph Graph, Dictionary<string, float[]> Weights,
         Dictionary<string, GGUFQuantizedWeight> QuantizedWeights,
         HashSet<string> TransposeOnUpload,
-        Dictionary<string, GGUFLowPWeight> LowPWeights) BuildGraph(GGUFModel model, bool acceptInputsEmbeds = false, bool? lastPositionLogits = null)
-        => IsQwen3Vision(model) ? BuildQwen3Vision(model) : Build(model, acceptInputsEmbeds, lastPositionLogits, residualOutput: false, mtp: false);
+        Dictionary<string, GGUFLowPWeight> LowPWeights) BuildGraph(GGUFModel model, bool acceptInputsEmbeds = false, bool? lastPositionLogits = null, bool pictures = false)
+        => IsQwen3Vision(model) ? BuildQwen3Vision(model) : Build(model, acceptInputsEmbeds, lastPositionLogits, residualOutput: false, mtp: false, pictures);
 
     /// <summary>Whether the file has a block for speculative decoding that <see cref="BuildMtpGraph"/> can build (Qwen4: blk.N with nextn.* tensors behind the trunk).</summary>
     public static bool HasMtp(GGUFModel model) => FindTensor(model, $"blk.{TrunkLayerCount(model)}.nextn.eh_proj.weight") != null && FindTensor(model, "blk.0.hc_attn_norm.weight") != null;
+
+    /// <summary>Whether pictures can stand among a model's tokens here: Qwen4, whose rope has interleaved sections for time, row and column.</summary>
+    public static bool TakesPictures(GGUFModel model) => model.Architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase) && RopeSections(model) != null;
+
+    /// <summary>The rotated pairs that turn by time, row and column (rope.dimension_sections), or null.</summary>
+    internal static int[]? RopeSections(GGUFModel model) => model.GetMetadataIntArray($"{model.Architecture}.rope.dimension_sections") is { Length: >= 3 } s ? s : null;
 
     /// <summary>The name of a hyper-connection model's residual after its last trunk block, before the final mixer: [1, seq, streams * n_embd]. The MTP block starts from it.</summary>
     internal static string ResidualName(GGUFModel model) => $"block_{TrunkLayerCount(model) - 1}_out";
@@ -80,18 +87,18 @@ public static partial class GGUFGraphBuilder
 
     /// <summary>The trunk with a second output, <see cref="ResidualName"/>, for every position.</summary>
     internal static (ModelGraph Graph, Dictionary<string, float[]> Weights, Dictionary<string, GGUFQuantizedWeight> QuantizedWeights, HashSet<string> TransposeOnUpload,
-        Dictionary<string, GGUFLowPWeight> LowPWeights) BuildTrunkForMtp(GGUFModel model, bool? lastPositionLogits) => Build(model, false, lastPositionLogits, residualOutput: true, mtp: false);
+        Dictionary<string, GGUFLowPWeight> LowPWeights) BuildTrunkForMtp(GGUFModel model, bool? lastPositionLogits, bool pictures = false) => Build(model, false, lastPositionLogits, residualOutput: true, mtp: false, pictures);
 
     /// <summary>
     /// The MTP block as a graph of its own (llama.cpp qwen4exp.cpp graph_mtp). Inputs: input_ids [1, seq] and <see cref="MtpResidualInput"/> [1, seq, streams * n_embd], the residual at the position BEFORE each
     /// token (zero before the first). Outputs: <see cref="MtpLogits"/> of the last position, for the token after next, and <see cref="MtpResidualName"/>. It shares token_embd and output with the trunk by name.
     /// </summary>
     internal static (ModelGraph Graph, Dictionary<string, float[]> Weights, Dictionary<string, GGUFQuantizedWeight> QuantizedWeights, HashSet<string> TransposeOnUpload,
-        Dictionary<string, GGUFLowPWeight> LowPWeights) BuildMtpGraph(GGUFModel model) => HasMtp(model) ? Build(model, false, true, residualOutput: true, mtp: true)
+        Dictionary<string, GGUFLowPWeight> LowPWeights) BuildMtpGraph(GGUFModel model, bool pictures = false) => HasMtp(model) ? Build(model, false, true, residualOutput: true, mtp: true, pictures)
             : throw new NotSupportedException($"{model.Architecture}: the file has no MTP block.");
 
     private static (ModelGraph Graph, Dictionary<string, float[]> Weights, Dictionary<string, GGUFQuantizedWeight> QuantizedWeights, HashSet<string> TransposeOnUpload,
-        Dictionary<string, GGUFLowPWeight> LowPWeights) Build(GGUFModel model, bool acceptInputsEmbeds, bool? lastPositionLogits, bool residualOutput, bool mtp)
+        Dictionary<string, GGUFLowPWeight> LowPWeights) Build(GGUFModel model, bool acceptInputsEmbeds, bool? lastPositionLogits, bool residualOutput, bool mtp, bool pictures = false)
     {
         var arch = model.Architecture.ToLowerInvariant();
         var graph = new ModelGraph { Name = $"{model.Name} ({arch})" };
@@ -179,6 +186,12 @@ public static partial class GGUFGraphBuilder
                     graph.Initializers[embScaleName] = new[] { 1 };
                     AddNode(graph, "Mul", new[] { "embed_out", embScaleName }, new[] { "embed_scaled" });
                     prevOutput = "embed_scaled";
+                }
+                if (pictures)
+                {
+                    if (!TakesPictures(model)) throw new NotSupportedException($"{model.Architecture}: pictures are not built for this architecture.");
+                    AddNode(graph, "PictureRows", new[] { prevOutput }, new[] { "embed_pictures" });
+                    prevOutput = "embed_pictures";
                 }
             }
         }

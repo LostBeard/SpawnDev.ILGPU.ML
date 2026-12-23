@@ -2587,14 +2587,14 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         Accelerator accelerator, string ggufPath,
         Action<string, int>? onProgress = null, CancellationToken ct = default, bool acceptInputsEmbeds = false,
         Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null, long? expertCacheBytes = null, bool? lastPositionLogits = null, int contextTokens = 4096, Kernels.KVCachePrecision kvPrecision = Kernels.KVCachePrecision.BF16,
-        bool withMtp = false)
+        bool withMtp = false, bool withPictures = false)
     {
         _ = ShaderCacheStore.WarmOnceAsync(accelerator);   // starts the stored shaders' import while the model parses; the first run awaits it before its kernels load (browser WebGPU; awaiting it here put its OPFS read ahead of the parse: ~72 ms of a return visit's create, Bones 2026-11-26)
         var source = GGUF.GGUFSplitStream.OpenFile(ggufPath);
         bool keep = false;
         try
         {
-            var session = await CreateFromGGUFStreamAsync(accelerator, source, onProgress, ct, acceptInputsEmbeds, graphTransform: graphTransform, expertCacheBytes: expertCacheBytes, lastPositionLogits: lastPositionLogits, contextTokens: contextTokens, kvPrecision: kvPrecision, withMtp: withMtp).ConfigureAwait(false);
+            var session = await CreateFromGGUFStreamAsync(accelerator, source, onProgress, ct, acceptInputsEmbeds, graphTransform: graphTransform, expertCacheBytes: expertCacheBytes, lastPositionLogits: lastPositionLogits, contextTokens: contextTokens, kvPrecision: kvPrecision, withMtp: withMtp, withPictures: withPictures).ConfigureAwait(false);
             keep = session.ReadsGgufSource;
             if (keep) (session._ownedBuffers ??= new()).Add(source);
             return session;
@@ -2632,7 +2632,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         Accelerator accelerator, Stream stream,
         Action<string, int>? onProgress = null, CancellationToken ct = default, bool acceptInputsEmbeds = false, GGUF.GGUFModel? parsedHeader = null,
         Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null, long? expertCacheBytes = null, bool? lastPositionLogits = null, int contextTokens = 4096, Kernels.KVCachePrecision kvPrecision = Kernels.KVCachePrecision.BF16,
-        bool withMtp = false)
+        bool withMtp = false, bool withPictures = false)
     {
         _ = ShaderCacheStore.WarmOnceAsync(accelerator);   // starts the stored shaders' import while the model parses; the first run awaits it before its kernels load (browser WebGPU; awaiting it here put its OPFS read ahead of the parse: ~72 ms of a return visit's create, Bones 2026-11-26)
         if (!stream.CanSeek)
@@ -2651,13 +2651,13 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         // linear weights stream to the device later. (Until 2026-11-29 every non-quantized tensor was pre-read into byte[] and kept: audit V1.)
         ggufModel.DeferredHostReads = new();
         withMtp &= GGUF.GGUFGraphBuilder.HasMtp(ggufModel);
-        var (graph, cpuWeightsAll, quantizedWeightsTyped, transposeOnUpload, lowPWeightsTyped) = withMtp ? GGUF.GGUFGraphBuilder.BuildTrunkForMtp(ggufModel, lastPositionLogits)
-            : GGUF.GGUFGraphBuilder.BuildGraph(ggufModel, acceptInputsEmbeds, lastPositionLogits);
+        var (graph, cpuWeightsAll, quantizedWeightsTyped, transposeOnUpload, lowPWeightsTyped) = withMtp ? GGUF.GGUFGraphBuilder.BuildTrunkForMtp(ggufModel, lastPositionLogits, withPictures)
+            : GGUF.GGUFGraphBuilder.BuildGraph(ggufModel, acceptInputsEmbeds, lastPositionLogits, withPictures);
         // The MTP block is a graph of its own; its weights load with the trunk's. "loaded" is what the upload and the expert store see: both graphs' nodes and weights.
         ModelGraph? mtpGraph = null; var loadedGraph = graph;
         if (withMtp)
         {
-            var mtp = GGUF.GGUFGraphBuilder.BuildMtpGraph(ggufModel); mtpGraph = mtp.Graph;
+            var mtp = GGUF.GGUFGraphBuilder.BuildMtpGraph(ggufModel, withPictures); mtpGraph = mtp.Graph;
             foreach (var (n, w) in mtp.Weights) cpuWeightsAll.TryAdd(n, w);
             foreach (var (n, w) in mtp.QuantizedWeights) quantizedWeightsTyped.TryAdd(n, w);
             foreach (var (n, w) in mtp.LowPWeights) lowPWeightsTyped.TryAdd(n, w);
@@ -2693,6 +2693,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         await ShaderCacheStore.ImportOnceAsync(accelerator);   // compiling loads kernels (the BatchNorm fold): the stored shaders first (started before the parse)
         onProgress?.Invoke("compile", 0);
         var registry = new OperatorRegistry(accelerator);
+        if (withPictures) registry.Pictures = new Kernels.ContextPictures(accelerator) { Sections = GGUF.GGUFGraphBuilder.RopeSections(ggufModel) is { } r ? (r[1], r[2]) : (0, 0) };
         // Qwen4: the PLE n-gram hash + row reads run on the host; the PLEEmbed node asks the registry for them.
         if (graph.Nodes.Any(n => n.OpType == "PLEEmbed")) registry.PleSource = GGUF.PleEmbedSource.TryCreate(ggufModel);
         // 12-15 (Lore, SpawnGen on a BrowserStack Mac): a session build that fails part-way disposes what it built. Abandoned, the weight buffers
@@ -3586,8 +3587,20 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         _mtp?.Open(_accelerator, cache);
     }
 
+    /// <summary>
+    /// The pictures of the context that is decoded, all of them, the ones that have run too: their rows stand in the places of their tokens (<see cref="Kernels.ContextPictures"/>), and every token gets the rotary position it
+    /// has beside them. For a session loaded with withPictures; set them before the run that has their tokens. <see cref="ResetGGUFDecode"/> forgets them.
+    /// </summary>
+    public void SetPictures(IReadOnlyList<Kernels.ContextPictures.Picture> pictures)
+    {
+        if (_registry.Pictures is { } p) p.Set(pictures);
+        else if (pictures.Count > 0) throw new InvalidOperationException("The session was loaded without pictures (withPictures).");
+    }
+    /// <summary>Whether the session was loaded for pictures (<see cref="SetPictures"/>).</summary>
+    public bool TakesPictures => _registry.Pictures != null;
+
     /// <summary>Reset the decode cursor to begin a fresh sequence (reuses the cache allocation).</summary>
-    public void ResetGGUFDecode() { DecodePastLen = 0; ContextWarning = null; _convStateCache?.Reset(); _recurrentState?.Reset(); if (_mtp != null) { _mtp.State?.Reset(); _mtp.Upto = 0; } }
+    public void ResetGGUFDecode() { _registry.Pictures?.Set(Array.Empty<Kernels.ContextPictures.Picture>()); DecodePastLen = 0; ContextWarning = null; _convStateCache?.Reset(); _recurrentState?.Reset(); if (_mtp != null) { _mtp.State?.Reset(); _mtp.Upto = 0; } }
 
     /// <summary>Set the decode cursor to <paramref name="p"/> WITHOUT clearing the KV-cache contents — the
     /// prefix-cache reuse path. When tokens 0..p-1 already hold the bit-identical K/V from a previous request
@@ -4024,6 +4037,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         _shapeExecutors.Clear();
         _shapeExecutorLru.Clear();
         _pool.Dispose();
+        _registry.Pictures?.Dispose();
         _registry.Dispose();
         // Dispose buffers not tracked by the pool (GGUF quantized bytes, etc.)
         if (_ownedBuffers != null)
