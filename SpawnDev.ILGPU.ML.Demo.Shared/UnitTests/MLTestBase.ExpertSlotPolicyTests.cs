@@ -50,6 +50,36 @@ public abstract partial class MLTestBase
     }
 
     /// <summary>
+    /// A pool in two parts on the real trace is two pools side by side: every block hits and misses as in a pool of its own part's slots, at the same slot (the second part's are numbered behind the first's).
+    /// The parts have different sizes and the blocks are mixed, so a victim, a free slot or a count taken from the other part shows.
+    /// </summary>
+    [TestMethod]
+    public async Task ExpertSlotPolicy_TwoParts_AreTwoPools()
+    {
+        const int L = 40, K = 8, Experts = 256, First = 600, Second = 1300, T = 120;
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        var trace = await http.GetByteArrayAsync("test-models/qwen4-routing-250x40x8.bin");
+        var partOf = Enumerable.Range(0, L).Select(b => b % 3 == 1 ? 0 : 1).ToArray();
+        var both = new ExpertSlotPolicy(Experts, partOf, new[] { First, Second }); var alone = new[] { new ExpertSlotPolicy(L, Experts, First), new ExpertSlotPolicy(L, Experts, Second) };
+        if (both.Slots != First + Second || both.SlotsFor(1) != First || both.SlotsFor(0) != Second) throw new Exception($"{both.Slots} slots, {both.SlotsFor(1)} for block 1, {both.SlotsFor(0)} for block 0");
+        var ids = new int[K]; var slots = new int[K]; var missed = new bool[K]; var wantSlots = new int[K]; var wantMissed = new bool[K];
+        for (int t = 0; t < T; t++)
+        {
+            for (int l = 0; l < L; l++)
+            {
+                for (int i = 0; i < K; i++) ids[i] = trace[(t * L + l) * K + i];
+                both.Admit(l, ids, slots, missed); alone[partOf[l]].Admit(l, ids, wantSlots, wantMissed);
+                for (int i = 0; i < K; i++)
+                    if (missed[i] != wantMissed[i] || slots[i] != wantSlots[i] + partOf[l] * First)
+                        throw new Exception($"token {t} block {l} expert {ids[i]}: slot {slots[i]}{(missed[i] ? ", missed" : "")}; in a pool of its own {wantSlots[i]}{(wantMissed[i] ? ", missed" : "")}");
+            }
+            foreach (int l in new[] { 0, 1 }) { int failed = trace[(t * L + l) * K]; both.Forget(l, failed); alone[partOf[l]].Forget(l, failed); }        // a failed upload in either part: the slot is free there
+            both.NextToken(); foreach (var p in alone) p.NextToken();
+        }
+        if (alone.Any(p => p.Misses <= p.Slots)) throw new Exception("a part never evicted");
+    }
+
+    /// <summary>
     /// A prompt in parts walks all blocks in circles (<see cref="ExpertSlotPolicy.AdmitPrompt"/>). 6 blocks of 8 experts, all needed in every pass, 32 slots: evicting the least recently used one misses
     /// everything in every pass; what is needed last must go instead. Blocks that are dear to bring back stay once they are there. After the last pass the experts used most are on the device,
     /// of every block. An upload ahead takes nothing from the running block or from one ahead, and what one part of the prompt needed in a block stays until all parts are through it.

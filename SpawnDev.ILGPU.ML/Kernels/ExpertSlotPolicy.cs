@@ -1,14 +1,15 @@
 namespace SpawnDev.ILGPU.ML.Kernels;
 
 /// <summary>
-/// Which MoE experts stay on the device when they do not all fit: maps (block, expert) to a slot of one shared pool and picks what to evict. Host
+/// Which MoE experts stay on the device when they do not all fit: maps (block, expert) to a slot of a pool and picks what to evict. Host
 /// bookkeeping only; the caller owns the slot memory and uploads what <see cref="Admit(int, ReadOnlySpan{int}, Span{int}, Span{bool}, ReadOnlySpan{int}, int)"/> reports missing.
 /// </summary>
 /// <remarks>
 /// Eviction = lowest DECAYED FREQUENCY: every use counts 1, and a use loses half its weight every <c>halfLifeTokens</c> tokens. MEASURED 2026-12-21 on a
 /// Qwen4 routing trace (2,000 tokens, 40 blocks, top 8 of 256; tools/qwen4exp-ref/sim_expert_cache.py, scored on the second half) at 2,925 slots
 /// (6 GB): LRU 83.7% hits, the most used experts of the first half pinned 80.2%, this 85.6%, the best possible without prefetch 93.0%. One pool for
-/// every block beat an even split between blocks. The count survives an eviction, so an expert that comes back is not treated as new.
+/// every block beat an even split between blocks, so a pool has as few PARTS as it can: a part is a run of slots that only its own blocks use, for slots of another size or in another
+/// device buffer (<see cref="ExpertStore.Divide"/>). The count survives an eviction, so an expert that comes back is not treated as new.
 /// </remarks>
 internal sealed class ExpertSlotPolicy
 {
@@ -23,22 +24,33 @@ internal sealed class ExpertSlotPolicy
     private int _walkBlock = -1;                    // the block a prompt is in (AdmitPrompt .. EndPrompt): its experts keep their slots, and evictions follow the walk through the blocks, see WalkOrder
     private bool _walkAgain;                        // another pass over all blocks follows this one
     private double _walkEnd;                        // the clock (in half-lives) at the end of this pass
-    private readonly Stack<int> _free = new();
+    private readonly int[] _partOf;                 // block -> part
+    private readonly int[] _firstSlot;              // part -> its first slot; one more at the end
+    private readonly Stack<int>[] _free;            // by part
     private double[] _victimPriority = new double[8];
     private int[] _victimSlot = new int[8];
     private long _token;
 
     public int Slots => _keyOf.Length;
+    /// <summary>The slots this block can use: those of its part.</summary>
+    public int SlotsFor(int block) => _firstSlot[_partOf[block] + 1] - _firstSlot[_partOf[block]];
     /// <summary>Experts found on the device / not found, since construction.</summary>
     public long Hits { get; private set; }
     public long Misses { get; private set; }
 
-    public ExpertSlotPolicy(int blocks, int experts, int slots, double halfLifeTokens = 32)
+    public ExpertSlotPolicy(int blocks, int experts, int slots, double halfLifeTokens = 32) : this(experts, new int[Math.Max(blocks, 0)], new[] { (int)Math.Min(slots, (long)blocks * experts) }, halfLifeTokens)
     {
-        if (blocks <= 0 || experts <= 0 || slots <= 0 || !(halfLifeTokens > 0))
-            throw new ArgumentOutOfRangeException(nameof(slots), $"blocks {blocks}, experts {experts}, slots {slots}, half-life {halfLifeTokens}: all must be positive");
-        _blocks = blocks; _experts = experts; _halfLife = halfLifeTokens;
-        slots = (int)Math.Min(slots, (long)blocks * experts);
+    }
+
+    /// <summary>A pool in parts: block b uses only the <paramref name="slotsOf"/>[<paramref name="partOf"/>[b]] slots of its part. The slots are numbered part after part.</summary>
+    public ExpertSlotPolicy(int experts, int[] partOf, int[] slotsOf, double halfLifeTokens = 32)
+    {
+        int blocks = partOf.Length, slots = slotsOf.Sum();
+        if (blocks <= 0 || experts <= 0 || slotsOf.Any(s => s <= 0) || partOf.Any(p => (uint)p >= (uint)slotsOf.Length) || !(halfLifeTokens > 0))
+            throw new ArgumentOutOfRangeException(nameof(slotsOf), $"blocks {blocks}, experts {experts}, slots {string.Join(" + ", slotsOf)}, half-life {halfLifeTokens}: all must be positive, and every block needs a part");
+        _blocks = blocks; _experts = experts; _halfLife = halfLifeTokens; _partOf = partOf;
+        _firstSlot = new int[slotsOf.Length + 1];
+        for (int p = 0; p < slotsOf.Length; p++) _firstSlot[p + 1] = _firstSlot[p] + slotsOf[p];
         _priority = new double[blocks * experts];
         Array.Fill(_priority, double.NegativeInfinity);
         _slotOf = new int[blocks * experts];
@@ -46,7 +58,8 @@ internal sealed class ExpertSlotPolicy
         _keyOf = new int[slots];
         Array.Fill(_keyOf, -1);
         _slotPriority = new double[slots]; _dearness = new double[blocks];
-        for (int s = slots - 1; s >= 0; s--) _free.Push(s);
+        _free = new Stack<int>[slotsOf.Length];
+        for (int p = 0; p < _free.Length; p++) { _free[p] = new(); for (int s = _firstSlot[p + 1] - 1; s >= _firstSlot[p]; s--) _free[p].Push(s); }
     }
 
     /// <summary>What an upload of this block's experts costs more than the cheapest block's, as log2 of the ratio: what is dear to bring back stays longer. Set before the first step.</summary>
@@ -91,7 +104,8 @@ internal sealed class ExpertSlotPolicy
     private int Admit(int block, ReadOnlySpan<int> experts, ReadOnlySpan<int> uses, int tokens, Span<int> slots, Span<bool> missed)
     {
         int n = experts.Length;
-        if (n > Slots) throw new ArgumentException($"a step needs {n} experts at once, the pool has {Slots} slots", nameof(experts));
+        if (n > SlotsFor(block)) throw new ArgumentException($"a step needs {n} experts at once, the pool has {SlotsFor(block)} slots for block {block}", nameof(experts));
+        var free = _free[_partOf[block]];
         double now = _token / _halfLife;
         // m uses spread over the last `tokens` tokens count m times the mean of their decay
         double spread = tokens <= 1 ? 0 : Math.Log2(_halfLife / Math.Log(2) / tokens * (1 - Math.Pow(2, -tokens / _halfLife)));
@@ -108,14 +122,14 @@ internal sealed class ExpertSlotPolicy
         }
         if (misses > 0)
         {
-            int evict = Math.Max(0, misses - _free.Count);
-            if (evict > 0) FindVictims(evict);
+            int evict = Math.Max(0, misses - free.Count);
+            if (evict > 0) FindVictims(evict, _partOf[block]);
             int v = 0;
             for (int i = 0; i < n; i++)
             {
                 if (!missed[i]) continue;
                 int s;
-                if (!_free.TryPop(out s)) { s = _victimSlot[v++]; _slotOf[_keyOf[s]] = -1; }
+                if (!free.TryPop(out s)) { s = _victimSlot[v++]; _slotOf[_keyOf[s]] = -1; }
                 int key = Key(block, experts[i]);
                 _keyOf[s] = key; _slotOf[key] = s; slots[i] = s;
             }
@@ -141,10 +155,11 @@ internal sealed class ExpertSlotPolicy
             if (_slotOf[Key(next, e)] < 0) chosen[n++] = e;
         }
         if (n == 0) return 0;
-        int victims = n > _free.Count ? FindVictims(n - _free.Count) : 0, v = 0, done = 0;
+        var free = _free[_partOf[next]];
+        int victims = n > free.Count ? FindVictims(n - free.Count, _partOf[next]) : 0, v = 0, done = 0;
         for (; done < n; done++)
         {
-            if (!_free.TryPop(out int s))
+            if (!free.TryPop(out int s))
             {
                 if (v == victims || !(_walkAgain ? _victimPriority[v] <= -_blocks / 2.0 : _victimPriority[v] < Ahead - _blocks)) break;     // behind the walk, and cheap when it comes round again
                 s = _victimSlot[v++]; _slotOf[_keyOf[s]] = -1;
@@ -182,16 +197,16 @@ internal sealed class ExpertSlotPolicy
         int key = Key(block, expert), s = _slotOf[key];
         if (s < 0) return;
         _slotOf[key] = -1; _keyOf[s] = -1; _slotPriority[s] = 0;
-        _free.Push(s);
+        _free[_partOf[block]].Push(s);
     }
 
-    // The `count` lowest-priority slots, in one pass over the pool (ties: the lower (block, expert) first, so a run is reproducible). Only called with
-    // no free slot left, so every slot holds an expert; this step's own experts sit at +infinity and `count` never reaches them (count + theirs <= Slots).
-    private int FindVictims(int count)
+    // The `count` lowest-priority slots of a part, in one pass over it (ties: the lower (block, expert) first, so a run is reproducible). Only called with
+    // no free slot left, so every slot holds an expert; this step's own experts sit at +infinity and `count` never reaches them (count + theirs <= SlotsFor).
+    private int FindVictims(int count, int part)
     {
         if (_victimSlot.Length < count) { _victimSlot = new int[count]; _victimPriority = new double[count]; }
         int found = 0;
-        for (int s = 0; s < _slotPriority.Length; s++)
+        for (int s = _firstSlot[part]; s < _firstSlot[part + 1]; s++)
         {
             if (_keyOf[s] < 0) continue;
             double p = _walkBlock < 0 ? _slotPriority[s] : WalkOrder(s);

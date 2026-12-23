@@ -507,7 +507,7 @@ public abstract partial class MLTestBase
     }
 
     /// <summary>
-    /// Experts that do not all fit on the device: with a pool of 3 of the 32 experts (4 blocks x 8), and with the 2 one token needs, prefill and decode give the
+    /// Experts that do not all fit on the device: with a pool of 3 of the 24 experts it holds (3 blocks x 8; a fourth block has fp32 experts, which stay on the device), and with the 2 one token needs, prefill and decode give the
     /// exact bits of the model with every expert resident. Both loaders; a pool too small for one token is refused at load.
     /// </summary>
     [TestMethod(Timeout = 300000)]
@@ -549,23 +549,26 @@ public abstract partial class MLTestBase
         using (var all = InferenceSession.CreateFromGGUF(accelerator, bytes, null, false, null, expertCacheBytes: 1 << 28))
         {
             var store = all.Experts ?? throw new Exception("a given pool size must be used");
-            if (store.Slots != 32) throw new Exception($"{store.Slots} slots, the model has 32 experts");
+            if (store.Slots != 24) throw new Exception($"{store.Slots} slots, the model has 24 quantized experts");
             slot = store.SlotBytes;
             var got = await RunBoth(all);
-            SameBits("32 slots, prefill", got.Prefill, want.Prefill); SameBits("32 slots, decode", got.Decode, want.Decode);
-            if (store.Misses > 32) throw new Exception($"{store.Misses} uploads with a slot for each of the 32 experts");
+            SameBits("24 slots, prefill", got.Prefill, want.Prefill); SameBits("24 slots, decode", got.Decode, want.Decode);
+            if (store.Misses > 24) throw new Exception($"{store.Misses} uploads with a slot for each of the 24 experts");
         }
-        foreach (int slots in new[] { 3, 2 })
+        foreach (var (slots, buffers) in new[] { (3, 1), (2, 1), (6, 2) })                  // the last: two device buffers, 4 slots for two of the three blocks and 2 for the third
         {
+            Kernels.ExpertStore.MaxPartBytes = buffers > 1 ? 4 * slot : null;
             using var stream = new MemoryStream(bytes);
             using var cached = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, expertCacheBytes: slots * slot + 17);
+            Kernels.ExpertStore.MaxPartBytes = null;
             var store = cached.Experts!;
+            if (store.PoolParts.Count != buffers) throw new Exception($"{slots} slots in {store.PoolParts.Count} buffers, expected {buffers}");
             if (store.Slots != slots) throw new Exception($"{store.Slots} slots, expected {slots}");
             var got = await RunBoth(cached);
             SameBits($"{slots} slots, prefill", got.Prefill, want.Prefill); SameBits($"{slots} slots, decode", got.Decode, want.Decode);
-            if (store.Misses <= 32) throw new Exception($"{slots} slots: only {store.Misses} uploads, nothing was evicted");
+            if (store.Misses <= 24) throw new Exception($"{slots} slots: only {store.Misses} uploads, nothing was evicted");
             if (cached.DeviceBytes >= residentBytes) throw new Exception($"{slots} slots: {cached.DeviceBytes} device bytes, all resident {residentBytes}");
-            Console.WriteLine($"[qwen4exp experts] {slots} of 32 slots: {store.Hits} hits, {store.Misses} uploads, same bits; {cached.DeviceBytes} device bytes, {residentBytes} with all experts resident");
+            Console.WriteLine($"[qwen4exp experts] {slots} of 24 slots: {store.Hits} hits, {store.Misses} uploads, same bits; {cached.DeviceBytes} device bytes, {residentBytes} with all experts resident");
         }
         try { using var tooSmall = InferenceSession.CreateFromGGUF(accelerator, bytes, null, false, null, expertCacheBytes: slot); }
         catch (InvalidOperationException ex) when (ex.Message.Contains("a step needs 2")) { return; }

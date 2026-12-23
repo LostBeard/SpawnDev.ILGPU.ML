@@ -7,8 +7,9 @@ using SpawnDev.ILGPU.ML.Graph;
 namespace SpawnDev.ILGPU.ML.Kernels;
 
 /// <summary>
-/// The routed experts of a mixture-of-experts model that is larger than the card: every expert's weights stay in host memory, and a pool of equal
-/// device SLOTS (one slot = one expert's gate + up + down) holds the ones in use, kept by <see cref="ExpertSlotPolicy"/>. A block's step calls
+/// The routed experts of a mixture-of-experts model that is larger than the card: every expert's weights stay in host memory, and a pool of device
+/// SLOTS (one slot = one expert's gate + up + down) holds the ones in use, kept by <see cref="ExpertSlotPolicy"/>. The pool has PARTS, each a device buffer
+/// with slots of one size for blocks of its own (<see cref="Divide"/>): a block's step reads one buffer. A block's step calls
 /// <see cref="EnsureResident"/> with the experts its router picked, then binds <see cref="View"/> for each. Design and measurements:
 /// Plans/qwen4exp-expert-residency-2026-12-21.md.
 /// </summary>
@@ -36,6 +37,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
 
     private sealed class HostBlock
     {
+        public required int Block;
         public long ExpertBytes;
         public long LastOffset;                       // of the tensor declared last
         public byte[] Bytes = Array.Empty<byte>();
@@ -45,7 +47,11 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     private readonly Accelerator _acc;
     private readonly HostBlock[] _host;
     private readonly Dictionary<string, Part> _parts = new(StringComparer.Ordinal);
-    private MemoryBuffer1D<byte, Stride1D.Dense>? _pool;
+    /// <summary>A part of the pool: the blocks that use it, the bytes of its slots and how many it has.</summary>
+    internal sealed record PoolPart(int[] Blocks, long SlotBytes, int Slots);
+    private PoolPart[] _poolParts = Array.Empty<PoolPart>();
+    private int[] _partOf = Array.Empty<int>(), _firstSlot = Array.Empty<int>();       // block -> part, part -> the first of its slots in the policy's numbering
+    private MemoryBuffer1D<byte, Stride1D.Dense>[]? _pool;                             // by part
     private ExpertSlotPolicy? _policy;
     private int[] _slots = new int[8];
     private bool[] _missed = new bool[8];
@@ -53,11 +59,15 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
 
     public int Blocks { get; }
     public int Experts { get; }
-    /// <summary>Device bytes of one slot: the largest block's expert.</summary>
+    /// <summary>Device bytes of the largest slot: the largest block's expert.</summary>
     public long SlotBytes { get; private set; }
     /// <summary>Experts the pool holds.</summary>
     public int Slots => _policy?.Slots ?? 0;
-    public long DeviceBytes => _pool?.LengthInBytes ?? 0;
+    /// <summary>Experts the pool holds at once for this block: the slots of its part.</summary>
+    public int SlotsFor(int block) => _policy?.SlotsFor(block) ?? 0;
+    public long DeviceBytes => _pool?.Sum(p => p.LengthInBytes) ?? 0;
+    /// <summary>The pool's parts; empty before <see cref="Open"/>.</summary>
+    internal IReadOnlyList<PoolPart> PoolParts => _poolParts;
     /// <summary>Host bytes held, and how many of them are page-locked (CUDA; a refused registration leaves that block pageable: slower uploads, same result).</summary>
     public long HostBytes { get; private set; }
     public long PageLockedBytes { get; private set; }
@@ -75,7 +85,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         if (blocks <= 0 || experts <= 0) throw new ArgumentOutOfRangeException(nameof(blocks), $"blocks {blocks}, experts {experts}");
         _acc = accelerator; Blocks = blocks; Experts = experts;
         _host = new HostBlock[blocks];
-        for (int i = 0; i < blocks; i++) _host[i] = new HostBlock();
+        for (int i = 0; i < blocks; i++) _host[i] = new HostBlock { Block = i };
     }
 
     /// <summary>True when this tensor's experts live here instead of in one resident device buffer.</summary>
@@ -88,7 +98,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         return part != null;
     }
 
-    internal MemoryBuffer? DeviceBuffer => _pool;
+    internal IReadOnlyList<MemoryBuffer> DeviceBuffers => _pool ?? Array.Empty<MemoryBuffer1D<byte, Stride1D.Dense>>();
 
     /// <summary>Tokens of a prompt that run in one piece on a mixture-of-experts model (<see cref="InferenceSession.PromptChunk"/>). What a run needs grows with its rows, 0.37 MB each in Qwen4
     /// (measured, 16 to 8,192 rows, a straight line): a prompt of 8,192 tokens in one piece took 3 GB that experts could have had. In parts of this size it is as fast.</summary>
@@ -178,7 +188,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         else if (_acc.TryGetFreeMemory(out long free)) bytes = free - Reserve;
         else throw new InvalidOperationException("the device no longer reports its free memory");
         Open(bytes, _atOnce);
-        Console.WriteLine($"[ExpertStore] {Slots} of {Blocks * Experts} experts on the device ({DeviceBytes >> 20} MB, {SlotBytes} bytes a slot); all of them in {HostBytes >> 20} MB of host memory, {PageLockedBytes >> 20} MB page-locked{(_ring == null ? "" : $", the others through a page-locked ring of {_ring.Bytes >> 20} MB")}");
+        Console.WriteLine($"[ExpertStore] {Slots} of {Blocks * Experts} experts on the device ({DeviceBytes >> 20} MB: {string.Join(" + ", _poolParts.Select(p => $"{p.Slots} of {p.SlotBytes} bytes for {p.Blocks.Length} blocks"))}); all of them in {HostBytes >> 20} MB of host memory, {PageLockedBytes >> 20} MB page-locked{(_ring == null ? "" : $", the others through a page-locked ring of {_ring.Bytes >> 20} MB")}");
     }
 
     /// <summary>Declares one of <paramref name="block"/>'s expert tensors: <see cref="Experts"/> x <paramref name="bytesPerExpert"/> bytes, expert after expert.</summary>
@@ -257,6 +267,59 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         HostBytes += bytes;
     }
 
+    /// <summary>
+    /// Divides <paramref name="deviceBytes"/> between blocks whose experts have <paramref name="expertBytes"/>[b] bytes (0: none here). A slot has the size of its part's largest expert, so blocks of different sizes
+    /// get parts of their own: with one slot size, Qwen4-35B UD-Q2_K_XL (1.25, 1.36 and, in one block, 1.77 MB) left 26 % of a pool unused, UD-Q4_K_XL 9 %. Every block brings the same number of slots, because
+    /// every block needs the same number of experts a token; a part has at least <paramref name="minSlots"/>. On real routing (Lore, 5,040 tokens, 4 to 8 GB) that misses at most 1 % more often than one pool in
+    /// which every expert takes its own bytes only. Memory that is too small for parts is one part, whose slots fit every block. A part larger than <paramref name="maxBuffer"/>, the largest device buffer, is divided again, its blocks dealt out in turn: neighbours in a walk then lie in different buffers.
+    /// Empty: some block would have fewer than <paramref name="minSlots"/> slots.
+    /// </summary>
+    internal static PoolPart[] Divide(IReadOnlyList<long> expertBytes, int experts, long deviceBytes, long maxBuffer, int minSlots)
+    {
+        var used = Enumerable.Range(0, expertBytes.Count).Where(b => expertBytes[b] > 0).ToArray();
+        var sizes = used.GroupBy(b => expertBytes[b]).OrderByDescending(g => g.Key).Select(g => (Bytes: g.Key, Blocks: g.ToArray())).ToArray();
+        long[]? slots = Shares(sizes, experts, deviceBytes, minSlots);
+        if (slots == null)
+        {
+            sizes = new[] { (sizes[0].Bytes, used) };
+            slots = new[] { Math.Min(deviceBytes / sizes[0].Bytes, (long)experts * used.Length) };
+        }
+        var parts = new List<PoolPart>();
+        for (int i = 0; i < sizes.Length; i++)
+        {
+            var (bytes, blocks) = sizes[i]; long most = maxBuffer / bytes; int buffers = 1;
+            long Of(int count) => slots[i] * count / blocks.Length;
+            while (buffers < blocks.Length && Of((blocks.Length + buffers - 1) / buffers) > most) buffers++;
+            for (int k = 0; k < buffers; k++)
+            {
+                var own = blocks.Where((_, n) => n % buffers == k).ToArray(); int has = checked((int)Math.Min(most, Of(own.Length)));
+                if (has < minSlots) return Array.Empty<PoolPart>();
+                parts.Add(new PoolPart(own, bytes, has));
+            }
+        }
+        return parts.ToArray();
+    }
+
+    // Slots by size of expert: the same number a block, but at least `least` a size. Null: too little memory for that, or only one size
+    private static long[]? Shares((long Bytes, int[] Blocks)[] sizes, int experts, long deviceBytes, int least)
+    {
+        if (sizes.Length < 2) return null;
+        var slots = new long[sizes.Length]; long left = deviceBytes;
+        while (true)
+        {
+            long ofBlocks = 0;                          // bytes of one slot for each block whose share is still open
+            for (int i = 0; i < sizes.Length; i++) if (slots[i] == 0) ofBlocks += sizes[i].Bytes * sizes[i].Blocks.Length;
+            if (left < 0) return null;
+            if (ofBlocks == 0) return slots;
+            double perBlock = Math.Min(experts, left / (double)ofBlocks); bool raised = false;
+            for (int i = 0; i < sizes.Length; i++)
+                if (slots[i] == 0 && perBlock * sizes[i].Blocks.Length < least) { slots[i] = least; left -= least * sizes[i].Bytes; raised = true; }
+            if (raised) continue;
+            for (int i = 0; i < sizes.Length; i++) if (slots[i] == 0) slots[i] = (long)(perBlock * sizes[i].Blocks.Length);
+            return slots;
+        }
+    }
+
     /// <summary>Allocates the device pool: as many slots as fit in <paramref name="deviceBytes"/> (never more than there are experts).</summary>
     /// <param name="minSlots">The most experts one step needs at once; fewer slots than this is an error here instead of in the middle of a run.</param>
     public void Open(long deviceBytes, int minSlots)
@@ -265,12 +328,17 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         foreach (var (name, p) in _parts) if (!p.Filled) throw new InvalidOperationException($"'{name}' was declared but never filled");
         foreach (var h in _host) SlotBytes = Math.Max(SlotBytes, h.ExpertBytes);
         if (SlotBytes == 0) throw new InvalidOperationException("the store holds no tensors");
-        long slots = Math.Min(deviceBytes / SlotBytes, (long)Blocks * Experts);
-        if (slots < minSlots)
-            throw new InvalidOperationException($"{deviceBytes >> 20} MB of device memory holds {slots} experts of {SlotBytes} bytes; a step needs {minSlots}");
+        _poolParts = Divide(_host.Select(h => h.ExpertBytes).ToArray(), Experts, deviceBytes, MaxPartBytes ?? _acc.MaxBufferLengthInBytes, minSlots);
+        if (_poolParts.Length == 0)
+            throw new InvalidOperationException($"{deviceBytes >> 20} MB of device memory holds {deviceBytes / SlotBytes} experts of {SlotBytes} bytes; a step needs {minSlots}" + (deviceBytes / SlotBytes < minSlots ? "" : $", in every block, and one device buffer has at most {MaxPartBytes ?? _acc.MaxBufferLengthInBytes} bytes"));
+        _partOf = new int[Blocks]; _firstSlot = new int[_poolParts.Length];
+        for (int p = 0; p < _poolParts.Length; p++) { foreach (int b in _poolParts[p].Blocks) _partOf[b] = p; if (p > 0) _firstSlot[p] = _firstSlot[p - 1] + _poolParts[p - 1].Slots; }
         if (_ring != null && _host.All(h => h.Lock != null || h.ExpertBytes == 0)) { _ring.Dispose(); _ring = null; }      // never used
-        _pool = _acc.Allocate1D<byte>(slots * SlotBytes);
-        _policy = new ExpertSlotPolicy(Blocks, Experts, (int)slots, _halfLife);
+        var pool = new List<MemoryBuffer1D<byte, Stride1D.Dense>>();
+        try { foreach (var p in _poolParts) pool.Add(_acc.Allocate1D<byte>(p.Slots * p.SlotBytes)); }
+        catch { foreach (var b in pool) b.Dispose(); throw; }
+        _pool = pool.ToArray();
+        _policy = new ExpertSlotPolicy(Experts, _partOf, _poolParts.Select(p => p.Slots).ToArray(), _halfLife);
         _atOnce = minSlots;
         // page-locked and pageable blocks in one store: the latter cost about twice as much to bring back (RTX 2060: 220 against 440 us)
         if (PageLockedBytes > 0) for (int b = 0; b < Blocks; b++) if (_host[b].Lock == null && _host[b].ExpertBytes > 0) _policy.SetDearness(b, 1);
@@ -312,7 +380,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     // Queues the upload of an expert's bytes [from, from + bytes) to its slot, on the default stream (null) or another one
     private void Upload(CudaStream? stream, HostBlock h, int expert, int slot, long from, long bytes)
     {
-        var to = _pool!.View.SubView(slot * SlotBytes + from, bytes).BaseView; long at = expert * h.ExpertBytes + from;
+        int part = _partOf[h.Block]; var to = _pool![part].View.SubView((slot - _firstSlot[part]) * _poolParts[part].SlotBytes + from, bytes).BaseView; long at = expert * h.ExpertBytes + from;
         if (h.Lock == null && _ring != null)
         {
             _ring.Upload(stream ?? (CudaStream)_acc.DefaultStream, h.Bytes.AsSpan((int)at, (int)bytes), to);
@@ -464,12 +532,12 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     /// <see cref="EnsureResident"/> for all experts (<paramref name="uses"/>[i] of the <paramref name="tokens"/> tokens picked expert i) that a block needs for a prompt, or for a part of it. The caller
     /// goes through the list in batches, <see cref="PromptBatch"/> before the kernels of each, and <see cref="EndPrompt"/> after the last. On CUDA the uploads run on the second stream, a batch's
     /// beside the kernels of the batches before it, and from the first part's EndPrompt on the block's other experts and the next block's beside everything. Evictions follow the walk through the
-    /// blocks (<see cref="ExpertSlotPolicy.AdmitPrompt"/>). False: the pool cannot hold two blocks; nothing was done, call <see cref="EnsureResident"/> for each batch.
+    /// blocks (<see cref="ExpertSlotPolicy.AdmitPrompt"/>). False: the block's part of the pool cannot hold all of its experts, and the next block's when that uses the same part; nothing was done, call <see cref="EnsureResident"/> for each batch.
     /// </summary>
     public bool BeginPrompt(int block, ReadOnlySpan<int> experts, ReadOnlySpan<int> uses, int tokens)
     {
         int n = experts.Length;
-        if (2 * Experts > Slots || !PromptWalk) return false;
+        if (!PromptWalk || !CanWalk(block)) return false;
         var policy = _policy ?? throw new InvalidOperationException("the store is not open");
         ObjectDisposedException.ThrowIf(_disposed, this);
         AbandonOpenStep();
@@ -489,6 +557,15 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         for (int i = 0; i < n; i++) if (_unasked.Remove(_slots[i]) && !_missed[i]) SentAheadUsed++;        // a miss got the slot of an expert that nobody asked for
         return true;
     }
+
+    private bool CanWalk(int block)
+    {
+        int following = (block + 1) % Blocks;
+        return SlotsFor(block) >= (following != block && _partOf[following] == _partOf[block] ? 2 : 1) * Experts;
+    }
+
+    /// <summary>Tests: the most bytes of a part, instead of the device's largest buffer.</summary>
+    internal static long? MaxPartBytes;
 
     private bool NeedsMost => 4 * _neededCount >= 3 * Experts;
 
@@ -532,7 +609,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
             // joined at once: a later part would otherwise wait for the next block's experts too, which are sent behind these
             Mark?.Invoke("send", block);
             if (!last && SendRest(block)) { Mark?.Invoke("wait", block); JoinSide(); Mark?.Invoke("send", block); }
-            if (next >= 0) SendRest(next);
+            if (next >= 0 && CanWalk(next)) SendRest(next);
             Mark?.Invoke("waited", block);
         }
         if (last) { _policy!.EndPrompt(); BlocksWalked++; }
@@ -587,18 +664,19 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
 
     /// <summary>Expert <paramref name="expert"/>'s bytes of tensor <paramref name="tensorName"/> on the device, padded to whole 32-bit words (the kernels read words); throws when <see cref="EnsureResident"/> did not put it there.</summary>
     public ArrayView1D<byte, Stride1D.Dense> View(string tensorName, int expert)
-        => Pool.SubView(OffsetOf(tensorName, expert), (_parts[tensorName].Bytes + 3) & ~3L);
+        => PoolOf(tensorName).SubView(OffsetOf(tensorName, expert), (_parts[tensorName].Bytes + 3) & ~3L);
 
-    /// <summary>All slots: what a kernel binds that reads several experts, each at its <see cref="OffsetOf"/>.</summary>
-    public ArrayView1D<byte, Stride1D.Dense> Pool => (_pool ?? throw new InvalidOperationException("the store is not open")).View;
+    /// <summary>All slots of the part this tensor's block uses: what a kernel binds that reads several experts, each at its <see cref="OffsetOf"/>.</summary>
+    public ArrayView1D<byte, Stride1D.Dense> PoolOf(string tensorName) => (_pool ?? throw new InvalidOperationException("the store is not open"))[_partOf[_parts[tensorName].Block]].View;
 
-    /// <summary>Where <see cref="View"/> begins in <see cref="Pool"/>, a multiple of 256; throws when the expert is not on the device.</summary>
+    /// <summary>Where <see cref="View"/> begins in <see cref="PoolOf"/>, a multiple of 256; throws when the expert is not on the device.</summary>
     public long OffsetOf(string tensorName, int expert)
     {
         var part = _parts[tensorName];
         int slot = _policy?.SlotOf(part.Block, expert) ?? -1;
         if (slot < 0) throw new InvalidOperationException($"'{tensorName}': expert {expert} is not on the device (EnsureResident comes first)");
-        return slot * SlotBytes + part.Offset;
+        int p = _partOf[part.Block];
+        return (slot - _firstSlot[p]) * _poolParts[p].SlotBytes + part.Offset;
     }
 
     /// <summary>The model goes through <paramref name="tokens"/> tokens (1 for a decode step): the clock of the eviction policy.</summary>
@@ -612,7 +690,8 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         // desktop: a queued upload still reads the host blocks released below (the browser backends take the bytes when the copy is called)
         if (_acc.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.WebGL or AcceleratorType.Wasm)) _acc.Synchronize();
         _side?.Synchronize(); _ring?.Dispose(); _ring = null; _side?.Dispose(); _side = null;
-        _pool?.Dispose(); _pool = null;
+        if (_pool != null) foreach (var p in _pool) p.Dispose();
+        _pool = null;
         foreach (var h in _host) { h.Lock?.Dispose(); h.Lock = null; h.Bytes = Array.Empty<byte>(); }
     }
 }

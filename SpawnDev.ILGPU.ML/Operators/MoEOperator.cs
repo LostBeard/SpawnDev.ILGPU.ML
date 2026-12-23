@@ -155,7 +155,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         // Experts that are not all on the device: a batch may need at most as many of them as the store has slots.
         var store = StoreOf(ctx, out int block);
         if (block == 0) store!.NextToken(T);
-        int maxExperts = store?.Slots ?? d.NExpert;
+        int maxExperts = store?.SlotsFor(block) ?? d.NExpert;
 
         // batches of whole experts (an expert has at most T rows, so it always fits)
         int maxRows = Math.Max(T, Math.Min(pairs, BatchRows)), batchRows = 0;
@@ -290,7 +290,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
     }
 
     /// <summary>The bytes of expert input <paramref name="input"/>: the store's pool, or the whole resident tensor.</summary>
-    private static ArrayView1D<byte, Stride1D.Dense> ExpertBytes(OnnxOpContext ctx, ExpertStore? store, int input) => store != null ? store.Pool : ctx.QuantizedWeights![ctx.InputNames[input]];
+    private static ArrayView1D<byte, Stride1D.Dense> ExpertBytes(OnnxOpContext ctx, ExpertStore? store, int input) => store != null ? store.PoolOf(ctx.InputNames[input]) : ctx.QuantizedWeights![ctx.InputNames[input]];
 
     /// <summary>
     /// The rows a tile of FusedDequantMatMul.ForwardExpertRows holds when all three expert tensors can go through it (all quantized, all in the store or all
@@ -397,8 +397,8 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         if (store != null)
         {
             foreach (int input in ExpertStore.ExpertInputs) if (!store.Contains(ctx.InputNames[input])) return false;      // one of the three resident: general path
-            if (distinct > store.Slots) return false;                                                                      // not all at once: general path, in batches
-            gate = up = down = store.Pool;
+            if (distinct > store.SlotsFor(block)) return false;                                                                      // not all at once: general path, in batches
+            gate = up = down = store.PoolOf(ctx.InputNames[3]);
         }
         else
         {

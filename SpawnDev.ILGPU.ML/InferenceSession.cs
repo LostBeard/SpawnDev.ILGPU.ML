@@ -4035,7 +4035,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                 {
                     if (owned is MemoryBuffer mb) buffers.Add(Tensors.BufferPool.RawBuffer(mb));
                     else if (owned is WeightLoader { DeviceBuffer: { } wb }) buffers.Add(Tensors.BufferPool.RawBuffer(wb));
-                    else if (owned is Kernels.ExpertStore { DeviceBuffer: { } eb }) buffers.Add(Tensors.BufferPool.RawBuffer(eb));
+                    else if (owned is Kernels.ExpertStore experts) foreach (var eb in experts.DeviceBuffers) buffers.Add(Tensors.BufferPool.RawBuffer(eb));
                 }
             long total = 0;
             foreach (var b in buffers) if (!b.IsDisposed) total += b.LengthInBytes;
