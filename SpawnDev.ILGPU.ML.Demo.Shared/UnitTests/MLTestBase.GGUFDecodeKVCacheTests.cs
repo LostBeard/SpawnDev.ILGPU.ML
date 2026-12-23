@@ -41,7 +41,13 @@ public partial class MLTestBase
     /// one growth (64 -> 128) mid-sequence.
     /// </summary>
     [TestMethod(Timeout = 600000)]
-    public async Task GGUFDecodeKVCache_BF16_AcrossPackGrowth_MatchesFullRecompute() => await RunTest(async accelerator =>
+    public async Task GGUFDecodeKVCache_BF16_AcrossPackGrowth_MatchesFullRecompute() => await RunTest(accelerator => AcrossPackGrowth(accelerator, KVCachePrecision.BF16));
+
+    /// <summary>The same with an fp16 store: WebGL reads that through the pack as well.</summary>
+    [TestMethod(Timeout = 600000)]
+    public async Task GGUFDecodeKVCache_F16_AcrossPackGrowth_MatchesFullRecompute() => await RunTest(accelerator => AcrossPackGrowth(accelerator, KVCachePrecision.F16));
+
+    private static async Task AcrossPackGrowth(Accelerator accelerator, KVCachePrecision precision)
     {
         const int embd = 256, vocab = 32, ffn = 320, ctx = 256, seqLen = 70;   // 70 > 64 => one pack growth
         var bytes = BuildTinyQuantizedLlamaGGUF(embd, vocab, ffn, ctx, new Random(9));
@@ -69,8 +75,8 @@ public partial class MLTestBase
         await accelerator.SynchronizeAsync();
         var logitsFull = await readFull.CopyToHostAsync<float>(0, seqLen * vocab);
 
-        // BF16 (the production store precision, and the only one that takes the WebGL pack path).
-        using var kv = new GGUFDecodeKVCache(accelerator, kvHeadsArr, hdArr, maxSeqLen: ctx, precision: KVCachePrecision.BF16);
+        // The 16-bit stores (BF16 is the production one) take the WebGL pack path, fp32 does not.
+        using var kv = new GGUFDecodeKVCache(accelerator, kvHeadsArr, hdArr, maxSeqLen: ctx, precision: precision);
         session.EnableGGUFDecode(kv);
         try
         {
@@ -94,7 +100,7 @@ public partial class MLTestBase
                 if (argFull != argKV)
                     throw new Exception($"[pack-growth] step {pos} (KV len {pos + 1}{(pos + 1 == 65 ? " - FIRST STEP PAST THE 64-TOKEN PACK SEED" : "")}): " +
                         $"decode argmax {argKV} != full-recompute argmax {argFull}. The pack path is WRONG after its " +
-                        "grow-only capacity doubled (WebGL+BF16 is the only backend that runs it).");
+                        "grow-only capacity doubled (WebGL with a 16-bit store is the only one that runs it).");
                 // ARGMAX-ONLY is the gate for BF16, deliberately. My first cut also checked logits at 6% and
                 // failed at step 1 (KV len 2) on EVERY backend incl. CUDA - which cannot be the pack path, since
                 // CUDA never runs it. That was bf16 STORE rounding on a random-weight model whose logits are
@@ -104,9 +110,83 @@ public partial class MLTestBase
                 // divergence (the real LFM2 symptom is attention returning exactly 0), which flips argmax far
                 // outside any rounding - so argmax cannot hide one, and a tight logit band only produces noise.
             }
-            Console.WriteLine($"[pack-growth] decode == full-recompute for all {seqLen} positions across the 64->128 pack growth.");
+            Console.WriteLine($"[pack-growth] {precision}: decode == full-recompute for all {seqLen} positions across the 64->128 pack growth.");
         }
         finally { session.DisableGGUFDecode(); }
+    }
+
+    /// <summary>
+    /// WebGL reading the 16-bit K/V stores where they lie (<see cref="Graph.GraphExecutor.WebGLReadsStoreInPlace"/>), against its packed fp32 copy of the same store: the logits of a prompt of 9 tokens and of 61 single ones behind it. WebGL.
+    /// </summary>
+    [TestMethod(Timeout = 600000)]
+    public async Task GGUFDecodeKVCache_WebGL_ReadsSixteenBitStoresInPlace() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.WebGL) throw new UnsupportedTestException("WebGL");
+        const int embd = 256, vocab = 32, ffn = 320, ctx = 256, prompt = 9, total = 70; var bytes = BuildTinyQuantizedLlamaGGUF(embd, vocab, ffn, ctx, new Random(9)); var (heads, dims) = GGUFGraphBuilder.GetKvCacheGeometry(GGUFParser.Parse(bytes));
+        var rng = new Random(11); var tokens = Enumerable.Range(0, total).Select(_ => (float)rng.Next(vocab)).ToArray(); var wrong = new List<string>(); using var session = InferenceSession.CreateFromGGUF(accelerator, bytes);
+        async Task<List<float[]>> Decode(KVCachePrecision precision, bool inPlace)
+        {
+            using var kv = new GGUFDecodeKVCache(accelerator, heads, dims, maxSeqLen: ctx, precision: precision); session.EnableGGUFDecode(kv); Graph.GraphExecutor.WebGLReadsStoreInPlace = inPlace; var logits = new List<float[]>();
+            try
+            {
+                for (int from = 0; from < total; from = from == 0 ? prompt : from + 1)
+                {
+                    int n = from == 0 ? prompt : 1; using var ids = accelerator.Allocate1D(tokens[from..(from + n)]);
+                    var o = await session.RunDecodeStepAsync(new() { ["input_ids"] = new Tensor(ids.View, new[] { 1, n }, "input_ids") }); var l = o.TryGetValue("logits", out var x) ? x : o.Values.First();
+                    logits.Add(await l.Data.SubView(l.ElementCount - vocab, vocab).CopyToHostAsync());
+                }
+                return logits;
+            }
+            finally { Graph.GraphExecutor.WebGLReadsStoreInPlace = false; session.DisableGGUFDecode(); }
+        }
+        foreach (var precision in new[] { KVCachePrecision.BF16, KVCachePrecision.F16 })
+        {
+            var packed = await Decode(precision, false); var inPlace = await Decode(precision, true); float size = packed.Max(l => l.Max(MathF.Abs)), worst = 0; int first = -1;
+            for (int i = 0; i < packed.Count; i++) { float d = Far(packed[i], inPlace[i]); if (!(d <= 1e-4f * size) && first < 0) first = i; worst = d <= worst ? worst : d; }
+            string line = $"[StoreInPlace] {precision}: largest difference to the packed copy {worst:G3} of {size:G3}{(first < 0 ? "" : $", first at step {first}")}"; Console.WriteLine(line); if (first >= 0) wrong.Add(line);
+        }
+        if (wrong.Count > 0) throw new Exception(string.Join("; ", wrong));
+    });
+
+    /// <summary>
+    /// What a 16-bit store gives back is the value rounded once to its type, to the nearest and halves to the even one, bit for bit: ordinary values, ties, subnormal ones, and the ends of the range, past which a value is
+    /// stored as the largest one and NaN stays NaN. Two blocks, two writes, the second behind the first. Every backend.
+    /// </summary>
+    [TestMethod]
+    public async Task GGUFDecodeKVCache_SixteenBitStores_RoundOnce_AndClampAtTheirRange() => await RunTest(async accelerator =>
+    {
+        const int KvH = 2, D = 8, First = 5, Tokens = 7, Row = KvH * D; var rnd = new Random(3); var wrong = new List<string>();
+        foreach (var precision in new[] { KVCachePrecision.F16, KVCachePrecision.BF16 })
+        {
+            bool half = precision == KVCachePrecision.F16; var values = new float[4 * Tokens * Row];        // K and V of two blocks
+            for (int i = 0; i < values.Length; i++) values[i] = (float)((rnd.NextDouble() * 2 - 1) * Math.Pow(10, rnd.Next(-3, 4)));
+            if (half)
+                new[] { 65504f, 65519f, 65520f, 70000f, -1e9f, float.PositiveInfinity, float.NegativeInfinity, float.NaN, 0f, 6e-8f, -3.1e-5f, 6.1e-5f, 1f + 1f / 2048, 1f + 3f / 2048, 1f + 1f / 2048 + 1e-6f, 2e-8f }.CopyTo(values, 20);
+            else new[] { 3e38f, -3e38f, float.NaN, 0f, 1f + 1f / 256, 1f + 3f / 256, 1f + 1f / 256 + 1e-5f }.CopyTo(values, 20);
+            float Want(float v) => half ? (float)(System.Half)Math.Clamp(v, -65504f, 65504f) : (float)(BFloat16)v;
+            using var kv = new GGUFDecodeKVCache(accelerator, new[] { KvH, KvH }, new[] { D, D }, maxSeqLen: 16, precision: precision);
+            using var all = accelerator.Allocate1D(values);
+            for (int block = 0; block < 2; block++)
+                foreach (var (at, count) in new[] { (0, First), (First, Tokens - First) })
+                {
+                    using var k = accelerator.Allocate1D<float>(count * Row); using var v = accelerator.Allocate1D<float>(count * Row);
+                    k.View.CopyFrom(all.View.SubView((2 * block * Tokens + at) * Row, count * Row)); v.View.CopyFrom(all.View.SubView(((2 * block + 1) * Tokens + at) * Row, count * Row));
+                    await kv.WriteAsync(block, k.View, v.View, at, count); await accelerator.SynchronizeAsync();
+                }
+            for (int part = 0; part < 4; part++)
+            {
+                var view = part % 2 == 0 ? await kv.PackedKAsync(part / 2, Tokens) : await kv.PackedVAsync(part / 2, Tokens);
+                await accelerator.SynchronizeAsync(); using var read = accelerator.Allocate1D<float>(Tokens * Row); await read.View.CopyFromAsync(view.SubView(0, Tokens * Row)); var got = await read.CopyToHostAsync<float>(0, Tokens * Row);
+                for (int i = 0; i < got.Length; i++)
+                {
+                    float v = values[part * Tokens * Row + i], want = Want(v);
+                    if (!(float.IsNaN(want) ? float.IsNaN(got[i]) : got[i] == want)) wrong.Add($"{precision} {(part % 2 == 0 ? "K" : "V")} of block {part / 2}, value {i}: {v:R} came back as {got[i]:R}, not {want:R}");
+                }
+            }
+            long stores = 2L * 2 * 16 * Row * 2, scratch = 16L * Row * 2;
+            if (kv.DeviceBytes < stores + scratch) wrong.Add($"{precision}: DeviceBytes {kv.DeviceBytes}, the stores and their scratch alone are {stores + scratch}");
+        }
+        if (wrong.Count > 0) throw new Exception($"{wrong.Count} values: {string.Join("; ", wrong.Take(8))}");
     });
 
     [TestMethod(Timeout = 120000, Category = "HeavyCpu")]
@@ -195,6 +275,7 @@ public partial class MLTestBase
 
         await RunPrecision(KVCachePrecision.F32, relTol: 2e-3f, absFloor: 2e-3f);   // exact store: tight layout gate
         await RunPrecision(KVCachePrecision.BF16, relTol: 6e-2f, absFloor: 6e-2f);  // bf16 store: argmax-strict, bf16 tol
+        await RunPrecision(KVCachePrecision.F16, relTol: 6e-2f / 8, absFloor: 6e-2f / 8);   // fp16: an eighth of bf16's rounding error
     });
 
     /// <summary>A generator's own graph computes one row of logits for a prompt, a session loaded without asking for that computes them all; the row is the last one.</summary>

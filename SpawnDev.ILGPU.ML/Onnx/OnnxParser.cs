@@ -204,6 +204,7 @@ public static partial class OnnxParser
                     }
                     break;
                 case 7: // int64_data (packed repeated int64)
+                case 11: // uint64_data (UINT32, UINT64): varints as well, a UINT64 keeps its bits
                     if (wire == 2)
                     {
                         var packed = r.ReadPackedInt64s();
@@ -262,9 +263,6 @@ public static partial class OnnxParser
                     tensor.ExternalData[key] = val;
                     break;
                 case 14: tensor.DataLocation = r.ReadInt32(); break;         // data_location
-                case 11: // uint64_data (packed repeated uint64)
-                    r.SkipField(wire); // uint64 tensors — skip for float inference
-                    break;
                 case 12: // doc_string
                     r.SkipField(wire); // documentation — skip
                     break;

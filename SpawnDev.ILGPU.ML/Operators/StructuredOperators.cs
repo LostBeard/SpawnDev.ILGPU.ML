@@ -146,7 +146,10 @@ public partial class MatMulOperator(OperatorRegistry reg) : IOnnxOperator
             // BatchedMatMul, which strides the 2-D weight by batch and reads off its end → the multi-view qkv
             // Linear blew up to ~1e19. Flattening rows is the correct + zero-risk form (batch=1 → mRows==M).
             int mRows = K > 0 ? a.ElementCount / K : M;
-            if (LowPWeightDispatch.IsLowP(b)) LowPWeightDispatch.MatMul(reg.MatMul, a.Data, b, c.Data, mRows, K, N);
+            // an fp16 weight on a tensor-core card (12-22): two MMAs a step at fp32 accuracy, the weight read as it lies
+            if (b.DType == TensorDataType.Float16 && reg.ConvGemm.SupportsLinearF16TensorCores(a.Data, b.HalfData, mRows, K, N))
+                reg.ConvGemm.TryLinearF16TensorCores(a.Data, b.HalfData, reg.GetOrCreateZeroBias(N), c.Data, mRows, K, N);
+            else if (LowPWeightDispatch.IsLowP(b)) LowPWeightDispatch.MatMul(reg.MatMul, a.Data, b, c.Data, mRows, K, N);
             // fp32 on a tensor-core card (12-08): the fp32-accurate tensor-core linear (activations and weights fp16 hi + lo, three MMAs a step) with a zero
             // bias; the SD 1.5 UNet's bias-less q / k / v projections were 24 ms of a 0.30 s 768 call on the kernel below
             else if (reg.ConvGemm.SupportsLinearF32TensorCores(mRows, K, N))
@@ -1998,11 +2001,26 @@ public class GemmOperator(OperatorRegistry reg) : IOnnxOperator
         if (aTransposed != null) ctx.Pool.Return(aTransposed);
         if (bTransposed != null) ctx.Pool.Return(bTransposed);
 
-        if (ctx.Inputs.Length > 2 && ctx.Inputs[2] != null && beta != 0f)
-            reg.ElementWise.AddBias(ctx.Outputs[0].Data, ctx.Inputs[2].Data, M * N, N);
-
+        // alpha * A' * B' + beta * C. Until 12-23 C was added first, without beta, and then scaled by alpha, and every C was read as one value a column.
         if (alpha != 1f)
             reg.ElementWise.ScaleInPlace(ctx.Outputs[0].Data, M * N, alpha);
+        if (ctx.Inputs.Length > 2 && ctx.Inputs[2] != null && beta != 0f)
+            AddC(ctx, ctx.Inputs[2], beta, M, N);
+    }
+
+    // C is broadcast to [M, N]: one value for all, one a column ([N], [1, N]), one a row ([M, 1]) or one an element.
+    private void AddC(OnnxOpContext ctx, Tensor c, float beta, int M, int N)
+    {
+        int count = c.ElementCount, columns = c.Shape.Length == 0 ? 1 : c.Shape[^1]; var y = ctx.Outputs[0].Data;
+        if (count == M * N) { reg.ElementWise.AddScaledInPlace(y, c.Data, count, beta); return; }
+        if (count != 1 && !(columns == N && count == N) && !(columns == 1 && count == M))
+            throw new InvalidOperationException($"Gemm: C [{string.Join(",", c.Shape)}] cannot be broadcast to [{M},{N}]");
+        Tensor? scaled = null; var values = c.Data;
+        if (beta != 1f) { scaled = ctx.Pool.Rent(new[] { count }, "_gemm_c"); reg.ElementWise.Scale(c.Data, scaled.Data, count, beta); values = scaled.Data; }
+        if (count == 1) reg.ElementWise.AddBias(y, values, M * N, 1);
+        else if (columns == N) reg.ElementWise.AddBias(y, values, M * N, N);
+        else reg.ElementWise.AddRowBias(y, values, M * N, N);
+        if (scaled != null) ctx.Pool.Return(scaled);
     }
 }
 

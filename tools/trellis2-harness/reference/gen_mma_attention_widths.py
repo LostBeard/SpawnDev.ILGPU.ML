@@ -2,13 +2,14 @@
 
 EDIT THIS FILE, NOT THE OUTPUT.
 
-MmaAttention.KernelExact (gen_mma_attention.py) at the SD 1.x UNet's head widths 40 / 80 / 160, for sm_80+ AND for Turing (sm_75).
+MmaAttention.KernelExact (gen_mma_attention.py) at the SD 1.x UNet's head widths 40 / 80 / 160, and since 12-22 at 72 (the vision tower of Qwen3-VL and
+Qwen4, SigLIP) and 64 (most ViTs), for sm_80+ AND for Turing (sm_75).
 Same algorithm and accuracy: q, k, v and the probabilities each two fp16 values (hi + lo) at power-of-two scales, every product three MMAs
 (hi hi + lo hi + hi lo, run from zero, added to fp32 accumulators), the keys centred and k / v pre-split into (hi, lo) pair words by a split pass.
 12-08: the SD 1.5 ONNX UNet's 16 self-attentions (widths 40 / 80 / 160) were 46% of a 768 call on the portable fp32 flash kernels, and PyTorch
 fp16 runs the whole call 10.6x faster on the same RTX 4070. Every tensor-core path before this needed sm_80, so an RTX 20 card (Lore's 2060) got none.
 
-  sm_80 kernels (KernelD{w}): mma m16n8k16 f16 where the width allows, an m16n8k8 step for the last 8 columns (40 = 16 + 16 + 8).
+  sm_80 kernels (KernelD{w}): mma m16n8k16 f16 where the width allows, an m16n8k8 step for the last 8 columns (40 = 16 + 16 + 8, 72 = 4 x 16 + 8).
   sm_75 kernels (KernelD{w}Sm75): mma m16n8k8 f16 only (Turing has no m16n8k16 and no cvt.rn.f16x2.f32): a k16 step is two k8 steps, the A
     fragment's two k-halves (a0 a1 / a2 a3) against the B fragment's two words.
 Fragments by k8 chunk: chunk c holds columns 8c .. 8c + 7; a lane's A words are (row g, cols 8c + 2t, +1) and (row g + 8, same), its B word is
@@ -19,7 +20,8 @@ then runs over the multiples of 4: conflict free for the lane pattern, like the 
 """
 import sys
 
-WIDTHS = (40, 80, 160)
+WIDTHS = (40, 80, 160, 64, 72)
+MAXT = 65536                             # threads of a MaxAbsHeads launch, all heads together
 XKT = 32                                 # keys per tile
 NW = 8                                   # warps per group: 16 * NW queries a group
 TH = 32 * NW
@@ -228,9 +230,9 @@ w("using FV = ArrayView1D<float, Stride1D.Dense>;")
 w("using UV = ArrayView1D<uint, Stride1D.Dense>;")
 w("")
 w("/// <summary>")
-w("/// <see cref=\"MmaAttention.KernelExact\"/> (fp32 accuracy from fp16 hi / lo halves on the tensor cores) at the SD 1.x UNet's head widths 40 / 80 / 160:")
+w(f"/// <see cref=\"MmaAttention.KernelExact\"/> (fp32 accuracy from fp16 hi / lo halves on the tensor cores) at the head widths {' / '.join(str(d) for d in sorted(WIDTHS))}:")
 w("/// KernelD{width} for sm_80+, KernelD{width}Sm75 for Turing (m16n8k8 only). Inputs as for KernelExact (KeyMean) but with PER-HEAD scales: Scl[3h + 0 / 1 / 2]")
-w("/// (MaxAbs of head h's q, centred k and v) and KV split by <see cref=\"SplitPairsHeads\"/> / <see cref=\"SplitPairsHeadsSm75\"/>.")
+w("/// (<see cref=\"MaxAbsHeads\"/> of head h's q, centred k and v) and KV split by <see cref=\"SplitPairsHeads\"/> / <see cref=\"SplitPairsHeadsSm75\"/>.")
 w("/// </summary>")
 w("internal static class MmaAttentionWidths")
 w("{")
@@ -253,6 +255,31 @@ w("    private static uint Pack16Sm75(float lo, float hi)")
 w("    {")
 w('        CudaAsm.Emit("{ .reg .b16 plo, phi; cvt.rn.f16.f32 plo, %1; cvt.rn.f16.f32 phi, %2; mov.b32 %0, {plo, phi}; }", out uint d, lo, hi);')
 w("        return d;")
+w("    }")
+w("")
+w("    /// <summary>The threads <see cref=\"MaxAbsHeads\"/> gives each of H heads of <paramref name=\"n\"/> values: whole warps, no more than there are values.</summary>")
+w(f"    public static int MaxAbsThreadsPerHead(int H, long n) => (int)Math.Max(32, Math.Min((n + 31) / 32 * 32, {MAXT} / H / 32 * 32));")
+w("    /// <summary>")
+w("    /// <see cref=\"MmaAttention.MaxAbs\"/> of every head in one launch: dst[3 h + part] = max |src[r * stride + off + h D + c]| over head h's rows r and columns c (less mean[h D + c] when")
+w("    /// <paramref name=\"centre\"/>), as fp32 bits. A warp works for one head. grid = ceil(H * perHead / 256), group = 256, perHead = MaxAbsThreadsPerHead(H, rows * D). Zero dst first.")
+w("    /// 12-22: it was three launches a head, 48 for the 16 heads of a vision tower's block.")
+w("    /// </summary>")
+w("    public static void MaxAbsHeads(FV src, FV mean, UV dst, int part, int rows, int stride, int off, int H, int D, int perHead, int centre)")
+w("    {")
+w("        int warp = Grid.IdxX * 8 + (Group.IdxX >> 5), lane = Group.IdxX & 31;")
+w("        int h = warp % H, first = warp / H * 32 + lane;")
+w("        uint m = 0u;")
+w("        long n = first < perHead ? (long)rows * D : 0L;   // the last group's threads past the last head's")
+w("        for (long x = first; x < n; x += perHead)")
+w("        {")
+w("            long r = x / D; int c = h * D + (int)(x - r * D);")
+w("            float v = src[r * stride + off + c];")
+w("            if (centre != 0) v -= mean[c];")
+w("            uint b = (uint)Interop.FloatAsInt(v) & 0x7FFFFFFFu;")
+w("            m = b > m ? b : m;")
+w("        }")
+w("        for (int d = 1; d < 32; d <<= 1) { uint o = Warp.ShuffleXor(m, d); m = o > m ? o : m; }")
+w("        if (lane == 0) Atomic.Max(ref dst[3 * h + part], m);")
 w("    }")
 w("")
 for (nm, pk) in (("SplitPairsHeads", "Pack16"), ("SplitPairsHeadsSm75", "Pack16Sm75")):

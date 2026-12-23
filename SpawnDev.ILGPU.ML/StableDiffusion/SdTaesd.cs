@@ -264,5 +264,6 @@ public sealed class SdTaesd : IDisposable
         _tables.Clear();
         _zeroBias.Dispose();
         _dec?.Dispose(); _enc?.Dispose();
+        _dk.Dispose();
     }
 }

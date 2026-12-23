@@ -727,5 +727,6 @@ public sealed class Ltx2Transformer : IDisposable
         foreach (var o in _groupOwned) o.Dispose();
         _groupOwned.Clear();
         _w.Dispose();
+        _k.Dispose();
     }
 }

@@ -283,7 +283,6 @@ Self-contained projects under [`Examples/`](Examples/README.md), each runnable w
 | `SpawnDev.ILGPU.ML.Demo/` | The Blazor WebAssembly demo app |
 | `SpawnDev.ILGPU.ML.Demo.Shared/` | Shared demo code and the test suite |
 | `SpawnDev.ILGPU.ML.DemoConsole/` | Desktop host for the shared test suite and console tools |
-| `SpawnDev.ILGPU.ML.Tests/` | xUnit tests for kernels, operators and sessions |
 | `Examples/` | Console and WPF examples |
 | `Docs/` | Topic documentation |
 | `PlaywrightMultiTest/` | The test runner (desktop and browser, every backend) |
@@ -298,6 +297,7 @@ Self-contained projects under [`Examples/`](Examples/README.md), each runnable w
 | [Browser performance](Docs/browser-performance.md) | Shader store and warm-up, precompiled kernels, page yields, memory between prompts, kernel-route switches |
 | [TRELLIS.2](Docs/trellis2.md) | Text and image to 3D: pipeline, API, browser design, numbers |
 | [FLUX 3 Image Klein](Docs/flux3.md) / [FLUX.2 klein](Docs/flux2.md) | Image generation and reference editing |
+| [Language models](Docs/language-models.md) | GGUF chat: engines, prefix cache, K/V precision, experts in host memory, Qwen4 with drafts and pictures |
 | [Training](Docs/training.md) | LoRA fine-tuning of GGUF language models, adapters at inference, the gates, speed |
 | [Many answers, one vote](Docs/test-time-search.md) | Batched decode of N answers and the majority vote (self-consistency) |
 | [Stable Diffusion](Docs/stable-diffusion.md) | SD 1.x / 2.x / SDXL checkpoints, LoRA, ControlNet, ComfyUI's patches, token merging |

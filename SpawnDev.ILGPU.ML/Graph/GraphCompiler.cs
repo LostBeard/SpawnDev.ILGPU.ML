@@ -123,6 +123,7 @@ public class GraphCompiler
     {
       try
       {
+        QuantizedLowering.Lower(graph);
         // Apply graph optimizations (operator fusion) before compilation
         var preOptimizeInitializers = new HashSet<string>(graph.Initializers.Keys);
         if (EnableOptimization)

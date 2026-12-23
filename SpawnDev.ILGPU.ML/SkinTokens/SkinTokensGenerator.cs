@@ -48,7 +48,7 @@ public sealed class SkinTokensMeshEncoder : IDisposable
         return _b;
     }
 
-    public void Dispose() { _enc.Dispose(); _a?.Dispose(); _b?.Dispose(); _a = _b = null; }
+    public void Dispose() { _enc.Dispose(); _a?.Dispose(); _b?.Dispose(); _a = _b = null; _k.Dispose(); }
 }
 
 /// <summary>

@@ -132,7 +132,7 @@ public class OnnxTensorProto
         long offset = ExternalData.TryGetValue("offset", out var o) && long.TryParse(o, out var ov) ? ov : 0;
         long length = ExternalData.TryGetValue("length", out var l) && long.TryParse(l, out var lv) ? lv : 0;
         if (length == 0)
-            length = ElementCount * GetBytesPerElement(DataType);
+            length = GetByteCount(DataType, ElementCount);
         if (length <= 0 || offset + length > externalDataBytes.Length) return;
         RawData = new byte[length];
         Buffer.BlockCopy(externalDataBytes, (int)offset, RawData, 0, (int)length);
@@ -166,6 +166,10 @@ public class OnnxTensorProto
         _ => 4,   // Default to float32 size
     };
 
+    /// <summary>Bits of a value of the types stored several to a byte, the first in the lowest bits: 4 for UINT4 (21) and INT4 (22), 2 for UINT2 (25) and INT2 (26). 0: whole bytes.</summary>
+    private static int PackedBits(int dataType) => dataType switch { 21 or 22 => 4, 25 or 26 => 2, _ => 0 };
+    private static long GetByteCount(int dataType, long elements) => PackedBits(dataType) is > 0 and int bits ? (elements * bits + 7) / 8 : elements * GetBytesPerElement(dataType);
+
     /// <summary>
     /// Get the tensor data as a float array, converting from the stored format.
     /// Handles: raw_data (FLOAT, FLOAT16), float_data, int32_data (FLOAT16 packed).
@@ -186,9 +190,10 @@ public class OnnxTensorProto
         // raw_data is the most common format — but validate byte count matches
         // DataType × ElementCount. Some ONNX models (PyTorch exported) have garbage
         // in the raw_data field of embedded Constant tensors (leftover protobuf bytes).
-        int expectedBytes = count * GetBytesPerElement(DataType);
+        long expectedBytes = GetByteCount(DataType, count); int packed = PackedBits(DataType);
         if (rawData != null && rawData.Length >= expectedBytes && expectedBytes > 0)
         {
+            if (packed > 0) return ReadPacked(rawData, count, packed, signed: DataType is 22 or 26);
             return DataType switch
             {
                 1 => ReadRawFloats(rawData, count),           // FLOAT
@@ -198,6 +203,10 @@ public class OnnxTensorProto
                 7 => ReadRawInt64sAsFloats(rawData, count),   // INT64
                 2 => ReadRawUint8sAsFloats(rawData, count),   // UINT8
                 3 => ReadRawInt8sAsFloats(rawData, count),    // INT8
+                4 => ReadRawAsFloats<ushort>(rawData, count, v => v), // UINT16
+                5 => ReadRawAsFloats<short>(rawData, count, v => v),  // INT16
+                12 => ReadRawAsFloats<uint>(rawData, count, v => v),  // UINT32
+                13 => ReadRawAsFloats<ulong>(rawData, count, v => v), // UINT64
                 16 => ReadRawBFloat16sAsFloats(rawData, count), // BFLOAT16
                 9 => ReadRawBoolsAsFloats(rawData, count),     // BOOL
                 17 => ReadRawFp8AsFloats(rawData, count, e5m2: false), // FLOAT8E4M3FN (OCP)
@@ -210,7 +219,9 @@ public class OnnxTensorProto
 
         if (FloatData != null) return FloatData;
         if (Int32Data != null && DataType == 10) return ConvertInt32PackedFloat16(Int32Data, count);
+        if (Int32Data != null && packed > 0) return ReadPacked(Int32Data.Select(x => (byte)x).ToArray(), count, packed, signed: DataType is 22 or 26);   // a byte of packed values in each int32
         if (Int32Data != null) return Int32Data.Select(x => (float)x).ToArray();
+        if (Int64Data != null && DataType == 13) return Int64Data.Select(x => (float)(ulong)x).ToArray();   // UINT64: the same 64 bits
         if (Int64Data != null) return Int64Data.Select(x => (float)x).ToArray();
         if (DoubleData != null) return DoubleData.Select(x => (float)x).ToArray();
 
@@ -299,6 +310,20 @@ public class OnnxTensorProto
         var result = new float[count];
         for (int i = 0; i < count; i++)
             result[i] = BitConverter.ToInt64(raw, i * 8);
+        return result;
+    }
+
+    private static float[] ReadPacked(byte[] raw, int count, int bits, bool signed)
+    {
+        var result = new float[count]; int each = 8 / bits, mask = (1 << bits) - 1, half = 1 << (bits - 1);
+        for (int i = 0; i < count; i++) { int v = raw[i / each] >> (i % each * bits) & mask; result[i] = signed && v >= half ? v - 2 * half : v; }
+        return result;
+    }
+
+    private static float[] ReadRawAsFloats<T>(byte[] raw, int count, Func<T, float> value) where T : unmanaged
+    {
+        var from = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, T>(raw); var result = new float[count];
+        for (int i = 0; i < count; i++) result[i] = value(from[i]);
         return result;
     }
 

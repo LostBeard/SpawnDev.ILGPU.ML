@@ -237,5 +237,6 @@ public sealed class SdControlNet : IDisposable
         foreach (var t in _tables.Values) t.Dispose();
         _tables.Clear();
         _w.Dispose();
+        _dk.Dispose();
     }
 }

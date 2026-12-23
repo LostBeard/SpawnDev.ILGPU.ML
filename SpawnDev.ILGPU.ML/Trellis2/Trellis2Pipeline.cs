@@ -1046,5 +1046,5 @@ public sealed class Trellis2Pipeline : IDisposable
         return glb;
     }
 
-    public void Dispose() { }
+    public void Dispose() { _dk.Dispose(); }
 }

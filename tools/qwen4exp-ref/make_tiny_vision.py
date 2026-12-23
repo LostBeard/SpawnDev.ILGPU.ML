@@ -4,7 +4,7 @@ Usage: python make_tiny_vision.py <out folder>   -> qwen3vision-tiny.gguf, qwen3
 import sys, os, json, base64
 import numpy as np, gguf
 from qwen4_vision_ref import Tower, test_picture
-W, H, B, F, SIDE, OUT, P = 144, 2, 2, 168, 5, 48, 16
+W, H, B, F, SIDE, OUT, P = 144, 2, 2, 168, 5, 64, 16      # OUT: the width of qwen4exp-tiny*.gguf, so that one generator can have both
 rng = np.random.default_rng(20261222); out = sys.argv[1]; path = os.path.join(out, 'qwen3vision-tiny.gguf')
 w = gguf.GGUFWriter(path, 'clip'); w.add_name('tiny vision tower'); w.add_string('clip.projector_type', 'qwen3vl_merger'); w.add_bool('clip.has_vision_encoder', True); w.add_bool('clip.use_gelu', True)
 for k, v in dict(projection_dim=OUT, image_size=SIDE * P, patch_size=P, embedding_length=W, feed_forward_length=F, block_count=B, spatial_merge_size=2).items(): w.add_uint32('clip.vision.' + k, v)

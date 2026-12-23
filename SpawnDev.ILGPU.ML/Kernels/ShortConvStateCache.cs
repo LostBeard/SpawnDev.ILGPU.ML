@@ -108,6 +108,9 @@ public sealed class ShortConvStateCache : IDisposable
         StatePos = snap.StatePos;
     }
 
+    /// <summary>The state went on to <paramref name="position"/> without <see cref="Forward"/>: a recorded command plan ran the step (<see cref="WebGPUDecodeCapture"/>).</summary>
+    internal void MovedTo(int position) => StatePos = position;
+
     /// <summary>Drop all state so the next call to <see cref="Forward"/> starts a fresh sequence (zero-pad).
     /// Call when reusing the cache for a new, unrelated generation.</summary>
     public void Reset()

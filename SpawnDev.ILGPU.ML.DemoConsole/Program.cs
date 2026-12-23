@@ -218,6 +218,28 @@ if (args.Length >= 3 && args[0] == "GGUFVISION")
     return 0;
 }
 
+// Device memory of the vision tower for a picture of a given size: GGUFVISIONMEM <mmproj.gguf> <width> <height> [CUDA|OPENCL] [times] [model=<model.gguf>: beside this language model and its experts]
+// peak: the most the accelerator had allocated during the run, over what was there before it; kept: what is still there after the picture was disposed
+if (args.Length >= 4 && args[0] == "GGUFVISIONMEM")
+{
+    int width = int.Parse(args[2]), height = int.Parse(args[3]), times = args.Skip(4).Select(a => int.TryParse(a, out int n) ? n : 0).FirstOrDefault(n => n > 0, 3); string on = args.Skip(4).Any(a => a.Equals("OPENCL", StringComparison.OrdinalIgnoreCase)) ? "OpenCL" : "Cuda";
+    using var ctx = MLContext.Create().ToContext(); using var acc = ctx.Devices.First(d => d.AcceleratorType.ToString() == on).CreateAccelerator(ctx); using var file = File.OpenRead(args[1]); long Free() => acc.TryGetFreeMemory(out long f) ? f >> 20 : -1;
+    string? modelPath = args.FirstOrDefault(a => a.StartsWith("model="))?[6..]; Console.WriteLine($"# {acc.Name} ({on}), {acc.MemorySize >> 20} MB, {Free()} MB free before the load");
+    using var gen = modelPath == null ? null : await SpawnDev.ILGPU.ML.Pipelines.GgufGenerator.CreateAsync(acc, SpawnDev.ILGPU.ML.GGUF.GGUFSplitStream.OpenFile(modelPath), 4096, ownsStream: true, mmproj: file);
+    using var own = gen == null ? await SpawnDev.ILGPU.ML.Pipelines.Qwen3VisionEncoder.CreateAsync(acc, file) : null; var tower = gen?.Vision ?? own!; acc.Synchronize();
+    Console.WriteLine($"# loaded: {acc.AllocatedDeviceBytes >> 20} MB allocated, the tower {tower.DeviceBytes >> 20} MB, {Free()} MB free");
+    var rgb = new byte[3 * width * height]; new Random(1).NextBytes(rgb); var clock = new System.Diagnostics.Stopwatch();
+    for (int run = 0; run < times; run++)
+    {
+        long before = acc.AllocatedDeviceBytes, peak = before, least = Free(); bool done = false;
+        var watch = new Thread(() => { while (!Volatile.Read(ref done)) { peak = Math.Max(peak, acc.AllocatedDeviceBytes); Thread.Sleep(1); } }); watch.Start();
+        int tokens; double ms;
+        try { clock.Restart(); using var picture = await tower.EncodeAsync(rgb, width, height); ms = clock.Elapsed.TotalMilliseconds; tokens = picture.Tokens; } finally { Volatile.Write(ref done, true); watch.Join(); }
+        acc.Synchronize(); Console.WriteLine($"run {run}: {width} x {height} -> {tokens} tokens in {ms:F0} ms; peak +{(peak - before) >> 20} MB, kept {(acc.AllocatedDeviceBytes - before) >> 10} KB; {least} MB free before, {Free()} after");
+    }
+    return 0;
+}
+
 // One prefill pass of a GGUF from a path: the top log-probabilities of the last position in the format of tools/qwen4exp-ref/qwen4exp_ref.py, to compare the two.
 //   dotnet run --project SpawnDev.ILGPU.ML.DemoConsole -c Release -- GGUFTOP <model.gguf> <id,id,...|text:...> [CUDA|CPU] [top=20]
 if (args.Length >= 3 && args[0] == "GGUFTOP")
@@ -270,7 +292,7 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
     using var ctx = (args.Contains("moe") ? MLContext.Create().Profiling() : MLContext.Create()).ToContext();
     bool cuda = !(args.Length > 3 && args[3].Equals("CPU", StringComparison.OrdinalIgnoreCase));
     using Accelerator acc = cuda ? ctx.CreateCudaAccelerator(0) : MLContext.CreateCpuAccelerator(ctx);
-    var precision = args.Length > 4 && args[4] == "bf16" ? SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.BF16 : SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.F32;
+    var precision = (args.Length > 4 ? args[4] : "") switch { "bf16" => SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.BF16, "f16" => SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.F16, _ => SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.F32 };
     bool self = args.Contains("self");
     // logits of the last position only, as the chat consumers do: for every position they are 1 GB per 1,000 tokens with a 248,320-token vocabulary
     // (measured, 1,000 tokens: 2.7 GB of card memory for a prefill against 0.4 GB); the one-pass comparison (self) needs them all
@@ -1867,7 +1889,8 @@ AppDomain.CurrentDomain.UnhandledException += (_, e) =>
 
 try
 {
-    await ConsoleRunner.Run(args);
+    // a process that runs one test finds it by its name; listing every test first took about a second of each process in SpawnDev.ILGPU
+    await ConsoleRunner.Run(args, new UnitTestRunner(args.Length == 0));
 }
 catch (Exception ex)
 {

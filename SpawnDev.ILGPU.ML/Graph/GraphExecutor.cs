@@ -476,6 +476,10 @@ public class GraphExecutor : IDisposable
     /// runs: 0 for prefill, then prompt-length, then +1 per decoded token). All layers in a run share it.</summary>
     public int DecodePastLen { get; set; }
 
+    /// <summary>WebGL reads a 16-bit K/V store where it lies, like every other backend, instead of a packed fp32 copy of the whole history each token. Off: ILGPU's WebGL backend read such a store at wrong addresses in 2026-07.
+    /// GGUFDecodeKVCache_WebGL_ReadsSixteenBitStoresInPlace tells when that is over; the packed copy goes then.</summary>
+    internal static bool WebGLReadsStoreInPlace { get; set; }
+
     /// <summary>LFM2 (short-conv mixer) incremental-decode conv-state cache — the conv analogue of
     /// <see cref="DecodeKVCache"/>. When non-null, each ShortConv node (tagged with a "layer" attr) is run via
     /// the cache so decode-step conv sees the previous L-1 tokens' history (<see cref="DecodePastLen"/>&gt;0)
@@ -1356,8 +1360,20 @@ public class GraphExecutor : IDisposable
     /// </summary>
     public long ReleaseWorkingMemory()
     {
-        long freed = _pool.ReleaseFreeBuffers();               // submits (browser) / waits for (desktop) the pending work before it frees
-        freed += _registry?.Conv2D.ReleaseScratch() ?? 0;      // the Winograd / split-K scratch (12-12: SpawnGen releases its SD VAE executor after each decode)
+        if (SuppressDrains) return 0;                          // a capture window: nothing may be freed in it
+        _pool.DrainBeforeFree();                               // submits (browser) / waits for (desktop) the pending work: the pool does so only when it has something to free
+        long freed = _pool.ReleaseFreeBuffers();
+        freed += _registry?.ReleaseScratch() ?? 0;             // the kernels' own scratch (12-12: SpawnGen releases its SD VAE executor after each decode)
+        return freed + DropFold();                             // 12-23: a vision tower's resized position embedding, one copy for each size of picture
+    }
+
+    // The kept results of the nodes that do not depend on an input (see FoldInputIndependentNodes); the next forward records them again. Only when no launch reads them any more. No output shares their buffers (a Reshape hands on a
+    // tensor with one reader left, these never are) and no captured graph binds them (a capture runs every node). Returns the bytes freed.
+    private long DropFold()
+    {
+        long freed = 0;
+        if (_foldBuffers != null) foreach (var b in _foldBuffers) { freed += b.LengthInBytes; b.Dispose(); }
+        _foldBuffers = null; _foldTensors = null; _foldValues = null; _foldInterp = null; _foldReady = false;
         return freed;
     }
 
@@ -3680,8 +3696,7 @@ public class GraphExecutor : IDisposable
             if (_foldReady && foldSig != _foldInputSig)
             {
                 await _accelerator.SynchronizeAsync();
-                foreach (var b in _foldBuffers!) b.Dispose();
-                _foldBuffers = null; _foldTensors = null; _foldValues = null; _foldInterp = null; _foldReady = false;
+                DropFold();
             }
         }
         bool foldEligible = FoldInputIndependentNodes && _foldNode != null && !_foldDisabled
@@ -5336,7 +5351,7 @@ public class GraphExecutor : IDisposable
                     // EXCEPTION: WebGL's sub-word (bf16) kernel read of the large strided store mis-addresses
                     // (an ILGPU WebGL backend limitation — f32-strided + all other backends are byte-exact;
                     // surfaced to Geordi). WebGL+bf16 falls back to the repack (correct, just the old O(history)).
-                    bool stridedOk = _accelerator.AcceleratorType != AcceleratorType.WebGL
+                    bool stridedOk = _accelerator.AcceleratorType != AcceleratorType.WebGL || WebGLReadsStoreInPlace
                                      || DecodeKVCache.Precision == KVCachePrecision.F32;
                     if (stridedOk)
                     {
@@ -6225,9 +6240,8 @@ public class GraphExecutor : IDisposable
         // Nothing may read an executor after Dispose, so dropping these is safe.
         _cleanConstants = null;
         _baseTensors = null;
-        if (_foldBuffers != null) { foreach (var b in _foldBuffers) b.Dispose(); _foldBuffers = null; }
+        DropFold();
         if (_foldPendingBuffers != null) { foreach (var b in _foldPendingBuffers) b.Dispose(); _foldPendingBuffers = null; }
-        _foldTensors = null; _foldValues = null; _foldInterp = null; _foldReady = false;
         _captureRuntimeSeed = null;
         _readbackProbe = null;
         _readbackStable = null;

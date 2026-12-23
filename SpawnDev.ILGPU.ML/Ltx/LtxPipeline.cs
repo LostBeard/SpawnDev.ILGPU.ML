@@ -552,7 +552,7 @@ public sealed class LtxPipeline : IDisposable
         Report("denoise", 0, "loading the transformer");
         var lk = new LtxKernels(_acc);
         using var dw = await AcquireAsync(_paths.Dit, ct);
-        using var dit = new LtxDiT(_acc, new DiTKernels(_acc), dw.W);
+        using var dk = new DiTKernels(_acc); using var dit = new LtxDiT(_acc, dk, dw.W);
         Report("denoise", 0, $"running step 1 of {steps}");
         dit.SetGrid(Fz, h, w, (float)TemporalRatio / req.FrameRate, SpatialRatio, SpatialRatio);
         dit.SetContext(0, ctx, rows);
@@ -740,7 +740,7 @@ public sealed class LtxPipeline : IDisposable
         Report("denoise", 0, "loading the transformer");
         using var latOwned = lat;
         using var dw = await AcquireAsync(_paths.Dit, ct);
-        using var dit = new LtxDiT(_acc, new DiTKernels(_acc), dw.W);
+        using var dk = new DiTKernels(_acc); using var dit = new LtxDiT(_acc, dk, dw.W);
         Report("denoise", 0, $"running step 1 of {steps}");
         dit.SetPositions(coords);
         dit.SetContext(0, ctx, rows);

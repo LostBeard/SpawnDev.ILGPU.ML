@@ -60,7 +60,7 @@ public class OperatorRegistry : IDisposable
         "MaxPool", "MaxRoiPool", "MaxUnpool", "Mean", "MeanVarianceNormalization", "MelWeightMatrix", "Min", "Mish",
         "MoE", "Mod", "Mul", "Multinomial", "Neg", "NegativeLogLikelihoodLoss", "NonMaxSuppression", "NonZero", "Not",
         "OneHot", "Optional", "OptionalGetElement", "OptionalHasElement", "Or", "PRelu", "Pad", "Pow",
-        "QLinearConv", "QLinearMatMul", "QuantizeLinear", "RNN", "RandomNormal", "RandomNormalLike", "RandomUniform", "RandomUniformLike",
+        "QLinearConv", "QLinearMatMul", "QLinearAdd", "QLinearMul", "QLinearSigmoid", "QLinearLeakyRelu", "QLinearAveragePool", "QLinearGlobalAveragePool", "QLinearReduceMean", "QLinearSoftmax", "QLinearConcat", "QLinearWhere", "QuantizeLinear", "RNN", "RandomNormal", "RandomNormalLike", "RandomUniform", "RandomUniformLike",
         "Range", "Reciprocal", "ReduceL1", "ReduceL2", "ReduceLogSum", "ReduceLogSumExp", "ReduceMax", "ReduceMean",
         "RoPE", "ShortConv", "GatedDeltaNet", "HCExpand", "HCNorm", "HCGate", "HCMix", "HCCombine", "PLEEmbed", "PLEGate", "PLEConv", "BlockSelect", "PictureRows",
         // gradient ops emitted by the training autograd (Training/BackwardKernels.cs)
@@ -167,6 +167,8 @@ public class OperatorRegistry : IDisposable
     public Kernels.MissingElementWiseKernels MissingElementWise { get; }
     /// <summary>Widens NATIVE int8/uint8 quantized weights to fp32 at use (see <see cref="Kernels.IntConvertKernels"/>).</summary>
     public Kernels.IntConvertKernels IntConvert { get; }
+    /// <summary>QuantizeLinear and DequantizeLinear, with one scale, one an index of an axis or one a block.</summary>
+    public QuantizeLinearKernels QuantizeLinear { get; }
     /// <summary>Approach-(i) precision-aware op kernels (read+write low-p activations, no fp32 temp).
     /// Used by <see cref="IPrecisionAwareOperator"/> implementations under the F16 executor path.</summary>
     public Kernels.PrecisionAwareKernels PrecisionAware { get; }
@@ -222,6 +224,7 @@ public class OperatorRegistry : IDisposable
         Concat = new Kernels.ConcatKernel(accelerator);
         MissingElementWise = new Kernels.MissingElementWiseKernels(accelerator);
         IntConvert = new Kernels.IntConvertKernels(accelerator);
+        QuantizeLinear = new QuantizeLinearKernels(accelerator);
         PrecisionAware = new Kernels.PrecisionAwareKernels(accelerator);
 
         // Register built-in operators
@@ -461,7 +464,7 @@ public class OperatorRegistry : IDisposable
         Register(new GridSampleOperator(this)); Register(new Col2ImOperator(this));
         Register(new DeformConvOperator(this)); Register(new RoiAlignOperator(this));
         Register(new ConvIntegerOperator(this)); Register(new MatMulIntegerOperator(this)); Register(new MatMulIntegerToFloatOperator(this));
-        Register(new QLinearConvOperator(this)); Register(new QLinearMatMulOperator(this));
+        foreach (string op in Graph.QuantizedLowering.OpTypes) Register(new LoweredOperator(op));
         Register(new DFTOperatorImpl(this)); Register(new STFTOperatorImpl(this));
         Register(new MelWeightMatrixOperatorImpl(this));
         Register(new SequenceConstructOperator(this)); Register(new SequenceEmptyOperator(this));
@@ -562,6 +565,22 @@ public class OperatorRegistry : IDisposable
         // See OperatorRegistry.Dispose: these are dropped rather than disposed, because a GraphExecutor
         // unloads kernel modules that the registry's own kernels share.
         public void Dispose() { }
+    }
+
+    private int _scratchPins;
+    /// <summary>A captured graph binds the kernels' scratch from now on (+1) or no longer (-1).</summary>
+    internal void PinScratch(int by) => Interlocked.Add(ref _scratchPins, by);
+    /// <summary>Whether a captured graph binds the kernels' scratch.</summary>
+    internal bool ScratchPinned => Volatile.Read(ref _scratchPins) > 0;
+
+    /// <summary>Frees the scratch the kernels keep between runs and allocate again when they need it: Winograd and split-K, channels-last copies, split keys and values, attention's partial results, the packed activations of quantized products. Only when every
+    /// launch issued so far has finished. While a captured graph exists (<see cref="PinScratch"/>) nothing is freed: it replays its launches with these buffers. Returns the bytes freed.</summary>
+    internal long ReleaseScratch()
+    {
+        if (ScratchPinned) return 0;
+        long freed = Conv2D.ReleaseScratch() + ConvGemm.ReleaseScratch() + FusedAttention.ReleaseScratch() + FusedDequant.ReleaseScratch();
+        foreach (var op in _ops.Values) freed += op switch { FusedAttentionOperator attention => attention.ReleaseScratch(), FusedLinearOperator linear => linear.ReleaseScratch(), _ => 0 };
+        return freed;
     }
 
     public void Dispose()

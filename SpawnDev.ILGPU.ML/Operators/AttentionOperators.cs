@@ -213,14 +213,17 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisp
         bool seqMajorKV = ctx.GetInt("seq_major_kv", 0) == 1;
 
         // DECODE KV-cache path: K/V are the cache's [kvHeads, maxSeq, hd] store, read DIRECTLY in their native
-        // type (bf16 / f32) with the store's per-head row pitch as the stride — NO per-token repack + bf16→f32
+        // type (bf16 / fp16 / f32) with the store's per-head row pitch as the stride — NO per-token repack + bf16→f32
         // widen. Signalled by kv_seq_len (the LIVE history length, since the store buffer is maxSeq-padded so
         // seqKV-from-ElementCount would over-read into padding). Dispatch on the store's DType.
         int kvSeqLen = ctx.GetInt("kv_seq_len", 0);
         if (kvSeqLen > 0)
         {
             int kvRowStride = k.Shape[^2] * k.Shape[^1]; // maxSeq * hd — the store's per-head element pitch
-            if (LowPWeightDispatch.IsLowP(k))
+            if (k.DType == TensorDataType.Float16)
+                reg.FusedAttention.ForwardStrided(q.Data, k.HalfData, v.HalfData, ctx.Outputs[0].Data,
+                    nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize);
+            else if (LowPWeightDispatch.IsLowP(k))
                 reg.FusedAttention.ForwardStrided(q.Data, k.AsView<BFloat16>(), v.AsView<BFloat16>(), ctx.Outputs[0].Data,
                     nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize);
             else
@@ -269,6 +272,11 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisp
         bool groupedOk = GroupedOnWasm || reg.Accelerator.AcceleratorType != AcceleratorType.Wasm;
         if (UseTiledFlash && groupedOk && !causal && effWindow == int.MaxValue && kvOffset == 0 && sinkCount == 0 && nHeads == kvHeads && !seqMajor && !seqMajorQ && !seqMajorKV
             && (_dit ??= new Trellis2.DiTKernels(reg.Accelerator)).TryAttentionHeadMajor(q.Data, k.Data, v.Data, ctx.Outputs[0].Data, nHeads, seqQ, seqKV, headDim, scale))
+            return;
+
+        // The same in seq-major layout (the vision tower of Qwen3-VL and Qwen4, 12-22): on CUDA's tensor cores where they have a kernel for the head width; elsewhere FusedAttentionKernel has it.
+        if (UseTiledFlash && !causal && effWindow == int.MaxValue && kvOffset == 0 && sinkCount == 0 && nHeads == kvHeads && seqMajor && seqMajorQ && seqMajorKV
+            && (_dit ??= new Trellis2.DiTKernels(reg.Accelerator)).TryAttentionSeqMajor(q.Data, k.Data, v.Data, ctx.Outputs[0].Data, nHeads, seqQ, seqKV, headDim, scale))
             return;
 
         // Plain attention at another head width, with enough pairs, as GEMMs (Kernels.GemmAttention, 12-12): an SD 1.5 VAE decoder's 9,216-token, 512-wide
@@ -449,9 +457,13 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisp
         dst[idx] = part == 0 ? w0[src] : part == 1 ? w1[src] : w2[src];
     }
 
-    /// <summary>Frees the packed projection weights.</summary>
+    /// <summary>Frees what the tiled and tensor-core kernels keep between runs (<see cref="Trellis2.DiTKernels.ReleaseScratch"/>).</summary>
+    internal long ReleaseScratch() => _dit?.ReleaseScratch() ?? 0;
+
+    /// <summary>Frees the packed projection weights and the kernels' buffers.</summary>
     public void Dispose()
     {
+        _dit?.Dispose(); _dit = null;
         foreach (var b in _packedWeights.Values) { try { b.Dispose(); } catch { } }
         _packedWeights.Clear();
     }

@@ -168,10 +168,10 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
-    /// The SD 1.x head widths (40 / 80 / 160) on the tensor cores at fp32 accuracy (Trellis2.MmaAttentionWidths, 12-08): DiTKernels.TryAttentionHeadMajor
+    /// The head widths 40 / 64 / 72 / 80 / 160 on the tensor cores at fp32 accuracy (Trellis2.MmaAttentionWidths, 12-08; 64 and 72 12-22): DiTKernels.TryAttentionHeadMajor
     /// against a float64 oracle, the sm_80 kernels (m16n8k16 with an m16n8k8 tail at 40) and the Turing ones (m16n8k8 only, forced on an sm_80+ card so
     /// their arithmetic is gated where no RTX 20 card is). Shapes cross both tiles (128 queries, 32 keys) with ragged ends, self- and cross-shaped, an
-    /// explicit scale, and keys with a large common part (what the centring is for; 600 keys: more than its 256-key sample). The portable fp32 flash kernel (the tensor cores off) is the
+    /// explicit scale, and keys with a large common part (what the centring is for; 600 keys: more than its 256-key sample). The portable fp32 flash kernel (the tensor cores off; FusedAttentionKernel at 72, where there is none) is the
     /// control: the tensor-core error must be no worse than twice it. The forced Turing run must load no sm_80-only kernel. CUDA sm_75+.
     /// </summary>
     [TestMethod]
@@ -179,8 +179,9 @@ public abstract partial class MLTestBase
     {
         if (!SpawnDev.ILGPU.ML.Kernels.CudaCaps.TuringTensorCores(accelerator)) throw new UnsupportedTestException("CUDA sm_75+ tensor cores");
         var notes = new List<string>();
-        var cases = new (int H, int Sq, int Sk, int D, float Scale)[] { (2, 150, 150, 40, 0f), (3, 137, 70, 80, 0f), (2, 129, 161, 160, 0.05f), (1, 33, 9, 40, 1f), (1, 40, 600, 80, 0f), (3, 150, 150, 80, -1f) };   // 600 keys: past the centring mean's 256-key sample; scale -1: the last head 256x quieter (per-head scales)
-        bool saved = Trellis2.DiTKernels.ForceSm75WidthKernels;
+        var cases = new (int H, int Sq, int Sk, int D, float Scale)[] { (2, 150, 150, 40, 0f), (3, 137, 70, 80, 0f), (2, 129, 161, 160, 0.05f), (1, 33, 9, 40, 1f), (1, 40, 600, 80, 0f), (3, 150, 150, 80, -1f),
+            (2, 150, 150, 72, 0f), (1, 40, 600, 72, 0.05f), (3, 137, 70, 72, -1f), (2, 129, 161, 64, 0f), (1, 33, 9, 64, 1f), (3, 150, 150, 64, -1f) };   // 600 keys: past the centring mean's 256-key sample; scale -1: the last head 256x quieter (per-head scales)
+        bool saved = Trellis2.DiTKernels.ForceSm75WidthKernels, saved64 = Trellis2.DiTKernels.TensorCoreWidth64; using var _any = Width64AtAnyLength();
         try
         {
             foreach (var (H, Sq, Sk, D, scaleIn) in cases)
@@ -218,8 +219,14 @@ public abstract partial class MLTestBase
                 {
                     Trellis2.DiTKernels.ForceSm75WidthKernels = sm75;
                     var dit = new Trellis2.DiTKernels(accelerator) { WidthTensorCoreAttention = tensorCores };
-                    ob.MemSetToZero();
-                    if (!dit.TryAttentionHeadMajor(qb.View, kb.View, vb.View, ob.View, H, Sq, Sk, D, scale)) throw new Exception($"D={D}: TryAttentionHeadMajor declined");
+                    ob.MemSetToZero(); Trellis2.DiTKernels.TensorCoreWidth64 = tensorCores;
+                    if (!tensorCores && D == 72)
+                    {
+                        using var fa = new Kernels.FusedAttentionKernel(accelerator);
+                        fa.ForwardStrided<float>(qb.View, kb.View, vb.View, ob.View, H, H, Sq, Sk, D, false, int.MaxValue, 0, scale, Sk * D, null, 0, false, false, false);
+                        await accelerator.SynchronizeAsync();
+                    }
+                    else if (!dit.TryAttentionHeadMajor(qb.View, kb.View, vb.View, ob.View, H, Sq, Sk, D, scale)) throw new Exception($"D={D}: TryAttentionHeadMajor declined");
                     // the Turing path must not LOAD any sm_80 kernel: this card's JIT accepts their PTX, an RTX 20 card's does not (Lore 12-08, local.13:
                     // SplitPairs' cvt.rn.f16x2.f32 failed at the first SD attention on a 2060)
                     if (tensorCores && sm75 && dit.LoadedSm80ExactKernels) throw new Exception($"D={D}: the sm_75 path loaded an sm_80-only kernel");
@@ -239,7 +246,7 @@ public abstract partial class MLTestBase
                 if (eSm80 > tol || eSm75 > tol) throw new Exception($"D={D}: tensor-core error over {tol:E2}. " + string.Join("; ", notes));
             }
         }
-        finally { Trellis2.DiTKernels.ForceSm75WidthKernels = saved; }
+        finally { Trellis2.DiTKernels.ForceSm75WidthKernels = saved; Trellis2.DiTKernels.TensorCoreWidth64 = saved64; }
         Console.WriteLine("[WidthTC] " + string.Join("; ", notes));
         return string.Join("; ", notes);
     });

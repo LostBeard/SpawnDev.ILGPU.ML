@@ -113,7 +113,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
             var (ratio, _) = GGUFGraphBuilder.SparseBlocks(model, l);
             if (ratio > 0) bytes += 4 * SparseAttentionKernels.StoreLength(Math.Max(1, contextTokens / ratio), (int)model.GetMetadataInt($"{model.Architecture}.attention.indexer.key_length"));
         }
-        if (kv == KVCachePrecision.BF16) kvBytes += widest;                                  // the store's conversion scratch
+        if (kv != KVCachePrecision.F32) kvBytes += widest;                                  // the store's conversion scratch
         bytes += kvBytes;
         foreach (var n in graph.Nodes.Where(n => n.OpType == "GatedDeltaNet"))
         {

@@ -539,5 +539,6 @@ public sealed class Da3Mono : IDisposable
         foreach (var r in _retired) r.Dispose();
         _zeroBias?.Dispose();
         _w.Dispose();
+        _dk.Dispose();
     }
 }

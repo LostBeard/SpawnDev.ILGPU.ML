@@ -167,6 +167,13 @@ public sealed class RecurrentStateCache : IDisposable
     /// <summary>Record the cursor the state now describes (a block without a history still advances it).</summary>
     public void Advance(int pastLen, int seq) => StatePos = pastLen + seq;
 
+    /// <summary>The state went on to <paramref name="position"/> without an operator having run: a recorded command plan ran the step (<see cref="WebGPUDecodeCapture"/>).</summary>
+    internal void MovedTo(int position) => StatePos = position;
+
+    /// <summary>Whether a step of one token does the same work at every cursor, so that one recorded step can stand for all later ones: true for Gated DeltaNet blocks. A sparse-attention block closes a block of keys every few
+    /// tokens only, and the hash of a PLE block is worked out on the host.</summary>
+    internal bool EveryStepIsAlike => _blockKeys.Count == 0 && _hist.Keys.All(k => k.Slot == SlotGdnConv);
+
     /// <summary>A step failed half way: the state describes no cursor any more, so nothing can continue from it until <see cref="Reset"/>.</summary>
     internal void Invalidate() => StatePos = -1;
 

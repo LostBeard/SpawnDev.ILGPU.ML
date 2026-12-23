@@ -257,5 +257,6 @@ public sealed class ZImageTransformer : IDisposable, IDeviceSized
         foreach (var b in _owned) b.Dispose();
         _owned.Clear();
         _w.Dispose();
+        _k.Dispose();
     }
 }

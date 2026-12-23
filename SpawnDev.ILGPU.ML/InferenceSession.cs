@@ -3370,40 +3370,46 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     }
 
     /// <summary>
-    /// Release the activation arena of every executor this session owns (main and per-shape) and
-    /// return the bytes freed. Weights stay resident; the next run re-allocates its intermediates. For
-    /// a model that is done for now but should not be unloaded - a depth model whose pose passes are
-    /// finished while training starts on the same GPU - this is the difference between 3.9 GB and 0
-    /// left behind (MEASURED 2026-09-23, DAv3 multi-view N=6, see <see cref="GraphExecutor.ReleaseWorkingMemory"/>).
-    /// </summary>
-    /// <summary>
     /// Pins every pool this session's executors draw from (<see cref="BufferPool.Pin"/>) until the returned handle
     /// is disposed. A captured graph (CUDA graph, WebGPU plan) holds this for its whole life: it replays the
     /// intermediates it was recorded with, which sit in these pools' free buckets between replays, so neither
-    /// <see cref="ReleaseWorkingMemory"/> nor a memory-pressure reclaim from another model may free them.
+    /// <see cref="ReleaseWorkingMemory"/> nor a memory-pressure reclaim from another model may free them. The same
+    /// goes for the scratch of the kernels (<see cref="OperatorRegistry.PinScratch"/>).
     /// </summary>
     internal IDisposable PinPools()
     {
         var pools = new HashSet<BufferPool> { _executor.Pool, _pool };
         foreach (var exec in _shapeExecutors.Values) pools.Add(exec.Pool);
         foreach (var p in pools) p.Pin();
-        return new PoolPins(pools);
+        _registry.PinScratch(+1);
+        return new PoolPins(pools, _registry);
     }
 
-    private sealed class PoolPins(HashSet<BufferPool> pools) : IDisposable
+    private sealed class PoolPins(HashSet<BufferPool> pools, OperatorRegistry registry) : IDisposable
     {
         private int _disposed;
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             foreach (var p in pools) p.Unpin();
+            registry.PinScratch(-1);
         }
     }
 
+    /// <summary>
+    /// Release the activation arena of every executor this session owns (main and per-shape) and
+    /// return the bytes freed. Weights stay resident; the next run re-allocates its intermediates. For
+    /// a model that is done for now but should not be unloaded - a depth model whose pose passes are
+    /// finished while training starts on the same GPU - this is the difference between 3.9 GB and 0
+    /// left behind (MEASURED 2026-09-23, DAv3 multi-view N=6, see <see cref="GraphExecutor.ReleaseWorkingMemory"/>).
+    /// The scratch the kernels keep goes too (12-12: a once-a-prompt SD VAE decoder kept its Winograd scratch, beside a ~6 GB pool, on a full 12 GB card; 12-22: attention's split keys and values).
+    /// What a captured graph replays with stays (<see cref="PinPools"/>).
+    /// </summary>
     public long ReleaseWorkingMemory()
     {
-        long freed = ReleaseRetiredScratch();
-        freed += _registry.Conv2D.ReleaseScratch();   // Winograd / split-K scratch (12-12: a once-a-prompt SD VAE decoder kept it, beside a ~6 GB pool, on a full 12 GB card)
+        if (GraphExecutor.SuppressDrains) return 0;            // a capture window: nothing may be freed in it
+        _pool.DrainBeforeFree();
+        long freed = _registry.ScratchPinned ? 0 : ReleaseRetiredScratch();
         freed += _executor.ReleaseWorkingMemory();
         foreach (var exec in _shapeExecutors.Values) freed += exec.ReleaseWorkingMemory();
         freed += _pool.ReleaseFreeBuffers();
@@ -3616,6 +3622,17 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         if (p < 0) throw new ArgumentOutOfRangeException(nameof(p));
         DecodePastLen = p;
     }
+
+    /// <summary>A recorded command plan ran the decode step at <paramref name="pastLen"/> (<see cref="WebGPUDecodeCapture"/>): the cursor and the states that describe one cursor only go on by a token. The states' operators do not run
+    /// in a replay; left behind, the next chat turn could not go on from them and read its whole prompt again.</summary>
+    internal void DecodeStepReplayed(int pastLen)
+    {
+        SetGGUFDecodePastLen(pastLen + 1);
+        _convStateCache?.MovedTo(pastLen + 1); _recurrentState?.MovedTo(pastLen + 1);
+    }
+
+    /// <summary>What the pictures in the context add to the index of the token at <paramref name="at"/> to give its rotary position; 0 without pictures, null inside one.</summary>
+    internal int? RotaryShift(int at) => _registry.Pictures is { Pictures.Count: > 0 } p ? p.Shift(at, 1) : 0;
 
     /// <summary>Detach the KV-cache: clears the session's reference and resets the cursor. Call before
     /// disposing the cache so the session never holds a dangling reference to freed GPU buffers.</summary>
