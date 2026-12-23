@@ -70,6 +70,8 @@ Decided (Tuvok, 2026-12-23): uploads through a ring of mapped buffers; the pool 
 
    Agreed with Data (SpawnJS is Data's): an overload that gives shared memory on request, branch `lore/shared-range-reads` of SpawnJS, waiting for review. Through
    `ReadRangesAsync` itself, before / shared: 40 ranges 11.3 to 13.6 / 4.7 to 5.4 ms, 5 ranges 1.9 / 1.4: a call costs about 0.7 ms by itself, so ranges of several blocks in one call pay.
+   A call costs about 0.6 ms whatever its size, so a block's experts come in one: `ReadRangesAsync(offsets, counts)`, ranges with a size each from any file of a split model in one array (one reader over all files; it closes
+   when one of them is deleted). A token's worth, 40 blocks with 60 experts of three tensors, block after block: three calls a block 86.1 ms, one call 74.6 ms (file cache, before the shared-memory branch).
 2. Overlapping calls and arrays that stay as they are: DONE, `OpfsModelCache_RangeReads_OverlapAndStayAsTheyAre` (WebGPU and Wasm lanes).
 3. The full model through OpenCL: RUNS on the RTX 2060 (2026-12-23), UD-Q4_K_XL, 180 of 183 of llama.cpp's tokens and 173 of 174 where its lead is 0.5 or more, the same as CUDA. With a pool of 3,000 MB (NVIDIA's OpenCL takes 3.2 GB at
    most in one buffer) 83 to 97 ms a token, CUDA with the same pool 57 to 64. The RX 590's PC has 16 GB of RAM: the full model cannot run there.

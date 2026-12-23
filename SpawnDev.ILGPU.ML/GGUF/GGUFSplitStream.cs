@@ -169,6 +169,21 @@ public class GGUFSplitStream : Stream
             return await file.ReadRangesAsync(inFile, count, cancellationToken).ConfigureAwait(false);
         }
 
+        private Hub.OpfsRangeGroup? _group; private bool _grouped;
+
+        /// <summary>Ranges of any of the model's files in one array, in the order given: one reader over all files, so nothing is put together afterwards. Null when a file is not in the browser's cache, or was closed for a delete.</summary>
+        public async Task<Uint8Array?> ReadRangesAsync(long[] offsets, int[] counts, CancellationToken cancellationToken = default)
+        {
+            if (!_grouped) { _grouped = true; _group = Hub.OpfsRangeGroup.Over(Parts); }
+            return _group == null ? null : await _group.ReadRangesAsync(offsets, counts, cancellationToken).ConfigureAwait(false);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _group != null) _ = _group.CloseAsync();
+            base.Dispose(disposing);
+        }
+
         public bool CanReadSync => Parts.All(p => ((IJSReadStream)p).CanReadSync);
 
         public async Task<Uint8Array> ReadUint8ArrayAsync(int count, CancellationToken cancellationToken = default)
