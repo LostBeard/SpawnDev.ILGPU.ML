@@ -40,8 +40,9 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
 
     /// <summary>The router's top-k is read back and picks the expert slices every following dispatch binds: a recorded plan would replay the
     /// recorded token's experts for every later token. Measured without the refusal (12-21, this readback allocated per call): a CUDA capture crashes the
-    /// process (0xC0000005), a WebGPU replay fails with a GPU validation error.</summary>
-    public bool DispatchDependsOnData => true;
+    /// process (0xC0000005), a WebGPU replay fails with a GPU validation error. Not when the device chooses and the step runs ahead (<see cref="ExpertRouting.Ahead"/>): then every token has the same
+    /// launches with the same bindings, or the step throws.</summary>
+    public bool DispatchDependsOnData => reg.Routing is not { Ahead: true };
 
     public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
     {
@@ -103,12 +104,13 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
     // Synchronous path (CPU/CUDA/OpenCL): sync GPU->CPU readback of the tiny router logits.
     public void Execute(OnnxOpContext ctx)
     {
+        if (reg.Experts?.FromFile == true) throw new NotSupportedException("MoE: the experts are read from the model's file when they are needed, which only an asynchronous run can wait for (RunAsync)");
         var d = ReadDims(ctx);
         var logits = BuildLogits(ctx, d);
         var host = new float[d.T * d.NExpert];
         CopyLogitsToReadback(logits, host.Length).View.SubView(0, host.Length).CopyToCPU(host);
         ctx.Pool.Return(logits);
-        RunExperts(ctx, d, host);
+        RunExpertsAsync(ctx, d, host).GetAwaiter().GetResult();                     // waits for nothing but experts in the file, so it is done when it returns
     }
 
     // Async path (GraphExecutor.RunAsync, browser-safe): the router-logits readback uses CopyToHostAsync,
@@ -117,21 +119,22 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
     {
         var d = ReadDims(ctx);
         var logits = BuildLogits(ctx, d);
+        if (await RunRoutedAsync(ctx, d, logits).ConfigureAwait(false)) return;
         int count = d.T * d.NExpert;
         var read = CopyLogitsToReadback(logits, count);
         ExpertStore.Mark?.Invoke("read", -1);
         var host = await read.CopyToHostAsync<float>(0, count).ConfigureAwait(false);
         ExpertStore.Mark?.Invoke("routed", -1);
         ctx.Pool.Return(logits);
-        RunExperts(ctx, d, host);
+        await RunExpertsAsync(ctx, d, host).ConfigureAwait(false);
     }
 
     /// <summary>
     /// Host: top-k + softmax-over-selected for every token, then the (token, expert) pairs sorted by expert. Device: each expert runs ONCE, on all rows
     /// that picked it (a prompt's 2,048 tokens x 8 picks are ~230 expert runs a block instead of 16,384), and one kernel adds a batch's rows into the
-    /// output with their weights. No readback here: the routing is on the host already.
+    /// output with their weights. No readback here: the routing is on the host already. It waits only for experts that are read from the model's file.
     /// </summary>
-    private void RunExperts(OnnxOpContext ctx, in Dims d, float[] logitsHost)
+    private async Task RunExpertsAsync(OnnxOpContext ctx, Dims d, float[] logitsHost)
     {
         int T = d.T, k = d.TopK, nEmbd = d.NEmbd, nFf = d.NFf, pairs = T * k;
         var sel = new int[pairs]; var w = new float[pairs];
@@ -144,7 +147,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         }
 
         Trace?.Invoke(ctx.InputNames[1], ctx.Inputs[0].Data, T, nEmbd, sel);
-        if (T <= FewTokens && RunFewTokens(ctx, d, sel, w)) return;
+        if (T <= FewTokens && await RunFewTokensAsync(ctx, d, sel, w).ConfigureAwait(false)) return;
         reg.ElementWise.Fill(ctx.Outputs[0].Data, T * nEmbd, 0f);
 
         // expert e's rows are first[e] .. first[e + 1], in token order
@@ -155,7 +158,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         // Experts that are not all on the device: a batch may need at most as many of them as the store has slots.
         var store = StoreOf(ctx, out int block);
         if (block == 0) store!.NextToken(T);
-        int maxExperts = store?.Slots ?? d.NExpert;
+        int maxExperts = store?.SlotsFor(block) ?? d.NExpert;
 
         // batches of whole experts (an expert has at most T rows, so it always fits)
         int maxRows = Math.Max(T, Math.Min(pairs, BatchRows)), batchRows = 0;
@@ -239,7 +242,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
                 {
                     int n = 0;
                     for (int e = from; e < to; e++) if (first[e + 1] > first[e]) resident[n++] = e;
-                    if (walk) store.PromptBatch(taken += n); else store.EnsureResident(block, resident.AsSpan(0, n));
+                    if (walk) await store.PromptBatchAsync(taken += n).ConfigureAwait(false); else await store.EnsureResidentAsync(block, resident.AsMemory(0, n)).ConfigureAwait(false);
                 }
                 if (xRows != null) reg.Gather.GatherAxis0Float(x, planView.SubView(row0, rows), xRows.Data, rows, nEmbd, T);
                 ArrayView1D<int, Stride1D.Dense> tilePlan = default;
@@ -290,7 +293,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
     }
 
     /// <summary>The bytes of expert input <paramref name="input"/>: the store's pool, or the whole resident tensor.</summary>
-    private static ArrayView1D<byte, Stride1D.Dense> ExpertBytes(OnnxOpContext ctx, ExpertStore? store, int input) => store != null ? store.Pool : ctx.QuantizedWeights![ctx.InputNames[input]];
+    private static ArrayView1D<byte, Stride1D.Dense> ExpertBytes(OnnxOpContext ctx, ExpertStore? store, int input) => store != null ? store.PoolOf(ctx.InputNames[input]) : ctx.QuantizedWeights![ctx.InputNames[input]];
 
     /// <summary>
     /// The rows a tile of FusedDequantMatMul.ForwardExpertRows holds when all three expert tensors can go through it (all quantized, all in the store or all
@@ -356,11 +359,11 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
 
     private static readonly int[] ExpertBiases = { 4, 6, 8 };
 
-    /// <summary>How the last step's experts ran: "one-launch" (<see cref="FusedDequantMatMul.ExpertsGateUp"/>), "expert-rows" (<see cref="FusedDequantMatMul.ForwardExpertRows"/>) or "per-expert".
+    /// <summary>How the last step's experts ran: "one-launch" (<see cref="FusedDequantMatMul.ExpertsGateUp"/>), "expert-rows" (<see cref="FusedDequantMatMul.ForwardExpertRows"/>), "routed" (<see cref="RunRoutedAsync"/>) or "per-expert".
     /// Tests check their route was taken.</summary>
     internal string LastRoute { get; private set; } = "";
 
-    /// <summary>The most tokens whose experts run as pairs of a token and an expert (<see cref="RunFewTokens"/>); more are a prompt, multiplied expert by expert. Env GGUF_MOE_FEW_TOKENS.</summary>
+    /// <summary>The most tokens whose experts run as pairs of a token and an expert (<see cref="RunFewTokensAsync"/>); more are a prompt, multiplied expert by expert. Env GGUF_MOE_FEW_TOKENS.</summary>
     public static int FewTokens = int.TryParse(Environment.GetEnvironmentVariable("GGUF_MOE_FEW_TOKENS"), out int few) ? few : 8;
 
     /// <summary>
@@ -368,15 +371,14 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
     /// <see cref="FusedDequantMatMul.SupportsExperts"/> takes and have no biases. Every token's output has the bits it has when the token runs alone. False: nothing was run, the caller takes
     /// the general path.
     /// </summary>
-    private bool RunFewTokens(OnnxOpContext ctx, in Dims d, int[] sel, float[] w)
+    private async Task<bool> RunFewTokensAsync(OnnxOpContext ctx, Dims d, int[] sel, float[] w)
     {
         LastRoute = "per-expert";
         int T = d.T, E = d.TopK, pairs = T * E, nEmbd = d.NEmbd, nFf = d.NFf;
-        foreach (int bias in ExpertBiases) if (bias < ctx.Inputs.Length && ctx.Inputs[bias] != null) return false;
-        if (!ExpertType(ctx, 3, out var type) || !ExpertType(ctx, 5, out var upType) || !ExpertType(ctx, 7, out var downType) || upType != type
-            || !reg.FusedDequant.SupportsExperts(type, downType, nEmbd, nFf)) return false;
+        if (!TensorsForPairs(ctx, d, out var tensors)) return false;
+        var (store, block, type, downType, gate, up, down) = tensors;
+        long gateStep = GGMLTypes.TypeSize(type, (long)nEmbd * nFf), downStep = GGMLTypes.TypeSize(downType, (long)nEmbd * nFf);
         var x = ctx.Inputs[0].Data.SubView(0, (long)T * nEmbd);
-        if (!Aligned16(x)) return false;
 
         // The pairs sorted by expert: pairs of one expert run next to each other. And every expert once, with the number of tokens that picked it.
         int[] byExpert = new int[pairs], expertOf = new int[pairs], experts = new int[pairs], uses = new int[pairs];
@@ -390,31 +392,17 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
             uses[distinct - 1]++; expertOf[i] = distinct - 1; byExpert[j] = i;
         }
 
-        var store = StoreOf(ctx, out int block);
-        // gate, up and down: the view a kernel binds and the bytes from one expert to the next (in the store every expert has its own place)
-        ArrayView1D<byte, Stride1D.Dense> gate, up, down;
-        long gateStep = GGMLTypes.TypeSize(type, (long)nEmbd * nFf), downStep = GGMLTypes.TypeSize(downType, (long)nEmbd * nFf);
-        if (store != null)
-        {
-            foreach (int input in ExpertStore.ExpertInputs) if (!store.Contains(ctx.InputNames[input])) return false;      // one of the three resident: general path
-            if (distinct > store.Slots) return false;                                                                      // not all at once: general path, in batches
-            gate = up = down = store.Pool;
-        }
-        else
-        {
-            gate = ctx.QuantizedWeights![ctx.InputNames[3]]; up = ctx.QuantizedWeights[ctx.InputNames[5]]; down = ctx.QuantizedWeights[ctx.InputNames[7]];
-            if (gateStep % FusedDequantMatMul.ExpertUnit != 0 || downStep % FusedDequantMatMul.ExpertUnit != 0 || !Aligned16(up) || !Aligned16(down)) return false;
-        }
-        if (!Aligned16(gate)) return false;
+        if (store != null && distinct > store.SlotsFor(block)) return false;                                                         // not all at once: general path, in batches
 
-        bool beside = false, walk = false; ReadOnlySpan<bool> missed = default;
+        bool beside = false, walk = false; bool[] missed = Array.Empty<bool>();
         if (store != null)
         {
             if (block == 0) store.NextToken(T);
             // the short last part of a prompt whose parts take turns: its uploads belong to the walk through the blocks
             walk = store.PartsTakeTurns && store.BeginPrompt(block, experts.AsSpan(0, distinct), uses.AsSpan(0, distinct), T);
-            if (walk) store.PromptBatch(distinct);
-            else beside = store.TryAdmitBeside(block, experts.AsSpan(0, distinct), ctx.InputNames[7], out missed, uses.AsSpan(0, distinct), T);
+            if (walk) await store.PromptBatchAsync(distinct).ConfigureAwait(false);
+            else if (store.FromFile) await store.EnsureResidentAsync(block, experts.AsMemory(0, distinct), uses.AsMemory(0, distinct), T).ConfigureAwait(false);
+            else if (beside = store.TryAdmitBeside(block, experts.AsSpan(0, distinct), ctx.InputNames[7], out var late0, uses.AsSpan(0, distinct), T)) missed = late0.ToArray();
         }
         // Experts still on their way: gate and up run first for the pairs whose expert is there, then for the others, which have the rows of act behind them. Each of the two launches has
         // a plan of its own. Down is one launch, and its plan has a token's experts in the order of sel, so the sum has the same bits either way.
@@ -449,6 +437,73 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         }
         finally { ctx.Pool.Return(act); }
         LastRoute = "one-launch";
+        return true;
+    }
+
+    /// <summary>The experts of a step that runs as pairs of a token and an expert: the views the kernels bind (the store's pool three times, or three resident tensors) and their types.</summary>
+    private readonly record struct PairTensors(ExpertStore? Store, int Block, GGMLType GateUp, GGMLType DownType, ArrayView1D<byte, Stride1D.Dense> Gate, ArrayView1D<byte, Stride1D.Dense> Up,
+        ArrayView1D<byte, Stride1D.Dense> Down);
+
+    /// <summary>False when this node's experts cannot run as pairs: biases, a type <see cref="FusedDequantMatMul.SupportsExperts"/> does not take, only some of the three in the store, or a view that
+    /// does not begin at a multiple of 16 bytes.</summary>
+    private bool TensorsForPairs(OnnxOpContext ctx, in Dims d, out PairTensors tensors)
+    {
+        tensors = default;
+        foreach (int bias in ExpertBiases) if (bias < ctx.Inputs.Length && ctx.Inputs[bias] != null) return false;
+        if (!ExpertType(ctx, 3, out var type) || !ExpertType(ctx, 5, out var upType) || !ExpertType(ctx, 7, out var downType) || upType != type
+            || !reg.FusedDequant.SupportsExperts(type, downType, d.NEmbd, d.NFf) || !Aligned16(ctx.Inputs[0].Data)) return false;
+        var store = StoreOf(ctx, out int block);
+        ArrayView1D<byte, Stride1D.Dense> gate, up, down;
+        if (store != null)
+        {
+            foreach (int input in ExpertStore.ExpertInputs) if (!store.Contains(ctx.InputNames[input])) return false;      // one of the three resident: general path
+            gate = up = down = store.PoolOf(ctx.InputNames[3]);
+        }
+        else
+        {
+            gate = ctx.QuantizedWeights![ctx.InputNames[3]]; up = ctx.QuantizedWeights[ctx.InputNames[5]]; down = ctx.QuantizedWeights[ctx.InputNames[7]];
+            long elements = (long)d.NEmbd * d.NFf;
+            if (GGMLTypes.TypeSize(type, elements) % FusedDequantMatMul.ExpertUnit != 0 || GGMLTypes.TypeSize(downType, elements) % FusedDequantMatMul.ExpertUnit != 0 || !Aligned16(up) || !Aligned16(down)) return false;
+        }
+        if (!Aligned16(gate)) return false;
+        tensors = new(store, block, type, downType, gate, up, down);
+        return true;
+    }
+
+    /// <summary>
+    /// A decode step whose experts are chosen on the device (<see cref="ExpertRouting"/>), with the launches of <see cref="RunFewTokensAsync"/>. With <see cref="ExpertRouting.Ahead"/> nothing is read:
+    /// the caller settles the step. Otherwise this block asks what it chose, and an expert that was missing is brought before the products run. False: nothing but the logits was computed.
+    /// </summary>
+    private async Task<bool> RunRoutedAsync(OnnxOpContext ctx, Dims d, Tensor logits)
+    {
+        if (reg.Routing is not { } routing) return false;
+        int T = d.T, E = d.TopK, pairs = T * E, block = -1; PairTensors e = default;
+        bool can = T <= Math.Min(FewTokens, routing.Tokens) && d.NExpert == routing.Experts && E == routing.TopK && Trace == null && routing.TryGetBlock(ctx.InputNames[3], out block)
+            && TensorsForPairs(ctx, d, out e) && (e.Store == null || (!e.Store.PartsTakeTurns && Math.Min(pairs, d.NExpert) <= e.Store.SlotsFor(block)));
+        if (!can) return routing.Ahead ? throw new NotSupportedException($"MoE: a step of {T} tokens cannot run ahead here ({ctx.InputNames[3]}); the routing takes {routing.Tokens}") : false;
+
+        if (e.Store == null)
+            routing.SetResident(block, GGMLTypes.TypeSize(e.GateUp, (long)d.NEmbd * d.NFf), GGMLTypes.TypeSize(e.GateUp, (long)d.NEmbd * d.NFf), GGMLTypes.TypeSize(e.DownType, (long)d.NEmbd * d.NFf));
+        routing.Update(e.Store);
+        void Route()
+        {
+            routing.BeforeRouter?.Invoke(block);
+            routing.Router.Route(logits.Data, routing.Places, routing.Step, routing.Plan, block, T, d.NExpert, E, d.WScale);
+        }
+        Route();
+        if (!routing.Ahead && await routing.SettleAsync(e.Store, block, block + 1, T).ConfigureAwait(false) >= 0) Route();
+        ctx.Pool.Return(logits);
+
+        const int GateUpInts = FusedDequantMatMul.ExpertGateUpPlanInts, DownInts = FusedDequantMatMul.ExpertDownPlanInts;
+        var act = ctx.Pool.Rent(new[] { pairs, d.NFf }, "_moe_act");
+        try
+        {
+            reg.FusedDequant.ExpertsGateUp(ctx.Inputs[0].Data.SubView(0, (long)T * d.NEmbd), e.Gate, e.Store != null ? null : e.Up, routing.Plan.SubView(DownInts * pairs, GateUpInts * pairs), act.Data,
+                pairs, d.NEmbd, d.NFf, e.GateUp, d.PlainSilu, d.Alpha, d.Limit);
+            reg.FusedDequant.ExpertsDown(act.Data, e.Down, routing.Plan.SubView(0, DownInts * pairs), ctx.Outputs[0].Data, T, E, d.NFf, d.NEmbd, e.DownType);
+        }
+        finally { ctx.Pool.Return(act); }
+        LastRoute = "routed";
         return true;
     }
 

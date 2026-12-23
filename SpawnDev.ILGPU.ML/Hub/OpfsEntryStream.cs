@@ -16,8 +16,8 @@ public interface IRangeReadStream
     /// crypto.subtle refuse it.</para></summary>
     Task<Uint8Array?> ReadRangesAsync(long[] offsets, int count, CancellationToken cancellationToken = default);
 
-    /// <summary><paramref name="counts"/>[i] bytes at <paramref name="offsets"/>[i], one range after another in the order given, without gaps; null as above. Calls may overlap, and the array is the caller's alone. A call
-    /// costs about 0.6 ms in a browser whatever its size, so what belongs together should come in one.</summary>
+    /// <summary><paramref name="counts"/>[i] bytes at <paramref name="offsets"/>[i], one range after another in the order given, without gaps; null as above. Calls may overlap, and the array is the caller's alone. What
+    /// belongs together should come in one call: 40 calls with 180 ranges of 0.45 MB took 75 ms in Chrome, 120 calls with the same ranges 86.</summary>
     Task<Uint8Array?> ReadRangesAsync(long[] offsets, int[] counts, CancellationToken cancellationToken = default) => Task.FromResult<Uint8Array?>(null);
 }
 

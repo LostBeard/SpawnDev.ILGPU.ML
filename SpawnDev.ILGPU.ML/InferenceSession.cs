@@ -2558,6 +2558,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 
         var ownedDisposables = quantizedBuffers.Cast<IDisposable>().Concat(transposeTemps).Concat(lowPBuffers).ToList();
         if (experts != null) { experts.OpenFor(expertCacheBytes); registry.Experts = experts; ownedDisposables.Add(experts); }
+        if (Kernels.ExpertRouting.Enabled && (registry.Routing = Kernels.ExpertRouting.ForModel(accelerator, graph, Operators.MoEOperator.FewTokens)) is { } routing) ownedDisposables.Add(routing);
         var session = new InferenceSession(accelerator, registry, compiled, executor, pool, gpuWeights)
         {
             ModelName = graph.Name,
@@ -2603,8 +2604,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     }
 
     /// <summary>True when the model reads its GGUF source during inference, not only while loading (Qwen4 gathers 16 rows of an 11.5 GB
-    /// n-gram table per token): the stream given to <see cref="CreateFromGGUFStreamAsync"/> must then stay open as long as the session.</summary>
-    public bool ReadsGgufSource => _registry.PleSource != null;
+    /// n-gram table per token; in a browser the experts of a model larger than the card stay in the file): the stream given to <see cref="CreateFromGGUFStreamAsync"/> must then stay open as long as the session.</summary>
+    public bool ReadsGgufSource => _registry.PleSource != null || Experts?.FromFile == true;
     /// <inheritdoc cref="Operators.OperatorRegistry.PleStep"/>
     internal Operators.PleStep? PleStep { get => _registry.PleStep; set => _registry.PleStep = value; }
     internal GGUF.PleEmbedSource? PleSource => _registry.PleSource;
@@ -2612,6 +2613,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 
     /// <summary>The routed experts of a model that keeps only part of them on the device; null when all of them are.</summary>
     internal Kernels.ExpertStore? Experts => _registry.Experts;
+    /// <summary>The device side of the experts' choice; null: the host chooses.</summary>
+    internal Kernels.ExpertRouting? Routing => _registry.Routing;
     /// <summary>Tensors rented from the session's pool and not given back.</summary>
     internal int LivePoolBuffers => _executor.Pool.RentedBuffers().Count;
 
@@ -2761,7 +2764,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 
             if (experts?.Contains(name) == true)
             {
-                await using (var bytes = ggufModel.OpenTensorStream(name)) await experts.FillAsync(name, bytes, ct).ConfigureAwait(false);
+                if (Kernels.ExpertStore.StaysInFile(ggufModel)) experts.LeaveInFile(name, ggufModel);
+                else await using (var bytes = ggufModel.OpenTensorStream(name)) await experts.FillAsync(name, bytes, ct).ConfigureAwait(false);
                 quantizedTypes[name] = quantizedWeightsTyped[name].Type;
                 gpuWeights[name] = Tensor.ShapeOnly(shape, name);
             }
@@ -2902,6 +2906,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                 ? quantizedBuffers.Cast<IDisposable>().Concat(lowPBuffers).ToList() : null
         };
         if (experts != null) (session._ownedBuffers ??= new()).Add(experts);
+        if (Kernels.ExpertRouting.Enabled && (registry.Routing = Kernels.ExpertRouting.ForModel(accelerator, loadedGraph, Operators.MoEOperator.FewTokens)) is { } routing) (session._ownedBuffers ??= new()).Add(routing);
         // Dynamic-shape recompilation: a Run at a growing decode length recompiles (CPU-only; GPU weights
         // are reused) rather than running the seq=1 compile shape and dropping all but the first token.
         session.EnableShapeRecompilation(graph, constSeed, floatSeed, enableOptimization: true);
@@ -4083,7 +4088,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                 {
                     if (owned is MemoryBuffer mb) buffers.Add(Tensors.BufferPool.RawBuffer(mb));
                     else if (owned is WeightLoader { DeviceBuffer: { } wb }) buffers.Add(Tensors.BufferPool.RawBuffer(wb));
-                    else if (owned is Kernels.ExpertStore { DeviceBuffer: { } eb }) buffers.Add(Tensors.BufferPool.RawBuffer(eb));
+                    else if (owned is Kernels.ExpertStore experts) foreach (var eb in experts.DeviceBuffers) buffers.Add(Tensors.BufferPool.RawBuffer(eb));
                 }
             long total = 0;
             foreach (var b in buffers) if (!b.IsDisposed) total += b.LengthInBytes;

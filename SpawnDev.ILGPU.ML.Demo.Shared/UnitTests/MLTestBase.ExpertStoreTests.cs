@@ -1,6 +1,9 @@
 using ILGPU;
 using ILGPU.Runtime;
+using SpawnDev.ILGPU.ML.GGUF;
+using SpawnDev.ILGPU.ML.Hub;
 using SpawnDev.ILGPU.ML.Kernels;
+using Uint8Array = SpawnDev.SpawnJS.JSObjects.Uint8Array;
 using SpawnDev.UnitTesting;
 
 namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
@@ -43,6 +46,174 @@ public abstract partial class MLTestBase
             string here = string.Join(", ", Enumerable.Range(0, 8).Where(Here));
             await accelerator.SynchronizeAsync();
             if (here != "0, 2, 5, 6") throw new Exception($"experts {here} are on the device, expected 0, 2, 5, 6{(beside ? " (uploads beside the kernels)" : "")}");
+        }
+    });
+
+    /// <summary>
+    /// How a pool is divided (<see cref="ExpertStore.Divide"/>), with the expert sizes of Qwen4-35B UD-Q2_K_XL: every block has one part, with slots of its own experts' size; no part is larger than a device
+    /// buffer; every block brings the same number of slots; hardly a byte is left over; and there is room for a quarter more experts than with one slot size. Too little memory for that, or one size: one part.
+    /// </summary>
+    [TestMethod]
+    public Task ExpertStore_Divide_SlotsFitTheirBlocks()
+    {
+        const int Experts = 256; const long Buffer = 1984L << 20;
+        var sizes = Enumerable.Range(0, 41).Select(b => b == 40 ? 1_769_472L : b % 5 < 3 && b < 40 ? 1_253_376L : 1_359_872L).ToArray();
+        foreach (long gb in new[] { 3, 4, 6, 8, 12, 14 })
+        {
+            long bytes = gb << 30; var parts = ExpertStore.Divide(sizes, Experts, bytes, Buffer, 8);
+            string all = $"{gb} GB: {string.Join(", ", parts.Select(p => $"{p.Slots} x {p.SlotBytes} for {p.Blocks.Length}"))}";
+            if (!parts.SelectMany(p => p.Blocks).Order().SequenceEqual(Enumerable.Range(0, sizes.Length))) throw new Exception($"{all}: not every block has one part");
+            foreach (var p in parts)
+            {
+                if (p.Blocks.Any(b => sizes[b] != p.SlotBytes)) throw new Exception($"{all}: a slot of {p.SlotBytes} bytes for experts of another size");
+                if (p.SlotBytes * p.Slots > Buffer || p.Slots < 8 || p.Slots > Experts * p.Blocks.Length || Math.Abs(p.Slots / (double)p.Blocks.Length - Math.Min(Experts, bytes / (double)sizes.Sum())) > 1) throw new Exception($"{all}: {p.Slots} slots for {p.Blocks.Length} blocks");
+            }
+            long used = parts.Sum(p => p.SlotBytes * p.Slots), most = Math.Min(bytes, sizes.Sum() * Experts); int slots = parts.Sum(p => p.Slots);
+            if (used > bytes || used < most - parts.Length * 2 * sizes.Max()) throw new Exception($"{all}: {used} of {most} bytes used");
+            if (gb is > 4 and < 12 && slots < 1.25 * (bytes / sizes.Max())) throw new Exception($"{all}: {slots} experts, with one slot size {bytes / sizes.Max()}");
+            if (gb == 8 && parts.Where(p => p.SlotBytes == 1_253_376).Any(p => p.Blocks.Zip(p.Blocks.Skip(1)).Any(x => x.First / 5 == x.Second / 5 && x.Second == x.First + 1))) throw new Exception($"{all}: neighbours share a buffer although there are several");
+        }
+        void One(string what, long[] sizes, long bytes, long maxBuffer, int least, params (int Blocks, long SlotBytes, int Slots)[] want)
+        {
+            var got = ExpertStore.Divide(sizes, 16, bytes, maxBuffer, least).Select(p => (p.Blocks.Length, p.SlotBytes, p.Slots)).ToArray();
+            if (!got.SequenceEqual(want)) throw new Exception($"{what}: {string.Join(", ", got)}, expected {string.Join(", ", want)}");
+        }
+        One("one size", new[] { 512L, 512, 512 }, 512 * 7 + 100, 1 << 20, 2, (3, 512, 7));
+        One("two sizes", new[] { 512L, 256, 512 }, 512 * 20, 1 << 20, 2, (2, 512, 16), (1, 256, 8));
+        One("two sizes, one of them raised to what a step needs", new[] { 512L, 256, 512 }, 512 * 6 + 256 * 4, 1 << 20, 4, (2, 512, 6), (1, 256, 4));
+        One("too small for two sizes", new[] { 512L, 256, 512 }, 512 * 2 + 100, 1 << 20, 2, (3, 512, 2));
+        One("a block without experts here", new[] { 512L, 0, 512 }, 512 * 100, 1 << 20, 2, (2, 512, 32));
+        One("two buffers", new[] { 512L, 512, 512 }, 512 * 9, 512 * 6, 2, (2, 512, 6), (1, 512, 3));
+        One("less than a step needs", new[] { 512L, 512 }, 512, 1 << 20, 2);
+        return Task.CompletedTask;
+    }
+
+    /// <summary>A model file read in ranges, as a browser's cached file: the answers come late and out of order, call number <see cref="FailAt"/> fails, and from call <see cref="ClosedFrom"/> on it cannot read ranges any more (a file
+    /// that is closed for a delete). On the desktop there are no JS arrays: it never can, and its bytes are read one range after another.</summary>
+    private sealed class LateRangesStream(byte[] file) : MemoryStream(file, writable: false), IRangeReadStream
+    {
+        public int Calls, FailAt = -1, ClosedFrom = int.MaxValue;
+        public Task<Uint8Array?> ReadRangesAsync(long[] offsets, int count, CancellationToken cancellationToken = default) => ReadRangesAsync(offsets, Array.ConvertAll(offsets, _ => count), cancellationToken);
+        public async Task<Uint8Array?> ReadRangesAsync(long[] offsets, int[] counts, CancellationToken cancellationToken = default)
+        {
+            int call = ++Calls;
+            await Task.Delay(call * 7 % 5, cancellationToken);
+            if (call == FailAt) throw new IOException("the test's file cannot be read now");
+            if (call >= ClosedFrom || !OperatingSystem.IsBrowser()) return null;
+            var all = new byte[counts.Sum()]; int done = 0;
+            for (int i = 0; i < offsets.Length; i++) { file.AsSpan((int)offsets[i], counts[i]).CopyTo(all.AsSpan(done)); done += counts[i]; }
+            return new Uint8Array(all);
+        }
+    }
+
+    /// <summary>
+    /// Experts that stay in the model's file (<see cref="ExpertStore.LeaveInFile"/>), read when a step needs them. 3 blocks x 16 experts of 3 tensors, a pool for 6: 48 steps of 2 experts, nothing waits for the kernels, so slots are
+    /// written while earlier kernels that read them are queued. Then prompts that walk through the blocks in batches, with a pool for 40. Every sixth step's reading fails once: its experts must not count as being there. After
+    /// step 36 the file reads no ranges any more. Every read's bytes are compared at the end.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task ExpertStore_ExpertsInTheFile_EveryReadSeesItsExpert() => await RunTest(async accelerator =>
+    {
+        const int Blocks = 3, Experts = 16, Parts = 3, Start = 96, Cell = 576;
+        static string Name(int b, int p) => $"blk.{b}.part{p}";
+        var kernel = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<byte, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(ExpertBytesToInt);
+        foreach (bool prompts in new[] { false, true })
+        {
+            // in a slot a tensor starts at a multiple of 256: of (256, 300, 516) the first two touch, of (256, 256, 516) all three, of (300, 300, 516) none
+            int[,] sizes = prompts ? new[,] { { 256, 300, 516 }, { 256, 300, 516 }, { 256, 300, 516 } } : new[,] { { 300, 300, 516 }, { 256, 256, 516 }, { 300, 300, 516 } };
+            var file = new List<byte>(Enumerable.Repeat((byte)0xEE, Start)); var tensors = new List<GGUFTensorInfo>();
+            for (int p = 0; p < Parts; p++)
+                for (int b = 0; b < Blocks; b++)
+                {
+                    while (file.Count % 32 != 0) file.Add(0xEE);
+                    tensors.Add(new GGUFTensorInfo { Name = Name(b, p), Dimensions = new long[] { sizes[b, p], Experts }, Type = GGMLType.I8, DataOffset = (ulong)(file.Count - Start) });
+                    for (int e = 0; e < Experts; e++) for (int i = 0; i < sizes[b, p]; i++) file.Add(ExpertByte(b, p, e, i));
+                }
+            using var stream = new LateRangesStream(file.ToArray());
+            var model = new GGUFModel { SourceStream = stream, DataStartOffset = Start, Tensors = tensors.ToArray() };
+            using var store = new ExpertStore(accelerator, Blocks, Experts);
+            for (int b = 0; b < Blocks; b++) for (int p = 0; p < Parts; p++) store.AddTensor(Name(b, p), b, sizes[b, p]);
+            for (int b = 0; b < Blocks; b++) for (int p = 0; p < Parts; p++) store.LeaveInFile(Name(b, p), model);
+            store.Open(prompts ? 40 * 1536 : 6 * 1792, 2);
+            if (!store.FromFile || store.HostBytes != 0) throw new Exception($"{store.HostBytes} bytes in host memory");
+            try { store.EnsureResident(0, new[] { 1 }); throw new Exception("a step that does not wait was accepted"); } catch (InvalidOperationException) { }
+
+            var order = new List<(int Block, int Expert)>(); int failed = 0;
+            using var result = accelerator.Allocate1D<int>(140 * Parts * Cell);
+            void Read(int b, int e)
+            {
+                for (int p = 0; p < Parts; p++) kernel(sizes[b, p], store.View(Name(b, p), e), result.View.SubView((long)(order.Count * Parts + p) * Cell, sizes[b, p]));
+                order.Add((b, e));
+            }
+            // the step's read fails when wanted, of a prompt the second one; the caller tries again
+            async Task Again(bool fail, Func<Task> step)
+            {
+                stream.FailAt = fail ? stream.Calls + (prompts ? 2 : 1) : -1;
+                try { await step(); } catch (IOException) { failed++; await step(); }
+            }
+            var rng = new Random(21);
+            if (!prompts)
+                for (int s = 0; s < 48; s++)
+                {
+                    int b = s % Blocks; var ids = Enumerable.Range(0, Experts).OrderBy(_ => rng.Next()).Take(2).ToArray();
+                    if (s == 36) stream.ClosedFrom = stream.Calls + 1;
+                    await Again(s % 6 == 5, () => store.EnsureResidentAsync(b, ids));
+                    foreach (int e in ids) Read(b, e);
+                    if (b == Blocks - 1) store.NextToken();
+                }
+            else
+                for (int round = 0; round < 3; round++)
+                {
+                    store.NextToken(100);
+                    for (int b = 0; b < Blocks; b++)
+                    {
+                        var need = Enumerable.Range(0, Experts).OrderBy(_ => rng.Next()).Take(14).Order().ToArray();
+                        await Again((round * Blocks + b) % 4 == 0, async () =>
+                        {
+                            int was = order.Count;
+                            if (!store.BeginPrompt(b, need, need.Select(_ => 1).ToArray(), 100)) throw new Exception("no walk with 40 slots for 48 experts");
+                            for (int at = 0; at < need.Length; at += 5)
+                            {
+                                try { await store.PromptBatchAsync(Math.Min(need.Length, at + 5)); }
+                                catch (IOException) { order.RemoveRange(was, order.Count - was); throw; }
+                                foreach (int e in need.Skip(at).Take(5)) Read(b, e);
+                            }
+                            store.EndPrompt();
+                        });
+                    }
+                }
+            await accelerator.SynchronizeAsync();
+            var got = await result.CopyToHostAsync<int>(0, order.Count * Parts * Cell);
+            for (int n = 0; n < order.Count; n++)
+                for (int p = 0; p < Parts; p++)
+                {
+                    var (b, e) = order[n];
+                    for (int i = 0; i < sizes[b, p]; i++)
+                        if (got[(n * Parts + p) * Cell + i] != ExpertByte(b, p, e, i)) throw new Exception($"{(prompts ? "prompt" : "steps")}, read {n}: block {b} expert {e} tensor {p} byte {i} is {got[(n * Parts + p) * Cell + i]}, expected {ExpertByte(b, p, e, i)}");
+                }
+            int different = order.Distinct().Count();
+            if (store.Misses <= different || failed < 2) throw new Exception($"{store.Misses} misses for {different} experts, {failed} failed reads: the picks do not exercise it");
+        }
+    });
+
+    /// <summary>A prompt walks through a block (<see cref="ExpertStore.BeginPrompt"/>) when all experts of the block have a place in its part of the pool, and those of the next block too if it uses the same part.</summary>
+    [TestMethod]
+    public Task ExpertStore_PromptWalk_NeedsRoomForWholeBlocks() => RunTest(async accelerator =>
+    {
+        foreach (var (slots, perBuffer, walks) in new[] { (16, 16, true), (15, 16, false), (16, 8, true), (15, 8, false) })          // two blocks of 8 experts, in one buffer or in one each; the last: the second block has 7 slots
+        {
+            using var store = new ExpertStore(accelerator, 2, 8);
+            for (int b = 0; b < 2; b++) { store.AddTensor($"first{b}", b, 256); store.AddTensor($"last{b}", b, 256); }
+            for (int b = 0; b < 2; b++) { store.Fill($"first{b}", new byte[8 * 256]); store.Fill($"last{b}", new byte[8 * 256]); }
+            ExpertStore.MaxPartBytes = perBuffer * 512;
+            try { store.Open(slots * 512, 4); } finally { ExpertStore.MaxPartBytes = null; }
+            string what = $"{string.Join(" + ", store.PoolParts.Select(p => p.Slots))} slots";
+            if (store.PoolParts.Count != 16 / perBuffer) throw new Exception($"{what}, expected {16 / perBuffer} buffers");
+            store.NextToken(100);
+            bool began = store.BeginPrompt(1, new[] { 0, 1, 2 }, new[] { 1, 1, 1 }, 100);
+            if (began) store.EndPrompt();
+            await accelerator.SynchronizeAsync();
+            if (began != walks) throw new Exception($"{what} for two blocks of 8 experts: the prompt {(began ? "walks" : "does not walk")}");
         }
     });
 
@@ -154,7 +325,7 @@ public abstract partial class MLTestBase
         using var work = accelerator.Allocate1D<float>(cuda ? 1 << 20 : 1 << 12);
         int reads = rounds.Sum(r => Blocks * (r.First + (r.Turns - 1) * r.Later));
         using var result = accelerator.Allocate1D<int>(reads * Parts * Samples);
-        ExpertStore Filled(bool pageable, bool driver)
+        ExpertStore Filled(bool pageable, bool driver, bool twoBuffers = false)
         {
             var filled = new ExpertStore(accelerator, Blocks, Experts) { Pageable = pageable, DriverCopies = driver };
             for (int b = 0; b < Blocks; b++) for (int p = 0; p < Parts; p++) filled.AddTensor(Name(b, p), b, Words * 4L);
@@ -165,12 +336,14 @@ public abstract partial class MLTestBase
                     for (int e = 0; e < Experts; e++) for (int i = 0; i < Words; i++) words[e * Words + i] = ExpertWord(b, p, e, i);
                     filled.Fill(Name(b, p), System.Runtime.InteropServices.MemoryMarshal.AsBytes<int>(words));
                 }
-            filled.Open(SlotCount * 3L * Words * 4, Batch);
+            if (twoBuffers) ExpertStore.MaxPartBytes = SlotCount / 2 * 3L * Words * 4;         // blocks 0 and 2 in one, 1 and 3 in the other
+            try { filled.Open(SlotCount * 3L * Words * 4, Batch); } finally { ExpertStore.MaxPartBytes = null; }
+            if (filled.PoolParts.Count != (twoBuffers ? 2 : 1)) throw new Exception($"{filled.PoolParts.Count} buffers");
             return filled;
         }
-        foreach (var (from, pageable, driver) in cuda ? new[] { ("page-locked", false, false), ("pageable, the driver copies", true, true), ("pageable through the ring", true, false) } : new[] { ("host memory", true, true) })
+        foreach (var (from, pageable, driver) in cuda ? new[] { ("page-locked", false, false), ("pageable, the driver copies", true, true), ("pageable through the ring", true, false), ("page-locked, two buffers", false, false) } : new[] { ("host memory", true, true), ("host memory, two buffers", true, true) })
         {
-            using var store = Filled(pageable, driver);
+            bool twoBuffers = from.EndsWith("two buffers"); using var store = Filled(pageable, driver, twoBuffers);
 
             var rng = new Random(77); var order = new List<(int Round, int Turn, int Block, int Expert)>(); int distinct = 0, uploads = 0;
             for (int round = 0; round < rounds.Length; round++)
@@ -217,7 +390,7 @@ public abstract partial class MLTestBase
             if (pageable && uploads > distinct * 9 / 10) throw new Exception($"{uploads} uploads for {distinct} experts, counted once for all parts of a round: the walk keeps too little");
 
             // a pass that an exception ended: its experts count as resident, but the last ones were never sent. A new store: here all of them are missing
-            using var fresh = Filled(pageable, driver);
+            using var fresh = Filled(pageable, driver, twoBuffers);
             fresh.BeginPrompt(1, new[] { 0, 1, 2, 3, 4, 5, 6, 7 }, new[] { 1, 1, 1, 1, 1, 1, 1, 1 }, 100);
             fresh.PromptBatch(2);
             fresh.EnsureResident(1, new[] { 0, 5, 6, 7 });
@@ -281,7 +454,13 @@ public abstract partial class MLTestBase
         int[,] sizes = { { 300, 300, 516 }, { 260, 260, 260 }, { 300, 300, 516 } };       // bytes of one expert's tensor, by block and tensor
         const int NeverPicked = Experts - 1;
         static string Name(int b, int p) => $"blk.{b}.part{p}";
+        const long SlotBytes = 512 + 512 + 768;                                          // each tensor starts at a multiple of 256
 
+        // two parts whose slots have their blocks' size (blocks 0 and 2, block 1), and the first of them again in two buffers. One part: the other tests
+        foreach (var (layout, poolBytes, maxPart, slots, poolParts) in new[] { ("two sizes", SlotCount * SlotBytes + 100, (long?)null, SlotCount, 2), ("three buffers", SlotCount * SlotBytes + 100, 2 * SlotBytes, SlotCount, 3) })
+        try
+        {
+        ExpertStore.MaxPartBytes = maxPart;
         using var store = new ExpertStore(accelerator, Blocks, Experts);
         for (int b = 0; b < Blocks; b++) for (int p = 0; p < Parts; p++) store.AddTensor(Name(b, p), b, sizes[b, p]);
         for (int b = 0; b < Blocks; b++)
@@ -292,9 +471,8 @@ public abstract partial class MLTestBase
                 for (int e = 0; e < Experts; e++) for (int i = 0; i < n; i++) file[e * n + i] = ExpertByte(b, p, e, i);
                 await store.FillAsync(Name(b, p), new MemoryStream(file));
             }
-        const long SlotBytes = 512 + 512 + 768;                                          // each tensor starts at a multiple of 256
-        store.Open(SlotCount * SlotBytes + 100, PerStep);
-        if (store.SlotBytes != SlotBytes || store.Slots != SlotCount) throw new Exception($"{store.Slots} slots of {store.SlotBytes} bytes, expected {SlotCount} of {SlotBytes}");
+        store.Open(poolBytes, PerStep);
+        if (store.SlotBytes != SlotBytes || store.Slots != slots || store.PoolParts.Count != poolParts) throw new Exception($"{layout}: {store.Slots} slots in {store.PoolParts.Count} parts, the largest {store.SlotBytes} bytes; expected {slots} in {poolParts}, {SlotBytes}");
 
         var kernel = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<byte, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(ExpertBytesToInt);
         const int Cell = 576;                                                            // ints per read, padded: result ranges start 256-byte aligned
@@ -324,16 +502,20 @@ public abstract partial class MLTestBase
                     int at = ((s * PerStep + k) * Parts + p) * Cell;
                     for (int i = 0; i < sizes[b, p]; i++)
                         if (got[at + i] != ExpertByte(b, p, ids[k], i))
-                            throw new Exception($"step {s}: block {b} expert {ids[k]} tensor {p} byte {i} reads {got[at + i]}, expected {ExpertByte(b, p, ids[k], i)}");
+                            throw new Exception($"{layout}, step {s}: block {b} expert {ids[k]} tensor {p} byte {i} reads {got[at + i]}, expected {ExpertByte(b, p, ids[k], i)}");
                 }
         // the pool must have been too small, or no slot was ever overwritten and the test proves nothing
-        if (store.Misses <= SlotCount * 4 || store.Hits == 0) throw new Exception($"{store.Misses} misses and {store.Hits} hits: the picks do not exercise eviction");
+        int different = picks.SelectMany(p => p.Ids.Select(e => (p.Block, e))).Distinct().Count();
+        if (store.Misses <= different || store.Hits == 0) throw new Exception($"{layout}: {store.Misses} misses for {different} experts and {store.Hits} hits: the picks do not exercise eviction");
         if (accelerator.AcceleratorType == AcceleratorType.Cuda && store.PageLockedBytes != store.HostBytes)
             throw new Exception($"{store.PageLockedBytes} of {store.HostBytes} host bytes are page-locked");
 
         // an expert no step asked for is refused, not read from whatever its last slot holds now
+        bool refused = false;
         try { store.View(Name(0, 0), NeverPicked); }
-        catch (InvalidOperationException) { return; }
-        throw new Exception($"block 0 expert {NeverPicked} was never made resident, View returned a slot");
+        catch (InvalidOperationException) { refused = true; }
+        if (!refused) throw new Exception($"{layout}: block 0 expert {NeverPicked} was never made resident, View returned a slot");
+        }
+        finally { ExpertStore.MaxPartBytes = null; }
     });
 }

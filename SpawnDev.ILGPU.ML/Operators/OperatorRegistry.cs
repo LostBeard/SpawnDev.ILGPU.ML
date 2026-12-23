@@ -141,6 +141,8 @@ public class OperatorRegistry : IDisposable
     /// <summary>The experts of a model whose expert tensors are not on the device whole (the session owns it and sets it at load); null = they are.
     /// The MoE operator makes the experts its router picked resident there and reads them from its slots.</summary>
     internal ExpertStore? Experts { get; set; }
+    /// <summary>The experts of a mixture-of-experts model are chosen on the device; null: on the host. The session's, as the store is.</summary>
+    internal ExpertRouting? Routing { get; set; }
     public ActivationKernels Activations { get; }
     public ReductionKernels Reductions { get; }
     public PoolingKernels Pooling { get; }
