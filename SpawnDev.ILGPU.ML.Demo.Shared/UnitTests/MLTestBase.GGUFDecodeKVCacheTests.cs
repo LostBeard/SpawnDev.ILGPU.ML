@@ -11,7 +11,7 @@ namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
 
 /// <summary>
 /// GGUF incremental KV-cache decode regression suite. Locks the equivalence the cache MUST hold:
-/// feeding a sequence one token at a time through <see cref="InferenceSession.RunDecodeStepAsync"/>
+/// feeding a sequence one token at a time through <see cref="InferenceSession.RunDecodeStepAsync(Dictionary{string, Tensor})"/>
 /// (each step computes only the new token's K/V and attends it against the cached history with
 /// kv_offset = pastLen, RoPE re-offset to the token's absolute position) produces the SAME logits,
 /// per position, as a single full-recompute <see cref="InferenceSession.RunAsync"/> over the whole

@@ -88,7 +88,7 @@ internal sealed class GgufBatchTextEngine : IDisposable
         return new GenerationResult(text.Text, promptIds.Length, produced, stop)
         {
             GeneratedTokenIds = ids.ToArray(), StopTokenId = stopTokenId,
-            Stats = new GenerationStats(promptIds.Length - reused, reused, firstTokenMs < 0 ? totalMs : firstTokenMs, totalMs, produced),
+            Stats = new GenerationStats(_dec.LastPromptRows, reused, firstTokenMs < 0 ? totalMs : firstTokenMs, totalMs, produced),
         };
     }
 

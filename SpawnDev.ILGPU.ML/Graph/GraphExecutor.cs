@@ -3477,7 +3477,13 @@ public class GraphExecutor : IDisposable
     /// like this as long as only one of them is ever between two pauses: the parts of a prompt take turns, block by block (<see cref="InferenceSession.PromptChunk"/>). The caller sets what the executor
     /// keeps as properties (<see cref="DecodePastLen"/> and the state caches) before it lets a run go on. If <see cref="Paused"/> throws, the run gives its buffers back and ends with that exception.
     /// </summary>
-    internal sealed record RunPauses(IReadOnlySet<int> Before, Func<Task> Paused);
+    internal sealed record RunPauses(IReadOnlySet<int> Before, Func<Task> Paused)
+    {
+        /// <summary>Called before every node with its index. What it throws ends the run, which gives its buffers back first.</summary>
+        public Func<int, ValueTask>? Look { get; init; }
+        /// <summary>No pauses, only looks: for a run that somebody may cancel.</summary>
+        public static RunPauses Looking(Func<int, ValueTask> look) => new(new HashSet<int>(), () => Task.CompletedTask) { Look = look };
+    }
 
     /// <summary>For each two successive nodes of type <paramref name="opType"/> (the last operator of a block) the node between them before which the fewest tensors of a run are alive.</summary>
     internal int[] CutsBetween(string opType)
@@ -3515,12 +3521,13 @@ public class GraphExecutor : IDisposable
         string? prevOp = CurrentRunOpType;
         var prevSink = _pool.SwapScratchSink(null);
         // not planned with pauses: the rents of several runs mix, so a recorded order seldom comes again (it would be safe: a slot that is taken falls back to the buckets)
-        _pool.BeginPlannedRun(this, PlannedReuseEligible && pauses == null);
-        var held = new HeldByRun();
+        _pool.BeginPlannedRun(this, PlannedReuseEligible && pauses is not { Before.Count: > 0 });
+        var held = new HeldByRun(); bool whole = false;
         try
         {
             await ShaderCacheStore.WarmOnceAsync(_accelerator);   // browser WebGPU: the stored shaders, once per page, and their pipelines built, before this run loads kernels
             var result = await RunAsyncCore(inputs, pauses, held);
+            whole = true;
             ShaderCacheStore.NoteRun(_accelerator);                 // new shaders generated: stored in the background once the page settles
             return result;
         }
@@ -3530,7 +3537,7 @@ public class GraphExecutor : IDisposable
             held.GiveBack();
             throw;
         }
-        finally { _pool.EndPlannedRun(this); CurrentRunNodeIndex = prevNode; CurrentRunOpType = prevOp; _pool.SwapScratchSink(prevSink); }
+        finally { _pool.EndPlannedRun(this, whole); CurrentRunNodeIndex = prevNode; CurrentRunOpType = prevOp; _pool.SwapScratchSink(prevSink); }
     }
 
     // what a run that ends with an exception returns to the pool: everything it rented, which nobody else knows of (null in a capture)
@@ -4139,6 +4146,7 @@ public class GraphExecutor : IDisposable
             }
             // The previous node is finished on every path through this body (including each `continue`).
             ScheduleNodeScratch(scratchNode);
+            if (pauses?.Look is { } look) await look(foldLoopIdx);
             if (pauses != null && pauses.Before.Contains(foldLoopIdx))
             {
                 if (pendingReleaseBytes > 0) { drainNow = true; await DrainPointAsync(); drainNow = false; }

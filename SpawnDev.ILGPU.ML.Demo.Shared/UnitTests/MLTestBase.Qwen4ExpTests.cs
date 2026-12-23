@@ -139,7 +139,7 @@ public abstract partial class MLTestBase
     /// Experts that do not all fit, and a prompt in parts: the parts take turns, all through one block, then all through the next (ExpertStore.PartsTogether). Prompt and decoded tokens have the bits
     /// they have when one part follows the other, with a pool that holds two blocks and with one of 3 slots, in rounds of 4 and of 2 parts, down to parts of one token, and every buffer is filled with
     /// NaN when it is rented. Fewer uploads than one after the other. When a part fails, in the first block (the file cannot be read) or in the last (the K/V store is full), it and the parts that wait
-    /// give every buffer back, and a new sequence gives the same bits again.
+    /// give every buffer back, and a new sequence gives the same bits again. A prompt that is cancelled keeps the parts, or the rounds of parts, that were complete, and goes on from there with the same bits.
     /// </summary>
     [TestMethod(Timeout = 300000)]
     public async Task Qwen4Exp_PromptPartsTakeTurns_SameBits() => await RunTest(async accelerator =>
@@ -184,10 +184,10 @@ public abstract partial class MLTestBase
                                 + string.Join(", ", now.Where(x => !rented.ContainsKey(x.Key)).Select(x => $"'{x.Value}' {x.Key.Length}")) + "; gone: " + string.Join(", ", rented.Where(x => !now.ContainsKey(x.Key)).Select(x => $"'{x.Value}' {x.Key.Length}")));
                         return (all.ToArray(), uploads);
                     }
-                    async Task<float[]> Row(float[] ids)
+                    async Task<float[]> Row(float[] ids, CancellationToken ct = default)
                     {
                         using var input = accelerator.Allocate1D(ids);
-                        var o = await session.RunDecodeStepAsync(new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(input.View, new[] { 1, ids.Length }, "input_ids") });
+                        var o = await session.RunDecodeStepAsync(new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(input.View, new[] { 1, ids.Length }, "input_ids") }, ct);
                         using var read = accelerator.Allocate1D<float>(vocab);
                         await read.View.CopyFromAsync(o.Values.First().Data.SubView(0, vocab));
                         await accelerator.SynchronizeAsync();
@@ -235,6 +235,17 @@ public abstract partial class MLTestBase
                         report.Add($"{(readError ? "read error" : "K/V overflow")}: {waiting} buffers stay rented, {alone} when no part waited");
                         if (waiting != 0 || alone != 0) throw new Exception($"{slots} slots, {report[^1]}");
                         SameBits("after a prompt that failed", (await Run(12, 4)).Logits, good.Logits);
+                    }
+                    // four parts of 9: cancelled in the middle of the last part, and with two parts together in the last part's third block
+                    foreach (var (turns, at, kept) in new[] { (1, 27, 27), (2, 27, 18) })
+                    {
+                        session.ResetGGUFDecode(); session.PromptChunk = 9; Kernels.ExpertStore.PartsTogether = turns; var whole = await Row(Long(36)); var behind = await Row(new[] { tokens[1] });
+                        using var stop = new CancellationTokenSource(); int live = session.LivePoolBuffers, step = turns > 1 ? 2 : session.NodeCount / 2;
+                        session.ResetGGUFDecode(); session.BeforePromptNode = (p, n) => { if (p == at && n >= step) stop.Cancel(); };
+                        try { await ExpectThrows<OperationCanceledException>($"{turns} parts together, cancelled at {at}", () => Row(Long(36), stop.Token)); } finally { session.BeforePromptNode = null; }
+                        if (session.DecodePastLen != kept || session.RecurrentState!.StatePos != kept || session.LivePoolBuffers != live)
+                            throw new Exception($"{turns} parts together, cancelled at {at}: cursor {session.DecodePastLen}, state {session.RecurrentState!.StatePos}, expected {kept}; {session.LivePoolBuffers - live} buffers stay rented");
+                        SameBits($"{turns} parts together, the rest of a cancelled prompt", await Row(Long(36)[kept..]), whole); SameBits("the token behind it", await Row(new[] { tokens[1] }), behind);
                     }
                     Console.WriteLine($"[qwen4exp turns] {slots} of 32 slots: {string.Join("; ", report)}; same bits");
                 }

@@ -53,7 +53,7 @@ public sealed record GenerationResult(string Text, int PromptTokens, int Generat
 /// A model's FIRST generation compiles its kernels inside the prefill, so its time to first token is no steady-state number (MEASURED 2026-11-29, tiny
 /// llama, batch decoder: 1.6 s on CUDA cold against 0.1 s for the next prefill): an average should skip it or start from the second call.
 /// </remarks>
-/// <param name="PrefillTokens">Prompt tokens prefilled this call (the prompt minus <paramref name="ReusedPrefixTokens"/>).</param>
+/// <param name="PrefillTokens">Prompt tokens prefilled this call: the prompt minus <paramref name="ReusedPrefixTokens"/>, or the part of it that was read (and is kept) when the request was cancelled before that.</param>
 /// <param name="ReusedPrefixTokens">Prompt tokens whose K/V was reused from the previous request (the prefix cache).</param>
 /// <param name="TimeToFirstTokenMs">From the start of the call until the first token was known on the host: the prefill plus the first sampling step.</param>
 /// <param name="TotalMs">From the start of the call until the last token was known on the host.</param>
@@ -70,7 +70,7 @@ public sealed record GenerationStats(int PrefillTokens, int ReusedPrefixTokens, 
 
 /// <summary>
 /// General GGUF text generator on top of <see cref="InferenceSession"/>: the O(n) incremental KV-cache
-/// decode (<see cref="InferenceSession.RunDecodeStepAsync"/> + <see cref="GGUFDecodeKVCache"/>), the shared
+/// decode (<see cref="InferenceSession.RunDecodeStepAsync(Dictionary{string, Tensor})"/> + <see cref="GGUFDecodeKVCache"/>), the shared
 /// <see cref="TextGenerationSampler"/> (greedy / top-k / top-p / repetition penalty), the UTF-8-safe
 /// incremental detokenizer (<see cref="SentencePieceStreamingDecoder"/>), and stop handling
 /// (EOS + arbitrary stop token ids + arbitrary stop strings). Architecture-agnostic: the caller supplies
@@ -458,6 +458,12 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
         (promptIds, maxNew, truncated) = GenerationText.FitPrompt(promptIds, maxNew, _maxSeqLen);
         if (truncated && places != null) throw new InvalidOperationException($"the prompt has {asked} tokens with its pictures, more than fit ({_maxSeqLen}): leave out earlier turns, or make the pictures smaller (Vision.MaxPixels)");
         int[] keys = pictureKeys ?? promptIds;        // what the prefix cache compares and records
+        if (ct.IsCancellationRequested)
+        {
+            // before anything changes: the cache keeps the conversation it holds
+            LastReusedPrefix = 0;
+            return new GenerationResult("", promptIds.Length, 0, StopReason.Cancelled) { Stats = new GenerationStats(0, 0, 0, 0, 0) };
+        }
 
         var rng = config?.Seed is int seed ? new Random(seed) : Random.Shared;
         var generated = new List<int>();
@@ -567,7 +573,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
 
         for (int step = 0; step < maxNew; step++)
         {
-            if (ct.IsCancellationRequested) { stop = StopReason.Cancelled; break; }
+            if (ct.IsCancellationRequested) { stop = StopReason.Cancelled; if (step == 0) prefilled = 0; break; }
 
             if (rounds != null)
             {
@@ -581,7 +587,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
             int? fastToken = null;        // greedy single-fence replay token (skips the logits section)
             float[]? fastLogits = null;   // sampled single-fence replay logits (host array, skips the GPU read)
             bool penaltyApplied = false;  // the device sampler already penalised the row these logits came from
-            bool wantSampling = sampling, wantRepPen = penalizing;
+            bool wantSampling = sampling, wantRepPen = penalizing, cancelled = false;
             // a device draw this step: its settings go up NOW, before the forward is queued (on CUDA/OpenCL a later upload waits for the forward)
             double stagedU = Stage(generated);
             {
@@ -654,18 +660,25 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
                 else
                     outputs = await RunDirectAsync();
 
-                async Task<IReadOnlyDictionary<string, Tensor>> RunDirectAsync()
+                // null: cancelled while the prompt was read
+                async Task<IReadOnlyDictionary<string, Tensor>?> RunDirectAsync()
                 {
                     var idView = UploadInputIds(stepIds);
                     _session.MtpFollows = drafting;
                     try
                     {
                         return await _session.RunDecodeStepAsync(new Dictionary<string, Tensor>
-                        { ["input_ids"] = new Tensor(idView, new[] { 1, stepIds.Length }, "input_ids") });
+                        { ["input_ids"] = new Tensor(idView, new[] { 1, stepIds.Length }, "input_ids") }, ct);
                     }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { cancelled = true; return null; }
                     finally { _session.MtpFollows = false; }
                 }
 
+            if (cancelled)
+            {
+                stop = StopReason.Cancelled; written = _session.DecodePastLen; prefilled = written - P;      // the parts of the prompt that were complete stay in the cache
+                break;
+            }
             written += stepIds.Length;   // this step ran: its tokens are now in the K/V cache
 
             int next;

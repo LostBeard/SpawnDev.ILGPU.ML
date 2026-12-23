@@ -83,7 +83,7 @@ public partial class InferenceSession
     // ---- a round: draft, check, keep what is right ----
 
     /// <summary>
-    /// A decode step of a few tokens of which only the first ones may turn out right: like <see cref="RunDecodeStepAsync"/>, but the logits have a row for EVERY token, and <see cref="TakeBackDecode"/> can undo the
+    /// A decode step of a few tokens of which only the first ones may turn out right: like <see cref="RunDecodeStepAsync(Dictionary{string, Tensor})"/>, but the logits have a row for EVERY token, and <see cref="TakeBackDecode"/> can undo the
     /// last tokens of it. At most <see cref="FusedDequantMatMul.RowsMax"/> tokens.
     /// </summary>
     internal async Task<Dictionary<string, Tensor>> RunCheckStepAsync(Tensor ids)

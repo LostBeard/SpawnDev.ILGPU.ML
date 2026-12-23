@@ -129,8 +129,9 @@ public partial class BufferPool
         }
     }
 
-    /// <summary>The run started by the matching <see cref="BeginPlannedRun"/> ended: a recording becomes a plan; a replay is checked for deviation.</summary>
-    internal void EndPlannedRun(object owner)
+    /// <summary>The run started by the matching <see cref="BeginPlannedRun"/> ended: a recording becomes a plan; a replay is checked for deviation. <paramref name="whole"/> false: it ended early (an exception, a cancelled
+    /// prompt), which says nothing about what whole runs rent.</summary>
+    internal void EndPlannedRun(object owner, bool whole = true)
     {
         lock (_sync)
         {
@@ -139,7 +140,7 @@ public partial class BufferPool
             {
                 var plan = _replay;
                 _replay = null;
-                if (_replayOff || _replaySeq != plan.Bucket.Length)
+                if (whole && (_replayOff || _replaySeq != plan.Bucket.Length))
                 {
                     if (TracePlannedReuse && !_replayOff)
                         Console.WriteLine($"[PlannedReuse] deviation: run made {_replaySeq} rents, plan has {plan.Bucket.Length}");
@@ -151,7 +152,7 @@ public partial class BufferPool
             {
                 var rec = _rec; var who = _recOwner!;
                 _rec = null; _recLive = null; _recOwner = null;
-                if (ReferenceEquals(who, owner))
+                if (whole && ReferenceEquals(who, owner))
                 {
                     var seq = new int[rec.Count];
                     for (int i = 0; i < seq.Length; i++) seq[i] = rec[i].Bucket;

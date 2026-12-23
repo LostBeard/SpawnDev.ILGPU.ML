@@ -3549,7 +3549,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     // attention). Auto-created in EnableGGUFDecode when the graph carries ShortConv nodes; null otherwise.
     private Kernels.ShortConvStateCache? _convStateCache;
 
-    /// <summary>Tokens already cached (advances per <see cref="RunDecodeStepAsync"/>; 0 before prefill).</summary>
+    /// <summary>Tokens already cached (advances per <see cref="RunDecodeStepAsync(Dictionary{string, Tensor})"/>; 0 before prefill).</summary>
     public int DecodePastLen { get; private set; }
 
     /// <summary>The live conv-state cache (LFM2 / short-conv models), or null. Exposed for
@@ -3636,7 +3636,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 
     /// <summary>Detach the KV-cache: clears the session's reference and resets the cursor. Call before
     /// disposing the cache so the session never holds a dangling reference to freed GPU buffers.</summary>
-    public void DisableGGUFDecode() { _decodeCache = null; DecodePastLen = 0; _convStateCache?.Dispose(); _convStateCache = null; _recurrentState?.Dispose(); _recurrentState = null; _mtp?.Close(); }
+    public void DisableGGUFDecode() { _decodeCache = null; DecodePastLen = 0; ForgetStates(); _convStateCache?.Dispose(); _convStateCache = null; _recurrentState?.Dispose(); _recurrentState = null; _mtp?.Close(); }
 
     /// <summary>Run ONE decode/prefill step with the KV-cache active. The step's tokens are written at
     /// the current <see cref="DecodePastLen"/> and attended against all cached history; the cursor then
@@ -3644,8 +3644,18 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     /// subsequent calls feed exactly one new token (seq=1). The decode-mode flag is set on the resolved
     /// per-shape executor only for the duration of this run (cleared in finally) so normal runs are
     /// unaffected; the cache STATE persists on the session.</summary>
-    public async Task<Dictionary<string, Tensor>> RunDecodeStepAsync(Dictionary<string, Tensor> inputs)
+    public Task<Dictionary<string, Tensor>> RunDecodeStepAsync(Dictionary<string, Tensor> inputs) => RunDecodeStepAsync(inputs, default);
+
+    /// <summary>
+    /// <see cref="RunDecodeStepAsync(Dictionary{string, Tensor})"/> for a prompt that can be cancelled: it is queued at most about half a second ahead of the device (at least one node of the graph), and a cancelled one ends with an
+    /// <see cref="OperationCanceledException"/>. What was read before stays: the tokens in the cache and, of a prompt in parts (<see cref="PromptChunk"/>), those of the parts that were complete. <see cref="DecodePastLen"/> says how
+    /// many, and the next step goes on from there. A step of one token is not interrupted.
+    /// </summary>
+    public async Task<Dictionary<string, Tensor>> RunDecodeStepAsync(Dictionary<string, Tensor> inputs, CancellationToken ct)
     {
+        if (StepLength(inputs) == 1) ct = default;
+        ct.ThrowIfCancellationRequested();
+        if (ct.CanBeCanceled) PromptPace.Begin();
         if (_decodeCache == null)
             throw new InvalidOperationException("Call EnableGGUFDecode(cache) before RunDecodeStepAsync.");
         CheckContextLength((long)DecodePastLen + StepLength(inputs));
@@ -3661,19 +3671,38 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                     int here = Math.Min((all - at + PromptChunk - 1) / PromptChunk, Kernels.ExpertStore.PartsTogether); bool again = all - at > (long)here * PromptChunk;
                     var parts = new Dictionary<string, Tensor>[here];
                     for (int p = 0; p < here; p++) { parts[p] = Part(Math.Min(PromptChunk, all - at)); at += StepLength(parts[p]); }
-                    var outputs = await RunPartsTogetherAsync(parts, again);
+                    ct.ThrowIfCancellationRequested();
+                    var outputs = await RunPartsTogetherAsync(parts, again, ct);
                     if (!again) return outputs;
                     if (!OutputsLiveUntilNextRun) ReturnOutputs(outputs);
                 }
             for (; all - at > PromptChunk; at += PromptChunk)
             {
-                var unread = await RunDecodePartAsync(Part(PromptChunk));
+                var unread = await RunDecodePartAsync(Part(PromptChunk), ct);
                 if (!OutputsLiveUntilNextRun) ReturnOutputs(unread);
             }
-            return await RunDecodePartAsync(Part(all - at));
+            return await RunDecodePartAsync(Part(all - at), ct);
         }
-        return await RunDecodePartAsync(inputs);
+        return await RunDecodePartAsync(inputs, ct);
     }
+
+    /// <summary>How far ahead of the device a prompt that can be cancelled is queued.</summary>
+    internal PromptPace PromptPace => _promptPace ??= new(_accelerator, firstWait: 16);      // about a block of a model
+    private PromptPace? _promptPace;
+    /// <summary>Tests: called before every node of a prompt that can be cancelled, with the position of the part's first token and the node's index.</summary>
+    internal Action<int, int>? BeforePromptNode { get; set; }
+
+    // The states that describe one cursor (short convolutions, Gated DeltaNet, ...) as they were before the part of a prompt that runs: a part that is cancelled has moved some of them on.
+    private Kernels.ShortConvStateCache.Snapshot? _convBefore; private Kernels.RecurrentStateCache.Snapshot? _recurrentBefore;
+    private void SaveStates() { if (DecodePastLen > 0) { _convStateCache?.Save(ref _convBefore); _recurrentState?.Save(ref _recurrentBefore); } }
+    private void PutStatesBack(int start)
+    {
+        DecodePastLen = start;
+        if (start == 0) { _convStateCache?.Reset(); _recurrentState?.Reset(); return; }
+        if (_convBefore != null) _convStateCache?.RestoreSnapshot(_convBefore);
+        if (_recurrentBefore != null) _recurrentState?.RestoreSnapshot(_recurrentBefore);
+    }
+    private void ForgetStates() { _convBefore?.Dispose(); _convBefore = null; _recurrentBefore?.Dispose(); _recurrentBefore = null; }
 
     /// <summary>Qwen4's n-gram rows of a prompt in parts, read from the file while its first parts run (<see cref="GGUF.PleEmbedSource.ReadAhead"/>).</summary>
     private async Task<IAsyncDisposable?> ReadRowsAheadAsync(Tensor ids)
@@ -3694,20 +3723,21 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     /// Parts of a prompt that take turns: all of them pass a block, then all pass the next, so experts that do not stay on the device are uploaded once for all of them
     /// (<see cref="Kernels.ExpertStore.PartsTogether"/>). Every state a block keeps between tokens is its own, so it sees the parts in order, as when one follows the other. Returns the last part's outputs.
     /// </summary>
-    private async Task<Dictionary<string, Tensor>> RunPartsTogetherAsync(Dictionary<string, Tensor>[] parts, bool again)
+    private async Task<Dictionary<string, Tensor>> RunPartsTogetherAsync(Dictionary<string, Tensor>[] parts, bool again, CancellationToken ct)
     {
-        if (!MtpFollows || _mtp == null || !OutputsLiveUntilNextRun) return await RunPartsTogetherAsync(parts, again, null);
+        if (!MtpFollows || _mtp == null || !OutputsLiveUntilNextRun) return await RunPartsTogetherAsync(parts, again, null, ct);
         // the MTP block goes over the parts when none of their runs is paused any more
         var residuals = new List<(Tensor Ids, Tensor Residual, int Past)>();
-        var result = await RunPartsTogetherAsync(parts, again, residuals);
+        var result = await RunPartsTogetherAsync(parts, again, residuals, ct);
         foreach (var (ids, h, past) in residuals) await FollowMtpAsync(ids, h, past).ConfigureAwait(false);
         return result;
     }
 
-    private async Task<Dictionary<string, Tensor>> RunPartsTogetherAsync(Dictionary<string, Tensor>[] parts, bool again, List<(Tensor Ids, Tensor Residual, int Past)>? residuals)
+    private async Task<Dictionary<string, Tensor>> RunPartsTogetherAsync(Dictionary<string, Tensor>[] parts, bool again, List<(Tensor Ids, Tensor Residual, int Past)>? residuals, CancellationToken ct)
     {
         int start = DecodePastLen, total = parts.Sum(StepLength), node = GraphExecutor.CurrentRunNodeIndex; string? op = GraphExecutor.CurrentRunOpType;
         var runs = new List<PausedRun>(); BufferPool? pool = null; List<MemoryBuffer1D<float, Stride1D.Dense>>? sink = null;
+        if (ct.CanBeCanceled) SaveStates();
         try
         {
             int at = start;
@@ -3722,6 +3752,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                 for (int p = 0; p < runs.Count; p++)
                 {
                     var run = runs[p]; int length = StepLength(run.Inputs);
+                    BeforePromptNode?.Invoke(run.Past, stage);
+                    ct.ThrowIfCancellationRequested();      // between two blocks: each reads back which experts it needs, so little is queued ahead
                     Experts!.BeginPart(p, runs.Count, again, run.Past + length - start, total);
                     run.Exec.DecodeKVCache = _decodeCache; run.Exec.ConvStateCache = _convStateCache; run.Exec.DecodePastLen = run.Past;
                     _registry.RecurrentState = _recurrentState;
@@ -3733,6 +3765,12 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                     if (p == runs.Count - 1) return result;
                     if (!OutputsLiveUntilNextRun) run.Exec.ReturnOutputs(result.Values);      // nobody reads these logits
                 }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            foreach (var run in runs) await run.StopAsync();
+            PutStatesBack(start);
+            throw;
         }
         catch
         {
@@ -3783,16 +3821,24 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         }
     }
 
-    private async Task<Dictionary<string, Tensor>> RunDecodePartAsync(Dictionary<string, Tensor> inputs)
+    private async Task<Dictionary<string, Tensor>> RunDecodePartAsync(Dictionary<string, Tensor> inputs, CancellationToken ct)
     {
         int past = DecodePastLen;
-        var outputs = await RunDecodePartAloneAsync(inputs);
+        var outputs = await RunDecodePartAloneAsync(inputs, ct);
         if (MtpFollows && _mtp != null) await FollowMtpAsync(inputs["input_ids"], outputs[TrunkResidualName!], past).ConfigureAwait(false);
         return outputs;
     }
 
-    private async Task<Dictionary<string, Tensor>> RunDecodePartAloneAsync(Dictionary<string, Tensor> inputs)
+    private async Task<Dictionary<string, Tensor>> RunDecodePartAloneAsync(Dictionary<string, Tensor> inputs, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
+        int start = DecodePastLen, rows = StepLength(inputs);
+        async ValueTask LookAsync(int node)
+        {
+            BeforePromptNode?.Invoke(start, node);
+            if (node > 0) await PromptPace.LaunchedAsync(rows).ConfigureAwait(false);      // the node before this one
+            ct.ThrowIfCancellationRequested();
+        }
         inputs = await TakePinInputsAsync(inputs);
         var exec = ResolveExecutor(inputs);
         exec.DecodeKVCache = _decodeCache;
@@ -3801,13 +3847,15 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         _registry.RecurrentState = _recurrentState;   // Gated DeltaNet / PLE state (null for models without them)
         try
         {
+            if (ct.CanBeCanceled) SaveStates();
             BeforeRun(exec, inputs);
-            var result = await exec.RunAsync(inputs);
+            var result = await (ct.CanBeCanceled ? exec.RunWithPausesAsync(inputs, GraphExecutor.RunPauses.Looking(LookAsync)) : exec.RunAsync(inputs));
             AfterRun(exec, result);
             LastExecutorBufferCount = exec.AllocatedBufferCount;
             DecodePastLen += StepLength(inputs);   // the K/V cursor
             return result;
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { PutStatesBack(start); throw; }
         finally { exec.DecodeKVCache = null; exec.ConvStateCache = null; _registry.RecurrentState = null; }
     }
 
@@ -4045,7 +4093,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     {
         IsDisposed = true;
         _convStateCache?.Dispose(); _convStateCache = null;   // session-owned conv-state buffers (LFM2 decode)
-        _recurrentState?.Dispose(); _recurrentState = null;
+        _recurrentState?.Dispose(); _recurrentState = null; ForgetStates();
         _mtp?.Dispose(); _mtp = null;
         _executor.Dispose();
         // Dispose per-shape recompiled executors (each owns its own intermediate buffer pool).

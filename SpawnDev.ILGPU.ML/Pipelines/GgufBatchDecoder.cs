@@ -1339,6 +1339,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     public async Task PrefillAsync(int[] promptIds, float temperature, bool reusePrefix, CancellationToken ct = default)
     {
         if (promptIds.Length == 0) throw new ArgumentException("an empty prompt");
+        LastReusedPrefix = LastPromptRows = 0;
         ct.ThrowIfCancellationRequested();                                       // before anything changes: the cache still holds what it held
         int keep = 0;
         if (reusePrefix && _cacheIds != null)
@@ -1352,7 +1353,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         // in chunks of at most PrefillChunk rows: a chunk is a prefill at the next position (causal over the cache rows before it, as a reused prefix is), so the
         // result is the same; it bounds the row buffers (one submission's work is bounded by the per-layer submit in EncodeForward)
         int chunk = Math.Max(1, PrefillChunk), at = keep;
-        _promptWork = 0; _promptClock = System.Diagnostics.Stopwatch.GetTimestamp();
+        Pace.Begin();
         try
         {
             for (; at < promptIds.Length; at += chunk)
@@ -1360,6 +1361,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 ct.ThrowIfCancellationRequested();
                 int n = Math.Min(chunk, promptIds.Length - at);
                 await ForwardAsync(promptIds[at..(at + n)], null, decode: false, temperature, readBack: false, ct).ConfigureAwait(false);
+                LastPromptRows += n;
             }
         }
         catch (OperationCanceledException)
@@ -1370,27 +1372,17 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         }
     }
 
-    /// <summary>
-    /// A prompt that can be cancelled is queued at most about this many ms ahead of the device (by what a row took in a layer up to the last wait), at least one layer. Everything used to be queued at
-    /// once, so a cancelled request was only noticed when the whole prompt had been read: 823 s for 12,320 tokens on an Intel HD 620, and the next request waited for it.
-    /// </summary>
-    internal double MostAheadMs { get; set; } = 500;
-    internal int PromptWaits { get; private set; }                               // waits for the device within prompts
+    /// <summary>A prompt that can be cancelled is queued at most about this many ms ahead of the device, at least one layer (<see cref="PromptPace"/>).</summary>
+    internal double MostAheadMs { get => Pace.MostAheadMs; set => Pace.MostAheadMs = value; }
+    internal int PromptWaits => Pace.Waits;                                      // waits for the device within prompts
+    private PromptPace? _pace;
+    private PromptPace Pace => _pace ??= new(_acc, firstWait: 1);
     internal Action<int, int>? PromptLayerQueued;                                // tests: (first position of the chunk, layer), a prompt that can be cancelled
-    private double _msPerRowLayer, _promptWork;                                  // what one row took in one layer (0: not known yet); the rows times layers queued since the last wait
-    private long _promptClock;                                                   // when that was
 
     private async ValueTask PromptLayerAsync(int rows, int position, int layer, CancellationToken ct)
     {
         PromptLayerQueued?.Invoke(position, layer);
-        _promptWork += rows;
-        if (_msPerRowLayer == 0 || _promptWork * _msPerRowLayer >= MostAheadMs)
-        {
-            await _acc.SynchronizeAsync().ConfigureAwait(false);
-            long now = System.Diagnostics.Stopwatch.GetTimestamp();
-            _msPerRowLayer = Math.Max(1e-9, (now - _promptClock) * 1000.0 / System.Diagnostics.Stopwatch.Frequency / _promptWork);
-            _promptClock = now; _promptWork = 0; PromptWaits++;
-        }
+        await Pace.LaunchedAsync(rows).ConfigureAwait(false);
         if (layer + 1 < Layers) ct.ThrowIfCancellationRequested();              // behind the last layer the chunk is complete: PrefillAsync looks, and keeps it
     }
 
@@ -1428,6 +1420,8 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
 
     /// <summary>Cache rows the last <see cref="PrefillAsync(int[], float, bool, CancellationToken)"/> kept from the generation before it (0: a full prefill).</summary>
     public int LastReusedPrefix { get; private set; }
+    /// <summary>Prompt rows the last prefill ran behind those: all of the rest, or the chunks that were complete when it was cancelled.</summary>
+    public int LastPromptRows { get; private set; }
 
     /// <summary>The accelerator the decoder runs on.</summary>
     public Accelerator Accelerator => _acc;
