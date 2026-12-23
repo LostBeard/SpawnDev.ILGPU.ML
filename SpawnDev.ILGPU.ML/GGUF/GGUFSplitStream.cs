@@ -153,10 +153,12 @@ public class GGUFSplitStream : Stream
 
     private sealed class JSGGUFSplitStream(Stream[] parts, bool leaveOpen) : GGUFSplitStream(parts, leaveOpen), IJSReadStream, Hub.IRangeReadStream
     {
-        /// <summary>Ranges inside one file of the model (the rows of one tensor always are) go to that file; null when they are spread or the file cannot do it.</summary>
+        /// <summary>From the reader over all files (see the other overload): a file must not have two, since where a browser has no read-only handles the first one locks it for the other. Files that are not in the browser's cache:
+        /// ranges inside one of them (the rows of one tensor always are) go to that file, spread ones give null.</summary>
         public async Task<Uint8Array?> ReadRangesAsync(long[] offsets, int count, CancellationToken cancellationToken = default)
         {
             if (offsets.Length == 0) return new Uint8Array(0);
+            if (Group is { } group) return await group.ReadRangesAsync(offsets, count, cancellationToken).ConfigureAwait(false);
             var (part, first, _) = Locate(offsets[0]);
             if (part < 0 || Parts[part] is not Hub.IRangeReadStream file) return null;
             long start = offsets[0] - first, length = Parts[part].Length;
@@ -167,6 +169,21 @@ public class GGUFSplitStream : Stream
                 if (inFile[i] < 0 || inFile[i] + count > length) return null;
             }
             return await file.ReadRangesAsync(inFile, count, cancellationToken).ConfigureAwait(false);
+        }
+
+        private Hub.OpfsRangeGroup? _group; private bool _grouped;
+        private Hub.OpfsRangeGroup? Group { get { if (!_grouped) { _grouped = true; _group = Hub.OpfsRangeGroup.Over(Parts); } return _group; } }
+
+        /// <summary>Ranges of any of the model's files in one array, in the order given: one reader over all files, so nothing is put together afterwards. Null when a file is not in the browser's cache, or was closed for a delete.</summary>
+        public async Task<Uint8Array?> ReadRangesAsync(long[] offsets, int[] counts, CancellationToken cancellationToken = default)
+        {
+            return Group is { } group ? await group.ReadRangesAsync(offsets, counts, cancellationToken).ConfigureAwait(false) : null;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _group != null) _ = _group.CloseAsync();
+            base.Dispose(disposing);
         }
 
         public bool CanReadSync => Parts.All(p => ((IJSReadStream)p).CanReadSync);

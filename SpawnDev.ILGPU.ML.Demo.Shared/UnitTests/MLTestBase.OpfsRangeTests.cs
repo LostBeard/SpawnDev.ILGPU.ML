@@ -1,3 +1,4 @@
+using ILGPU.Runtime;
 using SpawnDev.ILGPU.ML.GGUF;
 using SpawnDev.ILGPU.ML.Hub;
 using SpawnDev.SpawnJS.Toolbox;
@@ -51,6 +52,116 @@ public abstract partial class MLTestBase
             }
         }
         finally { OPFSRangeReader.SyncAccessEnabled = true; await cache.ClearAllAsync(); }
+    });
+
+    // The bytes of a file whose value at every place is known, so that a large one needs no memory: byte i is i's lowest byte xor its third and fourth.
+    private sealed class PlaceStream(long length, long from = 0) : Stream
+    {
+        public static byte At(long i) => (byte)(i ^ (i >> 16) ^ (i >> 24));
+        public override bool CanRead => true; public override bool CanSeek => true; public override bool CanWrite => false; public override long Length => length; public override long Position { get; set; }
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+        public override int Read(Span<byte> to) { int n = (int)Math.Min(to.Length, length - Position); for (int i = 0; i < n; i++) to[i] = At(from + Position + i); Position += n; return n; }
+        public override long Seek(long offset, SeekOrigin origin) => Position = origin switch { SeekOrigin.Begin => offset, SeekOrigin.Current => Position + offset, _ => length + offset };
+        public override void Flush() { } public override void SetLength(long value) => throw new NotSupportedException(); public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    /// <summary>What the expert store builds on (Plans/qwen4-browser-2026-12-23.md): calls for the next blocks while earlier ones still run give each its own bytes, whichever ends first, and an array that was handed out does
+    /// not change when more is read.</summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task OpfsModelCache_RangeReads_OverlapAndStayAsTheyAre() => await RunTest(async accelerator =>
+    {
+        const int Size = 6_000_000, Part = 1_000_000; using var cache = await RangeTestCache("ilgpu-ml-test-ranges-overlap", Part); var rnd = new Random(8);
+        try
+        {
+            await cache.PutAsync("overlap", new PlaceStream(Size)); await using var stream = await cache.OpenCachedAsync("overlap") ?? throw new Exception("the entry is not there"); var ranges = (IRangeReadStream)stream;
+            for (int round = 0; round < 3; round++)
+            {
+                // large and small calls mixed, so that later ones can end before earlier ones
+                var asked = Enumerable.Range(0, 12).Select(c => (Count: c % 3 == 0 ? 400_000 : 100 + c, Offsets: Enumerable.Range(0, c % 3 == 0 ? 6 : 1 + c).Select(_ => (long)rnd.Next(Size - 400_000)).ToArray())).ToArray();
+                var got = await Task.WhenAll(asked.Select(a => ranges.ReadRangesAsync(a.Offsets, a.Count)));
+                using (await ranges.ReadRangesAsync(new long[] { 5, 77_777 }, 300_000)) { }        // one more after they were handed out
+                for (int c = 0; c < asked.Length; c++)
+                {
+                    using var array = got[c] ?? throw new Exception($"call {c}: no ranges"); var bytes = array.ReadBytes(); var (count, offsets) = asked[c]; if (bytes.Length != count * offsets.Length) throw new Exception($"call {c}: {bytes.Length} bytes");
+                    for (int r = 0; r < offsets.Length; r++) for (int i = 0; i < count; i += i < 64 || i > count - 64 ? 1 : 97) if (bytes[r * count + i] != PlaceStream.At(offsets[r] + i)) throw new Exception($"round {round}, call {c}, range {r} at {offsets[r]}: byte {i} is wrong");
+                }
+            }
+        }
+        finally { await cache.ClearAllAsync(); }
+    });
+
+    /// <summary>
+    /// Ranges with a count each, from any file of a split model, in ONE call and one array in the order asked for: what the expert store reads for a block, whose tensors can lie in two files. Also over a file's part borders,
+    /// ranges of nothing, calls that overlap, and a model in one file. The one reader over all files goes when any of them is deleted: the delete works, nothing is left, and the stream says it reads no ranges any more.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task GgufSplit_RangesOfSeveralFiles_InOneCall() => await RunTest(async accelerator =>
+    {
+        const int Part = 300_000; long[] sizes = { 1_000_003, 777, 2_500_000 }; using var cache = await RangeTestCache("ilgpu-ml-test-ranges-split", Part); var rnd = new Random(12); int across = 0;
+        async Task<Stream> Model(int files)
+        {
+            var parts = new List<Stream>(); long at = 0;
+            for (int f = 0; f < files; f++) { await cache.PutAsync($"file{f}", new PlaceStream(sizes[f], at)); parts.Add(await cache.OpenCachedAsync($"file{f}") ?? throw new Exception("the entry is not there")); at += sizes[f]; }
+            return files == 1 ? parts[0] : GGUFSplitStream.Create(parts);
+        }
+        async Task Check(IRangeReadStream ranges, long[] offsets, int[] counts, string what)
+        {
+            int calls = OpfsEntryStream.RangeCalls; using var got = await ranges.ReadRangesAsync(offsets, counts) ?? throw new Exception($"{what}: no ranges"); var bytes = got.ReadBytes(); int to = 0;
+            if (OpfsEntryStream.RangeCalls == calls) throw new Exception($"{what}: not read by a range reader");
+            for (int r = 0; r < offsets.Length; to += counts[r++]) for (int i = 0; i < counts[r]; i += i < 64 || i > counts[r] - 64 ? 1 : 61) if (bytes[to + i] != PlaceStream.At(offsets[r] + i)) throw new Exception($"{what}, range {r}, {counts[r]} bytes at {offsets[r]}: byte {i} is wrong");
+            if (to != bytes.Length) throw new Exception($"{what}: {bytes.Length} bytes for {to}");
+        }
+        try
+        {
+            foreach (int files in new[] { 1, 3 })
+            {
+                await using var stream = await Model(files); var ranges = stream as IRangeReadStream ?? throw new Exception($"{stream.GetType().Name} reads no ranges"); long length = stream.Length; var running = new List<Task>();
+                for (int c = 0; c < 24; c++)
+                {
+                    // like experts: three tensors far apart, each with a size of its own, expert after expert; now and then nothing, or up to the last byte
+                    int n = 3 * (1 + rnd.Next(6)); var counts = Enumerable.Range(0, n).Select(i => c % 6 == 5 && i % 4 == 0 ? 0 : 256 * (1 + i % 3) * (1 + rnd.Next(200))).ToArray(); var offsets = counts.Select((k, i) => i == n - 1 && c % 3 == 0 ? length - k : (long)(rnd.NextDouble() * (length - k))).ToArray();
+                    if (files == 3 && offsets.Min() < sizes[0] && offsets.Max() >= sizes[0] + sizes[1]) across++;
+                    running.Add(Check(ranges, offsets, counts, $"{files} file(s), call {c}")); if (c % 5 == 4) await Task.WhenAll(running);
+                }
+                await Task.WhenAll(running);
+                if (files == 3) await Check(ranges, new[] { sizes[0] - 100, sizes[0], sizes[0] + 770, 0 }, new[] { 100, 777, 300, 5 }, "over the files' borders");
+                // one size for all ranges (rows of a table) takes the same reader: a second one on a file would find it locked where a browser has no read-only handles
+                var rows = Enumerable.Range(0, 30).Select(_ => (long)(rnd.NextDouble() * (length - 72))).ToArray();
+                using (var got = await ranges.ReadRangesAsync(rows, 72) ?? throw new Exception($"{files} file(s): no rows")) { var b = got.ReadBytes(); for (int i = 0; i < b.Length; i++) if (b[i] != PlaceStream.At(rows[i / 72] + i % 72)) throw new Exception($"{files} file(s): row {i / 72} is wrong"); }
+                if (stream is GGUFSplitStream split && split.Parts.Any(p => ((OpfsEntryStream)p).UsesSyncAccess != null)) throw new Exception("a file of the split model has a reader of its own beside the one over all files");
+                string gone = $"file{files - 1}"; await cache.RemoveAsync(gone);        // while the reader over all of them is open
+                if (await cache.IsCompleteAsync(gone)) throw new Exception($"{files} file(s): {gone} is still there");
+                if (await ranges.ReadRangesAsync(new long[] { 0 }, new[] { 10 }) != null) throw new Exception($"{files} file(s): ranges after one of the files was deleted");
+                await cache.ClearAllAsync(); if (await cache.GetCacheSizeAsync() is not 0 and var left) throw new Exception($"{files} file(s): {left} bytes are left");
+            }
+            if (across < 12) throw new Exception($"only {across} calls had ranges in the first and the last file");
+        }
+        finally { await cache.ClearAllAsync(); }
+    });
+
+    /// <summary>Time of <see cref="IRangeReadStream"/>'s reads for pieces of Qwen4's experts (0.45 MB; the file is in the system's cache): the ranges of a block in one part file, spread over the files, and several blocks at
+    /// once. Lines start with [expert reads].</summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task OpfsRange_ExpertReads_Benchmark() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.WebGPU) throw new UnsupportedTestException("one browser lane is enough: no kernels");
+        const int Count = 471_040, Files = 24; const long Part = 16L << 20;      // more files than the reader has workers, as a model has: then a file belongs to one worker
+        using var cache = await RangeTestCache("ilgpu-ml-test-ranges-experts", Part); var rnd = new Random(9); var line = new List<string>();
+        try
+        {
+            await cache.PutAsync("experts", new PlaceStream(Files * Part)); await using var stream = await cache.OpenCachedAsync("experts") ?? throw new Exception("the entry is not there"); var ranges = (IRangeReadStream)stream;
+            long[] Places(int n, int files) => Enumerable.Range(0, n).Select(i => i % files * Part + rnd.Next((int)(Part - Count))).ToArray();
+            async Task<double> Time(Func<Task> read) { var ms = new List<double>(); for (int r = 0; r < 13; r++) { var t = System.Diagnostics.Stopwatch.StartNew(); await read(); ms.Add(t.Elapsed.TotalMilliseconds); } return ms.Skip(2).Order().ElementAt(5); }
+            async Task Read(long[] at) { using var got = await ranges.ReadRangesAsync(at, Count) ?? throw new Exception("no ranges"); if (got.Length != at.Length * Count) throw new Exception($"{got.Length} bytes"); }
+            foreach (int n in new[] { 1, 5, 8, 40 }) line.Add($"{n} ranges in one file {await Time(() => Read(Places(n, 1))):F1} ms, over 8 files {await Time(() => Read(Places(n, 8))):F1}");
+            foreach (int calls in new[] { 1, 2, 4 }) line.Add($"{calls} calls of 5 at once, a file each {await Time(() => Task.WhenAll(Enumerable.Range(0, calls).Select(c => Read(Places(5, 1).Select(o => o + c * Part).ToArray())))):F1} ms");
+            // 40 blocks with 1.5 misses each, three tensors an expert: a call for each tensor, a call for each block
+            long[] Block(int b) => Places(b % 2 == 0 ? 1 : 2, 1).SelectMany(o => new[] { o, o + Part * 2, o + Part * 4 }).ToArray(); var blocks = Enumerable.Range(0, 40).Select(Block).ToArray(); int[] Counts(long[] at) => at.Select(_ => Count).ToArray();
+            async Task One(long[] at) { using var got = await ranges.ReadRangesAsync(at, Counts(at)) ?? throw new Exception("no ranges"); }
+            line.Add($"a token (40 blocks, 60 experts) one block after another, three calls a block {await Time(async () => { foreach (var b in blocks) await Task.WhenAll(Enumerable.Range(0, 3).Select(t => One(b.Where((_, i) => i % 3 == t).ToArray()))); }):F1} ms, one call a block {await Time(async () => { foreach (var b in blocks) await One(b); }):F1}");
+            Console.WriteLine($"[expert reads] {Count} bytes a range: {string.Join("; ", line)}");
+        }
+        finally { await cache.ClearAllAsync(); }
     });
 
     /// <summary>The same entry open somewhere else, as in a second tab (here: a worker of its own). Held for reading: ranges still go through sync handles. Held exclusively: they come from Blob

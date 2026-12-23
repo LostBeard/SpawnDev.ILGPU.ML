@@ -115,4 +115,31 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 900000, Category = "HeavyModel,WasmHeavy,HeavyCpu", RetryCount = 2)]
     public async Task Pipeline_Lfm2_ViaHubStream_AnswersParis() => await RunTest(async accelerator =>
         await GgufLLM_AnswersParis(accelerator, "LiquidAI/LFM2-1.2B-GGUF", "LFM2-1.2B-Q4_K_M.gguf", "LFM2"));
+
+    /// <summary>
+    /// The next turn of a chat with LFM2 goes on from where its last answer ended: only the new tokens run, also after an answer that was decoded by replaying a recorded step (WebGPU; the short convolutions' state stayed behind
+    /// the cursor there until 2026-12-23, and the whole prompt ran again). The answer is the one a fresh start gives.
+    /// </summary>
+    [TestMethod(Timeout = 900000, Category = "HeavyModel,WasmHeavy")]
+    public async Task<string> Lfm2_SecondTurn_GoesOnFromItsAnswer() => await RunTestWithResult(async accelerator =>
+    {
+        if (accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.Cuda or AcceleratorType.OpenCL)) throw new UnsupportedTestException("a real model: the GPU lanes");
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); bool prefixes = Pipelines.GgufGenerator.EnablePrefixCache; using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromMinutes(12));
+        var file = await new ModelsHostStreamLoader(http).OpenAsync("LiquidAI/LFM2-1.2B-GGUF", "LFM2-1.2B-Q4_K_M.gguf", deselect: false, cts.Token); await using var stream = file.Stream;
+        using var pipe = await Pipelines.GgufTextGenerationPipeline.CreateFromStreamAsync(accelerator, stream, maxSeqLen: 1024, ct: cts.Token); var gen = pipe.Generator; var tok = pipe.Tokenizer; var greedy = new Preprocessing.GenerationConfig { MaxNewTokens = 40 };
+        try
+        {
+            Pipelines.GgufGenerator.EnablePrefixCache = true; const string background = "A refrigerator moves heat. A compressor squeezes the refrigerant, it gives off heat outside, expands, gets cold and takes up heat inside. ";
+            var (first, stop) = Preprocessing.ChatTemplates.BuildChatPrompt(gen.Gguf, tok, new[] { ("user", string.Concat(Enumerable.Repeat(background, 12)) + "Explain this in two sentences.") });
+            var one = await gen.GenerateAsync(first, greedy, stopTokenIds: stop); if (one.GeneratedTokenIds.Length < 16) throw new Exception($"an answer of {one.GeneratedTokenIds.Length} tokens: too short to be replayed");
+            // the second turn as ids: the answer's own tokens, not its text encoded again
+            var second = first.Concat(one.GeneratedTokenIds).Concat(stop).Concat(tok.Encode("\n")).Concat(Preprocessing.ChatTemplates.BuildChatMLPromptTokens(tok, new[] { ("user", "Which part gets cold?") })).ToArray();
+            int stands = first.Length + one.GeneratedTokenIds.Length - 1; var on = await gen.GenerateAsync(second, greedy, stopTokenIds: stop); int reused = gen.LastReusedPrefix;
+            Pipelines.GgufGenerator.EnablePrefixCache = false; var fresh = await gen.GenerateAsync(second, greedy, stopTokenIds: stop);
+            if (reused < stands) throw new Exception($"the second turn of {second.Length} tokens went on from token {reused}; the first ended at {stands}");
+            if (!on.GeneratedTokenIds.SequenceEqual(fresh.GeneratedTokenIds)) throw new Exception($"going on: '{on.Text}', from a fresh start: '{fresh.Text}'");
+            string line = $"[lfm2 turns] {accelerator.AcceleratorType}: the second turn of {second.Length} tokens goes on from {reused}, first token after {on.Stats?.TimeToFirstTokenMs:F0} ms, from a fresh start {fresh.Stats?.TimeToFirstTokenMs:F0}; answers of {on.GeneratedTokenIds.Length} tokens the same"; Console.WriteLine(line); return line;
+        }
+        finally { Pipelines.GgufGenerator.EnablePrefixCache = prefixes; }
+    });
 }

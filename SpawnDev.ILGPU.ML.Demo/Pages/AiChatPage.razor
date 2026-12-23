@@ -133,7 +133,7 @@
 
     // The models served via the hub (Hugging Face GGUF repos, streamed over HTTP). HONEST status — see
     // DEMO_AND_MODEL_STATUS.md. Repo/File are the Hugging Face coordinates HubModelStream.OpenAsync streams.
-    sealed record ModelOption(string Label, string Repo, string File, string Size, string Arch, string Status, string Note, string? Tower = null);
+    sealed record ModelOption(string Label, string Repo, string File, string Size, string Arch, string Status, string Note, string? Tower = null, bool Here = false, long? ExpertMB = null, int Context = 4096);
     readonly List<ModelOption> _models = new()
     {
         new("Qwen2.5 0.5B Instruct (Q8_0)", "Qwen/Qwen2.5-0.5B-Instruct-GGUF", "qwen2.5-0.5b-instruct-q8_0.gguf",
@@ -148,6 +148,21 @@
         new("Qwen3.5 0.8B with pictures (Q4_K_M)", "unsloth/Qwen3.5-0.8B-GGUF", "Qwen3.5-0.8B-Q4_K_M.gguf",
             "~0.7 GB", "qwen35", "ok", "🖼 answers questions about your pictures", Tower: "mmproj-F16.gguf"),
     };
+
+    /// <summary>
+    /// A model named in the page's address, as one more choice (nothing loads by itself): ?repo=owner/name&amp;file=folder/model-00001-of-00002.gguf, any file of a split model.
+    /// Further: tower=mmproj file, experts=MB of device memory for a mixture-of-experts model's experts, context=tokens, here=1: the files come from the server of this page
+    /// (/models/{repo}/resolve/main/{file}, tools/serve-demo.mjs with a models folder), never from a host the address names.
+    /// </summary>
+    ModelOption? FromAddress()
+    {
+        var q = System.Web.HttpUtility.ParseQueryString(JS.Get<string>("location.search") ?? "");
+        if (q["repo"] is not { Length: > 0 } repo || q["file"] is not { Length: > 0 } file || !file.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)) return null;
+        long? experts = long.TryParse(q["experts"], out var mb) && mb > 0 ? mb : null; int context = int.TryParse(q["context"], out var tokens) && tokens >= 512 ? tokens : 4096;
+        return new(file[(file.LastIndexOf('/') + 1)..], repo, file, "size unknown", repo, "warn", "named in this page's address, not one of the models checked for this demo", q["tower"] is { Length: > 0 } t ? t : null, q["here"] == "1", experts, context);
+    }
+
+    protected override void OnInitialized() { if (FromAddress() is { } named) _models.Insert(0, named); }
 
     ElementReference _transcriptRef;
 
@@ -223,11 +238,12 @@
             _status = $"Streaming {model.Label} ({model.Size}) from the hub…";
             await InvokeAsync(StateHasChanged);
             _openModel?.Dispose();
-            _openModel = await ModelSource.OpenAsync(model.Repo, model.File, download, _loadCts.Token);
+            ModelsHost.BaseUrl = model.Here ? JS.Get<string>("location.origin") + "/models" : ModelsHost.DefaultBaseUrl;
+            _openModel = await ModelSource.OpenGgufAsync(model.Repo, model.File, download, _loadCts.Token);      // all files of a split model
 
             await using var tower = model.Tower == null ? null : await ModelSource.OpenAsync(model.Repo, model.Tower, download, _loadCts.Token);      // read during the load only
             _pipeline = await GgufTextGenerationPipeline.CreateFromStreamAsync(_accelerator, _openModel,
-                maxSeqLen: 4096, mmproj: tower,
+                maxSeqLen: model.Context, mmproj: tower, expertCacheBytes: model.ExpertMB << 20,
                 onProgress: (stage, pct) => { _status = $"{Humanize(stage)} {pct}%"; InvokeAsync(StateHasChanged); },
                 ct: _loadCts.Token);
             // WebGPU decode capture/replay (2026-07-03): the first decode step captures the graph as

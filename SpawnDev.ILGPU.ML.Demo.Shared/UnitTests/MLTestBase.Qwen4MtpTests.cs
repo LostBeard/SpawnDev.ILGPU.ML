@@ -253,6 +253,9 @@ public abstract partial class MLTestBase
                     if (!got.GeneratedTokenIds.SequenceEqual(want[..length])) throw new Exception($"{what}: {string.Join(" ", got.GeneratedTokenIds)}, plain greedy gives {string.Join(" ", want[..length])}");
                     if (drafted.LastDrafts is not { } d) throw new Exception($"{what}: no drafts");
                     right += d.Right; answers++;
+                    // nothing is computed behind the answer's end: each step gives its right drafts and one token more, and the answer uses all of them (the first token is the prompt's; a stop token counts)
+                    int needed = stopAt < 0 ? length - 1 : length;
+                    if (d.Steps + d.Right != needed) throw new Exception($"{what}: {d.Steps} steps with {d.Right} right drafts give {d.Steps + d.Right} tokens, the answer takes {needed} after the first");
                     int held = prompt.Length + (stopAt < 0 ? length - 1 : length);
                     if (drafted.Session.DecodePastLen != held || drafted.Session.RecurrentState!.StatePos != held || !drafted.Session.MtpReady) throw new Exception($"{what}: cursor {drafted.Session.DecodePastLen}, state {drafted.Session.RecurrentState.StatePos}, the block keeps up: {drafted.Session.MtpReady}; expected {held}");
                     // the follow-up with the block's own drafts, all wrong here: on from where the generator stands, then once more from an empty state

@@ -13,6 +13,10 @@ public interface IRangeReadStream
     /// <summary>The <paramref name="count"/> bytes at each of <paramref name="offsets"/> (positions of this stream, any order), one after another in that order; null when this stream
     /// cannot do it (any more): the caller reads the ranges one by one then. The caller disposes the result.</summary>
     Task<Uint8Array?> ReadRangesAsync(long[] offsets, int count, CancellationToken cancellationToken = default);
+
+    /// <summary><paramref name="counts"/>[i] bytes at <paramref name="offsets"/>[i], one range after another in the order given, without gaps; null as above. Calls may overlap, and the array is the caller's alone. A call
+    /// costs about 0.6 ms in a browser whatever its size, so what belongs together should come in one.</summary>
+    Task<Uint8Array?> ReadRangesAsync(long[] offsets, int[] counts, CancellationToken cancellationToken = default) => Task.FromResult<Uint8Array?>(null);
 }
 
 /// <summary>
@@ -35,13 +39,17 @@ internal sealed class OpfsEntryStream : BlobStream, IRangeReadStream
     internal IReadOnlyList<FileSystemFileHandle>? Files => _handles;
 
     private readonly object _gate = new();
+    private readonly List<OpfsRangeGroup> _groups = new();      // readers over this entry and others: they lock its files too
     private List<FileSystemFileHandle>? _handles;   // null: closed for ranges
     private Task<OPFSRangeReader>? _reader;
 
     /// <summary>Takes the part files' handles, in order, and gives them back when it is disposed.</summary>
     public OpfsEntryStream(Blob whole, List<FileSystemFileHandle> handles, string id) : base(whole) { _handles = handles; Open[this] = id; }
 
-    public async Task<Uint8Array?> ReadRangesAsync(long[] offsets, int count, CancellationToken cancellationToken = default)
+    public Task<Uint8Array?> ReadRangesAsync(long[] offsets, int count, CancellationToken cancellationToken = default) => ReadAsync(r => r.ReadRangesAsync(offsets, count), cancellationToken);
+    public Task<Uint8Array?> ReadRangesAsync(long[] offsets, int[] counts, CancellationToken cancellationToken = default) => ReadAsync(r => r.ReadRangesAsync(offsets, counts), cancellationToken);
+
+    private async Task<Uint8Array?> ReadAsync(Func<OPFSRangeReader, Task<Uint8Array>> read, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         Task<OPFSRangeReader> opening;
@@ -52,7 +60,7 @@ internal sealed class OpfsEntryStream : BlobStream, IRangeReadStream
         }
         try
         {
-            var got = await (await opening.ConfigureAwait(false)).ReadRangesAsync(offsets, count).ConfigureAwait(false);
+            var got = await read(await opening.ConfigureAwait(false)).ConfigureAwait(false);
             Interlocked.Increment(ref RangeCalls);
             return got;
         }
@@ -69,17 +77,74 @@ internal sealed class OpfsEntryStream : BlobStream, IRangeReadStream
 
     private async Task<bool> CloseReaderAsync()
     {
-        Task<OPFSRangeReader>? reader; List<FileSystemFileHandle>? handles;
-        lock (_gate) { reader = _reader; handles = _handles; _reader = null; _handles = null; }
+        Task<OPFSRangeReader>? reader; List<FileSystemFileHandle>? handles; OpfsRangeGroup[] groups; bool any = false;
+        lock (_gate) { reader = _reader; handles = _handles; groups = _groups.ToArray(); _reader = null; _handles = null; _groups.Clear(); }
         Open.TryRemove(this, out _);
+        foreach (var g in groups) any |= await g.CloseAsync().ConfigureAwait(false);
         if (reader != null) try { (await reader.ConfigureAwait(false)).Dispose(); } catch { /* it never opened */ }
         if (handles != null) foreach (var h in handles) h.Dispose();
-        return reader != null;
+        return any || reader != null;
     }
+
+    /// <summary>A reader over several entries is closed with the first of them. False: this one is closed for ranges already.</summary>
+    internal bool Join(OpfsRangeGroup group, List<FileSystemFileHandle> files)
+    {
+        lock (_gate) { if (_handles == null) return false; _groups.Add(group); files.AddRange(_handles); return true; }
+    }
+    internal void Leave(OpfsRangeGroup group) { lock (_gate) _groups.Remove(group); }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing) _ = CloseReaderAsync();
         base.Dispose(disposing);
+    }
+}
+
+/// <summary>
+/// One range reader over the part files of several entries, the files of a split model, as one address space in their order: ranges from any of them come in one array, with nothing copied together afterwards. It locks
+/// all files it has read, so it closes as soon as ONE of its entries closes for a delete (<see cref="OpfsEntryStream.CloseReadersAsync"/>), and reads nothing from then on.
+/// </summary>
+internal sealed class OpfsRangeGroup
+{
+    private readonly object _gate = new();
+    private readonly OpfsEntryStream[] _entries;
+    private List<FileSystemFileHandle>? _files = new();      // the entries' handles, theirs to dispose; null: closed
+    private Task<OPFSRangeReader>? _reader;
+
+    private OpfsRangeGroup(OpfsEntryStream[] entries) => _entries = entries;
+
+    /// <summary>Null when a stream is no entry of the browser's cache, or closed for ranges.</summary>
+    public static OpfsRangeGroup? Over(IReadOnlyList<Stream> streams)
+    {
+        var entries = streams.OfType<OpfsEntryStream>().ToArray(); if (entries.Length != streams.Count) return null;
+        var group = new OpfsRangeGroup(entries);
+        foreach (var e in entries) if (!e.Join(group, group._files!)) { foreach (var j in entries) j.Leave(group); return null; }
+        return group;
+    }
+
+    /// <summary>Offsets count from the first entry's first byte, over all of them; null once it is closed.</summary>
+    public Task<Uint8Array?> ReadRangesAsync(long[] offsets, int[] counts, CancellationToken cancellationToken) => ReadAsync(r => r.ReadRangesAsync(offsets, counts), cancellationToken);
+    /// <inheritdoc cref="ReadRangesAsync(long[], int[], CancellationToken)"/>
+    public Task<Uint8Array?> ReadRangesAsync(long[] offsets, int count, CancellationToken cancellationToken) => ReadAsync(r => r.ReadRangesAsync(offsets, count), cancellationToken);
+
+    private async Task<Uint8Array?> ReadAsync(Func<OPFSRangeReader, Task<Uint8Array>> read, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested(); Task<OPFSRangeReader> opening;
+        lock (_gate) { if (_files == null) return null; opening = _reader ??= OPFSRangeReader.Open(_files); }
+        try
+        {
+            var got = await read(await opening.ConfigureAwait(false)).ConfigureAwait(false);
+            Interlocked.Increment(ref OpfsEntryStream.RangeCalls); return got;
+        }
+        catch (ObjectDisposedException) { return null; }
+    }
+
+    /// <summary>True when a reader was open; its locks go shortly after.</summary>
+    public async Task<bool> CloseAsync()
+    {
+        Task<OPFSRangeReader>? reader; lock (_gate) { reader = _reader; _reader = null; _files = null; }
+        foreach (var e in _entries) e.Leave(this);
+        if (reader != null) try { (await reader.ConfigureAwait(false)).Dispose(); } catch { /* it never opened */ }
+        return reader != null;
     }
 }
