@@ -168,19 +168,21 @@ public sealed class WebGPUDecodeCapture : IDisposable
         if (session.Accelerator is not WebGPUAccelerator webGpu) return null;
         // Qwen4: its n-gram rows depend on the tokens alone (said beforehand, the step reads nothing back for them), and its sparse attention works on the unfinished block too, so that every step is alike.
         var ple = session.PleSource == null ? null : new Operators.PleStep(webGpu, (int)tokenId); WebGPUDecodeCapture? made = null;
-        session.PleStep = ple; Operators.BlockSelectOperator.EveryStepAlike = true;
+        session.PleStep = ple; Operators.BlockSelectOperator.EveryStepAlike = true; var routing = session.Routing; bool ahead = routing?.Ahead ?? false;
         try
         {
             made = await CaptureAsync(session, webGpu, tokenId, argmax);
             if (made != null) { made._ple = ple; made._work = WorkOf(session, made._p0); }
             return made;
         }
-        finally { session.PleStep = null; Operators.BlockSelectOperator.EveryStepAlike = false; if (made == null) ple?.Dispose(); }
+        finally { if (routing != null) { routing.Ahead = ahead; routing.BeforeRouter = null; routing.Restart(); } session.PleStep = null; Operators.BlockSelectOperator.EveryStepAlike = false; if (made == null) ple?.Dispose(); }
     }
 
     private static async Task<WebGPUDecodeCapture?> CaptureAsync(InferenceSession session, WebGPUAccelerator webGpu, float tokenId, GpuArgMax? argmax)
     {
         Accelerator acc = webGpu;
+        // A mixture of experts whose choice stays on the device: nothing in the step depends on what the host reads, and a missing expert stops it (StoppableReplay).
+        var routing = session.Routing; var routers = new List<int>(); if (routing != null) routing.Ahead = true;
         // 🔴 Data-dependent dispatch (MoE routing, Qwen4's PLE hash). The P0 / P0+1 diff below cannot see it: both probes run the SAME token, so the routing either
         // matches (the plan then keeps this token's experts for every later token) or differs (and is fitted as if it were linear in the cursor).
         var dataDispatched = session.DataDispatchedOperatorTypes;
@@ -236,6 +238,10 @@ public sealed class WebGPUDecodeCapture : IDisposable
             // state of Gated DeltaNet blocks (Qwen3.5 / Qwen3-Next): a shift register and an accumulated state.
             atP0 = StepState.Of(session);
 
+            // With the choice on the device the passes below may miss experts and compute nonsense. They are there for the arguments of their launches only: the caller's answer comes from an ordinary run at the end, and
+            // the state is put back before each. The table of places is brought up to date now, so that nothing is written into it while the plan is recorded.
+            if (routing != null) { routing.Update(session.Experts); routing.Restart(); await acc.SynchronizeAsync(); }
+
             async Task<Dictionary<string, Tensor>> StepAt(int p, bool suppress, StepState? restore = null)
             {
                 restore?.PutBack();
@@ -275,7 +281,9 @@ public sealed class WebGPUDecodeCapture : IDisposable
             {
                 // THE real step at P0 (its outputs are returned to the caller): the conv-state advance this
                 // pass makes is the one the caller's cursor expects to survive capture.
+                if (routing != null) routing.BeforeRouter = _ => routers.Add(planA.DispatchCount);
                 capOut = await StepAt(p0, true);
+                if (routing != null) routing.BeforeRouter = null;
                 if (argmax != null) { var (lv, vc) = LastLogits(capOut); argmax.DispatchPartials(lv, vc); }
             }
             catch { webGpu.EndDispatchCapture(); throw; }   // planA: disposed below
@@ -429,12 +437,18 @@ public sealed class WebGPUDecodeCapture : IDisposable
             // them, so every first answer after a load was decoded from a wrong second token (SmolLM2: "1" again, then "1111..."; Qwen2.5 survived by luck: its
             // repeated token predicted the same next word). MEASURED 2026-11-01: max |logit difference| from the direct step 8.9 (SmolLM2), 12.9 (Qwen2.5).
             // Re-run this step from the state it must see (conv-state: the P0 snapshot; it leaves the post-P0 state, as above) for the caller's answer.
+            if (routing != null) { routing.Restart(); routing.Ahead = false; }      // an ordinary run again
             var stepOut = await StepAt(p0, false, atP0);
             await acc.SynchronizeAsync();
             session.SetGGUFDecodePastLen(p0 + 1);
             var cap = new WebGPUDecodeCapture(acc, session, planA, inputBuf, inputDict, capOut, p0,
                 scalarPatches, copyPatches, slotPatches);
             cap._stepOutputs = stepOut;
+            if (routing != null && session.Experts != null)      // with every expert on the device no step ever stops: the plan runs as it is
+            {
+                var (step, at) = RawOf((IContiguousArrayView)routing.Step.BaseView);
+                cap._stopping = await StoppableReplay.MakeAsync(webGpu, planA, step, at, routers.ToArray()); cap._routers = routers.ToArray(); cap._routing = routing;
+            }
             cap._rotaryShift = session.RotaryShift(p0);
             cap._arena = arena;
             cap._poolPins = poolPins;
@@ -497,10 +511,27 @@ public sealed class WebGPUDecodeCapture : IDisposable
     /// <summary>ms of the last replay's GPU wait.</summary>
     public double LastSyncMs { get; private set; }
 
+    private StoppableReplay? _stopping; private ExpertRouting? _routing; private int[] _routers = System.Array.Empty<int>();
+    /// <summary>How often replayed steps stopped for a missing expert, and how many steps were replayed.</summary>
+    public (long Stops, long Steps) Stopped { get; private set; }
+
+    // One step of the plan. When its experts are chosen on the device: until it ran to its end. Each time it stops, the experts of that block are brought and it goes on from the block's router.
+    private async Task ReplayStepAsync()
+    {
+        if (_stopping == null) { await _plan.ReplayAsync(); return; }
+        _routing!.Update(_session.Experts); int first = 0, entry = 0, stops = 0;
+        while (true)
+        {
+            await _stopping.ReplayFromAsync(entry); int stopped = await _routing.SettleAsync(_session.Experts, first, _routers.Length, 1); if (stopped < 0) break;
+            entry = _routers[stopped]; first = stopped + 1; stops++;
+        }
+        Stopped = (Stopped.Stops + stops, Stopped.Steps + 1);
+    }
+
     public async Task<IReadOnlyDictionary<string, Tensor>> PatchAndReplayAsync(float tokenId, int pastLen)
     {
         var t1 = await PatchAllAsync(tokenId, pastLen);
-        await _plan.ReplayAsync();
+        await ReplayStepAsync();
         var t2 = System.Diagnostics.Stopwatch.GetTimestamp();
         await _accelerator.SynchronizeAsync();
         var t3 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -520,7 +551,7 @@ public sealed class WebGPUDecodeCapture : IDisposable
     {
         if (_argmax == null) throw new InvalidOperationException("capture was built without an argmax fold");
         var t1 = await PatchAllAsync(tokenId, pastLen);
-        await _plan.ReplayAsync();
+        await ReplayStepAsync();
         var t2 = System.Diagnostics.Stopwatch.GetTimestamp();
         int token = await _argmax.ReadPartialsAsync(_vocab);   // the ONLY per-token fence
         var t3 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -540,7 +571,7 @@ public sealed class WebGPUDecodeCapture : IDisposable
     public async Task<float[]> PatchAndReadLogitsAsync(float tokenId, int pastLen)
     {
         var t1 = await PatchAllAsync(tokenId, pastLen);
-        await _plan.ReplayAsync();
+        await ReplayStepAsync();
         var t2 = System.Diagnostics.Stopwatch.GetTimestamp();
         // REUSED readback: CopyToHostAsync allocated a fresh vocab-sized array per token (~600KB x
         // 512 toks = 300MB of managed garbage per response; the Mono GC pauses landed inside the
@@ -574,7 +605,7 @@ public sealed class WebGPUDecodeCapture : IDisposable
     public async Task<ArrayView1D<float, Stride1D.Dense>> PatchAndReplayKeepLogitsAsync(float tokenId, int pastLen)
     {
         var t1 = await PatchAllAsync(tokenId, pastLen);
-        await _plan.ReplayAsync();
+        await ReplayStepAsync();
         LastReplayMs = System.Diagnostics.Stopwatch.GetElapsedTime(t1, System.Diagnostics.Stopwatch.GetTimestamp()).TotalMilliseconds;
         LastSyncMs = 0;
         _session.DecodeStepReplayed(pastLen);
@@ -637,6 +668,7 @@ public sealed class WebGPUDecodeCapture : IDisposable
 
     public void Dispose()
     {
+        try { _stopping?.Dispose(); } catch { }
         try { _plan.Dispose(); } catch { }
         try { _inputBuf.Dispose(); } catch { }
         try { _ple?.Dispose(); } catch { }

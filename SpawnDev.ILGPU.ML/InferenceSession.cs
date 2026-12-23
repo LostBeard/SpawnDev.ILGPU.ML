@@ -2641,6 +2641,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null, long? expertCacheBytes = null, bool? lastPositionLogits = null, int contextTokens = 4096, Kernels.KVCachePrecision kvPrecision = Kernels.KVCachePrecision.BF16,
         bool withMtp = false, bool withPictures = false)
     {
+        // before any kernel of the model is built, the stored ones too: a recorded step that can stop needs their sources
+        if (Kernels.ExpertRouting.Enabled && accelerator is SpawnDev.ILGPU.WebGPU.WebGPUAccelerator web) await StoppableReplay.PrepareAsync(web).ConfigureAwait(false);
         _ = ShaderCacheStore.WarmOnceAsync(accelerator);   // starts the stored shaders' import while the model parses; the first run awaits it before its kernels load (browser WebGPU; awaiting it here put its OPFS read ahead of the parse: ~72 ms of a return visit's create, Bones 2026-11-26)
         if (!stream.CanSeek)
             throw new ArgumentException("CreateFromGGUFStreamAsync requires a seekable stream.", nameof(stream));

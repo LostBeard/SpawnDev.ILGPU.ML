@@ -157,6 +157,84 @@ public abstract partial class MLTestBase
         finally { session.DisableGGUFDecode(); }
     });
 
+    /// <summary>The tiny model with the experts of its one fp32 block as Q8_0 in the same place, so that the device can choose in every block.</summary>
+    private static byte[] Qwen4WithQuantizedExperts(byte[] gguf)
+    {
+        var copy = (byte[])gguf.Clone(); var model = SpawnDev.ILGPU.ML.GGUF.GGUFParser.Parse(gguf); int changed = 0;
+        foreach (var t in model.Tensors.Where(t => t.Name.Contains("_exps.") && t.Type == SpawnDev.ILGPU.ML.GGUF.GGMLType.F32))
+        {
+            var name = System.Text.Encoding.UTF8.GetBytes(t.Name); int at = gguf.AsSpan().IndexOf(name) + name.Length + 4 + 8 * t.Dimensions.Length, from = (int)model.GetTensorDataOffset(t), n = (int)t.Dimensions.Aggregate(1L, (a, b) => a * b);
+            if (BitConverter.ToUInt32(gguf, at) != 0) throw new Exception($"{t.Name}: its type is not where it was"); BitConverter.TryWriteBytes(copy.AsSpan(at), (uint)SpawnDev.ILGPU.ML.GGUF.GGMLType.Q8_0);
+            for (int b = 0, to = from; b < n; b += 32, to += 34)
+            {
+                float most = 0; for (int i = 0; i < 32; i++) most = MathF.Max(most, MathF.Abs(BitConverter.ToSingle(gguf, from + 4 * (b + i)))); var step = (System.Half)(most / 127f); BitConverter.TryWriteBytes(copy.AsSpan(to), step);
+                for (int i = 0; i < 32; i++) copy[to + 2 + i] = (byte)(sbyte)Math.Clamp(step == System.Half.Zero ? 0 : MathF.Round(BitConverter.ToSingle(gguf, from + 4 * (b + i)) / (float)step), -127, 127);
+            }
+            changed++;
+        }
+        return changed == 3 ? copy : throw new Exception($"{changed} fp32 expert tensors");
+    }
+
+    /// <summary>
+    /// Qwen4 by replaying a recorded step (WebGPU): the experts are chosen on the device, a step stops where one is missing and goes on after its upload, the n-gram rows and the block keys come as in every recorded step. Two turns of a
+    /// chat, with a prompt of several tokens between them that moves experts, and past the length where sparse attention begins to choose, against a session that runs every step the ordinary way: with every expert on the device, with
+    /// a pool of 12 of the 32 experts, and with the 8 that one token needs at most.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Qwen4Exp_RecordedSteps_MatchTheOrdinaryRun() => await RunTest(async accelerator =>
+    {
+        if (accelerator is not SpawnDev.ILGPU.WebGPU.WebGPUAccelerator web) throw new UnsupportedTestException("WebGPU"); await StoppableReplay.PrepareAsync(web); using var _simt = PinSimtGemm(); var (file, _) = await LoadQwen4Tiny();
+        var expected = JsonDocument.Parse(await GetHttpClient()!.GetStringAsync("test-models/qwen4exp-tiny-qsa.expected.json")).RootElement; var bytes = Qwen4WithQuantizedExperts(Qwen4WithTopK(file, (uint)expected.GetProperty("top_k").GetInt32()));
+        var some = expected.GetProperty("tokens").EnumerateArray().Select(t => (float)t.GetInt32()).ToArray(); int vocab = Qwen4Logits(expected)[0].Length; const int T = 60, Prompt = 5, Answered = 26, Next = 6;
+        var tokens = Enumerable.Range(0, T).Select(i => some[(i * 7 + i / 30) % some.Length]).ToArray(); long slot = 0; bool enabled = Kernels.ExpertRouting.Enabled;
+        async Task<(List<float[]> Logits, long Stops, long Replayed, int Plans)> Decode(bool recorded, int? slots)
+        {
+            Kernels.ExpertRouting.Enabled = recorded; using var stream = new MemoryStream(bytes); using var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, expertCacheBytes: slots is int s ? s < 0 ? 1 << 28 : s * slot + 17 : 0);
+            if (slots < 0) { slot = session.Experts!.SlotBytes; if (session.Experts.Slots != 32) throw new Exception($"{session.Experts.Slots} slots for 32 experts"); }
+            using var kv = Qwen4KvCache(accelerator, bytes, 64); session.EnableGGUFDecode(kv); WebGPUDecodeCapture? plan = null; var logits = new List<float[]>(); long stops = 0, replayed = 0; int plans = 0;
+            void Drop() { if (plan == null) return; stops += plan.Stopped.Stops; replayed += plan.Stopped.Steps; plan.Dispose(); plan = null; }
+            try
+            {
+                async Task Run(int from, int to) { var l = await Qwen4DecodeStep(accelerator, session, tokens[from..to], vocab); logits.Add(l[^vocab..]); }
+                async Task Step(int p)
+                {
+                    if (!recorded) { await Run(p, p + 1); return; }
+                    if (plan != null && !plan.Fits(session)) { await accelerator.SynchronizeAsync(); Drop(); }
+                    if (plan != null) logits.Add((float[])(await plan.PatchAndReadLogitsAsync(tokens[p], p)).Clone());
+                    else if (!WebGPUDecodeCapture.CanStart(session)) await Run(p, p + 1);
+                    else
+                    {
+                        plan = await WebGPUDecodeCapture.TryCaptureAsync(session, tokens[p]) ?? throw new Exception("the capture was refused"); plans++; var o = plan.StepOutputs; var l = o.TryGetValue("logits", out var x) ? x : o.Values.First();
+                        logits.Add(await l.Data.SubView(l.ElementCount - vocab, vocab).CopyToHostAsync());
+                    }
+                    if (session.DecodePastLen != p + 1 || session.RecurrentState!.StatePos != p + 1) throw new Exception($"after token {p} the cursor is {session.DecodePastLen} and the state is at {session.RecurrentState!.StatePos}");
+                }
+                await Run(0, Prompt); for (int p = Prompt; p < Answered; p++) await Step(p);
+                await Run(Answered, Answered + Next); for (int p = Answered + Next; p < T; p++) await Step(p);
+                await accelerator.SynchronizeAsync(); Drop(); return (logits, stops, replayed, plans);
+            }
+            finally { plan?.Dispose(); session.DisableGGUFDecode(); }
+        }
+        try
+        {
+            var wrong = new List<string>(); var lines = new List<string>(); await Decode(false, -1); var plain = (await Decode(false, null)).Logits; float size = plain.Max(l => l.Max(MathF.Abs));
+            foreach (int? slots in new int?[] { null, 12, 8 })
+            {
+                try
+                {
+                    var got = await Decode(true, slots); string what = slots is int n ? $"{n} of 32 slots" : "every expert on the device"; float worst = 0; int other = 0;
+                    for (int i = 0; i < plain.Count; i++) { worst = MathF.Max(worst, Far(plain[i], got.Logits[i])); if (Array.IndexOf(plain[i], plain[i].Max()) != Array.IndexOf(got.Logits[i], got.Logits[i].Max())) other++; }
+                    lines.Add($"{what}: {got.Replayed} steps replayed from {got.Plans} recordings, {got.Stops} stops, worst {worst:G3}, {other} other top tokens");
+                    if (got.Logits.Count != plain.Count || !(worst <= 1e-4f * size) || other > 0) wrong.Add($"{lines[^1]} (largest logit {size:G3})");
+                    if (slots != null && (got.Stops < got.Replayed / 2 || got.Replayed < 30) || slots == null && got.Plans < 2) wrong.Add($"{what}: this proves nothing");
+                }
+                catch (Exception e) { wrong.Add($"{slots?.ToString() ?? "all"} slots: {e.Message}"); }
+            }
+            Console.WriteLine($"[qwen4exp recorded] largest logit {size:G3}; {string.Join("; ", lines)}"); if (wrong.Count > 0) throw new Exception(string.Join("; ", wrong));
+        }
+        finally { Kernels.ExpertRouting.Enabled = enabled; }
+    });
+
     /// <summary>A prompt in parts (InferenceSession.PromptChunk) leaves the state of the prompt in one piece behind: conv histories, scan state, n-gram memory, K/V rows, block keys and the sums of
     /// unfinished blocks. The logits after it and of every decoded token are the reference's, with parts that cut blocks, on the model that has to choose its blocks.</summary>
     [TestMethod(Timeout = 300000)]

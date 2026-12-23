@@ -238,6 +238,8 @@
             _status = $"Streaming {model.Label} ({model.Size}) from the hub…";
             await InvokeAsync(StateHasChanged);
             _openModel?.Dispose();
+            // router=1: a mixture of experts chooses its experts on the device, and its steps are recorded (not the default yet)
+            SpawnDev.ILGPU.ML.Kernels.ExpertRouting.Enabled = System.Web.HttpUtility.ParseQueryString(JS.Get<string>("location.search") ?? "")["router"] == "1";
             ModelsHost.BaseUrl = model.Here ? JS.Get<string>("location.origin") + "/models" : ModelsHost.DefaultBaseUrl;
             _openModel = await ModelSource.OpenGgufAsync(model.Repo, model.File, download, _loadCts.Token);      // all files of a split model
 
@@ -402,7 +404,8 @@
                 double median = gaps[gaps.Count / 2];
                 var split = _pipeline.LastDecodeCaptureStepMs;
                 JS.Log($"[AiChat-Perf] {_engine} | {tokStamps.Count} toks | TTFT {ttft:F0}ms | avg {avg:F1}ms/tok = {1000.0 / avg:F1} tok/s | last-50 median {median:F1}ms/tok"
-                    + (split is { } s ? $" | engine last step: patch {s.Patch:F1} + plan {s.Replay:F1} + fence {s.Sync:F1}ms" : " | engine split n/a (direct path)"));
+                    + (split is { } s ? $" | engine last step: patch {s.Patch:F1} + plan {s.Replay:F1} + fence {s.Sync:F1}ms" : " | engine split n/a (direct path)")
+                    + (_pipeline.ExpertStops is { } e ? $" | {e.Stops} stops for experts in {e.Steps} steps" : ""));
             }
             // On Stop, the generator returns the partial text (StopReason.Cancelled) — keep what was generated.
             if (!string.IsNullOrWhiteSpace(answer))

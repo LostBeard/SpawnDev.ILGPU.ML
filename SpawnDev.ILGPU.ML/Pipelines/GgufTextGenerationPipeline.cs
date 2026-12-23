@@ -68,6 +68,8 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
     /// <summary>The batch decoder, when <see cref="Engine"/> is <see cref="GgufEngine.BatchDecoder"/> (null otherwise): its decode timings, row reads and settings.</summary>
     public GgufBatchDecoder? BatchDecoder => _gen.BatchDecoder;
 
+    /// <inheritdoc cref="GgufGenerator.ExpertStops"/>
+    public (long Stops, long Steps)? ExpertStops => _gen.ExpertStops;
     /// <summary>WebGPU decode capture/replay - see <see cref="GgufGenerator.EnableWebGPUDecodeCapture"/> (686ms/tok -> ~21ms/tok measured; no-op on non-WebGPU
     /// backends). The batch decoder: <see cref="GgufBatchDecoder.CaptureWebGPU"/> (on by default on WebGPU).</summary>
     public bool EnableWebGPUDecodeCapture
