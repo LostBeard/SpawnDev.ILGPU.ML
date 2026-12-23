@@ -226,9 +226,12 @@ public static class ChatTemplates
     /// <c>&lt;think&gt;</c> (closed at once without thinking), so a reply starts with its reasoning. An assistant message may carry that reasoning:
     /// everything up to <c>&lt;/think&gt;</c>.
     /// </summary>
+    /// <param name="pictures">How many pictures stand before the text of each message, or null: each becomes <c>&lt;|vision_start|&gt;&lt;|image_pad|&gt;&lt;|vision_end|&gt;</c>. User messages only.</param>
     public static int[] BuildQwen4PromptTokens(SentencePieceTokenizer tok, IReadOnlyList<(string Role, string Content)> messages,
-        bool thinking = true, IReadOnlyList<string>? toolsJson = null, bool addGenerationPrompt = true)
+        bool thinking = true, IReadOnlyList<string>? toolsJson = null, bool addGenerationPrompt = true, IReadOnlyList<int>? pictures = null)
     {
+        if (pictures != null && pictures.Count != messages.Count) throw new ArgumentException($"{messages.Count} messages, picture counts for {pictures.Count}", nameof(pictures));
+        int turn = -1;
         var ids = new List<int>();
         void Mark(string marker) => EmitMarker(ids, tok, marker);
         void Text(string text) => ids.AddRange(tok.Encode(text));   // data: a "<think>" written in a message stays text
@@ -262,9 +265,14 @@ public static class ChatTemplates
 
         foreach (var (role, content) in messages)
         {
-            Mark("<|im_start|>");
+            Mark("<|im_start|>"); int shown = pictures?[++turn] ?? 0;
+            if (shown > 0 && role != "user") throw new ArgumentException($"Qwen4 chat: pictures in a message of role '{role}'", nameof(pictures));
             switch (role)
             {
+                case "user" when shown > 0:
+                    Text("user\n");
+                    for (int i = 0; i < shown; i++) { Mark("<|vision_start|>"); Mark("<|image_pad|>"); Mark("<|vision_end|>"); }
+                    Text(content); break;
                 case "system" or "developer": Text("system\n" + content); break;
                 case "user": Text("user\n" + content); break;
                 case "tool": Text("tool\n" + content + "\n"); break;

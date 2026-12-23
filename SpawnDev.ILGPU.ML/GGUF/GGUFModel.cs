@@ -371,6 +371,7 @@ public class GGUFModel
         return null;
     }
 
+    /// <summary>An array of whole numbers of any type, or null when the file does not have the key or it is no array.</summary>
     public int[]? GetMetadataIntArray(string key)
     {
         if (!Metadata.TryGetValue(key, out var v) || v is not Array a) return null;
