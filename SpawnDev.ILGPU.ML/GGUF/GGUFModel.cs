@@ -448,7 +448,7 @@ public class GGUFModel
     public static bool IsQuantized(GGMLType type) => type is GGMLType.Q4_0 or GGMLType.Q4_1
         or GGMLType.Q5_0 or GGMLType.Q5_1 or GGMLType.Q8_0 or GGMLType.Q8_1
         or GGMLType.Q2_K or GGMLType.Q3_K or GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K
-        or GGMLType.MXFP4 or GGMLType.IQ4_NL;
+        or GGMLType.MXFP4 or GGMLType.IQ4_NL or GGMLType.IQ3_XXS or GGMLType.IQ3_S or GGMLType.IQ4_XS;
 
     /// <summary>
     /// Dequantize a SINGLE row (the contiguous ne0 run) of a 2D tensor to float32, reading just that row's
@@ -534,7 +534,7 @@ public class GGUFModel
         return Decode(tensor.Type, src, at, elements);
     }
 
-    /// <summary>True for the types <see cref="GetTensorFloat32"/> and the row reads decode on the host (every GGUF weight type but the other IQ types).</summary>
+    /// <summary>True for the types <see cref="GetTensorFloat32"/> and the row reads decode on the host (every GGUF weight type but IQ1 and IQ2).</summary>
     public static bool Decodes(GGMLType type) => type is GGMLType.F32 or GGMLType.F16 or GGMLType.BF16 || IsQuantized(type);
 
     // One decoder per type, for a whole tensor and for a row (rows are whole blocks), from memory or from bytes read off the source.
@@ -556,6 +556,7 @@ public class GGUFModel
         GGMLType.Q5_K => DequantizeQ5_K(src, offset, elements),
         GGMLType.Q6_K => DequantizeQ6_K(src, offset, elements),
         GGMLType.MXFP4 => DequantizeMXFP4(src, offset, elements),
+        GGMLType.IQ3_XXS or GGMLType.IQ3_S or GGMLType.IQ4_XS => IQBlocks.Decode(type, src, offset, elements),
         _ => throw new NotSupportedException($"GGUF: no host decoder for {type}."),
     };
 
@@ -1132,6 +1133,7 @@ public static class GGMLTypes
         GGMLType.Q4_K => elements / 256 * 144,
         GGMLType.Q5_K => elements / 256 * 176,
         GGMLType.Q6_K => elements / 256 * 210,
+        GGMLType.IQ3_XXS or GGMLType.IQ3_S or GGMLType.IQ4_XS => elements / 256 * IQBlocks.BlockBytes(type),
         GGMLType.MXFP4 => elements / 32 * 17,  // 32 elements per block: 1 E8M0 byte + 16 nibble bytes
         GGMLType.I8 => elements,
         GGMLType.I16 => elements * 2,

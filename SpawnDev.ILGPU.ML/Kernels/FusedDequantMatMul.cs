@@ -584,11 +584,9 @@ public partial class FusedDequantMatMul : IDisposable
 
     public FusedDequantMatMul(Accelerator accelerator) => _accelerator = accelerator;
 
-    /// <summary>Quantization types this kernel can dequantize in-register. The GGUF
-    /// loader routes only these to the fused path; everything else dequantizes to F32
-    /// on the CPU at load time.</summary>
+    /// <summary>Quantization types this kernel can dequantize in-register. The GGUF loader refuses a weight of any other quantized type: it never decodes one on the CPU.</summary>
     public static bool Supports(GGMLType type) =>
-        type is GGMLType.Q4_0 or GGMLType.Q4_1 or GGMLType.Q5_0 or GGMLType.Q8_0 or GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K or GGMLType.MXFP4 or GGMLType.IQ4_NL;
+        type is GGMLType.Q4_0 or GGMLType.Q4_1 or GGMLType.Q5_0 or GGMLType.Q8_0 or GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K or GGMLType.MXFP4 or GGMLType.IQ4_NL || IsIQ(type);
 
     /// <summary>
     /// Every type <see cref="Forward"/> / <see cref="ForwardRows"/> multiply by: <see cref="Supports"/>'s block types and F16 / BF16 (two bytes a value; Ollama's
@@ -599,7 +597,7 @@ public partial class FusedDequantMatMul : IDisposable
 
     /// <summary>Elements per quantization block for a supported type.</summary>
     private static int BlockElements(GGMLType type) =>
-        type is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K or GGMLType.Q8_0G ? 256 : type is GGMLType.F16 or GGMLType.BF16 ? 2 : 32;      // F16 / BF16: rows of whole words
+        type is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K or GGMLType.Q8_0G || IsIQ(type) ? 256 : type is GGMLType.F16 or GGMLType.BF16 ? 2 : 32;      // F16 / BF16: rows of whole words
 
     /// <summary>
     /// MatMul with a GGUF-quantized weight matrix.
@@ -831,6 +829,7 @@ public partial class FusedDequantMatMul : IDisposable
             throw new ArgumentException(
                 $"K={K} is not a multiple of the {type} block size {blockElems} — not a valid " +
                 "GGUF quantized tensor row.");
+        if (IsIQ(type)) { IqForward(input, weightQuant, output, M, K, N, type); return; }
 
         if (!_paramsBufs.TryGetValue((M, K, N), out var paramsBuf))
         {
@@ -2803,6 +2802,7 @@ public partial class FusedDequantMatMul : IDisposable
         }
         if (M < 1 || M > RowsMax) throw new ArgumentOutOfRangeException(nameof(M), $"1..{RowsMax}");
         if (!Accepts(type)) throw new NotSupportedException($"ForwardRows: {type}");
+        if (IsIQ(type)) { Forward(input, weightQuant, output, M, K, N, type); return; }
         if (_accelerator.AcceleratorType == AcceleratorType.WebGL) { Forward(input, weightQuant, output, M, K, N, type); return; }
         if (M == 1 ? TryShapedRow(input, weightQuant, output, K, N, type) : TryShapedRows(input, weightQuant, output, M, K, N, type)) return;
         int code = TypeCode(type);
@@ -3968,7 +3968,8 @@ public partial class FusedDequantMatMul : IDisposable
 
     /// <summary>The block type as the code <see cref="DecodeOf"/> and <see cref="RowBytesOf"/> take (one kernel for every supported type).</summary>
     internal static int TypeCode(GGMLType type) => type switch { GGMLType.Q8_0 => 0, GGMLType.Q4_0 => 1, GGMLType.Q4_1 => 2, GGMLType.Q5_0 => 3, GGMLType.Q4_K => 4, GGMLType.Q6_K => 5,
-        GGMLType.F16 => 7, GGMLType.BF16 => 8, GGMLType.Q8_0G => 9, GGMLType.IQ4_NL => 10, GGMLType.Q5_K => 11, _ => 6 };
+        GGMLType.F16 => 7, GGMLType.BF16 => 8, GGMLType.Q8_0G => 9, GGMLType.IQ4_NL => 10, GGMLType.Q5_K => 11, GGMLType.MXFP4 => 6,
+        _ => throw new NotSupportedException($"{type} has no decoder for one value (DecodeOf); the products that read it: Forward, ForwardRows, ForwardExpertRows, ExpertsGateUp, ExpertsDown") };
     private const int TypeCodes = 12;   // one past the largest
     /// <summary>Bytes of one row of K values of the block type <paramref name="code"/>.</summary>
     internal static int RowBytesOf(int code, int K) => code switch { 0 or 9 => K / 32 * 34, 1 => K / 32 * 18, 2 => K / 32 * 20, 3 => K / 32 * 22, 4 => K / 256 * 144, 5 => K / 256 * 210,
@@ -4089,6 +4090,17 @@ public partial class FusedDequantMatMul : IDisposable
 
     private void ForwardChunkedWebGL(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, int code)
     {
+        var partialOf = _glPartial[code] ??= code switch
+        {
+            0 => LoadPartial<RowQ8_0>(), 1 => LoadPartial<RowQ4_0>(), 2 => LoadPartial<RowQ4_1>(), 3 => LoadPartial<RowQ5_0>(), 4 => LoadPartial<RowQ4K>(),
+            5 => LoadPartial<RowQ6K>(), 7 => LoadPartial<RowF16>(), 8 => LoadPartial<RowBF16>(), 9 => LoadPartial<RowQ8_0G>(), 10 => LoadPartial<RowIQ4NL>(), 11 => LoadPartial<RowQ5K>(), _ => LoadPartial<RowMXFP4>(),
+        };
+        ChunkedWebGL(output, M, K, N, (threads, partials, o0) => partialOf(threads, input, w, partials, o0, K, N));
+    }
+
+    /// <summary><paramref name="partialOf"/>(threads, partials, o0) launches the partial sums of the outputs from o0 on, <see cref="WebGLKChunk"/> weights a thread; one thread an output adds them up.</summary>
+    private void ChunkedWebGL(ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, Action<int, ArrayView1D<float, Stride1D.Dense>, int> partialOf)
+    {
         int parts = (K + WebGLKChunk - 1) / WebGLKChunk;
         int total = M * N, batch = Math.Clamp(WebGLPartialsMax / parts, 1, total);   // outputs a draw
         int need = batch * parts;
@@ -4097,17 +4109,12 @@ public partial class FusedDequantMatMul : IDisposable
             if (_glPartials != null) _retiredGlPartials.Add(_glPartials);   // queued work may still read it: freed with the kernels
             _glPartials = _accelerator.Allocate1D<float>(need);
         }
-        var partialOf = _glPartial[code] ??= code switch
-        {
-            0 => LoadPartial<RowQ8_0>(), 1 => LoadPartial<RowQ4_0>(), 2 => LoadPartial<RowQ4_1>(), 3 => LoadPartial<RowQ5_0>(), 4 => LoadPartial<RowQ4K>(),
-            5 => LoadPartial<RowQ6K>(), 7 => LoadPartial<RowF16>(), 8 => LoadPartial<RowBF16>(), 9 => LoadPartial<RowQ8_0G>(), 10 => LoadPartial<RowIQ4NL>(), 11 => LoadPartial<RowQ5K>(), _ => LoadPartial<RowMXFP4>(),
-        };
         _glCombine ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(CombinePartialsImpl);
         for (int o0 = 0; o0 < total; o0 += batch)
         {
             int n = Math.Min(batch, total - o0);
             var partials = _glPartials.View.SubView(0, n * parts);
-            partialOf(n * parts, input, w, partials, o0, K, N);
+            partialOf(n * parts, partials, o0);
             _glCombine(n, partials, output.SubView(o0, n), parts);
         }
         LastGemmKernel = "webgl-chunked";
@@ -4773,7 +4780,7 @@ public partial class FusedDequantMatMul : IDisposable
         Free(ref _q8Qs); Free(ref _q8Ds); Free(ref _s8Part); Free(ref _f16Part); Free(ref _kqPart);
         Free(ref _s8A); Free(ref _s8As); Free(ref _s8W); Free(ref _s8Ws);
         Free(ref _scratchF16Out); Free(ref _scratchS16); Free(ref _scratchOnes);
-        FreeAll(_paramsBufs); FreeAll(_rowsParams); FreeAll(_actQs); FreeAll(_actDs);
+        FreeAll(_paramsBufs); FreeAll(_rowsParams); FreeAll(_iqPlans); Free(ref _iqTable); FreeAll(_actQs); FreeAll(_actDs);
         return freed + ReleaseRetired();
     }
 }

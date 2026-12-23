@@ -286,5 +286,5 @@ measured hit rate leaves transfer as the bottleneck.
 - Graph capture (CUDA graphs / WebGPU decode capture) replays a FIXED plan, and per-token routing changes which slots are read.
   Every capture refuses a graph with a MoE node (`IOnnxOperator.DispatchDependsOnData`, 12-21); without the refusal a CUDA
   capture crashed the process and a WebGPU replay failed with a GPU error. Capturing the parts between the MoE nodes is open.
-- Desktop CUDA first (the only place 36 GB fits). OpenCL can follow on the same design; browsers are out of scope
-  for this model.
+- Desktop CUDA first (the only place 36 GB fits). OpenCL follows on the same design (it runs since 12-23), and the browser is planned in
+  Plans/qwen4-browser-2026-12-23.md.

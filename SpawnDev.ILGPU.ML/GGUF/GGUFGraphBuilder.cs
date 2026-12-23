@@ -1090,7 +1090,7 @@ public static partial class GGUFGraphBuilder
                 $"GGUF tensor '{tensor.Name}' uses {tensor.Type}" +
                 (quantizedBytes == null
                     ? " in a role with no fused dequant kernel (norm/bias)."
-                    : ", which has no fused GPU dequant kernel yet (supported: Q4_0, Q4_1, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, MXFP4, IQ4_NL).") +
+                    : ", which has no fused GPU dequant kernel yet (supported: Q4_0, Q4_1, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, MXFP4, IQ4_NL, IQ3_XXS, IQ3_S, IQ4_XS).") +
                 " CPU dequantization is deliberately not performed (heavy CPU passes are " +
                 "unacceptable in the browser). Re-quantize the model or request a kernel for this type.");
         }

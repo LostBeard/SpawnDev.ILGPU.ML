@@ -175,7 +175,8 @@ public abstract partial class MLTestBase
         int nEmbd = cpu || browser ? 512 : 1024, nFf = cpu ? 256 : 512, nExpert = cpu ? 5 : 10, topK = cpu ? 3 : 8, tokens = cpu ? 2 : 3;
         bool oneLaunch = accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm);
         var report = new List<string>();
-        foreach (var (gateUpType, downType, silu) in new[] { (GGMLType.Q4_K, GGMLType.Q6_K, true), (GGMLType.Q5_K, GGMLType.Q5_K, true), (GGMLType.Q6_K, GGMLType.Q4_K, false) })
+        foreach (var (gateUpType, downType, silu) in new[] { (GGMLType.Q4_K, GGMLType.Q6_K, true), (GGMLType.Q5_K, GGMLType.Q5_K, true), (GGMLType.Q6_K, GGMLType.Q4_K, false),
+            (GGMLType.IQ3_XXS, GGMLType.IQ3_S, true), (GGMLType.IQ3_S, GGMLType.IQ4_XS, true), (GGMLType.IQ4_XS, GGMLType.IQ3_XXS, false) })
         {
             const float alpha = 1.702f, limit = 7.0f, wScale = 1.25f;
             var rng = new Random(900 + (int)gateUpType);
@@ -296,7 +297,7 @@ public abstract partial class MLTestBase
         MoEOperator.Trace = (_, _, _, _, sel) => picked = sel;
         try
         {
-            foreach (var (gateUp, downType) in new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType.Q5_K, GGMLType.Q5_K), (GGMLType.Q6_K, GGMLType.Q4_K) })
+            foreach (var (gateUp, downType) in new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType.Q5_K, GGMLType.Q5_K), (GGMLType.Q6_K, GGMLType.Q4_K), (GGMLType.IQ3_XXS, GGMLType.IQ3_S), (GGMLType.IQ3_XXS, GGMLType.IQ4_XS) })
             {
                 var rng = new Random(300 + (int)gateUp);
                 var types = new Dictionary<string, GGMLType>(); var file = new Dictionary<string, byte[]>();
@@ -546,7 +547,8 @@ public abstract partial class MLTestBase
         var report = new List<string>();
         try
         {
-        var mixes = new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType.Q5_K, GGMLType.Q5_K), (GGMLType.Q6_K, GGMLType.Q4_K), (GGMLType.Q8_0, GGMLType.Q8_0) };
+        var mixes = new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType.Q5_K, GGMLType.Q5_K), (GGMLType.Q6_K, GGMLType.Q4_K), (GGMLType.Q8_0, GGMLType.Q8_0), (GGMLType.IQ3_XXS, GGMLType.IQ3_S), (GGMLType.IQ4_XS, GGMLType.IQ4_XS) };
+        static bool OnCores(GGMLType type) => type is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K;
         foreach (var (gateType, downType) in grouped ? mixes : mixes[..1])
         {
             var rng = new Random(950 + (int)gateType);
@@ -601,14 +603,14 @@ public abstract partial class MLTestBase
                 return (values, scale, slack);
             }
             var exact = Reference(false);
-            var cores = tensorCores && downType != GGMLType.Q8_0 ? Reference(true) : default;
+            var cores = tensorCores && OnCores(downType) ? Reference(true) : default;
             if (rows[1] != T || rows[nExpert - 1] != 0 || rows.Where(r => r > 0).Distinct().Count() < 2)
                 throw new Exception($"the experts got {string.Join(", ", rows)} rows: one of {T}, one of 0 and uneven ones are needed");
 
             using var xBuf = accelerator.Allocate1D(x); using var routerBuf = accelerator.Allocate1D(router); using var biasBuf = accelerator.Allocate1D(bias);
             using var outBuf = accelerator.Allocate1D<float>(T * nEmbd); using var none = accelerator.Allocate1D<float>(4);
             using var gateBuf = AllocatePadded(accelerator, file["gate_exps"]); using var upBuf = AllocatePadded(accelerator, file["up_exps"]); using var downBuf = AllocatePadded(accelerator, file["down_exps"]);
-            foreach (bool turing in sm80 && gateType != GGMLType.Q8_0 ? new[] { false, true } : new[] { !sm80 })
+            foreach (bool turing in sm80 && OnCores(gateType) ? new[] { false, true } : new[] { !sm80 })
             foreach (bool stored in new[] { false, true })
             {
                 FusedDequantMatMul.ForceSm75Mma = turing;
@@ -643,7 +645,7 @@ public abstract partial class MLTestBase
                         string route = grouped ? "expert-rows" : "per-expert", what = $"{gateType} / {downType}, {(stored ? "store" : "resident")}, run {run}";
                         if (moe.LastRoute != route) throw new Exception($"{what}: ran {moe.LastRoute}, expected {route}");
                         string kernel = registry.FusedDequant.LastGemmKernel;
-                        string wanted = tensorCores && downType != GGMLType.Q8_0 ? $"experts-mma-{downType}{(turing ? "-sm75" : "")}" : $"experts-tiled-{downType}";
+                        string wanted = tensorCores && OnCores(downType) ? $"experts-mma-{downType}{(turing ? "-sm75" : "")}" : $"experts-tiled-{downType}";
                         if (grouped && kernel != wanted) throw new Exception($"{what}: the down product ran {kernel}, expected {wanted}");
                         bool mma = kernel.Contains("mma");
                         var (want, scale, slack) = mma ? cores : exact;

@@ -38,7 +38,7 @@ public partial class FusedDequantMatMul
     /// </summary>
     public bool SupportsExperts(GGMLType gateUp, GGMLType down, int nEmbd, int nFf) =>
         ExpertsOneLaunch && !ForceGenericRows && _accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm)
-        && gateUp is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K && down is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K
+        && (gateUp is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K || IsIQ(gateUp)) && (down is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K || IsIQ(down))
         && nEmbd % 256 == 0 && nFf % 256 == 0 && _accelerator.MaxGroupSize.X >= ExpertGateUpThreads;
 
     private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView<W16>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float, float>? _expGateUpQ4, _expGateUpQ5;
@@ -61,6 +61,7 @@ public partial class FusedDequantMatMul
         var config = new KernelConfig(pairs * (N / 4), ExpertGateUpThreads);
         var x4 = x.BaseView.Cast<Vec4LoadMatMul.F4>();
         int s = silu ? 1 : 0;
+        if (IsIQ(type)) { IqGateUp(config, x4, gate.Cast<byte, int>(), up?.Cast<byte, int>(), plan, act, pairs, K, N, type, s, alpha, limit); return; }
         if (type == GGMLType.Q6_K)
         {
             if (up is { } u6)
@@ -95,10 +96,11 @@ public partial class FusedDequantMatMul
     public void ExpertsDown(ArrayView1D<float, Stride1D.Dense> act, ArrayView1D<byte, Stride1D.Dense> down, ArrayView1D<int, Stride1D.Dense> plan,
         ArrayView1D<float, Stride1D.Dense> output, int tokens, int experts, int K, int N, GGMLType type)
     {
-        int units = experts * (K >> 8) * (type == GGMLType.Q6_K ? 16 : 4);
+        int units = experts * (K >> 8) * (type == GGMLType.Q6_K ? 16 : IsIQ(type) ? 8 : 4);
         int threads = Math.Clamp((units + 63) / 64, 1, Math.Min(ExpertDownMaxThreads, _accelerator.MaxGroupSize.X) / 32) * 32;     // about two units a thread; more where the device's groups are smaller
         var config = new KernelConfig(tokens * (N / 4), threads);
         var x4 = act.SubView(0, (long)tokens * experts * K).BaseView.Cast<Vec4LoadMatMul.F4>();
+        if (IsIQ(type)) { IqDown(config, x4, down.Cast<byte, int>(), plan, output, tokens, experts, K, N, type, threads); return; }
         if (type == GGMLType.Q6_K)
         {
             (_expDownQ6 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>(ExpertsDownQ6Impl))

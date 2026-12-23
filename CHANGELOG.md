@@ -27,6 +27,7 @@ Needs SpawnDev.ILGPU 5.4.96 (local arrays of more than 32 elements).
   decoding with the model's own drafts (on by default on CUDA; the same tokens). About 37 ms a token on an RTX 2060.
 - **Pictures in a chat, with Qwen4 and Qwen3.5** (and on the AI Chat page): `CreateAsync(..., mmproj: stream)` on `GgufGenerator`, or `CreateFromStreamAsync` on `GgufTextGenerationPipeline`, loads the vision tower, `Vision.EncodeAsync` takes a picture of any size, `GenerateAsync(..., pictures: ...)` several of them in one chat.
 - [Docs/language-models.md](Docs/language-models.md): chats from GGUF files, the two engines, memory, pictures.
+- GGUF files with weights of the types IQ3_XXS, IQ3_S and IQ4_XS: the experts of Unsloth's UD-Q2_K_XL of Qwen4-35B-A3B. They stay in their format on the device, as the other types do.
 - `kvPrecision` on `GgufGenerator`: the K/V store in bf16 (as before), fp32, or the new fp16, which has the size of bf16 and an eighth of its rounding error.
 - Device memory goes back when it should: `InferenceSession.ReleaseWorkingMemory` and `Dispose` free the kernels' own scratch too (attention's split keys and values stayed until the garbage collector ran), and `ReleaseWorkingMemory` what a session kept for each size of input (a vision tower's
   position embedding, resized for every size of picture). A `GgufGenerator` load that fails leaves nothing behind, and its `DeviceBytes` counts the vision tower.
@@ -40,7 +41,8 @@ Needs SpawnDev.ILGPU 5.4.96 (local arrays of more than 32 elements).
 - **Attention spreads its keys over many thread groups** (WebGPU, OpenCL, CUDA; no subgroups needed). RTX 4070:
   a decode step at 1,024 keys on WebGPU 1.5-1.8 -> 0.11-0.13 ms, at 4,096 keys 5.8-6.8 -> 0.13-0.15 ms; Gemma 3 270M reads 1,769 tokens on WebGPU in 151 ms instead of 2,067, on CUDA in 106 instead of 144, on OpenCL in 125 instead of 173.
 - Attention with a sliding window walks the window instead of every key.
-- On CUDA with tensor cores: attention with heads of 72 (Qwen4's vision tower) 57.4 -> 6.0 ms over 4,096 tokens, and linear layers with fp16 weights 1.5 to 6 times faster from 16 rows on (RTX 4070).
+- On CUDA with tensor cores: attention with heads of 72 (Qwen4's vision tower) 57.4 -> 6.0 ms over 4,096 tokens, and linear layers with fp16 weights 1.5 to 6 times faster from 16 rows on (RTX 4070). The whole tower on an RTX 2060: 768 x 768 2,642 -> 392 ms.
+  Where the device has no room for the copy of keys and values these kernels read, they take a few heads at a time instead of leaving the picture to the slow kernel (2048 x 2048 beside the full model).
 - Steps of two to eight tokens read each weight once: four tokens of a cut of Qwen4 on an RTX 2060 33 -> 13 ms.
 - `GgufGenerator` and `GgufTextGenerationPipeline` on WebGPU decode by replaying a recorded step without being asked to (`EnableWebGPUDecodeCapture` was off by default), and Qwen3.5 can (its Gated DeltaNet state had ruled that out).
 - WebGPU submits by the amount of queued work instead of after every heavy node: D-FINE-S 54 / 49 -> 45 / 42 ms a picture.

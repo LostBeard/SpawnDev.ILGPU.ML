@@ -30,9 +30,10 @@ MemoryBuffer1D<byte, Stride1D.Dense> Blocks(GGMLType type)
     var raw = new byte[bytes];
     rng.NextBytes(raw);
     // small valid fp16 scales (Q4_K / Q5_K: d, dmin at 0-3 of 144 / 176 bytes; Q6_K: d at 208-209 of 210)
-    int blk = type == GGMLType.Q4_K ? 144 : type == GGMLType.Q5_K ? 176 : 210;
+    int blk = (int)GGMLTypes.TypeSize(type, 256); bool iq = type is GGMLType.IQ3_XXS or GGMLType.IQ3_S or GGMLType.IQ4_XS;      // these: d at 0-1
     for (long b = 0; b + blk <= bytes; b += blk)
-        if (type == GGMLType.Q6_K) { raw[b + 208] = 0; raw[b + 209] = 0x10; }
+        if (iq) { raw[b] = 0; raw[b + 1] = 0x10; }
+        else if (type == GGMLType.Q6_K) { raw[b + 208] = 0; raw[b + 209] = 0x10; }
         else { raw[b] = 0; raw[b + 1] = 0x10; raw[b + 2] = 0; raw[b + 3] = 0x10; }
     return acc.Allocate1D(raw);
 }
@@ -42,7 +43,7 @@ float[] routerHost = Enumerable.Range(0, nExpert * nEmbd).Select(_ => (float)(rn
 using var router = acc.Allocate1D(routerHost);
 using var output = acc.Allocate1D<float>(nEmbd);
 using var blank = acc.Allocate1D<float>(4);
-foreach (var (gateUp, down) in new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType.Q5_K, GGMLType.Q5_K) })
+foreach (var (gateUp, down) in new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType.Q5_K, GGMLType.Q5_K), (GGMLType.IQ3_XXS, GGMLType.IQ3_S), (GGMLType.IQ3_XXS, GGMLType.IQ4_XS) })
 {
     using var g = Blocks(gateUp); using var u = Blocks(gateUp); using var d = Blocks(down);
     using var registry = new OperatorRegistry(acc) { QuantizedWeightTypes = new Dictionary<string, GGMLType> { ["g"] = gateUp, ["u"] = gateUp, ["d"] = down } };
@@ -90,6 +91,15 @@ foreach (var (gateUp, down) in new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType
     var mm = registry.FusedDequant;
     double k1 = Time(() => mm.ExpertsGateUp(x.View, g.View, u.View, upPlan.View, act.View, topK, nEmbd, nFf, gateUp, true, 0, 0), reps * 5);
     double k2 = Time(() => mm.ExpertsDown(act.View, d.View, plan.View, output.View, 1, topK, nFf, nEmbd, down), reps * 5);
+    if (gateUp == GGMLType.IQ3_XXS)
+        for (int round = 0; round < 3; round++)
+            foreach (bool inGroup in new[] { false, true })
+            {
+                FusedDequantMatMul.IQTableShared = inGroup;
+                double a = Time(() => mm.ExpertsGateUp(x.View, g.View, u.View, upPlan.View, act.View, topK, nEmbd, nFf, gateUp, true, 0, 0), reps * 5), b = Time(() => mm.ExpertsDown(act.View, d.View, plan.View, output.View, 1, topK, nFf, nEmbd, down), reps * 5);
+                FusedDequantMatMul.IQTableShared = null;
+                Console.WriteLine($"code book in {(inGroup ? "the group" : "a buffer ")}: gate + up + act {a:F1} us, down + sum {b:F1} us");
+            }
     var logits = new float[nExpert];
     using var lb = acc.Allocate1D<float>(nExpert); using var routerT = acc.Allocate1D<float>(nExpert * nEmbd);
     double transposed = Time(() =>

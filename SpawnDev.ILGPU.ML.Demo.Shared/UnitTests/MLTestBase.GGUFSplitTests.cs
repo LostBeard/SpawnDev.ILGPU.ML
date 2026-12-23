@@ -160,7 +160,7 @@ public abstract partial class MLTestBase
         const int K = 512, N = 9;
         var rows = new[] { 7, 0, 8, 7, 3 };
         foreach (var type in new[] { GGMLType.F16, GGMLType.BF16, GGMLType.Q4_0, GGMLType.Q4_1, GGMLType.Q5_0, GGMLType.Q5_1, GGMLType.Q8_0, GGMLType.Q2_K, GGMLType.Q3_K,
-            GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K, GGMLType.MXFP4, GGMLType.IQ4_NL })
+            GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K, GGMLType.MXFP4, GGMLType.IQ4_NL, GGMLType.IQ3_XXS, GGMLType.IQ3_S, GGMLType.IQ4_XS })
         {
             var bytes = new byte[32].Concat(MakeBlocks(type, K * N, new Random(40 + (int)type))).ToArray();   // the data does not start at 0
             var t = new GGUFTensorInfo { Name = "t", Dimensions = new long[] { K, N }, Type = type, DataOffset = 0 };

@@ -34,6 +34,7 @@ public partial class FusedDequantMatMul
     {
         if (!ExpertRows || !Supports(type) || _accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm) return 0;
         if (ExpertRowsOnTensorCores(type, K)) return MmaKQuantGemm.BMS;
+        if (IsIQ(type)) return IqTiles(K) ? TgM : 0;
         return EnableTiledGemm && _accelerator.MaxGroupSize.X >= TgThreads && K % TgK == 0 && K % BlockElements(type) == 0 ? TgM : 0;
     }
 
@@ -63,6 +64,7 @@ public partial class FusedDequantMatMul
             LastGemmKernel = $"experts-mma-{type}" + (turing ? "-sm75" : "");
             return;
         }
+        if (IsIQ(type)) { IqExpertRows(input, weights.Cast<byte, int>(), output, plan, posAt, tiles, K, N, type); return; }
         _expRowsTiled ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<int, Stride1D.Dense>, int, int, int, int, int>(TiledExpertRowsImpl);
         _expRowsTiled(new KernelConfig(tiles * ((N + TgN - 1) / TgN), TgThreads), input, weights.Cast<byte, int>(), output, plan, posAt, tiles, K, N, TypeCode(type));
