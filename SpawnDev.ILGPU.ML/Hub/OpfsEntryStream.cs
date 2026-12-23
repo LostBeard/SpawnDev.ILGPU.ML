@@ -11,7 +11,9 @@ namespace SpawnDev.ILGPU.ML.Hub;
 public interface IRangeReadStream
 {
     /// <summary>The <paramref name="count"/> bytes at each of <paramref name="offsets"/> (positions of this stream, any order), one after another in that order; null when this stream
-    /// cannot do it (any more): the caller reads the ranges one by one then. The caller disposes the result.</summary>
+    /// cannot do it (any more): the caller reads the ranges one by one then. The caller disposes the result.
+    /// <para>The array may lie in shared memory (a SharedArrayBuffer), where several workers can write it at once. Copying it into another array or into .NET, and WebGPU's writeBuffer, take that; a Blob, a TextDecoder and
+    /// crypto.subtle refuse it.</para></summary>
     Task<Uint8Array?> ReadRangesAsync(long[] offsets, int count, CancellationToken cancellationToken = default);
 
     /// <summary><paramref name="counts"/>[i] bytes at <paramref name="offsets"/>[i], one range after another in the order given, without gaps; null as above. Calls may overlap, and the array is the caller's alone. A call
@@ -32,6 +34,9 @@ internal sealed class OpfsEntryStream : BlobStream, IRangeReadStream
     /// <summary>Calls answered by a range reader since the page loaded (tests: the fast way was really taken).</summary>
     internal static int RangeCalls;
 
+    /// <summary>Ranges come in shared memory where the page has it: the workers write into one array instead of sending theirs to be put together, less than half the time for experts. Off only to measure.</summary>
+    internal static bool SharedReads = true;
+
     /// <summary>Whether ranges come through sync access handles (true) or Blob slices (false: no support, or a file is locked by someone else); null before the first range.</summary>
     internal bool? UsesSyncAccess { get { var r = _reader; return r is { IsCompletedSuccessfully: true } ? r.Result.UsesSyncAccess : null; } }
 
@@ -46,8 +51,8 @@ internal sealed class OpfsEntryStream : BlobStream, IRangeReadStream
     /// <summary>Takes the part files' handles, in order, and gives them back when it is disposed.</summary>
     public OpfsEntryStream(Blob whole, List<FileSystemFileHandle> handles, string id) : base(whole) { _handles = handles; Open[this] = id; }
 
-    public Task<Uint8Array?> ReadRangesAsync(long[] offsets, int count, CancellationToken cancellationToken = default) => ReadAsync(r => r.ReadRangesAsync(offsets, count), cancellationToken);
-    public Task<Uint8Array?> ReadRangesAsync(long[] offsets, int[] counts, CancellationToken cancellationToken = default) => ReadAsync(r => r.ReadRangesAsync(offsets, counts), cancellationToken);
+    public Task<Uint8Array?> ReadRangesAsync(long[] offsets, int count, CancellationToken cancellationToken = default) => ReadAsync(r => r.ReadRangesAsync(offsets, count, SharedReads), cancellationToken);
+    public Task<Uint8Array?> ReadRangesAsync(long[] offsets, int[] counts, CancellationToken cancellationToken = default) => ReadAsync(r => r.ReadRangesAsync(offsets, counts, SharedReads), cancellationToken);
 
     private async Task<Uint8Array?> ReadAsync(Func<OPFSRangeReader, Task<Uint8Array>> read, CancellationToken cancellationToken)
     {
@@ -123,9 +128,9 @@ internal sealed class OpfsRangeGroup
     }
 
     /// <summary>Offsets count from the first entry's first byte, over all of them; null once it is closed.</summary>
-    public Task<Uint8Array?> ReadRangesAsync(long[] offsets, int[] counts, CancellationToken cancellationToken) => ReadAsync(r => r.ReadRangesAsync(offsets, counts), cancellationToken);
+    public Task<Uint8Array?> ReadRangesAsync(long[] offsets, int[] counts, CancellationToken cancellationToken) => ReadAsync(r => r.ReadRangesAsync(offsets, counts, OpfsEntryStream.SharedReads), cancellationToken);
     /// <inheritdoc cref="ReadRangesAsync(long[], int[], CancellationToken)"/>
-    public Task<Uint8Array?> ReadRangesAsync(long[] offsets, int count, CancellationToken cancellationToken) => ReadAsync(r => r.ReadRangesAsync(offsets, count), cancellationToken);
+    public Task<Uint8Array?> ReadRangesAsync(long[] offsets, int count, CancellationToken cancellationToken) => ReadAsync(r => r.ReadRangesAsync(offsets, count, OpfsEntryStream.SharedReads), cancellationToken);
 
     private async Task<Uint8Array?> ReadAsync(Func<OPFSRangeReader, Task<Uint8Array>> read, CancellationToken cancellationToken)
     {

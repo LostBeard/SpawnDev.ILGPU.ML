@@ -155,7 +155,7 @@ public sealed class RecurrentStateCache : IDisposable
     /// a run from an earlier cursor writes over what came after it, so snapshots do not hold them.</summary>
     public ArrayView1D<float, Stride1D.Dense> BlockKeys(int layer, int ratio, int width)
     {
-        long n = SparseAttentionKernels.StoreLength(Math.Max(1, MaxPositions / ratio), width);
+        long n = SparseAttentionKernels.StoreLength(Math.Max(1, (MaxPositions + ratio - 1) / ratio), width);      // rounded up: a recorded step makes the key of an unfinished block too
         if (_blockKeys.TryGetValue(layer, out var b))
         {
             if (b.Length >= n) return b.View;                                               // the length follows the K/V cache's, which a session may change between chats
@@ -164,15 +164,29 @@ public sealed class RecurrentStateCache : IDisposable
         return (_blockKeys[layer] = _accelerator.Allocate1D<float>(n)).View;
     }
 
+    /// <summary>What the stores of all sparse-attention layers hold for their blocks 0 to 31, <paramref name="width"/> values a key (tests).</summary>
+    internal async Task<float[]> FirstBlockKeysAsync(int width)
+    {
+        var all = new List<float>();
+        foreach (var layer in _blockKeys.Keys.Order()) all.AddRange(await _blockKeys[layer].View.SubView(0, SparseAttentionKernels.StoreLength(1, width)).CopyToHostAsync().ConfigureAwait(false));
+        return all.ToArray();
+    }
+
     /// <summary>Record the cursor the state now describes (a block without a history still advances it).</summary>
     public void Advance(int pastLen, int seq) => StatePos = pastLen + seq;
 
     /// <summary>The state went on to <paramref name="position"/> without an operator having run: a recorded command plan ran the step (<see cref="WebGPUDecodeCapture"/>).</summary>
     internal void MovedTo(int position) => StatePos = position;
 
-    /// <summary>Whether a step of one token does the same work at every cursor, so that one recorded step can stand for all later ones: true for Gated DeltaNet blocks. A sparse-attention block closes a block of keys every few
-    /// tokens only, and the hash of a PLE block is worked out on the host.</summary>
-    internal bool EveryStepIsAlike => _blockKeys.Count == 0 && _hist.Keys.All(k => k.Slot == SlotGdnConv);
+    /// <summary>Whether a step of one token can do the same work at every cursor, so that one recorded step can stand for later ones. A sparse-attention block closes a block of keys every few tokens only; recorded, it makes the
+    /// unfinished block's key at every token (<see cref="Operators.BlockSelectOperator.EveryStepAlike"/>), but not where <paramref name="pictures"/> give the blocks positions from a table.</summary>
+    internal bool EveryStepIsAlike(bool pictures) => !pictures || _blockKeys.Count == 0;
+
+    // The context lengths from which sparse-attention blocks choose among their key blocks: a step then has more work than one before (layers may differ).
+    private readonly SortedSet<int> _choosesFrom = new();
+    internal void ChoosesFrom(int positions) => _choosesFrom.Add(positions);
+    /// <summary>The same number for two context lengths whose steps have the same work. A recorded step holds for one of them.</summary>
+    internal int WorkAt(int positions) => _choosesFrom.Count(from => positions >= from);
 
     /// <summary>A step failed half way: the state describes no cursor any more, so nothing can continue from it until <see cref="Reset"/>.</summary>
     internal void Invalidate() => StatePos = -1;

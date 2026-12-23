@@ -1,0 +1,41 @@
+// Tests stoppable_plan.js in Chrome: random steps of programs (with a barrier, with a constant, that add to what is there), copies (some with an offset patched for each step) and clears, in blocks that each begin
+// with a router. Run straight through, and with random blocks stopping and going on, every byte of every buffer has to be the same.      node tools/browser-probes/stoppable_plan_test.js
+// BREAK=copies | programs | patch: the same with that part made wrong; the test has to fail then.
+const { chromium } = require(process.env.PW || 'L:/Projects/SpawnGen/tools/studio-browser-test/node_modules/playwright-core'); const fs = require('fs'), path = require('path');
+const body = async wrong => {
+  const api = globalThis.ilgpuStoppablePlan, a = await navigator.gpu.requestAdapter(), d = await a.requestDevice(), U = GPUBufferUsage, S = U.STORAGE | U.COPY_SRC | U.COPY_DST, errors = []; d.onuncapturederror = e => errors.push(e.error.message.slice(0, 300));
+  if (wrong) { const f = d.createShaderModule.bind(d); d.createShaderModule = x => f({ code: (wrong === 'copies') === x.code.includes('workgroup_size(256)') && wrong !== 'patch' ? x.code.replace(/if \(ilgpu_stop\.x != 4294967295u\) \{ return; \}/, 'if (ilgpu_stop.x == 5u) { return; }') : x.code }); }
+  api.keepSources(d); let seed = 12345; const rnd = n => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return (seed >>> 8) % n; };
+  const make = async (code, constants) => { const module = d.createShaderModule({ code }); return d.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: 'main', constants } }); };
+  const W = 5000, ADD = await make('@group(0) @binding(0) var<storage, read_write> x: array<u32>; @group(0) @binding(1) var<storage, read> y: array<u32>; @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) i: vec3u) { if (i.x < arrayLength(&x)) { x[i.x] = x[i.x] * 3u + y[i.x % arrayLength(&y)] + 1u; } }'),
+    MIX = await make(`override K: u32 = 1u; // main( in a comment
+      var<workgroup> w: array<u32, 64>; @group(0) @binding(0) var<storage, read_write> x: array<u32>; fn helper(a: u32) -> u32 { return a ^ (a >> 7u); }
+      @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) i: vec3<u32>, @builtin(local_invocation_index) l: u32) { let at = i.x; w[l] = select(0u, x[at % arrayLength(&x)], at < arrayLength(&x)); workgroupBarrier(); if (at < arrayLength(&x)) { x[at] = helper(x[at]) + w[(l + 1u) % 64u] * K; } }`, { K: 7 }),
+    ROUTE = await make('@group(0) @binding(0) var<storage, read_write> step: array<atomic<u32>>; @group(0) @binding(1) var<storage, read> missing: array<u32>; @group(0) @binding(2) var<storage, read_write> x: array<u32>; @group(0) @binding(3) var<uniform> b: vec4u; @compute @workgroup_size(1) fn main() { if (missing[b.x] != 0u) { atomicMin(&step[1], b.x); } else { x[b.x] = x[b.x] * 5u + 2u; } }');
+  const read = async b => { const r = d.createBuffer({ size: b.size, usage: U.MAP_READ | U.COPY_DST }), e = d.createCommandEncoder(); e.copyBufferToBuffer(b, 0, r, 0, b.size); d.queue.submit([e.finish()]); await r.mapAsync(1); const v = new Uint32Array(r.getMappedRange().slice(0)); r.destroy(); return v; };
+  const plain = (plan) => { const e = d.createCommandEncoder(); for (let i = 0; i < plan.length; i += 7) { if (plan[i] === 0) { const c = e.beginComputePass(); c.setPipeline(plan[i + 1]); c.setBindGroup(0, plan[i + 2]); c.dispatchWorkgroups(plan[i + 3], plan[i + 4], plan[i + 5]); c.end(); } else if (plan[i] === 1) e.copyBufferToBuffer(plan[i + 1], plan[i + 2], plan[i + 3], plan[i + 4], plan[i + 5]); else e.clearBuffer(plan[i + 1], plan[i + 2], plan[i + 3]); } d.queue.submit([e.finish()]); };
+  let steps = 0, stops = 0, replays = 0; const kinds = { program: 0, copy: 0, clear: 0, patched: 0 }, notes = [];
+  for (let round = 0; round < 12 && !notes.length; round++) {
+    const B = 6 + rnd(8), xs = Array.from({ length: 5 }, (_, k) => d.createBuffer({ size: 4 * (W + k * 64), usage: S })), step = d.createBuffer({ size: 32, usage: S }), missing = d.createBuffer({ size: 64 * 4, usage: S }), plan = [], routers = [], patches = [];
+    const bg = (p, ...e) => d.createBindGroup({ layout: p.getBindGroupLayout(0), entries: e.map((buffer, binding) => ({ binding, resource: buffer.size === undefined ? buffer : { buffer } })) });
+    const program = () => { const x = xs[rnd(5)], y = xs[(xs.indexOf(x) + 1 + rnd(4)) % 5]; kinds.program++; if (rnd(2)) plan.push(0, ADD, bg(ADD, x, y), Math.ceil(x.size / 256), 1, 1, rnd(9) === 0 ? 1 : 0); else plan.push(0, MIX, bg(MIX, x), Math.ceil(x.size / 256), 1, 1, 0); };
+    const other = () => { const k = rnd(3), s = xs[rnd(5)], n = 4 * (1 + rnd(2000)); if (k === 0) { kinds.clear++; const o = 4 * rnd(W - n / 4); plan.push(2, s, o, n, 0, 0, 0); } else { kinds.copy++; const t = xs[(xs.indexOf(s) + 1 + rnd(4)) % 5]; if (rnd(2)) { patches.push([plan.length / 7, n]); } plan.push(1, s, 4 * rnd(W - n / 4), t, 4 * rnd(W - n / 4), n, 0); } };
+    for (let k = rnd(5); k > 0; k--) rnd(2) ? program() : other();
+    for (let b = 0; b < B; b++) { const u = d.createBuffer({ size: 16, usage: U.UNIFORM | U.COPY_DST }); d.queue.writeBuffer(u, 0, new Uint32Array([b, 0, 0, 0])); routers.push(plan.length / 7); plan.push(0, ROUTE, bg(ROUTE, step, missing, xs[rnd(5)], u), 1, 1, 1, 0); for (let k = 1 + rnd(6); k > 0; k--) rnd(3) ? program() : other(); }
+    const start = xs.map(x => Uint32Array.from({ length: x.size / 4 }, () => rnd(1 << 24))), T = 3, moved = Array.from({ length: T }, () => patches.map(([, n]) => 4 * rnd(W - n / 4))), go = () => d.queue.writeBuffer(step, 4, new Uint32Array([0xFFFFFFFF])), fill = () => { xs.forEach((x, k) => d.queue.writeBuffer(x, 0, start[k])); d.queue.writeBuffer(missing, 0, new Uint32Array(64)); go(); }, at = patches.map(p => p[0]);
+    const s = await api.makeStoppable(d, plan, step, 4, routers), set = m => { if (wrong === 'patch') at.forEach((e, k) => { plan[e * 7 + 4] = m[k]; }); else api.patchStoppableCopyDst(d, s, at, m); }; kinds.patched += patches.length;
+    fill(); for (let t = 0; t < T; t++) { moved[t].forEach((m, k) => { plan[at[k] * 7 + 4] = m; }); plain(plan); } const want = []; for (const x of xs) want.push(await read(x));
+    fill(); for (let t = 0; t < T; t++) {
+      steps++; set(moved[t]); const gone = new Set(Array.from({ length: B }, (_, b) => b).filter(() => rnd(3) === 0)), table = () => { const v = new Uint32Array(64); gone.forEach(b => { v[b] = 1; }); d.queue.writeBuffer(missing, 0, v); }; table(); const expect = [...gone]; let from = 0;
+      for (let guard = 0; ; guard++) { api.replayStoppable(d, s, from, rnd(3) ? 0 : 5); replays++; const w = (await read(step))[1]; if (w === 0xFFFFFFFF) break; if (w !== expect[0]) { notes.push(`round ${round}: stopped at ${w}, not ${expect[0]}`); break; } expect.shift(); gone.delete(w); table(); go(); from = routers[w]; stops++; if (guard > 40) { notes.push('it never ends'); break; } }
+      if (expect.length && !notes.length) notes.push(`round ${round}: ran to the end past ${expect}`);
+    }
+    for (let k = 0; k < xs.length; k++) { const got = await read(xs[k]); let bad = 0, first = -1; for (let i = 0; i < got.length; i++) if (got[i] !== want[k][i]) { if (first < 0) first = i; bad++; } if (bad) notes.push(`round ${round}: buffer ${k} has ${bad} of ${got.length} words wrong, the first at ${first}`); }
+    api.destroyStoppable(s); [...xs, step, missing].forEach(x => x.destroy());
+  }
+  return { ok: !notes.length && !errors.length, steps, stops, replays, kinds, notes: notes.slice(0, 4), errors: errors.slice(0, 3) };
+};
+(async () => {
+  const b = await chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true }), p = await b.newPage(); await p.route('http://localhost:9/', r => r.fulfill({ contentType: 'text/html', body: '<p>test</p>' })); await p.goto('http://localhost:9/');
+  await p.addScriptTag({ content: fs.readFileSync(path.join(__dirname, 'stoppable_plan.js'), 'utf8') }); const r = await p.evaluate(body, process.env.BREAK || ''); console.log(JSON.stringify(r)); await b.close(); console.log(r.ok ? 'OK' : 'FAILED'); process.exit(r.ok ? 0 : 1);
+})().catch(e => { console.log('ERR ' + e.message.slice(0, 700)); process.exit(2); });
