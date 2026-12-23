@@ -48,6 +48,7 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 120000)]
     public async Task DeviceRoom_ReadsAllOfAPart_AndGivesItBack() => await RunTest(async accelerator =>
     {
+        RequireAtomicsAndScatter(accelerator);      // every thread may write the one result
         await accelerator.SynchronizeAsync(); long before = accelerator.AllocatedDeviceBytes; const int Bytes = 1 << 20;
         using (var parts = new DeviceRoom.DeviceParts(accelerator, Bytes))
         {
