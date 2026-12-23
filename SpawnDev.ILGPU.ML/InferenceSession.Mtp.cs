@@ -129,6 +129,8 @@ public partial class InferenceSession
         public int Most { get; set; } = 4;
         /// <summary>Chooses the token of one row of the trunk's logits (row, vocabulary); called for one token after another until one is not the draft. Null: the best one.</summary>
         internal Func<ArrayView1D<float, Stride1D.Dense>, int, Task<int>>? Choose;
+        /// <summary>Whether a token ends the answer. Such a draft is not checked, and nothing is drafted behind it: the trunk's own next token is the end if the draft was right.</summary>
+        internal Func<int, bool>? Ends;
         /// <summary>Tests: the draft for a position instead of the block's own (which still runs), and every draft of the block in order.</summary>
         internal Func<int, int>? Oracle;
         internal List<int>? Log;
@@ -199,8 +201,8 @@ public partial class InferenceSession
         // the check step of the last round, cut to the rows that gave its first `used` tokens
         private void Settle(int used) { if (_step > 1) session.TakeBackDecode(_step, used); _step = 0; }
 
-        /// <summary>The next one to <see cref="Most"/> + 1 tokens. All tokens of the round before count as used.</summary>
-        public async Task<int[]> NextAsync()
+        /// <summary>The next one to <see cref="Most"/> + 1 tokens, never more than <paramref name="wanted"/>, what the answer can still take. All tokens of the round before count as used.</summary>
+        public async Task<int[]> NextAsync(int wanted = int.MaxValue)
         {
             if (_h == null) throw new InvalidOperationException("StartAsync or Begin first.");
             _mark = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -208,7 +210,7 @@ public partial class InferenceSession
             Lap(ref TakeBackMs);
             int fed = session.DecodePastLen, last = _new[^1], wide = _h.Shape[^1], n = _new.Length;       // positions 0 .. fed - 1 have run; last is for position fed
             // the tokens of the last round with the trunk's residual: what the block keeps
-            int most = Math.Min(Most, session._decodeCache!.MaxSeqLen - fed - 1);       // the check step's last row needs room
+            int most = Math.Min(Math.Min(Most, wanted - 1), session._decodeCache!.MaxSeqLen - fed - 1);       // the check step's last row needs room
             using var ids = Upload(_new);
             var (logits, own) = await session.RunMtpAsync(ids.Tensor, new Tensor(_h.Data.SubView(0, (long)n * wide), new[] { 1, n, wide }, "h"), fed + 1 - n).ConfigureAwait(false);
             session.KeepMtp();
@@ -220,7 +222,7 @@ public partial class InferenceSession
                 Log?.Add(token);
                 if (Oracle != null) (token, sure) = (Oracle(fed + 1 + k), 1);
                 chance *= sure;
-                if (chance < Sure || most < 1) break;
+                if (chance < Sure || most < 1 || Ends?.Invoke(token) == true) break;
                 drafts.Add(token);
                 if (drafts.Count > most) break;
                 using var one = Upload(new[] { token });

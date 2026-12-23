@@ -555,7 +555,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
 
             if (rounds != null)
             {
-                if (ahead.Count == 0) { foreach (int t in await rounds.NextAsync()) ahead.Enqueue(t); used = 0; }
+                if (ahead.Count == 0) { foreach (int t in await rounds.NextAsync(maxNew - step)) ahead.Enqueue(t); used = 0; }
                 used++;
                 if (!await TakeAsync(ahead.Dequeue())) break;
                 continue;
@@ -684,7 +684,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
             stepIds = new[] { next }; // incremental decode: after the prefill, feed only the new token
             if (drafting && _session.MtpReady)
             {
-                rounds = new InferenceSession.MtpRounds(_session); ConfigureRounds?.Invoke(rounds); rounds.Begin(next);
+                rounds = new InferenceSession.MtpRounds(_session) { Ends = t => t == _eosId || stopTokenIds != null && stopTokenIds.Contains(t) }; ConfigureRounds?.Invoke(rounds); rounds.Begin(next);
                 chosen.AddRange(generated);
                 if (sampling || penalizing)
                     rounds.Choose = async (row, vocab) =>
