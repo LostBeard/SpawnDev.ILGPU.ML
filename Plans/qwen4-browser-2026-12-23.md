@@ -97,5 +97,22 @@ A model named in the page's address is offered as one more choice (`?here=1&repo
   | 8 GB | 6.5 in 5.6 | 18 | 27.2 in 18.1 | 51 |
   | 10 GB | 1.9 in 1.7 | 7 | 16.6 in 12.4 | 36 |
 
-- It fits the recorded step: with the lookup on the card nothing in a step depends on the host, so all 40 blocks are one plan. To stop, the replay can use dispatchWorkgroupsIndirect: a small pass behind each router sets the
-  counts of everything behind it to 0 when an expert is missing. No kernel has to know about it. Not built, not measured.
+- It fits the recorded step: with the lookup on the card nothing in a step depends on the host, so all 40 blocks are one plan.
+
+## The replay that stops (Lore, 2026-12-23)
+
+Split with Tuvok: he builds the table of slots, the router on the card and the expert products that read its choices (ExpertRouting); Lore builds stopping, going on, one read a token, and the capture for a model with experts.
+
+- Indirect dispatches are out: Chrome checks each with work of its own. 1,200 dispatches in 40 blocks, RTX 2060, from the first command to the answer (`tools/browser-probes/stop_probe.js`): direct 6.5 ms, indirect 44.6 (Tuvok's
+  warning), direct with a check at each program's start 6.2 to 7.6. With real work behind them: 15.7 without and 16.5 with the check. A stopped step: 6.3, of which 2.7 are the question itself.
+- `tools/browser-probes/stoppable_plan.js`, for ILGPU's webgpuDispatchPlan.js: behind the first router each program is replaced by its twin with `if (stop) return` in front, the flag in a bind group of its own as a uniform
+  buffer (no kernel comes nearer to the limit of storage buffers); copies and clears, which cannot stop, become small programs with the same check. The step goes on from the router that stopped it.
+- Test (`stoppable_plan_test.js`): 36 random steps with 126 stops, programs, copies, clears and patched copies: every byte as in a step that ran straight through. Fails when the check is missing in the copies or in the programs, or
+  when a patched offset does not reach the copy.
+- Needs from ILGPU: each pipeline's WGSL and each bind group's entries kept (`keepSources`, before the kernels are built), the router dispatches marked in the recording, a call that replays from an entry.
+- Open: Qwen4's PLE says DispatchDependsOnData too (its rows depend on the token alone, so they can be read before the step and written like the token id).
+
+## UD-Q2_K_XL on the desktop (Lore, 2026-12-23, Tuvok's a61a088c with IQ3_XXS, IQ3_S, IQ4_XS)
+
+RTX 2060, CUDA, ILGPU 5.4.96-local.6, fp16 K/V, automatic pool: 181 of 183 of llama.cpp's greedy tokens, 174 of 174 where its lead is 0.5 or more, largest log-probability difference 0.42. Load 36 s, 5,520 of 10,240 experts on the
+card (7.2 GB), 35 to 46 ms a token (median of each text; UD-Q4_K_XL 57 to 64), 12.7 GB of RAM for the experts. A 2,048 x 2,048 picture beside UD-Q4_K_XL, second time: 8.9 s with the automatic pool (145 before), 9.4 with 6 GB.
