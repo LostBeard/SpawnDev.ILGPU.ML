@@ -136,6 +136,8 @@ public class OperatorRegistry : IDisposable
     public ContextPictures? Pictures { get; internal set; }
     /// <summary>Host side of Qwen4's PLE (n-gram hash + row reads); set by the session for a model with a PLE table, else null.</summary>
     public GGUF.PleEmbedSource? PleSource { get; set; }
+    /// <summary>The token of the steps to come, when the host knows it before they run: see <see cref="Operators.PleStep"/>.</summary>
+    internal PleStep? PleStep { get; set; }
     /// <summary>The experts of a model whose expert tensors are not on the device whole (the session owns it and sets it at load); null = they are.
     /// The MoE operator makes the experts its router picked resident there and reads them from its slots.</summary>
     internal ExpertStore? Experts { get; set; }

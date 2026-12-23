@@ -76,6 +76,21 @@ Decided (Tuvok, 2026-12-23): uploads through a ring of mapped buffers; the pool 
 3. The full model through OpenCL: RUNS on the RTX 2060 (2026-12-23), UD-Q4_K_XL, 180 of 183 of llama.cpp's tokens and 173 of 174 where its lead is 0.5 or more, the same as CUDA. With a pool of 3,000 MB (NVIDIA's OpenCL takes 3.2 GB at
    most in one buffer) 83 to 97 ms a token, CUDA with the same pool 57 to 64. The RX 590's PC has 16 GB of RAM: the full model cannot run there.
 
+## Shared memory for the expert reads (2026-12-23, branch lore/shared-reads)
+
+SpawnJS 3.0.18-local.1 (Data's feed) reads ranges into a SharedArrayBuffer. OpfsEntryStream and OpfsRangeGroup ask for it; the bytes stay a Uint8Array. Both ways in one run, twice alternating, RTX 2060 PC (NV1080), Chrome 159, median of 11:
+
+| | arrays put together | shared memory |
+|---|---|---|
+| a token: 40 blocks, 60 experts of three tensors, one call a block | 73.4, 79.8 ms | 48.9, 48.4 ms |
+| the same, three calls a block | 85.3, 82.5 | 65.7, 68.3 |
+| 40 ranges of 0.45 MB in one call | 12.1, 12.5 | 5.4, 5.5 |
+| 5 ranges | 1.8 to 3.8 | 1.4, 1.4 |
+
+- Needs a page with shared memory (cross-origin isolated); elsewhere the old way runs by itself. A Blob, a TextDecoder and crypto.subtle refuse such an array; WebGPU's writeBuffer and set() into a mapped staging buffer take it (tools/browser-probes/shared_upload_probe.js, Chrome 159: every byte right).
+- The tests check that the bytes ARE in shared memory where they can be (red-checked with one call left on the old way).
+- Merged the same day: SpawnJS 3.0.18 is on nuget.org.
+
 ## Rehearsal on the AI Chat page, and what the questions cost (Lore, 2026-12-23)
 
 The two-layer Qwen4 file (`qwen4-L03-mtp.gguf`, 2.4 GB) runs on `/ai-chat` in Chrome on the RTX 2060: cached in OPFS, loaded in 29.4 s the first time and 7.5 s from storage, two answers, no lost device, 2.0 GB of the card.
@@ -97,5 +112,31 @@ A model named in the page's address is offered as one more choice (`?here=1&repo
   | 8 GB | 6.5 in 5.6 | 18 | 27.2 in 18.1 | 51 |
   | 10 GB | 1.9 in 1.7 | 7 | 16.6 in 12.4 | 36 |
 
-- It fits the recorded step: with the lookup on the card nothing in a step depends on the host, so all 40 blocks are one plan. To stop, the replay can use dispatchWorkgroupsIndirect: a small pass behind each router sets the
-  counts of everything behind it to 0 when an expert is missing. No kernel has to know about it. Not built, not measured.
+- It fits the recorded step: with the lookup on the card nothing in a step depends on the host, so all 40 blocks are one plan.
+
+## The replay that stops (Lore, 2026-12-23)
+
+Split with Tuvok: he builds the table of slots, the router on the card and the expert products that read its choices (ExpertRouting); Lore builds stopping, going on, one read a token, and the capture for a model with experts.
+
+- Indirect dispatches are out: Chrome checks each with work of its own. 1,200 dispatches in 40 blocks, RTX 2060, from the first command to the answer (`tools/browser-probes/stop_probe.js`): direct 6.5 ms, indirect 44.6 (Tuvok's
+  warning), direct with a check at each program's start 6.2 to 7.6. With real work behind them: 15.7 without and 16.5 with the check. A stopped step: 6.3, of which 2.7 are the question itself.
+- `tools/browser-probes/stoppable_plan.js`, for ILGPU's webgpuDispatchPlan.js: behind the first router each program is replaced by its twin with `if (stop) return` in front, the flag in a bind group of its own as a uniform
+  buffer (no kernel comes nearer to the limit of storage buffers); copies and clears, which cannot stop, become small programs with the same check. The step goes on from the router that stopped it.
+- Test (`stoppable_plan_test.js`): 36 random steps with 126 stops, programs, copies, clears and patched copies: every byte as in a step that ran straight through. Fails when the check is missing in the copies or in the programs, or
+  when a patched offset does not reach the copy.
+- With real kernels (`WebGPUDecodeCapture_StopsAndGoesOn_MatchesRunning`: a tiny Qwen3.5 and a tiny LFM2, points of the test's own that stop every replay 3 to 5 times): difference 0 to running every step, 126 and 77 stops;
+  without the check in the kernels 1,510 at a largest logit of 14,800.
+- The twins of the two-layer Qwen4 file's kernels: 51 different ones (2.0 MB of WGSL) in 3.1 s on a first visit, 64 (3.2 MB) in 2.3 s on a second, built at once with createComputePipelineAsync; none refused.
+- Decided with Data: he puts it into ILGPU 5.4.97, twins as a second pipeline, built while the page answers the ordinary way.
+- Needs from ILGPU: each pipeline's WGSL and each bind group's entries kept (`keepSources`, before the kernels are built), the router dispatches marked in the recording, a call that replays from an entry.
+- Two more things kept Qwen4 from being recorded; both are changed, only the experts' choice is left (Tuvok's ExpertRouting):
+  - The n-gram rows depend on the tokens alone. The page says the token beforehand (`PleStep`), the operator copies the rows from a buffer of its own, and before each replay the page writes the next token's rows there.
+  - Sparse attention closes a block of keys at every 4th token. In a recorded step it makes the unfinished block's key at every token (`BlockSelectOperator.EveryStepAlike`): nobody reads it before the block's last token, which
+    writes the right one; the block's number is worked out in the kernels, from the cursor. Once the context has more blocks than it keeps, a step has more work: the plan says that it does not fit and is recorded again.
+  - `Qwen4Exp_StepsAllAlike_GiveTheSameBits`: 261 steps with the bits of the ordinary way on CUDA and OpenCL, 40 on the CPU, below and above that length, the two ways also in turns. Fails with a wrong block position and with a
+    wrong token for the rows.
+
+## UD-Q2_K_XL on the desktop (Lore, 2026-12-23, Tuvok's a61a088c with IQ3_XXS, IQ3_S, IQ4_XS)
+
+RTX 2060, CUDA, ILGPU 5.4.96-local.6, fp16 K/V, automatic pool: 181 of 183 of llama.cpp's greedy tokens, 174 of 174 where its lead is 0.5 or more, largest log-probability difference 0.42. Load 36 s, 5,520 of 10,240 experts on the
+card (7.2 GB), 35 to 46 ms a token (median of each text; UD-Q4_K_XL 57 to 64), 12.7 GB of RAM for the experts. A 2,048 x 2,048 picture beside UD-Q4_K_XL, second time: 8.9 s with the automatic pool (145 before), 9.4 with 6 GB.

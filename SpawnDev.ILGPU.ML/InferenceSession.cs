@@ -2605,6 +2605,10 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     /// <summary>True when the model reads its GGUF source during inference, not only while loading (Qwen4 gathers 16 rows of an 11.5 GB
     /// n-gram table per token): the stream given to <see cref="CreateFromGGUFStreamAsync"/> must then stay open as long as the session.</summary>
     public bool ReadsGgufSource => _registry.PleSource != null;
+    /// <inheritdoc cref="Operators.OperatorRegistry.PleStep"/>
+    internal Operators.PleStep? PleStep { get => _registry.PleStep; set => _registry.PleStep = value; }
+    internal GGUF.PleEmbedSource? PleSource => _registry.PleSource;
+    internal int AlikeBlockSteps => (_registry.Resolve("BlockSelect") as Operators.BlockSelectOperator)?.AlikeSteps ?? 0;
 
     /// <summary>The routed experts of a model that keeps only part of them on the device; null when all of them are.</summary>
     internal Kernels.ExpertStore? Experts => _registry.Experts;
@@ -3604,6 +3608,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     }
     /// <summary>Whether the session was loaded for pictures (<see cref="SetPictures"/>).</summary>
     public bool TakesPictures => _registry.Pictures != null;
+    internal bool HasPictures => _registry.Pictures is { Pictures.Count: > 0 };
 
     /// <summary>Reset the decode cursor to begin a fresh sequence (reuses the cache allocation).</summary>
     public void ResetGGUFDecode() { _registry.Pictures?.Set(Array.Empty<Kernels.ContextPictures.Picture>()); DecodePastLen = 0; ContextWarning = null; _convStateCache?.Reset(); _recurrentState?.Reset(); if (_mtp != null) { _mtp.State?.Reset(); _mtp.Upto = 0; } }

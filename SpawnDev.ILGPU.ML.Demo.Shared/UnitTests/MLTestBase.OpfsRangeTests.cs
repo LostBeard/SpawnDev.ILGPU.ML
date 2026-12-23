@@ -1,6 +1,8 @@
 using ILGPU.Runtime;
 using SpawnDev.ILGPU.ML.GGUF;
 using SpawnDev.ILGPU.ML.Hub;
+using SpawnDev.SpawnJS;
+using SpawnDev.SpawnJS.JSObjects;
 using SpawnDev.SpawnJS.Toolbox;
 using SpawnDev.UnitTesting;
 
@@ -14,6 +16,13 @@ public abstract partial class MLTestBase
         if (!await cache.IsAvailableAsync()) throw new UnsupportedTestException("OPFS unavailable in this context");
         await cache.ClearAllAsync();
         return cache;
+    }
+
+    /// <summary>In shared memory exactly where the page has it and the reader works on sync handles: otherwise the fast way did not run, and nobody would notice.</summary>
+    private static void CheckShared(Uint8Array got, bool sync, string what)
+    {
+        bool shared = got.JSRef!.Get<string>("buffer.constructor.name") == "SharedArrayBuffer", page = SpawnJSRuntime.Instance.Has("SharedArrayBuffer");
+        if (shared != (sync && page && OpfsEntryStream.SharedReads)) throw new Exception($"{what}: the bytes are {(shared ? "" : "not ")}in shared memory (sync handles {sync}, the page has shared memory: {page})");
     }
 
     /// <summary>Many small ranges of a cached entry in one call: any order, across the borders of its part files, with the sync handles and without them. An open reader locks the files, so
@@ -38,7 +47,7 @@ public abstract partial class MLTestBase
                     var ranges = stream as IRangeReadStream ?? throw new Exception($"{stream.GetType().Name} reads no ranges");
                     using (var got = await ranges.ReadRangesAsync(offsets, Count) ?? throw new Exception("no ranges from an open entry"))
                     {
-                        var bytes = got.ReadBytes();
+                        var bytes = got.ReadBytes(); CheckShared(got, sync, $"sync {sync}");
                         for (int i = 0; i < offsets.Length; i++)
                             if (!bytes.AsSpan(i * Count, Count).SequenceEqual(file.AsSpan((int)offsets[i], Count))) throw new Exception($"sync {sync}: the range at {offsets[i]} is wrong");
                     }
@@ -107,7 +116,7 @@ public abstract partial class MLTestBase
         async Task Check(IRangeReadStream ranges, long[] offsets, int[] counts, string what)
         {
             int calls = OpfsEntryStream.RangeCalls; using var got = await ranges.ReadRangesAsync(offsets, counts) ?? throw new Exception($"{what}: no ranges"); var bytes = got.ReadBytes(); int to = 0;
-            if (OpfsEntryStream.RangeCalls == calls) throw new Exception($"{what}: not read by a range reader");
+            if (OpfsEntryStream.RangeCalls == calls) throw new Exception($"{what}: not read by a range reader"); if (bytes.Length > 0) CheckShared(got, true, what);
             for (int r = 0; r < offsets.Length; to += counts[r++]) for (int i = 0; i < counts[r]; i += i < 64 || i > counts[r] - 64 ? 1 : 61) if (bytes[to + i] != PlaceStream.At(offsets[r] + i)) throw new Exception($"{what}, range {r}, {counts[r]} bytes at {offsets[r]}: byte {i} is wrong");
             if (to != bytes.Length) throw new Exception($"{what}: {bytes.Length} bytes for {to}");
         }
@@ -145,6 +154,11 @@ public abstract partial class MLTestBase
     public async Task OpfsRange_ExpertReads_Benchmark() => await RunTest(async accelerator =>
     {
         if (accelerator.AcceleratorType != AcceleratorType.WebGPU) throw new UnsupportedTestException("one browser lane is enough: no kernels");
+        try { foreach (bool shared in new[] { false, true, false, true }) { OpfsEntryStream.SharedReads = shared; await ExpertReads(shared ? "SHARED memory" : "arrays put together"); } } finally { OpfsEntryStream.SharedReads = true; }
+    });
+
+    private async Task ExpertReads(string way)
+    {
         const int Count = 471_040, Files = 24; const long Part = 16L << 20;      // more files than the reader has workers, as a model has: then a file belongs to one worker
         using var cache = await RangeTestCache("ilgpu-ml-test-ranges-experts", Part); var rnd = new Random(9); var line = new List<string>();
         try
@@ -159,10 +173,10 @@ public abstract partial class MLTestBase
             long[] Block(int b) => Places(b % 2 == 0 ? 1 : 2, 1).SelectMany(o => new[] { o, o + Part * 2, o + Part * 4 }).ToArray(); var blocks = Enumerable.Range(0, 40).Select(Block).ToArray(); int[] Counts(long[] at) => at.Select(_ => Count).ToArray();
             async Task One(long[] at) { using var got = await ranges.ReadRangesAsync(at, Counts(at)) ?? throw new Exception("no ranges"); }
             line.Add($"a token (40 blocks, 60 experts) one block after another, three calls a block {await Time(async () => { foreach (var b in blocks) await Task.WhenAll(Enumerable.Range(0, 3).Select(t => One(b.Where((_, i) => i % 3 == t).ToArray()))); }):F1} ms, one call a block {await Time(async () => { foreach (var b in blocks) await One(b); }):F1}");
-            Console.WriteLine($"[expert reads] {Count} bytes a range: {string.Join("; ", line)}");
+            Console.WriteLine($"[expert reads] {way}, {Count} bytes a range: {string.Join("; ", line)}");
         }
         finally { await cache.ClearAllAsync(); }
-    });
+    }
 
     /// <summary>The same entry open somewhere else, as in a second tab (here: a worker of its own). Held for reading: ranges still go through sync handles. Held exclusively: they come from Blob
     /// slices, with the same bytes. Either way a delete fails, says so, and leaves the entry whole, also when only ONE of its files is held (a tab opens a file at its first range). The other side then dies without closing anything (a crashed tab): its locks go

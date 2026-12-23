@@ -25,6 +25,9 @@ public sealed class SparseAttentionKernels(Accelerator accelerator)
     private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>? _selectGroup;
     private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>? _scoreGroup;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _store;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _meanOfOne;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _carryOne;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float>? _storeOne;
 
     /// <summary>The scores <see cref="Select"/> needs room for: those of as many rows as fit <paramref name="most"/> (16 MB; a row at 128K tokens has 32,768), at least one row, in powers of two
     /// (the number of blocks grows with every fourth token: a buffer of its exact size would be a new one each time).</summary>
@@ -61,6 +64,58 @@ public sealed class SparseAttentionKernels(Accelerator accelerator)
         sum[d] = s;
     }
 
+    // ── One token, the same work at every position ──
+    // A recorded step (WebGPUDecodeCapture) is one row of dispatches whose arguments may grow with the cursor and nothing else. So the key of the block the token stands in is made at every token, also while the block is
+    // unfinished: the store then holds a key nobody reads yet (a query sees a block once its last token is there), and the last token writes the right one. The block's number is worked out in the kernels, from the cursor.
+
+    /// <summary>The mean input [width] of the token's block so far: with the block's last token what <see cref="Means"/> gives.</summary>
+    public void MeanOfOne(ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> sum, ArrayView1D<float, Stride1D.Dense> mean, int past, int ratio, int width)
+    {
+        _meanOfOne ??= accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(MeanOfOneImpl);
+        _meanOfOne(width, x, sum, mean, past, ratio);
+    }
+
+    private static void MeanOfOneImpl(Index1D d, ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> sum, ArrayView1D<float, Stride1D.Dense> mean, int past, int ratio)
+    {
+        float s = past % ratio == 0 ? 0f : sum[d];
+        s += x[d];
+        mean[d] = s / ratio;
+    }
+
+    /// <summary><see cref="Carry"/> after one token at position <paramref name="past"/>.</summary>
+    public void CarryOne(ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> sum, int past, int ratio, int width)
+    {
+        _carryOne ??= accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(CarryOneImpl);
+        _carryOne(width, x, sum, past, ratio);
+    }
+
+    private static void CarryOneImpl(Index1D d, ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> sum, int past, int ratio)
+    {
+        float s = past % ratio == 0 ? 0f : sum[d];
+        s += x[d];
+        sum[d] = (past + 1) % ratio == 0 ? 0f : s;
+    }
+
+    /// <summary>The normed key [width] of the block of position <paramref name="past"/>, rotated as <see cref="RoPEKernel"/> rotates it (pairs half a rotation apart, the block's number for a position, frequencies times
+    /// <paramref name="ratio"/>), into the store.</summary>
+    public void StoreOne(ArrayView1D<float, Stride1D.Dense> normed, ArrayView1D<float, Stride1D.Dense> keys, int past, int ratio, int width, int rotary, float ropeBase)
+    {
+        _storeOne ??= accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float>(StoreOneImpl);
+        _storeOne(width, normed, keys, past, ratio, width, rotary, ropeBase);
+    }
+
+    private static void StoreOneImpl(Index1D k, ArrayView1D<float, Stride1D.Dense> normed, ArrayView1D<float, Stride1D.Dense> keys, int past, int ratio, int width, int rotary, float ropeBase)
+    {
+        int block = past / ratio, half = rotary / 2, i = k >= half ? k - half : k;
+        float value = normed[k];
+        if (k < rotary)
+        {
+            float theta = block * (1f / MathF.Pow(ropeBase, 2f * i / (float)rotary)) / (1f / ratio), cos = MathF.Cos(theta), sin = MathF.Sin(theta), a = normed[i], b = normed[i + half];
+            value = k >= half ? a * sin + b * cos : a * cos - b * sin;
+        }
+        keys[KeyAt(block, k, width)] = value;
+    }
+
     /// <summary>The store holds 32 blocks interleaved: value d of all 32, then value d + 1. Threads next to each other score blocks next to each other, so a warp reads one memory line at a time.
     /// Block after block they read 32 lines at once and long contexts ran at a tenth of the card's bandwidth.</summary>
     private const int Lanes = 32;
@@ -84,9 +139,9 @@ public sealed class SparseAttentionKernels(Accelerator accelerator)
     /// scores: scratch of <see cref="ScoreRoom"/>.
     /// </summary>
     public void Select(ArrayView1D<float, Stride1D.Dense> q, ArrayView1D<float, Stride1D.Dense> keys, ArrayView1D<float, Stride1D.Dense> lists, ArrayView1D<float, Stride1D.Dense> scores,
-        int rows, int past, int heads, int width, int ratio, int budget)
+        int rows, int past, int heads, int width, int ratio, int budget, int room = 0)
     {
-        int blocks = (past + rows) / ratio;                                                 // the last row sees this many
+        int blocks = room > 0 ? room : (past + rows) / ratio;                               // the last row sees this many; a recorded step launches for all the store has room for, and each row still looks at its own only
         if (blocks == 0) return;
         _score ??= accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>(ScoreImpl);
         int batch = (int)Math.Min(rows, scores.Length / blocks);

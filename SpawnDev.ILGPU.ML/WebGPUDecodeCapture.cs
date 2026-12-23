@@ -95,14 +95,17 @@ public sealed class WebGPUDecodeCapture : IDisposable
     internal static bool CanStart(InferenceSession session)
     {
         int at = session.DecodePastLen; bool state = session.ConvStateCache != null || session.RecurrentState != null;
-        return (at > 0 || !state) && session.RotaryShift(at) is int shift && session.RotaryShift(at + 1) == shift;
+        return (at > 0 || !state) && session.RotaryShift(at) is int shift && session.RotaryShift(at + 1) == shift && WorkOf(session, at) == WorkOf(session, at + 1);
     }
+    // Which of a model's kinds of step the one at a cursor is: sparse attention has more to do once the context has more blocks than it keeps.
+    private static int WorkOf(InferenceSession session, int at) => session.RecurrentState?.WorkAt(at + 1) ?? 0;
     /// <summary>Tests: runs when all passes of a capture are done and nothing is decided yet; what it throws makes the capture fail there.</summary>
     internal static Action? BeforeComparing { get; set; }
     /// <summary>Whether this plan's rotary positions are right at the session's cursor: the pictures before it move them as much as they did where the plan was recorded. Another context, with other pictures or none, needs a plan of
     /// its own.</summary>
-    internal bool Fits(InferenceSession session) => session.RotaryShift(session.DecodePastLen) == _rotaryShift;
-    private int? _rotaryShift;
+    internal bool Fits(InferenceSession session) => session.RotaryShift(session.DecodePastLen) == _rotaryShift && WorkOf(session, session.DecodePastLen) == _work;
+    private int? _rotaryShift; private int _work;
+    private Operators.PleStep? _ple;      // where the plan takes the n-gram rows of its token from
 
     // What a session keeps besides its K/V rows, at one cursor: every run of a step moves it on, so a cursor that runs again needs it put back first.
     private sealed class StepState : IDisposable
@@ -162,8 +165,22 @@ public sealed class WebGPUDecodeCapture : IDisposable
     /// </summary>
     public static async Task<WebGPUDecodeCapture?> TryCaptureAsync(InferenceSession session, float tokenId, GpuArgMax? argmax = null)
     {
-        var acc = session.Accelerator;
-        if (acc is not WebGPUAccelerator webGpu) return null;
+        if (session.Accelerator is not WebGPUAccelerator webGpu) return null;
+        // Qwen4: its n-gram rows depend on the tokens alone (said beforehand, the step reads nothing back for them), and its sparse attention works on the unfinished block too, so that every step is alike.
+        var ple = session.PleSource == null ? null : new Operators.PleStep(webGpu, (int)tokenId); WebGPUDecodeCapture? made = null;
+        session.PleStep = ple; Operators.BlockSelectOperator.EveryStepAlike = true;
+        try
+        {
+            made = await CaptureAsync(session, webGpu, tokenId, argmax);
+            if (made != null) { made._ple = ple; made._work = WorkOf(session, made._p0); }
+            return made;
+        }
+        finally { session.PleStep = null; Operators.BlockSelectOperator.EveryStepAlike = false; if (made == null) ple?.Dispose(); }
+    }
+
+    private static async Task<WebGPUDecodeCapture?> CaptureAsync(InferenceSession session, WebGPUAccelerator webGpu, float tokenId, GpuArgMax? argmax)
+    {
+        Accelerator acc = webGpu;
         // 🔴 Data-dependent dispatch (MoE routing, Qwen4's PLE hash). The P0 / P0+1 diff below cannot see it: both probes run the SAME token, so the routing either
         // matches (the plan then keeps this token's experts for every later token) or differs (and is fitted as if it were linear in the cursor).
         var dataDispatched = session.DataDispatchedOperatorTypes;
@@ -173,9 +190,9 @@ public sealed class WebGPUDecodeCapture : IDisposable
                 + $"({string.Join(", ", dataDispatched)}); decoding directly.");
             return null;
         }
-        if (session.RecurrentState is { EveryStepIsAlike: false })
+        if (session.RecurrentState is { } kept && !kept.EveryStepIsAlike(session.HasPictures))
         {
-            Console.WriteLine("[capture] decode capture refused: the model's steps are not alike (sparse attention / PLE); decoding directly.");
+            Console.WriteLine("[capture] decode capture refused: the model's steps are not alike (sparse attention with pictures in the context); decoding directly.");
             return null;
         }
         if (!CanStart(session)) throw new InvalidOperationException($"no decode capture at cursor {session.DecodePastLen}: see {nameof(CanStart)}");
@@ -571,6 +588,8 @@ public sealed class WebGPUDecodeCapture : IDisposable
         var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
         int dp = pastLen - _p0;
         _queue.WriteBuffer(_inputRawBuf, (ulong)_inputRawOfs, BitConverter.GetBytes(tokenId));
+        if (_ple != null)
+            await _ple.FillAsync(_session.PleSource!, (int)tokenId, pastLen, (view, rows) => { var (buf, at) = RawOf((IContiguousArrayView)view.BaseView); _queue.WriteBuffer(buf, (ulong)at, System.Runtime.InteropServices.MemoryMarshal.AsBytes(rows.AsSpan()).ToArray()); });
         var ta = System.Diagnostics.Stopwatch.GetTimestamp();
 
         foreach (var (snap, ofs, v0, slope) in _scalarPatches)
@@ -620,6 +639,7 @@ public sealed class WebGPUDecodeCapture : IDisposable
     {
         try { _plan.Dispose(); } catch { }
         try { _inputBuf.Dispose(); } catch { }
+        try { _ple?.Dispose(); } catch { }
         // Only now: the plan's bind groups read these slots on every replay.
         try { _arena?.Dispose(); } catch { }
         _poolPins?.Dispose();

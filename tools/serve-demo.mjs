@@ -15,12 +15,14 @@ const MODELS = process.argv[4] ? path.resolve(process.argv[4]) : null;
 
 function modelFile(urlPath) {
   const m = /^\/models\/([\w.-]+)\/([\w.-]+)\/resolve\/[\w.-]+\/(.+)$/.exec(urlPath);
-  if (!MODELS || !m || m[3].split(/[\\/]/).includes("..")) return null;
+  if (!MODELS || !m) return null;
+  const inside = (f) => f.startsWith(MODELS + path.sep);      // owner and name can be ".." too
   const plain = path.join(MODELS, m[1], m[2], m[3]);
+  if (!inside(plain)) return null;
   if (fs.existsSync(plain)) return plain;
   const snapshots = path.join(MODELS, `models--${m[1]}--${m[2]}`, "snapshots");
   if (!fs.existsSync(snapshots)) return null;
-  return fs.readdirSync(snapshots).map((s) => path.join(snapshots, s, m[3])).find((f) => fs.existsSync(f)) ?? null;
+  return fs.readdirSync(snapshots).map((s) => path.join(snapshots, s, m[3])).find((f) => inside(f) && fs.existsSync(f)) ?? null;
 }
 
 function sendModel(req, res, file) {
