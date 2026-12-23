@@ -87,6 +87,6 @@ SpawnJS 3.0.18-local.1 (Data's feed) reads ranges into a SharedArrayBuffer. Opfs
 | 40 ranges of 0.45 MB in one call | 12.1, 12.5 | 5.4, 5.5 |
 | 5 ranges | 1.8 to 3.8 | 1.4, 1.4 |
 
-- Needs a page with shared memory (cross-origin isolated); elsewhere the old way runs by itself. A Blob, a TextDecoder and crypto.subtle refuse such an array; writeBuffer and set take it.
+- Needs a page with shared memory (cross-origin isolated); elsewhere the old way runs by itself. A Blob, a TextDecoder and crypto.subtle refuse such an array; WebGPU's writeBuffer and set() into a mapped staging buffer take it (tools/browser-probes/shared_upload_probe.js, Chrome 159: every byte right).
 - The tests check that the bytes ARE in shared memory where they can be (red-checked with one call left on the old way).
 - Merge into the main line when SpawnJS 3.0.18 is on nuget.org: this branch pins the local package.
