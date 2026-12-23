@@ -142,7 +142,7 @@ Done and proven:
 OPEN, in this order:
 1. The full model on NV1080: DONE (2026-12-22). UD-Q4_K_XL, 40 blocks, RTX 2060 12 GB, 7.2 GB of experts on the card, all in host memory: 43-54 ms a token on four prompts,
    180 of 183 of llama.cpp's greedy tokens, 173 of 174 where its lead is 0.5 or more. Unsloth's llama.cpp on the same PC: 50 ms.
-2. The prefix-reuse veto of the recurrent state has no test of its own yet.
+2. The prefix-reuse veto of the recurrent state: DONE, `GgufGenerator_RecurrentState_ReusesThePrefixOnlyWhereItEnded`.
 3. Browser PLE rows: DONE (2026-12-22). A cached entry's stream also reads many ranges in one call (`Hub/OpfsEntryStream.cs`, `IRangeReadStream`), through
    SpawnDev.SpawnJS 3.0.17's `OPFSRangeReader`: read-only sync access handles in 8 workers, one file a worker. `GGUFModel.GetTensorRowsFloat32Async` uses it, also inside
    a split model; every other stream reads row by row as before. MEASURED, NV1080, SATA SSD, Chrome, 11.8 GB in 88 parts, 72-byte rows:
@@ -158,8 +158,9 @@ OPEN, in this order:
    and in five decode orders (3e-6, five lanes); real blocks 0, 1, 3 (quantized), 3,000 tokens: logits within 0.0011 over the whole vocabulary, attending everything is 0.059 off.
    State between steps: the finished keys by block, 128 values each = 1.3 KB a token over 10 layers as fp32 (160 MB at 128K tokens), and the summed inputs of the unfinished block
    (in snapshots). The key's projection is linear, so the four inputs are averaged first: one product a block instead of one a token; queries are projected only when a position
-   has more blocks than it may keep. OPEN: a decode step's attention is serial over up to 2,051 keys, 1.7 ms a block on an RTX 2060 (17 ms a token): Tuvok.
-6. Later: MTP / dflash, vision.
+   has more blocks than it may keep. A decode step's attention was serial over up to 2,051 keys, 1.7 ms a block on an RTX 2060: DONE (Tuvok's SplitKeys kernels, 2026-12-22; one query
+   over 1,024 keys on this shape 0.1 ms).
+6. MTP: DONE (2026-12-22), `Plans/qwen4-mtp-2026-12-22.md`. Later: vision, the full model in a browser, dflash.
 
 Decode speed, measured (RTX 2060, i7-4770, blocks 0, 1, 3 of UD-Q4_K_XL, fp32 K/V, all experts resident, `GGUFFORCED ... profile`, step = median of 20, 0.8 ms of it the tool's
 own logits copy; 2026-12-22):

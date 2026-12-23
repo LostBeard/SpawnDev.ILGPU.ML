@@ -94,6 +94,39 @@ if (args.Length >= 3 && args[0] == "BPECHECK")
     return bad == 0 ? 0 : 1;
 }
 
+// Qwen3-VL's / Qwen4's vision tower against its numpy reference: GGUFVISION <mmproj.gguf> <qwen4_vision_ref.py --dump .npz> [CUDA|CPU|OPENCL] [times]
+if (args.Length >= 3 && args[0] == "GGUFVISION")
+{
+    using var zip = System.IO.Compression.ZipFile.OpenRead(args[2]);
+    byte[] Entry(string name) { using var from = (zip.GetEntry(name + ".npy") ?? throw new InvalidDataException($"no '{name}' in {args[2]}")).Open(); using var ms = new MemoryStream(); from.CopyTo(ms); return ms.ToArray(); }
+    (byte[] Data, int[] Shape) Npy(string name)
+    {
+        var raw = Entry(name); int head = BitConverter.ToUInt16(raw, 8); string text = System.Text.Encoding.ASCII.GetString(raw, 10, head);
+        if (raw[6] != 1 || text.Contains("'fortran_order': True")) throw new InvalidDataException($"'{name}' is no plain .npy");
+        return (raw[(10 + head)..], System.Text.RegularExpressions.Regex.Match(text, @"'shape': \(([^)]*)\)").Groups[1].Value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(int.Parse).ToArray());
+    }
+    var (rgb, size) = Npy("picture"); var (raw, outShape) = Npy("out"); var want = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(raw).ToArray();
+    string on = args.Length > 3 ? args[3].ToUpperInvariant() : "CUDA";
+    using var ctx = MLContext.Create().ToContext();
+    using var acc = on == "CPU" ? ctx.GetPreferredDevice(preferCPU: true).CreateAccelerator(ctx) : ctx.Devices.First(d => d.AcceleratorType.ToString().Equals(on, StringComparison.OrdinalIgnoreCase)).CreateAccelerator(ctx);
+    var clock = System.Diagnostics.Stopwatch.StartNew(); using var file = File.OpenRead(args[1]);
+    using var tower = await SpawnDev.ILGPU.ML.Pipelines.Qwen3VisionEncoder.CreateAsync(acc, file);
+    Console.WriteLine($"# {acc.Name} ({acc.AcceleratorType}), load {clock.Elapsed.TotalSeconds:F1} s; picture {size[1]} x {size[0]} -> {string.Join(" x ", outShape)}");
+    for (int run = 0; run < (args.Length > 4 ? int.Parse(args[4]) : 2); run++)
+    {
+        clock.Restart(); var (rows, tr, tc) = await tower.EncodeAsync(rgb, size[1], size[0]); double ms = clock.Elapsed.TotalMilliseconds; using var _ = rows;
+        var got = rows.GetAsArray1D(); int wide = outShape[1]; double sum = 0, big = 0, all = 0, cosine = 2;
+        for (int r = 0; r < outShape[0]; r++)
+        {
+            double dot = 0, a = 0, b = 0;
+            for (int i = r * wide; i < (r + 1) * wide; i++) { double d = got[i] - want[i]; sum += d * d; big = Math.Max(big, Math.Abs(d)); all += (double)want[i] * want[i]; dot += (double)got[i] * want[i]; a += (double)got[i] * got[i]; b += (double)want[i] * want[i]; }
+            cosine = Math.Min(cosine, dot / Math.Sqrt(a * b));
+        }
+        Console.WriteLine($"run {run}: {tr} x {tc} tokens in {ms:F0} ms; difference rms {Math.Sqrt(sum / want.Length):E2} of {Math.Sqrt(all / want.Length):F4}, largest {big:E2}, smallest cosine of a token {cosine:F7}");
+    }
+    return 0;
+}
+
 // One prefill pass of a GGUF from a path: the top log-probabilities of the last position in the format of tools/qwen4exp-ref/qwen4exp_ref.py, to compare the two.
 //   dotnet run --project SpawnDev.ILGPU.ML.DemoConsole -c Release -- GGUFTOP <model.gguf> <id,id,...|text:...> [CUDA|CPU] [top=20]
 if (args.Length >= 3 && args[0] == "GGUFTOP")
@@ -351,6 +384,7 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
             var ids = tok.Encode(File.ReadAllText(text![..text!.LastIndexOf(':')]))[..textTokens];
             session.ResetGGUFDecode(); await Step(ids[..prefix]); Experts();
             var ms = sizes.ToDictionary(m => m, _ => new List<double>()); var missed = sizes.ToDictionary(m => m, _ => 0L); int at = prefix; Dictionary<int, List<double>> first = sizes.ToDictionary(m => m, _ => new List<double>()), second = sizes.ToDictionary(m => m, _ => new List<double>());
+            var why = new Dictionary<(int M, int Which), List<(double Ms, long Misses, int Allocs, double AllocMs, int Gcs)>>();      // the first, the second and the later steps of a size
             for (int round = 0; at + sizes.Length * share <= ids.Length; round++)
             {
                 if (round > 1)
@@ -361,9 +395,11 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
                 foreach (int m in sizes)
                     for (int done = 0; done + m <= share; done += m, at += m)
                     {
-                        long before = session.Experts?.Misses ?? 0;
+                        long before = session.Experts?.Misses ?? 0; int allocs = BufferPool.TotalDeviceAllocations; double allocMs = BufferPool.TotalDeviceAllocationMs; int gcs = GC.CollectionCount(0);
                         sw.Restart(); await Step(ids[at..(at + m)]);
                         if (round == 0) continue;                       // compiles
+                        int which = Math.Min(done / m, 2); if (!why.TryGetValue((m, which), out var w)) why[(m, which)] = w = new();
+                        w.Add((sw.Elapsed.TotalMilliseconds, (session.Experts?.Misses ?? 0) - before, BufferPool.TotalDeviceAllocations - allocs, BufferPool.TotalDeviceAllocationMs - allocMs, GC.CollectionCount(0) - gcs));
                         if (done == 0) first[m].Add(sw.Elapsed.TotalMilliseconds); else if (done == m) second[m].Add(sw.Elapsed.TotalMilliseconds);
                         ms[m].Add(sw.Elapsed.TotalMilliseconds); missed[m] += (session.Experts?.Misses ?? 0) - before;
                     }
@@ -373,6 +409,9 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
                 var t = ms[m].Order().ToArray();
                 Console.WriteLine($"{m} tokens a step: {t.Length,4} steps, median {t[t.Length / 2],6:F1} ms, mean {t.Average(),6:F1} ms = {t.Average() / m,5:F1} a token, {missed[m] / (double)t.Length,6:F1} misses a step; right after a step of another size {first[m].Average():F0} ms, the one after it {second[m].Average():F0}");
             }
+            foreach (int m in sizes)
+                Console.WriteLine($"  {m} tokens: " + string.Join(" | ", why.Where(e => e.Key.M == m).OrderBy(e => e.Key.Which).Select(e => $"{(e.Key.Which == 0 ? "first" : e.Key.Which == 1 ? "second" : "later")} {e.Value.Average(v => v.Ms):F1} ms, {e.Value.Average(v => v.Misses):F0} misses, "
+                    + $"{e.Value.Average(v => v.Allocs):F1} new buffers in {e.Value.Average(v => v.AllocMs):F1} ms, {e.Value.Average(v => v.Gcs):F1} GCs")));
             return 0;
         }
         if (args.Contains("profile"))   // where a decode step goes: by op type, by block, and the nodes outside the blocks (what does not grow with the block count)

@@ -42,7 +42,7 @@ public sealed record GGUFQuantizedWeight(byte[] Bytes, GGMLType Type, long Strea
 /// [K, N] at upload (the declared MatMul B orientation), done natively in the element dtype.</param>
 public sealed record GGUFLowPWeight(byte[] Bytes, TensorDataType DType, long StreamOffset, int StreamByteSize, bool Transpose);
 
-public static class GGUFGraphBuilder
+public static partial class GGUFGraphBuilder
 {
     /// <summary>
     /// When true, the LM head computes logits for ONLY the last sequence position at prefill (a Slice on the
@@ -67,7 +67,7 @@ public static class GGUFGraphBuilder
         Dictionary<string, GGUFQuantizedWeight> QuantizedWeights,
         HashSet<string> TransposeOnUpload,
         Dictionary<string, GGUFLowPWeight> LowPWeights) BuildGraph(GGUFModel model, bool acceptInputsEmbeds = false, bool? lastPositionLogits = null)
-        => Build(model, acceptInputsEmbeds, lastPositionLogits, residualOutput: false, mtp: false);
+        => IsQwen3Vision(model) ? BuildQwen3Vision(model) : Build(model, acceptInputsEmbeds, lastPositionLogits, residualOutput: false, mtp: false);
 
     /// <summary>Whether the file has a block for speculative decoding that <see cref="BuildMtpGraph"/> can build (Qwen4: blk.N with nextn.* tensors behind the trunk).</summary>
     public static bool HasMtp(GGUFModel model) => FindTensor(model, $"blk.{TrunkLayerCount(model)}.nextn.eh_proj.weight") != null && FindTensor(model, "blk.0.hc_attn_norm.weight") != null;

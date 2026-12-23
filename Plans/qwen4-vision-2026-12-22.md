@@ -1,0 +1,63 @@
+# Qwen4: pictures (plan, Lore, 2026-12-22)
+
+Goal: a picture in a chat with Qwen4-35B-A3B gives the answer llama.cpp gives. Reference: llama.cpp (MIT, `C:/Users/TJ/.unsloth/llama.cpp`, attribution where code follows it). Read in its code and in the header of
+Unsloth's `mmproj-F16.gguf` (858 MB, 334 tensors; also BF16 and F32), and in the original (transformers, `modeling_qwen4_moe.py`, Apache-2.0).
+
+State 2026-12-22 18:35: the tower's reference values stand. `tools/qwen4exp-ref/qwen4_vision_ref.py` (numpy, fp32) against llama.cpp's own library (`vision_llama.py`, mtmd.dll on the CPU), a drawn picture of 256 x 192,
+48 tokens: difference 0.0011 rms of 0.065, cosine of a token 0.998 to 1.000, and 0.00003 / 0.99999 once the reference rounds the patch input and the GELU to 16 bits as ggml does. So the difference is llama.cpp's rounding.
+
+The tower itself is built: `GGUF/GGUFGraphBuilder.Qwen3Vision.cs` (the graph), `Pipelines/Qwen3VisionEncoder.cs` (its inputs, and running it). Real tower, CUDA, against numpy (GGUFVISION <mmproj> <npz>), RTX 2060:
+
+| picture | patches | difference rms / of | smallest cosine of a token | time |
+|---|---|---|---|---|
+| 256 x 192 | 192 | 3.2e-6 / 0.065 | 1.0000000 | 0.26 s |
+| 992 x 416 | 1,612 | 7.7e-7 / 0.050 | 1.0000000 | 9.2 s |
+| 768 x 768 | 2,304 | 1.6e-6 / 0.056 | 0.9999999 | 18.1 s |
+
+The time grows with the square of the patches: heads of 72 get the per-query attention kernel today. Tuvok builds the fast one for them (whole prompts and no mask on the SplitKeys kernel).
+Tiny tower with heads of 72 (`tools/qwen4exp-ref/make_tiny_vision.py`, tests `Qwen3Vision_*`): right to 1.2e-6 on CUDA, WebGPU, OpenCL, CPU and Wasm. WebGL has not been run.
+On the way: our `Gelu` operator ignored ONNX's `approximate = "tanh"`; it does both forms now. The GGUF graph of the Gemma family still asks for the exact one where the originals have tanh: Tuvok changes that.
+
+## The vision tower (`clip.projector_type = qwen3vl_merger`, `tools/mtmd/models/qwen3vl.cpp`)
+
+| | |
+|---|---|
+| patches | 16 x 16, two kernels (`v.patch_embd.weight`, `.weight.1`), one per time slot: a still picture goes through both, the results are added; then the bias |
+| order | merge blocks of 2 x 2 patches, row by row; inside a block row by row |
+| position | learned, 48 x 48 x 1152 (`v.position_embd`), resized to the picture's patch grid, bilinear with ALIGNED CORNERS, added |
+| 27 blocks | `x += out(attn(rope(qkv(ln1 x))))`, `x += down(gelu(up(ln2 x)))`; width 1152, 16 heads of 72, MLP 4304, layer norm eps 1e-6, full attention over the picture |
+| rope | 2D, theta 10,000: half of the pairs turn by the patch row, half by the column |
+| merger | `post_ln`, four neighbours side by side (4608), `mm.0`, GELU, `mm.2` -> 2048 = the model's width |
+| deepstack | none: `is_deepstack_layers` is false for all 27 |
+
+`clip.use_gelu` is true: `FFN_GELU` in the blocks, and the merger has it fixed. In ggml that is the tanh form (`ggml_gelu`; the exact one is `ggml_gelu_erf`). The original
+has the tanh form in the blocks (`gelu_pytorch_tanh`) but the EXACT one in the merger (`nn.GELU`). We follow the original.
+Size: `smart_resize` to multiples of 32 px (Python's round, half to even), aspect kept, within the smallest and largest pixel count; bicubic; mean and std 0.5.
+The original allows 65,536 to 16,777,216 pixels (64 to 16,384 tokens), llama.cpp 8 to 4,096 tokens. A 768 x 768 picture is 2,304 patches and 576 tokens.
+
+## The language side (`src/models/qwen4exp.cpp`)
+
+1. The text around a picture: `<|vision_start|>` (248053), one `<|image_pad|>` (248056) per merged token, `<|vision_end|>` (248054). The rows of the pads are the tower's instead of the token table's.
+2. n-gram table (PLE): a picture's tokens hash as `<|image_pad|>` (`qwen4exp.ple.image_token_id`). With the pads in `input_ids` our hash does that already. So: keep the ids AND replace rows, not `inputs_embeds` alone
+   (`GGUFGraphBuilder` refuses that for this architecture, for this reason).
+3. Positions: interleaved M-RoPE (`LLAMA_ROPE_TYPE_IMROPE`), sections 11 / 11 / 10 of the 32 pairs for time, row, column. Text has the same number in all three, which is the plain rope we run today. A picture that
+   starts at position p has time p, row p + y, column p + x for all its tokens, and the text goes on at p + max(rows, columns), NOT at p + tokens.
+   From then on a token's rope position is no longer its index. Both are needed: the index for the K/V store and the recurrent state, the position for the rope.
+4. The rope is applied in the 10 attention blocks (q, k), in the sparse attention's selection (query, and the averaged key of a block of tokens, which gets the position of its FIRST token, all three parts:
+   `qwen4exp.cpp:1016`; the original does the same, "group-start M-RoPE"), and in the MTP block.
+5. Gated DeltaNet has no positions: nothing to do.
+6. Prefix reuse compares token ids. Two pictures of one size have the same ids: the picture itself has to be part of the comparison, or the second one is answered with the first.
+
+## Steps, each checked before the next
+
+1. Reference values: numpy for a tiny tower, llama.cpp for the real one (patch embedding, block 1, last block, merger; a picture made for the test). Unsloth's `llama-server.exe` with `mtmd.dll` is built on NV1080,
+   for the answers of step 6.
+2. The tower on every backend that can run it; the tiny one as a unit test, the real one by the command line.
+3. Rope positions apart from the index in the attention, the selection and the MTP block; text alone must keep its bits.
+4. Rows of a picture in place of the pads; prompts in parts; prefix reuse.
+5. Chat template, picture loading and resizing, `GgufGenerator` / the pipeline.
+6. The full model against llama.cpp: greedy answers about a few pictures, with and without drafts.
+
+Open for Tuvok: `QwenImage/QwenVisionEncoder.cs` is Qwen2.5-VL's tower on hand-written kernels (`DiTKernels`), its weights from safetensors. A second such class, or the tower as a graph through `InferenceSession`
+(layer norm, GELU, rotary and attention exist as operators, the GGUF loader and quantized weights come for free)? My choice is the graph, unless he knows a reason against it.
+Not in this plan: video (two frames a time slot, time stamps in the text), several pictures larger than the prompt parts allow to be tested here.

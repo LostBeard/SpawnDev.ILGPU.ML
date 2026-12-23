@@ -722,7 +722,7 @@ public static class GraphOptimizer
             for (int slot = 0; slot < 2 && gi < 0; slot++)
             {
                 int g = Prod(m.Inputs[slot]), a = Prod(m.Inputs[1 - slot]);
-                if (g >= 0 && a >= 0 && nodes[g].OpType == "Gelu" && nodes[a].OpType == "Slice") { gi = g; ai = a; }
+                if (g >= 0 && a >= 0 && nodes[g].OpType == "Gelu" && !IsTanhGelu(nodes[g]) && nodes[a].OpType == "Slice") { gi = g; ai = a; }
             }
             if (gi < 0) continue;
             var gelu = nodes[gi]; var sA = nodes[ai];
@@ -1320,6 +1320,9 @@ public static class GraphOptimizer
     }
 
     /// <summary>Read a 1-element constant (initializer or folded value) as a float, if it is known.</summary>
+    // GELU in its tanh form: the fused nodes have the exact one only, so it stays a node of its own.
+    private static bool IsTanhGelu(GraphNode node) => node.OpType == "Gelu" && node.Attributes != null && node.Attributes.TryGetValue("approximate", out var a) && a.ValueKind == JsonValueKind.String && a.GetString() == "tanh";
+
     private static bool TryConstScalar(ModelGraph graph, string name, out float value)
     {
         value = 0f;
@@ -1573,7 +1576,7 @@ public static class GraphOptimizer
                         // query_pos_head `Clip(-10, 10)` zeroed every negative position embedding (logits off by 4,
                         // boxes by 0.3 against onnxruntime; MEASURED 2026-11-08). The Clip stays its own exact node
                         // after the fused MatMul+bias.
-                        if (candidate.OpType is "Relu" or "Gelu" or "Sigmoid" or "Tanh")
+                        if (candidate.OpType is "Relu" or "Gelu" or "Sigmoid" or "Tanh" && !IsTanhGelu(candidate))
                         {
                             activationType = candidate.OpType;
                             actIdx = j;

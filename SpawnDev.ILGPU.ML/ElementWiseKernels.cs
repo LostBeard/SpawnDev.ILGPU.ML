@@ -646,6 +646,12 @@ public class ElementWiseKernels : IDisposable
         GeluKernel(count, input, output);
     }
 
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _geluTanhKernel;
+    private static void GELUTanhImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output) => output[idx] = Trellis2.KernelMath.Activate(input[idx], 2);
+    /// <summary>GELU in its tanh form (ONNX approximate = "tanh", PyTorch gelu_pytorch_tanh): up to 5e-4 from the exact one.</summary>
+    public void GELUTanh(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int count)
+        => (_geluTanhKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(GELUTanhImpl))(count, input, output);
+
     public void ReLU(ArrayView1D<float, Stride1D.Dense> input,
         ArrayView1D<float, Stride1D.Dense> output, int count)
     {
