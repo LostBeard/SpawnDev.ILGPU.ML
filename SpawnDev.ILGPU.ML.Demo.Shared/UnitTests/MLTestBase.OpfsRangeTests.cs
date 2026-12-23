@@ -125,6 +125,10 @@ public abstract partial class MLTestBase
                 }
                 await Task.WhenAll(running);
                 if (files == 3) await Check(ranges, new[] { sizes[0] - 100, sizes[0], sizes[0] + 770, 0 }, new[] { 100, 777, 300, 5 }, "over the files' borders");
+                // one size for all ranges (rows of a table) takes the same reader: a second one on a file would find it locked where a browser has no read-only handles
+                var rows = Enumerable.Range(0, 30).Select(_ => (long)(rnd.NextDouble() * (length - 72))).ToArray();
+                using (var got = await ranges.ReadRangesAsync(rows, 72) ?? throw new Exception($"{files} file(s): no rows")) { var b = got.ReadBytes(); for (int i = 0; i < b.Length; i++) if (b[i] != PlaceStream.At(rows[i / 72] + i % 72)) throw new Exception($"{files} file(s): row {i / 72} is wrong"); }
+                if (stream is GGUFSplitStream split && split.Parts.Any(p => ((OpfsEntryStream)p).UsesSyncAccess != null)) throw new Exception("a file of the split model has a reader of its own beside the one over all files");
                 string gone = $"file{files - 1}"; await cache.RemoveAsync(gone);        // while the reader over all of them is open
                 if (await cache.IsCompleteAsync(gone)) throw new Exception($"{files} file(s): {gone} is still there");
                 if (await ranges.ReadRangesAsync(new long[] { 0 }, new[] { 10 }) != null) throw new Exception($"{files} file(s): ranges after one of the files was deleted");

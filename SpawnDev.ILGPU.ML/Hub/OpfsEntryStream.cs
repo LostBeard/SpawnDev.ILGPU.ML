@@ -123,13 +123,17 @@ internal sealed class OpfsRangeGroup
     }
 
     /// <summary>Offsets count from the first entry's first byte, over all of them; null once it is closed.</summary>
-    public async Task<Uint8Array?> ReadRangesAsync(long[] offsets, int[] counts, CancellationToken cancellationToken)
+    public Task<Uint8Array?> ReadRangesAsync(long[] offsets, int[] counts, CancellationToken cancellationToken) => ReadAsync(r => r.ReadRangesAsync(offsets, counts), cancellationToken);
+    /// <inheritdoc cref="ReadRangesAsync(long[], int[], CancellationToken)"/>
+    public Task<Uint8Array?> ReadRangesAsync(long[] offsets, int count, CancellationToken cancellationToken) => ReadAsync(r => r.ReadRangesAsync(offsets, count), cancellationToken);
+
+    private async Task<Uint8Array?> ReadAsync(Func<OPFSRangeReader, Task<Uint8Array>> read, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested(); Task<OPFSRangeReader> opening;
         lock (_gate) { if (_files == null) return null; opening = _reader ??= OPFSRangeReader.Open(_files); }
         try
         {
-            var got = await (await opening.ConfigureAwait(false)).ReadRangesAsync(offsets, counts).ConfigureAwait(false);
+            var got = await read(await opening.ConfigureAwait(false)).ConfigureAwait(false);
             Interlocked.Increment(ref OpfsEntryStream.RangeCalls); return got;
         }
         catch (ObjectDisposedException) { return null; }
