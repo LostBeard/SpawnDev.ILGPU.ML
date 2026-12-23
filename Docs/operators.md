@@ -29,11 +29,11 @@ Inventory baseline: ORT [`ContribOperators.md`](https://github.com/microsoft/onn
 | Bucket | Count |
 |--------|------:|
 | `com.microsoft` names in baseline | 122 |
-| Already covered by a same-named entry in `BuiltinOpTypes` | 12 |
-| **Still TODO (not advertised)** | **110** |
+| Already covered by a same-named entry in `BuiltinOpTypes` | 22 |
+| **Still TODO (not advertised)** | **100** |
 
 Already covered by name overlap (standard or prior alias — not the same as full contrib-schema parity):  
-`DequantizeLinear`, `GatherND`, `Gelu`, `GridSample`, `MoE`, `Pad`, `QLinearConv`, `QuantizeLinear`, `Range`, `SimplifiedLayerNormalization`, `Trilu`, `Unique`.
+`DequantizeLinear`, `GatherND`, `Gelu`, `GridSample`, `MoE`, `Pad`, `QLinearAdd`, `QLinearAveragePool`, `QLinearConcat`, `QLinearConv`, `QLinearGlobalAveragePool`, `QLinearLeakyRelu`, `QLinearMul`, `QLinearReduceMean`, `QLinearSigmoid`, `QLinearSoftmax`, `QLinearWhere`, `QuantizeLinear`, `Range`, `SimplifiedLayerNormalization`, `Trilu`, `Unique`.
 
 ## What "supported" means
 
@@ -205,19 +205,6 @@ These are the three that produced `82% compatible … Missing: Attention, BiasGe
 - [ ] `MaxpoolWithMask`
 - [ ] `ConvTransposeWithDynamicPads`
 - [ ] `CausalConvWithState`
-
-### P6 — QLinear\* elementwise / pool / concat
-
-- [ ] `QLinearAdd`
-- [ ] `QLinearMul`
-- [ ] `QLinearConcat`
-- [ ] `QLinearAveragePool`
-- [ ] `QLinearGlobalAveragePool`
-- [ ] `QLinearLeakyRelu`
-- [ ] `QLinearReduceMean`
-- [ ] `QLinearSigmoid`
-- [ ] `QLinearSoftmax`
-- [ ] `QLinearWhere`
 
 ### P7 — MoE / search / sampling
 

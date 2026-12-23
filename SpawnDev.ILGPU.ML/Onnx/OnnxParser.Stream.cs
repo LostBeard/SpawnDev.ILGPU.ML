@@ -297,6 +297,7 @@ public static partial class OnnxParser
                     else (int32s ??= new()).Add((int)(long)await r.ReadVarintAsync().ConfigureAwait(false));
                     break;
                 case 7:                                                                                 // int64_data — inline
+                case 11:                                                                                // uint64_data (UINT32, UINT64): varints as well, a UINT64 keeps its bits
                     if (wire == 2)
                     {
                         int plen = checked((int)await r.ReadVarintAsync().ConfigureAwait(false));
@@ -367,7 +368,7 @@ public static partial class OnnxParser
                     break;
                 }
                 case 14: tensor.DataLocation = (int)await r.ReadVarintAsync().ConfigureAwait(false); break; // data_location (1 = external → loader skips)
-                default: await r.SkipFieldAsync(wire).ConfigureAwait(false); break;                     // string_data(6)/uint64(11)/doc_string(12)
+                default: await r.SkipFieldAsync(wire).ConfigureAwait(false); break;                     // string_data(6)/doc_string(12)
             }
         }
 
@@ -382,7 +383,7 @@ public static partial class OnnxParser
             && tensor.DataLocation != 1)
             throw new NotSupportedException(
                 $"Streaming load: initializer '{tensor.Name}' (dtype {tensor.DataType}) has no raw_data, packed " +
-                "float_data, or int32/int64/double_data. Load this model via CreateFromOnnx(byte[]).");
+                "float_data, or int32/int64/uint64/double_data. Load this model via CreateFromOnnx(byte[]).");
         return tensor;
     }
 

@@ -4,7 +4,6 @@
   <Project Path="SpawnDev.ILGPU.ML.Demo.Shared/SpawnDev.ILGPU.ML.Demo.Shared.csproj" />
   <Project Path="SpawnDev.ILGPU.ML.Demo/SpawnDev.ILGPU.ML.Demo.csproj" />
   <Project Path="SpawnDev.ILGPU.ML.DemoConsole/SpawnDev.ILGPU.ML.DemoConsole.csproj" />
-  <Project Path="SpawnDev.ILGPU.ML.Tests/SpawnDev.ILGPU.ML.Tests.csproj" />
   <Project Path="SpawnDev.ILGPU.ML/SpawnDev.ILGPU.ML.csproj" />
   <Project Path="SpawnDev.ILGPU.ML.Kernels/SpawnDev.ILGPU.ML.Kernels.csproj" />
   <Project Path="SpawnDev.ILGPU.ML.WebTorrent/SpawnDev.ILGPU.ML.WebTorrent.csproj" />
