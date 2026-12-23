@@ -17,6 +17,7 @@ Needs SpawnDev.ILGPU 5.4.96 (local arrays of more than 32 elements).
 - A linear layer with fp16 weights and a fused sigmoid or tanh left the activation out.
 - **gpt-oss from llama.cpp's files ran without its attention sinks and without YaRN**: 88 of 250 tokens as llama.cpp, now 249 of 250. Loading a GGUF names the tensors that no node uses, so such a gap is reported.
 - Chats with Qwen3 and Qwen3.5 follow the template's reasoning: Qwen3.5's prompt ends in an open `<think>`, and the reasoning of earlier answers is no longer sent back.
+- Gemma 4's prompts are what Google's own chat templates write, for all sizes: the system turn, thinking on and off, tools, tool calls and their results, and earlier answers without their thoughts.
 - Gemma on WebGPU: a sliding window was lost when a decode step was captured and replayed; the windowed blocks then attended to the whole context.
 - LFM2 on WebGPU goes on from the last answer in a chat's next turn; it read the whole prompt again. And when recording a decode step fails, decoding goes on from the right position (it was two tokens further).
 - `GgufGenerator` computes the logits of the last position only (1 GB less per 1,000 prompt tokens with a vocabulary of 248,320). `lastPositionLogits` on the loaders sets it per load.
@@ -27,11 +28,15 @@ Needs SpawnDev.ILGPU 5.4.96 (local arrays of more than 32 elements).
   decoding with the model's own drafts (on by default on CUDA; the same tokens). About 37 ms a token on an RTX 2060.
 - **Pictures in a chat, with Qwen4 and Qwen3.5** (and on the AI Chat page): `CreateAsync(..., mmproj: stream)` on `GgufGenerator`, or `CreateFromStreamAsync` on `GgufTextGenerationPipeline`, loads the vision tower, `Vision.EncodeAsync` takes a picture of any size, `GenerateAsync(..., pictures: ...)` several of them in one chat.
 - [Docs/language-models.md](Docs/language-models.md): chats from GGUF files, the two engines, memory, pictures.
+- **Gemma 4 E2B and E4B**, by Joshua Bredwell (`Rpgdudester`, #4): the last blocks attend over the keys and values of an earlier one, and every block adds an embedding of its own, read row by row from the file. Text only so far.
+- A cancelled request stops while its prompt is read, about half a second of work later at most (or one layer, if that takes longer); it used to run to the prompt's end, and the next request waited. Complete parts of the prompt stay
+  (1,024 tokens each on the batch decoder and with mixtures of experts), and the same prompt goes on behind them. `InferenceSession.RunDecodeStepAsync` takes a `CancellationToken`, and `GenerationStats.PrefillTokens` says how much of a cancelled prompt was read.
 - GGUF files with weights of the types IQ3_XXS, IQ3_S and IQ4_XS: the experts of Unsloth's UD-Q2_K_XL of Qwen4-35B-A3B. They stay in their format on the device, as the other types do.
 - `kvPrecision` on `GgufGenerator`: the K/V store in bf16 (as before), fp32, or the new fp16, which has the size of bf16 and an eighth of its rounding error.
 - Device memory goes back when it should: `InferenceSession.ReleaseWorkingMemory` and `Dispose` free the kernels' own scratch too (attention's split keys and values stayed until the garbage collector ran), and `ReleaseWorkingMemory` what a session kept for each size of input (a vision tower's
   position embedding, resized for every size of picture). A `GgufGenerator` load that fails leaves nothing behind, and its `DeviceBytes` counts the vision tower.
 - Fixed: a prompt run again beside a recorded decode step (WebGPU) or a captured CUDA graph could free buffers the recording still writes (WebGPU: "used in submit while destroyed").
+- Fixed: a recorded graph with a softmax (CUDA, WebGPU) lost buffers it reads when the same session then ran a larger input.
 - **Mixture-of-experts models larger than the device's memory**: the experts stay in host memory and move through a pool on the device, sized from what is free (`expertCacheBytes`). The output does not depend on the pool's size.
 - Split GGUF models (`name-00001-of-00003.gguf`), from files and from the hub. GGUF types IQ4_NL and Q5_K. YaRN and linear RoPE scaling from the file's keys.
 - SD Turbo runs on Wasm, for machines without a GPU: 256 x 256 in 41 s instead of 304 (fp16 convolutions on the CPU kernels). `/generate` falls back to it.
