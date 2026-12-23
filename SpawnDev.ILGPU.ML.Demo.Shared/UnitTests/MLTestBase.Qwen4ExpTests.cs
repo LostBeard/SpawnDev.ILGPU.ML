@@ -124,6 +124,39 @@ public abstract partial class MLTestBase
         finally { session.DisableGGUFDecode(); }
     });
 
+    /// <summary>
+    /// The end of a context whose length is no multiple of the block size: the last block never gets its last token, but a step of the recorded kind makes the unfinished block's key all the same, and it needs room for it. With 130
+    /// positions and blocks of 4 that is block 32, the first of a new group of 32 in the store. Same bits as the ordinary way up to the last position, and a key of the last whole block that stays what it was (found by Tuvok).
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Qwen4Exp_StepsAllAlike_ToTheEndOfTheContext() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator); using var _simt = PinSimtGemm(); var (file, _) = await LoadQwen4Tiny(); const int Positions = 130, Prefill = 116;
+        var expected = JsonDocument.Parse(await GetHttpClient()!.GetStringAsync("test-models/qwen4exp-tiny-qsa.expected.json")).RootElement; var bytes = Qwen4WithTopK(file, (uint)expected.GetProperty("top_k").GetInt32());
+        var some = expected.GetProperty("tokens").EnumerateArray().Select(t => (float)t.GetInt32()).ToArray(); int vocab = Qwen4Logits(expected)[0].Length; var tokens = Enumerable.Range(0, Positions).Select(i => some[i * 7 % some.Length]).ToArray();
+        using var session = InferenceSession.CreateFromGGUF(accelerator, bytes); using var kv = Qwen4KvCache(accelerator, bytes, Positions); session.EnableGGUFDecode(kv); int width = (int)SpawnDev.ILGPU.ML.GGUF.GGUFParser.Parse(bytes).GetMetadataInt("qwen4exp.attention.indexer.key_length");
+        async Task<(List<float[]> Logits, float[] Keys)> Decode(bool alike)
+        {
+            session.ResetGGUFDecode(); var logits = new List<float[]>(); await Qwen4DecodeStep(accelerator, session, tokens[..Prefill], vocab);
+            for (int p = Prefill; p < Positions; p++)
+            {
+                using var ple = alike ? new SpawnDev.ILGPU.ML.Operators.PleStep(accelerator, (int)tokens[p]) : null; session.PleStep = ple; SpawnDev.ILGPU.ML.Operators.BlockSelectOperator.EveryStepAlike = alike;
+                try { logits.Add(await Qwen4DecodeStep(accelerator, session, new[] { tokens[p] }, vocab)); await accelerator.SynchronizeAsync(); } finally { session.PleStep = null; SpawnDev.ILGPU.ML.Operators.BlockSelectOperator.EveryStepAlike = false; }
+            }
+            return (logits, await session.RecurrentState!.FirstBlockKeysAsync(width));      // blocks 0 to 31: all of them are finished
+        }
+        try
+        {
+            var plain = await Decode(false); var got = await Decode(true); var wrong = new List<string>();
+            static bool Same(float[] a, float[] b) => MemoryExtensions.SequenceEqual<int>(System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(a), System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(b));
+            for (int i = 0; i < plain.Logits.Count; i++) if (!Same(plain.Logits[i], got.Logits[i])) wrong.Add($"position {Prefill + i}: {Far(plain.Logits[i], got.Logits[i]):G3} away");
+            int keys = plain.Keys.Zip(got.Keys).Count(p => BitConverter.SingleToInt32Bits(p.First) != BitConverter.SingleToInt32Bits(p.Second)); if (keys > 0) wrong.Add($"{keys} of {plain.Keys.Length} values of the finished blocks' keys differ");
+            if (wrong.Count > 0) throw new Exception(string.Join("; ", wrong.Take(6)));
+            Console.WriteLine($"[qwen4exp alike] to the end of {Positions} positions: {plain.Logits.Count} steps and {plain.Keys.Length} values of finished keys, the same bits");
+        }
+        finally { session.DisableGGUFDecode(); }
+    });
+
     /// <summary>A prompt in parts (InferenceSession.PromptChunk) leaves the state of the prompt in one piece behind: conv histories, scan state, n-gram memory, K/V rows, block keys and the sums of
     /// unfinished blocks. The logits after it and of every decoded token are the reference's, with parts that cut blocks, on the model that has to choose its blocks.</summary>
     [TestMethod(Timeout = 300000)]

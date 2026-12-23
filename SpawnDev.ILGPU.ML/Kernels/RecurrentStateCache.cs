@@ -155,13 +155,21 @@ public sealed class RecurrentStateCache : IDisposable
     /// a run from an earlier cursor writes over what came after it, so snapshots do not hold them.</summary>
     public ArrayView1D<float, Stride1D.Dense> BlockKeys(int layer, int ratio, int width)
     {
-        long n = SparseAttentionKernels.StoreLength(Math.Max(1, MaxPositions / ratio), width);
+        long n = SparseAttentionKernels.StoreLength(Math.Max(1, (MaxPositions + ratio - 1) / ratio), width);      // rounded up: a recorded step makes the key of an unfinished block too
         if (_blockKeys.TryGetValue(layer, out var b))
         {
             if (b.Length >= n) return b.View;                                               // the length follows the K/V cache's, which a session may change between chats
             _retired.Add(b);                                                                // work of the sequence before may still be queued on it
         }
         return (_blockKeys[layer] = _accelerator.Allocate1D<float>(n)).View;
+    }
+
+    /// <summary>What the stores of all sparse-attention layers hold for their blocks 0 to 31, <paramref name="width"/> values a key (tests).</summary>
+    internal async Task<float[]> FirstBlockKeysAsync(int width)
+    {
+        var all = new List<float>();
+        foreach (var layer in _blockKeys.Keys.Order()) all.AddRange(await _blockKeys[layer].View.SubView(0, SparseAttentionKernels.StoreLength(1, width)).CopyToHostAsync().ConfigureAwait(false));
+        return all.ToArray();
     }
 
     /// <summary>Record the cursor the state now describes (a block without a history still advances it).</summary>

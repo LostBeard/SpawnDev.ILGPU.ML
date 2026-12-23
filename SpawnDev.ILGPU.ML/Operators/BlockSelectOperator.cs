@@ -66,11 +66,12 @@ public sealed class BlockSelectOperator(OperatorRegistry reg) : IOnnxOperator, I
         try
         {
             var keys = cache != null ? cache.BlockKeys(layer, ratio, width) : Rent("qsa_keys", (int)SparseAttentionKernels.StoreLength(Math.Max(1, blocks), width)).Data;
-            if (SparseAttentionKernels.StoreLength(blocks, width) > keys.Length) throw new InvalidOperationException($"BlockSelect: {past + seq} positions, the block keys have room for {keys.Length / width * ratio}.");
-            var sum = cache != null ? cache.History(layer, RecurrentStateCache.SlotBlockInput, 1, n) : Rent("qsa_sum", n).Data;
             // pictures move the block's position off its number, by a table: such a step is not alike (the capture asks before it starts)
-            cache?.ChoosesFrom((budget + 1) * ratio);
             bool alike = EveryStepAlike && seq == 1 && cache != null && reg.Pictures is not { Pictures.Count: > 0 };
+            // alike: the unfinished block's key is written too. Past the end of the store nobody would notice (CUDA, OpenCL), or it lands on the last key (WebGPU)
+            if (SparseAttentionKernels.StoreLength(alike ? past / ratio + 1 : blocks, width) > keys.Length) throw new InvalidOperationException($"BlockSelect: {past + seq} positions, the block keys have room for {keys.Length / width * ratio}.");
+            var sum = cache != null ? cache.History(layer, RecurrentStateCache.SlotBlockInput, 1, n) : Rent("qsa_sum", n).Data;
+            cache?.ChoosesFrom((budget + 1) * ratio);
             if (alike)
             {
                 var mean = Rent("qsa_means", 1, 1, n); var normed = Rent("qsa_normed", 1, width);
