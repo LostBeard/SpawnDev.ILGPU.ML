@@ -35,6 +35,27 @@ public abstract partial class MLTestBase
         await Task.CompletedTask;
     });
 
+    /// <summary>
+    /// How a prompt ends follows the template, for each way real models write it (the ends of their chat templates, read from Hugging Face on 2026-12-23): opened by the switch (Qwen3.5), always open and in one string with the
+    /// turn (QwQ, Qwen3 Thinking), left to the model (Qwen3), no reasoning at all (Qwen2.5).
+    /// </summary>
+    [TestMethod]
+    public async Task ChatML_OpenThinking_FollowsTheTemplate() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.CPU) throw new UnsupportedTestException("host-only check: runs on the CPU lane");
+        const string turn = @"<|im_start|> {%- if add_generation_prompt %}{{- '<|im_start|>assistant\n' }}", qwen35 = turn + @"{%- if enable_thinking is defined and enable_thinking is true %}{{- '<think>\n' }}{%- else %}{{- '<think>\n\n</think>\n\n' }}{%- endif %}{%- endif %}",
+            qwq = @"<|im_start|> {%- if add_generation_prompt %}{{- '<|im_start|>assistant\n<think>\n' }}{%- endif %}", qwen3 = turn + @"{%- if enable_thinking is defined and enable_thinking is false %}{{- '<think>\n\n</think>\n\n' }}{%- endif %}{%- endif %}", qwen25 = turn + "{%- endif %}";
+        string[] words = { "<unk>", "<|im_start|>", "<|im_end|>", "<think>", "</think>", "\u2581user", "\u2581assistant", "\n" }; var tok = new SentencePieceTokenizer(words, new float[words.Length]); int open = 3, close = 4;
+        foreach (var (name, template, on, off) in new[] { ("Qwen3.5", qwen35, "open", "empty"), ("QwQ", qwq, "open", "open"), ("QwQ, double quotes", qwq.Replace('\'', '"'), "open", "open"), ("Qwen3", qwen3, "none", "empty"), ("Qwen2.5", qwen25, "none", "none") })
+            foreach (bool thinking in new[] { true, false })
+            {
+                var model = new GGUF.GGUFModel(); model.Metadata["tokenizer.chat_template"] = template; model.Metadata["general.architecture"] = "qwen2";
+                var ids = ChatTemplates.BuildChatPrompt(model, tok, new[] { ("user", "Hi") }, thinking).PromptIds; string got = !ids.Contains(open) ? "none" : ids.Contains(close) ? "empty" : "open", want = thinking ? on : off;
+                if (got != want) throw new Exception($"{name}, thinking {thinking}: the reasoning block is '{got}', the template makes it '{want}' ({string.Join(",", ids)})");
+            }
+        await Task.CompletedTask;
+    });
+
     /// <summary>Qwen3.5's prompts id by id as llama.cpp renders the file's own template: thinking on (an open reasoning block at the end) and off, a system message, several turns, an earlier answer that still carries its
     /// reasoning. Reads the model's header only.</summary>
     [TestMethod(Timeout = 300000, Category = "HeavyModel")]

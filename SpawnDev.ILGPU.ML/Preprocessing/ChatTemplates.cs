@@ -196,12 +196,13 @@ public static class ChatTemplates
     /// <summary>True when a ChatML template can turn reasoning off (Qwen3's <c>enable_thinking</c> switch, which emits an empty <c>&lt;think&gt;</c> block).</summary>
     public static bool HasThinkingSwitch(string? chatTemplate) => chatTemplate != null && chatTemplate.Contains("enable_thinking", StringComparison.Ordinal);
 
-    /// <summary>True when a ChatML template ends the prompt inside an open <c>&lt;think&gt;\n</c> with thinking on (Qwen3.5): the reply then starts with its reasoning and has only the closing tag. Qwen3's template
-    /// leaves the tag to the model.</summary>
+    /// <summary>True when a ChatML template ends the prompt inside an open <c>&lt;think&gt;\n</c> with thinking on (Qwen3.5) or always (QwQ, the Qwen3 Thinking models, which have no
+    /// <see cref="HasThinkingSwitch"/>): the reply then starts with its reasoning and has only the closing tag. Qwen3's template leaves the tag to the model. What counts is a string of the template that ends with it,
+    /// alone or behind the turn's <c>assistant\n</c>.</summary>
     public static bool OpensThinking(string? chatTemplate)
     {
         int end = chatTemplate?.LastIndexOf("add_generation_prompt", StringComparison.Ordinal) ?? -1;
-        return end >= 0 && chatTemplate!.IndexOf("'<think>\\n'", end, StringComparison.Ordinal) >= 0;
+        return end >= 0 && (chatTemplate!.IndexOf("<think>\\n'", end, StringComparison.Ordinal) >= 0 || chatTemplate.IndexOf("<think>\\n\"", end, StringComparison.Ordinal) >= 0);
     }
 
     /// <summary>Earlier answers without their reasoning, as templates that split it off write them (Qwen3, Qwen3.5: <c>content.split('&lt;/think&gt;')</c>): everything up to the last <c>&lt;/think&gt;</c> goes. Answers behind the
@@ -618,7 +619,7 @@ public static class ChatTemplates
                 // thinking=false on a template with the switch (Qwen3's enable_thinking) = its empty reasoning block; until 2026-10-31 the flag reached only gemma4, so
                 // Qwen3 reasoned whatever a caller asked
                 var template = model.GetMetadataString("tokenizer.chat_template");
-                var chatmlIds = BuildChatMLPromptTokens(tok, WithoutPastReasoning(template, messages), emptyThinking: !thinking && HasThinkingSwitch(template), pictures: pictures, openThinking: thinking && OpensThinking(template));
+                var chatmlIds = BuildChatMLPromptTokens(tok, WithoutPastReasoning(template, messages), emptyThinking: !thinking && HasThinkingSwitch(template), pictures: pictures, openThinking: (thinking || !HasThinkingSwitch(template)) && OpensThinking(template));
                 // Most ChatML models are BOS-less (qwen2.5/qwen3/smollm2 begin at <|im_start|>), but some
                 // declare their own BOS via add_bos_token (LFM2: add_bos_token=true, <|startoftext|>=1).
                 // A missing BOS puts the model OFF its training distribution -> coherent for a token or two
