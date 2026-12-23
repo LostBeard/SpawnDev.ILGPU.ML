@@ -281,6 +281,7 @@ if (args.Length >= 3 && args[0] == "GGUFTOP")
 //     [mtp=<n>: loads the model's MTP block and drafts up to n tokens at every token of the file's answers: how many are right by position, tokens a step for each draft length; record=<file.json>: the hits and
 //      the chance the block gives each draft, for a simulation of when to stop]
 //     [rounds=<sure>:<most>[:<tokens>] [sample=<temperature>:<top p>,...]: generation with the block's drafts against one token at a time, by the clock; bits=2,4,8 text=<file>:<n>: has a token in a check step of several the bits it has alone?]
+//     [trace=<path prefix> texts=<file>,<file>,...:<n>: which experts the first n tokens of each text pick, <prefix><file name>.npy, tokens x blocks x experts, for the simulations of the expert pool]
 //     [group=1,2,4 text=<file>:<n>: what a step of so many tokens costs; grow=<n> text=...: whether n decoded tokens take device memory]
 //     [dump=<path prefix>: the logits after each prompt and after its last fed token as raw fp32, <prefix><case name>.prompt|last.f32, for a comparison over the whole vocabulary]
 //     [trace=<path prefix>: of every decoded token the input of each MoE block, <prefix>moe-inputs.npy fp16 [tokens, blocks, n_embd], and its experts, <prefix>experts.npy int16 [tokens, blocks, k];
@@ -314,6 +315,7 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
         var sw = System.Diagnostics.Stopwatch.StartNew();
         int longest = JsonDocument.Parse(File.ReadAllText(args[2])).RootElement.EnumerateArray().Max(e => e.GetProperty("prompt").GetArrayLength() + e.GetProperty("tokens").GetArrayLength());
         string? text = args.FirstOrDefault(a => a.StartsWith("text="))?[5..]; int textTokens = text == null ? 0 : int.Parse(text[(text.LastIndexOf(':') + 1)..]);
+        if (args.FirstOrDefault(a => a.StartsWith("texts=")) is string several) textTokens = Math.Max(textTokens, int.Parse(several[(several.LastIndexOf(':') + 1)..]));
         int context = Math.Max(1024, (Math.Max(longest, textTokens) + 1023) / 1024 * 1024);
         using var session = await InferenceSession.CreateFromGGUFFileAsync(acc, args[1], expertCacheBytes: expertBytes, lastPositionLogits: !self, contextTokens: context, kvPrecision: precision, withMtp: args.Any(a => a.StartsWith("mtp=") || a.StartsWith("rounds=") || a.StartsWith("bits=") || a.StartsWith("sample=")));
         if (args.FirstOrDefault(a => a.StartsWith("chunk=")) is string parts) session.PromptChunk = int.Parse(parts[6..]);
@@ -657,6 +659,19 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
             head = head.PadRight((10 + head.Length + 1 + 63) / 64 * 64 - 11) + "\n";
             f.Write(new byte[] { 0x93, (byte)'N', (byte)'U', (byte)'M', (byte)'P', (byte)'Y', 1, 0, (byte)(head.Length & 255), (byte)(head.Length >> 8) }); f.Write(System.Text.Encoding.ASCII.GetBytes(head));
             foreach (var r in rows) f.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes<T>(r));
+        }
+        if (trace != null && args.FirstOrDefault(a => a.StartsWith("texts="))?[6..] is string texts)      // the experts of whole texts, each read as one prompt of its own: a token picks the same ones as when it is decoded
+        {
+            int each = int.Parse(texts[(texts.LastIndexOf(':') + 1)..]); var files = texts[..texts.LastIndexOf(':')].Split(',');
+            foreach (var file in files)
+            {
+                var ids = tok.Encode(File.ReadAllText(file)); if (ids.Length < each) throw new Exception($"{file} has {ids.Length} tokens, {each} wanted");
+                promptRuns.Clear(); session.ResetGGUFDecode(); sw.Restart(); await Step(ids[..each]); var own = promptRuns.Values.ToArray();
+                if (own.Length == 0 || own.Any(r => r.Count != each)) throw new Exception($"{file}: tokens by block {string.Join(", ", own.Select(r => r.Count))}");
+                string to = $"{trace}{Path.GetFileNameWithoutExtension(file)}.npy"; Npy(to, "<i2", Enumerable.Range(0, each).SelectMany(t => own.Select(r => r[t])).ToList(), own.Length);
+                Console.WriteLine($"trace: {each} tokens x {own.Length} blocks of {Path.GetFileName(file)} in {to}, {sw.Elapsed.TotalSeconds:F1} s");
+            }
+            SpawnDev.ILGPU.ML.Operators.MoEOperator.Trace = null; return 0;
         }
         int clear = 0, clearAgree = 0, all = 0, agree = 0; double worst = 0;
         foreach (var c in JsonDocument.Parse(File.ReadAllText(args[2])).RootElement.EnumerateArray())
