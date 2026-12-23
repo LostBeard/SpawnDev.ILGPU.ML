@@ -57,7 +57,7 @@ public abstract partial class MLTestBase
         {
             DiTKernels.TensorCoreWidth64 = true;
             foreach (var (H, Sq, Sk, D, scale) in new[] { (16, 300, 300, 72, 0f), (3, 260, 45, 72, 0.05f), (2, 150, 161, 64, 0f), (3, 129, 130, 40, 0f) })
-                foreach (bool sm75 in new[] { false, true })
+                foreach (bool sm75 in CudaCaps.TensorCores(accelerator) ? new[] { false, true } : new[] { true })
                 {
                     DiTKernels.ForceSm75WidthKernels = sm75; DiTKernels.MaxAttentionPairsPerDispatch = pairs;
                     var rnd = new Random(H + D + Sq);
@@ -90,23 +90,23 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
-    /// The split copy of k and v that the width kernels need, on a device without room for it (<see cref="DiTKernels.SplitReserveBytes"/> larger than any card): the kernels that need no copy run and give the same attention, and
-    /// nothing is allocated. k and v are just over the 64 MB below which the room is not looked at. CUDA.
+    /// The split copy of k and v that the width kernels need, on a device without room for even one head's (<see cref="DiTKernels.SplitReserveBytes"/> larger than any card, <see cref="DiTKernels.SplitAlwaysBytes"/> 0): the kernels
+    /// that need no copy run and give the same attention, and nothing is allocated. CUDA.
     /// </summary>
     [TestMethod]
     public async Task Attn_WidthTensorCores_WithoutRoomTheOthersRun() => await RunTest(async accelerator =>
     {
         if (!CudaCaps.TuringTensorCores(accelerator)) throw new UnsupportedTestException("CUDA sm_75+ tensor cores");
-        long reserve = DiTKernels.SplitReserveBytes; var fill = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, uint>(LtxAttnFillImpl);
+        long reserve = DiTKernels.SplitReserveBytes, always = DiTKernels.SplitAlwaysBytes; var fill = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, uint>(LtxAttnFillImpl);
         try
         {
             foreach (var (H, D) in new[] { (16, 72), (8, 80) })
             {
-                int Sq = 64, Sk = (64 << 20) / 4 / 2 / (H * D) + 1; using var q = accelerator.Allocate1D<float>(Sq * H * D); using var k = accelerator.Allocate1D<float>(Sk * H * D); using var v = accelerator.Allocate1D<float>(Sk * H * D);
+                int Sq = 64, Sk = 1500; using var q = accelerator.Allocate1D<float>(Sq * H * D); using var k = accelerator.Allocate1D<float>(Sk * H * D); using var v = accelerator.Allocate1D<float>(Sk * H * D);
                 using var o = accelerator.Allocate1D<float>(Sq * H * D); fill((int)q.Length, q.View, 1); fill((int)k.Length, k.View, 2); fill((int)v.Length, v.View, 3);
                 async Task<(float[] Out, bool Taken)> Run(bool room, bool seqMajor)
                 {
-                    DiTKernels.SplitReserveBytes = room ? 0 : long.MaxValue / 4; using var registry = new OperatorRegistry(accelerator); using var pool = new BufferPool(accelerator); long major = seqMajor ? 1L : 0L; o.MemSetToZero();
+                    DiTKernels.SplitReserveBytes = room ? 0 : long.MaxValue / 4; DiTKernels.SplitAlwaysBytes = room ? always : 0; using var registry = new OperatorRegistry(accelerator); using var pool = new BufferPool(accelerator); long major = seqMajor ? 1L : 0L; o.MemSetToZero();
                     int[] Shape(int seq) => seqMajor ? new[] { 1, seq, H, D } : new[] { 1, H, seq, D };
                     DiTKernels.PhaseMs = new Dictionary<string, double>();
                     registry.Resolve("FusedAttention").Execute(new OnnxOpContext
@@ -124,7 +124,53 @@ public abstract partial class MLTestBase
                 }
             }
         }
-        finally { DiTKernels.SplitReserveBytes = reserve; DiTKernels.PhaseMs = null; }
+        finally { DiTKernels.SplitReserveBytes = reserve; DiTKernels.SplitAlwaysBytes = always; DiTKernels.PhaseMs = null; }
+    });
+
+    /// <summary>
+    /// Room for the split k and v of only some of the heads: the width kernels take that many at a time (<see cref="DiTKernels.SplitAlwaysBytes"/>) and give the bits they give for all heads in one go, in each of the three
+    /// layouts, at a scale of their own too, cut into launches of one query tile, and on the Turing kernels. The copy never grows past the room. 12-23 (Lore, RTX 2060): without this a 2048 x 2048 picture beside the
+    /// full Qwen4 took 145 s on the per-query kernel. CUDA.
+    /// </summary>
+    [TestMethod]
+    public async Task Attn_WidthTensorCores_FewHeadsAtATime_SameBits() => await RunTest(async accelerator =>
+    {
+        if (!CudaCaps.TuringTensorCores(accelerator)) throw new UnsupportedTestException("CUDA sm_75+ tensor cores");
+        bool turing = DiTKernels.ForceSm75WidthKernels, width64 = DiTKernels.TensorCoreWidth64; long pairs = DiTKernels.MaxAttentionPairsPerDispatch, reserve = DiTKernels.SplitReserveBytes, always = DiTKernels.SplitAlwaysBytes;
+        using var _any = Width64AtAnyLength(); var wrong = new List<string>(); var fill = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, uint>(LtxAttnFillImpl);
+        try
+        {
+            DiTKernels.TensorCoreWidth64 = true;
+            foreach (var (H, Sq, keys, D, scale, atOnce) in new[] { (16, 300, 170, 72, 0f, 6), (16, 150, 190, 72, 0.05f, 1), (5, 130, 260, 64, 0f, 2), (3, 129, 45, 40, 0f, 2) })
+                foreach (string layout in new[] { "seq-major", "head-major", "packed q k v" })
+                    foreach (bool sm75 in CudaCaps.TensorCores(accelerator) ? new[] { false, true } : new[] { true })
+                    {
+                        bool packed = layout == "packed q k v"; int row = H * D, n = Sq * row, Sk = packed ? Sq : keys;
+                        using var q = accelerator.Allocate1D<float>(packed ? 3 * n : n); using var k = accelerator.Allocate1D<float>(Sk * row); using var v = accelerator.Allocate1D<float>(Sk * row); using var o = accelerator.Allocate1D<float>(n);
+                        fill((int)q.Length, q.View, 1); fill((int)k.Length, k.View, 2); fill((int)v.Length, v.View, 3);
+                        async Task<(float[] Out, bool Taken, long Copy)> Run(int heads, bool slices)
+                        {
+                            DiTKernels.ForceSm75WidthKernels = sm75; DiTKernels.MaxAttentionPairsPerDispatch = slices ? 1 : pairs; o.MemSetToZero();
+                            DiTKernels.SplitReserveBytes = long.MaxValue / 4; DiTKernels.SplitAlwaysBytes = 2L * Sk * heads * D * sizeof(uint); DiTKernels.PhaseMs = new Dictionary<string, double>();
+                            var kernels = new DiTKernels(accelerator);
+                            bool ran = layout == "seq-major" ? kernels.TryAttentionSeqMajor(q.View, k.View, v.View, o.View, H, Sq, Sk, D, scale)
+                                : layout == "head-major" ? kernels.TryAttentionHeadMajor(q.View, k.View, v.View, o.View, H, Sq, Sk, D, scale)
+                                : kernels.TryAttentionTokenMajor(q.View, 3 * row, 0, q.View, 3 * row, row, 2 * row, o.View, H, Sq, Sk, D, scale);
+                            bool taken = ran && DiTKernels.PhaseMs.ContainsKey("kernel"); DiTKernels.PhaseMs = null; var result = await o.CopyToHostAsync<float>(); long copy = kernels.SplitCopyBytes; kernels.Dispose(); return (result, taken, copy);
+                        }
+                        var (want, whole, all) = await Run(H, false);
+                        foreach (bool slices in new[] { false, true })
+                        {
+                            var (got, taken, copy) = await Run(atOnce, slices); int differ = 0;
+                            for (int i = 0; i < got.Length; i++) if (BitConverter.SingleToInt32Bits(got[i]) != BitConverter.SingleToInt32Bits(want[i])) differ++;
+                            long room = 2L * Sk * atOnce * D * sizeof(uint);
+                            if (!whole || !taken || differ > 0 || copy <= 0 || copy > room || all <= room || want.All(x => x == 0f))
+                                wrong.Add($"{H} heads of {D}, {atOnce} at a time, {layout}, {(sm75 ? "sm_75" : "sm_80")}{(slices ? ", a tile a launch" : "")}: tensor cores {whole} / {taken}, {differ} of {got.Length} values differ, copy {copy} of {room} bytes (all heads {all})");
+                        }
+                    }
+        }
+        finally { DiTKernels.ForceSm75WidthKernels = turing; DiTKernels.TensorCoreWidth64 = width64; DiTKernels.MaxAttentionPairsPerDispatch = pairs; DiTKernels.SplitReserveBytes = reserve; DiTKernels.SplitAlwaysBytes = always; DiTKernels.PhaseMs = null; }
+        if (wrong.Count > 0) throw new Exception($"{wrong.Count} wrong: " + string.Join("; ", wrong.Take(8)));
     });
 
     /// <summary>Heads of 64 take the width kernels however short they are, until this is disposed (<see cref="DiTKernels.Width64MinPairs"/>).</summary>

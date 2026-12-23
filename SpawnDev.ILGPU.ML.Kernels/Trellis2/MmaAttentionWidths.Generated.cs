@@ -62,41 +62,37 @@ internal static class MmaAttentionWidths
         if (lane == 0) Atomic.Max(ref dst[3 * h + part], m);
     }
 
-    /// <summary><see cref="MmaAttention.SplitPairs"/> with per-head scales: a k (v) column c of head c / D is scaled by Pow2Scale(scl[3 (c / D) + 1 (2)]).
-    /// sm_80+.</summary>
-    public static void SplitPairsHeads(Index1D p, FV src, UV dst, FV mean, UV scl, int kvStride, int kOff, int vOff, int cols, int Nk, int D)
+    /// <summary>k (part 1) or v (part 2) of cols / D heads, src[row * stride + off + c], as (hi, lo) fp16 pair words without gaps: dst[2 p] and dst[2 p + 1] hold columns 2 (p % (cols / 2)) and + 1 of row p / (cols / 2).
+    /// k is taken less mean[c]; column c is scaled by Pow2Scale(scl[3 (c / D) + part]). sm_80+.</summary>
+    public static void SplitPairsHeads(Index1D p, FV src, UV dst, FV mean, UV scl, int stride, int off, int cols, int D, int part)
     {
-        long e = 2L * p.X;
-        float a = src[e], b = src[e + 1];
-        long rk = e - kOff, rv = e - vOff;
-        int col = rk >= 0 && rk / kvStride < Nk ? (int)(rk % kvStride) : -1;
-        int vcol = rv >= 0 && rv / kvStride < Nk ? (int)(rv % kvStride) : -1;
-        if (col >= 0 && col < cols) { float s = MmaAttention.Pow2Scale(scl[3 * (col / D) + 1]); a = (a - mean[col]) * s; b = (b - mean[col + 1]) * s; }
-        else if (vcol >= 0 && vcol < cols) { float s = MmaAttention.Pow2Scale(scl[3 * (vcol / D) + 2]); a *= s; b *= s; }
+        int half = cols / 2, row = p.X / half, c = 2 * (p.X - row * half);
+        long e = (long)row * stride + off + c;
+        float a = src[e], b = src[e + 1], s = MmaAttention.Pow2Scale(scl[3 * (c / D) + part]);
+        if (part == 1) { a -= mean[c]; b -= mean[c + 1]; }
+        a *= s; b *= s;
         float ha = R16(a), hb = R16(b);
-        dst[e] = Pack16(ha, hb);
-        dst[e + 1] = Pack16(a - ha, b - hb);
+        dst[2L * p.X] = Pack16(ha, hb);
+        dst[2L * p.X + 1] = Pack16(a - ha, b - hb);
     }
 
-    /// <summary><see cref="MmaAttention.SplitPairs"/> with per-head scales: a k (v) column c of head c / D is scaled by Pow2Scale(scl[3 (c / D) + 1 (2)]).
-    /// Turing: its pack is two cvt.rn.f16.f32 (cvt.rn.f16x2.f32 is sm_80).</summary>
-    public static void SplitPairsHeadsSm75(Index1D p, FV src, UV dst, FV mean, UV scl, int kvStride, int kOff, int vOff, int cols, int Nk, int D)
+    /// <summary>k (part 1) or v (part 2) of cols / D heads, src[row * stride + off + c], as (hi, lo) fp16 pair words without gaps: dst[2 p] and dst[2 p + 1] hold columns 2 (p % (cols / 2)) and + 1 of row p / (cols / 2).
+    /// k is taken less mean[c]; column c is scaled by Pow2Scale(scl[3 (c / D) + part]). Turing: its pack is two cvt.rn.f16.f32 (cvt.rn.f16x2.f32 is sm_80).</summary>
+    public static void SplitPairsHeadsSm75(Index1D p, FV src, UV dst, FV mean, UV scl, int stride, int off, int cols, int D, int part)
     {
-        long e = 2L * p.X;
-        float a = src[e], b = src[e + 1];
-        long rk = e - kOff, rv = e - vOff;
-        int col = rk >= 0 && rk / kvStride < Nk ? (int)(rk % kvStride) : -1;
-        int vcol = rv >= 0 && rv / kvStride < Nk ? (int)(rv % kvStride) : -1;
-        if (col >= 0 && col < cols) { float s = MmaAttention.Pow2Scale(scl[3 * (col / D) + 1]); a = (a - mean[col]) * s; b = (b - mean[col + 1]) * s; }
-        else if (vcol >= 0 && vcol < cols) { float s = MmaAttention.Pow2Scale(scl[3 * (vcol / D) + 2]); a *= s; b *= s; }
+        int half = cols / 2, row = p.X / half, c = 2 * (p.X - row * half);
+        long e = (long)row * stride + off + c;
+        float a = src[e], b = src[e + 1], s = MmaAttention.Pow2Scale(scl[3 * (c / D) + part]);
+        if (part == 1) { a -= mean[c]; b -= mean[c + 1]; }
+        a *= s; b *= s;
         float ha = R16(a), hb = R16(b);
-        dst[e] = Pack16Sm75(ha, hb);
-        dst[e + 1] = Pack16Sm75(a - ha, b - hb);
+        dst[2L * p.X] = Pack16Sm75(ha, hb);
+        dst[2L * p.X + 1] = Pack16Sm75(a - ha, b - hb);
     }
 
 
-    /// <summary>MmaAttention.KernelExact at head width 40 (sm_80+). grid = ceil(Nq / 128) * H, group = 256.</summary>
-    public static void KernelD40(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
+    /// <summary>MmaAttention.KernelExact at head width 40 (sm_80+). grid = ceil(Nq / 128) * H, group = 256. Query i of head h goes to O[i * oStride + h * 40]: H may be a part of the output's heads.</summary>
+    public static void KernelD40(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff, int oStride)
     {
         int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
         // every head its own power-of-two scales (Scl[3h + 0 / 1 / 2] = max |q|, |centred k|, |v| of head h): a head quieter than the others keeps its bits
@@ -529,7 +525,7 @@ internal static class MmaAttentionWidths
         l0 += Warp.ShuffleXor(l0, 1); l0 += Warp.ShuffleXor(l0, 2);
         l1 += Warp.ShuffleXor(l1, 1); l1 += Warp.ShuffleXor(l1, 2);
         float inv0 = (1f / l0) * outScale, inv1 = (1f / l1) * outScale;
-        long ob0 = (long)row0 * H * 40 + h * 40, ob1 = (long)row1 * H * 40 + h * 40;
+        long ob0 = (long)row0 * oStride + h * 40, ob1 = (long)row1 * oStride + h * 40;
         if (r0ok) { O[ob0 + 0 + 2 * t] = o00 * inv0; O[ob0 + 0 + 2 * t + 1] = o01 * inv0; }
         if (r1ok) { O[ob1 + 0 + 2 * t] = o02 * inv1; O[ob1 + 0 + 2 * t + 1] = o03 * inv1; }
         if (r0ok) { O[ob0 + 8 + 2 * t] = o10 * inv0; O[ob0 + 8 + 2 * t + 1] = o11 * inv0; }
@@ -542,8 +538,8 @@ internal static class MmaAttentionWidths
         if (r1ok) { O[ob1 + 32 + 2 * t] = o42 * inv1; O[ob1 + 32 + 2 * t + 1] = o43 * inv1; }
     }
 
-    /// <summary>MmaAttention.KernelExact at head width 40 for Turing (sm_75: m16n8k8 only). grid = ceil(Nq / 128) * H, group = 256.</summary>
-    public static void KernelD40Sm75(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
+    /// <summary>MmaAttention.KernelExact at head width 40 for Turing (sm_75: m16n8k8 only). grid = ceil(Nq / 128) * H, group = 256. Query i of head h goes to O[i * oStride + h * 40]: H may be a part of the output's heads.</summary>
+    public static void KernelD40Sm75(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff, int oStride)
     {
         int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
         // every head its own power-of-two scales (Scl[3h + 0 / 1 / 2] = max |q|, |centred k|, |v| of head h): a head quieter than the others keeps its bits
@@ -1202,7 +1198,7 @@ internal static class MmaAttentionWidths
         l0 += Warp.ShuffleXor(l0, 1); l0 += Warp.ShuffleXor(l0, 2);
         l1 += Warp.ShuffleXor(l1, 1); l1 += Warp.ShuffleXor(l1, 2);
         float inv0 = (1f / l0) * outScale, inv1 = (1f / l1) * outScale;
-        long ob0 = (long)row0 * H * 40 + h * 40, ob1 = (long)row1 * H * 40 + h * 40;
+        long ob0 = (long)row0 * oStride + h * 40, ob1 = (long)row1 * oStride + h * 40;
         if (r0ok) { O[ob0 + 0 + 2 * t] = o00 * inv0; O[ob0 + 0 + 2 * t + 1] = o01 * inv0; }
         if (r1ok) { O[ob1 + 0 + 2 * t] = o02 * inv1; O[ob1 + 0 + 2 * t + 1] = o03 * inv1; }
         if (r0ok) { O[ob0 + 8 + 2 * t] = o10 * inv0; O[ob0 + 8 + 2 * t + 1] = o11 * inv0; }
@@ -1215,8 +1211,8 @@ internal static class MmaAttentionWidths
         if (r1ok) { O[ob1 + 32 + 2 * t] = o42 * inv1; O[ob1 + 32 + 2 * t + 1] = o43 * inv1; }
     }
 
-    /// <summary>MmaAttention.KernelExact at head width 80 (sm_80+). grid = ceil(Nq / 128) * H, group = 256.</summary>
-    public static void KernelD80(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
+    /// <summary>MmaAttention.KernelExact at head width 80 (sm_80+). grid = ceil(Nq / 128) * H, group = 256. Query i of head h goes to O[i * oStride + h * 80]: H may be a part of the output's heads.</summary>
+    public static void KernelD80(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff, int oStride)
     {
         int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
         // every head its own power-of-two scales (Scl[3h + 0 / 1 / 2] = max |q|, |centred k|, |v| of head h): a head quieter than the others keeps its bits
@@ -1925,7 +1921,7 @@ internal static class MmaAttentionWidths
         l0 += Warp.ShuffleXor(l0, 1); l0 += Warp.ShuffleXor(l0, 2);
         l1 += Warp.ShuffleXor(l1, 1); l1 += Warp.ShuffleXor(l1, 2);
         float inv0 = (1f / l0) * outScale, inv1 = (1f / l1) * outScale;
-        long ob0 = (long)row0 * H * 80 + h * 80, ob1 = (long)row1 * H * 80 + h * 80;
+        long ob0 = (long)row0 * oStride + h * 80, ob1 = (long)row1 * oStride + h * 80;
         if (r0ok) { O[ob0 + 0 + 2 * t] = o00 * inv0; O[ob0 + 0 + 2 * t + 1] = o01 * inv0; }
         if (r1ok) { O[ob1 + 0 + 2 * t] = o02 * inv1; O[ob1 + 0 + 2 * t + 1] = o03 * inv1; }
         if (r0ok) { O[ob0 + 8 + 2 * t] = o10 * inv0; O[ob0 + 8 + 2 * t + 1] = o11 * inv0; }
@@ -1948,8 +1944,8 @@ internal static class MmaAttentionWidths
         if (r1ok) { O[ob1 + 72 + 2 * t] = o92 * inv1; O[ob1 + 72 + 2 * t + 1] = o93 * inv1; }
     }
 
-    /// <summary>MmaAttention.KernelExact at head width 80 for Turing (sm_75: m16n8k8 only). grid = ceil(Nq / 128) * H, group = 256.</summary>
-    public static void KernelD80Sm75(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
+    /// <summary>MmaAttention.KernelExact at head width 80 for Turing (sm_75: m16n8k8 only). grid = ceil(Nq / 128) * H, group = 256. Query i of head h goes to O[i * oStride + h * 80]: H may be a part of the output's heads.</summary>
+    public static void KernelD80Sm75(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff, int oStride)
     {
         int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
         // every head its own power-of-two scales (Scl[3h + 0 / 1 / 2] = max |q|, |centred k|, |v| of head h): a head quieter than the others keeps its bits
@@ -3152,7 +3148,7 @@ internal static class MmaAttentionWidths
         l0 += Warp.ShuffleXor(l0, 1); l0 += Warp.ShuffleXor(l0, 2);
         l1 += Warp.ShuffleXor(l1, 1); l1 += Warp.ShuffleXor(l1, 2);
         float inv0 = (1f / l0) * outScale, inv1 = (1f / l1) * outScale;
-        long ob0 = (long)row0 * H * 80 + h * 80, ob1 = (long)row1 * H * 80 + h * 80;
+        long ob0 = (long)row0 * oStride + h * 80, ob1 = (long)row1 * oStride + h * 80;
         if (r0ok) { O[ob0 + 0 + 2 * t] = o00 * inv0; O[ob0 + 0 + 2 * t + 1] = o01 * inv0; }
         if (r1ok) { O[ob1 + 0 + 2 * t] = o02 * inv1; O[ob1 + 0 + 2 * t + 1] = o03 * inv1; }
         if (r0ok) { O[ob0 + 8 + 2 * t] = o10 * inv0; O[ob0 + 8 + 2 * t + 1] = o11 * inv0; }
@@ -3175,8 +3171,8 @@ internal static class MmaAttentionWidths
         if (r1ok) { O[ob1 + 72 + 2 * t] = o92 * inv1; O[ob1 + 72 + 2 * t + 1] = o93 * inv1; }
     }
 
-    /// <summary>MmaAttention.KernelExact at head width 160 (sm_80+). grid = ceil(Nq / 128) * H, group = 256.</summary>
-    public static void KernelD160(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
+    /// <summary>MmaAttention.KernelExact at head width 160 (sm_80+). grid = ceil(Nq / 128) * H, group = 256. Query i of head h goes to O[i * oStride + h * 160]: H may be a part of the output's heads.</summary>
+    public static void KernelD160(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff, int oStride)
     {
         int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
         // every head its own power-of-two scales (Scl[3h + 0 / 1 / 2] = max |q|, |centred k|, |v| of head h): a head quieter than the others keeps its bits
@@ -4489,7 +4485,7 @@ internal static class MmaAttentionWidths
         l0 += Warp.ShuffleXor(l0, 1); l0 += Warp.ShuffleXor(l0, 2);
         l1 += Warp.ShuffleXor(l1, 1); l1 += Warp.ShuffleXor(l1, 2);
         float inv0 = (1f / l0) * outScale, inv1 = (1f / l1) * outScale;
-        long ob0 = (long)row0 * H * 160 + h * 160, ob1 = (long)row1 * H * 160 + h * 160;
+        long ob0 = (long)row0 * oStride + h * 160, ob1 = (long)row1 * oStride + h * 160;
         if (r0ok) { O[ob0 + 0 + 2 * t] = o00 * inv0; O[ob0 + 0 + 2 * t + 1] = o01 * inv0; }
         if (r1ok) { O[ob1 + 0 + 2 * t] = o02 * inv1; O[ob1 + 0 + 2 * t + 1] = o03 * inv1; }
         if (r0ok) { O[ob0 + 8 + 2 * t] = o10 * inv0; O[ob0 + 8 + 2 * t + 1] = o11 * inv0; }
@@ -4532,8 +4528,8 @@ internal static class MmaAttentionWidths
         if (r1ok) { O[ob1 + 152 + 2 * t] = o192 * inv1; O[ob1 + 152 + 2 * t + 1] = o193 * inv1; }
     }
 
-    /// <summary>MmaAttention.KernelExact at head width 160 for Turing (sm_75: m16n8k8 only). grid = ceil(Nq / 128) * H, group = 256.</summary>
-    public static void KernelD160Sm75(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
+    /// <summary>MmaAttention.KernelExact at head width 160 for Turing (sm_75: m16n8k8 only). grid = ceil(Nq / 128) * H, group = 256. Query i of head h goes to O[i * oStride + h * 160]: H may be a part of the output's heads.</summary>
+    public static void KernelD160Sm75(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff, int oStride)
     {
         int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
         // every head its own power-of-two scales (Scl[3h + 0 / 1 / 2] = max |q|, |centred k|, |v| of head h): a head quieter than the others keeps its bits
@@ -6830,7 +6826,7 @@ internal static class MmaAttentionWidths
         l0 += Warp.ShuffleXor(l0, 1); l0 += Warp.ShuffleXor(l0, 2);
         l1 += Warp.ShuffleXor(l1, 1); l1 += Warp.ShuffleXor(l1, 2);
         float inv0 = (1f / l0) * outScale, inv1 = (1f / l1) * outScale;
-        long ob0 = (long)row0 * H * 160 + h * 160, ob1 = (long)row1 * H * 160 + h * 160;
+        long ob0 = (long)row0 * oStride + h * 160, ob1 = (long)row1 * oStride + h * 160;
         if (r0ok) { O[ob0 + 0 + 2 * t] = o00 * inv0; O[ob0 + 0 + 2 * t + 1] = o01 * inv0; }
         if (r1ok) { O[ob1 + 0 + 2 * t] = o02 * inv1; O[ob1 + 0 + 2 * t + 1] = o03 * inv1; }
         if (r0ok) { O[ob0 + 8 + 2 * t] = o10 * inv0; O[ob0 + 8 + 2 * t + 1] = o11 * inv0; }
@@ -6873,8 +6869,8 @@ internal static class MmaAttentionWidths
         if (r1ok) { O[ob1 + 152 + 2 * t] = o192 * inv1; O[ob1 + 152 + 2 * t + 1] = o193 * inv1; }
     }
 
-    /// <summary>MmaAttention.KernelExact at head width 64 (sm_80+). grid = ceil(Nq / 128) * H, group = 256.</summary>
-    public static void KernelD64(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
+    /// <summary>MmaAttention.KernelExact at head width 64 (sm_80+). grid = ceil(Nq / 128) * H, group = 256. Query i of head h goes to O[i * oStride + h * 64]: H may be a part of the output's heads.</summary>
+    public static void KernelD64(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff, int oStride)
     {
         int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
         // every head its own power-of-two scales (Scl[3h + 0 / 1 / 2] = max |q|, |centred k|, |v| of head h): a head quieter than the others keeps its bits
@@ -7455,7 +7451,7 @@ internal static class MmaAttentionWidths
         l0 += Warp.ShuffleXor(l0, 1); l0 += Warp.ShuffleXor(l0, 2);
         l1 += Warp.ShuffleXor(l1, 1); l1 += Warp.ShuffleXor(l1, 2);
         float inv0 = (1f / l0) * outScale, inv1 = (1f / l1) * outScale;
-        long ob0 = (long)row0 * H * 64 + h * 64, ob1 = (long)row1 * H * 64 + h * 64;
+        long ob0 = (long)row0 * oStride + h * 64, ob1 = (long)row1 * oStride + h * 64;
         if (r0ok) { O[ob0 + 0 + 2 * t] = o00 * inv0; O[ob0 + 0 + 2 * t + 1] = o01 * inv0; }
         if (r1ok) { O[ob1 + 0 + 2 * t] = o02 * inv1; O[ob1 + 0 + 2 * t + 1] = o03 * inv1; }
         if (r0ok) { O[ob0 + 8 + 2 * t] = o10 * inv0; O[ob0 + 8 + 2 * t + 1] = o11 * inv0; }
@@ -7474,8 +7470,8 @@ internal static class MmaAttentionWidths
         if (r1ok) { O[ob1 + 56 + 2 * t] = o72 * inv1; O[ob1 + 56 + 2 * t + 1] = o73 * inv1; }
     }
 
-    /// <summary>MmaAttention.KernelExact at head width 64 for Turing (sm_75: m16n8k8 only). grid = ceil(Nq / 128) * H, group = 256.</summary>
-    public static void KernelD64Sm75(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
+    /// <summary>MmaAttention.KernelExact at head width 64 for Turing (sm_75: m16n8k8 only). grid = ceil(Nq / 128) * H, group = 256. Query i of head h goes to O[i * oStride + h * 64]: H may be a part of the output's heads.</summary>
+    public static void KernelD64Sm75(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff, int oStride)
     {
         int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
         // every head its own power-of-two scales (Scl[3h + 0 / 1 / 2] = max |q|, |centred k|, |v| of head h): a head quieter than the others keeps its bits
@@ -8452,7 +8448,7 @@ internal static class MmaAttentionWidths
         l0 += Warp.ShuffleXor(l0, 1); l0 += Warp.ShuffleXor(l0, 2);
         l1 += Warp.ShuffleXor(l1, 1); l1 += Warp.ShuffleXor(l1, 2);
         float inv0 = (1f / l0) * outScale, inv1 = (1f / l1) * outScale;
-        long ob0 = (long)row0 * H * 64 + h * 64, ob1 = (long)row1 * H * 64 + h * 64;
+        long ob0 = (long)row0 * oStride + h * 64, ob1 = (long)row1 * oStride + h * 64;
         if (r0ok) { O[ob0 + 0 + 2 * t] = o00 * inv0; O[ob0 + 0 + 2 * t + 1] = o01 * inv0; }
         if (r1ok) { O[ob1 + 0 + 2 * t] = o02 * inv1; O[ob1 + 0 + 2 * t + 1] = o03 * inv1; }
         if (r0ok) { O[ob0 + 8 + 2 * t] = o10 * inv0; O[ob0 + 8 + 2 * t + 1] = o11 * inv0; }
@@ -8471,8 +8467,8 @@ internal static class MmaAttentionWidths
         if (r1ok) { O[ob1 + 56 + 2 * t] = o72 * inv1; O[ob1 + 56 + 2 * t + 1] = o73 * inv1; }
     }
 
-    /// <summary>MmaAttention.KernelExact at head width 72 (sm_80+). grid = ceil(Nq / 128) * H, group = 256.</summary>
-    public static void KernelD72(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
+    /// <summary>MmaAttention.KernelExact at head width 72 (sm_80+). grid = ceil(Nq / 128) * H, group = 256. Query i of head h goes to O[i * oStride + h * 72]: H may be a part of the output's heads.</summary>
+    public static void KernelD72(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff, int oStride)
     {
         int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
         // every head its own power-of-two scales (Scl[3h + 0 / 1 / 2] = max |q|, |centred k|, |v| of head h): a head quieter than the others keeps its bits
@@ -9149,7 +9145,7 @@ internal static class MmaAttentionWidths
         l0 += Warp.ShuffleXor(l0, 1); l0 += Warp.ShuffleXor(l0, 2);
         l1 += Warp.ShuffleXor(l1, 1); l1 += Warp.ShuffleXor(l1, 2);
         float inv0 = (1f / l0) * outScale, inv1 = (1f / l1) * outScale;
-        long ob0 = (long)row0 * H * 72 + h * 72, ob1 = (long)row1 * H * 72 + h * 72;
+        long ob0 = (long)row0 * oStride + h * 72, ob1 = (long)row1 * oStride + h * 72;
         if (r0ok) { O[ob0 + 0 + 2 * t] = o00 * inv0; O[ob0 + 0 + 2 * t + 1] = o01 * inv0; }
         if (r1ok) { O[ob1 + 0 + 2 * t] = o02 * inv1; O[ob1 + 0 + 2 * t + 1] = o03 * inv1; }
         if (r0ok) { O[ob0 + 8 + 2 * t] = o10 * inv0; O[ob0 + 8 + 2 * t + 1] = o11 * inv0; }
@@ -9170,8 +9166,8 @@ internal static class MmaAttentionWidths
         if (r1ok) { O[ob1 + 64 + 2 * t] = o82 * inv1; O[ob1 + 64 + 2 * t + 1] = o83 * inv1; }
     }
 
-    /// <summary>MmaAttention.KernelExact at head width 72 for Turing (sm_75: m16n8k8 only). grid = ceil(Nq / 128) * H, group = 256.</summary>
-    public static void KernelD72Sm75(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
+    /// <summary>MmaAttention.KernelExact at head width 72 for Turing (sm_75: m16n8k8 only). grid = ceil(Nq / 128) * H, group = 256. Query i of head h goes to O[i * oStride + h * 72]: H may be a part of the output's heads.</summary>
+    public static void KernelD72Sm75(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff, int oStride)
     {
         int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
         // every head its own power-of-two scales (Scl[3h + 0 / 1 / 2] = max |q|, |centred k|, |v| of head h): a head quieter than the others keeps its bits
@@ -10270,7 +10266,7 @@ internal static class MmaAttentionWidths
         l0 += Warp.ShuffleXor(l0, 1); l0 += Warp.ShuffleXor(l0, 2);
         l1 += Warp.ShuffleXor(l1, 1); l1 += Warp.ShuffleXor(l1, 2);
         float inv0 = (1f / l0) * outScale, inv1 = (1f / l1) * outScale;
-        long ob0 = (long)row0 * H * 72 + h * 72, ob1 = (long)row1 * H * 72 + h * 72;
+        long ob0 = (long)row0 * oStride + h * 72, ob1 = (long)row1 * oStride + h * 72;
         if (r0ok) { O[ob0 + 0 + 2 * t] = o00 * inv0; O[ob0 + 0 + 2 * t + 1] = o01 * inv0; }
         if (r1ok) { O[ob1 + 0 + 2 * t] = o02 * inv1; O[ob1 + 0 + 2 * t + 1] = o03 * inv1; }
         if (r0ok) { O[ob0 + 8 + 2 * t] = o10 * inv0; O[ob0 + 8 + 2 * t + 1] = o11 * inv0; }

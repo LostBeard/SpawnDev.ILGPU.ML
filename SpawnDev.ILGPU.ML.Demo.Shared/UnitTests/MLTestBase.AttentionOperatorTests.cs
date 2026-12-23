@@ -240,8 +240,9 @@ public abstract partial class MLTestBase
                     }
                     return err;
                 }
-                double ePortable = await Run(false, false), eSm80 = await Run(true, false), eSm75 = await Run(true, true);
-                notes.Add($"H{H} {Sq}x{Sk} D{D} scale {scale}{(quiet ? " quiet head" : "")}: max rel err portable fp32 {ePortable:E2}, tensor cores sm80 {eSm80:E2}, sm75 {eSm75:E2}");
+                bool newer = SpawnDev.ILGPU.ML.Kernels.CudaCaps.TensorCores(accelerator);   // a Turing card has only the sm_75 kernels: asked for the others, it runs those
+                double ePortable = await Run(false, false), eSm80 = newer ? await Run(true, false) : 0, eSm75 = await Run(true, true);
+                notes.Add($"H{H} {Sq}x{Sk} D{D} scale {scale}{(quiet ? " quiet head" : "")}: max rel err portable fp32 {ePortable:E2}, tensor cores {(newer ? $"sm80 {eSm80:E2}, " : "")}sm75 {eSm75:E2}");
                 double tol = Math.Max(2 * ePortable, 2e-6);
                 if (eSm80 > tol || eSm75 > tol) throw new Exception($"D={D}: tensor-core error over {tol:E2}. " + string.Join("; ", notes));
             }
