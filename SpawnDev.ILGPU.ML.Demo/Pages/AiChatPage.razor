@@ -191,7 +191,7 @@
     readonly List<ChatMessage> _messages = new();
 
     string _input = "";
-    bool _busy;
+    bool _busy, _greedy;
     string _streaming = "";
     System.Threading.CancellationTokenSource? _genCts;
 
@@ -238,6 +238,9 @@
             _status = $"Streaming {model.Label} ({model.Size}) from the hub…";
             await InvokeAsync(StateHasChanged);
             _openModel?.Dispose();
+            // router=1: a mixture of experts chooses its experts on the device, and its steps are recorded (not the default yet)
+            var address = System.Web.HttpUtility.ParseQueryString(JS.Get<string>("location.search") ?? "");
+            SpawnDev.ILGPU.ML.Kernels.ExpertRouting.Enabled = address["router"] == "1"; _greedy = address["greedy"] == "1";
             ModelsHost.BaseUrl = model.Here ? JS.Get<string>("location.origin") + "/models" : ModelsHost.DefaultBaseUrl;
             _openModel = await ModelSource.OpenGgufAsync(model.Repo, model.File, download, _loadCts.Token);      // all files of a split model
 
@@ -257,6 +260,12 @@
             _chatFormat = _pipeline.ChatFormat.ToString();
             _engine = _pipeline.Engine.ToString();
             Forget();
+            // check=owner/name/file.json of this page's own server: the model's steps against llama.cpp's answers, for measurements
+            if (model.Here && address["check"]?.Split('/', 3) is [var owner, var name, var reference])
+            {
+                _status = "Comparing with llama.cpp's answers…"; await InvokeAsync(StateHasChanged); JS.Log("[AiChat-Check] begins");
+                await SpawnDev.ILGPU.ML.Demo.Shared.ForcedTokensCheck.RunAsync(_pipeline.Session, await Http.GetStringAsync($"{JS.Get<string>("location.origin")}/models/{owner}/{name}/resolve/main/{reference}"), line => JS.Log("[AiChat-Check] " + line));
+            }
             _state = LoadState.Ready;
             _status = "";
             JS.Log($"[AiChat] ready: {model.Label} arch={_arch} format={_chatFormat} engine={_engine}{(_pipeline.EngineReason.Length > 0 ? " (" + _pipeline.EngineReason + ")" : "")}");
@@ -359,7 +368,7 @@
             var tokStamps = new List<double>();   // perf telemetry (JS console) - negligible cost
             var genClock = System.Diagnostics.Stopwatch.StartNew();
             string answer = await _pipeline.GenerateAsync(convo,
-                config: new GenerationConfig
+                config: _greedy ? new GenerationConfig { MaxNewTokens = 256, Strategy = "greedy" } : new GenerationConfig
                 {
                     MaxNewTokens = 256,
                     Strategy = "top_p",
@@ -402,7 +411,9 @@
                 double median = gaps[gaps.Count / 2];
                 var split = _pipeline.LastDecodeCaptureStepMs;
                 JS.Log($"[AiChat-Perf] {_engine} | {tokStamps.Count} toks | TTFT {ttft:F0}ms | avg {avg:F1}ms/tok = {1000.0 / avg:F1} tok/s | last-50 median {median:F1}ms/tok"
-                    + (split is { } s ? $" | engine last step: patch {s.Patch:F1} + plan {s.Replay:F1} + fence {s.Sync:F1}ms" : " | engine split n/a (direct path)"));
+                    + (split is { } s ? $" | engine last step: patch {s.Patch:F1} + plan {s.Replay:F1} + fence {s.Sync:F1}ms" : " | engine split n/a (direct path)")
+                    + (_pipeline.ExpertStops is { } e ? $" | {e.Stops} stops for experts in {e.Steps} steps" : "")
+                    + (_pipeline.Generator.DeviceSamplerFallbacks is > 0 and var f ? $" | {f} tokens drawn on the host" : ""));
             }
             // On Stop, the generator returns the partial text (StopReason.Cancelled) — keep what was generated.
             if (!string.IsNullOrWhiteSpace(answer))

@@ -90,6 +90,18 @@
             }
         },
         destroyStoppable(s) { s.word.destroy(); s.params.destroy(); },
+
+        // ── Until SpawnDev.ILGPU has this itself (5.4.97): its WebGPUDispatchPlan keeps the plan's array to itself, but hands it to ilgpuWebGPUPlan.replay and patchCopyDst. ──
+        _next: null, _taken: null, _of: new Map(), _ids: 0,
+        install() {
+            const plans = globalThis.ilgpuWebGPUPlan; if (plans.stoppableInstalled) return; plans.stoppableInstalled = true; const replay = plans.replay, patch = plans.patchCopyDst;
+            plans.replay = (device, plan, cap) => { const next = api._next; api._next = null; if (next === null) return replay.call(plans, device, plan, cap); if (next < 0) { api._taken = plan; return 0; } return api.replayStoppable(device, api._of.get(plan), next, cap); };
+            plans.patchCopyDst = (plan, entries, offsets) => { patch.call(plans, plan, entries, offsets); const s = api._of.get(plan); if (s) api.patchStoppableCopyDst(s.device, s, entries, offsets); };
+        },
+        // The next replay call only leaves its plan here (-1), or runs the stoppable step from this entry.
+        next(entry) { api._next = entry; },
+        async makeOfTaken(device, stepBuffer, stepOffset, routers) { const plan = api._taken; api._taken = null; const s = await api.makeStoppable(device, plan, stepBuffer, stepOffset, Array.from(routers)); s.device = device; s.id = ++api._ids; api._of.set(plan, s); return s.id; },
+        release(id) { for (const [plan, s] of api._of) if (s.id === id) { api._of.delete(plan); api.destroyStoppable(s); } },
     };
     globalThis.ilgpuStoppablePlan = api;
 })();

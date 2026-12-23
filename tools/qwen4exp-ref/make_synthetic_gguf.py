@@ -20,19 +20,20 @@ import qwen4exp_ref as R
 
 ap = argparse.ArgumentParser(); ap.add_argument('--out-dir', required=True); ap.add_argument('--seed', type=int, default=4)
 ap.add_argument('--mtp', action='store_true', help='another model, qwen4exp-tiny-mtp: an MTP block behind the trunk, and a sparse attention that selects from 12 tokens on')
+ap.add_argument('--wide', action='store_true', help='another model, qwen4exp-wide: 256 values wide, every expert Q4_K, so that the kernels that run several experts in one launch take it; sparse attention selects from 12 tokens on. No expected values')
 a = ap.parse_args()
 rng = np.random.default_rng(a.seed)
 A = 'qwen4exp'
-E, HC, LR, NB, VOC = 64, 4, 16, 4, 512               # n_embd, streams, hc low rank, blocks, vocab
+E, HC, LR, NB, VOC = 256 if a.wide else 64, 4, 16, 4, 512               # n_embd, streams, hc low rank, blocks, vocab
 KH, VH, S, CK = 2, 4, 16, 4                           # GDN k-heads, v-heads, head dim, conv kernel
 H, KV, HD, NROT = 2, 1, 32, 16                        # attention heads, kv heads, head dim, rotated dims
-NE, NU, FF = 8, 2, 32                                 # experts, used, expert hidden
+NE, NU, FF = 8, 2, 256 if a.wide else 32              # experts, used, expert hidden
 NGRAM, PER, PK, PD = 3, 8, 4, E // 16                 # PLE: n-gram size, heads per n-gram, conv kernel, head dim
 IH, ID = 2, 16                                        # indexer heads / key length (tensors only; dense below the all-fit limit)
 EOS = 3
-MTP = int(a.mtp); TOPK = 8 if MTP else 2048
+MTP = int(a.mtp); TOPK = 8 if MTP or a.wide else 2048
 RECR = [True, True, True, False] + [False] * MTP
-out = os.path.join(a.out_dir, 'qwen4exp-tiny-mtp.gguf' if MTP else 'qwen4exp-tiny.gguf')
+out = os.path.join(a.out_dir, 'qwen4exp-wide.gguf' if a.wide else 'qwen4exp-tiny-mtp.gguf' if MTP else 'qwen4exp-tiny.gguf')
 w = gguf.GGUFWriter(out, arch=A)
 w.add_name('qwen4exp-tiny (synthetic test model)')
 u32 = lambda k, v: w.add_uint32(f'{A}.{k}', v)
@@ -109,17 +110,19 @@ for il in range(NB + MTP):
         lin(f'{p}.indexer.q_proj', E, IH * ID); lin(f'{p}.indexer.k_proj', E, ID)
         f32(f'{p}.indexer.q_norm.weight', ID, scale=0.1, mean=1.0); f32(f'{p}.indexer.k_norm.weight', ID, scale=0.1, mean=1.0)
     if il == 1:
-        lin(f'{p}.ple_key', E, HC * E); lin(f'{p}.ple_value', E, E)
+        lin(f'{p}.ple_key', E, HC * E, Q.Q4_K if a.wide else None); lin(f'{p}.ple_value', E, E, Q.Q4_K if a.wide else None)
         for k in ('key', 'query', 'conv'): f32(f'{p}.ple_norm_{k}.weight', HC * E, scale=0.1, mean=1.0)
         f32(f'{p}.ple_conv1d.weight', HC * E, PK, scale=0.5)
     f32(f'{p}.ffn_gate_inp.weight', NE, E, scale=1.0)       # sharp router: clear top-k margins
     f32(f'{p}.ffn_gate_inp_shexp.weight', E, scale=1.0 / np.sqrt(E))
-    q = None if il == 1 else Q.Q8_0
+    q = Q.Q4_K if a.wide else None if il == 1 else Q.Q8_0
     for k, shp in (('gate', (NE, FF, E)), ('up', (NE, FF, E)), ('down', (NE, E, FF))):
         if q is None: w.add_tensor(f'{p}.ffn_{k}_exps.weight', (rng.standard_normal(shp) / np.sqrt(shp[-1])).astype(np.float32))
         else: raw(f'{p}.ffn_{k}_exps.weight', shp, q)
-    lin(f'{p}.ffn_gate_shexp', E, FF); lin(f'{p}.ffn_up_shexp', E, FF); lin(f'{p}.ffn_down_shexp', FF, E)
+    q = Q.Q4_K if a.wide else None      # wide: 0.8 MB a block as fp32
+    lin(f'{p}.ffn_gate_shexp', E, FF, q); lin(f'{p}.ffn_up_shexp', E, FF, q); lin(f'{p}.ffn_down_shexp', FF, E, q)
 w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
+if a.wide: print(f'{out}: {os.path.getsize(out)} bytes'); sys.exit()
 
 if MTP:     # the MTP block's logits at every position, from the trunk's residual one position earlier, and three drafts after the last token, each from the block's own residual
     tokens = [int(t) for t in np.random.default_rng(a.seed + 1).integers(4, VOC, 26)]; tokens[9] = EOS

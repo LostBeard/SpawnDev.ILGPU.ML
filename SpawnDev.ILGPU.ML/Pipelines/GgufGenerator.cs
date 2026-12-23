@@ -335,6 +335,8 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     /// <summary>Last request's reused-prefix length P (0 = no reuse / full prefill). Diagnostic for tests.</summary>
     public int LastReusedPrefix { get; private set; }
 
+    /// <summary>A mixture of experts in the browser: how often its recorded steps stopped for an expert that was not on the device, and how many steps that were. Null without such a recording.</summary>
+    public (long Stops, long Steps)? ExpertStops => _decodeCapture is { } c && c.Stopped.Steps > 0 ? c.Stopped : null;
     /// <summary>
     /// WebGPU decode capture/replay, on by default there since 2026-12-23 (as in the batch decoder; it was opt-in, and a caller
     /// who did not know the switch decoded several times slower): the first single-token decode step captures the decode

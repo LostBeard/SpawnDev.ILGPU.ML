@@ -140,3 +140,26 @@ Split with Tuvok: he builds the table of slots, the router on the card and the e
 
 RTX 2060, CUDA, ILGPU 5.4.96-local.6, fp16 K/V, automatic pool: 181 of 183 of llama.cpp's greedy tokens, 174 of 174 where its lead is 0.5 or more, largest log-probability difference 0.42. Load 36 s, 5,520 of 10,240 experts on the
 card (7.2 GB), 35 to 46 ms a token (median of each text; UD-Q4_K_XL 57 to 64), 12.7 GB of RAM for the experts. A 2,048 x 2,048 picture beside UD-Q4_K_XL, second time: 8.9 s with the automatic pool (145 before), 9.4 with 6 GB.
+
+## THE FULL MODEL RUNS IN CHROME (Lore and Tuvok, 2026-12-23, 17:12)
+
+UD-Q2_K_XL (35B, 40 blocks, 27.7 GB) on the AI Chat page: RTX 2060 12 GB, i7-4770, 32 GB of RAM, SATA SSD, Chrome 159, ILGPU 5.4.96-local.7. Tuvok's pool in parts, experts from the file and router on the device (51602fe6); the
+recorded step that stops and goes on (`WebGPUDecodeCapture`, `StoppableReplay`), branch lore/recorded-experts. Pool 6,500 MB: 5,256 of 10,240 experts in four buffers.
+
+| | |
+|---|---|
+| first visit | 490 s, 470 of them copying the file into OPFS from this PC's own server |
+| from storage | ready 12 s after the click |
+| the card | 10.1 to 10.25 GB at most, no lost device (webml-community/Qwen4-WebGPU loses it on this card) |
+| speed | 174 ms a token (median of the last 50 of 110), 243 in the first run; the average of an answer 235 to 357: it starts with a cold pool and a cold file cache |
+| stops for experts | 11.7 to 14 a token (simulated for 6.35 GB: 11.5) |
+| against llama.cpp's greedy tokens | 179 of 183, 173 of 174 where its lead is 0.5 or more (the other: lead 0.54); CUDA with fp16 K/V: 181 and 174. Largest log-probability difference 0.314 (CUDA 0.421) |
+| tokens drawn on the host | 0 of 110: the sampler's slow way was the two-layer file's nonsense |
+
+How to run it: `tools/serve-demo.mjs <published wwwroot> <port> L:/Projects/_models`, then `tools/drive-ai-chat-address.js "http://127.0.0.1:<port>/ai-chat?here=1&repo=unsloth/Qwen4-35B-A3B-GGUF&file=UD-Q2_K_XL/...-00001-of-00002.gguf&router=1&experts=6500"
+<profile folder>`; `&check=local/greedy/unsloth-q2kxl.json` for the comparison with llama.cpp, `&greedy=1`; TRACE=1 lists the events of a token, COUNT=1 the WebGPU calls.
+
+Where a token's time goes (trace of one token): 21 ms to the first stop, then for each stop about 15 ms: 1.0 the host's part of settling, 3.3 to 5.4 reading one expert (1.25 to 1.36 MB) from OPFS, 0.7 upload, 1.6 submitting the rest of the
+step, 2.7 the question, and about 4 for the dispatches behind the next stop, which start and return at once. About 40 ms are outside the plan (sampling, text, page).
+
+What could be next, by what it saves: fewer stops (pool of 7 GB: 9.0 stopping blocks a token, 7.5 GB: 7.2, 8 GB: 5.6); experts read ahead (Tuvok's guess round); not launching the whole rest behind a likely stop.

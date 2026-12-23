@@ -2641,6 +2641,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null, long? expertCacheBytes = null, bool? lastPositionLogits = null, int contextTokens = 4096, Kernels.KVCachePrecision kvPrecision = Kernels.KVCachePrecision.BF16,
         bool withMtp = false, bool withPictures = false)
     {
+        // before any kernel of the model is built, the stored ones too: a recorded step that can stop needs their sources
+        if (Kernels.ExpertRouting.Enabled && accelerator is SpawnDev.ILGPU.WebGPU.WebGPUAccelerator web) await StoppableReplay.PrepareAsync(web).ConfigureAwait(false);
         _ = ShaderCacheStore.WarmOnceAsync(accelerator);   // starts the stored shaders' import while the model parses; the first run awaits it before its kernels load (browser WebGPU; awaiting it here put its OPFS read ahead of the parse: ~72 ms of a return visit's create, Bones 2026-11-26)
         if (!stream.CanSeek)
             throw new ArgumentException("CreateFromGGUFStreamAsync requires a seekable stream.", nameof(stream));
@@ -3841,6 +3843,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 
     private async Task<Dictionary<string, Tensor>> RunDecodePartAloneAsync(Dictionary<string, Tensor> inputs, CancellationToken ct)
     {
+        CheckStates();
         ct.ThrowIfCancellationRequested();
         int start = DecodePastLen, rows = StepLength(inputs);
         async ValueTask LookAsync(int node)
@@ -3866,7 +3869,18 @@ public partial class InferenceSession : IDisposable, IDeviceSized
             return result;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { PutStatesBack(start); throw; }
+        catch { LoseStates(); throw; }
         finally { exec.DecodeKVCache = null; exec.ConvStateCache = null; _registry.RecurrentState = null; }
+    }
+
+    /// <summary>A step failed half way: the states of some blocks are further than those of others, so nothing can go on from them. K/V rows go by position and stay right.</summary>
+    internal void LoseStates() { _convStateCache?.MovedTo(-1); _recurrentState?.Invalidate(); }
+
+    /// <summary>Before a step: throws after one that failed half way (<see cref="LoseStates"/>), until <see cref="ResetGGUFDecode"/>. At cursor 0 every state begins from zeros.</summary>
+    internal void CheckStates()
+    {
+        if (DecodePastLen > 0 && (_recurrentState is { StatePos: < 0, NumStates: > 0 } || _convStateCache is { StatePos: < 0, NumLayers: > 0 }))
+            throw new InvalidOperationException("The step before this one failed half way, and the model's states are between two tokens: call ResetGGUFDecode and run the context again.");
     }
 
     /// <summary>
