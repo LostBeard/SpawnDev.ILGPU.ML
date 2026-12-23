@@ -3,6 +3,7 @@ using ILGPU.Runtime;
 using SpawnDev.ILGPU.ML.GGUF;
 using SpawnDev.ILGPU.ML.Kernels;
 using SpawnDev.ILGPU.ML.Tensors;
+using SpawnDev.SpawnJS;
 using SpawnDev.UnitTesting;
 
 namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
@@ -109,6 +110,39 @@ public abstract partial class MLTestBase
                 catch (Exception e) { wrong.Add($"{name}, {by}: {e.Message}"); }
             }
             Console.WriteLine($"[StateCapture] {name}: largest difference to running every step{line}, largest logit {size:G3}");
+        }
+        if (wrong.Count > 0) throw new Exception(string.Join("; ", wrong));
+    });
+
+    /// <summary>
+    /// A recorded step that stops on the card and goes on where it stopped, with the kernels of real models (tools/browser-probes/stoppable_plan.js; Qwen4 needs it: a block whose experts are not all on the card stops the step). Every
+    /// replay stops at about a third of many places chosen at random, and two turns of a chat have the logits of a session that runs every step. WebGPU.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task WebGPUDecodeCapture_StopsAndGoesOn_MatchesRunning() => await RunTest(async accelerator =>
+    {
+        if (accelerator is not SpawnDev.ILGPU.WebGPU.WebGPUAccelerator webGpu) throw new UnsupportedTestException("WebGPU");
+        const int embd = 256, vocab = 32, ffn = 320, total = 40, prompt = 7, answered = 22, next = 5; var rng = new Random(5); var tokens = Enumerable.Range(0, total).Select(_ => rng.Next(vocab)).ToArray(); var js = SpawnJSRuntime.Instance; var wrong = new List<string>();
+        await SpawnDev.ILGPU.WebGPU.WebGPUDispatchPlan.LoadHelperAsync();
+        foreach (var script in new[] { "stoppable_plan.js", "stopping_replays.js" })
+        {
+            using var s = typeof(MLTestBase).Assembly.GetManifestResourceStream(script) ?? throw new Exception($"{script} is not embedded"); using var ms = new MemoryStream(); s.CopyTo(ms);
+            using var module = await js.Import("data:text/javascript;base64," + Convert.ToBase64String(ms.ToArray()));
+        }
+        foreach (var (name, gguf) in new[] { ("qwen35", BuildTinyQwen35GGUF(embd, vocab, ffn, 64, new Random(21))), ("lfm2", BuildTinyLfm2GGUF(embd, vocab, ffn, 64, 3, new Random(11))) })
+        {
+            js.Call<SpawnDev.SpawnJS.JSObjects.GPUDevice, int, int, int>("ilgpuStoppingReplays.start", webGpu.NativeAccelerator.NativeDevice!, 77, 3); string stats = "";
+            try
+            {
+                var got = await StatefulDecode(accelerator, gguf, vocab, tokens, prompt, answered, next, StepsBy.Replaying); stats = js.Call<string>("ilgpuStoppingReplays.stop");
+                var running = await StatefulDecode(accelerator, gguf, vocab, tokens, prompt, answered, next, StepsBy.Running); float size = running.Max(l => l.Max(MathF.Abs)), worst = got.Zip(running).Max(p => Far(p.Second, p.First));
+                Console.WriteLine($"[StateCapture] {name}, stopping: largest difference to running every step {worst:G3}, largest logit {size:G3}; {stats}");
+                if (got.Length != running.Length || !(worst <= 1e-4f * size)) wrong.Add($"{name}: {worst:G3} from running every step (largest logit {size:G3}); {stats}");
+                using var counts = System.Text.Json.JsonDocument.Parse(stats); int Count(string of) => counts.RootElement.GetProperty(of).GetInt32();
+                if (Count("stops") < 2 * Count("replays") || Count("replays") < 20 || Count("copies") + Count("programs") < 5) wrong.Add($"{name}: hardly stopped, {stats}");
+            }
+            catch (Exception e) { wrong.Add($"{name}: {e.Message}"); }
+            finally { js.Call<string>("ilgpuStoppingReplays.stop"); }
         }
         if (wrong.Count > 0) throw new Exception(string.Join("; ", wrong));
     });

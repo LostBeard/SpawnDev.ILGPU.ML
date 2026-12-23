@@ -27,14 +27,18 @@
             return code.slice(0, body + 1) + ` if (ilgpu_stop.x != ${GO}u) { return; } ` + code.slice(body + 1) + '\n@group(1) @binding(0) var<uniform> ilgpu_stop : vec4<u32>;\n';
         },
         // routers: the entry numbers of the router dispatches, ascending. Rejects when a program's source is not known. The plan's own objects stay as they are, and it can still be replayed the plain way.
-        async makeStoppable(device, plan, stepBuffer, stepOffset, routers) {
+        async makeStoppable(device, plan, stepBuffer, stepOffset, routers) { const { wanted, finish } = api._prepare(device, plan, stepBuffer, stepOffset, routers, false); await Promise.all(wanted); return finish(); },
+        // The same at once: the browser then compiles while the first step waits.
+        makeStoppableNow(device, plan, stepBuffer, stepOffset, routers) { return api._prepare(device, plan, stepBuffer, stepOffset, routers, true).finish(); },
+        _prepare(device, plan, stepBuffer, stepOffset, routers, now) {
             const n = plan.length / 7, first = routers[0], isRouter = new Set(routers), limit = device.limits.maxStorageBufferBindingSize, U = GPUBufferUsage;
             for (const r of routers) if (plan[r * 7] !== 0) throw new Error(`router entry ${r} is not a dispatch`);
             const word = device.createBuffer({ label: 'ilgpu-stop', size: 16, usage: U.UNIFORM | U.COPY_DST }), twins = new Map(), wanted = [];
             const twin = (key, code, entryPoint, constants, label) => {
                 let t = twins.get(key); if (t) return t; t = { pipeline: null, stop: null }; twins.set(key, t);
                 const compute = { module: device.createShaderModule({ code }), entryPoint }; if (constants) compute.constants = constants;
-                wanted.push(device.createComputePipelineAsync({ layout: 'auto', compute, label }).then(p => { t.pipeline = p; t.stop = device.createBindGroup({ layout: p.getBindGroupLayout(1), entries: [{ binding: 0, resource: { buffer: word } }] }); })); return t;
+                const have = p => { t.pipeline = p; t.stop = device.createBindGroup({ layout: p.getBindGroupLayout(1), entries: [{ binding: 0, resource: { buffer: word } }] }); };
+                if (now) have(device.createComputePipeline({ layout: 'auto', compute, label })); else wanted.push(device.createComputePipelineAsync({ layout: 'auto', compute, label }).then(have)); return t;
             };
             const head = '@group(0) @binding(0) var<uniform> p : vec4<u32>; @group(1) @binding(0) var<uniform> ilgpu_stop : vec4<u32>;', main = `@compute @workgroup_size(${WG}) fn main(@builtin(global_invocation_id) g : vec3<u32>) { if (ilgpu_stop.x != ${GO}u) { return; } let i = g.x + g.y * ${MAXX * WG}u; if (i < p.z)`;
             const COPY = `${head} @group(0) @binding(1) var<storage, read> a : array<u32>; @group(0) @binding(2) var<storage, read_write> b : array<u32>; ${main} { b[p.y + i] = a[p.x + i]; } }`;
@@ -59,8 +63,8 @@
                     later.push(() => { const entries = [{ binding: 0, resource: { buffer: params, offset: at, size: 16 } }, { binding: 2, resource: { buffer: dst, offset: b.offset, size: b.size } }]; if (a) entries.push({ binding: 1, resource: { buffer: src, offset: a.offset, size: a.size } }); op.group = device.createBindGroup({ layout: t.pipeline.getBindGroupLayout(0), entries }); });
                 }
             }
-            device.queue.writeBuffer(params, 0, values); await Promise.all(wanted); for (const f of later) f(); for (const op of ops) if (op && op.t) op.pipeline = op.t.pipeline;
-            return { plan, ops, first, isRouter, stepBuffer, stepOffset, word, params, programs: twins.size, copies: slot };
+            device.queue.writeBuffer(params, 0, values);
+            return { wanted, finish() { for (const f of later) f(); for (const op of ops) if (op && op.t) op.pipeline = op.t.pipeline; return { plan, ops, first, isRouter, stepBuffer, stepOffset, word, params, programs: twins.size, copies: slot }; } };
         },
         // Encodes and submits the step from entry `from` (0, or the router it stopped at). Whether it ran to the end is in the step word, which the host reads and puts back to 0xFFFFFFFF before it goes on.
         replayStoppable(device, s, from, maxPassesPerSubmit) {
