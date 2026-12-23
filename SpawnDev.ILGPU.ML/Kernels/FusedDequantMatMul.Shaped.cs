@@ -12,10 +12,14 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 public partial class FusedDequantMatMul
 {
     /// <summary>
-    /// One row times a Q8_0 / Q4_K / Q5_K / Q6_K matrix on the kernel laid out by shape. Off (false) until measured; true runs it wherever
-    /// <see cref="ShapeOf"/> finds a layout. Env GGUF_SHAPED_ROWS=1.
+    /// One to eight rows times a Q8_0 / Q4_K / Q5_K / Q6_K matrix on the kernels laid out by shape, each row with the bits it has alone. Null: on CUDA, where they are measured. True: wherever
+    /// <see cref="ShapeOf"/> finds a layout (not WebGL, not Wasm); false: nowhere. Env GGUF_SHAPED_ROWS=1 / 0.
+    /// MEASURED (tools/llm-bench/q8_rows_bench.cs, RTX 4070, all Q8_0 products of Qwen4-35B-A3B's 40 blocks): 1 row 4.2 ms, 2 rows 6.3, 4 rows 9.3, 5 rows 11.0, 8 rows 22.4; the kernels before 4.9 / 12.1 / 14.4 / 16.0 / 22.4.
     /// </summary>
-    public static bool ShapedRows = Environment.GetEnvironmentVariable("GGUF_SHAPED_ROWS") == "1";
+    public static bool? ShapedRows = Environment.GetEnvironmentVariable("GGUF_SHAPED_ROWS") switch { "1" => true, "0" => false, _ => null };
+    /// <summary>Whether the kernels of <see cref="ShapedRows"/> serve this device.</summary>
+    internal static bool ShapedRowsServe(Accelerator accelerator)
+        => accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm) && (ShapedRows ?? accelerator.AcceleratorType == AcceleratorType.Cuda);
     private const int ShapedMaxThreads = 128;
 
     /// <summary>
@@ -38,7 +42,7 @@ public partial class FusedDequantMatMul
     /// <summary>output[N] = weight [N][K] x input[K] on the shaped kernel; false, and nothing launched, where it is off or does not apply.</summary>
     private bool TryShapedRow(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> output, int K, int N, GGMLType type)
     {
-        if (!ShapedRows || ForceGenericRows || _accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm) return false;
+        if (ForceGenericRows || !ShapedRowsServe(_accelerator)) return false;
         var (lanes, sets) = ShapeOf(type, K, N, _accelerator.MaxGroupSize.X);
         bool wide = type is GGMLType.Q4_K or GGMLType.Q5_K;             // 16-byte weight loads
         if (lanes == 0 || (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) != 0
@@ -156,7 +160,7 @@ public partial class FusedDequantMatMul
     /// 566 us, one by one 274) and within 8 % for Q6_K. The head of Qwen4-35B-A3B (Q6_K, 2048 -> 248,320) at 5 rows, RTX 2060: 7.7 ms, the word-wise rows kernel 11.7.</summary>
     private bool TryShapedRows(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, GGMLType type)
     {
-        if (!ShapedRows || ForceGenericRows || _accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm) return false;
+        if (ForceGenericRows || !ShapedRowsServe(_accelerator)) return false;
         var (lanes, sets) = ShapeOf(type, K, N, _accelerator.MaxGroupSize.X);
         if (type != GGMLType.Q8_0)
         {

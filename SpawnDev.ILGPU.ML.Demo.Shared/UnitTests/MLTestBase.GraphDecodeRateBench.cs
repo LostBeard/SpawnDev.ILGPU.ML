@@ -1,4 +1,5 @@
 using ILGPU.Runtime;
+using SpawnDev.ILGPU.ML.Graph;
 using SpawnDev.ILGPU.ML.Hub;
 using SpawnDev.ILGPU.ML.Kernels;
 using SpawnDev.ILGPU.ML.Pipelines;
@@ -50,6 +51,47 @@ public abstract partial class MLTestBase
                 }
             }
             finally { FusedAttentionKernel.EnableSplitKeys = keys; GgufGenerator.EnablePrefixCache = prefix; }
+        return string.Join("; ", report);
+    });
+
+    /// <summary>
+    /// Where the time of a long prompt goes on the graph engine (Gemma 3 270M, about 1,800 tokens): the time to the first token, and each kind of operator with a wait after every node, with the prompt's attention in
+    /// slices (<see cref="FusedAttentionKernel.EnableSplitKeysPrompts"/>) and without. The waits cost time of their own: the sum is more than the prompt takes. Lines start with [PromptProfile].
+    /// </summary>
+    [TestMethod(Timeout = 600000, Category = "HeavyModel")]
+    public async Task Bench_Gemma3_270M_PromptProfile() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.OpenCL or AcceleratorType.Cuda)) throw new UnsupportedTestException("the split kernels run on WebGPU, OpenCL and CUDA");
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        var m = await new ModelsHostStreamLoader(http).OpenAsync("ggml-org/gemma-3-270m-it-GGUF", "gemma-3-270m-it-Q8_0.gguf", deselect: false);
+        bool? prompts = FusedAttentionKernel.EnableSplitKeysPrompts; bool prefix = GgufGenerator.EnablePrefixCache; var report = new List<string>();
+        void Line(string line) { Console.WriteLine($"[PromptProfile] {accelerator.AcceleratorType} {line}"); report.Add(line); }
+        await using (m.Stream)
+            try
+            {
+                GgufGenerator.EnablePrefixCache = false;
+                var gguf = await SpawnDev.ILGPU.ML.GGUF.GGUFParser.ParseHeaderAsync(m.Stream); var tok = SentencePieceTokenizer.FromGGUF(gguf)!;
+                string text = string.Join(" ", Enumerable.Range(0, 1750).Select(i => new[] { "the", "keeper", "watched", "storm", "light", "over", "grey", "water" }[i % 8])) + "\n\nWrite a long story about a lighthouse keeper.";
+                var (ids, _) = ChatTemplates.BuildChatPrompt(gguf, tok, new List<(string, string)> { ("user", text) }, thinking: false);
+                m.Stream.Seek(0, SeekOrigin.Begin);
+                using var gen = await GgufGenerator.CreateAsync(accelerator, m.Stream, 4096, gguf, engine: GgufEngine.Generator);
+                async Task<double> First() => (await gen.GenerateAsync(ids, new GenerationConfig { Strategy = "greedy", MaxNewTokens = 2 }, stopTokenIds: Array.Empty<int>())).Stats?.TimeToFirstTokenMs ?? throw new Exception("no statistics");
+                foreach (bool slices in new[] { false, true })
+                {
+                    FusedAttentionKernel.EnableSplitKeysPrompts = slices ? null : false; string what = $"{ids.Length} tokens, attention in slices {(slices ? "on" : "off")}";
+                    await First();      // compiles
+                    var times = new[] { await First(), await First(), await First() };
+                    Line($"{what}: first token after {times.Order().ElementAt(1):F0} ms ({string.Join(" / ", times.Select(t => t.ToString("F0")))})");
+                    var nodes = new Dictionary<string, double>();
+                    try { GraphExecutor.CapturedNodeTimingsMs = nodes; GraphExecutor.PerOpSync = true; await gen.GenerateAsync(ids, new GenerationConfig { Strategy = "greedy", MaxNewTokens = 1 }, stopTokenIds: Array.Empty<int>()); }
+                    finally { GraphExecutor.CapturedNodeTimingsMs = null; GraphExecutor.PerOpSync = false; }
+                    if (nodes.Count == 0) throw new Exception("no node was timed");
+                    Line($"{what}, a wait after each of {nodes.Count} nodes, {nodes.Values.Sum():F0} ms: " + string.Join(", ", nodes.GroupBy(n => n.Key.Split('_')[1]).OrderByDescending(g => g.Sum(n => n.Value)).Take(9)
+                        .Select(g => $"{g.Key} {g.Sum(n => n.Value):F0} ms x{g.Count()}")));
+                    Line($"{what}, longest: " + string.Join(", ", nodes.OrderByDescending(n => n.Value).Take(8).Select(n => $"{n.Key} {n.Value:F1}")));
+                }
+            }
+            finally { FusedAttentionKernel.EnableSplitKeysPrompts = prompts; GgufGenerator.EnablePrefixCache = prefix; }
         return string.Join("; ", report);
     });
 }

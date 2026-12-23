@@ -324,13 +324,13 @@ public abstract partial class MLTestBase
         using var _simt = PinSimtGemm();
         var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
         var with = await http.GetByteArrayAsync("test-models/qwen4exp-tiny-mtp.gguf"); var without = await http.GetByteArrayAsync("test-models/qwen4exp-tiny.gguf");
-        bool cuda = accelerator.AcceleratorType == AcceleratorType.Cuda, few = accelerator.AcceleratorType == AcceleratorType.CPU, saved = Kernels.FusedDequantMatMul.ShapedRows;
+        bool cuda = accelerator.AcceleratorType == AcceleratorType.Cuda, few = accelerator.AcceleratorType == AcceleratorType.CPU; bool? saved = Kernels.FusedDequantMatMul.ShapedRows;
         var rnd = new Random(13); var prompt = Enumerable.Range(0, 9).Select(_ => rnd.Next(4, 512)).ToArray(); int[]? want = null; int[]? wantDrawn = null;
         try
         {
-            foreach (var (shaped, drafts, expected) in new (bool, bool?, bool)[] { (true, false, false), (true, null, cuda), (false, null, false), (false, true, true) })
+            foreach (var (shaped, drafts, expected) in new (bool?, bool?, bool)[] { (null, false, false), (null, null, cuda), (true, null, cuda), (false, null, false), (false, true, true) })
             {
-                Kernels.FusedDequantMatMul.ShapedRows = shaped; string what = $"shaped rows {shaped}, drafts {drafts?.ToString() ?? "null"}";
+                Kernels.FusedDequantMatMul.ShapedRows = shaped; string what = $"shaped rows {shaped?.ToString() ?? "null"}, drafts {drafts?.ToString() ?? "null"}";
                 using var gen = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(with), 64, ownsStream: true, drafts: drafts);
                 if (gen.Session.HasMtp != expected) throw new Exception($"{what}: the block is {(expected ? "not " : "")}loaded");
                 gen.ConfigureRounds = r => r.Sure = 0;       // the tiny model's block is never sure
@@ -349,7 +349,7 @@ public abstract partial class MLTestBase
                 if (none.Session.HasMtp) throw new Exception("a block in a file that has none");
                 if ((await none.GenerateAsync(prompt, new Preprocessing.GenerationConfig { MaxNewTokens = 3 })).GeneratedTokenIds.Length == 0 || none.LastDrafts != null) throw new Exception($"no answer from a file without the block (drafts {drafts})");
             }
-            Console.WriteLine($"[qwen4 mtp] {accelerator.AcceleratorType}: drafts by themselves: {(cuda ? "with shaped rows only" : "never")}");
+            Console.WriteLine($"[qwen4 mtp] {accelerator.AcceleratorType}: drafts by themselves: {(cuda ? "unless the shaped rows are off" : "never")}");
         }
         finally { Kernels.FusedDequantMatMul.ShapedRows = saved; }
     });

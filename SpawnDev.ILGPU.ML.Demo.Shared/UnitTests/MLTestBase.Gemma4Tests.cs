@@ -20,6 +20,9 @@ public abstract partial class MLTestBase
         // rather than falling to the llama-style SiLU / LayerNorm path it used before.
         if (!graph.Nodes.Any(n => n.OpType == "Gelu"))
             throw new Exception("gemma4 must build a GeGLU MLP (Gelu node) — arch not recognized as gemma.");
+        // every Gemma has the tanh form (gelu_pytorch_tanh); the exact one is up to 5e-4 off
+        if (graph.Nodes.Any(n => n.OpType == "Gelu" && !(n.Attributes != null && n.Attributes.TryGetValue("approximate", out var form) && form.GetString() == "tanh")))
+            throw new Exception("gemma4's GELU must be the tanh form");
         if (graph.Nodes.Any(n => n.OpType == "Sigmoid"))
             throw new Exception("gemma4 must NOT use SiLU (Sigmoid present) — falsely treated as llama-style.");
 

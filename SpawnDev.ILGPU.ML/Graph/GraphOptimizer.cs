@@ -1319,10 +1319,10 @@ public static class GraphOptimizer
         return fused;
     }
 
-    /// <summary>Read a 1-element constant (initializer or folded value) as a float, if it is known.</summary>
-    // GELU in its tanh form: the fused nodes have the exact one only, so it stays a node of its own.
+    /// <summary>GELU in its tanh form: the fused nodes have the exact one only, so it stays a node of its own.</summary>
     private static bool IsTanhGelu(GraphNode node) => node.OpType == "Gelu" && node.Attributes != null && node.Attributes.TryGetValue("approximate", out var a) && a.ValueKind == JsonValueKind.String && a.GetString() == "tanh";
 
+    /// <summary>Read a 1-element constant (initializer or folded value) as a float, if it is known.</summary>
     private static bool TryConstScalar(ModelGraph graph, string name, out float value)
     {
         value = 0f;

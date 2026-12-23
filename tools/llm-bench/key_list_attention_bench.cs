@@ -33,14 +33,11 @@ foreach (int tokens in new[] { 1024, 2051, 3000, 32000, 131072 })
             for (int b = 0; b < seen && need > 0; b++) if (rnd.Next(seen - b) < need) { lists[at++] = b; need--; }   // each choice of `need` blocks equally likely
         }
         using var list = acc.Allocate1D(lists);
-        int slice = rows;       // queries an attention call takes: "slices" cuts a prompt into steps of 8, each up to its own last key
-        void Run(bool listed) { for (int at = 0; at < rows; at += slice) Part(listed, at, Math.Min(slice, rows - at)); }
-        void Part(bool listed, int at, int n)
+        void Run(bool listed)
         {
-            ArrayView1D<float, Stride1D.Dense>? l = listed ? list.View.SubView(at * Budget, n * Budget) : (ArrayView1D<float, Stride1D.Dense>?)null;
-            var (qv, ov) = (q.View.SubView(at * H * D, n * H * D), o.View.SubView(at * H * D, n * H * D)); int first = tokens - rows + at;
-            if (low) fa.ForwardStrided<BFloat16>(qv, kb!.View, vb!.View, ov, H, KvH, n, first + n, D, true, int.MaxValue, first, 0f, tokens * D, null, 0, true, true, true, l, Budget, Block);
-            else fa.ForwardStrided<float>(qv, kf!.View, vf!.View, ov, H, KvH, n, first + n, D, true, int.MaxValue, first, 0f, tokens * D, null, 0, true, true, true, l, Budget, Block);
+            ArrayView1D<float, Stride1D.Dense>? l = listed ? list.View : (ArrayView1D<float, Stride1D.Dense>?)null; int first = tokens - rows;
+            if (low) fa.ForwardStrided<BFloat16>(q.View, kb!.View, vb!.View, o.View, H, KvH, rows, tokens, D, true, int.MaxValue, first, 0f, tokens * D, null, 0, true, true, true, l, Budget, Block);
+            else fa.ForwardStrided<float>(q.View, kf!.View, vf!.View, o.View, H, KvH, rows, tokens, D, true, int.MaxValue, first, 0f, tokens * D, null, 0, true, true, true, l, Budget, Block);
         }
         double Time(bool listed)
         {
@@ -53,10 +50,10 @@ foreach (int tokens in new[] { 1024, 2051, 3000, 32000, 131072 })
             if (FusedAttentionKernel.EnableSplitKeys != fa.SplitKeysCalls > before) throw new Exception("not on the kernels it was meant for");
             return ms.Order().ElementAt(ms.Count / 2);
         }
-        foreach (string kernels in new[] { "keys", "slices", "rows", "register", "lanes", "per query" })
+        foreach (string kernels in new[] { "keys", "register", "lanes", "per query" })
         {
-            if (kernels == "keys" && rows > 8 || kernels == "slices" && rows <= 8 || kernels == "rows" && rows < FusedAttentionKernel.GroupRowsMinQueries || kernels == "per query" && !args.Contains("all")) continue;
-            FusedAttentionKernel.EnableSplitKeys = kernels is "keys" or "slices"; slice = kernels == "slices" ? 8 : rows; FusedAttentionKernel.EnableGroupRows = kernels == "rows";
+            if (kernels == "per query" && !args.Contains("all")) continue;
+            FusedAttentionKernel.EnableSplitKeys = kernels == "keys";
             FusedAttentionKernel.EnableRegisterAttention = kernels == "register"; FusedAttentionKernel.EnableLaneSplitAttention = kernels != "per query";
             double chosen = Time(true), dense = rows <= 4 || tokens <= 3000 ? Time(false) : double.NaN;   // 1,000 dense rows over a long context run for seconds
             Console.WriteLine($"{tokens,7:N0} tokens, {rows,5:N0} rows, {kernels,-9} ({fa.LastListedKernel}): listed {chosen,9:F3} ms a block, dense {(double.IsNaN(dense) ? "      -" : $"{dense,9:F3}")}");

@@ -335,7 +335,6 @@ public partial class FusedAttentionKernel : IDisposable
                                  // PRE-attention Transpose[0,2,1,3] (step 2).
             seqMajorKV ? 1 : 0,  // p[13]: read K/V SEQ-major (kBase=(kv*kvHeads+kvHead)*D) — drops the K/V PRE-attention
                                  // transposes (step 3). For the strided decode store, the store itself is seq-major.
-            0,                   // p[14]: the key chunks of a decode step on the split kernels (SplitKeysChunks)
         };
 
         if (keyBlocks is { } listView) paramsData = ListedParams(paramsData, listView.Length, keyBudget, keyBlockSize);
@@ -345,24 +344,17 @@ public partial class FusedAttentionKernel : IDisposable
         if (windowed) { paramsData = WindowParams(paramsData, walked); WindowedCalls++; }
         int steps = paramsData[2];   // the keys a query's loop walks at most
         bool ownKeys = keyBlocks.HasValue || windowed;
-        int splitKeys = SplitKeysChunks(Q, K, V, headDim, kvRowStride, seqQ, nHeads / kvHeads, windowed ? walked : steps, ownKeys ? steps : storeKeys, ownKeys);
-        if (splitKeys > 0) paramsData[14] = splitKeys;
+        int splitKeys = SplitKeysChunks(Q, K, V, nHeads, headDim, kvRowStride, seqQ, nHeads / kvHeads, windowed ? walked : steps, ownKeys ? steps : storeKeys, ownKeys);
 
         var paramsView = RentParamsSlot(paramsData);
 
         _dummySinks ??= _accelerator.Allocate1D(new float[1]);
         var sinksView = sinks ?? _dummySinks.View;
 
-        // A few queries over many keys (a decode step), spread across many groups (FusedAttentionKernel.SplitKeys.cs).
+        // The keys spread across many groups: decode steps, and prompts in slices (FusedAttentionKernel.SplitKeys.cs).
         if (splitKeys > 0)
         {
-            DispatchSplitKeys(Q, K, V, output, sinksView, paramsView, keyBlocks, windowed, nHeads, kvHeads, seqQ, headDim, splitKeys);
-            return;
-        }
-
-        if (ServesGroupRows(headDim, seqQ, nHeads / kvHeads, ownKeys))
-        {
-            DispatchGroupRows(Q, K, V, output, sinksView, paramsView, keyBlocks, windowed, nHeads, kvHeads, seqQ, headDim);
+            DispatchSplitKeys(Q, K, V, output, sinksView, paramsView, keyBlocks, windowed, nHeads, kvHeads, seqQ, headDim, causal, kvOffset, splitKeys);
             return;
         }
 

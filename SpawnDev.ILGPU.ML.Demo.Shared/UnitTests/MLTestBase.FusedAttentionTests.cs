@@ -186,7 +186,7 @@ public abstract partial class MLTestBase
     {
         var rng = new Random(13);
         var fused = new FusedAttentionKernel(accelerator);
-        bool savedFlag = FusedAttentionKernel.EnableGroupedAttention;
+        bool savedFlag = FusedAttentionKernel.EnableGroupedAttention, split = FusedAttentionKernel.EnableSplitKeys;
 
         // Run `body` once with the grouped path forced OFF (per-element anchor) and once forced ON, returning
         // the max abs difference between the two output buffers. The grouped kernel only actually engages on a
@@ -200,12 +200,12 @@ public abstract partial class MLTestBase
             using var outB = accelerator.Allocate1D<float>(outLen);
             try
             {
-                FusedAttentionKernel.EnableGroupedAttention = false;
+                FusedAttentionKernel.EnableGroupedAttention = FusedAttentionKernel.EnableSplitKeys = false;    // the split kernels would serve both runs
                 await body(fused, outA);
                 FusedAttentionKernel.EnableGroupedAttention = true;
                 await body(fused, outB);
             }
-            finally { FusedAttentionKernel.EnableGroupedAttention = savedFlag; }
+            finally { FusedAttentionKernel.EnableGroupedAttention = savedFlag; FusedAttentionKernel.EnableSplitKeys = split; }
             var a = await outA.CopyToHostAsync<float>(0, outLen);
             var b = await outB.CopyToHostAsync<float>(0, outLen);
             float e = 0; for (int i = 0; i < outLen; i++) e = MathF.Max(e, MathF.Abs(a[i] - b[i]));

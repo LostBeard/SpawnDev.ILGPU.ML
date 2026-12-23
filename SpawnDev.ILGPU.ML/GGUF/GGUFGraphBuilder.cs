@@ -125,7 +125,7 @@ public static partial class GGUFGraphBuilder
         bool useRMSNorm = isGemma || arch.StartsWith("qwen", StringComparison.Ordinal)
             || arch is "llama" or "mistral" or "mistral3" or "lfm2" || IsGptOss(arch);
         bool useSiLU = !isGemma
-            && arch is not "phi" and not "phi3" and not "gpt2" and not "falcon" and not "bloom" and not "mpt";
+            && arch is not "phi" and not "gpt2" and not "falcon" and not "bloom" and not "mpt";
 
         graph.Outputs.Add(new GraphValueInfo { Name = mtp ? MtpLogits : "logits", Shape = new[] { 1, -1, vocabSize } });
         int firstLayer = mtp ? nLayers : 0, endLayer = mtp ? nLayers + 1 : nLayers;     // the trunk, or the one block behind it
@@ -632,6 +632,9 @@ public static partial class GGUFGraphBuilder
             else
             {
                 // ── Dense FFN: gate + up → activation → down ──
+                // A file without one of them has another MLP (Phi-3 keeps gate and up in one matrix, GPT-2 and Falcon have no gate): refused here, not at the first node that misses its input
+                foreach (string part in new[] { "ffn_gate", "ffn_up", "ffn_down" })
+                    if (FindTensor(model, $"{pfx}.{part}.weight") == null) throw new NotSupportedException($"{model.Architecture}: {pfx}.{part}.weight is missing; only MLPs with a gate, an up and a down matrix are built.");
                 string gateOut = $"{pfx}_gate", upOut = $"{pfx}_up";
                 AddLinear(graph, model, weights, $"{pfx}.ffn_gate", ffnNormOut, gateOut, quantizedBytes, transposeOnUpload, lowPBytes);
                 AddLinear(graph, model, weights, $"{pfx}.ffn_up", ffnNormOut, upOut, quantizedBytes, transposeOnUpload, lowPBytes);
@@ -646,9 +649,9 @@ public static partial class GGUFGraphBuilder
                 }
                 else
                 {
-                    // GELU
+                    // GELU in its tanh form (Gemma's configs: gelu_pytorch_tanh; llama.cpp: LLM_FFN_GELU). The exact form until 2026-12-22: up to 5e-4 off in every value of the gate
                     string geluOut = $"{pfx}_gate_gelu";
-                    AddNode(graph, "Gelu", new[] { gateOut }, new[] { geluOut });
+                    AddNode(graph, "Gelu", new[] { gateOut }, new[] { geluOut }, Attrs("approximate", "tanh"));
                     activated = $"{pfx}_ffn_act";
                     AddNode(graph, "Mul", new[] { geluOut, upOut }, new[] { activated });
                 }

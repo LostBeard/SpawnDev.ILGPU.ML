@@ -19,11 +19,11 @@ public abstract partial class MLTestBase
     public async Task FusedAttention_WideHeads_PerQueryMatchesFloat64() => await RunTest(async accelerator =>
     {
         if (accelerator.AcceleratorType == AcceleratorType.WebGL) throw new UnsupportedTestException("WebGL has no workgroup shared memory: neither shuffle-free kernel runs there");
-        bool regWas = FusedAttentionKernel.EnableRegisterAttention, pqWas = FusedAttentionKernel.DisablePerQuery, lsWas = FusedAttentionKernel.EnableLaneSplitAttention, ls4Was = FusedAttentionKernel.EnableLaneSplitVec4;
+        bool regWas = FusedAttentionKernel.EnableRegisterAttention, pqWas = FusedAttentionKernel.DisablePerQuery, lsWas = FusedAttentionKernel.EnableLaneSplitAttention, ls4Was = FusedAttentionKernel.EnableLaneSplitVec4, splitWas = FusedAttentionKernel.EnableSplitKeys;
         var lines = new List<string>(); double worst = 0;
         try
         {
-            FusedAttentionKernel.EnableRegisterAttention = false;
+            FusedAttentionKernel.EnableRegisterAttention = FusedAttentionKernel.EnableSplitKeys = false;
             using var fa = new FusedAttentionKernel(accelerator);
             var rng = new Random(23);
             float[] R(int n) { var a = new float[n]; for (int i = 0; i < n; i++) a[i] = (float)(rng.NextDouble() * 2 - 1); return a; }
@@ -121,7 +121,7 @@ public abstract partial class MLTestBase
                 lines.Add("FLUX VAE tile " + await Row(4096, 512, false));
             }
         }
-        finally { FusedAttentionKernel.EnableRegisterAttention = regWas; FusedAttentionKernel.DisablePerQuery = pqWas; FusedAttentionKernel.EnableLaneSplitAttention = lsWas; FusedAttentionKernel.EnableLaneSplitVec4 = ls4Was; }
+        finally { FusedAttentionKernel.EnableRegisterAttention = regWas; FusedAttentionKernel.DisablePerQuery = pqWas; FusedAttentionKernel.EnableLaneSplitAttention = lsWas; FusedAttentionKernel.EnableLaneSplitVec4 = ls4Was; FusedAttentionKernel.EnableSplitKeys = splitWas; }
         string all = $"{accelerator.AcceleratorType}: " + string.Join("; ", lines);
         Console.WriteLine("[WideHead] " + all);
         Ur_Expect(worst < 2e-6, all);   // fp32 sums of up to 53 keys x 512 dims; the kernels' online softmax vs float64
