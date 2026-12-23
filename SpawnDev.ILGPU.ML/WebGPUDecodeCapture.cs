@@ -518,13 +518,18 @@ public sealed class WebGPUDecodeCapture : IDisposable
     // One step of the plan. When its experts are chosen on the device: until it ran to its end. Each time it stops, the experts of that block are brought and it goes on from the block's router.
     private async Task ReplayStepAsync()
     {
+        _session.CheckStates();
         if (_stopping == null) { await _plan.ReplayAsync(); return; }
         _routing!.Update(_session.Experts); int first = 0, entry = 0, stops = 0;
-        while (true)
+        try
         {
-            await _stopping.ReplayFromAsync(entry); int stopped = await _routing.SettleAsync(_session.Experts, first, _routers.Length, 1); if (stopped < 0) break;
-            entry = _routers[stopped]; first = stopped + 1; stops++;
+            while (true)
+            {
+                await _stopping.ReplayFromAsync(entry); int stopped = await _routing.SettleAsync(_session.Experts, first, _routers.Length, 1); if (stopped < 0) break;
+                entry = _routers[stopped]; first = stopped + 1; stops++;
+            }
         }
+        catch { _session.LoseStates(); throw; }      // an expert could not be read: the blocks in front of the stop have the token in their states
         Stopped = (Stopped.Stops + stops, Stopped.Steps + 1);
     }
 

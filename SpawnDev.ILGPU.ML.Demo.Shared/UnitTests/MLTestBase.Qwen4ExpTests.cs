@@ -218,6 +218,71 @@ public abstract partial class MLTestBase
         finally { Kernels.ExpertRouting.Enabled = enabled; }
     });
 
+    /// <summary>
+    /// An expert that cannot be read from the file in the middle of a step (it was deleted, the disk failed): the step throws, the session refuses to go on from states of which some have the token and others do not, and after a
+    /// reset the same context gives the logits it gives without a failure. The experts chosen by the host, by the device with a question for each block, and on WebGPU by replaying a recorded step, whose plan outlives the failures.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Qwen4Exp_AnExpertThatCannotBeRead_LeavesNothingBehind() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator); using var _simt = PinSimtGemm(); const int Prompt = 5, T = 30, vocab = 512;
+        // the router and the recorded step need the wide model; the slow lanes take the small one, where the host chooses
+        var web = accelerator as SpawnDev.ILGPU.WebGPU.WebGPUAccelerator; bool wide = accelerator.AcceleratorType is AcceleratorType.WebGPU or AcceleratorType.Cuda or AcceleratorType.OpenCL; int slots = wide ? 8 : 3;
+        var bytes = await GetHttpClient()!.GetByteArrayAsync($"test-models/qwen4exp-{(wide ? "wide" : "tiny")}.gguf"); var rng = new Random(29); var tokens = Enumerable.Range(0, T).Select(_ => (float)rng.Next(8, vocab)).ToArray();
+        if (web != null) await StoppableReplay.PrepareAsync(web);
+        // 7: the context before it is short enough for the router; from 12 tokens on the wide model's sparse attention chooses, and the step is recorded anew; 14: right after another failure
+        int[] failing = { 7, 13, 14, 22 }; bool enabled = Kernels.ExpertRouting.Enabled; long slot; int replayed = 0;
+        using (var memory = new MemoryStream(bytes)) using (var probe = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, memory, expertCacheBytes: 1 << 28)) { await accelerator.SynchronizeAsync(); slot = probe.Experts!.SlotBytes; }
+        async Task<List<float[]>> Decode(bool router, bool recorded, bool fails)
+        {
+            Kernels.ExpertRouting.Enabled = router; Kernels.ExpertStore.StayInFile = true; using var stream = new LateRangesStream(bytes); InferenceSession opened;
+            try { opened = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, expertCacheBytes: slots * slot + 17); } finally { Kernels.ExpertStore.StayInFile = null; }
+            using var session = opened; if (!session.Experts!.FromFile || session.Experts.Slots != slots || router != (session.Routing != null)) throw new Exception($"{session.Experts.Slots} slots, from the file: {session.Experts.FromFile}, a router: {session.Routing != null}");
+            using var kv = Qwen4KvCache(accelerator, bytes, 64); session.EnableGGUFDecode(kv); WebGPUDecodeCapture? plan = null; var logits = new List<float[]>();
+            try
+            {
+                async Task<float[]> Step(int p)
+                {
+                    if (plan != null && !plan.Fits(session)) { await accelerator.SynchronizeAsync(); plan.Dispose(); plan = null; }
+                    if (plan != null) { var row = (float[])(await plan.PatchAndReadLogitsAsync(tokens[p], p)).Clone(); replayed++; return row; }
+                    if (!recorded || !WebGPUDecodeCapture.CanStart(session)) return await Qwen4DecodeStep(accelerator, session, new[] { tokens[p] }, vocab);
+                    plan = await WebGPUDecodeCapture.TryCaptureAsync(session, tokens[p]) ?? throw new Exception("the capture was refused"); var o = plan.StepOutputs; var l = o.TryGetValue("logits", out var x) ? x : o.Values.First();
+                    return await l.Data.SubView(l.ElementCount - vocab, vocab).CopyToHostAsync();
+                }
+                await Qwen4DecodeStep(accelerator, session, tokens[..Prompt], vocab);
+                for (int p = Prompt; p < T; p++)
+                {
+                    if (fails && failing.Contains(p))
+                    {
+                        bool threw = false; stream.FailAt = stream.Calls + 2;            // not the first read: some blocks are through then
+                        try { await Step(p); } catch (IOException) { threw = true; } finally { stream.FailAt = -1; }
+                        if (!threw) throw new Exception($"token {p}: fewer than two reads in the step, this proves nothing");
+                        bool went = true; try { await Step(p); } catch (InvalidOperationException) { went = false; }
+                        if (went) throw new Exception($"token {p}: the session went on from half a step");
+                        await accelerator.SynchronizeAsync(); session.ResetGGUFDecode(); await Qwen4DecodeStep(accelerator, session, tokens[..p], vocab);
+                    }
+                    logits.Add(await Step(p));
+                }
+                await accelerator.SynchronizeAsync(); return logits;
+            }
+            finally { plan?.Dispose(); session.DisableGGUFDecode(); }
+        }
+        try
+        {
+            var want = await Decode(false, false, false); float size = want.Max(l => l.Max(MathF.Abs)); var lines = new List<string>();
+            foreach (var (router, recorded) in web != null ? new[] { (false, false), (true, false), (true, true) } : wide ? new[] { (false, false), (true, false) } : new[] { (false, false) })
+            {
+                string what = recorded ? "recorded" : router ? "chosen on the device" : "chosen by the host"; List<float[]> got;
+                try { got = await Decode(router, recorded, true); } catch (Exception e) { throw new Exception($"{what}: {e.Message}", e); }
+                float worst = 0; for (int i = 0; i < want.Count; i++) { float far = Far(want[i], got[i]); if (!(far <= 1e-4f * size)) throw new Exception($"{what}: token {Prompt + i} is off by {far:G3} after {failing.Count(f => f <= Prompt + i)} failures (largest logit {size:G3})"); worst = MathF.Max(worst, far); }
+                lines.Add($"{what}: worst {worst:G3}");
+            }
+            if (web != null && replayed < 15) throw new Exception($"only {replayed} steps were replayed");
+            Console.WriteLine($"[qwen4exp failed reads] {failing.Length} failures in {T} tokens, largest logit {size:G3}; {string.Join("; ", lines)}; {replayed} steps replayed");
+        }
+        finally { Kernels.ExpertRouting.Enabled = enabled; }
+    });
+
     /// <summary>A prompt in parts (InferenceSession.PromptChunk) leaves the state of the prompt in one piece behind: conv histories, scan state, n-gram memory, K/V rows, block keys and the sums of
     /// unfinished blocks. The logits after it and of every decoded token are the reference's, with parts that cut blocks, on the model that has to choose its blocks.</summary>
     [TestMethod(Timeout = 300000)]

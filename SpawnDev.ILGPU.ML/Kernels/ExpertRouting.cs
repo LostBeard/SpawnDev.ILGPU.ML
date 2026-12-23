@@ -119,6 +119,7 @@ public sealed class ExpertRouting : IDisposable
         if (tokens <= 0 || tokens > Tokens || first < 0 || end > Blocks) throw new ArgumentOutOfRangeException(nameof(tokens), $"blocks {first} to {end} of {Blocks}, {tokens} tokens of {Tokens}");
         var step = await _step.CopyToHostAsync<uint>(0, ExpertRouter.StepInts(end, tokens, TopK)).ConfigureAwait(false);
         int stopped = (int)step[0];
+        if (stopped != -1) Restart();                 // before anything below can fail (an expert that cannot be read): the next step must not find this one's word
         if (stopped != -1 && (stopped < first || stopped >= end)) throw new InvalidOperationException($"the step stopped at block {stopped}; blocks {first} to {end - 1} ran");
         int last = stopped < 0 ? end - 1 : stopped, picks = tokens * TopK;
         int[] sel = new int[picks], experts = new int[picks], uses = new int[picks];
@@ -135,7 +136,6 @@ public sealed class ExpertRouting : IDisposable
             if (store.Misses != misses != (b == stopped)) throw new InvalidOperationException($"block {b}: {store.Misses - misses} experts were missing, the device found {(b == stopped ? "some" : "none")}: its table of places is not the store's");
         }
         Update(store);
-        if (stopped >= 0) Restart();
         return stopped;
     }
 
