@@ -26,6 +26,12 @@ public sealed class BlockSelectOperator(OperatorRegistry reg) : IOnnxOperator, I
     /// <summary>True when the last of <paramref name="positions"/> positions sees more complete blocks than it may keep: the attention's own condition for reading the list.</summary>
     public static bool NeedsSelection(int positions, int ratio, int budget) => FusedAttentionKernel.NeedsKeyList(positions, ratio, budget);
 
+    /// <summary>Makes a step of one token do the same work at every position, as a recorded step needs it (<see cref="SparseAttentionKernels.MeanOfOne"/>). The keys, the kept blocks and the state are the same bits.</summary>
+    internal static bool EveryStepAlike { get => _everyStepAlike.Value; set => _everyStepAlike.Value = value; }
+    private static readonly AsyncLocal<bool> _everyStepAlike = new();
+    /// <summary>Steps this operator ran that way (tests).</summary>
+    internal int AlikeSteps { get; private set; }
+
     public void Execute(OnnxOpContext ctx)
     {
         var x = ctx.Inputs[0];
@@ -62,7 +68,18 @@ public sealed class BlockSelectOperator(OperatorRegistry reg) : IOnnxOperator, I
             var keys = cache != null ? cache.BlockKeys(layer, ratio, width) : Rent("qsa_keys", (int)SparseAttentionKernels.StoreLength(Math.Max(1, blocks), width)).Data;
             if (SparseAttentionKernels.StoreLength(blocks, width) > keys.Length) throw new InvalidOperationException($"BlockSelect: {past + seq} positions, the block keys have room for {keys.Length / width * ratio}.");
             var sum = cache != null ? cache.History(layer, RecurrentStateCache.SlotBlockInput, 1, n) : Rent("qsa_sum", n).Data;
-            if (blocks > done)
+            // pictures move the block's position off its number, by a table: such a step is not alike (the capture asks before it starts)
+            cache?.ChoosesFrom((budget + 1) * ratio);
+            bool alike = EveryStepAlike && seq == 1 && cache != null && reg.Pictures is not { Pictures.Count: > 0 };
+            if (alike)
+            {
+                var mean = Rent("qsa_means", 1, 1, n); var normed = Rent("qsa_normed", 1, width);
+                reg.SparseAttention.MeanOfOne(x.Data, sum, mean.Data, past, ratio, n);
+                reg.HyperConnection.NormScale(Project(mean, 1, 2, width, "qsa_raw").Data, ctx.Inputs[4].Data, normed.Data, 1, width, 1, eps);
+                reg.SparseAttention.StoreOne(normed.Data, keys, past, ratio, width, rotary, ropeBase);
+                reg.SparseAttention.CarryOne(x.Data, sum, past, ratio, n); cache!.Advance(past, 1); AlikeSteps++;
+            }
+            else if (blocks > done)
             {
                 int fresh = blocks - done;
                 var means = Rent("qsa_means", 1, fresh, n); var normed = Rent("qsa_normed", fresh, width); var rotated = Rent("qsa_rotated", fresh, width);
@@ -77,7 +94,7 @@ public sealed class BlockSelectOperator(OperatorRegistry reg) : IOnnxOperator, I
                 else reg.RoPE.Apply(normed.Data, rotated.Data, fresh, width, done, ropeBase, rotary, interleaved: false, rowsPerPosition: 1, perBlock.View);
                 reg.SparseAttention.Store(rotated.Data, keys, done, fresh, width);
             }
-            if (cache != null)
+            if (cache != null && !alike)
             {
                 cache.Keep(layer, RecurrentStateCache.SlotBlockInput, sum.SubView(0, n), seq, (rows, kept) => reg.SparseAttention.Carry(kept[0], sum, rows, past, ratio, n), (x.Data, n));
                 reg.SparseAttention.Carry(x.Data, sum, seq, past, ratio, n); cache.Advance(past, seq);
@@ -86,10 +103,11 @@ public sealed class BlockSelectOperator(OperatorRegistry reg) : IOnnxOperator, I
             {
                 var q = Rent("qsa_q", seq * heads, width); var qRotated = Rent("qsa_q_rotated", seq * heads, width);
                 reg.HyperConnection.NormScale(Project(x, seq, 1, heads * width, "qsa_q_raw").Data, ctx.Inputs[3].Data, q.Data, seq * heads, width, 1, eps);
+                int room = (int)Math.Min(keys.Length / width, int.MaxValue);
                 int? moved = reg.Pictures == null ? 0 : reg.Pictures.Shift(past, seq);
                 if (moved is int by) reg.RoPE.Apply(q.Data, qRotated.Data, seq * heads, width, past + by, ropeBase, rotary, interleaved: false, rowsPerPosition: heads, null);
                 else reg.RoPE.ApplyTable(q.Data, qRotated.Data, reg.Pictures!.Table(past, seq, rotary, ropeBase), seq * heads, width, rotary, interleaved: false, rowsPerPosition: heads);
-                reg.SparseAttention.Select(qRotated.Data, keys, ctx.Outputs[0].Data, Rent("qsa_scores", SparseAttentionKernels.ScoreRoom(seq, blocks)).Data, seq, past, heads, width, ratio, budget);
+                reg.SparseAttention.Select(qRotated.Data, keys, ctx.Outputs[0].Data, Rent("qsa_scores", SparseAttentionKernels.ScoreRoom(seq, alike ? room : blocks)).Data, seq, past, heads, width, ratio, budget, alike ? room : 0);
             }
         }
         finally { foreach (var t in rents) ctx.Pool.Return(t); }

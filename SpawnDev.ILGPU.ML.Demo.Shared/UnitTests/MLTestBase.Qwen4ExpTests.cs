@@ -77,6 +77,53 @@ public abstract partial class MLTestBase
         finally { session.DisableGGUFDecode(); }
     });
 
+    /// <summary>
+    /// A recorded step (WebGPU) does the same work for every token, so in it Qwen4's sparse attention makes the key of the unfinished block too, looks through all the blocks the store has room for, and the n-gram rows of a token come
+    /// from the host beforehand. Decoding that way has the bits of the ordinary way, below and above the context length where blocks are chosen, also when the two ways take turns and after a prompt of several tokens. All backends:
+    /// the operators know nothing of a recording.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Qwen4Exp_StepsAllAlike_GiveTheSameBits() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator); using var _simt = PinSimtGemm(); var (file, _) = await LoadQwen4Tiny();
+        var expected = JsonDocument.Parse(await GetHttpClient()!.GetStringAsync("test-models/qwen4exp-tiny-qsa.expected.json")).RootElement; var bytes = Qwen4WithTopK(file, (uint)expected.GetProperty("top_k").GetInt32());
+        var tokens = expected.GetProperty("tokens").EnumerateArray().Select(t => (float)t.GetInt32()).ToArray(); int vocab = Qwen4Logits(expected)[0].Length, T = tokens.Length;
+        using var session = InferenceSession.CreateFromGGUF(accelerator, bytes); using var kv = Qwen4KvCache(accelerator, bytes, 64); session.EnableGGUFDecode(kv);
+        // alike(position): whether the token there goes the new way
+        async Task<List<float[]>> Decode(int prefill, Func<int, bool> alike)
+        {
+            session.ResetGGUFDecode(); var logits = new List<float[]> { await Qwen4DecodeStep(accelerator, session, tokens[..prefill], vocab) };
+            for (int p = prefill; p < T; p++)
+            {
+                using var ple = alike(p) ? new SpawnDev.ILGPU.ML.Operators.PleStep(accelerator, (int)tokens[p]) : null; session.PleStep = ple; SpawnDev.ILGPU.ML.Operators.BlockSelectOperator.EveryStepAlike = ple != null;
+                try { logits.Add(await Qwen4DecodeStep(accelerator, session, new[] { tokens[p] }, vocab)); await accelerator.SynchronizeAsync(); } finally { session.PleStep = null; SpawnDev.ILGPU.ML.Operators.BlockSelectOperator.EveryStepAlike = false; }
+                if (ple is { Taken: 0 }) throw new Exception($"position {p}: the n-gram rows did not come from the host's buffer");
+            }
+            return logits;
+        }
+        try
+        {
+            int compared = 0, before = session.AlikeBlockSteps; var wrong = new List<string>();
+            bool slow = accelerator.AcceleratorType is AcceleratorType.CPU or AcceleratorType.Wasm;      // a step of the tiny model takes 0.7 s there
+            foreach (int prefill in slow ? new[] { 11 } : new[] { 1, 6, 11, 19 })
+            {
+                var plain = await Decode(prefill, _ => false);
+                foreach (var (how, alike) in new (string, Func<int, bool>)[] { ("every token", _ => true), ("every other token", p => p % 2 == 0), ("three of seven", p => p % 7 < 3) }.Take(slow ? 2 : 3))
+                {
+                    var got = await Decode(prefill, alike);
+                    for (int i = 0; i < plain.Count; i++, compared++)
+                        if (!MemoryExtensions.SequenceEqual<int>(System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(plain[i]), System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(got[i])))
+                        { wrong.Add($"prefill {prefill}, {how}: step {i} is {Far(plain[i], got[i]):G3} away"); break; }
+                }
+            }
+            int ran = session.AlikeBlockSteps - before, kinds = Enumerable.Range(1, T).Select(n => session.RecurrentState!.WorkAt(n)).Distinct().Count();
+            if (ran == 0 || kinds < 2) wrong.Add($"{ran} steps of a sparse-attention block went the new way, {kinds} kinds of step in {T} tokens: this proves nothing");
+            if (wrong.Count > 0) throw new Exception(string.Join("; ", wrong));
+            Console.WriteLine($"[qwen4exp alike] {compared} steps with the same bits, {ran} of a sparse-attention block the new way, {kinds} kinds of step");
+        }
+        finally { session.DisableGGUFDecode(); }
+    });
+
     /// <summary>A prompt in parts (InferenceSession.PromptChunk) leaves the state of the prompt in one piece behind: conv histories, scan state, n-gram memory, K/V rows, block keys and the sums of
     /// unfinished blocks. The logits after it and of every decoded token are the reference's, with parts that cut blocks, on the model that has to choose its blocks.</summary>
     [TestMethod(Timeout = 300000)]

@@ -129,7 +129,12 @@ Split with Tuvok: he builds the table of slots, the router on the card and the e
 - The twins of the two-layer Qwen4 file's kernels: 51 different ones (2.0 MB of WGSL) in 3.1 s on a first visit, 64 (3.2 MB) in 2.3 s on a second, built at once with createComputePipelineAsync; none refused.
 - Decided with Data: he puts it into ILGPU 5.4.97, twins as a second pipeline, built while the page answers the ordinary way.
 - Needs from ILGPU: each pipeline's WGSL and each bind group's entries kept (`keepSources`, before the kernels are built), the router dispatches marked in the recording, a call that replays from an entry.
-- Open: Qwen4's PLE says DispatchDependsOnData too (its rows depend on the token alone, so they can be read before the step and written like the token id).
+- Two more things kept Qwen4 from being recorded; both are changed, only the experts' choice is left (Tuvok's ExpertRouting):
+  - The n-gram rows depend on the tokens alone. The page says the token beforehand (`PleStep`), the operator copies the rows from a buffer of its own, and before each replay the page writes the next token's rows there.
+  - Sparse attention closes a block of keys at every 4th token. In a recorded step it makes the unfinished block's key at every token (`BlockSelectOperator.EveryStepAlike`): nobody reads it before the block's last token, which
+    writes the right one; the block's number is worked out in the kernels, from the cursor. Once the context has more blocks than it keeps, a step has more work: the plan says that it does not fit and is recorded again.
+  - `Qwen4Exp_StepsAllAlike_GiveTheSameBits`: 261 steps with the bits of the ordinary way on CUDA and OpenCL, 40 on the CPU, below and above that length, the two ways also in turns. Fails with a wrong block position and with a
+    wrong token for the rows.
 
 ## UD-Q2_K_XL on the desktop (Lore, 2026-12-23, Tuvok's a61a088c with IQ3_XXS, IQ3_S, IQ4_XS)
 
