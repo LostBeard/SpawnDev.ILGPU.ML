@@ -70,7 +70,7 @@
                 <span class="model-tag">@_modelLabel <span class="fmt">@_arch · @_chatFormat · @_engine</span></span>
                 <span class="accel">@_acceleratorName</span>
                 <button class="link" @onclick="ResetChat" disabled="@_busy">New conversation</button>
-                <button class="link" @onclick="BackToIdle" disabled="@_busy">Switch model</button>
+                <button class="link" @onclick="BackToIdle" disabled="@(_busy || _warming != null)">Switch model</button>
             </div>
 
             <div class="transcript" @ref="_transcriptRef">
@@ -101,6 +101,7 @@
                     @if (_reading != null) { <span class="reading">@_reading</span> }
                 </div>
             }
+            @if (_warming != null && !_busy) { <p class="fineprint">Getting ready for the first answer. You can already type and send.</p> }
             <div class="composer">
                 @if (_pipeline?.Vision != null)
                 {
@@ -269,6 +270,7 @@
             _state = LoadState.Ready;
             _status = "";
             JS.Log($"[AiChat] ready: {model.Label} arch={_arch} format={_chatFormat} engine={_engine}{(_pipeline.EngineReason.Length > 0 ? " (" + _pipeline.EngineReason + ")" : "")}");
+            if (SpawnDev.ILGPU.ML.Kernels.ExpertRouting.Enabled && address["warm"] != "0") { _warming = WarmUpAsync(); _ = _warming.ContinueWith(_ => InvokeAsync(() => { if (!_busy) _warming = null; StateHasChanged(); })); }
         }
         catch (OperationCanceledException) { BackToIdle(); }
         catch (Exception ex)
@@ -340,6 +342,29 @@
         if (e.Key == "Enter" && !e.ShiftKey) await SendAsync();
     }
 
+    GenerationConfig Settings() => _greedy ? new GenerationConfig { MaxNewTokens = 256, Strategy = "greedy" } : new GenerationConfig
+    {
+        MaxNewTokens = 256,
+        Strategy = "top_p",
+        Temperature = 0.7f,
+        TopP = 0.9f,
+        // 1.15: measured on Captain's baseball-rules runs - 1.3 broke sentence GRAMMAR
+        // (common tokens over-penalized on a 0.5B), 1.1 under-suppressed LOOPS (an
+        // ASCII-art repetition spiral in try 4). 1.15 is the working compromise for
+        // small models; larger models tolerate 1.1.
+        RepetitionPenalty = 1.15f,
+    };
+
+    // What the first answer would wait for, done while the visitor types (GgufTextGenerationPipeline.WarmUpAsync). A message stops it.
+    Task? _warming; System.Threading.CancellationTokenSource? _warmCts;
+    async Task WarmUpAsync()
+    {
+        var clock = System.Diagnostics.Stopwatch.StartNew(); bool whole = false; _warmCts = new System.Threading.CancellationTokenSource();
+        try { await _pipeline!.WarmUpAsync(Settings(), ct: _warmCts.Token); whole = !_warmCts.IsCancellationRequested; } catch (Exception ex) { JS.LogError($"[AiChat] warm-up: {ex.Message}"); }
+        JS.Log($"[AiChat] warm-up {(whole ? "done" : "stopped")} after {clock.Elapsed.TotalSeconds:F1} s{(_pipeline?.Generator.RecordingMs is { } r ? $", the recording {r.All / 1000:F1} s of it" : "")}");
+    }
+    async Task EndWarmUpAsync() { if (_warming is not { } w) return; _warmCts?.Cancel(); await w; _warming = null; }
+
     async Task SendAsync()
     {
         if (_busy || _pipeline == null || _reading != null || string.IsNullOrWhiteSpace(_input)) return;
@@ -348,7 +373,7 @@
         _messages.Add(new ChatMessage { Role = "user", Content = text, Pictures = _attached.ToList() }); _attached.Clear();
         _busy = true; _streaming = "";
         StateHasChanged();
-        await ScrollToBottom();
+        await ScrollToBottom(); await EndWarmUpAsync();
 
         var convo = _messages.Select(m => (m.Role, m.Content)).ToList();
         var pictures = _messages.Select(m => m.Pictures.Count == 0 ? null : (IReadOnlyList<EncodedPicture>)m.Pictures.Select(p => p.Encoded).ToArray()).ToList();
@@ -366,23 +391,13 @@
             var renderClock = System.Diagnostics.Stopwatch.StartNew();
             var scrollClock = System.Diagnostics.Stopwatch.StartNew();
             var tokStamps = new List<double>();   // perf telemetry (JS console) - negligible cost
+            var stopStamps = new List<long>(); long stopsBefore = _pipeline.ExpertStops?.Stops ?? 0; double? recordedBefore = _pipeline.Generator.RecordingMs?.All;
             var genClock = System.Diagnostics.Stopwatch.StartNew();
             string answer = await _pipeline.GenerateAsync(convo,
-                config: _greedy ? new GenerationConfig { MaxNewTokens = 256, Strategy = "greedy" } : new GenerationConfig
-                {
-                    MaxNewTokens = 256,
-                    Strategy = "top_p",
-                    Temperature = 0.7f,
-                    TopP = 0.9f,
-                    // 1.15: measured on Captain's baseball-rules runs - 1.3 broke sentence GRAMMAR
-                    // (common tokens over-penalized on a 0.5B), 1.1 under-suppressed LOOPS (an
-                    // ASCII-art repetition spiral in try 4). 1.15 is the working compromise for
-                    // small models; larger models tolerate 1.1.
-                    RepetitionPenalty = 1.15f,
-                },
+                config: Settings(),
                 onToken: (_, soFar) =>
                 {
-                    tokStamps.Add(genClock.Elapsed.TotalMilliseconds);
+                    tokStamps.Add(genClock.Elapsed.TotalMilliseconds); stopStamps.Add(_pipeline.ExpertStops?.Stops ?? 0);
                     _streaming = soFar;
                     if (renderClock.ElapsedMilliseconds >= 250)
                     {
@@ -414,6 +429,14 @@
                     + (split is { } s ? $" | engine last step: patch {s.Patch:F1} + plan {s.Replay:F1} + fence {s.Sync:F1}ms" : " | engine split n/a (direct path)")
                     + (_pipeline.ExpertStops is { } e ? $" | {e.Stops} stops for experts in {e.Steps} steps" : "")
                     + (_pipeline.Generator.DeviceSamplerFallbacks is > 0 and var f ? $" | {f} tokens drawn on the host" : ""));
+                if (_pipeline.ExpertStops != null)      // a mixture of experts: a cold pool shows in the first tokens
+                {
+                    var parts = new List<string>();
+                    foreach (var (from, to) in new[] { (1, 10), (10, 25), (25, 50), (50, 100), (100, 200) })
+                        if (tokStamps.Count > from) { int last = Math.Min(to, tokStamps.Count - 1), n = last - from + 1; if (n > 0) parts.Add($"tokens {from}-{last}: {(tokStamps[last] - tokStamps[from - 1]) / n:F0} ms, {(stopStamps[last] - (from == 1 ? stopsBefore : stopStamps[from - 1])) / (double)n:F1} stops"); }
+                    var made = _pipeline.Generator.RecordingMs; bool now = made is { } m && m.All != recordedBefore;
+                    JS.Log($"[AiChat-Perf] {string.Join("; ", parts)}{(now ? $"; the recording took {made!.Value.All:F0} ms, {made.Value.Twins:F0} of them the stoppable programs" : "; no recording")}");
+                }
             }
             // On Stop, the generator returns the partial text (StopReason.Cancelled) — keep what was generated.
             if (!string.IsNullOrWhiteSpace(answer))
@@ -454,7 +477,7 @@
     {
         try
         {
-            _loadCts?.Cancel();
+            _loadCts?.Cancel(); await EndWarmUpAsync();
             Forget();
             _pipeline?.Dispose();
             // The file stays in the OPFS model cache (fast later loads); just dispose our reader.

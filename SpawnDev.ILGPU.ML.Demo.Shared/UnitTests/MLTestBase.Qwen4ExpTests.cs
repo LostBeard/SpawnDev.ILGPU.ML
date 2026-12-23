@@ -255,7 +255,7 @@ public abstract partial class MLTestBase
                     if (fails && failing.Contains(p))
                     {
                         bool threw = false; stream.FailAt = stream.Calls + 2;            // not the first read: some blocks are through then
-                        try { await Step(p); } catch (IOException) { threw = true; } finally { stream.FailAt = -1; }
+                        try { await Step(p); } catch (Exception e) when (e is IOException || e.InnerException is IOException) { threw = true; } finally { stream.FailAt = -1; }
                         if (!threw) throw new Exception($"token {p}: fewer than two reads in the step, this proves nothing");
                         bool went = true; try { await Step(p); } catch (InvalidOperationException) { went = false; }
                         if (went) throw new Exception($"token {p}: the session went on from half a step");
