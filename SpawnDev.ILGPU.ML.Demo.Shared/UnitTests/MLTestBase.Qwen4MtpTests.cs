@@ -11,12 +11,12 @@ public abstract partial class MLTestBase
     // Qwen4's MTP block (speculative decoding) on test-models/qwen4exp-tiny-mtp.gguf: the tiny model's structure with a block behind the trunk and a sparse attention that selects from 12 tokens on. The expected
     // values come from numpy (tools/qwen4exp-ref/make_synthetic_gguf.py --mtp); the same code agrees with a cut of the real model, and there the block gets as many tokens right as llama.cpp's.
 
-    private async Task<(InferenceSession Session, Kernels.GGUFDecodeKVCache Kv, JsonElement Expected, int[] Tokens)> LoadQwen4Mtp(Accelerator accelerator, bool lastPositionLogits = true)
+    private async Task<(InferenceSession Session, Kernels.GGUFDecodeKVCache Kv, JsonElement Expected, int[] Tokens)> LoadQwen4Mtp(Accelerator accelerator, bool lastPositionLogits = true, bool pictures = false)
     {
         var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
         var bytes = await http.GetByteArrayAsync("test-models/qwen4exp-tiny-mtp.gguf");
-        var expected = JsonDocument.Parse(await http.GetStringAsync("test-models/qwen4exp-tiny-mtp.expected.json")).RootElement;
-        var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, new MemoryStream(bytes), lastPositionLogits: lastPositionLogits, withMtp: true);
+        var expected = JsonDocument.Parse(await http.GetStringAsync(pictures ? "test-models/qwen4exp-tiny-mtp-pictures.expected.json" : "test-models/qwen4exp-tiny-mtp.expected.json")).RootElement;
+        var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, new MemoryStream(bytes), lastPositionLogits: lastPositionLogits, withMtp: true, withPictures: pictures);
         if (!session.HasMtp) throw new Exception("the MTP block was not loaded");
         session.OutputsLiveUntilNextRun = true;
         var kv = Qwen4KvCache(accelerator, bytes, 64);

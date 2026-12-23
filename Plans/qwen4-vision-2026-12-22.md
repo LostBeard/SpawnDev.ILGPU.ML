@@ -18,6 +18,11 @@ The time grows with the square of the patches: heads of 72 get the per-query att
 Tiny tower with heads of 72 (`tools/qwen4exp-ref/make_tiny_vision.py`, tests `Qwen3Vision_*`): right to 1.2e-6 on CUDA, WebGPU, OpenCL, CPU and Wasm. WebGL has not been run.
 On the way: our `Gelu` operator ignored ONNX's `approximate = "tanh"`; it does both forms now. The GGUF graph of the Gemma family still asks for the exact one where the originals have tanh: Tuvok changes that.
 
+Pictures in the language model (steps 3 and 4) are built too: `Kernels/ContextPictures.cs` maps a context's pictures to each token's time, row and column and holds the rows that stand in the places of their tokens.
+`InferenceSession.CreateFromGGUF...(withPictures: true)`, `SetPictures`. RoPE and BlockSelect ask the map: text behind a picture gets its running number moved, only a run with picture tokens in it takes a table; a graph
+built for pictures has one node more ("PictureRows", behind the token table, in the trunk and in the MTP block). Tiny model with an MTP block and a sparse selection, 30 tokens with two pictures, runs that end before, in
+and behind them, against numpy: 2e-6 (`Qwen4Pictures_*`; numbering the tokens on instead would be 0.1 off). Text alone keeps its bits. Red-checked: the shift, the blocks' positions, row and column swapped.
+
 ## The vision tower (`clip.projector_type = qwen3vl_merger`, `tools/mtmd/models/qwen3vl.cpp`)
 
 | | |

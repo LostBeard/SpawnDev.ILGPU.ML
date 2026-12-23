@@ -62,7 +62,7 @@ public class OperatorRegistry : IDisposable
         "OneHot", "Optional", "OptionalGetElement", "OptionalHasElement", "Or", "PRelu", "Pad", "Pow",
         "QLinearConv", "QLinearMatMul", "QuantizeLinear", "RNN", "RandomNormal", "RandomNormalLike", "RandomUniform", "RandomUniformLike",
         "Range", "Reciprocal", "ReduceL1", "ReduceL2", "ReduceLogSum", "ReduceLogSumExp", "ReduceMax", "ReduceMean",
-        "RoPE", "ShortConv", "GatedDeltaNet", "HCExpand", "HCNorm", "HCGate", "HCMix", "HCCombine", "PLEEmbed", "PLEGate", "PLEConv", "BlockSelect",
+        "RoPE", "ShortConv", "GatedDeltaNet", "HCExpand", "HCNorm", "HCGate", "HCMix", "HCCombine", "PLEEmbed", "PLEGate", "PLEConv", "BlockSelect", "PictureRows",
         // gradient ops emitted by the training autograd (Training/BackwardKernels.cs)
         "RMSNormGrad", "SwiGLUGrad", "RoPEGrad", "SoftmaxCrossEntropyLossGrad", "FusedAttentionGrad", "MatMulGradInput", "GatherRowsGrad", "LoraLinear", "LoraLinearGrad", "MatMulGroup", "GateUpSwiGLUDown",
         "ReduceMin", "ReduceProd", "ReduceSum", "ReduceSumSquare", "Relu", "Reshape", "Resize", "ReverseSequence",
@@ -132,6 +132,8 @@ public class OperatorRegistry : IDisposable
     /// <summary>Per-step state of the recurrent mixers (Gated DeltaNet scan + conv history, PLE conv history). Set by the
     /// session for the duration of a decode-mode run; null = those operators recompute from a zero state.</summary>
     public RecurrentStateCache? RecurrentState { get; set; }
+    /// <summary>The pictures in the context of a session loaded for them (the session owns it), else null: what stands in the place of their tokens, and the rotary positions of all tokens.</summary>
+    public ContextPictures? Pictures { get; internal set; }
     /// <summary>Host side of Qwen4's PLE (n-gram hash + row reads); set by the session for a model with a PLE table, else null.</summary>
     public GGUF.PleEmbedSource? PleSource { get; set; }
     /// <summary>The experts of a model whose expert tensors are not on the device whole (the session owns it and sets it at load); null = they are.
@@ -506,6 +508,7 @@ public class OperatorRegistry : IDisposable
         Register(new HCMixOperator(this));
         Register(new HCCombineOperator(this));
         Register(new PLEEmbedOperator(this));
+        Register(new PictureRowsOperator(this));
         Register(new BlockSelectOperator(this));
         Register(new PLEGateOperator(this));
         Register(new PLEConvOperator(this));

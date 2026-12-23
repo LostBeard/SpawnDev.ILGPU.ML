@@ -72,7 +72,9 @@ public sealed class BlockSelectOperator(OperatorRegistry reg) : IOnnxOperator, I
                 {
                     _perBlock[(ratio, rotary / 2)] = perBlock = reg.Accelerator.Allocate1D(Enumerable.Repeat(1f / ratio, rotary / 2).ToArray());
                 }
-                reg.RoPE.Apply(normed.Data, rotated.Data, fresh, width, done, ropeBase, rotary, interleaved: false, rowsPerPosition: 1, perBlock.View);
+                // a block has the position of its first token; with pictures in the context that is no longer the block's number times the ratio
+                if (reg.Pictures is { Pictures.Count: > 0 } placed) reg.RoPE.ApplyTable(normed.Data, rotated.Data, placed.BlockTable(done, fresh, ratio, rotary, ropeBase), fresh, width, rotary, interleaved: false, rowsPerPosition: 1);
+                else reg.RoPE.Apply(normed.Data, rotated.Data, fresh, width, done, ropeBase, rotary, interleaved: false, rowsPerPosition: 1, perBlock.View);
                 reg.SparseAttention.Store(rotated.Data, keys, done, fresh, width);
             }
             if (cache != null)
@@ -84,7 +86,9 @@ public sealed class BlockSelectOperator(OperatorRegistry reg) : IOnnxOperator, I
             {
                 var q = Rent("qsa_q", seq * heads, width); var qRotated = Rent("qsa_q_rotated", seq * heads, width);
                 reg.HyperConnection.NormScale(Project(x, seq, 1, heads * width, "qsa_q_raw").Data, ctx.Inputs[3].Data, q.Data, seq * heads, width, 1, eps);
-                reg.RoPE.Apply(q.Data, qRotated.Data, seq * heads, width, past, ropeBase, rotary, interleaved: false, rowsPerPosition: heads, null);
+                int? moved = reg.Pictures == null ? 0 : reg.Pictures.Shift(past, seq);
+                if (moved is int by) reg.RoPE.Apply(q.Data, qRotated.Data, seq * heads, width, past + by, ropeBase, rotary, interleaved: false, rowsPerPosition: heads, null);
+                else reg.RoPE.ApplyTable(q.Data, qRotated.Data, reg.Pictures!.Table(past, seq, rotary, ropeBase), seq * heads, width, rotary, interleaved: false, rowsPerPosition: heads);
                 reg.SparseAttention.Select(qRotated.Data, keys, ctx.Outputs[0].Data, Rent("qsa_scores", SparseAttentionKernels.ScoreRoom(seq, blocks)).Data, seq, past, heads, width, ratio, budget);
             }
         }

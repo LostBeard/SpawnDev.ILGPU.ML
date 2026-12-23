@@ -129,7 +129,20 @@ if MTP:     # the MTP block's logits at every position, from the trunk's residua
     jp = os.path.join(a.out_dir, 'qwen4exp-tiny-mtp.expected.json')
     json.dump({'model': os.path.basename(out), 'generator': 'tools/qwen4exp-ref/make_synthetic_gguf.py --mtp', 'tokens': tokens, 'drafts': drafts, 'logits': [[round(float(v), 6) for v in r] for r in logits]},
               open(jp, 'w', newline='\n'), separators=(',', ':'))
-    print(f'{out}: {os.path.getsize(out)} bytes; {jp}: {os.path.getsize(jp)} bytes; drafts {drafts}'); sys.exit()
+    print(f'{out}: {os.path.getsize(out)} bytes; {jp}: {os.path.getsize(jp)} bytes; drafts {drafts}')
+    # the same model with two pictures among the tokens: the trunk's logits and the block's at every position
+    r2 = np.random.default_rng(a.seed + 2); PAD = 7; tokens = [int(t) for t in r2.integers(8, VOC, 30)]; pictures = []
+    for start, rows, cols in ((5, 2, 3), (15, 3, 2)):
+        tokens[start:start + rows * cols] = [PAD] * (rows * cols); pictures.append((start, rows, cols, np.round(r2.standard_normal((rows * cols, E)) * .8, 5).astype(np.float32)))
+    ref = R.Ref(R.Model(out)); ref.want_all = True; ref.forward(tokens, pictures=pictures); h = ref.res_after[-1]; trunk = ref.all_logits
+    block, _ = ref.mtp(tokens, np.concatenate([np.zeros_like(h[:1]), h[:-1]]), pictures)
+    plain = R.Ref(R.Model(out)); plain.want_all = True; plain.forward(tokens); print('logits with and without the pictures differ by', np.abs(plain.all_logits - trunk).max())
+    line = R.Ref(R.Model(out)); line.want_all = True; line.positions = lambda T, p=(): np.repeat(np.arange(T)[:, None], 3, 1); line.forward(tokens, pictures=pictures); print('with running numbers for positions by', np.abs(line.all_logits - trunk).max())
+    rnd = lambda m: [[round(float(v), 6) for v in r] for r in m]
+    jp = os.path.join(a.out_dir, 'qwen4exp-tiny-mtp-pictures.expected.json')
+    json.dump({'model': os.path.basename(out), 'generator': 'tools/qwen4exp-ref/make_synthetic_gguf.py --mtp', 'tokens': tokens, 'pictures': [dict(start=s, rows=y, columns=x, values=[round(float(v), 5) for v in d.ravel()]) for s, y, x, d in pictures],
+               'positions': R.Ref.positions(30, pictures).tolist(), 'logits': rnd(trunk), 'mtp': rnd(block)}, open(jp, 'w', newline='\n'), separators=(',', ':'))
+    print(f'{jp}: {os.path.getsize(jp)} bytes'); sys.exit()
 
 # ── expected values from the numpy reference ──
 tokens = [17, 301, 45, 9, EOS, 120, 121, 7, 500, 64, 64, 233]     # EOS at 4: positions 5 and 6 see it in their window

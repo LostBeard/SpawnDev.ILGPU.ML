@@ -371,6 +371,12 @@ public class GGUFModel
         return null;
     }
 
+    public int[]? GetMetadataIntArray(string key)
+    {
+        if (!Metadata.TryGetValue(key, out var v) || v is not Array a) return null;
+        return a.Cast<object>().Select(Convert.ToInt32).ToArray();
+    }
+
     // ── Architecture info ──
 
     /// <summary>Model architecture (llama, mistral, phi, qwen, gemma, etc.)</summary>

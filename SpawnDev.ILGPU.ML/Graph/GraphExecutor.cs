@@ -5312,7 +5312,7 @@ public class GraphExecutor : IDisposable
                 {
                     decodeAttrs = new Dictionary<string, object>(node.Attributes) { ["kv_offset"] = (long)DecodePastLen };
                 }
-                else if (node.OpType is "GatedDeltaNet" or "PLEConv" or "PLEEmbed" or "BlockSelect")
+                else if (node.OpType is "GatedDeltaNet" or "PLEConv" or "PLEEmbed" or "BlockSelect" or "PictureRows")
                 {
                     // Recurrent mixers and the PLE hash keep per-step state addressed by the cursor (RecurrentStateCache,
                     // PleEmbedSource): tell them the absolute position of this run's first token.

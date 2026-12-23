@@ -58,6 +58,18 @@ public class RoPEOperator(OperatorRegistry reg) : IOnnxOperator
             reg.RoPE.ApplyTable(x.Data, ctx.Outputs[0].Data, ctx.Inputs[2].Data, rows, headDim, rotaryDim, interleaved, rowsPerPosition);
             return;
         }
+        if (reg.Pictures is { Pictures.Count: > 0 } pictures)
+        {
+            // text behind a picture: its running number is moved; a run with picture tokens in it: each token's own angles
+            int count = rows / rowsPerPosition;
+            if (pictures.Shift(kvOffset, count) is int moved) kvOffset += moved;
+            else
+            {
+                if (freqFactors != null) throw new NotSupportedException("RoPE: pictures together with frequency factors");
+                reg.RoPE.ApplyTable(x.Data, ctx.Outputs[0].Data, pictures.Table(kvOffset, count, rotaryDim, ropeBase), rows, headDim, rotaryDim, interleaved, rowsPerPosition);
+                return;
+            }
+        }
         reg.RoPE.Apply(x.Data, ctx.Outputs[0].Data, rows, headDim, kvOffset,
             ropeBase, rotaryDim, interleaved, rowsPerPosition, freqFactors);
     }
