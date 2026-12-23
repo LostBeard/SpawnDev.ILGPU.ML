@@ -92,4 +92,41 @@ public abstract partial class MLTestBase
         finally { streamed.DisableGGUFDecode(); }
         Console.WriteLine($"[Gemma 4 E] {accelerator.AcceleratorType}: 1 pass, 3 decodes and 3 prompts in parts over {T} positions, largest error of a logit {worst:E1}");
     });
+
+    /// <summary>
+    /// The decode step of a Gemma 4 E model, recorded once and replayed for every later token (WebGPU): the rows of each block's own embedding depend on the token, which the host knows before the step, and the last blocks read the
+    /// keys and values that an earlier block of the same step has just written. Recorded before the sliding window is full and behind it, against the float64 reference.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Gemma4E_RecordedStep_MatchesReference() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.WebGPU) throw new UnsupportedTestException("WebGPU");
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        var bytes = await http.GetByteArrayAsync("test-models/gemma4e-tiny.gguf"); var expected = JsonDocument.Parse(await http.GetStringAsync("test-models/gemma4e-tiny.expected.json")).RootElement;
+        var tokens = expected.GetProperty("tokens").EnumerateArray().Select(t => t.GetInt32()).ToArray();
+        var want = expected.GetProperty("logits").EnumerateArray().Select(row => row.EnumerateArray().Select(v => v.GetSingle()).ToArray()).ToArray(); int vocab = want[0].Length, T = tokens.Length; double worst = 0; int replayed = 0;
+        void Compare(string what, int at, float[] got)
+        {
+            for (int i = 0; i < vocab; i++)
+            {
+                double off = Math.Abs((double)got[i] - want[at][i]); worst = Math.Max(worst, off);
+                if (!(off < 3e-4)) throw new Exception($"{what}, position {at}, token {i}: {got[i]:G7}, expected {want[at][i]:G7}");
+            }
+        }
+        using var session = InferenceSession.CreateFromGGUF(accelerator, bytes); using var kv = Qwen4KvCache(accelerator, bytes, 64);
+        foreach (int start in new[] { 2, T / 2 })
+        {
+            session.EnableGGUFDecode(kv); WebGPUDecodeCapture? plan = null;
+            try
+            {
+                await Qwen4DecodeStep(accelerator, session, tokens[..start].Select(t => (float)t).ToArray(), vocab);
+                plan = await WebGPUDecodeCapture.TryCaptureAsync(session, tokens[start]) ?? throw new Exception("the step was not recorded");
+                var first = plan.StepOutputs.TryGetValue("logits", out var l) ? l : plan.StepOutputs.Values.First();
+                Compare($"recorded at {start}", start, await first.Data.SubView(first.ElementCount - vocab, vocab).CopyToHostAsync());
+                for (int p = start + 1; p < T; p++, replayed++) Compare($"recorded at {start}", p, await plan.PatchAndReadLogitsAsync(tokens[p], p));
+            }
+            finally { plan?.Dispose(); session.DisableGGUFDecode(); }
+        }
+        Console.WriteLine($"[Gemma 4 E] a recorded step replayed {replayed} times, largest error of a logit {worst:E1}");
+    });
 }
