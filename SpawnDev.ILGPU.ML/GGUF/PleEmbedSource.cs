@@ -62,13 +62,30 @@ public sealed class PleEmbedSource
             throw new InvalidDataException($"PLE: the head ranges need {need} rows, the table has {have}.");
     }
 
+    // gemma4 E-models (E2B/E4B): no hash; a token's row IS its id, and the row holds every layer's slice
+    // (n_layer * n_embd_per_layer values). llama.cpp gemma4.cpp build_inp_per_layer: get_rows(per_layer_tok_embd, tokens).
+    private readonly bool _direct;
+
+    private PleEmbedSource(GGUFModel model, GGUFTensorInfo table, bool direct)
+    {
+        _model = model; _table = table; _direct = direct;
+        _mult = _offs = _voc = Array.Empty<ulong>();
+        Heads = 1;
+        HeadDim = (int)table.Dimensions[0];
+    }
+
     /// <summary>The source for a model with a PLE table, or null when the model has none.</summary>
     public static PleEmbedSource? TryCreate(GGUFModel model)
     {
-        if (model.GetMetadataInt($"{model.Architecture}.ple.ngram_size") <= 0) return null;
         GGUFTensorInfo? table = null;
         foreach (var t in model.Tensors) if (t.Name == "per_layer_token_embd.weight") { table = t; break; }
-        return table == null ? null : new PleEmbedSource(model, table);
+        if (table == null) return null;
+        // gemma4 per-layer embeddings: a plain per-token lookup (no n-gram hash metadata).
+        if (model.Architecture.StartsWith("gemma4", StringComparison.Ordinal)
+            && model.GetMetadataInt($"{model.Architecture}.embedding_length_per_layer_input") > 0)
+            return new PleEmbedSource(model, table, direct: true);
+        if (model.GetMetadataInt($"{model.Architecture}.ple.ngram_size") <= 0) return null;
+        return new PleEmbedSource(model, table);
     }
 
     private static ulong[] U64(GGUFModel model, string key, int min)
@@ -84,6 +101,7 @@ public sealed class PleEmbedSource
     /// Records the tokens in the position-addressed history; positions before pastLen come from it.</summary>
     public int[] Rows(ReadOnlySpan<int> tokens, int pastLen)
     {
+        if (_direct) return tokens.ToArray();
         int end = pastLen + tokens.Length;
         Volatile.Write(ref _reached, pastLen);
         if (end > _history.Length) Array.Resize(ref _history, Math.Max(end, _history.Length * 2));
