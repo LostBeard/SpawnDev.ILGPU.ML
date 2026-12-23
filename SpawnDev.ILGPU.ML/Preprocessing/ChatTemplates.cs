@@ -5,7 +5,7 @@ namespace SpawnDev.ILGPU.ML.Preprocessing;
 /// Each model family uses a different prompt format — using the wrong format
 /// produces garbage output even from a correct model.
 /// </summary>
-public static class ChatTemplates
+public static partial class ChatTemplates
 {
     /// <summary>
     /// Format a conversation for Phi-3 Mini Instruct.
@@ -100,44 +100,6 @@ public static class ChatTemplates
         if (!string.IsNullOrWhiteSpace(systemPrompt))
             return $"{systemPrompt}\nUser: {userMessage}\n{characterName}:";
         return $"User: {userMessage}\n{characterName}:";
-    }
-
-    /// <summary>
-    /// Build a gemma4 chat prompt as TOKEN IDS (not a string). gemma4's turn structure uses CONTROL
-    /// tokens — <c>&lt;bos&gt;</c>, turn-open <c>&lt;|turn&gt;</c>, turn-close <c>&lt;turn|&gt;</c>, and the
-    /// thinking toggle <c>&lt;|think|&gt;</c> — which must be emitted as SINGLE vocab ids, not as their
-    /// literal text run through sub-word tokenization. From the model's <c>tokenizer.chat_template</c>:
-    /// <code>
-    /// &lt;bos&gt; &lt;|turn&gt;system\n &lt;|think|&gt;\n &lt;turn|&gt;\n  &lt;|turn&gt;user\n{prompt}&lt;turn|&gt;\n  &lt;|turn&gt;model\n
-    /// </code>
-    /// The <c>&lt;|think|&gt;</c> at the top of the first system turn arms the thinking model; pass
-    /// <paramref name="thinking"/>=false to omit it. NOT gemma2/3 (those use <c>&lt;start_of_turn&gt;</c>).
-    /// Returns the prompt ids ready to feed to the decode loop; generation appends from there and stops
-    /// on the turn-close token (<c>&lt;turn|&gt;</c>).
-    /// </summary>
-    /// <param name="tok">A gemma4 SentencePiece tokenizer (control-token ids resolved via TryGetId).</param>
-    /// <param name="systemPrompt">Optional system text placed in the system turn (after the think toggle).</param>
-    /// <param name="userMessage">The user prompt.</param>
-    /// <param name="thinking">Emit the <c>&lt;|think|&gt;</c> toggle (default true — gemma4 is a thinking model).</param>
-    public static int[] BuildGemma4PromptTokens(SentencePieceTokenizer tok, string? systemPrompt, string userMessage, bool thinking = true)
-    {
-        int Id(string s) => tok.TryGetId(s, out var v) ? v
-            : throw new InvalidOperationException($"gemma4 control token '{s}' not found in the tokenizer vocab — is this actually a gemma4 model?");
-        int bos = tok.TryGetId("<bos>", out var b) ? b : -1;
-        int turnO = Id("<|turn>"), turnC = Id("<turn|>");
-
-        var ids = new List<int>();
-        if (bos >= 0) ids.Add(bos);
-        // System turn (carries the thinking toggle + optional system text).
-        ids.Add(turnO); ids.AddRange(tok.Encode("system\n"));
-        if (thinking) ids.Add(Id("<|think|>"));
-        if (!string.IsNullOrWhiteSpace(systemPrompt)) ids.AddRange(tok.Encode(systemPrompt));
-        ids.AddRange(tok.Encode("\n")); ids.Add(turnC); ids.AddRange(tok.Encode("\n"));
-        // User turn.
-        ids.Add(turnO); ids.AddRange(tok.Encode("user\n" + userMessage)); ids.Add(turnC); ids.AddRange(tok.Encode("\n"));
-        // Generation prompt — model turn left open for the assistant to complete.
-        ids.Add(turnO); ids.AddRange(tok.Encode("model\n"));
-        return ids.ToArray();
     }
 
     /// <summary>The gemma4 turn-close control token id (<c>&lt;turn|&gt;</c>) — the stop token for a
@@ -434,125 +396,6 @@ public static class ChatTemplates
         return ids.ToArray();
     }
 
-    /// <summary>Build gemma4 prompt token ids for a multi-turn conversation (per-turn
-    /// <c>&lt;|turn&gt;role\ncontent&lt;turn|&gt;\n</c>; the thinking toggle arms the first turn).</summary>
-    public static int[] BuildGemma4MultiTurnPromptTokens(SentencePieceTokenizer tok,
-        IReadOnlyList<(string Role, string Content)> messages, bool thinking = true, bool addGenerationPrompt = true,
-        IReadOnlyList<string>? toolsJson = null)
-    {
-        int Id(string s) => tok.TryGetId(s, out var v) ? v : -1;
-        int bos = Id("<bos>"), turnO = Id("<|turn>"), turnC = Id("<turn|>"), think = Id("<|think|>");
-        var ids = new List<int>();
-        if (bos >= 0) ids.Add(bos);
-        bool armed = false;
-        int startIdx = 0;
-
-        // Native gemma4 tool injection. gemma4 does NOT use the ChatML <tools>/<tool_call> convention — it
-        // expects tool signatures inside a leading system turn as <|tool>declaration:NAME{…}<tool|> blocks
-        // (its own DSL, with <|"|> as the string-quote control token), and it EMITS calls as
-        // <|tool_call>call:NAME{…}<tool_call|>. We build that system turn up front; the thinking toggle is
-        // armed here so the message loop doesn't double-emit it. (No tools → identical to prior behavior.)
-        if (toolsJson != null && toolsJson.Count > 0)
-        {
-            if (turnO >= 0) ids.Add(turnO);
-            ids.AddRange(tok.Encode("system\n"));
-            if (thinking && think >= 0) { ids.Add(think); ids.AddRange(tok.Encode("\n")); armed = true; }
-            if (messages.Count > 0 && (messages[0].Role == "system" || messages[0].Role == "developer"))
-            {
-                ids.AddRange(tok.Encode(messages[0].Content.Trim()));
-                startIdx = 1;
-            }
-            foreach (var t in toolsJson)
-            {
-                EmitMarker(ids, tok, "<|tool>");
-                EmitGemma4ToolDecl(ids, tok, t);
-                EmitMarker(ids, tok, "<tool|>");
-            }
-            if (turnC >= 0) ids.Add(turnC);
-            ids.AddRange(tok.Encode("\n"));
-        }
-
-        for (int mi = startIdx; mi < messages.Count; mi++)
-        {
-            var (role, content) = messages[mi];
-            if (turnO >= 0) ids.Add(turnO);
-            ids.AddRange(tok.Encode($"{role}\n"));
-            if (!armed && thinking && think >= 0) { ids.Add(think); armed = true; }
-            ids.AddRange(tok.Encode(content));
-            ids.AddRange(tok.Encode("\n"));
-            if (turnC >= 0) ids.Add(turnC);
-            ids.AddRange(tok.Encode("\n"));
-        }
-        if (addGenerationPrompt) { if (turnO >= 0) ids.Add(turnO); ids.AddRange(tok.Encode("model\n")); }
-        return ids.ToArray();
-    }
-
-    /// <summary>Emit one tool's gemma4 <c>declaration:NAME{…}</c> DSL (a port of the model's
-    /// <c>format_function_declaration</c> Jinja macro). <paramref name="toolJson"/> is the full
-    /// <c>{"type":"function","function":{name,description,parameters}}</c> object the client sent. String
-    /// literals are wrapped in the <c>&lt;|"|&gt;</c> quote token. Covers the common scalar-parameter shape
-    /// (string/number/boolean/integer); nested object/array params fall back to their bare type name.</summary>
-    private static void EmitGemma4ToolDecl(List<int> ids, SentencePieceTokenizer tok, string toolJson)
-    {
-        void Txt(string s) { if (!string.IsNullOrEmpty(s)) ids.AddRange(tok.Encode(s)); }
-        void Quote(string s) { EmitMarker(ids, tok, "<|\"|>"); if (!string.IsNullOrEmpty(s)) ids.AddRange(tok.Encode(s)); EmitMarker(ids, tok, "<|\"|>"); }
-
-        System.Text.Json.JsonElement fn;
-        System.Text.Json.JsonDocument? doc = null;
-        try
-        {
-            doc = System.Text.Json.JsonDocument.Parse(toolJson);
-            var root = doc.RootElement;
-            fn = root.TryGetProperty("function", out var f) ? f : root;
-        }
-        catch { doc?.Dispose(); return; }
-
-        using (doc)
-        {
-            string name = fn.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
-            string desc = fn.TryGetProperty("description", out var d) ? d.GetString() ?? "" : "";
-            Txt("declaration:" + name + "{description:");
-            Quote(desc);
-            if (fn.TryGetProperty("parameters", out var p) && p.ValueKind == System.Text.Json.JsonValueKind.Object)
-            {
-                Txt(",parameters:{");
-                if (p.TryGetProperty("properties", out var props) && props.ValueKind == System.Text.Json.JsonValueKind.Object)
-                {
-                    var keys = new List<string>();
-                    foreach (var pr in props.EnumerateObject()) keys.Add(pr.Name);
-                    if (keys.Count > 0)
-                    {
-                        keys.Sort(StringComparer.Ordinal);   // gemma renders properties in dictsort order
-                        Txt("properties:{");
-                        for (int i = 0; i < keys.Count; i++)
-                        {
-                            var pv = props.GetProperty(keys[i]);
-                            Txt(keys[i] + ":{");
-                            bool comma = false;
-                            if (pv.TryGetProperty("description", out var pd) && pd.ValueKind == System.Text.Json.JsonValueKind.String)
-                            { Txt("description:"); Quote(pd.GetString() ?? ""); comma = true; }
-                            if (comma) Txt(",");
-                            string pt = pv.TryGetProperty("type", out var ptv) && ptv.ValueKind == System.Text.Json.JsonValueKind.String ? ptv.GetString() ?? "string" : "string";
-                            Txt("type:"); Quote(pt.ToUpperInvariant()); Txt("}");
-                            if (i < keys.Count - 1) Txt(",");
-                        }
-                        Txt("},");
-                    }
-                }
-                if (p.TryGetProperty("required", out var req) && req.ValueKind == System.Text.Json.JsonValueKind.Array && req.GetArrayLength() > 0)
-                {
-                    Txt("required:[");
-                    int ri = 0, rc = req.GetArrayLength();
-                    foreach (var r in req.EnumerateArray()) { Quote(r.GetString() ?? ""); if (++ri < rc) Txt(","); }
-                    Txt("],");
-                }
-                string ptype = p.TryGetProperty("type", out var ptt) && ptt.ValueKind == System.Text.Json.JsonValueKind.String ? ptt.GetString() ?? "object" : "object";
-                Txt("type:"); Quote(ptype.ToUpperInvariant()); Txt("}");
-            }
-            Txt("}");
-        }
-    }
-
     /// <summary>
     /// Build the prompt token ids for a multi-turn conversation in the model's own format, plus the stop
     /// token id(s) that end an assistant turn for that format. Dispatches on <see cref="DetectChatFormat"/>;
@@ -576,7 +419,7 @@ public static class ChatTemplates
         // <|channel>thought reasoning bloats the output and can truncate a long tool call before its closing
         // args (dropping required params), so a tool turn must emit the call directly and compactly.
         if (format == ChatFormat.Gemma4)
-            return (BuildGemma4MultiTurnPromptTokens(tok, messages, thinking && !hasTools, toolsJson: hasTools ? toolsJson : null),
+            return (BuildGemma4MultiTurnPromptTokens(tok, messages, thinking && !hasTools, toolsJson: hasTools ? toolsJson : null, emptyThinking: ClosesThinking(model.GetMetadataString("tokenizer.chat_template"))),
                     Ids(tok, "<turn|>"));
         if (format == ChatFormat.Qwen4)   // its own first system turn and tool section: nothing below applies
             return (BuildQwen4PromptTokens(tok, messages, thinking, hasTools ? toolsJson : null, pictures: pictures), Ids(tok, "<|im_end|>"));

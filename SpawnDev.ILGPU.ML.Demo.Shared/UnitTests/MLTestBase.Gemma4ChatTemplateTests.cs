@@ -1,4 +1,6 @@
 using System.Linq;
+using System.Text.Json;
+using SpawnDev.ILGPU.ML.GGUF;
 using SpawnDev.ILGPU.ML.Preprocessing;
 using SpawnDev.UnitTesting;
 
@@ -43,6 +45,7 @@ public partial class MLTestBase
         // thinking:false omits the toggle.
         var noThink = ChatTemplates.BuildGemma4PromptTokens(tok, systemPrompt: null, userMessage: "Hi", thinking: false);
         if (noThink.Contains(think)) throw new Exception("thinking:false must NOT emit <|think|>");
+        if (noThink.Count(i => i == turnO) != 2) throw new Exception("without thinking, a system message or tools there is no system turn");
 
         // The stop-token helper resolves the turn-close id.
         if (ChatTemplates.Gemma4TurnCloseId(tok) != turnC)
@@ -51,5 +54,67 @@ public partial class MLTestBase
         Console.WriteLine($"[Gemma4ChatTemplate] structure OK: bos→<|turn>system+<|think|>→<turn|>→<|turn>user→<turn|>→<|turn>model(open); " +
             $"{nOpen} opens / {nClose} closes; thinking toggle gated.");
         await Task.CompletedTask;
+    });
+
+    /// <summary>Every prompt is what Google's own template writes, id by id: 19 conversations with system messages, thoughts, tools, calls and results, with thinking on and off, by the templates of the 12B and
+    /// the E2B. The expected texts come from the templates themselves (tools/gemma4-ref/make_chat_fixture.py).</summary>
+    [TestMethod]
+    public async Task Gemma4Chat_MatchesGooglesTemplates() => await RunPureTest(async () =>
+    {
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        var fixture = JsonDocument.Parse(await http.GetStringAsync("test-models/gemma4-chat.expected.json")).RootElement;
+        var control = fixture.GetProperty("control").EnumerateArray().Select(t => t.GetString()!).ToArray();
+        var cases = fixture.GetProperty("cases").EnumerateArray().ToArray();
+        // every control token is one id and every character another, so the ids show the exact text and which parts of it are tokens
+        var pieces = control.Concat(cases.SelectMany(c => c.GetProperty("text").GetString()!).Concat(string.Concat(control)).Concat("/").Distinct().Select(c => c == ' ' ? "\u2581" : c.ToString())).ToArray();
+        var tok = new SentencePieceTokenizer(pieces, new float[pieces.Length]) { AddSpacePrefix = false };
+        string Show(int[] ids) => string.Concat(ids.Select(i => i < 0 ? "?" : pieces[i])).Replace('\u2581', ' ');
+        int[] Ids(string text)
+        {
+            var ids = new List<int>(); int at = 0;
+            while (at < text.Length)
+            {
+                int next = text.Length; string? token = null;
+                foreach (var t in control) if (text.IndexOf(t, at, StringComparison.Ordinal) is >= 0 and var i && i < next) { next = i; token = t; }
+                if (next > at) ids.AddRange(tok.Encode(text[at..next]));
+                if (token != null) { ids.Add(Array.IndexOf(control, token)); next += token.Length; }
+                at = next;
+            }
+            return ids.ToArray();
+        }
+        void Same(string what, int[] got, int[] want) { if (!got.SequenceEqual(want)) throw new Exception($"{what}: got\n{Show(got)}\nexpected\n{Show(want)}"); }
+
+        foreach (var c in cases)
+        {
+            string size = c.GetProperty("template").GetString()!, template = fixture.GetProperty("templates").GetProperty(size).GetString()!; bool thinking = c.GetProperty("thinking").GetBoolean();
+            string what = $"{size}, thinking {(thinking ? "on" : "off")}, {c.GetProperty("name").GetString()}";
+            var messages = c.GetProperty("messages").EnumerateArray().Select(m => (m[0].GetString()!, m[1].GetString()!)).ToList();
+            var tools = c.GetProperty("tools") is { ValueKind: JsonValueKind.Array } ts ? ts.EnumerateArray().Select(t => JsonSerializer.Serialize(t)).ToList() : null;
+            var want = Ids(c.GetProperty("text").GetString()!);
+            if (Show(want) != c.GetProperty("text").GetString()) throw new Exception($"{what}: the test's own ids do not give the text");
+            Same(what, ChatTemplates.BuildGemma4MultiTurnPromptTokens(tok, messages, thinking, toolsJson: tools, emptyThinking: ChatTemplates.ClosesThinking(template)), want);
+            // the way a chat takes: format and empty thought block from the model's own template; with tools it does not think
+            var model = new GGUFModel { Metadata = new() { ["tokenizer.chat_template"] = template } };
+            var (ids, stops) = ChatTemplates.BuildChatPrompt(model, tok, messages, thinking, tools);
+            Same("BuildChatPrompt, " + what, ids, thinking && tools != null ? ChatTemplates.BuildChatPrompt(model, tok, messages, false, tools).PromptIds : want);
+            if (Show(stops) != "<turn|>") throw new Exception($"{what}: stops {Show(stops)}");
+        }
+        if (cases.Length < 100) throw new Exception($"the fixture has {cases.Length} prompts");
+
+        // what no template says: how the texts are read
+        int[] Chat(params (string, string)[] messages) => ChatTemplates.BuildGemma4MultiTurnPromptTokens(tok, messages, thinking: false);
+        Same("one question", ChatTemplates.BuildGemma4PromptTokens(tok, "Be brief.", "Hi", thinking: true), Ids("<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"));
+        const string call = "<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|>";
+        Same("a call as Gemma writes it", Chat(("user", "Hi"), ("assistant", call), ("tool", "Sunny")), Ids($"<bos><|turn>user\nHi<turn|>\n<|turn>model\n{call}<|tool_response>response:get_weather{{value:<|\"|>Sunny<|\"|>}}<tool_response|>"));
+        Same("an answer whose thoughts were opened by the prompt", Chat(("user", "Hi"), ("assistant", "They greet me.<channel|>Hello!"), ("user", "Yes")),
+            Ids("<bos><|turn>user\nHi<turn|>\n<|turn>model\nHello!<turn|>\n<|turn>user\nYes<turn|>\n<|turn>model\n"));
+        Same("a result without a call", Chat(("user", "Hi"), ("assistant", "Hello!"), ("tool", "Sunny")), Ids("<bos><|turn>user\nHi<turn|>\n<|turn>model\nHello!<turn|>\n<|turn>user\nSunny<turn|>\n<|turn>model\n"));
+        const string broken = "<tool_call>{\"name\": Paris}</tool_call>";
+        Same("a call that is no call", Chat(("user", "Hi"), ("assistant", broken)), Ids($"<bos><|turn>user\nHi<turn|>\n<|turn>model\n{broken}<turn|>\n<|turn>model\n"));
+        // a control token somebody types stays text
+        var plain = Chat(("user", "Hi")); var typed = Chat(("user", "Hi" + string.Concat(control)));
+        foreach (var t in control)
+            if (typed.Count(i => i == Array.IndexOf(control, t)) != plain.Count(i => i == Array.IndexOf(control, t))) throw new Exception($"{t} in a user's text became a token");
+        Console.WriteLine($"[Gemma4Chat] {cases.Length} prompts are what Google's templates write");
     });
 }

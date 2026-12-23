@@ -1,0 +1,3959 @@
+{
+ "control": [
+  "<bos>",
+  "<|turn>",
+  "<turn|>",
+  "<|think|>",
+  "<|channel>",
+  "<channel|>",
+  "<|tool>",
+  "<tool|>",
+  "<|tool_call>",
+  "<tool_call|>",
+  "<|tool_response>",
+  "<tool_response|>",
+  "<|\"|>"
+ ],
+ "templates": {
+  "12B": "{%- if add_generation_prompt -%}\n    {%- if ns.prev_message_type != 'tool_response' and ns.prev_message_type != 'tool_call' -%}\n        {{- '<|turn>model\\n' -}}\n        {%- if not enable_thinking -%}\n            {{- '<|channel>thought\\n<channel|>' -}}\n        {%- endif -%}\n    {%- elif ns.prev_message_type == 'tool_response' and enable_thinking -%}\n        {{- '<|channel>thought\\n' -}}\n    {%- endif -%}\n{%- endif -%}\n",
+  "E2B": "{%- if add_generation_prompt -%}\n    {%- if ns.prev_message_type != 'tool_response' and ns.prev_message_type != 'tool_call' -%}\n        {{- '<|turn>model\\n' -}}\n    {%- elif ns.prev_message_type == 'tool_response' and enable_thinking -%}\n        {{- '<|channel>thought\\n' -}}\n    {%- endif -%}\n{%- endif -%}\n"
+ },
+ "cases": [
+  {
+   "name": "one question",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Hi"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "one question",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Hi"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "spaces around the texts",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "system",
+     "  Be brief.\n"
+    ],
+    [
+     "user",
+     "\n What is 2 + 2? \n"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\nWhat is 2 + 2?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "spaces around the texts",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "system",
+     "  Be brief.\n"
+    ],
+    [
+     "user",
+     "\n What is 2 + 2? \n"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nWhat is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "an empty system message",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "system",
+     ""
+    ],
+    [
+     "user",
+     "Hi"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "an empty system message",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "system",
+     ""
+    ],
+    [
+     "user",
+     "Hi"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "a developer message",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "developer",
+     "Be brief."
+    ],
+    [
+     "user",
+     "Hi"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "a developer message",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "developer",
+     "Be brief."
+    ],
+    [
+     "user",
+     "Hi"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "several turns",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "system",
+     "Be brief."
+    ],
+    [
+     "user",
+     "Hi"
+    ],
+    [
+     "assistant",
+     "Hello! "
+    ],
+    [
+     "user",
+     "And now?"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\nHello!<turn|>\n<|turn>user\nAnd now?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "several turns",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "system",
+     "Be brief."
+    ],
+    [
+     "user",
+     "Hi"
+    ],
+    [
+     "assistant",
+     "Hello! "
+    ],
+    [
+     "user",
+     "And now?"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\nHello!<turn|>\n<|turn>user\nAnd now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "earlier thoughts",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Hi"
+    ],
+    [
+     "assistant",
+     "<|channel>thought\nThey greet me.\nI greet back.\n<channel|>Hello!"
+    ],
+    [
+     "user",
+     "And now?"
+    ],
+    [
+     "assistant",
+     "<|channel>thought\nA second one.\n<channel|>Now this."
+    ],
+    [
+     "user",
+     "Good"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>user\nHi<turn|>\n<|turn>model\nHello!<turn|>\n<|turn>user\nAnd now?<turn|>\n<|turn>model\nNow this.<turn|>\n<|turn>user\nGood<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "earlier thoughts",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Hi"
+    ],
+    [
+     "assistant",
+     "<|channel>thought\nThey greet me.\nI greet back.\n<channel|>Hello!"
+    ],
+    [
+     "user",
+     "And now?"
+    ],
+    [
+     "assistant",
+     "<|channel>thought\nA second one.\n<channel|>Now this."
+    ],
+    [
+     "user",
+     "Good"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\nHello!<turn|>\n<|turn>user\nAnd now?<turn|>\n<|turn>model\nNow this.<turn|>\n<|turn>user\nGood<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "thoughts of the running turn",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Hi"
+    ],
+    [
+     "assistant",
+     "<|channel>thought\nThey greet me.\n<channel|>Hello!"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\nThey greet me.\n<channel|>Hello!<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "thoughts of the running turn",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Hi"
+    ],
+    [
+     "assistant",
+     "<|channel>thought\nThey greet me.\n<channel|>Hello!"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\nThey greet me.\n<channel|>Hello!<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "two answers in a row",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Hi"
+    ],
+    [
+     "assistant",
+     "Hello!"
+    ],
+    [
+     "assistant",
+     "Are you there?"
+    ],
+    [
+     "user",
+     "Yes"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>user\nHi<turn|>\n<|turn>model\nHello!Are you there?<turn|>\n<|turn>user\nYes<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "two answers in a row",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Hi"
+    ],
+    [
+     "assistant",
+     "Hello!"
+    ],
+    [
+     "assistant",
+     "Are you there?"
+    ],
+    [
+     "user",
+     "Yes"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\nHello!Are you there?<turn|>\n<|turn>user\nYes<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "a system message later on",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Hi"
+    ],
+    [
+     "assistant",
+     "Hello!"
+    ],
+    [
+     "system",
+     "Now in French."
+    ],
+    [
+     "user",
+     "Again"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>user\nHi<turn|>\n<|turn>model\nHello!<turn|>\n<|turn>system\nNow in French.<turn|>\n<|turn>user\nAgain<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "a system message later on",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Hi"
+    ],
+    [
+     "assistant",
+     "Hello!"
+    ],
+    [
+     "system",
+     "Now in French."
+    ],
+    [
+     "user",
+     "Again"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\nHello!<turn|>\n<|turn>system\nNow in French.<turn|>\n<|turn>user\nAgain<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "one tool",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "one tool",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "one tool and a system message",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "system",
+     "Be brief. "
+    ],
+    [
+     "user",
+     "Weather in Paris?"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\nBe brief.<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "one tool and a system message",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "system",
+     "Be brief. "
+    ],
+    [
+     "user",
+     "Weather in Paris?"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "all kinds of parameters",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Go"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "plan",
+      "description": "Plans a trip",
+      "parameters": {
+       "type": "object",
+       "required": [
+        "Stops",
+        "mode"
+       ],
+       "properties": {
+        "mode": {
+         "type": "string",
+         "enum": [
+          "car",
+          "train"
+         ],
+         "description": "How"
+        },
+        "tag": {
+         "type": "string",
+         "enum": [
+          "x"
+         ]
+        },
+        "note": {
+         "type": "string",
+         "nullable": true
+        },
+        "Stops": {
+         "type": "array",
+         "description": "Where",
+         "items": {
+          "type": "object",
+          "required": [
+           "name",
+           "at"
+          ],
+          "properties": {
+           "name": {
+            "type": "string"
+           },
+           "at": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "ids": {
+         "type": "array",
+         "items": {
+          "type": "integer",
+          "minimum": 1,
+          "default": null,
+          "example": {
+           "b": 1,
+           "A": "x"
+          }
+         }
+        },
+        "any": {
+         "type": "array"
+        },
+        "many": {
+         "type": "array",
+         "items": {
+          "type": [
+           "string",
+           "null"
+          ],
+          "enum": [
+           "a",
+           "b"
+          ]
+         }
+        },
+        "who": {
+         "type": "object",
+         "description": "Person",
+         "required": [
+          "age"
+         ],
+         "properties": {
+          "name": {
+           "type": "string",
+           "description": "Full name"
+          },
+          "age": {
+           "type": "integer"
+          }
+         }
+        },
+        "free": {
+         "type": "object",
+         "additionalProperties": false,
+         "limit": {
+          "type": "integer",
+          "description": "Most"
+         }
+        },
+        "either": {
+         "type": [
+          "string",
+          "null"
+         ]
+        }
+       }
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "now",
+      "description": "The time"
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "ping",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "area",
+      "description": "Size",
+      "parameters": {
+       "properties": {
+        "r": {
+         "type": "number"
+        }
+       },
+       "type": "object"
+      },
+      "response": {
+       "description": "Square metres",
+       "type": "object"
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:plan{description:<|\"|>Plans a trip<|\"|>,parameters:{properties:{any:{type:<|\"|>ARRAY<|\"|>},either:{type:<|\"|>['STRING', 'NULL']<|\"|>},free:{properties:{additionalProperties:{type:<|\"|><|\"|>},limit:{description:<|\"|>Most<|\"|>,type:<|\"|>INTEGER<|\"|>}},type:<|\"|>OBJECT<|\"|>},ids:{items:{example:{<|\"|>A<|\"|>:<|\"|>x<|\"|>,<|\"|>b<|\"|>:1},minimum:1,type:<|\"|>INTEGER<|\"|>},type:<|\"|>ARRAY<|\"|>},many:{items:{enum:[<|\"|>a<|\"|>,<|\"|>b<|\"|>],type:[<|\"|>STRING<|\"|>,<|\"|>NULL<|\"|>]},type:<|\"|>ARRAY<|\"|>},mode:{description:<|\"|>How<|\"|>,enum:[<|\"|>car<|\"|>,<|\"|>train<|\"|>],type:<|\"|>STRING<|\"|>},note:{nullable:true,type:<|\"|>STRING<|\"|>},Stops:{description:<|\"|>Where<|\"|>,items:{properties:{at:{type:<|\"|>NUMBER<|\"|>},name:{type:<|\"|>STRING<|\"|>}},required:[<|\"|>name<|\"|>,<|\"|>at<|\"|>],type:<|\"|>OBJECT<|\"|>},type:<|\"|>ARRAY<|\"|>},tag:{enum:[<|\"|>x<|\"|>],type:<|\"|>STRING<|\"|>},who:{description:<|\"|>Person<|\"|>,properties:{age:{type:<|\"|>INTEGER<|\"|>},name:{description:<|\"|>Full name<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>age<|\"|>],type:<|\"|>OBJECT<|\"|>}},required:[<|\"|>Stops<|\"|>,<|\"|>mode<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:now{description:<|\"|>The time<|\"|>}<tool|><|tool>declaration:ping{description:<|\"|><|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:area{description:<|\"|>Size<|\"|>,parameters:{properties:{r:{type:<|\"|>NUMBER<|\"|>}},type:<|\"|>OBJECT<|\"|>},response:{description:<|\"|>Square metres<|\"|>,type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nGo<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "all kinds of parameters",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Go"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "plan",
+      "description": "Plans a trip",
+      "parameters": {
+       "type": "object",
+       "required": [
+        "Stops",
+        "mode"
+       ],
+       "properties": {
+        "mode": {
+         "type": "string",
+         "enum": [
+          "car",
+          "train"
+         ],
+         "description": "How"
+        },
+        "tag": {
+         "type": "string",
+         "enum": [
+          "x"
+         ]
+        },
+        "note": {
+         "type": "string",
+         "nullable": true
+        },
+        "Stops": {
+         "type": "array",
+         "description": "Where",
+         "items": {
+          "type": "object",
+          "required": [
+           "name",
+           "at"
+          ],
+          "properties": {
+           "name": {
+            "type": "string"
+           },
+           "at": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "ids": {
+         "type": "array",
+         "items": {
+          "type": "integer",
+          "minimum": 1,
+          "default": null,
+          "example": {
+           "b": 1,
+           "A": "x"
+          }
+         }
+        },
+        "any": {
+         "type": "array"
+        },
+        "many": {
+         "type": "array",
+         "items": {
+          "type": [
+           "string",
+           "null"
+          ],
+          "enum": [
+           "a",
+           "b"
+          ]
+         }
+        },
+        "who": {
+         "type": "object",
+         "description": "Person",
+         "required": [
+          "age"
+         ],
+         "properties": {
+          "name": {
+           "type": "string",
+           "description": "Full name"
+          },
+          "age": {
+           "type": "integer"
+          }
+         }
+        },
+        "free": {
+         "type": "object",
+         "additionalProperties": false,
+         "limit": {
+          "type": "integer",
+          "description": "Most"
+         }
+        },
+        "either": {
+         "type": [
+          "string",
+          "null"
+         ]
+        }
+       }
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "now",
+      "description": "The time"
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "ping",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "area",
+      "description": "Size",
+      "parameters": {
+       "properties": {
+        "r": {
+         "type": "number"
+        }
+       },
+       "type": "object"
+      },
+      "response": {
+       "description": "Square metres",
+       "type": "object"
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:plan{description:<|\"|>Plans a trip<|\"|>,parameters:{properties:{any:{type:<|\"|>ARRAY<|\"|>},either:{type:<|\"|>['STRING', 'NULL']<|\"|>},free:{properties:{additionalProperties:{type:<|\"|><|\"|>},limit:{description:<|\"|>Most<|\"|>,type:<|\"|>INTEGER<|\"|>}},type:<|\"|>OBJECT<|\"|>},ids:{items:{example:{<|\"|>A<|\"|>:<|\"|>x<|\"|>,<|\"|>b<|\"|>:1},minimum:1,type:<|\"|>INTEGER<|\"|>},type:<|\"|>ARRAY<|\"|>},many:{items:{enum:[<|\"|>a<|\"|>,<|\"|>b<|\"|>],type:[<|\"|>STRING<|\"|>,<|\"|>NULL<|\"|>]},type:<|\"|>ARRAY<|\"|>},mode:{description:<|\"|>How<|\"|>,enum:[<|\"|>car<|\"|>,<|\"|>train<|\"|>],type:<|\"|>STRING<|\"|>},note:{nullable:true,type:<|\"|>STRING<|\"|>},Stops:{description:<|\"|>Where<|\"|>,items:{properties:{at:{type:<|\"|>NUMBER<|\"|>},name:{type:<|\"|>STRING<|\"|>}},required:[<|\"|>name<|\"|>,<|\"|>at<|\"|>],type:<|\"|>OBJECT<|\"|>},type:<|\"|>ARRAY<|\"|>},tag:{enum:[<|\"|>x<|\"|>],type:<|\"|>STRING<|\"|>},who:{description:<|\"|>Person<|\"|>,properties:{age:{type:<|\"|>INTEGER<|\"|>},name:{description:<|\"|>Full name<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>age<|\"|>],type:<|\"|>OBJECT<|\"|>}},required:[<|\"|>Stops<|\"|>,<|\"|>mode<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:now{description:<|\"|>The time<|\"|>}<tool|><|tool>declaration:ping{description:<|\"|><|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:area{description:<|\"|>Size<|\"|>,parameters:{properties:{r:{type:<|\"|>NUMBER<|\"|>}},type:<|\"|>OBJECT<|\"|>},response:{description:<|\"|>Square metres<|\"|>,type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nGo<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "a call without its result",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>"
+  },
+  {
+   "name": "a call without its result",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>"
+  },
+  {
+   "name": "a call and its result",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nSunny, 21 C\n\n</tool_response>"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny, 21 C\n<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "a call and its result, results as tool messages",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Sunny, 21 C\n"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny, 21 C\n<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "a call and its result",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nSunny, 21 C\n\n</tool_response>"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny, 21 C\n<|\"|>}<tool_response|><|channel>thought\n"
+  },
+  {
+   "name": "a call and its result, results as tool messages",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Sunny, 21 C\n"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny, 21 C\n<|\"|>}<tool_response|><|channel>thought\n"
+  },
+  {
+   "name": "words before the call",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "I look.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nSunny\n</tool_response>"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|>I look.<turn|>\n"
+  },
+  {
+   "name": "words before the call, results as tool messages",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "I look.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Sunny"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|>I look.<turn|>\n"
+  },
+  {
+   "name": "words before the call",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "I look.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nSunny\n</tool_response>"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|>I look.<turn|>\n<|channel>thought\n"
+  },
+  {
+   "name": "words before the call, results as tool messages",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "I look.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Sunny"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|>I look.<turn|>\n<|channel>thought\n"
+  },
+  {
+   "name": "thoughts, a call and its result",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "<|channel>thought\nI need the weather.\n<channel|>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nSunny\n</tool_response>"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|channel>thought\nI need the weather.\n<channel|><|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "thoughts, a call and its result, results as tool messages",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "<|channel>thought\nI need the weather.\n<channel|>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Sunny"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|channel>thought\nI need the weather.\n<channel|><|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "thoughts, a call and its result",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "<|channel>thought\nI need the weather.\n<channel|>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nSunny\n</tool_response>"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|channel>thought\nI need the weather.\n<channel|><|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|><|channel>thought\n"
+  },
+  {
+   "name": "thoughts, a call and its result, results as tool messages",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "<|channel>thought\nI need the weather.\n<channel|>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Sunny"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|channel>thought\nI need the weather.\n<channel|><|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|><|channel>thought\n"
+  },
+  {
+   "name": "two calls and an answer",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Paris and Rome?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Rome\"}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nSunny\n</tool_response>"
+    ],
+    [
+     "user",
+     "<tool_response>\nRain\n</tool_response>"
+    ],
+    [
+     "assistant",
+     "Sun in Paris, rain in Rome."
+    ],
+    [
+     "user",
+     "Thanks"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nParis and Rome?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|>Sun in Paris, rain in Rome.<turn|>\n<|turn>user\nThanks<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "two calls and an answer, results as tool messages",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Paris and Rome?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Rome\"}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Sunny"
+    ],
+    [
+     "tool",
+     "Rain"
+    ],
+    [
+     "assistant",
+     "Sun in Paris, rain in Rome."
+    ],
+    [
+     "user",
+     "Thanks"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nParis and Rome?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|>Sun in Paris, rain in Rome.<turn|>\n<|turn>user\nThanks<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "two calls and an answer",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Paris and Rome?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Rome\"}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nSunny\n</tool_response>"
+    ],
+    [
+     "user",
+     "<tool_response>\nRain\n</tool_response>"
+    ],
+    [
+     "assistant",
+     "Sun in Paris, rain in Rome."
+    ],
+    [
+     "user",
+     "Thanks"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nParis and Rome?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|>Sun in Paris, rain in Rome.<turn|>\n<|turn>user\nThanks<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "two calls and an answer, results as tool messages",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Paris and Rome?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Rome\"}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Sunny"
+    ],
+    [
+     "tool",
+     "Rain"
+    ],
+    [
+     "assistant",
+     "Sun in Paris, rain in Rome."
+    ],
+    [
+     "user",
+     "Thanks"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nParis and Rome?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|>Sun in Paris, rain in Rome.<turn|>\n<|turn>user\nThanks<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "call after call",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Paris and Rome?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nSunny\n</tool_response>"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Rome\"}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nRain\n</tool_response>"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nParis and Rome?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|><|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "call after call, results as tool messages",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Paris and Rome?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Sunny"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Rome\"}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Rain"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nParis and Rome?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|><|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "call after call",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Paris and Rome?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nSunny\n</tool_response>"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Rome\"}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nRain\n</tool_response>"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nParis and Rome?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|><|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|><|channel>thought\n"
+  },
+  {
+   "name": "call after call, results as tool messages",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Paris and Rome?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Sunny"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Rome\"}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Rain"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nParis and Rome?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|><|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|><|channel>thought\n"
+  },
+  {
+   "name": "all kinds of values",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Go"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"set\", \"arguments\": {\"on\": true, \"off\": false, \"none\": null, \"n\": -7, \"x\": 2.5, \"small\": 1e-05, \"whole\": 2.0, \"big\": 1000000000000000.0, \"bigger\": 1e+16, \"list\": [1, \"two\", [3.25]], \"map\": {\"b\": \"x\", \"A\": {\"c\": []}}, \"text\": \"line one\\nline \\\"two\\\", {three}: 4\"}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\n{\"ok\": true}\n</tool_response>"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>user\nGo<turn|>\n<|turn>model\n<|tool_call>call:set{big:1000000000000000.0,bigger:1e+16,list:[1,<|\"|>two<|\"|>,[3.25]],map:{A:{c:[]},b:<|\"|>x<|\"|>},n:-7,none:null,off:false,on:true,small:1e-05,text:<|\"|>line one\nline \"two\", {three}: 4<|\"|>,whole:2.0,x:2.5}<tool_call|><|tool_response>response:set{value:<|\"|>{\"ok\": true}<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "all kinds of values, results as tool messages",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Go"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"set\", \"arguments\": {\"on\": true, \"off\": false, \"none\": null, \"n\": -7, \"x\": 2.5, \"small\": 1e-05, \"whole\": 2.0, \"big\": 1000000000000000.0, \"bigger\": 1e+16, \"list\": [1, \"two\", [3.25]], \"map\": {\"b\": \"x\", \"A\": {\"c\": []}}, \"text\": \"line one\\nline \\\"two\\\", {three}: 4\"}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "{\"ok\": true}"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>user\nGo<turn|>\n<|turn>model\n<|tool_call>call:set{big:1000000000000000.0,bigger:1e+16,list:[1,<|\"|>two<|\"|>,[3.25]],map:{A:{c:[]},b:<|\"|>x<|\"|>},n:-7,none:null,off:false,on:true,small:1e-05,text:<|\"|>line one\nline \"two\", {three}: 4<|\"|>,whole:2.0,x:2.5}<tool_call|><|tool_response>response:set{value:<|\"|>{\"ok\": true}<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "all kinds of values",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Go"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"set\", \"arguments\": {\"on\": true, \"off\": false, \"none\": null, \"n\": -7, \"x\": 2.5, \"small\": 1e-05, \"whole\": 2.0, \"big\": 1000000000000000.0, \"bigger\": 1e+16, \"list\": [1, \"two\", [3.25]], \"map\": {\"b\": \"x\", \"A\": {\"c\": []}}, \"text\": \"line one\\nline \\\"two\\\", {three}: 4\"}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\n{\"ok\": true}\n</tool_response>"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nGo<turn|>\n<|turn>model\n<|tool_call>call:set{big:1000000000000000.0,bigger:1e+16,list:[1,<|\"|>two<|\"|>,[3.25]],map:{A:{c:[]},b:<|\"|>x<|\"|>},n:-7,none:null,off:false,on:true,small:1e-05,text:<|\"|>line one\nline \"two\", {three}: 4<|\"|>,whole:2.0,x:2.5}<tool_call|><|tool_response>response:set{value:<|\"|>{\"ok\": true}<|\"|>}<tool_response|><|channel>thought\n"
+  },
+  {
+   "name": "all kinds of values, results as tool messages",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Go"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"set\", \"arguments\": {\"on\": true, \"off\": false, \"none\": null, \"n\": -7, \"x\": 2.5, \"small\": 1e-05, \"whole\": 2.0, \"big\": 1000000000000000.0, \"bigger\": 1e+16, \"list\": [1, \"two\", [3.25]], \"map\": {\"b\": \"x\", \"A\": {\"c\": []}}, \"text\": \"line one\\nline \\\"two\\\", {three}: 4\"}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "{\"ok\": true}"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nGo<turn|>\n<|turn>model\n<|tool_call>call:set{big:1000000000000000.0,bigger:1e+16,list:[1,<|\"|>two<|\"|>,[3.25]],map:{A:{c:[]},b:<|\"|>x<|\"|>},n:-7,none:null,off:false,on:true,small:1e-05,text:<|\"|>line one\nline \"two\", {three}: 4<|\"|>,whole:2.0,x:2.5}<tool_call|><|tool_response>response:set{value:<|\"|>{\"ok\": true}<|\"|>}<tool_response|><|channel>thought\n"
+  },
+  {
+   "name": "one question",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Hi"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>user\nHi<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "one question",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Hi"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "spaces around the texts",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "system",
+     "  Be brief.\n"
+    ],
+    [
+     "user",
+     "\n What is 2 + 2? \n"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\nWhat is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "spaces around the texts",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "system",
+     "  Be brief.\n"
+    ],
+    [
+     "user",
+     "\n What is 2 + 2? \n"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nWhat is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "an empty system message",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "system",
+     ""
+    ],
+    [
+     "user",
+     "Hi"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "an empty system message",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "system",
+     ""
+    ],
+    [
+     "user",
+     "Hi"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "a developer message",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "developer",
+     "Be brief."
+    ],
+    [
+     "user",
+     "Hi"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "a developer message",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "developer",
+     "Be brief."
+    ],
+    [
+     "user",
+     "Hi"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "several turns",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "system",
+     "Be brief."
+    ],
+    [
+     "user",
+     "Hi"
+    ],
+    [
+     "assistant",
+     "Hello! "
+    ],
+    [
+     "user",
+     "And now?"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\nHello!<turn|>\n<|turn>user\nAnd now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "several turns",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "system",
+     "Be brief."
+    ],
+    [
+     "user",
+     "Hi"
+    ],
+    [
+     "assistant",
+     "Hello! "
+    ],
+    [
+     "user",
+     "And now?"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\nHello!<turn|>\n<|turn>user\nAnd now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "earlier thoughts",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Hi"
+    ],
+    [
+     "assistant",
+     "<|channel>thought\nThey greet me.\nI greet back.\n<channel|>Hello!"
+    ],
+    [
+     "user",
+     "And now?"
+    ],
+    [
+     "assistant",
+     "<|channel>thought\nA second one.\n<channel|>Now this."
+    ],
+    [
+     "user",
+     "Good"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>user\nHi<turn|>\n<|turn>model\nHello!<turn|>\n<|turn>user\nAnd now?<turn|>\n<|turn>model\nNow this.<turn|>\n<|turn>user\nGood<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "earlier thoughts",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Hi"
+    ],
+    [
+     "assistant",
+     "<|channel>thought\nThey greet me.\nI greet back.\n<channel|>Hello!"
+    ],
+    [
+     "user",
+     "And now?"
+    ],
+    [
+     "assistant",
+     "<|channel>thought\nA second one.\n<channel|>Now this."
+    ],
+    [
+     "user",
+     "Good"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\nHello!<turn|>\n<|turn>user\nAnd now?<turn|>\n<|turn>model\nNow this.<turn|>\n<|turn>user\nGood<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "thoughts of the running turn",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Hi"
+    ],
+    [
+     "assistant",
+     "<|channel>thought\nThey greet me.\n<channel|>Hello!"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\nThey greet me.\n<channel|>Hello!<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "thoughts of the running turn",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Hi"
+    ],
+    [
+     "assistant",
+     "<|channel>thought\nThey greet me.\n<channel|>Hello!"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\nThey greet me.\n<channel|>Hello!<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "two answers in a row",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Hi"
+    ],
+    [
+     "assistant",
+     "Hello!"
+    ],
+    [
+     "assistant",
+     "Are you there?"
+    ],
+    [
+     "user",
+     "Yes"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>user\nHi<turn|>\n<|turn>model\nHello!Are you there?<turn|>\n<|turn>user\nYes<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "two answers in a row",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Hi"
+    ],
+    [
+     "assistant",
+     "Hello!"
+    ],
+    [
+     "assistant",
+     "Are you there?"
+    ],
+    [
+     "user",
+     "Yes"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\nHello!Are you there?<turn|>\n<|turn>user\nYes<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "a system message later on",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Hi"
+    ],
+    [
+     "assistant",
+     "Hello!"
+    ],
+    [
+     "system",
+     "Now in French."
+    ],
+    [
+     "user",
+     "Again"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>user\nHi<turn|>\n<|turn>model\nHello!<turn|>\n<|turn>system\nNow in French.<turn|>\n<|turn>user\nAgain<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "a system message later on",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Hi"
+    ],
+    [
+     "assistant",
+     "Hello!"
+    ],
+    [
+     "system",
+     "Now in French."
+    ],
+    [
+     "user",
+     "Again"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\nHello!<turn|>\n<|turn>system\nNow in French.<turn|>\n<|turn>user\nAgain<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "one tool",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "one tool",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "one tool and a system message",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "system",
+     "Be brief. "
+    ],
+    [
+     "user",
+     "Weather in Paris?"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\nBe brief.<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "one tool and a system message",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "system",
+     "Be brief. "
+    ],
+    [
+     "user",
+     "Weather in Paris?"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "all kinds of parameters",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Go"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "plan",
+      "description": "Plans a trip",
+      "parameters": {
+       "type": "object",
+       "required": [
+        "Stops",
+        "mode"
+       ],
+       "properties": {
+        "mode": {
+         "type": "string",
+         "enum": [
+          "car",
+          "train"
+         ],
+         "description": "How"
+        },
+        "tag": {
+         "type": "string",
+         "enum": [
+          "x"
+         ]
+        },
+        "note": {
+         "type": "string",
+         "nullable": true
+        },
+        "Stops": {
+         "type": "array",
+         "description": "Where",
+         "items": {
+          "type": "object",
+          "required": [
+           "name",
+           "at"
+          ],
+          "properties": {
+           "name": {
+            "type": "string"
+           },
+           "at": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "ids": {
+         "type": "array",
+         "items": {
+          "type": "integer",
+          "minimum": 1,
+          "default": null,
+          "example": {
+           "b": 1,
+           "A": "x"
+          }
+         }
+        },
+        "any": {
+         "type": "array"
+        },
+        "many": {
+         "type": "array",
+         "items": {
+          "type": [
+           "string",
+           "null"
+          ],
+          "enum": [
+           "a",
+           "b"
+          ]
+         }
+        },
+        "who": {
+         "type": "object",
+         "description": "Person",
+         "required": [
+          "age"
+         ],
+         "properties": {
+          "name": {
+           "type": "string",
+           "description": "Full name"
+          },
+          "age": {
+           "type": "integer"
+          }
+         }
+        },
+        "free": {
+         "type": "object",
+         "additionalProperties": false,
+         "limit": {
+          "type": "integer",
+          "description": "Most"
+         }
+        },
+        "either": {
+         "type": [
+          "string",
+          "null"
+         ]
+        }
+       }
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "now",
+      "description": "The time"
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "ping",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "area",
+      "description": "Size",
+      "parameters": {
+       "properties": {
+        "r": {
+         "type": "number"
+        }
+       },
+       "type": "object"
+      },
+      "response": {
+       "description": "Square metres",
+       "type": "object"
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:plan{description:<|\"|>Plans a trip<|\"|>,parameters:{properties:{any:{type:<|\"|>ARRAY<|\"|>},either:{type:<|\"|>['STRING', 'NULL']<|\"|>},free:{properties:{additionalProperties:{type:<|\"|><|\"|>},limit:{description:<|\"|>Most<|\"|>,type:<|\"|>INTEGER<|\"|>}},type:<|\"|>OBJECT<|\"|>},ids:{items:{example:{<|\"|>A<|\"|>:<|\"|>x<|\"|>,<|\"|>b<|\"|>:1},minimum:1,type:<|\"|>INTEGER<|\"|>},type:<|\"|>ARRAY<|\"|>},many:{items:{enum:[<|\"|>a<|\"|>,<|\"|>b<|\"|>],type:[<|\"|>STRING<|\"|>,<|\"|>NULL<|\"|>]},type:<|\"|>ARRAY<|\"|>},mode:{description:<|\"|>How<|\"|>,enum:[<|\"|>car<|\"|>,<|\"|>train<|\"|>],type:<|\"|>STRING<|\"|>},note:{nullable:true,type:<|\"|>STRING<|\"|>},Stops:{description:<|\"|>Where<|\"|>,items:{properties:{at:{type:<|\"|>NUMBER<|\"|>},name:{type:<|\"|>STRING<|\"|>}},required:[<|\"|>name<|\"|>,<|\"|>at<|\"|>],type:<|\"|>OBJECT<|\"|>},type:<|\"|>ARRAY<|\"|>},tag:{enum:[<|\"|>x<|\"|>],type:<|\"|>STRING<|\"|>},who:{description:<|\"|>Person<|\"|>,properties:{age:{type:<|\"|>INTEGER<|\"|>},name:{description:<|\"|>Full name<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>age<|\"|>],type:<|\"|>OBJECT<|\"|>}},required:[<|\"|>Stops<|\"|>,<|\"|>mode<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:now{description:<|\"|>The time<|\"|>}<tool|><|tool>declaration:ping{description:<|\"|><|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:area{description:<|\"|>Size<|\"|>,parameters:{properties:{r:{type:<|\"|>NUMBER<|\"|>}},type:<|\"|>OBJECT<|\"|>},response:{description:<|\"|>Square metres<|\"|>,type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nGo<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "all kinds of parameters",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Go"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "plan",
+      "description": "Plans a trip",
+      "parameters": {
+       "type": "object",
+       "required": [
+        "Stops",
+        "mode"
+       ],
+       "properties": {
+        "mode": {
+         "type": "string",
+         "enum": [
+          "car",
+          "train"
+         ],
+         "description": "How"
+        },
+        "tag": {
+         "type": "string",
+         "enum": [
+          "x"
+         ]
+        },
+        "note": {
+         "type": "string",
+         "nullable": true
+        },
+        "Stops": {
+         "type": "array",
+         "description": "Where",
+         "items": {
+          "type": "object",
+          "required": [
+           "name",
+           "at"
+          ],
+          "properties": {
+           "name": {
+            "type": "string"
+           },
+           "at": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "ids": {
+         "type": "array",
+         "items": {
+          "type": "integer",
+          "minimum": 1,
+          "default": null,
+          "example": {
+           "b": 1,
+           "A": "x"
+          }
+         }
+        },
+        "any": {
+         "type": "array"
+        },
+        "many": {
+         "type": "array",
+         "items": {
+          "type": [
+           "string",
+           "null"
+          ],
+          "enum": [
+           "a",
+           "b"
+          ]
+         }
+        },
+        "who": {
+         "type": "object",
+         "description": "Person",
+         "required": [
+          "age"
+         ],
+         "properties": {
+          "name": {
+           "type": "string",
+           "description": "Full name"
+          },
+          "age": {
+           "type": "integer"
+          }
+         }
+        },
+        "free": {
+         "type": "object",
+         "additionalProperties": false,
+         "limit": {
+          "type": "integer",
+          "description": "Most"
+         }
+        },
+        "either": {
+         "type": [
+          "string",
+          "null"
+         ]
+        }
+       }
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "now",
+      "description": "The time"
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "ping",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "area",
+      "description": "Size",
+      "parameters": {
+       "properties": {
+        "r": {
+         "type": "number"
+        }
+       },
+       "type": "object"
+      },
+      "response": {
+       "description": "Square metres",
+       "type": "object"
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:plan{description:<|\"|>Plans a trip<|\"|>,parameters:{properties:{any:{type:<|\"|>ARRAY<|\"|>},either:{type:<|\"|>['STRING', 'NULL']<|\"|>},free:{properties:{additionalProperties:{type:<|\"|><|\"|>},limit:{description:<|\"|>Most<|\"|>,type:<|\"|>INTEGER<|\"|>}},type:<|\"|>OBJECT<|\"|>},ids:{items:{example:{<|\"|>A<|\"|>:<|\"|>x<|\"|>,<|\"|>b<|\"|>:1},minimum:1,type:<|\"|>INTEGER<|\"|>},type:<|\"|>ARRAY<|\"|>},many:{items:{enum:[<|\"|>a<|\"|>,<|\"|>b<|\"|>],type:[<|\"|>STRING<|\"|>,<|\"|>NULL<|\"|>]},type:<|\"|>ARRAY<|\"|>},mode:{description:<|\"|>How<|\"|>,enum:[<|\"|>car<|\"|>,<|\"|>train<|\"|>],type:<|\"|>STRING<|\"|>},note:{nullable:true,type:<|\"|>STRING<|\"|>},Stops:{description:<|\"|>Where<|\"|>,items:{properties:{at:{type:<|\"|>NUMBER<|\"|>},name:{type:<|\"|>STRING<|\"|>}},required:[<|\"|>name<|\"|>,<|\"|>at<|\"|>],type:<|\"|>OBJECT<|\"|>},type:<|\"|>ARRAY<|\"|>},tag:{enum:[<|\"|>x<|\"|>],type:<|\"|>STRING<|\"|>},who:{description:<|\"|>Person<|\"|>,properties:{age:{type:<|\"|>INTEGER<|\"|>},name:{description:<|\"|>Full name<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>age<|\"|>],type:<|\"|>OBJECT<|\"|>}},required:[<|\"|>Stops<|\"|>,<|\"|>mode<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:now{description:<|\"|>The time<|\"|>}<tool|><|tool>declaration:ping{description:<|\"|><|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:area{description:<|\"|>Size<|\"|>,parameters:{properties:{r:{type:<|\"|>NUMBER<|\"|>}},type:<|\"|>OBJECT<|\"|>},response:{description:<|\"|>Square metres<|\"|>,type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nGo<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "a call without its result",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>"
+  },
+  {
+   "name": "a call without its result",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>"
+  },
+  {
+   "name": "a call and its result",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nSunny, 21 C\n\n</tool_response>"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny, 21 C\n<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "a call and its result, results as tool messages",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Sunny, 21 C\n"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny, 21 C\n<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "a call and its result",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nSunny, 21 C\n\n</tool_response>"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny, 21 C\n<|\"|>}<tool_response|><|channel>thought\n"
+  },
+  {
+   "name": "a call and its result, results as tool messages",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Sunny, 21 C\n"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny, 21 C\n<|\"|>}<tool_response|><|channel>thought\n"
+  },
+  {
+   "name": "words before the call",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "I look.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nSunny\n</tool_response>"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|>I look.<turn|>\n"
+  },
+  {
+   "name": "words before the call, results as tool messages",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "I look.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Sunny"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|>I look.<turn|>\n"
+  },
+  {
+   "name": "words before the call",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "I look.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nSunny\n</tool_response>"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|>I look.<turn|>\n<|channel>thought\n"
+  },
+  {
+   "name": "words before the call, results as tool messages",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "I look.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Sunny"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|>I look.<turn|>\n<|channel>thought\n"
+  },
+  {
+   "name": "thoughts, a call and its result",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "<|channel>thought\nI need the weather.\n<channel|>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nSunny\n</tool_response>"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|channel>thought\nI need the weather.\n<channel|><|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "thoughts, a call and its result, results as tool messages",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "<|channel>thought\nI need the weather.\n<channel|>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Sunny"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|channel>thought\nI need the weather.\n<channel|><|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "thoughts, a call and its result",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "<|channel>thought\nI need the weather.\n<channel|>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nSunny\n</tool_response>"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|channel>thought\nI need the weather.\n<channel|><|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|><|channel>thought\n"
+  },
+  {
+   "name": "thoughts, a call and its result, results as tool messages",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Weather in Paris?"
+    ],
+    [
+     "assistant",
+     "<|channel>thought\nI need the weather.\n<channel|>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Sunny"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|channel>thought\nI need the weather.\n<channel|><|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|><|channel>thought\n"
+  },
+  {
+   "name": "two calls and an answer",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Paris and Rome?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Rome\"}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nSunny\n</tool_response>"
+    ],
+    [
+     "user",
+     "<tool_response>\nRain\n</tool_response>"
+    ],
+    [
+     "assistant",
+     "Sun in Paris, rain in Rome."
+    ],
+    [
+     "user",
+     "Thanks"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nParis and Rome?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|>Sun in Paris, rain in Rome.<turn|>\n<|turn>user\nThanks<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "two calls and an answer, results as tool messages",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Paris and Rome?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Rome\"}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Sunny"
+    ],
+    [
+     "tool",
+     "Rain"
+    ],
+    [
+     "assistant",
+     "Sun in Paris, rain in Rome."
+    ],
+    [
+     "user",
+     "Thanks"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nParis and Rome?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|>Sun in Paris, rain in Rome.<turn|>\n<|turn>user\nThanks<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "two calls and an answer",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Paris and Rome?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Rome\"}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nSunny\n</tool_response>"
+    ],
+    [
+     "user",
+     "<tool_response>\nRain\n</tool_response>"
+    ],
+    [
+     "assistant",
+     "Sun in Paris, rain in Rome."
+    ],
+    [
+     "user",
+     "Thanks"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nParis and Rome?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|>Sun in Paris, rain in Rome.<turn|>\n<|turn>user\nThanks<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "two calls and an answer, results as tool messages",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Paris and Rome?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Rome\"}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Sunny"
+    ],
+    [
+     "tool",
+     "Rain"
+    ],
+    [
+     "assistant",
+     "Sun in Paris, rain in Rome."
+    ],
+    [
+     "user",
+     "Thanks"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nParis and Rome?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|>Sun in Paris, rain in Rome.<turn|>\n<|turn>user\nThanks<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "call after call",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Paris and Rome?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nSunny\n</tool_response>"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Rome\"}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nRain\n</tool_response>"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nParis and Rome?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|><|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "call after call, results as tool messages",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Paris and Rome?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Sunny"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Rome\"}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Rain"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nParis and Rome?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|><|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "call after call",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Paris and Rome?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nSunny\n</tool_response>"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Rome\"}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nRain\n</tool_response>"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nParis and Rome?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|><|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|><|channel>thought\n"
+  },
+  {
+   "name": "call after call, results as tool messages",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Paris and Rome?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Paris\", \"days\": 3}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Sunny"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Rome\"}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Rain"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nParis and Rome?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|><|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|><|channel>thought\n"
+  },
+  {
+   "name": "all kinds of values",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Go"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"set\", \"arguments\": {\"on\": true, \"off\": false, \"none\": null, \"n\": -7, \"x\": 2.5, \"small\": 1e-05, \"whole\": 2.0, \"big\": 1000000000000000.0, \"bigger\": 1e+16, \"list\": [1, \"two\", [3.25]], \"map\": {\"b\": \"x\", \"A\": {\"c\": []}}, \"text\": \"line one\\nline \\\"two\\\", {three}: 4\"}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\n{\"ok\": true}\n</tool_response>"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>user\nGo<turn|>\n<|turn>model\n<|tool_call>call:set{big:1000000000000000.0,bigger:1e+16,list:[1,<|\"|>two<|\"|>,[3.25]],map:{A:{c:[]},b:<|\"|>x<|\"|>},n:-7,none:null,off:false,on:true,small:1e-05,text:<|\"|>line one\nline \"two\", {three}: 4<|\"|>,whole:2.0,x:2.5}<tool_call|><|tool_response>response:set{value:<|\"|>{\"ok\": true}<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "all kinds of values, results as tool messages",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Go"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"set\", \"arguments\": {\"on\": true, \"off\": false, \"none\": null, \"n\": -7, \"x\": 2.5, \"small\": 1e-05, \"whole\": 2.0, \"big\": 1000000000000000.0, \"bigger\": 1e+16, \"list\": [1, \"two\", [3.25]], \"map\": {\"b\": \"x\", \"A\": {\"c\": []}}, \"text\": \"line one\\nline \\\"two\\\", {three}: 4\"}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "{\"ok\": true}"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>user\nGo<turn|>\n<|turn>model\n<|tool_call>call:set{big:1000000000000000.0,bigger:1e+16,list:[1,<|\"|>two<|\"|>,[3.25]],map:{A:{c:[]},b:<|\"|>x<|\"|>},n:-7,none:null,off:false,on:true,small:1e-05,text:<|\"|>line one\nline \"two\", {three}: 4<|\"|>,whole:2.0,x:2.5}<tool_call|><|tool_response>response:set{value:<|\"|>{\"ok\": true}<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "all kinds of values",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Go"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"set\", \"arguments\": {\"on\": true, \"off\": false, \"none\": null, \"n\": -7, \"x\": 2.5, \"small\": 1e-05, \"whole\": 2.0, \"big\": 1000000000000000.0, \"bigger\": 1e+16, \"list\": [1, \"two\", [3.25]], \"map\": {\"b\": \"x\", \"A\": {\"c\": []}}, \"text\": \"line one\\nline \\\"two\\\", {three}: 4\"}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\n{\"ok\": true}\n</tool_response>"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nGo<turn|>\n<|turn>model\n<|tool_call>call:set{big:1000000000000000.0,bigger:1e+16,list:[1,<|\"|>two<|\"|>,[3.25]],map:{A:{c:[]},b:<|\"|>x<|\"|>},n:-7,none:null,off:false,on:true,small:1e-05,text:<|\"|>line one\nline \"two\", {three}: 4<|\"|>,whole:2.0,x:2.5}<tool_call|><|tool_response>response:set{value:<|\"|>{\"ok\": true}<|\"|>}<tool_response|><|channel>thought\n"
+  },
+  {
+   "name": "all kinds of values, results as tool messages",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Go"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"set\", \"arguments\": {\"on\": true, \"off\": false, \"none\": null, \"n\": -7, \"x\": 2.5, \"small\": 1e-05, \"whole\": 2.0, \"big\": 1000000000000000.0, \"bigger\": 1e+16, \"list\": [1, \"two\", [3.25]], \"map\": {\"b\": \"x\", \"A\": {\"c\": []}}, \"text\": \"line one\\nline \\\"two\\\", {three}: 4\"}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "{\"ok\": true}"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nGo<turn|>\n<|turn>model\n<|tool_call>call:set{big:1000000000000000.0,bigger:1e+16,list:[1,<|\"|>two<|\"|>,[3.25]],map:{A:{c:[]},b:<|\"|>x<|\"|>},n:-7,none:null,off:false,on:true,small:1e-05,text:<|\"|>line one\nline \"two\", {three}: 4<|\"|>,whole:2.0,x:2.5}<tool_call|><|tool_response>response:set{value:<|\"|>{\"ok\": true}<|\"|>}<tool_response|><|channel>thought\n"
+  }
+ ]
+}
