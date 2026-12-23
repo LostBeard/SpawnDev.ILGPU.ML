@@ -677,5 +677,6 @@ public sealed partial class SdVae : IDisposable
         foreach (var t in _tables.Values) t.Dispose();
         _tables.Clear();
         if (_ownsWeights) _w.Dispose();
+        _dk.Dispose();
     }
 }

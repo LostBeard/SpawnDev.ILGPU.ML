@@ -272,5 +272,6 @@ public sealed class Flux1Transformer : IDisposable
     {
         foreach (var o in _owned) o.Dispose();
         _owned.Clear();
+        _k.Dispose();
     }
 }

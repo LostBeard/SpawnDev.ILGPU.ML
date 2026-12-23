@@ -263,5 +263,5 @@ public sealed class UmT5Encoder : IDisposable
         }
     }
 
-    public void Dispose() { _embeddings.Dispose(); _layerFile?.Dispose(); }
+    public void Dispose() { _embeddings.Dispose(); _layerFile?.Dispose(); _k.Dispose(); }
 }

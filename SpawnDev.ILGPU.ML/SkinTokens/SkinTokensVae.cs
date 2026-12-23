@@ -219,5 +219,6 @@ public sealed class SkinTokensVae : IDisposable
     {
         foreach (var o in _owned) o.Dispose();
         _owned.Clear();
+        _k.Dispose();
     }
 }

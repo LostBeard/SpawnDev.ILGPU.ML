@@ -136,5 +136,6 @@ public sealed class UniRigEncoder : IDisposable
     {
         foreach (var b in _ws) b.Dispose();
         _ws.Clear(); _rows?.Dispose(); _rows = null; _n = -1;
+        _k.Dispose();
     }
 }

@@ -370,5 +370,6 @@ public sealed class LtxVae : IDisposable
     {
         _temps.Dispose();
         ClearTables();
+        _dk.Dispose();
     }
 }

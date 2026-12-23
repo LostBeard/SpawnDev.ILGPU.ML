@@ -394,5 +394,6 @@ public sealed class QwenImageTransformer : IDisposable, IDeviceSized
         foreach (var o in _owned) o.Dispose();
         _owned.Clear();
         _w.Dispose();
+        _k.Dispose();
     }
 }

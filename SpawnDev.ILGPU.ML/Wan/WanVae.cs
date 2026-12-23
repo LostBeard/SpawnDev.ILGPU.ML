@@ -1114,5 +1114,6 @@ public sealed class WanVae : IDisposable
         foreach (var c in _caches.Values) { c.Packed?.Dispose(); c.Spare?.Dispose(); }
         _caches.Clear();
         _scores?.Dispose(); _attnQ?.Dispose(); _attnKT?.Dispose(); _attnV?.Dispose();
+        _dk.Dispose();
     }
 }

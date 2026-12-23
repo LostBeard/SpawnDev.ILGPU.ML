@@ -284,5 +284,5 @@ public sealed class Trellis2ImageTo3D : IDisposable
         return await GenerateGlbAsync(buf.View, width, height, options, ct);
     }
 
-    public void Dispose() { }
+    public void Dispose() { _dk.Dispose(); }
 }

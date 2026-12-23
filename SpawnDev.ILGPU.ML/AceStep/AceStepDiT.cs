@@ -202,5 +202,6 @@ public sealed class AceStepDiT : IDisposable
         _buffers.Clear();
         _projOutT.Dispose();
         _w.Dispose();
+        _k.Dispose();
     }
 }

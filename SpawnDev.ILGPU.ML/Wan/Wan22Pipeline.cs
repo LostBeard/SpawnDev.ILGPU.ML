@@ -397,7 +397,8 @@ public sealed class Wan22Pipeline
         IReadOnlyList<double>? magRatios = null; (int, int) magSkips = default;
         MemoryBuffer1D<float, Stride1D.Dense>? devLatent = null;                        // DeviceFrames: the latent never leaves the device
         using (var dw = await LoadWeightsAsync(_paths.Dit, ct))
-        using (var dit = new WanDiT(_acc, new DiTKernels(_acc), dw))
+        using (var dk = new DiTKernels(_acc))
+        using (var dit = new WanDiT(_acc, dk, dw))
         {
             Report("denoise", 0, $"running step 1 of {req.Steps}");
             dit.SetGrid(Fz, h, w);

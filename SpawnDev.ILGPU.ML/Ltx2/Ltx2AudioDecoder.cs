@@ -206,5 +206,6 @@ public sealed class Ltx2AudioDecoder : IDisposable
         _convs.Clear();
         _mean.Dispose(); _std.Dispose();
         _sw.Dispose();
+        _dk.Dispose();
     }
 }
