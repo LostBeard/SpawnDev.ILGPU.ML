@@ -33,7 +33,7 @@
             <ul class="models picker-list">
                 @foreach (var m in _models)
                 {
-                    <li class="@(m.Status == "ok" ? "ok" : m.Status == "warn" ? "warn" : "bad") selectable" @onclick="() => LoadModelAsync(m)">
+                    <li class="@(m.Status == "ok" ? "ok" : m.Status == "warn" ? "warn" : "bad") selectable" @onclick="() => ChooseAsync(m)">
                         <span class="dot"></span>
                         <span class="name">@m.Label</span>
                         <span class="meta">@m.Arch · @m.Size</span>
@@ -45,6 +45,46 @@
                 ✅ verified end-to-end (generates correctly on WebGPU); ⚠️ loads &amp; runs but output is being
                 refined. First load of a model downloads it (hundreds of MB) — later loads use the browser cache.
             </p>
+        </div>
+    }
+    else if (_state == LoadState.Asking)
+    {
+        <div class="optin asking">
+            <h2>@_asked!.Label</h2>
+            @if (_fit == null)
+            {
+                <p>@(_status.Length > 0 ? _status : "Reading what this model needs…")</p>
+            }
+            else
+            {
+                <p>This is a large model. What it needs:</p>
+                <dl class="needs">
+                    <dt>Download</dt>
+                    <dd>@BrowserModelFit.Gb(_fit.Needs.FileBytes)@(_fit.Stored ? ", stored in this browser already" : _fit.StoredBytes > 0 ? $", {BrowserModelFit.Gb(_fit.StoredBytes)} of it are here already" : ", once. It stays in this browser until you remove it")</dd>
+                    <dt>Graphics memory</dt>
+                    <dd>
+                        @if (_fit.Needs.CanRunInPart)
+                        {
+                            <text>@BrowserModelFit.Gb(_fit.Needs.DeviceBytes) for all of it. With less, as much as fits is kept there and the rest is read from the browser's storage during an answer, which makes it slower. It uses nearly all the graphics memory that is free.</text>
+                        }
+                        else
+                        {
+                            <text>@BrowserModelFit.Gb(_fit.Needs.DeviceBytes)</text>
+                        }
+                    </dd>
+                    @if (_asked.Measured != null) { <dt>Measured</dt><dd>@_asked.Measured</dd> }
+                </dl>
+                @if (_fit.Problem != null) { <p class="problem">@_fit.Problem</p> }
+                else if (_fit.RoomBytes == null && _fit.ToDownload > 0) { <p class="fineprint">This browser does not say how much room its storage has. If it runs out, the download stops with a message, and you can remove what is there.</p> }
+                <div class="choices">
+                    <button class="primary start" @onclick="() => LoadModelAsync(_asked!)" disabled="@(_fit.Problem != null || _removing)">@(_fit.Stored ? "Start" : $"Download {BrowserModelFit.Gb(_fit.ToDownload)} and start")</button>
+                    <button class="link" @onclick="BackToIdle" disabled="@_removing">Back</button>
+                    @if (_fit.StoredBytes > 0)
+                    {
+                        <button class="link remove" @onclick="RemoveAsync" disabled="@_removing">@(_removing ? "Removing…" : _sure ? $"Yes, remove {BrowserModelFit.Gb(_fit.StoredBytes)}" : $"Remove from this browser ({BrowserModelFit.Gb(_fit.StoredBytes)})")</button>
+                    }
+                </div>
+            }
         </div>
     }
     else if (_state == LoadState.Loading)
@@ -70,7 +110,7 @@
                 <span class="model-tag">@_modelLabel <span class="fmt">@_arch · @_chatFormat · @_engine</span></span>
                 <span class="accel">@_acceleratorName</span>
                 <button class="link" @onclick="ResetChat" disabled="@_busy">New conversation</button>
-                <button class="link" @onclick="BackToIdle" disabled="@(_busy || _warming != null)">Switch model</button>
+                <button class="link" @onclick="BackToIdleAsync" disabled="@_busy">Switch model</button>
             </div>
 
             <div class="transcript" @ref="_transcriptRef">
@@ -127,14 +167,14 @@
 </div>
 
 @code {
-    enum LoadState { Idle, Loading, Ready, Error }
+    enum LoadState { Idle, Asking, Loading, Ready, Error }
     LoadState _state = LoadState.Idle;
 
     string _status = "";
 
     // The models served via the hub (Hugging Face GGUF repos, streamed over HTTP). HONEST status — see
     // DEMO_AND_MODEL_STATUS.md. Repo/File are the Hugging Face coordinates HubModelStream.OpenAsync streams.
-    sealed record ModelOption(string Label, string Repo, string File, string Size, string Arch, string Status, string Note, string? Tower = null, bool Here = false, long? ExpertMB = null, int Context = 4096);
+    sealed record ModelOption(string Label, string Repo, string File, string Size, string Arch, string Status, string Note, string? Tower = null, bool Here = false, long? ExpertMB = null, int Context = 4096, bool Asks = false, string? Measured = null);
     readonly List<ModelOption> _models = new()
     {
         new("Qwen2.5 0.5B Instruct (Q8_0)", "Qwen/Qwen2.5-0.5B-Instruct-GGUF", "qwen2.5-0.5b-instruct-q8_0.gguf",
@@ -148,6 +188,10 @@
         // its answers about pictures are llama.cpp's on the same weights in float: Qwen35Pictures_AnswersAsLlamaCpp
         new("Qwen3.5 0.8B with pictures (Q4_K_M)", "unsloth/Qwen3.5-0.8B-GGUF", "Qwen3.5-0.8B-Q4_K_M.gguf",
             "~0.7 GB", "qwen35", "ok", "🖼 answers questions about your pictures", Tower: "mmproj-F16.gguf"),
+        // the steps of a whole answer agree with llama.cpp's on the same file: Plans/qwen4-browser-2026-12-23.md
+        new("Qwen4 35B A3B (Q2_K_XL)", "unsloth/Qwen4-35B-A3B-GGUF", "UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf",
+            "27.7 GB", "qwen4exp", "ok", "the most capable model here, and by far the largest: it says what it needs before anything is downloaded", Asks: true,
+            Measured: "NVIDIA RTX 2060 with 12 GB, Chrome on Windows: 7 to 8 tokens a second, the first answer slower. Other graphics cards have not been measured yet."),
     };
 
     /// <summary>
@@ -160,7 +204,7 @@
         var q = System.Web.HttpUtility.ParseQueryString(JS.Get<string>("location.search") ?? "");
         if (q["repo"] is not { Length: > 0 } repo || q["file"] is not { Length: > 0 } file || !file.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)) return null;
         long? experts = long.TryParse(q["experts"], out var mb) && mb > 0 ? mb : null; int context = int.TryParse(q["context"], out var tokens) && tokens >= 512 ? tokens : 4096;
-        return new(file[(file.LastIndexOf('/') + 1)..], repo, file, "size unknown", repo, "warn", "named in this page's address, not one of the models checked for this demo", q["tower"] is { Length: > 0 } t ? t : null, q["here"] == "1", experts, context);
+        return new(file[(file.LastIndexOf('/') + 1)..], repo, file, "size unknown", repo, "warn", "named in this page's address, not one of the models checked for this demo", q["tower"] is { Length: > 0 } t ? t : null, q["here"] == "1", experts, context, Asks: true);
     }
 
     protected override void OnInitialized() { if (FromAddress() is { } named) _models.Insert(0, named); }
@@ -196,6 +240,50 @@
     string _streaming = "";
     System.Threading.CancellationTokenSource? _genCts;
 
+    // A large model says what it needs before anything is downloaded (GgufModelSource.GetFitAsync), and can be removed there.
+    ModelOption? _asked; BrowserModelFit? _fit; bool _sure, _removing;
+
+    async Task ChooseAsync(ModelOption model)
+    {
+        if (!model.Asks) { await LoadModelAsync(model); return; }
+        _asked = model; _fit = null; _sure = false; _status = ""; _state = LoadState.Asking; await InvokeAsync(StateHasChanged);
+        try
+        {
+            ModelsHost.BaseUrl = model.Here ? JS.Get<string>("location.origin") + "/models" : ModelsHost.DefaultBaseUrl;
+            if (!await StartGpuAsync()) return;
+            var fit = await ModelSource.GetFitAsync(model.Repo, model.File, _accelerator, model.Context);
+            if (_asked != model || _state != LoadState.Asking) return;      // the visitor went back meanwhile
+            _fit = fit; JS.Log($"[AiChat] needs of {model.Label}: {_fit}");
+        }
+        catch (Exception ex) { JS.LogError($"[AiChat] needs of {model.Label}: {ex.GetType().Name}: {ex.Message}"); Fail($"What this model needs could not be read: {ex.Message}"); }
+        await InvokeAsync(StateHasChanged);
+    }
+
+    async Task RemoveAsync()
+    {
+        if (!_sure) { _sure = true; return; }
+        _removing = true; StateHasChanged();
+        try { long bytes = await ModelSource.RemoveGgufAsync(_asked!.Repo, _asked.File); JS.Log($"[AiChat] removed {_asked.Label}: {bytes} bytes"); _fit = await ModelSource.GetFitAsync(_asked.Repo, _asked.File, _accelerator, _asked.Context); }
+        catch (Exception ex) { JS.LogError($"[AiChat] removing {_asked!.Label}: {ex.Message}"); Fail($"{_asked.Label} could not be removed: {ex.Message}"); }
+        finally { _removing = _sure = false; }
+    }
+
+    async Task<bool> StartGpuAsync()
+    {
+        if (_accelerator != null) return true;
+        var builder = MLContext.Create();
+        await builder.AllAcceleratorsAsync();
+        _context = builder.ToContext();
+        // the demos' shared choice (WebGPU, then WebGL, then Wasm; Wasm before a WebGL the browser only emulates): CreatePreferredAcceleratorAsync took
+        // that emulated WebGL on a machine without a GPU, where the CPU kernels are several times faster
+        var (accelerator, backend) = await _backend.CreateAsync(_context, "WebGPU", Backends);
+        _accelerator = accelerator;
+        if (_accelerator == null) { Fail(_backend.Error ?? "No backend works in this browser."); await InvokeAsync(StateHasChanged); return false; }
+        _acceleratorName = $"{_accelerator.Name} ({backend})" + (_backend.Notice != null ? " - " + _backend.Notice : "");
+        JS.Log($"[AiChat] accelerator: {_acceleratorName}");
+        return true;
+    }
+
     async Task LoadModelAsync(ModelOption model)
     {
         _state = LoadState.Loading;
@@ -205,19 +293,7 @@
         await InvokeAsync(StateHasChanged);
         try
         {
-            if (_accelerator == null)
-            {
-                var builder = MLContext.Create();
-                await builder.AllAcceleratorsAsync();
-                _context = builder.ToContext();
-                // the demos' shared choice (WebGPU, then WebGL, then Wasm; Wasm before a WebGL the browser only emulates): CreatePreferredAcceleratorAsync took
-                // that emulated WebGL on a machine without a GPU, where the CPU kernels are several times faster
-                var (accelerator, backend) = await _backend.CreateAsync(_context, "WebGPU", Backends);
-                _accelerator = accelerator;
-                if (_accelerator == null) { Fail(_backend.Error ?? "No backend works in this browser."); await InvokeAsync(StateHasChanged); return; }
-                _acceleratorName = $"{_accelerator.Name} ({backend})" + (_backend.Notice != null ? " - " + _backend.Notice : "");
-                JS.Log($"[AiChat] accelerator: {_acceleratorName}");
-            }
+            if (!await StartGpuAsync()) return;
 
             // Stream the GGUF from the hub over plain HTTP, cached in OPFS. The returned stream is SEEKABLE,
             // the download resumes if interrupted and is cancellable, and the file persists across reloads
@@ -239,9 +315,9 @@
             _status = $"Streaming {model.Label} ({model.Size}) from the hub…";
             await InvokeAsync(StateHasChanged);
             _openModel?.Dispose();
-            // router=1: a mixture of experts chooses its experts on the device, and its steps are recorded (not the default yet)
+            // a mixture of experts chooses its experts on the device, and its steps are recorded; router=0: not, for comparisons
             var address = System.Web.HttpUtility.ParseQueryString(JS.Get<string>("location.search") ?? "");
-            SpawnDev.ILGPU.ML.Kernels.ExpertRouting.Enabled = address["router"] == "1"; _greedy = address["greedy"] == "1";
+            SpawnDev.ILGPU.ML.Kernels.ExpertRouting.Enabled = address["router"] != "0"; _greedy = address["greedy"] == "1";
             ModelsHost.BaseUrl = model.Here ? JS.Get<string>("location.origin") + "/models" : ModelsHost.DefaultBaseUrl;
             _openModel = await ModelSource.OpenGgufAsync(model.Repo, model.File, download, _loadCts.Token);      // all files of a split model
 
@@ -293,6 +369,8 @@
 
     void CancelLoad() { _loadCts?.Cancel(); }
 
+    async Task BackToIdleAsync() { await EndWarmUpAsync(); BackToIdle(); }
+
     void BackToIdle()
     {
         _pipeline?.Dispose();
@@ -316,6 +394,7 @@
     async Task AttachAsync()
     {
         if (_pipeline?.Vision is not { } vision) return;
+        await EndWarmUpAsync();      // while a step is recorded, switches are set that everything on the page shares
         using var input = _fileRef.As<HTMLInputElement>(); using var files = input.Files; int count = files?.Length ?? 0;
         for (int i = 0; i < count; i++)
         {

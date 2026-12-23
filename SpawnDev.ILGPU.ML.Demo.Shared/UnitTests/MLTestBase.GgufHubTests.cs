@@ -58,4 +58,64 @@ public abstract partial class MLTestBase
             if (again.Length != size) throw new Exception("the cached model has another size");
         Console.WriteLine($"[GGUFSplit] hub: 3 files, {size} bytes, JS-backed; next tokens = llama.cpp's: '{tok.Decode(next)}'");
     });
+
+    /// <summary>
+    /// What a page says before a download, and what it does after "remove": the needs of a split model come from its header by ranged requests, with nothing stored; an unfinished download counts as stored in part and can be removed;
+    /// after the download the needs are the same, from the stored copy; and after the removal nothing is left.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task ModelNeeds_FromTheHub_BeforeTheDownloadAndAfterRemoving() => await RunTest(async accelerator =>
+    {
+        var js = RequireBrowserRuntime(); using var cache = new OpfsModelCache(js) { CacheDirectoryName = "ilgpu-ml-test-needs", PartBytes = 1 << 20 };
+        if (!await cache.IsAvailableAsync()) throw new UnsupportedTestException("OPFS unavailable in this context");
+        using var hub = new HubModelSource(cache, GetHttpClient()); const string repo = "ggml-org/models-moved", file = "tinyllamas/split/stories15M-q8_0-00002-of-00003.gguf"; const long size = 10517152 + 10381216 + 5773312;
+        await hub.RemoveGgufAsync(repo, file);      // of a run that failed
+        try
+        {
+            var before = await hub.GetFitAsync(repo, file, accelerator);
+            if (before.Needs.FileBytes != size || before.Needs.ExpertBytes != 0 || before.Needs.CanRunInPart || before.Needs.Architecture != "llama") throw new Exception($"{before.Needs}");
+            if (before.Needs.WeightBytes < size * 9 / 10 || before.Needs.WeightBytes > size || before.Needs.LeastDeviceBytes != before.Needs.DeviceBytes) throw new Exception($"weights of a file of {size} bytes: {before.Needs}");
+            if (before.StoredBytes != 0 || before.Stored || before.ToDownload != size || before.Problem != null) throw new Exception($"nothing is stored: {before}");
+            if ((await cache.ListCachedAsync()).Count != 0) throw new Exception("asking stored something");
+            using (var stop = new CancellationTokenSource())
+            {
+                try { await (await hub.OpenGgufAsync(repo, file, new StopAt(stop, 14_000_000), stop.Token)).DisposeAsync(); throw new Exception("the download was not stopped"); } catch (OperationCanceledException) { }
+            }
+            var half = await hub.GetFitAsync(repo, file, accelerator);
+            if (half.Stored || half.StoredBytes < 10517152 || half.StoredBytes >= size || half.ToDownload != size - half.StoredBytes) throw new Exception($"a stopped download: {half}");
+            if (await hub.RemoveGgufAsync(repo, file) != half.StoredBytes || (await cache.ListCachedAsync()).Count != 0) throw new Exception("the stopped download is still there");
+            await (await hub.OpenGgufAsync(repo, file)).DisposeAsync();
+            var after = await hub.GetFitAsync(repo, file, accelerator); if (!after.Stored || after.StoredBytes != size || after.ToDownload != 0 || after.Needs != before.Needs) throw new Exception($"downloaded: {after}");
+            if (await hub.RemoveGgufAsync(repo, file) != size || (await cache.ListCachedAsync()).Count != 0 || await cache.GetCacheSizeAsync() != 0) throw new Exception("something is left of the model");
+        }
+        finally { await cache.ClearAllAsync(); }
+    });
+
+    private sealed class StopAt(CancellationTokenSource stop, long bytes) : IProgress<ModelDownloadProgress> { public void Report(ModelDownloadProgress p) { if (p.BytesReceived >= bytes) stop.Cancel(); } }
+
+    /// <summary>
+    /// The needs of a mixture of experts from its header against a loaded model: the weights on the device, the experts' part as the pool counts it, the share that a given memory holds; and what speaks against a browser.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task ModelNeeds_OfAMixtureOfExperts_MatchTheLoadedModel() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator); var bytes = await GetHttpClient()!.GetByteArrayAsync("test-models/qwen4exp-wide.gguf"); using var file = new MemoryStream(bytes);
+        var needs = ModelNeeds.Of(await GGUFParser.ParseHeaderAsync(file), bytes.Length, 128); if (needs.FileBytes != bytes.Length || !needs.CanRunInPart || needs.Architecture != "qwen4exp" || needs.ContextTokens != 128) throw new Exception($"{needs}");
+        using var _simt = PinSimtGemm();
+        file.Position = 0; using (var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, file, expertCacheBytes: 1 << 28))
+        {
+            var pool = session.Experts!; long all = (long)pool.SlotBytes * pool.Slots;      // every expert has a slot; a slot is rounded up
+            if (pool.Slots != pool.Blocks * pool.Experts) throw new Exception($"{pool.Slots} slots"); if (needs.ExpertBytes > all || needs.ExpertBytes < all * 0.95) throw new Exception($"experts of {needs.ExpertBytes} bytes, the pool has {all}");
+        }
+        if (needs.ExpertShare(needs.DeviceBytes) != 1 || needs.ExpertShare(needs.LeastDeviceBytes - 1) != 0) throw new Exception("the ends of the share");
+        double half = needs.ExpertShare(needs.DeviceBytes - needs.ExpertBytes / 2); if (Math.Abs(half - 0.5) > 1e-3) throw new Exception($"half of the experts: {half}");
+        double least = needs.ExpertShare(needs.LeastDeviceBytes), used = (double)needs.FewestExpertBytes / needs.ExpertBytes; if (Math.Abs(least - used) > 1e-6 || used is <= 0 or > 1) throw new Exception($"the least: {least}, {used}");
+        // a large one, without its file
+        const long GB = 1_000_000_000; var large = new ModelNeeds("qwen4exp", 27_700_000_000, 26 * GB, 23 * GB, 1 * GB, 4096, 700_000_000); BrowserStorageEstimate Room(long left) => new(50 * GB + left, 50 * GB);
+        void Is(string what, BrowserModelFit fit, string? problem) { if (problem == null ? fit.Problem != null : fit.Problem?.Contains(problem) != true) throw new Exception($"{what}: '{fit.Problem}'"); }
+        Is("room and WebGPU", BrowserModelFit.Of(large, 0, false, Room(9 * GB), AcceleratorType.WebGPU), "room for 9.0 GB more, and 27.7 GB");
+        Is("the browser does not say", BrowserModelFit.Of(large, 0, false, Room(BrowserStorageEstimate.ReportedWindowBytes), AcceleratorType.WebGPU), null); Is("no estimate", BrowserModelFit.Of(large, 0, false, null, AcceleratorType.WebGPU), null);
+        Is("most of it is there", BrowserModelFit.Of(large, 20 * GB, false, Room(9 * GB), AcceleratorType.WebGPU), null); Is("stored", BrowserModelFit.Of(large, 27_700_000_000, true, Room(0), AcceleratorType.WebGPU), null);
+        Is("no WebGPU", BrowserModelFit.Of(large, 27_700_000_000, true, null, AcceleratorType.Wasm), "no WebGPU"); Is("a small one without WebGPU", BrowserModelFit.Of(needs, 0, false, null, AcceleratorType.WebGL), null);
+    });
 }
