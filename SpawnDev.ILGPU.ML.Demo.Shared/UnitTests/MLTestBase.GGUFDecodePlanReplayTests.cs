@@ -76,7 +76,7 @@ public partial class MLTestBase
                 var messages = new[] { ("user", "Tell a long story about a ship, its crew, and a storm. Keep going in detail.") };
                 var greedyCfg = new GenerationConfig { MaxNewTokens = 200, Strategy = "greedy" };
 
-                var direct = await pipe.GenerateAsync(messages, config: greedyCfg, ct: cts.Token);
+                pipe.EnableWebGPUDecodeCapture = false; var direct = await pipe.GenerateAsync(messages, config: greedyCfg, ct: cts.Token);
                 pipe.EnableWebGPUDecodeCapture = true;
                 var captured = await pipe.GenerateAsync(messages, config: greedyCfg, ct: cts.Token);
                 if (captured != direct)
@@ -165,7 +165,7 @@ public partial class MLTestBase
                 var messages = new[] { ("user", "Describe a lighthouse in two sentences.") };
                 var cfg = new GenerationConfig { MaxNewTokens = 48, Strategy = "greedy" };
 
-                var direct = await pipe.GenerateAsync(messages, config: cfg, ct: cts.Token);
+                pipe.EnableWebGPUDecodeCapture = false; var direct = await pipe.GenerateAsync(messages, config: cfg, ct: cts.Token);
 
                 pipe.EnableWebGPUDecodeCapture = true;
                 var captured = await pipe.GenerateAsync(messages, config: cfg, ct: cts.Token);

@@ -336,7 +336,8 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     public int LastReusedPrefix { get; private set; }
 
     /// <summary>
-    /// Opt-in WebGPU decode capture/replay: the first single-token decode step captures the decode
+    /// WebGPU decode capture/replay, on by default there since 2026-12-23 (as in the batch decoder; it was opt-in, and a caller
+    /// who did not know the switch decoded several times slower): the first single-token decode step captures the decode
     /// graph as a dispatch plan (plus a one-step probe that discovers every KV-cursor-dependent
     /// param - see <see cref="WebGPUDecodeCapture"/>); every subsequent decode step is a patched
     /// single-interop-crossing replay. Measured: 686ms/tok -> ~21ms/tok on the same 4070 (the
@@ -350,6 +351,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
         set { if (_batch != null) _batch.Decoder.CaptureWebGPU = value; else _enableCapture = value; }
     }
     private bool _enableCapture;
+    private const int FewestTokensToRecordFor = 8;
     private WebGPUDecodeCapture? _decodeCapture;
     /// <summary>Recycled input_ids upload buffer (capacity = maxSeqLen). Avoids per-token Allocate1D.</summary>
     private MemoryBuffer1D<float, Stride1D.Dense>? _inputIdsBuf;
@@ -398,6 +400,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
         _eosId = _tokenizer.EosId;
         _maxSeqLen = maxSeqLen;
         _argmax = new GpuArgMax(accelerator);
+        _enableCapture = accelerator.AcceleratorType == AcceleratorType.WebGPU;
     }
 
     /// <summary>
@@ -582,7 +585,10 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
             // a device draw this step: its settings go up NOW, before the forward is queued (on CUDA/OpenCL a later upload waits for the forward)
             double stagedU = Stage(generated);
             {
-                if (EnableWebGPUDecodeCapture && stepIds.Length == 1)
+                bool one = EnableWebGPUDecodeCapture && stepIds.Length == 1;
+                // the plan was recorded behind other pictures than this context has: its rotary positions are off, record another
+                if (one && _decodeCapture is { } made && !made.Fits(_session)) { await _accelerator.SynchronizeAsync(); made.Dispose(); _decodeCapture = null; }
+                if (one && (_decodeCapture != null || maxNew - step >= FewestTokensToRecordFor && WebGPUDecodeCapture.CanStart(_session)))
                 {
                     // Capture on the first single-token step; patched replay ever after (valid at ANY
                     // pastLen - the patches are affine in the cursor - so it survives across turns and

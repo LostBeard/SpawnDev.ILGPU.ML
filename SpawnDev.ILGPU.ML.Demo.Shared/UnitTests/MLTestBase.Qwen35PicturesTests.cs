@@ -119,6 +119,19 @@ public abstract partial class MLTestBase
                 // the pipeline's own way in, as the page calls it
                 if (name == "note" && !(await pipe.GenerateAsync(question, new GenerationConfig { MaxNewTokens = want.Length }, thinking: false, pictures: new IReadOnlyList<EncodedPicture>?[] { shown })).Contains("2 lemons")) throw new Exception("the pipeline's answer does not have the note's text");
             }
+            if (accelerator.AcceleratorType == AcceleratorType.WebGPU)
+            {
+                // the answers above were decoded by replaying a recorded step, one plan for each arrangement of pictures; what is that worth, and does it change a longer answer?
+                if (pipe.Generator.DecodeCaptureInfo is not { } plan) throw new Exception("no decode plan was recorded for this model");
+                var (prompt, stop) = ChatTemplates.BuildChatPrompt(pipe.Generator.Gguf, pipe.Tokenizer, new[] { ("user", "Write a short story about a lighthouse keeper.") }, thinking: false); var times = new List<double>(); int[]? first = null;
+                foreach (bool replay in new[] { false, true, false, true })
+                {
+                    pipe.EnableWebGPUDecodeCapture = replay; var r = await pipe.Generator.GenerateAsync(prompt, new GenerationConfig { MaxNewTokens = 64 }, stopTokenIds: stop); var s = r.Stats!;
+                    times.Add((s.TotalMs - s.TimeToFirstTokenMs) / Math.Max(1, s.GeneratedTokens - 1)); first ??= r.GeneratedTokenIds;
+                    if (!first.SequenceEqual(r.GeneratedTokenIds)) throw new Exception($"replaying {replay}: another answer: '{pipe.Tokenizer.Decode(r.GeneratedTokenIds)}', at first '{pipe.Tokenizer.Decode(first)}'");
+                }
+                report.Add($"{first!.Length} tokens of text, ms a token: every step run {times[0]:F1} / {times[2]:F1}, replayed {times[1]:F1} / {times[3]:F1} ({plan.Ops} operations)");
+            }
         }
         finally { GgufGenerator.EnablePrefixCache = prefixes; foreach (var p in pictures.Values) p.Dispose(); }
         string line = $"[qwen3.5 pictures] {accelerator.AcceleratorType}: {string.Join("; ", report)}"; Console.WriteLine(line); return line;

@@ -88,6 +88,32 @@ public sealed class WebGPUDecodeCapture : IDisposable
         (_inputRawBuf, _inputRawOfs) = RawOf((IContiguousArrayView)inputBuf.View.BaseView);
     }
 
+    /// <summary>
+    /// Whether a capture can start at the session's cursor. Not at 0 for a model with state besides its K/V rows (short conv, Gated DeltaNet): a first token begins from zeros, no later one does. And not where a picture stands at the
+    /// cursor or behind it: the plan holds the rotary position as the cursor plus a constant.
+    /// </summary>
+    internal static bool CanStart(InferenceSession session)
+    {
+        int at = session.DecodePastLen; bool state = session.ConvStateCache != null || session.RecurrentState != null;
+        return (at > 0 || !state) && session.RotaryShift(at) is int shift && session.RotaryShift(at + 1) == shift;
+    }
+    /// <summary>Tests: runs when all passes of a capture are done and nothing is decided yet; what it throws makes the capture fail there.</summary>
+    internal static Action? BeforeComparing { get; set; }
+    /// <summary>Whether this plan's rotary positions are right at the session's cursor: the pictures before it move them as much as they did where the plan was recorded. Another context, with other pictures or none, needs a plan of
+    /// its own.</summary>
+    internal bool Fits(InferenceSession session) => session.RotaryShift(session.DecodePastLen) == _rotaryShift;
+    private int? _rotaryShift;
+
+    // What a session keeps besides its K/V rows, at one cursor: every run of a step moves it on, so a cursor that runs again needs it put back first.
+    private sealed class StepState : IDisposable
+    {
+        private readonly InferenceSession _of; private readonly ShortConvStateCache.Snapshot? _conv; private readonly RecurrentStateCache.Snapshot? _recurrent;
+        private StepState(InferenceSession of) { _of = of; _conv = of.ConvStateCache?.CreateSnapshot(); _recurrent = of.RecurrentState?.CreateSnapshot(); }
+        public static StepState? Of(InferenceSession session) => session.ConvStateCache == null && session.RecurrentState == null ? null : new StepState(session);
+        public void PutBack() { if (_conv != null) _of.ConvStateCache!.RestoreSnapshot(_conv); if (_recurrent != null) _of.RecurrentState!.RestoreSnapshot(_recurrent); }
+        public void Dispose() { _conv?.Dispose(); _recurrent?.Dispose(); }
+    }
+
     // One observer probe forward: records every stable-slot write (attention + arena int/float).
     private sealed class SlotProbe
     {
@@ -147,13 +173,12 @@ public sealed class WebGPUDecodeCapture : IDisposable
                 + $"({string.Join(", ", dataDispatched)}); decoding directly.");
             return null;
         }
-        // Recurrent state (Gated DeltaNet / PLE conv: RecurrentStateCache): this capture runs one cursor several times to find its patch points and does not
-        // snapshot that state around them, so the plan would be fitted on a state that moved on.
-        if (session.RecurrentState != null)
+        if (session.RecurrentState is { EveryStepIsAlike: false })
         {
-            Console.WriteLine("[capture] decode capture refused: the model keeps recurrent state (Gated DeltaNet / PLE); decoding directly.");
+            Console.WriteLine("[capture] decode capture refused: the model's steps are not alike (sparse attention / PLE); decoding directly.");
             return null;
         }
+        if (!CanStart(session)) throw new InvalidOperationException($"no decode capture at cursor {session.DecodePastLen}: see {nameof(CanStart)}");
 
         int p0 = session.DecodePastLen;
         session.CacheShapeReadbacks = true;
@@ -180,9 +205,9 @@ public sealed class WebGPUDecodeCapture : IDisposable
         var inputDict = new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(inputBuf.View, new[] { 1, 1 }, "input_ids") };
         // Conv-state snapshots live out here so the finally can always release them (see the shift-register
         // note below).
-        var conv = session.ConvStateCache;
-        ShortConvStateCache.Snapshot? convAtP0 = null;   // state that step P0 must see
-        ShortConvStateCache.Snapshot? convAtP1 = null;   // state after the ONE real P0 step
+        StepState? atP0 = null;   // state that step P0 must see
+        StepState? atP1 = null;   // state after the ONE real P0 step
+        WebGPUDispatchPlan? planA = null;
         try
         {
             // Conv-state (LFM2 / short-conv) is a SHIFT REGISTER: every decode step advances it, and unlike the
@@ -190,12 +215,13 @@ public sealed class WebGPUDecodeCapture : IDisposable
             // six probe/warm/capture steps below would leave replay starting from a six-times-corrupted history
             // (LFM2 decoded fluent but WRONG text - 2026-07-16). So each run at a given cursor is preceded by a
             // restore of the state that cursor must see, and capture exits with EXACTLY the one real step (the
-            // Plan A capture pass) applied. Null / no-op for pure-attention models.
-            convAtP0 = conv?.CreateSnapshot();
+            // Plan A capture pass) applied. Null / no-op for pure-attention models. The same holds for the recurrent
+            // state of Gated DeltaNet blocks (Qwen3.5 / Qwen3-Next): a shift register and an accumulated state.
+            atP0 = StepState.Of(session);
 
-            async Task<Dictionary<string, Tensor>> StepAt(int p, bool suppress, ShortConvStateCache.Snapshot? restore = null)
+            async Task<Dictionary<string, Tensor>> StepAt(int p, bool suppress, StepState? restore = null)
             {
-                if (restore != null) conv!.RestoreSnapshot(restore);
+                restore?.PutBack();
                 session.SetGGUFDecodePastLen(p);
                 if (suppress) GraphExecutor.SuppressDrains = true;
                 try { return await session.RunDecodeStepAsync(inputDict); }
@@ -204,9 +230,9 @@ public sealed class WebGPUDecodeCapture : IDisposable
 
             // ── Plan A at P0: warm A (observer probe) + warm B (suppressed) + capture (snapshots on) ──
             var probeA = new SlotProbe(); probeA.Attach();
-            await StepAt(p0, false); await acc.SynchronizeAsync();               // state entering == convAtP0
+            await StepAt(p0, false); await acc.SynchronizeAsync();               // state entering == atP0
             SlotProbe.Detach();
-            await StepAt(p0, true, convAtP0); await acc.SynchronizeAsync();
+            await StepAt(p0, true, atP0); await acc.SynchronizeAsync();
 
             // Last-position logits view of a step's outputs + the argmax fold: recorded INTO the
             // plan as its final dispatch (constant params - the logits tensor is stable, vocab
@@ -225,8 +251,8 @@ public sealed class WebGPUDecodeCapture : IDisposable
             // INTO the plan, so every replay would reset the conv state to this snapshot and the history would
             // never advance (LFM2 collapses to "the the the the" - measured 2026-07-16). The plan must contain
             // ONLY the step's own commands.
-            if (conv != null && convAtP0 != null) { conv.RestoreSnapshot(convAtP0); await acc.SynchronizeAsync(); }
-            var planA = webGpu.BeginDispatchCapture();
+            if (atP0 != null) { atP0.PutBack(); await acc.SynchronizeAsync(); }
+            planA = webGpu.BeginDispatchCapture();
             planA.CaptureScalarSnapshots = true;
             try
             {
@@ -235,20 +261,20 @@ public sealed class WebGPUDecodeCapture : IDisposable
                 capOut = await StepAt(p0, true);
                 if (argmax != null) { var (lv, vc) = LastLogits(capOut); argmax.DispatchPartials(lv, vc); }
             }
-            catch { webGpu.EndDispatchCapture().Dispose(); throw; }
+            catch { webGpu.EndDispatchCapture(); throw; }   // planA: disposed below
             webGpu.EndDispatchCapture();
             await acc.SynchronizeAsync();
-            convAtP1 = conv?.CreateSnapshot();   // == state after exactly one step at P0
+            atP1 = StepState.Of(session);   // == state after exactly one step at P0
 
             // ── Plan B at P0+1 (value probe only - discarded after the diff) ──
             var probeB = new SlotProbe(); probeB.Attach();
-            await StepAt(p0 + 1, false); await acc.SynchronizeAsync();          // state entering == convAtP1
+            await StepAt(p0 + 1, false); await acc.SynchronizeAsync();          // state entering == atP1
             SlotProbe.Detach();
-            await StepAt(p0 + 1, true, convAtP1); await acc.SynchronizeAsync();
+            await StepAt(p0 + 1, true, atP1); await acc.SynchronizeAsync();
 
             // Same rule as Plan A: restore before recording starts, so Plan A and Plan B stay structurally
             // identical (the parity check below) and neither bakes a restore into the plan.
-            if (conv != null && convAtP1 != null) { conv.RestoreSnapshot(convAtP1); await acc.SynchronizeAsync(); }
+            if (atP1 != null) { atP1.PutBack(); await acc.SynchronizeAsync(); }
             var planB = webGpu.BeginDispatchCapture();
             planB.CaptureScalarSnapshots = true;
             try
@@ -265,6 +291,7 @@ public sealed class WebGPUDecodeCapture : IDisposable
             List<SlotPatch> slotPatches;
             using (planB)
             {
+                BeforeComparing?.Invoke();
                 // Structural parity - a mismatch means the two captures took different graph paths
                 // and NO diff is trustworthy. Fail loud.
                 if (planA.DispatchCount != planB.DispatchCount
@@ -377,21 +404,21 @@ public sealed class WebGPUDecodeCapture : IDisposable
             // consistent with the FIRST PatchAndReplay being at pastLen P0+1, which rewrites all of
             // them anyway. Cursor: leave at P0+1 (the capture pass consumed the real token at P0).
             //
-            // Conv-state is NOT self-correcting the way those are: it is a shift register, so the P0+1 probes
-            // advanced it past the real cursor. Put back the post-P0 state so the first replay (at P0+1) reads
-            // the true history - otherwise LFM2 decodes fluent but wrong text (2026-07-16).
-            if (conv != null && convAtP1 != null) conv.RestoreSnapshot(convAtP1);
+            // Conv and recurrent state are NOT self-correcting the way those are: the P0+1 probes advanced them past the
+            // real cursor. The step below starts from the P0 state again and leaves the post-P0 one, so the first replay
+            // (at P0+1) reads the true history - otherwise LFM2 decodes fluent but wrong text (2026-07-16).
             // 🔴 THE CAPTURE PASS'S OUTPUTS ARE NOT THIS STEP'S ANSWER ANY MORE. Plan B's passes ran at P0+1 (this token fed again) into the same pinned
             // buffers, so capOut now holds THEIR logits: what the model predicts after seeing the token twice. The generator took the capture step's token from
             // them, so every first answer after a load was decoded from a wrong second token (SmolLM2: "1" again, then "1111..."; Qwen2.5 survived by luck: its
             // repeated token predicted the same next word). MEASURED 2026-11-01: max |logit difference| from the direct step 8.9 (SmolLM2), 12.9 (Qwen2.5).
             // Re-run this step from the state it must see (conv-state: the P0 snapshot; it leaves the post-P0 state, as above) for the caller's answer.
-            var stepOut = await StepAt(p0, false, convAtP0);
+            var stepOut = await StepAt(p0, false, atP0);
             await acc.SynchronizeAsync();
             session.SetGGUFDecodePastLen(p0 + 1);
             var cap = new WebGPUDecodeCapture(acc, session, planA, inputBuf, inputDict, capOut, p0,
                 scalarPatches, copyPatches, slotPatches);
             cap._stepOutputs = stepOut;
+            cap._rotaryShift = session.RotaryShift(p0);
             cap._arena = arena;
             cap._poolPins = poolPins;
             arenaHandedOff = true;
@@ -401,11 +428,6 @@ public sealed class WebGPUDecodeCapture : IDisposable
             cap._lastLogitsView = lastView;
             return cap;
         }
-        catch
-        {
-            inputBuf.Dispose();
-            throw;
-        }
         finally
         {
             CaptureParamArena.EndCaptureScope();
@@ -413,7 +435,11 @@ public sealed class WebGPUDecodeCapture : IDisposable
             // DRAIN FIRST: the warm/probe passes' dispatches read these slots.
             if (!arenaHandedOff)
             {
+                // And the caller decodes this step directly: from the cursor and the state it had before the passes above moved them on. (Until 2026-12-23 they stayed where the passes left them, two tokens further.)
+                try { session.SetGGUFDecodePastLen(p0); atP0?.PutBack(); } catch { }
                 try { await acc.SynchronizeAsync(); } catch { }
+                try { planA?.Dispose(); } catch { }
+                try { inputBuf.Dispose(); } catch { }
                 try { arena.Dispose(); } catch { }
                 poolPins.Dispose();
             }
@@ -425,8 +451,8 @@ public sealed class WebGPUDecodeCapture : IDisposable
             GraphExecutor.ShapeInterpElideDispatch = prevElide;
             GraphExecutor.ShapeInterpValidate = prevValidate;
             WebGPUBackend.EnableBindGroupCaching = prevBgCache;
-            convAtP0?.Dispose();
-            convAtP1?.Dispose();
+            atP0?.Dispose();
+            atP1?.Dispose();
         }
     }
 
@@ -463,7 +489,7 @@ public sealed class WebGPUDecodeCapture : IDisposable
         var t3 = System.Diagnostics.Stopwatch.GetTimestamp();
         LastReplayMs = System.Diagnostics.Stopwatch.GetElapsedTime(t1, t2).TotalMilliseconds;
         LastSyncMs = System.Diagnostics.Stopwatch.GetElapsedTime(t2, t3).TotalMilliseconds;
-        _session.SetGGUFDecodePastLen(pastLen + 1);
+        _session.DecodeStepReplayed(pastLen);
         return _outputs;
     }
 
@@ -483,7 +509,7 @@ public sealed class WebGPUDecodeCapture : IDisposable
         var t3 = System.Diagnostics.Stopwatch.GetTimestamp();
         LastReplayMs = System.Diagnostics.Stopwatch.GetElapsedTime(t1, t2).TotalMilliseconds;
         LastSyncMs = System.Diagnostics.Stopwatch.GetElapsedTime(t2, t3).TotalMilliseconds;
-        _session.SetGGUFDecodePastLen(pastLen + 1);
+        _session.DecodeStepReplayed(pastLen);
         return token;
     }
 
@@ -519,7 +545,7 @@ public sealed class WebGPUDecodeCapture : IDisposable
         var t3 = System.Diagnostics.Stopwatch.GetTimestamp();
         LastReplayMs = System.Diagnostics.Stopwatch.GetElapsedTime(t1, t2).TotalMilliseconds;
         LastSyncMs = System.Diagnostics.Stopwatch.GetElapsedTime(t2, t3).TotalMilliseconds;
-        _session.SetGGUFDecodePastLen(pastLen + 1);
+        _session.DecodeStepReplayed(pastLen);
         return logits;
     }
 
@@ -534,7 +560,7 @@ public sealed class WebGPUDecodeCapture : IDisposable
         await _plan.ReplayAsync();
         LastReplayMs = System.Diagnostics.Stopwatch.GetElapsedTime(t1, System.Diagnostics.Stopwatch.GetTimestamp()).TotalMilliseconds;
         LastSyncMs = 0;
-        _session.SetGGUFDecodePastLen(pastLen + 1);
+        _session.DecodeStepReplayed(pastLen);
         return _lastLogitsView;
     }
 

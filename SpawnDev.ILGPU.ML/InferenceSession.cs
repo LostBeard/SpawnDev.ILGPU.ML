@@ -3623,6 +3623,17 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         DecodePastLen = p;
     }
 
+    /// <summary>A recorded command plan ran the decode step at <paramref name="pastLen"/> (<see cref="WebGPUDecodeCapture"/>): the cursor and the states that describe one cursor only go on by a token. The states' operators do not run
+    /// in a replay; left behind, the next chat turn could not go on from them and read its whole prompt again.</summary>
+    internal void DecodeStepReplayed(int pastLen)
+    {
+        SetGGUFDecodePastLen(pastLen + 1);
+        _convStateCache?.MovedTo(pastLen + 1); _recurrentState?.MovedTo(pastLen + 1);
+    }
+
+    /// <summary>What the pictures in the context add to the index of the token at <paramref name="at"/> to give its rotary position; 0 without pictures, null inside one.</summary>
+    internal int? RotaryShift(int at) => _registry.Pictures is { Pictures.Count: > 0 } p ? p.Shift(at, 1) : 0;
+
     /// <summary>Detach the KV-cache: clears the session's reference and resets the cursor. Call before
     /// disposing the cache so the session never holds a dangling reference to freed GPU buffers.</summary>
     public void DisableGGUFDecode() { _decodeCache = null; DecodePastLen = 0; _convStateCache?.Dispose(); _convStateCache = null; _recurrentState?.Dispose(); _recurrentState = null; _mtp?.Close(); }
