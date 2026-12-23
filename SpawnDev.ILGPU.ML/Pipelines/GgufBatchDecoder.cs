@@ -1000,7 +1000,11 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     }
 
     // every kernel of one forward (no sync): the embedding gather through the candidate kernels. Decode steps on WebGPU are captured from here and replayed.
-    private (FV Logits, FV Cand, int OutRows) EncodeForward(IV idBuf, int R, bool decode, float temperature, int p, bool dev = false, bool allRows = false)
+    private (FV Logits, FV Cand, int OutRows) EncodeForward(IV idBuf, int R, bool decode, float temperature, int p, bool dev = false, bool allRows = false) =>
+        EncodeForwardAsync(idBuf, R, decode, temperature, p, dev, allRows, default).GetAwaiter().GetResult();      // without a token to look at it never waits: complete when it returns
+
+    // as above; a prompt that can be cancelled waits for the device now and then (PromptLayerAsync)
+    private async ValueTask<(FV Logits, FV Cand, int OutRows)> EncodeForwardAsync(IV idBuf, int R, bool decode, float temperature, int p, bool dev, bool allRows, CancellationToken ct)
     {
         int C = Hidden, kvC = KvHeads * HeadDim;
         var seqView = _seqBuf!.View;
@@ -1197,7 +1201,11 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
             AddNorm(hid2, proj, hid, hn, _vecs[l + 1 < Layers ? $"blk.{l + 1}.attn_norm.weight" : "output_norm.weight"].View, R, C); Prof("add+rms");
             // a prefill submits each layer on its own (WebGPU): one submission is then at most one layer of one PrefillChunk, whatever the model's size (SpawnDev.AI
             // lost the device on qwen3:4b with a prefill encoded as one command buffer, 2026-11-01). A decode step is untouched (its captured plan replays it).
-            if (!decode) (_acc as SpawnDev.ILGPU.WebGPU.WebGPUAccelerator)?.FlushPendingCommands();
+            if (!decode)
+            {
+                (_acc as SpawnDev.ILGPU.WebGPU.WebGPUAccelerator)?.FlushPendingCommands();
+                if (ct.CanBeCanceled) await PromptLayerAsync(R, p, l, ct).ConfigureAwait(false);
+            }
         }
         // the LM head on the output norm's rows: every row when decoding (or verifying: VerifyAsync), the last row of a prefill
         int outRows = decode || allRows ? R : 1;
@@ -1296,7 +1304,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         FV logits, cand; int outRows;
         if (decode && CaptureActive) (logits, cand, outRows) = await CapturedStepAsync(idBuf, R, temperature, p, dev).ConfigureAwait(false);
         else if (decode && CaptureCudaActive) (logits, cand, outRows) = CudaCapturedStep(idBuf, R, temperature, p, dev);
-        else (logits, cand, outRows) = EncodeForward(idBuf, R, decode, temperature, p, dev, allRows);
+        else (logits, cand, outRows) = await EncodeForwardAsync(idBuf, R, decode, temperature, p, dev, allRows, decode ? default : ct).ConfigureAwait(false);
         long t2 = System.Diagnostics.Stopwatch.GetTimestamp();
         _lastP = p;
         Position += decode ? 1 : R;
@@ -1326,10 +1334,12 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     /// with the last <see cref="GenerateAsync"/>'s prompt and sequence 0's tokens, and run only the rest (a chat's next turn re-sends the whole conversation:
     /// only the new part costs a prefill). At least the prompt's last token always runs (its logits start the answer). <see cref="LastReusedPrefix"/> says
     /// how many rows were kept.
+    /// <para>Cancelled, it stops within about <see cref="MostAheadMs"/> or one layer of a chunk, whichever is longer, and the cache keeps the chunks that were complete: the same prompt goes on from there.</para>
     /// </summary>
     public async Task PrefillAsync(int[] promptIds, float temperature, bool reusePrefix, CancellationToken ct = default)
     {
         if (promptIds.Length == 0) throw new ArgumentException("an empty prompt");
+        ct.ThrowIfCancellationRequested();                                       // before anything changes: the cache still holds what it held
         int keep = 0;
         if (reusePrefix && _cacheIds != null)
         {
@@ -1341,12 +1351,47 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         Position = keep; Batch = 1; DecodeTimings = default; RowReads = 0; KernelTimes.Clear(); _drawPos = -1;
         // in chunks of at most PrefillChunk rows: a chunk is a prefill at the next position (causal over the cache rows before it, as a reused prefix is), so the
         // result is the same; it bounds the row buffers (one submission's work is bounded by the per-layer submit in EncodeForward)
-        int chunk = Math.Max(1, PrefillChunk);
-        for (int at = keep; at < promptIds.Length; at += chunk)
+        int chunk = Math.Max(1, PrefillChunk), at = keep;
+        _promptWork = 0; _promptClock = System.Diagnostics.Stopwatch.GetTimestamp();
+        try
         {
-            int n = Math.Min(chunk, promptIds.Length - at);
-            await ForwardAsync(promptIds[at..(at + n)], null, decode: false, temperature, readBack: false, ct).ConfigureAwait(false);
+            for (; at < promptIds.Length; at += chunk)
+            {
+                ct.ThrowIfCancellationRequested();
+                int n = Math.Min(chunk, promptIds.Length - at);
+                await ForwardAsync(promptIds[at..(at + n)], null, decode: false, temperature, readBack: false, ct).ConfigureAwait(false);
+            }
         }
+        catch (OperationCanceledException)
+        {
+            // the rows before this chunk are queued whole, and what is queued runs; a chunk that stopped between two layers may have written its rows in some layers only
+            if (at > 0) _cacheIds = promptIds[..at];
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// A prompt that can be cancelled is queued at most about this many ms ahead of the device (by what a row took in a layer up to the last wait), at least one layer. Everything used to be queued at
+    /// once, so a cancelled request was only noticed when the whole prompt had been read: 823 s for 12,320 tokens on an Intel HD 620, and the next request waited for it.
+    /// </summary>
+    internal double MostAheadMs { get; set; } = 500;
+    internal int PromptWaits { get; private set; }                               // waits for the device within prompts
+    internal Action<int, int>? PromptLayerQueued;                                // tests: (first position of the chunk, layer), a prompt that can be cancelled
+    private double _msPerRowLayer, _promptWork;                                  // what one row took in one layer (0: not known yet); the rows times layers queued since the last wait
+    private long _promptClock;                                                   // when that was
+
+    private async ValueTask PromptLayerAsync(int rows, int position, int layer, CancellationToken ct)
+    {
+        PromptLayerQueued?.Invoke(position, layer);
+        _promptWork += rows;
+        if (_msPerRowLayer == 0 || _promptWork * _msPerRowLayer >= MostAheadMs)
+        {
+            await _acc.SynchronizeAsync().ConfigureAwait(false);
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            _msPerRowLayer = Math.Max(1e-9, (now - _promptClock) * 1000.0 / System.Diagnostics.Stopwatch.Frequency / _promptWork);
+            _promptClock = now; _promptWork = 0; PromptWaits++;
+        }
+        if (layer + 1 < Layers) ct.ThrowIfCancellationRequested();              // behind the last layer the chunk is complete: PrefillAsync looks, and keeps it
     }
 
     /// <summary>
