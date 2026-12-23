@@ -31,13 +31,14 @@ public class SoftmaxKernel : IDisposable
         ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>,
-        int, int>?
+        int>?
         _softmaxApplyKernel;
 
     // Persistent temp buffers (reused across calls, resized as needed)
     private MemoryBuffer1D<float, Stride1D.Dense>? _rowMaxesBuf;
     private MemoryBuffer1D<float, Stride1D.Dense>? _rowSumsBuf;
-    private int _rowStatsCapacity;
+    // Outgrown ones, kept until Dispose: a graph recorded at a smaller shape binds the buffers of its time and reads them at every replay.
+    private readonly List<MemoryBuffer1D<float, Stride1D.Dense>> _retired = new();
 
     public SoftmaxKernel(Accelerator accelerator) => _accelerator = accelerator;
 
@@ -52,7 +53,8 @@ public class SoftmaxKernel : IDisposable
     {
         _rowMaxesBuf?.Dispose(); _rowMaxesBuf = null;
         _rowSumsBuf?.Dispose(); _rowSumsBuf = null;
-        _rowStatsCapacity = 0;
+        foreach (var b in _retired) b.Dispose();
+        _retired.Clear();
     }
 
     /// <summary>
@@ -96,20 +98,16 @@ public class SoftmaxKernel : IDisposable
         ArrayView1D<float, Stride1D.Dense> data,
         ArrayView1D<float, Stride1D.Dense> rowMaxes,
         ArrayView1D<float, Stride1D.Dense> rowSums,
-        int cols, int rowOffset)
+        int cols)
     {
-        int localRow = idx / cols;
-        int globalRow = localRow + rowOffset;
-        data[idx] = MathF.Exp(data[idx] - rowMaxes[globalRow]) / rowSums[globalRow];
+        int row = idx / cols;
+        data[idx] = MathF.Exp(data[idx] - rowMaxes[row]) / rowSums[row];
     }
 
     /// <summary>
     /// In-place row-wise softmax. data: [rows, cols] flat.
     /// Uses internal temp buffer for row sums.
     /// </summary>
-    // WebGPU 1D dispatch limit: 65535 workgroups × 64 threads = 4,194,240 elements
-    private const int MAX_DISPATCH = 65535 * 64;
-
     public void Forward(
         ArrayView1D<float, Stride1D.Dense> data,
         int rows, int cols)
@@ -118,27 +116,20 @@ public class SoftmaxKernel : IDisposable
         EnsureLoaded(accelerator);
 
         // Reuse persistent temp buffers (don't allocate+dispose per call — GPU is async)
-        if (_rowSumsBuf == null || _rowStatsCapacity < rows)
+        if (_rowSumsBuf == null || _rowSumsBuf.Length < rows)
         {
-            _rowMaxesBuf?.Dispose();
-            _rowSumsBuf?.Dispose();
-            _rowMaxesBuf = accelerator.Allocate1D<float>(rows);
-            _rowSumsBuf = accelerator.Allocate1D<float>(rows);
-            _rowStatsCapacity = rows;
+            if (_rowMaxesBuf != null) _retired.Add(_rowMaxesBuf);
+            if (_rowSumsBuf != null) _retired.Add(_rowSumsBuf);
+            long capacity = Math.Max(rows, 2 * (_rowSumsBuf?.Length ?? 0));      // at least doubled: all replaced ones together are smaller than the one in use
+            _rowMaxesBuf = accelerator.Allocate1D<float>(capacity);
+            _rowSumsBuf = accelerator.Allocate1D<float>(capacity);
         }
 
         // Pass 1: one thread per row — compute max and sum(exp) without modifying data
-        _softmaxStatsKernel!(rows, data, _rowMaxesBuf.View, _rowSumsBuf.View, cols);
+        _softmaxStatsKernel!(rows, data, _rowMaxesBuf!.View, _rowSumsBuf.View, cols);
 
         // Pass 2: one thread per element — compute exp(x-max)/sum in-place
-        int rowsPerBatch = MAX_DISPATCH / cols;
-        if (rowsPerBatch < 1) rowsPerBatch = 1;
-        for (int rowStart = 0; rowStart < rows; rowStart += rowsPerBatch)
-        {
-            int batchRows = Math.Min(rowsPerBatch, rows - rowStart);
-            int count = batchRows * cols;
-            _softmaxApplyKernel!(count, data.SubView(rowStart * cols, count), _rowMaxesBuf.View, _rowSumsBuf.View, cols, rowStart);
-        }
+        _softmaxApplyKernel!(rows * cols, data, _rowMaxesBuf.View, _rowSumsBuf.View, cols);
     }
 
     private void EnsureLoaded(Accelerator accelerator)
@@ -153,7 +144,7 @@ public class SoftmaxKernel : IDisposable
             ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>,
-            int, int>(SoftmaxApplyImpl);
+            int>(SoftmaxApplyImpl);
     }
 
     public async Task DiagnosticAsync()
