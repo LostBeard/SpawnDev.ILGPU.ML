@@ -94,7 +94,7 @@ if (args.Length >= 3 && args[0] == "BPECHECK")
     return bad == 0 ? 0 : 1;
 }
 
-// Greedy answers about pictures against llama.cpp's (tools/qwen4exp-ref/picture_llama.py): GGUFPICTURE <model.gguf> <pictures.json> CUDA <kv: f32|bf16> mmproj=<file> [drafts] [cache=<MB>] [dump=<folder>: the first token's logits, and the prompt's experts, int16 [tokens, blocks, top k]] [encode=<width>x<height>: only a made-up picture of that size through the tower, beside the loaded model] [rows: the pictures' rows from <name>.rows.npy, llama.cpp's own (vision_llama.py --ppm)]
+// Greedy answers about pictures against llama.cpp's (tools/qwen4exp-ref/picture_llama.py): GGUFPICTURE <model.gguf> <pictures.json> CUDA <kv: f32|bf16> mmproj=<file> [drafts: with them, then without and with them in turns] [cache=<MB>] [dump=<folder>: the first token's logits, and the prompt's experts, int16 [tokens, blocks, top k]] [encode=<width>x<height>: only a made-up picture of that size through the tower, beside the loaded model] [rows: the pictures' rows from <name>.rows.npy, llama.cpp's own (vision_llama.py --ppm)]
 if (args.Length >= 6 && args[0] == "GGUFPICTURE")
 {
     using var ctx = MLContext.Create().ToContext(); using var acc = ctx.CreateCudaAccelerator(0); var clock = System.Diagnostics.Stopwatch.StartNew();
@@ -102,7 +102,7 @@ if (args.Length >= 6 && args[0] == "GGUFPICTURE")
     using var tower = File.OpenRead(mmproj); var file = SpawnDev.ILGPU.ML.GGUF.GGUFSplitStream.OpenFile(args[1]);
     using var gen = await SpawnDev.ILGPU.ML.Pipelines.GgufGenerator.CreateAsync(acc, file, 2048, ownsStream: true, expertCacheBytes: cache, drafts: args.Contains("drafts"), mmproj: tower);
     var tok = SpawnDev.ILGPU.ML.Preprocessing.SentencePieceTokenizer.FromGGUF(gen.Gguf)!; acc.TryGetFreeMemory(out long free);
-    Console.WriteLine($"# {acc.Name}, load {clock.Elapsed.TotalSeconds:F1} s, {free >> 20} MB free on the card"); string folder = Path.GetDirectoryName(args[2])!; var seen = new Dictionary<string, SpawnDev.ILGPU.ML.Pipelines.EncodedPicture>(); int same = 0, all = 0;
+    Console.WriteLine($"# {acc.Name}, load {clock.Elapsed.TotalSeconds:F1} s, {free >> 20} MB free on the card"); string folder = Path.GetDirectoryName(args[2])!; var seen = new Dictionary<string, SpawnDev.ILGPU.ML.Pipelines.EncodedPicture>(); int same = 0, all = 0, drafted = 0;
     if (args.FirstOrDefault(a => a.StartsWith("encode=")) is string largest)
     {
         int[] side = largest[7..].Split('x').Select(int.Parse).ToArray(); var rgb = new byte[3 * side[0] * side[1]]; var (fw, fh) = gen.Vision!.FitSize(side[0], side[1]);
@@ -164,11 +164,23 @@ if (args.Length >= 6 && args[0] == "GGUFPICTURE")
         while (n < got.Length && n < want.Length && got[n] == want[n]) n++;
         int stop = want.Length > got.Length && n == got.Length ? want.Length - n : 0;       // llama.cpp's list ends with the token that ends the turn
         bool equal = n == want.Length || stop == 1; if (equal) same++; all++;
-        Console.WriteLine($"{c.GetProperty("name").GetString()}:{sizes} prompt {prompt.Length - shown.Count + shown.Sum(p => p.Tokens)} tokens (llama.cpp {c.GetProperty("prompt_tokens").GetInt32()}), first token {r.Stats?.TimeToFirstTokenMs:F0} ms; "
+        Console.WriteLine($"{c.GetProperty("name").GetString()}:{sizes} prompt {prompt.Length - shown.Count + shown.Sum(p => p.Tokens)} tokens (llama.cpp {c.GetProperty("prompt_tokens").GetInt32()}), first token {r.Stats?.TimeToFirstTokenMs:F0} ms, then {(r.Stats is { GeneratedTokens: > 1 } st ? st.DecodeMs / (st.GeneratedTokens - 1) : 0):F1} ms a token{(gen.LastDrafts is { } made ? $" ({made.Steps} steps, {made.Right} of {made.Drafted} drafts right)" : "")}; "
             + (equal ? $"all {want.Length} tokens equal" : $"equal up to token {n} of {want.Length}, where llama.cpp's lead was {(n < lead.Length ? lead[n] : 0):F3}") + $"\n   ours: {JsonSerializer.Serialize(r.Text)}");
         if (!equal) Console.WriteLine($"   llama.cpp: {JsonSerializer.Serialize(c.GetProperty("text").GetString())}");
+        if (args.Contains("drafts"))      // the same answer without drafts and with them, in turns: every token has to be the same
+        {
+            var ms = new Dictionary<bool, List<double>> { [false] = new(), [true] = new() }; (int Steps, int Drafted, int Right) counts = default;
+            foreach (bool on in new[] { false, true, false, true })
+            {
+                gen.UseDrafts = on; var again = await gen.GenerateAsync(prompt, new() { MaxNewTokens = want.Length }, stopTokenIds: tok.Encode("<|im_end|>") is { Length: 1 } e ? e : null, pictures: shown);
+                if (!again.GeneratedTokenIds.SequenceEqual(got)) { drafted++; Console.WriteLine($"   DIFFERENT with drafts {on}: {JsonSerializer.Serialize(again.Text)}"); }
+                if (again.Stats is { GeneratedTokens: > 1 } t) ms[on].Add(t.DecodeMs / (t.GeneratedTokens - 1)); if (on && gen.LastDrafts is { } l) counts = l;
+            }
+            gen.UseDrafts = true; Console.WriteLine($"   drafts off / on: {string.Join(", ", ms[false].Select(m => $"{m:F1}"))} / {string.Join(", ", ms[true].Select(m => $"{m:F1}"))} ms a token; {got.Length} tokens in {counts.Steps} steps, {counts.Right} of {counts.Drafted} drafts right");
+        }
     }
     foreach (var p in seen.Values) p.Dispose();
+    if (drafted > 0) { Console.WriteLine($"DRAFTS CHANGED {drafted} ANSWERS"); return 1; }
     if (fp32 != null) { gen.Session.DisableGGUFDecode(); return 0; }
     Console.WriteLine($"TOTAL: {same} of {all} answers the same"); return 0;
 }

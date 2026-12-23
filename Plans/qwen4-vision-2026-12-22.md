@@ -72,7 +72,10 @@ Test: `Qwen35Pictures_AnswersAsLlamaCpp` (HeavyModel; picture tokens numbered on
 The page: AI Chat, "Qwen3.5 0.8B with pictures". Files are decoded by the browser, at most 1,024 pixels on the long side, and go from the canvas to the GPU. `tools/drive-ai-chat-page.cs -- <url> 3` holds a conversation about two pictures.
 In Chrome on the RTX 2060: a 640 x 400 picture 0.24 s (the first 3.3 s, kernels compile), text about 50 ms a token; the decode runs without capture there (recurrent state).
 
-Open: drafts with pictures on the full model; a large picture's time; decode capture for `qwen35` on WebGPU; video.
+Drafts with pictures on the full Qwen4 (GGUFPICTURE ... bf16 drafts: off and on in turns, two rounds): the same tokens in every run, 110 of 122 drafts right, 47.8 -> 43.3 ms a token over the five answers. The note, 13 tokens
+with 5 of 15 drafts wrong, is slower with them (47 -> 56 ms); the other four are 10 to 14 % faster.
+
+Open: a large picture's time; decode capture for `qwen35` on WebGPU; video.
 
 ## The vision tower (`clip.projector_type = qwen3vl_merger`, `tools/mtmd/models/qwen3vl.cpp`)
 
