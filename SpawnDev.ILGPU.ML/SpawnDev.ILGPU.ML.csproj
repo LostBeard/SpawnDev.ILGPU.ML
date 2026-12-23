@@ -57,6 +57,7 @@
 
 	<ItemGroup>
 		<EmbeddedResource Include="Data\imagenet_classes.txt" />
+		<EmbeddedResource Include="Data\experts-*.u8" LogicalName="%(Filename)%(Extension)" />
 		<!-- StoppableReplay.cs, until SpawnDev.ILGPU 5.4.97 has it -->
 		<EmbeddedResource Include="..\tools\browser-probes\stoppable_plan.js" LogicalName="stoppable_plan.js" />
 	</ItemGroup>

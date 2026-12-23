@@ -10,26 +10,23 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// (6 GB): LRU 83.7% hits, the most used experts of the first half pinned 80.2%, this 85.6%, the best possible without prefetch 93.0%. One pool for
 /// every block beat an even split between blocks, so a pool has as few PARTS as it can: a part is a run of slots that only its own blocks use, for slots of another size or in another
 /// device buffer (<see cref="ExpertStore.Divide"/>). The count survives an eviction, so an expert that comes back is not treated as new.
-/// <para>Since 2026-12-23 there are two counts: that one forgets what a conversation is about within a page, so a slow one with a half-life of <c>slowHalfLife</c> tokens stands beside it, scaled so that an expert in steady use
-/// has the same in both. An expert's worth is fast + slowWeight * slow. SIMULATED on the same trace at 5,660 slots, tokens 500 to 1,400: 9.0 blocks a token with a missing expert instead of 10.0, 11.2 uploads instead of 12.7; back
-/// on the topic after 179 tokens of another text 14.7 instead of 17.3; in that other text 17.3 instead of 16.8. The slow count can be kept for the next visit (<see cref="SlowCounts"/>).</para>
+/// <para>Tried and left out (simulated on eight texts, 12-23): a second count with a half-life of 128 to 1,024 tokens beside this one. 3 to 5 % fewer blocks with a missing expert within a text, 1 to 4 % more in a talk that changes topic every 300 tokens.</para>
 /// </remarks>
 internal sealed class ExpertSlotPolicy
 {
     private readonly int _blocks, _experts;
-    private readonly double _halfLife, _slowLife, _slowWeight;
-    // each (block, expert)'s decayed use counts, as of token _from: a use at token t adds 2^((t - _from) / half-life), so nothing has to be aged
-    private readonly double[] _fast, _slow;
-    private long _from;
+    private readonly double _halfLife;
+    // log2 of each (block, expert)'s decayed use count, measured from token 0: a use at token t adds 2^(t / halfLife), so nothing has to be aged
+    private readonly double[] _priority;
     private readonly int[] _slotOf;                 // (block, expert) -> slot, -1 = not on the device; written by Place only
     private readonly bool[] _hasMoved;
     private readonly List<int> _moved = new();      // the (block, expert)s that came or went since TakeMoved
     private readonly int[] _keyOf;                  // slot -> (block, expert), -1 = free
-    private readonly double[] _slotFast, _slotSlow; // both counts by slot, times the block's cost (the eviction scan reads only these); _slotFast is +infinity while a step needs the slot
-    private readonly double[] _cost;                // by block: what an upload costs, 1 = the cheapest block's
+    private readonly double[] _slotPriority;        // _priority by slot, plus the block's Dearness (the eviction scan reads this one array); +infinity while a step needs the slot
+    private readonly double[] _dearness;            // by block
     private int _walkBlock = -1;                    // the block a prompt is in (AdmitPrompt .. EndPrompt): its experts keep their slots, and evictions follow the walk through the blocks, see WalkOrder
     private bool _walkAgain;                        // another pass over all blocks follows this one
-    private double _walkEnd, _walkSlow;             // the clock (in half-lives) at the end of this pass, and what a slow count is worth then
+    private double _walkEnd;                        // the clock (in half-lives) at the end of this pass
     private readonly int[] _partOf;                 // block -> part
     private readonly int[] _firstSlot;              // part -> its first slot; one more at the end
     private readonly Stack<int>[] _free;            // by part
@@ -44,34 +41,33 @@ internal sealed class ExpertSlotPolicy
     public long Hits { get; private set; }
     public long Misses { get; private set; }
 
-    public ExpertSlotPolicy(int blocks, int experts, int slots, double halfLifeTokens = 32, double slowHalfLife = SlowHalfLife, double slowWeight = SlowWeight)
-        : this(experts, new int[Math.Max(blocks, 0)], new[] { (int)Math.Min(slots, (long)blocks * experts) }, halfLifeTokens, slowHalfLife, slowWeight)
+    public ExpertSlotPolicy(int blocks, int experts, int slots, double halfLifeTokens = 32) : this(experts, new int[Math.Max(blocks, 0)], new[] { (int)Math.Min(slots, (long)blocks * experts) }, halfLifeTokens)
     {
     }
 
     /// <summary>A pool in parts: block b uses only the <paramref name="slotsOf"/>[<paramref name="partOf"/>[b]] slots of its part. The slots are numbered part after part.</summary>
-    public ExpertSlotPolicy(int experts, int[] partOf, int[] slotsOf, double halfLifeTokens = 32, double slowHalfLife = SlowHalfLife, double slowWeight = SlowWeight)
+    public ExpertSlotPolicy(int experts, int[] partOf, int[] slotsOf, double halfLifeTokens = 32)
     {
-        if (!(slowHalfLife >= halfLifeTokens) || !(slowWeight >= 0)) throw new ArgumentOutOfRangeException(nameof(slowHalfLife), $"half-lives {halfLifeTokens} and {slowHalfLife}, weight {slowWeight}");
         int blocks = partOf.Length, slots = slotsOf.Sum();
         if (blocks <= 0 || experts <= 0 || slotsOf.Any(s => s <= 0) || partOf.Any(p => (uint)p >= (uint)slotsOf.Length) || !(halfLifeTokens > 0))
             throw new ArgumentOutOfRangeException(nameof(slotsOf), $"blocks {blocks}, experts {experts}, slots {string.Join(" + ", slotsOf)}, half-life {halfLifeTokens}: all must be positive, and every block needs a part");
-        _blocks = blocks; _experts = experts; _halfLife = halfLifeTokens; _slowLife = slowHalfLife; _slowWeight = slowWeight; _partOf = partOf;
+        _blocks = blocks; _experts = experts; _halfLife = halfLifeTokens; _partOf = partOf;
         _firstSlot = new int[slotsOf.Length + 1];
         for (int p = 0; p < slotsOf.Length; p++) _firstSlot[p + 1] = _firstSlot[p] + slotsOf[p];
-        _fast = new double[blocks * experts]; _slow = new double[blocks * experts];
+        _priority = new double[blocks * experts];
+        Array.Fill(_priority, double.NegativeInfinity);
         _slotOf = new int[blocks * experts];
         Array.Fill(_slotOf, -1);
         _hasMoved = new bool[blocks * experts];
         _keyOf = new int[slots];
         Array.Fill(_keyOf, -1);
-        _slotFast = new double[slots]; _slotSlow = new double[slots]; _cost = new double[blocks]; Array.Fill(_cost, 1);
+        _slotPriority = new double[slots]; _dearness = new double[blocks];
         _free = new Stack<int>[slotsOf.Length];
         for (int p = 0; p < _free.Length; p++) { _free[p] = new(); for (int s = _firstSlot[p + 1] - 1; s >= _firstSlot[p]; s--) _free[p].Push(s); }
     }
 
     /// <summary>What an upload of this block's experts costs more than the cheapest block's, as log2 of the ratio: what is dear to bring back stays longer. Set before the first step.</summary>
-    public void SetDearness(int block, double log2Ratio) => _cost[block] = Math.Pow(2, log2Ratio);
+    public void SetDearness(int block, double log2Ratio) => _dearness[block] = log2Ratio;
 
     /// <summary>The slot holding this expert, or -1.</summary>
     public int SlotOf(int block, int expert) => _slotOf[Key(block, expert)];
@@ -95,60 +91,46 @@ internal sealed class ExpertSlotPolicy
     public bool HasMoved => _moved.Count > 0;
 
     /// <summary>Moves the clock the decay runs on: by one for a decoded token, by its length for a prompt.</summary>
-    public void NextToken(int tokens = 1) => Token += tokens;
+    public void NextToken(int tokens = 1) => _token += tokens;
 
     /// <summary>The clock: tokens so far. Parts of a prompt that take turns set it to where each of them is.</summary>
-    public long Token
+    public long Token { get => _token; set => _token = value; }
+
+    /// <summary>
+    /// Begins again from a list of generally popular experts (<see cref="ExpertPopularity"/>): one byte for each block * experts + expert, 0 = never used. What was counted so far is forgotten, and an expert counts as value / 255 of a use now.
+    /// Returns what has to come, the most popular first, until every part holds the most popular ones of its blocks, each with the expert that leaves for it (-1: a slot is free). <see cref="Exchange"/> does one of them; when the caller
+    /// stops early, the rest just does not happen.
+    /// </summary>
+    public (int Comes, int Leaves)[] StartFrom(ReadOnlySpan<byte> popularity)
     {
-        get => _token;
-        set
+        if (popularity.Length != _slotOf.Length) throw new ArgumentException($"{popularity.Length} values, the pool is for {_blocks} blocks of {_experts} experts", nameof(popularity));
+        EndPrompt();
+        double now = _token / _halfLife;
+        for (int k = 0; k < popularity.Length; k++)
         {
-            _token = value; double age = value - _from; if (age <= 256 * _halfLife) return;
-            // long before a count leaves the range of a double: all of them as of now
-            double fast = Math.Pow(2, -age / _halfLife), slow = Math.Pow(2, -age / _slowLife); _from = value;
-            for (int k = 0; k < _fast.Length; k++) { _fast[k] *= fast; _slow[k] *= slow; }
-            for (int s = 0; s < _slotFast.Length; s++) { _slotFast[s] *= fast; _slotSlow[s] *= slow; }
+            _priority[k] = popularity[k] == 0 ? double.NegativeInfinity : now + Math.Log2(popularity[k] / 255.0);
+            if (_slotOf[k] is >= 0 and int s) _slotPriority[s] = Worth(k);
         }
-    }
-
-    /// <summary>Half-life of the slow count in tokens, and its weight beside the fast one.</summary>
-    internal const double SlowHalfLife = 256, SlowWeight = 1;
-
-    // What a slow count is worth at a token, in the fast one's unit
-    private double SlowRate(double token) => _slowWeight * _halfLife / _slowLife * Math.Pow(2, (token - _from) * (1 / _halfLife - 1 / _slowLife));
-
-    // The slot holds this expert: its counts, for the eviction scan
-    private void Weigh(int slot, int key) { double cost = _cost[key / _experts]; _slotFast[slot] = _fast[key] * cost; _slotSlow[slot] = _slow[key] * cost; }
-
-    /// <summary>The slow count of every (block * experts + expert) as of now: what the conversations were about, to be kept for the next visit.</summary>
-    public float[] SlowCounts() { double now = Math.Pow(2, (_from - _token) / _slowLife); return Array.ConvertAll(_slow, c => (float)(c * now)); }
-
-    /// <summary>Adds the <see cref="SlowCounts"/> of an earlier visit to what was counted since.</summary>
-    public void AddSlowCounts(ReadOnlySpan<float> counts)
-    {
-        if (counts.Length != _slow.Length) throw new ArgumentException($"{counts.Length} counts, the pool has {_blocks} blocks of {_experts} experts", nameof(counts));
-        double now = Math.Pow(2, (_token - _from) / _slowLife);
-        for (int k = 0; k < counts.Length; k++)
+        double Worth(int k) => _priority[k] + _dearness[k / _experts];
+        var plan = new List<(int Comes, int Leaves)>();
+        for (int part = 0; part < _free.Length; part++)
         {
-            if (!(counts[k] > 0) || float.IsInfinity(counts[k])) continue;
-            _slow[k] += counts[k] * now; if (_slotOf[k] is >= 0 and int s) _slotSlow[s] = _slow[k] * _cost[k / _experts];
+            // equal worth: the lower (block, expert) leaves first, as in FindVictims
+            var order = Enumerable.Range(0, _slotOf.Length).Where(k => _partOf[k / _experts] == part && (_slotOf[k] >= 0 || _priority[k] > double.NegativeInfinity)).OrderByDescending(Worth).ThenByDescending(k => k).ToArray();
+            int slots = _firstSlot[part + 1] - _firstSlot[part], stays = Math.Min(slots, order.Count(k => _priority[k] > double.NegativeInfinity));
+            var comes = order.Take(stays).Where(k => _slotOf[k] < 0).ToArray(); var leaves = order.Skip(stays).Where(k => _slotOf[k] >= 0).Reverse().ToArray();
+            for (int i = 0, free = _free[part].Count; i < comes.Length; i++) plan.Add((comes[i], i < free ? -1 : leaves[i - free]));
         }
+        return plan.OrderByDescending(x => Worth(x.Comes)).ThenByDescending(x => x.Comes).ToArray();
     }
 
-    /// <summary>The experts that were used and are not on the device, as block * experts + expert, the one worth most first.</summary>
-    public int[] MostUsedAbsent()
+    /// <summary>One exchange of <see cref="StartFrom"/>, in its order: the slot of the expert that comes. The caller uploads it, or calls <see cref="Forget"/>. No hit or miss is counted.</summary>
+    public int Exchange((int Comes, int Leaves) x)
     {
-        double rate = SlowRate(_token); double Worth(int k) => (_fast[k] + _slow[k] * rate) * _cost[k / _experts];
-        return Enumerable.Range(0, _slotOf.Length).Where(k => _slotOf[k] < 0 && Worth(k) > 0).OrderByDescending(Worth).ThenBy(k => k).ToArray();
-    }
-
-    /// <summary>A free slot for an expert nobody asked for now; false when its part has none, or it has one already. Nothing is evicted, and no hit or miss is counted. The caller uploads it, or calls <see cref="Forget"/>.</summary>
-    public bool TryTakeFree(int block, int expert, out int slot)
-    {
-        int key = Key(block, expert); slot = -1;
-        if (_slotOf[key] >= 0 || !_free[_partOf[block]].TryPop(out int s)) return false;
-        _keyOf[s] = key; Place(key, slot = s); Weigh(s, key);
-        return true;
+        int s;
+        if (x.Leaves < 0) s = _free[_partOf[x.Comes / _experts]].Pop(); else { s = _slotOf[x.Leaves]; Place(x.Leaves, -1); }
+        _keyOf[s] = x.Comes; Place(x.Comes, s); _slotPriority[s] = _priority[x.Comes] + _dearness[x.Comes / _experts];
+        return s;
     }
 
     /// <summary>
@@ -174,7 +156,7 @@ internal sealed class ExpertSlotPolicy
     public int AdmitPrompt(int block, ReadOnlySpan<int> experts, ReadOnlySpan<int> uses, int tokens, long end, bool again, bool walk, Span<int> slots, Span<bool> missed)
     {
         if (block != _walkBlock || !walk) EndPrompt();
-        _walkBlock = walk ? block : -1; _walkAgain = again; _walkEnd = end / _halfLife; _walkSlow = SlowRate(end);
+        _walkBlock = walk ? block : -1; _walkAgain = again; _walkEnd = end / _halfLife;
         return Admit(block, experts, uses, tokens, slots, missed);
     }
 
@@ -183,18 +165,19 @@ internal sealed class ExpertSlotPolicy
         int n = experts.Length;
         if (n > SlotsFor(block)) throw new ArgumentException($"a step needs {n} experts at once, the pool has {SlotsFor(block)} slots for block {block}", nameof(experts));
         var free = _free[_partOf[block]];
-        // what one use counts now. m uses spread over the last `tokens` tokens count m times the mean of their decay
-        double One(double life) => Math.Pow(2, (_token - _from) / life) * (tokens <= 1 ? 1 : life / Math.Log(2) / tokens * (1 - Math.Pow(2, -tokens / life)));
-        double fast = One(_halfLife), slow = One(_slowLife);
+        double now = _token / _halfLife;
+        // m uses spread over the last `tokens` tokens count m times the mean of their decay
+        double spread = tokens <= 1 ? 0 : Math.Log2(_halfLife / Math.Log(2) / tokens * (1 - Math.Pow(2, -tokens / _halfLife)));
         int misses = 0;
         for (int i = 0; i < n; i++)
         {
             int key = Key(block, experts[i]);
-            int times = uses.IsEmpty ? 1 : uses[i]; _fast[key] += times * fast; _slow[key] += times * slow;
+            double old = _priority[key], use = uses.IsEmpty ? now : now + spread + Math.Log2(uses[i]);
+            _priority[key] = double.IsNegativeInfinity(old) ? use : Math.Max(old, use) + Math.Log2(1 + Math.Pow(2, -Math.Abs(old - use)));
             int s = _slotOf[key];
             slots[i] = s;
             missed[i] = s < 0;
-            if (s < 0) misses++; else _slotFast[s] = double.PositiveInfinity;
+            if (s < 0) misses++; else _slotPriority[s] = double.PositiveInfinity;
         }
         if (misses > 0)
         {
@@ -210,7 +193,7 @@ internal sealed class ExpertSlotPolicy
                 _keyOf[s] = key; Place(key, s); slots[i] = s;
             }
         }
-        for (int i = 0; i < n; i++) { Weigh(slots[i], _keyOf[slots[i]]); if (_walkBlock >= 0) _slotFast[slots[i]] = double.PositiveInfinity; }      // a prompt's keep theirs until EndPrompt
+        for (int i = 0; i < n; i++) _slotPriority[slots[i]] = _walkBlock >= 0 ? double.PositiveInfinity : _priority[_keyOf[slots[i]]] + _dearness[block];      // a prompt's keep theirs until EndPrompt
         Hits += n - misses; Misses += misses;
         return misses;
     }
@@ -241,7 +224,7 @@ internal sealed class ExpertSlotPolicy
                 s = _victimSlot[v++]; Place(_keyOf[s], -1);
             }
             int key = Key(next, chosen[done]);
-            _keyOf[s] = key; Place(key, s); Weigh(s, key); if (next == _walkBlock) _slotFast[s] = double.PositiveInfinity; slots[done] = s;
+            _keyOf[s] = key; Place(key, s); _slotPriority[s] = next == _walkBlock ? double.PositiveInfinity : _priority[key] + _dearness[next]; slots[done] = s;
         }
         return done;
     }
@@ -250,21 +233,19 @@ internal sealed class ExpertSlotPolicy
     public void EndPrompt()
     {
         if (_walkBlock < 0) return;
-        for (int e = 0; e < _experts; e++) if (_slotOf[Key(_walkBlock, e)] is >= 0 and int s) Weigh(s, Key(_walkBlock, e));
+        for (int e = 0; e < _experts; e++) if (_slotOf[Key(_walkBlock, e)] is >= 0 and int s) _slotPriority[s] = _priority[Key(_walkBlock, e)] + _dearness[_walkBlock];
         _walkBlock = -1;
     }
 
     // Eviction order during a prompt's walk, smallest first. Every block needs most of its experts in every pass, so an expert's worth is the upload it saves at its next use, if it stays that long.
-    private const double Ahead = 1e9;
-    private double Often => 1.5 + Math.Log2((1 + _slowWeight) * _halfLife / 32);      // log2 of the worth of an expert that one token in 16 picks all the time (2.8 for the fast count alone at a half-life of 32)
+    private const double Ahead = 1e9, Often = 1.5;    // Often: a decayed count of 2.8, picked by one token in 16 at a half-life of 32
     private double WalkOrder(int slot)
     {
-        double p = _slotFast[slot];
+        double p = _slotPriority[slot];
         if (double.IsPositiveInfinity(p)) return p;
         int b = _keyOf[slot] / _experts, blocksUntil = (b - _walkBlock - 1 + _blocks) % _blocks;
-        double far = (_cost[b] > 1 ? 2 * _blocks : 0) - blocksUntil;
+        double far = (_dearness[b] > 0 ? 2 * _blocks : 0) - blocksUntil;
         if (_walkAgain) return far;
-        p = Math.Log2(p + _slotSlow[slot] * _walkSlow) + _from / _halfLife;       // on the clock of _walkEnd
         // the last pass: behind the walk, what decoding will rarely ask for; then what is still ahead (one upload each, which can hide behind kernels); last what decoding asks for all the time
         return b > _walkBlock ? Ahead + far : p < _walkEnd + Often ? p : 2 * Ahead + p;
     }
@@ -274,7 +255,7 @@ internal sealed class ExpertSlotPolicy
     {
         int key = Key(block, expert), s = _slotOf[key];
         if (s < 0) return;
-        Place(key, -1); _keyOf[s] = -1; _slotFast[s] = _slotSlow[s] = 0;
+        Place(key, -1); _keyOf[s] = -1; _slotPriority[s] = 0;
         _free[_partOf[block]].Push(s);
     }
 
@@ -283,11 +264,11 @@ internal sealed class ExpertSlotPolicy
     private int FindVictims(int count, int part)
     {
         if (_victimSlot.Length < count) { _victimSlot = new int[count]; _victimPriority = new double[count]; }
-        int found = 0; double rate = SlowRate(_token);
+        int found = 0;
         for (int s = _firstSlot[part]; s < _firstSlot[part + 1]; s++)
         {
             if (_keyOf[s] < 0) continue;
-            double p = _walkBlock < 0 ? _slotFast[s] + _slotSlow[s] * rate : WalkOrder(s);
+            double p = _walkBlock < 0 ? _slotPriority[s] : WalkOrder(s);
             if (found == count && !Before(p, s, _victimPriority[count - 1], _victimSlot[count - 1])) continue;
             int at = found < count ? found++ : count - 1;
             while (at > 0 && Before(p, s, _victimPriority[at - 1], _victimSlot[at - 1]))

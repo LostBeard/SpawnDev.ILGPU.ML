@@ -36,3 +36,18 @@ State: the full UD-Q2_K_XL runs in Chrome on an RTX 2060 with the pool size and 
 - Cards with 8 GB, AMD, Intel, Apple. An 8 GB card has room for a pool of about 3 GB: 22 stops a token (simulated and counted on CUDA, not run in a browser).
 - Firefox and Safari: their OPFS handles lock files (SpawnJS 3.0.18 handles that, tested in Chrome only).
 - A long chat on 12 GB beside a pool of 7,000 MB.
+
+## What the expert pool begins with, and what leaves it (Tuvok, 12-23, simulated on Lore's seven traces)
+
+Traces: 1,500 tokens x 40 blocks of UD-Q2_K_XL each: C#, JavaScript, Python, a README, English and German Wikipedia, Shakespeare (`_DevComms/2026-12-23-router-scripts/lore/`). Recorded with `GGUFFORCED trace= texts=`.
+What counts is the number of blocks a token with a missing expert: in Chrome each is a stop of about 12 ms, on top of about 56 ms a token (RTX 2060).
+
+- **In the first 50 tokens the size of the pool hardly matters** (measured in Chrome too, 6,000 to 7,000 MB): the experts were never there before. So it matters what is in the pool when an answer begins.
+- **A fixed list of generally popular experts works on every text**, tested with lists made from the six other texts. Stops a token over the first 200 tokens: 5,660 slots (7 GB) 11.2 after a warm-up, 8.6 with the list;
+  8,000 slots 10.6 -> 2.7; 4,000 slots 15.2 -> 14.3. At 5,660 slots by tokens: 1-10 31.8 -> 24.0, 10-25 21.0 -> 12.5, 25-50 13.9 -> 9.1, 50-100 10.5 -> 8.3, 100-200 7.3 -> 6.6.
+  Built: `ExpertPopularity` (10 KB in the library), `ExpertStore.BringPopularAsync`, `tools/qwen4exp-ref/expert_list.py`. More texts make the list better, above all the model's own answers.
+- What the user's visit before had used, in place of the list: 7.9 instead of 9.3 on a similar topic, 10.5 on another one; mixed with the list about 3 % better on average. Not built: it would mean keeping something about the user.
+- A second, slower use count for evictions (half-life 128 to 1,024 beside 32): 3 to 5 % fewer stops within a text, 1 to 4 % more in a talk that changes topic every 300 tokens. Not built.
+- Evicting by stops instead of misses (an expert of a block that rarely stops counts more): no difference at 5,660 slots.
+- **Open, promising: the router's scores.** It computes a score for all 256 experts, the policy only sees the eight chosen ones. Counting how close each came to being chosen, on the one text with scores (179 tokens): 5 to 10 % fewer stops
+  at the same half-life; bringing 8 to 32 likely experts ahead after each token: 1.4 to 4 stops fewer a token at 4,000 slots (19.6 without), for as many uploads more. Needs traces with scores of more and longer texts.
