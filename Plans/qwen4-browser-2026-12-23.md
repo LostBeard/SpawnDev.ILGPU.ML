@@ -163,3 +163,22 @@ Where a token's time goes (trace of one token): 21 ms to the first stop, then fo
 step, 2.7 the question, and about 4 for the dispatches behind the next stop, which start and return at once. About 40 ms are outside the plan (sampling, text, page).
 
 What could be next, by what it saves: fewer stops (pool of 7 GB: 9.0 stopping blocks a token, 7.5 GB: 7.2, 8 GB: 5.6); experts read ahead (Tuvok's guess round); not launching the whole rest behind a likely stop.
+
+### A pool of 7,000 MB, and the start (18:10, the same PC)
+
+| | first answer, 148 tokens | second, 203 tokens |
+|---|---|---|
+| first word after | 30.1 s | 3.8 s |
+| the recording | 10.3 s, once | none |
+| tokens 1-10 | 1,598 ms (the recording is in it), 22.7 stops | 134 ms, 4.1 stops |
+| 10-25 | 541 ms, 20.6 | 129 ms, 4.1 |
+| 25-50 | 371 ms, 15.8 | 150 ms, 5.3 |
+| 50-100 | 270 ms, 10.7 | 112 ms, 3.3 |
+| 100- | 160 ms, 5.5 | 111 ms, 3.2 |
+| the last 50, median | 155 ms | 90 ms |
+
+The card: 10.55 GB at most. One stop, medians over whole answers (this replaces the 15 ms above, which were one token): from the question to the answer 13.7 ms, the computing up to the next stop in it; the host 0.9; reading one expert 6.5 to 7.0
+(1.1 when Windows has it in its file cache); upload 0.7; submitting 0.8.
+
+Guess round (Tuvok's idea: run on once without the missing expert, read all that the later blocks name; counted on CUDA, `_DevComms/2026-12-23-router-scripts/lore/guess-*.txt`): 6,500 MB, C#: 5.8 stops a token, 0.6 left; 7,000 MB, prose: 8.7, 1.4
+left; 3,000 MB, C#: 21.8, 6.0 left. The missing expert has to be left out: with another one in its place 3 % are guessed instead of 88. It does not pay on this card at 7,000 MB, perhaps on small ones: not built.

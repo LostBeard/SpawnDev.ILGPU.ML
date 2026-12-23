@@ -168,11 +168,11 @@ public sealed class WebGPUDecodeCapture : IDisposable
         if (session.Accelerator is not WebGPUAccelerator webGpu) return null;
         // Qwen4: its n-gram rows depend on the tokens alone (said beforehand, the step reads nothing back for them), and its sparse attention works on the unfinished block too, so that every step is alike.
         var ple = session.PleSource == null ? null : new Operators.PleStep(webGpu, (int)tokenId); WebGPUDecodeCapture? made = null;
-        session.PleStep = ple; Operators.BlockSelectOperator.EveryStepAlike = true; var routing = session.Routing; bool ahead = routing?.Ahead ?? false;
+        var clock = System.Diagnostics.Stopwatch.StartNew(); session.PleStep = ple; Operators.BlockSelectOperator.EveryStepAlike = true; var routing = session.Routing; bool ahead = routing?.Ahead ?? false;
         try
         {
             made = await CaptureAsync(session, webGpu, tokenId, argmax);
-            if (made != null) { made._ple = ple; made._work = WorkOf(session, made._p0); }
+            if (made != null) { made.MadeInMs = (clock.Elapsed.TotalMilliseconds, made.MadeInMs.Twins); made._ple = ple; made._work = WorkOf(session, made._p0); }
             return made;
         }
         finally { if (routing != null) { routing.Ahead = ahead; routing.BeforeRouter = null; routing.Restart(); } session.PleStep = null; Operators.BlockSelectOperator.EveryStepAlike = false; if (made == null) ple?.Dispose(); }
@@ -447,7 +447,7 @@ public sealed class WebGPUDecodeCapture : IDisposable
             if (routing != null && session.Experts != null)      // with every expert on the device no step ever stops: the plan runs as it is
             {
                 var (step, at) = RawOf((IContiguousArrayView)routing.Step.BaseView);
-                cap._stopping = await StoppableReplay.MakeAsync(webGpu, planA, step, at, routers.ToArray()); cap._routers = routers.ToArray(); cap._routing = routing;
+                var twins = System.Diagnostics.Stopwatch.StartNew(); cap._stopping = await StoppableReplay.MakeAsync(webGpu, planA, step, at, routers.ToArray()); cap.MadeInMs = (0, twins.Elapsed.TotalMilliseconds); cap._routers = routers.ToArray(); cap._routing = routing;
             }
             cap._rotaryShift = session.RotaryShift(p0);
             cap._arena = arena;
@@ -512,6 +512,8 @@ public sealed class WebGPUDecodeCapture : IDisposable
     public double LastSyncMs { get; private set; }
 
     private StoppableReplay? _stopping; private ExpertRouting? _routing; private int[] _routers = System.Array.Empty<int>();
+    /// <summary>How long making this recording took, and how much of it the stoppable twins' programs (diagnostics).</summary>
+    public (double All, double Twins) MadeInMs { get; private set; }
     /// <summary>How often replayed steps stopped for a missing expert, and how many steps were replayed.</summary>
     public (long Stops, long Steps) Stopped { get; private set; }
 

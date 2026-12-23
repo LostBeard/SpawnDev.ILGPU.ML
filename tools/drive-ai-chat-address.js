@@ -19,6 +19,25 @@ if (!profile) { console.log('usage: see the top of this file'); process.exit(2);
     count(GPUComputePassEncoder.prototype, 'dispatchWorkgroups', 'dispatch'); count(GPUQueue.prototype, 'submit', 'submit', 'submitMs'); count(GPUQueue.prototype, 'onSubmittedWorkDone', 'done', 'doneMs'); count(GPUBuffer.prototype, 'mapAsync', 'map', 'mapMs');
     count(GPUQueue.prototype, 'writeBuffer', 'write', 'writeMs', a => { c.writeMB += (a[4] ?? a[2].byteLength ?? 0) / 1048576; }); count(GPUDevice.prototype, 'createBindGroup', 'bind'); count(GPUDevice.prototype, 'createComputePipeline', 'pipe'); count(GPUDevice.prototype, 'createBuffer', 'buffer');
   });
+  // TRACE=1: what happens during one token: the last 60 ms and more of a generation as a list of events
+  if (process.env.TRACE) await page.addInitScript(() => {
+    const ev = window.__ev = []; const add = (n, x) => { ev.push([performance.now(), n, x]); if (ev.length > 6000) ev.splice(0, 3000); };
+    const wrap = (o, k, n, say) => { const f = o[k]; o[k] = function (...a) { add(n, say ? say(a) : ''); const r = f.apply(this, a); if (r && r.then) r.then(() => add(n + ' done', ''), () => {}); return r; }; };
+    wrap(GPUQueue.prototype, 'submit', 'submit'); wrap(GPUBuffer.prototype, 'mapAsync', 'map'); wrap(GPUQueue.prototype, 'onSubmittedWorkDone', 'workDone'); wrap(GPUQueue.prototype, 'writeBuffer', 'write', a => (a[4] ?? a[2].byteLength ?? 0) + ' B'); wrap(GPUDevice.prototype, 'createBuffer', 'createBuffer', a => a[0].size + ' B');
+    const W = Worker.prototype.postMessage; Worker.prototype.postMessage = function (...a) { add('to worker', ''); return W.apply(this, a); }; const st = window.setTimeout; window.setTimeout = function (f, ms, ...a) { add('setTimeout', ms); return st.call(this, f, ms, ...a); };
+    new PerformanceObserver(l => { for (const e of l.getEntries()) ev.push([e.startTime, 'LONG TASK', Math.round(e.duration) + ' ms']); }).observe({ entryTypes: ['longtask'] });
+  });
+  // with TRACE=1 also: what the parts of a stop take, medians over the last 6,000 events: a question that is followed by reading from the file (to worker) is a stop
+  const stops = async () => {
+    if (!process.env.TRACE) return; const ev = (await page.evaluate(() => window.__ev.slice())).filter(e => e[1] !== 'LONG TASK').sort((a, b) => a[0] - b[0]), parts = { ask: [], host: [], read: [], upload: [], submit: [], whole: [] };
+    for (let i = 0; i < ev.length; i++) {
+      if (ev[i][1] !== 'map') continue; const done = ev.findIndex((e, k) => k > i && e[1] === 'map done'); if (done < 0) break; if (ev[done + 1]?.[1] !== 'to worker') continue;
+      const write = ev.findIndex((e, k) => k > done && e[1] === 'write'), submit = ev.findIndex((e, k) => k > done && e[1] === 'submit'), next = ev.findIndex((e, k) => k > done && e[1] === 'map'); if (write < 0 || submit < 0 || next < 0) break;
+      parts.ask.push(ev[done][0] - ev[i][0]); parts.host.push(ev[done + 1][0] - ev[done][0]); parts.read.push(ev[write][0] - ev[done + 1][0]); parts.upload.push(ev[submit][0] - ev[write][0]); parts.submit.push(ev[next][0] - ev[submit][0]); parts.whole.push(ev[next][0] - ev[i][0]);
+    }
+    const med = (v, q) => v.sort((a, b) => a - b)[Math.floor(v.length * q)]?.toFixed(1); console.log(`    ${parts.ask.length} stops, ms, median (10 % / 90 %): ` + Object.entries(parts).map(([n, v]) => `${n} ${med(v, .5)} (${med(v, .1)} / ${med(v, .9)})`).join(', '));
+  };
+  const traced = async () => { if (!process.env.TRACE) return; const ev = (await page.evaluate(() => window.__ev.slice())).sort((a, b) => a[0] - b[0]); const end = ev.length - 200, t0 = ev[Math.max(0, end - 90)]?.[0] ?? 0; let last = t0; for (const [t, n, x] of ev.slice(Math.max(0, end - 90), end)) { console.log(`      ${(t - t0).toFixed(1).padStart(7)} ms (+${(t - last).toFixed(1)}) ${n} ${x}`); last = t; } };
   const counted = async () => process.env.COUNT ? page.evaluate(() => ({ at: performance.now(), ...window.__gpu })) : null; let tokens = 0; page.on('console', m => { const t = /\[AiChat-Perf\].*?\| (\d+) toks/.exec(m.text()); if (t) tokens = +t[1]; });
   try {
     await page.goto(address); await page.locator('.models li').first().waitFor({ timeout: 120000 }); const name = (await page.locator('.models li').first().innerText()).replace(/\s+/g, ' '); console.log(`${s()} choice: ${name.slice(0, 150)}`);
@@ -30,6 +49,7 @@ if (!profile) { console.log('usage: see the top of this file'); process.exit(2);
       const c0 = await counted(); const t = Date.now(); await page.locator('.composer textarea').fill(questions[i]); await page.locator('.composer button.primary').click(); await page.locator('.transcript .msg.assistant').nth(i).waitFor({ timeout: 60000 });
       await page.locator('.composer button.primary:not(.stop)').waitFor({ timeout: 60000 * (+process.env.TURNS_MAX_MIN || 30) }); const a = await page.locator('.transcript .msg.assistant .text').nth(i).innerText();
       console.log(`${s()} answer ${i + 1} after ${((Date.now() - t) / 1000).toFixed(1)} s, ${card()}: ${JSON.stringify(a.slice(0, 400))}`); if (!a.trim()) fail(`answer ${i + 1} is empty`); await page.waitForTimeout(500);
+      await stops(); if (i === 0) await traced();
       if (c0 && tokens) { const c1 = await counted(); console.log(`    a token (of ${tokens}, prompt included): ` + Object.keys(c1).map(k => `${k} ${((c1[k] - c0[k]) / tokens).toFixed(k === 'at' ? 0 : 1)}`).join(', ')); }
     }
   } catch (e) { fail(String(e.message || e).slice(0, 700)); }
