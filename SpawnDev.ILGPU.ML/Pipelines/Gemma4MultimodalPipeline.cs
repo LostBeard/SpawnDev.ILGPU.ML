@@ -375,6 +375,26 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
     private async Task<string> PrefillAndGenerateAsync(List<EmbRow> rows, int maxNewTokens, Func<int, string, Task>? onToken)
     {
         int next = -1;
+        // 2026-12-23: batched prefill. Measured on an RTX 2060 (Gemma 4 12B, 64 rows): seq=1 costs 157 ms/row, while a
+        // multi-row step costs a near-flat ~1.15-1.2 s for 2..64 rows, so 64 rows/step = 19 ms/row (8.2x) with the same
+        // argmax (max |logit diff| 0.28 vs seq=1: GEMM vs GEMV rounding). Chunks come from a fixed size set so only a few
+        // step shapes ever compile; a tail under the smallest size goes row by row (a 2-7 row step costs more than that
+        // many seq=1 rows). PrefillChunk <= 1 = the old token-by-token prefill.
+        if (PrefillChunk > 1)
+        {
+            int i = 0;
+            Dictionary<string, Tensor>? outputs = null;
+            while (i < rows.Count)
+            {
+                int left = rows.Count - i, n = 1;
+                foreach (var c in PrefillChunkSizes())
+                    if (c <= left) { n = c; break; }
+                outputs = n > 1 ? await ForwardBatchAsync(rows, i, n) : await ForwardAsync(rows[i]);
+                i += n;
+            }
+            next = await ReadLastArgMaxAsync(outputs!);   // last prefill position predicts token 0
+        }
+        else
         for (int i = 0; i < rows.Count; i++)
         {
             var outputs = await ForwardAsync(rows[i]);
@@ -396,6 +416,31 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
 
     /// <summary>Run one seq=1 inputs_embeds forward (KV-cache decode step) for a single [n_embd] embedding row.
     /// A media row feeds its GPU block sub-view DIRECTLY (zero-copy); a host text/control row is uploaded.</summary>
+    /// <summary>Largest prefill step (rows per forward); &lt;= 1 = token-by-token prefill (the behavior before 2026-12-23).
+    /// Steps are drawn from PrefillChunk, PrefillChunk/2, ... down to 8.</summary>
+    public int PrefillChunk { get; set; } = 64;
+
+    private IEnumerable<int> PrefillChunkSizes()
+    {
+        for (int c = PrefillChunk; c >= 8; c /= 2) yield return c;
+    }
+
+    /// <summary>One multi-row inputs_embeds forward (KV-cache prefill step) for rows[start..start+count): text rows upload
+    /// from the host, media rows copy device-to-device from their projector block, into one [1, count, n_embd] input.</summary>
+    private async Task<Dictionary<string, Tensor>> ForwardBatchAsync(List<EmbRow> rows, int start, int count)
+    {
+        using var buf = _accel.Allocate1D<float>((long)count * _nEmbd);
+        for (int k = 0; k < count; k++)
+        {
+            var r = rows[start + k];
+            var dst = buf.View.SubView((long)k * _nEmbd, _nEmbd);
+            if (r.Gpu != null) dst.CopyFrom(r.Gpu.View.SubView(r.Offset, _nEmbd));
+            else dst.CopyFromCPU(r.Host!);
+        }
+        return await _session.RunDecodeStepAsync(new Dictionary<string, Tensor>
+        { ["inputs_embeds"] = new Tensor(buf.View, new[] { 1, count, _nEmbd }, "inputs_embeds") });
+    }
+
     private async Task<Dictionary<string, Tensor>> ForwardAsync(EmbRow row)
     {
         if (row.Gpu != null)
