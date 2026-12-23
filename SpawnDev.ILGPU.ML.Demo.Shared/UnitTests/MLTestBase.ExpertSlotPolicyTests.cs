@@ -8,9 +8,9 @@ public abstract partial class MLTestBase
     /// <summary>
     /// The expert cache's slot policy on a real Qwen4 routing trace (250 tokens x 40 blocks x top 8 of 256: the first 250 tokens of Lore's 2,000-token
     /// NV1080 trace, one byte an expert id). Two checks: (1) a hit must find ITS expert in the slot it is given (a shadow copy of the slots is filled
-    /// only on a reported miss, as the real upload is), and the experts of one step get different slots; (2) the miss counts equal the simulators that
-    /// chose the policy (tools/qwen4exp-ref/sim_expert_cache.py, lrfu-32, no warm-up; with the slow count tools/qwen4exp-ref/sim_two_counts.py). LRU misses 51,767 / 33,656 / 13,334, so another policy fails (2).
-    /// The clock of two rows starts just before the counts are scaled down to stay in range: that must change nothing.
+    /// only on a reported miss, as the real upload is), and the experts of one step get different slots; (2) the miss counts equal the simulator that
+    /// chose the policy (tools/qwen4exp-ref/sim_expert_cache.py, lrfu-32, no warm-up). LRU misses 51,767 / 33,656 / 13,334, so another policy fails (2). Then the same with a pool that begins with a list of popular
+    /// experts (a made-up one; tools/qwen4exp-ref/expert_list.py policy TRACE pattern), and filled at token 100 of an own clock.
     /// </summary>
     [TestMethod]
     public async Task ExpertSlotPolicy_RealTrace_MatchesTheSimulator()
@@ -20,11 +20,13 @@ public abstract partial class MLTestBase
         var trace = await http.GetByteArrayAsync("test-models/qwen4-routing-250x40x8.bin");
         if (trace.Length != T * L * K) throw new Exception($"trace fixture has {trace.Length} bytes, expected {T * L * K}");
 
-        foreach (var (slotCount, halfLife, slowWeight, start, expectedMisses) in new[] { (400, 32, 0, 0, 49585), (1000, 32, 0, 0, 33130), (2925, 32, 0, 0, 13071), (1000, 32, 1, 8100, 33609), (2925, 16, 1, 4000, 12695) })
+        var pattern = Enumerable.Range(0, L * Experts).Select(k => (byte)(k * 37 % 251)).ToArray();
+        foreach (var (slotCount, list, expectedMisses) in new[] { (400, false, 49585), (1000, false, 33130), (2925, false, 13071), (400, true, 49614), (2925, true, 12636) })
         {
-            var policy = new ExpertSlotPolicy(L, Experts, slotCount, halfLife, 256, slowWeight) { Token = start };
+            var policy = new ExpertSlotPolicy(L, Experts, slotCount);
             var held = new int[slotCount];                      // what an upload would have put in each slot
             Array.Fill(held, -1);
+            if (list) { policy.NextToken(100); foreach (var x in policy.StartFrom(pattern)) held[policy.Exchange(x)] = x.Comes; if (held.Contains(-1)) throw new Exception($"{held.Count(h => h < 0)} of {slotCount} slots are empty after the start from a list"); }
             var ids = new int[K]; var slots = new int[K]; var missed = new bool[K];
             long misses = 0;
             for (int t = 0; t < T; t++)
