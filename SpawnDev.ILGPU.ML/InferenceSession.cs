@@ -3805,6 +3805,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 
     private async Task<Dictionary<string, Tensor>> RunDecodePartAloneAsync(Dictionary<string, Tensor> inputs)
     {
+        CheckStates();
         inputs = await TakePinInputsAsync(inputs);
         var exec = ResolveExecutor(inputs);
         exec.DecodeKVCache = _decodeCache;
@@ -3820,7 +3821,18 @@ public partial class InferenceSession : IDisposable, IDeviceSized
             DecodePastLen += StepLength(inputs);   // the K/V cursor
             return result;
         }
+        catch { LoseStates(); throw; }
         finally { exec.DecodeKVCache = null; exec.ConvStateCache = null; _registry.RecurrentState = null; }
+    }
+
+    /// <summary>A step failed half way: the states of some blocks are further than those of others, so nothing can go on from them. K/V rows go by position and stay right.</summary>
+    internal void LoseStates() { _convStateCache?.MovedTo(-1); _recurrentState?.Invalidate(); }
+
+    /// <summary>Before a step: throws after one that failed half way (<see cref="LoseStates"/>), until <see cref="ResetGGUFDecode"/>. At cursor 0 every state begins from zeros.</summary>
+    internal void CheckStates()
+    {
+        if (DecodePastLen > 0 && (_recurrentState is { StatePos: < 0, NumStates: > 0 } || _convStateCache is { StatePos: < 0, NumLayers: > 0 }))
+            throw new InvalidOperationException("The step before this one failed half way, and the model's states are between two tokens: call ResetGGUFDecode and run the context again.");
     }
 
     /// <summary>

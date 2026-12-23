@@ -15,6 +15,8 @@ State: the full UD-Q2_K_XL runs in Chrome on an RTX 2060 with the pool size and 
 
 4. The pool chooses its size by itself. WebGPU does not say how much memory a card has: grow the pool until the device says no (an error scope for out of memory), keep a reserve for the K/V store and the desktop, remember what
    worked. With enough memory every expert stays on the device and nothing ever stops. A choice for the visitor only as a way out.
+   (Tuvok, 12-23, from Dawn's source, not measured: on Windows Chrome moves the least recently used memory out before it creates more, up to 95 % of the budget Windows gives, and reports out of memory only when creating it fails.
+   So the error may come late or never, and the pool would get slow instead. `tools/browser-probes/memory_probe.js` measures what does show it: the time to read every part after each new one.)
 5. The router on the device and the recorded step are on by themselves where they work.
 6. A device that is lost says so in words and offers a smaller pool, instead of an error text.
 7. The first answer: say what happens while the kernels are built and the step is recorded.
