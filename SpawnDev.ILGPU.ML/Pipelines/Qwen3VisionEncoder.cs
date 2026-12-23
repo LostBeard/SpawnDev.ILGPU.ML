@@ -31,7 +31,7 @@ public sealed class EncodedPicture : IDisposable
 /// The vision tower of Qwen3-VL and Qwen4 (an mmproj GGUF, clip.projector_type = qwen3vl_merger): a picture becomes one row of the language model's width per 32 x 32 pixels, for the places of its
 /// &lt;|image_pad|&gt; tokens. The graph is <see cref="GGUFGraphBuilder"/>'s; this class makes its inputs (patches in merge order, position rows, rotary table) and runs it. The pixels stay on the device from the upload on. See Plans/qwen4-vision-2026-12-22.md.
 /// </summary>
-public sealed class Qwen3VisionEncoder : IDisposable
+public sealed class Qwen3VisionEncoder : IDisposable, IDeviceSized
 {
     private readonly InferenceSession _session;
     private readonly Accelerator _accelerator;
@@ -43,6 +43,8 @@ public sealed class Qwen3VisionEncoder : IDisposable
     public int Block => 2 * _patch;
     /// <summary>The width of an output row, the language model's.</summary>
     public int Width { get; }
+    /// <summary>Bytes the tower holds on the device: its weights and what its runs keep. The pictures it gave are their owners'.</summary>
+    public long DeviceBytes => _session.DeviceBytes;
 
     private Qwen3VisionEncoder(InferenceSession session, Accelerator accelerator, GGUFModel model, bool ownsSession)
     {
@@ -62,7 +64,8 @@ public sealed class Qwen3VisionEncoder : IDisposable
         if (!GGUFGraphBuilder.IsQwen3Vision(model)) throw new NotSupportedException($"not a Qwen3-VL / Qwen4 vision tower: architecture {model.Architecture}, projector {model.GetMetadataString("clip.projector_type") ?? "none"}");
         mmproj.Seek(0, SeekOrigin.Begin);
         var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, mmproj, onProgress, ct, parsedHeader: model).ConfigureAwait(false);
-        return new Qwen3VisionEncoder(session, accelerator, model, ownsSession: true);
+        try { return new Qwen3VisionEncoder(session, accelerator, model, ownsSession: true); }
+        catch { session.Dispose(); throw; }
     }
 
     /// <summary>The rows and columns of output tokens a picture of this size gives.</summary>
@@ -305,7 +308,8 @@ public sealed class Qwen3VisionEncoder : IDisposable
                 rows.View.CopyFrom(o.Data.SubView(0, count));
                 var seen = await print.CopyToHostAsync<int>(0, 4).ConfigureAwait(false);      // the one thing that comes back
                 await _accelerator.SynchronizeAsync().ConfigureAwait(false);
-                _session.ReturnOutputs(outputs);
+                // what the run used goes back to the device: the language model answers for hundreds of tokens before the next picture, and its experts need the room
+                _session.ReturnOutputs(outputs); _session.ReleaseWorkingMemory();
                 return new EncodedPicture(rows, tokenRows, tokenColumns, $"{width}x{height}:{seen[0]:X8}{seen[1]:X8}{seen[2]:X8}{seen[3]:X8}");
             }
             catch { rows.Dispose(); throw; }

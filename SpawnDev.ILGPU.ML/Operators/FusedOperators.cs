@@ -1,4 +1,5 @@
 using ILGPU;
+using ILGPU.Runtime;
 using SpawnDev.ILGPU.ML.Kernels;
 using SpawnDev.ILGPU.ML.Tensors;
 
@@ -22,6 +23,9 @@ public class FusedLinearOperator : IOnnxOperator, IDisposable
 
     /// <summary>Releases the kernel's split-K scratch (OperatorRegistry.Dispose disposes IDisposable operators).</summary>
     public void Dispose() { _kernel?.Dispose(); _kernel = null; }
+
+    /// <summary>Frees the split-K scratch, see <see cref="OperatorRegistry.ReleaseScratch"/>. Returns the bytes freed.</summary>
+    internal long ReleaseScratch() => _kernel?.ReleaseScratch() ?? 0;
 
     public string OpType => "FusedLinear";
 
@@ -86,12 +90,21 @@ public class FusedLinearOperator : IOnnxOperator, IDisposable
         // to float in-register (Rule 4 no-upcast). Input/bias/output are always fp32 activations.
         if (LowPWeightDispatch.IsLowP(weights))
         {
+            // fp16 on a tensor-core card (12-22): two MMAs a step at fp32 accuracy; the activation runs after, as on the paths below
+            if (weights.DType == TensorDataType.Float16 && _registry.ConvGemm.TryLinearF16TensorCores(input.Data, weights.HalfData, bias.Data.SubView(0, N), output.Data, M, K, N))
+            {
+                Activate(output.Data.SubView(0, M * N), M * N, activation);
+                return;
+            }
+            // sigmoid and tanh run after it: the low-precision kernels do not have them (until 12-23 they left them out without a word)
+            bool after = activation is FusedActivation.Sigmoid or FusedActivation.Tanh;
             LowPWeightDispatch.FusedLinear(_kernel,
                 input.Data.SubView(0, M * K),
                 weights,
                 bias.Data.SubView(0, N),
                 output.Data.SubView(0, M * N),
-                M, K, N, activation);
+                M, K, N, after ? FusedActivation.None : activation);
+            if (after) Activate(output.Data.SubView(0, M * N), M * N, activation);
             return;
         }
 
@@ -112,17 +125,7 @@ public class FusedLinearOperator : IOnnxOperator, IDisposable
             var outView = output.Data.SubView(0, M * N);
             _registry.FusedDequant.Forward(input.Data.SubView(0, M * K), qWeightData, outView, M, K, N, qType);
             _registry.ElementWise.AddBias(outView, bias.Data.SubView(0, N), M * N, N); // broadcast bias over rows
-            int nMN = M * N;
-            switch (activation) // mirror the activations the fused FP32 kernel supports
-            {
-                case FusedActivation.None: break;
-                case FusedActivation.ReLU: _registry.ElementWise.ReLUInPlace(outView, nMN); break;
-                case FusedActivation.GELU: _registry.ElementWise.GELUInPlace(outView, nMN); break;
-                case FusedActivation.Sigmoid: _registry.Activations.SigmoidInPlace(outView, nMN); break;
-                case FusedActivation.Tanh: _registry.Activations.TanhInPlace(outView, nMN); break;
-                case FusedActivation.SiLU: _registry.Activations.SiLUInPlace(outView, nMN); break;
-                default: throw new NotSupportedException($"FusedLinear quantized path: activation {activation} not yet supported.");
-            }
+            Activate(outView, M * N, activation);
             return;
         }
 
@@ -140,17 +143,7 @@ public class FusedLinearOperator : IOnnxOperator, IDisposable
         {
             var outView = output.Data.SubView(0, M * N);
             _registry.ConvGemm.LinearF32TensorCores(input.Data.SubView(0, M * K), weights.Data.SubView(0, K * N), true, bias.Data.SubView(0, N), outView, M, K, N);
-            int nMN = M * N;
-            switch (activation)
-            {
-                case FusedActivation.None: break;
-                case FusedActivation.ReLU: _registry.ElementWise.ReLUInPlace(outView, nMN); break;
-                case FusedActivation.GELU: _registry.ElementWise.GELUInPlace(outView, nMN); break;
-                case FusedActivation.Sigmoid: _registry.Activations.SigmoidInPlace(outView, nMN); break;
-                case FusedActivation.Tanh: _registry.Activations.TanhInPlace(outView, nMN); break;
-                case FusedActivation.SiLU: _registry.Activations.SiLUInPlace(outView, nMN); break;
-                default: throw new NotSupportedException($"FusedLinear tensor-core path: activation {activation} not supported.");
-            }
+            Activate(outView, M * N, activation);
             return;
         }
 
@@ -160,5 +153,20 @@ public class FusedLinearOperator : IOnnxOperator, IDisposable
             bias.Data.SubView(0, N),
             output.Data.SubView(0, M * N),
             M, K, N, activation);
+    }
+
+    // The activation after a product that has none of its own: those FusedLinearKernel has.
+    private void Activate(ArrayView1D<float, Stride1D.Dense> values, int count, FusedActivation activation)
+    {
+        switch (activation)
+        {
+            case FusedActivation.None: break;
+            case FusedActivation.ReLU: _registry.ElementWise.ReLUInPlace(values, count); break;
+            case FusedActivation.GELU: _registry.ElementWise.GELUInPlace(values, count); break;
+            case FusedActivation.Sigmoid: _registry.Activations.SigmoidInPlace(values, count); break;
+            case FusedActivation.Tanh: _registry.Activations.TanhInPlace(values, count); break;
+            case FusedActivation.SiLU: _registry.Activations.SiLUInPlace(values, count); break;
+            default: throw new NotSupportedException($"FusedLinear: activation {activation} is not supported.");
+        }
     }
 }

@@ -836,7 +836,7 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
     /// undefined); on the browser backends SUBMIT the pending encoder (destroying a buffer of submitted work is legal; see DisposeAllBucketedLocked's note).
     /// Reclaims are rare (memory pressure), so the wait costs nothing in the common case. Any later use of a freed bucket has to Rent it under _sync first.
     /// </summary>
-    private void DrainBeforeFree()
+    internal void DrainBeforeFree()
     {
         if (_accelerator.AcceleratorType is AcceleratorType.Cuda or AcceleratorType.OpenCL)
             _accelerator.Synchronize();

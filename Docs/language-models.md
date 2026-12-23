@@ -1,0 +1,82 @@
+# Language models from GGUF files
+
+`GgufTextGenerationPipeline` takes a list of messages and returns text. `GgufGenerator` underneath takes token ids and gives you everything else: pictures, drafts, stop rules, statistics. Both read llama.cpp's
+`.gguf` files; the weights go to the GPU tensor by tensor and never exist as one array.
+
+## A chat
+
+```csharp
+using var chat = await GgufTextGenerationPipeline.CreateFromFileAsync(accelerator, "model.gguf", maxSeqLen: 4096);
+string answer = await chat.GenerateAsync(new[] { ("system", "You are brief."), ("user", "Why is the sky blue?") });
+```
+
+`CreateFromStreamAsync` is the same for any seekable stream: OPFS in the browser, a ranged HTTP stream, the hub. Give it any file of a split model (`name-00001-of-00003.gguf`) by path and it opens all of them. The
+chat format comes from the model.
+
+## Token ids, statistics, stop rules
+
+```csharp
+await using var file = GGUFSplitStream.OpenFile("model.gguf");
+using var gen = await GgufGenerator.CreateAsync(accelerator, file, maxSeqLen: 4096);
+var (prompt, stops) = ChatTemplates.BuildChatPrompt(gen.Gguf, gen.Tokenizer, new[] { ("user", "Name three rivers.") });      // the model's own chat format
+var result = await gen.GenerateAsync(prompt, new GenerationConfig { MaxNewTokens = 200, Strategy = "top_p", TopP = 0.9f, Temperature = 0.7f, Seed = 1 },
+    stopTokenIds: stops, onDelta: text => { Console.Write(text); return Task.CompletedTask; });
+Console.WriteLine($"{result.Stats?.PrefillTokensPerSecond:F0} tokens/s in, {result.Stats?.DecodeTokensPerSecond:F0} out");
+```
+
+- **The prefix cache** (`EnablePrefixCache`, on): a prompt that starts like the last one, as every turn of a chat does, runs only what is new. `LastReusedPrefix` says how much that was.
+- **Two engines.** `GgufBatchDecoder` runs qwen2, qwen3 and llama on CUDA, OpenCL and WebGPU, the session engine everything else. `Engine` and `EngineReason` say which one you got and why; `engine:` chooses.
+  Seeded sampling repeats on one engine, not across the two. Min-p, the presence penalty and the `sample` strategy need the batch decoder.
+- **On WebGPU** both record a decode step at the start of an answer and replay it for every later token, several times faster than running each step. `EnableWebGPUDecodeCapture = false` turns that off.
+
+## Memory
+
+| Setting | What it does |
+|---|---|
+| `maxSeqLen` | The context. The K/V store is allocated for all of it at load. |
+| `kvPrecision` | What the K/V store holds, on the session engine: `BF16` (default), `F16` (the same size, three bits more precision, values up to 65,504) or `F32` (twice the size, for comparisons with a reference). |
+| `expertCacheBytes` | Mixture-of-experts models: the device memory for the experts, see below. |
+| `DeviceBytes` | What the generator holds on the device now, for `ModelResidency`. |
+
+**Models larger than the card.** The experts of a mixture-of-experts model can stay in host memory; the ones a token needs are uploaded into a pool on the device when they are missing. By default the loader does this
+only when the model does not fit, and sizes the pool from what is free after the K/V store, the scratch and a reserve. The output does not depend on the pool's size, only the speed does. The device has to report its
+free memory: desktop CUDA and AMD OpenCL do; elsewhere set `Accelerator.DeviceMemoryBudgetBytes`. Host memory has to hold all experts.
+
+Load everything else that will share the card first: the pool takes what is free at that moment.
+
+## Qwen4
+
+`Qwen4-35B-A3B` runs on a 12 GB CUDA card, about 37 ms a token on an RTX 2060. Its file is read during inference as well (one table of it is gathered row by row), so keep the stream open.
+
+```csharp
+var (prompt, stops) = ChatTemplates.BuildChatPrompt(gen.Gguf, gen.Tokenizer, messages, thinking: false, toolsJson: tools);
+```
+
+**Drafts.** The model has a block that guesses the next tokens; the model then checks several at once. Where that cannot change a token it is on by default, which is on CUDA. `drafts: true` turns it on elsewhere,
+`drafts: false` saves its 528 MB of host memory. `LastDrafts` counts the guesses and the right ones.
+
+## Pictures
+
+Qwen4 and Qwen3.5 read pictures. Their vision tower is a file of its own (`mmproj-*.gguf`); load it with the model:
+
+```csharp
+await using var tower = File.OpenRead("mmproj-F16.gguf");
+using var chat = await GgufTextGenerationPipeline.CreateFromStreamAsync(accelerator, file, maxSeqLen: 4096, mmproj: tower);
+
+using var photo = await chat.Vision!.EncodeAsync(rgb, width, height);      // RGB bytes row by row, any size
+string answer = await chat.GenerateAsync(new[] { ("user", "What is on this picture?") }, pictures: new[] { new[] { photo } });      // for each message its pictures, or null
+```
+
+- `EncodeAsync` also takes packed RGBA as an `int[]`, a JS typed array (`ImageData.Data`, which then never enters the .NET heap) or a view already on the device.
+- Give the pictures of the **whole** conversation at every call, earlier turns included. With `GgufGenerator` they are one list in the order of the prompt's `<|image_pad|>` tokens. Keep an `EncodedPicture` as long as its turn is in the chat; the prefix cache tells two pictures of one size apart.
+- A picture is resized as the original's processor does it, then every 32 x 32 pixels become one token. `Vision.MaxPixels` (4,194,304, which is 4,096 tokens) and `Vision.MinPixels` set the limits; smaller is faster and takes less
+  of the context. A prompt that does not fit with its pictures is refused, not cut.
+- `EncodeAsync` gives its working memory back after each picture.
+
+## Checked against
+
+The tokenizer against llama.cpp (1,575 of 1,575 texts). Gemma 3 270M against PyTorch (160 of 160 tokens). gpt-oss against llama.cpp (249 of 250 tokens). Qwen4 against a numpy implementation of the whole model, the vision tower
+too. Qwen3.5-0.8B with pictures against llama.cpp on the same weights. The figures and how they were taken: [CHANGELOG](../CHANGELOG.md), [the Qwen4 vision plan](../Plans/qwen4-vision-2026-12-22.md), [drafts](../Plans/qwen4-mtp-2026-12-22.md),
+[experts](../Plans/qwen4exp-expert-residency-2026-12-21.md).
+
+Related: [training](training.md) (LoRA), [many answers, one vote](test-time-search.md), a server with the OpenAI, Ollama and Anthropic APIs ([Example 06](../Examples/06.OllamaServer.Console)).

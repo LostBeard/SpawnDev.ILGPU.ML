@@ -65,6 +65,16 @@ public partial class FusedAttentionKernel
         };
     }
 
+    /// <summary>IEEE half: the first value of a pair in the lower half of the word.</summary>
+    private struct F16Word : IStoreWord
+    {
+        public static int Values() => 8;
+        public static F4 First(W16 w) => Two(w.a, w.b);
+        public static F4 Second(W16 w) => Two(w.c, w.d);
+        private static F4 Two(int x, int y) => new F4 { A = One((uint)x), B = One((uint)x >> 16), C = One((uint)y), D = One((uint)y >> 16) };
+        private static float One(uint bits) => PrecisionConvert.ConvertToSingle(Interop.IntAsFloat((ushort)bits));
+    }
+
     private MemoryBuffer1D<float, Stride1D.Dense>? _splitScratch;
     private readonly List<MemoryBuffer1D<float, Stride1D.Dense>> _retiredSplitScratch = new();
 
@@ -80,11 +90,17 @@ public partial class FusedAttentionKernel
         return _splitScratch.View;
     }
 
-    private void DisposeSplitScratch()
+    /// <summary>Frees the scratch whose size follows the context (the chunks' results here, the scores on WebGL) and the buffers it has outgrown; the next call that needs one allocates again. Only when every launch
+    /// issued so far has finished, and never while a recorded plan exists: it binds them. Returns the bytes freed.</summary>
+    public long ReleaseScratch()
     {
-        _splitScratch?.Dispose(); _splitScratch = null;
-        foreach (var b in _retiredSplitScratch) b.Dispose();
-        _retiredSplitScratch.Clear();
+        long freed = 0;
+        void Free(ref MemoryBuffer1D<float, Stride1D.Dense>? b) { if (b == null) return; freed += b.LengthInBytes; b.Dispose(); b = null; }
+        Free(ref _splitScratch); Free(ref _scores); Free(ref _scoreMax); Free(ref _scoreInvSum);
+        foreach (var b in _retiredSplitScratch) { freed += b.LengthInBytes; b.Dispose(); }
+        foreach (var b in _retiredScores) { freed += b.LengthInBytes; b.Dispose(); }
+        _retiredSplitScratch.Clear(); _retiredScores.Clear();
+        return freed;
     }
 
     private readonly Dictionary<(Type Word, Type Keys), object> _splitKeysKernels = new();
@@ -96,14 +112,14 @@ public partial class FusedAttentionKernel
     /// groups. Prompts are not captured: they go by today's keys everywhere.
     /// </summary>
     private int SplitKeysChunks<T>(ArrayView1D<float, Stride1D.Dense> Q, ArrayView1D<T, Stride1D.Dense> K, ArrayView1D<T, Stride1D.Dense> V, int nHeads, int headDim, int kvRowStride, int seqQ, int rowsPerQuery,
-        long keys, long mostKeys, bool ownKeys) where T : unmanaged
+        long keys, long mostKeys, bool ownKeys, bool windowed) where T : unmanaged
     {
         var type = _accelerator.AcceleratorType;
         if (!EnableSplitKeys || type is not (AcceleratorType.WebGPU or AcceleratorType.OpenCL or AcceleratorType.Cuda) || _accelerator.MaxGroupSize.X < StKeys) return 0;
-        int values = typeof(T) == typeof(float) ? 4 : typeof(T) == typeof(BFloat16) ? 8 : 0;
+        int values = typeof(T) == typeof(float) ? 4 : typeof(T) == typeof(BFloat16) || typeof(T) == typeof(global::ILGPU.Half) ? 8 : 0;
         if (values == 0 || headDim % 8 != 0 || kvRowStride % 8 != 0 || headDim / values > StKeys) return 0;
         bool step = seqQ <= StStepQueries;
-        if (rowsPerQuery > StMaxRows || !step && (EnableSplitKeysPrompts == false || EnableSplitKeysPrompts == null && PromptsStay(values == 4, nHeads, headDim, seqQ, rowsPerQuery, keys, ownKeys))) return 0;
+        if (rowsPerQuery > StMaxRows || !step && (EnableSplitKeysPrompts == false || EnableSplitKeysPrompts == null && PromptsStay(values == 4, typeof(T) == typeof(global::ILGPU.Half), nHeads, headDim, seqQ, rowsPerQuery, keys, ownKeys, windowed))) return 0;
         long walked = step && type == AcceleratorType.WebGPU ? mostKeys : keys;
         if (walked < SplitKeysMinKeys || !On16(Q) || !On16(K) || !On16(V)) return 0;
         return checked((int)((walked + StKeys - 1) / StKeys));
@@ -113,14 +129,20 @@ public partial class FusedAttentionKernel
     /// Prompts that are faster on the kernels with a few lanes a query, where those fit the heads (<see cref="UseRegister"/>, <see cref="UseLaneSplit"/>). MEASURED (FusedAttention_Prompt_Benchmark, RTX 4070; work = heads x
     /// queries x keys x width^2). bf16: short ones only, below 2^35 the split kernels took 0.9 to 2.9 times as long, above it 0.4 to 1.0 times (queries with keys of their own and four or more heads on a K/V head gain from
     /// 2^33 on); on WebGPU none, the other kernels read bf16 1 to 68 times as slowly. fp32, which those read 16 bytes at a time: heads of 64 (1.1 to 2.8 times as long here) and fewer than four heads on a K/V head
-    /// (1.0 to 2.8 times; an encoder's 12 heads of 64 over 1,370 patches: 1.8 ms there, 4.1 here), and short ones; the others gain 1.2 to 2.3 times.
+    /// (1.0 to 2.8 times; an encoder's 12 heads of 64 over 1,370 patches: 1.8 ms there, 4.1 here), short ones, and windows on
+    /// CUDA and OpenCL (1.0 to 1.3 times; WebGPU gains 1.6 to 1.9 times on them); the others gain 1.2 to 2.3 times. fp16 goes as bf16 on CUDA and OpenCL. On WebGPU with shader-f16 the other kernels read it natively: heads of 64
+    /// (1.1 to 1.6 times as long here), heads of 128 below 2^39 (up to 1.5 times) and wider ones below 2^35 (up to 1.4 times) stay there, the others gain 1.1 to 2.2 times;
+    /// so do lists of keys for heads of 128 and wider at every length measured (1.6 to 2.3 times).
     /// </summary>
-    private bool PromptsStay(bool fp32, int nHeads, int headDim, int seqQ, int rowsPerQuery, long keys, bool ownKeys)
+    private bool PromptsStay(bool fp32, bool fp16, int nHeads, int headDim, int seqQ, int rowsPerQuery, long keys, bool ownKeys, bool windowed)
     {
         if (!(UseRegister(headDim) || UseLaneSplit(headDim))) return false;
         double work = (double)nHeads * seqQ * keys * headDim * headDim;
-        if (fp32) return rowsPerQuery < 4 || headDim < 128 || work < 1L << 36;
-        return _accelerator.AcceleratorType != AcceleratorType.WebGPU && work < (ownKeys && rowsPerQuery >= 4 ? 1L << 33 : 1L << 35);
+        bool webGpu = _accelerator.AcceleratorType == AcceleratorType.WebGPU;
+        if (fp32) return rowsPerQuery < 4 || headDim < 128 || work < 1L << 36 || windowed && !webGpu;
+        if (webGpu) return fp16 && _accelerator is global::SpawnDev.ILGPU.WebGPU.WebGPUAccelerator { Backend.HasShaderF16: true }
+            && (headDim < 128 || !(ownKeys && !windowed) && work < (headDim < 256 ? 1L << 39 : 1L << 35));
+        return work < (ownKeys && rowsPerQuery >= 4 ? 1L << 33 : 1L << 35);
     }
 
     private static bool On16<T>(ArrayView1D<T, Stride1D.Dense> view) where T : unmanaged => (((IContiguousArrayView)view.BaseView).IndexInBytes & 15) == 0;
@@ -129,7 +151,7 @@ public partial class FusedAttentionKernel
         ArrayView1D<float, Stride1D.Dense> sinks, ArrayView1D<int, Stride1D.Dense> p, ArrayView1D<float, Stride1D.Dense>? list, bool windowed, int nHeads, int kvHeads, int seqQ, int headDim, bool causal, int kvOffset, int chunks)
         where T : unmanaged, INumber<T>
     {
-        if (typeof(T) == typeof(float)) Word<Fp32Word>(); else Word<Bf16Word>();
+        if (typeof(T) == typeof(float)) Word<Fp32Word>(); else if (typeof(T) == typeof(BFloat16)) Word<Bf16Word>(); else Word<F16Word>();
         SplitKeysCalls++;
 
         void Word<TWord>() where TWord : struct, IStoreWord

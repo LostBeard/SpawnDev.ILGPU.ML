@@ -2,6 +2,61 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## Unreleased
+
+Needs SpawnDev.ILGPU 5.4.96 (local arrays of more than 32 elements).
+
+**Changes what existing models give**
+
+- **GGUF tokenizer: text is split into the pre-tokenizer's words before merging**, as llama.cpp does (66 pre-tokenizer names; an unknown one is refused). Every model with a GPT-2 style vocabulary (Qwen, Llama 3,
+  SmolLM, ...) got wrong tokens for indentation, runs of spaces, digits and line ends. 1,575 of 1,575 texts equal llama.cpp's now, and it is far faster (40 documents: 7.7 s -> 0.3 s).
+- **ONNX quantized operators give ONNX Runtime's integers.** `QuantizeLinear` cut int8 off at 0 and ignored `axis`, `QLinearConv` ran on the raw integers, `QLinearMatMul` did not round. They, and ONNX Runtime's own `QLinear*`
+  operators, are rewritten at load into `DequantizeLinear`, the ordinary operator and `QuantizeLinear`, with scales per axis or block and int8, uint8, int16 and uint16.
+- `Gelu` honours `approximate = "tanh"` (it always computed the exact form), and the Gemma family uses it, as its configuration says. Gemma 3 270M: 160 of 160 tokens as PyTorch, log-probabilities within 0.001.
+- `Gemm` ignored `beta`, scaled `C` by `alpha`, and read every `C` as one value a column; a full matrix or one value a row works now.
+- A linear layer with fp16 weights and a fused sigmoid or tanh left the activation out.
+- **gpt-oss from llama.cpp's files ran without its attention sinks and without YaRN**: 88 of 250 tokens as llama.cpp, now 249 of 250. Loading a GGUF names the tensors that no node uses, so such a gap is reported.
+- Chats with Qwen3 and Qwen3.5 follow the template's reasoning: Qwen3.5's prompt ends in an open `<think>`, and the reasoning of earlier answers is no longer sent back.
+- Gemma on WebGPU: a sliding window was lost when a decode step was captured and replayed; the windowed blocks then attended to the whole context.
+- LFM2 on WebGPU goes on from the last answer in a chat's next turn; it read the whole prompt again. And when recording a decode step fails, decoding goes on from the right position (it was two tokens further).
+- `GgufGenerator` computes the logits of the last position only (1 GB less per 1,000 prompt tokens with a vocabulary of 248,320). `lastPositionLogits` on the loaders sets it per load.
+
+**New**
+
+- **Qwen4 35B-A3B**, a mixture of experts of 36 GB, on a 12 GB card (CUDA): hyper-connections, Gated DeltaNet, the n-gram table read row by row from the file, sparse attention past 2,051 tokens, its chat format, and speculative
+  decoding with the model's own drafts (on by default on CUDA; the same tokens). About 37 ms a token on an RTX 2060.
+- **Pictures in a chat, with Qwen4 and Qwen3.5** (and on the AI Chat page): `CreateAsync(..., mmproj: stream)` on `GgufGenerator`, or `CreateFromStreamAsync` on `GgufTextGenerationPipeline`, loads the vision tower, `Vision.EncodeAsync` takes a picture of any size, `GenerateAsync(..., pictures: ...)` several of them in one chat.
+- [Docs/language-models.md](Docs/language-models.md): chats from GGUF files, the two engines, memory, pictures.
+- `kvPrecision` on `GgufGenerator`: the K/V store in bf16 (as before), fp32, or the new fp16, which has the size of bf16 and an eighth of its rounding error.
+- Device memory goes back when it should: `InferenceSession.ReleaseWorkingMemory` and `Dispose` free the kernels' own scratch too (attention's split keys and values stayed until the garbage collector ran), and `ReleaseWorkingMemory` what a session kept for each size of input (a vision tower's
+  position embedding, resized for every size of picture). A `GgufGenerator` load that fails leaves nothing behind, and its `DeviceBytes` counts the vision tower.
+- Fixed: a prompt run again beside a recorded decode step (WebGPU) or a captured CUDA graph could free buffers the recording still writes (WebGPU: "used in submit while destroyed").
+- **Mixture-of-experts models larger than the device's memory**: the experts stay in host memory and move through a pool on the device, sized from what is free (`expertCacheBytes`). The output does not depend on the pool's size.
+- Split GGUF models (`name-00001-of-00003.gguf`), from files and from the hub. GGUF types IQ4_NL and Q5_K. YaRN and linear RoPE scaling from the file's keys.
+- SD Turbo runs on Wasm, for machines without a GPU: 256 x 256 in 41 s instead of 304 (fp16 convolutions on the CPU kernels). `/generate` falls back to it.
+
+**Faster**
+
+- **Attention spreads its keys over many thread groups** (WebGPU, OpenCL, CUDA; no subgroups needed). RTX 4070:
+  a decode step at 1,024 keys on WebGPU 1.5-1.8 -> 0.11-0.13 ms, at 4,096 keys 5.8-6.8 -> 0.13-0.15 ms; Gemma 3 270M reads 1,769 tokens on WebGPU in 151 ms instead of 2,067, on CUDA in 106 instead of 144, on OpenCL in 125 instead of 173.
+- Attention with a sliding window walks the window instead of every key.
+- On CUDA with tensor cores: attention with heads of 72 (Qwen4's vision tower) 57.4 -> 6.0 ms over 4,096 tokens, and linear layers with fp16 weights 1.5 to 6 times faster from 16 rows on (RTX 4070).
+- Steps of two to eight tokens read each weight once: four tokens of a cut of Qwen4 on an RTX 2060 33 -> 13 ms.
+- `GgufGenerator` and `GgufTextGenerationPipeline` on WebGPU decode by replaying a recorded step without being asked to (`EnableWebGPUDecodeCapture` was off by default), and Qwen3.5 can (its Gated DeltaNet state had ruled that out).
+- WebGPU submits by the amount of queued work instead of after every heavy node: D-FINE-S 54 / 49 -> 45 / 42 ms a picture.
+- `CopyToHostAsync(offset, count)` reads only that range. After a long prompt every token of a mixture-of-experts model copied a megabyte per block.
+- Many small ranges of a model in browser storage are read in one call: 32,768 rows in 0.35 s, one by one about 35 s.
+
+**Fixed**
+
+- ONNX constants stored as int16, uint16, uint32, uint64 or packed int4, uint4, int2 and uint2 are read; a model with one failed to load.
+- Decoding kept every scratch buffer it had outgrown (split K/V attention: 2.1 GB at 32,000 tokens). They grow by doubling now.
+- A run in which a node throws gives its buffers back to the pool.
+- The WebGPU, CUDA and session captures refuse graphs whose launches depend on data read back during the run (mixture-of-experts routing); such a capture ended the CUDA process.
+- `OpfsModelCache` keeps an entry whose files another tab holds open, instead of losing track of it.
+
+**Tests**: comparisons fail on NaN and on short outputs. The xUnit project is gone; what only it covered runs on every backend with the other tests.
+
 ## 5.8.83
 
 On SpawnDev.ILGPU 5.4.92. Its Wasm backend now keeps buffers in place between launches by default ("buffer homes"): a buffer read the same way by

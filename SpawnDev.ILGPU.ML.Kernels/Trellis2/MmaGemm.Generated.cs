@@ -23266,6 +23266,770 @@ internal static class MmaGemm
         }
     }
 
+    /// <summary>C[M,N] = A[M,K] W[K,N] (+ bias) at fp32 accuracy for an fp16 weight as MatMul has it: fp16 hi + lo activations (scale from Scl[0] = max|A|), two MMAs a step. K a multiple of 4,
+    /// N of 8. grid = tiles * splits, group = 256; split s covers kChunk (a multiple of BK) of K and writes its scaled partial sum to C[s M N + ...]; one split: kChunk >= K.</summary>
+    public static void KernelF16x2Linear(F4V A, U4V Wkn, FV bias, FV C, UV Scl, int M, int K, int N, int kChunk, int hasBias)
+    {
+        float sA = MmaAttention.Pow2Scale(Scl[0]), outScale = 1f / sA;
+        int numTilesN = (N + BN - 1) / BN, numTiles = ((M + BM - 1) / BM) * numTilesN;
+        int split = Grid.IdxX / numTiles, tileIdx = Grid.IdxX - split * numTiles;
+        int kBegin = split * kChunk, kEnd = kChunk < K - kBegin ? kBegin + kChunk : K;
+        int tileRow = tileIdx / numTilesN, tileCol = tileIdx - tileRow * numTilesN;
+        long cOff = (long)split * M * N;
+        int tid = Group.IdxX, warp = tid >> 5, lane = tid & 31;
+        int g = lane >> 2, t = lane & 3, wm = warp >> 2, wn = warp & 3;
+        var aS = SharedMemory.Allocate<uint>(BM * RowWords);
+        var aL = SharedMemory.Allocate<uint>(BM * RowWords);
+        var bS = SharedMemory.Allocate<uint>(BN * RowWords);
+        float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
+        float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
+        float c020 = 0f, c021 = 0f, c022 = 0f, c023 = 0f;
+        float c030 = 0f, c031 = 0f, c032 = 0f, c033 = 0f;
+        float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
+        float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+        float c120 = 0f, c121 = 0f, c122 = 0f, c123 = 0f;
+        float c130 = 0f, c131 = 0f, c132 = 0f, c133 = 0f;
+        float c200 = 0f, c201 = 0f, c202 = 0f, c203 = 0f;
+        float c210 = 0f, c211 = 0f, c212 = 0f, c213 = 0f;
+        float c220 = 0f, c221 = 0f, c222 = 0f, c223 = 0f;
+        float c230 = 0f, c231 = 0f, c232 = 0f, c233 = 0f;
+        float c300 = 0f, c301 = 0f, c302 = 0f, c303 = 0f;
+        float c310 = 0f, c311 = 0f, c312 = 0f, c313 = 0f;
+        float c320 = 0f, c321 = 0f, c322 = 0f, c323 = 0f;
+        float c330 = 0f, c331 = 0f, c332 = 0f, c333 = 0f;
+        int arow = tid >> 3, a4 = tid & 7;       // x: 32 rows of 8 x 4 values, four times
+        int kp = tid & 15, ng = tid >> 4;        // W: 16 pairs of rows k, 16 groups of 8 columns n
+        int aRg0 = tileRow * BM + arow + 0; int aOk0 = aRg0 < M ? 1 : 0; long aBase0 = (long)aRg0 * (K >> 2);
+        int aRg1 = tileRow * BM + arow + 32; int aOk1 = aRg1 < M ? 1 : 0; long aBase1 = (long)aRg1 * (K >> 2);
+        int aRg2 = tileRow * BM + arow + 64; int aOk2 = aRg2 < M ? 1 : 0; long aBase2 = (long)aRg2 * (K >> 2);
+        int aRg3 = tileRow * BM + arow + 96; int aOk3 = aRg3 < M ? 1 : 0; long aBase3 = (long)aRg3 * (K >> 2);
+        int wCol = (tileCol * BN >> 3) + ng, wRow = N >> 3, wOk = wCol < wRow ? 1 : 0;
+        F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
+        U4 pb0 = default, pb1 = default;
+        {
+            int ka = kBegin + 4 * a4, kb = kBegin + 2 * kp;
+            pa0 = aOk0 != 0 && ka < K ? A[aBase0 + (ka >> 2)] : default(F4);
+            pa1 = aOk1 != 0 && ka < K ? A[aBase1 + (ka >> 2)] : default(F4);
+            pa2 = aOk2 != 0 && ka < K ? A[aBase2 + (ka >> 2)] : default(F4);
+            pa3 = aOk3 != 0 && ka < K ? A[aBase3 + (ka >> 2)] : default(F4);
+            pb0 = wOk != 0 && kb < K ? Wkn[(long)(kb + 0) * wRow + wCol] : default(U4);
+            pb1 = wOk != 0 && kb < K ? Wkn[(long)(kb + 1) * wRow + wCol] : default(U4);
+        }
+        for (int kt = kBegin; kt < kEnd; kt += BK)
+        {
+            { float x0 = pa0.X * sA, x1 = pa0.Y * sA; float h0 = R16(x0), h1 = R16(x1); aS[(arow + 0) * RowWords + a4 * 2 + 0] = PackF16(h0, h1); aL[(arow + 0) * RowWords + a4 * 2 + 0] = PackF16(x0 - h0, x1 - h1); }
+            { float x0 = pa0.Z * sA, x1 = pa0.W * sA; float h0 = R16(x0), h1 = R16(x1); aS[(arow + 0) * RowWords + a4 * 2 + 1] = PackF16(h0, h1); aL[(arow + 0) * RowWords + a4 * 2 + 1] = PackF16(x0 - h0, x1 - h1); }
+            { float x0 = pa1.X * sA, x1 = pa1.Y * sA; float h0 = R16(x0), h1 = R16(x1); aS[(arow + 32) * RowWords + a4 * 2 + 0] = PackF16(h0, h1); aL[(arow + 32) * RowWords + a4 * 2 + 0] = PackF16(x0 - h0, x1 - h1); }
+            { float x0 = pa1.Z * sA, x1 = pa1.W * sA; float h0 = R16(x0), h1 = R16(x1); aS[(arow + 32) * RowWords + a4 * 2 + 1] = PackF16(h0, h1); aL[(arow + 32) * RowWords + a4 * 2 + 1] = PackF16(x0 - h0, x1 - h1); }
+            { float x0 = pa2.X * sA, x1 = pa2.Y * sA; float h0 = R16(x0), h1 = R16(x1); aS[(arow + 64) * RowWords + a4 * 2 + 0] = PackF16(h0, h1); aL[(arow + 64) * RowWords + a4 * 2 + 0] = PackF16(x0 - h0, x1 - h1); }
+            { float x0 = pa2.Z * sA, x1 = pa2.W * sA; float h0 = R16(x0), h1 = R16(x1); aS[(arow + 64) * RowWords + a4 * 2 + 1] = PackF16(h0, h1); aL[(arow + 64) * RowWords + a4 * 2 + 1] = PackF16(x0 - h0, x1 - h1); }
+            { float x0 = pa3.X * sA, x1 = pa3.Y * sA; float h0 = R16(x0), h1 = R16(x1); aS[(arow + 96) * RowWords + a4 * 2 + 0] = PackF16(h0, h1); aL[(arow + 96) * RowWords + a4 * 2 + 0] = PackF16(x0 - h0, x1 - h1); }
+            { float x0 = pa3.Z * sA, x1 = pa3.W * sA; float h0 = R16(x0), h1 = R16(x1); aS[(arow + 96) * RowWords + a4 * 2 + 1] = PackF16(h0, h1); aL[(arow + 96) * RowWords + a4 * 2 + 1] = PackF16(x0 - h0, x1 - h1); }
+            bS[(ng * 8 + 0) * RowWords + kp] = (pb0.X & 0xFFFFu) | (pb1.X << 16); bS[(ng * 8 + 1) * RowWords + kp] = (pb0.X >> 16) | (pb1.X & 0xFFFF0000u);
+            bS[(ng * 8 + 2) * RowWords + kp] = (pb0.Y & 0xFFFFu) | (pb1.Y << 16); bS[(ng * 8 + 3) * RowWords + kp] = (pb0.Y >> 16) | (pb1.Y & 0xFFFF0000u);
+            bS[(ng * 8 + 4) * RowWords + kp] = (pb0.Z & 0xFFFFu) | (pb1.Z << 16); bS[(ng * 8 + 5) * RowWords + kp] = (pb0.Z >> 16) | (pb1.Z & 0xFFFF0000u);
+            bS[(ng * 8 + 6) * RowWords + kp] = (pb0.W & 0xFFFFu) | (pb1.W << 16); bS[(ng * 8 + 7) * RowWords + kp] = (pb0.W >> 16) | (pb1.W & 0xFFFF0000u);
+            Group.Barrier();
+            if (kt + BK < kEnd)
+            {
+                int ka = kt + BK + 4 * a4, kb = kt + BK + 2 * kp;
+                pa0 = aOk0 != 0 && ka < K ? A[aBase0 + (ka >> 2)] : default(F4);
+                pa1 = aOk1 != 0 && ka < K ? A[aBase1 + (ka >> 2)] : default(F4);
+                pa2 = aOk2 != 0 && ka < K ? A[aBase2 + (ka >> 2)] : default(F4);
+                pa3 = aOk3 != 0 && ka < K ? A[aBase3 + (ka >> 2)] : default(F4);
+                pb0 = wOk != 0 && kb < K ? Wkn[(long)(kb + 0) * wRow + wCol] : default(U4);
+                pb1 = wOk != 0 && kb < K ? Wkn[(long)(kb + 1) * wRow + wCol] : default(U4);
+            }
+            for (int s = 0; s < 2; s++)
+            {
+                int kw = s * 8;
+                int br0 = (wn * 32 + 0 + g) * RowWords + kw + t;
+                uint b00 = bS[br0], b01 = bS[br0 + 4];
+                int br1 = (wn * 32 + 8 + g) * RowWords + kw + t;
+                uint b10 = bS[br1], b11 = bS[br1 + 4];
+                int br2 = (wn * 32 + 16 + g) * RowWords + kw + t;
+                uint b20 = bS[br2], b21 = bS[br2 + 4];
+                int br3 = (wn * 32 + 24 + g) * RowWords + kw + t;
+                uint b30 = bS[br3], b31 = bS[br3 + 4];
+                int ar0 = (wm * 64 + 0 + g) * RowWords + kw + t;
+                uint ah00 = aS[ar0], ah01 = aS[ar0 + 8 * RowWords], ah02 = aS[ar0 + 4], ah03 = aS[ar0 + 8 * RowWords + 4];
+                uint al00 = aL[ar0], al01 = aL[ar0 + 8 * RowWords], al02 = aL[ar0 + 4], al03 = aL[ar0 + 8 * RowWords + 4];
+                int ar1 = (wm * 64 + 16 + g) * RowWords + kw + t;
+                uint ah10 = aS[ar1], ah11 = aS[ar1 + 8 * RowWords], ah12 = aS[ar1 + 4], ah13 = aS[ar1 + 8 * RowWords + 4];
+                uint al10 = aL[ar1], al11 = aL[ar1 + 8 * RowWords], al12 = aL[ar1 + 4], al13 = aL[ar1 + 8 * RowWords + 4];
+                int ar2 = (wm * 64 + 32 + g) * RowWords + kw + t;
+                uint ah20 = aS[ar2], ah21 = aS[ar2 + 8 * RowWords], ah22 = aS[ar2 + 4], ah23 = aS[ar2 + 8 * RowWords + 4];
+                uint al20 = aL[ar2], al21 = aL[ar2 + 8 * RowWords], al22 = aL[ar2 + 4], al23 = aL[ar2 + 8 * RowWords + 4];
+                int ar3 = (wm * 64 + 48 + g) * RowWords + kw + t;
+                uint ah30 = aS[ar3], ah31 = aS[ar3 + 8 * RowWords], ah32 = aS[ar3 + 4], ah33 = aS[ar3 + 8 * RowWords + 4];
+                uint al30 = aL[ar3], al31 = aL[ar3 + 8 * RowWords], al32 = aL[ar3 + 4], al33 = aL[ar3 + 8 * RowWords + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float e0, out float e1, out float e2, out float e3, ah00, ah01, ah02, ah03, b00, b01, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float d0, out float d1, out float d2, out float d3, al00, al01, al02, al03, b00, b01, e0, e1, e2, e3);
+                c000 += d0; c001 += d1; c002 += d2; c003 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float e0, out float e1, out float e2, out float e3, ah00, ah01, ah02, ah03, b10, b11, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float d0, out float d1, out float d2, out float d3, al00, al01, al02, al03, b10, b11, e0, e1, e2, e3);
+                c010 += d0; c011 += d1; c012 += d2; c013 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float e0, out float e1, out float e2, out float e3, ah00, ah01, ah02, ah03, b20, b21, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float d0, out float d1, out float d2, out float d3, al00, al01, al02, al03, b20, b21, e0, e1, e2, e3);
+                c020 += d0; c021 += d1; c022 += d2; c023 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float e0, out float e1, out float e2, out float e3, ah00, ah01, ah02, ah03, b30, b31, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float d0, out float d1, out float d2, out float d3, al00, al01, al02, al03, b30, b31, e0, e1, e2, e3);
+                c030 += d0; c031 += d1; c032 += d2; c033 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float e0, out float e1, out float e2, out float e3, ah10, ah11, ah12, ah13, b00, b01, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float d0, out float d1, out float d2, out float d3, al10, al11, al12, al13, b00, b01, e0, e1, e2, e3);
+                c100 += d0; c101 += d1; c102 += d2; c103 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float e0, out float e1, out float e2, out float e3, ah10, ah11, ah12, ah13, b10, b11, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float d0, out float d1, out float d2, out float d3, al10, al11, al12, al13, b10, b11, e0, e1, e2, e3);
+                c110 += d0; c111 += d1; c112 += d2; c113 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float e0, out float e1, out float e2, out float e3, ah10, ah11, ah12, ah13, b20, b21, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float d0, out float d1, out float d2, out float d3, al10, al11, al12, al13, b20, b21, e0, e1, e2, e3);
+                c120 += d0; c121 += d1; c122 += d2; c123 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float e0, out float e1, out float e2, out float e3, ah10, ah11, ah12, ah13, b30, b31, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float d0, out float d1, out float d2, out float d3, al10, al11, al12, al13, b30, b31, e0, e1, e2, e3);
+                c130 += d0; c131 += d1; c132 += d2; c133 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float e0, out float e1, out float e2, out float e3, ah20, ah21, ah22, ah23, b00, b01, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float d0, out float d1, out float d2, out float d3, al20, al21, al22, al23, b00, b01, e0, e1, e2, e3);
+                c200 += d0; c201 += d1; c202 += d2; c203 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float e0, out float e1, out float e2, out float e3, ah20, ah21, ah22, ah23, b10, b11, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float d0, out float d1, out float d2, out float d3, al20, al21, al22, al23, b10, b11, e0, e1, e2, e3);
+                c210 += d0; c211 += d1; c212 += d2; c213 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float e0, out float e1, out float e2, out float e3, ah20, ah21, ah22, ah23, b20, b21, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float d0, out float d1, out float d2, out float d3, al20, al21, al22, al23, b20, b21, e0, e1, e2, e3);
+                c220 += d0; c221 += d1; c222 += d2; c223 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float e0, out float e1, out float e2, out float e3, ah20, ah21, ah22, ah23, b30, b31, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float d0, out float d1, out float d2, out float d3, al20, al21, al22, al23, b30, b31, e0, e1, e2, e3);
+                c230 += d0; c231 += d1; c232 += d2; c233 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float e0, out float e1, out float e2, out float e3, ah30, ah31, ah32, ah33, b00, b01, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float d0, out float d1, out float d2, out float d3, al30, al31, al32, al33, b00, b01, e0, e1, e2, e3);
+                c300 += d0; c301 += d1; c302 += d2; c303 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float e0, out float e1, out float e2, out float e3, ah30, ah31, ah32, ah33, b10, b11, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float d0, out float d1, out float d2, out float d3, al30, al31, al32, al33, b10, b11, e0, e1, e2, e3);
+                c310 += d0; c311 += d1; c312 += d2; c313 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float e0, out float e1, out float e2, out float e3, ah30, ah31, ah32, ah33, b20, b21, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float d0, out float d1, out float d2, out float d3, al30, al31, al32, al33, b20, b21, e0, e1, e2, e3);
+                c320 += d0; c321 += d1; c322 += d2; c323 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float e0, out float e1, out float e2, out float e3, ah30, ah31, ah32, ah33, b30, b31, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};", out float d0, out float d1, out float d2, out float d3, al30, al31, al32, al33, b30, b31, e0, e1, e2, e3);
+                c330 += d0; c331 += d1; c332 += d2; c333 += d3;
+                }
+            }
+            Group.Barrier();
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c000 * outScale + bias0; C[at + 1] = c001 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c002 * outScale + bias0; C[at + 1] = c003 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c010 * outScale + bias0; C[at + 1] = c011 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c012 * outScale + bias0; C[at + 1] = c013 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c020 * outScale + bias0; C[at + 1] = c021 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c022 * outScale + bias0; C[at + 1] = c023 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c030 * outScale + bias0; C[at + 1] = c031 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c032 * outScale + bias0; C[at + 1] = c033 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c100 * outScale + bias0; C[at + 1] = c101 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c102 * outScale + bias0; C[at + 1] = c103 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c110 * outScale + bias0; C[at + 1] = c111 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c112 * outScale + bias0; C[at + 1] = c113 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c120 * outScale + bias0; C[at + 1] = c121 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c122 * outScale + bias0; C[at + 1] = c123 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c130 * outScale + bias0; C[at + 1] = c131 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c132 * outScale + bias0; C[at + 1] = c133 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c200 * outScale + bias0; C[at + 1] = c201 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c202 * outScale + bias0; C[at + 1] = c203 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c210 * outScale + bias0; C[at + 1] = c211 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c212 * outScale + bias0; C[at + 1] = c213 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c220 * outScale + bias0; C[at + 1] = c221 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c222 * outScale + bias0; C[at + 1] = c223 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c230 * outScale + bias0; C[at + 1] = c231 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c232 * outScale + bias0; C[at + 1] = c233 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c300 * outScale + bias0; C[at + 1] = c301 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c302 * outScale + bias0; C[at + 1] = c303 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c310 * outScale + bias0; C[at + 1] = c311 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c312 * outScale + bias0; C[at + 1] = c313 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c320 * outScale + bias0; C[at + 1] = c321 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c322 * outScale + bias0; C[at + 1] = c323 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c330 * outScale + bias0; C[at + 1] = c331 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c332 * outScale + bias0; C[at + 1] = c333 * outScale + bias1; }
+            }
+        }
+    }
+
+    /// <summary>C[M,N] = A[M,K] W[K,N] (+ bias) at fp32 accuracy for an fp16 weight as MatMul has it: fp16 hi + lo activations (scale from Scl[0] = max|A|), two MMAs a step. K a multiple of 4,
+    /// N of 8. grid = tiles * splits, group = 256; split s covers kChunk (a multiple of BK) of K and writes its scaled partial sum to C[s M N + ...]; one split: kChunk >= K. Turing (m16n8k8 only).</summary>
+    public static void KernelF16x2LinearSm75(F4V A, U4V Wkn, FV bias, FV C, UV Scl, int M, int K, int N, int kChunk, int hasBias)
+    {
+        float sA = MmaAttention.Pow2Scale(Scl[0]), outScale = 1f / sA;
+        int numTilesN = (N + BN - 1) / BN, numTiles = ((M + BM - 1) / BM) * numTilesN;
+        int split = Grid.IdxX / numTiles, tileIdx = Grid.IdxX - split * numTiles;
+        int kBegin = split * kChunk, kEnd = kChunk < K - kBegin ? kBegin + kChunk : K;
+        int tileRow = tileIdx / numTilesN, tileCol = tileIdx - tileRow * numTilesN;
+        long cOff = (long)split * M * N;
+        int tid = Group.IdxX, warp = tid >> 5, lane = tid & 31;
+        int g = lane >> 2, t = lane & 3, wm = warp >> 2, wn = warp & 3;
+        var aS = SharedMemory.Allocate<uint>(BM * RowWords);
+        var aL = SharedMemory.Allocate<uint>(BM * RowWords);
+        var bS = SharedMemory.Allocate<uint>(BN * RowWords);
+        float c000 = 0f, c001 = 0f, c002 = 0f, c003 = 0f;
+        float c010 = 0f, c011 = 0f, c012 = 0f, c013 = 0f;
+        float c020 = 0f, c021 = 0f, c022 = 0f, c023 = 0f;
+        float c030 = 0f, c031 = 0f, c032 = 0f, c033 = 0f;
+        float c100 = 0f, c101 = 0f, c102 = 0f, c103 = 0f;
+        float c110 = 0f, c111 = 0f, c112 = 0f, c113 = 0f;
+        float c120 = 0f, c121 = 0f, c122 = 0f, c123 = 0f;
+        float c130 = 0f, c131 = 0f, c132 = 0f, c133 = 0f;
+        float c200 = 0f, c201 = 0f, c202 = 0f, c203 = 0f;
+        float c210 = 0f, c211 = 0f, c212 = 0f, c213 = 0f;
+        float c220 = 0f, c221 = 0f, c222 = 0f, c223 = 0f;
+        float c230 = 0f, c231 = 0f, c232 = 0f, c233 = 0f;
+        float c300 = 0f, c301 = 0f, c302 = 0f, c303 = 0f;
+        float c310 = 0f, c311 = 0f, c312 = 0f, c313 = 0f;
+        float c320 = 0f, c321 = 0f, c322 = 0f, c323 = 0f;
+        float c330 = 0f, c331 = 0f, c332 = 0f, c333 = 0f;
+        int arow = tid >> 3, a4 = tid & 7;       // x: 32 rows of 8 x 4 values, four times
+        int kp = tid & 15, ng = tid >> 4;        // W: 16 pairs of rows k, 16 groups of 8 columns n
+        int aRg0 = tileRow * BM + arow + 0; int aOk0 = aRg0 < M ? 1 : 0; long aBase0 = (long)aRg0 * (K >> 2);
+        int aRg1 = tileRow * BM + arow + 32; int aOk1 = aRg1 < M ? 1 : 0; long aBase1 = (long)aRg1 * (K >> 2);
+        int aRg2 = tileRow * BM + arow + 64; int aOk2 = aRg2 < M ? 1 : 0; long aBase2 = (long)aRg2 * (K >> 2);
+        int aRg3 = tileRow * BM + arow + 96; int aOk3 = aRg3 < M ? 1 : 0; long aBase3 = (long)aRg3 * (K >> 2);
+        int wCol = (tileCol * BN >> 3) + ng, wRow = N >> 3, wOk = wCol < wRow ? 1 : 0;
+        F4 pa0 = default, pa1 = default, pa2 = default, pa3 = default;
+        U4 pb0 = default, pb1 = default;
+        {
+            int ka = kBegin + 4 * a4, kb = kBegin + 2 * kp;
+            pa0 = aOk0 != 0 && ka < K ? A[aBase0 + (ka >> 2)] : default(F4);
+            pa1 = aOk1 != 0 && ka < K ? A[aBase1 + (ka >> 2)] : default(F4);
+            pa2 = aOk2 != 0 && ka < K ? A[aBase2 + (ka >> 2)] : default(F4);
+            pa3 = aOk3 != 0 && ka < K ? A[aBase3 + (ka >> 2)] : default(F4);
+            pb0 = wOk != 0 && kb < K ? Wkn[(long)(kb + 0) * wRow + wCol] : default(U4);
+            pb1 = wOk != 0 && kb < K ? Wkn[(long)(kb + 1) * wRow + wCol] : default(U4);
+        }
+        for (int kt = kBegin; kt < kEnd; kt += BK)
+        {
+            { float x0 = pa0.X * sA, x1 = pa0.Y * sA; float h0 = R16(x0), h1 = R16(x1); aS[(arow + 0) * RowWords + a4 * 2 + 0] = PackF16Sm75(h0, h1); aL[(arow + 0) * RowWords + a4 * 2 + 0] = PackF16Sm75(x0 - h0, x1 - h1); }
+            { float x0 = pa0.Z * sA, x1 = pa0.W * sA; float h0 = R16(x0), h1 = R16(x1); aS[(arow + 0) * RowWords + a4 * 2 + 1] = PackF16Sm75(h0, h1); aL[(arow + 0) * RowWords + a4 * 2 + 1] = PackF16Sm75(x0 - h0, x1 - h1); }
+            { float x0 = pa1.X * sA, x1 = pa1.Y * sA; float h0 = R16(x0), h1 = R16(x1); aS[(arow + 32) * RowWords + a4 * 2 + 0] = PackF16Sm75(h0, h1); aL[(arow + 32) * RowWords + a4 * 2 + 0] = PackF16Sm75(x0 - h0, x1 - h1); }
+            { float x0 = pa1.Z * sA, x1 = pa1.W * sA; float h0 = R16(x0), h1 = R16(x1); aS[(arow + 32) * RowWords + a4 * 2 + 1] = PackF16Sm75(h0, h1); aL[(arow + 32) * RowWords + a4 * 2 + 1] = PackF16Sm75(x0 - h0, x1 - h1); }
+            { float x0 = pa2.X * sA, x1 = pa2.Y * sA; float h0 = R16(x0), h1 = R16(x1); aS[(arow + 64) * RowWords + a4 * 2 + 0] = PackF16Sm75(h0, h1); aL[(arow + 64) * RowWords + a4 * 2 + 0] = PackF16Sm75(x0 - h0, x1 - h1); }
+            { float x0 = pa2.Z * sA, x1 = pa2.W * sA; float h0 = R16(x0), h1 = R16(x1); aS[(arow + 64) * RowWords + a4 * 2 + 1] = PackF16Sm75(h0, h1); aL[(arow + 64) * RowWords + a4 * 2 + 1] = PackF16Sm75(x0 - h0, x1 - h1); }
+            { float x0 = pa3.X * sA, x1 = pa3.Y * sA; float h0 = R16(x0), h1 = R16(x1); aS[(arow + 96) * RowWords + a4 * 2 + 0] = PackF16Sm75(h0, h1); aL[(arow + 96) * RowWords + a4 * 2 + 0] = PackF16Sm75(x0 - h0, x1 - h1); }
+            { float x0 = pa3.Z * sA, x1 = pa3.W * sA; float h0 = R16(x0), h1 = R16(x1); aS[(arow + 96) * RowWords + a4 * 2 + 1] = PackF16Sm75(h0, h1); aL[(arow + 96) * RowWords + a4 * 2 + 1] = PackF16Sm75(x0 - h0, x1 - h1); }
+            bS[(ng * 8 + 0) * RowWords + kp] = (pb0.X & 0xFFFFu) | (pb1.X << 16); bS[(ng * 8 + 1) * RowWords + kp] = (pb0.X >> 16) | (pb1.X & 0xFFFF0000u);
+            bS[(ng * 8 + 2) * RowWords + kp] = (pb0.Y & 0xFFFFu) | (pb1.Y << 16); bS[(ng * 8 + 3) * RowWords + kp] = (pb0.Y >> 16) | (pb1.Y & 0xFFFF0000u);
+            bS[(ng * 8 + 4) * RowWords + kp] = (pb0.Z & 0xFFFFu) | (pb1.Z << 16); bS[(ng * 8 + 5) * RowWords + kp] = (pb0.Z >> 16) | (pb1.Z & 0xFFFF0000u);
+            bS[(ng * 8 + 6) * RowWords + kp] = (pb0.W & 0xFFFFu) | (pb1.W << 16); bS[(ng * 8 + 7) * RowWords + kp] = (pb0.W >> 16) | (pb1.W & 0xFFFF0000u);
+            Group.Barrier();
+            if (kt + BK < kEnd)
+            {
+                int ka = kt + BK + 4 * a4, kb = kt + BK + 2 * kp;
+                pa0 = aOk0 != 0 && ka < K ? A[aBase0 + (ka >> 2)] : default(F4);
+                pa1 = aOk1 != 0 && ka < K ? A[aBase1 + (ka >> 2)] : default(F4);
+                pa2 = aOk2 != 0 && ka < K ? A[aBase2 + (ka >> 2)] : default(F4);
+                pa3 = aOk3 != 0 && ka < K ? A[aBase3 + (ka >> 2)] : default(F4);
+                pb0 = wOk != 0 && kb < K ? Wkn[(long)(kb + 0) * wRow + wCol] : default(U4);
+                pb1 = wOk != 0 && kb < K ? Wkn[(long)(kb + 1) * wRow + wCol] : default(U4);
+            }
+            for (int s = 0; s < 2; s++)
+            {
+                int kw = s * 8;
+                int br0 = (wn * 32 + 0 + g) * RowWords + kw + t;
+                uint b00 = bS[br0], b01 = bS[br0 + 4];
+                int br1 = (wn * 32 + 8 + g) * RowWords + kw + t;
+                uint b10 = bS[br1], b11 = bS[br1 + 4];
+                int br2 = (wn * 32 + 16 + g) * RowWords + kw + t;
+                uint b20 = bS[br2], b21 = bS[br2 + 4];
+                int br3 = (wn * 32 + 24 + g) * RowWords + kw + t;
+                uint b30 = bS[br3], b31 = bS[br3 + 4];
+                int ar0 = (wm * 64 + 0 + g) * RowWords + kw + t;
+                uint ah00 = aS[ar0], ah01 = aS[ar0 + 8 * RowWords], ah02 = aS[ar0 + 4], ah03 = aS[ar0 + 8 * RowWords + 4];
+                uint al00 = aL[ar0], al01 = aL[ar0 + 8 * RowWords], al02 = aL[ar0 + 4], al03 = aL[ar0 + 8 * RowWords + 4];
+                int ar1 = (wm * 64 + 16 + g) * RowWords + kw + t;
+                uint ah10 = aS[ar1], ah11 = aS[ar1 + 8 * RowWords], ah12 = aS[ar1 + 4], ah13 = aS[ar1 + 8 * RowWords + 4];
+                uint al10 = aL[ar1], al11 = aL[ar1 + 8 * RowWords], al12 = aL[ar1 + 4], al13 = aL[ar1 + 8 * RowWords + 4];
+                int ar2 = (wm * 64 + 32 + g) * RowWords + kw + t;
+                uint ah20 = aS[ar2], ah21 = aS[ar2 + 8 * RowWords], ah22 = aS[ar2 + 4], ah23 = aS[ar2 + 8 * RowWords + 4];
+                uint al20 = aL[ar2], al21 = aL[ar2 + 8 * RowWords], al22 = aL[ar2 + 4], al23 = aL[ar2 + 8 * RowWords + 4];
+                int ar3 = (wm * 64 + 48 + g) * RowWords + kw + t;
+                uint ah30 = aS[ar3], ah31 = aS[ar3 + 8 * RowWords], ah32 = aS[ar3 + 4], ah33 = aS[ar3 + 8 * RowWords + 4];
+                uint al30 = aL[ar3], al31 = aL[ar3 + 8 * RowWords], al32 = aL[ar3 + 4], al33 = aL[ar3 + 8 * RowWords + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah00, ah01, b00, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al00, al01, b00, e0, e1, e2, e3);
+                c000 += d0; c001 += d1; c002 += d2; c003 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah02, ah03, b01, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al02, al03, b01, e0, e1, e2, e3);
+                c000 += d0; c001 += d1; c002 += d2; c003 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah00, ah01, b10, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al00, al01, b10, e0, e1, e2, e3);
+                c010 += d0; c011 += d1; c012 += d2; c013 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah02, ah03, b11, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al02, al03, b11, e0, e1, e2, e3);
+                c010 += d0; c011 += d1; c012 += d2; c013 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah00, ah01, b20, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al00, al01, b20, e0, e1, e2, e3);
+                c020 += d0; c021 += d1; c022 += d2; c023 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah02, ah03, b21, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al02, al03, b21, e0, e1, e2, e3);
+                c020 += d0; c021 += d1; c022 += d2; c023 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah00, ah01, b30, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al00, al01, b30, e0, e1, e2, e3);
+                c030 += d0; c031 += d1; c032 += d2; c033 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah02, ah03, b31, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al02, al03, b31, e0, e1, e2, e3);
+                c030 += d0; c031 += d1; c032 += d2; c033 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah10, ah11, b00, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al10, al11, b00, e0, e1, e2, e3);
+                c100 += d0; c101 += d1; c102 += d2; c103 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah12, ah13, b01, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al12, al13, b01, e0, e1, e2, e3);
+                c100 += d0; c101 += d1; c102 += d2; c103 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah10, ah11, b10, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al10, al11, b10, e0, e1, e2, e3);
+                c110 += d0; c111 += d1; c112 += d2; c113 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah12, ah13, b11, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al12, al13, b11, e0, e1, e2, e3);
+                c110 += d0; c111 += d1; c112 += d2; c113 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah10, ah11, b20, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al10, al11, b20, e0, e1, e2, e3);
+                c120 += d0; c121 += d1; c122 += d2; c123 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah12, ah13, b21, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al12, al13, b21, e0, e1, e2, e3);
+                c120 += d0; c121 += d1; c122 += d2; c123 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah10, ah11, b30, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al10, al11, b30, e0, e1, e2, e3);
+                c130 += d0; c131 += d1; c132 += d2; c133 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah12, ah13, b31, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al12, al13, b31, e0, e1, e2, e3);
+                c130 += d0; c131 += d1; c132 += d2; c133 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah20, ah21, b00, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al20, al21, b00, e0, e1, e2, e3);
+                c200 += d0; c201 += d1; c202 += d2; c203 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah22, ah23, b01, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al22, al23, b01, e0, e1, e2, e3);
+                c200 += d0; c201 += d1; c202 += d2; c203 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah20, ah21, b10, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al20, al21, b10, e0, e1, e2, e3);
+                c210 += d0; c211 += d1; c212 += d2; c213 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah22, ah23, b11, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al22, al23, b11, e0, e1, e2, e3);
+                c210 += d0; c211 += d1; c212 += d2; c213 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah20, ah21, b20, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al20, al21, b20, e0, e1, e2, e3);
+                c220 += d0; c221 += d1; c222 += d2; c223 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah22, ah23, b21, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al22, al23, b21, e0, e1, e2, e3);
+                c220 += d0; c221 += d1; c222 += d2; c223 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah20, ah21, b30, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al20, al21, b30, e0, e1, e2, e3);
+                c230 += d0; c231 += d1; c232 += d2; c233 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah22, ah23, b31, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al22, al23, b31, e0, e1, e2, e3);
+                c230 += d0; c231 += d1; c232 += d2; c233 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah30, ah31, b00, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al30, al31, b00, e0, e1, e2, e3);
+                c300 += d0; c301 += d1; c302 += d2; c303 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah32, ah33, b01, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al32, al33, b01, e0, e1, e2, e3);
+                c300 += d0; c301 += d1; c302 += d2; c303 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah30, ah31, b10, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al30, al31, b10, e0, e1, e2, e3);
+                c310 += d0; c311 += d1; c312 += d2; c313 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah32, ah33, b11, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al32, al33, b11, e0, e1, e2, e3);
+                c310 += d0; c311 += d1; c312 += d2; c313 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah30, ah31, b20, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al30, al31, b20, e0, e1, e2, e3);
+                c320 += d0; c321 += d1; c322 += d2; c323 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah32, ah33, b21, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al32, al33, b21, e0, e1, e2, e3);
+                c320 += d0; c321 += d1; c322 += d2; c323 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah30, ah31, b30, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al30, al31, b30, e0, e1, e2, e3);
+                c330 += d0; c331 += d1; c332 += d2; c333 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float e0, out float e1, out float e2, out float e3, ah32, ah33, b31, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};", out float d0, out float d1, out float d2, out float d3, al32, al33, b31, e0, e1, e2, e3);
+                c330 += d0; c331 += d1; c332 += d2; c333 += d3;
+                }
+            }
+            Group.Barrier();
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c000 * outScale + bias0; C[at + 1] = c001 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c002 * outScale + bias0; C[at + 1] = c003 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c010 * outScale + bias0; C[at + 1] = c011 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c012 * outScale + bias0; C[at + 1] = c013 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c020 * outScale + bias0; C[at + 1] = c021 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c022 * outScale + bias0; C[at + 1] = c023 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 0 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c030 * outScale + bias0; C[at + 1] = c031 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c032 * outScale + bias0; C[at + 1] = c033 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c100 * outScale + bias0; C[at + 1] = c101 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c102 * outScale + bias0; C[at + 1] = c103 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c110 * outScale + bias0; C[at + 1] = c111 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c112 * outScale + bias0; C[at + 1] = c113 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c120 * outScale + bias0; C[at + 1] = c121 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c122 * outScale + bias0; C[at + 1] = c123 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 16 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c130 * outScale + bias0; C[at + 1] = c131 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c132 * outScale + bias0; C[at + 1] = c133 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c200 * outScale + bias0; C[at + 1] = c201 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c202 * outScale + bias0; C[at + 1] = c203 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c210 * outScale + bias0; C[at + 1] = c211 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c212 * outScale + bias0; C[at + 1] = c213 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c220 * outScale + bias0; C[at + 1] = c221 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c222 * outScale + bias0; C[at + 1] = c223 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 32 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c230 * outScale + bias0; C[at + 1] = c231 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c232 * outScale + bias0; C[at + 1] = c233 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 0 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c300 * outScale + bias0; C[at + 1] = c301 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c302 * outScale + bias0; C[at + 1] = c303 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 8 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c310 * outScale + bias0; C[at + 1] = c311 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c312 * outScale + bias0; C[at + 1] = c313 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 16 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c320 * outScale + bias0; C[at + 1] = c321 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c322 * outScale + bias0; C[at + 1] = c323 * outScale + bias1; }
+            }
+        }
+        {
+            int m0 = tileRow * BM + wm * 64 + 48 + g, m1 = m0 + 8;
+            int n0 = tileCol * BN + wn * 32 + 24 + 2 * t, n1 = n0 + 1;
+            if (n0 < N)      // N is even: n1 too
+            {
+                float bias0 = hasBias != 0 ? bias[n0] : 0f, bias1 = hasBias != 0 ? bias[n1] : 0f;
+                if (m0 < M) { long at = cOff + (long)m0 * N + n0; C[at] = c330 * outScale + bias0; C[at + 1] = c331 * outScale + bias1; }
+                if (m1 < M) { long at = cOff + (long)m1 * N + n0; C[at] = c332 * outScale + bias0; C[at + 1] = c333 * outScale + bias1; }
+            }
+        }
+    }
+
     // silu(g) u for two columns, rounded to f16 and packed (low half = the first): ActivationKernels.SwiGLUImpl's expression, PackA16Impl's rounding
     private static uint SwiPack(float g0, float u0, float g1, float u1)
     {

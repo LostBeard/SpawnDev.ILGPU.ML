@@ -40,11 +40,13 @@ public partial class FusedDequantMatMul
         return true;
     }
 
-    private void DisposeWasm()
+    private long ReleaseWasmScratch()
     {
-        _wasmRow?.Dispose(); _wasmRow = null;
-        foreach (var b in _retiredWasmRows) b.Dispose();
+        long freed = 0; if (_wasmRow != null) _retiredWasmRows.Add(_wasmRow);
+        _wasmRow = null;
+        foreach (var b in _retiredWasmRows) { freed += b.LengthInBytes; b.Dispose(); }
         _retiredWasmRows.Clear();
+        return freed;
     }
 
     private static void WasmQuantImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<int, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> row, ArrayView1D<float, Stride1D.Dense> output, WasmQuantShape p)

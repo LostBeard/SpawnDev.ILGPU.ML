@@ -16,10 +16,35 @@ using UV = ArrayView1D<uint, Stride1D.Dense>;
 /// beside them and held to THESE as their oracle, never the other way round.
 /// All entry points take the reference's own tensor layout, so a block reads like trellis2/modules/transformer.
 /// </summary>
-public sealed class DiTKernels
+public sealed class DiTKernels : IDisposable
 {
     private readonly Accelerator _acc;
     public DiTKernels(Accelerator accelerator) => _acc = accelerator;
+
+    /// <summary>
+    /// Frees the buffers these kernels keep between calls, the split or packed copies of keys, values and activations: they are as large as the largest call needed, hundreds of MB for long sequences. The next call that
+    /// needs one allocates again. Only when every launch issued so far has finished. Returns the bytes freed.
+    /// </summary>
+    public long ReleaseScratch()
+    {
+        long freed = 0;
+        void Free<T>(ref MemoryBuffer1D<T, Stride1D.Dense>? b) where T : unmanaged { if (b == null) return; freed += b.LengthInBytes; b.Dispose(); b = null; }
+        Free(ref _kvSplit); Free(ref _kv16); Free(ref _packA); Free(ref _rowStatsBuf); Free(ref _hmQ); Free(ref _hmKv); Free(ref _hmO);
+        foreach (var b in _retiredPackA) { freed += b.LengthInBytes; b.Dispose(); }
+        foreach (var b in _retiredRowStats) { freed += b.LengthInBytes; b.Dispose(); }
+        _retiredPackA.Clear(); _retiredRowStats.Clear();
+        return freed;
+    }
+
+    /// <summary>Frees every buffer of these kernels. The kernels themselves are the accelerator's.</summary>
+    public void Dispose()
+    {
+        ReleaseScratch();
+        _kMean?.Dispose(); _scl?.Dispose(); _gemmScl?.Dispose(); _dummyU?.Dispose(); _dummyF?.Dispose(); _dummyB?.Dispose(); _dummyB2?.Dispose(); _noNbr?.Dispose();
+        _kMean = _dummyF = null; _scl = _gemmScl = _dummyU = null; _dummyB = _dummyB2 = null; _noNbr = null;
+        foreach (var b in _paddedBias.Values) b.Dispose();
+        _paddedBias.Clear();
+    }
 
     /// <summary>Epilogue of <see cref="Linear"/>.</summary>
     public enum Act { None = 0, Silu = 1, GeluTanh = 2, GeluErf = 3 }
@@ -670,7 +695,8 @@ public sealed class DiTKernels
     private Action<KernelConfig, FV, UV, FV, FV, UV, int, int, int, int, int, int, int, int, int>? _flashExactBias;
     private Action<Index1D, FV, UV, FV, UV, int, int, int, int, int>? _splitPairs;
     private Action<Index1D, FV, UV, FV, UV, int, int, int, int, int, int>? _splitHeads, _splitHeadsSm75;
-    private readonly Action<KernelConfig, FV, UV, FV, UV, int, int, int, int, int, int, int, int>?[] _flashWidth = new Action<KernelConfig, FV, UV, FV, UV, int, int, int, int, int, int, int, int>?[6];
+    private readonly Action<KernelConfig, FV, UV, FV, UV, int, int, int, int, int, int, int, int>?[] _flashWidth = new Action<KernelConfig, FV, UV, FV, UV, int, int, int, int, int, int, int, int>?[2 * MmaAttentionWidths.Widths.Length];
+    private Action<KernelConfig, FV, FV, UV, int, int, int, int, int, int, int, int>? _maxAbsHeads;
     private Action<Index1D, FV, FV, UV, int, int, int, int, int, int>? _maxAbs;
     private Action<Index1D, FV, FV, int, int, int>? _keyMean;
     private MemoryBuffer1D<uint, Stride1D.Dense>? _kvSplit;
@@ -707,22 +733,41 @@ public sealed class DiTKernels
     private bool UsesMmaExactAttention(int headDim)
         => EnableTensorCores && PreciseActivations && ExactTensorCoreAttention && SpawnDev.ILGPU.ML.Kernels.CudaCaps.TensorCores(_acc) && headDim == MmaAttention.HeadDim;
     /// <summary>
-    /// The SD 1.x UNet's head widths (40 / 80 / 160) on the tensor cores at fp32 accuracy (<see cref="MmaAttentionWidths"/>: <see cref="MmaAttention.KernelExact"/>'s
+    /// The head widths 40 / 80 / 160 (the SD 1.x UNet), 72 (the vision tower of Qwen3-VL and Qwen4) and 64 (most ViTs) on the tensor cores at fp32 accuracy (<see cref="MmaAttentionWidths"/>: <see cref="MmaAttention.KernelExact"/>'s
     /// fp16 hi / lo form, so on regardless of <see cref="PreciseActivations"/>): sm_80+ and Turing (sm_75, m16n8k8). Default true; env ML_MMA_WIDTHS=0 turns it off
     /// for new instances (A/B runs). 12-08: those widths were 46% of an SD 1.5 768 UNet call on the portable fp32 kernels, PyTorch fp16 10.6x faster overall.
     /// </summary>
     public bool WidthTensorCoreAttention { get; set; } = DefaultWidthTensorCoreAttention;
     /// <summary>The default of <see cref="WidthTensorCoreAttention"/> for new instances.</summary>
     public static bool DefaultWidthTensorCoreAttention { get; set; } = Environment.GetEnvironmentVariable("ML_MMA_WIDTHS") != "0";
+    /// <summary>Head width 64 (DINOv3, CLIP, Depth Anything 3, Anima, LTX-Video 2B, UMT5) on these kernels too. Off until those models have run on them (env ML_MMA_WIDTH64=1).</summary>
+    public static bool TensorCoreWidth64 { get; set; } = Environment.GetEnvironmentVariable("ML_MMA_WIDTH64") == "1";
+    /// <summary>
+    /// The fewest query-key pairs (heads x queries x keys) that heads of 64 take the width kernels for: below them the portable flash kernels are faster, the split of k and v costs more than it saves. The second is for sequence-major
+    /// inputs in buffers of their own (<see cref="TryAttentionSeqMajor"/>), which the others have to transpose first. MEASURED 12-23, RTX 4070, 12 heads: head-major 257 tokens 0.083 -> 0.098 ms, 512 tokens 0.273 -> 0.194;
+    /// sequence-major 64 tokens 0.042 -> 0.052, 128 tokens 0.163 -> 0.113. Heads of 72 gain from 16 tokens on. Settable for tests.
+    /// </summary>
+    internal static long Width64MinPairs { get; set; } = 1L << 21;
+    internal static long Width64MinPairsSeqMajor { get; set; } = 1L << 17;
+    private static bool TooShortFor64(int D, int heads, int Sq, int Sk, long least) => D == 64 && (long)heads * Sq * Sk < least;
     /// <summary>Tests: run the Turing (m16n8k8) width kernels on an sm_80+ card too, so their arithmetic is gated where no Turing card is.</summary>
     internal static bool ForceSm75WidthKernels { get; set; }
     /// <summary>The keys the width kernels' centring mean is taken over (the first ones; see PrepareExact): 256 removes a common part as well as all of them would.</summary>
     internal const int WidthMeanKeys = 256;
     /// <summary>Tests: whether an sm_80-only kernel of the exact attention was loaded (an sm_75 run must load none: the driver JIT rejects their PTX).</summary>
-    internal bool LoadedSm80ExactKernels => _splitPairs != null || _splitHeads != null || _flashExact != null || _flashWidth[0] != null || _flashWidth[2] != null || _flashWidth[4] != null;
+    internal bool LoadedSm80ExactKernels => _splitPairs != null || _splitHeads != null || _flashExact != null || _flashWidth.Where((k, i) => k != null && i % 2 == 0).Any();
     private bool UsesMmaWidthAttention(int headDim)
-        => EnableTensorCores && WidthTensorCoreAttention && Array.IndexOf(MmaAttentionWidths.Widths, headDim) >= 0
+        => EnableTensorCores && WidthTensorCoreAttention && Array.IndexOf(MmaAttentionWidths.Widths, headDim) >= 0 && (headDim != 64 || TensorCoreWidth64)
            && SpawnDev.ILGPU.ML.Kernels.CudaCaps.TuringTensorCores(_acc);
+    /// <summary>The device memory the split k and v of the width kernels leave free (<see cref="SplitFits"/>). Settable for tests.</summary>
+    internal static long SplitReserveBytes { get; set; } = 512L << 20;
+    // The width kernels read a split copy of k and v, as large as the two in fp32 (681 MB for LTX-Video 2B's 41,580 tokens): where that would take the last of the device's memory, the kernel that needs none runs.
+    private bool SplitFits(long words)
+    {
+        long have = _kvSplit?.LengthInBytes ?? 0, need = words * sizeof(uint);
+        return need <= Math.Max(have, 64L << 20) || !_acc.TryGetFreeMemory(out long free) || need <= free + have - SplitReserveBytes;
+    }
+    private static long SplitWords(int kvStride, int kOff, int vOff, int Nk, int H, int D) => ((long)(Nk - 1) * kvStride + Math.Max(kOff, vOff) + H * D + 1) / 2 * 2;
     private bool WidthSm75 => ForceSm75WidthKernels || !SpawnDev.ILGPU.ML.Kernels.CudaCaps.TensorCores(_acc);
     private bool UsesMmaAttention(int headDim)
         => EnableTensorCores && !PreciseActivations && SpawnDev.ILGPU.ML.Kernels.CudaCaps.TensorCores(_acc) && headDim == MmaAttention.HeadDim;    // sm_80 PTX (Kernels/CudaCaps); bf16 q / k / v
@@ -935,25 +980,98 @@ public sealed class DiTKernels
     private void PrepareWidth(FV q, int qStride, int qOff, FV kv, int kvStride, int kOff, int vOff, int Nq, int Nk, int H, int D, bool sm75)
     {
         if ((kvStride & 1) != 0 || (kOff & 1) != 0 || (vOff & 1) != 0) throw new ArgumentException("the tensor-core attention reads k / v as pairs: kvStride, kOff and vOff must be even");
+        long words = SplitWords(kvStride, kOff, vOff, Nk, H, D);
+        WidthScales(q, qStride, qOff, kv, kOff, kv, vOff, kvStride, Nq, Nk, H, D, words);
+        WidthSplit(sm75)((int)(words / 2), kv, _kvSplit!.View, _kMean!.View, _scl!.View, kvStride, kOff, vOff, H * D, Nk, D);
+    }
+
+    // The part of PrepareWidth that reads k and v separately: the buffers (splitWords: k's and v's pair words), the keys' mean and every head's three maxima, one launch a tensor.
+    private void WidthScales(FV q, int qStride, int qOff, FV k, int kOff, FV v, int vOff, int kvStride, int Nq, int Nk, int H, int D, long splitWords)
+    {
         _keyMean ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int, int>(MmaAttention.KeyMean);
-        _maxAbs ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, UV, int, int, int, int, int, int>(MmaAttention.MaxAbs);
-        long pairs = ((long)(Nk - 1) * kvStride + Math.Max(kOff, vOff) + H * D + 1) / 2;
-        if (_kvSplit == null || _kvSplit.Length < 2 * pairs) { _kvSplit?.Dispose(); _kvSplit = _acc.Allocate1D<uint>(2 * pairs); }
-        if (_kMean == null || _kMean.Length < H * D) { _kMean?.Dispose(); _kMean = _acc.Allocate1D<float>(H * D); }
-        if (_scl == null || _scl.Length < 3 * H + 1) { _scl?.Dispose(); _scl = _acc.Allocate1D<uint>(3 * H + 1); }
-        if (CenterAttentionKeys) _keyMean(H * D, kv, _kMean.View, Math.Min(Nk, WidthMeanKeys), kvStride, kOff); else _kMean.MemSetToZero();
-        _scl.MemSetToZero();
-        for (int h = 0; h < H; h++)
+        _maxAbsHeads ??= _acc.LoadStreamKernel<FV, FV, UV, int, int, int, int, int, int, int, int>(MmaAttentionWidths.MaxAbsHeads);
+        if (_kvSplit == null || _kvSplit.Length < splitWords || _kMean == null || _kMean.Length < H * D || _scl == null || _scl.Length < 3 * H + 1)
         {
-            var mean = _kMean.View.SubView((long)h * D, D);
-            _maxAbs(MmaAttention.MaxAbsThreads, q, mean, _scl.View, 3 * h, Nq, qStride, qOff + h * D, D, 0);
-            _maxAbs(MmaAttention.MaxAbsThreads, kv, mean, _scl.View, 3 * h + 1, Nk, kvStride, kOff + h * D, D, 1);
-            _maxAbs(MmaAttention.MaxAbsThreads, kv, mean, _scl.View, 3 * h + 2, Nk, kvStride, vOff + h * D, D, 0);
+            _acc.Fence();   // queued work may still use the old ones
+            if (_kvSplit == null || _kvSplit.Length < splitWords) { _kvSplit?.Dispose(); _kvSplit = _acc.Allocate1D<uint>(splitWords); }
+            if (_kMean == null || _kMean.Length < H * D) { _kMean?.Dispose(); _kMean = _acc.Allocate1D<float>(H * D); }
+            if (_scl == null || _scl.Length < 3 * H + 1) { _scl?.Dispose(); _scl = _acc.Allocate1D<uint>(3 * H + 1); }
         }
-        var split = sm75
-            ? (_splitHeadsSm75 ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, UV, FV, UV, int, int, int, int, int, int>(MmaAttentionWidths.SplitPairsHeadsSm75))
-            : (_splitHeads ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, UV, FV, UV, int, int, int, int, int, int>(MmaAttentionWidths.SplitPairsHeads));
-        split((int)pairs, kv, _kvSplit.View, _kMean.View, _scl.View, kvStride, kOff, vOff, H * D, Nk, D);
+        if (CenterAttentionKeys) _keyMean(H * D, k, _kMean.View, Math.Min(Nk, WidthMeanKeys), kvStride, kOff); else _kMean.MemSetToZero();
+        _scl.MemSetToZero();
+        var max = _maxAbsHeads; FV mean = _kMean.View; UV scl = _scl.View;
+        void Max(FV src, int part, int rows, int stride, int off, int centre)
+        {
+            int perHead = MmaAttentionWidths.MaxAbsThreadsPerHead(H, (long)rows * D);
+            max(new KernelConfig((H * perHead + MmaAttentionWidths.Threads - 1) / MmaAttentionWidths.Threads, MmaAttentionWidths.Threads), src, mean, scl, part, rows, stride, off, H, D, perHead, centre);
+        }
+        Max(q, 0, Nq, qStride, qOff, 0); Max(k, 1, Nk, kvStride, kOff, 1); Max(v, 2, Nk, kvStride, vOff, 0);
+    }
+    private Action<Index1D, FV, UV, FV, UV, int, int, int, int, int, int> WidthSplit(bool sm75) => sm75
+        ? (_splitHeadsSm75 ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, UV, FV, UV, int, int, int, int, int, int>(MmaAttentionWidths.SplitPairsHeadsSm75))
+        : (_splitHeads ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, UV, FV, UV, int, int, int, int, int, int>(MmaAttentionWidths.SplitPairsHeads));
+    private Action<KernelConfig, FV, UV, FV, UV, int, int, int, int, int, int, int, int> WidthKernel(int D, bool sm75)
+    {
+        ref var kernel = ref _flashWidth[2 * Array.IndexOf(MmaAttentionWidths.Widths, D) + (sm75 ? 1 : 0)];
+        return kernel ??= _acc.LoadStreamKernel<FV, UV, FV, UV, int, int, int, int, int, int, int, int>((D, sm75) switch
+        {
+            (40, false) => MmaAttentionWidths.KernelD40, (40, true) => MmaAttentionWidths.KernelD40Sm75,
+            (64, false) => MmaAttentionWidths.KernelD64, (64, true) => MmaAttentionWidths.KernelD64Sm75,
+            (72, false) => MmaAttentionWidths.KernelD72, (72, true) => MmaAttentionWidths.KernelD72Sm75,
+            (80, false) => MmaAttentionWidths.KernelD80, (80, true) => MmaAttentionWidths.KernelD80Sm75,
+            (160, false) => MmaAttentionWidths.KernelD160, (160, true) => MmaAttentionWidths.KernelD160Sm75,
+            _ => throw new ArgumentOutOfRangeException(nameof(D), D, "no tensor-core kernel at this head width"),
+        });
+    }
+    // The width kernel over the prepared k / v, in launches of whole query tiles: Windows resets a GPU whose one launch runs past ~2 s, and 41,580 queries over as many keys in 32 heads
+    // (LTX-Video 2B) are over a second on an RTX 4070. A launch takes eight times the pairs of a portable one, these kernels being several times faster. A query's bits do not depend on it.
+    private void RunWidthKernel(FV q, int qStride, int qOff, FV o, int Nq, int Nk, int H, int D, int kvStride, int kOff, int vOff, bool sm75)
+    {
+        const int Tile = MmaAttentionWidths.QTile;
+        var kernel = WidthKernel(D, sm75);
+        long tiles = Math.Max(1L, 8 * MaxAttentionPairsPerDispatch / ((long)Nk * H) / Tile);
+        int step = (int)Math.Min(Nq, tiles * Tile);
+        for (int r0 = 0; r0 < Nq; r0 += step)
+        {
+            int rows = Math.Min(step, Nq - r0);
+            kernel(new KernelConfig((rows + Tile - 1) / Tile * H, MmaAttentionWidths.Threads), q, _kvSplit!.View, o.SubView((long)r0 * H * D, (long)rows * H * D), _scl!.View,
+                rows, Nk, H, qStride, qOff + r0 * qStride, kvStride, kOff, vOff);
+        }
+        Phase("kernel");
+    }
+
+    /// <summary>
+    /// Attention over SEQ-MAJOR q [Sq, heads, D], k and v [Sk, heads, D] in buffers of their own, no mask, into o [Sq, heads, D] at <paramref name="scale"/> (&lt;= 0: 1/sqrt(D)), on the
+    /// tensor-core width kernels (<see cref="WidthTensorCoreAttention"/>). q is read and o written in place; k and v go straight into their split pairs. Returns false where those kernels do
+    /// not run. 12-22: the vision tower of Qwen3-VL and Qwen4 (16 heads of 72) has this layout; its attention ran at 1.5 TFLOPS in fp32 on an RTX 4070.
+    /// </summary>
+    public bool TryAttentionSeqMajor(FV q, FV k, FV v, FV o, int heads, int Sq, int Sk, int D, float scale)
+    {
+        if (!UsesMmaWidthAttention(D) || TooShortFor64(D, heads, Sq, Sk, Width64MinPairsSeqMajor)) return false;
+        int row = heads * D; long nq = (long)Sq * row, nk = (long)Sk * row;
+        if (nq > int.MaxValue || 2 * nk > int.MaxValue || !SplitFits(2 * nk)) return false;
+        bool sm75 = WidthSm75; const int Absent = int.MaxValue;   // an offset past every element: the split pass sees no k (no v) in this buffer
+        Phase("");
+        int qStride = row, qOff = 0;
+        ScaleQuery(ref q, ref qStride, ref qOff, heads, Sq, D, scale);
+        WidthScales(q, qStride, qOff, k, 0, v, 0, row, Sq, Sk, heads, D, 2 * nk);
+        var words = _kvSplit!.View;
+        WidthSplit(sm75)((int)(nk / 2), k, words.SubView(0, nk), _kMean!.View, _scl!.View, row, 0, Absent, row, Sk, D);
+        WidthSplit(sm75)((int)(nk / 2), v, words.SubView(nk, nk), _kMean.View, _scl.View, row, Absent, 0, row, Sk, D);
+        Phase("prepare");
+        RunWidthKernel(q, qStride, qOff, o, Sq, Sk, heads, D, row, 0, (int)nk, sm75);
+        return true;
+    }
+    // The kernels apply 1/sqrt(D): at another scale, q becomes a dense token-major copy times the ratio.
+    private void ScaleQuery(ref FV q, ref int qStride, ref int qOff, int heads, int Sq, int D, float scale)
+    {
+        float s0 = (float)(1.0 / Math.Sqrt(D));
+        if (scale <= 0f || scale == s0) return;
+        long nq = (long)heads * Sq * D;
+        Grow(ref _hmQ, nq);
+        _tmStridedScale ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int, int, float>(TmStridedScaleImpl);
+        _tmStridedScale((int)nq, q, _hmQ!.View, heads * D, qStride, qOff, scale / s0);
+        q = _hmQ.View.SubView(0, nq); qStride = heads * D; qOff = 0;
     }
 
     // ---- head-major attention on the portable flash kernels (the ONNX FusedAttention operator's layout) ----
@@ -1020,15 +1138,7 @@ public sealed class DiTKernels
         if (UsesMmaExactAttention(D) || UsesMmaAttention(D) || !(UsesTiledAttention(D) || UsesMmaWidthAttention(D))) return false;
         long nq = (long)heads * Sq * D;
         if (nq > int.MaxValue || (long)Sq * qStride > int.MaxValue || (long)Sk * kvStride > int.MaxValue) return false;
-        float s0 = (float)(1.0 / Math.Sqrt(D));
-        if (scale > 0f && scale != s0)
-        {
-            // the kernels apply 1/sqrt(D): q * (scale / (1/sqrt(D))) on a dense copy
-            Grow(ref _hmQ, nq);
-            _tmStridedScale ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int, int, float>(TmStridedScaleImpl);
-            _tmStridedScale((int)nq, q, _hmQ!.View, heads * D, qStride, qOff, scale / s0);
-            q = _hmQ.View.SubView(0, nq); qStride = heads * D; qOff = 0;
-        }
+        ScaleQuery(ref q, ref qStride, ref qOff, heads, Sq, D, scale);
         Attention(q, qStride, qOff, kv, kvStride, kOff, vOff, o, o.SubView(0, nq), Sq, Sk, heads, D);
         return true;
     }
@@ -1046,6 +1156,7 @@ public sealed class DiTKernels
             // out token-major ([S, H D], [S, 2 H D]: the kernel's own layout), the output back to head-major
             long nq = (long)heads * Sq * D, nk = (long)heads * Sk * D;
             if (nq > int.MaxValue || 2 * nk > int.MaxValue) return false;
+            if (!UsesTiledAttention(D) && !SplitFits(2 * nk)) return false;
             float s0w = (float)(1.0 / Math.Sqrt(D)), rw = scale <= 0f ? 1f : scale / s0w;
             Grow(ref _hmQ, nq); Grow(ref _hmKv, 2 * nk); Grow(ref _hmO, nq);
             _tmScale ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int, int, float>(TmScaleImpl);
@@ -1104,21 +1215,12 @@ public sealed class DiTKernels
                 q, _kvSplit!.View, o, _scl!.View, Nq, Nk, H, qStride, qOff, kvStride, kOff, vOff);
             return;
         }
-        if (UsesMmaWidthAttention(D))
+        if (UsesMmaWidthAttention(D) && (!UsesTiledAttention(D) || !TooShortFor64(D, H, Nq, Nk, Width64MinPairs) && SplitFits(SplitWords(kvStride, kOff, vOff, Nk, H, D))))
         {
             bool sm75 = WidthSm75;
             PrepareWidth(q, qStride, qOff, kv, kvStride, kOff, vOff, Nq, Nk, H, D, sm75);
             Phase("prepare");
-            int wi = 2 * Array.IndexOf(MmaAttentionWidths.Widths, D) + (sm75 ? 1 : 0);
-            _flashWidth[wi] ??= _acc.LoadStreamKernel<FV, UV, FV, UV, int, int, int, int, int, int, int, int>(wi switch
-            {
-                0 => MmaAttentionWidths.KernelD40, 1 => MmaAttentionWidths.KernelD40Sm75,
-                2 => MmaAttentionWidths.KernelD80, 3 => MmaAttentionWidths.KernelD80Sm75,
-                4 => MmaAttentionWidths.KernelD160, _ => MmaAttentionWidths.KernelD160Sm75,
-            });
-            _flashWidth[wi]!(new KernelConfig(((Nq + MmaAttentionWidths.QTile - 1) / MmaAttentionWidths.QTile) * H, MmaAttentionWidths.Threads),
-                q, _kvSplit!.View, o, _scl!.View, Nq, Nk, H, qStride, qOff, kvStride, kOff, vOff);
-            Phase("kernel");
+            RunWidthKernel(q, qStride, qOff, o, Nq, Nk, H, D, kvStride, kOff, vOff, sm75);
             return;
         }
         if (!UsesMmaAttention(D) && UsesTiledAttention(D))

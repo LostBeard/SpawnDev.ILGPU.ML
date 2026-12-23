@@ -1,3 +1,4 @@
+using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.ILGPU.ML.Graph;
 using SpawnDev.ILGPU.ML.Operators;
@@ -89,6 +90,41 @@ public abstract partial class MLTestBase
             var line = $"{accelerator.AcceleratorType}: two executors alternating bit-identical; 2 plans sharing {slotsAfterBoth / 1024} KiB of slots";
             Console.WriteLine("[PlannedReuse] " + line);
             return line;
+        }
+        finally { BufferPool.PlannedReuse = saved; }
+    });
+
+    /// <summary>
+    /// A captured graph writes buffers that lie free in the pool between its replays (<see cref="BufferPool.Pin"/>). Another executor on that pool, run until it is ready for a plan, must not free them while the capture is
+    /// alive: the plan is built, and the buffers it replaces freed, only after <see cref="BufferPool.Unpin"/>. Qwen3.5 on WebGPU failed on this: "used in submit while destroyed". Added 2026-12-23.
+    /// </summary>
+    [TestMethod]
+    public async Task PlannedReuse_WaitsWhileACapturedGraphNeedsThePool() => await RunTest(async accelerator =>
+    {
+        if (!PlannedReuseEligibleFor(accelerator)) throw new UnsupportedTestException("no planned reuse on this backend");
+        const int n = 1 << 16;
+        using var xBuf = accelerator.Allocate1D(RandomFloats(n, seed: 17)); bool saved = BufferPool.PlannedReuse;
+        async Task<float[]> RunOnce(GraphExecutor ex) => await (await ex.RunAsync(new Dictionary<string, Tensor> { ["x"] = new Tensor(xBuf.View, new[] { n }) }))["y"].Data.SubView(0, 4 * n).CopyToHostAsync();
+        try
+        {
+            BufferPool.PlannedReuse = true;
+            using var pool = new BufferPool(accelerator);
+            using var ex = new GraphExecutor(accelerator, new GraphCompiler(new OperatorRegistry(accelerator)).Compile(PlannedReuseGraph(n)), new Dictionary<string, Tensor>(), sharedPool: pool);
+            // the intermediates of a capture: rented, given back, and still written by its replays. The graph below takes the same sizes.
+            var rented = new[] { n, n, 2 * n, 2 * n }.Select((size, i) => pool.Rent(new[] { size }, $"captured{i}")).ToArray();
+            var captured = rented.Select(t => ((IContiguousArrayView)t.Data.BaseView).Buffer).ToArray(); foreach (var t in rented) pool.Return(t);
+            long plans = BufferPool.PlannedReusePlans; float[]? want = null;
+            async Task Runs(int count, string when)
+            {
+                for (int run = 1; run <= count; run++) { var got = await RunOnce(ex); want ??= got; if (!got.AsSpan().SequenceEqual(want)) throw new Exception($"{when}, run {run}: other values than the first run's"); }
+            }
+            pool.Pin();
+            try { await Runs(6, "pinned"); }
+            finally { pool.Unpin(); }
+            int freed = captured.Count(b => b.IsDisposed); long early = BufferPool.PlannedReusePlans - plans;
+            if (freed > 0 || early > 0) throw new Exception($"{freed} of {captured.Length} buffers of the captured graph were freed while it was alive, {early} plans built");
+            await Runs(3, "unpinned"); freed = captured.Count(b => b.IsDisposed);
+            if (BufferPool.PlannedReusePlans - plans != 1 || freed == 0) throw new Exception($"after the capture: {BufferPool.PlannedReusePlans - plans} plans built (1 is right), {freed} of the replaced buffers freed (this graph's plan replaces them all)");
         }
         finally { BufferPool.PlannedReuse = saved; }
     });

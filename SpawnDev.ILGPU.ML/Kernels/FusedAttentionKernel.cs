@@ -344,7 +344,7 @@ public partial class FusedAttentionKernel : IDisposable
         if (windowed) { paramsData = WindowParams(paramsData, walked); WindowedCalls++; }
         int steps = paramsData[2];   // the keys a query's loop walks at most
         bool ownKeys = keyBlocks.HasValue || windowed;
-        int splitKeys = SplitKeysChunks(Q, K, V, nHeads, headDim, kvRowStride, seqQ, nHeads / kvHeads, windowed ? walked : steps, ownKeys ? steps : storeKeys, ownKeys);
+        int splitKeys = SplitKeysChunks(Q, K, V, nHeads, headDim, kvRowStride, seqQ, nHeads / kvHeads, windowed ? walked : steps, ownKeys ? steps : storeKeys, ownKeys, windowed);
 
         var paramsView = RentParamsSlot(paramsData);
 
@@ -1884,10 +1884,6 @@ public partial class FusedAttentionKernel : IDisposable
         _retiredCaptureSlots.Clear();
         _dummySinks?.Dispose();
         _dummySinks = null;
-        foreach (var buf in _retiredScores) { try { buf.Dispose(); } catch { } }
-        _retiredScores.Clear();
-        _scores?.Dispose(); _scoreMax?.Dispose(); _scoreInvSum?.Dispose();
-        _scores = _scoreMax = _scoreInvSum = null;
-        DisposeSplitScratch();
+        ReleaseScratch();
     }
 }

@@ -10,15 +10,15 @@ using FV = ArrayView1D<float, Stride1D.Dense>;
 using UV = ArrayView1D<uint, Stride1D.Dense>;
 
 /// <summary>
-/// <see cref="MmaAttention.KernelExact"/> (fp32 accuracy from fp16 hi / lo halves on the tensor cores) at the SD 1.x UNet's head widths 40 / 80 / 160:
+/// <see cref="MmaAttention.KernelExact"/> (fp32 accuracy from fp16 hi / lo halves on the tensor cores) at the head widths 40 / 64 / 72 / 80 / 160:
 /// KernelD{width} for sm_80+, KernelD{width}Sm75 for Turing (m16n8k8 only). Inputs as for KernelExact (KeyMean) but with PER-HEAD scales: Scl[3h + 0 / 1 / 2]
-/// (MaxAbs of head h's q, centred k and v) and KV split by <see cref="SplitPairsHeads"/> / <see cref="SplitPairsHeadsSm75"/>.
+/// (<see cref="MaxAbsHeads"/> of head h's q, centred k and v) and KV split by <see cref="SplitPairsHeads"/> / <see cref="SplitPairsHeadsSm75"/>.
 /// </summary>
 internal static class MmaAttentionWidths
 {
     public const int QTile = 128, KTile = 32, Threads = 256;
     /// <summary>The head widths with a kernel here.</summary>
-    public static readonly int[] Widths = { 40, 80, 160 };
+    public static readonly int[] Widths = { 40, 80, 160, 64, 72 };
 
     private static float R16(float x)
     {
@@ -35,6 +35,31 @@ internal static class MmaAttentionWidths
     {
         CudaAsm.Emit("{ .reg .b16 plo, phi; cvt.rn.f16.f32 plo, %1; cvt.rn.f16.f32 phi, %2; mov.b32 %0, {plo, phi}; }", out uint d, lo, hi);
         return d;
+    }
+
+    /// <summary>The threads <see cref="MaxAbsHeads"/> gives each of H heads of <paramref name="n"/> values: whole warps, no more than there are values.</summary>
+    public static int MaxAbsThreadsPerHead(int H, long n) => (int)Math.Max(32, Math.Min((n + 31) / 32 * 32, 65536 / H / 32 * 32));
+    /// <summary>
+    /// <see cref="MmaAttention.MaxAbs"/> of every head in one launch: dst[3 h + part] = max |src[r * stride + off + h D + c]| over head h's rows r and columns c (less mean[h D + c] when
+    /// <paramref name="centre"/>), as fp32 bits. A warp works for one head. grid = ceil(H * perHead / 256), group = 256, perHead = MaxAbsThreadsPerHead(H, rows * D). Zero dst first.
+    /// 12-22: it was three launches a head, 48 for the 16 heads of a vision tower's block.
+    /// </summary>
+    public static void MaxAbsHeads(FV src, FV mean, UV dst, int part, int rows, int stride, int off, int H, int D, int perHead, int centre)
+    {
+        int warp = Grid.IdxX * 8 + (Group.IdxX >> 5), lane = Group.IdxX & 31;
+        int h = warp % H, first = warp / H * 32 + lane;
+        uint m = 0u;
+        long n = first < perHead ? (long)rows * D : 0L;   // the last group's threads past the last head's
+        for (long x = first; x < n; x += perHead)
+        {
+            long r = x / D; int c = h * D + (int)(x - r * D);
+            float v = src[r * stride + off + c];
+            if (centre != 0) v -= mean[c];
+            uint b = (uint)Interop.FloatAsInt(v) & 0x7FFFFFFFu;
+            m = b > m ? b : m;
+        }
+        for (int d = 1; d < 32; d <<= 1) { uint o = Warp.ShuffleXor(m, d); m = o > m ? o : m; }
+        if (lane == 0) Atomic.Max(ref dst[3 * h + part], m);
     }
 
     /// <summary><see cref="MmaAttention.SplitPairs"/> with per-head scales: a k (v) column c of head c / D is scaled by Pow2Scale(scl[3 (c / D) + 1 (2)]).
@@ -6846,6 +6871,3424 @@ internal static class MmaAttentionWidths
         if (r1ok) { O[ob1 + 144 + 2 * t] = o182 * inv1; O[ob1 + 144 + 2 * t + 1] = o183 * inv1; }
         if (r0ok) { O[ob0 + 152 + 2 * t] = o190 * inv0; O[ob0 + 152 + 2 * t + 1] = o191 * inv0; }
         if (r1ok) { O[ob1 + 152 + 2 * t] = o192 * inv1; O[ob1 + 152 + 2 * t + 1] = o193 * inv1; }
+    }
+
+    /// <summary>MmaAttention.KernelExact at head width 64 (sm_80+). grid = ceil(Nq / 128) * H, group = 256.</summary>
+    public static void KernelD64(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
+    {
+        int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
+        // every head its own power-of-two scales (Scl[3h + 0 / 1 / 2] = max |q|, |centred k|, |v| of head h): a head quieter than the others keeps its bits
+        float sQ = MmaAttention.Pow2Scale(Scl[3 * h]), sK = MmaAttention.Pow2Scale(Scl[3 * h + 1]), sV = MmaAttention.Pow2Scale(Scl[3 * h + 2]);
+        float sc = 0.18033688011112042f * (1f / sQ) * (1f / sK);
+        float outScale = 1f / (16384f * sV);
+        int tid = Group.IdxX, warp = tid >> 5, lane = tid & 31;
+        int g = lane >> 2, t = lane & 3;
+        var ksh = SharedMemory.Allocate<uint>(32 * 36);
+        var ksl = SharedMemory.Allocate<uint>(32 * 36);
+        var vth = SharedMemory.Allocate<uint>(64 * 20);
+        var vtl = SharedMemory.Allocate<uint>(64 * 20);
+        int row0 = qTile * 128 + warp * 16 + g, row1 = row0 + 8;
+        long qb0 = (long)row0 * qStride + qOff + h * 64, qb1 = (long)row1 * qStride + qOff + h * 64;
+        bool r0ok = row0 < Nq, r1ok = row1 < Nq;
+
+        // Q fragments by k8 chunk, as two fp16 halves of q sQ: hi = fp16(x), lo = fp16(x - hi)
+        uint qh00 = 0u, ql00 = 0u;
+        if (r0ok) { float a = Q[qb0 + 0 + 2 * t] * sQ, b = Q[qb0 + 0 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh00 = Pack16(ha, hb); ql00 = Pack16(a - ha, b - hb); }
+        uint qh01 = 0u, ql01 = 0u;
+        if (r1ok) { float a = Q[qb1 + 0 + 2 * t] * sQ, b = Q[qb1 + 0 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh01 = Pack16(ha, hb); ql01 = Pack16(a - ha, b - hb); }
+        uint qh10 = 0u, ql10 = 0u;
+        if (r0ok) { float a = Q[qb0 + 8 + 2 * t] * sQ, b = Q[qb0 + 8 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh10 = Pack16(ha, hb); ql10 = Pack16(a - ha, b - hb); }
+        uint qh11 = 0u, ql11 = 0u;
+        if (r1ok) { float a = Q[qb1 + 8 + 2 * t] * sQ, b = Q[qb1 + 8 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh11 = Pack16(ha, hb); ql11 = Pack16(a - ha, b - hb); }
+        uint qh20 = 0u, ql20 = 0u;
+        if (r0ok) { float a = Q[qb0 + 16 + 2 * t] * sQ, b = Q[qb0 + 16 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh20 = Pack16(ha, hb); ql20 = Pack16(a - ha, b - hb); }
+        uint qh21 = 0u, ql21 = 0u;
+        if (r1ok) { float a = Q[qb1 + 16 + 2 * t] * sQ, b = Q[qb1 + 16 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh21 = Pack16(ha, hb); ql21 = Pack16(a - ha, b - hb); }
+        uint qh30 = 0u, ql30 = 0u;
+        if (r0ok) { float a = Q[qb0 + 24 + 2 * t] * sQ, b = Q[qb0 + 24 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh30 = Pack16(ha, hb); ql30 = Pack16(a - ha, b - hb); }
+        uint qh31 = 0u, ql31 = 0u;
+        if (r1ok) { float a = Q[qb1 + 24 + 2 * t] * sQ, b = Q[qb1 + 24 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh31 = Pack16(ha, hb); ql31 = Pack16(a - ha, b - hb); }
+        uint qh40 = 0u, ql40 = 0u;
+        if (r0ok) { float a = Q[qb0 + 32 + 2 * t] * sQ, b = Q[qb0 + 32 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh40 = Pack16(ha, hb); ql40 = Pack16(a - ha, b - hb); }
+        uint qh41 = 0u, ql41 = 0u;
+        if (r1ok) { float a = Q[qb1 + 32 + 2 * t] * sQ, b = Q[qb1 + 32 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh41 = Pack16(ha, hb); ql41 = Pack16(a - ha, b - hb); }
+        uint qh50 = 0u, ql50 = 0u;
+        if (r0ok) { float a = Q[qb0 + 40 + 2 * t] * sQ, b = Q[qb0 + 40 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh50 = Pack16(ha, hb); ql50 = Pack16(a - ha, b - hb); }
+        uint qh51 = 0u, ql51 = 0u;
+        if (r1ok) { float a = Q[qb1 + 40 + 2 * t] * sQ, b = Q[qb1 + 40 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh51 = Pack16(ha, hb); ql51 = Pack16(a - ha, b - hb); }
+        uint qh60 = 0u, ql60 = 0u;
+        if (r0ok) { float a = Q[qb0 + 48 + 2 * t] * sQ, b = Q[qb0 + 48 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh60 = Pack16(ha, hb); ql60 = Pack16(a - ha, b - hb); }
+        uint qh61 = 0u, ql61 = 0u;
+        if (r1ok) { float a = Q[qb1 + 48 + 2 * t] * sQ, b = Q[qb1 + 48 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh61 = Pack16(ha, hb); ql61 = Pack16(a - ha, b - hb); }
+        uint qh70 = 0u, ql70 = 0u;
+        if (r0ok) { float a = Q[qb0 + 56 + 2 * t] * sQ, b = Q[qb0 + 56 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh70 = Pack16(ha, hb); ql70 = Pack16(a - ha, b - hb); }
+        uint qh71 = 0u, ql71 = 0u;
+        if (r1ok) { float a = Q[qb1 + 56 + 2 * t] * sQ, b = Q[qb1 + 56 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh71 = Pack16(ha, hb); ql71 = Pack16(a - ha, b - hb); }
+
+        float o00 = 0f, o01 = 0f, o02 = 0f, o03 = 0f;
+        float o10 = 0f, o11 = 0f, o12 = 0f, o13 = 0f;
+        float o20 = 0f, o21 = 0f, o22 = 0f, o23 = 0f;
+        float o30 = 0f, o31 = 0f, o32 = 0f, o33 = 0f;
+        float o40 = 0f, o41 = 0f, o42 = 0f, o43 = 0f;
+        float o50 = 0f, o51 = 0f, o52 = 0f, o53 = 0f;
+        float o60 = 0f, o61 = 0f, o62 = 0f, o63 = 0f;
+        float o70 = 0f, o71 = 0f, o72 = 0f, o73 = 0f;
+        float m0 = -1e30f, m1 = -1e30f, l0 = 0f, l1 = 0f;
+
+        // the next tile's K / V words are fetched into registers while this tile computes
+        uint krh0 = 0u, krl0 = 0u;
+        uint krh1 = 0u, krl1 = 0u;
+        uint krh2 = 0u, krl2 = 0u;
+        uint krh3 = 0u, krl3 = 0u;
+        uint nah0 = 0u, nal0 = 0u, nbh0 = 0u, nbl0 = 0u;
+        uint nah1 = 0u, nal1 = 0u, nbh1 = 0u, nbl1 = 0u;
+        { int idx = 0 + tid; int gk = 0 + idx / 32; long wp = (((long)gk * kvStride + kOff + h * 64) >> 1) + idx % 32;
+          bool ok = gk < Nk; krh0 = ok ? KV[2 * wp] : 0u; krl0 = ok ? KV[2 * wp + 1] : 0u; }
+        { int idx = 256 + tid; int gk = 0 + idx / 32; long wp = (((long)gk * kvStride + kOff + h * 64) >> 1) + idx % 32;
+          bool ok = gk < Nk; krh1 = ok ? KV[2 * wp] : 0u; krl1 = ok ? KV[2 * wp + 1] : 0u; }
+        { int idx = 512 + tid; int gk = 0 + idx / 32; long wp = (((long)gk * kvStride + kOff + h * 64) >> 1) + idx % 32;
+          bool ok = gk < Nk; krh2 = ok ? KV[2 * wp] : 0u; krl2 = ok ? KV[2 * wp + 1] : 0u; }
+        { int idx = 768 + tid; int gk = 0 + idx / 32; long wp = (((long)gk * kvStride + kOff + h * 64) >> 1) + idx % 32;
+          bool ok = gk < Nk; krh3 = ok ? KV[2 * wp] : 0u; krl3 = ok ? KV[2 * wp + 1] : 0u; }
+        { int idx = 0 + tid; int gv0 = 0 + 2 * (idx & 15), dp = idx >> 4;
+          long wa = (((long)gv0 * kvStride + vOff + h * 64) >> 1) + dp, wb = (((long)(gv0 + 1) * kvStride + vOff + h * 64) >> 1) + dp;
+          bool oa = gv0 < Nk, ob = gv0 + 1 < Nk;
+          nah0 = oa ? KV[2 * wa] : 0u; nal0 = oa ? KV[2 * wa + 1] : 0u; nbh0 = ob ? KV[2 * wb] : 0u; nbl0 = ob ? KV[2 * wb + 1] : 0u; }
+        { int idx = 256 + tid; int gv0 = 0 + 2 * (idx & 15), dp = idx >> 4;
+          long wa = (((long)gv0 * kvStride + vOff + h * 64) >> 1) + dp, wb = (((long)(gv0 + 1) * kvStride + vOff + h * 64) >> 1) + dp;
+          bool oa = gv0 < Nk, ob = gv0 + 1 < Nk;
+          nah1 = oa ? KV[2 * wa] : 0u; nal1 = oa ? KV[2 * wa + 1] : 0u; nbh1 = ob ? KV[2 * wb] : 0u; nbl1 = ob ? KV[2 * wb + 1] : 0u; }
+
+        for (int kb = 0; kb < Nk; kb += 32)
+        {
+            // registers -> shared: K row-major dim pairs, V transposed key pairs; the hi and the lo words in their own arrays
+            { int idx = 0 + tid; { int ka = (idx / 32) * 36 + idx % 32; ksh[ka] = krh0; ksl[ka] = krl0; } }
+            { int idx = 256 + tid; { int ka = (idx / 32) * 36 + idx % 32; ksh[ka] = krh1; ksl[ka] = krl1; } }
+            { int idx = 512 + tid; { int ka = (idx / 32) * 36 + idx % 32; ksh[ka] = krh2; ksl[ka] = krl2; } }
+            { int idx = 768 + tid; { int ka = (idx / 32) * 36 + idx % 32; ksh[ka] = krh3; ksl[ka] = krl3; } }
+            { int idx = 0 + tid; { int pair = idx & 15, dp = idx >> 4; int va0 = (2 * dp) * 20 + pair, va1 = va0 + 20;
+              vth[va0] = (nah0 & 0xFFFFu) | (nbh0 << 16); vth[va1] = (nah0 >> 16) | (nbh0 & 0xFFFF0000u);
+              vtl[va0] = (nal0 & 0xFFFFu) | (nbl0 << 16); vtl[va1] = (nal0 >> 16) | (nbl0 & 0xFFFF0000u); } }
+            { int idx = 256 + tid; { int pair = idx & 15, dp = idx >> 4; int va0 = (2 * dp) * 20 + pair, va1 = va0 + 20;
+              vth[va0] = (nah1 & 0xFFFFu) | (nbh1 << 16); vth[va1] = (nah1 >> 16) | (nbh1 & 0xFFFF0000u);
+              vtl[va0] = (nal1 & 0xFFFFu) | (nbl1 << 16); vtl[va1] = (nal1 >> 16) | (nbl1 & 0xFFFF0000u); } }
+            Group.Barrier();
+            { int idx = 0 + tid; int gk = kb + 32 + idx / 32; long wp = (((long)gk * kvStride + kOff + h * 64) >> 1) + idx % 32;
+              bool ok = gk < Nk; krh0 = ok ? KV[2 * wp] : 0u; krl0 = ok ? KV[2 * wp + 1] : 0u; }
+            { int idx = 256 + tid; int gk = kb + 32 + idx / 32; long wp = (((long)gk * kvStride + kOff + h * 64) >> 1) + idx % 32;
+              bool ok = gk < Nk; krh1 = ok ? KV[2 * wp] : 0u; krl1 = ok ? KV[2 * wp + 1] : 0u; }
+            { int idx = 512 + tid; int gk = kb + 32 + idx / 32; long wp = (((long)gk * kvStride + kOff + h * 64) >> 1) + idx % 32;
+              bool ok = gk < Nk; krh2 = ok ? KV[2 * wp] : 0u; krl2 = ok ? KV[2 * wp + 1] : 0u; }
+            { int idx = 768 + tid; int gk = kb + 32 + idx / 32; long wp = (((long)gk * kvStride + kOff + h * 64) >> 1) + idx % 32;
+              bool ok = gk < Nk; krh3 = ok ? KV[2 * wp] : 0u; krl3 = ok ? KV[2 * wp + 1] : 0u; }
+            { int idx = 0 + tid; int gv0 = kb + 32 + 2 * (idx & 15), dp = idx >> 4;
+              long wa = (((long)gv0 * kvStride + vOff + h * 64) >> 1) + dp, wb = (((long)(gv0 + 1) * kvStride + vOff + h * 64) >> 1) + dp;
+              bool oa = gv0 < Nk, ob = gv0 + 1 < Nk;
+              nah0 = oa ? KV[2 * wa] : 0u; nal0 = oa ? KV[2 * wa + 1] : 0u; nbh0 = ob ? KV[2 * wb] : 0u; nbl0 = ob ? KV[2 * wb + 1] : 0u; }
+            { int idx = 256 + tid; int gv0 = kb + 32 + 2 * (idx & 15), dp = idx >> 4;
+              long wa = (((long)gv0 * kvStride + vOff + h * 64) >> 1) + dp, wb = (((long)(gv0 + 1) * kvStride + vOff + h * 64) >> 1) + dp;
+              bool oa = gv0 < Nk, ob = gv0 + 1 < Nk;
+              nah1 = oa ? KV[2 * wa] : 0u; nal1 = oa ? KV[2 * wa + 1] : 0u; nbh1 = ob ? KV[2 * wb] : 0u; nbl1 = ob ? KV[2 * wb + 1] : 0u; }
+
+            float s00 = 0f, s01 = 0f, s02 = 0f, s03 = 0f;
+            float s10 = 0f, s11 = 0f, s12 = 0f, s13 = 0f;
+            float s20 = 0f, s21 = 0f, s22 = 0f, s23 = 0f;
+            float s30 = 0f, s31 = 0f, s32 = 0f, s33 = 0f;
+            // S = Q K^T: per k-step and n-tile, qh kh from zero, + ql kh, + qh kl, then an fp32 add
+            {
+                int kr0 = (0 + g) * 36 + 0 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0]; uint kh01 = ksh[kr0 + 4], kl01 = ksl[kr0 + 4];
+                int kr1 = (8 + g) * 36 + 0 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1]; uint kh11 = ksh[kr1 + 4], kl11 = ksl[kr1 + 4];
+                int kr2 = (16 + g) * 36 + 0 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2]; uint kh21 = ksh[kr2 + 4], kl21 = ksl[kr2 + 4];
+                int kr3 = (24 + g) * 36 + 0 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3]; uint kh31 = ksh[kr3 + 4], kl31 = ksl[kr3 + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh00, qh01, qh10, qh11, kh00, kh01, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql00, ql01, ql10, ql11, kh00, kh01, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh00, qh01, qh10, qh11, kl00, kl01, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh00, qh01, qh10, qh11, kh10, kh11, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql00, ql01, ql10, ql11, kh10, kh11, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh00, qh01, qh10, qh11, kl10, kl11, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh00, qh01, qh10, qh11, kh20, kh21, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql00, ql01, ql10, ql11, kh20, kh21, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh00, qh01, qh10, qh11, kl20, kl21, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh00, qh01, qh10, qh11, kh30, kh31, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql00, ql01, ql10, ql11, kh30, kh31, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh00, qh01, qh10, qh11, kl30, kl31, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+            {
+                int kr0 = (0 + g) * 36 + 8 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0]; uint kh01 = ksh[kr0 + 4], kl01 = ksl[kr0 + 4];
+                int kr1 = (8 + g) * 36 + 8 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1]; uint kh11 = ksh[kr1 + 4], kl11 = ksl[kr1 + 4];
+                int kr2 = (16 + g) * 36 + 8 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2]; uint kh21 = ksh[kr2 + 4], kl21 = ksl[kr2 + 4];
+                int kr3 = (24 + g) * 36 + 8 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3]; uint kh31 = ksh[kr3 + 4], kl31 = ksl[kr3 + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh20, qh21, qh30, qh31, kh00, kh01, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql20, ql21, ql30, ql31, kh00, kh01, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh20, qh21, qh30, qh31, kl00, kl01, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh20, qh21, qh30, qh31, kh10, kh11, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql20, ql21, ql30, ql31, kh10, kh11, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh20, qh21, qh30, qh31, kl10, kl11, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh20, qh21, qh30, qh31, kh20, kh21, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql20, ql21, ql30, ql31, kh20, kh21, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh20, qh21, qh30, qh31, kl20, kl21, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh20, qh21, qh30, qh31, kh30, kh31, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql20, ql21, ql30, ql31, kh30, kh31, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh20, qh21, qh30, qh31, kl30, kl31, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+            {
+                int kr0 = (0 + g) * 36 + 16 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0]; uint kh01 = ksh[kr0 + 4], kl01 = ksl[kr0 + 4];
+                int kr1 = (8 + g) * 36 + 16 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1]; uint kh11 = ksh[kr1 + 4], kl11 = ksl[kr1 + 4];
+                int kr2 = (16 + g) * 36 + 16 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2]; uint kh21 = ksh[kr2 + 4], kl21 = ksl[kr2 + 4];
+                int kr3 = (24 + g) * 36 + 16 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3]; uint kh31 = ksh[kr3 + 4], kl31 = ksl[kr3 + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh40, qh41, qh50, qh51, kh00, kh01, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql40, ql41, ql50, ql51, kh00, kh01, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh40, qh41, qh50, qh51, kl00, kl01, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh40, qh41, qh50, qh51, kh10, kh11, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql40, ql41, ql50, ql51, kh10, kh11, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh40, qh41, qh50, qh51, kl10, kl11, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh40, qh41, qh50, qh51, kh20, kh21, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql40, ql41, ql50, ql51, kh20, kh21, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh40, qh41, qh50, qh51, kl20, kl21, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh40, qh41, qh50, qh51, kh30, kh31, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql40, ql41, ql50, ql51, kh30, kh31, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh40, qh41, qh50, qh51, kl30, kl31, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+            {
+                int kr0 = (0 + g) * 36 + 24 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0]; uint kh01 = ksh[kr0 + 4], kl01 = ksl[kr0 + 4];
+                int kr1 = (8 + g) * 36 + 24 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1]; uint kh11 = ksh[kr1 + 4], kl11 = ksl[kr1 + 4];
+                int kr2 = (16 + g) * 36 + 24 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2]; uint kh21 = ksh[kr2 + 4], kl21 = ksl[kr2 + 4];
+                int kr3 = (24 + g) * 36 + 24 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3]; uint kh31 = ksh[kr3 + 4], kl31 = ksl[kr3 + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh60, qh61, qh70, qh71, kh00, kh01, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql60, ql61, ql70, ql71, kh00, kh01, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh60, qh61, qh70, qh71, kl00, kl01, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh60, qh61, qh70, qh71, kh10, kh11, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql60, ql61, ql70, ql71, kh10, kh11, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh60, qh61, qh70, qh71, kl10, kl11, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh60, qh61, qh70, qh71, kh20, kh21, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql60, ql61, ql70, ql71, kh20, kh21, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh60, qh61, qh70, qh71, kl20, kl21, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh60, qh61, qh70, qh71, kh30, kh31, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql60, ql61, ql70, ql71, kh30, kh31, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh60, qh61, qh70, qh71, kl30, kl31, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+
+            // online softmax in the log2 domain; keys >= Nk are masked
+            int kk0 = kb + 0 + 2 * t;
+            int kk1 = kb + 8 + 2 * t;
+            int kk2 = kb + 16 + 2 * t;
+            int kk3 = kb + 24 + 2 * t;
+            float x00 = kk0 < Nk ? s00 * sc : -1e30f, x01 = kk0 + 1 < Nk ? s01 * sc : -1e30f;
+            float x02 = kk0 < Nk ? s02 * sc : -1e30f, x03 = kk0 + 1 < Nk ? s03 * sc : -1e30f;
+            float x10 = kk1 < Nk ? s10 * sc : -1e30f, x11 = kk1 + 1 < Nk ? s11 * sc : -1e30f;
+            float x12 = kk1 < Nk ? s12 * sc : -1e30f, x13 = kk1 + 1 < Nk ? s13 * sc : -1e30f;
+            float x20 = kk2 < Nk ? s20 * sc : -1e30f, x21 = kk2 + 1 < Nk ? s21 * sc : -1e30f;
+            float x22 = kk2 < Nk ? s22 * sc : -1e30f, x23 = kk2 + 1 < Nk ? s23 * sc : -1e30f;
+            float x30 = kk3 < Nk ? s30 * sc : -1e30f, x31 = kk3 + 1 < Nk ? s31 * sc : -1e30f;
+            float x32 = kk3 < Nk ? s32 * sc : -1e30f, x33 = kk3 + 1 < Nk ? s33 * sc : -1e30f;
+            float mx0 = MathF.Max(MathF.Max(MathF.Max(x00, x01), MathF.Max(x10, x11)), MathF.Max(MathF.Max(x20, x21), MathF.Max(x30, x31)));
+            float mx1 = MathF.Max(MathF.Max(MathF.Max(x02, x03), MathF.Max(x12, x13)), MathF.Max(MathF.Max(x22, x23), MathF.Max(x32, x33)));
+            mx0 = MathF.Max(mx0, Warp.ShuffleXor(mx0, 1)); mx0 = MathF.Max(mx0, Warp.ShuffleXor(mx0, 2));
+            mx1 = MathF.Max(mx1, Warp.ShuffleXor(mx1, 1)); mx1 = MathF.Max(mx1, Warp.ShuffleXor(mx1, 2));
+            float mn0 = MathF.Max(m0, mx0), mn1 = MathF.Max(m1, mx1);
+            float al0 = XMath.Exp2(m0 - mn0), al1 = XMath.Exp2(m1 - mn1);
+            m0 = mn0; m1 = mn1;
+            float p00 = XMath.Exp2(x00 - mn0), p01 = XMath.Exp2(x01 - mn0);
+            float p02 = XMath.Exp2(x02 - mn1), p03 = XMath.Exp2(x03 - mn1);
+            float p10 = XMath.Exp2(x10 - mn0), p11 = XMath.Exp2(x11 - mn0);
+            float p12 = XMath.Exp2(x12 - mn1), p13 = XMath.Exp2(x13 - mn1);
+            float p20 = XMath.Exp2(x20 - mn0), p21 = XMath.Exp2(x21 - mn0);
+            float p22 = XMath.Exp2(x22 - mn1), p23 = XMath.Exp2(x23 - mn1);
+            float p30 = XMath.Exp2(x30 - mn0), p31 = XMath.Exp2(x31 - mn0);
+            float p32 = XMath.Exp2(x32 - mn1), p33 = XMath.Exp2(x33 - mn1);
+            l0 = l0 * al0 + (p00 + p01 + p10 + p11 + p20 + p21 + p30 + p31);
+            l1 = l1 * al1 + (p02 + p03 + p12 + p13 + p22 + p23 + p32 + p33);
+            o00 *= al0; o01 *= al0; o02 *= al1; o03 *= al1;
+            o10 *= al0; o11 *= al0; o12 *= al1; o13 *= al1;
+            o20 *= al0; o21 *= al0; o22 *= al1; o23 *= al1;
+            o30 *= al0; o31 *= al0; o32 *= al1; o33 *= al1;
+            o40 *= al0; o41 *= al0; o42 *= al1; o43 *= al1;
+            o50 *= al0; o51 *= al0; o52 *= al1; o53 *= al1;
+            o60 *= al0; o61 *= al0; o62 *= al1; o63 *= al1;
+            o70 *= al0; o71 *= al0; o72 *= al1; o73 *= al1;
+
+            // P's fragments by key chunk (n-tile j of the scores = keys 8j .. 8j + 7), two fp16 halves of p 2^14
+            float pa00 = p00 * 16384f, pb00 = p01 * 16384f, pha00 = R16(pa00), phb00 = R16(pb00);
+            uint ph00 = Pack16(pha00, phb00); uint pl00 = Pack16(pa00 - pha00, pb00 - phb00);
+            float pa01 = p02 * 16384f, pb01 = p03 * 16384f, pha01 = R16(pa01), phb01 = R16(pb01);
+            uint ph01 = Pack16(pha01, phb01); uint pl01 = Pack16(pa01 - pha01, pb01 - phb01);
+            float pa10 = p10 * 16384f, pb10 = p11 * 16384f, pha10 = R16(pa10), phb10 = R16(pb10);
+            uint ph10 = Pack16(pha10, phb10); uint pl10 = Pack16(pa10 - pha10, pb10 - phb10);
+            float pa11 = p12 * 16384f, pb11 = p13 * 16384f, pha11 = R16(pa11), phb11 = R16(pb11);
+            uint ph11 = Pack16(pha11, phb11); uint pl11 = Pack16(pa11 - pha11, pb11 - phb11);
+            float pa20 = p20 * 16384f, pb20 = p21 * 16384f, pha20 = R16(pa20), phb20 = R16(pb20);
+            uint ph20 = Pack16(pha20, phb20); uint pl20 = Pack16(pa20 - pha20, pb20 - phb20);
+            float pa21 = p22 * 16384f, pb21 = p23 * 16384f, pha21 = R16(pa21), phb21 = R16(pb21);
+            uint ph21 = Pack16(pha21, phb21); uint pl21 = Pack16(pa21 - pha21, pb21 - phb21);
+            float pa30 = p30 * 16384f, pb30 = p31 * 16384f, pha30 = R16(pa30), phb30 = R16(pb30);
+            uint ph30 = Pack16(pha30, phb30); uint pl30 = Pack16(pa30 - pha30, pb30 - phb30);
+            float pa31 = p32 * 16384f, pb31 = p33 * 16384f, pha31 = R16(pa31), phb31 = R16(pb31);
+            uint ph31 = Pack16(pha31, phb31); uint pl31 = Pack16(pa31 - pha31, pb31 - phb31);
+            // O += P V: ph vh from zero, + pl vh, + ph vl, then an fp32 add
+            {
+                {
+                int vr = (0 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, ph10, ph11, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, pl10, pl11, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, ph10, ph11, vl0, vl1, f0, f1, f2, f3);
+                o00 += d0; o01 += d1; o02 += d2; o03 += d3;
+                }
+                }
+                {
+                int vr = (8 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, ph10, ph11, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, pl10, pl11, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, ph10, ph11, vl0, vl1, f0, f1, f2, f3);
+                o10 += d0; o11 += d1; o12 += d2; o13 += d3;
+                }
+                }
+                {
+                int vr = (16 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, ph10, ph11, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, pl10, pl11, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, ph10, ph11, vl0, vl1, f0, f1, f2, f3);
+                o20 += d0; o21 += d1; o22 += d2; o23 += d3;
+                }
+                }
+                {
+                int vr = (24 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, ph10, ph11, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, pl10, pl11, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, ph10, ph11, vl0, vl1, f0, f1, f2, f3);
+                o30 += d0; o31 += d1; o32 += d2; o33 += d3;
+                }
+                }
+                {
+                int vr = (32 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, ph10, ph11, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, pl10, pl11, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, ph10, ph11, vl0, vl1, f0, f1, f2, f3);
+                o40 += d0; o41 += d1; o42 += d2; o43 += d3;
+                }
+                }
+                {
+                int vr = (40 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, ph10, ph11, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, pl10, pl11, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, ph10, ph11, vl0, vl1, f0, f1, f2, f3);
+                o50 += d0; o51 += d1; o52 += d2; o53 += d3;
+                }
+                }
+                {
+                int vr = (48 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, ph10, ph11, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, pl10, pl11, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, ph10, ph11, vl0, vl1, f0, f1, f2, f3);
+                o60 += d0; o61 += d1; o62 += d2; o63 += d3;
+                }
+                }
+                {
+                int vr = (56 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, ph10, ph11, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, pl10, pl11, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, ph10, ph11, vl0, vl1, f0, f1, f2, f3);
+                o70 += d0; o71 += d1; o72 += d2; o73 += d3;
+                }
+                }
+            }
+            {
+                {
+                int vr = (0 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, ph30, ph31, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, pl30, pl31, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, ph30, ph31, vl0, vl1, f0, f1, f2, f3);
+                o00 += d0; o01 += d1; o02 += d2; o03 += d3;
+                }
+                }
+                {
+                int vr = (8 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, ph30, ph31, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, pl30, pl31, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, ph30, ph31, vl0, vl1, f0, f1, f2, f3);
+                o10 += d0; o11 += d1; o12 += d2; o13 += d3;
+                }
+                }
+                {
+                int vr = (16 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, ph30, ph31, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, pl30, pl31, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, ph30, ph31, vl0, vl1, f0, f1, f2, f3);
+                o20 += d0; o21 += d1; o22 += d2; o23 += d3;
+                }
+                }
+                {
+                int vr = (24 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, ph30, ph31, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, pl30, pl31, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, ph30, ph31, vl0, vl1, f0, f1, f2, f3);
+                o30 += d0; o31 += d1; o32 += d2; o33 += d3;
+                }
+                }
+                {
+                int vr = (32 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, ph30, ph31, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, pl30, pl31, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, ph30, ph31, vl0, vl1, f0, f1, f2, f3);
+                o40 += d0; o41 += d1; o42 += d2; o43 += d3;
+                }
+                }
+                {
+                int vr = (40 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, ph30, ph31, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, pl30, pl31, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, ph30, ph31, vl0, vl1, f0, f1, f2, f3);
+                o50 += d0; o51 += d1; o52 += d2; o53 += d3;
+                }
+                }
+                {
+                int vr = (48 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, ph30, ph31, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, pl30, pl31, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, ph30, ph31, vl0, vl1, f0, f1, f2, f3);
+                o60 += d0; o61 += d1; o62 += d2; o63 += d3;
+                }
+                }
+                {
+                int vr = (56 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, ph30, ph31, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, pl30, pl31, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, ph30, ph31, vl0, vl1, f0, f1, f2, f3);
+                o70 += d0; o71 += d1; o72 += d2; o73 += d3;
+                }
+                }
+            }
+            Group.Barrier();
+        }
+
+        l0 += Warp.ShuffleXor(l0, 1); l0 += Warp.ShuffleXor(l0, 2);
+        l1 += Warp.ShuffleXor(l1, 1); l1 += Warp.ShuffleXor(l1, 2);
+        float inv0 = (1f / l0) * outScale, inv1 = (1f / l1) * outScale;
+        long ob0 = (long)row0 * H * 64 + h * 64, ob1 = (long)row1 * H * 64 + h * 64;
+        if (r0ok) { O[ob0 + 0 + 2 * t] = o00 * inv0; O[ob0 + 0 + 2 * t + 1] = o01 * inv0; }
+        if (r1ok) { O[ob1 + 0 + 2 * t] = o02 * inv1; O[ob1 + 0 + 2 * t + 1] = o03 * inv1; }
+        if (r0ok) { O[ob0 + 8 + 2 * t] = o10 * inv0; O[ob0 + 8 + 2 * t + 1] = o11 * inv0; }
+        if (r1ok) { O[ob1 + 8 + 2 * t] = o12 * inv1; O[ob1 + 8 + 2 * t + 1] = o13 * inv1; }
+        if (r0ok) { O[ob0 + 16 + 2 * t] = o20 * inv0; O[ob0 + 16 + 2 * t + 1] = o21 * inv0; }
+        if (r1ok) { O[ob1 + 16 + 2 * t] = o22 * inv1; O[ob1 + 16 + 2 * t + 1] = o23 * inv1; }
+        if (r0ok) { O[ob0 + 24 + 2 * t] = o30 * inv0; O[ob0 + 24 + 2 * t + 1] = o31 * inv0; }
+        if (r1ok) { O[ob1 + 24 + 2 * t] = o32 * inv1; O[ob1 + 24 + 2 * t + 1] = o33 * inv1; }
+        if (r0ok) { O[ob0 + 32 + 2 * t] = o40 * inv0; O[ob0 + 32 + 2 * t + 1] = o41 * inv0; }
+        if (r1ok) { O[ob1 + 32 + 2 * t] = o42 * inv1; O[ob1 + 32 + 2 * t + 1] = o43 * inv1; }
+        if (r0ok) { O[ob0 + 40 + 2 * t] = o50 * inv0; O[ob0 + 40 + 2 * t + 1] = o51 * inv0; }
+        if (r1ok) { O[ob1 + 40 + 2 * t] = o52 * inv1; O[ob1 + 40 + 2 * t + 1] = o53 * inv1; }
+        if (r0ok) { O[ob0 + 48 + 2 * t] = o60 * inv0; O[ob0 + 48 + 2 * t + 1] = o61 * inv0; }
+        if (r1ok) { O[ob1 + 48 + 2 * t] = o62 * inv1; O[ob1 + 48 + 2 * t + 1] = o63 * inv1; }
+        if (r0ok) { O[ob0 + 56 + 2 * t] = o70 * inv0; O[ob0 + 56 + 2 * t + 1] = o71 * inv0; }
+        if (r1ok) { O[ob1 + 56 + 2 * t] = o72 * inv1; O[ob1 + 56 + 2 * t + 1] = o73 * inv1; }
+    }
+
+    /// <summary>MmaAttention.KernelExact at head width 64 for Turing (sm_75: m16n8k8 only). grid = ceil(Nq / 128) * H, group = 256.</summary>
+    public static void KernelD64Sm75(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
+    {
+        int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
+        // every head its own power-of-two scales (Scl[3h + 0 / 1 / 2] = max |q|, |centred k|, |v| of head h): a head quieter than the others keeps its bits
+        float sQ = MmaAttention.Pow2Scale(Scl[3 * h]), sK = MmaAttention.Pow2Scale(Scl[3 * h + 1]), sV = MmaAttention.Pow2Scale(Scl[3 * h + 2]);
+        float sc = 0.18033688011112042f * (1f / sQ) * (1f / sK);
+        float outScale = 1f / (16384f * sV);
+        int tid = Group.IdxX, warp = tid >> 5, lane = tid & 31;
+        int g = lane >> 2, t = lane & 3;
+        var ksh = SharedMemory.Allocate<uint>(32 * 36);
+        var ksl = SharedMemory.Allocate<uint>(32 * 36);
+        var vth = SharedMemory.Allocate<uint>(64 * 20);
+        var vtl = SharedMemory.Allocate<uint>(64 * 20);
+        int row0 = qTile * 128 + warp * 16 + g, row1 = row0 + 8;
+        long qb0 = (long)row0 * qStride + qOff + h * 64, qb1 = (long)row1 * qStride + qOff + h * 64;
+        bool r0ok = row0 < Nq, r1ok = row1 < Nq;
+
+        // Q fragments by k8 chunk, as two fp16 halves of q sQ: hi = fp16(x), lo = fp16(x - hi)
+        uint qh00 = 0u, ql00 = 0u;
+        if (r0ok) { float a = Q[qb0 + 0 + 2 * t] * sQ, b = Q[qb0 + 0 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh00 = Pack16Sm75(ha, hb); ql00 = Pack16Sm75(a - ha, b - hb); }
+        uint qh01 = 0u, ql01 = 0u;
+        if (r1ok) { float a = Q[qb1 + 0 + 2 * t] * sQ, b = Q[qb1 + 0 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh01 = Pack16Sm75(ha, hb); ql01 = Pack16Sm75(a - ha, b - hb); }
+        uint qh10 = 0u, ql10 = 0u;
+        if (r0ok) { float a = Q[qb0 + 8 + 2 * t] * sQ, b = Q[qb0 + 8 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh10 = Pack16Sm75(ha, hb); ql10 = Pack16Sm75(a - ha, b - hb); }
+        uint qh11 = 0u, ql11 = 0u;
+        if (r1ok) { float a = Q[qb1 + 8 + 2 * t] * sQ, b = Q[qb1 + 8 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh11 = Pack16Sm75(ha, hb); ql11 = Pack16Sm75(a - ha, b - hb); }
+        uint qh20 = 0u, ql20 = 0u;
+        if (r0ok) { float a = Q[qb0 + 16 + 2 * t] * sQ, b = Q[qb0 + 16 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh20 = Pack16Sm75(ha, hb); ql20 = Pack16Sm75(a - ha, b - hb); }
+        uint qh21 = 0u, ql21 = 0u;
+        if (r1ok) { float a = Q[qb1 + 16 + 2 * t] * sQ, b = Q[qb1 + 16 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh21 = Pack16Sm75(ha, hb); ql21 = Pack16Sm75(a - ha, b - hb); }
+        uint qh30 = 0u, ql30 = 0u;
+        if (r0ok) { float a = Q[qb0 + 24 + 2 * t] * sQ, b = Q[qb0 + 24 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh30 = Pack16Sm75(ha, hb); ql30 = Pack16Sm75(a - ha, b - hb); }
+        uint qh31 = 0u, ql31 = 0u;
+        if (r1ok) { float a = Q[qb1 + 24 + 2 * t] * sQ, b = Q[qb1 + 24 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh31 = Pack16Sm75(ha, hb); ql31 = Pack16Sm75(a - ha, b - hb); }
+        uint qh40 = 0u, ql40 = 0u;
+        if (r0ok) { float a = Q[qb0 + 32 + 2 * t] * sQ, b = Q[qb0 + 32 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh40 = Pack16Sm75(ha, hb); ql40 = Pack16Sm75(a - ha, b - hb); }
+        uint qh41 = 0u, ql41 = 0u;
+        if (r1ok) { float a = Q[qb1 + 32 + 2 * t] * sQ, b = Q[qb1 + 32 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh41 = Pack16Sm75(ha, hb); ql41 = Pack16Sm75(a - ha, b - hb); }
+        uint qh50 = 0u, ql50 = 0u;
+        if (r0ok) { float a = Q[qb0 + 40 + 2 * t] * sQ, b = Q[qb0 + 40 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh50 = Pack16Sm75(ha, hb); ql50 = Pack16Sm75(a - ha, b - hb); }
+        uint qh51 = 0u, ql51 = 0u;
+        if (r1ok) { float a = Q[qb1 + 40 + 2 * t] * sQ, b = Q[qb1 + 40 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh51 = Pack16Sm75(ha, hb); ql51 = Pack16Sm75(a - ha, b - hb); }
+        uint qh60 = 0u, ql60 = 0u;
+        if (r0ok) { float a = Q[qb0 + 48 + 2 * t] * sQ, b = Q[qb0 + 48 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh60 = Pack16Sm75(ha, hb); ql60 = Pack16Sm75(a - ha, b - hb); }
+        uint qh61 = 0u, ql61 = 0u;
+        if (r1ok) { float a = Q[qb1 + 48 + 2 * t] * sQ, b = Q[qb1 + 48 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh61 = Pack16Sm75(ha, hb); ql61 = Pack16Sm75(a - ha, b - hb); }
+        uint qh70 = 0u, ql70 = 0u;
+        if (r0ok) { float a = Q[qb0 + 56 + 2 * t] * sQ, b = Q[qb0 + 56 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh70 = Pack16Sm75(ha, hb); ql70 = Pack16Sm75(a - ha, b - hb); }
+        uint qh71 = 0u, ql71 = 0u;
+        if (r1ok) { float a = Q[qb1 + 56 + 2 * t] * sQ, b = Q[qb1 + 56 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh71 = Pack16Sm75(ha, hb); ql71 = Pack16Sm75(a - ha, b - hb); }
+
+        float o00 = 0f, o01 = 0f, o02 = 0f, o03 = 0f;
+        float o10 = 0f, o11 = 0f, o12 = 0f, o13 = 0f;
+        float o20 = 0f, o21 = 0f, o22 = 0f, o23 = 0f;
+        float o30 = 0f, o31 = 0f, o32 = 0f, o33 = 0f;
+        float o40 = 0f, o41 = 0f, o42 = 0f, o43 = 0f;
+        float o50 = 0f, o51 = 0f, o52 = 0f, o53 = 0f;
+        float o60 = 0f, o61 = 0f, o62 = 0f, o63 = 0f;
+        float o70 = 0f, o71 = 0f, o72 = 0f, o73 = 0f;
+        float m0 = -1e30f, m1 = -1e30f, l0 = 0f, l1 = 0f;
+
+        // the next tile's K / V words are fetched into registers while this tile computes
+        uint krh0 = 0u, krl0 = 0u;
+        uint krh1 = 0u, krl1 = 0u;
+        uint krh2 = 0u, krl2 = 0u;
+        uint krh3 = 0u, krl3 = 0u;
+        uint nah0 = 0u, nal0 = 0u, nbh0 = 0u, nbl0 = 0u;
+        uint nah1 = 0u, nal1 = 0u, nbh1 = 0u, nbl1 = 0u;
+        { int idx = 0 + tid; int gk = 0 + idx / 32; long wp = (((long)gk * kvStride + kOff + h * 64) >> 1) + idx % 32;
+          bool ok = gk < Nk; krh0 = ok ? KV[2 * wp] : 0u; krl0 = ok ? KV[2 * wp + 1] : 0u; }
+        { int idx = 256 + tid; int gk = 0 + idx / 32; long wp = (((long)gk * kvStride + kOff + h * 64) >> 1) + idx % 32;
+          bool ok = gk < Nk; krh1 = ok ? KV[2 * wp] : 0u; krl1 = ok ? KV[2 * wp + 1] : 0u; }
+        { int idx = 512 + tid; int gk = 0 + idx / 32; long wp = (((long)gk * kvStride + kOff + h * 64) >> 1) + idx % 32;
+          bool ok = gk < Nk; krh2 = ok ? KV[2 * wp] : 0u; krl2 = ok ? KV[2 * wp + 1] : 0u; }
+        { int idx = 768 + tid; int gk = 0 + idx / 32; long wp = (((long)gk * kvStride + kOff + h * 64) >> 1) + idx % 32;
+          bool ok = gk < Nk; krh3 = ok ? KV[2 * wp] : 0u; krl3 = ok ? KV[2 * wp + 1] : 0u; }
+        { int idx = 0 + tid; int gv0 = 0 + 2 * (idx & 15), dp = idx >> 4;
+          long wa = (((long)gv0 * kvStride + vOff + h * 64) >> 1) + dp, wb = (((long)(gv0 + 1) * kvStride + vOff + h * 64) >> 1) + dp;
+          bool oa = gv0 < Nk, ob = gv0 + 1 < Nk;
+          nah0 = oa ? KV[2 * wa] : 0u; nal0 = oa ? KV[2 * wa + 1] : 0u; nbh0 = ob ? KV[2 * wb] : 0u; nbl0 = ob ? KV[2 * wb + 1] : 0u; }
+        { int idx = 256 + tid; int gv0 = 0 + 2 * (idx & 15), dp = idx >> 4;
+          long wa = (((long)gv0 * kvStride + vOff + h * 64) >> 1) + dp, wb = (((long)(gv0 + 1) * kvStride + vOff + h * 64) >> 1) + dp;
+          bool oa = gv0 < Nk, ob = gv0 + 1 < Nk;
+          nah1 = oa ? KV[2 * wa] : 0u; nal1 = oa ? KV[2 * wa + 1] : 0u; nbh1 = ob ? KV[2 * wb] : 0u; nbl1 = ob ? KV[2 * wb + 1] : 0u; }
+
+        for (int kb = 0; kb < Nk; kb += 32)
+        {
+            // registers -> shared: K row-major dim pairs, V transposed key pairs; the hi and the lo words in their own arrays
+            { int idx = 0 + tid; { int ka = (idx / 32) * 36 + idx % 32; ksh[ka] = krh0; ksl[ka] = krl0; } }
+            { int idx = 256 + tid; { int ka = (idx / 32) * 36 + idx % 32; ksh[ka] = krh1; ksl[ka] = krl1; } }
+            { int idx = 512 + tid; { int ka = (idx / 32) * 36 + idx % 32; ksh[ka] = krh2; ksl[ka] = krl2; } }
+            { int idx = 768 + tid; { int ka = (idx / 32) * 36 + idx % 32; ksh[ka] = krh3; ksl[ka] = krl3; } }
+            { int idx = 0 + tid; { int pair = idx & 15, dp = idx >> 4; int va0 = (2 * dp) * 20 + pair, va1 = va0 + 20;
+              vth[va0] = (nah0 & 0xFFFFu) | (nbh0 << 16); vth[va1] = (nah0 >> 16) | (nbh0 & 0xFFFF0000u);
+              vtl[va0] = (nal0 & 0xFFFFu) | (nbl0 << 16); vtl[va1] = (nal0 >> 16) | (nbl0 & 0xFFFF0000u); } }
+            { int idx = 256 + tid; { int pair = idx & 15, dp = idx >> 4; int va0 = (2 * dp) * 20 + pair, va1 = va0 + 20;
+              vth[va0] = (nah1 & 0xFFFFu) | (nbh1 << 16); vth[va1] = (nah1 >> 16) | (nbh1 & 0xFFFF0000u);
+              vtl[va0] = (nal1 & 0xFFFFu) | (nbl1 << 16); vtl[va1] = (nal1 >> 16) | (nbl1 & 0xFFFF0000u); } }
+            Group.Barrier();
+            { int idx = 0 + tid; int gk = kb + 32 + idx / 32; long wp = (((long)gk * kvStride + kOff + h * 64) >> 1) + idx % 32;
+              bool ok = gk < Nk; krh0 = ok ? KV[2 * wp] : 0u; krl0 = ok ? KV[2 * wp + 1] : 0u; }
+            { int idx = 256 + tid; int gk = kb + 32 + idx / 32; long wp = (((long)gk * kvStride + kOff + h * 64) >> 1) + idx % 32;
+              bool ok = gk < Nk; krh1 = ok ? KV[2 * wp] : 0u; krl1 = ok ? KV[2 * wp + 1] : 0u; }
+            { int idx = 512 + tid; int gk = kb + 32 + idx / 32; long wp = (((long)gk * kvStride + kOff + h * 64) >> 1) + idx % 32;
+              bool ok = gk < Nk; krh2 = ok ? KV[2 * wp] : 0u; krl2 = ok ? KV[2 * wp + 1] : 0u; }
+            { int idx = 768 + tid; int gk = kb + 32 + idx / 32; long wp = (((long)gk * kvStride + kOff + h * 64) >> 1) + idx % 32;
+              bool ok = gk < Nk; krh3 = ok ? KV[2 * wp] : 0u; krl3 = ok ? KV[2 * wp + 1] : 0u; }
+            { int idx = 0 + tid; int gv0 = kb + 32 + 2 * (idx & 15), dp = idx >> 4;
+              long wa = (((long)gv0 * kvStride + vOff + h * 64) >> 1) + dp, wb = (((long)(gv0 + 1) * kvStride + vOff + h * 64) >> 1) + dp;
+              bool oa = gv0 < Nk, ob = gv0 + 1 < Nk;
+              nah0 = oa ? KV[2 * wa] : 0u; nal0 = oa ? KV[2 * wa + 1] : 0u; nbh0 = ob ? KV[2 * wb] : 0u; nbl0 = ob ? KV[2 * wb + 1] : 0u; }
+            { int idx = 256 + tid; int gv0 = kb + 32 + 2 * (idx & 15), dp = idx >> 4;
+              long wa = (((long)gv0 * kvStride + vOff + h * 64) >> 1) + dp, wb = (((long)(gv0 + 1) * kvStride + vOff + h * 64) >> 1) + dp;
+              bool oa = gv0 < Nk, ob = gv0 + 1 < Nk;
+              nah1 = oa ? KV[2 * wa] : 0u; nal1 = oa ? KV[2 * wa + 1] : 0u; nbh1 = ob ? KV[2 * wb] : 0u; nbl1 = ob ? KV[2 * wb + 1] : 0u; }
+
+            float s00 = 0f, s01 = 0f, s02 = 0f, s03 = 0f;
+            float s10 = 0f, s11 = 0f, s12 = 0f, s13 = 0f;
+            float s20 = 0f, s21 = 0f, s22 = 0f, s23 = 0f;
+            float s30 = 0f, s31 = 0f, s32 = 0f, s33 = 0f;
+            // S = Q K^T: per k-step and n-tile, qh kh from zero, + ql kh, + qh kl, then an fp32 add
+            {
+                int kr0 = (0 + g) * 36 + 0 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0];
+                int kr1 = (8 + g) * 36 + 0 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1];
+                int kr2 = (16 + g) * 36 + 0 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2];
+                int kr3 = (24 + g) * 36 + 0 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh00, qh01, kh00, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql00, ql01, kh00, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh00, qh01, kl00, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh00, qh01, kh10, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql00, ql01, kh10, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh00, qh01, kl10, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh00, qh01, kh20, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql00, ql01, kh20, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh00, qh01, kl20, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh00, qh01, kh30, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql00, ql01, kh30, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh00, qh01, kl30, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+            {
+                int kr0 = (0 + g) * 36 + 4 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0];
+                int kr1 = (8 + g) * 36 + 4 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1];
+                int kr2 = (16 + g) * 36 + 4 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2];
+                int kr3 = (24 + g) * 36 + 4 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh10, qh11, kh00, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql10, ql11, kh00, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh10, qh11, kl00, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh10, qh11, kh10, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql10, ql11, kh10, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh10, qh11, kl10, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh10, qh11, kh20, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql10, ql11, kh20, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh10, qh11, kl20, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh10, qh11, kh30, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql10, ql11, kh30, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh10, qh11, kl30, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+            {
+                int kr0 = (0 + g) * 36 + 8 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0];
+                int kr1 = (8 + g) * 36 + 8 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1];
+                int kr2 = (16 + g) * 36 + 8 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2];
+                int kr3 = (24 + g) * 36 + 8 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh20, qh21, kh00, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql20, ql21, kh00, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh20, qh21, kl00, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh20, qh21, kh10, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql20, ql21, kh10, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh20, qh21, kl10, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh20, qh21, kh20, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql20, ql21, kh20, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh20, qh21, kl20, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh20, qh21, kh30, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql20, ql21, kh30, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh20, qh21, kl30, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+            {
+                int kr0 = (0 + g) * 36 + 12 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0];
+                int kr1 = (8 + g) * 36 + 12 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1];
+                int kr2 = (16 + g) * 36 + 12 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2];
+                int kr3 = (24 + g) * 36 + 12 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh30, qh31, kh00, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql30, ql31, kh00, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh30, qh31, kl00, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh30, qh31, kh10, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql30, ql31, kh10, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh30, qh31, kl10, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh30, qh31, kh20, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql30, ql31, kh20, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh30, qh31, kl20, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh30, qh31, kh30, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql30, ql31, kh30, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh30, qh31, kl30, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+            {
+                int kr0 = (0 + g) * 36 + 16 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0];
+                int kr1 = (8 + g) * 36 + 16 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1];
+                int kr2 = (16 + g) * 36 + 16 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2];
+                int kr3 = (24 + g) * 36 + 16 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh40, qh41, kh00, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql40, ql41, kh00, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh40, qh41, kl00, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh40, qh41, kh10, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql40, ql41, kh10, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh40, qh41, kl10, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh40, qh41, kh20, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql40, ql41, kh20, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh40, qh41, kl20, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh40, qh41, kh30, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql40, ql41, kh30, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh40, qh41, kl30, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+            {
+                int kr0 = (0 + g) * 36 + 20 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0];
+                int kr1 = (8 + g) * 36 + 20 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1];
+                int kr2 = (16 + g) * 36 + 20 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2];
+                int kr3 = (24 + g) * 36 + 20 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh50, qh51, kh00, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql50, ql51, kh00, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh50, qh51, kl00, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh50, qh51, kh10, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql50, ql51, kh10, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh50, qh51, kl10, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh50, qh51, kh20, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql50, ql51, kh20, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh50, qh51, kl20, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh50, qh51, kh30, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql50, ql51, kh30, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh50, qh51, kl30, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+            {
+                int kr0 = (0 + g) * 36 + 24 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0];
+                int kr1 = (8 + g) * 36 + 24 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1];
+                int kr2 = (16 + g) * 36 + 24 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2];
+                int kr3 = (24 + g) * 36 + 24 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh60, qh61, kh00, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql60, ql61, kh00, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh60, qh61, kl00, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh60, qh61, kh10, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql60, ql61, kh10, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh60, qh61, kl10, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh60, qh61, kh20, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql60, ql61, kh20, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh60, qh61, kl20, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh60, qh61, kh30, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql60, ql61, kh30, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh60, qh61, kl30, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+            {
+                int kr0 = (0 + g) * 36 + 28 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0];
+                int kr1 = (8 + g) * 36 + 28 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1];
+                int kr2 = (16 + g) * 36 + 28 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2];
+                int kr3 = (24 + g) * 36 + 28 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh70, qh71, kh00, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql70, ql71, kh00, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh70, qh71, kl00, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh70, qh71, kh10, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql70, ql71, kh10, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh70, qh71, kl10, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh70, qh71, kh20, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql70, ql71, kh20, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh70, qh71, kl20, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh70, qh71, kh30, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql70, ql71, kh30, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh70, qh71, kl30, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+
+            // online softmax in the log2 domain; keys >= Nk are masked
+            int kk0 = kb + 0 + 2 * t;
+            int kk1 = kb + 8 + 2 * t;
+            int kk2 = kb + 16 + 2 * t;
+            int kk3 = kb + 24 + 2 * t;
+            float x00 = kk0 < Nk ? s00 * sc : -1e30f, x01 = kk0 + 1 < Nk ? s01 * sc : -1e30f;
+            float x02 = kk0 < Nk ? s02 * sc : -1e30f, x03 = kk0 + 1 < Nk ? s03 * sc : -1e30f;
+            float x10 = kk1 < Nk ? s10 * sc : -1e30f, x11 = kk1 + 1 < Nk ? s11 * sc : -1e30f;
+            float x12 = kk1 < Nk ? s12 * sc : -1e30f, x13 = kk1 + 1 < Nk ? s13 * sc : -1e30f;
+            float x20 = kk2 < Nk ? s20 * sc : -1e30f, x21 = kk2 + 1 < Nk ? s21 * sc : -1e30f;
+            float x22 = kk2 < Nk ? s22 * sc : -1e30f, x23 = kk2 + 1 < Nk ? s23 * sc : -1e30f;
+            float x30 = kk3 < Nk ? s30 * sc : -1e30f, x31 = kk3 + 1 < Nk ? s31 * sc : -1e30f;
+            float x32 = kk3 < Nk ? s32 * sc : -1e30f, x33 = kk3 + 1 < Nk ? s33 * sc : -1e30f;
+            float mx0 = MathF.Max(MathF.Max(MathF.Max(x00, x01), MathF.Max(x10, x11)), MathF.Max(MathF.Max(x20, x21), MathF.Max(x30, x31)));
+            float mx1 = MathF.Max(MathF.Max(MathF.Max(x02, x03), MathF.Max(x12, x13)), MathF.Max(MathF.Max(x22, x23), MathF.Max(x32, x33)));
+            mx0 = MathF.Max(mx0, Warp.ShuffleXor(mx0, 1)); mx0 = MathF.Max(mx0, Warp.ShuffleXor(mx0, 2));
+            mx1 = MathF.Max(mx1, Warp.ShuffleXor(mx1, 1)); mx1 = MathF.Max(mx1, Warp.ShuffleXor(mx1, 2));
+            float mn0 = MathF.Max(m0, mx0), mn1 = MathF.Max(m1, mx1);
+            float al0 = XMath.Exp2(m0 - mn0), al1 = XMath.Exp2(m1 - mn1);
+            m0 = mn0; m1 = mn1;
+            float p00 = XMath.Exp2(x00 - mn0), p01 = XMath.Exp2(x01 - mn0);
+            float p02 = XMath.Exp2(x02 - mn1), p03 = XMath.Exp2(x03 - mn1);
+            float p10 = XMath.Exp2(x10 - mn0), p11 = XMath.Exp2(x11 - mn0);
+            float p12 = XMath.Exp2(x12 - mn1), p13 = XMath.Exp2(x13 - mn1);
+            float p20 = XMath.Exp2(x20 - mn0), p21 = XMath.Exp2(x21 - mn0);
+            float p22 = XMath.Exp2(x22 - mn1), p23 = XMath.Exp2(x23 - mn1);
+            float p30 = XMath.Exp2(x30 - mn0), p31 = XMath.Exp2(x31 - mn0);
+            float p32 = XMath.Exp2(x32 - mn1), p33 = XMath.Exp2(x33 - mn1);
+            l0 = l0 * al0 + (p00 + p01 + p10 + p11 + p20 + p21 + p30 + p31);
+            l1 = l1 * al1 + (p02 + p03 + p12 + p13 + p22 + p23 + p32 + p33);
+            o00 *= al0; o01 *= al0; o02 *= al1; o03 *= al1;
+            o10 *= al0; o11 *= al0; o12 *= al1; o13 *= al1;
+            o20 *= al0; o21 *= al0; o22 *= al1; o23 *= al1;
+            o30 *= al0; o31 *= al0; o32 *= al1; o33 *= al1;
+            o40 *= al0; o41 *= al0; o42 *= al1; o43 *= al1;
+            o50 *= al0; o51 *= al0; o52 *= al1; o53 *= al1;
+            o60 *= al0; o61 *= al0; o62 *= al1; o63 *= al1;
+            o70 *= al0; o71 *= al0; o72 *= al1; o73 *= al1;
+
+            // P's fragments by key chunk (n-tile j of the scores = keys 8j .. 8j + 7), two fp16 halves of p 2^14
+            float pa00 = p00 * 16384f, pb00 = p01 * 16384f, pha00 = R16(pa00), phb00 = R16(pb00);
+            uint ph00 = Pack16Sm75(pha00, phb00); uint pl00 = Pack16Sm75(pa00 - pha00, pb00 - phb00);
+            float pa01 = p02 * 16384f, pb01 = p03 * 16384f, pha01 = R16(pa01), phb01 = R16(pb01);
+            uint ph01 = Pack16Sm75(pha01, phb01); uint pl01 = Pack16Sm75(pa01 - pha01, pb01 - phb01);
+            float pa10 = p10 * 16384f, pb10 = p11 * 16384f, pha10 = R16(pa10), phb10 = R16(pb10);
+            uint ph10 = Pack16Sm75(pha10, phb10); uint pl10 = Pack16Sm75(pa10 - pha10, pb10 - phb10);
+            float pa11 = p12 * 16384f, pb11 = p13 * 16384f, pha11 = R16(pa11), phb11 = R16(pb11);
+            uint ph11 = Pack16Sm75(pha11, phb11); uint pl11 = Pack16Sm75(pa11 - pha11, pb11 - phb11);
+            float pa20 = p20 * 16384f, pb20 = p21 * 16384f, pha20 = R16(pa20), phb20 = R16(pb20);
+            uint ph20 = Pack16Sm75(pha20, phb20); uint pl20 = Pack16Sm75(pa20 - pha20, pb20 - phb20);
+            float pa21 = p22 * 16384f, pb21 = p23 * 16384f, pha21 = R16(pa21), phb21 = R16(pb21);
+            uint ph21 = Pack16Sm75(pha21, phb21); uint pl21 = Pack16Sm75(pa21 - pha21, pb21 - phb21);
+            float pa30 = p30 * 16384f, pb30 = p31 * 16384f, pha30 = R16(pa30), phb30 = R16(pb30);
+            uint ph30 = Pack16Sm75(pha30, phb30); uint pl30 = Pack16Sm75(pa30 - pha30, pb30 - phb30);
+            float pa31 = p32 * 16384f, pb31 = p33 * 16384f, pha31 = R16(pa31), phb31 = R16(pb31);
+            uint ph31 = Pack16Sm75(pha31, phb31); uint pl31 = Pack16Sm75(pa31 - pha31, pb31 - phb31);
+            // O += P V: ph vh from zero, + pl vh, + ph vl, then an fp32 add
+            {
+                {
+                int vr = (0 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, vl0, f0, f1, f2, f3);
+                o00 += d0; o01 += d1; o02 += d2; o03 += d3;
+                }
+                }
+                {
+                int vr = (8 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, vl0, f0, f1, f2, f3);
+                o10 += d0; o11 += d1; o12 += d2; o13 += d3;
+                }
+                }
+                {
+                int vr = (16 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, vl0, f0, f1, f2, f3);
+                o20 += d0; o21 += d1; o22 += d2; o23 += d3;
+                }
+                }
+                {
+                int vr = (24 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, vl0, f0, f1, f2, f3);
+                o30 += d0; o31 += d1; o32 += d2; o33 += d3;
+                }
+                }
+                {
+                int vr = (32 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, vl0, f0, f1, f2, f3);
+                o40 += d0; o41 += d1; o42 += d2; o43 += d3;
+                }
+                }
+                {
+                int vr = (40 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, vl0, f0, f1, f2, f3);
+                o50 += d0; o51 += d1; o52 += d2; o53 += d3;
+                }
+                }
+                {
+                int vr = (48 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, vl0, f0, f1, f2, f3);
+                o60 += d0; o61 += d1; o62 += d2; o63 += d3;
+                }
+                }
+                {
+                int vr = (56 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, vl0, f0, f1, f2, f3);
+                o70 += d0; o71 += d1; o72 += d2; o73 += d3;
+                }
+                }
+            }
+            {
+                {
+                int vr = (0 + g) * 20 + 4 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph10, ph11, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl10, pl11, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph10, ph11, vl0, f0, f1, f2, f3);
+                o00 += d0; o01 += d1; o02 += d2; o03 += d3;
+                }
+                }
+                {
+                int vr = (8 + g) * 20 + 4 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph10, ph11, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl10, pl11, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph10, ph11, vl0, f0, f1, f2, f3);
+                o10 += d0; o11 += d1; o12 += d2; o13 += d3;
+                }
+                }
+                {
+                int vr = (16 + g) * 20 + 4 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph10, ph11, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl10, pl11, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph10, ph11, vl0, f0, f1, f2, f3);
+                o20 += d0; o21 += d1; o22 += d2; o23 += d3;
+                }
+                }
+                {
+                int vr = (24 + g) * 20 + 4 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph10, ph11, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl10, pl11, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph10, ph11, vl0, f0, f1, f2, f3);
+                o30 += d0; o31 += d1; o32 += d2; o33 += d3;
+                }
+                }
+                {
+                int vr = (32 + g) * 20 + 4 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph10, ph11, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl10, pl11, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph10, ph11, vl0, f0, f1, f2, f3);
+                o40 += d0; o41 += d1; o42 += d2; o43 += d3;
+                }
+                }
+                {
+                int vr = (40 + g) * 20 + 4 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph10, ph11, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl10, pl11, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph10, ph11, vl0, f0, f1, f2, f3);
+                o50 += d0; o51 += d1; o52 += d2; o53 += d3;
+                }
+                }
+                {
+                int vr = (48 + g) * 20 + 4 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph10, ph11, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl10, pl11, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph10, ph11, vl0, f0, f1, f2, f3);
+                o60 += d0; o61 += d1; o62 += d2; o63 += d3;
+                }
+                }
+                {
+                int vr = (56 + g) * 20 + 4 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph10, ph11, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl10, pl11, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph10, ph11, vl0, f0, f1, f2, f3);
+                o70 += d0; o71 += d1; o72 += d2; o73 += d3;
+                }
+                }
+            }
+            {
+                {
+                int vr = (0 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, vl0, f0, f1, f2, f3);
+                o00 += d0; o01 += d1; o02 += d2; o03 += d3;
+                }
+                }
+                {
+                int vr = (8 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, vl0, f0, f1, f2, f3);
+                o10 += d0; o11 += d1; o12 += d2; o13 += d3;
+                }
+                }
+                {
+                int vr = (16 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, vl0, f0, f1, f2, f3);
+                o20 += d0; o21 += d1; o22 += d2; o23 += d3;
+                }
+                }
+                {
+                int vr = (24 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, vl0, f0, f1, f2, f3);
+                o30 += d0; o31 += d1; o32 += d2; o33 += d3;
+                }
+                }
+                {
+                int vr = (32 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, vl0, f0, f1, f2, f3);
+                o40 += d0; o41 += d1; o42 += d2; o43 += d3;
+                }
+                }
+                {
+                int vr = (40 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, vl0, f0, f1, f2, f3);
+                o50 += d0; o51 += d1; o52 += d2; o53 += d3;
+                }
+                }
+                {
+                int vr = (48 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, vl0, f0, f1, f2, f3);
+                o60 += d0; o61 += d1; o62 += d2; o63 += d3;
+                }
+                }
+                {
+                int vr = (56 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, vl0, f0, f1, f2, f3);
+                o70 += d0; o71 += d1; o72 += d2; o73 += d3;
+                }
+                }
+            }
+            {
+                {
+                int vr = (0 + g) * 20 + 12 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph30, ph31, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl30, pl31, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph30, ph31, vl0, f0, f1, f2, f3);
+                o00 += d0; o01 += d1; o02 += d2; o03 += d3;
+                }
+                }
+                {
+                int vr = (8 + g) * 20 + 12 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph30, ph31, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl30, pl31, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph30, ph31, vl0, f0, f1, f2, f3);
+                o10 += d0; o11 += d1; o12 += d2; o13 += d3;
+                }
+                }
+                {
+                int vr = (16 + g) * 20 + 12 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph30, ph31, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl30, pl31, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph30, ph31, vl0, f0, f1, f2, f3);
+                o20 += d0; o21 += d1; o22 += d2; o23 += d3;
+                }
+                }
+                {
+                int vr = (24 + g) * 20 + 12 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph30, ph31, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl30, pl31, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph30, ph31, vl0, f0, f1, f2, f3);
+                o30 += d0; o31 += d1; o32 += d2; o33 += d3;
+                }
+                }
+                {
+                int vr = (32 + g) * 20 + 12 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph30, ph31, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl30, pl31, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph30, ph31, vl0, f0, f1, f2, f3);
+                o40 += d0; o41 += d1; o42 += d2; o43 += d3;
+                }
+                }
+                {
+                int vr = (40 + g) * 20 + 12 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph30, ph31, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl30, pl31, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph30, ph31, vl0, f0, f1, f2, f3);
+                o50 += d0; o51 += d1; o52 += d2; o53 += d3;
+                }
+                }
+                {
+                int vr = (48 + g) * 20 + 12 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph30, ph31, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl30, pl31, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph30, ph31, vl0, f0, f1, f2, f3);
+                o60 += d0; o61 += d1; o62 += d2; o63 += d3;
+                }
+                }
+                {
+                int vr = (56 + g) * 20 + 12 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph30, ph31, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl30, pl31, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph30, ph31, vl0, f0, f1, f2, f3);
+                o70 += d0; o71 += d1; o72 += d2; o73 += d3;
+                }
+                }
+            }
+            Group.Barrier();
+        }
+
+        l0 += Warp.ShuffleXor(l0, 1); l0 += Warp.ShuffleXor(l0, 2);
+        l1 += Warp.ShuffleXor(l1, 1); l1 += Warp.ShuffleXor(l1, 2);
+        float inv0 = (1f / l0) * outScale, inv1 = (1f / l1) * outScale;
+        long ob0 = (long)row0 * H * 64 + h * 64, ob1 = (long)row1 * H * 64 + h * 64;
+        if (r0ok) { O[ob0 + 0 + 2 * t] = o00 * inv0; O[ob0 + 0 + 2 * t + 1] = o01 * inv0; }
+        if (r1ok) { O[ob1 + 0 + 2 * t] = o02 * inv1; O[ob1 + 0 + 2 * t + 1] = o03 * inv1; }
+        if (r0ok) { O[ob0 + 8 + 2 * t] = o10 * inv0; O[ob0 + 8 + 2 * t + 1] = o11 * inv0; }
+        if (r1ok) { O[ob1 + 8 + 2 * t] = o12 * inv1; O[ob1 + 8 + 2 * t + 1] = o13 * inv1; }
+        if (r0ok) { O[ob0 + 16 + 2 * t] = o20 * inv0; O[ob0 + 16 + 2 * t + 1] = o21 * inv0; }
+        if (r1ok) { O[ob1 + 16 + 2 * t] = o22 * inv1; O[ob1 + 16 + 2 * t + 1] = o23 * inv1; }
+        if (r0ok) { O[ob0 + 24 + 2 * t] = o30 * inv0; O[ob0 + 24 + 2 * t + 1] = o31 * inv0; }
+        if (r1ok) { O[ob1 + 24 + 2 * t] = o32 * inv1; O[ob1 + 24 + 2 * t + 1] = o33 * inv1; }
+        if (r0ok) { O[ob0 + 32 + 2 * t] = o40 * inv0; O[ob0 + 32 + 2 * t + 1] = o41 * inv0; }
+        if (r1ok) { O[ob1 + 32 + 2 * t] = o42 * inv1; O[ob1 + 32 + 2 * t + 1] = o43 * inv1; }
+        if (r0ok) { O[ob0 + 40 + 2 * t] = o50 * inv0; O[ob0 + 40 + 2 * t + 1] = o51 * inv0; }
+        if (r1ok) { O[ob1 + 40 + 2 * t] = o52 * inv1; O[ob1 + 40 + 2 * t + 1] = o53 * inv1; }
+        if (r0ok) { O[ob0 + 48 + 2 * t] = o60 * inv0; O[ob0 + 48 + 2 * t + 1] = o61 * inv0; }
+        if (r1ok) { O[ob1 + 48 + 2 * t] = o62 * inv1; O[ob1 + 48 + 2 * t + 1] = o63 * inv1; }
+        if (r0ok) { O[ob0 + 56 + 2 * t] = o70 * inv0; O[ob0 + 56 + 2 * t + 1] = o71 * inv0; }
+        if (r1ok) { O[ob1 + 56 + 2 * t] = o72 * inv1; O[ob1 + 56 + 2 * t + 1] = o73 * inv1; }
+    }
+
+    /// <summary>MmaAttention.KernelExact at head width 72 (sm_80+). grid = ceil(Nq / 128) * H, group = 256.</summary>
+    public static void KernelD72(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
+    {
+        int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
+        // every head its own power-of-two scales (Scl[3h + 0 / 1 / 2] = max |q|, |centred k|, |v| of head h): a head quieter than the others keeps its bits
+        float sQ = MmaAttention.Pow2Scale(Scl[3 * h]), sK = MmaAttention.Pow2Scale(Scl[3 * h + 1]), sV = MmaAttention.Pow2Scale(Scl[3 * h + 2]);
+        float sc = 0.17002324109946493f * (1f / sQ) * (1f / sK);
+        float outScale = 1f / (16384f * sV);
+        int tid = Group.IdxX, warp = tid >> 5, lane = tid & 31;
+        int g = lane >> 2, t = lane & 3;
+        var ksh = SharedMemory.Allocate<uint>(32 * 44);
+        var ksl = SharedMemory.Allocate<uint>(32 * 44);
+        var vth = SharedMemory.Allocate<uint>(72 * 20);
+        var vtl = SharedMemory.Allocate<uint>(72 * 20);
+        int row0 = qTile * 128 + warp * 16 + g, row1 = row0 + 8;
+        long qb0 = (long)row0 * qStride + qOff + h * 72, qb1 = (long)row1 * qStride + qOff + h * 72;
+        bool r0ok = row0 < Nq, r1ok = row1 < Nq;
+
+        // Q fragments by k8 chunk, as two fp16 halves of q sQ: hi = fp16(x), lo = fp16(x - hi)
+        uint qh00 = 0u, ql00 = 0u;
+        if (r0ok) { float a = Q[qb0 + 0 + 2 * t] * sQ, b = Q[qb0 + 0 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh00 = Pack16(ha, hb); ql00 = Pack16(a - ha, b - hb); }
+        uint qh01 = 0u, ql01 = 0u;
+        if (r1ok) { float a = Q[qb1 + 0 + 2 * t] * sQ, b = Q[qb1 + 0 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh01 = Pack16(ha, hb); ql01 = Pack16(a - ha, b - hb); }
+        uint qh10 = 0u, ql10 = 0u;
+        if (r0ok) { float a = Q[qb0 + 8 + 2 * t] * sQ, b = Q[qb0 + 8 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh10 = Pack16(ha, hb); ql10 = Pack16(a - ha, b - hb); }
+        uint qh11 = 0u, ql11 = 0u;
+        if (r1ok) { float a = Q[qb1 + 8 + 2 * t] * sQ, b = Q[qb1 + 8 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh11 = Pack16(ha, hb); ql11 = Pack16(a - ha, b - hb); }
+        uint qh20 = 0u, ql20 = 0u;
+        if (r0ok) { float a = Q[qb0 + 16 + 2 * t] * sQ, b = Q[qb0 + 16 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh20 = Pack16(ha, hb); ql20 = Pack16(a - ha, b - hb); }
+        uint qh21 = 0u, ql21 = 0u;
+        if (r1ok) { float a = Q[qb1 + 16 + 2 * t] * sQ, b = Q[qb1 + 16 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh21 = Pack16(ha, hb); ql21 = Pack16(a - ha, b - hb); }
+        uint qh30 = 0u, ql30 = 0u;
+        if (r0ok) { float a = Q[qb0 + 24 + 2 * t] * sQ, b = Q[qb0 + 24 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh30 = Pack16(ha, hb); ql30 = Pack16(a - ha, b - hb); }
+        uint qh31 = 0u, ql31 = 0u;
+        if (r1ok) { float a = Q[qb1 + 24 + 2 * t] * sQ, b = Q[qb1 + 24 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh31 = Pack16(ha, hb); ql31 = Pack16(a - ha, b - hb); }
+        uint qh40 = 0u, ql40 = 0u;
+        if (r0ok) { float a = Q[qb0 + 32 + 2 * t] * sQ, b = Q[qb0 + 32 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh40 = Pack16(ha, hb); ql40 = Pack16(a - ha, b - hb); }
+        uint qh41 = 0u, ql41 = 0u;
+        if (r1ok) { float a = Q[qb1 + 32 + 2 * t] * sQ, b = Q[qb1 + 32 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh41 = Pack16(ha, hb); ql41 = Pack16(a - ha, b - hb); }
+        uint qh50 = 0u, ql50 = 0u;
+        if (r0ok) { float a = Q[qb0 + 40 + 2 * t] * sQ, b = Q[qb0 + 40 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh50 = Pack16(ha, hb); ql50 = Pack16(a - ha, b - hb); }
+        uint qh51 = 0u, ql51 = 0u;
+        if (r1ok) { float a = Q[qb1 + 40 + 2 * t] * sQ, b = Q[qb1 + 40 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh51 = Pack16(ha, hb); ql51 = Pack16(a - ha, b - hb); }
+        uint qh60 = 0u, ql60 = 0u;
+        if (r0ok) { float a = Q[qb0 + 48 + 2 * t] * sQ, b = Q[qb0 + 48 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh60 = Pack16(ha, hb); ql60 = Pack16(a - ha, b - hb); }
+        uint qh61 = 0u, ql61 = 0u;
+        if (r1ok) { float a = Q[qb1 + 48 + 2 * t] * sQ, b = Q[qb1 + 48 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh61 = Pack16(ha, hb); ql61 = Pack16(a - ha, b - hb); }
+        uint qh70 = 0u, ql70 = 0u;
+        if (r0ok) { float a = Q[qb0 + 56 + 2 * t] * sQ, b = Q[qb0 + 56 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh70 = Pack16(ha, hb); ql70 = Pack16(a - ha, b - hb); }
+        uint qh71 = 0u, ql71 = 0u;
+        if (r1ok) { float a = Q[qb1 + 56 + 2 * t] * sQ, b = Q[qb1 + 56 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh71 = Pack16(ha, hb); ql71 = Pack16(a - ha, b - hb); }
+        uint qh80 = 0u, ql80 = 0u;
+        if (r0ok) { float a = Q[qb0 + 64 + 2 * t] * sQ, b = Q[qb0 + 64 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh80 = Pack16(ha, hb); ql80 = Pack16(a - ha, b - hb); }
+        uint qh81 = 0u, ql81 = 0u;
+        if (r1ok) { float a = Q[qb1 + 64 + 2 * t] * sQ, b = Q[qb1 + 64 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh81 = Pack16(ha, hb); ql81 = Pack16(a - ha, b - hb); }
+
+        float o00 = 0f, o01 = 0f, o02 = 0f, o03 = 0f;
+        float o10 = 0f, o11 = 0f, o12 = 0f, o13 = 0f;
+        float o20 = 0f, o21 = 0f, o22 = 0f, o23 = 0f;
+        float o30 = 0f, o31 = 0f, o32 = 0f, o33 = 0f;
+        float o40 = 0f, o41 = 0f, o42 = 0f, o43 = 0f;
+        float o50 = 0f, o51 = 0f, o52 = 0f, o53 = 0f;
+        float o60 = 0f, o61 = 0f, o62 = 0f, o63 = 0f;
+        float o70 = 0f, o71 = 0f, o72 = 0f, o73 = 0f;
+        float o80 = 0f, o81 = 0f, o82 = 0f, o83 = 0f;
+        float m0 = -1e30f, m1 = -1e30f, l0 = 0f, l1 = 0f;
+
+        // the next tile's K / V words are fetched into registers while this tile computes
+        uint krh0 = 0u, krl0 = 0u;
+        uint krh1 = 0u, krl1 = 0u;
+        uint krh2 = 0u, krl2 = 0u;
+        uint krh3 = 0u, krl3 = 0u;
+        uint krh4 = 0u, krl4 = 0u;
+        uint nah0 = 0u, nal0 = 0u, nbh0 = 0u, nbl0 = 0u;
+        uint nah1 = 0u, nal1 = 0u, nbh1 = 0u, nbl1 = 0u;
+        uint nah2 = 0u, nal2 = 0u, nbh2 = 0u, nbl2 = 0u;
+        { int idx = 0 + tid; int gk = 0 + idx / 36; long wp = (((long)gk * kvStride + kOff + h * 72) >> 1) + idx % 36;
+          bool ok = gk < Nk; krh0 = ok ? KV[2 * wp] : 0u; krl0 = ok ? KV[2 * wp + 1] : 0u; }
+        { int idx = 256 + tid; int gk = 0 + idx / 36; long wp = (((long)gk * kvStride + kOff + h * 72) >> 1) + idx % 36;
+          bool ok = gk < Nk; krh1 = ok ? KV[2 * wp] : 0u; krl1 = ok ? KV[2 * wp + 1] : 0u; }
+        { int idx = 512 + tid; int gk = 0 + idx / 36; long wp = (((long)gk * kvStride + kOff + h * 72) >> 1) + idx % 36;
+          bool ok = gk < Nk; krh2 = ok ? KV[2 * wp] : 0u; krl2 = ok ? KV[2 * wp + 1] : 0u; }
+        { int idx = 768 + tid; int gk = 0 + idx / 36; long wp = (((long)gk * kvStride + kOff + h * 72) >> 1) + idx % 36;
+          bool ok = gk < Nk; krh3 = ok ? KV[2 * wp] : 0u; krl3 = ok ? KV[2 * wp + 1] : 0u; }
+        { int idx = 1024 + tid; int gk = 0 + idx / 36; long wp = (((long)gk * kvStride + kOff + h * 72) >> 1) + idx % 36;
+          bool ok = idx < 1152 && gk < Nk; krh4 = ok ? KV[2 * wp] : 0u; krl4 = ok ? KV[2 * wp + 1] : 0u; }
+        { int idx = 0 + tid; int gv0 = 0 + 2 * (idx & 15), dp = idx >> 4;
+          long wa = (((long)gv0 * kvStride + vOff + h * 72) >> 1) + dp, wb = (((long)(gv0 + 1) * kvStride + vOff + h * 72) >> 1) + dp;
+          bool oa = gv0 < Nk, ob = gv0 + 1 < Nk;
+          nah0 = oa ? KV[2 * wa] : 0u; nal0 = oa ? KV[2 * wa + 1] : 0u; nbh0 = ob ? KV[2 * wb] : 0u; nbl0 = ob ? KV[2 * wb + 1] : 0u; }
+        { int idx = 256 + tid; int gv0 = 0 + 2 * (idx & 15), dp = idx >> 4;
+          long wa = (((long)gv0 * kvStride + vOff + h * 72) >> 1) + dp, wb = (((long)(gv0 + 1) * kvStride + vOff + h * 72) >> 1) + dp;
+          bool oa = gv0 < Nk, ob = gv0 + 1 < Nk;
+          nah1 = oa ? KV[2 * wa] : 0u; nal1 = oa ? KV[2 * wa + 1] : 0u; nbh1 = ob ? KV[2 * wb] : 0u; nbl1 = ob ? KV[2 * wb + 1] : 0u; }
+        { int idx = 512 + tid; int gv0 = 0 + 2 * (idx & 15), dp = idx >> 4;
+          long wa = (((long)gv0 * kvStride + vOff + h * 72) >> 1) + dp, wb = (((long)(gv0 + 1) * kvStride + vOff + h * 72) >> 1) + dp;
+          bool oa = idx < 576 && gv0 < Nk, ob = idx < 576 && gv0 + 1 < Nk;
+          nah2 = oa ? KV[2 * wa] : 0u; nal2 = oa ? KV[2 * wa + 1] : 0u; nbh2 = ob ? KV[2 * wb] : 0u; nbl2 = ob ? KV[2 * wb + 1] : 0u; }
+
+        for (int kb = 0; kb < Nk; kb += 32)
+        {
+            // registers -> shared: K row-major dim pairs, V transposed key pairs; the hi and the lo words in their own arrays
+            { int idx = 0 + tid; { int ka = (idx / 36) * 44 + idx % 36; ksh[ka] = krh0; ksl[ka] = krl0; } }
+            { int idx = 256 + tid; { int ka = (idx / 36) * 44 + idx % 36; ksh[ka] = krh1; ksl[ka] = krl1; } }
+            { int idx = 512 + tid; { int ka = (idx / 36) * 44 + idx % 36; ksh[ka] = krh2; ksl[ka] = krl2; } }
+            { int idx = 768 + tid; { int ka = (idx / 36) * 44 + idx % 36; ksh[ka] = krh3; ksl[ka] = krl3; } }
+            { int idx = 1024 + tid; if (idx < 1152) { int ka = (idx / 36) * 44 + idx % 36; ksh[ka] = krh4; ksl[ka] = krl4; } }
+            { int idx = 0 + tid; { int pair = idx & 15, dp = idx >> 4; int va0 = (2 * dp) * 20 + pair, va1 = va0 + 20;
+              vth[va0] = (nah0 & 0xFFFFu) | (nbh0 << 16); vth[va1] = (nah0 >> 16) | (nbh0 & 0xFFFF0000u);
+              vtl[va0] = (nal0 & 0xFFFFu) | (nbl0 << 16); vtl[va1] = (nal0 >> 16) | (nbl0 & 0xFFFF0000u); } }
+            { int idx = 256 + tid; { int pair = idx & 15, dp = idx >> 4; int va0 = (2 * dp) * 20 + pair, va1 = va0 + 20;
+              vth[va0] = (nah1 & 0xFFFFu) | (nbh1 << 16); vth[va1] = (nah1 >> 16) | (nbh1 & 0xFFFF0000u);
+              vtl[va0] = (nal1 & 0xFFFFu) | (nbl1 << 16); vtl[va1] = (nal1 >> 16) | (nbl1 & 0xFFFF0000u); } }
+            { int idx = 512 + tid; if (idx < 576) { int pair = idx & 15, dp = idx >> 4; int va0 = (2 * dp) * 20 + pair, va1 = va0 + 20;
+              vth[va0] = (nah2 & 0xFFFFu) | (nbh2 << 16); vth[va1] = (nah2 >> 16) | (nbh2 & 0xFFFF0000u);
+              vtl[va0] = (nal2 & 0xFFFFu) | (nbl2 << 16); vtl[va1] = (nal2 >> 16) | (nbl2 & 0xFFFF0000u); } }
+            Group.Barrier();
+            { int idx = 0 + tid; int gk = kb + 32 + idx / 36; long wp = (((long)gk * kvStride + kOff + h * 72) >> 1) + idx % 36;
+              bool ok = gk < Nk; krh0 = ok ? KV[2 * wp] : 0u; krl0 = ok ? KV[2 * wp + 1] : 0u; }
+            { int idx = 256 + tid; int gk = kb + 32 + idx / 36; long wp = (((long)gk * kvStride + kOff + h * 72) >> 1) + idx % 36;
+              bool ok = gk < Nk; krh1 = ok ? KV[2 * wp] : 0u; krl1 = ok ? KV[2 * wp + 1] : 0u; }
+            { int idx = 512 + tid; int gk = kb + 32 + idx / 36; long wp = (((long)gk * kvStride + kOff + h * 72) >> 1) + idx % 36;
+              bool ok = gk < Nk; krh2 = ok ? KV[2 * wp] : 0u; krl2 = ok ? KV[2 * wp + 1] : 0u; }
+            { int idx = 768 + tid; int gk = kb + 32 + idx / 36; long wp = (((long)gk * kvStride + kOff + h * 72) >> 1) + idx % 36;
+              bool ok = gk < Nk; krh3 = ok ? KV[2 * wp] : 0u; krl3 = ok ? KV[2 * wp + 1] : 0u; }
+            { int idx = 1024 + tid; int gk = kb + 32 + idx / 36; long wp = (((long)gk * kvStride + kOff + h * 72) >> 1) + idx % 36;
+              bool ok = idx < 1152 && gk < Nk; krh4 = ok ? KV[2 * wp] : 0u; krl4 = ok ? KV[2 * wp + 1] : 0u; }
+            { int idx = 0 + tid; int gv0 = kb + 32 + 2 * (idx & 15), dp = idx >> 4;
+              long wa = (((long)gv0 * kvStride + vOff + h * 72) >> 1) + dp, wb = (((long)(gv0 + 1) * kvStride + vOff + h * 72) >> 1) + dp;
+              bool oa = gv0 < Nk, ob = gv0 + 1 < Nk;
+              nah0 = oa ? KV[2 * wa] : 0u; nal0 = oa ? KV[2 * wa + 1] : 0u; nbh0 = ob ? KV[2 * wb] : 0u; nbl0 = ob ? KV[2 * wb + 1] : 0u; }
+            { int idx = 256 + tid; int gv0 = kb + 32 + 2 * (idx & 15), dp = idx >> 4;
+              long wa = (((long)gv0 * kvStride + vOff + h * 72) >> 1) + dp, wb = (((long)(gv0 + 1) * kvStride + vOff + h * 72) >> 1) + dp;
+              bool oa = gv0 < Nk, ob = gv0 + 1 < Nk;
+              nah1 = oa ? KV[2 * wa] : 0u; nal1 = oa ? KV[2 * wa + 1] : 0u; nbh1 = ob ? KV[2 * wb] : 0u; nbl1 = ob ? KV[2 * wb + 1] : 0u; }
+            { int idx = 512 + tid; int gv0 = kb + 32 + 2 * (idx & 15), dp = idx >> 4;
+              long wa = (((long)gv0 * kvStride + vOff + h * 72) >> 1) + dp, wb = (((long)(gv0 + 1) * kvStride + vOff + h * 72) >> 1) + dp;
+              bool oa = idx < 576 && gv0 < Nk, ob = idx < 576 && gv0 + 1 < Nk;
+              nah2 = oa ? KV[2 * wa] : 0u; nal2 = oa ? KV[2 * wa + 1] : 0u; nbh2 = ob ? KV[2 * wb] : 0u; nbl2 = ob ? KV[2 * wb + 1] : 0u; }
+
+            float s00 = 0f, s01 = 0f, s02 = 0f, s03 = 0f;
+            float s10 = 0f, s11 = 0f, s12 = 0f, s13 = 0f;
+            float s20 = 0f, s21 = 0f, s22 = 0f, s23 = 0f;
+            float s30 = 0f, s31 = 0f, s32 = 0f, s33 = 0f;
+            // S = Q K^T: per k-step and n-tile, qh kh from zero, + ql kh, + qh kl, then an fp32 add
+            {
+                int kr0 = (0 + g) * 44 + 0 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0]; uint kh01 = ksh[kr0 + 4], kl01 = ksl[kr0 + 4];
+                int kr1 = (8 + g) * 44 + 0 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1]; uint kh11 = ksh[kr1 + 4], kl11 = ksl[kr1 + 4];
+                int kr2 = (16 + g) * 44 + 0 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2]; uint kh21 = ksh[kr2 + 4], kl21 = ksl[kr2 + 4];
+                int kr3 = (24 + g) * 44 + 0 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3]; uint kh31 = ksh[kr3 + 4], kl31 = ksl[kr3 + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh00, qh01, qh10, qh11, kh00, kh01, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql00, ql01, ql10, ql11, kh00, kh01, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh00, qh01, qh10, qh11, kl00, kl01, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh00, qh01, qh10, qh11, kh10, kh11, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql00, ql01, ql10, ql11, kh10, kh11, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh00, qh01, qh10, qh11, kl10, kl11, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh00, qh01, qh10, qh11, kh20, kh21, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql00, ql01, ql10, ql11, kh20, kh21, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh00, qh01, qh10, qh11, kl20, kl21, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh00, qh01, qh10, qh11, kh30, kh31, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql00, ql01, ql10, ql11, kh30, kh31, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh00, qh01, qh10, qh11, kl30, kl31, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+            {
+                int kr0 = (0 + g) * 44 + 8 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0]; uint kh01 = ksh[kr0 + 4], kl01 = ksl[kr0 + 4];
+                int kr1 = (8 + g) * 44 + 8 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1]; uint kh11 = ksh[kr1 + 4], kl11 = ksl[kr1 + 4];
+                int kr2 = (16 + g) * 44 + 8 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2]; uint kh21 = ksh[kr2 + 4], kl21 = ksl[kr2 + 4];
+                int kr3 = (24 + g) * 44 + 8 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3]; uint kh31 = ksh[kr3 + 4], kl31 = ksl[kr3 + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh20, qh21, qh30, qh31, kh00, kh01, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql20, ql21, ql30, ql31, kh00, kh01, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh20, qh21, qh30, qh31, kl00, kl01, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh20, qh21, qh30, qh31, kh10, kh11, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql20, ql21, ql30, ql31, kh10, kh11, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh20, qh21, qh30, qh31, kl10, kl11, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh20, qh21, qh30, qh31, kh20, kh21, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql20, ql21, ql30, ql31, kh20, kh21, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh20, qh21, qh30, qh31, kl20, kl21, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh20, qh21, qh30, qh31, kh30, kh31, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql20, ql21, ql30, ql31, kh30, kh31, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh20, qh21, qh30, qh31, kl30, kl31, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+            {
+                int kr0 = (0 + g) * 44 + 16 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0]; uint kh01 = ksh[kr0 + 4], kl01 = ksl[kr0 + 4];
+                int kr1 = (8 + g) * 44 + 16 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1]; uint kh11 = ksh[kr1 + 4], kl11 = ksl[kr1 + 4];
+                int kr2 = (16 + g) * 44 + 16 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2]; uint kh21 = ksh[kr2 + 4], kl21 = ksl[kr2 + 4];
+                int kr3 = (24 + g) * 44 + 16 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3]; uint kh31 = ksh[kr3 + 4], kl31 = ksl[kr3 + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh40, qh41, qh50, qh51, kh00, kh01, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql40, ql41, ql50, ql51, kh00, kh01, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh40, qh41, qh50, qh51, kl00, kl01, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh40, qh41, qh50, qh51, kh10, kh11, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql40, ql41, ql50, ql51, kh10, kh11, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh40, qh41, qh50, qh51, kl10, kl11, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh40, qh41, qh50, qh51, kh20, kh21, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql40, ql41, ql50, ql51, kh20, kh21, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh40, qh41, qh50, qh51, kl20, kl21, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh40, qh41, qh50, qh51, kh30, kh31, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql40, ql41, ql50, ql51, kh30, kh31, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh40, qh41, qh50, qh51, kl30, kl31, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+            {
+                int kr0 = (0 + g) * 44 + 24 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0]; uint kh01 = ksh[kr0 + 4], kl01 = ksl[kr0 + 4];
+                int kr1 = (8 + g) * 44 + 24 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1]; uint kh11 = ksh[kr1 + 4], kl11 = ksl[kr1 + 4];
+                int kr2 = (16 + g) * 44 + 24 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2]; uint kh21 = ksh[kr2 + 4], kl21 = ksl[kr2 + 4];
+                int kr3 = (24 + g) * 44 + 24 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3]; uint kh31 = ksh[kr3 + 4], kl31 = ksl[kr3 + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh60, qh61, qh70, qh71, kh00, kh01, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql60, ql61, ql70, ql71, kh00, kh01, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh60, qh61, qh70, qh71, kl00, kl01, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh60, qh61, qh70, qh71, kh10, kh11, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql60, ql61, ql70, ql71, kh10, kh11, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh60, qh61, qh70, qh71, kl10, kl11, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh60, qh61, qh70, qh71, kh20, kh21, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql60, ql61, ql70, ql71, kh20, kh21, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh60, qh61, qh70, qh71, kl20, kl21, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, qh60, qh61, qh70, qh71, kh30, kh31, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, ql60, ql61, ql70, ql71, kh30, kh31, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, qh60, qh61, qh70, qh71, kl30, kl31, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+            {
+                int kr0 = (0 + g) * 44 + 32 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0];
+                int kr1 = (8 + g) * 44 + 32 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1];
+                int kr2 = (16 + g) * 44 + 32 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2];
+                int kr3 = (24 + g) * 44 + 32 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh80, qh81, kh00, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql80, ql81, kh00, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh80, qh81, kl00, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh80, qh81, kh10, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql80, ql81, kh10, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh80, qh81, kl10, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh80, qh81, kh20, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql80, ql81, kh20, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh80, qh81, kl20, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh80, qh81, kh30, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql80, ql81, kh30, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh80, qh81, kl30, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+
+            // online softmax in the log2 domain; keys >= Nk are masked
+            int kk0 = kb + 0 + 2 * t;
+            int kk1 = kb + 8 + 2 * t;
+            int kk2 = kb + 16 + 2 * t;
+            int kk3 = kb + 24 + 2 * t;
+            float x00 = kk0 < Nk ? s00 * sc : -1e30f, x01 = kk0 + 1 < Nk ? s01 * sc : -1e30f;
+            float x02 = kk0 < Nk ? s02 * sc : -1e30f, x03 = kk0 + 1 < Nk ? s03 * sc : -1e30f;
+            float x10 = kk1 < Nk ? s10 * sc : -1e30f, x11 = kk1 + 1 < Nk ? s11 * sc : -1e30f;
+            float x12 = kk1 < Nk ? s12 * sc : -1e30f, x13 = kk1 + 1 < Nk ? s13 * sc : -1e30f;
+            float x20 = kk2 < Nk ? s20 * sc : -1e30f, x21 = kk2 + 1 < Nk ? s21 * sc : -1e30f;
+            float x22 = kk2 < Nk ? s22 * sc : -1e30f, x23 = kk2 + 1 < Nk ? s23 * sc : -1e30f;
+            float x30 = kk3 < Nk ? s30 * sc : -1e30f, x31 = kk3 + 1 < Nk ? s31 * sc : -1e30f;
+            float x32 = kk3 < Nk ? s32 * sc : -1e30f, x33 = kk3 + 1 < Nk ? s33 * sc : -1e30f;
+            float mx0 = MathF.Max(MathF.Max(MathF.Max(x00, x01), MathF.Max(x10, x11)), MathF.Max(MathF.Max(x20, x21), MathF.Max(x30, x31)));
+            float mx1 = MathF.Max(MathF.Max(MathF.Max(x02, x03), MathF.Max(x12, x13)), MathF.Max(MathF.Max(x22, x23), MathF.Max(x32, x33)));
+            mx0 = MathF.Max(mx0, Warp.ShuffleXor(mx0, 1)); mx0 = MathF.Max(mx0, Warp.ShuffleXor(mx0, 2));
+            mx1 = MathF.Max(mx1, Warp.ShuffleXor(mx1, 1)); mx1 = MathF.Max(mx1, Warp.ShuffleXor(mx1, 2));
+            float mn0 = MathF.Max(m0, mx0), mn1 = MathF.Max(m1, mx1);
+            float al0 = XMath.Exp2(m0 - mn0), al1 = XMath.Exp2(m1 - mn1);
+            m0 = mn0; m1 = mn1;
+            float p00 = XMath.Exp2(x00 - mn0), p01 = XMath.Exp2(x01 - mn0);
+            float p02 = XMath.Exp2(x02 - mn1), p03 = XMath.Exp2(x03 - mn1);
+            float p10 = XMath.Exp2(x10 - mn0), p11 = XMath.Exp2(x11 - mn0);
+            float p12 = XMath.Exp2(x12 - mn1), p13 = XMath.Exp2(x13 - mn1);
+            float p20 = XMath.Exp2(x20 - mn0), p21 = XMath.Exp2(x21 - mn0);
+            float p22 = XMath.Exp2(x22 - mn1), p23 = XMath.Exp2(x23 - mn1);
+            float p30 = XMath.Exp2(x30 - mn0), p31 = XMath.Exp2(x31 - mn0);
+            float p32 = XMath.Exp2(x32 - mn1), p33 = XMath.Exp2(x33 - mn1);
+            l0 = l0 * al0 + (p00 + p01 + p10 + p11 + p20 + p21 + p30 + p31);
+            l1 = l1 * al1 + (p02 + p03 + p12 + p13 + p22 + p23 + p32 + p33);
+            o00 *= al0; o01 *= al0; o02 *= al1; o03 *= al1;
+            o10 *= al0; o11 *= al0; o12 *= al1; o13 *= al1;
+            o20 *= al0; o21 *= al0; o22 *= al1; o23 *= al1;
+            o30 *= al0; o31 *= al0; o32 *= al1; o33 *= al1;
+            o40 *= al0; o41 *= al0; o42 *= al1; o43 *= al1;
+            o50 *= al0; o51 *= al0; o52 *= al1; o53 *= al1;
+            o60 *= al0; o61 *= al0; o62 *= al1; o63 *= al1;
+            o70 *= al0; o71 *= al0; o72 *= al1; o73 *= al1;
+            o80 *= al0; o81 *= al0; o82 *= al1; o83 *= al1;
+
+            // P's fragments by key chunk (n-tile j of the scores = keys 8j .. 8j + 7), two fp16 halves of p 2^14
+            float pa00 = p00 * 16384f, pb00 = p01 * 16384f, pha00 = R16(pa00), phb00 = R16(pb00);
+            uint ph00 = Pack16(pha00, phb00); uint pl00 = Pack16(pa00 - pha00, pb00 - phb00);
+            float pa01 = p02 * 16384f, pb01 = p03 * 16384f, pha01 = R16(pa01), phb01 = R16(pb01);
+            uint ph01 = Pack16(pha01, phb01); uint pl01 = Pack16(pa01 - pha01, pb01 - phb01);
+            float pa10 = p10 * 16384f, pb10 = p11 * 16384f, pha10 = R16(pa10), phb10 = R16(pb10);
+            uint ph10 = Pack16(pha10, phb10); uint pl10 = Pack16(pa10 - pha10, pb10 - phb10);
+            float pa11 = p12 * 16384f, pb11 = p13 * 16384f, pha11 = R16(pa11), phb11 = R16(pb11);
+            uint ph11 = Pack16(pha11, phb11); uint pl11 = Pack16(pa11 - pha11, pb11 - phb11);
+            float pa20 = p20 * 16384f, pb20 = p21 * 16384f, pha20 = R16(pa20), phb20 = R16(pb20);
+            uint ph20 = Pack16(pha20, phb20); uint pl20 = Pack16(pa20 - pha20, pb20 - phb20);
+            float pa21 = p22 * 16384f, pb21 = p23 * 16384f, pha21 = R16(pa21), phb21 = R16(pb21);
+            uint ph21 = Pack16(pha21, phb21); uint pl21 = Pack16(pa21 - pha21, pb21 - phb21);
+            float pa30 = p30 * 16384f, pb30 = p31 * 16384f, pha30 = R16(pa30), phb30 = R16(pb30);
+            uint ph30 = Pack16(pha30, phb30); uint pl30 = Pack16(pa30 - pha30, pb30 - phb30);
+            float pa31 = p32 * 16384f, pb31 = p33 * 16384f, pha31 = R16(pa31), phb31 = R16(pb31);
+            uint ph31 = Pack16(pha31, phb31); uint pl31 = Pack16(pa31 - pha31, pb31 - phb31);
+            // O += P V: ph vh from zero, + pl vh, + ph vl, then an fp32 add
+            {
+                {
+                int vr = (0 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, ph10, ph11, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, pl10, pl11, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, ph10, ph11, vl0, vl1, f0, f1, f2, f3);
+                o00 += d0; o01 += d1; o02 += d2; o03 += d3;
+                }
+                }
+                {
+                int vr = (8 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, ph10, ph11, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, pl10, pl11, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, ph10, ph11, vl0, vl1, f0, f1, f2, f3);
+                o10 += d0; o11 += d1; o12 += d2; o13 += d3;
+                }
+                }
+                {
+                int vr = (16 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, ph10, ph11, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, pl10, pl11, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, ph10, ph11, vl0, vl1, f0, f1, f2, f3);
+                o20 += d0; o21 += d1; o22 += d2; o23 += d3;
+                }
+                }
+                {
+                int vr = (24 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, ph10, ph11, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, pl10, pl11, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, ph10, ph11, vl0, vl1, f0, f1, f2, f3);
+                o30 += d0; o31 += d1; o32 += d2; o33 += d3;
+                }
+                }
+                {
+                int vr = (32 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, ph10, ph11, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, pl10, pl11, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, ph10, ph11, vl0, vl1, f0, f1, f2, f3);
+                o40 += d0; o41 += d1; o42 += d2; o43 += d3;
+                }
+                }
+                {
+                int vr = (40 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, ph10, ph11, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, pl10, pl11, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, ph10, ph11, vl0, vl1, f0, f1, f2, f3);
+                o50 += d0; o51 += d1; o52 += d2; o53 += d3;
+                }
+                }
+                {
+                int vr = (48 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, ph10, ph11, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, pl10, pl11, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, ph10, ph11, vl0, vl1, f0, f1, f2, f3);
+                o60 += d0; o61 += d1; o62 += d2; o63 += d3;
+                }
+                }
+                {
+                int vr = (56 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, ph10, ph11, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, pl10, pl11, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, ph10, ph11, vl0, vl1, f0, f1, f2, f3);
+                o70 += d0; o71 += d1; o72 += d2; o73 += d3;
+                }
+                }
+                {
+                int vr = (64 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, ph10, ph11, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, pl10, pl11, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, ph10, ph11, vl0, vl1, f0, f1, f2, f3);
+                o80 += d0; o81 += d1; o82 += d2; o83 += d3;
+                }
+                }
+            }
+            {
+                {
+                int vr = (0 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, ph30, ph31, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, pl30, pl31, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, ph30, ph31, vl0, vl1, f0, f1, f2, f3);
+                o00 += d0; o01 += d1; o02 += d2; o03 += d3;
+                }
+                }
+                {
+                int vr = (8 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, ph30, ph31, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, pl30, pl31, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, ph30, ph31, vl0, vl1, f0, f1, f2, f3);
+                o10 += d0; o11 += d1; o12 += d2; o13 += d3;
+                }
+                }
+                {
+                int vr = (16 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, ph30, ph31, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, pl30, pl31, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, ph30, ph31, vl0, vl1, f0, f1, f2, f3);
+                o20 += d0; o21 += d1; o22 += d2; o23 += d3;
+                }
+                }
+                {
+                int vr = (24 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, ph30, ph31, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, pl30, pl31, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, ph30, ph31, vl0, vl1, f0, f1, f2, f3);
+                o30 += d0; o31 += d1; o32 += d2; o33 += d3;
+                }
+                }
+                {
+                int vr = (32 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, ph30, ph31, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, pl30, pl31, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, ph30, ph31, vl0, vl1, f0, f1, f2, f3);
+                o40 += d0; o41 += d1; o42 += d2; o43 += d3;
+                }
+                }
+                {
+                int vr = (40 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, ph30, ph31, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, pl30, pl31, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, ph30, ph31, vl0, vl1, f0, f1, f2, f3);
+                o50 += d0; o51 += d1; o52 += d2; o53 += d3;
+                }
+                }
+                {
+                int vr = (48 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, ph30, ph31, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, pl30, pl31, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, ph30, ph31, vl0, vl1, f0, f1, f2, f3);
+                o60 += d0; o61 += d1; o62 += d2; o63 += d3;
+                }
+                }
+                {
+                int vr = (56 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, ph30, ph31, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, pl30, pl31, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, ph30, ph31, vl0, vl1, f0, f1, f2, f3);
+                o70 += d0; o71 += d1; o72 += d2; o73 += d3;
+                }
+                }
+                {
+                int vr = (64 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vh1 = vth[vr + 4], vl0 = vtl[vr], vl1 = vtl[vr + 4];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, ph30, ph31, vh0, vh1, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, pl30, pl31, vh0, vh1, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, ph30, ph31, vl0, vl1, f0, f1, f2, f3);
+                o80 += d0; o81 += d1; o82 += d2; o83 += d3;
+                }
+                }
+            }
+            Group.Barrier();
+        }
+
+        l0 += Warp.ShuffleXor(l0, 1); l0 += Warp.ShuffleXor(l0, 2);
+        l1 += Warp.ShuffleXor(l1, 1); l1 += Warp.ShuffleXor(l1, 2);
+        float inv0 = (1f / l0) * outScale, inv1 = (1f / l1) * outScale;
+        long ob0 = (long)row0 * H * 72 + h * 72, ob1 = (long)row1 * H * 72 + h * 72;
+        if (r0ok) { O[ob0 + 0 + 2 * t] = o00 * inv0; O[ob0 + 0 + 2 * t + 1] = o01 * inv0; }
+        if (r1ok) { O[ob1 + 0 + 2 * t] = o02 * inv1; O[ob1 + 0 + 2 * t + 1] = o03 * inv1; }
+        if (r0ok) { O[ob0 + 8 + 2 * t] = o10 * inv0; O[ob0 + 8 + 2 * t + 1] = o11 * inv0; }
+        if (r1ok) { O[ob1 + 8 + 2 * t] = o12 * inv1; O[ob1 + 8 + 2 * t + 1] = o13 * inv1; }
+        if (r0ok) { O[ob0 + 16 + 2 * t] = o20 * inv0; O[ob0 + 16 + 2 * t + 1] = o21 * inv0; }
+        if (r1ok) { O[ob1 + 16 + 2 * t] = o22 * inv1; O[ob1 + 16 + 2 * t + 1] = o23 * inv1; }
+        if (r0ok) { O[ob0 + 24 + 2 * t] = o30 * inv0; O[ob0 + 24 + 2 * t + 1] = o31 * inv0; }
+        if (r1ok) { O[ob1 + 24 + 2 * t] = o32 * inv1; O[ob1 + 24 + 2 * t + 1] = o33 * inv1; }
+        if (r0ok) { O[ob0 + 32 + 2 * t] = o40 * inv0; O[ob0 + 32 + 2 * t + 1] = o41 * inv0; }
+        if (r1ok) { O[ob1 + 32 + 2 * t] = o42 * inv1; O[ob1 + 32 + 2 * t + 1] = o43 * inv1; }
+        if (r0ok) { O[ob0 + 40 + 2 * t] = o50 * inv0; O[ob0 + 40 + 2 * t + 1] = o51 * inv0; }
+        if (r1ok) { O[ob1 + 40 + 2 * t] = o52 * inv1; O[ob1 + 40 + 2 * t + 1] = o53 * inv1; }
+        if (r0ok) { O[ob0 + 48 + 2 * t] = o60 * inv0; O[ob0 + 48 + 2 * t + 1] = o61 * inv0; }
+        if (r1ok) { O[ob1 + 48 + 2 * t] = o62 * inv1; O[ob1 + 48 + 2 * t + 1] = o63 * inv1; }
+        if (r0ok) { O[ob0 + 56 + 2 * t] = o70 * inv0; O[ob0 + 56 + 2 * t + 1] = o71 * inv0; }
+        if (r1ok) { O[ob1 + 56 + 2 * t] = o72 * inv1; O[ob1 + 56 + 2 * t + 1] = o73 * inv1; }
+        if (r0ok) { O[ob0 + 64 + 2 * t] = o80 * inv0; O[ob0 + 64 + 2 * t + 1] = o81 * inv0; }
+        if (r1ok) { O[ob1 + 64 + 2 * t] = o82 * inv1; O[ob1 + 64 + 2 * t + 1] = o83 * inv1; }
+    }
+
+    /// <summary>MmaAttention.KernelExact at head width 72 for Turing (sm_75: m16n8k8 only). grid = ceil(Nq / 128) * H, group = 256.</summary>
+    public static void KernelD72Sm75(FV Q, UV KV, FV O, UV Scl, int Nq, int Nk, int H, int qStride, int qOff, int kvStride, int kOff, int vOff)
+    {
+        int qTile = Grid.IdxX / H, h = Grid.IdxX % H;
+        // every head its own power-of-two scales (Scl[3h + 0 / 1 / 2] = max |q|, |centred k|, |v| of head h): a head quieter than the others keeps its bits
+        float sQ = MmaAttention.Pow2Scale(Scl[3 * h]), sK = MmaAttention.Pow2Scale(Scl[3 * h + 1]), sV = MmaAttention.Pow2Scale(Scl[3 * h + 2]);
+        float sc = 0.17002324109946493f * (1f / sQ) * (1f / sK);
+        float outScale = 1f / (16384f * sV);
+        int tid = Group.IdxX, warp = tid >> 5, lane = tid & 31;
+        int g = lane >> 2, t = lane & 3;
+        var ksh = SharedMemory.Allocate<uint>(32 * 44);
+        var ksl = SharedMemory.Allocate<uint>(32 * 44);
+        var vth = SharedMemory.Allocate<uint>(72 * 20);
+        var vtl = SharedMemory.Allocate<uint>(72 * 20);
+        int row0 = qTile * 128 + warp * 16 + g, row1 = row0 + 8;
+        long qb0 = (long)row0 * qStride + qOff + h * 72, qb1 = (long)row1 * qStride + qOff + h * 72;
+        bool r0ok = row0 < Nq, r1ok = row1 < Nq;
+
+        // Q fragments by k8 chunk, as two fp16 halves of q sQ: hi = fp16(x), lo = fp16(x - hi)
+        uint qh00 = 0u, ql00 = 0u;
+        if (r0ok) { float a = Q[qb0 + 0 + 2 * t] * sQ, b = Q[qb0 + 0 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh00 = Pack16Sm75(ha, hb); ql00 = Pack16Sm75(a - ha, b - hb); }
+        uint qh01 = 0u, ql01 = 0u;
+        if (r1ok) { float a = Q[qb1 + 0 + 2 * t] * sQ, b = Q[qb1 + 0 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh01 = Pack16Sm75(ha, hb); ql01 = Pack16Sm75(a - ha, b - hb); }
+        uint qh10 = 0u, ql10 = 0u;
+        if (r0ok) { float a = Q[qb0 + 8 + 2 * t] * sQ, b = Q[qb0 + 8 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh10 = Pack16Sm75(ha, hb); ql10 = Pack16Sm75(a - ha, b - hb); }
+        uint qh11 = 0u, ql11 = 0u;
+        if (r1ok) { float a = Q[qb1 + 8 + 2 * t] * sQ, b = Q[qb1 + 8 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh11 = Pack16Sm75(ha, hb); ql11 = Pack16Sm75(a - ha, b - hb); }
+        uint qh20 = 0u, ql20 = 0u;
+        if (r0ok) { float a = Q[qb0 + 16 + 2 * t] * sQ, b = Q[qb0 + 16 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh20 = Pack16Sm75(ha, hb); ql20 = Pack16Sm75(a - ha, b - hb); }
+        uint qh21 = 0u, ql21 = 0u;
+        if (r1ok) { float a = Q[qb1 + 16 + 2 * t] * sQ, b = Q[qb1 + 16 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh21 = Pack16Sm75(ha, hb); ql21 = Pack16Sm75(a - ha, b - hb); }
+        uint qh30 = 0u, ql30 = 0u;
+        if (r0ok) { float a = Q[qb0 + 24 + 2 * t] * sQ, b = Q[qb0 + 24 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh30 = Pack16Sm75(ha, hb); ql30 = Pack16Sm75(a - ha, b - hb); }
+        uint qh31 = 0u, ql31 = 0u;
+        if (r1ok) { float a = Q[qb1 + 24 + 2 * t] * sQ, b = Q[qb1 + 24 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh31 = Pack16Sm75(ha, hb); ql31 = Pack16Sm75(a - ha, b - hb); }
+        uint qh40 = 0u, ql40 = 0u;
+        if (r0ok) { float a = Q[qb0 + 32 + 2 * t] * sQ, b = Q[qb0 + 32 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh40 = Pack16Sm75(ha, hb); ql40 = Pack16Sm75(a - ha, b - hb); }
+        uint qh41 = 0u, ql41 = 0u;
+        if (r1ok) { float a = Q[qb1 + 32 + 2 * t] * sQ, b = Q[qb1 + 32 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh41 = Pack16Sm75(ha, hb); ql41 = Pack16Sm75(a - ha, b - hb); }
+        uint qh50 = 0u, ql50 = 0u;
+        if (r0ok) { float a = Q[qb0 + 40 + 2 * t] * sQ, b = Q[qb0 + 40 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh50 = Pack16Sm75(ha, hb); ql50 = Pack16Sm75(a - ha, b - hb); }
+        uint qh51 = 0u, ql51 = 0u;
+        if (r1ok) { float a = Q[qb1 + 40 + 2 * t] * sQ, b = Q[qb1 + 40 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh51 = Pack16Sm75(ha, hb); ql51 = Pack16Sm75(a - ha, b - hb); }
+        uint qh60 = 0u, ql60 = 0u;
+        if (r0ok) { float a = Q[qb0 + 48 + 2 * t] * sQ, b = Q[qb0 + 48 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh60 = Pack16Sm75(ha, hb); ql60 = Pack16Sm75(a - ha, b - hb); }
+        uint qh61 = 0u, ql61 = 0u;
+        if (r1ok) { float a = Q[qb1 + 48 + 2 * t] * sQ, b = Q[qb1 + 48 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh61 = Pack16Sm75(ha, hb); ql61 = Pack16Sm75(a - ha, b - hb); }
+        uint qh70 = 0u, ql70 = 0u;
+        if (r0ok) { float a = Q[qb0 + 56 + 2 * t] * sQ, b = Q[qb0 + 56 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh70 = Pack16Sm75(ha, hb); ql70 = Pack16Sm75(a - ha, b - hb); }
+        uint qh71 = 0u, ql71 = 0u;
+        if (r1ok) { float a = Q[qb1 + 56 + 2 * t] * sQ, b = Q[qb1 + 56 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh71 = Pack16Sm75(ha, hb); ql71 = Pack16Sm75(a - ha, b - hb); }
+        uint qh80 = 0u, ql80 = 0u;
+        if (r0ok) { float a = Q[qb0 + 64 + 2 * t] * sQ, b = Q[qb0 + 64 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh80 = Pack16Sm75(ha, hb); ql80 = Pack16Sm75(a - ha, b - hb); }
+        uint qh81 = 0u, ql81 = 0u;
+        if (r1ok) { float a = Q[qb1 + 64 + 2 * t] * sQ, b = Q[qb1 + 64 + 2 * t + 1] * sQ; float ha = R16(a), hb = R16(b); qh81 = Pack16Sm75(ha, hb); ql81 = Pack16Sm75(a - ha, b - hb); }
+
+        float o00 = 0f, o01 = 0f, o02 = 0f, o03 = 0f;
+        float o10 = 0f, o11 = 0f, o12 = 0f, o13 = 0f;
+        float o20 = 0f, o21 = 0f, o22 = 0f, o23 = 0f;
+        float o30 = 0f, o31 = 0f, o32 = 0f, o33 = 0f;
+        float o40 = 0f, o41 = 0f, o42 = 0f, o43 = 0f;
+        float o50 = 0f, o51 = 0f, o52 = 0f, o53 = 0f;
+        float o60 = 0f, o61 = 0f, o62 = 0f, o63 = 0f;
+        float o70 = 0f, o71 = 0f, o72 = 0f, o73 = 0f;
+        float o80 = 0f, o81 = 0f, o82 = 0f, o83 = 0f;
+        float m0 = -1e30f, m1 = -1e30f, l0 = 0f, l1 = 0f;
+
+        // the next tile's K / V words are fetched into registers while this tile computes
+        uint krh0 = 0u, krl0 = 0u;
+        uint krh1 = 0u, krl1 = 0u;
+        uint krh2 = 0u, krl2 = 0u;
+        uint krh3 = 0u, krl3 = 0u;
+        uint krh4 = 0u, krl4 = 0u;
+        uint nah0 = 0u, nal0 = 0u, nbh0 = 0u, nbl0 = 0u;
+        uint nah1 = 0u, nal1 = 0u, nbh1 = 0u, nbl1 = 0u;
+        uint nah2 = 0u, nal2 = 0u, nbh2 = 0u, nbl2 = 0u;
+        { int idx = 0 + tid; int gk = 0 + idx / 36; long wp = (((long)gk * kvStride + kOff + h * 72) >> 1) + idx % 36;
+          bool ok = gk < Nk; krh0 = ok ? KV[2 * wp] : 0u; krl0 = ok ? KV[2 * wp + 1] : 0u; }
+        { int idx = 256 + tid; int gk = 0 + idx / 36; long wp = (((long)gk * kvStride + kOff + h * 72) >> 1) + idx % 36;
+          bool ok = gk < Nk; krh1 = ok ? KV[2 * wp] : 0u; krl1 = ok ? KV[2 * wp + 1] : 0u; }
+        { int idx = 512 + tid; int gk = 0 + idx / 36; long wp = (((long)gk * kvStride + kOff + h * 72) >> 1) + idx % 36;
+          bool ok = gk < Nk; krh2 = ok ? KV[2 * wp] : 0u; krl2 = ok ? KV[2 * wp + 1] : 0u; }
+        { int idx = 768 + tid; int gk = 0 + idx / 36; long wp = (((long)gk * kvStride + kOff + h * 72) >> 1) + idx % 36;
+          bool ok = gk < Nk; krh3 = ok ? KV[2 * wp] : 0u; krl3 = ok ? KV[2 * wp + 1] : 0u; }
+        { int idx = 1024 + tid; int gk = 0 + idx / 36; long wp = (((long)gk * kvStride + kOff + h * 72) >> 1) + idx % 36;
+          bool ok = idx < 1152 && gk < Nk; krh4 = ok ? KV[2 * wp] : 0u; krl4 = ok ? KV[2 * wp + 1] : 0u; }
+        { int idx = 0 + tid; int gv0 = 0 + 2 * (idx & 15), dp = idx >> 4;
+          long wa = (((long)gv0 * kvStride + vOff + h * 72) >> 1) + dp, wb = (((long)(gv0 + 1) * kvStride + vOff + h * 72) >> 1) + dp;
+          bool oa = gv0 < Nk, ob = gv0 + 1 < Nk;
+          nah0 = oa ? KV[2 * wa] : 0u; nal0 = oa ? KV[2 * wa + 1] : 0u; nbh0 = ob ? KV[2 * wb] : 0u; nbl0 = ob ? KV[2 * wb + 1] : 0u; }
+        { int idx = 256 + tid; int gv0 = 0 + 2 * (idx & 15), dp = idx >> 4;
+          long wa = (((long)gv0 * kvStride + vOff + h * 72) >> 1) + dp, wb = (((long)(gv0 + 1) * kvStride + vOff + h * 72) >> 1) + dp;
+          bool oa = gv0 < Nk, ob = gv0 + 1 < Nk;
+          nah1 = oa ? KV[2 * wa] : 0u; nal1 = oa ? KV[2 * wa + 1] : 0u; nbh1 = ob ? KV[2 * wb] : 0u; nbl1 = ob ? KV[2 * wb + 1] : 0u; }
+        { int idx = 512 + tid; int gv0 = 0 + 2 * (idx & 15), dp = idx >> 4;
+          long wa = (((long)gv0 * kvStride + vOff + h * 72) >> 1) + dp, wb = (((long)(gv0 + 1) * kvStride + vOff + h * 72) >> 1) + dp;
+          bool oa = idx < 576 && gv0 < Nk, ob = idx < 576 && gv0 + 1 < Nk;
+          nah2 = oa ? KV[2 * wa] : 0u; nal2 = oa ? KV[2 * wa + 1] : 0u; nbh2 = ob ? KV[2 * wb] : 0u; nbl2 = ob ? KV[2 * wb + 1] : 0u; }
+
+        for (int kb = 0; kb < Nk; kb += 32)
+        {
+            // registers -> shared: K row-major dim pairs, V transposed key pairs; the hi and the lo words in their own arrays
+            { int idx = 0 + tid; { int ka = (idx / 36) * 44 + idx % 36; ksh[ka] = krh0; ksl[ka] = krl0; } }
+            { int idx = 256 + tid; { int ka = (idx / 36) * 44 + idx % 36; ksh[ka] = krh1; ksl[ka] = krl1; } }
+            { int idx = 512 + tid; { int ka = (idx / 36) * 44 + idx % 36; ksh[ka] = krh2; ksl[ka] = krl2; } }
+            { int idx = 768 + tid; { int ka = (idx / 36) * 44 + idx % 36; ksh[ka] = krh3; ksl[ka] = krl3; } }
+            { int idx = 1024 + tid; if (idx < 1152) { int ka = (idx / 36) * 44 + idx % 36; ksh[ka] = krh4; ksl[ka] = krl4; } }
+            { int idx = 0 + tid; { int pair = idx & 15, dp = idx >> 4; int va0 = (2 * dp) * 20 + pair, va1 = va0 + 20;
+              vth[va0] = (nah0 & 0xFFFFu) | (nbh0 << 16); vth[va1] = (nah0 >> 16) | (nbh0 & 0xFFFF0000u);
+              vtl[va0] = (nal0 & 0xFFFFu) | (nbl0 << 16); vtl[va1] = (nal0 >> 16) | (nbl0 & 0xFFFF0000u); } }
+            { int idx = 256 + tid; { int pair = idx & 15, dp = idx >> 4; int va0 = (2 * dp) * 20 + pair, va1 = va0 + 20;
+              vth[va0] = (nah1 & 0xFFFFu) | (nbh1 << 16); vth[va1] = (nah1 >> 16) | (nbh1 & 0xFFFF0000u);
+              vtl[va0] = (nal1 & 0xFFFFu) | (nbl1 << 16); vtl[va1] = (nal1 >> 16) | (nbl1 & 0xFFFF0000u); } }
+            { int idx = 512 + tid; if (idx < 576) { int pair = idx & 15, dp = idx >> 4; int va0 = (2 * dp) * 20 + pair, va1 = va0 + 20;
+              vth[va0] = (nah2 & 0xFFFFu) | (nbh2 << 16); vth[va1] = (nah2 >> 16) | (nbh2 & 0xFFFF0000u);
+              vtl[va0] = (nal2 & 0xFFFFu) | (nbl2 << 16); vtl[va1] = (nal2 >> 16) | (nbl2 & 0xFFFF0000u); } }
+            Group.Barrier();
+            { int idx = 0 + tid; int gk = kb + 32 + idx / 36; long wp = (((long)gk * kvStride + kOff + h * 72) >> 1) + idx % 36;
+              bool ok = gk < Nk; krh0 = ok ? KV[2 * wp] : 0u; krl0 = ok ? KV[2 * wp + 1] : 0u; }
+            { int idx = 256 + tid; int gk = kb + 32 + idx / 36; long wp = (((long)gk * kvStride + kOff + h * 72) >> 1) + idx % 36;
+              bool ok = gk < Nk; krh1 = ok ? KV[2 * wp] : 0u; krl1 = ok ? KV[2 * wp + 1] : 0u; }
+            { int idx = 512 + tid; int gk = kb + 32 + idx / 36; long wp = (((long)gk * kvStride + kOff + h * 72) >> 1) + idx % 36;
+              bool ok = gk < Nk; krh2 = ok ? KV[2 * wp] : 0u; krl2 = ok ? KV[2 * wp + 1] : 0u; }
+            { int idx = 768 + tid; int gk = kb + 32 + idx / 36; long wp = (((long)gk * kvStride + kOff + h * 72) >> 1) + idx % 36;
+              bool ok = gk < Nk; krh3 = ok ? KV[2 * wp] : 0u; krl3 = ok ? KV[2 * wp + 1] : 0u; }
+            { int idx = 1024 + tid; int gk = kb + 32 + idx / 36; long wp = (((long)gk * kvStride + kOff + h * 72) >> 1) + idx % 36;
+              bool ok = idx < 1152 && gk < Nk; krh4 = ok ? KV[2 * wp] : 0u; krl4 = ok ? KV[2 * wp + 1] : 0u; }
+            { int idx = 0 + tid; int gv0 = kb + 32 + 2 * (idx & 15), dp = idx >> 4;
+              long wa = (((long)gv0 * kvStride + vOff + h * 72) >> 1) + dp, wb = (((long)(gv0 + 1) * kvStride + vOff + h * 72) >> 1) + dp;
+              bool oa = gv0 < Nk, ob = gv0 + 1 < Nk;
+              nah0 = oa ? KV[2 * wa] : 0u; nal0 = oa ? KV[2 * wa + 1] : 0u; nbh0 = ob ? KV[2 * wb] : 0u; nbl0 = ob ? KV[2 * wb + 1] : 0u; }
+            { int idx = 256 + tid; int gv0 = kb + 32 + 2 * (idx & 15), dp = idx >> 4;
+              long wa = (((long)gv0 * kvStride + vOff + h * 72) >> 1) + dp, wb = (((long)(gv0 + 1) * kvStride + vOff + h * 72) >> 1) + dp;
+              bool oa = gv0 < Nk, ob = gv0 + 1 < Nk;
+              nah1 = oa ? KV[2 * wa] : 0u; nal1 = oa ? KV[2 * wa + 1] : 0u; nbh1 = ob ? KV[2 * wb] : 0u; nbl1 = ob ? KV[2 * wb + 1] : 0u; }
+            { int idx = 512 + tid; int gv0 = kb + 32 + 2 * (idx & 15), dp = idx >> 4;
+              long wa = (((long)gv0 * kvStride + vOff + h * 72) >> 1) + dp, wb = (((long)(gv0 + 1) * kvStride + vOff + h * 72) >> 1) + dp;
+              bool oa = idx < 576 && gv0 < Nk, ob = idx < 576 && gv0 + 1 < Nk;
+              nah2 = oa ? KV[2 * wa] : 0u; nal2 = oa ? KV[2 * wa + 1] : 0u; nbh2 = ob ? KV[2 * wb] : 0u; nbl2 = ob ? KV[2 * wb + 1] : 0u; }
+
+            float s00 = 0f, s01 = 0f, s02 = 0f, s03 = 0f;
+            float s10 = 0f, s11 = 0f, s12 = 0f, s13 = 0f;
+            float s20 = 0f, s21 = 0f, s22 = 0f, s23 = 0f;
+            float s30 = 0f, s31 = 0f, s32 = 0f, s33 = 0f;
+            // S = Q K^T: per k-step and n-tile, qh kh from zero, + ql kh, + qh kl, then an fp32 add
+            {
+                int kr0 = (0 + g) * 44 + 0 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0];
+                int kr1 = (8 + g) * 44 + 0 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1];
+                int kr2 = (16 + g) * 44 + 0 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2];
+                int kr3 = (24 + g) * 44 + 0 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh00, qh01, kh00, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql00, ql01, kh00, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh00, qh01, kl00, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh00, qh01, kh10, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql00, ql01, kh10, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh00, qh01, kl10, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh00, qh01, kh20, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql00, ql01, kh20, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh00, qh01, kl20, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh00, qh01, kh30, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql00, ql01, kh30, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh00, qh01, kl30, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+            {
+                int kr0 = (0 + g) * 44 + 4 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0];
+                int kr1 = (8 + g) * 44 + 4 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1];
+                int kr2 = (16 + g) * 44 + 4 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2];
+                int kr3 = (24 + g) * 44 + 4 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh10, qh11, kh00, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql10, ql11, kh00, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh10, qh11, kl00, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh10, qh11, kh10, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql10, ql11, kh10, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh10, qh11, kl10, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh10, qh11, kh20, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql10, ql11, kh20, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh10, qh11, kl20, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh10, qh11, kh30, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql10, ql11, kh30, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh10, qh11, kl30, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+            {
+                int kr0 = (0 + g) * 44 + 8 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0];
+                int kr1 = (8 + g) * 44 + 8 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1];
+                int kr2 = (16 + g) * 44 + 8 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2];
+                int kr3 = (24 + g) * 44 + 8 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh20, qh21, kh00, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql20, ql21, kh00, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh20, qh21, kl00, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh20, qh21, kh10, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql20, ql21, kh10, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh20, qh21, kl10, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh20, qh21, kh20, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql20, ql21, kh20, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh20, qh21, kl20, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh20, qh21, kh30, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql20, ql21, kh30, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh20, qh21, kl30, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+            {
+                int kr0 = (0 + g) * 44 + 12 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0];
+                int kr1 = (8 + g) * 44 + 12 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1];
+                int kr2 = (16 + g) * 44 + 12 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2];
+                int kr3 = (24 + g) * 44 + 12 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh30, qh31, kh00, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql30, ql31, kh00, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh30, qh31, kl00, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh30, qh31, kh10, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql30, ql31, kh10, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh30, qh31, kl10, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh30, qh31, kh20, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql30, ql31, kh20, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh30, qh31, kl20, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh30, qh31, kh30, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql30, ql31, kh30, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh30, qh31, kl30, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+            {
+                int kr0 = (0 + g) * 44 + 16 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0];
+                int kr1 = (8 + g) * 44 + 16 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1];
+                int kr2 = (16 + g) * 44 + 16 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2];
+                int kr3 = (24 + g) * 44 + 16 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh40, qh41, kh00, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql40, ql41, kh00, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh40, qh41, kl00, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh40, qh41, kh10, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql40, ql41, kh10, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh40, qh41, kl10, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh40, qh41, kh20, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql40, ql41, kh20, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh40, qh41, kl20, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh40, qh41, kh30, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql40, ql41, kh30, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh40, qh41, kl30, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+            {
+                int kr0 = (0 + g) * 44 + 20 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0];
+                int kr1 = (8 + g) * 44 + 20 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1];
+                int kr2 = (16 + g) * 44 + 20 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2];
+                int kr3 = (24 + g) * 44 + 20 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh50, qh51, kh00, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql50, ql51, kh00, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh50, qh51, kl00, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh50, qh51, kh10, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql50, ql51, kh10, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh50, qh51, kl10, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh50, qh51, kh20, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql50, ql51, kh20, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh50, qh51, kl20, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh50, qh51, kh30, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql50, ql51, kh30, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh50, qh51, kl30, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+            {
+                int kr0 = (0 + g) * 44 + 24 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0];
+                int kr1 = (8 + g) * 44 + 24 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1];
+                int kr2 = (16 + g) * 44 + 24 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2];
+                int kr3 = (24 + g) * 44 + 24 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh60, qh61, kh00, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql60, ql61, kh00, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh60, qh61, kl00, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh60, qh61, kh10, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql60, ql61, kh10, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh60, qh61, kl10, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh60, qh61, kh20, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql60, ql61, kh20, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh60, qh61, kl20, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh60, qh61, kh30, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql60, ql61, kh30, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh60, qh61, kl30, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+            {
+                int kr0 = (0 + g) * 44 + 28 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0];
+                int kr1 = (8 + g) * 44 + 28 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1];
+                int kr2 = (16 + g) * 44 + 28 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2];
+                int kr3 = (24 + g) * 44 + 28 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh70, qh71, kh00, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql70, ql71, kh00, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh70, qh71, kl00, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh70, qh71, kh10, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql70, ql71, kh10, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh70, qh71, kl10, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh70, qh71, kh20, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql70, ql71, kh20, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh70, qh71, kl20, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh70, qh71, kh30, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql70, ql71, kh30, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh70, qh71, kl30, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+            {
+                int kr0 = (0 + g) * 44 + 32 + t;
+                uint kh00 = ksh[kr0], kl00 = ksl[kr0];
+                int kr1 = (8 + g) * 44 + 32 + t;
+                uint kh10 = ksh[kr1], kl10 = ksl[kr1];
+                int kr2 = (16 + g) * 44 + 32 + t;
+                uint kh20 = ksh[kr2], kl20 = ksl[kr2];
+                int kr3 = (24 + g) * 44 + 32 + t;
+                uint kh30 = ksh[kr3], kl30 = ksl[kr3];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh80, qh81, kh00, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql80, ql81, kh00, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh80, qh81, kl00, f0, f1, f2, f3);
+                s00 += d0; s01 += d1; s02 += d2; s03 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh80, qh81, kh10, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql80, ql81, kh10, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh80, qh81, kl10, f0, f1, f2, f3);
+                s10 += d0; s11 += d1; s12 += d2; s13 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh80, qh81, kh20, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql80, ql81, kh20, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh80, qh81, kl20, f0, f1, f2, f3);
+                s20 += d0; s21 += d1; s22 += d2; s23 += d3;
+                }
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, qh80, qh81, kh30, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, ql80, ql81, kh30, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, qh80, qh81, kl30, f0, f1, f2, f3);
+                s30 += d0; s31 += d1; s32 += d2; s33 += d3;
+                }
+            }
+
+            // online softmax in the log2 domain; keys >= Nk are masked
+            int kk0 = kb + 0 + 2 * t;
+            int kk1 = kb + 8 + 2 * t;
+            int kk2 = kb + 16 + 2 * t;
+            int kk3 = kb + 24 + 2 * t;
+            float x00 = kk0 < Nk ? s00 * sc : -1e30f, x01 = kk0 + 1 < Nk ? s01 * sc : -1e30f;
+            float x02 = kk0 < Nk ? s02 * sc : -1e30f, x03 = kk0 + 1 < Nk ? s03 * sc : -1e30f;
+            float x10 = kk1 < Nk ? s10 * sc : -1e30f, x11 = kk1 + 1 < Nk ? s11 * sc : -1e30f;
+            float x12 = kk1 < Nk ? s12 * sc : -1e30f, x13 = kk1 + 1 < Nk ? s13 * sc : -1e30f;
+            float x20 = kk2 < Nk ? s20 * sc : -1e30f, x21 = kk2 + 1 < Nk ? s21 * sc : -1e30f;
+            float x22 = kk2 < Nk ? s22 * sc : -1e30f, x23 = kk2 + 1 < Nk ? s23 * sc : -1e30f;
+            float x30 = kk3 < Nk ? s30 * sc : -1e30f, x31 = kk3 + 1 < Nk ? s31 * sc : -1e30f;
+            float x32 = kk3 < Nk ? s32 * sc : -1e30f, x33 = kk3 + 1 < Nk ? s33 * sc : -1e30f;
+            float mx0 = MathF.Max(MathF.Max(MathF.Max(x00, x01), MathF.Max(x10, x11)), MathF.Max(MathF.Max(x20, x21), MathF.Max(x30, x31)));
+            float mx1 = MathF.Max(MathF.Max(MathF.Max(x02, x03), MathF.Max(x12, x13)), MathF.Max(MathF.Max(x22, x23), MathF.Max(x32, x33)));
+            mx0 = MathF.Max(mx0, Warp.ShuffleXor(mx0, 1)); mx0 = MathF.Max(mx0, Warp.ShuffleXor(mx0, 2));
+            mx1 = MathF.Max(mx1, Warp.ShuffleXor(mx1, 1)); mx1 = MathF.Max(mx1, Warp.ShuffleXor(mx1, 2));
+            float mn0 = MathF.Max(m0, mx0), mn1 = MathF.Max(m1, mx1);
+            float al0 = XMath.Exp2(m0 - mn0), al1 = XMath.Exp2(m1 - mn1);
+            m0 = mn0; m1 = mn1;
+            float p00 = XMath.Exp2(x00 - mn0), p01 = XMath.Exp2(x01 - mn0);
+            float p02 = XMath.Exp2(x02 - mn1), p03 = XMath.Exp2(x03 - mn1);
+            float p10 = XMath.Exp2(x10 - mn0), p11 = XMath.Exp2(x11 - mn0);
+            float p12 = XMath.Exp2(x12 - mn1), p13 = XMath.Exp2(x13 - mn1);
+            float p20 = XMath.Exp2(x20 - mn0), p21 = XMath.Exp2(x21 - mn0);
+            float p22 = XMath.Exp2(x22 - mn1), p23 = XMath.Exp2(x23 - mn1);
+            float p30 = XMath.Exp2(x30 - mn0), p31 = XMath.Exp2(x31 - mn0);
+            float p32 = XMath.Exp2(x32 - mn1), p33 = XMath.Exp2(x33 - mn1);
+            l0 = l0 * al0 + (p00 + p01 + p10 + p11 + p20 + p21 + p30 + p31);
+            l1 = l1 * al1 + (p02 + p03 + p12 + p13 + p22 + p23 + p32 + p33);
+            o00 *= al0; o01 *= al0; o02 *= al1; o03 *= al1;
+            o10 *= al0; o11 *= al0; o12 *= al1; o13 *= al1;
+            o20 *= al0; o21 *= al0; o22 *= al1; o23 *= al1;
+            o30 *= al0; o31 *= al0; o32 *= al1; o33 *= al1;
+            o40 *= al0; o41 *= al0; o42 *= al1; o43 *= al1;
+            o50 *= al0; o51 *= al0; o52 *= al1; o53 *= al1;
+            o60 *= al0; o61 *= al0; o62 *= al1; o63 *= al1;
+            o70 *= al0; o71 *= al0; o72 *= al1; o73 *= al1;
+            o80 *= al0; o81 *= al0; o82 *= al1; o83 *= al1;
+
+            // P's fragments by key chunk (n-tile j of the scores = keys 8j .. 8j + 7), two fp16 halves of p 2^14
+            float pa00 = p00 * 16384f, pb00 = p01 * 16384f, pha00 = R16(pa00), phb00 = R16(pb00);
+            uint ph00 = Pack16Sm75(pha00, phb00); uint pl00 = Pack16Sm75(pa00 - pha00, pb00 - phb00);
+            float pa01 = p02 * 16384f, pb01 = p03 * 16384f, pha01 = R16(pa01), phb01 = R16(pb01);
+            uint ph01 = Pack16Sm75(pha01, phb01); uint pl01 = Pack16Sm75(pa01 - pha01, pb01 - phb01);
+            float pa10 = p10 * 16384f, pb10 = p11 * 16384f, pha10 = R16(pa10), phb10 = R16(pb10);
+            uint ph10 = Pack16Sm75(pha10, phb10); uint pl10 = Pack16Sm75(pa10 - pha10, pb10 - phb10);
+            float pa11 = p12 * 16384f, pb11 = p13 * 16384f, pha11 = R16(pa11), phb11 = R16(pb11);
+            uint ph11 = Pack16Sm75(pha11, phb11); uint pl11 = Pack16Sm75(pa11 - pha11, pb11 - phb11);
+            float pa20 = p20 * 16384f, pb20 = p21 * 16384f, pha20 = R16(pa20), phb20 = R16(pb20);
+            uint ph20 = Pack16Sm75(pha20, phb20); uint pl20 = Pack16Sm75(pa20 - pha20, pb20 - phb20);
+            float pa21 = p22 * 16384f, pb21 = p23 * 16384f, pha21 = R16(pa21), phb21 = R16(pb21);
+            uint ph21 = Pack16Sm75(pha21, phb21); uint pl21 = Pack16Sm75(pa21 - pha21, pb21 - phb21);
+            float pa30 = p30 * 16384f, pb30 = p31 * 16384f, pha30 = R16(pa30), phb30 = R16(pb30);
+            uint ph30 = Pack16Sm75(pha30, phb30); uint pl30 = Pack16Sm75(pa30 - pha30, pb30 - phb30);
+            float pa31 = p32 * 16384f, pb31 = p33 * 16384f, pha31 = R16(pa31), phb31 = R16(pb31);
+            uint ph31 = Pack16Sm75(pha31, phb31); uint pl31 = Pack16Sm75(pa31 - pha31, pb31 - phb31);
+            // O += P V: ph vh from zero, + pl vh, + ph vl, then an fp32 add
+            {
+                {
+                int vr = (0 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, vl0, f0, f1, f2, f3);
+                o00 += d0; o01 += d1; o02 += d2; o03 += d3;
+                }
+                }
+                {
+                int vr = (8 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, vl0, f0, f1, f2, f3);
+                o10 += d0; o11 += d1; o12 += d2; o13 += d3;
+                }
+                }
+                {
+                int vr = (16 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, vl0, f0, f1, f2, f3);
+                o20 += d0; o21 += d1; o22 += d2; o23 += d3;
+                }
+                }
+                {
+                int vr = (24 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, vl0, f0, f1, f2, f3);
+                o30 += d0; o31 += d1; o32 += d2; o33 += d3;
+                }
+                }
+                {
+                int vr = (32 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, vl0, f0, f1, f2, f3);
+                o40 += d0; o41 += d1; o42 += d2; o43 += d3;
+                }
+                }
+                {
+                int vr = (40 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, vl0, f0, f1, f2, f3);
+                o50 += d0; o51 += d1; o52 += d2; o53 += d3;
+                }
+                }
+                {
+                int vr = (48 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, vl0, f0, f1, f2, f3);
+                o60 += d0; o61 += d1; o62 += d2; o63 += d3;
+                }
+                }
+                {
+                int vr = (56 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, vl0, f0, f1, f2, f3);
+                o70 += d0; o71 += d1; o72 += d2; o73 += d3;
+                }
+                }
+                {
+                int vr = (64 + g) * 20 + 0 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph00, ph01, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl00, pl01, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph00, ph01, vl0, f0, f1, f2, f3);
+                o80 += d0; o81 += d1; o82 += d2; o83 += d3;
+                }
+                }
+            }
+            {
+                {
+                int vr = (0 + g) * 20 + 4 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph10, ph11, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl10, pl11, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph10, ph11, vl0, f0, f1, f2, f3);
+                o00 += d0; o01 += d1; o02 += d2; o03 += d3;
+                }
+                }
+                {
+                int vr = (8 + g) * 20 + 4 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph10, ph11, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl10, pl11, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph10, ph11, vl0, f0, f1, f2, f3);
+                o10 += d0; o11 += d1; o12 += d2; o13 += d3;
+                }
+                }
+                {
+                int vr = (16 + g) * 20 + 4 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph10, ph11, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl10, pl11, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph10, ph11, vl0, f0, f1, f2, f3);
+                o20 += d0; o21 += d1; o22 += d2; o23 += d3;
+                }
+                }
+                {
+                int vr = (24 + g) * 20 + 4 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph10, ph11, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl10, pl11, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph10, ph11, vl0, f0, f1, f2, f3);
+                o30 += d0; o31 += d1; o32 += d2; o33 += d3;
+                }
+                }
+                {
+                int vr = (32 + g) * 20 + 4 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph10, ph11, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl10, pl11, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph10, ph11, vl0, f0, f1, f2, f3);
+                o40 += d0; o41 += d1; o42 += d2; o43 += d3;
+                }
+                }
+                {
+                int vr = (40 + g) * 20 + 4 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph10, ph11, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl10, pl11, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph10, ph11, vl0, f0, f1, f2, f3);
+                o50 += d0; o51 += d1; o52 += d2; o53 += d3;
+                }
+                }
+                {
+                int vr = (48 + g) * 20 + 4 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph10, ph11, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl10, pl11, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph10, ph11, vl0, f0, f1, f2, f3);
+                o60 += d0; o61 += d1; o62 += d2; o63 += d3;
+                }
+                }
+                {
+                int vr = (56 + g) * 20 + 4 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph10, ph11, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl10, pl11, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph10, ph11, vl0, f0, f1, f2, f3);
+                o70 += d0; o71 += d1; o72 += d2; o73 += d3;
+                }
+                }
+                {
+                int vr = (64 + g) * 20 + 4 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph10, ph11, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl10, pl11, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph10, ph11, vl0, f0, f1, f2, f3);
+                o80 += d0; o81 += d1; o82 += d2; o83 += d3;
+                }
+                }
+            }
+            {
+                {
+                int vr = (0 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, vl0, f0, f1, f2, f3);
+                o00 += d0; o01 += d1; o02 += d2; o03 += d3;
+                }
+                }
+                {
+                int vr = (8 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, vl0, f0, f1, f2, f3);
+                o10 += d0; o11 += d1; o12 += d2; o13 += d3;
+                }
+                }
+                {
+                int vr = (16 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, vl0, f0, f1, f2, f3);
+                o20 += d0; o21 += d1; o22 += d2; o23 += d3;
+                }
+                }
+                {
+                int vr = (24 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, vl0, f0, f1, f2, f3);
+                o30 += d0; o31 += d1; o32 += d2; o33 += d3;
+                }
+                }
+                {
+                int vr = (32 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, vl0, f0, f1, f2, f3);
+                o40 += d0; o41 += d1; o42 += d2; o43 += d3;
+                }
+                }
+                {
+                int vr = (40 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, vl0, f0, f1, f2, f3);
+                o50 += d0; o51 += d1; o52 += d2; o53 += d3;
+                }
+                }
+                {
+                int vr = (48 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, vl0, f0, f1, f2, f3);
+                o60 += d0; o61 += d1; o62 += d2; o63 += d3;
+                }
+                }
+                {
+                int vr = (56 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, vl0, f0, f1, f2, f3);
+                o70 += d0; o71 += d1; o72 += d2; o73 += d3;
+                }
+                }
+                {
+                int vr = (64 + g) * 20 + 8 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph20, ph21, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl20, pl21, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph20, ph21, vl0, f0, f1, f2, f3);
+                o80 += d0; o81 += d1; o82 += d2; o83 += d3;
+                }
+                }
+            }
+            {
+                {
+                int vr = (0 + g) * 20 + 12 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph30, ph31, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl30, pl31, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph30, ph31, vl0, f0, f1, f2, f3);
+                o00 += d0; o01 += d1; o02 += d2; o03 += d3;
+                }
+                }
+                {
+                int vr = (8 + g) * 20 + 12 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph30, ph31, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl30, pl31, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph30, ph31, vl0, f0, f1, f2, f3);
+                o10 += d0; o11 += d1; o12 += d2; o13 += d3;
+                }
+                }
+                {
+                int vr = (16 + g) * 20 + 12 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph30, ph31, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl30, pl31, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph30, ph31, vl0, f0, f1, f2, f3);
+                o20 += d0; o21 += d1; o22 += d2; o23 += d3;
+                }
+                }
+                {
+                int vr = (24 + g) * 20 + 12 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph30, ph31, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl30, pl31, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph30, ph31, vl0, f0, f1, f2, f3);
+                o30 += d0; o31 += d1; o32 += d2; o33 += d3;
+                }
+                }
+                {
+                int vr = (32 + g) * 20 + 12 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph30, ph31, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl30, pl31, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph30, ph31, vl0, f0, f1, f2, f3);
+                o40 += d0; o41 += d1; o42 += d2; o43 += d3;
+                }
+                }
+                {
+                int vr = (40 + g) * 20 + 12 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph30, ph31, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl30, pl31, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph30, ph31, vl0, f0, f1, f2, f3);
+                o50 += d0; o51 += d1; o52 += d2; o53 += d3;
+                }
+                }
+                {
+                int vr = (48 + g) * 20 + 12 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph30, ph31, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl30, pl31, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph30, ph31, vl0, f0, f1, f2, f3);
+                o60 += d0; o61 += d1; o62 += d2; o63 += d3;
+                }
+                }
+                {
+                int vr = (56 + g) * 20 + 12 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph30, ph31, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl30, pl31, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph30, ph31, vl0, f0, f1, f2, f3);
+                o70 += d0; o71 += d1; o72 += d2; o73 += d3;
+                }
+                }
+                {
+                int vr = (64 + g) * 20 + 12 + t;
+                uint vh0 = vth[vr], vl0 = vtl[vr];
+                {
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float e0, out float e1, out float e2, out float e3, ph30, ph31, vh0, 0f, 0f, 0f, 0f);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float f0, out float f1, out float f2, out float f3, pl30, pl31, vh0, e0, e1, e2, e3);
+                CudaAsm.Emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};",
+                    out float d0, out float d1, out float d2, out float d3, ph30, ph31, vl0, f0, f1, f2, f3);
+                o80 += d0; o81 += d1; o82 += d2; o83 += d3;
+                }
+                }
+            }
+            Group.Barrier();
+        }
+
+        l0 += Warp.ShuffleXor(l0, 1); l0 += Warp.ShuffleXor(l0, 2);
+        l1 += Warp.ShuffleXor(l1, 1); l1 += Warp.ShuffleXor(l1, 2);
+        float inv0 = (1f / l0) * outScale, inv1 = (1f / l1) * outScale;
+        long ob0 = (long)row0 * H * 72 + h * 72, ob1 = (long)row1 * H * 72 + h * 72;
+        if (r0ok) { O[ob0 + 0 + 2 * t] = o00 * inv0; O[ob0 + 0 + 2 * t + 1] = o01 * inv0; }
+        if (r1ok) { O[ob1 + 0 + 2 * t] = o02 * inv1; O[ob1 + 0 + 2 * t + 1] = o03 * inv1; }
+        if (r0ok) { O[ob0 + 8 + 2 * t] = o10 * inv0; O[ob0 + 8 + 2 * t + 1] = o11 * inv0; }
+        if (r1ok) { O[ob1 + 8 + 2 * t] = o12 * inv1; O[ob1 + 8 + 2 * t + 1] = o13 * inv1; }
+        if (r0ok) { O[ob0 + 16 + 2 * t] = o20 * inv0; O[ob0 + 16 + 2 * t + 1] = o21 * inv0; }
+        if (r1ok) { O[ob1 + 16 + 2 * t] = o22 * inv1; O[ob1 + 16 + 2 * t + 1] = o23 * inv1; }
+        if (r0ok) { O[ob0 + 24 + 2 * t] = o30 * inv0; O[ob0 + 24 + 2 * t + 1] = o31 * inv0; }
+        if (r1ok) { O[ob1 + 24 + 2 * t] = o32 * inv1; O[ob1 + 24 + 2 * t + 1] = o33 * inv1; }
+        if (r0ok) { O[ob0 + 32 + 2 * t] = o40 * inv0; O[ob0 + 32 + 2 * t + 1] = o41 * inv0; }
+        if (r1ok) { O[ob1 + 32 + 2 * t] = o42 * inv1; O[ob1 + 32 + 2 * t + 1] = o43 * inv1; }
+        if (r0ok) { O[ob0 + 40 + 2 * t] = o50 * inv0; O[ob0 + 40 + 2 * t + 1] = o51 * inv0; }
+        if (r1ok) { O[ob1 + 40 + 2 * t] = o52 * inv1; O[ob1 + 40 + 2 * t + 1] = o53 * inv1; }
+        if (r0ok) { O[ob0 + 48 + 2 * t] = o60 * inv0; O[ob0 + 48 + 2 * t + 1] = o61 * inv0; }
+        if (r1ok) { O[ob1 + 48 + 2 * t] = o62 * inv1; O[ob1 + 48 + 2 * t + 1] = o63 * inv1; }
+        if (r0ok) { O[ob0 + 56 + 2 * t] = o70 * inv0; O[ob0 + 56 + 2 * t + 1] = o71 * inv0; }
+        if (r1ok) { O[ob1 + 56 + 2 * t] = o72 * inv1; O[ob1 + 56 + 2 * t + 1] = o73 * inv1; }
+        if (r0ok) { O[ob0 + 64 + 2 * t] = o80 * inv0; O[ob0 + 64 + 2 * t + 1] = o81 * inv0; }
+        if (r1ok) { O[ob1 + 64 + 2 * t] = o82 * inv1; O[ob1 + 64 + 2 * t + 1] = o83 * inv1; }
     }
 
 }

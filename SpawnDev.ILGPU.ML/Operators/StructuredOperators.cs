@@ -146,7 +146,10 @@ public partial class MatMulOperator(OperatorRegistry reg) : IOnnxOperator
             // BatchedMatMul, which strides the 2-D weight by batch and reads off its end → the multi-view qkv
             // Linear blew up to ~1e19. Flattening rows is the correct + zero-risk form (batch=1 → mRows==M).
             int mRows = K > 0 ? a.ElementCount / K : M;
-            if (LowPWeightDispatch.IsLowP(b)) LowPWeightDispatch.MatMul(reg.MatMul, a.Data, b, c.Data, mRows, K, N);
+            // an fp16 weight on a tensor-core card (12-22): two MMAs a step at fp32 accuracy, the weight read as it lies
+            if (b.DType == TensorDataType.Float16 && reg.ConvGemm.SupportsLinearF16TensorCores(a.Data, b.HalfData, mRows, K, N))
+                reg.ConvGemm.TryLinearF16TensorCores(a.Data, b.HalfData, reg.GetOrCreateZeroBias(N), c.Data, mRows, K, N);
+            else if (LowPWeightDispatch.IsLowP(b)) LowPWeightDispatch.MatMul(reg.MatMul, a.Data, b, c.Data, mRows, K, N);
             // fp32 on a tensor-core card (12-08): the fp32-accurate tensor-core linear (activations and weights fp16 hi + lo, three MMAs a step) with a zero
             // bias; the SD 1.5 UNet's bias-less q / k / v projections were 24 ms of a 0.30 s 768 call on the kernel below
             else if (reg.ConvGemm.SupportsLinearF32TensorCores(mRows, K, N))

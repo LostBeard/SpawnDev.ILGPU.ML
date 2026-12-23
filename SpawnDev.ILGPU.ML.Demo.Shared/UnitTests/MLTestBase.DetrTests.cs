@@ -212,6 +212,7 @@ public abstract partial class MLTestBase
                         + string.Join("; ", SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.ProfileBatchSubmitCallers.OrderByDescending(kv => kv.Value).Take(5).Select(kv => $"{kv.Value} x {kv.Key}")));
                     foreach (var (op, e) in p.OrderByDescending(kv => kv.Value.Dispatches).Take(15))
                         Console.WriteLine($"[DETR] OP {op,-22} n={e.Count,5} dispatches={e.Dispatches,6} wall={e.WallMs,7:F1} ms, launches {e.LaunchMs,6:F1}, submits {e.Submits,4} {e.SubmitMs,6:F1} ms");
+                    Console.WriteLine($"[DETR] PHASES {string.Join(" + ", Graph.GraphExecutor.OpPhaseNames.Select((n, i) => $"{n} {Graph.GraphExecutor.OpPhaseMs[i]:F1}"))} ms");
                 }
             }
             times.Sort();

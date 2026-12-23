@@ -82,11 +82,11 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     /// <summary>
     /// Bytes this generator holds on the device, for <see cref="ModelResidency"/> (which otherwise measures a model by the device's growth during its load): on the batch decoder engine
     /// the decoder's weights, KV store and scratch plus the LoRA adapters this generator loaded; on the generator engine the session's weights and buffers plus the decode KV cache
-    /// (sized for the whole max sequence length from the start).
+    /// (sized for the whole max sequence length from the start) and the vision tower.
     /// </summary>
     public long DeviceBytes => _batch != null
         ? _batch.Decoder.DeviceBytes + (_ownedLora?.DeviceBytes ?? 0)
-        : _session.DeviceBytes + _cache.DeviceBytes;
+        : _session.DeviceBytes + _cache.DeviceBytes + (Vision?.DeviceBytes ?? 0);
 
     private readonly InferenceSession _session;
     // the batch decoder's engine (CreateAsync chose it): every public member routes to it; the session-path fields are then unset
@@ -146,10 +146,12 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     /// is on CUDA unless <see cref="FusedDequantMatMul.ShapedRows"/> is off. True: on every backend. False: never; the block of Qwen4-35B-A3B takes 528 MB of host memory, and prompts that run in parts about 160 MB of the
     /// device for it. Ignored for a file without such a block, by the batch decoder, and with <paramref name="lora"/>: the block does not know the adapter.</param>
     /// <param name="mmproj">The model's vision tower, a GGUF file of its own (mmproj-*.gguf, <see cref="Qwen3VisionEncoder"/>): pictures can then be part of a prompt, see <see cref="Vision"/>. Read during the call
-    /// only. For Qwen4 and Qwen3.5; other models refuse it.</param>
+    /// only. For Qwen4 and Qwen3.5; other models refuse it, and the engine is then the session engine.</param>
+    /// <param name="kvPrecision">What the session engine's K/V store holds (<see cref="KVCachePrecision"/>): 16 bits a value, or fp32 at twice the memory for comparisons with a reference. The batch decoder has a store
+    /// of its own and ignores it.</param>
     public static async Task<GgufGenerator> CreateAsync(Accelerator accelerator, Stream gguf, int maxSeqLen = 4096, GGUFModel? model = null,
         Action<string, int>? onProgress = null, GgufEngine engine = GgufEngine.Auto, bool ownsStream = false, CancellationToken ct = default,
-        Training.LoraAdapterSet? lora = null, long? expertCacheBytes = null, bool? drafts = null, Stream? mmproj = null)
+        Training.LoraAdapterSet? lora = null, long? expertCacheBytes = null, bool? drafts = null, Stream? mmproj = null, KVCachePrecision kvPrecision = KVCachePrecision.BF16)
     {
         if (!gguf.CanSeek) throw new ArgumentException("GgufGenerator.CreateAsync requires a seekable stream.", nameof(gguf));
         if (model == null)
@@ -159,16 +161,24 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
             model = await GGUFParser.ParseHeaderAsync(gguf, ct).ConfigureAwait(false);
             onProgress?.Invoke("parse", 100);
         }
-        string reason = "";
-        if (engine != GgufEngine.Generator)
+        // the batch decoder takes no tower and would leave it out without a word
+        if (mmproj != null && !GGUFGraphBuilder.TakesPictures(model)) throw new NotSupportedException($"{model.Architecture}: pictures are not built for this architecture");
+        if (mmproj != null && engine == GgufEngine.BatchDecoder) throw new NotSupportedException("GgufEngine.BatchDecoder: it takes no pictures (mmproj)");
+        string reason = mmproj != null ? "pictures (mmproj) need the session engine" : "";
+        if (engine != GgufEngine.Generator && mmproj == null)
         {
             var chosen = GgufTextGenerationPipeline.ChooseEngine(accelerator, model, out reason);
             if (chosen == GgufEngine.BatchDecoder)
             {
                 var dec = await GgufBatchDecoder.CreateAsync(accelerator, gguf, model, maxSeqLen, 1, onProgress, ct).ConfigureAwait(false);
-                var g = new GgufGenerator(dec, accelerator, model);
-                if (lora != null) { g._ownedLora = Training.LoraRuntime.Load(accelerator, lora); dec.Lora = g._ownedLora; }
-                return g;
+                GgufGenerator? g = null;
+                try
+                {
+                    g = new GgufGenerator(dec, accelerator, model);
+                    if (lora != null) { g._ownedLora = Training.LoraRuntime.Load(accelerator, lora); dec.Lora = g._ownedLora; }
+                    return g;
+                }
+                catch { if (g != null) g.Dispose(); else dec.Dispose(); throw; }       // the weights are on the device already
             }
             if (engine == GgufEngine.BatchDecoder) throw new NotSupportedException("GgufEngine.BatchDecoder: " + reason);
         }
@@ -176,17 +186,17 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
         Qwen3VisionEncoder? vision = null;
         if (mmproj != null)
         {
-            if (!GGUFGraphBuilder.TakesPictures(model)) throw new NotSupportedException($"{model.Architecture}: pictures are not built for this architecture");
             vision = await Qwen3VisionEncoder.CreateAsync(accelerator, mmproj, onProgress, ct).ConfigureAwait(false);
             if (vision.Width != (int)model.EmbeddingLength) { int width = vision.Width; vision.Dispose(); throw new InvalidDataException($"the vision tower gives rows of {width}, the model's width is {model.EmbeddingLength}: they do not belong together"); }
         }
         gguf.Seek(0, SeekOrigin.Begin);
         InferenceSession session;
-        try { session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, gguf, onProgress, ct, parsedHeader: model, expertCacheBytes: expertCacheBytes, lastPositionLogits: true, withMtp: lora == null && (drafts ?? DraftsChangeNoToken(accelerator)), withPictures: mmproj != null, contextTokens: maxSeqLen,
+        try { session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, gguf, onProgress, ct, parsedHeader: model, expertCacheBytes: expertCacheBytes, lastPositionLogits: true, withMtp: lora == null && (drafts ?? DraftsChangeNoToken(accelerator)), withPictures: mmproj != null, contextTokens: maxSeqLen, kvPrecision: kvPrecision,
             graphTransform: lora == null ? null : (graph, weights) => Training.GraphAutograd.AddLora(graph, weights, lora.GgufTargets, lora.Rank, lora.Alpha * lora.Strength, lora.Tensors))
             .ConfigureAwait(false); }
         catch { vision?.Dispose(); throw; }
-        return new GgufGenerator(session, accelerator, model, maxSeqLen) { _ownedSession = session, _ownedStream = ownsStream ? gguf : null, EngineReason = reason, Vision = vision };
+        try { return new GgufGenerator(session, accelerator, model, maxSeqLen, kvPrecision) { _ownedSession = session, _ownedStream = ownsStream ? gguf : null, EngineReason = reason, Vision = vision }; }
+        catch { session.Dispose(); vision?.Dispose(); throw; }       // no tokenizer in the file, no room for the K/V store
     }
 
     /// <summary>Whether a step of several tokens gives each the bits it has alone, so that drafts cannot change an answer: shown for CUDA with the shaped kernels for several rows
@@ -331,7 +341,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     /// param - see <see cref="WebGPUDecodeCapture"/>); every subsequent decode step is a patched
     /// single-interop-crossing replay. Measured: 686ms/tok -> ~21ms/tok on the same 4070 (the
     /// per-node dispatch orchestration collapses). No-op on non-WebGPU accelerators. Prefill and
-    /// multi-token steps always run the direct path. Gate:
+    /// multi-token steps always run the direct path, and so does an answer of a few tokens (recording runs its step six times). Gate:
     /// GGUF_WebGPU_DecodeCapture_TokenIdentical (greedy decode token-identical to the direct path).
     /// </summary>
     public bool EnableWebGPUDecodeCapture
@@ -360,15 +370,18 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     /// <summary>The model's tokenizer (SentencePiece, from the GGUF vocab).</summary>
     public SentencePieceTokenizer Tokenizer => _tokenizer;
 
+    /// <summary>What the K/V store holds; null with the batch decoder, which has a store of its own.</summary>
+    public KVCachePrecision? KvPrecision => _batch != null ? null : _cache.Precision;
+
     /// <summary>The model's EOS token id.</summary>
     public int EosId => _eosId;
 
     /// <summary>
     /// Build the generator. <paramref name="model"/> is the parsed GGUF header (tokenizer + per-layer
     /// attention geometry); <paramref name="session"/> is the loaded session for the same model. Allocates
-    /// the decode KV-cache (sized to <paramref name="maxSeqLen"/>) and enables incremental decode.
+    /// the decode KV-cache (sized to <paramref name="maxSeqLen"/>, holding <paramref name="kvPrecision"/>) and enables incremental decode.
     /// </summary>
-    public GgufGenerator(InferenceSession session, Accelerator accelerator, GGUFModel model, int maxSeqLen = 4096)
+    public GgufGenerator(InferenceSession session, Accelerator accelerator, GGUFModel model, int maxSeqLen = 4096, KVCachePrecision kvPrecision = KVCachePrecision.BF16)
     {
         _session = session ?? throw new ArgumentNullException(nameof(session));
         _accelerator = accelerator ?? throw new ArgumentNullException(nameof(accelerator));
@@ -377,7 +390,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
             ?? throw new InvalidOperationException("GGUF model has no SentencePiece tokenizer metadata.");
 
         var (kvHeadsArr, hdArr) = GGUFGraphBuilder.GetKvCacheGeometry(model);
-        _cache = new GGUFDecodeKVCache(accelerator, kvHeadsArr, hdArr, maxSeqLen);
+        _cache = new GGUFDecodeKVCache(accelerator, kvHeadsArr, hdArr, maxSeqLen, kvPrecision);
         _session.EnableGGUFDecode(_cache);
         _session.CacheShapeReadbacks = true; // recycle fixed-shape decode buffers + warm-cache stable readbacks
         _session.OutputsLiveUntilNextRun = true; // the prefill's full-prompt logits too, not only the decode steps'
@@ -747,6 +760,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
         int[] stepIds;
         if (P > 0) { _session.SetGGUFDecodePastLen(P); stepIds = promptIds[P..]; }
         else { _session.ResetGGUFDecode(); stepIds = promptIds; }
+        if (_session.TakesPictures) _session.SetPictures(Array.Empty<ContextPictures.Picture>());      // not those of the answer before
         LastReusedPrefix = P;
         ForgetCachedRowsFrom(P);
         int written = P;

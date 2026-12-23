@@ -567,6 +567,22 @@ public class OperatorRegistry : IDisposable
         public void Dispose() { }
     }
 
+    private int _scratchPins;
+    /// <summary>A captured graph binds the kernels' scratch from now on (+1) or no longer (-1).</summary>
+    internal void PinScratch(int by) => Interlocked.Add(ref _scratchPins, by);
+    /// <summary>Whether a captured graph binds the kernels' scratch.</summary>
+    internal bool ScratchPinned => Volatile.Read(ref _scratchPins) > 0;
+
+    /// <summary>Frees the scratch the kernels keep between runs and allocate again when they need it: Winograd and split-K, channels-last copies, split keys and values, attention's partial results, the packed activations of quantized products. Only when every
+    /// launch issued so far has finished. While a captured graph exists (<see cref="PinScratch"/>) nothing is freed: it replays its launches with these buffers. Returns the bytes freed.</summary>
+    internal long ReleaseScratch()
+    {
+        if (ScratchPinned) return 0;
+        long freed = Conv2D.ReleaseScratch() + ConvGemm.ReleaseScratch() + FusedAttention.ReleaseScratch() + FusedDequant.ReleaseScratch();
+        foreach (var op in _ops.Values) freed += op switch { FusedAttentionOperator attention => attention.ReleaseScratch(), FusedLinearOperator linear => linear.ReleaseScratch(), _ => 0 };
+        return freed;
+    }
+
     public void Dispose()
     {
         // ⚠️ Cached subgraph executors are dropped, NOT disposed, and that is deliberate.

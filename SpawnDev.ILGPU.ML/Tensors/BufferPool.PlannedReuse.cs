@@ -110,7 +110,13 @@ public partial class BufferPool
             if (_planDepth++ > 0 || !PlannedReuse) return;
             if (!eligible) { DropPlanLocked(owner); _readyToPlan.Remove(owner); _neverPlan.Add(owner); return; }
             if (_neverPlan.Contains(owner)) return;
-            if (_readyToPlan.Remove(owner, out var ready)) BuildPlanLocked(owner, ready);
+            if (_readyToPlan.TryGetValue(owner, out var ready))
+            {
+                // Building a plan frees the buffers it replaces. A captured graph of another executor on this pool writes some of them on every replay (see Pin), and the pool cannot tell which: the plan waits until none is alive.
+                // (Until 2026-12-23 it did not: Qwen3.5 on WebGPU failed with "used in submit while destroyed" when a prompt was run a second time beside its recorded decode step.)
+                if (Volatile.Read(ref _pinCount) > 0) return;
+                _readyToPlan.Remove(owner); BuildPlanLocked(owner, ready);
+            }
             if (_plans.TryGetValue(owner, out var plan))
             {
                 _replay = plan; _replaySeq = 0; _replayOff = false;

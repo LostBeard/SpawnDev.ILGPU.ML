@@ -142,7 +142,7 @@ public abstract partial class MLTestBase
         var model = GGUF.GGUFParser.ParseHeader(new MemoryStream(bytes)); int width = (int)model.EmbeddingLength, pad = (int)model.GetMetadataInt("qwen4exp.ple.image_token_id");
         async Task<Pipelines.GgufGenerator> Make(bool drafts)
         {
-            // no tower fits the tiny model: the session is made for pictures, their rows are made up
+            // the session is made for pictures, their rows are made up (with a tower: Qwen4Pictures_TowerAndModel_InOneGenerator)
             var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, new MemoryStream(bytes), parsedHeader: null, lastPositionLogits: true, withMtp: drafts, withPictures: true);
             return new Pipelines.GgufGenerator(session, accelerator, model, 128);
         }
@@ -161,6 +161,7 @@ public abstract partial class MLTestBase
             using var fresh = await Make(false); sessions.Add(fresh.Session);
             async Task<int[]> Want(int[] p, params Pipelines.EncodedPicture[] pictures) { Pipelines.GgufGenerator.EnablePrefixCache = false; try { return (await fresh.GenerateAsync(p, config, pictures: pictures)).GeneratedTokenIds; } finally { Pipelines.GgufGenerator.EnablePrefixCache = true; } }
             void Same(int[] got, int[] want, string what) { if (!got.SequenceEqual(want)) throw new Exception($"{what}: {string.Join(" ", got)}, afresh {string.Join(" ", want)}"); }
+            int[] text = Ids(45); var wantText = (await fresh.GenerateFirstTokenIdsAsync(text, config)).ids;       // before it has seen a picture
             var wantOne = await Want(prompt, one); var wantTwo = await Want(prompt, two);
             if (wantOne.SequenceEqual(wantTwo)) throw new Exception("the two pictures give one answer: this tests nothing");
             foreach (var (drafts, chunk) in few ? new[] { (true, 7) } : new[] { (false, int.MaxValue), (false, 7), (true, int.MaxValue), (true, 7) })
@@ -181,8 +182,101 @@ public abstract partial class MLTestBase
             await Refused(() => fresh.GenerateAsync(question, config, pictures: new[] { one }), "a prompt without a place");
             using var large = Picture(4, 12, 12);
             await Refused(() => fresh.GenerateAsync(prompt, config, pictures: new[] { large }), "a picture larger than the context");
+            await Want(prompt, one); Same((await fresh.GenerateFirstTokenIdsAsync(text, config)).ids, wantText, "text alone after a prompt with a picture");
             Console.WriteLine($"[qwen4 pictures] {accelerator.AcceleratorType}: pictures of one size get their own answers, follow-ups go on behind them");
         }
         finally { Pipelines.GgufGenerator.EnablePrefixCache = saved; foreach (var s in sessions) s.Dispose(); }
+    });
+
+    /// <summary>
+    /// Tower and language model in one generator, as an application has them: loaded together, two pictures encoded, an answer about each. The answers are those of a tower and a model that were loaded on their own, the
+    /// generator counts the device memory of both, and gives it back when it is disposed.
+    /// </summary>
+    [TestMethod(Timeout = 600000)]
+    public async Task Qwen4Pictures_TowerAndModel_InOneGenerator() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator);
+        using var _simt = PinSimtGemm();
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        var bytes = await http.GetByteArrayAsync("test-models/qwen4exp-tiny-mtp.gguf"); var towerBytes = await http.GetByteArrayAsync("test-models/qwen3vision-tiny.gguf"); var model = GGUF.GGUFParser.ParseHeader(new MemoryStream(bytes));
+        var pictures = JsonDocument.Parse(await http.GetStringAsync("test-models/qwen3vision-tiny.expected.json")).RootElement.GetProperty("pictures").EnumerateArray()
+            .Select(p => (Rgb: Convert.FromBase64String(p.GetProperty("rgb").GetString()!), Width: p.GetProperty("width").GetInt32(), Height: p.GetProperty("height").GetInt32())).ToArray();
+        int pad = (int)model.GetMetadataInt("qwen4exp.ple.image_token_id"); var rnd = new Random(5); int Id() { int t; do t = rnd.Next(8, 512); while (t == pad); return t; }
+        var prompt = Enumerable.Range(0, 24).Select(i => i == 9 ? pad : Id()).ToArray(); var config = new Preprocessing.GenerationConfig { MaxNewTokens = accelerator.AcceleratorType == AcceleratorType.CPU ? 4 : 8 };
+
+        var want = new List<int[]>();
+        using (var tower = await Pipelines.Qwen3VisionEncoder.CreateAsync(accelerator, new MemoryStream(towerBytes)))
+        using (var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, new MemoryStream(bytes), parsedHeader: null, lastPositionLogits: true, withPictures: true))
+        using (var alone = new Pipelines.GgufGenerator(session, accelerator, model, 128))
+            foreach (var p in pictures) { using var rows = await tower.EncodeExactAsync(p.Rgb, p.Width, p.Height); want.Add((await alone.GenerateAsync(prompt, config, pictures: new[] { rows })).GeneratedTokenIds); }
+        if (want[0].SequenceEqual(want[1])) throw new Exception($"both pictures give {string.Join(" ", want[0])}: this tests nothing");
+
+        await accelerator.SynchronizeAsync(); long before = accelerator.AllocatedDeviceBytes, grew, said;
+        using (var gen = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 128, drafts: false, mmproj: new MemoryStream(towerBytes)))
+        {
+            await accelerator.SynchronizeAsync(); grew = accelerator.AllocatedDeviceBytes - before; said = gen.DeviceBytes; long tower = gen.Vision!.DeviceBytes, parts = gen.Session.DeviceBytes + tower;
+            if (tower < towerBytes.Length / 2) throw new Exception($"the tower counts {tower} bytes, its file has {towerBytes.Length}");
+            if (said <= parts || said > grew) throw new Exception($"the generator counts {said} bytes; session and tower have {parts} without the K/V store, the load allocated {grew}");
+            // a picture leaves its rows behind and nothing else: what the run used goes back to the device
+            long loaded = accelerator.AllocatedDeviceBytes; var had = HeldBuffers(gen.Vision).Select(b => b.Buffer).ToHashSet(); using (var large = await gen.Vision.EncodeAsync(pictures[0].Rgb, pictures[0].Width, pictures[0].Height)) if (large.Tokens < 64) throw new Exception($"{large.Tokens} tokens for the least size");
+            await accelerator.SynchronizeAsync(); long kept = accelerator.AllocatedDeviceBytes - loaded; if (kept > 64 << 10) throw new Exception($"the tower keeps {kept} bytes after a picture: {NewBuffers(gen.Vision, had)}");
+            gen.Vision.MinPixels = 1024;       // these are smaller than what a picture is resized to otherwise
+            for (int i = 0; i < pictures.Length; i++)
+            {
+                var p = pictures[i]; using var rows = await gen.Vision.EncodeAsync(p.Rgb, p.Width, p.Height); if (rows.Tokens != p.Width * p.Height / 1024) throw new Exception($"{p.Width} x {p.Height}: {rows.Tokens} tokens");
+                var got = (await gen.GenerateAsync(prompt, config, pictures: new[] { rows })).GeneratedTokenIds;
+                if (!got.SequenceEqual(want[i])) throw new Exception($"picture {i}: {string.Join(" ", got)}, loaded on their own {string.Join(" ", want[i])}");
+            }
+        }
+        await accelerator.SynchronizeAsync(); long left = accelerator.AllocatedDeviceBytes - before; if (left > grew / 100) throw new Exception($"{left} of {grew} bytes are still allocated after Dispose");
+        Console.WriteLine($"[qwen4 pictures] {accelerator.AcceleratorType}: tower and model in one generator, {said >> 10} KB counted of {grew >> 10} KB allocated, {left} bytes left after Dispose");
+    });
+
+    /// <summary>A load that fails at its last step, with the weights on the device, gives their memory back: this llama has no tokenizer, which the generator finds out last. On the batch decoder and on the session engine.</summary>
+    [TestMethod]
+    public async Task GgufGenerator_FailedLoad_GivesItsMemoryBack() => await RunTest(async accelerator =>
+    {
+        var bytes = BuildTinyQuantizedLlamaGGUF(256, 512, 320, 64, new Random(3)); var notes = new List<string>();
+        foreach (var engine in new[] { Pipelines.GgufEngine.Auto, Pipelines.GgufEngine.Generator })
+        {
+            await accelerator.SynchronizeAsync(); long before = accelerator.AllocatedDeviceBytes; string? why = null;
+            try { using var gen = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 64, engine: engine); }
+            catch (InvalidOperationException e) when (e.Message.Contains("tokenizer")) { why = e.Message; }
+            if (why == null) throw new Exception($"{engine}: a model without a tokenizer was loaded: this tests nothing");
+            await accelerator.SynchronizeAsync(); long left = accelerator.AllocatedDeviceBytes - before; notes.Add($"{engine}: {left} bytes");
+            if (left > bytes.Length / 20) throw new Exception($"{engine}: {left} bytes are still allocated after the failed load, the file has {bytes.Length}");
+        }
+        Console.WriteLine($"[GgufGenerator] {accelerator.AcceleratorType}: left after a failed load: {string.Join(", ", notes)}");
+    });
+
+    /// <summary>A vision tower for a model that takes no pictures is refused, whichever engine the model would run on: the batch decoder, which Auto picks for a llama on CUDA, OpenCL and WebGPU, used to leave it out without a word.</summary>
+    [TestMethod]
+    public async Task GgufGenerator_VisionTowerForAnotherModel_IsRefused() => await RunTest(async accelerator =>
+    {
+        var bytes = BuildTinyQuantizedLlamaGGUF(256, 32, 320, 64, new Random(3));
+        foreach (var engine in new[] { Pipelines.GgufEngine.Auto, Pipelines.GgufEngine.Generator, Pipelines.GgufEngine.BatchDecoder })
+        {
+            try { using var gen = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 64, engine: engine, mmproj: new MemoryStream(new byte[64])); }
+            catch (NotSupportedException e) when (e.Message.Contains("pictures")) { continue; }
+            throw new Exception($"{engine}: a llama took a vision tower");
+        }
+    });
+
+    /// <summary>The precision a caller asks for is the K/V store's, in the loader and in the generator, and an answer comes out of each; the generator holds less with 16 bits a value than with fp32.</summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task GgufGenerator_KvPrecision_ReachesTheStore() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator);
+        using var _simt = PinSimtGemm();
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        var bytes = await http.GetByteArrayAsync("test-models/qwen4exp-tiny-mtp.gguf"); var rnd = new Random(4); var prompt = Enumerable.Range(0, 20).Select(_ => rnd.Next(8, 512)).ToArray(); var bytesOf = new Dictionary<KVCachePrecision, long>();
+        foreach (var precision in new[] { KVCachePrecision.BF16, KVCachePrecision.F16, KVCachePrecision.F32 })
+        {
+            using var gen = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 128, engine: Pipelines.GgufEngine.Generator, drafts: false, kvPrecision: precision);
+            if (gen.KvPrecision != precision) throw new Exception($"asked for {precision}, the store holds {gen.KvPrecision}");
+            var ids = (await gen.GenerateFirstTokenIdsAsync(prompt, new Preprocessing.GenerationConfig { MaxNewTokens = 3 })).ids; if (ids.Length != 3) throw new Exception($"{precision}: {ids.Length} tokens");
+            bytesOf[precision] = gen.DeviceBytes;
+        }
+        if (Math.Max(bytesOf[KVCachePrecision.F16], bytesOf[KVCachePrecision.BF16]) >= bytesOf[KVCachePrecision.F32]) throw new Exception(string.Join(", ", bytesOf.Select(b => $"{b.Key} {b.Value} bytes")));
     });
 }

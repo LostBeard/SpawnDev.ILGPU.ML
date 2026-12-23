@@ -205,7 +205,7 @@ public sealed class Conv2DGemm : IDisposable
     private Action<KernelConfig, ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>? _tcConvSm75;
     private Action<KernelConfig, ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>? _tcConvSplitSm75;
     /// <summary>Tests: whether an sm_80-only GEMM kernel was loaded (a Turing run must load none: its driver JIT rejects their PTX; Lore 12-08, local.13).</summary>
-    internal bool LoadedSm80Kernels => _tcConv != null || _tcConvSplit != null;
+    internal bool LoadedSm80Kernels => _tcConv != null || _tcConvSplit != null || _tcLinear16 != null;
     private static void ReduceSplitsImpl(Index1D idx, FV part, FV bias, FV y, int MN, int N, int splits)
     {
         float v = bias[idx % N];
@@ -287,6 +287,52 @@ public sealed class Conv2DGemm : IDisposable
         _tcSplitLinear ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, HV, HV, ArrayView1D<uint, Stride1D.Dense>, int, int, int>(SplitLinearImpl);
         _tcSplitLinear((int)nW, w, hi, lo, _tcScl.View, K, N, weightKN ? 1 : 0);
         X3Gemm(x.Cast<float, F4>(), hi.Cast<global::ILGPU.Half, U4>(), lo.Cast<global::ILGPU.Half, U4>(), bias, y, _rowTable!.View, M, K, N, K);
+    }
+
+    private Action<KernelConfig, ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>? _tcLinear16, _tcLinear16Sm75;
+    /// <summary>The fewest rows <see cref="TryLinearF16TensorCores"/> takes: a tile of the tensor-core kernel is 128 rows whether they are there or not. MEASURED 12-23 on an RTX 4070, six shapes of K and N (768 to 4,304):
+    /// from 16 rows on every one is at least 1.55 times faster than the fp32 kernel, at 8 rows one is slower (1,152 -> 4,304, 0.80).</summary>
+    internal static int LinearF16MinRows { get; set; } = 16;
+    /// <summary>Products <see cref="TryLinearF16TensorCores"/> has taken here (tests).</summary>
+    internal long LinearF16Calls { get; private set; }
+
+    /// <summary>True when <see cref="TryLinearF16TensorCores"/> takes the product: CUDA sm_75+, K a multiple of 4, N of 8, at least <see cref="LinearF16MinRows"/> rows, views aligned to 16 bytes.</summary>
+    public bool SupportsLinearF16TensorCores(FV x, HV w, int M, int K, int N)
+    {
+        if (!(Enabled && F32TensorCores && SuspendCount == 0 && DiTKernels.EnableTensorCores && CudaCaps.TuringTensorCores(_acc))) return false;
+        if (M < LinearF16MinRows || K < MmaGemm.BK || (K & 3) != 0 || N < 8 || (N & 7) != 0 || (long)M * K > int.MaxValue || (long)M * N > int.MaxValue || (long)K * N > int.MaxValue) return false;
+        IContiguousArrayView xv = x.BaseView, wv = w.BaseView;
+        return (xv.Index & 3) == 0 && (wv.Index & 7) == 0;      // 16-byte loads
+    }
+
+    /// <summary>
+    /// y[M,N] = x[M,K] W[K,N] + bias on the tensor cores at fp32 accuracy for an fp16 weight, read as MatMul has it (MmaGemm.KernelF16x2Linear: the weight is exact in fp16, so two MMAs a step, and
+    /// nothing is prepared but max|x|). False where that does not run (<see cref="SupportsLinearF16TensorCores"/>); the caller keeps its own kernel. 12-22: the F16 vision tower of Qwen4, about 70 GFLOP of these products a block, ran them in fp32.
+    /// </summary>
+    public bool TryLinearF16TensorCores(FV x, HV w, FV bias, FV y, int M, int K, int N)
+    {
+        if (!SupportsLinearF16TensorCores(x, w, M, K, N)) return false;
+        _tcScl ??= _acc.Allocate1D<uint>(4);
+        _tcDummy ??= _acc.Allocate1D<float>(4);
+        _tcMaxAbs ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int, int>(MmaAttention.MaxAbs);
+        _tcScl.MemSetToZero();
+        _tcMaxAbs(MmaAttention.MaxAbsThreads, x, _tcDummy.View, _tcScl.View, 0, M, K, 0, K, 0);
+        var kernel = ForceSm75 || !CudaCaps.TensorCores(_acc)
+            ? (_tcLinear16Sm75 ??= _acc.LoadStreamKernel<ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF16x2LinearSm75))
+            : (_tcLinear16 ??= _acc.LoadStreamKernel<ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF16x2Linear));
+        var a = x.SubView(0, (long)M * K).Cast<float, F4>(); var wkn = w.SubView(0, (long)K * N).Cast<global::ILGPU.Half, U4>();
+        int tiles = (M + MmaGemm.BM - 1) / MmaGemm.BM * ((N + MmaGemm.BN - 1) / MmaGemm.BN); long mn = (long)M * N;
+        var (splits, kChunk) = KSplit(tiles, K);
+        if (splits <= 1) kernel(new KernelConfig(tiles, MmaGemm.Threads), a, wkn, bias, y, _tcScl.View, M, K, N, K, 1);
+        else
+        {
+            var part = Grow(ref _partials, splits * mn).View;
+            kernel(new KernelConfig(tiles * splits, MmaGemm.Threads), a, wkn, bias, part, _tcScl.View, M, K, N, kChunk, 0);
+            _reduceSplits ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, int, int, int>(ReduceSplitsImpl);
+            _reduceSplits((int)mn, part, bias, y, (int)mn, N, splits);
+        }
+        LinearF16Calls++;
+        return true;
     }
 
     // fp32 weight [co][ci][taps] -> two fp16 weights [co][taps][ci]: hi = half(w), lo = half((w - hi) * 2048); hi + lo / 2048 carries 22 bits of the mantissa
@@ -395,6 +441,18 @@ public sealed class Conv2DGemm : IDisposable
         if (!_fromNhwc.TryGetValue(typeof(T), out var k))
             _fromNhwc[typeof(T)] = k = _acc.LoadAutoGroupedStreamKernel<Index1D, FV, ArrayView1D<T, Stride1D.Dense>, int, int>(FromNhwcImpl<T>);
         ((Action<Index1D, FV, ArrayView1D<T, Stride1D.Dense>, int, int>)k)(count, src, dst, C, HW);
+    }
+
+    /// <summary>Frees the buffers kept between calls (channels-last copies, split weights, partial sums, the row table); the next call that needs one allocates again. Only when every launch issued so far has finished.
+    /// Returns the bytes freed.</summary>
+    public long ReleaseScratch()
+    {
+        long freed = 0;
+        void Free<T>(ref MemoryBuffer1D<T, Stride1D.Dense>? b) where T : unmanaged { if (b == null) return; freed += b.LengthInBytes; b.Dispose(); b = null; }
+        Free(ref _xNhwc); Free(ref _oNhwc); Free(ref _oLo); Free(ref _wPerm); Free(ref _wLo); Free(ref _partials); Free(ref _table); Free(ref _rowTable); _rowTableRows = 0;
+        foreach (var r in _retired) { if (r is MemoryBuffer b) freed += b.LengthInBytes; r.Dispose(); }
+        _retired.Clear();
+        return freed;
     }
 
     public void Dispose()

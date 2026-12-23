@@ -1,3 +1,4 @@
+using System.Numerics;
 using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.ILGPU.ML.Tensors;
@@ -15,6 +16,9 @@ public enum KVCachePrecision
     /// <summary>32-bit float store — exact (no storage rounding). What the regression test uses for its
     /// tight layout/RoPE/kv_offset gate (bf16 rounding would mask a subtle indexing bug there).</summary>
     F32,
+    /// <summary>16-bit IEEE half store: BF16's size at an eighth of its rounding error (11 bits of mantissa against 8), what llama.cpp stores. Its range ends at 65,504: larger values are
+    /// stored as that, NaN stays NaN.</summary>
+    F16,
 }
 
 /// <summary>
@@ -51,30 +55,97 @@ public sealed class GGUFDecodeKVCache : IDisposable
     {
         public int KvHeads;
         public int HeadDim;
-        // Exactly one of the f32 / bf16 pair is non-null, selected by _precision. [kvHeads, maxSeq, hd].
+        // the f32 store [maxSeq, kvHeads, hd]; null with a 16-bit one, which is in _narrow
         public MemoryBuffer1D<float, Stride1D.Dense>? Kf, Vf;
-        public MemoryBuffer1D<BFloat16, Stride1D.Dense>? Kb, Vb;
         public MemoryBuffer1D<float, Stride1D.Dense>? PackK;  // f32 repack scratch [kvHeads, len, hd], grow-only
         public MemoryBuffer1D<float, Stride1D.Dense>? PackV;
         public int PackCapacityTokens;
-        // bf16 path: a CONTIGUOUS bf16 conversion scratch so the f32↔bf16 convert kernel writes at its own
-        // index (WebGL-safe), and the strided store↔contiguous moves are CopyFrom (also WebGL-safe). Grow-only.
     }
 
     private readonly LayerCache[] _layers;
     private readonly List<IDisposable> _retired = new();
 
-    // ONE bf16 conversion scratch for the whole cache - allocated once, never resized, shared by every
-    // layer. See Bf16Scratch() for why resizing it produced wrong tokens on WebGL.
-    private MemoryBuffer1D<BFloat16, Stride1D.Dense>? _bf16Scratch;
+    // The stores of a 16-bit type and the conversion scratch they share; null for fp32.
+    private readonly INarrowStores? _narrow;
+    private interface INarrowStores : IDisposable
+    {
+        long DeviceBytes { get; }
+        void Allocate(int layer, long values);
+        Task WriteAsync(int layer, ArrayView1D<float, Stride1D.Dense> k, ArrayView1D<float, Stride1D.Dense> v, long at, long count);
+        Task WidenAsync(int layer, bool isKey, ArrayView1D<float, Stride1D.Dense> to);
+        Tensor Wrap(int layer, bool isKey, int[] shape, string name);
+    }
 
-    // bf16 path (ONE path, all backends): a CONTIGUOUS element-wise convert kernel (write-index == thread-index
+    // 16-bit path (ONE path, all backends): a CONTIGUOUS element-wise convert kernel (write-index == thread-index
     // — WebGL-safe, no Transform-Feedback scatter), then a queue/work-stream-ordered sync CopyFrom (via
     // CaptureSafeCopy) between the contiguous scratch and the maxSeq-strided store. (CopyFrom is now reliably
     // ordered against the convert kernel on every backend incl the Wasm worker pool — the race that once forced
     // CopyFromAsync here is fixed in SpawnDev.ILGPU.)
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<BFloat16, Stride1D.Dense>>? _f32ToBf16;
-    private Action<Index1D, ArrayView1D<BFloat16, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _bf16ToF32;
+    // most: the largest value T holds. What is larger is stored as that, not as infinity, which one key would spread over the whole attention.
+    private sealed class NarrowStores<T>(GGUFDecodeKVCache cache, TensorDataType type, float most) : INarrowStores where T : unmanaged, INumber<T>
+    {
+        private readonly MemoryBuffer1D<T, Stride1D.Dense>?[] _k = new MemoryBuffer1D<T, Stride1D.Dense>?[cache._layers.Length], _v = new MemoryBuffer1D<T, Stride1D.Dense>?[cache._layers.Length];
+        private MemoryBuffer1D<T, Stride1D.Dense>? _scratch;
+        private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, float>? _toNarrow;
+        private Action<Index1D, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _toFloat;
+
+        public long DeviceBytes => _k.Concat(_v).Sum(b => b?.LengthInBytes ?? 0) + (_scratch?.LengthInBytes ?? 0);
+        public void Allocate(int layer, long values) { _k[layer] = cache._accelerator.Allocate1D<T>(values); _v[layer] = cache._accelerator.Allocate1D<T>(values); }
+        public Tensor Wrap(int layer, bool isKey, int[] shape, string name) => Tensor.FromLowP((isKey ? _k : _v)[layer]!.View, type, shape, name);
+
+        // Converts into a CONTIGUOUS scratch (the kernel writes its OWN index: WebGL-safe), then one copy scratch → store. K and V share the scratch, so V waits for K's copy.
+        public async Task WriteAsync(int layer, ArrayView1D<float, Stride1D.Dense> k, ArrayView1D<float, Stride1D.Dense> v, long at, long count)
+        {
+            var scratch = Scratch();
+            _toNarrow ??= cache._accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, float>(NarrowImpl<T>);
+            _toNarrow((int)count, k, scratch, most);
+            await cache.CaptureSafeCopy(_k[layer]!.View.SubView(at, count), scratch.SubView(0, count)).ConfigureAwait(false);
+            _toNarrow((int)count, v, scratch, most);
+            await cache.CaptureSafeCopy(_v[layer]!.View.SubView(at, count), scratch.SubView(0, count)).ConfigureAwait(false);
+        }
+
+        // The first values of a store as fp32. Copies the live region → the scratch (a BUFFER copy: WebGL-safe), then converts. The convert KERNEL must NOT read the store directly: WebGL's sub-word kernel read of
+        // the store mis-addresses (the ILGPU limitation this whole fallback exists for). BOTH views are the LIVE region: with the pack's whole capacity here, the kernel's guard on dst.Length let the
+        // padded threads of an auto-grouped launch read src out of bounds once the pack had grown.
+        public async Task WidenAsync(int layer, bool isKey, ArrayView1D<float, Stride1D.Dense> to)
+        {
+            var scratch = Scratch().SubView(0, to.Length);
+            await cache.CaptureSafeCopy(scratch, (isKey ? _k : _v)[layer]!.View.SubView(0, to.Length)).ConfigureAwait(false);
+            _toFloat ??= cache._accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(WidenImpl<T>);
+            _toFloat((int)to.Length, scratch, to);
+        }
+
+        /// <summary>
+        /// The contiguous conversion scratch: allocated ONCE, at full size, and SHARED by every layer.
+        /// </summary>
+        /// <remarks>
+        /// It used to be per-layer and grow-only (64 tokens, doubling). That produced wrong tokens on WebGL,
+        /// and the growth was the trigger - ISOLATED by disabling each growth independently:
+        ///
+        ///   pack growth OFF, scratch growth ON  -> still fails, same step
+        ///   pack growth ON,  scratch growth OFF -> PASSES
+        ///
+        /// So this buffer, not the pack, is what `GGUFDecodeKVCache_BF16_AcrossPackGrowth_MatchesFullRecompute`
+        /// was catching - the test name and the earlier "the pack CAPACITY is leaking into the result" reading
+        /// both blamed the wrong buffer. (The pack's capacity genuinely does differ from its live length, and
+        /// pinning it changed nothing.)
+        ///
+        /// WHY resizing breaks it: this is the one 16-bit buffer a kernel reads directly, and sub-word access
+        /// is exactly where the WebGL backend is weak - the whole reason this scratch exists is that the kernel
+        /// cannot read the STORE (see WidenAsync). Reallocating it at a different length changes the
+        /// backing texture's layout, and the copy into it then mis-addresses. Never resizing it removes the
+        /// class of bug rather than dodging one instance.
+        ///
+        /// Allocating once at maxSeqLen also uses LESS memory than the grow-only version it replaces, not more:
+        /// the old one was PER LAYER, so at long context it converged on nLayers full-size buffers. This is one.
+        /// It is safe to share because the scratch is transient within a single PackedAsync call - layers run
+        /// sequentially, and K then V within a layer, which is the same ordering the per-layer buffer already
+        /// relied on when K and V shared it.
+        /// </remarks>
+        private ArrayView1D<T, Stride1D.Dense> Scratch() => (_scratch ??= cache._accelerator.Allocate1D<T>(cache._layers.Max(l => (long)l.KvHeads * cache._maxSeqLen * l.HeadDim))).View;
+
+        public void Dispose() { foreach (var b in _k.Concat(_v)) b?.Dispose(); _scratch?.Dispose(); }
+    }
 
     /// <summary>Max tokens the cache can hold.</summary>
     public int MaxSeqLen => _maxSeqLen;
@@ -85,16 +156,16 @@ public sealed class GGUFDecodeKVCache : IDisposable
     /// <summary>The storage precision this cache was allocated with.</summary>
     public KVCachePrecision Precision => _precision;
 
-    /// <summary>Bytes this cache holds on the device: the K / V stores at <see cref="MaxSeqLen"/>, the repack scratch, the bf16 conversion scratch and replaced buffers a queued dispatch may still read.</summary>
+    /// <summary>Bytes this cache holds on the device: the K / V stores at <see cref="MaxSeqLen"/>, the repack scratch, the 16-bit conversion scratch and replaced buffers a queued dispatch may still read.</summary>
     public long DeviceBytes
     {
         get
         {
             long n = 0;
             foreach (var lc in _layers)
-                n += (lc.Kf?.LengthInBytes ?? 0) + (lc.Vf?.LengthInBytes ?? 0) + (lc.Kb?.LengthInBytes ?? 0) + (lc.Vb?.LengthInBytes ?? 0)
+                n += (lc.Kf?.LengthInBytes ?? 0) + (lc.Vf?.LengthInBytes ?? 0)
                    + (lc.PackK?.LengthInBytes ?? 0) + (lc.PackV?.LengthInBytes ?? 0);
-            n += _bf16Scratch?.LengthInBytes ?? 0;
+            n += _narrow?.DeviceBytes ?? 0;
             foreach (var r in _retired) if (r is MemoryBuffer mb && !mb.IsDisposed) n += mb.LengthInBytes;
             return n;
         }
@@ -116,6 +187,12 @@ public sealed class GGUFDecodeKVCache : IDisposable
         _precision = precision;
         _isCuda = accelerator.AcceleratorType == AcceleratorType.Cuda;
         _layers = new LayerCache[kvHeadsPerLayer.Length];
+        _narrow = precision switch
+        {
+            KVCachePrecision.BF16 => new NarrowStores<BFloat16>(this, TensorDataType.BFloat16, float.MaxValue),
+            KVCachePrecision.F16 => new NarrowStores<global::ILGPU.Half>(this, TensorDataType.Float16, 65504f),
+            _ => null,
+        };
         for (int i = 0; i < _layers.Length; i++)
         {
             int kvHeads = kvHeadsPerLayer[i], hd = headDimPerLayer[i];
@@ -123,11 +200,7 @@ public sealed class GGUFDecodeKVCache : IDisposable
             var lc = new LayerCache { KvHeads = kvHeads, HeadDim = hd };
             _layers[i] = lc;
             if (kvHeads == 0) continue;   // a block without attention keeps no K/V: nothing to allocate
-            if (precision == KVCachePrecision.BF16)
-            {
-                lc.Kb = accelerator.Allocate1D<BFloat16>(elems);   // bf16 = half the f32 footprint
-                lc.Vb = accelerator.Allocate1D<BFloat16>(elems);
-            }
+            if (_narrow != null) _narrow.Allocate(i, elems);   // half the f32 footprint
             else
             {
                 lc.Kf = accelerator.Allocate1D<float>(elems);
@@ -174,18 +247,7 @@ public sealed class GGUFDecodeKVCache : IDisposable
         // Wasm worker pool — a sync CopyFrom of a node output silently races there.)
         long dstOff = (long)atToken * kvHeads * hd;
         long count = (long)nTokens * kvHeads * hd;
-        if (_precision == KVCachePrecision.BF16)
-        {
-            // Convert f32→bf16 into a CONTIGUOUS scratch (kernel writes its OWN index — WebGL-safe), then one
-            // CopyFromAsync scratch → store per K/V. K and V share the scratch, so V waits for K's copy.
-            var scratch = Bf16Scratch();
-            _f32ToBf16 ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D,
-                ArrayView1D<float, Stride1D.Dense>, ArrayView1D<BFloat16, Stride1D.Dense>>(F32ToBf16Impl);
-            _f32ToBf16((int)count, k, scratch);
-            await CaptureSafeCopy(lc.Kb!.View.SubView(dstOff, count), scratch.SubView(0, count)).ConfigureAwait(false);
-            _f32ToBf16((int)count, v, scratch);
-            await CaptureSafeCopy(lc.Vb!.View.SubView(dstOff, count), scratch.SubView(0, count)).ConfigureAwait(false);
-        }
+        if (_narrow != null) await _narrow.WriteAsync(layer, k, v, dstOff, count).ConfigureAwait(false);
         else
         {
             // F32: one contiguous CopyFromAsync each (k/v are graph node OUTPUTS; the async copy orders against
@@ -212,26 +274,7 @@ public sealed class GGUFDecodeKVCache : IDisposable
         // at offset 0 — no per-head strided gather. The pack/Tensor the caller wraps is therefore seq-major too
         // (the WebGL+bf16 fallback passes seq_major_kv so FusedAttention reads it seq-major).
         long live = (long)kvHeads * totalLen * hd;
-        if (_precision == KVCachePrecision.BF16)
-        {
-            // CopyFromAsync the live bf16 store region → a CONTIGUOUS scratch (a BUFFER copy — WebGL-safe), then
-            // convert scratch → f32 pack. The convert KERNEL must NOT read the bf16 store directly: WebGL's bf16
-            // sub-word kernel read of the store mis-addresses (the ILGPU limitation this whole fallback exists for).
-            // Seq-major makes the live region contiguous, so it's ONE copy (was a per-head strided gather).
-            var store = (isKey ? lc.Kb : lc.Vb)!.View;
-            var scratch = Bf16Scratch();
-            await CaptureSafeCopy(scratch.SubView(0, live), store.SubView(0, live)).ConfigureAwait(false);
-            _bf16ToF32 ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D,
-                ArrayView1D<BFloat16, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(Bf16ToF32Impl);
-            // BOTH views sliced to the LIVE region. Passing the full-capacity `pack` here was the
-            // across-pack-growth bug: the pack is grow-only, so after its capacity doubles (64 -> 128)
-            // dst.Length is the CAPACITY while src is only `live` long, and the kernel's bounds guard -
-            // which tests dst.Length - stops excluding the padded threads an auto-grouped launch adds
-            // beyond the extent. Those threads then read src OUT OF BOUNDS. While capacity happened to
-            // equal live (every step up to 64) the guard was accidentally right, which is exactly why
-            // this only broke after the first doubling.
-            _bf16ToF32(kvHeads * totalLen * hd, scratch.SubView(0, live), pack.SubView(0, live));
-        }
+        if (_narrow != null) await _narrow.WidenAsync(layer, isKey, pack.SubView(0, live)).ConfigureAwait(false);     // the live region is contiguous (seq-major)
         else
         {
             // F32: one contiguous CopyFromAsync of the live region (this branch only fires if a non-WebGL caller
@@ -254,53 +297,18 @@ public sealed class GGUFDecodeKVCache : IDisposable
         lc.PackCapacityTokens = cap;
     }
 
-    /// <summary>
-    /// The contiguous bf16 conversion scratch: allocated ONCE, at full size, and SHARED by every layer.
-    /// </summary>
-    /// <remarks>
-    /// It used to be per-layer and grow-only (64 tokens, doubling). That produced wrong tokens on WebGL,
-    /// and the growth was the trigger - ISOLATED by disabling each growth independently:
-    ///
-    ///   pack growth OFF, scratch growth ON  -> still fails, same step
-    ///   pack growth ON,  scratch growth OFF -> PASSES
-    ///
-    /// So this buffer, not the pack, is what `GGUFDecodeKVCache_BF16_AcrossPackGrowth_MatchesFullRecompute`
-    /// was catching - the test name and the earlier "the pack CAPACITY is leaking into the result" reading
-    /// both blamed the wrong buffer. (The pack's capacity genuinely does differ from its live length, and
-    /// pinning it changed nothing.)
-    ///
-    /// WHY resizing breaks it: this is the one BFloat16 buffer a kernel reads directly, and sub-word access
-    /// is exactly where the WebGL backend is weak - the whole reason this scratch exists is that the kernel
-    /// cannot read the bf16 STORE (see PackedAsync). Reallocating it at a different length changes the
-    /// backing texture's layout, and the copy into it then mis-addresses. Never resizing it removes the
-    /// class of bug rather than dodging one instance.
-    ///
-    /// Allocating once at maxSeqLen also uses LESS memory than the grow-only version it replaces, not more:
-    /// the old one was PER LAYER, so at long context it converged on nLayers full-size buffers. This is one.
-    /// It is safe to share because the scratch is transient within a single PackedAsync call - layers run
-    /// sequentially, and K then V within a layer, which is the same ordering the per-layer buffer already
-    /// relied on when K and V shared it.
-    /// </remarks>
-    private ArrayView1D<BFloat16, Stride1D.Dense> Bf16Scratch()
-    {
-        if (_bf16Scratch == null)
-        {
-            long elems = 0;
-            foreach (var l in _layers) elems = Math.Max(elems, (long)l.KvHeads * _maxSeqLen * l.HeadDim);
-            _bf16Scratch = _accelerator.Allocate1D<BFloat16>(elems);
-        }
-        return _bf16Scratch.View;
-    }
-
     // ── contiguous element-wise converts: one store per thread at its OWN index (WebGL-safe). The strided
-    //    store↔scratch moves are CopyFrom (also WebGL-safe). The (BFloat16)float cast is ILGPU's verified RNE. ──
-    private static void F32ToBf16Impl(Index1D idx, ArrayView1D<float, Stride1D.Dense> src, ArrayView1D<BFloat16, Stride1D.Dense> dst)
+    //    store↔scratch moves are CopyFrom (also WebGL-safe). ILGPU's conversions round to the nearest, halves to the even one. ──
+    private static void NarrowImpl<T>(Index1D idx, ArrayView1D<float, Stride1D.Dense> src, ArrayView1D<T, Stride1D.Dense> dst, float most) where T : unmanaged, INumber<T>
     {
         if (idx >= dst.Length) return;
-        dst[idx] = (BFloat16)src[idx];
+        float v = src[idx];
+        if (v > most) v = most;             // written so that NaN passes
+        if (v < -most) v = -most;
+        dst[idx] = PrecisionConvert.ConvertFromSingle<T>(v);
     }
 
-    private static void Bf16ToF32Impl(Index1D idx, ArrayView1D<BFloat16, Stride1D.Dense> src, ArrayView1D<float, Stride1D.Dense> dst)
+    private static void WidenImpl<T>(Index1D idx, ArrayView1D<T, Stride1D.Dense> src, ArrayView1D<float, Stride1D.Dense> dst) where T : unmanaged, INumber<T>
     {
         // Guard BOTH views. An auto-grouped launch rounds the thread count up to the group size, so idx runs
         // past the extent; guarding only the destination silently permits an out-of-bounds READ whenever the
@@ -308,7 +316,7 @@ public sealed class GGUFDecodeKVCache : IDisposable
         // across-pack-growth corruption. A guard that is only correct while two lengths happen to be equal is
         // not a guard.
         if (idx >= src.Length || idx >= dst.Length) return;
-        dst[idx] = (float)src[idx];
+        dst[idx] = PrecisionConvert.ConvertToSingle(src[idx]);
     }
 
     private LayerCache Layer(int layer) => _layers[layer] is { KvHeads: > 0 } lc ? lc
@@ -320,22 +328,21 @@ public sealed class GGUFDecodeKVCache : IDisposable
     public int HeadDim(int layer) => _layers[layer].HeadDim;
 
     /// <summary>Wrap one layer's K (or V) store as a Tensor for the strided FusedAttention decode path: the FULL
-    /// <c>[1, kvHeads, maxSeq, hd]</c> store (bf16 via <see cref="Tensor.FromLowP{T}"/>, or f32), read DIRECTLY by
+    /// <c>[1, kvHeads, maxSeq, hd]</c> store (bf16 or fp16 via <see cref="Tensor.FromLowP{T}"/>, or f32), read DIRECTLY by
     /// <c>FusedAttention.ForwardStrided</c> with a per-head element stride of <c>maxSeq*hd</c> (derived from this
     /// shape) — NO per-token repack/bf16→f32-widen. The caller passes the LIVE history length via the node's
     /// <c>kv_seq_len</c> attr (the store is maxSeq-padded; only the first <c>kv_seq_len</c> tokens are attended).</summary>
-    public Tensor StoreK(int layer, string name) => StoreTensor(Layer(layer), isKey: true, name);
+    public Tensor StoreK(int layer, string name) => StoreTensor(layer, isKey: true, name);
     /// <summary>V counterpart of <see cref="StoreK"/>.</summary>
-    public Tensor StoreV(int layer, string name) => StoreTensor(Layer(layer), isKey: false, name);
+    public Tensor StoreV(int layer, string name) => StoreTensor(layer, isKey: false, name);
 
-    private Tensor StoreTensor(LayerCache lc, bool isKey, string name)
+    private Tensor StoreTensor(int layer, bool isKey, string name)
     {
+        var lc = Layer(layer);
         // SEQ-MAJOR store [1, maxSeq, kvHeads, hd] (step 3): FusedAttention reads it with seqMajorKV (kvHead offset
         // hd, per-token stride kvHeads*hd) and IGNORES the p[10] kvRowStride. Shape kept truthful for the operator.
         var shape = new[] { 1, _maxSeqLen, lc.KvHeads, lc.HeadDim };
-        return _precision == KVCachePrecision.BF16
-            ? Tensor.FromLowP((isKey ? lc.Kb : lc.Vb)!.View, TensorDataType.BFloat16, shape, name)
-            : new Tensor((isKey ? lc.Kf : lc.Vf)!.View, shape, name);
+        return _narrow?.Wrap(layer, isKey, shape, name) ?? new Tensor((isKey ? lc.Kf : lc.Vf)!.View, shape, name);
     }
 
     /// <summary>Release all GPU buffers.</summary>
@@ -344,10 +351,9 @@ public sealed class GGUFDecodeKVCache : IDisposable
         foreach (var lc in _layers)
         {
             lc.Kf?.Dispose(); lc.Vf?.Dispose();
-            lc.Kb?.Dispose(); lc.Vb?.Dispose();
             lc.PackK?.Dispose(); lc.PackV?.Dispose();
         }
-        _bf16Scratch?.Dispose();
+        _narrow?.Dispose();
         foreach (var r in _retired) r.Dispose();
         _retired.Clear();
     }

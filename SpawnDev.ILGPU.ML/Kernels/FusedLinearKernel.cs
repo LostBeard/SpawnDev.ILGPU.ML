@@ -125,12 +125,16 @@ public partial class FusedLinearKernel : IDisposable
     public long SplitKCalls { get; private set; }
 
     /// <inheritdoc/>
-    public void Dispose()
+    public void Dispose() => ReleaseScratch();
+
+    /// <summary>Frees the split-K scratch; the next call that needs it allocates it again. Only when every launch issued so far has finished. Returns the bytes freed.</summary>
+    internal long ReleaseScratch()
     {
-        _splitScratch?.Dispose();
+        long freed = 0; if (_splitScratch != null) _retiredSplitScratch.Add(_splitScratch);
         _splitScratch = null;
-        foreach (var b in _retiredSplitScratch) { try { b.Dispose(); } catch { } }
+        foreach (var b in _retiredSplitScratch) { freed += b.LengthInBytes; try { b.Dispose(); } catch { } }
         _retiredSplitScratch.Clear();
+        return freed;
     }
 
     private bool TryForwardSplitK(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> weights,
@@ -562,8 +566,7 @@ public partial class FusedLinearKernel : IDisposable
 
     /// <summary>Fused linear with a NATIVE low-precision weight (ILGPU.Half / BFloat16 / Float8E4M3 / Float8E5M2):
     /// Output = Activation(Input·W + Bias), W read native and converted to float in-register (no f32 weight temp).
-    /// Supports None / ReLU / GELU / SiLU (the activations the per-element float kernels implement); Sigmoid and
-    /// Tanh fall to None, matching the float path's switch.</summary>
+    /// None, ReLU, GELU and SiLU; any other activation is refused, the caller applies it afterwards.</summary>
     public void ForwardLowP<T>(
         ArrayView1D<float, Stride1D.Dense> input,
         ArrayView1D<T, Stride1D.Dense> weights,
@@ -577,7 +580,8 @@ public partial class FusedLinearKernel : IDisposable
             FusedActivation.ReLU => 1,
             FusedActivation.GELU => 2,
             FusedActivation.SiLU => 5,
-            _ => 0, // None (and Sigmoid/Tanh, which the float per-element switch also routes to None)
+            FusedActivation.None => 0,
+            _ => throw new NotSupportedException($"FusedLinear with a low-precision weight has no activation '{activation}'"),
         };
 
         // Large matrices on a 256-thread backend: register-blocked low-p path — the same 64×64-tile / 4×4-register

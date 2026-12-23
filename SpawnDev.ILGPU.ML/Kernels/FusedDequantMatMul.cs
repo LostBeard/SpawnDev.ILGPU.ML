@@ -4753,33 +4753,27 @@ public partial class FusedDequantMatMul : IDisposable
         return bytes;
     }
 
-    public void Dispose()
+    public void Dispose() => ReleaseScratch();
+
+    /// <summary>
+    /// Frees everything these kernels allocated for themselves: packed activations and weights, partial sums, parameter buffers. All of it is made again when a product needs it. Only when every launch issued so far has
+    /// finished. Returns the bytes freed.
+    /// </summary>
+    internal long ReleaseScratch()
     {
-        DisposeWasm();
-        _glPartials?.Dispose(); _glPartials = null;
-        foreach (var buf in _retiredGlPartials) { try { buf.Dispose(); } catch { } }
+        long freed = 0;
+        void Free<T>(ref MemoryBuffer1D<T, Stride1D.Dense>? b) where T : unmanaged { if (b == null) return; freed += b.LengthInBytes; b.Dispose(); b = null; }
+        void FreeAll<TKey, T>(Dictionary<TKey, MemoryBuffer1D<T, Stride1D.Dense>> all) where TKey : notnull where T : unmanaged { foreach (var b in all.Values) { freed += b.LengthInBytes; b.Dispose(); } all.Clear(); }
+        freed += ReleaseWasmScratch();
+        Free(ref _glPartials);
+        foreach (var b in _retiredGlPartials) { freed += b.LengthInBytes; try { b.Dispose(); } catch { } }
         _retiredGlPartials.Clear();
-        _scratchA16?.Dispose(); _scratchA16 = null;
-        _scratchW16?.Dispose(); _scratchW16 = null;
-        _repackQ8GTemp?.Dispose(); _repackQ8GTemp = null;
-        _mmvHi?.Dispose(); _mmvHi = null; _mmvLo?.Dispose(); _mmvLo = null; _mmvSums?.Dispose(); _mmvSums = null; _mmvScl?.Dispose(); _mmvScl = null;
-        _scratchA16Lo?.Dispose(); _scratchA16Lo = null;
-        _q8Qs?.Dispose(); _q8Qs = null;
-        _s8Part?.Dispose(); _s8Part = null; _f16Part?.Dispose(); _f16Part = null; _kqPart?.Dispose(); _kqPart = null;
-        _s8A?.Dispose(); _s8A = null; _s8As?.Dispose(); _s8As = null; _s8W?.Dispose(); _s8W = null; _s8Ws?.Dispose(); _s8Ws = null;
-        _q8Ds?.Dispose(); _q8Ds = null;
-        _scratchF16Out?.Dispose(); _scratchF16Out = null;
-        _scratchS16?.Dispose(); _scratchS16 = null;
-        _scratchOnes?.Dispose(); _scratchOnes = null;
-        foreach (var r in _scratchRetired) r.Dispose();
-        _scratchRetired.Clear();
-        foreach (var buf in _paramsBufs.Values) buf.Dispose();
-        _paramsBufs.Clear();
-        foreach (var buf in _rowsParams.Values) buf.Dispose();
-        _rowsParams.Clear();
-        foreach (var buf in _actQs.Values) buf.Dispose();
-        _actQs.Clear();
-        foreach (var buf in _actDs.Values) buf.Dispose();
-        _actDs.Clear();
+        Free(ref _scratchA16); Free(ref _scratchA16Lo); Free(ref _scratchW16); Free(ref _repackQ8GTemp);
+        Free(ref _mmvHi); Free(ref _mmvLo); Free(ref _mmvSums); Free(ref _mmvScl);
+        Free(ref _q8Qs); Free(ref _q8Ds); Free(ref _s8Part); Free(ref _f16Part); Free(ref _kqPart);
+        Free(ref _s8A); Free(ref _s8As); Free(ref _s8W); Free(ref _s8Ws);
+        Free(ref _scratchF16Out); Free(ref _scratchS16); Free(ref _scratchOnes);
+        FreeAll(_paramsBufs); FreeAll(_rowsParams); FreeAll(_actQs); FreeAll(_actDs);
+        return freed + ReleaseRetired();
     }
 }
