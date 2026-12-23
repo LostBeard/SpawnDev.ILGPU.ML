@@ -235,20 +235,25 @@ public abstract partial class MLTestBase
     [System.Runtime.InteropServices.DllImport("kernel32")] private static extern int VirtualFree(nint at, nuint size, uint kind);
 
     /// <summary>
-    /// A prompt in parts: the n-gram rows of all parts are read into the system's file cache from its start, at most 8 parts ahead of the one that runs, and no further once the prompt is over. The rows are
+    /// A prompt in parts: the per-layer rows (Qwen4's n-grams, Gemma 4 E's tokens) of all parts are read into the system's file cache from its start, at most 8 parts ahead of the one that runs, and no further once the prompt is over. The rows are
     /// the same. A file that ends inside the table is an error in every way of reading it, and nothing keeps the file open. Windows.
     /// </summary>
     [TestMethod(Timeout = 120000)]
     public async Task GGUFRows_OfAPrompt_AreReadAhead() => await RunPureTest(async () =>
     {
         if (!OperatingSystem.IsWindows()) throw new UnsupportedTestException("rows are read through a mapping on Windows only");
-        var (whole, _) = await LoadQwen4Tiny();
+        await RowsOfAPromptAreReadAhead((await LoadQwen4Tiny()).Gguf);
+        await RowsOfAPromptAreReadAhead(await GetHttpClient()!.GetByteArrayAsync("test-models/gemma4e-tiny.gguf"));      // a token's row is its number, no n-grams
+    });
+
+    private static async Task RowsOfAPromptAreReadAhead(byte[] whole)
+    {
         var dir = Directory.CreateTempSubdirectory("ml-gguf-ahead-").FullName; string path = Path.Combine(dir, "tiny.gguf");
         try
         {
             await System.IO.File.WriteAllBytesAsync(path, whole);
             var memory = PleEmbedSource.TryCreate(GGUFParser.Parse(whole))!;
-            var tokens = Enumerable.Range(0, 60).Select(i => i * 37 % 500).ToArray(); const int part = 4;
+            var tokens = Enumerable.Range(0, 60).Select(i => i * 37 % 250).ToArray(); const int part = 4;
             if (memory.CanReadAhead || memory.ReadAhead(tokens, 0, part) != null) throw new Exception("a model in memory has nothing to read ahead");
             long end;
             await using (var s = System.IO.File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
@@ -295,5 +300,5 @@ public abstract partial class MLTestBase
             }
         }
         finally { Directory.Delete(dir, recursive: true); }
-    });
+    }
 }

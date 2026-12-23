@@ -101,9 +101,9 @@ public sealed class PleEmbedSource
     /// Records the tokens in the position-addressed history; positions before pastLen come from it.</summary>
     public int[] Rows(ReadOnlySpan<int> tokens, int pastLen)
     {
+        Volatile.Write(ref _reached, pastLen);
         if (_direct) return tokens.ToArray();
         int end = pastLen + tokens.Length;
-        Volatile.Write(ref _reached, pastLen);
         if (end > _history.Length) Array.Resize(ref _history, Math.Max(end, _history.Length * 2));
         tokens.CopyTo(_history.AsSpan(pastLen));
         var rows = new int[tokens.Length * Heads];

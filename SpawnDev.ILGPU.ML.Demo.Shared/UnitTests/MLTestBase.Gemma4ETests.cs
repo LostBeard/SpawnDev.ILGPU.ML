@@ -1,0 +1,95 @@
+using System.Text.Json;
+using ILGPU;
+using ILGPU.Runtime;
+using SpawnDev.ILGPU.ML.GGUF;
+using SpawnDev.ILGPU.ML.Tensors;
+using SpawnDev.UnitTesting;
+
+namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
+
+public abstract partial class MLTestBase
+{
+    /// <summary>
+    /// A tiny Gemma 4 E model (E2B / E4B: the last blocks attend over the keys and values of an earlier block of their kind, and every block adds an embedding of its own) against the float64 reference
+    /// of tools/gemma4-ref/make_tiny_gemma4e.py, which agrees with llama.cpp: the logits of every position in one pass, one token at a time, after a prompt, after a reset, and for a prompt in parts.
+    /// The window is shorter than the prompt. The sharing blocks have no store of their own and do not write into the one they read.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Gemma4E_TinyModel_MatchesReference() => await RunTest(async accelerator =>
+    {
+        using var _simt = PinSimtGemm();
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        var bytes = await http.GetByteArrayAsync("test-models/gemma4e-tiny.gguf"); var expected = JsonDocument.Parse(await http.GetStringAsync("test-models/gemma4e-tiny.expected.json")).RootElement;
+        var tokens = expected.GetProperty("tokens").EnumerateArray().Select(t => (float)t.GetInt32()).ToArray(); var sources = expected.GetProperty("sources").EnumerateArray().Select(s => s.GetInt32()).ToArray();
+        var want = expected.GetProperty("logits").EnumerateArray().Select(row => row.EnumerateArray().Select(v => v.GetSingle()).ToArray()).ToArray(); int vocab = want[0].Length, T = tokens.Length;
+
+        // whose keys and values each block reads, who keeps a store, and that a sharing block only reads it
+        var model = GGUFParser.Parse(bytes); var (heads, _) = GGUFGraphBuilder.GetKvCacheGeometry(model);
+        var attention = GGUFGraphBuilder.BuildGraph(model).Graph.Nodes.Where(n => n.OpType == "FusedAttention").ToArray();
+        if (attention.Length != sources.Length) throw new Exception($"{attention.Length} attention nodes for {sources.Length} blocks");
+        for (int b = 0; b < sources.Length; b++)
+        {
+            bool shares = sources[b] != b; int source = GGUFGraphBuilder.KvSourceLayer(model, b), layer = attention[b].Attributes!["layer"].GetInt32();
+            if (source != sources[b] || layer != sources[b]) throw new Exception($"block {b} reads the keys and values of block {source} (its node says {layer}), expected {sources[b]}");
+            if (heads[b] > 0 == shares || attention[b].Attributes!.ContainsKey("kv_shared") != shares) throw new Exception($"block {b}, source {sources[b]}: {heads[b]} heads in a store of its own, marked as sharing: {attention[b].Attributes!.ContainsKey("kv_shared")}");
+        }
+
+        double worst = 0;
+        void Compare(string what, int from, ReadOnlySpan<float> got)
+        {
+            for (int i = 0; i < got.Length; i++)
+            {
+                double off = Math.Abs((double)got[i] - want[from + i / vocab][i % vocab]);
+                if (!(off < 3e-4)) throw new Exception($"{what}: position {from + i / vocab}, token {i % vocab}: {got[i]:G7}, expected {want[from + i / vocab][i % vocab]:G7}");
+                worst = Math.Max(worst, off);
+            }
+        }
+        async Task<float[]> Values(Dictionary<string, Tensor> outputs, int rows)
+        {
+            var logits = outputs.TryGetValue("logits", out var l) ? l : outputs.Values.First();
+            if (logits.ElementCount < rows * vocab) throw new Exception($"{logits.ElementCount} logits, {rows} rows of {vocab} expected");
+            using var read = accelerator.Allocate1D<float>(rows * vocab);
+            await read.View.CopyFromAsync(logits.Data.SubView(0, rows * vocab)); await accelerator.SynchronizeAsync();
+            return await read.CopyToHostAsync<float>(0, rows * vocab);
+        }
+
+        using (var session = InferenceSession.CreateFromGGUF(accelerator, bytes))
+        {
+            using (var ids = accelerator.Allocate1D(tokens))
+                Compare("one pass", 0, await Values(await session.RunAsync(new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(ids.View, new[] { 1, T }, "input_ids") }), T));
+            using var kv = Qwen4KvCache(accelerator, bytes, 64);
+            session.EnableGGUFDecode(kv);
+            try
+            {
+                foreach (var (what, prompt) in new[] { ("token by token", 1), ("a prompt of 9, then single tokens", 9), ("again after a reset", 4) })
+                {
+                    session.ResetGGUFDecode();
+                    Compare(what, 0, await Qwen4DecodeStep(accelerator, session, tokens[..prompt], vocab));
+                    for (int pos = prompt; pos < T; pos++) Compare(what, pos, await Qwen4DecodeStep(accelerator, session, new[] { tokens[pos] }, vocab));
+                }
+            }
+            finally { session.DisableGGUFDecode(); }
+        }
+
+        // from a stream, only the last position's logits, the prompt in parts: the per-layer embeddings of later parts are read ahead
+        using var stream = new MemoryStream(bytes);
+        using var streamed = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, lastPositionLogits: true);
+        using var store = Qwen4KvCache(accelerator, bytes, 64);
+        streamed.EnableGGUFDecode(store);
+        try
+        {
+            const int Prompt = 16;
+            foreach (int part in new[] { int.MaxValue, 7, 1 })
+            {
+                streamed.ResetGGUFDecode(); streamed.PromptChunk = part;
+                foreach (var (from, to) in new[] { (0, Prompt), (Prompt, Prompt + 1), (Prompt + 1, T) })
+                {
+                    using var ids = accelerator.Allocate1D(tokens[from..to]);
+                    Compare($"prompt in parts of {part}", to - 1, await Values(await streamed.RunDecodeStepAsync(new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(ids.View, new[] { 1, to - from }, "input_ids") }), 1));
+                }
+            }
+        }
+        finally { streamed.DisableGGUFDecode(); }
+        Console.WriteLine($"[Gemma 4 E] {accelerator.AcceleratorType}: 1 pass, 3 decodes and 3 prompts in parts over {T} positions, largest error of a logit {worst:E1}");
+    });
+}

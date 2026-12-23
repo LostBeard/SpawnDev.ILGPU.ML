@@ -528,8 +528,7 @@ public static partial class GGUFGraphBuilder
                 // layer index: lets the incremental-decode KV-cache (GGUFDecodeKVCache) associate this
                 // FusedAttention node with its per-layer K/V buffer. Unused in the default full-recompute
                 // forward; read only in decode mode. See Plans/gemma4-kvcache-decode-plan-2026-06-12.md.
-                // A KV-sharing block names its SOURCE block: in decode it reads the source's store (and re-writes the
-                // same K/V at the same position, which is redundant but harmless).
+                // A KV-sharing block names its SOURCE block: in decode it reads the source's store, which that block has written already in this step ("kv_shared").
                 ["layer"] = MLJson.ToElement((long)kvSource),
                 // seq_major_out: FusedAttention writes its output directly in seq-major [1,seq,heads,hd] layout
                 // (kernel p[11]) so we can DROP the post-attention Transpose[0,2,1,3] below — the merged Reshape
@@ -544,6 +543,7 @@ public static partial class GGUFGraphBuilder
                 // FusedAttention reads K/V seq-major (p[13]: kvHead offset hd, per-token stride kvHeads*hd).
                 ["seq_major_kv"] = MLJson.ToElement(1L),
             };
+            if (sharesKv) faAttrs["kv_shared"] = MLJson.ToElement(1L);
             if (gemmaAttn)
             {
                 // gemma4 folds the 1/sqrt(head_dim) into its QK-norm → attention scale 1.0. gemma2/3 instead
@@ -765,7 +765,7 @@ public static partial class GGUFGraphBuilder
                         ["steps"] = MLJson.ToElement(new long[] { 1 }),
                     });
                 AddLinear(graph, model, weights, $"{pfx}.inp_gate", layerOut, pleGate, quantizedBytes, transposeOnUpload, lowPBytes);
-                AddNode(graph, "Gelu", new[] { pleGate }, new[] { pleGelu });
+                AddNode(graph, "Gelu", new[] { pleGate }, new[] { pleGelu }, Attrs("approximate", "tanh"));      // as the feed-forward gate
                 AddNode(graph, "Mul", new[] { pleGelu, pleSlice }, new[] { pleMul });
                 AddLinear(graph, model, weights, $"{pfx}.proj", pleMul, pleProj, quantizedBytes, transposeOnUpload, lowPBytes);
                 AddNorm(graph, model, weights, $"{pfx}.post_norm", pleProj, pleNorm, embedDim, useRMSNorm: true);

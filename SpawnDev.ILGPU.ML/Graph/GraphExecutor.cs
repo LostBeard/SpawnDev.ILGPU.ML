@@ -5344,7 +5344,9 @@ public class GraphExecutor : IDisposable
                     // Write this step's K/V into the per-layer store (CopyFromAsync orders the copy against the
                     // producing kernel on the Wasm worker pool — a sync CopyFrom of a node OUTPUT silently races
                     // there; the await completes it before the attention kernel below reads the store).
-                    await DecodeKVCache.WriteAsync(dLayer, nodeInputs[1]!.Data, nodeInputs[2]!.Data, DecodePastLen, dSeqQ).ConfigureAwait(false);
+                    // A block that shares another block's K/V (Gemma 4 E2B / E4B: "layer" names the source) finds them in the store.
+                    if (!node.Attributes.ContainsKey("kv_shared"))
+                        await DecodeKVCache.WriteAsync(dLayer, nodeInputs[1]!.Data, nodeInputs[2]!.Data, DecodePastLen, dSeqQ).ConfigureAwait(false);
                     // Feed FusedAttention the [kvHeads, maxSeq, hd] store DIRECTLY in its native type (bf16/f32),
                     // read maxSeq-strided — NO per-token repack + bf16→f32-widen of the whole history (that was
                     // O(history) memory-bandwidth per token). kv_seq_len = the LIVE length (the store is padded).
