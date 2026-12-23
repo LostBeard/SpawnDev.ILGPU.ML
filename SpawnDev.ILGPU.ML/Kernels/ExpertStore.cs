@@ -430,7 +430,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         try { foreach (var p in _poolParts) pool.Add(_acc.Allocate1D<byte>(p.Slots * p.SlotBytes)); }
         catch { foreach (var b in pool) b.Dispose(); throw; }
         _pool = pool.ToArray();
-        _policy = new ExpertSlotPolicy(Experts, _partOf, _poolParts.Select(p => p.Slots).ToArray(), _halfLife);
+        _policy = new ExpertSlotPolicy(Experts, _partOf, _poolParts.Select(p => p.Slots).ToArray(), _halfLife, SlowCount.HalfLife, SlowCount.Weight);
         _atOnce = minSlots;
         // page-locked and pageable blocks in one store: the latter cost about twice as much to bring back (RTX 2060: 220 against 440 us)
         if (PageLockedBytes > 0) for (int b = 0; b < Blocks; b++) if (_host[b].Lock == null && _host[b].ExpertBytes > 0) _policy.SetDearness(b, 1);
@@ -779,6 +779,48 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         if (slot < 0) throw new InvalidOperationException($"'{tensorName}': expert {expert} is not on the device (EnsureResident comes first)");
         int p = _partOf[part.Block];
         return (slot - _firstSlot[p]) * _poolParts[p].SlotBytes + part.Offset;
+    }
+
+    // ---- what earlier conversations used ----
+
+    /// <summary>A/B: the slow count's half-life in tokens and its weight (env GGUF_MOE_SLOW=256:1; :0 = the fast count alone).</summary>
+    internal static (double HalfLife, double Weight) SlowCount = Environment.GetEnvironmentVariable("GGUF_MOE_SLOW")?.Split(':') is { Length: 2 } s
+        ? (double.Parse(s[0], System.Globalization.CultureInfo.InvariantCulture), double.Parse(s[1], System.Globalization.CultureInfo.InvariantCulture)) : (ExpertSlotPolicy.SlowHalfLife, ExpertSlotPolicy.SlowWeight);
+
+    private const uint UseMark = 0x31455355;          // "USE1"
+    /// <summary>Which experts the conversations so far used, for <see cref="LoadUse"/> at the next visit: 4 bytes an expert and a head of 12.</summary>
+    internal byte[] SaveUse()
+    {
+        var counts = (_policy ?? throw new InvalidOperationException("the store is not open")).SlowCounts(); var bytes = new byte[12 + 4 * counts.Length];
+        BitConverter.TryWriteBytes(bytes, UseMark); BitConverter.TryWriteBytes(bytes.AsSpan(4), Blocks); BitConverter.TryWriteBytes(bytes.AsSpan(8), Experts);
+        Buffer.BlockCopy(counts, 0, bytes, 12, 4 * counts.Length); return bytes;
+    }
+
+    /// <summary>Takes what <see cref="SaveUse"/> gave; false when it is something else, or from a model with other experts: then nothing changes.</summary>
+    internal bool LoadUse(ReadOnlySpan<byte> bytes)
+    {
+        var policy = _policy ?? throw new InvalidOperationException("the store is not open");
+        if (bytes.Length != 12 + 4L * Blocks * Experts || BitConverter.ToUInt32(bytes) != UseMark || BitConverter.ToInt32(bytes[4..]) != Blocks || BitConverter.ToInt32(bytes[8..]) != Experts) return false;
+        policy.AddSlowCounts(System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(bytes[12..])); return true;
+    }
+
+    /// <summary>
+    /// Brings experts that were used before (<see cref="LoadUse"/>, or evicted since) into the slots that are still free, the most used first, until none is free or <paramref name="ct"/> says stop: for the time a user is typing.
+    /// The store takes no other call meanwhile: cancel, and wait for the task. Returns how many it brought.
+    /// </summary>
+    internal async Task<int> BringUsedAsync(CancellationToken ct = default)
+    {
+        var policy = _policy ?? throw new InvalidOperationException("the store is not open"); ObjectDisposedException.ThrowIf(_disposed, this);
+        AbandonOpenStep(); int brought = 0; if (_slots.Length < 1) { _slots = new int[1]; _missed = new bool[1]; }
+        foreach (int key in policy.MostUsedAbsent())
+        {
+            if (ct.IsCancellationRequested) break;
+            int block = key / Experts, expert = key % Experts; if (_host[block].ExpertBytes == 0 || !policy.TryTakeFree(block, expert, out int slot)) continue;      // this block's part is full, another may not be
+            if (_file != null) { _slots[0] = slot; _missed[0] = true; await ReadMissingAsync(block, new[] { expert }, 0, 1).ConfigureAwait(false); }       // forgets it when reading fails
+            else try { Upload(null, _host[block], expert, slot, 0, _host[block].ExpertBytes); } catch { policy.Forget(block, expert); throw; }
+            brought++;
+        }
+        return brought;
     }
 
     /// <summary>Whether this expert has a slot now.</summary>

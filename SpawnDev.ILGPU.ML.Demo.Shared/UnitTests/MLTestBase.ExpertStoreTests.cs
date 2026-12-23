@@ -93,10 +93,11 @@ public abstract partial class MLTestBase
     private sealed class LateRangesStream(byte[] file) : MemoryStream(file, writable: false), IRangeReadStream
     {
         public int Calls, FailAt = -1, ClosedFrom = int.MaxValue;
+        public Action<int>? OnCall;
         public Task<Uint8Array?> ReadRangesAsync(long[] offsets, int count, CancellationToken cancellationToken = default) => ReadRangesAsync(offsets, Array.ConvertAll(offsets, _ => count), cancellationToken);
         public async Task<Uint8Array?> ReadRangesAsync(long[] offsets, int[] counts, CancellationToken cancellationToken = default)
         {
-            int call = ++Calls;
+            int call = ++Calls; OnCall?.Invoke(call);
             await Task.Delay(call * 7 % 5, cancellationToken);
             if (call == FailAt) throw new IOException("the test's file cannot be read now");
             if (call >= ClosedFrom || !OperatingSystem.IsBrowser()) return null;
