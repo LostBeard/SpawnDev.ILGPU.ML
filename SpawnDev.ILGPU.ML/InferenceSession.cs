@@ -2628,7 +2628,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     /// (byte[]); the only difference is the quantized upload path.
     /// </summary>
     /// <param name="expertCacheBytes">Mixture-of-experts models: the device memory for the routed experts. Null = all of them on the device when the model
-    /// fits its free memory, otherwise a pool in what is left (desktop CUDA and AMD OpenCL report free memory; elsewhere only with
+    /// fits its free memory, otherwise a pool in what is left (desktop CUDA and AMD OpenCL report free memory; in a browser with WebGPU it is measured, <see cref="DeviceRoom"/>; elsewhere only with
     /// <see cref="Accelerator.DeviceMemoryBudgetBytes"/>). A size = a pool of that size. 0 = always all on the device. With a pool every expert also stays in
     /// host memory, and the ones a token needs are uploaded when they are missing. The output is the same either way.</param>
     /// <param name="lastPositionLogits">True: the logits output has one row, the last position's (all that sampling reads; every position's logits are
@@ -2757,6 +2757,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         int _wlTotal = cpuWeightsAll.Count, _wlLastPct = -1;
         // with the MTP block: its own K/V store, and the trunk's residual of the parts of a prompt that run together
         long besides = !withMtp ? 0 : MtpBlock.DeviceBytes(ggufModel, contextTokens, kvPrecision);
+        if (expertCacheBytes == null) await DeviceRoom.LimitAsync(accelerator, Kernels.ExpertStore.NeedOf(accelerator, loadedGraph, ggufModel, contextTokens, kvPrecision, besides), ct).ConfigureAwait(false);      // in a browser: how much is there?
         experts = Kernels.ExpertStore.ForModel(accelerator, loadedGraph, ggufModel, quantizedWeightsTyped, expertCacheBytes, contextTokens, kvPrecision, besides);
 
         foreach (var (name, data) in cpuWeightsAll)
