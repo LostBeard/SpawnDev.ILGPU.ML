@@ -75,3 +75,27 @@ Decided (Tuvok, 2026-12-23): uploads through a ring of mapped buffers; the pool 
 2. Overlapping calls and arrays that stay as they are: DONE, `OpfsModelCache_RangeReads_OverlapAndStayAsTheyAre` (WebGPU and Wasm lanes).
 3. The full model through OpenCL: RUNS on the RTX 2060 (2026-12-23), UD-Q4_K_XL, 180 of 183 of llama.cpp's tokens and 173 of 174 where its lead is 0.5 or more, the same as CUDA. With a pool of 3,000 MB (NVIDIA's OpenCL takes 3.2 GB at
    most in one buffer) 83 to 97 ms a token, CUDA with the same pool 57 to 64. The RX 590's PC has 16 GB of RAM: the full model cannot run there.
+
+## Rehearsal on the AI Chat page, and what the questions cost (Lore, 2026-12-23)
+
+The two-layer Qwen4 file (`qwen4-L03-mtp.gguf`, 2.4 GB) runs on `/ai-chat` in Chrome on the RTX 2060: cached in OPFS, loaded in 29.4 s the first time and 7.5 s from storage, two answers, no lost device, 2.0 GB of the card.
+A model named in the page's address is offered as one more choice (`?here=1&repo=...&file=...&experts=<MB>`; `tools/serve-demo.mjs <wwwroot> 5071 <models folder>`, `tools/drive-ai-chat-address.js`), so the full model needs no page work.
+
+- 178 to 181 ms a token for TWO layers: 92 dispatches, 9 submits, 4 waits for the card. The card works about 30 ms of it (maps 26, submitted work 32, partly the same time); the rest is the step put together
+  in .NET, interpreted. Forty layers cannot run directly: the step has to be recorded.
+- A question to the card (submit, copy 80 bytes, mapAsync) costs 2.7 ms in Chrome, whatever the work: 40 one after another 108 ms, 143 with one expert uploaded after each, all 40 answers read at once 2.7
+  (`tools/browser-probes/roundtrip_probe.js`; the same in a worker and with a visible window; empty submits while waiting make it 4 times slower). The router's choices are read back once a block today: 108 ms a token is
+  the floor, about 9 tokens a second, however fast the card is.
+- Proposal: the card runs ahead. It keeps a table of slots (block, expert -> slot, 10,240 ints, written with each upload), the router looks its experts up there, and a missing one stops everything behind it. The page reads once
+  a token which experts were chosen and where it stopped, uploads, and goes on from that block. Questions a token = 1 + blocks with a miss (`tools/qwen4exp-ref/pool_questions_sim.py`, 2,000 tokens of C# text, the
+  first 300 left out, pool in parts):
+
+  | pool | UD-Q2_K_XL: misses in blocks | waiting | UD-Q4_K_XL: misses in blocks | waiting |
+  |---|---|---|---|---|
+  | 4 GB | 39.1 in 23.1 | 65 ms | 74.9 in 32.0 | 89 ms |
+  | 6 GB | 17.4 in 12.9 | 38 | 44.8 in 24.8 | 70 |
+  | 8 GB | 6.5 in 5.6 | 18 | 27.2 in 18.1 | 51 |
+  | 10 GB | 1.9 in 1.7 | 7 | 16.6 in 12.4 | 36 |
+
+- It fits the recorded step: with the lookup on the card nothing in a step depends on the host, so all 40 blocks are one plan. To stop, the replay can use dispatchWorkgroupsIndirect: a small pass behind each router sets the
+  counts of everything behind it to 0 when an expert is missing. No kernel has to know about it. Not built, not measured.
