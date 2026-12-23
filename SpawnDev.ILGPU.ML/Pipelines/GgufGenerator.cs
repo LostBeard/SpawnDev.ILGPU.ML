@@ -337,6 +337,8 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
 
     /// <summary>A mixture of experts in the browser: how often its recorded steps stopped for an expert that was not on the device, and how many steps that were. Null without such a recording.</summary>
     public (long Stops, long Steps)? ExpertStops => _decodeCapture is { } c && c.Stopped.Steps > 0 ? c.Stopped : null;
+    /// <inheritdoc cref="WebGPUDecodeCapture.MadeInMs"/>
+    public (double All, double Twins)? RecordingMs => _decodeCapture?.MadeInMs;
     /// <summary>
     /// WebGPU decode capture/replay, on by default there since 2026-12-23 (as in the batch decoder; it was opt-in, and a caller
     /// who did not know the switch decoded several times slower): the first single-token decode step captures the decode
