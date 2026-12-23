@@ -210,9 +210,10 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
     /// gemma4's &lt;|channel&gt;thought block — split on the channel markers for the final answer only).
     /// <paramref name="onToken"/> streams (tokenCount, textSoFar) per token. Greedy decode.
     /// </summary>
+    /// <param name="systemPrompt">Optional system text (the system turn, after the thinking toggle).</param>
     public async Task<string> GenerateAsync(string prompt,
         IReadOnlyList<ImageInput>? images = null, IReadOnlyList<float[]>? audio = null,
-        int maxNewTokens = 256, bool thinking = true, Func<int, string, Task>? onToken = null)
+        int maxNewTokens = 256, bool thinking = true, Func<int, string, Task>? onToken = null, string? systemPrompt = null)
     {
         _session.ResetGGUFDecode();
         var (imageBlocks, audioBlocks) = await ProjectMediaAsync(images, audio);
@@ -221,7 +222,8 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
             // Full single-turn gemma4 chat template (BOS + system + user[+media] + model), media spliced RAW.
             var rows = new List<EmbRow>();
             if (_bos >= 0) await CtrlAsync(rows, _bos);
-            await CtrlAsync(rows, _turnO); await TextAsync(rows, "system\n"); if (thinking && _think >= 0) await CtrlAsync(rows, _think); await TextAsync(rows, "\n"); await CtrlAsync(rows, _turnC); await TextAsync(rows, "\n");
+            await SystemTurnAsync(rows, thinking, systemPrompt);
+            // await CtrlAsync(rows, _turnO); await TextAsync(rows, "system\n"); if (thinking && _think >= 0) await CtrlAsync(rows, _think); await TextAsync(rows, "\n"); await CtrlAsync(rows, _turnC); await TextAsync(rows, "\n");   // before 2026-12-23
             await CtrlAsync(rows, _turnO); await TextAsync(rows, "user\n");
             await AppendMediaAsync(rows, imageBlocks, audioBlocks);
             await TextAsync(rows, prompt); await CtrlAsync(rows, _turnC); await TextAsync(rows, "\n");
@@ -234,7 +236,22 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
     /// <summary>Start a multi-turn chat. The KV cache is reused ACROSS turns (only each new turn is
     /// prefilled — O(new tokens), not O(whole conversation)), so it stays coherent like llama.cpp/ollama
     /// chat. One chat at a time per pipeline (single KV cache); starting a new chat resets the cache.</summary>
-    public Gemma4Chat StartChat(bool thinking = true) => new Gemma4Chat(this, thinking);
+    /// <param name="systemPrompt">Optional system text, sent once in the first turn's system block.</param>
+    public Gemma4Chat StartChat(bool thinking = true, string? systemPrompt = null) => new Gemma4Chat(this, thinking, systemPrompt);
+
+    /// <summary>The system turn, as gemma4's own chat template (and ChatTemplates' text path) emits it: only when it carries
+    /// something — the <c>&lt;|think|&gt;</c> toggle and/or a system prompt. With thinking off and no system prompt there is NO
+    /// system turn. (Until 2026-12-23 an EMPTY system turn was always emitted: off-template, and the 12B then reasoned at
+    /// length in its thought channel on audio turns instead of emitting the empty thought block thinking-off models give.)</summary>
+    private async Task SystemTurnAsync(List<EmbRow> rows, bool thinking, string? systemPrompt)
+    {
+        bool think = thinking && _think >= 0, sys = !string.IsNullOrWhiteSpace(systemPrompt);
+        if (!think && !sys) return;
+        await CtrlAsync(rows, _turnO); await TextAsync(rows, "system\n");
+        if (think) await CtrlAsync(rows, _think);
+        if (sys) await TextAsync(rows, systemPrompt!.Trim());
+        await TextAsync(rows, "\n"); await CtrlAsync(rows, _turnC); await TextAsync(rows, "\n");
+    }
 
     internal void ResetForChat() => _session.ResetGGUFDecode();
 
@@ -252,7 +269,8 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
             if (chat.Turn == 0)
             {
                 if (_bos >= 0) await CtrlAsync(rows, _bos);
-                await CtrlAsync(rows, _turnO); await TextAsync(rows, "system\n"); if (chat.Thinking && _think >= 0) await CtrlAsync(rows, _think); await TextAsync(rows, "\n"); await CtrlAsync(rows, _turnC); await TextAsync(rows, "\n");
+                await SystemTurnAsync(rows, chat.Thinking, chat.SystemPrompt);
+                // await CtrlAsync(rows, _turnO); await TextAsync(rows, "system\n"); if (chat.Thinking && _think >= 0) await CtrlAsync(rows, _think); await TextAsync(rows, "\n"); await CtrlAsync(rows, _turnC); await TextAsync(rows, "\n");   // before 2026-12-23
             }
             else
             {
@@ -409,10 +427,11 @@ public sealed class Gemma4Chat
 {
     private readonly Gemma4MultimodalPipeline _pipe;
 
-    internal Gemma4Chat(Gemma4MultimodalPipeline pipe, bool thinking)
+    internal Gemma4Chat(Gemma4MultimodalPipeline pipe, bool thinking, string? systemPrompt = null)
     {
         _pipe = pipe;
         Thinking = thinking;
+        SystemPrompt = systemPrompt;
         _pipe.ResetForChat();   // fresh KV cache for this conversation
     }
 
@@ -421,6 +440,9 @@ public sealed class Gemma4Chat
 
     /// <summary>Whether the system turn requests gemma4's thinking channel (set at construction).</summary>
     public bool Thinking { get; }
+
+    /// <summary>The system text sent in the first turn's system block (null = none).</summary>
+    public string? SystemPrompt { get; }
 
     /// <summary>Send one user message (+ optional images / 16 kHz mono audio) and get the model's reply.
     /// <paramref name="onToken"/> streams (tokenCount, textSoFar) as it generates.</summary>
