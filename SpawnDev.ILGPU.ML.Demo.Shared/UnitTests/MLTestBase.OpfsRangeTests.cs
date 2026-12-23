@@ -96,14 +96,15 @@ public abstract partial class MLTestBase
     public async Task OpfsRange_ExpertReads_Benchmark() => await RunTest(async accelerator =>
     {
         if (accelerator.AcceleratorType != AcceleratorType.WebGPU) throw new UnsupportedTestException("one browser lane is enough: no kernels");
-        const int Count = 471_040, Files = 4; const long Part = 128L << 20; using var cache = await RangeTestCache("ilgpu-ml-test-ranges-experts", Part); var rnd = new Random(9); var line = new List<string>();
+        const int Count = 471_040, Files = 24; const long Part = 16L << 20;      // more files than the reader has workers, as a model has: then a file belongs to one worker
+        using var cache = await RangeTestCache("ilgpu-ml-test-ranges-experts", Part); var rnd = new Random(9); var line = new List<string>();
         try
         {
             await cache.PutAsync("experts", new PlaceStream(Files * Part)); await using var stream = await cache.OpenCachedAsync("experts") ?? throw new Exception("the entry is not there"); var ranges = (IRangeReadStream)stream;
             long[] Places(int n, int files) => Enumerable.Range(0, n).Select(i => i % files * Part + rnd.Next((int)(Part - Count))).ToArray();
             async Task<double> Time(Func<Task> read) { var ms = new List<double>(); for (int r = 0; r < 13; r++) { var t = System.Diagnostics.Stopwatch.StartNew(); await read(); ms.Add(t.Elapsed.TotalMilliseconds); } return ms.Skip(2).Order().ElementAt(5); }
             async Task Read(long[] at) { using var got = await ranges.ReadRangesAsync(at, Count) ?? throw new Exception("no ranges"); if (got.Length != at.Length * Count) throw new Exception($"{got.Length} bytes"); }
-            foreach (int n in new[] { 1, 5, 8, 40 }) line.Add($"{n} ranges in one file {await Time(() => Read(Places(n, 1))):F1} ms, over {Files} files {await Time(() => Read(Places(n, Files))):F1}");
+            foreach (int n in new[] { 1, 5, 8, 40 }) line.Add($"{n} ranges in one file {await Time(() => Read(Places(n, 1))):F1} ms, over 8 files {await Time(() => Read(Places(n, 8))):F1}");
             foreach (int calls in new[] { 1, 2, 4 }) line.Add($"{calls} calls of 5 at once, a file each {await Time(() => Task.WhenAll(Enumerable.Range(0, calls).Select(c => Read(Places(5, 1).Select(o => o + c * Part).ToArray())))):F1} ms");
             Console.WriteLine($"[expert reads] {Count} bytes a range: {string.Join("; ", line)}");
         }

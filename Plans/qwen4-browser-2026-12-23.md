@@ -34,25 +34,42 @@ Uploads from an array in the tab, median of 20 (`upload_probe.js`): how long the
 
 Pools of 2, 4, 6 and 8 GB in buffers of 1,984 MB, filled completely: a shader reads all of them at 104 to 118 GB/s, so they stay on the card; one upload still takes 1.0 to 1.1 ms.
 
-Experts a token has to fetch once the pool is full, from the full model's recorded choices (`tools/qwen4exp-ref/pool_sim.py`, 6,040 tokens of one text, the first 1,000 not counted; where the text changes 15 to 40 % more):
+Experts a token has to fetch once the pool is full, from the full model's recorded choices (`tools/qwen4exp-ref/pool_parts_sim.py`, exact expert sizes; 6,040 tokens of one text, the first 1,000 not counted; where the text
+changes 15 to 40 % more). Today every slot is as large as the largest expert of the model; the layout Tuvok builds has a part for each expert size, none over 1,984 MB, and every block brings the same number of slots:
 
-| pool | 2 GB | 3 GB | 4 GB | 6 GB | 8 GB |
-|---|---|---|---|---|---|
-| UD-Q4_K_XL, 2.2 MB an expert | 149 | 115 | 90 | 56 | 35 |
-| UD-Q2_K_XL, 1.37 MB | 109 | 74 | 51 | 24 | 11 |
+| pool | 4 GB | 6 GB | 8 GB |
+|---|---|---|---|
+| UD-Q2_K_XL, today, with the block that drafts need | 67.6 | 36.6 | 20.1 |
+| UD-Q2_K_XL, today, without it | 46.6 | 21.3 | 8.6 |
+| UD-Q2_K_XL, in parts, with / without it | 45.7 / 43.3 | 20.7 / 19.0 | 8.1 / 7.0 |
+| UD-Q4_K_XL, today | 90.2 | 56.0 | 34.9 |
+| UD-Q4_K_XL, in parts, with / without it | 84.3 / 82.0 | 50.7 / 48.8 | 30.8 / 29.3 |
+
+One pool in which every expert takes just its own size would be no better than the parts (43.0 / 18.8 / 6.9 for UD-Q2_K_XL).
 
 webml-community/Qwen4-WebGPU (UD-Q2_K_XL) on this PC, twice: it loads (965 s with the download, 190 s from storage), fills the card to 11.4 to 11.95 of 12.3 GB, and loses its GPU device at the first generation. No answer, no speed.
 The reason is not in its messages.
 
 What follows:
 1. No cache in JS memory at first: Windows keeps the file in RAM outside the tab, and reading it there is no slower. It needs that RAM free: 13.7 GB for Q2_K_XL's experts.
-2. The pool's size counts most. Uploads through the ring, calculated for Q2_K_XL: about 37 ms a token with 4 GB, 17 with 6, 8 with 8. The rest of that model is 2.4 GB, so 12 GB is tight: room for a generation has to stay free.
+2. The pool's size counts most. Uploads through the ring (0.72 ms an expert of 1.375 MB), calculated for UD-Q2_K_XL in parts without drafts: about 31 ms a token with 4 GB, 14 with 6, 5 with 8. The rest of that model is
+   2.4 GB, so 12 GB is tight: room for a generation has to stay free.
 3. A miss that comes from the SSD costs about 5.5 ms: a PC with little RAM needs reading ahead.
 
 Decided (Tuvok, 2026-12-23): uploads through a ring of mapped buffers; the pool in buffers of up to 1,984 MB, each expert whole in one; as large a pool as the card allows.
 
 ## Lore's steps
 
-1. `ReadRangesAsync` itself with ranges of this size, on a file in 134 MB parts: a part belongs to one worker today, so a block's experts are read at the one-worker speed. Spread them if that holds.
-2. Overlapping calls and arrays that stay as they are: tests.
-3. The full model through OpenCL on the RTX 2060, then on the RX 590 if that PC has the RAM.
+1. `ReadRangesAsync` with ranges of this size: MEASURED, files in the system's cache, 8 workers. Through the library (`OpfsRange_ExpertReads_Benchmark`, 24 files, so that each belongs to one worker as with a real model), in one file / over eight: 5 ranges 1.8 / 2.0 ms, 40 ranges 12.9 / 12.3; 1 calls of 5 at once 1.8, 2 calls of 5 at once 4.5, 4 calls of 5 at once 7.6 ms. The first worker
+   collects the others' bytes and copies them; a part file belongs to one worker when there are more files than workers. In plain JS (`shared_read_probe.js`), ms a call:
+
+   | | as the reader does it | all workers write into one SharedArrayBuffer |
+   |---|---|---|
+   | 5 ranges in 8 files / in one | 1.8 / 7.0 | 0.54 / 0.57 |
+   | 40 ranges in 8 files / in one | 11.7 / 21.8 | 3.8 / 3.7 |
+
+   Agreed with Data (SpawnJS is Data's): an overload that gives shared memory on request, branch `lore/shared-range-reads` of SpawnJS, waiting for review. Through
+   `ReadRangesAsync` itself, before / shared: 40 ranges 11.3 to 13.6 / 4.7 to 5.4 ms, 5 ranges 1.9 / 1.4: a call costs about 0.7 ms by itself, so ranges of several blocks in one call pay.
+2. Overlapping calls and arrays that stay as they are: DONE, `OpfsModelCache_RangeReads_OverlapAndStayAsTheyAre` (WebGPU and Wasm lanes).
+3. The full model through OpenCL: RUNS on the RTX 2060 (2026-12-23), UD-Q4_K_XL, 180 of 183 of llama.cpp's tokens and 173 of 174 where its lead is 0.5 or more, the same as CUDA. With a pool of 3,000 MB (NVIDIA's OpenCL takes 3.2 GB at
+   most in one buffer) 83 to 97 ms a token, CUDA with the same pool 57 to 64. The RX 590's PC has 16 GB of RAM: the full model cannot run there.
