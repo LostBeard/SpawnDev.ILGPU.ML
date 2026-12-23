@@ -76,6 +76,21 @@ Decided (Tuvok, 2026-12-23): uploads through a ring of mapped buffers; the pool 
 3. The full model through OpenCL: RUNS on the RTX 2060 (2026-12-23), UD-Q4_K_XL, 180 of 183 of llama.cpp's tokens and 173 of 174 where its lead is 0.5 or more, the same as CUDA. With a pool of 3,000 MB (NVIDIA's OpenCL takes 3.2 GB at
    most in one buffer) 83 to 97 ms a token, CUDA with the same pool 57 to 64. The RX 590's PC has 16 GB of RAM: the full model cannot run there.
 
+## Shared memory for the expert reads (2026-12-23, branch lore/shared-reads)
+
+SpawnJS 3.0.18-local.1 (Data's feed) reads ranges into a SharedArrayBuffer. OpfsEntryStream and OpfsRangeGroup ask for it; the bytes stay a Uint8Array. Both ways in one run, twice alternating, RTX 2060 PC (NV1080), Chrome 159, median of 11:
+
+| | arrays put together | shared memory |
+|---|---|---|
+| a token: 40 blocks, 60 experts of three tensors, one call a block | 73.4, 79.8 ms | 48.9, 48.4 ms |
+| the same, three calls a block | 85.3, 82.5 | 65.7, 68.3 |
+| 40 ranges of 0.45 MB in one call | 12.1, 12.5 | 5.4, 5.5 |
+| 5 ranges | 1.8 to 3.8 | 1.4, 1.4 |
+
+- Needs a page with shared memory (cross-origin isolated); elsewhere the old way runs by itself. A Blob, a TextDecoder and crypto.subtle refuse such an array; WebGPU's writeBuffer and set() into a mapped staging buffer take it (tools/browser-probes/shared_upload_probe.js, Chrome 159: every byte right).
+- The tests check that the bytes ARE in shared memory where they can be (red-checked with one call left on the old way).
+- Merged the same day: SpawnJS 3.0.18 is on nuget.org.
+
 ## Rehearsal on the AI Chat page, and what the questions cost (Lore, 2026-12-23)
 
 The two-layer Qwen4 file (`qwen4-L03-mtp.gguf`, 2.4 GB) runs on `/ai-chat` in Chrome on the RTX 2060: cached in OPFS, loaded in 29.4 s the first time and 7.5 s from storage, two answers, no lost device, 2.0 GB of the card.
@@ -109,6 +124,10 @@ Split with Tuvok: he builds the table of slots, the router on the card and the e
   buffer (no kernel comes nearer to the limit of storage buffers); copies and clears, which cannot stop, become small programs with the same check. The step goes on from the router that stopped it.
 - Test (`stoppable_plan_test.js`): 36 random steps with 126 stops, programs, copies, clears and patched copies: every byte as in a step that ran straight through. Fails when the check is missing in the copies or in the programs, or
   when a patched offset does not reach the copy.
+- With real kernels (`WebGPUDecodeCapture_StopsAndGoesOn_MatchesRunning`: a tiny Qwen3.5 and a tiny LFM2, points of the test's own that stop every replay 3 to 5 times): difference 0 to running every step, 126 and 77 stops;
+  without the check in the kernels 1,510 at a largest logit of 14,800.
+- The twins of the two-layer Qwen4 file's kernels: 51 different ones (2.0 MB of WGSL) in 3.1 s on a first visit, 64 (3.2 MB) in 2.3 s on a second, built at once with createComputePipelineAsync; none refused.
+- Decided with Data: he puts it into ILGPU 5.4.97, twins as a second pipeline, built while the page answers the ordinary way.
 - Needs from ILGPU: each pipeline's WGSL and each bind group's entries kept (`keepSources`, before the kernels are built), the router dispatches marked in the recording, a call that replays from an entry.
 - Open: Qwen4's PLE says DispatchDependsOnData too (its rows depend on the token alone, so they can be read before the step and written like the token id).
 
