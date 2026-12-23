@@ -180,6 +180,47 @@ public static class GGUFGraphBuilder
             }
         }
 
+        // ── gemma4 E-models (E2B/E4B): per-layer embeddings (PLE). Ported from llama.cpp src/models/gemma4.cpp
+        //    (build_inp_per_layer + project_per_layer_inputs), as HF get_per_layer_inputs / project_per_layer_inputs:
+        //      tok  = per_layer_token_embd[id] * sqrt(P)                          [seq, L*P]   (host lookup, PLEEmbed)
+        //      proj = RMSNorm_P(inpL_scaled @ per_layer_model_proj / sqrt(n_embd)) * per_layer_proj_norm
+        //      ple  = (proj + tok) / sqrt(2)                                      layer il reads columns [il*P, (il+1)*P)
+        //    llama.cpp folds the 1/sqrt(n_embd) into the norm eps and the 1/sqrt(2) into the norm weight / tok scale;
+        //    the explicit scales here are the same maths. Each block then adds (after residual 2, before
+        //    layer_output_scale): post_norm(proj(gelu(inp_gate(x)) * ple_il)). ──
+        string? gemmaPle = null;
+        int plePerLayer = 0;
+        if (!isHC && arch.StartsWith("gemma4", StringComparison.Ordinal)
+            && FindTensor(model, "per_layer_token_embd.weight") != null)
+        {
+            if (acceptInputsEmbeds)
+                throw new NotSupportedException("gemma4 E-model per-layer embeddings need the token ids; the inputs_embeds entry is not supported yet.");
+            plePerLayer = (int)model.GetMetadataInt($"{arch}.embedding_length_per_layer_input", 0);
+            if (plePerLayer <= 0) throw new InvalidDataException("gemma4 PLE: embedding_length_per_layer_input missing.");
+            int pleWidth = plePerLayer * nLayers;
+            string Const(string name, float v)
+            {
+                weights[name] = new[] { v };
+                graph.Initializers[name] = new[] { 1 };
+                return name;
+            }
+
+            // token part (host-side row lookup; the table never becomes resident)
+            AddNode(graph, "PLEEmbed", new[] { "input_ids" }, new[] { "ple_tok" }, Attrs("dim", (long)pleWidth));
+            AddNode(graph, "Mul", new[] { "ple_tok", Const("ple_tok_scale", MathF.Sqrt(plePerLayer)) }, new[] { "ple_tok_scaled" });
+
+            // projection part, from the sqrt(n_embd)-scaled token embedding (llama.cpp inpL at il == 0)
+            AddLinear(graph, model, weights, "per_layer_model_proj", prevOutput, "ple_proj", quantizedBytes, transposeOnUpload, lowPBytes);
+            AddNode(graph, "Mul", new[] { "ple_proj", Const("ple_proj_scale", 1f / MathF.Sqrt(embedDim)) }, new[] { "ple_proj_scaled" });
+            AddNode(graph, "Reshape", new[] { "ple_proj_scaled" }, new[] { "ple_proj_rows" }, Attrs("shape", new long[] { 1, -1, plePerLayer }));
+            AddNorm(graph, model, weights, "per_layer_proj_norm", "ple_proj_rows", "ple_proj_normed", plePerLayer, useRMSNorm: true);
+            AddNode(graph, "Reshape", new[] { "ple_proj_normed" }, new[] { "ple_proj_wide" }, Attrs("shape", new long[] { 1, -1, pleWidth }));
+
+            AddNode(graph, "Add", new[] { "ple_proj_wide", "ple_tok_scaled" }, new[] { "ple_sum" });
+            AddNode(graph, "Mul", new[] { "ple_sum", Const("ple_input_scale", 1f / MathF.Sqrt(2f)) }, new[] { "ple_all" });
+            gemmaPle = "ple_all";
+        }
+
         // ═══════════════════════════════════════════════════════════
         //  2. Transformer blocks
         // ═══════════════════════════════════════════════════════════
@@ -631,6 +672,29 @@ public static class GGUFGraphBuilder
             string layerOut = $"block_{layer}_out";
             if (isHC) AddNode(graph, "HCCombine", new[] { residual1, ffnResInput, hcInjectFfn! }, new[] { layerOut }, Attrs("hc", (long)hcCount));
             else AddNode(graph, "Add", new[] { residual1, ffnResInput }, new[] { layerOut });
+
+            // ── gemma4 E-model per-layer embedding residual (llama.cpp gemma4.cpp "per-layer embedding"):
+            //    cur = cur + post_norm(proj(gelu(inp_gate(cur)) * ple[layer])). After residual 2, BEFORE out_scale. ──
+            if (gemmaPle != null)
+            {
+                string pleSlice = $"{pfx}_ple_in", pleGate = $"{pfx}_ple_gate", pleGelu = $"{pfx}_ple_gelu", pleMul = $"{pfx}_ple_mul";
+                string pleProj = $"{pfx}_ple_proj", pleNorm = $"{pfx}_ple_norm", pleOut = $"{pfx}_ple_out";
+                AddNode(graph, "Slice", new[] { gemmaPle }, new[] { pleSlice },
+                    new Dictionary<string, JsonElement>
+                    {
+                        ["starts"] = MLJson.ToElement(new long[] { (long)layer * plePerLayer }),
+                        ["ends"] = MLJson.ToElement(new long[] { (long)(layer + 1) * plePerLayer }),
+                        ["axes"] = MLJson.ToElement(new long[] { 2 }),
+                        ["steps"] = MLJson.ToElement(new long[] { 1 }),
+                    });
+                AddLinear(graph, model, weights, $"{pfx}.inp_gate", layerOut, pleGate, quantizedBytes, transposeOnUpload, lowPBytes);
+                AddNode(graph, "Gelu", new[] { pleGate }, new[] { pleGelu });
+                AddNode(graph, "Mul", new[] { pleGelu, pleSlice }, new[] { pleMul });
+                AddLinear(graph, model, weights, $"{pfx}.proj", pleMul, pleProj, quantizedBytes, transposeOnUpload, lowPBytes);
+                AddNorm(graph, model, weights, $"{pfx}.post_norm", pleProj, pleNorm, embedDim, useRMSNorm: true);
+                AddNode(graph, "Add", new[] { layerOut, pleNorm }, new[] { pleOut });
+                layerOut = pleOut;
+            }
 
             // ── Per-layer output scalar (gemma4 layer_output_scale) ──
             // llama.cpp: `if (out_scale) cur *= out_scale` — a per-layer [1] scalar multiply on the WHOLE
