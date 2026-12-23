@@ -41,7 +41,7 @@ public abstract partial class MLTestBase
             dec.PromptLayerQueued = (p, l) => { seen.Add((p, l)); if (p == position && l == layer) stop.Cancel(); };
             try { await ExpectThrows<OperationCanceledException>($"cancelled at {position}, layer {layer}", () => Answer(ids, true, stop.Token)); }
             finally { dec.PromptLayerQueued = null; }
-            if (seen.Count == 0 || seen[^1] != (position, layer)) throw new Exception($"cancelled at {position}, layer {layer}, but went on to {(seen.Count == 0 ? "nothing" : seen[^1])}");
+            if (seen.Count == 0 || seen[^1] != (position, layer)) throw new Exception($"cancelled at {position}, layer {layer}, but went on to {(seen.Count == 0 ? "nothing" : seen[^1].ToString())}");
         }
         void Kept(string what, int rows) { if (dec.LastReusedPrefix != rows) throw new Exception($"{what}: {dec.LastReusedPrefix} tokens were kept, expected {rows}"); }
         void Same<T>(string what, T[] got, T[] expected) where T : IEquatable<T> { if (!got.AsSpan().SequenceEqual(expected)) throw new Exception($"{what}: not what a fresh read gives"); }
@@ -119,7 +119,7 @@ public abstract partial class MLTestBase
                     using var stop = new CancellationTokenSource(); seen.Clear(); int live = session.LivePoolBuffers; long deviations = BufferPool.PlannedReuseDeviations; (int, int) at = (-1, -1);
                     session.BeforePromptNode = (p, n) => { seen.Add((p, n)); if (p == position && n >= middle && !stop.IsCancellationRequested) { at = (p, n); stop.Cancel(); } };      // folded nodes are not visited
                     try { await ExpectThrows<OperationCanceledException>($"{name}, {what}", () => Read(ids, stop.Token)); } finally { session.BeforePromptNode = null; }
-                    if (at.Item1 < 0 || seen[^1] != at) throw new Exception($"{name}, {what}: cancelled at {at}, but went on to {(seen.Count == 0 ? "nothing" : seen[^1])}");
+                    if (at.Item1 < 0 || seen[^1] != at) throw new Exception($"{name}, {what}: cancelled at {at}, but went on to {(seen.Count == 0 ? "nothing" : seen[^1].ToString())}");
                     if (BufferPool.PlannedReuseDeviations != deviations) throw new Exception($"{name}, {what}: the run counts as one that needs other buffers, three of those and the executor plans no more");
                     At(what, kept); if (session.LivePoolBuffers != live) throw new Exception($"{name}, {what}: {session.LivePoolBuffers} buffers are rented, {live} before");
                 }
@@ -130,7 +130,7 @@ public abstract partial class MLTestBase
                 session.ResetGGUFDecode(); await Stop("in the third part", prompt, 2 * Part, 2 * Part);
                 Same("the rest of the prompt", await Read(prompt[(2 * Part)..]), parts); At("the rest of the prompt", N); Same("a token behind it", await Read(new[] { 9 }), next);
                 // in one piece behind other tokens: those stay, whatever follows
-                session.PromptChunk = int.MaxValue; session.ResetGGUFDecode(); await Read(prompt[..12]); var want = await Read(other);
+                session.PromptChunk = int.MaxValue; session.ResetGGUFDecode(); await Read(prompt[..12]); await Read(prompt[12..]); session.ResetGGUFDecode(); await Read(prompt[..12]); var want = await Read(other);
                 if (want.SequenceEqual(parts)) throw new Exception($"{name}: two prompts with the same logits, this test would see nothing");
                 session.ResetGGUFDecode(); await Read(prompt[..12]); await Stop("behind twelve tokens", prompt[12..], 12, 12); Same("other tokens behind the twelve", await Read(other), want);
                 // the first part of all: nothing stays

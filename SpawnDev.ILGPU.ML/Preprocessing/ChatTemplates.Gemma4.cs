@@ -19,7 +19,7 @@ public static partial class ChatTemplates
     public static int[] BuildGemma4PromptTokens(SentencePieceTokenizer tok, string? systemPrompt, string userMessage, bool thinking = true, bool emptyThinking = false)
     {
         foreach (var token in thinking ? new[] { "<|turn>", "<turn|>", "<|think|>" } : new[] { "<|turn>", "<turn|>" })
-            if (!tok.TryGetId(token, out _)) throw new InvalidOperationException($"gemma4 control token '{token}' not found in the tokenizer vocab — is this actually a gemma4 model?");
+            if (!tok.TryGetId(token, out _)) throw new InvalidOperationException($"gemma4 control token '{token}' not found in the tokenizer's vocabulary: is this a Gemma 4 model?");
         var messages = new List<(string, string)>();
         if (!string.IsNullOrWhiteSpace(systemPrompt)) messages.Add(("system", systemPrompt));
         messages.Add(("user", userMessage));
