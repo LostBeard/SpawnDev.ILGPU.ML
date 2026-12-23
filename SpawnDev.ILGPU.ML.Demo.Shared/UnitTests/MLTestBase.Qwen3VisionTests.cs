@@ -53,9 +53,10 @@ public abstract partial class MLTestBase
         }
         using var tower = await Pipelines.Qwen3VisionEncoder.CreateAsync(accelerator, new MemoryStream(await http.GetByteArrayAsync("test-models/qwen3vision-tiny.gguf")));
         int width = expected.GetProperty("width").GetInt32(), height = expected.GetProperty("height").GetInt32(); var picture = Convert.FromBase64String(expected.GetProperty("rgb").GetString()!); var report = new List<string>();
+        using var source = accelerator.Allocate1D(Packed(picture, 255)); static byte[] Bytes(int[] pixels) => pixels.SelectMany(p => new[] { (byte)p, (byte)(p >> 8), (byte)(p >> 16) }).ToArray();
         foreach (var r in expected.GetProperty("resized").EnumerateArray())
         {
-            int w = r.GetProperty("width").GetInt32(), h = r.GetProperty("height").GetInt32(); var want = Convert.FromBase64String(r.GetProperty("rgb").GetString()!); var got = await tower.ResizeAsync(picture, width, height, w, h);
+            int w = r.GetProperty("width").GetInt32(), h = r.GetProperty("height").GetInt32(); var want = Convert.FromBase64String(r.GetProperty("rgb").GetString()!); using var sized = await tower.ResizeAsync(source.View, width, height, w, h); var got = Bytes(await sized.CopyToHostAsync<int>(0, sized.Length));
             int off = 0;
             for (int i = 0; i < want.Length; i++)
             {
@@ -69,6 +70,44 @@ public abstract partial class MLTestBase
         tower.MinPixels = 1024; using var encoded = await tower.EncodeAsync(picture, width, height); var (fitW, fitH) = tower.FitSize(width, height);
         if (encoded.TokenColumns != fitW / 32 || encoded.TokenRows != fitH / 32) throw new Exception($"{encoded.TokenRows} x {encoded.TokenColumns} tokens for {fitW} x {fitH}");
         Console.WriteLine($"[qwen3 vision] {accelerator.AcceleratorType}: values off torchvision's by a level or two: {string.Join(", ", report)}");
+    });
+
+    private static int[] Packed(byte[] rgb, int alpha) => Enumerable.Range(0, rgb.Length / 3).Select(i => rgb[3 * i] | rgb[3 * i + 1] << 8 | rgb[3 * i + 2] << 16 | alpha << 24).ToArray();
+
+    /// <summary>
+    /// A picture is the same picture whichever way it comes in: RGB bytes, packed RGBA on the host, on the device, and in a browser a JS typed array. Same rows to the bit and same key, with and without a resize, whatever
+    /// alpha says. One level of one channel of one pixel, two rows swapped, or the same pixels in another shape: another key, or a prompt would be answered with the wrong picture's prefix.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Qwen3Vision_EveryWayIn_IsTheSamePicture() => await RunTest(async accelerator =>
+    {
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        using var tower = await Pipelines.Qwen3VisionEncoder.CreateAsync(accelerator, new MemoryStream(await http.GetByteArrayAsync("test-models/qwen3vision-tiny.gguf"))); tower.MinPixels = 1024; int ways = 0;
+        foreach (var (width, height) in new[] { (96, 64), (70, 45) })       // as it is, and resized
+        {
+            var rnd = new Random(width); var rgb = new byte[3 * width * height]; rnd.NextBytes(rgb); bool same = tower.FitSize(width, height) == (width, height);
+            if (same != (width == 96)) throw new Exception($"{width} x {height}: the test wants one size that stays and one that does not");
+            using var first = await tower.EncodeAsync(rgb, width, height); var want = await first.Rows.CopyToHostAsync();
+            async Task Same(string way, Task<Pipelines.EncodedPicture> encode)
+            {
+                using var e = await encode; var got = await e.Rows.CopyToHostAsync(); ways++;
+                if (e.Key != first.Key || (e.TokenRows, e.TokenColumns) != (first.TokenRows, first.TokenColumns)) throw new Exception($"{width} x {height}, {way}: key {e.Key}, from bytes {first.Key}");
+                for (int i = 0; i < want.Length; i++) if (BitConverter.SingleToInt32Bits(got[i]) != BitConverter.SingleToInt32Bits(want[i])) throw new Exception($"{width} x {height}, {way}, value {i}: {got[i]}, from bytes {want[i]}");
+            }
+            await Same("packed on the host", tower.EncodeAsync(Packed(rgb, 255), width, height));
+            using (var there = accelerator.Allocate1D(Packed(rgb, 7))) await Same("on the device", tower.EncodeAsync(there.View, width, height));
+            if (OperatingSystem.IsBrowser())
+            {
+                var rgba = new byte[4 * width * height]; for (int i = 0; i < width * height; i++) { rgb.AsSpan(3 * i, 3).CopyTo(rgba.AsSpan(4 * i)); rgba[4 * i + 3] = 255; }
+                using var js = new SpawnDev.SpawnJS.JSObjects.Uint8ClampedArray(rgba.Length); js.Set(rgba); await Same("a typed array", tower.EncodeAsync(js, width, height));
+            }
+            if (!same) continue;
+            async Task Another(string what, byte[] pixels, int w, int h) { using var e = await tower.EncodeAsync(pixels, w, h); if (e.Key.Split(':')[1] == first.Key.Split(':')[1] || e.Key == first.Key) throw new Exception($"{what}: the key stays {e.Key}"); ways++; }
+            foreach (int at in new[] { 0, 1, 2, rgb.Length / 2, rgb.Length - 1 }) { var other = (byte[])rgb.Clone(); other[at] ^= 1; await Another($"value {at} one level off", other, width, height); }
+            var swapped = (byte[])rgb.Clone(); rgb.AsSpan(0, 3 * width).CopyTo(swapped.AsSpan(3 * width)); rgb.AsSpan(3 * width, 3 * width).CopyTo(swapped); await Another("two rows swapped", swapped, width, height);
+            await Another("another shape", rgb, height, width);
+        }
+        Console.WriteLine($"[qwen3 vision] {accelerator.AcceleratorType}: {ways} comparisons of pictures and their keys");
     });
 
     /// <summary>The GELU a graph asks for is the one it gets: exact without the attribute, the tanh form with approximate = "tanh" (until 2026-12-22 the attribute was ignored).</summary>

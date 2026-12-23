@@ -204,7 +204,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
         _batch = new GgufBatchTextEngine(decoder, _tokenizer);
     }
     /// <summary>
-    /// The model's vision tower, when it was loaded (<see cref="CreateAsync"/>, mmproj), owned by this generator. A picture in a prompt: <see cref="Qwen3VisionEncoder.EncodeAsync"/> it, build the prompt with one
+    /// The model's vision tower, when it was loaded (<see cref="CreateAsync"/>, mmproj), owned by this generator. A picture in a prompt: <see cref="Qwen3VisionEncoder.EncodeAsync(byte[], int, int)"/> it, build the prompt with one
     /// &lt;|image_pad|&gt; in its place (<see cref="ChatTemplates.BuildQwen4PromptTokens"/>, pictures), and give <see cref="GenerateAsync"/> the encoded pictures of the whole prompt, in order.
     /// </summary>
     public Qwen3VisionEncoder? Vision { get; private init; }

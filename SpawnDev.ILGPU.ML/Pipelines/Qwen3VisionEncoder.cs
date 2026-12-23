@@ -1,7 +1,11 @@
 using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.ILGPU.ML.GGUF;
+using SpawnDev.ILGPU.ML.Preprocessing;
 using SpawnDev.ILGPU.ML.Tensors;
+using SpawnDev.SpawnJS.JSObjects;
+using FV = ILGPU.Runtime.ArrayView1D<float, ILGPU.Stride1D.Dense>;
+using IV = ILGPU.Runtime.ArrayView1D<int, ILGPU.Stride1D.Dense>;
 
 namespace SpawnDev.ILGPU.ML.Pipelines;
 
@@ -18,14 +22,14 @@ public sealed class EncodedPicture : IDisposable
     public int Tokens => TokenRows * TokenColumns;
     /// <summary>[<see cref="Tokens"/>, the model's width].</summary>
     public ArrayView1D<float, Stride1D.Dense> Rows => _rows.View;
-    /// <summary>Tells pictures apart: a hash of the pixels the tower saw and their size. All tokens of all pictures have the same id.</summary>
+    /// <summary>Tells pictures apart: 128 bits over the pixels the tower saw, made on the device, and their size. All tokens of all pictures have the same id.</summary>
     internal string Key { get; }
     public void Dispose() => _rows.Dispose();
 }
 
 /// <summary>
 /// The vision tower of Qwen3-VL and Qwen4 (an mmproj GGUF, clip.projector_type = qwen3vl_merger): a picture becomes one row of the language model's width per 32 x 32 pixels, for the places of its
-/// &lt;|image_pad|&gt; tokens. The graph is <see cref="GGUFGraphBuilder"/>'s; this class makes its inputs on the host (patches in merge order, position rows, rotary table) and runs it. See Plans/qwen4-vision-2026-12-22.md.
+/// &lt;|image_pad|&gt; tokens. The graph is <see cref="GGUFGraphBuilder"/>'s; this class makes its inputs (patches in merge order, position rows, rotary table) and runs it. The pixels stay on the device from the upload on. See Plans/qwen4-vision-2026-12-22.md.
 /// </summary>
 public sealed class Qwen3VisionEncoder : IDisposable
 {
@@ -68,44 +72,82 @@ public sealed class Qwen3VisionEncoder : IDisposable
         return (height / Block, width / Block);
     }
 
-    /// <summary>The graph's inputs for a picture, on the host: pixels are RGB, one byte a channel, row by row.</summary>
-    internal (float[] Patches, float[][] Position, float[][] PositionWeight, float[] Angles) Inputs(ReadOnlySpan<byte> rgb, int width, int height)
+    /// <summary>The graph's position inputs for a picture: the four rows of the position table around each patch, in merge order, with their weights.</summary>
+    private (float[][] Position, float[][] Weight) Positions(int tokenRows, int tokenColumns)
     {
-        var (tokenRows, tokenColumns) = Tokens(width, height);
-        if (rgb.Length != 3L * width * height) throw new ArgumentException($"{width} x {height} pixels of RGB are {3L * width * height} bytes, got {rgb.Length}", nameof(rgb));
-        int rows = 2 * tokenRows, columns = 2 * tokenColumns, n = rows * columns, values = 3 * _patch * _patch, half = _headDim / 2, quarter = _headDim / 4;
-        var patches = new float[(long)n * values]; var position = new float[4][]; var weight = new float[4][]; var angles = new float[(long)n * _headDim];
+        int rows = 2 * tokenRows, columns = 2 * tokenColumns, n = rows * columns, p = 0; var position = new float[4][]; var weight = new float[4][];
         for (int i = 0; i < 4; i++) { position[i] = new float[n]; weight[i] = new float[n]; }
-        // a byte's normalised value
-        var level = new float[3 * 256];
-        for (int c = 0; c < 3; c++) for (int v = 0; v < 256; v++) level[c * 256 + v] = (v / 255f - _mean[c]) / _std[c];
-        var inverse = new double[quarter]; for (int i = 0; i < quarter; i++) inverse[i] = Math.Pow(10000.0, -2.0 * i / half);
         // where a row or column of patches lies in the table, corner on corner
         (int Low, int High, float Part) Between(int at, int count)
         {
             float s = count > 1 ? at * ((_side - 1) / (float)(count - 1)) : 0f; int low = Math.Min((int)s, _side - 1);
             return (low, Math.Min(low + 1, _side - 1), s - low);
         }
-        int p = 0;
         for (int tr = 0; tr < tokenRows; tr++) for (int tc = 0; tc < tokenColumns; tc++) for (int dr = 0; dr < 2; dr++) for (int dc = 0; dc < 2; dc++, p++)
         {
-            int row = 2 * tr + dr, column = 2 * tc + dc, to = p * values;
-            for (int c = 0; c < 3; c++) for (int y = 0; y < _patch; y++)
-            {
-                int from = 3 * ((row * _patch + y) * width + column * _patch) + c;
-                for (int x = 0; x < _patch; x++, from += 3) patches[to++] = level[c * 256 + rgb[from]];
-            }
-            var (r0, r1, fr) = Between(row, rows); var (c0, c1, fc) = Between(column, columns);
+            var (r0, r1, fr) = Between(2 * tr + dr, rows); var (c0, c1, fc) = Between(2 * tc + dc, columns);
             position[0][p] = r0 * _side + c0; weight[0][p] = (1 - fr) * (1 - fc); position[1][p] = r1 * _side + c0; weight[1][p] = fr * (1 - fc);
             position[2][p] = r0 * _side + c1; weight[2][p] = (1 - fr) * fc; position[3][p] = r1 * _side + c1; weight[3][p] = fr * fc;
-            // the first half of the pairs turns by the row, the second by the column
-            for (int i = 0; i < quarter; i++)
-            {
-                double a = row * inverse[i], b = column * inverse[i]; int o = p * _headDim;
-                angles[o + i] = (float)Math.Cos(a); angles[o + quarter + i] = (float)Math.Cos(b); angles[o + half + i] = (float)Math.Sin(a); angles[o + half + quarter + i] = (float)Math.Sin(b);
-            }
         }
-        return (patches, position, weight, angles);
+        return (position, weight);
+    }
+
+    /// <summary>[lines, 2, a quarter of the head]: the rotary cosines and sines of each row or column of patches.</summary>
+    private float[] Turns(int lines)
+    {
+        int quarter = _headDim / 4; var turns = new float[lines * 2 * quarter];
+        for (int line = 0; line < lines; line++) for (int i = 0; i < quarter; i++)
+        {
+            double a = line * Math.Pow(10000.0, -2.0 * i / (_headDim / 2)); turns[2 * line * quarter + i] = (float)Math.Cos(a); turns[(2 * line + 1) * quarter + i] = (float)Math.Sin(a);
+        }
+        return turns;
+    }
+
+    /// <summary>[3, 256]: the normalised value of each level of each channel. A table, so that every backend gets the same bits.</summary>
+    private float[] Levels()
+    {
+        var level = new float[3 * 256];
+        for (int c = 0; c < 3; c++) for (int v = 0; v < 256; v++) level[c * 256 + v] = (v / 255f - _mean[c]) / _std[c];
+        return level;
+    }
+
+    private Action<Index1D, IV, FV, FV, int, int, int>? _cut;
+    private Action<Index1D, FV, FV, int, int>? _turn;
+    private Action<Index1D, IV, IV, int>? _rowPrints, _print;
+
+    // Patch p of the merge order: the four patches of a token stand together, the tokens row by row.
+    private static int PatchRow(int p, int tokenColumns) => 2 * ((p >> 2) / tokenColumns) + ((p >> 1) & 1);
+    private static int PatchColumn(int p, int tokenColumns) => 2 * ((p >> 2) % tokenColumns) + (p & 1);
+
+    // One value of the patches [patch, channel, y, x] from packed pixels.
+    private static void CutImpl(Index1D index, IV source, FV level, FV patches, int width, int tokenColumns, int patch)
+    {
+        int area = patch * patch, p = index / (3 * area), at = index - p * 3 * area, c = at / area, y = (at - c * area) / patch, x = at - c * area - y * patch;
+        int pixel = source[(PatchRow(p, tokenColumns) * patch + y) * width + PatchColumn(p, tokenColumns) * patch + x];
+        patches[index] = level[c * 256 + ((pixel >> (8 * c)) & 255)];
+    }
+
+    // The rotary table [patch, head]: cosines of the row's half and the column's half, then their sines.
+    private static void TurnImpl(Index1D index, FV turns, FV angles, int tokenColumns, int headDim)
+    {
+        int quarter = headDim / 4, p = index / headDim, k = index - p * headDim, part = k / quarter, line = (part & 1) == 0 ? PatchRow(p, tokenColumns) : PatchColumn(p, tokenColumns);
+        angles[index] = turns[(2 * line + (part >> 1)) * quarter + k - part * quarter];
+    }
+
+    // A picture's fingerprint without atomics, for WebGL too: four running hashes a row of pixels, then each of the four over the rows. The fourth byte of a pixel is not looked at, nor is it by the tower.
+    private static uint Factor(int lane) => lane == 0 ? 0x01000193u : lane == 1 ? 0x9E3779B1u : lane == 2 ? 0x85EBCA77u : 0xC2B2AE3Du;
+    private static uint Mix(uint hash, uint value, uint factor) { hash = (hash ^ value) * factor; return hash ^ (hash >> 15); }
+    private static void RowPrintImpl(Index1D index, IV source, IV rows, int width)
+    {
+        int y = index / 4, lane = index - 4 * y; uint factor = Factor(lane), hash = 0x811C9DC5u + (uint)lane;
+        for (int x = 0; x < width; x++) hash = Mix(hash, (uint)(source[y * width + x] & 0xFFFFFF), factor);
+        rows[index] = (int)hash;
+    }
+    private static void PrintImpl(Index1D lane, IV rows, IV print, int height)
+    {
+        uint factor = Factor(lane), hash = 0x811C9DC5u + (uint)(int)lane;
+        for (int y = 0; y < height; y++) hash = Mix(hash, (uint)rows[4 * y + lane], factor);
+        print[lane] = (int)hash;
     }
 
     /// <summary>The fewest and the most pixels a picture has after <see cref="FitSize(int, int)"/>. Every 1,024 are one token. The original allows 65,536 to 16,777,216, llama.cpp stops at 4,194,304 (4,096 tokens), as here.</summary>
@@ -133,25 +175,24 @@ public sealed class Qwen3VisionEncoder : IDisposable
         return ((int)fitW, (int)fitH);
     }
 
-    private Action<Index1D, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int, int, int, int>? _resize;
+    private Action<Index1D, IV, IV, int, int, int, int>? _resize;
 
     /// <summary>
-    /// An RGB picture in another size, as torchvision's antialiased bicubic filter gives it (a = -0.5; when the picture gets smaller the filter gets wider), across first and then down, each pass rounded to whole levels:
-    /// what the original's processor does. The order matters, up to 8 levels at hard edges.
+    /// A picture (packed, R in the low byte) in another size, as torchvision's antialiased bicubic filter gives it (a = -0.5; when the picture gets smaller the filter gets wider), across first and then down, each pass
+    /// rounded to whole levels: what the original's processor does. The order matters, up to 8 levels at hard edges.
     /// </summary>
-    internal async Task<byte[]> ResizeAsync(byte[] rgb, int width, int height, int toWidth, int toHeight)
+    internal async Task<MemoryBuffer1D<int, Stride1D.Dense>> ResizeAsync(IV pixels, int width, int height, int toWidth, int toHeight)
     {
-        if (rgb.Length != 3L * width * height) throw new ArgumentException($"{width} x {height} pixels of RGB are {3L * width * height} bytes, got {rgb.Length}", nameof(rgb));
-        if (width == toWidth && height == toHeight) return rgb;
-        var packed = new int[width * height]; for (int i = 0, k = 0; i < packed.Length; i++, k += 3) packed[i] = rgb[k] | rgb[k + 1] << 8 | rgb[k + 2] << 16;
-        _resize ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int, int, int, int>(ResizeImpl);
-        using var source = _accelerator.Allocate1D(packed); using var wide = _accelerator.Allocate1D<int>(toWidth * height); using var done = _accelerator.Allocate1D<int>(toWidth * toHeight);
-        _resize(toWidth * height, source.View, wide.View, toWidth, width, width, 0);
-        _resize(toWidth * toHeight, wide.View, done.View, toWidth, toWidth, height, toHeight);
-        await _accelerator.SynchronizeAsync().ConfigureAwait(false);
-        var o = await done.CopyToHostAsync<int>(0, done.Length).ConfigureAwait(false); var result = new byte[3L * o.Length];
-        for (int i = 0, k = 0; i < o.Length; i++, k += 3) { result[k] = (byte)o[i]; result[k + 1] = (byte)(o[i] >> 8); result[k + 2] = (byte)(o[i] >> 16); }
-        return result;
+        _resize ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, IV, IV, int, int, int, int>(ResizeImpl);
+        using var wide = _accelerator.Allocate1D<int>(toWidth * height); var done = _accelerator.Allocate1D<int>(toWidth * toHeight);
+        try
+        {
+            _resize(toWidth * height, pixels, wide.View, toWidth, width, width, 0);
+            _resize(toWidth * toHeight, wide.View, done.View, toWidth, toWidth, height, toHeight);
+            await _accelerator.SynchronizeAsync().ConfigureAwait(false);      // before "wide" goes
+            return done;
+        }
+        catch { done.Dispose(); throw; }
     }
 
     private static float Cubic(float x)
@@ -163,7 +204,7 @@ public sealed class Qwen3VisionEncoder : IDisposable
     }
 
     // One pixel of one pass. toHeight 0: along the row, else down the column. from: the pixels there are along that line, stride: the source's row length.
-    private static void ResizeImpl(Index1D index, ArrayView1D<int, Stride1D.Dense> source, ArrayView1D<int, Stride1D.Dense> target, int toWidth, int stride, int from, int toHeight)
+    private static void ResizeImpl(Index1D index, IV source, IV target, int toWidth, int stride, int from, int toHeight)
     {
         int y = index / toWidth, x = index - y * toWidth, at = toHeight == 0 ? x : y, to = toHeight == 0 ? toWidth : toHeight;
         // the middle of the target pixel in the source, as a whole number and the rest: a float of its own loses the rest's last digits in large pictures
@@ -182,26 +223,73 @@ public sealed class Qwen3VisionEncoder : IDisposable
         target[index] = R | G << 8 | B << 16;
     }
 
-    /// <summary>A picture of any size for the language model: resized to <see cref="FitSize(int, int)"/>, then through the tower. Pixels are RGB, one byte a channel, row by row.</summary>
+    /// <summary>A picture of any size for the language model: resized to <see cref="FitSize(int, int)"/>, then through the tower. Pixels are RGB, one byte a channel, row by row, held on the host (uploaded once).</summary>
     public async Task<EncodedPicture> EncodeAsync(byte[] rgb, int width, int height)
     {
+        using var pixels = Upload(rgb, width, height);
+        return await EncodeAsync(pixels.View, width, height).ConfigureAwait(false);
+    }
+
+    /// <summary>As <see cref="EncodeAsync(byte[], int, int)"/>, from packed RGBA (R in the low byte) held on the host.</summary>
+    public async Task<EncodedPicture> EncodeAsync(int[] rgba, int width, int height)
+    {
+        using var pixels = RgbaUpload.FromManaged(_accelerator, rgba, width, height);
+        return await EncodeAsync(pixels.View, width, height).ConfigureAwait(false);
+    }
+
+    /// <summary>In a browser: RGBA bytes still in a JS typed array (ImageData.Data). They never enter the .NET heap.</summary>
+    public async Task<EncodedPicture> EncodeAsync(TypedArray rgba, int width, int height)
+    {
+        using var pixels = RgbaUpload.FromTypedArray(_accelerator, rgba, width, height);
+        return await EncodeAsync(pixels.View, width, height).ConfigureAwait(false);
+    }
+
+    /// <summary>Packed RGBA (R in the low byte) already on the device; alpha is ignored, as the original drops it.</summary>
+    public async Task<EncodedPicture> EncodeAsync(IV rgba, int width, int height)
+    {
         var (w, h) = FitSize(width, height);
-        return await EncodeExactAsync(await ResizeAsync(rgb, width, height, w, h).ConfigureAwait(false), w, h).ConfigureAwait(false);
+        if (rgba.Length < (long)width * height) throw new ArgumentException($"{width} x {height} pixels, the view holds {rgba.Length}", nameof(rgba));
+        if (w == width && h == height) return await EncodeExactAsync(rgba, w, h).ConfigureAwait(false);
+        using var sized = await ResizeAsync(rgba, width, height, w, h).ConfigureAwait(false);
+        return await EncodeExactAsync(sized.View, w, h).ConfigureAwait(false);
+    }
+
+    private MemoryBuffer1D<int, Stride1D.Dense> Upload(byte[] rgb, int width, int height)
+    {
+        if (rgb.Length != 3L * width * height) throw new ArgumentException($"{width} x {height} pixels of RGB are {3L * width * height} bytes, got {rgb.Length}", nameof(rgb));
+        var packed = new int[width * height]; for (int i = 0, k = 0; i < packed.Length; i++, k += 3) packed[i] = rgb[k] | rgb[k + 1] << 8 | rgb[k + 2] << 16;
+        return RgbaUpload.FromManaged(_accelerator, packed, width, height);
     }
 
     /// <summary>A picture as it is through the tower; its sides are multiples of <see cref="Block"/>.</summary>
     internal async Task<EncodedPicture> EncodeExactAsync(byte[] rgb, int width, int height)
     {
-        var (tokenRows, tokenColumns) = Tokens(width, height);
-        var (patches, position, weight, angles) = Inputs(rgb, width, height);
-        int n = 4 * tokenRows * tokenColumns; var owned = new List<IDisposable>();
-        Tensor Put(float[] data, string name, params int[] shape) { var b = _accelerator.Allocate1D(data); owned.Add(b); return new Tensor(b.View, shape, name); }
+        using var pixels = Upload(rgb, width, height);
+        return await EncodeExactAsync(pixels.View, width, height).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc cref="EncodeExactAsync(byte[], int, int)"/>
+    internal async Task<EncodedPicture> EncodeExactAsync(IV pixels, int width, int height)
+    {
+        var (tokenRows, tokenColumns) = Tokens(width, height); var (position, weight) = Positions(tokenRows, tokenColumns);
+        int n = 4 * tokenRows * tokenColumns, values = 3 * _patch * _patch; var owned = new List<IDisposable>();
+        MemoryBuffer1D<T, Stride1D.Dense> Own<T>(MemoryBuffer1D<T, Stride1D.Dense> b) where T : unmanaged { owned.Add(b); return b; }
+        Tensor Put(float[] data, string name, params int[] shape) => new(Own(_accelerator.Allocate1D(data)).View, shape, name);
         try
         {
+            _cut ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, IV, FV, FV, int, int, int>(CutImpl);
+            _turn ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int>(TurnImpl);
+            _rowPrints ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, IV, IV, int>(RowPrintImpl);
+            _print ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, IV, IV, int>(PrintImpl);
+            var patches = Own(_accelerator.Allocate1D<float>((long)n * values)); var angles = Own(_accelerator.Allocate1D<float>((long)n * _headDim));
+            var rowPrints = Own(_accelerator.Allocate1D<int>(4 * height)); var print = Own(_accelerator.Allocate1D<int>(4));
+            _cut(checked(n * values), pixels, Own(_accelerator.Allocate1D(Levels())).View, patches.View, width, tokenColumns, _patch);
+            _turn(checked(n * _headDim), Own(_accelerator.Allocate1D(Turns(2 * Math.Max(tokenRows, tokenColumns)))).View, angles.View, tokenColumns, _headDim);
+            _rowPrints(4 * height, pixels, rowPrints.View, width); _print(4, rowPrints.View, print.View, height);
             var inputs = new Dictionary<string, Tensor>
             {
-                [GGUFGraphBuilder.VisionPatches] = Put(patches, GGUFGraphBuilder.VisionPatches, 1, n, patches.Length / n),
-                [GGUFGraphBuilder.VisionAngles] = Put(angles, GGUFGraphBuilder.VisionAngles, n, _headDim),
+                [GGUFGraphBuilder.VisionPatches] = new(patches.View, new[] { 1, n, values }, GGUFGraphBuilder.VisionPatches),
+                [GGUFGraphBuilder.VisionAngles] = new(angles.View, new[] { n, _headDim }, GGUFGraphBuilder.VisionAngles),
             };
             for (int i = 0; i < 4; i++)
             {
@@ -212,10 +300,15 @@ public sealed class Qwen3VisionEncoder : IDisposable
             var o = outputs[GGUFGraphBuilder.VisionOutput]; long count = (long)tokenRows * tokenColumns * Width;
             if (o.ElementCount != count) throw new InvalidOperationException($"the tower gave {o.ElementCount} values for {tokenRows} x {tokenColumns} tokens of {Width}");
             var rows = _accelerator.Allocate1D<float>(count);
-            rows.View.CopyFrom(o.Data.SubView(0, count));
-            await _accelerator.SynchronizeAsync().ConfigureAwait(false);
-            _session.ReturnOutputs(outputs);
-            return new EncodedPicture(rows, tokenRows, tokenColumns, $"{width}x{height}:{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(rgb))}");
+            try
+            {
+                rows.View.CopyFrom(o.Data.SubView(0, count));
+                var seen = await print.CopyToHostAsync<int>(0, 4).ConfigureAwait(false);      // the one thing that comes back
+                await _accelerator.SynchronizeAsync().ConfigureAwait(false);
+                _session.ReturnOutputs(outputs);
+                return new EncodedPicture(rows, tokenRows, tokenColumns, $"{width}x{height}:{seen[0]:X8}{seen[1]:X8}{seen[2]:X8}{seen[3]:X8}");
+            }
+            catch { rows.Dispose(); throw; }
         }
         finally { foreach (var b in owned) b.Dispose(); }
     }
