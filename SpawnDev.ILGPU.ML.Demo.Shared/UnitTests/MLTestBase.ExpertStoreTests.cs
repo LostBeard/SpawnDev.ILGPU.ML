@@ -1,6 +1,9 @@
 using ILGPU;
 using ILGPU.Runtime;
+using SpawnDev.ILGPU.ML.GGUF;
+using SpawnDev.ILGPU.ML.Hub;
 using SpawnDev.ILGPU.ML.Kernels;
+using Uint8Array = SpawnDev.SpawnJS.JSObjects.Uint8Array;
 using SpawnDev.UnitTesting;
 
 namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
@@ -84,6 +87,114 @@ public abstract partial class MLTestBase
         One("less than a step needs", new[] { 512L, 512 }, 512, 1 << 20, 2);
         return Task.CompletedTask;
     }
+
+    /// <summary>A model file read in ranges, as a browser's cached file: the answers come late and out of order, call number <see cref="FailAt"/> fails, and from call <see cref="ClosedFrom"/> on it cannot read ranges any more (a file
+    /// that is closed for a delete). On the desktop there are no JS arrays: it never can, and its bytes are read one range after another.</summary>
+    private sealed class LateRangesStream(byte[] file) : MemoryStream(file, writable: false), IRangeReadStream
+    {
+        public int Calls, FailAt = -1, ClosedFrom = int.MaxValue;
+        public Task<Uint8Array?> ReadRangesAsync(long[] offsets, int count, CancellationToken cancellationToken = default) => ReadRangesAsync(offsets, Array.ConvertAll(offsets, _ => count), cancellationToken);
+        public async Task<Uint8Array?> ReadRangesAsync(long[] offsets, int[] counts, CancellationToken cancellationToken = default)
+        {
+            int call = ++Calls;
+            await Task.Delay(call * 7 % 5, cancellationToken);
+            if (call == FailAt) throw new IOException("the test's file cannot be read now");
+            if (call >= ClosedFrom || !OperatingSystem.IsBrowser()) return null;
+            var all = new byte[counts.Sum()]; int done = 0;
+            for (int i = 0; i < offsets.Length; i++) { file.AsSpan((int)offsets[i], counts[i]).CopyTo(all.AsSpan(done)); done += counts[i]; }
+            return new Uint8Array(all);
+        }
+    }
+
+    /// <summary>
+    /// Experts that stay in the model's file (<see cref="ExpertStore.LeaveInFile"/>), read when a step needs them. 3 blocks x 16 experts of 3 tensors, a pool for 6: 48 steps of 2 experts, nothing waits for the kernels, so slots are
+    /// written while earlier kernels that read them are queued. Then prompts that walk through the blocks in batches, with a pool for 40. Every sixth step's reading fails once: its experts must not count as being there. After
+    /// step 36 the file reads no ranges any more. Every read's bytes are compared at the end.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task ExpertStore_ExpertsInTheFile_EveryReadSeesItsExpert() => await RunTest(async accelerator =>
+    {
+        const int Blocks = 3, Experts = 16, Parts = 3, Start = 96, Cell = 576;
+        static string Name(int b, int p) => $"blk.{b}.part{p}";
+        var kernel = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<byte, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(ExpertBytesToInt);
+        foreach (bool prompts in new[] { false, true })
+        {
+            // in a slot a tensor starts at a multiple of 256: of (256, 300, 516) the first two touch, of (256, 256, 516) all three, of (300, 300, 516) none
+            int[,] sizes = prompts ? new[,] { { 256, 300, 516 }, { 256, 300, 516 }, { 256, 300, 516 } } : new[,] { { 300, 300, 516 }, { 256, 256, 516 }, { 300, 300, 516 } };
+            var file = new List<byte>(Enumerable.Repeat((byte)0xEE, Start)); var tensors = new List<GGUFTensorInfo>();
+            for (int p = 0; p < Parts; p++)
+                for (int b = 0; b < Blocks; b++)
+                {
+                    while (file.Count % 32 != 0) file.Add(0xEE);
+                    tensors.Add(new GGUFTensorInfo { Name = Name(b, p), Dimensions = new long[] { sizes[b, p], Experts }, Type = GGMLType.I8, DataOffset = (ulong)(file.Count - Start) });
+                    for (int e = 0; e < Experts; e++) for (int i = 0; i < sizes[b, p]; i++) file.Add(ExpertByte(b, p, e, i));
+                }
+            using var stream = new LateRangesStream(file.ToArray());
+            var model = new GGUFModel { SourceStream = stream, DataStartOffset = Start, Tensors = tensors.ToArray() };
+            using var store = new ExpertStore(accelerator, Blocks, Experts);
+            for (int b = 0; b < Blocks; b++) for (int p = 0; p < Parts; p++) store.AddTensor(Name(b, p), b, sizes[b, p]);
+            for (int b = 0; b < Blocks; b++) for (int p = 0; p < Parts; p++) store.LeaveInFile(Name(b, p), model);
+            store.Open(prompts ? 40 * 1536 : 6 * 1792, 2);
+            if (!store.FromFile || store.HostBytes != 0) throw new Exception($"{store.HostBytes} bytes in host memory");
+            try { store.EnsureResident(0, new[] { 1 }); throw new Exception("a step that does not wait was accepted"); } catch (InvalidOperationException) { }
+
+            var order = new List<(int Block, int Expert)>(); int failed = 0;
+            using var result = accelerator.Allocate1D<int>(140 * Parts * Cell);
+            void Read(int b, int e)
+            {
+                for (int p = 0; p < Parts; p++) kernel(sizes[b, p], store.View(Name(b, p), e), result.View.SubView((long)(order.Count * Parts + p) * Cell, sizes[b, p]));
+                order.Add((b, e));
+            }
+            // the step's read fails when wanted, of a prompt the second one; the caller tries again
+            async Task Again(bool fail, Func<Task> step)
+            {
+                stream.FailAt = fail ? stream.Calls + (prompts ? 2 : 1) : -1;
+                try { await step(); } catch (IOException) { failed++; await step(); }
+            }
+            var rng = new Random(21);
+            if (!prompts)
+                for (int s = 0; s < 48; s++)
+                {
+                    int b = s % Blocks; var ids = Enumerable.Range(0, Experts).OrderBy(_ => rng.Next()).Take(2).ToArray();
+                    if (s == 36) stream.ClosedFrom = stream.Calls + 1;
+                    await Again(s % 6 == 5, () => store.EnsureResidentAsync(b, ids));
+                    foreach (int e in ids) Read(b, e);
+                    if (b == Blocks - 1) store.NextToken();
+                }
+            else
+                for (int round = 0; round < 3; round++)
+                {
+                    store.NextToken(100);
+                    for (int b = 0; b < Blocks; b++)
+                    {
+                        var need = Enumerable.Range(0, Experts).OrderBy(_ => rng.Next()).Take(14).Order().ToArray();
+                        await Again((round * Blocks + b) % 4 == 0, async () =>
+                        {
+                            int was = order.Count;
+                            if (!store.BeginPrompt(b, need, need.Select(_ => 1).ToArray(), 100)) throw new Exception("no walk with 40 slots for 48 experts");
+                            for (int at = 0; at < need.Length; at += 5)
+                            {
+                                try { await store.PromptBatchAsync(Math.Min(need.Length, at + 5)); }
+                                catch (IOException) { order.RemoveRange(was, order.Count - was); throw; }
+                                foreach (int e in need.Skip(at).Take(5)) Read(b, e);
+                            }
+                            store.EndPrompt();
+                        });
+                    }
+                }
+            await accelerator.SynchronizeAsync();
+            var got = await result.CopyToHostAsync<int>(0, order.Count * Parts * Cell);
+            for (int n = 0; n < order.Count; n++)
+                for (int p = 0; p < Parts; p++)
+                {
+                    var (b, e) = order[n];
+                    for (int i = 0; i < sizes[b, p]; i++)
+                        if (got[(n * Parts + p) * Cell + i] != ExpertByte(b, p, e, i)) throw new Exception($"{(prompts ? "prompt" : "steps")}, read {n}: block {b} expert {e} tensor {p} byte {i} is {got[(n * Parts + p) * Cell + i]}, expected {ExpertByte(b, p, e, i)}");
+                }
+            int different = order.Distinct().Count();
+            if (store.Misses <= different || failed < 2) throw new Exception($"{store.Misses} misses for {different} experts, {failed} failed reads: the picks do not exercise it");
+        }
+    });
 
     /// <summary>A prompt walks through a block (<see cref="ExpertStore.BeginPrompt"/>) when all experts of the block have a place in its part of the pool, and those of the next block too if it uses the same part.</summary>
     [TestMethod]

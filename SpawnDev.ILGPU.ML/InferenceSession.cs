@@ -2603,8 +2603,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     }
 
     /// <summary>True when the model reads its GGUF source during inference, not only while loading (Qwen4 gathers 16 rows of an 11.5 GB
-    /// n-gram table per token): the stream given to <see cref="CreateFromGGUFStreamAsync"/> must then stay open as long as the session.</summary>
-    public bool ReadsGgufSource => _registry.PleSource != null;
+    /// n-gram table per token; in a browser the experts of a model larger than the card stay in the file): the stream given to <see cref="CreateFromGGUFStreamAsync"/> must then stay open as long as the session.</summary>
+    public bool ReadsGgufSource => _registry.PleSource != null || Experts?.FromFile == true;
     /// <inheritdoc cref="Operators.OperatorRegistry.PleStep"/>
     internal Operators.PleStep? PleStep { get => _registry.PleStep; set => _registry.PleStep = value; }
     internal GGUF.PleEmbedSource? PleSource => _registry.PleSource;
@@ -2761,7 +2761,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 
             if (experts?.Contains(name) == true)
             {
-                await using (var bytes = ggufModel.OpenTensorStream(name)) await experts.FillAsync(name, bytes, ct).ConfigureAwait(false);
+                if (Kernels.ExpertStore.StaysInFile(ggufModel)) experts.LeaveInFile(name, ggufModel);
+                else await using (var bytes = ggufModel.OpenTensorStream(name)) await experts.FillAsync(name, bytes, ct).ConfigureAwait(false);
                 quantizedTypes[name] = quantizedWeightsTyped[name].Type;
                 gpuWeights[name] = Tensor.ShapeOnly(shape, name);
             }

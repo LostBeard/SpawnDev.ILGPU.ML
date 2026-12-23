@@ -258,6 +258,29 @@ public class GGUFModel
         return plan.Decode();
     }
 
+    /// <summary>Pieces of tensors, a tensor's piece i being its bytes from i * Bytes on: one after another in one JS array, read in ONE call (a token's experts, 40 blocks of three tensors: 75 ms with a call a block, 86 with three; Lore, Plans/qwen4-browser-2026-12-23.md). Null when the source is no
+    /// <see cref="Hub.IRangeReadStream"/> or it cannot (any more): the overload that reads into host memory then.</summary>
+    internal async Task<SpawnDev.SpawnJS.JSObjects.Uint8Array?> ReadPiecesAsync((GGUFTensorInfo Tensor, int Piece, int Bytes)[] pieces)
+    {
+        if (SourceStream is not Hub.IRangeReadStream file) return null;
+        var all = await file.ReadRangesAsync(Array.ConvertAll(pieces, PlaceOf), Array.ConvertAll(pieces, p => p.Bytes)).ConfigureAwait(false);
+        long expected = pieces.Sum(p => (long)p.Bytes);
+        if (all == null || all.Length == expected) return all;
+        long got = all.Length; all.Dispose();
+        throw new EndOfStreamException($"{got} bytes for {pieces.Length} pieces of {expected} bytes, the first of '{pieces[0].Tensor.Name}'.");
+    }
+
+    /// <summary>The same into host memory, from any source: over files all reads at once, over a stream with one position one after another (nothing else may read it meanwhile).</summary>
+    internal async Task ReadPiecesAsync((GGUFTensorInfo Tensor, int Piece, int Bytes)[] pieces, byte[] into)
+    {
+        var at = new int[pieces.Length]; for (int i = 1; i < at.Length; i++) at[i] = at[i - 1] + pieces[i - 1].Bytes;
+        Task Read(int i) => ReadSourceAsync(PlaceOf(pieces[i]), into.AsMemory(at[i], pieces[i].Bytes)).AsTask();
+        if (ConcurrentReads) await Task.WhenAll(Enumerable.Range(0, pieces.Length).Select(Read)).ConfigureAwait(false);
+        else for (int i = 0; i < pieces.Length; i++) await Read(i).ConfigureAwait(false);
+    }
+
+    private long PlaceOf((GGUFTensorInfo Tensor, int Piece, int Bytes) p) => GetTensorDataOffset(p.Tensor) + (long)p.Piece * p.Bytes;
+
     /// <summary>Synchronous <see cref="GetTensorRowsFloat32Async"/> (one read at a time).</summary>
     public float[] GetTensorRowsFloat32(GGUFTensorInfo tensor, int[] rows)
     {

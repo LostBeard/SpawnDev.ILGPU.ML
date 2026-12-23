@@ -33,6 +33,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         public required long Bytes;                   // of one expert
         public required long Offset;                  // in the expert's region (host and slot alike)
         public bool Filled;
+        public GGUFTensorInfo? InFile;                // the bytes stay there (LeaveInFile)
     }
 
     private sealed class HostBlock
@@ -188,7 +189,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         else if (_acc.TryGetFreeMemory(out long free)) bytes = free - Reserve;
         else throw new InvalidOperationException("the device no longer reports its free memory");
         Open(bytes, _atOnce);
-        Console.WriteLine($"[ExpertStore] {Slots} of {Blocks * Experts} experts on the device ({DeviceBytes >> 20} MB: {string.Join(" + ", _poolParts.Select(p => $"{p.Slots} of {p.SlotBytes} bytes for {p.Blocks.Length} blocks"))}); all of them in {HostBytes >> 20} MB of host memory, {PageLockedBytes >> 20} MB page-locked{(_ring == null ? "" : $", the others through a page-locked ring of {_ring.Bytes >> 20} MB")}");
+        Console.WriteLine($"[ExpertStore] {Slots} of {Blocks * Experts} experts on the device ({DeviceBytes >> 20} MB: {string.Join(" + ", _poolParts.Select(p => $"{p.Slots} of {p.SlotBytes} bytes for {p.Blocks.Length} blocks"))}); {(_file != null ? "the others stay in the model's file" : $"all of them in {HostBytes >> 20} MB of host memory, {PageLockedBytes >> 20} MB page-locked")}{(_ring == null ? "" : $", the others through a page-locked ring of {_ring.Bytes >> 20} MB")}");
     }
 
     /// <summary>Declares one of <paramref name="block"/>'s expert tensors: <see cref="Experts"/> x <paramref name="bytesPerExpert"/> bytes, expert after expert.</summary>
@@ -222,6 +223,83 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         if (h.Bytes.Length == 0) AllocateHost(h, part.Block);
         for (int e = 0; e < Experts; e++) bytes.Slice((int)(e * part.Bytes), (int)part.Bytes).CopyTo(h.Bytes.AsSpan((int)(e * h.ExpertBytes + part.Offset)));
         part.Filled = true;
+    }
+
+    // ---- experts that stay in the model's file ----
+
+    /// <summary>Tests and tools: whether a model's experts stay in its file instead of going to host memory; null = in a browser, when its stream reads ranges (<see cref="Hub.IRangeReadStream"/>).</summary>
+    internal static bool? StayInFile;
+    /// <summary>A tab holds about 15 GB of arrays and .NET in it 4; the experts of a 35B model have 14 to 24. The system keeps what was read of the file in memory outside the tab, and reading it there takes no longer than copying
+    /// it from an array (measured by Lore, Plans/qwen4-browser-2026-12-23.md).</summary>
+    internal static bool StaysInFile(GGUFModel model) => StayInFile ?? (OperatingSystem.IsBrowser() && model.SourceStream is Hub.IRangeReadStream);
+
+    private GGUFModel? _file;
+    /// <summary>The experts are read from the model's file when a step needs them: steps have to await (<see cref="EnsureResidentAsync"/>, <see cref="PromptBatchAsync"/>), and the file must stay open as long as the store.</summary>
+    public bool FromFile => _file != null;
+
+    /// <summary>Instead of <see cref="FillAsync"/>: a declared tensor's bytes stay in <paramref name="model"/>'s source. For all tensors or for none.</summary>
+    public void LeaveInFile(string name, GGUFModel model)
+    {
+        var part = _parts[name]; var tensor = Array.Find(model.Tensors, t => t.Name == name) ?? throw new KeyNotFoundException($"The GGUF model has no tensor '{name}'.");
+        if (HostBytes > 0 || (_file ?? model) != model) throw new InvalidOperationException($"'{name}': other experts are in host memory or in another file");
+        long bytes = GGMLTypes.TypeSize(tensor.Type, model.GetTensorElementCount(tensor));
+        if (bytes != part.Bytes * Experts || part.Bytes > int.MaxValue) throw new ArgumentException($"'{name}': {bytes} bytes in the file, expected {Experts} experts of {part.Bytes}", nameof(name));
+        _file = model; part.InFile = tensor; part.Filled = true;
+    }
+
+    /// <summary><see cref="EnsureResident"/> for a store of either kind. Experts in the file are read, all missing ones in one call, and are written to their slots when the task
+    /// ends; in a browser their bytes do not pass .NET's memory. The store takes no other call meanwhile.</summary>
+    public async Task EnsureResidentAsync(int block, ReadOnlyMemory<int> experts, ReadOnlyMemory<int> uses = default, int tokens = 1)
+    {
+        if (_file == null) { EnsureResident(block, experts.Span, uses.Span, tokens); return; }
+        if (AdmitStep(block, experts.Span, uses.Span, tokens)) await ReadMissingAsync(block, experts, 0, experts.Length).ConfigureAwait(false);
+    }
+
+    /// <summary><see cref="PromptBatch"/> for a store of either kind.</summary>
+    public async Task PromptBatchAsync(int count)
+    {
+        if (_file == null) { PromptBatch(count); return; }
+        if (_promptBlock < 0 || count > _openCount) throw new InvalidOperationException($"{count} of {_openCount} experts, block {_promptBlock}: BeginPrompt comes first");
+        await ReadMissingAsync(_promptBlock, _openExperts, _promptSent, count).ConfigureAwait(false);
+        _promptSent = Math.Max(_promptSent, count);
+    }
+
+    // reads the missed ones of experts[from .. to) into their slots (_slots, _missed): one call for all tensors of the block, expert after expert. The policy counts them as resident already: when reading fails, it has to forget them
+    private async Task ReadMissingAsync(int block, ReadOnlyMemory<int> experts, int from, int to)
+    {
+        var at = Enumerable.Range(from, Math.Max(0, to - from)).Where(i => _missed[i]).ToArray();
+        if (at.Length == 0) return;
+        int[] missing = Array.ConvertAll(at, i => experts.Span[i]), slots = Array.ConvertAll(at, i => _slots[i]);
+        var tensors = _parts.Values.Where(p => p.Block == block).OrderBy(p => p.Offset).ToArray(); int part = _partOf[block], expertBytes = 0; var target = _pool![part];
+        // where in a slot, where in an expert's bytes as they are read. Tensors that touch in the slot are written at once: all three when their sizes are multiples of 256, as Qwen4's are
+        var runs = new List<(long Place, int Start, int Bytes)>();
+        foreach (var t in tensors)
+        {
+            int bytes = (int)t.Bytes;
+            if (runs.Count > 0 && runs[^1].Place + runs[^1].Bytes == t.Offset) runs[^1] = (runs[^1].Place, runs[^1].Start, runs[^1].Bytes + bytes);
+            else runs.Add((t.Offset, expertBytes, bytes));
+            expertBytes += bytes;
+        }
+        var pieces = missing.SelectMany(e => tensors.Select(t => (t.InFile!, e, (int)t.Bytes))).ToArray();
+        try
+        {
+            using var all = await _file!.ReadPiecesAsync(pieces).ConfigureAwait(false);
+            byte[]? host = null;
+            if (all == null) await _file.ReadPiecesAsync(pieces, host = new byte[missing.Length * expertBytes]).ConfigureAwait(false);
+            for (int i = 0; i < missing.Length; i++)
+                foreach (var (place, start, bytes) in runs)
+                {
+                    int read = i * expertBytes + start; long slot = (slots[i] - _firstSlot[part]) * _poolParts[part].SlotBytes;
+                    if (host != null) target.View.SubView(slot + place, bytes).BaseView.CopyFromCPU(ref host[read], bytes);
+                    else { using var one = all!.SubArray(read, read + bytes); ((IBrowserMemoryBuffer)target.Buffer).CopyFromJS(one, slot + place); }
+                }
+            UploadedBytes += (long)missing.Length * expertBytes;
+        }
+        catch
+        {
+            foreach (int e in missing) _policy!.Forget(block, e);
+            throw;
+        }
     }
 
     // Windows lets the GPU lock about half of the RAM (NV1080: refused after 15.0 GB of 31.9). One refusal is the answer for the rest: every further try
@@ -328,6 +406,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         foreach (var (name, p) in _parts) if (!p.Filled) throw new InvalidOperationException($"'{name}' was declared but never filled");
         foreach (var h in _host) SlotBytes = Math.Max(SlotBytes, h.ExpertBytes);
         if (SlotBytes == 0) throw new InvalidOperationException("the store holds no tensors");
+        if (_file != null && _parts.Values.Any(p => p.InFile == null)) throw new InvalidOperationException("some experts are in host memory, others in the model's file");
         _poolParts = Divide(_host.Select(h => h.ExpertBytes).ToArray(), Experts, deviceBytes, MaxPartBytes ?? _acc.MaxBufferLengthInBytes, minSlots);
         if (_poolParts.Length == 0)
             throw new InvalidOperationException($"{deviceBytes >> 20} MB of device memory holds {deviceBytes / SlotBytes} experts of {SlotBytes} bytes; a step needs {minSlots}" + (deviceBytes / SlotBytes < minSlots ? "" : $", in every block, and one device buffer has at most {MaxPartBytes ?? _acc.MaxBufferLengthInBytes} bytes"));
@@ -351,14 +430,9 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     /// </summary>
     public void EnsureResident(int block, ReadOnlySpan<int> experts, ReadOnlySpan<int> uses = default, int tokens = 1)
     {
-        var policy = _policy ?? throw new InvalidOperationException("the store is not open");
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        AbandonOpenStep();
-        _unasked.Clear();
-        if (_arriving.Count > 0) JoinSide();           // sent ahead on the second stream: the caller's kernels may read them, and this step's uploads may take their slots
+        if (_file != null) throw new InvalidOperationException("the experts are in the model's file: EnsureResidentAsync");
+        if (!AdmitStep(block, experts, uses, tokens)) return;
         int n = experts.Length;
-        if (_slots.Length < n) { _slots = new int[n]; _missed = new bool[n]; }
-        if (policy.Admit(block, experts, _slots, _missed, uses, tokens) == 0) return;
         var h = _host[block];
         int done = 0;
         try
@@ -372,9 +446,22 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         catch
         {
             // the policy already counts these as resident: a later step would read a slot nothing was written to
-            for (int i = done; i < n; i++) if (_missed[i]) policy.Forget(block, experts[i]);
+            for (int i = done; i < n; i++) if (_missed[i]) _policy!.Forget(block, experts[i]);
             throw;
         }
+    }
+
+    // gives a step's experts their slots (_slots); true when some are not there yet (_missed)
+    private bool AdmitStep(int block, ReadOnlySpan<int> experts, ReadOnlySpan<int> uses, int tokens)
+    {
+        var policy = _policy ?? throw new InvalidOperationException("the store is not open");
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        AbandonOpenStep();
+        _unasked.Clear();
+        if (_arriving.Count > 0) JoinSide();           // sent ahead on the second stream: the caller's kernels may read them, and this step's uploads may take their slots
+        int n = experts.Length;
+        if (_slots.Length < n) { _slots = new int[n]; _missed = new bool[n]; }
+        return policy.Admit(block, experts, _slots, _missed, uses, tokens) > 0;
     }
 
     // Queues the upload of an expert's bytes [from, from + bytes) to its slot, on the default stream (null) or another one
@@ -420,6 +507,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     public bool TryAdmitBeside(int block, ReadOnlySpan<int> experts, string last, out ReadOnlySpan<bool> late, ReadOnlySpan<int> uses = default, int tokens = 1)
     {
         late = default;
+        if (_file != null) throw new InvalidOperationException("the experts are in the model's file: EnsureResidentAsync");
         var h = _host[block];
         if (!UploadBeside || _acc.DefaultStream is not CudaStream main || h.LastOffset == 0 || _parts[last].Offset != h.LastOffset)
         {
@@ -585,6 +673,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         bool beside = UploadBeside && _acc.DefaultStream is CudaStream, wait = false;
         var h = _host[_promptBlock];
         Mark?.Invoke("batch", _promptBlock);
+        if (_file != null && _promptSent < count) throw new InvalidOperationException("the experts are in the model's file: PromptBatchAsync");
         for (; _promptSent < count; _promptSent++)
         {
             if (!_missed[_promptSent]) { wait |= _arriving.Contains(_slots[_promptSent]); continue; }
