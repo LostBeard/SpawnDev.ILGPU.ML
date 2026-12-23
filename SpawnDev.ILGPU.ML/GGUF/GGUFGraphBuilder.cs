@@ -73,8 +73,8 @@ public static partial class GGUFGraphBuilder
     /// <summary>Whether the file has a block for speculative decoding that <see cref="BuildMtpGraph"/> can build (Qwen4: blk.N with nextn.* tensors behind the trunk).</summary>
     public static bool HasMtp(GGUFModel model) => FindTensor(model, $"blk.{TrunkLayerCount(model)}.nextn.eh_proj.weight") != null && FindTensor(model, "blk.0.hc_attn_norm.weight") != null;
 
-    /// <summary>Whether pictures can stand among a model's tokens here: Qwen4, whose rope has interleaved sections for time, row and column.</summary>
-    public static bool TakesPictures(GGUFModel model) => model.Architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase) && RopeSections(model) != null;
+    /// <summary>Whether pictures can stand among a model's tokens here: Qwen4 and Qwen3.5, whose rope has interleaved sections for time, row and column.</summary>
+    public static bool TakesPictures(GGUFModel model) => model.Architecture.ToLowerInvariant() is "qwen4exp" or "qwen35" && RopeSections(model) != null;
 
     /// <summary>The rotated pairs that turn by time, row and column (rope.dimension_sections), or null.</summary>
     internal static int[]? RopeSections(GGUFModel model) => model.GetMetadataIntArray($"{model.Architecture}.rope.dimension_sections") is { Length: >= 3 } s ? s : null;

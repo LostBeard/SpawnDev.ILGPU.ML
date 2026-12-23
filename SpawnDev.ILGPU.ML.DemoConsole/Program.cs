@@ -139,7 +139,7 @@ if (args.Length >= 6 && args[0] == "GGUFPICTURE")
             shown.Add(picture);
         }
         var want = c.GetProperty("tokens").EnumerateArray().Select(t => t.GetInt32()).ToArray(); var lead = c.GetProperty("lead").EnumerateArray().Select(l => l.GetDouble()).ToArray();
-        var prompt = SpawnDev.ILGPU.ML.Preprocessing.ChatTemplates.BuildQwen4PromptTokens(tok, new[] { ("user", c.GetProperty("question").GetString()!) }, thinking: false, pictures: new[] { shown.Count });
+        var prompt = SpawnDev.ILGPU.ML.Preprocessing.ChatTemplates.BuildChatPrompt(gen.Gguf, tok, new[] { ("user", c.GetProperty("question").GetString()!) }, thinking: false, pictures: new[] { shown.Count }).PromptIds;
         // the first token's log-probabilities against llama.cpp's best hundred
         if (c.TryGetProperty("first", out var first))
         {
@@ -155,8 +155,8 @@ if (args.Length >= 6 && args[0] == "GGUFPICTURE")
                 string at = $"{to[5..]}/{c.GetProperty("name").GetString()}"; File.WriteAllBytes(at + ".logits", System.Runtime.InteropServices.MemoryMarshal.AsBytes(logits.AsSpan()).ToArray());
                 File.WriteAllText(at + ".json", JsonSerializer.Serialize(new { ids, pictures = places.Select(p => new[] { p.Start, p.Rows, p.Columns }) }));
                 var own = chosen.Values.ToArray(); int k = own.Length == 0 ? 0 : own[0].Count / ids.Length;
-                if (k == 0 || own.Any(o => o.Count != ids.Length * k)) throw new Exception($"{c.GetProperty("name").GetString()}: experts by block {string.Join(", ", own.Select(o => o.Count))} for {ids.Length} tokens");
-                File.WriteAllBytes(at + ".experts", System.Runtime.InteropServices.MemoryMarshal.AsBytes(Enumerable.Range(0, ids.Length).SelectMany(t => own.SelectMany(o => o.GetRange(t * k, k))).Select(e => (short)e).ToArray().AsSpan()).ToArray());
+                if (own.Any(o => o.Count != ids.Length * k)) throw new Exception($"{c.GetProperty("name").GetString()}: experts by block {string.Join(", ", own.Select(o => o.Count))} for {ids.Length} tokens");
+                if (k > 0) File.WriteAllBytes(at + ".experts", System.Runtime.InteropServices.MemoryMarshal.AsBytes(Enumerable.Range(0, ids.Length).SelectMany(t => own.SelectMany(o => o.GetRange(t * k, k))).Select(e => (short)e).ToArray().AsSpan()).ToArray());
             }
         }
         if (fp32 != null) continue;

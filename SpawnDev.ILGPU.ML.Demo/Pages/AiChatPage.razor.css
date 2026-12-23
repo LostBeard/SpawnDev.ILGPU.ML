@@ -171,3 +171,16 @@ button.link:disabled { color: #9aa6b4; cursor: default; }
     outline: none;
 }
 .composer textarea:focus { border-color: #1768f0; }
+
+/* pictures: chosen, and shown in the conversation */
+.attach { flex: 0 0 auto; cursor: pointer; font-size: 1.25rem; line-height: 1; padding: .55rem .6rem; border: 1px solid #d4dbe3; border-radius: 10px; }
+.attach:hover, .attach:focus-within { border-color: #1768f0; }
+.attach.off { opacity: .45; cursor: default; }
+.attach input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.attached { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; padding: .5rem 0; }
+.thumb { position: relative; display: inline-block; }
+.thumb img { height: 64px; max-width: 120px; object-fit: cover; border-radius: 8px; display: block; }
+.thumb button { position: absolute; top: -6px; right: -6px; width: 20px; height: 20px; border: 0; border-radius: 50%; background: #3a4452; color: #fff; font-size: .65rem; line-height: 1; cursor: pointer; }
+.reading { font-size: .85rem; color: #5a6675; }
+.shown { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: .4rem; }
+.shown img { max-height: 220px; max-width: 100%; border-radius: 8px; }

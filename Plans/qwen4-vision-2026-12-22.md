@@ -56,7 +56,23 @@ Tuvok has tensor-core kernels for heads of 72 and the tower's fp16 matrices in h
 
 The pixels stay on the device from the upload on (`EncodeAsync` for RGB bytes, packed RGBA, a JS typed array, a device view): resize, patches, rotary table and the key that tells pictures apart are kernels.
 
-Open: a picture in the demo; drafts with pictures on the full model; a large picture's time; video.
+Qwen3.5 (`qwen35`) takes pictures too: the same tower type, rope sections and token ids; its file does not name the picture token, the vocabulary does. Qwen3.5-0.8B (508 MB + 195 MB for the tower, heads of 64) is the
+chat page's model for pictures. The first token's log-probabilities, llama.cpp's best 100, against llama.cpp on the CPU, fp32 store:
+
+| prompt | llama.cpp with the Q4_K_M file | with the same weights as F32 |
+|---|---|---|
+| shapes | 0.34 | 0.009 |
+| note | 0.47 | 0.008 |
+| bars | 0.42 | 0.005 |
+| two pictures | 0.29 | 0.004 |
+| no picture | 0.13 | 0.003 |
+
+llama.cpp's own picture rows change nothing of that (they are 5e-4 from ours): the difference is its rounding of activations beside quantized weights. A comparison needs `llama-quantize --allow-requantize <file> <out> F32`.
+Test: `Qwen35Pictures_AnswersAsLlamaCpp` (HeavyModel; picture tokens numbered on like text: 0.12 instead of 0.015, while the note is still read right, so answers alone show nothing).
+The page: AI Chat, "Qwen3.5 0.8B with pictures". Files are decoded by the browser, at most 1,024 pixels on the long side, and go from the canvas to the GPU. `tools/drive-ai-chat-page.cs -- <url> 3` holds a conversation about two pictures.
+In Chrome on the RTX 2060: a 640 x 400 picture 0.24 s (the first 3.3 s, kernels compile), text about 50 ms a token; the decode runs without capture there (recurrent state).
+
+Open: drafts with pictures on the full model; a large picture's time; Qwen3.5's `<think>` for thinking = true (its template opens it, our ChatML prompt does not); video.
 
 ## The vision tower (`clip.projector_type = qwen3vl_merger`, `tools/mtmd/models/qwen3vl.cpp`)
 

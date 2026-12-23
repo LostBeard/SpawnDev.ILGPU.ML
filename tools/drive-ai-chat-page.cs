@@ -4,7 +4,8 @@
 // the first turn's cache rows), and asserts on what renders: two assistant answers, the engine named in the model bar, the page's [AiChat-Perf] console line
 // (TTFT and tok/s) for each turn. A screenshot of the finished conversation goes to the out dir.
 //
-//   dotnet run tools/drive-ai-chat-page.cs -- [demo url] [model index: 0 = Qwen2.5 0.5B, 1 = SmolLM2 360M, 2 = Gemma 3 270M] [out dir]
+//   dotnet run tools/drive-ai-chat-page.cs -- [demo url] [model index: 0 = Qwen2.5 0.5B, 1 = SmolLM2 360M, 2 = Gemma 3 270M, 3 = Qwen3.5 0.8B with pictures] [out dir]
+//   Model 3: a drawn note and a drawn picture of shapes go in through the file input; its answers have to be about them, the second turn about the second picture.
 //   e.g.  node tools/serve-demo.mjs <published wwwroot> 5071
 //         dotnet run tools/drive-ai-chat-page.cs -- http://localhost:5071 0
 //
@@ -40,9 +41,9 @@ if (await page.Locator(".error").CountAsync() > 0) { Check(false, "load: " + awa
 Console.WriteLine($"  loaded in {sw.Elapsed.TotalSeconds:F0} s");
 var bar = await page.Locator(".model-tag").InnerTextAsync();
 Console.WriteLine($"  model bar: {bar}");
-Check(model == 2 ? bar.Contains("Generator") : bar.Contains("BatchDecoder"), $"engine shown in the bar ({(model == 2 ? "Generator: gemma3" : "BatchDecoder")})");
+Check(model >= 2 ? bar.Contains("Generator") : bar.Contains("BatchDecoder"), $"engine shown in the bar ({(model >= 2 ? "Generator" : "BatchDecoder")})");
 
-async Task Ask(string text, int turn)
+async Task<string> Ask(string text, int turn)
 {
     int perfBefore = perf.Count;
     await page.Locator(".composer textarea").FillAsync(text);
@@ -54,7 +55,30 @@ async Task Ask(string text, int turn)
     Console.WriteLine($"  turn {turn + 1}: {answer.Replace('\n', ' ')[..Math.Min(160, answer.Length)]}");
     Check(answer.Trim().Length > 10, $"turn {turn + 1} answered");
     await Task.Delay(500);
-    Check(perf.Count > perfBefore, $"turn {turn + 1} perf line: {(perf.Count > perfBefore ? perf[^1] : "none")}");
+    if (perf.Count > perfBefore || answer.Length > 60)      // the page writes the line for 8 tokens and more
+        Check(perf.Count > perfBefore, $"turn {turn + 1} perf line: {(perf.Count > perfBefore ? perf[^1] : "none")}");
+    return answer;
+}
+if (model == 3)
+{
+    // drawn in the page, given to the file input as a person's file would be
+    async Task Attach(string name, string draw, int wanted)
+    {
+        string png = await page.EvaluateAsync<string>("draw => { const c = document.createElement('canvas'); c.width = 640; c.height = 400; const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, 640, 400); new Function('g', draw)(g); return c.toDataURL('image/png').split(',')[1]; }", draw);
+        var bytes = Convert.FromBase64String(png); await File.WriteAllBytesAsync(Path.Combine(outDir, name), bytes);
+        await page.Locator(".attach input").SetInputFilesAsync(new FilePayload { Name = name, MimeType = "image/png", Buffer = bytes });
+        await page.Locator(".attached .thumb").Nth(wanted - 1).WaitForAsync(new() { Timeout = 5 * 60000 }); Check(await page.Locator(".attached .thumb").CountAsync() == wanted, $"{name} attached");
+    }
+    Check(await page.Locator(".attach input").CountAsync() == 1, "the page offers a picture button");
+    await Attach("note.png", "g.fillStyle = '#000'; g.font = '44px sans-serif'; g.fillText('Shopping list', 40, 80); g.font = '36px sans-serif'; g.fillText('- 6 eggs', 50, 170); g.fillText('- 2 lemons', 50, 240);", 1);
+    var one = await Ask("What does the note say? Answer with its text only.", 0); Check(one.Contains("eggs") && one.Contains("lemons"), "the answer has the note's text");
+    Check(await page.Locator(".transcript .msg.user .shown img").CountAsync() == 1 && await page.Locator(".attached .thumb").CountAsync() == 0, "the picture moved into the conversation");
+    await Attach("shapes.png", "g.fillStyle = '#d02020'; g.beginPath(); g.arc(180, 200, 110, 0, 7); g.fill(); g.fillStyle = '#2040c0'; g.fillRect(380, 100, 200, 200);", 1);
+    var two = (await Ask("Which shapes are in this second picture, and what colors do they have?", 1)).ToLowerInvariant(); Check(two.Contains("circle") && two.Contains("red") && two.Contains("blue"), "the answer is about the second picture");
+    await page.ScreenshotAsync(new() { Path = Path.Combine(outDir, "ai-chat-pictures.png"), FullPage = true }); Console.WriteLine($"  screenshot: {Path.Combine(outDir, "ai-chat-pictures.png")}");
+    await page.Locator("button:has-text('New conversation')").ClickAsync(); Check(await page.Locator(".transcript .msg").CountAsync() == 0, "a new conversation is empty");
+    var plain = await Ask("What is the capital of France?", 0); Check(plain.Contains("Paris"), "text alone still works");
+    Console.WriteLine(failed == 0 ? "ALL OK" : $"{failed} FAILED"); return failed;
 }
 await Ask("Write a short paragraph about why the sky is blue.", 0);
 await Ask("Now explain it to a five year old in two sentences.", 1);

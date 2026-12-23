@@ -146,7 +146,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     /// is on CUDA unless <see cref="FusedDequantMatMul.ShapedRows"/> is off. True: on every backend. False: never; the block of Qwen4-35B-A3B takes 528 MB of host memory, and prompts that run in parts about 160 MB of the
     /// device for it. Ignored for a file without such a block, by the batch decoder, and with <paramref name="lora"/>: the block does not know the adapter.</param>
     /// <param name="mmproj">The model's vision tower, a GGUF file of its own (mmproj-*.gguf, <see cref="Qwen3VisionEncoder"/>): pictures can then be part of a prompt, see <see cref="Vision"/>. Read during the call
-    /// only. For Qwen4; other models refuse it.</param>
+    /// only. For Qwen4 and Qwen3.5; other models refuse it.</param>
     public static async Task<GgufGenerator> CreateAsync(Accelerator accelerator, Stream gguf, int maxSeqLen = 4096, GGUFModel? model = null,
         Action<string, int>? onProgress = null, GgufEngine engine = GgufEngine.Auto, bool ownsStream = false, CancellationToken ct = default,
         Training.LoraAdapterSet? lora = null, long? expertCacheBytes = null, bool? drafts = null, Stream? mmproj = null)
@@ -205,7 +205,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     }
     /// <summary>
     /// The model's vision tower, when it was loaded (<see cref="CreateAsync"/>, mmproj), owned by this generator. A picture in a prompt: <see cref="Qwen3VisionEncoder.EncodeAsync(byte[], int, int)"/> it, build the prompt with one
-    /// &lt;|image_pad|&gt; in its place (<see cref="ChatTemplates.BuildQwen4PromptTokens"/>, pictures), and give <see cref="GenerateAsync"/> the encoded pictures of the whole prompt, in order.
+    /// &lt;|image_pad|&gt; in its place (<see cref="ChatTemplates.BuildChatPrompt"/>, pictures), and give <see cref="GenerateAsync"/> the encoded pictures of the whole prompt, in order.
     /// </summary>
     public Qwen3VisionEncoder? Vision { get; private init; }
     // a number of its own for every picture seen, by its key
@@ -217,8 +217,8 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     /// </summary>
     internal (int[] Ids, int[] Keys, List<ContextPictures.Picture> Places) PlacePictures(int[] promptIds, IReadOnlyList<EncodedPicture> pictures)
     {
-        int pad = (int)Gguf.GetMetadataInt($"{Gguf.Architecture}.ple.image_token_id", -1);
-        if (pad < 0) throw new NotSupportedException("the model's file names no picture token (ple.image_token_id)");
+        int pad = (int)Gguf.GetMetadataInt($"{Gguf.Architecture}.ple.image_token_id", -1);       // Qwen4's files name it, the others only have it in their vocabulary
+        if (pad < 0 && !_tokenizer.TryGetId("<|image_pad|>", out pad)) throw new NotSupportedException("the model has no picture token (<|image_pad|>)");
         int here = promptIds.Count(t => t == pad);
         if (here != pictures.Count) throw new ArgumentException($"the prompt has {here} places for pictures (<|image_pad|>, {pad}), {pictures.Count} were given", nameof(pictures));
         var ids = new List<int>(promptIds.Length + pictures.Sum(p => p.Tokens)); var keys = new List<int>(ids.Capacity); var places = new List<ContextPictures.Picture>();
