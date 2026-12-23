@@ -112,6 +112,12 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
     private readonly int _nEmbd;
     private readonly float _embScale;
     private readonly int _turnO, _turnC, _eos, _bos, _think, _imgBegin, _imgEnd, _audBegin, _audEnd;
+    private readonly int _channelO, _channelC;
+
+    /// <summary>True when the model's own chat template (GGUF <c>tokenizer.chat_template</c>) opens the model turn with an EMPTY thought
+    /// block when thinking is off: <c>&lt;|turn&gt;model\n&lt;|channel&gt;thought\n&lt;channel|&gt;</c>. Gemma 4 12B and 26B-A4B do; E2B/E4B don't
+    /// (their generation prompt is only <c>&lt;|turn&gt;model\n</c>). Read from the template, not assumed per size.</summary>
+    public bool EmptyThoughtWhenThinkingOff { get; }
 
     /// <summary>The model's SentencePiece tokenizer (from the GGUF vocab).</summary>
     public SentencePieceTokenizer Tokenizer => _tok;
@@ -192,6 +198,10 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
         int Id(string s) => _tok.TryGetId(s, out var v) ? v : -1;
         _turnO = Id("<|turn>"); _turnC = Id("<turn|>"); _eos = Id("<eos>"); _bos = Id("<bos>"); _think = Id("<|think|>");
         _imgBegin = Id("<|image>"); _imgEnd = Id("<image|>"); _audBegin = Id("<|audio>"); _audEnd = Id("<audio|>");
+        _channelO = Id("<|channel>"); _channelC = Id("<channel|>");
+        // The template's literal for the empty thought block, as it appears in the jinja source ('\n' escaped).
+        EmptyThoughtWhenThinkingOff = _channelO >= 0 && _channelC >= 0
+            && (model.GetMetadataString("tokenizer.chat_template")?.Contains("'<|channel>thought\\n<channel|>'", StringComparison.Ordinal) ?? false);
 
         var (kvHeads, hd) = GGUFGraphBuilder.GetKvCacheGeometry(model);
         // bf16 KV cache (the default — ~½ KV VRAM). Geordi's BFloat16 CUDA store/load fix shipped in
@@ -227,7 +237,8 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
             await CtrlAsync(rows, _turnO); await TextAsync(rows, "user\n");
             await AppendMediaAsync(rows, imageBlocks, audioBlocks);
             await TextAsync(rows, prompt); await CtrlAsync(rows, _turnC); await TextAsync(rows, "\n");
-            await CtrlAsync(rows, _turnO); await TextAsync(rows, "model\n");
+            await ModelTurnAsync(rows, thinking);
+            // await CtrlAsync(rows, _turnO); await TextAsync(rows, "model\n");   // before 2026-12-23
             return await PrefillAndGenerateAsync(rows, maxNewTokens, onToken);
         }
         finally { DisposeBlocks(imageBlocks); DisposeBlocks(audioBlocks); }
@@ -243,6 +254,18 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
     /// something — the <c>&lt;|think|&gt;</c> toggle and/or a system prompt. With thinking off and no system prompt there is NO
     /// system turn. (Until 2026-12-23 an EMPTY system turn was always emitted: off-template, and the 12B then reasoned at
     /// length in its thought channel on audio turns instead of emitting the empty thought block thinking-off models give.)</summary>
+    /// <summary>The open model turn (the generation prompt): <c>&lt;|turn&gt;model\n</c>, plus the empty thought block
+    /// <c>&lt;|channel&gt;thought\n&lt;channel|&gt;</c> when thinking is off and the model's template writes one
+    /// (<see cref="EmptyThoughtWhenThinkingOff"/>), so the model starts at its answer instead of writing the block itself.</summary>
+    private async Task ModelTurnAsync(List<EmbRow> rows, bool thinking)
+    {
+        await CtrlAsync(rows, _turnO); await TextAsync(rows, "model\n");
+        if (!thinking && EmptyThoughtWhenThinkingOff)
+        {
+            await CtrlAsync(rows, _channelO); await TextAsync(rows, "thought\n"); await CtrlAsync(rows, _channelC);
+        }
+    }
+
     private async Task SystemTurnAsync(List<EmbRow> rows, bool thinking, string? systemPrompt)
     {
         bool think = thinking && _think >= 0, sys = !string.IsNullOrWhiteSpace(systemPrompt);
@@ -279,7 +302,8 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
             await CtrlAsync(rows, _turnO); await TextAsync(rows, "user\n");
             await AppendMediaAsync(rows, imageBlocks, audioBlocks);
             await TextAsync(rows, text); await CtrlAsync(rows, _turnC); await TextAsync(rows, "\n");
-            await CtrlAsync(rows, _turnO); await TextAsync(rows, "model\n");
+            await ModelTurnAsync(rows, chat.Thinking);
+            // await CtrlAsync(rows, _turnO); await TextAsync(rows, "model\n");   // before 2026-12-23
             chat.Turn++;
             return await PrefillAndGenerateAsync(rows, maxNewTokens, onToken);
         }
