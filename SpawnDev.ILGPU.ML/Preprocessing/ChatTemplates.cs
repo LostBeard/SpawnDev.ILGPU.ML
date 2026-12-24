@@ -187,6 +187,30 @@ public static class ChatTemplates
         return ChatFormat.Unknown;
     }
 
+    /// <summary>
+    /// Where the states of a recurrent model are worth keeping while a prompt is read, so that a later prompt can go on from there (as the number of tokens before the place): behind the leading system turns, with which the next
+    /// conversation begins as well, and as far as this conversation's next prompt is sure to repeat this one. That is all of it where a template writes an earlier answer behind the very tokens the prompt ended with (Qwen4 with and
+    /// without reasoning, plain ChatML), and up to the reasoning block where earlier turns are written without one (Qwen3.5). 0: no such place. It looks at the tokens only, so it holds for prompts built elsewhere too.
+    /// </summary>
+    internal static (int System, int Prompt) PlacesToGoOn(SentencePieceTokenizer tok, ChatFormat format, IReadOnlyList<int> ids)
+    {
+        if (format is not (ChatFormat.ChatML or ChatFormat.Qwen4) || !tok.TryGetId("<|im_start|>", out int turn)) return (0, ids.Count);
+        int systemRole = tok.Encode("system\n")[0], developerRole = tok.Encode("developer\n")[0], system = 0, last = -1;
+        bool leading = true, any = false;       // still in the system turns, and there was one
+        for (int i = 0; i < ids.Count; i++)
+        {
+            if (ids[i] != turn) continue;
+            last = i;
+            if (!leading) continue;
+            if (i + 1 < ids.Count && (ids[i + 1] == systemRole || ids[i + 1] == developerRole)) any = true;
+            else { leading = false; if (any) system = i; }
+        }
+        int prompt = ids.Count;
+        if (format == ChatFormat.ChatML && last >= 0 && tok.TryGetId("<think>", out int think))
+            for (int i = last + 1; i < ids.Count; i++) if (ids[i] == think) { prompt = i; break; }
+        return (system, prompt);
+    }
+
     private static void EmitMarker(List<int> ids, SentencePieceTokenizer tok, string marker)
     {
         if (tok.TryGetId(marker, out var id)) ids.Add(id);   // single special-token id (the correct path)

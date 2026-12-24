@@ -3588,7 +3588,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     public void EnableGGUFDecode(Kernels.GGUFDecodeKVCache cache)
     {
         _decodeCache = cache ?? throw new ArgumentNullException(nameof(cache));
-        DecodePastLen = 0; ContextWarning = null;
+        DecodePastLen = 0; ForgetMarksBehind(0); ContextWarning = null;
         if (Experts is { } pool && cache.DeviceBytes > pool.KvReserve)
             Console.WriteLine($"[ExpertStore] WARNING: this K/V store ({cache.MaxSeqLen:N0} tokens, {cache.Precision}) takes {cache.DeviceBytes >> 20:N0} MB, the expert pool left room for {pool.KvReserve >> 20:N0}. When a card "
                 + "runs out of free memory every token gets several times slower: pass the loader this store's contextTokens and kvPrecision.");
@@ -3619,7 +3619,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     internal bool HasPictures => _registry.Pictures is { Pictures.Count: > 0 };
 
     /// <summary>Reset the decode cursor to begin a fresh sequence (reuses the cache allocation).</summary>
-    public void ResetGGUFDecode() { _registry.Pictures?.Set(Array.Empty<Kernels.ContextPictures.Picture>()); DecodePastLen = 0; ContextWarning = null; _convStateCache?.Reset(); _recurrentState?.Reset(); if (_mtp != null) { _mtp.State?.Reset(); _mtp.Upto = 0; } }
+    public void ResetGGUFDecode() { ForgetMarksBehind(0); _registry.Pictures?.Set(Array.Empty<Kernels.ContextPictures.Picture>()); DecodePastLen = 0; ContextWarning = null; _convStateCache?.Reset(); _recurrentState?.Reset(); if (_mtp != null) { _mtp.State?.Reset(); _mtp.Upto = 0; } }
 
     /// <summary>Set the decode cursor to <paramref name="p"/> WITHOUT clearing the KV-cache contents — the
     /// prefix-cache reuse path. When tokens 0..p-1 already hold the bit-identical K/V from a previous request
@@ -3633,7 +3633,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         if (_decodeCache == null)
             throw new InvalidOperationException("Call EnableGGUFDecode(cache) before SetGGUFDecodePastLen.");
         if (p < 0) throw new ArgumentOutOfRangeException(nameof(p));
-        DecodePastLen = p;
+        DecodePastLen = p; ForgetMarksBehind(p);
     }
 
     /// <summary>A recorded command plan ran the decode step at <paramref name="pastLen"/> (<see cref="WebGPUDecodeCapture"/>): the cursor and the states that describe one cursor only go on by a token. The states' operators do not run
@@ -3649,7 +3649,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 
     /// <summary>Detach the KV-cache: clears the session's reference and resets the cursor. Call before
     /// disposing the cache so the session never holds a dangling reference to freed GPU buffers.</summary>
-    public void DisableGGUFDecode() { _decodeCache = null; DecodePastLen = 0; _convStateCache?.Dispose(); _convStateCache = null; _recurrentState?.Dispose(); _recurrentState = null; _mtp?.Close(); }
+    public void DisableGGUFDecode() { _decodeCache = null; DecodePastLen = 0; FreeMarks(); _convStateCache?.Dispose(); _convStateCache = null; _recurrentState?.Dispose(); _recurrentState = null; _mtp?.Close(); }
 
     /// <summary>Run ONE decode/prefill step with the KV-cache active. The step's tokens are written at
     /// the current <see cref="DecodePastLen"/> and attended against all cached history; the cursor then

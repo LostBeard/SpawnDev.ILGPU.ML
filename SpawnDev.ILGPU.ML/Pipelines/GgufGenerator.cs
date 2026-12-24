@@ -293,31 +293,24 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     private const int MinReusePrefix = 16;
 
     /// <summary>
-    /// Veto KV-prefix reuse when the model carries per-step CONV STATE that does not describe cursor P.
-    ///
-    /// K/V is POSITION-ADDRESSED (row = absolute position, RoPE recomputed from it), so reusing the first P
-    /// tokens and restarting at cursor P is bit-identical to a full prefill. `ShortConvStateCache` (LFM2 and
-    /// any short-conv/SSM mixer) is NOT: it is a shift register holding the history for exactly ONE cursor -
-    /// `StatePos`, where the last turn ended. Reusing at any other P feeds the conv layers a history that
-    /// describes DIFFERENT tokens. It is not subtle: the same prompt asked twice returned a different answer
-    /// on CUDA/WebGPU/CPU and outright multilingual garbage on WebGL (measured 2026-07-16). It fires on a new
-    /// conversation without a reload (the system-prompt prefix still matches!), an edited system prompt, or a
-    /// re-ask - and P == StatePos only in the plain append-only case, which is why single-turn testing missed it.
-    ///
-    /// Correct and cheap: fall back to a FULL prefill (P=0), which zero-pads and rebuilds the state from
-    /// scratch. Only conv-state models pay it; K/V-only archs (qwen/gemma) keep full reuse. A future
-    /// optimization could snapshot conv state per position, but correctness comes first.
+    /// The places of this prompt where the states of a recurrent model are kept while it is read (<see cref="InferenceSession.KeepStates"/>). K/V rows are addressed by position, so any common beginning of two prompts can be reused. The
+    /// states of Gated DeltaNet, short convolutions and their like describe one cursor: reused anywhere else they are the history of DIFFERENT tokens (the same prompt asked twice had two answers, and garbage on WebGL, 2026-07-16). So a
+    /// prompt goes on where the last answer ended, or at one of these places (<see cref="InferenceSession.GoOnFrom"/>).
     /// </summary>
-    private int ConvStateAllowsReuse(int P)
+    private IReadOnlyList<(int At, int Mark)> StatesToKeep(int[] promptIds, int from)
     {
-        if (P <= 0) return P;
-        // Gated DeltaNet / PLE state (Qwen3-Next, Qwen4) describes one cursor as well: same veto.
-        var rec = _session.RecurrentState;
-        if (rec != null && rec.NumStates > 0 && P != rec.StatePos) return 0;
-        var conv = _session.ConvStateCache;
-        if (conv == null || conv.NumLayers == 0) return P;   // no conv state (qwen/gemma): reuse is valid
-        return P == conv.StatePos ? P : 0;
+        if (!EnablePrefixCache || !_session.HasCursorStates) return Array.Empty<(int, int)>();
+        var (system, prompt) = PlacesToGoOn?.Invoke(promptIds) ?? ChatTemplates.PlacesToGoOn(_tokenizer, _chatFormat ??= ChatTemplates.DetectChatFormat(Gguf), promptIds);
+        var keep = new List<(int, int)>();
+        if (system >= FewestSystemTokensToKeep && system > from) keep.Add((system, 0));
+        if (prompt > from && prompt > system) keep.Add((prompt, 1));
+        return keep;
     }
+    private ChatTemplates.ChatFormat? _chatFormat;
+    /// <summary>A system text shorter than this is read again with every new conversation: keeping its state takes a pass through the model of its own.</summary>
+    internal int FewestSystemTokensToKeep { get; set; } = 64;
+    /// <summary>Tests: the places instead of <see cref="ChatTemplates.PlacesToGoOn"/>, for a model without a chat template.</summary>
+    internal Func<int[], (int System, int Prompt)>? PlacesToGoOn { get; set; }
 
     /// <summary>
     /// Answers use the model's own drafts when they were loaded (<see cref="CreateAsync"/>, drafts). The tokens are those of decoding one at a time, greedy or
@@ -483,22 +476,12 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
             int maxP = Math.Min(_cachedIds.Length, promptIds.Length - 1);
             while (P < maxP && _cachedIds[P] == keys[P]) P++;
             if (P < MinReusePrefix) P = 0;
-            P = ConvStateAllowsReuse(P);
         }
 
-        int[] stepIds; // prefill tokens for step 0 (whole prompt, or just the new suffix on reuse)
-        if (P > 0)
-        {
-            // Reuse path: leave the cached K/V for tokens 0..P-1 in place, set the cursor to P, prefill P..end.
-            _session.SetGGUFDecodePastLen(P);
-            stepIds = promptIds[P..];
-        }
-        else
-        {
-            // No reuse: full prefill from position 0 (original behavior).
-            _session.ResetGGUFDecode();
-            stepIds = promptIds;
-        }
+        // the cursor goes there, or to where a recurrent model's states allow it: the K/V rows of tokens 0..P-1 stay in place (0: an empty context)
+        P = _session.GoOnFrom(P);
+        int[] stepIds = P > 0 ? promptIds[P..] : promptIds; // prefill tokens for step 0 (whole prompt, or just the new suffix on reuse)
+        var keepStates = StatesToKeep(promptIds, P);
         if (_session.TakesPictures) _session.SetPictures(places ?? new());
         LastReusedPrefix = P;
         ForgetCachedRowsFrom(P);
@@ -661,13 +644,9 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
 
                 async Task<IReadOnlyDictionary<string, Tensor>> RunDirectAsync()
                 {
-                    var idView = UploadInputIds(stepIds);
+                    Tensor Upload(int[] ids) => new(UploadInputIds(ids), new[] { 1, ids.Length }, "input_ids");
                     _session.MtpFollows = drafting;
-                    try
-                    {
-                        return await _session.RunDecodeStepAsync(new Dictionary<string, Tensor>
-                        { ["input_ids"] = new Tensor(idView, new[] { 1, stepIds.Length }, "input_ids") });
-                    }
+                    try { return await _session.RunPromptAsync(stepIds, step == 0 ? keepStates : Array.Empty<(int, int)>(), Upload, x => _session.RunDecodeStepAsync(x)); }
                     finally { _session.MtpFollows = false; }
                 }
 
@@ -765,12 +744,9 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
             int maxP = Math.Min(_cachedIds.Length, promptIds.Length - 1);
             while (P < maxP && _cachedIds[P] == promptIds[P]) P++;
             if (P < MinReusePrefix) P = 0;
-            P = ConvStateAllowsReuse(P);
         }
-
-        int[] stepIds;
-        if (P > 0) { _session.SetGGUFDecodePastLen(P); stepIds = promptIds[P..]; }
-        else { _session.ResetGGUFDecode(); stepIds = promptIds; }
+        P = _session.GoOnFrom(P);
+        int[] stepIds = P > 0 ? promptIds[P..] : promptIds;
         if (_session.TakesPictures) _session.SetPictures(Array.Empty<ContextPictures.Picture>());      // not those of the answer before
         LastReusedPrefix = P;
         ForgetCachedRowsFrom(P);
