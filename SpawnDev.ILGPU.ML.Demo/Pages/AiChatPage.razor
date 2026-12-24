@@ -227,6 +227,7 @@
         if (FromAddress() is { } named) _models.Insert(0, named);
         _window = JS.Get<Window>("window"); _window.AddEventListener<Event>("graphicsreleased", OnGraphicsReleased);
     }
+    protected override async Task OnInitializedAsync() { if (TakeSaved() is { } saved) await LoadWithAsync(saved.Model, saved.Kept, saved.Typed); }
     Window? _window;
 
     /// <summary>The visitor left this page, which gave the graphics card back (js/graphics-release.js), and came back with the back button. The browser kept the page as it was: with a conversation in it, it goes on from there; otherwise it starts anew.</summary>
@@ -334,11 +335,14 @@
     // memory for its experts.
     bool _lost; ModelOption? _loaded; long _poolMB;
     bool _left;      // the graphics card was given back because the visitor left the page: nothing went wrong
-    string LostText => _left ? "You left this page, so it gave the graphics card back." : "The browser lost the graphics card. That happens when its memory runs out or its driver restarts.";
+    bool _cardTaken; // the browser gives this page no graphics card any more; a page loaded anew gets one
+    string LostText => _left ? "You left this page, so it gave the graphics card back." : _cardTaken ? "The browser took the graphics card away from this page. That happens when its memory runs out." : "The browser lost the graphics card. That happens when its memory runs out or its driver restarts.";
     long? LessMB => _loaded?.Arch == "qwen4exp" || _poolMB > 0 || _loaded?.ExpertMB != null ? Math.Max(1000, (_poolMB > 0 ? _poolMB : _loaded?.ExpertMB ?? 6000) * 3 / 4) : null;
     string LoadAgainLabel => LessMB != null && !_left ? "Load it again with less graphics memory" : "Load it again";
 
     bool DeviceGone => _lost || _accelerator is SpawnDev.ILGPU.WebGPU.WebGPUAccelerator { IsDeviceLost: true };
+
+    void Say(string error) { if (_left) JS.Log(error); else JS.LogError(error); }      // what was waiting for the card when the page was left fails, and that is no error
 
     void OnDeviceLost(string reason, string message)
     {
@@ -346,13 +350,60 @@
         InvokeAsync(() => { _lost = true; _genCts?.Cancel(); _warmCts?.Cancel(); if (_state == LoadState.Loading) _loadCts?.Cancel(); StateHasChanged(); });
     }
 
+    /// <summary>
+    /// After an error of the graphics card: is it gone? The browser reports a lost device a moment after what was waiting for it has failed. Safari does not report it when it ends its graphics process for want of memory: every call fails or waits for
+    /// ever, and the page gets no adapter any more (seen with Qwen4 in Safari 27, 2026-12-24); the same page loaded anew has one at once.
+    /// </summary>
+    async Task<bool> CardIsGoneAsync()
+    {
+        for (int i = 0; i < 20 && !DeviceGone; i++) await Task.Delay(50);
+        if (!DeviceGone && _accelerator is SpawnDev.ILGPU.WebGPU.WebGPUAccelerator)
+            try
+            {
+                using var gpu = JS.Get<GPU?>("navigator.gpu"); async Task<bool> None() { using var adapter = gpu == null ? null : await gpu.RequestAdapter(); return adapter == null; }
+                // none now: what this page had on the card is gone. None a second later either: only a page loaded anew gets one (the browser may be starting its graphics process again, Tuvok)
+                if (await None()) { _lost = true; await Task.Delay(1000); _cardTaken = await None(); JS.Log($"[AiChat] the browser took the graphics card away{(_cardTaken ? " and gives this page none any more" : "")}"); }
+            }
+            catch (Exception ex) { JS.Log($"[AiChat] asking for the graphics card: {ex.Message}"); }
+        return DeviceGone;
+    }
+
     async Task LoadAgainAsync()
     {
         if (_loaded is not { } model || _busy) return;
         var kept = _messages.Select(m => new ChatMessage { Role = m.Role, Content = m.Content }).ToList(); string typed = _input; var less = _left ? null : LessMB;
         if (kept.Count > 0 && kept[^1].Role == "user") { typed = kept[^1].Content; kept.RemoveAt(kept.Count - 1); }      // it got no answer: back into the box
-        await CloseDeviceAsync(); await LoadModelAsync(less is { } mb ? model with { ExpertMB = mb } : model);
+        if (less is { } mb) model = model with { ExpertMB = mb };
+        if (_cardTaken && Save(model, kept, typed)) { JS.CallVoid("location.reload"); return; }
+        await CloseDeviceAsync(); await LoadWithAsync(model, kept, typed);
+    }
+
+    async Task LoadWithAsync(ModelOption model, List<ChatMessage> kept, string typed)
+    {
+        await LoadModelAsync(model);
         if (_state == LoadState.Ready) { _messages.AddRange(kept); _input = typed; StateHasChanged(); await ScrollToBottom(); }
+    }
+
+    // The conversation over a reload of this tab, and only that: read once, then removed.
+    const string SavedKey = "ai-chat-again";
+    bool Save(ModelOption model, List<ChatMessage> kept, string typed)
+    {
+        try
+        {
+            var messages = new System.Text.Json.Nodes.JsonArray(); foreach (var m in kept) messages.Add((System.Text.Json.Nodes.JsonNode)new System.Text.Json.Nodes.JsonObject { ["role"] = m.Role, ["text"] = m.Content });
+            JS.CallVoid("sessionStorage.setItem", SavedKey, new System.Text.Json.Nodes.JsonObject { ["model"] = model.Label, ["experts"] = model.ExpertMB, ["typed"] = typed, ["messages"] = messages }.ToJsonString()); return true;
+        }
+        catch (Exception ex) { JS.LogError($"[AiChat] the conversation could not be kept: {ex.Message}"); return false; }
+    }
+    (ModelOption Model, List<ChatMessage> Kept, string Typed)? TakeSaved()
+    {
+        try
+        {
+            using var storage = JS.Get<Storage>("sessionStorage"); if (storage.GetItem(SavedKey) is not { } text) return null; JS.CallVoid("sessionStorage.removeItem", SavedKey);
+            var saved = System.Text.Json.Nodes.JsonNode.Parse(text)!; if (_models.Find(m => m.Label == (string?)saved["model"]) is not { } model) return null;
+            return (model with { ExpertMB = (long?)saved["experts"] }, saved["messages"]!.AsArray().Select(m => new ChatMessage { Role = (string)m!["role"]!, Content = (string)m["text"]! }).ToList(), (string?)saved["typed"] ?? "");
+        }
+        catch (Exception ex) { JS.LogError($"[AiChat] the kept conversation could not be read: {ex.Message}"); return null; }
     }
 
     async Task CloseDeviceAsync()
@@ -361,7 +412,7 @@
         try { await EndWarmUpAsync(); } catch { }
         foreach (var close in new Action[] { Forget, () => _pipeline?.Dispose(), () => _openModel?.Dispose(), () => _accelerator?.Dispose(), () => _context?.Dispose() })
             try { close(); } catch (Exception ex) { JS.Log($"[AiChat] closing the lost device: {ex.Message}"); }
-        _pipeline = null; _openModel = null; _accelerator = null; _context = null; _lost = _left = false;
+        _pipeline = null; _openModel = null; _accelerator = null; _context = null; _lost = _left = _cardTaken = false;
     }
 
     async Task LoadModelAsync(ModelOption model)
@@ -443,8 +494,7 @@
         catch (Exception ex)
         {
             JS.LogError($"[AiChat] load failed: {ex.GetType().Name}: {ex.Message}");
-            for (int i = 0; i < 20 && !DeviceGone; i++) await Task.Delay(50);
-            if (DeviceGone) _lost = true;
+            if (await CardIsGoneAsync()) _lost = true;
             Fail($"{ex.GetType().Name}: {ex.Message}");
         }
         await InvokeAsync(StateHasChanged);
@@ -545,7 +595,7 @@
     async Task WarmUpAsync()
     {
         var clock = System.Diagnostics.Stopwatch.StartNew(); bool whole = false; _warmCts = new System.Threading.CancellationTokenSource();
-        try { await _pipeline!.WarmUpAsync(Settings(), ct: _warmCts.Token, popularExperts: System.Web.HttpUtility.ParseQueryString(JS.Get<string>("location.search") ?? "")["list"] != "0", system: _systemWarm ? _system : null); whole = !_warmCts.IsCancellationRequested; } catch (Exception ex) { JS.LogError($"[AiChat] warm-up: {ex.Message}"); }
+        try { await _pipeline!.WarmUpAsync(Settings(), ct: _warmCts.Token, popularExperts: System.Web.HttpUtility.ParseQueryString(JS.Get<string>("location.search") ?? "")["list"] != "0", system: _systemWarm ? _system : null); whole = !_warmCts.IsCancellationRequested; } catch (Exception ex) { if (await CardIsGoneAsync()) _ = InvokeAsync(StateHasChanged); Say($"[AiChat] warm-up: {ex.Message}"); }
         JS.Log($"[AiChat] warm-up {(whole ? "done" : "stopped")} after {clock.Elapsed.TotalSeconds:F1} s{(_pipeline?.Generator.RecordingMs is { } r ? $", the recording {r.All / 1000:F1} s of it" : "")}");
     }
     async Task EndWarmUpAsync() { if (_warming is not { } w) return; _warmCts?.Cancel(); await w; _warming = null; }
@@ -559,6 +609,7 @@
         _busy = true; _streaming = "";
         StateHasChanged();
         await ScrollToBottom(); await EndWarmUpAsync();
+        if (_lost) { _busy = false; StateHasChanged(); return; }      // the card went during the warm-up: the question waits for the model to be loaded again
 
         var convo = _messages.Select(m => (m.Role, m.Content)).ToList(); if (_system != null) convo.Insert(0, ("system", _system));
         _long = _pipeline.ExpertMisses != null && text.Length > 6000; if (_long) StateHasChanged();      // measured: 4,500 tokens in 58 s, an RTX 2060 with 12 GB
@@ -637,10 +688,9 @@
         }
         catch (Exception ex)
         {
-            JS.LogError($"[AiChat] generate failed: {ex.Message}");
-            for (int i = 0; i < 20 && !DeviceGone; i++) await Task.Delay(50);      // the browser reports a lost device a moment after what was waiting for it has failed
+            bool gone = await CardIsGoneAsync(); Say($"[AiChat] generate failed: {ex.Message}");
             // what was written so far stays, and the page says what happened
-            if (DeviceGone) { _lost = true; if (_streaming.Trim().Length > 0) _messages.Add(new ChatMessage { Role = "assistant", Content = _streaming.Trim() + " […stopped]" }); }
+            if (gone) { _lost = true; if (_streaming.Trim().Length > 0) _messages.Add(new ChatMessage { Role = "assistant", Content = _streaming.Trim() + " […stopped]" }); }
             else _messages.Add(new ChatMessage { Role = "assistant", Content = $"[error: {ex.Message}]" });
         }
         finally
