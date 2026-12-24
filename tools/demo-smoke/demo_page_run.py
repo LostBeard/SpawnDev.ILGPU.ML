@@ -20,6 +20,8 @@ send; on /image-to-3d pick the first drawn picture) run in order, each as soon a
 --kill-after-gb N ends Chrome the hard way (as a crash or a closed browser does) once N GB were requested, starts it again on the same profile and
 runs the page's steps again. Checks, all must hold for exit code 0:
   - the page's result is shown (a video, a picture, a 3D model, generated text, an answer);
+  - with --shot, on a page with a fixed seed (/video): its first frame looks like reference/<page>.png. When the defaults change on purpose, LOOK at the
+    new <shot>-result.png and store it there (208 x 120 is enough);
   - download progress was visible while bytes were arriving (the #active-downloads bar), and the page's own line said it was loading then;
   - no file is started from byte 0 twice within a session (one-byte ranges are size probes and do not count; a range may ask past the end of
     the file, so a file's requested bytes can exceed its size by up to one segment);
@@ -207,6 +209,24 @@ FETCH_HOOK = r"""
 """
 
 
+REFERENCES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "reference")
+SAME_PICTURE = 0.65
+
+
+def likeness(picture, reference):
+    """How alike two pictures are as a whole: the correlation of their colours at 26 x 15. MEASURED on /video's fox (2026-12-24, RTX 4070): 0.81 to 0.93 for other frames of the same
+    clip from two runs, 0.73 to 0.81 for one seed on two versions of ILGPU, 0.55 for another seed, 0.32 to 0.38 for the clip that came out posterised (640x352) and passed as "video shown"."""
+    from PIL import Image
+    def small(path):
+        with Image.open(path) as im: v = [float(c) for px in im.convert("RGB").resize((26, 15), Image.BOX).getdata() for c in px]
+        for ch in range(3):
+            mean = sum(v[ch::3]) / len(v[ch::3]); v[ch::3] = [c - mean for c in v[ch::3]]
+        return v
+    a, b = small(picture), small(reference)
+    norm = (sum(x * x for x in a) * sum(y * y for y in b)) ** 0.5
+    return sum(x * y for x, y in zip(a, b)) / norm if norm else 0.0
+
+
 def status_js(page):
     return r"""
 (async () => {
@@ -300,6 +320,8 @@ async def session(args, page, log, state, clear_first, kill_after_gb):
             cdp = Cdp(ws)
             await cdp.call("Runtime.enable"); await cdp.call("Page.enable")
             await cdp.call("Page.addScriptToEvaluateOnNewDocument", source=FETCH_HOOK)
+            if args.inject:
+                with open(args.inject, encoding="utf-8") as f: await cdp.call("Page.addScriptToEvaluateOnNewDocument", source=f.read())
             await cdp.call("Page.navigate", url=args.url)
             for _ in range(240):
                 await asyncio.sleep(0.5)
@@ -357,6 +379,10 @@ async def session(args, page, log, state, clear_first, kill_after_gb):
                 if kill_after_gb and down >= kill_after_gb * 1e9:
                     chrome.kill(); killed = True; verdict = f"killed at {down / 1e9:.2f} GB requested"; break
             if not killed:
+                if args.report:
+                    expr, path = args.report
+                    with open(path, "w", encoding="utf-8") as f: f.write(str(await cdp.eval(expr)))
+                    print("report:", path, flush=True)
                 if args.shot:
                     shot = await cdp.call("Page.captureScreenshot", format="png", captureBeyondViewport=True)
                     with open(args.shot, "wb") as f: f.write(base64.b64decode(shot["data"]))
@@ -414,6 +440,13 @@ async def run(args):
     print(f"samples with bytes arriving: {state['samples_downloading']}, of which the page's own line said it was loading: {state['samples_saying_loading']}")
     if state["samples_downloading"] and state["samples_saying_loading"] < 0.8 * state["samples_downloading"]:
         state["problems"].add(f"the page's line said it was loading in {state['samples_saying_loading']} of {state['samples_downloading']} samples taken while bytes were arriving")
+    reference = os.path.join(REFERENCES, name + ".png")
+    if state.get("picture") and args.setup: print("result picture: not compared, --setup changed what the page draws")
+    elif state.get("picture") and not os.path.exists(reference): print(f"result picture: LOOK at it, there is no {reference} to compare it with")
+    elif state.get("picture"):
+        same = likeness(state["picture"], reference)
+        print(f"result picture: {same:.2f} like the reference (at least {SAME_PICTURE})")
+        if same < SAME_PICTURE: state["problems"].add(f"the picture does not look like the reference ({same:.2f}, at least {SAME_PICTURE}): LOOK at {state['picture']} beside {reference}")
     print("VERDICT:", verdict)
     for p in sorted(state["problems"]): print("PROBLEM:", p)
     ok = verdict.startswith(page["result"]) and not state["problems"]
@@ -431,6 +464,8 @@ def main(default_page=None):
     ap.add_argument("--slack-mb", type=float, default=400, help="bytes allowed beyond a file's size: one part (128 MiB) plus the segments in flight, twice")
     ap.add_argument("--kill-after-gb", type=float, default=0, help="end Chrome the hard way once this many GB were requested, then run again on the same profile")
     ap.add_argument("--shot", default="", help="write a PNG of the page at the end of the run (is the result RIGHT, not just there)")
+    ap.add_argument("--inject", default="", help="a JavaScript file that runs in the page before its own scripts (a probe)")
+    ap.add_argument("--report", nargs=2, metavar=("JS", "FILE"), help="write this expression's value to a file at the end of the run (what a probe found)")
     ap.add_argument("--setup", default="", help="JavaScript run before the first step (select a model, a size)")
     ap.add_argument("--chrome-arg", action="append", default=[], help="an extra Chrome flag, repeatable: --chrome-arg=--disable-gpu is a machine without a GPU "
                     "(no WebGPU, software WebGL), where a page must fall back on its own (2026-12-21, /generate)")
