@@ -357,13 +357,30 @@ model has to be stored and that a private window may be the reason.
   fail; with a script in the page that copies such parts 12 pass, and the 13th expected Safari to make a deleted folder anew when it is only listed (changed). Fixed in SpawnJS 3.0.20. A download
   that was interrupted before the fix would have gone on at the wrong place: the store drops a part larger than a part can be (`OpfsModelCache_APartThatIsTooLargeIsNotContinued`). A sync handle in a worker and a response's `pipeTo` write right there; `pipeTo` of a
   stream that hands on views does not.
-- Open: Qwen4's own tests there (the live page does not have them yet), and the storage tests with the fix, both as soon as the next version is live. And whether the full model runs: the page is not isolated, so its experts come without shared memory.
+- The live page of 12-24 (b3a2fcdd, with SpawnJS 3.0.20): 25 passed, 1 failed, 2 skipped on each of the Mac, the iPhone and the iPad, Qwen4's nine tests among them. The one that failed sends a file handle to a worker, which Safari refuses; the test
+  opens the files by their path now (branch lore/safari-store).
+- Open: the full model there. The page is not isolated, so its experts come without shared memory.
 
 **Safari keeps a second copy of what is stored** (WebKit bug 337393; seen here in Playwright's WebKit 27.2 with `tools/browser-probes/webkit_leftover_probe.js`: each closed `createWritable()` leaves its temporary file, also after the file is removed and the browser
-is closed; an aborted write leaves nothing). The page's storage estimate does not show it. PLAN, waiting for TJ's go (a workaround): in Safari the store writes through a sync access handle in a worker. Measured in Safari 27, 26.4 and on an iPhone 17:
+is closed; an aborted write leaves nothing). The page's storage estimate does not show it. Measured with the real Safari 27.2 on macOS 15.8.3: 200 MB written cost 400 MB, and 200 MB stay after the file is removed and Safari is started again
+([LostBeard/safari-opfs-leftover-files](https://github.com/LostBeard/safari-opfs-leftover-files), page, script and output).
 
-- 64 MB in 34 to 57 ms (createWritable 24 to 33); the worker has to open the file by its path, a file handle cannot be sent to it (DataCloneError)
-- a worker that ends in the middle leaves a short file, so: write under another name, flush, close, `handle.move(directory, name)` (both arguments; also onto a file that exists)
-- tests (Tuvok): a worker killed in the middle of a part; the page closed between close and rename: the sweep removes such files, never one that a second tab is writing; two tabs, and removing a model during its download, as now
-- which browser: no sign of the fault itself was found; "cannot send a file handle to a worker" is WebKit's behaviour today, and going the new way once too often costs next to nothing
-- a public issue on our side with WebKit's number. `OPFSRangeReader` needs the path as well, it reads through slices in Safari (Data)
+DECIDED (TJ, 2026-12-24): the fix goes into ML, and the page needs no warning. BUILT on lore/safari-store, needs SpawnJS 3.0.21: the store writes its parts through SpawnJS's `OPFSFileWriter`. Where a file handle cannot be sent to a worker (Safari), that is a sync
+access handle in a worker; elsewhere it is `createWritable()` as before.
+
+- Every writer has a file of its own, `000002.<32 hex digits>.writing`, renamed when it is whole. Two tabs that load the same model do not disturb each other, also in Safari 26 and iOS, where a page can remove a file another one is writing.
+- The sweep (`OPFSFileWriter.RemoveUnfinished`) removes what ended pages left, whatever its age, and nothing that is being written: a writer holds a lock (`navigator.locks`), which goes with its worker.
+- Speed, 128 MiB in the real Safari 27.2 on one virtual M1 Mac, 5 runs each: 246 ms (212 to 345) against 171 (72 to 273) with `createWritable()`.
+- Tests: `OpfsModelCache_ThroughAWorker_AsInSafari` (Chrome is made to refuse handles as Safari does: an ended page, the sweep beside a living writer, two tabs with one model) and SpawnJS's own in Safari, Firefox and Chrome.
+- `OPFSRangeReader` opens files by their path in Safari, 4,096 rows in 5 to 15 ms; through slices it took about 800 ms for 2,048. Safari gives a file's time of change in whole seconds, so `Open` waits until the second of a file just written is over.
+- Not measured: a disk that is really full, two tabs on an iPhone or iPad (WebDriver cannot open the second there), and the storage tests in the real Safari with this version, which need it live.
+
+### Two tabs that load the same model (Lore and Tuvok, 2026-12-24, branch lore/two-tabs)
+
+Older than the store for Safari, and in every browser: the gate in `HttpModelDownloader` is one page's. A second tab goes on from what the first has stored and writes the same parts. MEASURED in Chrome with the two tabs in a fixed order
+(`OpfsModelCache_TwoTabsLoadOneModel`): the first tab is through and reads its model, and the second sets its entry back to "not complete".
+
+- One lock per entry with `navigator.locks`, named after the entry's path in the origin's storage (all demos on one host share it). `IExclusiveModelStore.TryHoldAsync` gives the entry to one page or answers "taken" at once.
+- The second tab waits, shows the first one's progress (`ModelDownloadProgress.InAnotherTab`, AI Chat says so in words), then opens the stored model. When the first tab is closed, the browser gives its lock back and the second goes on from its bytes.
+- A cancelled wait ends at once. Removing, clearing and evicting an entry and the sweep of leftovers take the same lock: what another tab is loading stays.
+- Not covered: a tab that keeps the lock and does nothing any more (a phone that puts a page to sleep in the middle of a download, if it keeps the lock then; not measured). The second tab would wait until it is cancelled or that tab is closed; the page says why it waits.

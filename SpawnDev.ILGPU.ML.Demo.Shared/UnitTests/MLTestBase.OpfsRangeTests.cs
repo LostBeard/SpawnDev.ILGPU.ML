@@ -256,8 +256,9 @@ public abstract partial class MLTestBase
                 await cache.PutAsync("held", new MemoryStream(file));
                 using var other = QuickWorker.CreateWorkerFromJS("""
                     const held = [];
-                    self.onmessage = async ({ data: [mode, files] }) => {
-                        let shares = true;
+                    self.onmessage = async ({ data: [mode, paths] }) => {
+                        let shares = true; const files = [];      // by path: Safari does not send a file handle to a worker
+                        for (const path of paths) { let d = await navigator.storage.getDirectory(); for (const n of path.slice(0, -1)) d = await d.getDirectoryHandle(n); files.push(await d.getFileHandle(path.at(-1))); }
                         try { for (const f of files) held.push(await f.createSyncAccessHandle({ mode })); } catch (e) { self.postMessage(`${e}`); return; }
                         try { (await files[0].createSyncAccessHandle({ mode })).close(); } catch { shares = false; }     // a second handle beside the first: Chrome's read-only ones; Firefox has none, there every handle is alone
                         self.postMessage(shares ? 'held, shared' : 'held, alone');
@@ -267,7 +268,9 @@ public abstract partial class MLTestBase
                 other.OnMessage += e => answer.TrySetResult(e.GetData<string>());
                 await using (var s = (OpfsEntryStream)(await cache.OpenCachedAsync("held"))!)
                 {
-                    other.PostMessage(new object[] { mode, onlyMiddle ? new[] { s.Files![1] } : s.Files!.ToArray() });
+                    using var navigator = SpawnJSRuntime.Instance!.Get<Navigator>("navigator"); using var storage = navigator.Storage; using var root = await storage.GetDirectory();
+                    var paths = new List<string[]>(); foreach (var f in onlyMiddle ? new[] { s.Files![1] } : s.Files!.ToArray()) paths.Add((await root.Resolve(f))!.ToArray());
+                    other.PostMessage(new object[] { mode, paths.ToArray() });
                     if (await answer.Task.WaitAsync(TimeSpan.FromSeconds(10)) is var a && !a.StartsWith("held")) throw new Exception($"{mode}: the other side could not open the files: {a}"); shares = a == "held, shared"; if (shares && mode != "read-only") throw new Exception("two handles that may write share a file");
                 }
                 bool sync = await Ranges($"held {held}");

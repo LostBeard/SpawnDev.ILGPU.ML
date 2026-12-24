@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using SpawnDev.SpawnJS.Toolbox;
 using SpawnDev.ILGPU.ML.Hub;
 using SpawnDev.SpawnJS;
 using SpawnDev.SpawnJS.JSObjects;
@@ -631,6 +633,162 @@ public abstract partial class MLTestBase
     }
 
     /// <summary>
+    /// The store as Safari uses it: parts written through a worker, under another name until they are whole (OPFSFileWriter). The bytes, a cancelled download that keeps its last part, a page that ends in the middle of a part, and the sweep, which
+    /// removes what such a page left and never what another writer is writing.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task OpfsModelCache_ThroughAWorker_AsInSafari() => await RunTest(async accelerator =>
+    {
+        const int Part = 200_000, Size = 1_050_000; const string dirName = "ilgpu-ml-test-worker"; var js = RequireBrowserRuntime(); using var cache = new OpfsModelCache(js) { CacheDirectoryName = dirName, PartBytes = Part };
+        if (!await cache.IsAvailableAsync()) throw new UnsupportedTestException("OPFS unavailable in this context");
+        using var navigator = js.Get<Navigator>("navigator"); using var storage = navigator.Storage; using var root = await storage.GetDirectory(); using var dir = await root.GetDirectoryHandle(dirName);
+        async Task<List<string>> Names(string key) { var l = new List<string>(); using var parts = await dir.GetDirectoryHandle(key + ".parts"); foreach (var e in await parts.ValuesList()) { l.Add(e.Name); e.Dispose(); } l.Sort(StringComparer.Ordinal); return l; }
+        // the names, with each unfinished one as its part and "writing": the number between them is the writer's own
+        async Task<string> Now(string key) => string.Join(",", (await Names(key)).Select(n => n.EndsWith(OPFSFileWriter.Ending) ? n[..6] + " writing" : n));
+        async Task Right(string key, string what)
+        {
+            await using var s = await cache.OpenCachedAsync(key) ?? throw new Exception($"{what}: not there"); if (s.Length != Size) throw new Exception($"{what}: {s.Length} bytes"); var b = new byte[Size]; s.Position = 0; await s.ReadExactlyAsync(b);
+            for (int i = 0; i < Size; i++) if (b[i] != PlaceStream.At(i)) throw new Exception($"{what}: byte {i} is wrong");
+            if ((await Names(key)).Any(n => n.EndsWith(OPFSFileWriter.Ending))) throw new Exception($"{what}: left behind {string.Join(",", await Names(key))}");
+        }
+        var was = OPFSFileWriter.InWorker; OPFSFileWriter.InWorker = true; Stream? live = null;
+        try
+        {
+            await cache.PutAsync("whole", new PlaceStream(Size)); if ((await Names("whole")).Count != 6) throw new Exception("parts: " + string.Join(",", await Names("whole"))); await Right("whole", "stored at once");
+
+            // a download that stops keeps all it wrote, its last part too, and goes on after it
+            await using (var w = await ((IResumableModelStore)cache).OpenWriteAsync("stopped", 0)) await w.WriteAsync(Piece(0, 450_000));
+            if (string.Join(",", await Names("stopped")) != "000000,000001,000002") throw new Exception("after stopping: " + string.Join(",", await Names("stopped")));
+            await using (var w = await ((IResumableModelStore)cache).OpenWriteAsync("stopped", 450_000)) await w.WriteAsync(Piece(450_000, Size - 450_000));
+            var sizes = await Names("stopped"); if (sizes.Any(n => n.EndsWith(OPFSFileWriter.Ending))) throw new Exception("after going on: " + string.Join(",", sizes));
+
+            // the page ends in the middle of the third part: two parts count, the third is there under another name, uses the disk, and is swept
+            var ended = await ((IResumableModelStore)cache).OpenWriteAsync("ended", 0); await ended.WriteAsync(Piece(0, 450_000)); OPFSFileWriter.EndWorker();
+            if (await Now("ended") != "000000,000001,000002 writing") throw new Exception("after the page ended: " + await Now("ended"));
+            var listed = (await cache.ListCachedAsync()).Single(e => e.Key == "ended"); if (listed.SizeBytes != 450_000) throw new Exception($"the list says {listed.SizeBytes} bytes, the disk has 450,000");
+            // another tab writes meanwhile: its unfinished part stays, whatever the sweep takes
+            live = await ((IResumableModelStore)cache).OpenWriteAsync("live", 0); await live.WriteAsync(Piece(0, 50_000));
+            long freed = 0; for (int tries = 0; freed == 0 && tries < 40; tries++) { freed = await cache.SweepOrphansAsync(); if (freed == 0) await Task.Delay(50); }      // the ended worker's locks go a moment later
+            if (freed != 50_000) throw new Exception($"{freed} bytes swept, the ended page left 50,000"); if (await Now("ended") != "000000,000001") throw new Exception("after the sweep: " + await Now("ended"));
+            if (await Now("live") != "000000 writing") throw new Exception("the sweep took what is being written: " + await Now("live"));
+            // and a second tab that loads the same model takes nothing from the first: both end, with the same bytes. Chrome refuses to remove what is being written, Safari 26 and iOS do not: so nobody may even ask for it
+            js.CallVoid("eval", "(() => { const p = FileSystemDirectoryHandle.prototype, was = p.removeEntry; self.removeAsked = []; p.removeEntry = function (name, ...rest) { self.removeAsked.push(name); return was.call(this, name, ...rest) }; self.removeAsBefore = () => { p.removeEntry = was; delete self.removeAsBefore } })()");
+            await using (var second = await ((IResumableModelStore)cache).OpenWriteAsync("live", 0))
+            {
+                js.CallVoid("removeAsBefore"); var asked = js.Get<string[]>("removeAsked"); if (asked.Any(n => n.EndsWith(OPFSFileWriter.Ending))) throw new Exception("the second tab wants to remove " + string.Join(",", asked));
+                await second.WriteAsync(Piece(0, 30_000)); if (await Now("live") != "000000 writing,000000 writing") throw new Exception("two tabs: " + await Now("live"));
+                await live.WriteAsync(Piece(50_000, 10_000)); await live.DisposeAsync(); if (await Now("live") != "000000,000000 writing") throw new Exception("the first tab is through: " + await Now("live"));
+                await second.WriteAsync(Piece(30_000, 30_000));
+            }
+            if (await Now("live") != "000000") throw new Exception("both tabs are through: " + await Now("live"));
+            await using (var w = await ((IResumableModelStore)cache).OpenWriteAsync("ended", 2 * Part)) await w.WriteAsync(Piece(2 * Part, Size - 2 * Part)); if ((await Names("ended")).Count != 6) throw new Exception("after going on: " + string.Join(",", await Names("ended")));
+        }
+        finally { js.CallVoid("eval", "self.removeAsBefore?.()"); if (live != null) await live.DisposeAsync(); OPFSFileWriter.InWorker = was; await cache.ClearAllAsync(); }
+        static byte[] Piece(long at, int n) { var b = new byte[n]; for (int i = 0; i < n; i++) b[i] = PlaceStream.At(at + i); return b; }
+    });
+
+    /// <summary>A store as one tab uses it, which can be made to wait: to put two tabs in an order instead of hoping for it.</summary>
+    private sealed class StoreOfATab(IResumableModelStore store) : IResumableModelStore, IExclusiveModelStore
+    {
+        public Task<IAsyncDisposable?> TryHoldAsync(string key, CancellationToken ct = default) => ((IExclusiveModelStore)store).TryHoldAsync(key, ct);
+        public Func<Task>? BeforeWriting, BeforeComplete;
+        public Task<bool> ExistsAsync(string key, CancellationToken ct = default) => store.ExistsAsync(key, ct);
+        public Task<Stream?> OpenReadAsync(string key, CancellationToken ct = default) => store.OpenReadAsync(key, ct);
+        public Task PutAsync(string key, Stream source, IProgress<ModelDownloadProgress>? progress = null, CancellationToken ct = default) => store.PutAsync(key, source, progress, ct);
+        public Task RemoveAsync(string key, CancellationToken ct = default) => store.RemoveAsync(key, ct);
+        public Task<IReadOnlyList<ModelStoreEntry>> ListAsync(CancellationToken ct = default) => store.ListAsync(ct);
+        public Task<long> GetTotalSizeAsync(CancellationToken ct = default) => store.GetTotalSizeAsync(ct);
+        public Task ClearAsync(CancellationToken ct = default) => store.ClearAsync(ct);
+        public Task<ModelStoreState> GetStateAsync(string key, CancellationToken ct = default) => store.GetStateAsync(key, ct);
+        public async Task<Stream> OpenWriteAsync(string key, long startOffset, CancellationToken ct = default) { if (BeforeWriting != null) await BeforeWriting(); return await store.OpenWriteAsync(key, startOffset, ct); }
+        public async Task SetStateAsync(string key, string sourceRef, long totalBytes, long bytesWritten, bool complete, string? etag, CancellationToken ct = default)
+        { if (complete && BeforeComplete != null) await BeforeComplete(); await store.SetStateAsync(key, sourceRef, totalBytes, bytesWritten, complete, etag, ct); }
+    }
+
+    /// <summary>
+    /// Two tabs load the same model: the second starts while the first is downloading, and would write when the first is through and reads its model. The first keeps its model, the entry stays complete, and the second gets the same bytes without
+    /// fetching them again.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task OpfsModelCache_TwoTabsLoadOneModel() => await RunTest(async accelerator =>
+    {
+        var js = RequireBrowserRuntime(); string key = OpfsModelCache.UrlToCacheKey(OpfsCacheTestUrl);
+        OpfsModelCache Store() => new(js) { CacheDirectoryName = "ilgpu-ml-test-twotabs", PartBytes = 256 * 1024 };
+        using var alone = Store(); using var one = Store(); using var two = Store(); if (!await alone.IsAvailableAsync()) throw new UnsupportedTestException("OPFS unavailable in this context");
+        try
+        {
+            byte[] right; await using (var s = await alone.OpenOrDownloadAsync(OpfsCacheTestUrl, "right")) right = await All(s);
+            TaskCompletionSource firstWrites = new(), secondWants = new(), firstReads = new();
+            var first = new HttpModelDownloader(js, new StoreOfATab(one) { BeforeWriting = () => { firstWrites.TrySetResult(); return Task.CompletedTask; }, BeforeComplete = () => Task.WhenAny(secondWants.Task, Task.Delay(2000)) });
+            var second = new HttpModelDownloader(js, new StoreOfATab(two) { BeforeWriting = async () => { secondWants.TrySetResult(); await firstReads.Task.WaitAsync(TimeSpan.FromSeconds(30)); } });
+            var a = first.GetOrDownloadAsync(OpfsCacheTestUrl, key);
+            if (await Task.WhenAny(firstWrites.Task, a) == a) await a;
+            var b = second.GetOrDownloadAsync(OpfsCacheTestUrl, key);
+            await using var model = await a; if (!(await All(model)).AsSpan().SequenceEqual(right)) throw new Exception("the first tab has other bytes");
+            firstReads.TrySetResult(); int reads = 0;
+            // the first tab uses its model while the second one goes on
+            do
+            {
+                byte[] got; try { got = await All(model); } catch (Exception e) { throw new Exception($"read {reads}: the first tab lost its model while the second was loading it: {e.GetType().Name}: {e.Message}"); }
+                if (!got.AsSpan().SequenceEqual(right)) throw new Exception($"read {reads}: the first tab reads other bytes");
+                if (!await alone.IsCompleteAsync(key)) throw new Exception($"read {reads}: the model the first tab has stored is not complete any more"); reads++;
+            } while (!b.IsCompleted);
+            await using var again = await b; if (!(await All(again)).AsSpan().SequenceEqual(right)) throw new Exception("the second tab has other bytes");
+            if (!(await All(model)).AsSpan().SequenceEqual(right)) throw new Exception("the first tab reads other bytes at the end");
+            if (second.LastDownloadBytes != 0) throw new Exception($"the second tab fetched {second.LastDownloadBytes} bytes that were stored already");
+        }
+        finally { await alone.ClearAllAsync(); }
+        static async Task<byte[]> All(Stream s) { var b = new byte[s.Length]; s.Position = 0; await s.ReadExactlyAsync(b); return b; }
+    });
+
+    private sealed class ProgressNow(Action<ModelDownloadProgress> report) : IProgress<ModelDownloadProgress> { public void Report(ModelDownloadProgress p) => report(p); }
+
+    /// <summary>
+    /// Another tab (a worker that has the browser's lock on the entry) is loading a model: this one shows how far it is, stops waiting at once when it is cancelled, can neither remove nor sweep what the other writes, and goes on from the
+    /// other's bytes when that tab is closed.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task OpfsModelCache_WaitsForTheTabThatLoads() => await RunTest(async accelerator =>
+    {
+        const string dirName = "ilgpu-ml-test-waits"; const int Part = 256 * 1024, Left = 1000; var js = RequireBrowserRuntime(); string key = OpfsModelCache.UrlToCacheKey(OpfsCacheTestUrl);
+        using var cache = new OpfsModelCache(js) { CacheDirectoryName = dirName, PartBytes = Part }; if (!await cache.IsAvailableAsync()) throw new UnsupportedTestException("OPFS unavailable in this context");
+        var store = (IResumableModelStore)cache; var was = OPFSFileWriter.InWorker;
+        try
+        {
+            byte[] right; await using (var s = await cache.OpenOrDownloadAsync(OpfsCacheTestUrl, "right")) { right = new byte[s.Length]; s.Position = 0; await s.ReadExactlyAsync(right); }
+            // the other tab: it has the lock, two parts are stored, and one that is not whole lies beside them
+            js.Set("otherTabsLock", "SpawnDev.ILGPU.ML model " + dirName + "/" + key);
+            js.CallVoid("eval", "self.otherTab = new Worker(URL.createObjectURL(new Blob(['onmessage = e => navigator.locks.request(e.data, () => { postMessage(1); return new Promise(() => {}) })'], { type: 'text/javascript' }))); self.otherTabLoads = false; self.otherTab.onmessage = () => { self.otherTabLoads = true }; self.otherTab.postMessage(self.otherTabsLock)");
+            for (int i = 0; !js.Get<bool>("otherTabLoads"); i++) { if (i == 100) throw new Exception("the worker did not get the lock"); await Task.Delay(50); }
+            string? etag = (await store.GetStateAsync("right")).ETag; await store.SetStateAsync(key, OpfsCacheTestUrl, right.Length, 0, false, etag);
+            await using (var w = await store.OpenWriteAsync(key, 0)) await w.WriteAsync(right.AsMemory(0, 2 * Part));
+            using (var navigator = js.Get<Navigator>("navigator")) using (var storage = navigator.Storage) using (var root = await storage.GetDirectory()) using (var dir = await root.GetDirectoryHandle(dirName)) using (var parts = await dir.GetDirectoryHandle(key + ".parts"))
+            { OPFSFileWriter.InWorker = true; var w = await OPFSFileWriter.Create(parts, "000002"); await w.Write(new byte[Left], 0); OPFSFileWriter.EndWorker(); OPFSFileWriter.InWorker = was; await Task.Delay(300); }
+
+            async Task<(Task<Stream> Load, CancellationTokenSource Stop)> Wait()
+            {
+                ModelDownloadProgress seen = default; var stop = new CancellationTokenSource(); var load = cache.OpenOrDownloadAsync(OpfsCacheTestUrl, key, new ProgressNow(p => { if (p.InAnotherTab) seen = p; }), stop.Token);
+                for (int i = 0; !seen.InAnotherTab; i++) { if (load.IsCompleted) { await load; throw new Exception("it did not wait for the other tab"); } if (i == 100) throw new Exception("no word of the other tab in 5 s"); await Task.Delay(50); }
+                if (seen.BytesReceived != 2 * Part || seen.TotalBytes != right.Length) throw new Exception($"it shows {seen.BytesReceived} of {seen.TotalBytes} bytes, the other tab has {2 * Part} of {right.Length}"); return (load, stop);
+            }
+            var (waiting, cancel) = await Wait(); await Task.Delay(300); var clock = Stopwatch.StartNew(); cancel.Cancel();
+            try { await waiting; throw new Exception("cancelled, and it loaded"); } catch (OperationCanceledException) { } if (clock.ElapsedMilliseconds > 200) throw new Exception($"a cancelled wait ended after {clock.ElapsedMilliseconds} ms");
+
+            string? refused = null; try { await cache.RemoveAsync(key); } catch (IOException e) { refused = e.Message; } if (refused?.Contains("another tab") != true) throw new Exception("removed what another tab is loading: " + (refused ?? "no error"));
+            refused = null; try { await cache.ClearAllAsync(); } catch (IOException e) { refused = e.Message; } if (refused?.Contains(key) != true) throw new Exception("cleared what another tab is loading: " + (refused ?? "no error"));
+            if (await cache.IsCompleteAsync("right")) throw new Exception("the entry nobody is loading was not cleared");
+            cache.OrphanSwapMinAge = TimeSpan.Zero; long swept = await cache.SweepOrphansAsync(); if (swept != 0) throw new Exception($"{swept} bytes swept in the entry another tab is loading");
+            if ((await store.GetStateAsync(key)).BytesWritten != 2 * Part) throw new Exception("the other tab's parts are gone");
+
+            // the other tab is closed
+            (waiting, _) = await Wait(); js.CallVoid("eval", "self.otherTab.terminate()"); clock.Restart();
+            await using var model = await waiting.WaitAsync(TimeSpan.FromSeconds(60)); var got = new byte[model.Length]; model.Position = 0; await model.ReadExactlyAsync(got); if (!got.AsSpan().SequenceEqual(right)) throw new Exception("other bytes after the other tab was closed");
+            if (cache.LastDownloadBytes != right.Length - 2 * Part) throw new Exception($"{cache.LastDownloadBytes} bytes fetched, {right.Length - 2 * Part} were missing");
+        }
+        finally { js.CallVoid("eval", "self.otherTab?.terminate(); delete self.otherTab; delete self.otherTabsLock; delete self.otherTabLoads"); OPFSFileWriter.InWorker = was; await Task.Delay(200); await cache.ClearAllAsync(); }
+    });
+
+    /// <summary>
     /// A part that is larger than a part can be: Safari stored whole chunks where parts of them were written (SpawnJS before 3.0.20). An interrupted download would have gone on from the sum of such parts, and the model would have been wrong
     /// without a word. The entry ends before the first wrong part, and the download goes on from there.
     /// </summary>
@@ -879,7 +1037,7 @@ public abstract partial class MLTestBase
 
     /// <summary>
     /// <see cref="OpfsModelCache.SweepOrphansAsync()"/> never costs a write that is in progress: a swap file younger than
-    /// <see cref="OpfsModelCache.OrphanSwapMinAge"/> is not touched, and when the age rule is switched off the writer still commits its bytes
+    /// <see cref="cache.OrphanSwapMinAge"/> is not touched, and when the age rule is switched off the writer still commits its bytes
     /// (MEASURED 2026-11-27: Chrome refuses to remove the swap file of a writer that is alive). Chrome only: other browsers keep no visible swap
     /// file, and the test skips there.
     /// The removal of a DEAD writer's swap file cannot be made to happen inside one page (the writer has to die with its browser):

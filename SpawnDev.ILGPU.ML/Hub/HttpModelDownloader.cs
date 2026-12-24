@@ -169,9 +169,22 @@ public class HttpModelDownloader
     {
         var gate = GetGate(key);
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        IAsyncDisposable? alone = null;
         try
         {
+            bool Hit(ModelStoreState s) => s.Complete && (SameSource(s.SourceRef, url) || string.IsNullOrEmpty(s.SourceRef));
             var state = await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false);
+            // One tab at a time loads an entry (the gate above is this page's only). The others wait and show how far it is; then they find the model stored, or go on from where a tab that was closed has stopped.
+            if (!Hit(state) && _store is IExclusiveModelStore shared)
+            {
+                for (long seen = -1; (alone = await shared.TryHoldAsync(key, cancellationToken).ConfigureAwait(false)) == null;)
+                {
+                    var other = await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false);
+                    if (other.BytesWritten != seen) progress?.Report(new ModelDownloadProgress(seen = other.BytesWritten, other.TotalBytes, true) { InAnotherTab = true });
+                    await Task.Delay(250, cancellationToken).ConfigureAwait(false);
+                }
+                state = await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false);
+            }
 
             // Hit: complete, and either from this URL or from nowhere. An empty SourceRef means the entry
             // was handed to the store directly (a torrent stream, a picked file); re-downloading it over
@@ -179,7 +192,7 @@ public class HttpModelDownloader
             // The Hugging Face twin of a models-host URL counts as this URL: both hosts serve the same bytes (every mirrored file was
             // checked sha256 against Hugging Face), and entries written before 2026-10-25 recorded the URL the bytes came from, so
             // every unmirrored model missed and downloaded again on every load (Lore: 2.1 GB per session, 6.9 GB for SDXL).
-            if (state.Complete && (SameSource(state.SourceRef, url) || string.IsNullOrEmpty(state.SourceRef)))
+            if (Hit(state))
             {
                 progress?.Report(new ModelDownloadProgress(state.BytesWritten, state.BytesWritten, false));
                 return await OpenOrThrowAsync(key, cancellationToken).ConfigureAwait(false);
@@ -248,7 +261,8 @@ public class HttpModelDownloader
             // Here rather than inside DownloadAsync, so the entry cannot survive ANY exit path - success,
             // throw, or cancellation. A stuck entry would show as a download that never finishes in the UI.
             if (_active.TryRemove(key, out _)) ActiveDownloadsChanged?.Invoke();
-            gate.Release();
+            try { if (alone != null) await alone.DisposeAsync().ConfigureAwait(false); }
+            finally { gate.Release(); }
         }
     }
 

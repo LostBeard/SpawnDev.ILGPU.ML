@@ -14,6 +14,9 @@ namespace SpawnDev.ILGPU.ML.Hub;
 /// <param name="Resumed">True when this download continued a previously interrupted one rather than starting at 0.</param>
 public readonly record struct ModelDownloadProgress(long BytesReceived, long TotalBytes, bool Resumed)
 {
+    /// <summary>True while another tab is loading this file: this one waits, <see cref="BytesReceived"/> is what the other has stored, and nothing is fetched twice.</summary>
+    public bool InAnotherTab { get; init; }
+
     /// <summary>Completion fraction in [0,1], or null when the total size is unknown.</summary>
     public double? Fraction => TotalBytes > 0 ? Math.Clamp((double)BytesReceived / TotalBytes, 0d, 1d) : null;
 }
@@ -51,7 +54,7 @@ public readonly record struct ModelDownloadProgress(long BytesReceived, long Tot
 /// together from two different files.</item>
 /// </list>
 /// </remarks>
-public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
+public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IContentIdStore, IDisposable
 {
     /// <summary>Sidecar suffix holding an entry's download state. Kept beside the data file, not inside it.</summary>
     private const string MetaSuffix = ".meta";
@@ -512,11 +515,15 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
             // on at the resume point would leave a hole that later counts as downloaded bytes.
             if (sum != startOffset)
                 throw new StoredFileLostException($"'{key}' holds {sum} committed bytes at a part boundary but was to continue at {startOffset}: the stored parts are gone or were cut, so the download must restart.");
+            bool unfinished = false;
             foreach (var name in names)
             {
                 if (IsPartName(name) && int.Parse(name, CultureInfo.InvariantCulture) < keep) continue;
+                // a part that is being written through a worker, perhaps in another tab: Safari 26 and iOS would remove it under its writer. What is left of ended pages goes below
+                if (name.EndsWith(OPFSFileWriter.Ending, StringComparison.Ordinal)) { unfinished = true; continue; }
                 try { await partsDir.RemoveEntry(name, recursive: true).ConfigureAwait(false); } catch { /* held by a live writer elsewhere */ }
             }
+            if (unfinished) try { await OPFSFileWriter.RemoveUnfinished(partsDir).ConfigureAwait(false); } catch { /* the sweep takes it later */ }
             return new PartedWriteStream(partsDir, keep, startOffset, Math.Max(1, PartBytes));
         }
         catch { partsDir.Dispose(); throw; }
@@ -562,8 +569,10 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
 
         var gate = GetGate(key);
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        IAsyncDisposable? alone = null;
         try
         {
+            while ((alone = await TryHoldAsync(key, cancellationToken).ConfigureAwait(false)) == null) await Task.Delay(250, cancellationToken).ConfigureAwait(false);      // another tab is writing it
             // Clear any prior state first: a stale sidecar saying "complete" must never survive a put that
             // then fails partway, or the truncated result would be served as a finished model.
             await RemoveAsync(key).ConfigureAwait(false);
@@ -596,15 +605,17 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
         }
         finally
         {
-            gate.Release();
+            try { if (alone != null) await alone.DisposeAsync().ConfigureAwait(false); }
+            finally { gate.Release(); }
         }
     }
 
-    /// <summary>Delete a cache entry and its sidecar. Throws when another tab has the entry open for range reads: that locks its files, so the entry stays as it is, complete and listed.</summary>
+    /// <summary>Delete a cache entry and its sidecar. Throws when another tab has the entry open for range reads or is loading it: the entry stays as it is then.</summary>
     public async Task RemoveAsync(string cacheKey)
     {
         await EnsureInitializedAsync().ConfigureAwait(false);
         if (_cacheDir == null) return;
+        await using var alone = await HoldToRemoveAsync(cacheKey).ConfigureAwait(false) ?? throw InUse(cacheKey);
         bool wasLocked = await OpfsEntryStream.CloseReadersAsync(id => id == EntryId(cacheKey)).ConfigureAwait(false);
         if (!await RemoveDirectoryAsync(cacheKey + PartsSuffix, wasLocked).ConfigureAwait(false)) throw InUse(cacheKey);
         try { await _cacheDir.RemoveEntry(cacheKey); } catch { /* absent */ }
@@ -614,7 +625,52 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
     // this cache's entries among the open streams of the page
     private string EntryId(string cacheKey) => CacheDirectoryName + "/" + cacheKey;
 
-    private static IOException InUse(string what) => new($"'{what}' is open in another tab or page, which locks its files: it cannot be deleted now.");
+    private static IOException InUse(string what) => new($"'{what}' is open or being loaded in another tab or page: it cannot be deleted now.");
+
+    private sealed class Held { public int Count = 1; public required Func<Task> End; }
+    private readonly Dictionary<string, Held> _held = new(StringComparer.Ordinal);
+
+    /// <inheritdoc/>
+    /// <remarks>A lock of the browser (<c>navigator.locks</c>), which all pages of the origin share, as they share the storage; its name is the entry's path there. Where a browser has none, every call gets the entry, as before.</remarks>
+    public async Task<IAsyncDisposable?> TryHoldAsync(string key, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_held) if (_held.TryGetValue(key, out var mine)) { mine.Count++; return new Hold(this, key); }
+        Func<Task> end = () => Task.CompletedTask;
+        using var locks = _js.Get<LockManager?>("navigator.locks");
+        if (locks != null)
+        {
+            var got = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously); var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var request = locks.Request("SpawnDev.ILGPU.ML model " + EntryId(key), new LockRequestOptions { IfAvailable = true }, (SpawnDev.SpawnJS.JSObjects.Lock? l) => { bool free = l != null; l?.Dispose(); got.TrySetResult(free); return free ? release.Task : Task.CompletedTask; });
+            if (await Task.WhenAny(got.Task, request).ConfigureAwait(false) == request) await request.ConfigureAwait(false);      // an error of the request itself
+            if (!await got.Task.ConfigureAwait(false)) { await request.ConfigureAwait(false); return null; }
+            end = async () => { release.TrySetResult(); await request.ConfigureAwait(false); };
+        }
+        lock (_held) _held[key] = new Held { End = end };
+        return new Hold(this, key);
+    }
+
+    private sealed class Hold(OpfsModelCache store, string key) : IAsyncDisposable
+    {
+        private bool _ended;
+        public async ValueTask DisposeAsync()
+        {
+            if (_ended) return; _ended = true; Held held;
+            lock (store._held) { held = store._held[key]; if (--held.Count > 0) return; store._held.Remove(key); }
+            await held.End().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>The entry for removing it, null when another tab keeps it. Another tab's sweep has it for a moment only, so this tries for up to two seconds.</summary>
+    private async Task<IAsyncDisposable?> HoldToRemoveAsync(string key)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            if (await TryHoldAsync(key).ConfigureAwait(false) is { } alone) return alone;
+            if (attempt == 40) return null;
+            await Task.Delay(50).ConfigureAwait(false);
+        }
+    }
 
     /// <summary>Removes a directory with all it holds; true when it is gone (or never was). A range reader closed just before gives its file locks back a moment later: then it is tried
     /// again for up to two seconds. False: someone else holds a file. The caller must keep the sidecar then, or gigabytes would stay that nothing lists any more.</summary>
@@ -682,7 +738,12 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
         foreach (var entry in entries.OrderBy(e => e is FileSystemDirectoryHandle ? 0 : 1).ToList())   // the parts first: the sidecar of an entry that must stay stays too
         {
             using var handle = entry;
-            if (handle is FileSystemDirectoryHandle) { if (!await RemoveDirectoryAsync(handle.Name, wasLocked).ConfigureAwait(false)) held.Add(handle.Name[..^PartsSuffix.Length]); }
+            if (handle is FileSystemDirectoryHandle)
+            {
+                string key = handle.Name.EndsWith(PartsSuffix, StringComparison.Ordinal) ? handle.Name[..^PartsSuffix.Length] : handle.Name;
+                await using var alone = await HoldToRemoveAsync(key).ConfigureAwait(false);
+                if (alone == null || !await RemoveDirectoryAsync(handle.Name, wasLocked).ConfigureAwait(false)) held.Add(key);
+            }
             else if (!held.Any(h => handle.Name == h + MetaSuffix)) try { await _cacheDir.RemoveEntry(handle.Name); } catch { /* raced with a delete */ }
         }
         if (held.Count > 0) throw InUse(string.Join("', '", held));
@@ -831,18 +892,31 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
             else if (name.EndsWith(PartsSuffix, StringComparison.Ordinal))
             {
                 string key = name[..^PartsSuffix.Length];
-                long size = await GetEntrySizeAsync(key).ConfigureAwait(false);
-                if (seen.Add(key)) result.Add((key, Math.Max(0, size)));
+                long size = Math.Max(0, await GetEntrySizeAsync(key).ConfigureAwait(false));
+                if (OPFSFileWriter.InWorker == true && handle is FileSystemDirectoryHandle parts) size += await UnfinishedBytesAsync(parts).ConfigureAwait(false);
+                if (seen.Add(key)) result.Add((key, size));
             }
         }
         return result;
     }
 
+    /// <summary>The bytes of parts that are being written through a worker, or were when a page ended: they use the disk, but are not part of the entry yet.</summary>
+    private static async Task<long> UnfinishedBytesAsync(FileSystemDirectoryHandle parts)
+    {
+        long sum = 0;
+        foreach (var entry in await parts.ValuesList().ConfigureAwait(false))
+        {
+            using var handle = entry;
+            if (handle is FileSystemFileHandle file && handle.Name.EndsWith(OPFSFileWriter.Ending, StringComparison.Ordinal)) try { sum += await file.GetSize().ConfigureAwait(false); } catch { /* finished or removed meanwhile */ }
+        }
+        return sum;
+    }
+
     /// <summary>
     /// Delete the swap files a session left behind when it ended while it wrote (a closed browser, a crash): Chrome keeps a
     /// <c>FileSystemWritableFileStream</c>'s bytes in <c>name.crswap</c> until close, and nothing removes the file of a writer that is gone. Before parts a
-    /// swap file held a whole interrupted download (MEASURED: 1.02 GB left beside a finished 13.4 GB model set). Only files older than
-    /// <see cref="OrphanSwapMinAge"/> go, so a write another tab is doing now keeps its swap file. Runs when the cache opens; returns the bytes freed.
+    /// swap file held a whole interrupted download (MEASURED: 1.02 GB left beside a finished 13.4 GB model set). Only swap files older than
+    /// <see cref="OrphanSwapMinAge"/> go, so a write another tab is doing now keeps its file. The unfinished part of a writer that went through a worker (<see cref="OPFSFileWriter.Ending"/>, Safari) goes at once when nobody writes it any more. Runs when the cache opens; returns the bytes freed.
     /// </summary>
     public async Task<long> SweepOrphansAsync()
     {
@@ -856,11 +930,13 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
         long cutoff = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - (long)OrphanSwapMinAge.TotalMilliseconds;
         async Task SweepAsync(FileSystemDirectoryHandle dir, bool recurse)
         {
+            bool unfinished = false;
             foreach (var entry in await dir.ValuesList().ConfigureAwait(false))
             {
                 using var handle = entry;
                 if (handle is FileSystemFileHandle file)
                 {
+                    if (handle.Name.EndsWith(OPFSFileWriter.Ending, StringComparison.Ordinal)) { unfinished = true; continue; }
                     if (!handle.Name.EndsWith(SwapSuffix, StringComparison.Ordinal)) continue;
                     try
                     {
@@ -873,8 +949,12 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
                     catch { /* held by a live writer, or gone already */ }
                 }
                 else if (recurse && handle is FileSystemDirectoryHandle sub && handle.Name.EndsWith(PartsSuffix, StringComparison.Ordinal))
-                    await SweepAsync(sub, false).ConfigureAwait(false);
+                {
+                    await using var alone = await TryHoldAsync(handle.Name[..^PartsSuffix.Length]).ConfigureAwait(false);
+                    if (alone != null) await SweepAsync(sub, false).ConfigureAwait(false);      // another tab is loading it: nothing in there is left over
+                }
             }
+            if (unfinished) freed += await OPFSFileWriter.RemoveUnfinished(dir).ConfigureAwait(false);      // whatever its age: what is being written, here or in another tab, is locked and stays
         }
         try { await SweepAsync(cacheDir, true).ConfigureAwait(false); } catch { /* a sweep never fails the cache */ }
         return freed;
@@ -890,8 +970,8 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
         private readonly long _partBytes;
         private int _index;
         private long _length, _partFill;
-        private FileSystemFileHandle? _partHandle;
-        private FileSystemHandleWritableStream? _part;
+        // WORKAROUND inside the writer: Safari leaves a second copy of everything written with createWritable() on the disk (WebKit bug 337393), so it writes through a worker there. createWritable() everywhere else
+        private OPFSFileWriter? _part;
         private bool _closed;
 
         public PartedWriteStream(FileSystemDirectoryHandle dir, int nextIndex, long startOffset, long partBytes)
@@ -915,16 +995,15 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
                 cancellationToken.ThrowIfCancellationRequested();
                 if (_part == null)
                 {
-                    _partHandle = await _dir.GetFileHandle(PartName(_index), create: true).ConfigureAwait(false);
-                    _part = await FileSystemHandleWritableStream.Create(_partHandle, false, true).ConfigureAwait(false);
+                    _part = await OPFSFileWriter.Create(_dir, PartName(_index)).ConfigureAwait(false);
                     _partFill = 0;
                 }
                 long take = Math.Min(len - off, _partBytes - _partFill);
-                if (off == 0 && take == len) await _part.WriteAsync(data, cancellationToken).ConfigureAwait(false);
+                if (off == 0 && take == len) await _part.Write(data, _partFill).ConfigureAwait(false);
                 else
                 {
                     using var view = data.SubArray(off, off + take);     // a view on the same storage, nothing is copied
-                    await _part.WriteAsync(view, cancellationToken).ConfigureAwait(false);
+                    await _part.Write(view, _partFill).ConfigureAwait(false);
                 }
                 off += take; _partFill += take; _length += take;
                 if (_partFill >= _partBytes) await CommitPartAsync().ConfigureAwait(false);
@@ -934,11 +1013,10 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
         /// <summary>Close the part being written: from here its bytes are on disk under the part's name and count as stored.</summary>
         private async Task CommitPartAsync()
         {
-            var part = _part; var handle = _partHandle;
+            var part = _part;
             if (part == null) return;
-            _part = null; _partHandle = null;
-            try { await part.CloseAsync().ConfigureAwait(false); }
-            finally { part.Dispose(); handle?.Dispose(); }
+            _part = null;
+            await part.CloseAsync().ConfigureAwait(false);      // a part of which a write has failed is given up here, with an error
             _index++;
         }
 

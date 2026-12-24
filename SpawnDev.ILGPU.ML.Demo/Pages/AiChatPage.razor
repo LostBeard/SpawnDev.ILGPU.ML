@@ -382,7 +382,7 @@
             var left = new TimeLeft();
             var download = new Progress<SpawnDev.ILGPU.ML.Hub.ModelDownloadProgress>(p =>
             {
-                _status = p.BytesReceived == p.TotalBytes ? $"Opening {model.Label}…" : p.Fraction is { } f
+                _status = p.InAnotherTab ? $"Another tab is downloading {model.Label}{(p.Fraction is { } there ? $": {there:P0}" : "")}. This one waits and then uses the same files…" : p.BytesReceived == p.TotalBytes ? $"Opening {model.Label}…" : p.Fraction is { } f
                     ? $"Downloading {model.Label} — {f:P0}{left.After(p)}"
                     : $"Downloading {model.Label} ({model.Size}) — {p.BytesReceived / 1048576} MiB";
                 InvokeAsync(StateHasChanged);
