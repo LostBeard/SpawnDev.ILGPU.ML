@@ -97,6 +97,8 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
     /// <summary>Diagnostics (GGUFFORCED trace=): called for every run with the name of the block's router, its input [rows, n_embd], still on the device and only valid during the call, and the chosen
     /// experts [rows, top k]. Null: nothing is read or copied.</summary>
     internal static Action<string, ArrayView1D<float, Stride1D.Dense>, int, int, int[]>? Trace;
+    /// <summary>Diagnostics (GGUFFORCED trace= scores=): with every call of <see cref="Trace"/>, the router's name and its scores [rows, experts].</summary>
+    internal static Action<string, float[]>? TraceScores;
 
     /// <summary>Called by the registry that owns this operator.</summary>
     public void Dispose() { _readback?.Dispose(); _readback = null; _plan?.Dispose(); _plan = null; }
@@ -146,7 +148,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
             sel.AsSpan(t * k, k).Sort(w.AsSpan(t * k, k));
         }
 
-        Trace?.Invoke(ctx.InputNames[1], ctx.Inputs[0].Data, T, nEmbd, sel);
+        Trace?.Invoke(ctx.InputNames[1], ctx.Inputs[0].Data, T, nEmbd, sel); TraceScores?.Invoke(ctx.InputNames[1], logitsHost);
         if (T <= FewTokens && await RunFewTokensAsync(ctx, d, sel, w).ConfigureAwait(false)) return;
         reg.ElementWise.Fill(ctx.Outputs[0].Data, T * nEmbd, 0f);
 
