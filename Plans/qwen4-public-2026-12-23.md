@@ -83,7 +83,7 @@ What counts is the number of blocks a token with a missing expert: in Chrome eac
   3,000 slots: about 2 to 4 % fewer stops than without a list, but some 500 more experts lacking in the prompt: no gain there over a whole answer, no loss either. 8,000 slots: 1,492 -> 316 stops in 200 tokens. On plain C# text the new list is a little worse than the first (887 stops in 50 tokens, 819 before, 1,385 without).
   Adding the experts of the warm-up's own prompt to the list: 150 fewer lacking in the prompt, more stops later, the sum within 1 %. Not built.
 
-  Measured by Lore (Chrome, RTX 2060, 6,950 MB, warm file cache, the sky question, one or two runs each). The page was INTERPRETED, as all pages of 12-23; GitHub Pages compiles ahead of time, measurement open:
+  Measured by Lore (Chrome, RTX 2060, 6,950 MB, warm file cache, the sky question, one or two runs each). The page was interpreted; one compiled ahead of time (AOT, as on GitHub Pages) is below:
 
   | | no list | the first list | **the list now** |
   |---|---|---|---|
@@ -92,7 +92,17 @@ What counts is the number of blocks a token with a missing expert: in Chrome eac
   | the rest of the answer, ms a token | 172 | 142 | 122, 126 |
   | stops a token, tokens 1-10 / 10-25 / 25-50 / 50-100 / 100-134 | 18.7 / 17.2 / 13.0 / 7.8 / 4.4 | 12.7 / 11.7 / 8.5 / 6.5 / 3.8 | 8.2 / 9.4 / 6.8 / 4.9 / 3.1 |
 
-  Open: with fewer experts lacking, the first word should come sooner than without a list, and it does not. Suspected, not measured: the search for the experts that leave, which only a full pool needs (`ExpertSearches` counts it).
+  Interpreted and AOT in turns, the same question, then a second one (Lore, 12-23 evening):
+
+  | | first word, s | first answer, ms a token | second answer, ms a token | recording the step, s |
+  |---|---|---|---|---|
+  | interpreted 1 (the file had left the system's cache) | 3.62 | 146.1 | 118.7 | 10.7 |
+  | AOT 1 | 2.31 | 119.5 | 105.8 | 2.8 |
+  | interpreted 2 | 2.64 | 122.0 | 107.6 | 10.3 |
+  | AOT 2 | 2.51 | 126.8 | 152.0, not explained: as many stops as the others | 2.9 |
+
+  AOT makes the recording faster, not the tokens. The first word with the list, all interpreted runs with a warm cache: 2.73, 2.66, 2.64 s; without: 2.49, 2.64. The runs differ by as much as that, so no loss is shown, and no gain either.
+  The search for the experts that leave a full pool was suspected and is NOT it: 0.5 ms a token interpreted, 0.1 ms with AOT (`ExpertSearches`). It stays as it is.
 - **A system text is read once** (built 12-23, `InferenceSession.KeptStates.cs`; its tests pass on CUDA and OpenCL, Lore, RTX 2060; WebGPU open). Qwen4's Gated DeltaNet states describe one position, so a new conversation with the same system text, or a history that differs from what was generated, had everything read again.
   Two copies of the states (66 MB each) are kept, behind the system turns and at the end of the prompt; the next prompt goes on from the last one before the difference. `WarmUpAsync(system: ...)` reads the system text ahead. Not covered: the very same prompt again goes back to the system text, because one token at least is read and the second place is behind all of them.
   Keeping the last logits (about 600 KB) beside that place would answer it without reading anything: not built, no page has a button to ask again.
