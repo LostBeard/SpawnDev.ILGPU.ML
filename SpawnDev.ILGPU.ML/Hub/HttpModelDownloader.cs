@@ -316,6 +316,15 @@ public class HttpModelDownloader
     /// <summary>Attempts retried after a transient failure (<see cref="ModelDownloadRetry"/>), over this downloader's life.</summary>
     public int LastRetries { get; private set; }
 
+    /// <summary>
+    /// When nothing at all has arrived for this long, the part everything waits for is asked for a second time, and the first answer counts: a connection can go silent without an error. Longer on a line whose parts take long (four times the last one).
+    /// The first request goes on, so a slow line loses nothing. Default 15 seconds.
+    /// </summary>
+    public TimeSpan AskAgainAfter { get; set; } = TimeSpan.FromSeconds(15);
+
+    /// <summary>Tests: the watch of the most recent download attempt.</summary>
+    internal RangeWatch? LastWatch;
+
     /// <summary>Test hook: called before each fetch (an attempt's first request and every range after it) with (key, start byte); a non-null message makes that
     /// fetch fail as a dropped connection would.</summary>
     internal static Func<string, long, string?>? InjectFetchFailure;
@@ -550,9 +559,9 @@ public class HttpModelDownloader
         // bandwidth stay committed, and a cancel during a multi-GB model frees nothing. An AbortController
         // wired to the token aborts the fetch itself, and also unblocks a `reader.Read()` that is parked on
         // a stalled origin - which a token check between chunks can never do, because it never gets to run.
-        using var abort = new AbortController();
-        using var abortSignal = abort.Signal;
-        using var abortReg = ct.Register(() => { try { abort.Abort(); } catch { /* already gone */ } });
+        // The first response may be asked for twice (RangeWatch), so each request has a controller of its own; the one that answers keeps it until its body is read.
+        using var firstRequests = new Requests();
+        var watch = LastWatch = new RangeWatch(AskAgainAfter);
 
         // Fetch from the RUNTIME, not from `window`: there is no `window` in a worker, and a model SHOULD be
         // loadable from a worker. SpawnJSRuntime.Fetch calls fetch() on whatever the global scope is.
@@ -561,12 +570,17 @@ public class HttpModelDownloader
             if (InjectFetchFailure?.Invoke(key, resumeFrom) is string injected) throw new Exception(injected);   // tests: a dropped connection
             return await FetchFirstCoreAsync(from).ConfigureAwait(false);
         }
-        async Task<Response> FetchFirstCoreAsync(string from) => await _js.Fetch(from, new FetchOptions
+        Task<Response> FetchFirstCoreAsync(string from) => watch.RunAsync(async (again, stop) =>
         {
-            Headers = headers.Count > 0 ? headers : null,
-            Signal = abortSignal,
-            Cache = headers.ContainsKey("Range") ? "no-store" : null,      // BrowserCache.RangeNoStore
-        }).ConfigureAwait(false);
+            if (again) SayAskedAgain(resumeFrom);
+            return await _js.Fetch(from, new FetchOptions
+            {
+                Headers = headers.Count > 0 ? headers : null,
+                Signal = firstRequests.Add(ct, stop),
+                Cache = headers.ContainsKey("Range") ? "no-store" : null,      // BrowserCache.RangeNoStore
+            }).ConfigureAwait(false);
+        }, () => true, late => late.Dispose(), ct);
+        void SayAskedAgain(long at) => Console.WriteLine($"[ModelDownload] {key}: nothing arrived for {watch.LimitMs / 1000:F0} s, the part at byte {at:N0} is asked for again");
 
         Response? response = null;
         string? fallbackUrl = ModelsHost.GetFallbackUrl(url);
@@ -672,7 +686,7 @@ public class HttpModelDownloader
                 // Fetch segments CONCURRENTLY, write them IN ORDER. The store's write stream is
                 // sequential, so a completed later segment waits its turn; the win is purely that the
                 // network has several requests outstanding at once (see DownloadParallelism).
-                async Task<Uint8Array> FetchSegmentAsync(long start, long len)
+                async Task<Uint8Array> FetchSegmentAsync(long start, long len, CancellationToken stop)
                 {
                     var h = new Dictionary<string, string>
                     {
@@ -684,16 +698,18 @@ public class HttpModelDownloader
 
                     if (InjectFetchFailure?.Invoke(key, start) is string injected) throw new Exception(injected);   // tests: a dropped connection
                     if (HoldFetch is { } hold) await hold(key, start).ConfigureAwait(false);
+                    stop.ThrowIfCancellationRequested();
+                    using var own = new Requests(); var signal = own.Add(stop);
                     var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
                     if (rangeUrl == url) LastResolveRequests++;   // a source that did not redirect: every segment goes to it
-                    var r = await _js.Fetch(rangeUrl, new FetchOptions { Headers = h, Signal = abortSignal, Cache = "no-store" })
+                    var r = await _js.Fetch(rangeUrl, new FetchOptions { Headers = h, Signal = signal, Cache = "no-store" })
                         .ConfigureAwait(false);
                     if (!r.Ok && (int)r.Status != 416 && rangeUrl != url)
                     {
                         // the resolved URL failed (a signed URL expires): resolve again through the source and use where it lands now
                         r.Dispose();
                         LastResolveRequests++;
-                        r = await _js.Fetch(url, new FetchOptions { Headers = h, Signal = abortSignal, Cache = "no-store" }).ConfigureAwait(false);
+                        r = await _js.Fetch(url, new FetchOptions { Headers = h, Signal = signal, Cache = "no-store" }).ConfigureAwait(false);
                         if (r.Ok && r.Redirected && !string.IsNullOrEmpty(r.Url)) rangeUrl = r.Url;
                     }
                     using (r)
@@ -715,10 +731,17 @@ public class HttpModelDownloader
                     }
                 }
 
+                using var ranges = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                long awaited = resumeFrom;      // the start of the range everything waits for: only that one is asked for twice
+                Task<Uint8Array> WatchedSegmentAsync(long start, long len) => watch.RunAsync((again, stop) => { if (again) SayAskedAgain(start); return FetchSegmentAsync(start, len, stop); }, () => awaited == start, late => late.Dispose(), ranges.Token);
                 var inFlight = new Queue<(long Start, long Requested, Task<Uint8Array> Data)>();
                 // The first segment's response is already in hand - consume it as segment 0.
                 var firstT0 = System.Diagnostics.Stopwatch.GetTimestamp();
-                var firstBytes = await response.Bytes().ConfigureAwait(false);
+                var firstBytes = await watch.RunAsync(async (again, stop) =>
+                {
+                    if (again) { SayAskedAgain(resumeFrom); return await FetchSegmentAsync(resumeFrom, MinSegmentBytes, stop).ConfigureAwait(false); }
+                    using var giveUp = stop.Register(firstRequests.Abort); return await response.Bytes().ConfigureAwait(false);
+                }, () => true, late => late.Dispose(), ct).ConfigureAwait(false);
                 AddFetch((System.Diagnostics.Stopwatch.GetTimestamp() - firstT0)
                          * (1000.0 / System.Diagnostics.Stopwatch.Frequency), firstBytes.Length);
                 inFlight.Enqueue((resumeFrom, MinSegmentBytes, Task.FromResult(firstBytes)));
@@ -731,7 +754,7 @@ public class HttpModelDownloader
                 while (inFlight.Count < parallel && (total <= 0 || nextRequestAt < total))
                 {
                     var seg = EffectiveSegmentBytes();
-                    inFlight.Enqueue((nextRequestAt, seg, FetchSegmentAsync(nextRequestAt, seg)));
+                    inFlight.Enqueue((nextRequestAt, seg, WatchedSegmentAsync(nextRequestAt, seg)));
                     nextRequestAt += seg;
                 }
 
@@ -741,7 +764,7 @@ public class HttpModelDownloader
                     while (inFlight.Count > 0)
                     {
                         ct.ThrowIfCancellationRequested();
-                        var (segStart, segRequested, segTask) = inFlight.Dequeue();
+                        var (segStart, segRequested, segTask) = inFlight.Dequeue(); awaited = segStart;
                         using var segBytes = await segTask.ConfigureAwait(false);
                         var segLen = segBytes.Length;
                         if (atEnd)
@@ -780,14 +803,15 @@ public class HttpModelDownloader
                             // Re-sized per request, so the segment tracks the connection as it ramps up
                             // (or degrades) instead of being fixed by the first sample.
                             var seg = EffectiveSegmentBytes();
-                            inFlight.Enqueue((nextRequestAt, seg, FetchSegmentAsync(nextRequestAt, seg)));
+                            inFlight.Enqueue((nextRequestAt, seg, WatchedSegmentAsync(nextRequestAt, seg)));
                             nextRequestAt += seg;
                         }
                     }
                 }
                 finally
                 {
-                    // Drain anything still outstanding so a failure cannot leave fetches running.
+                    // Drain anything still outstanding so a failure cannot leave fetches running. Stopped first: a silent one would keep the failure from being reported.
+                    ranges.Cancel();
                     while (inFlight.Count > 0)
                     {
                         try { (await inFlight.Dequeue().Data.ConfigureAwait(false)).Dispose(); }
@@ -1005,6 +1029,21 @@ public class HttpModelDownloader
         if (!string.IsNullOrEmpty(contentLength) && long.TryParse(contentLength, out var len))
             return resumeFrom + len;
         return -1;
+    }
+
+    /// <summary>Requests that can be aborted: by the tokens they were added with, or all together.</summary>
+    private sealed class Requests : IDisposable
+    {
+        private readonly List<IDisposable> _ends = new(); private readonly List<AbortController> _open = new();
+        public AbortSignal Add(params CancellationToken[] stops)
+        {
+            var abort = new AbortController(); var signal = abort.Signal; _open.Add(abort);
+            foreach (var stop in stops) _ends.Add(stop.Register(() => Abort(abort)));
+            _ends.Add(signal); _ends.Add(abort); return signal;
+        }
+        public void Abort() { foreach (var abort in _open) Abort(abort); }
+        private static void Abort(AbortController abort) { try { abort.Abort(); } catch { /* already gone */ } }
+        public void Dispose() { foreach (var end in _ends) end.Dispose(); }
     }
 
     private SemaphoreSlim GetGate(string key)

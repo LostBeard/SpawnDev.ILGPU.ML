@@ -6,6 +6,54 @@ namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
 public abstract partial class MLTestBase
 {
     /// <summary>
+    /// A connection that goes silent without an error (Tuvok, 2026-12-24: 43 seconds without a byte on the picture page, no fetch failed). (1) Four ranges that never answer: each is asked for a second time, the download finishes, and none of it counts as a
+    /// failed attempt. (2) Nothing answers for a while, the second requests neither, then the line is back: it finishes. (3) A first response and a first part that never come. (4) A slow line, every range later than the limit: the first requests win, nothing
+    /// they fetched is thrown away, and it is not asked twice for every range. (5) Cancelled in the middle of the silence: it ends at once.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task HttpModelDownloader_ASilentConnectionIsAskedAgain() => await RunTest(async accelerator =>
+    {
+        var js = RequireBrowserRuntime(); string key = OpfsModelCache.UrlToCacheKey(OpfsCacheTestUrl) + ".silent";
+        using var cache = new OpfsModelCache(js) { CacheDirectoryName = "ilgpu-ml-test-silent", PartBytes = 256 * 1024 }; if (!await cache.IsAvailableAsync()) throw new UnsupportedTestException("OPFS unavailable in this context");
+        var down = cache.Downloader; down.MinSegmentBytes = 64 * 1024; down.SegmentBytes = 128 * 1024; down.AskAgainAfter = TimeSpan.FromMilliseconds(400); var clock = System.Diagnostics.Stopwatch.StartNew(); var never = new TaskCompletionSource().Task;
+        try
+        {
+            byte[] right; await using (var s = await cache.OpenOrDownloadAsync(OpfsCacheTestUrl, key + ".right")) right = await All(s);
+            async Task<(RangeWatch Watch, long Ms)> Load(string what, Func<string, long, Task>? hold, string? fetch = null)
+            {
+                await cache.RemoveAsync(key); int retries = down.LastRetries; HttpModelDownloader.HoldFetch = hold; if (fetch != null) js.CallVoid("eval", fetch); clock.Restart(); using var late = new CancellationTokenSource(20_000);
+                try
+                {
+                    await using var s = await cache.OpenOrDownloadAsync(OpfsCacheTestUrl, key, null, late.Token); long ms = clock.ElapsedMilliseconds; if (!(await All(s)).AsSpan().SequenceEqual(right)) throw new Exception($"{what}: other bytes");
+                    if (down.LastRetries != retries) throw new Exception($"{what}: counted as {down.LastRetries - retries} failed attempts"); Console.WriteLine($"[Silent] {what}: {ms} ms, asked again {down.LastWatch!.Asked}, of these answered first {down.LastWatch.Won}"); return (down.LastWatch, ms);
+                }
+                catch (OperationCanceledException) { throw new Exception($"{what}: still waiting after 20 s, asked again {down.LastWatch!.Asked} times"); }
+                finally { HttpModelDownloader.HoldFetch = null; js.CallVoid("eval", "self.fetchAsBefore?.()"); }
+            }
+
+            // with a limit of a second: one after another they would take four
+            down.AskAgainAfter = TimeSpan.FromSeconds(1); int asked = 0; var four = await Load("four ranges never answer", (k, start) => k == key && ++asked <= 4 ? never : Task.CompletedTask);
+            if (four.Watch.Won != 4 || four.Watch.Asked != 4) throw new Exception($"four silent ranges: asked again {four.Watch.Asked}, answered first {four.Watch.Won}, want 4 and 4"); if (four.Ms > 3000) throw new Exception($"four silent ranges took {four.Ms} ms: the other three had to wait for the limit again");
+            down.AskAgainAfter = TimeSpan.FromMilliseconds(400);
+
+            var outage = await Load("nothing answers for 2 s", (k, start) => k == key && clock.ElapsedMilliseconds < 2000 ? never : Task.CompletedTask); if (outage.Watch.Asked < 5) throw new Exception($"a line that was gone for 2 s: asked again only {outage.Watch.Asked} times");
+
+            // the browser's fetch itself: the first request never answers; then one whose headers come and whose body does not
+            const string patch = "(() => { const was = self.fetch; let n = 0; self.fetchAsBefore = () => { self.fetch = was; delete self.fetchAsBefore }; self.fetch = (...a) => { if (!String(a[0]?.url ?? a[0]).includes('tokenizer.json') || n++) return was.apply(self, a); return FIRST } })()";
+            var noAnswer = await Load("the first request never answers", null, patch.Replace("FIRST", "new Promise(() => {})")); if (noAnswer.Watch.Won < 1) throw new Exception("the first request was silent, and no second one won");
+            var noBody = await Load("the first body never comes", null, patch.Replace("FIRST", "was.apply(self, a).then(r => { r.bytes = r.arrayBuffer = () => new Promise(() => {}); return r })")); if (noBody.Watch.Won < 1) throw new Exception("the first body was silent, and no second request won");
+
+            var slow = await Load("a slow line", (k, start) => k == key ? Task.Delay(1000) : Task.CompletedTask);
+            if (slow.Watch.Won != 0) throw new Exception($"a slow line: {slow.Watch.Won} ranges were taken from a second request"); if (slow.Watch.Asked is < 1 or > 3) throw new Exception($"a slow line: asked again {slow.Watch.Asked} times, want one or two");
+
+            await cache.RemoveAsync(key); HttpModelDownloader.HoldFetch = (_, _) => never; using var stop = new CancellationTokenSource(); var load = cache.OpenOrDownloadAsync(OpfsCacheTestUrl, key, null, stop.Token); await Task.Delay(900); if (load.IsCompleted) throw new Exception("it did not wait");
+            clock.Restart(); stop.Cancel(); try { await load.WaitAsync(TimeSpan.FromSeconds(20)); throw new Exception("cancelled, and it loaded"); } catch (OperationCanceledException) { } if (clock.ElapsedMilliseconds > 1000) throw new Exception($"cancelled in the silence: it ended after {clock.ElapsedMilliseconds} ms");
+        }
+        finally { HttpModelDownloader.HoldFetch = null; js.CallVoid("eval", "self.fetchAsBefore?.()"); await cache.ClearAllAsync(); }
+        static async Task<byte[]> All(Stream s) { var b = new byte[s.Length]; s.Position = 0; await s.ReadExactlyAsync(b); return b; }
+    });
+
+    /// <summary>
     /// A dropped connection in the middle of a model download is retried in place, resuming from the last durable byte, instead of failing the load
     /// (2026-11-29: the live /video page failed with "Failed to fetch" 0.92 GB into a 6.39 GB text encoder, and only a reload resumed it). Real hub,
     /// real OPFS, small segments; a test hook makes one range fetch fail the way fetch() does on a network drop. (1) One drop: the download finishes,
