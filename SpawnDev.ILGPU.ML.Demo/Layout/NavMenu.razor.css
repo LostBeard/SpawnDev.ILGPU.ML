@@ -22,6 +22,9 @@
 .nav-item {
     font-size: 0.9rem;
     padding-bottom: 0.15rem;
+    /* over px-3: "Many Answers, One Vote" and its badge do not fit beside a scroll bar otherwise, and the whole menu could be scrolled sideways */
+    padding-left: 0.5rem !important;
+    padding-right: 0.5rem !important;
 }
 
     .nav-item:first-of-type {
@@ -46,6 +49,7 @@
    'beta' = the real pipeline runs but is incomplete (placeholder fallback, partial path, or no E2E test). */
 .nav-badge {
     margin-left: auto;
+    flex-shrink: 0;
     font-size: 0.6rem;
     font-weight: 700;
     text-transform: uppercase;

@@ -148,6 +148,8 @@ button.link:disabled { color: #9aa6b4; cursor: default; }
 .msg .text { line-height: 1.55; white-space: pre-wrap; word-wrap: break-word; }
 .msg.user .text { background: #1768f0; color: #fff; border-radius: 12px; padding: .6rem .8rem; align-self: flex-start; }
 .msg.assistant .text { color: #e2e8f0; }
+.msg .text ::deep code { background: rgba(148, 163, 184, .18); border-radius: 4px; padding: .05rem .3rem; font-size: .88em; color: inherit; }
+.msg .text ::deep pre { background: rgba(2, 6, 23, .55); border: 1px solid rgba(148, 163, 184, .2); border-radius: 8px; padding: .6rem .8rem; margin: .3rem 0; font-size: .85em; white-space: pre; overflow-x: auto; color: inherit; }
 .caret { color: #1768f0; animation: blink 1s step-start infinite; }
 @keyframes blink { 50% { opacity: 0; } }
 

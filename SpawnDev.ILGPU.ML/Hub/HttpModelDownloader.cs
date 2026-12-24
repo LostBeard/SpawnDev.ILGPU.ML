@@ -177,10 +177,11 @@ public class HttpModelDownloader
             // One tab at a time loads an entry (the gate above is this page's only). The others wait and show how far it is; then they find the model stored, or go on from where a tab that was closed has stopped.
             if (!Hit(state) && _store is IExclusiveModelStore shared)
             {
-                for (long seen = -1; (alone = await shared.TryHoldAsync(key, cancellationToken).ConfigureAwait(false)) == null;)
+                // not at the first try: another tab's sweep, or a removal, has an entry for a moment only
+                bool again = false; for (long seen = -1; (alone = await shared.TryHoldAsync(key, cancellationToken).ConfigureAwait(false)) == null; again = true)
                 {
                     var other = await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false);
-                    if (other.BytesWritten != seen) progress?.Report(new ModelDownloadProgress(seen = other.BytesWritten, other.TotalBytes, true) { InAnotherTab = true });
+                    if (again && other.BytesWritten != seen) progress?.Report(new ModelDownloadProgress(seen = other.BytesWritten, other.TotalBytes, true) { InAnotherTab = true });
                     await Task.Delay(250, cancellationToken).ConfigureAwait(false);
                 }
                 state = await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false);

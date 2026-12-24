@@ -736,6 +736,10 @@ public abstract partial class MLTestBase
             await using var again = await b; if (!(await All(again)).AsSpan().SequenceEqual(right)) throw new Exception("the second tab has other bytes");
             if (!(await All(model)).AsSpan().SequenceEqual(right)) throw new Exception("the first tab reads other bytes at the end");
             if (second.LastDownloadBytes != 0) throw new Exception($"the second tab fetched {second.LastDownloadBytes} bytes that were stored already");
+            // somebody has an entry for a moment, as a sweep does: the page does not speak of another tab
+            int told = 0; var moment = await two.TryHoldAsync("moment") ?? throw new Exception("nobody has this entry, and it was not given");
+            var c = one.OpenOrDownloadAsync(OpfsCacheTestUrl, "moment", new ProgressNow(p => { if (p.InAnotherTab) told++; })); await Task.Delay(100); await moment.DisposeAsync(); await (await c).DisposeAsync();
+            if (told != 0) throw new Exception("the page spoke of another tab, which had the entry for 100 ms");
         }
         finally { await alone.ClearAllAsync(); }
         static async Task<byte[]> All(Stream s) { var b = new byte[s.Length]; s.Position = 0; await s.ReadExactlyAsync(b); return b; }
