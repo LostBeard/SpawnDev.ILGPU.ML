@@ -27,19 +27,21 @@ public abstract partial class MLTestBase
         }
         foreach (var (name, file, vocab) in models)
         {
-            using var session = InferenceSession.CreateFromGGUF(accelerator, file); var (heads, dims) = GGUFGraphBuilder.GetKvCacheGeometry(GGUFParser.Parse(file));
+            using var stream = new MemoryStream(file); using var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, lastPositionLogits: false); var (heads, dims) = GGUFGraphBuilder.GetKvCacheGeometry(GGUFParser.Parse(file));
             using var kv = new GGUFDecodeKVCache(accelerator, heads, dims, maxSeqLen: 64, precision: KVCachePrecision.F32); session.EnableGGUFDecode(kv);
             using var ids = accelerator.Allocate1D<float>(Total); var rng = new Random(5); var tokens = Enumerable.Range(0, Total).Select(_ => rng.Next(8, vocab)).ToArray();
             try
             {
                 Tensor Upload(int[] x) { ids.View.SubView(0, x.Length).CopyFromCPU(x.Select(t => (float)t).ToArray()); return new Tensor(ids.View.SubView(0, x.Length), new[] { 1, x.Length }, "input_ids"); }
-                async Task<float[]> Last(Dictionary<string, Tensor> o) { var l = o.TryGetValue("logits", out var t) ? t : o.Values.First(); return await l.Data.SubView(l.ElementCount - vocab, vocab).CopyToHostAsync(); }
+                // every position's logits: a short convolution's state reaches two tokens far, and what the last token sees of those through attention can round to nothing
+                async Task<float[]> Logits(Dictionary<string, Tensor> o, int rows) { var l = o.TryGetValue("logits", out var t) ? t : o.Values.First(); if (l.ElementCount != rows * vocab) throw new Exception($"{name}: {l.ElementCount} logits for {rows} positions"); return await l.Data.SubView(0, rows * vocab).CopyToHostAsync(); }
                 // the rest of the prompt from the cursor on, and the tokens behind it one by one
                 async Task<List<float[]>> Read(params (int At, int Mark)[] keep)
                 {
                     int from = session.DecodePastLen; var logits = new List<float[]>();
-                    if (from < Prompt) logits.Add(await Last(await session.RunPromptAsync(tokens[from..Prompt], keep, Upload, x => session.RunDecodeStepAsync(x))));
-                    for (int p = Math.Max(from, Prompt); p < Total; p++) logits.Add(await Last(await session.RunDecodeStepAsync(new() { ["input_ids"] = Upload(new[] { tokens[p] }) })));
+                    int cut = keep.Select(k => k.At).Where(at => at > from && at < Prompt).DefaultIfEmpty(from).Max();       // where the last piece begins
+                    if (from < Prompt) logits.Add(await Logits(await session.RunPromptAsync(tokens[from..Prompt], keep, Upload, x => session.RunDecodeStepAsync(x)), Prompt - cut));
+                    for (int p = Math.Max(from, Prompt); p < Total; p++) logits.Add(await Logits(await session.RunDecodeStepAsync(new() { ["input_ids"] = Upload(new[] { tokens[p] }) }), 1));
                     return logits;
                 }
                 static bool Same(List<float[]> a, List<float[]> b) => a.Count == b.Count && a.Zip(b).All(p => p.First.AsSpan().SequenceEqual(p.Second));
@@ -122,9 +124,8 @@ public abstract partial class MLTestBase
     public async Task ChatTemplates_PlacesToGoOn_AreRepeatedByTheNextPrompt() => await RunPureTest(async () =>
     {
         const string qwen35 = @"<|im_start|> content.split('</think>') {%- if add_generation_prompt %}{{- '<|im_start|>assistant\n' }}{%- if enable_thinking is defined and enable_thinking is true %}{{- '<think>\n' }}{%- else %}{{- '<think>\n\n</think>\n\n' }}{%- endif %}{%- endif %}";
-        string[] words = { "<unk>", "<|im_start|>", "<|im_end|>", "<think>", "</think>", "\u2581system", "\u2581user", "\u2581assistant", "\n", "\u2581Be", "\u2581brief", "\u2581Hi", "\u2581why", "\u2581Yes" };
         var small = new GGUFModel(); small.Metadata["tokenizer.chat_template"] = qwen35; small.Metadata["general.architecture"] = "qwen35"; var (big, _) = await LoadBpeFixture();
-        foreach (var (name, model, tok) in new[] { ("Qwen4", big, SentencePieceTokenizer.FromGGUF(big)!), ("Qwen3.5", small, new SentencePieceTokenizer(words, new float[words.Length])) })
+        foreach (var (name, model, tok) in new[] { ("Qwen4", big, SentencePieceTokenizer.FromGGUF(big)!), ("Qwen3.5", small, SentencePieceTokenizer.FromGGUF(big)!) })
         {
             var format = ChatTemplates.DetectChatFormat(model); int Id(string t) => tok.TryGetId(t, out int id) ? id : throw new Exception($"no {t}");
             foreach (bool thinking in new[] { true, false })
