@@ -40,7 +40,7 @@ Console.WriteLine($"{result.Stats?.PrefillTokensPerSecond:F0} tokens/s in, {resu
 
 **Models larger than the card.** The experts of a mixture-of-experts model can stay in host memory; the ones a token needs are uploaded into a pool on the device when they are missing. By default the loader does this
 only when the model does not fit, and sizes the pool from what is free after the K/V store, the scratch and a reserve. The output does not depend on the pool's size, only the speed does. The device has to report its
-free memory: desktop CUDA and AMD OpenCL do; elsewhere set `Accelerator.DeviceMemoryBudgetBytes`. Host memory has to hold all experts.
+free memory: desktop CUDA and AMD OpenCL do, on WebGPU the loader measures it (below); elsewhere set `Accelerator.DeviceMemoryBudgetBytes`. On the desktop host memory has to hold all experts.
 
 Load everything else that will share the card first: the pool takes what is free at that moment.
 
@@ -51,6 +51,15 @@ Load everything else that will share the card first: the pool takes what is free
 ```csharp
 var (prompt, stops) = ChatTemplates.BuildChatPrompt(gen.Gguf, gen.Tokenizer, messages, thinking: false, toolsJson: tools);
 ```
+
+**In the browser** (WebGPU) the same model runs from Unsloth's `UD-Q2_K_XL` file. What it takes, measured in Chrome on an RTX 2060 with 12 GB:
+
+- A download of 27.7 GB, kept in the browser's storage (OPFS) until you delete it. Say so before it starts, and give the user a way to remove it.
+- About 10 GB of device memory. A page cannot ask how much is free, so `DeviceRoom` measures it before the load (2.3 s) and the pool of experts takes what the rest of the model leaves. `expertCacheBytes` or
+  `Accelerator.DeviceMemoryBudgetBytes` set it yourself.
+- The experts stay in the file and are read when they are needed, so they take no host memory. Serve the page cross-origin isolated: with shared memory these reads take less than half the time.
+- About 110 ms a token with a pool of 7 GB, once a chat is going. The first answer is slower: 170 ms a token, and 250 when the file is not in the system's file cache.
+- `WarmUpAsync` on `GgufTextGenerationPipeline` takes the start out of the first answer (30 s to its first word without). Call it after the load, while the user types; cancel it and wait for it when a message comes.
 
 **Drafts.** The model has a block that guesses the next tokens; the model then checks several at once. Where that cannot change a token it is on by default, which is on CUDA. `drafts: true` turns it on elsewhere,
 `drafts: false` saves its 528 MB of host memory. `LastDrafts` counts the guesses and the right ones.
