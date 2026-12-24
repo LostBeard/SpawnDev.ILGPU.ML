@@ -1037,7 +1037,7 @@ public abstract partial class MLTestBase
 
     /// <summary>
     /// <see cref="OpfsModelCache.SweepOrphansAsync()"/> never costs a write that is in progress: a swap file younger than
-    /// <see cref="cache.OrphanSwapMinAge"/> is not touched, and when the age rule is switched off the writer still commits its bytes
+    /// <see cref="OpfsModelCache.OrphanSwapMinAge"/> is not touched, and when the age rule is switched off the writer still commits its bytes
     /// (MEASURED 2026-11-27: Chrome refuses to remove the swap file of a writer that is alive). Chrome only: other browsers keep no visible swap
     /// file, and the test skips there.
     /// The removal of a DEAD writer's swap file cannot be made to happen inside one page (the writer has to die with its browser):

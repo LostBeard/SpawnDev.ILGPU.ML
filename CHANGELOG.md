@@ -82,6 +82,11 @@ Needs SpawnDev.ILGPU 5.4.96 (local arrays of more than 32 elements).
 
 **Fixed**
 
+- **Two tabs that load the same model:** one loads it, the others wait and then open the same files. Before, the second tab wrote parts the first one had stored and could set a finished entry back to "not complete" while the first was
+  reading it. New: `IExclusiveModelStore.TryHoldAsync` (one lock of the browser per entry) and `ModelDownloadProgress.InAnotherTab`, true while another tab is loading the file. Removing or clearing an entry that another tab is loading
+  throws, evicting passes over it.
+- **Safari kept a second copy of every downloaded model on the disk,** where neither the page nor the user finds it ([WebKit bug 337393](https://bugs.webkit.org/show_bug.cgi?id=337393)). The store writes its parts through a worker there now;
+  other browsers write as before. Needs SpawnDev.SpawnJS 3.0.21.
 - ONNX constants stored as int16, uint16, uint32, uint64 or packed int4, uint4, int2 and uint2 are read; a model with one failed to load.
 - Decoding kept every scratch buffer it had outgrown (split K/V attention: 2.1 GB at 32,000 tokens). They grow by doubling now.
 - A run in which a node throws gives its buffers back to the pool.
