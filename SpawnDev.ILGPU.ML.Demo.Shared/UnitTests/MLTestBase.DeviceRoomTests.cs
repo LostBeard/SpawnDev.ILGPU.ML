@@ -100,7 +100,7 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 60000)]
     public async Task DeviceRoom_WhatAPoolLeavesFree() => await RunTest(async accelerator =>
     {
-        var (bytes, _) = await LoadQwen4Tiny(); using var stream = new MemoryStream(bytes); var model = await GGUFParser.ParseHeaderAsync(stream); var graph = GGUFGraphBuilder.BuildGraph(model).Graph;
+        var (bytes, _) = await LoadQwen4Tiny(); using var stream = new MemoryStream(bytes); var model = await GGUFParser.ParseHeaderAsync(stream); model.SourceStream = stream; var graph = GGUFGraphBuilder.BuildGraph(model).Graph;
         const long GB = 1L << 30; const int Context = 8192; const KVCachePrecision Kv = KVCachePrecision.BF16; long? before = accelerator.DeviceMemoryBudgetBytes; bool browser = accelerator.AcceleratorType == AcceleratorType.WebGPU;
         long work = ExpertStore.WorkBytes(graph, model, Context, Kv, out long kvWanted, out long prompt);
         // a prompt: 48 rows of the model's width for 1,024 tokens, and the residuals of three more parts that wait

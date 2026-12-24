@@ -34,6 +34,9 @@ State, 19:20: points 1, 2, 4, 5, 8 and 9 are in the code and tested (CUDA, OpenC
 9. One description of a model's needs (download, storage, device memory with every expert there and at least, host memory), worked out from the GGUF header, for browser and desktop.
 10. Points 2, 4, 5 and 6 in the pipeline (`GgufTextGenerationPipeline`), not in a page.
 
+11. The start of a conversation is read once (Tuvok builds it, 12-23): the state is kept behind the system text and behind the last turn. Until then every new conversation reads its system text again, 13 ms a token in Chrome on
+    the 2060. For applications such as BrainSpawn: with thinking on, hand over the reasoning of earlier turns too. Without it the history differs from what the model wrote, and it is read again after every answer.
+
 ## Not known yet
 
 - Cards with 8 GB, AMD, Intel, Apple. An 8 GB card has room for a pool of about 3 GB: 22 stops a token (simulated and counted on CUDA, not run in a browser).
