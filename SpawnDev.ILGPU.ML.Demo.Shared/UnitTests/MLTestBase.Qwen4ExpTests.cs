@@ -754,6 +754,52 @@ public abstract partial class MLTestBase
         finally { accelerator.DeviceMemoryBudgetBytes = before; }
     });
 
+    /// <summary>With a pool of experts on the desktop: host memory without room for all of them leaves them in the model's file, and the logits have the same bits. Only when the model comes from files, and with room for them they are loaded.</summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Qwen4Exp_ExpertsStayInTheFile_WithoutHostMemory() => await RunTest(async accelerator =>
+    {
+        if (OperatingSystem.IsBrowser()) throw new UnsupportedTestException("a desktop rule: in a browser the kind of the stream decides");
+        var (bytes, _) = await LoadQwen4Tiny(); const int Vocab = 512, Prompt = 9, T = 24; var rng = new Random(31); var tokens = Enumerable.Range(0, T).Select(_ => (float)rng.Next(8, Vocab)).ToArray();
+        string path = Path.Combine(Path.GetTempPath(), $"ml-test-{Guid.NewGuid():N}.gguf"); await File.WriteAllBytesAsync(path, bytes); var before = (Kernels.ExpertStore.HostMemory, Kernels.ExpertStore.StayInFile);
+        try
+        {
+            Kernels.ExpertStore.StayInFile = null; float[]? want = null; long experts = 0;
+            async Task Run(string what, Stream stream, long free, long all, bool inFile)
+            {
+                await using var _ = stream; Kernels.ExpertStore.HostMemory = (free, all);
+                using var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, expertCacheBytes: 40_000); var store = session.Experts ?? throw new Exception($"{what}: no pool");
+                if (store.FromFile != inFile || !session.ReadsGgufSource || store.HostBytes > 0 == inFile) throw new Exception($"{what}: in the file: {store.FromFile}, the session needs its file: {session.ReadsGgufSource}, {store.HostBytes} bytes in host memory; expected {inFile}");
+                if (!inFile) experts = store.HostBytes;
+                using var kv = Qwen4KvCache(accelerator, bytes, 64); session.EnableGGUFDecode(kv); var got = new List<float>();
+                try
+                {
+                    got.AddRange(await Qwen4DecodeStep(accelerator, session, tokens[..Prompt], Vocab));
+                    for (int p = Prompt; p < T; p++) got.AddRange(await Qwen4DecodeStep(accelerator, session, new[] { tokens[p] }, Vocab));
+                }
+                finally { session.DisableGGUFDecode(); }
+                if (store.Misses <= store.Slots) throw new Exception($"{what}: {store.Misses} misses with {store.Slots} slots: nothing was evicted");
+                want ??= got.ToArray();
+                for (int i = 0; i < want.Length; i++) if (BitConverter.SingleToInt32Bits(got[i]) != BitConverter.SingleToInt32Bits(want[i])) throw new Exception($"{what}: logit {i} is {got[i]:G9}, from host memory {want[i]:G9}");
+            }
+            FileStream OpenFile() => new(path, FileMode.Open, FileAccess.Read, FileShare.Read, 0, useAsync: true);
+            await Run("a lot of memory", OpenFile(), 1L << 40, 1L << 40, false);
+            long eighth = 1 << 20;
+            await Run("room for the experts and an eighth", OpenFile(), experts + eighth, 8 * eighth, false);
+            await Run("one byte less", OpenFile(), experts + eighth - 1, 8 * eighth, true);
+            await Run("no memory, but the model is no file", new MemoryStream(bytes), 0, 8 * eighth, false);
+            Kernels.ExpertStore.StayInFile = false; await Run("no memory, but told to load them", OpenFile(), 0, 8 * eighth, false);
+
+            // Qwen4 reads its n-gram table from the file with or without the experts. gpt-oss has none: only experts that stay there need the file after the load
+            Kernels.ExpertStore.StayInFile = null; var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); await File.WriteAllBytesAsync(path, await http.GetByteArrayAsync("test-models/gptoss-tiny.gguf"));
+            foreach (bool inFile in new[] { true, false })
+            {
+                Kernels.ExpertStore.HostMemory = (inFile ? 0 : 1L << 40, 8 * eighth); await using var stream = OpenFile(); using var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, expertCacheBytes: 1 << 24);
+                if (session.Experts!.FromFile != inFile || session.ReadsGgufSource != inFile) throw new Exception($"gpt-oss: in the file: {session.Experts.FromFile}, the session needs its file: {session.ReadsGgufSource}; expected {inFile}");
+            }
+        }
+        finally { (Kernels.ExpertStore.HostMemory, Kernels.ExpertStore.StayInFile) = before; File.Delete(path); }
+    });
+
     private static async Task<float[]> Qwen4DecodeStep(Accelerator accelerator, InferenceSession session, float[] tokens, int vocab)
     {
         using var ids = accelerator.Allocate1D(tokens);

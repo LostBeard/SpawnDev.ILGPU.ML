@@ -123,10 +123,10 @@ public sealed class DeviceRemesher
         flag[idx] = ok;
     }
 
-    private static void QuadCompactImpl(Index1D idx, IV coords, IV keys, IV vals, IV flag, IV offsets, IV dir, IV qc, IV qdir, int resolution, int mask, int shift)
+    private static void QuadCompactImpl(Index1D idx, IV coords, IV keys, IV vals, IV offsets, IV dir, IV qc, IV qdir, int resolution, int mask, int shift)
     {
-        if (flag[idx] == 0) return;
         int i = idx / 3, axis = idx % 3, o = offsets[idx];
+        if (offsets[idx + 1] == o) return;      // its flag was 0 (the flags themselves would be a ninth storage binding on WebGPU, which promises 8)
         qc[o * 4] = i;
         qc[o * 4 + 1] = QuadNeighbor(1, i, axis, coords, keys, vals, resolution, mask, shift);
         qc[o * 4 + 2] = QuadNeighbor(2, i, axis, coords, keys, vals, resolution, mask, shift);
@@ -284,7 +284,7 @@ public sealed class DeviceRemesher
         var voxelCornerId = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, IV, int, int, int>(VoxelCornerIdImpl);
         var dualK = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, FV, FV, IV>(DualImpl);
         var quadFlag = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, IV, IV, int, int, int>(QuadFlagImpl);
-        var quadCompact = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, IV, IV, IV, IV, IV, int, int, int>(QuadCompactImpl);
+        var quadCompact = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, IV, IV, IV, IV, int, int, int>(QuadCompactImpl);
         var markQuad = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV>(MarkQuadVerticesImpl);
         var outPositions = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, FV, FV, int, float>(OutPositionsImpl);
         var trianglesK = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, FV, IV>(TrianglesImpl);
@@ -331,18 +331,18 @@ public sealed class DeviceRemesher
         // 12-07: free each temporary at the first readback after its last use (every one of them was alive until the method returned: ~11.6 GB at 41.2M band
         // voxels, now a peak of about two thirds of that). The readback above waited for every dispatch queued before it; DisposeBase makes the using's second
         // Dispose a no-op.
-        cornerKeys.Dispose(); slotFlags.Dispose(); slotOffsets.Dispose(); pts.Dispose(); cornerId.Dispose(); dist.Dispose();
+        cornerKeys.Dispose(); slotFlags.Dispose(); slotOffsets.Dispose(); pts.Dispose(); cornerId.Dispose(); dist.Dispose(); qflag.Dispose();
         if (nq == 0) return result;
         using var qc = _acc.Allocate1D<int>((long)nq * 4);
         using var qdir = _acc.Allocate1D<int>(nq);
-        quadCompact(nv * 3, coords.View, voxHash.Keys.View, voxHash.Vals.View, qflag.View, qoff.View, dir.View, qc.View, qdir.View, resolution, voxHash.Mask, voxHash.Shift);
+        quadCompact(nv * 3, coords.View, voxHash.Keys.View, voxHash.Vals.View, qoff.View, dir.View, qc.View, qdir.View, resolution, voxHash.Mask, voxHash.Shift);
 
         // ---- the vertices some quad uses, and the triangles ------------------------------------------------------------------------------------
         using var used = _acc.Allocate1D<int>(nv); used.MemSetToZero();
         markQuad(nq, qc.View, used.View);
         using var uoff = _acc.Allocate1D<int>(nv + 1L);
         int nOut = await _sk.ExclusiveScanAsync(used.View, nv, uoff.View);
-        voxHash.Dispose(); qflag.Dispose(); qoff.Dispose(); dir.Dispose(); coordsOwner.Dispose();     // last read by quadCompact, before the readback above
+        voxHash.Dispose(); qoff.Dispose(); dir.Dispose(); coordsOwner.Dispose();     // last read by quadCompact, before the readback above
         using var outPos = _acc.Allocate1D<float>((long)nOut * 3);
         outPositions(nv, used.View, uoff.View, dual.View, outPos.View, resolution, (float)scale);
         using var tris = _acc.Allocate1D<int>((long)nq * 6);

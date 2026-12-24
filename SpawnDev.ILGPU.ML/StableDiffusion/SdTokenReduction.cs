@@ -179,7 +179,7 @@ internal sealed class SdTokenReducer : IDisposable
         var rank = I("rank", p.Ns); var invRank = I("invRank", p.Ns);
         _rank!(p.Ns, nodeMax, rank, p.Ns);
         _invRank!(p.Ns, rank, invRank);
-        var cnt = I("cnt", p.Nd); var ofs = I("ofs", p.Nd); var members = I("members", Math.Max(p.R, 1));
+        var cnt = I("cnt", p.Nd); var ofs = I("ofs", p.Nd + 1); var members = I("members", Math.Max(p.R, 1));
         _count!(p.Nd, rank, nodeIdx, cnt, p.R, p.Ns);
         _prefix!(1, cnt, ofs, p.Nd);
         _fill!(p.Nd, rank, nodeIdx, ofs, members, p.R, p.Ns);
@@ -192,7 +192,7 @@ internal sealed class SdTokenReducer : IDisposable
     public void Merge(Plan p, FV x, int stride, int off, int width, FV dst)
     {
         LoadKernels();
-        _merge!((int)((long)p.M * width), x, dst, stride, off, width, p.Src, p.Dst, I("invRank", p.Ns), I("cnt", p.Nd), I("ofs", p.Nd), I("members", Math.Max(p.R, 1)), p.Ns, p.R);
+        _merge!((int)((long)p.M * width), x, dst, stride, off, width, p.Src, p.Dst, I("invRank", p.Ns), I("ofs", p.Nd + 1), I("members", Math.Max(p.R, 1)), p.Ns, p.R);
     }
 
     /// <summary>Back to N rows: <paramref name="dst"/> [N, C] row t = <paramref name="merged"/> row of t's representative (itself, or the destination it was merged into).</summary>
@@ -222,7 +222,7 @@ internal sealed class SdTokenReducer : IDisposable
     private Action<Index1D, IV, IV, IV, int, int>? _count;
     private Action<Index1D, IV, IV, int>? _prefix;
     private Action<Index1D, IV, IV, IV, IV, int, int>? _fill;
-    private Action<Index1D, FV, FV, int, int, int, IV, IV, IV, IV, IV, IV, int, int>? _merge;
+    private Action<Index1D, FV, FV, int, int, int, IV, IV, IV, IV, IV, int, int>? _merge;
     private Action<Index1D, FV, FV, IV, IV, IV, int, int, int>? _unmerge;
     private Action<Index1D, FV, FV, int, int, int, int, int, int>? _downKv;
 
@@ -237,7 +237,7 @@ internal sealed class SdTokenReducer : IDisposable
         _count = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, int, int>(CountImpl);
         _prefix = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, int>(PrefixImpl);
         _fill = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, IV, int, int>(FillImpl);
-        _merge = _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int, int, IV, IV, IV, IV, IV, IV, int, int>(MergeImpl);
+        _merge = _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int, int, IV, IV, IV, IV, IV, int, int>(MergeImpl);
         _unmerge = _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, IV, IV, IV, int, int, int>(UnmergeImpl);
         _downKv = _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, int, int, int, int, int, int>(DownKvImpl);
     }
@@ -287,11 +287,12 @@ internal sealed class SdTokenReducer : IDisposable
         cnt[j] = k;
     }
 
-    // exclusive prefix sum of the counts (one thread: a few thousand additions)
+    // exclusive prefix sum of the counts, the total behind it (one thread: a few thousand additions)
     private static void PrefixImpl(Index1D t, IV cnt, IV ofs, int n)
     {
         int s = 0;
         for (int j = 0; j < n; j++) { ofs[j] = s; s += cnt[j]; }
+        ofs[n] = s;
     }
 
     // destination j's merged sources, in source order
@@ -302,11 +303,11 @@ internal sealed class SdTokenReducer : IDisposable
     }
 
     // merged row m: m < Ns - r -> the unmerged source of rank m + r; else destination j = m - (Ns - r), the mean of itself and its merged sources
-    private static void MergeImpl(Index1D i, FV x, FV o, int stride, int off, int width, IV src, IV dst, IV invRank, IV cnt, IV ofs, IV members, int Ns, int r)
+    private static void MergeImpl(Index1D i, FV x, FV o, int stride, int off, int width, IV src, IV dst, IV invRank, IV ofs, IV members, int Ns, int r)
     {
         int ii = i, m = ii / width, c = ii % width, unm = Ns - r;
         if (m < unm) { o[ii] = x[(long)src[invRank[m + r]] * stride + off + c]; return; }
-        int j = m - unm, n = cnt[j], b = ofs[j];
+        int j = m - unm, b = ofs[j], n = ofs[j + 1] - b;
         float s = x[(long)dst[j] * stride + off + c];
         for (int k = 0; k < n; k++) s += x[(long)src[members[b + k]] * stride + off + c];
         o[ii] = s / (n + 1);

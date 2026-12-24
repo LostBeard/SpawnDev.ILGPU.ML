@@ -189,7 +189,9 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
             foreach (int input in ExpertInputs)
                 if (quantized.ContainsKey(nodes[b].Inputs[input])) store.AddTensor(nodes[b].Inputs[input], b, SizeOf(tensors[nodes[b].Inputs[input]]) / experts);
         }
-        return store._parts.Count > 0 ? store : null;
+        if (store._parts.Count == 0) return null;
+        store.StaysInFile = ChooseFile(model, store._host.Sum(h => h.ExpertBytes * experts));
+        return store;
     }
 
     /// <summary>The MoE node inputs that hold one matrix an expert: gate, up and down.</summary>
@@ -249,11 +251,35 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
 
     // ---- experts that stay in the model's file ----
 
-    /// <summary>Tests and tools: whether a model's experts stay in its file instead of going to host memory; null = in a browser, when its stream reads ranges (<see cref="Hub.IRangeReadStream"/>).</summary>
-    internal static bool? StayInFile;
-    /// <summary>A tab holds about 15 GB of arrays and .NET in it 4; the experts of a 35B model have 14 to 24. The system keeps what was read of the file in memory outside the tab, and reading it there takes no longer than copying
-    /// it from an array (measured by Lore, Plans/qwen4-browser-2026-12-23.md).</summary>
-    internal static bool StaysInFile(GGUFModel model) => StayInFile ?? (OperatingSystem.IsBrowser() && model.SourceStream is Hub.IRangeReadStream);
+    /// <summary>Whether a model's experts stay in its file instead of going to host memory; null = <see cref="ChooseFile"/> decides. GGUF_MOE_IN_FILE=1 / 0 sets it.</summary>
+    internal static bool? StayInFile = Environment.GetEnvironmentVariable("GGUF_MOE_IN_FILE") switch { "1" => true, "0" => false, _ => null };
+
+    /// <summary>Tests: the host memory that is free and the whole of it, instead of what .NET says.</summary>
+    internal static (long Free, long All)? HostMemory;
+
+    /// <summary>The loader leaves this store's experts in the model's file (<see cref="LeaveInFile"/>) instead of filling host memory with them. Decided once, before the first is loaded: loading changes what is free.</summary>
+    public bool StaysInFile { get; private set; }
+
+    /// <summary>
+    /// In a browser the experts stay in the file when its stream reads ranges: a tab holds about 15 GB of arrays and .NET in it 4; the experts of a 35B model have 14 to 24. The system keeps what was read of the file in memory outside
+    /// the tab, and reading it there takes no longer than copying it from an array (measured by Lore, Plans/qwen4-browser-2026-12-23.md).
+    /// On the desktop they stay there when host memory has no room for them beside an eighth of all of it, and the model comes from files on this machine. That is slower than host memory (Plans/qwen4-public-2026-12-23.md).
+    /// </summary>
+    private static bool ChooseFile(GGUFModel model, long expertBytes)
+    {
+        if (StayInFile is bool set) return set;
+        if (OperatingSystem.IsBrowser()) return model.SourceStream is Hub.IRangeReadStream;
+        if (model.SourceStream == null || !model.ConcurrentReads) return false;      // in memory already, or from the network
+        var (free, all) = HostMemory ?? FreeHostMemory();
+        return expertBytes + all / 8 > free;
+    }
+
+    // what the process may use, and how much of it nobody uses: cached files count as free (Windows: the same number as its "available" memory, 12-24). A container's limit is respected. The load is the one of the last collection, so there has to be one
+    private static (long Free, long All) FreeHostMemory()
+    {
+        GC.Collect(0); var i = GC.GetGCMemoryInfo(GCKind.Any);
+        return (Math.Max(0, i.TotalAvailableMemoryBytes - i.MemoryLoadBytes), i.TotalAvailableMemoryBytes);
+    }
 
     private GGUFModel? _file;
     /// <summary>The experts are read from the model's file when a step needs them: steps have to await (<see cref="EnsureResidentAsync"/>, <see cref="PromptBatchAsync"/>), and the file must stay open as long as the store.</summary>

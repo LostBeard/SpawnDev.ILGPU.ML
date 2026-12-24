@@ -219,7 +219,11 @@ public sealed class GpuMeshSimplifier
         return a1 < a2 || (a1 == a2 && b1 < b2);
     }
 
-    private static void BestEdgeImpl(Index1D v, FV pos, FV org, FV Q, IV faces, IV vstart, IV vfaces, FV bestCost, IV bestNbr)
+    // Two tables of a round hold a cost, as its bits, beside the vertices it belongs to: `best` [cost, neighbour] of every vertex's cheapest edge, `nm` [cost, a, b] of the cheapest edge in its ring. With a buffer for each part
+    // the kernels had 9 and 10 storage bindings on WebGPU, which promises 8 (Firefox on a Mac gives 9).
+    private static float Cost(IV table, int at) => Interop.IntAsFloat((uint)table[at]);
+
+    private static void BestEdgeImpl(Index1D v, FV pos, FV org, FV Q, IV faces, IV vstart, IV vfaces, IV best)
     {
         float bc = Inf; int bu = -1, bestA = -1, bestB = -1;
         for (int i = vstart[v]; i < vstart[v + 1]; i++)
@@ -239,38 +243,39 @@ public sealed class GpuMeshSimplifier
                 bc = cost; bu = x; bestA = a; bestB = b;
             }
         }
-        bestCost[v] = bc; bestNbr[v] = bu;
+        best[v * 2] = (int)Interop.FloatAsInt(bc); best[v * 2 + 1] = bu;
     }
 
-    private static void RingMinImpl(Index1D v, IV faces, IV vstart, IV vfaces, FV bestCost, IV bestNbr, IV blocked, FV nmCost, IV nmA, IV nmB)
+    private static void RingMinImpl(Index1D v, IV faces, IV vstart, IV vfaces, IV best, IV blocked, IV nm)
     {
         float c = Inf; int ka = -1, kb = -1;
         if (blocked[v] == 0)
         {
             // the vertex itself ...
-            int w0 = bestNbr[v];
-            if (w0 >= 0 && blocked[w0] == 0) { c = bestCost[v]; ka = v < w0 ? v : w0; kb = v < w0 ? w0 : v; }
+            int w0 = best[v * 2 + 1];
+            if (w0 >= 0 && blocked[w0] == 0) { c = Cost(best, v * 2); ka = v < w0 ? v : w0; kb = v < w0 ? w0 : v; }
             // ... and every free neighbour: the best key among their best edges (an edge into a blocked vertex does not count)
             for (int i = vstart[v]; i < vstart[v + 1]; i++)
                 for (int k = 0; k < 3; k++)
                 {
                     int u = faces[vfaces[i] * 3 + k];
-                    if (u == v || blocked[u] != 0 || bestNbr[u] < 0 || blocked[bestNbr[u]] != 0) continue;
-                    int w = bestNbr[u], a = u < w ? u : w, b = u < w ? w : u;
-                    if (ka < 0 || KeyLess(bestCost[u], a, b, c, ka, kb)) { c = bestCost[u]; ka = a; kb = b; }
+                    if (u == v || blocked[u] != 0 || best[u * 2 + 1] < 0 || blocked[best[u * 2 + 1]] != 0) continue;
+                    int w = best[u * 2 + 1], a = u < w ? u : w, b = u < w ? w : u;
+                    float cu = Cost(best, u * 2);
+                    if (ka < 0 || KeyLess(cu, a, b, c, ka, kb)) { c = cu; ka = a; kb = b; }
                 }
         }
-        nmCost[v] = c; nmA[v] = ka; nmB[v] = kb;
+        nm[v * 3] = (int)Interop.FloatAsInt(c); nm[v * 3 + 1] = ka; nm[v * 3 + 2] = kb;
     }
 
     // adds to the round's selection (never clears it): free vertices whose best edge is mutual and the cheapest in both ends' free rings
-    private static void SelectImpl(Index1D v, FV bestCost, IV bestNbr, FV nmCost, IV nmA, IV nmB, IV blocked, IV selected, IV counter)
+    private static void SelectImpl(Index1D v, IV best, IV nm, IV blocked, IV selected, IV counter)
     {
         if (blocked[v] != 0) return;
-        int u = bestNbr[v];
-        if (u < 0 || u < v || blocked[u] != 0 || bestNbr[u] != v) return;      // handled once, from the lower end
-        float c = bestCost[v];
-        if (nmCost[v] != c || nmA[v] != v || nmB[v] != u || nmCost[u] != c || nmA[u] != v || nmB[u] != u) return;
+        int u = best[v * 2 + 1];
+        if (u < 0 || u < v || blocked[u] != 0 || best[u * 2 + 1] != v) return;      // handled once, from the lower end
+        float c = Cost(best, v * 2);
+        if (Cost(nm, v * 3) != c || nm[v * 3 + 1] != v || nm[v * 3 + 2] != u || Cost(nm, u * 3) != c || nm[u * 3 + 1] != v || nm[u * 3 + 2] != u) return;
         selected[v] = u;
         Atomic.Add(ref counter[0], 1);
     }
@@ -289,20 +294,20 @@ public sealed class GpuMeshSimplifier
         }
     }
 
-    private static void ThresholdImpl(Index1D v, FV bestCost, IV selected, IV counter, float tau)
+    private static void ThresholdImpl(Index1D v, IV best, IV selected, IV counter, float tau)
     {
         if (selected[v] < 0) return;
-        if (bestCost[v] > tau) selected[v] = -1; else Atomic.Add(ref counter[0], 1);
+        if (Cost(best, v * 2) > tau) selected[v] = -1; else Atomic.Add(ref counter[0], 1);
     }
 
-    private static void CountBelowImpl(Index1D v, FV bestCost, IV selected, IV counter, float tau)
+    private static void CountBelowImpl(Index1D v, IV best, IV selected, IV counter, float tau)
     {
-        if (selected[v] >= 0 && bestCost[v] <= tau) Atomic.Add(ref counter[0], 1);
+        if (selected[v] >= 0 && Cost(best, v * 2) <= tau) Atomic.Add(ref counter[0], 1);
     }
 
-    private static void MaxCostImpl(Index1D v, FV bestCost, IV selected, IV maxBits)
+    private static void MaxCostImpl(Index1D v, IV best, IV selected, IV maxBits)
     {
-        if (selected[v] >= 0) Atomic.Max(ref maxBits[0], (int)Interop.FloatAsInt(bestCost[v]));     // costs are >= 0: float bit patterns order like the values
+        if (selected[v] >= 0) Atomic.Max(ref maxBits[0], best[v * 2]);     // costs are >= 0: float bit patterns order like the values
     }
 
     private static void IotaImpl(Index1D i, IV v) { v[i] = i; }
@@ -352,14 +357,14 @@ public sealed class GpuMeshSimplifier
         var count = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV>(CountImpl);
         var fill = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, IV>(FillImpl);
         var quadric = _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, IV, IV, IV>(QuadricImpl);
-        var best = _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, IV, IV, IV, FV, IV>(BestEdgeImpl);
-        var ring = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, FV, IV, IV, FV, IV, IV>(RingMinImpl);
-        var select = _acc.LoadAutoGroupedStreamKernel<Index1D, FV, IV, FV, IV, IV, IV, IV, IV>(SelectImpl);
+        var best = _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, IV, IV, IV, IV>(BestEdgeImpl);
+        var ring = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, IV, IV, IV>(RingMinImpl);
+        var select = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, IV, IV>(SelectImpl);
         var block = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, IV, IV>(BlockImpl);
-        var threshold = _acc.LoadAutoGroupedStreamKernel<Index1D, FV, IV, IV, float>(ThresholdImpl);
+        var threshold = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, float>(ThresholdImpl);
         var fillMinus1 = _acc.LoadAutoGroupedStreamKernel<Index1D, IV>(FillMinus1Impl);
-        var countBelow = _acc.LoadAutoGroupedStreamKernel<Index1D, FV, IV, IV, float>(CountBelowImpl);
-        var maxCost = _acc.LoadAutoGroupedStreamKernel<Index1D, FV, IV, IV>(MaxCostImpl);
+        var countBelow = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, float>(CountBelowImpl);
+        var maxCost = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV>(MaxCostImpl);
         var iota = _acc.LoadAutoGroupedStreamKernel<Index1D, IV>(IotaImpl);
         var collapse = _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, IV, IV>(CollapseImpl);
         var remap = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV>(RemapImpl);
@@ -377,8 +382,7 @@ public sealed class GpuMeshSimplifier
         using var vfill = _acc.Allocate1D<int>(nv);
         using var vstart = _acc.Allocate1D<int>(nv + 1L);
         using var vfaces = _acc.Allocate1D<int>(Math.Max(3L, (long)nf * 3));
-        using var bestCost = _acc.Allocate1D<float>(nv); using var bestNbr = _acc.Allocate1D<int>(nv);
-        using var nmCost = _acc.Allocate1D<float>(nv); using var nmA = _acc.Allocate1D<int>(nv); using var nmB = _acc.Allocate1D<int>(nv);
+        using var bestEdge = _acc.Allocate1D<int>(nv * 2L); using var nm = _acc.Allocate1D<int>(nv * 3L);
         using var selected = _acc.Allocate1D<int>(nv); using var rep = _acc.Allocate1D<int>(nv); using var blocked = _acc.Allocate1D<int>(nv);
         using var counter = _acc.Allocate1D<int>(1);
         using var keep = _acc.Allocate1D<int>(Math.Max(1L, nf)); using var koff = _acc.Allocate1D<int>(nf + 1L);
@@ -392,15 +396,15 @@ public sealed class GpuMeshSimplifier
                 await _sk.ExclusiveScanAsync(vcount.View, nv, vstart.View);
                 fill(nf, cur.View, vstart.View, vfill.View, vfaces.View);
                 if (round == 0) quadric(nv, pos.View, org.View, Q.View, cur.View, vstart.View, vfaces.View);
-                best(nv, pos.View, org.View, Q.View, cur.View, vstart.View, vfaces.View, bestCost.View, bestNbr.View);
+                best(nv, pos.View, org.View, Q.View, cur.View, vstart.View, vfaces.View, bestEdge.View);
                 // a few matching passes over the same edge costs: each takes the cheapest edges that do not touch an earlier pass's, so a round collapses a large share of the mesh instead of a sparse local-minimum set
                 fillMinus1(nv, selected.View); blocked.MemSetToZero();
                 int selectedCount = 0;
                 for (int pass = 0; pass < SubPasses; pass++)
                 {
-                    ring(nv, cur.View, vstart.View, vfaces.View, bestCost.View, bestNbr.View, blocked.View, nmCost.View, nmA.View, nmB.View);
+                    ring(nv, cur.View, vstart.View, vfaces.View, bestEdge.View, blocked.View, nm.View);
                     counter.MemSetToZero();
-                    select(nv, bestCost.View, bestNbr.View, nmCost.View, nmA.View, nmB.View, blocked.View, selected.View, counter.View);
+                    select(nv, bestEdge.View, nm.View, blocked.View, selected.View, counter.View);
                     int got = (await counter.View.CopyToHostAsync())[0];
                     if (got == 0) break;
                     selectedCount += got;
@@ -412,19 +416,19 @@ public sealed class GpuMeshSimplifier
                 if (selectedCount * 2 > toRemove)
                 {
                     int want = Math.Max(1, toRemove / 2);
-                    counter.MemSetToZero(); maxCost(nv, bestCost.View, selected.View, counter.View);
+                    counter.MemSetToZero(); maxCost(nv, bestEdge.View, selected.View, counter.View);
                     int hi = (await counter.View.CopyToHostAsync())[0], lo = 0;      // bisection over float bit patterns for the want-th smallest selected cost
                     while (lo < hi)
                     {
                         int mid = lo + (hi - lo) / 2;
                         counter.MemSetToZero();
-                        countBelow(nv, bestCost.View, selected.View, counter.View, BitConverter.Int32BitsToSingle(mid));
+                        countBelow(nv, bestEdge.View, selected.View, counter.View, BitConverter.Int32BitsToSingle(mid));
                         int below = (await counter.View.CopyToHostAsync())[0];
                         if (below >= want) hi = mid; else lo = mid + 1;
                     }
                     float tau = BitConverter.Int32BitsToSingle(lo);
                     counter.MemSetToZero();
-                    threshold(nv, bestCost.View, selected.View, counter.View, tau);
+                    threshold(nv, bestEdge.View, selected.View, counter.View, tau);
                     selectedCount = (await counter.View.CopyToHostAsync())[0];
                 }
                 iota(nv, rep.View);

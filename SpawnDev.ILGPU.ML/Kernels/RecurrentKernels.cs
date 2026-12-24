@@ -37,7 +37,7 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// invocation, and the sequence length is fixed, so a recorded plan replays the same bindings.
 /// </para>
 /// <para>
-/// ⚠️ The kernel writes exactly TWO buffers, and Y is filled afterwards by a native GPU-to-GPU copy of the
+/// ⚠️ The kernel writes the state only, and Y is filled afterwards by a native GPU-to-GPU copy of the
 /// new hidden state. It originally wrote Y as a third output, which worked on CUDA/OpenCL/WebGPU and
 /// silently produced ZEROS on WebGL - Y_h was correct, so the recurrence had run fine and only the third
 /// buffer's write never landed. Under transform-feedback emulation the number of output buffers is not
@@ -67,10 +67,8 @@ public sealed class RecurrentKernels
         ArrayView1D<float, Stride1D.Dense>,   // w
         ArrayView1D<float, Stride1D.Dense>,   // r
         ArrayView1D<float, Stride1D.Dense>,   // b        (raw ONNX B: Wb then Rb; peepholes at POff)
-        ArrayView1D<float, Stride1D.Dense>,   // hIn
-        ArrayView1D<float, Stride1D.Dense>,   // cIn
-        ArrayView1D<float, Stride1D.Dense>,   // hOut
-        ArrayView1D<float, Stride1D.Dense>,   // cOut
+        ArrayView1D<float, Stride1D.Dense>,   // stateIn  [h | c]
+        ArrayView1D<float, Stride1D.Dense>,   // stateOut [h | c]
         LstmStepParams>? _lstmStep;
 
     public RecurrentKernels(Accelerator accelerator) => _accelerator = accelerator;
@@ -78,6 +76,8 @@ public sealed class RecurrentKernels
     /// <summary>
     /// One LSTM timestep for every (batch, hidden) unit.
     /// </summary>
+    /// <param name="stateIn">Batch x Hidden values of h, then as many of c. One buffer for both: with h and c apart the step had 10 storage bindings on WebGPU, which promises 8 (Firefox on a Mac gives 9).</param>
+    /// <param name="stateOut">The new h and c, laid out as <paramref name="stateIn"/>; another buffer.</param>
     /// <param name="hasBias">0 when B is absent - an empty view cannot be indexed.</param>
     /// <param name="hasPeephole">0 when P is absent.</param>
     public void LstmStep(
@@ -85,20 +85,17 @@ public sealed class RecurrentKernels
         ArrayView1D<float, Stride1D.Dense> w,
         ArrayView1D<float, Stride1D.Dense> r,
         ArrayView1D<float, Stride1D.Dense> b,
-        ArrayView1D<float, Stride1D.Dense> hIn,
-        ArrayView1D<float, Stride1D.Dense> cIn,
-        ArrayView1D<float, Stride1D.Dense> hOut,
-        ArrayView1D<float, Stride1D.Dense> cOut,
+        ArrayView1D<float, Stride1D.Dense> stateIn,
+        ArrayView1D<float, Stride1D.Dense> stateOut,
         LstmStepParams prm)
     {
         _lstmStep ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
             LstmStepParams>(LstmStepImpl);
 
-        _lstmStep(prm.Batch * prm.Hidden, x, w, r, b, hIn, cIn, hOut, cOut, prm);
+        _lstmStep(prm.Batch * prm.Hidden, x, w, r, b, stateIn, stateOut, prm);
     }
 
     /// <summary>
@@ -113,10 +110,8 @@ public sealed class RecurrentKernels
         ArrayView1D<float, Stride1D.Dense> w,
         ArrayView1D<float, Stride1D.Dense> r,
         ArrayView1D<float, Stride1D.Dense> b,
-        ArrayView1D<float, Stride1D.Dense> hIn,
-        ArrayView1D<float, Stride1D.Dense> cIn,
-        ArrayView1D<float, Stride1D.Dense> hOut,
-        ArrayView1D<float, Stride1D.Dense> cOut,
+        ArrayView1D<float, Stride1D.Dense> stateIn,
+        ArrayView1D<float, Stride1D.Dense> stateOut,
         LstmStepParams prm)
     {
         int H = prm.Hidden;
@@ -164,17 +159,17 @@ public sealed class RecurrentKernels
         int ro = rOff + (H + hi) * H;
         int rf = rOff + (2 * H + hi) * H;
         int rc = rOff + (3 * H + hi) * H;
-        int hBase = bIdx * H;
+        int hBase = bIdx * H, cBase = prm.Batch * H + hBase;
         for (int k = 0; k < H; k++)
         {
-            float hv = hIn[hBase + k];
+            float hv = stateIn[hBase + k];
             gi = float.MultiplyAddEstimate(hv, r[ri + k], gi);
             go = float.MultiplyAddEstimate(hv, r[ro + k], go);
             gf = float.MultiplyAddEstimate(hv, r[rf + k], gf);
             gc = float.MultiplyAddEstimate(hv, r[rc + k], gc);
         }
 
-        float cPrev = cIn[hBase + hi];
+        float cPrev = stateIn[cBase + hi];
         if (hasPeep)
         {
             gi = float.MultiplyAddEstimate(b[pOff + hi], cPrev, gi);
@@ -190,8 +185,8 @@ public sealed class RecurrentKernels
         float ot = 1f / (1f + XMath.Exp(-go));
         float newH = ot * XMath.Tanh(newC);
 
-        cOut[hBase + hi] = newC;
-        hOut[hBase + hi] = newH;
+        stateOut[cBase + hi] = newC;
+        stateOut[hBase + hi] = newH;
     }
 
     // ------------------------------------------------------------------------------------------------ RNN / GRU (audit V9, 2026-11-30)
@@ -210,11 +205,10 @@ public sealed class RecurrentKernels
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, RnnStepParams>? _rnnStep;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         RnnStepParams>? _gruGates;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>, RnnStepParams>? _gruState;
+        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, RnnStepParams>? _gruState;
 
     /// <summary>One RNN timestep (tanh, ONNX default): Ht = tanh(Xt W^T + Ht-1 R^T + Wb + Rb).</summary>
     public void RnnStep(ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> w, ArrayView1D<float, Stride1D.Dense> r,
@@ -243,26 +237,26 @@ public sealed class RecurrentKernels
     }
 
     /// <summary>
-    /// One GRU timestep (ONNX gate order [z, r, h], sigmoid / tanh), as two dispatches: the update and reset gates for every unit, then the new state. Two
-    /// because without linear_before_reset the candidate reads (rt ⊙ Ht-1) element-wise: unit hi needs EVERY unit's r first.
+    /// One GRU timestep (ONNX gate order [z, r, h], sigmoid / tanh), as two dispatches: the update and reset gates for every unit and the candidate's part from
+    /// Xt, then the new state. Two because without linear_before_reset the candidate reads (rt ⊙ Ht-1) element-wise: unit hi needs EVERY unit's r first.
     /// </summary>
+    /// <param name="gates">Scratch, 3 x Batch x Hidden: z, r, and Xt Wh^T + Wbh. One buffer, and the second dispatch needs neither X nor W: it had 10 storage bindings on WebGPU, which promises 8.</param>
     public void GruStep(ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> w, ArrayView1D<float, Stride1D.Dense> r,
-        ArrayView1D<float, Stride1D.Dense> b, ArrayView1D<float, Stride1D.Dense> hIn, ArrayView1D<float, Stride1D.Dense> z,
-        ArrayView1D<float, Stride1D.Dense> rGate, ArrayView1D<float, Stride1D.Dense> hOut, RnnStepParams prm)
+        ArrayView1D<float, Stride1D.Dense> b, ArrayView1D<float, Stride1D.Dense> hIn, ArrayView1D<float, Stride1D.Dense> gates,
+        ArrayView1D<float, Stride1D.Dense> hOut, RnnStepParams prm)
     {
         _gruGates ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<float, Stride1D.Dense>, RnnStepParams>(GruGatesImpl);
+            RnnStepParams>(GruGatesImpl);
         _gruState ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, RnnStepParams>(GruStateImpl);
-        _gruGates(prm.Batch * prm.Hidden, x, w, r, b, hIn, z, rGate, prm);
-        _gruState(prm.Batch * prm.Hidden, x, w, r, b, hIn, z, rGate, hOut, prm);
+            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, RnnStepParams>(GruStateImpl);
+        _gruGates(prm.Batch * prm.Hidden, x, w, r, b, hIn, gates, prm);
+        _gruState(prm.Batch * prm.Hidden, r, b, hIn, gates, hOut, prm);
     }
 
     private static void GruGatesImpl(Index1D index, ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> w,
         ArrayView1D<float, Stride1D.Dense> r, ArrayView1D<float, Stride1D.Dense> b, ArrayView1D<float, Stride1D.Dense> hIn,
-        ArrayView1D<float, Stride1D.Dense> zOut, ArrayView1D<float, Stride1D.Dense> rOut, RnnStepParams prm)
+        ArrayView1D<float, Stride1D.Dense> gates, RnnStepParams prm)
     {
         int H = prm.Hidden, inputSize = prm.InputSize;
         int i = index;
@@ -271,12 +265,14 @@ public sealed class RecurrentKernels
         bool hasBias = prm.HasBias != 0;
         float gz = hasBias ? b[prm.BOff + hi] + b[prm.BOff + 3 * H + hi] : 0f;
         float gr = hasBias ? b[prm.BOff + H + hi] + b[prm.BOff + 4 * H + hi] : 0f;
-        int wz = prm.WOff + hi * inputSize, wr = prm.WOff + (H + hi) * inputSize, xBase = prm.XOff + bIdx * inputSize;
+        float xh = hasBias ? b[prm.BOff + 2 * H + hi] : 0f;
+        int wz = prm.WOff + hi * inputSize, wr = prm.WOff + (H + hi) * inputSize, wh = prm.WOff + (2 * H + hi) * inputSize, xBase = prm.XOff + bIdx * inputSize;
         for (int k = 0; k < inputSize; k++)
         {
             float xv = x[xBase + k];
             gz = float.MultiplyAddEstimate(xv, w[wz + k], gz);
             gr = float.MultiplyAddEstimate(xv, w[wr + k], gr);
+            xh = float.MultiplyAddEstimate(xv, w[wh + k], xh);
         }
         int rz = prm.ROff + hi * H, rr = prm.ROff + (H + hi) * H, hBase = bIdx * H;
         for (int k = 0; k < H; k++)
@@ -285,38 +281,36 @@ public sealed class RecurrentKernels
             gz = float.MultiplyAddEstimate(hv, r[rz + k], gz);
             gr = float.MultiplyAddEstimate(hv, r[rr + k], gr);
         }
-        zOut[hBase + hi] = 1f / (1f + XMath.Exp(-gz));
-        rOut[hBase + hi] = 1f / (1f + XMath.Exp(-gr));
+        int n = prm.Batch * H;
+        gates[i] = 1f / (1f + XMath.Exp(-gz));
+        gates[n + i] = 1f / (1f + XMath.Exp(-gr));
+        gates[2 * n + i] = xh;
     }
 
-    private static void GruStateImpl(Index1D index, ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> w,
-        ArrayView1D<float, Stride1D.Dense> r, ArrayView1D<float, Stride1D.Dense> b, ArrayView1D<float, Stride1D.Dense> hIn,
-        ArrayView1D<float, Stride1D.Dense> zIn, ArrayView1D<float, Stride1D.Dense> rIn, ArrayView1D<float, Stride1D.Dense> hOut, RnnStepParams prm)
+    private static void GruStateImpl(Index1D index, ArrayView1D<float, Stride1D.Dense> r, ArrayView1D<float, Stride1D.Dense> b,
+        ArrayView1D<float, Stride1D.Dense> hIn, ArrayView1D<float, Stride1D.Dense> gates, ArrayView1D<float, Stride1D.Dense> hOut, RnnStepParams prm)
     {
-        int H = prm.Hidden, inputSize = prm.InputSize;
+        int H = prm.Hidden;
         int i = index;
         if (i >= prm.Batch * H) return;
         int bIdx = i / H, hi = i - bIdx * H;
-        bool hasBias = prm.HasBias != 0;
-        float xh = hasBias ? b[prm.BOff + 2 * H + hi] : 0f;
-        int wh = prm.WOff + (2 * H + hi) * inputSize, xBase = prm.XOff + bIdx * inputSize;
-        for (int k = 0; k < inputSize; k++) xh = float.MultiplyAddEstimate(x[xBase + k], w[wh + k], xh);
-        float rh = hasBias ? b[prm.BOff + 5 * H + hi] : 0f;
-        int rRow = prm.ROff + (2 * H + hi) * H, hBase = bIdx * H;
+        float rh = prm.HasBias != 0 ? b[prm.BOff + 5 * H + hi] : 0f;
+        int rRow = prm.ROff + (2 * H + hi) * H, hBase = bIdx * H, rGate = prm.Batch * H;
+        float xh = gates[2 * rGate + i];
         float hHat;
         if (prm.LinearBeforeReset != 0)
         {
             // rt ⊙ (Ht-1 Rh^T + Rbh)
             for (int k = 0; k < H; k++) rh = float.MultiplyAddEstimate(hIn[hBase + k], r[rRow + k], rh);
-            hHat = XMath.Tanh(xh + rIn[hBase + hi] * rh);
+            hHat = XMath.Tanh(xh + gates[rGate + i] * rh);
         }
         else
         {
             // (rt ⊙ Ht-1) Rh^T + Rbh: element k scaled by r_k
-            for (int k = 0; k < H; k++) rh = float.MultiplyAddEstimate(rIn[hBase + k] * hIn[hBase + k], r[rRow + k], rh);
+            for (int k = 0; k < H; k++) rh = float.MultiplyAddEstimate(gates[rGate + hBase + k] * hIn[hBase + k], r[rRow + k], rh);
             hHat = XMath.Tanh(xh + rh);
         }
-        float zt = zIn[hBase + hi];
+        float zt = gates[i];
         hOut[hBase + hi] = (1f - zt) * hHat + zt * hIn[hBase + hi];
     }
 }

@@ -20,21 +20,10 @@ public class TurboQuantKernels : IDisposable
     /// </summary>
     public void Dispose()
     {
-        _fusedParams.Dispose();
-        _flashParams.Dispose();
         _fwht.Dispose();
     }
 
     private readonly Accelerator _accelerator;
-    /// <summary>One buffer per distinct param set - see <see cref="ParamBufferCache{T}"/>.</summary>
-    /// <remarks>
-    /// Replaces a fresh allocation per call, which is a cuMemAlloc and therefore ILLEGAL inside a CUDA
-    /// graph-capture window (uncatchable access violation). A cache HIT performs no write, so the hazard
-    /// the old comment guarded against - "don't dispose previous, it may still be in the WebGPU command
-    /// encoder" - cannot arise: nothing is rewritten and nothing is retired.
-    /// </remarks>
-    private readonly ParamBufferCache<int> _fusedParams = new();
-    private readonly ParamBufferCache<int> _flashParams = new();
     private readonly FWHTKernel _fwht;
 
     // Normalize is TWO kernels (one-store-per-thread, WebGL-TF-safe): compute the per-vector norm
@@ -377,55 +366,36 @@ public class TurboQuantKernels : IDisposable
     //  Fused Quantized Attention
     // ═══════════════════════════════════════════════════════════
 
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<int, Stride1D.Dense>>? _fusedAttentionKernel;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+        int, int, int, float, int, int>? _fusedAttentionKernel;
 
     /// <summary>
     /// Fused attention with quantized KV cache.
     /// Dequantizes K and V on-the-fly during attention computation.
-    /// Scalars packed into params buffer to stay within WebGPU parameter limits.
+    /// K and V share <paramref name="codebook"/>: with one for each and the scalars in a buffer of their own the kernel had 10 storage bindings on WebGPU, which promises 8.
     /// Dispatched ONE THREAD PER OUTPUT ELEMENT (numQueries * headDim) — see the kernel
     /// doc for why this shape is mandatory.
     /// </summary>
     public void FusedQuantizedAttention(
         ArrayView1D<float, Stride1D.Dense> Q,
         ArrayView1D<int, Stride1D.Dense> K_packed,
-        ArrayView1D<float, Stride1D.Dense> K_codebook,
         ArrayView1D<int, Stride1D.Dense> V_packed,
-        ArrayView1D<float, Stride1D.Dense> V_codebook,
+        ArrayView1D<float, Stride1D.Dense> codebook,
         ArrayView1D<float, Stride1D.Dense> K_norms,
         ArrayView1D<float, Stride1D.Dense> V_norms,
         ArrayView1D<float, Stride1D.Dense> output,
         int numQueries, int numKV, int headDim, float scale,
         int bitsPerValue = 4, int valuesPerInt = 8)
     {
-        // Pack scalars into int buffer to reduce kernel param count.
-        // Scale travels as EXACT IEEE-754 bits (Interop.IntAsFloat in the kernel) —
-        // the old (int)(scale*10000) quantization lost precision for free.
-        int indexMask = (1 << bitsPerValue) - 1; // 0x7 for 3-bit, 0xF for 4-bit
-        var paramsData = new int[] { numQueries, numKV, headDim,
-            BitConverter.SingleToInt32Bits(scale), valuesPerInt, bitsPerValue, indexMask };
-        var fusedParamsView = _fusedParams.Get(_accelerator, paramsData);
-
         _fusedAttentionKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D,
-            ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<int, Stride1D.Dense>>(FusedAttentionImpl);
-        _fusedAttentionKernel(numQueries * headDim, Q, K_packed, K_codebook, V_packed, V_codebook,
-            K_norms, V_norms, output, fusedParamsView);
+            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+            int, int, int, float, int, int>(FusedAttentionImpl);
+        _fusedAttentionKernel(numQueries * headDim, Q, K_packed, V_packed, codebook, K_norms, V_norms, output,
+            numQueries, numKV, headDim, scale, bitsPerValue, valuesPerInt);
     }
 
     /// <summary>
-    /// Per-OUTPUT-ELEMENT fused attention with packed params buffer.
-    /// idx = queryIdx * headDim + d; params[0]=numQ, params[1]=numKV, params[2]=headDim,
-    /// params[3]=scale (exact IEEE-754 bits).
+    /// Per-OUTPUT-ELEMENT fused attention. idx = queryIdx * D + d, D = headDim.
     ///
     /// KERNEL SHAPE CONTRACT: one thread = ONE output element, single static store at the
     /// end, all loop state in REGISTERS, loops only READ global memory. The previous
@@ -441,21 +411,16 @@ public class TurboQuantKernels : IDisposable
     private static void FusedAttentionImpl(Index1D idx,
         ArrayView1D<float, Stride1D.Dense> Q,
         ArrayView1D<int, Stride1D.Dense> K_packed,
-        ArrayView1D<float, Stride1D.Dense> K_codebook,
         ArrayView1D<int, Stride1D.Dense> V_packed,
-        ArrayView1D<float, Stride1D.Dense> V_codebook,
+        ArrayView1D<float, Stride1D.Dense> codebook,
         ArrayView1D<float, Stride1D.Dense> K_norms,
         ArrayView1D<float, Stride1D.Dense> V_norms,
         ArrayView1D<float, Stride1D.Dense> output,
-        ArrayView1D<int, Stride1D.Dense> paramsArr)
+        int numQ, int numKV, int D, float scale,
+        int bitsPerValue,   // 3 for pure 3-bit, 4 for 4-bit/3BitQJL
+        int valuesPerInt)   // 8 for 4-bit/3BitQJL, 10 for pure 3-bit
     {
-        int numQ = paramsArr[0];
-        int numKV = paramsArr[1];
-        int D = paramsArr[2];
-        float scale = Interop.IntAsFloat((uint)paramsArr[3]);
-        int valuesPerInt = paramsArr[4]; // 8 for 4-bit/3BitQJL, 10 for pure 3-bit
-        int bitsPerValue = paramsArr[5]; // 3 for pure 3-bit, 4 for 4-bit/3BitQJL
-        int indexMask = paramsArr[6];    // 0x7 for 3-bit codebook, 0xF for 4-bit codebook
+        int indexMask = (1 << bitsPerValue) - 1;   // 0x7 for a 3-bit codebook, 0xF for a 4-bit one
         int packedDim = (D + valuesPerInt - 1) / valuesPerInt;
         int queryIdx = idx / D;
         int d = idx % D;
@@ -474,7 +439,7 @@ public class TurboQuantKernels : IDisposable
                 for (int b = 0; b < valuesPerInt && p * valuesPerInt + b < D; b++)
                 {
                     int cIdx = (packed >> (b * bitsPerValue)) & indexMask;
-                    float kVal = K_codebook[cIdx] * kNorm;
+                    float kVal = codebook[cIdx] * kNorm;
                     dot = float.MultiplyAddEstimate(Q[queryIdx * D + p * valuesPerInt + b], kVal, dot);
                 }
             }
@@ -499,7 +464,7 @@ public class TurboQuantKernels : IDisposable
                 for (int b = 0; b < valuesPerInt && p * valuesPerInt + b < D; b++)
                 {
                     int cIdx = (packed >> (b * bitsPerValue)) & indexMask;
-                    float kVal = K_codebook[cIdx] * kNorm;
+                    float kVal = codebook[cIdx] * kNorm;
                     dot = float.MultiplyAddEstimate(Q[queryIdx * D + p * valuesPerInt + b], kVal, dot);
                 }
             }
@@ -508,7 +473,7 @@ public class TurboQuantKernels : IDisposable
 
             // This element's V contribution only (dequantize one value in-register)
             int vIdx = (V_packed[kv * packedDim + vp] >> vShift) & indexMask;
-            acc = float.MultiplyAddEstimate(weight * V_codebook[vIdx], V_norms[kv], acc);
+            acc = float.MultiplyAddEstimate(weight * codebook[vIdx], V_norms[kv], acc);
         }
 
         // Single static store — the only output write in the kernel
@@ -519,12 +484,8 @@ public class TurboQuantKernels : IDisposable
     //  Flash Attention (Online Softmax) — Single-Pass
     // ═══════════════════════════════════════════════════════════
 
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<int, Stride1D.Dense>>? _flashAttentionKernel;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+        int, int, int, float, int, int>? _flashAttentionKernel;
 
     /// <summary>
     /// Flash Attention with Online Softmax and fused TurboQuant dequantization.
@@ -539,9 +500,8 @@ public class TurboQuantKernels : IDisposable
     public void FlashQuantizedAttention(
         ArrayView1D<float, Stride1D.Dense> Q,
         ArrayView1D<int, Stride1D.Dense> K_packed,
-        ArrayView1D<float, Stride1D.Dense> K_codebook,
         ArrayView1D<int, Stride1D.Dense> V_packed,
-        ArrayView1D<float, Stride1D.Dense> V_codebook,
+        ArrayView1D<float, Stride1D.Dense> codebook,
         ArrayView1D<float, Stride1D.Dense> K_norms,
         ArrayView1D<float, Stride1D.Dense> V_norms,
         ArrayView1D<float, Stride1D.Dense> output,
@@ -550,22 +510,13 @@ public class TurboQuantKernels : IDisposable
     {
         // bitsPerValue: 3 for pure 3Bit (10 per int), 4 for 4Bit and 3BitQJL (8 per int)
         // valuesPerInt: 10 for pure 3Bit, 8 for 4Bit and 3BitQJL
-        // Scale travels as EXACT IEEE-754 bits; dispatch is one thread per OUTPUT ELEMENT
-        // (see FusedAttentionImpl's kernel-shape contract).
-        int indexMask = (1 << bitsPerValue) - 1; // 0x7 for 3-bit, 0xF for 4-bit
-        var paramsData = new int[] { numQueries, numKV, headDim,
-            BitConverter.SingleToInt32Bits(scale), valuesPerInt, bitsPerValue, indexMask };
-        var flashParamsView = _flashParams.Get(_accelerator, paramsData);
+        // One thread per OUTPUT ELEMENT (see FusedAttentionImpl's kernel-shape contract).
 
         _flashAttentionKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D,
-            ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<int, Stride1D.Dense>>(FlashAttentionImpl);
-        _flashAttentionKernel(numQueries * headDim, Q, K_packed, K_codebook, V_packed, V_codebook,
-            K_norms, V_norms, output, flashParamsView);
+            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+            int, int, int, float, int, int>(FlashAttentionImpl);
+        _flashAttentionKernel(numQueries * headDim, Q, K_packed, V_packed, codebook, K_norms, V_norms, output,
+            numQueries, numKV, headDim, scale, bitsPerValue, valuesPerInt);
     }
 
     /// <summary>
@@ -590,21 +541,16 @@ public class TurboQuantKernels : IDisposable
     private static void FlashAttentionImpl(Index1D idx,
         ArrayView1D<float, Stride1D.Dense> Q,
         ArrayView1D<int, Stride1D.Dense> K_packed,
-        ArrayView1D<float, Stride1D.Dense> K_codebook,
         ArrayView1D<int, Stride1D.Dense> V_packed,
-        ArrayView1D<float, Stride1D.Dense> V_codebook,
+        ArrayView1D<float, Stride1D.Dense> codebook,
         ArrayView1D<float, Stride1D.Dense> K_norms,
         ArrayView1D<float, Stride1D.Dense> V_norms,
         ArrayView1D<float, Stride1D.Dense> output,
-        ArrayView1D<int, Stride1D.Dense> paramsArr)
+        int numQ, int numKV, int D, float scale,
+        int bitsPerValue,   // 3 for pure 3-bit, 4 for 4-bit/3BitQJL
+        int valuesPerInt)   // 8 for 4-bit/3BitQJL, 10 for pure 3-bit
     {
-        int numQ = paramsArr[0];
-        int numKV = paramsArr[1];
-        int D = paramsArr[2];
-        float scale = Interop.IntAsFloat((uint)paramsArr[3]);
-        int valuesPerInt = paramsArr[4]; // 8 for 4-bit/3BitQJL, 10 for pure 3-bit
-        int bitsPerValue = paramsArr[5]; // 3 for pure 3-bit, 4 for 4-bit/3BitQJL
-        int indexMask = paramsArr[6];    // 0x7 for 3-bit codebook, 0xF for 4-bit codebook
+        int indexMask = (1 << bitsPerValue) - 1;   // 0x7 for a 3-bit codebook, 0xF for a 4-bit one
         int packedDim = (D + valuesPerInt - 1) / valuesPerInt;
         int queryIdx = idx / D;
         int d = idx % D;
@@ -629,7 +575,7 @@ public class TurboQuantKernels : IDisposable
                 for (int b = 0; b < valuesPerInt && p * valuesPerInt + b < D; b++)
                 {
                     int cIdx = (packed >> (b * bitsPerValue)) & indexMask;
-                    float kVal = K_codebook[cIdx] * kNorm;
+                    float kVal = codebook[cIdx] * kNorm;
                     dot = float.MultiplyAddEstimate(Q[queryIdx * D + p * valuesPerInt + b], kVal, dot);
                 }
             }
@@ -647,7 +593,7 @@ public class TurboQuantKernels : IDisposable
 
             // ── This element's V contribution (fused dequant, one value) ──
             int vIdx = (V_packed[kv * packedDim + vp] >> vShift) & indexMask;
-            acc = float.MultiplyAddEstimate(weight * V_codebook[vIdx], V_norms[kv], acc);
+            acc = float.MultiplyAddEstimate(weight * codebook[vIdx], V_norms[kv], acc);
         }
 
         // Single static store — the only output write in the kernel

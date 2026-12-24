@@ -18,6 +18,12 @@ internal static class SharedReadMemory
     private static readonly Dictionary<long, Stack<SharedArrayBuffer>> Free = new();
     /// <summary>Buffers made since the page loaded, and those that were not used again because their read had failed (tests).</summary>
     internal static int Made, Dropped;
+    /// <summary>How many buffers wait for a read of <paramref name="bytes"/> bytes (tests: the ones before may have left some).</summary>
+    internal static int Kept(long bytes)
+    {
+        long size = Smallest; while (size < bytes) size *= 2;
+        lock (Free) return Free.TryGetValue(size, out var kept) ? kept.Count : 0;
+    }
 
     private static SharedArrayBuffer Rent(long bytes, out long size)
     {

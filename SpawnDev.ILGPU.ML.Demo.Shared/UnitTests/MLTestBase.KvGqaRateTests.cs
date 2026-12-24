@@ -15,7 +15,8 @@ public abstract partial class MLTestBase
     /// per-head attention (local.10), F16 caches per-head, F16 caches with <see cref="GgufBatchDecoder.GqaAttention"/> (local.11's default). Per round one decoder
     /// with F32 caches and one with F16 caches (the caches' type is fixed at creation; GqaAttention is switched on the F16 one, which captures again), two rounds,
     /// the GQA / per-head order alternating, best round each. Qwen3-0.6B Q8_0 (G = 2) and Qwen3-4B Q4_K_M (G = 4). Each decoder streams its model again (in the
-    /// browser ~80 s for the 0.6B, ~260 s for the 4B), so progress lines say where a slow run is.
+    /// browser ~80 s for the 0.6B, ~250 s for the 4B), so progress lines say where a slow run is. A browser measures the 0.6B only: four loads of the 4B do not fit a
+    /// test's 600 s there (it was cut off every time since 11-06).
     /// MEASURED 2026-11-02, WebGPU, 0.6B: F32 per-head 251, F16 per-head 252, F16 GQA 216 tok/s (the GQA kernel's per-head reductions; fixed the same day).
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "HeavyModel")]
@@ -34,7 +35,7 @@ public abstract partial class MLTestBase
         void Progress(string what) => Console.WriteLine($"[KvGqaRate] progress {what} at {swAll.Elapsed.TotalSeconds:F1} s");
         try
         {
-            foreach (var (repo, file) in new[] { ("Qwen/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q8_0.gguf"), ("Qwen/Qwen3-4B-GGUF", "Qwen3-4B-Q4_K_M.gguf") })
+            foreach (var (repo, file) in new[] { ("Qwen/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q8_0.gguf"), ("Qwen/Qwen3-4B-GGUF", "Qwen3-4B-Q4_K_M.gguf") }.Take(OperatingSystem.IsBrowser() ? 1 : 2))
             {
                 var best = new double[names.Length];
                 var tokens = new int[names.Length][];

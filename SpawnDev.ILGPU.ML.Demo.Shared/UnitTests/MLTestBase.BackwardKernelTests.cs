@@ -133,13 +133,13 @@ public abstract partial class MLTestBase
         return "SoftmaxCE dlogits (mean, ignore_index) matches finite differences";
     });
 
-    /// <summary>Causal GQA attention in the seq-major layout GGUFGraphBuilder emits, with and without a kv offset and a window.</summary>
+    /// <summary>GQA attention in the seq-major layout GGUFGraphBuilder emits, causal with and without a kv offset and a window, and not causal.</summary>
     [TestMethod]
     public async Task Backward_Attention_MatchesFiniteDifference() => await RunTest(async accelerator =>
     {
         int heads = 4, kvHeads = 2, hd = 8;
         var notes = new List<string>();
-        foreach (var (seq, kvOffset, window, seqKV) in new[] { (5, 0, 0, 5), (5, 2, 0, 7), (5, 0, 3, 5), (19, 0, 0, 19), (19, 3, 0, 22) })
+        foreach (var (seq, kvOffset, window, seqKV, causal) in new[] { (5, 0, 0, 5, 1), (5, 2, 0, 7, 1), (5, 0, 3, 5, 1), (19, 0, 0, 19, 1), (19, 3, 0, 22, 1), (6, 0, 0, 18, 0) })
         {
             var q = RandomFloats(seq * heads * hd, seed: 541 + kvOffset); var k = RandomFloats(seqKV * kvHeads * hd, seed: 542 + window);
             var v = RandomFloats(seqKV * kvHeads * hd, seed: 543); var dout = RandomFloats(seq * heads * hd, seed: 544);
@@ -156,7 +156,7 @@ public abstract partial class MLTestBase
                         var sc = new double[seqKV]; double m = double.NegativeInfinity;
                         for (int j = 0; j < seqKV; j++)
                         {
-                            bool ok = j <= qp && (window == 0 || qp - j < window);
+                            bool ok = (causal == 0 || j <= qp) && (window == 0 || qp - j < window);
                             if (!ok) { sc[j] = double.NegativeInfinity; continue; }
                             double s = 0; for (int e = 0; e < hd; e++) s += qv[(i * heads + h) * hd + e] * kv[(j * kvHeads + g) * hd + e];
                             sc[j] = s * scale; m = Math.Max(m, sc[j]);
@@ -191,8 +191,8 @@ public abstract partial class MLTestBase
                     BackwardKernels.UseGemmAttentionBackward = gemm;
                     BackwardKernels.UseBlockedAttentionBackward = blocked;
                     reg.Backward.Attention(qb.View, kb.View, vb.View, ob.View, dob.View, dq.View, dk.View, dv.View, stats.View,
-                        new BackwardKernels.AttnDims { Heads = heads, KvHeads = kvHeads, SeqQ = seq, SeqKV = seqKV, HeadDim = hd, Causal = 1, Window = window, KvOffset = kvOffset, Scale = (float)scale });
-                    string tag = $"seq={seq} kvOffset={kvOffset} window={window} seqKV={seqKV} gemm={gemm} blocked={blocked}";
+                        new BackwardKernels.AttnDims { Heads = heads, KvHeads = kvHeads, SeqQ = seq, SeqKV = seqKV, HeadDim = hd, Causal = causal, Window = window, KvOffset = kvOffset, Scale = (float)scale });
+                    string tag = $"seq={seq} kvOffset={kvOffset} window={window} seqKV={seqKV} causal={causal} gemm={gemm} blocked={blocked}";
                     AssertGrad($"attention dq ({tag})", await dq.View.CopyToHostAsync(), fdq);
                     AssertGrad($"attention dk ({tag})", await dk.View.CopyToHostAsync(), fdk);
                     AssertGrad($"attention dv ({tag})", await dv.View.CopyToHostAsync(), fdv);

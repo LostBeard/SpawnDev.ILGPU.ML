@@ -140,10 +140,11 @@ public abstract partial class MLTestBase
             await cache.PutAsync("bad", new PlaceStream(Size)); await using var bad = (OpfsEntryStream)(await cache.OpenCachedAsync("bad") ?? throw new Exception("the entry is not there"));
             using (var warm = await bad.ReadRangesAsync(new[] { 5L }, new[] { 100 })) Bytes(warm!, new[] { 5L }, new[] { 100 }, "before the change");       // opens the reader, and the first file only
             using (var w = await bad.Files![4].CreateWritable()) { await w.Write(new byte[10]); await w.Close(); }
-            var (at, sizes) = (Enumerable.Range(0, 6).Select(f => f * (long)Part).ToArray(), Enumerable.Repeat(900_000, 6).ToArray()); bool threw = false; made = SharedReadMemory.Made;
+            var (at, sizes) = (Enumerable.Range(0, 6).Select(f => f * (long)Part).ToArray(), Enumerable.Repeat(900_000, 6).ToArray()); bool threw = false; made = SharedReadMemory.Made; int free = SharedReadMemory.Kept(sizes.Sum());      // an earlier test of this page may have left some of this size
             try { using var got = await bad.ReadRangesAsync(at, sizes); } catch (Exception) { threw = true; } if (!threw) throw new Exception("a read of a file that has changed did not fail");
-            if (SharedReadMemory.Dropped != dropped + 1 || SharedReadMemory.Made != made + 1) throw new Exception($"the failed read: {SharedReadMemory.Made - made} buffers made, {SharedReadMemory.Dropped - dropped} dropped");
-            using (var got = await ranges.ReadRangesAsync(at, sizes)) Bytes(got!, at, sizes, "after a failed read"); if (SharedReadMemory.Made != made + 2) throw new Exception("the next read got the memory of the failed one");
+            int left = Math.Max(0, free - 1);
+            if (SharedReadMemory.Dropped != dropped + 1 || SharedReadMemory.Made != made + (free == 0 ? 1 : 0) || SharedReadMemory.Kept(sizes.Sum()) != left) throw new Exception($"the failed read: {SharedReadMemory.Made - made} buffers made, {SharedReadMemory.Dropped - dropped} dropped, {SharedReadMemory.Kept(sizes.Sum())} kept, {free} before");
+            using (var got = await ranges.ReadRangesAsync(at, sizes)) Bytes(got!, at, sizes, "after a failed read"); if (SharedReadMemory.Made != made + Math.Max(0, 2 - free)) throw new Exception("the next read got the memory of the failed one");
             Console.WriteLine($"[shared reads] 100 reads: {one} buffers; 1 of a failed read dropped");
         }
         finally { await cache.ClearAllAsync(); }

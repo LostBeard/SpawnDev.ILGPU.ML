@@ -11,6 +11,10 @@ Needs SpawnDev.ILGPU 5.4.96 (local arrays of more than 32 elements).
 - **Breaking: `GatedDeltaNetKernel.Forward(qkv, a, b, ...)` takes q, k and v in one buffer,** `[seq, 2 * numKHeads * headKDim + numVHeads * headVDim]`: a token's q heads, then its k heads (both L2-normed), then its v heads. The
   scan binds 8 storage buffers now, what WebGPU promises everywhere, instead of 10: Qwen3.5 and Qwen4 failed in Firefox on a Mac, which allows 9. `GatedDeltaNetOps.CausalConvSiluWithHistory` writes that buffer (it replaces
   `CausalConvSiluSplit` and `CausalConvSiluSplitWithHistory`), and `L2NormHeads` has an overload for heads that lie apart.
+- **Breaking: no kernel of the library binds more than 8 storage buffers now**, so four more calls take other buffers. `TurboQuantKernels.FusedQuantizedAttention` and `FlashQuantizedAttention` take one `codebook` for keys and values, behind both
+  packed views: `(Q, K_packed, V_packed, codebook, K_norms, V_norms, output, ...)`. `RecurrentKernels.LstmStep` takes and gives its state in one buffer each, h of the whole batch and then c, and `GruStep` one `gates` buffer of
+  `3 * batch * hidden` values. Models and pipelines need no change.
+- **Removed: `Training.QuantizedKVCache`.** Its `FusedAttention` gave noise (it did not transform the query or the result, and its codebook was eight times too coarse for 64 values a head), and nothing in the library used it. `Kernels.QuantizedKVCache` is the one that works: `Append`, `AdvanceToken`, `FlashAttention`.
 
 **Changes what existing models give**
 
@@ -21,6 +25,7 @@ Needs SpawnDev.ILGPU 5.4.96 (local arrays of more than 32 elements).
 - `Gelu` honours `approximate = "tanh"` (it always computed the exact form), and the Gemma family uses it, as its configuration says. Gemma 3 270M: 160 of 160 tokens as PyTorch, log-probabilities within 0.001.
 - `Gemm` ignored `beta`, scaled `C` by `alpha`, and read every `C` as one value a column; a full matrix or one value a row works now.
 - A linear layer with fp16 weights and a fused sigmoid or tanh left the activation out.
+- Several `LSTM`, `GRU` or `RNN` nodes of different sizes in one model: a smaller one that ran after a larger one overwrote values of its own output `Y` with leftovers of the larger one's state.
 - **gpt-oss from llama.cpp's files ran without its attention sinks and without YaRN**: 88 of 250 tokens as llama.cpp, now 249 of 250. Loading a GGUF names the tensors that no node uses, so such a gap is reported.
 - Chats with Qwen3 and Qwen3.5 follow the template's reasoning: Qwen3.5's prompt ends in an open `<think>`, and the reasoning of earlier answers is no longer sent back.
 - Gemma 4's prompts are what Google's own chat templates write, for all sizes: the system turn, thinking on and off, tools, tool calls and their results, and earlier answers without their thoughts.
@@ -46,6 +51,8 @@ Needs SpawnDev.ILGPU 5.4.96 (local arrays of more than 32 elements).
 - Fixed: a prompt run again beside a recorded decode step (WebGPU) or a captured CUDA graph could free buffers the recording still writes (WebGPU: "used in submit while destroyed").
 - Fixed: a recorded graph with a softmax (CUDA, WebGPU) lost buffers it reads when the same session then ran a larger input.
 - **Mixture-of-experts models larger than the device's memory**: the experts stay in host memory and move through a pool on the device, sized from what is free (`expertCacheBytes`). The output does not depend on the pool's size.
+- With a GGUF file and little free host memory the experts stay in the file and are read when they are needed (an eighth of the computer's memory stays free). Qwen4 35B-A3B then takes 1.6 GB of host memory instead of 13.8, and is slower: 300 tokens in 30 s
+  instead of 16 for a chat's first question, 16 instead of 11 for its fourth (RTX 2060, CUDA). The stream must stay open. `GGUF_MOE_IN_FILE=1` or `0` decides it by hand.
 - **They run in the browser too (WebGPU)**: Qwen4 35B-A3B in Chrome on an RTX 2060 takes about 110 ms a token in a chat's second answer, with a pool of 7 GB. The experts are chosen on the device, so a decode step is recorded as with other models, and it stops
   only where an expert is not in the pool. `ExpertRouting.Enabled` (null: on for WebGPU) turns it off or on.
 - A page cannot ask how much device memory is free. `DeviceRoom` measures it before a mixture-of-experts model of more than 2 GB is loaded there (2.3 s on an RTX 2060), and sets it as the accelerator's `DeviceMemoryBudgetBytes` when the model does not fit.

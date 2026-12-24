@@ -17,7 +17,7 @@ namespace SpawnDev.ILGPU.ML.Operators;
 /// </summary>
 internal sealed class RecurrentGpu(OperatorRegistry reg) : IDisposable
 {
-    private MemoryBuffer1D<float, Stride1D.Dense>? _hA, _hB, _z, _r, _unused;
+    private MemoryBuffer1D<float, Stride1D.Dense>? _hA, _hB, _gates, _unused;
     private readonly List<MemoryBuffer1D<float, Stride1D.Dense>> _retired = new();
 
     private ArrayView1D<float, Stride1D.Dense> Scratch(ref MemoryBuffer1D<float, Stride1D.Dense>? buf, int elements)
@@ -27,7 +27,7 @@ internal sealed class RecurrentGpu(OperatorRegistry reg) : IDisposable
             if (buf != null) _retired.Add(buf);
             buf = reg.Accelerator.Allocate1D<float>(elements);
         }
-        return buf.View;
+        return buf.View.SubView(0, elements);   // not all of it: a copy out of it takes the length of its source, and every node of this type shares the scratch
     }
 
     /// <param name="gates">1 = RNN, 3 = GRU (gates per hidden unit in W / R).</param>
@@ -52,8 +52,7 @@ internal sealed class RecurrentGpu(OperatorRegistry reg) : IDisposable
         int stateSize = batch * H;
         var hA = Scratch(ref _hA, stateSize);
         var hB = Scratch(ref _hB, stateSize);
-        var z = gates == 3 ? Scratch(ref _z, stateSize) : default;
-        var rg = gates == 3 ? Scratch(ref _r, stateSize) : default;
+        var gateValues = gates == 3 ? Scratch(ref _gates, 3 * stateSize) : default;
         var emptyB = Scratch(ref _unused, 1);
         bool haveY = ctx.Outputs.Length > 0 && ctx.Outputs[0] != null;
 
@@ -77,7 +76,7 @@ internal sealed class RecurrentGpu(OperatorRegistry reg) : IDisposable
                 };
                 var b = prm.HasBias != 0 ? bTensor!.Data : emptyB;
                 if (gates == 1) reg.Recurrent.RnnStep(ctx.Inputs[0].Data, w.Data, rw.Data, b, hIn, hOut, prm);
-                else reg.Recurrent.GruStep(ctx.Inputs[0].Data, w.Data, rw.Data, b, hIn, z, rg, hOut, prm);
+                else reg.Recurrent.GruStep(ctx.Inputs[0].Data, w.Data, rw.Data, b, hIn, gateValues, hOut, prm);
                 // Y by a native copy, not a kernel output (WebGL wrote zeros into a third output: see RecurrentKernels)
                 if (haveY)
                 {
@@ -94,7 +93,7 @@ internal sealed class RecurrentGpu(OperatorRegistry reg) : IDisposable
 
     public void Dispose()
     {
-        _hA?.Dispose(); _hA = null; _hB?.Dispose(); _hB = null; _z?.Dispose(); _z = null; _r?.Dispose(); _r = null; _unused?.Dispose(); _unused = null;
+        _hA?.Dispose(); _hA = null; _hB?.Dispose(); _hB = null; _gates?.Dispose(); _gates = null; _unused?.Dispose(); _unused = null;
         foreach (var b in _retired) b.Dispose();
         _retired.Clear();
     }
@@ -369,7 +368,7 @@ public class LSTMOperatorImpl(OperatorRegistry reg) : IOnnxOperator, IDisposable
     // Scratch owned by the OPERATOR rather than the call. Two reasons, both hard: a browser backend must
     // not free a buffer a queued dispatch still references (CLAUDE.md), and a detector running 31 times a
     // second would otherwise churn the buffer pool for the life of the session.
-    private MemoryBuffer1D<float, Stride1D.Dense>? _hA, _hB, _cA, _cB;
+    private MemoryBuffer1D<float, Stride1D.Dense>? _stateA, _stateB;   // [h | c]
 
     // Placeholder for the optional input B. A kernel parameter still has to be a bindable view even when the kernel never reads it.
     private MemoryBuffer1D<float, Stride1D.Dense>? _unused;
@@ -387,7 +386,7 @@ public class LSTMOperatorImpl(OperatorRegistry reg) : IOnnxOperator, IDisposable
             if (buf != null) _retiredScratch.Add(buf);
             buf = reg.Accelerator.Allocate1D<float>(elements);
         }
-        return buf.View;
+        return buf.View.SubView(0, elements);   // not all of it: a copy out of it takes the length of its source, and every node of this type shares the scratch
     }
     private readonly List<MemoryBuffer1D<float, Stride1D.Dense>> _retiredScratch = new();
 
@@ -424,13 +423,11 @@ public class LSTMOperatorImpl(OperatorRegistry reg) : IOnnxOperator, IDisposable
         var pTensor = ctx.Inputs.Length > 7 ? ctx.Inputs[7] : null;
 
         int stateSize = batch * H;
-        // SEPARATE buffers, alternated by step parity. One allocation indexed by step would make hIn and
-        // hOut the same buffer, which WebGPU rejects as storage-buffer aliasing regardless of how disjoint
+        // SEPARATE buffers, alternated by step parity. One allocation indexed by step would make the old and the
+        // new state the same buffer, which WebGPU rejects as storage-buffer aliasing regardless of how disjoint
         // the ranges are. These are per-call scratch, so the alternation is safe.
-        var hA = Scratch(ref _hA, stateSize);
-        var hB = Scratch(ref _hB, stateSize);
-        var cA = Scratch(ref _cA, stateSize);
-        var cB = Scratch(ref _cB, stateSize);
+        var stateA = Scratch(ref _stateA, 2 * stateSize);
+        var stateB = Scratch(ref _stateB, 2 * stateSize);
 
         bool haveY = ctx.Outputs.Length > 0 && ctx.Outputs[0] != null;
         int biasCount = numDir * 8 * H, peepCount = numDir * 3 * H;
@@ -446,8 +443,8 @@ public class LSTMOperatorImpl(OperatorRegistry reg) : IOnnxOperator, IDisposable
 
         for (int dir = 0; dir < numDir; dir++)
         {
-            var h0 = hA;
-            var c0 = cA;
+            var h0 = stateA.SubView(0, stateSize);
+            var c0 = stateA.SubView(stateSize, stateSize);
             // ⚠️ ScaleInPlace, NOT Scale(v, v, ...): passing one view as both source and destination binds
             // the same buffer to two read_write slots, which WebGPU rejects outright. It would not have
             // shown up in the VAD gates - Silero always supplies initial_h/initial_c as graph inputs, so
@@ -464,14 +461,12 @@ public class LSTMOperatorImpl(OperatorRegistry reg) : IOnnxOperator, IDisposable
             {
                 int timeIdx = reverse ? seqLen - 1 - t : t;
                 bool even = (t % 2) == 0;
-                var hIn = even ? hA : hB;
-                var cIn = even ? cA : cB;
-                var hOut = even ? hB : hA;
-                var cOut = even ? cB : cA;
+                var stateIn = even ? stateA : stateB;
+                var stateOut = even ? stateB : stateA;
 
                 reg.Recurrent.LstmStep(
                     ctx.Inputs[0].Data, w.Data, r.Data,
-                    bias, hIn, cIn, hOut, cOut,
+                    bias, stateIn, stateOut,
                     new Kernels.RecurrentKernels.LstmStepParams
                     {
                         Batch = batch,
@@ -492,31 +487,28 @@ public class LSTMOperatorImpl(OperatorRegistry reg) : IOnnxOperator, IDisposable
                 {
                     int yOff = (timeIdx * numDir + dir) * batch * H;
                     if (ctx.Outputs[0].ElementCount >= yOff + stateSize)
-                        ctx.Outputs[0].Data.SubView(yOff, stateSize).CopyFrom(hOut);
+                        ctx.Outputs[0].Data.SubView(yOff, stateSize).CopyFrom(stateOut.SubView(0, stateSize));
                 }
             }
 
             // Y_h / Y_c are the final step's state - which buffer that is depends on the parity of the
             // last step written.
             bool lastEven = ((seqLen - 1) % 2) == 0;
-            var hFinal = lastEven ? hB : hA;
-            var cFinal = lastEven ? cB : cA;
+            var final = lastEven ? stateB : stateA;
             if (ctx.Outputs.Length > 1 && ctx.Outputs[1] != null
                 && ctx.Outputs[1].ElementCount >= (dir + 1) * stateSize)
-                ctx.Outputs[1].Data.SubView(dir * stateSize, stateSize).CopyFrom(hFinal);
+                ctx.Outputs[1].Data.SubView(dir * stateSize, stateSize).CopyFrom(final.SubView(0, stateSize));
             if (ctx.Outputs.Length > 2 && ctx.Outputs[2] != null
                 && ctx.Outputs[2].ElementCount >= (dir + 1) * stateSize)
-                ctx.Outputs[2].Data.SubView(dir * stateSize, stateSize).CopyFrom(cFinal);
+                ctx.Outputs[2].Data.SubView(dir * stateSize, stateSize).CopyFrom(final.SubView(stateSize, stateSize));
         }
         return true;
     }
 
     public void Dispose()
     {
-        _hA?.Dispose(); _hA = null;
-        _hB?.Dispose(); _hB = null;
-        _cA?.Dispose(); _cA = null;
-        _cB?.Dispose(); _cB = null;
+        _stateA?.Dispose(); _stateA = null;
+        _stateB?.Dispose(); _stateB = null;
         _unused?.Dispose(); _unused = null;
         _biasAndPeepholes?.Dispose(); _biasAndPeepholes = null;
         foreach (var r in _retiredScratch) r.Dispose();

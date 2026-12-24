@@ -301,12 +301,9 @@ public abstract partial class MLTestBase
         }
 
         // Run fused quantized attention
-        // Separate codebook buffers for K and V to avoid WebGPU aliasing
-        using var vCodebookBuf = accelerator.Allocate1D(codebook);
         using var outputBuf = accelerator.Allocate1D<float>(headDim);
         tq.FusedQuantizedAttention(
-            qBuf.View, kPackedBuf.View, codebookBuf.View,
-            vPackedBuf.View, vCodebookBuf.View,
+            qBuf.View, kPackedBuf.View, vPackedBuf.View, codebookBuf.View,
             kNormsBuf.View, vNormsBuf.View, outputBuf.View,
             1, numKV, headDim, scale);
 
@@ -515,7 +512,6 @@ public abstract partial class MLTestBase
         }
 
         using var qBuf = accelerator.Allocate1D(qData);
-        using var vCB = accelerator.Allocate1D(codebook); // separate codebook (aliasing)
 
         async Task VerifyAttn(string label,
             global::ILGPU.Runtime.ArrayView1D<int, global::ILGPU.Stride1D.Dense> kp,
@@ -524,8 +520,8 @@ public abstract partial class MLTestBase
             global::ILGPU.Runtime.ArrayView1D<float, global::ILGPU.Stride1D.Dense> vn)
         {
             using var attnOut = accelerator.Allocate1D<float>(headDim);
-            tq.FusedQuantizedAttention(qBuf.View, kp, codebookBuf.View,
-                vp, vCB.View, kn, vn, attnOut.View, 1, numKV, headDim, scale);
+            tq.FusedQuantizedAttention(qBuf.View, kp, vp, codebookBuf.View,
+                kn, vn, attnOut.View, 1, numKV, headDim, scale);
             await accelerator.SynchronizeAsync();
             var gotAttn = await attnOut.CopyToHostAsync<float>(0, headDim);
             int badAttn = 0; int worstI = -1; float worstDiff = 0;
@@ -544,7 +540,7 @@ public abstract partial class MLTestBase
         }
 
         // C0: the REAL FusedAttentionImpl method, but dispatched by the TEST (own kernel
-        // load via reflection, own params buffer, host-uploaded inputs, extent numKV*D).
+        // load via reflection, host-uploaded inputs, extent numKV*D).
         // Same IL as the wrapper's kernel — if C0 passes where C2 fails, the kernel method
         // is exonerated and the difference is the WRAPPER's dispatch context alone.
         {
@@ -553,23 +549,21 @@ public abstract partial class MLTestBase
             var del = (Action<global::ILGPU.Index1D,
                 global::ILGPU.Runtime.ArrayView1D<float, global::ILGPU.Stride1D.Dense>,
                 global::ILGPU.Runtime.ArrayView1D<int, global::ILGPU.Stride1D.Dense>,
-                global::ILGPU.Runtime.ArrayView1D<float, global::ILGPU.Stride1D.Dense>,
                 global::ILGPU.Runtime.ArrayView1D<int, global::ILGPU.Stride1D.Dense>,
                 global::ILGPU.Runtime.ArrayView1D<float, global::ILGPU.Stride1D.Dense>,
                 global::ILGPU.Runtime.ArrayView1D<float, global::ILGPU.Stride1D.Dense>,
                 global::ILGPU.Runtime.ArrayView1D<float, global::ILGPU.Stride1D.Dense>,
                 global::ILGPU.Runtime.ArrayView1D<float, global::ILGPU.Stride1D.Dense>,
-                global::ILGPU.Runtime.ArrayView1D<int, global::ILGPU.Stride1D.Dense>>)
+                int, int, int, float, int, int>)
                 Delegate.CreateDelegate(typeof(Action<global::ILGPU.Index1D,
                 global::ILGPU.Runtime.ArrayView1D<float, global::ILGPU.Stride1D.Dense>,
                 global::ILGPU.Runtime.ArrayView1D<int, global::ILGPU.Stride1D.Dense>,
-                global::ILGPU.Runtime.ArrayView1D<float, global::ILGPU.Stride1D.Dense>,
                 global::ILGPU.Runtime.ArrayView1D<int, global::ILGPU.Stride1D.Dense>,
                 global::ILGPU.Runtime.ArrayView1D<float, global::ILGPU.Stride1D.Dense>,
                 global::ILGPU.Runtime.ArrayView1D<float, global::ILGPU.Stride1D.Dense>,
                 global::ILGPU.Runtime.ArrayView1D<float, global::ILGPU.Stride1D.Dense>,
                 global::ILGPU.Runtime.ArrayView1D<float, global::ILGPU.Stride1D.Dense>,
-                global::ILGPU.Runtime.ArrayView1D<int, global::ILGPU.Stride1D.Dense>>), mi);
+                int, int, int, float, int, int>), mi);
             var kern = accelerator.LoadAutoGroupedStreamKernel(del);
             // CANONICAL REPRO of the WebGL frozen-TF-capture bug (routed to Geordi,
             // seven-to-geordi 2026-06-12): ALL-FRESH buffers, the proven kernel method
@@ -585,13 +579,10 @@ public abstract partial class MLTestBase
             using var vp0 = accelerator.Allocate1D(aPackedHost);
             using var vn0 = accelerator.Allocate1D(aNormsHost);
             using var q0 = accelerator.Allocate1D(qData);
-            using var kcb0 = accelerator.Allocate1D(codebook);
-            using var vcb0 = accelerator.Allocate1D(codebook);
+            using var cb0 = accelerator.Allocate1D(codebook);
             using var out0 = accelerator.Allocate1D(Enumerable.Repeat(777f, headDim).ToArray());
-            using var par0 = accelerator.Allocate1D(new int[] { 1, numKV, headDim,
-                BitConverter.SingleToInt32Bits(scale), 8, 4, 0xF });
-            kern(headDim, q0.View, kp0.View, kcb0.View, vp0.View, vcb0.View,
-                kn0.View, vn0.View, out0.View, par0.View);
+            kern(headDim, q0.View, kp0.View, vp0.View, cb0.View,
+                kn0.View, vn0.View, out0.View, 1, numKV, headDim, scale, 4, 8);
             await accelerator.SynchronizeAsync();
             var got0 = await out0.CopyToHostAsync<float>(0, headDim);
             int bad0 = 0;
@@ -1063,7 +1054,6 @@ public abstract partial class MLTestBase
         using var kNormsBuf = accelerator.Allocate1D<float>(numKV);
         using var vNormsBuf = accelerator.Allocate1D<float>(numKV);
         using var codebookBuf = accelerator.Allocate1D(codebook);
-        using var vCodebookBuf = accelerator.Allocate1D(codebook);
         using var tempNorm = accelerator.Allocate1D<float>(headDim);
         using var tempNormVal = accelerator.Allocate1D<float>(1);
         using var tempIndices = accelerator.Allocate1D<int>(headDim);
@@ -1086,18 +1076,12 @@ public abstract partial class MLTestBase
         using var flashOutput = accelerator.Allocate1D<float>(headDim);
 
         tq.FusedQuantizedAttention(
-            qBuf.View, kPackedBuf.View, codebookBuf.View,
-            vPackedBuf.View, vCodebookBuf.View,
+            qBuf.View, kPackedBuf.View, vPackedBuf.View, codebookBuf.View,
             kNormsBuf.View, vNormsBuf.View, twoPassOutput.View,
             1, numKV, headDim, scale);
 
-        // Need separate codebook buffers for Flash kernel too (WebGPU aliasing)
-        using var kCB2 = accelerator.Allocate1D(codebook);
-        using var vCB2 = accelerator.Allocate1D(codebook);
-
         tq.FlashQuantizedAttention(
-            qBuf.View, kPackedBuf.View, kCB2.View,
-            vPackedBuf.View, vCB2.View,
+            qBuf.View, kPackedBuf.View, vPackedBuf.View, codebookBuf.View,
             kNormsBuf.View, vNormsBuf.View, flashOutput.View,
             1, numKV, headDim, scale);
 

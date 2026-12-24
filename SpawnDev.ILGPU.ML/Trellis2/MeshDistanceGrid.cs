@@ -288,18 +288,13 @@ public sealed partial class MeshDistanceGrid : IDisposable
 
     // ---- device-side projection for the texture bake ------------------------------------------------------------
 
-    internal Action<Index1D, IV, FV, IV, FV, FV, IV, IV, IV, int, float, float, FV>? _bakeProject;
-    internal static void BakeProjectImpl(Index1D texel, IV idMap, FV bary, IV faces, FV positions, FV pos, IV tfaces, IV cellStart, IV cellTris, int dim, float scale, float offset, FV outP)
+    // two dispatches, TextureBaker.TexelPositionsImpl and this one, which goes on from the positions in outP: as one they had 10 storage bindings on WebGPU, which promises 8
+    private Action<Index1D, IV, FV, IV, FV, FV>? _texelPositions;
+    private Action<Index1D, IV, FV, IV, IV, IV, int, float, float, FV>? _bakeProject;
+    private static void BakeProjectImpl(Index1D texel, IV idMap, FV pos, IV tfaces, IV cellStart, IV cellTris, int dim, float scale, float offset, FV outP)
     {
-        int id = idMap[texel];
-        if (id == 0) return;
-        int tri = id - 1;
-        float w0 = bary[texel * 2], w1 = bary[texel * 2 + 1], w2 = 1f - w0 - w1;
-        int i0 = faces[tri * 3], i1 = faces[tri * 3 + 1], i2 = faces[tri * 3 + 2];
-        float wx = positions[i0 * 3] * w0 + positions[i1 * 3] * w1 + positions[i2 * 3] * w2;
-        float wy = positions[i0 * 3 + 1] * w0 + positions[i1 * 3 + 1] * w1 + positions[i2 * 3 + 1] * w2;
-        float wz = positions[i0 * 3 + 2] * w0 + positions[i1 * 3 + 2] * w1 + positions[i2 * 3 + 2] * w2;
-        outP[texel * 3] = wx; outP[texel * 3 + 1] = wy; outP[texel * 3 + 2] = wz;
+        if (idMap[texel] == 0) return;
+        float wx = outP[texel * 3], wy = outP[texel * 3 + 1], wz = outP[texel * 3 + 2];
         float d2 = NearestD2(pos, tfaces, cellStart, cellTris, dim, wx * scale + offset, wy * scale + offset, wz * scale + offset, outP, texel);
         if (d2 > Reach * Reach) { outP[texel * 3] = wx; outP[texel * 3 + 1] = wy; outP[texel * 3 + 2] = wz; return; }   // too far from the original surface to say anything: keep the mesh's own position
         outP[texel * 3] = (outP[texel * 3] - offset) / scale; outP[texel * 3 + 1] = (outP[texel * 3 + 1] - offset) / scale; outP[texel * 3 + 2] = (outP[texel * 3 + 2] - offset) / scale;
@@ -311,7 +306,9 @@ public sealed partial class MeshDistanceGrid : IDisposable
     /// </summary>
     public void ProjectTexels(int texels, IV idMap, FV bary, IV faces, FV positions, FV outP)
     {
-        _bakeProject ??= _acc.LoadAutoGroupedStreamKernel<Index1D, IV, FV, IV, FV, FV, IV, IV, IV, int, float, float, FV>(BakeProjectImpl);
-        Chunked(_acc, texels, (b, c) => _bakeProject(c, idMap.SubView(b, c), bary.SubView(b * 2, c * 2L), faces, positions, Positions.View, Faces.View, CellStart.View, CellTris.View, Dim, Scale, Offset, outP.SubView(b * 3, c * 3L)));
+        _texelPositions ??= _acc.LoadAutoGroupedStreamKernel<Index1D, IV, FV, IV, FV, FV>(TextureBaker.TexelPositionsImpl);
+        _bakeProject ??= _acc.LoadAutoGroupedStreamKernel<Index1D, IV, FV, IV, IV, IV, int, float, float, FV>(BakeProjectImpl);
+        _texelPositions(texels, idMap, bary, faces, positions, outP);
+        Chunked(_acc, texels, (b, c) => _bakeProject(c, idMap.SubView(b, c), Positions.View, Faces.View, CellStart.View, CellTris.View, Dim, Scale, Offset, outP.SubView(b * 3, c * 3L)));
     }
 }

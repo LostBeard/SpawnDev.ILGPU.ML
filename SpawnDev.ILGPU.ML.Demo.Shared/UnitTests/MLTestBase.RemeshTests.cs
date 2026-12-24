@@ -124,6 +124,50 @@ public abstract partial class MLTestBase
         finally { MeshDistanceGrid.MaxSearchThreadsPerSubmit = was; }
     });
 
+    /// <summary>
+    /// The texture bake against the answer worked out by hand: a tilted sheet in a volume whose attributes rise linearly, which trilinear sampling reproduces exactly. Every texel inside the sheet's chart must have the attributes at
+    /// its own position, and with <c>project</c> those at the nearest point of the original mesh, here a larger sheet parallel to it.
+    /// </summary>
+    [TestMethod]
+    public async Task TextureBake_LinearVolume_GivesEachTexelsAttributes() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator);
+        const int R = 16, Size = 32; const float Half = 0.3f, Tilt = 0.1f, Up = 0.05f, Apart = 0.05f, Margin = 0.1f;
+        (float[] P, int[] F) Sheet(float half, float up) => (new[] { (-1f, -1f), (1f, -1f), (1f, 1f), (-1f, 1f) }.SelectMany(c => new[] { c.Item1 * half, c.Item2 * half, up + Tilt * c.Item1 * half }).ToArray(), new[] { 0, 1, 2, 0, 2, 3 });
+        var (p, f) = Sheet(Half, Up); var uv = new[] { Margin, Margin, 1 - Margin, Margin, 1 - Margin, 1 - Margin, Margin, 1 - Margin };
+        // attribute c at the world position (x, y, z): Base[c] + Rise[c] . ((x, y, z) + 0.5); within [0, 1] over the whole volume
+        double[] Base = { 0.05, 0.9, 0.1, 0.2, 0.0, 0.95 }; double[][] Rise = { new[] { 0.3, 0.1, 0.5 }, new[] { -0.2, 0.0, -0.6 }, new[] { 0.0, 0.8, 0.0 }, new[] { 0.1, 0.1, 0.6 }, new[] { 0.0, 0.0, 1.0 }, new[] { -0.4, -0.3, 0.0 } };
+        double At(int c, double x, double y, double z) => Base[c] + Rise[c][0] * (x + 0.5) + Rise[c][1] * (y + 0.5) + Rise[c][2] * (z + 0.5);
+        var coords = new int[R * R * R * 3]; var attrs = new float[R * R * R * 6];
+        for (int i = 0; i < R * R * R; i++)
+        {
+            int x = i / (R * R), y = i / R % R, z = i % R; coords[i * 3] = x; coords[i * 3 + 1] = y; coords[i * 3 + 2] = z;
+            for (int c = 0; c < 6; c++) attrs[i * 6 + c] = (float)At(c, (x + 0.5) / R - 0.5, (y + 0.5) / R - 0.5, (z + 0.5) / R - 0.5);
+        }
+        using var pB = accelerator.Allocate1D(p); using var uvB = accelerator.Allocate1D(uv); using var fB = accelerator.Allocate1D(f); using var cB = accelerator.Allocate1D(coords); using var aB = accelerator.Allocate1D(attrs);
+        var (op, of) = Sheet(0.42f, Up + Apart);
+        using var original = MeshDistanceGrid.Build(accelerator, op, of, R, R, R / 2f);
+        var baker = new TextureBaker(accelerator, new SparseKernels(accelerator)); int looked = 0;
+        foreach (var project in new[] { null, original })
+        {
+            string what = project == null ? "at its own position" : "projected";
+            var tex = await baker.BakeAsync(pB.View, uvB.View, fB.View, 2, cB.View, aB.View, R * R * R, R, Size, dilation: 2, project: project); looked = 0;
+            for (int ty = 0; ty < Size; ty++)
+                for (int tx = 0; tx < Size; tx++)
+                {
+                    double u = (tx + 0.5) / Size, v = (ty + 0.5) / Size;
+                    if (u < Margin || v < Margin || u > 1 - Margin || v > 1 - Margin) continue;
+                    double x = ((u - Margin) / (1 - 2 * Margin) * 2 - 1) * Half, y = ((v - Margin) / (1 - 2 * Margin) * 2 - 1) * Half, z = Up + Tilt * x;
+                    if (project != null) { double d = Apart / (1 + Tilt * Tilt); x -= Tilt * d; z += d; }      // along the sheets' normal (-Tilt, 0, 1)
+                    uint colour = tex.BaseColorAlpha[ty * Size + tx], mr = tex.MetallicRoughness[ty * Size + tx]; looked++;
+                    var got = new[] { colour & 255, (colour >> 8) & 255, (colour >> 16) & 255, (mr >> 16) & 255, (mr >> 8) & 255, colour >> 24 };
+                    for (int c = 0; c < 6; c++) if (Math.Abs(got[c] - At(c, x, y, z) * 255) > 0.75) throw new Exception($"texel ({tx}, {ty}) {what}: attribute {c} is {got[c]}, expected {At(c, x, y, z) * 255:F2}");
+                }
+            Rm_Expect(looked > 600 && tex.CoveredTexels >= looked, $"{what}: {looked} texels inside the chart, {tex.CoveredTexels} covered");
+        }
+        return $"{looked} texels, 6 attributes each, at their own position and projected onto the original";
+    });
+
     [TestMethod]
     public async Task Remesh_DistanceGrid_MatchesBruteForce() => await RunTest(async accelerator =>
     {

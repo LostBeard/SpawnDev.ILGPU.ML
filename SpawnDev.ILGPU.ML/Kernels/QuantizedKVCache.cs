@@ -305,11 +305,6 @@ public class QuantizedKVCache : IDisposable
         var kPacked = GetPackedK(layer);
         var vPacked = GetPackedV(layer);
 
-        _vCodebookCopy ??= _accelerator.Allocate1D(
-            _mode == KVQuantMode.TurboQuant4Bit
-                ? TurboQuantKernels.Codebook4Bit
-                : TurboQuantKernels.Codebook3Bit);
-
         // Ensure the pooled temp buffers are large enough (allocated once, reused, grown only
         // if a larger numQueries arrives). Kept alive on the instance so they survive until the
         // CALLER flushes the command encoder — see the _faQNormalized field comment.
@@ -331,8 +326,7 @@ public class QuantizedKVCache : IDisposable
 
         // Run Flash Attention in the quantized Hadamard domain
         _quant.FlashQuantizedAttention(
-            qTransformed, kPacked.packed, _codebook!.View,
-            vPacked.packed, _vCodebookCopy.View,
+            qTransformed, kPacked.packed, vPacked.packed, _codebook!.View,
             kPacked.norms, vPacked.norms, attnOut,
             numQueries, CurrentSeqLen, vecDim, scale,
             bitsPerValue: _bitsPerValue, valuesPerInt: _valuesPerInt);
@@ -378,8 +372,6 @@ public class QuantizedKVCache : IDisposable
         }
     }
 
-    // Separate codebook copy for V (WebGPU aliasing prevention)
-    private MemoryBuffer1D<float, Stride1D.Dense>? _vCodebookCopy;
 
     /// <summary>Reset the cache (clear all stored tokens).</summary>
     public void Reset()
@@ -531,7 +523,6 @@ public class QuantizedKVCache : IDisposable
         foreach (var lc in _layers) lc.Dispose();
         _quant.Dispose();   // its param caches and FWHT scratch (TurboQuantKernels was not IDisposable before)
         _codebook?.Dispose();
-        _vCodebookCopy?.Dispose();
         _signs?.Dispose();
         _tempNormalized?.Dispose();
         _tempFlipped?.Dispose();

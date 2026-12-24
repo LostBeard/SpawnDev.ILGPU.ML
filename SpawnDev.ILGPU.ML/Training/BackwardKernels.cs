@@ -37,7 +37,7 @@ public sealed partial class BackwardKernels : IDisposable
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, AttnDims>? _attnDq;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>, AttnDims>? _attnDkDv;
+        ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int, float>? _attnDkDv;
 
     private MemoryBuffer1D<float, Stride1D.Dense>? _ones;   // freqFactors stand-in when a RoPE has none (the kernel reads [0] = 1)
 
@@ -955,6 +955,16 @@ public sealed partial class BackwardKernels : IDisposable
         public float Scale;
     }
 
+    // The kernels of dk and dv have 7 views: with the scalars that makes the 8 storage buffers WebGPU promises, and a struct takes one of its own. So AttnDims goes in as six scalars (13 parameters are the most a kernel has).
+    private static int Shape(AttnDims d)
+    {
+        if (d.HeadDim is < 1 or > 2047 || d.Heads is < 1 or > 1023 || d.KvHeads is < 1 or > 511) throw new ArgumentOutOfRangeException(nameof(d), $"attention backward takes head sizes up to 2047, 1023 heads and 511 K/V heads; got {d.HeadDim}, {d.Heads}, {d.KvHeads}");
+        return d.HeadDim | (d.Causal == 1 ? 1 << 11 : 0) | d.Heads << 12 | d.KvHeads << 22;
+    }
+
+    private static AttnDims Dims(int shape, int seqQ, int seqKV, int window, int kvOffset, float scale)
+        => new() { HeadDim = shape & 2047, Causal = (shape >> 11) & 1, Heads = (shape >> 12) & 1023, KvHeads = shape >> 22, SeqQ = seqQ, SeqKV = seqKV, Window = window, KvOffset = kvOffset, Scale = scale };
+
     /// <summary>
     /// dq, dk, dv of <c>out = softmax(q k^T * scale + mask) v</c> given dout and the forward's out (for D = rowsum(dout * out)).
     /// <paramref name="stats"/> is scratch of 2 * Heads * SeqQ floats (log-sum-exp and D per query row).
@@ -971,7 +981,7 @@ public sealed partial class BackwardKernels : IDisposable
             ArrayView1D<float, Stride1D.Dense>, AttnDims>(AttnDqImpl);
         _attnDkDv ??= _acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, AttnDims>(AttnDkDvImpl);
+            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int, float>(AttnDkDvImpl);
         int rowsQ = d.Heads * d.SeqQ;
         if (UseGemmAttentionBackward && d.Heads % d.KvHeads == 0 && _acc.AcceleratorType != AcceleratorType.WebGL && _acc.MaxNumThreadsPerGroup >= 256)
         {
@@ -985,15 +995,15 @@ public sealed partial class BackwardKernels : IDisposable
         {
             _faDkDv ??= _acc.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
                 ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                ArrayView1D<float, Stride1D.Dense>, AttnDims>(FaDkDvImpl);
+                ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int, float>(FaDkDvImpl);
             _faDq ??= _acc.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
                 ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, AttnDims>(FaDqImpl);
-            _faDkDv(new KernelConfig(d.KvHeads * ((d.SeqKV + FaB - 1) / FaB), FaThreads), q, k, v, dout, stats, dk, dv, d);
+            _faDkDv(new KernelConfig(d.KvHeads * ((d.SeqKV + FaB - 1) / FaB), FaThreads), q, k, v, dout, stats, dk, dv, Shape(d), d.SeqQ, d.SeqKV, d.Window, d.KvOffset, d.Scale);
             _faDq(new KernelConfig(d.Heads * ((d.SeqQ + FaB - 1) / FaB), FaThreads), q, k, v, dout, stats, dq, d);
             return;
         }
         _attnDq(rowsQ * d.HeadDim, q, k, v, dout, stats, dq, d);
-        _attnDkDv(d.KvHeads * d.SeqKV * d.HeadDim, q, k, v, dout, stats, dk, dv, d);
+        _attnDkDv(d.KvHeads * d.SeqKV * d.HeadDim, q, k, v, dout, stats, dk, dv, Shape(d), d.SeqQ, d.SeqKV, d.Window, d.KvOffset, d.Scale);
     }
 
     /// <summary>
@@ -1008,7 +1018,7 @@ public sealed partial class BackwardKernels : IDisposable
     private const int FaB = 16, FaS = 8, FaThreads = 256, FaMaxHd = 128;
     private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>, AttnDims>? _faDkDv;
+        ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int, float>? _faDkDv;
     private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, AttnDims>? _faDq;
 
@@ -1021,8 +1031,9 @@ public sealed partial class BackwardKernels : IDisposable
     // adds the FaS rows' contributions to its outputs.
     private static void FaDkDvImpl(ArrayView1D<float, Stride1D.Dense> q, ArrayView1D<float, Stride1D.Dense> k, ArrayView1D<float, Stride1D.Dense> v,
         ArrayView1D<float, Stride1D.Dense> dout, ArrayView1D<float, Stride1D.Dense> stats, ArrayView1D<float, Stride1D.Dense> dk,
-        ArrayView1D<float, Stride1D.Dense> dv, AttnDims d)
+        ArrayView1D<float, Stride1D.Dense> dv, int shape, int seqQ, int seqKV, int window, int kvOffset, float scale)
     {
+        var d = Dims(shape, seqQ, seqKV, window, kvOffset, scale);
         var kB = SharedMemory.Allocate<float>(FaB * FaMaxHd);
         var vB = SharedMemory.Allocate<float>(FaB * FaMaxHd);
         var qS = SharedMemory.Allocate<float>(FaS * FaMaxHd);
@@ -1254,8 +1265,9 @@ public sealed partial class BackwardKernels : IDisposable
     // dk[j, kvh, e] = scale * sum_{h in group} sum_i P_ij (dout_i . v_j - D_i) q_i[e];  dv[j, kvh, e] = sum P_ij dout_i[e]
     private static void AttnDkDvImpl(Index1D t, ArrayView1D<float, Stride1D.Dense> q, ArrayView1D<float, Stride1D.Dense> k,
         ArrayView1D<float, Stride1D.Dense> v, ArrayView1D<float, Stride1D.Dense> dout, ArrayView1D<float, Stride1D.Dense> stats,
-        ArrayView1D<float, Stride1D.Dense> dk, ArrayView1D<float, Stride1D.Dense> dv, AttnDims d)
+        ArrayView1D<float, Stride1D.Dense> dk, ArrayView1D<float, Stride1D.Dense> dv, int shape, int seqQ, int seqKV, int window, int kvOffset, float scale)
     {
+        var d = Dims(shape, seqQ, seqKV, window, kvOffset, scale);
         int e = t % d.HeadDim, row = t / d.HeadDim;
         int j = row / d.KvHeads, kvh = row % d.KvHeads;
         int group = d.Heads / d.KvHeads;

@@ -2630,7 +2630,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     /// <param name="expertCacheBytes">Mixture-of-experts models: the device memory for the routed experts. Null = all of them on the device when the model
     /// fits its free memory, otherwise a pool in what is left (desktop CUDA and AMD OpenCL report free memory; in a browser with WebGPU it is measured, <see cref="DeviceRoom"/>; elsewhere only with
     /// <see cref="Accelerator.DeviceMemoryBudgetBytes"/>). A size = a pool of that size. 0 = always all on the device. With a pool every expert also stays in
-    /// host memory, and the ones a token needs are uploaded when they are missing. The output is the same either way.</param>
+    /// host memory, and the ones a token needs are uploaded when they are missing; or in the model's file, in a browser and where host memory has no room for them (<see cref="ReadsGgufSource"/>). The output is the same either way.</param>
     /// <param name="lastPositionLogits">True: the logits output has one row, the last position's (all that sampling reads; every position's logits are
     /// 1 GB per 1,000 prompt tokens with a 248,320-token vocabulary). Null = <see cref="GGUF.GGUFGraphBuilder.EnableLastPositionLogits"/>.</param>
     /// <param name="contextTokens">The longest context the session is for: a pool of experts whose size is chosen here leaves room for the K/V store and state of that many tokens.</param>
@@ -2767,7 +2767,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 
             if (experts?.Contains(name) == true)
             {
-                if (Kernels.ExpertStore.StaysInFile(ggufModel)) experts.LeaveInFile(name, ggufModel);
+                if (experts.StaysInFile) experts.LeaveInFile(name, ggufModel);
                 else await using (var bytes = ggufModel.OpenTensorStream(name)) await experts.FillAsync(name, bytes, ct).ConfigureAwait(false);
                 quantizedTypes[name] = quantizedWeightsTyped[name].Type;
                 gpuWeights[name] = Tensor.ShapeOnly(shape, name);

@@ -19,27 +19,28 @@ namespace SpawnDev.ILGPU.ML.DemoConsole.UnitTests;
 public class IntegrationTests
 {
     /// <summary>
-    /// No kernel needs more than 10 storage buffers on WebGPU: what Chrome gives an Apple GPU (an RTX gives far more, so every local lane passes). Kokoro's LSTM step
-    /// needed 11 and Text to Speech failed on every Mac (2026-12-16). Reads the WGSL ILGPU generates, no GPU: one kernel parameter is not always one binding.
+    /// No kernel needs more than 8 storage buffers on WebGPU: what the standard promises on every device. Chrome gives an Apple GPU 10 and Firefox 9 (an RTX gives far more, so every local lane passes): Kokoro's LSTM step
+    /// needed 11 and Text to Speech failed on every Mac (2026-12-16), Gated DeltaNet's scan 10 and Qwen4 failed there in Firefox (2026-12-24). Reads the WGSL ILGPU generates, no GPU: one kernel parameter is not always one binding.
     /// </summary>
     [TestMethod]
-    public async Task Kernels_BindAtMost10StorageBuffers()
+    public async Task Kernels_BindAtMost8StorageBuffers()
     {
-        const int limit = 10;
+        const int limit = 8;
         static int Views(Type t, int depth = 0) => typeof(IArrayView).IsAssignableFrom(t) ? 1
             : !t.IsValueType || t.IsPrimitive || t.IsEnum || depth > 3 ? 0
             : t.GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic).Where(f => f.FieldType != t).Sum(f => Views(f.FieldType, depth + 1));
         var bad = new List<string>(); var counts = new List<(int N, string Name)>(); int looked = 0, kernels = 0, cudaOnly = 0;
         foreach (var asm in new[] { typeof(InferenceSession).Assembly, System.Reflection.Assembly.Load("SpawnDev.ILGPU.ML.Kernels") })
-            foreach (var m in asm.GetTypes().Where(t => !t.ContainsGenericParameters).SelectMany(t => t.GetMethods(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public
+            foreach (var m in asm.GetTypes().SelectMany(t => t.GetMethods(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public
                 | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly)))
             {
                 var ps = m.GetParameters();
                 int views = m.ReturnType != typeof(void) ? 0 : ps.Sum(p => Views(p.ParameterType));
                 if (views == 0) continue;
                 kernels++;   // and their helpers
-                if (views < 8) continue;   // a kernel adds at most a parameter struct and the scalars to its views
-                if (m.ContainsGenericParameters) { if (views + 1 > limit) bad.Add($"{m.DeclaringType!.Name}.{m.Name}: {views} views (generic: counted, not generated)"); continue; }
+                int most = views + 1 + ps.Count(p => p.ParameterType.IsValueType && !p.ParameterType.IsPrimitive && !p.ParameterType.IsEnum && !typeof(IArrayView).IsAssignableFrom(p.ParameterType) && !typeof(global::ILGPU.IIndex).IsAssignableFrom(p.ParameterType));
+                if (most < limit) continue;   // its views, one binding for each parameter struct and one for the scalars
+                if (m.ContainsGenericParameters) { if (most > limit) bad.Add($"{m.DeclaringType!.Name}.{m.Name}: {views} views, up to {most} bindings (generic: counted, not generated)"); continue; }
                 string wgsl;
                 try { wgsl = SpawnDev.ILGPU.ShaderCompiler.Generate(m, SpawnDev.ILGPU.CapabilityProfiles.WebGPUFull, null, explicitlyGrouped: !typeof(global::ILGPU.IIndex).IsAssignableFrom(ps[0].ParameterType)).Source ?? ""; }
                 catch (SpawnDev.ILGPU.UnsupportedKernelFeatureException) { cudaOnly++; continue; }   // inline PTX: never runs on WebGPU
@@ -48,9 +49,9 @@ public class IntegrationTests
                 looked++; counts.Add((n, $"{m.DeclaringType!.Name}.{m.Name}"));
                 if (n > limit) bad.Add($"{m.DeclaringType!.Name}.{m.Name}: {n} bindings");
             }
-        Console.WriteLine($"[Bindings] {kernels} kernels, {looked} with 8 or more views generated, {cudaOnly} CUDA-only; more than the 8 that WebGPU promises everywhere: {string.Join(", ", counts.Where(c => c.N > 8).OrderByDescending(c => c.N).Select(c => $"{c.Name} {c.N}"))}");
+        Console.WriteLine($"[Bindings] {kernels} kernels, {looked} that could need {limit} bindings or more generated, {cudaOnly} CUDA-only; {counts.Count(c => c.N == limit)} of them need {limit}, more: {string.Join(", ", counts.Where(c => c.N > limit).OrderByDescending(c => c.N).Select(c => $"{c.Name} {c.N}"))}");
         if (kernels < 100 || looked < 3) throw new Exception($"the scan found {kernels} kernels and generated {looked}: it no longer sees ML's kernels");
-        if (bad.Count > 0) throw new Exception($"more than {limit} storage buffers on WebGPU (fails on Macs): " + string.Join("; ", bad));
+        if (bad.Count > 0) throw new Exception($"more than {limit} storage buffers on WebGPU (fails on Macs, first in Firefox): " + string.Join("; ", bad));
         await Task.CompletedTask;
     }
 

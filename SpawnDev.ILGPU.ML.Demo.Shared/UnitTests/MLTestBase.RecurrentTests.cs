@@ -176,6 +176,89 @@ public abstract partial class MLTestBase
         if (!(Math.Abs(got[at] - y[at]) <= 2e-5f)) throw new Exception($"LSTM with peepholes: Y[{at}] is {got[at]:G6}, the ONNX equations give {y[at]:G6}");
     });
 
+    /// <summary>
+    /// LSTM and both forms of GRU against the ONNX equations on the host: both directions, bias, initial states, Y and the final states. A large node runs before a smaller one, as in a model with two of them: every node of a
+    /// type shares the operator's state buffers, and a copy out of them wrote the larger one's length, over the rest of Y and past its end (2026-12-24).
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task Recurrent_LargeThenSmall_MatchesHost() => await RunTest(async accelerator =>
+    {
+        using var reg = new OperatorRegistry(accelerator);
+        using var pool = new BufferPool(accelerator);
+        foreach (var (kind, form) in new[] { ("LSTM", 0), ("GRU", 0), ("GRU", 1) })
+            foreach (var (seq, batch, I, H) in new[] { (3, 3, 5, 8), (5, 2, 3, 4) })
+                await RecurrentAgainstHost(accelerator, reg, pool, kind, form, seq, batch, I, H);
+    });
+
+    private static async Task RecurrentAgainstHost(Accelerator accelerator, OperatorRegistry reg, BufferPool pool, string kind, int linearBeforeReset, int seq, int batch, int I, int H)
+    {
+        const int dirs = 2, Guard = 64; const float Untouched = 777f;
+        bool lstm = kind == "LSTM"; int G = lstm ? 4 : 3, state = dirs * batch * H;
+        var rnd = new Random(11 + H);
+        float[] R(int n, float s) => Enumerable.Range(0, n).Select(_ => (float)(rnd.NextDouble() * 2 - 1) * s).ToArray();
+        var x = R(seq * batch * I, 1.5f); var w = R(dirs * G * H * I, 0.7f); var r = R(dirs * G * H * H, 0.5f); var b = R(dirs * 2 * G * H, 0.4f); var h0 = R(state, 0.8f); var c0 = R(state, 0.8f);
+        var y = new float[seq * state]; var yh = new float[state]; var yc = new float[state];
+        static double Sig(double v) => 1 / (1 + Math.Exp(-v));
+        for (int d = 0; d < dirs; d++)
+            for (int n = 0; n < batch; n++)
+            {
+                int at = (d * batch + n) * H;
+                var h = Enumerable.Range(0, H).Select(j => (double)h0[at + j]).ToArray(); var c = Enumerable.Range(0, H).Select(j => (double)c0[at + j]).ToArray();
+                for (int s = 0; s < seq; s++)
+                {
+                    int t = d == 1 ? seq - 1 - s : s;
+                    double FromX(int g, int j) { double v = b[(d * 2 * G + g) * H + j]; for (int k = 0; k < I; k++) v += x[(t * batch + n) * I + k] * (double)w[((d * G + g) * H + j) * I + k]; return v; }
+                    double FromH(int g, int j, double[] of) { double v = b[(d * 2 * G + G + g) * H + j]; for (int k = 0; k < H; k++) v += of[k] * r[((d * G + g) * H + j) * H + k]; return v; }
+                    var next = new double[H];
+                    if (lstm)   // i, o, f, c
+                        for (int j = 0; j < H; j++)
+                        {
+                            c[j] = Sig(FromX(2, j) + FromH(2, j, h)) * c[j] + Sig(FromX(0, j) + FromH(0, j, h)) * Math.Tanh(FromX(3, j) + FromH(3, j, h));
+                            next[j] = Sig(FromX(1, j) + FromH(1, j, h)) * Math.Tanh(c[j]);
+                        }
+                    else        // z, r, h
+                    {
+                        var reset = Enumerable.Range(0, H).Select(j => Sig(FromX(1, j) + FromH(1, j, h))).ToArray(); var kept = h.Select((v, j) => v * reset[j]).ToArray();
+                        for (int j = 0; j < H; j++)
+                        {
+                            double z = Sig(FromX(0, j) + FromH(0, j, h));
+                            next[j] = (1 - z) * Math.Tanh(FromX(2, j) + (linearBeforeReset != 0 ? reset[j] * FromH(2, j, h) : FromH(2, j, kept))) + z * h[j];
+                        }
+                    }
+                    h = next;
+                    for (int j = 0; j < H; j++) y[((t * dirs + d) * batch + n) * H + j] = (float)h[j];
+                }
+                for (int j = 0; j < H; j++) { yh[at + j] = (float)h[j]; yc[at + j] = (float)c[j]; }
+            }
+
+        MemoryBuffer1D<float, Stride1D.Dense> Out(int n) => accelerator.Allocate1D(Enumerable.Repeat(Untouched, n + Guard).ToArray());
+        using var xB = accelerator.Allocate1D(x); using var wB = accelerator.Allocate1D(w); using var rB = accelerator.Allocate1D(r); using var bB = accelerator.Allocate1D(b);
+        using var hB = accelerator.Allocate1D(h0); using var cB = accelerator.Allocate1D(c0); using var yB = Out(y.Length); using var yhB = Out(state); using var ycB = Out(state);
+        var inputs = new System.Collections.Generic.List<Tensor>
+        {
+            new(xB.View, new[] { seq, batch, I }), new(wB.View, new[] { dirs, G * H, I }), new(rB.View, new[] { dirs, G * H, H }), new(bB.View, new[] { dirs, 2 * G * H }), null!, new(hB.View, new[] { dirs, batch, H }),
+        };
+        var outputs = new System.Collections.Generic.List<Tensor> { new(yB.View.SubView(0, y.Length), new[] { seq, dirs, batch, H }), new(yhB.View.SubView(0, state), new[] { dirs, batch, H }) };
+        var attributes = new System.Collections.Generic.Dictionary<string, object> { ["hidden_size"] = (long)H, ["direction"] = "bidirectional" };
+        if (lstm) { inputs.Add(new(cB.View, new[] { dirs, batch, H })); outputs.Add(new(ycB.View.SubView(0, state), new[] { dirs, batch, H })); }
+        else attributes["linear_before_reset"] = (long)linearBeforeReset;
+        await reg.Resolve(kind).ExecuteAsync(new OnnxOpContext
+        {
+            Inputs = inputs.ToArray(), Outputs = outputs.ToArray(), Attributes = attributes, Pool = pool,
+            InputNames = new[] { "X", "W", "R", "B", "", "initial_h", "initial_c" }[..inputs.Count], ConstantValues = new System.Collections.Generic.Dictionary<string, float[]>(),
+        });
+        await accelerator.SynchronizeAsync();
+        async Task Check(string name, MemoryBuffer1D<float, Stride1D.Dense> buffer, float[] want)
+        {
+            string what = $"{kind}{(linearBeforeReset != 0 ? " with linear_before_reset" : "")}, {batch} x {H}, {name}";
+            var got = await buffer.CopyToHostAsync<float>(0, want.Length + Guard);
+            int at = Enumerable.Range(0, want.Length).MaxBy(i => float.IsNaN(got[i]) ? float.MaxValue : Math.Abs(got[i] - want[i]));
+            if (!(Math.Abs(got[at] - want[at]) <= 2e-5f)) throw new Exception($"{what}[{at}] is {got[at]:G6}, the ONNX equations give {want[at]:G6}");
+            for (int i = want.Length; i < got.Length; i++) if (got[i] != Untouched) throw new Exception($"{what}: written {i - want.Length + 1} values past its end");
+        }
+        await Check("Y", yB, y); await Check("Y_h", yhB, yh); if (lstm) await Check("Y_c", ycB, yc);
+    }
+
     [TestMethod(Timeout = 180000)]
     public async Task Recurrent_LSTM_MatchesOnnxRuntime() => await RecurrentMatchesOnnxRuntime("LSTM");
 

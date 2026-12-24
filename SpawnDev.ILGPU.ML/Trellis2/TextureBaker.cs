@@ -117,20 +117,18 @@ public sealed class TextureBaker
             }
     }
 
-    private Action<Index1D, IV, FV, IV, FV, IV, IV, FV, FV, int, int, int>? _bake;
-    private static void BakeImpl(Index1D texel, IV idMap, FV bary, IV faces, FV positions, IV keys, IV vals, FV attrs, FV outAttrs,
-        int grid, int mask, int shift)
+    // every covered texel's position on the unwrapped mesh, [texels, 3]
+    private Action<Index1D, IV, FV, IV, FV, FV>? _texelPositions;
+    internal static void TexelPositionsImpl(Index1D texel, IV idMap, FV bary, IV faces, FV positions, FV outP)
     {
         int id = idMap[texel];
         if (id == 0) return;
         int tri = id - 1;
         float w0 = bary[texel * 2], w1 = bary[texel * 2 + 1], w2 = 1f - w0 - w1;
         int i0 = faces[tri * 3], i1 = faces[tri * 3 + 1], i2 = faces[tri * 3 + 2];
-        // volume origin -0.5, voxel size 1/grid  ->  position in voxel units
-        float px = (positions[i0 * 3] * w0 + positions[i1 * 3] * w1 + positions[i2 * 3] * w2 + 0.5f) * grid;
-        float py = (positions[i0 * 3 + 1] * w0 + positions[i1 * 3 + 1] * w1 + positions[i2 * 3 + 1] * w2 + 0.5f) * grid;
-        float pz = (positions[i0 * 3 + 2] * w0 + positions[i1 * 3 + 2] * w1 + positions[i2 * 3 + 2] * w2 + 0.5f) * grid;
-        Sample(texel, px, py, pz, keys, vals, attrs, outAttrs, grid, mask, shift);
+        outP[texel * 3] = positions[i0 * 3] * w0 + positions[i1 * 3] * w1 + positions[i2 * 3] * w2;
+        outP[texel * 3 + 1] = positions[i0 * 3 + 1] * w0 + positions[i1 * 3 + 1] * w1 + positions[i2 * 3 + 1] * w2;
+        outP[texel * 3 + 2] = positions[i0 * 3 + 2] * w0 + positions[i1 * 3 + 2] * w1 + positions[i2 * 3 + 2] * w2;
     }
 
     // the attribute volume sampled at a point (voxel units): trilinear over the 8 voxel centres around it, absent voxels drop out, the nearest voxel within 3 when none is near
@@ -239,7 +237,7 @@ public sealed class TextureBaker
         CheckTextureSize(_acc, size);
         _raster ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, IV, IV, FV, int, int>(RasterImpl);
         _rasterNear ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, IV, IV, FV, int, int>(RasterNearImpl);
-        _bake ??= _acc.LoadAutoGroupedStreamKernel<Index1D, IV, FV, IV, FV, IV, IV, FV, FV, int, int, int>(BakeImpl);
+        _texelPositions ??= _acc.LoadAutoGroupedStreamKernel<Index1D, IV, FV, IV, FV, FV>(TexelPositionsImpl);
         _bakeAt ??= _acc.LoadAutoGroupedStreamKernel<Index1D, IV, FV, IV, IV, FV, FV, int, int, int>(BakeAtImpl);
         _dilate ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, IV, FV, IV, int>(DilateImpl);
         _coverFlag ??= _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV>(CoverFlagImpl);
@@ -261,13 +259,12 @@ public sealed class TextureBaker
         var a = _acc.Allocate1D<float>((long)texels * 6);
         var b = _acc.Allocate1D<float>((long)texels * 6);
         _zeroF(texels * 6, a.View); _zeroF(texels * 6, b.View);
-        if (project != null)
+        using (var at = _acc.Allocate1D<float>((long)texels * 3))
         {
-            using var at = _acc.Allocate1D<float>((long)texels * 3);
-            project.ProjectTexels(texels, idMap.View, bary.View, faces, positions, at.View);
+            if (project != null) project.ProjectTexels(texels, idMap.View, bary.View, faces, positions, at.View);
+            else _texelPositions(texels, idMap.View, bary.View, faces, positions, at.View);
             _bakeAt(texels, idMap.View, at.View, hash.Keys.View, hash.Vals.View, voxelAttrs, a.View, grid, hash.Mask, hash.Shift);
         }
-        else _bake(texels, idMap.View, bary.View, faces, positions, hash.Keys.View, hash.Vals.View, voxelAttrs, a.View, grid, hash.Mask, hash.Shift);
         _acc.Submit();
         var covA = _acc.Allocate1D<int>(texels);
         var covB = _acc.Allocate1D<int>(texels);

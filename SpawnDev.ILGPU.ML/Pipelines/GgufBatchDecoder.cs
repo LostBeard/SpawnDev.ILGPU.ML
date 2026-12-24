@@ -197,6 +197,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
 
     private readonly float _eps, _theta;
     private readonly MemoryBuffer1D<float, Stride1D.Dense> _invFreq;
+    private readonly float[] _inv;                                           // the same on the host: every layer's bias buffer ends with it (QkvPostImpl)
     private readonly KvStore _kv;
     private bool _hasFlash, _hasFlashGqa, _hasFlashMma;
     private MemoryBuffer1D<float, Stride1D.Dense>? _hid, _hid2, _hn, _q, _k, _v, _att, _proj, _gate, _up, _scores, _attPart, _attMl, _qkv, _gateUp, _logits, _maxV, _selV, _cand, _softStats;
@@ -210,7 +211,6 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     private int _repCap;
     private readonly MemoryBuffer1D<int, Stride1D.Dense>?[] _ring = new MemoryBuffer1D<int, Stride1D.Dense>?[2];
     private int _ringAt;
-    private MemoryBuffer1D<float, Stride1D.Dense>? _drawF;
     private FV _lastLogits, _lastCandView;
     private float[]? _lastCand = Array.Empty<float>();
     private int _lastRows, _lastP;
@@ -287,7 +287,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         FusedAttention = accelerator.AcceleratorType != AcceleratorType.WebGL && HeadDim <= AttChunk && (HeadDim & (HeadDim - 1)) == 0 && HeadDim <= accelerator.MaxNumThreadsPerGroup;
         var inv = new float[HeadDim / 2];
         for (int k = 0; k < inv.Length; k++) inv[k] = 1f / MathF.Pow(_theta, 2f * k / HeadDim);
-        _invFreq = Own(_acc.Allocate1D(inv));
+        _inv = inv; _invFreq = Own(_acc.Allocate1D(inv));
         int kvC = KvHeads * HeadDim;
         long kvElems = (long)maxBatch * maxSeq * kvC;
         _kv = Own(HalfKvCache ? new KvStore<global::ILGPU.Half>(_acc, Layers, kvElems) : (KvStore)new KvStore<float>(_acc, Layers, kvElems));
@@ -314,7 +314,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     private abstract class KvStore : IDisposable
     {
         public abstract long Bytes { get; }
-        public abstract void QkvPost(int l, int n, FV qkv, FV vb, FV bias, FV invFreq, FV qOut, IV seqs, IV pos, int heads, int D, int sa, int flags, int maxSeq);
+        public abstract void QkvPost(int l, int n, FV qkv, FV vb, FV biasInvFreq, FV qOut, IV posSeqs, int heads, int D, int sa, int flags, int maxSeq);
         public abstract void Store(int l, int n, FV k, FV v, IV seqs, IV pos, int kvC, int maxSeq, int mode);
         public abstract void Flash(int l, KernelConfig cfg, FV q, FV att, int R, int H, int kvH, int D, int p, float scale);
         public abstract void FlashGqa(int l, KernelConfig cfg, FV q, FV att, int R, int H, int kvH, int D, int p, float scale);
@@ -333,7 +333,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     {
         private readonly Accelerator _a;
         private readonly MemoryBuffer1D<T, Stride1D.Dense>[] _k, _v;
-        private Action<Index1D, FV, FV, FV, FV, FV, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, IV, IV, int, int, int, int, int>? _qkvPost;
+        private Action<Index1D, FV, FV, FV, FV, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, IV, int, int, int, int, int>? _qkvPost;
         private Action<Index1D, FV, FV, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, IV, IV, int, int, int>? _store;
         private Action<KernelConfig, FV, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, FV, int, int, int, int, int, float>? _flash, _flashGqa;
         private Action<KernelConfig, FV, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, IV, IV, FV, FV, int, int, int, int, int, float>? _att;
@@ -380,9 +380,9 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
             Bytes = 2L * layers * elems * System.Runtime.CompilerServices.Unsafe.SizeOf<T>();
         }
         public override long Bytes { get; }
-        public override void QkvPost(int l, int n, FV qkv, FV vb, FV bias, FV invFreq, FV qOut, IV seqs, IV pos, int heads, int D, int sa, int flags, int maxSeq) =>
-            (_qkvPost ??= _a.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, FV, FV, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, IV, IV, int, int, int, int, int>(QkvPostImpl<T>))(
-                n, qkv, vb, bias, invFreq, qOut, _k[l].View, _v[l].View, seqs, pos, heads, D, sa, flags, maxSeq);
+        public override void QkvPost(int l, int n, FV qkv, FV vb, FV biasInvFreq, FV qOut, IV posSeqs, int heads, int D, int sa, int flags, int maxSeq) =>
+            (_qkvPost ??= _a.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, FV, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, IV, int, int, int, int, int>(QkvPostImpl<T>))(
+                n, qkv, vb, biasInvFreq, qOut, _k[l].View, _v[l].View, posSeqs, heads, D, sa, flags, maxSeq);
         public override void Store(int l, int n, FV k, FV v, IV seqs, IV pos, int kvC, int maxSeq, int mode) =>
             (_store ??= _a.LoadAutoGroupedStreamKernel<Index1D, FV, FV, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, IV, IV, int, int, int>(StoreImpl<T>))(
                 n, k, v, _k[l].View, _v[l].View, seqs, pos, kvC, maxSeq, mode);
@@ -614,9 +614,8 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         {
             // the rotary table divided by llama 3's per-frequency factors: angle = pos * invFreq[k] / factor[k]
             var factors = await VecAsync("rope_freqs.weight", ct).ConfigureAwait(false);
-            var inv = new float[HeadDim / 2];
-            for (int k = 0; k < inv.Length; k++) inv[k] = 1f / MathF.Pow(_theta, 2f * k / HeadDim) / factors[k];
-            _invFreq.View.CopyFromCPU(inv);
+            for (int k = 0; k < _inv.Length; k++) _inv[k] = 1f / MathF.Pow(_theta, 2f * k / HeadDim) / factors[k];
+            _invFreq.View.CopyFromCPU(_inv);
         }
         ChooseFloat16Load(_model.Tensors.Where(t => t.Dimensions.Length == 2 && (t.Name.StartsWith("blk.", StringComparison.Ordinal) || t.Name == _head || t.Name == "token_embd.weight")).Select(t => t.Name));
         var mats = new List<string> { _head, "token_embd.weight" };          // the embedding rows are gathered on the device (a tied head is the same blocks)
@@ -633,7 +632,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 await JoinAsync(p + "attn_qkv", _qkvAll[l] ? new[] { p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight" } : new[] { p + "attn_q.weight", p + "attn_k.weight" }, ct).ConfigureAwait(false);
                 if (!_qkvAll[l]) mats.Add(p + "attn_v.weight");
                 int kvC = KvHeads * HeadDim;
-                _vecs[p + "attn_qkv.bias"] = Own(_acc.Allocate1D((await BiasAsync(p + "attn_q.bias", QDim, ct)).Concat(await BiasAsync(p + "attn_k.bias", kvC, ct)).Concat(await BiasAsync(p + "attn_v.bias", kvC, ct)).ToArray()));
+                _vecs[p + "attn_qkv.bias"] = Own(_acc.Allocate1D((await BiasAsync(p + "attn_q.bias", QDim, ct)).Concat(await BiasAsync(p + "attn_k.bias", kvC, ct)).Concat(await BiasAsync(p + "attn_v.bias", kvC, ct)).Concat(_inv).ToArray()));
             }
             else
             {
@@ -1011,8 +1010,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         // the position the kernels read (a buffer, not a scalar: a captured step then has nothing to patch, one int written per step). The write is ordered
         // with the queued work on every backend (WebGPU: writeBuffer on the queue timeline after the submits before it; desktop: a synchronous copy), and a
         // pipelined step's kernels read it before the next step's write lands.
-        _posBuf ??= Own(_acc.Allocate1D<int>(64));
-        var posView = _posBuf.View.SubView(0, 1);
+        var posView = _posBuf!.View.SubView(0, 1);
         if (!_cudaCapturing) posView.CopyFromCPU(new[] { p });              // a CUDA capture records the kernels; the replay writes the position
         // device draws: row r's input is the token its sequence drew last
         if (dev) _gather!(R, _seqIds!.View, seqView, idBuf);
@@ -1071,7 +1069,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 }
                 if (overlapV) mainStream!.WaitFor(_vStream!);                    // join: QkvPost reads v
                 int U = Heads * (HeadDim / 2) + KvHeads * (HeadDim / 2) + kvC;
-                _kv.QkvPost(l, R * U, qkv, vb, _vecs[b + "attn_qkv.bias"].View, _invFreq.View, q, seqView, posView, Heads | (KvHeads << 16), HeadDim, n, (all ? 1 : 0) | (mode << 1) | (rope << 1), MaxSeq); Prof("qkv-post");
+                _kv.QkvPost(l, R * U, qkv, vb, _vecs[b + "attn_qkv.bias"].View, q, _posBuf.View, Heads | (KvHeads << 16), HeadDim, n, (all ? 1 : 0) | (mode << 1) | (rope << 1), MaxSeq); Prof("qkv-post");
             }
             else
             {
@@ -1225,7 +1223,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         var maxI = _maxI.View.SubView(0, (long)outRows * nch);
         var cand = Buf(ref _cand, (long)outRows * S);
         // device draws: each row's repetition penalty on its logits first (a no-op at penalty 1), so the candidates and the draw see the penalised row
-        if (dev && _penOn) { _penalize!(R * _repCap, logits, seqView, _drawI!.View, _drawF!.View, _rep!.View, Vocab); Prof("penalty"); }
+        if (dev && _penOn) { _penalize!(R * _repCap, logits, seqView, _drawI!.View, _rep!.View, Vocab); Prof("penalty"); }
         bool group = TopKGroup && _chunkMaxGroup != null;
         if (group) _chunkMaxGroup!(new KernelConfig(outRows * nch, Chunk), logits, maxV, maxI, Vocab, nch);
         else _chunkMax!(outRows * nch, logits, maxV, maxI, Vocab, nch, Chunk);
@@ -1245,13 +1243,12 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     private void EnsureDrawBuffers()
     {
         // loaded on first use, not with the rest: a group kernel (WebGL, which has no groups, never draws on the device)
-        _draw ??= _acc.LoadStreamKernel<FV, FV, IV, IV, FV, IV, IV, IV, int, int, int, int, int, float>(DrawImpl);
+        _draw ??= _acc.LoadStreamKernel<FV, FV, IV, IV, IV, IV, IV, int, int, int, int, int, float>(DrawImpl);
         _gather ??= _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV>(GatherIdsImpl);
-        _penalize ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, IV, IV, FV, IV, int>(PenalizeImpl);
+        _penalize ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, IV, IV, IV, int>(PenalizeImpl);
         EnsurePenaltyWindow(64);
         _seqIds ??= Own(_acc.Allocate1D<int>(Math.Max(64, MaxBatch)));
         _drawI ??= Own(_acc.Allocate1D<int>(64));
-        _drawF ??= Own(_acc.Allocate1D<float>(64));
         for (int i = 0; i < 2; i++) _ring[i] ??= Own(_acc.Allocate1D<int>(Math.Max(64, MaxBatch)));
     }
 
@@ -1260,7 +1257,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     private void QueueDraw(int slots, bool rowZero, int tAdd, float temperature, FV logits, FV cand)
     {
         EnsureDrawBuffers();
-        _draw!(new KernelConfig(slots, DrawGroup), logits, cand, _seqBuf!.View, _posBuf!.View, _drawF!.View, _drawI!.View, _seqIds!.View, _rep!.View, Vocab, Chunks, CandStride, rowZero ? 1 : 0, tAdd, temperature);
+        _draw!(new KernelConfig(slots, DrawGroup), logits, cand, _seqBuf!.View, _posBuf!.View, _drawI!.View, _seqIds!.View, _rep!.View, Vocab, Chunks, CandStride, rowZero ? 1 : 0, tAdd, temperature);
         Prof("draw");
     }
 
@@ -1298,8 +1295,8 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         if (!dev) idBuf.CopyFromCPU(ids!);
         // decode row r advances sequence seqs[r] (its cache region); sized for a prefill's rows too, which the kernels do not read it for. Written only when it
         // changes (each write is a queue operation; desktop: a stream sync)
-        _seqBuf ??= Own(_acc.Allocate1D<int>((long)MaxSeq + MaxBatch));
-        if (decode && !seqs!.AsSpan().SequenceEqual(_seqsOnDevice)) { _seqBuf.View.SubView(0, R).CopyFromCPU(seqs); _seqsOnDevice = (int[])seqs.Clone(); }
+        _seqBuf ??= Own(_acc.Allocate1D<int>((long)MaxSeq + MaxBatch)); _posBuf ??= Own(_acc.Allocate1D<int>(1L + MaxSeq + MaxBatch));
+        if (decode) PutSequences(seqs!);
         long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
         FV logits, cand; int outRows;
         if (decode && CaptureActive) (logits, cand, outRows) = await CapturedStepAsync(idBuf, R, temperature, p, dev).ConfigureAwait(false);
@@ -1322,6 +1319,13 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         }
     }
     private int[] _seqsOnDevice = Array.Empty<int>();
+
+    // the sequence of every row, written only when it changes: _seqBuf, and behind the position in _posBuf for the kernel that has no storage buffer to spare (QkvPostImpl)
+    private void PutSequences(int[] seqs)
+    {
+        if (seqs.AsSpan().SequenceEqual(_seqsOnDevice)) return;
+        _seqBuf!.View.SubView(0, seqs.Length).CopyFromCPU(seqs); _posBuf!.View.SubView(1, seqs.Length).CopyFromCPU(seqs); _seqsOnDevice = (int[])seqs.Clone();
+    }
 
     /// <summary>
     /// Prefill the prompt into sequence 0 from position 0 (one live sequence afterwards). <paramref name="temperature"/>: what the next draw (<see cref="SampleAsync"/>
@@ -1647,11 +1651,10 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         int window = repeatLastN > 0 ? repeatLastN : MaxSeq;
         EnsurePenaltyWindow(window);
         _rep!.View.SubView(0, MaxBatch).MemSetToZero();                          // every sequence's window starts empty
-        _drawI!.View.SubView(0, 6).CopyFromCPU(new[] { seed, ForceFullRowDraws ? 1 : 0, window, _repCap, MaxBatch, topK });
-        _drawF!.View.SubView(0, 4).CopyFromCPU(new[] { topP, repetitionPenalty, minP, presencePenalty });
+        _drawI!.View.SubView(0, DrawSettingCount).CopyFromCPU(DrawSettings(seed, ForceFullRowDraws, window, _repCap, MaxBatch, topK, topP, repetitionPenalty, minP, presencePenalty));
         _penOn = repetitionPenalty != 1f || presencePenalty != 0f;
         var seqs = _lastPrefill ? Enumerable.Range(0, Batch).ToArray() : _lastSeqs;
-        if (!seqs.AsSpan().SequenceEqual(_seqsOnDevice)) { _seqBuf!.View.SubView(0, seqs.Length).CopyFromCPU(seqs); _seqsOnDevice = (int[])seqs.Clone(); }
+        PutSequences(seqs);
         QueueDraw(seqs.Length, rowZero: _lastPrefill, tAdd: Position - _lastP, _lastT, _lastLogits, _lastCandView);
         CopyDrawnToRing();
     }
@@ -1901,8 +1904,8 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     private Action<Index1D, FV, IV, FV, IV, int, int>? _floor;
     private Action<Index1D, FV, FV, IV, FV, IV, int, int, int, float, int>? _select;
     private Action<Index1D, FV, IV, IV, FV, int>? _final;
-    private Action<KernelConfig, FV, FV, IV, IV, FV, IV, IV, IV, int, int, int, int, int, float>? _draw;
-    private Action<Index1D, FV, IV, IV, FV, IV, int>? _penalize;
+    private Action<KernelConfig, FV, FV, IV, IV, IV, IV, IV, int, int, int, int, int, float>? _draw;
+    private Action<Index1D, FV, IV, IV, IV, int>? _penalize;
     private Action<Index1D, IV, IV, IV>? _gather;
 
     private void LoadKernels()
@@ -1970,13 +1973,14 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     // after the joined q|k(|v) GEMV (row stride sa): bias, rotary (NeoX pairs d, d + D/2) and the store, the arithmetic of BiasImpl + RopeImpl + StoreImpl. Per row the
     // threads are the q pairs, the k pairs, then v's values; q goes to qOut [r, C], k and v to their sequence's cache row; v comes from qkv (flags bit 0) or from vb
     // (row kvC); flags bit 1 = decode (row r is sequence seqs[r] at p; prefill: sequence 0 at p + r), bit 2 = rotary on adjacent pairs (llama); heads = H | kvH << 16
-    private static void QkvPostImpl<T>(Index1D i, FV qkv, FV vb, FV bias, FV invFreq, FV qOut, ArrayView1D<T, Stride1D.Dense> kc, ArrayView1D<T, Stride1D.Dense> vc, IV seqs, IV posBuf, int heads, int D, int sa, int flags, int maxSeq) where T : unmanaged, System.Numerics.INumber<T>
+    private static void QkvPostImpl<T>(Index1D i, FV qkv, FV vb, FV biasInvFreq, FV qOut, ArrayView1D<T, Stride1D.Dense> kc, ArrayView1D<T, Stride1D.Dense> vc, IV posSeqs, int heads, int D, int sa, int flags, int maxSeq) where T : unmanaged, System.Numerics.INumber<T>
     {
-        int p = posBuf[0];
+        // 7 views: with the scalars the 8 storage buffers WebGPU promises. posSeqs: the position, then the rows' sequences; biasInvFreq: the biases of q, k and v, then the rotary table
+        int p = posSeqs[0];
         int H = heads & 0xFFFF, kvH = heads >> 16, vInA = flags & 1, mode = (flags >> 1) & 1, adj = (flags >> 2) & 1;
         int half = D / 2, C = H * D, kvC = kvH * D, qPairs = H * half, kPairs = kvH * half;
         int U = qPairs + kPairs + kvC, ii = i, r = ii / U, u = ii % U;
-        int seq = mode == 0 ? 0 : seqs[r], pos = mode == 0 ? p + r : p;
+        int seq = mode == 0 ? 0 : posSeqs[1 + r], pos = mode == 0 ? p + r : p;
         long cacheRow = ((long)seq * maxSeq + pos) * kvC, row = (long)r * sa;
         if (u < qPairs + kPairs)
         {
@@ -1984,8 +1988,8 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
             int uu = isQ ? u : u - qPairs, hh = uu / half, kk = uu % half;
             int i0 = adj != 0 ? 2 * kk : kk, i1 = adj != 0 ? 2 * kk + 1 : kk + half;      // the pair: adjacent (llama) or split halves (qwen)
             int col = (isQ ? 0 : C) + hh * D;
-            float x0 = qkv[row + col + i0] + bias[col + i0], x1 = qkv[row + col + i1] + bias[col + i1];
-            float ang = pos * invFreq[kk], c = MathF.Cos(ang), s = MathF.Sin(ang);
+            float x0 = qkv[row + col + i0] + biasInvFreq[col + i0], x1 = qkv[row + col + i1] + biasInvFreq[col + i1];
+            float ang = pos * biasInvFreq[C + 2 * kvC + kk], c = MathF.Cos(ang), s = MathF.Sin(ang);
             // the rotation with its fused multiply-adds written out (one product, then one FMA), identical in RopeImpl and QkvPostImpl: with FP contraction on
             // (CUDA, ML_FP_CONTRACT) the compiler fused `x0 * c - x1 * s` differently in the two kernels, so joined and separate projections drifted 2.6e-4
             // (GgufBatchDecoder_GreedyMatchesGenerator's joinOk, measured 2026-11-10; passes with ML_FP_CONTRACT=0)
@@ -1997,7 +2001,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         {
             int c2 = u - qPairs - kPairs;
             float x = vInA != 0 ? qkv[row + C + kvC + c2] : vb[(long)r * kvC + c2];
-            vc[cacheRow + c2] = PrecisionConvert.ConvertFromSingle<T>(x + bias[C + kvC + c2]);
+            vc[cacheRow + c2] = PrecisionConvert.ConvertFromSingle<T>(x + biasInvFreq[C + kvC + c2]);
         }
     }
 
@@ -2050,8 +2054,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
             for (int j = 0; j < windows[r].Length; j++) repHost[rows + r * W + j % W] = windows[r][j];
         }
         using var rep = acc.Allocate1D(repHost);
-        using var dF2 = acc.Allocate1D(new[] { topP, repetitionPenalty, minP, presencePenalty });
-        using var dI = acc.Allocate1D(new[] { seed, forceFullRow ? 1 : 0, active, W, rows, topK });
+        using var dI = acc.Allocate1D(DrawSettings(seed, forceFullRow, active, W, rows, topK, topP, repetitionPenalty, minP, presencePenalty));
         using var ids = acc.Allocate1D<int>(Math.Max(64, rows));
         bool group = TopKGroupDefault(acc) && TopKGroupFits(acc);
         var chunkMax = acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, IV, int, int, int>(SpawnDev.ILGPU.ML.Kernels.TopKKernels.ChunkMaxImpl);
@@ -2061,9 +2064,9 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         var selectGroup = group ? acc.LoadStreamKernel<FV, FV, IV, FV, IV, int, int, int, float>(SpawnDev.ILGPU.ML.Kernels.TopKKernels.SelectGroupImpl) : null;
         var floorGroup = group && nch <= SpawnDev.ILGPU.ML.Kernels.TopKKernels.FloorGroupMaxChunks ? acc.LoadStreamKernel<FV, IV, FV, IV, int, int>(SpawnDev.ILGPU.ML.Kernels.TopKKernels.FloorGroupImpl) : null;
         var final = acc.LoadAutoGroupedStreamKernel<Index1D, FV, IV, IV, FV, int>(SpawnDev.ILGPU.ML.Kernels.TopKKernels.FinalImpl);
-        var draw = acc.LoadStreamKernel<FV, FV, IV, IV, FV, IV, IV, IV, int, int, int, int, int, float>(DrawImpl);
-        var penalize = acc.LoadAutoGroupedStreamKernel<Index1D, FV, IV, IV, FV, IV, int>(PenalizeImpl);
-        penalize(rows * W, lg.View, seqs.View, dI.View, dF2.View, rep.View, vocab);
+        var draw = acc.LoadStreamKernel<FV, FV, IV, IV, IV, IV, IV, int, int, int, int, int, float>(DrawImpl);
+        var penalize = acc.LoadAutoGroupedStreamKernel<Index1D, FV, IV, IV, IV, int>(PenalizeImpl);
+        penalize(rows * W, lg.View, seqs.View, dI.View, rep.View, vocab);
         if (chunkMaxGroup != null) chunkMaxGroup(new KernelConfig(rows * nch, Chunk), lg.View, maxV.View, maxI.View, vocab, nch);
         else chunkMax(rows * nch, lg.View, maxV.View, maxI.View, vocab, nch, Chunk);
         if (floorGroup != null) floorGroup(new KernelConfig(SpawnDev.ILGPU.ML.Kernels.TopKKernels.FloorGroups(rows, nch), SpawnDev.ILGPU.ML.Kernels.TopKKernels.FloorGroupThreads), maxV.View, maxI.View, cand.View, selN.View, nch, S);
@@ -2071,16 +2074,21 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         if (selectGroup != null) selectGroup(new KernelConfig(rows * nch, Chunk), lg.View, cand.View, selN.View, selV.View, selI.View, vocab, nch, S, temperature);
         else select(rows * nch, lg.View, cand.View, selN.View, selV.View, selI.View, vocab, nch, S, temperature, Chunk);
         final(SpawnDev.ILGPU.ML.Kernels.TopKKernels.FinalThreads(rows), selV.View, selI.View, selN.View, cand.View, S);
-        draw(new KernelConfig(rows, DrawGroup), lg.View, cand.View, seqs.View, pos.View, dF2.View, dI.View, ids.View, rep.View, vocab, nch, S, 0, 1, temperature);
+        draw(new KernelConfig(rows, DrawGroup), lg.View, cand.View, seqs.View, pos.View, dI.View, ids.View, rep.View, vocab, nch, S, 0, 1, temperature);
         var got = await ids.View.SubView(0, rows).CopyToHostAsync().ConfigureAwait(false);      // the read waits for the kernels (every backend), so the buffers may go
         return got;
     }
+
+    // what the draw and the penalty kernels read of a draw's settings; the fractions as their bits
+    private const int DrawSettingCount = 10;
+    private static int[] DrawSettings(int seed, bool fullRow, int window, int ring, int maxBatch, int topK, float topP, float repetitionPenalty, float minP, float presencePenalty) =>
+        new[] { seed, fullRow ? 1 : 0, window, ring, maxBatch, topK, BitConverter.SingleToInt32Bits(topP), BitConverter.SingleToInt32Bits(repetitionPenalty), BitConverter.SingleToInt32Bits(minP), BitConverter.SingleToInt32Bits(presencePenalty) };
 
     // a step's input under device draws: row r is the token its sequence drew last
     private static void GatherIdsImpl(Index1D r, IV seqIds, IV seqs, IV ids) => ids[r] = seqIds[seqs[r]];
 
     // the draw: group g = slot g (sequence seqs[g], from row g of the forward, or row 0 when rowZero), DrawGroup threads; the token goes to seqIds[sequence]. The
-    // uniform is DrawUniform(seed, sequence, position + tAdd); drawF = [topP, penalty], drawI = [seed, force the full-row path, penalty window, ring, MaxBatch, topK].
+    // uniform is DrawUniform(seed, sequence, position + tAdd); drawI = DrawSettings, the fractions among them as their bits: a buffer of their own made 9 storage buffers with the scalars', and WebGPU promises 8.
     //  top-k (drawI[5] > 0): the k best within the window (ties: the lower id), then the nucleus over their mass, as SampleLogits; on the candidates when
     //  k is at most K and they are the top K, else on the whole row (kappa / tieCut below).
     //  T <= 0: the argmax, the floor kernel's best chunk maximum (the lowest id among equals: exact even when the candidates are not the top K).
@@ -2090,7 +2098,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     //  the ties at tau taken in id order (each thread holds a contiguous id range, so a scan over the threads is the id order); the draw is the same search for
     //  u x keep. Float sums can disagree with themselves by a hair: a search that finds no tie takes the last one, a draw past the nucleus its last token.
     // The full-row branch holds barriers: its condition comes from Group.BarrierOr (uniform in WGSL: workgroupUniformLoad), its loops run a fixed count.
-    private static void DrawImpl(FV logits, FV cand, IV seqs, IV posBuf, FV drawF, IV drawI, IV seqIds, IV rep, int V, int nch, int S, int rowZero, int tAdd, float T)
+    private static void DrawImpl(FV logits, FV cand, IV seqs, IV posBuf, IV drawI, IV seqIds, IV rep, int V, int nch, int S, int rowZero, int tAdd, float T)
     {
         const int K = Candidates;
         int slot = Grid.IdxX, t = Group.IdxX;
@@ -2098,7 +2106,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         long o = (long)row * S, lb = (long)row * V;
         var red = SharedMemory.Allocate<float>(DrawGroup + 1);
         var redI = SharedMemory.Allocate<int>(DrawGroup);
-        float topP = drawF[0], max = cand[o];
+        float topP = Interop.IntAsFloat((uint)drawI[6]), max = cand[o];
         float u = DrawUniform(drawI[0], seq, posBuf[0] + tAdd);
         bool forced = drawI[1] != 0, sampling = T > 0f;
         int topK = drawI[5];
@@ -2150,8 +2158,8 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 if (keep < target & topK <= 0) needFull = true;                  // the nucleus reaches past the candidates
                 else
                 {
-                    // min-p (drawF[2]): of the nucleus, only the tokens at or above max + T ln(minP) stay (the best always); the kept mass summed again in order
-                    float minP = drawF[2];
+                    // min-p: of the nucleus, only the tokens at or above max + T ln(minP) stay (the best always); the kept mass summed again in order
+                    float minP = Interop.IntAsFloat((uint)drawI[8]);
                     if (minP > 0f)
                     {
                         float minFloor = MathF.Min(max, max + T * MathF.Log(minP));   // never above the best: minP 1 keeps it on a backend whose log(1) is not exactly 0
@@ -2255,9 +2263,9 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
             Group.Barrier();
             float keep = red[0];
             if (nucLast == int.MaxValue) nucLast = lastTau;
-            // min-p (drawF[2]) after the nucleus: when its floor max + T ln(minP) lies above tau, the kept set ends at the lowest logit at or above the floor (all its ties,
+            // min-p after the nucleus: when its floor max + T ln(minP) lies above tau, the kept set ends at the lowest logit at or above the floor (all its ties,
             // the last of them by id); the mass is summed again over that set. The condition is uniform (Group.BarrierOr): the branch holds group reductions.
-            float minPF = drawF[2];
+            float minPF = Interop.IntAsFloat((uint)drawI[8]);
             float minFloorF = minPF > 0f ? MathF.Min(max, max + T * MathF.Log(minPF)) : float.NegativeInfinity;   // never above the best (else minP 1 could keep no token)
             bool cutMinP = Group.BarrierOr((minPF > 0f) & (minFloorF > tau));
             if (cutMinP)
@@ -2332,11 +2340,11 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
 
     // the repetition penalty on row r (sequence seqs[r]) of the logits: thread (r, k) takes the sequence's k-th most recent drawn token (k below the window
     // drawI[2] and the tokens drawn), skips it when a more recent slot holds the same token (so each distinct token is penalised once, by one thread), and
-    // divides its logit by the penalty drawF[1] when positive, multiplies it when not (TextGenerationSampler.ApplyRepetitionPenalty). Threads per row: W = drawI[3].
-    // Then the presence penalty drawF[3] is subtracted (TextGenerationSampler.ApplyPresencePenalty), on the same distinct tokens.
-    private static void PenalizeImpl(Index1D i, FV logits, IV seqs, IV drawI, FV drawF, IV rep, int V)
+    // divides its logit by the penalty drawI[7] when positive, multiplies it when not (TextGenerationSampler.ApplyRepetitionPenalty). Threads per row: W = drawI[3].
+    // Then the presence penalty drawI[9] is subtracted (TextGenerationSampler.ApplyPresencePenalty), on the same distinct tokens.
+    private static void PenalizeImpl(Index1D i, FV logits, IV seqs, IV drawI, IV rep, int V)
     {
-        float pen = drawF[1], pres = drawF[3];
+        float pen = Interop.IntAsFloat((uint)drawI[7]), pres = Interop.IntAsFloat((uint)drawI[9]);
         if ((pen == 1f) & (pres == 0f)) return;
         int W = drawI[3], MB = drawI[4], ii = i, r = ii / W, k = ii % W;
         int seq = seqs[r], c = rep[seq], n = Math.Min(Math.Min(c, drawI[2]), W);
