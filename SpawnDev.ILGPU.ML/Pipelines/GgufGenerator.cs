@@ -335,8 +335,9 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     /// <summary>Last request's reused-prefix length P (0 = no reuse / full prefill). Diagnostic for tests.</summary>
     public int LastReusedPrefix { get; private set; }
 
-    /// <summary>A mixture of experts in the browser: how often its recorded steps stopped for an expert that was not on the device, and how many steps that were. Null without such a recording.</summary>
-    public (long Stops, long Steps)? ExpertStops => _decodeCapture is { } c && c.Stopped.Steps > 0 ? c.Stopped : null;
+    /// <summary>A mixture of experts in the browser: how often its recorded steps stopped for an expert that was not on the device, and how many steps that were, over all recordings (a long chat makes a second one). Null without such a recording.</summary>
+    public (long Stops, long Steps)? ExpertStops { get { var (stops, steps) = _decodeCapture?.Stopped ?? default; return _stopsBefore.Steps + steps > 0 ? (_stopsBefore.Stops + stops, _stopsBefore.Steps + steps) : null; } }
+    private (long Stops, long Steps) _stopsBefore;      // of recordings that were replaced
     /// <inheritdoc cref="WebGPUDecodeCapture.MadeInMs"/>
     public (double All, double Twins)? RecordingMs => _decodeCapture?.MadeInMs;
     /// <summary>
@@ -591,7 +592,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
             {
                 bool one = EnableWebGPUDecodeCapture && stepIds.Length == 1;
                 // the plan was recorded behind other pictures than this context has: its rotary positions are off, record another
-                if (one && _decodeCapture is { } made && !made.Fits(_session)) { await _accelerator.SynchronizeAsync(); made.Dispose(); _decodeCapture = null; }
+                if (one && _decodeCapture is { } made && !made.Fits(_session)) { await _accelerator.SynchronizeAsync(); var (stops, steps) = made.Stopped; _stopsBefore = (_stopsBefore.Stops + stops, _stopsBefore.Steps + steps); made.Dispose(); _decodeCapture = null; }
                 if (one && (_decodeCapture != null || maxNew - step >= FewestTokensToRecordFor && WebGPUDecodeCapture.CanStart(_session)))
                 {
                     // Capture on the first single-token step; patched replay ever after (valid at ANY
