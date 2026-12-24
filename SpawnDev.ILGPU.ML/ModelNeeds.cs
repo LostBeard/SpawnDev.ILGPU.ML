@@ -33,7 +33,8 @@ public sealed record ModelNeeds(string Architecture, long FileBytes, long Weight
     /// <summary>The needs of <paramref name="model"/>, whose header was read from a stream of <paramref name="fileBytes"/> bytes. Reads no weights.</summary>
     public static ModelNeeds Of(GGUFModel model, long fileBytes, int contextTokens = 4096, KVCachePrecision kv = KVCachePrecision.BF16)
     {
-        var before = model.DeferredHostReads; model.DeferredHostReads = new();      // the build notes the tensors it wants on the host instead of reading them
+        // the build notes the tensors it wants on the host instead of reading them, and of a model in a stream it notes where the others are: this stream is empty, a read would throw
+        var (before, source) = (model.DeferredHostReads, model.SourceStream); model.DeferredHostReads = new(); model.SourceStream = Stream.Null;
         try
         {
             var graph = GGUFGraphBuilder.BuildGraph(model).Graph; var tensors = model.Tensors.ToDictionary(t => t.Name); long experts = 0, fewest = 0;
@@ -44,7 +45,7 @@ public sealed record ModelNeeds(string Architecture, long FileBytes, long Weight
             }
             return new(model.Architecture, fileBytes, ExpertStore.WholeBytes(graph, model), experts, ExpertStore.WorkBytes(graph, model, contextTokens, kv, out _), contextTokens, fewest);
         }
-        finally { model.DeferredHostReads = before; }
+        finally { model.DeferredHostReads = before; model.SourceStream = source; }
     }
 }
 

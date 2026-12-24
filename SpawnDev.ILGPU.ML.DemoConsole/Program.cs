@@ -218,6 +218,21 @@ if (args.Length >= 3 && args[0] == "GGUFVISION")
     return 0;
 }
 
+// A model's own answers to a list of questions, each in a file of its own (texts for GGUFFORCED trace=): GGUFANSWERS <model.gguf> <questions.txt: name|question in every line> <folder> [CUDA|OPENCL] [tokens=<n>] [cache=<MB>] [plain: without thinking]
+if (args.Length >= 4 && args[0] == "GGUFANSWERS")
+{
+    using var ctx = MLContext.Create().ToContext(); using var acc = args.Contains("OPENCL") ? ctx.Devices.First(d => d.AcceleratorType == AcceleratorType.OpenCL).CreateAccelerator(ctx) : ctx.CreateCudaAccelerator(0);
+    int tokens = int.Parse(args.FirstOrDefault(a => a.StartsWith("tokens="))?[7..] ?? "600"); long? cache = args.FirstOrDefault(a => a.StartsWith("cache=")) is string mb ? long.Parse(mb[6..]) << 20 : null; Directory.CreateDirectory(args[3]);
+    var clock = System.Diagnostics.Stopwatch.StartNew(); using var chat = await SpawnDev.ILGPU.ML.Pipelines.GgufTextGenerationPipeline.CreateFromFileAsync(acc, args[1], tokens + 512, expertCacheBytes: cache); Console.WriteLine($"# {acc.Name}, load {clock.Elapsed.TotalSeconds:F1} s");
+    foreach (var line in File.ReadAllLines(args[2]).Where(l => l.Contains('|')))
+    {
+        string name = line[..line.IndexOf('|')].Trim(), question = line[(line.IndexOf('|') + 1)..].Trim(); int count = 0; clock.Restart();
+        string answer = await chat.GenerateAsync(new[] { ("user", question) }, new SpawnDev.ILGPU.ML.Preprocessing.GenerationConfig { MaxNewTokens = tokens, Strategy = "greedy" }, thinking: !args.Contains("plain"), onToken: (_, _) => { count++; return Task.CompletedTask; });
+        File.WriteAllText(Path.Combine(args[3], name + ".txt"), question + "\n\n" + answer); Console.WriteLine($"{name}: {count} tokens in {clock.Elapsed.TotalSeconds:F1} s, {answer.Length} characters: {answer[..Math.Min(90, answer.Length)].ReplaceLineEndings(" ")}");
+    }
+    return 0;
+}
+
 // Device memory of the vision tower for a picture of a given size: GGUFVISIONMEM <mmproj.gguf> <width> <height> [CUDA|OPENCL] [times] [model=<model.gguf>: beside this language model and its experts]
 // peak: the most the accelerator had allocated during the run, over what was there before it; kept: what is still there after the picture was disposed
 if (args.Length >= 4 && args[0] == "GGUFVISIONMEM")
