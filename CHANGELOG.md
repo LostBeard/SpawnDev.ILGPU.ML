@@ -33,6 +33,8 @@ Needs SpawnDev.ILGPU 5.4.96 (local arrays of more than 32 elements).
   decoding with the model's own drafts (on by default on CUDA; the same tokens). About 37 ms a token on an RTX 2060.
 - **Pictures in a chat, with Qwen4 and Qwen3.5** (and on the AI Chat page): `CreateAsync(..., mmproj: stream)` on `GgufGenerator`, or `CreateFromStreamAsync` on `GgufTextGenerationPipeline`, loads the vision tower, `Vision.EncodeAsync` takes a picture of any size, `GenerateAsync(..., pictures: ...)` several of them in one chat.
 - `HubModelSource.KeepStoredAsync` asks the browser to keep what the site stores: Firefox gives a site 10 GB, and half of the disk with it. `BrowserModelFit.NeedsRoom` says when that is worth asking.
+- Fixed: in Safari a model of more than one 128 MB part could not be opened after its download (Safari stores whole chunks where a part of one is written; SpawnJS 3.0.20 writes a copy of the part). `OpfsModelCache` drops such parts
+  of an earlier download instead of going on after them.
 - Fixed: `OpfsModelCache` in Firefox did not get over the visitor clearing the site's storage while the page is open; the next download failed.
 - [Docs/language-models.md](Docs/language-models.md): chats from GGUF files, the two engines, memory, pictures.
 - GGUF files with weights of the types IQ3_XXS, IQ3_S and IQ4_XS: the experts of Unsloth's UD-Q2_K_XL of Qwen4-35B-A3B. They stay in their format on the device, as the other types do.

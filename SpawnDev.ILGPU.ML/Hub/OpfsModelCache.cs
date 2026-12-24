@@ -106,7 +106,8 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
     private const string SwapSuffix = ".crswap";
 
     /// <summary>
-    /// An entry is stored as a directory of part files of this many bytes, each committed (closed) as soon as it is full. Default 128 MiB.
+    /// An entry is stored as a directory of part files of this many bytes, each committed (closed) as soon as it is full. Default 128 MiB. Set lower than it was, entries stored
+    /// with larger parts count as wrong and are downloaded again.
     /// </summary>
     /// <remarks>
     /// 🔴 WHY PARTS (2026-11-27, the live /video demo, TJ's OS drive nearly filled). Outside a dedicated worker OPFS can only be written through
@@ -757,8 +758,8 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
 
     /// <summary>
     /// The committed parts of an entry in order, as File objects the caller disposes; null when the entry has no parts directory. Parts count from
-    /// index 0 up to the first one missing or empty: a part under its name is always whole (see <see cref="PartBytes"/>), an empty one was created and
-    /// never committed. <paramref name="keep"/> receives the handles of those files, which the caller then disposes too.
+    /// index 0 up to the first one missing, empty or too large: a part under its name is always whole (see <see cref="PartBytes"/>), an empty one was created and
+    /// never committed, one larger than <see cref="PartBytes"/> is wrong. <paramref name="keep"/> receives the handles of those files, which the caller then disposes too.
     /// </summary>
     private async Task<List<SpawnDev.SpawnJS.JSObjects.File>?> ReadPartFilesAsync(string cacheKey, List<FileSystemFileHandle>? keep = null)
     {
@@ -789,7 +790,8 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
                 for (int i = 0; i < got.Length; i++)
                 {
                     var f = got[i];
-                    if (ended || f == null || f.Size <= 0) { ended = true; f?.Dispose(); continue; }   // an empty part was created and never committed
+                    // an empty part was created and never committed. One larger than a part was written by Safari before SpawnJS 3.0.20, whole chunks instead of their parts: its bytes and all after it are in the wrong place
+                    if (ended || f == null || f.Size <= 0 || f.Size > Math.Max(1, PartBytes)) { ended = true; f?.Dispose(); continue; }
                     files.Add(f);
                     if (keep != null) { keep.Add(ordered[i]); byIndex.Remove(i); }
                 }

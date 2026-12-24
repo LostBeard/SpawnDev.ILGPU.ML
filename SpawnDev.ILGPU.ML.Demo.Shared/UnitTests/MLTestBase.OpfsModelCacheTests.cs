@@ -631,6 +631,33 @@ public abstract partial class MLTestBase
     }
 
     /// <summary>
+    /// A part that is larger than a part can be: Safari stored whole chunks where parts of them were written (SpawnJS before 3.0.20). An interrupted download would have gone on from the sum of such parts, and the model would have been wrong
+    /// without a word. The entry ends before the first wrong part, and the download goes on from there.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task OpfsModelCache_APartThatIsTooLargeIsNotContinued() => await RunTest(async accelerator =>
+    {
+        const int Part = 256 * 1024; var js = RequireBrowserRuntime(); using var cache = new OpfsModelCache(js) { CacheDirectoryName = "ilgpu-ml-test-toolarge", PartBytes = Part }; if (!await cache.IsAvailableAsync()) throw new UnsupportedTestException("OPFS unavailable in this context");
+        string key = OpfsModelCache.UrlToCacheKey(OpfsCacheTestUrl);
+        async Task<byte[]> Read() { await using var s = await cache.OpenOrDownloadAsync(OpfsCacheTestUrl, key); var b = new byte[s.Length]; s.Position = 0; await s.ReadExactlyAsync(b); return b; }
+        try
+        {
+            var right = await Read(); if (right.Length < 4 * Part) throw new Exception($"the file has {right.Length} bytes, the test needs four parts");
+            using var navigator = js.Get<Navigator>("navigator"); using var storage = navigator.Storage; using var root = await storage.GetDirectory(); using var dir = await root.GetDirectoryHandle("ilgpu-ml-test-toolarge");
+            using (var parts = await dir.GetDirectoryHandle(key + ".parts"))
+            {
+                var names = new List<string>(); foreach (var e in await parts.ValuesList()) { names.Add(e.Name); e.Dispose(); } names.Sort(StringComparer.Ordinal);
+                using (var second = await parts.GetFileHandle(names[1])) { using var w = await second.CreateWritable(); await w.Write(new byte[Part + 1]); await w.Close(); }      // one byte more than a part; the first part has exactly its size and stays
+                for (int i = 3; i < names.Count; i++) await parts.RemoveEntry(names[i]);                                                                                              // and the download stopped after three
+            }
+            if (await cache.IsCompleteAsync(key)) throw new Exception("complete with a wrong part");
+            long held = (await cache.GetStateAsync(key)).BytesWritten; if (held != Part) throw new Exception($"{held} bytes count as stored, only the first part of {Part} is right");
+            var again = await Read(); if (!again.AsSpan().SequenceEqual(right)) throw new Exception("the bytes differ after going on"); if (cache.LastDownloadBytes != right.Length - Part) throw new Exception($"{cache.LastDownloadBytes} bytes fetched, {right.Length - Part} were missing");
+        }
+        finally { await cache.ClearAllAsync(); }
+    });
+
+    /// <summary>
     /// EVERY cache operation works after the browser clears the origin's storage, not only a load (Lore 2026-11-24, 5.8.28-local.3: with a cache cap set the
     /// plan trims first, TrimAsync listed through the stale directory handle and threw before the load's own recovery could run). The cache directory is
     /// deleted behind the cache's back before each operation.

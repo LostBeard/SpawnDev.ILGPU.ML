@@ -313,6 +313,16 @@ submits nothing while somebody waits, then it is 1 ms. What that is worth, measu
 | `GgufGenerator_KeptStates_ReadNoSystemTextTwice` on the Mac | over 600 s, its limit | 31.7 s |
 | `MoE_ChosenOnTheDevice_MatchesTheHost` | 114 s | 5.9 s |
 
+**On ILGPU 5.4.97-local.3 (12-24, no script in the page), beside 5.4.96.** The full model, RTX 2060, greedy, automatic pool, ms a token in the first and the second answer; the answers are the same to the letter in each browser:
+
+| | 5.4.96 | 5.4.97-local.3 |
+|---|---|---|
+| Firefox 157 | 752 and 610 | 150 and 130 (second run; the first compiled the shaders beside another test: 199 and 154) |
+| Chrome 159 | 115 to 121 and 102 to 119 | 121 and 104 (pool from 10,624 MB), 103 and 91 (from 11,136 MB) |
+| Chrome against llama.cpp | 179 of 183, at most 0.314 | the same |
+
+Chrome's better run had more memory for experts, so it says nothing about the library.
+
 **Is it right there?** Its answers part from Chrome's after 514 and 124 characters, so (Tuvok's question) a wrong kernel had to be ruled out. All on the RTX 2060:
 
 | | Chrome | Firefox |
@@ -344,5 +354,7 @@ model has to be stored and that a private window may be the reason.
 
 - The page starts, with WebGPU (44 storage buffers a stage, no subgroups), storage (82 GB on the Mac, 41 on the others), and no shared memory (GitHub Pages: not isolated there).
 - **A model of more than one 128 MB part cannot be opened after its download.** Safari's `FileSystemWritableFileStream.write` stores the whole buffer under a view, and the store writes parts of chunks at the borders of its parts. 5 of 13 storage tests
-  fail; with a script in the page that copies such parts 12 pass, and the 13th expected Safari to make a deleted folder anew when it is only listed (changed). Fixed in SpawnJS (branch lore/safari-partial-writes, for 3.0.20).
+  fail; with a script in the page that copies such parts 12 pass, and the 13th expected Safari to make a deleted folder anew when it is only listed (changed). Fixed in SpawnJS 3.0.20. A download
+  that was interrupted before the fix would have gone on at the wrong place: the store drops a part larger than a part can be (`OpfsModelCache_APartThatIsTooLargeIsNotContinued`). A sync handle in a worker and a response's `pipeTo` write right there; `pipeTo` of a
+  stream that hands on views does not.
 - Open: Qwen4's own tests there (the live page does not have them yet), and the storage tests with the fix, both as soon as the next version is live. And whether the full model runs: the page is not isolated, so its experts come without shared memory.
