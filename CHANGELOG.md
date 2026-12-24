@@ -6,6 +6,12 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 Needs SpawnDev.ILGPU 5.4.96 (local arrays of more than 32 elements).
 
+**Changes in the API**
+
+- **Breaking: `GatedDeltaNetKernel.Forward(qkv, a, b, ...)` takes q, k and v in one buffer,** `[seq, 2 * numKHeads * headKDim + numVHeads * headVDim]`: a token's q heads, then its k heads (both L2-normed), then its v heads. The
+  scan binds 8 storage buffers now, what WebGPU promises everywhere, instead of 10: Qwen3.5 and Qwen4 failed in Firefox on a Mac, which allows 9. `GatedDeltaNetOps.CausalConvSiluWithHistory` writes that buffer (it replaces
+  `CausalConvSiluSplit` and `CausalConvSiluSplitWithHistory`), and `L2NormHeads` has an overload for heads that lie apart.
+
 **Changes what existing models give**
 
 - **GGUF tokenizer: text is split into the pre-tokenizer's words before merging**, as llama.cpp does (66 pre-tokenizer names; an unknown one is refused). Every model with a GPT-2 style vocabulary (Qwen, Llama 3,

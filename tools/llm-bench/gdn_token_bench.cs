@@ -22,16 +22,15 @@ using var ops = new GatedDeltaNetOps(acc); using var scan = new GatedDeltaNetKer
 Console.WriteLine($"{acc.Name} ({acc.AcceleratorType}), median of {reps}");
 foreach (int T in new[] { 1, 64, 512 })
 {
-    using var qkv = R(T * C); using var w = R(C * L); using var hist = R((L - 1) * C); using var q = R(T * Q); using var k = R(T * Q); using var v = R(T * V);
+    using var qkv = R(T * C); using var w = R(C * L); using var hist = R((L - 1) * C); using var mixed = R(T * C);
     using var a = R(T * VH); using var b = R(T * VH); using var ssmA = R(VH, 0.5f); using var dt = R(VH, 0.5f); using var norm = R(D); using var z = R(T * V);
     using var state = R(VH * D * D, 0.01f); using var o = R(T * V); using var o2 = R(T * V);
     ssmA.View.CopyFromCPU(Enumerable.Range(0, VH).Select(i => -0.5f - 0.01f * i).ToArray());
     var parts = new (string Name, Action Run)[]
     {
-        ("conv + silu + split", () => ops.CausalConvSiluSplitWithHistory(qkv.View, w.View, hist.View, q.View, k.View, v.View, T, Q, Q, V, L)),
-        ("L2 norm of q", () => ops.L2NormHeads(q.View, T * KH, D)),
-        ("L2 norm of k", () => ops.L2NormHeads(k.View, T * KH, D)),
-        ("scan", () => scan.Forward(q.View, k.View, v.View, a.View, b.View, ssmA.View, dt.View, o.View, state.View, T, KH, D, VH, D)),
+        ("conv + silu", () => ops.CausalConvSiluWithHistory(qkv.View, w.View, hist.View, mixed.View, T, C, L)),
+        ("L2 norm of q and k", () => ops.L2NormHeads(mixed.View, T * 2 * KH, D, 2 * KH, C)),
+        ("scan", () => scan.Forward(mixed.View, a.View, b.View, ssmA.View, dt.View, o.View, state.View, T, KH, D, VH, D)),
         ("gated norm", () => ops.GatedRmsNorm(o.View, norm.View, z.View, o2.View, T * VH, D, true)),
     };
     double Median(Action run, int n)

@@ -53,9 +53,7 @@ public sealed class GatedDeltaNetOperator(OperatorRegistry reg) : IOnnxOperator
         var ops = reg.GatedDeltaNetOps;
 
         // Scratch (returned to the pool after use).
-        var q = ctx.Pool.Rent(new[] { 1, seq, qDim }, "gdn_q");
-        var k = ctx.Pool.Rent(new[] { 1, seq, kDim }, "gdn_k");
-        var v = ctx.Pool.Rent(new[] { 1, seq, vDim }, "gdn_v");
+        var mixed = ctx.Pool.Rent(new[] { 1, seq, C }, "gdn_qkv");      // q, k and v of a token side by side: one storage binding of the scan instead of three
         var scanOut = ctx.Pool.Rent(new[] { 1, seq, vDim }, "gdn_scan");
         // Incremental decode (RecurrentStateCache on the registry, set by the session for a decode-mode run): the
         // conv history and the scan state live in the cache between steps; past_len is the absolute position of this
@@ -76,21 +74,20 @@ public sealed class GatedDeltaNetOperator(OperatorRegistry reg) : IOnnxOperator
                 if (histRows > 0) ops.Zero(histView.SubView(0, (long)histRows * C), histRows * C);
                 ops.Zero(stateView.SubView(0, stateElems), stateElems);
             }
-            // conv(k=4)+SiLU on [q|k|v] with the preceding L-1 rows, split to contiguous q/k/v.
-            ops.CausalConvSiluSplitWithHistory(qkv.Data, convW.Data, histView, q.Data, k.Data, v.Data, seq, qDim, kDim, vDim, L);
+            // conv(k=4)+SiLU on [q|k|v] with the preceding L-1 rows.
+            ops.CausalConvSiluWithHistory(qkv.Data, convW.Data, histView, mixed.Data, seq, C, L);
             // per-head L2 norm of q and k (over head_k_dim).
-            ops.L2NormHeads(q.Data, seq * numKHeads, headKDim);
-            ops.L2NormHeads(k.Data, seq * numKHeads, headKDim);
+            ops.L2NormHeads(mixed.Data, seq * 2 * numKHeads, headKDim, 2 * numKHeads, C);
             // delta-rule scan (gates g/beta folded in from a,b,ssm_a,ssm_dt).
             if (stateful)
                 cache!.Keep(layer, Kernels.RecurrentStateCache.SlotScan, stateView.SubView(0, stateElems), seq, (rows, kept) =>
                 {
                     // the state only: what the scan puts out for these rows has been used already
                     var unread = ctx.Pool.Rent(new[] { 1, rows, vDim }, "gdn_scan_again");
-                    scan.Forward(kept[0], kept[1], kept[2], kept[3], kept[4], ssmA.Data, ssmDt.Data, unread.Data, stateView, rows, numKHeads, headKDim, numVHeads, headVDim);
+                    scan.Forward(kept[0], kept[1], kept[2], ssmA.Data, ssmDt.Data, unread.Data, stateView, rows, numKHeads, headKDim, numVHeads, headVDim);
                     ctx.Pool.Return(unread);
-                }, (q.Data, qDim), (k.Data, kDim), (v.Data, vDim), (a.Data, a.ElementCount / seq), (b.Data, b.ElementCount / seq));
-            scan.Forward(q.Data, k.Data, v.Data, a.Data, b.Data, ssmA.Data, ssmDt.Data,
+                }, (mixed.Data, C), (a.Data, a.ElementCount / seq), (b.Data, b.ElementCount / seq));
+            scan.Forward(mixed.Data, a.Data, b.Data, ssmA.Data, ssmDt.Data,
                 scanOut.Data, stateView, seq, numKHeads, headKDim, numVHeads, headVDim);
             // gated RMSNorm: rmsnorm(scan_head, ssm_norm) * silu(z_head).
             ops.GatedRmsNorm(scanOut.Data, ssmNorm.Data, z.Data, ctx.Outputs[0].Data, seq * numVHeads, headVDim,
@@ -100,7 +97,7 @@ public sealed class GatedDeltaNetOperator(OperatorRegistry reg) : IOnnxOperator
         }
         finally
         {
-            ctx.Pool.Return(q); ctx.Pool.Return(k); ctx.Pool.Return(v);
+            ctx.Pool.Return(mixed);
             ctx.Pool.Return(scanOut);
             if (stateRent != null) ctx.Pool.Return(stateRent);
             if (histRent != null) ctx.Pool.Return(histRent);

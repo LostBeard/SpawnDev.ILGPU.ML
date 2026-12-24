@@ -12,13 +12,8 @@ public sealed class GatedDeltaNetOps : IDisposable
 {
     private readonly Accelerator _accelerator;
 
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>? _conv;
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>? _convHist;
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>? _l2;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _convHist;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, int, int, int>? _l2;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>>? _zero;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>? _grms;
@@ -30,68 +25,17 @@ public sealed class GatedDeltaNetOps : IDisposable
 
     public GatedDeltaNetOps(Accelerator accelerator) => _accelerator = accelerator;
 
-    // ── Causal depthwise conv (kernel L) + SiLU over the token axis, per channel of the CONCATENATED [q|k|v],
-    //    fusing the split: the C=qDim+kDim+vDim channels of `qkv` are conv'd, then routed to the q/k/v outputs.
-    //    qkv: [seq, C]; weight: [C, L] (ne=[L,C] → w[c*L+j]); no bias (qwen35). out[t,c]=silu(Σ_j w[c*L+j]*qkv[t-(L-1)+j,c]).
-    /// <summary>Causal depthwise conv1d (kernel L) + SiLU over [q|k|v]'s C=qDim+kDim+vDim channels, split to the
-    /// three contiguous outputs. <paramref name="weight"/> is [C,L] (GGUF ne=[L,C]). Zero-pads at seq start.</summary>
-    public void CausalConvSiluSplit(ArrayView1D<float, Stride1D.Dense> qkv, ArrayView1D<float, Stride1D.Dense> weight,
-        ArrayView1D<float, Stride1D.Dense> q, ArrayView1D<float, Stride1D.Dense> k, ArrayView1D<float, Stride1D.Dense> v,
-        int seq, int qDim, int kDim, int vDim, int L)
+    /// <summary>Causal depthwise conv1d (kernel L) + SiLU over the token axis, per channel of [q|k|v]: out[t,c] = silu(sum_j w[c*L+j] * qkv[t-(L-1)+j, c]). <paramref name="qkv"/> and <paramref name="outp"/> are [seq, C],
+    /// <paramref name="weight"/> is [C, L] (GGUF ne=[L,C]), no bias (qwen35). <paramref name="hist"/> is [L-1, C], the rows that precede this call, oldest first (zeros at the start of a sequence): a 1-token decode step sees
+    /// the same window as the token would in a full pass (RecurrentStateCache holds the history between steps).</summary>
+    public void CausalConvSiluWithHistory(ArrayView1D<float, Stride1D.Dense> qkv, ArrayView1D<float, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> hist, ArrayView1D<float, Stride1D.Dense> outp, int seq, int C, int L)
     {
-        _conv ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(ConvImpl);
-        int C = qDim + kDim + vDim;
-        var p = new[] { seq, C, L, qDim, kDim };
-        _conv(seq * C, qkv, weight, q, k, v, Params.Get(p));
+        _convHist ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(ConvHistImpl);
+        _convHist(seq * C, qkv, weight, hist, outp, C, L);
     }
 
-    private static void ConvImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> qkv,
-        ArrayView1D<float, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> q,
-        ArrayView1D<float, Stride1D.Dense> k, ArrayView1D<float, Stride1D.Dense> v,
-        ArrayView1D<int, Stride1D.Dense> p)
+    private static void ConvHistImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> qkv, ArrayView1D<float, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> hist, ArrayView1D<float, Stride1D.Dense> outp, int C, int L)
     {
-        int seq = p[0], C = p[1], L = p[2], qDim = p[3], kDim = p[4];
-        int vDim = C - qDim - kDim;
-        int t = idx / C, c = idx % C;
-        int wBase = c * L;
-        float acc = 0f;
-        for (int j = 0; j < L; j++)
-        {
-            int tt = t - (L - 1) + j;
-            if (tt >= 0) acc = float.MultiplyAddEstimate(weight[wBase + j], qkv[tt * C + c], acc);
-        }
-        float silu = acc / (1f + MathF.Exp(-acc));   // acc * sigmoid(acc)
-        // Route to the contiguous q / k / v output (channels [0,qDim) / [qDim,qDim+kDim) / rest).
-        if (c < qDim) q[t * qDim + c] = silu;
-        else if (c < qDim + kDim) k[t * kDim + (c - qDim)] = silu;
-        else v[t * vDim + (c - qDim - kDim)] = silu;
-    }
-
-    /// <summary><see cref="CausalConvSiluSplit"/> with the L-1 rows that precede this call: <paramref name="hist"/> is
-    /// [L-1, C], oldest first (zeros at the start of a sequence). A 1-token decode step then sees the same window as
-    /// the token would in a full pass (RecurrentStateCache holds the history between steps).</summary>
-    public void CausalConvSiluSplitWithHistory(ArrayView1D<float, Stride1D.Dense> qkv, ArrayView1D<float, Stride1D.Dense> weight,
-        ArrayView1D<float, Stride1D.Dense> hist,
-        ArrayView1D<float, Stride1D.Dense> q, ArrayView1D<float, Stride1D.Dense> k, ArrayView1D<float, Stride1D.Dense> v,
-        int seq, int qDim, int kDim, int vDim, int L)
-    {
-        _convHist ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(ConvHistImpl);
-        int C = qDim + kDim + vDim;
-        var p = new[] { seq, C, L, qDim, kDim };
-        _convHist(seq * C, qkv, weight, hist, q, k, v, Params.Get(p));
-    }
-
-    private static void ConvHistImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> qkv,
-        ArrayView1D<float, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> hist, ArrayView1D<float, Stride1D.Dense> q,
-        ArrayView1D<float, Stride1D.Dense> k, ArrayView1D<float, Stride1D.Dense> v,
-        ArrayView1D<int, Stride1D.Dense> p)
-    {
-        int C = p[1], L = p[2], qDim = p[3], kDim = p[4];
-        int vDim = C - qDim - kDim;
         int t = idx / C, c = idx % C;
         int wBase = c * L;
         float acc = 0f;
@@ -101,10 +45,7 @@ public sealed class GatedDeltaNetOps : IDisposable
             float x = tt >= 0 ? qkv[tt * C + c] : hist[(L - 1 + tt) * C + c];
             acc = float.MultiplyAddEstimate(weight[wBase + j], x, acc);
         }
-        float silu = acc / (1f + MathF.Exp(-acc));
-        if (c < qDim) q[t * qDim + c] = silu;
-        else if (c < qDim + kDim) k[t * kDim + (c - qDim)] = silu;
-        else v[t * vDim + (c - qDim - kDim)] = silu;
+        outp[idx] = acc / (1f + MathF.Exp(-acc));   // acc * sigmoid(acc)
     }
 
     /// <summary>Zero the first <paramref name="n"/> elements of <paramref name="v"/> (recurrent-state reset for
@@ -118,23 +59,24 @@ public sealed class GatedDeltaNetOps : IDisposable
 
     // ── Per-head L2 normalize IN PLACE: x[seq, H, D] → each length-D head vector scaled by 1/sqrt(sum(sq)+eps).
     /// <summary>L2-normalize each length-<paramref name="D"/> head vector in place (eps 1e-6). Layout [seq,H,D].</summary>
-    public void L2NormHeads(ArrayView1D<float, Stride1D.Dense> x, int rows, int D)
+    public void L2NormHeads(ArrayView1D<float, Stride1D.Dense> x, int rows, int D) => L2NormHeads(x, rows, D, rows, 0);
+
+    /// <summary>The same for the first <paramref name="heads"/> head vectors of every token, where a token has <paramref name="width"/> values (q and k at the front of [q|k|v]); <paramref name="rows"/>: all of them, tokens x heads.</summary>
+    public void L2NormHeads(ArrayView1D<float, Stride1D.Dense> x, int rows, int D, int heads, int width)
     {
-        _l2 ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<int, Stride1D.Dense>>(L2Impl);
         if (D <= HeadGroup && HyperConnectionKernels.UseGroups(_accelerator))
         {
-            _l2Group ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, int>(L2GroupImpl);
-            _l2Group(new KernelConfig(rows, HeadGroup), x, D);
+            _l2Group ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, int, int, int>(L2GroupImpl);
+            _l2Group(new KernelConfig(rows, HeadGroup), x, D, heads, width);
             return;
         }
-        var p = new[] { D };
-        _l2(rows, x, Params.Get(p));   // one thread per (seq*H) head vector
+        _l2 ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, int, int, int>(L2Impl);
+        _l2(rows, x, D, heads, width);   // one thread per head vector
     }
 
     // GPU backends: a group per head vector instead of a thread (one decoded token has 16 or 32 of them: 16 threads over 128 values took 35 us on an RTX 2060)
     private const int HeadGroup = 128;
-    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, int>? _l2Group;
+    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, int, int, int>? _l2Group;
     private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _grmsGroup;
 
     private static float HeadSum(float part, int tid)
@@ -150,9 +92,9 @@ public sealed class GatedDeltaNetOps : IDisposable
         return sh[0];
     }
 
-    private static void L2GroupImpl(ArrayView1D<float, Stride1D.Dense> x, int D)
+    private static void L2GroupImpl(ArrayView1D<float, Stride1D.Dense> x, int D, int heads, int width)
     {
-        int tid = Group.IdxX, at = Grid.IdxX * D + tid;
+        int tid = Group.IdxX, at = Grid.IdxX / heads * width + Grid.IdxX % heads * D + tid;
         float v = 0f;
         if (tid < D) v = x[at];
         float inv = 1f / MathF.Sqrt(HeadSum(v * v, tid) + 1e-6f);
@@ -173,10 +115,9 @@ public sealed class GatedDeltaNetOps : IDisposable
         }
     }
 
-    private static void L2Impl(Index1D idx, ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<int, Stride1D.Dense> p)
+    private static void L2Impl(Index1D idx, ArrayView1D<float, Stride1D.Dense> x, int D, int heads, int width)
     {
-        int D = p[0];
-        int baseI = idx * D;
+        int baseI = idx / heads * width + idx % heads * D;
         float s2 = 0f;
         for (int d = 0; d < D; d++) { float val = x[baseI + d]; s2 = float.MultiplyAddEstimate(val, val, s2); }
         float inv = 1f / MathF.Sqrt(s2 + 1e-6f);
