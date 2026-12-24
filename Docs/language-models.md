@@ -54,7 +54,8 @@ var (prompt, stops) = ChatTemplates.BuildChatPrompt(gen.Gguf, gen.Tokenizer, mes
 
 **In the browser** (WebGPU) the same model runs from Unsloth's `UD-Q2_K_XL` file. What it takes, measured in Chrome on an RTX 2060 with 12 GB:
 
-- A download of 27.7 GB, kept in the browser's storage (OPFS) until you delete it. Say so before it starts, and give the user a way to remove it.
+- A download of 27.7 GB, kept in the browser's storage (OPFS) until you delete it. Say so before it starts, and give the user a way to remove it: `hub.GetFitAsync(repo, file, accelerator)`
+  reads the header only and says what the model needs, what is stored already and what speaks against it here; `hub.RemoveGgufAsync(repo, file)` removes all of it (close the model first).
 - About 10 GB of device memory with the pool the loader chose there (6.6 GB); a smaller pool is slower. A page cannot ask how much is free, so `DeviceRoom` measures it before the load (2.3 s) and the pool of experts takes what the rest of the model leaves. `expertCacheBytes` or
   `Accelerator.DeviceMemoryBudgetBytes` set it yourself.
 - The experts stay in the file and are read when they are needed, so they take no host memory. Serve the page cross-origin isolated: with shared memory the reads of one token (60 experts) take 48 ms instead of 73 to 80.

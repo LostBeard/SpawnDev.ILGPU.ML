@@ -42,6 +42,8 @@ Needs SpawnDev.ILGPU 5.4.96 (local arrays of more than 32 elements).
   only where an expert is not in the pool. `ExpertRouting.Enabled` (null: on for WebGPU) turns it off or on.
 - A page cannot ask how much device memory is free. `DeviceRoom` measures it before a mixture-of-experts model of more than 2 GB is loaded there (2.3 s on an RTX 2060), and sets it as the accelerator's `DeviceMemoryBudgetBytes` when the model does not fit.
   An application that sets a budget or `expertCacheBytes` itself is not measured.
+- What a GGUF model needs, before anything of it is downloaded: `HubModelSource.GetNeedsAsync` (its header by ranged requests: download, weights, experts, working memory) and `GetFitAsync` (that held against this browser: what is stored already, the room left,
+  and in words what speaks against it). `RemoveGgufAsync` removes all files of a model from the browser's storage. The AI Chat page asks this way before it loads Qwen4.
 - Split GGUF models (`name-00001-of-00003.gguf`), from files and from the hub. GGUF types IQ4_NL and Q5_K. YaRN and linear RoPE scaling from the file's keys.
 - SD Turbo runs on Wasm, for machines without a GPU: 256 x 256 in 41 s instead of 304 (fp16 convolutions on the CPU kernels). `/generate` falls back to it.
 
