@@ -61,6 +61,8 @@ var (prompt, stops) = ChatTemplates.BuildChatPrompt(gen.Gguf, gen.Tokenizer, mes
 - The experts stay in the file and are read when they are needed, so they take no host memory. Serve the page cross-origin isolated: with shared memory the reads of one token (60 experts) take 48 ms instead of 73 to 80.
 - About 110 ms a token with a pool of 7 GB, once a chat is going. The first answer is slower: 170 ms a token, and 250 when the file is not in the system's file cache.
 - `WarmUpAsync` on `GgufTextGenerationPipeline` takes the start out of the first answer (30 s to its first word without). Call it after the load, while the user types; cancel it and wait for it when a message comes.
+- A long system text is what a first message waits for longest. `WarmUpAsync(system: text)` reads it ahead, and each conversation that begins with it goes on behind it. Pass `thinking: true` if the conversations use it: Qwen4 writes that into the first turn. One system text
+  is kept at a time (from 64 tokens on), on every backend.
 
 **Drafts.** The model has a block that guesses the next tokens; the model then checks several at once. Where that cannot change a token it is on by default, which is on CUDA. `drafts: true` turns it on elsewhere,
 `drafts: false` saves its 528 MB of host memory. `LastDrafts` counts the guesses and the right ones.
