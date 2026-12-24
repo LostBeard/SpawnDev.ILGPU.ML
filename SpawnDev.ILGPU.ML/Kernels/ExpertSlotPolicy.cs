@@ -263,6 +263,7 @@ internal sealed class ExpertSlotPolicy
     // no free slot left, so every slot holds an expert; this step's own experts sit at +infinity and `count` never reaches them (count + theirs <= SlotsFor).
     private int FindVictims(int count, int part)
     {
+        long began = System.Diagnostics.Stopwatch.GetTimestamp();
         if (_victimSlot.Length < count) { _victimSlot = new int[count]; _victimPriority = new double[count]; }
         int found = 0;
         for (int s = _firstSlot[part]; s < _firstSlot[part + 1]; s++)
@@ -277,8 +278,14 @@ internal sealed class ExpertSlotPolicy
             }
             _victimPriority[at] = p; _victimSlot[at] = s;
         }
+        Searches++; _searching += System.Diagnostics.Stopwatch.GetTimestamp() - began;
         return found;
     }
+
+    /// <summary>How often a full pool was searched for the experts that leave, and how long that took (diagnostics: interpreted in a browser, a pass over thousands of slots is no small thing).</summary>
+    public int Searches { get; private set; }
+    public double SearchMs => _searching * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+    private long _searching;
 
     private bool Before(double p, int slot, double q, int other) => p < q || (p == q && _keyOf[slot] < _keyOf[other]);
 
