@@ -34,7 +34,7 @@ State, 20:20: points 1, 2, 4 to 9 are in the code and tested (CUDA, OpenCL, Chro
 9. One description of a model's needs (download, storage, device memory with every expert there and at least, host memory), worked out from the GGUF header, for browser and desktop.
 10. Points 2, 4, 5 and 6 in the pipeline (`GgufTextGenerationPipeline`), not in a page.
 
-11. The start of a conversation is read once (Tuvok, 328a4163, tested on CUDA and OpenCL): the state is kept behind the system text and at the end of the last prompt. Until then every new conversation reads its system text again, 13 ms a
+11. The start of a conversation is read once (Tuvok, 328a4163, tested on WebGPU, CUDA and OpenCL): the state is kept behind the system text and at the end of the last prompt. Until then every new conversation reads its system text again, 13 ms a
     token in Chrome on the 2060. For applications such as BrainSpawn: `WarmUpAsync(system: ...)` reads the system text before the first message. The reasoning of earlier turns need not be handed over: without it only the
     answer and the new question are read. Asking the very same prompt again goes back to the system text.
 
@@ -103,7 +103,7 @@ What counts is the number of blocks a token with a missing expert: in Chrome eac
   A second AOT run does not count: a build ran beside it. So there is one clean pair, the last two lines.
   AOT makes the recording faster, not the tokens. The first word with the list, all interpreted runs with a warm cache: 2.73, 2.66, 2.64 s; without: 2.49, 2.64. The runs differ by as much as that, so no loss is shown, and no gain either.
   The search for the experts that leave a full pool was suspected and is NOT it: 0.5 ms a token interpreted, 0.1 ms with AOT (`ExpertSearches`). It stays as it is.
-- **A system text is read once** (built 12-23, `InferenceSession.KeptStates.cs`; its tests pass on CUDA and OpenCL, Lore, RTX 2060; WebGPU open). Qwen4's Gated DeltaNet states describe one position, so a new conversation with the same system text, or a history that differs from what was generated, had everything read again.
+- **A system text is read once** (built 12-23, `InferenceSession.KeptStates.cs`; its tests pass on WebGPU, CUDA and OpenCL, Lore, RTX 2060, at 3a8418b6: WebGPU 65 passed / 0 failed / 3 skipped with the whole Qwen4 set, CUDA and OpenCL 6 / 0 / 0 each with LFM2 1.2B; not yet on Wasm and WebGL, nor `WarmUpAsync(system: ...)` with the full Qwen4). Qwen4's Gated DeltaNet states describe one position, so a new conversation with the same system text, or a history that differs from what was generated, had everything read again.
   Two copies of the states (66 MB each) are kept, behind the system turns and at the end of the prompt; the next prompt goes on from the last one before the difference. `WarmUpAsync(system: ...)` reads the system text ahead. Not covered: the very same prompt again goes back to the system text, because one token at least is read and the second place is behind all of them.
   Keeping the last logits (about 600 KB) beside that place would answer it without reading anything: not built, no page has a button to ask again.
   LFM2 1.2B on CUDA (RTX 2060): the second turn of 442 tokens goes on from 426, first token after 49 ms, 122 ms from a fresh start.
