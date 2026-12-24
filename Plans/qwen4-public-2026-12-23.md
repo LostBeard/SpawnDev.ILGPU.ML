@@ -16,7 +16,7 @@ State: the full UD-Q2_K_XL runs in Chrome on an RTX 2060 with the pool size and 
 4. The pool chooses its size by itself. WebGPU does not say how much memory a card has: grow the pool until the device says no (an error scope for out of memory), keep a reserve for the K/V store and the desktop, remember what
    worked. With enough memory every expert stays on the device and nothing ever stops. A choice for the visitor only as a way out.
    (Tuvok, 12-23: the device does not say no. On Windows Chrome moves the least recently used memory out before it creates more. Measured by Lore on the 2060, `tools/browser-probes/memory_probe.js`: a read of 1 GB takes 5.1 ms
-   up to 9 GB, one part takes 78 ms at 10 GB, all of them 370 ms from 11 GB on, no error at 13 GB. So `DeviceRoom` adds parts of 0.5 GB, reads all of them after each one, and stops at the first slow one. What it finds becomes
+   up to 9 GB, one part takes 78 ms at 10 GB, all of them 370 ms from 11 GB on, no error at 13 GB. So `DeviceRoom` adds parts of 0.5 GB, reads all of them after each one, and stops at the first slow one; parts of 128 MB then show how much of that one still fits. What it finds becomes
    `DeviceMemoryBudgetBytes`, and the pool takes what the rest of the model leaves, as on CUDA. It measures at every load instead of remembering: other programs' memory changes. In the code, not run yet.)
 5. The router on the device and the recorded step are on by themselves where they work.
 6. A device that is lost says so in words and offers a smaller pool, instead of an error text.
@@ -36,6 +36,21 @@ State: the full UD-Q2_K_XL runs in Chrome on an RTX 2060 with the pool size and 
 - Cards with 8 GB, AMD, Intel, Apple. An 8 GB card has room for a pool of about 3 GB: 22 stops a token (simulated and counted on CUDA, not run in a browser).
 - Firefox and Safari: their OPFS handles lock files (SpawnJS 3.0.18 handles that, tested in Chrome only).
 - A long chat on 12 GB beside a pool of 7,000 MB.
+
+## Pool sizes in Chrome on the RTX 2060 (Lore, 2026-12-23)
+
+Greedy, after a warm-up, one run each, the same answers letter for letter. Two runs of 7,000 MB differ by 6 %, so smaller differences between rows mean nothing.
+
+| pool, MB | second answer, ms a token | stops a token, tokens 100-200 | first answer, ms a token | the card's peak, MB |
+|---|---|---|---|---|
+| 6,000 | 131.7 | 6.4 | 179.3 | 9,648 |
+| 6,500 | 119.1 | 5.4 | 172.4 | 10,147 |
+| 6,567 (automatic) | 122.6 | 5.3 | 174.7 | 10,348 |
+| 7,000 | 105.9 and 111.9 | 4.1 and 4.6 | 170.7 and 168.4 | 10,650 |
+| 7,500 | 100.0 | 3.7 | 175.1 (many reads from the disk) | 11,153 |
+
+- Not measured: a long prompt. It needs about 0.7 GB of working memory that decoding never touches; whether that has to be reserved decides between 7,000 and 7,500.
+- With a cold file cache a read takes 6.4 to 7 ms instead of 1.1, the first answer 250 ms a token instead of 170, the warm-up 47 s instead of 20.
 
 ## What the expert pool begins with, and what leaves it (Tuvok, 12-23, simulated on Lore's seven traces)
 
