@@ -140,7 +140,8 @@ public abstract partial class MLTestBase
                 if (asked != 1 || need < reserve + 20 * slot || need > reserve + 2 * (rest + 24 * slot)) throw new Exception($"asked {asked} times, for {need} bytes; the model has {rest} and 24 experts of {slot}, and {reserve} are to stay free");
                 if (all.Experts != null || accelerator.DeviceMemoryBudgetBytes != null) throw new Exception($"room for everything, yet a pool: {all.Experts != null}, a budget: {accelerator.DeviceMemoryBudgetBytes}");
             }
-            await accelerator.SynchronizeAsync(); long allocated = accelerator.AllocatedDeviceBytes; room = BudgetFor(accelerator, allocated + reserve + rest + 5 * slot + slot / 2) - allocated;
+            await accelerator.SynchronizeAsync(); using var pageHas = accelerator.Allocate1D<byte>(3 << 20);      // what the page holds already is not room for the model, but part of the budget
+            long allocated = accelerator.AllocatedDeviceBytes; if (allocated < 3 << 20) throw new Exception($"{allocated} bytes allocated, with 3 MB of the test's own"); room = BudgetFor(accelerator, allocated + reserve + rest + 5 * slot + slot / 2) - allocated;
             using (var tight = await Load())
             {
                 if (asked != 2 || tight.Experts?.Slots != 5) throw new Exception($"asked {asked} times, {tight.Experts?.Slots.ToString() ?? "no pool, all"} slots; there was room for 5");
