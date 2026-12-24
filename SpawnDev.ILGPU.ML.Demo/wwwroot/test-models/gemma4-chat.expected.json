@@ -1696,6 +1696,226 @@
    "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nParis and Rome?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|>Sun in Paris, rain in Rome.<turn|>\n<|turn>user\nThanks<turn|>\n<|turn>model\n"
   },
   {
+   "name": "calls of two tools",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Paris, and the time?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Rome\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"now\", \"arguments\": {}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nRain\n</tool_response>"
+    ],
+    [
+     "user",
+     "<tool_response>\n12:30\n</tool_response>"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "now",
+      "description": "The time"
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:now{description:<|\"|>The time<|\"|>}<tool|><turn|>\n<|turn>user\nParis, and the time?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_call>call:now{}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|><|tool_response>response:now{value:<|\"|>12:30<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "calls of two tools, results as tool messages",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Paris, and the time?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Rome\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"now\", \"arguments\": {}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Rain"
+    ],
+    [
+     "tool",
+     "12:30"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "now",
+      "description": "The time"
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:now{description:<|\"|>The time<|\"|>}<tool|><turn|>\n<|turn>user\nParis, and the time?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_call>call:now{}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|><|tool_response>response:now{value:<|\"|>12:30<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "calls of two tools",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Paris, and the time?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Rome\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"now\", \"arguments\": {}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nRain\n</tool_response>"
+    ],
+    [
+     "user",
+     "<tool_response>\n12:30\n</tool_response>"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "now",
+      "description": "The time"
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:now{description:<|\"|>The time<|\"|>}<tool|><turn|>\n<|turn>user\nParis, and the time?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_call>call:now{}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|><|tool_response>response:now{value:<|\"|>12:30<|\"|>}<tool_response|><|channel>thought\n"
+  },
+  {
+   "name": "calls of two tools, results as tool messages",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Paris, and the time?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Rome\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"now\", \"arguments\": {}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Rain"
+    ],
+    [
+     "tool",
+     "12:30"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "now",
+      "description": "The time"
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:now{description:<|\"|>The time<|\"|>}<tool|><turn|>\n<|turn>user\nParis, and the time?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_call>call:now{}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|><|tool_response>response:now{value:<|\"|>12:30<|\"|>}<tool_response|><|channel>thought\n"
+  },
+  {
    "name": "call after call",
    "template": "12B",
    "thinking": false,
@@ -3746,6 +3966,226 @@
     }
    ],
    "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nParis and Rome?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{days:3,place:<|\"|>Paris<|\"|>}<tool_call|><|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sunny<|\"|>}<tool_response|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|>Sun in Paris, rain in Rome.<turn|>\n<|turn>user\nThanks<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "calls of two tools",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Paris, and the time?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Rome\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"now\", \"arguments\": {}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nRain\n</tool_response>"
+    ],
+    [
+     "user",
+     "<tool_response>\n12:30\n</tool_response>"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "now",
+      "description": "The time"
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:now{description:<|\"|>The time<|\"|>}<tool|><turn|>\n<|turn>user\nParis, and the time?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_call>call:now{}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|><|tool_response>response:now{value:<|\"|>12:30<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "calls of two tools, results as tool messages",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Paris, and the time?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Rome\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"now\", \"arguments\": {}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Rain"
+    ],
+    [
+     "tool",
+     "12:30"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "now",
+      "description": "The time"
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:now{description:<|\"|>The time<|\"|>}<tool|><turn|>\n<|turn>user\nParis, and the time?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_call>call:now{}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|><|tool_response>response:now{value:<|\"|>12:30<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "calls of two tools",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Paris, and the time?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Rome\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"now\", \"arguments\": {}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nRain\n</tool_response>"
+    ],
+    [
+     "user",
+     "<tool_response>\n12:30\n</tool_response>"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "now",
+      "description": "The time"
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:now{description:<|\"|>The time<|\"|>}<tool|><turn|>\n<|turn>user\nParis, and the time?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_call>call:now{}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|><|tool_response>response:now{value:<|\"|>12:30<|\"|>}<tool_response|><|channel>thought\n"
+  },
+  {
+   "name": "calls of two tools, results as tool messages",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Paris, and the time?"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"place\": \"Rome\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"now\", \"arguments\": {}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "Rain"
+    ],
+    [
+     "tool",
+     "12:30"
+    ]
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a place",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "place": {
+         "type": "string",
+         "description": "City"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "place"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "now",
+      "description": "The time"
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather of a place<|\"|>,parameters:{properties:{days:{type:<|\"|>INTEGER<|\"|>},place:{description:<|\"|>City<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>place<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:now{description:<|\"|>The time<|\"|>}<tool|><turn|>\n<|turn>user\nParis, and the time?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{place:<|\"|>Rome<|\"|>}<tool_call|><|tool_call>call:now{}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Rain<|\"|>}<tool_response|><|tool_response>response:now{value:<|\"|>12:30<|\"|>}<tool_response|><|channel>thought\n"
   },
   {
    "name": "call after call",

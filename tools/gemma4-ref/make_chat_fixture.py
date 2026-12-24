@@ -57,6 +57,7 @@ CASES = [
     ('words before the call', [U('Weather in Paris?'), A('I look.', tool_calls=TRIP[:1]), R('a', 'Sunny')], {'tools': [WEATHER]}),
     ('thoughts, a call and its result', [U('Weather in Paris?'), A('', tool_calls=TRIP[:1], reasoning='I need the weather.'), R('a', 'Sunny')], {'tools': [WEATHER]}),
     ('two calls and an answer', [U('Paris and Rome?'), A('', tool_calls=TRIP), R('a', 'Sunny'), R('b', 'Rain'), A('Sun in Paris, rain in Rome.'), U('Thanks')], {'tools': [WEATHER]}),
+    ('calls of two tools', [U('Paris, and the time?'), A('', tool_calls=[TRIP[1], call('t', 'now')]), R('b', 'Rain'), R('t', '12:30')], {'tools': [WEATHER, RICH[1]]}),
     ('call after call', [U('Paris and Rome?'), A('', tool_calls=TRIP[:1]), R('a', 'Sunny'), A('', tool_calls=TRIP[1:]), R('b', 'Rain')], {'tools': [WEATHER]}),
     ('all kinds of values', [U('Go'), A('', tool_calls=[VALUES]), R('v', '{"ok": true}')], {}),
     ('numbers where the exponent begins', [U('Go'), A('', tool_calls=[EDGES]), R('n', 'ok')], {}),
