@@ -203,7 +203,7 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
                 foreach (var f in files) sum += f.Size;
                 if (meta.Total >= 0 && meta.Total != sum) return null;
                 // one Blob over the part files: a view, nothing is copied or read until a range is asked for
-                stream = new OpfsEntryStream(files.Count == 0 ? new Blob() : new Blob((IEnumerable<Blob>)files), handles, EntryId(cacheKey));
+                stream = new OpfsEntryStream(_js, files.Count == 0 ? new Blob() : new Blob((IEnumerable<Blob>)files), handles, EntryId(cacheKey));
                 taken = true;
             }
             finally { foreach (var f in files) f.Dispose(); if (!taken) foreach (var h in handles) h.Dispose(); }
@@ -617,6 +617,7 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
         if (_cacheDir == null) return;
         await using var alone = await HoldToRemoveAsync(cacheKey).ConfigureAwait(false) ?? throw InUse(cacheKey);
         bool wasLocked = await OpfsEntryStream.CloseReadersAsync(id => id == EntryId(cacheKey)).ConfigureAwait(false);
+        await using var unused = await UnusedAsync(cacheKey).ConfigureAwait(false) ?? throw InUse(cacheKey);
         if (!await RemoveDirectoryAsync(cacheKey + PartsSuffix, wasLocked).ConfigureAwait(false)) throw InUse(cacheKey);
         try { await _cacheDir.RemoveEntry(cacheKey); } catch { /* absent */ }
         try { await _cacheDir.RemoveEntry(cacheKey + MetaSuffix); } catch { /* absent */ }
@@ -627,7 +628,7 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
 
     private static IOException InUse(string what) => new($"'{what}' is open or being loaded in another tab or page: it cannot be deleted now.");
 
-    private sealed class Held { public int Count = 1; public required Func<Task> End; }
+    private sealed class Held { public int Count = 1; public required IAsyncDisposable Taken; }
     private readonly Dictionary<string, Held> _held = new(StringComparer.Ordinal);
 
     /// <inheritdoc/>
@@ -636,17 +637,8 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
     {
         cancellationToken.ThrowIfCancellationRequested();
         lock (_held) if (_held.TryGetValue(key, out var mine)) { mine.Count++; return new Hold(this, key); }
-        Func<Task> end = () => Task.CompletedTask;
-        using var locks = _js.Get<LockManager?>("navigator.locks");
-        if (locks != null)
-        {
-            var got = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously); var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var request = locks.Request("SpawnDev.ILGPU.ML model " + EntryId(key), new LockRequestOptions { IfAvailable = true }, (SpawnDev.SpawnJS.JSObjects.Lock? l) => { bool free = l != null; l?.Dispose(); got.TrySetResult(free); return free ? release.Task : Task.CompletedTask; });
-            if (await Task.WhenAny(got.Task, request).ConfigureAwait(false) == request) await request.ConfigureAwait(false);      // an error of the request itself
-            if (!await got.Task.ConfigureAwait(false)) { await request.ConfigureAwait(false); return null; }
-            end = async () => { release.TrySetResult(); await request.ConfigureAwait(false); };
-        }
-        lock (_held) _held[key] = new Held { End = end };
+        if (await PageLock.TryAsync(_js, "SpawnDev.ILGPU.ML model " + EntryId(key)).ConfigureAwait(false) is not { } taken) return null;
+        lock (_held) _held[key] = new Held { Taken = taken };
         return new Hold(this, key);
     }
 
@@ -657,20 +649,16 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
         {
             if (_ended) return; _ended = true; Held held;
             lock (store._held) { held = store._held[key]; if (--held.Count > 0) return; store._held.Remove(key); }
-            await held.End().ConfigureAwait(false);
+            await held.Taken.DisposeAsync().ConfigureAwait(false);
         }
     }
 
     /// <summary>The entry for removing it, null when another tab keeps it. Another tab's sweep has it for a moment only, so this tries for up to two seconds.</summary>
-    private async Task<IAsyncDisposable?> HoldToRemoveAsync(string key)
-    {
-        for (int attempt = 0; ; attempt++)
-        {
-            if (await TryHoldAsync(key).ConfigureAwait(false) is { } alone) return alone;
-            if (attempt == 40) return null;
-            await Task.Delay(50).ConfigureAwait(false);
-        }
-    }
+    private Task<IAsyncDisposable?> HoldToRemoveAsync(string key) => PageLock.TryForAMomentAsync(() => TryHoldAsync(key));
+
+    /// <summary>The right to delete an entry's files: no page is reading them (<see cref="OpfsEntryStream.UseLock"/>). Chrome, Firefox and Safari 27 refuse to delete a file that is open, Safari 26 and iOS delete it under its reader.</summary>
+    /// <remarks>For up to two seconds: a model closed just now gives its lock back a moment later.</remarks>
+    private Task<IAsyncDisposable?> UnusedAsync(string key) => PageLock.TryForAMomentAsync(() => PageLock.TryAsync(_js, OpfsEntryStream.UseLock(EntryId(key))));
 
     /// <summary>Removes a directory with all it holds; true when it is gone (or never was). A range reader closed just before gives its file locks back a moment later: then it is tried
     /// again for up to two seconds. False: someone else holds a file. The caller must keep the sidecar then, or gigabytes would stay that nothing lists any more.</summary>
@@ -742,7 +730,8 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
             {
                 string key = handle.Name.EndsWith(PartsSuffix, StringComparison.Ordinal) ? handle.Name[..^PartsSuffix.Length] : handle.Name;
                 await using var alone = await HoldToRemoveAsync(key).ConfigureAwait(false);
-                if (alone == null || !await RemoveDirectoryAsync(handle.Name, wasLocked).ConfigureAwait(false)) held.Add(key);
+                await using var unused = alone == null ? null : await UnusedAsync(key).ConfigureAwait(false);
+                if (unused == null || !await RemoveDirectoryAsync(handle.Name, wasLocked).ConfigureAwait(false)) held.Add(key);
             }
             else if (!held.Any(h => handle.Name == h + MetaSuffix)) try { await _cacheDir.RemoveEntry(handle.Name); } catch { /* raced with a delete */ }
         }

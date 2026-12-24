@@ -384,3 +384,15 @@ Older than the store for Safari, and in every browser: the gate in `HttpModelDow
 - The second tab waits, shows the first one's progress (`ModelDownloadProgress.InAnotherTab`, AI Chat says so in words), then opens the stored model. When the first tab is closed, the browser gives its lock back and the second goes on from its bytes.
 - A cancelled wait ends at once. Removing, clearing and evicting an entry and the sweep of leftovers take the same lock: what another tab is loading stays.
 - Not covered: a tab that keeps the lock and does nothing any more (a phone that puts a page to sleep in the middle of a download, if it keeps the lock then; not measured). The second tab would wait until it is cancelled or that tab is closed; the page says why it waits.
+
+Found on iPhone and iPad with the live version, and in Chrome when measured (2026-12-24):
+
+- **A finished model could look as if it were not there** while another tab wrote its record (every open writes one). One reader beside one writer that never stops, 4 seconds: 11 to 29% of the reads get an EMPTY file in Safari, whose `createWritable()` copies over the
+  old file, and 18% `NotFoundError` in Chrome. The record goes through `OPFSFileWriter` now (Safari: one step, no copy), and "none" is believed only when the entry has no files either, or after a third of a second; an empty one after five seconds (lore/record).
+- **A tab could delete a model another one is reading** in Safari 26 and iOS, which delete open files. An open range reader shares a lock of its own ("SpawnDev.ILGPU.ML reads <directory>/<key>"), and a delete needs it alone (lore/shared-models).
+- **Closing a model had never closed its reader**: SpawnJS's `BlobStream.Close()` did not call `Dispose(bool)`; the files stayed locked until the page ended. Fixed in SpawnJS 3.0.22. The full Qwen4 with it, RTX 2060, Chrome: the same two answers letter for letter,
+  179 of 183 against llama.cpp as before.
+- **A connection that goes silent** without an error (43 seconds on the picture page): the part everything waits for is asked for a second time after 15 seconds without a byte, and the first answer counts (`RangeWatch`, lore/silent-ranges).
+
+Safari on real devices, the live page of 34a1bac5: a chat with Gemma 3 270M on a Mac (Safari 27), an iPhone 17 and an iPad Pro 13: loaded in 7 to 10 s, answered in 1.4 to 2.9, removed with one click (`tools/bs-safari-chat.js`). On a GitHub Mac the store left no copy of a model part.
+The full Qwen4 in Safari: the first try broke off after 529 s ("Hub Timeout", the Mac did not answer any more), probably during the download; the cause is not known yet.

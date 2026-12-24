@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using SpawnDev.SpawnJS;
 using SpawnDev.SpawnJS.JSObjects;
 using SpawnDev.SpawnJS.Toolbox;
 
@@ -38,7 +39,7 @@ internal sealed class OpfsEntryStream : BlobStream, IRangeReadStream
     internal static bool SharedReads = true;
 
     /// <summary>Whether ranges come through sync access handles (true) or Blob slices (false: no support, or a file is locked by someone else); null before the first range.</summary>
-    internal bool? UsesSyncAccess { get { var r = _reader; return r is { IsCompletedSuccessfully: true } ? r.Result.UsesSyncAccess : null; } }
+    internal bool? UsesSyncAccess { get { var r = _reader; return r is { IsCompletedSuccessfully: true } ? r.Result.Reader.UsesSyncAccess : null; } }
 
     /// <summary>The part files, or null once the entry is closed for ranges.</summary>
     internal IReadOnlyList<FileSystemFileHandle>? Files => _handles;
@@ -46,10 +47,17 @@ internal sealed class OpfsEntryStream : BlobStream, IRangeReadStream
     private readonly object _gate = new();
     private readonly List<OpfsRangeGroup> _groups = new();      // readers over this entry and others: they lock its files too
     private List<FileSystemFileHandle>? _handles;   // null: closed for ranges
-    private Task<OPFSRangeReader>? _reader;
+    private Task<OpenModel>? _reader;
 
     /// <summary>Takes the part files' handles, in order, and gives them back when it is disposed.</summary>
-    public OpfsEntryStream(Blob whole, List<FileSystemFileHandle> handles, string id) : base(whole) { _handles = handles; Open[this] = id; }
+    public OpfsEntryStream(SpawnJSRuntime js, Blob whole, List<FileSystemFileHandle> handles, string id) : base(whole) { Js = js; Id = id; _handles = handles; Open[this] = id; }
+
+    internal SpawnJSRuntime Js { get; }
+    /// <summary>Directory and key: the entry's path in the origin's storage.</summary>
+    internal string Id { get; }
+
+    /// <summary>The name of the lock (<see cref="PageLock"/>) that every page whose range reader is open over an entry shares, and that is taken alone to delete it.</summary>
+    internal static string UseLock(string id) => "SpawnDev.ILGPU.ML reads " + id;
 
     public Task<Uint8Array?> ReadRangesAsync(long[] offsets, int count, CancellationToken cancellationToken = default) => ReadRangesAsync(offsets, Alike(count, offsets.Length), cancellationToken);
     public Task<Uint8Array?> ReadRangesAsync(long[] offsets, int[] counts, CancellationToken cancellationToken = default) => ReadAsync(r => Read(r, offsets, counts), cancellationToken);
@@ -59,15 +67,15 @@ internal sealed class OpfsEntryStream : BlobStream, IRangeReadStream
     private async Task<Uint8Array?> ReadAsync(Func<OPFSRangeReader, Task<Uint8Array>> read, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        Task<OPFSRangeReader> opening;
+        Task<OpenModel> opening;
         lock (_gate)
         {
             if (_handles == null) return null;
-            opening = _reader ??= OPFSRangeReader.Open(_handles);
+            opening = _reader ??= OpenModel.OpenAsync(Js, _handles, Id);
         }
         try
         {
-            var got = await read(await opening.ConfigureAwait(false)).ConfigureAwait(false);
+            var got = await read((await opening.ConfigureAwait(false)).Reader).ConfigureAwait(false);
             Interlocked.Increment(ref RangeCalls);
             return got;
         }
@@ -84,11 +92,11 @@ internal sealed class OpfsEntryStream : BlobStream, IRangeReadStream
 
     private async Task<bool> CloseReaderAsync()
     {
-        Task<OPFSRangeReader>? reader; List<FileSystemFileHandle>? handles; OpfsRangeGroup[] groups; bool any = false;
+        Task<OpenModel>? reader; List<FileSystemFileHandle>? handles; OpfsRangeGroup[] groups; bool any = false;
         lock (_gate) { reader = _reader; handles = _handles; groups = _groups.ToArray(); _reader = null; _handles = null; _groups.Clear(); }
         Open.TryRemove(this, out _);
         foreach (var g in groups) any |= await g.CloseAsync().ConfigureAwait(false);
-        if (reader != null) try { (await reader.ConfigureAwait(false)).Dispose(); } catch { /* it never opened */ }
+        if (reader != null) try { await (await reader.ConfigureAwait(false)).CloseAsync().ConfigureAwait(false); } catch { /* it never opened */ }
         if (handles != null) foreach (var h in handles) h.Dispose();
         return any || reader != null;
     }
@@ -116,7 +124,7 @@ internal sealed class OpfsRangeGroup
     private readonly object _gate = new();
     private readonly OpfsEntryStream[] _entries;
     private List<FileSystemFileHandle>? _files = new();      // the entries' handles, theirs to dispose; null: closed
-    private Task<OPFSRangeReader>? _reader;
+    private Task<OpenModel>? _reader;
 
     private OpfsRangeGroup(OpfsEntryStream[] entries) => _entries = entries;
 
@@ -136,11 +144,11 @@ internal sealed class OpfsRangeGroup
 
     private async Task<Uint8Array?> ReadAsync(Func<OPFSRangeReader, Task<Uint8Array>> read, CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested(); Task<OPFSRangeReader> opening;
-        lock (_gate) { if (_files == null) return null; opening = _reader ??= OPFSRangeReader.Open(_files); }
+        cancellationToken.ThrowIfCancellationRequested(); Task<OpenModel> opening;
+        lock (_gate) { if (_files == null) return null; opening = _reader ??= OpenModel.OpenAsync(_entries[0].Js, _files, _entries.Select(e => e.Id).ToArray()); }
         try
         {
-            var got = await read(await opening.ConfigureAwait(false)).ConfigureAwait(false);
+            var got = await read((await opening.ConfigureAwait(false)).Reader).ConfigureAwait(false);
             Interlocked.Increment(ref OpfsEntryStream.RangeCalls); return got;
         }
         catch (ObjectDisposedException) { return null; }
@@ -149,9 +157,31 @@ internal sealed class OpfsRangeGroup
     /// <summary>True when a reader was open; its locks go shortly after.</summary>
     public async Task<bool> CloseAsync()
     {
-        Task<OPFSRangeReader>? reader; lock (_gate) { reader = _reader; _reader = null; _files = null; }
+        Task<OpenModel>? reader; lock (_gate) { reader = _reader; _reader = null; _files = null; }
         foreach (var e in _entries) e.Leave(this);
-        if (reader != null) try { (await reader.ConfigureAwait(false)).Dispose(); } catch { /* it never opened */ }
+        if (reader != null) try { await (await reader.ConfigureAwait(false)).CloseAsync().ConfigureAwait(false); } catch { /* it never opened */ }
         return reader != null;
     }
+}
+
+/// <summary>An open range reader and the locks that say so to other pages: Safari 26 and iOS would let them delete the files under it.</summary>
+internal sealed class OpenModel
+{
+    private readonly List<IAsyncDisposable> _uses;
+    private OpenModel(OPFSRangeReader reader, List<IAsyncDisposable> uses) { Reader = reader; _uses = uses; }
+    public OPFSRangeReader Reader { get; }
+
+    public static async Task<OpenModel> OpenAsync(SpawnJSRuntime js, IReadOnlyList<FileSystemFileHandle> files, params string[] ids)
+    {
+        var uses = new List<IAsyncDisposable>();
+        try
+        {
+            foreach (var id in ids) if (await PageLock.TryAsync(js, OpfsEntryStream.UseLock(id), shared: true).ConfigureAwait(false) is { } use) uses.Add(use);      // null: a page is deleting it now, and the reader will say that
+            return new(await OPFSRangeReader.Open(files).ConfigureAwait(false), uses);
+        }
+        catch { await EndAsync(uses).ConfigureAwait(false); throw; }
+    }
+
+    public async Task CloseAsync() { try { Reader.Dispose(); } finally { await EndAsync(_uses).ConfigureAwait(false); } }
+    private static async Task EndAsync(List<IAsyncDisposable> uses) { foreach (var use in uses) await use.DisposeAsync().ConfigureAwait(false); uses.Clear(); }
 }

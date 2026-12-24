@@ -793,6 +793,36 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// A model another tab reads from cannot be deleted, in every browser: Safari 26 and iOS delete open files under their reader, so the other tab here (a worker) has only the lock an open range reader takes. And a reader of ours takes that lock, shares it,
+    /// and gives it back.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task OpfsModelCache_AModelAnotherTabReadsStays() => await RunTest(async accelerator =>
+    {
+        const string dirName = "ilgpu-ml-test-inuse"; var js = RequireBrowserRuntime(); using var cache = new OpfsModelCache(js) { CacheDirectoryName = dirName, PartBytes = 100_000 }; if (!await cache.IsAvailableAsync()) throw new UnsupportedTestException("OPFS unavailable in this context");
+        string use = OpfsEntryStream.UseLock(dirName + "/model"); using var navigator = js.Get<Navigator>("navigator"); using var locks = navigator.Locks;
+        async Task<int> Uses() => (await locks.Query()).Held?.Count(l => l.Name == use && l.Mode == "shared") ?? 0;
+        async Task Become(int want, string what) { for (int i = 0; await Uses() != want; i++) { if (i == 40) throw new Exception($"{what}: {await Uses()} readers' locks, want {want}"); await Task.Delay(50); } }
+        async Task<string> Refused(Func<Task> delete) { try { await delete(); return "no error"; } catch (IOException e) { return e.Message; } }
+        try
+        {
+            await cache.PutAsync("model", new MemoryStream(new byte[300_000]));
+            await using (var ours = (OpfsEntryStream)(await cache.OpenCachedAsync("model"))!)
+            {
+                if (await Uses() != 0) throw new Exception("a lock before the first range"); using (await ours.ReadRangesAsync(new long[] { 5, 250_000 }, 100)) await Become(1, "our reader is open");
+                js.Set("otherTabsLock", use); js.CallVoid("eval", "self.otherTab = new Worker(URL.createObjectURL(new Blob(['onmessage = e => navigator.locks.request(e.data, { mode: \"shared\" }, () => new Promise(() => {}))'], { type: 'text/javascript' }))); self.otherTab.postMessage(self.otherTabsLock)");
+                await Become(2, "another tab reads, too");
+            }
+            await Become(1, "our reader is closed");
+            string said = await Refused(() => cache.RemoveAsync("model")); if (!said.Contains("another tab")) throw new Exception("deleted what another tab reads: " + said);
+            said = await Refused(cache.ClearAllAsync); if (!said.Contains("another tab")) throw new Exception("cleared what another tab reads: " + said);
+            if (!await cache.IsCompleteAsync("model") || await cache.GetCacheSizeAsync() < 300_000) throw new Exception("the refused deletes took a part of it");
+            js.CallVoid("eval", "self.otherTab.terminate()"); await cache.RemoveAsync("model"); if (await cache.GetCacheSizeAsync() != 0) throw new Exception("the other tab is closed, and the model is still there");
+        }
+        finally { js.CallVoid("eval", "self.otherTab?.terminate(); delete self.otherTab; delete self.otherTabsLock"); await Task.Delay(200); await cache.ClearAllAsync(); }
+    });
+
+    /// <summary>
     /// One tab opens a model while another one writes its record (every open writes when it was): the record can be missing in Chrome or empty in Safari for a moment, and the model must never look as if it were not there. Both ways to write.
     /// </summary>
     [TestMethod(Timeout = 120000)]

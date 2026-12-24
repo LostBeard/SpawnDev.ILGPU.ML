@@ -256,7 +256,8 @@ public abstract partial class MLTestBase
                 await cache.PutAsync("held", new MemoryStream(file));
                 using var other = QuickWorker.CreateWorkerFromJS("""
                     const held = [];
-                    self.onmessage = async ({ data: [mode, paths] }) => {
+                    self.onmessage = async ({ data: [mode, paths, use] }) => {
+                        await new Promise(ok => navigator.locks.request(use, { mode: 'shared' }, () => { ok(); return new Promise(() => {}) }));      // as a tab whose reader is open: Safari 26 and iOS delete open files
                         let shares = true; const files = [];      // by path: Safari does not send a file handle to a worker
                         for (const path of paths) { let d = await navigator.storage.getDirectory(); for (const n of path.slice(0, -1)) d = await d.getDirectoryHandle(n); files.push(await d.getFileHandle(path.at(-1))); }
                         try { for (const f of files) held.push(await f.createSyncAccessHandle({ mode })); } catch (e) { self.postMessage(`${e}`); return; }
@@ -270,7 +271,7 @@ public abstract partial class MLTestBase
                 {
                     using var navigator = SpawnJSRuntime.Instance!.Get<Navigator>("navigator"); using var storage = navigator.Storage; using var root = await storage.GetDirectory();
                     var paths = new List<string[]>(); foreach (var f in onlyMiddle ? new[] { s.Files![1] } : s.Files!.ToArray()) paths.Add((await root.Resolve(f))!.ToArray());
-                    other.PostMessage(new object[] { mode, paths.ToArray() });
+                    other.PostMessage(new object[] { mode, paths.ToArray(), OpfsEntryStream.UseLock(s.Id) });
                     if (await answer.Task.WaitAsync(TimeSpan.FromSeconds(10)) is var a && !a.StartsWith("held")) throw new Exception($"{mode}: the other side could not open the files: {a}"); shares = a == "held, shared"; if (shares && mode != "read-only") throw new Exception("two handles that may write share a file");
                 }
                 bool sync = await Ranges($"held {held}");
