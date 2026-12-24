@@ -75,6 +75,8 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     /// <summary>Experts found on the device / uploaded since <see cref="Open"/>, and the bytes uploaded.</summary>
     public long Hits => _policy?.Hits ?? 0;
     public long Misses => _policy?.Misses ?? 0;
+    /// <summary>How often a full pool was searched for the experts that leave, and the milliseconds that took.</summary>
+    public (int Count, double Ms) Searches => _policy is { } p ? (p.Searches, p.SearchMs) : default;
     public long UploadedBytes { get; private set; }
 
     private readonly double _halfLife;
@@ -107,7 +109,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
 
     /// <summary>
     /// Device memory an automatic load leaves free beside the weights and the expert pool, for contexts of up to <paramref name="contextTokens"/>: the K/V store in <paramref name="kv"/>, the state of the
-    /// recurrent and sparse-attention blocks, the scratch of a run of <see cref="PromptChunk"/> rows, and a rest of 1/16 of the device (at most 1 GB). The rest matters: Windows starts to move
+    /// recurrent and sparse-attention blocks with the copies a later prompt goes on from (<see cref="InferenceSession.KeptStates"/>), the scratch of a run of <see cref="PromptChunk"/> rows, and a rest of 1/16 of the device (at most 1 GB). The rest matters: Windows starts to move
     /// buffers out and in while a card still reports free memory. RTX 2060, 12 GB, Qwen4-35B: 42-45 ms a token with 513 MB reported free, 161 with 421; it began near 490 MB, and it comes from one token to
     /// the next. 360 MB less for experts cost nothing measurable (43.4 ms a token against 44.6).
     /// <para>WebGPU does not name the device's size (MemorySize is its largest buffer): 1/16 of the budget, which <see cref="DeviceRoom"/> measured. And nothing for a prompt: decoding never touches that memory, and the browser moves out
@@ -139,7 +141,8 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         {
             long A(string key) => n.Attributes![key].GetInt64();
             long v = A("num_v_heads") * A("head_v_dim"), k = A("num_k_heads") * A("head_k_dim");
-            bytes += 4 * (v * A("head_k_dim") + 2 * 3 * (2 * k + v));                        // the scan state, and a history of three rows with its staging copy
+            long scan = v * A("head_k_dim"), history = 3 * (2 * k + v);                       // a history of three rows, which has a staging copy
+            bytes += 4 * (scan + 2 * history) + InferenceSession.KeptStates * 4 * (scan + history);      // and the copies a later prompt goes on from
         }
         // the parts of a prompt that wait between two blocks (PartsTogether): their residuals, and up to Qwen4's PLE block the n-gram embeddings
         long waiting = 4 * model.EmbeddingLength * (model.GetMetadataInt($"{model.Architecture}.hyper_connection.count", 1) + 1) * Math.Max(0, Math.Min(contextTokens, (long)PartsTogether * PromptChunk) - PromptChunk);

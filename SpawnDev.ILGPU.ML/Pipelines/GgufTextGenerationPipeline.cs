@@ -73,6 +73,8 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
 
     /// <summary>How many experts a token wanted that were not on the device, since the model was loaded. Null for other models, and when every expert is on the device.</summary>
     public long? ExpertMisses => _gen.BatchDecoder == null ? _gen.Session.Experts?.Misses : null;
+    /// <summary>How often the full expert pool was searched for the experts that leave, and the milliseconds that took (diagnostics, counted since the load like <see cref="ExpertMisses"/>); null without a pool.</summary>
+    public (int Count, double Ms)? ExpertSearches => _gen.BatchDecoder == null ? _gen.Session.Experts?.Searches : null;
 
     /// <inheritdoc cref="GgufGenerator.ExpertStops"/>
     public (long Stops, long Steps)? ExpertStops => _gen.ExpertStops;
@@ -177,8 +179,11 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
     /// 30 s to the first word and 10 s of recording behind it, once). It answers a small question with <paramref name="config"/>'s settings and throws the answer away. Call it when the model is loaded, while the user is still typing;
     /// cancel it when a message comes and wait for the task before generating (a recording that has begun runs to its end). The conversation is not affected.
     /// </summary>
+    /// <param name="system">The system text the conversations will begin with: it is read last, so that the first message only has itself to wait for. With tools, whose text a template writes into the system turn, generate one token from
+    /// the whole prompt instead (<see cref="GgufGenerator.GenerateAsync"/>).</param>
+    /// <param name="thinking">Whether the conversations will be generated with reasoning: Qwen4's first turn says so, and a system text read with the other setting is of no use.</param>
     /// <param name="popularExperts">False: a mixture of experts' pool keeps what the small question used, and is not filled with the experts that most texts use (for comparisons).</param>
-    public async Task WarmUpAsync(GenerationConfig? config = null, int tokens = 16, CancellationToken ct = default, bool popularExperts = true)
+    public async Task WarmUpAsync(GenerationConfig? config = null, int tokens = 16, CancellationToken ct = default, bool popularExperts = true, string? system = null, bool thinking = false)
     {
         try { await GenerateAsync(new[] { ("user", "Tell me in three sentences what you can do.") }, (config ?? new GenerationConfig()).ForTokens(Math.Max(tokens, 10)), thinking: false, ct: ct).ConfigureAwait(false); }
         catch (OperationCanceledException) { }
@@ -188,6 +193,10 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
             long t = System.Diagnostics.Stopwatch.GetTimestamp(); int brought = await experts.BringPopularAsync(ct).ConfigureAwait(false);
             if (brought > 0) Console.WriteLine($"[ExpertStore] {brought} popular experts brought in {System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalSeconds:F1} s{(ct.IsCancellationRequested ? ", stopped by a message" : "")}");
         }
+        // behind the filling, which forgets what was used: this text's experts are needed again
+        if (string.IsNullOrEmpty(system) || ct.IsCancellationRequested) return;
+        try { await GenerateAsync(new[] { ("system", system), ("user", "Hello") }, (config ?? new GenerationConfig()).ForTokens(1), thinking, ct: ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) { }
     }
 
     /// <summary>
