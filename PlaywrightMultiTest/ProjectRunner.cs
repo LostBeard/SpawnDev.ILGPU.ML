@@ -303,6 +303,23 @@ namespace PlaywrightMultiTest
                     };
                     TestableProjects.Add(testableProject);
 
+                    // PMT_LANES without a browser lane (PMT_LANES=cuda,cpu): nothing is published and no browser starts. The desktop
+                    // subprocesses only fetch test files over HTTP, and those are the app's own wwwroot: served from the source folder. The
+                    // publish took 133 s of a run of 172 s (12-24). No "Build <app>" row either: such a run says nothing about the app.
+                    // The classes come from the app's last Release build; without one, any lane may be in it, and it is published below.
+                    var classesOfLastBuild = project.TestClassNames();
+                    var sourceWwwRoot = Path.Combine(project.Directory, "wwwroot");
+                    if (laneFilter != null && classesOfLastBuild.Count > 0 && !classesOfLastBuild.Any(n => MatchesLane(laneFilter, n)) && Directory.Exists(sourceWwwRoot))
+                    {
+                        testableProject.Server = new StaticFileServer(sourceWwwRoot, MlBaseUrl);
+                        testableProject.Server.Start();
+                        Environment.SetEnvironmentVariable("TEST_SERVER_URL", MlBaseUrl);
+                        testableProject.BrowserNotNeeded = true;
+                        _enumeratedTypeNames.AddRange(classesOfLastBuild);
+                        LogStatus($"PMT_LANES selects no browser lane: {project.Name} is not published, its test files are served from {sourceWwwRoot}");
+                        continue;
+                    }
+
                     var buildTest = new ProjectTest(testableProject, $"Build {project.Name}");
                     testableProject.Tests.Add(buildTest);
 
