@@ -151,3 +151,15 @@ public interface IResumableModelStore : IModelStore
     Task SetStateAsync(string key, string sourceRef, long totalBytes, long bytesWritten, bool complete,
         string? etag, CancellationToken cancellationToken = default);
 }
+
+/// <summary>
+/// A store that several pages (tabs) or processes use at the same time, and that can give an entry to one of them alone.
+/// </summary>
+/// <remarks>Without it a second tab that loads the same model writes parts the first one has stored already, under the first one's open model, and sets its entry back to "not complete".</remarks>
+public interface IExclusiveModelStore
+{
+    /// <summary>
+    /// Takes <paramref name="key"/> for writing or removing it until the result is disposed. Null, at once: another page has it. A page that ends gives back what it holds. The same store object can take an entry it holds already.
+    /// </summary>
+    Task<IAsyncDisposable?> TryHoldAsync(string key, CancellationToken cancellationToken = default);
+}

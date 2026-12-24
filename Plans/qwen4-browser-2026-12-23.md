@@ -374,3 +374,13 @@ access handle in a worker; elsewhere it is `createWritable()` as before.
 - Tests: `OpfsModelCache_ThroughAWorker_AsInSafari` (Chrome is made to refuse handles as Safari does: an ended page, the sweep beside a living writer, two tabs with one model) and SpawnJS's own in Safari, Firefox and Chrome.
 - `OPFSRangeReader` opens files by their path in Safari, 4,096 rows in 5 to 15 ms; through slices it took about 800 ms for 2,048. Safari gives a file's time of change in whole seconds, so `Open` waits until the second of a file just written is over.
 - Not measured: a disk that is really full, two tabs on an iPhone or iPad (WebDriver cannot open the second there), and the storage tests in the real Safari with this version, which need it live.
+
+### Two tabs that load the same model (Lore and Tuvok, 2026-12-24, branch lore/two-tabs)
+
+Older than the store for Safari, and in every browser: the gate in `HttpModelDownloader` is one page's. A second tab goes on from what the first has stored and writes the same parts. MEASURED in Chrome with the two tabs in a fixed order
+(`OpfsModelCache_TwoTabsLoadOneModel`): the first tab is through and reads its model, and the second sets its entry back to "not complete".
+
+- One lock per entry with `navigator.locks`, named after the entry's path in the origin's storage (all demos on one host share it). `IExclusiveModelStore.TryHoldAsync` gives the entry to one page or answers "taken" at once.
+- The second tab waits, shows the first one's progress (`ModelDownloadProgress.InAnotherTab`, AI Chat says so in words), then opens the stored model. When the first tab is closed, the browser gives its lock back and the second goes on from its bytes.
+- A cancelled wait ends at once. Removing, clearing and evicting an entry and the sweep of leftovers take the same lock: what another tab is loading stays.
+- Not covered: a tab that keeps the lock and does nothing any more (a phone that puts a page to sleep in the middle of a download, if it keeps the lock then; not measured). The second tab would wait until it is cancelled or that tab is closed; the page says why it waits.

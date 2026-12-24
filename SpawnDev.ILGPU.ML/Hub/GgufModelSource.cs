@@ -84,6 +84,6 @@ public static class GgufModelSource
 
     private sealed class Offset(IProgress<ModelDownloadProgress> to, long before, long total) : IProgress<ModelDownloadProgress>
     {
-        public void Report(ModelDownloadProgress p) => to.Report(new ModelDownloadProgress(before + p.BytesReceived, total, p.Resumed));
+        public void Report(ModelDownloadProgress p) => to.Report(p with { BytesReceived = before + p.BytesReceived, TotalBytes = total });
     }
 }
