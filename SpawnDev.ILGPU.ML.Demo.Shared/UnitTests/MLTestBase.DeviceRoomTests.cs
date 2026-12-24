@@ -6,40 +6,49 @@ namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
 /// <summary><see cref="DeviceRoom"/>: how much of a device a page can use, found from the time that reading takes.</summary>
 public abstract partial class MLTestBase
 {
-    /// <param name="ms">The milliseconds a read of a part takes: by the number of parts there, the part that is read, and the reads before this one.</param>
-    private sealed class FakeParts(Func<int, int, int, double> ms, int refusesFrom = int.MaxValue) : DeviceRoom.IParts
+    /// <param name="ms">The milliseconds a read of a whole part takes: by the parts there (a quarter counts 0.25), the part that is read, and the reads before this one.</param>
+    /// <param name="room">The device refuses more parts than this.</param>
+    private sealed class FakeParts(Func<double, int, int, double> ms, double room = double.MaxValue) : DeviceRoom.IParts
     {
-        public int Count, Reads;
-        public Task<bool> AddAsync() { if (Count + 1 >= refusesFrom) return Task.FromResult(false); Count++; return Task.FromResult(true); }
-        public Task<double> ReadAsync(int part) => part < Count ? Task.FromResult(ms(Count, part, Reads++)) : throw new Exception($"part {part} of {Count} was read");
+        public readonly List<double> Sizes = new(); public int Reads; public double Most;
+        public Task<bool> AddAsync(bool quarter) { double size = quarter ? 0.25 : 1; if (Sizes.Sum() + size > room) return Task.FromResult(false); Sizes.Add(size); Most = Math.Max(Most, Sizes.Sum()); return Task.FromResult(true); }
+        public void Remove() => Sizes.RemoveAt(Sizes.Count - 1);
+        public Task<double> ReadAsync(int part) => Task.FromResult(ms(Sizes.Sum(), part, Reads++) * Sizes[part]);
     }
 
     /// <summary>
     /// The search on devices that behave as measured (RTX 2060, parts of 1 GB: one slow part at 10, all slow from 11 on), with a card that is faster beside its bus and one that is slower, with room for everything, with a device
-    /// that does say no, and with pauses that have nothing to do with memory: those must not end it.
+    /// that does say no, and with pauses that have nothing to do with memory: those must not end it. The edge is found to a quarter of a part, and never more than one part too many is asked for.
     /// </summary>
     [TestMethod(Timeout = 60000)]
     public async Task DeviceRoom_StopsWhereReadingGetsSlow() => await RunTest(async accelerator =>
     {
-        async Task Case(string what, FakeParts device, int most, int parts, bool full)
+        async Task Case(string what, FakeParts device, int most, double parts, bool full)
         {
-            var found = await DeviceRoom.FindAsync(device, most);
-            if (found.Parts != parts || found.Full != full) throw new Exception($"{what}: {found.Parts} parts, full: {found.Full}; expected {parts}, {full} ({found.One:F1} ms a part, the slowest {found.Slowest:F1})");
-            if (device.Count > parts + (full ? 1 : 0)) throw new Exception($"{what}: {device.Count} parts were allocated for {parts}");
+            var found = await DeviceRoom.FindAsync(device, most); double got = found.Parts + found.Quarters / 4.0;
+            if (got != parts || found.Full != full) throw new Exception($"{what}: {got} parts, full: {found.Full}; expected {parts}, {full} ({found.One:F1} ms a part, the slowest {found.Slowest:F1})");
+            if (device.Most > Math.Floor(parts) + (full ? 1 : 0) || device.Sizes.Sum() != parts) throw new Exception($"{what}: up to {device.Most} parts were allocated for {parts}, {device.Sizes.Sum()} are left");
         }
-        double Measured(int count, int part) => count < 10 ? 5.1 : count == 10 ? part == 3 ? 78.5 : 5.1 : 370;
-        await Case("RTX 2060", new((n, p, _) => Measured(n, p)), 16, 9, true);
+        // between 9.3 and 10.5 parts one is moved out, behind that all are
+        double Measured(double count, int part) => count <= 9.3 ? 5.1 : count <= 10.5 ? part == 3 ? 78.5 : 5.1 : 370;
+        await Case("RTX 2060", new((n, p, _) => Measured(n, p)), 16, 9.25, true);
         await Case("RTX 2060, less wanted", new((n, p, _) => Measured(n, p)), 9, 9, false);
         await Case("the first slow round is the full one", new((n, _, _) => n <= 7 ? 2.6 : 39), 24, 7, true);
+        await Case("a quarter that is slow itself", new((n, p, _) => n == 7.75 && p == 9 || n >= 8 && p == 7 ? 39 : 2.6), 24, 7.5, true);
         await Case("a fast card on a fast bus", new((n, p, _) => n > 40 && p == 0 ? 9 : 0.4), 64, 40, true);
-        await Case("a slow card", new((n, p, _) => n > 5 && p == n - 1 ? 40 : 6), 16, 5, true);
+        await Case("a slow card", new((n, p, _) => n > 5.75 && p == 2 ? 40 : 6), 16, 5.75, true);
         await Case("room for everything", new((_, _, _) => 5), 12, 12, false);
-        await Case("the device says no", new((_, _, _) => 5, refusesFrom: 5), 12, 4, true);
-        await Case("the device says no at once", new((_, _, _) => 5, refusesFrom: 1), 12, 0, true);
+        await Case("the device says no", new((_, _, _) => 5, room: 4.6), 12, 4.5, true);
+        await Case("the device says no at once", new((_, _, _) => 5, room: 0.9), 12, 0, true);
         await Case("one part wanted", new((_, _, _) => 5), 1, 1, false);
         await Case("the first reads are slow", new((_, _, read) => read < 3 ? 60 : 5), 8, 8, false);
         await Case("a pause now and then", new((_, _, read) => read % 37 == 36 ? 80 : 5), 8, 8, false);
-        await Case("a pause now and then, and full", new((n, p, read) => read % 37 == 36 ? 80 : Measured(n, p)), 16, 9, true);
+        await Case("a pause now and then, and full", new((n, p, read) => read % 37 == 36 ? 80 : Measured(n, p)), 16, 9.25, true);
+        // in bytes; and a need that ends within the part that did not fit as a whole, but within its first quarter, is met
+        const long Part = 512L << 20; var wanted = await DeviceRoom.MeasureAsync(new FakeParts((n, p, _) => Measured(n, p)), 16 * Part, Part); var met = await DeviceRoom.MeasureAsync(new FakeParts((n, p, _) => Measured(n, p)), 9 * Part + Part / 8, Part);
+        if (wanted.Bytes != 9 * Part + Part / 4 || !wanted.Full || met.Bytes != wanted.Bytes || met.Full) throw new Exception($"9.25 parts of {Part} bytes are there: {wanted} for 16, {met} for 9.125");
+        // what was moved out comes back slowly once, after the part too many is given back
+        bool wasFull = false; await Case("one is still on its way back", new((n, p, _) => { if (n >= 7) { wasFull = true; return p == 1 ? 39 : 2.6; } if (wasFull && p == 1) { wasFull = false; return 39; } return 2.6; }), 24, 6.75, true);
     });
 
     /// <summary>
@@ -64,10 +73,15 @@ public abstract partial class MLTestBase
                 }
                 if (at >= 0) parts.Part(1).SubView(at, 1).CopyFromCPU(new[] { 0 });
             }
+            // a quarter: the value at its end is found too
+            if (!await parts.AddAsync(quarter: true) || parts.Part(3).Length != Bytes / 16) throw new Exception($"a quarter of a part has {parts.Part(3).Length} values");
+            parts.Sink.MemSetToZero(); parts.Part(3).SubView(Bytes / 16 - 1, 1).CopyFromCPU(new[] { DeviceRoom.DeviceParts.Never }); await parts.ReadAsync(3);
+            if ((await parts.Sink.CopyToHostAsync<int>())[0] != DeviceRoom.DeviceParts.Never) throw new Exception("the last value of a quarter was not read");
+            long with = accelerator.AllocatedDeviceBytes; parts.Remove(); if (with - accelerator.AllocatedDeviceBytes != Bytes / 4) throw new Exception($"{with - accelerator.AllocatedDeviceBytes} bytes came back with a quarter of {Bytes}");
             await accelerator.SynchronizeAsync();
         }
         var found = await DeviceRoom.MeasureAsync(accelerator, 7 * (long)Bytes / 2, Bytes, default); await accelerator.SynchronizeAsync();
-        if (found.Bytes % Bytes != 0 || found.Bytes > 4 * Bytes || !found.Full && found.Bytes != 4 * Bytes) throw new Exception($"3.5 MB wanted: {found}");
+        if (found.Bytes % (Bytes / 4) != 0 || found.Bytes > 4 * Bytes || found.Full != (found.Bytes < 7 * (long)Bytes / 2)) throw new Exception($"3.5 MB wanted: {found}");
         if (accelerator.AllocatedDeviceBytes != before) throw new Exception($"{accelerator.AllocatedDeviceBytes - before} bytes were not given back");
         Console.WriteLine($"[DeviceRoom] {accelerator.AcceleratorType}: {found}");
     });
