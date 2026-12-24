@@ -1,6 +1,6 @@
 // Runs unit tests of the demo's /tests page in one browser on this PC and prints what they write to the console (largest errors, times): PMT shows only whether they pass. For comparing two browsers on the same card.
 //   TRACE=1: when a test does not end within 150 s, the calls to the browser's file system that never came back are listed, on the page and in the range readers' workers.
-//   LOCAL_ID=<BrowserStackLocal identifier>: Playwright's Firefox on a BrowserStack Mac instead. TIMES=<n>: all of them n times; FRESH=1: with the page loaded anew each time. A page that does not answer for 60 s is reported as such.
+//   LOCAL_ID=<BrowserStackLocal identifier>, or REMOTE=1 for a public page: Playwright's Firefox on a BrowserStack Mac instead. TIMES=<n>: all of them n times; FRESH=1: with the page loaded anew each time. A page that does not answer for 60 s is reported as such.
 //   URL=<address of the demo> node tools/browser-probes/tests_here.js firefox|chrome WebGPUTests.<test> [...]
 const pw = require(process.env.PW || 'L:/Projects/SpawnGen/tools/studio-browser-test/node_modules/playwright-core'), os = require('os'), fs = require('fs'), path = require('path'); const which = process.argv[2], tests = Array.from({ length: +(process.env.TIMES || 1) }, () => process.argv.slice(3)).flat();
 // what is still running of the file system's calls; in a worker it is told on request, by a message (one that does not answer is blocked in a synchronous call)
@@ -25,8 +25,8 @@ const dump = p => p.evaluate(async () => {
 });
 (async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tests-here-')); let failed = 0;
-  let remote = null; const D = 'L:/Projects/SpawnGen/tools/studio-browser-test'; if (process.env.LOCAL_ID) { const bs = require(D + '/browserstack');
-    const caps = { browser: 'playwright-firefox', browser_version: 'latest', os: 'OS X', os_version: 'Golden Gate', name: 'tests, one by one', build: 'ILGPU.ML Qwen4', 'browserstack.username': process.env.BROWSERSTACK_USERNAME, 'browserstack.accessKey': process.env.BROWSERSTACK_ACCESS_KEY, 'client.playwrightVersion': require(D + '/node_modules/playwright-core/package.json').version, 'browserstack.local': 'true', 'browserstack.localIdentifier': process.env.LOCAL_ID };
+  let remote = null; const D = 'L:/Projects/SpawnGen/tools/studio-browser-test'; if (process.env.LOCAL_ID || process.env.REMOTE) { const bs = require(D + '/browserstack');
+    const caps = { browser: 'playwright-firefox', browser_version: 'latest', os: 'OS X', os_version: 'Golden Gate', name: 'tests, one by one', build: 'ILGPU.ML Qwen4', 'browserstack.username': process.env.BROWSERSTACK_USERNAME, 'browserstack.accessKey': process.env.BROWSERSTACK_ACCESS_KEY, 'client.playwrightVersion': require(D + '/node_modules/playwright-core/package.json').version, ...(process.env.LOCAL_ID ? { 'browserstack.local': 'true', 'browserstack.localIdentifier': process.env.LOCAL_ID } : {}) };
     remote = await pw.firefox.connect(`wss://cdp.browserstack.com/playwright?caps=${encodeURIComponent(JSON.stringify(caps))}`, { timeout: 120000 }).catch(e => { console.log('FAIL ' + bs.mask(e.message).slice(0, 300)); process.exit(1); }); }
   const c = remote ? await remote.newContext() : which === 'firefox' ? await pw.firefox.launchPersistentContext(dir, { headless: false, firefoxUserPrefs: { 'dom.webgpu.enabled': true, 'gfx.webgpu.ignore-blocklist': true } })
     : await pw.chromium.launchPersistentContext(dir, { executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: false });

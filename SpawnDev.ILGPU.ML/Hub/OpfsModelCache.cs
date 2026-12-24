@@ -831,18 +831,32 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
             else if (name.EndsWith(PartsSuffix, StringComparison.Ordinal))
             {
                 string key = name[..^PartsSuffix.Length];
-                long size = await GetEntrySizeAsync(key).ConfigureAwait(false);
-                if (seen.Add(key)) result.Add((key, Math.Max(0, size)));
+                long size = Math.Max(0, await GetEntrySizeAsync(key).ConfigureAwait(false));
+                if (OPFSFileWriter.InWorker == true && handle is FileSystemDirectoryHandle parts) size += await UnfinishedBytesAsync(parts).ConfigureAwait(false);
+                if (seen.Add(key)) result.Add((key, size));
             }
         }
         return result;
     }
 
+    /// <summary>The bytes of parts that are being written through a worker, or were when a page ended: they use the disk, but are not part of the entry yet.</summary>
+    private static async Task<long> UnfinishedBytesAsync(FileSystemDirectoryHandle parts)
+    {
+        long sum = 0;
+        foreach (var entry in await parts.ValuesList().ConfigureAwait(false))
+        {
+            using var handle = entry;
+            if (handle is FileSystemFileHandle file && handle.Name.EndsWith(OPFSFileWriter.Ending, StringComparison.Ordinal)) try { sum += await file.GetSize().ConfigureAwait(false); } catch { /* finished or removed meanwhile */ }
+        }
+        return sum;
+    }
+
     /// <summary>
     /// Delete the swap files a session left behind when it ended while it wrote (a closed browser, a crash): Chrome keeps a
     /// <c>FileSystemWritableFileStream</c>'s bytes in <c>name.crswap</c> until close, and nothing removes the file of a writer that is gone. Before parts a
-    /// swap file held a whole interrupted download (MEASURED: 1.02 GB left beside a finished 13.4 GB model set). Only files older than
-    /// <see cref="OrphanSwapMinAge"/> go, so a write another tab is doing now keeps its swap file. Runs when the cache opens; returns the bytes freed.
+    /// swap file held a whole interrupted download (MEASURED: 1.02 GB left beside a finished 13.4 GB model set). The same goes for the unfinished part of
+    /// a writer that goes through a worker (<see cref="OPFSFileWriter.Ending"/>, Safari). Only files older than
+    /// <see cref="OrphanSwapMinAge"/> go, so a write another tab is doing now keeps its file. Runs when the cache opens; returns the bytes freed.
     /// </summary>
     public async Task<long> SweepOrphansAsync()
     {
@@ -861,7 +875,7 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
                 using var handle = entry;
                 if (handle is FileSystemFileHandle file)
                 {
-                    if (!handle.Name.EndsWith(SwapSuffix, StringComparison.Ordinal)) continue;
+                    if (!handle.Name.EndsWith(SwapSuffix, StringComparison.Ordinal) && !handle.Name.EndsWith(OPFSFileWriter.Ending, StringComparison.Ordinal)) continue;
                     try
                     {
                         long size, modified;
@@ -890,8 +904,8 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
         private readonly long _partBytes;
         private int _index;
         private long _length, _partFill;
-        private FileSystemFileHandle? _partHandle;
-        private FileSystemHandleWritableStream? _part;
+        // WORKAROUND inside the writer: Safari leaves a second copy of everything written with createWritable() on the disk (WebKit bug 337393), so it writes through a worker there. createWritable() everywhere else
+        private OPFSFileWriter? _part;
         private bool _closed;
 
         public PartedWriteStream(FileSystemDirectoryHandle dir, int nextIndex, long startOffset, long partBytes)
@@ -915,16 +929,15 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
                 cancellationToken.ThrowIfCancellationRequested();
                 if (_part == null)
                 {
-                    _partHandle = await _dir.GetFileHandle(PartName(_index), create: true).ConfigureAwait(false);
-                    _part = await FileSystemHandleWritableStream.Create(_partHandle, false, true).ConfigureAwait(false);
+                    _part = await OPFSFileWriter.Create(_dir, PartName(_index)).ConfigureAwait(false);
                     _partFill = 0;
                 }
                 long take = Math.Min(len - off, _partBytes - _partFill);
-                if (off == 0 && take == len) await _part.WriteAsync(data, cancellationToken).ConfigureAwait(false);
+                if (off == 0 && take == len) await _part.Write(data, _partFill).ConfigureAwait(false);
                 else
                 {
                     using var view = data.SubArray(off, off + take);     // a view on the same storage, nothing is copied
-                    await _part.WriteAsync(view, cancellationToken).ConfigureAwait(false);
+                    await _part.Write(view, _partFill).ConfigureAwait(false);
                 }
                 off += take; _partFill += take; _length += take;
                 if (_partFill >= _partBytes) await CommitPartAsync().ConfigureAwait(false);
@@ -934,11 +947,10 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
         /// <summary>Close the part being written: from here its bytes are on disk under the part's name and count as stored.</summary>
         private async Task CommitPartAsync()
         {
-            var part = _part; var handle = _partHandle;
+            var part = _part;
             if (part == null) return;
-            _part = null; _partHandle = null;
-            try { await part.CloseAsync().ConfigureAwait(false); }
-            finally { part.Dispose(); handle?.Dispose(); }
+            _part = null;
+            await part.CloseAsync().ConfigureAwait(false);      // a part of which a write has failed is given up here, with an error
             _index++;
         }
 

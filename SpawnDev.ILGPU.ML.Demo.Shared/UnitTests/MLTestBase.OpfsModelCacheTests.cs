@@ -1,3 +1,4 @@
+using SpawnDev.SpawnJS.Toolbox;
 using SpawnDev.ILGPU.ML.Hub;
 using SpawnDev.SpawnJS;
 using SpawnDev.SpawnJS.JSObjects;
@@ -631,6 +632,51 @@ public abstract partial class MLTestBase
     }
 
     /// <summary>
+    /// The store as Safari uses it: parts written through a worker, under another name until they are whole (OPFSFileWriter). The bytes, a cancelled download that keeps its last part, a page that ends in the middle of a part, and the sweep, which
+    /// removes what such a page left and never what another writer is writing.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task OpfsModelCache_ThroughAWorker_AsInSafari() => await RunTest(async accelerator =>
+    {
+        const int Part = 200_000, Size = 1_050_000; const string dirName = "ilgpu-ml-test-worker"; var js = RequireBrowserRuntime(); using var cache = new OpfsModelCache(js) { CacheDirectoryName = dirName, PartBytes = Part };
+        if (!await cache.IsAvailableAsync()) throw new UnsupportedTestException("OPFS unavailable in this context");
+        using var navigator = js.Get<Navigator>("navigator"); using var storage = navigator.Storage; using var root = await storage.GetDirectory(); using var dir = await root.GetDirectoryHandle(dirName);
+        async Task<List<string>> Names(string key) { var l = new List<string>(); using var parts = await dir.GetDirectoryHandle(key + ".parts"); foreach (var e in await parts.ValuesList()) { l.Add(e.Name); e.Dispose(); } l.Sort(StringComparer.Ordinal); return l; }
+        async Task Right(string key, string what)
+        {
+            await using var s = await cache.OpenCachedAsync(key) ?? throw new Exception($"{what}: not there"); if (s.Length != Size) throw new Exception($"{what}: {s.Length} bytes"); var b = new byte[Size]; s.Position = 0; await s.ReadExactlyAsync(b);
+            for (int i = 0; i < Size; i++) if (b[i] != PlaceStream.At(i)) throw new Exception($"{what}: byte {i} is wrong");
+            if ((await Names(key)).Any(n => n.EndsWith(OPFSFileWriter.Ending))) throw new Exception($"{what}: left behind {string.Join(",", await Names(key))}");
+        }
+        var was = OPFSFileWriter.InWorker; OPFSFileWriter.InWorker = true; Stream? live = null;
+        try
+        {
+            await cache.PutAsync("whole", new PlaceStream(Size)); if ((await Names("whole")).Count != 6) throw new Exception("parts: " + string.Join(",", await Names("whole"))); await Right("whole", "stored at once");
+
+            // a download that stops keeps all it wrote, its last part too, and goes on after it
+            await using (var w = await ((IResumableModelStore)cache).OpenWriteAsync("stopped", 0)) await w.WriteAsync(Piece(0, 450_000));
+            if (string.Join(",", await Names("stopped")) != "000000,000001,000002") throw new Exception("after stopping: " + string.Join(",", await Names("stopped")));
+            await using (var w = await ((IResumableModelStore)cache).OpenWriteAsync("stopped", 450_000)) await w.WriteAsync(Piece(450_000, Size - 450_000));
+            var sizes = await Names("stopped"); if (sizes.Any(n => n.EndsWith(OPFSFileWriter.Ending))) throw new Exception("after going on: " + string.Join(",", sizes));
+
+            // the page ends in the middle of the third part: two parts count, the third is there under another name, uses the disk, and is swept
+            var ended = await ((IResumableModelStore)cache).OpenWriteAsync("ended", 0); await ended.WriteAsync(Piece(0, 450_000)); OPFSFileWriter.EndWorker();
+            if (string.Join(",", await Names("ended")) != "000000,000001,000002" + OPFSFileWriter.Ending) throw new Exception("after the page ended: " + string.Join(",", await Names("ended")));
+            var listed = (await cache.ListCachedAsync()).Single(e => e.Key == "ended"); if (listed.SizeBytes != 450_000) throw new Exception($"the list says {listed.SizeBytes} bytes, the disk has 450,000");
+            // another tab writes meanwhile: its unfinished part is as new as can be, and stays, whatever the age asked for
+            live = await ((IResumableModelStore)cache).OpenWriteAsync("live", 0); await live.WriteAsync(Piece(0, 50_000));
+            var age = cache.OrphanSwapMinAge; long freed = await cache.SweepOrphansAsync(); if (freed != 0) throw new Exception($"{freed} bytes swept that were written a moment ago");
+            cache.OrphanSwapMinAge = TimeSpan.FromSeconds(-5); try { for (int tries = 0; freed == 0 && tries < 20; tries++) { freed = await cache.SweepOrphansAsync(); if (freed == 0) await Task.Delay(50); } } finally { cache.OrphanSwapMinAge = age; }
+            if (freed != 50_000) throw new Exception($"{freed} bytes swept, the ended page left 50,000"); if (string.Join(",", await Names("ended")) != "000000,000001") throw new Exception("after the sweep: " + string.Join(",", await Names("ended")));
+            if (string.Join(",", await Names("live")) != "000000" + OPFSFileWriter.Ending) throw new Exception("the sweep took what is being written: " + string.Join(",", await Names("live")));
+            await live.WriteAsync(Piece(50_000, 10_000)); await live.DisposeAsync(); if (string.Join(",", await Names("live")) != "000000") throw new Exception("after the sweep the writer could not end: " + string.Join(",", await Names("live")));
+            await using (var w = await ((IResumableModelStore)cache).OpenWriteAsync("ended", 2 * Part)) await w.WriteAsync(Piece(2 * Part, Size - 2 * Part)); if ((await Names("ended")).Count != 6) throw new Exception("after going on: " + string.Join(",", await Names("ended")));
+        }
+        finally { if (live != null) await live.DisposeAsync(); OPFSFileWriter.InWorker = was; await cache.ClearAllAsync(); }
+        static byte[] Piece(long at, int n) { var b = new byte[n]; for (int i = 0; i < n; i++) b[i] = PlaceStream.At(at + i); return b; }
+    });
+
+    /// <summary>
     /// A part that is larger than a part can be: Safari stored whole chunks where parts of them were written (SpawnJS before 3.0.20). An interrupted download would have gone on from the sum of such parts, and the model would have been wrong
     /// without a word. The entry ends before the first wrong part, and the download goes on from there.
     /// </summary>
@@ -879,7 +925,7 @@ public abstract partial class MLTestBase
 
     /// <summary>
     /// <see cref="OpfsModelCache.SweepOrphansAsync()"/> never costs a write that is in progress: a swap file younger than
-    /// <see cref="OpfsModelCache.OrphanSwapMinAge"/> is not touched, and when the age rule is switched off the writer still commits its bytes
+    /// <see cref="cache.OrphanSwapMinAge"/> is not touched, and when the age rule is switched off the writer still commits its bytes
     /// (MEASURED 2026-11-27: Chrome refuses to remove the swap file of a writer that is alive). Chrome only: other browsers keep no visible swap
     /// file, and the test skips there.
     /// The removal of a DEAD writer's swap file cannot be made to happen inside one page (the writer has to die with its browser):
