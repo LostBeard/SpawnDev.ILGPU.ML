@@ -92,15 +92,25 @@
         <div class="loading">
             <div class="spinner"></div>
             <p>@_status</p>
+            @if (_loaded?.Asks == true && _status.StartsWith("Downloading")) { <p class="fineprint">You can stop at any time. What is here already is kept, and the download goes on from there the next time.</p> }
             <button class="link" @onclick="CancelLoad">Cancel</button>
         </div>
     }
     else if (_state == LoadState.Error)
     {
         <div class="error">
-            <h2>Could not load the model</h2>
-            <pre>@_status</pre>
-            <button @onclick="BackToIdle">Back</button>
+            @if (_lost)
+            {
+                <h2>The graphics card stopped</h2>
+                <p>@LostText</p>
+                <div class="choices"><button class="primary" @onclick="LoadAgainAsync">@LoadAgainLabel</button><button class="link" @onclick="BackToIdle">Back</button></div>
+            }
+            else
+            {
+                <h2>Could not load the model</h2>
+                <pre>@_status</pre>
+                <button @onclick="BackToIdle">Back</button>
+            }
         </div>
     }
     else // Ready
@@ -127,7 +137,7 @@
                 }
                 @if (_busy)
                 {
-                    <div class="msg assistant"><div class="who">Assistant</div><div class="text typing">@_streaming<span class="caret">▋</span></div></div>
+                    <div class="msg assistant"><div class="who">Assistant</div><div class="text typing">@(_streaming.Length > 0 || !_long ? _streaming : "Reading the conversation. A long text takes a while, up to a minute or two… ")<span class="caret">▋</span></div></div>
                 }
             </div>
 
@@ -141,7 +151,14 @@
                     @if (_reading != null) { <span class="reading">@_reading</span> }
                 </div>
             }
-            @if (_warming != null && !_busy) { <p class="fineprint">Getting ready for the first answer. You can already type and send.</p> }
+            @if (_lost)
+            {
+                <div class="lost" role="alert">
+                    <p>@LostText Your conversation is still here@(_messages.Any(m => m.Pictures.Count > 0) ? ", its pictures have to be added again" : "").</p>
+                    <button class="primary" @onclick="LoadAgainAsync" disabled="@_busy">@LoadAgainLabel</button>
+                </div>
+            }
+            @if (_warming != null && !_busy && !_lost) { <p class="fineprint">Getting ready for the first answer. You can already type and send.</p> }
             <div class="composer">
                 @if (_pipeline?.Vision != null)
                 {
@@ -150,14 +167,14 @@
                     </label>
                 }
                 <textarea @bind="_input" @bind:event="oninput" @onkeydown="OnKeyDown"
-                          placeholder="@(_pipeline?.Vision != null ? "Ask about a picture, or just send a message…" : "Send a message…")" disabled="@_busy" rows="1"></textarea>
+                          placeholder="@(_pipeline?.Vision != null ? "Ask about a picture, or just send a message…" : "Send a message…")" disabled="@(_busy || _lost)" rows="1"></textarea>
                 @if (_busy)
                 {
                     <button class="primary stop" @onclick="CancelGeneration">Stop</button>
                 }
                 else
                 {
-                    <button class="primary" @onclick="SendAsync" disabled="@(string.IsNullOrWhiteSpace(_input) || _reading != null)">Send</button>
+                    <button class="primary" @onclick="SendAsync" disabled="@(string.IsNullOrWhiteSpace(_input) || _reading != null || _lost)">Send</button>
                 }
             </div>
         </div>
@@ -236,7 +253,7 @@
     readonly List<ChatMessage> _messages = new();
 
     string _input = "";
-    bool _busy, _greedy;
+    bool _busy, _greedy, _long;
     string _streaming = "";
     System.Threading.CancellationTokenSource? _genCts;
 
@@ -270,6 +287,7 @@
 
     async Task<bool> StartGpuAsync()
     {
+        if (_lost) await CloseDeviceAsync();
         if (_accelerator != null) return true;
         var builder = MLContext.Create();
         await builder.AllAcceleratorsAsync();
@@ -281,12 +299,46 @@
         if (_accelerator == null) { Fail(_backend.Error ?? "No backend works in this browser."); await InvokeAsync(StateHasChanged); return false; }
         _acceleratorName = $"{_accelerator.Name} ({backend})" + (_backend.Notice != null ? " - " + _backend.Notice : "");
         JS.Log($"[AiChat] accelerator: {_acceleratorName}");
+        if (_accelerator is SpawnDev.ILGPU.WebGPU.WebGPUAccelerator web) web.DeviceLost += OnDeviceLost;
         return true;
+    }
+
+    // The device is gone: its memory ran out, the driver restarted, or the browser's GPU process ended. What was on it is lost, the conversation's text is not. It is loaded again on a new device, a mixture of experts with less
+    // memory for its experts.
+    bool _lost; ModelOption? _loaded; long _poolMB;
+    const string LostText = "The browser lost the graphics card. That happens when its memory runs out or its driver restarts.";
+    long? LessMB => _loaded?.Arch == "qwen4exp" || _poolMB > 0 || _loaded?.ExpertMB != null ? Math.Max(1000, (_poolMB > 0 ? _poolMB : _loaded?.ExpertMB ?? 6000) * 3 / 4) : null;
+    string LoadAgainLabel => LessMB != null ? "Load it again with less graphics memory" : "Load it again";
+
+    bool DeviceGone => _lost || _accelerator is SpawnDev.ILGPU.WebGPU.WebGPUAccelerator { IsDeviceLost: true };
+
+    void OnDeviceLost(string reason, string message)
+    {
+        JS.LogError($"[AiChat] device lost: {reason} {message}");
+        InvokeAsync(() => { _lost = true; _genCts?.Cancel(); _warmCts?.Cancel(); if (_state == LoadState.Loading) _loadCts?.Cancel(); StateHasChanged(); });
+    }
+
+    async Task LoadAgainAsync()
+    {
+        if (_loaded is not { } model || _busy) return;
+        var kept = _messages.Select(m => new ChatMessage { Role = m.Role, Content = m.Content }).ToList(); string typed = _input; var less = LessMB;
+        if (kept.Count > 0 && kept[^1].Role == "user") { typed = kept[^1].Content; kept.RemoveAt(kept.Count - 1); }      // it got no answer: back into the box
+        await CloseDeviceAsync(); await LoadModelAsync(less is { } mb ? model with { ExpertMB = mb } : model);
+        if (_state == LoadState.Ready) { _messages.AddRange(kept); _input = typed; StateHasChanged(); await ScrollToBottom(); }
+    }
+
+    async Task CloseDeviceAsync()
+    {
+        if (_accelerator is SpawnDev.ILGPU.WebGPU.WebGPUAccelerator web) web.DeviceLost -= OnDeviceLost;
+        try { await EndWarmUpAsync(); } catch { }
+        foreach (var close in new Action[] { Forget, () => _pipeline?.Dispose(), () => _openModel?.Dispose(), () => _accelerator?.Dispose(), () => _context?.Dispose() })
+            try { close(); } catch (Exception ex) { JS.Log($"[AiChat] closing the lost device: {ex.Message}"); }
+        _pipeline = null; _openModel = null; _accelerator = null; _context = null; _lost = false;
     }
 
     async Task LoadModelAsync(ModelOption model)
     {
-        _state = LoadState.Loading;
+        _state = LoadState.Loading; _loaded = model; _poolMB = 0;
         _modelLabel = model.Label;
         _status = "Starting the GPU…";
         _loadCts = new System.Threading.CancellationTokenSource();
@@ -305,10 +357,11 @@
             // no such trap: a range request fetches only what is read, so there is nothing to opt out of.
             // Per-call progress, NOT source.OnProgress: the source is a shared singleton, so the event also
             // fires for downloads other pages started, and a handler on it would outlive this page.
+            var left = new TimeLeft();
             var download = new Progress<SpawnDev.ILGPU.ML.Hub.ModelDownloadProgress>(p =>
             {
-                _status = p.Fraction is { } f
-                    ? $"Downloading {model.Label} ({model.Size}) — {f:P0}"
+                _status = p.BytesReceived == p.TotalBytes ? $"Opening {model.Label}…" : p.Fraction is { } f
+                    ? $"Downloading {model.Label} — {f:P0}{left.After(p)}"
                     : $"Downloading {model.Label} ({model.Size}) — {p.BytesReceived / 1048576} MiB";
                 InvokeAsync(StateHasChanged);
             });
@@ -344,17 +397,32 @@
                 await SpawnDev.ILGPU.ML.Demo.Shared.ForcedTokensCheck.RunAsync(_pipeline.Session, await Http.GetStringAsync($"{JS.Get<string>("location.origin")}/models/{owner}/{name}/resolve/main/{reference}"), line => JS.Log("[AiChat-Check] " + line));
             }
             _state = LoadState.Ready;
-            _status = "";
+            _status = ""; _poolMB = (_pipeline.ExpertMemoryBytes ?? 0) >> 20;
             JS.Log($"[AiChat] ready: {model.Label} arch={_arch} format={_chatFormat} engine={_engine}{(_pipeline.EngineReason.Length > 0 ? " (" + _pipeline.EngineReason + ")" : "")}");
             if (SpawnDev.ILGPU.ML.Kernels.ExpertRouting.EnabledOn(_accelerator) && address["warm"] != "0") { _warming = WarmUpAsync(); _ = _warming.ContinueWith(_ => InvokeAsync(() => { if (!_busy) _warming = null; StateHasChanged(); })); }
         }
-        catch (OperationCanceledException) { BackToIdle(); }
+        catch (OperationCanceledException) { if (DeviceGone) { _lost = true; Fail(""); } else BackToIdle(); }
         catch (Exception ex)
         {
             JS.LogError($"[AiChat] load failed: {ex.GetType().Name}: {ex.Message}");
+            for (int i = 0; i < 20 && !DeviceGone; i++) await Task.Delay(50);
+            if (DeviceGone) _lost = true;
             Fail($"{ex.GetType().Name}: {ex.Message}");
         }
         await InvokeAsync(StateHasChanged);
+    }
+
+    /// <summary>How far a large download is and how long it will still take, from the speed of the last half minute; nothing for a small one, or while the speed is not known.</summary>
+    sealed class TimeLeft
+    {
+        readonly Queue<(double At, long Bytes)> _seen = new(); readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
+        public string After(SpawnDev.ILGPU.ML.Hub.ModelDownloadProgress p)
+        {
+            if (p.TotalBytes < 1_000_000_000) return "";
+            double now = _clock.Elapsed.TotalSeconds; if (_seen.Count == 0 || now - _seen.Last().At >= 0.5) _seen.Enqueue((now, p.BytesReceived)); while (_seen.Count > 2 && now - _seen.Peek().At > 30) _seen.Dequeue();
+            var (at, bytes) = _seen.Peek(); string of = $", {BrowserModelFit.Gb(p.BytesReceived)} of {BrowserModelFit.Gb(p.TotalBytes)}"; double speed = now - at > 5 ? (p.BytesReceived - bytes) / (now - at) : 0; if (speed < 1000) return of;
+            double minutes = (p.TotalBytes - p.BytesReceived) / speed / 60; return of + (minutes < 1.5 ? ", about a minute left" : minutes < 90 ? $", about {minutes:F0} minutes left" : $", about {minutes / 60:F0} hours left");
+        }
     }
 
     static string Humanize(string stage) => stage switch
@@ -439,14 +507,14 @@
     async Task WarmUpAsync()
     {
         var clock = System.Diagnostics.Stopwatch.StartNew(); bool whole = false; _warmCts = new System.Threading.CancellationTokenSource();
-        try { await _pipeline!.WarmUpAsync(Settings(), ct: _warmCts.Token); whole = !_warmCts.IsCancellationRequested; } catch (Exception ex) { JS.LogError($"[AiChat] warm-up: {ex.Message}"); }
+        try { await _pipeline!.WarmUpAsync(Settings(), ct: _warmCts.Token, popularExperts: System.Web.HttpUtility.ParseQueryString(JS.Get<string>("location.search") ?? "")["list"] != "0"); whole = !_warmCts.IsCancellationRequested; } catch (Exception ex) { JS.LogError($"[AiChat] warm-up: {ex.Message}"); }
         JS.Log($"[AiChat] warm-up {(whole ? "done" : "stopped")} after {clock.Elapsed.TotalSeconds:F1} s{(_pipeline?.Generator.RecordingMs is { } r ? $", the recording {r.All / 1000:F1} s of it" : "")}");
     }
     async Task EndWarmUpAsync() { if (_warming is not { } w) return; _warmCts?.Cancel(); await w; _warming = null; }
 
     async Task SendAsync()
     {
-        if (_busy || _pipeline == null || _reading != null || string.IsNullOrWhiteSpace(_input)) return;
+        if (_busy || _lost || _pipeline == null || _reading != null || string.IsNullOrWhiteSpace(_input)) return;
         var text = _input.Trim();
         _input = "";
         _messages.Add(new ChatMessage { Role = "user", Content = text, Pictures = _attached.ToList() }); _attached.Clear();
@@ -455,6 +523,7 @@
         await ScrollToBottom(); await EndWarmUpAsync();
 
         var convo = _messages.Select(m => (m.Role, m.Content)).ToList();
+        _long = _pipeline.ExpertMisses != null && text.Length > 6000; if (_long) StateHasChanged();      // measured: 4,500 tokens in 58 s, an RTX 2060 with 12 GB
         var pictures = _messages.Select(m => m.Pictures.Count == 0 ? null : (IReadOnlyList<EncodedPicture>)m.Pictures.Select(p => p.Encoded).ToArray()).ToList();
         _genCts = new System.Threading.CancellationTokenSource();
         try
@@ -470,13 +539,13 @@
             var renderClock = System.Diagnostics.Stopwatch.StartNew();
             var scrollClock = System.Diagnostics.Stopwatch.StartNew();
             var tokStamps = new List<double>();   // perf telemetry (JS console) - negligible cost
-            var stopStamps = new List<long>(); long stopsBefore = _pipeline.ExpertStops?.Stops ?? 0; double? recordedBefore = _pipeline.Generator.RecordingMs?.All;
+            var stopStamps = new List<long>(); long stopsBefore = _pipeline.ExpertStops?.Stops ?? 0, missesBefore = _pipeline.ExpertMisses ?? 0, missesAtFirst = 0; double? recordedBefore = _pipeline.Generator.RecordingMs?.All;
             var genClock = System.Diagnostics.Stopwatch.StartNew();
             string answer = await _pipeline.GenerateAsync(convo,
                 config: Settings(),
                 onToken: (_, soFar) =>
                 {
-                    tokStamps.Add(genClock.Elapsed.TotalMilliseconds); stopStamps.Add(_pipeline.ExpertStops?.Stops ?? 0);
+                    tokStamps.Add(genClock.Elapsed.TotalMilliseconds); stopStamps.Add(_pipeline.ExpertStops?.Stops ?? 0); if (tokStamps.Count == 1) missesAtFirst = _pipeline.ExpertMisses ?? 0;
                     _streaming = soFar;
                     if (renderClock.ElapsedMilliseconds >= 250)
                     {
@@ -514,7 +583,7 @@
                     foreach (var (from, to) in new[] { (1, 10), (10, 25), (25, 50), (50, 100), (100, 200) })
                         if (tokStamps.Count > from) { int last = Math.Min(to, tokStamps.Count - 1), n = last - from + 1; if (n > 0) parts.Add($"tokens {from}-{last}: {(tokStamps[last] - tokStamps[from - 1]) / n:F0} ms, {(stopStamps[last] - (from == 1 ? stopsBefore : stopStamps[from - 1])) / (double)n:F1} stops"); }
                     var made = _pipeline.Generator.RecordingMs; bool now = made is { } m && m.All != recordedBefore;
-                    JS.Log($"[AiChat-Perf] {string.Join("; ", parts)}{(now ? $"; the recording took {made!.Value.All:F0} ms, {made.Value.Twins:F0} of them the stoppable programs" : "; no recording")}");
+                    JS.Log($"[AiChat-Perf] first word: {missesAtFirst - missesBefore} experts missing; {string.Join("; ", parts)}{(now ? $"; the recording took {made!.Value.All:F0} ms, {made.Value.Twins:F0} of them the stoppable programs" : "; no recording")}");
                 }
             }
             // On Stop, the generator returns the partial text (StopReason.Cancelled) — keep what was generated.
@@ -530,7 +599,10 @@
         catch (Exception ex)
         {
             JS.LogError($"[AiChat] generate failed: {ex.Message}");
-            _messages.Add(new ChatMessage { Role = "assistant", Content = $"[error: {ex.Message}]" });
+            for (int i = 0; i < 20 && !DeviceGone; i++) await Task.Delay(50);      // the browser reports a lost device a moment after what was waiting for it has failed
+            // what was written so far stays, and the page says what happened
+            if (DeviceGone) { _lost = true; if (_streaming.Trim().Length > 0) _messages.Add(new ChatMessage { Role = "assistant", Content = _streaming.Trim() + " […stopped]" }); }
+            else _messages.Add(new ChatMessage { Role = "assistant", Content = $"[error: {ex.Message}]" });
         }
         finally
         {

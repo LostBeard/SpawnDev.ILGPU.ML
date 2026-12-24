@@ -3,7 +3,10 @@
 TJ, 2026-12-23: Qwen4 can go on public pages, likely in other demos too (SpawnDev.AI), and in BrainSpawn in the browser and on the desktop. "Be up front about the resources it needs/uses but make it easy to use (and remove)." Some
 visitors have Strix Halo or NVIDIA Spark machines. It is like any other large model.
 
-State: the full UD-Q2_K_XL runs in Chrome on an RTX 2060 with the pool size and the router set by hand in the page's address (qwen4-browser-2026-12-23.md).
+It is BrainSpawn's flagship for now (TJ, the same day). There a small device in a hive lets a desktop do the work, so the desktop's speed and memory count as much as the browser's.
+
+State, 19:20: points 1, 2, 4, 5, 8 and 9 are in the code and tested (CUDA, OpenCL, Chrome); 7 in part (the page says that it is getting ready). In the library: `ModelNeeds` (from a model's header alone), `HubModelSource.GetFitAsync`,
+`GetStoredAsync` and `RemoveGgufAsync`, `DeviceRoom`, `ExpertRouting` on by default with WebGPU, `GgufTextGenerationPipeline.WarmUpAsync`. The AI Chat page has Qwen4 in its list. Not deployed. Open: 3, 6, 10 in part, and what is not known yet.
 
 ## Before the click: what it needs
 
@@ -35,7 +38,9 @@ State: the full UD-Q2_K_XL runs in Chrome on an RTX 2060 with the pool size and 
 
 - Cards with 8 GB, AMD, Intel, Apple. An 8 GB card has room for a pool of about 3 GB: 22 stops a token (simulated and counted on CUDA, not run in a browser).
 - Firefox and Safari: their OPFS handles lock files (SpawnJS 3.0.18 handles that, tested in Chrome only).
-- A long chat on 12 GB beside a pool of 7,000 MB.
+- A long chat on 12 GB beside a pool of 7,000 MB: a prompt of more than 4,000 tokens at 7,500 and 6,500 MB is next.
+- Where 27.7 GB come from: models.spawndev.com when it mirrors the repo, else Hugging Face. Many visitors at 27.7 GB each are a question of traffic for the mirror.
+- Host memory on the desktop: a pool there keeps all experts in host memory too (12.7 GB for UD-Q2_K_XL, page-locked). A desktop with 16 GB needs them to stay in the file, as in a browser (`ExpertStore.StayInFile`), not measured there.
 
 ## Pool sizes in Chrome on the RTX 2060 (Lore, 2026-12-23)
 

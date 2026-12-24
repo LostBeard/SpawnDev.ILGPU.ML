@@ -182,3 +182,33 @@ The card: 10.55 GB at most. One stop, medians over whole answers (this replaces 
 
 Guess round (Tuvok's idea: run on once without the missing expert, read all that the later blocks name; counted on CUDA, `_DevComms/2026-12-23-router-scripts/lore/guess-*.txt`): 6,500 MB, C#: 5.8 stops a token, 0.6 left; 7,000 MB, prose: 8.7, 1.4
 left; 3,000 MB, C#: 21.8, 6.0 left. The missing expert has to be left out: with another one in its place 3 % are guessed instead of 88. It does not pay on this card at 7,000 MB, perhaps on small ones: not built.
+
+### The pool's size (18:40 to 19:02, the same PC, greedy, after a warm-up; every run gave the same two answers letter for letter)
+
+| pool | second answer, 209 tokens | stops a token, tokens 100-200 | first answer, 135 tokens | card at most |
+|---|---|---|---|---|
+| 6,000 MB | 131.7 ms a token | 6.4 | 179.3 ms | 9.65 GB |
+| 6,500 MB | 119.1 | 5.4 | 172.4 | 10.15 |
+| automatic (6,567) | 122.6 | 5.3 | 174.7 | 10.35, while measuring |
+| 7,000 MB | 105.9 and 111.9 | 4.1 and 4.6 | 170.7 and 168.4 | 10.65 |
+| 7,500 MB | 100.0 | 3.7 | 175.1, many reads from the disk | 11.15 |
+
+`[DeviceRoom] 15788 MB needed, 9728 MB there` in 2.3 s. The warm-up (kernels, the recording, 16 tokens) takes 20 s and brings the first word from 30.1 to 2.5 s.
+
+A build between two runs empties Windows' file cache: a read then takes 6.4 to 7 ms instead of 1.1, the first answer 250 ms a token instead of 170, the warm-up 47 s instead of 20. That is what a visitor sees the next day.
+
+### The start with popular experts, long prompts (19:20 to 19:55, the same PC)
+
+The warm-up fills the pool with the experts that most texts use (`ExpertPopularity`, Tuvok): 3,440 experts in 6.5 s from Windows' cache, 15 to 28 s from the disk. The automatic size is 6,950 MB now (`[DeviceRoom] 10112 MB there`, three starts).
+
+| first answer, 6,950 MB | missing at the first word | first word | tokens 10-25 | 25-50 | 50-100 | on average |
+|---|---|---|---|---|---|---|
+| no list | 684 experts | 2.6 s | 274 ms, 17.2 stops | 214, 13.0 | 148, 7.8 | 172 ms a token |
+| a list made from seven plain texts | 1,357 | 3.8 s | 198, 11.7 | 158, 8.5 | 135, 6.5 | 142 |
+
+A missing expert more at the first word costs 1.5 ms. The list does not know the chat's format; a list made from conversations follows. Waiting 10 s after the filling changes nothing.
+
+A prompt of 17,000 characters (about 4,500 tokens), context 8,192: 59.1 s to the first word with a pool of 7,500 MB, 58.0 s with 6,500. The answer behind it is as fast as in a short chat (111 and 130 ms for tokens 100-200). The step is
+recorded a second time there, 2.4 to 2.7 s, because the sparse attention begins to choose. The card: 11.75 GB at 7,500, 10.76 at 6,500.
+
+On the desktop (CUDA, a pool of 7,000 MB) the same model writes 700 tokens in 25 to 26 s once the pool is warm, 27 to 28 a second.

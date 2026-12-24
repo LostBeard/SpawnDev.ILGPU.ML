@@ -47,7 +47,14 @@ if (!profile) { console.log('usage: see the top of this file'); process.exit(2);
     if (await page.locator('.error').count()) throw new Error('load: ' + (await page.locator('.error').innerText()).slice(0, 500));
     console.log(`${s()} LOADED in ${((Date.now() - loading) / 1000).toFixed(1)} s, ${card()}; ${(await page.locator('.model-tag').innerText()).replace(/\s+/g, ' ').slice(0, 160)}`);
     if (process.env.WARM) for (let i = 0; i < 1200 && !warmed; i++) await page.waitForTimeout(250);      // WARM=1: as a visitor who types for a while; without it the question comes at once and stops the warm-up
+    if (process.env.WAIT) await page.waitForTimeout(1000 * +process.env.WAIT);      // WAIT=seconds: more time between the warm-up and the first question
     for (let i = 0; i < questions.length; i++) {
+      if (process.env.LOSE && i === 1) {      // LOSE=1: Chrome's GPU process is crashed while the second question is answered; the page must say so, keep the text, and answer the same question after loading again
+        await page.locator('.composer textarea').fill(questions[i]); await page.locator('.composer button.primary').click(); await page.waitForTimeout(8000); await (await ctx.newCDPSession(page)).send('Browser.crashGpuProcess'); const gone = Date.now();
+        await page.locator('.lost button').waitFor({ timeout: 60000 }); console.log(`${s()} after ${((Date.now() - gone) / 1000).toFixed(1)} s: ${(await page.locator('.lost').innerText()).replace(/\s+/g, ' ')}`); if (process.env.ASKED) await page.screenshot({ path: process.env.ASKED.replace('.png', '-lost.png') });
+        const before = await page.locator('.transcript .msg').count(); await page.locator('.lost button:not([disabled])').click({ timeout: 60000 }); await page.locator('.composer textarea:not([disabled])').waitFor({ timeout: 300000 });
+        const after = await page.locator('.transcript .msg').count(), typed = await page.locator('.composer textarea').inputValue(); console.log(`${s()} loaded again, ${card()}: ${before} messages before, ${after} after, in the box: ${JSON.stringify(typed.slice(0, 80))}`); if (after < 2) fail('the conversation is gone'); continue;
+      }
       const c0 = await counted(); const t = Date.now(); await page.locator('.composer textarea').fill(questions[i]); await page.locator('.composer button.primary').click(); await page.locator('.transcript .msg.assistant').nth(i).waitFor({ timeout: 60000 });
       await page.locator('.composer button.primary:not(.stop)').waitFor({ timeout: 60000 * (+process.env.TURNS_MAX_MIN || 30) }); const a = await page.locator('.transcript .msg.assistant .text').nth(i).innerText();
       console.log(`${s()} answer ${i + 1} after ${((Date.now() - t) / 1000).toFixed(1)} s, ${card()}: ${JSON.stringify(a.slice(0, 400))}`); if (!a.trim()) fail(`answer ${i + 1} is empty`); await page.waitForTimeout(500);

@@ -100,13 +100,14 @@ public abstract partial class MLTestBase
     public async Task ModelNeeds_OfAMixtureOfExperts_MatchTheLoadedModel() => await RunTest(async accelerator =>
     {
         RequireAtomicsAndScatter(accelerator); var bytes = await GetHttpClient()!.GetByteArrayAsync("test-models/qwen4exp-wide.gguf"); using var file = new MemoryStream(bytes);
-        var needs = ModelNeeds.Of(await GGUFParser.ParseHeaderAsync(file), bytes.Length, 128); if (needs.FileBytes != bytes.Length || !needs.CanRunInPart || needs.Architecture != "qwen4exp" || needs.ContextTokens != 128) throw new Exception($"{needs}");
+        var header = await GGUFParser.ParseHeaderAsync(file); var needs = ModelNeeds.Of(header, bytes.Length, 128); if (needs.FileBytes != bytes.Length || !needs.CanRunInPart || needs.Architecture != "qwen4exp" || needs.ContextTokens != 128) throw new Exception($"{needs}");
         using var _simt = PinSimtGemm();
         file.Position = 0; using (var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, file, expertCacheBytes: 1 << 28))
         {
             var pool = session.Experts!; long all = (long)pool.SlotBytes * pool.Slots;      // every expert has a slot; a slot is rounded up
             if (pool.Slots != pool.Blocks * pool.Experts) throw new Exception($"{pool.Slots} slots"); if (needs.ExpertBytes > all || needs.ExpertBytes < all * 0.95) throw new Exception($"experts of {needs.ExpertBytes} bytes, the pool has {all}");
         }
+        long inUse = header.GetMetadataInt("qwen4exp.expert_used_count"), of = header.GetMetadataInt("qwen4exp.expert_count"); if (inUse < 1 || inUse >= of || needs.FewestExpertBytes != needs.ExpertBytes / of * inUse) throw new Exception($"{inUse} of {of} experts a token: at least {needs.FewestExpertBytes} of {needs.ExpertBytes} bytes");
         if (needs.ExpertShare(needs.DeviceBytes) != 1 || needs.ExpertShare(needs.LeastDeviceBytes - 1) != 0) throw new Exception("the ends of the share");
         double half = needs.ExpertShare(needs.DeviceBytes - needs.ExpertBytes / 2); if (Math.Abs(half - 0.5) > 1e-3) throw new Exception($"half of the experts: {half}");
         double least = needs.ExpertShare(needs.LeastDeviceBytes), used = (double)needs.FewestExpertBytes / needs.ExpertBytes; if (Math.Abs(least - used) > 1e-6 || used is <= 0 or > 1) throw new Exception($"the least: {least}, {used}");

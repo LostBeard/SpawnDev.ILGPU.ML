@@ -193,3 +193,5 @@ button.link:disabled { color: #9aa6b4; cursor: default; }
 .choices { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem 1.1rem; }
 .choices .remove { margin-left: auto; }
 @media (max-width: 520px) { .needs { grid-template-columns: 1fr; gap: .1rem; } .needs dd { margin-bottom: .5rem; } .choices .remove { margin-left: 0; } }
+.lost { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1rem; margin: .6rem 0; padding: .8rem 1rem; border: 1px solid #b7791f; border-radius: 10px; background: rgba(183,121,31,.12); }
+.lost p { flex: 1 1 18rem; margin: 0; color: #f0d9a8; font-size: .9rem; line-height: 1.5; }
