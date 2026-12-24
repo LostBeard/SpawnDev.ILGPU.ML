@@ -337,3 +337,12 @@ Qwen4's tests: 53 passed, 0 failed, 3 skipped (kernels, the small model, drafts,
 It needed SpawnDev.AsyncFileSystem 2.3.1. The browser refuses the page its file system there (`navigator.storage.getDirectory()`: "The operation failed for an unknown transient reason"), and `AsyncFSFileSystemDirectoryHandle` 2.3.0, registered in
 Program.cs as a background service, let that end the program: no page of the demo started. The same in Chrome when a script refuses the file system. With 2.3.1 all 30 pages come up so (`tools/drive-demo-no-storage.js`), and the AI Chat page says that a
 model has to be stored and that a private window may be the reason.
+
+### Safari itself (27 on a Mac, 26 on an iPhone 17 and an iPad Pro, BrowserStack, 2026-12-24; the live page of 12-21)
+
+`node tools/bs-safari-tests.js WebGPUTests.<test> ...` runs named tests of a deployed page there, over WebDriver. A page from this PC does not work: Safari stops at the test certificate.
+
+- The page starts, with WebGPU (44 storage buffers a stage, no subgroups), storage (82 GB on the Mac, 41 on the others), and no shared memory (GitHub Pages: not isolated there).
+- **A model of more than one 128 MB part cannot be opened after its download.** Safari's `FileSystemWritableFileStream.write` stores the whole buffer under a view, and the store writes parts of chunks at the borders of its parts. 5 of 13 storage tests
+  fail; with a script in the page that copies such parts 12 pass, and the 13th expected Safari to make a deleted folder anew when it is only listed (changed). Fixed in SpawnJS (branch lore/safari-partial-writes, for 3.0.20).
+- Open: Qwen4's own tests there (the live page does not have them yet), and the storage tests with the fix, both as soon as the next version is live. And whether the full model runs: the page is not isolated, so its experts come without shared memory.

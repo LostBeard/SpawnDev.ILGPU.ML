@@ -660,7 +660,9 @@ public abstract partial class MLTestBase
             await root.RemoveEntry(dirName, recursive: true);
             try { await operation(); }
             catch (Exception ex) { throw new Exception($"{what} after the storage was cleared: {ex.Message}", ex); }
-            using var again = await root.GetDirectoryHandle(dirName);   // throws when the operation did not recreate it
+            // and the cache stores again. Not "its folder is there again": Safari lists a folder that is gone as an empty one, so a listing alone has no reason to make it anew
+            await cache.PutAsync(key + ".after", new MemoryStream(payload));
+            if (!await cache.IsCompleteAsync(key + ".after")) throw new Exception($"{what} after the storage was cleared: nothing can be stored any more");
         }
         try
         {
