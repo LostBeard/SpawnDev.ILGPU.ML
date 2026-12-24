@@ -539,13 +539,13 @@
             var renderClock = System.Diagnostics.Stopwatch.StartNew();
             var scrollClock = System.Diagnostics.Stopwatch.StartNew();
             var tokStamps = new List<double>();   // perf telemetry (JS console) - negligible cost
-            var stopStamps = new List<long>(); long stopsBefore = _pipeline.ExpertStops?.Stops ?? 0, missesBefore = _pipeline.ExpertMisses ?? 0, missesAtFirst = 0; double? recordedBefore = _pipeline.Generator.RecordingMs?.All;
+            var stopStamps = new List<long>(); long stopsBefore = _pipeline.ExpertStops?.Stops ?? 0, missesBefore = _pipeline.ExpertMisses ?? 0, missesAtFirst = 0; var searchesBefore = _pipeline.ExpertSearches ?? default; var searchesAtFirst = searchesBefore; double? recordedBefore = _pipeline.Generator.RecordingMs?.All;
             var genClock = System.Diagnostics.Stopwatch.StartNew();
             string answer = await _pipeline.GenerateAsync(convo,
                 config: Settings(),
                 onToken: (_, soFar) =>
                 {
-                    tokStamps.Add(genClock.Elapsed.TotalMilliseconds); stopStamps.Add(_pipeline.ExpertStops?.Stops ?? 0); if (tokStamps.Count == 1) missesAtFirst = _pipeline.ExpertMisses ?? 0;
+                    tokStamps.Add(genClock.Elapsed.TotalMilliseconds); stopStamps.Add(_pipeline.ExpertStops?.Stops ?? 0); if (tokStamps.Count == 1) { missesAtFirst = _pipeline.ExpertMisses ?? 0; searchesAtFirst = _pipeline.ExpertSearches ?? default; }
                     _streaming = soFar;
                     if (renderClock.ElapsedMilliseconds >= 250)
                     {
@@ -583,7 +583,8 @@
                     foreach (var (from, to) in new[] { (1, 10), (10, 25), (25, 50), (50, 100), (100, 200) })
                         if (tokStamps.Count > from) { int last = Math.Min(to, tokStamps.Count - 1), n = last - from + 1; if (n > 0) parts.Add($"tokens {from}-{last}: {(tokStamps[last] - tokStamps[from - 1]) / n:F0} ms, {(stopStamps[last] - (from == 1 ? stopsBefore : stopStamps[from - 1])) / (double)n:F1} stops"); }
                     var made = _pipeline.Generator.RecordingMs; bool now = made is { } m && m.All != recordedBefore;
-                    JS.Log($"[AiChat-Perf] first word: {missesAtFirst - missesBefore} experts missing; {string.Join("; ", parts)}{(now ? $"; the recording took {made!.Value.All:F0} ms, {made.Value.Twins:F0} of them the stoppable programs" : "; no recording")}");
+                    var searches = _pipeline.ExpertSearches ?? default;
+                    JS.Log($"[AiChat-Perf] first word: {missesAtFirst - missesBefore} experts missing, {searchesAtFirst.Count - searchesBefore.Count} searches for a slot in {searchesAtFirst.Ms - searchesBefore.Ms:F0} ms, then {searches.Count - searchesAtFirst.Count} in {searches.Ms - searchesAtFirst.Ms:F0} ms; {string.Join("; ", parts)}{(now ? $"; the recording took {made!.Value.All:F0} ms, {made.Value.Twins:F0} of them the stoppable programs" : "; no recording")}");
                 }
             }
             // On Stop, the generator returns the partial text (StopReason.Cancelled) — keep what was generated.
