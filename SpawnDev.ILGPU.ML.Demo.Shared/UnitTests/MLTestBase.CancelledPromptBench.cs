@@ -17,11 +17,13 @@ public abstract partial class MLTestBase
     public async Task Bench_CancelledPrompt_CostAndLatency() => await RunTest(async accelerator =>
     {
         if (accelerator.AcceleratorType is not (AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.WebGPU)) throw new UnsupportedTestException("CUDA, OpenCL and WebGPU");
-        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); const int N = 3000, Rounds = 5; var notes = new List<string>();
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); const int N = 3000, Rounds = 5; var notes = new List<string>(); bool saved = GgufGenerator.EnablePrefixCache; GgufGenerator.EnablePrefixCache = false;
+        try
+        {
         foreach (var engine in new[] { GgufEngine.Generator, GgufEngine.BatchDecoder })
         {
             var src = await new ModelsHostStreamLoader(http).OpenAsync("Qwen/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q8_0.gguf", deselect: false);
-            using var gen = await GgufGenerator.CreateAsync(accelerator, src.Stream, 4096, engine: engine); gen.EnablePrefixCache = false;
+            using var gen = await GgufGenerator.CreateAsync(accelerator, src.Stream, 4096, engine: engine);
             var prompt = gen.Tokenizer.Encode(string.Concat(Enumerable.Repeat("The lighthouse keeper watched the storm roll in over the grey water, counting the waves and the seconds between the flashes of light. ", 200)))[..N];
             var one = new GenerationConfig { MaxNewTokens = 1 }; using var can = new CancellationTokenSource(); int Waits() => gen.BatchDecoder?.PromptWaits ?? gen.Session.PromptPace.Waits;
             async Task<double> Time(CancellationToken ct) { var sw = Stopwatch.StartNew(); await gen.GenerateAsync(prompt, one, ct: ct); return sw.Elapsed.TotalMilliseconds; }
@@ -38,6 +40,8 @@ public abstract partial class MLTestBase
             }
             notes.Add($"{engine}: {N} tokens {prompted:F0} ms ({without[0]:F0}-{without[^1]:F0}), can be cancelled {with[Rounds / 2]:F0} ms ({with[0]:F0}-{with[^1]:F0}), {(Waits() - before) / (double)Rounds:F1} waits a prompt; {string.Join("; ", late)}");
         }
+        }
+        finally { GgufGenerator.EnablePrefixCache = saved; }
         var report = $"{accelerator.AcceleratorType}: " + string.Join(" | ", notes);
         Console.WriteLine("[CancelBench] " + report);
         return report;
