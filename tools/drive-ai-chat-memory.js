@@ -1,0 +1,12 @@
+// AI Chat with a real model, in Chrome with an NVIDIA card: what stays on the card when the page is loaded again by a link, by a reload, after another site, by the back button? node tools/drive-ai-chat-memory.js <address with / at the end>
+const { chromium } = require('L:/Projects/SpawnGen/tools/studio-browser-test/node_modules/playwright-core'), { execSync } = require('child_process'), base = process.argv[2]
+const card = () => +execSync('nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits').toString(), wait = ms => new Promise(r => setTimeout(r, ms)); let failed = 0
+;(async () => {
+  const b = await chromium.launch({ channel: 'chrome', headless: false, args: ['--window-position=-2400,0'], ignoreDefaultArgs: ['--disable-back-forward-cache'] }), p = await b.newPage(), bad = []; p.on('console', m => { if (m.type() === 'error') bad.push(m.text().slice(0, 160)) }); p.on('pageerror', e => bad.push(String(e).slice(0, 160)))
+  await p.goto(base + 'ai-chat'); await p.getByText('Qwen2.5 0.5B').first().waitFor({ timeout: 60000 }); await wait(1500); const before = card(), say = (w, most) => { const mb = card() - before; if (most !== undefined && mb > most) failed++; console.log((most !== undefined && mb > most ? 'FAIL ' : 'ok   ') + w.padEnd(34), mb, 'MB') }
+  const chat = async w => { await p.getByText('Qwen2.5 0.5B').first().click(); const box = p.locator('.composer textarea'); await box.waitFor({ timeout: 90000 }); await box.fill('Name three colours.'); await box.press('Enter'); await p.waitForFunction(() => !document.querySelector('.typing') && [...document.querySelectorAll('.msg.assistant .text')].some(e => e.textContent.trim().length > 5), null, { timeout: 60000 }); await wait(500); say('chat, ' + w) }
+  const list = () => p.getByText('Qwen2.5 0.5B').first().waitFor({ timeout: 60000 })
+  await chat('first time'); await p.goto(base + 'ai-chat?again=1'); await list(); await wait(1500); say('entered again by a link', 250); await chat('second time'); await p.reload(); await list(); await wait(1500); say('reloaded', 250); await chat('third time')
+  await p.goto('about:blank'); await wait(1500); say('left for another site', 250); await p.goBack({ waitUntil: 'commit' }); await list(); await wait(2500); say('back with the back button', 250); await chat('after going back')
+  if (bad.length) { failed++; console.log('FAIL errors:', [...new Set(bad)]) } await b.close(); console.log(failed ? failed + ' FAILED' : 'ALL OK')
+})().catch(e => { console.log('STOPPED', String(e).slice(0, 300)); process.exit(1) })

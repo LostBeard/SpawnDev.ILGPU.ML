@@ -395,4 +395,24 @@ Found on iPhone and iPad with the live version, and in Chrome when measured (202
 - **A connection that goes silent** without an error (43 seconds on the picture page): the part everything waits for is asked for a second time after 15 seconds without a byte, and the first answer counts (`RangeWatch`, lore/silent-ranges).
 
 Safari on real devices, the live page of 34a1bac5: a chat with Gemma 3 270M on a Mac (Safari 27), an iPhone 17 and an iPad Pro 13: loaded in 7 to 10 s, answered in 1.4 to 2.9, removed with one click (`tools/bs-safari-chat.js`). On a GitHub Mac the store left no copy of a model part.
-The full Qwen4 in Safari: the first try broke off after 529 s ("Hub Timeout", the Mac did not answer any more), probably during the download; the cause is not known yet.
+
+### The full Qwen4 in the real Safari (2026-12-24, Safari 27.0, BrowserStack's Macs with 8 cores, `tools/bs-safari-chat.js`)
+
+- It downloads (27.7 GB in 4 minutes on a fast line) and loads. A Mac needs room for the 27.7 GB, nothing extra for the download; BrowserStack's have 26 to 35, whatever Safari promises (82). On a full disk the page stops with its message, and removing the model makes room.
+- **As a visitor uses it, the page died three times**: right after loading or while `DeviceRoom` searched. With `experts=2000` it ANSWERS ("1. Red 2. Blue 3. Green", 8.5 to 16 s; warm-up 9 to 37 s), with 3000 too, with 4500 it dies. WebKit ends an active page at 8 GB on a Mac with
+  up to 16 GB of RAM and counts its WebGPU buffers (Tuvok, from the source); the limit goes into `DeviceRoom` (Tuvok).
+- A second load of 3000 in the same tab died while it opened, a second load of 2000 did not.
+
+### A page that is left keeps its model on the card (2026-12-24, branch lore/let-go)
+
+Browsers keep a page for the back button, with its graphics device and all that is on it. MEASURED in Chrome on the RTX 2060 with the live AI Chat page and Qwen2.5 0.5B (`tools/drive-ai-chat-memory.js`, MB on the card above the empty page):
+
+| | live 447941dd | with `js/graphics-release.js` |
+|---|---|---|
+| chat, first load | 724 | 726 |
+| entered again by a link, nothing loaded | 776 | 7 |
+| chat, second load | 1,502 | 733 |
+| left for another site | 1,515 | -22 |
+| back with the back button | 1,528 | 27 |
+
+The script destroys the page's devices at `pagehide`; a page the browser brings back starts anew.
