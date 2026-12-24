@@ -282,6 +282,7 @@ if (args.Length >= 3 && args[0] == "GGUFTOP")
 //      the chance the block gives each draft, for a simulation of when to stop]
 //     [rounds=<sure>:<most>[:<tokens>] [sample=<temperature>:<top p>,...]: generation with the block's drafts against one token at a time, by the clock; bits=2,4,8 text=<file>:<n>: has a token in a check step of several the bits it has alone?]
 //     [trace=<path prefix> texts=<file>,<file>,...:<n>: which experts the first n tokens of each text pick, <prefix><file name>.npy, tokens x blocks x experts, for the simulations of the expert pool]
+//     [scores=1 with texts=: also the router's scores for all experts, <prefix><file name>-scores.npy, fp16, tokens x blocks x 256: 31 MB for 1,500 tokens]
 //     [group=1,2,4 text=<file>:<n>: what a step of so many tokens costs; grow=<n> text=...: whether n decoded tokens take device memory]
 //     [dump=<path prefix>: the logits after each prompt and after its last fed token as raw fp32, <prefix><case name>.prompt|last.f32, for a comparison over the whole vocabulary]
 //     [trace=<path prefix>: of every decoded token the input of each MoE block, <prefix>moe-inputs.npy fp16 [tokens, blocks, n_embd], and its experts, <prefix>experts.npy int16 [tokens, blocks, k];
@@ -663,15 +664,22 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
         if (trace != null && args.FirstOrDefault(a => a.StartsWith("texts="))?[6..] is string texts)      // the experts of whole texts, each read as one prompt of its own: a token picks the same ones as when it is decoded
         {
             int each = int.Parse(texts[(texts.LastIndexOf(':') + 1)..]); var files = texts[..texts.LastIndexOf(':')].Split(',');
+            var scores = new Dictionary<string, List<System.Half[]>>(); bool withScores = args.Contains("scores=1");
+            if (withScores) SpawnDev.ILGPU.ML.Operators.MoEOperator.TraceScores = (router, all) =>
+            {
+                if (!scores.TryGetValue(router, out var own)) scores[router] = own = new(); const int Wide = 256;
+                for (int t = 0; t < all.Length / Wide; t++) own.Add(System.Array.ConvertAll(all[(t * Wide)..((t + 1) * Wide)], v => (System.Half)v));
+            };
             foreach (var file in files)
             {
-                var ids = tok.Encode(File.ReadAllText(file)); if (ids.Length < each) throw new Exception($"{file} has {ids.Length} tokens, {each} wanted");
+                scores.Clear(); var ids = tok.Encode(File.ReadAllText(file)); if (ids.Length < each) throw new Exception($"{file} has {ids.Length} tokens, {each} wanted");
                 promptRuns.Clear(); session.ResetGGUFDecode(); sw.Restart(); await Step(ids[..each]); var own = promptRuns.Values.ToArray();
                 if (own.Length == 0 || own.Any(r => r.Count != each)) throw new Exception($"{file}: tokens by block {string.Join(", ", own.Select(r => r.Count))}");
                 string to = $"{trace}{Path.GetFileNameWithoutExtension(file)}.npy"; Npy(to, "<i2", Enumerable.Range(0, each).SelectMany(t => own.Select(r => r[t])).ToList(), own.Length);
+                if (withScores) { var s = promptRuns.Keys.Select(k => scores[k]).ToArray(); if (s.Any(r => r.Count != each)) throw new Exception($"{file}: scores by block {string.Join(", ", s.Select(r => r.Count))}"); Npy(to[..^4] + "-scores.npy", "<f2", Enumerable.Range(0, each).SelectMany(t => s.Select(r => r[t])).ToList(), s.Length); }
                 Console.WriteLine($"trace: {each} tokens x {own.Length} blocks of {Path.GetFileName(file)} in {to}, {sw.Elapsed.TotalSeconds:F1} s");
             }
-            SpawnDev.ILGPU.ML.Operators.MoEOperator.Trace = null; return 0;
+            SpawnDev.ILGPU.ML.Operators.MoEOperator.Trace = null; SpawnDev.ILGPU.ML.Operators.MoEOperator.TraceScores = null; return 0;
         }
         int clear = 0, clearAgree = 0, all = 0, agree = 0; double worst = 0;
         foreach (var c in JsonDocument.Parse(File.ReadAllText(args[2])).RootElement.EnumerateArray())

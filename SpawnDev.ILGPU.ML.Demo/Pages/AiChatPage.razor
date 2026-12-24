@@ -239,9 +239,9 @@
             _status = $"Streaming {model.Label} ({model.Size}) from the hub…";
             await InvokeAsync(StateHasChanged);
             _openModel?.Dispose();
-            // router=1: a mixture of experts chooses its experts on the device, and its steps are recorded (not the default yet)
+            // router=0: every block of a mixture of experts asks what it chose, and its steps are not recorded (for comparisons)
             var address = System.Web.HttpUtility.ParseQueryString(JS.Get<string>("location.search") ?? "");
-            SpawnDev.ILGPU.ML.Kernels.ExpertRouting.Enabled = address["router"] == "1"; _greedy = address["greedy"] == "1";
+            SpawnDev.ILGPU.ML.Kernels.ExpertRouting.Enabled = address["router"] switch { "1" => true, "0" => false, _ => null }; _greedy = address["greedy"] == "1";
             ModelsHost.BaseUrl = model.Here ? JS.Get<string>("location.origin") + "/models" : ModelsHost.DefaultBaseUrl;
             _openModel = await ModelSource.OpenGgufAsync(model.Repo, model.File, download, _loadCts.Token);      // all files of a split model
 
@@ -270,7 +270,7 @@
             _state = LoadState.Ready;
             _status = "";
             JS.Log($"[AiChat] ready: {model.Label} arch={_arch} format={_chatFormat} engine={_engine}{(_pipeline.EngineReason.Length > 0 ? " (" + _pipeline.EngineReason + ")" : "")}");
-            if (SpawnDev.ILGPU.ML.Kernels.ExpertRouting.Enabled && address["warm"] != "0") { _warming = WarmUpAsync(); _ = _warming.ContinueWith(_ => InvokeAsync(() => { if (!_busy) _warming = null; StateHasChanged(); })); }
+            if (SpawnDev.ILGPU.ML.Kernels.ExpertRouting.EnabledOn(_accelerator) && address["warm"] != "0") { _warming = WarmUpAsync(); _ = _warming.ContinueWith(_ => InvokeAsync(() => { if (!_busy) _warming = null; StateHasChanged(); })); }
         }
         catch (OperationCanceledException) { BackToIdle(); }
         catch (Exception ex)
