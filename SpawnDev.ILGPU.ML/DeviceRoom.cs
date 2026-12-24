@@ -10,7 +10,7 @@ namespace SpawnDev.ILGPU.ML;
 /// How much device memory a page can use before it gets slow. WebGPU has no question for free memory, and on Windows a full card is no error either: Chrome moves the least recently used memory out before it creates more. What
 /// shows it is the time to read a part that was moved out. RTX 2060 with 12 GB, parts of 1 GB (tools/browser-probes/memory_probe.js, Lore, 2026-12-23): 5.1 ms each up to 9 GB, one part of 78 ms at 10 GB, all of them 370 ms
 /// from 11 GB on, no error at 13 GB, and 5.1 ms again after giving back to 9 GB.
-/// So: parts are added, all of them are read after each one, and the first slow one ends it. Memory of this page that nothing used meanwhile may have been moved out instead of a part, and is not noticed.
+/// So: parts are added, all of them are read after each one, and the first slow one ends it; how much of that one still fits, quarters of it show the same way. Memory of this page that nothing used meanwhile may have been moved out instead of a part, and is not noticed.
 /// </summary>
 public static class DeviceRoom
 {
@@ -46,19 +46,24 @@ public static class DeviceRoom
     internal static async Task<Found> MeasureAsync(Accelerator accelerator, long need, long partBytes, CancellationToken ct)
     {
         using var parts = new DeviceParts(accelerator, partBytes);
-        try
-        {
-            var (count, full, one, slowest) = await FindAsync(parts, checked((int)((need + parts.Bytes - 1) / parts.Bytes)), ct).ConfigureAwait(false);
-            return new Found(count * parts.Bytes, full, one, slowest);
-        }
+        try { return await MeasureAsync(parts, need, parts.Bytes, ct).ConfigureAwait(false); }
         finally { await accelerator.SynchronizeAsync().ConfigureAwait(false); }      // nothing queued reads a part when it is given back
+    }
+
+    internal static async Task<Found> MeasureAsync(IParts parts, long need, long partBytes, CancellationToken ct = default)
+    {
+        var (count, quarters, full, one, slowest) = await FindAsync(parts, checked((int)((need + partBytes - 1) / partBytes)), ct).ConfigureAwait(false);
+        long bytes = count * partBytes + quarters * (partBytes / 4);
+        return new Found(bytes, full && bytes < need, one, slowest);
     }
 
     /// <summary>What the search needs of a device (a fake one in tests).</summary>
     internal interface IParts
     {
-        /// <summary>One part more; false when the device says that it has no memory left.</summary>
-        Task<bool> AddAsync();
+        /// <summary>One part more, or a quarter of one; false when the device says that it has no memory left.</summary>
+        Task<bool> AddAsync(bool quarter);
+        /// <summary>Gives the last one back.</summary>
+        void Remove();
         /// <summary>Reads all of a part and returns the milliseconds.</summary>
         Task<double> ReadAsync(int part);
     }
@@ -66,24 +71,35 @@ public static class DeviceRoom
     /// <summary>A part that was moved out comes over the bus: 10 to 60 GB/s, where the card's own memory has 100 to 1,800. The 3 ms are for the waiting.</summary>
     internal static double Slow(double one) => 3 * one + 3;
 
-    internal static async Task<(int Parts, bool Full, double One, double Slowest)> FindAsync(IParts device, int most, CancellationToken ct = default)
+    /// <summary>How many parts can be read at full speed, up to <paramref name="most"/>, and when that is not all: how many quarters of the next one. Slowest: of the last round, the one that ended the search if anything did.</summary>
+    internal static async Task<(int Parts, int Quarters, bool Full, double One, double Slowest)> FindAsync(IParts device, int most, CancellationToken ct = default)
     {
-        double one = double.MaxValue, slowest = 0;
-        for (int n = 1; n <= most; n++)
+        double one = double.MaxValue, slowest = 0; int parts = 0, quarters = 0;
+        // one more, whole or a quarter: is everything still fast?
+        async Task<bool> FitsAsync(bool quarter)
         {
             ct.ThrowIfCancellationRequested();
-            if (!await device.AddAsync().ConfigureAwait(false)) return (n - 1, true, n == 1 ? 0 : one, slowest);
-            if (n == 1) { for (int i = 0; i < 5; i++) one = Math.Min(one, await device.ReadAsync(0).ConfigureAwait(false)); slowest = one; continue; }
-            // a full card is slow in every round; a pause of the page or of the desktop is not
-            slowest = double.MaxValue;
-            for (int round = 0; round < 3 && slowest > Slow(one); round++)
+            if (!await device.AddAsync(quarter).ConfigureAwait(false)) return false;
+            if (parts == 0) { for (int i = 0; i < 5; i++) one = Math.Min(one, await device.ReadAsync(0).ConfigureAwait(false)); slowest = one; return true; }
+            // a full card is slow in every round; a pause of the page or of the desktop is not, and neither is the way back of a part that was moved out before the last one was given back
+            slowest = double.MaxValue; bool fast = false; int there = parts + quarters + 1;
+            for (int round = 0; round < 3 && !fast; round++)
             {
-                double worst = 0; for (int p = 0; p < n; p++) worst = Math.Max(worst, await device.ReadAsync(p).ConfigureAwait(false));
+                double worst = 0; fast = true;
+                for (int p = 0; p < there; p++)
+                {
+                    double ms = await device.ReadAsync(p).ConfigureAwait(false), alone = quarter && p >= parts ? one / 4 : one;
+                    worst = Math.Max(worst, ms); fast &= ms <= Slow(alone);
+                }
                 slowest = Math.Min(slowest, worst);
             }
-            if (slowest > Slow(one)) return (n - 1, true, one, slowest);
+            if (!fast) device.Remove();
+            return fast;
         }
-        return (most, false, one, slowest);
+        while (parts < most && await FitsAsync(quarter: false).ConfigureAwait(false)) parts++;
+        if (parts == most) return (parts, 0, false, one, slowest);
+        while (parts > 0 && quarters < 3 && await FitsAsync(quarter: true).ConfigureAwait(false)) quarters++;
+        return (parts, quarters, true, parts == 0 ? 0 : one, slowest);
     }
 
     /// <summary>Parts on a device, and the kernel that reads one.</summary>
@@ -97,7 +113,7 @@ public static class DeviceRoom
 
         public DeviceParts(Accelerator accelerator, long partBytes)
         {
-            _acc = accelerator; _threads = checked((int)(partBytes / (IntsOfThread * sizeof(int)))); if (_threads < 1) throw new ArgumentOutOfRangeException(nameof(partBytes));
+            _acc = accelerator; _threads = checked((int)(partBytes / (IntsOfThread * sizeof(int)))) / 4 * 4; if (_threads < 4) throw new ArgumentOutOfRangeException(nameof(partBytes));
             _read = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int>(ReadImpl);
             _sink = accelerator.Allocate1D<int>(1); _sink.MemSetToZero();
         }
@@ -113,13 +129,13 @@ public static class DeviceRoom
             if (sum == Never) sink[0] = sum;
         }
 
-        public async Task<bool> AddAsync()
+        public async Task<bool> AddAsync(bool quarter = false)
         {
             // the scope is opened and closed around the allocation without waiting in between, so other scopes of the device stay in order
             var device = (_acc as WebGPUAccelerator)?.NativeAccelerator.NativeDevice; device?.PushErrorScope(GPUErrorFilter.OutOfMemory);
             static async Task<bool> RefusedAsync(GPUDevice d) { using var error = await d.PopErrorScope(); return error != null; }
             MemoryBuffer1D<int, Stride1D.Dense> buffer; Task<bool>? refused = null;
-            try { buffer = _acc.Allocate1D<int>((long)_threads * IntsOfThread); } finally { if (device != null) refused = RefusedAsync(device); }
+            try { buffer = _acc.Allocate1D<int>((long)(quarter ? _threads / 4 : _threads) * IntsOfThread); } finally { if (device != null) refused = RefusedAsync(device); }
             if (refused != null && await refused.ConfigureAwait(false)) { buffer.Dispose(); return false; }
             _parts.Add(buffer); buffer.MemSetToZero(); await _acc.SynchronizeAsync().ConfigureAwait(false);
             return true;
@@ -127,9 +143,12 @@ public static class DeviceRoom
 
         public async Task<double> ReadAsync(int part)
         {
-            long t = Stopwatch.GetTimestamp(); _read(_threads, _parts[part].View, _sink.View, _threads); await _acc.SynchronizeAsync().ConfigureAwait(false);
+            int threads = (int)(_parts[part].Length / IntsOfThread); long t = Stopwatch.GetTimestamp(); _read(threads, _parts[part].View, _sink.View, threads); await _acc.SynchronizeAsync().ConfigureAwait(false);
             return Stopwatch.GetElapsedTime(t).TotalMilliseconds;
         }
+
+        /// <summary>Every read was waited for, so nothing queued uses the part.</summary>
+        public void Remove() { _parts[^1].Dispose(); _parts.RemoveAt(_parts.Count - 1); }
 
         public void Dispose() { foreach (var p in _parts) p.Dispose(); _parts.Clear(); _sink.Dispose(); }
     }
