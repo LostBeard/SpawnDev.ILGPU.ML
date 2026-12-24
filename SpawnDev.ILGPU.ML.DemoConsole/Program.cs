@@ -218,17 +218,20 @@ if (args.Length >= 3 && args[0] == "GGUFVISION")
     return 0;
 }
 
-// A model's own answers to a list of questions, each in a file of its own (texts for GGUFFORCED trace=): GGUFANSWERS <model.gguf> <questions.txt: name|question in every line> <folder> [CUDA|OPENCL] [tokens=<n>] [cache=<MB>] [plain: without thinking]
+// A model's own answers to a list of questions, each in files of its own: <name>.txt to read, and <name>.ids for GGUFFORCED trace= texts=, the tokens as the model saw them, chat format included (first line: how many of them are the prompt). warm-up.ids is
+// what GgufTextGenerationPipeline.WarmUpAsync does. GGUFANSWERS <model.gguf> <questions.txt: name|question in every line> <folder> [CUDA|OPENCL] [tokens=<n>] [cache=<MB>] [plain: without thinking]
 if (args.Length >= 4 && args[0] == "GGUFANSWERS")
 {
     using var ctx = MLContext.Create().ToContext(); using var acc = args.Contains("OPENCL") ? ctx.Devices.First(d => d.AcceleratorType == AcceleratorType.OpenCL).CreateAccelerator(ctx) : ctx.CreateCudaAccelerator(0);
     int tokens = int.Parse(args.FirstOrDefault(a => a.StartsWith("tokens="))?[7..] ?? "600"); long? cache = args.FirstOrDefault(a => a.StartsWith("cache=")) is string mb ? long.Parse(mb[6..]) << 20 : null; Directory.CreateDirectory(args[3]);
     var clock = System.Diagnostics.Stopwatch.StartNew(); using var chat = await SpawnDev.ILGPU.ML.Pipelines.GgufTextGenerationPipeline.CreateFromFileAsync(acc, args[1], tokens + 512, expertCacheBytes: cache); Console.WriteLine($"# {acc.Name}, load {clock.Elapsed.TotalSeconds:F1} s");
-    foreach (var line in File.ReadAllLines(args[2]).Where(l => l.Contains('|')))
+    var gen = chat.Generator; var questions = File.ReadAllLines(args[2]).Where(l => l.Contains('|')).Select(l => (Name: l[..l.IndexOf('|')].Trim(), Text: l[(l.IndexOf('|') + 1)..].Trim(), Thinks: !args.Contains("plain"), Tokens: tokens)).Append(("warm-up", "Tell me in three sentences what you can do.", false, 16));
+    foreach (var (name, question, thinks, most) in questions)
     {
-        string name = line[..line.IndexOf('|')].Trim(), question = line[(line.IndexOf('|') + 1)..].Trim(); int count = 0; clock.Restart();
-        string answer = await chat.GenerateAsync(new[] { ("user", question) }, new SpawnDev.ILGPU.ML.Preprocessing.GenerationConfig { MaxNewTokens = tokens, Strategy = "greedy" }, thinking: !args.Contains("plain"), onToken: (_, _) => { count++; return Task.CompletedTask; });
-        File.WriteAllText(Path.Combine(args[3], name + ".txt"), question + "\n\n" + answer); Console.WriteLine($"{name}: {count} tokens in {clock.Elapsed.TotalSeconds:F1} s, {answer.Length} characters: {answer[..Math.Min(90, answer.Length)].ReplaceLineEndings(" ")}");
+        var (prompt, stops) = SpawnDev.ILGPU.ML.Preprocessing.ChatTemplates.BuildChatPrompt(gen.Gguf, gen.Tokenizer, new[] { ("user", question) }, thinks); clock.Restart();
+        var r = await gen.GenerateAsync(prompt, new SpawnDev.ILGPU.ML.Preprocessing.GenerationConfig { MaxNewTokens = most, Strategy = "greedy" }, stopTokenIds: stops);
+        File.WriteAllText(Path.Combine(args[3], name + ".txt"), question + "\n\n" + r.Text); File.WriteAllText(Path.Combine(args[3], name + ".ids"), prompt.Length + "\n" + string.Join(",", prompt.Concat(r.GeneratedTokenIds)));
+        Console.WriteLine($"{name}: {prompt.Length} + {r.GeneratedTokenIds.Length} tokens in {clock.Elapsed.TotalSeconds:F1} s, {r.Text.Length} characters: {r.Text[..Math.Min(90, r.Text.Length)].ReplaceLineEndings(" ")}");
     }
     return 0;
 }
@@ -296,7 +299,7 @@ if (args.Length >= 3 && args[0] == "GGUFTOP")
 //     [mtp=<n>: loads the model's MTP block and drafts up to n tokens at every token of the file's answers: how many are right by position, tokens a step for each draft length; record=<file.json>: the hits and
 //      the chance the block gives each draft, for a simulation of when to stop]
 //     [rounds=<sure>:<most>[:<tokens>] [sample=<temperature>:<top p>,...]: generation with the block's drafts against one token at a time, by the clock; bits=2,4,8 text=<file>:<n>: has a token in a check step of several the bits it has alone?]
-//     [trace=<path prefix> texts=<file>,<file>,...:<n>: which experts the first n tokens of each text pick, <prefix><file name>.npy, tokens x blocks x experts, for the simulations of the expert pool]
+//     [trace=<path prefix> texts=<file>,<file>,...:<n>: which experts the first n tokens of each text pick, <prefix><file name>.npy, tokens x blocks x experts, for the simulations of the expert pool. A file <name>.ids of GGUFANSWERS: its tokens, at most n]
 //     [scores=1 with texts=: also the router's scores for all experts, <prefix><file name>-scores.npy, fp16, tokens x blocks x 256: 31 MB for 1,500 tokens]
 //     [group=1,2,4 text=<file>:<n>: what a step of so many tokens costs; grow=<n> text=...: whether n decoded tokens take device memory]
 //     [dump=<path prefix>: the logits after each prompt and after its last fed token as raw fp32, <prefix><case name>.prompt|last.f32, for a comparison over the whole vocabulary]
@@ -678,7 +681,7 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
         }
         if (trace != null && args.FirstOrDefault(a => a.StartsWith("texts="))?[6..] is string texts)      // the experts of whole texts, each read as one prompt of its own: a token picks the same ones as when it is decoded
         {
-            int each = int.Parse(texts[(texts.LastIndexOf(':') + 1)..]); var files = texts[..texts.LastIndexOf(':')].Split(',');
+            int atMost = int.Parse(texts[(texts.LastIndexOf(':') + 1)..]); var files = texts[..texts.LastIndexOf(':')].Split(',');
             var scores = new Dictionary<string, List<System.Half[]>>(); bool withScores = args.Contains("scores=1");
             if (withScores) SpawnDev.ILGPU.ML.Operators.MoEOperator.TraceScores = (router, all) =>
             {
@@ -687,7 +690,8 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
             };
             foreach (var file in files)
             {
-                scores.Clear(); var ids = tok.Encode(File.ReadAllText(file)); if (ids.Length < each) throw new Exception($"{file} has {ids.Length} tokens, {each} wanted");
+                scores.Clear(); var ids = file.EndsWith(".ids") ? File.ReadAllLines(file)[1].Split(',').Select(int.Parse).ToArray() : tok.Encode(File.ReadAllText(file)); int each = file.EndsWith(".ids") ? Math.Min(atMost, ids.Length) : atMost;
+                if (ids.Length < each) throw new Exception($"{file} has {ids.Length} tokens, {each} wanted");
                 promptRuns.Clear(); session.ResetGGUFDecode(); sw.Restart(); await Step(ids[..each]); var own = promptRuns.Values.ToArray();
                 if (own.Length == 0 || own.Any(r => r.Count != each)) throw new Exception($"{file}: tokens by block {string.Join(", ", own.Select(r => r.Count))}");
                 string to = $"{trace}{Path.GetFileNameWithoutExtension(file)}.npy"; Npy(to, "<i2", Enumerable.Range(0, each).SelectMany(t => own.Select(r => r[t])).ToList(), own.Length);
