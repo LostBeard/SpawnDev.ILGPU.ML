@@ -22,7 +22,7 @@ public sealed class ModelStoreFullException(string key, long bytesHeld, string m
 /// <summary>
 /// The store failed a WRITE for a reason other than a full quota (12-15, Lore: Chrome's OPFS writable stream threw "Failed to write data to data pipe"
 /// seconds after a quota eviction let a download resume). Not retried in place (the store, not the network, failed); the downloader streams the model
-/// uncached instead when <see cref="HttpModelDownloader.StreamUncachedWhenFull"/> is on, as for a full store.
+/// uncached instead when <see cref="HttpModelDownloader.StreamUncachedWhenFull"/> is on, as for a full store. In Safari a FULL DISK is this one, too (InvalidStateError, UnknownError).
 /// </summary>
 public sealed class ModelStoreWriteException(string message, Exception inner) : IOException(message, inner);
 

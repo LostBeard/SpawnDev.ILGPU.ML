@@ -994,7 +994,9 @@ public class HttpModelDownloader
         }
         catch (Exception ex) when (!ct.IsCancellationRequested && ex is not OperationCanceledException && !ModelDownloadRetry.IsQuotaExceeded(ex))
         {
-            // a full quota keeps its own path (evict, resume); any other refused write is the STORE failing, not the network: see ModelStoreWriteException
+            // a full quota keeps its own path (evict, resume); any other refused write is the STORE failing, not the network: see ModelStoreWriteException.
+            // SAFARI WITH A FULL DISK COMES THIS WAY: no QuotaExceededError there, but InvalidStateError ("Failed to write to file") at a write and UnknownError ("... unknown transient reason (e.g. out of memory)") when a file is opened, while
+            // navigator.storage still promises 82 GB (seen on a Mac with Safari 27, 2026-12-24). It could be another failure, too, so no other model is evicted for it.
             throw new ModelStoreWriteException($"The model cache could not store {key}: {ex.Message}", ex);
         }
         finally
