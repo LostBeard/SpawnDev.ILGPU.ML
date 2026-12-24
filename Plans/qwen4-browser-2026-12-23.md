@@ -205,10 +205,14 @@ The warm-up fills the pool with the experts that most texts use (`ExpertPopulari
 |---|---|---|---|---|---|---|
 | no list | 684 experts | 2.6 s | 274 ms, 17.2 stops | 214, 13.0 | 148, 7.8 | 172 ms a token |
 | a list made from seven plain texts | 1,357 | 3.8 s | 198, 11.7 | 158, 8.5 | 135, 6.5 | 142 |
+| a list made from 36 conversations and those texts | 521 | 2.7 s | 170, 9.4 | 138, 6.8 | 116, 4.9 | 122 |
 
-A missing expert more at the first word costs 1.5 ms. The list does not know the chat's format; a list made from conversations follows. Waiting 10 s after the filling changes nothing.
+A missing expert more at the first word costs 1.5 ms. The first list did not know the chat's format, the one made from conversations does. Waiting 10 s after the filling changes nothing.
 
 A prompt of 17,000 characters (about 4,500 tokens), context 8,192: 59.1 s to the first word with a pool of 7,500 MB, 58.0 s with 6,500. The answer behind it is as fast as in a short chat (111 and 130 ms for tokens 100-200). The step is
 recorded a second time there, 2.4 to 2.7 s, because the sparse attention begins to choose. The card: 11.75 GB at 7,500, 10.76 at 6,500.
 
 On the desktop (CUDA, a pool of 7,000 MB) the same model writes 700 tokens in 25 to 26 s once the pool is warm, 27 to 28 a second.
+
+A lost device, tested with a real crash of Chrome's GPU process in the middle of an answer (`LOSE=1`, `tools/drive-ai-chat-address.js`): the page says so after 0.8 s, the conversation stays, the model is loaded again 9 s after the click with 3/4 of
+the pool, and the next question is answered.
