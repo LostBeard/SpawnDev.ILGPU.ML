@@ -152,6 +152,9 @@ main[b-rvb71esj3n] {
 .nav-item[b-f0wnqtkrh5] {
     font-size: 0.9rem;
     padding-bottom: 0.15rem;
+    /* over px-3: "Many Answers, One Vote" and its badge do not fit beside a scroll bar otherwise, and the whole menu could be scrolled sideways */
+    padding-left: 0.5rem !important;
+    padding-right: 0.5rem !important;
 }
 
     .nav-item:first-of-type[b-f0wnqtkrh5] {
@@ -176,6 +179,7 @@ main[b-rvb71esj3n] {
    'beta' = the real pipeline runs but is incomplete (placeholder fallback, partial path, or no E2E test). */
 .nav-badge[b-f0wnqtkrh5] {
     margin-left: auto;
+    flex-shrink: 0;
     font-size: 0.6rem;
     font-weight: 700;
     text-transform: uppercase;
@@ -386,6 +390,8 @@ button.link:disabled[b-sjolhtlx8q] { color: #9aa6b4; cursor: default; }
 .msg .text[b-sjolhtlx8q] { line-height: 1.55; white-space: pre-wrap; word-wrap: break-word; }
 .msg.user .text[b-sjolhtlx8q] { background: #1768f0; color: #fff; border-radius: 12px; padding: .6rem .8rem; align-self: flex-start; }
 .msg.assistant .text[b-sjolhtlx8q] { color: #e2e8f0; }
+.msg .text[b-sjolhtlx8q]  code { background: rgba(148, 163, 184, .18); border-radius: 4px; padding: .05rem .3rem; font-size: .88em; color: inherit; }
+.msg .text[b-sjolhtlx8q]  pre { background: rgba(2, 6, 23, .55); border: 1px solid rgba(148, 163, 184, .2); border-radius: 8px; padding: .6rem .8rem; margin: .3rem 0; font-size: .85em; white-space: pre; overflow-x: auto; color: inherit; }
 .caret[b-sjolhtlx8q] { color: #1768f0; animation: blink-b-sjolhtlx8q 1s step-start infinite; }
 @keyframes blink-b-sjolhtlx8q { 50% { opacity: 0; } }
 
