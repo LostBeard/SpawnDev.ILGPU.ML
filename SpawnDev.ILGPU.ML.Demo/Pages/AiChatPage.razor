@@ -78,10 +78,11 @@
                 {
                     <p class="problem">The download stopped: this browser's storage takes no more. @(_fit.StoredBytes > 0 ? $"{BrowserModelFit.Gb(_fit.StoredBytes)} of {BrowserModelFit.Gb(_fit.Needs.FileBytes)} are here. Make room on the disk and start again, it goes on from there, or remove what is here." : "Nothing of the model was kept. Make room on the disk and start again.") In a private window a page may store very little: use an ordinary one.</p>
                 }
-                @if (_fit.Problem != null) { <p class="problem">@_fit.Problem</p> }
+                @if (_fit.Problem != null) { <p class="problem">@_fit.Problem@(_keepRefused ? " The browser gives no more: it was not allowed, or the disk is too full." : _fit.NeedsRoom ? " It may give more when it is allowed to keep this site's data." : "")</p> }
                 else if (_fit.RoomBytes == null && _fit.ToDownload > 0 && !_stopped) { <p class="fineprint">This browser does not say how much room its storage has. If it runs out, the download stops with a message, and you can remove what is there.</p> }
                 <div class="choices">
                     <button class="primary start" @onclick="() => LoadModelAsync(_asked!)" disabled="@(_fit.Problem != null || _removing)">@(_fit.Stored ? "Start" : $"Download {BrowserModelFit.Gb(_fit.ToDownload)} and start")</button>
+                    @if (_fit.NeedsRoom && !_keepRefused) { <button class="primary" @onclick="MoreRoomAsync" disabled="@(_removing || _askingRoom)">@(_askingRoom ? "Waiting for your answer to the browser's question…" : "Ask the browser for more room")</button> }
                     <button class="link" @onclick="BackToIdle" disabled="@_removing">Back</button>
                     @if (_fit.StoredBytes > 0)
                     {
@@ -267,7 +268,7 @@
     async Task ChooseAsync(ModelOption model)
     {
         if (!model.Asks) { await LoadModelAsync(model); return; }
-        _asked = model; _fit = null; _sure = _stopped = false; _status = ""; _state = LoadState.Asking; await InvokeAsync(StateHasChanged);
+        _asked = model; _fit = null; _sure = _stopped = _keepRefused = false; _status = ""; _state = LoadState.Asking; await InvokeAsync(StateHasChanged);
         try
         {
             ModelsHost.BaseUrl = model.Here ? JS.Get<string>("location.origin") + "/models" : ModelsHost.DefaultBaseUrl;
@@ -279,6 +280,23 @@
         catch (Exception ex) { JS.LogError($"[AiChat] needs of {model.Label}: {ex.GetType().Name}: {ex.Message}"); Fail($"What this model needs could not be read: {ex.Message}"); }
         await InvokeAsync(StateHasChanged);
     }
+
+    // Firefox gives a site 10 GB, and more only when the visitor allows it to keep its data
+    bool _keepRefused, _askingRoom;
+    async Task MoreRoomAsync()
+    {
+        var model = _asked!; _askingRoom = true; await InvokeAsync(StateHasChanged);      // the visitor may take any time for the browser's question
+        try
+        {
+            bool kept = await ModelSource.KeepStoredAsync(); var fit = await ModelSource.GetFitAsync(model.Repo, model.File, _accelerator, model.Context); if (_asked != model || _state != LoadState.Asking) return;
+            _fit = fit; _keepRefused = _fit.NeedsRoom; JS.Log($"[AiChat] asked the browser to keep what is stored: {kept}; room for {(_fit.RoomBytes is { } room ? BrowserModelFit.Gb(room) : "unknown")}");
+        }
+        catch (Exception ex) { if (_asked == model && _state == LoadState.Asking) Fail($"What this model needs could not be read: {ex.Message}"); }
+        finally { _askingRoom = false; await InvokeAsync(StateHasChanged); }
+    }
+
+    // Asked beside the download, which does not wait for the answer: without it the browser may delete the model when the disk fills up
+    async Task KeepStoredAsync() => JS.Log($"[AiChat] the browser keeps what this site stores: {await ModelSource.KeepStoredAsync()}");
 
     async Task RemoveAsync()
     {
@@ -376,6 +394,7 @@
             var address = System.Web.HttpUtility.ParseQueryString(JS.Get<string>("location.search") ?? "");
             SpawnDev.ILGPU.ML.Kernels.ExpertRouting.Enabled = address["router"] switch { "1" => true, "0" => false, _ => null }; _greedy = address["greedy"] == "1";
             ModelsHost.BaseUrl = model.Here ? JS.Get<string>("location.origin") + "/models" : ModelsHost.DefaultBaseUrl;
+            if (model.Asks) _ = KeepStoredAsync();
             _openModel = await ModelSource.OpenGgufAsync(model.Repo, model.File, download, model.Asks, _loadCts.Token);      // all files of a split model
 
             await using var tower = model.Tower == null ? null : await ModelSource.OpenAsync(model.Repo, model.Tower, download, _loadCts.Token);      // read during the load only

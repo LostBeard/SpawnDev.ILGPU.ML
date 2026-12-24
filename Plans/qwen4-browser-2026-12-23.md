@@ -293,3 +293,44 @@ minutes there was no answer. Now the download of a large model stops with a mess
 | 300 tokens, the first question and the fourth | 15.2 to 15.7 s, 11.3 to 11.5 | 29.9 s, 15.6 |
 
 The same answers. The PC has 32 GB, so most of the file was in Windows' cache; a PC with 16 GB is not measured. Tuvok puts the rule for it into `ExpertStore`.
+
+### Firefox (2026-12-24, Playwright's Firefox 159 on a BrowserStack Mac, and 157 here on the RTX 2060)
+
+First run: 39 passed, 18 failed. 17 of them for one reason: the scan of Gated DeltaNet bound 10 storage buffers, Firefox gives 9 there (Chrome exactly 10, WebGPU promises 8). It binds 8 now. The other one was a wrong expectation in a test.
+
+**Room.** Firefox gives a site 10 GiB, and half of the disk once the visitor allows it to keep its data. The page asks for that (`HubModelSource.KeepStoredAsync`), and says before the download when it was refused or is still too little
+(`tools/drive-ai-chat-room.js`). Half of the disk is not what is free: a fuller disk shows only during the download, which then stops with a message; not tested with a full disk.
+
+**Storage cleared while the page is open.** Firefox says UnknownError where Chrome says NotFoundError when something is created in a folder that is gone (`tools/browser-probes/opfs_cleared_probe.js`), so the cache did not open its folder again. It does now.
+
+**Slow waiting.** Every result that is read back takes 100 ms (`tools/browser-probes/firefox_roundtrip.js`; Chrome 0.5): Firefox looks for finished work every 100 ms and at every submit (Data, from its source; gone in version 164). SpawnDev.ILGPU 5.4.97
+submits nothing while somebody waits, then it is 1 ms. What that is worth, measured with a script in the page that did the same (branch lore/eight-bindings, commit 297cacc9; not merged):
+
+| | without | with |
+|---|---|---|
+| the full Qwen4 on the RTX 2060, first answer | 752 ms a token | 162 |
+| second answer | 610 | 134 |
+| `GgufGenerator_KeptStates_ReadNoSystemTextTwice` on the Mac | over 600 s, its limit | 31.7 s |
+| `MoE_ChosenOnTheDevice_MatchesTheHost` | 114 s | 5.9 s |
+
+**Is it right there?** Its answers part from Chrome's after 514 and 124 characters, so (Tuvok's question) a wrong kernel had to be ruled out. All on the RTX 2060:
+
+| | Chrome | Firefox |
+|---|---|---|
+| the full model against llama.cpp's greedy tokens (`&check=`) | 179 of 183, 173 of 174 where its lead is 0.5 or more | the same, and the same four positions differ |
+| largest log-probability difference in the four texts | 0.314, 0.081, 0.016, 0.216 | 0.314, 0.081, 0.016, 0.216 |
+| the small model's logits against the reference: prefill, decode, sparse, prompt in parts | 1.77e-6, 2.06e-6, 1.71e-6, 1.07e-6 | 2.10e-6, 1.92e-6, 2.10e-6, 1.22e-6 |
+
+So no kernel computes wrongly there; a free answer tips at a near tie. Chrome does that by itself: two runs on this card gave the same first answer and parted in the second after 775 characters, where the M6 and the M2 part too. Subgroups are not the
+reason (Firefox has none on this card): none of the 42 shaders of the small model uses them. `tools/browser-probes/tests_here.js` prints the tests' own numbers in one browser; `HIDE=<feature>` in `tools/drive-ai-chat-address.js` hides a feature.
+
+**Reads that never ended.** Four times in one night a test of the storage hung in Firefox 159 on a Mac. A trace (`TRACE=1` in `tools/browser-probes/tests_here.js`) showed no open call to the file system, all eight workers alive, and two parts of a read
+handed to other workers and never come back: those two workers had got a `messageerror`. Firefox now and then cannot read a message that comes through a MessagePort; `tools/browser-probes/shared_port_probe.js` shows it without any code of ours (Firefox 157
+on this PC: 2 of 20,000 messages in one run, none of 90,000 in another). SpawnJS's `OPFSRangeReader` did not listen for that. In Qwen4 an answer would have stopped midway. Fixed there (SpawnJS branch lore/range-reader-lost): a lost message is reported and
+sent again.
+
+### WebKit (Playwright's build on a BrowserStack Mac, not Safari itself)
+
+Nothing measured: the demo does not start. The browser refuses the page its file system there (`navigator.storage.getDirectory()`: "The operation failed for an unknown transient reason"), and `AsyncFSFileSystemDirectoryHandle` (SpawnDev.AsyncFileSystem
+2.3.0), registered in Program.cs as a background service, lets that end the program. The same in Chrome when the file system is refused by a script. This concerns every page of the demo, not Qwen4. Fixed in 2.3.1 (branch lore/refused-storage there): with it all 30 pages of the demo come up in Chrome with a
+refused file system (`tools/drive-demo-no-storage.js`; with 2.3.0 it fails at the start).

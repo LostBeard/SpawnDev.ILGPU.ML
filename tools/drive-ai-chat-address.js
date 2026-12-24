@@ -16,6 +16,8 @@ if (!profile) { console.log('usage: see the top of this file'); process.exit(2);
   let warmed = false; page.on('console', m => { if (/\[AiChat\] warm-up/.test(m.text())) warmed = true; });
   page.on('console', m => { const t = m.text(); if (/\[AiChat|DeviceRoom|expert|Expert|lost|Lost/.test(t) || m.type() === 'error') console.log(`  ${s()} ${m.type()}: ${t.slice(0, 420)}`); }); page.on('pageerror', e => fail('page error: ' + String(e).slice(0, 300))); page.on('crash', () => fail('the page crashed'));
   // COUNT=1: what the page asks of WebGPU for each token: dispatches, submits, uploads, waits for a buffer (each is a round trip to the card) and how long they take
+  // HIDE=<feature>: the page is told that the card does not have it (HIDE=subgroups: the kernels Firefox gets, in Chrome)
+  if (process.env.HIDE) await page.addInitScript(hidden => { const g = Object.getOwnPropertyDescriptor(GPUAdapter.prototype, 'features').get; Object.defineProperty(GPUAdapter.prototype, 'features', { get() { const f = new Set(g.call(this)); f.delete(hidden); return f; } }); }, process.env.HIDE);
   if (process.env.COUNT) await page.addInitScript(() => {
     const c = window.__gpu = { dispatch: 0, submit: 0, submitMs: 0, write: 0, writeMs: 0, writeMB: 0, map: 0, mapMs: 0, bind: 0, pipe: 0, buffer: 0, done: 0, doneMs: 0 };
     const count = (o, k, n, ms, more) => { const f = o[k]; o[k] = function (...a) { const t = performance.now(), r = f.apply(this, a); c[n]++; if (more) more(a); if (r && r.then) r.then(() => { c[ms] += performance.now() - t; }, () => {}); else if (ms) c[ms] += performance.now() - t; return r; }; };

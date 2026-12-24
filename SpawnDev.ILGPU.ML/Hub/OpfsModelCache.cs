@@ -361,11 +361,13 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
     /// <summary>
     /// True when <paramref name="ex"/> (or an inner exception) says the stored files are gone: OPFS's NotFoundError (the entry or the cache directory
     /// itself no longer exists), the FileNotFoundException OPFSStream throws for a missing entry, or <see cref="StoredFileLostException"/>.
+    /// Firefox says UnknownError ("Unknown failure") when something is to be created in a directory that is gone (tools/browser-probes/opfs_cleared_probe.js); what else that name may mean, opening the directory again and
+    /// trying once more does no harm, and a second failure is reported.
     /// </summary>
     internal static bool IsStorageGone(Exception? ex)
     {
         for (var e = ex; e != null; e = e.InnerException)
-            if (e is JSException { Name: "NotFoundError" } or StoredFileLostException or FileNotFoundException) return true;
+            if (e is JSException { Name: "NotFoundError" or "UnknownError" } or StoredFileLostException or FileNotFoundException) return true;
         return false;
     }
 

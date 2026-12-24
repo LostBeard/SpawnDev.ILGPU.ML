@@ -404,8 +404,8 @@ namespace PlaywrightMultiTest
                             }).ConfigureAwait(false);
                         testableProject.Browser = testableProject.BrowserContext.Browser;
                         }
-                        // Grant all available permissions to avoid prompts
-                        try
+                        // Grant all available permissions to avoid prompts. Not in WebKit: it does not know clipboard-write, and keeps failing with that name afterwards
+                        if (Environment.GetEnvironmentVariable("PMT_BS_CAPS")?.Contains("playwright-webkit") != true) try
                         {
                             await testableProject.BrowserContext.GrantPermissionsAsync(
                                 new[] { "clipboard-read", "clipboard-write", "camera", "microphone" }).ConfigureAwait(false);

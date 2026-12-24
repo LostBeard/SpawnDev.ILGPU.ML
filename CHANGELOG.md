@@ -32,6 +32,8 @@ Needs SpawnDev.ILGPU 5.4.96 (local arrays of more than 32 elements).
 - **Qwen4 35B-A3B**, a mixture of experts of 36 GB, on a 12 GB card (CUDA): hyper-connections, Gated DeltaNet, the n-gram table read row by row from the file, sparse attention past 2,051 tokens, its chat format, and speculative
   decoding with the model's own drafts (on by default on CUDA; the same tokens). About 37 ms a token on an RTX 2060.
 - **Pictures in a chat, with Qwen4 and Qwen3.5** (and on the AI Chat page): `CreateAsync(..., mmproj: stream)` on `GgufGenerator`, or `CreateFromStreamAsync` on `GgufTextGenerationPipeline`, loads the vision tower, `Vision.EncodeAsync` takes a picture of any size, `GenerateAsync(..., pictures: ...)` several of them in one chat.
+- `HubModelSource.KeepStoredAsync` asks the browser to keep what the site stores: Firefox gives a site 10 GB, and half of the disk with it. `BrowserModelFit.NeedsRoom` says when that is worth asking.
+- Fixed: `OpfsModelCache` in Firefox did not get over the visitor clearing the site's storage while the page is open; the next download failed.
 - [Docs/language-models.md](Docs/language-models.md): chats from GGUF files, the two engines, memory, pictures.
 - GGUF files with weights of the types IQ3_XXS, IQ3_S and IQ4_XS: the experts of Unsloth's UD-Q2_K_XL of Qwen4-35B-A3B. They stay in their format on the device, as the other types do.
 - `kvPrecision` on `GgufGenerator`: the K/V store in bf16 (as before), fp32, or the new fp16, which has the size of bf16 and an eighth of its rounding error.

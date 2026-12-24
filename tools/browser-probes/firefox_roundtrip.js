@@ -1,0 +1,17 @@
+// What it costs to read a result back from the GPU in Firefox and in Chrome: a small program runs, 80 bytes come back through mapAsync, one after another; and the same while the page keeps submitting empty work or asks for
+// onSubmittedWorkDone beside it, in case the browser looks for finished work only when something happens.      node tools/browser-probes/firefox_roundtrip.js [firefox|chrome] [questions, default 12]; WITH=<script>: loaded into the page first (js/firefox-gpu-wait.js)
+const pw = require(process.env.PW || 'L:/Projects/SpawnGen/tools/studio-browser-test/node_modules/playwright-core'), http = require('http'); const which = process.argv[2] || 'firefox', n = +(process.argv[3] || 12);
+(async () => {
+  const s = http.createServer((q, r) => { r.setHeader('Content-Type', 'text/html'); r.end('<p>probe</p>'); }).listen(0, '127.0.0.1'); await new Promise(r => s.on('listening', r));
+  const b = which === 'firefox' ? await pw.firefox.launch({ headless: false, firefoxUserPrefs: { 'dom.webgpu.enabled': true, 'gfx.webgpu.ignore-blocklist': true } }) : await pw.chromium.launch({ executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true });
+  const p = await b.newPage(); if (process.env.WITH) await p.addInitScript({ path: process.env.WITH }); await p.goto(`http://127.0.0.1:${s.address().port}/`);
+  console.log(which, b.version(), JSON.stringify(await p.evaluate(async n => {
+    const a = await navigator.gpu.requestAdapter(); if (!a) return 'no adapter'; const d = await a.requestDevice(), U = GPUBufferUsage, q = d.queue, out = { storageBuffers: a.limits.maxStorageBuffersPerShaderStage, bindingMB: a.limits.maxStorageBufferBindingSize >> 20, vendor: a.info?.vendor };
+    const pipe = await d.createComputePipelineAsync({ layout: 'auto', compute: { module: d.createShaderModule({ code: '@group(0) @binding(0) var<storage, read_write> x: array<u32>; @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) i: vec3u) { x[i.x] = x[i.x] * 3u + 1u; }' }), entryPoint: 'main' } });
+    const work = d.createBuffer({ size: 4096, usage: U.STORAGE | U.COPY_SRC }), back = d.createBuffer({ size: 80, usage: U.MAP_READ | U.COPY_DST }), g = d.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: work } }] });
+    const ask = async beside => { const t = performance.now(), e = d.createCommandEncoder(), c = e.beginComputePass(); c.setPipeline(pipe); c.setBindGroup(0, g); c.dispatchWorkgroups(4); c.end(); e.copyBufferToBuffer(work, 0, back, 0, 80); q.submit([e.finish()]); let done = false; const m = back.mapAsync(GPUMapMode.READ).then(() => done = true);
+      if (beside) (async () => { const ch = new MessageChannel(); const tick = () => new Promise(r => { ch.port1.onmessage = r; ch.port2.postMessage(0); }); while (!done) { beside(); await tick(); } })(); await m; back.getMappedRange(); back.unmap(); return performance.now() - t; };
+    const med = async beside => { const v = []; for (let i = 0; i < n; i++) v.push(await ask(beside)); v.sort((x, y) => x - y); return `${v[n >> 1].toFixed(1)} (${v[0].toFixed(1)} to ${v[n - 1].toFixed(1)})`; };
+    out['one question, ms'] = await med(null); out['with empty submits beside it'] = await med(() => q.submit([])); out['with onSubmittedWorkDone beside it'] = await med(() => { q.onSubmittedWorkDone(); }); return out;
+  }, n))); await b.close(); s.close();
+})().catch(e => { console.error(String(e).slice(0, 300)); process.exit(1); });
