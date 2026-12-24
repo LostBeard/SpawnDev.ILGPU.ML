@@ -73,6 +73,8 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
 
     /// <summary>How many experts a token wanted that were not on the device, since the model was loaded. Null for other models, and when every expert is on the device.</summary>
     public long? ExpertMisses => _gen.BatchDecoder == null ? _gen.Session.Experts?.Misses : null;
+    /// <summary>How often the full expert pool was searched for the experts that leave, and the milliseconds that took (diagnostics, counted since the load like <see cref="ExpertMisses"/>); null without a pool.</summary>
+    public (int Count, double Ms)? ExpertSearches => _gen.BatchDecoder == null ? _gen.Session.Experts?.Searches : null;
 
     /// <inheritdoc cref="GgufGenerator.ExpertStops"/>
     public (long Stops, long Steps)? ExpertStops => _gen.ExpertStops;

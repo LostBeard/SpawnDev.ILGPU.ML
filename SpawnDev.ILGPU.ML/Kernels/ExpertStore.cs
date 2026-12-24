@@ -75,6 +75,8 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     /// <summary>Experts found on the device / uploaded since <see cref="Open"/>, and the bytes uploaded.</summary>
     public long Hits => _policy?.Hits ?? 0;
     public long Misses => _policy?.Misses ?? 0;
+    /// <summary>How often a full pool was searched for the experts that leave, and the milliseconds that took.</summary>
+    public (int Count, double Ms) Searches => _policy is { } p ? (p.Searches, p.SearchMs) : default;
     public long UploadedBytes { get; private set; }
 
     private readonly double _halfLife;
