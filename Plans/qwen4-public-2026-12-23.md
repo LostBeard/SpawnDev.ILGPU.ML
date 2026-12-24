@@ -103,10 +103,21 @@ What counts is the number of blocks a token with a missing expert: in Chrome eac
   A second AOT run does not count: a build ran beside it. So there is one clean pair, the last two lines.
   AOT makes the recording faster, not the tokens. The first word with the list, all interpreted runs with a warm cache: 2.73, 2.66, 2.64 s; without: 2.49, 2.64. The runs differ by as much as that, so no loss is shown, and no gain either.
   The search for the experts that leave a full pool was suspected and is NOT it: 0.5 ms a token interpreted, 0.1 ms with AOT (`ExpertSearches`). It stays as it is.
-- **A system text is read once** (built 12-23, `InferenceSession.KeptStates.cs`; its tests pass on WebGPU, CUDA and OpenCL, Lore, RTX 2060, at 3a8418b6: WebGPU 65 passed / 0 failed / 3 skipped with the whole Qwen4 set, CUDA and OpenCL 6 / 0 / 0 each with LFM2 1.2B; not yet on Wasm and WebGL, nor `WarmUpAsync(system: ...)` with the full Qwen4). Qwen4's Gated DeltaNet states describe one position, so a new conversation with the same system text, or a history that differs from what was generated, had everything read again.
+- **A system text is read once** (built 12-23, `InferenceSession.KeptStates.cs`; its tests pass on WebGPU, CUDA and OpenCL, Lore, RTX 2060, at 3a8418b6: WebGPU 65 passed / 0 failed / 3 skipped with the whole Qwen4 set, CUDA and OpenCL 6 / 0 / 0 each with LFM2 1.2B; not yet on Wasm and WebGL). Qwen4's Gated DeltaNet states describe one position, so a new conversation with the same system text, or a history that differs from what was generated, had everything read again.
   Two copies of the states (66 MB each) are kept, behind the system turns and at the end of the prompt; the next prompt goes on from the last one before the difference. `WarmUpAsync(system: ...)` reads the system text ahead. Not covered: the very same prompt again goes back to the system text, because one token at least is read and the second place is behind all of them.
   Keeping the last logits (about 600 KB) beside that place would answer it without reading anything: not built, no page has a button to ask again.
   LFM2 1.2B on CUDA (RTX 2060): the second turn of 442 tokens goes on from 426, first token after 49 ms, 122 ms from a fresh start.
+  The full Qwen4 in Chrome (Lore, RTX 2060, a system text of 1,274 tokens, greedy, every question a new conversation), first word in s:
+
+  | | read in the warm-up | not in the warm-up | always from the beginning |
+  |---|---|---|---|
+  | first question | 2.07 | 21.58 | failed, see below |
+  | second, a new conversation | 1.76 | 2.00 | 29.65 |
+  | third, the first one again | 1.37 | 1.43 | 29.64 |
+
+  Each goes on from token 1,274, and the answers are the same letter for letter. The warm-up takes 59.7 s with the text, 25.0 without.
+- **HOLDS QWEN4 IN THE BROWSER BACK FROM MASTER: long use ends with "Array buffer allocation failed"** (found by Lore in the run above). `OPFSRangeReader` (SpawnJS) takes a new `SharedArrayBuffer` for every read, and the workers that wrote into it keep it alive.
+  Probe: 200 MB a read, read 82 fails after 16 GB. Filling the pool and a prompt of 1,300 tokens read about 9 GB. One shared array used again: no failure, and faster. Lore fixes it in SpawnJS and ML; the desktop is not affected.
 - What the user's visit before had used, in place of the list: 7.9 instead of 9.3 on a similar topic, 10.5 on another one; mixed with the list about 3 % better on average. Not built: it would mean keeping something about the user.
 - A second, slower use count for evictions (half-life 128 to 1,024 beside 32): 3 to 5 % fewer stops within a text, 1 to 4 % more in a talk that changes topic every 300 tokens. Not built.
 - Filling the pool with several experts a call: nothing to gain from a cold SATA disk, which gives 242 MB/s with 8 ranges of 0.45 MB in a call and 244 with 40 (Lore's table in qwen4-browser-2026-12-23.md). 3,000 experts, 4 GB, are about 17 s there
