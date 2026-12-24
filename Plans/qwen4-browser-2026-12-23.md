@@ -239,4 +239,17 @@ One of those runs failed: `Array buffer allocation failed`. `OPFSRangeReader` to
 | one SharedArrayBuffer for all reads | 100 of 100 in 2.6 s | 0.6 GB |
 
 SpawnJS 3.0.19 reads into a given SharedArrayBuffer, `Hub/SharedReadMemory.cs` keeps a few and hands them out again, a prompt's experts come in calls of at most 64 MB. After it: six answers in one page, 29 GB read for the prompts alone,
-no failure, at most 3.5 GB of the PC's memory. And a prompt is read twice as fast: 13 s for the 1,274 tokens instead of 22 to 30.
+no failure, at most 3.5 GB of the PC's memory. With every prompt read from its beginning on purpose the 1,274 tokens took 13 s instead of 29.6.
+
+### The times of the finished version (22:20 to 22:27, c8b162e9, SpawnJS 3.0.19-local.2)
+
+The full UD-Q2_K_XL, Chrome 159, RTX 2060 with 12 GB, an interpreted page, pool 6,950 MB, greedy, a warm-up first, warm file cache, one run each.
+
+| | first word | then | the question after it |
+|---|---|---|---|
+| a short question | 2.6 s | 121 ms a token | 1.8 s, 108 ms a token |
+| a system text of 1,274 tokens, read in the warm-up (40 s instead of 24) | 1.9 s | 154 ms | a new conversation: 1.8 s, 125 ms |
+| the same, not in the warm-up | 15.8 s (21.6 before) | 152 ms | a new conversation: 1.9 s, 122 ms |
+| a prompt of about 5,100 tokens, context 8,192 (called 4,500 above) | 48.9 s (58 to 59 before) | 145 ms | 2.7 s, 111 ms |
+
+At most 3.8 GB of the PC's memory in any of them. Not measured: other cards, Firefox and Safari, a page compiled ahead of time in this version.
