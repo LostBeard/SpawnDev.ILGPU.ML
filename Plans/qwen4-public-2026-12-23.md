@@ -63,6 +63,8 @@ What counts is the number of blocks a token with a missing expert: in Chrome eac
   Built: `ExpertPopularity` (10 KB in the library), `ExpertStore.BringPopularAsync`, `tools/qwen4exp-ref/expert_list.py`. More texts make the list better, above all the model's own answers.
 - What the user's visit before had used, in place of the list: 7.9 instead of 9.3 on a similar topic, 10.5 on another one; mixed with the list about 3 % better on average. Not built: it would mean keeping something about the user.
 - A second, slower use count for evictions (half-life 128 to 1,024 beside 32): 3 to 5 % fewer stops within a text, 1 to 4 % more in a talk that changes topic every 300 tokens. Not built.
+- Filling the pool with several experts a call: nothing to gain from a cold SATA disk, which gives 242 MB/s with 8 ranges of 0.45 MB in a call and 244 with 40 (Lore's table in qwen4-browser-2026-12-23.md). 3,000 experts, 4 GB, are about 17 s there
+  (calculated, not yet measured); the most popular come first, so a stop in between loses the least. Not built.
 - Evicting by stops instead of misses (an expert of a block that rarely stops counts more): no difference at 5,660 slots.
 - **Open, promising: the router's scores.** It computes a score for all 256 experts, the policy only sees the eight chosen ones. Counting how close each came to being chosen, on the one text with scores (179 tokens): 5 to 10 % fewer stops
   at the same half-life; bringing 8 to 32 likely experts ahead after each token: 1.4 to 4 stops fewer a token at 4,000 slots (19.6 without), for as many uploads more. Needs traces with scores of more and longer texts.
