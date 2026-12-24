@@ -2558,7 +2558,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 
         var ownedDisposables = quantizedBuffers.Cast<IDisposable>().Concat(transposeTemps).Concat(lowPBuffers).ToList();
         if (experts != null) { experts.OpenFor(expertCacheBytes); registry.Experts = experts; ownedDisposables.Add(experts); }
-        if (Kernels.ExpertRouting.Enabled && (registry.Routing = Kernels.ExpertRouting.ForModel(accelerator, graph, Operators.MoEOperator.FewTokens)) is { } routing) ownedDisposables.Add(routing);
+        if (Kernels.ExpertRouting.EnabledOn(accelerator) && (registry.Routing = Kernels.ExpertRouting.ForModel(accelerator, graph, Operators.MoEOperator.FewTokens)) is { } routing) ownedDisposables.Add(routing);
         var session = new InferenceSession(accelerator, registry, compiled, executor, pool, gpuWeights)
         {
             ModelName = graph.Name,
@@ -2642,7 +2642,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         bool withMtp = false, bool withPictures = false)
     {
         // before any kernel of the model is built, the stored ones too: a recorded step that can stop needs their sources
-        if (Kernels.ExpertRouting.Enabled && accelerator is SpawnDev.ILGPU.WebGPU.WebGPUAccelerator web) await StoppableReplay.PrepareAsync(web).ConfigureAwait(false);
+        if (Kernels.ExpertRouting.EnabledOn(accelerator) && accelerator is SpawnDev.ILGPU.WebGPU.WebGPUAccelerator web) await StoppableReplay.PrepareAsync(web).ConfigureAwait(false);
         _ = ShaderCacheStore.WarmOnceAsync(accelerator);   // starts the stored shaders' import while the model parses; the first run awaits it before its kernels load (browser WebGPU; awaiting it here put its OPFS read ahead of the parse: ~72 ms of a return visit's create, Bones 2026-11-26)
         if (!stream.CanSeek)
             throw new ArgumentException("CreateFromGGUFStreamAsync requires a seekable stream.", nameof(stream));
@@ -2909,7 +2909,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                 ? quantizedBuffers.Cast<IDisposable>().Concat(lowPBuffers).ToList() : null
         };
         if (experts != null) (session._ownedBuffers ??= new()).Add(experts);
-        if (Kernels.ExpertRouting.Enabled && (registry.Routing = Kernels.ExpertRouting.ForModel(accelerator, loadedGraph, Operators.MoEOperator.FewTokens)) is { } routing) (session._ownedBuffers ??= new()).Add(routing);
+        if (Kernels.ExpertRouting.EnabledOn(accelerator) && (registry.Routing = Kernels.ExpertRouting.ForModel(accelerator, loadedGraph, Operators.MoEOperator.FewTokens)) is { } routing) (session._ownedBuffers ??= new()).Add(routing);
         // Dynamic-shape recompilation: a Run at a growing decode length recompiles (CPU-only; GPU weights
         // are reused) rather than running the seq=1 compile shape and dropping all but the first token.
         session.EnableShapeRecompilation(graph, constSeed, floatSeed, enableOptimization: true);

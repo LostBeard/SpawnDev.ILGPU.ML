@@ -23,8 +23,12 @@ public sealed class ExpertRouting : IDisposable
     private int _changedFrom, _changedTo;                                                 // the ints of _places the device does not have yet
     private bool _disposed;
 
-    /// <summary>Whether a model that is loaded from now on gets one (env GGUF_MOE_DEVICE_CHOICE=1). On its own it saves nothing, every block still asks what it chose: that takes <see cref="Ahead"/>.</summary>
-    public static bool Enabled = Environment.GetEnvironmentVariable("GGUF_MOE_DEVICE_CHOICE") == "1";
+    /// <summary>Whether a model that is loaded from now on gets one; null: where it has been measured to pay (<see cref="EnabledOn"/>). Env GGUF_MOE_DEVICE_CHOICE=1 or 0. On its own it saves nothing, every block still asks what it chose: that
+    /// takes <see cref="Ahead"/>.</summary>
+    public static bool? Enabled = Environment.GetEnvironmentVariable("GGUF_MOE_DEVICE_CHOICE") switch { "1" => true, "0" => false, _ => null };
+
+    /// <summary>Whether a model that is loaded on this device from now on gets one: on WebGPU, whose recorded steps need it.</summary>
+    public static bool EnabledOn(Accelerator accelerator) => Enabled ?? accelerator is SpawnDev.ILGPU.WebGPU.WebGPUAccelerator;
 
     public ExpertRouter Router { get; }
     public int Blocks => _names.Length;
