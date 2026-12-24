@@ -12,6 +12,7 @@ namespace SpawnDev.ILGPU.ML;
 /// shows it is the time to read a part that was moved out. RTX 2060 with 12 GB, parts of 1 GB (tools/browser-probes/memory_probe.js, Lore, 2026-12-23): 5.1 ms each up to 9 GB, one part of 78 ms at 10 GB, all of them 370 ms
 /// from 11 GB on, no error at 13 GB, and 5.1 ms again after giving back to 9 GB.
 /// So: parts are added, all of them are read after each one, and the first slow one ends it; how much of that one still fits, quarters of it show the same way. Memory of this page that nothing used meanwhile may have been moved out instead of a part, and is not noticed.
+/// Not in WebKit (Safari): there everything is fast until the page is ended, so nothing is tried out and <see cref="WebKitMost"/> is the answer.
 /// </summary>
 public static class DeviceRoom
 {
@@ -32,6 +33,8 @@ public static class DeviceRoom
     /// (<c>MemoryPressureHandler</c>: 7 GB and 1 for each tab; 16 GB on larger ones), and the page's own memory and what is left of a page before it count as well.
     /// <para>MEASURED with the full Qwen4 in Safari 27 (Lore, 2026-12-24, one session a size): a pool of 3,000 MB answers a prompt of 14,000 characters, 4,500 ends the page while it loads; a second load in the same tab was lost with
     /// 2,600 and with 3,000, never with 2,000. This leaves that model about 2,000 (8.5 s for a short answer, against 8.2 with 2,600).</para>
+    /// <para>Nothing may be tried out there either: with the search for free memory, 11 parts of 512 MB that were given back before the load, 5 of 5 first loads ended the page before the first word. The same search with one buffer in
+    /// place of all parts lived, and so did every load without a search.</para>
     /// </summary>
     internal static long WebKitMost = 5504L << 20;
     /// <summary>Tests: whether this is WebKit; null: asks the browser.</summary>
@@ -42,18 +45,19 @@ public static class DeviceRoom
     internal static bool IsWebKit(string? userAgent) => userAgent != null && userAgent.Contains("AppleWebKit/") && !userAgent.Contains("Chrome/") && !userAgent.Contains("Chromium/");
 
     /// <summary>
-    /// Before a model that needs <paramref name="need"/> bytes is loaded on a device that cannot say what is free (WebGPU): measures whether there is room for it, and if not, sets what there is as the accelerator's
+    /// Before a model that needs <paramref name="need"/> bytes is loaded on a device that cannot say what is free (WebGPU): measures whether there is room for it (in WebKit: compares it with <see cref="WebKitMost"/>), and if not, sets what there is as the accelerator's
     /// <see cref="Accelerator.DeviceMemoryBudgetBytes"/>. From then on <see cref="Accelerator.TryGetFreeMemory"/> answers, and with it a pool of experts and <see cref="ModelResidency"/> choose as they do on CUDA. Null when nothing
     /// was measured: the device answers already, or the application set a budget, or the model is small.
     /// </summary>
     public static async Task<Found?> LimitAsync(Accelerator accelerator, long need, CancellationToken ct = default)
     {
         if (accelerator.AcceleratorType != AcceleratorType.WebGPU || need < Least || accelerator.TryGetFreeMemory(out _)) return null;
-        long t = Stopwatch.GetTimestamp(), ask = InWebKit ? Math.Clamp(WebKitMost - accelerator.AllocatedDeviceBytes, 0, need) : need;
-        var found = ask == 0 ? new Found(0, true, 0, 0) : await (Instead?.Invoke(accelerator, ask) ?? MeasureAsync(accelerator, ask, ct)).ConfigureAwait(false);
-        if (ask < need) found = found with { Bytes = Math.Min(found.Bytes, ask), Full = true };
+        long t = Stopwatch.GetTimestamp(); Found found;
+        // nothing is tried out in WebKit: reading is fast there until the page is ended, and what was given back may still count when the model comes
+        if (InWebKit) { long left = Math.Max(WebKitMost - accelerator.AllocatedDeviceBytes, 0); found = new Found(Math.Min(left, need), left < need, 0, 0); }
+        else found = await (Instead?.Invoke(accelerator, need) ?? MeasureAsync(accelerator, need, ct)).ConfigureAwait(false);
         if (found.Full) accelerator.DeviceMemoryBudgetBytes = accelerator.AllocatedDeviceBytes + found.Bytes;
-        Console.WriteLine($"[DeviceRoom] {need >> 20} MB needed, " + (found.Full ? $"{found.Bytes >> 20} MB there: set as the budget" : "there") + $" (a part {found.PartMs:F1} ms, the slowest {found.SlowestMs:F1}; {Stopwatch.GetElapsedTime(t).TotalSeconds:F1} s)");
+        Console.WriteLine($"[DeviceRoom] {need >> 20} MB needed, " + (found.Full ? $"{found.Bytes >> 20} MB there: set as the budget" : "there") + (InWebKit ? " (the limit of WebKit; " : $" (a part {found.PartMs:F1} ms, the slowest {found.SlowestMs:F1}; ") + $"{Stopwatch.GetElapsedTime(t).TotalSeconds:F1} s)");
         return found;
     }
 

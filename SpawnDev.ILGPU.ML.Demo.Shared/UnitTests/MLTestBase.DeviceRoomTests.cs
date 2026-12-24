@@ -179,11 +179,12 @@ public abstract partial class MLTestBase
             using (var given = await Load(1 << 28)) { await accelerator.SynchronizeAsync(); slot = given.Experts!.SlotBytes; rest = given.DeviceBytes - given.Experts.DeviceBytes; reserve = given.Experts.Reserve - PoolRest(accelerator); }
             await accelerator.SynchronizeAsync(); accelerator.DeviceMemoryBudgetBytes = null; using var pageHas = accelerator.Allocate1D<byte>(3 << 20); long allocated = accelerator.AllocatedDeviceBytes;
             DeviceRoom.WebKitMost = BudgetFor(accelerator, allocated + reserve + rest + 5 * slot + slot / 2);
-            // more than WebKit allows is needed (this tiny model needs less than its own limit here): what is left is asked for, and the budget is the limit even where the device had more
-            long left = DeviceRoom.WebKitMost - allocated; var limited = await DeviceRoom.LimitAsync(accelerator, 1L << 30);
-            if (asked != left || limited is not { Full: true } found || found.Bytes != left) throw new Exception($"asked for {asked} bytes and found {limited}, with {allocated} allocated of {DeviceRoom.WebKitMost}");
+            // nothing is tried out on the device, whatever is needed: what fits sets no budget, and of more (this tiny model needs less than its own limit here) what WebKit leaves is the answer
+            long left = DeviceRoom.WebKitMost - allocated; var fits = await DeviceRoom.LimitAsync(accelerator, left);
+            if (asked != -1 || fits != new DeviceRoom.Found(left, false, 0, 0) || accelerator.DeviceMemoryBudgetBytes != null) throw new Exception($"exactly what is left: asked for {asked} bytes and found {fits}, the budget {accelerator.DeviceMemoryBudgetBytes}");
+            var limited = await DeviceRoom.LimitAsync(accelerator, 1L << 30);
+            if (asked != -1 || limited != new DeviceRoom.Found(left, true, 0, 0)) throw new Exception($"asked for {asked} bytes and found {limited}, with {allocated} allocated of {DeviceRoom.WebKitMost}");
             if (accelerator.DeviceMemoryBudgetBytes != DeviceRoom.WebKitMost) throw new Exception($"the budget is {accelerator.DeviceMemoryBudgetBytes?.ToString() ?? "none"}, WebKit allows {DeviceRoom.WebKitMost}");
-            asked = -1;
             using (var tight = await Load())
             {
                 if (asked != -1) throw new Exception("the limit is known, yet the device was asked again");
@@ -191,8 +192,8 @@ public abstract partial class MLTestBase
             }
             await accelerator.SynchronizeAsync();
 
-            // the page holds more than that already: nothing is tried out; and in another browser all of it is asked for
-            accelerator.DeviceMemoryBudgetBytes = null; DeviceRoom.WebKitMost = 1; asked = -1; var none = await DeviceRoom.LimitAsync(accelerator, 1L << 30);
+            // the page holds more than that already; and in another browser all of it is asked for
+            accelerator.DeviceMemoryBudgetBytes = null; DeviceRoom.WebKitMost = 1; var none = await DeviceRoom.LimitAsync(accelerator, 1L << 30);
             if (asked != -1 || none is not { Bytes: 0, Full: true }) throw new Exception($"no room left in WebKit: asked for {asked}, found {none}");
             accelerator.DeviceMemoryBudgetBytes = null; DeviceRoom.WebKit = false; var all = await DeviceRoom.LimitAsync(accelerator, 1L << 30);
             if (asked != 1L << 30 || all is not { Full: false } || accelerator.DeviceMemoryBudgetBytes != null) throw new Exception($"another browser: asked for {asked}, found {all}, the budget {accelerator.DeviceMemoryBudgetBytes}");
