@@ -216,3 +216,10 @@ On the desktop (CUDA, a pool of 7,000 MB) the same model writes 700 tokens in 25
 
 A lost device, tested with a real crash of Chrome's GPU process in the middle of an answer (`LOSE=1`, `tools/drive-ai-chat-address.js`): the page says so after 0.8 s, the conversation stays, the model is loaded again 9 s after the click with 3/4 of
 the pool, and the next question is answered.
+
+### Compiled ahead of time or interpreted (21:05 to 21:11, in turns)
+
+Every time above is from an interpreted page. GitHub Pages publishes with `DemoAot=true`. First / second answer: interpreted 146 / 119 (cold file cache) and 122 / 108 ms a token, AOT 120 / 106. (A second AOT run gave
+127 / 152: a build of mine ran beside it, it does not count.) So the answer hardly gains: it is the card's time. The recording does: 2.8 s instead of 6.6 (warm) to 10.7 (cold file cache). The search for a slot in the pool costs 0.5 ms a token interpreted, 0.1 with AOT.
+
+Building it on NV1080: 23 minutes, with the .NET of the user folder (`%LOCALAPPDATA%/Microsoft/dotnet/dotnet.exe`), the only one there with wasm-tools for 10.0.
