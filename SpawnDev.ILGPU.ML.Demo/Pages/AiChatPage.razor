@@ -74,8 +74,12 @@
                     </dd>
                     @if (_asked.Measured != null) { <dt>Measured</dt><dd>@_asked.Measured</dd> }
                 </dl>
+                @if (_stopped)
+                {
+                    <p class="problem">The download stopped: this browser's storage takes no more. @(_fit.StoredBytes > 0 ? $"{BrowserModelFit.Gb(_fit.StoredBytes)} of {BrowserModelFit.Gb(_fit.Needs.FileBytes)} are here. Make room on the disk and start again, it goes on from there, or remove what is here." : "Nothing of the model was kept. Make room on the disk and start again.") In a private window a page may store very little: use an ordinary one.</p>
+                }
                 @if (_fit.Problem != null) { <p class="problem">@_fit.Problem</p> }
-                else if (_fit.RoomBytes == null && _fit.ToDownload > 0) { <p class="fineprint">This browser does not say how much room its storage has. If it runs out, the download stops with a message, and you can remove what is there.</p> }
+                else if (_fit.RoomBytes == null && _fit.ToDownload > 0 && !_stopped) { <p class="fineprint">This browser does not say how much room its storage has. If it runs out, the download stops with a message, and you can remove what is there.</p> }
                 <div class="choices">
                     <button class="primary start" @onclick="() => LoadModelAsync(_asked!)" disabled="@(_fit.Problem != null || _removing)">@(_fit.Stored ? "Start" : $"Download {BrowserModelFit.Gb(_fit.ToDownload)} and start")</button>
                     <button class="link" @onclick="BackToIdle" disabled="@_removing">Back</button>
@@ -258,12 +262,12 @@
     System.Threading.CancellationTokenSource? _genCts;
 
     // A large model says what it needs before anything is downloaded (GgufModelSource.GetFitAsync), and can be removed there.
-    ModelOption? _asked; BrowserModelFit? _fit; bool _sure, _removing;
+    ModelOption? _asked; BrowserModelFit? _fit; bool _sure, _removing, _stopped;
 
     async Task ChooseAsync(ModelOption model)
     {
         if (!model.Asks) { await LoadModelAsync(model); return; }
-        _asked = model; _fit = null; _sure = false; _status = ""; _state = LoadState.Asking; await InvokeAsync(StateHasChanged);
+        _asked = model; _fit = null; _sure = _stopped = false; _status = ""; _state = LoadState.Asking; await InvokeAsync(StateHasChanged);
         try
         {
             ModelsHost.BaseUrl = model.Here ? JS.Get<string>("location.origin") + "/models" : ModelsHost.DefaultBaseUrl;
@@ -282,7 +286,7 @@
         _removing = true; StateHasChanged();
         try { long bytes = await ModelSource.RemoveGgufAsync(_asked!.Repo, _asked.File); JS.Log($"[AiChat] removed {_asked.Label}: {bytes} bytes"); _fit = await ModelSource.GetFitAsync(_asked.Repo, _asked.File, _accelerator, _asked.Context); }
         catch (Exception ex) { JS.LogError($"[AiChat] removing {_asked!.Label}: {ex.Message}"); Fail($"{_asked.Label} could not be removed: {ex.Message}"); }
-        finally { _removing = _sure = false; }
+        finally { _removing = _sure = _stopped = false; }
     }
 
     async Task<bool> StartGpuAsync()
@@ -372,7 +376,7 @@
             var address = System.Web.HttpUtility.ParseQueryString(JS.Get<string>("location.search") ?? "");
             SpawnDev.ILGPU.ML.Kernels.ExpertRouting.Enabled = address["router"] switch { "1" => true, "0" => false, _ => null }; _greedy = address["greedy"] == "1";
             ModelsHost.BaseUrl = model.Here ? JS.Get<string>("location.origin") + "/models" : ModelsHost.DefaultBaseUrl;
-            _openModel = await ModelSource.OpenGgufAsync(model.Repo, model.File, download, _loadCts.Token);      // all files of a split model
+            _openModel = await ModelSource.OpenGgufAsync(model.Repo, model.File, download, model.Asks, _loadCts.Token);      // all files of a split model
 
             await using var tower = model.Tower == null ? null : await ModelSource.OpenAsync(model.Repo, model.Tower, download, _loadCts.Token);      // read during the load only
             _pipeline = await GgufTextGenerationPipeline.CreateFromStreamAsync(_accelerator, _openModel,
@@ -403,6 +407,12 @@
             _status = ""; _poolMB = (_pipeline.ExpertMemoryBytes ?? 0) >> 20;
             JS.Log($"[AiChat] ready: {model.Label} arch={_arch} format={_chatFormat} engine={_engine}{(_pipeline.EngineReason.Length > 0 ? " (" + _pipeline.EngineReason + ")" : "")}");
             if (SpawnDev.ILGPU.ML.Kernels.ExpertRouting.EnabledOn(_accelerator) && address["warm"] != "0") { _warming = WarmUpAsync(); _ = _warming.ContinueWith(_ => InvokeAsync(() => { if (!_busy) _warming = null; StateHasChanged(); })); }
+        }
+        // the storage takes no more: back to what the model needs, with what is there now, instead of an error's text
+        catch (IOException ex) when (model.Asks && ex is ModelStoreFullException or ModelStoreWriteException)
+        {
+            JS.Log($"[AiChat] the storage took no more: {ex.Message}"); _asked = model; _fit = null; _sure = false; _status = ""; _stopped = true; _state = LoadState.Asking; await InvokeAsync(StateHasChanged);
+            try { _fit = await ModelSource.GetFitAsync(model.Repo, model.File, _accelerator, model.Context); } catch (Exception again) { Fail($"This browser's storage is full, and what is stored could not be read: {again.Message}"); }
         }
         catch (OperationCanceledException) { if (DeviceGone) { _lost = true; Fail(""); } else BackToIdle(); }
         catch (Exception ex)

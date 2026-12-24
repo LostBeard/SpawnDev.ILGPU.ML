@@ -16,10 +16,15 @@ public static class GgufModelSource
 
     /// <summary><see cref="OpenGgufAsync(IModelSource, string, string, CancellationToken)"/> with progress over the whole model: the bytes of all files, of all files' total
     /// (-1 while the host does not give every size).</summary>
-    public static async Task<Stream> OpenGgufAsync(this HubModelSource source, string repoId, string filePath, IProgress<ModelDownloadProgress>? progress, CancellationToken cancellationToken = default)
+    public static Task<Stream> OpenGgufAsync(this HubModelSource source, string repoId, string filePath, IProgress<ModelDownloadProgress>? progress, CancellationToken cancellationToken = default) =>
+        source.OpenGgufAsync(repoId, filePath, progress, false, cancellationToken);
+
+    /// <summary>The same; <paramref name="mustStore"/>: for a large model, or one whose experts stay in its file: it fails with <see cref="ModelStoreFullException"/> or <see cref="ModelStoreWriteException"/> when the browser's storage takes
+    /// no more. What is stored by then stays (<see cref="GetStoredAsync"/>), and the next call goes on from there.</summary>
+    public static async Task<Stream> OpenGgufAsync(this HubModelSource source, string repoId, string filePath, IProgress<ModelDownloadProgress>? progress, bool mustStore, CancellationToken cancellationToken)
     {
         var names = GGUFSplitStream.PartNames(filePath);
-        if (progress == null || names.Length == 1) return await GGUFSplitStream.OpenAsync(filePath, name => source.OpenAsync(repoId, name, progress, cancellationToken)).ConfigureAwait(false);
+        if (progress == null || names.Length == 1) return await GGUFSplitStream.OpenAsync(filePath, name => source.OpenAsync(repoId, name, progress, mustStore, cancellationToken)).ConfigureAwait(false);
         long total = 0, done = 0;
         foreach (var name in names)
         {
@@ -29,7 +34,7 @@ public static class GgufModelSource
         }
         return await GGUFSplitStream.OpenAsync(filePath, async name =>
         {
-            var part = await source.OpenAsync(repoId, name, new Offset(progress, done, total), cancellationToken).ConfigureAwait(false);
+            var part = await source.OpenAsync(repoId, name, new Offset(progress, done, total), mustStore, cancellationToken).ConfigureAwait(false);
             done += part.Length;
             progress.Report(new ModelDownloadProgress(done, total, false));   // a cached file reports nothing by itself
             return part;

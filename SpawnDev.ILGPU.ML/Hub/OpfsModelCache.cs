@@ -323,8 +323,11 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
     /// <param name="cacheKey">Explicit cache key; derived from the URL path when omitted.</param>
     /// <param name="progress">Optional progress sink, throttled by <see cref="ProgressIntervalMs"/>.</param>
     /// <param name="ct">Cancels the download. A cancelled download leaves a resumable partial entry.</param>
-    public async Task<Stream> OpenOrDownloadAsync(string url, string? cacheKey = null,
-        IProgress<ModelDownloadProgress>? progress = null, CancellationToken ct = default)
+    public Task<Stream> OpenOrDownloadAsync(string url, string? cacheKey = null,
+        IProgress<ModelDownloadProgress>? progress = null, CancellationToken ct = default) => OpenOrDownloadAsync(url, cacheKey, progress, false, ct);
+
+    /// <summary>The same; <paramref name="mustStore"/>: fails when the browser's storage takes no more (<see cref="HttpModelDownloader.GetOrDownloadAsync(string, string, IProgress{ModelDownloadProgress}, bool, CancellationToken)"/>).</summary>
+    public async Task<Stream> OpenOrDownloadAsync(string url, string? cacheKey, IProgress<ModelDownloadProgress>? progress, bool mustStore, CancellationToken ct)
     {
         cacheKey ??= UrlToCacheKey(url);
         await EnsureInitializedAsync().ConfigureAwait(false);
@@ -340,7 +343,7 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
         // ends up with a fix or a guard the other lacks.
         try
         {
-            return await Downloader.GetOrDownloadAsync(url, cacheKey, progress, ct).ConfigureAwait(false);
+            return await Downloader.GetOrDownloadAsync(url, cacheKey, progress, mustStore, ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (IsStorageGone(ex))
         {
@@ -351,7 +354,7 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
             // again (it is recreated) and retry once: the entry is gone, so it downloads. A cache that loses its files must cost a
             // download, never the run.
             if (!await ReopenDirectoryAsync(dir).ConfigureAwait(false)) throw;
-            return await Downloader.GetOrDownloadAsync(url, cacheKey, progress, ct).ConfigureAwait(false);
+            return await Downloader.GetOrDownloadAsync(url, cacheKey, progress, mustStore, ct).ConfigureAwait(false);
         }
     }
 
