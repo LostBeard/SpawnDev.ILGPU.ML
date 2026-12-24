@@ -62,7 +62,7 @@ var (prompt, stops) = ChatTemplates.BuildChatPrompt(gen.Gguf, gen.Tokenizer, mes
 - About 110 ms a token with a pool of 7 GB, once a chat is going (106 to 119 in three runs). In the first answer 120 to 126 after `WarmUpAsync`, and 146 when the file had left the system's file cache.
 - `WarmUpAsync` on `GgufTextGenerationPipeline` takes the start out of the first answer: a short question has its first word after 2.3 to 2.7 s instead of 30. Call it after the load, while the user types; cancel it and wait for it when a message comes.
 - Publish with AOT: recording the decode step, once after the load, takes 2.8 s instead of 10.5. The tokens themselves are no faster.
-- A long system text is what a first message waits for longest. `WarmUpAsync(system: text)` reads it ahead, and each conversation that begins with it goes on behind it. Pass `thinking: true` if the conversations use it: Qwen4 writes that into the first turn. One system text
+- A long system text is what a first message waits for longest: 21.6 s to the first word with one of 1,274 tokens. `WarmUpAsync(system: text)` reads it ahead (2.1 s then), and each new conversation that begins with it goes on behind it (1.4 to 2.0 s). Pass `thinking: true` if the conversations use it: Qwen4 writes that into the first turn. One system text
   is kept at a time (from 64 tokens on), on every backend.
 
 **Drafts.** The model has a block that guesses the next tokens; the model then checks several at once. Where that cannot change a token it is on by default, which is on CUDA. `drafts: true` turns it on elsewhere,
