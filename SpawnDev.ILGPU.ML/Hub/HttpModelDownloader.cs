@@ -190,7 +190,10 @@ public class HttpModelDownloader
             {
                 var s = first ? state : await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false);
                 first = false;
-                await DownloadAsync(url, key, from, s.ETag, progress, cancellationToken).ConfigureAwait(false);
+                try { await DownloadAsync(url, key, from, s.ETag, progress, cancellationToken).ConfigureAwait(false); }
+                // An aborted request fails with the browser's own error, wherever the download was waiting. Who cancels with a token expects the token's exception (12-23: "Cancel" on the AI Chat page showed
+                // "signal is aborted without reason": the segments had no such translation, only the streaming loop).
+                catch (Exception ex) when (cancellationToken.IsCancellationRequested && ex is not OperationCanceledException) { throw new OperationCanceledException($"Model download cancelled: {url}", ex, cancellationToken); }
             }, async () => (await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false)).BytesWritten, () => LastRetries++, cancellationToken,
             makeRoom: async held =>
             {

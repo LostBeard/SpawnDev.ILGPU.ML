@@ -98,6 +98,15 @@ public sealed class ShortConvStateCache : IDisposable
         return snap;
     }
 
+    /// <summary><see cref="CreateSnapshot"/> into the buffers of an earlier one, for a state that is saved again and again.</summary>
+    internal void Save(ref Snapshot? into)
+    {
+        var s = into;
+        if (s == null || _layers.Any(l => !s.Layers.TryGetValue(l.Key, out var b) || b.Length != l.Value.Active.Length)) { s?.Dispose(); into = CreateSnapshot(); return; }
+        foreach (var (layer, ls) in _layers) s.Layers[layer].View.CopyFrom(ls.Active.View);
+        s.StatePos = StatePos;
+    }
+
     /// <summary>Put a <see cref="CreateSnapshot"/> state back (layers absent from the snapshot are untouched).
     /// Restores <see cref="StatePos"/> too - the buffers and the cursor they describe travel together.</summary>
     public void RestoreSnapshot(Snapshot snap)
