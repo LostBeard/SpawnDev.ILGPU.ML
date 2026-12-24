@@ -4,7 +4,7 @@
 // The profile folder keeps the model between runs (OPFS): put it on a disk with room for the whole model. PW: playwright-core's folder. TURNS_MAX_MIN (30): for each answer. Exit code 1 when anything failed.
 const { chromium } = require(process.env.PW || 'L:/Projects/SpawnGen/tools/studio-browser-test/node_modules/playwright-core');
 const { spawn } = require('child_process'); const fs = require('fs'), path = require('path');
-const [address, profile, ...asked] = process.argv.slice(2); const questions = asked.length ? asked : ['What is the capital of France? Answer in one sentence.', 'And of Italy?'];
+const [address, profile, ...asked] = process.argv.slice(2); /* @file: the question is what the file holds, for long ones */ const questions = asked.length ? asked.map(q => q.startsWith('@') ? fs.readFileSync(q.slice(1), 'utf8') : q) : ['What is the capital of France? Answer in one sentence.', 'And of Italy?'];
 if (!profile) { console.log('usage: see the top of this file'); process.exit(2); } fs.mkdirSync(profile, { recursive: true });
 (async () => {
   let used = 0, peak = 0; const smi = spawn('nvidia-smi', ['--query-gpu=memory.used', '--format=csv,noheader,nounits', '-lms', '200']); smi.on('error', () => {}); smi.stdout?.on('data', d => { for (const l of String(d).split('\n')) if (+l) { used = +l; peak = Math.max(peak, used); } });
