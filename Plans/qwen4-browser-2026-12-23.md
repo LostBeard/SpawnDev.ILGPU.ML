@@ -358,3 +358,12 @@ model has to be stored and that a private window may be the reason.
   that was interrupted before the fix would have gone on at the wrong place: the store drops a part larger than a part can be (`OpfsModelCache_APartThatIsTooLargeIsNotContinued`). A sync handle in a worker and a response's `pipeTo` write right there; `pipeTo` of a
   stream that hands on views does not.
 - Open: Qwen4's own tests there (the live page does not have them yet), and the storage tests with the fix, both as soon as the next version is live. And whether the full model runs: the page is not isolated, so its experts come without shared memory.
+
+**Safari keeps a second copy of what is stored** (WebKit bug 337393; seen here in Playwright's WebKit 27.2 with `tools/browser-probes/webkit_leftover_probe.js`: each closed `createWritable()` leaves its temporary file, also after the file is removed and the browser
+is closed; an aborted write leaves nothing). The page's storage estimate does not show it. PLAN, waiting for TJ's go (a workaround): in Safari the store writes through a sync access handle in a worker. Measured in Safari 27, 26.4 and on an iPhone 17:
+
+- 64 MB in 34 to 57 ms (createWritable 24 to 33); the worker has to open the file by its path, a file handle cannot be sent to it (DataCloneError)
+- a worker that ends in the middle leaves a short file, so: write under another name, flush, close, `handle.move(directory, name)` (both arguments; also onto a file that exists)
+- tests (Tuvok): a worker killed in the middle of a part; the page closed between close and rename: the sweep removes such files, never one that a second tab is writing; two tabs, and removing a model during its download, as now
+- which browser: no sign of the fault itself was found; "cannot send a file handle to a worker" is WebKit's behaviour today, and going the new way once too often costs next to nothing
+- a public issue on our side with WebKit's number. `OPFSRangeReader` needs the path as well, it reads through slices in Safari (Data)
