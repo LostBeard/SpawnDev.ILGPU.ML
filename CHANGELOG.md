@@ -38,6 +38,10 @@ Needs SpawnDev.ILGPU 5.4.96 (local arrays of more than 32 elements).
 - Fixed: a prompt run again beside a recorded decode step (WebGPU) or a captured CUDA graph could free buffers the recording still writes (WebGPU: "used in submit while destroyed").
 - Fixed: a recorded graph with a softmax (CUDA, WebGPU) lost buffers it reads when the same session then ran a larger input.
 - **Mixture-of-experts models larger than the device's memory**: the experts stay in host memory and move through a pool on the device, sized from what is free (`expertCacheBytes`). The output does not depend on the pool's size.
+- **They run in the browser too (WebGPU)**: Qwen4 35B-A3B in Chrome on an RTX 2060 takes about 110 ms a token in a chat's second answer, with a pool of 7 GB. The experts are chosen on the device, so a decode step is recorded as with other models, and it stops
+  only where an expert is not in the pool. `ExpertRouting.Enabled` (null: on for WebGPU) turns it off or on.
+- A page cannot ask how much device memory is free. `DeviceRoom` measures it before a mixture-of-experts model of more than 2 GB is loaded there (2.3 s on an RTX 2060), and sets it as the accelerator's `DeviceMemoryBudgetBytes` when the model does not fit.
+  An application that sets a budget or `expertCacheBytes` itself is not measured.
 - Split GGUF models (`name-00001-of-00003.gguf`), from files and from the hub. GGUF types IQ4_NL and Q5_K. YaRN and linear RoPE scaling from the file's keys.
 - SD Turbo runs on Wasm, for machines without a GPU: 256 x 256 in 41 s instead of 304 (fp16 convolutions on the CPU kernels). `/generate` falls back to it.
 
@@ -59,7 +63,7 @@ Needs SpawnDev.ILGPU 5.4.96 (local arrays of more than 32 elements).
 - ONNX constants stored as int16, uint16, uint32, uint64 or packed int4, uint4, int2 and uint2 are read; a model with one failed to load.
 - Decoding kept every scratch buffer it had outgrown (split K/V attention: 2.1 GB at 32,000 tokens). They grow by doubling now.
 - A run in which a node throws gives its buffers back to the pool.
-- The WebGPU, CUDA and session captures refuse graphs whose launches depend on data read back during the run (mixture-of-experts routing); such a capture ended the CUDA process.
+- The WebGPU, CUDA and session captures refuse graphs whose launches depend on data read back during the run (mixture-of-experts routing by the host); such a capture ended the CUDA process.
 - `OpfsModelCache` keeps an entry whose files another tab holds open, instead of losing track of it.
 
 **Tests**: comparisons fail on NaN and on short outputs. The xUnit project is gone; what only it covered runs on every backend with the other tests.
