@@ -92,6 +92,7 @@
         <div class="loading">
             <div class="spinner"></div>
             <p>@_status</p>
+            @if (_loaded?.Asks == true && _status.StartsWith("Downloading")) { <p class="fineprint">You can stop at any time. What is here already is kept, and the download goes on from there the next time.</p> }
             <button class="link" @onclick="CancelLoad">Cancel</button>
         </div>
     }
@@ -136,7 +137,7 @@
                 }
                 @if (_busy)
                 {
-                    <div class="msg assistant"><div class="who">Assistant</div><div class="text typing">@_streaming<span class="caret">▋</span></div></div>
+                    <div class="msg assistant"><div class="who">Assistant</div><div class="text typing">@(_streaming.Length > 0 || !_long ? _streaming : "Reading the conversation. A long text takes a while, up to a minute or two… ")<span class="caret">▋</span></div></div>
                 }
             </div>
 
@@ -252,7 +253,7 @@
     readonly List<ChatMessage> _messages = new();
 
     string _input = "";
-    bool _busy, _greedy;
+    bool _busy, _greedy, _long;
     string _streaming = "";
     System.Threading.CancellationTokenSource? _genCts;
 
@@ -309,10 +310,12 @@
     long? LessMB => _loaded?.Arch == "qwen4exp" || _poolMB > 0 || _loaded?.ExpertMB != null ? Math.Max(1000, (_poolMB > 0 ? _poolMB : _loaded?.ExpertMB ?? 6000) * 3 / 4) : null;
     string LoadAgainLabel => LessMB != null ? "Load it again with less graphics memory" : "Load it again";
 
+    bool DeviceGone => _lost || _accelerator is SpawnDev.ILGPU.WebGPU.WebGPUAccelerator { IsDeviceLost: true };
+
     void OnDeviceLost(string reason, string message)
     {
         JS.LogError($"[AiChat] device lost: {reason} {message}");
-        InvokeAsync(() => { _lost = true; _genCts?.Cancel(); _warmCts?.Cancel(); StateHasChanged(); });
+        InvokeAsync(() => { _lost = true; _genCts?.Cancel(); _warmCts?.Cancel(); if (_state == LoadState.Loading) _loadCts?.Cancel(); StateHasChanged(); });
     }
 
     async Task LoadAgainAsync()
@@ -354,10 +357,11 @@
             // no such trap: a range request fetches only what is read, so there is nothing to opt out of.
             // Per-call progress, NOT source.OnProgress: the source is a shared singleton, so the event also
             // fires for downloads other pages started, and a handler on it would outlive this page.
+            var left = new TimeLeft();
             var download = new Progress<SpawnDev.ILGPU.ML.Hub.ModelDownloadProgress>(p =>
             {
-                _status = p.Fraction is { } f
-                    ? $"Downloading {model.Label} ({model.Size}) — {f:P0}"
+                _status = p.BytesReceived == p.TotalBytes ? $"Opening {model.Label}…" : p.Fraction is { } f
+                    ? $"Downloading {model.Label} — {f:P0}{left.After(p)}"
                     : $"Downloading {model.Label} ({model.Size}) — {p.BytesReceived / 1048576} MiB";
                 InvokeAsync(StateHasChanged);
             });
@@ -397,14 +401,28 @@
             JS.Log($"[AiChat] ready: {model.Label} arch={_arch} format={_chatFormat} engine={_engine}{(_pipeline.EngineReason.Length > 0 ? " (" + _pipeline.EngineReason + ")" : "")}");
             if (SpawnDev.ILGPU.ML.Kernels.ExpertRouting.EnabledOn(_accelerator) && address["warm"] != "0") { _warming = WarmUpAsync(); _ = _warming.ContinueWith(_ => InvokeAsync(() => { if (!_busy) _warming = null; StateHasChanged(); })); }
         }
-        catch (OperationCanceledException) { BackToIdle(); }
+        catch (OperationCanceledException) { if (DeviceGone) { _lost = true; Fail(""); } else BackToIdle(); }
         catch (Exception ex)
         {
             JS.LogError($"[AiChat] load failed: {ex.GetType().Name}: {ex.Message}");
-            if (_accelerator is SpawnDev.ILGPU.WebGPU.WebGPUAccelerator { IsDeviceLost: true }) _lost = true;
+            for (int i = 0; i < 20 && !DeviceGone; i++) await Task.Delay(50);
+            if (DeviceGone) _lost = true;
             Fail($"{ex.GetType().Name}: {ex.Message}");
         }
         await InvokeAsync(StateHasChanged);
+    }
+
+    /// <summary>How far a large download is and how long it will still take, from the speed of the last half minute; nothing for a small one, or while the speed is not known.</summary>
+    sealed class TimeLeft
+    {
+        readonly Queue<(double At, long Bytes)> _seen = new(); readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
+        public string After(SpawnDev.ILGPU.ML.Hub.ModelDownloadProgress p)
+        {
+            if (p.TotalBytes < 1_000_000_000) return "";
+            double now = _clock.Elapsed.TotalSeconds; if (_seen.Count == 0 || now - _seen.Last().At >= 0.5) _seen.Enqueue((now, p.BytesReceived)); while (_seen.Count > 2 && now - _seen.Peek().At > 30) _seen.Dequeue();
+            var (at, bytes) = _seen.Peek(); string of = $", {BrowserModelFit.Gb(p.BytesReceived)} of {BrowserModelFit.Gb(p.TotalBytes)}"; double speed = now - at > 5 ? (p.BytesReceived - bytes) / (now - at) : 0; if (speed < 1000) return of;
+            double minutes = (p.TotalBytes - p.BytesReceived) / speed / 60; return of + (minutes < 1.5 ? ", about a minute left" : minutes < 90 ? $", about {minutes:F0} minutes left" : $", about {minutes / 60:F0} hours left");
+        }
     }
 
     static string Humanize(string stage) => stage switch
@@ -489,7 +507,7 @@
     async Task WarmUpAsync()
     {
         var clock = System.Diagnostics.Stopwatch.StartNew(); bool whole = false; _warmCts = new System.Threading.CancellationTokenSource();
-        try { await _pipeline!.WarmUpAsync(Settings(), ct: _warmCts.Token); whole = !_warmCts.IsCancellationRequested; } catch (Exception ex) { JS.LogError($"[AiChat] warm-up: {ex.Message}"); }
+        try { await _pipeline!.WarmUpAsync(Settings(), ct: _warmCts.Token, popularExperts: System.Web.HttpUtility.ParseQueryString(JS.Get<string>("location.search") ?? "")["list"] != "0"); whole = !_warmCts.IsCancellationRequested; } catch (Exception ex) { JS.LogError($"[AiChat] warm-up: {ex.Message}"); }
         JS.Log($"[AiChat] warm-up {(whole ? "done" : "stopped")} after {clock.Elapsed.TotalSeconds:F1} s{(_pipeline?.Generator.RecordingMs is { } r ? $", the recording {r.All / 1000:F1} s of it" : "")}");
     }
     async Task EndWarmUpAsync() { if (_warming is not { } w) return; _warmCts?.Cancel(); await w; _warming = null; }
@@ -505,6 +523,7 @@
         await ScrollToBottom(); await EndWarmUpAsync();
 
         var convo = _messages.Select(m => (m.Role, m.Content)).ToList();
+        _long = _pipeline.ExpertMisses != null && text.Length > 6000; if (_long) StateHasChanged();      // measured: 4,500 tokens in 58 s, an RTX 2060 with 12 GB
         var pictures = _messages.Select(m => m.Pictures.Count == 0 ? null : (IReadOnlyList<EncodedPicture>)m.Pictures.Select(p => p.Encoded).ToArray()).ToList();
         _genCts = new System.Threading.CancellationTokenSource();
         try
@@ -580,8 +599,9 @@
         catch (Exception ex)
         {
             JS.LogError($"[AiChat] generate failed: {ex.Message}");
-            // a lost device: what was written so far stays, and the page says what happened (its event may come after this error)
-            if (_lost || _accelerator is SpawnDev.ILGPU.WebGPU.WebGPUAccelerator { IsDeviceLost: true }) { _lost = true; if (_streaming.Trim().Length > 0) _messages.Add(new ChatMessage { Role = "assistant", Content = _streaming.Trim() + " […stopped]" }); }
+            for (int i = 0; i < 20 && !DeviceGone; i++) await Task.Delay(50);      // the browser reports a lost device a moment after what was waiting for it has failed
+            // what was written so far stays, and the page says what happened
+            if (DeviceGone) { _lost = true; if (_streaming.Trim().Length > 0) _messages.Add(new ChatMessage { Role = "assistant", Content = _streaming.Trim() + " […stopped]" }); }
             else _messages.Add(new ChatMessage { Role = "assistant", Content = $"[error: {ex.Message}]" });
         }
         finally

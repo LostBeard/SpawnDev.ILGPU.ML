@@ -177,12 +177,13 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
     /// 30 s to the first word and 10 s of recording behind it, once). It answers a small question with <paramref name="config"/>'s settings and throws the answer away. Call it when the model is loaded, while the user is still typing;
     /// cancel it when a message comes and wait for the task before generating (a recording that has begun runs to its end). The conversation is not affected.
     /// </summary>
-    public async Task WarmUpAsync(GenerationConfig? config = null, int tokens = 16, CancellationToken ct = default)
+    /// <param name="popularExperts">False: a mixture of experts' pool keeps what the small question used, and is not filled with the experts that most texts use (for comparisons).</param>
+    public async Task WarmUpAsync(GenerationConfig? config = null, int tokens = 16, CancellationToken ct = default, bool popularExperts = true)
     {
         try { await GenerateAsync(new[] { ("user", "Tell me in three sentences what you can do.") }, (config ?? new GenerationConfig()).ForTokens(Math.Max(tokens, 10)), thinking: false, ct: ct).ConfigureAwait(false); }
         catch (OperationCanceledException) { }
         // what is left of the pool is filled with experts that most texts use, until a message comes
-        if (!ct.IsCancellationRequested && _gen.BatchDecoder == null && _gen.Session.Experts is { } experts)
+        if (popularExperts && !ct.IsCancellationRequested && _gen.BatchDecoder == null && _gen.Session.Experts is { } experts)
         {
             long t = System.Diagnostics.Stopwatch.GetTimestamp(); int brought = await experts.BringPopularAsync(ct).ConfigureAwait(false);
             if (brought > 0) Console.WriteLine($"[ExpertStore] {brought} popular experts brought in {System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalSeconds:F1} s{(ct.IsCancellationRequested ? ", stopped by a message" : "")}");

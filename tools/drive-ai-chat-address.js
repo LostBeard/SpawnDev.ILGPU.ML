@@ -12,7 +12,6 @@ if (!profile) { console.log('usage: see the top of this file'); process.exit(2);
   const ctx = await chromium.launchPersistentContext(profile, { executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true, viewport: { width: 1280, height: 1000 }, args: ['--enable-unsafe-webgpu'] });
   const page = ctx.pages()[0] || await ctx.newPage(); let failed = 0; const fail = m => { failed++; console.log(`FAIL ${m}`); };
   let warmed = false; page.on('console', m => { if (/\[AiChat\] warm-up/.test(m.text())) warmed = true; });
-  await page.addInitScript(() => { const f = window.GPUAdapter && GPUAdapter.prototype.requestDevice; if (f) GPUAdapter.prototype.requestDevice = async function (...a) { return window.__device = await f.apply(this, a); }; });
   page.on('console', m => { const t = m.text(); if (/\[AiChat|DeviceRoom|expert|Expert|lost|Lost/.test(t) || m.type() === 'error') console.log(`  ${s()} ${m.type()}: ${t.slice(0, 420)}`); }); page.on('pageerror', e => fail('page error: ' + String(e).slice(0, 300))); page.on('crash', () => fail('the page crashed'));
   // COUNT=1: what the page asks of WebGPU for each token: dispatches, submits, uploads, waits for a buffer (each is a round trip to the card) and how long they take
   if (process.env.COUNT) await page.addInitScript(() => {
@@ -50,8 +49,8 @@ if (!profile) { console.log('usage: see the top of this file'); process.exit(2);
     if (process.env.WARM) for (let i = 0; i < 1200 && !warmed; i++) await page.waitForTimeout(250);      // WARM=1: as a visitor who types for a while; without it the question comes at once and stops the warm-up
     if (process.env.WAIT) await page.waitForTimeout(1000 * +process.env.WAIT);      // WAIT=seconds: more time between the warm-up and the first question
     for (let i = 0; i < questions.length; i++) {
-      if (process.env.LOSE && i === 1) {      // LOSE=1: the device is taken away while the second question is answered; the page must say so, keep the text, and answer the same question after loading again
-        await page.locator('.composer textarea').fill(questions[i]); await page.locator('.composer button.primary').click(); await page.waitForTimeout(6000); await page.evaluate(() => window.__device.destroy()); const gone = Date.now();
+      if (process.env.LOSE && i === 1) {      // LOSE=1: Chrome's GPU process is crashed (chrome://gpucrash) while the second question is answered; the page must say so, keep the text, and answer the same question after loading again
+        await page.locator('.composer textarea').fill(questions[i]); await page.locator('.composer button.primary').click(); await page.waitForTimeout(6000); const crash = await ctx.newPage(); await crash.goto('chrome://gpucrash').catch(() => {}); const gone = Date.now(); await crash.close().catch(() => {}); await page.bringToFront();
         await page.locator('.lost button').waitFor({ timeout: 60000 }); console.log(`${s()} after ${((Date.now() - gone) / 1000).toFixed(1)} s: ${(await page.locator('.lost').innerText()).replace(/\s+/g, ' ')}`); if (process.env.ASKED) await page.screenshot({ path: process.env.ASKED.replace('.png', '-lost.png') });
         const before = await page.locator('.transcript .msg').count(); await page.locator('.lost button:not([disabled])').click({ timeout: 60000 }); await page.locator('.composer textarea:not([disabled])').waitFor({ timeout: 300000 });
         const after = await page.locator('.transcript .msg').count(), typed = await page.locator('.composer textarea').inputValue(); console.log(`${s()} loaded again, ${card()}: ${before} messages before, ${after} after, in the box: ${JSON.stringify(typed.slice(0, 80))}`); if (after < 2) fail('the conversation is gone'); continue;
