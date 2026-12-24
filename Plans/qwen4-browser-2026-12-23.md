@@ -223,3 +223,20 @@ Every time above is from an interpreted page. GitHub Pages publishes with `DemoA
 127 / 152: a build of mine ran beside it, it does not count.) So the answer hardly gains: it is the card's time. The recording does: 2.8 s instead of 6.6 (warm) to 10.7 (cold file cache). The search for a slot in the pool costs 0.5 ms a token interpreted, 0.1 with AOT.
 
 Building it on NV1080: 23 minutes, with the .NET of the user folder (`%LOCALAPPDATA%/Microsoft/dotnet/dotnet.exe`), the only one there with wasm-tools for 10.0.
+
+### A system text, and memory that never came back (21:30 to 22:06)
+
+A system text of 1,274 tokens, each question a new conversation: read in the warm-up (`WarmUpAsync(system: ...)`) the first word comes after 2.1 s, else after 21.6. New conversations behind it take 1.4 to 2.0 s. The answers are the
+same, letter for letter, as when everything is read from the beginning.
+
+One of those runs failed: `Array buffer allocation failed`. `OPFSRangeReader` took a new SharedArrayBuffer for every read, and the workers that wrote into it keep it until their own garbage collection, which hardly ever comes.
+`tools/browser-probes/shared_garbage_probe.js`, 200 MB a read:
+
+| memory | reads | held at most |
+|---|---|---|
+| a new SharedArrayBuffer for every read | 82, then the error | 17.4 GB |
+| ArrayBuffers of one worker | 100 of 100 in 9.3 s | 1.0 GB |
+| one SharedArrayBuffer for all reads | 100 of 100 in 2.6 s | 0.6 GB |
+
+SpawnJS 3.0.19 reads into a given SharedArrayBuffer, `Hub/SharedReadMemory.cs` keeps a few and hands them out again, a prompt's experts come in calls of at most 64 MB. After it: six answers in one page, 29 GB read for the prompts alone,
+no failure, at most 3.5 GB of the PC's memory. And a prompt is read twice as fast: 13 s for the 1,274 tokens instead of 22 to 30.

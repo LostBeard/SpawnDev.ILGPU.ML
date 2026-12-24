@@ -125,6 +125,13 @@ public abstract partial class MLTestBase
                 var c = Some(50_000); using (var third = await ranges.ReadRangesAsync(c.Offsets, c.Counts)) Bytes(third!, c.Offsets, c.Counts, $"pair {i}, a third read");      // while both are held
                 Bytes(first, a.Offsets, a.Counts, $"pair {i}, the first"); Bytes(second, b.Offsets, b.Counts, $"pair {i}, the second");
             }
+            // given back twice, as a using around something that disposes itself does it: still one buffer, not the same one for the next two reads
+            var twice = (await ranges.ReadRangesAsync(new[] { 1L }, new[] { 1_500_000 }))!; twice.Dispose(); twice.Dispose();
+            for (int i = 0; i < 3; i++)
+            {
+                using var first = await ranges.ReadRangesAsync(new[] { 10L + i }, new[] { 1_500_000 }); using var second = await ranges.ReadRangesAsync(new[] { 2_000_000L + i }, new[] { 1_500_000 }); using var third = await ranges.ReadRangesAsync(new[] { 4_000_000L + i }, new[] { 1_500_000 });
+                Bytes(first!, new[] { 10L + i }, new[] { 1_500_000 }, "after giving back twice, the first"); Bytes(second!, new[] { 2_000_000L + i }, new[] { 1_500_000 }, "after giving back twice, the second"); Bytes(third!, new[] { 4_000_000L + i }, new[] { 1_500_000 }, "after giving back twice, the third");
+            }
             // pairs with a third: three of 1 MB at most and two of 2, of which two of each are kept; a third one is made anew each time it is needed
             int kept = SharedReadMemory.Made; for (int i = 0; i < 100; i++) { var (offsets, counts) = Some(400_000); using var got = await ranges.ReadRangesAsync(offsets, counts); Bytes(got!, offsets, counts, $"afterwards, read {i}"); }
             if (SharedReadMemory.Made != kept) throw new Exception($"{SharedReadMemory.Made - kept} more buffers for 100 reads, though some are kept"); if (SharedReadMemory.Dropped != dropped) throw new Exception("a buffer was dropped without a failure");

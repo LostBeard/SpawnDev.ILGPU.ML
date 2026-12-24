@@ -8,7 +8,9 @@ const [address, profile, ...asked] = process.argv.slice(2); /* @file: the questi
 if (!profile) { console.log('usage: see the top of this file'); process.exit(2); } fs.mkdirSync(profile, { recursive: true });
 (async () => {
   let used = 0, peak = 0; const smi = spawn('nvidia-smi', ['--query-gpu=memory.used', '--format=csv,noheader,nounits', '-lms', '200']); smi.on('error', () => {}); smi.stdout?.on('data', d => { for (const l of String(d).split('\n')) if (+l) { used = +l; peak = Math.max(peak, used); } });
-  await new Promise(r => setTimeout(r, 700)); const before = used; const t0 = Date.now(), s = () => ((Date.now() - t0) / 1000).toFixed(1) + ' s', card = () => `card ${used} MB (peak ${peak}, before ${before})`;
+  await new Promise(r => setTimeout(r, 700)); const before = used; const t0 = Date.now(), s = () => ((Date.now() - t0) / 1000).toFixed(1) + ' s', os = require('os'), ram0 = os.freemem(); let ramLeast = ram0; const ramTimer = setInterval(() => ramLeast = Math.min(ramLeast, os.freemem()), 200); ramTimer.unref();
+  // the PC's memory too: a page that keeps what it has read shows there
+  const card = () => `card ${used} MB (peak ${peak}, before ${before}), the PC's memory: ${((ram0 - os.freemem()) / 1e9).toFixed(1)} GB taken, ${((ram0 - ramLeast) / 1e9).toFixed(1)} at most`;
   const ctx = await chromium.launchPersistentContext(profile, { executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true, viewport: { width: 1280, height: 1000 }, args: ['--enable-unsafe-webgpu'] });
   const page = ctx.pages()[0] || await ctx.newPage(); let failed = 0; const fail = m => { failed++; console.log(`FAIL ${m}`); };
   let warmed = false; page.on('console', m => { if (/\[AiChat\] warm-up/.test(m.text())) warmed = true; });
