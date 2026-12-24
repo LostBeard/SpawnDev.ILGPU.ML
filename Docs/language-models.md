@@ -61,8 +61,9 @@ var (prompt, stops) = ChatTemplates.BuildChatPrompt(gen.Gguf, gen.Tokenizer, mes
 - The experts stay in the file and are read when they are needed, so they take no host memory. Serve the page cross-origin isolated: with shared memory the reads of one token (60 experts) take 48 ms instead of 73 to 80.
 - About 110 ms a token with a pool of 7 GB, once a chat is going (106 to 119 in three runs). In the first answer 120 to 126 after `WarmUpAsync`, and 146 when the file had left the system's file cache.
 - `WarmUpAsync` on `GgufTextGenerationPipeline` takes the start out of the first answer: a short question has its first word after 2.3 to 2.7 s instead of 30. Call it after the load, while the user types; cancel it and wait for it when a message comes.
+- A long prompt is read once, too: one of about 5,100 tokens takes 49 s to the first word, the next question behind it 2.7 s. A longer context also makes each token slower (145 ms in that first answer).
 - Publish with AOT: recording the decode step, once after the load, takes 2.8 s instead of 10.5. The tokens themselves are no faster.
-- A long system text is what a first message waits for longest: 21.6 s to the first word with one of 1,274 tokens. `WarmUpAsync(system: text)` reads it ahead (2.1 s then), and each new conversation that begins with it goes on behind it (1.4 to 2.0 s). Pass `thinking: true` if the conversations use it: Qwen4 writes that into the first turn. One system text
+- A long system text is what a first message waits for longest: 15.8 s to the first word with one of 1,274 tokens. `WarmUpAsync(system: text)` reads it ahead (2.0 s then, and a warm-up of 40 s instead of 24), and each new conversation that begins with it goes on behind it (1.8 to 1.9 s). Pass `thinking: true` if the conversations use it: Qwen4 writes that into the first turn. One system text
   is kept at a time (from 64 tokens on), on every backend.
 
 **Drafts.** The model has a block that guesses the next tokens; the model then checks several at once. Where that cannot change a token it is on by default, which is on CUDA. `drafts: true` turns it on elsewhere,
