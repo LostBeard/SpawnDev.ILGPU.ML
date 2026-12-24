@@ -1,4 +1,6 @@
 using ILGPU.Runtime;
+using SpawnDev.ILGPU.ML.GGUF;
+using SpawnDev.ILGPU.ML.Kernels;
 using SpawnDev.UnitTesting;
 
 namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
@@ -86,6 +88,34 @@ public abstract partial class MLTestBase
         Console.WriteLine($"[DeviceRoom] {accelerator.AcceleratorType}: {found}");
     });
 
+    // On WebGPU a pool leaves 1/16 of the budget free (ExpertStore.ReserveBytes). With this budget that is the most it leaves, 1 GB, so that Reserve - PoolRest is what it leaves beside it
+    private const long LargeBudget = 1L << 40;
+    private static long PoolRest(Accelerator accelerator) => accelerator.AcceleratorType == AcceleratorType.WebGPU ? 1L << 30 : 0;
+    /// <summary>The budget of which <paramref name="held"/> bytes are left when that is taken off.</summary>
+    private static long BudgetFor(Accelerator accelerator, long held) => accelerator.AcceleratorType == AcceleratorType.WebGPU ? held * 16 / 15 + 1 : held;
+
+    /// <summary>
+    /// What an automatic pool leaves free. In a browser 1/16 of the budget, at most 1 GB, and nothing for a prompt; before anything is measured 1/16 of the model's weights. Elsewhere 1/16 of the device and all the model works with.
+    /// </summary>
+    [TestMethod(Timeout = 60000)]
+    public async Task DeviceRoom_WhatAPoolLeavesFree() => await RunTest(async accelerator =>
+    {
+        var (bytes, _) = await LoadQwen4Tiny(); using var stream = new MemoryStream(bytes); var model = await GGUFParser.ParseHeaderAsync(stream); var graph = GGUFGraphBuilder.BuildGraph(model).Graph;
+        const long GB = 1L << 30; const int Context = 8192; const KVCachePrecision Kv = KVCachePrecision.BF16; long? before = accelerator.DeviceMemoryBudgetBytes; bool browser = accelerator.AcceleratorType == AcceleratorType.WebGPU;
+        long work = ExpertStore.WorkBytes(graph, model, Context, Kv, out long kvWanted, out long prompt);
+        // a prompt: 48 rows of the model's width for 1,024 tokens, and the residuals of three more parts that wait
+        long width = 4 * model.EmbeddingLength, rows = width * 48 * 1024, waiting = prompt - rows; if (waiting < 2 * width * 3 * 1024 || waiting % (width * 3 * 1024) != 0) throw new Exception($"a prompt takes {prompt} bytes, {rows} of them for its rows");
+        try
+        {
+            foreach (var (budget, rest) in new (long?, long)[] { (8 * GB, GB / 2), (10112L << 20, 632L << 20), (16 * GB, GB), (24 * GB, GB), (null, ExpertStore.WholeBytes(graph, model) / 16) })
+            {
+                accelerator.DeviceMemoryBudgetBytes = budget; long got = ExpertStore.ReserveBytes(accelerator, graph, model, Context, Kv, out long kv), want = browser ? rest + work - prompt : Math.Min(accelerator.MemorySize / 16, GB) + work;
+                if (got != want || kv != kvWanted) throw new Exception($"a budget of {budget?.ToString() ?? "none"}: {got} bytes stay free, {kv} of them for keys and values; expected {want} and {kvWanted}");
+            }
+        }
+        finally { accelerator.DeviceMemoryBudgetBytes = before; }
+    });
+
     /// <summary>
     /// A browser loads a mixture-of-experts model without a pool size: room for all of it leaves every expert on the device and sets no budget; less room becomes the budget, and the pool takes what the rest of the model leaves.
     /// A second model finds the budget and nothing is measured again; a given size measures nothing.
@@ -101,14 +131,16 @@ public abstract partial class MLTestBase
             accelerator.DeviceMemoryBudgetBytes = null; DeviceRoom.Least = 1;
             DeviceRoom.Instead = (_, n) => { asked++; need = n; return Task.FromResult(room is long r ? new DeviceRoom.Found(r, true, 5, 80) : new DeviceRoom.Found(n, false, 5, 5)); };
             long slot, rest, reserve;
-            using (var given = await Load(1 << 28)) { await accelerator.SynchronizeAsync(); slot = given.Experts!.SlotBytes; rest = given.DeviceBytes - given.Experts.DeviceBytes; reserve = given.Experts.Reserve; }
+            using (var given = await Load(1 << 28)) { await accelerator.SynchronizeAsync(); slot = given.Experts!.SlotBytes; rest = given.DeviceBytes - given.Experts.DeviceBytes; }
             if (asked != 0) throw new Exception("a given pool size, yet the device was measured");
+            accelerator.DeviceMemoryBudgetBytes = LargeBudget; using (var given = await Load(1 << 28)) reserve = given.Experts!.Reserve - PoolRest(accelerator);
+            await accelerator.SynchronizeAsync(); accelerator.DeviceMemoryBudgetBytes = null;
             using (var all = await Load())
             {
                 if (asked != 1 || need < reserve + 20 * slot || need > reserve + 2 * (rest + 24 * slot)) throw new Exception($"asked {asked} times, for {need} bytes; the model has {rest} and 24 experts of {slot}, and {reserve} are to stay free");
                 if (all.Experts != null || accelerator.DeviceMemoryBudgetBytes != null) throw new Exception($"room for everything, yet a pool: {all.Experts != null}, a budget: {accelerator.DeviceMemoryBudgetBytes}");
             }
-            await accelerator.SynchronizeAsync(); room = reserve + rest + 5 * slot + slot / 2; long allocated = accelerator.AllocatedDeviceBytes;
+            await accelerator.SynchronizeAsync(); long allocated = accelerator.AllocatedDeviceBytes; room = BudgetFor(accelerator, allocated + reserve + rest + 5 * slot + slot / 2) - allocated;
             using (var tight = await Load())
             {
                 if (asked != 2 || tight.Experts?.Slots != 5) throw new Exception($"asked {asked} times, {tight.Experts?.Slots.ToString() ?? "no pool, all"} slots; there was room for 5");

@@ -49,7 +49,8 @@ Greedy, after a warm-up, one run each, the same answers letter for letter. Two r
 | 7,000 | 105.9 and 111.9 | 4.1 and 4.6 | 170.7 and 168.4 | 10,650 |
 | 7,500 | 100.0 | 3.7 | 175.1 (many reads from the disk) | 11,153 |
 
-- Not measured: a long prompt. It needs about 0.7 GB of working memory that decoding never touches; whether that has to be reserved decides between 7,000 and 7,500.
+- A long prompt (17,000 characters, context 8,192, one run each): 59.1 s with a pool of 7,500 MB, 58.0 with 6,500; behind it 111 and 130 ms a token (tokens 100-200), the card's peak 11,754 and 10,756 MB. So the memory that only a prompt uses need not be kept free.
+- What the automatic size leaves free since then: 1/16 of what `DeviceRoom` found, for other programs, and nothing for a prompt. On this card both ways come to 632 MB, so it stays at 6,950 MB; a card with 8 GB gets about 240 MB more for experts (calculated).
 - With a cold file cache a read takes 6.4 to 7 ms instead of 1.1, the first answer 250 ms a token instead of 170, the warm-up 47 s instead of 20.
 
 ## What the expert pool begins with, and what leaves it (Tuvok, 12-23, simulated on Lore's seven traces)

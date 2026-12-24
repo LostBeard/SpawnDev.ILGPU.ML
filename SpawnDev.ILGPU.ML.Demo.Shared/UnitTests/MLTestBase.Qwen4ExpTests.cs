@@ -709,32 +709,32 @@ public abstract partial class MLTestBase
     public async Task Qwen4Exp_ExpertCache_FollowsTheFreeMemory() => await RunTest(async accelerator =>
     {
         var (bytes, _) = await LoadQwen4Tiny();
-        long slot, rest, reserve, reserveLong; const int Long = 1 << 20;
-        using (var stream = new MemoryStream(bytes))   // the in-memory loader keeps its transpose temporaries in a browser
-        using (var probe = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, expertCacheBytes: 1 << 28))
-        {
-            await accelerator.SynchronizeAsync();
-            slot = probe.Experts!.SlotBytes; rest = probe.DeviceBytes - probe.Experts.DeviceBytes; reserve = probe.Experts.Reserve;
-        }
-        using (var stream = new MemoryStream(bytes))
-        using (var probe = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, expertCacheBytes: 1 << 28, contextTokens: Long)) reserveLong = probe.Experts!.Reserve;
-        // one attention block with one K/V head of 32: bf16 keys and values and the store's scratch, 192 bytes a token
-        if (reserveLong - reserve < 192L * (Long - 4096)) throw new Exception($"room for {Long} tokens is {reserveLong - reserve} bytes more than for 4,096");
-        long? before = accelerator.DeviceMemoryBudgetBytes;
+        long slot, rest, reserve, reserveLong; const int Long = 1 << 20; long? before = accelerator.DeviceMemoryBudgetBytes;
         try
         {
-            accelerator.DeviceMemoryBudgetBytes = accelerator.AllocatedDeviceBytes + reserve + rest + 5 * slot + slot / 2;
+            accelerator.DeviceMemoryBudgetBytes = LargeBudget;
+            using (var stream = new MemoryStream(bytes))   // the in-memory loader keeps its transpose temporaries in a browser
+            using (var probe = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, expertCacheBytes: 1 << 28))
+            {
+                await accelerator.SynchronizeAsync();
+                slot = probe.Experts!.SlotBytes; rest = probe.DeviceBytes - probe.Experts.DeviceBytes; reserve = probe.Experts.Reserve - PoolRest(accelerator);
+            }
+            using (var stream = new MemoryStream(bytes))
+            using (var probe = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, expertCacheBytes: 1 << 28, contextTokens: Long)) reserveLong = probe.Experts!.Reserve - PoolRest(accelerator);
+            // one attention block with one K/V head of 32: bf16 keys and values and the store's scratch, 192 bytes a token
+            if (reserveLong - reserve < 192L * (Long - 4096)) throw new Exception($"room for {Long} tokens is {reserveLong - reserve} bytes more than for 4,096");
+            await accelerator.SynchronizeAsync(); accelerator.DeviceMemoryBudgetBytes = BudgetFor(accelerator, accelerator.AllocatedDeviceBytes + reserve + rest + 5 * slot + slot / 2);
             using (var stream = new MemoryStream(bytes))
             using (var tight = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream))
             {
                 if (tight.Experts == null) throw new Exception("the model does not fit the budget, yet every expert is resident");
                 if (tight.Experts.Slots != 5) throw new Exception($"{tight.Experts.Slots} slots, the budget leaves room for 5");
             }
-            accelerator.DeviceMemoryBudgetBytes = accelerator.AllocatedDeviceBytes + reserveLong + rest + 3 * slot + slot / 2;
+            accelerator.DeviceMemoryBudgetBytes = BudgetFor(accelerator, accelerator.AllocatedDeviceBytes + reserveLong + rest + 3 * slot + slot / 2);
             using (var stream = new MemoryStream(bytes))
             using (var longer = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, contextTokens: Long))
                 if (longer.Experts?.Slots != 3) throw new Exception($"{longer.Experts?.Slots.ToString() ?? "no pool, all"} slots for a context of {Long} tokens, the budget leaves room for 3");
-            accelerator.DeviceMemoryBudgetBytes = accelerator.AllocatedDeviceBytes + reserve + (1 << 28);
+            accelerator.DeviceMemoryBudgetBytes = BudgetFor(accelerator, accelerator.AllocatedDeviceBytes + reserve + (1 << 28));
             using var roomy = InferenceSession.CreateFromGGUF(accelerator, bytes);
             if (roomy.Experts != null) throw new Exception("the model fits the budget, yet its experts are in a pool");
         }

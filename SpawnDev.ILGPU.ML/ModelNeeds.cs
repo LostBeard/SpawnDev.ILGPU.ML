@@ -43,7 +43,7 @@ public sealed record ModelNeeds(string Architecture, long FileBytes, long Weight
                 long block = ExpertStore.ExpertInputs.Select(i => tensors[node.Inputs[i]]).Sum(t => GGMLTypes.TypeSize(t.Type, model.GetTensorElementCount(t)));
                 experts += block; fewest += block / node.Attributes!["n_expert"].GetInt32() * node.Attributes["n_expert_used"].GetInt32();
             }
-            return new(model.Architecture, fileBytes, ExpertStore.WholeBytes(graph, model), experts, ExpertStore.WorkBytes(graph, model, contextTokens, kv, out _), contextTokens, fewest);
+            return new(model.Architecture, fileBytes, ExpertStore.WholeBytes(graph, model), experts, ExpertStore.WorkBytes(graph, model, contextTokens, kv, out _, out _), contextTokens, fewest);
         }
         finally { model.DeferredHostReads = before; model.SourceStream = source; }
     }
