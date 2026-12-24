@@ -1,3 +1,4 @@
+using SpawnDev.SpawnJS.JSObjects;
 using SpawnDev.SpawnJS;
 
 namespace SpawnDev.ILGPU.ML.Hub;
@@ -91,6 +92,20 @@ public class HubModelSource : ICachingModelSource, IDisposable
 
     /// <summary>The browser's storage quota and usage for this origin, or null when unavailable. See <see cref="BrowserStorageEstimate"/>: the quota is not always a limit.</summary>
     public Task<BrowserStorageEstimate?> GetStorageEstimateAsync() => _cache.GetStorageEstimateAsync();
+
+    /// <summary>
+    /// Asks the browser to keep what this site stores, and says whether it does. Without that a browser may delete it when the disk fills up, and Firefox gives a site 10 GB at most; with it half of the disk. Firefox asks the
+    /// user, so call it from a click; Chrome decides by itself, without a question. True at once when it was granted before.
+    /// </summary>
+    public async Task<bool> KeepStoredAsync()
+    {
+        try
+        {
+            using var navigator = SpawnJSRuntime.Instance!.Get<Navigator>("navigator"); using var storage = navigator.Storage;
+            return await storage.Persisted().ConfigureAwait(false) || await storage.Persist().ConfigureAwait(false);
+        }
+        catch (JSException) { return false; }      // a private window, or a page that is not on https
+    }
 
     /// <inheritdoc/>
     public Task<Stream> OpenAsync(string repoId, string filePath, CancellationToken cancellationToken = default)

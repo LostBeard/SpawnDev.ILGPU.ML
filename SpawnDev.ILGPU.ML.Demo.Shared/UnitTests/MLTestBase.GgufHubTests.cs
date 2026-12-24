@@ -123,6 +123,10 @@ public abstract partial class MLTestBase
         void Is(string what, BrowserModelFit fit, string? problem) { if (problem == null ? fit.Problem != null : fit.Problem?.Contains(problem) != true) throw new Exception($"{what}: '{fit.Problem}'"); }
         Is("room and WebGPU", BrowserModelFit.Of(large, 0, false, Room(9 * GB), AcceleratorType.WebGPU), "room for 9.0 GB more, and 27.7 GB");
         Is("the browser does not say", BrowserModelFit.Of(large, 0, false, Room(BrowserStorageEstimate.ReportedWindowBytes), AcceleratorType.WebGPU), null); Is("no estimate", BrowserModelFit.Of(large, 0, false, null, AcceleratorType.WebGPU), null);
+        // Firefox: exactly 10 GiB for a site it may clear, less what is used; half of the disk once it may not. A limit clearly above Chrome's window is one, a few bytes above it are not
+        Is("Firefox, not asked yet", BrowserModelFit.Of(large, 0, false, new(10L << 30, 40_000), AcceleratorType.WebGPU), "room for 10.7 GB more"); Is("half of a small disk", BrowserModelFit.Of(large, 0, false, new(16L << 30, 0), AcceleratorType.WebGPU), "room for 17.2 GB more");
+        Is("half of a large disk", BrowserModelFit.Of(large, 0, false, new(226L << 30, 0), AcceleratorType.WebGPU), null); Is("a little above the window", BrowserModelFit.Of(large, 0, false, Room(BrowserStorageEstimate.ReportedWindowBytes + 4096), AcceleratorType.WebGPU), null);
+        if (!BrowserModelFit.Of(large, 0, false, new(10L << 30, 40_000), AcceleratorType.WebGPU).NeedsRoom || BrowserModelFit.Of(large, 0, false, new(226L << 30, 0), AcceleratorType.WebGPU).NeedsRoom || BrowserModelFit.Of(large, 27_700_000_000, true, Room(0), AcceleratorType.WebGPU).NeedsRoom) throw new Exception("NeedsRoom");
         Is("most of it is there", BrowserModelFit.Of(large, 20 * GB, false, Room(9 * GB), AcceleratorType.WebGPU), null); Is("stored", BrowserModelFit.Of(large, 27_700_000_000, true, Room(0), AcceleratorType.WebGPU), null);
         Is("no WebGPU", BrowserModelFit.Of(large, 27_700_000_000, true, null, AcceleratorType.Wasm), "no WebGPU"); Is("a small one without WebGPU", BrowserModelFit.Of(needs, 0, false, null, AcceleratorType.WebGL), null);
     });

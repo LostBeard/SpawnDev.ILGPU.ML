@@ -38,6 +38,10 @@ Needs SpawnDev.ILGPU 5.4.96 (local arrays of more than 32 elements).
 - **Qwen4 35B-A3B**, a mixture of experts of 36 GB, on a 12 GB card (CUDA): hyper-connections, Gated DeltaNet, the n-gram table read row by row from the file, sparse attention past 2,051 tokens, its chat format, and speculative
   decoding with the model's own drafts (on by default on CUDA; the same tokens). About 37 ms a token on an RTX 2060.
 - **Pictures in a chat, with Qwen4 and Qwen3.5** (and on the AI Chat page): `CreateAsync(..., mmproj: stream)` on `GgufGenerator`, or `CreateFromStreamAsync` on `GgufTextGenerationPipeline`, loads the vision tower, `Vision.EncodeAsync` takes a picture of any size, `GenerateAsync(..., pictures: ...)` several of them in one chat.
+- `HubModelSource.KeepStoredAsync` asks the browser to keep what the site stores: Firefox gives a site 10 GB, and half of the disk with it. `BrowserModelFit.NeedsRoom` says when that is worth asking.
+- Fixed: in Safari a model of more than one 128 MB part could not be opened after its download (Safari stores whole chunks where a part of one is written; SpawnJS 3.0.20 writes a copy of the part). `OpfsModelCache` drops such parts
+  of an earlier download instead of going on after them.
+- Fixed: `OpfsModelCache` in Firefox did not get over the visitor clearing the site's storage while the page is open; the next download failed.
 - [Docs/language-models.md](Docs/language-models.md): chats from GGUF files, the two engines, memory, pictures.
 - **Gemma 4 E2B and E4B**, by Joshua Bredwell (`Rpgdudester`, #4): the last blocks attend over the keys and values of an earlier one, and every block adds an embedding of its own, read row by row from the file. Text only so far. Google's own Q4_0 files give llama.cpp's tokens (171 of 171 each, fed the same text), at 22 and 38 ms a token on an RTX 4070 with CUDA.
 - A cancelled request stops while its prompt is read, about half a second of work later at most (or one layer, if that takes longer); it used to run to the prompt's end, and the next request waited. Complete parts of the prompt stay

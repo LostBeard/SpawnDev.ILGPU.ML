@@ -106,7 +106,8 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
     private const string SwapSuffix = ".crswap";
 
     /// <summary>
-    /// An entry is stored as a directory of part files of this many bytes, each committed (closed) as soon as it is full. Default 128 MiB.
+    /// An entry is stored as a directory of part files of this many bytes, each committed (closed) as soon as it is full. Default 128 MiB. Set lower than it was, entries stored
+    /// with larger parts count as wrong and are downloaded again.
     /// </summary>
     /// <remarks>
     /// 🔴 WHY PARTS (2026-11-27, the live /video demo, TJ's OS drive nearly filled). Outside a dedicated worker OPFS can only be written through
@@ -361,11 +362,13 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
     /// <summary>
     /// True when <paramref name="ex"/> (or an inner exception) says the stored files are gone: OPFS's NotFoundError (the entry or the cache directory
     /// itself no longer exists), the FileNotFoundException OPFSStream throws for a missing entry, or <see cref="StoredFileLostException"/>.
+    /// Firefox says UnknownError ("Unknown failure") when something is to be created in a directory that is gone (tools/browser-probes/opfs_cleared_probe.js); what else that name may mean, opening the directory again and
+    /// trying once more does no harm, and a second failure is reported.
     /// </summary>
     internal static bool IsStorageGone(Exception? ex)
     {
         for (var e = ex; e != null; e = e.InnerException)
-            if (e is JSException { Name: "NotFoundError" } or StoredFileLostException or FileNotFoundException) return true;
+            if (e is JSException { Name: "NotFoundError" or "UnknownError" } or StoredFileLostException or FileNotFoundException) return true;
         return false;
     }
 
@@ -755,8 +758,8 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
 
     /// <summary>
     /// The committed parts of an entry in order, as File objects the caller disposes; null when the entry has no parts directory. Parts count from
-    /// index 0 up to the first one missing or empty: a part under its name is always whole (see <see cref="PartBytes"/>), an empty one was created and
-    /// never committed. <paramref name="keep"/> receives the handles of those files, which the caller then disposes too.
+    /// index 0 up to the first one missing, empty or too large: a part under its name is always whole (see <see cref="PartBytes"/>), an empty one was created and
+    /// never committed, one larger than <see cref="PartBytes"/> is wrong. <paramref name="keep"/> receives the handles of those files, which the caller then disposes too.
     /// </summary>
     private async Task<List<SpawnDev.SpawnJS.JSObjects.File>?> ReadPartFilesAsync(string cacheKey, List<FileSystemFileHandle>? keep = null)
     {
@@ -787,7 +790,8 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
                 for (int i = 0; i < got.Length; i++)
                 {
                     var f = got[i];
-                    if (ended || f == null || f.Size <= 0) { ended = true; f?.Dispose(); continue; }   // an empty part was created and never committed
+                    // an empty part was created and never committed. One larger than a part was written by Safari before SpawnJS 3.0.20, whole chunks instead of their parts: its bytes and all after it are in the wrong place
+                    if (ended || f == null || f.Size <= 0 || f.Size > Math.Max(1, PartBytes)) { ended = true; f?.Dispose(); continue; }
                     files.Add(f);
                     if (keep != null) { keep.Add(ordered[i]); byIndex.Remove(i); }
                 }

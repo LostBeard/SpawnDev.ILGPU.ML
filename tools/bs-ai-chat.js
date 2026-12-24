@@ -5,14 +5,17 @@ const dir = process.env.BS_DIR || 'L:/Projects/SpawnGen/tools/studio-browser-tes
 const base = process.env.URL, name = process.env.MODEL || 'Qwen4 35B', most = +(process.env.MOST_MIN || 60), questions = process.argv.slice(2); let failed = 0;
 (async () => {
   const o = { name: 'AI Chat: ' + name, build: 'ILGPU.ML Qwen4', local: !!process.env.LOCAL_ID, localIdentifier: process.env.LOCAL_ID, osVersion: process.env.BS_OS_VERSION };
-  let b, c; if (process.env.PRIVATE) c = await (b = await bs.connect(o)).newContext({ viewport: { width: 1280, height: 900 } }); else ({ browser: b, context: c } = await bs.connectOrdinary(o)); const t0 = Date.now(), s = () => ((Date.now() - t0) / 1000).toFixed(0) + ' s'; let page = null;
+  // FIREFOX=<profile folder>: Playwright's Firefox on this PC instead, in an ordinary window; WITHOUT=<file name>: a script of the page that is not loaded
+  let b, c; if (process.env.FIREFOX) { c = await require(dir + '/node_modules/playwright-core').firefox.launchPersistentContext(process.env.FIREFOX, { headless: false, viewport: { width: 1280, height: 900 }, firefoxUserPrefs: { 'dom.webgpu.enabled': true, 'gfx.webgpu.ignore-blocklist': true, 'dom.storageManager.prompt.testing': true, 'dom.storageManager.prompt.testing.allow': true } }); b = c; if (process.env.WITHOUT) await c.route('**/' + process.env.WITHOUT, r => r.abort()); }
+  else if (process.env.PRIVATE) c = await (b = await bs.connect(o)).newContext({ viewport: { width: 1280, height: 900 } }); else ({ browser: b, context: c } = await bs.connectOrdinary(o)); const t0 = Date.now(), s = () => ((Date.now() - t0) / 1000).toFixed(0) + ' s'; let page = null;
   const fail = why => { failed++; console.log('FAIL ' + why); };
   try {
-    page = await c.newPage(); if (!process.env.PRIVATE) await page.setViewportSize({ width: 1280, height: 900 }).catch(() => { }); let warmed = false, lost = false;
+    page = await c.newPage(); if (!process.env.PRIVATE && !process.env.FIREFOX) await page.setViewportSize({ width: 1280, height: 900 }).catch(() => { }); let warmed = false, lost = false;
     page.on('console', m => { const t = m.text(); if (/warm-up/.test(t)) warmed = true; if (/device lost/.test(t)) lost = true; if (/\[AiChat|DeviceRoom|ExpertStore|ModelDownload|HttpModelDownloader|quota|lost/i.test(t) || m.type() === 'error') console.log(`  ${s()} ${m.type()}: ${t.slice(0, 460)}`); });
     page.on('pageerror', e => fail('page error: ' + String(e).slice(0, 300))); page.on('crash', () => fail('the page crashed'));
     await page.goto(new URL('ai-chat?' + (process.env.QUERY || 'greedy=1'), base).href, { waitUntil: 'load', timeout: 180000 }); const row = page.locator('.models li', { hasText: name }); await row.waitFor({ timeout: 180000 });
-    await row.click(); const start = page.locator('.asking button.start'); await start.waitFor({ timeout: 180000 }); console.log(`${s()} ${(await page.locator('.asking').innerText()).replace(/\s+/g, ' ')}`); await start.click();
+    await row.click(); const start = page.locator('.asking button.start'); await start.waitFor({ timeout: 180000 }); console.log(`${s()} ${(await page.locator('.asking').innerText()).replace(/\s+/g, ' ')}`); const room = page.locator('.asking button', { hasText: 'more room' }); if (await room.count()) { await room.click(); await room.waitFor({ state: 'detached', timeout: 60000 }).catch(() => { }); console.log(`${s()} asked for more room: ${(await page.locator('.asking .problem').allInnerTexts()).join(' ') || 'nothing is in the way now'}`); }
+    await start.click();
     // poll all the time: BrowserStack ends a session whose connection is silent
     let last = '', said = 0, stopped = false; const until = Date.now() + most * 60000;
     while (Date.now() < until) {
@@ -32,5 +35,5 @@ const base = process.env.URL, name = process.env.MODEL || 'Qwen4 35B', most = +(
     }
     if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT });
   } catch (e) { fail(bs.mask(e.message || e).slice(0, 700)); if (page && process.env.SHOT) await page.screenshot({ path: process.env.SHOT }).catch(() => { }); }
-  finally { if (page) await bs.markSession(page, !failed, failed ? 'see the log' : 'ok').catch(() => { }); await b.close().catch(() => { }); console.log(failed ? `${failed} FAILED` : 'ALL OK'); process.exit(failed ? 1 : 0); }
+  finally { if (page && !process.env.FIREFOX) await bs.markSession(page, !failed, failed ? 'see the log' : 'ok').catch(() => { }); await b.close().catch(() => { }); console.log(failed ? `${failed} FAILED` : 'ALL OK'); process.exit(failed ? 1 : 0); }
 })().catch(e => { console.error(bs.mask(e.message || e).slice(0, 400)); process.exit(1); });

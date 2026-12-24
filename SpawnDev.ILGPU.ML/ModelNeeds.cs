@@ -52,23 +52,29 @@ public sealed record ModelNeeds(string Architecture, long FileBytes, long Weight
 /// <summary>A model's needs held against one browser (<see cref="GgufModelSource.GetFitAsync"/>).</summary>
 /// <param name="StoredBytes">What this browser stores of it already.</param>
 /// <param name="Stored">All of it is stored: nothing is downloaded.</param>
-/// <param name="RoomBytes">The room left in the browser's storage; null when the browser does not say (<see cref="BrowserStorageEstimate.HeadroomIsOpenEnded"/>).</param>
+/// <param name="RoomBytes">The room left in the browser's storage; null when the browser does not say: Chrome always names 10 GiB more than is used. Clearly more than that is a real limit (Firefox names half of the disk once it may keep the
+/// site's data), though not a promise: the disk can be fuller than that, and then the download stops with <see cref="ModelStoreFullException"/>.</param>
 /// <param name="Problem">Why it does not work here, in words for the user; null when nothing is known against it.</param>
 public sealed record BrowserModelFit(ModelNeeds Needs, long StoredBytes, bool Stored, long? RoomBytes, string? Problem)
 {
     /// <summary>A program of WebAssembly addresses at most 4 GB: a model on the Wasm and WebGL backends has to fit in there.</summary>
     internal const long WasmBytes = 4L << 30;
 
+    /// <summary>The model does not fit into the room this browser gives now: <see cref="HubModelSource.KeepStoredAsync"/> may get more (Firefox), then ask again.</summary>
+    public bool NeedsRoom => RoomBytes is long room && room < ToDownload;
+
     /// <summary>What is still to be downloaded.</summary>
     public long ToDownload => Stored ? 0 : Math.Max(0, Needs.FileBytes - StoredBytes);
 
     internal static BrowserModelFit Of(ModelNeeds needs, long storedBytes, bool stored, BrowserStorageEstimate? storage, AcceleratorType? backend)
     {
-        var fit = new BrowserModelFit(needs, storedBytes, stored, storage is { HeadroomIsOpenEnded: false } s ? s.Headroom : null, null);
+        long? room = storage?.Headroom;
+        if (room is >= BrowserStorageEstimate.ReportedWindowBytes and < BrowserStorageEstimate.ReportedWindowBytes + (1L << 30)) room = null;      // Chrome's window, with some play: a visitor must not be turned away for a few bytes
+        var fit = new BrowserModelFit(needs, storedBytes, stored, room, null);
         if (backend is AcceleratorType.Wasm or AcceleratorType.WebGL && needs.LeastDeviceBytes > WasmBytes)
             return fit with { Problem = $"This browser offers no WebGPU here. Without it a model has to fit into 4 GB, and this one needs at least {Gb(needs.LeastDeviceBytes)}." };
-        if (fit.RoomBytes is long room && room < fit.ToDownload)
-            return fit with { Problem = $"This browser has room for {Gb(room)} more, and {Gb(fit.ToDownload)} are still to be downloaded." };
+        if (fit.NeedsRoom)
+            return fit with { Problem = $"This browser has room for {Gb(fit.RoomBytes!.Value)} more, and {Gb(fit.ToDownload)} are still to be downloaded." };
         return fit;
     }
 

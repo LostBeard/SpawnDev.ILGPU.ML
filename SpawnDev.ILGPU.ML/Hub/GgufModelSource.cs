@@ -66,7 +66,11 @@ public static class GgufModelSource
     public static async Task<BrowserModelFit> GetFitAsync(this HubModelSource source, string repoId, string filePath, global::ILGPU.Runtime.Accelerator? accelerator = null, int contextTokens = 4096, CancellationToken cancellationToken = default)
     {
         var needs = await source.GetNeedsAsync(repoId, filePath, contextTokens, cancellationToken).ConfigureAwait(false);
+        if (!await source.Cache.IsAvailableAsync().ConfigureAwait(false))
+            return new BrowserModelFit(needs, 0, false, null, "This browser gives the page no storage, and a model has to be stored to run. Some browsers do that in a private window: try an ordinary one.");
         var (bytes, complete) = await source.GetStoredAsync(repoId, filePath, cancellationToken).ConfigureAwait(false);
+        // The estimate comes after the look into the storage, on purpose: a Firefox that has stored nothing names exactly 10 GiB, the number Chrome always names, and would count as "does not say". Once the storage's folder was asked for,
+        // 491,520 bytes are used there (measured in Firefox 157), and the number is a limit.
         return BrowserModelFit.Of(needs, bytes, complete, await source.GetStorageEstimateAsync().ConfigureAwait(false), accelerator?.AcceleratorType);
     }
 

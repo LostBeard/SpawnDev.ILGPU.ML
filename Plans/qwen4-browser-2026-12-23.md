@@ -293,3 +293,77 @@ minutes there was no answer. Now the download of a large model stops with a mess
 | 300 tokens, the first question and the fourth | 15.2 to 15.7 s, 11.3 to 11.5 | 29.9 s, 15.6 |
 
 The same answers. The PC has 32 GB, so most of the file was in Windows' cache; a PC with 16 GB is not measured. Tuvok puts the rule for it into `ExpertStore`.
+
+### Firefox (2026-12-24, Playwright's Firefox 159 on a BrowserStack Mac, and 157 here on the RTX 2060)
+
+First run: 39 passed, 18 failed. 17 of them for one reason: the scan of Gated DeltaNet bound 10 storage buffers, Firefox gives 9 there (Chrome exactly 10, WebGPU promises 8). It binds 8 now. The other one was a wrong expectation in a test.
+
+**Room.** Firefox gives a site 10 GiB, and half of the disk once the visitor allows it to keep its data. The page asks for that (`HubModelSource.KeepStoredAsync`), and says before the download when it was refused or is still too little
+(`tools/drive-ai-chat-room.js`). Half of the disk is not what is free: a fuller disk shows only during the download, which then stops with a message; not tested with a full disk.
+
+**Storage cleared while the page is open.** Firefox says UnknownError where Chrome says NotFoundError when something is created in a folder that is gone (`tools/browser-probes/opfs_cleared_probe.js`), so the cache did not open its folder again. It does now.
+
+**Slow waiting.** Every result that is read back takes 100 ms (`tools/browser-probes/firefox_roundtrip.js`; Chrome 0.5): Firefox looks for finished work every 100 ms and at every submit (Data, from its source; gone in version 164). SpawnDev.ILGPU 5.4.97
+submits nothing while somebody waits, then it is 1 ms. What that is worth, measured with a script in the page that did the same (branch lore/eight-bindings, commit 297cacc9; not merged):
+
+| | without | with |
+|---|---|---|
+| the full Qwen4 on the RTX 2060, first answer | 752 ms a token | 162 |
+| second answer | 610 | 134 |
+| `GgufGenerator_KeptStates_ReadNoSystemTextTwice` on the Mac | over 600 s, its limit | 31.7 s |
+| `MoE_ChosenOnTheDevice_MatchesTheHost` | 114 s | 5.9 s |
+
+**On ILGPU 5.4.97-local.3 (12-24, no script in the page), beside 5.4.96.** The full model, RTX 2060, greedy, automatic pool, ms a token in the first and the second answer; the answers are the same to the letter in each browser:
+
+| | 5.4.96 | 5.4.97-local.3 |
+|---|---|---|
+| Firefox 157 | 752 and 610 | 150 and 130 (second run; the first compiled the shaders beside another test: 199 and 154) |
+| Chrome 159 | 115 to 121 and 102 to 119 | 121 and 104 (pool from 10,624 MB), 103 and 91 (from 11,136 MB) |
+| Chrome against llama.cpp | 179 of 183, at most 0.314 | the same |
+
+Chrome's better run had more memory for experts, so it says nothing about the library.
+
+**Is it right there?** Its answers part from Chrome's after 514 and 124 characters, so (Tuvok's question) a wrong kernel had to be ruled out. All on the RTX 2060:
+
+| | Chrome | Firefox |
+|---|---|---|
+| the full model against llama.cpp's greedy tokens (`&check=`) | 179 of 183, 173 of 174 where its lead is 0.5 or more | the same, and the same four positions differ |
+| largest log-probability difference in the four texts | 0.314, 0.081, 0.016, 0.216 | 0.314, 0.081, 0.016, 0.216 |
+| the small model's logits against the reference: prefill, decode, sparse, prompt in parts | 1.77e-6, 2.06e-6, 1.71e-6, 1.07e-6 | 2.10e-6, 1.92e-6, 2.10e-6, 1.22e-6 |
+
+So no kernel computes wrongly there; a free answer tips at a near tie. Chrome does that by itself: two runs on this card gave the same first answer and parted in the second after 775 characters, where the M6 and the M2 part too. Subgroups are not the
+reason (Firefox has none on this card): none of the 42 shaders of the small model uses them. `tools/browser-probes/tests_here.js` prints the tests' own numbers in one browser; `HIDE=<feature>` in `tools/drive-ai-chat-address.js` hides a feature.
+
+**Reads that never ended.** In Firefox 159 on a Mac 5 of about 250 page loads with the storage tests hung. A trace (`TRACE=1` in `tools/browser-probes/tests_here.js`) showed no open call to the file system, all eight workers alive, and parts of a read
+handed to other workers and never come back: those workers had got a `messageerror`, several within a moment, and the messages after them arrived. SpawnJS's `OPFSRangeReader` did not listen for that; in Qwen4 an answer would have stopped midway. Fixed there
+(SpawnJS 3.0.20): a lost message is reported and sent again, a lost answer asked for again (Data).
+
+What sets it off is not known. `tools/browser-probes/shared_port_probe.js`, without any code of ours, lost 2 of 20,000 messages once in Firefox 157 on this PC, then none of 90,000, and none of 2.6 million in 159 on a Mac.
+
+### WebKit (Playwright's build 27.2 on a BrowserStack Mac, 2026-12-24, not Safari itself)
+
+Qwen4's tests: 53 passed, 0 failed, 3 skipped (kernels, the small model, drafts, routing, recorded steps). The page gets no storage there, so nothing that reads a stored model was tested, and the full model cannot run; Safari's ordinary windows are open.
+
+It needed SpawnDev.AsyncFileSystem 2.3.1. The browser refuses the page its file system there (`navigator.storage.getDirectory()`: "The operation failed for an unknown transient reason"), and `AsyncFSFileSystemDirectoryHandle` 2.3.0, registered in
+Program.cs as a background service, let that end the program: no page of the demo started. The same in Chrome when a script refuses the file system. With 2.3.1 all 30 pages come up so (`tools/drive-demo-no-storage.js`), and the AI Chat page says that a
+model has to be stored and that a private window may be the reason.
+
+### Safari itself (27 on a Mac, 26 on an iPhone 17 and an iPad Pro, BrowserStack, 2026-12-24; the live page of 12-21)
+
+`node tools/bs-safari-tests.js WebGPUTests.<test> ...` runs named tests of a deployed page there, over WebDriver. A page from this PC does not work: Safari stops at the test certificate.
+
+- The page starts, with WebGPU (44 storage buffers a stage, no subgroups), storage (82 GB on the Mac, 41 on the others), and no shared memory (GitHub Pages: not isolated there).
+- **A model of more than one 128 MB part cannot be opened after its download.** Safari's `FileSystemWritableFileStream.write` stores the whole buffer under a view, and the store writes parts of chunks at the borders of its parts. 5 of 13 storage tests
+  fail; with a script in the page that copies such parts 12 pass, and the 13th expected Safari to make a deleted folder anew when it is only listed (changed). Fixed in SpawnJS 3.0.20. A download
+  that was interrupted before the fix would have gone on at the wrong place: the store drops a part larger than a part can be (`OpfsModelCache_APartThatIsTooLargeIsNotContinued`). A sync handle in a worker and a response's `pipeTo` write right there; `pipeTo` of a
+  stream that hands on views does not.
+- Open: Qwen4's own tests there (the live page does not have them yet), and the storage tests with the fix, both as soon as the next version is live. And whether the full model runs: the page is not isolated, so its experts come without shared memory.
+
+**Safari keeps a second copy of what is stored** (WebKit bug 337393; seen here in Playwright's WebKit 27.2 with `tools/browser-probes/webkit_leftover_probe.js`: each closed `createWritable()` leaves its temporary file, also after the file is removed and the browser
+is closed; an aborted write leaves nothing). The page's storage estimate does not show it. PLAN, waiting for TJ's go (a workaround): in Safari the store writes through a sync access handle in a worker. Measured in Safari 27, 26.4 and on an iPhone 17:
+
+- 64 MB in 34 to 57 ms (createWritable 24 to 33); the worker has to open the file by its path, a file handle cannot be sent to it (DataCloneError)
+- a worker that ends in the middle leaves a short file, so: write under another name, flush, close, `handle.move(directory, name)` (both arguments; also onto a file that exists)
+- tests (Tuvok): a worker killed in the middle of a part; the page closed between close and rename: the sweep removes such files, never one that a second tab is writing; two tabs, and removing a model during its download, as now
+- which browser: no sign of the fault itself was found; "cannot send a file handle to a worker" is WebKit's behaviour today, and going the new way once too often costs next to nothing
+- a public issue on our side with WebKit's number. `OPFSRangeReader` needs the path as well, it reads through slices in Safari (Data)
