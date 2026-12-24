@@ -41,14 +41,14 @@
                 {
                     <tr>
                         <td class="cache-key">
-                            @m.Key
+                            @(m.Files > 1 ? $"{m.Name} ({m.Files} files)" : m.Name)
                             @if (!m.Complete)
                             {
                                 <span class="cache-badge dl">partial</span>
                             }
                         </td>
                         <td class="cache-right cache-size">@FormatBytes(m.SizeBytes)</td>
-                        <td class="cache-right"><button class="cache-btn danger small" @onclick="() => Remove(m.Key)" disabled="@_busy">Remove</button></td>
+                        <td class="cache-right"><button class="cache-btn danger small" @onclick="() => Remove(m)" disabled="@_busy">Remove</button></td>
                     </tr>
                 }
             </tbody>
@@ -135,7 +135,7 @@
 </style>
 
 @code {
-    private IReadOnlyList<ModelStoreEntry> _models = Array.Empty<ModelStoreEntry>();
+    private List<Stored> _models = new();
     private long _totalBytes;
     private bool _loading = true;
     private bool _busy;
@@ -204,9 +204,7 @@
             // ListAsync returns empty both when OPFS is unavailable and when nothing is cached;
             // IsAvailableAsync distinguishes them so the user gets the right message.
             _opfsAvailable = await ModelSource.IsAvailableAsync();
-            var entries = (await Store.ListAsync()).ToList();
-            entries.Sort((a, b) => b.SizeBytes.CompareTo(a.SizeBytes));
-            _models = entries;
+            _models = Models(await Store.ListAsync()).OrderByDescending(m => m.SizeBytes).ToList();
             _totalBytes = await Store.GetTotalSizeAsync();
             _downloads = ModelSource.ActiveDownloads;
         }
@@ -214,13 +212,21 @@
         finally { _loading = false; _busy = false; StateHasChanged(); }
     }
 
-    private async Task Remove(string key)
+    /// <summary>What is stored, a model a row: the files of a split GGUF (name-00001-of-00002.gguf) are one model, complete when all of them are there. Removing one file of it would leave the others, which nothing can use, on the visitor's disk.</summary>
+    private sealed record Stored(string Name, string[] Keys, long SizeBytes, bool Complete, int Files);
+    private static IEnumerable<Stored> Models(IReadOnlyList<ModelStoreEntry> entries) => entries.GroupBy(e => SpawnDev.ILGPU.ML.GGUF.GGUFSplitStream.PartNames(e.Key)[0]).Select(g =>
+    {
+        int files = SpawnDev.ILGPU.ML.GGUF.GGUFSplitStream.PartNames(g.Key).Length; string name = files > 1 ? g.Key.Replace($"-00001-of-{files:D5}", "") : g.Key;
+        return new Stored(name, g.Select(e => e.Key).ToArray(), g.Sum(e => e.SizeBytes), g.Count() == files && g.All(e => e.Complete), files);
+    });
+
+    private async Task Remove(Stored model)
     {
         _busy = true; StateHasChanged();
         try
         {
-            await Store.RemoveAsync(key);
-            _status = $"Removed \"{key}\" — it will re-download next time a demo needs it.";
+            foreach (var key in model.Keys) await Store.RemoveAsync(key);
+            _status = $"Removed \"{model.Name}\" — it will re-download next time a demo needs it.";
         }
         catch (Exception ex) { _status = $"Remove failed: {ex.Message}"; }
         finally { _busy = false; }
