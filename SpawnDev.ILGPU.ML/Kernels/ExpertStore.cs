@@ -792,8 +792,8 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
 
     /// <summary>
     /// Fills the pool with the experts that are popular in general, the most popular first, until it holds the best it has room for or <paramref name="ct"/> says stop: for the time a user is reading or typing. Whatever was used before is
-    /// forgotten, so this belongs before the first real prompt: after a warm-up, whose text means nothing. SIMULATED on seven texts, each with a list made from the other six, 5,660 slots (7 GB of Qwen4's UD-Q2_K_XL): 8.6 blocks a token with
-    /// a missing expert over the first 200 tokens instead of 11.2 after a warm-up; at 8,000 slots 2.7 instead of 10.6. The store takes no other call meanwhile: cancel, and wait for the task. Returns how many experts it brought.
+    /// forgotten, so this belongs before the first real prompt: after a warm-up, whose text means nothing. SIMULATED on 18 chat answers without thinking, each with a list that has not seen its question, 5,624 slots (7 GB of Qwen4's UD-Q2_K_XL):
+    /// the prompt lacks 796 experts instead of 1,090 after a warm-up, and over the first 200 tokens 6.0 blocks a token have a missing expert instead of 8.0; at 8,000 slots 174 and 1.6 instead of 1,090 and 7.5. The store takes no other call meanwhile: cancel, and wait for the task. Returns how many experts it brought.
     /// </summary>
     internal async Task<int> BringPopularAsync(CancellationToken ct = default)
     {

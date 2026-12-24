@@ -58,7 +58,7 @@ public abstract partial class MLTestBase
 
     /// <summary>
     /// The list in the library for Qwen4-35B-A3B (<see cref="ExpertPopularity"/>) on a real text that it was not made from (the C# text of <see cref="ExpertSlotPolicy_RealTrace_MatchesTheSimulator"/>), with a pool of 5,660 experts, 7 GB: it must save at
-    /// least three of ten blocks with a missing expert in the first 50 tokens (measured with the first list, seven texts: 1,385 -> 819). It is found by the name in the file, however that is written, and a model it does not fit gets none.
+    /// least three of ten blocks with a missing expert in the first 50 tokens (measured: 1,385 -> 887; a list of plain texts alone, 819, knew no chat prompt, see <see cref="ExpertPopularity_Qwen4List_KnowsTheChatPrompt"/>). It is found by the name in the file, however that is written, and a model it does not fit gets none.
     /// </summary>
     [TestMethod]
     public async Task ExpertPopularity_Qwen4List_SavesStopsOnAnotherText()
@@ -84,6 +84,23 @@ public abstract partial class MLTestBase
         }
         int without = Stops(false), with = Stops(true); Console.WriteLine($"[ExpertPopularity] blocks with a missing expert in {T} tokens: {without} from an empty pool, {with} with the list");
         if (without != 1385 || with > 0.7 * without) throw new Exception($"{without} blocks with a missing expert from an empty pool (expected 1385), {with} with the list");
+    }
+
+    /// <summary>
+    /// What a chat waits for before the first word: the experts its prompt needs and the pool lacks, about 1.5 ms each in Chrome. A list made of plain texts only knew nothing of the chat format every prompt begins with, and the first word came
+    /// LATER with it than without. On the recorded prompt of a short conversation the list was not made from (33 tokens, 2,753 experts), 5,660 slots filled from the list lacked 1,003 with that list and lack 358 with this one: at most a quarter.
+    /// </summary>
+    [TestMethod]
+    public async Task ExpertPopularity_Qwen4List_KnowsTheChatPrompt()
+    {
+        const int Prompt = 33, L = 40, K = 8, Experts = 256;
+        var list = ExpertPopularity.Of("Qwen4-35B-A3B", L, Experts) ?? throw new Exception("no list for Qwen4-35B-A3B");
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        var trace = await http.GetByteArrayAsync("test-models/qwen4-routing-chat-49x40x8.bin");
+        var policy = new ExpertSlotPolicy(L, Experts, 5660); foreach (var x in policy.StartFrom(list)) policy.Exchange(x);
+        var needed = new HashSet<(int Block, int Expert)>(); for (int t = 0; t < Prompt; t++) for (int l = 0; l < L; l++) for (int i = 0; i < K; i++) needed.Add((l, trace[(t * L + l) * K + i]));
+        int missing = needed.Count(x => policy.SlotOf(x.Block, x.Expert) < 0); Console.WriteLine($"[ExpertPopularity] a chat's first prompt needs {needed.Count} experts, {missing} are not in the pool");
+        if (needed.Count != 2753 || missing > needed.Count / 4) throw new Exception($"{missing} of {needed.Count} experts (expected 2753) of a chat's first prompt are not in the pool");
     }
 
     /// <summary>
