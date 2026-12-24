@@ -175,6 +175,12 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
     {
         try { await GenerateAsync(new[] { ("user", "Tell me in three sentences what you can do.") }, (config ?? new GenerationConfig()).ForTokens(Math.Max(tokens, 10)), thinking: false, ct: ct).ConfigureAwait(false); }
         catch (OperationCanceledException) { }
+        // what is left of the pool is filled with experts that most texts use, until a message comes
+        if (!ct.IsCancellationRequested && _gen.BatchDecoder == null && _gen.Session.Experts is { } experts)
+        {
+            long t = System.Diagnostics.Stopwatch.GetTimestamp(); int brought = await experts.BringPopularAsync(ct).ConfigureAwait(false);
+            if (brought > 0) Console.WriteLine($"[ExpertStore] {brought} popular experts brought in {System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalSeconds:F1} s{(ct.IsCancellationRequested ? ", stopped by a message" : "")}");
+        }
     }
 
     /// <summary>

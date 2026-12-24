@@ -105,7 +105,7 @@ public abstract partial class MLTestBase
                 for (int e = 0; e < Experts; e++) for (int i = 0; i < sizes[p]; i++) file.Add(ExpertByte(b, p, e, i));
             }
         // the six most popular, in this order, and one more
-        (int Block, int Expert)[] popular = { (0, 1), (1, 2), (0, 4), (1, 3), (0, 9), (1, 11), (1, 12) }; var list = new byte[Blocks * Experts];
+        var popular = new (int Block, int Expert)[] { (0, 1), (1, 2), (0, 4), (1, 3), (0, 9), (1, 11), (1, 12) }; var list = new byte[Blocks * Experts];
         for (int i = 0; i < popular.Length; i++) list[popular[i].Block * Experts + popular[i].Expert] = (byte)(250 - 20 * i);
         foreach (bool inFile in new[] { false, true })
         {

@@ -184,3 +184,12 @@ button.link:disabled { color: #9aa6b4; cursor: default; }
 .reading { font-size: .85rem; color: #5a6675; }
 .shown { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: .4rem; }
 .shown img { max-height: 220px; max-width: 100%; border-radius: 8px; }
+
+/* what a large model needs, before its download */
+.needs { display: grid; grid-template-columns: max-content 1fr; gap: .45rem 1rem; margin: 0 0 1rem; font-size: .9rem; line-height: 1.5; }
+.needs dt { color: #94a3b8; }
+.needs dd { margin: 0; color: #e2e8f0; }
+.asking .problem { color: #f3b04d; }
+.choices { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem 1.1rem; }
+.choices .remove { margin-left: auto; }
+@media (max-width: 520px) { .needs { grid-template-columns: 1fr; gap: .1rem; } .needs dd { margin-bottom: .5rem; } .choices .remove { margin-left: 0; } }
