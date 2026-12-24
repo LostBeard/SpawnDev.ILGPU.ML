@@ -40,10 +40,24 @@ State, 20:20: points 1, 2, 4 to 9 are in the code and tested (CUDA, OpenCL, Chro
 
 ## Not known yet
 
-- Cards with 8 GB, AMD, Intel, Apple. An 8 GB card has room for a pool of about 3 GB: 22 stops a token (simulated and counted on CUDA, not run in a browser).
+- AMD, Intel, and a real NVIDIA card with 8 GB. Simulated in Chrome on the RTX 2060 through the pool's size (Lore, 12-24): a pool of 3,000 MB (the card at 6.6 GB) takes 383 ms a token in the first answer and 327 in the second, with 20 stops a token; 2,000 MB (5.6 GB) 447 and 428 ms, 29 stops.
 - Firefox and Safari: their OPFS handles lock files (SpawnJS 3.0.18 handles that, tested in Chrome only).
 - Where 27.7 GB come from: models.spawndev.com when it mirrors the repo, else Hugging Face. Many visitors at 27.7 GB each are a question of traffic for the mirror.
-- Host memory on the desktop: a pool there keeps all experts in host memory too (12.7 GB for UD-Q2_K_XL, page-locked). A desktop with 16 GB needs them to stay in the file, as in a browser (`ExpertStore.StayInFile`), not measured there.
+- Host memory on the desktop: a pool there keeps all experts in host memory too (12.7 GB for UD-Q2_K_XL, page-locked). In the file, as in a browser (`ExpertStore.StayInFile`), the process takes 1.6 GB instead of 13.8, with the same four answers (Lore, 12-24, CUDA, RTX 2060, PC with 32 GB, most of the file in Windows' cache): 300 tokens in 29.9 s instead of 15.5 for the first question, 15.6 instead of 11.4 for the fourth. A PC with 16 GB is not measured. To build: the experts stay in the file when they do not fit into the free host memory with a reserve.
+
+## Apple Macs in Chrome (Lore, 2026-12-24, BrowserStack, one run each)
+
+| | M6, 16 GB | M2, 8 GB | RTX 2060, 12 GB |
+|---|---|---|---|
+| room that `DeviceRoom` found | 11,136 MB | 5,376 MB | 10,112 MB |
+| experts on the device, of 10,240 | 6,300 | 1,932 | 5,620 |
+| first word | 2.3 s | 26.2 s | 2.6 s |
+| a token, first and second answer | 71 and 68 ms | 712 and 610 ms | 121 and 108 ms |
+| stops a token | 3.1 | 25.4 | 4.2 |
+
+The first answer is the same on both Macs to the end. The second parts on the M2 after 772 characters, into another sensible sentence: taken for rounding, not looked into.
+
+The small pool alone does not explain the M2: it had 2,527 experts to fetch before the first word, at most 10.4 ms each; the RTX 2060 with a pool of 2,000 MB fetched 2,616 at most 2.1 ms each. The time spent in reads was not logged.
 
 ## Pool sizes in Chrome on the RTX 2060 (Lore, 2026-12-23)
 
