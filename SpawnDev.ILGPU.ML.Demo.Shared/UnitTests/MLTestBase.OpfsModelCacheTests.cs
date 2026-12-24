@@ -793,6 +793,36 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// One tab opens a model while another one writes its record (every open writes when it was): the record can be missing in Chrome or empty in Safari for a moment, and the model must never look as if it were not there. Both ways to write.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task OpfsModelCache_ARecordBeingWrittenIsNotMissing() => await RunTest(async accelerator =>
+    {
+        var js = RequireBrowserRuntime(); var was = OPFSFileWriter.InWorker; OpfsModelCache Tab() => new(js) { CacheDirectoryName = "ilgpu-ml-test-record" }; using var one = Tab(); using var two = Tab(); if (!await one.IsAvailableAsync()) throw new UnsupportedTestException("OPFS unavailable in this context");
+        try
+        {
+            foreach (bool inWorker in new[] { false, true })
+            {
+                OPFSFileWriter.InWorker = inWorker; await one.PutAsync("model", new MemoryStream(new byte[1000])); var id = new ModelContentId(new string('a', 64), null); bool writing = true; int reads = 0, missing = 0, writes = 0; var clock = Stopwatch.StartNew();
+                async Task Write() { try { while (clock.ElapsedMilliseconds < 3000) { await one.SetContentIdAsync("model", id); writes++; } } finally { writing = false; } }
+                async Task Read() { while (writing) { if (!await two.IsCompleteAsync("model")) missing++; reads++; } }
+                await Task.WhenAll(Write(), Read(), Read(), Read()); Console.WriteLine($"[Record] in a worker {inWorker}: {writes} writes, {reads} reads, {missing} missing");
+                if (missing > 0) throw new Exception($"in a worker {inWorker}: {missing} of {reads} reads did not find a stored model while its record was written {writes} times"); if (reads < 20 || writes < 20) throw new Exception($"only {reads} reads and {writes} writes: the test proves nothing");
+                // an empty record: somebody is writing it, however long that takes; and one that stays empty is none in the end
+                using (var root = await js.Get<Navigator>("navigator").Storage.GetDirectory()) using (var dir = await root.GetDirectoryHandle("ilgpu-ml-test-record")) using (var record = await dir.GetFileHandle("model.meta"))
+                {
+                    string text; using (var f = await record.GetFile()) text = await f.Text(); if (!text.Contains("complete=1")) throw new Exception("the record is another file");
+                    async Task Put(string t) { using var w = await record.CreateWritable(); await w.Write(t); await w.Close(); }
+                    await Put(""); var late = two.IsCompleteAsync("model"); await Task.Delay(1500); if (late.IsCompleted) throw new Exception("an empty record counted as none after 1.5 s"); await Put(text); if (!await late) throw new Exception("the record is whole again, and the model is not complete");
+                    await Put(""); clock.Restart(); if (await two.IsCompleteAsync("model")) throw new Exception("an empty record says complete"); if (clock.ElapsedMilliseconds is < 4500 or > 9000) throw new Exception($"a record that stays empty: none after {clock.ElapsedMilliseconds} ms"); await Put(text);
+                }
+                if (await one.IsCompleteAsync("not there")) throw new Exception("a model that is not there is complete"); await one.RemoveAsync("model"); clock.Restart(); if (await two.IsCompleteAsync("model") || clock.ElapsedMilliseconds > 200) throw new Exception($"a removed model: {clock.ElapsedMilliseconds} ms to say that it is not there");
+            }
+        }
+        finally { OPFSFileWriter.InWorker = was; await one.ClearAllAsync(); }
+    });
+
+    /// <summary>
     /// A part that is larger than a part can be: Safari stored whole chunks where parts of them were written (SpawnJS before 3.0.20). An interrupted download would have gone on from the sum of such parts, and the model would have been wrong
     /// without a word. The entry ends before the first wrong part, and the download goes on from there.
     /// </summary>

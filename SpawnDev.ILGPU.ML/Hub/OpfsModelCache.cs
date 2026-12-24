@@ -886,7 +886,7 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
             string name = handle.Name;
             if (handle is FileSystemFileHandle file)
             {
-                if (name.EndsWith(MetaSuffix, StringComparison.Ordinal) || name.EndsWith(SwapSuffix, StringComparison.Ordinal)) continue;
+                if (name.EndsWith(MetaSuffix, StringComparison.Ordinal) || name.EndsWith(SwapSuffix, StringComparison.Ordinal) || name.EndsWith(OPFSFileWriter.Ending, StringComparison.Ordinal)) continue;
                 try { long size = await file.GetSize(); if (seen.Add(name)) result.Add((name, size)); } catch { /* raced with a delete */ }
             }
             else if (name.EndsWith(PartsSuffix, StringComparison.Ordinal))
@@ -1101,26 +1101,31 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
     }
 
     /// <summary>
-    /// Reads the sidecar; null means there is none (NotFoundError). Any other failure is retried while it is a lock held elsewhere (NoModificationAllowedError:
-    /// another tab or worker holds the file) and otherwise THROWN: reading it as absent made a complete model look unrecorded, and the downloader then
-    /// started over from byte 0 (the desktop store did exactly that, Lore 2026-11-26).
+    /// Reads the sidecar; null means there is none. Any other failure is retried while it is a lock held elsewhere (NoModificationAllowedError: another tab or worker holds the file) or a file replaced while it was read (NotReadableError), and
+    /// otherwise THROWN: reading it as absent made a complete model look unrecorded, and the downloader then started over from byte 0 (the desktop store did exactly that, Lore 2026-11-26).
+    /// A sidecar another tab is writing at this moment can be missing (Chrome) or empty (Safari, whose createWritable() copies over the file): MEASURED 2026-12-24, one reader beside one writer, 18% of the reads in Chrome, 11 to 29% in Safari. So "none" is
+    /// believed only when the entry has no files either, or after a third of a second; an EMPTY sidecar, which no finished write leaves, only after five (a page that ended while it wrote its first one leaves it so in Chrome, and an error would
+    /// make the entry unusable for good).
     /// </summary>
     private async Task<CacheEntryMeta?> ReadMetaAsync(string cacheKey)
     {
-        string? text = null;
+        string? text = null; long began = Environment.TickCount64;
         for (int attempt = 1, delay = 10; ; attempt++, delay = Math.Min(delay * 2, 500))
         {
+            bool none = false, empty = false;
             try
             {
                 using var handle = await _cacheDir!.GetFileHandle(cacheKey + MetaSuffix);
                 using var file = await handle.GetFile();
                 text = await file.Text();
-                break;
+                if (!string.IsNullOrWhiteSpace(text)) break;
+                none = empty = true;
             }
-            catch (JSException e) when (e.Name == "NotFoundError") { return null; }
-            catch (JSException e) when (e.Name == "NoModificationAllowedError" && attempt < 10) { await Task.Delay(delay).ConfigureAwait(false); }
+            catch (JSException e) when (e.Name == "NotFoundError") { none = true; }
+            catch (JSException e) when (e.Name is "NoModificationAllowedError" or "NotReadableError" && attempt < 10) { }
+            if (none && ((empty ? Environment.TickCount64 - began > 5000 : attempt >= 6) || await GetEntrySizeAsync(cacheKey).ConfigureAwait(false) < 0)) return null;
+            await Task.Delay(delay).ConfigureAwait(false);
         }
-        if (string.IsNullOrWhiteSpace(text)) return null;
         {
 
             var meta = new CacheEntryMeta();
@@ -1162,11 +1167,11 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
 
         // ~100 bytes of metadata: the managed-heap rule is about BULK data, and this is the metadata
         // exception it names. The model payload itself never takes this path.
-        using var handle = await _cacheDir!.GetFileHandle(cacheKey + MetaSuffix, create: true);
-        using var writable = await handle.CreateWritable();
+        // OPFSFileWriter: in Safari the new sidecar takes the place of the old one in one step, and no copy of it stays on the disk (createWritable() everywhere else).
         using var bytes = new Uint8Array(Encoding.UTF8.GetBytes(text));
-        await writable.Write(bytes);
-        await writable.Close();
+        await using var file = await OPFSFileWriter.Create(_cacheDir!, cacheKey + MetaSuffix).ConfigureAwait(false);
+        await file.Write(bytes, 0).ConfigureAwait(false);
+        await file.CloseAsync().ConfigureAwait(false);
     }
 
     private SemaphoreSlim GetGate(string cacheKey)
