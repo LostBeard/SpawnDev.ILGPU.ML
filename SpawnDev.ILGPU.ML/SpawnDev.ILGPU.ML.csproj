@@ -45,7 +45,7 @@
 
 	<ItemGroup>
 		<PackageReference Include="SpawnDev.SpawnJS" Version="3.0.18" />
-		<PackageReference Include="SpawnDev.ILGPU" Version="5.4.95" />
+		<PackageReference Include="SpawnDev.ILGPU" Version="5.4.96" />
 	</ItemGroup>
 
 	<ItemGroup>
