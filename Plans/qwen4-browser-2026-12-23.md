@@ -253,3 +253,13 @@ The full UD-Q2_K_XL, Chrome 159, RTX 2060 with 12 GB, an interpreted page, pool 
 | a prompt of about 5,100 tokens, context 8,192 (called 4,500 above) | 48.9 s (58 to 59 before) | 145 ms | 2.7 s, 111 ms |
 
 At most 3.8 GB of the PC's memory in any of them. Not measured: other cards, Firefox and Safari, a page compiled ahead of time in this version.
+
+### With the memory of a small card (2026-12-24 00:35, simulated on the RTX 2060 by the pool's size)
+
+| pool | the card in use | first word | first answer | second answer | stops a token, tokens 100-200 |
+|---|---|---|---|---|---|
+| 3,000 MB | 6.6 GB | 7.3 s (cold file cache) | 383 ms a token | 327 | 20.1 |
+| 2,000 MB | 5.6 GB | 5.4 s | 447 | 428 | 29.4 |
+| 6,950 MB, for comparison | 10.7 GB | 2.6 s | 121 | 108 | 4.2 |
+
+The answers are the same, letter for letter. A real card with 8 GB has another chip and another bus, and Windows takes its part of the memory: not measured.
