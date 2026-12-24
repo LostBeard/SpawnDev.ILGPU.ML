@@ -57,6 +57,9 @@ PAGES = {
         "info": "(q('.vid-info-item') || {}).textContent || ''",
         "loading": "/loading/i.test((q('.vid-progress-text') || {}).textContent || '')",
         "result": "video shown",
+        # frame 0 as a data URL (play() puts it in the <img>; the clip loops, so a screenshot shows any frame), and the seed of reference/video.png
+        "picture": "(videoPlayer.play('vid-player', 24), q('#vid-player').src)",
+        "seed": _set_value("input.vid-input[placeholder=random]", "1290412040", "change"),
     },
     "generate": {
         "steps": [(_enabled("button.gen-btn"), _click("button.gen-btn"))],
@@ -309,6 +312,7 @@ async def session(args, page, log, state, clear_first, kill_after_gb):
                     await asyncio.sleep(0.5)
                     if await cdp.eval(first_ready): break
             print("gpu:", await cdp.eval("navigator.gpu ? navigator.gpu.requestAdapter().then(a => a && a.info ? a.info.vendor + ' ' + a.info.architecture : String(a)) : 'no navigator.gpu'"), flush=True)
+            if page.get("seed"): await cdp.eval(page["seed"])
             if args.setup: await cdp.eval(args.setup)
             if state["base_disk"] is None: state["base_disk"] = folder_bytes(args.profile)       # what the profile held before this run's first step
             await cdp.eval("window.__fx.t0 = Date.now(); 1")
@@ -357,6 +361,11 @@ async def session(args, page, log, state, clear_first, kill_after_gb):
                     shot = await cdp.call("Page.captureScreenshot", format="png", captureBeyondViewport=True)
                     with open(args.shot, "wb") as f: f.write(base64.b64decode(shot["data"]))
                     print("screenshot:", args.shot, flush=True)
+                    if page.get("picture") and verdict.startswith(page["result"]):
+                        url = await cdp.eval("(() => { const q = s => document.querySelector(s); return " + page["picture"] + "; })()")
+                        state["picture"] = os.path.splitext(args.shot)[0] + "-result.png"
+                        with open(state["picture"], "wb") as f: f.write(base64.b64decode(url.split(",", 1)[1]))
+                        print("result picture:", state["picture"], flush=True)
                 if not args.keep: print("storage after the run:", await cdp.eval(CLEAR), flush=True)
                 try: await cdp.call("Browser.close")
                 except Exception: pass

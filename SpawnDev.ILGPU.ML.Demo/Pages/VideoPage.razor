@@ -58,7 +58,7 @@
             </div>
             <div class="vid-setting">
                 <label>Size:</label>
-                <select @bind="_size" class="vid-select" disabled="@_isRunning" title="@(Ltx ? "Multiples of 32. The model is native at 704x480; 480x320 is the first pass of its two-pass recipe and the fastest." : "The model was trained at 1280x704 (720p); small sizes are fast but show its limits, and some seeds fail at small sizes. The decoder and the 5B transformer need GPU memory in proportion to the size.")">
+                <select @bind="_size" class="vid-select" disabled="@_isRunning" title="@(Ltx ? "Multiples of 32. The model is native at 704x480; 480x320 is the first pass of its two-pass recipe and the fastest." : "The model was trained at 1280x704 (720p); below 832x480 its pictures come out rough and blotchy, and some seeds fail. The decoder and the 5B transformer need GPU memory in proportion to the size.")">
                     @if (Ltx)
                     {
                         <option value="480x320">480x320 (fastest)</option>
@@ -67,8 +67,8 @@
                     }
                     else
                     {
-                        <option value="512x288">512x288 (fastest)</option>
-                        <option value="640x352">640x352</option>
+                        <option value="512x288">512x288 (rough, quick test)</option>
+                        <option value="640x352">640x352 (rough, quick test)</option>
                         <option value="832x480">832x480</option>
                         <option value="1280x704">1280x704 (native, slow)</option>
                     }
@@ -333,7 +333,9 @@
     private string _selectedBackend = "WebGPU";
     private string _prompt = "A red fox walking through fresh snow at golden hour, the camera follows it slowly, soft light, shallow depth of field.";
     private string _negative = "";
-    private string _size = "640x352";
+    private string _size = WanDefaultSize;
+    // the smallest size the model draws cleanly: at 640x352 its pictures are posterised and blotchy, the official implementation's too (Docs/video.md, "Size")
+    private const string WanDefaultSize = "832x480";
     private int _frames = 17, _steps = 4;
     private double _guidance = 1.0;
     private long? _seed;
@@ -381,7 +383,7 @@
         _pipeline = null; _ltxPipeline = null; _isModelLoaded = false;
         _modelStatusText = Ltx ? "LTX-Video 2B" : "Wan 2.2 TI2V-5B";
         if (Ltx) { _size = "480x320"; _frames = 49; }              // the first pass of LTX's recipe: fast; 8n + 1 frames
-        else { _size = "640x352"; _frames = 17; }
+        else { _size = WanDefaultSize; _frames = 17; }
         _ = RefreshDownloadNoteAsync();
     }
 

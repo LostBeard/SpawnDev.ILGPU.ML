@@ -39,14 +39,14 @@ Wan2.2-TI2V-5B (Apache-2.0): the umT5-XXL text encoder, a 5B-parameter diffusion
 **Turbo.** `wan22_ti2v_5b_dit_turbo_q8.safetensors` is the community step-distilled Wan2.2-TI2V-5B-Turbo (quanhaol; trained with Self-Forcing / DMD for 4 steps and guidance 1): one DiT pass per step,
 no negative prompt, `WanRequest { Steps = 4, GuidanceScale = 1, Sampler = WanSampler.FewStep }` (predict x0 from the velocity, re-noise it with fresh noise to the next sigma, the last step returns x0).
 It is the default of the demo page and the examples (`--turbo`): 1280x704 with 33 frames takes 79 s on an RTX 4070 (the standard model: 203 s for 20 steps, and less sharp), and it runs at 832x480 and 1280x704
-in the browser (see Measured). It is sharpest at its native 1280x704; at 640x352 it is rough. The model card names no licence (the base model is Apache-2.0; a mirror of the Turbo weights lists Apache-2.0).
+in the browser (see Measured). It is sharpest at its native 1280x704 and clean at 832x480, the demo page's default; at 640x352 its pictures are posterised and blotchy. The model card names no licence (the base model is Apache-2.0; a mirror of the Turbo weights lists Apache-2.0).
 
 The stages run one after another so only one large model is on the device at a time (the umT5 streams one layer at a time), which is what lets a 12 GB card, and a browser tab, run it.
 
 ```csharp
 var pipe = new Wan22Pipeline(accelerator, Wan22Paths.InFolder(@"D:\Projects\wan"));                 // files on disk
 // or: new Wan22Pipeline(accelerator, modelSource, Wan22Pipeline.DefaultRepo, Wan22Paths.InRepo())      // IModelSource: models host + cache, browser OPFS, local folder
-var video = await pipe.GenerateAsync(new WanRequest { Prompt = "A red fox walking through fresh snow", Width = 640, Height = 352, Frames = 17, Steps = 30, Seed = 7 });
+var video = await pipe.GenerateAsync(new WanRequest { Prompt = "A red fox walking through fresh snow", Width = 1280, Height = 704, Frames = 17, Steps = 30, Seed = 7 });
 byte[] rgba = video.GetFrameRgba(0);       // frames are floats in [-1, 1], channel-first; WanVideo.Latent is the denoised latent
 ```
 
@@ -121,6 +121,8 @@ Every stage is checked against tensors dumped from the reference implementation 
 RTX 4070 12 GB, Chrome 156 WebGPU, 640x352, 17 frames, 30 steps, 8-bit DiT and 8-bit umT5: **176 s** (text 33 s, DiT 122 s, VAE decode 21 s). The browser run reads the weights by HTTP range
 requests / OPFS and the final latent matches the reference to 0.225 relative RMS (the desktop run: 0.114).
 Turbo in the browser (4 steps): 832x480 x33 frames 131 s (text 33 s, DiT 47 s, decode 51 s); 1280x704 x17 frames 166 s (text 27 s, DiT 50 s, decode 89 s).
+The demo page with the models already stored (2026-12-24, one clip a run, loading included): 832x480 x17 frames 102, 115 and 145 s, with 7.1 GB in use on the whole card at the peak (1.1 GB of it before
+the run); 1280x704 x17 frames 139 s.
 Desktop CUDA, `Examples/11.VideoGen.Console --ci` (320x192, 9 frames, 8 steps): 38 s, 14 s of it the text encoder.
 
 **MagCache** (`WanRequest.MagCache = new WanMagCache()`, console `--magcache [threshold]`, `/video` on by default for the standard transformer; Ma et al., NeurIPS 2025): a call whose

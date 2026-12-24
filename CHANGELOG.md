@@ -30,6 +30,7 @@ Needs SpawnDev.ILGPU 5.4.96 (local arrays of more than 32 elements).
 - Chats with Qwen3 and Qwen3.5 follow the template's reasoning: Qwen3.5's prompt ends in an open `<think>`, and the reasoning of earlier answers is no longer sent back.
 - Gemma 4's prompts are what Google's own chat templates write, for all sizes: the system turn, thinking on and off, tools, tool calls and their results, and earlier answers without their thoughts.
 - Gemma on WebGPU: a sliding window was lost when a decode step was captured and replayed; the windowed blocks then attended to the whole context.
+- The demo's `/video` page draws at 832x480 unless told otherwise. Its old default, 640x352, is below what Wan 2.2 can draw cleanly: colours were posterised and surfaces blotchy, in the official implementation too.
 - LFM2 on WebGPU goes on from the last answer in a chat's next turn; it read the whole prompt again. And when recording a decode step fails, decoding goes on from the right position (it was two tokens further).
 - `GgufGenerator` computes the logits of the last position only (1 GB less per 1,000 prompt tokens with a vocabulary of 248,320). `lastPositionLogits` on the loaders sets it per load.
 
