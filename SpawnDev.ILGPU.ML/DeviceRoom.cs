@@ -2,6 +2,7 @@ using System.Diagnostics;
 using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.ILGPU.WebGPU;
+using SpawnDev.SpawnJS;
 using SpawnDev.SpawnJS.JSObjects;
 
 namespace SpawnDev.ILGPU.ML;
@@ -27,6 +28,20 @@ public static class DeviceRoom
     internal static Func<Accelerator, long, Task<Found>>? Instead;
 
     /// <summary>
+    /// What the buffers of a page may take together in WebKit: Safari, and every browser on an iPhone or iPad. WebKit counts them as the page's own memory and ends the page without an error at 8 GB on a Mac with up to 16 GB of RAM
+    /// (<c>MemoryPressureHandler</c>: 7 GB and 1 for each tab; 16 GB on larger ones), and the page's own memory and what is left of a page before it count as well.
+    /// <para>MEASURED with the full Qwen4 in Safari 27 (Lore, 2026-12-24, one session a size): a pool of 3,000 MB answers a prompt of 14,000 characters, 4,500 ends the page while it loads; a second load in the same tab was lost with
+    /// 2,600 and with 3,000, never with 2,000. This leaves that model about 2,000 (8.5 s for a short answer, against 8.2 with 2,600).</para>
+    /// </summary>
+    internal static long WebKitMost = 5504L << 20;
+    /// <summary>Tests: whether this is WebKit; null: asks the browser.</summary>
+    internal static bool? WebKit;
+    /// <summary>Whether the page runs in WebKit, where memory beyond <see cref="WebKitMost"/> ends it instead of making it slow.</summary>
+    internal static bool InWebKit => WebKit ??= OperatingSystem.IsBrowser() && IsWebKit(SpawnJSRuntime.Instance.Get<string?>("navigator.userAgent"));
+    /// <summary>Chrome and the browsers built on it name WebKit too, and Chrome after it, except on an iPhone or iPad: there it is WebKit, and says CriOS.</summary>
+    internal static bool IsWebKit(string? userAgent) => userAgent != null && userAgent.Contains("AppleWebKit/") && !userAgent.Contains("Chrome/") && !userAgent.Contains("Chromium/");
+
+    /// <summary>
     /// Before a model that needs <paramref name="need"/> bytes is loaded on a device that cannot say what is free (WebGPU): measures whether there is room for it, and if not, sets what there is as the accelerator's
     /// <see cref="Accelerator.DeviceMemoryBudgetBytes"/>. From then on <see cref="Accelerator.TryGetFreeMemory"/> answers, and with it a pool of experts and <see cref="ModelResidency"/> choose as they do on CUDA. Null when nothing
     /// was measured: the device answers already, or the application set a budget, or the model is small.
@@ -34,7 +49,9 @@ public static class DeviceRoom
     public static async Task<Found?> LimitAsync(Accelerator accelerator, long need, CancellationToken ct = default)
     {
         if (accelerator.AcceleratorType != AcceleratorType.WebGPU || need < Least || accelerator.TryGetFreeMemory(out _)) return null;
-        long t = Stopwatch.GetTimestamp(); var found = await (Instead?.Invoke(accelerator, need) ?? MeasureAsync(accelerator, need, ct)).ConfigureAwait(false);
+        long t = Stopwatch.GetTimestamp(), ask = InWebKit ? Math.Clamp(WebKitMost - accelerator.AllocatedDeviceBytes, 0, need) : need;
+        var found = ask == 0 ? new Found(0, true, 0, 0) : await (Instead?.Invoke(accelerator, ask) ?? MeasureAsync(accelerator, ask, ct)).ConfigureAwait(false);
+        if (ask < need) found = found with { Bytes = Math.Min(found.Bytes, ask), Full = true };
         if (found.Full) accelerator.DeviceMemoryBudgetBytes = accelerator.AllocatedDeviceBytes + found.Bytes;
         Console.WriteLine($"[DeviceRoom] {need >> 20} MB needed, " + (found.Full ? $"{found.Bytes >> 20} MB there: set as the budget" : "there") + $" (a part {found.PartMs:F1} ms, the slowest {found.SlowestMs:F1}; {Stopwatch.GetElapsedTime(t).TotalSeconds:F1} s)");
         return found;

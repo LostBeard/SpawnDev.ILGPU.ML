@@ -82,6 +82,8 @@ Needs SpawnDev.ILGPU 5.4.96 (local arrays of more than 32 elements).
 
 **Fixed**
 
+- **Safari ended the page when a mixture-of-experts model took much of the card.** WebKit counts the buffers of a page as its memory, ends it at about 8 GB (a Mac with up to 16 GB of RAM), and is fast until then, so there is
+  nothing to measure. The loader takes at most 5.4 GB there, with what the page holds already, and leaves a prompt's memory free too: about 2,000 MB for the experts of Qwen4 35B-A3B.
 - **Two tabs that load the same model:** one loads it, the others wait and then open the same files. Before, the second tab wrote parts the first one had stored and could set a finished entry back to "not complete" while the first was
   reading it. New: `IExclusiveModelStore.TryHoldAsync` (one lock of the browser per entry) and `ModelDownloadProgress.InAnotherTab`, true while another tab is loading the file. Removing or clearing an entry that another tab is loading
   throws, evicting passes over it.

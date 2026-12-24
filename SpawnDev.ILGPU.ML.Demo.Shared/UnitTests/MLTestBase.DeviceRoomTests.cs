@@ -95,25 +95,26 @@ public abstract partial class MLTestBase
     private static long BudgetFor(Accelerator accelerator, long held) => accelerator.AcceleratorType == AcceleratorType.WebGPU ? held * 16 / 15 + 1 : held;
 
     /// <summary>
-    /// What an automatic pool leaves free. In a browser 1/16 of the budget, at most 1 GB, and nothing for a prompt; before anything is measured 1/16 of the model's weights. Elsewhere 1/16 of the device and all the model works with.
+    /// What an automatic pool leaves free. In a browser 1/16 of the budget, at most 1 GB, and nothing for a prompt, except in WebKit; before anything is measured 1/16 of the model's weights. Elsewhere 1/16 of the device and all the model works with.
     /// </summary>
     [TestMethod(Timeout = 60000)]
     public async Task DeviceRoom_WhatAPoolLeavesFree() => await RunTest(async accelerator =>
     {
         var (bytes, _) = await LoadQwen4Tiny(); using var stream = new MemoryStream(bytes); var model = await GGUFParser.ParseHeaderAsync(stream); model.SourceStream = stream; var graph = GGUFGraphBuilder.BuildGraph(model).Graph;
-        const long GB = 1L << 30; const int Context = 8192; const KVCachePrecision Kv = KVCachePrecision.BF16; long? before = accelerator.DeviceMemoryBudgetBytes; bool browser = accelerator.AcceleratorType == AcceleratorType.WebGPU;
+        const long GB = 1L << 30; const int Context = 8192; const KVCachePrecision Kv = KVCachePrecision.BF16; long? before = accelerator.DeviceMemoryBudgetBytes; bool? webKit = DeviceRoom.WebKit; bool browser = accelerator.AcceleratorType == AcceleratorType.WebGPU;
         long work = ExpertStore.WorkBytes(graph, model, Context, Kv, out long kvWanted, out long prompt);
         // a prompt: 48 rows of the model's width for 1,024 tokens, and the residuals of three more parts that wait
         long width = 4 * model.EmbeddingLength, rows = width * 48 * 1024, waiting = prompt - rows; if (waiting < 2 * width * 3 * 1024 || waiting % (width * 3 * 1024) != 0) throw new Exception($"a prompt takes {prompt} bytes, {rows} of them for its rows");
         try
         {
+            foreach (bool inWebKit in new[] { false, true })
             foreach (var (budget, rest) in new (long?, long)[] { (8 * GB, GB / 2), (10112L << 20, 632L << 20), (16 * GB, GB), (24 * GB, GB), (null, ExpertStore.WholeBytes(graph, model) / 16) })
             {
-                accelerator.DeviceMemoryBudgetBytes = budget; long got = ExpertStore.ReserveBytes(accelerator, graph, model, Context, Kv, out long kv), want = browser ? rest + work - prompt : Math.Min(accelerator.MemorySize / 16, GB) + work;
+                DeviceRoom.WebKit = inWebKit; accelerator.DeviceMemoryBudgetBytes = budget; long got = ExpertStore.ReserveBytes(accelerator, graph, model, Context, Kv, out long kv), want = browser ? rest + work - (inWebKit ? 0 : prompt) : Math.Min(accelerator.MemorySize / 16, GB) + work;
                 if (got != want || kv != kvWanted) throw new Exception($"a budget of {budget?.ToString() ?? "none"}: {got} bytes stay free, {kv} of them for keys and values; expected {want} and {kvWanted}");
             }
         }
-        finally { accelerator.DeviceMemoryBudgetBytes = before; }
+        finally { accelerator.DeviceMemoryBudgetBytes = before; DeviceRoom.WebKit = webKit; }
     });
 
     /// <summary>
@@ -151,5 +152,51 @@ public abstract partial class MLTestBase
             using (var again = await Load()) if (asked != 2 || again.Experts?.Slots != 5) throw new Exception($"the second model: asked {asked} times, {again.Experts?.Slots.ToString() ?? "no pool, all"} slots");
         }
         finally { DeviceRoom.Instead = null; DeviceRoom.Least = least; accelerator.DeviceMemoryBudgetBytes = budget; }
+    });
+
+    /// <summary>
+    /// WebKit (Safari, and every browser on an iPhone or iPad) ends a page that takes too much device memory, and reading is fast until then, so the limit there is given and not measured. First who is WebKit, by the names the browsers give; then a device with
+    /// room for everything, of which a loader takes only what WebKit allows, what the page holds already counted in.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task DeviceRoom_StaysBelowWhereWebKitEndsThePage() => await RunTest(async accelerator =>
+    {
+        const string Mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/", Phone = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) ";
+        foreach (var (name, agent, want) in new (string, string?, bool)[]
+        {
+            ("Safari on a Mac", Mac + "605.1.15 (KHTML, like Gecko) Version/27.0 Safari/605.1.15", true), ("Safari on an iPhone", Phone + "Version/26.0 Mobile/15E148 Safari/604.1", true), ("Chrome on an iPhone", Phone + "CriOS/159.0.0.0 Mobile/15E148 Safari/604.1", true),
+            ("Chrome on a Mac", Mac + "537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36", false), ("Edge", Mac + "537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0", false),
+            ("Firefox", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:159.0) Gecko/20100101 Firefox/159.0", false), ("no name", null, false),
+        }) if (DeviceRoom.IsWebKit(agent) != want) throw new Exception($"{name}: taken for WebKit: {!want}");
+        if (accelerator.AcceleratorType != AcceleratorType.WebGPU) return;
+
+        var (bytes, _) = await LoadQwen4Tiny(); long? budget = accelerator.DeviceMemoryBudgetBytes; long least = DeviceRoom.Least, most = DeviceRoom.WebKitMost, asked = -1; bool? webKit = DeviceRoom.WebKit;
+        async Task<InferenceSession> Load(long? size = null) { using var stream = new MemoryStream(bytes); return await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, expertCacheBytes: size); }
+        try
+        {
+            DeviceRoom.WebKit = true; DeviceRoom.Least = 1; DeviceRoom.Instead = (_, n) => { asked = n; return Task.FromResult(new DeviceRoom.Found(n + (1 << 20), false, 5, 5)); };       // whole parts: more than was asked for
+            long slot, rest, reserve; accelerator.DeviceMemoryBudgetBytes = LargeBudget;
+            using (var given = await Load(1 << 28)) { await accelerator.SynchronizeAsync(); slot = given.Experts!.SlotBytes; rest = given.DeviceBytes - given.Experts.DeviceBytes; reserve = given.Experts.Reserve - PoolRest(accelerator); }
+            await accelerator.SynchronizeAsync(); accelerator.DeviceMemoryBudgetBytes = null; using var pageHas = accelerator.Allocate1D<byte>(3 << 20); long allocated = accelerator.AllocatedDeviceBytes;
+            DeviceRoom.WebKitMost = BudgetFor(accelerator, allocated + reserve + rest + 5 * slot + slot / 2);
+            // more than WebKit allows is needed (this tiny model needs less than its own limit here): what is left is asked for, and the budget is the limit even where the device had more
+            long left = DeviceRoom.WebKitMost - allocated; var limited = await DeviceRoom.LimitAsync(accelerator, 1L << 30);
+            if (asked != left || limited is not { Full: true } found || found.Bytes != left) throw new Exception($"asked for {asked} bytes and found {limited}, with {allocated} allocated of {DeviceRoom.WebKitMost}");
+            if (accelerator.DeviceMemoryBudgetBytes != DeviceRoom.WebKitMost) throw new Exception($"the budget is {accelerator.DeviceMemoryBudgetBytes?.ToString() ?? "none"}, WebKit allows {DeviceRoom.WebKitMost}");
+            asked = -1;
+            using (var tight = await Load())
+            {
+                if (asked != -1) throw new Exception("the limit is known, yet the device was asked again");
+                if (tight.Experts?.Slots != 5) throw new Exception($"{tight.Experts?.Slots.ToString() ?? "no pool, all"} slots; there was room for 5");
+            }
+            await accelerator.SynchronizeAsync();
+
+            // the page holds more than that already: nothing is tried out; and in another browser all of it is asked for
+            accelerator.DeviceMemoryBudgetBytes = null; DeviceRoom.WebKitMost = 1; asked = -1; var none = await DeviceRoom.LimitAsync(accelerator, 1L << 30);
+            if (asked != -1 || none is not { Bytes: 0, Full: true }) throw new Exception($"no room left in WebKit: asked for {asked}, found {none}");
+            accelerator.DeviceMemoryBudgetBytes = null; DeviceRoom.WebKit = false; var all = await DeviceRoom.LimitAsync(accelerator, 1L << 30);
+            if (asked != 1L << 30 || all is not { Full: false } || accelerator.DeviceMemoryBudgetBytes != null) throw new Exception($"another browser: asked for {asked}, found {all}, the budget {accelerator.DeviceMemoryBudgetBytes}");
+        }
+        finally { DeviceRoom.Instead = null; DeviceRoom.Least = least; DeviceRoom.WebKitMost = most; DeviceRoom.WebKit = webKit; accelerator.DeviceMemoryBudgetBytes = budget; }
     });
 }
