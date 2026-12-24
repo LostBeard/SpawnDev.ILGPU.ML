@@ -222,7 +222,19 @@
         return new(file[(file.LastIndexOf('/') + 1)..], repo, file, "size unknown", repo, "warn", "named in this page's address, not one of the models checked for this demo", q["tower"] is { Length: > 0 } t ? t : null, q["here"] == "1", experts, context, Asks: true);
     }
 
-    protected override void OnInitialized() { if (FromAddress() is { } named) _models.Insert(0, named); }
+    protected override void OnInitialized()
+    {
+        if (FromAddress() is { } named) _models.Insert(0, named);
+        _window = JS.Get<Window>("window"); _window.AddEventListener<Event>("graphicsreleased", OnGraphicsReleased);
+    }
+    Window? _window;
+
+    /// <summary>The visitor left this page, which gave the graphics card back (js/graphics-release.js), and came back with the back button. The browser kept the page as it was: with a conversation in it, it goes on from there; otherwise it starts anew.</summary>
+    void OnGraphicsReleased(Event e)
+    {
+        if (_state != LoadState.Ready || _messages.Count == 0 && _input.Trim().Length == 0) return;
+        e.PreventDefault(); _left = _lost = true; _genCts?.Cancel(); _warmCts?.Cancel(); InvokeAsync(StateHasChanged);
+    }
 
     ElementReference _transcriptRef;
 
@@ -321,22 +333,23 @@
     // The device is gone: its memory ran out, the driver restarted, or the browser's GPU process ended. What was on it is lost, the conversation's text is not. It is loaded again on a new device, a mixture of experts with less
     // memory for its experts.
     bool _lost; ModelOption? _loaded; long _poolMB;
-    const string LostText = "The browser lost the graphics card. That happens when its memory runs out or its driver restarts.";
+    bool _left;      // the graphics card was given back because the visitor left the page: nothing went wrong
+    string LostText => _left ? "You left this page, so it gave the graphics card back." : "The browser lost the graphics card. That happens when its memory runs out or its driver restarts.";
     long? LessMB => _loaded?.Arch == "qwen4exp" || _poolMB > 0 || _loaded?.ExpertMB != null ? Math.Max(1000, (_poolMB > 0 ? _poolMB : _loaded?.ExpertMB ?? 6000) * 3 / 4) : null;
-    string LoadAgainLabel => LessMB != null ? "Load it again with less graphics memory" : "Load it again";
+    string LoadAgainLabel => LessMB != null && !_left ? "Load it again with less graphics memory" : "Load it again";
 
     bool DeviceGone => _lost || _accelerator is SpawnDev.ILGPU.WebGPU.WebGPUAccelerator { IsDeviceLost: true };
 
     void OnDeviceLost(string reason, string message)
     {
-        JS.LogError($"[AiChat] device lost: {reason} {message}");
+        if (reason == "destroyed") JS.Log("[AiChat] the page was left, its graphics device is gone"); else JS.LogError($"[AiChat] device lost: {reason} {message}");
         InvokeAsync(() => { _lost = true; _genCts?.Cancel(); _warmCts?.Cancel(); if (_state == LoadState.Loading) _loadCts?.Cancel(); StateHasChanged(); });
     }
 
     async Task LoadAgainAsync()
     {
         if (_loaded is not { } model || _busy) return;
-        var kept = _messages.Select(m => new ChatMessage { Role = m.Role, Content = m.Content }).ToList(); string typed = _input; var less = LessMB;
+        var kept = _messages.Select(m => new ChatMessage { Role = m.Role, Content = m.Content }).ToList(); string typed = _input; var less = _left ? null : LessMB;
         if (kept.Count > 0 && kept[^1].Role == "user") { typed = kept[^1].Content; kept.RemoveAt(kept.Count - 1); }      // it got no answer: back into the box
         await CloseDeviceAsync(); await LoadModelAsync(less is { } mb ? model with { ExpertMB = mb } : model);
         if (_state == LoadState.Ready) { _messages.AddRange(kept); _input = typed; StateHasChanged(); await ScrollToBottom(); }
@@ -348,7 +361,7 @@
         try { await EndWarmUpAsync(); } catch { }
         foreach (var close in new Action[] { Forget, () => _pipeline?.Dispose(), () => _openModel?.Dispose(), () => _accelerator?.Dispose(), () => _context?.Dispose() })
             try { close(); } catch (Exception ex) { JS.Log($"[AiChat] closing the lost device: {ex.Message}"); }
-        _pipeline = null; _openModel = null; _accelerator = null; _context = null; _lost = false;
+        _pipeline = null; _openModel = null; _accelerator = null; _context = null; _lost = _left = false;
     }
 
     async Task LoadModelAsync(ModelOption model)
@@ -654,6 +667,7 @@
     {
         try
         {
+            _window?.RemoveEventListener<Event>("graphicsreleased", OnGraphicsReleased); _window?.Dispose();
             _loadCts?.Cancel(); await EndWarmUpAsync();
             Forget();
             _pipeline?.Dispose();
