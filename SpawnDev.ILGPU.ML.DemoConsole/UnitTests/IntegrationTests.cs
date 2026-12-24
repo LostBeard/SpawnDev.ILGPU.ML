@@ -48,7 +48,7 @@ public class IntegrationTests
                 looked++; counts.Add((n, $"{m.DeclaringType!.Name}.{m.Name}"));
                 if (n > limit) bad.Add($"{m.DeclaringType!.Name}.{m.Name}: {n} bindings");
             }
-        Console.WriteLine($"[Bindings] {kernels} kernels, {looked} with 8 or more views generated, {cudaOnly} CUDA-only; most bindings: {string.Join(", ", counts.OrderByDescending(c => c.N).Take(5).Select(c => $"{c.Name} {c.N}"))}");
+        Console.WriteLine($"[Bindings] {kernels} kernels, {looked} with 8 or more views generated, {cudaOnly} CUDA-only; more than the 8 that WebGPU promises everywhere: {string.Join(", ", counts.Where(c => c.N > 8).OrderByDescending(c => c.N).Select(c => $"{c.Name} {c.N}"))}");
         if (kernels < 100 || looked < 3) throw new Exception($"the scan found {kernels} kernels and generated {looked}: it no longer sees ML's kernels");
         if (bad.Count > 0) throw new Exception($"more than {limit} storage buffers on WebGPU (fails on Macs): " + string.Join("; ", bad));
         await Task.CompletedTask;

@@ -221,44 +221,42 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 120000)]
     public async Task Qwen4Kernel_GdnConv_WholeAndInSteps_MatchHost() => await RunTest(async accelerator =>
     {
-        RequireAtomicsAndScatter(accelerator);   // each thread routes to one of three outputs
-        const int qDim = 2048, kDim = 2048, vDim = 4096, C = qDim + kDim + vDim, L = 4, T = 16;
-        var x = RandomFloats(T * C, seed: 561, scale: 2f); var w = RandomFloats(C * L, seed: 562);
-        var wantQ = new float[T * qDim]; var wantK = new float[T * kDim]; var wantV = new float[T * vDim];
+        const int qDim = 2048, kDim = 2048, vDim = 4096, C = qDim + kDim + vDim, L = 4, T = 16, D = 128;
+        var x = RandomFloats(T * C, seed: 561, scale: 2f); var w = RandomFloats(C * L, seed: 562); var want = new float[T * C];
         for (int t = 0; t < T; t++)
             for (int c = 0; c < C; c++)
             {
                 double acc = 0;
                 for (int j = 0; j < L; j++) { int tt = t - (L - 1) + j; if (tt >= 0) acc += (double)w[c * L + j] * x[tt * C + c]; }
-                float y = (float)Q4Silu(acc);
-                if (c < qDim) wantQ[t * qDim + c] = y;
-                else if (c < qDim + kDim) wantK[t * kDim + c - qDim] = y;
-                else wantV[t * vDim + c - qDim - kDim] = y;
+                want[t * C + c] = (float)Q4Silu(acc);
             }
         using var ops = new GatedDeltaNetOps(accelerator);
-        using var xB = accelerator.Allocate1D(x); using var wB = accelerator.Allocate1D(w); using var zero = accelerator.Allocate1D<float>((L - 1) * C);
-        using var q = accelerator.Allocate1D<float>(wantQ.Length); using var k = accelerator.Allocate1D<float>(wantK.Length); using var v = accelerator.Allocate1D<float>(wantV.Length);
-        async Task<float> Check(string how)
-        {
-            float a = await AssertCloseGpu(accelerator, q.View, wantQ, 3e-6f, $"GDN conv q, {how}: ");
-            float b = await AssertCloseGpu(accelerator, k.View, wantK, 3e-6f, $"GDN conv k, {how}: ");
-            return MathF.Max(MathF.Max(a, b), await AssertCloseGpu(accelerator, v.View, wantV, 3e-6f, $"GDN conv v, {how}: "));
-        }
+        using var xB = accelerator.Allocate1D(x); using var wB = accelerator.Allocate1D(w); using var zero = accelerator.Allocate1D<float>((L - 1) * C); using var o = accelerator.Allocate1D<float>(want.Length);
         zero.MemSetToZero();
-        ops.CausalConvSiluSplitWithHistory(xB.View, wB.View, zero.View, q.View, k.View, v.View, T, qDim, kDim, vDim, L);
+        ops.CausalConvSiluWithHistory(xB.View, wB.View, zero.View, o.View, T, C, L);
         await accelerator.SynchronizeAsync();
-        float whole = await Check("one call");
+        float whole = await AssertCloseGpu(accelerator, o.View, want, 3e-6f, "GDN conv, one call: ");
 
-        q.MemSetToZero(); k.MemSetToZero(); v.MemSetToZero();
+        o.MemSetToZero();
         using var cache = new RecurrentStateCache(accelerator);
         void Step(int pos, int n)
         {
-            ops.CausalConvSiluSplitWithHistory(xB.View.SubView(pos * C, n * C), wB.View, cache.History(0, RecurrentStateCache.SlotGdnConv, L - 1, C),
-                q.View.SubView(pos * qDim, n * qDim), k.View.SubView(pos * kDim, n * kDim), v.View.SubView(pos * vDim, n * vDim), n, qDim, kDim, vDim, L);
+            ops.CausalConvSiluWithHistory(xB.View.SubView(pos * C, n * C), wB.View, cache.History(0, RecurrentStateCache.SlotGdnConv, L - 1, C), o.View.SubView(pos * C, n * C), n, C, L);
             cache.Push(0, RecurrentStateCache.SlotGdnConv, xB.View.SubView(pos * C, n * C), n, pos);
         }
         await Qwen4RunInSteps(accelerator, cache, Step, 2, 1, 1, 3, 1, 8);
-        Console.WriteLine($"[Qwen4Kernel] GDN conv one call {whole:E2}, in steps {await Check("in steps"):E2}");
+        float steps = await AssertCloseGpu(accelerator, o.View, want, 3e-6f, "GDN conv, in steps: ");
+
+        // the norm of a token's q and k heads: all of them, and none of its v
+        for (int t = 0; t < T; t++)
+            for (int h = 0; h < (qDim + kDim) / D; h++)
+            {
+                double s2 = 0; for (int d = 0; d < D; d++) s2 += (double)want[t * C + h * D + d] * want[t * C + h * D + d];
+                double inv = 1 / Math.Sqrt(s2 + 1e-6); for (int d = 0; d < D; d++) want[t * C + h * D + d] = (float)(want[t * C + h * D + d] * inv);
+            }
+        if (accelerator.AcceleratorType == AcceleratorType.WebGL) { Console.WriteLine($"[Qwen4Kernel] GDN conv one call {whole:E2}, in steps {steps:E2}"); return; }      // one thread writes a whole head
+        ops.L2NormHeads(o.View, T * (qDim + kDim) / D, D, (qDim + kDim) / D, C); await accelerator.SynchronizeAsync();
+        Console.WriteLine($"[Qwen4Kernel] GDN conv one call {whole:E2}, in steps {steps:E2}; norm of q and k {await AssertCloseGpu(accelerator, o.View, want, 3e-6f, "GDN norm of q and k: "):E2}");
     });
 
     /// <summary>The gated RMSNorm with both output gates (silu: Qwen3-Next; sigmoid: Qwen4), 32 heads of 128.</summary>

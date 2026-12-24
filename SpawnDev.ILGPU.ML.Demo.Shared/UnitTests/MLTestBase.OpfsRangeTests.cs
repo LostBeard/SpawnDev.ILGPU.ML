@@ -228,7 +228,7 @@ public abstract partial class MLTestBase
         finally { await cache.ClearAllAsync(); }
     }
 
-    /// <summary>The same entry open somewhere else, as in a second tab (here: a worker of its own). Held for reading: ranges still go through sync handles. Held exclusively: they come from Blob
+    /// <summary>The same entry open somewhere else, as in a second tab (here: a worker of its own). Held for reading where the browser has read-only handles (Chrome; not Firefox): ranges still go through sync handles. Held exclusively: they come from Blob
     /// slices, with the same bytes. Either way a delete fails, says so, and leaves the entry whole, also when only ONE of its files is held (a tab opens a file at its first range). The other side then dies without closing anything (a crashed tab): its locks go
     /// with it, ranges are fast again and the delete works.</summary>
     [TestMethod(Timeout = 120000)]
@@ -256,18 +256,21 @@ public abstract partial class MLTestBase
                 using var other = QuickWorker.CreateWorkerFromJS("""
                     const held = [];
                     self.onmessage = async ({ data: [mode, files] }) => {
-                        try { for (const f of files) held.push(await f.createSyncAccessHandle({ mode })); self.postMessage('held'); } catch (e) { self.postMessage(`${e}`); }
+                        let shares = true;
+                        try { for (const f of files) held.push(await f.createSyncAccessHandle({ mode })); } catch (e) { self.postMessage(`${e}`); return; }
+                        try { (await files[0].createSyncAccessHandle({ mode })).close(); } catch { shares = false; }     // a second handle beside the first: Chrome's read-only ones; Firefox has none, there every handle is alone
+                        self.postMessage(shares ? 'held, shared' : 'held, alone');
                     };
                     """);
-                var answer = new TaskCompletionSource<string>();
+                var answer = new TaskCompletionSource<string>(); bool shares;
                 other.OnMessage += e => answer.TrySetResult(e.GetData<string>());
                 await using (var s = (OpfsEntryStream)(await cache.OpenCachedAsync("held"))!)
                 {
                     other.PostMessage(new object[] { mode, onlyMiddle ? new[] { s.Files![1] } : s.Files!.ToArray() });
-                    if (await answer.Task.WaitAsync(TimeSpan.FromSeconds(10)) is var a && a != "held") throw new Exception($"{mode}: the other side could not open the files: {a}");
+                    if (await answer.Task.WaitAsync(TimeSpan.FromSeconds(10)) is var a && !a.StartsWith("held")) throw new Exception($"{mode}: the other side could not open the files: {a}"); shares = a == "held, shared"; if (shares && mode != "read-only") throw new Exception("two handles that may write share a file");
                 }
                 bool sync = await Ranges($"held {held}");
-                if (sync != (mode == "read-only")) throw new Exception($"held {held}: ranges through {(sync ? "sync handles" : "slices")}");
+                if (sync != shares) throw new Exception($"held {held}: ranges through {(sync ? "sync handles" : "slices")}");
                 string? refused = null;
                 try { await cache.RemoveAsync("held"); } catch (IOException e) { refused = e.Message; }
                 if (refused?.Contains("another tab") != true) throw new Exception($"held {held}: the delete did not say why it cannot: {refused ?? "no error"}");

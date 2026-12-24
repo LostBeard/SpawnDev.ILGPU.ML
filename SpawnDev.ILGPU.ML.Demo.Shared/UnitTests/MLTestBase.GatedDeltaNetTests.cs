@@ -54,11 +54,12 @@ public abstract partial class MLTestBase
                 }
             }
 
-        using var qB = accelerator.Allocate1D(q); using var kB = accelerator.Allocate1D(k); using var vB = accelerator.Allocate1D(v);
+        // a token's q, k and v side by side
+        var qkv = Enumerable.Range(0, T).SelectMany(t => q.Skip(t * KH * KD).Take(KH * KD).Concat(k.Skip(t * KH * KD).Take(KH * KD)).Concat(v.Skip(t * VH * VD).Take(VH * VD))).ToArray(); using var qkvB = accelerator.Allocate1D(qkv);
         using var aB = accelerator.Allocate1D(a); using var bB = accelerator.Allocate1D(b); using var sA = accelerator.Allocate1D(ssmA); using var sDt = accelerator.Allocate1D(ssmDt);
         using var st = accelerator.Allocate1D(s0); using var o1 = accelerator.Allocate1D<float>(T * VH * VD);
         using var scan = new GatedDeltaNetKernel(accelerator);
-        scan.Forward(qB.View, kB.View, vB.View, aB.View, bB.View, sA.View, sDt.View, o1.View, st.View, T, KH, KD, VH, VD);
+        scan.Forward(qkvB.View, aB.View, bB.View, sA.View, sDt.View, o1.View, st.View, T, KH, KD, VH, VD);
         await accelerator.SynchronizeAsync();
         foreach (var (name, got, want) in new[] { ("output", await o1.CopyToHostAsync<float>(0, expected.Length), expected), ("state", await st.CopyToHostAsync<float>(0, state.Length), state) })
         {
