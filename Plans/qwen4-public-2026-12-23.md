@@ -79,6 +79,19 @@ What counts is the number of blocks a token with a missing expert: in Chrome eac
 
   3,000 slots: about 2 to 4 % fewer stops than without a list, but some 500 more experts lacking in the prompt: no gain there over a whole answer, no loss either. 8,000 slots: 1,492 -> 316 stops in 200 tokens. On plain C# text the new list is a little worse than the first (887 stops in 50 tokens, 819 before, 1,385 without).
   Adding the experts of the warm-up's own prompt to the list: 150 fewer lacking in the prompt, more stops later, the sum within 1 %. Not built.
+
+  Measured by Lore (Chrome, RTX 2060, 6,950 MB, warm file cache, the sky question, one or two runs each). The page was INTERPRETED, as all pages of 12-23; GitHub Pages compiles ahead of time, measurement open:
+
+  | | no list | the first list | **the list now** |
+  |---|---|---|---|
+  | experts the prompt lacks | 684 | 1,357 | 521, 518 |
+  | first word, s | 2.49, 2.64 | 3.76 | 2.73, 2.66 |
+  | the rest of the answer, ms a token | 172 | 142 | 122, 126 |
+  | stops a token, tokens 1-10 / 10-25 / 25-50 / 50-100 / 100-134 | 18.7 / 17.2 / 13.0 / 7.8 / 4.4 | 12.7 / 11.7 / 8.5 / 6.5 / 3.8 | 8.2 / 9.4 / 6.8 / 4.9 / 3.1 |
+
+  Open: with fewer experts lacking, the first word should come sooner than without a list, and it does not. Suspected, not measured: the search for the experts that leave, which only a full pool needs (`ExpertSearches` counts it).
+- **A system text is read once** (built 12-23, `InferenceSession.KeptStates.cs`, tests not run yet). Qwen4's Gated DeltaNet states describe one position, so a new conversation with the same system text, or a history that differs from what was generated, had everything read again.
+  Two copies of the states (66 MB each) are kept, behind the system turns and at the end of the prompt; the next prompt goes on from the last one before the difference. `WarmUpAsync(system: ...)` reads the system text ahead. Not covered: the very same prompt again goes back to the system text.
 - What the user's visit before had used, in place of the list: 7.9 instead of 9.3 on a similar topic, 10.5 on another one; mixed with the list about 3 % better on average. Not built: it would mean keeping something about the user.
 - A second, slower use count for evictions (half-life 128 to 1,024 beside 32): 3 to 5 % fewer stops within a text, 1 to 4 % more in a talk that changes topic every 300 tokens. Not built.
 - Filling the pool with several experts a call: nothing to gain from a cold SATA disk, which gives 242 MB/s with 8 ranges of 0.45 MB in a call and 244 with 40 (Lore's table in qwen4-browser-2026-12-23.md). 3,000 experts, 4 GB, are about 17 s there
