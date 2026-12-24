@@ -22,6 +22,13 @@
     @if (_state == LoadState.Idle)
     {
         <div class="optin">
+            @if (_kept is { } waiting)
+            {
+                <div class="lost" role="status">
+                    <p>Your conversation with @waiting.Model.Label is still here. The model could not be loaded again.</p>
+                    <div class="choices"><button class="primary" @onclick="LoadKeptAsync">Try it again@(Less(waiting.Model) != null ? " with less graphics memory" : "")</button><button class="link" @onclick="ForgetKept">Forget it</button></div>
+                </div>
+            }
             <h2>Choose a model</h2>
             <p>
                 A model is downloaded once, in the size shown here, and then kept in this browser until you remove it on the <a href="cache">Model Cache</a> page.
@@ -227,7 +234,13 @@
         if (FromAddress() is { } named) _models.Insert(0, named);
         _window = JS.Get<Window>("window"); _window.AddEventListener<Event>("graphicsreleased", OnGraphicsReleased);
     }
-    protected override async Task OnInitializedAsync() { if (TakeSaved() is { } saved) await LoadWithAsync(saved.Model, saved.Kept, saved.Typed); }
+    protected override async Task OnInitializedAsync()
+    {
+        if (ReadSaved() is not { } saved) return;
+        _kept = saved.What;
+        // by itself only once: a page that ends while it loads, as Safari's does for want of memory, comes back and would try for ever
+        if (!saved.Tried) { Save(saved.What, tried: true); await LoadWithAsync(saved.What); }
+    }
     Window? _window;
 
     /// <summary>The visitor left this page, which gave the graphics card back (js/graphics-release.js), and came back with the back button. The browser kept the page as it was: with a conversation in it, it goes on from there; otherwise it starts anew.</summary>
@@ -374,34 +387,41 @@
         var kept = _messages.Select(m => new ChatMessage { Role = m.Role, Content = m.Content }).ToList(); string typed = _input; var less = _left ? null : LessMB;
         if (kept.Count > 0 && kept[^1].Role == "user") { typed = kept[^1].Content; kept.RemoveAt(kept.Count - 1); }      // it got no answer: back into the box
         if (less is { } mb) model = model with { ExpertMB = mb };
-        if (_cardTaken && Save(model, kept, typed)) { JS.CallVoid("location.reload"); return; }
-        await CloseDeviceAsync(); await LoadWithAsync(model, kept, typed);
+        var what = new Kept(model, kept, typed);
+        if (_cardTaken && Save(what, tried: false)) { JS.CallVoid("location.reload"); return; }
+        await CloseDeviceAsync(); await LoadWithAsync(what);
     }
 
-    async Task LoadWithAsync(ModelOption model, List<ChatMessage> kept, string typed)
+    /// <summary>A conversation that waits for its model: kept until the model is loaded, on the page and, over a reload of this tab, in its sessionStorage.</summary>
+    sealed record Kept(ModelOption Model, List<ChatMessage> Messages, string Typed);
+    Kept? _kept; const string SavedKey = "ai-chat-again";
+
+    async Task LoadWithAsync(Kept what)
     {
-        await LoadModelAsync(model);
-        if (_state == LoadState.Ready) { _messages.AddRange(kept); _input = typed; StateHasChanged(); await ScrollToBottom(); }
+        _kept = what; await LoadModelAsync(what.Model);
+        if (_state != LoadState.Ready) return;
+        ForgetKept(); _messages.AddRange(what.Messages); _input = what.Typed; StateHasChanged(); await ScrollToBottom();
     }
+    long? Less(ModelOption model) => model.ExpertMB is { } mb and > 1000 ? Math.Max(1000, mb * 3 / 4) : null;
+    async Task LoadKeptAsync() { if (_kept is not { } what) return; if (Less(what.Model) is { } mb) what = what with { Model = what.Model with { ExpertMB = mb } }; Save(what, tried: true); await LoadWithAsync(what); }
+    void ForgetKept() { _kept = null; try { JS.CallVoid("sessionStorage.removeItem", SavedKey); } catch { /* no storage: nothing is there */ } }
 
-    // The conversation over a reload of this tab, and only that: read once, then removed.
-    const string SavedKey = "ai-chat-again";
-    bool Save(ModelOption model, List<ChatMessage> kept, string typed)
+    bool Save(Kept what, bool tried)
     {
         try
         {
-            var messages = new System.Text.Json.Nodes.JsonArray(); foreach (var m in kept) messages.Add((System.Text.Json.Nodes.JsonNode)new System.Text.Json.Nodes.JsonObject { ["role"] = m.Role, ["text"] = m.Content });
-            JS.CallVoid("sessionStorage.setItem", SavedKey, new System.Text.Json.Nodes.JsonObject { ["model"] = model.Label, ["experts"] = model.ExpertMB, ["typed"] = typed, ["messages"] = messages }.ToJsonString()); return true;
+            var messages = new System.Text.Json.Nodes.JsonArray(); foreach (var m in what.Messages) messages.Add((System.Text.Json.Nodes.JsonNode)new System.Text.Json.Nodes.JsonObject { ["role"] = m.Role, ["text"] = m.Content });
+            JS.CallVoid("sessionStorage.setItem", SavedKey, new System.Text.Json.Nodes.JsonObject { ["model"] = what.Model.Label, ["experts"] = what.Model.ExpertMB, ["typed"] = what.Typed, ["tried"] = tried, ["messages"] = messages }.ToJsonString()); return true;
         }
         catch (Exception ex) { JS.LogError($"[AiChat] the conversation could not be kept: {ex.Message}"); return false; }
     }
-    (ModelOption Model, List<ChatMessage> Kept, string Typed)? TakeSaved()
+    (Kept What, bool Tried)? ReadSaved()
     {
         try
         {
-            using var storage = JS.Get<Storage>("sessionStorage"); if (storage.GetItem(SavedKey) is not { } text) return null; JS.CallVoid("sessionStorage.removeItem", SavedKey);
+            using var storage = JS.Get<Storage>("sessionStorage"); if (storage.GetItem(SavedKey) is not { } text) return null;
             var saved = System.Text.Json.Nodes.JsonNode.Parse(text)!; if (_models.Find(m => m.Label == (string?)saved["model"]) is not { } model) return null;
-            return (model with { ExpertMB = (long?)saved["experts"] }, saved["messages"]!.AsArray().Select(m => new ChatMessage { Role = (string)m!["role"]!, Content = (string)m["text"]! }).ToList(), (string?)saved["typed"] ?? "");
+            return (new(model with { ExpertMB = (long?)saved["experts"] }, saved["messages"]!.AsArray().Select(m => new ChatMessage { Role = (string)m!["role"]!, Content = (string)m["text"]! }).ToList(), (string?)saved["typed"] ?? ""), (bool?)saved["tried"] ?? true);
         }
         catch (Exception ex) { JS.LogError($"[AiChat] the kept conversation could not be read: {ex.Message}"); return null; }
     }
