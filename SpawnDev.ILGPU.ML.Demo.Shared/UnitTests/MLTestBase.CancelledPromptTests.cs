@@ -86,6 +86,8 @@ public abstract partial class MLTestBase
         foreach (var (name, gguf) in new[] { ("K/V rows", await assets.GetByteArrayAsync("test-train/tiny-llama-f16.gguf")), ("short convolutions", BuildTinyLfm2GGUF(Embd, 32, Ffn, 64, 3, new Random(11))),
             ("Gated DeltaNet", BuildTinyQwen35GGUF(Embd, 32, Ffn, 64, new Random(21))) })
         {
+            if (accelerator.AcceleratorType == AcceleratorType.WebGL && name == "Gated DeltaNet") continue;      // needs several stores a thread
+            if (accelerator.AcceleratorType == AcceleratorType.CPU && name != "K/V rows") continue;              // quantized products run in groups of 768 threads there: past 10 minutes
             using var stream = new MemoryStream(gguf); using var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, lastPositionLogits: true);
             var (heads, dims) = GGUFGraphBuilder.GetKvCacheGeometry(session.GgufModel!); using var kv = new GGUFDecodeKVCache(accelerator, heads, dims, maxSeqLen: 64, precision: KVCachePrecision.F32); session.EnableGGUFDecode(kv);
             try

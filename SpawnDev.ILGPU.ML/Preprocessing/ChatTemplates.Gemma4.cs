@@ -296,8 +296,12 @@ public static partial class ChatTemplates
         {
             if (raw.AsSpan().IndexOfAny(".eE") < 0) return raw;
             double value = double.Parse(raw, CultureInfo.InvariantCulture);
-            if (Math.Abs(value) is >= 1e15 and < 1e16) return value.ToString("F1", CultureInfo.InvariantCulture);       // .NET would write an exponent from 1e15 on, the template's language from 1e16
             string s = value.ToString("R", CultureInfo.InvariantCulture).Replace("E", "e");
+            if (Math.Abs(value) is >= 1e16 and < 1e17)      // the template's language writes an exponent from 1e16 on, .NET from 1e17: 17 digits here
+            {
+                int sign = value < 0 ? 1 : 0; string digits = s[sign..].TrimEnd('0');
+                return $"{s[..sign]}{digits[0]}{(digits.Length > 1 ? "." + digits[1..] : "")}e+16";
+            }
             return s.AsSpan().IndexOfAny(".e") < 0 ? s + ".0" : s;
         }
 

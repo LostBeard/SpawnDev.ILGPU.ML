@@ -1988,6 +1988,90 @@
    "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nGo<turn|>\n<|turn>model\n<|tool_call>call:set{big:1000000000000000.0,bigger:1e+16,list:[1,<|\"|>two<|\"|>,[3.25]],map:{A:{c:[]},b:<|\"|>x<|\"|>},n:-7,none:null,off:false,on:true,small:1e-05,text:<|\"|>line one\nline \"two\", {three}: 4<|\"|>,whole:2.0,x:2.5}<tool_call|><|tool_response>response:set{value:<|\"|>{\"ok\": true}<|\"|>}<tool_response|><|channel>thought\n"
   },
   {
+   "name": "numbers where the exponent begins",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Go"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"set\", \"arguments\": {\"a\": -1.5e+16, \"b\": 1.2345678901234568e+16, \"c\": 9.999999999999998e+16, \"d\": 1e+17, \"e\": 1e+100, \"f\": 1.5e-07, \"g\": 0.0001, \"h\": 123456789.125, \"i\": -1e+16, \"j\": 9999999999999998.0}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nok\n</tool_response>"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>user\nGo<turn|>\n<|turn>model\n<|tool_call>call:set{a:-1.5e+16,b:1.2345678901234568e+16,c:9.999999999999998e+16,d:1e+17,e:1e+100,f:1.5e-07,g:0.0001,h:123456789.125,i:-1e+16,j:9999999999999998.0}<tool_call|><|tool_response>response:set{value:<|\"|>ok<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "numbers where the exponent begins, results as tool messages",
+   "template": "12B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Go"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"set\", \"arguments\": {\"a\": -1.5e+16, \"b\": 1.2345678901234568e+16, \"c\": 9.999999999999998e+16, \"d\": 1e+17, \"e\": 1e+100, \"f\": 1.5e-07, \"g\": 0.0001, \"h\": 123456789.125, \"i\": -1e+16, \"j\": 9999999999999998.0}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "ok"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>user\nGo<turn|>\n<|turn>model\n<|tool_call>call:set{a:-1.5e+16,b:1.2345678901234568e+16,c:9.999999999999998e+16,d:1e+17,e:1e+100,f:1.5e-07,g:0.0001,h:123456789.125,i:-1e+16,j:9999999999999998.0}<tool_call|><|tool_response>response:set{value:<|\"|>ok<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "numbers where the exponent begins",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Go"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"set\", \"arguments\": {\"a\": -1.5e+16, \"b\": 1.2345678901234568e+16, \"c\": 9.999999999999998e+16, \"d\": 1e+17, \"e\": 1e+100, \"f\": 1.5e-07, \"g\": 0.0001, \"h\": 123456789.125, \"i\": -1e+16, \"j\": 9999999999999998.0}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nok\n</tool_response>"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nGo<turn|>\n<|turn>model\n<|tool_call>call:set{a:-1.5e+16,b:1.2345678901234568e+16,c:9.999999999999998e+16,d:1e+17,e:1e+100,f:1.5e-07,g:0.0001,h:123456789.125,i:-1e+16,j:9999999999999998.0}<tool_call|><|tool_response>response:set{value:<|\"|>ok<|\"|>}<tool_response|><|channel>thought\n"
+  },
+  {
+   "name": "numbers where the exponent begins, results as tool messages",
+   "template": "12B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Go"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"set\", \"arguments\": {\"a\": -1.5e+16, \"b\": 1.2345678901234568e+16, \"c\": 9.999999999999998e+16, \"d\": 1e+17, \"e\": 1e+100, \"f\": 1.5e-07, \"g\": 0.0001, \"h\": 123456789.125, \"i\": -1e+16, \"j\": 9999999999999998.0}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "ok"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nGo<turn|>\n<|turn>model\n<|tool_call>call:set{a:-1.5e+16,b:1.2345678901234568e+16,c:9.999999999999998e+16,d:1e+17,e:1e+100,f:1.5e-07,g:0.0001,h:123456789.125,i:-1e+16,j:9999999999999998.0}<tool_call|><|tool_response>response:set{value:<|\"|>ok<|\"|>}<tool_response|><|channel>thought\n"
+  },
+  {
    "name": "one question",
    "template": "E2B",
    "thinking": false,
@@ -3954,6 +4038,90 @@
    ],
    "tools": null,
    "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nGo<turn|>\n<|turn>model\n<|tool_call>call:set{big:1000000000000000.0,bigger:1e+16,list:[1,<|\"|>two<|\"|>,[3.25]],map:{A:{c:[]},b:<|\"|>x<|\"|>},n:-7,none:null,off:false,on:true,small:1e-05,text:<|\"|>line one\nline \"two\", {three}: 4<|\"|>,whole:2.0,x:2.5}<tool_call|><|tool_response>response:set{value:<|\"|>{\"ok\": true}<|\"|>}<tool_response|><|channel>thought\n"
+  },
+  {
+   "name": "numbers where the exponent begins",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Go"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"set\", \"arguments\": {\"a\": -1.5e+16, \"b\": 1.2345678901234568e+16, \"c\": 9.999999999999998e+16, \"d\": 1e+17, \"e\": 1e+100, \"f\": 1.5e-07, \"g\": 0.0001, \"h\": 123456789.125, \"i\": -1e+16, \"j\": 9999999999999998.0}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nok\n</tool_response>"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>user\nGo<turn|>\n<|turn>model\n<|tool_call>call:set{a:-1.5e+16,b:1.2345678901234568e+16,c:9.999999999999998e+16,d:1e+17,e:1e+100,f:1.5e-07,g:0.0001,h:123456789.125,i:-1e+16,j:9999999999999998.0}<tool_call|><|tool_response>response:set{value:<|\"|>ok<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "numbers where the exponent begins, results as tool messages",
+   "template": "E2B",
+   "thinking": false,
+   "messages": [
+    [
+     "user",
+     "Go"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"set\", \"arguments\": {\"a\": -1.5e+16, \"b\": 1.2345678901234568e+16, \"c\": 9.999999999999998e+16, \"d\": 1e+17, \"e\": 1e+100, \"f\": 1.5e-07, \"g\": 0.0001, \"h\": 123456789.125, \"i\": -1e+16, \"j\": 9999999999999998.0}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "ok"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>user\nGo<turn|>\n<|turn>model\n<|tool_call>call:set{a:-1.5e+16,b:1.2345678901234568e+16,c:9.999999999999998e+16,d:1e+17,e:1e+100,f:1.5e-07,g:0.0001,h:123456789.125,i:-1e+16,j:9999999999999998.0}<tool_call|><|tool_response>response:set{value:<|\"|>ok<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "numbers where the exponent begins",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Go"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"set\", \"arguments\": {\"a\": -1.5e+16, \"b\": 1.2345678901234568e+16, \"c\": 9.999999999999998e+16, \"d\": 1e+17, \"e\": 1e+100, \"f\": 1.5e-07, \"g\": 0.0001, \"h\": 123456789.125, \"i\": -1e+16, \"j\": 9999999999999998.0}}\n</tool_call>"
+    ],
+    [
+     "user",
+     "<tool_response>\nok\n</tool_response>"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nGo<turn|>\n<|turn>model\n<|tool_call>call:set{a:-1.5e+16,b:1.2345678901234568e+16,c:9.999999999999998e+16,d:1e+17,e:1e+100,f:1.5e-07,g:0.0001,h:123456789.125,i:-1e+16,j:9999999999999998.0}<tool_call|><|tool_response>response:set{value:<|\"|>ok<|\"|>}<tool_response|><|channel>thought\n"
+  },
+  {
+   "name": "numbers where the exponent begins, results as tool messages",
+   "template": "E2B",
+   "thinking": true,
+   "messages": [
+    [
+     "user",
+     "Go"
+    ],
+    [
+     "assistant",
+     "\n<tool_call>\n{\"name\": \"set\", \"arguments\": {\"a\": -1.5e+16, \"b\": 1.2345678901234568e+16, \"c\": 9.999999999999998e+16, \"d\": 1e+17, \"e\": 1e+100, \"f\": 1.5e-07, \"g\": 0.0001, \"h\": 123456789.125, \"i\": -1e+16, \"j\": 9999999999999998.0}}\n</tool_call>"
+    ],
+    [
+     "tool",
+     "ok"
+    ]
+   ],
+   "tools": null,
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nGo<turn|>\n<|turn>model\n<|tool_call>call:set{a:-1.5e+16,b:1.2345678901234568e+16,c:9.999999999999998e+16,d:1e+17,e:1e+100,f:1.5e-07,g:0.0001,h:123456789.125,i:-1e+16,j:9999999999999998.0}<tool_call|><|tool_response>response:set{value:<|\"|>ok<|\"|>}<tool_response|><|channel>thought\n"
   }
  ]
 }

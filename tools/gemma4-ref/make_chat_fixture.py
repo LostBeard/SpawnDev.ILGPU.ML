@@ -37,6 +37,7 @@ RICH = [
 ]
 TRIP = [call('a', 'get_weather', place='Paris', days=3), call('b', 'get_weather', place='Rome')]
 VALUES = call('v', 'set', on=True, off=False, none=None, n=-7, x=2.5, small=0.00001, whole=2.0, big=1e15, bigger=1e16, list=[1, 'two', [3.25]], map={'b': 'x', 'A': {'c': []}}, text='line one\nline "two", {three}: 4')
+EDGES = call('n', 'set', a=-1.5e16, b=12345678901234567.0, c=9.999999999999998e16, d=1e17, e=1e100, f=1.5e-7, g=0.0001, h=123456789.125, i=-1e16, j=9999999999999998.0)
 
 CASES = [
     ('one question', [U('Hi')], {}),
@@ -58,6 +59,7 @@ CASES = [
     ('two calls and an answer', [U('Paris and Rome?'), A('', tool_calls=TRIP), R('a', 'Sunny'), R('b', 'Rain'), A('Sun in Paris, rain in Rome.'), U('Thanks')], {'tools': [WEATHER]}),
     ('call after call', [U('Paris and Rome?'), A('', tool_calls=TRIP[:1]), R('a', 'Sunny'), A('', tool_calls=TRIP[1:]), R('b', 'Rain')], {'tools': [WEATHER]}),
     ('all kinds of values', [U('Go'), A('', tool_calls=[VALUES]), R('v', '{"ok": true}')], {}),
+    ('numbers where the exponent begins', [U('Go'), A('', tool_calls=[EDGES]), R('n', 'ok')], {}),
 ]
 
 def flat(messages, tool_role):

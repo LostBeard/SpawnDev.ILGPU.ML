@@ -19,11 +19,13 @@ public abstract partial class MLTestBase
     public async Task KeptStates_GoOnFromThem_SameBits() => await RunTest(async accelerator =>
     {
         const int First = 12, Second = 21, Prompt = 27, Total = 32; using var _simt = PinSimtGemm(); var report = new List<string>();
-        var models = new List<(string Name, byte[] File, int Vocab)> { ("lfm2", BuildTinyLfm2GGUF(256, 32, 320, 64, 3, new Random(11)), 32) };
+        var models = new List<(string Name, byte[] File, int Vocab)>();
+        bool wide = accelerator.AcceleratorType != AcceleratorType.CPU;        // wide quantized products run in groups of 768 threads there: past 10 minutes. A step of the tiny Qwen4 takes 0.7 s
+        if (wide) models.Add(("lfm2", BuildTinyLfm2GGUF(256, 32, 320, 64, 3, new Random(11)), 32));
         if (accelerator.AcceleratorType != AcceleratorType.WebGL)
         {
-            models.Add(("qwen35", BuildTinyQwen35GGUF(256, 32, 320, 64, new Random(21)), 32));
-            models.Add(("qwen4", await (GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available")).GetByteArrayAsync("test-models/qwen4exp-wide.gguf"), 512));
+            if (wide) models.Add(("qwen35", BuildTinyQwen35GGUF(256, 32, 320, 64, new Random(21)), 32));
+            models.Add(("qwen4", await (GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available")).GetByteArrayAsync($"test-models/qwen4exp-{(wide ? "wide" : "tiny")}.gguf"), 512));
         }
         foreach (var (name, file, vocab) in models)
         {
@@ -82,9 +84,10 @@ public abstract partial class MLTestBase
             foreach (var (file, drafts) in new[] { ("qwen4exp-tiny-mtp.gguf", false), ("qwen4exp-tiny-mtp.gguf", true), ("qwen4exp-wide.gguf", false) })
             {
                 var bytes = await http.GetByteArrayAsync("test-models/" + file); string name = file + (drafts ? " with drafts" : "");
+                bool few = accelerator.AcceleratorType == AcceleratorType.CPU; if (few && (drafts || file.Contains("wide"))) continue;      // 0.7 s a step there: one model, one kind of prompt
                 using var gen = await GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 128, ownsStream: true, drafts: drafts); using var whole = await GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 128, ownsStream: true, drafts: drafts);
                 whole.EnableWebGPUDecodeCapture = false; gen.FewestSystemTokensToKeep = Lead;
-                foreach (int header in new[] { 0, 3 })      // the last tokens of a prompt that the next one does not repeat: none (Qwen4), a reasoning block (Qwen3.5)
+                foreach (int header in few ? new[] { 0 } : new[] { 0, 3 })      // the last tokens of a prompt that the next one does not repeat: none (Qwen4), a reasoning block (Qwen3.5)
                 {
                     gen.PlacesToGoOn = p => (Lead, p.Length - header); var rnd = new Random(40 + header); int[] Ids(int n) => Enumerable.Range(0, n).Select(_ => rnd.Next(8, 512)).ToArray(); var system = Ids(Lead);
                     async Task<int[]> Ask(string what, int[] prompt, int reused)
