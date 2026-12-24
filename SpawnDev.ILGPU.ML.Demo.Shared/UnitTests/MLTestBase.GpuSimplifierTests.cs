@@ -51,6 +51,50 @@ public abstract partial class MLTestBase
         return (rp, rf, simplifier.LastRounds.Count);
     }
 
+    /// <summary>
+    /// One round's choice of edges, through the two kernels that make it: exactly the free edges that are the cheapest around BOTH their ends. With only one end asked, two edges side by side are collapsed in the same round,
+    /// each on a neighbourhood the other changes; the meshes of the tests below came through that unharmed, so they do not show it.
+    /// </summary>
+    [TestMethod]
+    public async Task GpuSimplify_Selection_CheapestAroundBothEnds() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator);
+        var (p, f) = Mr_Sphere(3); int nv = p.Length / 3;
+        var start = new int[nv + 1]; foreach (int v in f) start[v + 1]++;
+        for (int v = 0; v < nv; v++) start[v + 1] += start[v];
+        var at = (int[])start.Clone(); var faces = new int[f.Length]; for (int i = 0; i < f.Length; i++) faces[at[f[i]]++] = i / 3;
+        var around = Enumerable.Range(0, nv).Select(_ => new SortedSet<int>()).ToArray();
+        for (int i = 0; i < f.Length; i++) for (int k = 0; k < 3; k++) if (f[i / 3 * 3 + k] != f[i]) around[f[i]].Add(f[i / 3 * 3 + k]);
+        var rng = new Random(11); var used = new HashSet<float>(); var cost = new Dictionary<(int, int), float>();
+        for (int v = 0; v < nv; v++) foreach (int u in around[v]) if (v < u) { float c; do c = (float)rng.NextDouble(); while (!used.Add(c)); cost[(v, u)] = c; }
+        float Cost(int a, int b) => cost[(Math.Min(a, b), Math.Max(a, b))];
+        var partner = Enumerable.Range(0, nv).Select(v => around[v].MinBy(u => Cost(v, u))).ToArray();
+        var best = new int[2 * nv]; for (int v = 0; v < nv; v++) { best[2 * v] = BitConverter.SingleToInt32Bits(Cost(v, partner[v])); best[2 * v + 1] = partner[v]; }
+        var ringMin = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GpuMeshSimplifier.RingMinImpl);
+        var select = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GpuMeshSimplifier.SelectImpl);
+        using var facesB = accelerator.Allocate1D(f); using var startB = accelerator.Allocate1D(start); using var listB = accelerator.Allocate1D(faces); using var bestB = accelerator.Allocate1D(best);
+        foreach (int oneIn in new[] { 0, 12 })                               // nothing blocked, then every twelfth vertex or so
+        {
+            var blocked = new int[nv]; for (int v = 0; v < nv && oneIn > 0; v++) blocked[v] = rng.Next(oneIn) == 0 ? 1 : 0;
+            bool Free(int v) => blocked[v] == 0 && blocked[partner[v]] == 0;
+            bool Cheapest(int v, float c) => around[v].Append(v).All(u => !Free(u) || Cost(u, partner[u]) >= c);
+            var want = new int[nv]; int count = 0, upperEndOnly = 0;
+            for (int v = 0; v < nv; v++)
+            {
+                want[v] = -1; int u = partner[v]; if (u < v || partner[u] != v || !Free(v) || !Cheapest(v, Cost(v, u))) continue;
+                if (Cheapest(u, Cost(v, u))) { want[v] = u; count++; } else upperEndOnly++;
+            }
+            Gs_Expect(count > 0 && upperEndOnly > 0, $"the mesh asks nothing: {count} edges chosen, {upperEndOnly} refused by their upper end alone");
+            using var blockedB = accelerator.Allocate1D(blocked); using var nmB = accelerator.Allocate1D<int>(3L * nv); using var selectedB = accelerator.Allocate1D(Enumerable.Repeat(-1, nv).ToArray()); using var counterB = accelerator.Allocate1D(new int[1]);
+            ringMin(nv, facesB.View, startB.View, listB.View, bestB.View, blockedB.View, nmB.View);
+            select(nv, bestB.View, nmB.View, blockedB.View, selectedB.View, counterB.View);
+            await accelerator.SynchronizeAsync();
+            var got = await selectedB.View.CopyToHostAsync(); int counted = (await counterB.View.CopyToHostAsync())[0];
+            int wrong = Enumerable.Range(0, nv).Count(v => got[v] != want[v]);
+            Gs_Expect(wrong == 0 && counted == count, $"{wrong} of {nv} vertices choose differently, {counted} edges counted for {count} (one in {oneIn} blocked, {upperEndOnly} refused by their upper end alone)");
+        }
+    });
+
     [TestMethod]
     public async Task GpuSimplify_Sphere_ReachesTheBudgetAndStaysClosed() => await RunTest(async accelerator =>
     {

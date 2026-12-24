@@ -246,7 +246,7 @@ public sealed class GpuMeshSimplifier
         best[v * 2] = (int)Interop.FloatAsInt(bc); best[v * 2 + 1] = bu;
     }
 
-    private static void RingMinImpl(Index1D v, IV faces, IV vstart, IV vfaces, IV best, IV blocked, IV nm)
+    internal static void RingMinImpl(Index1D v, IV faces, IV vstart, IV vfaces, IV best, IV blocked, IV nm)
     {
         float c = Inf; int ka = -1, kb = -1;
         if (blocked[v] == 0)
@@ -269,7 +269,7 @@ public sealed class GpuMeshSimplifier
     }
 
     // adds to the round's selection (never clears it): free vertices whose best edge is mutual and the cheapest in both ends' free rings
-    private static void SelectImpl(Index1D v, IV best, IV nm, IV blocked, IV selected, IV counter)
+    internal static void SelectImpl(Index1D v, IV best, IV nm, IV blocked, IV selected, IV counter)
     {
         if (blocked[v] != 0) return;
         int u = best[v * 2 + 1];
