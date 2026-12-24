@@ -324,13 +324,16 @@ submits nothing while somebody waits, then it is 1 ms. What that is worth, measu
 So no kernel computes wrongly there; a free answer tips at a near tie. Chrome does that by itself: two runs on this card gave the same first answer and parted in the second after 775 characters, where the M6 and the M2 part too. Subgroups are not the
 reason (Firefox has none on this card): none of the 42 shaders of the small model uses them. `tools/browser-probes/tests_here.js` prints the tests' own numbers in one browser; `HIDE=<feature>` in `tools/drive-ai-chat-address.js` hides a feature.
 
-**Reads that never ended.** Four times in one night a test of the storage hung in Firefox 159 on a Mac. A trace (`TRACE=1` in `tools/browser-probes/tests_here.js`) showed no open call to the file system, all eight workers alive, and two parts of a read
-handed to other workers and never come back: those two workers had got a `messageerror`. Firefox now and then cannot read a message that comes through a MessagePort; `tools/browser-probes/shared_port_probe.js` shows it without any code of ours (Firefox 157
-on this PC: 2 of 20,000 messages in one run, none of 90,000 in another). SpawnJS's `OPFSRangeReader` did not listen for that. In Qwen4 an answer would have stopped midway. Fixed there (SpawnJS branch lore/range-reader-lost): a lost message is reported and
-sent again.
+**Reads that never ended.** In Firefox 159 on a Mac 5 of about 250 page loads with the storage tests hung. A trace (`TRACE=1` in `tools/browser-probes/tests_here.js`) showed no open call to the file system, all eight workers alive, and parts of a read
+handed to other workers and never come back: those workers had got a `messageerror`, several within a moment, and the messages after them arrived. SpawnJS's `OPFSRangeReader` did not listen for that; in Qwen4 an answer would have stopped midway. Fixed there
+(SpawnJS 3.0.20): a lost message is reported and sent again, a lost answer asked for again (Data).
 
-### WebKit (Playwright's build on a BrowserStack Mac, not Safari itself)
+What sets it off is not known. `tools/browser-probes/shared_port_probe.js`, without any code of ours, lost 2 of 20,000 messages once in Firefox 157 on this PC, then none of 90,000, and none of 2.6 million in 159 on a Mac.
 
-Nothing measured: the demo does not start. The browser refuses the page its file system there (`navigator.storage.getDirectory()`: "The operation failed for an unknown transient reason"), and `AsyncFSFileSystemDirectoryHandle` (SpawnDev.AsyncFileSystem
-2.3.0), registered in Program.cs as a background service, lets that end the program. The same in Chrome when the file system is refused by a script. This concerns every page of the demo, not Qwen4. Fixed in 2.3.1 (branch lore/refused-storage there): with it all 30 pages of the demo come up in Chrome with a
-refused file system (`tools/drive-demo-no-storage.js`; with 2.3.0 it fails at the start).
+### WebKit (Playwright's build 27.2 on a BrowserStack Mac, 2026-12-24, not Safari itself)
+
+Qwen4's tests: 53 passed, 0 failed, 3 skipped (kernels, the small model, drafts, routing, recorded steps). The page gets no storage there, so nothing that reads a stored model was tested, and the full model cannot run; Safari's ordinary windows are open.
+
+It needed SpawnDev.AsyncFileSystem 2.3.1. The browser refuses the page its file system there (`navigator.storage.getDirectory()`: "The operation failed for an unknown transient reason"), and `AsyncFSFileSystemDirectoryHandle` 2.3.0, registered in
+Program.cs as a background service, let that end the program: no page of the demo started. The same in Chrome when a script refuses the file system. With 2.3.1 all 30 pages come up so (`tools/drive-demo-no-storage.js`), and the AI Chat page says that a
+model has to be stored and that a private window may be the reason.
