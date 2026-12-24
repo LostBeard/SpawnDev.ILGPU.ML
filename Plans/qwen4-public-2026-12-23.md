@@ -66,7 +66,19 @@ What counts is the number of blocks a token with a missing expert: in Chrome eac
 - **In the first 50 tokens the size of the pool hardly matters** (measured in Chrome too, 6,000 to 7,000 MB): the experts were never there before. So it matters what is in the pool when an answer begins.
 - **A fixed list of generally popular experts works on every text**, tested with lists made from the six other texts. Stops a token over the first 200 tokens: 5,660 slots (7 GB) 11.2 after a warm-up, 8.6 with the list;
   8,000 slots 10.6 -> 2.7; 4,000 slots 15.2 -> 14.3. At 5,660 slots by tokens: 1-10 31.8 -> 24.0, 10-25 21.0 -> 12.5, 25-50 13.9 -> 9.1, 50-100 10.5 -> 8.3, 100-200 7.3 -> 6.6.
-  Built: `ExpertPopularity` (10 KB in the library), `ExpertStore.BringPopularAsync`, `tools/qwen4exp-ref/expert_list.py`. More texts make the list better, above all the model's own answers.
+  Built: `ExpertPopularity` (10 KB in the library), `ExpertStore.BringPopularAsync`, `tools/qwen4exp-ref/expert_list.py`.
+- **The list has to know the chat format.** Measured by Lore with that first list (plain texts only), full model in Chrome, 6,950 MB, the sky question: the rest of the answer 142 ms a token instead of 172, but the first word after 3.76 s instead of 2.64 s,
+  because the prompt lacked 1,357 experts instead of 684: about 1.5 ms each. 10 s of waiting changed nothing. So the list is now made of 18 chat answers with thinking, the same 18 questions without, and the seven texts
+  (`lore/answers/`, `lore/answers-plain/`). Simulated at 5,624 slots, each list without the question it is tested on; experts the prompt lacks / stops in 50 tokens / in 200:
+
+  | | with thinking | without thinking (the chat page) |
+  |---|---|---|
+  | no list, after the warm-up | 1,162 / 543 / 1,450 | 1,090 / 632 / 1,605 |
+  | the first list | 1,530 / 430 / 1,222 | 1,544 / 461 / 1,340 |
+  | **conversations and texts** | 769 / 267 / 988 | 796 / 368 / 1,198 |
+
+  3,000 slots: about 2 to 4 % fewer stops than without a list, but some 500 more experts lacking in the prompt: no gain there over a whole answer, no loss either. 8,000 slots: 1,492 -> 316 stops in 200 tokens. On plain C# text the new list is a little worse than the first (887 stops in 50 tokens, 819 before, 1,385 without).
+  Adding the experts of the warm-up's own prompt to the list: 150 fewer lacking in the prompt, more stops later, the sum within 1 %. Not built.
 - What the user's visit before had used, in place of the list: 7.9 instead of 9.3 on a similar topic, 10.5 on another one; mixed with the list about 3 % better on average. Not built: it would mean keeping something about the user.
 - A second, slower use count for evictions (half-life 128 to 1,024 beside 32): 3 to 5 % fewer stops within a text, 1 to 4 % more in a talk that changes topic every 300 tokens. Not built.
 - Filling the pool with several experts a call: nothing to gain from a cold SATA disk, which gives 242 MB/s with 8 ranges of 0.45 MB in a call and 244 with 40 (Lore's table in qwen4-browser-2026-12-23.md). 3,000 experts, 4 GB, are about 17 s there
