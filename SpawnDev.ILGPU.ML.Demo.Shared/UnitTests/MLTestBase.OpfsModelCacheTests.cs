@@ -642,6 +642,8 @@ public abstract partial class MLTestBase
         if (!await cache.IsAvailableAsync()) throw new UnsupportedTestException("OPFS unavailable in this context");
         using var navigator = js.Get<Navigator>("navigator"); using var storage = navigator.Storage; using var root = await storage.GetDirectory(); using var dir = await root.GetDirectoryHandle(dirName);
         async Task<List<string>> Names(string key) { var l = new List<string>(); using var parts = await dir.GetDirectoryHandle(key + ".parts"); foreach (var e in await parts.ValuesList()) { l.Add(e.Name); e.Dispose(); } l.Sort(StringComparer.Ordinal); return l; }
+        // the names, with each unfinished one as its part and "writing": the number between them is the writer's own
+        async Task<string> Now(string key) => string.Join(",", (await Names(key)).Select(n => n.EndsWith(OPFSFileWriter.Ending) ? n[..6] + " writing" : n));
         async Task Right(string key, string what)
         {
             await using var s = await cache.OpenCachedAsync(key) ?? throw new Exception($"{what}: not there"); if (s.Length != Size) throw new Exception($"{what}: {s.Length} bytes"); var b = new byte[Size]; s.Position = 0; await s.ReadExactlyAsync(b);
@@ -661,15 +663,21 @@ public abstract partial class MLTestBase
 
             // the page ends in the middle of the third part: two parts count, the third is there under another name, uses the disk, and is swept
             var ended = await ((IResumableModelStore)cache).OpenWriteAsync("ended", 0); await ended.WriteAsync(Piece(0, 450_000)); OPFSFileWriter.EndWorker();
-            if (string.Join(",", await Names("ended")) != "000000,000001,000002" + OPFSFileWriter.Ending) throw new Exception("after the page ended: " + string.Join(",", await Names("ended")));
+            if (await Now("ended") != "000000,000001,000002 writing") throw new Exception("after the page ended: " + await Now("ended"));
             var listed = (await cache.ListCachedAsync()).Single(e => e.Key == "ended"); if (listed.SizeBytes != 450_000) throw new Exception($"the list says {listed.SizeBytes} bytes, the disk has 450,000");
-            // another tab writes meanwhile: its unfinished part is as new as can be, and stays, whatever the age asked for
+            // another tab writes meanwhile: its unfinished part stays, whatever the sweep takes
             live = await ((IResumableModelStore)cache).OpenWriteAsync("live", 0); await live.WriteAsync(Piece(0, 50_000));
-            var age = cache.OrphanSwapMinAge; long freed = await cache.SweepOrphansAsync(); if (freed != 0) throw new Exception($"{freed} bytes swept that were written a moment ago");
-            cache.OrphanSwapMinAge = TimeSpan.FromSeconds(-5); try { for (int tries = 0; freed == 0 && tries < 20; tries++) { freed = await cache.SweepOrphansAsync(); if (freed == 0) await Task.Delay(50); } } finally { cache.OrphanSwapMinAge = age; }
-            if (freed != 50_000) throw new Exception($"{freed} bytes swept, the ended page left 50,000"); if (string.Join(",", await Names("ended")) != "000000,000001") throw new Exception("after the sweep: " + string.Join(",", await Names("ended")));
-            if (string.Join(",", await Names("live")) != "000000" + OPFSFileWriter.Ending) throw new Exception("the sweep took what is being written: " + string.Join(",", await Names("live")));
-            await live.WriteAsync(Piece(50_000, 10_000)); await live.DisposeAsync(); if (string.Join(",", await Names("live")) != "000000") throw new Exception("after the sweep the writer could not end: " + string.Join(",", await Names("live")));
+            long freed = 0; for (int tries = 0; freed == 0 && tries < 40; tries++) { freed = await cache.SweepOrphansAsync(); if (freed == 0) await Task.Delay(50); }      // the ended worker's locks go a moment later
+            if (freed != 50_000) throw new Exception($"{freed} bytes swept, the ended page left 50,000"); if (await Now("ended") != "000000,000001") throw new Exception("after the sweep: " + await Now("ended"));
+            if (await Now("live") != "000000 writing") throw new Exception("the sweep took what is being written: " + await Now("live"));
+            // and a second tab that loads the same model takes nothing from the first: both end, with the same bytes
+            await using (var second = await ((IResumableModelStore)cache).OpenWriteAsync("live", 0))
+            {
+                await second.WriteAsync(Piece(0, 30_000)); if (await Now("live") != "000000 writing,000000 writing") throw new Exception("two tabs: " + await Now("live"));
+                await live.WriteAsync(Piece(50_000, 10_000)); await live.DisposeAsync(); if (await Now("live") != "000000,000000 writing") throw new Exception("the first tab is through: " + await Now("live"));
+                await second.WriteAsync(Piece(30_000, 30_000));
+            }
+            if (await Now("live") != "000000") throw new Exception("both tabs are through: " + await Now("live"));
             await using (var w = await ((IResumableModelStore)cache).OpenWriteAsync("ended", 2 * Part)) await w.WriteAsync(Piece(2 * Part, Size - 2 * Part)); if ((await Names("ended")).Count != 6) throw new Exception("after going on: " + string.Join(",", await Names("ended")));
         }
         finally { if (live != null) await live.DisposeAsync(); OPFSFileWriter.InWorker = was; await cache.ClearAllAsync(); }

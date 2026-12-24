@@ -512,11 +512,15 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
             // on at the resume point would leave a hole that later counts as downloaded bytes.
             if (sum != startOffset)
                 throw new StoredFileLostException($"'{key}' holds {sum} committed bytes at a part boundary but was to continue at {startOffset}: the stored parts are gone or were cut, so the download must restart.");
+            bool unfinished = false;
             foreach (var name in names)
             {
                 if (IsPartName(name) && int.Parse(name, CultureInfo.InvariantCulture) < keep) continue;
+                // a part that is being written through a worker, perhaps in another tab: Safari 26 and iOS would remove it under its writer. What is left of ended pages goes below
+                if (name.EndsWith(OPFSFileWriter.Ending, StringComparison.Ordinal)) { unfinished = true; continue; }
                 try { await partsDir.RemoveEntry(name, recursive: true).ConfigureAwait(false); } catch { /* held by a live writer elsewhere */ }
             }
+            if (unfinished) try { await OPFSFileWriter.RemoveUnfinished(partsDir).ConfigureAwait(false); } catch { /* the sweep takes it later */ }
             return new PartedWriteStream(partsDir, keep, startOffset, Math.Max(1, PartBytes));
         }
         catch { partsDir.Dispose(); throw; }
@@ -854,9 +858,8 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
     /// <summary>
     /// Delete the swap files a session left behind when it ended while it wrote (a closed browser, a crash): Chrome keeps a
     /// <c>FileSystemWritableFileStream</c>'s bytes in <c>name.crswap</c> until close, and nothing removes the file of a writer that is gone. Before parts a
-    /// swap file held a whole interrupted download (MEASURED: 1.02 GB left beside a finished 13.4 GB model set). The same goes for the unfinished part of
-    /// a writer that goes through a worker (<see cref="OPFSFileWriter.Ending"/>, Safari). Only files older than
-    /// <see cref="OrphanSwapMinAge"/> go, so a write another tab is doing now keeps its file. Runs when the cache opens; returns the bytes freed.
+    /// swap file held a whole interrupted download (MEASURED: 1.02 GB left beside a finished 13.4 GB model set). Only swap files older than
+    /// <see cref="OrphanSwapMinAge"/> go, so a write another tab is doing now keeps its file. The unfinished part of a writer that went through a worker (<see cref="OPFSFileWriter.Ending"/>, Safari) goes at once when nobody writes it any more. Runs when the cache opens; returns the bytes freed.
     /// </summary>
     public async Task<long> SweepOrphansAsync()
     {
@@ -870,12 +873,14 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
         long cutoff = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - (long)OrphanSwapMinAge.TotalMilliseconds;
         async Task SweepAsync(FileSystemDirectoryHandle dir, bool recurse)
         {
+            bool unfinished = false;
             foreach (var entry in await dir.ValuesList().ConfigureAwait(false))
             {
                 using var handle = entry;
                 if (handle is FileSystemFileHandle file)
                 {
-                    if (!handle.Name.EndsWith(SwapSuffix, StringComparison.Ordinal) && !handle.Name.EndsWith(OPFSFileWriter.Ending, StringComparison.Ordinal)) continue;
+                    if (handle.Name.EndsWith(OPFSFileWriter.Ending, StringComparison.Ordinal)) { unfinished = true; continue; }
+                    if (!handle.Name.EndsWith(SwapSuffix, StringComparison.Ordinal)) continue;
                     try
                     {
                         long size, modified;
@@ -889,6 +894,7 @@ public class OpfsModelCache : IResumableModelStore, IContentIdStore, IDisposable
                 else if (recurse && handle is FileSystemDirectoryHandle sub && handle.Name.EndsWith(PartsSuffix, StringComparison.Ordinal))
                     await SweepAsync(sub, false).ConfigureAwait(false);
             }
+            if (unfinished) freed += await OPFSFileWriter.RemoveUnfinished(dir).ConfigureAwait(false);      // whatever its age: what is being written, here or in another tab, is locked and stays
         }
         try { await SweepAsync(cacheDir, true).ConfigureAwait(false); } catch { /* a sweep never fails the cache */ }
         return freed;
