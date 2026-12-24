@@ -5,8 +5,8 @@ visitors have Strix Halo or NVIDIA Spark machines. It is like any other large mo
 
 It is BrainSpawn's flagship for now (TJ, the same day). There a small device in a hive lets a desktop do the work, so the desktop's speed and memory count as much as the browser's.
 
-State, 19:20: points 1, 2, 4, 5, 8 and 9 are in the code and tested (CUDA, OpenCL, Chrome); 7 in part (the page says that it is getting ready). In the library: `ModelNeeds` (from a model's header alone), `HubModelSource.GetFitAsync`,
-`GetStoredAsync` and `RemoveGgufAsync`, `DeviceRoom`, `ExpertRouting` on by default with WebGPU, `GgufTextGenerationPipeline.WarmUpAsync`. The AI Chat page has Qwen4 in its list. Not deployed. Open: 3, 6, 10 in part, and what is not known yet.
+State, 20:20: points 1, 2, 4 to 9 are in the code and tested (CUDA, OpenCL, Chrome), 6 with a real crash of the GPU process, 3 in the code (the time left; tried with no large download yet). In the library: `ModelNeeds` (from a model's header alone), `HubModelSource.GetFitAsync`,
+`GetStoredAsync` and `RemoveGgufAsync`, `DeviceRoom`, `ExpertRouting` on by default with WebGPU, `GgufTextGenerationPipeline.WarmUpAsync`. The AI Chat page has Qwen4 in its list. Not deployed. Open: 10 for 6 (loading again with less memory is in the page only), 11, and what is not known yet.
 
 ## Before the click: what it needs
 
@@ -34,11 +34,14 @@ State, 19:20: points 1, 2, 4, 5, 8 and 9 are in the code and tested (CUDA, OpenC
 9. One description of a model's needs (download, storage, device memory with every expert there and at least, host memory), worked out from the GGUF header, for browser and desktop.
 10. Points 2, 4, 5 and 6 in the pipeline (`GgufTextGenerationPipeline`), not in a page.
 
+11. The start of a conversation is read once (Tuvok, 328a4163, not tested yet): the state is kept behind the system text and at the end of the last prompt. Until then every new conversation reads its system text again, 13 ms a
+    token in Chrome on the 2060. For applications such as BrainSpawn: `WarmUpAsync(system: ...)` reads the system text before the first message. The reasoning of earlier turns need not be handed over: without it only the
+    answer and the new question are read. Asking the very same prompt again goes back to the system text.
+
 ## Not known yet
 
 - Cards with 8 GB, AMD, Intel, Apple. An 8 GB card has room for a pool of about 3 GB: 22 stops a token (simulated and counted on CUDA, not run in a browser).
 - Firefox and Safari: their OPFS handles lock files (SpawnJS 3.0.18 handles that, tested in Chrome only).
-- A long chat on 12 GB beside a pool of 7,000 MB: a prompt of more than 4,000 tokens at 7,500 and 6,500 MB is next.
 - Where 27.7 GB come from: models.spawndev.com when it mirrors the repo, else Hugging Face. Many visitors at 27.7 GB each are a question of traffic for the mirror.
 - Host memory on the desktop: a pool there keeps all experts in host memory too (12.7 GB for UD-Q2_K_XL, page-locked). A desktop with 16 GB needs them to stay in the file, as in a browser (`ExpertStore.StayInFile`), not measured there.
 
