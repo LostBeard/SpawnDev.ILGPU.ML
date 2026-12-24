@@ -36,6 +36,43 @@ public static class GgufModelSource
         }).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// What a model needs, before it is downloaded: its header is read from the stored copy, or with ranged requests from the host (the header only: it holds the vocabulary, some MB). Any file of a split model stands for all of them.
+    /// </summary>
+    public static async Task<ModelNeeds> GetNeedsAsync(this HubModelSource source, string repoId, string filePath, int contextTokens = 4096, CancellationToken cancellationToken = default)
+    {
+        await using var file = await GGUFSplitStream.OpenAsync(filePath, async name => await source.Store.OpenReadAsync(source.CacheKey(repoId, name), cancellationToken).ConfigureAwait(false)
+            ?? (Stream)await source.OpenForInspectionAsync(repoId, name, cancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
+        return ModelNeeds.Of(await GGUFParser.ParseHeaderAsync(file, cancellationToken).ConfigureAwait(false), file.Length, contextTokens);
+    }
+
+    /// <summary>The bytes of a model that this browser stores, of all its files and also of a download that was not finished; Complete when nothing is missing.</summary>
+    public static async Task<(long Bytes, bool Complete)> GetStoredAsync(this HubModelSource source, string repoId, string filePath, CancellationToken cancellationToken = default)
+    {
+        long bytes = 0; bool complete = true;
+        foreach (var name in GGUFSplitStream.PartNames(filePath)) { var state = await source.Cache.GetStateAsync(source.CacheKey(repoId, name), cancellationToken).ConfigureAwait(false); bytes += state.BytesWritten; complete &= state.Complete; }
+        return (bytes, complete);
+    }
+
+    /// <summary>
+    /// <see cref="GetNeedsAsync"/> held against this browser and <paramref name="accelerator"/>: what is stored already, the room there is, and what speaks against it, in words, before anything is downloaded.
+    /// Not covered: how much device memory is free. WebGPU does not say, and it is measured when the model is loaded (<see cref="DeviceRoom"/>).
+    /// </summary>
+    public static async Task<BrowserModelFit> GetFitAsync(this HubModelSource source, string repoId, string filePath, global::ILGPU.Runtime.Accelerator? accelerator = null, int contextTokens = 4096, CancellationToken cancellationToken = default)
+    {
+        var needs = await source.GetNeedsAsync(repoId, filePath, contextTokens, cancellationToken).ConfigureAwait(false);
+        var (bytes, complete) = await source.GetStoredAsync(repoId, filePath, cancellationToken).ConfigureAwait(false);
+        return BrowserModelFit.Of(needs, bytes, complete, await source.GetStorageEstimateAsync().ConfigureAwait(false), accelerator?.AcceleratorType);
+    }
+
+    /// <summary>Removes a model from this browser's storage: all its files, and what an unfinished download left. Close the model first. Returns the bytes that were stored.</summary>
+    public static async Task<long> RemoveGgufAsync(this HubModelSource source, string repoId, string filePath, CancellationToken cancellationToken = default)
+    {
+        var (bytes, _) = await source.GetStoredAsync(repoId, filePath, cancellationToken).ConfigureAwait(false);
+        foreach (var name in GGUFSplitStream.PartNames(filePath)) await source.Cache.RemoveAsync(source.CacheKey(repoId, name)).ConfigureAwait(false);
+        return bytes;
+    }
+
     private sealed class Offset(IProgress<ModelDownloadProgress> to, long before, long total) : IProgress<ModelDownloadProgress>
     {
         public void Report(ModelDownloadProgress p) => to.Report(new ModelDownloadProgress(before + p.BytesReceived, total, p.Resumed));

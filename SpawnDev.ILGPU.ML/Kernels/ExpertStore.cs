@@ -111,10 +111,14 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     /// buffers out and in while a card still reports free memory. RTX 2060, 12 GB, Qwen4-35B: 42-45 ms a token with 513 MB reported free, 161 with 421; it began near 490 MB, and it comes from one token to
     /// the next. 360 MB less for experts cost nothing measurable (43.4 ms a token against 44.6).
     /// </summary>
-    internal static long ReserveBytes(Accelerator accelerator, ModelGraph graph, GGUFModel model, int contextTokens, KVCachePrecision kv, out long kvBytes)
+    internal static long ReserveBytes(Accelerator accelerator, ModelGraph graph, GGUFModel model, int contextTokens, KVCachePrecision kv, out long kvBytes) =>
+        Math.Min(accelerator.MemorySize / 16, 1L << 30) + WorkBytes(graph, model, contextTokens, kv, out kvBytes);
+
+    /// <summary><see cref="ReserveBytes"/> without the rest: what the model itself takes beside its weights. Known from its header alone (<see cref="ModelNeeds"/>).</summary>
+    internal static long WorkBytes(ModelGraph graph, GGUFModel model, int contextTokens, KVCachePrecision kv, out long kvBytes)
     {
         kvBytes = 0;
-        long bytes = Math.Min(accelerator.MemorySize / 16, 1L << 30) + (64L << 20);          // the rest, and what a run of one token takes
+        long bytes = 64L << 20;          // what a run of one token takes
         var (heads, dims) = GGUFGraphBuilder.GetKvCacheGeometry(model);
         long widest = 0;
         for (int l = 0; l < heads.Length; l++)
@@ -137,7 +141,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         return bytes + waiting + 48 * 4 * model.EmbeddingLength * Math.Min(contextTokens, PromptChunk);   // 0.37 MB a row at 2,048 values: 48 rows of the model's width
     }
 
-    private static long WholeBytes(ModelGraph graph, GGUFModel model)
+    internal static long WholeBytes(ModelGraph graph, GGUFModel model)
     {
         var tensors = model.Tensors.ToDictionary(t => t.Name);
         return graph.Initializers.Keys.Sum(n => tensors.TryGetValue(n, out var t) ? GGMLTypes.TypeSize(t.Type, model.GetTensorElementCount(t)) : 0);

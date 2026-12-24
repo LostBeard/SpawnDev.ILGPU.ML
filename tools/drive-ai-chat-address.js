@@ -4,7 +4,7 @@
 // The profile folder keeps the model between runs (OPFS): put it on a disk with room for the whole model. PW: playwright-core's folder. TURNS_MAX_MIN (30): for each answer. Exit code 1 when anything failed.
 const { chromium } = require(process.env.PW || 'L:/Projects/SpawnGen/tools/studio-browser-test/node_modules/playwright-core');
 const { spawn } = require('child_process'); const fs = require('fs'), path = require('path');
-const [address, profile, ...asked] = process.argv.slice(2); const questions = asked.length ? asked : ['What is the capital of France? Answer in one sentence.', 'And of Italy?'];
+const [address, profile, ...asked] = process.argv.slice(2); /* @file: the question is what the file holds, for long ones */ const questions = asked.length ? asked.map(q => q.startsWith('@') ? fs.readFileSync(q.slice(1), 'utf8') : q) : ['What is the capital of France? Answer in one sentence.', 'And of Italy?'];
 if (!profile) { console.log('usage: see the top of this file'); process.exit(2); } fs.mkdirSync(profile, { recursive: true });
 (async () => {
   let used = 0, peak = 0; const smi = spawn('nvidia-smi', ['--query-gpu=memory.used', '--format=csv,noheader,nounits', '-lms', '200']); smi.on('error', () => {}); smi.stdout?.on('data', d => { for (const l of String(d).split('\n')) if (+l) { used = +l; peak = Math.max(peak, used); } });
@@ -12,7 +12,7 @@ if (!profile) { console.log('usage: see the top of this file'); process.exit(2);
   const ctx = await chromium.launchPersistentContext(profile, { executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true, viewport: { width: 1280, height: 1000 }, args: ['--enable-unsafe-webgpu'] });
   const page = ctx.pages()[0] || await ctx.newPage(); let failed = 0; const fail = m => { failed++; console.log(`FAIL ${m}`); };
   let warmed = false; page.on('console', m => { if (/\[AiChat\] warm-up/.test(m.text())) warmed = true; });
-  page.on('console', m => { const t = m.text(); if (/\[AiChat|expert|Expert|lost|Lost/.test(t) || m.type() === 'error') console.log(`  ${s()} ${m.type()}: ${t.slice(0, 420)}`); }); page.on('pageerror', e => fail('page error: ' + String(e).slice(0, 300))); page.on('crash', () => fail('the page crashed'));
+  page.on('console', m => { const t = m.text(); if (/\[AiChat|DeviceRoom|expert|Expert|lost|Lost/.test(t) || m.type() === 'error') console.log(`  ${s()} ${m.type()}: ${t.slice(0, 420)}`); }); page.on('pageerror', e => fail('page error: ' + String(e).slice(0, 300))); page.on('crash', () => fail('the page crashed'));
   // COUNT=1: what the page asks of WebGPU for each token: dispatches, submits, uploads, waits for a buffer (each is a round trip to the card) and how long they take
   if (process.env.COUNT) await page.addInitScript(() => {
     const c = window.__gpu = { dispatch: 0, submit: 0, submitMs: 0, write: 0, writeMs: 0, writeMB: 0, map: 0, mapMs: 0, bind: 0, pipe: 0, buffer: 0, done: 0, doneMs: 0 };
@@ -42,7 +42,7 @@ if (!profile) { console.log('usage: see the top of this file'); process.exit(2);
   const counted = async () => process.env.COUNT ? page.evaluate(() => ({ at: performance.now(), ...window.__gpu })) : null; let tokens = 0; page.on('console', m => { const t = /\[AiChat-Perf\].*?\| (\d+) toks/.exec(m.text()); if (t) tokens = +t[1]; });
   try {
     await page.goto(address); await page.locator('.models li').first().waitFor({ timeout: 120000 }); const name = (await page.locator('.models li').first().innerText()).replace(/\s+/g, ' '); console.log(`${s()} choice: ${name.slice(0, 150)}`);
-    if (!/named in this page/.test(name)) throw new Error('the model from the address is not offered'); const loading = Date.now(); await page.locator('.models li').first().click(); let last = '';
+    if (!/named in this page/.test(name)) throw new Error('the model from the address is not offered'); const loading = Date.now(); await page.locator('.models li').first().click(); const start = page.locator('.asking button.start'), asks = page.locator('.asking'); if (await asks.waitFor({ timeout: 2000 }).then(() => true, () => false)) { await start.waitFor({ timeout: 60000 }); console.log(`${s()} ${(await asks.innerText()).replace(/\s+/g, ' ')}`); if (process.env.ASKED) await page.screenshot({ path: process.env.ASKED }); await start.click({ timeout: 5000 }); } let last = '';
     while (!(await page.locator('.composer textarea, .error').count())) { await page.waitForTimeout(500); const t = (await page.locator('.loading p').first().innerText({ timeout: 1000 }).catch(() => '')).replace(/\d+(%| MiB)/, '..'); if (t && t !== last) { console.log(`  ${s()} ${t.slice(0, 120)}  ${card()}`); last = t; } }
     if (await page.locator('.error').count()) throw new Error('load: ' + (await page.locator('.error').innerText()).slice(0, 500));
     console.log(`${s()} LOADED in ${((Date.now() - loading) / 1000).toFixed(1)} s, ${card()}; ${(await page.locator('.model-tag').innerText()).replace(/\s+/g, ' ').slice(0, 160)}`);
