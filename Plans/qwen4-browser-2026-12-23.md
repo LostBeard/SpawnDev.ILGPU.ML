@@ -399,9 +399,14 @@ Safari on real devices, the live page of 34a1bac5: a chat with Gemma 3 270M on a
 ### The full Qwen4 in the real Safari (2026-12-24, Safari 27.0, BrowserStack's Macs with 8 cores, `tools/bs-safari-chat.js`)
 
 - It downloads (27.7 GB in 4 minutes on a fast line) and loads. A Mac needs room for the 27.7 GB, nothing extra for the download; BrowserStack's have 26 to 35, whatever Safari promises (82). On a full disk the page stops with its message, and removing the model makes room.
-- **As a visitor uses it, the page died three times**: right after loading or while `DeviceRoom` searched. With `experts=2000` it ANSWERS ("1. Red 2. Blue 3. Green", 8.5 to 16 s; warm-up 9 to 37 s), with 3000 too, with 4500 it dies. WebKit ends an active page at 8 GB on a Mac with
-  up to 16 GB of RAM and counts its WebGPU buffers (Tuvok, from the source); the limit goes into `DeviceRoom` (Tuvok).
-- A second load of 3000 in the same tab died while it opened, a second load of 2000 did not.
+- **As a visitor uses it, the page died in 5 of 5 first loads**, with the budget at 5,504 MB and the pool at 1,940 MB as calculated, while the warm-up ran or right after it.
+- **THE CAUSE IS THE MEMORY OF `DeviceRoom`'S SEARCH.** It put parts of 512 MB on the card up to the limit, read them in rounds, and gave them back; then the model was loaded. Shown by one change in the page (`ONE_PART=1`): the same search with its kernels, rounds,
+  budget and pool, but every part the same buffer. That page answered the short question after 6.6 s, 14,080 characters after 103 s, and a second load in the same tab after 12.1 s; unchanged, on another Mac beside it, Safari closed the page.
+  The cure (fbc10690, Tuvok): in WebKit nothing is tried out, the known limit is the budget.
+- What it was NOT: the size alone (`experts=` 2,000, 2,600 and 3,000 all answered in a first load, 3,000 with the long question), 5.5 GB filled and given back on a device of its own just before a load, and the budget that makes ILGPU give idle buffers back (Safari's
+  `maxBufferSize` is 2,048 MB, so its headroom is 102 MB against 344 left free).
+- WebKit ends an active page at 8 GB on a Mac with up to 16 GB of RAM and counts its WebGPU buffers (Tuvok, from the source). A second load in one tab was lost now and then with 2,600 and 3,000, never with 2,000: hence 5,504 MB.
+- When Safari takes the card away it says nothing: no device-lost event, calls fail or wait, `requestAdapter()` gives null until the page is loaded anew. AI Chat asks for an adapter after an error, says so, and goes on after a reload with the conversation (8ce99d0d, 41f334cb).
 
 ### A page that is left keeps its model on the card (2026-12-24, branch lore/let-go)
 
