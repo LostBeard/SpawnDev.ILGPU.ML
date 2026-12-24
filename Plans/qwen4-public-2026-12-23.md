@@ -117,7 +117,18 @@ What counts is the number of blocks a token with a missing expert: in Chrome eac
 
   Each goes on from token 1,274, and the answers are the same letter for letter. The warm-up takes 59.7 s with the text, 25.0 without.
 - **HOLDS QWEN4 IN THE BROWSER BACK FROM MASTER: long use ends with "Array buffer allocation failed"** (found by Lore in the run above). `OPFSRangeReader` (SpawnJS) takes a new `SharedArrayBuffer` for every read, and the workers that wrote into it keep it alive.
-  Probe: 200 MB a read, read 82 fails after 16 GB. Filling the pool and a prompt of 1,300 tokens read about 9 GB. One shared array used again: no failure, and faster. Lore fixes it in SpawnJS and ML; the desktop is not affected.
+  Probe: 200 MB a read, read 82 fails after 16 GB. Filling the pool and a prompt of 1,300 tokens read about 9 GB. One shared array used again: no failure, and faster. The desktop is not affected.
+  **Fixed by Lore** (c8b162e9 on `lore/visitors-wip`, SpawnJS 3.0.19 `ReadRangesAsync(offsets, counts, into)`): six answers in one page, about 29 GB read for the prompts alone, no failure, at most 3.5 GB of the PC's memory. Waits for the stable SpawnJS 3.0.19.
+- **The times of the final version** (c8b162e9, Lore, full UD-Q2_K_XL, Chrome 159, RTX 2060 12 GB, interpreted page, pool 6,950 MB, greedy, after a warm-up, warm file cache, one run each):
+
+  | | first word, s | ms a token | the next question's first word, s | and its ms a token |
+  |---|---|---|---|---|
+  | the sky question | 2.60 | 121.3 | 1.82 | 107.8 |
+  | with a system text of 1,274 tokens, read in the warm-up (40.4 s instead of 24) | 1.95 | 151 to 154 | 1.81, a new conversation | 122 to 125 |
+  | the same, not read in the warm-up | 15.8 | 151 to 154 | 1.87, a new conversation | 122 to 125 |
+  | a prompt of about 5,100 tokens | 48.9 | 144.5 | 2.74 | 111.2 |
+
+  At most 3.4 to 3.8 GB of the PC's memory. Against the version before the fix a long prompt is read 17 to 27 % faster (15.8 s, before 21.6; 48.9, before 58 to 59; hours apart).
 - What the user's visit before had used, in place of the list: 7.9 instead of 9.3 on a similar topic, 10.5 on another one; mixed with the list about 3 % better on average. Not built: it would mean keeping something about the user.
 - A second, slower use count for evictions (half-life 128 to 1,024 beside 32): 3 to 5 % fewer stops within a text, 1 to 4 % more in a talk that changes topic every 300 tokens. Not built.
 - Filling the pool with several experts a call: nothing to gain from a cold SATA disk, which gives 242 MB/s with 8 ranges of 0.45 MB in a call and 244 with 40 (Lore's table in qwen4-browser-2026-12-23.md). 3,000 experts, 4 GB, are about 17 s there
