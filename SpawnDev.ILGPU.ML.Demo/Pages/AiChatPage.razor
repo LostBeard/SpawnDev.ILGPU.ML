@@ -213,7 +213,7 @@
         // the steps of a whole answer agree with llama.cpp's on the same file: Plans/qwen4-browser-2026-12-23.md
         new("Qwen4 35B A3B (Q2_K_XL)", "unsloth/Qwen4-35B-A3B-GGUF", "UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf",
             "27.7 GB", "qwen4exp", "ok", "the most capable model here, and by far the largest: it says what it needs before anything is downloaded", Asks: true,
-            Measured: "In Chrome. Apple M6 with 16 GB: the first word after 2 to 3 seconds, then 14 tokens a second. NVIDIA RTX 2060 with 12 GB: 2 to 3 seconds, then 8 to 9 a second. Apple M2 with 8 GB: half a minute, then 1 to 2 a second. It also takes about 4 GB of the computer's own memory, and the RTX 2060 needs 49 seconds to read a text of 5,000 tokens. AMD and Intel have not been measured yet."),
+            Measured: "In Chrome. Apple M6 with 16 GB: the first word after 2 to 3 seconds, then 14 tokens a second. NVIDIA RTX 2060 with 12 GB: 2 to 3 seconds, then 8 to 9 a second. Apple M2 with 8 GB: half a minute, then 1 to 2 a second. In Safari on a Mac, which gives a page less memory: 3 to 5 seconds, then 3 to 4 a second. It also takes about 4 GB of the computer's own memory. Reading a long text takes time: the RTX 2060 needs 49 seconds for 5,000 tokens, Safari about a minute for 14,000 characters. AMD, Intel, iPhone and iPad have not been measured yet."),
     };
 
     /// <summary>
