@@ -59,7 +59,7 @@ var (prompt, stops) = ChatTemplates.BuildChatPrompt(gen.Gguf, gen.Tokenizer, mes
 - About 10 GB of device memory with the pool the loader chose there (6.6 GB); a smaller pool is slower. A page cannot ask how much is free, so `DeviceRoom` measures it before the load (2.3 s) and the pool of experts takes what the rest of the model leaves. `expertCacheBytes` or
   `Accelerator.DeviceMemoryBudgetBytes` set it yourself.
 - The experts stay in the file and are read when they are needed, so they take no host memory. Serve the page cross-origin isolated: with shared memory the reads of one token (60 experts) take 48 ms instead of 73 to 80.
-- About 110 ms a token with a pool of 7 GB, once a chat is going (105 to 119 in three runs, 152 in a fourth). In the first answer 120 to 127 after `WarmUpAsync`, and 146 when the file had left the system's file cache.
+- About 110 ms a token with a pool of 7 GB, once a chat is going (106 to 119 in three runs). In the first answer 120 to 126 after `WarmUpAsync`, and 146 when the file had left the system's file cache.
 - `WarmUpAsync` on `GgufTextGenerationPipeline` takes the start out of the first answer: a short question has its first word after 2.3 to 2.7 s instead of 30. Call it after the load, while the user types; cancel it and wait for it when a message comes.
 - Publish with AOT: recording the decode step, once after the load, takes 2.8 s instead of 10.5. The tokens themselves are no faster.
 - A long system text is what a first message waits for longest. `WarmUpAsync(system: text)` reads it ahead, and each conversation that begins with it goes on behind it. Pass `thinking: true` if the conversations use it: Qwen4 writes that into the first turn. One system text
