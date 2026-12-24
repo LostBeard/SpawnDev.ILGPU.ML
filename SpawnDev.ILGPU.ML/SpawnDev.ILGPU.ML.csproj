@@ -4,14 +4,14 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.83</Version>
+		<Version>5.8.84</Version>
     <!-- ILGPU's build-time precompiler: the [PrecompiledKernel] kernels' WGSL embedded in this DLL, registered by ILGPU on first use (no app setup). 12-11: a cold
          SD 1.5 visit in Chrome spent 0.5-2 s generating each of the large conv / linear / matmul kernels, each a page block. -->
     <SpawnDevPrecompileShaders>true</SpawnDevPrecompileShaders>
     <SpawnDevPrecompilePackaging>Embedded</SpawnDevPrecompilePackaging>
     <!-- the precompiler's staging files go to obj, not wwwroot: Embedded ships them inside the DLL (a wwwroot copy would also ship as static web assets) -->
     <SpawnDevPrecompileOutDir>$(MSBuildProjectDirectory)\obj\_shaders</SpawnDevPrecompileOutDir>
-		<PackageReleaseNotes>v5.8.83 - On SpawnDev.ILGPU 5.4.92: Wasm buffers stay in place between launches by default (chat decode 4 to 9 percent faster on a machine without a GPU). See CHANGELOG.md.</PackageReleaseNotes>
+		<PackageReleaseNotes>v5.8.84 - Security: PNG, Exif, SPZ and PLY files from other people can no longer end the process or take its memory. Please update if your app opens such files. See CHANGELOG.md.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>

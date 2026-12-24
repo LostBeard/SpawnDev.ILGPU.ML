@@ -16,7 +16,7 @@ public static class PLYParser
 {
     /// <summary>
     /// Parse a PLY file into a GaussianCloud (if Gaussian splat properties found)
-    /// or raw vertex/face data.
+    /// or raw vertex/face data. A file too short for the vertices it says it has is refused.
     /// </summary>
     public static PLYData Parse(byte[] plyBytes)
     {
@@ -75,6 +75,8 @@ public static class PLYParser
         // Parse vertex data
         if (format == "ascii")
         {
+            long rest = 0; for (int i = headerEndLine + 1; i < lines.Length; i++) rest += lines[i].Length + 1;
+            CheckVertices(vertexCount, 2L * properties.Count, rest);      // a digit and what ends it
             result.VertexData = ParseASCII(lines, headerEndLine + 1, vertexCount, properties.Count);
         }
         else if (format.StartsWith("binary_little_endian"))
@@ -83,6 +85,7 @@ public static class PLYParser
             int headerBytes = 0;
             for (int i = 0; i <= headerEndLine; i++)
                 headerBytes += Encoding.ASCII.GetByteCount(lines[i]) + 1; // +1 for newline
+            CheckVertices(vertexCount, properties.Sum(p => (long)SizeOf(p.Type)), plyBytes.Length - headerBytes);
 
             result.VertexData = ParseBinaryLE(plyBytes, headerBytes, vertexCount, properties);
         }
@@ -92,6 +95,14 @@ public static class PLYParser
 
         return result;
     }
+
+    /// <summary>Before anything is allocated for them: <paramref name="count"/> vertices of at least <paramref name="bytes"/> each are in the <paramref name="there"/> bytes behind the header.</summary>
+    private static void CheckVertices(int count, long bytes, long there)
+    {
+        if (count < 0 || count * Math.Max(1, bytes) > there) throw new InvalidDataException($"Invalid PLY file: {count} vertices, and {Math.Max(0, there)} bytes for them");
+    }
+
+    private static int SizeOf(string type) => type switch { "double" or "float64" => 8, "uchar" or "uint8" or "char" or "int8" => 1, "short" or "int16" or "ushort" or "uint16" => 2, _ => 4 };
 
     private static float[,] ParseASCII(string[] lines, int startLine, int vertexCount, int propCount)
     {
@@ -146,6 +157,21 @@ public static class PLYParser
                     case "int16":
                         data[v, p] = BitConverter.ToInt16(bytes, pos);
                         pos += 2;
+                        break;
+                    case "char":
+                    case "int8":
+                        data[v, p] = (sbyte)bytes[pos];
+                        pos += 1;
+                        break;
+                    case "ushort":
+                    case "uint16":
+                        data[v, p] = BitConverter.ToUInt16(bytes, pos);
+                        pos += 2;
+                        break;
+                    case "uint":
+                    case "uint32":
+                        data[v, p] = BitConverter.ToUInt32(bytes, pos);
+                        pos += 4;
                         break;
                     default:
                         pos += 4; // assume float
