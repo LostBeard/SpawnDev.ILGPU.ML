@@ -4,6 +4,7 @@ namespace SpawnDev.ILGPU.ML.Preprocessing;
 /// EXIF metadata reader for JPEG, WebP, and TIFF images.
 /// Extracts orientation, dimensions, camera info, GPS coordinates, and timestamps.
 /// Pure C# — no external dependencies.
+/// For files from strangers too: offsets and sizes in the file are checked before they are used, and a table that points at itself is read once.
 /// </summary>
 public static class ExifReader
 {
@@ -60,7 +61,7 @@ public static class ExifReader
             if (length < 2) break;
 
             // APP1 marker (0xE1) with "Exif\0\0" header
-            if (marker == 0xE1 && length > 8)
+            if (marker == 0xE1 && length > 8 && pos + 8 <= data.Length)
             {
                 if (data[pos + 2] == 'E' && data[pos + 3] == 'x' && data[pos + 4] == 'i' &&
                     data[pos + 5] == 'f' && data[pos + 6] == 0 && data[pos + 7] == 0)
@@ -88,20 +89,21 @@ public static class ExifReader
         while (pos < data.Length - 8)
         {
             string chunkId = System.Text.Encoding.ASCII.GetString(data, pos, 4);
-            int chunkSize = BitConverter.ToInt32(data, pos + 4); // Little-endian
+            long chunkSize = BitConverter.ToUInt32(data, pos + 4); // Little-endian
             pos += 8;
 
             if (chunkId == "EXIF" && chunkSize > 6)
             {
                 // WebP EXIF chunk contains TIFF data (may have "Exif\0\0" prefix)
                 int tiffStart = pos;
-                if (data[pos] == 'E' && data[pos + 1] == 'x')
+                if (data.AsSpan(pos).StartsWith("Ex"u8))
                     tiffStart += 6; // Skip "Exif\0\0"
                 return ReadFromTiff(data, tiffStart);
             }
 
-            pos += chunkSize;
-            if (chunkSize % 2 == 1) pos++; // Chunks are padded to even size
+            chunkSize += chunkSize % 2; // Chunks are padded to even size
+            if (chunkSize > data.Length - pos) break;
+            pos += (int)chunkSize;
         }
 
         return null;
@@ -125,75 +127,71 @@ public static class ExifReader
         if (magic != 42) return null;
 
         // Offset to first IFD
-        int ifdOffset = (int)ReadUInt32(data, tiffStart + 4, littleEndian);
-
         var exif = new ExifData();
-        ReadIFD(data, tiffStart, tiffStart + ifdOffset, littleEndian, exif, false);
+        ReadIFD(data, tiffStart, At(data, tiffStart, ReadUInt32(data, tiffStart + 4, littleEndian)), littleEndian, exif, false);
 
         return exif;
     }
 
+    /// <summary>Where an offset of the file points to; -1 when that is outside of it.</summary>
+    private static int At(byte[] data, int tiffStart, uint offset) => tiffStart + (long)offset < data.Length ? (int)(tiffStart + offset) : -1;
+
     private static void ReadIFD(byte[] data, int tiffStart, int ifdPos, bool le, ExifData exif, bool isExifIfd)
     {
-        if (ifdPos + 2 > data.Length) return;
+        if (ifdPos < 0 || ifdPos + 2 > data.Length) return;
 
         int entryCount = ReadUInt16(data, ifdPos, le);
         int pos = ifdPos + 2;
+        int exifIfd = -1, gpsIfd = -1;
 
         for (int i = 0; i < entryCount && pos + 12 <= data.Length; i++)
         {
             int tag = ReadUInt16(data, pos, le);
             int type = ReadUInt16(data, pos + 2, le);
-            int count = (int)ReadUInt32(data, pos + 4, le);
+            uint count = ReadUInt32(data, pos + 4, le);
             int valueOffset = pos + 8;
 
             // If value is larger than 4 bytes, it's stored at an offset
-            int valueSize = GetTypeSize(type) * count;
-            if (valueSize > 4)
+            if ((long)GetTypeSize(type) * count > 4)
             {
-                valueOffset = tiffStart + (int)ReadUInt32(data, pos + 8, le);
+                valueOffset = At(data, tiffStart, ReadUInt32(data, pos + 8, le));
             }
 
-            if (valueOffset >= 0 && valueOffset < data.Length)
+            if (valueOffset >= 0)
             {
-                ProcessTag(data, tiffStart, tag, type, count, valueOffset, le, exif, isExifIfd);
+                if (tag == 0x8769) exifIfd = At(data, tiffStart, ReadUInt32(data, valueOffset, le));          // ExifIFD pointer
+                else if (tag == 0x8825) gpsIfd = At(data, tiffStart, ReadUInt32(data, valueOffset, le));      // GPS IFD pointer
+                else ProcessTag(data, tag, type, count, valueOffset, le, exif);
             }
 
             pos += 12;
         }
+
+        // only the first table leads to an Exif table, and each table to one of a kind: a file can point any of them at itself
+        if (!isExifIfd) ReadIFD(data, tiffStart, exifIfd, le, exif, true);
+        ReadGpsIFD(data, tiffStart, gpsIfd, le, exif);
     }
 
-    private static void ProcessTag(byte[] data, int tiffStart, int tag, int type, int count, int valueOffset, bool le, ExifData exif, bool isExifIfd)
+    private static void ProcessTag(byte[] data, int tag, int type, uint count, int valueOffset, bool le, ExifData exif)
     {
         switch (tag)
         {
+            // each text once: 65,535 entries that all name the whole file would otherwise be gigabytes
             // IFD0 tags
             case 0x0112: exif.Orientation = ReadUInt16(data, valueOffset, le); break; // Orientation
-            case 0x010E: exif.ImageDescription = ReadAscii(data, valueOffset, count); break;
-            case 0x010F: exif.Make = ReadAscii(data, valueOffset, count); break; // Camera make
-            case 0x0110: exif.Model = ReadAscii(data, valueOffset, count); break; // Camera model
-            case 0x0131: exif.Software = ReadAscii(data, valueOffset, count); break;
-            case 0x0132: exif.DateTime = ReadAscii(data, valueOffset, count); break;
-            case 0x013B: exif.Artist = ReadAscii(data, valueOffset, count); break;
-            case 0x8298: exif.Copyright = ReadAscii(data, valueOffset, count); break;
+            case 0x010E: exif.ImageDescription ??= ReadAscii(data, valueOffset, count); break;
+            case 0x010F: exif.Make ??= ReadAscii(data, valueOffset, count); break; // Camera make
+            case 0x0110: exif.Model ??= ReadAscii(data, valueOffset, count); break; // Camera model
+            case 0x0131: exif.Software ??= ReadAscii(data, valueOffset, count); break;
+            case 0x0132: exif.DateTime ??= ReadAscii(data, valueOffset, count); break;
+            case 0x013B: exif.Artist ??= ReadAscii(data, valueOffset, count); break;
+            case 0x8298: exif.Copyright ??= ReadAscii(data, valueOffset, count); break;
             case 0x0100: exif.ImageWidth = (int)ReadUInt32OrShort(data, valueOffset, type, le); break;
             case 0x0101: exif.ImageHeight = (int)ReadUInt32OrShort(data, valueOffset, type, le); break;
 
-            // ExifIFD pointer
-            case 0x8769:
-                int exifIfdOffset = (int)ReadUInt32(data, valueOffset, le);
-                ReadIFD(data, tiffStart, tiffStart + exifIfdOffset, le, exif, true);
-                break;
-
-            // GPS IFD pointer
-            case 0x8825:
-                int gpsIfdOffset = (int)ReadUInt32(data, valueOffset, le);
-                ReadGpsIFD(data, tiffStart, tiffStart + gpsIfdOffset, le, exif);
-                break;
-
             // ExifIFD tags
-            case 0x9003: exif.DateTimeOriginal = ReadAscii(data, valueOffset, count); break;
-            case 0x9004: exif.DateTimeDigitized = ReadAscii(data, valueOffset, count); break;
+            case 0x9003: exif.DateTimeOriginal ??= ReadAscii(data, valueOffset, count); break;
+            case 0x9004: exif.DateTimeDigitized ??= ReadAscii(data, valueOffset, count); break;
             case 0x920A: exif.FocalLength = ReadRational(data, valueOffset, le); break;
             case 0xA405: exif.FocalLengthIn35mm = ReadUInt16(data, valueOffset, le); break;
             case 0x829A: exif.ExposureTime = ReadRational(data, valueOffset, le); break;
@@ -207,7 +205,7 @@ public static class ExifReader
 
     private static void ReadGpsIFD(byte[] data, int tiffStart, int ifdPos, bool le, ExifData exif)
     {
-        if (ifdPos + 2 > data.Length) return;
+        if (ifdPos < 0 || ifdPos + 2 > data.Length) return;
         int entryCount = ReadUInt16(data, ifdPos, le);
         int pos = ifdPos + 2;
 
@@ -218,19 +216,18 @@ public static class ExifReader
         {
             int tag = ReadUInt16(data, pos, le);
             int type = ReadUInt16(data, pos + 2, le);
-            int count = (int)ReadUInt32(data, pos + 4, le);
+            uint count = ReadUInt32(data, pos + 4, le);
             int valueOffset = pos + 8;
-            int valueSize = GetTypeSize(type) * count;
-            if (valueSize > 4)
-                valueOffset = tiffStart + (int)ReadUInt32(data, pos + 8, le);
+            if ((long)GetTypeSize(type) * count > 4)
+                valueOffset = At(data, tiffStart, ReadUInt32(data, pos + 8, le));
 
-            if (valueOffset >= 0 && valueOffset < data.Length)
+            if (valueOffset >= 0)
             {
                 switch (tag)
                 {
-                    case 1: latRef = ReadAscii(data, valueOffset, count); break;
+                    case 1: latRef ??= ReadAscii(data, valueOffset, count); break;
                     case 2: lat = ReadGpsCoordinate(data, valueOffset, le); break;
-                    case 3: lonRef = ReadAscii(data, valueOffset, count); break;
+                    case 3: lonRef ??= ReadAscii(data, valueOffset, count); break;
                     case 4: lon = ReadGpsCoordinate(data, valueOffset, le); break;
                     case 6: alt = ReadRational(data, valueOffset, le); break;
                 }
@@ -284,9 +281,9 @@ public static class ExifReader
         return degrees + minutes / 60.0 + seconds / 3600.0;
     }
 
-    private static string ReadAscii(byte[] data, int offset, int count)
+    private static string ReadAscii(byte[] data, int offset, uint length)
     {
-        if (offset + count > data.Length) count = data.Length - offset;
+        int count = (int)Math.Min(length, data.Length - offset);
         if (count <= 0) return "";
         // Trim null terminator
         while (count > 0 && data[offset + count - 1] == 0) count--;

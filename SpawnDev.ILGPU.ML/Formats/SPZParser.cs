@@ -15,22 +15,44 @@ public static class SPZParser
     // SPZ magic: "SPGS" in ASCII = 0x53504753
     private const uint MAGIC_SPGS = 0x53504753;
 
+    private const int HeaderBytes = 16;
+    /// <summary>What a point has at least (its position), and at most (with opacity, colour, scale, rotation and three degrees of spherical harmonics).</summary>
+    private const int LeastBytesOfPoint = 9, MostBytesOfPoint = 9 + 1 + 3 + 3 + 4 + 45;
+
     /// <summary>
-    /// Parse an SPZ file into a GaussianCloud.
+    /// Parse an SPZ file into a GaussianCloud. It is unpacked no further than its points can reach, and refused when it cannot hold as many as it says.
     /// </summary>
     public static GaussianCloud Parse(byte[] spzBytes)
     {
         // Decompress gzip
-        byte[] data;
-        using (var compressed = new MemoryStream(spzBytes))
-        using (var gzip = new GZipStream(compressed, CompressionMode.Decompress))
-        using (var decompressed = new MemoryStream())
-        {
-            gzip.CopyTo(decompressed);
-            data = decompressed.ToArray();
-        }
+        using var compressed = new MemoryStream(spzBytes);
+        using var gzip = new GZipStream(compressed, CompressionMode.Decompress);
+        using var decompressed = new MemoryStream();
+        var part = new byte[1 << 16];
+        int got = gzip.ReadAtLeast(part, HeaderBytes, throwOnEndOfStream: false);
+        long points = PointsOf(part.AsSpan(0, got)), most = HeaderBytes + points * MostBytesOfPoint;
+        if (HeaderBytes + points * LeastBytesOfPoint > spzBytes.Length * Preprocessing.PngDecoder.DeflateMost) throw TooShort(points);
+        for (; got > 0 && decompressed.Length < most; got = gzip.Read(part)) decompressed.Write(part, 0, (int)Math.Min(got, most - decompressed.Length));
 
-        return ParseDecompressed(data);
+        return ParseDecompressed(decompressed.ToArray());
+    }
+
+    private static InvalidDataException TooShort(long points) => new($"Invalid numPoints: {points}, and the file is too short for them");
+
+    /// <summary>The number of points in a header, checked.</summary>
+    private static int PointsOf(ReadOnlySpan<byte> data)
+    {
+        if (data.Length < HeaderBytes)
+            throw new InvalidDataException($"SPZ data too small: {data.Length} bytes");
+        uint magic = BitConverter.ToUInt32(data);
+
+        // Accept multiple magic conventions
+        if (magic != MAGIC_SPGS && magic != 0x4E475350 && magic != 0x5053474E)
+            throw new InvalidDataException($"Invalid SPZ magic: 0x{magic:X8} (expected SPGS/NGSP/PSGN)");
+        int numPoints = BitConverter.ToInt32(data[8..]);
+        if (numPoints < 0 || numPoints > 100_000_000)
+            throw new InvalidDataException($"Invalid numPoints: {numPoints}");
+        return numPoints;
     }
 
     /// <summary>
@@ -38,26 +60,16 @@ public static class SPZParser
     /// </summary>
     public static GaussianCloud ParseDecompressed(byte[] data)
     {
-        if (data.Length < 16)
-            throw new InvalidDataException($"SPZ data too small: {data.Length} bytes");
+        int numPoints = PointsOf(data);
+        if (data.Length - HeaderBytes < (long)numPoints * LeastBytesOfPoint) throw TooShort(numPoints);
 
         // Parse header
-        int pos = 0;
-        uint magic = BitConverter.ToUInt32(data, pos); pos += 4;
-
-        // Accept multiple magic conventions
-        if (magic != MAGIC_SPGS && magic != 0x4E475350 && magic != 0x5053474E)
-            throw new InvalidDataException($"Invalid SPZ magic: 0x{magic:X8} (expected SPGS/NGSP/PSGN)");
-
-        int version = BitConverter.ToInt32(data, pos); pos += 4;
-        int numPoints = BitConverter.ToInt32(data, pos); pos += 4;
+        int pos = 4;
+        int version = BitConverter.ToInt32(data, pos); pos += 8;
         int shDegree = data[pos]; pos += 1;
         int fractionalBits = data[pos]; pos += 1;
         int flags = data[pos]; pos += 1;
         pos += 1; // reserved byte
-
-        if (numPoints < 0 || numPoints > 100_000_000)
-            throw new InvalidDataException($"Invalid numPoints: {numPoints}");
 
         var cloud = new GaussianCloud
         {

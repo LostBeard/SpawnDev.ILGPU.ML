@@ -9,7 +9,10 @@ namespace SpawnDev.ILGPU.ML.Preprocessing;
 /// </summary>
 public static class PngDecoder
 {
-    /// <summary>Get PNG image dimensions from the IHDR chunk.</summary>
+    /// <summary>Deflate packs 258 bytes into two bits at best: no file unpacks to more than 1,032 times its size.</summary>
+    internal const long DeflateMost = 1032;
+
+    /// <summary>Get PNG image dimensions from the IHDR chunk; (0, 0) when it is none, or names no size a PNG can have.</summary>
     public static (int Width, int Height) GetDimensions(byte[] data)
     {
         if (data.Length < 24) return (0, 0);
@@ -20,29 +23,20 @@ public static class PngDecoder
         // Chunk: [4 bytes length][4 bytes type][data][4 bytes CRC]
         int width = (data[16] << 24) | (data[17] << 16) | (data[18] << 8) | data[19];
         int height = (data[20] << 24) | (data[21] << 16) | (data[22] << 8) | data[23];
-        return (width, height);
+        return width > 0 && height > 0 ? (width, height) : (0, 0);
     }
 
     /// <summary>Get detailed PNG info from header and metadata chunks.</summary>
     public static PngInfo GetInfo(byte[] data)
     {
-        var info = new PngInfo();
-        var (w, h) = GetDimensions(data);
-        info.Width = w;
-        info.Height = h;
-
+        var info = ReadHeader(data);
         if (data.Length < 29) return info;
 
-        // IHDR data starts at offset 16
-        info.BitDepth = data[24];
-        info.ColorType = data[25];
-        info.CompressionMethod = data[26];
-        info.FilterMethod = data[27];
-        info.InterlaceMethod = data[28];
-
         // Parse text chunks for metadata
-        EnumerateChunks(data, (type, chunkData) =>
+        EnumerateChunks(data, (type, chunk) =>
         {
+            if (type is not ("tEXt" or "iTXt" or "eXIf" or "pHYs")) return;
+            var chunkData = chunk.ToArray();
             switch (type)
             {
                 case "tEXt":
@@ -54,7 +48,7 @@ public static class PngDecoder
                     info.TextMetadata[iKey] = iVal;
                     break;
                 case "eXIf":
-                    info.Exif = ExifReader.Read(PrependTiffHeader(chunkData));
+                    info.Exif = ExifReader.Read(chunkData);
                     break;
                 case "pHYs":
                     if (chunkData.Length >= 9)
@@ -70,50 +64,68 @@ public static class PngDecoder
         return info;
     }
 
+    private static PngInfo ReadHeader(byte[] data)
+    {
+        var info = new PngInfo();
+        var (w, h) = GetDimensions(data);
+        info.Width = w;
+        info.Height = h;
+
+        if (data.Length < 29) return info;
+
+        // IHDR data starts at offset 16
+        info.BitDepth = data[24];
+        info.ColorType = data[25];
+        info.CompressionMethod = data[26];
+        info.FilterMethod = data[27];
+        info.InterlaceMethod = data[28];
+        return info;
+    }
+
     /// <summary>
     /// Decode PNG pixels to RGBA byte array.
     /// Supports 8-bit RGB and RGBA, non-interlaced only.
     /// For interlaced PNGs or other formats, use canvas via MediaInterop.
+    /// <para>For files from strangers too: it reads the header and the pixels only, no further than the picture needs, and gives null for a size the file cannot fill. A picture that is really that large is decoded:
+    /// whoever takes files from others asks <see cref="GetDimensions"/> first.</para>
     /// </summary>
     public static byte[]? DecodePixels(byte[] data)
     {
-        var info = GetInfo(data);
+        var info = ReadHeader(data);
+        if (info.Width <= 0 || info.Height <= 0) return null;
         if (info.InterlaceMethod != 0) return null; // Interlaced not supported
         if (info.BitDepth != 8) return null; // Only 8-bit supported
         if (info.ColorType != 2 && info.ColorType != 6) return null; // RGB or RGBA only
 
         int channels = info.ColorType == 6 ? 4 : 3;
-        int stride = info.Width * channels + 1; // +1 for filter byte per row
+        long pixels = (long)info.Width * info.Height, packed = 0;
+        if (pixels > System.Array.MaxLength / 4) return null;
+        EnumerateChunks(data, (type, chunk) => { if (type == "IDAT") packed += chunk.Length; });
+        if (pixels * channels + info.Height > packed * DeflateMost) return null; // the header is all there is of such a picture: nothing is allocated for it
+        int rowBytes = info.Width * channels;
 
         // Collect all IDAT chunks
-        using var compressedStream = new MemoryStream();
-        EnumerateChunks(data, (type, chunkData) =>
-        {
-            if (type == "IDAT")
-                compressedStream.Write(chunkData, 0, chunkData.Length);
-        });
+        using var compressedStream = new MemoryStream((int)packed);
+        EnumerateChunks(data, (type, chunk) => { if (type == "IDAT") compressedStream.Write(chunk); });
 
-        // Decompress (zlib = 2-byte header + DEFLATE)
+        // Decompress (zlib = 2-byte header + DEFLATE), a row at a time and not beyond the last one: what a file has behind it can be any size
+        if (packed < 2) return null;
         compressedStream.Position = 2; // Skip zlib header
         using var deflateStream = new DeflateStream(compressedStream, CompressionMode.Decompress);
-        using var decompressed = new MemoryStream();
-        deflateStream.CopyTo(decompressed);
-        var rawData = decompressed.ToArray();
-
-        if (rawData.Length < stride * info.Height) return null;
 
         // Unfilter and convert to RGBA
-        var rgba = new byte[info.Width * info.Height * 4];
-        var prevRow = new byte[info.Width * channels];
-        var currentRow = new byte[info.Width * channels];
+        var rgba = new byte[pixels * 4];
+        var line = new byte[rowBytes + 1]; // +1 for filter byte per row
+        var prevRow = new byte[rowBytes];
+        var currentRow = new byte[rowBytes];
 
         for (int y = 0; y < info.Height; y++)
         {
-            int rowStart = y * stride;
-            byte filterType = rawData[rowStart];
+            if (deflateStream.ReadAtLeast(line, line.Length, throwOnEndOfStream: false) < line.Length) return null;
+            byte filterType = line[0];
 
             // Extract row data (without filter byte)
-            System.Array.Copy(rawData, rowStart + 1, currentRow, 0, info.Width * channels);
+            System.Array.Copy(line, 1, currentRow, 0, rowBytes);
 
             // Apply PNG filter
             ApplyFilter(filterType, currentRow, prevRow, channels);
@@ -183,7 +195,9 @@ public static class PngDecoder
 
     // ── Chunk enumeration ──
 
-    private static void EnumerateChunks(byte[] data, Action<string, byte[]> handler)
+    private delegate void ChunkHandler(string type, ReadOnlySpan<byte> data);
+
+    private static void EnumerateChunks(byte[] data, ChunkHandler handler)
     {
         int pos = 8; // Skip PNG signature
         while (pos + 12 <= data.Length)
@@ -192,10 +206,8 @@ public static class PngDecoder
             string type = System.Text.Encoding.ASCII.GetString(data, pos + 4, 4);
             pos += 8;
 
-            if (pos + length > data.Length) break;
-            var chunkData = new byte[length];
-            System.Array.Copy(data, pos, chunkData, 0, length);
-            handler(type, chunkData);
+            if (length < 0 || length > data.Length - pos) break; // pos + length can be beyond an int
+            handler(type, data.AsSpan(pos, length));
 
             pos += length + 4; // Skip data + CRC
             if (type == "IEND") break;
@@ -222,14 +234,6 @@ public static class PngDecoder
             if (data[textStart] == 0) nulls++;
         string value = System.Text.Encoding.UTF8.GetString(data, textStart, data.Length - textStart);
         return (key, value);
-    }
-
-    private static byte[] PrependTiffHeader(byte[] exifData)
-    {
-        // For eXIf chunks that contain raw TIFF data without "Exif\0\0" prefix
-        if (exifData.Length >= 2 && (exifData[0] == 'I' || exifData[0] == 'M'))
-            return exifData; // Already TIFF format
-        return exifData;
     }
 
     private static int ReadBE32(byte[] data, int offset)

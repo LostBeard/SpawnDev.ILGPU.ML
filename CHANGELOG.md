@@ -2,6 +2,14 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## 5.8.84
+
+5.8.83 with one fix, for every app that opens picture or splat files from other people. Nothing else changed.
+
+- **Security: a picture file from a stranger could end the process.** An Exif table that points at itself was followed without end (a stack overflow, which .NET cannot catch), a PNG was unpacked without a limit and could name
+  a chunk of 2 GB, and a WebP chunk could lead backwards for ever. `PngDecoder.DecodePixels` reads the rows of the picture and nothing else, and gives null for a size the file cannot fill. `SPZParser` and `PLYParser` refuse
+  more points than the file has bytes for, and `PLYParser` reads `char`, `ushort` and `uint` properties. Up to 5.8.83; with files from others, check the size with `GetDimensions` first.
+
 ## 5.8.83
 
 On SpawnDev.ILGPU 5.4.92. Its Wasm backend now keeps buffers in place between launches by default ("buffer homes"): a buffer read the same way by
