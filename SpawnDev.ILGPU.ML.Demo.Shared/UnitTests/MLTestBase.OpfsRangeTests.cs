@@ -100,6 +100,49 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// The shared memory of range reads is used again (<see cref="SharedReadMemory"/>): a browser keeps what workers have written into, 16 GB of it end a page. 100 reads, then pairs that are held at the same time, take a handful of buffers,
+    /// and every array has its own bytes for as long as it is held. The memory of a read that failed is not used again.
+    /// </summary>
+    [TestMethod(Timeout = 180000)]
+    public async Task OpfsModelCache_RangeReads_UseTheirMemoryAgain() => await RunTest(async accelerator =>
+    {
+        const int Size = 6_000_000, Part = 1_000_000; using var cache = await RangeTestCache("ilgpu-ml-test-ranges-again", Part); if (!SharedArrayBuffer.Supported) throw new UnsupportedTestException("no shared memory on this page"); var rnd = new Random(9);
+        static void Bytes(Uint8Array array, long[] offsets, int[] counts, string what)
+        {
+            var bytes = array.ReadBytes(); int to = 0; if (bytes.Length != counts.Sum()) throw new Exception($"{what}: {bytes.Length} bytes");
+            for (int r = 0; r < offsets.Length; to += counts[r++]) for (int i = 0; i < counts[r]; i += i < 64 || i > counts[r] - 64 ? 1 : 53) if (bytes[to + i] != PlaceStream.At(offsets[r] + i)) throw new Exception($"{what}, range {r} at {offsets[r]}: byte {i} is wrong");
+        }
+        (long[] Offsets, int[] Counts) Some(int most) { int n = 1 + rnd.Next(5); var counts = Enumerable.Range(0, n).Select(_ => 1 + rnd.Next(most)).ToArray(); return (counts.Select(k => (long)rnd.Next(Size - k)).ToArray(), counts); }
+        try
+        {
+            await cache.PutAsync("again", new PlaceStream(Size)); await using var stream = await cache.OpenCachedAsync("again") ?? throw new Exception("the entry is not there"); var ranges = (IRangeReadStream)stream;
+            int made = SharedReadMemory.Made, dropped = SharedReadMemory.Dropped;
+            for (int i = 0; i < 100; i++) { var (offsets, counts) = Some(400_000); using var got = await ranges.ReadRangesAsync(offsets, counts) ?? throw new Exception("no ranges"); CheckShared(got, true, $"read {i}"); Bytes(got, offsets, counts, $"read {i}"); }
+            int one = SharedReadMemory.Made - made; if (one > 2) throw new Exception($"100 reads one after another of up to 2 MB made {one} buffers");      // of 1 and of 2 MB
+            for (int i = 0; i < 40; i++)
+            {
+                var (a, b) = (Some(400_000), Some(400_000)); var got = await Task.WhenAll(ranges.ReadRangesAsync(a.Offsets, a.Counts), ranges.ReadRangesAsync(b.Offsets, b.Counts)); using var first = got[0]!; using var second = got[1]!;
+                var c = Some(50_000); using (var third = await ranges.ReadRangesAsync(c.Offsets, c.Counts)) Bytes(third!, c.Offsets, c.Counts, $"pair {i}, a third read");      // while both are held
+                Bytes(first, a.Offsets, a.Counts, $"pair {i}, the first"); Bytes(second, b.Offsets, b.Counts, $"pair {i}, the second");
+            }
+            // pairs with a third: three of 1 MB at most and two of 2, of which two of each are kept; a third one is made anew each time it is needed
+            int kept = SharedReadMemory.Made; for (int i = 0; i < 100; i++) { var (offsets, counts) = Some(400_000); using var got = await ranges.ReadRangesAsync(offsets, counts); Bytes(got!, offsets, counts, $"afterwards, read {i}"); }
+            if (SharedReadMemory.Made != kept) throw new Exception($"{SharedReadMemory.Made - kept} more buffers for 100 reads, though some are kept"); if (SharedReadMemory.Dropped != dropped) throw new Exception("a buffer was dropped without a failure");
+
+            // a file that is shorter than when the reader looked: one worker fails while others write. Its memory must not come back
+            await cache.PutAsync("bad", new PlaceStream(Size)); await using var bad = (OpfsEntryStream)(await cache.OpenCachedAsync("bad") ?? throw new Exception("the entry is not there"));
+            using (var warm = await bad.ReadRangesAsync(new[] { 5L }, new[] { 100 })) Bytes(warm!, new[] { 5L }, new[] { 100 }, "before the change");       // opens the reader, and the first file only
+            using (var w = await bad.Files![4].CreateWritable()) { await w.Write(new byte[10]); await w.Close(); }
+            var (at, sizes) = (Enumerable.Range(0, 6).Select(f => f * (long)Part).ToArray(), Enumerable.Repeat(900_000, 6).ToArray()); bool threw = false; made = SharedReadMemory.Made;
+            try { using var got = await bad.ReadRangesAsync(at, sizes); } catch (Exception) { threw = true; } if (!threw) throw new Exception("a read of a file that has changed did not fail");
+            if (SharedReadMemory.Dropped != dropped + 1 || SharedReadMemory.Made != made + 1) throw new Exception($"the failed read: {SharedReadMemory.Made - made} buffers made, {SharedReadMemory.Dropped - dropped} dropped");
+            using (var got = await ranges.ReadRangesAsync(at, sizes)) Bytes(got!, at, sizes, "after a failed read"); if (SharedReadMemory.Made != made + 2) throw new Exception("the next read got the memory of the failed one");
+            Console.WriteLine($"[shared reads] 100 reads: {one} buffers; 1 of a failed read dropped");
+        }
+        finally { await cache.ClearAllAsync(); }
+    });
+
+    /// <summary>
     /// Ranges with a count each, from any file of a split model, in ONE call and one array in the order asked for: what the expert store reads for a block, whose tensors can lie in two files. Also over a file's part borders,
     /// ranges of nothing, calls that overlap, and a model in one file. The one reader over all files goes when any of them is deleted: the delete works, nothing is left, and the stream says it reads no ranges any more.
     /// </summary>

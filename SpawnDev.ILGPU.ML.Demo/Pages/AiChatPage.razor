@@ -396,6 +396,9 @@
                 _status = "Comparing with llama.cpp's answers…"; await InvokeAsync(StateHasChanged); JS.Log("[AiChat-Check] begins");
                 await SpawnDev.ILGPU.ML.Demo.Shared.ForcedTokensCheck.RunAsync(_pipeline.Session, await Http.GetStringAsync($"{JS.Get<string>("location.origin")}/models/{owner}/{name}/resolve/main/{reference}"), line => JS.Log("[AiChat-Check] " + line));
             }
+            // system=owner/name/file.txt of this page's own server: a system text in front of every conversation, for measurements; systemwarm=0: the warm-up does not read it; prefix=0: every prompt is read from its beginning
+            _system = model.Here && address["system"]?.Split('/', 3) is [var by, var of, var text] ? await Http.GetStringAsync($"{JS.Get<string>("location.origin")}/models/{by}/{of}/resolve/main/{text}") : null;
+            _systemWarm = address["systemwarm"] != "0"; GgufGenerator.EnablePrefixCache = address["prefix"] != "0";
             _state = LoadState.Ready;
             _status = ""; _poolMB = (_pipeline.ExpertMemoryBytes ?? 0) >> 20;
             JS.Log($"[AiChat] ready: {model.Label} arch={_arch} format={_chatFormat} engine={_engine}{(_pipeline.EngineReason.Length > 0 ? " (" + _pipeline.EngineReason + ")" : "")}");
@@ -503,11 +506,11 @@
     };
 
     // What the first answer would wait for, done while the visitor types (GgufTextGenerationPipeline.WarmUpAsync). A message stops it.
-    Task? _warming; System.Threading.CancellationTokenSource? _warmCts;
+    Task? _warming; System.Threading.CancellationTokenSource? _warmCts; string? _system; bool _systemWarm;
     async Task WarmUpAsync()
     {
         var clock = System.Diagnostics.Stopwatch.StartNew(); bool whole = false; _warmCts = new System.Threading.CancellationTokenSource();
-        try { await _pipeline!.WarmUpAsync(Settings(), ct: _warmCts.Token, popularExperts: System.Web.HttpUtility.ParseQueryString(JS.Get<string>("location.search") ?? "")["list"] != "0"); whole = !_warmCts.IsCancellationRequested; } catch (Exception ex) { JS.LogError($"[AiChat] warm-up: {ex.Message}"); }
+        try { await _pipeline!.WarmUpAsync(Settings(), ct: _warmCts.Token, popularExperts: System.Web.HttpUtility.ParseQueryString(JS.Get<string>("location.search") ?? "")["list"] != "0", system: _systemWarm ? _system : null); whole = !_warmCts.IsCancellationRequested; } catch (Exception ex) { JS.LogError($"[AiChat] warm-up: {ex.Message}"); }
         JS.Log($"[AiChat] warm-up {(whole ? "done" : "stopped")} after {clock.Elapsed.TotalSeconds:F1} s{(_pipeline?.Generator.RecordingMs is { } r ? $", the recording {r.All / 1000:F1} s of it" : "")}");
     }
     async Task EndWarmUpAsync() { if (_warming is not { } w) return; _warmCts?.Cancel(); await w; _warming = null; }
@@ -522,9 +525,9 @@
         StateHasChanged();
         await ScrollToBottom(); await EndWarmUpAsync();
 
-        var convo = _messages.Select(m => (m.Role, m.Content)).ToList();
+        var convo = _messages.Select(m => (m.Role, m.Content)).ToList(); if (_system != null) convo.Insert(0, ("system", _system));
         _long = _pipeline.ExpertMisses != null && text.Length > 6000; if (_long) StateHasChanged();      // measured: 4,500 tokens in 58 s, an RTX 2060 with 12 GB
-        var pictures = _messages.Select(m => m.Pictures.Count == 0 ? null : (IReadOnlyList<EncodedPicture>)m.Pictures.Select(p => p.Encoded).ToArray()).ToList();
+        var pictures = _messages.Select(m => m.Pictures.Count == 0 ? null : (IReadOnlyList<EncodedPicture>)m.Pictures.Select(p => p.Encoded).ToArray()).ToList(); if (_system != null) pictures.Insert(0, null);
         _genCts = new System.Threading.CancellationTokenSource();
         try
         {
@@ -584,7 +587,7 @@
                         if (tokStamps.Count > from) { int last = Math.Min(to, tokStamps.Count - 1), n = last - from + 1; if (n > 0) parts.Add($"tokens {from}-{last}: {(tokStamps[last] - tokStamps[from - 1]) / n:F0} ms, {(stopStamps[last] - (from == 1 ? stopsBefore : stopStamps[from - 1])) / (double)n:F1} stops"); }
                     var made = _pipeline.Generator.RecordingMs; bool now = made is { } m && m.All != recordedBefore;
                     var searches = _pipeline.ExpertSearches ?? default;
-                    JS.Log($"[AiChat-Perf] first word: {missesAtFirst - missesBefore} experts missing, {searchesAtFirst.Count - searchesBefore.Count} searches for a slot in {searchesAtFirst.Ms - searchesBefore.Ms:F0} ms, then {searches.Count - searchesAtFirst.Count} in {searches.Ms - searchesAtFirst.Ms:F0} ms; {string.Join("; ", parts)}{(now ? $"; the recording took {made!.Value.All:F0} ms, {made.Value.Twins:F0} of them the stoppable programs" : "; no recording")}");
+                    JS.Log($"[AiChat-Perf] went on from token {_pipeline.LastReusedPrefix}; first word: {missesAtFirst - missesBefore} experts missing, {searchesAtFirst.Count - searchesBefore.Count} searches for a slot in {searchesAtFirst.Ms - searchesBefore.Ms:F0} ms, then {searches.Count - searchesAtFirst.Count} in {searches.Ms - searchesAtFirst.Ms:F0} ms; {string.Join("; ", parts)}{(now ? $"; the recording took {made!.Value.All:F0} ms, {made.Value.Twins:F0} of them the stoppable programs" : "; no recording")}");
                 }
             }
             // On Stop, the generator returns the partial text (StopReason.Cancelled) — keep what was generated.

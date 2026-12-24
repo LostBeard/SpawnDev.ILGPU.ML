@@ -286,6 +286,9 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         _promptSent = Math.Max(_promptSent, count);
     }
 
+    /// <summary>The most bytes one call reads of the experts a prompt misses (tests set less).</summary>
+    internal static long ReadAtOnce = Hub.SharedReadMemory.Largest;
+
     // reads the missed ones of experts[from .. to) into their slots (_slots, _missed): one call for all tensors of the block, expert after expert. The policy counts them as resident already: when reading fails, it has to forget them
     private async Task ReadMissingAsync(int block, ReadOnlyMemory<int> experts, int from, int to)
     {
@@ -302,20 +305,26 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
             else runs.Add((t.Offset, expertBytes, bytes));
             expertBytes += bytes;
         }
-        var pieces = missing.SelectMany(e => tensors.Select(t => (t.InFile!, e, (int)t.Bytes))).ToArray();
+        // a prompt misses up to all experts of a block, 350 MB of Qwen4's: in parts that fit into the memory reads use again and again
+        int atOnce = (int)Math.Max(1, ReadAtOnce / expertBytes);
         try
         {
+          for (int first = 0; first < missing.Length; first += atOnce)
+          {
+            int count = Math.Min(atOnce, missing.Length - first);
+            var pieces = missing.Skip(first).Take(count).SelectMany(e => tensors.Select(t => (t.InFile!, e, (int)t.Bytes))).ToArray();
             using var all = await _file!.ReadPiecesAsync(pieces).ConfigureAwait(false);
             byte[]? host = null;
-            if (all == null) await _file.ReadPiecesAsync(pieces, host = new byte[missing.Length * expertBytes]).ConfigureAwait(false);
-            for (int i = 0; i < missing.Length; i++)
+            if (all == null) await _file.ReadPiecesAsync(pieces, host = new byte[count * expertBytes]).ConfigureAwait(false);
+            for (int i = first; i < first + count; i++)
                 foreach (var (place, start, bytes) in runs)
                 {
-                    int read = i * expertBytes + start; long slot = (slots[i] - _firstSlot[part]) * _poolParts[part].SlotBytes;
+                    int read = (i - first) * expertBytes + start; long slot = (slots[i] - _firstSlot[part]) * _poolParts[part].SlotBytes;
                     if (host != null) target.View.SubView(slot + place, bytes).BaseView.CopyFromCPU(ref host[read], bytes);
                     else { using var one = all!.SubArray(read, read + bytes); ((IBrowserMemoryBuffer)target.Buffer).CopyFromJS(one, slot + place); }
                 }
-            UploadedBytes += (long)missing.Length * expertBytes;
+            UploadedBytes += (long)count * expertBytes;
+          }
         }
         catch
         {

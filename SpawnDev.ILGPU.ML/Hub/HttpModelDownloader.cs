@@ -299,6 +299,8 @@ public class HttpModelDownloader
     /// <summary>Test hook: called before each fetch (an attempt's first request and every range after it) with (key, start byte); a non-null message makes that
     /// fetch fail as a dropped connection would.</summary>
     internal static Func<string, long, string?>? InjectFetchFailure;
+    /// <summary>Tests: awaited before a piece from the second on is asked for, so that a download is waiting for it.</summary>
+    internal static Func<string, long, Task>? HoldFetch;
     /// <summary>Tests: given the key, an error message to throw from the store write instead of writing (null: write).</summary>
     internal static Func<string, string?>? InjectWriteFailure;
 
@@ -661,6 +663,7 @@ public class HttpModelDownloader
                     if (!string.IsNullOrEmpty(etag)) h["If-Range"] = etag!;
 
                     if (InjectFetchFailure?.Invoke(key, start) is string injected) throw new Exception(injected);   // tests: a dropped connection
+                    if (HoldFetch is { } hold) await hold(key, start).ConfigureAwait(false);
                     var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
                     if (rangeUrl == url) LastResolveRequests++;   // a source that did not redirect: every segment goes to it
                     var r = await _js.Fetch(rangeUrl, new FetchOptions { Headers = h, Signal = abortSignal, Cache = "no-store" })

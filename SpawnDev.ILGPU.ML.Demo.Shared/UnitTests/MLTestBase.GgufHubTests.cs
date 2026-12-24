@@ -84,12 +84,12 @@ public abstract partial class MLTestBase
             var half = await hub.GetFitAsync(repo, file, accelerator);
             if (half.Stored || half.StoredBytes < 10517152 || half.StoredBytes >= size || half.ToDownload != size - half.StoredBytes) throw new Exception($"a stopped download: {half}");
             if (await hub.RemoveGgufAsync(repo, file) != half.StoredBytes || (await cache.ListCachedAsync()).Count != 0) throw new Exception("the stopped download is still there");
-            // stopped while pieces are on their way, as a click does it: the token's exception, not the browser's own about an aborted request
+            // stopped while the download waits for a piece, as a click does it: the token's exception, not the browser's own about an aborted request
             using (var stop = new CancellationTokenSource())
             {
-                int asked = 0; HttpModelDownloader.InjectFetchFailure = (_, start) => { if (start > 0 && ++asked == 2) stop.Cancel(); return null; };
-                try { await (await hub.OpenGgufAsync(repo, file, null, stop.Token)).DisposeAsync(); throw new Exception("the download was not stopped"); } catch (OperationCanceledException) { } finally { HttpModelDownloader.InjectFetchFailure = null; }
-                if (asked < 2) throw new Exception("the download came in one piece: nothing was on its way"); await hub.RemoveGgufAsync(repo, file);
+                int held = 0; HttpModelDownloader.HoldFetch = async (_, _) => { held++; await Task.Delay(500); stop.Cancel(); };
+                try { await (await hub.OpenGgufAsync(repo, file, null, stop.Token)).DisposeAsync(); throw new Exception("the download was not stopped"); } catch (OperationCanceledException) { } finally { HttpModelDownloader.HoldFetch = null; }
+                if (held < 1) throw new Exception("the download came in one piece: nothing was on its way"); await hub.RemoveGgufAsync(repo, file);
             }
             await (await hub.OpenGgufAsync(repo, file)).DisposeAsync();
             var after = await hub.GetFitAsync(repo, file, accelerator); if (!after.Stored || after.StoredBytes != size || after.ToDownload != 0 || after.Needs != before.Needs) throw new Exception($"downloaded: {after}");
