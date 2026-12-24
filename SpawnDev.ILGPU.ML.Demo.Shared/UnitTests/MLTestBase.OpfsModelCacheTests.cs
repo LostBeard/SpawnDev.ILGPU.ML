@@ -670,9 +670,11 @@ public abstract partial class MLTestBase
             long freed = 0; for (int tries = 0; freed == 0 && tries < 40; tries++) { freed = await cache.SweepOrphansAsync(); if (freed == 0) await Task.Delay(50); }      // the ended worker's locks go a moment later
             if (freed != 50_000) throw new Exception($"{freed} bytes swept, the ended page left 50,000"); if (await Now("ended") != "000000,000001") throw new Exception("after the sweep: " + await Now("ended"));
             if (await Now("live") != "000000 writing") throw new Exception("the sweep took what is being written: " + await Now("live"));
-            // and a second tab that loads the same model takes nothing from the first: both end, with the same bytes
+            // and a second tab that loads the same model takes nothing from the first: both end, with the same bytes. Chrome refuses to remove what is being written, Safari 26 and iOS do not: so nobody may even ask for it
+            js.CallVoid("eval", "(() => { const p = FileSystemDirectoryHandle.prototype, was = p.removeEntry; self.removeAsked = []; p.removeEntry = function (name, ...rest) { self.removeAsked.push(name); return was.call(this, name, ...rest) }; self.removeAsBefore = () => { p.removeEntry = was; delete self.removeAsBefore } })()");
             await using (var second = await ((IResumableModelStore)cache).OpenWriteAsync("live", 0))
             {
+                js.CallVoid("removeAsBefore"); var asked = js.Get<string[]>("removeAsked"); if (asked.Any(n => n.EndsWith(OPFSFileWriter.Ending))) throw new Exception("the second tab wants to remove " + string.Join(",", asked));
                 await second.WriteAsync(Piece(0, 30_000)); if (await Now("live") != "000000 writing,000000 writing") throw new Exception("two tabs: " + await Now("live"));
                 await live.WriteAsync(Piece(50_000, 10_000)); await live.DisposeAsync(); if (await Now("live") != "000000,000000 writing") throw new Exception("the first tab is through: " + await Now("live"));
                 await second.WriteAsync(Piece(30_000, 30_000));
@@ -680,7 +682,7 @@ public abstract partial class MLTestBase
             if (await Now("live") != "000000") throw new Exception("both tabs are through: " + await Now("live"));
             await using (var w = await ((IResumableModelStore)cache).OpenWriteAsync("ended", 2 * Part)) await w.WriteAsync(Piece(2 * Part, Size - 2 * Part)); if ((await Names("ended")).Count != 6) throw new Exception("after going on: " + string.Join(",", await Names("ended")));
         }
-        finally { if (live != null) await live.DisposeAsync(); OPFSFileWriter.InWorker = was; await cache.ClearAllAsync(); }
+        finally { js.CallVoid("eval", "self.removeAsBefore?.()"); if (live != null) await live.DisposeAsync(); OPFSFileWriter.InWorker = was; await cache.ClearAllAsync(); }
         static byte[] Piece(long at, int n) { var b = new byte[n]; for (int i = 0; i < n; i++) b[i] = PlaceStream.At(at + i); return b; }
     });
 
