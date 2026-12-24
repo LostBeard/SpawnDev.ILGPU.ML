@@ -110,12 +110,17 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     /// recurrent and sparse-attention blocks, the scratch of a run of <see cref="PromptChunk"/> rows, and a rest of 1/16 of the device (at most 1 GB). The rest matters: Windows starts to move
     /// buffers out and in while a card still reports free memory. RTX 2060, 12 GB, Qwen4-35B: 42-45 ms a token with 513 MB reported free, 161 with 421; it began near 490 MB, and it comes from one token to
     /// the next. 360 MB less for experts cost nothing measurable (43.4 ms a token against 44.6).
+    /// <para>WebGPU does not name the device's size (MemorySize is its largest buffer): 1/16 of the budget, which <see cref="DeviceRoom"/> measured. And nothing for a prompt: decoding never touches that memory, and the browser moves out
+    /// what was not used for longest. RTX 2060, Chrome, a prompt of 17,000 characters: 59.1 s with a pool of 7,500 MB, 58.0 with 6,500, and behind it 111 ms a token against 130 (Lore, 2026-12-23, one run each).</para>
     /// </summary>
-    internal static long ReserveBytes(Accelerator accelerator, ModelGraph graph, GGUFModel model, int contextTokens, KVCachePrecision kv, out long kvBytes) =>
-        Math.Min(accelerator.MemorySize / 16, 1L << 30) + WorkBytes(graph, model, contextTokens, kv, out kvBytes);
+    internal static long ReserveBytes(Accelerator accelerator, ModelGraph graph, GGUFModel model, int contextTokens, KVCachePrecision kv, out long kvBytes)
+    {
+        long work = WorkBytes(graph, model, contextTokens, kv, out kvBytes, out long prompt), there = accelerator.AcceleratorType == AcceleratorType.WebGPU ? accelerator.DeviceMemoryBudgetBytes ?? WholeBytes(graph, model) : 0;
+        return there > 0 ? Math.Min(there / 16, 1L << 30) + work - prompt : Math.Min(accelerator.MemorySize / 16, 1L << 30) + work;
+    }
 
-    /// <summary><see cref="ReserveBytes"/> without the rest: what the model itself takes beside its weights. Known from its header alone (<see cref="ModelNeeds"/>).</summary>
-    internal static long WorkBytes(ModelGraph graph, GGUFModel model, int contextTokens, KVCachePrecision kv, out long kvBytes)
+    /// <summary><see cref="ReserveBytes"/> without the rest: what the model itself takes beside its weights. Known from its header alone (<see cref="ModelNeeds"/>). <paramref name="promptBytes"/>: the part of it that only a prompt uses.</summary>
+    internal static long WorkBytes(ModelGraph graph, GGUFModel model, int contextTokens, KVCachePrecision kv, out long kvBytes, out long promptBytes)
     {
         kvBytes = 0;
         long bytes = 64L << 20;          // what a run of one token takes
@@ -138,7 +143,8 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         }
         // the parts of a prompt that wait between two blocks (PartsTogether): their residuals, and up to Qwen4's PLE block the n-gram embeddings
         long waiting = 4 * model.EmbeddingLength * (model.GetMetadataInt($"{model.Architecture}.hyper_connection.count", 1) + 1) * Math.Max(0, Math.Min(contextTokens, (long)PartsTogether * PromptChunk) - PromptChunk);
-        return bytes + waiting + 48 * 4 * model.EmbeddingLength * Math.Min(contextTokens, PromptChunk);   // 0.37 MB a row at 2,048 values: 48 rows of the model's width
+        promptBytes = waiting + 48 * 4 * model.EmbeddingLength * Math.Min(contextTokens, PromptChunk);   // 0.37 MB a row at 2,048 values: 48 rows of the model's width
+        return bytes + promptBytes;
     }
 
     internal static long WholeBytes(ModelGraph graph, GGUFModel model)
