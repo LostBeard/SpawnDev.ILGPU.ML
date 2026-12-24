@@ -263,3 +263,33 @@ At most 3.8 GB of the PC's memory in any of them. Not measured: other cards, Fir
 | 6,950 MB, for comparison | 10.7 GB | 2.6 s | 121 | 108 | 4.2 |
 
 The answers are the same, letter for letter. A real card with 8 GB has another chip and another bus, and Windows takes its part of the memory: not measured.
+
+### Apple Macs (2026-12-24, BrowserStack, macOS, Chrome 159, `tools/bs-ai-chat.js`: the page as a visitor uses it, 27.7 GB from Hugging Face)
+
+| | Apple M6, 16 GB | Apple M2, 8 GB | RTX 2060, 12 GB |
+|---|---|---|---|
+| `DeviceRoom` found | 11,136 MB | 5,376 MB | 10,112 MB |
+| experts on the device | 6,300 of 10,240 (7,786 MB) | 1,932 (2,387 MB) | 5,620 (6,945 MB) |
+| warm-up | 19.6 s, the recording 4.5 of it | 61.3 s, 27.1 | 24.3 s, 6.6 |
+| first word, first answer | 2.3 s | 26.2 s | 2.6 s |
+| first answer | 71 ms a token, 14.1 a second | 712 ms, 1.4 | 121 ms, 8.2 |
+| second answer | 68 ms, 14.8 a second | 610 ms, 1.6 | 108 ms, 9.3 |
+| stops a token, tokens 100-200 | 3.1 | 25.4 | 4.2 |
+
+The M6's answers begin as the RTX 2060's (all that its log keeps, 400 characters each); the first one is the same on both Macs to the end, the second parts on the M2 after 772 of 1,013 characters. The download took 14 minutes on both.
+The memory probe on the M6: parts of 512 MB are read in 4.1 to 4.4 ms up to 10.5 GB, the slowest takes 12 ms at 11 GB and 114 at 14; no error and no lost device.
+
+The Qwen4 tests on Macs (`PMT_REMOTE=browserstack`): macOS Golden Gate (M4 or M6) 55 passed, 0 failed, 3 skipped; Sequoia (M2, 8 GB) with the storage tests 57 passed, 0 failed, 3 skipped.
+
+Playwright's contexts on BrowserStack are private windows, and there Chrome stores 0.4 to 0.9 GB for a page. That showed what a full storage did: the model was read from Hugging Face without being stored, every expert by requests of its own, after 15
+minutes there was no answer. Now the download of a large model stops with a message and goes on from there later (`mustStore`). An ordinary window on the same Macs stores 28 GB and more.
+
+### On the desktop without host memory for the experts (2026-12-24, CUDA, pool 7,000 MB, `GGUFANSWERS ... infile`)
+
+| | experts in host memory, as today | experts in the file |
+|---|---|---|
+| working set at most | 13.8 GB | 1.6 GB |
+| load | 28 to 81 s | 6.1 s |
+| 300 tokens, the first question and the fourth | 15.2 to 15.7 s, 11.3 to 11.5 | 29.9 s, 15.6 |
+
+The same answers. The PC has 32 GB, so most of the file was in Windows' cache; a PC with 16 GB is not measured. Tuvok puts the rule for it into `ExpertStore`.
