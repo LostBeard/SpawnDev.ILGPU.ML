@@ -99,8 +99,8 @@ What counts is the number of blocks a token with a missing expert: in Chrome eac
   | interpreted 1 (the file had left the system's cache) | 3.62 | 146.1 | 118.7 | 10.7 |
   | AOT 1 | 2.31 | 119.5 | 105.8 | 2.8 |
   | interpreted 2 | 2.64 | 122.0 | 107.6 | 10.3 |
-  | AOT 2 | 2.51 | 126.8 | 152.0, not explained: as many stops as the others | 2.9 |
 
+  A second AOT run does not count: a build ran beside it. So there is one clean pair, the last two lines.
   AOT makes the recording faster, not the tokens. The first word with the list, all interpreted runs with a warm cache: 2.73, 2.66, 2.64 s; without: 2.49, 2.64. The runs differ by as much as that, so no loss is shown, and no gain either.
   The search for the experts that leave a full pool was suspected and is NOT it: 0.5 ms a token interpreted, 0.1 ms with AOT (`ExpertSearches`). It stays as it is.
 - **A system text is read once** (built 12-23, `InferenceSession.KeptStates.cs`; its tests pass on CUDA and OpenCL, Lore, RTX 2060; WebGPU open). Qwen4's Gated DeltaNet states describe one position, so a new conversation with the same system text, or a history that differs from what was generated, had everything read again.
