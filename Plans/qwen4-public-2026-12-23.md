@@ -3,7 +3,10 @@
 TJ, 2026-12-23: Qwen4 can go on public pages, likely in other demos too (SpawnDev.AI), and in BrainSpawn in the browser and on the desktop. "Be up front about the resources it needs/uses but make it easy to use (and remove)." Some
 visitors have Strix Halo or NVIDIA Spark machines. It is like any other large model.
 
-State: the full UD-Q2_K_XL runs in Chrome on an RTX 2060 with the pool size and the router set by hand in the page's address (qwen4-browser-2026-12-23.md).
+It is BrainSpawn's flagship for now (TJ, the same day). There a small device in a hive lets a desktop do the work, so the desktop's speed and memory count as much as the browser's.
+
+State, 19:20: points 1, 2, 4, 5, 8 and 9 are in the code and tested (CUDA, OpenCL, Chrome); 7 in part (the page says that it is getting ready). In the library: `ModelNeeds` (from a model's header alone), `HubModelSource.GetFitAsync`,
+`GetStoredAsync` and `RemoveGgufAsync`, `DeviceRoom`, `ExpertRouting` on by default with WebGPU, `GgufTextGenerationPipeline.WarmUpAsync`. The AI Chat page has Qwen4 in its list. Not deployed. Open: 3, 6, 10 in part, and what is not known yet.
 
 ## Before the click: what it needs
 
@@ -16,7 +19,7 @@ State: the full UD-Q2_K_XL runs in Chrome on an RTX 2060 with the pool size and 
 4. The pool chooses its size by itself. WebGPU does not say how much memory a card has: grow the pool until the device says no (an error scope for out of memory), keep a reserve for the K/V store and the desktop, remember what
    worked. With enough memory every expert stays on the device and nothing ever stops. A choice for the visitor only as a way out.
    (Tuvok, 12-23: the device does not say no. On Windows Chrome moves the least recently used memory out before it creates more. Measured by Lore on the 2060, `tools/browser-probes/memory_probe.js`: a read of 1 GB takes 5.1 ms
-   up to 9 GB, one part takes 78 ms at 10 GB, all of them 370 ms from 11 GB on, no error at 13 GB. So `DeviceRoom` adds parts of 0.5 GB, reads all of them after each one, and stops at the first slow one. What it finds becomes
+   up to 9 GB, one part takes 78 ms at 10 GB, all of them 370 ms from 11 GB on, no error at 13 GB. So `DeviceRoom` adds parts of 0.5 GB, reads all of them after each one, and stops at the first slow one; parts of 128 MB then show how much of that one still fits. What it finds becomes
    `DeviceMemoryBudgetBytes`, and the pool takes what the rest of the model leaves, as on CUDA. It measures at every load instead of remembering: other programs' memory changes. In the code, not run yet.)
 5. The router on the device and the recorded step are on by themselves where they work.
 6. A device that is lost says so in words and offers a smaller pool, instead of an error text.
@@ -35,7 +38,24 @@ State: the full UD-Q2_K_XL runs in Chrome on an RTX 2060 with the pool size and 
 
 - Cards with 8 GB, AMD, Intel, Apple. An 8 GB card has room for a pool of about 3 GB: 22 stops a token (simulated and counted on CUDA, not run in a browser).
 - Firefox and Safari: their OPFS handles lock files (SpawnJS 3.0.18 handles that, tested in Chrome only).
-- A long chat on 12 GB beside a pool of 7,000 MB.
+- A long chat on 12 GB beside a pool of 7,000 MB: a prompt of more than 4,000 tokens at 7,500 and 6,500 MB is next.
+- Where 27.7 GB come from: models.spawndev.com when it mirrors the repo, else Hugging Face. Many visitors at 27.7 GB each are a question of traffic for the mirror.
+- Host memory on the desktop: a pool there keeps all experts in host memory too (12.7 GB for UD-Q2_K_XL, page-locked). A desktop with 16 GB needs them to stay in the file, as in a browser (`ExpertStore.StayInFile`), not measured there.
+
+## Pool sizes in Chrome on the RTX 2060 (Lore, 2026-12-23)
+
+Greedy, after a warm-up, one run each, the same answers letter for letter. Two runs of 7,000 MB differ by 6 %, so smaller differences between rows mean nothing.
+
+| pool, MB | second answer, ms a token | stops a token, tokens 100-200 | first answer, ms a token | the card's peak, MB |
+|---|---|---|---|---|
+| 6,000 | 131.7 | 6.4 | 179.3 | 9,648 |
+| 6,500 | 119.1 | 5.4 | 172.4 | 10,147 |
+| 6,567 (automatic) | 122.6 | 5.3 | 174.7 | 10,348 |
+| 7,000 | 105.9 and 111.9 | 4.1 and 4.6 | 170.7 and 168.4 | 10,650 |
+| 7,500 | 100.0 | 3.7 | 175.1 (many reads from the disk) | 11,153 |
+
+- Not measured: a long prompt. It needs about 0.7 GB of working memory that decoding never touches; whether that has to be reserved decides between 7,000 and 7,500.
+- With a cold file cache a read takes 6.4 to 7 ms instead of 1.1, the first answer 250 ms a token instead of 170, the warm-up 47 s instead of 20.
 
 ## What the expert pool begins with, and what leaves it (Tuvok, 12-23, simulated on Lore's seven traces)
 
@@ -48,6 +68,8 @@ What counts is the number of blocks a token with a missing expert: in Chrome eac
   Built: `ExpertPopularity` (10 KB in the library), `ExpertStore.BringPopularAsync`, `tools/qwen4exp-ref/expert_list.py`. More texts make the list better, above all the model's own answers.
 - What the user's visit before had used, in place of the list: 7.9 instead of 9.3 on a similar topic, 10.5 on another one; mixed with the list about 3 % better on average. Not built: it would mean keeping something about the user.
 - A second, slower use count for evictions (half-life 128 to 1,024 beside 32): 3 to 5 % fewer stops within a text, 1 to 4 % more in a talk that changes topic every 300 tokens. Not built.
+- Filling the pool with several experts a call: nothing to gain from a cold SATA disk, which gives 242 MB/s with 8 ranges of 0.45 MB in a call and 244 with 40 (Lore's table in qwen4-browser-2026-12-23.md). 3,000 experts, 4 GB, are about 17 s there
+  (calculated, not yet measured); the most popular come first, so a stop in between loses the least. Not built.
 - Evicting by stops instead of misses (an expert of a block that rarely stops counts more): no difference at 5,660 slots.
 - **Open, promising: the router's scores.** It computes a score for all 256 experts, the policy only sees the eight chosen ones. Counting how close each came to being chosen, on the one text with scores (179 tokens): 5 to 10 % fewer stops
   at the same half-life; bringing 8 to 32 likely experts ahead after each token: 1.4 to 4 stops fewer a token at 4,000 slots (19.6 without), for as many uploads more. Needs traces with scores of more and longer texts.
