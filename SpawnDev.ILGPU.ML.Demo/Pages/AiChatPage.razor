@@ -74,8 +74,12 @@
                     </dd>
                     @if (_asked.Measured != null) { <dt>Measured</dt><dd>@_asked.Measured</dd> }
                 </dl>
+                @if (_stopped)
+                {
+                    <p class="problem">The download stopped: this browser's storage takes no more. @(_fit.StoredBytes > 0 ? $"{BrowserModelFit.Gb(_fit.StoredBytes)} of {BrowserModelFit.Gb(_fit.Needs.FileBytes)} are here. Make room on the disk and start again, it goes on from there, or remove what is here." : "Nothing of the model was kept. Make room on the disk and start again.") In a private window a page may store very little: use an ordinary one.</p>
+                }
                 @if (_fit.Problem != null) { <p class="problem">@_fit.Problem</p> }
-                else if (_fit.RoomBytes == null && _fit.ToDownload > 0) { <p class="fineprint">This browser does not say how much room its storage has. If it runs out, the download stops with a message, and you can remove what is there.</p> }
+                else if (_fit.RoomBytes == null && _fit.ToDownload > 0 && !_stopped) { <p class="fineprint">This browser does not say how much room its storage has. If it runs out, the download stops with a message, and you can remove what is there.</p> }
                 <div class="choices">
                     <button class="primary start" @onclick="() => LoadModelAsync(_asked!)" disabled="@(_fit.Problem != null || _removing)">@(_fit.Stored ? "Start" : $"Download {BrowserModelFit.Gb(_fit.ToDownload)} and start")</button>
                     <button class="link" @onclick="BackToIdle" disabled="@_removing">Back</button>
@@ -208,7 +212,7 @@
         // the steps of a whole answer agree with llama.cpp's on the same file: Plans/qwen4-browser-2026-12-23.md
         new("Qwen4 35B A3B (Q2_K_XL)", "unsloth/Qwen4-35B-A3B-GGUF", "UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf",
             "27.7 GB", "qwen4exp", "ok", "the most capable model here, and by far the largest: it says what it needs before anything is downloaded", Asks: true,
-            Measured: "NVIDIA RTX 2060 with 12 GB, Chrome on Windows: 7 to 8 tokens a second, the first answer slower. Other graphics cards have not been measured yet."),
+            Measured: "In Chrome. Apple M6 with 16 GB: the first word after 2 to 3 seconds, then 14 tokens a second. NVIDIA RTX 2060 with 12 GB: 2 to 3 seconds, then 8 to 9 a second. Apple M2 with 8 GB: half a minute, then 1 to 2 a second. It also takes about 4 GB of the computer's own memory, and the RTX 2060 needs 49 seconds to read a text of 5,000 tokens. AMD and Intel have not been measured yet."),
     };
 
     /// <summary>
@@ -258,12 +262,12 @@
     System.Threading.CancellationTokenSource? _genCts;
 
     // A large model says what it needs before anything is downloaded (GgufModelSource.GetFitAsync), and can be removed there.
-    ModelOption? _asked; BrowserModelFit? _fit; bool _sure, _removing;
+    ModelOption? _asked; BrowserModelFit? _fit; bool _sure, _removing, _stopped;
 
     async Task ChooseAsync(ModelOption model)
     {
         if (!model.Asks) { await LoadModelAsync(model); return; }
-        _asked = model; _fit = null; _sure = false; _status = ""; _state = LoadState.Asking; await InvokeAsync(StateHasChanged);
+        _asked = model; _fit = null; _sure = _stopped = false; _status = ""; _state = LoadState.Asking; await InvokeAsync(StateHasChanged);
         try
         {
             ModelsHost.BaseUrl = model.Here ? JS.Get<string>("location.origin") + "/models" : ModelsHost.DefaultBaseUrl;
@@ -282,7 +286,7 @@
         _removing = true; StateHasChanged();
         try { long bytes = await ModelSource.RemoveGgufAsync(_asked!.Repo, _asked.File); JS.Log($"[AiChat] removed {_asked.Label}: {bytes} bytes"); _fit = await ModelSource.GetFitAsync(_asked.Repo, _asked.File, _accelerator, _asked.Context); }
         catch (Exception ex) { JS.LogError($"[AiChat] removing {_asked!.Label}: {ex.Message}"); Fail($"{_asked.Label} could not be removed: {ex.Message}"); }
-        finally { _removing = _sure = false; }
+        finally { _removing = _sure = _stopped = false; }
     }
 
     async Task<bool> StartGpuAsync()
@@ -372,7 +376,7 @@
             var address = System.Web.HttpUtility.ParseQueryString(JS.Get<string>("location.search") ?? "");
             SpawnDev.ILGPU.ML.Kernels.ExpertRouting.Enabled = address["router"] switch { "1" => true, "0" => false, _ => null }; _greedy = address["greedy"] == "1";
             ModelsHost.BaseUrl = model.Here ? JS.Get<string>("location.origin") + "/models" : ModelsHost.DefaultBaseUrl;
-            _openModel = await ModelSource.OpenGgufAsync(model.Repo, model.File, download, _loadCts.Token);      // all files of a split model
+            _openModel = await ModelSource.OpenGgufAsync(model.Repo, model.File, download, model.Asks, _loadCts.Token);      // all files of a split model
 
             await using var tower = model.Tower == null ? null : await ModelSource.OpenAsync(model.Repo, model.Tower, download, _loadCts.Token);      // read during the load only
             _pipeline = await GgufTextGenerationPipeline.CreateFromStreamAsync(_accelerator, _openModel,
@@ -396,10 +400,19 @@
                 _status = "Comparing with llama.cpp's answers…"; await InvokeAsync(StateHasChanged); JS.Log("[AiChat-Check] begins");
                 await SpawnDev.ILGPU.ML.Demo.Shared.ForcedTokensCheck.RunAsync(_pipeline.Session, await Http.GetStringAsync($"{JS.Get<string>("location.origin")}/models/{owner}/{name}/resolve/main/{reference}"), line => JS.Log("[AiChat-Check] " + line));
             }
+            // system=owner/name/file.txt of this page's own server: a system text in front of every conversation, for measurements; systemwarm=0: the warm-up does not read it; prefix=0: every prompt is read from its beginning
+            _system = model.Here && address["system"]?.Split('/', 3) is [var by, var of, var text] ? await Http.GetStringAsync($"{JS.Get<string>("location.origin")}/models/{by}/{of}/resolve/main/{text}") : null;
+            _systemWarm = address["systemwarm"] != "0"; GgufGenerator.EnablePrefixCache = address["prefix"] != "0";
             _state = LoadState.Ready;
             _status = ""; _poolMB = (_pipeline.ExpertMemoryBytes ?? 0) >> 20;
             JS.Log($"[AiChat] ready: {model.Label} arch={_arch} format={_chatFormat} engine={_engine}{(_pipeline.EngineReason.Length > 0 ? " (" + _pipeline.EngineReason + ")" : "")}");
             if (SpawnDev.ILGPU.ML.Kernels.ExpertRouting.EnabledOn(_accelerator) && address["warm"] != "0") { _warming = WarmUpAsync(); _ = _warming.ContinueWith(_ => InvokeAsync(() => { if (!_busy) _warming = null; StateHasChanged(); })); }
+        }
+        // the storage takes no more: back to what the model needs, with what is there now, instead of an error's text
+        catch (IOException ex) when (model.Asks && ex is ModelStoreFullException or ModelStoreWriteException)
+        {
+            JS.Log($"[AiChat] the storage took no more: {ex.Message}"); _asked = model; _fit = null; _sure = false; _status = ""; _stopped = true; _state = LoadState.Asking; await InvokeAsync(StateHasChanged);
+            try { _fit = await ModelSource.GetFitAsync(model.Repo, model.File, _accelerator, model.Context); } catch (Exception again) { Fail($"This browser's storage is full, and what is stored could not be read: {again.Message}"); }
         }
         catch (OperationCanceledException) { if (DeviceGone) { _lost = true; Fail(""); } else BackToIdle(); }
         catch (Exception ex)
@@ -503,11 +516,11 @@
     };
 
     // What the first answer would wait for, done while the visitor types (GgufTextGenerationPipeline.WarmUpAsync). A message stops it.
-    Task? _warming; System.Threading.CancellationTokenSource? _warmCts;
+    Task? _warming; System.Threading.CancellationTokenSource? _warmCts; string? _system; bool _systemWarm;
     async Task WarmUpAsync()
     {
         var clock = System.Diagnostics.Stopwatch.StartNew(); bool whole = false; _warmCts = new System.Threading.CancellationTokenSource();
-        try { await _pipeline!.WarmUpAsync(Settings(), ct: _warmCts.Token, popularExperts: System.Web.HttpUtility.ParseQueryString(JS.Get<string>("location.search") ?? "")["list"] != "0"); whole = !_warmCts.IsCancellationRequested; } catch (Exception ex) { JS.LogError($"[AiChat] warm-up: {ex.Message}"); }
+        try { await _pipeline!.WarmUpAsync(Settings(), ct: _warmCts.Token, popularExperts: System.Web.HttpUtility.ParseQueryString(JS.Get<string>("location.search") ?? "")["list"] != "0", system: _systemWarm ? _system : null); whole = !_warmCts.IsCancellationRequested; } catch (Exception ex) { JS.LogError($"[AiChat] warm-up: {ex.Message}"); }
         JS.Log($"[AiChat] warm-up {(whole ? "done" : "stopped")} after {clock.Elapsed.TotalSeconds:F1} s{(_pipeline?.Generator.RecordingMs is { } r ? $", the recording {r.All / 1000:F1} s of it" : "")}");
     }
     async Task EndWarmUpAsync() { if (_warming is not { } w) return; _warmCts?.Cancel(); await w; _warming = null; }
@@ -522,9 +535,9 @@
         StateHasChanged();
         await ScrollToBottom(); await EndWarmUpAsync();
 
-        var convo = _messages.Select(m => (m.Role, m.Content)).ToList();
+        var convo = _messages.Select(m => (m.Role, m.Content)).ToList(); if (_system != null) convo.Insert(0, ("system", _system));
         _long = _pipeline.ExpertMisses != null && text.Length > 6000; if (_long) StateHasChanged();      // measured: 4,500 tokens in 58 s, an RTX 2060 with 12 GB
-        var pictures = _messages.Select(m => m.Pictures.Count == 0 ? null : (IReadOnlyList<EncodedPicture>)m.Pictures.Select(p => p.Encoded).ToArray()).ToList();
+        var pictures = _messages.Select(m => m.Pictures.Count == 0 ? null : (IReadOnlyList<EncodedPicture>)m.Pictures.Select(p => p.Encoded).ToArray()).ToList(); if (_system != null) pictures.Insert(0, null);
         _genCts = new System.Threading.CancellationTokenSource();
         try
         {
@@ -584,7 +597,7 @@
                         if (tokStamps.Count > from) { int last = Math.Min(to, tokStamps.Count - 1), n = last - from + 1; if (n > 0) parts.Add($"tokens {from}-{last}: {(tokStamps[last] - tokStamps[from - 1]) / n:F0} ms, {(stopStamps[last] - (from == 1 ? stopsBefore : stopStamps[from - 1])) / (double)n:F1} stops"); }
                     var made = _pipeline.Generator.RecordingMs; bool now = made is { } m && m.All != recordedBefore;
                     var searches = _pipeline.ExpertSearches ?? default;
-                    JS.Log($"[AiChat-Perf] first word: {missesAtFirst - missesBefore} experts missing, {searchesAtFirst.Count - searchesBefore.Count} searches for a slot in {searchesAtFirst.Ms - searchesBefore.Ms:F0} ms, then {searches.Count - searchesAtFirst.Count} in {searches.Ms - searchesAtFirst.Ms:F0} ms; {string.Join("; ", parts)}{(now ? $"; the recording took {made!.Value.All:F0} ms, {made.Value.Twins:F0} of them the stoppable programs" : "; no recording")}");
+                    JS.Log($"[AiChat-Perf] went on from token {_pipeline.LastReusedPrefix}; first word: {missesAtFirst - missesBefore} experts missing, {searchesAtFirst.Count - searchesBefore.Count} searches for a slot in {searchesAtFirst.Ms - searchesBefore.Ms:F0} ms, then {searches.Count - searchesAtFirst.Count} in {searches.Ms - searchesAtFirst.Ms:F0} ms; {string.Join("; ", parts)}{(now ? $"; the recording took {made!.Value.All:F0} ms, {made.Value.Twins:F0} of them the stoppable programs" : "; no recording")}");
                 }
             }
             // On Stop, the generator returns the partial text (StopReason.Cancelled) — keep what was generated.

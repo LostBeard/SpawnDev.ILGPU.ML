@@ -105,11 +105,15 @@ public class HubModelSource : ICachingModelSource, IDisposable
     /// started by other pages, and a subscriber that outlives the page leaks. A per-call
     /// <see cref="IProgress{T}"/> is scoped to the caller and needs no unsubscribe.
     /// </remarks>
-    public async Task<Stream> OpenAsync(string repoId, string filePath,
-        IProgress<ModelDownloadProgress>? progress, CancellationToken cancellationToken = default)
+    public Task<Stream> OpenAsync(string repoId, string filePath,
+        IProgress<ModelDownloadProgress>? progress, CancellationToken cancellationToken = default) => OpenAsync(repoId, filePath, progress, false, cancellationToken);
+
+    /// <summary>The same; <paramref name="mustStore"/>: fails when the browser's storage takes no more, instead of reading the model from the network every time
+    /// (<see cref="HttpModelDownloader.GetOrDownloadAsync(string, string, IProgress{ModelDownloadProgress}, bool, CancellationToken)"/>).</summary>
+    public async Task<Stream> OpenAsync(string repoId, string filePath, IProgress<ModelDownloadProgress>? progress, bool mustStore, CancellationToken cancellationToken)
     {
         var url = HuggingFaceClient.GetDownloadUrl(repoId, filePath, Revision);
-        return await _cache.OpenOrDownloadAsync(url, CacheKey(repoId, filePath), Combine(progress), cancellationToken)
+        return await _cache.OpenOrDownloadAsync(url, CacheKey(repoId, filePath), Combine(progress), mustStore, cancellationToken)
             .ConfigureAwait(false);
     }
 

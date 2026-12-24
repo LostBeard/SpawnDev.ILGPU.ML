@@ -12,7 +12,7 @@ namespace PlaywrightMultiTest;
 /// <para>
 /// Credentials: BROWSERSTACK_USERNAME / BROWSERSTACK_ACCESS_KEY (process or user environment; TJ's sponsored plan, 5
 /// desktop parallels). PMT_BS_CAPS: JSON merged over the defaults (latest macOS, latest Chrome), e.g.
-/// <c>{"os":"Windows","os_version":"11"}</c>. PMT_BS_LOCAL: path of BrowserStackLocal.exe
+/// <c>{"os":"Windows","os_version":"11"}</c>. <c>{"browser":"playwright-firefox"}</c> or <c>"playwright-webkit"</c> (what Safari is built on, not Safari itself). PMT_BS_LOCAL: path of BrowserStackLocal.exe
 /// (default D:\users\tj\Tools\BrowserStackLocal\BrowserStackLocal.exe).
 /// </para>
 /// </summary>
@@ -74,7 +74,7 @@ internal static class BrowserStackRemote
 
         string endpoint = "wss://cdp.browserstack.com/playwright?caps=" + Uri.EscapeDataString(JsonSerializer.Serialize(caps));
         log($"BrowserStack [{label}]: connecting ({where}, Playwright {caps["client.playwrightVersion"]})...");
-        var browser = await playwright.Chromium.ConnectAsync(endpoint, new BrowserTypeConnectOptions { Timeout = 180000 }).ConfigureAwait(false);
+        var browser = await (caps["browser"] switch { "playwright-firefox" => playwright.Firefox, "playwright-webkit" => playwright.Webkit, _ => playwright.Chromium }).ConnectAsync(endpoint, new BrowserTypeConnectOptions { Timeout = 180000 }).ConfigureAwait(false);
         var context = await browser.NewContextAsync(new BrowserNewContextOptions { IgnoreHTTPSErrors = true }).ConfigureAwait(false);
         log($"BrowserStack [{label}]: connected ({browser.Version}).");
         return (browser, context);

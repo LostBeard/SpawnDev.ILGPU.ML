@@ -219,9 +219,11 @@ if (args.Length >= 3 && args[0] == "GGUFVISION")
 }
 
 // A model's own answers to a list of questions, each in files of its own: <name>.txt to read, and <name>.ids for GGUFFORCED trace= texts=, the tokens as the model saw them, chat format included (first line: how many of them are the prompt). warm-up.ids is
-// what GgufTextGenerationPipeline.WarmUpAsync does. GGUFANSWERS <model.gguf> <questions.txt: name|question in every line> <folder> [CUDA|OPENCL] [tokens=<n>] [cache=<MB>] [plain: without thinking]
+// what GgufTextGenerationPipeline.WarmUpAsync does. GGUFANSWERS <model.gguf> <questions.txt: name|question in every line> <folder> [CUDA|OPENCL] [tokens=<n>] [cache=<MB>] [plain: without thinking] [infile: the experts stay in the file]
 if (args.Length >= 4 && args[0] == "GGUFANSWERS")
 {
+    // infile: a mixture of experts leaves its experts in the file, as in a browser, and takes no host memory for them (a PC with 16 GB)
+    if (args.Contains("infile")) SpawnDev.ILGPU.ML.Kernels.ExpertStore.StayInFile = true;
     using var ctx = MLContext.Create().ToContext(); using var acc = args.Contains("OPENCL") ? ctx.Devices.First(d => d.AcceleratorType == AcceleratorType.OpenCL).CreateAccelerator(ctx) : ctx.CreateCudaAccelerator(0);
     int tokens = int.Parse(args.FirstOrDefault(a => a.StartsWith("tokens="))?[7..] ?? "600"); long? cache = args.FirstOrDefault(a => a.StartsWith("cache=")) is string mb ? long.Parse(mb[6..]) << 20 : null; Directory.CreateDirectory(args[3]);
     var clock = System.Diagnostics.Stopwatch.StartNew(); using var chat = await SpawnDev.ILGPU.ML.Pipelines.GgufTextGenerationPipeline.CreateFromFileAsync(acc, args[1], tokens + 512, expertCacheBytes: cache); Console.WriteLine($"# {acc.Name}, load {clock.Elapsed.TotalSeconds:F1} s");
@@ -233,6 +235,7 @@ if (args.Length >= 4 && args[0] == "GGUFANSWERS")
         File.WriteAllText(Path.Combine(args[3], name + ".txt"), question + "\n\n" + r.Text); File.WriteAllText(Path.Combine(args[3], name + ".ids"), prompt.Length + "\n" + string.Join(",", prompt.Concat(r.GeneratedTokenIds)));
         Console.WriteLine($"{name}: {prompt.Length} + {r.GeneratedTokenIds.Length} tokens in {clock.Elapsed.TotalSeconds:F1} s, {r.Text.Length} characters: {r.Text[..Math.Min(90, r.Text.Length)].ReplaceLineEndings(" ")}");
     }
+    using (var me = System.Diagnostics.Process.GetCurrentProcess()) Console.WriteLine($"# memory of this process: working set at most {me.PeakWorkingSet64 >> 20} MB, private at most {me.PeakPagedMemorySize64 >> 20} MB");
     return 0;
 }
 

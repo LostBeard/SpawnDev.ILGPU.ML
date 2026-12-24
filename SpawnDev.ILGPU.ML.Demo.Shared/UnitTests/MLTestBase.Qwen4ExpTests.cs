@@ -692,8 +692,9 @@ public abstract partial class MLTestBase
             SameBits("24 slots, prefill", got.Prefill, want.Prefill); SameBits("24 slots, decode", got.Decode, want.Decode);
             if (store.Misses > 24) throw new Exception($"{store.Misses} uploads with a slot for each of the 24 experts");
         }
-        // (6, 2): two device buffers, 4 slots for two of the three blocks and 2 for the third. The last: the experts stay in the file
-        foreach (var (slots, buffers, inFile) in new[] { (3, 1, false), (2, 1, false), (6, 2, false), (3, 1, true) })
+        // (6, 2): two device buffers, 4 slots for two of the three blocks and 2 for the third. The last two: the experts stay in the file, and are read in one call or one by one
+        long atOnce = Kernels.ExpertStore.ReadAtOnce; int whole = 0;
+        foreach (var (slots, buffers, inFile, single) in new[] { (3, 1, false, false), (2, 1, false, false), (6, 2, false, false), (3, 1, true, false), (3, 1, true, true) })
         {
             Kernels.ExpertStore.MaxPartBytes = buffers > 1 ? 4 * slot : null; Kernels.ExpertStore.StayInFile = inFile;
             using var stream = new LateRangesStream(bytes);
@@ -703,9 +704,10 @@ public abstract partial class MLTestBase
             if (store.FromFile != inFile || inFile && (store.HostBytes > 0 || !cached.ReadsGgufSource)) throw new Exception($"experts in the file: {store.FromFile}, expected {inFile}; {store.HostBytes} bytes in host memory");
             if (store.PoolParts.Count != buffers) throw new Exception($"{slots} slots in {store.PoolParts.Count} buffers, expected {buffers}");
             if (store.Slots != slots) throw new Exception($"{store.Slots} slots, expected {slots}");
-            var got = await RunBoth(cached);
+            if (single) Kernels.ExpertStore.ReadAtOnce = 1; (float[] Prefill, float[] Decode) got; try { got = await RunBoth(cached); } finally { Kernels.ExpertStore.ReadAtOnce = atOnce; }
             SameBits($"{slots} slots, prefill", got.Prefill, want.Prefill); SameBits($"{slots} slots, decode", got.Decode, want.Decode);
             if (inFile && stream.Calls < calls + 3) throw new Exception($"{stream.Calls - calls} reads from the file");
+            if (inFile && !single) whole = stream.Calls - calls; if (single && stream.Calls - calls <= whole) throw new Exception($"{stream.Calls - calls} reads of single experts, {whole} of all that a block missed");
             if (store.Misses <= 24) throw new Exception($"{slots} slots: only {store.Misses} uploads, nothing was evicted");
             if (cached.DeviceBytes >= residentBytes) throw new Exception($"{slots} slots: {cached.DeviceBytes} device bytes, all resident {residentBytes}");
             Console.WriteLine($"[qwen4exp experts] {slots} of 24 slots: {store.Hits} hits, {store.Misses} uploads, same bits; {cached.DeviceBytes} device bytes, {residentBytes} with all experts resident");

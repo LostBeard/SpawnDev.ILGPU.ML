@@ -159,8 +159,13 @@ public class HttpModelDownloader
     /// the store does not already hold it complete. Concurrent calls for the same key do not race: the
     /// second waits and is then served from the store rather than downloading again.
     /// </summary>
-    public async Task<Stream> GetOrDownloadAsync(string url, string key,
-        IProgress<ModelDownloadProgress>? progress = null, CancellationToken cancellationToken = default)
+    public Task<Stream> GetOrDownloadAsync(string url, string key,
+        IProgress<ModelDownloadProgress>? progress = null, CancellationToken cancellationToken = default) => GetOrDownloadAsync(url, key, progress, false, cancellationToken);
+
+    /// <summary><see cref="GetOrDownloadAsync(string, string, IProgress{ModelDownloadProgress}, CancellationToken)"/>; <paramref name="mustStore"/>: for a model that needs its stored file (a mixture of experts reads experts from it
+    /// while it answers) or is too large to be fetched every time: when the store takes no more this fails with <see cref="ModelStoreFullException"/> or <see cref="ModelStoreWriteException"/>, whatever <see cref="StreamUncachedWhenFull"/>
+    /// says, and what was stored so far stays: the next call goes on from there.</summary>
+    public async Task<Stream> GetOrDownloadAsync(string url, string key, IProgress<ModelDownloadProgress>? progress, bool mustStore, CancellationToken cancellationToken)
     {
         var gate = GetGate(key);
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -217,7 +222,7 @@ public class HttpModelDownloader
                 return freed;
             }).ConfigureAwait(false);
             }
-            catch (Exception storeEx) when (StreamUncachedWhenFull && !cancellationToken.IsCancellationRequested && storeEx is ModelStoreFullException or ModelStoreWriteException)
+            catch (Exception storeEx) when (StreamUncachedWhenFull && !mustStore && !cancellationToken.IsCancellationRequested && storeEx is ModelStoreFullException or ModelStoreWriteException)
             {
                 // ModelStoreWriteException (12-15, Lore): the store failed a write for another reason ("Failed to write data to data pipe" after a quota
                 // eviction): the same answer, the run finishes on the uncached stream.
@@ -299,6 +304,8 @@ public class HttpModelDownloader
     /// <summary>Test hook: called before each fetch (an attempt's first request and every range after it) with (key, start byte); a non-null message makes that
     /// fetch fail as a dropped connection would.</summary>
     internal static Func<string, long, string?>? InjectFetchFailure;
+    /// <summary>Tests: awaited before a piece from the second on is asked for, so that a download is waiting for it.</summary>
+    internal static Func<string, long, Task>? HoldFetch;
     /// <summary>Tests: given the key, an error message to throw from the store write instead of writing (null: write).</summary>
     internal static Func<string, string?>? InjectWriteFailure;
 
@@ -661,6 +668,7 @@ public class HttpModelDownloader
                     if (!string.IsNullOrEmpty(etag)) h["If-Range"] = etag!;
 
                     if (InjectFetchFailure?.Invoke(key, start) is string injected) throw new Exception(injected);   // tests: a dropped connection
+                    if (HoldFetch is { } hold) await hold(key, start).ConfigureAwait(false);
                     var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
                     if (rangeUrl == url) LastResolveRequests++;   // a source that did not redirect: every segment goes to it
                     var r = await _js.Fetch(rangeUrl, new FetchOptions { Headers = h, Signal = abortSignal, Cache = "no-store" })

@@ -209,6 +209,13 @@ public abstract partial class MLTestBase
             notes.Add($"streaming off: {(failure == null ? "NO FAILURE" : failure.Substring(0, Math.Min(70, failure.Length)))}");
             if (failure == null || !failure.Contains("storage for this site is full", StringComparison.Ordinal))
                 throw new Exception($"(3) with streaming off the load should fail saying the storage is full; got: {failure ?? "success"}");
+            // (4) a model that needs its stored file: the same failure with streaming on, what was stored stays, and with room again the download goes on from there
+            cache.Downloader.StreamUncachedWhenFull = true; await cache.RemoveAsync(key); streamedBefore = cache.Downloader.LastStreamedUncached; failure = null;
+            try { await using var s4 = await cache.OpenOrDownloadAsync(OpfsCacheTestUrl, key, null, true, CancellationToken.None); } catch (ModelStoreFullException ex) { failure = ex.Message; }
+            long kept = (await cache.GetStateAsync(key)).BytesWritten; if (failure == null || kept <= 0 || cache.Downloader.LastStreamedUncached != streamedBefore) throw new Exception($"(4) a model that must be stored: failure '{failure}', {kept} bytes kept, {cache.Downloader.LastStreamedUncached - streamedBefore} streamed");
+            HttpModelDownloader.InjectFetchFailure = null; var went = new SyncProgress();
+            await using (var s4 = await cache.OpenOrDownloadAsync(OpfsCacheTestUrl, key, went, true, CancellationToken.None)) if (s4 is FetchRangeStream || !(await ReadAll(s4)).AsSpan().SequenceEqual(full)) throw new Exception("(4) with room again the stored model differs from the reference");
+            if (went.Reports.Count == 0 || went.Reports[0].BytesReceived < kept) throw new Exception($"(4) the download began at {(went.Reports.Count == 0 ? -1 : went.Reports[0].BytesReceived)}, {kept} bytes were there"); notes.Add($"must be stored: failed with {kept:N0} bytes kept, went on from there");
             await cache.RemoveAsync(key); await cache.RemoveAsync(other);
         }
         finally

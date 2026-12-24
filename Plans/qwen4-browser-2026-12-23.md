@@ -223,3 +223,73 @@ Every time above is from an interpreted page. GitHub Pages publishes with `DemoA
 127 / 152: a build of mine ran beside it, it does not count.) So the answer hardly gains: it is the card's time. The recording does: 2.8 s instead of 6.6 (warm) to 10.7 (cold file cache). The search for a slot in the pool costs 0.5 ms a token interpreted, 0.1 with AOT.
 
 Building it on NV1080: 23 minutes, with the .NET of the user folder (`%LOCALAPPDATA%/Microsoft/dotnet/dotnet.exe`), the only one there with wasm-tools for 10.0.
+
+### A system text, and memory that never came back (21:30 to 22:06)
+
+A system text of 1,274 tokens, each question a new conversation: read in the warm-up (`WarmUpAsync(system: ...)`) the first word comes after 2.1 s, else after 21.6. New conversations behind it take 1.4 to 2.0 s. The answers are the
+same, letter for letter, as when everything is read from the beginning.
+
+One of those runs failed: `Array buffer allocation failed`. `OPFSRangeReader` took a new SharedArrayBuffer for every read, and the workers that wrote into it keep it until their own garbage collection, which hardly ever comes.
+`tools/browser-probes/shared_garbage_probe.js`, 200 MB a read:
+
+| memory | reads | held at most |
+|---|---|---|
+| a new SharedArrayBuffer for every read | 82, then the error | 17.4 GB |
+| ArrayBuffers of one worker | 100 of 100 in 9.3 s | 1.0 GB |
+| one SharedArrayBuffer for all reads | 100 of 100 in 2.6 s | 0.6 GB |
+
+SpawnJS 3.0.19 reads into a given SharedArrayBuffer, `Hub/SharedReadMemory.cs` keeps a few and hands them out again, a prompt's experts come in calls of at most 64 MB. After it: six answers in one page, 29 GB read for the prompts alone,
+no failure, at most 3.5 GB of the PC's memory. With every prompt read from its beginning on purpose the 1,274 tokens took 13 s instead of 29.6.
+
+### The times of the finished version (22:20 to 22:27, c8b162e9, SpawnJS 3.0.19-local.2)
+
+The full UD-Q2_K_XL, Chrome 159, RTX 2060 with 12 GB, an interpreted page, pool 6,950 MB, greedy, a warm-up first, warm file cache, one run each.
+
+| | first word | then | the question after it |
+|---|---|---|---|
+| a short question | 2.6 s | 121 ms a token | 1.8 s, 108 ms a token |
+| a system text of 1,274 tokens, read in the warm-up (40 s instead of 24) | 1.9 s | 154 ms | a new conversation: 1.8 s, 125 ms |
+| the same, not in the warm-up | 15.8 s (21.6 before) | 152 ms | a new conversation: 1.9 s, 122 ms |
+| a prompt of about 5,100 tokens, context 8,192 (called 4,500 above) | 48.9 s (58 to 59 before) | 145 ms | 2.7 s, 111 ms |
+
+At most 3.8 GB of the PC's memory in any of them. Not measured: other cards, Firefox and Safari, a page compiled ahead of time in this version.
+
+### With the memory of a small card (2026-12-24 00:35, simulated on the RTX 2060 by the pool's size)
+
+| pool | the card in use | first word | first answer | second answer | stops a token, tokens 100-200 |
+|---|---|---|---|---|---|
+| 3,000 MB | 6.6 GB | 7.3 s (cold file cache) | 383 ms a token | 327 | 20.1 |
+| 2,000 MB | 5.6 GB | 5.4 s | 447 | 428 | 29.4 |
+| 6,950 MB, for comparison | 10.7 GB | 2.6 s | 121 | 108 | 4.2 |
+
+The answers are the same, letter for letter. A real card with 8 GB has another chip and another bus, and Windows takes its part of the memory: not measured.
+
+### Apple Macs (2026-12-24, BrowserStack, macOS, Chrome 159, `tools/bs-ai-chat.js`: the page as a visitor uses it, 27.7 GB from Hugging Face)
+
+| | Apple M6, 16 GB | Apple M2, 8 GB | RTX 2060, 12 GB |
+|---|---|---|---|
+| `DeviceRoom` found | 11,136 MB | 5,376 MB | 10,112 MB |
+| experts on the device | 6,300 of 10,240 (7,786 MB) | 1,932 (2,387 MB) | 5,620 (6,945 MB) |
+| warm-up | 19.6 s, the recording 4.5 of it | 61.3 s, 27.1 | 24.3 s, 6.6 |
+| first word, first answer | 2.3 s | 26.2 s | 2.6 s |
+| first answer | 71 ms a token, 14.1 a second | 712 ms, 1.4 | 121 ms, 8.2 |
+| second answer | 68 ms, 14.8 a second | 610 ms, 1.6 | 108 ms, 9.3 |
+| stops a token, tokens 100-200 | 3.1 | 25.4 | 4.2 |
+
+The M6's answers begin as the RTX 2060's (all that its log keeps, 400 characters each); the first one is the same on both Macs to the end, the second parts on the M2 after 772 of 1,013 characters. The download took 14 minutes on both.
+The memory probe on the M6: parts of 512 MB are read in 4.1 to 4.4 ms up to 10.5 GB, the slowest takes 12 ms at 11 GB and 114 at 14; no error and no lost device.
+
+The Qwen4 tests on Macs (`PMT_REMOTE=browserstack`): macOS Golden Gate (M4 or M6) 55 passed, 0 failed, 3 skipped; Sequoia (M2, 8 GB) with the storage tests 57 passed, 0 failed, 3 skipped.
+
+Playwright's contexts on BrowserStack are private windows, and there Chrome stores 0.4 to 0.9 GB for a page. That showed what a full storage did: the model was read from Hugging Face without being stored, every expert by requests of its own, after 15
+minutes there was no answer. Now the download of a large model stops with a message and goes on from there later (`mustStore`). An ordinary window on the same Macs stores 28 GB and more.
+
+### On the desktop without host memory for the experts (2026-12-24, CUDA, pool 7,000 MB, `GGUFANSWERS ... infile`)
+
+| | experts in host memory, as today | experts in the file |
+|---|---|---|
+| working set at most | 13.8 GB | 1.6 GB |
+| load | 28 to 81 s | 6.1 s |
+| 300 tokens, the first question and the fourth | 15.2 to 15.7 s, 11.3 to 11.5 | 29.9 s, 15.6 |
+
+The same answers. The PC has 32 GB, so most of the file was in Windows' cache; a PC with 16 GB is not measured. Tuvok puts the rule for it into `ExpertStore`.
