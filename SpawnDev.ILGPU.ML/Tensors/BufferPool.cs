@@ -660,9 +660,8 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
         {
             if (!planned) Interlocked.Add(ref _freeBucketedBytesCounter, -buffer.LengthInBytes);
             NoteRecordedRent(bucketSize, buffer);
-            // 0xFF bytes = NaN as float32. Only the REUSED path needs this: a fresh allocation holds no
-            // previous tensor's values, and it is precisely the plausible leftovers that hide an unwritten read.
-            if (PoisonRentedBuffers) { try { buffer.View.MemSet(PoisonRentByte); } catch { } }
+            // 0xFF bytes = NaN as float32: the plausible leftovers of an earlier tensor are what hides an unwritten read. The fresh ones below too: they are zero on some backends and anything at all on others.
+            if (PoisonRentedBuffers) buffer.View.MemSet(PoisonRentByte);
             // a slot can be larger than this rent's bucket: view exactly the bucket, as a bucket buffer is
             var tensor = new Tensor(planned && buffer.Length != bucketSize ? buffer.View.SubView(0, bucketSize) : buffer.View, shape, name);
             if (name != null) Record(name, buffer);
@@ -719,6 +718,7 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
         _allBuffers.Add(newBuffer);
         _rentable.Add(newBuffer.Buffer);
         NoteRecordedRent(bucketSize, newBuffer);
+        if (PoisonRentedBuffers) newBuffer.View.MemSet(PoisonRentByte);
         // DIAGNOSTIC (Tuvok 2026-07-11): a NEW (not bucket-reused) large allocation DURING a run. On a warm,
         // resident pipeline these should be ~0 per gen (the working set reuses returned buckets). A buffer that
         // allocates fresh EVERY gen = a not-Returned leak (the +128MiB/gen SD-Turbo 2nd-gen OOM). Logs name+MiB.

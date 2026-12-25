@@ -48,8 +48,8 @@ public partial class ReductionKernels
         if (op == Sum) return a + b;
         if (op == Product) return a * b;
         if (a == b) return a + 0.69314718f;      // two equal infinities too, whose difference is no number
-        float most = MathF.Max(a, b);
-        return most + MathF.Log(1f + MathF.Exp(MathF.Min(a, b) - most));
+        bool more = a > b; float most = more ? a : b, least = more ? b : a;     // no Max and Min: of NaN and a number OpenCL's take the number
+        return most + MathF.Log(1f + MathF.Exp(least - most));
     }
 
     // the elements from..to-1 along the axis, counted from the end that the totals begin at

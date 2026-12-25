@@ -48,7 +48,27 @@ public class FusedLinearOperator : IOnnxOperator, IDisposable
         var bias = ctx.Inputs[2];    // [N]
         var output = ctx.Outputs[0]; // [..., M, N]
 
+        // Determine activation type
+        var actStr = ctx.GetString("activation", "none").ToLowerInvariant();
+        var activation = actStr switch
+        {
+            "relu" => FusedActivation.ReLU,
+            "gelu" => FusedActivation.GELU,
+            "sigmoid" => FusedActivation.Sigmoid,
+            "tanh" => FusedActivation.Tanh,
+            "silu" => FusedActivation.SiLU,
+            "none" => FusedActivation.None,
+            // No "clip": a clamp needs its min/max, which this node does not carry. It used to map to ReLU ("RELU6
+            // approximation") and silently computed something else - GraphOptimizer no longer fuses Clip.
+            _ => throw new NotSupportedException($"FusedLinear: activation '{actStr}' is not implemented; it must stay a separate node.")
+        };
+
         int K = input.Shape[^1];
+        if (input.ElementCount == 0)        // no rows, or rows without values: those give the bias
+        {
+            if (output.ElementCount == 0) return;
+            _registry.ElementWise.Fill(output.Data, output.ElementCount, 0f); _registry.ElementWise.AddBias(output.Data, bias.Data, output.ElementCount, output.Shape[^1]); Activate(output.Data.SubView(0, output.ElementCount), output.ElementCount, activation); return;
+        }
         // Detect weight layout: [K, N] or [N, K] (transB from TFLite/Gemm)
         int N = weights.Shape[^1] == K ? weights.Shape[0] : weights.Shape[^1];
         // Flatten all leading dimensions into M — kernel does flat row/col indexing
@@ -66,21 +86,6 @@ public class FusedLinearOperator : IOnnxOperator, IDisposable
                 $"bias=[{string.Join(",", bias.Shape)}] buf={bias.ElementCount}, " +
                 $"output=[{string.Join(",", output.Shape)}] buf={output.ElementCount}");
         }
-
-        // Determine activation type
-        var actStr = ctx.GetString("activation", "none").ToLowerInvariant();
-        var activation = actStr switch
-        {
-            "relu" => FusedActivation.ReLU,
-            "gelu" => FusedActivation.GELU,
-            "sigmoid" => FusedActivation.Sigmoid,
-            "tanh" => FusedActivation.Tanh,
-            "silu" => FusedActivation.SiLU,
-            "none" => FusedActivation.None,
-            // No "clip": a clamp needs its min/max, which this node does not carry. It used to map to ReLU ("RELU6
-            // approximation") and silently computed something else - GraphOptimizer no longer fuses Clip.
-            _ => throw new NotSupportedException($"FusedLinear: activation '{actStr}' is not implemented; it must stay a separate node.")
-        };
 
         _kernel ??= new FusedLinearKernel(_registry.Accelerator);
 

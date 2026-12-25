@@ -6254,6 +6254,7 @@ public class GraphExecutor : IDisposable
         ["Trilu"] = new[] { 1 },
         // (NonZero is not here: it runs on the GPU and reads back only its count - see NonZeroOperator.)
         ["Compress"] = new[] { 1 },
+        ["SequenceAt"] = new[] { 1 }, ["SequenceErase"] = new[] { 1 }, ["SequenceInsert"] = new[] { 2 },
         ["Unique"] = new[] { 0 },
         ["AffineGrid"] = new[] { 1 },
         ["GridSample"] = System.Array.Empty<int>(),

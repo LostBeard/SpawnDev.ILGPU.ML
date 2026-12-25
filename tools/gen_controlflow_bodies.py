@@ -81,4 +81,8 @@ case('read_by_a_computed_branch', linear + [n('Not', 'flag', 'other'), n('If', '
      [dict(x=f(4, 6), flag=np.array(b)) for b in (False, True)], init)
 case('integers_in_a_computed_branch', [n('Not', 'flag', 'other'), n('If', 'other', 'q', then_branch=body([n('Div', 'a b', 'q1')], [], [v('q1', I, [4])]), else_branch=body([n('Mod', 'a b', 'q2')], [], [v('q2', I, [4])], 'other_one'))],
      [v('a', I, [4]), v('b', I, [4]), v('flag', B, [])], [v('q', I, [4])], [dict(a=i64([7, 9, 20, 5]), b=i64([2, 4, 3, 6]), flag=np.array(b)) for b in (True, False)])
+# the place in a list is a number the run computes on the device
+case('places_in_a_list', [n('ReduceMax', 'picks', 'most', keepdims=0), n('Cast', 'most', 'k', to=I), n('Neg', 'x', 'nx'), n('Mul', 'x x', 'xx'), n('SequenceConstruct', 'x nx xx', 'list'), n('SequenceAt', 'list k', 'at'),
+     n('SequenceErase', 'list k', 'fewer'), n('SequenceInsert', 'fewer picks k', 'other'), n('ConcatFromSequence', 'other', 'all', axis=0)], [v('x', F, [2, 3]), v('picks', F, [2, 3])], [v('at', F, [2, 3]), v('all', F, [6, 3])],
+     [dict(x=f(2, 3), picks=np.float32([[-1, k, 0], [0, -3, k - 1]])) for k in (1, 0, 2)])
 json.dump(cases, open(sys.argv[1], 'w', newline='\n')); print(len(cases), 'models')

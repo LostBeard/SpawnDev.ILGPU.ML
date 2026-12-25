@@ -871,6 +871,38 @@ public abstract partial class MLTestBase
         await AssertCloseGpu(accelerator, outBuf.View, expected, 1e-4f, "Det 2x2: ");
     });
 
+    /// <summary>Determinants of whole batches against an elimination in double: many sizes, matrices of small numbers (whose pivots are no zeros), and matrices without an inverse.</summary>
+    [TestMethod]
+    public async Task Op_Det_Batches_MatchElimination() => await RunTest(async accelerator =>
+    {
+        using var pool = new BufferPool(accelerator); var reg = new OperatorRegistry(accelerator); var rng = new Random(77); int checkedCount = 0;
+        foreach (var (n, batch, size) in new[] { (1, 4, 1.0), (2, 5, 1.0), (3, 6, 1.0), (3, 4, 1e-6), (7, 3, 1.0), (16, 2, 1.0), (33, 2, .5) })
+        {
+            var a = new float[batch * n * n]; for (int i = 0; i < a.Length; i++) a[i] = (float)((rng.NextDouble() * 2 - 1) * size);
+            if (n > 1) for (int r = 0; r < n; r++) a[n * n + r * n + n / 2] = 0;                                  // the second matrix has a column of zeros
+            for (int r = 0; r < n && n > 2 && batch > 2; r++) a[2 * n * n + r * n + r] = 0;                                     // the third has no pivot where one is looked for first
+            if (batch == 2 && n > 2) for (int r = 0; r < n; r++) a[r * n + r] = 0;
+            using var x = accelerator.Allocate1D(a); using var y = accelerator.Allocate1D(Enumerable.Repeat(float.NaN, batch).ToArray());
+            var output = new Tensor(y.View, new[] { batch });
+            reg.Resolve("Det")!.Execute(new OnnxOpContext { Inputs = new[] { new Tensor(x.View, new[] { batch, n, n }) }, Outputs = new[] { output }, Attributes = new Dictionary<string, object>(), Pool = pool, InputNames = new[] { "x" } });
+            await accelerator.SynchronizeAsync(); var got = await y.CopyToHostAsync<float>(0, batch);
+            for (int b = 0; b < batch; b++, checkedCount++)
+            {
+                var m = new double[n * n]; for (int i = 0; i < m.Length; i++) m[i] = a[b * n * n + i]; double want = 1, scale = 1;
+                for (int k = 0; k < n; k++)
+                {
+                    int p = k; for (int r = k + 1; r < n; r++) if (Math.Abs(m[r * n + k]) > Math.Abs(m[p * n + k])) p = r;
+                    if (p != k) { for (int c = 0; c < n; c++) (m[k * n + c], m[p * n + c]) = (m[p * n + c], m[k * n + c]); want = -want; }
+                    want *= m[k * n + k]; if (m[k * n + k] == 0) break; scale *= Math.Abs(m[k * n + k]);
+                    for (int r = k + 1; r < n; r++) { double f = m[r * n + k] / m[k * n + k]; for (int c = k; c < n; c++) m[r * n + c] -= f * m[k * n + c]; }
+                }
+                if (!(Math.Abs(got[b] - want) <= 1e-4 * n * scale)) throw new Exception($"{n} x {n}, matrix {b}: {got[b]}, want {want}");
+                if (size < 1e-3 && b != 1 && got[b] == 0) throw new Exception($"{n} x {n} of small numbers, matrix {b}: 0, want {want}");
+            }
+        }
+        reg.Dispose(); if (checkedCount != 26) throw new Exception($"{checkedCount} matrices");
+    });
+
     [TestMethod]
     public async Task Op_Det_3x3Matrix() => await RunTest(async accelerator =>
     {

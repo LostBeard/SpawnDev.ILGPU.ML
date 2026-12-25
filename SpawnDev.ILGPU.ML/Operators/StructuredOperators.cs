@@ -38,13 +38,12 @@ public partial class MatMulOperator(OperatorRegistry reg) : IOnnxOperator
     public void Execute(OnnxOpContext ctx)
     {
         var a = ctx.Inputs[0]; var b = ctx.Inputs[1];
-        if (a.ElementCount == 0 || b.ElementCount == 0) return; // empty tensor
+        if (a.ElementCount == 0 || b.ElementCount == 0) { SumOfNothing(ctx.Outputs[0]); return; }
         // Rank-1 operands: A as [1, K], B as [K, 1] (see OutputShape). The output's ELEMENT layout is the same with or
         // without the promoted dim, so the kernels below write it unchanged.
         int M = a.Rank >= 2 ? a.Shape[^2] : 1;
         int K = a.Shape[^1];
         int N = b.Rank >= 2 ? b.Shape[^1] : 1;
-        if (M == 0 || K == 0 || N == 0) return; // degenerate dimensions
 
         // FAIL LOUDLY on an undersized output view: every path below writes one float per
         // (input row x N) - (a.ElementCount/K) rows in total (= M*N rank-2, batch*M*N batched).
@@ -113,13 +112,15 @@ public partial class MatMulOperator(OperatorRegistry reg) : IOnnxOperator
     /// </summary>
     internal void ExecuteDense(Tensor a, Tensor b, Tensor c)
     {
-        if (a.ElementCount == 0 || b.ElementCount == 0) return;
+        if (a.ElementCount == 0 || b.ElementCount == 0) { SumOfNothing(c); return; }
         int M = a.Rank >= 2 ? a.Shape[^2] : 1;
         int K = a.Shape[^1];
         int N = b.Rank >= 2 ? b.Shape[^1] : 1;
-        if (M == 0 || K == 0 || N == 0) return;
         ExecuteDense(a, b, c, M, K, N);
     }
+
+    // rows and columns that have no values in common: a result with elements, all of them 0
+    void SumOfNothing(Tensor c) { if (c.ElementCount > 0) reg.ElementWise.Fill(c.Data, c.ElementCount, 0f); }
 
     void ExecuteDense(Tensor a, Tensor b, Tensor c, int M, int K, int N)
     {

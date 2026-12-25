@@ -39,51 +39,17 @@ public class DetOperator(OperatorRegistry reg) : IOnnxOperator
         var shape = inputs[0];
         return new[] { shape.Length > 2 ? shape[..^2] : new[] { 1 } };
     }
+    private Kernels.DeterminantKernels? _kernels;
+
     public void Execute(OnnxOpContext ctx)
     {
-        // Determinant via LU on host. Requires readable input — never silent zeros.
-        var xVals = OperatorInputReader.Require(reg, ctx, 0, OpType, "X");
-        var shape = ctx.Inputs[0].Shape;
-        int M = shape[^1]; // square matrix dimension
-        int batch = ctx.Inputs[0].ElementCount / (M * M);
-        var result = new float[batch];
-        for (int b = 0; b < batch; b++)
-        {
-            // Copy matrix for in-place elimination
-            var mat = new float[M * M];
-            Array.Copy(xVals, b * M * M, mat, 0, M * M);
-            float det = 1f;
-            for (int i = 0; i < M; i++)
-            {
-                // Partial pivoting
-                int maxRow = i;
-                float maxVal = MathF.Abs(mat[i * M + i]);
-                for (int k = i + 1; k < M; k++)
-                {
-                    float v = MathF.Abs(mat[k * M + i]);
-                    if (v > maxVal) { maxVal = v; maxRow = k; }
-                }
-                if (maxRow != i)
-                {
-                    for (int j = 0; j < M; j++)
-                        (mat[i * M + j], mat[maxRow * M + j]) = (mat[maxRow * M + j], mat[i * M + j]);
-                    det = -det; // row swap flips sign
-                }
-                float pivot = mat[i * M + i];
-                if (MathF.Abs(pivot) < 1e-12f) { det = 0f; break; }
-                det *= pivot;
-                for (int k = i + 1; k < M; k++)
-                {
-                    float factor = mat[k * M + i] / pivot;
-                    for (int j = i + 1; j < M; j++)
-                        mat[k * M + j] -= factor * mat[i * M + j];
-                }
-            }
-            result[b] = det;
-        }
-        int copyLen = Math.Min(result.Length, ctx.Outputs[0].ElementCount);
-        if (copyLen < result.Length) { var t = new float[copyLen]; Array.Copy(result, t, copyLen); ctx.Outputs[0].Data.SubView(0, copyLen).CopyFromCPU(t); }
-        else ctx.Outputs[0].Data.SubView(0, copyLen).CopyFromCPU(result);
+        var x = ctx.Inputs[0]; int n = x.Shape[^1], batch = 1; if (x.Shape.Length < 2 || x.Shape[^2] != n) throw new InvalidDataException($"Det of [{string.Join(",", x.Shape)}]: no square matrices");
+        for (int d = 0; d < x.Shape.Length - 2; d++) batch *= x.Shape[d];
+        if (batch == 0) return;
+        reg.ElementWise.Fill(ctx.Outputs[0].Data, batch, 1f); if (n == 0) return;       // the product of no pivots
+        int rest = Math.Max(1, batch * (n - 1) * (n - 1)); var one = ctx.Pool.Rent(new[] { rest }, "_det_one"); var other = ctx.Pool.Rent(new[] { rest }, "_det_other"); var pivots = ctx.Pool.Rent(new[] { batch }, "_det_pivots");
+        (_kernels ??= new(reg.Accelerator)).Run(x.Data, ctx.Outputs[0].Data, one.Data, other.Data, pivots.Data, batch, n);
+        ctx.Pool.Return(one); ctx.Pool.Return(other); ctx.Pool.Return(pivots);
     }
 }
 public class BernoulliOperator(OperatorRegistry reg) : IOnnxOperator

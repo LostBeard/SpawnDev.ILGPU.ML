@@ -90,6 +90,17 @@ public abstract partial class MLTestBase
         catch (Exception e) { while (e is AggregateException && e.InnerException != null) e = e.InnerException; return $"{e.GetType().Name}: {e.Message.ReplaceLineEndings(" ")}"; }
     }
 
+    /// <summary>
+    /// While it lives, every buffer the pool lends holds what no result may contain: NaN, or a number near the largest (which wins where NaN loses, in a maximum). An operator that leaves a part of its output unwritten, or
+    /// reads what nobody wrote, otherwise passes wherever the memory happens to be zero: a product over an empty dimension did on the CPU, and gave garbage on OpenCL.
+    /// </summary>
+    private sealed class UnwrittenMemory : IDisposable
+    {
+        private readonly bool _before = BufferPool.PoisonRentedBuffers; private readonly byte _value = BufferPool.PoisonRentByte;
+        public UnwrittenMemory(int part) { BufferPool.PoisonRentedBuffers = true; BufferPool.PoisonRentByte = (byte)((part & 1) == 0 ? 0xFF : 0x7F); }
+        public void Dispose() { BufferPool.PoisonRentedBuffers = _before; BufferPool.PoisonRentByte = _value; }
+    }
+
     private async Task<string> OnnxNodeTests(int part, string set = "node_tests", int parts = NodeTestParts) => await RunTestWithResult(async accelerator =>
     {
         var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
@@ -105,6 +116,7 @@ public abstract partial class MLTestBase
         void Report(string line) { Console.WriteLine("[node] " + line); if (!string.IsNullOrEmpty(file)) File.AppendAllText($"{file}-{set}-{part + 1:00}.txt", line + "\n"); }
         int run = 0, passed = 0; var wrong = new List<string>(); var listeners = System.Diagnostics.Trace.Listeners.Cast<System.Diagnostics.TraceListener>().ToArray();
         if (!OperatingSystem.IsBrowser()) { System.Diagnostics.Trace.Listeners.Clear(); System.Diagnostics.Trace.Listeners.Add(new AssertionsThrow()); }
+        using var unwritten = new UnwrittenMemory(part);
         try
         {
             for (int k = part; k < cases.Length; k += parts)

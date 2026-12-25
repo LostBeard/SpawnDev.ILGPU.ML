@@ -80,6 +80,10 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 180000)]
     public Task ControlFlow_Scan_AxesAndDirections() => ControlFlowBodies("scan_axes_0", "scan_axes_1", "scan_axes_2");
 
+    /// <summary>An element of a list is taken, removed and put in at a place that the run computes on the device.</summary>
+    [TestMethod]
+    public Task ControlFlow_PlacesInAList_ComputedByTheRun() => ControlFlowBodies("places_in_a_list");
+
     /// <summary>A loop hands its buffers back: once warm, a run of the same shapes allocates nothing on the device.</summary>
     [TestMethod(Timeout = 180000)]
     public async Task ControlFlow_LoopAndScan_AllocateNothingOnceWarm() => await RunTest(async accelerator =>
