@@ -108,6 +108,9 @@ public abstract partial class MLTestBase
     {
         RequireAtomicsAndScatter(accelerator); var bytes = await GetHttpClient()!.GetByteArrayAsync("test-models/qwen4exp-wide.gguf"); using var file = new MemoryStream(bytes);
         var header = await GGUFParser.ParseHeaderAsync(file); var needs = ModelNeeds.Of(header, bytes.Length, 128); if (needs.FileBytes != bytes.Length || !needs.CanRunInPart || needs.Architecture != "qwen4exp" || needs.ContextTokens != 128) throw new Exception($"{needs}");
+        // a header whose weights do not fit into the file says so here, before anybody downloads it
+        try { ModelNeeds.Of(header, bytes.Length - 1, 128); throw new Exception("a file that ends before its last weight passed"); } catch (InvalidDataException e) when (e.Message.Contains("the file ends at")) { }
+        if (header.SourceStream != null || header.DeferredHostReads != null) throw new Exception("the header is not as it was");
         using var _simt = PinSimtGemm();
         file.Position = 0; using (var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, file, expertCacheBytes: 1 << 28))
         {

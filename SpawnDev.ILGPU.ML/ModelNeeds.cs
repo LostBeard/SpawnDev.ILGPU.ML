@@ -31,12 +31,14 @@ public sealed record ModelNeeds(string Architecture, long FileBytes, long Weight
     public double ExpertShare(long deviceBytes) => deviceBytes >= DeviceBytes ? 1 : deviceBytes < LeastDeviceBytes ? 0 : (double)(deviceBytes - WorkBytes - (WeightBytes - ExpertBytes)) / ExpertBytes;
 
     /// <summary>The needs of <paramref name="model"/>, whose header was read from a stream of <paramref name="fileBytes"/> bytes. Reads no weights.</summary>
+    /// <exception cref="InvalidDataException">The header names weights that do not lie within <paramref name="fileBytes"/>: loading the file would fail as well, after its download.</exception>
     public static ModelNeeds Of(GGUFModel model, long fileBytes, int contextTokens = 4096, KVCachePrecision kv = KVCachePrecision.BF16)
     {
-        // the build notes the tensors it wants on the host instead of reading them, and of a model in a stream it notes where the others are: this stream is empty, a read would throw
-        var (before, source) = (model.DeferredHostReads, model.SourceStream); model.DeferredHostReads = new(); model.SourceStream = Stream.Null;
+        // the build notes the tensors it wants on the host instead of reading them, and of a model in a stream it notes where the others are: this stream has the size of the file and nothing to read
+        var (before, source) = (model.DeferredHostReads, model.SourceStream); model.DeferredHostReads = new();
         try
         {
+            model.SourceStream = new SizeOnly(fileBytes);
             var graph = GGUFGraphBuilder.BuildGraph(model).Graph; var tensors = model.Tensors.ToDictionary(t => t.Name); long experts = 0, fewest = 0;
             foreach (var node in graph.Nodes.Where(n => n.OpType == "MoE"))
             {
@@ -46,6 +48,18 @@ public sealed record ModelNeeds(string Architecture, long FileBytes, long Weight
             return new(model.Architecture, fileBytes, ExpertStore.WholeBytes(graph, model), experts, ExpertStore.WorkBytes(graph, model, contextTokens, kv, out _, out _), contextTokens, fewest);
         }
         finally { model.DeferredHostReads = before; model.SourceStream = source; }
+    }
+
+    /// <summary>A file that is not there yet: its size is known, a read is a fault of ours.</summary>
+    private sealed class SizeOnly(long length) : Stream
+    {
+        public override bool CanRead => true; public override bool CanSeek => true; public override bool CanWrite => false;
+        public override long Length => length; public override long Position { get; set; }
+        public override int Read(byte[] buffer, int offset, int count) => throw new InvalidOperationException("ModelNeeds reads the header only, and something asked for the file's weights.");
+        public override long Seek(long offset, SeekOrigin origin) => Position = origin switch { SeekOrigin.Begin => offset, SeekOrigin.Current => Position + offset, _ => length + offset };
+        public override void Flush() { }
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 }
 
