@@ -336,7 +336,7 @@ public class ModelInspectorTests
         if (header.Length <= 256) throw new Exception($"test setup: header {header.Length} must exceed 256-byte prefix");
 
         // Stream that yields exactly the header bytes, then throws if read further (data unavailable).
-        using var stream = new HeaderThenThrowStream(header, claimedTotalLength: 8 + off);
+        using var stream = new HeaderThenThrowStream(header, claimedTotalLength: header.Length + off);
 
         var r = await ModelInspectorHelper.InspectAsync(stream); // must NOT throw
         if (r.InitializerCount != 4) throw new Exception($"Expected 4 tensors, got {r.InitializerCount}");
@@ -346,6 +346,11 @@ public class ModelInspectorTests
             throw new Exception($"params={r.TotalParameters}, expected {4L * 8192 * 8192}");
         if (stream.BytesReadPastHeader != 0)
             throw new Exception($"Read {stream.BytesReadPastHeader} bytes into the weight section — should be 0");
+        // the header alone, as bytes; and a file that ends one byte early
+        if (ModelInspectorHelper.InspectSafeTensors(header).TotalParameters != r.TotalParameters) throw new Exception("the header alone, as bytes, gives something else");
+        using var cut = new HeaderThenThrowStream(header, claimedTotalLength: header.Length + off - 1); bool refused = false;
+        try { await ModelInspectorHelper.InspectAsync(cut); } catch (InvalidDataException) { refused = true; }
+        if (!refused) throw new Exception("a file that ends one byte early was taken");
     }
 
     /// <summary>GGUF header-only stream inspection (seekable) matches Inspect(byte[]).</summary>

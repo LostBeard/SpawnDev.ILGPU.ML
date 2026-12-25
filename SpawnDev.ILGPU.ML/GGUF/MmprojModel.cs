@@ -44,7 +44,11 @@ public sealed class MmprojModel
     /// each tensor from the file to the device. <see cref="GetTensorF32"/> needs the data and does not work on this.
     /// </summary>
     internal static async Task<MmprojModel> LoadHeaderAsync(Stream stream, CancellationToken ct = default)
-        => FromParsed(await GGUFParser.ParseHeaderAsync(stream, ct).ConfigureAwait(false));
+    {
+        var gguf = await GGUFParser.ParseHeaderAsync(stream, ct).ConfigureAwait(false);
+        gguf.RequireTensorsWithin(stream);
+        return FromParsed(gguf);
+    }
 
     private static MmprojModel FromParsed(GGUFModel gguf)
     {
@@ -87,7 +91,7 @@ public sealed class MmprojModel
     // ── tensors ────────────────────────────────────────────────────────────────────────────────────
 
     /// <summary>Look up a tensor descriptor by exact name, or null if absent.</summary>
-    public GGUFTensorInfo? FindTensor(string name) => Gguf.Tensors.FirstOrDefault(t => t.Name == name);
+    public GGUFTensorInfo? FindTensor(string name) => Gguf.FindTensor(name);
 
     /// <summary>Get a tensor's data dequantized to float32 (bf16/f16/quant all widened to f32), or null if absent.</summary>
     public float[]? GetTensorF32(string name)

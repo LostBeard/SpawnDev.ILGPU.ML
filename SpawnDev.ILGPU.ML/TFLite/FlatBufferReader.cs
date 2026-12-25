@@ -118,11 +118,23 @@ public class FlatBufferReader
     // ── Vector operations ──
 
     /// <summary>
-    /// Read a vector length. Vectors start with a 4-byte length prefix.
+    /// Read a vector length. Vectors start with a 4-byte length prefix. Refused when the file ends before it.
     /// </summary>
     public int VectorLength(int vectorOffset)
     {
-        return vectorOffset == 0 ? 0 : ReadInt32(vectorOffset);
+        if (vectorOffset == 0) return 0;
+        int length = ReadInt32(vectorOffset);
+        if (length < 0 || length > Length - 4L - vectorOffset) throw new InvalidDataException($"FlatBuffers vector at {vectorOffset} wants {length} elements past buffer length {Length}");
+        Walk(length);
+        return length;
+    }
+
+    private long _walked;       // elements of vectors and bytes of strings so far; a table counts 32 more, it becomes an object
+
+    /// <summary>Any number of tables may point at one vector, so a small file could take all the memory: no real model names its bytes 8 times.</summary>
+    private void Walk(int length)
+    {
+        if ((_walked += length) > 8L * Length + (1 << 22)) throw new InvalidDataException("FlatBuffers: the tables point at the same bytes over and over");
     }
 
     /// <summary>
@@ -131,6 +143,7 @@ public class FlatBufferReader
     /// </summary>
     public int VectorTableElement(int vectorOffset, int index)
     {
+        Walk(32);
         int elemStart = vectorOffset + 4 + index * 4;
         int relOffset = ReadInt32(elemStart);
         return elemStart + relOffset;
@@ -186,6 +199,7 @@ public class FlatBufferReader
             throw new InvalidDataException(
                 $"FlatBuffers ReadString at {stringOffset} wants {len} bytes past buffer length {Length} - "
                 + "usually a truncated download, not a bad schema.");
+        Walk(len);
         return _sparse != null ? System.Text.Encoding.UTF8.GetString(_sparse.Read(stringOffset + 4, len)) : System.Text.Encoding.UTF8.GetString(_data, stringOffset + 4, len);
     }
 

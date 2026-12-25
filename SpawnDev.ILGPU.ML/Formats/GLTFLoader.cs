@@ -1,12 +1,11 @@
-using System.Text;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using SpawnDev.ILGPU.ML.Kernels;
 
 namespace SpawnDev.ILGPU.ML.Formats;
 
 /// <summary>
-/// Minimal glTF 2.0 binary (.glb) loader for triangle meshes.
-/// Loads vertex positions, indices, and optional vertex colors.
+/// Minimal glTF 2.0 binary (.glb) loader: positions and triangles of the file's first mesh. A file that points outside itself is refused with an <see cref="InvalidDataException"/>.
 /// </summary>
 public static class GLTFLoader
 {
@@ -17,6 +16,18 @@ public static class GLTFLoader
     /// </summary>
     public static MeshData LoadGLB(byte[] glbBytes)
     {
+        var (json, bin) = Chunks(glbBytes);
+        if (bin == null) throw new InvalidDataException("GLB missing JSON or BIN chunk");
+        try { return Load(json, bin.Value); }
+        catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException or FormatException or IndexOutOfRangeException)
+        {
+            throw new InvalidDataException($"GLB: {e.Message}", e);
+        }
+    }
+
+    /// <summary>The JSON text of a GLB and the bytes of its values (null when it has none).</summary>
+    internal static (ReadOnlyMemory<byte> Json, ReadOnlyMemory<byte>? Bin) Chunks(byte[] glbBytes)
+    {
         if (glbBytes.Length < 12)
             throw new InvalidDataException("GLB file too small");
 
@@ -24,80 +35,61 @@ public static class GLTFLoader
         if (magic != GLTF_MAGIC)
             throw new InvalidDataException($"Invalid GLB magic: 0x{magic:X8}");
 
-        uint version = BitConverter.ToUInt32(glbBytes, 4);
-        uint totalLength = BitConverter.ToUInt32(glbBytes, 8);
-
-        // Parse chunks
-        int pos = 12;
-        byte[]? jsonBytes = null;
-        byte[]? binBytes = null;
-
-        while (pos < glbBytes.Length - 8)
+        ReadOnlyMemory<byte>? json = null, bin = null;
+        uint total = BitConverter.ToUInt32(glbBytes, 8);        // some programs leave bytes behind the file's own end, and others write no length: what is there counts if it is a chunk
+        for (int pos = 12; pos <= glbBytes.Length - 8 && (json == null || bin == null);)
         {
-            uint chunkLength = BitConverter.ToUInt32(glbBytes, pos);
-            uint chunkType = BitConverter.ToUInt32(glbBytes, pos + 4);
-            pos += 8;
-
-            if (chunkType == 0x4E4F534A) // JSON
-            {
-                jsonBytes = new byte[chunkLength];
-                Array.Copy(glbBytes, pos, jsonBytes, 0, (int)chunkLength);
-            }
-            else if (chunkType == 0x004E4942) // BIN
-            {
-                binBytes = new byte[chunkLength];
-                Array.Copy(glbBytes, pos, binBytes, 0, (int)chunkLength);
-            }
-
-            pos += (int)chunkLength;
+            uint length = BitConverter.ToUInt32(glbBytes, pos), type = BitConverter.ToUInt32(glbBytes, pos + 4); pos += 8;
+            if (length > glbBytes.Length - pos && json != null && pos - 8 >= total) break;
+            if (length > glbBytes.Length - pos) throw new InvalidDataException($"GLB: a chunk of {length} bytes, and {glbBytes.Length - pos} are left");
+            if (type == 0x4E4F534A) json ??= glbBytes.AsMemory(pos, (int)length);        // JSON
+            else if (type == 0x004E4942) bin ??= glbBytes.AsMemory(pos, (int)length);    // BIN
+            pos += (int)length;
         }
+        return (json ?? throw new InvalidDataException("GLB missing JSON or BIN chunk"), bin);
+    }
 
-        if (jsonBytes == null || binBytes == null)
-            throw new InvalidDataException("GLB missing JSON or BIN chunk");
-
-        var jsonStr = Encoding.UTF8.GetString(jsonBytes);
-        using var doc = JsonDocument.Parse(jsonStr);
+    private static MeshData Load(ReadOnlyMemory<byte> json, ReadOnlyMemory<byte> bin)
+    {
+        using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
+        static int Int(JsonElement e, string name) => e.TryGetProperty(name, out var v) ? v.GetInt32() : 0;      // glTF leaves these out when they are 0
 
-        // Find the first mesh primitive
-        var meshes = root.GetProperty("meshes");
-        var primitive = meshes[0].GetProperty("primitives")[0];
-        var attributes = primitive.GetProperty("attributes");
-        int positionAccessorIdx = attributes.GetProperty("POSITION").GetInt32();
-        int indicesAccessorIdx = primitive.GetProperty("indices").GetInt32();
-
-        var accessors = root.GetProperty("accessors");
-        var bufferViews = root.GetProperty("bufferViews");
-
-        // Read positions
-        var posAccessor = accessors[positionAccessorIdx];
-        int posCount = posAccessor.GetProperty("count").GetInt32();
-        int posBVIdx = posAccessor.GetProperty("bufferView").GetInt32();
-        var posBV = bufferViews[posBVIdx];
-        int posOffset = posBV.GetProperty("byteOffset").GetInt32();
-        int posLength = posBV.GetProperty("byteLength").GetInt32();
-
-        var vertices = new float[posCount * 3];
-        Buffer.BlockCopy(binBytes, posOffset, vertices, 0, posCount * 3 * 4);
-
-        // Read indices
-        var idxAccessor = accessors[indicesAccessorIdx];
-        int idxCount = idxAccessor.GetProperty("count").GetInt32();
-        int idxBVIdx = idxAccessor.GetProperty("bufferView").GetInt32();
-        var idxBV = bufferViews[idxBVIdx];
-        int idxOffset = idxBV.GetProperty("byteOffset").GetInt32();
-
-        int componentType = idxAccessor.GetProperty("componentType").GetInt32();
-        var indices = new int[idxCount];
-        if (componentType == 5125) // UNSIGNED_INT
+        // the values of an accessor: the first one's bytes, how many there are, the distance between two and the kind of number
+        (int Start, int Count, int Stride, int Kind) Accessor(int index, int parts)
         {
-            Buffer.BlockCopy(binBytes, idxOffset, indices, 0, idxCount * 4);
+            var a = root.GetProperty("accessors")[index]; int count = a.GetProperty("count").GetInt32(), kind = a.GetProperty("componentType").GetInt32();
+            var view = root.GetProperty("bufferViews")[a.GetProperty("bufferView").GetInt32()];
+            if (Int(view, "buffer") != 0) throw new InvalidDataException("GLB: its values are in another file");
+            int size = parts * kind switch { 5120 or 5121 => 1, 5122 or 5123 => 2, 5125 or 5126 => 4, _ => throw new InvalidDataException($"GLB: componentType {kind}") }, stride = Int(view, "byteStride");
+            if (stride == 0) stride = size;
+            long start = (long)Int(view, "byteOffset") + Int(a, "byteOffset");
+            if (count < 0 || start < 0 || stride < size || count > 0 && start + (count - 1L) * stride + size > bin.Length)
+                throw new InvalidDataException($"GLB: {count} values of {size} bytes from {start} on, and there are {bin.Length} bytes");
+            return ((int)start, count, stride, kind);
         }
-        else if (componentType == 5123) // UNSIGNED_SHORT
+
+        var primitive = root.GetProperty("meshes")[0].GetProperty("primitives")[0]; var data = bin.Span;
+        var p = Accessor(primitive.GetProperty("attributes").GetProperty("POSITION").GetInt32(), 3);
+        if (p.Kind != 5126) throw new InvalidDataException("GLB: positions that are no floats (KHR_mesh_quantization) are not supported");
+        int posCount = p.Count; var vertices = new float[posCount * 3];
+        if (p.Stride == 12 && posCount > 0) MemoryMarshal.Cast<byte, float>(data.Slice(p.Start, posCount * 12)).CopyTo(vertices);
+        else for (int i = 0; i < posCount; i++) MemoryMarshal.Cast<byte, float>(data.Slice(p.Start + i * p.Stride, 12)).CopyTo(vertices.AsSpan(i * 3));
+
+        int[] indices;
+        if (primitive.TryGetProperty("indices", out var which))
         {
-            for (int i = 0; i < idxCount; i++)
-                indices[i] = BitConverter.ToUInt16(binBytes, idxOffset + i * 2);
+            var t = Accessor(which.GetInt32(), 1); indices = new int[t.Count];
+            for (int i = 0; i < indices.Length; i++)
+            {
+                var at = data[(t.Start + i * t.Stride)..];
+                uint v = t.Kind switch { 5121 => at[0], 5123 => BitConverter.ToUInt16(at), 5125 => BitConverter.ToUInt32(at), _ => throw new InvalidDataException($"GLB: indices of componentType {t.Kind}") };
+                if (v >= (uint)posCount) throw new InvalidDataException($"GLB: index {v}, and there are {posCount} vertices");
+                indices[i] = (int)v;
+            }
         }
+        else { indices = new int[posCount]; for (int i = 0; i < posCount; i++) indices[i] = i; }       // three vertices each make a triangle
+        int idxCount = indices.Length;
 
         return new MeshData
         {

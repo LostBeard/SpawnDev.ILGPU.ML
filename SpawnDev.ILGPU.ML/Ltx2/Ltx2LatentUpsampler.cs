@@ -83,6 +83,7 @@ public sealed class Ltx2LatentUpsampler : IDisposable
         if (!doc.RootElement.TryGetProperty(name, out var t)) throw new InvalidDataException($"'{file}' has no {name}");
         if (t.GetProperty("dtype").GetString() != "BF16") throw new NotSupportedException($"{name}: {t.GetProperty("dtype").GetString()}, expected BF16");
         long a = t.GetProperty("data_offsets")[0].GetInt64(), e = t.GetProperty("data_offsets")[1].GetInt64();
+        if (a < 0 || e < a || e - a > 1 << 20) throw new InvalidDataException($"'{file}': {name} lies at [{a}, {e})");        // a number for each latent channel
         var raw = new byte[e - a];
         s.Seek(8 + hl + a, SeekOrigin.Begin); await s.ReadExactlyAsync(raw, ct);
         var o = new float[raw.Length / 2];

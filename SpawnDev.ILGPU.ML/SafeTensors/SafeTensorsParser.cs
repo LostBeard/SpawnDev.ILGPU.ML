@@ -18,7 +18,12 @@ public static class SafeTensorsParser
     /// <summary>
     /// Parse a SafeTensors file from raw bytes.
     /// </summary>
-    public static SafeTensorsFile Parse(byte[] data)
+    public static SafeTensorsFile Parse(byte[] data) => Parse(data, data.Length);
+
+    /// <summary>The same from the first bytes of a file, the header at least: the list of its tensors is whole, their values are only there as far as <paramref name="data"/> goes.</summary>
+    /// <param name="data">The file's first bytes.</param>
+    /// <param name="fileLength">How long the file is; -1 when nobody knows.</param>
+    internal static SafeTensorsFile Parse(byte[] data, long fileLength)
     {
         if (data.Length < 8)
             throw new InvalidOperationException("File too small for SafeTensors format");
@@ -55,6 +60,7 @@ public static class SafeTensorsParser
             var dtype = value.GetProperty("dtype").GetString() ?? "F32";
             var shape = value.GetProperty("shape").EnumerateArray().Select(e => e.GetInt32()).ToArray();
             var offsets = value.GetProperty("data_offsets").EnumerateArray().Select(e => e.GetInt64()).ToArray();
+            SafeTensorsFileReader.Check("SafeTensors", key, dtype, shape, offsets, fileLength < 0 ? -1 : fileLength - dataStartOffset);
 
             tensors.Add(new SafeTensorInfo
             {
@@ -66,6 +72,7 @@ public static class SafeTensorsParser
             });
         }
 
+        SafeTensorsFileReader.RequireApart("SafeTensors", tensors.OrderBy(t => t.DataOffset));
         return new SafeTensorsFile
         {
             Tensors = tensors.ToArray(),
@@ -97,8 +104,7 @@ public static class SafeTensorsParser
         foreach (var shard in shardBytes)
         {
             var file = Parse(shard);
-            // Each tensor's data offset is relative to its own shard's data section.
-            // We need to keep a reference to the shard's raw data.
+            // Each tensor's data offset counts from the start of its own shard's bytes: it needs a reference to them.
             foreach (var tensor in file.Tensors)
             {
                 // Store the shard reference so GetTensorFloat32 works

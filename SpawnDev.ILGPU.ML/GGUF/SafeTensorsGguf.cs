@@ -92,7 +92,7 @@ public static class SafeTensorsGguf
         GGUFTensorInfo Need(string n) => infos.FirstOrDefault(i => i.Name == n) ?? throw new InvalidDataException($"'{name}': {n} missing");
         var embd = Need("token_embd.weight"); Need("output_norm.weight");
         if (layers == 0) throw new InvalidDataException($"'{name}': no layers");
-        long hidden = embd.Dimensions[0], vocab = embd.Dimensions[1];
+        long hidden = embd.Dimensions[0], vocab = embd.Dimensions[1]; if (hidden <= 0 || vocab <= 0) throw new InvalidDataException($"'{name}': an embedding of {vocab} rows of {hidden} values");
         long headDim = Need("blk.0.attn_q_norm.weight").Dimensions[0];
         long qRows = Need("blk.0.attn_q.weight").Dimensions[1], kvRows = Need("blk.0.attn_k.weight").Dimensions[1], ffn = Need("blk.0.ffn_gate.weight").Dimensions[1];
 

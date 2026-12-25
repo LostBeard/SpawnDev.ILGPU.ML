@@ -161,6 +161,7 @@ public static partial class OnnxParser
                 default: await r.SkipFieldAsync(wire).ConfigureAwait(false); break;
             }
         }
+        RequireOpType(node);
         return node;
     }
 

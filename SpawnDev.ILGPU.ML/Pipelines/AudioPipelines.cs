@@ -514,7 +514,7 @@ public class SpeechRecognitionPipeline : IDisposable
 }
 
 /// <summary>
-/// Simple WAV file decoder for non-browser usage.
+/// Simple WAV file decoder for non-browser usage. Null for what is no WAV file or holds no samples; a file that was cut off, or whose writer never filled in its length, gives the samples that are there.
 /// </summary>
 public static class WavDecoder
 {
@@ -528,26 +528,31 @@ public static class WavDecoder
         int channels = 1;
         int bitsPerSample = 16;
 
-        while (pos < data.Length - 8)
+        while (pos <= data.Length - 8)
         {
             string chunkId = System.Text.Encoding.ASCII.GetString(data, pos, 4);
-            int chunkSize = BitConverter.ToInt32(data, pos + 4);
+            uint size = BitConverter.ToUInt32(data, pos + 4);           // a recording that is still being streamed says 0xFFFFFFFF
             pos += 8;
+            int chunkSize = (int)Math.Min(size, (uint)(data.Length - pos));
 
             if (chunkId == "fmt ")
             {
+                if (chunkSize < 16) return null;
                 channels = BitConverter.ToInt16(data, pos + 2);
                 bitsPerSample = BitConverter.ToInt16(data, pos + 14);
             }
             else if (chunkId == "data")
             {
+                // a writer that never came back to fill in the length leaves 0: then the samples follow, and not the name of another chunk
+                if (size == 0 && !(pos <= data.Length - 8 && data.AsSpan(pos, 4).IndexOfAnyExceptInRange((byte)' ', (byte)'~') < 0 && BitConverter.ToUInt32(data, pos + 4) <= data.Length - pos - 8)) chunkSize = data.Length - pos;
                 var samples = AudioPreprocessor.PcmBytesToFloat(data[pos..(pos + chunkSize)]);
                 if (channels == 2)
                     samples = AudioPreprocessor.StereoToMono(samples);
-                return samples;
+                return samples.Length > 0 ? samples : null;
             }
 
             pos += chunkSize;
+            if ((chunkSize & 1) != 0 && pos < data.Length && data[pos] == 0) pos++;     // chunks begin at even places; some programs forget the byte between
         }
 
         return null;

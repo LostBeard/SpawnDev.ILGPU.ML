@@ -80,13 +80,15 @@ internal sealed class StreamProtoReader
     /// fields only (names, packed dims, value-info/opset submessages) — never for weight blobs.</summary>
     public async ValueTask<byte[]> ReadBytesAsync(int len)
     {
-        var outBuf = new byte[len];
+        ArgumentOutOfRangeException.ThrowIfNegative(len);
+        var outBuf = new byte[Math.Min(len, 1 << 20)];      // a length in the file is believed as far as its bytes arrive
         int got = 0;
         while (got < len)
         {
             if (!await EnsureAsync().ConfigureAwait(false))
                 throw new EndOfStreamException($"Expected {len} bytes, stream ended {len - got} short.");
-            int take = Math.Min(len - got, _bufLen - _bufPos);
+            if (got == outBuf.Length) Array.Resize(ref outBuf, (int)Math.Min(len, 2L * got));
+            int take = Math.Min(outBuf.Length - got, _bufLen - _bufPos);
             Array.Copy(_buf, _bufPos, outBuf, got, take);
             _bufPos += take;
             got += take;

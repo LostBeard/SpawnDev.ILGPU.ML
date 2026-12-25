@@ -18,15 +18,17 @@ public class TFLiteModel
     internal SparseFile? Sparse { get; set; }
 
     /// <summary>A reader over the file, however it is held.</summary>
-    internal FlatBufferReader Reader => Sparse != null ? new FlatBufferReader(Sparse) : new FlatBufferReader(RawData);
+    internal FlatBufferReader Reader => _reader ??= Sparse != null ? new FlatBufferReader(Sparse) : new FlatBufferReader(RawData);      // one for the model: it counts what is read over and over
+    private FlatBufferReader? _reader;
 
-    /// <summary>Elements of a constant, 0 when it has no data or no shape.</summary>
+    /// <summary>Elements of a constant, 0 when it has no data or no shape. A shape of more values than its data has is refused.</summary>
     internal int ConstantElements(TFLiteTensor tensor)
     {
         if (tensor.BufferIndex < 0 || tensor.BufferIndex >= Buffers.Length || Buffers[tensor.BufferIndex].DataLength == 0) return 0;
-        int elements = 1;
-        foreach (var d in tensor.Shape) elements *= d;
-        return Math.Max(0, elements);
+        long elements = 1; int size = BytesPerElement(tensor.Type), length = Buffers[tensor.BufferIndex].DataLength;
+        foreach (int d in tensor.Shape) { if (d <= 0) return 0; elements = Math.Min(elements * d, int.MaxValue); }
+        if (elements * size > length) throw new InvalidDataException($"TFLite: tensor '{tensor.Name}' of ({string.Join(",", tensor.Shape)}) has {length} bytes");
+        return (int)elements;
     }
 
     /// <summary>Bytes an element takes in the file; 0 for the types <see cref="GetTensorData"/> does not read.</summary>

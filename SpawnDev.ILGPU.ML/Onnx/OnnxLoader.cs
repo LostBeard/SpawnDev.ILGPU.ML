@@ -123,10 +123,12 @@ public static class OnnxLoader
     /// </summary>
     public static void ResolveExternalData(OnnxModelProto model, byte[] externalDataBytes)
     {
+        long left = 4L * externalDataBytes.Length + (1 << 20);           // tensors may share their bytes, and each of them gets a copy
         foreach (var init in model.Graph.Initializers)
         {
-            if (init.DataLocation == 1)
-                init.ResolveExternalData(externalDataBytes);
+            if (init.DataLocation != 1) continue;
+            init.ResolveExternalData(externalDataBytes);
+            if (init.DataLocation == 0 && (left -= init.RawData!.Length) < 0) throw new InvalidDataException("ONNX: the tensors are the same bytes over and over");
         }
     }
 
@@ -285,7 +287,7 @@ public static class OnnxLoader
         var initDataTypes = new Dictionary<string, int>();
         foreach (var init in graph.Initializers)
         {
-            shapes[init.Name] = init.Dims.Select(d => (int)d).ToArray();
+            shapes[init.Name] = init.Shape();
             initDataTypes[init.Name] = init.DataType;
         }
 
@@ -299,9 +301,8 @@ public static class OnnxLoader
                 if (valueAttr?.T != null)
                 {
                     var outputName = node.Outputs[0];
-                    var tensorShape = valueAttr.T.Dims.Select(d => (int)d).ToArray();
-                    if (!shapes.ContainsKey(outputName))
-                        shapes[outputName] = tensorShape;
+                    var tensorShape = valueAttr.T.Shape();
+                    shapes[outputName] = tensorShape;            // its own: what value_info says of it is only a claim
                     if (!initNames.Contains(outputName))
                         initNames.Add(outputName);
                     if (!initDataTypes.ContainsKey(outputName))

@@ -17,7 +17,7 @@ public static class TFGraphDefGraphBuilder
     public static (ModelGraph Graph, Dictionary<string, float[]> Constants) BuildGraph(TFGraphDef tfGraph)
     {
         var graph = new ModelGraph { Name = "TFGraphDef" };
-        var constants = new Dictionary<string, float[]>();
+        var constants = new Dictionary<string, float[]>(); long spread = 0;
 
         // First pass: collect all Placeholder (input) and Const (weight) nodes
         var constShapes = new Dictionary<string, int[]>();
@@ -39,7 +39,7 @@ public static class TFGraphDefGraphBuilder
                     // Extract tensor data from the "value" attribute
                     if (node.Attributes.TryGetValue("value", out var valAttr) && valAttr.TensorBytes != null)
                     {
-                        var (data, shape) = ParseTensorProto(valAttr.TensorBytes);
+                        var (data, shape) = ParseTensorProto(valAttr.TensorBytes, ref spread);
                         if (data != null)
                         {
                             constants[node.Name] = data;
@@ -230,7 +230,7 @@ public static class TFGraphDefGraphBuilder
     /// TF TensorProto: field 1 = dtype, field 2 = tensor_shape, field 4 = tensor_content (raw bytes)
     /// Also handles float_val (field 5), int_val (field 7), etc.
     /// </summary>
-    private static (float[]? Data, int[] Shape) ParseTensorProto(byte[] data)
+    private static (float[]? Data, int[] Shape) ParseTensorProto(byte[] data, ref long spread)
     {
         var reader = new ProtobufReader(data);
         int dtype = 0;
@@ -285,8 +285,8 @@ public static class TFGraphDefGraphBuilder
             }
         }
 
-        int totalElements = 1;
-        foreach (int d in shape) totalElements *= Math.Max(d, 1);
+        long totalElements = 1;
+        foreach (int d in shape) if ((totalElements *= Math.Max(d, 1)) > int.MaxValue) throw new InvalidDataException($"a TensorFlow constant of ({string.Join(",", shape)})");
 
         // Convert to float array based on dtype
         float[]? result = null;
@@ -319,7 +319,7 @@ public static class TFGraphDefGraphBuilder
                     if (tensorContent.Length >= totalElements * 4)
                     {
                         result = new float[totalElements];
-                        Buffer.BlockCopy(tensorContent, 0, result, 0, totalElements * 4);
+                        Buffer.BlockCopy(tensorContent, 0, result, 0, (int)totalElements * 4);
                     }
                     break;
             }
@@ -329,24 +329,24 @@ public static class TFGraphDefGraphBuilder
             result = floatVals.ToArray();
             // TF broadcasts scalar float_val to fill the tensor
             if (result.Length == 1 && totalElements > 1)
-            {
-                var expanded = new float[totalElements];
-                Array.Fill(expanded, result[0]);
-                result = expanded;
-            }
+                result = Spread(result[0], totalElements, ref spread);
         }
         else if (intVals.Count > 0)
         {
             result = intVals.Select(v => (float)v).ToArray();
             if (result.Length == 1 && totalElements > 1)
-            {
-                var expanded = new float[totalElements];
-                Array.Fill(expanded, result[0]);
-                result = expanded;
-            }
+                result = Spread(result[0], totalElements, ref spread);
         }
 
         return (result, shape);
+    }
+
+    // One value stands for a whole constant, so a file of a few bytes can ask for any amount of memory: all constants written that way may take 256 MB together (they are masks and biases of small models).
+    private const long MostSpread = 1L << 26;
+    private static float[] Spread(float value, long count, ref long spread)
+    {
+        if ((spread += count) > MostSpread) throw new InvalidDataException($"TensorFlow constants of one value each come to {spread:N0} values, and {MostSpread:N0} are allowed");
+        var all = new float[count]; Array.Fill(all, value); return all;
     }
 
     private static int[] ParseTensorShape(byte[] data)

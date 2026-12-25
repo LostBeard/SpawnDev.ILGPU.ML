@@ -146,7 +146,13 @@ public static partial class OnnxParser
                 default: r.SkipField(wire); break;
             }
         }
+        RequireOpType(node);
         return node;
+    }
+
+    private static void RequireOpType(OnnxNodeProto node)
+    {
+        if (node.OpType.Length == 0) throw new InvalidDataException($"ONNX: the node '{node.Name}' does not say what it does");       // two bytes in the file, and an object here
     }
 
     private static OnnxTensorProto ParseTensorProto(ref ProtobufReader r)
@@ -217,7 +223,7 @@ public static partial class OnnxParser
                     }
                     break;
                 case 6: // string_data (repeated bytes — string tensors)
-                    r.SkipField(wire); // String tensors stored as bytes — skip for float inference
+                    r.SkipField(wire); tensor.TextCount++; // String tensors stored as bytes — skip for float inference
                     break;
                 case 8: tensor.Name = r.ReadString(); break;                 // name
                 case 9: // raw_data

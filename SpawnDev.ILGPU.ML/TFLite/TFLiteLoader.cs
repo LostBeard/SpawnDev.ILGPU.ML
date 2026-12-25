@@ -153,6 +153,7 @@ public static class TFLiteLoader
         }
 
         // Extract constant tensors (weights/biases) as initializers
+        long unpacked = 0;
         for (int i = 0; i < sg.Tensors.Length; i++)
         {
             var tensor = sg.Tensors[i];
@@ -160,6 +161,8 @@ public static class TFLiteLoader
             if (buffer.DataLength == 0) continue;
 
             var name = tensorNames[i];
+            // any number of tensors may name one buffer, and each of them is unpacked for itself
+            if (TFLiteModel.BytesPerElement(tensor.Type) > 0 && (unpacked += model.ConstantElements(tensor) * 4L) > 16L * model.Reader.Length + (64 << 20)) throw new InvalidDataException("TFLite: the tensors are the same bytes over and over");
             if (deferred != null && model.ConstantElements(tensor) > ResidentElements && TFLiteModel.BytesPerElement(tensor.Type) > 0)
             {
                 graph.Initializers[name] = graph.Initializers[name + "_dequantize"] = tensor.Shape;
@@ -185,9 +188,12 @@ public static class TFLiteLoader
         }
 
         // Convert operators to graph nodes
+        long nodes = 0;
         for (int opIdx = 0; opIdx < sg.Operators.Length; opIdx++)
         {
             var op = sg.Operators[opIdx];
+            // entries of the list may point at the same operator, and each becomes a node with its attributes and names of its own
+            if ((nodes += 256 + op.Outputs.Sum(i => i >= 0 ? (long)tensorNames[i].Length : 0)) > 8L * model.Reader.Length + (1 << 22)) throw new InvalidDataException("TFLite: the same operators over and over");
             var opName = model.GetOperatorName(op.OpcodeIndex);
             var onnxOpType = TFLiteBuiltinOps.ToOnnxOpType(
                 model.OperatorCodes[op.OpcodeIndex].BuiltinCode);
@@ -289,7 +295,7 @@ public static class TFLiteLoader
                 if (op.Inputs.Length > 1 && op.Inputs[1] >= 0)
                 {
                     var axisTensor = sg.Tensors[op.Inputs[1]];
-                    var axisData = model.GetTensorData(axisTensor);
+                    var axisData = Few(model, axisTensor);
                     if (axisData != null && axisData.Length > 0)
                         attrs2["axes"] = MLJson.ToElement(new long[] { (long)axisData[0] });
                 }
@@ -399,7 +405,7 @@ public static class TFLiteLoader
                 if (op.Inputs.Length > 1 && op.Inputs[1] >= 0)
                 {
                     var shapeTensor = sg.Tensors[op.Inputs[1]];
-                    var shapeData = model.GetTensorData(shapeTensor);
+                    var shapeData = Few(model, shapeTensor);
                     if (shapeData != null)
                         attrs["shape"] = MLJson.ToElement(shapeData.Select(v => (long)v).ToArray());
                 }
@@ -413,7 +419,7 @@ public static class TFLiteLoader
                     int nsOff = fb.ReadFieldOffset(optOffset, 0); // ReshapeOptions.new_shape
                     if (nsOff != 0)
                     {
-                        int n = fb.VectorLength(nsOff);
+                        int n = fb.VectorLength(nsOff); if (n > MostSides) throw new InvalidDataException($"TFLite: a shape of {n} sides");
                         if (n > 0)
                         {
                             var ns = new long[n];
@@ -458,7 +464,7 @@ public static class TFLiteLoader
                 if (op.Inputs.Length > 1 && op.Inputs[1] >= 0)
                 {
                     var permTensor = sg.Tensors[op.Inputs[1]];
-                    var permData = model.GetTensorData(permTensor);
+                    var permData = Few(model, permTensor);
                     if (permData != null)
                         attrs["perm"] = MLJson.ToElement(permData.Select(v => (long)v).ToArray());
                 }
@@ -546,6 +552,12 @@ public static class TFLiteLoader
     /// TFLite fuses RELU/RELU6/TANH into Conv, Pool, and FC operators.
     /// We insert a separate activation node after the op to match ONNX graph structure.
     /// </summary>
+    private const int MostSides = 64;
+
+    /// <summary>The numbers of a shape, a permutation or an axis: read again for each operator that has them.</summary>
+    private static float[]? Few(TFLiteModel model, TFLiteTensor tensor) =>
+        TFLiteModel.BytesPerElement(tensor.Type) > 0 && model.ConstantElements(tensor) > MostSides ? throw new InvalidDataException($"TFLite: '{tensor.Name}' has {model.ConstantElements(tensor)} values, and stands for a shape") : model.GetTensorData(tensor);
+
     private static void HandleFusedActivation(ModelGraph graph, TFLiteModel model,
         TFLiteOperator op, string[] tensorNames, int fusedActFieldIndex)
     {

@@ -10,6 +10,10 @@ public ref struct ProtobufReader
     private readonly ReadOnlySpan<byte> _data;
     private int _pos;
     private readonly int _absoluteBase; // offset of _data[0] within the root byte array
+    private readonly int _depth;        // messages this one lies in
+
+    /// <summary>Messages inside messages: the limit of Google's own readers. Without one a file of nested graphs ends the process (a stack overflow).</summary>
+    internal const int MostDepth = 100;
 
     public ProtobufReader(ReadOnlySpan<byte> data)
     {
@@ -20,8 +24,9 @@ public ref struct ProtobufReader
 
     public ProtobufReader(byte[] data) : this(data.AsSpan()) { }
 
-    private ProtobufReader(ReadOnlySpan<byte> data, int absoluteBase)
+    private ProtobufReader(ReadOnlySpan<byte> data, int absoluteBase, int depth)
     {
+        _depth = depth;
         _data = data;
         _pos = 0;
         _absoluteBase = absoluteBase;
@@ -72,11 +77,20 @@ public ref struct ProtobufReader
         return ((int)(tag >> 3), (int)(tag & 0x07));
     }
 
+    /// <summary>The length of a field, never more than there is: a length with its top bit set would lead backwards, and the reader round in circles.</summary>
+    private int ReadLength()
+    {
+        ulong length = ReadVarint();
+        if (length > (ulong)Remaining) throw new InvalidOperationException($"Length-delimited field extends past end of data: need {length} bytes at pos {_pos}, have {Remaining}");
+        return (int)length;
+    }
+
+    private void Skip(int bytes) { if (bytes > Remaining) throw new InvalidOperationException("Unexpected end of protobuf data"); _pos += bytes; }
+
     /// <summary>Read a length-delimited field as raw bytes.</summary>
     public ReadOnlySpan<byte> ReadBytes()
     {
-        int length = (int)ReadVarint();
-        if (_pos + length > _data.Length) throw new InvalidOperationException($"Length-delimited field extends past end of data: need {length} bytes at pos {_pos}, have {_data.Length - _pos}");
+        int length = ReadLength();
         var result = _data.Slice(_pos, length);
         _pos += length;
         return result;
@@ -94,8 +108,7 @@ public ref struct ProtobufReader
     /// this reader is a submessage reader (e.g., TensorProto inside AttributeProto).</summary>
     public (int offset, int length) ReadBytesReference()
     {
-        int length = (int)ReadVarint();
-        if (_pos + length > _data.Length) throw new InvalidOperationException($"Length-delimited field extends past end of data");
+        int length = ReadLength();
         int absoluteOffset = _absoluteBase + _pos;
         _pos += length;
         return (absoluteOffset, length);
@@ -151,12 +164,12 @@ public ref struct ProtobufReader
     /// </summary>
     public ProtobufReader ReadSubMessage()
     {
-        int length = (int)ReadVarint();
-        if (_pos + length > _data.Length) throw new InvalidOperationException("Sub-message extends past end of data");
+        int length = ReadLength();
+        if (_depth == MostDepth) throw new InvalidOperationException($"Messages inside messages, more than {MostDepth} deep");
         int subAbsoluteBase = _absoluteBase + _pos;
         var subSpan = _data.Slice(_pos, length);
         _pos += length;
-        return new ProtobufReader(subSpan, subAbsoluteBase);
+        return new ProtobufReader(subSpan, subAbsoluteBase, _depth + 1);
     }
 
     /// <summary>Skip an unknown field based on its wire type.</summary>
@@ -165,12 +178,9 @@ public ref struct ProtobufReader
         switch (wireType)
         {
             case 0: ReadVarint(); break;           // VARINT
-            case 1: _pos += 8; break;              // I64
-            case 2:                                 // LEN
-                int len = (int)ReadVarint();
-                _pos += len;
-                break;
-            case 5: _pos += 4; break;              // I32
+            case 1: Skip(8); break;                // I64
+            case 2: Skip(ReadLength()); break;     // LEN
+            case 5: Skip(4); break;                // I32
             default:
                 throw new InvalidOperationException($"Unknown wire type: {wireType}");
         }

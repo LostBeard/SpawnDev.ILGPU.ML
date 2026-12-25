@@ -23,7 +23,30 @@ public class GGUFModel
     /// F32/F16 reads below are SYNCHRONOUS — fine for a desktop FileStream; a browser async-only stream needs
     /// the small tensors pre-loaded async first (paired with the hub streaming-source work).
     /// </summary>
-    public Stream? SourceStream { get; set; }
+    public Stream? SourceStream { get => _sourceStream; set { if (value != null) RequireTensorsWithin(value); _sourceStream = value; } }
+    private Stream? _sourceStream;
+
+    /// <summary>Every tensor lies inside the file, and all together are not many times as large: memory is taken for what the header says of them.</summary>
+    internal void RequireTensorsWithin(Stream file)
+    {
+        long length; try { length = file.Length; } catch (NotSupportedException) { return; }
+        RequireTensorsWithin(length);
+    }
+
+    /// <inheritdoc cref="RequireTensorsWithin(Stream)"/>
+    internal void RequireTensorsWithin(long length)
+    {
+        long all = 0;
+        foreach (var t in Tensors)
+        {
+            if (!IsPlain(t.Type) && !IsQuantized(t.Type)) continue;         // a type of the future: its size is not known, and nothing reads it
+            long size = GGMLTypes.TypeSize(t.Type, GetTensorElementCount(t)), at = GetTensorDataOffset(t);
+            if (at > length - size) throw new InvalidDataException($"GGUF: tensor '{t.Name}' has {size:N0} bytes from {at:N0} on, and the file ends at {length:N0}");
+            if ((all += size) > 4 * length) throw new InvalidDataException("GGUF: the tensors are the same bytes over and over");
+        }
+    }
+
+    private static bool IsPlain(GGMLType type) => type is GGMLType.F32 or GGMLType.F16 or GGMLType.BF16 or GGMLType.F64 or GGMLType.I8 or GGMLType.I16 or GGMLType.I32 or GGMLType.I64;
 
     /// <summary>Async-load region cache, keyed by absolute byte offset. <see cref="HydrateNonQuantizedAsync"/>
     /// pre-reads every non-quantized tensor's data region into this so the SYNCHRONOUS <see cref="SourceBytes"/>
@@ -89,12 +112,12 @@ public class GGUFModel
         foreach (var t in Tensors)
         {
             ct.ThrowIfCancellationRequested();
-            if (IsQuantized(t.Type)) continue;            // streamed to GPU; never read by the sync dequant path
+            if (!IsPlain(t.Type)) continue;               // quantized: streamed to GPU; never read by the sync dequant path
             long off = GetTensorDataOffset(t);
             if (_regionCache.ContainsKey(off)) continue;  // tied/aliased tensors can share a data offset
-            long count = 1; foreach (var d in t.Dimensions) count *= d;
-            int byteSize = (int)GGMLTypes.TypeSize(t.Type, (int)count);
-            if (byteSize <= 0) continue;
+            long size = GGMLTypes.TypeSize(t.Type, GetTensorElementCount(t));
+            if (size <= 0 || size > int.MaxValue) continue;          // larger than an array: it streams
+            int byteSize = (int)size;
             var (buf, _) = await SourceBytesAsync(off, byteSize).ConfigureAwait(false);
             _regionCache[off] = buf;
             _hydBytes += byteSize; _hydCount++;
@@ -240,6 +263,23 @@ public class GGUFModel
 
     /// <summary>Number of transformer layers.</summary>
     public long BlockCount => GetMetadataInt($"{Architecture}.block_count", 0);
+
+    /// <summary>A number of layers as the builders of graphs and caches take it. A graph of thousands of layers takes far more memory than a file that only claims them; the deepest models have about a hundred.</summary>
+    internal static int LayersOf(long claimed) => claimed is >= 0 and <= 1024 ? (int)claimed : throw new InvalidDataException($"GGUF: {claimed} layers");
+
+    private Tuple<GGUFTensorInfo[], Dictionary<string, GGUFTensorInfo>>? _byName;
+
+    /// <summary>The tensor of this name, or null. The builders ask thousands of times, so the names are in a table.</summary>
+    public GGUFTensorInfo? FindTensor(string name)
+    {
+        var table = _byName;
+        if (table == null || !ReferenceEquals(table.Item1, Tensors))
+        {
+            var names = new Dictionary<string, GGUFTensorInfo>(Tensors.Length); foreach (var t in Tensors) names.TryAdd(t.Name, t);
+            _byName = table = Tuple.Create(Tensors, names);
+        }
+        return table.Item2.GetValueOrDefault(name);
+    }
 
     /// <summary>Number of attention heads.</summary>
     public long AttentionHeadCount => GetMetadataInt($"{Architecture}.attention.head_count", 0);
@@ -445,8 +485,8 @@ public class GGUFModel
     private float[] ReadF32(long offset, long count)
     {
         var result = new float[count];
-        var (bytes, b) = SourceBytes(offset, (int)count * 4);
-        Buffer.BlockCopy(bytes, b, result, 0, (int)count * 4);
+        var (bytes, b) = SourceBytes(offset, checked((int)(count * 4)));
+        Buffer.BlockCopy(bytes, b, result, 0, checked((int)(count * 4)));
         return result;
     }
 
@@ -644,7 +684,7 @@ public class GGUFModel
     private float[] ReadF16(long offset, long count)
     {
         var result = new float[count];
-        var (bytes, b) = SourceBytes(offset, (int)count * 2);
+        var (bytes, b) = SourceBytes(offset, checked((int)(count * 2)));
         for (long i = 0; i < count; i++)
         {
             int pos = b + (int)(i * 2);
@@ -662,7 +702,7 @@ public class GGUFModel
     private float[] ReadBF16(long offset, long count)
     {
         var result = new float[count];
-        var (bytes, b) = SourceBytes(offset, (int)count * 2);
+        var (bytes, b) = SourceBytes(offset, checked((int)(count * 2)));
         for (long i = 0; i < count; i++)
         {
             int pos = b + (int)(i * 2);
