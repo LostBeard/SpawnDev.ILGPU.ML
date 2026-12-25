@@ -61,7 +61,7 @@ public static class GgufModelSource
 
     /// <summary>
     /// <see cref="GetNeedsAsync"/> held against this browser and <paramref name="accelerator"/>: what is stored already, the room there is, and what speaks against it, in words, before anything is downloaded.
-    /// Not covered: how much device memory is free. WebGPU does not say, and it is measured when the model is loaded (<see cref="DeviceRoom"/>).
+    /// Not covered: how much device memory is free. WebGPU does not say, and it is measured when the model is loaded (<see cref="DeviceRoom"/>). Only of an iPhone and an iPad it is known how much a page gets at most (<see cref="BrowserModelFit.TooLarge"/>).
     /// </summary>
     public static async Task<BrowserModelFit> GetFitAsync(this HubModelSource source, string repoId, string filePath, global::ILGPU.Runtime.Accelerator? accelerator = null, int contextTokens = 4096, CancellationToken cancellationToken = default)
     {
@@ -71,7 +71,7 @@ public static class GgufModelSource
         var (bytes, complete) = await source.GetStoredAsync(repoId, filePath, cancellationToken).ConfigureAwait(false);
         // The estimate comes after the look into the storage, on purpose: a Firefox that has stored nothing names exactly 10 GiB, the number Chrome always names, and would count as "does not say". Once the storage's folder was asked for,
         // 491,520 bytes are used there (measured in Firefox 157), and the number is a limit.
-        return BrowserModelFit.Of(needs, bytes, complete, await source.GetStorageEstimateAsync().ConfigureAwait(false), accelerator?.AcceleratorType);
+        return BrowserModelFit.Of(needs, bytes, complete, await source.GetStorageEstimateAsync().ConfigureAwait(false), accelerator?.AcceleratorType, WebKitDevices.Here(accelerator?.MaxBufferLengthInBytes));
     }
 
     /// <summary>Removes a model from this browser's storage: all its files, and what an unfinished download left. Close the model first. Returns the bytes that were stored.</summary>

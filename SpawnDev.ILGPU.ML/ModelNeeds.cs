@@ -61,18 +61,23 @@ public sealed record BrowserModelFit(ModelNeeds Needs, long StoredBytes, bool St
     internal const long WasmBytes = 4L << 30;
 
     /// <summary>The model does not fit into the room this browser gives now: <see cref="HubModelSource.KeepStoredAsync"/> may get more (Firefox), then ask again.</summary>
-    public bool NeedsRoom => RoomBytes is long room && room < ToDownload;
+    public bool NeedsRoom => !TooLarge && RoomBytes is long room && room < ToDownload;
+
+    /// <summary>The model needs more memory than a page gets on this device: no room in the storage changes that.</summary>
+    public bool TooLarge { get; init; }
 
     /// <summary>What is still to be downloaded.</summary>
     public long ToDownload => Stored ? 0 : Math.Max(0, Needs.FileBytes - StoredBytes);
 
-    internal static BrowserModelFit Of(ModelNeeds needs, long storedBytes, bool stored, BrowserStorageEstimate? storage, AcceleratorType? backend)
+    internal static BrowserModelFit Of(ModelNeeds needs, long storedBytes, bool stored, BrowserStorageEstimate? storage, AcceleratorType? backend, WebKitDevice device = WebKitDevice.None)
     {
         long? room = storage?.Headroom;
         if (room is >= BrowserStorageEstimate.ReportedWindowBytes and < BrowserStorageEstimate.ReportedWindowBytes + (1L << 30)) room = null;      // Chrome's window, with some play: a visitor must not be turned away for a few bytes
         var fit = new BrowserModelFit(needs, storedBytes, stored, room, null);
         if (backend is AcceleratorType.Wasm or AcceleratorType.WebGL && needs.LeastDeviceBytes > WasmBytes)
-            return fit with { Problem = $"This browser offers no WebGPU here. Without it a model has to fit into 4 GB, and this one needs at least {Gb(needs.LeastDeviceBytes)}." };
+            return fit with { TooLarge = true, Problem = $"This browser offers no WebGPU here. Without it a model has to fit into 4 GB, and this one needs at least {Gb(needs.LeastDeviceBytes)}." };
+        if (needs.LeastDeviceBytes > WebKitDevices.Most(device))
+            return fit with { TooLarge = true, Problem = $"{(device == WebKitDevice.Phone ? "An iPhone" : "This iPad")} gives a page about {(device == WebKitDevice.Tablet ? "3" : "2")} GB of graphics memory at most, and this model needs at least {Gb(needs.LeastDeviceBytes)}. It runs in a browser on a computer." };
         if (fit.NeedsRoom)
             return fit with { Problem = $"This browser has room for {Gb(fit.RoomBytes!.Value)} more, and {Gb(fit.ToDownload)} are still to be downloaded." };
         return fit;

@@ -408,6 +408,14 @@ Safari on real devices, the live page of 34a1bac5: a chat with Gemma 3 270M on a
 - WebKit ends an active page at 8 GB on a Mac with up to 16 GB of RAM and counts its WebGPU buffers (Tuvok, from the source). A second load in one tab was lost now and then with 2,600 and 3,000, never with 2,000: hence 5,504 MB.
 - When Safari takes the card away it says nothing: no device-lost event, calls fail or wait, `requestAdapter()` gives null until the page is loaded anew. AI Chat asks for an adapter after an error, says so, and goes on after a reload with the conversation (8ce99d0d, 41f334cb).
 
+### The full Qwen4 in Safari after the cure, and on iPhone and iPad (2026-12-24)
+- **Mac, live fbc10690, as a visitor, nothing tricked: 2 of 2 visits right** (two Macs, Safari 27, 8 cores): short question 10.7 and 7.9 s, 14,080 characters 99.5 and 93.1 s, second load in the tab, removal with one click. 1,570 experts, at most 5,112 of 5,504 MB on the card.
+- **How much a page gets** (128 MB of noise more at a time until the page is gone): iPhone 17 1,152 MB, iPhone 14 1,792, iPad 10th generation 1,920, iPad Air 5 / Air 13 of 2025 / Pro 13 of 2025 4,224, iPad Pro 11 of 2022 4,480. Zeros are no measure: an iPhone 14 "held" 6,784 MB of them.
+- **iPhone: never.** The model needs 3,589 MB at least. As a visitor an iPhone 17 downloaded 27.7 GB in 20 minutes, then the page was gone.
+- **iPad Pro 13 of 2025: a short question yes, a conversation no.** With 500 MB of experts it answered after 17 s (3,065 MB on the card), and the page was gone in the prompt of 14,000 characters at 3,439; with 1,000 MB in the warm-up at 3,473 and 3,476, first load or second.
+- An iPad says that it is a Mac: `navigator.maxTouchPoints` tells them apart. Which iPad: `maxBufferSize` is 682 MB on the small one, 1,024 on the others.
+- So the page says it BEFORE the download and offers none (`WebKitDevices.Most`, `BrowserModelFit.TooLarge`): by the numbers, so a model that needs less is not turned away.
+
 ### A page that is left keeps its model on the card (2026-12-24, branch lore/let-go)
 
 Browsers keep a page for the back button, with its graphics device and all that is on it. MEASURED in Chrome on the RTX 2060 with the live AI Chat page and Qwen2.5 0.5B (`tools/drive-ai-chat-memory.js`, MB on the card above the empty page):
