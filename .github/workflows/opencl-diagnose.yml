@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   diagnose:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     defaults: { run: { shell: bash } }
     env:
@@ -27,7 +27,9 @@ jobs:
         curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB | gpg --dearmor | sudo tee /usr/share/keyrings/oneapi.gpg > /dev/null
         echo "deb [signed-by=/usr/share/keyrings/oneapi.gpg] https://apt.repos.intel.com/oneapi all main" | sudo tee /etc/apt/sources.list.d/oneAPI.list > /dev/null
         sudo apt-get update -q > /dev/null
-        sudo apt-get install -y -q pocl-opencl-icd ocl-icd-opencl-dev clinfo oclgrind > /dev/null
+        sudo apt-get install -y -q pocl-opencl-icd ocl-icd-opencl-dev clinfo > /dev/null
+        sudo apt-get install -y -q oclgrind > /dev/null || echo "NO OCLGRIND"
+        lsb_release -ds; dpkg -l | grep -E "pocl|oclgrind|intel-oneapi.*opencl" | awk '{print $2, $3}'
         sudo apt-get install -y -q intel-oneapi-runtime-opencl > /dev/null || sudo apt-get install -y -q intel-oneapi-compiler-dpcpp-cpp-runtime > /dev/null || echo "no Intel runtime"
         ls -l /etc/OpenCL/vendors; head -n 3 /etc/OpenCL/vendors/*
         clinfo -l
