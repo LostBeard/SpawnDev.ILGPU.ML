@@ -323,6 +323,13 @@ submits nothing while somebody waits, then it is 1 ms. What that is worth, measu
 
 Chrome's better run had more memory for experts, so it says nothing about the library.
 
+**ILGPU 5.4.97 as released, with its own stoppable plans (12-25), beside 5.4.96 with the script.** Chrome 159, RTX 2060, greedy, the pool fixed at 6,700 MB (`experts=6700`), in turn, ms a token in the first and the second answer: before 127.0 and 109.5,
+after 127.4 and 109.4, 127.6 and 109.6. The four first answers are the same to the letter, and so are the four second ones; 1,134 stops in 149 steps each time.
+
+**Chrome's store of built programs is small.** Building the stoppable programs took 0.1 s before and 1.3 s after, in every run. That was the browser profile: it held the programs of both versions, and Chrome kept no more. With a store of its own each version takes
+1.3 s on the first load and 0.07 to 0.09 s on the next ones, and the whole recording 6.5 s in both. So a comparison of two versions needs a store for each (`Default/DawnWebGPUCache` in the profile). What it means for visitors after a new version has changed
+the kernels is not measured: they could build some programs anew at each load, about a second in the background.
+
 **Is it right there?** Its answers part from Chrome's after 514 and 124 characters, so (Tuvok's question) a wrong kernel had to be ruled out. All on the RTX 2060:
 
 | | Chrome | Firefox |
