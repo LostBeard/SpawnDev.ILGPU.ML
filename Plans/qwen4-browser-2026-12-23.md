@@ -120,9 +120,9 @@ Split with Tuvok: he builds the table of slots, the router on the card and the e
 
 - Indirect dispatches are out: Chrome checks each with work of its own. 1,200 dispatches in 40 blocks, RTX 2060, from the first command to the answer (`tools/browser-probes/stop_probe.js`): direct 6.5 ms, indirect 44.6 (Tuvok's
   warning), direct with a check at each program's start 6.2 to 7.6. With real work behind them: 15.7 without and 16.5 with the check. A stopped step: 6.3, of which 2.7 are the question itself.
-- `tools/browser-probes/stoppable_plan.js`, for ILGPU's webgpuDispatchPlan.js: behind the first router each program is replaced by its twin with `if (stop) return` in front, the flag in a bind group of its own as a uniform
+- `WebGPUStoppablePlan` of SpawnDev.ILGPU 5.4.97 (until then `tools/browser-probes/stoppable_plan.js` here, loaded beside ILGPU's webgpuDispatchPlan.js): behind the first router each program is replaced by its twin with `if (stop) return` in front, the flag in a bind group of its own as a uniform
   buffer (no kernel comes nearer to the limit of storage buffers); copies and clears, which cannot stop, become small programs with the same check. The step goes on from the router that stopped it.
-- Test (`stoppable_plan_test.js`): 36 random steps with 126 stops, programs, copies, clears and patched copies: every byte as in a step that ran straight through. Fails when the check is missing in the copies or in the programs, or
+- Test (`stoppable_plan_test.js`, in ILGPU `BackendTestBase.StoppablePlan.cs` now): 36 random steps with 126 stops, programs, copies, clears and patched copies: every byte as in a step that ran straight through. Fails when the check is missing in the copies or in the programs, or
   when a patched offset does not reach the copy.
 - With real kernels (`WebGPUDecodeCapture_StopsAndGoesOn_MatchesRunning`: a tiny Qwen3.5 and a tiny LFM2, points of the test's own that stop every replay 3 to 5 times): difference 0 to running every step, 126 and 77 stops;
   without the check in the kernels 1,510 at a largest logit of 14,800.
@@ -144,7 +144,7 @@ card (7.2 GB), 35 to 46 ms a token (median of each text; UD-Q4_K_XL 57 to 64), 1
 ## THE FULL MODEL RUNS IN CHROME (Lore and Tuvok, 2026-12-23, 17:12)
 
 UD-Q2_K_XL (35B, 40 blocks, 27.7 GB) on the AI Chat page: RTX 2060 12 GB, i7-4770, 32 GB of RAM, SATA SSD, Chrome 159, ILGPU 5.4.96-local.7. Tuvok's pool in parts, experts from the file and router on the device (51602fe6); the
-recorded step that stops and goes on (`WebGPUDecodeCapture`, `StoppableReplay`), branch lore/recorded-experts. Pool 6,500 MB: 5,256 of 10,240 experts in four buffers.
+recorded step that stops and goes on (`WebGPUDecodeCapture`), branch lore/recorded-experts. Pool 6,500 MB: 5,256 of 10,240 experts in four buffers.
 
 | | |
 |---|---|

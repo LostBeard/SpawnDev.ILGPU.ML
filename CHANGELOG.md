@@ -4,7 +4,7 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
-Needs SpawnDev.ILGPU 5.4.96 (local arrays of more than 32 elements).
+Needs SpawnDev.ILGPU 5.4.97 (recorded WebGPU steps that stop on the device and go on, `WebGPUStoppablePlan`; local arrays of more than 32 elements since 5.4.96).
 
 **Changes in the API**
 
