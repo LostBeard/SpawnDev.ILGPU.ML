@@ -161,6 +161,12 @@ Needs SpawnDev.ILGPU 5.4.97 (recorded WebGPU steps that stop on the device and g
 - The WebGPU, CUDA and session captures refuse graphs whose launches depend on data read back during the run (mixture-of-experts routing by the host); such a capture ended the CUDA process.
 - `OpfsModelCache` keeps an entry whose files another tab holds open, instead of losing track of it.
 
+**Models over WebTorrent: SpawnDev.ILGPU.ML.WebTorrent 1.0.12 on SpawnDev.WebTorrent 4.2.28** (from 4.2.26)
+
+- v2 and hybrid torrents get the hashes that other clients compute, so a torrent made with this version has another info hash than one made of the same files before. Torrents that are already in use go on working.
+- Safari no longer keeps a hidden copy of every stored file, which could fill the visitor's disk, and stores torrents of several files rightly.
+- An interrupted download goes on where it was. Magnet links that have only a v2 hash work.
+
 **Tests**: comparisons fail on NaN and on short outputs. The xUnit project is gone; what only it covered runs on every backend with the other tests.
 
 **Training on drivers that do not clear new memory**
