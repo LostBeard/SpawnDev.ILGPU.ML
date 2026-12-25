@@ -32,8 +32,16 @@ jobs:
         lsb_release -ds; dpkg -l | grep -E "pocl|oclgrind|intel-oneapi.*opencl" | awk '{print $2, $3}'
         sudo apt-get install -y -q intel-oneapi-runtime-opencl > /dev/null || sudo apt-get install -y -q intel-oneapi-compiler-dpcpp-cpp-runtime > /dev/null || echo "no Intel runtime"
         ls -l /etc/OpenCL/vendors; head -n 3 /etc/OpenCL/vendors/*
-        clinfo -l
+        clinfo -l; echo
+        ls -l /usr/lib/x86_64-linux-gnu/libOpenCL* /opt/intel/oneapi/redist/lib/libOpenCL* 2>/dev/null; ldconfig -p | grep -i opencl
+        [ -e /usr/lib/x86_64-linux-gnu/libOpenCL.so ] || { echo "libOpenCL.so was missing"; sudo ln -s libOpenCL.so.1 /usr/lib/x86_64-linux-gnu/libOpenCL.so; }
         dotnet build SpawnDev.ILGPU.ML.DemoConsole -c Release --nologo -v q -clp:ErrorsOnly
+    - name: Does ILGPU see a device
+      run: |
+        LD_DEBUG=libs dotnet $EXE OpenCLTests.Training_Zero_ClearsBuffer > /tmp/o.txt 2>&1 || true
+        grep -a "^TEST: " /tmp/o.txt | cut -c1-500
+        grep -a -i "opencl\|pocl\|intelocl" /tmp/o.txt | grep -a -v "^TEST: " | grep -a -i "find library\|trying file\|error\|cannot\|calling init" | cut -c1-200 | head -30
+        ! grep -a -q "No OpenCL devices" /tmp/o.txt
     - name: Every implementation
       run: |
         python3 -m http.server 8123 --directory SpawnDev.ILGPU.ML.Demo/wwwroot > /dev/null 2>&1 &
