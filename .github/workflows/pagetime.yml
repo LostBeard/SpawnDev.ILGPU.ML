@@ -1,0 +1,31 @@
+name: Time per token of the text page on Wasm (temporary)
+on:
+  push:
+    branches: [tuvok/pastpage]
+permissions:
+  contents: read
+jobs:
+  time:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        which: [{ name: old, ref: 0256f450988e6853bd621b9a3590c68083233f91 }, { name: new, ref: abe33326e1a60ecdc175ed1a01262e2bd77dccaa }]
+    name: ${{ matrix.os }} ${{ matrix.which.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    defaults: { run: { shell: bash } }
+    steps:
+    - uses: actions/checkout@v5
+      with: { fetch-depth: 3 }
+    - uses: actions/setup-dotnet@v5
+      with: { dotnet-version: 10.0.x }
+    - run: |
+        cp pagetime/time_page.py ../time_page.py
+        git fetch -q --depth 1 origin ${{ matrix.which.ref }}; git checkout -q ${{ matrix.which.ref }}; git log -1 --oneline
+        echo '{"sdk":{"version":"10.0.100","rollForward":"latestFeature"}}' > global.json
+        dotnet workload install wasm-tools > /dev/null
+        dotnet publish SpawnDev.ILGPU.ML.Demo -c Release -o out --nologo -v q -clp:ErrorsOnly; pip install playwright > /dev/null
+    - run: |
+        if [ "$RUNNER_OS" = Linux ]; then timeout -k 20 50m xvfb-run -a -s "-screen 0 1280x1400x24" python3 ../time_page.py out/wwwroot ${{ matrix.which.name }} 2>&1 | cut -c1-500
+        else python ../time_page.py out/wwwroot ${{ matrix.which.name }} 2>&1 | cut -c1-500; fi
