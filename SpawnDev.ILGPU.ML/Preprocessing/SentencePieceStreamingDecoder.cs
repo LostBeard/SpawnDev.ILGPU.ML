@@ -20,9 +20,9 @@ public sealed class SentencePieceStreamingDecoder
     internal SentencePieceStreamingDecoder(SentencePieceTokenizer tokenizer, bool continuation)
     {
         _tok = tokenizer;
-        // Byte-level BPE encodes spaces explicitly (Ġ), so there is no SentencePiece leading-space marker to trim; a continuation keeps it (the space
-        // between the text already shown and this stream)
-        _trimmedLeadingSpace = tokenizer.ByteLevelBpe || continuation;
+        // Only where encoding puts a space marker before the text there is one to trim (not byte-level BPE, which writes spaces as Ġ, and not Gemma); a
+        // continuation keeps it (the space between the text already shown and this stream)
+        _trimmedLeadingSpace = !tokenizer.MarksTheStart || continuation;
     }
 
     /// <summary>

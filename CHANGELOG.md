@@ -28,6 +28,9 @@ Needs SpawnDev.ILGPU 5.4.97 (recorded WebGPU steps that stop on the device and g
 
 - **GGUF tokenizer: text is split into the pre-tokenizer's words before merging**, as llama.cpp does (66 pre-tokenizer names; an unknown one is refused). Every model with a GPT-2 style vocabulary (Qwen, Llama 3,
   SmolLM, ...) got wrong tokens for indentation, runs of spaces, digits and line ends. 1,575 of 1,575 texts equal llama.cpp's now, and it is far faster (40 documents: 7.7 s -> 0.3 s).
+- **Tokens of Gemma 4 and Gemma 3.** Gemma 4's file gives every piece the same score, its order stands only in a list of 514,906 merges, and that list was ignored: 3 to 6 % of the pieces were wrong in documents and code
+  (`Tensors`, `InferenceSession`), while short plain sentences came out right. Gemma 3's runs of spaces were never found, so indented code was split wrongly. Both give llama.cpp's ids now, which are also those of Hugging Face's
+  tokenizers and of sentencepiece. Decoding with these vocabularies keeps the spaces a text begins with; one was lost.
 - **ONNX quantized operators give ONNX Runtime's integers.** `QuantizeLinear` cut int8 off at 0 and ignored `axis`, `QLinearConv` ran on the raw integers, `QLinearMatMul` did not round. They, and ONNX Runtime's own `QLinear*`
   operators, are rewritten at load into `DequantizeLinear`, the ordinary operator and `QuantizeLinear`, with scales per axis or block and int8, uint8, int16 and uint16.
 - `Gelu` honours `approximate = "tanh"` (it always computed the exact form), and the Gemma family uses it, as its configuration says. Gemma 3 270M: 160 of 160 tokens as PyTorch, log-probabilities within 0.001.

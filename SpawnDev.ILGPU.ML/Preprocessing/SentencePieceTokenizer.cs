@@ -2,7 +2,7 @@ namespace SpawnDev.ILGPU.ML.Preprocessing;
 
 /// <summary>
 /// SentencePiece BPE tokenizer for LLaMA/Mistral/Gemma models (and byte-level BPE for GPT-2-style vocabs).
-/// SentencePiece BPE (sentencepiece's bpe_model): spaces become U+2581 (▁), the text is split into characters (user-defined pieces kept whole and never
+/// SentencePiece BPE (sentencepiece's bpe_model; with a list of merges Gemma 4's vocabulary): spaces become U+2581 (▁), the text is split into characters (user-defined pieces kept whole and never
 /// merged), then the adjacent pair whose merged piece has the HIGHEST score (a normal or user-defined piece; the leftmost on ties) is merged, repeatedly,
 /// until no pair forms a piece; a symbol left without a piece becomes byte pieces &lt;0xHH&gt; (byte fallback) or the unknown id.
 /// MEASURED 2026-11-17 (SpawnGen, LTX-2's Gemma 3 prompt): the greedy longest match this replaced split "sways" as "▁sway" + "s" where SentencePiece
@@ -44,6 +44,9 @@ public class SentencePieceTokenizer : ITokenizer
     // which malforms the prompt for sensitive small models. See the byte-level Encode path.
     private readonly Dictionary<(string, string), int>? _bpeRanks;
     private readonly BpePreTokenizer? _pre;   // set with _bpeRanks
+    // Merges of a vocabulary that is not byte-level (Gemma 4: spaces as \u2581, no word split, its own list of merges). Its scores say nothing (-1000 for every piece), so the order is only here.
+    private readonly string[]? _merges;
+    private Dictionary<long, int>? _pairRanks;   // (left id << 32 | right id) -> rank, made from _merges with the first text
 
     /// <summary>True for byte-level BPE vocabs (GGUF <c>tokenizer.ggml.model == "gpt2"</c>: qwen2/3, llama3,
     /// most modern models). Such vocabs encode raw bytes as printable unicode via GPT-2's bytes↔unicode map
@@ -103,6 +106,7 @@ public class SentencePieceTokenizer : ITokenizer
     /// </summary>
     /// <param name="preTokenizer">Byte-level BPE with <paramref name="merges"/>: the word split, by its GGUF name (<c>tokenizer.ggml.pre</c>: "qwen2",
     /// "llama-bpe", "qwen4", ...). Null = llama.cpp's "default". A name that is not implemented throws <see cref="NotSupportedException"/>.</param>
+    /// <param name="merges">The pairs that may become one piece, "left right", the first ones first. Without them pieces are merged by score, as SentencePiece does it.</param>
     public SentencePieceTokenizer(string[] tokens, float[] scores, int[]? tokenTypes = null, bool byteLevelBpe = false,
         string[]? merges = null, string? preTokenizer = null)
     {
@@ -123,6 +127,7 @@ public class SentencePieceTokenizer : ITokenizer
                 _bpeRanks.TryAdd(pair, i);
             }
         }
+        else if (!byteLevelBpe && merges is { Length: > 0 }) _merges = merges;
         _tokenTypes = tokenTypes ?? new int[tokens.Length];
         _tokenToId = new Dictionary<string, int>(tokens.Length);
         for (int i = 0; i < tokens.Length; i++)
@@ -228,7 +233,7 @@ public class SentencePieceTokenizer : ITokenizer
         return result.ToArray();
     }
 
-    private Dictionary<char, string[]>? _userDefined;  // user-defined pieces by first char, longest first (kept whole, never merged)
+    private Dictionary<char, (string Text, int Id)[]>? _userDefined;  // user-defined pieces by first char, longest first (kept whole, never merged)
 
     private bool Mergeable(int id)
     {
@@ -240,13 +245,13 @@ public class SentencePieceTokenizer : ITokenizer
     private int[] EncodeSentencePieceBpe(string s)
     {
         if (s.Length == 0) return Array.Empty<int>();
-        var start = new List<int>(s.Length); var len = new List<int>(s.Length); var frozen = new List<bool>(s.Length);
+        var vocabulary = _tokenToId.GetAlternateLookup<ReadOnlySpan<char>>(); var ranks = PairRanks();
+        var start = new List<int>(s.Length); var len = new List<int>(s.Length); var frozen = new List<bool>(s.Length); var ids = new List<int>(s.Length);     // ids: of a user-defined piece, and with merges of every symbol (-1: none)
         for (int pos = 0; pos < s.Length;)
         {
-            int ud = UserDefinedAt(s, pos)?.Length ?? 0;
-            if (ud > 0) { start.Add(pos); len.Add(ud); frozen.Add(true); pos += ud; continue; }
+            if (UserDefinedAt(s, pos) is { } own) { start.Add(pos); len.Add(own.Text.Length); frozen.Add(true); ids.Add(own.Id); pos += own.Text.Length; continue; }
             int cl = char.IsHighSurrogate(s[pos]) && pos + 1 < s.Length && char.IsLowSurrogate(s[pos + 1]) ? 2 : 1;
-            start.Add(pos); len.Add(cl); frozen.Add(false); pos += cl;
+            start.Add(pos); len.Add(cl); frozen.Add(false); ids.Add(ranks != null && vocabulary.TryGetValue(s.AsSpan(pos, cl), out int single) ? single : -1); pos += cl;
         }
         int n = start.Count;
         var prev = new int[n]; var next = new int[n];
@@ -256,7 +261,8 @@ public class SentencePieceTokenizer : ITokenizer
         {
             if (l < 0 || r < 0 || frozen[l] || frozen[r]) return;
             int size = len[l] + len[r];
-            if (_tokenToId.TryGetValue(s.Substring(start[l], size), out int id) && Mergeable(id))
+            if (ranks != null) { if (ids[l] >= 0 && ids[r] >= 0 && ranks.TryGetValue(Pair(ids[l], ids[r]), out int rank)) queue.Enqueue((l, r, size), (-rank, l)); return; }
+            if (vocabulary.TryGetValue(s.AsSpan(start[l], size), out int id) && Mergeable(id))
                 queue.Enqueue((l, r, size), (id < _scores.Length ? _scores[id] : 0f, l));
         }
         for (int i = 0; i + 1 < n; i++) TryAdd(i, i + 1);
@@ -264,13 +270,14 @@ public class SentencePieceTokenizer : ITokenizer
         {
             var (l, r, size) = top;
             if (len[l] == 0 || len[r] == 0 || next[l] != r || len[l] + len[r] != size) continue;   // stale: a neighbour changed since it was queued
-            len[l] = size; len[r] = 0;
+            len[l] = size; len[r] = 0; if (ranks != null) ids[l] = vocabulary.TryGetValue(s.AsSpan(start[l], size), out int merged) ? merged : -1;
             next[l] = next[r]; if (next[r] >= 0) prev[next[r]] = l;
             TryAdd(prev[l], l); TryAdd(l, next[l]);
         }
         var result = new List<int>(n);
         for (int i = 0; i >= 0; i = next[i])
         {
+            if (frozen[i]) { result.Add(ids[i]); continue; }
             string piece = s.Substring(start[i], len[i]);
             if (_tokenToId.TryGetValue(piece, out int id) && (id >= _tokenTypes.Length || _tokenTypes[id] != TypeUnused)) { result.Add(id); continue; }
             foreach (byte b in System.Text.Encoding.UTF8.GetBytes(piece))
@@ -280,6 +287,21 @@ public class SentencePieceTokenizer : ITokenizer
             }
         }
         return result.ToArray();
+    }
+
+    private static long Pair(int left, int right) => (long)left << 32 | (uint)right;
+
+    /// <summary>The merges by the ids of their two parts: Gemma 4 has 514,906 of them, and as pairs of strings they would take several times the memory. Null: this vocabulary merges by score.</summary>
+    private Dictionary<long, int>? PairRanks()
+    {
+        if (_merges == null || _pairRanks != null) return _pairRanks;
+        var vocabulary = _tokenToId.GetAlternateLookup<ReadOnlySpan<char>>(); var ranks = new Dictionary<long, int>(_merges.Length);
+        for (int i = 0; i < _merges.Length; i++)
+        {
+            var merge = _merges[i].AsSpan(); int gap = merge.IndexOf(' ');
+            if (gap > 0 && gap < merge.Length - 1 && vocabulary.TryGetValue(merge[..gap], out int left) && vocabulary.TryGetValue(merge[(gap + 1)..], out int right)) ranks.TryAdd(Pair(left, right), i);
+        }
+        return _pairRanks = ranks;
     }
 
     /// <summary>
@@ -392,11 +414,10 @@ public class SentencePieceTokenizer : ITokenizer
         int from = 0;
         for (int pos = 0; pos < text.Length;)
         {
-            string? piece = UserDefinedAt(text, pos);
-            if (piece == null) { pos++; continue; }
+            if (UserDefinedAt(text, pos) is not { } piece) { pos++; continue; }
             EncodeWords(text[from..pos], result);
-            result.Add(_tokenToId[piece]);
-            pos += piece.Length; from = pos;
+            result.Add(piece.Id);
+            pos += piece.Text.Length; from = pos;
         }
         EncodeWords(from == 0 ? text : text[from..], result);
     }
@@ -419,13 +440,17 @@ public class SentencePieceTokenizer : ITokenizer
         return string.Create(raw.Length, raw, (chars, bytes) => { for (int i = 0; i < chars.Length; i++) chars[i] = Gpt2ByteToChar[bytes[i]]; });
     }
 
-    private string? UserDefinedAt(string s, int pos)
+    /// <summary>
+    /// The user-defined piece that begins here, or null. The text of a SentencePiece vocabulary already has \u2581 for its spaces, and a GGUF file writes the spaces of user-defined pieces as spaces (Gemma 3: runs of 2 to 31 of them):
+    /// until 2026-12-25 those were never found, and "Hello  world" became Hello, \u2581, \u2581world.
+    /// </summary>
+    private (string Text, int Id)? UserDefinedAt(string s, int pos)
     {
         _userDefined ??= Enumerable.Range(0, _vocab.Length).Where(i => i < _tokenTypes.Length && _tokenTypes[i] == TypeUserDefined && _vocab[i].Length > 0)
-            .Select(i => _vocab[i]).GroupBy(v => v[0]).ToDictionary(g => g.Key, g => g.OrderByDescending(v => v.Length).ToArray());
+            .Select(i => (Text: _byteLevelBpe ? _vocab[i] : _vocab[i].Replace(' ', '\u2581'), Id: i)).GroupBy(v => v.Text[0]).ToDictionary(g => g.Key, g => g.OrderByDescending(v => v.Text.Length).ToArray());
         if (_userDefined.TryGetValue(s[pos], out var candidates))
             foreach (var u in candidates)
-                if (u.Length <= s.Length - pos && string.CompareOrdinal(s, pos, u, 0, u.Length) == 0) return u;
+                if (u.Text.Length <= s.Length - pos && string.CompareOrdinal(s, pos, u.Text, 0, u.Text.Length) == 0) return u;
         return null;
     }
 
@@ -483,9 +508,15 @@ public class SentencePieceTokenizer : ITokenizer
         var bytes = new List<byte>();
         foreach (int id in tokenIds) bytes.AddRange(TokenToBytes(id));
         string result = System.Text.Encoding.UTF8.GetString(bytes.ToArray());
-        if (!continuation && !_byteLevelBpe && result.StartsWith(' ')) result = result[1..];
+        if (!continuation && MarksTheStart && result.StartsWith(' ')) result = result[1..];
         return result;
     }
+
+    /// <summary>
+    /// Encoding put a space marker before the text, or took the text's own leading spaces away: then the first space of decoded text is not the text's. Gemma does neither (add_space_prefix false), and there it stays: until 2026-12-25
+    /// "  indented" came back with one space less.
+    /// </summary>
+    internal bool MarksTheStart => !_byteLevelBpe && (AddSpacePrefix || RemoveExtraWhitespaces);
 
     /// <summary>
     /// Tags inside a reply that its reader needs: where the reasoning ends, where a tool call is. Most vocabularies hold them as user-defined
@@ -567,7 +598,8 @@ public class SentencePieceTokenizer : ITokenizer
         bool byteLevelBpe = model.GetMetadataString("tokenizer.ggml.model") == "gpt2";
         // Byte-level BPE vocabs carry the rank-ordered merge list — required to tokenize the way the model was
         // trained (greedy longest-match diverges on multi-token words and breaks sensitive models).
-        var merges = byteLevelBpe ? model.GetMetadataStringArray("tokenizer.ggml.merges") : null;
+        // Gemma 4's vocabulary is not byte-level, but it has such a list too, and its scores are all the same: until 2026-12-25 its pieces were merged from left to right, 3 to 6 % of them wrongly in documents and code.
+        var merges = byteLevelBpe || model.GetMetadataString("tokenizer.ggml.model") == "gemma4" ? model.GetMetadataStringArray("tokenizer.ggml.merges") : null;
         var tok = new SentencePieceTokenizer(tokens, scores, tokenTypes, byteLevelBpe, merges, model.GetMetadataString("tokenizer.ggml.pre"));
         // the GGUF's own special ids win over the guesses by name (llama 3.1: eos = <|eot_id|>, not <|end_of_text|>; gemma: bos 2, eos 1)
         int Special(string key, int current) =>

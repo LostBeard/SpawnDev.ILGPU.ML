@@ -20,7 +20,7 @@ The number is how many of the 100 most downloaded repositories have the kind.
 |---|---|---|
 | qwen35 (Qwen3.5, Qwen3.8 27B, 9B) | 28 | 0.8B checked, with pictures. Larger ones not tried: the 9B at Q4_K_M on a 12 GB card is the next to check. |
 | qwen4exp (Qwen4 35B-A3B) | 20 | checked, on master, not in 5.8.85 |
-| gemma4 | 7 | 12B, E2B and E4B checked (E2B and E4B on master, not in 5.8.85). The 26B-A4B and the 31B not tried; the 26B-A4B is a mixture of experts, which this kind has no path for that was ever tested. |
+| gemma4 | 7 | 12B, E2B and E4B checked (E2B and E4B on master, not in 5.8.85). In 5.8.85 3 to 6 % of the tokens of documents and code are wrong (the list of merges was ignored), fixed on master. The 26B-A4B and the 31B not tried; the 26B-A4B is a mixture of experts, which this kind has no path for that was ever tested. |
 | qwen35moe (Qwen3.6 35B-A3B) | 6 | not tried. qwen35's blocks and the routed experts both exist; what the file adds is to be read from llama.cpp first. |
 | muse-glimmer | 3 | not known to the library |
 | inkling2_loop | 2 | not known to the library |
@@ -31,7 +31,7 @@ The number is how many of the 100 most downloaded repositories have the kind.
 | lfm2moe | 1 | not tried |
 | deepseek41, hunyuan-dense, k2-horizon, nemochonk | 1 each | not known to the library |
 | lfm2 | - | 1.2B checked |
-| gemma3 | - | 270M checked, larger ones not tried |
+| gemma3 | - | 270M checked, larger ones not tried. Runs of spaces were tokenized wrongly in 5.8.85, fixed on master. |
 | gpt-oss | - | 20B checked, on master (5.8.85 leaves out the attention sinks of llama.cpp's files) |
 | mistral, mistral3, gemma, gemma2, gemma3n, granite, granitemoe, llama4, phi | - | named in the graph builder, no real file on record. Until one is checked they count as not tried. |
 

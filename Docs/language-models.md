@@ -89,7 +89,7 @@ string answer = await chat.GenerateAsync(new[] { ("user", "What is on this pictu
 
 ## Checked against
 
-The tokenizer against llama.cpp (1,575 of 1,575 texts). Gemma 3 270M against PyTorch (160 of 160 tokens). gpt-oss against llama.cpp (249 of 250 tokens). Qwen4 against a numpy implementation of the whole model, the vision tower
+The tokenizer against llama.cpp (1,575 of 1,575 texts with GPT-2 style vocabularies, 130 of 130 with Gemma 3's and Gemma 4's). Gemma 3 270M against PyTorch (160 of 160 tokens). gpt-oss against llama.cpp (249 of 250 tokens). Qwen4 against a numpy implementation of the whole model, the vision tower
 too. Qwen3.5-0.8B with pictures against llama.cpp on the same weights. The figures and how they were taken: [CHANGELOG](../CHANGELOG.md), [the Qwen4 vision plan](../Plans/qwen4-vision-2026-12-22.md), [drafts](../Plans/qwen4-mtp-2026-12-22.md),
 [experts](../Plans/qwen4exp-expert-residency-2026-12-21.md).
 
