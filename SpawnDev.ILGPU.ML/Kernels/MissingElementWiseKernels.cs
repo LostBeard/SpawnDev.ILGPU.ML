@@ -544,18 +544,19 @@ public class MissingElementWiseKernels : IDisposable
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
             int, int, int>(TopKSortGatherImpl);
 
-        long n = (long)rows * P;
-        if (n * 4 > int.MaxValue) throw new NotSupportedException($"TopK: {rows} rows x {P} padded length is too large");
-        if (_topKSortScratch == null || _topKSortScratch.Length < n * 4)
+        // four parts of one buffer, bound side by side: each begins on a multiple of 256 bytes (WebGPU)
+        long n = (long)rows * P, part = (n + 63) & ~63L;
+        if (part * 4 > int.MaxValue) throw new NotSupportedException($"TopK: {rows} rows x {P} padded length is too large");
+        if (_topKSortScratch == null || _topKSortScratch.Length < part * 4)
         {
             // Retired, not disposed: a dispatch still queued on WebGPU/Wasm may reference it (see the class notes).
             if (_topKSortScratch != null) _oldTopKIdxBufs.Add(_topKSortScratch);
-            _topKSortScratch = _accelerator.Allocate1D<float>(n * 4);
+            _topKSortScratch = _accelerator.Allocate1D<float>(part * 4);
         }
         int ni = (int)n;
         var sv = _topKSortScratch.View;
-        var aV = sv.SubView(0, ni); var aI = sv.SubView(ni, ni);
-        var bV = sv.SubView(2 * ni, ni); var bI = sv.SubView(3 * ni, ni);
+        var aV = sv.SubView(0, ni); var aI = sv.SubView(part, ni);
+        var bV = sv.SubView(2 * part, ni); var bI = sv.SubView(3 * part, ni);
         int lg = largest ? 1 : 0;
         _topKSortInitKernel(ni, input, aV, aI, axisLen, inner, P, lg);
         for (int kStage = 2; kStage <= P; kStage <<= 1)
