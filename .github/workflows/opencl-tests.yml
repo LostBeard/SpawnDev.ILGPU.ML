@@ -6,15 +6,13 @@ name: OpenCL tests
 #          with POCL_WORK_GROUP_METHOD=cbs. That method is no way out: large kernels do not get through its compiler, and others fail to link.
 #   intel  Intel's OpenCL driver for processors.
 # The tests run through PlaywrightMultiTest as everywhere; with only this lane it publishes no web app and starts no browser. Times mean nothing here, and
-# the groups leave out benchmarks that take over ten minutes on a processor. Start it by hand, or push to the branch tuvok/opencl-tests.
+# the groups leave out benchmarks that take over ten minutes on a processor. Start it by hand: gh workflow run opencl-tests.yml --ref <branch> [-f filter=Part,OfNames]
 on:
   workflow_dispatch:
     inputs:
       filter:
         description: parts of test names, separated by commas (PMT_FILTER); empty = every group
         default: ''
-  push:
-    branches: [tuvok/opencl-tests]
 
 permissions:
   contents: read
@@ -51,6 +49,7 @@ jobs:
     # PlaywrightMultiTest reads from the app's last build which lanes are the browser's
     - run: dotnet build SpawnDev.ILGPU.ML.Demo -c Release --nologo -v q -clp:ErrorsOnly
     - name: Tests
+      continue-on-error: true      # the next step judges: PoCL's known faults are no failure
       env:
         PMT_LANES: OpenCLTests
         PMT_FILTER: ${{ matrix.filter }}
