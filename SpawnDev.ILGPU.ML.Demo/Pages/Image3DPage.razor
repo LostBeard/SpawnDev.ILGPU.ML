@@ -346,7 +346,7 @@
         var builder = MLContext.Create();
         await builder.AllAcceleratorsAsync();
         _context = builder.ToContext();
-        _accelerator = await _context.CreatePreferredAcceleratorAsync();
+        _accelerator = Services.DemoBackend.Watch(await _context.CreatePreferredAcceleratorAsync());
         if (_accelerator == null || _accelerator.AcceleratorType != global::ILGPU.Runtime.AcceleratorType.WebGPU)
         {
             _error = "This demo needs WebGPU (Chrome or Edge on a desktop GPU).";

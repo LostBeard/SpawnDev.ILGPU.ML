@@ -625,7 +625,7 @@
             await builder.AllAcceleratorsAsync();
             _context = builder.ToContext();
         }
-        _accelerator = await _context.CreatePreferredAcceleratorAsync() ?? throw new InvalidOperationException("No GPU accelerator available (this page needs WebGPU).");
+        _accelerator = Services.DemoBackend.Watch(await _context.CreatePreferredAcceleratorAsync()) ?? throw new InvalidOperationException("No GPU accelerator available (this page needs WebGPU).");
     }
 
     private async Task GenerateVideo()

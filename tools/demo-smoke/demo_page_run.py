@@ -269,6 +269,7 @@ def status_js(page):
     fx: window.__fx ? window.__fx.byUrl : null, fxlog: window.__fx ? window.__fx.log.slice(-10) : null,
     text: %(text)s, bar: %(bar)s,
     downloads: (q('#active-downloads') || {}).innerText || '',
+    building: (q('#gpu-build') || {}).innerText || '',
     error: %(error)s, running: %(running)s, done: %(done)s, loading: %(loading)s, info: %(info)s, files });
 })()
 """ % page
@@ -410,7 +411,9 @@ async def session(args, page, log, state, clear_first, kill_after_gb):
                     # the page's own line must say it is loading while a file downloads (5.8.36 /video said "encoding the prompt" through the 6.4 GB
                     # umT5 download and "decoding the video" through the VAE's: opening a file waits for its whole download)
                     if st["loading"]: state["samples_saying_loading"] += 1
-                print(f"{st['sec']:5d}s disk {st['diskGB']:6.2f} GB requested {down / 1e9:6.2f} GB | page: {st['bar']} '{(st['text'] or '').strip()[:60]}' | downloads: '{' / '.join(st['downloads'].split(chr(10)))[:110]}'", flush=True)
+                print(f"{st['sec']:5d}s disk {st['diskGB']:6.2f} GB requested {down / 1e9:6.2f} GB | page: {st['bar']} '{(st['text'] or '').strip()[:60]}' | downloads: '{' / '.join(st['downloads'].split(chr(10)))[:110]}'"
+                      + (f" | {st['building'].split(chr(10))[0]}" if st["building"] else ""), flush=True)
+                if st["building"]: state["building"].append(st["sec"])
                 if st["error"] and st["error"].strip(): verdict = "page error: " + st["error"].strip(); break
                 steps_done = next_step == len(steps) or (page.get("optional_last_step") and next_step == len(steps) - 1)
                 if st["done"] and not st["running"] and steps_done: verdict = f"{page['result']}: {st['info']}"; break
@@ -454,7 +457,7 @@ async def run(args):
     os.makedirs(args.profile, exist_ok=True)
     print(f"page: {name}", flush=True)
     state = {"session": 1, "base_disk": None, "peak_disk": 0, "requested": {}, "totals": {}, "problems": set(), "samples_downloading": 0, "samples_with_bar": 0,
-             "samples_saying_loading": 0}
+             "samples_saying_loading": 0, "building": []}
     with open(args.log, "w", encoding="utf-8") as log:
         verdict = await session(args, page, log, state, clear_first=not args.reuse, kill_after_gb=args.kill_after_gb)
         print("SESSION 1:", verdict, flush=True)
@@ -480,6 +483,7 @@ async def run(args):
     print(f"samples with bytes arriving: {state['samples_downloading']}, of which the page's own line said it was loading: {state['samples_saying_loading']}")
     if state["samples_downloading"] and state["samples_saying_loading"] < 0.8 * state["samples_downloading"]:
         state["problems"].add(f"the page's line said it was loading in {state['samples_saying_loading']} of {state['samples_downloading']} samples taken while bytes were arriving")
+    if state["building"]: print(f"samples in which the page said that GPU programs are being built: {len(state['building'])}, from {state['building'][0]} to {state['building'][-1]} s")
     reference = os.path.join(REFERENCES, name + ".png")
     if state.get("picture") and args.setup: print("result picture: not compared, --setup changed what the page draws")
     elif state.get("picture") and not os.path.exists(reference): print(f"result picture: LOOK at it, there is no {reference} to compare it with")

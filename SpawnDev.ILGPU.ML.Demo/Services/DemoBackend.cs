@@ -99,6 +99,25 @@ public sealed class DemoBackend
     private static async Task<Accelerator?> CreateAsync<TDevice>(Context context) where TDevice : Device
     {
         var devices = context.GetDevices<TDevice>();
-        return devices.Count > 0 ? await devices[0].CreateAcceleratorAsync(context) : null;
+        return devices.Count > 0 ? Watch(await devices[0].CreateAcceleratorAsync(context)) : null;
+    }
+
+    private static readonly List<WeakReference<SpawnDev.ILGPU.WebGPU.WebGPUAccelerator>> _watched = new();
+
+    /// <summary>Counts this device's programs in <see cref="BuildingGpuPrograms"/>: for a page that creates its device itself. Backends other than WebGPU have none to wait for.</summary>
+    public static Accelerator? Watch(Accelerator? accelerator)
+    {
+        if (accelerator is SpawnDev.ILGPU.WebGPU.WebGPUAccelerator web) _watched.Add(new(web));
+        return accelerator;
+    }
+
+    /// <summary>How many GPU programs the browser is still building for the pages' devices.</summary>
+    public static int BuildingGpuPrograms
+    {
+        get
+        {
+            _watched.RemoveAll(w => !w.TryGetTarget(out var gone) || gone.IsDisposed);
+            return _watched.Sum(w => w.TryGetTarget(out var web) ? web.BuildingPipelineCount : 0);
+        }
     }
 }
