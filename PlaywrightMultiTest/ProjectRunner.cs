@@ -1807,8 +1807,7 @@ namespace PlaywrightMultiTest
                     && nonWasmBrowser.Any(t => t.TestTypeName == "WebGPUTests"))
                 {
                     var reloadUrl = wasm[0].TestPageUrl ?? nonWasmBrowser[0].TestPageUrl;
-                    if (!string.IsNullOrEmpty(reloadUrl))
-                        blazor.Page = await RecreateTestPageAsync(blazor, reloadUrl).ConfigureAwait(false);
+                    if (!string.IsNullOrEmpty(reloadUrl) && await RecreateTestPageAsync(blazor, reloadUrl).ConfigureAwait(false) == null) { RecordNotRun(wasm, null); wasm.Clear(); }
                 }
 
                 LogStatus($"Phase B Wasm lane: {wasm.Count} light tests (isolated, sequential)");
@@ -1887,8 +1886,8 @@ namespace PlaywrightMultiTest
                     var url = g.Tests[0].TestPageUrl;
                     if (!string.IsNullOrEmpty(url))
                     {
-                        page = await RecreateTestPageAsync(blazor, url).ConfigureAwait(false);
-                        blazor.Page = page;
+                        if (await RecreateTestPageAsync(blazor, url).ConfigureAwait(false) is not { } fresh) { RecordNotRun(g.Tests, null); continue; }
+                        blazor.Page = page = fresh;
                     }
                     await RunLaneSequentialAsync(g.Tests, page).ConfigureAwait(false);
                 }
@@ -1918,9 +1917,10 @@ namespace PlaywrightMultiTest
 
         private async Task RunLaneSequentialAsync(List<ProjectTest> tests, IPage page)
         {
-            string? lastType = null;
-            foreach (var t in tests)
+            string? lastType = null, lastName = null;
+            for (int at = 0; at < tests.Count; at++)
             {
+                var t = tests[at];
                 // A previous test killed the page's WASM runtime. Nothing on this page can run again, so
                 // replace it before the next test rather than letting all 1,500 remaining rows each burn
                 // their done-timeout against a corpse. See ProjectTest.PageRuntimeDied.
@@ -1933,7 +1933,10 @@ namespace PlaywrightMultiTest
                                 + "running in it) - replacing the page so the lane can continue. That test is recorded as failed.");
                         var recovered = TestableProjects.OfType<TestableBlazorWasm>().FirstOrDefault();
                         if (recovered != null)
-                            page = await RecreateTestPageAsync(recovered, t.TestPageUrl).ConfigureAwait(false);
+                        {
+                            if (await RecreateTestPageAsync(recovered, t.TestPageUrl).ConfigureAwait(false) is not { } fresh) { RecordNotRun(tests.Skip(at), lastName); return; }
+                            page = fresh;
+                        }
                         else
                             await ReloadTestPageAsync(page, t.TestPageUrl).ConfigureAwait(false);
                         lastType = null;
@@ -1950,13 +1953,16 @@ namespace PlaywrightMultiTest
                 {
                     var blazor = TestableProjects.OfType<TestableBlazorWasm>().FirstOrDefault();
                     if (blazor != null)
-                        page = await RecreateTestPageAsync(blazor, t.TestPageUrl).ConfigureAwait(false);
+                    {
+                        if (await RecreateTestPageAsync(blazor, t.TestPageUrl).ConfigureAwait(false) is not { } fresh) { RecordNotRun(tests.Skip(at), lastName); return; }
+                        page = fresh;
+                    }
                     else
                         await ReloadTestPageAsync(page, t.TestPageUrl).ConfigureAwait(false);
                 }
 
                 await ExecuteAndCaptureAsync(t, page).ConfigureAwait(false);
-                lastType = t.TestTypeName;
+                lastType = t.TestTypeName; lastName = t.Name;
             }
         }
 
@@ -1970,13 +1976,15 @@ namespace PlaywrightMultiTest
 
         /// <summary>
         /// WebGPU can leave the browser in a state where a plain reload is not enough for
-        /// the next backend (Wasm). Swap to a fresh page in the same context.
+        /// the next backend (Wasm). Swap to a fresh page in the same context. Null: the browser gives none any more (<see cref="RecordNotRun"/>).
         /// </summary>
-        internal static async Task<IPage> RecreateTestPageAsync(TestableBlazorWasm blazor, string testPageUrl)
+        internal static async Task<IPage?> RecreateTestPageAsync(TestableBlazorWasm blazor, string testPageUrl)
         {
             LogStatus("Recreating browser page after WebGPU (fresh page for Wasm lane)...");
             var oldPage = blazor.Page;
-            var newPage = await blazor.BrowserContext!.NewPageAsync().ConfigureAwait(false);
+            IPage newPage;
+            try { newPage = await blazor.BrowserContext!.NewPageAsync().WaitAsync(TimeSpan.FromSeconds(60)).ConfigureAwait(false); }
+            catch (Exception ex) when (ex is TimeoutException or PlaywrightException) { LogStatus($"The browser opens no page any more ({ex.Message.Split('\n')[0]})"); _browserGone = true; return null; }
             blazor.Page = newPage;
             if (oldPage != null)
             {
@@ -1984,10 +1992,33 @@ namespace PlaywrightMultiTest
                 try { await oldPage.CloseAsync().WaitAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false); } catch { }
             }
 
-            await newPage.GotoAsync(testPageUrl).ConfigureAwait(false);
-            await newPage.WaitForSelectorAsync("table.unit-test-ready", new() { Timeout = 30000 })
-                .ConfigureAwait(false);
-            return newPage;
+            for (int left = _browserGone ? 1 : 6; ; left--)
+            {
+                try
+                {
+                    await newPage.GotoAsync(testPageUrl).ConfigureAwait(false);
+                    await newPage.WaitForSelectorAsync("table.unit-test-ready", new() { Timeout = 30000 }).ConfigureAwait(false);
+                    _browserGone = false; return newPage;
+                }
+                catch (Exception ex) when (ex is TimeoutException or PlaywrightException)
+                {
+                    LogStatus($"The new page did not load ({ex.Message.Split('\n')[0]}); {left - 1} more tries");
+                    if (left > 1) { await Task.Delay(TimeSpan.FromSeconds(20)).ConfigureAwait(false); continue; }
+                    _browserGone = true; return null;
+                }
+            }
+        }
+
+        // the browser did not give a new page in several tries, for example because a launch of the test before never ends
+        private static bool _browserGone;
+
+        /// <summary>
+        /// Tests a browser that no longer answers cannot run: each fails with that reason. Before (2026-12-25), the page's 30 s time limit ended StartUp, and with it every result of the run: 63 failures for one test that hung.
+        /// </summary>
+        private void RecordNotRun(IEnumerable<ProjectTest> tests, string? after)
+        {
+            var list = tests.ToList(); LogStatus($"*** The browser does not answer any more{(after == null ? "" : " after " + after)}: {list.Count} tests not run, recorded as failed.");
+            foreach (var t in list) _outcomes[t.Name] = new ScheduledOutcome("Fail", $"Test {t.Name} was not run: the browser does not answer any more{(after == null ? "" : " after " + after)}.", 0);
         }
 
         // ───────────────────── Global heavy gate: ONE heavy test at a time ─────────────────────
