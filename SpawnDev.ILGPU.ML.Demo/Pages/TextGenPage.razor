@@ -6,7 +6,7 @@
 <PageTitle>Text Generation — SpawnDev.ILGPU.ML</PageTitle>
 
 <DemoLayout Title="Text Generation"
-            Description="Generate text with DistilGPT-2, streamed from the SpawnDev hub. The model loads over a seekable torrent stream straight to the GPU — never held whole in memory. Runs entirely on your device; your text never leaves it."
+            Description="DistilGPT-2 goes on with your text. The model (330 MB) is downloaded once and then kept in this browser; it runs entirely on your device, and your text never leaves it."
             AvailableBackends="@_backends"
             SelectedBackend="@_selectedBackend"
             Backend="@_backend"
@@ -124,7 +124,8 @@
 
     // DistilGPT-2 on HuggingFace, served from our models host (models.spawndev.com) over plain HTTP and cached in OPFS.
     private const string HubRepoId = "Xenova/distilgpt2";
-    private const string ModelFile = "onnx/decoder_model.onnx";
+    // The export with a past: a new token costs one position. onnx/decoder_model.onnx, used here before, computes the whole text again for every token.
+    private const string ModelFile = "onnx/decoder_model_merged.onnx", OldModelFile = "onnx/decoder_model.onnx";
     private const string TokenizerFile = "tokenizer.json";
 
     private List<BackendSelector.BackendInfo> _backends = new()
@@ -178,7 +179,7 @@
                     onProgress: (stage, pct) =>
                     {
                         // Map each load stage to its OWN monotonic slice so the bar never jumps backwards.
-                        // "upload" is the heavy phase (streaming the ~330MB model over the torrent), so it
+                        // "upload" is the heavy phase (reading the ~330MB model from the browser's storage), so it
                         // gets the bulk of the range and now advances per-weight (InferenceSession reports
                         // incremental upload progress) instead of freezing at 15% until done.
                         _modelProgress = stage switch
@@ -191,8 +192,7 @@
                         InvokeAsync(StateHasChanged);
                     },
                     // enableOptimization:false matches every green GPT-2/DistilGPT-2 reference test
-                    // (the graph optimizer is unreliable on NLP models) and skips the optimizer on
-                    // each per-step recompile, cutting decode time. Correctness is identical.
+                    // (the graph optimizer is unreliable on NLP models). Correctness is identical.
                     enableOptimization: false);
 
             // Tokenizer from the same hub repo (small JSON — read the stream fully).
@@ -209,6 +209,8 @@
 
             _isModelLoaded = true;
             _modelProgress = 100;
+            try { await ModelSource.Cache.RemoveAsync(ModelSource.CacheKey(HubRepoId, OldModelFile)); }     // 330 MB of an earlier visit that nothing reads any more
+            catch (IOException) { }                                                                         // open in another tab: the next visit removes it
         }
         catch (Exception ex)
         {
@@ -262,8 +264,7 @@
             };
 
             // Stream tokens live: update the count + partial text after each generated token so the
-            // UI shows generation advancing (the decode loop is currently slow — recompiles per step
-            // pending the KV-cache speedup — so without this the page sits at "0 tokens" the whole run).
+            // UI shows generation advancing.
             // NOTE: the razor already renders the prompt in its own span, so _generatedText must hold
             // ONLY the generated continuation — assigning result.Text (= prompt + generated) here is what
             // made the page echo the prompt twice.
