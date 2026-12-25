@@ -3,145 +3,62 @@ using ILGPU.Runtime;
 
 namespace SpawnDev.ILGPU.ML.Kernels;
 
-/// <summary>
-/// GPU padding kernel. Supports constant, edge, and reflect modes.
-/// Used by ONNX Pad operator and Conv padding.
-/// </summary>
-public class PadKernel : IDisposable
+/// <summary>Pads or crops a tensor on the device, one thread per output element.</summary>
+public class PadKernel(Accelerator accelerator) : IDisposable
 {
-    private readonly Accelerator _accelerator;
-
-    // params: [rank, mode, inShape[rank], pads[2*rank], outShape[rank], inStrides[rank], outStrides[rank]]
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<int, Stride1D.Dense>, float>? _padKernel;
-    // Per-call fresh allocations — eliminates shared-state race under async dispatch on Wasm.
-    // All allocations live until Dispose() (typical InferenceSession lifetime). Per-call cost
-    // is small (paramsSize is 2 + 5*rank ints, e.g. rank=4 → 22 ints = 88 bytes).
-    private readonly List<MemoryBuffer1D<int, Stride1D.Dense>> _allParamsBufs = new();
-    // Params buffers by content: see Forward.
-    private readonly Dictionary<string, MemoryBuffer1D<int, Stride1D.Dense>> _paramsCache = new();
-
-    public PadKernel(Accelerator accelerator) => _accelerator = accelerator;
-
-    public void Dispose()
-    {
-        foreach (var buf in _allParamsBufs) buf.Dispose();
-        _allParamsBufs.Clear();
-        _paramsCache.Clear();
-    }
-
-    private static void PadImpl(Index1D idx,
-        ArrayView1D<float, Stride1D.Dense> input,
-        ArrayView1D<float, Stride1D.Dense> output,
-        ArrayView1D<int, Stride1D.Dense> p,
-        float constantValue)
-    {
-        int rank = p[0];
-        int mode = p[1]; // 0=constant, 1=edge, 2=reflect
-        // Layout: [rank, mode, inShape[rank], pads[2*rank], inStrides[rank], outStrides[rank]]
-
-        int remaining = idx;
-        int srcIdx = 0;
-        bool outOfBounds = false;
-
-        for (int d = 0; d < rank; d++)
-        {
-            int outStride = p[2 + 4 * rank + d]; // outStrides offset
-            int coord = remaining / outStride;
-            remaining = remaining % outStride;
-
-            int inDim = p[2 + d]; // inShape
-            int padBefore = p[2 + rank + d]; // pads[d]
-            int inStride = p[2 + 3 * rank + d]; // inStrides
-
-            int srcCoord = coord - padBefore;
-
-            if (srcCoord < 0 || srcCoord >= inDim)
-            {
-                if (mode == 0) { outOfBounds = true; break; } // constant
-                else if (mode == 1) // edge
-                {
-                    srcCoord = srcCoord < 0 ? 0 : inDim - 1;
-                }
-                else // reflect
-                {
-                    if (srcCoord < 0) srcCoord = -srcCoord;
-                    if (srcCoord >= inDim) srcCoord = 2 * (inDim - 1) - srcCoord;
-                }
-            }
-
-            srcIdx += srcCoord * inStride;
-        }
-
-        output[idx] = outOfBounds ? constantValue : input[srcIdx];
-    }
+    // params: [rank, mode, offset of the cropped input], then for each dimension: its length (cropped), the padding before it, the input's stride, the output's stride
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, float>? _pad;
+    private ContentParamBuffers<int>? _params;
 
     /// <summary>
-    /// Pad a tensor. pads format: [pad_before_dim0, pad_before_dim1, ..., pad_after_dim0, pad_after_dim1, ...].
-    /// mode: 0=constant, 1=edge, 2=reflect.
+    /// <paramref name="pads"/>: what is added before each dimension, then what is added after each; negative amounts are cut off first. <paramref name="mode"/>: 0 = the constant, 1 = the edge,
+    /// 2 = reflected (the edge itself is not repeated), 3 = wrapped around.
     /// </summary>
-    public void Forward(ArrayView1D<float, Stride1D.Dense> input,
-        ArrayView1D<float, Stride1D.Dense> output,
-        int[] inputShape, int[] pads, int mode = 0, float constantValue = 0f)
+    public void Forward(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int[] inputShape, int[] pads, int mode = 0, float constantValue = 0f)
     {
-        EnsureLoaded();
-        int rank = inputShape.Length;
-
-        // Compute output shape and strides
-        var outShape = new int[rank];
-        for (int i = 0; i < rank; i++)
-            outShape[i] = inputShape[i] + pads[i] + pads[rank + i];
-
-        var inStrides = new int[rank];
-        var outStrides = new int[rank];
-        inStrides[rank - 1] = 1; outStrides[rank - 1] = 1;
-        for (int i = rank - 2; i >= 0; i--)
+        int rank = inputShape.Length, count = 1, stride = 1, offset = 0;
+        if (pads.Length != 2 * rank) throw new ArgumentException($"{pads.Length} amounts for {rank} dimensions", nameof(pads));
+        var p = new int[3 + 4 * rank];
+        for (int d = rank - 1; d >= 0; d--)
         {
-            inStrides[i] = inStrides[i + 1] * inputShape[i + 1];
-            outStrides[i] = outStrides[i + 1] * outShape[i + 1];
+            int cutBefore = Math.Max(0, -pads[d]), length = Math.Max(0, inputShape[d] - cutBefore - Math.Max(0, -pads[rank + d]));
+            p[3 + 4 * d] = length; p[4 + 4 * d] = Math.Max(0, pads[d]); p[5 + 4 * d] = stride; p[6 + 4 * d] = count;
+            offset += cutBefore * stride; stride *= inputShape[d];
+            int result = inputShape[d] + pads[d] + pads[rank + d];
+            if (result < 0) throw new ArgumentException($"Pad: {-pads[d]} and {-pads[rank + d]} elements cut off a dimension of {inputShape[d]}", nameof(pads));
+            if (length == 0 && result > 0 && mode != 0) throw new ArgumentException($"Pad: nothing is left of dimension {d} to pad with", nameof(pads));
+            count *= result;
         }
+        if (count == 0) return;
+        p[0] = rank; p[1] = mode; p[2] = offset;
+        var view = Graph.GraphExecutor.UseCaptureParamSlots ? CaptureParamArena.Shared(accelerator).RentStableSlot(p) : (_params ??= new(accelerator)).Get(p);
+        (_pad ??= accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, float>(PadImpl))(count, input, output, view, constantValue);
+    }
 
-        int totalOut = 1;
-        for (int i = 0; i < rank; i++) totalOut *= outShape[i];
-
-        // Pack params. Cached by CONTENT (as TransposeKernel does): each buffer is written exactly once, on its miss, and never overwritten, so
-        // there is no params-buffer race under async dispatch on Wasm. This used to allocate a FRESH buffer per call and keep it until Dispose -
-        // MEASURED 2026-11-04 by Riker (AssistZ, WebGPUBufferAccounting): 12 x 88-byte buffers per CLAP forward, +3,600 live buffers over 300 audio
-        // events, and Chrome's dedicated GPU memory +0.95 MB per event. A fixed-shape workload now allocates each distinct pad once.
-        int paramsSize = 2 + 5 * rank;
-        var paramsData = new int[paramsSize];
-        paramsData[0] = rank;
-        paramsData[1] = mode;
-        for (int i = 0; i < rank; i++) paramsData[2 + i] = inputShape[i];
-        for (int i = 0; i < 2 * rank; i++) paramsData[2 + rank + i] = pads[i];
-        for (int i = 0; i < rank; i++) paramsData[2 + 3 * rank + i] = inStrides[i];
-        for (int i = 0; i < rank; i++) paramsData[2 + 4 * rank + i] = outStrides[i];
-        ArrayView1D<int, Stride1D.Dense> paramsView;
-        if (Graph.GraphExecutor.UseCaptureParamSlots)
+    private static void PadImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<int, Stride1D.Dense> p, float constantValue)
+    {
+        int rank = p[0], mode = p[1], from = p[2], rest = i, outside = 0;
+        for (int d = 0; d < rank; d++)
         {
-            // CUDA-graph capture: stable per-forward slot (no per-call cuMemAlloc/H2D — illegal mid-capture).
-            paramsView = CaptureParamArena.Shared(_accelerator).RentStableSlot(paramsData);
-        }
-        else
-        {
-            var key = string.Join(",", paramsData);
-            if (!_paramsCache.TryGetValue(key, out var paramsBuf))
+            int length = p[3 + 4 * d], stride = p[6 + 4 * d], at = rest / stride;
+            rest -= at * stride; at -= p[4 + 4 * d];
+            if (at < 0 || at >= length)
             {
-                paramsBuf = _accelerator.Allocate1D<int>(paramsSize);
-                paramsBuf.CopyFromCPU(paramsData);
-                _paramsCache[key] = paramsBuf;
-                _allParamsBufs.Add(paramsBuf);
+                if (mode == 0) { outside = 1; at = 0; }
+                else if (mode == 1) at = at < 0 ? 0 : length - 1;
+                else
+                {
+                    // reflected: there and back again is one period
+                    int period = mode == 3 ? length : IntrinsicMath.Max(1, 2 * (length - 1));
+                    at %= period; if (at < 0) at += period;
+                    if (at >= length) at = period - at;
+                }
             }
-            paramsView = paramsBuf.View;
+            from += at * p[5 + 4 * d];
         }
-
-        _padKernel!(totalOut, input, output, paramsView, constantValue);
+        output[i] = outside != 0 ? constantValue : input[from];
     }
 
-    private void EnsureLoaded()
-    {
-        _padKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D,
-            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<int, Stride1D.Dense>, float>(PadImpl);
-    }
+    /// <summary>Frees the parameters.</summary>
+    public void Dispose() { _params?.Dispose(); _params = null; }
 }

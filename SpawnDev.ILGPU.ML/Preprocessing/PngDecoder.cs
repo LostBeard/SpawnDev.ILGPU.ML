@@ -83,26 +83,28 @@ public static class PngDecoder
     }
 
     /// <summary>
-    /// Decode PNG pixels to RGBA byte array.
-    /// Supports 8-bit RGB and RGBA, non-interlaced only.
-    /// For interlaced PNGs or other formats, use canvas via MediaInterop.
+    /// Decode PNG pixels to RGBA byte array: every kind the standard has (gray, colour, palette, with or without alpha, 1 to 16 bits, interlaced or not). Of 16 bits the upper 8 are kept.
     /// <para>For files from strangers too: it reads the header and the pixels only, no further than the picture needs, and gives null for a size the file cannot fill. A picture that is really that large is decoded:
     /// whoever takes files from others asks <see cref="GetDimensions"/> first.</para>
     /// </summary>
     public static byte[]? DecodePixels(byte[] data)
     {
         var info = ReadHeader(data);
-        if (info.Width <= 0 || info.Height <= 0) return null;
-        if (info.InterlaceMethod != 0) return null; // Interlaced not supported
-        if (info.BitDepth != 8) return null; // Only 8-bit supported
-        if (info.ColorType != 2 && info.ColorType != 6) return null; // RGB or RGBA only
+        if (info.Width <= 0 || info.Height <= 0 || info.InterlaceMethod > 1) return null;
+        int depth = info.BitDepth, channels = info.Channels, kind = info.ColorType;
+        if (channels == 0 || !(depth == 8 || depth == 16 && kind != 3 || depth is 1 or 2 or 4 && kind is 0 or 3 && depth < 8)) return null;
 
-        int channels = info.ColorType == 6 ? 4 : 3;
         long pixels = (long)info.Width * info.Height, packed = 0;
         if (pixels > System.Array.MaxLength / 4) return null;
-        EnumerateChunks(data, (type, chunk) => { if (type == "IDAT") packed += chunk.Length; });
-        if (pixels * channels + info.Height > packed * DeflateMost) return null; // the header is all there is of such a picture: nothing is allocated for it
-        int rowBytes = info.Width * channels;
+        byte[] palette = System.Array.Empty<byte>(), clear = System.Array.Empty<byte>();
+        EnumerateChunks(data, (type, chunk) =>
+        {
+            if (type == "IDAT") packed += chunk.Length;
+            else if (type == "PLTE" && chunk.Length <= 768) palette = chunk.ToArray();
+            else if (type == "tRNS" && chunk.Length <= 256) clear = chunk.ToArray();
+        });
+        if (((long)info.Width * channels * depth + 7) / 8 * info.Height + info.Height > packed * DeflateMost) return null; // the header is all there is of such a picture: nothing is allocated for it
+        if (kind == 3 && palette.Length < 3) return null;
 
         // Collect all IDAT chunks
         using var compressedStream = new MemoryStream((int)packed);
@@ -113,38 +115,46 @@ public static class PngDecoder
         compressedStream.Position = 2; // Skip zlib header
         using var deflateStream = new DeflateStream(compressedStream, CompressionMode.Decompress);
 
-        // Unfilter and convert to RGBA
+        // The colour that counts as clear in a picture without alpha, in the picture's own depth
+        int Clear(int channel) => clear.Length >= channels * 2 && kind is 0 or 2 ? clear[channel * 2] << 8 | clear[channel * 2 + 1] : -1;
+        int clear0 = Clear(0), clear1 = kind == 2 ? Clear(1) : -1, clear2 = kind == 2 ? Clear(2) : -1, levels = (1 << Math.Min(depth, 8)) - 1, filterStep = Math.Max(1, channels * depth / 8);
+
+        // Unfilter and convert to RGBA; an interlaced picture is seven pictures of every so many-th pixel
         var rgba = new byte[pixels * 4];
-        var line = new byte[rowBytes + 1]; // +1 for filter byte per row
-        var prevRow = new byte[rowBytes];
-        var currentRow = new byte[rowBytes];
-
-        for (int y = 0; y < info.Height; y++)
+        for (int pass = 0; pass < (info.InterlaceMethod == 1 ? 7 : 1); pass++)
         {
-            if (deflateStream.ReadAtLeast(line, line.Length, throwOnEndOfStream: false) < line.Length) return null;
-            byte filterType = line[0];
-
-            // Extract row data (without filter byte)
-            System.Array.Copy(line, 1, currentRow, 0, rowBytes);
-
-            // Apply PNG filter
-            ApplyFilter(filterType, currentRow, prevRow, channels);
-
-            // Write to RGBA output
-            for (int x = 0; x < info.Width; x++)
+            var (x0, y0, dx, dy) = info.InterlaceMethod == 0 ? (0, 0, 1, 1) : pass switch { 0 => (0, 0, 8, 8), 1 => (4, 0, 8, 8), 2 => (0, 4, 4, 8), 3 => (2, 0, 4, 4), 4 => (0, 2, 2, 4), 5 => (1, 0, 2, 2), _ => (0, 1, 1, 2) };
+            int across = (int)(((long)info.Width - x0 + dx - 1) / dx);
+            if (across <= 0) continue;
+            int rowBytes = checked((int)(((long)across * channels * depth + 7) / 8));
+            var line = new byte[rowBytes + 1]; // +1 for filter byte per row
+            var prevRow = new byte[rowBytes];
+            var currentRow = new byte[rowBytes];
+            for (int y = y0; y < info.Height; y += dy)
             {
-                int srcIdx = x * channels;
-                int dstIdx = (y * info.Width + x) * 4;
-                rgba[dstIdx + 0] = currentRow[srcIdx + 0]; // R
-                rgba[dstIdx + 1] = currentRow[srcIdx + 1]; // G
-                rgba[dstIdx + 2] = currentRow[srcIdx + 2]; // B
-                rgba[dstIdx + 3] = channels == 4 ? currentRow[srcIdx + 3] : (byte)255; // A
+                if (deflateStream.ReadAtLeast(line, line.Length, throwOnEndOfStream: false) < line.Length) return null;
+                System.Array.Copy(line, 1, currentRow, 0, rowBytes);
+                ApplyFilter(line[0], currentRow, prevRow, filterStep);
+                for (int i = 0; i < across; i++)
+                {
+                    int to = (y * info.Width + x0 + i * dx) * 4;
+                    if (kind == 3)
+                    {
+                        int index = currentRow[i * depth / 8] >> (8 - depth - i * depth % 8) & levels;
+                        if (index * 3 + 2 >= palette.Length) return null;
+                        rgba[to] = palette[index * 3]; rgba[to + 1] = palette[index * 3 + 1]; rgba[to + 2] = palette[index * 3 + 2]; rgba[to + 3] = index < clear.Length ? clear[index] : (byte)255;
+                        continue;
+                    }
+                    int step = depth == 16 ? 2 : 1, from = i * channels * step;
+                    if (depth < 8) { int v = currentRow[i * depth / 8] >> (8 - depth - i * depth % 8) & levels; rgba[to] = rgba[to + 1] = rgba[to + 2] = (byte)(v * 255 / levels); rgba[to + 3] = v == clear0 ? (byte)0 : (byte)255; continue; }
+                    int Value(int channel) => step == 2 ? currentRow[from + channel * 2] << 8 | currentRow[from + channel * 2 + 1] : currentRow[from + channel];
+                    bool color = kind is 2 or 6;
+                    rgba[to] = currentRow[from]; rgba[to + 1] = currentRow[from + (color ? step : 0)]; rgba[to + 2] = currentRow[from + (color ? 2 * step : 0)];
+                    rgba[to + 3] = kind is 4 or 6 ? currentRow[from + (channels - 1) * step] : clear0 >= 0 && Value(0) == clear0 && (!color || Value(1) == clear1 && Value(2) == clear2) ? (byte)0 : (byte)255;
+                }
+                (prevRow, currentRow) = (currentRow, prevRow);
             }
-
-            // Swap prev/current
-            (prevRow, currentRow) = (currentRow, prevRow);
         }
-
         return rgba;
     }
 

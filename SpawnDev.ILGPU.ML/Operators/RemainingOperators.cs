@@ -30,64 +30,7 @@ public class LpNormalizationOperator(OperatorRegistry reg) : IOnnxOperator
         reg.ElementWise.LpNorm(ctx.Inputs[0].Data, ctx.Outputs[0].Data, paramsBuf, outer * axisSize * inner);
     }
 }
-public class GlobalLpPoolOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "GlobalLpPool";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
-    {
-        var s = inputs[0].ToArray(); for (int j = 2; j < s.Length; j++) s[j] = 1; return new[] { s };
-    }
-    public void Execute(OnnxOpContext ctx)
-    {
-        int p = ctx.GetInt("p", 2);
-        var shape = ctx.Inputs[0].Shape;
-        int N = shape[0], C = shape[1];
-        int spatial = 1; for (int i = 2; i < shape.Length; i++) spatial *= shape[i];
 
-        // GPU path: one thread per (N, C) pair, iterates spatial
-        var paramsData = new float[] { C, spatial, p };
-        var paramsBuf = reg.ParamsView(paramsData);
-        reg.ElementWise.GlobalLpPool(ctx.Inputs[0].Data, ctx.Outputs[0].Data, paramsBuf, N * C);
-    }
-}
-public class LpPoolOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "LpPool";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
-    {
-        // Same output shape calculation as AveragePool
-        var x = inputs[0];
-        var kernelShape = attrs.ContainsKey("kernel_shape") ? ((long[])attrs["kernel_shape"]).Select(v => (int)v).ToArray() : new[] { 1, 1 };
-        var strides = attrs.ContainsKey("strides") ? ((long[])attrs["strides"]).Select(v => (int)v).ToArray() : new[] { 1, 1 };
-        var pads = attrs.ContainsKey("pads") ? ((long[])attrs["pads"]).Select(v => (int)v).ToArray() : new int[4];
-        int kH = kernelShape[0], kW = kernelShape.Length > 1 ? kernelShape[1] : 1;
-        int sH = strides[0], sW = strides.Length > 1 ? strides[1] : 1;
-        int pH = pads.Length > 0 ? pads[0] : 0, pW = pads.Length > 1 ? pads[1] : 0;
-        int outH = (x[2] + 2 * pH - kH) / sH + 1;
-        int outW = (x[3] + 2 * pW - kW) / sW + 1;
-        return new[] { new[] { x[0], x[1], outH, outW } };
-    }
-    public void Execute(OnnxOpContext ctx)
-    {
-        int p = ctx.GetInt("p", 2);
-        var inShape = ctx.Inputs[0].Shape;
-        var outShape = ctx.Outputs[0].Shape;
-        int N = inShape[0], C = inShape[1], H = inShape[2], W = inShape[3];
-        int outH = outShape[2], outW = outShape[3];
-        var kernelShape = ctx.GetInts("kernel_shape", new[] { 1, 1 });
-        var strides = ctx.GetInts("strides", new[] { 1, 1 });
-        var pads = ctx.GetInts("pads", new int[4]);
-        int kH = kernelShape[0], kW = kernelShape.Length > 1 ? kernelShape[1] : 1;
-        int sH = strides[0], sW = strides.Length > 1 ? strides[1] : 1;
-        int pH = pads.Length > 0 ? pads[0] : 0, pW = pads.Length > 1 ? pads[1] : 0;
-        int totalOutput = N * C * outH * outW;
-
-        // GPU path: one thread per output element, iterates kernel window
-        var paramsData = new float[] { C, H, W, outH, outW, kH, kW, sH, sW, pH, pW, p };
-        var paramsBuf = reg.ParamsView(paramsData);
-        reg.ElementWise.LpPool(ctx.Inputs[0].Data, ctx.Outputs[0].Data, paramsBuf, totalOutput);
-    }
-}
 public class DetOperator(OperatorRegistry reg) : IOnnxOperator
 {
     public string OpType => "Det";
@@ -241,123 +184,7 @@ public class MaxUnpoolOperator(OperatorRegistry reg) : IOnnxOperator
         }
     }
 }
-public class AffineGridOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "AffineGrid";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
-    {
-        // theta: [N, 2, 3], size: [N, C, H, W] → output: [N, H, W, 2]
-        var sizeVals = inputs.Length > 1 ? inputs[1] : inputs[0];
-        int N = sizeVals[0], H = sizeVals.Length > 2 ? sizeVals[2] : 1, W = sizeVals.Length > 3 ? sizeVals[3] : 1;
-        return new[] { new[] { N, H, W, 2 } };
-    }
-    public void Execute(OnnxOpContext ctx)
-    {
-        // AffineGrid: theta on GPU. Size may be a constant or taken from the already-inferred output shape
-        // [N,H,W,2] — never Fill zeros when size is not a compile-time constant.
-        int N, H, W;
-        var sizeVals = ctx.TryGetInputValues(1);
-        if (sizeVals != null && sizeVals.Length >= 4)
-        {
-            N = (int)sizeVals[0]; H = (int)sizeVals[2]; W = (int)sizeVals[3];
-        }
-        else
-        {
-            var os = ctx.Outputs[0].Shape;
-            if (os.Length < 4)
-                throw new NotSupportedException(
-                    "AffineGrid could not resolve output size from input[1] or Outputs[0].Shape.");
-            N = os[0]; H = os[1]; W = os[2];
-        }
-        int alignCorners = ctx.GetInt("align_corners", 0);
 
-        var paramsData = new float[] { H, W, alignCorners };
-        var paramsBuf = reg.ParamsView(paramsData);
-        reg.ElementWise.AffineGrid(ctx.Inputs[0].Data, ctx.Outputs[0].Data, paramsBuf, N * H * W * 2);
-    }
-}
-public class GridSampleOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "GridSample";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
-    {
-        // Input: [N, C, Hin, Win], Grid: [N, Hout, Wout, 2]
-        // Output: [N, C, Hout, Wout]
-        var x = inputs[0]; var grid = inputs[1];
-        return new[] { new[] { x[0], x[1], grid[1], grid[2] } };
-    }
-    public void Execute(OnnxOpContext ctx)
-    {
-        var xShape = ctx.Inputs[0].Shape; // [N, C, Hin, Win]
-        var gridShape = ctx.Inputs[1].Shape; // [N, Hout, Wout, 2]
-        int N = xShape[0], C = xShape[1], Hin = xShape[2], Win = xShape[3];
-        int Hout = gridShape[1], Wout = gridShape[2];
-        int alignCorners = ctx.GetInt("align_corners", 0);
-        // Bilinear, padding zeros / border / reflection. Border and reflection used to run as zeros in silence (5.3.x), then threw (Bones, 2026-11-27:
-        // RaCo-ALIKED keypoint sampling in SpawnScene uses border; 50 of 59 photos were left unplaced). Nearest and cubic are not implemented.
-        var mode = ctx.GetString("mode", "linear");
-        var padding = ctx.GetString("padding_mode", "zeros");
-        int paddingMode = padding switch { "zeros" => 0, "border" => 1, "reflection" => 2, _ => -1 };
-        if (mode is not ("linear" or "bilinear") || paddingMode < 0 || xShape.Length != 4)
-            throw new NotSupportedException($"GridSample: mode '{mode}', padding_mode '{padding}' on rank {xShape.Length} is not implemented "
-                + "(bilinear with zeros, border or reflection padding, 4-D only).");
-        int totalOutput = N * C * Hout * Wout;
-
-        // GPU path: bilinear interpolation, one thread per output element
-        var paramsData = new float[] { N, C, Hin, Win, Hout, Wout, alignCorners, paddingMode };
-        var paramsBuf = reg.ParamsView(paramsData);
-        reg.ElementWise.GridSample(ctx.Inputs[0].Data, ctx.Inputs[1].Data, ctx.Outputs[0].Data, paramsBuf, totalOutput);
-    }
-}
-public class Col2ImOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    // 🔴 ONNX Col2Im (opset 18): image_shape AND block_shape are INPUTS 1 and 2; dilations, pads [h_begin, w_begin, h_end, w_end] and strides are
-    // attributes. This read block_shape as an ATTRIBUTE (always its [1, 1] default), took pads as symmetric and ignored dilations - so every real
-    // Col2Im was wrong (MEASURED 2026-11-08 against onnxruntime, Op_Col2Im_MatchesOnnxRuntime: max rel 2.95 on CUDA, OpenCL and WebGPU), and shape
-    // inference read the SHAPE of the image_shape tensor ([2]) as if it were its values.
-    public string OpType => "Col2Im";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
-    {
-        // Input [N, C*kH*kW, L] -> [N, C, H, W]; image_shape / block_shape values are folded in by GraphCompiler (_resolved_*).
-        if (attrs.TryGetValue("_resolved_image_shape", out var img) && attrs.TryGetValue("_resolved_block_shape", out var blk))
-        {
-            var i2 = (long[])img; var b2 = (long[])blk;
-            return new[] { new[] { inputs[0][0], inputs[0][1] / (int)(b2[0] * b2[1]), (int)i2[0], (int)i2[1] } };
-        }
-        return new[] { inputs[0] };   // resolved at run time (Execute sets the shape)
-    }
-    public void Execute(OnnxOpContext ctx)
-    {
-        var imageShapeVals = ctx.TryGetInputValues(1);
-        var blockShapeVals = ctx.TryGetInputValues(2);
-        if (imageShapeVals is not { Length: 2 } || blockShapeVals is not { Length: 2 })
-            throw new NotSupportedException("Col2Im: image_shape and block_shape must be constant 2-D shapes (inputs 1 and 2).");
-        var strides = ctx.GetInts("strides", new[] { 1, 1 });
-        var pads = ctx.GetInts("pads", new int[4]);
-        var dilations = ctx.GetInts("dilations", new[] { 1, 1 });
-
-        var xShape = ctx.Inputs[0].Shape;
-        int N = xShape[0]; int colDim = xShape[1]; int L = xShape[2];
-        int kH = (int)blockShapeVals[0], kW = (int)blockShapeVals[1];
-        int C = colDim / (kH * kW);
-        int outH = (int)imageShapeVals[0], outW = (int)imageShapeVals[1];
-        int sH = strides[0], sW = strides.Length > 1 ? strides[1] : sH;
-        int dH = dilations[0], dW = dilations.Length > 1 ? dilations[1] : dH;
-        int pT = pads.Length > 0 ? pads[0] : 0, pL = pads.Length > 1 ? pads[1] : 0;
-        int pB = pads.Length > 2 ? pads[2] : pT, pR = pads.Length > 3 ? pads[3] : pL;
-        int blocksH = (outH + pT + pB - (dH * (kH - 1) + 1)) / sH + 1;
-        int blocksW = (outW + pL + pR - (dW * (kW - 1) + 1)) / sW + 1;
-        if (C * kH * kW != colDim || blocksH * blocksW != L)
-            throw new InvalidOperationException($"Col2Im: input [{string.Join(",", xShape)}] does not hold C x {kH}x{kW} blocks of a {blocksH}x{blocksW} grid "
-                + $"(image {outH}x{outW}, strides {sH},{sW}, dilations {dH},{dW}, pads {pT},{pL},{pB},{pR}).");
-        ctx.Outputs[0].Shape = new[] { N, C, outH, outW };
-
-        // One thread per output position (gather): sums every block entry that im2col would have read from it.
-        int outCount = N * C * outH * outW;
-        var paramsBuf = reg.ParamsView(new float[] { C, L, kH, kW, outH, outW, sH, sW, pT, pL, blocksW, colDim, dH, dW });
-        reg.ElementWise.Col2Im(ctx.Inputs[0].Data, ctx.Outputs[0].Data, paramsBuf, outCount);
-    }
-}
 public class DeformConvOperator(OperatorRegistry reg) : IOnnxOperator
 {
     public string OpType => "DeformConv";
@@ -399,53 +226,7 @@ public class DeformConvOperator(OperatorRegistry reg) : IOnnxOperator
         reg.ElementWise.DeformConv(x.Data, w.Data, ctx.Inputs[2].Data, mask, bias, ctx.Outputs[0].Data, paramsBuf, totalOutput);
     }
 }
-public class RoiAlignOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "RoiAlign";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
-    {
-        // Input: X [N, C, H, W], rois [num_rois, 4], batch_indices [num_rois]
-        // Output: [num_rois, C, output_height, output_width]
-        int C = inputs[0][1];
-        int numRois = inputs.Length > 1 ? inputs[1][0] : 1;
-        int outH = attrs.ContainsKey("output_height") ? Convert.ToInt32(attrs["output_height"]) : 1;
-        int outW = attrs.ContainsKey("output_width") ? Convert.ToInt32(attrs["output_width"]) : 1;
-        return new[] { new[] { numRois, C, outH, outW } };
-    }
-    public void Execute(OnnxOpContext ctx)
-    {
-        // GPU RoiAlign — X and rois stay on device. Optional batch_indices staged into fparams.
-        var xShape = ctx.Inputs[0].Shape;
-        int C = xShape[1], H = xShape[2], W = xShape[3];
-        int numRois = ctx.Inputs[1].Shape[0];
-        int outH = ctx.GetInt("output_height", 1);
-        int outW = ctx.GetInt("output_width", 1);
-        float spatialScale = ctx.GetFloat("spatial_scale", 1f);
-        int samplingRatio = ctx.GetInt("sampling_ratio", 0);
-        int totalOut = numRois * C * outH * outW;
 
-        bool hasBatch = ctx.Inputs.Length > 2 && ctx.Inputs[2] != null && ctx.Inputs[2].ElementCount > 0;
-        float[] fparamsData;
-        if (hasBatch)
-        {
-            // Need host batch indices once — Require throws if unreadable (no silent zeros).
-            var batchIdx = OperatorInputReader.Require(reg, ctx, 2, OpType, "batch_indices");
-            fparamsData = new float[1 + numRois];
-            fparamsData[0] = spatialScale;
-            for (int i = 0; i < numRois; i++) fparamsData[1 + i] = batchIdx[i];
-        }
-        else
-        {
-            fparamsData = new float[] { spatialScale };
-        }
-
-        var paramsData = new float[] { C, H, W, outH, outW, samplingRatio, hasBatch ? 1 : 0 };
-        var paramsBuf = reg.ParamsView(paramsData);
-        var fparamsBuf = reg.ParamsView(fparamsData);
-        reg.ElementWise.RoiAlign(ctx.Inputs[0].Data, ctx.Inputs[1].Data, ctx.Outputs[0].Data,
-            paramsBuf, fparamsBuf, totalOut);
-    }
-}
 public class ConvIntegerOperator(OperatorRegistry reg) : IOnnxOperator
 {
     public string OpType => "ConvInteger";
@@ -944,12 +725,11 @@ public class OptionalGetElementOperator(OperatorRegistry reg) : IOnnxOperator
     public int[][] InferOutputShapes(int[][] i, Dictionary<string, object> a) => new[] { i.Length > 0 ? i[0] : new[] { 1 } };
     public void Execute(OnnxOpContext ctx)
     {
+        // since opset 18 a tensor or a sequence that is not optional passes through as it is
         var opt = ctx.GetInputValue(0);
-        if (opt.Kind != OnnxValueKind.Optional)
-            throw new InvalidOperationException("OptionalGetElement input must be Optional.");
-        if (!opt.OptionalHasValue || opt.OptionalValue == null)
+        if (opt.Kind == OnnxValueKind.Optional && (!opt.OptionalHasValue || opt.OptionalValue == null))
             throw new InvalidOperationException("OptionalGetElement on empty Optional.");
-        var inner = opt.OptionalValue;
+        var inner = opt.Kind == OnnxValueKind.Optional ? opt.OptionalValue! : opt;
         if (inner.Kind == OnnxValueKind.Tensor && inner.Tensor != null && ctx.Outputs.Length > 0)
         {
             int c = Math.Min(inner.Tensor.ElementCount, ctx.Outputs[0].ElementCount);
@@ -970,7 +750,7 @@ public class OptionalHasElementOperator(OperatorRegistry reg) : IOnnxOperator
     public void Execute(OnnxOpContext ctx)
     {
         float has;
-        if (ctx.Inputs.Length == 0)
+        if (ctx.InputNames.Length == 0 || string.IsNullOrEmpty(ctx.InputNames[0]))
             has = 0f;
         else
         {
@@ -1079,71 +859,52 @@ public class StringSplitOperator(OperatorRegistry reg) : IOnnxOperator
     }
 }
 
+/// <summary>
+/// ONNX ImageDecoder: the bytes of a picture file -&gt; [height, width, channels] of 0 to 255, in the order <c>pixel_format</c> says. No picture at all gives an empty one, as ONNX has it; a kind that
+/// <see cref="Preprocessing.PictureDecoder"/> does not read, and nobody else reads for it, is refused by name.
+/// </summary>
 public class ImageDecoderOperator(OperatorRegistry reg) : IOnnxOperator
 {
+    /// <inheritdoc/>
     public string OpType => "ImageDecoder";
+
+    /// <inheritdoc/>
     public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
-        => new[] { new[] { 1, 3, 224, 224 } }; // runtime shape set after decode
+        => new[] { new[] { 224, 224, attrs.TryGetValue("pixel_format", out var format) && format is "Grayscale" ? 1 : 3 } };        // a guess: the file says how large it is
+
+    private static readonly (int, string)[] Wanted = { (0, "encoded_stream") };
+
+    private static byte[]? Host(OnnxOpContext ctx) => ctx.TryGetHostInput(0) is { Kind: OnnxValueKind.Bytes } host ? host.AsBytes() : null;
+
+    private static byte[] Bytes(float[] values) => Array.ConvertAll(values, v => (byte)v);
+
+    /// <inheritdoc/>
     public void Execute(OnnxOpContext ctx)
     {
-        // ImageDecoder: PNG/JPEG/BMP bytes → float NHWC or NCHW. Never silent zeros.
-        byte[] bytes;
-        var host = ctx.TryGetHostInput(0);
-        if (host != null && host.Kind == OnnxValueKind.Bytes)
-            bytes = host.AsBytes();
-        else
-            throw new NotSupportedException(
-                "ImageDecoder requires HostValues Bytes input (PNG/JPEG/BMP). " +
-                "Pre-decode outside the graph or supply OnnxValue.FromBytes(...).");
-
-        var decoded = ImageDecoderHelper.DecodeToFloatRgb(bytes, out int h, out int w, out int c);
-        // Write into output if large enough; otherwise rent and set host tensor.
-        int need = h * w * c;
-        Tensor outTensor;
-        if (ctx.Outputs.Length > 0 && ctx.Outputs[0].ElementCount >= need)
-        {
-            ctx.Outputs[0].Shape = new[] { h, w, c };
-            ctx.Outputs[0].Data.SubView(0, need).CopyFromCPU(decoded);
-            outTensor = ctx.Outputs[0];
-        }
-        else
-        {
-            outTensor = ctx.Pool.Rent(new[] { h, w, c });
-            outTensor.Data.SubView(0, need).CopyFromCPU(decoded);
-        }
-        ctx.SetHostOutput(0, OnnxValue.FromTensor(outTensor));
+        var file = Host(ctx) ?? Bytes(OperatorInputReader.ReadGiven(reg, ctx, OpType, Wanted)[0]!);
+        var picture = Preprocessing.PictureDecoder.DecodeAsync(file);
+        Write(ctx, picture.IsCompleted ? picture.GetAwaiter().GetResult() : throw new NotSupportedException("ImageDecoder: this decoder needs RunAsync"));
     }
-}
 
-/// <summary>PNG → float RGB decoder for <see cref="ImageDecoderOperator"/> (uses <see cref="Preprocessing.PngDecoder"/>).</summary>
-internal static class ImageDecoderHelper
-{
-    public static float[] DecodeToFloatRgb(byte[] bytes, out int height, out int width, out int channels)
+    /// <inheritdoc/>
+    public async Task ExecuteAsync(OnnxOpContext ctx)
+        => Write(ctx, await Preprocessing.PictureDecoder.DecodeAsync(Host(ctx) ?? Bytes((await OperatorInputReader.ReadGivenAsync(reg, ctx, OpType, Wanted))[0]!)));
+
+    private void Write(OnnxOpContext ctx, Preprocessing.DecodedPicture? picture)
     {
-        if (bytes == null || bytes.Length < 8)
-            throw new InvalidOperationException("ImageDecoder: empty or too-short byte buffer.");
-
-        // PNG signature
-        if (bytes[0] == 0x89 && bytes[1] == 0x50)
+        string format = ctx.GetString("pixel_format", "RGB");
+        if (format is not ("RGB" or "BGR" or "Grayscale")) throw new InvalidOperationException($"ImageDecoder: pixel_format '{format}'");
+        int channels = format == "Grayscale" ? 1 : 3, count = picture == null ? 0 : picture.Width * picture.Height; var values = new float[count * channels];
+        for (int i = 0; i < count; i++)
         {
-            var rgba = Preprocessing.PngDecoder.DecodePixels(bytes)
-                ?? throw new NotSupportedException(
-                    "ImageDecoder: PNG decode failed (need 8-bit non-interlaced RGB/RGBA).");
-            var (w, h) = Preprocessing.PngDecoder.GetDimensions(bytes);
-            width = w; height = h; channels = 3;
-            int srcCh = rgba.Length / (w * h);
-            var result = new float[w * h * 3];
-            for (int i = 0; i < w * h; i++)
-            {
-                result[i * 3] = rgba[i * srcCh] / 255f;
-                result[i * 3 + 1] = rgba[i * srcCh + 1] / 255f;
-                result[i * 3 + 2] = rgba[i * srcCh + 2] / 255f;
-            }
-            return result;
+            int r = picture!.Rgba[i * 4], g = picture.Rgba[i * 4 + 1], b = picture.Rgba[i * 4 + 2];
+            if (channels == 1) values[i] = (r * 19595 + g * 38470 + b * 7471 + 0x8000) >> 16;                   // ITU-R 601, as the reference computes it
+            else { values[i * 3] = format == "RGB" ? r : b; values[i * 3 + 1] = g; values[i * 3 + 2] = format == "RGB" ? b : r; }
         }
-
-        throw new NotSupportedException(
-            "ImageDecoder currently decodes PNG only (JPEG/BMP: pre-decode outside the graph or extend PngDecoder).");
+        OutputShape.Set(ctx, 0, new[] { picture?.Height ?? 0, picture?.Width ?? 0, channels });
+        if (Graph.GraphExecutor.UseCaptureParamSlots) Kernels.CaptureParamArena.CaptureConstWrite(reg.Accelerator, ctx.Outputs[0].Data.SubView(0, values.Length), values);
+        else if (values.Length > 0) ctx.Outputs[0].Data.SubView(0, values.Length).CopyFromCPU(values);
+        ctx.SetHostOutput(0, OnnxValue.FromTensor(ctx.Outputs[0]));
     }
 }
 
@@ -1164,7 +925,7 @@ internal static class OuterScope
     /// without this the body receives nothing and fails to compile ("shapes=(?; ...)") or reads a tensor
     /// that was never bound.
     ///
-    /// "References but does not produce" is the whole rule: anything a node inside the body outputs, or
+    /// "References but does not produce" is the whole rule (<see cref="Graph.CompiledNode.FreeNames"/>): anything a node inside the body outputs, or
     /// that is an initializer or a declared input, belongs to the body. Everything else must come from
     /// outside.
     /// </remarks>
@@ -1177,47 +938,39 @@ internal static class OuterScope
         var scope = ctx.ScopeTensors;
         if (scope == null) return;
 
-        var produced = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var n in subgraph.Nodes)
-            foreach (var o in n.Outputs)
-                if (!string.IsNullOrEmpty(o)) produced.Add(o);
-        foreach (var init in subgraph.Initializers) produced.Add(init.Name);
-        foreach (var inp in subgraph.Inputs) produced.Add(inp.Name);
+        // Nested bodies count too: what an If inside a Loop's body reads from this graph has to be handed to the Loop's body first.
+        foreach (var inName in Graph.CompiledNode.FreeNames(subgraph))
+        {
+            if (into.ContainsKey(inName)) continue;
+            if (scope.TryGetValue(inName, out var t)) { into[inName] = t; continue; }
 
-        foreach (var n in subgraph.Nodes)
-            foreach (var inName in n.Inputs)
+            // ⚠️ Not every outer value is a TENSOR. Small shape/index values are resolved on the CPU and
+            // their dispatches ELIDED, so they live in runtimeConstants and never appear in the tensor
+            // map - which is exactly what a branch reading `Gather_output_0` needs. Materialise them
+            // into a small buffer so the body is self-contained: the compiler gets a shape (without one
+            // it infers nothing and crashes on the first node) and the executor gets a value.
+            //
+            // Rented under a stable name, so this reuses one buffer per value rather than allocating
+            // per execution - a per-call device allocation is what makes a graph uncapturable.
+            if (ctx.ConstantValues != null && ctx.ConstantValues.TryGetValue(inName, out var vals)
+                && vals != null && vals.Length > 0)
             {
-                if (string.IsNullOrEmpty(inName) || produced.Contains(inName)) continue;
-                if (into.ContainsKey(inName)) continue;
-                if (scope.TryGetValue(inName, out var t)) { into[inName] = t; continue; }
-
-                // ⚠️ Not every outer value is a TENSOR. Small shape/index values are resolved on the CPU and
-                // their dispatches ELIDED, so they live in runtimeConstants and never appear in the tensor
-                // map - which is exactly what a branch reading `Gather_output_0` needs. Materialise them
-                // into a small buffer so the body is self-contained: the compiler gets a shape (without one
-                // it infers nothing and crashes on the first node) and the executor gets a value.
-                //
-                // Rented under a stable name, so this reuses one buffer per value rather than allocating
-                // per execution - a per-call device allocation is what makes a graph uncapturable.
-                if (ctx.ConstantValues != null && ctx.ConstantValues.TryGetValue(inName, out var vals)
-                    && vals != null && vals.Length > 0)
-                {
-                    var buf = ctx.Pool.Rent(new[] { vals.Length }, "_outerscope_" + inName);
-                    buf.Data.SubView(0, vals.Length).CopyFromCPU(vals);
-                    into[inName] = new Tensor(buf.Data.SubView(0, vals.Length), new[] { vals.Length }, inName);
-                    if (TraceOuterScope)
-                        Console.WriteLine($"[OuterScope] '{inName}' materialised from runtimeConstants "
-                                        + $"({vals.Length} value(s)) - it was elided, not a live tensor");
-                    continue;
-                }
-
+                var buf = ctx.Pool.Rent(new[] { vals.Length }, "_outerscope_" + inName);
+                buf.Data.SubView(0, vals.Length).CopyFromCPU(vals);
+                into[inName] = new Tensor(buf.Data.SubView(0, vals.Length), new[] { vals.Length }, inName);
                 if (TraceOuterScope)
-                    // A referenced value the enclosing scope does not have. Naming it matters: the compile
-                    // failure downstream reports only "shapes=(?)", which cannot distinguish "never
-                    // captured" from "captured with an unknown shape".
-                    Console.WriteLine($"[OuterScope] '{inName}' referenced by the branch but NOT present in "
-                                    + $"the enclosing scope ({scope.Count} tensors live)");
+                    Console.WriteLine($"[OuterScope] '{inName}' materialised from runtimeConstants "
+                                    + $"({vals.Length} value(s)) - it was elided, not a live tensor");
+                continue;
             }
+
+            if (TraceOuterScope)
+                // A referenced value the enclosing scope does not have. Naming it matters: the compile
+                // failure downstream reports only "shapes=(?)", which cannot distinguish "never
+                // captured" from "captured with an unknown shape".
+                Console.WriteLine($"[OuterScope] '{inName}' referenced by the branch but NOT present in "
+                                + $"the enclosing scope ({scope.Count} tensors live)");
+        }
         if (TraceOuterScope)
             Console.WriteLine($"[OuterScope] captured {into.Count} tensor(s) for the branch: "
                             + string.Join(", ", into.Keys.Take(8)));
@@ -1257,20 +1010,32 @@ internal static class SubgraphRunner
         OnnxOpContext ctx, Onnx.OnnxGraphProto subgraph,
         Dictionary<string, Tensor> subgraphInputs)
     {
-        System.Threading.Interlocked.Increment(ref ExecutionCount);
-        var plan = GetOrBuildPlan(ctx, subgraph, subgraphInputs);
-        if (plan == null) return null;
-        return MergeDeclaredOutputs(subgraph, plan.Executor.Run(subgraphInputs), plan.Constants);
+        return ExecuteWithExecutor(ctx, subgraph, subgraphInputs).Result;
+    }
+
+    /// <summary>
+    /// What the host knows of a body's inputs in THIS run. It goes to the body with the run, never into its plan: a plan is reused for all runs of the same shapes, and the next
+    /// one may have other values (until 2026-12-25 they were part of the plan, and every later run computed with the first run's values).
+    /// </summary>
+    private static Dictionary<string, float[]> KnownValues(OnnxOpContext ctx, Onnx.OnnxGraphProto subgraph, Dictionary<string, Tensor> inputs)
+    {
+        var known = new Dictionary<string, float[]>(StringComparer.Ordinal);
+        if (ctx.ConstantValues != null)
+            foreach (var name in inputs.Keys)
+                if (ctx.ConstantValues.TryGetValue(name, out var values) && !subgraph.Inputs.Any(i => i.Name == name)) known[name] = values;
+        return known;
     }
 
     /// <summary><see cref="Execute"/>, also naming the branch executor whose pool the results came from.</summary>
+    /// <param name="known">Host values of the inputs in this run; null: what <paramref name="ctx"/> knows of the outer values.</param>
     public static (Dictionary<string, Tensor>? Result, Graph.GraphExecutor? Executor) ExecuteWithExecutor(
-        OnnxOpContext ctx, Onnx.OnnxGraphProto subgraph, Dictionary<string, Tensor> subgraphInputs)
+        OnnxOpContext ctx, Onnx.OnnxGraphProto subgraph, Dictionary<string, Tensor> subgraphInputs, Dictionary<string, float[]>? known = null)
     {
         System.Threading.Interlocked.Increment(ref ExecutionCount);
         var plan = GetOrBuildPlan(ctx, subgraph, subgraphInputs);
         if (plan == null) return (null, null);
-        return (MergeDeclaredOutputs(subgraph, plan.Executor.Run(subgraphInputs), plan.Constants), plan.Executor);
+        plan.Executor.HostInputValues = known ?? KnownValues(ctx, subgraph, subgraphInputs);
+        return (MergeDeclaredOutputs(subgraph, plan.Executor.Run(subgraphInputs), plan.Constants, subgraphInputs), plan.Executor);
     }
 
     /// <summary>
@@ -1282,12 +1047,13 @@ internal static class SubgraphRunner
     /// The copy is only ENQUEUED: a returned buffer is re-rented and written in queue order, after it.
     /// </summary>
     public static async Task<(Dictionary<string, Tensor>? Result, Graph.GraphExecutor? Executor)> ExecuteWithExecutorAsync(
-        OnnxOpContext ctx, Onnx.OnnxGraphProto subgraph, Dictionary<string, Tensor> subgraphInputs)
+        OnnxOpContext ctx, Onnx.OnnxGraphProto subgraph, Dictionary<string, Tensor> subgraphInputs, Dictionary<string, float[]>? known = null)
     {
         System.Threading.Interlocked.Increment(ref ExecutionCount);
         var plan = GetOrBuildPlan(ctx, subgraph, subgraphInputs);
         if (plan == null) return (null, null);
-        return (MergeDeclaredOutputs(subgraph, await plan.Executor.RunAsync(subgraphInputs), plan.Constants), plan.Executor);
+        plan.Executor.HostInputValues = known ?? KnownValues(ctx, subgraph, subgraphInputs);
+        return (MergeDeclaredOutputs(subgraph, await plan.Executor.RunAsync(subgraphInputs), plan.Constants, subgraphInputs), plan.Executor);
     }
 
     /// <summary>
@@ -1299,17 +1065,17 @@ internal static class SubgraphRunner
     /// <c>ExtractTensorScalar</c> hands it - which leaves the subgraph with ZERO nodes and its declared
     /// output produced by nothing. The executor then returns an empty result and the caller copies nothing,
     /// so the branch silently yields zeros. Declared outputs are part of the contract whether a node
-    /// computed them or not.
+    /// computed them or not. The same holds for an output that is an input or an outer value itself.
     /// </remarks>
     private static Dictionary<string, Tensor>? MergeDeclaredOutputs(
         Onnx.OnnxGraphProto subgraph, Dictionary<string, Tensor>? result,
-        Dictionary<string, Tensor> weights)
+        Dictionary<string, Tensor> weights, Dictionary<string, Tensor> inputs)
     {
         result ??= new Dictionary<string, Tensor>();
         foreach (var declared in subgraph.Outputs)
         {
             if (string.IsNullOrEmpty(declared.Name) || result.ContainsKey(declared.Name)) continue;
-            if (weights.TryGetValue(declared.Name, out var t)) result[declared.Name] = t;
+            if (weights.TryGetValue(declared.Name, out var t) || inputs.TryGetValue(declared.Name, out t)) result[declared.Name] = t;
         }
         return result;
     }
@@ -1327,10 +1093,7 @@ internal static class SubgraphRunner
         // ⚠️ The SAME cached plan as the sync path. This is the entry point the control-flow operators
         // actually use (IfOperator.ExecuteAsync -> here), so caching only the sync path left every real
         // execution rebuilding - and the crash it was meant to prevent still fired, from this line.
-        System.Threading.Interlocked.Increment(ref ExecutionCount);
-        var plan = GetOrBuildPlan(ctx, subgraph, subgraphInputs);
-        if (plan == null) return null;
-        return MergeDeclaredOutputs(subgraph, await plan.Executor.RunAsync(subgraphInputs), plan.Constants);
+        return (await ExecuteWithExecutorAsync(ctx, subgraph, subgraphInputs)).Result;
     }
 
     /// <summary>
@@ -1428,7 +1191,7 @@ internal static class SubgraphRunner
         if (ctx.Registry == null) return null;
 
         // Convert OnnxGraphProto to ModelGraph IR
-        var modelGraph = ConvertToModelGraph(subgraph, subgraphInputs);
+        var modelGraph = ConvertToModelGraph(ctx, subgraph, subgraphInputs);
 
         // Compile
         var compiler = new Graph.GraphCompiler(ctx.Registry);
@@ -1436,10 +1199,12 @@ internal static class SubgraphRunner
 
         // Build weights from subgraph initializers
         var weights = new Dictionary<string, Tensor>();
-        // Runtime constants visible to the body: the enclosing graph's, plus the body's own Constant nodes.
-        var subgraphConstants = ctx.ConstantValues != null
-            ? new Dictionary<string, float[]>(ctx.ConstantValues)
-            : new Dictionary<string, float[]>();
+        // Runtime constants visible to the body in every run: the enclosing graph's initializers, plus the body's own Constant nodes. Values the enclosing graph COMPUTED belong to
+        // one run: see KnownValues.
+        var subgraphConstants = new Dictionary<string, float[]>(StringComparer.Ordinal);
+        if (ctx.ConstantValues != null && ctx.IsInitializer != null)
+            foreach (var name in subgraphInputs.Keys)
+                if (ctx.IsInitializer(name) && ctx.ConstantValues.TryGetValue(name, out var values)) subgraphConstants[name] = values;
         foreach (var init in subgraph.Initializers)
         {
             var floats = init.ToFloatArray();
@@ -1448,7 +1213,9 @@ internal static class SubgraphRunner
                 var shape = init.Dims.Select(d => (int)d).ToArray();
                 if (shape.Length == 0) shape = new[] { floats.Length };
                 weights[init.Name] = ctx.Pool.AllocatePermanent(floats, shape, init.Name);
+                if (floats.Length <= 4096) subgraphConstants[init.Name] = floats;      // as below: what decides a shape is read on the host
             }
+            else if (init.Dims.Any(d => d == 0)) { weights[init.Name] = ctx.Pool.AllocatePermanent(new float[1], init.Dims.Select(d => (int)d).ToArray(), init.Name); subgraphConstants[init.Name] = floats; }
         }
 
         // A subgraph usually carries a lookup table as a Constant NODE rather than an initializer, and
@@ -1509,18 +1276,25 @@ internal static class SubgraphRunner
     /// The shapes are known at runtime, so they are declared here.
     /// </remarks>
     private static Graph.ModelGraph ConvertToModelGraph(
-        Onnx.OnnxGraphProto onnxGraph, Dictionary<string, Tensor>? outerScope = null)
+        OnnxOpContext ctx, Onnx.OnnxGraphProto onnxGraph, Dictionary<string, Tensor>? outerScope = null)
     {
         var graph = new Graph.ModelGraph { Name = onnxGraph.Name };
+        // ONNX rank-0 is recorded, never flattened away - see ModelGraph.ScalarTensorNames. Storage stays
+        // 1-element rank-1; only shape inference needs to tell a scalar from a [1] vector.
+        graph.ScalarTensorNames = new HashSet<string>(StringComparer.Ordinal);
+        // The element types decide what an operator computes (a quotient of integers is an integer, a quantized value has the range of its type), in a body as in the graph around it.
+        graph.InitializerDataTypes = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var value in onnxGraph.Inputs.Concat(onnxGraph.Outputs).Concat(onnxGraph.ValueInfo))
+            if (value.ElemType != 0) graph.InitializerDataTypes[value.Name] = value.ElemType;
+        foreach (var init in onnxGraph.Initializers) graph.InitializerDataTypes[init.Name] = init.DataType;
 
         foreach (var input in onnxGraph.Inputs)
         {
             if (onnxGraph.Initializers.Any(i => i.Name == input.Name)) continue;
-            graph.Inputs.Add(new Graph.GraphValueInfo
-            {
-                Name = input.Name,
-                Shape = input.Shape?.Select(d => (int)(d.DimValue ?? 1)).ToArray() ?? new[] { 1 }
-            });
+            // the tensor that is there says more than the declaration: that one often leaves dimensions open
+            var shape = outerScope != null && outerScope.TryGetValue(input.Name, out var given) ? (int[])given.Shape.Clone() : input.Shape.Select(d => (int)(d.DimValue ?? 1)).ToArray();
+            graph.Inputs.Add(new Graph.GraphValueInfo { Name = input.Name, Shape = shape });
+            if (shape.Length == 0) graph.ScalarTensorNames.Add(input.Name);
         }
 
         if (outerScope != null)
@@ -1535,6 +1309,9 @@ internal static class SubgraphRunner
                     Name = name,
                     Shape = (int[])tensor.Shape.Clone(),
                 });
+                if (tensor.Shape.Length == 0) graph.ScalarTensorNames.Add(name);
+                if (ctx.TensorTypes != null && ctx.TensorTypes.TryGetValue(name, out int type)) graph.InitializerDataTypes[name] = type;
+                else if (ctx.IntegerTensorNames?.Contains(name) == true) graph.InitializerDataTypes[name] = Onnx.OnnxDataType.INT64;
             }
         }
 
@@ -1543,13 +1320,9 @@ internal static class SubgraphRunner
             graph.Outputs.Add(new Graph.GraphValueInfo
             {
                 Name = output.Name,
-                Shape = output.Shape?.Select(d => (int)(d.DimValue ?? 1)).ToArray() ?? new[] { 1 }
+                Shape = output.Shape.Select(d => (int)(d.DimValue ?? -1)).ToArray()     // -1: open, the compiler keeps what it infers
             });
         }
-
-        // ONNX rank-0 is recorded, never flattened away - see ModelGraph.ScalarTensorNames. Storage stays
-        // 1-element rank-1; only shape inference needs to tell a scalar from a [1] vector.
-        graph.ScalarTensorNames = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var init in onnxGraph.Initializers)
         {
@@ -1575,6 +1348,7 @@ internal static class SubgraphRunner
                 if (valueAttr.T.ElementCount <= 1) graph.ScalarTensorNames.Add(n.Outputs[0]);
             }
             graph.Initializers[n.Outputs[0]] = dims;
+            graph.InitializerDataTypes[n.Outputs[0]] = valueAttr.T.DataType;
             foldedConstants.Add(n.Outputs[0]);
         }
 
@@ -1586,9 +1360,7 @@ internal static class SubgraphRunner
         graph.Nodes = onnxGraph.Nodes.Where(n => !(n.OpType == "Constant" && n.Outputs.Count > 0
                                                   && foldedConstants.Contains(n.Outputs[0]))).Select(n =>
         {
-            var typedAttrs = n.Attributes.ToDictionary(
-                a => a.Name,
-                a => Onnx.OnnxLoader.ConvertAttributePublic(a));
+            var typedAttrs = Onnx.OnnxLoader.ConvertAttributes(n);
 
             // Serialize typed attrs to JsonElement for GraphNode (which uses JsonElement)
             Dictionary<string, System.Text.Json.JsonElement>? jsonAttrs = null;
@@ -2084,473 +1856,7 @@ public class IfOperator(OperatorRegistry reg) : IOnnxOperator
     }
 }
 
-public class LoopOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "Loop";
-
-    /// <summary>
-    /// Output shapes come from the BODY subgraph, never from the inputs.
-    /// </summary>
-    /// <remarks>
-    /// ⚠️ This used to return <c>inputs[0]</c>, and <c>inputs[0]</c> of a Loop is the SCALAR max trip
-    /// count - so every output was allocated with one element, exactly the bug just fixed in
-    /// <c>If</c> (there it was the condition). Body outputs are
-    /// <c>[condition, carried..., scan_outputs...]</c> while the node's outputs are
-    /// <c>[carried..., scan_outputs...]</c>, so the carried shapes are the body's outputs offset by one.
-    /// <para>
-    /// A SCAN output gains a leading iteration dimension whose length is the trip count, which is not
-    /// knowable from shapes alone (it is a runtime value, and the loop may also stop early on its
-    /// condition). Rather than guess - guessing is what produced a scalar here before - a Loop with scan
-    /// outputs throws and says so. Loop-carried state alone is the common case and is handled exactly.
-    /// </para>
-    /// </remarks>
-    public int[][] InferOutputShapes(int[][] i, Dictionary<string, object> a)
-    {
-        if (!a.TryGetValue("body", out var bodyObj) || bodyObj is not Onnx.OnnxGraphProto body
-            || !SubgraphShapes.TryDeclaredOutputShapes(body, out var bodyShapes) || bodyShapes.Length < 1)
-            return new[] { i.Length > 2 ? i[2] : new[] { 1 } };
-
-        // Node inputs: [max_trip_count, condition, carried...]
-        int carried = Math.Max(0, i.Length - 2);
-        int bodyScanOutputs = bodyShapes.Length - 1 - carried;
-        if (bodyScanOutputs > 0)
-            throw new NotSupportedException(
-                $"Loop with {bodyScanOutputs} scan output(s) is not supported: the iteration dimension is a "
-                + "runtime trip count, so its shape cannot be inferred. Loop-carried state is supported.");
-
-        var result = new int[carried][];
-        for (int k = 0; k < carried; k++) result[k] = bodyShapes[k + 1];   // skip the body's condition
-        return result.Length > 0 ? result : new[] { new[] { 1 } };
-    }
-    public void Execute(OnnxOpContext ctx)
-    {
-        // Loop: Input[0]=max_trip_count, Input[1]=condition, Input[2+]=initial carried state
-        // Attr: body (GraphProto) — body inputs: [iteration, condition, carried...], outputs: [condition, carried..., scan_outputs...]
-        // Both of these are runtime scalars in a real model, so TryGetInputValues returned null for them
-        // and the loop silently fell back to its 100-iteration safety limit.
-        int maxTrips = 100; // safety limit
-        var tripVals = OperatorInputReader.Read(reg, ctx, 0);
-        if (tripVals != null && tripVals.Length > 0 && tripVals[0] > 0)
-            maxTrips = Math.Min((int)tripVals[0], 10000);
-
-        bool keepGoing = true;
-        var condVals = OperatorInputReader.Read(reg, ctx, 1);
-        if (condVals != null && condVals.Length > 0)
-            keepGoing = condVals[0] != 0f;
-
-        if (ctx.Attributes.TryGetValue("body", out var bodyObj) && bodyObj is Onnx.OnnxGraphProto bodyGraph)
-        {
-            // Initialize carried state from Input[2+]
-            int numCarried = ctx.Inputs.Length - 2;
-            var carriedState = new Tensor[numCarried];
-            for (int i = 0; i < numCarried && i + 2 < ctx.Inputs.Length; i++)
-                carriedState[i] = ctx.Inputs[i + 2];
-
-            // Iterate
-            for (int iter = 0; iter < maxTrips && keepGoing; iter++)
-            {
-                // Build body inputs: [iteration_num, condition, carried_state...]
-                var subInputs = new Dictionary<string, Tensor>();
-
-                // Body graph expects specific input names from its input list
-                var bodyInputNames = bodyGraph.Inputs.Select(i => i.Name).ToList();
-
-                // Input 0: iteration number (scalar)
-                if (bodyInputNames.Count > 0)
-                {
-                    var iterTensor = ctx.Pool.Rent(new[] { 1 }, "_loop_iter");
-                    iterTensor.Data.SubView(0, 1).CopyFromCPU(new[] { (float)iter });
-                    subInputs[bodyInputNames[0]] = iterTensor;
-                }
-
-                // Input 1: condition (scalar bool)
-                if (bodyInputNames.Count > 1)
-                {
-                    var condTensor = ctx.Pool.Rent(new[] { 1 }, "_loop_cond");
-                    condTensor.Data.SubView(0, 1).CopyFromCPU(new[] { keepGoing ? 1f : 0f });
-                    subInputs[bodyInputNames[1]] = condTensor;
-                }
-
-                // Input 2+: carried state
-                for (int i = 0; i < numCarried && i + 2 < bodyInputNames.Count; i++)
-                    subInputs[bodyInputNames[i + 2]] = carriedState[i];
-
-                // Also pass outer scope tensors
-                for (int i = 0; i < ctx.InputNames.Length; i++)
-                {
-                    if (!string.IsNullOrEmpty(ctx.InputNames[i]) && i < ctx.Inputs.Length && !subInputs.ContainsKey(ctx.InputNames[i]))
-                        subInputs[ctx.InputNames[i]] = ctx.Inputs[i];
-                }
-
-                var result = SubgraphRunner.Execute(ctx, bodyGraph, subInputs);
-                if (result == null) break;
-
-                // Body outputs: [0]=condition, [1+]=carried state, [numCarried+1+]=scan outputs
-                var bodyOutputNames = bodyGraph.Outputs.Select(o => o.Name).ToList();
-
-                // Output 0: updated condition
-                if (bodyOutputNames.Count > 0 && result.TryGetValue(bodyOutputNames[0], out var newCond))
-                {
-                    var cv = new float[1];
-                    newCond.Data.SubView(0, 1).CopyToCPU(cv);
-                    reg.Accelerator.Synchronize();
-                    keepGoing = cv[0] != 0f;
-                }
-
-                // Output 1+: updated carried state
-                for (int i = 0; i < numCarried && i + 1 < bodyOutputNames.Count; i++)
-                {
-                    if (result.TryGetValue(bodyOutputNames[i + 1], out var newState))
-                        carriedState[i] = newState;
-                }
-            }
-
-            // Copy final carried state to outputs
-            for (int i = 0; i < numCarried && i < ctx.Outputs.Length; i++)
-            {
-                int c = Math.Min(carriedState[i].ElementCount, ctx.Outputs[i].ElementCount);
-                if (c > 0) reg.ElementWise.Scale(carriedState[i].Data.SubView(0, c), ctx.Outputs[i].Data.SubView(0, c), c, 1f);
-            }
-            return;
-        }
-
-        // Fallback: pass through carried state
-        if (ctx.Inputs.Length > 2 && ctx.Outputs.Length > 0)
-        {
-            int c = Math.Min(ctx.Inputs[2].ElementCount, ctx.Outputs[0].ElementCount);
-            if (c > 0) reg.ElementWise.Scale(ctx.Inputs[2].Data.SubView(0, c), ctx.Outputs[0].Data.SubView(0, c), c, 1f);
-        }
-    }
-
-    /// <summary>Browser-safe async Loop: runs the body via the async subgraph runner and reads the
-    /// per-iteration loop condition back with the async <c>CopyToHostAsync</c> (the sync Execute
-    /// uses <c>CopyToCPU</c>+<c>Synchronize</c>, which throws on WebGPU/WebGL/Wasm).</summary>
-    public async Task ExecuteAsync(OnnxOpContext ctx)
-    {
-        int maxTrips = 100;
-        // ⚠️ Same logic lives in Execute and here, and GraphExecutor.RunAsync calls THIS one. Reading the
-        // trip count from compile-time constants returned null for a runtime scalar, so the loop silently
-        // fell back to its 100-iteration safety limit - measured as carried_final 100x the correct value.
-        var tripVals = await OperatorInputReader.ReadAsync(reg, ctx, 0);
-        if (tripVals != null && tripVals.Length > 0 && tripVals[0] > 0)
-            maxTrips = Math.Min((int)tripVals[0], 10000);
-
-        bool keepGoing = true;
-        var condVals = await OperatorInputReader.ReadAsync(reg, ctx, 1);
-        if (condVals != null && condVals.Length > 0)
-            keepGoing = condVals[0] != 0f;
-
-        if (ctx.Attributes.TryGetValue("body", out var bodyObj) && bodyObj is Onnx.OnnxGraphProto bodyGraph)
-        {
-            int numCarried = ctx.Inputs.Length - 2;
-            var carriedState = new Tensor[numCarried];
-            for (int i = 0; i < numCarried && i + 2 < ctx.Inputs.Length; i++)
-                carriedState[i] = ctx.Inputs[i + 2];
-
-            for (int iter = 0; iter < maxTrips && keepGoing; iter++)
-            {
-                var subInputs = new Dictionary<string, Tensor>();
-                var bodyInputNames = bodyGraph.Inputs.Select(i => i.Name).ToList();
-
-                if (bodyInputNames.Count > 0)
-                {
-                    var iterTensor = ctx.Pool.Rent(new[] { 1 }, "_loop_iter");
-                    iterTensor.Data.SubView(0, 1).CopyFromCPU(new[] { (float)iter });
-                    subInputs[bodyInputNames[0]] = iterTensor;
-                }
-
-                if (bodyInputNames.Count > 1)
-                {
-                    var condTensor = ctx.Pool.Rent(new[] { 1 }, "_loop_cond");
-                    condTensor.Data.SubView(0, 1).CopyFromCPU(new[] { keepGoing ? 1f : 0f });
-                    subInputs[bodyInputNames[1]] = condTensor;
-                }
-
-                for (int i = 0; i < numCarried && i + 2 < bodyInputNames.Count; i++)
-                    subInputs[bodyInputNames[i + 2]] = carriedState[i];
-
-                for (int i = 0; i < ctx.InputNames.Length; i++)
-                {
-                    if (!string.IsNullOrEmpty(ctx.InputNames[i]) && i < ctx.Inputs.Length && !subInputs.ContainsKey(ctx.InputNames[i]))
-                        subInputs[ctx.InputNames[i]] = ctx.Inputs[i];
-                }
-
-                var result = await SubgraphRunner.ExecuteAsync(ctx, bodyGraph, subInputs);
-                if (result == null) break;
-
-                var bodyOutputNames = bodyGraph.Outputs.Select(o => o.Name).ToList();
-
-                // Output 0: updated condition — async GPU->CPU readback (browser-safe).
-                if (bodyOutputNames.Count > 0 && result.TryGetValue(bodyOutputNames[0], out var newCond))
-                {
-                    using var condBuf = reg.Accelerator.Allocate1D<float>(1);
-                    condBuf.View.SubView(0, 1).CopyFrom(newCond.Data.SubView(0, 1));
-                    var cv = await condBuf.CopyToHostAsync<float>(0, 1);
-                    keepGoing = cv[0] != 0f;
-                }
-
-                for (int i = 0; i < numCarried && i + 1 < bodyOutputNames.Count; i++)
-                {
-                    if (result.TryGetValue(bodyOutputNames[i + 1], out var newState))
-                        carriedState[i] = newState;
-                }
-            }
-
-            for (int i = 0; i < numCarried && i < ctx.Outputs.Length; i++)
-            {
-                int c = Math.Min(carriedState[i].ElementCount, ctx.Outputs[i].ElementCount);
-                if (c > 0) reg.ElementWise.Scale(carriedState[i].Data.SubView(0, c), ctx.Outputs[i].Data.SubView(0, c), c, 1f);
-            }
-            return;
-        }
-
-        if (ctx.Inputs.Length > 2 && ctx.Outputs.Length > 0)
-        {
-            int c = Math.Min(ctx.Inputs[2].ElementCount, ctx.Outputs[0].ElementCount);
-            if (c > 0) reg.ElementWise.Scale(ctx.Inputs[2].Data.SubView(0, c), ctx.Outputs[0].Data.SubView(0, c), c, 1f);
-        }
-    }
-}
-
-public class ScanOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "Scan";
-
-    /// <summary>
-    /// Output shapes come from the BODY subgraph, with the sequence length taken from the scanned input.
-    /// </summary>
-    /// <remarks>
-    /// ⚠️ This used to return <c>inputs[0]</c> - the first STATE input - so every output was sized like it,
-    /// the same class of bug as <c>If</c> and <c>Loop</c>.
-    /// <para>
-    /// Unlike Loop, Scan is fully inferable: its scan outputs gain a leading dimension equal to the
-    /// SEQUENCE LENGTH, and that is the leading dimension of the scanned input, which is a shape and
-    /// therefore known at compile time. Node inputs are <c>[state..., scan_input...]</c>, body outputs are
-    /// <c>[state..., scan_output...]</c> (no condition, unlike Loop).
-    /// </para>
-    /// </remarks>
-    public int[][] InferOutputShapes(int[][] i, Dictionary<string, object> a)
-    {
-        if (!a.TryGetValue("body", out var bodyObj) || bodyObj is not Onnx.OnnxGraphProto body
-            || !SubgraphShapes.TryDeclaredOutputShapes(body, out var bodyShapes) || bodyShapes.Length == 0)
-            return new[] { i.Length > 0 ? i[0] : new[] { 1 } };
-
-        int numScanInputs = a.TryGetValue("num_scan_inputs", out var nsi) ? Convert.ToInt32(nsi) : 1;
-        int numState = Math.Max(0, i.Length - numScanInputs);
-        int numScanOutputs = Math.Max(0, bodyShapes.Length - numState);
-
-        // The scanned input's leading dimension IS the sequence length.
-        int seqLen = 1;
-        if (numState < i.Length && i[numState] is { Length: > 0 } firstScanned) seqLen = firstScanned[0];
-
-        var result = new int[bodyShapes.Length][];
-        for (int k = 0; k < numState && k < bodyShapes.Length; k++)
-            result[k] = bodyShapes[k];                            // final state: same shape as body state
-        for (int j = 0; j < numScanOutputs; j++)
-        {
-            var perStep = bodyShapes[numState + j];
-            var stacked = new int[perStep.Length + 1];
-            stacked[0] = seqLen;                                  // stacked over the sequence
-            Array.Copy(perStep, 0, stacked, 1, perStep.Length);
-            result[numState + j] = stacked;
-        }
-        return result;
-    }
-    public void Execute(OnnxOpContext ctx)
-    {
-        // Scan: sequential scan over input sequence, applying body subgraph at each step.
-        // Inputs: [state_0..state_N, scan_input_0..scan_input_M]
-        // Outputs: [final_state_0..state_N, scan_output_0..scan_output_M]
-        // Attr: body (GraphProto), num_scan_inputs (int)
-        int numScanInputs = ctx.GetInt("num_scan_inputs", 1);
-
-        if (ctx.Attributes.TryGetValue("body", out var bodyObj) && bodyObj is Onnx.OnnxGraphProto bodyGraph)
-        {
-            int numStateInputs = ctx.Inputs.Length - numScanInputs;
-            if (numStateInputs < 0) numStateInputs = 0;
-
-            // Initialize state from initial state inputs
-            var state = new Tensor[numStateInputs];
-            for (int i = 0; i < numStateInputs; i++)
-                state[i] = ctx.Inputs[i];
-
-            // Determine sequence length from first scan input
-            int seqLen = 1;
-            if (numScanInputs > 0 && numStateInputs < ctx.Inputs.Length)
-            {
-                var scanInput = ctx.Inputs[numStateInputs];
-                seqLen = scanInput.Shape[0]; // scan along first dimension
-            }
-
-            var bodyInputNames = bodyGraph.Inputs.Select(i => i.Name).ToList();
-            var bodyOutputNames = bodyGraph.Outputs.Select(o => o.Name).ToList();
-
-            // Process each sequence element
-            for (int step = 0; step < seqLen; step++)
-            {
-                var subInputs = new Dictionary<string, Tensor>();
-
-                // State inputs
-                for (int i = 0; i < numStateInputs && i < bodyInputNames.Count; i++)
-                    subInputs[bodyInputNames[i]] = state[i];
-
-                // Scan inputs: slice along sequence dimension
-                for (int si = 0; si < numScanInputs; si++)
-                {
-                    int inputIdx = numStateInputs + si;
-                    int bodyIdx = numStateInputs + si;
-                    if (inputIdx < ctx.Inputs.Length && bodyIdx < bodyInputNames.Count)
-                    {
-                        var fullInput = ctx.Inputs[inputIdx];
-                        int sliceSize = fullInput.ElementCount / seqLen;
-                        var slice = ctx.Pool.Rent(fullInput.Shape[1..], "_scan_slice");
-                        reg.ElementWise.Scale(fullInput.Data.SubView(step * sliceSize, sliceSize), slice.Data.SubView(0, sliceSize), sliceSize, 1f);
-                        subInputs[bodyInputNames[bodyIdx]] = slice;
-                    }
-                }
-
-                // Also pass outer scope tensors
-                for (int i = 0; i < ctx.InputNames.Length; i++)
-                {
-                    if (!string.IsNullOrEmpty(ctx.InputNames[i]) && i < ctx.Inputs.Length && !subInputs.ContainsKey(ctx.InputNames[i]))
-                        subInputs[ctx.InputNames[i]] = ctx.Inputs[i];
-                }
-
-                var result = SubgraphRunner.Execute(ctx, bodyGraph, subInputs);
-                if (result == null) break;
-
-                // Body outputs: [state_0..state_N, scan_output_0..scan_output_M]
-                for (int i = 0; i < numStateInputs && i < bodyOutputNames.Count; i++)
-                {
-                    if (result.TryGetValue(bodyOutputNames[i], out var newState))
-                        state[i] = newState;
-                }
-
-                // ⚠️ SCAN OUTPUTS were never written - the loop tracked state and ignored everything after
-                // it, so `stacked` came back all zeros while the final state was correct. Each step's body
-                // output is one slice of the stacked result, written at this step's offset.
-                for (int j = 0; numStateInputs + j < bodyOutputNames.Count; j++)
-                {
-                    int outIdx = numStateInputs + j;
-                    if (outIdx >= ctx.Outputs.Length) break;
-                    if (!result.TryGetValue(bodyOutputNames[outIdx], out var stepOut)) continue;
-                    int per = stepOut.ElementCount;
-                    int offset = step * per;
-                    if (per > 0 && offset + per <= ctx.Outputs[outIdx].ElementCount)
-                        reg.ElementWise.Scale(stepOut.Data.SubView(0, per),
-                            ctx.Outputs[outIdx].Data.SubView(offset, per), per, 1f);
-                }
-            }
-
-            // Copy final state to state outputs
-            for (int i = 0; i < numStateInputs && i < ctx.Outputs.Length; i++)
-            {
-                int c = Math.Min(state[i].ElementCount, ctx.Outputs[i].ElementCount);
-                if (c > 0) reg.ElementWise.Scale(state[i].Data.SubView(0, c), ctx.Outputs[i].Data.SubView(0, c), c, 1f);
-            }
-            return;
-        }
-
-        // Fallback: pass through input
-        if (ctx.Inputs.Length > 0 && ctx.Outputs.Length > 0)
-        {
-            int c = Math.Min(ctx.Inputs[0].ElementCount, ctx.Outputs[0].ElementCount);
-            if (c > 0) reg.ElementWise.Scale(ctx.Inputs[0].Data.SubView(0, c), ctx.Outputs[0].Data.SubView(0, c), c, 1f);
-        }
-    }
-
-    /// <summary>Browser-safe async Scan: identical sequential scan but runs the body subgraph via
-    /// the async subgraph runner (so any GPU-&gt;CPU readback inside the body uses the async path).</summary>
-    public async Task ExecuteAsync(OnnxOpContext ctx)
-    {
-        int numScanInputs = ctx.GetInt("num_scan_inputs", 1);
-
-        if (ctx.Attributes.TryGetValue("body", out var bodyObj) && bodyObj is Onnx.OnnxGraphProto bodyGraph)
-        {
-            int numStateInputs = ctx.Inputs.Length - numScanInputs;
-            if (numStateInputs < 0) numStateInputs = 0;
-
-            var state = new Tensor[numStateInputs];
-            for (int i = 0; i < numStateInputs; i++)
-                state[i] = ctx.Inputs[i];
-
-            int seqLen = 1;
-            if (numScanInputs > 0 && numStateInputs < ctx.Inputs.Length)
-            {
-                var scanInput = ctx.Inputs[numStateInputs];
-                seqLen = scanInput.Shape[0];
-            }
-
-            var bodyInputNames = bodyGraph.Inputs.Select(i => i.Name).ToList();
-            var bodyOutputNames = bodyGraph.Outputs.Select(o => o.Name).ToList();
-
-            for (int step = 0; step < seqLen; step++)
-            {
-                var subInputs = new Dictionary<string, Tensor>();
-
-                for (int i = 0; i < numStateInputs && i < bodyInputNames.Count; i++)
-                    subInputs[bodyInputNames[i]] = state[i];
-
-                for (int si = 0; si < numScanInputs; si++)
-                {
-                    int inputIdx = numStateInputs + si;
-                    int bodyIdx = numStateInputs + si;
-                    if (inputIdx < ctx.Inputs.Length && bodyIdx < bodyInputNames.Count)
-                    {
-                        var fullInput = ctx.Inputs[inputIdx];
-                        int sliceSize = fullInput.ElementCount / seqLen;
-                        var slice = ctx.Pool.Rent(fullInput.Shape[1..], "_scan_slice");
-                        reg.ElementWise.Scale(fullInput.Data.SubView(step * sliceSize, sliceSize), slice.Data.SubView(0, sliceSize), sliceSize, 1f);
-                        subInputs[bodyInputNames[bodyIdx]] = slice;
-                    }
-                }
-
-                for (int i = 0; i < ctx.InputNames.Length; i++)
-                {
-                    if (!string.IsNullOrEmpty(ctx.InputNames[i]) && i < ctx.Inputs.Length && !subInputs.ContainsKey(ctx.InputNames[i]))
-                        subInputs[ctx.InputNames[i]] = ctx.Inputs[i];
-                }
-
-                var result = await SubgraphRunner.ExecuteAsync(ctx, bodyGraph, subInputs);
-                if (result == null) break;
-
-                for (int i = 0; i < numStateInputs && i < bodyOutputNames.Count; i++)
-                {
-                    if (result.TryGetValue(bodyOutputNames[i], out var newState))
-                        state[i] = newState;
-                }
-
-                // ⚠️ SCAN OUTPUTS were never written - the loop tracked state and ignored everything after
-                // it, so `stacked` came back all zeros while the final state was correct. Each step's body
-                // output is one slice of the stacked result, written at this step's offset.
-                for (int j = 0; numStateInputs + j < bodyOutputNames.Count; j++)
-                {
-                    int outIdx = numStateInputs + j;
-                    if (outIdx >= ctx.Outputs.Length) break;
-                    if (!result.TryGetValue(bodyOutputNames[outIdx], out var stepOut)) continue;
-                    int per = stepOut.ElementCount;
-                    int offset = step * per;
-                    if (per > 0 && offset + per <= ctx.Outputs[outIdx].ElementCount)
-                        reg.ElementWise.Scale(stepOut.Data.SubView(0, per),
-                            ctx.Outputs[outIdx].Data.SubView(offset, per), per, 1f);
-                }
-            }
-
-            for (int i = 0; i < numStateInputs && i < ctx.Outputs.Length; i++)
-            {
-                int c = Math.Min(state[i].ElementCount, ctx.Outputs[i].ElementCount);
-                if (c > 0) reg.ElementWise.Scale(state[i].Data.SubView(0, c), ctx.Outputs[i].Data.SubView(0, c), c, 1f);
-            }
-            return;
-        }
-
-        if (ctx.Inputs.Length > 0 && ctx.Outputs.Length > 0)
-        {
-            int c = Math.Min(ctx.Inputs[0].ElementCount, ctx.Outputs[0].ElementCount);
-            if (c > 0) reg.ElementWise.Scale(ctx.Inputs[0].Data.SubView(0, c), ctx.Outputs[0].Data.SubView(0, c), c, 1f);
-        }
-    }
-}
+// Loop and Scan: ControlFlowOperators.cs
 // RNN, LSTM, GRU moved to RecurrentOperators.cs with full implementations
 
 /// <summary>
@@ -2564,6 +1870,15 @@ public class ScanOperator(OperatorRegistry reg) : IOnnxOperator
 /// </remarks>
 internal static class SubgraphShapes
 {
+    /// <summary>
+    /// What a body's output will look like as far as its declaration says: an open dimension is given as 1. <paramref name="isKnown"/>: nothing was open.
+    /// </summary>
+    public static int[] Predicted(Onnx.OnnxValueInfoProto declared, out bool isKnown)
+    {
+        isKnown = (declared.HasShape || declared.Shape.Count > 0) && declared.Shape.All(d => d.DimValue is >= 0);
+        return declared.Shape.Select(d => d.DimValue is >= 0 and var v ? (int)v : 1).ToArray();
+    }
+
     /// <summary>Declared output shapes of a subgraph, or false if any dimension is symbolic.</summary>
     public static bool TryDeclaredOutputShapes(Onnx.OnnxGraphProto sub, out int[][] shapes)
     {
@@ -2641,8 +1956,6 @@ internal static class SubgraphOutputCopy
         Tensor tensor, string name)
     {
         var dst = ctx.Outputs[outIdx];
-        if (tensor.ElementCount <= 0) return;
-
         if (dst == null || !dst.Shape.AsSpan().SequenceEqual(tensor.Shape))
         {
             // 🔴 The adopted buffer takes the NODE'S OUTPUT NAME, after the unused compile-time buffer goes back.
@@ -2657,12 +1970,14 @@ internal static class SubgraphOutputCopy
             string? outName = outIdx < ctx.OutputNames.Length ? ctx.OutputNames[outIdx] : null;
             bool ownName = !string.IsNullOrEmpty(outName) && dst != null && dst.Name == outName && ctx.Pool.ReturnIfOwned(dst);
             var adopted = ctx.Pool.Rent(tensor.Shape, ownName ? outName : "_branchout_" + name);
-            reg.ElementWise.Scale(tensor.Data.SubView(0, tensor.ElementCount),
-                                  adopted.Data.SubView(0, tensor.ElementCount), tensor.ElementCount, 1f);
+            if (tensor.ElementCount > 0)     // an empty result still has a shape
+                reg.ElementWise.Scale(tensor.Data.SubView(0, tensor.ElementCount),
+                                      adopted.Data.SubView(0, tensor.ElementCount), tensor.ElementCount, 1f);
             ctx.Outputs[outIdx] = adopted;   // aliases the executor's nodeOutputs - see OnnxOpContext.Outputs
             return;
         }
 
+        if (tensor.ElementCount <= 0) return;
         reg.ElementWise.Scale(tensor.Data.SubView(0, tensor.ElementCount),
                               dst.Data.SubView(0, tensor.ElementCount), tensor.ElementCount, 1f);
     }

@@ -123,6 +123,7 @@ public class GraphCompiler
     {
       try
       {
+        ContribLowering.Lower(graph);
         QuantizedLowering.Lower(graph);
         // Apply graph optimizations (operator fusion) before compilation
         var preOptimizeInitializers = new HashSet<string>(graph.Initializers.Keys);
@@ -253,6 +254,13 @@ public class GraphCompiler
             try { attrs = node.GetTypedAttributes(); }
             catch (Exception ex) { throw new InvalidOperationException($"Node {nodeCompileIdx} '{node.OpType}': attribute parse failed — {ex.Message}"); }
 
+            if (op is IOptionalOutputs)
+            {
+                long named = 0;
+                for (int o = 0; o < node.Outputs.Count; o++) if (!string.IsNullOrEmpty(node.Outputs[o])) named |= 1L << o;
+                attrs[IOptionalOutputs.Attribute] = named;
+            }
+
             // Gather input shapes (empty string = optional ONNX input, use empty shape)
             var inputShapes = node.Inputs
                 .Select(name => string.IsNullOrEmpty(name) ? Array.Empty<int>()
@@ -290,6 +298,13 @@ public class GraphCompiler
                 for (int i = 0; i < cosDimVals.Length; i++) cosDims[i] = (long)cosDimVals[i];
                 attrs["_resolved_shape"] = cosDims;
             }
+
+            // The length of OneHot's new axis and of a window are values too.
+            if (node.OpType == "OneHot" && node.Inputs.Count >= 2 && graph.ConstantData != null && graph.ConstantData.TryGetValue(node.Inputs[1], out var depthVals) && depthVals.Length == 1)
+                attrs[Operators.OneHotOperator.Depth] = (long)depthVals[0];
+            if (node.OpType is "HannWindow" or "HammingWindow" or "BlackmanWindow" && node.Inputs.Count >= 1 && graph.ConstantData != null
+                && graph.ConstantData.TryGetValue(node.Inputs[0], out var windowVals) && windowVals.Length == 1)
+                attrs[Operators.WindowOperator.Size] = (long)windowVals[0];
 
             // Unsqueeze/Squeeze moved `axes` from an attribute to an INPUT in opset 13, and shape inference
             // is handed only shapes - so it silently returned the input rank unchanged and the inserted
@@ -344,11 +359,36 @@ public class GraphCompiler
             // Col2Im's image_shape and block_shape are INPUTS (opset 18), not attributes: fold their values in before inference, as for STFT.
             if (node.OpType == "Col2Im" && graph.ConstantData != null)
             {
-                if (node.Inputs.Count >= 2 && graph.ConstantData.TryGetValue(node.Inputs[1], out var imgVals) && imgVals.Length >= 2)
+                if (node.Inputs.Count >= 2 && graph.ConstantData.TryGetValue(node.Inputs[1], out var imgVals) && imgVals.Length >= 1)
                     attrs["_resolved_image_shape"] = imgVals.Select(v => (long)v).ToArray();
-                if (node.Inputs.Count >= 3 && graph.ConstantData.TryGetValue(node.Inputs[2], out var blkVals) && blkVals.Length >= 2)
+                if (node.Inputs.Count >= 3 && graph.ConstantData.TryGetValue(node.Inputs[2], out var blkVals) && blkVals.Length >= 1)
                     attrs["_resolved_block_shape"] = blkVals.Select(v => (long)v).ToArray();
             }
+
+            if (node.OpType == "CropAndResize" && node.Inputs.Count > 3 && graph.ConstantData != null && graph.ConstantData.TryGetValue(node.Inputs[3], out var cropSize))
+                attrs["_resolved_size"] = Array.ConvertAll(cropSize, v => (long)v);
+            if (node.OpType == "RelativePositionBias" && node.Inputs.Count > 2 && graph.ConstantData != null && graph.ConstantData.TryGetValue(node.Inputs[1], out var queryLength) && queryLength.Length == 1
+                && graph.ConstantData.TryGetValue(node.Inputs[2], out var keyLength) && keyLength.Length == 1)
+                attrs["_resolved_size"] = new[] { (long)queryLength[0], (long)keyLength[0] };
+            if (node.OpType == "ConvTransposeWithDynamicPads" && node.Inputs.Count > 2 && graph.ConstantData != null && graph.ConstantData.TryGetValue(node.Inputs[2], out var givenPads))
+                attrs["pads"] = Array.ConvertAll(givenPads, v => (long)v);
+
+            if (node.OpType == "AffineGrid" && node.Inputs.Count > 1 && graph.ConstantData != null && graph.ConstantData.TryGetValue(node.Inputs[1], out var gridSize))
+                attrs["_resolved_size"] = Array.ConvertAll(gridSize, v => (long)v);
+
+            if (node.OpType is "DFT" or "MelWeightMatrix" && graph.ConstantData != null)
+            {
+                float? Constant(int input) => node.Inputs.Count > input && graph.ConstantData.TryGetValue(node.Inputs[input], out var v) && v.Length > 0 ? v[0] : null;
+                if (node.OpType == "MelWeightMatrix") { if (Constant(0) is { } mels && Constant(1) is { } bins) attrs["_resolved_size"] = new[] { (long)mels, (long)bins }; }
+                else
+                {
+                    if (Constant(1) is { } length) attrs["_resolved_dft_length"] = (long)length;
+                    if (Constant(2) is { } axis) attrs["_resolved_axis"] = (long)axis;
+                }
+            }
+
+            if (node.OpType == "Unpack" && node.Inputs.Count > 1 && graph.ConstantData != null && graph.ConstantData.TryGetValue(node.Inputs[1], out var codeCount) && codeCount.Length > 0)
+                attrs["_resolved_count"] = (long)codeCount[0];
 
             // Infer output shapes
             int[][]? outputShapes = TryInferOutputShapes(op, inputShapes, attrs, out var shapeEx);
@@ -661,6 +701,12 @@ public class GraphCompiler
                 var padAmounts = new long[padAmountVals.Length];
                 for (int d = 0; d < padAmountVals.Length; d++) padAmounts[d] = padAmountVals[d];
                 attrs["_resolved_pads"] = padAmounts;
+                if (node.Inputs.Count > 3 && !string.IsNullOrEmpty(node.Inputs[3]))
+                {
+                    // for these axes only (opset 18); axes that are not known leave the amounts unknown too
+                    if (graph.ConstantData.TryGetValue(node.Inputs[3], out var padAxes)) attrs["_resolved_axes"] = Array.ConvertAll(padAxes, a => (long)a);
+                    else attrs.Remove("_resolved_pads");
+                }
             }
 
             // 🔴 STFT's FRAME STEP IS AN INPUT VALUE, and shape inference only sees SHAPES - so it fell back
@@ -937,10 +983,14 @@ public class GraphCompiler
             {
                 if (node.Outputs.Count > 0)
                 {
-                    graph.ConstantData[node.Outputs[0]] = castData;
-                    // Float: Cast may truncate (e.g., float→int64), apply Floor for int casts
-                    if (graph.FloatConstantData!.TryGetValue(node.Inputs[0], out var fCast))
-                        graph.FloatConstantData[node.Outputs[0]] = fCast; // preserve float through cast
+                    // what the operator gives: from the values with their fraction where they are known
+                    int castType = attrs.TryGetValue("to", out var castTarget) ? Convert.ToInt32(castTarget) : Onnx.OnnxDataType.FLOAT;
+                    var castSource = graph.FloatConstantData!.TryGetValue(node.Inputs[0], out var fCast) ? fCast : Array.ConvertAll(castData, v => (float)v);
+                    var castResult = Array.ConvertAll(castSource, v => ElementTypes.Convert(v, castType, fCast != null));
+                    graph.FloatConstantData[node.Outputs[0]] = castResult;
+                    // the integers themselves where the type has room for them: a float holds only 24 of their binary digits
+                    graph.ConstantData[node.Outputs[0]] = fCast == null && castType is Onnx.OnnxDataType.INT32 or Onnx.OnnxDataType.INT64 ? castData
+                        : Array.ConvertAll(castResult, v => v < int.MinValue ? int.MinValue : v >= int.MaxValue ? int.MaxValue : (int)v);
                 }
             }
 
@@ -1060,18 +1110,7 @@ public class GraphCompiler
                 if (graph.ConstantData != null && graph.ConstantData.TryGetValue(shapeTensorName, out var targetDims))
                 {
                     int inputElems = inputShapes[0].Aggregate(1, (a, b) => a * b);
-                    var outShape = targetDims.ToArray();
-                    // Handle 0 dims (copy from input shape)
-                    for (int j = 0; j < outShape.Length; j++)
-                        if (outShape[j] == 0 && j < inputShapes[0].Length) outShape[j] = inputShapes[0][j];
-                    int negIdx = Array.IndexOf(outShape, -1);
-                    if (negIdx >= 0)
-                    {
-                        int knownProduct = 1;
-                        for (int j = 0; j < outShape.Length; j++)
-                            if (j != negIdx) knownProduct *= outShape[j];
-                        outShape[negIdx] = knownProduct > 0 ? inputElems / knownProduct : 1;
-                    }
+                    var outShape = Operators.ReshapeOperator.Target(targetDims, inputShapes[0], inputElems, attrs.TryGetValue("allowzero", out var literalZero) && Convert.ToInt32(literalZero) != 0);
                     outputShapes = new[] { outShape };
                 }
                 else
@@ -1158,60 +1197,18 @@ public class GraphCompiler
                 }
             }
 
-            // Special-case: Upsample/Resize need scales or sizes to compute output shape.
-            // Scales tensor is the second input for Upsample, or third/fourth for Resize.
+            // Special-case: the shape of an Upsample or Resize follows from its scales or sizes. Scales come from the float values: whole numbers would make 0 of 0.5
             if (node.OpType is "Upsample" or "Resize" && graph.ConstantData != null)
             {
-                // Try scales from input[1] (Upsample) or input[2] (Resize)
-                int scalesIdx = node.OpType == "Upsample" ? 1 : 2;
-                // Resize also has optional sizes at input[3]
-                int sizesIdx = 3;
-
+                const int sizesIdx = 3;
+                float[]? ValuesOf(int slot)
+                {
+                    if (slot >= node.Inputs.Count || string.IsNullOrEmpty(node.Inputs[slot])) return null;
+                    if (slot != sizesIdx && graph.FloatConstantData != null && graph.FloatConstantData.TryGetValue(node.Inputs[slot], out var fractions)) return fractions;
+                    return graph.ConstantData!.TryGetValue(node.Inputs[slot], out var whole) ? Array.ConvertAll(whole, v => (float)v) : null;
+                }
                 bool resolved = false;
-
-                // Try sizes first (Resize input[3]) — absolute output dimensions
-                if (!resolved && node.OpType == "Resize" && node.Inputs.Count > sizesIdx
-                    && !string.IsNullOrEmpty(node.Inputs[sizesIdx])
-                    && graph.ConstantData.TryGetValue(node.Inputs[sizesIdx], out var sizesData)
-                    && sizesData.Length == inputShapes[0].Length)
-                {
-                    var outShape = sizesData.ToArray();
-                    // Replace 0s with input dims
-                    for (int j = 0; j < outShape.Length; j++)
-                        if (outShape[j] <= 0) outShape[j] = inputShapes[0][j];
-                    outputShapes = new[] { outShape };
-                    resolved = true;
-                }
-
-                // Try scales — multiply input dimensions by scale factors.
-                // MUST use FloatConstantData: scale factors like [1.0, 1.0, 2.0, 2.0] truncate
-                // to [1, 1, 2, 2] in int ConstantData (OK), but the computation chain that
-                // PRODUCES them goes through Mul(dim, 0.5) where 0.5→0 in int kills the chain.
-                if (!resolved && node.Inputs.Count > scalesIdx
-                    && !string.IsNullOrEmpty(node.Inputs[scalesIdx])
-                    && graph.FloatConstantData != null
-                    && graph.FloatConstantData.TryGetValue(node.Inputs[scalesIdx], out var fScalesData)
-                    && fScalesData.Length == inputShapes[0].Length)
-                {
-                    var outShape = new int[inputShapes[0].Length];
-                    for (int j = 0; j < outShape.Length; j++)
-                        outShape[j] = (int)MathF.Floor(inputShapes[0][j] * fScalesData[j]);
-                    outputShapes = new[] { outShape };
-                    resolved = true;
-                }
-
-                // Fallback: try int scales
-                if (!resolved && node.Inputs.Count > scalesIdx
-                    && !string.IsNullOrEmpty(node.Inputs[scalesIdx])
-                    && graph.ConstantData!.TryGetValue(node.Inputs[scalesIdx], out var scalesData)
-                    && scalesData.Length == inputShapes[0].Length)
-                {
-                    var outShape = new int[inputShapes[0].Length];
-                    for (int j = 0; j < outShape.Length; j++)
-                        outShape[j] = inputShapes[0][j] * scalesData[j];
-                    outputShapes = new[] { outShape };
-                    resolved = true;
-                }
+                if (Operators.ResizePlan.Of(node.OpType, inputShapes[0], attrs, node.Inputs.Count, ValuesOf) is { } plan) { outputShapes = new[] { plan.Shape }; resolved = true; }
 
                 // Log resolution result (verbose only)
                 if (InferenceSession.VerboseLogging)
@@ -1225,7 +1222,7 @@ public class GraphCompiler
                 // Shape→Slice→Concat→Where which is hard to propagate fully. But if ANY
                 // node in the sizes chain is a Shape of a tensor with known dims, we can
                 // infer the target spatial dimensions.
-                if (!resolved && node.OpType == "Resize" && node.Inputs.Count > sizesIdx
+                if (!resolved && node.OpType == "Resize" && !attrs.ContainsKey("axes") && node.Inputs.Count > sizesIdx
                     && !string.IsNullOrEmpty(node.Inputs[sizesIdx]))
                 {
                     // Trace the sizes input back to find a Shape node with known dims
@@ -1288,6 +1285,7 @@ public class GraphCompiler
                     extended[i] = i < outputShapes.Length ? outputShapes[i] : (int[])outputShapes[^1].Clone();
                 outputShapes = extended;
             }
+            else if (op.LeavesOutUnnamedOutputs && outputShapes.Length > Math.Max(1, node.Outputs.Count)) outputShapes = outputShapes[..Math.Max(1, node.Outputs.Count)];
 
             // Register output shapes. Priority: graph output override > initializer shape > inferred shape
             for (int i = 0; i < node.Outputs.Count && i < outputShapes.Length; i++)
@@ -1617,7 +1615,8 @@ public class CompiledNode
         return free.ToArray();
     }
 
-    private static HashSet<string> FreeNames(Onnx.OnnxGraphProto g)
+    /// <summary>The names <paramref name="g"/> or a body nested in it uses without defining them. An output may be such a name too: a branch that hands on an outer value.</summary>
+    internal static HashSet<string> FreeNames(Onnx.OnnxGraphProto g)
     {
         var defined = new HashSet<string>(StringComparer.Ordinal);
         foreach (var i in g.Inputs) defined.Add(i.Name);
@@ -1631,6 +1630,7 @@ public class CompiledNode
                 if (a.G != null)
                     foreach (var f in FreeNames(a.G)) if (!defined.Contains(f)) free.Add(f);
         }
+        foreach (var o in g.Outputs) if (!string.IsNullOrEmpty(o.Name) && !defined.Contains(o.Name)) free.Add(o.Name);
         return free;
     }
     public required string[] OutputNames { get; init; }

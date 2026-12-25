@@ -27,6 +27,7 @@ public static class GraphOptimizer
     public static ModelGraph Optimize(ModelGraph graph)
     {
         var optimized = CloneGraph(graph);
+        ContribLowering.Lower(optimized);      // several operators in one become those again, for the fusions below to find
 
         // Normalize scalar initializer shapes: ONNX allows shape [] for scalars, but
         // weight loading and buffer allocation require at least [1].
@@ -53,6 +54,13 @@ public static class GraphOptimizer
                     optimized.FloatConstantData[key] = new[] { 0f };
             }
         }
+
+        // A value that only the body of an If, Loop or Scan reads has no reader among the nodes: for the passes it is an output of the graph, or they take its producer away.
+        int outputs = optimized.Outputs.Count;
+        var protectedNames = new HashSet<string>(optimized.Outputs.Select(o => o.Name), StringComparer.Ordinal);
+        foreach (var node in optimized.Nodes)
+            foreach (var name in CompiledNode.OuterScopeReads(node))
+                if (protectedNames.Add(name)) optimized.Outputs.Add(new GraphValueInfo { Name = name });
 
         // Pass 1: Fold constant subgraphs (Shape → Gather → Cast chains become constants)
         // ML_OPT_SKIP=<pass>[,<pass>..] skips named passes (fold, identity, layernorm, instancenorm, atan2, gelu, groupnorm,
@@ -151,12 +159,24 @@ public static class GraphOptimizer
 
         // Pass 8: Remove dead nodes (outputs never consumed)
         int dead = skip.Contains("dead") ? 0 : EliminateDeadNodes(optimized);
+        optimized.Outputs.RemoveRange(outputs, optimized.Outputs.Count - outputs);
 
         int totalOpt = chunkedAttn + fusedLinear + fusedScaled + fusedAttn + eliminated + dead + folded + reduced + constNodes + fusedLayerNorm + fusedAtan2 + fusedInstNorm + fusedGelu + fusedGroupNorm;
         if (InferenceSession.VerboseLogging && totalOpt > 0)
             Console.WriteLine($"[GraphOptimizer] {totalOpt} optimizations: {folded} folded, {eliminated} identity, {fusedLinear} fused-linear, {fusedScaled} fused-scaled, {fusedAttn} fused-attention, {fusedLayerNorm} fused-layernorm, {fusedInstNorm} fused-instancenorm, {fusedAtan2} fused-atan2, {reduced} strength-reduced, {constNodes} constant-nodes, {dead} dead");
 
         return optimized;
+    }
+
+    /// <summary>
+    /// How often each value is used: by the nodes, and once more when it is an output of the graph. A fusion may only swallow a value with one use, and an output has to stay.
+    /// </summary>
+    private static Dictionary<string, int> CountUses(ModelGraph graph)
+    {
+        var uses = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var name in graph.Nodes.SelectMany(n => n.Inputs).Concat(graph.Outputs.Select(o => o.Name)))
+            if (!string.IsNullOrEmpty(name)) uses[name] = uses.GetValueOrDefault(name) + 1;
+        return uses;
     }
 
     /// <summary>Where FuseInstanceNorm declined, by reason.</summary>
@@ -183,10 +203,7 @@ public static class GraphOptimizer
     {
         int fused = 0;
         var remove = new HashSet<int>();
-        var consumers = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var n in graph.Nodes)
-            foreach (var inp in n.Inputs)
-                if (!string.IsNullOrEmpty(inp)) consumers[inp] = consumers.GetValueOrDefault(inp, 0) + 1;
+        var consumers = CountUses(graph);
         var graphOutputs = new HashSet<string>(graph.Outputs.Select(o => o.Name), StringComparer.Ordinal);
 
         int ProducerOf(string name)
@@ -293,10 +310,7 @@ public static class GraphOptimizer
     {
         int fused = 0;
         var remove = new HashSet<int>();
-        var consumers = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var n in graph.Nodes)
-            foreach (var inp in n.Inputs)
-                if (!string.IsNullOrEmpty(inp)) consumers[inp] = consumers.GetValueOrDefault(inp, 0) + 1;
+        var consumers = CountUses(graph);
         var graphOutputs = new HashSet<string>(graph.Outputs.Select(o => o.Name), StringComparer.Ordinal);
 
         bool IsConst(string name, double v)
@@ -404,7 +418,7 @@ public static class GraphOptimizer
             progress = false;
             var nodes = graph.Nodes;
             var producer = new Dictionary<string, int>(StringComparer.Ordinal);
-            var consumers = new Dictionary<string, int>(StringComparer.Ordinal);
+            var consumers = CountUses(graph);
             var consumerIdx = new Dictionary<string, List<int>>(StringComparer.Ordinal);   // tensor -> the nodes reading it (one index an iteration: the scans were O(n^2) a module)
             for (int i = 0; i < nodes.Count; i++)
             {
@@ -412,7 +426,6 @@ public static class GraphOptimizer
                 foreach (var inp in nodes[i].Inputs)
                 {
                     if (string.IsNullOrEmpty(inp)) continue;
-                    consumers[inp] = consumers.GetValueOrDefault(inp, 0) + 1;
                     if (!consumerIdx.TryGetValue(inp, out var cl)) consumerIdx[inp] = cl = new List<int>();
                     if (cl.Count == 0 || cl[^1] != i) cl.Add(i);
                 }
@@ -655,12 +668,9 @@ public static class GraphOptimizer
         var graphOutputs = new HashSet<string>(graph.Outputs.Select(o => o.Name), StringComparer.Ordinal);
         var nodes = graph.Nodes;
         var producer = new Dictionary<string, int>(StringComparer.Ordinal);
-        var consumers = new Dictionary<string, int>(StringComparer.Ordinal);
+        var consumers = CountUses(graph);
         for (int i = 0; i < nodes.Count; i++)
-        {
             foreach (var o in nodes[i].Outputs) if (!string.IsNullOrEmpty(o)) producer[o] = i;
-            foreach (var inp in nodes[i].Inputs) if (!string.IsNullOrEmpty(inp)) consumers[inp] = consumers.GetValueOrDefault(inp, 0) + 1;
-        }
         int Prod(string n) => !string.IsNullOrEmpty(n) && producer.TryGetValue(n, out var j) ? j : -1;
         bool Sole(string n) => consumers.GetValueOrDefault(n, 0) == 1 && !graphOutputs.Contains(n);
         long? ConstL(string n)
@@ -763,10 +773,7 @@ public static class GraphOptimizer
     /// </summary>
     private static int FuseSiLU(ModelGraph graph)
     {
-        var consumers = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var n in graph.Nodes)
-            foreach (var inp in n.Inputs)
-                if (!string.IsNullOrEmpty(inp)) consumers[inp] = consumers.GetValueOrDefault(inp, 0) + 1;
+        var consumers = CountUses(graph);
         var graphOutputs = new HashSet<string>(graph.Outputs.Select(o => o.Name), StringComparer.Ordinal);
         var remove = new HashSet<int>();
         int fused = 0;
@@ -846,11 +853,7 @@ public static class GraphOptimizer
         int fused = 0;
         var remove = new HashSet<int>();
 
-        var consumers = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var n in graph.Nodes)
-            foreach (var inp in n.Inputs)
-                if (!string.IsNullOrEmpty(inp))
-                    consumers[inp] = consumers.GetValueOrDefault(inp, 0) + 1;
+        var consumers = CountUses(graph);
 
         int SoleConsumer(string name, string expectedOp)
         {
@@ -952,6 +955,7 @@ public static class GraphOptimizer
             var div = graph.Nodes[divIdx];
             if (div.Inputs.Count != 2 || div.Inputs[0] != d
                 || div.Inputs[1] != graph.Nodes[sqrtIdx].Outputs[0]) { No("Div is not (d, std)"); continue; }
+            if (consumers.GetValueOrDefault(div.Inputs[1]) != 1) { No("std not solely consumed by Div"); continue; }
 
             int mulIdx = SoleConsumer(div.Outputs[0], "Mul");
             if (mulIdx < 0) { No("Div not solely consumed by Mul"); continue; }
@@ -1035,11 +1039,7 @@ public static class GraphOptimizer
         int fused = 0;
         var remove = new HashSet<int>();
 
-        var consumers = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var n in graph.Nodes)
-            foreach (var inp in n.Inputs)
-                if (!string.IsNullOrEmpty(inp))
-                    consumers[inp] = consumers.GetValueOrDefault(inp, 0) + 1;
+        var consumers = CountUses(graph);
 
         int SoleConsumer(string name, string expectedOp)
         {
@@ -1199,11 +1199,7 @@ public static class GraphOptimizer
             foreach (var o in graph.Nodes[i].Outputs)
                 if (!string.IsNullOrEmpty(o)) producer[o] = i;
 
-        var consumers = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var n in graph.Nodes)
-            foreach (var inp in n.Inputs)
-                if (!string.IsNullOrEmpty(inp))
-                    consumers[inp] = consumers.GetValueOrDefault(inp, 0) + 1;
+        var consumers = CountUses(graph);
 
         // The single consumer of `name`, or -1 when it is shared, dead, or already claimed.
         int SoleConsumer(string name, string expectedOp)
@@ -1268,6 +1264,7 @@ public static class GraphOptimizer
             var div = graph.Nodes[divIdx];
             if (div.Inputs.Count != 2 || div.Inputs[0] != d
                 || div.Inputs[1] != graph.Nodes[sqrtIdx].Outputs[0]) { No("Div is not (d, std)"); continue; }
+            if (consumers.GetValueOrDefault(div.Inputs[1]) != 1) { No("std not solely consumed by Div"); continue; }
 
             // Tail: Mul by the weight, then Add the bias. Both must be initializers - a runtime scale is
             // not a LayerNorm parameter and the kernel takes them as weights.
@@ -1387,11 +1384,11 @@ public static class GraphOptimizer
     /// </summary>
     private static int FuseConvBatchNorm(ModelGraph graph)
     {
-        var consumers = new Dictionary<string, int>(StringComparer.Ordinal);
+        var consumers = CountUses(graph);
         var consumerOf = new Dictionary<string, int>(StringComparer.Ordinal);
         for (int j = 0; j < graph.Nodes.Count; j++)
             foreach (var input in graph.Nodes[j].Inputs)
-                if (!string.IsNullOrEmpty(input)) { consumers[input] = consumers.GetValueOrDefault(input) + 1; consumerOf[input] = j; }
+                if (!string.IsNullOrEmpty(input)) consumerOf[input] = j;
         var graphOutputs = new HashSet<string>(graph.Outputs.Select(o => o.Name), StringComparer.Ordinal);
         static long Count(int[] shape) { long n = 1; foreach (var d in shape) n *= d; return n; }
         var remove = new HashSet<int>();
@@ -1435,11 +1432,11 @@ public static class GraphOptimizer
     /// </summary>
     private static int FuseConvActivation(ModelGraph graph)
     {
-        var consumers = new Dictionary<string, int>(StringComparer.Ordinal);
+        var consumers = CountUses(graph);
         var consumerOf = new Dictionary<string, int>(StringComparer.Ordinal);
         for (int j = 0; j < graph.Nodes.Count; j++)
             foreach (var input in graph.Nodes[j].Inputs)
-                if (!string.IsNullOrEmpty(input)) { consumers[input] = consumers.GetValueOrDefault(input) + 1; consumerOf[input] = j; }
+                if (!string.IsNullOrEmpty(input)) consumerOf[input] = j;
         var graphOutputs = new HashSet<string>(graph.Outputs.Select(o => o.Name), StringComparer.Ordinal);
         bool AttrFloat(GraphNode n, string name, out float v)
         {
@@ -1496,15 +1493,7 @@ public static class GraphOptimizer
         }
 
         // Build output → consumer count map (can only fuse if output has exactly 1 consumer)
-        var outputConsumerCount = new Dictionary<string, int>();
-        foreach (var node in graph.Nodes)
-        {
-            foreach (var input in node.Inputs)
-            {
-                if (!string.IsNullOrEmpty(input))
-                    outputConsumerCount[input] = outputConsumerCount.GetValueOrDefault(input, 0) + 1;
-            }
-        }
+        var outputConsumerCount = CountUses(graph);
 
         for (int i = 0; i < graph.Nodes.Count; i++)
         {
@@ -1684,11 +1673,7 @@ public static class GraphOptimizer
         int fusedCount = 0;
         var nodesToRemove = new HashSet<int>();
 
-        var outputConsumerCount = new Dictionary<string, int>();
-        foreach (var node in graph.Nodes)
-            foreach (var input in node.Inputs)
-                if (!string.IsNullOrEmpty(input))
-                    outputConsumerCount[input] = outputConsumerCount.GetValueOrDefault(input, 0) + 1;
+        var outputConsumerCount = CountUses(graph);
 
         for (int i = 0; i < graph.Nodes.Count; i++)
         {
@@ -1779,10 +1764,7 @@ public static class GraphOptimizer
         for (int i = 0; i < nodes.Count; i++)
             foreach (var o in nodes[i].Outputs)
                 if (!string.IsNullOrEmpty(o)) producer[o] = i;
-        var consumerCount = new Dictionary<string, int>();
-        foreach (var n in nodes)
-            foreach (var inp in n.Inputs)
-                if (!string.IsNullOrEmpty(inp)) consumerCount[inp] = consumerCount.GetValueOrDefault(inp, 0) + 1;
+        var consumerCount = CountUses(graph);
 
         bool IsActivation(string name) => !string.IsNullOrEmpty(name) && !graph.Initializers.ContainsKey(name);
         int Prod(string name) => producer.TryGetValue(name, out var idx) ? idx : -1;
@@ -2168,10 +2150,7 @@ public static class GraphOptimizer
         for (int i = 0; i < nodes.Count; i++)
             foreach (var o in nodes[i].Outputs)
                 if (!string.IsNullOrEmpty(o)) producer[o] = i;
-        var consumerCount = new Dictionary<string, int>();
-        foreach (var n in nodes)
-            foreach (var inp in n.Inputs)
-                if (!string.IsNullOrEmpty(inp)) consumerCount[inp] = consumerCount.GetValueOrDefault(inp, 0) + 1;
+        var consumerCount = CountUses(graph);
         bool IsActivation(string name) => !string.IsNullOrEmpty(name) && !graph.Initializers.ContainsKey(name);
         int Prod(string name) => producer.TryGetValue(name, out var idx) ? idx : -1;
         bool IsScores(int p) => p >= 0 && nodes[p].OpType is "MatMul" or "FusedScaledMatMul" && nodes[p].Inputs.Count >= 2 && IsActivation(nodes[p].Inputs[0]) && IsActivation(nodes[p].Inputs[1]);
@@ -2311,10 +2290,7 @@ public static class GraphOptimizer
         for (int i = 0; i < nodes.Count; i++)
             foreach (var o in nodes[i].Outputs)
                 if (!string.IsNullOrEmpty(o)) producer[o] = i;
-        var consumerCount = new Dictionary<string, int>();
-        foreach (var n in nodes)
-            foreach (var inp in n.Inputs)
-                if (!string.IsNullOrEmpty(inp)) consumerCount[inp] = consumerCount.GetValueOrDefault(inp, 0) + 1;
+        var consumerCount = CountUses(graph);
 
         bool IsActivation(string name) => !string.IsNullOrEmpty(name) && !graph.Initializers.ContainsKey(name);
         int Prod(string name) => producer.TryGetValue(name, out var idx) ? idx : -1;
@@ -2728,7 +2704,8 @@ public static class GraphOptimizer
                         var outputName = node.Outputs[0];
                         // From the FLOAT values: an integer source is exact either way; a float source cast to an
                         // integer type truncates toward zero, which is what ONNX Cast does.
-                        var castVals = castToInt ? castSrc.Select(v => MathF.Truncate(v)).ToArray() : castSrc.ToArray();
+                        int castTo = (int)GetIntAttr(node, "to", 1); bool fromFloat = !IsInt(node.Inputs[0]);
+                        var castVals = Array.ConvertAll(castSrc, v => Operators.ElementTypes.Convert(v, castTo, fromFloat));
                         graph.ConstantData[outputName] = castVals.Select(v => v < int.MinValue ? int.MinValue : v > int.MaxValue ? int.MaxValue : (int)v).ToArray();
                         graph.FloatConstantData[outputName] = castVals;
                         if (castToInt) ints.Add(outputName);
@@ -2866,6 +2843,7 @@ public static class GraphOptimizer
                     if (isIdentityLike && node.Inputs.Count >= 1
                         && IsInt(node.Inputs[0])
                         && graph.ConstantData.TryGetValue(node.Inputs[0], out var genData)
+                        && PassesThrough(graph, node)
                         && FoldedOutputShape(node, genData.Length, IsScalar(node.Inputs[0]),
                                knownShapes.TryGetValue(node.Inputs[0], out var genIn) ? genIn : null, graph.ConstantData) is { } genShape)
                     {
@@ -3033,6 +3011,18 @@ public static class GraphOptimizer
         // downstream shape inference. NLP models (DistilBERT, GPT-2) crash without this fix.
 
     /// <summary>
+    /// Is the node's only effect to hand its input on? Not a Dropout that trains (or may: only the run knows its third input), nor one whose mask somebody reads.
+    /// </summary>
+    private static bool PassesThrough(ModelGraph graph, GraphNode node)
+    {
+        if (node.OpType != "Dropout") return true;
+        if (node.Inputs.Count > 2 && !string.IsNullOrEmpty(node.Inputs[2])
+            && !(graph.ConstantData?.TryGetValue(node.Inputs[2], out var training) == true && training.All(v => v == 0))) return false;
+        return node.Outputs.Count < 2 || string.IsNullOrEmpty(node.Outputs[1])
+            || !graph.Outputs.Any(o => o.Name == node.Outputs[1]) && !graph.Nodes.Any(n => n.Inputs.Contains(node.Outputs[1]));
+    }
+
+    /// <summary>
     /// Eliminate Identity and Dropout (inference mode) nodes.
     /// These are no-ops that just pass data through — removing them
     /// reduces node count and eliminates unnecessary tensor copies.
@@ -3045,7 +3035,7 @@ public static class GraphOptimizer
         for (int i = 0; i < graph.Nodes.Count; i++)
         {
             var node = graph.Nodes[i];
-            if (node.OpType is not ("Identity" or "Dropout")) continue;
+            if (node.OpType is not ("Identity" or "Dropout") || !PassesThrough(graph, node)) continue;
             if (node.Inputs.Count == 0 || node.Outputs.Count == 0) continue;
 
             string inputName = node.Inputs[0];
@@ -3321,7 +3311,7 @@ public static class GraphOptimizer
             FloatConstantData = src.FloatConstantData != null
                 ? new Dictionary<string, float[]>(src.FloatConstantData)
                 : null,
-            // Without this copy the GraphExecutor's BuildIntegerTensorNames sees
+            // Without this copy the GraphExecutor's BuildTensorTypes sees
             // a null InitializerDataTypes after optimization, which silently breaks
             // ONNX integer-Div trunc semantics (MoveNet keypoint X-coord regression).
             InitializerDataTypes = src.InitializerDataTypes != null

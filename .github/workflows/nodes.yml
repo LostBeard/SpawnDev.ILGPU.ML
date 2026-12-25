@@ -1,0 +1,59 @@
+name: The ONNX operator tests on the CPU (temporary)
+
+on:
+  push:
+    branches: [tuvok/nodes]
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    strategy:
+      fail-fast: false
+      matrix:
+        filter:
+        - "Onnx_NodeTests_01,Onnx_NodeTests_02,Onnx_NodeTests_03"
+        - "Onnx_NodeTests_04,Onnx_NodeTests_05,Onnx_NodeTests_06"
+        - "Onnx_NodeTests_07,Onnx_NodeTests_08,Onnx_NodeTests_09"
+        - "Onnx_NodeTests_10,Onnx_NodeTests_11,Onnx_NodeTests_12"
+        - "Onnx_RuntimeOperators_,PackedWeights_,StrangersFiles_Pictures_,PoolOwnership_,TextGen_Past,Scatter_,Recurrent_,Op_RNN,Op_LSTM,Op_GRU,ControlFlow_"
+    name: cpu ${{ matrix.filter }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults: { run: { shell: bash } }
+    steps:
+    - uses: actions/checkout@v5
+    - uses: actions/setup-dotnet@v5
+      with: { dotnet-version: 10.0.x }
+    - run: echo '{"sdk":{"version":"10.0.100","rollForward":"latestFeature"}}' > global.json
+    - run: dotnet build SpawnDev.ILGPU.ML.Demo -c Release --nologo -v q -clp:ErrorsOnly
+    - name: Tests
+      continue-on-error: true
+      env:
+        PMT_LANES: CPUTests
+        PMT_FILTER: ${{ matrix.filter }}
+        ONNX_NODE_REPORT: ${{ github.workspace }}/nodes
+      run: dotnet test PlaywrightMultiTest/PlaywrightMultiTest.csproj -c Release --nologo 2>&1 | tee pmt.log | grep -vE "^\s*(Passed|Skipped) "
+    - name: Results
+      if: always()
+      run: |
+        python3 - <<'PY'
+        import json, sys
+        d = json.load(open('_mldump/playwright-latest.json', encoding='utf-8'))
+        t = [x for x in d['tests'] if str(x.get('name')).startswith('CPUTests.')]
+        n = {r: sum(x['result'] == r for x in t) for r in ('Pass', 'Skip')}
+        bad = [x for x in t if x['result'] not in n]
+        for x in bad: print(f"{x['name']}: {x['result']}, {x.get('durationMs')} ms\n    {str(x.get('error'))[:900]}")
+        print(f"RESULTS: Failed: {len(bad)} Passed: {n['Pass']} Skipped: {n['Skip']}")
+        sys.exit(1 if bad or not n['Pass'] else 0)
+        PY
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: nodes-${{ strategy.job-index }}
+        path: |
+          pmt.log
+          nodes-*.txt
+          _mldump/playwright-latest.json
+          PlaywrightMultiTest/init_status.log

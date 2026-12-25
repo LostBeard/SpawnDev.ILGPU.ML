@@ -244,13 +244,11 @@ public static class OnnxLoader
         var nodes = graph.Nodes.Select(n => new OnnxNodeInfo
         {
             Name = n.Name,
-            OpType = n.OpType,
+            OpType = OperatorName(n),
             Domain = n.Domain,
             Inputs = n.Inputs.ToArray(),
             Outputs = n.Outputs.ToArray(),
-            Attributes = n.Attributes.ToDictionary(
-                a => a.Name,
-                a => ConvertAttribute(a)),
+            Attributes = ConvertAttributes(n),
         }).ToList();
 
         // Graph inputs that are NOT initializers (true model inputs)
@@ -267,7 +265,7 @@ public static class OnnxLoader
         // Model inputs: default dynamic dims to 1 (batch=1 is standard)
         foreach (var vi in graph.Inputs)
         {
-            if (vi.Shape.Count > 0)
+            if (vi.HasShape || vi.Shape.Count > 0)      // no dimensions: a scalar
             {
                 shapes[vi.Name] = vi.Shape.Select(d =>
                     d.DimValue.HasValue ? (int)d.DimValue.Value : 1).ToArray();
@@ -285,6 +283,8 @@ public static class OnnxLoader
 
         // Initializer shapes + declared ONNX data types (FLOAT, INT32, INT64, BOOL, ...)
         var initDataTypes = new Dictionary<string, int>();
+        foreach (var value in graph.Inputs.Concat(graph.Outputs).Concat(graph.ValueInfo))
+            if (value.ElemType != 0) initDataTypes[value.Name] = value.ElemType;
         foreach (var init in graph.Initializers)
         {
             shapes[init.Name] = init.Shape();
@@ -359,6 +359,20 @@ public static class OnnxLoader
 
     /// <summary>Convert an ONNX attribute to a typed object for operator execution.</summary>
     public static object ConvertAttributePublic(OnnxAttributeProto attr) => ConvertAttribute(attr);
+
+    /// <summary>A node's attributes for operator execution. A tensor of several values is a list of floats (the trees of ai.onnx.ml), but for Constant, whose value goes its own way.</summary>
+    internal static Dictionary<string, object> ConvertAttributes(OnnxNodeProto node) => node.Attributes.ToDictionary(
+        a => a.Name,
+        a => a.Type == OnnxAttributeType.TENSOR && node.OpType != "Constant" && a.T is { } tensor && tensor.ToFloatArray() is { Length: > 1 } values ? values : ConvertAttribute(a));
+
+    // ONNX, or this library for its own graphs, has an operator of the same name that is another one
+    private static readonly string[] SameNameOtherMeaning = { "Attention", "RotaryEmbedding", "MoE", "GatedDeltaNet", "LinearAttention", "CausalConvWithState", "SwiGLU" };
+
+    /// <summary>
+    /// The name an operator is looked up by: its own, but for the few names that ONNX Runtime's domain and ONNX use for different operators. They read their inputs in another order, so one must
+    /// never run as the other.
+    /// </summary>
+    internal static string OperatorName(OnnxNodeProto node) => node.Domain == "com.microsoft" && Array.IndexOf(SameNameOtherMeaning, node.OpType) >= 0 ? "com.microsoft." + node.OpType : node.OpType;
 
     private static object ConvertAttribute(OnnxAttributeProto attr)
     {

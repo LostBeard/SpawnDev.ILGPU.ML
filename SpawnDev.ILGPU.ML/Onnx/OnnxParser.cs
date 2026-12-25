@@ -87,7 +87,7 @@ public static partial class OnnxParser
                 default: r.SkipField(wire); break;
             }
         }
-        return model;
+        return OnnxOpsets.Apply(model);
     }
 
     private static OnnxGraphProto ParseGraphProto(ref ProtobufReader r)
@@ -396,6 +396,7 @@ public static partial class OnnxParser
                 case 1: vi.ElemType = r.ReadInt32(); break;                  // elem_type
                 case 2:                                                       // shape (TensorShapeProto)
                     var shapeSub = r.ReadSubMessage();
+                    vi.HasShape = true;
                     ParseTensorShapeProto(ref shapeSub, vi);
                     break;
                 default: r.SkipField(wire); break;

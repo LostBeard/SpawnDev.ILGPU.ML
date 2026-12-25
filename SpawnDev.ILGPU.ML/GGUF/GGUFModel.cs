@@ -600,6 +600,9 @@ public class GGUFModel
     /// <summary>True for the types <see cref="GetTensorFloat32"/> and the row reads decode on the host (every GGUF weight type but IQ1 and IQ2).</summary>
     public static bool Decodes(GGMLType type) => type is GGMLType.F32 or GGMLType.F16 or GGMLType.BF16 || IsQuantized(type);
 
+    /// <summary>Whole blocks of a type that <see cref="Decodes"/> knows, outside of a GGUF file.</summary>
+    internal static float[] DecodeBlocks(GGMLType type, byte[] blocks, long elements) => Decode(type, blocks, 0, elements);
+
     // One decoder per type, for a whole tensor and for a row (rows are whole blocks), from memory or from bytes read off the source.
     private static float[] Decode(GGMLType type, byte[] src, long offset, long elements) => type switch
     {

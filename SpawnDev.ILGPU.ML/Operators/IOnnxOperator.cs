@@ -49,6 +49,30 @@ public interface IOnnxOperator
     /// refuses a session that has one of these nodes. Not for operators that only read back SHAPE values: those are fixed for a fixed input shape.
     /// </summary>
     bool DispatchDependsOnData => false;
+
+    /// <summary>
+    /// True when the operator asks <see cref="OnnxOpContext.Wants"/> before it writes an output after the first. The graph then reserves no memory for the last ones if a node does not name them
+    /// (a MaxPool without Indices, a LayerNormalization without Mean and InvStdDev).
+    /// </summary>
+    bool LeavesOutUnnamedOutputs => false;
+}
+
+/// <summary>
+/// An operator whose optional outputs cost memory: the compiler tells its shape inference which outputs a node names, in the attribute <see cref="Attribute"/> (a bit each), and no buffer is made for
+/// the others.
+/// </summary>
+public interface IOptionalOutputs
+{
+    internal const string Attribute = "_named_outputs";
+
+    /// <summary>The shapes up to the last output that is named; one element for those before it that are not.</summary>
+    internal static int[][] Named(Dictionary<string, object> attrs, params int[][] shapes)
+    {
+        if (!attrs.TryGetValue(Attribute, out var value)) return shapes;
+        int named = Convert.ToInt32(value), count = shapes.Length;
+        while (count > 1 && (named >> (count - 1) & 1) == 0) count--;
+        return Enumerable.Range(0, count).Select(i => i == 0 || (named >> i & 1) != 0 ? shapes[i] : new[] { 1 }).ToArray();
+    }
 }
 
 /// <summary>
@@ -97,10 +121,16 @@ public class OnnxOpContext
     /// <summary>Output names parallel to <see cref="Outputs"/> — used to write <see cref="HostValues"/>.</summary>
     public string[] OutputNames { get; init; } = Array.Empty<string>();
 
+    /// <summary>Does the node name output <paramref name="output"/>, so that somebody can read it?</summary>
+    public bool Wants(int output) => output < Outputs.Length && Outputs[output] != null && (OutputNames.Length == 0 || (output < OutputNames.Length && !string.IsNullOrEmpty(OutputNames[output])));
+
     /// <summary>Quantized weight buffers (Q4_0, Q8_0, etc.) stored as raw bytes on GPU.
     /// When a weight tensor name appears here, operators should use fused dequantization
     /// kernels instead of regular float operations. Maps tensor name → byte ArrayView.</summary>
     public Dictionary<string, ArrayView1D<byte, Stride1D.Dense>>? QuantizedWeights { get; init; }
+
+    /// <summary>The name the node calls its operator by; empty where an operator hands a part of its work to another.</summary>
+    public string OpType { get; init; } = "";
 
     /// <summary>Operator registry for subgraph execution (If/Loop/Scan).
     /// Allows control flow operators to compile and execute embedded ONNX subgraphs.</summary>
@@ -135,6 +165,12 @@ public class OnnxOpContext
     /// `tf.floordiv` exports as Cast(int)+Div(int,int); without this set our Div produced
     /// 18.479 instead of 18 for the (argmax mod 48) keypoint X-coord decode in MoveNet.</summary>
     public HashSet<string>? IntegerTensorNames { get; init; }
+
+    /// <summary>The ONNX element types of the graph's tensors as far as it tells them. Every value is stored as a float; what an operator gives can depend on the type all the same.</summary>
+    public IReadOnlyDictionary<string, int>? TensorTypes { get; init; }
+
+    /// <summary>The ONNX element type (<see cref="Onnx.OnnxDataType"/>) of an input; 0 when it is not known.</summary>
+    public int TypeOf(int input) => TensorTypes != null && input < InputNames.Length && !string.IsNullOrEmpty(InputNames[input]) && TensorTypes.TryGetValue(InputNames[input], out int type) ? type : 0;
 
     /// <summary>True if all of this op's inputs are declared integer-typed in the ONNX graph.
     /// Returns false when IntegerTensorNames is null or any input is missing / non-integer.</summary>

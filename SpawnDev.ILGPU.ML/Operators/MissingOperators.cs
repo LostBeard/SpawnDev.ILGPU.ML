@@ -38,7 +38,7 @@ public class DepthToSpaceOperator : IOnnxOperator, IDisposable
         // ONNX mode: "DCR" (default) or "CRD"
         var modeStr = ctx.GetString("mode", "DCR");
         int mode = modeStr.Equals("CRD", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
-        _kernels.DepthToSpace(input.Data, output.Data, outC, inH, inW, blockSize, mode);
+        _kernels.DepthToSpace(input.Data, output.Data, input.Shape[0], outC, inH, inW, blockSize, mode);
     }
 }
 

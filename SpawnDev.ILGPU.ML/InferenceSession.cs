@@ -31,6 +31,9 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     /// <summary>Weight bytes uploaded straight from JS to the GPU (zero-copy, never entered the .NET heap) during
     /// this session's streaming load. 0 unless the model was loaded via a JS-backed stream on a browser backend.</summary>
     public long ZeroCopyWeightBytes => _pool?.ZeroCopyWeightBytes ?? 0;
+
+    /// <summary>Bytes on the device of an ONNX model's weights of 2, 4 and 8 bits (MatMulNBits, GatherBlockQuantized) that stay as they are in the file; 0 if it has none.</summary>
+    public long PackedWeightBytes => _registry.PackedWeights?.DeviceBytes ?? 0;
     private readonly Dictionary<string, Tensor> _weights;
     private List<IDisposable>? _ownedBuffers; // Tracks buffers not managed by the pool (GGUF quantized bytes, etc.)
 
@@ -1444,6 +1447,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         onProgress?.Invoke("upload", 0);
         var pool = new BufferPool(accelerator);
         poolOnFailure = pool;
+        var packedWeights = registry.PackedWeights = Graph.PackedWeights.For(accelerator, loadView.Nodes, compiled.OutputNames, parsedModel.Graph.Initializers);   // weights of a few bits stay as they are in the file
         var gpuWeights = new Dictionary<string, Tensor>();
         int loaded = 0;
 
@@ -1455,7 +1459,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
             if (graph.Initializers.TryGetValue(name, out var shape))
             {
                 int expectedElems = TensorHelpers.ElementCount(shape);
-                if (tensor.ElementCount == 0 && expectedElems > 0)
+                if (packedWeights?.Takes(name) == true) { packedWeights.Add(tensor, name); gpuWeights[name] = Tensor.ShapeOnly(shape, name); }      // stays as it is in the file
+                else if (tensor.ElementCount == 0 && expectedElems > 0)
                     gpuWeights[name] = pool.AllocatePermanent(NoValues(name, expectedElems), shape, name);
                 else
                     gpuWeights[name] = pool.AllocatePermanentChunked(tensor, shape, name);
@@ -1603,6 +1608,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         onProgress?.Invoke("upload", 0);
         var pool = new BufferPool(accelerator);
         poolOnFailure = pool;
+        var packedWeights = registry.PackedWeights = Graph.PackedWeights.For(accelerator, loadView.Nodes, compiled.OutputNames, parsedModel.Graph.Initializers);   // weights of a few bits stay as they are in the file
         var gpuWeights = new Dictionary<string, Tensor>();
         int loaded = 0;
 
@@ -1611,7 +1617,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
             if (graph.Initializers.TryGetValue(name, out var shape))
             {
                 int expectedElems = TensorHelpers.ElementCount(shape);
-                if (tensor.ElementCount == 0 && expectedElems > 0)
+                if (packedWeights?.Takes(name) == true) { packedWeights.Add(tensor, name); gpuWeights[name] = Tensor.ShapeOnly(shape, name); }      // stays as it is in the file
+                else if (tensor.ElementCount == 0 && expectedElems > 0)
                     gpuWeights[name] = pool.AllocatePermanent(NoValues(name, expectedElems), shape, name);
                 else
                     gpuWeights[name] = pool.AllocatePermanentChunked(tensor, shape, name);
@@ -1822,6 +1829,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         onProgress?.Invoke("upload", 0);
         var pool = new BufferPool(accelerator);
         poolOnFailure = pool;
+        var packedWeights = registry.PackedWeights = Graph.PackedWeights.For(accelerator, loadView.Nodes, compiled.OutputNames, parsedModel.Graph.Initializers);   // weights of a few bits stay as they are in the file
         var gpuWeights = new Dictionary<string, Tensor>();
         int loaded = 0;
         // Denominator for INCREMENTAL upload progress. This loop seeks+reads each weight from the stream,
@@ -1925,7 +1933,13 @@ public partial class InferenceSession : IDisposable, IDeviceSized
             // A FOLDED FP16 weight (an FP32 model storing it as FP16) is FP32 in the model's own terms: FP32 unless the
             // caller opted into WeightStorage.Half, exactly like an FP32 source.
             bool folded = upcastWeights.ContainsKey(sourceName);
-            if (halfEligible.Contains(name) && tensor.RawDataStreamOffset >= 0
+            if (packedWeights?.Takes(name) == true)      // stays as it is in the file
+            {
+                _branch = "packed";
+                if (tensor.RawDataStreamOffset >= 0) await packedWeights.AddAsync(name, stream, tensor.RawDataStreamOffset, tensor.RawDataLength, ct).ConfigureAwait(false); else packedWeights.Add(tensor, name);
+                gpuWeights[name] = Tensor.ShapeOnly(shape, name);
+            }
+            else if (halfEligible.Contains(name) && tensor.RawDataStreamOffset >= 0
                 && ((tensor.DataType == 10 && (!folded || weightStorage == WeightStorage.Half))
                     || (tensor.DataType == 1 && weightStorage == WeightStorage.Half)))
             {
@@ -2012,6 +2026,12 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                 // most onnx-community exports) the opt-in silently did nothing: MEASURED, Parakeet TDT's fp32 and "fp16-stored" encoders
                 // both sat at 3,011 MiB on the card. A weight consumed ONLY as the weight operand of a half-capable op is stored as fp16
                 // (an fp32 one only when the caller opted in; an fp16-source one always, as in the main loop).
+                if (packedWeights?.Takes(init.Name) == true)
+                {
+                    await packedWeights.AddAsync(init.Name, externalDataStream, extOffset, extLen, ct).ConfigureAwait(false);
+                    gpuWeights[init.Name] = Tensor.ShapeOnly(shape, init.Name); loaded++; extLoaded++;
+                    continue;
+                }
                 if (halfEligible.Contains(init.Name) && !upcastWeights.ContainsKey(init.Name)
                     && ((init.DataType == 10) || (init.DataType == 1 && weightStorage == WeightStorage.Half)))
                 {
@@ -2191,6 +2211,9 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         foreach (var initName in info.InitializerNames)
             if (info.ValueShapes.TryGetValue(initName, out var initShape) && initShape.Length == 0)
                 graph.ScalarTensorNames.Add(initName);
+        foreach (var inputName in info.InputNames)
+            if (info.ValueShapes.TryGetValue(inputName, out var inputShape) && inputShape.Length == 0)
+                graph.ScalarTensorNames.Add(inputName);
 
         // Convert nodes
         foreach (var node in info.Nodes)

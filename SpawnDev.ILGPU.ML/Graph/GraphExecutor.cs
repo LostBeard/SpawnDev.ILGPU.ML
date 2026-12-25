@@ -421,7 +421,7 @@ public class GraphExecutor : IDisposable
         {
             if (node.OpType is "Shape" or "Size") continue;   // reads the shape, never the data
             bool any = false;
-            foreach (var inName in node.InputNames)
+            foreach (var inName in node.RefInputNames)
                 if (!string.IsNullOrEmpty(inName) && tainted.Contains(inName)) { any = true; break; }
             if (!any) continue;
             foreach (var outName in node.OutputNames)
@@ -1392,8 +1392,11 @@ public class GraphExecutor : IDisposable
     /// <summary>Names of tensors whose ONNX-declared dtype is integer
     /// (INT8/16/32/64, UINT8/16/32/64, BOOL). Built once at session-init by
     /// walking initializer dtypes + integer-producing op outputs + propagating
-    /// through dtype-preserving / binary ops. See <see cref="BuildIntegerTensorNames"/>.</summary>
+    /// through dtype-preserving / binary ops. See <see cref="BuildTensorTypes"/>.</summary>
     private readonly HashSet<string> _integerTensorNames;
+
+    /// <summary>The ONNX element type of every tensor, as far as the graph tells. The integer names above are those of an integer type.</summary>
+    private readonly Dictionary<string, int> _tensorTypes;
 
     /// <summary>Output tensor names whose ≤64-elem mid-graph readback is provably unnecessary and is
     /// SKIPPED (built once at construction by <see cref="BuildReadbackSkipSet"/>). These are
@@ -1410,11 +1413,17 @@ public class GraphExecutor : IDisposable
     /// so these were never read at all - TopK with K as an input ran with the compile-time upper bound (2026-10-01).
     /// Direct slots only: an input reaching a host value through other ops is read back at those ops' outputs.</summary>
     private readonly string[] _hostValueGraphInputs;
+
+    /// <summary>
+    /// Values of graph inputs the caller already has on the host, for the next run: an operator that needs one reads it here and not from the device. Set before every run by whoever
+    /// runs a body of If, Loop or Scan; they belong to one run.
+    /// </summary>
+    internal IReadOnlyDictionary<string, float[]>? HostInputValues { get; set; }
     /// <summary>DIAGNOSTIC: count of names in <see cref="_readbackSkipNames"/> for the most recently
     /// constructed executor.</summary>
     public static int LastReadbackSkipCount;
 
-    /// <summary>Number of integer-typed tensors identified by BuildIntegerTensorNames
+    /// <summary>Number of integer-typed tensors identified by BuildTensorTypes
     /// in the most recently constructed GraphExecutor. Diagnostic for verifying that
     /// dtype propagation is reaching Div / Mul / Mod chains it needs to.</summary>
     public static int LastIntegerTensorCount;
@@ -1649,7 +1658,8 @@ public class GraphExecutor : IDisposable
         _precisionAware = registry?.PrecisionAware ?? new PrecisionAwareKernels(accelerator);
         _normalization = registry?.Normalization ?? new NormalizationKernels(accelerator);
         LastInitializerDataTypesCount = graph.InitializerDataTypes?.Count ?? -1;
-        _integerTensorNames = BuildIntegerTensorNames(graph);
+        _tensorTypes = BuildTensorTypes(graph);
+        _integerTensorNames = _tensorTypes.Where(t => IsIntegerType(t.Value)).Select(t => t.Key).ToHashSet();
         LastIntegerTensorCount = _integerTensorNames.Count;
         LastIntegerTensorNames = _integerTensorNames.ToList();
         _readbackSkipNames = BuildReadbackSkipSet(graph);
@@ -1799,6 +1809,8 @@ public class GraphExecutor : IDisposable
                     runtimeConstants.Remove(outName);
         }
 
+        if (HostInputValues != null)
+            foreach (var (name, values) in HostInputValues) runtimeConstants[name] = values;
         // Host-value graph inputs (see _hostValueGraphInputs). Sync copy: desktop backends only, as below.
         foreach (var hvName in _hostValueGraphInputs)
             if (!runtimeConstants.ContainsKey(hvName) && inputs.TryGetValue(hvName, out var hvT)
@@ -1891,6 +1903,8 @@ public class GraphExecutor : IDisposable
             if (node.CompileTimeInputShapes is { } ctIn && nodeInputs.Length > 0)
             {
                 bool basisChanged = false, allKnown = true;
+                // a zero is believed when an input really is empty this run: then it is the data, not a placeholder
+                bool anyEmpty = Array.Exists(nodeInputs, t => t != null && t.ElementCount == 0);
                 var runIn = new int[nodeInputs.Length][];
                 for (int k = 0; k < nodeInputs.Length; k++)
                 {
@@ -1927,7 +1941,7 @@ public class GraphExecutor : IDisposable
                         // prediction, which is exactly what it had before.
                         if (reInferred != null && reInferred.Length >= node.OutputNames.Length
                             && reInferred.Take(node.OutputNames.Length).All(s => s != null && s.Length > 0
-                                                                                && s.All(d => d > 0)))
+                                                                                && s.All(d => d > 0 || d == 0 && anyEmpty)))
                             runtimeOutputShapes = reInferred;
                     }
                     catch { /* an operator that cannot infer from shapes alone keeps the prediction */ }
@@ -2040,33 +2054,7 @@ public class GraphExecutor : IDisposable
                 }
             }
 
-            // Runtime Reshape: DISABLED — compiled shapes are authoritative and Reshape
-            // operator applies correct shape at execution time via Tensor.Shape setter.
-            // Enabling this caused cascading buffer size mismatches in attention blocks.
-            if (false && node.OpType == "Reshape" && node.InputNames.Length >= 2
-                && runtimeConstants.TryGetValue(node.InputNames[1], out var reshapeTarget)
-                && reshapeTarget.Length > 0)
-            {
-                int inputElems = nodeInputs[0]?.ElementCount ?? runtimeOutputShapes[0].Aggregate(1, (a, b) => a * b);
-                var resolved = ToIntArray(reshapeTarget);
-                // Handle 0 dims (copy from input) and -1 dims (infer)
-                for (int j = 0; j < resolved.Length; j++)
-                    if (resolved[j] == 0 && j < (nodeInputs[0]?.Shape.Length ?? 0)) resolved[j] = nodeInputs[0]!.Shape[j];
-                int negIdx = Array.IndexOf(resolved, -1);
-                if (negIdx >= 0)
-                {
-                    int known = 1;
-                    for (int j = 0; j < resolved.Length; j++) if (j != negIdx && resolved[j] > 0) known *= resolved[j];
-                    resolved[negIdx] = known > 0 ? inputElems / known : 1;
-                }
-                // Validate: all dims positive and total matches input elements
-                // d >= 0: an empty input reshapes to a shape with a zero dim; a non-empty one can never pass with a zero (the product check)
-                bool valid = resolved.All(d => d >= 0) &&
-                    resolved.Aggregate(1L, (a, b) => a * b) == inputElems;
-                if (valid)
-                    runtimeOutputShapes = new[] { resolved };
-                // else fall through to compiled shapes
-            }
+            // Reshape is not resolved here: the operator sets the shape when it runs. Doing it here made buffers of the wrong size in attention blocks once.
 
             // For Expand/Resize, also check runtime constants for dynamic targets
             if (node.OpType == "Expand" && node.InputNames.Length >= 2
@@ -2083,33 +2071,10 @@ public class GraphExecutor : IDisposable
                 }
                 runtimeOutputShapes = new[] { resolved };
             }
-            if (node.OpType is "Resize" or "Upsample")
-            {
-                int sizesIdx = node.OpType == "Resize" ? 3 : -1;
-                int scalesIdx = node.OpType == "Upsample" ? 1 : 2;
-                if (sizesIdx >= 0 && node.InputNames.Length > sizesIdx
-                    && !string.IsNullOrEmpty(node.InputNames[sizesIdx])
-                    && runtimeConstants.TryGetValue(node.InputNames[sizesIdx], out var sizes)
-                    && sizes.Length > 0)
-                {
-                    var inShape = nodeInputs[0]?.Shape ?? runtimeOutputShapes[0];
-                    var resolved = new int[Math.Max(sizes.Length, inShape.Length)];
-                    for (int j = 0; j < resolved.Length; j++)
-                        resolved[j] = j < sizes.Length && (int)sizes[j] > 0 ? (int)sizes[j] : (j < inShape.Length ? inShape[j] : 1);
-                    runtimeOutputShapes = new[] { resolved };
-                }
-                else if (node.InputNames.Length > scalesIdx
-                    && !string.IsNullOrEmpty(node.InputNames[scalesIdx])
-                    && runtimeConstants.TryGetValue(node.InputNames[scalesIdx], out var scales)
-                    && scales.Length > 0)
-                {
-                    var inShape = nodeInputs[0]?.Shape ?? runtimeOutputShapes[0];
-                    var resolved = new int[inShape.Length];
-                    for (int j = 0; j < inShape.Length; j++)
-                        resolved[j] = j < scales.Length ? (int)MathF.Floor(inShape[j] * scales[j]) : inShape[j];
-                    runtimeOutputShapes = new[] { resolved };
-                }
-            }
+            if (node.OpType is "Resize" or "Upsample" && nodeInputs[0] != null
+                && Operators.ResizePlan.Of(node.OpType, nodeInputs[0]!.Shape, node.Attributes, node.InputNames.Length,
+                    slot => slot < node.InputNames.Length && !string.IsNullOrEmpty(node.InputNames[slot]) && runtimeConstants.TryGetValue(node.InputNames[slot], out var given) ? given : null) is { } resize)
+                runtimeOutputShapes = new[] { resize.Shape };
             // Runtime Conv output sizing: an upstream dynamic op (e.g. a Resize whose size tensor is only
             // known at runtime) can grow a conv's input beyond its COMPILED shape, leaving the compiled output
             // shape stale and its rented buffer too small for what the kernel actually writes. DAv3-v3's depth
@@ -2337,7 +2302,7 @@ public class GraphExecutor : IDisposable
                 && runtimeConstants.TryGetValue(node.InputNames[0], out var cosDims) && cosDims.Length > 0)
             {
                 var resolved = RoundToIntArray(cosDims);
-                if (resolved.All(d => d > 0)) runtimeOutputShapes = new[] { resolved };
+                if (resolved.All(d => d >= 0)) runtimeOutputShapes = new[] { resolved };      // this run's values: a zero is meant
             }
 
             // Runtime ScatterND / ScatterElements: output shape = the DATA input's shape. ONNX defines a
@@ -2462,31 +2427,10 @@ public class GraphExecutor : IDisposable
             // collapses a dynamic outer-product/contraction to [1] — DAv3's 2D-RoPE freqs
             // Einsum("i,j->ij", pos[17], invfreq[16]) should be [17,16]=272 but was baked [1], which collapses
             // the whole cos/sin chain and ZEROES the rotation (RoPE'd q loses magnitude → flat attention).
-            if (node.OpType == "Einsum" && nodeInputs.Length > 0
-                && node.Attributes.TryGetValue("equation", out var eqObj))
+            if (node.OpType == "Einsum" && nodeInputs.Length > 0 && node.Attributes.TryGetValue("equation", out var equation) && Array.TrueForAll(nodeInputs, t => t != null))
             {
-                var eq = eqObj?.ToString()?.Replace(" ", "");
-                if (!string.IsNullOrEmpty(eq) && eq.Contains("->"))
-                {
-                    var eqParts = eq.Split("->");
-                    var inSpecs = eqParts[0].Split(',');
-                    var outSpec = eqParts[1];
-                    var dimOf = new Dictionary<char, int>();
-                    bool eOk = inSpecs.Length == nodeInputs.Length && !outSpec.Contains('.');
-                    for (int ii = 0; eOk && ii < inSpecs.Length; ii++)
-                    {
-                        var spec = inSpecs[ii]; var sh = nodeInputs[ii]?.Shape;
-                        if (sh == null || spec.Contains('.') || spec.Length != sh.Length) { eOk = false; break; }
-                        for (int d = 0; d < spec.Length; d++) dimOf[spec[d]] = sh[d];
-                    }
-                    if (eOk)
-                    {
-                        var eOut = new int[outSpec.Length];
-                        for (int d = 0; d < outSpec.Length; d++)
-                            eOut[d] = dimOf.TryGetValue(outSpec[d], out var dv) ? dv : 1;
-                        if (eOut.Length > 0 && eOut.All(x => x > 0)) runtimeOutputShapes = new[] { eOut };
-                    }
-                }
+                var einsum = EinsumEquation.Of(equation.ToString()!, nodeInputs.Select(t => t.Shape).ToArray()).Shape;
+                if (einsum.Length > 0 && einsum.All(x => x > 0)) runtimeOutputShapes = new[] { einsum };
             }
 
             // Runtime Transpose: output shape = input shape permuted by perm, from the ACTUAL runtime input.
@@ -2546,7 +2490,7 @@ public class GraphExecutor : IDisposable
                 or "Sinh" or "Cosh" or "Asinh" or "Acosh" or "Atanh"
                 or "Softsign" or "HardSigmoid" or "HardSwish" or "Selu" or "Celu"
                 or "ThresholdedRelu" or "Shrink" or "Not" or "IsNaN" or "IsInf"
-                or "BitwiseNot" or "Identity" or "PRelu"))
+                or "BitwiseNot" or "Identity" or "PRelu" or "Swish" or "Log1p" or "Expm1" or "Binarizer" or "Hardmax"))
                 runtimeOutputShapes = new[] { (int[])nodeInputs[0]!.Shape.Clone() };
 
             // Runtime Reduce (ReduceMax/Min/Mean/Sum/...): output = input shape with the reduced axes removed
@@ -2655,7 +2599,10 @@ public class GraphExecutor : IDisposable
                 IsInputTainted = IsInputTainted,
                 QuantizedWeights = _quantizedWeights,
                 Registry = _registry,
+                OpType = node.OpType,
                 IntegerTensorNames = _integerTensorNames,
+                TensorTypes = _tensorTypes,
+                ScopeTensors = tensors,
                 HostValues = hostValues,
             };
             var nodeSw = VerboseLogging ? System.Diagnostics.Stopwatch.StartNew() : null;
@@ -3107,9 +3054,10 @@ public class GraphExecutor : IDisposable
             case "Identity":
             case "Cast":
             {
-                // These change RANK/dtype but not the flat integer value list runtimeConstants stores.
+                // These change the rank or the type, not the flat list of values; a Cast gives what the type has of them.
                 var v = Vals(ins.Length > 0 ? ins[0] : null);
                 if (v == null) return false;
+                if (node.OpType == "Cast") { int castTo = (int)AttrLong("to", Onnx.OnnxDataType.FLOAT); v = Array.ConvertAll(v, x => ElementTypes.Convert(x, castTo)); }
                 result = v; return true;
             }
             case "Slice":
@@ -3365,7 +3313,7 @@ public class GraphExecutor : IDisposable
                     // Mod honours fmod exactly as ModOperator does (truncated for fmod=1, floored for the default 0).
                     outv[i] = node.OpType switch
                     {
-                        "Mod" => AttrLong("fmod", 0) != 0 ? (bv != 0 ? av % bv : 0) : Operators.ModOperator.FloorMod(av, bv),
+                        "Mod" => AttrLong("fmod", 0) != 0 ? (bv != 0 ? av % bv : 0) : ElementWiseKernels.BroadcastFloorModOp(av, bv),
                         "Min" => System.Math.Min(av, bv), "Max" => System.Math.Max(av, bv), _ => av
                     };
                 }
@@ -3571,6 +3519,7 @@ public class GraphExecutor : IDisposable
         LastRunDeferredReleaseBytes = 0;
         LastRunPeakPendingReleaseBytes = 0;
         var _runSw = System.Diagnostics.Stopwatch.StartNew();
+        using var slowRun = SlowSteps.Begin();
         var _drainSw = new System.Diagnostics.Stopwatch();
         var hostValues = new Dictionary<string, OnnxValue>(StringComparer.Ordinal);
         if (_baseTensors == null || _baseTensorsWeightCount != _weights.Count)
@@ -3599,6 +3548,8 @@ public class GraphExecutor : IDisposable
         // Seeding keeps the elide decisions (and thus the whole rent/dispatch sequence) identical to the warm pass.
         if (UseCaptureParamSlots && SuppressDrains && _captureRuntimeSeed != null)
             foreach (var kv in _captureRuntimeSeed) runtimeConstants[kv.Key] = kv.Value;
+        if (HostInputValues != null)
+            foreach (var (name, values) in HostInputValues) runtimeConstants[name] = values;
         // Host-value graph inputs (see _hostValueGraphInputs). Skipped mid-capture like every other readback.
         if (!SuppressDrains)
             foreach (var hvName in _hostValueGraphInputs)
@@ -4060,7 +4011,9 @@ public class GraphExecutor : IDisposable
                 IsInitializer = _isInitializer,
                 IsInputTainted = IsInputTainted,
                 IntegerTensorNames = _integerTensorNames,
+                TensorTypes = _tensorTypes,
                 Registry = _registry,
+                OpType = n.OpType,
             };
             bool ok;
             try { ok = pao.TryExecuteHalf(pctx, mixed, halfOut, _precisionAware); }
@@ -4435,6 +4388,8 @@ public class GraphExecutor : IDisposable
             if (node.CompileTimeInputShapes is { } ctIn && nodeInputs.Length > 0)
             {
                 bool basisChanged = false, allKnown = true;
+                // a zero is believed when an input really is empty this run: then it is the data, not a placeholder
+                bool anyEmpty = Array.Exists(nodeInputs, t => t != null && t.ElementCount == 0);
                 var runIn = new int[nodeInputs.Length][];
                 for (int k = 0; k < nodeInputs.Length; k++)
                 {
@@ -4471,7 +4426,7 @@ public class GraphExecutor : IDisposable
                         // prediction, which is exactly what it had before.
                         if (reInferred != null && reInferred.Length >= node.OutputNames.Length
                             && reInferred.Take(node.OutputNames.Length).All(s => s != null && s.Length > 0
-                                                                                && s.All(d => d > 0)))
+                                                                                && s.All(d => d > 0 || d == 0 && anyEmpty)))
                             runtimeOutputShapes = reInferred;
                     }
                     catch { /* an operator that cannot infer from shapes alone keeps the prediction */ }
@@ -4592,17 +4547,8 @@ public class GraphExecutor : IDisposable
                 && reshapeTargetAsync.Length > 0)
             {
                 int inputElems = nodeInputs[0]?.ElementCount ?? runtimeOutputShapes[0].Aggregate(1, (a, b) => a * b);
-                var resolved = ToIntArray(reshapeTargetAsync);
-                for (int j = 0; j < resolved.Length; j++)
-                    if (resolved[j] == 0 && j < (nodeInputs[0]?.Shape.Length ?? 0)) resolved[j] = nodeInputs[0]!.Shape[j];
-                int negIdx = Array.IndexOf(resolved, -1);
-                if (negIdx >= 0)
-                {
-                    int known = 1;
-                    for (int j = 0; j < resolved.Length; j++) if (j != negIdx && resolved[j] > 0) known *= resolved[j];
-                    resolved[negIdx] = known > 0 ? inputElems / known : 1;
-                }
-                // d >= 0: an empty input reshapes to a shape with a zero dim; a non-empty one can never pass with a zero (the product check)
+                var resolved = Operators.ReshapeOperator.Target(ToIntArray(reshapeTargetAsync), nodeInputs[0]?.Shape ?? Array.Empty<int>(), inputElems,
+                    node.Attributes.TryGetValue("allowzero", out var literalZero) && Convert.ToInt32(literalZero) != 0);
                 bool valid = resolved.All(d => d >= 0) &&
                     resolved.Aggregate(1L, (a, b) => a * b) == inputElems;
                 if (valid)
@@ -4632,33 +4578,10 @@ public class GraphExecutor : IDisposable
                 }
                 runtimeOutputShapes = new[] { resolved };
             }
-            if (node.OpType is "Resize" or "Upsample")
-            {
-                int sizesIdx = node.OpType == "Resize" ? 3 : -1;
-                int scalesIdx = node.OpType == "Upsample" ? 1 : 2;
-                if (sizesIdx >= 0 && node.InputNames.Length > sizesIdx
-                    && !string.IsNullOrEmpty(node.InputNames[sizesIdx])
-                    && runtimeConstants.TryGetValue(node.InputNames[sizesIdx], out var sizes)
-                    && sizes.Length > 0)
-                {
-                    var inShape = nodeInputs[0]?.Shape ?? runtimeOutputShapes[0];
-                    var resolved = new int[Math.Max(sizes.Length, inShape.Length)];
-                    for (int j = 0; j < resolved.Length; j++)
-                        resolved[j] = j < sizes.Length && (int)sizes[j] > 0 ? (int)sizes[j] : (j < inShape.Length ? inShape[j] : 1);
-                    runtimeOutputShapes = new[] { resolved };
-                }
-                else if (node.InputNames.Length > scalesIdx
-                    && !string.IsNullOrEmpty(node.InputNames[scalesIdx])
-                    && runtimeConstants.TryGetValue(node.InputNames[scalesIdx], out var scales)
-                    && scales.Length > 0)
-                {
-                    var inShape = nodeInputs[0]?.Shape ?? runtimeOutputShapes[0];
-                    var resolved = new int[inShape.Length];
-                    for (int j = 0; j < inShape.Length; j++)
-                        resolved[j] = j < scales.Length ? (int)MathF.Floor(inShape[j] * scales[j]) : inShape[j];
-                    runtimeOutputShapes = new[] { resolved };
-                }
-            }
+            if (node.OpType is "Resize" or "Upsample" && nodeInputs[0] != null
+                && Operators.ResizePlan.Of(node.OpType, nodeInputs[0]!.Shape, node.Attributes, node.InputNames.Length,
+                    slot => slot < node.InputNames.Length && !string.IsNullOrEmpty(node.InputNames[slot]) && runtimeConstants.TryGetValue(node.InputNames[slot], out var given) ? given : null) is { } resize)
+                runtimeOutputShapes = new[] { resize.Shape };
             // Runtime Conv output sizing: an upstream dynamic op (e.g. a Resize whose size tensor is only
             // known at runtime) can grow a conv's input beyond its COMPILED shape, leaving the compiled output
             // shape stale and its rented buffer too small for what the kernel actually writes. DAv3-v3's depth
@@ -4870,7 +4793,7 @@ public class GraphExecutor : IDisposable
                 && runtimeConstants.TryGetValue(node.InputNames[0], out var cosDims) && cosDims.Length > 0)
             {
                 var resolved = RoundToIntArray(cosDims);
-                if (resolved.All(d => d > 0)) runtimeOutputShapes = new[] { resolved };
+                if (resolved.All(d => d >= 0)) runtimeOutputShapes = new[] { resolved };      // this run's values: a zero is meant
             }
 
             // Runtime ScatterND / ScatterElements: output shape = the DATA input's shape. ONNX defines a
@@ -4995,31 +4918,10 @@ public class GraphExecutor : IDisposable
             // collapses a dynamic outer-product/contraction to [1] — DAv3's 2D-RoPE freqs
             // Einsum("i,j->ij", pos[17], invfreq[16]) should be [17,16]=272 but was baked [1], which collapses
             // the whole cos/sin chain and ZEROES the rotation (RoPE'd q loses magnitude → flat attention).
-            if (node.OpType == "Einsum" && nodeInputs.Length > 0
-                && node.Attributes.TryGetValue("equation", out var eqObj))
+            if (node.OpType == "Einsum" && nodeInputs.Length > 0 && node.Attributes.TryGetValue("equation", out var equation) && Array.TrueForAll(nodeInputs, t => t != null))
             {
-                var eq = eqObj?.ToString()?.Replace(" ", "");
-                if (!string.IsNullOrEmpty(eq) && eq.Contains("->"))
-                {
-                    var eqParts = eq.Split("->");
-                    var inSpecs = eqParts[0].Split(',');
-                    var outSpec = eqParts[1];
-                    var dimOf = new Dictionary<char, int>();
-                    bool eOk = inSpecs.Length == nodeInputs.Length && !outSpec.Contains('.');
-                    for (int ii = 0; eOk && ii < inSpecs.Length; ii++)
-                    {
-                        var spec = inSpecs[ii]; var sh = nodeInputs[ii]?.Shape;
-                        if (sh == null || spec.Contains('.') || spec.Length != sh.Length) { eOk = false; break; }
-                        for (int d = 0; d < spec.Length; d++) dimOf[spec[d]] = sh[d];
-                    }
-                    if (eOk)
-                    {
-                        var eOut = new int[outSpec.Length];
-                        for (int d = 0; d < outSpec.Length; d++)
-                            eOut[d] = dimOf.TryGetValue(outSpec[d], out var dv) ? dv : 1;
-                        if (eOut.Length > 0 && eOut.All(x => x > 0)) runtimeOutputShapes = new[] { eOut };
-                    }
-                }
+                var einsum = EinsumEquation.Of(equation.ToString()!, nodeInputs.Select(t => t.Shape).ToArray()).Shape;
+                if (einsum.Length > 0 && einsum.All(x => x > 0)) runtimeOutputShapes = new[] { einsum };
             }
 
             // Runtime Transpose: output shape = input shape permuted by perm, from the ACTUAL runtime input.
@@ -5079,7 +4981,7 @@ public class GraphExecutor : IDisposable
                 or "Sinh" or "Cosh" or "Asinh" or "Acosh" or "Atanh"
                 or "Softsign" or "HardSigmoid" or "HardSwish" or "Selu" or "Celu"
                 or "ThresholdedRelu" or "Shrink" or "Not" or "IsNaN" or "IsInf"
-                or "BitwiseNot" or "Identity" or "PRelu"))
+                or "BitwiseNot" or "Identity" or "PRelu" or "Swish" or "Log1p" or "Expm1" or "Binarizer" or "Hardmax"))
                 runtimeOutputShapes = new[] { (int[])nodeInputs[0]!.Shape.Clone() };
 
             // Runtime Reduce (ReduceMax/Min/Mean/Sum/...): output = input shape with the reduced axes removed
@@ -5399,10 +5301,12 @@ public class GraphExecutor : IDisposable
                 IsInputTainted = IsInputTainted,
                 QuantizedWeights = _quantizedWeights,
                 Registry = _registry,
+                OpType = node.OpType,
                 IntegerTensorNames = _integerTensorNames,
                 // The live tensor map, so control-flow bodies can resolve outer-scope references. Passed by
                 // reference - no copy - and read only by If/Loop/Scan.
                 ScopeTensors = tensors,
+                TensorTypes = _tensorTypes,
                 HostValues = hostValues,
             };
             if (TraceShapesPrefix != null && node.OutputNames.Length > 0 && node.OutputNames[0].Contains(TraceShapesPrefix, StringComparison.Ordinal))
@@ -5437,6 +5341,7 @@ public class GraphExecutor : IDisposable
             // Captures via Stopwatch around node.Operator.Execute (and the PerOpSync sync
             // when enabled). Pairs with CapturedOutputs key for cross-lookup.
             var sw = CapturedNodeTimingsMs != null ? System.Diagnostics.Stopwatch.StartNew() : null;
+            var slow = SuppressDrains ? null : SlowSteps.Now; long launchedAt = slow != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             try
             {
                 // Async dispatch: operators that need a runtime GPU->CPU readback (Loop/If/Scan
@@ -5461,6 +5366,11 @@ public class GraphExecutor : IDisposable
                 // WebGPU command-encoder errors) surface AT the failing node instead of
                 // being lumped into the next periodic 64-node sync. Significant perf cost;
                 // only useful for kernel-bisection debugging.
+                if (slow != null && node.OpType is not ("If" or "Loop" or "Scan" or "SequenceMap"))        // the steps in their bodies count by themselves
+                {
+                    double launching = System.Diagnostics.Stopwatch.GetElapsedTime(launchedAt).TotalMilliseconds; await _accelerator.SynchronizeAsync();
+                    slow.Add(System.Diagnostics.Stopwatch.GetElapsedTime(launchedAt).TotalMilliseconds - launching, launching, $"{node.OpType} {node.OutputNames.FirstOrDefault()} {string.Join(" ", nodeInputs.Where(t => t != null).Select(t => $"[{string.Join(",", t!.Shape)}]"))} -> {string.Join(" ", nodeOutputs.Where(t => t != null).Select(t => $"[{string.Join(",", t.Shape)}]"))}");
+                }
                 if (PerOpSync) await _accelerator.SynchronizeAsync();
                 // 🔴 THE SHAPES THAT ACTUALLY EXIST, printed AFTER the node ran. The line above this loop
                 // prints node.OutputShapes, which is a COMPILE-TIME PREDICTION - and when a graph goes
@@ -6168,7 +6078,7 @@ public class GraphExecutor : IDisposable
         if (folded == null || folded.Count == 0) return weights;
         Dictionary<string, Tensor>? merged = null;
         foreach (var node in graph.Nodes)
-            foreach (var name in node.InputNames)
+            foreach (var name in node.RefInputNames)
             {
                 if (string.IsNullOrEmpty(name) || weights.ContainsKey(name) || (merged != null && merged.ContainsKey(name))) continue;
                 if (!folded.TryGetValue(name, out var f)) continue;
@@ -6299,8 +6209,8 @@ public class GraphExecutor : IDisposable
     /// <item>SHAPE-DRIVING parameters - the value decides an output shape, a dispatch size or a loop count.
     /// That is orchestration and belongs on the host (shape, starts/ends, axes, repeats, sizes, k, depth).</item>
     /// <item>HOST-ONLY operator paths - ops whose Execute has NO correct GPU path when the value is absent,
-    /// each verified by reading it: Tile's general N-D case throws, OneHot and 3+-input Einsum are CPU-only,
-    /// Hardmax's non-last-axis case writes zeros, and Clip falls back to +-infinity bounds. ⚠️ Each of these is a
+    /// each verified by reading it: Tile's general N-D case throws, a 3+-input Einsum is CPU-only,
+    /// and Clip falls back to +-infinity bounds. ⚠️ Each of these is a
     /// GPU kernel still owed, not a design choice: when one gets a kernel, delete its entry.</item>
     /// </list>
     /// Ops that read a value OPPORTUNISTICALLY (a CPU shortcut when the value happens to be present, a GPU path
@@ -6340,6 +6250,7 @@ public class GraphExecutor : IDisposable
         ["ReduceLogSum"] = new[] { 1 },
         ["ReduceLogSumExp"] = new[] { 1 },
         ["CumSum"] = new[] { 1 },
+        ["CumProd"] = new[] { 1 },
         ["Trilu"] = new[] { 1 },
         // (NonZero is not here: it runs on the GPU and reads back only its count - see NonZeroOperator.)
         ["Compress"] = new[] { 1 },
@@ -6351,9 +6262,21 @@ public class GraphExecutor : IDisposable
         ["BlackmanWindow"] = new[] { 0 },
         ["DFT"] = new[] { 1, 2 },
         ["STFT"] = new[] { 1, 3 },
+        ["Col2Im"] = new[] { 1, 2 },
+        ["CropAndResize"] = new[] { 3 },
+        ["com.microsoft.GatedDeltaNet"] = new[] { 10 },
+        ["ConvTransposeWithDynamicPads"] = new[] { 2 },
+        ["MelWeightMatrix"] = new[] { 0, 1, 2, 3, 4 },
+        ["RelativePositionBias"] = new[] { 1, 2 }, ["GatherPacked"] = new[] { 0 }, ["MatMulPacked"] = new[] { 1 }, ["MatMulFpQ4"] = new[] { 1 }, ["GroupQueryAttention"] = new[] { 5, 6 }, ["MultiHeadLatentAttention"] = new[] { 3, 4 }, ["DecoderMaskedMultiHeadAttention"] = new[] { 7 }, ["SparseAttention"] = new[] { 5, 6, 7, 8 },
+        ["Unpack"] = new[] { 1 },
+        ["DequantizePacked"] = new[] { 0 },
+        ["TfIdfVectorizer"] = new[] { 0 },
+        ["ImageDecoder"] = new[] { 0 },
+        ["Momentum"] = new[] { 0, 1 },
+        ["Adagrad"] = new[] { 0, 1 },
+        ["Adam"] = new[] { 0, 1 },
         // ── host-only operator paths (GPU kernels owed) ──
-        ["OneHot"] = new[] { 0, 1, 2 },
-        ["Hardmax"] = new[] { 0 },
+        ["OneHot"] = new[] { 1 },
         ["Clip"] = new[] { 1, 2 },
     };
 
@@ -6380,9 +6303,6 @@ public class GraphExecutor : IDisposable
     /// <summary>Whether input <paramref name="index"/> of <paramref name="node"/> is read as a host value.</summary>
     private static bool IsHostValueSlot(CompiledNode node, int index)
     {
-        // Einsum runs 1- and 2-input equations on the GPU (Kernels.EinsumKernel); 3+ inputs is still the CPU
-        // contraction, which needs every operand.
-        if (node.OpType == "Einsum") return node.InputNames.Length > 2;
         return HostValueInputSlots.TryGetValue(node.OpType, out var slots) && System.Array.IndexOf(slots, index) >= 0;
     }
 
@@ -6432,23 +6352,6 @@ public class GraphExecutor : IDisposable
         return skip;
     }
 
-    /// <summary>
-    /// Walk the compiled graph to identify every tensor whose ONNX-declared dtype
-    /// is integer (INT8/16/32/64, UINT8/16/32/64, BOOL). Seeds from
-    /// <see cref="CompiledGraph.InitializerDataTypes"/>, then sweeps node outputs:
-    ///   * Cast: output dtype = `to` attribute
-    ///   * ArgMax / ArgMin / Shape / Size / NonZero: outputs are always integer
-    ///   * TopK: second output (indices) is integer
-    ///   * Dtype-preserving ops (Reshape, Squeeze, Unsqueeze, Transpose, Concat,
-    ///     Slice, Gather, GatherND, GatherElements, Identity, Tile, Expand, Pad,
-    ///     Flatten, Where, Compress, ScatterND, ScatterElements): output dtype =
-    ///     input[0] dtype
-    ///   * Binary arithmetic (Add, Sub, Mul, Div, Pow, Mod, Min, Max, BitwiseAnd/Or/Xor):
-    ///     output is integer iff all numeric inputs are integer
-    /// Iterates to fixed point so propagation closes through chains. The result
-    /// drives <see cref="OnnxOpContext.AllInputsAreInteger"/> at execute time,
-    /// which DivOperator uses to apply ONNX-spec truncation toward zero.
-    /// </summary>
     /// <summary>True when every one of a node's outputs is an EMPTY tensor.</summary>
     /// <remarks>
     /// An empty tensor is a legal ONNX shape - it is how a graph says "nothing to add here", such as a
@@ -6463,200 +6366,90 @@ public class GraphExecutor : IDisposable
         return true;
     }
 
-    private static HashSet<string> BuildIntegerTensorNames(CompiledGraph graph)
+    /// <summary>
+    /// The ONNX element type of every tensor, as far as the graph tells: from <see cref="CompiledGraph.InitializerDataTypes"/> (what the file declares), then from node to node.
+    /// Every value is stored as a float, but what an operator gives can depend on the type: an integer Div truncates (<see cref="OnnxOpContext.AllInputsAreInteger"/>), a shift drops the bits its type
+    /// has no room for (<see cref="OnnxOpContext.TypeOf"/>). A tensor whose type is not known is missing here.
+    /// </summary>
+    private static Dictionary<string, int> BuildTensorTypes(CompiledGraph graph)
     {
-        var intNames = new HashSet<string>();
+        var types = graph.InitializerDataTypes != null ? new Dictionary<string, int>(graph.InitializerDataTypes, StringComparer.Ordinal) : new Dictionary<string, int>(StringComparer.Ordinal);
 
-        static bool IsIntDataType(int dt) => dt switch
-        {
-            // OnnxDataType codes
-            2 or 3 or 4 or 5 or 6 or 7 or 9 or 12 or 13 => true, // UINT8/INT8/UINT16/INT16/INT32/INT64/BOOL/UINT32/UINT64
-            _ => false,
-        };
-
-        // Seed from initializer / Constant-node dtypes
-        if (graph.InitializerDataTypes != null)
-        {
-            foreach (var (name, dt) in graph.InitializerDataTypes)
-            {
-                if (IsIntDataType(dt))
-                    intNames.Add(name);
-            }
-        }
-
-        // Sweep nodes to fixed point. Most propagation closes in a single pass
-        // because topological order is preserved in CompiledGraph.Nodes; the
-        // outer loop guards against pathological graphs where Cast/ArgMax output
-        // feeds back into a propagator earlier in the array.
+        // The nodes are in topological order, so one pass gives nearly everything; the others are for a type that is only known further down.
         bool changed = true;
-        int guardIterations = 0;
-        while (changed && guardIterations < 8)
+        for (int pass = 0; changed && pass < 8; pass++)
         {
             changed = false;
-            guardIterations++;
-
             foreach (var node in graph.Nodes)
             {
-                int beforeCount = intNames.Count;
+                int Of(int input) => input < node.InputNames.Length && !string.IsNullOrEmpty(node.InputNames[input]) && types.TryGetValue(node.InputNames[input], out int t) ? t : 0;
+                void Set(int output, int type)
+                {
+                    if (type != 0 && output < node.OutputNames.Length && !string.IsNullOrEmpty(node.OutputNames[output]) && types.TryAdd(node.OutputNames[output], type)) changed = true;
+                }
+                void SetAll(int type) { for (int o = 0; o < node.OutputNames.Length; o++) Set(o, type); }
+                int Attribute(string name)
+                {
+                    if (!node.Attributes.TryGetValue(name, out var v)) return 0;
+                    try { return Convert.ToInt32(v); } catch { return 0; }
+                }
 
                 switch (node.OpType)
                 {
-                    case "Cast":
+                    case "Cast": SetAll(Attribute("to")); break;
+                    case "CastLike": SetAll(Of(1)); break;
+                    case "If": case "Loop": case "Scan":
+                        // a body declares what it gives (Loop's has its condition in front)
+                        foreach (var attribute in node.Attributes.Values)
+                            if (attribute is Onnx.OnnxGraphProto body)
+                                for (int o = node.OpType == "Loop" ? 1 : 0, k = 0; o < body.Outputs.Count; o++, k++) Set(k, body.Outputs[o].ElemType);
+                        break;
+                    case "ArgMax": case "ArgMin": case "Shape": case "Size": case "NonZero": case "NonMaxSuppression":
+                        SetAll(Onnx.OnnxDataType.INT64); break;
+                    case "Equal": case "Greater": case "GreaterOrEqual": case "Less": case "LessOrEqual": case "Not": case "And": case "Or": case "Xor": case "IsInf": case "IsNaN":
+                        SetAll(Onnx.OnnxDataType.BOOL); break;
+                    // Range was missing once, so an int64 arange and everything computed from it ran with FLOAT semantics (Div no longer truncated): RaCo-ALIKED's keypoint row/column
+                    // split (2026-10-01).
+                    case "Range": Set(0, Of(0)); break;
+                    case "TopK": case "MaxPool": Set(0, Of(0)); Set(1, Onnx.OnnxDataType.INT64); break;
+                    case "Unique": Set(0, Of(0)); for (int o = 1; o < 4; o++) Set(o, Onnx.OnnxDataType.INT64); break;
+                    case "DynamicQuantizeLinear": Set(0, Onnx.OnnxDataType.UINT8); Set(1, Onnx.OnnxDataType.FLOAT); Set(2, Onnx.OnnxDataType.UINT8); break;
+                    case "QuantizeLinear": Set(0, Of(2) != 0 ? Of(2) : Attribute("output_dtype") != 0 ? Attribute("output_dtype") : node.InputNames.Length > 2 && node.InputNames[2] != "" ? 0 : Onnx.OnnxDataType.UINT8); break;
+                    case "MatMulInteger": case "ConvInteger": Set(0, Onnx.OnnxDataType.INT32); break;
+                    case "ConstantOfShape": if (node.Attributes.TryGetValue("value", out var fill) && fill is long or int) Set(0, Onnx.OnnxDataType.INT64); break;
+                    case "Where": SetAll(Of(1)); break;
+                    case "OneHot": SetAll(Of(2)); break;
+                    case "Dropout": Set(0, Of(0)); Set(1, Onnx.OnnxDataType.BOOL); break;
+                    // what they give has the type of what they get
+                    case "Reshape": case "Squeeze": case "Unsqueeze": case "Transpose": case "Identity": case "Tile": case "Expand": case "Pad": case "Flatten": case "Slice":
+                    case "Gather": case "GatherND": case "GatherElements": case "Compress": case "Scatter": case "ScatterND": case "ScatterElements": case "TensorScatter": case "DepthToSpace":
+                    case "SpaceToDepth": case "ReverseSequence": case "Concat": case "Split": case "Trilu": case "CenterCropPad": case "Neg": case "Abs": case "Sign": case "BitwiseNot": case "Relu":
+                    case "Clip": case "CumSum": case "CumProd": case "ReduceSum": case "ReduceProd": case "ReduceMax": case "ReduceMin": case "ReduceMean": case "ReduceL1": case "ReduceL2":
+                    case "ReduceSumSquare": case "Resize": case "Upsample": case "Pow": case "BitShift":
+                        SetAll(Of(0)); break;
+                    // integer only if every input is known to be; a number the optimizer put in has no type
+                    case "Add": case "Sub": case "Mul": case "Div": case "Mod": case "Min": case "Max": case "Sum": case "Mean": case "BitwiseAnd": case "BitwiseOr": case "BitwiseXor":
                     {
-                        // 'to' attribute is the target ONNX dtype code (long from JSON parse).
-                        long to = 0;
-                        if (node.Attributes.TryGetValue("to", out var toObj))
-                        {
-                            try { to = Convert.ToInt64(toObj); } catch { to = 0; }
-                        }
-                        bool toIsInt = IsIntDataType((int)to);
-                        foreach (var outName in node.OutputNames)
-                        {
-                            if (string.IsNullOrEmpty(outName)) continue;
-                            if (toIsInt) intNames.Add(outName);
-                            // else: explicitly NOT integer — do not add (Cast to float kills int chain)
-                        }
-                        break;
-                    }
-                    case "ArgMax":
-                    case "ArgMin":
-                    case "Shape":
-                    case "Size":
-                    case "NonZero":
-                        foreach (var outName in node.OutputNames)
-                            if (!string.IsNullOrEmpty(outName))
-                                intNames.Add(outName);
-                        break;
-                    case "Range":
-                        // Output dtype = the inputs' (start/limit/delta share one type). It was missing, so an
-                        // int64 arange and everything computed from it ran with FLOAT semantics (Div no longer
-                        // truncated): RaCo-ALIKED's keypoint row/column split (2026-10-01).
-                        if (node.InputNames.Length > 0 && !string.IsNullOrEmpty(node.InputNames[0])
-                            && intNames.Contains(node.InputNames[0]) && node.OutputNames.Length > 0
-                            && !string.IsNullOrEmpty(node.OutputNames[0]))
-                            intNames.Add(node.OutputNames[0]);
-                        break;
-                    case "TopK":
-                        // Output 0 is values (same dtype as input[0]); output 1 is indices (int).
-                        if (node.OutputNames.Length > 1 && !string.IsNullOrEmpty(node.OutputNames[1]))
-                            intNames.Add(node.OutputNames[1]);
-                        if (node.InputNames.Length > 0 && intNames.Contains(node.InputNames[0])
-                            && node.OutputNames.Length > 0 && !string.IsNullOrEmpty(node.OutputNames[0]))
-                            intNames.Add(node.OutputNames[0]);
-                        break;
-                    case "Equal":
-                    case "Greater":
-                    case "GreaterOrEqual":
-                    case "Less":
-                    case "LessOrEqual":
-                    case "Not":
-                    case "And":
-                    case "Or":
-                    case "Xor":
-                    case "IsInf":
-                    case "IsNaN":
-                        // Boolean-producing ops
-                        foreach (var outName in node.OutputNames)
-                            if (!string.IsNullOrEmpty(outName))
-                                intNames.Add(outName);
-                        break;
-                    case "Reshape":
-                    case "Squeeze":
-                    case "Unsqueeze":
-                    case "Transpose":
-                    case "Identity":
-                    case "Tile":
-                    case "Expand":
-                    case "Pad":
-                    case "Flatten":
-                    case "Slice":
-                    case "Gather":
-                    case "GatherND":
-                    case "GatherElements":
-                    case "Compress":
-                    case "ScatterND":
-                    case "ScatterElements":
-                    case "DepthToSpace":
-                    case "SpaceToDepth":
-                    case "ReverseSequence":
-                    case "Concat":
-                    case "Split":
-                    case "Where":
-                    {
-                        // Output dtype = data-input dtype. For Where the data inputs are 1,2.
-                        int dataInputIdx = node.OpType == "Where" ? 1 : 0;
-                        if (node.OpType == "Concat" || node.OpType == "Split")
-                            dataInputIdx = 0; // all inputs share dtype for Concat; output 0..N for Split
-                        if (node.InputNames.Length > dataInputIdx
-                            && !string.IsNullOrEmpty(node.InputNames[dataInputIdx])
-                            && intNames.Contains(node.InputNames[dataInputIdx]))
-                        {
-                            foreach (var outName in node.OutputNames)
-                                if (!string.IsNullOrEmpty(outName))
-                                    intNames.Add(outName);
-                        }
-                        break;
-                    }
-                    case "Add":
-                    case "Sub":
-                    case "Mul":
-                    case "Div":
-                    case "Mod":
-                    case "Pow":
-                    case "Min":
-                    case "Max":
-                    case "BitwiseAnd":
-                    case "BitwiseOr":
-                    case "BitwiseXor":
-                    case "BitShift":
-                    {
-                        // Output is integer iff all numeric inputs (skip optional empty names)
-                        // are integer-typed.
-                        bool allInt = true;
-                        bool sawAny = false;
+                        int type = 0; bool integer = true;
                         for (int i = 0; i < node.InputNames.Length; i++)
                         {
-                            var nm = node.InputNames[i];
-                            if (string.IsNullOrEmpty(nm)) continue;
-                            sawAny = true;
-                            if (!intNames.Contains(nm)) { allInt = false; break; }
+                            if (string.IsNullOrEmpty(node.InputNames[i])) continue;
+                            int t = Of(i);
+                            if (!IsIntegerType(t)) { integer = false; if (t != 0) type = t; }
+                            else if (integer) type = t;
                         }
-                        if (sawAny && allInt)
-                        {
-                            foreach (var outName in node.OutputNames)
-                                if (!string.IsNullOrEmpty(outName))
-                                    intNames.Add(outName);
-                        }
+                        Set(0, integer || !IsIntegerType(type) ? type : 0);
                         break;
                     }
-                    case "Neg":
-                    case "Abs":
-                    case "Sign":
-                    case "BitwiseNot":
-                    {
-                        // Unary dtype-preserving
-                        if (node.InputNames.Length > 0
-                            && !string.IsNullOrEmpty(node.InputNames[0])
-                            && intNames.Contains(node.InputNames[0]))
-                        {
-                            foreach (var outName in node.OutputNames)
-                                if (!string.IsNullOrEmpty(outName))
-                                    intNames.Add(outName);
-                        }
-                        break;
-                    }
-                    // All other ops (Conv, MatMul, Gemm, BatchNorm, LayerNorm, Softmax,
-                    // Sigmoid, Tanh, Relu, Gelu, Exp, Log, Sin, Cos, Sqrt, ...) produce
-                    // float output regardless of input dtype - no entry here means they
-                    // do not add to intNames, which is correct.
+                    // Conv, MatMul, Softmax, Exp, ... : floats, and nothing asks for the type of those
                 }
-
-                if (intNames.Count != beforeCount) changed = true;
             }
         }
-
-        return intNames;
+        return types;
     }
+
+    /// <summary>Whether an ONNX element type (<see cref="Onnx.OnnxDataType"/>) is an integer or a truth value.</summary>
+    internal static bool IsIntegerType(int type) => type is 2 or 3 or 4 or 5 or 6 or 7 or 9 or 12 or 13 or 21 or 22 or 25 or 26;      // the last four: (U)INT4, (U)INT2
 
     /// <summary>
     /// Convert JsonElement attributes to CLR types (long[], string, long) for InferOutputShapes.

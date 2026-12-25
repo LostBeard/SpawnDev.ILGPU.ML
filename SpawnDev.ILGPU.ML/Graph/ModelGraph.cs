@@ -71,8 +71,8 @@ public class ModelGraph
     public HashSet<string>? ScalarTensorNames { get; set; }
 
     /// <summary>
-    /// ONNX-declared data type per initializer / Constant-node output
-    /// (see <see cref="Onnx.OnnxDataType"/> codes). Lets the runtime apply
+    /// ONNX-declared data type per initializer / Constant-node output, graph input, graph output and value the
+    /// file names (see <see cref="Onnx.OnnxDataType"/> codes). Lets the runtime apply
     /// integer-vs-float semantic differences (e.g. ONNX Div truncates toward
     /// zero on integer dtypes but does float division on FP dtypes) even
     /// though all storage in this pipeline is float32.
@@ -135,6 +135,24 @@ public class GraphNode
     [JsonIgnore]
     public Dictionary<string, object>? RawAttributes { get; set; }
 
+    /// <summary>
+    /// A list as whole numbers if it holds nothing else, as floats if one of them is none (JSON has no literal for NaN and the infinities: they are written as text), else as text. A list of floats that
+    /// all happen to be whole comes as whole numbers: whoever expects floats takes both.
+    /// </summary>
+    private static object List(JsonElement list)
+    {
+        static bool Special(JsonElement e) => e.ValueKind == JsonValueKind.String && e.GetString() is "NaN" or "Infinity" or "-Infinity";
+        bool numbers = true, whole = true, any = false;
+        foreach (var e in list.EnumerateArray())
+        {
+            if (e.ValueKind == JsonValueKind.Number) { any = true; whole &= e.TryGetInt64(out _); }
+            else { whole = false; numbers &= Special(e); }
+        }
+        if (whole) return list.EnumerateArray().Select(e => e.GetInt64()).ToArray();
+        if (!numbers || !any) return list.EnumerateArray().Select(e => e.GetString()!).ToArray();
+        return list.EnumerateArray().Select(e => e.ValueKind == JsonValueKind.Number ? (float)e.GetDouble() : e.GetString() == "NaN" ? float.NaN : e.GetString() == "Infinity" ? float.PositiveInfinity : float.NegativeInfinity).ToArray();
+    }
+
     /// <summary>Convert JSON attributes to typed dictionary for operator execution.</summary>
     public Dictionary<string, object> GetTypedAttributes()
     {
@@ -147,9 +165,7 @@ public class GraphNode
                 JsonValueKind.Number when elem.TryGetInt64(out var l) => l,
                 JsonValueKind.Number => elem.GetDouble(),
                 JsonValueKind.String => elem.GetString()!,
-                JsonValueKind.Array => elem.EnumerateArray().All(e => e.ValueKind == JsonValueKind.Number)
-                    ? elem.EnumerateArray().Select(e => e.GetInt64()).ToArray()
-                    : elem.EnumerateArray().Select(e => e.GetString()!).ToArray(),
+                JsonValueKind.Array => List(elem),
                 _ => elem.GetRawText()
             };
         }

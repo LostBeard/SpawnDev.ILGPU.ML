@@ -119,46 +119,33 @@ public class MissingElementWiseKernels : IDisposable
     // ──────────────────────────────────────────────
 
     /// <summary>
-    /// DepthToSpace: [N, C*r*r, H, W] → [N, C, H*r, W*r]
-    /// Rearranges depth data into spatial blocks.
-    /// params: [C, H, W, r, mode] (output channels, input height, input width, blocksize, mode)
-    /// mode: 0=DCR (default), 1=CRD
+    /// [N, C*r*r, H, W] to [N, C, H*r, W*r]: the channels become blocks of r x r elements. params: [C, H, W, r, mode]. Mode 0 (DCR, ONNX's default): the place in the block stands in front of
+    /// the channels, (y*r + x)*C + c. Mode 1 (CRD, PyTorch's PixelShuffle): behind them, c*r*r + y*r + x. Up to 5.8.85 both were wrong for more than one channel, and only the first of a
+    /// batch was written.
     /// </summary>
     private static void DepthToSpaceImpl(Index1D idx,
         ArrayView1D<float, Stride1D.Dense> input,
         ArrayView1D<float, Stride1D.Dense> output,
         ArrayView1D<int, Stride1D.Dense> p)
     {
-        int outC = p[0]; int inH = p[1]; int inW = p[2]; int r = p[3]; int mode = p[4];
-        int outH = inH * r;
-        int outW = inW * r;
-        int outHW = outH * outW;
-
-        int oc = idx / outHW;
-        int rem = idx % outHW;
-        int oy = rem / outW;
-        int ox = rem % outW;
-
-        // Map output (oc, oy, ox) back to input (ic, iy, ix)
-        int iy = oy / r;
-        int ix = ox / r;
-        int by = oy % r;
-        int bx = ox % r;
-        // DCR: ic = oc * r² + by * r + bx
-        // CRD: ic = oc * r² + bx * r + by  (column-row-depth ordering)
-        int ic = mode == 0
-            ? oc * r * r + by * r + bx
-            : oc * r * r + bx * r + by;
-
-        output[idx] = input[ic * inH * inW + iy * inW + ix];
+        int C = p[0], H = p[1], W = p[2], r = p[3], mode = p[4];
+        int outW = W * r, plane = H * r * outW;
+        int image = idx / plane, place = idx - image * plane;
+        int n = image / C, c = image - n * C;
+        int y = place / outW, x = place - y * outW;
+        int inBlock = (y - y / r * r) * r + (x - x / r * r);
+        int channel = mode == 0 ? inBlock * C + c : c * r * r + inBlock;
+        output[idx] = input[((n * C * r * r + channel) * H + y / r) * W + x / r];
     }
 
+    /// <summary>See <see cref="DepthToSpaceImpl"/>.</summary>
     public void DepthToSpace(
         ArrayView1D<float, Stride1D.Dense> input,
         ArrayView1D<float, Stride1D.Dense> output,
-        int outC, int inH, int inW, int blockSize, int mode = 0)
+        int batch, int outC, int inH, int inW, int blockSize, int mode = 0)
     {
-        int totalOutput = outC * inH * blockSize * inW * blockSize;
+        int totalOutput = batch * outC * inH * blockSize * inW * blockSize;
+        if (totalOutput == 0) return;
         // Persistent buffer avoids use-after-dispose on async backends (WebGPU, Wasm)
         var paramsData = new int[] { outC, inH, inW, blockSize, mode };
         // One buffer per DISTINCT param set, holding exactly these values - so there is no write here at
