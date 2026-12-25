@@ -63,10 +63,10 @@ public abstract partial class MLTestBase
     });
 
     [TestMethod(Timeout = 180000)]
-    public Task ControlFlow_Body_SeesThisRunsValues() => ControlFlowBodies("value_changes", "integers_in_a_branch");
+    public Task ControlFlow_Body_SeesThisRunsValues() => ControlFlowBodies("value_changes", "integers_in_a_branch", "integers_in_a_computed_branch");
 
     [TestMethod(Timeout = 180000)]
-    public Task ControlFlow_WhatABodyOrTheCallerReads_IsNotFusedAway() => ControlFlowBodies("read_by_a_branch", "inner_values_are_outputs");
+    public Task ControlFlow_WhatABodyOrTheCallerReads_IsNotFusedAway() => ControlFlowBodies("read_by_a_branch", "read_by_a_computed_branch", "inner_values_are_outputs");
 
     [TestMethod(Timeout = 180000)]
     public Task ControlFlow_Loop_RunsAsOftenAsItSays() => ControlFlowBodies("loop_steps", "loop_without_a_count");
@@ -108,7 +108,7 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 180000)]
     public async Task<string> ControlFlow_SlowSteps_NamesTheLongestSteps_AlsoInABranch() => await RunTestWithResult(async accelerator =>
     {
-        await LoadBodyCases(); var (model, runs) = _bodyCases!["read_by_a_branch"]; var lines = new List<string>(); int before = Graph.SlowSteps.Report; var log = Graph.SlowSteps.Log;
+        await LoadBodyCases(); var (model, runs) = _bodyCases!["read_by_a_computed_branch"]; var lines = new List<string>(); int before = Graph.SlowSteps.Report; var log = Graph.SlowSteps.Log;
         using var session = InferenceSession.CreateFromOnnx(accelerator, model, inputShapes: runs[0].In.ToDictionary(i => i.Key, i => i.Value.Shape));
         async Task Run(int r)
         {

@@ -76,4 +76,9 @@ for k, (ax, back, oax, oback) in enumerate([((1, 0), (0, 0), (0, -1), (0, 0)), (
     a, b = 5, 3; o2 = [None] * 3
     case(f'scan_axes_{k}', [n('Scan', 's0 s1 x w', 's before steps wide', body=scan, num_scan_inputs=2, scan_input_axes=ax, scan_input_directions=back, scan_output_axes=oax, scan_output_directions=oback)],
          [v('s0', F, [3]), v('s1', F, [3]), v('x', F, [3, 5]), v('w', F, [5])], [v('s', F, [3]), v('before', F, [3]), v('steps', F, [None, None]), v('wide', F, o2)], [dict(s0=f(3), s1=f(3), x=f(3, 5), w=f(5)) for _ in range(2)], [('axis', i64([0]))])
+# an If on an input of the graph is taken apart when the model is loaded: with a computed condition its branches stay bodies
+case('read_by_a_computed_branch', linear + [n('Not', 'flag', 'other'), n('If', 'other', 'z', then_branch=keep('Neg'), else_branch=keep('Abs'))], [v('x', F, [4, 6]), v('flag', B, [])], [v('y', F, [4, 5]), v('z', F, [4, 5])],
+     [dict(x=f(4, 6), flag=np.array(b)) for b in (False, True)], init)
+case('integers_in_a_computed_branch', [n('Not', 'flag', 'other'), n('If', 'other', 'q', then_branch=body([n('Div', 'a b', 'q1')], [], [v('q1', I, [4])]), else_branch=body([n('Mod', 'a b', 'q2')], [], [v('q2', I, [4])], 'other_one'))],
+     [v('a', I, [4]), v('b', I, [4]), v('flag', B, [])], [v('q', I, [4])], [dict(a=i64([7, 9, 20, 5]), b=i64([2, 4, 3, 6]), flag=np.array(b)) for b in (True, False)])
 json.dump(cases, open(sys.argv[1], 'w', newline='\n')); print(len(cases), 'models')

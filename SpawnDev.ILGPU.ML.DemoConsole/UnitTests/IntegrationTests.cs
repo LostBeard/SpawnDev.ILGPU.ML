@@ -37,6 +37,7 @@ public class IntegrationTests
                 var ps = m.GetParameters();
                 int views = m.ReturnType != typeof(void) ? 0 : ps.Sum(p => Views(p.ParameterType));
                 if (views == 0) continue;
+                if (ps.Any(p => !p.ParameterType.IsValueType && !p.ParameterType.IsGenericParameter)) continue;   // takes an object: host code that launches kernels, never one itself
                 kernels++;   // and their helpers
                 int most = views + 1 + ps.Count(p => p.ParameterType.IsValueType && !p.ParameterType.IsPrimitive && !p.ParameterType.IsEnum && !typeof(IArrayView).IsAssignableFrom(p.ParameterType) && !typeof(global::ILGPU.IIndex).IsAssignableFrom(p.ParameterType));
                 if (most < limit) continue;   // its views, one binding for each parameter struct and one for the scalars
