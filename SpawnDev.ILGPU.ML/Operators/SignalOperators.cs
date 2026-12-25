@@ -1,230 +1,194 @@
 using ILGPU;
 using ILGPU.Runtime;
+using SpawnDev.ILGPU.ML.Kernels;
 using SpawnDev.ILGPU.ML.Tensors;
 
 namespace SpawnDev.ILGPU.ML.Operators;
 
 /// <summary>
-/// ONNX DFT operator — Discrete Fourier Transform.
-/// Input: [batch, signal_length, 1] (real) or [batch, signal_length, 2] (complex)
-/// Output: [batch, signal_length, 2] (complex: real + imaginary)
-/// Spec: https://onnx.ai/onnx/operators/onnx__DFT.html
+/// ONNX DFT: the discrete Fourier transform along any axis of a real [..., 1] or complex [..., 2] tensor, forward and inverse. onesided: only the first half of the spectrum of a real signal, or, inverse,
+/// the real signal of such a half. The axis is an attribute up to opset 19 (OnnxOpsets writes its default into the node) and input 2 since.
 /// </summary>
 public class DFTOperatorImpl(OperatorRegistry reg) : IOnnxOperator
 {
+    /// <inheritdoc/>
     public string OpType => "DFT";
 
+    /// <inheritdoc/>
     public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
     {
-        var shape = inputs[0].ToArray();
-        // Output always has 2 components (real + imag) in the last dimension
-        shape[^1] = 2;
-        // If dft_length is provided, it overrides the signal dimension
-        if (inputs.Length > 1 && inputs[1].Length > 0)
-        {
-            // dft_length input — use it for the signal dimension
-        }
-        return new[] { shape };
+        int? Number(string name) => attrs.TryGetValue(name, out var v) ? Convert.ToInt32(v) : null;
+        return new[] { Of(inputs[0], Number("_resolved_axis") ?? Number("axis") ?? -2, Number("_resolved_dft_length"), Number("inverse") is > 0, Number("onesided") is > 0).Shape };
     }
 
-    public void Execute(OnnxOpContext ctx)
+    private static (int Axis, int Length, int[] Shape) Of(int[] input, int axis, int? given, bool inverse, bool half)
     {
-        var input = ctx.Inputs[0];
-        var shape = input.Shape;
-        int inverse = ctx.GetInt("inverse", 0);
-        int onesided = ctx.GetInt("onesided", 0);
-        int axis = ctx.GetInt("axis", 1);
-        int batch = 1;
-        for (int i = 0; i < axis; i++) batch *= shape[i];
-        int N = shape[axis];
-        int isComplex = shape[^1] == 2 ? 1 : 0;
-        int dftLength = N;
-        if (ctx.Inputs.Length > 1 && ctx.Inputs[1] != null)
-        {
-            var dftLenVals = ctx.TryGetInputValues(1);
-            if (dftLenVals != null && dftLenVals.Length > 0) dftLength = (int)dftLenVals[0];
-        }
-        int outputN = onesided != 0 ? dftLength / 2 + 1 : dftLength;
+        int rank = input.Length;
+        if (rank < 2 || input[^1] is not (1 or 2)) throw new InvalidOperationException($"DFT: the last dimension of [{string.Join(",", input)}] must be 1 (real) or 2 (complex)");
+        if (axis < 0) axis += rank;
+        if (axis < 0 || axis >= rank - 1) throw new InvalidOperationException($"DFT: axis {axis} of [{string.Join(",", input)}]");
+        int length = given ?? (inverse && half ? 2 * (input[axis] - 1) : input[axis]);
+        if (length < 1) throw new InvalidOperationException($"DFT: a transform of length {length}");
+        var shape = (int[])input.Clone(); shape[^1] = inverse && half ? 1 : 2; shape[axis] = half && !inverse ? length / 2 + 1 : length;
+        return (axis, length, shape);
+    }
 
-        // Pool-rented float params (cast to int in kernel) — avoids Wasm int-buffer allocation races
-        var paramsData = new float[] { N, dftLength, outputN, isComplex, inverse };
-        var paramsBuf = reg.ParamsView(paramsData);
-        // One thread per scalar output (real + imag interleaved) — gather, WebGL TF compatible
-        reg.ElementWise.DFT(input.Data, ctx.Outputs[0].Data, paramsBuf, batch * outputN * 2);
+    private static readonly (int, string)[] Wanted = { (1, "dft_length"), (2, "axis") };
+
+    /// <inheritdoc/>
+    public void Execute(OnnxOpContext ctx) => Run(ctx, OperatorInputReader.ReadGiven(reg, ctx, OpType, Wanted));
+
+    /// <inheritdoc/>
+    public async Task ExecuteAsync(OnnxOpContext ctx) => Run(ctx, await OperatorInputReader.ReadGivenAsync(reg, ctx, OpType, Wanted));
+
+    private void Run(OnnxOpContext ctx, float[]?[] values)
+    {
+        var x = ctx.Inputs[0]; bool inverse = ctx.GetInt("inverse", 0) != 0, half = ctx.GetInt("onesided", 0) != 0;
+        var (axis, length, shape) = Of(x.Shape, (int?)values[1]?[0] ?? ctx.GetInt("axis", -2), (int?)values[0]?[0], inverse, half);
+        OutputShape.Set(ctx, 0, shape);
+        int before = 1, inner = 1;
+        for (int d = 0; d < axis; d++) before *= shape[d];
+        for (int d = axis + 1; d < shape.Length - 1; d++) inner *= shape[d];
+        reg.Signal.Dft(x.Data, ctx.Outputs[0].Data, before, x.Shape[axis], inner, x.Shape[^1], length, shape[axis], inverse, inverse && half);
     }
 }
 
-/// <summary>
-/// ONNX STFT operator — Short-Time Fourier Transform.
-/// Input signal: [batch, signal_length, 1]
-/// Window: [window_length]
-/// Output: [batch, num_frames, fft_length/2+1, 2] (complex)
-/// Spec: https://onnx.ai/onnx/operators/onnx__STFT.html
-/// </summary>
+/// <summary>ONNX STFT: Fourier transforms of the overlapping frames of a signal [batch, samples, 1 (real) or 2 (complex)], times a window if there is one, to [batch, frames, bins, 2].</summary>
 public class STFTOperatorImpl(OperatorRegistry reg) : IOnnxOperator
 {
+    /// <inheritdoc/>
     public string OpType => "STFT";
 
+    /// <inheritdoc/>
     public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
     {
-        int onesided = attrs.ContainsKey("onesided") ? Convert.ToInt32(attrs["onesided"]) : 1;
-        var signalShape = inputs[0]; // [batch, signal_length, 1]
-        int signalLength = signalShape[1];
-
-        // 🔴 THE HOP COMES FROM AN INPUT VALUE, WHICH INFERENCE CANNOT SEE. It used to default to 128 and
-        // carry on - and a wrong hop is a wrong FRAME COUNT, which sizes the output buffer and then
-        // propagates into every shape downstream. MEASURED on Kokoro: a 620-sample signal, a 20-sample
-        // window and a real hop of 5 gives 121 frames; the 128 default gave 5, and the contradiction only
-        // surfaced 539 nodes later in an unrelated subgraph as a broadcast failure.
-        //
-        // GraphCompiler folds the value in as _resolved_frame_step (the same mechanism Pad's amounts use).
-        // The 128 remains only for a graph where the hop genuinely is not a constant, which no exported
-        // model in practice produces.
-        int frameStep = attrs.TryGetValue("_resolved_frame_step", out var stepObj)
-            ? Convert.ToInt32(stepObj)
-            : 128;
-        // ONNX: frame_length defaults to frame_step when absent. The WINDOW's length gives it when there is
-        // a window, and input[3] overrides both - folded in the same way.
-        int frameLength = frameStep;
-        if (inputs.Length > 2 && inputs[2].Length > 0)
-            frameLength = inputs[2][0]; // window length == frame_length
-        if (attrs.TryGetValue("_resolved_frame_length", out var lenObj))
-            frameLength = Convert.ToInt32(lenObj);
-
-        int numFrames = (signalLength - frameLength) / frameStep + 1;
-        int fftLength = onesided != 0 ? frameLength / 2 + 1 : frameLength;
-
-        return new[] { new[] { signalShape[0], numFrames, fftLength, 2 } };
+        // The frame step and the frame length are values of inputs, which inference cannot see: GraphCompiler folds constant ones in. A guessed step (it was 128) gives a wrong number of frames, which
+        // sizes the output and every shape behind it (Kokoro: 5 frames for 121, seen 539 nodes later); of a step that is not constant the shape is set when the node runs.
+        int step = attrs.TryGetValue("_resolved_frame_step", out var s) ? Convert.ToInt32(s) : 0, window = inputs.Length > 2 && inputs[2].Length > 0 ? inputs[2][0] : 0;
+        int length = attrs.TryGetValue("_resolved_frame_length", out var l) ? Convert.ToInt32(l) : window > 0 ? window : step;
+        if (step < 1 || length < 1) return new[] { new[] { inputs[0][0], 1, 1, 2 } };
+        return new[] { new[] { inputs[0][0], Frames(inputs[0][1], length, step), attrs.TryGetValue("onesided", out var o) && Convert.ToInt32(o) == 0 ? length : length / 2 + 1, 2 } };
     }
 
-    public void Execute(OnnxOpContext ctx)
+    private static int Frames(int samples, int length, int step) => samples < length ? 0 : (samples - length) / step + 1;
+
+    private static readonly (int, string)[] Wanted = { (1, "frame_step"), (3, "frame_length") };
+
+    /// <inheritdoc/>
+    public void Execute(OnnxOpContext ctx) => Run(ctx, OperatorInputReader.ReadGiven(reg, ctx, OpType, Wanted));
+
+    /// <inheritdoc/>
+    public async Task ExecuteAsync(OnnxOpContext ctx) => Run(ctx, await OperatorInputReader.ReadGivenAsync(reg, ctx, OpType, Wanted));
+
+    private void Run(OnnxOpContext ctx, float[]?[] values)
     {
-        var signalShape = ctx.Inputs[0].Shape;
-        int batch = signalShape[0];
-        int signalLength = signalShape[1];
-        int frameStep = 128;
-        var frameStepVals = ctx.TryGetInputValues(1);
-        if (frameStepVals != null && frameStepVals.Length > 0) frameStep = (int)frameStepVals[0];
-        // 🔴 THE WINDOW IS READ FROM ITS DEVICE BUFFER, NOT FROM HOST VALUES. TryGetInputValues only sees
-        // initializers of at most 64 elements, so a 512-sample Hann window (Parakeet's nemo128 log-mel) came back
-        // null: the window was silently dropped and frame_length fell back to frame_step (160), which disagrees with
-        // shape inference (512 -> 257 bins), so the kernel wrote a [frames, 81, 2] layout into a [frames, 257, 2]
-        // buffer - wrong values with the right shape. Kokoro's 20-sample window never exceeded the limit. The
-        // tensor is already on the device and its length is its shape, so no host copy and no size limit.
-        var windowInput = ctx.Inputs.Length > 2 ? ctx.Inputs[2] : null;
-        bool hasWindowInput = windowInput != null && windowInput.ElementCount > 0;
-        // ONNX spec: frame_length defaults to frame_step when not provided
-        int frameLength = hasWindowInput ? windowInput!.ElementCount : frameStep;
-        if (ctx.Inputs.Length > 3)
+        var x = ctx.Inputs[0];
+        // The window stays on the device: its length is its shape, so there is no need to know its values (those of a tensor of more than 64 are not kept on the host).
+        var window = ctx.Inputs.Length > 2 && ctx.Inputs[2] is { ElementCount: > 0 } given ? given : null;
+        int step = (int?)values[0]?[0] ?? throw new InvalidOperationException("STFT needs a frame_step"), length = (int?)values[1]?[0] ?? window?.ElementCount ?? step;
+        if (step < 1 || length < 1) throw new InvalidOperationException($"STFT: frame_step {step}, frame_length {length}");
+        int batch = x.Shape[0], samples = x.Shape[1], frames = Frames(samples, length, step), bins = ctx.GetInt("onesided", 1) != 0 ? length / 2 + 1 : length;
+        OutputShape.Set(ctx, 0, new[] { batch, frames, bins, 2 });
+        var none = window == null ? ctx.Pool.Rent(new[] { 1 }, "_stft_no_window") : null;
+        reg.Signal.Stft(x.Data, (window ?? none!).Data, ctx.Outputs[0].Data, batch, new SignalKernels.StftShape
         {
-            var flVals = ctx.TryGetInputValues(3);
-            if (flVals != null && flVals.Length > 0) frameLength = (int)flVals[0];
-        }
-        int onesided = ctx.GetInt("onesided", 1);
-        int numFrames = Math.Max(1, (signalLength - frameLength) / frameStep + 1);
-        int fftOutputLen = onesided != 0 ? frameLength / 2 + 1 : frameLength;
-        int totalBins = batch * numFrames * fftOutputLen;
-
-        // The kernel applies the window to n < frameLength; a window shorter than the frame would read past it.
-        if (hasWindowInput && windowInput!.ElementCount < frameLength)
-            throw new InvalidOperationException(
-                $"STFT: window has {windowInput.ElementCount} samples but frame_length is {frameLength}");
-
-        // Use pool for all temp buffers: avoids inline Synchronize-then-dispose which races on Wasm
-        int hasWindow = hasWindowInput ? 1 : 0;
-        var windowData = hasWindowInput ? windowInput!.Data : ctx.Pool.Rent(new[] { 1 }).Data;
-
-        // Params as float (STFTImpl casts to int) — avoids Wasm Int32Array alignment issues
-        var paramsData = new float[] { signalLength, frameStep, frameLength, fftOutputLen, numFrames, hasWindow };
-        var paramsBuf = reg.ParamsView(paramsData);
-
-        // One thread per scalar output (real + imag interleaved) — gather, WebGL TF compatible
-        reg.ElementWise.STFT(ctx.Inputs[0].Data, windowData, ctx.Outputs[0].Data, paramsBuf, totalBins * 2);
+            Samples = samples, Hop = step, Length = length, Bins = bins, Frames = frames, Parts = x.Shape.Length > 2 ? x.Shape[2] : 1, Window = window?.ElementCount ?? 0,
+        });
+        if (none != null) ctx.Pool.Return(none);
     }
 }
 
 /// <summary>
-/// ONNX MelWeightMatrix operator — Mel-scale filter bank.
-/// Generates the weight matrix that maps DFT bins to Mel-scale bins.
-/// Inputs: num_mel_bins (int), dft_length (int), sample_rate (int),
-///         lower_edge_hertz (float), upper_edge_hertz (float)
-/// Output: [num_spectrogram_bins, num_mel_bins] — the filter bank matrix
-/// Spec: https://onnx.ai/onnx/operators/onnx__MelWeightMatrix.html
+/// ONNX MelWeightMatrix: the triangular filters [dft_length / 2 + 1, mel bins] that turn a spectrum into one on the mel scale. As ONNX defines them, with corners on whole bins of the spectrum and a step
+/// of the mel scale that divides by the number of corners (many libraries use one less).
 /// </summary>
 public class MelWeightMatrixOperatorImpl(OperatorRegistry reg) : IOnnxOperator
 {
+    /// <inheritdoc/>
     public string OpType => "MelWeightMatrix";
 
+    private static readonly (int, string)[] Wanted = { (0, "num_mel_bins"), (1, "dft_length"), (2, "sample_rate"), (3, "lower_edge_hertz"), (4, "upper_edge_hertz") };
+
+    /// <inheritdoc/>
     public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
+        => new[] { attrs.TryGetValue("_resolved_size", out var size) && size is long[] { Length: 2 } known ? new[] { (int)known[1] / 2 + 1, (int)known[0] } : new[] { 1, 1 } };
+
+    /// <inheritdoc/>
+    public void Execute(OnnxOpContext ctx) => Run(ctx, OperatorInputReader.ReadGiven(reg, ctx, OpType, Wanted));
+
+    /// <inheritdoc/>
+    public async Task ExecuteAsync(OnnxOpContext ctx) => Run(ctx, await OperatorInputReader.ReadGivenAsync(reg, ctx, OpType, Wanted));
+
+    private void Run(OnnxOpContext ctx, float[]?[] values)
     {
-        // inputs: [0]=num_mel_bins, [1]=dft_length, [2]=sample_rate, [3]=lower_edge, [4]=upper_edge
-        // Output: [dft_length/2+1, num_mel_bins]
-        // We can't know exact values at shape inference time — use estimates
-        int numSpecBins = 201; // default for dft_length=400
-        int numMelBins = 80;   // common default
-        return new[] { new[] { numSpecBins, numMelBins } };
+        double Value(int i) => values[i] is { Length: > 0 } v ? v[0] : throw new InvalidOperationException($"MelWeightMatrix needs {Wanted[i].Item2}");
+        int mels = (int)Value(0), length = (int)Value(1), bins = length / 2 + 1; double rate = Value(2);
+        var weights = Weights(mels, length, rate, Value(3), Value(4));
+        OutputShape.Set(ctx, 0, new[] { bins, mels });
+        if (weights.Length == 0) return;
+        var output = ctx.Outputs[0].Data.SubView(0, weights.Length);
+        if (Graph.GraphExecutor.UseCaptureParamSlots) CaptureParamArena.CaptureConstWrite(reg.Accelerator, output, weights); else output.CopyFromCPU(weights);
     }
 
-    public void Execute(OnnxOpContext ctx)
+    internal static float[] Weights(int mels, int length, double rate, double lowest, double highest)
     {
-        // Read scalar inputs
-        var numMelVals = ctx.TryGetInputValues(0);
-        var dftLenVals = ctx.TryGetInputValues(1);
-        var sampleRateVals = ctx.TryGetInputValues(2);
-        var lowerVals = ctx.TryGetInputValues(3);
-        var upperVals = ctx.TryGetInputValues(4);
-
-        int numMelBins = numMelVals != null ? (int)numMelVals[0] : 80;
-        int dftLength = dftLenVals != null ? (int)dftLenVals[0] : 400;
-        int sampleRate = sampleRateVals != null ? (int)sampleRateVals[0] : 16000;
-        float lowerEdge = lowerVals != null ? lowerVals[0] : 0f;
-        float upperEdge = upperVals != null ? upperVals[0] : sampleRate / 2f;
-
-        int numSpecBins = dftLength / 2 + 1;
-
-        // Generate Mel filter bank
-        var matrix = new float[numSpecBins * numMelBins];
-
-        // Mel scale conversion: mel = 2595 * log10(1 + hz / 700)
-        float melLower = 2595f * MathF.Log10(1f + lowerEdge / 700f);
-        float melUpper = 2595f * MathF.Log10(1f + upperEdge / 700f);
-
-        // Create numMelBins + 2 mel points (including edges)
-        var melPoints = new float[numMelBins + 2];
-        for (int i = 0; i < numMelBins + 2; i++)
-            melPoints[i] = melLower + i * (melUpper - melLower) / (numMelBins + 1);
-
-        // Convert mel points back to Hz
-        var hzPoints = new float[numMelBins + 2];
-        for (int i = 0; i < numMelBins + 2; i++)
-            hzPoints[i] = 700f * (MathF.Pow(10f, melPoints[i] / 2595f) - 1f);
-
-        // Convert Hz to FFT bin indices
-        var binPoints = new float[numMelBins + 2];
-        for (int i = 0; i < numMelBins + 2; i++)
-            binPoints[i] = hzPoints[i] * (dftLength + 1) / sampleRate;
-
-        // Build triangular filters
-        for (int m = 0; m < numMelBins; m++)
+        int bins = length / 2 + 1; var weights = new float[bins * mels];
+        double low = 2595 * Math.Log10(1 + lowest / 700), step = (2595 * Math.Log10(1 + highest / 700) - low) / (mels + 2);
+        int Corner(int i) => (int)Math.Floor((length + 1) * (700 * (Math.Pow(10, (low + i * step) / 2595) - 1)) / rate);
+        for (int m = 0; m < mels; m++)
         {
-            float fLeft = binPoints[m];
-            float fCenter = binPoints[m + 1];
-            float fRight = binPoints[m + 2];
-
-            for (int k = 0; k < numSpecBins; k++)
-            {
-                float weight = 0f;
-                if (k >= fLeft && k <= fCenter && fCenter > fLeft)
-                    weight = (k - fLeft) / (fCenter - fLeft);
-                else if (k > fCenter && k <= fRight && fRight > fCenter)
-                    weight = (fRight - k) / (fRight - fCenter);
-                matrix[k * numMelBins + m] = weight;
-            }
+            int left = Corner(m), centre = Corner(m + 1), right = Corner(m + 2);
+            void Set(int bin, double value) { if (bin >= 0 && bin < bins) weights[bin * mels + m] = (float)value; }
+            if (left == centre) Set(centre, 1);
+            else for (int k = left; k <= centre; k++) Set(k, (double)(k - left) / (centre - left));
+            for (int k = centre; k < right; k++) Set(k, (double)(right - k) / (right - centre));
         }
+        return weights;
+    }
+}
 
-        // Upload to GPU
-        int copyLen = Math.Min(matrix.Length, ctx.Outputs[0].ElementCount);
-        if (copyLen < matrix.Length) { var t = new float[copyLen]; Array.Copy(matrix, t, copyLen); ctx.Outputs[0].Data.SubView(0, copyLen).CopyFromCPU(t); }
-        else ctx.Outputs[0].Data.SubView(0, copyLen).CopyFromCPU(matrix);
+/// <summary>ONNX Col2Im: blocks [images, channels * block elements, blocks] laid back to where they were cut from a picture (or a signal, or a volume), overlapping ones added.</summary>
+public class Col2ImOperator(OperatorRegistry reg) : IOnnxOperator
+{
+    /// <inheritdoc/>
+    public string OpType => "Col2Im";
+
+    private static readonly (int, string)[] Wanted = { (1, "image_shape"), (2, "block_shape") };
+
+    /// <inheritdoc/>
+    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
+        => new[] { attrs.TryGetValue("_resolved_image_shape", out var image) && attrs.TryGetValue("_resolved_block_shape", out var block)
+            ? Shape(inputs[0], Array.ConvertAll((long[])image, v => (int)v), Array.ConvertAll((long[])block, v => (int)v)) : inputs[0] };     // else it is set when the node runs
+
+    private static int[] Shape(int[] input, int[] image, int[] block)
+    {
+        int elements = TensorHelpers.ElementCount(block);
+        if (input.Length != 3 || image.Length == 0 || image.Length != block.Length || elements < 1 || input[1] % elements != 0)
+            throw new InvalidOperationException($"Col2Im: input [{string.Join(",", input)}] for an image [{string.Join(",", image)}] of blocks [{string.Join(",", block)}]");
+        return new[] { input[0], input[1] / elements }.Concat(image).ToArray();
+    }
+
+    /// <inheritdoc/>
+    public void Execute(OnnxOpContext ctx) => Run(ctx, OperatorInputReader.ReadGiven(reg, ctx, OpType, Wanted));
+
+    /// <inheritdoc/>
+    public async Task ExecuteAsync(OnnxOpContext ctx) => Run(ctx, await OperatorInputReader.ReadGivenAsync(reg, ctx, OpType, Wanted));
+
+    private void Run(OnnxOpContext ctx, float[]?[] values)
+    {
+        int[] Sizes(int i) => Array.ConvertAll(values[i] ?? throw new InvalidOperationException($"Col2Im needs {Wanted[i].Item2}"), v => (int)v);
+        int[] image = Sizes(0), block = Sizes(1), input = ctx.Inputs[0].Shape, shape = Shape(input, image, block); int rank = image.Length;
+        var strides = ctx.GetInts("strides", Enumerable.Repeat(1, rank).ToArray()); var dilations = ctx.GetInts("dilations", Enumerable.Repeat(1, rank).ToArray()); var pads = ctx.GetInts("pads", new int[2 * rank]);
+        if (strides.Length != rank || dilations.Length != rank || pads.Length != 2 * rank || strides.Any(s => s < 1) || dilations.Any(d => d < 1)) throw new InvalidOperationException($"Col2Im: strides [{string.Join(",", strides)}], dilations [{string.Join(",", dilations)}], pads [{string.Join(",", pads)}] for {rank} axes");
+        var table = new int[6 * rank]; int blocks = 1;
+        for (int d = 0; d < rank; d++)
+        {
+            int along = (image[d] + pads[d] + pads[d + rank] - dilations[d] * (block[d] - 1) - 1) / strides[d] + 1, t = (rank - 1 - d) * 6;
+            (table[t], table[t + 1], table[t + 2], table[t + 3], table[t + 4], table[t + 5]) = (image[d], block[d], strides[d], dilations[d], pads[d], along); blocks *= along;
+        }
+        if (blocks != input[2]) throw new InvalidOperationException($"Col2Im: {input[2]} blocks, but an image [{string.Join(",", image)}] has {blocks} of [{string.Join(",", block)}] (strides [{string.Join(",", strides)}], dilations [{string.Join(",", dilations)}], pads [{string.Join(",", pads)}])");
+        OutputShape.Set(ctx, 0, shape);
+        reg.Signal.SumOfBlocks(ctx.Inputs[0].Data, ctx.Outputs[0].Data, TensorHelpers.ElementCount(shape),
+            new SignalKernels.BlockShape { Rank = rank, Channels = shape[1], Elements = TensorHelpers.ElementCount(block), Blocks = blocks, Places = TensorHelpers.ElementCount(image) }, table);
     }
 }

@@ -18,6 +18,9 @@ public static class QuantizedLowering
     /// <summary>The attributes of a QuantizeLinear node that hold the smallest and the largest value of its output type.</summary>
     internal const string MinAttribute = "_qmin", MaxAttribute = "_qmax";
 
+    /// <summary>The attribute of a QuantizeLinear node whose output is a float type of 8 or 4 bits: that ONNX data type. Such an output has no range of whole numbers.</summary>
+    internal const string TypeAttribute = "_qtype";
+
     /// <summary>Rewrites the quantized nodes of <paramref name="graph"/> in place.</summary>
     public static void Lower(ModelGraph graph)
     {
@@ -59,9 +62,10 @@ public static class QuantizedLowering
                 var (min, max) = type switch
                 {
                     OnnxDataType.UINT8 => (0, 255), OnnxDataType.INT8 => (-128, 127), OnnxDataType.UINT16 => (0, 65535), OnnxDataType.INT16 => (-32768, 32767), 21 /* UINT4 */ => (0, 15), 22 /* INT4 */ => (-8, 7),
-                    25 /* UINT2 */ => (0, 3), 26 /* INT2 */ => (-2, 1), _ => throw new NotSupportedException($"{n.OpType} ({y}): quantizing to ONNX data type {type} is not supported."),
+                    25 /* UINT2 */ => (0, 3), 26 /* INT2 */ => (-2, 1), >= 17 and <= 20 or 23 /* FLOAT8*, FLOAT4E2M1 */ => (0, 0), _ => throw new NotSupportedException($"{n.OpType} ({y}): quantizing to ONNX data type {type} is not supported."),
                 };
                 var a = given == null ? new Dictionary<string, JsonElement>() : new Dictionary<string, JsonElement>(given);
+                if (type is >= 17 and <= 20 or 23) a[TypeAttribute] = MLJson.ToElement((long)type);
                 a[MinAttribute] = MLJson.ToElement((long)min); a[MaxAttribute] = MLJson.ToElement((long)max);
                 return a;
             }

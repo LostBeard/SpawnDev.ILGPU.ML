@@ -22,7 +22,7 @@ public class ReshapeOperator(OperatorRegistry reg) : IOnnxOperator
         if (attrShape != null)
         {
             int inputElems = inputs[0].Aggregate(1, (a, b) => a * b);
-            var resolved = ResolveReshape(attrShape, inputs[0], inputElems);
+            var resolved = ResolveReshape(attrShape, inputs[0], inputElems, attrs.TryGetValue("allowzero", out var zero) && Convert.ToInt32(zero) != 0);
             if (resolved != null) return new[] { resolved };
         }
         return new[] { inputs[0] }; // resolved from the shape input at graph compile time
@@ -48,7 +48,7 @@ public class ReshapeOperator(OperatorRegistry reg) : IOnnxOperator
             : GetShapeAttr(ctx.Attributes);
         if (target != null && target.Length > 0)
         {
-            var resolved = ResolveReshape(target, ctx.Inputs[0].Shape, ctx.Inputs[0].ElementCount);
+            var resolved = ResolveReshape(target, ctx.Inputs[0].Shape, ctx.Inputs[0].ElementCount, ctx.GetInt("allowzero", 0) != 0);
             if (resolved != null) ctx.Outputs[0].Shape = resolved;
         }
     }
@@ -66,20 +66,25 @@ public class ReshapeOperator(OperatorRegistry reg) : IOnnxOperator
         };
     }
 
-    /// <summary>Resolve a reshape target against the input (handle -1 infer and 0 copy-from-input);
-    /// returns null if it doesn't divide the element count evenly.</summary>
-    private static int[]? ResolveReshape(long[] target, int[] inShape, int inputElems)
+    /// <summary>The shape a target means for an input: -1 is what is left, 0 the input's dimension at the same place, or with <paramref name="allowZero"/> an empty one.</summary>
+    internal static int[] Target(IReadOnlyList<int> target, int[] inShape, int inputElems, bool allowZero)
     {
-        var resolved = target.Select(v => (int)v).ToArray();
-        for (int j = 0; j < resolved.Length; j++)
-            if (resolved[j] == 0 && j < inShape.Length) resolved[j] = inShape[j];
-        int negIdx = Array.IndexOf(resolved, -1);
-        if (negIdx >= 0)
-        {
-            int known = 1;
-            for (int j = 0; j < resolved.Length; j++) if (j != negIdx && resolved[j] > 0) known *= resolved[j];
-            resolved[negIdx] = known > 0 ? inputElems / known : 1;
-        }
+        var shape = target.ToArray();
+        if (!allowZero)
+            for (int j = 0; j < shape.Length; j++)
+                if (shape[j] == 0 && j < inShape.Length) shape[j] = inShape[j];
+        int open = Array.IndexOf(shape, -1);
+        if (open < 0) return shape;
+        int known = 1;
+        for (int j = 0; j < shape.Length; j++) if (j != open) known *= shape[j];
+        shape[open] = known > 0 ? inputElems / known : 1;
+        return shape;
+    }
+
+    /// <summary>The shape a target means for an input (<see cref="Target"/>); null if it does not have the input's number of elements.</summary>
+    private static int[]? ResolveReshape(long[] target, int[] inShape, int inputElems, bool allowZero)
+    {
+        var resolved = Target(target.Select(v => (int)v).ToArray(), inShape, inputElems, allowZero);
         // d >= 0, not > 0: an EMPTY input reshapes to a shape with a zero dim ([1,0,4] -> [1,0,2,2], SAM 2's no-box path). Safe: with a
         // non-empty input any zero makes the product 0 != inputElems, so a zero only passes when the input really is empty.
         return resolved.All(d => d >= 0) && resolved.Aggregate(1L, (a, b) => a * b) == inputElems ? resolved : null;
@@ -175,56 +180,6 @@ public class ConstantOperator : IOnnxOperator
     public void Execute(OnnxOpContext ctx) { }
 }
 
-/// <summary>Cast: type conversion. For float→float, this is a copy.
-/// For float→int, truncates toward zero (matching numpy/ONNX behavior).</summary>
-public class CastOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "Cast";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
-        => new[] { inputs[0] };
-    public void Execute(OnnxOpContext ctx)
-    {
-        // ONNX 'to' attribute: 1=float, 6=int32, 7=int64, 9=bool, 11=double
-        int targetType = ctx.GetInt("to", 1);
-        int count = ctx.Inputs[0].ElementCount;
-
-        // For small tensors (shape vectors, scalars), use pre-read constant values.
-        // Shape tensors may only exist in ConstantData/runtime constants — their GPU buffers
-        // can be empty if they were produced by folded/eliminated nodes.
-        var inVals = ctx.TryGetInputValues(0);
-        // Only the CPU fast path when the constant value length matches the tensor's element count. The runtime
-        // CPU shape interpreter can publish a (correct) shape value whose length differs from a mis-inferred
-        // input buffer's ElementCount; copying that into the count-sized output view would throw. In that case
-        // fall through to the GPU path (operates on the actual buffer), which stays self-consistent.
-        if (inVals != null && inVals.Length == count && count <= 64)
-        {
-            float[] result;
-            if (targetType == 6 || targetType == 7 || targetType == 12 || targetType == 5 || targetType == 3 || targetType == 2)
-                result = inVals.Select(v => (float)Math.Truncate(v)).ToArray();
-            else
-                result = inVals.ToArray();
-            // Direct CPU->GPU upload (was AllocatePermanent + Scale leak). Under CUDA-graph capture route it
-            // through the arena stable-slot + captured GPU CopyFrom (see CaptureConstWrite) so replay reproduces it.
-            if (SpawnDev.ILGPU.ML.Graph.GraphExecutor.UseCaptureParamSlots)
-                Kernels.CaptureParamArena.CaptureConstWrite(reg.Accelerator, ctx.Outputs[0].Data.SubView(0, count), result);
-            else
-                ctx.Outputs[0].Data.SubView(0, count).CopyFromCPU(result);
-            return;
-        }
-
-        if (targetType == 6 || targetType == 7 || targetType == 12 || targetType == 5 || targetType == 3 || targetType == 2)
-        {
-            // Cast to integer type: truncate toward zero (like C-style cast)
-            reg.ElementWise.Truncate(ctx.Inputs[0].Data, ctx.Outputs[0].Data, count);
-        }
-        else
-        {
-            // Float-to-float or other: just copy (native GPU→GPU, not Scale×1)
-            ctx.Outputs[0].Data.SubView(0, count).CopyFrom(ctx.Inputs[0].Data.SubView(0, count));
-        }
-    }
-}
-
 public class FloorOperator(OperatorRegistry reg) : IOnnxOperator
 {
     public string OpType => "Floor";
@@ -255,70 +210,6 @@ public class LogOperator(OperatorRegistry reg) : IOnnxOperator
     public void Execute(OnnxOpContext ctx)
     {
         reg.ElementWise.Log(ctx.Inputs[0].Data, ctx.Outputs[0].Data, ctx.Inputs[0].ElementCount);
-    }
-}
-
-public class MinOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "Min";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
-        => new[] { TensorHelpers.BroadcastShape(inputs[0], inputs[1]) };
-    public void Execute(OnnxOpContext ctx)
-    {
-        var a = ctx.Inputs[0]; var b = ctx.Inputs[1];
-        if (a.ElementCount == b.ElementCount && a.ElementCount == ctx.Outputs[0].ElementCount)
-            reg.ElementWise.Min(a.Data, b.Data, ctx.Outputs[0].Data, a.ElementCount);
-        else
-            BroadcastBinaryOp(ctx, reg, (x, y) => MathF.Min(x, y), BroadcastOp.Min);
-    }
-}
-
-public class MaxOnnxOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "Max";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
-        => new[] { TensorHelpers.BroadcastShape(inputs[0], inputs[1]) };
-    public void Execute(OnnxOpContext ctx)
-    {
-        var a = ctx.Inputs[0]; var b = ctx.Inputs[1];
-        if (a.ElementCount == b.ElementCount && a.ElementCount == ctx.Outputs[0].ElementCount)
-            reg.ElementWise.Max(a.Data, b.Data, ctx.Outputs[0].Data, a.ElementCount);
-        else
-            BroadcastBinaryOp(ctx, reg, (x, y) => MathF.Max(x, y), BroadcastOp.Max);
-    }
-}
-
-/// <summary>Upsample: resize using nearest or linear mode. Scales from second input.</summary>
-public class UpsampleOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "Upsample";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
-        => new[] { inputs[0] }; // Actual shape depends on scales tensor — resolved at runtime
-    public void Execute(OnnxOpContext ctx)
-    {
-        var input = ctx.Inputs[0];
-        var output = ctx.Outputs[0];
-        string mode = ctx.GetString("mode", "nearest");
-
-        // For nearest mode: each output element copies from the nearest input element
-        // Output shape should already be allocated by the executor based on compiled shapes
-        if (mode == "nearest")
-        {
-            // Use the Resize operator's nearest-neighbor implementation
-            reg.ElementWise.NearestUpsample(input.Data, output.Data,
-                input.Shape, output.Shape);
-        }
-        else
-        {
-            // Linear mode — use bilinear upsample
-            int inH = input.Shape.Length >= 4 ? input.Shape[2] : input.Shape[0];
-            int inW = input.Shape.Length >= 4 ? input.Shape[3] : input.Shape[1];
-            int outH = output.Shape.Length >= 4 ? output.Shape[2] : output.Shape[0];
-            int outW = output.Shape.Length >= 4 ? output.Shape[3] : output.Shape[1];
-            int channels = input.ElementCount / (inH * inW);
-            reg.ElementWise.BilinearUpsample(input.Data, output.Data,
-                channels, inH, inW, outH, outW);
-        }
     }
 }
 
@@ -516,73 +407,6 @@ public class TileOperator(OperatorRegistry reg) : IOnnxOperator
     }
 }
 
-/// <summary>CumSum: cumulative sum along an axis.</summary>
-public class CumSumOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "CumSum";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
-        => new[] { inputs[0] };
-    public void Execute(OnnxOpContext ctx)
-    {
-        var input = ctx.Inputs[0];
-        var output = ctx.Outputs[0];
-        var shape = input.Shape;
-        var axisVals = ctx.TryGetInputValues(1);
-        int axis = axisVals != null && axisVals.Length > 0 ? (int)axisVals[0] : 0;
-        if (axis < 0) axis += shape.Length;
-        int exclusive = ctx.GetInt("exclusive", 0);
-        int reverse = ctx.GetInt("reverse", 0);
-
-        int outer = 1; for (int i = 0; i < axis; i++) outer *= shape[i];
-        int axisSize = shape[axis];
-        int inner = 1; for (int i = axis + 1; i < shape.Length; i++) inner *= shape[i];
-
-        // GPU path: one thread per output element (gather, not scatter — WebGL TF compatible)
-        var paramsData = new float[] { axisSize, inner, exclusive, reverse };
-        var paramsBuf = reg.ParamsView(paramsData);
-        reg.ElementWise.CumSum(input.Data, output.Data, paramsBuf, outer * axisSize * inner);
-    }
-}
-
-/// <summary>OneHot: generate one-hot encoded tensor from indices.</summary>
-public class OneHotOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "OneHot";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
-        => new[] { inputs[0] }; // Dynamic — depends on depth
-    public void Execute(OnnxOpContext ctx)
-    {
-        var indices = ctx.Inputs[0];
-        var output = ctx.Outputs[0];
-        int axis = ctx.GetInt("axis", -1);
-
-        var idxVals = ctx.TryGetInputValues(0);
-        var depthVals = ctx.TryGetInputValues(1);
-        var valueVals = ctx.TryGetInputValues(2);
-
-        if (idxVals != null && depthVals != null && valueVals != null)
-        {
-            int depth = (int)depthVals[0];
-            float offValue = valueVals.Length > 0 ? valueVals[0] : 0f;
-            float onValue = valueVals.Length > 1 ? valueVals[1] : 1f;
-
-            int outCount = output.ElementCount;
-            var result = new float[outCount];
-            Array.Fill(result, offValue);
-
-            for (int i = 0; i < idxVals.Length; i++)
-            {
-                int idx = (int)idxVals[i];
-                if (idx < 0) idx += depth;
-                if (idx >= 0 && idx < depth && i * depth + idx < outCount)
-                    result[i * depth + idx] = onValue;
-            }
-
-            output.Data.SubView(0, outCount).CopyFromCPU(result);
-        }
-    }
-}
-
 /// <summary>GatherElements: index into data along an axis using indices tensor.</summary>
 public class GatherElementsOperator(OperatorRegistry reg) : IOnnxOperator
 {
@@ -650,38 +474,6 @@ public class GatherElementsOperator(OperatorRegistry reg) : IOnnxOperator
     }
 }
 
-/// <summary>
-/// ONNX Mod. fmod=1: truncated remainder (sign of the dividend, C fmod). fmod=0 (the default, integer inputs):
-/// floored remainder (sign of the DIVISOR, Python %). Both paths used to be truncated, so -4096 came out where
-/// ONNX says 61440: RaCo-ALIKED's DKD pad amount, (-H*W) mod 65536, was wrong and every keypoint with it
-/// (2026-10-01). The host-constant path also flattened broadcasting to `i % len`; BroadcastBinaryOp's is
-/// shape-aware, so both paths go through it.
-/// </summary>
-public class ModOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "Mod";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
-        => new[] { Tensors.TensorHelpers.BroadcastShape(inputs[0], inputs[1]) };
-
-    /// <summary>Floored integer remainder (see ElementWiseKernels.BroadcastFloorModOp - same formula).</summary>
-    internal static float FloorMod(float a, float b)
-    {
-        int ia = (int)a, ib = (int)b;
-        if (ib == 0) return 0f;
-        int r = ia % ib;
-        if (r != 0 && (r < 0) != (ib < 0)) r += ib;
-        return r;
-    }
-
-    public void Execute(OnnxOpContext ctx)
-    {
-        if (ctx.GetInt("fmod", 0) != 0)
-            BroadcastHelper.BroadcastBinaryOp(ctx, reg, (x, y) => y != 0 ? x % y : 0f, BroadcastOp.Mod);
-        else
-            BroadcastHelper.BroadcastBinaryOp(ctx, reg, FloorMod, BroadcastOp.FloorMod);
-    }
-}
-
 // ═══════════════════════════════════════════════════════════
 //  New operators — full ONNX coverage (batch 3)
 // ═══════════════════════════════════════════════════════════
@@ -713,35 +505,6 @@ public class BitwiseXorOperator(OperatorRegistry reg) : IOnnxOperator
         => new[] { Tensors.TensorHelpers.BroadcastShape(inputs[0], inputs[1]) };
     public void Execute(OnnxOpContext ctx) =>
         BroadcastHelper.BroadcastBinaryOp(ctx, reg, (a, b) => (float)((int)a ^ (int)b), BroadcastOp.BitwiseXor);
-}
-
-public class BitwiseNotOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "BitwiseNot";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs) => new[] { inputs[0] };
-    public void Execute(OnnxOpContext ctx)
-    {
-        int count = ctx.Inputs[0].ElementCount;
-        reg.ElementWise.UnaryOp(ctx.Inputs[0].Data, ctx.Outputs[0].Data, count,
-            BitwiseNotSpec);
-    }
-    private static float BitwiseNotImpl(float x) => (float)(~(int)x);
-    private static readonly DelegateSpecialization<Func<float, float>> BitwiseNotSpec = new(BitwiseNotImpl);
-}
-
-public class BitShiftOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "BitShift";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
-        => new[] { Tensors.TensorHelpers.BroadcastShape(inputs[0], inputs[1]) };
-    public void Execute(OnnxOpContext ctx)
-    {
-        string direction = ctx.GetString("direction", "LEFT");
-        if (direction == "LEFT")
-            BroadcastHelper.BroadcastBinaryOp(ctx, reg, (a, b) => (float)((int)a << (int)b), BroadcastOp.BitShiftLeft);
-        else
-            BroadcastHelper.BroadcastBinaryOp(ctx, reg, (a, b) => (float)((int)a >> (int)b), BroadcastOp.BitShiftRight);
-    }
 }
 
 // ── Quantization operators ──
@@ -781,52 +544,6 @@ public class DynamicQuantizeLinearOperator(OperatorRegistry reg) : IOnnxOperator
         reg.Reductions.MaxMin(input, maxMin.Data, count);
         reg.ElementWise.DynamicQuantize(input, ctx.Outputs[0].Data, ctx.Outputs[1].Data, ctx.Outputs[2].Data, maxMin.Data, count);
         ctx.Pool.Return(maxMin);
-    }
-}
-
-// ── CastLike ──
-
-public class CastLikeOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "CastLike";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs) => new[] { inputs[0] };
-    public void Execute(OnnxOpContext ctx)
-    {
-        // CastLike: cast input to same type as target_type input. Our engine is all float32.
-        int count = ctx.Inputs[0].ElementCount;
-        ctx.Outputs[0].Data.SubView(0, count).CopyFrom(ctx.Inputs[0].Data.SubView(0, count));
-    }
-}
-
-// ── Compress ──
-
-public class CompressOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "Compress";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
-    {
-        // Output size depends on runtime condition values — estimate as input size
-        return new[] { new[] { inputs[0].Aggregate(1, (a, b) => a * b) } };
-    }
-    public void Execute(OnnxOpContext ctx)
-    {
-        // Compress: select elements where condition is non-zero
-        // CPU fallback — Compress is rare in inference
-        var condVals = ctx.TryGetInputValues(1);
-        if (condVals != null)
-        {
-            var inputVals = ctx.TryGetInputValues(0);
-            if (inputVals != null)
-            {
-                var result = new List<float>();
-                for (int i = 0; i < Math.Min(inputVals.Length, condVals.Length); i++)
-                    if (condVals[i] != 0f) result.Add(inputVals[i]);
-                if (result.Count > 0)
-                {
-                    ctx.Outputs[0].Data.SubView(0, result.Count).CopyFromCPU(result.ToArray());
-                }
-            }
-        }
     }
 }
 
@@ -878,147 +595,6 @@ public class LRNOperator(OperatorRegistry reg) : IOnnxOperator
         var fparamsData = new float[] { alpha, beta, bias };
         var fparamsBuf = reg.ParamsView(fparamsData);
         reg.ElementWise.LRN(ctx.Inputs[0].Data, ctx.Outputs[0].Data, paramsBuf, fparamsBuf, total);
-    }
-}
-
-// ── MeanVarianceNormalization ──
-
-public class MeanVarianceNormalizationOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "MeanVarianceNormalization";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs) => new[] { inputs[0] };
-    public void Execute(OnnxOpContext ctx)
-    {
-        if (!TryGpu(ctx))
-            ExecuteHost(ctx, ResolveAxes(ctx), OperatorInputReader.Require(reg, ctx, 0, OpType, "X"));
-    }
-
-    public async Task ExecuteAsync(OnnxOpContext ctx)
-    {
-        if (!TryGpu(ctx))
-            ExecuteHost(ctx, ResolveAxes(ctx),
-                await OperatorInputReader.RequireAsync(reg, ctx, 0, OpType, "X").ConfigureAwait(false));
-    }
-
-    private static (int[] shape, int[] axes, float eps) ResolveAxes(OnnxOpContext ctx)
-    {
-        var shape = ctx.Inputs[0].Shape;
-        int rank = shape.Length;
-        float eps = 1e-9f;
-        int[] axes;
-        if (ctx.Attributes.TryGetValue("axes", out var axObj) && axObj is long[] axLong)
-            axes = axLong.Select(a => (int)(a < 0 ? a + rank : a)).ToArray();
-        else
-            axes = rank == 4 ? new[] { 0, 2, 3 } : Enumerable.Range(0, rank).Where(i => i != 1).ToArray();
-        return (shape, axes, eps);
-    }
-
-    /// <summary>True when a GPU kernel handled the op (NCHW keep-channel or contiguous suffix).</summary>
-    private bool TryGpu(OnnxOpContext ctx)
-    {
-        var (shape, axes, eps) = ResolveAxes(ctx);
-        int rank = shape.Length;
-
-        // GPU fast path: NCHW keep-channel (ONNX default axes {0,2,3}).
-        if (rank == 4 && IsAxesSet(axes, 0, 2, 3))
-        {
-            int N = shape[0], C = shape[1], H = shape[2], W = shape[3];
-            reg.Normalization.MeanVarianceNormNchwKeepChannel(
-                ctx.Inputs[0].Data, ctx.Outputs[0].Data, N, C, H, W, eps);
-            return true;
-        }
-
-        // GPU fast path: reduce over a suffix of dims → contiguous [groups, red].
-        if (TryContiguousSuffix(shape, axes, out int groups, out int red))
-        {
-            reg.Normalization.MeanVarianceNormContiguous(
-                ctx.Inputs[0].Data, ctx.Outputs[0].Data, groups, red, eps);
-            return true;
-        }
-        return false;
-    }
-
-    private void ExecuteHost(OnnxOpContext ctx, (int[] shape, int[] axes, float eps) plan, float[] xVals)
-    {
-        var (shape, axes, eps) = plan;
-        int rank = shape.Length;
-        var axisSet = new HashSet<int>(axes);
-        var strides = new int[rank];
-        strides[rank - 1] = 1;
-        for (int d = rank - 2; d >= 0; d--) strides[d] = strides[d + 1] * shape[d + 1];
-
-        int reductionSize = 1;
-        foreach (int a in axes) reductionSize *= shape[a];
-        int totalElements = xVals.Length;
-        var result = new float[totalElements];
-        var keepDims = Enumerable.Range(0, rank).Where(d => !axisSet.Contains(d)).ToArray();
-        var keepShape = keepDims.Select(d => shape[d]).ToArray();
-        int keepTotal = keepShape.Length > 0 ? keepShape.Aggregate(1, (a, b) => a * b) : 1;
-
-        for (int g = 0; g < keepTotal; g++)
-        {
-            var keepCoords = new int[keepDims.Length];
-            int tmp = g;
-            for (int i = keepDims.Length - 1; i >= 0; i--)
-            {
-                keepCoords[i] = tmp % keepShape[i];
-                tmp /= keepShape[i];
-            }
-            var indices = new List<int>();
-            CollectIndices(shape, axes, axisSet, keepDims, keepCoords, strides, 0, 0, indices);
-            float mean = 0f;
-            foreach (int idx in indices) mean += xVals[idx];
-            mean /= indices.Count;
-            float variance = 0f;
-            foreach (int idx in indices)
-            {
-                float diff = xVals[idx] - mean;
-                variance += diff * diff;
-            }
-            variance /= indices.Count;
-            float invStd = 1f / MathF.Sqrt(variance + eps);
-            foreach (int idx in indices)
-                result[idx] = (xVals[idx] - mean) * invStd;
-        }
-        ctx.Outputs[0].Data.SubView(0, result.Length).CopyFromCPU(result);
-    }
-
-    private static bool IsAxesSet(int[] axes, params int[] expected)
-    {
-        if (axes.Length != expected.Length) return false;
-        var set = new HashSet<int>(axes);
-        foreach (var e in expected) if (!set.Contains(e)) return false;
-        return true;
-    }
-
-    /// <summary>True when axes are exactly the trailing dims → layout is [groups, red] contiguous.</summary>
-    private static bool TryContiguousSuffix(int[] shape, int[] axes, out int groups, out int red)
-    {
-        groups = 1; red = 1;
-        int rank = shape.Length;
-        if (axes.Length == 0 || axes.Length >= rank) return false;
-        var sorted = axes.OrderBy(a => a).ToArray();
-        int first = rank - axes.Length;
-        for (int i = 0; i < sorted.Length; i++)
-            if (sorted[i] != first + i) return false;
-        for (int d = 0; d < first; d++) groups *= shape[d];
-        for (int d = first; d < rank; d++) red *= shape[d];
-        return groups > 0 && red > 0;
-    }
-
-    private static void CollectIndices(int[] shape, int[] axes, HashSet<int> axisSet, int[] keepDims, int[] keepCoords, int[] strides, int dim, int baseIdx, List<int> indices)
-    {
-        if (dim == shape.Length) { indices.Add(baseIdx); return; }
-        if (axisSet.Contains(dim))
-        {
-            for (int i = 0; i < shape[dim]; i++)
-                CollectIndices(shape, axes, axisSet, keepDims, keepCoords, strides, dim + 1, baseIdx + i * strides[dim], indices);
-        }
-        else
-        {
-            int keepIdx = Array.IndexOf(keepDims, dim);
-            CollectIndices(shape, axes, axisSet, keepDims, keepCoords, strides, dim + 1, baseIdx + keepCoords[keepIdx] * strides[dim], indices);
-        }
     }
 }
 
@@ -1112,156 +688,6 @@ public class ReverseSequenceOperator(OperatorRegistry reg) : IOnnxOperator
     }
 }
 
-// ── Scatter (deprecated, use ScatterElements) ──
-
-public class ScatterOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "Scatter";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs) => new[] { inputs[0] };
-    public void Execute(OnnxOpContext ctx) => new ScatterElementsOperator(reg).Execute(ctx);
-}
-
-// ── Unique ──
-
-public class UniqueOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "Unique";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
-        => new[] { inputs[0], inputs[0], inputs[0], new[] { 1 } }; // Y, indices, inverse_indices, counts
-    public void Execute(OnnxOpContext ctx)
-        => ExecuteCore(ctx, OperatorInputReader.Require(reg, ctx, 0, OpType, "X"));
-
-    public async Task ExecuteAsync(OnnxOpContext ctx)
-        => ExecuteCore(ctx, await OperatorInputReader.RequireAsync(reg, ctx, 0, OpType, "X").ConfigureAwait(false));
-
-    private void ExecuteCore(OnnxOpContext ctx, float[] xVals)
-    {
-        int sorted = ctx.GetInt("sorted", 1);
-
-        // Find unique values preserving first-occurrence order
-        var uniqueValues = new List<float>();
-        var firstIdx = new List<int>(); // index of first occurrence
-        var inverseMap = new int[xVals.Length]; // maps each input to its unique index
-        var valueToUniqueIdx = new Dictionary<float, int>();
-
-        for (int i = 0; i < xVals.Length; i++)
-        {
-            if (!valueToUniqueIdx.TryGetValue(xVals[i], out int uid))
-            {
-                uid = uniqueValues.Count;
-                valueToUniqueIdx[xVals[i]] = uid;
-                uniqueValues.Add(xVals[i]);
-                firstIdx.Add(i);
-            }
-            inverseMap[i] = uid;
-        }
-
-        // Sort if requested
-        if (sorted != 0)
-        {
-            var sortOrder = Enumerable.Range(0, uniqueValues.Count)
-                .OrderBy(i => uniqueValues[i]).ToArray();
-            var remapping = new int[uniqueValues.Count];
-            for (int i = 0; i < sortOrder.Length; i++) remapping[sortOrder[i]] = i;
-
-            var sortedValues = sortOrder.Select(i => uniqueValues[i]).ToList();
-            var sortedFirstIdx = sortOrder.Select(i => firstIdx[i]).ToList();
-            uniqueValues = sortedValues;
-            firstIdx = sortedFirstIdx;
-            for (int i = 0; i < inverseMap.Length; i++) inverseMap[i] = remapping[inverseMap[i]];
-        }
-
-        // Compute counts
-        var counts = new float[uniqueValues.Count];
-        foreach (int uid in inverseMap) counts[uid]++;
-
-        // Output 0: Y (unique values)
-        int yLen = Math.Min(uniqueValues.Count, ctx.Outputs[0].ElementCount);
-        if (yLen > 0)
-            ctx.Outputs[0].Data.SubView(0, yLen).CopyFromCPU(uniqueValues.ToArray().AsSpan(0, yLen).ToArray());
-
-        // Output 1: indices (first occurrence of each unique value)
-        if (ctx.Outputs.Length > 1 && ctx.Outputs[1] != null)
-        {
-            var idxArr = firstIdx.Select(i => (float)i).ToArray();
-            int idxLen = Math.Min(idxArr.Length, ctx.Outputs[1].ElementCount);
-            if (idxLen > 0)
-                ctx.Outputs[1].Data.SubView(0, idxLen).CopyFromCPU(idxArr.AsSpan(0, idxLen).ToArray());
-        }
-
-        // Output 2: inverse_indices (maps each input element to its unique index)
-        if (ctx.Outputs.Length > 2 && ctx.Outputs[2] != null)
-        {
-            var invArr = inverseMap.Select(i => (float)i).ToArray();
-            int invLen = Math.Min(invArr.Length, ctx.Outputs[2].ElementCount);
-            if (invLen > 0)
-                ctx.Outputs[2].Data.SubView(0, invLen).CopyFromCPU(invArr.AsSpan(0, invLen).ToArray());
-        }
-
-        // Output 3: counts (how many times each unique value appears)
-        if (ctx.Outputs.Length > 3 && ctx.Outputs[3] != null)
-        {
-            int cntLen = Math.Min(counts.Length, ctx.Outputs[3].ElementCount);
-            if (cntLen > 0)
-                ctx.Outputs[3].Data.SubView(0, cntLen).CopyFromCPU(counts.AsSpan(0, cntLen).ToArray());
-        }
-    }
-}
-
-// ── Window functions ──
-
-public class HannWindowOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "HannWindow";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
-    {
-        var sizeVals = inputs.Length > 0 ? inputs[0] : new[] { 1 };
-        return new[] { sizeVals };
-    }
-    public void Execute(OnnxOpContext ctx)
-    {
-        var sizeVals = ctx.TryGetInputValues(0);
-        int size = sizeVals != null && sizeVals.Length > 0 ? (int)sizeVals[0] : 1;
-        var data = new float[size];
-        for (int i = 0; i < size; i++)
-            data[i] = 0.5f * (1f - MathF.Cos(2f * MathF.PI * i / (size - 1)));
-        ctx.Outputs[0].Data.SubView(0, size).CopyFromCPU(data);
-    }
-}
-
-public class HammingWindowOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "HammingWindow";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs) => new HannWindowOperator(reg).InferOutputShapes(inputs, attrs);
-    public void Execute(OnnxOpContext ctx)
-    {
-        var sizeVals = ctx.TryGetInputValues(0);
-        int size = sizeVals != null && sizeVals.Length > 0 ? (int)sizeVals[0] : 1;
-        var data = new float[size];
-        for (int i = 0; i < size; i++)
-            data[i] = 0.54f - 0.46f * MathF.Cos(2f * MathF.PI * i / (size - 1));
-        ctx.Outputs[0].Data.SubView(0, size).CopyFromCPU(data);
-    }
-}
-
-public class BlackmanWindowOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "BlackmanWindow";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs) => new HannWindowOperator(reg).InferOutputShapes(inputs, attrs);
-    public void Execute(OnnxOpContext ctx)
-    {
-        var sizeVals = ctx.TryGetInputValues(0);
-        int size = sizeVals != null && sizeVals.Length > 0 ? (int)sizeVals[0] : 1;
-        var data = new float[size];
-        for (int i = 0; i < size; i++)
-        {
-            float t = 2f * MathF.PI * i / (size - 1);
-            data[i] = 0.42f - 0.5f * MathF.Cos(t) + 0.08f * MathF.Cos(2f * t);
-        }
-        ctx.Outputs[0].Data.SubView(0, size).CopyFromCPU(data);
-    }
-}
-
 // ── Multinomial ──
 
 public class MultinomialOperator(OperatorRegistry reg) : IOnnxOperator
@@ -1329,69 +755,3 @@ public class MultinomialOperator(OperatorRegistry reg) : IOnnxOperator
 
 // ── Loss functions (training) ──
 
-public class NegativeLogLikelihoodLossOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "NegativeLogLikelihoodLoss";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
-    {
-        string reduction = attrs.ContainsKey("reduction") ? attrs["reduction"].ToString()! : "mean";
-        if (reduction == "none") return new[] { inputs.Length > 1 ? inputs[1] : new[] { inputs[0][0] } };
-        return new[] { new[] { 1 } };
-    }
-    public void Execute(OnnxOpContext ctx)
-    {
-        // NLLLoss: -sum(target * log_prob) / N
-        // Input[0] = log-probabilities [N, C], Input[1] = target [N] (class indices)
-        var logProbs = OperatorInputReader.Require(reg, ctx, 0, OpType, "log_probs");
-        var targets = OperatorInputReader.Require(reg, ctx, 1, OpType, "target");
-        var shape = ctx.Inputs[0].Shape;
-        int N = shape[0], C = shape.Length > 1 ? shape[1] : 1;
-        float loss = 0f;
-        for (int n = 0; n < N; n++)
-        {
-            int target = (int)targets[n];
-            if (target >= 0 && target < C)
-                loss -= logProbs[n * C + target];
-        }
-        string reduction = ctx.GetString("reduction", "mean");
-        if (reduction == "mean" && N > 0) loss /= N;
-        ctx.Outputs[0].Data.SubView(0, 1).CopyFromCPU(new[] { loss });
-    }
-}
-
-public class SoftmaxCrossEntropyLossOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "SoftmaxCrossEntropyLoss";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
-    {
-        string reduction = attrs.ContainsKey("reduction") ? attrs["reduction"].ToString()! : "mean";
-        if (reduction == "none") return new[] { new[] { inputs[0][0] }, inputs[0] };
-        return new[] { new[] { 1 }, inputs[0] };
-    }
-    /// <remarks>
-    /// On the device (2026-11-04, training M1). The previous body read the logits back to the host, ignored the
-    /// <c>ignore_index</c> attribute, skipped out-of-range targets but still divided by every row - a mean that disagreed with
-    /// the ONNX spec (mean over the rows NOT ignored) whenever a row was masked, which is how a language-model loss masks the
-    /// prompt. Rank-2 scores [N, C] (a class axis of 1 with no trailing dims); class weights are not supported.
-    /// </remarks>
-    public void Execute(OnnxOpContext ctx)
-    {
-        var scores = ctx.Inputs[0];
-        if (scores.Shape.Length != 2)
-            throw new NotSupportedException($"SoftmaxCrossEntropyLoss: scores must be [N, C]; got [{string.Join(",", scores.Shape)}] (reshape first)");
-        if (ctx.Inputs.Length > 2 && ctx.Inputs[2] != null && ctx.Inputs[2].ElementCount > 0)
-            throw new NotSupportedException("SoftmaxCrossEntropyLoss: class weights are not supported");
-        int N = scores.Shape[0], C = scores.Shape[1];
-        int reduction = ctx.GetString("reduction", "mean") switch
-        {
-            "none" => 0, "mean" => 1, "sum" => 2,
-            var r => throw new NotSupportedException($"SoftmaxCrossEntropyLoss: reduction '{r}'"),
-        };
-        // ONNX: no ignore_index attribute = nothing is ignored.
-        int ignore = ctx.Attributes.ContainsKey("ignore_index") ? ctx.GetInt("ignore_index", int.MinValue) : int.MinValue;
-        var scratch = ctx.Pool.Rent(new[] { 1 + N }, "_ce_loss_stats");
-        reg.Backward.SoftmaxCrossEntropyLoss(scores.Data, ctx.Inputs[1].Data, ctx.Outputs[0].Data,
-            ctx.Outputs.Length > 1 ? ctx.Outputs[1].Data : null, scratch.Data, N, C, ignore, reduction);
-        ctx.Pool.Return(scratch);
-    }
-}

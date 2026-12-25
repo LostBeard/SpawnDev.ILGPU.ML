@@ -146,4 +146,58 @@ public abstract partial class MLTestBase
         Console.WriteLine("[ContentId] " + line);
         return line;
     });
+
+    /// <summary>Sends requests on, and changes one byte of every answer while <see cref="Damage"/> is set. Addresses under "no-host-knows-this/" are answered here with 1,000 bytes.</summary>
+    private sealed class DamagingHandler() : DelegatingHandler(new HttpClientHandler())
+    {
+        public bool Damage; public int Requests;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests++;
+            if (request.RequestUri!.AbsoluteUri.Contains("no-host-knows-this/")) return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new ByteArrayContent(Enumerable.Range(0, 1000).Select(i => (byte)i).ToArray()), RequestMessage = request };
+            var answer = await base.SendAsync(request, cancellationToken); if (!Damage || !answer.IsSuccessStatusCode) return answer;
+            var bytes = await answer.Content.ReadAsByteArrayAsync(cancellationToken); bytes[bytes.Length / 2] ^= 1; answer.Content = new ByteArrayContent(bytes); return answer;
+        }
+    }
+
+    /// <summary>
+    /// A download whose bytes are not the published ones is removed, and the error names the file and both hashes (Worf: a damaged model loads, and gives noise). An intact one stays, also when the lists read earlier in the process
+    /// are older than the file, and so does one that no host publishes a hash for.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task ContentId_Desktop_ADamagedDownload_IsRemovedAndNamed() => await RunTest(async accelerator =>
+    {
+        if (OperatingSystem.IsBrowser()) throw new UnsupportedTestException("HttpClientModelSource is the desktop's");
+        const string repo = "onnx-community/Kokoro-82M-v1.0-ONNX", file = "voices/af_alloy.bin"; var dir = Path.Combine(AppContext.BaseDirectory, "_contentid-damaged-" + Guid.NewGuid().ToString("N")[..8]);
+        try
+        {
+            using var handler = new DamagingHandler(); using var http = new HttpClient(handler); var store = new FileModelStore(dir); var source = new HttpClientModelSource(http, store); string key = source.CacheKey(repo, file);
+            string published = (await ModelsHost.MirrorContentIdAsync(ModelsHost.GetUrl(repo, file)) ?? await ModelsHost.HuggingFaceContentIdAsync(repo, file))?.Sha256 ?? throw new UnsupportedTestException("neither host answers");
+
+            handler.Damage = true; string? said = null; int before = handler.Requests;
+            try { (await source.OpenAsync(repo, file)).Dispose(); } catch (IOException ex) { said = ex.Message; }
+            if (said == null) throw new Exception("a file with one changed byte was accepted");
+            if (!said.Contains(file) || !said.Contains(published)) throw new Exception($"the error names neither the file nor the published sha256: {said}");
+            if (handler.Requests != before + 1) throw new Exception($"{handler.Requests - before} requests for one download: a damaged file is not fetched again unasked");
+            if ((await store.GetStateAsync(key)).BytesWritten != 0 || await store.OpenReadAsync(key) != null) throw new Exception("the damaged file is still in the store");
+
+            handler.Damage = false; await using (var s = await source.OpenAsync(repo, file)) { using var ms = new MemoryStream(); await s.CopyToAsync(ms); if (Sha256Hex(ms.ToArray()) != published) throw new Exception("not the published bytes"); }
+            if (await source.GetContentIdAsync(repo, file) != "sha256:" + published) throw new Exception("no id for the intact file");
+
+            // both lists of the process say something else than the file: it is newer than they are
+            var hidden = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static; string wrong = new('0', 64);
+            var trees = (Dictionary<string, Task<Dictionary<string, string>?>>)typeof(ModelsHost).GetField("HfTrees", hidden)!.GetValue(null)!; lock (trees) trees[repo + "@main"] = Task.FromResult<Dictionary<string, string>?>(new() { [file] = wrong });
+            await store.RemoveAsync(key); var stale = await ModelsHost.HuggingFaceContentIdAsync(repo, file); if (stale?.Sha256 != wrong) throw new Exception("the test's outdated list is not used");
+            var manifests = typeof(ModelsHost).GetField("Manifests", hidden)!.GetValue(null)!; var kind = typeof(ModelsHost).GetNestedType("MirrorManifest", System.Reflection.BindingFlags.NonPublic)!;
+            var outdated = typeof(Task).GetMethod(nameof(Task.FromResult))!.MakeGenericMethod(kind).Invoke(null, new[] { Activator.CreateInstance(kind, "old", new Dictionary<string, string?> { [file] = wrong }) });
+            lock (manifests) ((System.Collections.IDictionary)manifests)[repo] = outdated;
+            if ((await ModelsHost.MirrorContentIdAsync(ModelsHost.GetUrl(repo, file)))?.Sha256 != wrong) throw new Exception("the test's outdated manifest is not used");
+            (await source.OpenAsync(repo, file)).Dispose(); if (await source.GetContentIdAsync(repo, file) != "sha256:" + published) throw new Exception("an intact file was not kept beside an outdated list");
+
+            (await source.OpenAsync("no-host-knows-this/model", "weights.bin")).Dispose(); string own = "sha256:" + Sha256Hex(Enumerable.Range(0, 1000).Select(i => (byte)i).ToArray());
+            if (await source.GetContentIdAsync("no-host-knows-this/model", "weights.bin") != own) throw new Exception("a file without a published hash was not kept with its own");
+            string line = $"damaged: \"{said[..Math.Min(160, said.Length)]}...\"; intact, outdated list and unpublished kept"; Console.WriteLine("[ContentId] " + line); return line;
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    });
 }

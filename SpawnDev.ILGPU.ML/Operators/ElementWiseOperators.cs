@@ -270,19 +270,6 @@ public class SiLUOperator(OperatorRegistry reg) : IOnnxOperator
     }
 }
 
-/// <summary>Fused SwiGLU (gate, up) → (gate·sigmoid(gate))·up in ONE kernel — replaces the SiLU MLP's
-/// Sigmoid + Mul + Mul (3 dispatches → 1; biggest on WebGPU dispatch overhead). Bit-identical to that chain.</summary>
-public class SwiGLUOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "SwiGLU";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
-        => new[] { inputs[0] };
-    public void Execute(OnnxOpContext ctx)
-    {
-        reg.Activations.SwiGLU(ctx.Inputs[0].Data, ctx.Inputs[1].Data, ctx.Outputs[0].Data, ctx.Outputs[0].ElementCount);
-    }
-}
-
 /// <summary>
 /// GeGLU (diffusers' GEGLU feed-forward): x [.., 2F] -> x[.., :F] * gelu(x[.., F:]) in ONE kernel (GraphOptimizer.FuseGeGLU: torch's chunk(2) as two Slices with
 /// shape-derived bounds, the erf-Gelu and the Mul; 12-12, the SD 1.5 UNet's 16 feed-forwards: Slice 9.5 + GELU 3.3 ms a 768 call on an RTX 2060). The gate
@@ -294,12 +281,21 @@ public class GeGLUOperator(OperatorRegistry reg) : IOnnxOperator
     public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
     {
         var o = (int[])inputs[0].Clone();
+        if (inputs.Length > 1) return new[] { o };
         o[^1] /= 2;
         return new[] { o };
     }
     public void Execute(OnnxOpContext ctx)
     {
         var x = ctx.Inputs[0];
+        if (ctx.Inputs.Length > 1)      // the standard's GeGLU (opset 28): gelu(a) * b
+        {
+            var b = BroadcastHelper.DeAliasSecondOperand(ctx, x, ctx.Inputs[1], out var copy);
+            reg.ElementWise.Binary(x.Data, b.Data, ctx.Outputs[0].Data, ctx.Outputs[0].ElementCount,
+                ctx.GetString("approximate", "none") == "tanh" ? ElementWiseKernels.Functions.GatedGeluTanh : ElementWiseKernels.Functions.GatedGelu);
+            if (copy != null) ctx.Pool.Return(copy);
+            return;
+        }
         int twoF = x.Shape[^1];
         if (twoF % 2 != 0) throw new InvalidOperationException($"GeGLU needs an even last dimension, got {twoF}");
         _k ??= reg.Accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(GeGLUImpl);
@@ -793,12 +789,14 @@ public class ConstantOfShapeOperator(OperatorRegistry reg) : IOnnxOperator
         // The output shape is the input tensor's VALUES. The compiler injects them as _resolved_shape
         // whenever it can fold them; without that, the best available guess is the input's own shape,
         // which is right only by coincidence.
-        if (attrs.TryGetValue("_resolved_shape", out var resolved) && resolved is long[] dims && dims.Length > 0)
+        if (attrs.TryGetValue("_resolved_shape", out var resolved) && resolved is long[] dims)
         {
             var shape = new int[dims.Length];
             for (int k = 0; k < dims.Length; k++) shape[k] = (int)dims[k];
             return new[] { shape };
         }
+        // an empty list names no dimension: one value (GPT-2's exports add such a zero to the divisor of their attention scores)
+        if (inputs[0].Length == 1 && inputs[0][0] == 0) return new[] { new[] { 1 } };
         return new[] { inputs[0] };
     }
     public void Execute(OnnxOpContext ctx)
@@ -1318,20 +1316,6 @@ public class HardSwishOperator(OperatorRegistry reg) : IOnnxOperator
     }
 }
 
-/// <summary>Dropout: no-op at inference (pass-through).</summary>
-public class DropoutOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "Dropout";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
-        => new[] { inputs[0] };
-    public void Execute(OnnxOpContext ctx)
-    {
-        // Inference mode: output = input (no dropout applied)
-        int count = ctx.Inputs[0].ElementCount;
-        ctx.Outputs[0].Data.SubView(0, count).CopyFrom(ctx.Inputs[0].Data.SubView(0, count));
-    }
-}
-
 public class ReciprocalOperator(OperatorRegistry reg) : IOnnxOperator
 {
     public string OpType => "Reciprocal";
@@ -1489,27 +1473,6 @@ public class SinhOperator(OperatorRegistry reg) : IOnnxOperator
     public void Execute(OnnxOpContext ctx) => reg.ElementWise.Sinh(ctx.Inputs[0].Data, ctx.Outputs[0].Data, ctx.Inputs[0].ElementCount);
 }
 
-public class EluOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "Elu";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs) => new[] { inputs[0] };
-    public void Execute(OnnxOpContext ctx) => reg.ElementWise.Elu(ctx.Inputs[0].Data, ctx.Outputs[0].Data, ctx.Inputs[0].ElementCount);
-}
-
-public class CeluOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "Celu";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs) => new[] { inputs[0] };
-    public void Execute(OnnxOpContext ctx) => reg.ElementWise.Celu(ctx.Inputs[0].Data, ctx.Outputs[0].Data, ctx.Inputs[0].ElementCount);
-}
-
-public class SeluOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "Selu";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs) => new[] { inputs[0] };
-    public void Execute(OnnxOpContext ctx) => reg.ElementWise.Selu(ctx.Inputs[0].Data, ctx.Outputs[0].Data, ctx.Inputs[0].ElementCount);
-}
-
 public class SoftplusOperator(OperatorRegistry reg) : IOnnxOperator
 {
     public string OpType => "Softplus";
@@ -1529,13 +1492,6 @@ public class MishOperator(OperatorRegistry reg) : IOnnxOperator
     public string OpType => "Mish";
     public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs) => new[] { inputs[0] };
     public void Execute(OnnxOpContext ctx) => reg.ElementWise.Mish(ctx.Inputs[0].Data, ctx.Outputs[0].Data, ctx.Inputs[0].ElementCount);
-}
-
-public class IsInfOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "IsInf";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs) => new[] { inputs[0] };
-    public void Execute(OnnxOpContext ctx) => reg.ElementWise.IsInf(ctx.Inputs[0].Data, ctx.Outputs[0].Data, ctx.Inputs[0].ElementCount);
 }
 
 public class ThresholdedReluOperator(OperatorRegistry reg) : IOnnxOperator
@@ -1574,52 +1530,6 @@ public class SizeOperator(OperatorRegistry reg) : IOnnxOperator
     }
 }
 
-public class HardmaxOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "Hardmax";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs) => new[] { inputs[0] };
-    public void Execute(OnnxOpContext ctx)
-    {
-        // Hardmax: output = one-hot of argmax along axis
-        int axis = ctx.GetInt("axis", -1);
-        var shape = ctx.Inputs[0].Shape;
-        if (axis < 0) axis += shape.Length;
-        int outer = 1, inner = 1, axisSize = shape[axis];
-        for (int i = 0; i < axis; i++) outer *= shape[i];
-        for (int i = axis + 1; i < shape.Length; i++) inner *= shape[i];
-        int total = ctx.Outputs[0].ElementCount;
-
-        if (inner == 1)
-        {
-            // GPU path: one thread per output element — gather, WebGL TF compatible
-            reg.ElementWise.Hardmax(ctx.Inputs[0].Data, ctx.Outputs[0].Data, outer * axisSize, axisSize);
-        }
-        else
-        {
-            // General case with inner dims — CPU fallback
-            reg.ElementWise.Fill(ctx.Outputs[0].Data, total, 0f);
-            var xVals = ctx.TryGetInputValues(0);
-            if (xVals != null)
-            {
-                var result = new float[total];
-                for (int o = 0; o < outer; o++)
-                    for (int inn = 0; inn < inner; inn++)
-                    {
-                        float maxVal = float.NegativeInfinity;
-                        int maxIdx = 0;
-                        for (int a = 0; a < axisSize; a++)
-                        {
-                            float v = xVals[(o * axisSize + a) * inner + inn];
-                            if (v > maxVal) { maxVal = v; maxIdx = a; }
-                        }
-                        result[(o * axisSize + maxIdx) * inner + inn] = 1f;
-                    }
-                ctx.Outputs[0].Data.SubView(0, total).CopyFromCPU(result);
-            }
-        }
-    }
-}
-
 /// <summary>
 /// ONNX LogSoftmax along any axis, in log space (x - max - log(sum exp(x - max))). It ran Softmax over rows of
 /// shape[axis] - right only for the LAST axis: LightGlue's log-assignment LogSoftmax(axis=1) of [1,2048,2048]
@@ -1638,6 +1548,7 @@ public class LogSoftmaxOperator(OperatorRegistry reg) : IOnnxOperator, IDisposab
         int outer = 1, inner = 1, axisDim = shape.Length == 0 ? 1 : shape[axis];
         for (int i = 0; i < axis; i++) outer *= shape[i];
         for (int i = axis + 1; i < shape.Length; i++) inner *= shape[i];
+        if (ctx.GetInt(Onnx.OnnxOpsets.FromAxisOn, 0) != 0) { axisDim *= inner; inner = 1; }
         if (outer * inner * axisDim == 0) return;
         (_kernels ??= new Kernels.MissingElementWiseKernels(reg.Accelerator))
             .LogSoftmax(ctx.Inputs[0].Data, ctx.Outputs[0].Data, outer, axisDim, inner);
@@ -1658,119 +1569,6 @@ public class PReluOperator(OperatorRegistry reg) : IOnnxOperator
         // Simplified: use Where(x >= 0, x, slope * x) via broadcast
         BroadcastHelper.BroadcastBinaryOp(ctx, reg,
             (a, b) => a >= 0f ? a : a * b, BroadcastOp.PRelu);
-    }
-}
-
-public class SumOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "Sum";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs) => new[] { inputs[0] };
-    public void Execute(OnnxOpContext ctx)
-    {
-        int count = ctx.Outputs[0].ElementCount;
-        // Copy first input to output (native GPU→GPU)
-        ctx.Outputs[0].Data.SubView(0, count).CopyFrom(ctx.Inputs[0].Data.SubView(0, count));
-        // Add remaining inputs using temp buffer to avoid aliasing (output as both input and output)
-        if (ctx.Inputs.Length > 1)
-        {
-            var tempBuf = ctx.Pool.Rent(new[] { count });
-            for (int i = 1; i < ctx.Inputs.Length; i++)
-            {
-                // ⚠️ `Add` indexes BOTH operands by the dispatch index, so an input SMALLER than the output
-                // is read out of bounds - and ONNX Sum/Mean are variadic with multidirectional
-                // broadcasting, so a smaller input is legal. A scalar is the case that actually occurs and
-                // AddBias broadcasts it correctly; anything else is refused rather than silently read past
-                // the end of the buffer (on a GPU backend that is a silent wrong answer, not a crash).
-                int inCount = ctx.Inputs[i].ElementCount;
-                if (inCount == count)
-                {
-                    reg.ElementWise.Add(ctx.Outputs[0].Data, ctx.Inputs[i].Data, tempBuf.Data, count);
-                    ctx.Outputs[0].Data.SubView(0, count).CopyFrom(tempBuf.Data.SubView(0, count));
-                }
-                else if (inCount == 1)
-                {
-                    reg.ElementWise.AddBias(ctx.Outputs[0].Data, ctx.Inputs[i].Data, count, 1);
-                }
-                else
-                {
-                    ctx.Pool.Return(tempBuf);
-                    throw new NotSupportedException(
-                        $"{OpType}: input {i} has {inCount} elements against an output of {count}. Only " +
-                        "equal-size or scalar inputs are supported; general multidirectional broadcasting " +
-                        "across variadic inputs is not implemented.");
-                }
-            }
-        }
-    }
-}
-
-public class MeanOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "Mean";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs) => new[] { inputs[0] };
-    public void Execute(OnnxOpContext ctx)
-    {
-        int count = ctx.Outputs[0].ElementCount;
-        ctx.Outputs[0].Data.SubView(0, count).CopyFrom(ctx.Inputs[0].Data.SubView(0, count));
-        if (ctx.Inputs.Length > 1)
-        {
-            var tempBuf = ctx.Pool.Rent(new[] { count });
-            for (int i = 1; i < ctx.Inputs.Length; i++)
-            {
-                // ⚠️ `Add` indexes BOTH operands by the dispatch index, so an input SMALLER than the output
-                // is read out of bounds - and ONNX Sum/Mean are variadic with multidirectional
-                // broadcasting, so a smaller input is legal. A scalar is the case that actually occurs and
-                // AddBias broadcasts it correctly; anything else is refused rather than silently read past
-                // the end of the buffer (on a GPU backend that is a silent wrong answer, not a crash).
-                int inCount = ctx.Inputs[i].ElementCount;
-                if (inCount == count)
-                {
-                    reg.ElementWise.Add(ctx.Outputs[0].Data, ctx.Inputs[i].Data, tempBuf.Data, count);
-                    ctx.Outputs[0].Data.SubView(0, count).CopyFrom(tempBuf.Data.SubView(0, count));
-                }
-                else if (inCount == 1)
-                {
-                    reg.ElementWise.AddBias(ctx.Outputs[0].Data, ctx.Inputs[i].Data, count, 1);
-                }
-                else
-                {
-                    ctx.Pool.Return(tempBuf);
-                    throw new NotSupportedException(
-                        $"{OpType}: input {i} has {inCount} elements against an output of {count}. Only " +
-                        "equal-size or scalar inputs are supported; general multidirectional broadcasting " +
-                        "across variadic inputs is not implemented.");
-                }
-            }
-        }
-        reg.ElementWise.ScaleInPlace(ctx.Outputs[0].Data, count, 1f / ctx.Inputs.Length);
-    }
-}
-
-public class ArgMinOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "ArgMin";
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
-    {
-        var shape = inputs[0].ToArray();
-        int axis = attrs.ContainsKey("axis") ? Convert.ToInt32(attrs["axis"]) : 0;
-        if (axis < 0) axis += shape.Length;
-        shape[axis] = 1;
-        bool keepdims = !attrs.ContainsKey("keepdims") || Convert.ToInt32(attrs["keepdims"]) != 0;
-        return new[] { keepdims ? shape : shape.Where((_, i) => i != axis).ToArray() };
-    }
-    public void Execute(OnnxOpContext ctx)
-    {
-        // ArgMin = Neg → ArgMax (negate, find max of negated = min of original)
-        int count = ctx.Inputs[0].ElementCount;
-        var negBuf = ctx.Pool.Rent(new[] { count });
-        reg.ElementWise.Scale(ctx.Inputs[0].Data, negBuf.Data, count, -1f);
-        int axis = ctx.GetInt("axis", 0);
-        var shape = ctx.Inputs[0].Shape;
-        if (axis < 0) axis += shape.Length;
-        int outerSize = 1, innerSize = 1, axisSize = shape[axis];
-        for (int i = 0; i < axis; i++) outerSize *= shape[i];
-        for (int i = axis + 1; i < shape.Length; i++) innerSize *= shape[i];
-        reg.ElementWise.ArgMax(negBuf.Data, ctx.Outputs[0].Data, outerSize, axisSize, innerSize);
     }
 }
 

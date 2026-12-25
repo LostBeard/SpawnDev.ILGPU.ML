@@ -14,7 +14,7 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// One thread per output element (outerSize * innerSize).
 /// Sequential reduction over reduceSize — fine for small-to-medium reduce dims.
 /// </summary>
-public class ReductionKernels : IDisposable
+public partial class ReductionKernels : IDisposable
 {
     private readonly Accelerator _accelerator;
 
@@ -28,6 +28,7 @@ public class ReductionKernels : IDisposable
     public void Dispose()
     {
         _chunked.Dispose();
+        DisposeCumulative();
         _maxPartials?.Dispose(); _maxPartials = null;
         _minPartials?.Dispose(); _minPartials = null;
         _maxMinPartials?.Dispose(); _maxMinPartials = null;
@@ -67,7 +68,7 @@ public class ReductionKernels : IDisposable
         int, int>? _maxPartialKernel;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         int, int>? _minPartialKernel;
-    // ⚠️ Allocated in EnsureLoaded (kernel-load time), NEVER per call. A per-call device allocation is
+    // ⚠️ Allocated once, with the first use, NEVER per call. A per-call device allocation is
     // what made Conv1D impossible to CUDA-graph-capture - a mid-capture cuMemAlloc is an UNCATCHABLE
     // access violation - and this operator sits inside every quantised graph we would want to capture.
     private MemoryBuffer1D<float, Stride1D.Dense>? _maxPartials;
@@ -177,52 +178,48 @@ public class ReductionKernels : IDisposable
         ArrayView1D<float, Stride1D.Dense> output,
         int outerSize, int reduceSize, int innerSize)
     {
-        EnsureLoaded();
         if (_chunked.TryReduce(input, output, outerSize, reduceSize, innerSize, WebGLChunkedReduce.Sum)) return;
-        _reduceSumKernel!(outerSize * innerSize, input, output, outerSize, reduceSize, innerSize);
+        (_reduceSumKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(ReduceSumImpl))(outerSize * innerSize, input, output, outerSize, reduceSize, innerSize);
     }
 
     public void ReduceMean(ArrayView1D<float, Stride1D.Dense> input,
         ArrayView1D<float, Stride1D.Dense> output,
         int outerSize, int reduceSize, int innerSize)
     {
-        EnsureLoaded();
         if (_chunked.TryReduce(input, output, outerSize, reduceSize, innerSize, WebGLChunkedReduce.Sum, 1f / reduceSize)) return;
-        _reduceMeanKernel!(outerSize * innerSize, input, output, outerSize, reduceSize, innerSize);
+        (_reduceMeanKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(ReduceMeanImpl))(outerSize * innerSize, input, output, outerSize, reduceSize, innerSize);
     }
 
     public void ReduceMax(ArrayView1D<float, Stride1D.Dense> input,
         ArrayView1D<float, Stride1D.Dense> output,
         int outerSize, int reduceSize, int innerSize)
     {
-        EnsureLoaded();
         if (_chunked.TryReduce(input, output, outerSize, reduceSize, innerSize, WebGLChunkedReduce.Max)) return;
         // Whole-tensor reduction: one output element means one thread, which is the pathological case
         // this class's own summary warns about. Split it.
         if (outerSize * innerSize == 1 && reduceSize >= TwoStageThreshold)
         {
-            var partials = _maxPartials!.View;
-            _maxPartialKernel!(PartialCount, input, partials, reduceSize, PartialCount);
-            _reduceMaxKernel!(1, partials, output, 1, PartialCount, 1);
+            var partials = (_maxPartials ??= _accelerator.Allocate1D<float>(PartialCount)).View;
+            (_maxPartialKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(MaxPartialImpl))(PartialCount, input, partials, reduceSize, PartialCount);
+            (_reduceMaxKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(ReduceMaxImpl))(1, partials, output, 1, PartialCount, 1);
             return;
         }
-        _reduceMaxKernel!(outerSize * innerSize, input, output, outerSize, reduceSize, innerSize);
+        (_reduceMaxKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(ReduceMaxImpl))(outerSize * innerSize, input, output, outerSize, reduceSize, innerSize);
     }
 
     public void ReduceMin(ArrayView1D<float, Stride1D.Dense> input,
         ArrayView1D<float, Stride1D.Dense> output,
         int outerSize, int reduceSize, int innerSize)
     {
-        EnsureLoaded();
         if (_chunked.TryReduce(input, output, outerSize, reduceSize, innerSize, WebGLChunkedReduce.Min)) return;
         if (outerSize * innerSize == 1 && reduceSize >= TwoStageThreshold)
         {
-            var partials = _minPartials!.View;
-            _minPartialKernel!(PartialCount, input, partials, reduceSize, PartialCount);
-            _reduceMinKernel!(1, partials, output, 1, PartialCount, 1);
+            var partials = (_minPartials ??= _accelerator.Allocate1D<float>(PartialCount)).View;
+            (_minPartialKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(MinPartialImpl))(PartialCount, input, partials, reduceSize, PartialCount);
+            (_reduceMinKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(ReduceMinImpl))(1, partials, output, 1, PartialCount, 1);
             return;
         }
-        _reduceMinKernel!(outerSize * innerSize, input, output, outerSize, reduceSize, innerSize);
+        (_reduceMinKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(ReduceMinImpl))(outerSize * innerSize, input, output, outerSize, reduceSize, innerSize);
     }
 
     // ── Max and min of a whole tensor at once (DynamicQuantizeLinear) ──
@@ -296,31 +293,5 @@ public class ReductionKernels : IDisposable
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
             int, int, int>(ReduceProdImpl);
         _reduceProdKernel(outerSize * innerSize, input, output, outerSize, reduceSize, innerSize);
-    }
-
-    private void EnsureLoaded()
-    {
-        var a = _accelerator;
-        _maxPartialKernel ??= a.LoadAutoGroupedStreamKernel<Index1D,
-            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            int, int>(MaxPartialImpl);
-        _minPartialKernel ??= a.LoadAutoGroupedStreamKernel<Index1D,
-            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            int, int>(MinPartialImpl);
-        // Allocated HERE, with the kernels, so no device allocation can ever happen mid-graph-capture.
-        _maxPartials ??= a.Allocate1D<float>(PartialCount);
-        _minPartials ??= a.Allocate1D<float>(PartialCount);
-        _reduceSumKernel ??= a.LoadAutoGroupedStreamKernel<Index1D,
-            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            int, int, int>(ReduceSumImpl);
-        _reduceMeanKernel ??= a.LoadAutoGroupedStreamKernel<Index1D,
-            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            int, int, int>(ReduceMeanImpl);
-        _reduceMaxKernel ??= a.LoadAutoGroupedStreamKernel<Index1D,
-            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            int, int, int>(ReduceMaxImpl);
-        _reduceMinKernel ??= a.LoadAutoGroupedStreamKernel<Index1D,
-            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            int, int, int>(ReduceMinImpl);
     }
 }

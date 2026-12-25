@@ -181,6 +181,23 @@ public class OnnxTensorProto
 
     /// <summary>Bits of a value of the types stored several to a byte, the first in the lowest bits: 4 for UINT4 (21) and INT4 (22), 2 for UINT2 (25) and INT2 (26). 0: whole bytes.</summary>
     private static int PackedBits(int dataType) => dataType switch { 21 or 22 => 4, 25 or 26 => 2, _ => 0 };
+    /// <summary>The bytes of the tensor's data as a file stores it.</summary>
+    internal long ByteCount => GetByteCount(DataType, ElementCount);
+
+    /// <summary>The data as a file stores it, of the types whose values take a byte at most (small ones stand in a list of numbers) and the float types.</summary>
+    internal byte[] Bytes()
+    {
+        int count = checked((int)ByteCount);
+        if (RawData is { } raw && raw.Length >= count) return raw.Length == count ? raw : raw[..count];
+        if (RawDataSource != null && RawDataLength >= count) return RawDataSource.AsSpan(RawDataOffset, count).ToArray();
+        var bytes = new byte[count];
+        if (FloatData != null && DataType == OnnxDataType.FLOAT && FloatData.Length * 4L == count) Buffer.BlockCopy(FloatData, 0, bytes, 0, count);
+        else if (Int32Data != null && DataType == OnnxDataType.FLOAT16 && Int32Data.Length * 2L == count) for (int i = 0; i < Int32Data.Length; i++) BitConverter.TryWriteBytes(bytes.AsSpan(2 * i), (ushort)Int32Data[i]);
+        else if (Int32Data != null && Int32Data.Length == count) for (int i = 0; i < count; i++) bytes[i] = (byte)Int32Data[i];
+        else if (count > 0) throw new InvalidDataException($"ONNX: tensor '{Name}' of ({string.Join(",", Dims)}) does not hold its {count} bytes");
+        return bytes;
+    }
+
     private static long GetByteCount(int dataType, long elements) => PackedBits(dataType) is > 0 and int bits ? (elements * bits + 7) / 8 : elements * GetBytesPerElement(dataType);
 
     /// <summary>
@@ -504,6 +521,8 @@ public class OnnxValueInfoProto
     public string Name { get; set; } = "";
     public int ElemType { get; set; }
     public List<OnnxDimension> Shape { get; set; } = new();
+    /// <summary>The file gives a shape. With no dimensions in <see cref="Shape"/> the value is a scalar then; without a shape its rank is not known.</summary>
+    public bool HasShape { get; set; }
 }
 
 /// <summary>A dimension in a tensor shape (fixed value or symbolic name).</summary>
@@ -540,4 +559,6 @@ public static class OnnxDataType
     public const int UINT32 = 12;
     public const int UINT64 = 13;
     public const int BFLOAT16 = 16;
+    public const int UINT4 = 21;
+    public const int INT4 = 22;
 }
