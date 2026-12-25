@@ -190,10 +190,7 @@
                             _ => _modelProgress,           // "ready" etc. — don't regress the bar
                         };
                         InvokeAsync(StateHasChanged);
-                    },
-                    // enableOptimization:false matches every green GPT-2/DistilGPT-2 reference test
-                    // (the graph optimizer is unreliable on NLP models). Correctness is identical.
-                    enableOptimization: false);
+                    });
 
             // Tokenizer from the same hub repo (small JSON — read the stream fully).
             _modelProgress = 90;

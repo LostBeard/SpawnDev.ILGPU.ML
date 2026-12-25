@@ -43,6 +43,10 @@ Needs SpawnDev.ILGPU 5.4.97 (recorded WebGPU steps that stop on the device and g
 - LFM2 on WebGPU goes on from the last answer in a chat's next turn; it read the whole prompt again. And when recording a decode step fails, decoding goes on from the right position (it was two tokens further).
 - `GgufGenerator` computes the logits of the last position only (1 GB less per 1,000 prompt tokens with a vocabulary of 248,320). `lastPositionLogits` on the loaders sets it per load.
 
+- **ONNX `Div` divided along the wrong axis when a count happened to fit:** one divisor a row (`[n, 1]`) or a channel was taken for one a column as soon as there were as many of them as columns. A layer norm over a text
+  exactly as long as the model is wide came out wrong. Quotients of integers are computed in integers (a float quotient, cut off, gave 0 for 41 / 41), and x / 0 is infinity or NaN as the standard says, no longer 0.
+- ONNX `Where` with inputs of equal element counts and different shapes spreads them by their shapes.
+
 **New**
 
 - **Qwen4 35B-A3B**, a mixture of experts of 36 GB, on a 12 GB card (CUDA): hyper-connections, Gated DeltaNet, the n-gram table read row by row from the file, sparse attention past 2,051 tokens, its chat format, and speculative
@@ -86,6 +90,9 @@ Needs SpawnDev.ILGPU 5.4.97 (recorded WebGPU steps that stop on the device and g
 
 **Faster**
 
+- **`TextGenerationPipeline` keeps the keys and values of an ONNX decoder** (`past_key_values.*` in, `present.*` out, with or without `use_cache_branch`): a token no longer runs the whole text again. The past has a fixed size
+  with a mask over its unused rows, so every token runs the same recorded shapes, and older GPT-2 exports, which count positions from the length of the past, work the same way. The tokens are ONNX Runtime's. DistilGPT-2 with
+  OpenCL on a processor: 0.28 s a token, however long the text is. `KeepsPast` says whether a model can. The demo's `/text-gen` uses it, now with the graph optimizer.
 - **Picture, video and 3D models start sooner in the browser:** the large matrix products they share had one shader for every kind of weights, with the end of the kernel written out 64 times. Now each kind has a small shader of its own
   (13,289 -> 259 basic blocks), and the pages build only what they use, while the model still downloads. The first launch in Chrome on an RTX 2060: 21 s before, about 1 s now, with the same bits and the same speed afterwards.
 - **Attention spreads its keys over many thread groups** (WebGPU, OpenCL, CUDA; no subgroups needed). RTX 4070:
