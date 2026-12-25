@@ -17,10 +17,10 @@ public partial class FusedDequantMatMul
     /// <summary>Weights a thread decodes (A/B); 0: N / 128 rows a thread, as first written.</summary>
     internal static int WasmWeightsPerThread { get; set; } = 32768;
 
-    private struct WasmQuantShape { public int M, K, N, Code, RowsPerThread, RowBytes; }
+    private struct WasmQuantShape { public int M, K, N, Code, RowsPerThread, RowBytes; public BlockLayout Blocks; }
 
     /// <summary>input [M, K] x weight (raw GGUF blocks, N rows of K) -> output [M, N].</summary>
-    private bool TryWasm(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<int, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, int code)
+    private bool TryWasm(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<int, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, int code, BlockLayout blocks = default)
     {
         if (!WasmGemm.Applies(_accelerator)) return false;
         // About 32K weights a thread, whatever the shape. ILGPU sizes a launch's workers by the time it measured for the same kernel and item count, else by the
@@ -35,7 +35,7 @@ public partial class FusedDequantMatMul
             _wasmRow = _accelerator.Allocate1D<float>(need);
         }
         _wasmQuant ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, WasmQuantShape>(WasmQuantImpl);
-        _wasmQuant(threads, input, weight, _wasmRow.View, output, new WasmQuantShape { M = M, K = K, N = N, Code = code, RowsPerThread = rows, RowBytes = RowBytesOf(code, K) });
+        _wasmQuant(threads, input, weight, _wasmRow.View, output, new WasmQuantShape { M = M, K = K, N = N, Code = code, RowsPerThread = rows, RowBytes = code == BlockCode ? 0 : RowBytesOf(code, K), Blocks = blocks });
         LastGemmKernel = "wasm";
         return true;
     }
@@ -59,6 +59,7 @@ public partial class FusedDequantMatMul
             else if (p.Code == 5) WasmRowQ6K(weight, w, row, s, p.K);
             else if (p.Code == 0) WasmRowQ8(weight, w, row, s, p.K);
             else if (p.Code == 11) WasmRowQ5K(weight, w, row, s, p.K);
+            else if (p.Code == BlockCode) WasmRowBlocks(weight, n, row, s, p.K, p.Blocks);
             else for (int k = 0; k < p.K; k++) row[s + k] = DecodeOf(p.Code, weight, w, k);
 
             for (int m = 0; m < p.M; m++)

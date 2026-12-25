@@ -8,7 +8,7 @@ namespace SpawnDev.ILGPU.ML.Operators;
 /// <summary>The kernels of QuantizeLinear and DequantizeLinear: one scale (and zero point) for the tensor, one per index of an axis, or one per block of values along it (ONNX opset 21).</summary>
 public sealed class QuantizeLinearKernels(Accelerator accelerator)
 {
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, Layout, float, float>? _quantize;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, Layout, float, float>? _quantize, _quantizeToFloat;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, Layout>? _dequantize;
 
     /// <summary>Which scale a value takes. Inner: values from one index of the axis to the next. AxisLength: 1 = one scale. Block: values along the axis that share a scale, 0 = none do. Zeros: the zero points there are.
@@ -24,6 +24,15 @@ public sealed class QuantizeLinearKernels(Accelerator accelerator)
         var x = ctx.Inputs[0]; var (layout, scale, zero, rented) = Of(ctx, x);
         _quantize ??= accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, Layout, float, float>(QuantizeImpl);
         _quantize(x.ElementCount, x.Data, scale, zero, ctx.Outputs[0].Data, layout, min, max);
+        if (rented != null) ctx.Pool.Return(rented);
+    }
+
+    /// <summary>output = x / scale + zero in the float type of 8 or 4 bits <paramref name="type"/>; <paramref name="beyond"/> is what a value above its largest becomes.</summary>
+    internal void QuantizeToFloat(OnnxOpContext ctx, int type, float beyond)
+    {
+        var x = ctx.Inputs[0]; var (layout, scale, zero, rented) = Of(ctx, x);
+        _quantizeToFloat ??= accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, Layout, float, float>(QuantizeToFloatImpl);
+        _quantizeToFloat(x.ElementCount, x.Data, scale, zero, ctx.Outputs[0].Data, layout, type, beyond);
         if (rented != null) ctx.Pool.Return(rented);
     }
 
@@ -74,6 +83,14 @@ public sealed class QuantizeLinearKernels(Accelerator accelerator)
         output[i] = MathF.Min(MathF.Max(r, min), max);
     }
 
+    private static void QuantizeToFloatImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> scale, ArrayView1D<float, Stride1D.Dense> zero, ArrayView1D<float, Stride1D.Dense> output, Layout l, float type, float beyond)
+    {
+        int s = ScaleOf(i, l);
+        float v = x[i] / scale[s];
+        if (l.Zeros > 0) v += zero[l.Zeros > 1 ? s : 0];
+        output[i] = ElementWiseKernels.ToSmallFloatOf(v, type, beyond);
+    }
+
     private static void DequantizeImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> scale, ArrayView1D<float, Stride1D.Dense> zero, ArrayView1D<float, Stride1D.Dense> output, Layout l)
     {
         int s = ScaleOf(i, l); float v = x[i];
@@ -109,7 +126,9 @@ public class QuantizeLinearOperator(OperatorRegistry reg) : IOnnxOperator
     public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs) => new[] { inputs[0] };
     public void Execute(OnnxOpContext ctx)
     {
-        if (ctx.Inputs[0].ElementCount > 0) reg.QuantizeLinear.Quantize(ctx, ctx.GetInt(QuantizedLowering.MinAttribute, 0), ctx.GetInt(QuantizedLowering.MaxAttribute, 255));
+        if (ctx.Inputs[0].ElementCount == 0) return;
+        if (ctx.GetInt(QuantizedLowering.TypeAttribute, 0) is > 0 and var type) reg.QuantizeLinear.QuantizeToFloat(ctx, type, ElementTypes.Beyond(type, ctx.GetInt("saturate", 1) != 0));
+        else reg.QuantizeLinear.Quantize(ctx, ctx.GetInt(QuantizedLowering.MinAttribute, 0), ctx.GetInt(QuantizedLowering.MaxAttribute, 255));
     }
 }
 
@@ -117,6 +136,6 @@ public class QuantizeLinearOperator(OperatorRegistry reg) : IOnnxOperator
 public class LoweredOperator(string opType) : IOnnxOperator
 {
     public string OpType => opType;
-    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs) => throw new InvalidOperationException($"{opType} is replaced by QuantizedLowering before shapes are inferred");
-    public void Execute(OnnxOpContext ctx) => throw new InvalidOperationException($"{opType} is replaced by QuantizedLowering before a graph runs");
+    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs) => throw new InvalidOperationException($"{opType} is replaced by other operators before shapes are inferred");
+    public void Execute(OnnxOpContext ctx) => throw new InvalidOperationException($"{opType} is replaced by other operators before a graph runs");
 }

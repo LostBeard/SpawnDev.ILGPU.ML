@@ -157,6 +157,13 @@ public static class ModelsHost
 
     private static readonly Dictionary<string, Task<Dictionary<string, string>?>> HfTrees = new(StringComparer.Ordinal);
 
+    /// <summary>Forgets what was read about a repo (the mirror's manifest, Hugging Face's list), so that the next question asks the hosts again: a branch can move while a process runs.</summary>
+    internal static void AskAgain(string repoId, string revision)
+    {
+        lock (Manifests) Manifests.Remove(repoId);
+        lock (HfTrees) HfTrees.Remove(repoId + "@" + revision);
+    }
+
     /// <summary>
     /// The sha256 Hugging Face publishes for <paramref name="filePath"/> in <paramref name="repoId"/> at <paramref name="revision"/>: the tree API's
     /// <c>lfs.oid</c>, the exact bytes a download of that revision gets (the same claim a mirror manifest makes for the copy it serves). For a repo, or a file,

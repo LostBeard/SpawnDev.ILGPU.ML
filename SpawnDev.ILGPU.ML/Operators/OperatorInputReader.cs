@@ -138,6 +138,21 @@ internal static class OperatorInputReader
         return vals;
     }
 
+    /// <summary>The values of several inputs that may be left out: null for one that is, and an exception for one that is there and cannot be read.</summary>
+    public static float[]?[] ReadGiven(OperatorRegistry reg, OnnxOpContext ctx, string opType, params (int Index, string Name)[] inputs)
+        => Array.ConvertAll(inputs, i => IsGiven(ctx, i.Index) ? Require(reg, ctx, i.Index, opType, i.Name) : null);
+
+    /// <summary>Browser-safe <see cref="ReadGiven"/>.</summary>
+    public static async Task<float[]?[]> ReadGivenAsync(OperatorRegistry reg, OnnxOpContext ctx, string opType, params (int Index, string Name)[] inputs)
+    {
+        var values = new float[]?[inputs.Length];
+        for (int i = 0; i < inputs.Length; i++)
+            if (IsGiven(ctx, inputs[i].Index)) values[i] = await RequireAsync(reg, ctx, inputs[i].Index, opType, inputs[i].Name).ConfigureAwait(false);
+        return values;
+    }
+
+    private static bool IsGiven(OnnxOpContext ctx, int index) => index < ctx.Inputs.Length && ctx.Inputs[index] is { ElementCount: > 0 };
+
     /// <summary>Browser-safe host values, or throws (same contract as <see cref="Require"/>).</summary>
     public static async Task<float[]> RequireAsync(OperatorRegistry reg, OnnxOpContext ctx, int index, string opType, string inputLabel)
     {

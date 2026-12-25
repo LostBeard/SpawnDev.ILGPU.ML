@@ -4,7 +4,7 @@ using ILGPU.Runtime;
 namespace SpawnDev.ILGPU.ML;
 
 /// <summary>Binary operations for GPU broadcast kernels.</summary>
-public enum BroadcastOp { Add, Sub, Mul, Div, Pow, Less, Greater, Equal, LessOrEqual, GreaterOrEqual, And, Or, Xor, Min, Max, PRelu, Mod, BitwiseAnd, BitwiseOr, BitwiseXor, BitShiftLeft, BitShiftRight, FloorMod, IntDiv }
+public enum BroadcastOp { Add, Sub, Mul, Div, Pow, Less, Greater, Equal, LessOrEqual, GreaterOrEqual, And, Or, Xor, Min, Max, PRelu, Mod, BitwiseAnd, BitwiseOr, BitwiseXor, BitShiftLeft, BitShiftRight, FloorMod, IntDiv, FloatFloorMod }
 
 /// <summary>
 /// Element-wise neural network operations: GELU, ReLU, Add, Mul, AddBias.
@@ -12,7 +12,7 @@ public enum BroadcastOp { Add, Sub, Mul, Div, Pow, Less, Greater, Equal, LessOrE
 ///
 /// Future home: SpawnDev.ILGPU.ML
 /// </summary>
-public class ElementWiseKernels : IDisposable
+public partial class ElementWiseKernels : IDisposable
 {
     // The DelegateSpecialization arguments, built ONCE. Constructing one per launch allocated a delegate (and made
     // the launch path resolve that new delegate's Method every time) - MEASURED 2026-10-02, AOT CPU profile.
@@ -37,6 +37,7 @@ public class ElementWiseKernels : IDisposable
         internal static readonly DelegateSpecialization<Func<float, float, float>> BroadcastIntDivOp = new(ElementWiseKernels.BroadcastIntDivOp);
         internal static readonly DelegateSpecialization<Func<float, float, float>> BroadcastModOp = new(ElementWiseKernels.BroadcastModOp);
         internal static readonly DelegateSpecialization<Func<float, float, float>> BroadcastFloorModOp = new(ElementWiseKernels.BroadcastFloorModOp);
+        internal static readonly DelegateSpecialization<Func<float, float, float>> BroadcastFloatFloorModOp = new(ElementWiseKernels.BroadcastFloatFloorModOp);
         internal static readonly DelegateSpecialization<Func<float, float, float>> BroadcastBitwiseAndOp = new(ElementWiseKernels.BroadcastBitwiseAndOp);
         internal static readonly DelegateSpecialization<Func<float, float, float>> BroadcastBitwiseOrOp = new(ElementWiseKernels.BroadcastBitwiseOrOp);
         internal static readonly DelegateSpecialization<Func<float, float, float>> BroadcastBitwiseXorOp = new(ElementWiseKernels.BroadcastBitwiseXorOp);
@@ -50,13 +51,9 @@ public class ElementWiseKernels : IDisposable
         internal static readonly DelegateSpecialization<Func<float, float>> AtanhOp = new(ElementWiseKernels.AtanhOp);
         internal static readonly DelegateSpecialization<Func<float, float>> CoshOp = new(ElementWiseKernels.CoshOp);
         internal static readonly DelegateSpecialization<Func<float, float>> SinhOp = new(ElementWiseKernels.SinhOp);
-        internal static readonly DelegateSpecialization<Func<float, float>> EluOp = new(ElementWiseKernels.EluOp);
-        internal static readonly DelegateSpecialization<Func<float, float>> CeluOp = new(ElementWiseKernels.CeluOp);
-        internal static readonly DelegateSpecialization<Func<float, float>> SeluOp = new(ElementWiseKernels.SeluOp);
         internal static readonly DelegateSpecialization<Func<float, float>> SoftplusOp = new(ElementWiseKernels.SoftplusOp);
         internal static readonly DelegateSpecialization<Func<float, float>> SoftsignOp = new(ElementWiseKernels.SoftsignOp);
         internal static readonly DelegateSpecialization<Func<float, float>> MishOp = new(ElementWiseKernels.MishOp);
-        internal static readonly DelegateSpecialization<Func<float, float>> IsInfOp = new(ElementWiseKernels.IsInfOp);
     }
 
     private readonly Accelerator _accelerator;
@@ -315,10 +312,10 @@ public class ElementWiseKernels : IDisposable
     // through this float path, so each converts, operates, and converts back - the same expression the CPU
     // lambda at the call site uses, so the two paths cannot drift.
     // ONNX Mod fmod=1: truncated remainder, sign of the DIVIDEND (C fmod; exact in IEEE float).
-    static float BroadcastModOp(float a, float b) => b != 0f ? a % b : 0f;
+    internal static float BroadcastModOp(float a, float b) => b != 0f ? a % b : 0f;
     // ONNX Mod fmod=0 (the default; integer inputs only, per the spec): floored remainder, sign of the DIVISOR
     // (Python %). Computed in INTEGERS: a float % is not exact on every backend (CUDA returned -7 % 3 = -1.0000005).
-    static float BroadcastFloorModOp(float a, float b)
+    internal static float BroadcastFloorModOp(float a, float b)
     {
         int ia = (int)a, ib = (int)b;
         if (ib == 0) return 0f;
@@ -329,8 +326,6 @@ public class ElementWiseKernels : IDisposable
     static float BroadcastBitwiseAndOp(float a, float b) => (float)((int)a & (int)b);
     static float BroadcastBitwiseOrOp(float a, float b) => (float)((int)a | (int)b);
     static float BroadcastBitwiseXorOp(float a, float b) => (float)((int)a ^ (int)b);
-    static float BroadcastBitShiftLeftOp(float a, float b) => (float)((int)a << (int)b);
-    static float BroadcastBitShiftRightOp(float a, float b) => (float)((int)a >> (int)b);
 
     /// <summary>
     /// Unified broadcast binary kernel: output[i] = op(a[mapA(i)], b[mapB(i)]).
@@ -937,6 +932,7 @@ public class ElementWiseKernels : IDisposable
             BroadcastOp.IntDiv => Specs.BroadcastIntDivOp,
             BroadcastOp.Mod => Specs.BroadcastModOp,
             BroadcastOp.FloorMod => Specs.BroadcastFloorModOp,
+            BroadcastOp.FloatFloorMod => Specs.BroadcastFloatFloorModOp,
             BroadcastOp.BitwiseAnd => Specs.BroadcastBitwiseAndOp,
             BroadcastOp.BitwiseOr => Specs.BroadcastBitwiseOrOp,
             BroadcastOp.BitwiseXor => Specs.BroadcastBitwiseXorOp,
@@ -1138,26 +1134,6 @@ public class ElementWiseKernels : IDisposable
     private static void TanImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output)
     { output[idx] = MathF.Tan(input[idx]); }
 
-    /// <summary>ArgMax along axis: each thread handles one output element (outer × inner).</summary>
-    private static void ArgMaxImpl(Index1D idx,
-        ArrayView1D<float, Stride1D.Dense> input,
-        ArrayView1D<float, Stride1D.Dense> output,
-        int outerSize, int axisSize, int innerSize)
-    {
-        int outIdx = idx;
-        if (outIdx >= outerSize * innerSize) return;
-        int o = outIdx / innerSize;
-        int inn = outIdx % innerSize;
-
-        float maxVal = float.NegativeInfinity;
-        int maxIdx = 0;
-        for (int a = 0; a < axisSize; a++)
-        {
-            float val = input[(o * axisSize + a) * innerSize + inn];
-            if (val > maxVal) { maxVal = val; maxIdx = a; }
-        }
-        output[outIdx] = maxIdx;
-    }
 
     private static void ExpImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output)
     {
@@ -1231,17 +1207,7 @@ public class ElementWiseKernels : IDisposable
 
     private static void RoundImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output)
     {
-        // ONNX Round = round-half-to-even (banker's rounding).
-        // MathF.Round doesn't map to ILGPU intrinsic on all backends.
-        // Implement using only Floor + arithmetic (works on all backends):
-        float x = input[idx];
-        float rounded = MathF.Floor(x + 0.5f);
-        // If exactly halfway (x+0.5 is integer), round to even:
-        // check if rounded is odd via Floor(r/2)*2 != r
-        float xp = x + 0.5f;
-        if (xp == rounded && MathF.Floor(rounded * 0.5f) * 2f != rounded)
-            rounded -= 1f;
-        output[idx] = rounded;
+        output[idx] = RoundToEven(input[idx]);
     }
 
     /// <summary>Truncate: round toward zero (C-style cast from float to int).</summary>
@@ -1392,203 +1358,6 @@ public class ElementWiseKernels : IDisposable
         output[selfIdx] = input[selfIdx] / norm;
     }
 
-    private static void GlobalLpPoolImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> input,
-        ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> paramsArr)
-    {
-        // params: [C, spatial, p] (float-stored, cast to int)
-        // idx = n * C + c (one thread per channel per batch)
-        int C = (int)paramsArr[0]; int spatial = (int)paramsArr[1]; int p = (int)paramsArr[2];
-        int n = idx / C; int c = idx - n * C;
-        float sum = 0f;
-        int off = (n * C + c) * spatial;
-        for (int s = 0; s < spatial; s++)
-        {
-            float v = input[off + s]; if (v < 0f) v = -v;
-            sum += p == 1 ? v : v * v;
-        }
-        output[idx] = p == 1 ? sum : MathF.Sqrt(sum);
-    }
-
-    private static void AffineGridImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> theta,
-        ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> paramsArr)
-    {
-        // params: [H, W, alignCorners] (float-stored, cast to int)
-        // One thread per scalar output: idx = ((n * H * W + pixelIdx) * 2 + ri)
-        // where ri ∈ {0=ox, 1=oy}. Gather-only — WebGL TF compatible.
-        int H = (int)paramsArr[0]; int W = (int)paramsArr[1]; int alignCorners = (int)paramsArr[2];
-        int ri = idx % 2;
-        int tmp = idx / 2;
-        int hw = H * W;
-        int n = tmp / hw;
-        int pixelIdx = tmp - n * hw;
-        int iy = pixelIdx / W;
-        int ix = pixelIdx - iy * W;
-        // Compute normalized coordinates
-        float nx, ny;
-        if (alignCorners != 0)
-        {
-            nx = W > 1 ? 2f * ix / (W - 1) - 1f : 0f;
-            ny = H > 1 ? 2f * iy / (H - 1) - 1f : 0f;
-        }
-        else
-        {
-            nx = (2f * ix + 1f) / W - 1f;
-            ny = (2f * iy + 1f) / H - 1f;
-        }
-        // theta[n] is [2,3]: [[a,b,c],[d,e,f]]
-        int tOff = n * 6 + ri * 3;
-        output[idx] = theta[tOff + 0] * nx + theta[tOff + 1] * ny + theta[tOff + 2];
-    }
-
-    private static void LpPoolImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> input,
-        ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> paramsArr)
-    {
-        // params: [C, H, W, outH, outW, kH, kW, sH, sW, pH, pW, p] (float-stored, cast to int)
-        int C = (int)paramsArr[0]; int H = (int)paramsArr[1]; int W = (int)paramsArr[2];
-        int outH = (int)paramsArr[3]; int outW = (int)paramsArr[4];
-        int kH = (int)paramsArr[5]; int kW = (int)paramsArr[6];
-        int sH = (int)paramsArr[7]; int sW = (int)paramsArr[8];
-        int pH = (int)paramsArr[9]; int pW = (int)paramsArr[10]; int p = (int)paramsArr[11];
-        // idx = n * C * outH * outW + c * outH * outW + oh * outW + ow
-        int tmp = idx;
-        int ow = tmp % outW; tmp /= outW;
-        int oh = tmp % outH; tmp /= outH;
-        int c = tmp % C; int n = tmp / C;
-        float sum = 0f;
-        int hStart = oh * sH - pH; int wStart = ow * sW - pW;
-        for (int kh = 0; kh < kH; kh++)
-        {
-            int ih = hStart + kh;
-            if (ih < 0 || ih >= H) continue;
-            for (int kw = 0; kw < kW; kw++)
-            {
-                int iw = wStart + kw;
-                if (iw < 0 || iw >= W) continue;
-                float v = input[((n * C + c) * H + ih) * W + iw];
-                if (v < 0f) v = -v;
-                sum += p == 2 ? v * v : (p == 1 ? v : MathF.Pow(v, p));
-            }
-        }
-        output[idx] = p == 2 ? MathF.Sqrt(sum) : (p == 1 ? sum : MathF.Pow(sum, 1f / p));
-    }
-
-    /// <summary>
-    /// PyTorch's reflect_coordinates: <paramref name="x"/> mirrored into [twiceLow / 2, twiceHigh / 2] (the bounds are passed doubled so the
-    /// half-pixel edges of align_corners = 0 stay integers). One pixel along the axis (twiceLow == twiceHigh) maps everything to 0.
-    /// </summary>
-    private static float GridSampleReflect(float x, float twiceLow, float twiceHigh)
-    {
-        if (twiceLow == twiceHigh) return 0f;
-        float min = twiceLow * 0.5f, span = (twiceHigh - twiceLow) * 0.5f;
-        x = MathF.Abs(x - min);
-        float flips = MathF.Floor(x / span);
-        float extra = x - flips * span;                  // fmod for x >= 0
-        int odd = (int)flips & 1;
-        return odd == 0 ? extra + min : span - extra + min;
-    }
-
-    private static void GridSampleImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> input,
-        ArrayView1D<float, Stride1D.Dense> grid, ArrayView1D<float, Stride1D.Dense> output,
-        ArrayView1D<float, Stride1D.Dense> paramsArr)
-    {
-        // params: [N, C, Hin, Win, Hout, Wout, alignCorners, paddingMode] (float-stored, cast to int); paddingMode 0 zeros, 1 border, 2 reflection
-        int C = (int)paramsArr[1]; int Hin = (int)paramsArr[2]; int Win = (int)paramsArr[3];
-        int Hout = (int)paramsArr[4]; int Wout = (int)paramsArr[5]; int alignCorners = (int)paramsArr[6]; int paddingMode = (int)paramsArr[7];
-        // idx = n * C * Hout * Wout + c * Hout * Wout + h * Wout + w
-        int tmp = idx;
-        int w = tmp % Wout; tmp /= Wout;
-        int h = tmp % Hout; tmp /= Hout;
-        int c = tmp % C; int n = tmp / C;
-        // Read grid coords for this pixel
-        int gridIdx = ((n * Hout + h) * Wout + w) * 2;
-        float gx = grid[gridIdx]; float gy = grid[gridIdx + 1];
-        // Denormalize
-        float ix, iy;
-        if (alignCorners != 0)
-        {
-            ix = (gx + 1f) * 0.5f * (Win - 1);
-            iy = (gy + 1f) * 0.5f * (Hin - 1);
-        }
-        else
-        {
-            ix = ((gx + 1f) * Win - 1f) * 0.5f;
-            iy = ((gy + 1f) * Hin - 1f) * 0.5f;
-        }
-        // padding (PyTorch grid_sampler_compute_source_index, which ONNX and onnxruntime follow): border clamps the source coordinate to the image;
-        // reflection mirrors it about the image edges (the pixel centres with align_corners, the outer pixel edges without), then clamps. After either,
-        // a tap that falls outside has zero weight, so the zero-padding reads below stay correct. Zeros (0) samples the coordinate as it is.
-        if (paddingMode == 2)
-        {
-            if (alignCorners != 0) { ix = GridSampleReflect(ix, 0f, 2f * (Win - 1)); iy = GridSampleReflect(iy, 0f, 2f * (Hin - 1)); }
-            else { ix = GridSampleReflect(ix, -1f, 2f * Win - 1f); iy = GridSampleReflect(iy, -1f, 2f * Hin - 1f); }
-        }
-        if (paddingMode != 0)
-        {
-            ix = MathF.Min(MathF.Max(ix, 0f), Win - 1);
-            iy = MathF.Min(MathF.Max(iy, 0f), Hin - 1);
-        }
-        // Bilinear interpolation
-        int x0 = (int)MathF.Floor(ix); int y0 = (int)MathF.Floor(iy);
-        int x1 = x0 + 1; int y1 = y0 + 1;
-        float tx = ix - x0; float ty = iy - y0;
-        int chOff = (n * C + c) * Hin;
-        float v00 = 0f, v01 = 0f, v10 = 0f, v11 = 0f;
-        if (x0 >= 0 && x0 < Win && y0 >= 0 && y0 < Hin) v00 = input[(chOff + y0) * Win + x0];
-        if (x1 >= 0 && x1 < Win && y0 >= 0 && y0 < Hin) v01 = input[(chOff + y0) * Win + x1];
-        if (x0 >= 0 && x0 < Win && y1 >= 0 && y1 < Hin) v10 = input[(chOff + y1) * Win + x0];
-        if (x1 >= 0 && x1 < Win && y1 >= 0 && y1 < Hin) v11 = input[(chOff + y1) * Win + x1];
-        output[idx] = v00 * (1f - tx) * (1f - ty) + v01 * tx * (1f - ty)
-            + v10 * (1f - tx) * ty + v11 * tx * ty;
-    }
-
-    private static void RoiAlignImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> input,
-        ArrayView1D<float, Stride1D.Dense> rois, ArrayView1D<float, Stride1D.Dense> output,
-        ArrayView1D<float, Stride1D.Dense> paramsArr, ArrayView1D<float, Stride1D.Dense> fparams)
-    {
-        // int params: [C, Hin, Win, outH, outW, samplingRatio, hasBatchIdx] (float-stored)
-        // float params: [spatialScale]
-        // rois: [numRois, 4] (x1,y1,x2,y2). When hasBatchIdx!=0, batch indices live in fparams[1..]
-        int C = (int)paramsArr[0]; int Hin = (int)paramsArr[1]; int Win = (int)paramsArr[2];
-        int outH = (int)paramsArr[3]; int outW = (int)paramsArr[4]; int samplingRatio = (int)paramsArr[5];
-        int hasBatchIdx = (int)paramsArr[6];
-        float spatialScale = fparams[0];
-        int tmp = idx;
-        int ow = tmp % outW; tmp /= outW;
-        int oh = tmp % outH; tmp /= outH;
-        int c = tmp % C; int r = tmp / C;
-        int batchIdx = hasBatchIdx != 0 ? (int)fparams[1 + r] : 0;
-        int roiOff = r * 4;
-        float x1 = rois[roiOff] * spatialScale;
-        float y1 = rois[roiOff + 1] * spatialScale;
-        float x2 = rois[roiOff + 2] * spatialScale;
-        float y2 = rois[roiOff + 3] * spatialScale;
-        float roiW = x2 - x1; float roiH = y2 - y1;
-        if (roiW < 1f) roiW = 1f; if (roiH < 1f) roiH = 1f;
-        float binH = roiH / outH; float binW = roiW / outW;
-        int sH = samplingRatio > 0 ? samplingRatio : (int)MathF.Ceiling(binH);
-        int sW = samplingRatio > 0 ? samplingRatio : (int)MathF.Ceiling(binW);
-        if (sH < 1) sH = 1; if (sW < 1) sW = 1;
-        float sum = 0f;
-        int chOff = (batchIdx * C + c) * Hin;
-        for (int sh = 0; sh < sH; sh++)
-        {
-            float fy = y1 + binH * (oh + (sh + 0.5f) / sH);
-            for (int sw = 0; sw < sW; sw++)
-            {
-                float fx = x1 + binW * (ow + (sw + 0.5f) / sW);
-                int x0i = (int)MathF.Floor(fx); int y0i = (int)MathF.Floor(fy);
-                float tx = fx - x0i; float ty = fy - y0i;
-                float v00 = 0f, v01 = 0f, v10 = 0f, v11 = 0f;
-                if (x0i >= 0 && x0i < Win && y0i >= 0 && y0i < Hin) v00 = input[(chOff + y0i) * Win + x0i];
-                if (x0i + 1 < Win && y0i >= 0 && y0i < Hin) v01 = input[(chOff + y0i) * Win + x0i + 1];
-                if (x0i >= 0 && x0i < Win && y0i + 1 < Hin) v10 = input[(chOff + y0i + 1) * Win + x0i];
-                if (x0i + 1 < Win && y0i + 1 < Hin) v11 = input[(chOff + y0i + 1) * Win + x0i + 1];
-                sum += v00 * (1f - tx) * (1f - ty) + v01 * tx * (1f - ty)
-                    + v10 * (1f - tx) * ty + v11 * tx * ty;
-            }
-        }
-        output[idx] = sum / (sH * sW);
-    }
 
     private static void ReverseSequenceImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> input,
         ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> seqLens,
@@ -1611,171 +1380,8 @@ public class ElementWiseKernels : IDisposable
         output[idx] = input[srcIdx];
     }
 
-    private static void DFTImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> input,
-        ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> paramsArr)
-    {
-        // params: [N, dftLength, outputN, isComplex, inverse] (float-stored, cast to int)
-        // One thread per scalar output: idx = ((b * outputN + k) * 2 + ri)
-        // where ri ∈ {0=real, 1=imag}. Gather-only — WebGL TF compatible.
-        int N = (int)paramsArr[0]; int dftLength = (int)paramsArr[1]; int outputN = (int)paramsArr[2];
-        int isComplex = (int)paramsArr[3]; int inverse = (int)paramsArr[4];
-        int ri = idx % 2;
-        int bk = idx / 2;
-        int k = bk % outputN;
-        int b = bk / outputN;
-        float sign = inverse != 0 ? 1f : -1f;
-        float scale = inverse != 0 ? 1f / dftLength : 1f;
-        float sumReal = 0f, sumImag = 0f;
-        int limit = N < dftLength ? N : dftLength;
-        for (int n = 0; n < limit; n++)
-        {
-            float angle = sign * 2f * MathF.PI * k * n / dftLength;
-            float cosA = MathF.Cos(angle);
-            float sinA = MathF.Sin(angle);
-            float xReal, xImag;
-            if (isComplex != 0)
-            {
-                xReal = input[(b * N + n) * 2];
-                xImag = input[(b * N + n) * 2 + 1];
-            }
-            else
-            {
-                xReal = input[b * N + n];
-                xImag = 0f;
-            }
-            sumReal += xReal * cosA - xImag * sinA;
-            sumImag += xReal * sinA + xImag * cosA;
-        }
-        output[idx] = (ri == 0 ? sumReal : sumImag) * scale;
-    }
 
-    private static void Col2ImImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> input,
-        ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> paramsArr)
-    {
-        // One thread per output position (n, c, oh, ow) — gather, not scatter.
-        // Replaces a scatter-add that was WebGL-broken AND race-prone for overlapping
-        // kernels on every backend. Now correct on all backends, all stride/kernel combos.
-        // params: [C, L, kH, kW, outH, outW, sH, sW, pTop, pLeft, blocksW, colDim, dH, dW] (float-stored, cast to int)
-        int C = (int)paramsArr[0]; int L = (int)paramsArr[1];
-        int kH = (int)paramsArr[2]; int kW = (int)paramsArr[3];
-        int outH = (int)paramsArr[4]; int outW = (int)paramsArr[5];
-        int sH = (int)paramsArr[6]; int sW = (int)paramsArr[7];
-        int pH = (int)paramsArr[8]; int pW = (int)paramsArr[9];
-        int blocksW = (int)paramsArr[10]; int colDim = (int)paramsArr[11];
-        int dH = (int)paramsArr[12]; int dW = (int)paramsArr[13];
-        int blocksH = L / blocksW;
 
-        // Decode idx → (n, c, oh, ow)
-        int tmp = idx;
-        int ow = tmp % outW; tmp /= outW;
-        int oh = tmp % outH; tmp /= outH;
-        int c = tmp % C; int n = tmp / C;
-
-        float sum = 0f;
-        int kHW = kH * kW;
-        // For every (kh, kw) in the kernel window: if the inverse-im2col mapping
-        // points to a valid (bh, bw) col block, accumulate that input entry.
-        for (int kh = 0; kh < kH; kh++)
-        {
-            int bhNum = oh + pH - kh * dH;
-            if (bhNum >= 0)
-            {
-                int bh = bhNum / sH;
-                int bhRem = bhNum - bh * sH;
-                if (bhRem == 0 && bh < blocksH)
-                {
-                    for (int kw = 0; kw < kW; kw++)
-                    {
-                        int bwNum = ow + pW - kw * dW;
-                        if (bwNum >= 0)
-                        {
-                            int bw = bwNum / sW;
-                            int bwRem = bwNum - bw * sW;
-                            if (bwRem == 0 && bw < blocksW)
-                            {
-                                int colIdx = c * kHW + kh * kW + kw;
-                                int l = bh * blocksW + bw;
-                                sum += input[(n * colDim + colIdx) * L + l];
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        output[idx] = sum;
-    }
-
-    private static void STFTImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> signal,
-        ArrayView1D<float, Stride1D.Dense> window, ArrayView1D<float, Stride1D.Dense> output,
-        ArrayView1D<float, Stride1D.Dense> paramsArr)
-    {
-        // params: [signalLength, frameStep, frameLength, fftOutputLen, numFrames, hasWindow] (float-stored, cast to int)
-        // One thread per scalar output: idx = (((b * numFrames + f) * fftOutputLen + k) * 2 + ri)
-        // where ri ∈ {0=real, 1=imag}. Gather-only — WebGL TF compatible.
-        int signalLength = (int)paramsArr[0]; int frameStep = (int)paramsArr[1]; int frameLength = (int)paramsArr[2];
-        int fftOutputLen = (int)paramsArr[3]; int numFrames = (int)paramsArr[4]; int hasWindow = (int)paramsArr[5];
-        int ri = idx % 2;
-        int tmp = idx / 2;
-        int k = tmp % fftOutputLen; tmp /= fftOutputLen;
-        int f = tmp % numFrames; int b = tmp / numFrames;
-        int frameStart = f * frameStep;
-        float sumReal = 0f, sumImag = 0f;
-        for (int n = 0; n < frameLength; n++)
-        {
-            int sIdx = frameStart + n;
-            float x = sIdx < signalLength ? signal[b * signalLength + sIdx] : 0f;
-            if (hasWindow != 0 && n < frameLength) x *= window[n];
-
-            // The twiddle for exp(-2*pi*i*k*n/L).
-            //
-            // ⚠️ DO NOT "improve" this by reducing k*n modulo L, or by special-casing the quarter turns
-            // to exact 0/+-1. Both look strictly better and neither is: MEASURED against onnxruntime on
-            // Kokoro-82M, per frequency bin, the two forms are the same accuracy on every bin whose value
-            // is well determined (relRMS 1e-6..3e-4 either way, some bins better, some worse).
-            //
-            // What they DO change is the Nyquist bin. For a real signal its imaginary part is
-            // mathematically EXACTLY zero, so its phase is +-pi and WHICH sign comes out is decided
-            // entirely by the transform's rounding residue - and every implementation has one. Reducing
-            // the angle makes our residue exactly zero, so atan2 returns a deterministic +pi, while
-            // onnxruntime's FFT residue there is negative about 90% of the time and it returns -pi.
-            // Waveform correlation against onnxruntime: 0.9936 as written, 0.9829 with the reduction,
-            // 0.9862 with the reduction plus exact quarter turns. The angle is genuinely ambiguous
-            // (+pi and -pi are the same angle); carrying a residue of the same kind the reference
-            // carries is the closer answer, and there is no accuracy being traded away for it.
-            float angle = -2f * MathF.PI * k * n / frameLength;
-            sumReal += x * MathF.Cos(angle);
-            sumImag += x * MathF.Sin(angle);
-        }
-        output[idx] = ri == 0 ? sumReal : sumImag;
-    }
-
-    private static void CumSumImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> input,
-        ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> paramsArr)
-    {
-        // params: [axisSize, inner, exclusive, reverse] (float-stored, cast to int)
-        // One thread per output element: idx = (o * axisSize + a) * inner + inn.
-        // Gather-only — no scatter writes, so WebGL Transform Feedback works.
-        int axisSize = (int)paramsArr[0]; int inner = (int)paramsArr[1];
-        int exclusive = (int)paramsArr[2]; int reverse = (int)paramsArr[3];
-        int inn = idx % inner;
-        int oa = idx / inner;
-        int a = oa % axisSize;
-        int o = oa / axisSize;
-        // a is the output position along the axis. Effective scan position (where this
-        // element sits in the scan order) depends on reverse; we sum from scan start
-        // to (a) inclusive or (a) exclusive depending on the exclusive flag.
-        int aEff = reverse != 0 ? axisSize - 1 - a : a;
-        float sum = 0f;
-        int limit = exclusive != 0 ? aEff : aEff + 1;
-        for (int s = 0; s < limit; s++)
-        {
-            int j = reverse != 0 ? axisSize - 1 - s : s;
-            int srcIdx = (o * axisSize + j) * inner + inn;
-            sum += input[srcIdx];
-        }
-        int selfIdx = (o * axisSize + a) * inner + inn;
-        output[selfIdx] = sum;
-    }
 
     // ONNX DeformConv (opset 19, torchvision's deform_conv2d): one thread per output element.
     // Rewritten 2026-11-08 after its first operator-level test against onnxruntime (Op_DeformConv_MatchesOnnxRuntime: max rel 3.48 on every
@@ -1949,25 +1555,6 @@ public class ElementWiseKernels : IDisposable
         output[idx] = val;
     }
 
-    private static void HardmaxImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> input,
-        ArrayView1D<float, Stride1D.Dense> output, int axisSize)
-    {
-        // One thread per output element (gather, not scatter — WebGL TF compatible).
-        // idx = outer * axisSize + i.
-        int i = idx % axisSize;
-        int outerIdx = idx / axisSize;
-        int offset = outerIdx * axisSize;
-        // Re-find the argmax for this row (axisSize reads per thread — same arithmetic
-        // intensity as the prior single-thread-per-batch loop, but parallelized across i).
-        float maxVal = input[offset];
-        int maxIdx = 0;
-        for (int j = 1; j < axisSize; j++)
-        {
-            float v = input[offset + j];
-            if (v > maxVal) { maxVal = v; maxIdx = j; }
-        }
-        output[idx] = (i == maxIdx) ? 1f : 0f;
-    }
 
     private static void DynamicQuantizeImpl(Index1D idx,
         ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output,
@@ -2042,7 +1629,6 @@ public class ElementWiseKernels : IDisposable
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _sinKernel;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _cosKernel;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _tanKernel;
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>? _argMaxKernel;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _expKernel;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _divKernel;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _powKernel;
@@ -2074,35 +1660,15 @@ public class ElementWiseKernels : IDisposable
         ArrayView1D<float, Stride1D.Dense>>? _triluKernel;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _lrnKernel;
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>? _hardmaxKernel;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>>? _lpNormKernel;
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>>? _globalLpPoolKernel;
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>>? _affineGridKernel;
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>>? _lpPoolKernel;
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _gridSampleKernel;
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>>? _roiAlignKernel;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _reverseSequenceKernel;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, int>? _maxUnpoolKernel;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>>? _dftKernel;
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>>? _col2ImKernel;
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>>? _maxRoiPoolKernel;
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _stftKernel;
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>>? _cumSumKernel;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _deformConvKernel;
@@ -2122,8 +1688,6 @@ public class ElementWiseKernels : IDisposable
     { CosKernel(count, input, output); }
     public void Tan(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int count)
     { TanKernel(count, input, output); }
-    public void ArgMax(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int outerSize, int axisSize, int innerSize)
-    { ArgMaxKernel(outerSize * innerSize, input, output, outerSize, axisSize, innerSize); }
     public void Exp(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int count)
     { ExpKernel(count, input, output); }
     public void Div(ArrayView1D<float, Stride1D.Dense> a, ArrayView1D<float, Stride1D.Dense> b, ArrayView1D<float, Stride1D.Dense> output, int count)
@@ -2279,50 +1843,19 @@ public class ElementWiseKernels : IDisposable
     public void LRN(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output,
         ArrayView1D<float, Stride1D.Dense> paramsBuf, ArrayView1D<float, Stride1D.Dense> fparamsBuf, int count)
     { LrnKernel(count, input, output, paramsBuf, fparamsBuf); }
-    public void Hardmax(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output,
-        int outerSize, int axisSize)
-    { HardmaxKernel(outerSize, input, output, axisSize); }
     public void LpNorm(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output,
         ArrayView1D<float, Stride1D.Dense> paramsBuf, int outerTimesInner)
     { LpNormKernel(outerTimesInner, input, output, paramsBuf); }
-    public void GlobalLpPool(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output,
-        ArrayView1D<float, Stride1D.Dense> paramsBuf, int nTimesC)
-    { GlobalLpPoolKernel(nTimesC, input, output, paramsBuf); }
-    public void AffineGrid(ArrayView1D<float, Stride1D.Dense> theta, ArrayView1D<float, Stride1D.Dense> output,
-        ArrayView1D<float, Stride1D.Dense> paramsBuf, int totalPixels)
-    { AffineGridKernel(totalPixels, theta, output, paramsBuf); }
-    public void LpPool(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output,
-        ArrayView1D<float, Stride1D.Dense> paramsBuf, int totalOutput)
-    { LpPoolKernel(totalOutput, input, output, paramsBuf); }
-    public void GridSample(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> grid,
-        ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> paramsBuf, int totalOutput)
-    { GridSampleKernel(totalOutput, input, grid, output, paramsBuf); }
-    public void RoiAlign(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> rois,
-        ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> paramsBuf,
-        ArrayView1D<float, Stride1D.Dense> fparamsBuf, int totalOutput)
-    { RoiAlignKernel(totalOutput, input, rois, output, paramsBuf, fparamsBuf); }
     public void ReverseSequence(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output,
         ArrayView1D<float, Stride1D.Dense> seqLens, ArrayView1D<float, Stride1D.Dense> paramsBuf, int totalElements)
     { ReverseSequenceKernel(totalElements, input, output, seqLens, paramsBuf); }
     public void MaxUnpool(ArrayView1D<float, Stride1D.Dense> vals, ArrayView1D<float, Stride1D.Dense> indices,
         ArrayView1D<float, Stride1D.Dense> output, int inputCount, int outSize)
     { MaxUnpoolKernel(outSize, vals, indices, output, inputCount); }
-    public void DFT(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output,
-        ArrayView1D<float, Stride1D.Dense> paramsBuf, int totalOutputBins)
-    { DftKernel(totalOutputBins, input, output, paramsBuf); }
-    public void Col2Im(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output,
-        ArrayView1D<float, Stride1D.Dense> paramsBuf, int totalScatterOps)
-    { Col2ImKernel(totalScatterOps, input, output, paramsBuf); }
     public void MaxRoiPool(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> rois,
         ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> paramsBuf,
         ArrayView1D<float, Stride1D.Dense> fparamsBuf, int totalOutput)
     { MaxRoiPoolKernel(totalOutput, input, rois, output, paramsBuf, fparamsBuf); }
-    public void STFT(ArrayView1D<float, Stride1D.Dense> signal, ArrayView1D<float, Stride1D.Dense> window,
-        ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> paramsBuf, int totalBins)
-    { StftKernel(totalBins, signal, window, output, paramsBuf); }
-    public void CumSum(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output,
-        ArrayView1D<float, Stride1D.Dense> paramsBuf, int outerTimesInner)
-    { CumSumKernel(outerTimesInner, input, output, paramsBuf); }
     /// <summary>ONNX DeformConv; mask / bias are read only when params flag them (pass distinct placeholder views otherwise).</summary>
     public void DeformConv(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> weights,
         ArrayView1D<float, Stride1D.Dense> offsets, ArrayView1D<float, Stride1D.Dense> mask, ArrayView1D<float, Stride1D.Dense> bias,
@@ -2351,7 +1884,6 @@ public class ElementWiseKernels : IDisposable
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> SinKernel => _sinKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(SinImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> CosKernel => _cosKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(CosImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> TanKernel => _tanKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(TanImpl);
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int> ArgMaxKernel => _argMaxKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(ArgMaxImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> ExpKernel => _expKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(ExpImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> DivKernel => _divKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(DivImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> PowKernel => _powKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(PowImpl);
@@ -2375,20 +1907,10 @@ public class ElementWiseKernels : IDisposable
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> IsNaNKernel => _isNaNKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(IsNaNImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> TriluKernel => _triluKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(TriluImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> LrnKernel => _lrnKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(LRNImpl);
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int> HardmaxKernel => _hardmaxKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(HardmaxImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> LpNormKernel => _lpNormKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(LpNormImpl);
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> GlobalLpPoolKernel => _globalLpPoolKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(GlobalLpPoolImpl);
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> AffineGridKernel => _affineGridKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(AffineGridImpl);
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> LpPoolKernel => _lpPoolKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(LpPoolImpl);
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> GridSampleKernel => _gridSampleKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(GridSampleImpl);
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> RoiAlignKernel => _roiAlignKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(RoiAlignImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> ReverseSequenceKernel => _reverseSequenceKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(ReverseSequenceImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int> MaxUnpoolKernel => _maxUnpoolKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(MaxUnpoolImpl);
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> DftKernel => _dftKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(DFTImpl);
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> Col2ImKernel => _col2ImKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(Col2ImImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> MaxRoiPoolKernel => _maxRoiPoolKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(MaxRoiPoolImpl);
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> StftKernel => _stftKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(STFTImpl);
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> CumSumKernel => _cumSumKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(CumSumImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> DeformConvKernel => _deformConvKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(DeformConvImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int> BernoulliKernel => _bernoulliKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(BernoulliImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> CenterCropPadKernel => _centerCropPadKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(CenterCropPadImpl);
@@ -2467,16 +1989,12 @@ public class ElementWiseKernels : IDisposable
     private static float SinhOp(float x) => MathF.Sinh(x);
 
     // Activations
-    private static float EluOp(float x) => x >= 0f ? x : MathF.Exp(x) - 1f;
-    private static float CeluOp(float x) => MathF.Max(0f, x) + MathF.Min(0f, MathF.Exp(x) - 1f);
-    private static float SeluOp(float x) => x > 0f ? 1.0507f * x : 1.0507f * 1.67326f * (MathF.Exp(x) - 1f);
     private static float SoftplusOp(float x) => MathF.Log(1f + MathF.Exp(x));
     private static float SoftsignOp(float x) => x / (1f + MathF.Abs(x));
     private static float MishOp(float x) => x * MathF.Tanh(MathF.Log(1f + MathF.Exp(x)));
     private static float ThresholdedReluOp(float x) => x > 1f ? x : 0f; // default alpha=1
     internal static float ShrinkOp(float x) => x > 0.5f ? x : x < -0.5f ? x : 0f; // default lambd=0.5, bias=0 — output is x unchanged outside threshold
     // float.IsInfinity generates invalid GLSL on WebGL — use comparison instead
-    private static float IsInfOp(float x) => (x == float.PositiveInfinity || x == float.NegativeInfinity) ? 1f : 0f;
 
     public void Acos(ArrayView1D<float, Stride1D.Dense> i, ArrayView1D<float, Stride1D.Dense> o, int n)
         => UnaryOp(i, o, n, Specs.AcosOp);
@@ -2494,20 +2012,12 @@ public class ElementWiseKernels : IDisposable
         => UnaryOp(i, o, n, Specs.CoshOp);
     public void Sinh(ArrayView1D<float, Stride1D.Dense> i, ArrayView1D<float, Stride1D.Dense> o, int n)
         => UnaryOp(i, o, n, Specs.SinhOp);
-    public void Elu(ArrayView1D<float, Stride1D.Dense> i, ArrayView1D<float, Stride1D.Dense> o, int n)
-        => UnaryOp(i, o, n, Specs.EluOp);
-    public void Celu(ArrayView1D<float, Stride1D.Dense> i, ArrayView1D<float, Stride1D.Dense> o, int n)
-        => UnaryOp(i, o, n, Specs.CeluOp);
-    public void Selu(ArrayView1D<float, Stride1D.Dense> i, ArrayView1D<float, Stride1D.Dense> o, int n)
-        => UnaryOp(i, o, n, Specs.SeluOp);
     public void Softplus(ArrayView1D<float, Stride1D.Dense> i, ArrayView1D<float, Stride1D.Dense> o, int n)
         => UnaryOp(i, o, n, Specs.SoftplusOp);
     public void Softsign(ArrayView1D<float, Stride1D.Dense> i, ArrayView1D<float, Stride1D.Dense> o, int n)
         => UnaryOp(i, o, n, Specs.SoftsignOp);
     public void Mish(ArrayView1D<float, Stride1D.Dense> i, ArrayView1D<float, Stride1D.Dense> o, int n)
         => UnaryOp(i, o, n, Specs.MishOp);
-    public void IsInf(ArrayView1D<float, Stride1D.Dense> i, ArrayView1D<float, Stride1D.Dense> o, int n)
-        => UnaryOp(i, o, n, Specs.IsInfOp);
 
     /// <summary>Validate GELU against CPU reference.</summary>
     public async Task ValidateGELUAsync(int count = 1000)

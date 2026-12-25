@@ -1,0 +1,22 @@
+# Cases of the ONNX standard's operator tests (node_tests.zip) that do not pass yet: name, optionally @Backend,Backend, and why. MLTestBase.OnnxNodeTests fails for a case that is missing here and for one that passes.
+test_bernoulli the results are random numbers of numpy; ours are other ones
+test_bernoulli_double the results are random numbers of numpy; ours are other ones
+test_bernoulli_double_expanded the results are random numbers of numpy; ours are other ones
+test_bernoulli_expanded the results are random numbers of numpy; ours are other ones
+test_bernoulli_seed the results are random numbers of numpy; ours are other ones
+test_bernoulli_seed_expanded the results are random numbers of numpy; ours are other ones
+test_bitcast_float64_to_int64 float64: every value is a float32 on the device
+test_image_decoder_decode_jpeg2k_rgb JPEG, JPEG 2000 and WebP are for PictureDecoder.Other (SpawnDev.Codecs or the browser); the library itself has no decoder for them
+test_image_decoder_decode_jpeg_bgr JPEG, JPEG 2000 and WebP are for PictureDecoder.Other (SpawnDev.Codecs or the browser); the library itself has no decoder for them
+test_image_decoder_decode_jpeg_grayscale JPEG, JPEG 2000 and WebP are for PictureDecoder.Other (SpawnDev.Codecs or the browser); the library itself has no decoder for them
+test_image_decoder_decode_jpeg_rgb JPEG, JPEG 2000 and WebP are for PictureDecoder.Other (SpawnDev.Codecs or the browser); the library itself has no decoder for them
+test_image_decoder_decode_webp_rgb JPEG, JPEG 2000 and WebP are for PictureDecoder.Other (SpawnDev.Codecs or the browser); the library itself has no decoder for them
+test_log1p_near_negative_one_float64 float64: every value is a float32 on the device
+test_training_dropout the masks are random numbers of numpy; ours are other ones
+test_training_dropout+constants the masks are random numbers of numpy; ours are other ones
+test_training_dropout_default the masks are random numbers of numpy; ours are other ones
+test_training_dropout_default+constants the masks are random numbers of numpy; ours are other ones
+test_training_dropout_default_mask the masks are random numbers of numpy; ours are other ones
+test_training_dropout_default_mask+constants the masks are random numbers of numpy; ours are other ones
+test_training_dropout_mask the masks are random numbers of numpy; ours are other ones
+test_training_dropout_mask+constants the masks are random numbers of numpy; ours are other ones

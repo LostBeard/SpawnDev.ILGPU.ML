@@ -22,18 +22,26 @@ That set is the only authoritative list of op-types this engine **advertises** a
 1. **ONNX standard opset** — every op-type models use from the empty / `ai.onnx` domain (real semantics, not stubs).
 2. **`com.microsoft` contrib** — every op-type in ONNX Runtime's Microsoft contrib domain. Optimum / ORT / onnxruntime-genai fused exports (BERT blocks, GQA, MatMulNBits, etc.) are first-class, not optional.
 
-The Model Inspector matches on **op-type name only** (domain is ignored). A model that reports `Missing: Attention, BiasGelu, SkipLayerNormalization` is correctly failing: those names are not in `BuiltinOpTypes`.
+The Model Inspector matches on the op-type name only. Every name that means different things in two domains (below) is there in both meanings.
 
-Inventory baseline: ORT [`ContribOperators.md`](https://github.com/microsoft/onnxruntime/blob/main/docs/ContribOperators.md) TOC (audited 2026-09-28) plus `SimplifiedLayerNormalization` (used by Florence / Phi vision encoders; not always listed in that TOC).
+Baseline: the 160 operators in ONNX Runtime 1.32's [`ContribOperators.md`](https://github.com/microsoft/onnxruntime/blob/main/docs/ContribOperators.md). **109 are supported, 51 are not** (listed under TODO below).
 
-| Bucket | Count |
-|--------|------:|
-| `com.microsoft` names in baseline | 122 |
-| Already covered by a same-named entry in `BuiltinOpTypes` | 22 |
-| **Still TODO (not advertised)** | **100** |
+### How it is checked
 
-Already covered by name overlap (standard or prior alias — not the same as full contrib-schema parity):  
-`DequantizeLinear`, `GatherND`, `Gelu`, `GridSample`, `MoE`, `Pad`, `QLinearAdd`, `QLinearAveragePool`, `QLinearConcat`, `QLinearConv`, `QLinearGlobalAveragePool`, `QLinearLeakyRelu`, `QLinearMul`, `QLinearReduceMean`, `QLinearSigmoid`, `QLinearSoftmax`, `QLinearWhere`, `QuantizeLinear`, `Range`, `SimplifiedLayerNormalization`, `Trilu`, `Unique`.
+- **The ONNX standard's own operator tests**: every case of `onnx.backend.test` (onnx 1.24), 2,136 cases of 198 operators with 2,757 comparisons, run by `Onnx_NodeTests_01` to `_12` on every backend. `references/onnx/node_tests_open.txt` lists each
+  case that does not pass and why: random numbers (their values are numpy's), pictures the library has no decoder for, and values that only a 64-bit float can hold. A case that fails and is not listed fails the test, and so does a listed one that passes.
+  Written by `tools/gen_onnx_node_tests.py`.
+- **ONNX Runtime's operators**: `Onnx_RuntimeOperators_1` and `_2`, 603 cases of 93 operators with the values of ONNX Runtime 1.32; where it has an operator on graphics cards only, or rounds where the definition does not, numpy's. Written by
+  `tools/gen_ort_node_tests.py`.
+
+### The same name in two domains
+
+`Attention`, `RotaryEmbedding`, `MoE`, `GatedDeltaNet`, `LinearAttention`, `CausalConvWithState` and `SwiGLU` mean something else in `com.microsoft` than in the ONNX standard or in this library. The loader names ONNX Runtime's `com.microsoft.<name>`.
+
+### Fused operators that become several again
+
+`SkipLayerNormalization`, `BiasGelu`, `FusedConv`, `QAttention`, `GroupNorm`, `MatMulNBitsMlp` and others in `ContribLowering.OpTypes` are only several ONNX operators in one. They are taken apart before the graph is optimized, so the fusions below see
+what they look for, and there is one implementation of everything.
 
 ## What "supported" means
 
@@ -62,7 +70,7 @@ Float activations stay on GPU as [`Tensor`](../SpawnDev.ILGPU.ML/Tensors/Tensor.
 | Sequence | Construct, Empty, At, Insert, Erase, Length, Map, ConcatFromSequence, SplitToSequence | Real sequence semantics on `HostValues`. `SequenceMap` runs the `body` subgraph via `SubgraphRunner` (one pass per element; throws if `body` is missing). |
 | Optional | Optional, OptionalGetElement, OptionalHasElement | Real optional wrap/unwrap. |
 | String | StringConcat, StringNormalizer, StringSplit | Host strings (not float Scale). |
-| ImageDecoder | ImageDecoder | PNG bytes (`OnnxValue.Bytes`) → float RGB via `PngDecoder`. JPEG/BMP: throw (pre-decode outside or extend). |
+| ImageDecoder | ImageDecoder | PNG, BMP, TIFF and PNM bytes (`OnnxValue.Bytes`) → values 0 to 255, as the standard says. JPEG, JPEG 2000 and WebP: set `PictureDecoder.Other` (SpawnDev.Codecs, or the browser). |
 
 ### GPU-wired detection / ROI
 
@@ -82,10 +90,10 @@ These use `OperatorInputReader.Require` (sync readback on desktop; throws if unr
 | Op-type | Notes |
 |---------|--------|
 | `RMSNormalization` | True RMS (no mean subtraction). |
-| `SimplifiedLayerNormalization` | ORT contrib ≈ RMSNorm + optional bias. |
+| `SimplifiedLayerNormalization` | ONNX Runtime's name for it, with an optional bias. |
 | `LayerNormalization` | Mean-centered — not interchangeable with the above. |
 
-Internal (not ONNX / not ORT contrib): `FusedAttention`, `FusedLinear`, `FusedScaledMatMul`, `RoPE`, `ShortConv`, `GatedDeltaNet`, `AddRMSNorm`, `SiLU`, `SwiGLU`, `GeGLU`, etc. These do **not** satisfy inspector checks for ORT names like `Attention` or `RotaryEmbedding`.
+Internal (names of this library, not of a file): `FusedAttention`, `FusedLinear`, `FusedScaledMatMul`, `RoPE`, `ShortConv`, `AddRMSNorm`, `SiLU`, `Affine`, `SkipAdd` and others.
 
 ### Graph fusions (`GraphOptimizer`)
 
@@ -107,137 +115,90 @@ On SD 1.5's ONNX UNet these took a call from 1,024 to 641 executed nodes (12-12;
 
 ---
 
-## TODO — `com.microsoft` contrib gaps (110)
+## TODO: `com.microsoft` (51)
 
-When an op below is implemented: add `Register(...)` + `BuiltinOpTypes` entry, cover with a CPU-oracle test, then **strike it from this section** (or move to "Aliases / contrib already landed"). Do not claim support only in prose.
+When one is implemented: `Register(...)` + `BuiltinOpTypes` (or `ContribLowering.OpTypes`), cases in `tools/gen_ort_node_tests.py`, then take it out here. A model that needs one is refused by name.
 
-Priority within packages follows what real Downloads / Optimum / genai models hit; order is guidance, not a gate that blocks later packages.
+**Whole texts in one node (the search runs a decoder inside)**
 
-### P0 — Optimum BERT / encoder fused block (inspector hit)
-
-These are the three that produced `82% compatible … Missing: Attention, BiasGelu, SkipLayerNormalization`.
-
-- [ ] `Attention`
-- [ ] `BiasGelu`
-- [ ] `SkipLayerNormalization`
-- [ ] `FastGelu`
-- [ ] `EmbedLayerNormalization`
-- [ ] `SkipSimplifiedLayerNormalization`
-
-### P1 — Attention family
-
-- [ ] `MultiHeadAttention`
-- [ ] `GroupQueryAttention`
-- [ ] `PackedAttention`
-- [ ] `PackedMultiHeadAttention`
-- [ ] `PagedAttention`
-- [ ] `QAttention`
-- [ ] `QOrderedAttention`
-- [ ] `SparseAttention`
-- [ ] `LongformerAttention`
-- [ ] `LinearAttention`
-- [ ] `LinearAttentionGate`
-- [ ] `DecoderAttention`
-- [ ] `DecoderMaskedMultiHeadAttention`
-- [ ] `DecoderMaskedSelfAttention`
-- [ ] `QOrderedLongformerAttention`
-
-### P2 — Norms / fused activations / dropout
-
-- [ ] `BiasSoftmax`
-- [ ] `BiasDropout`
-- [ ] `BitmaskDropout`
-- [ ] `BitmaskBiasDropout`
-- [ ] `BiasSplitGelu`
-- [ ] `BiasAdd`
-- [ ] `QuickGelu`
-- [ ] `GemmFastGelu`
-- [ ] `GroupNorm`
-- [ ] `SkipGroupNorm`
-- [ ] `GatedRMSNorm`
-- [ ] `GatedAdd`
-- [ ] `QOrderedGelu`
-- [ ] `QOrderedLayerNormalization`
-
-### P3 — RoPE / position / padding helpers
-
-- [ ] `RotaryEmbedding`
-- [ ] `GemmaRotaryEmbedding`
-- [ ] `MRotaryEmbedding`
-- [ ] `RelativePositionBias`
-- [ ] `GatedRelativePositionBias`
-- [ ] `RemovePadding`
-- [ ] `RestorePadding`
-
-### P4 — Quantized / blocked MatMul (ORT-GenAI / int4 path)
-
-- [ ] `MatMulNBits`
-- [ ] `MatMulNBitsMlp`
-- [ ] `MatMulNBitsQkv`
-- [ ] `MatMulBnb4`
-- [ ] `MatMulFpQ4`
-- [ ] `MatMulBlockQuantizedFp4Weight`
-- [ ] `MatMulBlockQuantizedFp8Weight`
-- [ ] `DynamicQuantizeMatMul`
-- [ ] `MatMulInteger16`
-- [ ] `MatMulIntegerToFloat`
-- [ ] `MulInteger`
-- [ ] `ReduceSumInteger`
-- [ ] `QGemm`
-- [ ] `QOrderedMatMul`
-- [ ] `GatherBlockQuantized`
-- [ ] `DequantizeBFP`
-- [ ] `DequantizeWithOrder`
-- [ ] `QuantizeBFP`
-- [ ] `QuantizeWithOrder`
-- [ ] `GemmFloat8`
-
-### P5 — Fused MatMul / Conv / NHWC
-
-- [ ] `FusedMatMul`
-- [ ] `FusedMatMulActivation`
-- [ ] `FusedGemm`
-- [ ] `FusedConv`
-- [ ] `TransposeMatMul`
-- [ ] `NhwcConv`
-- [ ] `NhwcFusedConv`
-- [ ] `NhwcMaxPool`
-- [ ] `MaxpoolWithMask`
-- [ ] `ConvTransposeWithDynamicPads`
-- [ ] `CausalConvWithState`
-
-### P7 — MoE / search / sampling
-
-- [ ] `QMoE`
 - [ ] `BeamSearch`
 - [ ] `GreedySearch`
-- [ ] `WhisperBeamSearch`
 - [ ] `Sampling`
-- [ ] `SampleOp`
-- [ ] `NGramRepeatBlock`
+- [ ] `WhisperBeamSearch`
 
-### P8 — Remainder
+**Attention over texts without their padding, or over chosen keys**
 
-- [ ] `AttnLSTM`
-- [ ] `DynamicQuantizeLSTM`
-- [ ] `BifurcationDetector`
-- [ ] `CDist`
-- [ ] `ComplexMul`
-- [ ] `ComplexMulConj`
-- [ ] `CropAndResize`
-- [ ] `DynamicTimeWarping`
-- [ ] `EPContext`
-- [ ] `ExpandDims`
-- [ ] `Inverse`
-- [ ] `Irfft`
-- [ ] `Rfft`
-- [ ] `MurmurHash3`
-- [ ] `Snpe`
-- [ ] `SparseToDenseMatMul`
+- [ ] `PackedAttention`
+- [ ] `PackedAttentionProjection`
+- [ ] `PackedMultiHeadAttention`
+- [ ] `RemovePadding`
+- [ ] `RestorePadding`
+- [ ] `PagedAttention`
+- [ ] `SparsePagedAttention`
+- [ ] `SparseAttentionIndexer`
+- [ ] `PackedSparseAttentionIndexer`
+- [ ] `PackedSparseAttentionIndexerMerge`
+- [ ] `DynamicSparseAttention`
+- [ ] `LongformerAttention`
+- [ ] `DecoderAttention`
+- [ ] `DecoderMaskedSelfAttention`
+
+**Layers of single models, on NVIDIA cards only in ONNX Runtime**
+
+- [ ] `AttentionResidual`
+- [ ] `GatedDeltaNetMixer`
+- [ ] `GatedLowRankUpdate`
+- [ ] `HyperConnectionLowRankMix`
+- [ ] `Mamba2Verify`
+- [ ] `MoEPacked`
+- [ ] `RMSNormRotary`
+- [ ] `MatMulPackedGroup`
+- [ ] `MatMulBlockQuantizedFp4Weight`
+- [ ] `MatMulBlockQuantizedFp8Weight`
+- [ ] `GemmFloat8`
+
+**Weights in the order of one processor (WordPiece BERT for NVIDIA's first tensor cores)**
+
+- [ ] `QOrderedAttention`
+- [ ] `QOrderedGelu`
+- [ ] `QOrderedLayerNormalization`
+- [ ] `QOrderedLongformerAttention`
+- [ ] `QOrderedMatMul`
+- [ ] `QuantizeWithOrder`
+- [ ] `DequantizeWithOrder`
+
+**Block floating point**
+
+- [ ] `QuantizeBFP`
+- [ ] `DequantizeBFP`
+
+**Training with LoRA in the node**
+
+- [ ] `MatMulNBitsQLoRA`
+- [ ] `MatMulNBitsQLoRAMlp`
+- [ ] `MatMulNBitsQLoRAQkv`
+
+**State of a server that guesses several tokens ahead (they change memory in place)**
+
+- [ ] `ConvStateReplay`
+- [ ] `GatedDeltaNetStateReplay`
+- [ ] `SpeculativePrefixCommit`
+
+**Values that are not numbers of 32 bits: strings, 64-bit hashes, sparse tensors**
+
 - [ ] `Tokenizer`
-- [ ] `TorchEmbedding`
-- [ ] `UnfoldTensor`
-- [ ] `WordConvEmbedding`
+- [ ] `MurmurHash3`
+- [ ] `NGramHashMapping`
+- [ ] `VarlenNGramHashMapping`
+- [ ] `SparseToDenseMatMul`
+
+**Compiled for one vendor's runtime: nothing in the file that could be computed**
+
+- [ ] `EPContext`
+- [ ] `Snpe`
+
+Refused parts of supported operators, each with a message that names it: `MoE` with `use_sparse_mixer`, integer weights already packed for one processor (`weights_prepacked`), `MatMulPacked` in the EXL3 formats, a bit mask as second output of
+`BitmaskDropout`, `token_offset` of `GatedRelativePositionBias`, and the GGUF formats IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M, TQ1_0 and TQ2_0 in `DequantizePacked`.
 
 ---
 

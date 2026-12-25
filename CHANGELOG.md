@@ -46,6 +46,18 @@ Needs SpawnDev.ILGPU 5.4.97 (recorded WebGPU steps that stop on the device and g
 - **ONNX `Div` divided along the wrong axis when a count happened to fit:** one divisor a row (`[n, 1]`) or a channel was taken for one a column as soon as there were as many of them as columns. A layer norm over a text
   exactly as long as the model is wide came out wrong. Quotients of integers are computed in integers (a float quotient, cut off, gave 0 for 41 / 41), and x / 0 is infinity or NaN as the standard says, no longer 0.
 - ONNX `Where` with inputs of equal element counts and different shapes spreads them by their shapes.
+- **ONNX operators give what the standard's own tests ask for** (onnx 1.24: 2,136 cases of 198 operators, 2,757 comparisons). Before, 1,128 of them failed: 715 were refused, and **413 gave wrong values without a word**. Now 21 are left, each listed with
+  its reason (numpy's random numbers, pictures the library cannot decode, values only a 64-bit float holds). A model that uses one of these gives other, right results now:
+  - `MaxPool`, `AveragePool`, `LpPool` with `SAME_UPPER`, `SAME_LOWER` or dilations; `ConvTranspose` in 3-D; `Resize` in `tf_crop_and_resize` and other modes; `RoiAlign`, `AffineGrid` in 3-D, `Pad` with `wrap`; `SpaceToDepth`, and `DepthToSpace` in `CRD`.
+  - `ReduceMean`, `ReduceProd` and others over axes that are not the last ones; `ArgMax` and `ArgMin` with `select_last_index`; `Max` and `Min` of more than two inputs; `Compress`, `OneHot` along an axis, `GatherND` with batch dimensions, `ScatterND` with `min`, `max`,
+    `add` and `mul`; `NonMaxSuppression` with several classes.
+  - `Elu`, `Selu` and `Celu` with their `alpha`; `BatchNormalization` in training mode; `LayerNormalization`'s second and third output; the losses with weights; periodic windows; `DFT`, `STFT` and `MelWeightMatrix`.
+  - Integers: `Div` rounds towards zero, `Mod` follows its sign rule, `BitShift` and the bitwise operators keep to their width, and `Cast` rounds to the 8-bit and 4-bit float types.
+- **`RNN`, `GRU` and `LSTM` ignored their options:** other activations, `clip`, `input_forget`, texts of different lengths (`sequence_lens`) and `layout = 1` were left out silently. They count now, on every backend.
+- **Graph fusions no longer remove a value that an `If`, `Loop` or `Scan` body reads, or that the caller asked for as an output.** Two normalization fusions did.
+- **A download that arrives damaged is refused (desktop).** The sha256 of the stored file is held against the ones the models host and Hugging Face publish; when it is neither, also after asking both again, the file is removed and an
+  `IOException` names it and both hashes. Such a file used to load and give wrong results. Files nobody publishes a hash for are kept as before, and so are large files in a browser.
+- `ImageDecoder` gives values from 0 to 255, as the standard says; it gave 0 to 1. It reads PNG (all kinds), BMP, TIFF and PNM; `PictureDecoder.Other` takes a decoder for the rest.
 
 **New**
 
@@ -87,6 +99,13 @@ Needs SpawnDev.ILGPU 5.4.97 (recorded WebGPU steps that stop on the device and g
 - Split GGUF models (`name-00001-of-00003.gguf`), from files and from the hub. GGUF types IQ4_NL and Q5_K. YaRN and linear RoPE scaling from the file's keys.
 - Demo: every page says when the browser is building a model's GPU programs, and how many. On a first visit that takes seconds to more than a minute, and the page looked as if it hung.
 - SD Turbo runs on Wasm, for machines without a GPU: 256 x 256 in 41 s instead of 304 (fp16 convolutions on the CPU kernels). `/generate` falls back to it.
+
+- **Models from ONNX Runtime's optimizer, Optimum and onnxruntime-genai:** 109 of the 160 operators of its own domain (`com.microsoft`), before 22. Among them are the attention operators with their caches (`Attention`, `MultiHeadAttention`, `GroupQueryAttention`), `MatMulNBits`,
+  `GatherBlockQuantized`, `QMoE`, `MoE`, the fused layers of BERT, T5, Gemma and Stable Diffusion, and the quantized ones. Checked against ONNX Runtime 1.32 in 603 cases. [Docs/operators.md](Docs/operators.md) lists what is missing; a model that needs one of
+  those is refused by its name.
+- **Weights of a few bits in ONNX files stay packed on the device** (`MatMulNBits`, `GatherBlockQuantized`, `QMoE`, `DequantizePacked`), instead of taking 4 bytes each.
+- ONNX's newer operators: `Attention`, `RotaryEmbedding`, `LinearAttention`, `CausalConvWithState`, `GroupedMatMul`, `DequantizePacked` and the others of onnx 1.24.
+- `ML_SLOW_STEPS=5` (or `SlowSteps.Report = 5`) writes the five steps a model kept the device busy longest with, after every asynchronous run. For cards whose driver is reset when one launch takes too long: the error names another step then.
 
 **Faster**
 

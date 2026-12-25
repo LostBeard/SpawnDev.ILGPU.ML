@@ -53,29 +53,40 @@ public class HttpClientModelSource : ICachingModelSource
     public HttpClientModelSource(HttpClient http) : this(http, FileModelStore.Default()) { }
 
     /// <summary>
-    /// After a completed download, records which bytes the entry holds (<see cref="IContentIdStore"/>): the sha256 of the stored copy, computed here (a
-    /// few seconds for a multi-GB file on a desktop, against minutes of download), so the id is exact by construction; the commit comes from the models
-    /// host's mirror manifest when its sha256 agrees.
+    /// After a completed download: the sha256 of the stored copy (a few seconds for a multi-GB file on a desktop, against minutes of download) is held against the ones that are published for the file, the mirror manifest's and
+    /// Hugging Face's own, and recorded as the entry's content id (<see cref="IContentIdStore"/>). Bytes that are neither of the two are not the model: a damaged download would load, and give wrong results or none. The entry is then
+    /// removed and an <see cref="IOException"/> says so. Nothing is downloaded a second time unasked. Kept without a check: a file no sha256 is published for (small git files), and one whose hosts give no answer.
     /// </summary>
-    private async Task RecordContentIdAsync(string key, string url, CancellationToken ct)
+    private async Task CheckAndRecordAsync(string repoId, string filePath, string key, string url, CancellationToken ct)
     {
-        if (_store is not IContentIdStore ids) return;
-        try
+        string sha;
+        await using (var s = await _store.OpenReadAsync(key, ct).ConfigureAwait(false))
         {
-            string sha;
-            await using (var s = await _store.OpenReadAsync(key, ct).ConfigureAwait(false))
+            if (s == null) return;
+            sha = Convert.ToHexStringLower(await System.Security.Cryptography.SHA256.HashDataAsync(s, ct).ConfigureAwait(false));
+        }
+        _fetchedFrom.TryRemove(key, out var from); bool mirrorServed = from != null && ModelsHost.GetFallbackUrl(from) != null;
+        ModelContentId? mirrored = null, original = null; bool known = false;
+        for (int asked = 0; asked < 2 && !known; asked++)       // a second time with fresh answers: the lists may be older than the file
+        {
+            if (asked > 0) ModelsHost.AskAgain(repoId, Revision);
+            mirrored = await ModelsHost.MirrorContentIdAsync(url).ConfigureAwait(false); original = mirrored?.Sha256 == sha ? null : await ModelsHost.HuggingFaceContentIdAsync(repoId, filePath, Revision).ConfigureAwait(false);
+            known = mirrored?.Sha256 == sha || original?.Sha256 == sha;
+            if (!known && original == null && !(mirrorServed && mirrored != null)) break;       // the source of these bytes says nothing about them
+            if (!known && asked == 1)
             {
-                if (s == null) return;
-                sha = Convert.ToHexStringLower(await System.Security.Cryptography.SHA256.HashDataAsync(s, ct).ConfigureAwait(false));
+                await _store.RemoveAsync(key, ct).ConfigureAwait(false);
+                throw new IOException($"{repoId}/{filePath} arrived damaged and was removed: its sha256 is {sha}, published are {string.Join(" and ", new[] { mirrored is { } m ? $"{m.Sha256} (models host)" : null, original is { } o ? $"{o.Sha256} (Hugging Face)" : null }.Where(p => p != null))}. " +
+                    "Downloading it again may help; if not, something between this computer and the host changes the file.");
             }
-            var mirrored = await ModelsHost.MirrorContentIdAsync(url).ConfigureAwait(false);
-            await ids.SetContentIdAsync(key, new ModelContentId(sha, mirrored is { } m && m.Sha256 == sha ? m.Commit : null), ct).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            Console.WriteLine($"[HttpClientModelSource] {key}: no content id recorded ({ex.Message})");
-        }
+        if (_store is not IContentIdStore ids) return;
+        try { await ids.SetContentIdAsync(key, new ModelContentId(sha, mirrored is { } same && same.Sha256 == sha ? same.Commit : null), ct).ConfigureAwait(false); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { Console.WriteLine($"[HttpClientModelSource] {key}: no content id recorded ({ex.Message})"); }     // the model is fine all the same
     }
+
+    /// <summary>The address the bytes of a download came from: the models host's, or Hugging Face's after a fallback.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _fetchedFrom = new(StringComparer.Ordinal);
 
     /// <inheritdoc/>
     public async Task<string?> GetContentIdAsync(string repoId, string filePath, CancellationToken cancellationToken = default)
@@ -123,7 +134,7 @@ public class HttpClientModelSource : ICachingModelSource
                 first = false;
                 await DownloadAsync(url, key, from, s.ETag, progress, cancellationToken).ConfigureAwait(false);
             }, async () => (await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false)).BytesWritten, null, cancellationToken).ConfigureAwait(false);
-            await RecordContentIdAsync(key, url, cancellationToken).ConfigureAwait(false);
+            await CheckAndRecordAsync(repoId, filePath, key, url, cancellationToken).ConfigureAwait(false);
             return await OpenOrThrowAsync(key, cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -174,6 +185,8 @@ public class HttpClientModelSource : ICachingModelSource
         if (!res.IsSuccessStatusCode)
             throw new HttpRequestException(
                 $"Model download failed: {(int)res.StatusCode} {res.ReasonPhrase} for {url}");
+
+        if (res.RequestMessage?.RequestUri is { IsAbsoluteUri: true } from) _fetchedFrom[key] = from.AbsoluteUri;      // after a redirect it is a storage address, which is not the models host either
 
         var resumed = resumeFrom > 0 && res.StatusCode == System.Net.HttpStatusCode.PartialContent;
         if (resumeFrom > 0 && !resumed) resumeFrom = 0;   // origin ignored Range, or If-Range failed

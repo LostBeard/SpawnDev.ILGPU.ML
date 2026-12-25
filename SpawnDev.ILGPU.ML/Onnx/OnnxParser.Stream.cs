@@ -69,7 +69,7 @@ public static partial class OnnxParser
                 default: await r.SkipFieldAsync(wire).ConfigureAwait(false); break;
             }
         }
-        return model;
+        return OnnxOpsets.Apply(model);
     }
 
     private static async Task<OnnxGraphProto> ParseGraphFromStreamAsync(

@@ -20,7 +20,7 @@ jobs:
       max-parallel: 12      # the other repositories share the machines (about 20 jobs at once)
       matrix:
         lane: [WebGPU, WebGL, Wasm]
-        filter: ${{ fromJSON(inputs.filter && format('["{0}"]', inputs.filter) || '["Op_,AllOps_,Operator_,AttnOp_,ControlFlow_,Trellis2_,GpuSimplify_,Remesh_,DeviceRemesh_,MeshRepair_,DeviceAtlas_", "Broadcast,Gemv,F16_,FusedDequant,FusedLinear,Slice_,TurboQuant_,Normalizer_,Resample_,Recurrent_,KeptStates_,ShortConv", "Conv1D_Tiled,Conv1D_Batch,Conv2,ConvT,ConvA,ConvB,ConvI,DepthwiseConv,DeformConv,Fusion_,Backward_,Training_,Softmax,LayerNorm,Scatter,Gemm_,FusedAttention_Split", "GgufBatchDecoder_,GGUFDecode,GGUFSession_,Lora_Strength,SpeculativeGenerator_,ImagePreprocess,Postprocess_,Sampler_,Reference_,ModelNeeds_"]') }}
+        filter: ${{ fromJSON(inputs.filter && format('["{0}"]', inputs.filter) || '["Op_,AllOps_,Operator_,AttnOp_,ControlFlow_,Trellis2_,GpuSimplify_,Remesh_,DeviceRemesh_,MeshRepair_,DeviceAtlas_", "Broadcast,Gemv,F16_,FusedDequant,FusedLinear,Slice_,TurboQuant_,Normalizer_,Resample_,Recurrent_,KeptStates_,ShortConv", "Conv1D_Tiled,Conv1D_Batch,Conv2,ConvT,ConvA,ConvB,ConvI,DepthwiseConv,DeformConv,Fusion_,Backward_,Training_,Softmax,LayerNorm,Scatter,Gemm_,FusedAttention_Split", "GgufBatchDecoder_,GGUFDecode,GGUFSession_,Lora_Strength,SpeculativeGenerator_,ImagePreprocess,Postprocess_,Sampler_,Reference_,ModelNeeds_", "Onnx_NodeTests_0", "Onnx_NodeTests_1,Onnx_RuntimeOperators_,PackedWeights_,TextGen_Past,PoolOwnership_"]') }}
     name: ${{ matrix.lane }} ${{ matrix.filter }}
     runs-on: ubuntu-latest
     timeout-minutes: 90

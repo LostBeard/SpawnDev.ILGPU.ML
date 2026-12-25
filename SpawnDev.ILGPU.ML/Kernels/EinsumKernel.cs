@@ -93,7 +93,7 @@ public sealed class EinsumKernel : IDisposable
             int stride = 1, sum = 0;
             for (int p = labels.Length - 1; p >= 0; p--)
             {
-                if (labels[p] == label) sum += stride;
+                if (labels[p] == label && !(p < shape.Length && shape[p] == 1)) sum += stride;        // one element is broadcast along the label
                 stride *= p < shape.Length ? shape[p] : 1;
             }
             return sum;

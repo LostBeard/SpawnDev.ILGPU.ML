@@ -1,3 +1,5 @@
+using ILGPU.Algorithms;
+using ILGPU.Algorithms.RadixSortOperations;
 using ILGPU.Runtime;
 using SpawnDev.ILGPU.ML.Kernels;
 using SpawnDev.ILGPU.ML.Operators;
@@ -11,7 +13,7 @@ public abstract partial class MLTestBase
     /// <summary>
     /// ScatterND with few and with many updates, single values and slices, with places addressed twice (the last one wins), counted from the end, and outside the tensor (left out), against the same updates applied one after the other here:
     /// from the kernel twice in a row (the second, smaller call finds what the first left behind), and from the operator with indices known when the model is compiled.
-    /// The last case is ZipVoice's table of positions for 12.8 s of sound: 57,576 updates, 13.3 billion comparisons until 2026-12-24, which reset the driver of a GeForce 940MX (Worf). WebGL searches still, in passes, and leaves that one out.
+    /// The last case is ZipVoice's table of positions for 12.8 s of sound: 57,576 updates, 13.3 billion comparisons until 2026-12-24, which reset the driver of a GeForce 940MX (Worf). WebGL and Wasm leave that one out: their lanes are slow enough.
     /// </summary>
     [TestMethod(Timeout = 180000)]
     public async Task Scatter_ND_ManyUpdates_LastOneWins() => await RunTest(async accelerator =>
@@ -45,7 +47,9 @@ public abstract partial class MLTestBase
                 var got = await view.CopyToHostAsync(); for (int i = 0; i < want.Length; i++) if (got[i] != want[i]) throw new Exception($"{what}, {how}: value {i} is {got[i]}, not {want[i]} (the tensor had {data[i]})");
             }
         }
-        long kept = accelerator.AcceleratorType == AcceleratorType.WebGL ? 0 : 4L * (accelerator.AcceleratorType == AcceleratorType.Wasm ? 240 * 48 : 2399 * 48 + 240 * 48), freed = registry.Scatter.ReleaseScratch(), again = registry.Scatter.ReleaseScratch();
+        // two numbers an update (its place and its order) and one a slice; WebGL sorts the updates instead of marking the last one of each slice
+        const int few = 5760, many = 57576; bool all57 = accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm);
+        long kept = 4L * (accelerator.AcceleratorType == AcceleratorType.WebGL ? 2 * few + accelerator.ComputeRadixSortPairsTempStorageSize<int, int, AscendingInt32>(few) : all57 ? 2 * many + 2399 * 48 : 2 * few + 240 * 48), freed = registry.Scatter.ReleaseScratch(), again = registry.Scatter.ReleaseScratch();
         if (freed != kept || again != 0) throw new Exception($"the kernel gave back {freed:N0} bytes, then {again:N0}: {kept:N0} and 0 expected");
         string all = string.Join("; ", report); Console.WriteLine($"[Scatter] {accelerator.AcceleratorType}: {all}"); return all;
     });

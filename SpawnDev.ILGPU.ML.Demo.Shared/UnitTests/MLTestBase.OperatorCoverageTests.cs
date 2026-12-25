@@ -1486,7 +1486,7 @@ public abstract partial class MLTestBase
         using var sizeBuf = accelerator.Allocate1D(new float[] { 5f });
         using var outBuf = accelerator.Allocate1D<float>(5);
         var reg = new OperatorRegistry(accelerator);
-        var ctx = new OnnxOpContext { Inputs = new[] { new Tensor(sizeBuf.View, new[] { 1 }) }, Outputs = new[] { new Tensor(outBuf.View, new[] { 5 }) }, Attributes = new Dictionary<string, object>(), Pool = new BufferPool(accelerator), InputNames = new[] { "size" }, ConstantValues = new Dictionary<string, float[]> { ["size"] = new[] { 5f } } };
+        var ctx = new OnnxOpContext { Inputs = new[] { new Tensor(sizeBuf.View, new[] { 1 }) }, Outputs = new[] { new Tensor(outBuf.View, new[] { 5 }) }, Attributes = new Dictionary<string, object> { ["periodic"] = 0L }, Pool = new BufferPool(accelerator), InputNames = new[] { "size" }, ConstantValues = new Dictionary<string, float[]> { ["size"] = new[] { 5f } } };
         reg.Resolve("HannWindow")!.Execute(ctx);
         await accelerator.SynchronizeAsync();
         // Hann window: w[i] = 0.5 * (1 - cos(2*pi*i/(N-1)))
@@ -1501,7 +1501,7 @@ public abstract partial class MLTestBase
         using var sizeBuf = accelerator.Allocate1D(new float[] { 5f });
         using var outBuf = accelerator.Allocate1D<float>(5);
         var reg = new OperatorRegistry(accelerator);
-        var ctx = new OnnxOpContext { Inputs = new[] { new Tensor(sizeBuf.View, new[] { 1 }) }, Outputs = new[] { new Tensor(outBuf.View, new[] { 5 }) }, Attributes = new Dictionary<string, object>(), Pool = new BufferPool(accelerator), InputNames = new[] { "size" }, ConstantValues = new Dictionary<string, float[]> { ["size"] = new[] { 5f } } };
+        var ctx = new OnnxOpContext { Inputs = new[] { new Tensor(sizeBuf.View, new[] { 1 }) }, Outputs = new[] { new Tensor(outBuf.View, new[] { 5 }) }, Attributes = new Dictionary<string, object> { ["periodic"] = 0L }, Pool = new BufferPool(accelerator), InputNames = new[] { "size" }, ConstantValues = new Dictionary<string, float[]> { ["size"] = new[] { 5f } } };
         reg.Resolve("HammingWindow")!.Execute(ctx);
         await accelerator.SynchronizeAsync();
         var expected = new float[5];
@@ -1515,7 +1515,7 @@ public abstract partial class MLTestBase
         using var sizeBuf = accelerator.Allocate1D(new float[] { 5f });
         using var outBuf = accelerator.Allocate1D<float>(5);
         var reg = new OperatorRegistry(accelerator);
-        var ctx = new OnnxOpContext { Inputs = new[] { new Tensor(sizeBuf.View, new[] { 1 }) }, Outputs = new[] { new Tensor(outBuf.View, new[] { 5 }) }, Attributes = new Dictionary<string, object>(), Pool = new BufferPool(accelerator), InputNames = new[] { "size" }, ConstantValues = new Dictionary<string, float[]> { ["size"] = new[] { 5f } } };
+        var ctx = new OnnxOpContext { Inputs = new[] { new Tensor(sizeBuf.View, new[] { 1 }) }, Outputs = new[] { new Tensor(outBuf.View, new[] { 5 }) }, Attributes = new Dictionary<string, object> { ["periodic"] = 0L }, Pool = new BufferPool(accelerator), InputNames = new[] { "size" }, ConstantValues = new Dictionary<string, float[]> { ["size"] = new[] { 5f } } };
         reg.Resolve("BlackmanWindow")!.Execute(ctx);
         await accelerator.SynchronizeAsync();
         var expected = new float[5];
@@ -3454,9 +3454,9 @@ public abstract partial class MLTestBase
         reg.Resolve("ImageDecoder")!.Execute(ctx);
         await accelerator.SynchronizeAsync();
         var got = await outBuf.CopyToHostAsync<float>(0, 12);
-        // First pixel red ≈ (1,0,0)
-        if (MathF.Abs(got[0] - 1f) > 1e-3f || got[1] > 1e-3f || got[2] > 1e-3f)
-            throw new Exception($"ImageDecoder first pixel expected red, got ({got[0]},{got[1]},{got[2]})");
+        // red, green, blue, white: bytes, as ONNX has them
+        var want = new float[] { 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255 };
+        if (!got.AsSpan().SequenceEqual(want)) throw new Exception($"ImageDecoder gives {string.Join(" ", got)}");
         Console.WriteLine("[ImageDecoder] PNG→float RGB — PASS");
     });
 

@@ -28,6 +28,10 @@ public class OperatorRegistry : IDisposable
     public ArrayView1D<float, Stride1D.Dense> ParamsView(float[] data)
         => (_opParams ??= new Kernels.ContentParamBuffers<float>(_accelerator)).Get(data);
 
+    private Kernels.ContentParamBuffers<int>? _opTables;
+    /// <summary><see cref="ParamsView"/> for whole numbers.</summary>
+    internal ArrayView1D<int, Stride1D.Dense> IntParamsView(int[] data) => (_opTables ??= new Kernels.ContentParamBuffers<int>(_accelerator)).Get(data);
+
     /// <summary>
     /// Canonical, accelerator-free manifest of every ONNX op-type registered by
     /// <see cref="RegisterBuiltins"/>. Consumers that must answer "do we support this op?"
@@ -47,16 +51,16 @@ public class OperatorRegistry : IDisposable
     {
         "Abs", "Acos", "Acosh", "Add", "AddRMSNorm", "AffineGrid", "And", "ArgMax", "ArgMin",
         "Asin", "Asinh", "Atan", "Atanh", "AveragePool", "BatchNormalization", "Bernoulli", "BitShift",
-        "BitwiseAnd", "BitwiseNot", "BitwiseOr", "BitwiseXor", "BlackmanWindow", "Cast", "CastLike", "Ceil",
+        "Binarizer", "BitCast", "BitwiseAnd", "BitwiseNot", "BitwiseOr", "BitwiseXor", "BlackmanWindow", "Cast", "CastLike", "Ceil",
         "Celu", "CenterCropPad", "ChunkedAttention", "Clip", "Col2Im", "Compress", "Concat", "ConcatFromSequence", "Constant",
-        "ConstantOfShape", "Conv", "ConvInteger", "ConvTranspose", "Cos", "Cosh", "CumSum", "DFT",
+        "ConstantOfShape", "Conv", "ConvInteger", "ConvTranspose", "Cos", "Cosh", "CumProd", "CumSum", "DFT",
         "DeformConv", "DepthToSpace", "DequantizeLinear", "Det", "Div", "Dropout", "DynamicQuantizeLinear", "Einsum",
-        "Elu", "Equal", "Erf", "Exp", "Expand", "EyeLike", "Flatten", "Floor",
+        "Elu", "Equal", "Erf", "Exp", "Expand", "Expm1", "EyeLike", "Flatten", "Floor",
         "FusedAtan2", "FusedAttention", "FusedInstanceNorm", "FusedLinear", "FusedScaledMatMul", "GRU", "Gather", "GatherElements", "GatherND", "Gelu", "GeGLU", "Gemm",
         "GlobalAveragePool", "GlobalLpPool", "GlobalMaxPool", "Greater", "GreaterOrEqual", "GridSample", "GroupNormalization", "HammingWindow",
         "HannWindow", "HardSigmoid", "HardSwish", "Hardmax", "Identity", "If", "ImageDecoder", "InstanceNormalization",
         "IsInf", "IsNaN", "LRN", "LSTM", "LayerNormalization", "LeakyRelu", "Less", "LessOrEqual",
-        "Log", "LogSoftmax", "Loop", "LpNormalization", "LpPool", "MatMul", "MatMulInteger", "MatMulIntegerToFloat", "Max",
+        "Log", "Log1p", "LogCumSumExp", "LogSoftmax", "Loop", "LpNormalization", "LpPool", "MatMul", "MatMulInteger", "MatMulIntegerToFloat", "Max",
         "MaxPool", "MaxRoiPool", "MaxUnpool", "Mean", "MeanVarianceNormalization", "MelWeightMatrix", "Min", "Mish",
         "MoE", "Mod", "Mul", "Multinomial", "Neg", "NegativeLogLikelihoodLoss", "NonMaxSuppression", "NonZero", "Not",
         "OneHot", "Optional", "OptionalGetElement", "OptionalHasElement", "Or", "PRelu", "Pad", "Pow",
@@ -71,9 +75,18 @@ public class OperatorRegistry : IDisposable
         "SequenceAt", "SequenceConstruct", "SequenceEmpty", "SequenceErase", "SequenceInsert", "SequenceLength", "SequenceMap", "Shape",
         "Shrink", "SiLU", "Sigmoid", "Sign", "SimplifiedLayerNormalization", "Sin", "Sinh", "Size", "Slice",
         "Softmax", "SoftmaxCrossEntropyLoss", "Softplus", "Softsign", "SpaceToDepth", "Split", "SplitToSequence", "Sqrt", "SwiGLU",
-        "Squeeze", "StringConcat", "StringNormalizer", "StringSplit", "Sub", "Sum", "Tan", "Tanh",
+        "Squeeze", "StringConcat", "StringNormalizer", "StringSplit", "Sub", "Sum", "Swish", "Tan", "Tanh",
         "ThresholdedRelu", "Tile", "TopK", "Transpose", "Trilu", "Unique", "Unsqueeze", "Upsample",
         "Where", "Xor",
+        "Attention", "FlexAttention", "RotaryEmbedding", "LinearAttention", "CausalConvWithState", "TensorScatter", "GroupedMatMul", "Pack", "Unpack", "DequantizePacked", "Momentum", "Adagrad", "Adam",
+        "ArrayFeatureExtractor", "TreeEnsemble", "TfIdfVectorizer",
+        "SkipLayerNormalization", "SkipSimplifiedLayerNormalization", "BiasGelu", "FastGelu", "FusedConv", "FusedGemm", "DynamicQuantizeMatMul", "NhwcMaxPool",
+        "com.microsoft.Attention", "MultiHeadAttention", "MultiHeadLatentAttention", "DecoderMaskedMultiHeadAttention", "SparseAttention", "FastWalshHadamard", "AttnLSTM", "GatherPacked", "MatMulPacked", "MatMulFpQ4", "SkipAdd", "ComplexMul", "ComplexMulConj", "RelativePositionBias", "com.microsoft.SwiGLU", "GemmaRotaryEmbedding",
+        "GroupNorm", "SkipGroupNorm", "BiasSplitGelu", "BiasAdd", "BiasSoftmax", "NhwcConv", "Rfft", "Irfft", "GatedRelativePositionBias",
+        "FusedMatMulActivation", "GemmFastGelu", "NhwcFusedConv", "MulInteger", "ReduceSumInteger", "TorchEmbedding", "IsAllFinite", "MatMulNBitsMlp", "MatMulNBitsQkv", "RouterGateUpProj",
+        "BiasDropout", "BitmaskDropout", "BitmaskBiasDropout", "GroupQueryAttention", "com.microsoft.RotaryEmbedding", "QuickGelu", "FusedMatMul", "TransposeMatMul", "EmbedLayerNormalization", "MatMulNBits", "GatherBlockQuantized",
+        "Affine", "CDist", "CropAndResize", "MaxpoolWithMask", "UnfoldTensor", "NGramRepeatBlock", "WordConvEmbedding", "MRotaryEmbedding", "GatedRMSNorm", "BranchwiseRMSNorm", "EngramGate", "HyperConnectionPreMix", "HyperConnectionPostMix", "MoEGroupRouter", "MatMulBnb4", "ConvTransposeWithDynamicPads", "Inverse", "DynamicTimeWarping", "BifurcationDetector", "GatedAdd", "ScaledSiLU", "ExpandDims", "SampleOp", "LinearAttentionGate", "QuantizeDequantizeLinear", "QAttention", "QGemm", "QEmbedLayerNormalization", "MatMulInteger16", "DynamicQuantizeLSTM",
+        "com.microsoft.MoE", "QMoE", "com.microsoft.LinearAttention", "com.microsoft.GatedDeltaNet", "com.microsoft.CausalConvWithState", "VarlenCausalConvWithState",
     };
 
     // Kernel instances (shared across operators)
@@ -120,6 +133,8 @@ public class OperatorRegistry : IDisposable
     /// <summary>The LSTM recurrence as a GPU kernel - see <see cref="Kernels.RecurrentKernels"/>
     /// for why the host path it replaces was unusable in a browser.</summary>
     public RecurrentKernels Recurrent { get; }
+    /// <summary>RNN, GRU and LSTM with activation functions, limits and lengths of a model's own.</summary>
+    public RecurrentOptionKernels RecurrentOptions { get; }
     public ShortConvKernel ShortConv { get; }
     public GatedDeltaNetKernel GatedDeltaNetScan { get; }
     public GatedDeltaNetOps GatedDeltaNetOps { get; }
@@ -157,10 +172,40 @@ public class OperatorRegistry : IDisposable
     /// <summary>GPU scatter for ScatterElements / ScatterND (both were no-ops before it existed).</summary>
     public ScatterKernel Scatter { get; }
     public PadKernel Pad { get; }
+    /// <summary>Readings between the elements of pictures and volumes (GridSample, AffineGrid, RoiAlign).</summary>
+    public SamplingKernels Sampling { get; }
+    /// <summary>Fourier transforms and the sum of overlapping blocks (DFT, STFT, Col2Im).</summary>
+    public SignalKernels Signal { get; }
+    /// <summary>Attention with a mask over scores that are laid out (Attention, FlexAttention).</summary>
+    public MaskedAttentionKernels MaskedAttention { get; }
+    /// <summary>Rotary positions, linear attention, causal convolution, cache writes, products with a matrix a row.</summary>
+    public SequenceKernels Sequence { get; }
+    /// <summary>Codes of a few bits packed into bytes (Pack, Unpack).</summary>
+    public PackedCodeKernels PackedCode { get; }
+    /// <summary>Steps of Momentum, Adagrad and Adam.</summary>
+    public OptimizerKernels Optimizer { get; }
+    /// <summary>The weights of a few bits that the session keeps as they are in the file (MatMulNBits, GatherBlockQuantized); null if the model has none. The registry frees them.</summary>
+    public Graph.PackedWeights? PackedWeights { get; internal set; }
+    /// <summary>Weights of a few bits in blocks (MatMulNBits, GatherBlockQuantized), given as tensors.</summary>
+    public BlockWeightKernels BlockWeights { get; }
+    /// <summary>Kernels of the smaller operators of ONNX Runtime (domain com.microsoft).</summary>
+    public ContribKernels Contrib { get; }
+    /// <summary>Kernels for recurrent operators over many texts at once.</summary>
+    public StreamKernels Streams { get; }
+    /// <summary>Walsh-Hadamard transforms.</summary>
+    public FWHTKernel Hadamard { get; }
+    /// <summary>The mixtures of experts of ONNX Runtime.</summary>
+    public PackedExpertKernels PackedExperts { get; }
+    /// <summary>Decision trees.</summary>
+    public TreeKernels Trees { get; }
+    /// <summary>Changes the length of an axis by weighted sums along it (Resize).</summary>
+    public ResampleKernel Resample { get; }
     public ConvTranspose2DKernel ConvTranspose { get; }
 
     /// <summary>1-D transposed convolution - every neural vocoder upsamples with these.</summary>
     public Kernels.ConvTranspose1DKernel ConvTranspose1D { get; }
+    /// <summary>Transposed convolutions in three dimensions, in groups, dilated, or with different strides and paddings per dimension.</summary>
+    public Kernels.ConvTransposeNDKernel ConvTransposeND { get; }
     public Kernels.FusedDequantMatMul FusedDequant { get; }
     public Kernels.FusedDequantGather FusedDequantGather { get; }
     public Kernels.MoEKernels MoE { get; }
@@ -200,7 +245,7 @@ public class OperatorRegistry : IDisposable
         ElementWise = new ElementWiseKernels(accelerator);
         Conv2D = new Conv2DKernel(accelerator);
         Conv1D = new Conv1DKernel(accelerator);
-        Recurrent = new RecurrentKernels(accelerator);
+        Recurrent = new RecurrentKernels(accelerator); RecurrentOptions = new RecurrentOptionKernels(accelerator);
         ShortConv = new ShortConvKernel(accelerator);
         GatedDeltaNetScan = new GatedDeltaNetKernel(accelerator);
         GatedDeltaNetOps = new GatedDeltaNetOps(accelerator);
@@ -217,8 +262,11 @@ public class OperatorRegistry : IDisposable
         ConvGemm = new Kernels.Conv2DGemm(accelerator);
         Scatter = new ScatterKernel(accelerator);
         Pad = new PadKernel(accelerator);
+        Resample = new ResampleKernel(accelerator); Sampling = new SamplingKernels(accelerator); Signal = new SignalKernels(accelerator);
+        MaskedAttention = new MaskedAttentionKernels(accelerator); Sequence = new SequenceKernels(accelerator); PackedCode = new PackedCodeKernels(accelerator);
+        Optimizer = new OptimizerKernels(accelerator); Trees = new TreeKernels(accelerator); BlockWeights = new BlockWeightKernels(accelerator); Contrib = new ContribKernels(accelerator); PackedExperts = new PackedExpertKernels(accelerator); Hadamard = new FWHTKernel(accelerator); Streams = new StreamKernels(accelerator);
         ConvTranspose = new ConvTranspose2DKernel(accelerator);
-        ConvTranspose1D = new Kernels.ConvTranspose1DKernel(accelerator);
+        ConvTranspose1D = new Kernels.ConvTranspose1DKernel(accelerator); ConvTransposeND = new Kernels.ConvTransposeNDKernel(accelerator);
         FusedDequant = new Kernels.FusedDequantMatMul(accelerator);
         FusedDequantGather = new Kernels.FusedDequantGather(accelerator);
         MoE = new Kernels.MoEKernels(accelerator);
@@ -333,7 +381,7 @@ public class OperatorRegistry : IDisposable
         Register(new ReduceMinOperator(this));
         Register(new CastOperator(this));
         Register(new FloorOperator(this));
-        Register(new UpsampleOperator(this));
+        Register(new ResizeOperator(this, "Upsample"));
         Register(new ShapeOperator(this));
         Register(new SiLUOperator(this));
         Register(new SwiGLUOperator(this));
@@ -344,6 +392,8 @@ public class OperatorRegistry : IDisposable
         Register(new GatherElementsOperator(this));
         Register(new ModOperator(this));
         Register(new CumSumOperator(this));
+        Register(new CumProdOperator(this));
+        Register(new LogCumSumExpOperator(this));
         Register(new OneHotOperator(this));
         Register(new EqualOperator(this));
         Register(new GreaterOperator(this));
@@ -384,6 +434,10 @@ public class OperatorRegistry : IDisposable
 
         // Activations
         Register(new EluOperator(this));
+        Register(new SwishOperator(this));
+        Register(new Log1pOperator(this));
+        Register(new Expm1Operator(this));
+        Register(new BinarizerOperator(this));
         Register(new CeluOperator(this));
         Register(new SeluOperator(this));
         Register(new SoftplusOperator(this));
@@ -435,6 +489,7 @@ public class OperatorRegistry : IDisposable
 
         // Utility
         Register(new CastLikeOperator(this));
+        Register(new BitCastOperator(this));
         Register(new CompressOperator(this));
         Register(new EyeLikeOperator(this));
         Register(new LRNOperator(this));
@@ -468,6 +523,29 @@ public class OperatorRegistry : IDisposable
         Register(new GridSampleOperator(this)); Register(new Col2ImOperator(this));
         Register(new DeformConvOperator(this)); Register(new RoiAlignOperator(this));
         Register(new ConvIntegerOperator(this)); Register(new MatMulIntegerOperator(this)); Register(new MatMulIntegerToFloatOperator(this));
+        Register(new AffineOperator(this));
+        Register(new CDistOperator(this));
+        Register(new CropAndResizeOperator(this));
+        Register(new MaxpoolWithMaskOperator(this));
+        Register(new UnfoldTensorOperator(this));
+        Register(new NGramRepeatBlockOperator(this));
+        Register(new WordConvEmbeddingOperator(this));
+        Register(new MRotaryEmbeddingOperator(this));
+        Register(new GatedRMSNormOperator(this));
+        Register(new BranchwiseRMSNormOperator(this));
+        Register(new EngramGateOperator(this));
+        Register(new HyperConnectionPreMixOperator(this));
+        Register(new HyperConnectionPostMixOperator(this));
+        Register(new MoEGroupRouterOperator(this));
+        Register(new MatMulBnb4Operator(this));
+        Register(new ConvTransposeWithDynamicPadsOperator(this));
+        Register(new InverseOperator(this));
+        Register(new DynamicTimeWarpingOperator(this));
+        Register(new BifurcationDetectorOperator(this));
+        Register(new ContribMoEOperator(this)); Register(new QMoEOperator(this)); Register(new ContribLinearAttentionOperator(this));
+        Register(new ContribGatedDeltaNetOperator(this));
+        Register(new ContribCausalConvWithStateOperator(this));
+        Register(new VarlenCausalConvWithStateOperator(this));
         foreach (string op in Graph.QuantizedLowering.OpTypes) Register(new LoweredOperator(op));
         Register(new DFTOperatorImpl(this)); Register(new STFTOperatorImpl(this));
         Register(new MelWeightMatrixOperatorImpl(this));
@@ -481,7 +559,21 @@ public class OperatorRegistry : IDisposable
         Register(new StringConcatOperator(this)); Register(new StringNormalizerOperator(this));
         Register(new StringSplitOperator(this));
         Register(new IfOperator(this)); Register(new LoopOperator(this)); Register(new ScanOperator(this));
-        Register(new RNNOperatorImpl(this)); Register(new LSTMOperatorImpl(this)); Register(new GRUOperatorImpl(this));
+        Register(new RNNOperatorImpl(this)); Register(new LSTMOperatorImpl(this)); Register(new GRUOperatorImpl(this)); Register(new AttnLSTMOperator(this)); Register(new GatherPackedOperator(this)); Register(new MatMulPackedOperator(this)); Register(new MatMulFpQ4Operator(this));
+        Register(new SkipAddOperator(this)); Register(new ComplexProductOperator(this, false)); Register(new ComplexProductOperator(this, true)); Register(new RelativePositionBiasOperator(this)); Register(new ContribSwiGLUOperator(this)); Register(new GemmaRotaryOperator(this));
+
+        // Language models (opset 23 and later), packed codes, training steps, ai.onnx.ml
+        Register(new OnnxAttentionOperator(this)); Register(new FlexAttentionOperator(this)); Register(new RotaryEmbeddingOperator(this)); Register(new LinearAttentionOperator(this));
+        Register(new CausalConvWithStateOperator(this)); Register(new TensorScatterOperator(this)); Register(new GroupedMatMulOperator(this));
+        Register(new PackOperator(this)); Register(new UnpackOperator(this)); Register(new DequantizePackedOperator(this));
+        Register(new MomentumOperator(this)); Register(new AdagradOperator(this)); Register(new AdamOperator(this));
+        Register(new ArrayFeatureExtractorOperator(this)); Register(new TreeEnsembleOperator(this)); Register(new TfIdfVectorizerOperator(this));
+
+        // ONNX Runtime's own (com.microsoft); those that are several ONNX operators in one are rewritten before a graph runs
+        foreach (string op in Graph.ContribLowering.OpTypes) Register(new LoweredOperator(op));
+        Register(new ContribAttentionOperator(this)); Register(new MultiHeadAttentionOperator(this)); Register(new GroupQueryAttentionOperator(this)); Register(new MultiHeadLatentAttentionOperator(this)); Register(new DecoderMaskedMultiHeadAttentionOperator(this)); Register(new SparseAttentionOperator(this)); Register(new FastWalshHadamardOperator(this)); Register(new ContribRotaryEmbeddingOperator(this));
+        Register(new QuickGeluOperator(this)); Register(new FusedMatMulOperator(this)); Register(new FusedMatMulOperator(this, "TransposeMatMul")); Register(new EmbedLayerNormalizationOperator(this));
+        Register(new MatMulNBitsOperator(this)); Register(new GatherBlockQuantizedOperator(this));
 
         // Fused operators (created by GraphOptimizer)
         Register(new FusedLinearOperator(this));
@@ -611,6 +703,7 @@ public class OperatorRegistry : IDisposable
         // Disposing the shared Accelerator destroys the GPU device and causes
         // "obj null or undefined" on WebGPU for all subsequent operations.
         try { _opParams?.Dispose(); _opParams = null; } catch { }
+        try { _opTables?.Dispose(); _opTables = null; } catch { }
         try { ConvGemm.Dispose(); } catch { }
         try { (MatMul as IDisposable)?.Dispose(); } catch { }
         try { (LayerNorm as IDisposable)?.Dispose(); } catch { }
@@ -619,6 +712,8 @@ public class OperatorRegistry : IDisposable
         try { (Conv2D as IDisposable)?.Dispose(); } catch { }
         try { (Conv1D as IDisposable)?.Dispose(); } catch { }
         try { (ConvTranspose1D as IDisposable)?.Dispose(); } catch { }
+        try { ConvTransposeND.Dispose(); } catch { }
+        try { Sampling.Dispose(); } catch { }
         try { (ShortConv as IDisposable)?.Dispose(); } catch { }
         try { (GatedDeltaNetScan as IDisposable)?.Dispose(); } catch { }
         try { (GatedDeltaNetOps as IDisposable)?.Dispose(); } catch { }
@@ -630,6 +725,9 @@ public class OperatorRegistry : IDisposable
         try { (Gather as IDisposable)?.Dispose(); } catch { }
         try { (Scatter as IDisposable)?.Dispose(); } catch { }
         try { (Pad as IDisposable)?.Dispose(); } catch { }
+        try { Resample.Dispose(); } catch { }
+        try { Signal.Dispose(); } catch { }
+        try { MaskedAttention.Dispose(); Sequence.Dispose(); PackedCode.Dispose(); Optimizer.Dispose(); Trees.Dispose(); BlockWeights.Dispose(); Hadamard.Dispose(); PackedWeights?.Dispose(); } catch { }
         try { (ConvTranspose as IDisposable)?.Dispose(); } catch { }
         try { (FusedDequant as IDisposable)?.Dispose(); } catch { }
         try { (FusedDequantGather as IDisposable)?.Dispose(); } catch { }
