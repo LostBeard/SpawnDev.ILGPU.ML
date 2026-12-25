@@ -21,7 +21,11 @@ var many = await pipe.RunManyAsync(new Flux2Request { Prompt = "..." }, new[] { 
 
 `KeepTransformerResident = true` keeps the 2.4 GB transformer on the device between runs and the last prompt's embeddings are always kept, so redrawing the same prompt costs only its steps (about 8 s in a browser instead of 75 s); `ReleaseResident()` frees it.
 
-The three big models are never on the GPU together: each is streamed in, run and disposed (`Flux2Weights`), so the peak is the largest stage, about 2.6 GB of weights plus activations.
+The three big models are never on the GPU together: each is streamed in, run and disposed (`Flux2Weights`), so the peak is the largest stage, about 2.6 GB of weights plus activations. With `KeepTransformerResident` a new
+prompt's text encoder is loaded beside the kept transformer (4.4 GB of weights); the decoder's feature maps of the last picture, 3.2 GB at 512 px, are given back first.
+
+`Flux2Request.Cancel` stops a run with an `OperationCanceledException`: inside a weight load or its download, before each stage and denoise step, between the tiles of a large picture and between pictures. The device then
+holds what a finished run leaves there. `ImageGenerationRequest.Cancel` does the same for all engines of `ImageGenerator`.
 
 ## 4-bit weights
 

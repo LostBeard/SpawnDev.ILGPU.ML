@@ -619,21 +619,26 @@ public static class GGUFParser
         return v;
     }
 
+    // Lists come out as object[]: a box for each value would take 24 bytes, for a byte as well. Small values share theirs.
+    private static readonly object[] UInt8s = Enumerable.Range(0, 256).Select(i => (object)(byte)i).ToArray(), Int8s = Enumerable.Range(0, 256).Select(i => (object)(sbyte)(byte)i).ToArray(), Int32s = Enumerable.Range(0, 256).Select(i => (object)i).ToArray();
+    private static readonly object True = true, False = false;
+    private static readonly object?[] UInt16s = new object?[1 << 16], Int16s = new object?[1 << 16];        // made when they come up
+
     private static object ReadValue(byte[] data, ref int pos, GGUFValueType type, int depth = 0)
     {
         return type switch
         {
-            GGUFValueType.UInt8 => (object)data[pos++],
-            GGUFValueType.Int8 => (object)(sbyte)data[pos++],
-            GGUFValueType.UInt16 => ReadUInt16(data, ref pos),
-            GGUFValueType.Int16 => (short)ReadUInt16(data, ref pos),
+            GGUFValueType.UInt8 => UInt8s[data[pos++]],
+            GGUFValueType.Int8 => Int8s[data[pos++]],
+            GGUFValueType.UInt16 => ReadUInt16(data, ref pos) is var u ? UInt16s[u] ??= u : null!,
+            GGUFValueType.Int16 => ReadUInt16(data, ref pos) is var n ? Int16s[n] ??= (short)n : null!,
             GGUFValueType.UInt32 => ReadUInt32(data, ref pos),
-            GGUFValueType.Int32 => (int)ReadUInt32(data, ref pos),
+            GGUFValueType.Int32 => (int)ReadUInt32(data, ref pos) is var i && i is >= 0 and < 256 ? Int32s[i] : i,
             GGUFValueType.UInt64 => ReadUInt64(data, ref pos),
             GGUFValueType.Int64 => (long)ReadUInt64(data, ref pos),
             GGUFValueType.Float32 => ReadFloat32(data, ref pos),
             GGUFValueType.Float64 => ReadFloat64(data, ref pos),
-            GGUFValueType.Bool => ReadBool(data, ref pos),
+            GGUFValueType.Bool => ReadBool(data, ref pos) ? True : False,
             GGUFValueType.String => ReadString(data, ref pos),
             GGUFValueType.Array => ReadArray(data, ref pos, depth),
             _ => throw new NotSupportedException($"Unknown GGUF value type: {type}")

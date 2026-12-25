@@ -27,4 +27,13 @@ public static class AcceleratorExtensions
     {
         await SpawnDev.ILGPU.SpawnDevContextExtensions.SynchronizeAsync(accelerator);
     }
+
+    /// <summary>
+    /// For a catch block, before it frees what queued work may still use: waits for the device like <see cref="SynchronizeAsync"/>, but never throws. A wait that fails too (the device was lost, or the queued work is what failed)
+    /// took the place of the error being handled, and what the block was about to free stayed on the device.
+    /// </summary>
+    internal static async Task SettleAsync(this Accelerator accelerator)
+    {
+        try { await accelerator.SynchronizeAsync().ConfigureAwait(false); } catch { }
+    }
 }

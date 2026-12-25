@@ -524,7 +524,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         // Load weights
         onProgress?.Invoke("weights", 0);
         var weightLoader = new WeightLoader(accelerator, http);
-        await weightLoader.LoadAsync(basePath, onProgress);
+        try { await weightLoader.LoadAsync(basePath, onProgress); } catch { weightLoader.Dispose(); throw; }
         onProgress?.Invoke("weights", 100);
 
         // Wasm/WebGL stage weights through the HOST, because a GPU->GPU SubView copy hits Wasm OOB and
@@ -557,7 +557,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
             int maxSmallElems = 0;
             foreach (var (name, shape) in modelGraph.Initializers)
             {
-                int elems = shape.Aggregate(1, (a, b) => a * b);
+                int elems = TensorHelpers.ElementCount(shape);
                 if (elems > 0 && elems <= 64 && weightLoader.TryGetView(name) != null)
                     maxSmallElems = Math.Max(maxSmallElems, elems);
             }
@@ -567,7 +567,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                 using var readBuf = accelerator.Allocate1D<float>(maxSmallElems);
                 foreach (var (name, shape) in modelGraph.Initializers)
                 {
-                    int elems = shape.Aggregate(1, (a, b) => a * b);
+                    int elems = TensorHelpers.ElementCount(shape);
                     if (elems > 0 && elems <= 64)
                     {
                         var view = weightLoader.TryGetView(name);
@@ -692,8 +692,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         }
         catch
         {
-            try { poolOnFailure?.Dispose(); } catch { /* the build's own failure is the one to report */ }
-            try { registry.Dispose(); } catch { }
+            await FreeFailedLoadAsync(accelerator, registry, new IDisposable?[] { poolOnFailure, weightLoader });
             throw;
         }
     }
@@ -720,7 +719,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         {
             foreach (var (name, shape) in graph.Initializers)
             {
-                int elems = shape.Aggregate(1, (a, b) => a * b);
+                int elems = TensorHelpers.ElementCount(shape);
                 if (elems > 0 && elems <= 64 && weights.TryGetValue(name, out var tensor))
                 {
                     var hostBuf = new float[elems];
@@ -783,7 +782,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         if (jsStream != null)
         {
             onProgress?.Invoke("download", 100);
-            await using (jsStream) return await CreateFromStreamAsync(accelerator, jsStream, onProgress, inputShapes, enableOptimization);
+            return await FromOwnSourceAsync(jsStream, s => CreateFromStreamAsync(accelerator, s, onProgress, inputShapes, enableOptimization)).ConfigureAwait(false);
         }
         var bytes = await DownloadBytesChunkedAsync(http, modelUrl, onProgress);
         onProgress?.Invoke("download", 100);
@@ -1152,7 +1151,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         var hubStream = await hub.OpenStreamAsync(repoId, filename, revision).ConfigureAwait(false);
         if (hubStream != null)
         {
-            await using (hubStream)
+            bool keepHubStream = false;
+            try
             {
                 var streamFormat = await DetectModelFormatAsync(hubStream, CancellationToken.None).ConfigureAwait(false);
                 if (streamFormat == ModelFormat.ONNX)
@@ -1186,10 +1186,13 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                 {
                     hubStream.Position = 0;
                     onProgress?.Invoke("download", 100);
-                    return await CreateFromStreamAsync(accelerator, hubStream, onProgress, inputShapes)
+                    var fromHub = await CreateFromStreamAsync(accelerator, hubStream, onProgress, inputShapes)
                         .ConfigureAwait(false);
+                    keepHubStream = fromHub.KeepSource(hubStream);
+                    return fromHub;
                 }
             }
+            finally { if (!keepHubStream) await hubStream.DisposeAsync().ConfigureAwait(false); }
         }
 
         onProgress?.Invoke("download", 0);
@@ -1252,7 +1255,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         if (jsStream != null)
         {
             onProgress?.Invoke("download", 100);
-            await using (jsStream) return await CreateFromStreamAsync(accelerator, jsStream, onProgress);
+            return await FromOwnSourceAsync(jsStream, s => CreateFromStreamAsync(accelerator, s, onProgress)).ConfigureAwait(false);
         }
         var onnxBytes = await DownloadBytesChunkedAsync(http, onnxUrl, onProgress);
         onProgress?.Invoke("download", 100);
@@ -1388,7 +1391,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         var constantFloatValues = new Dictionary<string, float[]>();
         foreach (var (name, shape) in graph.Initializers)
         {
-            int elems = shape.Aggregate(1, (a, b) => a * b);
+            int elems = TensorHelpers.ElementCount(shape);
             if (elems > 0 && elems <= 64 && cpuSmallWeights.TryGetValue(name, out var data))
             {
                 constantFloatValues[name] = data;
@@ -1558,7 +1561,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         var constantFloatValues = new Dictionary<string, float[]>();
         foreach (var (name, shape) in graph.Initializers)
         {
-            int elems = shape.Aggregate(1, (a, b) => a * b);
+            int elems = TensorHelpers.ElementCount(shape);
             if (elems > 0 && elems <= 64 && cpuSmallWeights.TryGetValue(name, out var data))
             {
                 constantFloatValues[name] = data;
@@ -1709,6 +1712,16 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         return await CreateFromOnnxStreamCoreAsync(accelerator, stream, onProgress, inputShapes, enableOptimization, streamThreshold, externalDataStream, ct, prepareGraph, weightStorage).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Frees what a load that failed or was stopped had built. Conversions and transposes of the weights loaded so far may still be queued: they run first, so the memory is free when the caller gets the error
+    /// (a buffer freed under queued work is legal on every backend since SpawnDev.ILGPU 5.4.35, but it goes only when that work is done).
+    /// </summary>
+    private static async Task FreeFailedLoadAsync(Accelerator accelerator, OperatorRegistry registry, params IEnumerable<IDisposable?>[] built)
+    {
+        await accelerator.SettleAsync().ConfigureAwait(false);
+        foreach (var d in built.SelectMany(b => b).Append(registry.Pictures).Append(registry)) try { d?.Dispose(); } catch { }
+    }
+
     private static async Task<InferenceSession> CreateFromOnnxStreamCoreAsync(
         Accelerator accelerator, Stream stream,
         Action<string, int>? onProgress,
@@ -1767,7 +1780,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         var constantFloatValues = new Dictionary<string, float[]>();
         foreach (var (name, shape) in graph.Initializers)
         {
-            int elems = shape.Aggregate(1, (a, b) => a * b);
+            int elems = TensorHelpers.ElementCount(shape);
             if (elems > 0 && elems <= 64 && cpuSmallWeights.TryGetValue(name, out var data))
             {
                 constantFloatValues[name] = data;
@@ -2069,8 +2082,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         }
         catch
         {
-            try { poolOnFailure?.Dispose(); } catch { /* the build's own failure is the one to report */ }
-            try { registry.Dispose(); } catch { }
+            await FreeFailedLoadAsync(accelerator, registry, new IDisposable?[] { poolOnFailure });
             throw;
         }
     }
@@ -2232,7 +2244,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         if (jsStream != null)
         {
             onProgress?.Invoke("download", 100);
-            await using (jsStream) return await CreateFromStreamAsync(accelerator, jsStream, onProgress);
+            return await FromOwnSourceAsync(jsStream, s => CreateFromStreamAsync(accelerator, s, onProgress)).ConfigureAwait(false);
         }
         var tfliteBytes = await DownloadBytesChunkedAsync(http, tfliteUrl, onProgress);
         onProgress?.Invoke("download", 100);
@@ -2293,7 +2305,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         var constantFloatValues = new Dictionary<string, float[]>();
         foreach (var (name, shape) in graph.Initializers)
         {
-            int elems = shape.Aggregate(1, (a, b) => a * b);
+            int elems = TensorHelpers.ElementCount(shape);
             if (elems > 0 && elems <= 64 && cpuWeightsAll.TryGetValue(name, out var data))
             {
                 constantFloatValues[name] = data;
@@ -2346,6 +2358,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         }
         catch
         {
+            try { if (poolOnFailure != null) await poolOnFailure.FlushPendingFp16ConvertsAsync(); } catch { }      // not FreeFailedLoadAsync: without a stream nothing here may wait
             try { poolOnFailure?.Dispose(); } catch { /* the build's own failure is the one to report */ }
             try { registry.Dispose(); } catch { }
             throw;
@@ -2367,7 +2380,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         if (jsStream != null)
         {
             onProgress?.Invoke("download", 100);
-            await using (jsStream) return await CreateFromStreamAsync(accelerator, jsStream, onProgress);
+            return await FromOwnSourceAsync(jsStream, s => CreateFromStreamAsync(accelerator, s, onProgress)).ConfigureAwait(false);
         }
         var ggufBytes = await DownloadBytesChunkedAsync(http, ggufUrl, onProgress);
         onProgress?.Invoke("download", 100);
@@ -2395,10 +2408,11 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     /// fits its free memory, otherwise a pool in what is left (desktop CUDA and AMD OpenCL report free memory; elsewhere only with
     /// <see cref="Accelerator.DeviceMemoryBudgetBytes"/>). A size = a pool of that size. 0 = always all on the device. With a pool every expert also stays in
     /// host memory, and the ones a token needs are uploaded when they are missing. The output is the same either way.</param>
+    /// <param name="lastPositionLogits">True: one row of logits, the last position's; false: every position's. Null = <see cref="GGUF.GGUFGraphBuilder.EnableLastPositionLogits"/>.</param>
     public static InferenceSession CreateFromGGUF(
         Accelerator accelerator, byte[] ggufBytes,
         Action<string, int>? onProgress, bool acceptInputsEmbeds,
-        Action<ModelGraph, Dictionary<string, float[]>>? graphTransform, long? expertCacheBytes = null)
+        Action<ModelGraph, Dictionary<string, float[]>>? graphTransform, long? expertCacheBytes = null, bool? lastPositionLogits = null)
     {
         // Parse GGUF
         onProgress?.Invoke("parse", 0);
@@ -2409,7 +2423,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 
         // Build transformer graph from architecture metadata
         onProgress?.Invoke("build_graph", 0);
-        var (graph, cpuWeightsAll, quantizedWeightsTyped, transposeOnUpload, lowPWeightsTyped) = GGUF.GGUFGraphBuilder.BuildGraph(ggufModel, acceptInputsEmbeds);
+        var (graph, cpuWeightsAll, quantizedWeightsTyped, transposeOnUpload, lowPWeightsTyped) = GGUF.GGUFGraphBuilder.BuildGraph(ggufModel, acceptInputsEmbeds, lastPositionLogits);
         graphTransform?.Invoke(graph, cpuWeightsAll);
         onProgress?.Invoke("build_graph", 100);
 
@@ -2418,7 +2432,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         var constantFloatValues = new Dictionary<string, float[]>();
         foreach (var (name, shape) in graph.Initializers)
         {
-            int elems = shape.Aggregate(1, (a, b) => a * b);
+            int elems = TensorHelpers.ElementCount(shape);
             if (elems > 0 && elems <= 64 && cpuWeightsAll.TryGetValue(name, out var data))
             {
                 constantFloatValues[name] = data;
@@ -2442,6 +2456,13 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         // ("ilgpuWebGPUPlan.submitBatch: upload target ... is not held"). Disposed, each buffer submits its pending work first.
         BufferPool? poolOnFailure = null;
         Kernels.ExpertStore? experts = null;
+        // declared out here: a load that ends early frees them too (they are not the pool's: gigabytes of a model stayed on the device until a garbage collection)
+        var quantizedBuffers = new List<MemoryBuffer1D<byte, Stride1D.Dense>>(); // keep alive
+        // Transpose-on-upload temps that must outlive this sync entry point on browser
+        // backends (Synchronize() only flushes there) — owned by the session.
+        var transposeTemps = new List<IDisposable>();
+        // Native BF16/F16 linear-weight transposed buffers (FromLowP-backed) — owned by the session.
+        var lowPBuffers = new List<IDisposable>();
         try
         {
         var compiled = new GraphCompiler(registry) { EnableOptimization = true }.Compile(graph);
@@ -2454,12 +2475,6 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         var gpuWeights = new Dictionary<string, Tensor>();
         var gpuQuantizedWeights = new Dictionary<string, ArrayView1D<byte, Stride1D.Dense>>();
         var quantizedTypes = new Dictionary<string, GGUF.GGMLType>();
-        var quantizedBuffers = new List<MemoryBuffer1D<byte, Stride1D.Dense>>(); // keep alive
-        // Transpose-on-upload temps that must outlive this sync entry point on browser
-        // backends (Synchronize() only flushes there) — owned by the session.
-        var transposeTemps = new List<IDisposable>();
-        // Native BF16/F16 linear-weight transposed buffers (FromLowP-backed) — owned by the session.
-        var lowPBuffers = new List<IDisposable>();
         // Tied-embed aliases share one byte[]; dedupe by reference so the compressed
         // table is uploaded ONCE and serves both Gather and the LM-head MatMul.
         var uploadedQuant = new Dictionary<byte[], ArrayView1D<byte, Stride1D.Dense>>(
@@ -2577,6 +2592,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         catch
         {
             try { poolOnFailure?.Dispose(); } catch { /* the build's own failure is the one to report */ }
+            foreach (var built in quantizedBuffers.Cast<IDisposable>().Concat(transposeTemps).Concat(lowPBuffers)) try { built.Dispose(); } catch { }
             try { experts?.Dispose(); } catch { }
             try { registry.Dispose(); } catch { }
             throw;
@@ -2597,16 +2613,27 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         bool withMtp = false, bool withPictures = false)
     {
         _ = ShaderCacheStore.WarmOnceAsync(accelerator);   // starts the stored shaders' import while the model parses; the first run awaits it before its kernels load (browser WebGPU; awaiting it here put its OPFS read ahead of the parse: ~72 ms of a return visit's create, Bones 2026-11-26)
-        var source = GGUF.GGUFSplitStream.OpenFile(ggufPath);
+        return await FromOwnSourceAsync(GGUF.GGUFSplitStream.OpenFile(ggufPath), source => CreateFromGGUFStreamAsync(accelerator, source, onProgress, ct, acceptInputsEmbeds, graphTransform: graphTransform, expertCacheBytes: expertCacheBytes, lastPositionLogits: lastPositionLogits, contextTokens: contextTokens, kvPrecision: kvPrecision, withMtp: withMtp, withPictures: withPictures)).ConfigureAwait(false);
+    }
+
+    /// <summary>The session of a file opened for it: closed when the load is done, or with the session when the model reads it while it runs (<see cref="ReadsGgufSource"/>).</summary>
+    internal static async Task<InferenceSession> FromOwnSourceAsync(Stream source, Func<Stream, Task<InferenceSession>> load)
+    {
         bool keep = false;
         try
         {
-            var session = await CreateFromGGUFStreamAsync(accelerator, source, onProgress, ct, acceptInputsEmbeds, graphTransform: graphTransform, expertCacheBytes: expertCacheBytes, lastPositionLogits: lastPositionLogits, contextTokens: contextTokens, kvPrecision: kvPrecision, withMtp: withMtp, withPictures: withPictures).ConfigureAwait(false);
-            keep = session.ReadsGgufSource;
-            if (keep) (session._ownedBuffers ??= new()).Add(source);
+            var session = await load(source).ConfigureAwait(false);
+            keep = session.KeepSource(source);
             return session;
         }
         finally { if (!keep) await source.DisposeAsync().ConfigureAwait(false); }
+    }
+
+    /// <summary>Takes the file it was loaded from over, if it needs it any longer; false: the caller closes it.</summary>
+    private bool KeepSource(Stream source)
+    {
+        if (ReadsGgufSource) (_ownedBuffers ??= new()).Add(source);
+        return ReadsGgufSource;
     }
 
     /// <summary>True when the model reads its GGUF source during inference, not only while loading (Qwen4 gathers 16 rows of an 11.5 GB
@@ -2689,7 +2716,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         var constantFloatValues = new Dictionary<string, float[]>();
         foreach (var (name, shape) in graph.Initializers)
         {
-            int elems = shape.Aggregate(1, (a, b) => a * b);
+            int elems = TensorHelpers.ElementCount(shape);
             if (elems > 0 && elems <= 64 && cpuWeightsAll.TryGetValue(name, out var data))
             {
                 constantFloatValues[name] = data;
@@ -2716,6 +2743,10 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         // ("ilgpuWebGPUPlan.submitBatch: upload target ... is not held"). Disposed, each buffer submits its pending work first.
         BufferPool? poolOnFailure = null;
         Kernels.ExpertStore? experts = null;
+        // declared out here: a load that ends early frees them too (they are not the pool's: gigabytes of a model stayed on the device until a garbage collection)
+        var quantizedBuffers = new List<MemoryBuffer1D<byte, Stride1D.Dense>>();
+        // Native BF16/F16 linear-weight transposed buffers (FromLowP-backed) — owned by the session.
+        var lowPBuffers = new List<IDisposable>();
         try
         {
         var compiled = new GraphCompiler(registry) { EnableOptimization = true }.Compile(graph);
@@ -2727,9 +2758,6 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         var gpuWeights = new Dictionary<string, Tensor>();
         var gpuQuantizedWeights = new Dictionary<string, ArrayView1D<byte, Stride1D.Dense>>();
         var quantizedTypes = new Dictionary<string, GGUF.GGMLType>();
-        var quantizedBuffers = new List<MemoryBuffer1D<byte, Stride1D.Dense>>();
-        // Native BF16/F16 linear-weight transposed buffers (FromLowP-backed) — owned by the session.
-        var lowPBuffers = new List<IDisposable>();
         // Dedup tied-embed aliases: stream-offset key (boxed long compares by value) for streamed tensors,
         // byte[] reference for any in-memory ones — one Dictionary<object,...> handles both.
         var uploadedQuant = new Dictionary<object, ArrayView1D<byte, Stride1D.Dense>>();
@@ -2766,7 +2794,9 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         if (expertCacheBytes == null) await DeviceRoom.LimitAsync(accelerator, Kernels.ExpertStore.NeedOf(accelerator, loadedGraph, ggufModel, contextTokens, kvPrecision, besides), ct).ConfigureAwait(false);      // in a browser: how much is there?
         experts = Kernels.ExpertStore.ForModel(accelerator, loadedGraph, ggufModel, quantizedWeightsTyped, expertCacheBytes, contextTokens, kvPrecision, besides);
 
-        foreach (var (name, data) in cpuWeightsAll)
+        // in the order of the file: read over HTTP in the browser, a step back asks again for what was on its way (Qwen2.5 0.5B, 676 MB, took 2.9 GB in the graph's order)
+        long Place(string name) => quantizedWeightsTyped.TryGetValue(name, out var q) ? q.StreamOffset : lowPWeightsTyped.TryGetValue(name, out var l) ? l.StreamOffset : -1;
+        foreach (var (name, data) in cpuWeightsAll.OrderBy(w => Place(w.Key)))
         {
             long _wlT0 = System.Diagnostics.Stopwatch.GetTimestamp();
             if (!loadedGraph.Initializers.TryGetValue(name, out var shape)) continue;
@@ -2929,9 +2959,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         }
         catch
         {
-            try { poolOnFailure?.Dispose(); } catch { /* the build's own failure is the one to report */ }
-            try { experts?.Dispose(); } catch { }
-            try { registry.Dispose(); } catch { }
+            await FreeFailedLoadAsync(accelerator, registry, quantizedBuffers, lowPBuffers, new IDisposable?[] { poolOnFailure, experts });
             throw;
         }
     }
@@ -2985,8 +3013,11 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         string? configJson = null)
     {
         onProgress?.Invoke("parse", 0);
-        var stFile = SafeTensors.SafeTensorsParser.Parse(safeTensorsBytes);
+        return CreateFromSafeTensorsFile(accelerator, SafeTensors.SafeTensorsParser.Parse(safeTensorsBytes), onProgress, configJson);
+    }
 
+    private static InferenceSession CreateFromSafeTensorsFile(Accelerator accelerator, SafeTensors.SafeTensorsFile stFile, Action<string, int>? onProgress, string? configJson)
+    {
         // Parse config if provided, or create default
         var config = configJson != null
             ? Hub.HFModelConfig.Parse(configJson)
@@ -3092,9 +3123,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     // ═══════════════════════════════════════════════════════════
 
     /// <summary>
-    /// Create from PyTorch checkpoint (.pt/.pth).
-    /// Parses ZIP archive, extracts pickle metadata, loads tensor data.
-    /// Requires config.json for graph construction (same as SafeTensors).
+    /// Create from a PyTorch checkpoint (.pt, .pth, .bin), in the format of today or the one before PyTorch 1.6. No Python runs: the file's list of tensors is read, and its weights go the way of a SafeTensors file.
+    /// Like there, the graph is built from config.json (given, or inside the archive); without one the architecture is inferred from the names of the tensors.
     /// </summary>
     public static InferenceSession CreateFromPyTorch(
         Accelerator accelerator, byte[] ptBytes,
@@ -3103,105 +3133,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     {
         onProgress?.Invoke("parse", 0);
         var checkpoint = PyTorch.PyTorchLoader.Parse(ptBytes);
-
-        // Try to read config.json from the ZIP if present
-        if (configJson == null && checkpoint.ConfigJson != null)
-            configJson = checkpoint.ConfigJson;
-
-        // Parse pickle for tensor metadata
-        var tensorMetas = new List<PyTorch.PickleReader.TensorMeta>();
-        if (checkpoint.PickleData != null)
-            tensorMetas = PyTorch.PickleReader.ReadTensors(checkpoint.PickleData);
-
-        // Build a SafeTensorsFile-compatible wrapper for the graph builder
-        var config = configJson != null
-            ? Hub.HFModelConfig.Parse(configJson)
-            : new Hub.HFModelConfig { ModelType = "llama", NumHiddenLayers = 1, HiddenSize = 768, NumAttentionHeads = 12 };
-
-        // For now, PyTorch models need to be exported to SafeTensors or ONNX for full support.
-        // This provides basic weight extraction and model loading.
-        onProgress?.Invoke("compile", 0);
-        var registry = new Operators.OperatorRegistry(accelerator);
-        var graph = new Graph.ModelGraph { Name = $"PyTorch ({config.ModelType})" };
-        graph.Inputs.Add(new Graph.GraphValueInfo { Name = "input_ids", Shape = new[] { 1, -1 } });
-        graph.Outputs.Add(new Graph.GraphValueInfo { Name = "logits", Shape = new[] { 1, -1, config.VocabSize } });
-
-        var compiler = new Graph.GraphCompiler(registry);
-        var compiled = compiler.Compile(graph);
-        var pool = new Tensors.BufferPool(accelerator);
-        var weights = new Dictionary<string, Tensors.Tensor>();
-
-        // Load tensor data from ZIP data files. Tensors may share a storage, and each of them gets a copy
-        long given = 0, stored = checkpoint.DataFiles.Values.Sum(f => (long)f.Length);
-        foreach (var meta in tensorMetas)
-        {
-            if (checkpoint.DataFiles.TryGetValue(meta.StorageKey, out var rawData))
-            {
-                // Convert raw bytes to float32 based on dtype
-                float[]? floats = meta.DType switch
-                {
-                    "torch.FloatStorage" or "float32" => ConvertBytesToFloat32(rawData, meta.Offset, meta.Shape),
-                    "torch.HalfStorage" or "float16" => ConvertHalfToFloat32(rawData, meta.Offset, meta.Shape),
-                    "torch.BFloat16Storage" or "bfloat16" => ConvertBFloat16ToFloat32(rawData, meta.Offset, meta.Shape),
-                    _ => null
-                };
-                if (floats != null)
-                {
-                    if ((given += floats.Length * 4L) > 4 * stored) throw new InvalidDataException("PyTorch: the tensors are the same bytes over and over");
-                    var shape = meta.Shape.Select(s => (int)s).ToArray();
-                    weights[meta.Name] = pool.AllocatePermanent(floats, shape, meta.Name);
-                }
-            }
-        }
-
-        var executor = new Graph.GraphExecutor(accelerator, compiled, weights, new Dictionary<string, float[]>(), registry: registry);
-        onProgress?.Invoke("ready", 100);
-        return new InferenceSession(accelerator, registry, compiled, executor, pool, weights) { ModelName = graph.Name };
-    }
-
-    /// <summary>How many values a PyTorch tensor has (0: a side is 0). Refused when its storage has not that many from its offset on.</summary>
-    internal static int CountInStorage(byte[] data, long offset, long[] shape, int size)
-    {
-        long most = data.Length / size, count = 1;
-        foreach (long d in shape) { if (d <= 0) return 0; count = d > most ? most + 1 : Math.Min(count * d, most + 1); }
-        return offset >= 0 && offset <= most - count ? (int)count : throw new InvalidDataException($"PyTorch: a tensor of ({string.Join(",", shape)}) from value {offset} on, and its storage has {most}");
-    }
-
-    private static float[]? ConvertBytesToFloat32(byte[] data, long offset, long[] shape)
-    {
-        int count = CountInStorage(data, offset, shape, 4);
-        if (count == 0) return null;
-        var result = new float[count];
-        Buffer.BlockCopy(data, (int)(offset * 4), result, 0, count * 4);
-        return result;
-    }
-
-    private static float[]? ConvertHalfToFloat32(byte[] data, long offset, long[] shape)
-    {
-        int count = CountInStorage(data, offset, shape, 2);
-        if (count == 0) return null;
-        var result = new float[count];
-        int byteOff = (int)(offset * 2);
-        for (int i = 0; i < count; i++)
-        {
-            ushort h = (ushort)(data[byteOff + i * 2] | (data[byteOff + i * 2 + 1] << 8));
-            result[i] = (float)BitConverter.Int16BitsToHalf((short)h);
-        }
-        return result;
-    }
-
-    private static float[]? ConvertBFloat16ToFloat32(byte[] data, long offset, long[] shape)
-    {
-        int count = CountInStorage(data, offset, shape, 2);
-        if (count == 0) return null;
-        var result = new float[count];
-        int byteOff = (int)(offset * 2);
-        for (int i = 0; i < count; i++)
-        {
-            ushort bf16 = (ushort)(data[byteOff + i * 2] | (data[byteOff + i * 2 + 1] << 8));
-            result[i] = BitConverter.Int32BitsToSingle(bf16 << 16);
-        }
-        return result;
+        return CreateFromSafeTensorsFile(accelerator, PyTorch.PyTorchLoader.ToSafeTensors(checkpoint), onProgress, configJson ?? checkpoint.ConfigJson);
     }
 
     // ═══════════════════════════════════════════════════════════

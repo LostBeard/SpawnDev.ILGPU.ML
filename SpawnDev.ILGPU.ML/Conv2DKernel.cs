@@ -91,6 +91,10 @@ public partial class Conv2DKernel : IDisposable
     private const int RbBlock = 16;              // 16x16 = 256 threads (WebGPU max workgroup)
     private const int RbReg = 4;                 // 4x4 outputs per thread
     private const int RbTile = RbBlock * RbReg;  // 64x64 output tile
+    /// <summary>True when an NCHW convolution of group 1 runs on the tiled products: a 256-thread group with shared memory (not WebGL, not the CPU's groups of 16 an axis), input channels x taps
+    /// and output channels of at least one block.</summary>
+    internal static bool TilesApply(Accelerator accelerator, int gemmK, int outC)
+        => accelerator.MaxNumThreadsPerGroup >= RbBlock * RbBlock && accelerator.AcceleratorType != global::ILGPU.Runtime.AcceleratorType.WebGL && gemmK >= RbBlock && outC >= RbReg;
 
     private Action<KernelConfig,
         ArrayView1D<float, Stride1D.Dense>,
@@ -792,12 +796,10 @@ public partial class Conv2DKernel : IDisposable
         // tile geometry, not tuning magic.
         int gemmK = inC * kH * kW;
         int gemmN = outH * outW;
-        if (_accelerator.MaxNumThreadsPerGroup >= RbBlock * RbBlock
-            && _accelerator.AcceleratorType != global::ILGPU.Runtime.AcceleratorType.WebGL
-            // no spatial minimum (it was gemmN >= 64 until 2026-11-25): a small output with many input channels (MobileNetV2's 7x7 layers, K up to 960) is where the
-            // naive kernel is worst, one thread looping over every input with no reuse. MEASURED (RTX 4070, Conv_DirectVsTiled_Crossover, one backend at a time):
-            // 960->320 at 7x7 0.44 -> 0.14 ms CUDA, 0.37 -> 0.14 OpenCL; 320->1280 0.24 -> 0.06 both; nothing slower; MobileNetV2's WebGPU GPU time 5.69 -> 4.69 ms.
-            && gemmK >= RbBlock && outC >= RbReg)
+        // no spatial minimum (it was gemmN >= 64 until 2026-11-25): a small output with many input channels (MobileNetV2's 7x7 layers, K up to 960) is where the
+        // naive kernel is worst, one thread looping over every input with no reuse. MEASURED (RTX 4070, Conv_DirectVsTiled_Crossover, one backend at a time):
+        // 960->320 at 7x7 0.44 -> 0.14 ms CUDA, 0.37 -> 0.14 OpenCL; 320->1280 0.24 -> 0.06 both; nothing slower; MobileNetV2's WebGPU GPU time 5.69 -> 4.69 ms.
+        if (TilesApply(_accelerator, gemmK, outC))
         {
             if ((uint)dilationH > 0xFF || (uint)dilationW > 0xFF || (uint)stride > 0x7F || (uint)strideW > 0xFF)
                 throw new NotSupportedException($"Conv2D stride {stride}x{strideW} / dilation {dilationH}x{dilationW} exceeds the implicit-GEMM packed range (stride H 0..127, W 0..255, dilation 0..255)");

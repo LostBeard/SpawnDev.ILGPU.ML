@@ -100,6 +100,8 @@ public class AsyncDepthPipeline : IDisposable
         if (loadSlowPath)
         {
             onProgress?.Invoke("slow_encoder", 0);
+            try
+            {
             slowSession = await InferenceSession.CreateFromHuggingFaceAsync(
                 accelerator, hub,
                 ModelHub.KnownModels.DepthAnythingV2Small, ModelHub.KnownFiles.OnnxModel,
@@ -107,6 +109,8 @@ public class AsyncDepthPipeline : IDisposable
                 {
                     ["pixel_values"] = new[] { 1, 3, 518, 518 }
                 });
+            }
+            catch { fastSession.Dispose(); throw; }
             onProgress?.Invoke("slow_encoder", 100);
         }
 

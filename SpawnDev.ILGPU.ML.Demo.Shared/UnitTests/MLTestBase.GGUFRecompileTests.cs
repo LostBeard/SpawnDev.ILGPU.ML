@@ -99,7 +99,7 @@ public abstract partial class MLTestBase
     /// K-quant super-block per row keeps every backend fast while still exercising the full
     /// fused-dequant path end-to-end.</summary>
     private static byte[] BuildTinyQuantizedLlamaGGUF(int embd, int vocab, int ffn, int ctx, Random rng,
-        string arch = "llama", int slidingWindow = 0)
+        string arch = "llama", int slidingWindow = 0, bool backwards = false)
     {
         // ── Tensor payloads (GGUF storage order: [N rows][K contiguous], ne fastest-first) ──
         byte[] F32Bytes(int count, float center = 0f, float spread = 0.5f)
@@ -133,6 +133,7 @@ public abstract partial class MLTestBase
             ("output_norm.weight", new long[] { embd }, GGMLType.F32, F32Bytes(embd, center: 1f, spread: 0.2f)),
             // NO output.weight → tied-embedding LM head (quantized MatMul via the alias).
         };
+        if (backwards) tensors.Reverse();        // the order in the file is the maker's choice
 
         var metadata = new (string Key, object Value)[]
         {

@@ -270,16 +270,14 @@ public sealed class StreamedModelWeights : IDisposable, IDeviceSized
     public static async Task<StreamedModelWeights> OpenWithScalesAsync(Accelerator accelerator, IModelSource source, string repo, string file, string anchor, Func<string, int> blockOf, int blockCount,
         long residentBytes, Func<GpuWeights, IDictionary<string, float>, Task>? adapt, CancellationToken ct = default)
     {
+        _ = DiTKernels.BuildGemmAhead(accelerator, TiledGemm.ModeBf16);
         string prefix; var blockBytes = new long[blockCount]; var headerNames = new HashSet<string>(); Dictionary<string, SafeTensors.SafeTensorInfo> hostOnly;
         var blockTensors = new List<SafeTensors.SafeTensorInfo>[blockCount]; Dictionary<string, string> metadata;
         await using (var s = await source.OpenAsync(repo, file, ct))
         {
             if (!s.CanSeek) throw new NotSupportedException($"'{file}': the blocks are read by offset; the model source must give a seekable stream");
-            var lenBytes = new byte[8]; await s.ReadExactlyAsync(lenBytes, ct);
-            long headerSize = BitConverter.ToInt64(lenBytes);
-            if (headerSize <= 0 || headerSize > 100_000_000) throw new InvalidDataException($"'{file}': invalid SafeTensors header size {headerSize}");
-            var header = new byte[headerSize]; await s.ReadExactlyAsync(header, ct);
-            var (tensors, meta) = SafeTensors.SafeTensorsFileReader.ParseHeader(file, header, 8 + headerSize, s.Length - 8 - headerSize);
+            var header = await SafeTensors.SafeTensorsFileReader.ReadHeaderAsync(s, file, ct);
+            var (tensors, meta) = SafeTensors.SafeTensorsFileReader.ParseHeader(file, header, 8 + header.Length, s.Length - 8 - header.Length);
             var quantTags = new List<SafeTensors.SafeTensorInfo>();
             hostOnly = new Dictionary<string, SafeTensors.SafeTensorInfo>();
             metadata = meta;

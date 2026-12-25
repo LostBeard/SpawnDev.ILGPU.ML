@@ -70,10 +70,7 @@ public sealed class Ltx2Lora : IDisposable
     private static async Task<string> AnchorAsync(IModelSource source, string repo, string file, CancellationToken ct)
     {
         await using var s = await source.OpenAsync(repo, file, ct);
-        var lenBytes = new byte[8]; await s.ReadExactlyAsync(lenBytes, ct);
-        long hl = BitConverter.ToInt64(lenBytes);
-        if (hl <= 0 || hl > 100_000_000) throw new InvalidDataException($"'{file}': invalid SafeTensors header size {hl}");
-        var header = new byte[hl]; await s.ReadExactlyAsync(header, ct);
+        var header = await SafeTensors.SafeTensorsFileReader.ReadHeaderAsync(s, file, ct);
         using var doc = System.Text.Json.JsonDocument.Parse(header);
         string? any = null;
         foreach (var t in doc.RootElement.EnumerateObject())

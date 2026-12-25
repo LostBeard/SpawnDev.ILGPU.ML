@@ -43,6 +43,7 @@ bool thinking = (Environment.GetEnvironmentVariable("GEMMA4_THINK") ?? "1") != "
 int maxNew = int.TryParse(Environment.GetEnvironmentVariable("GEMMA4_GEN_N"), out var nn) ? nn : 256;
 
 // ── Accelerator: prefer a FAST desktop backend (CUDA, then OpenCL), per the fast-backends-first rule ──
+SpawnDev.ILGPU.CudaKernelStore.Enabled = true;      // CUDA: kernels are compiled once and kept on disk (local application data); the next start loads them
 using var context = MLContext.Create().ToContext();
 Device device = PickDevice(context);
 using var accelerator = device.CreateAccelerator(context);

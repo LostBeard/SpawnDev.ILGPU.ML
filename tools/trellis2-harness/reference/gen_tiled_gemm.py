@@ -24,13 +24,20 @@ KU = int(os.environ.get("GEMM_KU", "1"))   # inner k steps emitted per loop iter
 # after it. The order alone costs 5x in fp32 accuracy at K = 1024 (sequential 4.9e-7, blocks of 8 1.8e-7); 64 more registers per thread. A/B switch.
 TWO_LEVEL = os.environ.get("GEMM_TWO_LEVEL", "0") == "1"
 FOLD = int(os.environ.get("GEMM_FOLD", "1"))   # k steps per partial (1 = blocks of 8 products, 4 = blocks of 32); the fold is a uniform branch
+# How the 64 outputs of a thread leave it. "64": one copy of the end part (bias, activation, residual, store) for each. "8": a loop over the 8 rows. "1": a loop over rows and columns. The browser's shader compiler
+# inlines every copy, and its time grows faster than the code (seconds ~ basic blocks ^ 1.6): Microsoft's compiler takes 6.2 / 0.9 / 0.33 s for the bf16 kernel (13,119 / 1,685 / 259 blocks). On CUDA the loops cost speed:
+# they push the gathered f16 kernel from 128 to 135 registers a thread, and past 128 only one group of 256 threads fits on a compute unit instead of two. MEASURED 2026-12-25 (RTX 2060, CUDA alone, all forms in turns),
+# "64" / "8" / "1" and the one kernel for every kind before: convolution 512x512x256 55.0 / 64.7 / 68.1 / 54.9 ms, linear 4096x2048->8192 bf16 22.9 / 24.2 / 24.8 / 22.8 ms. OpenCL likes "64" best, too
+# (up to 2.5 % faster than before). On WebGPU all four are equal within 2.5 %, and "1" is built and launched in 0.9-1.7 s where the kernel before took 19 s. So the Vec form (CUDA, OpenCL) has "64", the others "1".
+EPILOGUE = os.environ.get("GEMM_EPILOGUE")   # one for every form (the A/B)
+assert EPILOGUE in (None, "64", "8", "1")
 TH = 256
 LD = 132          # shared row stride (floats): 132 % 32 = 4 -> the transposed stores are conflict free
 
 out = []
 w = out.append
 
-def kernel(name, BK, variants=((True, True), (True, False), (False, False)), summary=None, split=False, vec=False, vecw=False):
+def kernel(name, BK, f16w, gathered, summary, split=False, vec=False, vecw=False):
     # vecw (12-15, the WebGPU form, picked by TiledGemm.For* on WebGPU only): A is an F4 tile STORED as whole F4s (a thread loads rows 4 (tid >> 3) .. + 3 at
     # k = tid & 7) and read 16 bytes at a time as in vec; B keeps the scalar tile and its balanced word loads, read as 8 scalars. In WGSL, lanes of one shared
     # vec4 written by different invocations race (8.5.1.3; Apple Metal lost writes), so SpawnDev.ILGPU 5.4.76 scalar-backs vec's tiles on WebGPU (the DiT
@@ -42,25 +49,25 @@ def kernel(name, BK, variants=((True, True), (True, False), (False, False)), sum
     # reads them as 16-byte loads through a view of the shared arrays (4 shared loads per 64 FMAs instead of 16). MEASURED 2026-11-29 (RTX 4070, DiT
     # shapes, tools/llm-bench/gen_sgemm_vec_bench.py): CUDA 10.0-10.3 -> 14.4-15.3 TFLOPS, bit-identical sums; OpenCL 0.89-0.93x (no vector local
     # loads there yet); WebGPU cannot emit the view (a ViewCast) yet. TiledGemm.For picks the vec kernels on CUDA only.
-    # ONE kernel for all three variants (bf16 / f16 weights, dense / gathered rows), chosen by the uniform `mode` argument: on WebGPU each
-    # kernel costs ~7 s of IL -> WGSL compile in the browser's interpreted .NET runtime plus a shader compile, MEASURED per variant.
+    # One kernel for each kind of weights (bf16 / f16) and rows (dense / gathered). Until 12-24 one kernel held three of the four k loops, chosen by an argument, because
+    # each kernel cost ~7 s of IL -> WGSL in the interpreted .NET runtime. The published pages are compiled ahead of time and keep their shaders, and what a visitor
+    # waits for is the browser's build of the shader, which grows faster than its size: a page builds only the kinds it uses, small ones, side by side.
+    epilogue = EPILOGUE or ("64" if vec and not vecw else "1")
     NA = BM * BK // TH              # A floats per thread per k step
     NB = BN * (BK // 2) // TH       # B words per thread per k step
     sa = BK.bit_length() - 1
     sb = (BK // 2).bit_length() - 1
     tail = BK > 8                   # K is a multiple of 8, not necessarily of BK: the last step is masked
-    w(summary or f"    /// <summary>k step {BK}. mode bit 0: f16 weights (else bf16); bit 1: gathered rows (sparse conv, A[m,k] = x[nbr[m*27 + k/cin]*cin + k%cin]) - gathered rows read F16 weights only (bf16 gathered: GemmGatherBf16). grid = ceil(M/128) * ceil(N/128), group = {TH}, shared {2 * BK * LD * 4} bytes.</summary>")
+    w(summary)
     if split:
         # own signature: two more weight views would pass ILGPU's 16 launcher type arguments, so the small flags share one int and Res goes
         # (a convolution adds to C in place, hasRes 2, or not at all)
         w(f"    public static void {name}(FV A, UV W, UV WLo, UV Bias, UV BiasLo, FV C, IV nbr, int M, int K, int N, int cin, int flags)")
         w("    {")
-        w("        bool f16 = true;")
         w("        int hasBias = flags & 3, hasRes = (flags >> 2) & 3, act = flags >> 4;")
     else:
-        w(f"    public static void {name}(FV A, UV W, UV Bias, FV C, FV Res, IV nbr, int M, int K, int N, int cin, int hasBias, int act, int hasRes, int mode)")
+        w(f"    public static void {name}(FV A, UV W, UV Bias, FV C, FV Res, IV nbr, int M, int K, int N, int cin, int hasBias, int act, int hasRes)")
         w("    {")
-        w("        bool f16 = (mode & 1) != 0, gather = (mode & 2) != 0;")
     w(f"        int tilesN = (N + {BN - 1}) / {BN};")
     w("        int tm = Grid.IdxX / tilesN, tn = Grid.IdxX - tm * tilesN;")
     w("        int tid = Group.IdxX, tx = tid & 15, ty = tid >> 4;")
@@ -98,8 +105,6 @@ def kernel(name, BK, variants=((True, True), (True, False), (False, False)), sum
     if TWO_LEVEL and FOLD > 1:
         for i in range(8):
             w("        float " + ", ".join(f"p{i}{j} = 0f" for j in range(8)) + ";")
-    # The k loop is emitted once per variant actually used (bf16 dense, f16 dense, f16 gathered), each free of mode branches; the epilogue
-    # is shared. MEASURED on WebGPU: mode branches inside one shared loop cost ~7% of GEMM throughput.
     def kloop(f16v, gatherv, indent):
         sp = " " * indent
         lo, hi = ("F16Lo", "F16Hi") if f16v else ("Bf16Lo", "Bf16Hi")
@@ -229,24 +234,10 @@ def kernel(name, BK, variants=((True, True), (True, False), (False, False)), sum
             w(f"{sp}    }}")
         w(f"{sp}    Group.Barrier();")
         w(f"{sp}}}")
-    if len(variants) == 1:
-        w("        {")
-        kloop(variants[0][0], variants[0][1], 12)
-        w("        }")
-    else:
-        assert tuple(variants) == ((True, True), (True, False), (False, False)), "the dispatch below is written for these three"
-        w("        if (gather)")
-        w("        {")
-        kloop(True, True, 12)
-        w("        }")
-        w("        else if (f16)")
-        w("        {")
-        kloop(True, False, 12)
-        w("        }")
-        w("        else")
-        w("        {")
-        kloop(False, False, 12)
-        w("        }")
+    w("        {")
+    kloop(f16w, gathered, 12)
+    w("        }")
+    lo, hi = ("F16Lo", "F16Hi") if f16w else ("Bf16Lo", "Bf16Hi")
     for j in range(8):
         if vec:
             w(f"        int n{j} = nBase + {(j % 4) + 64 * (j // 4)} + 4 * tx;")
@@ -256,20 +247,48 @@ def kernel(name, BK, variants=((True, True), (True, False), (False, False)), sum
             # hasBias: 1 = the high halves, 3 = high + low
             w(f"        float bias{j} = hasBias != 0 && n{j} < N ? ((n{j} & 1) == 0 ? F16Lo(Bias[n{j} >> 1]) + (hasBias == 3 ? F16Lo(BiasLo[n{j} >> 1]) : 0f) : F16Hi(Bias[n{j} >> 1]) + (hasBias == 3 ? F16Hi(BiasLo[n{j} >> 1]) : 0f)) : 0f;")
         else:
-            w(f"        float bias{j} = hasBias != 0 && n{j} < N ? ((n{j} & 1) == 0 ? Lo(Bias[n{j} >> 1], f16) : Hi(Bias[n{j} >> 1], f16)) : 0f;")
-    for i in range(8):
-        if vec:
-            w(f"        int m{i} = mBase + {(i % 4) + 64 * (i // 4)} + 4 * ty;")
-        else:
-            w(f"        int m{i} = mBase + ty + {16 * i};")
-        w(f"        if (m{i} < M)")
-        w("        {")
-        w(f"            int rb = m{i} * N;")
-        for j in range(8):
-            if split:
-                w(f"            if (n{j} < N) {{ float v = KernelMath.Activate(c{i}{j} + bias{j}, act); if (hasRes == 2) v += C[rb + n{j}]; C[rb + n{j}] = v; }}")
+            w(f"        float bias{j} = hasBias != 0 && n{j} < N ? ((n{j} & 1) == 0 ? {lo}(Bias[n{j} >> 1]) : {hi}(Bias[n{j} >> 1])) : 0f;")
+    res = ("if (hasRes == 2) v += C[{at}];" if split else "if (hasRes == 1) v += Res[{at}]; else if (hasRes == 2) v += C[{at}];")
+    if epilogue == "64":
+        for i in range(8):
+            if vec:
+                w(f"        int m{i} = mBase + {(i % 4) + 64 * (i // 4)} + 4 * ty;")
             else:
-                w(f"            if (n{j} < N) {{ float v = KernelMath.Activate(c{i}{j} + bias{j}, act); if (hasRes == 1) v += Res[rb + n{j}]; else if (hasRes == 2) v += C[rb + n{j}]; C[rb + n{j}] = v; }}")
+                w(f"        int m{i} = mBase + ty + {16 * i};")
+            w(f"        if (m{i} < M)")
+            w("        {")
+            w(f"            int rb = m{i} * N;")
+            for j in range(8):
+                if split:
+                    w(f"            if (n{j} < N) {{ float v = KernelMath.Activate(c{i}{j} + bias{j}, act); if (hasRes == 2) v += C[rb + n{j}]; C[rb + n{j}] = v; }}")
+                else:
+                    w(f"            if (n{j} < N) {{ float v = KernelMath.Activate(c{i}{j} + bias{j}, act); if (hasRes == 1) v += Res[rb + n{j}]; else if (hasRes == 2) v += C[rb + n{j}]; C[rb + n{j}] = v; }}")
+            w("        }")
+    else:
+        # How many of the 8 rows (columns) lie inside the matrix: they come first. A bound the compiler does not know also keeps it from unrolling the loop again.
+        def inside(left):
+            return f"IntrinsicMath.Clamp({left}, 0, 4) + IntrinsicMath.Clamp({left} - 64, 0, 4)" if vec else f"IntrinsicMath.Clamp(({left} + 15) >> 4, 0, 8)"
+        def at(first, i):
+            return f"{first} + ({i} & 3) + 16 * ({i} & 4)" if vec else f"{first} + 16 * {i}"
+        first = lambda t: f"4 * {t}" if vec else t
+        w(f"        int mFirst = mBase + {first('ty')}, nFirst = nBase + {first('tx')};")
+        w(f"        int rowsIn = {inside('M - mFirst')}, colsIn = {inside('N - nFirst')};")
+        w("        for (int i = 0; i < rowsIn; i++)")
+        w("        {")
+        w(f"            int rb = ({at('mFirst', 'i')}) * N;")
+        for j in range(8):
+            w(f"            float r{j} = Pick(i, " + ", ".join(f"c{i}{j}" for i in range(8)) + ");")
+        if epilogue == "8":
+            for j in range(8):
+                w(f"            if (n{j} < N) {{ float v = KernelMath.Activate(r{j} + bias{j}, act); {res.format(at=f'rb + n{j}')} C[rb + n{j}] = v; }}")
+        else:
+            w("            for (int j = 0; j < colsIn; j++)")
+            w("            {")
+            w(f"                int p = rb + {at('nFirst', 'j')};")
+            w("                float v = KernelMath.Activate(Pick(j, " + ", ".join(f"r{j} + bias{j}" for j in range(8)) + "), act);")
+            w(f"                {res.format(at='p')}")
+            w("                C[p] = v;")
+            w("            }")
         w("        }")
     w("    }")
     w("")
@@ -277,6 +296,7 @@ def kernel(name, BK, variants=((True, True), (True, False), (False, False)), sum
 w("// <auto-generated> by tools/trellis2-harness/reference/gen_tiled_gemm.py - edit the generator, not this file. </auto-generated>")
 w("using ILGPU;")
 w("using ILGPU.Runtime;")
+w("using ILGPU.Util;")
 w("")
 w("namespace SpawnDev.ILGPU.ML.Trellis2;")
 w("")
@@ -290,9 +310,18 @@ w("{")
 w(f"    /// <summary>BK: the k step and the multiple K must be.</summary>")
 w(f"    public const int BM = {BM}, BN = {BN}, BK = {BK}, Threads = {TH};")
 w("")
-w("    /// <summary>The GEMM kernel every caller loads (one place to choose a variant per accelerator). MEASURED: a k step of 16 (generator")
+w("    /// <summary>The GEMM kernel every caller loads, for one kind of weights and rows (one of the four sums of the Mode values; one place to choose a form per accelerator). MEASURED: a k step of 16 (generator")
 w("    /// kernel(name, 16), 17 KB shared, masked k tail) was SLOWER than 8 on WebGPU (7.0-7.4 vs 7.6-8.2 TFLOPS) and on OpenCL.</summary>")
-w("    public static Action<FV, UV, UV, FV, FV, IV, int, int, int, int, int, int, int, int> For(Accelerator accelerator) => UseVecW(accelerator) ? GemmVecW : UseVec(accelerator) ? GemmVec : Gemm;")
+w("    public static Action<FV, UV, UV, FV, FV, IV, int, int, int, int, int, int, int> For(Accelerator accelerator, int mode)")
+w("    {")
+w("        int form = UseVecW(accelerator) ? 2 : UseVec(accelerator) ? 1 : 0;")
+w("        return mode switch")
+w("        {")
+for m, n in (("ModeBf16", "GemmBf16"), ("ModeF16", "GemmF16"), ("ModeBf16 | ModeGather", "GemmGatherBf16"), ("ModeF16 | ModeGather", "GemmGatherF16")):
+    w(f"            {m} => form == 2 ? {n}VecW : form == 1 ? {n}Vec : {n},")
+w("            _ => throw new ArgumentOutOfRangeException(nameof(mode)),")
+w("        };")
+w("    }")
 w("")
 w("    /// <summary>The 16-byte-shared-read kernels (the Vec forms) on CUDA, OpenCL and WebGPU, bit-identical to the scalar ones. MEASURED RTX 4070, the DiT")
 w("    /// shapes: CUDA 10.0-10.3 -> 14.4-15.3 TFLOPS; OpenCL 10.6-11.8 -> 15.4-16.6 (SpawnDev.ILGPU 5.4.59: local float4 reads; 0.89-0.93x before it); WebGPU")
@@ -307,15 +336,13 @@ w("    /// nothing else on the GPU (MathCost_MLHotPaths_Bench / Sd_VaeConv_Bench
 w("    ///   WebGPU (run 145b): DiT linear 4096x2048->8192 VecW 12.52 ms, Vec 14.68 (Vec scalar-backed there); VAE convs fp16 sum 104 vs ~112 ms.")
 w("    ///   CUDA:   tiled-GEMM linear (no tensor cores) Vec 9.29 ms, VecW 11.18 (+20%); VAE conv 256x256x512 fp16 Vec 27.5, VecW 34.0 (+24%).")
 w("    ///   OpenCL: Vec 8.76 ms, VecW 9.24 (+5%); VAE conv 256x256x512 fp16 Vec 26.2, VecW 27.7, with the low halves 31.9 vs 38.7 (+21%).")
+w("    /// The end of the kernel differs, too: Vec writes a thread's 64 outputs one by one, the other forms loop over them (small shaders for the browser; on CUDA the loop costs up to 24 %: see EPILOGUE in the generator).")
 w("    /// So CUDA / OpenCL keep Vec (no WGSL race there) and WebGPU takes VecW. VecWOnCudaOpenCL is the A/B switch for re-measuring.</summary>")
 w("    public static bool EnableVecW = System.Environment.GetEnvironmentVariable(\"TILED_GEMM_VECW\") != \"0\";")
 w("    /// <summary>A/B switch: true = CUDA and OpenCL take VecW too (measured slower there, run 147: see above). Default false.</summary>")
 w("    public static bool VecWOnCudaOpenCL = false;")
 w("    private static bool UseVecW(Accelerator accelerator) => EnableVec && EnableVecW && (accelerator.AcceleratorType == AcceleratorType.WebGPU")
 w("        || VecWOnCudaOpenCL && accelerator.AcceleratorType is AcceleratorType.Cuda or AcceleratorType.OpenCL);")
-w("")
-w("    /// <summary>The gathered-rows GEMM with BF16 weights (<see cref=\"GemmGatherBf16\"/>): a kernel of its own, so <see cref=\"Gemm\"/> keeps three k-loops.</summary>")
-w("    public static Action<FV, UV, UV, FV, FV, IV, int, int, int, int, int, int, int, int> ForGatherBf16(Accelerator accelerator) => UseVecW(accelerator) ? GemmGatherBf16VecW : UseVec(accelerator) ? GemmGatherBf16Vec : GemmGatherBf16;")
 w("")
 w("    /// <summary>The gathered-rows GEMM with an fp32 weight as fp16 high + low halves in one pass (<see cref=\"GemmGatherF16Split\"/>).</summary>")
 w("    public static Action<FV, UV, UV, UV, UV, FV, IV, int, int, int, int, int> ForGatherF16Split(Accelerator accelerator) => UseVecW(accelerator) ? GemmGatherF16SplitVecW : UseVec(accelerator) ? GemmGatherF16SplitVec : GemmGatherF16Split;")
@@ -338,25 +365,26 @@ w("        return Interop.IntAsFloat(sign | ((e + 112u) << 23) | (m << 13));")
 w("    }")
 w("    private static float F16Lo(uint u) => HalfBits(u & 0xFFFFu);")
 w("    private static float F16Hi(uint u) => HalfBits(u >> 16);")
-w("    private static float Lo(uint u, bool f16) => f16 ? F16Lo(u) : Bf16Lo(u);")
-w("    private static float Hi(uint u, bool f16) => f16 ? F16Hi(u) : Bf16Hi(u);")
-w("    /// <summary>The mode argument of <see cref=\"Gemm\"/>.</summary>")
+w("    /// <summary>Which kernel <see cref=\"For\"/> gives: the weights' format, and gathered rows (sparse convolutions) or dense ones.</summary>")
 w("    public const int ModeBf16 = 0, ModeF16 = 1, ModeGather = 2;")
-w("    private static float GatherA(FV A, IV nbr, int m, int k, int cin)")
+w("    /// <summary>The value number <paramref name=\"i\"/> of eight registers.</summary>")
+w("    private static float Pick(int i, float a0, float a1, float a2, float a3, float a4, float a5, float a6, float a7)")
 w("    {")
-w("        int tap = k / cin, ci = k - tap * cin;")
-w("        int src = nbr[m * 27 + tap];")
-w("        return src >= 0 ? A[src * cin + ci] : 0f;")
+w("        bool b0 = (i & 1) != 0, b1 = (i & 2) != 0;")
+w("        float lo = Utilities.Select(b1, Utilities.Select(b0, a3, a2), Utilities.Select(b0, a1, a0)), hi = Utilities.Select(b1, Utilities.Select(b0, a7, a6), Utilities.Select(b0, a5, a4));")
+w("        return Utilities.Select((i & 4) != 0, hi, lo);")
 w("    }")
 w("")
 for vec, vecw in ((False, False), (True, False), (True, True)):
     sfx = "VecW" if vecw else ("Vec" if vec else "")
     vnote = " The Vec form: 16-byte shared reads (CUDA; see the generator)." if vec else ""
-    kernel("Gemm" + sfx, BK, vec=vec, vecw=vecw, summary=None if not vec else f"    /// <summary><see cref=\"Gemm\"/> with 16-byte shared-memory reads (a thread's rows / columns as two 4-wide chunks each): CUDA only (TiledGemm.For).</summary>")
-    kernel("GemmGatherF16Split" + sfx, BK, variants=((True, True),), split=True, vec=vec, vecw=vecw,
-           summary=f"    /// <summary>k step {BK}: gathered rows with an fp32 weight given as fp16 high and low halves [N, K] (W, WLo; SdWeights.KeepLowHalves), summed in fp32 while B is staged: the full-precision convolution in ONE pass (it was two GEMMs, the second adding the low halves' product). Bias likewise (BiasLo with hasBias 3). See SplitFlags. grid = ceil(M/128) * ceil(N/128), group = {TH}.{vnote}</summary>")
-    kernel("GemmGatherBf16" + sfx, BK, variants=((False, True),), vec=vec, vecw=vecw,
-           summary=f"    /// <summary>k step {BK}: gathered rows (A[m,k] = x[nbr[m*27 + k/cin]*cin + k%cin]) with BF16 weights [N, K] (the LTX-2 VAE's exact convolutions). Pass mode = ModeBf16 | ModeGather (the bias is read as bf16). grid = ceil(M/128) * ceil(N/128), group = {TH}.{vnote}</summary>")
+    text = f"grid = ceil(M/{BM}) * ceil(N/{BN}), group = {TH}; the k step is {BK}.{vnote}</summary>"
+    kernel("GemmBf16" + sfx, BK, False, False, f"    /// <summary>Dense rows, bf16 weights [N, K] (and a bf16 bias). {text}", vec=vec, vecw=vecw)
+    kernel("GemmF16" + sfx, BK, True, False, f"    /// <summary>Dense rows, f16 weights [N, K] (and an f16 bias). {text}", vec=vec, vecw=vecw)
+    kernel("GemmGatherF16" + sfx, BK, True, True, f"    /// <summary>Gathered rows (sparse convolutions, A[m,k] = x[nbr[m*27 + k/cin]*cin + k%cin]), f16 weights. {text}", vec=vec, vecw=vecw)
+    kernel("GemmGatherBf16" + sfx, BK, False, True, f"    /// <summary>Gathered rows with bf16 weights [N, K] (the LTX-2 VAE's exact convolutions). {text}", vec=vec, vecw=vecw)
+    kernel("GemmGatherF16Split" + sfx, BK, True, True, f"    /// <summary>Gathered rows with an fp32 weight given as fp16 high and low halves [N, K] (W, WLo; SdWeights.KeepLowHalves), summed in fp32 while B is staged: the full-precision convolution in ONE pass (it was two GEMMs, the second adding the low halves' product). {text}",
+           split=True, vec=vec, vecw=vecw)
 w("}")
 
 open(sys.argv[1], "w", encoding="utf-8", newline="\n").write("\n".join(out) + "\n")

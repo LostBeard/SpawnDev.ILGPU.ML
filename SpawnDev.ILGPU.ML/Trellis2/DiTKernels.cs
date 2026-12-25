@@ -157,11 +157,11 @@ public sealed class DiTKernels : IDisposable
         }
         if (UseTiled(K) && TiledGemm.Fits(M, K, N))
         {
-            _tiledBf16 ??= _acc.LoadStreamKernel<FV, UV, UV, FV, FV, IV, int, int, int, int, int, int, int, int>(TiledGemm.For(_acc));
+            _tiledBf16 ??= _acc.LoadStreamKernel<FV, UV, UV, FV, FV, IV, int, int, int, int, int, int, int>(TiledGemm.For(_acc, TiledGemm.ModeBf16));
             EnsureDummies();
             int tiles = ((M + TiledGemm.BM - 1) / TiledGemm.BM) * ((N + TiledGemm.BN - 1) / TiledGemm.BN);
             _tiledBf16(new KernelConfig(tiles, TiledGemm.Threads), x, w.Cast<BFloat16, uint>(), bias.HasValue ? BiasWords(bias.Value) : _dummyU!.View,
-                o, _dummyF!.View, _noNbr!.View, M, K, N, 0, bias.HasValue ? 1 : 0, (int)act, 0, TiledGemm.ModeBf16);
+                o, _dummyF!.View, _noNbr!.View, M, K, N, 0, bias.HasValue ? 1 : 0, (int)act, 0);
             return;
         }
         _linear ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, BV, BV, FV, int, int, int, int, int>(LinearImpl);
@@ -299,8 +299,21 @@ public sealed class DiTKernels : IDisposable
     /// TRELLIS2_MMA=0. TRELLIS2_TILED=0 forces the one-thread-per-output reference kernel.
     /// </summary>
     public static bool EnableTiled = Environment.GetEnvironmentVariable("TRELLIS2_TILED") != "0";
-    internal bool UseTiled(int K) => EnableTiled && K % TiledGemm.BK == 0 && _acc.MaxNumThreadsPerGroup >= TiledGemm.Threads && _acc.AcceleratorType != AcceleratorType.WebGL;   // WebGL has no shared memory
-    private Action<KernelConfig, FV, UV, UV, FV, FV, IV, int, int, int, int, int, int, int, int>? _tiledBf16;
+    internal bool UseTiled(int K) => TiledOn(_acc, K);
+    internal static bool TiledOn(Accelerator acc, int K) => EnableTiled && K % TiledGemm.BK == 0 && acc.MaxNumThreadsPerGroup >= TiledGemm.Threads && acc.AcceleratorType != AcceleratorType.WebGL;   // WebGL has no shared memory
+
+    /// <summary>
+    /// WebGPU: begins to build the tiled GEMMs' pipelines in the background, one for each of <paramref name="modes"/> (<see cref="TiledGemm.For"/>), side by side. A loader calls it before it opens its file, so that the download or
+    /// the reading covers the build; a model's first launch waited for it otherwise, with nothing to see on the page. Nothing happens for one that is built or being built. The task is for tests.
+    /// </summary>
+    internal static async Task BuildGemmAhead(Accelerator accelerator, params int[] modes)
+    {
+        if (accelerator is not global::SpawnDev.ILGPU.WebGPU.WebGPUAccelerator web || !TiledOn(accelerator, TiledGemm.BK)) return;
+        await Task.Yield();                                  // the kernel's translation is synchronous: the caller begins its download first
+        try { await Task.WhenAll(modes.Select(m => web.PrecompileAsync(TiledGemm.For(accelerator, m), new Index3D(TiledGemm.Threads, 1, 1)))); }
+        catch (Exception) { /* the first launch builds it then, and reports what is wrong */ }
+    }
+    private Action<KernelConfig, FV, UV, UV, FV, FV, IV, int, int, int, int, int, int, int>? _tiledBf16;
     private MemoryBuffer1D<uint, Stride1D.Dense>? _dummyU;
     private MemoryBuffer1D<float, Stride1D.Dense>? _dummyF;
 
@@ -854,7 +867,7 @@ public sealed class DiTKernels : IDisposable
         if (_acc is not global::SpawnDev.ILGPU.WebGPU.WebGPUAccelerator web) return;
         var g = new Index3D(TiledGemm.Threads, 1, 1);
         var tasks = new List<Task>();
-        if (UseTiled(TiledGemm.BK)) tasks.Add(Timed("Gemm", () => web.PrecompileAsync(TiledGemm.For(_acc), g)));   // one kernel for all GEMM variants (SparseKernels uses it too)
+        if (UseTiled(TiledGemm.BK)) tasks.Add(Timed("Gemm", () => web.PrecompileAsync(TiledGemm.For(_acc, TiledGemm.ModeBf16), g)));
         await Task.Yield();                                  // let I/O continuations run between the (synchronous) IL compiles
         foreach (var (key, self) in new[] { (1, true), (0, false), (3, true) })
         {

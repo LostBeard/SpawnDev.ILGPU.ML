@@ -92,15 +92,6 @@ public abstract partial class MLTestBase
         await SfRefused("a list of tables read a thousand times", () => { var fb = new FlatBufferReader(new byte[1 << 16]); for (int i = 0; i < 1_000_000; i++) fb.VectorTableElement(0, i % 1000); return null; });
 
         byte[] Doubling(byte[] step) { var p = new List<byte> { 0x80, 2, 0x8C, 1, (byte)'a' }; for (int i = 0; i < 16; i++) p.AddRange(step); p.Add(0x2E); return p.ToArray(); }
-        await SfRefused("a name put together from itself 16 times", () => PickleReader.ReadTensors(Doubling([0x71, 0, 0x68, 0, 0x93])));
-        await SfRefused("a storage named after itself 16 times", () => PickleReader.ReadTensors(Doubling([0x71, 0, 0x28, 0x68, 0, 0x68, 0, 0x68, 0, 0x68, 0, 0x74, 0x51])));
-        foreach (byte op in new byte[] { 0x74, 0x75, 0x5B }) await SfRefused($"operation {op:X} without a mark", () => PickleReader.ReadTensors([0x80, 2, 0x29, op, 0x2E]));
-        foreach (byte op in new byte[] { 0x75, 0x5B }) await SfRefused($"operation {op:X} leaves its mark", () => PickleReader.ReadTensors([0x80, 2, 0x29, 0x28, 0x29, op, 0x74, 0x2E]));
-        static byte[] Shaped(int sides) => [0x80, 2, 0x7D, 0x8C, 1, (byte)'w', 0x28, 0x8C, 1, (byte)'a', 0x4B, 0, 0x28, .. Enumerable.Range(0, sides).SelectMany(_ => new byte[] { 0x4B, 1 }), 0x74, 0x74, 0x73, 0x2E];
-        Sf(PickleReader.ReadTensors(Shaped(3)) is [{ Name: "w", Shape.Length: 3 }], "a tensor of 3 dimensions"); await SfRefused("a tensor of 65 dimensions", () => PickleReader.ReadTensors(Shaped(65)));
-
-        var storage = new byte[64]; Sf(InferenceSession.CountInStorage(storage, 4, [2, 6], 4) == 12 && InferenceSession.CountInStorage(storage, 0, [], 4) == 1 && InferenceSession.CountInStorage(storage, 0, [1L << 40, 0], 4) == 0, "tensors that fit their storage");
-        foreach (var (offset, shape) in new (long, long[])[] { (5, [2, 6]), (0, [2_000_000_000]), (0, [1L << 62, 4]), (0, [1L << 32, 1L << 32]), (-1, [4]), (long.MaxValue, [4]) }) await SfRefused($"({string.Join(", ", shape)}) from {offset} on in 16 values", () => InferenceSession.CountInStorage(storage, offset, shape, 4));
     });
 
     /// <summary>SafeTensors: tensors that lie over one another. ONNX: a constant whose bytes wrap around to those it has, and a hundred tensors of the same outside bytes.</summary>

@@ -188,7 +188,7 @@ internal sealed class LtxDecodeTiling
         }
         catch
         {
-            await _acc.SynchronizeAsync();
+            await _acc.SettleAsync();
             foreach (var p in parts) p.Dispose();
             throw;
         }
@@ -231,7 +231,7 @@ internal sealed class LtxDecodeTiling
         }
         catch
         {
-            await _acc.SynchronizeAsync();
+            await _acc.SettleAsync();
             foreach (var p in parts) p.Dispose();
             throw;
         }
@@ -411,7 +411,7 @@ internal sealed class LtxDecodeTiling
         }
         catch
         {
-            await _acc.SynchronizeAsync();
+            await _acc.SettleAsync();
             foreach (var p in store) _temps.Drop(p.B);
             store.Clear();
             throw;

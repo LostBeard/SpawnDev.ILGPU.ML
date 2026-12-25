@@ -214,7 +214,7 @@ public class GGUFModel
         long bytes = 0, largest = 0, count = 0;
         _regionCache ??= new Dictionary<long, byte[]>();
         var added = new List<long>();
-        foreach (var (t, names) in DeferredHostReads)
+        foreach (var (t, names) in DeferredHostReads.OrderBy(r => GetTensorDataOffset(r.Tensor)))
         {
             ct.ThrowIfCancellationRequested();
             long off = GetTensorDataOffset(t);
@@ -392,7 +392,7 @@ public class GGUFModel
     // want the default, never a crash — a single odd metadata value must not abort inspecting a 9 GB model.
     public long GetMetadataInt(string key, long defaultValue = 0)
     {
-        if (!Metadata.TryGetValue(key, out var v) || v is null) return defaultValue;
+        if (!Metadata.TryGetValue(key, out var v) || v is null or Array) return defaultValue;   // a list with a number for each layer: GetMetadataIntArray
         try { return Convert.ToInt64(v); }
         catch (Exception ex) when (ex is InvalidCastException or FormatException or OverflowException)
         { return defaultValue; }
@@ -400,7 +400,7 @@ public class GGUFModel
 
     public float GetMetadataFloat(string key, float defaultValue = 0)
     {
-        if (!Metadata.TryGetValue(key, out var v) || v is null) return defaultValue;
+        if (!Metadata.TryGetValue(key, out var v) || v is null or Array) return defaultValue;
         try { return Convert.ToSingle(v); }
         catch (Exception ex) when (ex is InvalidCastException or FormatException or OverflowException)
         { return defaultValue; }

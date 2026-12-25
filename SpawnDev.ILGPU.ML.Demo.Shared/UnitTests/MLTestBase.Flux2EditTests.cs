@@ -66,6 +66,21 @@ public abstract partial class MLTestBase
         Console.WriteLine($"[Flux2] reference encoder on {accelerator.AcceleratorType}: {rows}x{cols} tokens, relRMS {rel:E2} vs the reference's bf16 encode");
         Ur_Expect(rows * cols * 128 == refLat.Length && rows == h / 16 && cols == w / 16, "token count and shape");
         Ur_Expect(rel < 0.03, $"reference latents relRMS {rel:E2}");
+        // on the device, and prepared by the caller before the run: the same tokens to the bit, and the caller's planes are still the caller's
+        using (var onDevice = accelerator.Allocate1D(Enumerable.Range(0, reference.Width * reference.Height * 3).Select(i => reference.Rgba[i / 3 * 4 + i % 3] / 255f).ToArray()))
+        {
+            var given = Flux2ReferenceImage.FromDevice(onDevice.View, reference.Width, reference.Height);
+            var (fromPicture, _, _) = await pipe.EncodeReferenceAsync(given);
+            var (planes, pw, ph) = await Flux2ReferencePrep.PrepareDeviceAsync(accelerator, given);
+            using (planes)
+            {
+                var before = await planes.View.CopyToHostAsync();
+                var (early, er, ec) = await pipe.EncodeReferenceAsync(Flux2ReferenceImage.FromPrepared(planes.View, pw, ph));
+                Ur_Expect(er == rows && ec == cols && early.AsSpan().SequenceEqual(fromPicture), "a picture prepared early gives the tokens of the picture itself");
+                var after = await planes.View.CopyToHostAsync();
+                Ur_Expect(before.AsSpan().SequenceEqual(after), "the caller's planes are untouched after the run");
+            }
+        }
         var ids = Flux2Pipeline.ImageIds(rows, cols, 10);
         Ur_Expect(ids.Length == refIds.Length && Enumerable.Range(0, ids.Length).All(i => ids[i] == refIds[i]), "the reference's position ids (t = 10, row, column, 0)");
     });

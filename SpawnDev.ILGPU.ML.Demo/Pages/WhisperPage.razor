@@ -28,7 +28,7 @@
         <div class="audio-upload">
             <div class="upload-zone">
                 <div class="upload-icon">&#x1F3A4;</div>
-                <p>Drop an audio file (WAV, MP3, OGG)</p>
+                <p>Drop an audio file (WAV, MP3, OGG, M4A...)</p>
                 <p class="upload-hint">or click to browse</p>
                 <InputFile OnChange="HandleAudioFile" accept="audio/*" class="file-input" />
             </div>
@@ -132,6 +132,7 @@
 
 @using SpawnDev.SpawnJS
 @using SpawnDev.ILGPU.ML
+@using SpawnDev.ILGPU.ML.Demo.Services
 @using SpawnDev.ILGPU.ML.Hub
 @using SpawnDev.ILGPU.ML.Pipelines
 @implements IDisposable
@@ -259,27 +260,14 @@
 
         try
         {
-            // Read file bytes
-            using var stream = e.File.OpenReadStream(maxAllowedSize: 50 * 1024 * 1024);
-            var bytes = new byte[e.File.Size];
-            await stream.ReadAsync(bytes);
-
-            // Decode WAV
-            var samples = WavDecoder.DecodeWavFile(bytes);
-            if (samples == null)
-            {
-                _transcription = "Error: Only WAV files supported for direct upload. Use the microphone for other formats.";
-                _isRunning = false;
-                StateHasChanged();
-                return;
-            }
-
-            _audioDurationSeconds = samples.Length / 16000.0;
-            var result = await _pipeline.TranscribeAsync(samples, 16000);
+            var (samples, rate) = await AudioFileReader.ReadAsync(e.File, 50 * 1024 * 1024, WhisperSampleRate);
+            _audioDurationSeconds = samples.Length / (double)rate;
+            var result = await _pipeline.TranscribeAsync(AudioPreprocessor.Resample(samples, rate, WhisperSampleRate), WhisperSampleRate);
             _transcription = result.Text;
             _detectedLanguage = result.Language;
             _inferenceMs = result.InferenceTimeMs;
         }
+        catch (InvalidDataException ex) { _transcription = "Error: " + ex.Message; }
         catch (Exception ex)
         {
             _transcription = null; _backend.Fail("This run failed", ex);

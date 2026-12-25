@@ -232,6 +232,40 @@ public sealed partial class BackwardKernels : IDisposable
         if (logProb is { } lp) _ceLogProb(rows * C, logits, scratch, lp, C);
     }
 
+    /// <summary>
+    /// Cross entropy of a part of a longer batch, with nothing beside the logits: the loss of each of these <paramref name="rows"/> rows into <paramref name="losses"/>, then the gradient of the MEAN over all
+    /// <paramref name="total"/> rows of the batch written OVER the logits. <paramref name="stats"/>: 1 + rows floats of scratch. Every row counts (no ignore index). <see cref="MeanOf"/> gives the batch's loss.
+    /// </summary>
+    public void SoftmaxCrossEntropyInPlace(ArrayView1D<float, Stride1D.Dense> logits, ArrayView1D<float, Stride1D.Dense> labels, ArrayView1D<float, Stride1D.Dense> stats,
+        ArrayView1D<float, Stride1D.Dense> losses, int rows, int C, int total)
+    {
+        _ceRowLoss ??= _acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
+            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(CERowLossImpl);
+        _ceGradInPlace ??= _acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, float>(CEGradInPlaceImpl);
+        CeLse(logits, stats, rows, C);
+        _ceRowLoss(rows, logits, labels, stats, losses, C, int.MinValue);      // reads the logits the next kernel overwrites
+        _ceGradInPlace(rows * C, logits, labels, stats, C, 1f / total);
+    }
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, float>? _ceGradInPlace;
+
+    private static void CEGradInPlaceImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> logits, ArrayView1D<float, Stride1D.Dense> labels, ArrayView1D<float, Stride1D.Dense> stats, int C, float share)
+    {
+        int r = i / C, c = i - r * C;
+        logits[i] = (MathF.Exp(logits[i] - stats[1 + r]) - (c == (int)labels[r] ? 1f : 0f)) * share;
+    }
+
+    /// <summary>The mean of <paramref name="n"/> values, added up in order by one thread.</summary>
+    public void MeanOf(ArrayView1D<float, Stride1D.Dense> values, ArrayView1D<float, Stride1D.Dense> mean, int n)
+        => (_meanOf ??= _acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(MeanOfImpl))(1, values, mean, n);
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>? _meanOf;
+
+    private static void MeanOfImpl(Index1D t, ArrayView1D<float, Stride1D.Dense> values, ArrayView1D<float, Stride1D.Dense> mean, int n)
+    {
+        float s = 0f;
+        for (int i = 0; i < n; i++) s += values[i];
+        mean[t] = s / n;
+    }
+
     private static void CERowLossImpl(Index1D r, ArrayView1D<float, Stride1D.Dense> logits, ArrayView1D<float, Stride1D.Dense> labels,
         ArrayView1D<float, Stride1D.Dense> stats, ArrayView1D<float, Stride1D.Dense> loss, int C, int ignoreIndex)
     {

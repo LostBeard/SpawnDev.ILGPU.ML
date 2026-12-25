@@ -19,7 +19,7 @@ var edit = await pipe.RunAsync(new Flux3Request { Caption = "...", Width = 768, 
 | transformer | 5.6B flow-map DiT (`Flux3Transformer`) | 3.47 GB | three token modes (`image`, `image_cond`, `text`): 5 early blocks per mode (attention inside the mode only), then 28 joint blocks; per-mode modulation; the flow-map `ref_time_in` embedding of the next timestep; 16 Euler steps (`Flux3Pipeline.Schedule`, alpha 16 as in the reference code) |
 | autoencoder | 16x autoencoder as two ONNX graphs | 199 MB decoder + 138 MB encoder (fp32) | the FLUX.2 layout (32 channels at 1/8, 2 x 2 patches, batch-norm statistics), run on the library's ONNX session; large pictures decode in 512 px tiles |
 
-The text encoder, the transformer and the autoencoder are never on the GPU together: each is streamed in, run and freed (`KeepTransformerResident = true` keeps the 3.5 GB transformer for the next picture).
+The text encoder, the transformer and the autoencoder are never on the GPU together: each is streamed in, run and freed (`Flux3Request.Cancel` stops a run at any of them; `KeepTransformerResident = true` keeps the 3.5 GB transformer for the next picture).
 Position ids are `(0, row / 2, column / 2, 0)` for the picture (the reference halves rows and columns), `(0, 0, 0, index)` for text, and `l = -(1 + i)` for reference picture `i`.
 
 ## Reference pictures

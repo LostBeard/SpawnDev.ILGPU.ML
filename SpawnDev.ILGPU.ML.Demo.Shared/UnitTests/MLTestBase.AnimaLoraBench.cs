@@ -68,7 +68,7 @@ public abstract partial class MLTestBase
     /// t = x A^T (N = 32: few output tiles, a long K), u = t B^T (K = 32), and o += s u. Random bf16 data, precise activations; ms per op over 20 repeats after a warm-up.
     /// A measurement for the LoRA path's speed work, no pass bar.
     /// </summary>
-    [TestMethod(Timeout = 300000)]
+    [TestMethod(Timeout = 300000, Category = "Benchmark")]
     public async Task Benchmark_AnimaLora_LinearShapes() => await RunTest(async accelerator =>
     {
         if (accelerator.AcceleratorType is not (AcceleratorType.Cuda or AcceleratorType.OpenCL)) throw new UnsupportedTestException("a desktop GPU timing");

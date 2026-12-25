@@ -129,16 +129,20 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
         Accelerator accelerator, string textGgufPath, string mmprojPath, int maxSeqLen = 4096)
     {
         var stream = File.OpenRead(textGgufPath);              // stays open for token-row gather
+        InferenceSession? session = null; Gemma4MultimodalProjectorGpu? projector = null;
+        try
+        {
         var model = await GGUFParser.ParseHeaderAsync(stream);
         model.SourceStream = stream;
-        var session = await InferenceSession.CreateFromGGUFFileAsync(accelerator, textGgufPath, acceptInputsEmbeds: true);
-        Gemma4MultimodalProjectorGpu projector;
+        session = await InferenceSession.CreateFromGGUFFileAsync(accelerator, textGgufPath, acceptInputsEmbeds: true);
         await using (var mmproj = new FileStream(mmprojPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, FileOptions.Asynchronous | FileOptions.RandomAccess))
             projector = await Gemma4MultimodalProjectorGpu.LoadAsync(accelerator, mmproj);   // streamed to the device (zero-copy)
         // (Tried raising GraphExecutor.SyncIntervalNodes to drop the mid-forward drains — it was SLOWER:
         // the periodic command-buffer flushes let the GPU start work while the CPU keeps dispatching, so the
         // default 64 stays. The token-by-token prefill is the real win.)
         return new Gemma4MultimodalPipeline(accelerator, stream, model, session, projector, maxSeqLen, ownsSession: true);
+        }
+        catch { projector?.Dispose(); session?.Dispose(); stream.Dispose(); throw; }      // the text model stayed on the device when the second file failed
     }
 
     /// <summary>
@@ -154,20 +158,23 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
         Accelerator accelerator, Func<Task<Stream>> openTextGguf, Stream mmprojStream,
         int maxSeqLen = 4096, Action<string, int>? onProgress = null)
     {
-        // 1) Upload the text decoder weights to the GPU from one stream (disposed after upload).
-        InferenceSession session;
-        await using (var uploadStream = await openTextGguf())
-            session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, uploadStream, onProgress, default, acceptInputsEmbeds: true);
+        // 1) Upload the text decoder weights to the GPU from one stream (closed after the upload, or with the session when the model goes on reading it).
+        var session = await InferenceSession.FromOwnSourceAsync(await openTextGguf(), s => InferenceSession.CreateFromGGUFStreamAsync(accelerator, s, onProgress, default, acceptInputsEmbeds: true));
 
         // 2) Keep a second seekable stream open for the host-side token-row gather.
-        var gatherStream = await openTextGguf();
-        var model = await GGUFParser.ParseHeaderAsync(gatherStream);
-        model.SourceStream = gatherStream;
+        Stream? gatherStream = null; Gemma4MultimodalProjectorGpu? projector = null;
+        try
+        {
+            gatherStream = await openTextGguf();
+            var model = await GGUFParser.ParseHeaderAsync(gatherStream);
+            model.SourceStream = gatherStream;
 
-        // 3) mmproj: each tensor streamed to the device.
-        var projector = await Gemma4MultimodalProjectorGpu.LoadAsync(accelerator, mmprojStream);
+            // 3) mmproj: each tensor streamed to the device.
+            projector = await Gemma4MultimodalProjectorGpu.LoadAsync(accelerator, mmprojStream);
 
-        return new Gemma4MultimodalPipeline(accelerator, gatherStream, model, session, projector, maxSeqLen, ownsSession: true);
+            return new Gemma4MultimodalPipeline(accelerator, gatherStream, model, session, projector, maxSeqLen, ownsSession: true);
+        }
+        catch { projector?.Dispose(); session.Dispose(); gatherStream?.Dispose(); throw; }
     }
 
     private Gemma4MultimodalPipeline(Accelerator accelerator, Stream textStream, GGUFModel model,

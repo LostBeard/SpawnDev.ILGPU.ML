@@ -197,6 +197,10 @@ first latent frame, whose tokens then see timestep 0 (`min(t, (1 - strength) * 1
 longer than two latent frames also replaces the latent frames after its first two. Without conditions the pipeline is the text-to-video `LTXPipeline` as before. `PromptEmbedding` takes a T5 output
 instead of the prompt (no text encoder loaded), `DenoiseAsync` returns the latent before the decode, and `PosteriorNoise` / `ConditionNoise` / `StepNoise` take another implementation's draws.
 
+**A clean drawing that stands still:** the model learned from frames of compressed video, and a picture without any trace of compression can come out as a still. So the pipeline gives a picture a light blur and the losses of a JPEG of
+quality 50 before it is encoded, on the device (`JpegLossKernels`); Lightricks' own code does the same with one frame of H.264. `LtxCondition.Compression` sets another amount (1 to 99, quality 100 - `Compression`) or none (0). Ready
+`Pixels` are taken as they are.
+
 Files (`tools/ltx-harness/reference`): `export_dit_bf16.py` (the single-file checkpoint to the Wan layout, q/k/v fused; 3.6 GB; `quantize_streaming.py` makes the 8-bit one, 2.0 GB), `export_t5_bf16.py` (8.9 GB / 8-bit
 5.0 GB), `export_vae_f16.py` (the decoder, 1.0 GB), `export_vae_encoder_f16.py` (the encoder, 1.4 GB, loaded only with conditions), the T5 `tokenizer.json`. `export_upsampler_f16.py` (the x2 latent upscaler, 253 MB, loaded only for the two-pass recipe). `LtxPaths.InFolder` / `InRepo` name them. models.spawndev.com serves them as `LostBeard/LTX-Video-2B-0.9.8-distilled-ILGPU` (`LtxPipeline.DefaultRepo`: bf16 and 8-bit DiT, 8-bit T5, VAE decoder and encoder, the latent upscaler with its own licence file, tokenizer, the licence and the change notices).
 

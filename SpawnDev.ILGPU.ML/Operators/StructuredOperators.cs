@@ -1518,9 +1518,9 @@ public class ScatterNDOperator(OperatorRegistry reg) : IOnnxOperator
         // Copy data to output first
         output.Data.SubView(0, data.ElementCount).CopyFrom(data.Data.SubView(0, data.ElementCount));
 
-        // Read indices from GPU (small tensor, constant in most models)
+        // Read indices from GPU (small tensor, constant in most models). Without a reduction only a few of them are applied one by one: each is a launch
         var idxFloats = ctx.TryGetInputValues(1);
-        if (idxFloats == null)
+        if (idxFloats == null || (reduction == "none" && indices.ElementCount > 4 * Math.Max(1, indices.Shape[^1]) && indices.Shape[^1] <= data.Shape.Length))
         {
             // ⚠️ This used to "fall back to identity", in its own words - the updates were DISCARDED and
             // the output was just a copy of data. Runtime indices are the normal case, so that was the

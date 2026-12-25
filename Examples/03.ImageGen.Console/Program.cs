@@ -97,6 +97,7 @@ async Task<int> Run(string firstPrompt, Options o, bool interactive)
 {
     // The application owns the accelerator (library code never disposes it). Prefer CUDA (the verified path),
     // then OpenCL, then whatever ILGPU prefers.
+    SpawnDev.ILGPU.CudaKernelStore.Enabled = true;      // CUDA: kernels are compiled once and kept on disk (local application data); the next start loads them
     using var context = MLContext.Create().ToContext();
     var cuda = context.GetCudaDevices();
     var opencl = context.GetCLDevices();

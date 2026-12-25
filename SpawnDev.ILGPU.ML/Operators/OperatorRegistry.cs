@@ -64,7 +64,7 @@ public class OperatorRegistry : IDisposable
         "Range", "Reciprocal", "ReduceL1", "ReduceL2", "ReduceLogSum", "ReduceLogSumExp", "ReduceMax", "ReduceMean",
         "RoPE", "ShortConv", "GatedDeltaNet", "HCExpand", "HCNorm", "HCGate", "HCMix", "HCCombine", "PLEEmbed", "PLEGate", "PLEConv", "BlockSelect", "PictureRows",
         // gradient ops emitted by the training autograd (Training/BackwardKernels.cs)
-        "RMSNormGrad", "SwiGLUGrad", "RoPEGrad", "SoftmaxCrossEntropyLossGrad", "FusedAttentionGrad", "MatMulGradInput", "GatherRowsGrad", "LoraLinear", "LoraLinearGrad", "MatMulGroup", "GateUpSwiGLUDown",
+        "RMSNormGrad", "SwiGLUGrad", "RoPEGrad", "SoftmaxCrossEntropyLossGrad", "FusedAttentionGrad", "MatMulGradInput", "HeadLossAndGrad", "GatherRowsGrad", "LoraLinear", "LoraLinearGrad", "MatMulGroup", "GateUpSwiGLUDown",
         "ReduceMin", "ReduceProd", "ReduceSum", "ReduceSumSquare", "Relu", "Reshape", "Resize", "ReverseSequence",
         "RMSNormalization",
         "RoiAlign", "Round", "STFT", "Scan", "Scatter", "ScatterElements", "ScatterND", "Selu",
@@ -500,6 +500,7 @@ public class OperatorRegistry : IDisposable
         Register(new SoftmaxCrossEntropyLossGradOperator(this));
         Register(new FusedAttentionGradOperator(this));
         Register(new MatMulGradInputOperator(this));
+        Register(new HeadLossAndGradOperator(this));
         Register(new LoraLinearOperator(this));
         Register(new MatMulGroupOperator(this));
         Register(new GateUpSwiGLUDownOperator(this));
@@ -582,7 +583,7 @@ public class OperatorRegistry : IDisposable
     internal long ReleaseScratch()
     {
         if (ScratchPinned) return 0;
-        long freed = Conv2D.ReleaseScratch() + ConvGemm.ReleaseScratch() + FusedAttention.ReleaseScratch() + FusedDequant.ReleaseScratch();
+        long freed = Conv2D.ReleaseScratch() + ConvGemm.ReleaseScratch() + FusedAttention.ReleaseScratch() + FusedDequant.ReleaseScratch() + Scatter.ReleaseScratch();
         foreach (var op in _ops.Values) freed += op switch { FusedAttentionOperator attention => attention.ReleaseScratch(), FusedLinearOperator linear => linear.ReleaseScratch(), _ => 0 };
         return freed;
     }

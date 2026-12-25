@@ -6,6 +6,13 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 Needs SpawnDev.ILGPU 5.4.97 (recorded WebGPU steps that stop on the device and go on, `WebGPUStoppablePlan`; local arrays of more than 32 elements since 5.4.96).
 
+**PyTorch checkpoints**
+
+- **`PyTorchLoader` and `InferenceSession.CreateFromPyTorch` read the files torch.save writes.** Before, the names were found and no weight was loaded: the reader looked for the type and the place of the values one position off, and did not
+  know half of the commands. Now all commands of pickle protocols 0 to 5 are known (still without running anything of the file), and so are views (transposed, expanded, every second column), shared weights, `nn.Parameter`, whole modules
+  saved by `torch.save(model)`, the files of training runs (the weights under `state_dict`, `model_state_dict` or `model`, without the optimizer) and **the format before PyTorch 1.6**. New: `PyTorchCheckpoint.Tensors`,
+  `PyTorchLoader.ToSafeTensors`, which gives the weights to everything that reads SafeTensors without copying them, `TensorMeta.Stride`. `TensorMeta.DType` is now PyTorch's own name (`float32`), never the class (`torch.FloatStorage`).
+
 **Changes in the API**
 
 - **Breaking: `GatedDeltaNetKernel.Forward(qkv, a, b, ...)` takes q, k and v in one buffer,** `[seq, 2 * numKHeads * headKDim + numVHeads * headVDim]`: a token's q heads, then its k heads (both L2-normed), then its v heads. The
@@ -31,6 +38,8 @@ Needs SpawnDev.ILGPU 5.4.97 (recorded WebGPU steps that stop on the device and g
 - Gemma 4's prompts are what Google's own chat templates write, for all sizes: the system turn, thinking on and off, tools, tool calls and their results, and earlier answers without their thoughts.
 - Gemma on WebGPU: a sliding window was lost when a decode step was captured and replayed; the windowed blocks then attended to the whole context.
 - The demo's `/video` page draws at 832x480 unless told otherwise. Its old default, 640x352, is below what Wan 2.2 can draw cleanly: colours were posterised and surfaces blotchy, in the official implementation too.
+- LTX-Video, picture to video: the picture gets a light blur and the losses of a JPEG of quality 50 before it is encoded, on the device, as Lightricks' own code does it with a frame of H.264. The model learned from compressed video and let a
+  flawless drawing stand still (found by Worf). `LtxCondition.Compression` sets the amount, 0 turns it off; ready `Pixels` are taken as they are.
 - LFM2 on WebGPU goes on from the last answer in a chat's next turn; it read the whole prompt again. And when recording a decode step fails, decoding goes on from the right position (it was two tokens further).
 - `GgufGenerator` computes the logits of the last position only (1 GB less per 1,000 prompt tokens with a vocabulary of 248,320). `lastPositionLogits` on the loaders sets it per load.
 
@@ -45,6 +54,13 @@ Needs SpawnDev.ILGPU 5.4.97 (recorded WebGPU steps that stop on the device and g
 - Fixed: `OpfsModelCache` in Firefox did not get over the visitor clearing the site's storage while the page is open; the next download failed.
 - [Docs/language-models.md](Docs/language-models.md): chats from GGUF files, the two engines, memory, pictures.
 - **Gemma 4 E2B and E4B**, by Joshua Bredwell (`Rpgdudester`, #4): the last blocks attend over the keys and values of an earlier one, and every block adds an embedding of its own, read row by row from the file. Text only so far. Google's own Q4_0 files give llama.cpp's tokens (171 of 171 each, fed the same text), at 22 and 38 ms a token on an RTX 4070 with CUDA.
+- **The same mesh every time:** TRELLIS.2's device simplifier (`GpuMeshSimplifier`) summed the vertices' errors in the order the threads ran, so one picture and one seed could give two slightly different GLB files. (found by Worf)
+- **LoRA training in a browser and on small cards:** `GgufLoraTrainer.CreateFromStreamAsync` takes any seekable stream (a model in OPFS) and never holds the file in memory. With `LossOnLabeledPositionsOnly` the logits exist for a part of
+  the labelled positions at a time: 825 of them with Qwen3's 151,936 tokens asked for three buffers of 512 MB, now for one of 64 MB. Same loss and gradients. (Worf)
+- **Pictures that stay on the device, also from SD Turbo:** `ImageGenerationInput.DeviceImage` gives `ImageGenerationResult.DeviceImage`, as FLUX.2 does. `ImageTensorKernels.FromRgba` and `ToRgba` turn packed pixels (a canvas, a
+  PNG file) into such a picture and back. `Flux2ReferenceImage.FromPrepared` takes a reference picture that `Flux2ReferencePrep.PrepareDeviceAsync` has shrunk already: of ten large photos only one at a time lies on the device in full size. `ModelResidency.EnsureRoomForAsync(key, extraBytes)` makes room for one run that needs more than usual, beside a model that is loaded. (Worf)
+- **A picture can be stopped:** `Cancel` on `ImageGenerationRequest`, `Flux2Request` and `Flux3Request`, inside a download, before each stage and denoise step and between pictures. The device then holds what a finished
+  picture leaves there. `ImageGenerationPipeline.CreateAsync` (SD Turbo) and `Flux3CaptionWriter.WriteAsync` have overloads with a token.
 - A cancelled request stops while its prompt is read, about half a second of work later at most (or one layer, if that takes longer); it used to run to the prompt's end, and the next request waited. Complete parts of the prompt stay
   (1,024 tokens each on the batch decoder and with mixtures of experts), and the same prompt goes on behind them. `InferenceSession.RunDecodeStepAsync` takes a `CancellationToken`, and `GenerationStats.PrefillTokens` says how much of a cancelled prompt was read.
 - **A system text is read once** with Qwen4, Qwen3.5 and LFM2 too, whose states describe one position: a new conversation with the same system text, or a history that differs from what was generated, had the whole prompt read again. Now it goes on
@@ -69,6 +85,8 @@ Needs SpawnDev.ILGPU 5.4.97 (recorded WebGPU steps that stop on the device and g
 
 **Faster**
 
+- **Picture, video and 3D models start sooner in the browser:** the large matrix products they share had one shader for every kind of weights, with the end of the kernel written out 64 times. Now each kind has a small shader of its own
+  (13,289 -> 259 basic blocks), and the pages build only what they use, while the model still downloads. The first launch in Chrome on an RTX 2060: 21 s before, about 1 s now, with the same bits and the same speed afterwards.
 - **Attention spreads its keys over many thread groups** (WebGPU, OpenCL, CUDA; no subgroups needed). RTX 4070:
   a decode step at 1,024 keys on WebGPU 1.5-1.8 -> 0.11-0.13 ms, at 4,096 keys 5.8-6.8 -> 0.13-0.15 ms; Gemma 3 270M reads 1,769 tokens on WebGPU in 151 ms instead of 2,067, on CUDA in 106 instead of 144, on OpenCL in 125 instead of 173.
 - Attention with a sliding window walks the window instead of every key.
@@ -78,20 +96,37 @@ Needs SpawnDev.ILGPU 5.4.97 (recorded WebGPU steps that stop on the device and g
 - `GgufGenerator` and `GgufTextGenerationPipeline` on WebGPU decode by replaying a recorded step without being asked to (`EnableWebGPUDecodeCapture` was off by default), and Qwen3.5 can (its Gated DeltaNet state had ruled that out).
 - WebGPU submits by the amount of queued work instead of after every heavy node: D-FINE-S 54 / 49 -> 45 / 42 ms a picture.
 - `CopyToHostAsync(offset, count)` reads only that range. After a long prompt every token of a mixture-of-experts model copied a megabyte per block.
+- A GGUF read straight over HTTP in the browser (`FetchRangeStream`) is read in the order of the file, and a range request after a jump begins small. Before, the loader jumped about in the file and each jump asked for 64 MB: by its header, a
+  model of 676 MB (Qwen2.5 0.5B) took 3.3 GB. Loads through the model cache were not affected.
 - Many small ranges of a model in browser storage are read in one call: 32,768 rows in 0.35 s, one by one about 35 s.
 
 **Fixed**
 
-- **Safari ended the page when a mixture-of-experts model took much of the card.** WebKit counts the buffers of a page as its memory, ends it at about 8 GB (a Mac with up to 16 GB of RAM), and is fast until then, so there is
-  nothing to measure, and trying it out ended the page by itself. The loader tries nothing there and takes at most 5.4 GB, with what the page holds already, and leaves a prompt's memory free too: about 2,000 MB for the experts of Qwen4 35B-A3B.
 - **Two tabs that load the same model:** one loads it, the others wait and then open the same files. Before, the second tab wrote parts the first one had stored and could set a finished entry back to "not complete" while the first was
   reading it. New: `IExclusiveModelStore.TryHoldAsync` (one lock of the browser per entry) and `ModelDownloadProgress.InAnotherTab`, true while another tab is loading the file. Removing or clearing an entry that another tab is loading
   throws, evicting passes over it.
+- **`WavDecoder` read every WAV file as if it had 16 bits:** files of 8, 24 or 32 bits and of floats became noise, more than two channels were mixed up. It reads all of them now, and A-law and mu-law; `WavDecoder.Decode` gives the sample rate too.
+- TensorFlow constants whose last values are all the same are written up to the first of them; the rest was missing.
+- Demo: /whisper took every WAV file for one of 16 kHz, so a usual recording (44.1 or 48 kHz) was heard at the wrong speed. It and /tts take any recording the browser can play now.
+- **Safari ended the page when a mixture-of-experts model took much of the card.** WebKit counts the buffers of a page as its memory, ends it at about 8 GB (a Mac with up to 16 GB of RAM), and is fast until then, so there is
+  nothing to measure, and trying it out ended the page by itself. The loader tries nothing there and takes at most 5.4 GB, with what the page holds already, and leaves a prompt's memory free too: about 2,000 MB for the experts of Qwen4 35B-A3B.
 - **Safari kept a second copy of every downloaded model on the disk,** where neither the page nor the user finds it ([WebKit bug 337393](https://bugs.webkit.org/show_bug.cgi?id=337393)). The store writes its parts through a worker there now;
   other browsers write as before. Needs SpawnDev.SpawnJS 3.0.21.
+- **A download that goes silent goes on:** a connection can stop without an error, and the download then stood still. When nothing has arrived for 15 seconds (`HttpModelDownloader.AskAgainAfter`; longer on a slow line), the part everything waits for
+  is asked for a second time, and the first answer counts. The first request keeps running, so a slow line loses nothing.
+- **A stored model could look as if it were missing,** and was then downloaded again, when it was opened at the moment another tab wrote its record: the record is gone (Chrome) or empty (Safari) for an instant. `OpfsModelCache` now waits for it.
 - ONNX constants stored as int16, uint16, uint32, uint64 or packed int4, uint4, int2 and uint2 are read; a model with one failed to load.
 - Decoding kept every scratch buffer it had outgrown (split K/V attention: 2.1 GB at 32,000 tokens). They grow by doubling now.
 - A run in which a node throws gives its buffers back to the pool.
+- **A model load that ended early kept its memory:** a stop or a lost connection while a GGUF file was loading left every quantized weight on the device until a garbage collection (session engine), and in ONNX files the
+  fp16, integer or bool weight being read. `Gemma4MultimodalPipeline`, `AsyncDepthPipeline` and `PromptMatchScorer` kept their first model when the second failed to load. And when the device was lost, the load
+  reported that the waiting had failed, not why it had ended.
+- **Models that read their file while they run (Gemma 4 E2B and E4B, Qwen4) lost it** when `InferenceSession` had opened it itself in a browser (`CreateFromHuggingFaceAsync`, `CreateFromFileAsync`, `CreateFromGGUFAsync`): it was closed after the
+  load. The session keeps it now and closes it with itself, as `CreateFromGGUFFileAsync` did already.
+- `Flux2Pipeline` and `Flux3Pipeline` loaded their weights with the token given to `CreateAsync`: cancelling it later broke every run.
+- `ScatterND` compared every output element with every update. ZipVoice builds a table of positions that way once the reference and the new sound are longer than about 1,000 frames: 13.3 billion comparisons in one launch, which made Windows
+  reset the driver of a GeForce 940MX. The work now grows with the updates plus the outputs, on every backend but WebGL. (found and measured by Worf)
+- FLUX.2 with a kept transformer: a new prompt loaded the text encoder beside the last picture's 3.2 GB of feature maps. They are freed first.
 - The WebGPU, CUDA and session captures refuse graphs whose launches depend on data read back during the run (mixture-of-experts routing by the host); such a capture ended the CUDA process.
 - `OpfsModelCache` keeps an entry whose files another tab holds open, instead of losing track of it.
 

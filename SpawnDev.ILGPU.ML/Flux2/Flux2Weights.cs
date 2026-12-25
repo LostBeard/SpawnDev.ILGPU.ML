@@ -68,6 +68,7 @@ public sealed class Flux2Weights : IDisposable, IDeviceSized
     /// </summary>
     public static async Task<Flux2Weights> LoadAsync(Accelerator accelerator, IModelSource source, string repo, string file, int textEncoderLayers, bool finalNorm, CancellationToken cancellationToken = default)
     {
+        _ = Trellis2.DiTKernels.BuildGemmAhead(accelerator, Trellis2.TiledGemm.ModeBf16);
         await using var stream = await source.OpenAsync(repo, file, cancellationToken);
         using var empty = JsonDocument.Parse("{}");
         var w = await GpuWeights.LoadAsync(accelerator, stream, empty.RootElement, $"{repo}/{file}", n => Flux2ComfyFormat.TextEncoderFilter(n, textEncoderLayers, finalNorm), cancellationToken);

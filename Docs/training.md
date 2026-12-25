@@ -17,7 +17,7 @@ The smaller training API (`TrainableModel`: Conv2D, ReLU, max-pool, linear, SGD 
 
 Supported graph ops in the backward pass: Gather (embedding), RMSNorm (and the fused add + norm), MatMul (quantized, low-precision and f32
 weights), Reshape, RoPE (with frequency factors), causal grouped-query attention, SwiGLU, Add, Mul, softmax cross-entropy. These cover the
-llama family as GGUFGraphBuilder builds it. Tested models: a tiny synthetic llama, SmolLM2-360M, llama3.1:8b (Q4_K_M). Other architectures
+llama family as GGUFGraphBuilder builds it. Tested models: a tiny synthetic llama, SmolLM2-360M, Qwen3-0.6B, llama3.1:8b (Q4_K_M). Other architectures
 are untested; one using an op outside this list fails at graph build with the op's name.
 
 Adapter targets: `attn_q`, `attn_k`, `attn_v`, `attn_output`, `ffn_gate`, `ffn_up`, `ffn_down` (PEFT `q_proj` ... `down_proj`).
@@ -35,6 +35,7 @@ var options = new LoraOptions
     LossOnLabeledPositionsOnly = true,  // LM head + loss only where a label is set (the reply), never the full-vocab logits of the prompt
 };
 using var trainer = await GgufLoraTrainer.CreateFromFileAsync(accelerator, "llama3.1-8b.gguf", options);   // streams; files over 2 GB are fine
+// in a browser: GgufLoraTrainer.CreateFromStreamAsync(accelerator, stream, options) with any seekable stream, e.g. a model kept in OPFS
 
 // labels[t] = the token that should FOLLOW position t, or -100 (no loss: the prompt, padding)
 foreach (var (ids, labels) in batch) await trainer.AccumulateAsync(ids, labels);   // sequences of any lengths, one at a time
@@ -90,9 +91,9 @@ llama3.1:8b Q4_K_M, one sequence of 1,600 tokens, rank 16 on q/k/v/o, checkpoint
 | RTX 2060 (sm_75, f16 tensor cores) | **4.53 s** | 31.5 s |
 
 Every speedup is exact: bit-identical to the path it replaced, or gradient-checked (the fused attention backward and LoRA kernels change
-summation order only). 2,560 tokens with a 200-token answer: 2.65 s on the RTX 4070, 8.7 s on the RTX 2060, both within 12 GB. A step's
-memory grows with the number of LABELLED positions (the LM head's logits and their gradient over the vocabulary): label the answer, not the
-prompt (`LossOnLabeledPositionsOnly`).
+summation order only). 2,560 tokens with a 200-token answer: 2.65 s on the RTX 4070, 8.7 s on the RTX 2060, both within 12 GB. With
+`LossOnLabeledPositionsOnly` the LM head and the loss go through the labelled positions in parts, so the logits take 64 MB at most, however long the
+answer and however large the vocabulary. Without it every position's logits and their gradient are kept: 4 bytes x positions x vocabulary, twice.
 
 Where the time goes: the 16-bit tensor-core GEMMs, ~70% of a step on the RTX 4070 (~52 TFLOPS of its ~58 fp32-accumulate peak) and ~80% on
 the RTX 2060, whose GEMMs are DRAM-bound (336 GB/s, 3 MB L2). Profile with `tools/TrainLoraProbe --profile` (per op); add

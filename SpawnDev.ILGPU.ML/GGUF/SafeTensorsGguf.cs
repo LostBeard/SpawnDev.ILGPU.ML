@@ -42,11 +42,8 @@ public static class SafeTensorsGguf
     {
         if (!file.CanSeek) throw new ArgumentException("the tensors are read by offset: a seekable stream is required", nameof(file));
         file.Seek(0, SeekOrigin.Begin);
-        var lenBytes = new byte[8]; await file.ReadExactlyAsync(lenBytes, ct).ConfigureAwait(false);
-        long headerSize = BitConverter.ToInt64(lenBytes);
-        if (headerSize <= 0 || headerSize > 100_000_000) throw new InvalidDataException($"'{name}': invalid SafeTensors header size {headerSize}");
-        var header = new byte[headerSize]; await file.ReadExactlyAsync(header, ct).ConfigureAwait(false);
-        long dataStart = 8 + headerSize;
+        var header = await SafeTensors.SafeTensorsFileReader.ReadHeaderAsync(file, name, ct).ConfigureAwait(false);
+        long dataStart = 8 + header.Length;
         var (tensors, _) = SafeTensors.SafeTensorsFileReader.ParseHeader(name, header, dataStart, file.Length - dataStart);
 
         const string Anchor = "model.embed_tokens.weight";

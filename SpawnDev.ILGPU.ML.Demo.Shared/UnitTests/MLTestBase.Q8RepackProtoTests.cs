@@ -19,7 +19,7 @@ public abstract partial class MLTestBase
     /// layout, on decode shapes. Every launch reads a fresh slice of a 65,536 x 2,048 matrix (~140 MB per layout, past the 4070's 36 MB L2), so the numbers are
     /// DRAM-bound as in a real decode token. A prototype: it decides whether the layout is worth building into the library.
     /// </summary>
-    [TestMethod(Timeout = 900000)]
+    [TestMethod(Timeout = 900000, Category = "Benchmark")]
     public async Task Bench_Q8RepackedLayout_Gemv() => await RunTest(async accelerator =>
     {
         if (accelerator.AcceleratorType is not (AcceleratorType.Cuda or AcceleratorType.WebGPU or AcceleratorType.OpenCL))

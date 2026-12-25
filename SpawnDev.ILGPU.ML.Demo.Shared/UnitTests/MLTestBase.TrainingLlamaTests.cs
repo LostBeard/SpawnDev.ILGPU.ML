@@ -69,7 +69,115 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 300000)]
     public async Task Training_TinyLlama_LoraStepMatchesTorch_LabeledOnly() => await RunTest(accelerator => TinyLlamaLoraStepCheck(accelerator, checkpoint: true, labeledOnly: true));
 
-    private async Task<string> TinyLlamaLoraStepCheck(Accelerator accelerator, bool checkpoint, bool labeledOnly = false)
+    /// <summary>The same with the head's logits formed for three rows at a time: what a long answer and a large vocabulary come to. Same loss, gradients and step as torch's.</summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Training_TinyLlama_LoraStepMatchesTorch_HeadInParts() => await RunTest(async accelerator =>
+    {
+        foreach (var (rows, vocab, bytes, want) in new[] { (825, 151936, 64L << 20, 104), (5, 151936, 64L << 20, 5), (825, 151936, 4L * 151936 * 7, 7), (10, 1000, 1L, 1), (100, 320, 4L * 320 * 20, 16) })
+        {
+            long was = Operators.HeadLossAndGradOperator.PartBytes; Operators.HeadLossAndGradOperator.PartBytes = bytes;
+            try { int got = Operators.HeadLossAndGradOperator.RowsPerPart(rows, vocab); if (got != want) throw new Exception($"{rows} rows of {vocab} words in {bytes} bytes: parts of {got}, expected {want}"); }
+            finally { Operators.HeadLossAndGradOperator.PartBytes = was; }
+        }
+        return await TinyLlamaLoraStepCheck(accelerator, checkpoint: true, labeledOnly: true, headRows: 3);
+    });
+
+    /// <summary>
+    /// The head's operator by itself, against double precision: 40 rows of 256 words in parts of 8, of 7 with a rest of 5, and all at once give the mean loss and every row's gradient, and the pool then holds the logits of one part instead of all.
+    /// (The tiny model cannot show that: the pool rounds up to powers of two, and there 3 rows take what 5 do.)
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task Training_HeadLossAndGrad_HoldsOnePart() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType == AcceleratorType.WebGL) throw new UnsupportedTestException("the loss on labelled rows is not trained on WebGL (GatherRowsGrad scatters)");
+        const int R = 40, K = 16, C = 256; var rng = new Random(5); float[] Noise(int n, double size) => Enumerable.Range(0, n).Select(_ => (float)((rng.NextDouble() - 0.5) * size)).ToArray();
+        float[] h = Noise(R * K, 4), w = Noise(K * C, 2), labels = Enumerable.Range(0, R).Select(_ => (float)rng.Next(C)).ToArray(); double loss = 0; var gradient = new double[R * K];
+        for (int r = 0; r < R; r++)
+        {
+            var z = new double[C]; for (int c = 0; c < C; c++) for (int k = 0; k < K; k++) z[c] += (double)h[r * K + k] * w[k * C + c];
+            double most = z.Max(), sum = z.Sum(v => Math.Exp(v - most)); int label = (int)labels[r]; loss += (Math.Log(sum) + most - z[label]) / R;
+            for (int k = 0; k < K; k++) for (int c = 0; c < C; c++) gradient[r * K + k] += (Math.Exp(z[c] - most) / sum - (c == label ? 1 : 0)) / R * w[k * C + c];
+        }
+        double scale = gradient.Max(g => Math.Abs(g)); var held = new List<long>(); var notes = new List<string>(); long was = Operators.HeadLossAndGradOperator.PartBytes;
+        using var registry = new Operators.OperatorRegistry(accelerator); using var hB = accelerator.Allocate1D(h); using var wB = accelerator.Allocate1D(w); using var labelB = accelerator.Allocate1D(labels);
+        try
+        {
+            foreach (int rows in new[] { 8, 7, R })
+            {
+                Operators.HeadLossAndGradOperator.PartBytes = 4L * C * rows; using var lossB = accelerator.Allocate1D<float>(1); using var gradientB = accelerator.Allocate1D<float>(R * K);
+                var ctx = MakeOpCtx(accelerator, [new Tensor(hB.View, [1, R, K]), new Tensor(wB.View, [K, C]), new Tensor(labelB.View, [R])], [new Tensor(lossB.View, [1]), new Tensor(gradientB.View, [1, R, K])], registry: registry);
+                using var pool = ctx.Pool; registry.Resolve("HeadLossAndGrad").Execute(ctx); await accelerator.SynchronizeAsync(); held.Add(pool.FreeBucketedBytes);
+                double lossOff = Math.Abs((await lossB.CopyToHostAsync<float>(0, 1))[0] - loss); var got = await gradientB.CopyToHostAsync<float>(0, R * K); double off = got.Select((g, i) => Math.Abs(g - gradient[i])).Max();
+                notes.Add($"parts of {rows}: loss off by {lossOff:E1} of {loss:F3}, gradient by {off / scale:E1}, {held[^1]:N0} bytes held");
+                if (!(lossOff <= 3e-5 * loss && off <= 3e-5 * scale)) throw new Exception("not the loss and gradient of double precision: " + string.Join("; ", notes));
+            }
+        }
+        finally { Operators.HeadLossAndGradOperator.PartBytes = was; }
+        if (held[2] - held[0] < 4L * C * (R - 8)) throw new Exception("parts save no memory: " + string.Join("; ", notes));
+        return string.Join("; ", notes);
+    });
+
+    /// <summary>A trainer from a stream that can only be read asynchronously, as a file in a browser is, begins where the one from the bytes begins: same loss, same gradients.</summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Training_TinyLlama_FromAStream_IsTheSameTrainer() => await RunTest(async accelerator =>
+    {
+        var (gguf, refDoc) = await LoadTinyLlamaTrainFixture(); using var _ = refDoc; var tokens = refDoc.RootElement.GetProperty("tokens").EnumerateArray().Select(t => t.GetInt32()).ToArray();
+        var labels = tokens.Select((_, t) => t < tokens.Length - 1 ? tokens[t + 1] : -100).ToArray(); var options = new SpawnDev.ILGPU.ML.Training.LoraOptions { Targets = new[] { "attn_q", "attn_v" }, Rank = 4, Seed = 3 };
+        using var bytes = SpawnDev.ILGPU.ML.Training.GgufLoraTrainer.Create(accelerator, gguf, options); float want = await bytes.StepAsync(tokens, labels, update: false); var gradients = await bytes.GetGradientsAsync();
+        var file = new AsyncReads(gguf); var stages = new List<string>(); SpawnDev.ILGPU.ML.Training.GgufLoraTrainer streamed;
+        await using (file) streamed = await SpawnDev.ILGPU.ML.Training.GgufLoraTrainer.CreateFromStreamAsync(accelerator, file, options, (stage, _) => stages.Add(stage));      // closed before the first step
+        using (streamed)
+        {
+            float loss = await streamed.StepAsync(tokens, labels, update: false); if (loss != want) throw new Exception($"loss {loss} from the stream, {want} from the bytes");
+            foreach (var (name, g) in await streamed.GetGradientsAsync()) if (!g.SequenceEqual(gradients[name])) throw new Exception($"{name}: another gradient");
+            if (stages.Count == 0 || gradients.Values.All(g => g.All(v => v == 0))) throw new Exception($"{stages.Count} progress reports, or no gradient at all: this tests nothing");
+        }
+    });
+
+    /// <summary>Training reads every position's logits, also in an app that asked for the last position's only (what generating text needs).</summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Training_TinyLlama_IgnoresTheLastPositionSwitch() => await RunTest(async accelerator =>
+    {
+        var (gguf, refDoc) = await LoadTinyLlamaTrainFixture(); using var _ = refDoc; var tokens = refDoc.RootElement.GetProperty("tokens").EnumerateArray().Select(t => t.GetInt32()).ToArray();
+        var labels = tokens.Select((_, t) => t < tokens.Length - 1 ? tokens[t + 1] : -100).ToArray(); var options = new SpawnDev.ILGPU.ML.Training.LoraOptions { Targets = new[] { "attn_q", "attn_v" }, Rank = 4, Seed = 3 };
+        var losses = new List<float>(); bool was = GGUF.GGUFGraphBuilder.EnableLastPositionLogits;
+        try
+        {
+            foreach (var (last, stream) in new[] { (false, false), (true, false), (true, true) })
+            {
+                GGUF.GGUFGraphBuilder.EnableLastPositionLogits = last;
+                using var trainer = stream ? await SpawnDev.ILGPU.ML.Training.GgufLoraTrainer.CreateFromStreamAsync(accelerator, new MemoryStream(gguf, writable: false), options) : SpawnDev.ILGPU.ML.Training.GgufLoraTrainer.Create(accelerator, gguf, options);
+                losses.Add(await trainer.StepAsync(tokens, labels, update: false));
+            }
+        }
+        finally { GGUF.GGUFGraphBuilder.EnableLastPositionLogits = was; }
+        if (losses.Any(l => l != losses[0] || !(l > 0))) throw new Exception($"losses {string.Join(", ", losses)}: the switch reaches the training graph");
+    });
+
+    /// <summary>A trainer that cannot be built (rank 1 on this model: its adapters would be 64 values, which the loader keeps as constants) gives the model back.</summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Training_TinyLlama_ARefusedRank_GivesTheModelBack() => await RunTest(async accelerator =>
+    {
+        var (gguf, refDoc) = await LoadTinyLlamaTrainFixture(); using var _ = refDoc; long Held() => accelerator.AllocatedDeviceBytes;
+        var options = new SpawnDev.ILGPU.ML.Training.LoraOptions { Targets = new[] { "attn_q", "attn_v" }, Rank = 1 }; await accelerator.SynchronizeAsync(); long before = Held(); string? why = null;
+        foreach (bool stream in new[] { false, true })
+        {
+            try { using var t = stream ? await SpawnDev.ILGPU.ML.Training.GgufLoraTrainer.CreateFromStreamAsync(accelerator, new MemoryStream(gguf, writable: false), options) : SpawnDev.ILGPU.ML.Training.GgufLoraTrainer.Create(accelerator, gguf, options); }
+            catch (NotSupportedException ex) { why = ex.Message; }
+            if (why?.Contains("LoRA tensors must exceed 64") != true) throw new Exception($"ended with {why ?? "a trainer"}: this tests nothing");
+            await accelerator.SynchronizeAsync(); long left = Held() - before;
+            if (left >= 16_000) throw new Exception($"{left} bytes are still on the device after a trainer that was refused ({(stream ? "stream" : "bytes")}, a file of {gguf.Length})");
+        }
+    });
+
+    private async Task<string> TinyLlamaLoraStepCheck(Accelerator accelerator, bool checkpoint, bool labeledOnly = false, int headRows = 0)
+    {
+        long partBytes = Operators.HeadLossAndGradOperator.PartBytes;
+        try { return await TinyLlamaLoraStepCheckIn(accelerator, checkpoint, labeledOnly, headRows); }
+        finally { Operators.HeadLossAndGradOperator.PartBytes = partBytes; }
+    }
+
+    private async Task<string> TinyLlamaLoraStepCheckIn(Accelerator accelerator, bool checkpoint, bool labeledOnly, int headRows)
     {
         if (labeledOnly && accelerator.AcceleratorType == AcceleratorType.WebGL)
             throw new UnsupportedTestException("the labelled-positions loss scatters rows (GatherRowsGrad), which WebGL cannot");
@@ -95,6 +203,11 @@ public abstract partial class MLTestBase
             LossOnLabeledPositionsOnly = labeledOnly,
         };
         using var trainer = SpawnDev.ILGPU.ML.Training.GgufLoraTrainer.Create(accelerator, gguf, options);
+        if (headRows > 0)
+        {
+            Operators.HeadLossAndGradOperator.PartBytes = 4L * trainer.VocabSize * headRows; int marked = labels.Count(l => l != -100);
+            if (marked <= headRows) throw new Exception($"{marked} labelled rows in parts of {headRows}: this tests nothing");
+        }
         if (trainer.Adapters.Count != lora.Count / 2) throw new Exception($"{trainer.Adapters.Count} adapters, expected {lora.Count / 2}");
 
         float loss = await trainer.StepAsync(tokens, labels, update: true);
@@ -184,4 +297,14 @@ public abstract partial class MLTestBase
         if (trainer.Step != 1 || trainer.AccumulatedSequences != 0) throw new Exception($"Step {trainer.Step}, AccumulatedSequences {trainer.AccumulatedSequences} after ApplyAsync");
         return line;
     });
+}
+
+// a file of a browser: there is no synchronous Read
+file sealed class AsyncReads(byte[] bytes) : MemoryStream(bytes)
+{
+    public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException("read synchronously");
+    public override int Read(Span<byte> buffer) => throw new NotSupportedException("read synchronously");
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct) => Task.FromResult(Take(buffer.AsSpan(offset, count)));
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default) => new(Take(buffer.Span));
+    private int Take(Span<byte> to) { int n = (int)Math.Min(to.Length, Length - Position); bytes.AsSpan((int)Position, n).CopyTo(to); Position += n; return n; }
 }

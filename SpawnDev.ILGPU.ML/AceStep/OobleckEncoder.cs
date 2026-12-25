@@ -107,7 +107,7 @@ public sealed class OobleckEncoder : IDisposable
             await _acc.SynchronizeAsync();
             return output;
         }
-        catch { await _acc.SynchronizeAsync(); output.Dispose(); throw; }
+        catch { await _acc.SettleAsync(); output.Dispose(); throw; }
         finally { await _acc.SynchronizeAsync(); a.Dispose(); b.Dispose(); c.Dispose(); }
     }
 

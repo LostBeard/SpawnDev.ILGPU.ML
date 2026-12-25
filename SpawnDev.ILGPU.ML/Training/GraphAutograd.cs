@@ -260,31 +260,29 @@ public static class GraphAutograd
         // ── loss ──
         const string labels = "labels";
         graph.Inputs.Add(new GraphValueInfo { Name = labels, Shape = new[] { 1, -1 } });
+        b.Add("Reshape", new[] { labels }, new[] { "train.labels1d" }, ("shape", new long[] { -1 }));
+        graph.Outputs.Add(new GraphValueInfo { Name = "loss", Shape = new[] { 1 } });
         if (head != null)
         {
-            // gather the hidden rows at the labelled positions, run the head on those only; d hidden = scatter of d rows back into zeros
+            // gather the hidden rows at the labelled positions, run head, loss and gradient on those only, a few rows at a time; d hidden = scatter of d rows back into zeros
             positions = "label_positions";
             graph.Inputs.Add(new GraphValueInfo { Name = positions, Shape = new[] { -1 } });
             string hidden = head.Inputs[0], w = head.Inputs[1];
             b.Add("Gather", new[] { hidden, positions }, new[] { "train.h_sel" }, ("axis", 1L));
-            b.Add("MatMul", new[] { "train.h_sel", w }, new[] { "train.logits_sel" });
-            b.Add("Reshape", new[] { "train.logits_sel" }, new[] { "train.logits2d" }, ("shape", new long[] { -1, vocab }));
+            b.Add("HeadLossAndGrad", new[] { "train.h_sel", w, "train.labels1d" }, new[] { "loss", "train.h_sel.grad" });
+            b.Contribute(hidden, b.Emit("GatherRowsGrad", new[] { "train.h_sel.grad", positions, hidden }, hidden + ".grad_rows"));
+            logits = hidden;   // the sweep starts from the hidden state
         }
-        else b.Add("Reshape", new[] { logits }, new[] { "train.logits2d" }, ("shape", new long[] { -1, vocab }));
-        b.Add("Reshape", new[] { labels }, new[] { "train.labels1d" }, ("shape", new long[] { -1 }));
-        b.Add("SoftmaxCrossEntropyLoss", new[] { "train.logits2d", "train.labels1d" }, new[] { "loss" },
-            ("reduction", "mean"), ("ignore_index", (long)ignoreIndex));
-        b.Add("SoftmaxCrossEntropyLossGrad", new[] { "train.logits2d", "train.labels1d" }, new[] { "train.dlogits2d" },
-            ("reduction", "mean"), ("ignore_index", (long)ignoreIndex));
-        graph.Outputs.Add(new GraphValueInfo { Name = "loss", Shape = new[] { 1 } });
-        if (head != null)
+        else
         {
-            var dsel = b.Emit("MatMulGradInput", new[] { b.ReshapeLike("train.dlogits2d", "train.logits_sel"), head.Inputs[1] }, "train.h_sel.grad");
-            b.Contribute(head.Inputs[0], b.Emit("GatherRowsGrad", new[] { dsel, positions!, head.Inputs[0] }, head.Inputs[0] + ".grad_rows"));
-            logits = head.Inputs[0];   // the sweep starts from the hidden state
+            b.Add("Reshape", new[] { logits }, new[] { "train.logits2d" }, ("shape", new long[] { -1, vocab }));
+            b.Add("SoftmaxCrossEntropyLoss", new[] { "train.logits2d", "train.labels1d" }, new[] { "loss" },
+                ("reduction", "mean"), ("ignore_index", (long)ignoreIndex));
+            b.Add("SoftmaxCrossEntropyLossGrad", new[] { "train.logits2d", "train.labels1d" }, new[] { "train.dlogits2d" },
+                ("reduction", "mean"), ("ignore_index", (long)ignoreIndex));
+            // d logits = reshape(d logits2d) back to logits' shape
+            b.Contribute(logits, b.ReshapeLike("train.dlogits2d", logits));
         }
-        // d logits = reshape(d logits2d) back to logits' shape
-        else b.Contribute(logits, b.ReshapeLike("train.dlogits2d", logits));
 
         // ── which values carry a gradient: everything downstream of a parameter ──
         var requires = new HashSet<string>(parameters);

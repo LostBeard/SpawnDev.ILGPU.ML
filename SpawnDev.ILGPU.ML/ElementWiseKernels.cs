@@ -658,31 +658,33 @@ public class ElementWiseKernels : IDisposable
         ReluKernel(count, input, output);
     }
 
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _subKernel;
     /// <summary>Element-wise subtract: output = a - b</summary>
     public void Sub(ArrayView1D<float, Stride1D.Dense> a,
         ArrayView1D<float, Stride1D.Dense> b,
         ArrayView1D<float, Stride1D.Dense> output, int count)
     {
-        var kernel = _accelerator.LoadAutoGroupedStreamKernel<Index1D,
+        _subKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>>(
             (Index1D idx, ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> y,
              ArrayView1D<float, Stride1D.Dense> o) => { o[idx] = x[idx] - y[idx]; });
-        kernel(count, a, b, output);
+        _subKernel(count, a, b, output);
     }
 
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, float>? _leakyReluKernel;
     /// <summary>LeakyReLU: output = x >= 0 ? x : alpha * x</summary>
     public void LeakyReLU(ArrayView1D<float, Stride1D.Dense> input,
         ArrayView1D<float, Stride1D.Dense> output, int count, float alpha)
     {
-        var kernel = _accelerator.LoadAutoGroupedStreamKernel<Index1D,
+        _leakyReluKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, float>(
             (Index1D idx, ArrayView1D<float, Stride1D.Dense> inp, ArrayView1D<float, Stride1D.Dense> outp, float a) =>
             {
                 float x = inp[idx];
                 outp[idx] = x >= 0f ? x : a * x;
             });
-        kernel(count, input, output, alpha);
+        _leakyReluKernel(count, input, output, alpha);
     }
 
     public void Add(ArrayView1D<float, Stride1D.Dense> a,

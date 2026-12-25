@@ -115,6 +115,21 @@ public sealed class SafeTensorsFileReader : IDisposable
         if (!fits || bytes != left) throw new InvalidDataException($"'{name}': tensor '{key}' is {dtype} [{string.Join(", ", shape)}] and has {left} bytes");
     }
 
+    /// <summary>The JSON at the start of a SafeTensors stream, which stands behind it afterwards. How long it is only the file itself says, so memory is taken as the bytes come.</summary>
+    internal static async Task<byte[]> ReadHeaderAsync(Stream stream, string name, CancellationToken ct)
+    {
+        var length = new byte[8]; await stream.ReadExactlyAsync(length, ct).ConfigureAwait(false);
+        long size = BitConverter.ToInt64(length);
+        if (size <= 0 || size > 100_000_000) throw new InvalidDataException($"'{name}': not a SafeTensors file (header size {size})");
+        var header = new byte[Math.Min(size, 1 << 20)];
+        for (int at = 0; ;)
+        {
+            await stream.ReadExactlyAsync(header.AsMemory(at), ct).ConfigureAwait(false);
+            at = header.Length; if (at == size) return header;
+            Array.Resize(ref header, (int)Math.Min(size, 2L * at));
+        }
+    }
+
     /// <summary>No two tensors have the same bytes, the format forbids it: a small file could otherwise name them as often as it likes. In the order of the file.</summary>
     internal static void RequireApart(string name, IEnumerable<SafeTensorInfo> tensors)
     {

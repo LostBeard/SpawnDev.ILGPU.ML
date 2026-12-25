@@ -71,6 +71,12 @@ public sealed class LtxCondition
     public int FrameIndex { get; init; }
     /// <summary>1 = hard conditioning (the frames stay the condition, the model only sees them); below 1 the condition is blended with the starting noise and denoised from (1 - strength).</summary>
     public float Strength { get; init; } = 1f;
+    /// <summary>
+    /// The model learned from compressed video and takes a flawless still, a drawing most of all, for a scene in which nothing happens. So a picture first gets a light blur and the losses of a JPEG of quality 100 - this, on the device
+    /// (<see cref="JpegLossKernels"/>). null: 50 for <see cref="Rgb"/> and <see cref="Images01"/>, nothing for <see cref="Pixels"/>, which are ready. 0: nothing. 1 to 99: that much.
+    /// Lightricks' own code blurs every picture the same way and passes it through one frame of H.264 at CRF 29; that takes from photos as much as quality 50 to 60, from drawings as much as 35 to 40 (<c>crf_vs_jpeg.py</c>, 2026-12-24).
+    /// </summary>
+    public int? Compression { get; init; }
 
     /// <summary>One picture at <paramref name="frameIndex"/> (0: image-to-video).</summary>
     public static LtxCondition Image(byte[] rgb, int width, int height, int frameIndex = 0, float strength = 1f)
@@ -267,8 +273,9 @@ public sealed class LtxPipeline : IDisposable
     /// <summary>Files on disk: <paramref name="paths"/> are file paths (<see cref="LtxPaths.InFolder"/>).</summary>
     public LtxPipeline(Accelerator accelerator, LtxPaths paths) : this(accelerator, new LocalFolderModelSource(""), "", paths) { }
 
-    private async Task<GpuWeights> LoadWeightsAsync(string file, CancellationToken ct)
+    internal async Task<GpuWeights> LoadWeightsAsync(string file, CancellationToken ct)
     {
+        _ = Trellis2.DiTKernels.BuildGemmAhead(_acc, Trellis2.TiledGemm.ModeBf16, Trellis2.TiledGemm.ModeF16, Trellis2.TiledGemm.ModeF16 | Trellis2.TiledGemm.ModeGather);      // the transformer, and the VAE's products and convolutions
         await using var stream = await _source.OpenAsync(_repo, file, ct);
         using var empty = System.Text.Json.JsonDocument.Parse("{}");
         return await GpuWeights.LoadAsync(_acc, stream, empty.RootElement, file, cancellationToken: ct);
@@ -336,6 +343,7 @@ public sealed class LtxPipeline : IDisposable
         using (var t5 = await UmT5Encoder.CreateAsync(_acc, _source, _repo, _paths.TextEncoder, ct))
         {
             report("text", 0, "encoding the prompt");
+            t5.LayerDone = (done, of) => report("text", (double)done / of, $"encoding the prompt: layer {done} of {of}");
             ctx = await t5.EncodeAsync(ids, ct);
         }
         _prompts.Add((prompt, ctx));
@@ -578,7 +586,7 @@ public sealed class LtxPipeline : IDisposable
             Report("denoise", (s + 1.0) / steps, $"step {s + 1} of {steps}");
         }
         }
-        catch { await _acc.SynchronizeAsync(); lat.Dispose(); throw; }
+        catch { await _acc.SettleAsync(); lat.Dispose(); throw; }
         return lat;                                                                      // drained by the last step's SynchronizeAsync
     }
 
@@ -610,12 +618,17 @@ public sealed class LtxPipeline : IDisposable
     }
 
     /// <summary>The condition's first <paramref name="keep"/> frames as pixels [3, keep, H, W] in [-1, 1] at the output size, in a device buffer the caller owns.</summary>
-    private MemoryBuffer1D<float, Stride1D.Dense> ConditionPixelsDevice(LtxCondition c, LtxRequest req, int keep, LtxKernels lk)
+    internal static async Task<MemoryBuffer1D<float, Stride1D.Dense>> ConditionPixelsAsync(Accelerator acc, LtxCondition c, LtxRequest req, int keep, LtxKernels lk)
     {
-        if (c.Images01 is not { } img) return _acc.Allocate1D(ConditionPixels(c, req, keep));
-        var o = _acc.Allocate1D<float>(3L * keep * req.Height * req.Width);
-        lk.ImageCover(img, o.View, c.Width, c.Height, req.Width, req.Height, keep);
-        return o;
+        var o = c.Images01 == null ? acc.Allocate1D(ConditionPixels(c, req, keep)) : acc.Allocate1D<float>(3L * keep * req.Height * req.Width);
+        try
+        {
+            if (c.Images01 is { } img) lk.ImageCover(img, o.View, c.Width, c.Height, req.Width, req.Height, keep);
+            int loss = c.Compression ?? (c.Pixels == null ? 50 : 0);
+            if (loss != 0) await new JpegLossKernels(acc).ApplyAsync(o.View, req.Width, req.Height, keep, 100 - loss, soften: true);
+            return o;
+        }
+        catch { await acc.SettleAsync(); o.Dispose(); throw; }
     }
 
     /// <summary>The condition's pixels [3, keep, H, W] in [-1, 1] at the output size, from the host forms (<see cref="LtxCondition.Pixels"/>, <see cref="LtxCondition.Rgb"/>).</summary>
@@ -696,7 +709,7 @@ public sealed class LtxPipeline : IDisposable
                     var (c, frames, nc, extra) = conds[i];
                     float s = c.Strength;
                     var post = req.PosteriorNoise?.ElementAtOrDefault(i) ?? Gaussian(128L * nc * hw, req.Seed + 1000 + i);
-                    using var px = ConditionPixelsDevice(c, req, frames, lk);
+                    using var px = await ConditionPixelsAsync(_acc, c, req, frames, lk);
                     using var cl = await enc.EncodeDeviceAsync(px.View, frames, req.Height, req.Width, post);   // [128, nc, h, w], drained
                     if (c.FrameIndex == 0)
                     {
@@ -725,7 +738,7 @@ public sealed class LtxPipeline : IDisposable
             }
             Report("conditions", 1, $"{req.Conditions!.Count} condition(s)");
         }
-        catch { await _acc.SynchronizeAsync(); lat.Dispose(); throw; }
+        catch { await _acc.SettleAsync(); lat.Dispose(); throw; }
         Array.Copy(Coords(Fz, h, w, 0, req.FrameRate), 0, coords, extraTokens * 3, N * 3);
         for (int k = 0; k < N; k++) mask[extraTokens + k] = frameMask[k / hw];
 

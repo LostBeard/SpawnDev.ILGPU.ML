@@ -327,26 +327,23 @@ public static class TFGraphDefGraphBuilder
         else if (floatVals.Count > 0)
         {
             result = floatVals.ToArray();
-            // TF broadcasts scalar float_val to fill the tensor
-            if (result.Length == 1 && totalElements > 1)
-                result = Spread(result[0], totalElements, ref spread);
+            if (result.Length < totalElements) result = Spread(result, totalElements, ref spread);
         }
         else if (intVals.Count > 0)
         {
             result = intVals.Select(v => (float)v).ToArray();
-            if (result.Length == 1 && totalElements > 1)
-                result = Spread(result[0], totalElements, ref spread);
+            if (result.Length < totalElements) result = Spread(result, totalElements, ref spread);
         }
 
         return (result, shape);
     }
 
-    // One value stands for a whole constant, so a file of a few bytes can ask for any amount of memory: all constants written that way may take 256 MB together (they are masks and biases of small models).
+    // A constant whose last values are all the same is written up to the first of them (one value may stand for all), so a file of a few bytes can ask for any amount of memory: all constants written that way may take 256 MB together (they are masks and biases of small models).
     private const long MostSpread = 1L << 26;
-    private static float[] Spread(float value, long count, ref long spread)
+    private static float[] Spread(float[] values, long count, ref long spread)
     {
-        if ((spread += count) > MostSpread) throw new InvalidDataException($"TensorFlow constants of one value each come to {spread:N0} values, and {MostSpread:N0} are allowed");
-        var all = new float[count]; Array.Fill(all, value); return all;
+        if ((spread += count) > MostSpread) throw new InvalidDataException($"TensorFlow constants written with fewer values than they have come to {spread:N0} values, and {MostSpread:N0} are allowed");
+        var all = new float[count]; values.CopyTo(all, 0); all.AsSpan(values.Length).Fill(values[^1]); return all;
     }
 
     private static int[] ParseTensorShape(byte[] data)

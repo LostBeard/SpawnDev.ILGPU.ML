@@ -293,6 +293,7 @@ if (args.Contains("--list"))
     var store = new OllamaModelStore();
     if (!store.CacheExists) { Console.WriteLine($"No Ollama cache at {OllamaModelStore.DefaultRoot()}. Set OLLAMA_MODELS or pull a model."); return; }
 
+    SpawnDev.ILGPU.CudaKernelStore.Enabled = true;      // CUDA: kernels are compiled once and kept on disk (local application data); the next start loads them
     using var serverCtx = MLContext.Create().ToContext();
     var cudaDevs = serverCtx.GetCudaDevices();
     var dev = cudaDevs.Count > 0 ? (Device)cudaDevs[0] : serverCtx.GetPreferredDevice(preferCPU: false);

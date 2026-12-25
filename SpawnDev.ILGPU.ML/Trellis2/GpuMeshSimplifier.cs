@@ -356,6 +356,7 @@ public sealed class GpuMeshSimplifier
         LastRounds = new List<(int, int)>();
         var count = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV>(CountImpl);
         var fill = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, IV>(FillImpl);
+        var sortList = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV>(DeviceUvAtlas.SortListImpl);
         var quadric = _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, IV, IV, IV>(QuadricImpl);
         var best = _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, IV, IV, IV, IV>(BestEdgeImpl);
         var ring = _acc.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, IV, IV, IV>(RingMinImpl);
@@ -395,7 +396,11 @@ public sealed class GpuMeshSimplifier
                 count(nf, cur.View, vcount.View);
                 await _sk.ExclusiveScanAsync(vcount.View, nv, vstart.View);
                 fill(nf, cur.View, vstart.View, vfill.View, vfaces.View);
-                if (round == 0) quadric(nv, pos.View, org.View, Q.View, cur.View, vstart.View, vfaces.View);
+                if (round == 0)
+                {
+                    sortList(nv, vstart.View, vfaces.View);      // the threads fill the lists in any order, and a sum of floats depends on its order: without this the same mesh came out different from run to run. Everything after it only compares
+                    quadric(nv, pos.View, org.View, Q.View, cur.View, vstart.View, vfaces.View);
+                }
                 best(nv, pos.View, org.View, Q.View, cur.View, vstart.View, vfaces.View, bestEdge.View);
                 // a few matching passes over the same edge costs: each takes the cheapest edges that do not touch an earlier pass's, so a round collapses a large share of the mesh instead of a sparse local-minimum set
                 fillMinus1(nv, selected.View); blocked.MemSetToZero();

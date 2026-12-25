@@ -134,13 +134,8 @@ internal sealed class SdLoraMerger
         foreach (var spec in loras)
         {
             await using var stream = await spec.Open(ct);
-            var lenBytes = new byte[8];
-            await stream.ReadExactlyAsync(lenBytes, ct);
-            long headerSize = BitConverter.ToInt64(lenBytes);
-            if (headerSize <= 0 || headerSize > 100_000_000) throw new InvalidDataException($"'{spec.Name}': not a safetensors file");
-            var header = new byte[headerSize];
-            await stream.ReadExactlyAsync(header, ct);
-            long pos = 8 + headerSize, length = -1;
+            var header = await SafeTensors.SafeTensorsFileReader.ReadHeaderAsync(stream, spec.Name, ct);
+            long pos = 8 + header.Length, length = -1;
             try { if (stream.CanSeek) length = stream.Length - pos; } catch (NotSupportedException) { }
             var (tensors, _) = SafeTensorsFileReader.ParseHeader(spec.Name, header, pos, length);
             // group the keys by module; keep only modules this checkpoint has (the rest are reported, never uploaded)

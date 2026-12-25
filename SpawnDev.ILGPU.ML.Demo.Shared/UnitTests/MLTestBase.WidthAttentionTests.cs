@@ -216,7 +216,7 @@ public abstract partial class MLTestBase
     /// Plain attention without a mask, by width and length: the tensor-core width kernels (as they are and as a Turing card runs them) against what runs without them, seq-major (a vision tower) and head-major (an ONNX ViT).
     /// From where on do they pay? Medians of 5, after a warm call. CUDA. Lines start with [WidthAttention].
     /// </summary>
-    [TestMethod(Timeout = 300000)]
+    [TestMethod(Timeout = 300000, Category = "Benchmark")]
     public async Task Attn_WidthTensorCores_Benchmark() => await RunTest(async accelerator =>
     {
         if (!CudaCaps.TuringTensorCores(accelerator)) throw new UnsupportedTestException("CUDA sm_75+ tensor cores");

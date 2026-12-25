@@ -56,6 +56,7 @@ public sealed class SdCheckpoint : IDisposable, IDeviceSized
     public static async Task<SdCheckpoint> LoadAsync(Accelerator accelerator, IModelSource source, string repo, string file, SdCheckpointOptions? options = null,
         Action<string, double>? onProgress = null, CancellationToken cancellationToken = default)
     {
+        _ = Trellis2.DiTKernels.BuildGemmAhead(accelerator, Trellis2.TiledGemm.ModeF16, Trellis2.TiledGemm.ModeF16 | Trellis2.TiledGemm.ModeGather);
         await using var stream = await source.OpenAsync(repo, file, cancellationToken);
         return await LoadAsync(accelerator, stream, $"{repo}/{file}", options, onProgress, cancellationToken);
     }
@@ -65,13 +66,8 @@ public sealed class SdCheckpoint : IDisposable, IDeviceSized
         Action<string, double>? onProgress = null, CancellationToken cancellationToken = default)
     {
         options ??= new SdCheckpointOptions();
-        var lenBytes = new byte[8];
-        await stream.ReadExactlyAsync(lenBytes, cancellationToken);
-        long headerSize = BitConverter.ToInt64(lenBytes);
-        if (headerSize <= 0 || headerSize > 100_000_000) throw new InvalidDataException($"'{name}': not a safetensors file (header size {headerSize})");
-        var headerBytes = new byte[headerSize];
-        await stream.ReadExactlyAsync(headerBytes, cancellationToken);
-        long pos = 8 + headerSize, length = -1;
+        var headerBytes = await SafeTensors.SafeTensorsFileReader.ReadHeaderAsync(stream, name, cancellationToken);
+        long pos = 8 + headerBytes.Length, length = -1;
         try { if (stream.CanSeek) length = stream.Length - pos; } catch (NotSupportedException) { }
         var (tensors, _) = SafeTensorsFileReader.ParseHeader(name, headerBytes, pos, length);
         var names = new HashSet<string>(tensors.Select(t => t.Name));

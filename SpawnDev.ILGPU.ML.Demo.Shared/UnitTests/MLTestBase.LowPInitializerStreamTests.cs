@@ -133,7 +133,7 @@ public abstract partial class MLTestBase
     }
 
     // ---- a minimal ONNX ModelProto: input X float[n], initializer W (dtype, raw bytes), Y = Add(X, W), opset 13 ----
-    private static byte[] AddModelWithInitializer(int dtype, byte[] raw, int n, bool asConstant = false, bool wIsOutput = false)
+    private static byte[] AddModelWithInitializer(int dtype, byte[] raw, int n, bool asConstant = false, bool wIsOutput = false, bool twice = false)      // twice: Y = X + W + W2, W2 the same values
     {
         static void Varint(List<byte> o, ulong v) { while (v >= 0x80) { o.Add((byte)(v | 0x80)); v >>= 7; } o.Add((byte)v); }
         static void Tag(List<byte> o, int field, int wire) => Varint(o, (ulong)((field << 3) | wire));
@@ -146,15 +146,18 @@ public abstract partial class MLTestBase
             Str(v, 1, name);
             Bytes(v, 2, Msg(t => Bytes(t, 1, Msg(tt => { Int(tt, 1, 1); Bytes(tt, 2, Msg(s => Bytes(s, 1, Msg(d => Int(d, 1, n))))); }))));
         });
-        var tensor = Msg(t => { Int(t, 1, n); Int(t, 2, dtype); Str(t, 8, "W"); Bytes(t, 9, raw); });      // dims, data_type, name, raw_data (in that order)
-        var node = Msg(nd => { Str(nd, 1, "X"); Str(nd, 1, "W"); Str(nd, 2, "Y"); Str(nd, 3, "add"); Str(nd, 4, "Add"); });
+        byte[] Tensor(string name) => Msg(t => { Int(t, 1, n); Int(t, 2, dtype); Str(t, 8, name); Bytes(t, 9, raw); });
+        var tensor = Tensor("W");      // dims, data_type, name, raw_data (in that order)
+        byte[] Add(string a, string b, string to, string name) => Msg(nd => { Str(nd, 1, a); Str(nd, 1, b); Str(nd, 2, to); Str(nd, 3, name); Str(nd, 4, "Add"); });
+        var node = Add("X", "W", twice ? "XW" : "Y", "add");
         // W as a Constant node instead of an initializer: attribute { name: value, t: tensor, type: TENSOR (4) }
         var constNode = Msg(nd => { Str(nd, 2, "W"); Str(nd, 3, "w_const"); Str(nd, 4, "Constant"); Bytes(nd, 5, Msg(a => { Str(a, 1, "value"); Bytes(a, 5, tensor); Int(a, 20, 4); })); });
         var graph = Msg(g =>
         {
             if (asConstant) Bytes(g, 1, constNode);
-            Bytes(g, 1, node); Str(g, 2, "g");
+            Bytes(g, 1, node); if (twice) Bytes(g, 1, Add("XW", "W2", "Y", "add2")); Str(g, 2, "g");
             if (!asConstant) Bytes(g, 5, tensor);
+            if (twice) Bytes(g, 5, Tensor("W2"));
             Bytes(g, 11, ValueInfo("X")); Bytes(g, 12, ValueInfo("Y"));
             if (wIsOutput) Bytes(g, 12, ValueInfo("W"));
         });

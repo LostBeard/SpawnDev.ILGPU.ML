@@ -28,6 +28,8 @@
     <Version>1.1.2</Version>
     <PackageReleaseNotes>v1.1.2 - the package ships its own LICENSE.txt (MIT, Copyright (c) 2026 Todd Tanner (LostBeard)); 1.1.1 carried a copy of SpawnDev.ILGPU's. No code change. THIRD-PARTY-NOTICES.md (CMUdict, BSD-2-Clause) unchanged.</PackageReleaseNotes>
     <IsPackable>true</IsPackable>
+    <!-- No reflection but its own embedded data: safe to trim and to compile ahead of time; the analyzers of both run on every build. -->
+    <IsAotCompatible>true</IsAotCompatible>
     <GeneratePackageOnBuild>True</GeneratePackageOnBuild>
     <EmbedAllSources>true</EmbedAllSources>
     <DebugType>Embedded</DebugType>
@@ -36,6 +38,7 @@
     <Description>MIT-licensed English grapheme-to-phoneme (text to phoneme) for .NET, with no dependencies and no native binaries. A permissive replacement for GPL-3 espeak-ng as a text-to-speech frontend: CMUdict pronunciation lookup, morphological decomposition for unknown words, and letter-to-sound rules LEARNED from CMUdict and measured on held-out words. Outputs ARPAbet or IPA with stress. Runs in Blazor WebAssembly - the dictionary and rules are embedded in the assembly.</Description>
     <PackageProjectUrl>https://github.com/LostBeard/SpawnDev.ILGPU.ML</PackageProjectUrl>
     <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageIcon>icon-128.png</PackageIcon>
     <PackageLicenseFile>LICENSE.txt</PackageLicenseFile>
     <RepositoryUrl>https://github.com/LostBeard/SpawnDev.ILGPU.ML.git</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
@@ -51,6 +54,7 @@
     -->
     <None Include="THIRD-PARTY-NOTICES.md" Pack="true" PackagePath="\" />
     <None Include="README.md" Pack="true" PackagePath="\" />
+    <None Include="..\SpawnDev.ILGPU.ML\Assets\icon-128.png" Pack="true" PackagePath="\" />
     <None Include="LICENSE.txt" Pack="true" PackagePath="\" />
   </ItemGroup>
   <ItemGroup>

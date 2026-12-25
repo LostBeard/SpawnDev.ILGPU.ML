@@ -659,7 +659,7 @@ public abstract partial class MLTestBase
         global::SpawnDev.ILGPU.WebGPU.Backend.WebGPUBackend.OnShaderCompiled = (n, s, e) =>
         {
             lock (shaders) shaders.Add((n, s));
-            if (n is "Gemm" or "BicubicResizeImpl" or "RMSNormStatsImpl" or "GELUImpl")       // who loads a kernel MobileNetV2 has no op for
+            if (n.StartsWith("GemmBf16") || n.StartsWith("GemmF16") || n is "BicubicResizeImpl" or "RMSNormStatsImpl" or "GELUImpl")       // who loads a kernel MobileNetV2 has no op for
             {
                 var frames = Environment.StackTrace.Split('\n').Select(f => f.Trim()).Where(f => f.Contains("SpawnDev.ILGPU.ML") && !f.Contains("UnitTests")).Take(4);
                 Console.WriteLine($"[ColdStart] loaded {n} from: {string.Join(" <- ", frames)}");
@@ -722,7 +722,7 @@ public abstract partial class MLTestBase
                               $" ms (node loop {ph.Sum():F0} of {first:F0}); by op: " +
                               string.Join(", ", firstProf.OrderByDescending(kv => kv.Value.WallMs).Take(8).Select(kv => $"{kv.Key} x{kv.Value.Count} {kv.Value.WallMs:F0} ms")));
             sw.Restart(); await Run(); second = sw.Elapsed.TotalMilliseconds;
-            // MEASURED 2026-11-25: TiledGemm.Gemm (308 KB, 3.9 s in Chrome on a quiet machine) came with every fp32 convolution through Conv2DGemm.RunF32 until that route was
+            // MEASURED 2026-11-25: TiledGemm.Gemm (one kernel for bf16, f16 and gathered rows until 12-24; 308 KB, 3.9 s in Chrome on a quiet machine) came with every fp32 convolution through Conv2DGemm.RunF32 until that route was
             // removed (Conv_DirectVsTiled_Crossover: the direct implicit GEMM is as fast or faster); its single-mode variants are as large (239 and 203 KB), so the size is the
             // register tile, not the modes; keeping its inner loops rolled made it 285 KB and slower to compile. After: 7 shaders, 173 KB, 0.23 s, first run 849 ms (was 2388).
         }

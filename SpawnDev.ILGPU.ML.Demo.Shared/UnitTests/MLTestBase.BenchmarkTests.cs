@@ -17,7 +17,7 @@ public abstract partial class MLTestBase
     /// Measures actual GFLOPS for 512x512 and 1024x1024 matrices.
     /// Target: register-blocked should exceed 92-101 GFLOPS baseline.
     /// </summary>
-    [TestMethod(Timeout = 60000)]
+    [TestMethod(Timeout = 60000, Category = "Benchmark")]
     public async Task Benchmark_RegisterBlockedMatMul_GFLOPS() => await RunTest(async accelerator =>
     {
         var regBlocked = new RegisterBlockedMatMul(accelerator);
@@ -79,7 +79,7 @@ public abstract partial class MLTestBase
     /// ms/call for both + the speedup. Modest prefill shape so WebGL/WebGPU stay under the timeout. WebGL only
     /// runs per-element (no workgroup shared memory) so it reports one number.
     /// </summary>
-    [TestMethod(Timeout = 180000)]
+    [TestMethod(Timeout = 180000, Category = "Benchmark")]
     public async Task Benchmark_FusedAttention_PerQuery_vs_PerElement() => await RunTest(async accelerator =>
     {
         int nHeads = 8, SQ = 256, SKV = 256, D = 128;
@@ -140,7 +140,7 @@ public abstract partial class MLTestBase
     /// ForwardStrided (where register is gated); A/B by EnableRegisterAttention. CUDA + WebGPU-subgroups only
     /// (warp==32); CPU/Wasm/WebGL/OpenCL keep the shared-slice and report N/A. Prefill-ish shape (register's win).
     /// </summary>
-    [TestMethod(Timeout = 180000)]
+    [TestMethod(Timeout = 180000, Category = "Benchmark")]
     public async Task Benchmark_RegisterAttention_vs_SharedSlice() => await RunTest(async accelerator =>
     {
         bool canRegister = global::SpawnDev.ILGPU.AcceleratorRequirementsExtensions.SupportsWarpShuffle(accelerator, 32)
@@ -197,7 +197,7 @@ public abstract partial class MLTestBase
     /// Benchmark MatMulKernel auto-selection: verifies that the auto-select path
     /// correctly chooses register-blocked for large matrices and tiled for small ones.
     /// </summary>
-    [TestMethod(Timeout = 30000)]
+    [TestMethod(Timeout = 30000, Category = "Benchmark")]
     public async Task Benchmark_MatMulAutoSelect_LargeUsesRegisterBlocked() => await RunTest(async accelerator =>
     {
         var matmul = new MatMulKernel(accelerator);

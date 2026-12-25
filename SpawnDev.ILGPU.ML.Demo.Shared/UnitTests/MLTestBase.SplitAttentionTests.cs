@@ -145,7 +145,7 @@ public abstract partial class MLTestBase
     /// The time of a prompt's attention on the split kernels and on the ones it took before, by heads and length: where the first pay. Encoders (no mask) end with Qwen4's vision tower, 16 heads of 72 over the 2,304 patches of
     /// a 768 x 768 picture. Lines start with [PromptAttention].
     /// </summary>
-    [TestMethod(Timeout = 600000)]
+    [TestMethod(Timeout = 600000, Category = "Benchmark")]
     public async Task FusedAttention_Prompt_Benchmark() => await RunTest(async accelerator =>
     {
         if (accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.OpenCL or AcceleratorType.Cuda)) throw new UnsupportedTestException("the split kernels run on WebGPU, OpenCL and CUDA");
@@ -353,7 +353,7 @@ public abstract partial class MLTestBase
     /// The time of one decode step's attention (one query a head, bf16 store) with the keys spread over many groups and without, by context length: where the first begins to pay is
     /// <see cref="FusedAttentionKernel.SplitKeysMinKeys"/>. The last rows have few keys in a large store: on WebGPU the launch has groups for all of it. Lines start with [DecodeStep].
     /// </summary>
-    [TestMethod(Timeout = 300000)]
+    [TestMethod(Timeout = 300000, Category = "Benchmark")]
     public async Task FusedAttention_DecodeStep_Benchmark() => await RunTest(async accelerator =>
     {
         if (accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.OpenCL or AcceleratorType.Cuda)) throw new UnsupportedTestException("the split kernels run on WebGPU, OpenCL and CUDA");

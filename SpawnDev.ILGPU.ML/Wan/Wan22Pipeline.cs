@@ -246,6 +246,7 @@ public sealed class Wan22Pipeline
     /// </summary>
     public static async Task<GpuWeights> LoadWeightsAsync(Accelerator accelerator, IModelSource source, string repo, string file, CancellationToken ct = default)
     {
+        _ = Trellis2.DiTKernels.BuildGemmAhead(accelerator, Trellis2.TiledGemm.ModeBf16, Trellis2.TiledGemm.ModeF16, Trellis2.TiledGemm.ModeF16 | Trellis2.TiledGemm.ModeGather);      // the transformer, and the VAE's products and convolutions
         await using var stream = await source.OpenAsync(repo, file, ct);
         using var empty = System.Text.Json.JsonDocument.Parse("{}");
         var w = await GpuWeights.LoadAsync(accelerator, stream, empty.RootElement, file, cancellationToken: ct);
@@ -270,13 +271,8 @@ public sealed class Wan22Pipeline
         {
             await using var stream = await source.OpenAsync(repo, file, ct);
             if (!stream.CanSeek) throw new NotSupportedException($"'{file}': the tokenizer is read from the safetensors file by offset; the model source must give a seekable stream");
-            var lenBytes = new byte[8];
-            await stream.ReadExactlyAsync(lenBytes, ct);
-            long headerSize = BitConverter.ToInt64(lenBytes);
-            if (headerSize <= 0 || headerSize > 100_000_000) throw new InvalidDataException($"'{file}': invalid SafeTensors header size {headerSize}");
-            var headerBytes = new byte[headerSize];
-            await stream.ReadExactlyAsync(headerBytes, ct);
-            long dataStart = 8 + headerSize;
+            var headerBytes = await SafeTensors.SafeTensorsFileReader.ReadHeaderAsync(stream, file, ct);
+            long dataStart = 8 + headerBytes.Length;
             var (tensors, _) = SafeTensorsFileReader.ParseHeader(file, headerBytes, dataStart, stream.Length - dataStart);
             var spm = tensors.FirstOrDefault(t => t.Name == "spiece_model") ?? throw new InvalidDataException($"'{file}' has no spiece_model tensor (the SentencePiece model); use google/umt5-xxl's tokenizer.json");
             if (spm.DType != "U8" || spm.DataLength <= 0 || spm.DataLength > 64 << 20) throw new InvalidDataException($"'{file}': spiece_model is {spm.DType}, {spm.DataLength} bytes; expected U8 bytes of a SentencePiece model");
@@ -363,6 +359,7 @@ public sealed class Wan22Pipeline
             for (int k = 0; k < missing.Count; k++) idss[k] = await TokenizeAsync(texts[missing[k]], ct);
             using var t5 = await UmT5Encoder.CreateAsync(_acc, _source, _repo, _paths.TextEncoder, ct);
             Report("text", 0, "encoding the prompt");
+            t5.LayerDone = (done, of) => Report("text", (double)done / of, $"encoding the prompt: layer {done} of {of}");
             var got = await t5.EncodeManyAsync(idss, ct);                                  // one pass over the layers for every prompt not cached
             for (int k = 0; k < missing.Count; k++)
             {
@@ -523,6 +520,7 @@ public sealed class Wan22Pipeline
         using (var vae = new WanVae(_acc, vw))
         {
             Report("decode", 0, "decoding the video");
+            vae.FramesDone = (done, of) => Report("decode", (double)done / of, $"decoding the video: {100 * done / of} %");
             vae.Trace = req.Trace;
             if (req.DeviceFrames)
             {

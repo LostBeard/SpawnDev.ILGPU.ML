@@ -50,7 +50,7 @@ public abstract partial class MLTestBase
     /// runs X [H W, 9 inC] x W [9 inC, outC] (the same flops, the same tile math). A conv much slower per flop than the linear = the gather (each input read 9x
     /// from global) is the limit. Medians of 5 after a warm call, synced; prints "[ConvVsLinear] ...". Every backend with 256-thread groups.
     /// </summary>
-    [TestMethod]
+    [TestMethod(Category = "Benchmark")]
     public async Task<string> Bench_LargeConv_VsLargeLinear_SameGemm() => await RunTest(async accelerator =>
     {
         if (accelerator.MaxNumThreadsPerGroup < 256 || accelerator.AcceleratorType == AcceleratorType.WebGL) throw new UnsupportedTestException("256-thread groups");
@@ -167,7 +167,7 @@ public abstract partial class MLTestBase
     /// MobileNetV2's pointwise convolutions, ResNet-sized 3x3 ones and SD-VAE-sized ones. MEASURED first on MobileNetV2 in the browser (2026-11-25): the tiled path made the model's
     /// second run 94 ms against 30 ms on the direct kernels, and its 308 KB shader is 3.9 s of Chrome's cold compile. A measurement: the rule comes from these numbers.
     /// </summary>
-    [TestMethod(Timeout = 1800000)]
+    [TestMethod(Timeout = 1800000, Category = "Benchmark")]
     public async Task<string> Conv_DirectVsTiled_Crossover() => await RunTest(async accelerator =>
     {
         if (accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.Cuda or AcceleratorType.OpenCL)) throw new UnsupportedTestException("the GPU backends the tiled GEMM runs on");

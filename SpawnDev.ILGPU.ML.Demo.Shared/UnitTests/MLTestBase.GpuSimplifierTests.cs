@@ -95,6 +95,21 @@ public abstract partial class MLTestBase
         }
     });
 
+    /// <summary>The same mesh in gives the same mesh out, bit by bit, whatever order the threads run in. TRELLIS.2 gave two different files for one picture and one seed: the vertices' error sums were added up in the threads' order.</summary>
+    [TestMethod]
+    public async Task GpuSimplify_SameMeshEveryTime() => await RunTest(async accelerator =>
+    {
+        var (p, f) = Mr_Sphere(accelerator.AcceleratorType is AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.WebGPU ? 7 : 4);      // 327,680 faces, or 5,120
+        var rng = new Random(5); for (int i = 0; i < p.Length; i++) p[i] *= 1f + 0.002f * (float)rng.NextDouble();                                    // no two edges cost the same
+        var (p0, f0, _) = await Gs_Simplify(accelerator, p, f, f.Length / 3 / 8);
+        for (int run = 1; run < 5; run++)
+        {
+            var (p1, f1, _) = await Gs_Simplify(accelerator, p, f, f.Length / 3 / 8);
+            Gs_Expect(f1.AsSpan().SequenceEqual(f0) && System.Runtime.InteropServices.MemoryMarshal.AsBytes<float>(p1).SequenceEqual(System.Runtime.InteropServices.MemoryMarshal.AsBytes<float>(p0)),
+                $"run {run + 1} gives another mesh: {p1.Length / 3} vertices and {f1.Length / 3} faces against {p0.Length / 3} and {f0.Length / 3}, {f1.Zip(f0).Count(x => x.First != x.Second)} indices differ");
+        }
+    });
+
     [TestMethod]
     public async Task GpuSimplify_Sphere_ReachesTheBudgetAndStaysClosed() => await RunTest(async accelerator =>
     {

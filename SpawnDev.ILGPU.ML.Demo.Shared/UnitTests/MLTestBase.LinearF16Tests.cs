@@ -106,7 +106,7 @@ public abstract partial class MLTestBase
     /// A linear with an fp16 weight on the tensor cores, sm_80 and Turing kernels, against the fp32 product it replaces, by rows: from where on does it pay? The shapes of Qwen4's vision tower and of a ViT-B. Medians of 5
     /// after a warm call. CUDA. Lines start with [LinearF16].
     /// </summary>
-    [TestMethod(Timeout = 300000)]
+    [TestMethod(Timeout = 300000, Category = "Benchmark")]
     public async Task Linear_Fp16Weights_Benchmark() => await RunTest(async accelerator =>
     {
         if (!CudaCaps.TuringTensorCores(accelerator)) throw new UnsupportedTestException("CUDA sm_75+ tensor cores");

@@ -94,6 +94,42 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// A loader that opens the model's file itself, by address or from the hub, closes it after the load, but not for a model that goes on reading it, as this one does for the rows of each block's own embedding: then it closes with the session.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task Gemma4E_LoadersKeepTheFileTheModelReads() => await RunTest(async accelerator =>
+    {
+        using var _simt = PinSimtGemm();
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); const string file = "gemma4e-tiny.gguf", address = "test-models/" + file;
+        var expected = JsonDocument.Parse(await http.GetStringAsync("test-models/gemma4e-tiny.expected.json")).RootElement; var tokens = expected.GetProperty("tokens").EnumerateArray().Select(t => (float)t.GetInt32()).ToArray();
+        var want = expected.GetProperty("logits").EnumerateArray().SelectMany(row => row.EnumerateArray().Select(v => v.GetSingle())).ToArray(); double worst = 0; var ways = new List<string>();
+        async Task Check(string way, Func<Task<InferenceSession>> load)
+        {
+            using var session = await load(); using var ids = accelerator.Allocate1D(tokens); if (!session.ReadsGgufSource) throw new Exception($"{way}: this model does not read its file, so the test proves nothing");
+            var outputs = await session.RunAsync(new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(ids.View, new[] { 1, tokens.Length }, "input_ids") });
+            var got = await ReadTensor(accelerator, outputs.TryGetValue("logits", out var l) ? l : outputs.Values.First()); if (got.Length != want.Length) throw new Exception($"{way}: {got.Length} logits, {want.Length} expected");
+            for (int i = 0; i < got.Length; i++) { double off = Math.Abs((double)got[i] - want[i]); worst = Math.Max(worst, off); if (!(off < 3e-4)) throw new Exception($"{way}: logit {i} is {got[i]:G7}, expected {want[i]:G7}"); }
+            ways.Add(way);
+        }
+        await Check("CreateFromFileAsync", () => InferenceSession.CreateFromFileAsync(accelerator, http, address));
+        await Check("CreateFromGGUFAsync", () => InferenceSession.CreateFromGGUFAsync(accelerator, http, address));
+        if (OperatingSystem.IsBrowser())
+        {
+            // from the hub: the file is in the browser's storage already, under the hub's name for it, so nothing is fetched
+            var js = RequireBrowserRuntime(); const string repo = "ilgpu-ml-test/keeps-its-file", key = "hf_ilgpu-ml-test_keeps-its-file_main_" + file; using var cache = new Hub.OpfsModelCache(js); using var hub = new Hub.ModelHub(js);
+            if (await cache.IsAvailableAsync())
+                try
+                {
+                    await cache.PutAsync(key, new MemoryStream(await http.GetByteArrayAsync(address)));
+                    await Check("CreateFromHuggingFaceAsync", () => InferenceSession.CreateFromHuggingFaceAsync(accelerator, hub, repo, file));
+                    if (await Hub.OpfsEntryStream.CloseReadersAsync(id => id.EndsWith(key))) throw new Exception("the session is gone, and its file is still open");
+                }
+                finally { await cache.RemoveAsync(key); }
+        }
+        Console.WriteLine($"[Gemma 4 E] {string.Join(", ", ways)}: largest error of a logit {worst:E1}");
+    });
+
+    /// <summary>
     /// The decode step of a Gemma 4 E model, recorded once and replayed for every later token (WebGPU): the rows of each block's own embedding depend on the token, which the host knows before the step, and the last blocks read the
     /// keys and values that an earlier block of the same step has just written. Recorded before the sliding window is full and behind it, against the float64 reference.
     /// </summary>

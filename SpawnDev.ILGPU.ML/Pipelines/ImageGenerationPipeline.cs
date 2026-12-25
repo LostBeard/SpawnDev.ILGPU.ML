@@ -1,3 +1,4 @@
+using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.ILGPU.ML.Graph;
 using SpawnDev.ILGPU.ML.Hub;
@@ -103,12 +104,23 @@ public class ImageGenerationPipeline : IPipeline<ImageGenerationInput, ImageGene
     ///   unet/model.onnx (1,733 MB) — Single-step denoiser
     ///   vae_decoder/model.onnx (99 MB) — Latent → pixel decoder
     /// </summary>
-    public static async Task<ImageGenerationPipeline> CreateAsync(
+    public static Task<ImageGenerationPipeline> CreateAsync(
         Accelerator accelerator, IModelSource source, string? repoId = null,
-        Action<string, int>? onProgress = null)
+        Action<string, int>? onProgress = null) => CreateAsync(accelerator, source, repoId, onProgress, default);
+
+    /// <summary>The same with a stop: an <see cref="OperationCanceledException"/>, and what was loaded until then is freed.</summary>
+    public static async Task<ImageGenerationPipeline> CreateAsync(
+        Accelerator accelerator, IModelSource source, string? repoId, Action<string, int>? onProgress, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(source);
         var pipe = new ImageGenerationPipeline(accelerator);
+        try { await pipe.LoadAsync(accelerator, source, repoId, onProgress, cancellationToken); return pipe; }
+        catch { await accelerator.SettleAsync(); pipe.Dispose(); throw; }
+    }
+
+    private async Task LoadAsync(Accelerator accelerator, IModelSource source, string? repoId, Action<string, int>? onProgress, CancellationToken cancellationToken)
+    {
+        var pipe = this;
         repoId ??= ModelHub.KnownModels.SDTurbo;
         pipe.ModelName = repoId;
 
@@ -119,7 +131,7 @@ public class ImageGenerationPipeline : IPipeline<ImageGenerationInput, ImageGene
         // hardcoded CLIP 49406/49407 special-token ids, so vocab+merges is sufficient).
         onProgress?.Invoke("tokenizer", 0);
         string vocabJson, mergesText;
-        var vocabFile = await source.OpenAsync(repoId, "tokenizer/vocab.json");
+        var vocabFile = await source.OpenAsync(repoId, "tokenizer/vocab.json", cancellationToken);
         await using (vocabFile)
         using (var r = new System.IO.StreamReader(vocabFile))
             vocabJson = await r.ReadToEndAsync();
@@ -127,7 +139,7 @@ public class ImageGenerationPipeline : IPipeline<ImageGenerationInput, ImageGene
         //   Blobs, but the WebTorrent store's cached File references them (new File([blob]) is a reference, not a
         //   copy), so disposing mid-load raced an in-flight read -> intermittent NotReadableError. The download
         //   works fine on AsyncFSMemory alone (the browser spills the accumulated Blobs to disk).
-        var mergesFile = await source.OpenAsync(repoId, "tokenizer/merges.txt");
+        var mergesFile = await source.OpenAsync(repoId, "tokenizer/merges.txt", cancellationToken);
         await using (mergesFile)
         using (var r = new System.IO.StreamReader(mergesFile))
             mergesText = await r.ReadToEndAsync();
@@ -140,15 +152,15 @@ public class ImageGenerationPipeline : IPipeline<ImageGenerationInput, ImageGene
         // streaming. The "upload" sub-progress drives each per-model bar so the long U-Net stream doesn't
         // look frozen (same lesson as the text-gen model-load progress fix).
         onProgress?.Invoke("text_encoder", 0);
-        var teModel = await source.OpenAsync(repoId, "text_encoder/model.onnx");
+        var teModel = await source.OpenAsync(repoId, "text_encoder/model.onnx", cancellationToken);
         await using (teModel)
             pipe._textEncoder = await InferenceSession.CreateFromOnnxStreamAsync(accelerator, teModel,
                 onProgress: (s, p) => { Console.WriteLine($"[GenLoad {Environment.TickCount64}ms] text_encoder/{s} {p}%"); onProgress?.Invoke($"text_encoder:{s}", p); },
-                inputShapes: new Dictionary<string, int[]> { ["input_ids"] = new[] { 1, 77 } });
+                inputShapes: new Dictionary<string, int[]> { ["input_ids"] = new[] { 1, 77 } }, ct: cancellationToken);
         onProgress?.Invoke("text_encoder", 100);
 
         onProgress?.Invoke("unet", 0);
-        var unetModel = await source.OpenAsync(repoId, "unet/model.onnx");
+        var unetModel = await source.OpenAsync(repoId, "unet/model.onnx", cancellationToken);
         await using (unetModel)
             pipe._unet = await InferenceSession.CreateFromOnnxStreamAsync(accelerator, unetModel,
                 onProgress: (s, p) => { Console.WriteLine($"[GenLoad {Environment.TickCount64}ms] unet/{s} {p}%"); onProgress?.Invoke($"unet:{s}", p); },
@@ -157,15 +169,15 @@ public class ImageGenerationPipeline : IPipeline<ImageGenerationInput, ImageGene
                     ["sample"] = new[] { 1, 4, 64, 64 },
                     ["timestep"] = new[] { 1 },
                     ["encoder_hidden_states"] = new[] { 1, 77, 1024 },
-                });
+                }, ct: cancellationToken);
         onProgress?.Invoke("unet", 100);
 
         onProgress?.Invoke("vae_decoder", 0);
-        var vaeModel = await source.OpenAsync(repoId, "vae_decoder/model.onnx");
+        var vaeModel = await source.OpenAsync(repoId, "vae_decoder/model.onnx", cancellationToken);
         await using (vaeModel)
             pipe._vaeDecoder = await InferenceSession.CreateFromOnnxStreamAsync(accelerator, vaeModel,
                 onProgress: (s, p) => { Console.WriteLine($"[GenLoad {Environment.TickCount64}ms] vae_decoder/{s} {p}%"); onProgress?.Invoke($"vae_decoder:{s}", p); },
-                inputShapes: new Dictionary<string, int[]> { ["latent_sample"] = new[] { 1, 4, 64, 64 } });
+                inputShapes: new Dictionary<string, int[]> { ["latent_sample"] = new[] { 1, 4, 64, 64 } }, ct: cancellationToken);
         // VAE fp16-activation storage via the precision-AWARE pass-through (approach i): Conv/InstanceNorm/
         // Sigmoid/Mul/Add/Relu read+write fp16 DIRECTLY (no fp32 temp). The mechanism is correct (image
         // bit-near-identical + sharp) and PROVEN to cut the working set on the controlled de-risk graph
@@ -193,8 +205,6 @@ public class ImageGenerationPipeline : IPipeline<ImageGenerationInput, ImageGene
         pipe._textEncoder!.CacheShapeReadbacks = true;
         pipe._unet!.CacheShapeReadbacks = true;
         pipe._vaeDecoder!.CacheShapeReadbacks = true;
-
-        return pipe;
     }
 
     /// <summary>
@@ -365,6 +375,7 @@ public class ImageGenerationPipeline : IPipeline<ImageGenerationInput, ImageGene
         // Experiment knob: the deferred-release backlog cap (default 512 MiB) sets how many dead buffers stay
         // resident between drains — it DOMINATES the VAE peak. A lower cap trades a few more GPU drains (slightly
         // slower) for a lower peak. VAE_BYTECAP_MB overrides it for the VAE decode.
+        MemoryBuffer1D<float, Stride1D.Dense>? picture = null;      // instead of bytes, when the input asks for it
         long _savedByteCap = Graph.GraphExecutor.MaxPendingReleaseBytes;
         if (int.TryParse(Environment.GetEnvironmentVariable("VAE_BYTECAP_MB"), out var capMb) && capMb > 0)
             Graph.GraphExecutor.MaxPendingReleaseBytes = (long)capMb * 1024 * 1024;
@@ -437,18 +448,20 @@ public class ImageGenerationPipeline : IPipeline<ImageGenerationInput, ImageGene
                 var vaeOutputs = await TimedRun("vae_decoder", _vaeDecoder!, VaeCap, new Dictionary<string, Tensor>
                     { [_vaeDecoder!.InputNames[0]] = latentTensor });
                 var vaeOut = vaeOutputs[_vaeDecoder.OutputNames[0]];
-                // GPU RGBA pack: NCHW [3,H,W] in [-1,1] -> packed RGBA on the GPU, then ONE terminal readback of
-                // the FINISHED image. Replaces the old 3*H*W float readback + a 262K-iteration .NET pixel loop
-                // (Rule 4: no unnecessary copies). The remaining single readback is the image leaving the GPU;
-                // the fully zero-copy browser delivery (GPU buffer -> CopyToHostUint8ArrayAsync -> canvas, no .NET
-                // bytes) is the next step (SpawnDev.ILGPU/Rendering already provides it) once the result contract
-                // exposes it.
-                using var rgbaBuf = _accelerator.Allocate1D<int>(imagePixels);
-                ElementWise.NchwDenormToRgba(vaeOut.Data.SubView(0, 3 * imagePixels), rgbaBuf.View, imagePixels);
-                await _accelerator.SynchronizeAsync();
-                var packedInts = await rgbaBuf.CopyToHostAsync<int>(0, imagePixels);
-                rgbaPacked = new byte[4 * imagePixels];
-                Buffer.BlockCopy(packedInts, 0, rgbaPacked, 0, 4 * imagePixels);
+                if (input.DeviceImage) picture = await PictureOnDeviceAsync(vaeOut.Data.SubView(0, 3 * imagePixels), imagePixels);
+                else
+                {
+                    // GPU RGBA pack: NCHW [3,H,W] in [-1,1] -> packed RGBA on the GPU, then ONE terminal readback of
+                    // the FINISHED image. Replaces the old 3*H*W float readback + a 262K-iteration .NET pixel loop
+                    // (Rule 4: no unnecessary copies). The remaining single readback is the image leaving the GPU;
+                    // a caller that shows or edits it there asks for DeviceImage.
+                    using var rgbaBuf = _accelerator.Allocate1D<int>(imagePixels);
+                    ElementWise.NchwDenormToRgba(vaeOut.Data.SubView(0, 3 * imagePixels), rgbaBuf.View, imagePixels);
+                    await _accelerator.SynchronizeAsync();
+                    var packedInts = await rgbaBuf.CopyToHostAsync<int>(0, imagePixels);
+                    rgbaPacked = new byte[4 * imagePixels];
+                    Buffer.BlockCopy(packedInts, 0, rgbaPacked, 0, 4 * imagePixels);
+                }
             }
             finally { Tensors.BufferPool.ForceReclaimEveryNRents = _savedForceReclaim; }
         }
@@ -461,7 +474,12 @@ public class ImageGenerationPipeline : IPipeline<ImageGenerationInput, ImageGene
         // DEFAULT (full-res) path already packed RGBA on the GPU (rgbaPacked) — no float readback, no .NET pixel
         // loop. The opt-in tiled decode paths return a CPU float[] NCHW (rgbData); pack that here (legacy path).
         byte[] rgba;
-        if (rgbaPacked != null)
+        if (input.DeviceImage)
+        {
+            rgba = System.Array.Empty<byte>();
+            if (picture == null) { using var planes = _accelerator.Allocate1D(rgbData!); picture = await PictureOnDeviceAsync(planes.View.SubView(0, 3 * imagePixels), imagePixels); }      // the tiled decodes end in host memory
+        }
+        else if (rgbaPacked != null)
         {
             rgba = rgbaPacked;
         }
@@ -488,6 +506,7 @@ public class ImageGenerationPipeline : IPipeline<ImageGenerationInput, ImageGene
         return new ImageGenerationResult
         {
             ImageRGBA = rgba,
+            DeviceImage = picture,
             Width = Width,
             Height = Height,
             Prompt = input.Prompt,
@@ -495,6 +514,21 @@ public class ImageGenerationPipeline : IPipeline<ImageGenerationInput, ImageGene
             NumSteps = steps,
             InferenceTimeMs = sw.Elapsed.TotalMilliseconds,
         };
+    }
+
+    private ImageTensorKernels? _imageKernels;
+
+    /// <summary>The decoder's planes as an IMAGE of the caller's. The planes belong to the decoder's session, so the device is done with them when this returns.</summary>
+    private async Task<MemoryBuffer1D<float, Stride1D.Dense>> PictureOnDeviceAsync(ArrayView1D<float, Stride1D.Dense> planes, int pixels)
+    {
+        var image = _accelerator.Allocate1D<float>(3L * pixels);
+        try
+        {
+            (_imageKernels ??= new ImageTensorKernels(_accelerator)).ToImage01(planes, image.View, 1, pixels);
+            await _accelerator.SynchronizeAsync();
+            return image;
+        }
+        catch { image.Dispose(); throw; }
     }
 
     /// <summary>
@@ -748,12 +782,26 @@ public class ImageGenerationInput
 
     /// <summary>Override seed (null = use pipeline default).</summary>
     public int? Seed { get; set; }
+
+    /// <summary>Return the picture on the device (<see cref="ImageGenerationResult.DeviceImage"/>, owned by the caller) instead of <see cref="ImageGenerationResult.ImageRGBA"/> bytes: nothing is read back.</summary>
+    public bool DeviceImage { get; set; }
 }
 
 /// <summary>Result from image generation.</summary>
-public class ImageGenerationResult
+public class ImageGenerationResult : IDisposable
 {
+    /// <summary>RGBA, 8 bits per channel. Empty when the picture was asked for on the device (<see cref="DeviceImage"/>).</summary>
     public byte[] ImageRGBA { get; init; } = Array.Empty<byte>();
+    /// <summary>
+    /// The picture on the pipeline's accelerator when <see cref="ImageGenerationInput.DeviceImage"/> asked for it: ComfyUI's IMAGE [Height, Width, 3] channel-last in 0..1, as
+    /// <see cref="Flux2.Flux2Image.DeviceImage"/> (<see cref="ImageTensorKernels.ToRgba"/> packs it for a canvas). The caller owns it: <see cref="Dispose"/> frees it unless taken.
+    /// </summary>
+    public MemoryBuffer1D<float, Stride1D.Dense>? DeviceImage { get => _device; init => _device = value; }
+    private MemoryBuffer1D<float, Stride1D.Dense>? _device;
+    /// <summary>Hands <see cref="DeviceImage"/> over to the caller (so <see cref="Dispose"/> no longer frees it); null when there is none or it was taken.</summary>
+    public MemoryBuffer1D<float, Stride1D.Dense>? TakeDeviceImage() { var b = _device; _device = null; return b; }
+    /// <summary>Frees <see cref="DeviceImage"/> unless it was taken.</summary>
+    public void Dispose() { _device?.Dispose(); _device = null; }
     public int Width { get; init; }
     public int Height { get; init; }
     public string Prompt { get; init; } = "";

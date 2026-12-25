@@ -67,7 +67,7 @@ public abstract partial class MLTestBase
     /// 2.1e-4, bf16 50-54 at 2.6e-3. Paths here: CUDA tensor cores fast (bf16 activations) and precise (bf16 hi + lo), CUDA with tensor cores off (the
     /// tiled fp32 kernel), OpenCL / WebGPU tiled fp32. A measurement, no bar.
     /// </summary>
-    [TestMethod(Timeout = 600000)]
+    [TestMethod(Timeout = 600000, Category = "Benchmark")]
     public async Task Benchmark_Gemm_VsCublas() => await RunTest(async accelerator =>
     {
         if (accelerator.AcceleratorType is not (AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.WebGPU)) throw new UnsupportedTestException("a GPU timing");

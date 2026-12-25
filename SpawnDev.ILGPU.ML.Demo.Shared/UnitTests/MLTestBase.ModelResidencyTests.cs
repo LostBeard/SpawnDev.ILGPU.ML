@@ -639,6 +639,29 @@ public abstract partial class MLTestBase
         Mr(r.Resident.First(m => m.Key == "twice").Leases == 0, "ending a lease twice counts once");
     });
 
+    /// <summary>
+    /// A holder that needs more for one run than it holds (pictures on the device): resident, it gets room for the extra bytes only, and is not asked to go itself, however little there is; not resident, room for its size and the extra; and nothing
+    /// is dropped for a run that needs no more than usual.
+    /// </summary>
+    [TestMethod(Timeout = 30000)]
+    public async Task ModelResidency_ExtraRoomForOneRun() => await RunPureTest(async () =>
+    {
+        var log = new List<string>(); var device = new FakeDevice(log) { Free = 0 };
+        await using var r = new ModelResidency(device) { BudgetBytes = 100 };
+        bool there = true; int asked = 0; r.Register("flux", () => there, () => 60, () => { asked++; there = false; return Task.FromResult(true); });
+        async Task<string> Needs(long free, long extra, bool resident)      // three idle models of 20, the oldest first; each one that goes gives 20 back
+        {
+            await r.ReleaseAllAsync(); there = resident; device.Free = 1000; foreach (var n in new[] { "a", "b", "c" }) { await using var l = await r.AcquireAsync(n, () => Task.FromResult(new FakeModel(n, 20, log)), 20); }
+            device.Free = free; void Freed(ModelEviction e) => device.Free += e.Bytes; r.Evicted += Freed; try { await r.EnsureRoomForAsync("flux", extra); } finally { r.Evicted -= Freed; }
+            Mr(asked == 0 && there == resident, $"the holder itself was asked to go, with {free} free and {extra} more to come"); return MrKeys(r);
+        }
+        string got;
+        Mr((got = await Needs(10, 0, true)) == "a,b,c", $"resident, nothing extra: {got}"); Mr((got = await Needs(30, 30, true)) == "a,b,c", $"resident, 30 extra and 30 free: {got}");
+        Mr((got = await Needs(10, 30, true)) == "b,c", $"resident, 30 extra and 10 free: one has to go, left are {got}"); Mr((got = await Needs(0, 500, true)) == "", $"resident, more than there can be: all others go, left are {got}");
+        Mr((got = await Needs(60, 0, false)) == "a,b,c", $"to be loaded, its 60 are free: {got}"); Mr((got = await Needs(60, 30, false)) == "c", $"to be loaded with 30 extra and 60 free: two have to go, left are {got}");
+        bool threw = false; try { await r.EnsureRoomForAsync("flux", -1); } catch (ArgumentOutOfRangeException) { threw = true; } Mr(threw, "less than nothing extra did not throw");
+    });
+
     /// <summary>Holders that load themselves take part in LRU, can refuse, and are never the first victim only because they were never touched; a lost device forgets models without disposing them.</summary>
     [TestMethod(Timeout = 30000)]
     public async Task ModelResidency_RegisteredHolders_AndALostDevice() => await RunPureTest(async () =>

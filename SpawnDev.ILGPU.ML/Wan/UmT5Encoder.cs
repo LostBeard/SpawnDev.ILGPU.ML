@@ -45,6 +45,9 @@ public sealed class UmT5Encoder : IDisposable
     /// <summary>Test hook: (stage name, activation view, element count), valid only during the call; names "embedding", "layer_N", "final" (the first sequence of a call).</summary>
     public Action<string, FV, int>? Tap { get; set; }
 
+    /// <summary>Called after each layer with (layers done, of how many): a prompt's layers are read from the file one after another, 41 s for the 8-bit umT5 in a browser.</summary>
+    public Action<int, int>? LayerDone { get; set; }
+
     /// <summary>
     /// CUDA: fp32-class activations through the tensor-core GEMMs (<see cref="DiTKernels.PreciseActivations"/>). T5-v1.1-XXL's activations are huge with outliers, so bf16 activations
     /// cost the most here (FLUX.1's T5 against ComfyUI's fp32 run: 6.1e-3 on CUDA's bf16 path, 8.3e-6 on SpawnGen's RX 590). Off by default (the Wan / LTX gates were measured
@@ -82,18 +85,14 @@ public sealed class UmT5Encoder : IDisposable
     /// <summary>Open the encoder file from a model source: reads the header and keeps a stream on the embedding table.</summary>
     public static async Task<UmT5Encoder> CreateAsync(Accelerator accelerator, IModelSource source, string repo, string file, CancellationToken cancellationToken = default)
     {
+        _ = Trellis2.DiTKernels.BuildGemmAhead(accelerator, Trellis2.TiledGemm.ModeBf16);
         var stream = await source.OpenAsync(repo, file, cancellationToken);
         try
         {
             if (!stream.CanSeek) throw new NotSupportedException("the umT5 file must come from a seekable stream (the prompt embedding rows and each layer are read by offset)");
             if (stream is FetchRangeStream ranges) { ranges.ReadAhead = 1 << 16; ranges.Depth = 1; }       // this stream only reads small rows scattered over a 1-2 GB table: small ranges, no read-ahead
-            var lenBytes = new byte[8];
-            await stream.ReadExactlyAsync(lenBytes, cancellationToken);
-            long headerSize = BitConverter.ToInt64(lenBytes);
-            if (headerSize <= 0 || headerSize > 100_000_000) throw new InvalidDataException($"'{file}': invalid SafeTensors header size {headerSize}");
-            var headerBytes = new byte[headerSize];
-            await stream.ReadExactlyAsync(headerBytes, cancellationToken);
-            long dataStart = 8 + headerSize;
+            var headerBytes = await SafeTensors.SafeTensorsFileReader.ReadHeaderAsync(stream, file, cancellationToken);
+            long dataStart = 8 + headerBytes.Length;
             var (tensors, metadata) = SafeTensorsFileReader.ParseHeader(file, headerBytes, dataStart, stream.Length - dataStart);
             // an all-in-one checkpoint keeps the T5 under a prefix (ComfyUI's flux1-dev-fp8: "text_encoders.t5xxl.transformer."): the T5 is the tensors around its shared.weight
             var sharedAny = tensors.FirstOrDefault(t => t.Name == "shared.weight") ?? tensors.FirstOrDefault(t => t.Name.EndsWith(".transformer.shared.weight", StringComparison.Ordinal));
@@ -244,6 +243,7 @@ public sealed class UmT5Encoder : IDisposable
                 Lin(fw, fc1.View, p + "ffn.fc2.weight", proj.View, total, FfnDim, Dim, xs.View);
                 _k.GateResidual(xb.View, proj.View, default, -1, total * Dim, Dim);
                 await _acc.SynchronizeAsync();                                         // the layer's weights are freed when `w` goes out of scope
+                LayerDone?.Invoke(b + 1, _layers);
                 if (Tap != null && (b == 0 || b == _layers / 2 || b == _layers - 1)) Tap($"layer_{b}", xb.View, sequences[0].Length * Dim);
             }
             using (var nw = await LoadLayerAsync(name => name == "norm.weight", ct))

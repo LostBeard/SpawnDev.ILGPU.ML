@@ -32,13 +32,8 @@ public sealed class Flux2VaeNorm
     {
         await using var stream = await source.OpenAsync(repo, file, cancellationToken);
         if (!stream.CanSeek) throw new NotSupportedException($"'{file}': the batch-norm statistics are read by offset; the model source must give a seekable stream");
-        var lenBytes = new byte[8];
-        await stream.ReadExactlyAsync(lenBytes, cancellationToken);
-        long headerSize = BitConverter.ToInt64(lenBytes);
-        if (headerSize <= 0 || headerSize > 100_000_000) throw new InvalidDataException($"'{file}': invalid SafeTensors header size {headerSize}");
-        var headerBytes = new byte[headerSize];
-        await stream.ReadExactlyAsync(headerBytes, cancellationToken);
-        long dataStart = 8 + headerSize;
+        var headerBytes = await SafeTensors.SafeTensorsFileReader.ReadHeaderAsync(stream, file, cancellationToken);
+        long dataStart = 8 + headerBytes.Length;
         var (tensors, _) = SafeTensors.SafeTensorsFileReader.ParseHeader(file, headerBytes, dataStart, stream.Length - dataStart);
         async Task<float[]> Read(string name)
         {
@@ -113,6 +108,11 @@ public sealed class Flux2Request
     public Action<string, int, int>? Progress { get; init; }
     /// <summary>Return each picture on the device (<see cref="Flux2Image.DeviceImage"/>: ComfyUI's IMAGE, owned by the caller) instead of <see cref="Flux2Image.Rgba"/> bytes: nothing is read back.</summary>
     public bool DeviceImage { get; init; }
+    /// <summary>
+    /// Stops the run with an <see cref="OperationCanceledException"/>: inside a weight load or its download, before each stage and denoise step, between the tiles of a large picture's decode and between pictures. The device
+    /// holds then what a finished run leaves there, so the next run starts as after a finished one. (A transformer that comes from <see cref="Flux2Pipeline.Residency"/> is loaded to its end first: others may wait for it.)
+    /// </summary>
+    public CancellationToken Cancel { get; init; }
 }
 
 /// <summary>
@@ -124,17 +124,23 @@ public sealed class Flux2Pipeline : IDisposable
 {
     private readonly Accelerator _acc;
     private readonly Qwen2Tokenizer _tokenizer;
-    private readonly Func<Task<Flux2Weights>> _encoderWeights, _transformerWeights;
+    private Func<CancellationToken, Task<Flux2Weights>> _encoderWeights, _transformerWeights;      // the token is the run's (Flux2Request.Cancel); a caller's own factories take none
     private readonly InferenceSession _vae;
     private readonly Flux2VaeNorm _norm;
     /// <summary>Builds the VAE encoder's session for a picture of (height, width) pixels (the graph is fixed-shape): needed for <see cref="Flux2Request.References"/>. <see cref="CreateAsync"/> sets it; null = references unsupported.</summary>
-    public Func<int, int, Task<InferenceSession>>? VaeEncoderFactory { get; set; }
+    public Func<int, int, Task<InferenceSession>>? VaeEncoderFactory
+    {
+        get => LoadVaeEncoder is { } load ? (h, w) => load(h, w, default) : null;
+        set => LoadVaeEncoder = value == null ? null : (h, w, _) => value(h, w);
+    }
+    /// <summary><see cref="VaeEncoderFactory"/> with the token of the run that needs it.</summary>
+    internal Func<int, int, CancellationToken, Task<InferenceSession>>? LoadVaeEncoder { get; set; }
     private ElementWiseKernels? _elementWise;
     private ElementWiseKernels ElementWise => _elementWise ??= new ElementWiseKernels(_acc);
 
     public Flux2Pipeline(Accelerator accelerator, Qwen2Tokenizer tokenizer, Func<Task<Flux2Weights>> encoderWeights, Func<Task<Flux2Weights>> transformerWeights, InferenceSession vaeDecoder, Flux2VaeNorm vaeNorm)
     {
-        _acc = accelerator; _tokenizer = tokenizer; _encoderWeights = encoderWeights; _transformerWeights = transformerWeights; _vae = vaeDecoder; _norm = vaeNorm;
+        _acc = accelerator; _tokenizer = tokenizer; _encoderWeights = _ => encoderWeights(); _transformerWeights = _ => transformerWeights(); _vae = vaeDecoder; _norm = vaeNorm;
         _residencyTag = ModelResidency.NewTag(nameof(Flux2Pipeline));
         ResidencyKey = _residencyTag + "/transformer";
     }
@@ -174,14 +180,18 @@ public sealed class Flux2Pipeline : IDisposable
             vae = await InferenceSession.CreateFromOnnxStreamAsync(accelerator, s, onProgress: (st, pct) => onProgress?.Invoke("vae:" + st, pct),
                 inputShapes: new Dictionary<string, int[]> { ["latents"] = new[] { 1, 32, lat, lat } }, ct: cancellationToken);
         var (encoderFile, transformerFile) = StageFiles(bits);
-        Func<int, int, Task<InferenceSession>> encoderFactory = async (h, w) =>
+        // what a run loads takes the run's token: this method's ends with it (it went into every later load, and cancelling it after the creation broke all runs)
+        return new Flux2Pipeline(accelerator, tok, null!, null!, vae, norm)
         {
-            await using var es = await source.OpenAsync(repo, VaeEncoderFile, cancellationToken);
-            return await InferenceSession.CreateFromOnnxStreamAsync(accelerator, es, inputShapes: new Dictionary<string, int[]> { ["image"] = new[] { 1, 3, h, w } }, ct: cancellationToken);
+            VaeTileLatent = lat,
+            _encoderWeights = ct => Flux2Weights.LoadAsync(accelerator, source, repo, encoderFile, ct),
+            _transformerWeights = ct => Flux2Weights.LoadAsync(accelerator, source, repo, transformerFile, ct),
+            LoadVaeEncoder = async (h, w, ct) =>
+            {
+                await using var es = await source.OpenAsync(repo, VaeEncoderFile, ct);
+                return await InferenceSession.CreateFromOnnxStreamAsync(accelerator, es, inputShapes: new Dictionary<string, int[]> { ["image"] = new[] { 1, 3, h, w } }, ct: ct);
+            },
         };
-        return new Flux2Pipeline(accelerator, tok,
-            () => Flux2Weights.LoadAsync(accelerator, source, repo, encoderFile, cancellationToken),
-            () => Flux2Weights.LoadAsync(accelerator, source, repo, transformerFile, cancellationToken), vae, norm) { VaeTileLatent = lat, VaeEncoderFactory = encoderFactory };
     }
 
     /// <summary>The position ids of the image tokens, [tokens, 4] = (0, row, column, 0), and of the text tokens, (0, 0, 0, index).</summary>
@@ -264,20 +274,25 @@ public sealed class Flux2Pipeline : IDisposable
     }
 
     /// <summary><see cref="EncodeReferenceAsync"/> with the tokens left on the device ([rows * columns, 128]; the caller disposes the buffer).</summary>
-    public async Task<(MemoryBuffer1D<float, Stride1D.Dense> Tokens, int Rows, int Columns)> EncodeReferenceToDeviceAsync(Flux2ReferenceImage reference)
+    public Task<(MemoryBuffer1D<float, Stride1D.Dense> Tokens, int Rows, int Columns)> EncodeReferenceToDeviceAsync(Flux2ReferenceImage reference) => EncodeReferenceToDeviceAsync(reference, default);
+
+    internal async Task<(MemoryBuffer1D<float, Stride1D.Dense> Tokens, int Rows, int Columns)> EncodeReferenceToDeviceAsync(Flux2ReferenceImage reference, CancellationToken cancel)
     {
-        var factory = VaeEncoderFactory ?? throw new InvalidOperationException("This pipeline has no VAE encoder (VaeEncoderFactory): reference images need " + VaeEncoderFile + ".");
+        var factory = LoadVaeEncoder ?? throw new InvalidOperationException("This pipeline has no VAE encoder (VaeEncoderFactory): reference images need " + VaeEncoderFile + ".");
         // the picture prepared on the device when it is given there (ComfyUI's IMAGE), else from its bytes on the host
-        var (img, w, h) = reference.Image01 != null ? await Flux2ReferencePrep.PrepareDeviceAsync(_acc, reference) : PrepareHost(reference);
+        MemoryBuffer1D<float, Stride1D.Dense>? own = null; int w = reference.Width, h = reference.Height;                      // prepared planes belong to the caller
+        if (reference.Planes == null) (own, w, h) = reference.Image01 != null ? await Flux2ReferencePrep.PrepareDeviceAsync(_acc, reference) : PrepareHost(reference);
+        using var _ = own;
+        var img = own?.View ?? reference.Planes!.Value;
         // the encoder graph is fixed-shape: the last one is kept, so several pictures of one size (or the same picture again) rebuild nothing
         if (_encoder == null || _encoderKey != (h, w))
         {
             _encoder?.Dispose(); _encoder = null;
-            _encoder = await factory(h, w); _encoderKey = (h, w);
+            _encoder = await factory(h, w, cancel); _encoderKey = (h, w);
+            cancel.ThrowIfCancellationRequested();
         }
         var enc = _encoder;
-        using var _ = img;
-        var outputs = await enc.RunAsync(new Dictionary<string, Tensor> { [enc.InputNames[0]] = new Tensor(img.View, new[] { 1, 3, h, w }, enc.InputNames[0]) });
+        var outputs = await enc.RunAsync(new Dictionary<string, Tensor> { [enc.InputNames[0]] = new Tensor(img, new[] { 1, 3, h, w }, enc.InputNames[0]) });
         int lh = h / 8, lw = w / 8;
         int rows = h / 16, cols = w / 16;
         EnsureNorm();
@@ -319,12 +334,12 @@ public sealed class Flux2Pipeline : IDisposable
 
     private ImageTensorKernels? _ik;
 
-    private async Task<Flux2Image> DecodeCoreAsync(FV vaeInput, int rows, int columns, float[]? image, bool device)
+    internal async Task<Flux2Image> DecodeCoreAsync(FV vaeInput, int rows, int columns, float[]? image, bool device, CancellationToken cancel = default)
     {
-        if (rows != columns) return await DecodeTiledAsync(vaeInput, rows * 2, columns * 2, image, device);
+        if (rows != columns) return await DecodeTiledAsync(vaeInput, rows * 2, columns * 2, image, device, cancel);
         int side = rows;
         int lat = side * 2, size = lat * 8, pixels = size * size;
-        if (lat > VaeTileLatent) return await DecodeTiledAsync(vaeInput, lat, lat, image, device);
+        if (lat > VaeTileLatent) return await DecodeTiledAsync(vaeInput, lat, lat, image, device, cancel);
         var outputs = await _vae.RunAsync(new Dictionary<string, Tensor> { [_vae.InputNames[0]] = new Tensor(vaeInput, new[] { 1, 32, lat, lat }, _vae.InputNames[0]) });
         var vaeOut = outputs[_vae.OutputNames[0]];
         if (device)
@@ -365,7 +380,7 @@ public sealed class Flux2Pipeline : IDisposable
     public int VaeTileOverlap { get; set; } = 16;
 
     /// <summary>The tiled decode on the device: each tile is gathered, decoded and blended into weighted sums that stay there, and one kernel turns the sums into the picture.</summary>
-    private async Task<Flux2Image> DecodeTiledAsync(FV vaeInput, int latH, int latW, float[]? image, bool device)
+    private async Task<Flux2Image> DecodeTiledAsync(FV vaeInput, int latH, int latW, float[]? image, bool device, CancellationToken cancel)
     {
         int T = VaeTileLatent, O = Math.Min(VaeTileOverlap, T / 2), stride = T - O, tilePx = T * 8, ramp = O * 8;
         int height = latH * 8, width = latW * 8;
@@ -378,6 +393,7 @@ public sealed class Flux2Pipeline : IDisposable
         foreach (int y0 in ys)
             foreach (int x0 in xs)
             {
+                if (cancel.IsCancellationRequested) { await _acc.SynchronizeAsync(); cancel.ThrowIfCancellationRequested(); }      // the queued tiles read the buffers that go on the way out
                 F2.TileGather(vaeInput, tileIn.View, latH, latW, y0, x0, T);
                 var outputs = await _vae.RunAsync(new Dictionary<string, Tensor> { [_vae.InputNames[0]] = new Tensor(tileIn.View, new[] { 1, 32, T, T }, _vae.InputNames[0]) });
                 bool firstY = y0 == 0, lastY = latH <= T || y0 == latH - T, firstX = x0 == 0, lastX = latW <= T || x0 == latW - T;
@@ -435,7 +451,10 @@ public sealed class Flux2Pipeline : IDisposable
         else { pxW = pxH = request.Size; }
         if (pxW % 16 != 0 || pxH % 16 != 0 || pxW < 64 || pxH < 64) throw new ArgumentException("The picture's sides must be multiples of 16 and at least 64");
         int rows = pxH / 16, cols = pxW / 16, nImg = rows * cols, nTxt = Flux2TextEncoder.SeqLen;
-        void Report(string s, int i, int n) => request.Progress?.Invoke(s, i, n);
+        var cancel = request.Cancel;
+        cancel.ThrowIfCancellationRequested();
+        // every stage and step begins here, with nothing queued on the device: the place where a stop is safe
+        void Report(string s, int i, int n) { request.Progress?.Invoke(s, i, n); cancel.ThrowIfCancellationRequested(); }
 
         // 1. text (the embeddings of the last prompt stay on the device: drawing the same prompt again never loads the encoder, and nothing is uploaded per step)
         MemoryBuffer1D<float, Stride1D.Dense> embeds;
@@ -444,9 +463,12 @@ public sealed class Flux2Pipeline : IDisposable
         {
             Report("text encoder", 0, 1);
             var (ids, real) = _tokenizer.EncodePadded(request.Prompt);
-            using (var w = await _encoderWeights())
+            // a kept transformer stays beside the encoder; the last decode's feature maps (3.2 GB at 512 px) need not: with them a second prompt held about 7.8 GB, more than an 8 GB card has free
+            await _acc.SynchronizeAsync(); _vae.ReleaseWorkingMemory();
+            using (var w = await _encoderWeights(cancel))
             using (var enc = new Flux2TextEncoder(_acc, w))
             {
+                cancel.ThrowIfCancellationRequested();
                 enc.Encode(ids, real);
                 var kept = _acc.Allocate1D<float>(enc.Output.Length);
                 kept.View.CopyFrom(enc.Output);
@@ -464,34 +486,36 @@ public sealed class Flux2Pipeline : IDisposable
         // the references: encoded now (the encoder's graph is built per size and freed again), appended to the picture's tokens with their own positions
         var allIds = new List<int>(ImageIds(rows, cols));
         var refTokens = new List<MemoryBuffer1D<float, Stride1D.Dense>>(); int nRef = 0;
+        var images = new List<Flux2Image>();
+        Flux2Weights? tw = null; Flux2Transformer? tr = null;
+        ModelLease<Flux2ResidentTransformer>? lease = null;
+        try
+        {
         if (refs != null)
             for (int r = 0; r < refs.Count; r++)
             {
                 Report("reference " + (r + 1), r, refs.Count);
-                var (tokens, rr, cc) = await EncodeReferenceToDeviceAsync(refs[r]);
+                var (tokens, rr, cc) = await EncodeReferenceToDeviceAsync(refs[r], cancel);
                 refTokens.Add(tokens); nRef += rr * cc;
                 allIds.AddRange(ImageIds(rr, cc, 10 + 10 * r));
             }
         var imgIds = allIds.ToArray();
-        var images = new List<Flux2Image>();
-        Flux2Weights tw; Flux2Transformer tr;
-        ModelLease<Flux2ResidentTransformer>? lease = null;
         if (Residency != null)
         {
             Report("transformer", 0, 1);
-            lease = await Residency.AcquireAsync(ResidencyKey, async () => new Flux2ResidentTransformer(await _transformerWeights()), tag: _residencyTag);
+            // without the token: others may wait for this load, and a stop of this run must not fail theirs
+            lease = await Residency.AcquireAsync(ResidencyKey, async () => new Flux2ResidentTransformer(await _transformerWeights(default)), tag: _residencyTag);
             (tw, tr) = lease.Model.For(_acc, nTxt, nImg + nRef);
         }
         else if (_residentTr != null && _residentTokens == nImg + nRef) { tw = _residentWeights!; tr = _residentTr; }
         else
         {
-            ReleaseResident();
             Report("transformer", 0, 1);
-            tw = await _transformerWeights();
+            ReleaseResident();
+            tw = await _transformerWeights(cancel);
             tr = new Flux2Transformer(_acc, tw, nTxt, nImg + nRef);
         }
-        try
-        {
+        cancel.ThrowIfCancellationRequested();
         // the transformer's input holds [the picture's tokens | the references' tokens]; the references go in once, the picture's tokens are rewritten by every step
         tr.SetPositions(imgIds, txtIds);
         { long o = (long)nImg * Flux2Transformer.InChannels; foreach (var t in refTokens) { tr.InputLatents.SubView(o, t.Length).CopyFrom(t.View); o += t.Length; } }
@@ -511,17 +535,23 @@ public sealed class Flux2Pipeline : IDisposable
             }
             Report("vae", n, seeds.Length);
             using var vaeIn = ToVaeInput(tr.InputLatents.SubView(0, nLat), rows, cols);
-            var image = await DecodeCoreAsync(vaeIn.View, rows, cols, null, request.DeviceImage);
+            var image = await DecodeCoreAsync(vaeIn.View, rows, cols, null, request.DeviceImage, cancel);
             images.Add(image);
             if (onImage != null) await onImage(n, image);
         }
+        }
+        catch
+        {
+            if (onImage == null) foreach (var image in images) image.Dispose();      // nobody got them: a DeviceImage would stay on the device
+            throw;
         }
         finally
         {
             foreach (var t in refTokens) t.Dispose();
             if (lease != null) await lease.DisposeAsync();
+            else if (tr == null) tw?.Dispose();                                      // stopped or failed before there was a transformer
             else if (KeepTransformerResident) { _residentWeights = tw; _residentTr = tr; _residentTokens = nImg + nRef; }
-            else { if (ReferenceEquals(tr, _residentTr)) { _residentTr = null; _residentWeights = null; } tr.Dispose(); tw.Dispose(); }
+            else { if (ReferenceEquals(tr, _residentTr)) { _residentTr = null; _residentWeights = null; } tr.Dispose(); tw!.Dispose(); }
         }
         return images;
     }

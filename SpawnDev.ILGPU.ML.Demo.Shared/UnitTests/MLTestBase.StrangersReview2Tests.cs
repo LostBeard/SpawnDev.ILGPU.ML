@@ -113,24 +113,28 @@ public abstract partial class MLTestBase
 
     });
 
-    /// <summary>PyTorch: commands of a pickle that nothing here needs, with their bytes, and how long its keys and names may be, each and together.</summary>
+    /// <summary>
+    /// PyTorch: every command that leaves nothing a tensor needs, with its bytes (most hold a full stop, which ends a pickle where a command is expected), in front of a tensor: the tensor is found behind it. Lengths that are not true and names put
+    /// together from one another over and over are refused, and a long name that fifty tensors share is there once.
+    /// </summary>
     [TestMethod]
     public async Task StrangersFiles_PickleCommands() => await RunPureTest(async () =>
     {
-        // { "w": ("a", 0, (1, 1)) }
-        byte[] rest = [0x7D, 0x8C, 1, (byte)'w', 0x28, 0x8C, 1, (byte)'a', 0x4B, 0, 0x28, 0x4B, 1, 0x4B, 1, 0x74, 0x74, 0x73, 0x2E]; byte[] Four(int n) => BitConverter.GetBytes(n); byte[] Eight(long n) => BitConverter.GetBytes(n);
-        foreach (var (what, command) in new (string, byte[])[] { ("a frame", [0x95, .. Eight(0x2E2E)]), ("BINBYTES", [0x42, .. Four(3), 0x2E, 0x2E, 0x2E]), ("BINSTRING", [0x54, .. Four(2), 0x2E, 0x2E]), ("SHORT_BINBYTES", [0x43, 2, 0x2E, 0x2E]), ("SHORT_BINSTRING", [0x55, 1, 0x2E]),
-            ("BINUNICODE8", [0x8D, .. Eight(1), 0x2E]), ("BINBYTES8", [0x8E, .. Eight(2), 0x2E, 0x2E]), ("BYTEARRAY8", [0x96, .. Eight(1), 0x2E]), ("EXT1", [0x82, 0x2E]), ("EXT2", [0x83, 0x2E, 0x2E]), ("EXT4", [0x84, 0x2E, 0x2E, 0x2E, 0x2E]),
-            ("FLOAT", [.. "F1.5\n"u8]), ("INT", [.. "I.\n"u8]), ("LONG", [.. "L.L\n"u8]), ("STRING", [.. "S'.'\n"u8]), ("UNICODE", [.. "V.\n"u8]), ("PERSID", [.. "P.\n"u8]), ("GET", [.. "g.\n"u8]), ("PUT", [.. "p.\n"u8]), ("INST", [.. "ia.b\n.c\n"u8]) })
-            Sf(PickleReader.ReadTensors([0x80, 4, .. command, .. rest]) is [{ Name: "w", Shape.Length: 2 }], $"a tensor behind {what}");
-        await SfRefused("2 GB of bytes that are not there", () => PickleReader.ReadTensors([0x80, 4, 0x42, .. Four(int.MaxValue), .. rest])); await SfRefused("fewer than no bytes", () => PickleReader.ReadTensors([0x80, 4, 0x8E, .. Eight(-9), .. rest]));
+        static byte[] Four(int n) => BitConverter.GetBytes(n); static byte[] Eight(long n) => BitConverter.GetBytes(n); static byte[] Word(string s) => [0x8C, (byte)s.Length, .. Encoding.ASCII.GetBytes(s)]; static byte[] Class(string module, string name) => [(byte)'c', .. Encoding.ASCII.GetBytes($"{module}\n{name}\n")];
+        // torch._utils._rebuild_tensor_v2(a storage of one float, 0, (1, 1), (1, 1), False, None)
+        static byte[] Tensor(byte[] key) => [.. Class("torch._utils", "_rebuild_tensor_v2"), 0x28, 0x28, .. Word("storage"), .. Class("torch", "FloatStorage"), .. key, .. Word("cpu"), 0x4B, 1, 0x74, 0x51, 0x4B, 0, 0x4B, 1, 0x4B, 1, 0x86, 0x4B, 1, 0x4B, 1, 0x86, 0x89, 0x4E, 0x74, 0x52];
+        byte[] rest = [0x7D, .. Word("w"), .. Tensor(Word("a")), 0x73, 0x2E];
+        foreach (var (what, command) in new (string, byte[])[] { ("nothing", []), ("a frame", [0x95, .. Eight(0x2E2E)]), ("BINBYTES", [0x42, .. Four(3), 0x2E, 0x2E, 0x2E]), ("BINSTRING", [0x54, .. Four(2), 0x2E, 0x2E]), ("SHORT_BINBYTES", [0x43, 2, 0x2E, 0x2E]), ("SHORT_BINSTRING", [0x55, 1, 0x2E]),
+            ("BINUNICODE8", [0x8D, .. Eight(1), 0x2E]), ("BINBYTES8", [0x8E, .. Eight(2), 0x2E, 0x2E]), ("BYTEARRAY8", [0x96, .. Eight(1), 0x2E]), ("EXT1", [0x82, 0x2E]), ("EXT2", [0x83, 0x2E, 0x2E]), ("EXT4", [0x84, 0x2E, 0x2E, 0x2E, 0x2E]), ("LONG1", [0x8A, 1, 0x2E]), ("LONG4", [0x8B, .. Four(1), 0x2E]),
+            ("BININT2", [0x4D, 0x2E, 0x2E]), ("BINFLOAT", [0x47, .. Eight(0x2E2E2E2E2E2E2E2E)]), ("FLOAT", [.. "F1.5\n"u8]), ("INT", [.. "I7\n"u8]), ("LONG", [.. "L7L\n"u8]), ("STRING", [.. "S'.'\n"u8]), ("UNICODE", [.. "V.\n"u8]), ("INST", [.. "(ia.b\n.c\n"u8]), ("PUT and GET", [.. "Np3\n0g3\n"u8]),
+            ("DUP", [0x4E, 0x32]), ("POP_MARK", [0x28, 0x4E, 0x31]), ("EMPTY_SET", [0x8F]), ("FROZENSET", [0x28, 0x91]), ("a buffer outside", [0x97, 0x98]) })
+            Sf(PickleReader.ReadTensors([0x80, 4, .. command, .. rest]) is [{ Name: "w", StorageKey: "a", Shape.Length: 2 }], $"a tensor behind {what}");
+        await SfRefused("PERSID", () => PickleReader.ReadTensors([0x80, 0, .. "P.\n"u8, .. rest])); await SfRefused("2 GB of bytes that are not there", () => PickleReader.ReadTensors([0x80, 4, 0x42, .. Four(int.MaxValue), .. rest])); await SfRefused("fewer than no bytes", () => PickleReader.ReadTensors([0x80, 4, 0x8E, .. Eight(-9), .. rest]));
 
-        byte[] Key(int letters) => [0x80, 2, 0x7D, 0x58, .. Four(letters), .. Enumerable.Repeat((byte)'k', letters), 0x4B, 1, 0x73, 0x2E]; PickleReader.ReadTensors(Key(4096)); await SfRefused("a key of 4097 letters", () => PickleReader.ReadTensors(Key(4097)));
-        byte[] Pair(int letters) => [0x80, 2, 0x7D, 0x28, 0x58, .. Four(letters), .. Enumerable.Repeat((byte)'k', letters), 0x4B, 1, 0x75, 0x2E]; PickleReader.ReadTensors(Pair(4096)); await SfRefused("a key of 4097 letters among others", () => PickleReader.ReadTensors(Pair(4097)));
-        byte[] Joined(int times) => [0x80, 2, 0x58, .. Four(2000), .. Enumerable.Repeat((byte)'a', 2000), 0x71, 0, .. Enumerable.Repeat(new byte[] { 0x68, 0, 0x68, 0, 0x93 }, times).SelectMany(b => b), 0x2E];
-        byte[] Stored(string storage) => [0x80, 2, 0x58, .. Four(storage.Length), .. Encoding.ASCII.GetBytes(storage), 0x71, 0, 0x7D, .. Enumerable.Range(0, 50).SelectMany(i => new byte[] { 0x8C, 2, (byte)'w', (byte)(48 + i), 0x28, 0x68, 0, 0x4B, 0, 0x28, 0x4B, 1, 0x74, 0x74, 0x73 }), 0x2E];
-        Sf(PickleReader.ReadTensors(Stored("__STORAGE__7__FloatStorage")) is { Count: 50 } many && many.All(t => t.StorageKey == "7"), "fifty tensors of one storage"); await SfRead("fifty tensors of a storage with a long name", () => PickleReader.ReadTensors(Stored("__STORAGE__" + string.Concat(Enumerable.Repeat("a__", 100_000)))), 8 << 20);
-        PickleReader.ReadTensors(Joined(100)); await SfRefused("2,000 names of 4,000 letters", () => PickleReader.ReadTensors(Joined(2000)), 6 << 20);
+        byte[] Named(int letters, int levels) => [0x80, 2, 0x58, .. Four(letters), .. Enumerable.Repeat((byte)'k', letters), 0x71, 0, .. Enumerable.Repeat(new byte[] { 0x7D, 0x68, 0 }, levels).SelectMany(b => b), .. Tensor(Word("a")), .. Enumerable.Repeat((byte)0x73, levels), 0x2E];
+        Sf(PickleReader.ReadTensors(Named(5000, 3)) is [{ Name.Length: 15002 }], "a name of three long parts"); var deep = Named(100_000, 60); await SfRefused("sixty names of 100,000 letters inside one another", () => PickleReader.ReadTensors(deep), 16 << 20);
+        byte[] Stored(string key) => [0x80, 2, 0x58, .. Four(key.Length), .. Encoding.ASCII.GetBytes(key), 0x71, 0, 0x7D, .. Enumerable.Range(0, 50).SelectMany(i => (byte[])[0x8C, 2, (byte)'w', (byte)(48 + i), .. Tensor([0x68, 0]), 0x73]), 0x2E];
+        Sf(PickleReader.ReadTensors(Stored("7")) is { Count: 50 } many && many.All(t => t.StorageKey == "7"), "fifty tensors of one storage"); var one = Stored(new string('a', 300_000)); await SfRead("fifty tensors of a storage with a long name", () => PickleReader.ReadTensors(one).Count == 50, 8 << 20);
     });
 
     private sealed record ModelGraphNodes(List<SpawnDev.ILGPU.ML.Graph.GraphNode> All);

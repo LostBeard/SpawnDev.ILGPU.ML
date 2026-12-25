@@ -38,6 +38,9 @@ State, 20:20: points 1, 2, 4 to 9 are in the code and tested (CUDA, OpenCL, Chro
     token in Chrome on the 2060. For applications such as BrainSpawn: `WarmUpAsync(system: ...)` reads the system text before the first message. The reasoning of earlier turns need not be handed over: without it only the
     answer and the new question are read. Asking the very same prompt again goes back to the system text.
 
+12. iPhone and iPad (Lore, real devices, 2026-12-24): too small for this model. A page gets 1.1 to 1.8 GB on an iPhone and 1.9 to 4.4 GB on an iPad before the system ends it. An iPad Pro 13 of 2025 answered one short question and lost the page
+    with longer ones. The AI Chat page says so before the download; its small models run there.
+
 ## Not known yet
 
 - AMD, Intel, and a real NVIDIA card with 8 GB. Simulated in Chrome on the RTX 2060 through the pool's size (Lore, 12-24): a pool of 3,000 MB (the card at 6.6 GB) takes 383 ms a token in the first answer and 327 in the second, with 20 stops a token; 2,000 MB (5.6 GB) 447 and 428 ms, 29 stops.

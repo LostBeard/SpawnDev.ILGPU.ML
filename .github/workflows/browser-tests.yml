@@ -1,0 +1,71 @@
+name: Browser tests
+
+# ML's WebGPU, WebGL and Wasm tests in Chrome on GitHub's Linux machines, which have no GPU: WebGPU and WebGL run on Chrome's software renderer (SwiftShader).
+# Shows early what is wrong. Times mean nothing here, and real GPUs (D3D12, Metal) and their drivers are tested elsewhere before a release. The groups are those of opencl-tests.yml, but for the benchmark
+# Conv1D_DirectVsTiled_Crossover (ten minutes on a processor). Start it by hand: gh workflow run browser-tests.yml --ref <branch> [-f filter=Part,OfNames]
+on:
+  workflow_dispatch:
+    inputs:
+      filter:
+        description: parts of test names, separated by commas (PMT_FILTER); empty = every group
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [WebGPU, WebGL, Wasm]
+        filter: ${{ fromJSON(inputs.filter && format('["{0}"]', inputs.filter) || '["Op_,AllOps_,Operator_,AttnOp_,ControlFlow_,Trellis2_,GpuSimplify_,Remesh_,DeviceRemesh_,MeshRepair_,DeviceAtlas_", "Broadcast,Gemv,F16_,FusedDequant,FusedLinear,Slice_,TurboQuant_,Normalizer_,Resample_,Recurrent_,KeptStates_,ShortConv", "Conv1D_Tiled,Conv1D_Batch,Conv2,ConvT,ConvA,ConvB,ConvI,DepthwiseConv,DeformConv,Fusion_,Backward_,Training_,Softmax,LayerNorm,Scatter,Gemm_,FusedAttention_Split", "GgufBatchDecoder_,GGUFDecode,GGUFSession_,Lora_Strength,SpeculativeGenerator_,ImagePreprocess,Postprocess_,Sampler_,Reference_,ModelNeeds_"]') }}
+    name: ${{ matrix.lane }} ${{ matrix.filter }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults: { run: { shell: bash } }
+    steps:
+    - uses: actions/checkout@v5
+    - uses: actions/setup-dotnet@v5
+      with: { dotnet-version: 10.0.x }
+    # The machine also has a newer SDK, and without a global.json dotnet takes the newest
+    - run: |
+        echo '{"sdk":{"version":"10.0.100","rollForward":"latestFeature"}}' > global.json
+        dotnet workload install wasm-tools > /dev/null
+        google-chrome --version
+    - name: Tests
+      continue-on-error: true
+      env:
+        PMT_LANES: ${{ matrix.lane }}Tests
+        # "-Part" takes tests out: on the software renderer these are too slow for their time limits, or the GPU process of Chrome needs more memory for their shaders than the machine has (12.9 GB for FusedDequantMatMul_ShapedRows). A filter given by hand gets what it names
+        PMT_FILTER: ${{ matrix.filter }}${{ !inputs.filter && (matrix.lane == 'WebGPU' && ',-Bench,-GgufBatchDecoder_MinPAndPresence,-GgufBatchDecoder_DeviceDraws,-Trellis2_FlowSampler_AsyncMatchesSync,-Training_DrawToLearn_ClassifiesNewDrawings,-YOLOv8_CaptureWithConcurrentLoop,-GpuSimplify_SameMeshEveryTime,-FlashAttentionD40_RegisterBlocked,-GgufGenerator_KeptStates_ReadNoSystemTextTwice,-FusedDequantMatMul_ShapedRows,-KeptStates_GoOnFromThem' || matrix.lane == 'WebGL' && ',-Bench,-ConvBatchNorm_Fusion_MobileNetV2,-ConvActivation_Fusion_MobileNetV2,-Training_DrawToLearn_ClassifiesNewDrawings,-Reference_Style') || '' }}
+        PMT_SOFTWARE_GPU: 1
+      run: timeout -k 30 60m xvfb-run -a -s "-screen 0 1280x1024x24" dotnet test PlaywrightMultiTest/PlaywrightMultiTest.csproj -c Release --nologo 2>&1 | tee pmt.log | grep -vE "^\s*(Passed|Skipped) " | cut -c1-400
+    - name: Results
+      if: always()
+      env:
+        LANE: ${{ matrix.lane }}
+      run: |
+        python3 - <<'PY'
+        import json, os, sys
+        if not os.path.exists('_mldump/playwright-latest.json'):      # written at the end only
+            print('The tests did not end. The last lines of their progress:'); os.system('tail -n 15 PlaywrightMultiTest/init_status.log'); sys.exit(1)
+        d = json.load(open('_mldump/playwright-latest.json', encoding='utf-8'))
+        t = [x for x in d['tests'] if str(x.get('name')).startswith(os.environ['LANE'] + 'Tests.')]
+        n = {r: sum(x['result'] == r for x in t) for r in ('Pass', 'Skip')}
+        bad = [x for x in t if x['result'] not in n]
+        for x in bad: print(f"{x['name']}: {x['result']}, {x.get('durationMs')} ms\n    {str(x.get('error'))[:700]}")
+        for x in sorted(t, key=lambda x: -(x.get('durationMs') or 0))[:8]: print(f"  slow: {(x.get('durationMs') or 0) / 1000:.0f} s {x['name']}")
+        print(f"RESULTS: Failed: {len(bad)} Passed: {n['Pass']} Skipped: {n['Skip']}")
+        if not t:      # PlaywrightMultiTest does not print what the compiler said
+            os.system('dotnet publish SpawnDev.ILGPU.ML.Demo -c Release --nologo -v q -clp:ErrorsOnly 2>&1 | sort -u | head -20')
+        sys.exit(1 if bad or not n['Pass'] else 0)
+        PY
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: browser-${{ matrix.lane }}-${{ strategy.job-index }}
+        path: |
+          pmt.log
+          _mldump/playwright-latest.json
+          PlaywrightMultiTest/init_status.log

@@ -30,7 +30,18 @@ public abstract partial class MLTestBase
             using var imgDev = accelerator.Allocate1D(img);
             var (chw, dw, dh) = await Flux2ReferencePrep.PrepareDeviceAsync(accelerator, Flux2ReferenceImage.FromDevice(imgDev.View, w, h));
             float[] got;
-            using (chw) got = await chw.View.CopyToHostAsync();
+            using (chw)
+            {
+                got = await chw.View.CopyToHostAsync();
+                // prepared before the run: the same picture size as for the picture itself, and only for planes that can be prepared ones
+                var early = Flux2ReferenceImage.FromPrepared(chw.View, dw, dh);
+                Ur_Expect(early.Planes != null && Flux2ReferencePrep.PreparedSize(early.Width, early.Height) == Flux2ReferencePrep.PreparedSize(w, h), $"{w}x{h}: prepared early the picture would be {early.Width}x{early.Height}");
+                foreach (var (bw, bh) in new[] { (dw, dh - 16), (dw - 8, dh), (0, 0), (w, h), (dw / 8, dh * 8) })      // the last: as many values, but no side a prepared picture can have
+                {
+                    bool refused = false; try { Flux2ReferenceImage.FromPrepared(chw.View, bw, bh); } catch (ArgumentException) { refused = true; }
+                    Ur_Expect(refused, $"{w}x{h}: planes of {dw}x{dh} were taken for {bw}x{bh}");
+                }
+            }
             Ur_Expect(dw == tw && dh == th && got.Length == want.Length, $"{w}x{h}: device {dw}x{dh}, host {tw}x{th}");
             long differ = 0; double worst = 0;
             for (int i = 0; i < want.Length; i++) { double d = Math.Abs(got[i] - want[i]); if (d > 0) { differ++; worst = Math.Max(worst, d); } }

@@ -20,13 +20,17 @@ public sealed class PromptMatchScorer : IDisposable
     {
         await using var vs = await source.OpenAsync(ModelHub.KnownModels.CLIPVitB32, ModelHub.KnownFiles.OnnxVisionModel);
         var vision = await InferenceSession.CreateFromStreamAsync(accelerator, vs);
-        await using var ts = await source.OpenAsync(ModelHub.KnownModels.CLIPVitB32, ModelHub.KnownFiles.OnnxTextModel);
-        var text = await InferenceSession.CreateFromStreamAsync(accelerator, ts);
-        await using var tok = await source.OpenAsync(ModelHub.KnownModels.CLIPVitB32, "tokenizer.json");
-        using var reader = new StreamReader(tok);
-        var clip = new ZeroShotClassificationPipeline(vision, text, accelerator);
-        clip.LoadTokenizer(await reader.ReadToEndAsync());
-        return new PromptMatchScorer(clip);
+        InferenceSession? text = null;
+        try
+        {
+            await using (var ts = await source.OpenAsync(ModelHub.KnownModels.CLIPVitB32, ModelHub.KnownFiles.OnnxTextModel)) text = await InferenceSession.CreateFromStreamAsync(accelerator, ts);
+            await using var tok = await source.OpenAsync(ModelHub.KnownModels.CLIPVitB32, "tokenizer.json");
+            using var reader = new StreamReader(tok);
+            var clip = new ZeroShotClassificationPipeline(vision, text, accelerator);
+            clip.LoadTokenizer(await reader.ReadToEndAsync());
+            return new PromptMatchScorer(clip);
+        }
+        catch { vision.Dispose(); text?.Dispose(); throw; }
     }
 
     /// <summary>Cosine similarity (-1..1) of the picture (RGBA bytes, <paramref name="width"/> x <paramref name="height"/>) and the description.</summary>

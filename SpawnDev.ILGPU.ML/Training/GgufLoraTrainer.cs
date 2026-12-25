@@ -64,6 +64,8 @@ public sealed class GgufLoraTrainer : IDisposable
         _acc = acc; _session = session; _opt = opt; _info = info; Adapters = adapters; VocabSize = vocab;
         _kernels = new BackwardKernels(acc);
         _session.OutputsLiveUntilNextRun = true;   // the gradient outputs are read by AdamW after RunAsync returns
+        try
+        {
         foreach (var a in adapters)
             foreach (var p in new[] { a.AName, a.BName })
             {
@@ -73,13 +75,15 @@ public sealed class GgufLoraTrainer : IDisposable
                 _params.Add((a, p, w, acc.Allocate1D<float>(w.ElementCount), acc.Allocate1D<float>(w.ElementCount)));
             }
         foreach (var (_, _, _, m, v) in _params) { m.MemSetToZero(); v.MemSetToZero(); }
+        }
+        catch { Dispose(); throw; }      // nobody else holds the session: a refused rank left the whole model on the device
     }
 
     /// <summary>Load <paramref name="gguf"/>, add the adapters and the backward pass, and compile.</summary>
     public static GgufLoraTrainer Create(Accelerator accelerator, byte[] gguf, LoraOptions options)
     {
         var t = new Transform(options);
-        var session = InferenceSession.CreateFromGGUF(accelerator, gguf, null, false, t.Apply);
+        var session = InferenceSession.CreateFromGGUF(accelerator, gguf, null, false, t.Apply, lastPositionLogits: false);
         return new GgufLoraTrainer(accelerator, session, options, t.Adapters!, t.Info!, t.Vocab);
     }
 
@@ -90,11 +94,22 @@ public sealed class GgufLoraTrainer : IDisposable
     public static async Task<GgufLoraTrainer> CreateFromFileAsync(Accelerator accelerator, string ggufPath, LoraOptions options, CancellationToken ct = default)
     {
         var t = new Transform(options);
-        var session = await InferenceSession.CreateFromGGUFFileAsync(accelerator, ggufPath, null, ct, false, t.Apply).ConfigureAwait(false);
+        var session = await InferenceSession.CreateFromGGUFFileAsync(accelerator, ggufPath, null, ct, false, t.Apply, lastPositionLogits: false).ConfigureAwait(false);
         return new GgufLoraTrainer(accelerator, session, options, t.Adapters!, t.Info!, t.Vocab);
     }
 
-    // The graph rewrite both loaders apply: adapters, then loss + backward.
+    /// <summary>
+    /// <see cref="CreateFromFileAsync"/> for a model that is no file on a disk: any seekable stream of the .gguf (in a browser the model's entry in OPFS), read tensor by tensor to the device, never whole in memory. The stream stays the
+    /// caller's and can be closed when this returns, unless <see cref="InferenceSession.ReadsGgufSource"/> says that <see cref="Session"/> goes on reading it. <paramref name="onProgress"/>: stage and percent, as <see cref="InferenceSession.CreateFromGGUFStreamAsync"/> reports them.
+    /// </summary>
+    public static async Task<GgufLoraTrainer> CreateFromStreamAsync(Accelerator accelerator, Stream gguf, LoraOptions options, Action<string, int>? onProgress = null, CancellationToken ct = default)
+    {
+        var t = new Transform(options);
+        var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, gguf, onProgress, ct, graphTransform: t.Apply, lastPositionLogits: false).ConfigureAwait(false);
+        return new GgufLoraTrainer(accelerator, session, options, t.Adapters!, t.Info!, t.Vocab);
+    }
+
+    // The graph rewrite the loaders apply: adapters, then loss + backward. The loss reads every position, so the loaders say so whatever GGUFGraphBuilder.EnableLastPositionLogits is.
     private sealed class Transform(LoraOptions options)
     {
         public List<LoraAdapter>? Adapters;

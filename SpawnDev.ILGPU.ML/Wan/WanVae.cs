@@ -450,7 +450,7 @@ public sealed class WanVae : IDisposable
             for (int c = 0; c < 3; c++) Array.Copy(host, c * frames * framePixels, result, c * plane + (long)writtenFrames * framePixels, frames * framePixels);
             writtenFrames += frames;
         }
-        await DecodeCoreAsync(z, Fz, h, w, EmitAsync);
+        await DecodeCoreAsync(z, Fz, h, w, Counted(EmitAsync, 4 * Fz - 3));
         if (writtenFrames != totalFrames) throw new InvalidOperationException($"decoded {writtenFrames} frames, expected {totalFrames}");
         return result;
     }
@@ -481,7 +481,7 @@ public sealed class WanVae : IDisposable
                     o.Add(frame);
                 }
             }
-            await DecodeCore21Async(z, Fz, h, w, Emit21Async);
+            await DecodeCore21Async(z, Fz, h, w, Counted(Emit21Async, 4 * Fz - 3));
             if (o.Count != totalFrames) throw new InvalidOperationException($"decoded {o.Count} frames, expected {totalFrames}");
             return o.ToArray();
         }
@@ -500,7 +500,7 @@ public sealed class WanVae : IDisposable
                 o.Add(frame);
             }
         }
-        await DecodeCoreAsync(z, Fz, h, w, EmitAsync);
+        await DecodeCoreAsync(z, Fz, h, w, Counted(EmitAsync, 4 * Fz - 3));
         if (o.Count != totalFrames) throw new InvalidOperationException($"decoded {o.Count} frames, expected {totalFrames}");
         return o.ToArray();
     }
@@ -563,12 +563,12 @@ public sealed class WanVae : IDisposable
                 written += frames;
                 await _acc.SynchronizeAsync();
             }
-            if (_v21) await DecodeCore21Async(z, Fz, h, w, Emit21Async, zDev);
-            else await DecodeCoreAsync(z, Fz, h, w, EmitAsync, zDev);
+            if (_v21) await DecodeCore21Async(z, Fz, h, w, Counted(Emit21Async, totalFrames), zDev);
+            else await DecodeCoreAsync(z, Fz, h, w, Counted(EmitAsync, totalFrames), zDev);
             if (written != totalFrames) throw new InvalidOperationException($"decoded {written} frames, expected {totalFrames}");
             return parts;
         }
-        catch { await _acc.SynchronizeAsync(); foreach (var p in parts) p.Dispose(); throw; }
+        catch { await _acc.SettleAsync(); foreach (var p in parts) p.Dispose(); throw; }
     }
 
     /// <summary>
@@ -587,6 +587,7 @@ public sealed class WanVae : IDisposable
         int sh = h * Ratio / P, sw = w * Ratio / P, sStride = strideSample / P, blend = tileSample / P - sStride, totalFrames = 4 * Fz - 3;
         var r = new float[(long)totalFrames * sh * sw * Ch];                          // the assembled 12-channel output, channel-last [F, sh, sw, 12]
         List<(float[] Data, int Hp, int Wp)>? prev = null;
+        int tilesAcross = (w + ts - 1) / ts, tiles = (h + ts - 1) / ts * tilesAcross;
         for (int i = 0; i < h; i += ts)
         {
             var row = new List<(float[] Data, int Hp, int Wp)>();
@@ -607,7 +608,7 @@ public sealed class WanVae : IDisposable
                     Array.Copy(host, 0, tile, (long)written * Hs * Ws * Ch, host.Length);
                     written += frames;
                 }
-                await DecodeCoreAsync(sub, Fz, th, tw, EmitAsync);
+                await DecodeCoreAsync(sub, Fz, th, tw, Counted(EmitAsync, totalFrames, i / ts * tilesAcross + j / ts, tiles));
                 if (written != totalFrames) throw new InvalidOperationException($"a tile decoded {written} frames, expected {totalFrames}");
                 row.Add((tile, Hp, Wp));
             }
@@ -679,6 +680,7 @@ public sealed class WanVae : IDisposable
         List<(MemoryBuffer1D<float, Stride1D.Dense> Data, int Hp, int Wp)>? prev = null, row = null;
         try
         {
+            int tilesAcross = (w + ts - 1) / ts, tiles = (h + ts - 1) / ts * tilesAcross;
             for (int i = 0; i < h; i += ts)
             {
                 row = new List<(MemoryBuffer1D<float, Stride1D.Dense> Data, int Hp, int Wp)>();
@@ -706,7 +708,7 @@ public sealed class WanVae : IDisposable
                         written += frames;
                         await Task.CompletedTask;
                     }
-                    await DecodeCoreAsync(sub, Fz, th, tw, EmitAsync, subDev?.View);
+                    await DecodeCoreAsync(sub, Fz, th, tw, Counted(EmitAsync, totalFrames, i / ts * tilesAcross + j / ts, tiles), subDev?.View);
                     if (subDev != null) { await _acc.SynchronizeAsync(); subDev.Dispose(); }       // read by the decoder's first kernel: drain before release
                     if (written != totalFrames) throw new InvalidOperationException($"a tile decoded {written} frames, expected {totalFrames}");
                 }
@@ -912,6 +914,16 @@ public sealed class WanVae : IDisposable
         _tileCaches = null;
     }
 
+    /// <summary>Called while a clip is decoded, after each piece of frames, with (pieces of work done, of how many): the clip's frames, times the tiles of a tiled decode.</summary>
+    public Action<int, int>? FramesDone { get; set; }
+
+    // emit, then report: `tile` of `tiles` is what a tiled decode is at
+    private Func<Buf, int, int, int, Task> Counted(Func<Buf, int, int, int, Task> emit, int totalFrames, int tile = 0, int tiles = 1)
+    {
+        int done = tile * totalFrames;
+        return async (head, frames, H, W) => { await emit(head, frames, H, W); done += frames; FramesDone?.Invoke(done, tiles * totalFrames); };
+    }
+
     private async Task DecodeCoreAsync(float[]? z, int Fz, int h, int w, Func<Buf, int, int, int, Task> emit, FV? zDev = null)
     {
         const int Z = 48;
@@ -1092,7 +1104,7 @@ public sealed class WanVae : IDisposable
             for (int c = 0; c < 3; c++) Array.Copy(host, (long)c * pixels, result, c * plane + (long)written * Hs * Ws, pixels);
             written += frames;
         }
-        await DecodeCore21Async(z, Fz, h, w, EmitAsync);
+        await DecodeCore21Async(z, Fz, h, w, Counted(EmitAsync, 4 * Fz - 3));
         if (written != totalFrames) throw new InvalidOperationException($"decoded {written} frames, expected {totalFrames}");
         return result;
     }

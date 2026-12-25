@@ -15,13 +15,8 @@ internal static class SdComponentFile
     public static async Task<SdWeights> LoadAsync(Accelerator acc, Stream stream, string name, Func<IReadOnlyList<SafeTensorInfo>, Func<string, (string Local, SdLayout Layout)?>> makeRoute,
         SdWeights? store, Action<string, double>? onProgress, CancellationToken ct)
     {
-        var lenBytes = new byte[8];
-        await stream.ReadExactlyAsync(lenBytes, ct);
-        long headerSize = BitConverter.ToInt64(lenBytes);
-        if (headerSize <= 0 || headerSize > 100_000_000) throw new InvalidDataException($"'{name}': not a safetensors file (header size {headerSize})");
-        var header = new byte[headerSize];
-        await stream.ReadExactlyAsync(header, ct);
-        long pos = 8 + headerSize, length = -1;
+        var header = await SafeTensors.SafeTensorsFileReader.ReadHeaderAsync(stream, name, ct);
+        long pos = 8 + header.Length, length = -1;
         try { if (stream.CanSeek) length = stream.Length - pos; } catch (NotSupportedException) { }
         var (tensors, _) = SafeTensorsFileReader.ParseHeader(name, header, pos, length);
         var route = makeRoute(tensors);
@@ -58,6 +53,7 @@ public sealed partial class SdUNet
     /// </summary>
     public static async Task<SdUNet> LoadAsync(Accelerator accelerator, IModelSource source, string repo, string file, Action<string, double>? onProgress = null, CancellationToken cancellationToken = default)
     {
+        _ = Trellis2.DiTKernels.BuildGemmAhead(accelerator, Trellis2.TiledGemm.ModeF16, Trellis2.TiledGemm.ModeF16 | Trellis2.TiledGemm.ModeGather);
         await using var stream = await source.OpenAsync(repo, file, cancellationToken);
         return await LoadAsync(accelerator, stream, $"{repo}/{file}", onProgress, cancellationToken);
     }

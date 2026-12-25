@@ -300,7 +300,7 @@ public partial class InferenceSession
             Graph = graph; _model = model; TrunkResidual = GGUFGraphBuilder.ResidualName(model); OwnResidual = GGUFGraphBuilder.MtpResidualName(model);
             foreach (var (name, shape) in graph.Initializers)       // small constants, as the loader keeps them for the trunk
             {
-                int elems = shape.Aggregate(1, (a, b) => a * b);
+                int elems = TensorHelpers.ElementCount(shape);
                 if (elems is <= 0 or > 64 || !weights.TryGetValue(name, out var data) || data.Length == 0) continue;
                 FloatSeed[name] = data.ToArray();
                 ConstSeed[name] = data.Select(v => v < int.MinValue ? int.MinValue : v > int.MaxValue ? int.MaxValue : (int)v).ToArray();

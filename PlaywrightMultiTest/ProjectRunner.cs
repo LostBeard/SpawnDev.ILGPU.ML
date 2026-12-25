@@ -1471,6 +1471,7 @@ namespace PlaywrightMultiTest
 
         // PMT_FILTER accepts a COMMA-SEPARATED list of substrings; a row matches if ANY of them
         // matches (OR, not AND). A filter with no comma behaves exactly as it always did.
+        // A part with a minus in front takes tests out: "Conv1D_,-Conv1D_Bench" (only such parts: everything but those).
         //
         // Why: a release gate frequently has to cover two unrelated pipelines - e.g. Whisper AND
         // ZipVoice - and with a single substring there is no string that selects both without also
@@ -1543,6 +1544,15 @@ namespace PlaywrightMultiTest
                 "--use-fake-ui-for-media-stream"
             };
 
+            // PMT_SOFTWARE_GPU=1: WebGPU and WebGL on Chrome's software renderer (SwiftShader), for machines without a GPU (GitHub's). Right and wrong show there, times say nothing.
+            if (Environment.GetEnvironmentVariable("PMT_SOFTWARE_GPU") == "1")
+            {
+                args.Remove("--disable-software-rasterizer");
+                // Chrome's watchdog ends the GPU process when it does not answer for long: there that is a hang, here one long dispatch on a processor
+                args.AddRange(["--enable-unsafe-swiftshader", "--use-webgpu-adapter=swiftshader", "--use-angle=swiftshader", "--disable-gpu-watchdog"]);
+                LogStatus("[PMT_SOFTWARE_GPU] WebGPU and WebGL on SwiftShader: do not read times from this run");
+            }
+
             // PMT_CHROMIUM_ARGS="--flag-a --flag-b": extra launch arguments for an A/B (nothing is added by default).
             var extra = Environment.GetEnvironmentVariable("PMT_CHROMIUM_ARGS");
             if (!string.IsNullOrWhiteSpace(extra))
@@ -1583,16 +1593,14 @@ namespace PlaywrightMultiTest
 
         private static bool MatchesFilter(string filter, ProjectTest t)
         {
-            foreach (var term in filter.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
-            {
-                if ((t.Name?.Contains(term, StringComparison.OrdinalIgnoreCase) ?? false)
-                    || (t.TestTypeName?.Contains(term, StringComparison.OrdinalIgnoreCase) ?? false)
-                    || (t.TestMethodName?.Contains(term, StringComparison.OrdinalIgnoreCase) ?? false))
-                {
-                    return true;
-                }
-            }
-            return false;
+            bool Has(string term) => (t.Name?.Contains(term, StringComparison.OrdinalIgnoreCase) ?? false)
+                || (t.TestTypeName?.Contains(term, StringComparison.OrdinalIgnoreCase) ?? false)
+                || (t.TestMethodName?.Contains(term, StringComparison.OrdinalIgnoreCase) ?? false);
+            var terms = filter.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            // "-Part" takes tests out again, whatever else names them: a group without the two tests that need a real GPU
+            if (terms.Any(x => x.Length > 1 && x[0] == '-' && Has(x[1..]))) return false;
+            var wanted = terms.Where(x => x[0] != '-').ToArray();
+            return wanted.Length == 0 || wanted.Any(Has);
         }
 
         // Test categories ([TestMethod(Category="...")]) skipped by default in routine runs.
@@ -2007,8 +2015,9 @@ namespace PlaywrightMultiTest
 
         /// <summary>Categories that may not run concurrently with each other or with any other heavy test.
         /// Override with PMT_HEAVY_GATE_CATEGORIES (comma-separated); set to a name matching nothing to
-        /// disable the gate.</summary>
-        private static readonly string[] DefaultHeavyGateCategories = { "HeavyModel", "HeavyCpu", "WasmHeavy" };
+        /// disable the gate. "Benchmark" = tests that measure: Phase A's browser lane and desktop lanes run at the same time on the same card, so a time taken there says nothing
+        /// (measured 2026-12-25: pow^2 1.79 ms beside the WebGPU lane, 0.53 ms alone).</summary>
+        private static readonly string[] DefaultHeavyGateCategories = { "HeavyModel", "HeavyCpu", "WasmHeavy", "Benchmark" };
         private static string[] HeavyGateCategories()
         {
             var env = Environment.GetEnvironmentVariable("PMT_HEAVY_GATE_CATEGORIES");

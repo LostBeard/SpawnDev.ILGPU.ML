@@ -18,7 +18,13 @@ started from byte 0, the storage entries, and the profile folder's real size on 
 send; on /image-to-3d pick the first drawn picture) run in order, each as soon as the page is ready for it.
 
 --kill-after-gb N ends Chrome the hard way (as a crash or a closed browser does) once N GB were requested, starts it again on the same profile and
-runs the page's steps again. Checks, all must hold for exit code 0:
+runs the page's steps again.
+
+--stop-after-gb N and --stop-when JS use the page's own Stop button, once that much was requested and once the expression holds (q = querySelector; on
+/generate "q('.gen-progress')" is: while it draws). The page must say it stopped, nothing more may be requested, and the steps, taken again, must lead
+to the result.
+
+Checks, all must hold for exit code 0:
   - the page's result is shown (a video, a picture, a 3D model, generated text, an answer);
   - with --shot, on a page with a fixed seed (/video): its first frame looks like reference/<page>.png. When the defaults change on purpose, LOOK at the
     new <shot>-result.png and store it there (208 x 120 is enough);
@@ -73,6 +79,8 @@ PAGES = {
         "info": "'backend ' + ((q('.bs-select') || {}).value || '?') + ', model ' + ((q('.gen-setting-select') || {}).value || '?') + ' | ' + ((q('.demo-backend-notice') || {}).textContent || 'no notice') + ' | ' + [...document.querySelectorAll('.gen-info-item')].map(e => e.textContent).join(' / ')",
         "loading": MODEL_LOADING,
         "result": "picture shown",
+        "stop": _click("button.gen-stop"),
+        "stopped": "/^\\s*Stopped/.test((document.querySelector('.gen-note') || {}).textContent || '') && !document.querySelector('button.gen-stop')",
     },
     # one page, two routes (Image3DPage): /text-to-3d draws pictures from the prompt first, /image-to-3d builds from a picture (the first sample)
     "text-to-3d": {
@@ -136,6 +144,18 @@ PAGES = {
         "result": "transcript shown",
     },
 }
+
+# The same clip as other recorders write it. 48 kHz, stereo, 24 bits: the page took every file for 16 kHz and 16 bits, and what it heard was noise or slow speech. And WebM (Opus): no WAV, so the browser decodes it.
+WHISPER_CLIP = "const c = new OfflineAudioContext(1, 1, 48000); const s = await c.decodeAudioData(await (await fetch('test-audio/librispeech-1089_1089-134686-0003.wav')).arrayBuffer()); "
+WHISPER_GIVE = "const dt = new DataTransfer(); dt.items.add(f); const i = document.querySelector('input.file-input'); i.files = dt.files; i.dispatchEvent(new Event('change', { bubbles: true })); return 1; })()"
+PAGES["whisper-48k"] = dict(PAGES["whisper"], steps=[("!!document.querySelector('input.file-input')", "(async () => { " + WHISPER_CLIP +
+    "const x = s.getChannelData(0), n = x.length, v = new DataView(new ArrayBuffer(44 + n * 6)); [...'RIFF    WAVEfmt '].forEach((ch, k) => v.setUint8(k, ch.charCodeAt(0))); [...'data'].forEach((ch, k) => v.setUint8(36 + k, ch.charCodeAt(0))); "
+    "v.setUint32(4, 36 + n * 6, true); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 2, true); v.setUint32(24, 48000, true); v.setUint32(28, 288000, true); v.setUint16(32, 6, true); v.setUint16(34, 24, true); v.setUint32(40, n * 6, true); "
+    "for (let k = 0; k < n; k++) for (let c2 = 0; c2 < 2; c2++) { const q = Math.round(x[k] * 8388607), at = 44 + k * 6 + c2 * 3; v.setUint8(at, q & 255); v.setUint8(at + 1, q >> 8 & 255); v.setUint8(at + 2, q >> 16 & 255); } "
+    "const f = new File([v], 'clip-48k-24.wav', { type: 'audio/wav' }); " + WHISPER_GIVE)])
+PAGES["whisper-webm"] = dict(PAGES["whisper"], steps=[("!!document.querySelector('input.file-input')", "(async () => { " + WHISPER_CLIP +
+    "const live = new AudioContext({ sampleRate: 48000 }); await live.resume(); const src = live.createBufferSource(); src.buffer = s; const out = live.createMediaStreamDestination(); src.connect(out); const rec = new MediaRecorder(out.stream); const parts = []; "
+    "rec.ondataavailable = e => parts.push(e.data); const over = new Promise(r => rec.onstop = r); src.onended = () => rec.stop(); rec.start(); src.start(); await over; const f = new File(parts, 'clip.webm', { type: 'audio/webm' }); " + WHISPER_GIVE)])
 
 # /depth (12-16: TJ's DAv3 Mac bug showed on a page like it): the first sample picture, then the page's own button. Done = a depth map with a real spread
 # (a broken one came out flat or NaN). Whether it LOOKS right is for a picture: --shot.
@@ -296,6 +316,20 @@ class Cdp:
         return r["result"].get("value")
 
 
+REQUESTED = "Object.values(window.__fx.byUrl).reduce((a, v) => a + v.bytes, 0)"
+
+
+async def stop_page(cdp, page, what, state):
+    """Click the page's Stop as a visitor would. The page has to say so, and nothing more may be requested."""
+    t = time.time(); await cdp.eval(page["stop"])
+    while not await cdp.eval(page["stopped"]):
+        if time.time() - t > 60: state["problems"].add(f"stopped at {what}: the page did not say so within 60 s"); return
+        await asyncio.sleep(0.1)
+    took = time.time() - t; asked = await cdp.eval(REQUESTED); await asyncio.sleep(10); more = await cdp.eval(REQUESTED) - asked
+    print(f"stopped at {what}: the page said so after {took:.1f} s, {more / 1e6:.0f} MB requested in the 10 s after it", flush=True)
+    if more: state["problems"].add(f"stopped at {what}: {more / 1e6:.0f} MB were requested after the page said it had stopped")
+
+
 async def session(args, page, log, state, clear_first, kill_after_gb):
     """One browser session: open the page, take its steps, sample until its result, an error, the kill point or the time limit. Returns the verdict."""
     # The throttling flags: with the window covered or the display off (TJ's desk at night), Chrome holds a page's timers to one wake-up a second, then
@@ -342,10 +376,14 @@ async def session(args, page, log, state, clear_first, kill_after_gb):
             # the first step runs now (the page is ready for it); later ones as soon as their ready expression holds, checked every second
             await cdp.eval(steps[0][1]); next_step = 1; print("step 1 taken", flush=True)
             t0 = time.time(); last_down = 0; next_sample = t0 + args.interval
+            stops = [(f"{args.stop_after_gb} GB requested", f"{REQUESTED} >= {args.stop_after_gb * 1e9}")] if args.stop_after_gb else []
+            if args.stop_when: stops.append((args.stop_when, "(() => { const q = s => document.querySelector(s); return !!(" + args.stop_when + "); })()"))
             while time.time() - t0 < args.minutes * 60:
                 await asyncio.sleep(1)
                 if next_step < len(steps) and await cdp.eval(steps[next_step][0]):
                     await cdp.eval(steps[next_step][1]); next_step += 1; print(f"step {next_step} taken at {time.time() - t0:.0f} s", flush=True)
+                if stops and next_step and await cdp.eval(stops[0][1]):
+                    await stop_page(cdp, page, stops.pop(0)[0], state); next_step = 0; continue      # and the steps again
                 if time.time() < next_sample: continue
                 next_sample += args.interval
                 st = json.loads(await cdp.eval(status))
@@ -378,6 +416,7 @@ async def session(args, page, log, state, clear_first, kill_after_gb):
                 if st["done"] and not st["running"] and steps_done: verdict = f"{page['result']}: {st['info']}"; break
                 if kill_after_gb and down >= kill_after_gb * 1e9:
                     chrome.kill(); killed = True; verdict = f"killed at {down / 1e9:.2f} GB requested"; break
+            for what, _ in stops: state["problems"].add(f"the stop at {what} never came: the run was over before")
             if not killed:
                 if args.report:
                     expr, path = args.report
@@ -407,6 +446,7 @@ async def run(args):
     name = args.page or args.url.rstrip("/").split("/")[-1]
     if name not in PAGES: sys.exit(f"no profile for page '{name}': one of {', '.join(PAGES)} (--page)")
     page = PAGES[name]
+    if (args.stop_after_gb or args.stop_when) and not page.get("stop"): sys.exit(f"the profile of '{name}' knows no Stop button")
     drive = os.path.splitdrive(os.path.abspath(args.profile))[0].upper()
     if drive == os.environ.get("SystemDrive", "C:").upper(): sys.exit("the profile must not be on the OS drive")
     free = shutil.disk_usage(drive + "\\").free
@@ -463,6 +503,8 @@ def main(default_page=None):
     ap.add_argument("--need-gb", type=float, default=40, help="free space the profile's drive must have")
     ap.add_argument("--slack-mb", type=float, default=400, help="bytes allowed beyond a file's size: one part (128 MiB) plus the segments in flight, twice")
     ap.add_argument("--kill-after-gb", type=float, default=0, help="end Chrome the hard way once this many GB were requested, then run again on the same profile")
+    ap.add_argument("--stop-after-gb", type=float, default=0, help="click the page's Stop once this many GB were requested, then take the steps again")
+    ap.add_argument("--stop-when", default="", help="click the page's Stop once this JavaScript holds, then take the steps again")
     ap.add_argument("--shot", default="", help="write a PNG of the page at the end of the run (is the result RIGHT, not just there)")
     ap.add_argument("--inject", default="", help="a JavaScript file that runs in the page before its own scripts (a probe)")
     ap.add_argument("--report", nargs=2, metavar=("JS", "FILE"), help="write this expression's value to a file at the end of the run (what a probe found)")

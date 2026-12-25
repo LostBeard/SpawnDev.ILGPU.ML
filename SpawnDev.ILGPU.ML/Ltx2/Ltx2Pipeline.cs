@@ -170,13 +170,8 @@ public sealed class Ltx2Pipeline
     {
         await using var stream = await source.OpenAsync(repo, file, ct);
         if (!stream.CanSeek) throw new NotSupportedException($"'{file}': the tokenizer is read from the safetensors file by offset; the model source must give a seekable stream");
-        var lenBytes = new byte[8];
-        await stream.ReadExactlyAsync(lenBytes, ct);
-        long headerSize = BitConverter.ToInt64(lenBytes);
-        if (headerSize <= 0 || headerSize > 100_000_000) throw new InvalidDataException($"'{file}': invalid SafeTensors header size {headerSize}");
-        var headerBytes = new byte[headerSize];
-        await stream.ReadExactlyAsync(headerBytes, ct);
-        long dataStart = 8 + headerSize;
+        var headerBytes = await SafeTensors.SafeTensorsFileReader.ReadHeaderAsync(stream, file, ct);
+        long dataStart = 8 + headerBytes.Length;
         var (tensors, _) = SafeTensorsFileReader.ParseHeader(file, headerBytes, dataStart, stream.Length - dataStart);
         var spm = tensors.FirstOrDefault(t => t.Name == "spiece_model") ?? throw new InvalidDataException($"'{file}' has no spiece_model tensor (Gemma's SentencePiece model)");
         if (spm.DType != "U8" || spm.DataLength <= 0 || spm.DataLength > 64 << 20) throw new InvalidDataException($"'{file}': spiece_model is {spm.DType}, {spm.DataLength} bytes; expected U8 bytes of a SentencePiece model");
@@ -223,7 +218,7 @@ public sealed class Ltx2Pipeline
             progress?.Report(new WanProgress("encode", 1, "prompts encoded"));
             return context;
         }
-        catch { await _acc.SynchronizeAsync(); context.Dispose(); throw; }
+        catch { await _acc.SettleAsync(); context.Dispose(); throw; }
     }
 
     /// <summary>The whole run: encode, sample, decode.</summary>

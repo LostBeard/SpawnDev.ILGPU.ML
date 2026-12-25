@@ -39,7 +39,23 @@ public abstract partial class MLTestBase
             report.Add($"{size}: mean abs difference {mean:F2} levels, worst {worst}");
             Console.WriteLine($"[SDTurboTile] {size}x{size} exact 2x2 tiled vs full decode: mean abs difference {mean:F2} levels of 255, worst {worst}");
             if (!(mean < 3.0)) throw new Exception($"the tiled decode differs from the full decode at {size}: mean {mean:F2} levels, worst {worst}");
+            await PictureOnDeviceIsTheBytes(accelerator, pipe, tiled);      // the tiled decode is on
+            pipe.VaeTileGrid = -1; await PictureOnDeviceIsTheBytes(accelerator, pipe, full);
         }
         return string.Join("; ", report);
     });
+
+    /// <summary>The same picture once more, asked for on the device (<see cref="ImageGenerationInput.DeviceImage"/>): packed there it is the one that came as bytes, nothing was read back, and giving it back leaves nothing.</summary>
+    private static async Task PictureOnDeviceIsTheBytes(Accelerator accelerator, ImageGenerationPipeline pipe, ImageGenerationResult bytes)
+    {
+        await accelerator.SynchronizeAsync();
+        using var result = await pipe.RunAsync(new ImageGenerationInput { Prompt = "a photo of a cat", DeviceImage = true }); int n = bytes.Width * bytes.Height;
+        if (result.ImageRGBA.Length != 0 || result.DeviceImage?.Length != 3L * n) throw new Exception($"asked for on the device: {result.ImageRGBA.Length} bytes came, and {result.DeviceImage?.Length} values on the device");
+        using var kernels = new ImageTensorKernels(accelerator); using var packed = accelerator.Allocate1D<int>(n); kernels.ToRgba(result.DeviceImage.View, packed.View); await accelerator.SynchronizeAsync();
+        var got = System.Runtime.InteropServices.MemoryMarshal.AsBytes((await packed.CopyToHostAsync<int>(0, n)).AsSpan()).ToArray(); int off = 0, worst = 0;
+        for (int i = 0; i < got.Length; i++) { int d = Math.Abs(got[i] - bytes.ImageRGBA[i]); if (d > 0) off++; worst = Math.Max(worst, d); }
+        if (worst > 1 || off > n / 1000) throw new Exception($"the picture on the device is not the one of the bytes: {off} of {got.Length} differ, by {worst} at most");
+        long held = accelerator.AllocatedDeviceBytes; var taken = result.TakeDeviceImage()!; result.Dispose(); if (accelerator.AllocatedDeviceBytes != held || result.DeviceImage != null) throw new Exception("a picture that was taken went with the result");
+        taken.Dispose(); if (held - accelerator.AllocatedDeviceBytes < 12L * n) throw new Exception($"the picture gave back {held - accelerator.AllocatedDeviceBytes} bytes, it has {12L * n}");
+    }
 }

@@ -2,6 +2,7 @@
 @using System.Text
 @using SpawnDev.AsyncFileSystem
 @using SpawnDev.ILGPU.ML
+@using SpawnDev.ILGPU.ML.Demo.Services
 @using SpawnDev.ILGPU.ML.Hub
 @using SpawnDev.ILGPU.ML.Pipelines
 @using SpawnDev.ILGPU.ML.Preprocessing
@@ -99,8 +100,8 @@
                 else
                 {
                     <div class="upload-zone">
-                        <p>Drop a short WAV (mono or stereo)</p>
-                        <InputFile OnChange="HandleCloneFile" accept="audio/wav,.wav" class="file-input" />
+                        <p>Drop a short recording (WAV, MP3, OGG, M4A...)</p>
+                        <InputFile OnChange="HandleCloneFile" accept="audio/*" class="file-input" />
                     </div>
                 }
                 @if (_pendingRefSamples != null)
@@ -149,6 +150,7 @@
     {
         <div class="model-needed">
             Models load on first Speak (or Save for clone). Kokoro ~326 MB; ZipVoice encoder/decoder/vocoder ~200 MB. Cached in OPFS after the first download.
+            The <a href="https://huggingface.co/k2-fsa/ZipVoice" target="_blank" rel="noopener">ZipVoice weights</a> (cloning) are licensed CC BY-NC by their authors: not for commercial use.
         </div>
     }
 
@@ -156,7 +158,7 @@
 
     <PipelineHowTo SourceFile="Pages/TextToSpeechPage.razor"
                    RelatedFiles='@(new[] { "VoiceLibrary.cs" })'
-                   Note="Kokoro + ZipVoice TTS" />
+                   Note="Kokoro + ZipVoice TTS (ZipVoice weights: k2-fsa, CC BY-NC, non-commercial)" />
 
 </DemoLayout>
 
@@ -558,18 +560,8 @@
         if (e.File == null) return;
         try
         {
-            using var stream = e.File.OpenReadStream(maxAllowedSize: 20 * 1024 * 1024);
-            var bytes = new byte[e.File.Size];
-            await stream.ReadAsync(bytes);
-            var samples = WavDecoder.DecodeWavFile(bytes);
-            if (samples == null)
-            {
-                _error = "Only WAV files are supported for upload. Use the microphone for other formats.";
-                return;
-            }
-            // WavDecoder returns mono float at the file's rate but drops the rate — Whisper path
-            // assumes 16 kHz fixtures. Read fmt sample rate from the header.
-            _pendingRefRate = ReadWavSampleRate(bytes) ?? 16000;
+            var (samples, rate) = await AudioFileReader.ReadAsync(e.File, 20 * 1024 * 1024, 24000);
+            _pendingRefRate = rate;
             _pendingRefSamples = samples;
             _error = null;
             _status = $"Loaded {samples.Length / (double)_pendingRefRate:F1}s reference from file.";
@@ -579,22 +571,6 @@
             _error = ex.Message;
         }
         StateHasChanged();
-    }
-
-    private static int? ReadWavSampleRate(byte[] data)
-    {
-        if (data.Length < 44) return null;
-        int pos = 12;
-        while (pos < data.Length - 8)
-        {
-            var chunkId = Encoding.ASCII.GetString(data, pos, 4);
-            int chunkSize = BitConverter.ToInt32(data, pos + 4);
-            pos += 8;
-            if (chunkId == "fmt ")
-                return BitConverter.ToInt32(data, pos + 4);
-            pos += chunkSize;
-        }
-        return null;
     }
 
     private async Task StartCloneRecording()

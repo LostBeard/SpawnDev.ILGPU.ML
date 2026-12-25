@@ -508,13 +508,25 @@ public sealed class ModelResidency : IAsyncDisposable
     public void Touch(string key) { lock (_sync) if (_holders.TryGetValue(key, out var h)) h.LastUsed = System.Diagnostics.Stopwatch.GetTimestamp(); }
 
     /// <summary>Makes room for a registered holder that is about to load (a no-op when it is resident already).</summary>
-    public async Task EnsureRoomForAsync(string key)
+    public Task EnsureRoomForAsync(string key) => EnsureRoomForAsync(key, 0);
+
+    /// <summary>
+    /// The same for a run that needs more than usual, such as one with pictures on the device: room for <paramref name="extraBytes"/> beside a holder that is resident, and for its size and <paramref name="extraBytes"/> when it is not.
+    /// The holder itself is never dropped. Idle scratch goes first, also what the holder's own last run left in the pools.
+    /// </summary>
+    public async Task EnsureRoomForAsync(string key, long extraBytes)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(extraBytes);
         Holder? h;
         lock (_sync) { _holders.TryGetValue(key, out h); if (h != null) h.LastUsed = System.Diagnostics.Stopwatch.GetTimestamp(); }
         if (h == null) throw new ArgumentException($"No holder '{key}' is registered.", nameof(key));
         await _room.WaitAsync().ConfigureAwait(false);
-        try { if (!h.IsResident()) await MakeRoomAsync(h.Bytes(), key).ConfigureAwait(false); }
+        try
+        {
+            long own = h.IsResident() ? 0 : h.Bytes();
+            if (own > 0 || extraBytes > 0) await MakeRoomAsync(Math.Max(0, own) + extraBytes, key).ConfigureAwait(false);
+            else if (!h.IsResident()) await MakeRoomAsync(own, key).ConfigureAwait(false);      // no known size: MakeRoomAsync takes a guess
+        }
         finally { _room.Release(); }
     }
 

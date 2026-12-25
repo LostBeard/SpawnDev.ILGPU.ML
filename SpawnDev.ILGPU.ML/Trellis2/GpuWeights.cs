@@ -97,13 +97,8 @@ public sealed class GpuWeights : IDisposable, IDeviceSized
         var w = new GpuWeights(args.Clone());
         try
         {
-            var lenBytes = new byte[8];
-            await stream.ReadExactlyAsync(lenBytes, cancellationToken);
-            long headerSize = BitConverter.ToInt64(lenBytes);
-            if (headerSize <= 0 || headerSize > 100_000_000) throw new InvalidDataException($"'{name}': invalid SafeTensors header size {headerSize}");
-            var headerBytes = new byte[headerSize];
-            await stream.ReadExactlyAsync(headerBytes, cancellationToken);
-            long pos = 8 + headerSize;
+            var headerBytes = await SafeTensors.SafeTensorsFileReader.ReadHeaderAsync(stream, name, cancellationToken);
+            long pos = 8 + headerBytes.Length;
             long length = -1;
             try { if (stream.CanSeek) length = stream.Length - pos; } catch (NotSupportedException) { }
             var (tensors, metadata) = SafeTensorsFileReader.ParseHeader(name, headerBytes, pos, length);

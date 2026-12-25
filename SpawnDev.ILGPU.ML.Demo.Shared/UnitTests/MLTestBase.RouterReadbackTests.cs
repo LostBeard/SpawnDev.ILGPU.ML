@@ -11,7 +11,7 @@ public abstract partial class MLTestBase
     /// What a model with experts pays for its routers: 40 blocks of GPU work, once with 256 values read back after every block (the host chooses the experts from them), once with a single readback at the end. The difference is
     /// the time that recorded steps could save if the device chose the experts itself. Lines start with [router readback].
     /// </summary>
-    [TestMethod(Timeout = 120000)]
+    [TestMethod(Timeout = 120000, Category = "Benchmark")]
     public async Task RouterReadback_Benchmark() => await RunTest(async accelerator =>
     {
         if (accelerator.AcceleratorType is not (AcceleratorType.WebGPU or AcceleratorType.Cuda or AcceleratorType.OpenCL)) throw new UnsupportedTestException("a measurement for the fast lanes");

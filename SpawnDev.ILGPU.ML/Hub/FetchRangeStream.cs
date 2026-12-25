@@ -54,13 +54,19 @@ public sealed class FetchRangeStream : Stream, IJSReadStream
         return _position;
     }
 
-    /// <summary>Size of one range request. Reads are served from these chunks (one request per chunk, not per small tensor).</summary>
+    /// <summary>
+    /// The largest range request. Reads are served from these chunks (one request per chunk, not per small tensor). The first one after a jump is <see cref="FirstPart"/> and each next one twice as long, and nothing is fetched
+    /// ahead until a read follows the one before it: a loader that reads here and there does not pay for what lies between. Until 2026-12-24 every jump asked for <see cref="Depth"/> whole chunks: a GGUF of 676 MB took 3.3 GB (computed from its header; 670 MB twice over would do).
+    /// </summary>
     public int ReadAhead { get; set; } = 16 << 20;
     /// <summary>
     /// Chunks kept in flight ahead of the read position. MEASURED in Chrome against the hub, 16 MB ranges: one at a time 34.9 MB/s,
     /// 4 in parallel 53.1 MB/s, 8 in parallel 57.2 MB/s.
     /// </summary>
     public int Depth { get; set; } = 4;
+    /// <summary>The first range request after a jump, unless the read needs more.</summary>
+    internal const int FirstPart = 256 << 10;
+    private long _part;                 // how long the next request is at least; 0: the first one after a jump
 
     // consecutive chunks [Start, End) from the first one still needed to _nextFetch; later ones may still be in flight
     private readonly List<(long Start, long End, Task<Uint8Array> Data)> _chunks = new();
@@ -71,10 +77,11 @@ public sealed class FetchRangeStream : Stream, IJSReadStream
         if (_position >= _length || count <= 0) return new Uint8Array(0);
         // a request must come back WHOLE (stream-copy loaders treat a short read as end of stream)
         long want = Math.Min(count, _length - _position);
-        if (_chunks.Count == 0 || _position < _chunks[0].Start || _position > _nextFetch) Restart(_position);   // a seek outside what is fetched
+        bool jumped = _position < (_chunks.Count > 0 ? _chunks[0].Start : _nextFetch) || _position > _nextFetch;       // a seek outside what is fetched
+        if (jumped) Restart(_position);
         while (_chunks.Count > 0 && _chunks[0].End <= _position) { Release(_chunks[0].Data); _chunks.RemoveAt(0); }
-        while (_nextFetch < _position + want) Schedule(cancellationToken);   // a read larger than the queue
-        while (_nextFetch < _length && _chunks.Count < Depth) Schedule(cancellationToken);
+        while (_nextFetch < _position + want) Schedule(cancellationToken, _position + want - _nextFetch);   // a read larger than the queue
+        while (!jumped && _nextFetch < _length && _chunks.Count < Depth) Schedule(cancellationToken);
 
         Uint8Array result;
         var first = _chunks[0];
@@ -98,9 +105,10 @@ public sealed class FetchRangeStream : Stream, IJSReadStream
         return result;
     }
 
-    private void Schedule(CancellationToken ct)
+    private void Schedule(CancellationToken ct, long needed = 0)
     {
-        long s = _nextFetch, e = Math.Min(s + ReadAhead, _length);
+        long least = Math.Max(_part, FirstPart), s = _nextFetch, e = Math.Min(s + Math.Min(Math.Max(least, needed), ReadAhead), _length);
+        _part = Math.Min(2 * least, ReadAhead);
         _chunks.Add((s, e, FetchRangeAsync(s, e - 1, ct)));
         _nextFetch = e;
         BytesFetched += e - s;
@@ -110,7 +118,7 @@ public sealed class FetchRangeStream : Stream, IJSReadStream
     {
         foreach (var c in _chunks) Release(c.Data);
         _chunks.Clear();
-        _nextFetch = position;
+        _nextFetch = position; _part = 0;
     }
 
     // a chunk still in flight is released when it lands

@@ -6,12 +6,16 @@
    it marks the model loaded once the pipeline exists and the weights come on Generate. So: while the shared source downloads, this card shows the
    real bytes, whatever the page's flags say. *@
 @{ var dl = Downloading; bool downloading = dl != null && string.IsNullOrEmpty(ErrorMessage); }
-<div class="model-progress @(IsComplete && !downloading ? "complete" : "") @(IsLoading || downloading ? "loading" : "")">
+<div class="model-progress @(IsComplete && !downloading && !IsWorking ? "complete" : "") @(IsLoading || downloading || IsWorking ? "loading" : "")">
     <div class="mp-header">
         <span class="mp-label">@ModelName</span>
         @if (downloading)
         {
             <span class="mp-status mp-status-loading">@(dl!.Value.Fraction is { } f ? $"downloading {f * 100:F0}%" : "downloading")</span>
+        }
+        else if (IsWorking && !IsLoading)
+        {
+            <span class="mp-status mp-status-loading">Working</span>
         }
         else if (IsComplete)
         {
@@ -57,6 +61,8 @@
     [Parameter] public string ModelName { get; set; } = "Model";
     [Parameter] public bool IsLoading { get; set; }
     [Parameter] public bool IsComplete { get; set; }
+    /// <summary>The page is running the model: "Ready" would read as if nothing were going on.</summary>
+    [Parameter] public bool IsWorking { get; set; }
     [Parameter] public double ProgressPercent { get; set; }
     [Parameter] public double TotalSizeMB { get; set; }
     [Parameter] public string? ErrorMessage { get; set; }

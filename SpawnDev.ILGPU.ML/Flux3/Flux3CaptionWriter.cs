@@ -25,9 +25,14 @@ public static class Flux3CaptionWriter
     /// <param name="status">receives progress text ("Qwen3 4B — downloading 12%") as the model loads and writes</param>
     /// <param name="progress">receives 0 to 100 while the model downloads and loads (100 when it is ready), so a page can drive its progress bar from it; not called while the caption is written</param>
     /// <param name="captionText">receives the caption as it is written (the whole text so far, at most every <see cref="CaptionTextIntervalMs"/> ms, and the finished caption last)</param>
+    public static Task<string> WriteAsync(global::ILGPU.Runtime.Accelerator accelerator, OpenModel open, string request, int width, int height, Action<string> status,
+        Action<double>? progress = null, Action<string>? captionText = null) => WriteAsync(accelerator, open, request, width, height, status, progress, captionText, default);
+
+    /// <summary>The same with a stop, while the model loads and between two tokens: an <see cref="OperationCanceledException"/>. The model is freed as after a caption.</summary>
     public static async Task<string> WriteAsync(global::ILGPU.Runtime.Accelerator accelerator, OpenModel open, string request, int width, int height, Action<string> status,
-        Action<double>? progress = null, Action<string>? captionText = null)
+        Action<double>? progress, Action<string>? captionText, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         Stream? stream = null; GgufTextGenerationPipeline? llm = null;
         try
         {
@@ -38,7 +43,8 @@ public static class Flux3CaptionWriter
             });
             stream = await open(Repo, File, download);
             llm = await GgufTextGenerationPipeline.CreateFromStreamAsync(accelerator, stream, maxSeqLen: 4096,
-                onProgress: (stage, pct) => { status($"{Label} — {stage} {pct}%"); progress?.Invoke(Math.Min(100, pct)); });
+                onProgress: (stage, pct) => { status($"{Label} — {stage} {pct}%"); progress?.Invoke(Math.Min(100, pct)); }, ct: cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             llm.EnableWebGPUDecodeCapture = true;
             SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.EnableWebGPUGemv = true;
             progress?.Invoke(100);
@@ -47,6 +53,7 @@ public static class Flux3CaptionWriter
             long lastShown = -CaptionTextIntervalMs;
             var caption = await Flux3PromptUpsampler.FromPipeline(llm).ExpandAsync(request, width, height, (tokens, textSoFar) =>
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (clock.ElapsedMilliseconds - lastShown >= CaptionTextIntervalMs)
                 {
                     lastShown = clock.ElapsedMilliseconds;

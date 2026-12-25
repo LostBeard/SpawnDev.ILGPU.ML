@@ -41,7 +41,7 @@ public abstract partial class MLTestBase
     /// <summary>Audio carried by one 512-sample frame at 16 kHz.</summary>
     private const double VadFrameAudioMs = 512 * 1000.0 / 16000.0;
 
-    [TestMethod(Timeout = 900000)]
+    [TestMethod(Timeout = 900000, Category = "Benchmark")]
     public async Task Vad_Benchmark_FrameRate() => await RunTest(async accelerator =>
     {
         var assets = GetHttpClient();

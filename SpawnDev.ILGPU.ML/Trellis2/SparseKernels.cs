@@ -153,12 +153,8 @@ public sealed class SparseKernels
         _gatherRows(count * C, list, src, dst, baseRow, rows, C);
     }
 
-    /// <summary>WebGPU: build the tiled GEMM's pipeline in the background (one kernel serves every variant; see <see cref="DiTKernels.PrecompileAsync"/>).</summary>
-    public Task PrecompileAsync()
-    {
-        if (_acc is not global::SpawnDev.ILGPU.WebGPU.WebGPUAccelerator web || !UseTiled(TiledGemm.BK)) return Task.CompletedTask;
-        return web.PrecompileAsync(TiledGemm.For(_acc), new Index3D(TiledGemm.Threads, 1, 1));   // already started by DiTKernels: deduplicated
-    }
+    /// <summary>WebGPU: builds the pipelines of the tiled GEMMs this class launches with f16 weights in the background (see <see cref="DiTKernels.PrecompileAsync"/>).</summary>
+    public Task PrecompileAsync() => DiTKernels.BuildGemmAhead(_acc, TiledGemm.ModeF16, TiledGemm.ModeF16 | TiledGemm.ModeGather);
 
     // single lookup, for kernels that probe the hash themselves
     internal static int Lookup(IV keys, IV vals, int x, int y, int z, int grid, int mask, int shift)
@@ -237,11 +233,10 @@ public sealed class SparseKernels
         }
         if (UseTiledGather(taps, cin) && TiledGemm.Fits(M, taps * cin, cout, x.Length / cin, cin))
         {
-            _tiledGemm ??= _acc.LoadStreamKernel<FV, UV, UV, FV, FV, IV, int, int, int, int, int, int, int, int>(TiledGemm.For(_acc));
             EnsureTiledDummies();
             int tiles = ((M + TiledGemm.BM - 1) / TiledGemm.BM) * ((cout + TiledGemm.BN - 1) / TiledGemm.BN);
-            _tiledGemm(new KernelConfig(tiles, TiledGemm.Threads), x, weight.Cast<global::ILGPU.Half, uint>(), BiasWords(bias), o, _tiledDummyF!.View, nbr,
-                M, taps * cin, cout, cin, 1, 0, 0, TiledGemm.ModeF16 | TiledGemm.ModeGather);
+            Tiled(TiledGemm.ModeF16 | TiledGemm.ModeGather)(new KernelConfig(tiles, TiledGemm.Threads), x, weight.Cast<global::ILGPU.Half, uint>(), BiasWords(bias), o, _tiledDummyF!.View, nbr,
+                M, taps * cin, cout, cin, 1, 0, 0);
             return;
         }
         _naiveConv ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, HV, HV, FV, IV, int, int, int, int, int>(NaiveConvImpl);
@@ -277,12 +272,11 @@ public sealed class SparseKernels
         }
         if (UseTiled(K) && TiledGemm.Fits(M, K, N))
         {
-            _tiledGemm ??= _acc.LoadStreamKernel<FV, UV, UV, FV, FV, IV, int, int, int, int, int, int, int, int>(TiledGemm.For(_acc));
             EnsureTiledDummies();
             _noNbr ??= _acc.Allocate1D<int>(1);
             int tiles = ((M + TiledGemm.BM - 1) / TiledGemm.BM) * ((N + TiledGemm.BN - 1) / TiledGemm.BN);
-            _tiledGemm(new KernelConfig(tiles, TiledGemm.Threads), x, weight.Cast<global::ILGPU.Half, uint>(), BiasWords(bias), o, _tiledDummyF!.View, _noNbr.View,
-                M, K, N, 0, 1, 0, 0, TiledGemm.ModeF16);
+            Tiled(TiledGemm.ModeF16)(new KernelConfig(tiles, TiledGemm.Threads), x, weight.Cast<global::ILGPU.Half, uint>(), BiasWords(bias), o, _tiledDummyF!.View, _noNbr.View,
+                M, K, N, 0, 1, 0, 0);
             return;
         }
         _naiveLinearF16 ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, HV, HV, FV, int, int, int>(NaiveLinearF16Impl);
@@ -359,11 +353,10 @@ public sealed class SparseKernels
     /// </summary>
     public void ConvTapsExact(FV x, IV nbr, HV weight, FV o, int M, int cin, int cout, int taps, bool addToOutput, HV? bias = null)
     {
-        _tiledGemm ??= _acc.LoadStreamKernel<FV, UV, UV, FV, FV, IV, int, int, int, int, int, int, int, int>(TiledGemm.For(_acc));
         EnsureTiledDummies();
         int tiles = ((M + TiledGemm.BM - 1) / TiledGemm.BM) * ((cout + TiledGemm.BN - 1) / TiledGemm.BN);
-        _tiledGemm(new KernelConfig(tiles, TiledGemm.Threads), x, weight.Cast<global::ILGPU.Half, uint>(), bias.HasValue ? BiasWords(bias.Value) : _tiledDummyU!.View, o, _tiledDummyF!.View, nbr,
-            M, taps * cin, cout, cin, bias.HasValue ? 1 : 0, 0, addToOutput ? 2 : 0, TiledGemm.ModeF16 | TiledGemm.ModeGather);
+        Tiled(TiledGemm.ModeF16 | TiledGemm.ModeGather)(new KernelConfig(tiles, TiledGemm.Threads), x, weight.Cast<global::ILGPU.Half, uint>(), bias.HasValue ? BiasWords(bias.Value) : _tiledDummyU!.View, o, _tiledDummyF!.View, nbr,
+            M, taps * cin, cout, cin, bias.HasValue ? 1 : 0, 0, addToOutput ? 2 : 0);
     }
 
     /// <summary>
@@ -391,8 +384,7 @@ public sealed class SparseKernels
             return;
         }
         if ((((long)cout * taps * cin) & 1) != 0 || (((IContiguousArrayView)weight.BaseView).Index & 1) != 0) throw new ArgumentException("the bf16 weight is read as 32-bit pairs: an even count from an even start");
-        // its own kernel: TiledGemm.Gemm's gathered loop decodes F16 weights only (MEASURED 2026-11-17: bf16 weights through it came out 2.1 relative off; this kernel 3.6e-7, Ltx2_ConvBf16Exact_MatchesHost)
-        _tiledGatherBf16 ??= _acc.LoadStreamKernel<FV, UV, UV, FV, FV, IV, int, int, int, int, int, int, int, int>(TiledGemm.ForGatherBf16(_acc));
+        // a kind of its own: bf16 weights through the f16 kernel are wrong, not refused (MEASURED 2026-11-17: bf16 weights through it came out 2.1 relative off; this kernel 3.6e-7, Ltx2_ConvBf16Exact_MatchesHost)
         EnsureTiledDummies();
         var wv = weight.Cast<BFloat16, uint>(); var bv = bias.HasValue ? Bf16BiasWords(bias.Value) : _tiledDummyU!.View;
         // One dispatch costs M * taps * cin * cout multiply-adds: the last stage of a real clip's VAE decode (3M voxels, 3456 inputs, 128 outputs) is 1.3e12, seconds
@@ -406,8 +398,8 @@ public sealed class SparseKernels
             int tiles = ((rows + TiledGemm.BM - 1) / TiledGemm.BM) * ((cout + TiledGemm.BN - 1) / TiledGemm.BN);
             var oc = r0 == 0 && rows == M ? o : o.SubView((long)r0 * cout, (long)rows * cout);
             var nc = r0 == 0 && rows == M ? nbr : nbr.SubView((long)r0 * 27, (long)rows * 27);
-            _tiledGatherBf16(new KernelConfig(tiles, TiledGemm.Threads), x, wv, bv, oc, _tiledDummyF!.View, nc,
-                rows, taps * cin, cout, cin, bias.HasValue ? 1 : 0, 0, 0, TiledGemm.ModeBf16 | TiledGemm.ModeGather);
+            Tiled(TiledGemm.ModeBf16 | TiledGemm.ModeGather)(new KernelConfig(tiles, TiledGemm.Threads), x, wv, bv, oc, _tiledDummyF!.View, nc,
+                rows, taps * cin, cout, cin, bias.HasValue ? 1 : 0, 0, 0);
         }
     }
 
@@ -417,7 +409,6 @@ public sealed class SparseKernels
     /// </summary>
     public static long MaxConvWorkPerDispatch { get; set; } = long.TryParse(Environment.GetEnvironmentVariable("ML_CONV_WORK"), out var cw) && cw > 0 ? cw : 1L << 36;
 
-    private Action<KernelConfig, FV, UV, UV, FV, FV, IV, int, int, int, int, int, int, int, int>? _tiledGatherBf16;
     private Action<Index1D, FV, ArrayView1D<BFloat16, Stride1D.Dense>, ArrayView1D<BFloat16, Stride1D.Dense>, FV, IV, int, int, int, int>? _naiveConvBf16;
     private MemoryBuffer1D<BFloat16, Stride1D.Dense>? _noBiasBf16;
     // out[m, n] = bias[n] + sum over taps and inputs of x[nbr[m, tap], c] * W[n, tap, c], bf16 weights as they are (NaiveConvImpl's bf16 twin)
@@ -613,13 +604,12 @@ public sealed class SparseKernels
         }
         if (UseTiled(K) && TiledGemm.Fits(M, K, N))
         {
-            _tiledGemm ??= _acc.LoadStreamKernel<FV, UV, UV, FV, FV, IV, int, int, int, int, int, int, int, int>(TiledGemm.For(_acc));
             EnsureTiledDummies();
             int tiles = ((M + TiledGemm.BM - 1) / TiledGemm.BM) * ((N + TiledGemm.BN - 1) / TiledGemm.BN);
             // a residual that IS the output is added in place (hasRes 2): WebGPU forbids binding one buffer to two slots
             bool inPlace = res.HasValue && SameView(res.Value, o);
-            _tiledGemm(new KernelConfig(tiles, TiledGemm.Threads), x, weight.Cast<global::ILGPU.Half, uint>(), bias.HasValue ? BiasWords(bias.Value) : _tiledDummyU!.View,
-                o, res.HasValue && !inPlace ? res.Value : _tiledDummyF!.View, _tiledDummyI!.View, M, K, N, 0, bias.HasValue ? 1 : 0, act, !res.HasValue ? 0 : inPlace ? 2 : 1, TiledGemm.ModeF16);
+            Tiled(TiledGemm.ModeF16)(new KernelConfig(tiles, TiledGemm.Threads), x, weight.Cast<global::ILGPU.Half, uint>(), bias.HasValue ? BiasWords(bias.Value) : _tiledDummyU!.View,
+                o, res.HasValue && !inPlace ? res.Value : _tiledDummyF!.View, _tiledDummyI!.View, M, K, N, 0, bias.HasValue ? 1 : 0, act, !res.HasValue ? 0 : inPlace ? 2 : 1);
             return;
         }
         _naiveLinear ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, HV, HV, FV, FV, int, int, int, int, int, int>(NaiveLinearImpl);
@@ -653,11 +643,13 @@ public sealed class SparseKernels
 
     // Portable register-tiled path for every backend without the tensor-core kernels (see DiTKernels.UseTiled).
     private MemoryBuffer1D<global::ILGPU.Half, Stride1D.Dense>? _normDummyG, _normDummyB;
-    private bool UseTiled(int K) => DiTKernels.EnableTiled && K % TiledGemm.BK == 0 && _acc.MaxNumThreadsPerGroup >= TiledGemm.Threads && _acc.AcceleratorType != AcceleratorType.WebGL;
+    private bool UseTiled(int K) => DiTKernels.TiledOn(_acc, K);
     // the gathered-rows GEMM steps through one tap at a time (2026-11-20, no division per element): the channel count must be a multiple of its k step. Always true for
     // 1, 9 or 27 taps once taps * cin is (they are odd); another tap count with such a cin takes the plain kernel.
     private bool UseTiledGather(int taps, int cin) => UseTiled(taps * cin) && cin % TiledGemm.BK == 0;
-    private Action<KernelConfig, FV, UV, UV, FV, FV, IV, int, int, int, int, int, int, int, int>? _tiledGemm;
+    private readonly Action<KernelConfig, FV, UV, UV, FV, FV, IV, int, int, int, int, int, int, int>?[] _tiledGemm = new Action<KernelConfig, FV, UV, UV, FV, FV, IV, int, int, int, int, int, int, int>?[4];
+    private Action<KernelConfig, FV, UV, UV, FV, FV, IV, int, int, int, int, int, int, int> Tiled(int mode)
+        => _tiledGemm[mode] ??= _acc.LoadStreamKernel<FV, UV, UV, FV, FV, IV, int, int, int, int, int, int, int>(TiledGemm.For(_acc, mode));
     private MemoryBuffer1D<uint, Stride1D.Dense>? _tiledDummyU;
     private MemoryBuffer1D<float, Stride1D.Dense>? _tiledDummyF;
     private MemoryBuffer1D<int, Stride1D.Dense>? _tiledDummyI;

@@ -169,7 +169,7 @@ public abstract partial class MLTestBase
     /// What a check step of several tokens and a draft cost against a step of one token, on the tiny model: its products are nothing, so this is what issuing a graph's dispatches costs on each backend. Neither
     /// is captured on WebGPU (experts and recurrent state refuse it), plain decoding of this architecture runs directly there too. Lines [qwen4 mtp].
     /// </summary>
-    [TestMethod(Timeout = 300000)]
+    [TestMethod(Timeout = 300000, Category = "Benchmark")]
     public async Task Qwen4Mtp_StepCost_Benchmark() => await RunTest(async accelerator =>
     {
         RequireAtomicsAndScatter(accelerator);

@@ -131,7 +131,7 @@ public abstract partial class MLTestBase
 
     // 5-min timeout: on WebGPU every warmup sync is a ~345ms mapAsync round-trip - the 9 Time()
     // calls (3 shapes x 3 kernels) blow the 30s NUnit default long before the kernels are the cost.
-    [TestMethod(Timeout = 300000)]
+    [TestMethod(Timeout = 300000, Category = "Benchmark")]
     public async Task<string> GemmVec4_Bench_DAv3Shapes() => await RunTestWithResult(async accelerator =>
     {
         GateGemmVec4FastLane(accelerator);

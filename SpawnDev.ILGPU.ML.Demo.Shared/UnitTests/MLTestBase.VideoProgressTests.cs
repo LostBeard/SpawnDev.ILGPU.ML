@@ -67,9 +67,10 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
-    /// The whole Wan pipeline on the local model files (WAN_DIR, 8-bit DiT and umT5), smallest clip (320x192, 1 frame, 1 step): the FIRST open of every file
+    /// The whole Wan pipeline on the local model files (WAN_DIR, 8-bit DiT and umT5), smallest clip in two pieces (320x192, 5 frames, 1 step): the FIRST open of every file
     /// (tokenizer, umT5, DiT, VAE) must happen under a "loading" message of its stage. Later opens of an already opened file (umT5 reopens per layer) are not
-    /// downloads and are not checked.
+    /// downloads and are not checked. And the two long silences of a run from stored files (12-24, live page: 41 s of encoding, 20 to 41 s of decoding) report
+    /// how far they are: every layer of the encoder once, in order, and the decoder up to 100 %.
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "HeavyModel")]
     public async Task Wan_Pipeline_EveryFileOpensUnderALoadingMessage() => await RunTest(async accelerator =>
@@ -78,12 +79,16 @@ public abstract partial class MLTestBase
             throw new UnsupportedTestException("the desktop pipeline test needs a desktop GPU (the browser pipeline is separate)");
         var paths = Wan22Paths.InFolder(WanDir, "wan22_ti2v_5b_dit_q8.safetensors", "umt5_xxl_enc_q8.safetensors");
         if (!File.Exists(paths.Dit) || !File.Exists(paths.Vae) || !File.Exists(paths.TextEncoder) || !File.Exists(paths.Tokenizer)) throw new UnsupportedTestException($"Wan exports not found in {WanDir}");
-        string current = "(no message yet)";
+        string current = "(no message yet)"; var said = new List<string>();
         var source = new OpenRecordingSource(new LocalFolderModelSource(""), () => current);
         var pipe = new Wan22Pipeline(accelerator, source, "", paths);
-        var video = await pipe.GenerateAsync(new WanRequest { Prompt = "A red fox walking through fresh snow.", Width = 320, Height = 192, Frames = 1, Steps = 1 },
-            new SyncWanProgress(p => current = $"{p.Stage}: {p.Message}"));
-        if (video.Frames != 1) throw new Exception($"expected 1 frame, got {video.Frames}");
+        var video = await pipe.GenerateAsync(new WanRequest { Prompt = "A red fox walking through fresh snow.", Width = 320, Height = 192, Frames = 5, Steps = 1 },
+            new SyncWanProgress(p => said.Add(current = $"{p.Stage}: {p.Message}")));
+        if (video.Frames != 5) throw new Exception($"expected 5 frames, got {video.Frames}");
+        var layers = said.Where(s => s.StartsWith("text: encoding the prompt: layer")).ToList();
+        if (!layers.SequenceEqual(Enumerable.Range(1, UmT5Encoder.DefaultLayers).Select(l => $"text: encoding the prompt: layer {l} of {UmT5Encoder.DefaultLayers}"))) throw new Exception("the encoder's layers: " + string.Join("; ", layers));
+        var decoded = said.Where(s => s.StartsWith("decode: decoding the video:")).ToList();
+        if (!decoded.SequenceEqual(new[] { "decode: decoding the video: 20 %", "decode: decoding the video: 100 %" })) throw new Exception("the decoder's pieces (1 frame, then 4): " + string.Join("; ", decoded));
         var firsts = source.Opens.GroupBy(o => o.File).Select(g => g.First()).ToList();
         var lines = string.Join("; ", firsts.Select(o => $"{Path.GetFileName(o.File)} under \"{o.Shown}\""));
         Console.WriteLine("[Wan] first opens: " + lines);

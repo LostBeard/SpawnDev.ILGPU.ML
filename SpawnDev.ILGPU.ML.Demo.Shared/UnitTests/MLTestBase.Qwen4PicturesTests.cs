@@ -34,7 +34,7 @@ public abstract partial class MLTestBase
             var orders = new List<int[]> { new[] { 30 }, new[] { 5, 11, 15, 21, 30 }, new[] { 7, 9, 18, 24, 30 }, new[] { 22, 23, 24, 25, 26, 27, 28, 29, 30 } };
             foreach (var ends in accelerator.AcceleratorType == AcceleratorType.CPU ? orders.Skip(2).Take(1) : orders)
             {
-                string how = $"runs to {string.Join(", ", ends)}"; int at = 0; Tensor? before = null; MemoryBuffer1D<float, Stride1D.Dense>? last = null;
+                string how = $"runs to {string.Join(", ", ends)}"; int at = 0; MemoryBuffer1D<float, Stride1D.Dense>? last = null;
                 session.ResetGGUFDecode(); session.SetPictures(pictures);
                 foreach (int end in ends)
                 {
@@ -232,21 +232,42 @@ public abstract partial class MLTestBase
         Console.WriteLine($"[qwen4 pictures] {accelerator.AcceleratorType}: tower and model in one generator, {said >> 10} KB counted of {grew >> 10} KB allocated, {left} bytes left after Dispose");
     });
 
-    /// <summary>A load that fails at its last step, with the weights on the device, gives their memory back: this llama has no tokenizer, which the generator finds out last. On the batch decoder and on the session engine.</summary>
+    /// <summary>
+    /// A load that fails gives the memory of the weights back that it had put on the device: at its last step (this llama has no tokenizer, which the generator finds out last), and when the file breaks off inside a weight, as
+    /// at a stop or a lost connection (the session engine left every quantized weight behind). On the batch decoder and on the session engine.
+    /// </summary>
     [TestMethod]
     public async Task GgufGenerator_FailedLoad_GivesItsMemoryBack() => await RunTest(async accelerator =>
     {
         var bytes = BuildTinyQuantizedLlamaGGUF(256, 512, 320, 64, new Random(3)); var notes = new List<string>();
-        foreach (var engine in new[] { Pipelines.GgufEngine.Auto, Pipelines.GgufEngine.Generator })
+        // the header is read before (its first read asks for more than this whole file has), and the break lies in the last quantized weight: the others and the fp32 ones are on the device by then
+        var header = await GGUF.GGUFParser.ParseHeaderAsync(new MemoryStream(bytes)); var last = header.Tensors.Single(t => t.Name == "blk.0.ffn_up.weight"); long breakAt = header.DataStartOffset + (long)last.DataOffset + 1000;
+        foreach (var (engine, breaks) in new[] { (Pipelines.GgufEngine.Auto, false), (Pipelines.GgufEngine.Generator, false), (Pipelines.GgufEngine.Auto, true), (Pipelines.GgufEngine.Generator, true) })
         {
-            await accelerator.SynchronizeAsync(); long before = accelerator.AllocatedDeviceBytes; string? why = null;
-            try { using var gen = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 64, engine: engine); }
-            catch (InvalidOperationException e) when (e.Message.Contains("tokenizer")) { why = e.Message; }
-            if (why == null) throw new Exception($"{engine}: a model without a tokenizer was loaded: this tests nothing");
-            await accelerator.SynchronizeAsync(); long left = accelerator.AllocatedDeviceBytes - before; notes.Add($"{engine}: {left} bytes");
-            if (left > bytes.Length / 20) throw new Exception($"{engine}: {left} bytes are still allocated after the failed load, the file has {bytes.Length}");
+            await accelerator.SynchronizeAsync(); long before = accelerator.AllocatedDeviceBytes; string? why = null; long loaded = 0; var at = breaks ? "inside a weight" : "at the end";
+            Stream file = new MemoryStream(bytes); if (breaks) file = new FailAtStream(file, breakAt, () => loaded = accelerator.AllocatedDeviceBytes - before);
+            try { using var gen = await Pipelines.GgufGenerator.CreateAsync(accelerator, file, 64, model: breaks ? header : null, engine: engine); }
+            catch (Exception e) when (e.ToString().Contains(breaks ? FailAtStream.Message : "tokenizer", StringComparison.Ordinal)) { why = e.Message; }
+            if (why == null) throw new Exception($"{engine}, {at}: the model was loaded: this tests nothing");
+            if (breaks && loaded < bytes.Length / 5) throw new Exception($"{engine}, {at}: {loaded} bytes were on the device when the file broke off: this tests nothing");
+            await accelerator.SynchronizeAsync(); long left = accelerator.AllocatedDeviceBytes - before; notes.Add($"{engine}, {at}: {left} bytes{(breaks ? $" of {loaded}" : "")}");
+            if (left > bytes.Length / 20) throw new Exception($"{engine}, {at}: {left} bytes are still allocated after the failed load, the file has {bytes.Length}");
         }
         Console.WriteLine($"[GgufGenerator] {accelerator.AcceleratorType}: left after a failed load: {string.Join(", ", notes)}");
+    });
+
+    /// <summary>A pipeline of two files whose second one is unusable frees the model of the first: Gemma 4 with pictures kept the whole text model on the device.</summary>
+    [TestMethod]
+    public async Task Gemma4Multimodal_SecondFileFails_GivesTheMemoryBack() => await RunTest(async accelerator =>
+    {
+        var bytes = BuildTinyQuantizedLlamaGGUF(256, 512, 320, 64, new Random(3)); int opened = 0; string? why = null;
+        await accelerator.SynchronizeAsync(); long before = accelerator.AllocatedDeviceBytes;
+        try { using var p = await Pipelines.Gemma4MultimodalPipeline.CreateFromStreamsAsync(accelerator, () => { opened++; return Task.FromResult<Stream>(new MemoryStream(bytes)); }, new MemoryStream(new byte[64])); }
+        catch (Exception e) { why = e.Message; }
+        if (why == null || opened != 2) throw new Exception($"the load ended with {why ?? "a pipeline"} after {opened} openings of the text model, not at the second file: this tests nothing");
+        await accelerator.SynchronizeAsync(); long left = accelerator.AllocatedDeviceBytes - before;
+        if (left > bytes.Length / 20) throw new Exception($"{left} bytes are still allocated after the second file failed ({why}), the text model has {bytes.Length}");
+        Console.WriteLine($"[Gemma4Multimodal] {accelerator.AcceleratorType}: {left} bytes left after \"{why}\"");
     });
 
     /// <summary>A vision tower for a model that takes no pictures is refused, whichever engine the model would run on: the batch decoder, which Auto picks for a llama on CUDA, OpenCL and WebGPU, used to leave it out without a word.</summary>

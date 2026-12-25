@@ -75,17 +75,14 @@ public sealed class Ltx2LatentUpsampler : IDisposable
     private static async Task<float[]> ReadBf16VectorAsync(IModelSource source, string repo, string file, string name, CancellationToken ct)
     {
         await using var s = await source.OpenAsync(repo, file, ct);
-        var lenBytes = new byte[8]; await s.ReadExactlyAsync(lenBytes, ct);
-        long hl = BitConverter.ToInt64(lenBytes);
-        if (hl <= 0 || hl > 100_000_000) throw new InvalidDataException($"'{file}': header size {hl}");
-        var header = new byte[hl]; await s.ReadExactlyAsync(header, ct);
+        var header = await SafeTensors.SafeTensorsFileReader.ReadHeaderAsync(s, file, ct);
         using var doc = System.Text.Json.JsonDocument.Parse(header);
         if (!doc.RootElement.TryGetProperty(name, out var t)) throw new InvalidDataException($"'{file}' has no {name}");
         if (t.GetProperty("dtype").GetString() != "BF16") throw new NotSupportedException($"{name}: {t.GetProperty("dtype").GetString()}, expected BF16");
         long a = t.GetProperty("data_offsets")[0].GetInt64(), e = t.GetProperty("data_offsets")[1].GetInt64();
         if (a < 0 || e < a || e - a > 1 << 20) throw new InvalidDataException($"'{file}': {name} lies at [{a}, {e})");        // a number for each latent channel
         var raw = new byte[e - a];
-        s.Seek(8 + hl + a, SeekOrigin.Begin); await s.ReadExactlyAsync(raw, ct);
+        s.Seek(8 + header.Length + a, SeekOrigin.Begin); await s.ReadExactlyAsync(raw, ct);
         var o = new float[raw.Length / 2];
         for (int i = 0; i < o.Length; i++) o[i] = BitConverter.Int32BitsToSingle(BitConverter.ToUInt16(raw, 2 * i) << 16);
         return o;

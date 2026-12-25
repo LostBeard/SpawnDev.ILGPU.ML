@@ -718,6 +718,7 @@ public abstract partial class MLTestBase
                     throw new Exception($"Image essentially all-black ({nonZero}/{px} non-zero px) — diffusion produced no image.");
                 if (std < 5.0)
                     throw new Exception($"Image near-constant (lumStd={std:F1}) — flat/degenerate, not a real generation.");
+                await PictureOnDeviceIsTheBytes(accelerator, pipe, result);
             }
         }
         catch (UnsupportedTestException) { throw; }

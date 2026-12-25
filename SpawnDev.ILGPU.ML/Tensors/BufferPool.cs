@@ -1552,23 +1552,28 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
     /// </remarks>
     private async Task StreamBoolAsync(Stream stream, MemoryBuffer1D<float, Stride1D.Dense> dst, int count, CancellationToken ct)
     {
-        var tmp = _accelerator.Allocate1D<byte>(count);
+        var tmp = PendingTemp<byte>(count);
         await tmp.View.CopyFromStreamAsync(stream, cancellationToken: ct).ConfigureAwait(false);
         (_fp16Convert ??= new SpawnDev.ILGPU.ML.Kernels.PrecisionConvertKernels(_accelerator)).BoolToFloat(tmp.View, dst.View, count);
+    }
+
+    // a weight's bytes on the device until they are converted. In the list BEFORE the stream fills it: a read that ends early (a stop, a lost connection) left the buffer to the garbage collector
+    private MemoryBuffer1D<T, Stride1D.Dense> PendingTemp<T>(int count) where T : unmanaged
+    {
+        var tmp = _accelerator.Allocate1D<T>(count);
         _pendingFp16Temps.Add(tmp);
-        _pendingFp16Bytes += count;
+        _pendingFp16Bytes += (long)count * System.Runtime.CompilerServices.Unsafe.SizeOf<T>();
+        return tmp;
     }
 
     private async Task StreamLowPUpcastAsync<T>(
         Stream stream, MemoryBuffer1D<float, Stride1D.Dense> dst, int count, CancellationToken ct)
         where T : unmanaged, System.Numerics.INumber<T>
     {
-        var tmp = _accelerator.Allocate1D<T>(count);
+        var tmp = PendingTemp<T>(count);
         await tmp.View.CopyFromStreamAsync(stream, cancellationToken: ct).ConfigureAwait(false);
         (_fp16Convert ??= new SpawnDev.ILGPU.ML.Kernels.PrecisionConvertKernels(_accelerator))
             .LowPToFloat<T>(tmp.View, dst.View, count);
-        _pendingFp16Temps.Add(tmp);
-        _pendingFp16Bytes += (long)count * System.Runtime.CompilerServices.Unsafe.SizeOf<T>();
     }
 
     /// <summary>Drain once, then free the batch of deferred fp16-upcast temp buffers (see the fp16 branch of
@@ -1715,12 +1720,10 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
         // all in a browser. The temp is deferred like the upcast temps: freed after ONE drain (FlushPendingFp16ConvertsAsync).
         if (dataType == 1 && byteLength == (long)count * 4 && !DisableJsZeroCopyWeights)
         {
-            var tmp = _accelerator.Allocate1D<float>(count);
+            var tmp = PendingTemp<float>(count);
             await tmp.View.CopyFromStreamAsync(stream, cancellationToken: ct).ConfigureAwait(false);
             (_fp16Convert ??= new SpawnDev.ILGPU.ML.Kernels.PrecisionConvertKernels(_accelerator))
                 .FloatToHalf(tmp.View, buffer.View, count);
-            _pendingFp16Temps.Add(tmp);
-            _pendingFp16Bytes += (long)count * 4;
             if (stream is SpawnDev.SpawnJS.Toolbox.IJSReadStream && tmp.Buffer is SpawnDev.ILGPU.IBrowserMemoryBuffer)
                 ZeroCopyWeightBytes += byteLength; // count only the true JS->GPU zero-copy path
             if (_pendingFp16Bytes >= Fp16TempFlushCap)
@@ -1794,7 +1797,8 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
         // heap (the whole point on a 7 GB model). 4-aligned weights (the bulk; K-quant block sizes are mostly
         // even) take that path; an odd-length tail gracefully falls back to the managed read. Desktop always
         // takes the managed path. Replaces the old hand-rolled ReadExactAsync + CopyFromCPU marshal loop.
-        await buffer.View.SubView(0, byteLength).CopyFromStreamAsync(stream, CHUNK, ct).ConfigureAwait(false);
+        try { await buffer.View.SubView(0, byteLength).CopyFromStreamAsync(stream, CHUNK, ct).ConfigureAwait(false); }
+        catch { buffer.Dispose(); throw; }      // nobody else knows it yet
         return buffer;
     }
 

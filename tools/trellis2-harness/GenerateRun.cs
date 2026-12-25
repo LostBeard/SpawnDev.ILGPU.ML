@@ -98,6 +98,12 @@ internal static class GenerateRun
         var mf = Environment.GetEnvironmentVariable("TRELLIS2_MAXFACES");
         var rs = Environment.GetEnvironmentVariable("TRELLIS2_RES");
         var options = new Trellis2Options { MaxFaces = mf != null ? int.Parse(mf) : new Trellis2Options().MaxFaces, Resolution = rs != null ? int.Parse(rs) : 512, Seed = int.TryParse(Environment.GetEnvironmentVariable("TRELLIS2_SEED"), out var sd) ? sd : 42 };
+        // TRELLIS2_SAME=n: n objects from the same picture and seed, two files from each. Prints what is equal bit by bit and where the first difference comes in (the network, the mesh or the textures).
+        if (int.TryParse(Environment.GetEnvironmentVariable("TRELLIS2_SAME"), out var same) && same > 1)
+        {
+            int code = Same(gen, input, w, h, options, outGlb, same); cts.Cancel(); poll.Wait(); masked?.Dispose();
+            return code;
+        }
         if (Environment.GetEnvironmentVariable("TRELLIS2_DUMP") == "1")
         {
             // debug preview data: voxel centres + PBR attributes (read by reference/preview_voxels.py)
@@ -144,5 +150,33 @@ internal static class GenerateRun
         Console.WriteLine($"total {total.Elapsed.TotalSeconds:F1}s, peak device memory {peak - baseline} MiB over the {baseline} MiB baseline");
         Console.WriteLine($"wrote {outGlb} ({glb.Length / 1024} KiB)");
         return 0;
+    }
+
+    private static int Same(Trellis2ImageTo3D gen, ArrayView1D<int, Stride1D.Dense> input, int w, int h, Trellis2Options options, string outGlb, int objects)
+    {
+        var first = new Dictionary<string, byte[]>(); int different = 0;
+        void Look(string run, string what, byte[] data)
+        {
+            if (first.TryAdd(what, data)) { Console.WriteLine($"  {run,-10} {what,-20} {data.Length,12:N0} bytes"); return; }
+            var a = first[what]; int at = a.AsSpan().CommonPrefixLength(data);
+            if (at == a.Length && at == data.Length) { Console.WriteLine($"  {run,-10} {what,-20} same"); return; }
+            different++; string how = a.Length == data.Length ? $"{Enumerable.Range(0, a.Length / 4).Count(i => !a.AsSpan(i * 4, 4).SequenceEqual(data.AsSpan(i * 4, 4))):N0} of {a.Length / 4:N0} values" : $"{data.Length:N0} bytes, not {a.Length:N0}";
+            Console.WriteLine($"  {run,-10} {what,-20} DIFFERENT: {how}, from byte {at:N0} on");
+        }
+        static byte[] Bytes<T>(T[] v, long n) where T : unmanaged => System.Runtime.InteropServices.MemoryMarshal.AsBytes(v.AsSpan(0, checked((int)n))).ToArray();
+        for (int g = 0; g < objects; g++)
+        {
+            using var o = gen.Generate(input, w, h, options, out var pipe); string run = $"object {g + 1}";
+            Look(run, "voxels", Bytes(o.Coords.GetAsArray1D(), o.VoxelCount * 3L)); Look(run, "colours", Bytes(o.Attributes.GetAsArray1D(), o.VoxelCount * 6L));
+            Look(run, "mesh points", Bytes(o.Mesh.Vertices.GetAsArray1D(), o.Mesh.VertexCount * 3L)); Look(run, "mesh faces", Bytes(o.Mesh.Faces.GetAsArray1D(), o.Mesh.FaceCount * 3L));
+            for (int f = 0; f < 2; f++)
+            {
+                string file = $"{run}.{f + 1}"; pipe.MeshStage = (stage, pos, idx) => { Look(file, stage + " points", Bytes(pos, pos.Length)); Look(file, stage + " faces", Bytes(idx, idx.Length)); };
+                var glb = pipe.ToGlb(o, options.TextureSize, maxFaces: options.MaxFaces); pipe.MeshStage = null;
+                Look(file, "file", glb); File.WriteAllBytes(Path.ChangeExtension(outGlb, $".{g + 1}{f + 1}.glb"), glb);
+            }
+        }
+        Console.WriteLine(different == 0 ? "RESULT: every run gives the same bytes" : $"RESULT: {different} differences");
+        return different == 0 ? 0 : 1;
     }
 }

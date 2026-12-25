@@ -10,7 +10,7 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// </summary>
 public class Conv1DKernel : IDisposable
 {
-    private Conv2DKernel? _wasm2D;
+    private Conv2DKernel? _conv2D;
     private readonly Accelerator _accelerator;
 
     private Action<Index1D,
@@ -30,6 +30,16 @@ public class Conv1DKernel : IDisposable
     private readonly ParamBufferCache<int> _paramsCache = new();
 
     public Conv1DKernel(Accelerator accelerator) => _accelerator = accelerator;
+
+    /// <summary>Off switch for comparing against the direct kernel (env <c>CONV1D_TILES=0</c>).</summary>
+    public static bool UseTiles = Environment.GetEnvironmentVariable("CONV1D_TILES") != "0";
+
+    /// <summary>How many of this kernel's calls <see cref="Conv2DKernel"/> ran: the result is the same either way, only the time is not.</summary>
+    internal int ByConv2D { get; private set; }
+
+    /// <summary>True when <see cref="Conv2DKernel"/> runs this convolution, as an image one row high, on its tiled products: enough channels for them, and numbers inside the ranges it packs.</summary>
+    internal static bool TilesTake(Accelerator accelerator, int inC, int outC, int kL, int stride, int padding, int dilation)
+        => Conv2DKernel.TilesApply(accelerator, inC * kL, outC) && stride <= 0xFF && dilation <= 0xFF && kL <= short.MaxValue && padding >= 0 && padding <= short.MaxValue;
 
     /// <summary>
     /// Forward pass: 1D convolution.
@@ -52,10 +62,12 @@ public class Conv1DKernel : IDisposable
 
         // Wasm: a 1-D convolution is a 2-D one an image row high, and Conv2DKernel has kernels made for CPU workers (Kokoro's decoder, 2026-12-17: 63% of a sentence on
         // Wasm in this kernel, 128 -> 128 channels over 7,801 samples at 120 ms). The right pad is whatever gives the requested length (ONNX pads can be uneven).
-        if (groups == 1 && WasmGemm.Applies(_accelerator))
+        // Everywhere else but WebGL, enough channels take Conv2DKernel's tiled products for the same reason: the kernel below reads both factors of every product from memory.
+        if (groups == 1 && (WasmGemm.Applies(_accelerator) || UseTiles && TilesTake(_accelerator, inC, outC, kL, stride, padding, dilation)))
         {
+            ByConv2D++;
             int padRight = (outL - 1) * stride + dilation * (kL - 1) + 1 - inL - padding;
-            (_wasm2D ??= new Conv2DKernel(_accelerator)).ForwardPadded(input, weight, bias, output, inC, 1, inL, outC, 1, kL, 1, 0, padding, 0, padRight, 1, dilation, batch, stride);
+            (_conv2D ??= new Conv2DKernel(_accelerator)).ForwardPadded(input, weight, bias, output, inC, 1, inL, outC, 1, kL, 1, 0, padding, 0, padRight, 1, dilation, batch, stride);
             return;
         }
 
@@ -140,7 +152,7 @@ public class Conv1DKernel : IDisposable
 
     public void Dispose()
     {
-        _wasm2D?.Dispose(); _wasm2D = null;
+        _conv2D?.Dispose(); _conv2D = null;
         _paramsCache.Dispose();
     }
 }

@@ -201,7 +201,7 @@ public abstract partial class MLTestBase
 
     /// <summary>Time of <see cref="IRangeReadStream"/>'s reads for pieces of Qwen4's experts (0.45 MB; the file is in the system's cache): the ranges of a block in one part file, spread over the files, and several blocks at
     /// once. Lines start with [expert reads].</summary>
-    [TestMethod(Timeout = 300000)]
+    [TestMethod(Timeout = 300000, Category = "Benchmark")]
     public async Task OpfsRange_ExpertReads_Benchmark() => await RunTest(async accelerator =>
     {
         if (accelerator.AcceleratorType != AcceleratorType.WebGPU) throw new UnsupportedTestException("one browser lane is enough: no kernels");

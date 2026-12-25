@@ -67,6 +67,7 @@ catch (Exception ex) { Console.Error.WriteLine($"Scene generation failed: {ex}")
 
 async Task<int> Run()
 {
+    SpawnDev.ILGPU.CudaKernelStore.Enabled = true;      // CUDA: kernels are compiled once and kept on disk (local application data); the next start loads them
     using var context = MLContext.Create().ToContext();
     var cuda = context.GetCudaDevices(); var opencl = context.GetCLDevices();
     Device device = cuda.Count > 0 ? (Device)cuda[0] : opencl.Count > 0 ? (Device)opencl[0] : context.GetPreferredDevice(preferCPU: false);

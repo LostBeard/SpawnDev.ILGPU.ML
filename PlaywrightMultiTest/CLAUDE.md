@@ -29,11 +29,12 @@ dotnet test PlaywrightMultiTest/PlaywrightMultiTest.csproj -c Release
 Execution runs in `ProjectRunner.StartUp` (NUnit `OneTimeSetUp`) as backend **lanes**; `UnitTest1.RunTest` then just reports each cached `ScheduledOutcome` (so the trx + `playwright-latest.json` stay correct without re-running).
 - **Phase A (parallel):** browser non-Wasm rows (sequential on the ONE shared Chromium page) ‖ CPU subprocs (cap 4) ‖ CUDA (cap 1) ‖ OpenCL (cap 1). The desktop matrix runs hidden under the browser lane, which is the Phase A long pole.
 - **Phase B (isolated):** Wasm rows alone — Wasm pure-spin barrier workers STARVE under CPU oversubscription, so Wasm never overlaps any other CPU-heavy lane.
+- **Phase C (alone):** rows of the categories HeavyModel, HeavyCpu, WasmHeavy and **Benchmark**, one at a time. A test that measures a time carries `Category = "Benchmark"`: in Phase A the browser lane and the desktop lanes share the card, and the times mean nothing.
 - Lane classify: `DesktopLaneOf(TestTypeName)` (Cuda/CuRand/NvJpeg→cuda, OpenCL→opencl, else cpu); `IsWasm` = TypeName contains "Wasm".
 
 **Env switches:**
 - `PMT_PARALLEL=off` → original sequential per-case path (escape hatch).
-- `PMT_FILTER=<substring>` → scopes the scheduled set (matches Name/TypeName/MethodName). Accepts a COMMA-SEPARATED list, matched as OR: `PMT_FILTER=Pipeline_Whisper,Pipeline_ZipVoice` gates both pipelines in ONE sweep instead of two.
+- `PMT_FILTER=<substring>` → scopes the scheduled set (matches Name/TypeName/MethodName). A part with a minus in front takes tests out: `Conv1D_,-Conv1D_Bench`. Accepts a COMMA-SEPARATED list, matched as OR: `PMT_FILTER=Pipeline_Whisper,Pipeline_ZipVoice` gates both pipelines in ONE sweep instead of two.
 - `PMT_EXCLUDE_CATEGORIES` → comma-separated category exclusion list, default includes `HeavyModel` (big-model end-to-end tests, ~minutes each). **Applied REGARDLESS of PMT_FILTER** — a scoped run targeting a HeavyModel test (e.g. the DA3 tests) silently schedules 0 tests and reports a fast trivial pass. To run one: clear the set AND scope by name: `PMT_EXCLUDE_CATEGORIES= PMT_FILTER=DA3_WebGPU_PlanReplay dotnet test ...`. A sub-minute "Passed" on a scoped heavy run means NOTHING RAN — check the `Phase A ... : 0 tests` line.
 - `PMT_CONSOLE_LOG=<substring>[,<substring>...]` → a test's own console lines reach the log (browser console.log, desktop subprocess stdout),
   kept when they contain ANY listed substring; `1` or `*` keeps all. Unset = none (a passing test's Console.WriteLine is NOT in the log).

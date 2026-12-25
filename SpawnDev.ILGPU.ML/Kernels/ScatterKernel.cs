@@ -27,7 +27,13 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// thread's own slot, which every backend can express, and no backend-specific branching enters the
 /// library. Cost: ScatterElements searches only along the index tensor's scatter axis (small - it is the
 /// number of updates per row, not the whole tensor); ScatterND searches all update tuples, which is
-/// O(numUpdates) per output element and is the one to revisit if a model ever scatters a large index set.
+/// O(numUpdates) per output element.
+/// </para>
+/// <para>
+/// ScatterND with many updates does not search (2026-12-24, all backends but WebGL): each update writes its number at the slice it
+/// addresses with an integer <c>Atomic.Max</c>, so the last one stands there whatever the order, and then each output element looks it
+/// up. ZipVoice's position table is 57,576 updates into 115,152 elements: 13.3 billion comparisons in one launch, which took longer
+/// than Windows lets a GeForce 940MX work on one thing (the driver was reset, 3 of 3) and 17 of 49 s on an Intel HD 620 (measured by Worf).
 /// </para>
 /// <para>
 /// Duplicate indices resolve to the LAST match, matching onnxruntime. ONNX leaves the order unspecified
@@ -166,6 +172,18 @@ public class ScatterKernel : IDisposable
         ArrayView1D<float, Stride1D.Dense> output,
         int[] dataShape, int indexDepth, int numUpdates, int sliceSize, int outputCount)
     {
+        if (outputCount <= 0 || numUpdates <= 0) return;
+        if (_accelerator.AcceleratorType != AcceleratorType.WebGL && numUpdates > MostSearched)
+        {
+            int slices = 1; for (int d = 0; d < indexDepth; d++) slices *= dataShape[d];
+            var last = LastUpdates(slices); var words = new int[NDDimBase + MaxRank]; words[0] = indexDepth; words[1] = sliceSize;
+            for (int d = 0; d < indexDepth; d++) words[NDDimBase + d] = dataShape[d];
+            var p = RentParams(words);
+            (_clear ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<int, Stride1D.Dense>>(ClearImpl))(slices, last);
+            (_mark ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(MarkImpl))(numUpdates, indices, last, p);
+            (_take ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int>(TakeImpl))(slices * sliceSize, updates, output, last, sliceSize);
+            return;
+        }
         var packed = new int[NDDimBase + MaxRank + 1];   // the last: the first update of the pass
         packed[0] = indexDepth;
         packed[1] = sliceSize;
@@ -183,6 +201,47 @@ public class ScatterKernel : IDisposable
             pass[2] = Math.Min(u0 + step, numUpdates);
             ScatterNDKernel(outputCount, indices, updates, output, RentParams(pass));
         }
+    }
+
+    /// <summary>With no more updates than this every output element looks through them: one launch instead of three.</summary>
+    internal const int MostSearched = 16;
+    private Action<Index1D, ArrayView1D<int, Stride1D.Dense>>? _clear;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>? _mark;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int>? _take;
+    // for each slice the number of its last update, counted from 1. Kept until Dispose, and a smaller one too when a larger is made: launches that use it may still wait
+    private readonly List<MemoryBuffer1D<int, Stride1D.Dense>> _last = [];
+    private ArrayView1D<int, Stride1D.Dense> LastUpdates(int slices)
+    {
+        if (_last.Count == 0 || _last[^1].Length < slices) _last.Add(_accelerator.Allocate1D<int>(slices));
+        return _last[^1].View.SubView(0, slices);
+    }
+
+    /// <summary>Frees the numbers of the last updates. Only when every launch has finished (<see cref="Operators.OperatorRegistry.ReleaseScratch"/>). Returns the bytes freed.</summary>
+    internal long ReleaseScratch()
+    {
+        long freed = 0; foreach (var b in _last) { freed += b.LengthInBytes; b.Dispose(); }
+        _last.Clear(); return freed;
+    }
+
+    private static void ClearImpl(Index1D i, ArrayView1D<int, Stride1D.Dense> last) => last[i] = 0;
+
+    private static void MarkImpl(Index1D u, ArrayView1D<float, Stride1D.Dense> indices, ArrayView1D<int, Stride1D.Dense> last, ArrayView1D<int, Stride1D.Dense> p)
+    {
+        int depth = p[0], slice = 0, there = 1;
+        for (int d = 0; d < depth; d++)
+        {
+            int dim = p[NDDimBase + d], c = (int)indices[u * depth + d];
+            if (c < 0) c += dim;
+            if (c < 0 || c >= dim) there = 0;
+            else slice = slice * dim + c;
+        }
+        if (there == 1) Atomic.Max(ref last[slice], u + 1);
+    }
+
+    private static void TakeImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> updates, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<int, Stride1D.Dense> last, int sliceSize)
+    {
+        int slice = i / sliceSize, u = last[slice] - 1;
+        if (u >= 0) output[i] = updates[u * sliceSize + (i - slice * sliceSize)];
     }
 
     private ArrayView1D<int, Stride1D.Dense> RentParams(int[] packed)
@@ -207,5 +266,6 @@ public class ScatterKernel : IDisposable
     {
         _params?.Dispose();
         _params = null;
+        ReleaseScratch();
     }
 }

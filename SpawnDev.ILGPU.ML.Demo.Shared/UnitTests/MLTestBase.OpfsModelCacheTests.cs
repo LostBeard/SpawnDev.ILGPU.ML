@@ -1165,7 +1165,7 @@ public abstract partial class MLTestBase
     /// (3 parts of 128 MiB), three reads each, alternating; both reads must return the same bytes. Lore's SpawnGen visits (2026-11-27) read one-file
     /// entries only, so the parted path for big models had no measurement. MB/s go to the console.
     /// </summary>
-    [TestMethod(Timeout = 600000)]
+    [TestMethod(Timeout = 600000, Category = "Benchmark")]
     public async Task Benchmark_OpfsModelCache_PartedVsOneFileRead() => await RunTest(async accelerator =>
     {
         var js = RequireBrowserRuntime();
@@ -1277,7 +1277,7 @@ public abstract partial class MLTestBase
     /// UmT5Encoder.LoadLayerAsync), and the file is 48 parts of 128 MiB. Here the 2.1 MB test file is stored as 48 parts and reopened 25 times; each open
     /// reads 8 bytes near the end (the last part) and must match the first open's bytes. The per-open time goes to the console.
     /// </summary>
-    [TestMethod(Timeout = 120000)]
+    [TestMethod(Timeout = 120000, Category = "Benchmark")]
     public async Task Benchmark_OpfsModelCache_ReopenAPartedEntry() => await RunTest(async accelerator =>
     {
         var js = RequireBrowserRuntime();

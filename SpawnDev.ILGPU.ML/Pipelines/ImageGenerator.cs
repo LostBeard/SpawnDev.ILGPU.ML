@@ -29,6 +29,11 @@ public sealed class ImageGenerationRequest
     public int Size { get; init; } = 512;
     /// <summary>FLUX: up to 10 pictures to edit or combine (the prompt says what to do); the picture takes the first one's proportions.</summary>
     public IReadOnlyList<Flux2ReferenceImage>? References { get; init; }
+    /// <summary>
+    /// Stops the call with an <see cref="OperationCanceledException"/>: while a model loads or downloads, before each denoise step (SD-Turbo: each picture) and between pictures. The engine stays loaded as after a finished call;
+    /// pictures already drawn have gone to <c>onPicture</c>.
+    /// </summary>
+    public CancellationToken Cancel { get; init; }
     /// <summary>FLUX 3 without references: a local language model (Qwen3 4B) writes the full scene caption FLUX 3 is trained on from the prompt.</summary>
     public bool WriteCaption { get; init; }
     /// <summary>SD-Turbo only.</summary>
@@ -52,7 +57,7 @@ public sealed class ImageGenerator : IDisposable
 
     private readonly Accelerator _acc;
     private readonly IModelSource _source;
-    private readonly Flux3CaptionWriter.OpenModel _openModel;
+    private readonly Flux3CaptionWriter.OpenModel? _openModel;
     private Flux3Pipeline? _flux3;
     private Flux2Pipeline? _flux2;
     private ImageGenerationPipeline? _sd;
@@ -61,7 +66,7 @@ public sealed class ImageGenerator : IDisposable
     public ImageGenerator(Accelerator accelerator, IModelSource source, Flux3CaptionWriter.OpenModel? openModel = null)
     {
         _acc = accelerator; _source = source;
-        _openModel = openModel ?? ((repo, file, _) => source.OpenAsync(repo, file));
+        _openModel = openModel;
     }
 
     /// <summary>The weights of FLUX.2 and FLUX 3: 4-bit (the browser's) or 8-bit (near lossless, about 4.4 GB / 10 GB: a desktop GPU's choice). Set before the first picture of an engine.</summary>
@@ -96,21 +101,24 @@ public sealed class ImageGenerator : IDisposable
     public ImageGenerationPipeline? SdPipeline => _sd;
 
     /// <summary>Load an engine's pipeline now (<see cref="GenerateAsync"/> does it on first use): FLUX loads only the tokenizer and the small VAE decoder, the big stages stream in per picture; SD-Turbo loads all three models.</summary>
-    public async Task LoadAsync(ImageEngine engine)
+    public Task LoadAsync(ImageEngine engine) => LoadAsync(engine, default);
+
+    /// <summary>The same with a stop: an <see cref="OperationCanceledException"/>, and the engine is not loaded then.</summary>
+    public async Task LoadAsync(ImageEngine engine, CancellationToken cancellationToken)
     {
         switch (engine)
         {
             case ImageEngine.Flux3 when _flux3 == null:
                 // the text encoder and the transformer stream in per picture (the transformer then stays: the next picture skips the reload)
-                _flux3 = await Flux3Pipeline.CreateAsync(_acc, _source, Flux3Repo, (stage, pct) => { Status?.Invoke($"FLUX 3 Klein — {stage}"); LoadProgress?.Invoke(pct); }, default, FluxBits);
+                _flux3 = await Flux3Pipeline.CreateAsync(_acc, _source, Flux3Repo, (stage, pct) => { Status?.Invoke($"FLUX 3 Klein — {stage}"); LoadProgress?.Invoke(pct); }, cancellationToken, FluxBits);
                 _flux3.KeepTransformerResident = true;
                 break;
             case ImageEngine.Flux2 when _flux2 == null:
-                _flux2 = await Flux2Pipeline.CreateAsync(_acc, _source, Flux2Repo, 512, (stage, pct) => { Status?.Invoke($"FLUX.2 klein — {stage}"); LoadProgress?.Invoke(pct); }, default, FluxBits);
+                _flux2 = await Flux2Pipeline.CreateAsync(_acc, _source, Flux2Repo, 512, (stage, pct) => { Status?.Invoke($"FLUX.2 klein — {stage}"); LoadProgress?.Invoke(pct); }, cancellationToken, FluxBits);
                 _flux2.KeepTransformerResident = true;
                 break;
             case ImageEngine.SdTurbo when _sd == null:
-                _sd = await ImageGenerationPipeline.CreateAsync(_acc, _source, onProgress: (stage, pct) => { Status?.Invoke($"SD Turbo — {stage}"); LoadProgress?.Invoke(pct); });
+                _sd = await ImageGenerationPipeline.CreateAsync(_acc, _source, null, (stage, pct) => { Status?.Invoke($"SD Turbo — {stage}"); LoadProgress?.Invoke(pct); }, cancellationToken);
                 if (!_sd.IsReady) { _sd.Dispose(); _sd = null; throw new InvalidOperationException("SD-Turbo's pipeline failed to become ready after load."); }
                 break;
         }
@@ -122,6 +130,8 @@ public sealed class ImageGenerator : IDisposable
         if (string.IsNullOrWhiteSpace(request.Prompt)) throw new ArgumentException("The prompt is empty.", nameof(request));
         bool refs = request.References is { Count: > 0 };
         if (refs && request.Engine == ImageEngine.SdTurbo) throw new ArgumentException("SD-Turbo does not take reference images; use FLUX.2 or FLUX 3.", nameof(request));
+        var cancel = request.Cancel;
+        cancel.ThrowIfCancellationRequested();
         int count = Math.Max(1, request.Pictures);
         var result = new List<GeneratedImage>();
         var (pw, ph) = request.Engine == ImageEngine.SdTurbo ? (request.Size, request.Size) : PictureSize(request.Size, request.References);
@@ -132,19 +142,19 @@ public sealed class ImageGenerator : IDisposable
             {
                 string caption = request.Prompt;
                 bool expand = request.WriteCaption && !refs;
-                await LoadAsync(ImageEngine.Flux3);
+                await LoadAsync(ImageEngine.Flux3, cancel);
                 if (expand)
                 {
-                    _flux3.ReleaseResident();                       // the language model and the transformer never share the GPU
-                    caption = await Flux3CaptionWriter.WriteAsync(_acc, _openModel, request.Prompt, pw, ph, s => Status?.Invoke(s), LoadProgress, text => CaptionText?.Invoke(text));
+                    _flux3!.ReleaseResident();                      // the language model and the transformer never share the GPU
+                    caption = await Flux3CaptionWriter.WriteAsync(_acc, _openModel ?? ((repo, file, _) => _source.OpenAsync(repo, file, cancel)), request.Prompt, pw, ph, s => Status?.Invoke(s), LoadProgress, text => CaptionText?.Invoke(text), cancel);
                 }
                 for (int n = 0; n < count; n++)
                 {
                     int seed = request.Seed + n; string label = count > 1 ? $" ({n + 1}/{count})" : "";
                     StepProgress?.Invoke(0, 16);
-                    var image = await _flux3.RunAsync(new Flux3Request
+                    var image = await _flux3!.RunAsync(new Flux3Request
                     {
-                        Caption = caption, Seed = seed, Width = pw, Height = ph, References = refs ? request.References : null,
+                        Caption = caption, Seed = seed, Width = pw, Height = ph, References = refs ? request.References : null, Cancel = cancel,
                         Progress = (stage, i, c) => { Status?.Invoke($"FLUX 3 Klein{label} — {stage}"); StepProgress?.Invoke(stage.StartsWith("denoise") ? i + 1 : 0, 16); },
                     });
                     LastTimings = _flux3.LastTimings;
@@ -154,14 +164,14 @@ public sealed class ImageGenerator : IDisposable
             }
             case ImageEngine.Flux2:
             {
-                await LoadAsync(ImageEngine.Flux2);
+                await LoadAsync(ImageEngine.Flux2, cancel);
                 for (int n = 0; n < count; n++)
                 {
                     int seed = request.Seed + n; string label = count > 1 ? $" ({n + 1}/{count})" : "";
                     StepProgress?.Invoke(0, 4);
-                    var image = await _flux2.RunAsync(new Flux2Request
+                    var image = await _flux2!.RunAsync(new Flux2Request
                     {
-                        Prompt = request.Prompt, Seed = seed, Size = request.Size, Width = refs ? pw : 0, Height = refs ? ph : 0, References = refs ? request.References : null, Steps = 4,
+                        Prompt = request.Prompt, Seed = seed, Size = request.Size, Width = refs ? pw : 0, Height = refs ? ph : 0, References = refs ? request.References : null, Steps = 4, Cancel = cancel,
                         Progress = (stage, i, c) => { Status?.Invoke($"FLUX.2 klein{label} — {stage}"); StepProgress?.Invoke(stage.StartsWith("denoise") ? i + 1 : 0, 4); },
                     });
                     await Emit(new GeneratedImage(seed, image.Width, image.Height, image.Rgba, null));
@@ -170,7 +180,7 @@ public sealed class ImageGenerator : IDisposable
             }
             default:
             {
-                await LoadAsync(ImageEngine.SdTurbo);
+                await LoadAsync(ImageEngine.SdTurbo, cancel);
                 var sd = _sd!;
                 int steps = Math.Max(1, request.SdSteps);
                 sd.NumInferenceSteps = steps; sd.GuidanceScale = request.SdGuidance; sd.Width = request.Size; sd.Height = request.Size;
@@ -180,6 +190,7 @@ public sealed class ImageGenerator : IDisposable
                 {
                     for (int n = 0; n < count; n++)
                     {
+                        cancel.ThrowIfCancellationRequested();
                         sd.Seed = request.Seed + n;
                         StepProgress?.Invoke(0, steps);
                         var r = await sd.RunAsync(new ImageGenerationInput { Prompt = request.Prompt, NegativePrompt = request.NegativePrompt });

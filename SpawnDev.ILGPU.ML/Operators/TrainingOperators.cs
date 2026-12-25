@@ -1,3 +1,4 @@
+using SpawnDev.ILGPU.ML.Tensors;
 using SpawnDev.ILGPU.ML.Training;
 
 namespace SpawnDev.ILGPU.ML.Operators;
@@ -67,6 +68,52 @@ public class MatMulGradInputOperator(OperatorRegistry reg) : IOnnxOperator
 
     private static global::ILGPU.Runtime.ArrayView1D<float, global::ILGPU.Stride1D.Dense> Accumulate(OnnxOpContext ctx, int count)
         => ctx.Inputs.Length > 2 ? ctx.Inputs[2].Data.SubView(0, count) : default;
+}
+
+/// <summary>
+/// HeadLossAndGrad(h [..., K] of R rows, W [K, C], labels [R]) -> (loss [1], dh like h): the language model's head, the mean cross entropy of its rows and the gradient for h. The same as MatMul, SoftmaxCrossEntropyLoss,
+/// SoftmaxCrossEntropyLossGrad and MatMulGradInput one after the other, but the logits exist for a few rows at a time (<see cref="PartBytes"/>) and the gradient is written over them: 825 rows of a vocabulary of 151,936 took three
+/// buffers of 512 MB, now one of 64 MB. Every row counts.
+/// </summary>
+public class HeadLossAndGradOperator(OperatorRegistry reg) : IOnnxOperator
+{
+    /// <summary>The most the logits of one part may take, at least one row.</summary>
+    internal static long PartBytes = 64L << 20;
+    public string OpType => "HeadLossAndGrad";
+    public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs) => new[] { new[] { 1 }, inputs[0] };
+
+    /// <summary>Rows of a part: what fits, in whole eights where that many fit (the products work on blocks of rows).</summary>
+    internal static int RowsPerPart(int rows, int C)
+    {
+        long fit = Math.Max(1, PartBytes / (4L * C));
+        return (int)Math.Min(rows, fit >= 8 ? fit / 8 * 8 : fit);
+    }
+
+    public void Execute(OnnxOpContext ctx)
+    {
+        var h = ctx.Inputs[0]; var w = ctx.Inputs[1];
+        int K = w.Shape[0], C = w.Shape[1], rows = h.ElementCount / K, most = RowsPerPart(rows, C);
+        var logits = ctx.Pool.Rent(new[] { most, C }, "_head_logits"); var stats = ctx.Pool.Rent(new[] { 1 + most }, "_head_stats"); var losses = ctx.Pool.Rent(new[] { rows }, "_head_losses");
+        var product = reg.Resolve("MatMul"); var back = reg.Resolve("MatMulGradInput");
+        string head = ctx.InputNames.Length > 1 ? ctx.InputNames[1] : w.Name ?? "";
+        OnnxOpContext Part(Tensor x, Tensor y) => new()
+        {
+            Inputs = new[] { x, w }, Outputs = new[] { y }, Attributes = new Dictionary<string, object>(), Pool = ctx.Pool, Format = ctx.Format, InputNames = new[] { x.Name ?? "", head }, OutputNames = new[] { y.Name ?? "" },
+            ConstantValues = ctx.ConstantValues, IsInputTainted = ctx.IsInputTainted, HostValues = ctx.HostValues, QuantizedWeights = ctx.QuantizedWeights, Registry = ctx.Registry, ScopeTensors = ctx.ScopeTensors,
+            IntegerTensorNames = ctx.IntegerTensorNames,
+        };
+        for (int at = 0, n; at < rows; at += n)
+        {
+            n = Math.Min(most, rows - at);
+            var x = new Tensor(h.Data.SubView((long)at * K, (long)n * K), new[] { n, K }, "_head_rows");
+            var y = new Tensor(logits.Data.SubView(0, (long)n * C), new[] { n, C }, "_head_logits");
+            product.Execute(Part(x, y));
+            reg.Backward.SoftmaxCrossEntropyInPlace(y.Data, ctx.Inputs[2].Data.SubView(at, n), stats.Data, losses.Data.SubView(at, n), n, C, rows);
+            back.Execute(Part(y, new Tensor(ctx.Outputs[1].Data.SubView((long)at * K, (long)n * K), new[] { n, K }, "_head_grad")));
+        }
+        reg.Backward.MeanOf(losses.Data, ctx.Outputs[0].Data, rows);
+        ctx.Pool.Return(losses); ctx.Pool.Return(stats); ctx.Pool.Return(logits);
+    }
 }
 
 /// <summary>

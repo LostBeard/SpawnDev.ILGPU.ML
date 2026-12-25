@@ -514,47 +514,77 @@ public class SpeechRecognitionPipeline : IDisposable
 }
 
 /// <summary>
-/// Simple WAV file decoder for non-browser usage. Null for what is no WAV file or holds no samples; a file that was cut off, or whose writer never filled in its length, gives the samples that are there.
+/// Reads WAV files: whole numbers of 8, 16, 24 and 32 bits, floats of 32 and 64, and the telephone's A-law and mu-law; any number of channels, any order of chunks. A file that was cut off, or whose writer never
+/// filled in its length, gives the samples that are there.
 /// </summary>
 public static class WavDecoder
 {
-    public static float[]? DecodeWavFile(byte[] data)
+    /// <summary>The samples as one channel (the average of all), at the file's own rate; null for what is no WAV file or has no sound, and for one packed another way (ADPCM, MP3).</summary>
+    public static float[]? DecodeWavFile(byte[] data) => Decode(data)?.Samples;
+
+    /// <summary><see cref="DecodeWavFile"/> with the samples per second: a model wants its own rate (<see cref="AudioPreprocessor.Resample"/>), and most recordings have another one.</summary>
+    public static (float[] Samples, int SampleRate)? Decode(byte[] data)
     {
-        if (data.Length < 44) return null;
-        if (data[0] != 'R' || data[1] != 'I' || data[2] != 'F' || data[3] != 'F') return null;
-        if (data[8] != 'W' || data[9] != 'A' || data[10] != 'V' || data[11] != 'E') return null;
-
-        int pos = 12;
-        int channels = 1;
-        int bitsPerSample = 16;
-
-        while (pos <= data.Length - 8)
+        if (data.Length < 12 || !data.AsSpan(0, 4).SequenceEqual("RIFF"u8) || !data.AsSpan(8, 4).SequenceEqual("WAVE"u8)) return null;
+        int kind = 0, channels = 0, rate = 0, size = 0;
+        for (int pos = 12; pos <= data.Length - 8;)
         {
-            string chunkId = System.Text.Encoding.ASCII.GetString(data, pos, 4);
-            uint size = BitConverter.ToUInt32(data, pos + 4);           // a recording that is still being streamed says 0xFFFFFFFF
+            var id = data.AsSpan(pos, 4); uint claimed = BitConverter.ToUInt32(data, pos + 4);          // a recording that is still being streamed says 0xFFFFFFFF
             pos += 8;
-            int chunkSize = (int)Math.Min(size, (uint)(data.Length - pos));
-
-            if (chunkId == "fmt ")
+            var chunk = data.AsSpan(pos, (int)Math.Min(claimed, (uint)(data.Length - pos)));
+            if (id.SequenceEqual("fmt "u8))
             {
-                if (chunkSize < 16) return null;
-                channels = BitConverter.ToInt16(data, pos + 2);
-                bitsPerSample = BitConverter.ToInt16(data, pos + 14);
+                if (chunk.Length < 16) return null;
+                kind = BitConverter.ToUInt16(chunk); channels = BitConverter.ToUInt16(chunk[2..]); rate = BitConverter.ToInt32(chunk[4..]);
+                int frame = BitConverter.ToUInt16(chunk[12..]); size = (BitConverter.ToUInt16(chunk[14..]) + 7) / 8;
+                if (kind == 0xFFFE && chunk.Length >= 26) kind = BitConverter.ToUInt16(chunk[24..]);    // "extensible": the real kind begins its GUID
+                if (channels == 0 || rate < 1000 || rate > 1_000_000) return null;
+                if (frame % channels == 0 && frame / channels > size) size = frame / channels;          // 24 bits kept in 32, say: the upper ones
             }
-            else if (chunkId == "data")
+            else if (id.SequenceEqual("data"u8))
             {
                 // a writer that never came back to fill in the length leaves 0: then the samples follow, and not the name of another chunk
-                if (size == 0 && !(pos <= data.Length - 8 && data.AsSpan(pos, 4).IndexOfAnyExceptInRange((byte)' ', (byte)'~') < 0 && BitConverter.ToUInt32(data, pos + 4) <= data.Length - pos - 8)) chunkSize = data.Length - pos;
-                var samples = AudioPreprocessor.PcmBytesToFloat(data[pos..(pos + chunkSize)]);
-                if (channels == 2)
-                    samples = AudioPreprocessor.StereoToMono(samples);
-                return samples.Length > 0 ? samples : null;
+                if (claimed == 0 && !(pos <= data.Length - 8 && data.AsSpan(pos, 4).IndexOfAnyExceptInRange((byte)' ', (byte)'~') < 0 && BitConverter.ToUInt32(data, pos + 4) <= data.Length - pos - 8)) chunk = data.AsSpan(pos);
+                return Values(chunk, kind, size, channels) is { } samples ? (samples, rate) : null;
             }
-
-            pos += chunkSize;
-            if ((chunkSize & 1) != 0 && pos < data.Length && data[pos] == 0) pos++;     // chunks begin at even places; some programs forget the byte between
+            pos += chunk.Length;
+            if ((chunk.Length & 1) != 0 && pos < data.Length && data[pos] == 0) pos++;                 // chunks begin at even places; some programs forget the byte between
         }
-
         return null;
+    }
+
+    private static float[]? Values(ReadOnlySpan<byte> b, int kind, int size, int channels)
+    {
+        if (channels == 0 || size is 0 or > 8) return null;
+        var all = new float[b.Length / size / channels * channels]; if (all.Length == 0) return null;
+        switch (kind, size)
+        {
+            case (1, 1): for (int i = 0; i < all.Length; i++) all[i] = (b[i] - 128) / 128f; break;
+            case (1, 2): for (int i = 0; i < all.Length; i++) all[i] = (short)(b[i * 2] | b[i * 2 + 1] << 8) / 32768f; break;
+            case (1, 3): for (int i = 0; i < all.Length; i++) all[i] = (b[i * 3] << 8 | b[i * 3 + 1] << 16 | b[i * 3 + 2] << 24) / 2147483648f; break;
+            case (1, 4): for (int i = 0; i < all.Length; i++) all[i] = BitConverter.ToInt32(b[(i * 4)..]) / 2147483648f; break;
+            case (3, 4): for (int i = 0; i < all.Length; i++) all[i] = BitConverter.ToSingle(b[(i * 4)..]); break;
+            case (3, 8): for (int i = 0; i < all.Length; i++) all[i] = (float)BitConverter.ToDouble(b[(i * 8)..]); break;
+            case (6, 1): for (int i = 0; i < all.Length; i++) all[i] = ALaw(b[i]) / 32768f; break;
+            case (7, 1): for (int i = 0; i < all.Length; i++) all[i] = MuLaw(b[i]) / 32768f; break;
+            default: return null;
+        }
+        if (channels == 1) return all;
+        var one = new float[all.Length / channels];
+        for (int i = 0; i < one.Length; i++) { float sum = 0; for (int c = 0; c < channels; c++) sum += all[i * channels + c]; one[i] = sum / channels; }
+        return one;
+    }
+
+    // ITU-T G.711: a sign, three bits of exponent, four of mantissa
+    private static int ALaw(byte v)
+    {
+        int x = v ^ 0x55, exponent = x >> 4 & 7, mantissa = (x & 15) << 4, value = exponent == 0 ? mantissa + 8 : mantissa + 0x108 << exponent - 1;
+        return (x & 0x80) != 0 ? value : -value;
+    }
+
+    private static int MuLaw(byte v)
+    {
+        int x = ~v, value = (((x & 15) << 3) + 0x84 << (x >> 4 & 7)) - 0x84;
+        return (x & 0x80) != 0 ? -value : value;
     }
 }

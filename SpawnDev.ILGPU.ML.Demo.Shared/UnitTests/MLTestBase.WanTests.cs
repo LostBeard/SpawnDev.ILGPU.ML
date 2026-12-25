@@ -909,6 +909,8 @@ public abstract partial class MLTestBase
                 // the same picture given as ComfyUI's IMAGE on the device (resized there in float32: 6e-6 from the host's double resize of the bytes, Ltx_ImageCover_MatchesPrepareImage).
                 // Both runs in fp32 (tensor cores off): with them on, a 6e-6 input change flips fp16 roundings and the trajectory spreads to their own noise (5.2e-3 measured, 12-07;
                 // the tensor-core path is 6.5e-2 from the fp32 reference), which would hide a plumbing fault; in fp32 a 1e-5 input change moves the result ~1e-4.
+                // Without the losses of a JPEG: they round, and a value at an edge would hide a plumbing fault the same way.
+                cs = [new Ltx.LtxCondition { Rgb = cs[0].Rgb, Width = cs[0].Width, Height = cs[0].Height, FrameIndex = cs[0].FrameIndex, Strength = cs[0].Strength, Compression = 0 }];
                 var img = new float[cs[0].Rgb!.Length];
                 for (int i = 0; i < img.Length; i++) img[i] = cs[0].Rgb![i] / 255f;
                 using var imgDev = accelerator.Allocate1D(img);
@@ -923,7 +925,7 @@ public abstract partial class MLTestBase
                     using var devImg = await pipe.GenerateAsync(new Ltx.LtxRequest
                     {
                         Prompt = req.Prompt, PromptEmbedding = req.PromptEmbedding, Width = req.Width, Height = req.Height, Frames = req.Frames, Seed = req.Seed,
-                        Conditions = new[] { Ltx.LtxCondition.Device(imgDev.View, cs[0].Width, cs[0].Height, frameIndex: cs[0].FrameIndex, strength: cs[0].Strength) }, DeviceFrames = true,
+                        Conditions = new[] { new Ltx.LtxCondition { Images01 = imgDev.View, Width = cs[0].Width, Height = cs[0].Height, FrameIndex = cs[0].FrameIndex, Strength = cs[0].Strength, Compression = 0 } }, DeviceFrames = true,
                     });
                     var m = WanCompare(await devImg.DeviceFrames!.View.CopyToHostAsync(), await bytesRun.DeviceFrames!.View.CopyToHostAsync());
                     report.Add($"{name}, the picture as a device IMAGE (fp32): relRMS {m.RelRms:E2}, maxAbs {m.MaxAbs:F4} vs the bytes");

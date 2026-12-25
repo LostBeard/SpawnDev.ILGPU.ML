@@ -13,7 +13,7 @@ public abstract partial class MLTestBase
     /// on a 4,000-sample buffer, each synchronised: a kernel this small runs in microseconds, so later calls in the millisecond range mean a load or compile per
     /// call. Desktop lanes (the browser's timers are coarse and a sync there costs the same order).
     /// </summary>
-    [TestMethod]
+    [TestMethod(Category = "Benchmark")]
     public async Task Bench_AudioKernels_PerCallLoadCost() => await RunTest(async accelerator =>
     {
         if (OperatingSystem.IsBrowser()) throw new UnsupportedTestException("a desktop timing");

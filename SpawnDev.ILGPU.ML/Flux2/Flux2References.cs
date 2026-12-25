@@ -17,6 +17,20 @@ public sealed record Flux2ReferenceImage(int Width, int Height, byte[] Rgba)
 
     /// <summary>A reference picture already on the device (ComfyUI's IMAGE [height, width, 3] in 0..1).</summary>
     public static Flux2ReferenceImage FromDevice(FV image01, int width, int height) => new(width, height, Array.Empty<byte>()) { Image01 = image01 };
+
+    /// <summary>
+    /// Instead of the picture: its prepared planes [3, <see cref="Height"/>, <see cref="Width"/>] in [-1, 1], as <see cref="Flux2ReferencePrep.PrepareDeviceAsync"/> gives them (read, not modified; keep them
+    /// alive through the call). At most about 12 MB a picture: with several large ones, prepare each when it arrives and free it, instead of holding all of them in full size until the pipeline comes to them.
+    /// </summary>
+    public FV? Planes { get; init; }
+
+    /// <summary>A reference picture that <see cref="Flux2ReferencePrep.PrepareDeviceAsync"/> has prepared already, with the size it returned: the result is the same as for the picture itself.</summary>
+    public static Flux2ReferenceImage FromPrepared(FV planes, int width, int height)
+    {
+        if (Flux2ReferencePrep.PreparedSize(width, height) != (width, height) || width <= 0 || height <= 0 || planes.Length != 3L * width * height)
+            throw new ArgumentException($"{planes.Length} values are not the prepared planes [3, {height}, {width}] of a reference picture (Flux2ReferencePrep.PrepareDeviceAsync)");
+        return new(width, height, Array.Empty<byte>()) { Planes = planes };
+    }
 }
 
 /// <summary>

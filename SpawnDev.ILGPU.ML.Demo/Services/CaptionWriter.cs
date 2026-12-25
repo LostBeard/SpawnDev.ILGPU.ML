@@ -13,8 +13,8 @@ public static class CaptionWriter
     public const string Label = Flux3CaptionWriter.Label, SizeText = Flux3CaptionWriter.SizeText;
     public const int CaptionTextIntervalMs = Flux3CaptionWriter.CaptionTextIntervalMs;
 
-    /// <inheritdoc cref="Flux3CaptionWriter.WriteAsync"/>
+    /// <summary>The caption for <paramref name="request"/>; the callbacks are those of <see cref="Flux3CaptionWriter"/>. <paramref name="cancel"/> stops it, the download included.</summary>
     public static Task<string> WriteAsync(global::ILGPU.Runtime.Accelerator accelerator, HubModelSource source, string request, int width, int height, Action<string> status,
-        Action<double>? progress = null, Action<string>? captionText = null)
-        => Flux3CaptionWriter.WriteAsync(accelerator, (repo, file, download) => source.OpenAsync(repo, file, download), request, width, height, status, progress, captionText);
+        Action<double>? progress = null, Action<string>? captionText = null, CancellationToken cancel = default)
+        => Flux3CaptionWriter.WriteAsync(accelerator, (repo, file, download) => source.OpenAsync(repo, file, download, cancel), request, width, height, status, progress, captionText, cancel);
 }
