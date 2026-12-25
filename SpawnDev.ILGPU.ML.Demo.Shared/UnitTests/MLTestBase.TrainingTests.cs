@@ -277,6 +277,30 @@ public abstract partial class MLTestBase
             throw new Exception($"Loss did not decrease: {firstLoss:F4} → {lastLoss:F4}");
     });
 
+    /// <summary>
+    /// A new model starts with random weights and a bias of zero. The bias was a fresh allocation nobody wrote: zero in the browser and usually on NVIDIA,
+    /// garbage on OpenCL with PoCL (2026-12-25: Draw to Learn classified 33 %, chance). The memory is dirtied first, so that a driver that hands it out again shows it.
+    /// </summary>
+    [TestMethod]
+    public async Task Training_NewModel_BiasIsZero() => await RunTest(async accelerator =>
+    {
+        const int I = 784, H = 64, C = 3;
+        var dirty = new[] { H, C, H, C, I * H, H * C }.Select(n => accelerator.Allocate1D(Enumerable.Repeat(1e30f, n).ToArray())).ToList();
+        await accelerator.SynchronizeAsync();
+        foreach (var d in dirty) d.Dispose();
+        using var model = new TrainableModel(accelerator);
+        model.AddLinear(I, H); model.AddReLU(); model.AddLinear(H, C);
+        model.Build(maxBatchSize: 4);
+        // an input of zeros: the first layer gives its bias, and only a bias of zero everywhere gives zeros at the end
+        var y = await model.PredictAsync(new float[4 * I], 4);
+        if (y.Any(v => v != 0f)) throw new Exception($"a new model answers zeros with {string.Join(" ", y.Take(C))}: its bias was never written");
+        var blob = await model.ExportWeightsAsync();
+        var floats = new float[model.ParameterCount]; Buffer.BlockCopy(blob, blob.Length - floats.Length * 4, floats, 0, floats.Length * 4);
+        int bias1 = I * H, bias2 = I * H + H + H * C;
+        if (floats.Skip(bias1).Take(H).Concat(floats.Skip(bias2).Take(C)).Any(v => v != 0f)) throw new Exception("the bias of a new model is not zero");
+        if (floats.Take(bias1).All(v => v == 0f)) throw new Exception("the weights of a new model are all zero");
+    });
+
     // ═══════════════════════════════════════════════════════════
     //  Draw to Learn (/train): the page's own code, on hand-drawn-like shapes
     // ═══════════════════════════════════════════════════════════

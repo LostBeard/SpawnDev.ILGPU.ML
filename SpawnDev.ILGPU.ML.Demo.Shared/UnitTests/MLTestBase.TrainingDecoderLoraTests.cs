@@ -28,15 +28,20 @@ public abstract partial class MLTestBase
         var adapters = await trainer.GetAdaptersAsync();
         foreach (var k in adapters.Keys.Where(k => k.EndsWith("lora_B.weight")).ToList())
             adapters[k] = adapters[k].Select(_ => (float)((rng.NextDouble() * 2 - 1) * 0.3)).ToArray();
-        await trainer.SetAdaptersAsync(adapters);
         var ids = Enumerable.Range(0, 20).Select(_ => rng.Next(0, trainer.VocabSize)).ToArray();
         var labels = ids.Select((_, t) => t < ids.Length - 1 ? ids[t + 1] : -100).ToArray();
+        await trainer.StepAsync(ids, labels, update: false);      // B is still zero: the base model
+        var baseWant = await trainer.GetLogitsAsync(ids.Length - 1);
+        await trainer.SetAdaptersAsync(adapters);
         await trainer.StepAsync(ids, labels, update: false);
         var want = await trainer.GetLogitsAsync(ids.Length - 1);
 
         using var dec = await GgufBatchDecoder.CreateAsync(accelerator, new MemoryStream(gguf), 64, 1, null);
         await dec.PrefillAsync(ids);
         var baseLogits = await dec.ReadLogitsAsync();
+        double baseDiff = baseLogits.Zip(baseWant, (a, b) => (double)Math.Abs(a - b)).Max();
+        if (!(baseDiff <= 5e-3 * Math.Max(1, baseWant.Max(Math.Abs))))      // first the model itself: otherwise a fault of the decoder reads as one of the adapters
+            throw new Exception($"{accelerator.AcceleratorType}: WITHOUT adapters the decoder differs from the training forward by {baseDiff:E2} (max |logit| {baseWant.Max(Math.Abs):F2})");
         using var lora = new LoraRuntime(accelerator, adapters, rank, alpha);
         dec.Lora = lora;
         await dec.PrefillAsync(ids);

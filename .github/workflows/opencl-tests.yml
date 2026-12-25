@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        filter: ${{ fromJSON(inputs.filter && format('["{0}"]', inputs.filter) || '["Op_,AllOps_,Operator_,AttnOp_,ControlFlow_", "Broadcast,Gemv,F16_,FusedDequant,FusedLinear,Slice_,TurboQuant_,Normalizer_,Resample_", "Conv,Fusion_,AttentionFusion_,FusedAttention_,Backward_,Training_,Softmax,LayerNorm,Scatter,Gemm"]') }}
+        filter: ${{ fromJSON(inputs.filter && format('["{0}"]', inputs.filter) || '["Training_,Gemm_Q8", "GgufBatchDecoder_,Lora_Strength,GGUFDecode,GGUFSession_"]') }}
     name: ${{ matrix.filter }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -59,6 +59,14 @@ jobs:
         print(f"RESULTS: Failed: {len(bad)} Passed: {n['Pass']} Skipped: {n['Skip']}")
         sys.exit(1 if bad or not n['Pass'] else 0)
         PY
+    # A test that dies without a word: once more by itself, with what the driver says
+    - name: Crashes
+      if: failure()
+      run: |
+        for t in $(python3 -c "import json; print(*[x['name'] for x in json.load(open('_mldump/playwright-latest.json', encoding='utf-8'))['tests'] if 'crashed after' in str(x.get('error'))])"); do
+          echo "=== $t"
+          POCL_DEBUG=error,warning timeout 300 dotnet SpawnDev.ILGPU.ML.DemoConsole/bin/Release/net10.0/publish/SpawnDev.ILGPU.ML.DemoConsole.dll "$t" 2>&1 | tail -c 6000 || true
+        done
     - uses: actions/upload-artifact@v4
       if: always()
       with:

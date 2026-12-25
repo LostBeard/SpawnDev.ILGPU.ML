@@ -15,7 +15,7 @@ namespace PlaywrightMultiTest
         string WWWRoot;
         string RequestPath;
         string Url;
-        string devcertPath;
+        readonly X509Certificate2 certificate;
         public StaticFileServer(string wwwroot, string url, string requestPath = "")
         {
             if (string.IsNullOrEmpty(wwwroot))
@@ -29,13 +29,13 @@ namespace PlaywrightMultiTest
             WWWRoot = Path.GetFullPath(wwwroot);
             RequestPath = requestPath;
             Url = url;
-            devcertPath = Path.GetFullPath("assets/testcert.pfx");
+            certificate = Certificate(Path.GetFullPath("assets/testcert.pfx"));     // here and not in StartAsync, whose errors nobody sees
         }
         /// <summary>
         /// The certificate of https://localhost. assets/testcert.pfx is not in the repository (*.pfx is ignored), so a fresh clone has none: it gets one made
         /// for this run. The browser contexts and the desktop tests accept any certificate of this server.
         /// </summary>
-        X509Certificate2 Certificate()
+        static X509Certificate2 Certificate(string devcertPath)
         {
             if (File.Exists(devcertPath)) return X509CertificateLoader.LoadPkcs12FromFile(devcertPath, "unittests");
             using var key = RSA.Create(2048);
@@ -56,7 +56,6 @@ namespace PlaywrightMultiTest
             {
                 var builder = WebApplication.CreateBuilder();
                 var port = new Uri(Url).Port;
-                var certificate = Certificate();
 
                 // This wipes out Console, Debug, and any other default providers
                 builder.Logging.ClearProviders();

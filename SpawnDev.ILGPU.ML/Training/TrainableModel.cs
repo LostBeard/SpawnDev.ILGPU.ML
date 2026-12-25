@@ -370,7 +370,7 @@ public class TrainableModel : IDisposable
             for (int i = 0; i < wData.Length; i++)
                 wData[i] = (float)(rng.NextDouble() * 2 - 1) * std;
             _weight = acc.Allocate1D(wData);
-            _bias = acc.Allocate1D<float>(_outF);
+            _bias = acc.Allocate1D(new float[_outF]);     // zeros, uploaded for the same reason: the first forward reads them
             _gradWeight = acc.Allocate1D<float>(_inF * _outF);
             _gradBias = acc.Allocate1D<float>(_outF);
             _output = acc.Allocate1D<float>(maxBatch * _outF);
