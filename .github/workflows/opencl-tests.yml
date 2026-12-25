@@ -1,19 +1,19 @@
 name: OpenCL tests
 
-# ML's OpenCL tests on GitHub's Linux machines, which have no GPU: PoCL runs the kernels on the processor. It is a second OpenCL driver beside
-# NVIDIA's, and it shows what that one hides: new buffers hold garbage, and copies run in the background. Times mean nothing here.
-# The tests run through PlaywrightMultiTest as everywhere; with only this lane it publishes no web app and starts no browser.
-# Start it by hand, or push to the branch tuvok/opencl-tests.
+# ML's OpenCL tests on GitHub's Linux machines, which have no GPU: the kernels run on the processor, with two drivers that are not NVIDIA's.
+#   pocl   new buffers hold garbage and copies run in the background: both stay hidden on NVIDIA (2026-12-25: a bias nobody had set to zero).
+#          POCL_WORK_GROUP_METHOD=cbs: PoCL's default way of handling barriers computes wrong results or crashes (decoder, Q8_0 GEMM); cbs and Intel's driver are right.
+#   intel  Intel's OpenCL driver for processors.
+# The tests run through PlaywrightMultiTest as everywhere; with only this lane it publishes no web app and starts no browser. Times mean nothing here, and
+# the groups leave out benchmarks that take over ten minutes on a processor. Start it by hand, or push to the branch tuvok/opencl-tests.
 on:
   workflow_dispatch:
     inputs:
       filter:
-        description: parts of test names, separated by commas (PMT_FILTER)
-        default: Op_,AllOps_,Broadcast
-        required: true
+        description: parts of test names, separated by commas (PMT_FILTER); empty = every group
+        default: ''
   push:
     branches: [tuvok/opencl-tests]
-    paths-ignore: [.github/workflows/opencl-diagnose.yml, .github/workflows/opencl-tests.yml]
 
 permissions:
   contents: read
@@ -23,8 +23,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        filter: ${{ fromJSON(inputs.filter && format('["{0}"]', inputs.filter) || '["Training_,Gemm_Q8", "GgufBatchDecoder_,Lora_Strength,GGUFDecode,GGUFSession_"]') }}
-    name: ${{ matrix.filter }}
+        driver: [pocl, intel]
+        filter: ${{ fromJSON(inputs.filter && format('["{0}"]', inputs.filter) || '["Op_,AllOps_,Operator_,AttnOp_,ControlFlow_,Trellis2_,GpuSimplify_,Remesh_,DeviceRemesh_,MeshRepair_,DeviceAtlas_", "Broadcast,Gemv,F16_,FusedDequant,FusedLinear,Slice_,TurboQuant_,Normalizer_,Resample_,Recurrent_,KeptStates_,ShortConv", "Conv1,Conv2,ConvT,ConvA,ConvB,ConvI,DepthwiseConv,DeformConv,Fusion_,Backward_,Training_,Softmax,LayerNorm,Scatter,Gemm_,FusedAttention_Split", "GgufBatchDecoder_,GGUFDecode,GGUFSession_,Lora_Strength,SpeculativeGenerator_,ImagePreprocess,Postprocess_,Sampler_,Reference_"]') }}
+    name: ${{ matrix.driver }} ${{ matrix.filter }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     defaults: { run: { shell: bash } }
@@ -36,16 +37,23 @@ jobs:
     - run: |
         echo '{"sdk":{"version":"10.0.100","rollForward":"latestFeature"}}' > global.json
         dotnet --version
-    - run: |
+    - name: OpenCL driver
+      run: |
+        if [ "${{ matrix.driver }}" = intel ]; then
+          curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB | gpg --dearmor | sudo tee /usr/share/keyrings/oneapi.gpg > /dev/null
+          echo "deb [signed-by=/usr/share/keyrings/oneapi.gpg] https://apt.repos.intel.com/oneapi all main" | sudo tee /etc/apt/sources.list.d/oneAPI.list > /dev/null
+          package=intel-oneapi-runtime-opencl
+        else package=pocl-opencl-icd; fi
         sudo apt-get update -q > /dev/null
-        sudo apt-get install -y -q pocl-opencl-icd ocl-icd-opencl-dev clinfo > /dev/null
-        clinfo | grep "Device Name\|Device Version" | head -2
+        sudo apt-get install -y -q $package ocl-icd-opencl-dev clinfo > /dev/null
+        clinfo | grep "Device Name\|Device Version\|Driver Version" | head -3
     # PlaywrightMultiTest reads from the app's last build which lanes are the browser's
     - run: dotnet build SpawnDev.ILGPU.ML.Demo -c Release --nologo -v q -clp:ErrorsOnly
     - name: Tests
       env:
         PMT_LANES: OpenCLTests
         PMT_FILTER: ${{ matrix.filter }}
+        POCL_WORK_GROUP_METHOD: cbs
       run: dotnet test PlaywrightMultiTest/PlaywrightMultiTest.csproj -c Release --nologo 2>&1 | tee pmt.log | grep -vE "^\s*(Passed|Skipped) "
     - name: Results
       if: always()
@@ -58,16 +66,8 @@ jobs:
         bad = [x for x in t if x['result'] not in n]
         for x in bad: print(f"{x['name']}: {x['result']}, {x.get('durationMs')} ms\n    {str(x.get('error'))[:700]}")
         print(f"RESULTS: Failed: {len(bad)} Passed: {n['Pass']} Skipped: {n['Skip']}")
-        sys.exit(1 if bad or not n['Pass'] else 0)
+        sys.exit(1 if bad or not n['Pass'] else 0)     # without a device every test is skipped: that is no success
         PY
-    # A test that dies without a word: once more by itself, with what the driver says
-    - name: Crashes
-      if: failure()
-      run: |
-        for t in $(python3 -c "import json; print(*[x['name'] for x in json.load(open('_mldump/playwright-latest.json', encoding='utf-8'))['tests'] if 'crashed after' in str(x.get('error'))])"); do
-          echo "=== $t"
-          POCL_DEBUG=error,warning timeout 300 dotnet SpawnDev.ILGPU.ML.DemoConsole/bin/Release/net10.0/publish/SpawnDev.ILGPU.ML.DemoConsole.dll "$t" 2>&1 | tail -c 6000 || true
-        done
     - uses: actions/upload-artifact@v4
       if: always()
       with:
