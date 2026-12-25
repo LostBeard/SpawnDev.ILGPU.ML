@@ -45,7 +45,7 @@
 
 	<ItemGroup>
 		<PackageReference Include="SpawnDev.SpawnJS" Version="3.0.22" />
-		<PackageReference Include="SpawnDev.ILGPU" Version="5.4.96" />
+		<PackageReference Include="SpawnDev.ILGPU" Version="5.4.97" />
 	</ItemGroup>
 
 	<ItemGroup>
@@ -58,8 +58,6 @@
 	<ItemGroup>
 		<EmbeddedResource Include="Data\imagenet_classes.txt" />
 		<EmbeddedResource Include="Data\experts-*.u8" LogicalName="%(Filename)%(Extension)" />
-		<!-- StoppableReplay.cs, until SpawnDev.ILGPU 5.4.97 has it -->
-		<EmbeddedResource Include="..\tools\browser-probes\stoppable_plan.js" LogicalName="stoppable_plan.js" />
 	</ItemGroup>
 
   <ItemGroup>

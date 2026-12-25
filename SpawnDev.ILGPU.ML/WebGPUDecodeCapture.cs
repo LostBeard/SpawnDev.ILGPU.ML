@@ -181,7 +181,7 @@ public sealed class WebGPUDecodeCapture : IDisposable
     private static async Task<WebGPUDecodeCapture?> CaptureAsync(InferenceSession session, WebGPUAccelerator webGpu, float tokenId, GpuArgMax? argmax)
     {
         Accelerator acc = webGpu;
-        // A mixture of experts whose choice stays on the device: nothing in the step depends on what the host reads, and a missing expert stops it (StoppableReplay).
+        // A mixture of experts whose choice stays on the device: nothing in the step depends on what the host reads, and a missing expert stops it (WebGPUStoppablePlan).
         var routing = session.Routing; var routers = new List<int>(); if (routing != null) routing.Ahead = true;
         // 🔴 Data-dependent dispatch (MoE routing, Qwen4's PLE hash). The P0 / P0+1 diff below cannot see it: both probes run the SAME token, so the routing either
         // matches (the plan then keeps this token's experts for every later token) or differs (and is fitted as if it were linear in the cursor).
@@ -446,8 +446,7 @@ public sealed class WebGPUDecodeCapture : IDisposable
             cap._stepOutputs = stepOut;
             if (routing != null && session.Experts != null)      // with every expert on the device no step ever stops: the plan runs as it is
             {
-                var (step, at) = RawOf((IContiguousArrayView)routing.Step.BaseView);
-                var twins = System.Diagnostics.Stopwatch.StartNew(); cap._stopping = await StoppableReplay.MakeAsync(webGpu, planA, step, at, routers.ToArray()); cap.MadeInMs = (0, twins.Elapsed.TotalMilliseconds); cap._routers = routers.ToArray(); cap._routing = routing;
+                var twins = System.Diagnostics.Stopwatch.StartNew(); cap._stopping = await planA.MakeStoppableAsync(routing.Step.Cast<uint, int>().BaseView, routers.ToArray()); cap.MadeInMs = (0, twins.Elapsed.TotalMilliseconds); cap._routers = routers.ToArray(); cap._routing = routing;
             }
             cap._rotaryShift = session.RotaryShift(p0);
             cap._arena = arena;
@@ -511,7 +510,7 @@ public sealed class WebGPUDecodeCapture : IDisposable
     /// <summary>ms of the last replay's GPU wait.</summary>
     public double LastSyncMs { get; private set; }
 
-    private StoppableReplay? _stopping; private ExpertRouting? _routing; private int[] _routers = System.Array.Empty<int>();
+    private WebGPUStoppablePlan? _stopping; private ExpertRouting? _routing; private int[] _routers = System.Array.Empty<int>();
     /// <summary>How long making this recording took, and how much of it the stoppable twins' programs (diagnostics).</summary>
     public (double All, double Twins) MadeInMs { get; private set; }
     /// <summary>How often replayed steps stopped for a missing expert, and how many steps were replayed.</summary>

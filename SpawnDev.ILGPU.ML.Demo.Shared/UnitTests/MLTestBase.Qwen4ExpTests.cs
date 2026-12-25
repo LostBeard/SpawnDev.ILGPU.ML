@@ -165,7 +165,7 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 300000)]
     public async Task Qwen4Exp_RecordedSteps_MatchTheOrdinaryRun() => await RunTest(async accelerator =>
     {
-        if (accelerator is not SpawnDev.ILGPU.WebGPU.WebGPUAccelerator web) throw new UnsupportedTestException("WebGPU"); await StoppableReplay.PrepareAsync(web); using var _simt = PinSimtGemm(); const int Prompt = 5, Answered = 26, Turns = 6, Next = 12, Answer = 3, T = Answered + Turns * (Next + Answer), vocab = 512;
+        if (accelerator is not SpawnDev.ILGPU.WebGPU.WebGPUAccelerator web) throw new UnsupportedTestException("WebGPU"); await web.EnableStoppablePlansAsync(); using var _simt = PinSimtGemm(); const int Prompt = 5, Answered = 26, Turns = 6, Next = 12, Answer = 3, T = Answered + Turns * (Next + Answer), vocab = 512;
         // make_synthetic_gguf.py --wide: 256 values wide and every expert Q4_K, as the kernels need it that run a token's experts in one launch
         var bytes = await GetHttpClient()!.GetByteArrayAsync("test-models/qwen4exp-wide.gguf"); var rng = new Random(12); var tokens = Enumerable.Range(0, T).Select(_ => (float)rng.Next(8, vocab)).ToArray(); long slot = 0; bool? enabled = Kernels.ExpertRouting.Enabled;
         async Task<(List<float[]> Logits, long Stops, long Replayed, int Plans)> Decode(bool recorded, int? slots)
@@ -229,7 +229,7 @@ public abstract partial class MLTestBase
         // the router and the recorded step need the wide model; the slow lanes take the small one, where the host chooses
         var web = accelerator as SpawnDev.ILGPU.WebGPU.WebGPUAccelerator; bool wide = accelerator.AcceleratorType is AcceleratorType.WebGPU or AcceleratorType.Cuda or AcceleratorType.OpenCL; int slots = wide ? 8 : 3;
         var bytes = await GetHttpClient()!.GetByteArrayAsync($"test-models/qwen4exp-{(wide ? "wide" : "tiny")}.gguf"); var rng = new Random(29); var tokens = Enumerable.Range(0, T).Select(_ => (float)rng.Next(8, vocab)).ToArray();
-        if (web != null) await StoppableReplay.PrepareAsync(web);
+        if (web != null) await web.EnableStoppablePlansAsync();
         // 7: the context before it is short enough for the router; from 12 tokens on the wide model's sparse attention chooses, and the step is recorded anew; 14: right after another failure
         int[] failing = { 7, 13, 14, 22 }; bool? enabled = Kernels.ExpertRouting.Enabled; long slot; int replayed = 0;
         using (var memory = new MemoryStream(bytes)) using (var probe = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, memory, expertCacheBytes: 1 << 28)) { await accelerator.SynchronizeAsync(); slot = probe.Experts!.SlotBytes; }

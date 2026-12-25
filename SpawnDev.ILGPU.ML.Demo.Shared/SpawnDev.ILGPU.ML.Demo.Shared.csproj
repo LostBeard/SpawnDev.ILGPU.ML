@@ -27,8 +27,7 @@
     <ProjectReference Include="..\SpawnDev.Phonemizer\SpawnDev.Phonemizer.csproj" />
   </ItemGroup>
   <ItemGroup>
-    <!-- until SpawnDev.ILGPU has it: the replay that stops on the card (WebGPUDecodeCapture_StopsAndGoesOn_MatchesRunning) -->
-    <EmbeddedResource Include="..\tools\browser-probes\stoppable_plan.js" LogicalName="stoppable_plan.js" />
+    <!-- WebGPUDecodeCapture_StopsAndGoesOn_MatchesRunning -->
     <EmbeddedResource Include="UnitTests\stopping_replays.js" LogicalName="stopping_replays.js" />
   </ItemGroup>
 </Project>

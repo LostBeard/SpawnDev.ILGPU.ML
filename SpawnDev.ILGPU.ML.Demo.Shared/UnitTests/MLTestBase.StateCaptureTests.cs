@@ -50,7 +50,7 @@ public abstract partial class MLTestBase
 
     /// <summary>The logits of a model with state after a prompt, after each token of an answer, after the next prompt (several tokens at once) and after each token of the next answer. After every step the state has to describe the
     /// session's cursor, or the next turn of a chat could not go on from it.</summary>
-    private static async Task<float[][]> StatefulDecode(Accelerator accelerator, byte[] gguf, int vocab, int[] tokens, int prompt, int answered, int next, StepsBy by)
+    private static async Task<float[][]> StatefulDecode(Accelerator accelerator, byte[] gguf, int vocab, int[] tokens, int prompt, int answered, int next, StepsBy by, Func<Task>? beforeReplay = null)
     {
         using var session = InferenceSession.CreateFromGGUF(accelerator, gguf); var (heads, dims) = GGUFGraphBuilder.GetKvCacheGeometry(GGUFParser.Parse(gguf));
         using var kv = new GGUFDecodeKVCache(accelerator, heads, dims, maxSeqLen: tokens.Length, precision: KVCachePrecision.F32); session.EnableGGUFDecode(kv); WebGPUDecodeCapture? plan = null; bool failed = false;
@@ -73,7 +73,7 @@ public abstract partial class MLTestBase
                 }
                 if (by != StepsBy.Replaying) await Run(p, p + 1);
                 else if (plan == null) { plan = await WebGPUDecodeCapture.TryCaptureAsync(session, tokens[p]) ?? throw new Exception("the capture was refused"); logits.Add(await Last(plan.StepOutputs)); }
-                else logits.Add((float[])(await plan.PatchAndReadLogitsAsync(tokens[p], p)).Clone());
+                else { if (beforeReplay != null) await beforeReplay(); logits.Add((float[])(await plan.PatchAndReadLogitsAsync(tokens[p], p)).Clone()); }
                 int state = session.RecurrentState?.StatePos ?? session.ConvStateCache!.StatePos;
                 if (session.DecodePastLen != p + 1 || state != p + 1) throw new Exception($"after token {p} the cursor is {session.DecodePastLen} and the state is at {state} ({by})");
             }
@@ -115,26 +115,25 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
-    /// A recorded step that stops on the card and goes on where it stopped, with the kernels of real models (tools/browser-probes/stoppable_plan.js; Qwen4 needs it: a block whose experts are not all on the card stops the step). Every
-    /// replay stops at about a third of many places chosen at random, and two turns of a chat have the logits of a session that runs every step. WebGPU.
+    /// A recorded step that stops on the card and goes on where it stopped, with the kernels of real models (WebGPUStoppablePlan of SpawnDev.ILGPU; Qwen4 needs it: a block whose experts are not all on the card stops the step). Every
+    /// replay but the first of each plan stops at about a third of many places chosen at random, and two turns of a chat have the logits of a session that runs every step. WebGPU.
     /// </summary>
     [TestMethod(Timeout = 300000)]
     public async Task WebGPUDecodeCapture_StopsAndGoesOn_MatchesRunning() => await RunTest(async accelerator =>
     {
         if (accelerator is not SpawnDev.ILGPU.WebGPU.WebGPUAccelerator webGpu) throw new UnsupportedTestException("WebGPU");
         const int embd = 256, vocab = 32, ffn = 320, total = 40, prompt = 7, answered = 22, next = 5; var rng = new Random(5); var tokens = Enumerable.Range(0, total).Select(_ => rng.Next(vocab)).ToArray(); var js = SpawnJSRuntime.Instance; var wrong = new List<string>();
-        await SpawnDev.ILGPU.WebGPU.WebGPUDispatchPlan.LoadHelperAsync();
-        foreach (var script in new[] { "stoppable_plan.js", "stopping_replays.js" })
+        await webGpu.EnableStoppablePlansAsync();
+        using (var s = typeof(MLTestBase).Assembly.GetManifestResourceStream("stopping_replays.js") ?? throw new Exception("stopping_replays.js is not embedded"))
         {
-            using var s = typeof(MLTestBase).Assembly.GetManifestResourceStream(script) ?? throw new Exception($"{script} is not embedded"); using var ms = new MemoryStream(); s.CopyTo(ms);
-            using var module = await js.Import("data:text/javascript;base64," + Convert.ToBase64String(ms.ToArray()));
+            using var ms = new MemoryStream(); s.CopyTo(ms); using var module = await js.Import("data:text/javascript;base64," + Convert.ToBase64String(ms.ToArray()));
         }
         foreach (var (name, gguf) in new[] { ("qwen35", BuildTinyQwen35GGUF(embd, vocab, ffn, 64, new Random(21))), ("lfm2", BuildTinyLfm2GGUF(embd, vocab, ffn, 64, 3, new Random(11))) })
         {
             js.Call<SpawnDev.SpawnJS.JSObjects.GPUDevice, int, int, int>("ilgpuStoppingReplays.start", webGpu.NativeAccelerator.NativeDevice!, 77, 3); string stats = "";
             try
             {
-                var got = await StatefulDecode(accelerator, gguf, vocab, tokens, prompt, answered, next, StepsBy.Replaying); stats = js.Call<string>("ilgpuStoppingReplays.stop");
+                var got = await StatefulDecode(accelerator, gguf, vocab, tokens, prompt, answered, next, StepsBy.Replaying, async () => await js.CallAsync<int>("ilgpuStoppingReplays.ready")); stats = js.Call<string>("ilgpuStoppingReplays.stop");
                 var running = await StatefulDecode(accelerator, gguf, vocab, tokens, prompt, answered, next, StepsBy.Running); float size = running.Max(l => l.Max(MathF.Abs)), worst = got.Zip(running).Max(p => Far(p.Second, p.First));
                 Console.WriteLine($"[StateCapture] {name}, stopping: largest difference to running every step {worst:G3}, largest logit {size:G3}; {stats}");
                 if (got.Length != running.Length || !(worst <= 1e-4f * size)) wrong.Add($"{name}: {worst:G3} from running every step (largest logit {size:G3}); {stats}");
