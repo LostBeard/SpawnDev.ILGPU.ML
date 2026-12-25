@@ -21,6 +21,7 @@ async def main():
         await page.select_option('.bs-select', 'Wasm'); await asyncio.sleep(1)
         print(name, 'backend', await page.evaluate("document.querySelector('.bs-select').value"), flush=True)
         for run in (1, 2):
+            await page.evaluate("() => { const e=document.querySelector('.textgen-textarea'); e.value='Once upon a time'; e.dispatchEvent(new Event('change',{bubbles:true})) }")
             await page.wait_for_function("() => { const b=document.querySelector('button.run-btn'); return b && !b.disabled }", timeout=120000)
             before = await page.evaluate("(document.querySelector('.output-stats')||{}).innerText||''")
             await page.click('button.run-btn'); t0 = time.time(); grew = []; last = -1
