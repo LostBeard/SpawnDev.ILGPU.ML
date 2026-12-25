@@ -84,6 +84,10 @@ public abstract partial class MLTestBase
     [TestMethod]
     public Task ControlFlow_PlacesInAList_ComputedByTheRun() => ControlFlowBodies("places_in_a_list");
 
+    /// <summary>An optional value out of a branch: it is as large as the branch that ran made it, not as the first one.</summary>
+    [TestMethod]
+    public Task ControlFlow_OptionalFromABranch() => ControlFlowBodies("an_optional_from_a_branch");
+
     /// <summary>A loop hands its buffers back: once warm, a run of the same shapes allocates nothing on the device.</summary>
     [TestMethod(Timeout = 180000)]
     public async Task ControlFlow_LoopAndScan_AllocateNothingOnceWarm() => await RunTest(async accelerator =>

@@ -85,4 +85,9 @@ case('integers_in_a_computed_branch', [n('Not', 'flag', 'other'), n('If', 'other
 case('places_in_a_list', [n('ReduceMax', 'picks', 'most', keepdims=0), n('Cast', 'most', 'k', to=I), n('Neg', 'x', 'nx'), n('Mul', 'x x', 'xx'), n('SequenceConstruct', 'x nx xx', 'list'), n('SequenceAt', 'list k', 'at'),
      n('SequenceErase', 'list k', 'fewer'), n('SequenceInsert', 'fewer picks k', 'other'), n('ConcatFromSequence', 'other', 'all', axis=0)], [v('x', F, [2, 3]), v('picks', F, [2, 3])], [v('at', F, [2, 3]), v('all', F, [6, 3])],
      [dict(x=f(2, 3), picks=np.float32([[-1, k, 0], [0, -3, k - 1]])) for k in (1, 0, 2)])
+# what an optional holds comes out of either branch, and only one of them has the shape the compiler sees first
+kept = lambda name, node: body([node, n('Optional', 'v', name)], [], [h.make_value_info(name, h.make_optional_type_proto(h.make_tensor_type_proto(F, [None, 3])))], name + '_branch')
+case('an_optional_from_a_branch', [n('Not', 'flag', 'other'), n('If', 'other', 'maybe', then_branch=kept('some', n('Gather', 'x two', 'v', axis=0)), else_branch=kept('all', n('Neg', 'x', 'v'))),
+     n('OptionalHasElement', 'maybe', 'has'), n('OptionalGetElement', 'maybe', 'held'), n('Abs', 'held', 'y')], [v('x', F, [4, 3]), v('flag', B, [])], [v('held', F, [None, 3]), v('y', F, [None, 3])],
+     [dict(x=f(4, 3), flag=np.array(b)) for b in (False, True, False)], [('two', i64([2, 0]))])
 json.dump(cases, open(sys.argv[1], 'w', newline='\n')); print(len(cases), 'models')

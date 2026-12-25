@@ -459,7 +459,8 @@ public class SequenceAtOperator(OperatorRegistry reg) : IOnnxOperator
         {
             // Copy into the executor-allocated output FIRST — SetHostOutput must not retarget
             // Outputs[0] to the sequence element (that made CopyFrom a no-op alias).
-            int c = Math.Min(item.Tensor.ElementCount, ctx.Outputs[0].ElementCount);
+            // Which element it is, and so its shape, only the run knows: until 12-25 the values were cut to the predicted size.
+            OutputShape.Set(ctx, 0, item.Tensor.Shape); int c = item.Tensor.ElementCount;
             if (c > 0)
                 ctx.Outputs[0].Data.SubView(0, c).CopyFrom(item.Tensor.Data.SubView(0, c));
             ctx.HostValues[ctx.OutputNames.Length > 0 ? ctx.OutputNames[0] : "__host_out_0"] =
@@ -698,7 +699,7 @@ public class OptionalGetElementOperator(OperatorRegistry reg) : IOnnxOperator
         var inner = opt.Kind == OnnxValueKind.Optional ? opt.OptionalValue! : opt;
         if (inner.Kind == OnnxValueKind.Tensor && inner.Tensor != null && ctx.Outputs.Length > 0)
         {
-            int c = Math.Min(inner.Tensor.ElementCount, ctx.Outputs[0].ElementCount);
+            OutputShape.Set(ctx, 0, inner.Tensor.Shape); int c = inner.Tensor.ElementCount;      // a branch may have given a tensor of another shape than predicted
             if (c > 0)
                 ctx.Outputs[0].Data.SubView(0, c).CopyFrom(inner.Tensor.Data.SubView(0, c));
             ctx.HostValues[ctx.OutputNames.Length > 0 ? ctx.OutputNames[0] : "__host_out_0"] =
@@ -1763,13 +1764,10 @@ public class IfOperator(OperatorRegistry reg) : IOnnxOperator
             }
         }
 
-        // Fallback: pass through first input
-        if (ctx.Inputs.Length > 0 && ctx.Outputs.Length > 0)
-        {
-            int c = Math.Min(ctx.Inputs[0].ElementCount, ctx.Outputs[0].ElementCount);
-            if (c > 0) reg.ElementWise.Scale(ctx.Inputs[0].Data.SubView(0, c), ctx.Outputs[0].Data.SubView(0, c), c, 1f);
-        }
+        throw NoBranch(branchKey);
     }
+
+    private static InvalidOperationException NoBranch(string key) => new($"If has no {key} to run.");
 
     /// <summary>Browser-safe async If: runs the selected branch through the async subgraph runner.</summary>
     /// <remarks>
@@ -1814,11 +1812,7 @@ public class IfOperator(OperatorRegistry reg) : IOnnxOperator
             }
         }
 
-        if (ctx.Inputs.Length > 0 && ctx.Outputs.Length > 0)
-        {
-            int c = Math.Min(ctx.Inputs[0].ElementCount, ctx.Outputs[0].ElementCount);
-            if (c > 0) reg.ElementWise.Scale(ctx.Inputs[0].Data.SubView(0, c), ctx.Outputs[0].Data.SubView(0, c), c, 1f);
-        }
+        throw NoBranch(branchKey);
     }
 }
 
