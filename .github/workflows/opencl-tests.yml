@@ -13,6 +13,7 @@ on:
         required: true
   push:
     branches: [tuvok/opencl-tests]
+    paths-ignore: [.github/workflows/opencl-diagnose.yml, .github/workflows/opencl-tests.yml]
 
 permissions:
   contents: read

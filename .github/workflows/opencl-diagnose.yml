@@ -1,0 +1,61 @@
+name: OpenCL diagnosis (temporary)
+
+# Which implementation of OpenCL gives which result: PoCL in its modes, Intel's driver for processors, and Oclgrind, which names races and memory nobody wrote.
+on:
+  push:
+    branches: [tuvok/opencl-tests]
+    paths: [.github/workflows/opencl-diagnose.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults: { run: { shell: bash } }
+    env:
+      TESTS: GgufBatchDecoder_RewindAndVerify_MatchStepByStep Training_DecoderLora_MatchesTrainingForward Gemm_Q8_0G_MatchesOracle_AllRoutes GgufBatchDecoder_DeviceDraws_MatchHostSampler
+      EXE: SpawnDev.ILGPU.ML.DemoConsole/bin/Release/net10.0/SpawnDev.ILGPU.ML.DemoConsole.dll
+      TEST_SERVER_URL: http://localhost:8123/
+    steps:
+    - uses: actions/checkout@v5
+    - uses: actions/setup-dotnet@v5
+      with: { dotnet-version: 10.0.x }
+    - run: |
+        echo '{"sdk":{"version":"10.0.100","rollForward":"latestFeature"}}' > global.json
+        curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB | gpg --dearmor | sudo tee /usr/share/keyrings/oneapi.gpg > /dev/null
+        echo "deb [signed-by=/usr/share/keyrings/oneapi.gpg] https://apt.repos.intel.com/oneapi all main" | sudo tee /etc/apt/sources.list.d/oneAPI.list > /dev/null
+        sudo apt-get update -q > /dev/null
+        sudo apt-get install -y -q pocl-opencl-icd ocl-icd-opencl-dev clinfo oclgrind > /dev/null
+        sudo apt-get install -y -q intel-oneapi-runtime-opencl > /dev/null || sudo apt-get install -y -q intel-oneapi-compiler-dpcpp-cpp-runtime > /dev/null || echo "no Intel runtime"
+        ls -l /etc/OpenCL/vendors; head -n 3 /etc/OpenCL/vendors/*
+        clinfo -l
+        dotnet build SpawnDev.ILGPU.ML.DemoConsole -c Release --nologo -v q -clp:ErrorsOnly
+    - name: Every implementation
+      run: |
+        python3 -m http.server 8123 --directory SpawnDev.ILGPU.ML.Demo/wwwroot > /dev/null 2>&1 &
+        sleep 1
+        try() { # name, seconds, command...
+          local name=$1 limit=$2; shift 2
+          for t in $TESTS; do
+            local out; out=$(timeout $limit "$@" dotnet $EXE OpenCLTests.$t 2>&1); local code=$?
+            echo "[$name] $t: exit $code; $(echo "$out" | grep '^TEST: ' | tail -1 | python3 -c "import sys,json; l=sys.stdin.read(); d=json.loads(l[6:]) if l.strip() else {}; print(d.get('ResultText'), str(d.get('Error') or '')[:420].replace(chr(10),' '))")"
+          done
+        }
+        POCL=$(ls /etc/OpenCL/vendors/pocl*.icd | head -1); INTEL=$(ls /etc/OpenCL/vendors/*ntel*.icd 2>/dev/null | head -1)
+        for m in auto loops repl cbs; do try "pocl $m" 240 env OCL_ICD_VENDORS=$POCL POCL_WORK_GROUP_METHOD=$m POCL_CACHE_DIR=/tmp/pocl-$m; done
+        try "pocl, no vectorizer" 240 env OCL_ICD_VENDORS=$POCL POCL_VECTORIZER_FORCE_VECTOR_WIDTH=1 POCL_CACHE_DIR=/tmp/pocl-novec
+        [ -n "$INTEL" ] && try "intel" 240 env OCL_ICD_VENDORS=$INTEL
+        true
+    - name: Oclgrind
+      if: always()
+      run: |
+        python3 -m http.server 8124 --directory SpawnDev.ILGPU.ML.Demo/wwwroot > /dev/null 2>&1 &
+        sleep 1; export TEST_SERVER_URL=http://localhost:8124/
+        for t in GgufBatchDecoder_RewindAndVerify_MatchStepByStep Gemm_Q8_0G_MatchesOracle_AllRoutes; do
+          echo "=== $t"
+          timeout 900 oclgrind --data-races --uninitialized --max-errors 40 --log /tmp/grind.txt dotnet $EXE OpenCLTests.$t > /tmp/out.txt 2>&1; echo "exit $?"
+          grep '^TEST: ' /tmp/out.txt | cut -c1-600; tail -c 1500 /tmp/out.txt | grep -v '^TEST: ' | tail -5
+          grep -v "^$" /tmp/grind.txt | head -80 | cut -c1-220
+        done
