@@ -23,6 +23,11 @@ internal static class WebKitDevices
 
     /// <summary>The device memory a model can have on <paramref name="device"/> at most; null where that is not known, or a page finds out (<see cref="DeviceRoom"/>).</summary>
     internal static long? Most(WebKitDevice device) => device switch { WebKitDevice.Phone or WebKitDevice.SmallTablet => SmallMost, WebKitDevice.Tablet => TabletMost, _ => null };
+    /// <summary>
+    /// What may be planned with on <paramref name="device"/>, for a pool that can be smaller as well: 15% below the least that was measured for its kind (iPhone 17 1,152 MB, iPad 10th generation 1,920; the large iPads:
+    /// <see cref="TabletMost"/>), because a page is not told which iPhone it runs on. Less than <see cref="Most"/>, which turns a model away and must not do that where one iPhone could run it. Null on a Mac: <see cref="DeviceRoom.WebKitMost"/>.
+    /// </summary>
+    internal static long? Safe(WebKitDevice device) => device switch { WebKitDevice.Phone => 980L << 20, WebKitDevice.SmallTablet => 1630L << 20, WebKitDevice.Tablet => TabletMost, _ => null };
     /// <summary>An iPad whose largest buffer is smaller than this is a small one.</summary>
     internal const long TabletBuffer = 1024L << 20;
 

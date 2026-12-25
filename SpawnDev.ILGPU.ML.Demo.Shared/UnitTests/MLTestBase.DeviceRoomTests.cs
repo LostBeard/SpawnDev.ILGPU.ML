@@ -192,12 +192,22 @@ public abstract partial class MLTestBase
             }
             await accelerator.SynchronizeAsync();
 
+            // an iPhone and an iPad give less than a Mac, and a model below the size that is worth measuring is compared there too; one with nothing that could stay out of the device never is
+            DeviceRoom.WebKitMost = most; DeviceRoom.Least = least;
+            foreach (var (device, mb) in new[] { (WebKitDevice.Phone, 980L), (WebKitDevice.SmallTablet, 1630L), (WebKitDevice.Tablet, 2920L), (WebKitDevice.Mac, 5504L), (WebKitDevice.None, 5504L) })
+            {
+                WebKitDevices.Instead = device; accelerator.DeviceMemoryBudgetBytes = null; long there = (mb << 20) - accelerator.AllocatedDeviceBytes; var over = await DeviceRoom.LimitAsync(accelerator, there + 1);
+                if (asked != -1 || over != new DeviceRoom.Found(there, true, 0, 0) || accelerator.DeviceMemoryBudgetBytes != mb << 20) throw new Exception($"{device}: found {over}, the budget {accelerator.DeviceMemoryBudgetBytes}, not {mb} MB");
+                accelerator.DeviceMemoryBudgetBytes = null; if (await DeviceRoom.LimitAsync(accelerator, 0) != null || accelerator.DeviceMemoryBudgetBytes != null) throw new Exception($"{device}: a model without experts was given a budget");
+            }
+            WebKitDevices.Instead = null; DeviceRoom.Least = 1;
+
             // the page holds more than that already; and in another browser all of it is asked for
             accelerator.DeviceMemoryBudgetBytes = null; DeviceRoom.WebKitMost = 1; var none = await DeviceRoom.LimitAsync(accelerator, 1L << 30);
             if (asked != -1 || none is not { Bytes: 0, Full: true }) throw new Exception($"no room left in WebKit: asked for {asked}, found {none}");
             accelerator.DeviceMemoryBudgetBytes = null; DeviceRoom.WebKit = false; var all = await DeviceRoom.LimitAsync(accelerator, 1L << 30);
             if (asked != 1L << 30 || all is not { Full: false } || accelerator.DeviceMemoryBudgetBytes != null) throw new Exception($"another browser: asked for {asked}, found {all}, the budget {accelerator.DeviceMemoryBudgetBytes}");
         }
-        finally { DeviceRoom.Instead = null; DeviceRoom.Least = least; DeviceRoom.WebKitMost = most; DeviceRoom.WebKit = webKit; accelerator.DeviceMemoryBudgetBytes = budget; }
+        finally { DeviceRoom.Instead = null; WebKitDevices.Instead = null; DeviceRoom.Least = least; DeviceRoom.WebKitMost = most; DeviceRoom.WebKit = webKit; accelerator.DeviceMemoryBudgetBytes = budget; }
     });
 }
