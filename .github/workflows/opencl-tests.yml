@@ -59,7 +59,7 @@ jobs:
       if: always()
       env:
         DRIVER: ${{ matrix.driver }}
-        POCL_WRONG: GgufBatchDecoder_DeviceDraws_MatchHostSampler GgufBatchDecoder_MinPAndPresence_MatchHostSampler GgufBatchDecoder_RewindAndVerify_MatchStepByStep Lora_Strength_ScalesTheDeltaOnBothEngines Training_DecoderLora_MatchesTrainingForward Training_GeneratorLora_BothEnginesAgree Gemm_Q8_0G_MatchesOracle_AllRoutes
+        POCL_WRONG: GgufBatchDecoder_DeviceDraws_MatchHostSampler GgufBatchDecoder_MinPAndPresence_MatchHostSampler GgufBatchDecoder_RewindAndVerify_MatchStepByStep Lora_Strength_ScalesTheDeltaOnBothEngines SpeculativeGenerator_Greedy_EqualsTheTargetsGreedy Training_DecoderLora_MatchesTrainingForward Training_GeneratorLora_BothEnginesAgree Gemm_Q8_0G_MatchesOracle_AllRoutes
       run: |
         python3 - <<'PY'
         import json, os, sys

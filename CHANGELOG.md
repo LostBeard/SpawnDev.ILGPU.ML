@@ -97,6 +97,11 @@ Needs SpawnDev.ILGPU 5.4.96 (local arrays of more than 32 elements).
 
 **Tests**: comparisons fail on NaN and on short outputs. The xUnit project is gone; what only it covered runs on every backend with the other tests.
 
+**Training on drivers that do not clear new memory**
+
+- **A new `TrainableModel` starts with a bias of zero on every driver.** Its buffer was allocated and never written, and the first forward pass read it. NVIDIA hands out cleared memory, so nothing showed there; on PoCL, an OpenCL driver
+  for processors, the network started with garbage and did not learn. ML's OpenCL tests now also run on GitHub's machines, which have no GPU, with PoCL and with Intel's OpenCL driver for processors (`.github/workflows/opencl-tests.yml`).
+
 ## 5.8.85
 
 5.8.84 with safe readers for model files, 3D models, recordings and motion clips. Nothing else changed.
