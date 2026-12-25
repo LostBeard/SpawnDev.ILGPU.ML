@@ -100,12 +100,12 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     public bool SupportsShapeRecompile => _recompileGraph != null;
 
     /// <summary>Model input names and shapes.</summary>
-    public string[] InputNames => _compiled.InputNames;
-    public Dictionary<string, int[]> InputShapes => _compiled.InputShapes;
+    public string[] InputNames => _shownInputs ?? _compiled.InputNames;
+    public Dictionary<string, int[]> InputShapes => _shownInputShapes ?? _compiled.InputShapes;
 
     /// <summary>Model output names and shapes.</summary>
-    public string[] OutputNames => _compiled.OutputNames;
-    public Dictionary<string, int[]> OutputShapes => _compiled.OutputShapes;
+    public string[] OutputNames => _shownOutputs ?? _compiled.OutputNames;
+    public Dictionary<string, int[]> OutputShapes => _shownOutputShapes ?? _compiled.OutputShapes;
 
     /// <summary>Number of supported ONNX operators.</summary>
     public int SupportedOpCount => _registry.SupportedOps.Count;
@@ -2309,12 +2309,12 @@ public partial class InferenceSession : IDisposable, IDeviceSized
             int done = 0;
             foreach (var (name, tensor) in deferred)
             {
-                int elements = model.ConstantElements(tensor), bytes = elements * TFLite.TFLiteModel.BytesPerElement(tensor.Type);
+                int elements = model.ConstantElements(tensor), bytes = (int)TFLite.TFLiteModel.BytesOf(tensor.Type, elements);
                 long offset = model.Buffers[tensor.BufferIndex].DataOffset;
-                int onnxType = tensor.Type switch { TFLite.TFLiteTensorType.Float32 => 1, TFLite.TFLiteTensorType.Float16 => 10, TFLite.TFLiteTensorType.Int32 => 6, _ => 0 };
+                int onnxType = TFLite.TFLiteModel.IsQuantized(tensor) ? 0 : tensor.Type switch { TFLite.TFLiteTensorType.Float32 => 1, TFLite.TFLiteTensorType.Float16 => 10, TFLite.TFLiteTensorType.Int32 => 6, _ => 0 };
                 gpuWeights[name] = onnxType != 0
                     ? await pool.AllocatePermanentFromStreamAsync(stream, offset, bytes, onnxType, tensor.Shape, name, ct).ConfigureAwait(false)
-                    // quantized: scale and zero point applied here, one weight at a time
+                    // quantized, and the rarer types: turned into real numbers here, one weight at a time
                     : pool.AllocatePermanent(TFLite.TFLiteModel.Decode(tensor, await TFLite.SparseFile.ReadExactlyAsync(stream, offset, bytes, ct).ConfigureAwait(false), 0, elements)!, tensor.Shape, name);
                 onProgress?.Invoke("upload", 100 * ++done / deferred.Count);
             }
@@ -2373,13 +2373,10 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         if (VerboseLogging) Console.WriteLine($"[InferenceSession] TFLite: {graph.Name}, {compiled.Nodes.Length} nodes, {loaded} weights uploaded");
 
         var executor = new GraphExecutor(accelerator, compiled, gpuWeights, constantFloatValues, registry: registry);
-        executor.Format = DataFormat.NHWC; // TFLite models use NHWC natively
         onProgress?.Invoke("ready", 100);
 
-        return new InferenceSession(accelerator, registry, compiled, executor, pool, gpuWeights)
-        {
-            ModelName = graph.Name
-        };
+        var session = new InferenceSession(accelerator, registry, compiled, executor, pool, gpuWeights) { ModelName = graph.Name }; session.UseVariables(graph);
+        return session;
         }
         catch
         {
@@ -3323,10 +3320,11 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     /// (dynamic-shape models such as autoregressive decoders).</summary>
     public Dictionary<string, Tensor> Run(Dictionary<string, Tensor> inputs)
     {
-        inputs = TakePinInputsSync(inputs);
+        inputs = WithVariables(TakePinInputsSync(inputs));
         var exec = ResolveExecutor(inputs);
         BeforeRun(exec, inputs);
         var result = exec.Run(inputs);
+        TakeVariables(exec, result);
         LastExecutorBufferCount = exec.AllocatedBufferCount;
         _lastRunExecutor = exec;
         AfterRun(exec, result);
@@ -3456,11 +3454,12 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     public async Task<Dictionary<string, Tensor>> RunAsync(Dictionary<string, Tensor> inputs)
     {
         CheckContextLength(StepLength(inputs));
-        inputs = await TakePinInputsAsync(inputs);
+        inputs = WithVariables(await TakePinInputsAsync(inputs));
         var exec = ResolveExecutor(inputs);
         exec.SkipCompletionWait = SkipCompletionWait;
         BeforeRun(exec, inputs);
         var result = await exec.RunAsync(inputs);
+        TakeVariables(exec, result);
         LastExecutorBufferCount = exec.AllocatedBufferCount;
         _lastRunExecutor = exec;
         AfterRun(exec, result);
@@ -4092,7 +4091,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         IsDisposed = true;
         _convStateCache?.Dispose(); _convStateCache = null;   // session-owned conv-state buffers (LFM2 decode)
         _recurrentState?.Dispose(); _recurrentState = null; ForgetStates();
-        _mtp?.Dispose(); _mtp = null;
+        _mtp?.Dispose(); _mtp = null; FreeVariables();
         _executor.Dispose();
         // Dispose per-shape recompiled executors (each owns its own intermediate buffer pool).
         foreach (var exec in _shapeExecutors.Values)

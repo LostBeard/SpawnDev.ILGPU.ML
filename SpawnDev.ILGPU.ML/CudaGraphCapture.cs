@@ -88,6 +88,7 @@ public sealed class CudaGraphCapture : IDisposable
     public static async Task<CudaGraphCapture?> TryCaptureAsync(InferenceSession session,
         Dictionary<string, Tensor> inputs, bool? allowControlFlow = null)
     {
+        if (session.HasVariables) return null;             // a replay would not carry them on
         LastRefusalReason = null;
         var acc = session.Accelerator;
         // ⚠️ These two used to return null in SILENCE, and they are the only outcomes of this method that

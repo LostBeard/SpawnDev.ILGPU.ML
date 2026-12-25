@@ -86,6 +86,7 @@ public class OperatorRegistry : IDisposable
         "FusedMatMulActivation", "GemmFastGelu", "NhwcFusedConv", "MulInteger", "ReduceSumInteger", "TorchEmbedding", "IsAllFinite", "MatMulNBitsMlp", "MatMulNBitsQkv", "RouterGateUpProj",
         "BiasDropout", "BitmaskDropout", "BitmaskBiasDropout", "GroupQueryAttention", "com.microsoft.RotaryEmbedding", "QuickGelu", "FusedMatMul", "TransposeMatMul", "EmbedLayerNormalization", "MatMulNBits", "GatherBlockQuantized",
         "Affine", "CDist", "CropAndResize", "MaxpoolWithMask", "UnfoldTensor", "NGramRepeatBlock", "WordConvEmbedding", "MRotaryEmbedding", "GatedRMSNorm", "BranchwiseRMSNorm", "EngramGate", "HyperConnectionPreMix", "HyperConnectionPostMix", "MoEGroupRouter", "MatMulBnb4", "ConvTransposeWithDynamicPads", "Inverse", "DynamicTimeWarping", "BifurcationDetector", "GatedAdd", "ScaledSiLU", "ExpandDims", "SampleOp", "LinearAttentionGate", "QuantizeDequantizeLinear", "QAttention", "QGemm", "QEmbedLayerNormalization", "MatMulInteger16", "DynamicQuantizeLSTM",
+        "MaxPoolingWithArgmax2D", "MaxUnpooling2D", "TransformTensorBilinear", "Landmarks2TransformMatrix", "Resampler",          // MediaPipe's additions to TensorFlow Lite
         "com.microsoft.MoE", "QMoE", "com.microsoft.LinearAttention", "com.microsoft.GatedDeltaNet", "com.microsoft.CausalConvWithState", "VarlenCausalConvWithState",
     };
 
@@ -190,6 +191,8 @@ public class OperatorRegistry : IDisposable
     public BlockWeightKernels BlockWeights { get; }
     /// <summary>Kernels of the smaller operators of ONNX Runtime (domain com.microsoft).</summary>
     public ContribKernels Contrib { get; }
+    /// <summary>Kernels of the operators MediaPipe adds to TensorFlow Lite.</summary>
+    public MediaPipeKernels MediaPipe { get; }
     /// <summary>Kernels for recurrent operators over many texts at once.</summary>
     public StreamKernels Streams { get; }
     /// <summary>Walsh-Hadamard transforms.</summary>
@@ -206,6 +209,7 @@ public class OperatorRegistry : IDisposable
     public Kernels.ConvTranspose1DKernel ConvTranspose1D { get; }
     /// <summary>Transposed convolutions in three dimensions, in groups, dilated, or with different strides and paddings per dimension.</summary>
     public Kernels.ConvTransposeNDKernel ConvTransposeND { get; }
+    public Kernels.ConvNDKernel ConvND { get; }
     public Kernels.FusedDequantMatMul FusedDequant { get; }
     public Kernels.FusedDequantGather FusedDequantGather { get; }
     public Kernels.MoEKernels MoE { get; }
@@ -264,9 +268,9 @@ public class OperatorRegistry : IDisposable
         Pad = new PadKernel(accelerator);
         Resample = new ResampleKernel(accelerator); Sampling = new SamplingKernels(accelerator); Signal = new SignalKernels(accelerator);
         MaskedAttention = new MaskedAttentionKernels(accelerator); Sequence = new SequenceKernels(accelerator); PackedCode = new PackedCodeKernels(accelerator);
-        Optimizer = new OptimizerKernels(accelerator); Trees = new TreeKernels(accelerator); BlockWeights = new BlockWeightKernels(accelerator); Contrib = new ContribKernels(accelerator); PackedExperts = new PackedExpertKernels(accelerator); Hadamard = new FWHTKernel(accelerator); Streams = new StreamKernels(accelerator);
+        Optimizer = new OptimizerKernels(accelerator); Trees = new TreeKernels(accelerator); BlockWeights = new BlockWeightKernels(accelerator); Contrib = new ContribKernels(accelerator); MediaPipe = new MediaPipeKernels(accelerator); PackedExperts = new PackedExpertKernels(accelerator); Hadamard = new FWHTKernel(accelerator); Streams = new StreamKernels(accelerator);
         ConvTranspose = new ConvTranspose2DKernel(accelerator);
-        ConvTranspose1D = new Kernels.ConvTranspose1DKernel(accelerator); ConvTransposeND = new Kernels.ConvTransposeNDKernel(accelerator);
+        ConvTranspose1D = new Kernels.ConvTranspose1DKernel(accelerator); ConvTransposeND = new Kernels.ConvTransposeNDKernel(accelerator); ConvND = new Kernels.ConvNDKernel(accelerator);
         FusedDequant = new Kernels.FusedDequantMatMul(accelerator);
         FusedDequantGather = new Kernels.FusedDequantGather(accelerator);
         MoE = new Kernels.MoEKernels(accelerator);
@@ -527,6 +531,7 @@ public class OperatorRegistry : IDisposable
         Register(new CDistOperator(this));
         Register(new CropAndResizeOperator(this));
         Register(new MaxpoolWithMaskOperator(this));
+        Register(new PoolWithPlacesOperator(this, false)); Register(new PoolWithPlacesOperator(this, true)); Register(new TransformTensorBilinearOperator(this)); Register(new ResamplerOperator(this)); Register(new LandmarksToMatrixOperator(this));
         Register(new UnfoldTensorOperator(this));
         Register(new NGramRepeatBlockOperator(this));
         Register(new WordConvEmbeddingOperator(this));
@@ -713,6 +718,7 @@ public class OperatorRegistry : IDisposable
         try { (Conv1D as IDisposable)?.Dispose(); } catch { }
         try { (ConvTranspose1D as IDisposable)?.Dispose(); } catch { }
         try { ConvTransposeND.Dispose(); } catch { }
+        try { ConvND.Dispose(); } catch { }
         try { Sampling.Dispose(); } catch { }
         try { (ShortConv as IDisposable)?.Dispose(); } catch { }
         try { (GatedDeltaNetScan as IDisposable)?.Dispose(); } catch { }

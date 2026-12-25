@@ -96,20 +96,14 @@ public static class TFLiteParser
 
     private static TFLiteOperatorCode ParseOperatorCode(FlatBufferReader fb, int offset)
     {
-        // OperatorCode fields:
-        // 0: deprecated_builtin_code (byte) — old field, use builtin_code (field 4) if available
+        // 0: deprecated_builtin_code (byte): all a file of an old converter has; 127 stands there for every newer operator
         // 1: custom_code (string)
         // 2: version (int)
-        // 4: builtin_code (int32) — new field since schema v3a
+        // 3: builtin_code (int)
         var oc = new TFLiteOperatorCode();
-        byte deprecatedCode = fb.ReadFieldByte(offset, 0);
         oc.CustomCode = fb.ReadFieldString(offset, 1);
         oc.Version = fb.ReadFieldInt32(offset, 2, 1);
-
-        // Try new builtin_code field first (field index 4), fall back to deprecated
-        int builtinCode = fb.ReadFieldInt32(offset, 4, -1);
-        oc.BuiltinCode = builtinCode >= 0 ? builtinCode : deprecatedCode;
-
+        oc.BuiltinCode = Math.Max(fb.ReadFieldByte(offset, 0), fb.ReadFieldInt32(offset, 3));
         return oc;
     }
 
@@ -174,6 +168,8 @@ public static class TFLiteParser
         t.Name = fb.ReadFieldString(offset, 3);
         t.Type = (TFLiteTensorType)fb.ReadFieldByte(offset, 1);
         t.BufferIndex = fb.ReadFieldInt32(offset, 2);
+        t.IsVariable = fb.ReadFieldByte(offset, 5) != 0;
+        t.SparsityOffset = fb.ReadFieldOffset(offset, 6);
 
         // Shape
         int shapeVec = fb.ReadFieldOffset(offset, 0);
@@ -218,6 +214,7 @@ public static class TFLiteParser
             for (int i = 0; i < zpLen; i++)
                 q.ZeroPoint[i] = fb.ReadInt64(fb.VectorScalarOffset(zpVec, i, 8));
         }
+        q.Dimension = fb.ReadFieldInt32(offset, 6);      // 4 and 5 are the union of custom details
 
         return q;
     }
@@ -230,10 +227,13 @@ public static class TFLiteParser
         // 2: outputs (vector of int)
         // 3: builtin_options_type (BuiltinOptions enum: byte)
         // 4: builtin_options (union table)
+        // 5: custom_options (vector of bytes)
+        // 11, 12: builtin_options_2_type and builtin_options_2, the same for operators from 2023 on
         var op = new TFLiteOperator();
         op.OpcodeIndex = fb.ReadFieldInt32(offset, 0);
         op.BuiltinOptionsType = fb.ReadFieldByte(offset, 3);
-        op.BuiltinOptionsOffset = fb.ReadFieldOffset(offset, 4);
+        op.BuiltinOptionsOffset = fb.ReadFieldOffset(offset, 4); if (op.BuiltinOptionsOffset == 0) op.BuiltinOptionsOffset = fb.ReadFieldOffset(offset, 12);
+        op.CustomOptionsOffset = fb.ReadFieldOffset(offset, 5);
 
         // Inputs
         int inputsVec = fb.ReadFieldOffset(offset, 1);

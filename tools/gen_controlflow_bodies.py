@@ -127,4 +127,7 @@ case('a_body_for_every_element', [n('SplitToSequence', 'x sizes', 'l', axis=0), 
 # a state that begins with nothing in it
 case('a_state_grows_from_nothing', [n('Loop', 'm yes none', 'y', body=body([n('Mul', 'x two', 'd'), n('Concat', 's d', 's_out', axis=0), n('Identity', 'go_in', 'go')], [v('i', I, []), v('go_in', B, []), v('s', F, [None, 2])],
      [v('go', B, []), v('s_out', F, [None, 2])], 'more'))], [v('m', I, []), v('x', F, [1, 2])], [v('y', F, [None, 2])], [dict(m=i64(m), x=f(1, 2)) for m in (3, 2)], [('yes', np.array(True)), ('two', np.float32(2)), ('none', np.zeros((0, 2), np.float32))])
+# a shape without numbers makes a scalar, in a body too
+case('a_number_made_in_a_body', [n('Loop', 'm yes x zero', 'y t', body=body([n('ReduceSum', 's', 'one', keepdims=1), n('Reshape', 'one no_sides', 'sum'), n('Div', 's sum', 's_out'), n('Add', 't sum', 't_out'), n('Identity', 'go_in', 'go')], [v('i', I, []), v('go_in', B, []), v('s', F, [2, 3]), v('t', F, [])],
+     [v('go', B, []), v('s_out', F, [2, 3]), v('t_out', F, [])], 'shares'))], [v('m', I, []), v('x', F, [2, 3])], [v('y', F, [2, 3]), v('t', F, [])], [dict(m=i64(3), x=np.abs(f(2, 3)) + 1)], [('yes', np.array(True)), ('zero', np.float32(0)), ('no_sides', np.zeros(0, np.int64))])
 json.dump(cases, open(sys.argv[1], 'w', newline='\n')); print(len(cases), 'models')

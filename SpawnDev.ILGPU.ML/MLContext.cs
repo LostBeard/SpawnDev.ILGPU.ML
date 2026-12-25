@@ -6,7 +6,7 @@ namespace SpawnDev.ILGPU.ML;
 
 /// <summary>
 /// Factory for creating ILGPU contexts pre-configured for ML workloads.
-/// Always enables Algorithms (required for MathF intrinsics on CUDA/OpenCL).
+/// Always enables Algorithms (required for MathF intrinsics on CUDA/OpenCL, and for the sorts and scans of some operators on every backend).
 /// </summary>
 public static class MLContext
 {
@@ -17,6 +17,8 @@ public static class MLContext
     public static Context.Builder Create()
     {
         var b = Context.Create().AllAccelerators().EnableAlgorithms();
+        // What AllAcceleratorsAsync does as well: without it a page that asks for WebGPU alone cannot build a kernel that scans within a group (ScatterND and ScatterElements that add up many values sort them).
+        if (OperatingSystem.IsBrowser()) b = b.EnableWasmAlgorithms().EnableWebGPUAlgorithms();
         // SpawnDev.ILGPU 5.4.18 made float math strict by default (CUDA / OpenCL no longer fuse a * b + c on their own, so kernels round as the C# does).
         // ML's hot loops (`sum += a * b` in the GEMMs, GEMVs, attention, norms) were written for the fused form; they keep it here until they are
         // converted to float.MultiplyAddEstimate (one fma by construction). MEASURED by SpawnDev.ILGPU: a CUDA 4096x4096 GEMV +23% strict. Env

@@ -81,12 +81,20 @@ public class ModelGraph
     [JsonIgnore]
     public Dictionary<string, int>? InitializerDataTypes { get; set; }
 
+    /// <summary>What the model keeps from one run to the next. Each is an input and, where a run changes it, an output of this graph; <see cref="InferenceSession"/> carries the value over and shows neither.</summary>
+    [JsonIgnore]
+    public List<GraphVariable>? Variables { get; set; }
+
     public static ModelGraph FromJson(string json)
         => MLJson.Deserialize<ModelGraph>(json) ?? throw new InvalidOperationException("Failed to parse model graph JSON");
 
     public string ToJson()
         => MLJson.Serialize(this, MLJson.Indented);
 }
+
+/// <summary>A value the model keeps from one run to the next: it is read under <c>Name</c>, and the run leaves it as <c>Next</c> (null: no run changes it).</summary>
+/// <param name="Initial">What it is before the first run; null: zero.</param>
+public sealed record GraphVariable(string Name, string? Next, int[] Shape, float[]? Initial);
 
 /// <summary>Value (tensor) metadata: name and shape.</summary>
 public class GraphValueInfo
@@ -157,8 +165,7 @@ public class GraphNode
     public Dictionary<string, object> GetTypedAttributes()
     {
         var result = new Dictionary<string, object>();
-        if (Attributes == null) return result;
-        foreach (var (key, elem) in Attributes)
+        if (Attributes != null) foreach (var (key, elem) in Attributes)
         {
             result[key] = elem.ValueKind switch
             {

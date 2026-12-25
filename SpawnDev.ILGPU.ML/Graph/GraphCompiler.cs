@@ -1125,7 +1125,7 @@ public class GraphCompiler
                         int outRank = shapeTensorShape[0];
                         var outShape = new int[outRank];
                         int inputElems = inputShapes[0].Aggregate(1, (a, b) => a * b);
-                        outShape[0] = inputElems;
+                        if (outRank > 0) outShape[0] = inputElems;        // a shape without numbers makes a scalar
                         for (int j = 1; j < outRank; j++) outShape[j] = 1;
                         outputShapes = new[] { outShape };
                     }

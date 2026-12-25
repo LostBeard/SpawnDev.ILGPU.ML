@@ -181,7 +181,7 @@ One API loads a model from any ecosystem. Every loader produces the same `ModelG
 | Format | Ecosystem | Notes |
 |--------|-----------|-------|
 | **ONNX** (`.onnx`) | PyTorch, ONNX Model Zoo | Streaming parser, external data, 200+ operators |
-| **TFLite** (`.tflite`) | TensorFlow, MediaPipe | NHWC graphs, fused activations, INT8 and UINT8 dequantized on load |
+| **TFLite** (`.tflite`) | TensorFlow, MediaPipe | All built-in operators with a kernel in TensorFlow Lite but a few, quantized and sparse models, recurrent state, control flow ([details](Docs/tflite.md)) |
 | **GGUF** (`.gguf`) | llama.cpp, Ollama | Architecture-aware graph builder; fused GPU dequantizing matmul for Q4_0, Q4_1, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL and MXFP4, plus F16, BF16 and F32 weights. Other quantization types (for example Q2_K or Q3_K) are refused with a clear error rather than decoded on the CPU: re-quantize the model |
 | **SafeTensors** (`.safetensors`) | Hugging Face | Config-driven builders; also the weight format of the generative models in this repo |
 | **TF GraphDef** (`.pb`) | TensorFlow | Protobuf parser with op mapping |

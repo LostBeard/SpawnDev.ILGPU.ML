@@ -25,20 +25,27 @@ public class TFLiteModel
     internal int ConstantElements(TFLiteTensor tensor)
     {
         if (tensor.BufferIndex < 0 || tensor.BufferIndex >= Buffers.Length || Buffers[tensor.BufferIndex].DataLength == 0) return 0;
-        long elements = 1; int size = BytesPerElement(tensor.Type), length = Buffers[tensor.BufferIndex].DataLength;
+        long elements = 1; int length = Buffers[tensor.BufferIndex].DataLength;
         foreach (int d in tensor.Shape) { if (d <= 0) return 0; elements = Math.Min(elements * d, int.MaxValue); }
-        if (elements * size > length) throw new InvalidDataException($"TFLite: tensor '{tensor.Name}' of ({string.Join(",", tensor.Shape)}) has {length} bytes");
+        if (tensor.SparsityOffset == 0 && BytesOf(tensor.Type, elements) > length) throw new InvalidDataException($"TFLite: tensor '{tensor.Name}' of ({string.Join(",", tensor.Shape)}) has {length} bytes");
         return (int)elements;
     }
 
-    /// <summary>Bytes an element takes in the file; 0 for the types <see cref="GetTensorData"/> does not read.</summary>
-    internal static int BytesPerElement(TFLiteTensorType type) => type switch
+    /// <summary>Bytes that <paramref name="elements"/> values take in the file; 0 for the types <see cref="GetTensorData"/> does not read.</summary>
+    internal static long BytesOf(TFLiteTensorType type, long elements) => type switch
     {
-        TFLiteTensorType.Float32 or TFLiteTensorType.Int32 => 4,
-        TFLiteTensorType.Float16 => 2,
-        TFLiteTensorType.Int8 or TFLiteTensorType.UInt8 => 1,
+        TFLiteTensorType.Int64 or TFLiteTensorType.UInt64 or TFLiteTensorType.Float64 => 8 * elements,
+        TFLiteTensorType.Float32 or TFLiteTensorType.Int32 or TFLiteTensorType.UInt32 => 4 * elements,
+        TFLiteTensorType.Float16 or TFLiteTensorType.BFloat16 or TFLiteTensorType.Int16 or TFLiteTensorType.UInt16 => 2 * elements,
+        TFLiteTensorType.Int8 or TFLiteTensorType.UInt8 or TFLiteTensorType.Bool => elements,
+        TFLiteTensorType.Int4 or TFLiteTensorType.UInt4 => (elements + 1) / 2,
+        TFLiteTensorType.Int2 => (elements + 3) / 4,
         _ => 0,
     };
+
+    /// <summary>Whether the tensor's integers stand for real numbers, <c>(q - zero point) * scale</c>. The graph computes with the real numbers.</summary>
+    internal static bool IsQuantized(TFLiteTensor tensor) => tensor.Quantization?.Scale is { Length: > 0 } && tensor.Type is TFLiteTensorType.Int8 or TFLiteTensorType.UInt8 or TFLiteTensorType.Int16 or TFLiteTensorType.Int32
+        or TFLiteTensorType.Int64 or TFLiteTensorType.UInt16 or TFLiteTensorType.Int4 or TFLiteTensorType.UInt4 or TFLiteTensorType.Int2;
 
     /// <summary>Get the operator name for an opcode index.</summary>
     public string GetOperatorName(int opcodeIndex)
@@ -52,66 +59,48 @@ public class TFLiteModel
     /// <summary>Get tensor buffer data as a float array (handles quantization).</summary>
     public float[]? GetTensorData(TFLiteTensor tensor)
     {
-        int elements = ConstantElements(tensor), size = BytesPerElement(tensor.Type);
+        int elements = ConstantElements(tensor), size = (int)BytesOf(tensor.Type, elements);
         if (elements == 0 || size == 0) return null;
         int offset = Buffers[tensor.BufferIndex].DataOffset;
-        return Sparse != null ? Decode(tensor, Sparse.Read(offset, elements * size), 0, elements) : Decode(tensor, RawData, offset, elements);
-    }
-
-    /// <summary>A constant's stored bytes (at <paramref name="offset"/> of <paramref name="raw"/>) as floats.</summary>
-    internal static float[]? Decode(TFLiteTensor tensor, byte[] raw, int offset, int elements) => tensor.Type switch
-    {
-        TFLiteTensorType.Float32 => ReadFloat32Buffer(raw, offset, elements),
-        TFLiteTensorType.Float16 => ReadFloat16Buffer(raw, offset, elements),
-        TFLiteTensorType.Int8 => DequantizeInt8(raw, offset, tensor, elements),
-        TFLiteTensorType.UInt8 => DequantizeUInt8(raw, offset, tensor, elements),
-        TFLiteTensorType.Int32 => ReadInt32AsFloat(raw, offset, elements),
-        _ => null
-    };
-
-    private static float[] ReadFloat32Buffer(byte[] raw, int offset, int count)
-    {
-        var result = new float[count];
-        Buffer.BlockCopy(raw, offset, result, 0, count * 4);
-        return result;
-    }
-
-    private static float[] ReadFloat16Buffer(byte[] raw, int offset, int count)
-    {
-        var result = new float[count];
-        for (int i = 0; i < count; i++)
+        if (tensor.SparsityOffset != 0)
         {
-            ushort fp16 = (ushort)(raw[offset + i * 2] | (raw[offset + i * 2 + 1] << 8));
-            result[i] = HalfToFloat(fp16);
+            int stored = Buffers[tensor.BufferIndex].DataLength; var bytes = Sparse != null ? Sparse.Read(offset, stored) : RawData;
+            return Decode(tensor, TFLiteSparseWeights.Dense(Reader, tensor, bytes, Sparse != null ? 0 : offset, stored), 0, elements);
         }
-        return result;
+        return Sparse != null ? Decode(tensor, Sparse.Read(offset, size), 0, elements) : Decode(tensor, RawData, offset, elements);
     }
 
-    private static float[] DequantizeInt8(byte[] raw, int offset, TFLiteTensor tensor, int count)
+    /// <summary>A constant's stored bytes (at <paramref name="offset"/> of <paramref name="raw"/>) as floats: real numbers where the tensor is quantized, each channel with its own scale.</summary>
+    internal static float[]? Decode(TFLiteTensor tensor, byte[] raw, int offset, int elements)
     {
-        var result = new float[count];
-        float scale = tensor.Quantization?.Scale?.Length > 0 ? tensor.Quantization.Scale[0] : 1f;
-        long zp = tensor.Quantization?.ZeroPoint?.Length > 0 ? tensor.Quantization.ZeroPoint[0] : 0;
-        for (int i = 0; i < count; i++)
-            result[i] = ((sbyte)raw[offset + i] - zp) * scale;
-        return result;
-    }
-
-    private static float[] DequantizeUInt8(byte[] raw, int offset, TFLiteTensor tensor, int count)
-    {
-        var result = new float[count];
-        float scale = tensor.Quantization?.Scale?.Length > 0 ? tensor.Quantization.Scale[0] : 1f / 255f;
-        long zp = tensor.Quantization?.ZeroPoint?.Length > 0 ? tensor.Quantization.ZeroPoint[0] : 0;
-        for (int i = 0; i < count; i++)
-            result[i] = (raw[offset + i] - zp) * scale;
-        return result;
-    }
-
-    private static float[] ReadInt32AsFloat(byte[] raw, int offset, int count)
-    {
-        var result = new float[count];
-        for (int i = 0; i < count; i++)
-            result[i] = BitConverter.ToInt32(raw, offset + i * 4);
+        if (BytesOf(tensor.Type, elements) == 0) return null;
+        var result = new float[elements]; var bytes = raw.AsSpan(offset, (int)BytesOf(tensor.Type, elements));
+        switch (tensor.Type)
+        {
+            case TFLiteTensorType.Float32: Buffer.BlockCopy(raw, offset, result, 0, elements * 4); return result;
+            case TFLiteTensorType.Float16: for (int i = 0; i < elements; i++) result[i] = HalfToFloat(BitConverter.ToUInt16(bytes[(2 * i)..])); return result;
+            case TFLiteTensorType.BFloat16: for (int i = 0; i < elements; i++) result[i] = BitConverter.Int32BitsToSingle(BitConverter.ToUInt16(bytes[(2 * i)..]) << 16); return result;
+            case TFLiteTensorType.Float64: for (int i = 0; i < elements; i++) result[i] = (float)BitConverter.ToDouble(bytes[(8 * i)..]); return result;
+        }
+        var type = tensor.Type;
+        static long Whole(TFLiteTensorType type, ReadOnlySpan<byte> bytes, int i) => type switch
+        {
+            TFLiteTensorType.Int8 => (sbyte)bytes[i], TFLiteTensorType.UInt8 => bytes[i], TFLiteTensorType.Bool => bytes[i] != 0 ? 1 : 0,
+            TFLiteTensorType.Int16 => BitConverter.ToInt16(bytes[(2 * i)..]), TFLiteTensorType.UInt16 => BitConverter.ToUInt16(bytes[(2 * i)..]),
+            TFLiteTensorType.Int32 => BitConverter.ToInt32(bytes[(4 * i)..]), TFLiteTensorType.UInt32 => BitConverter.ToUInt32(bytes[(4 * i)..]),
+            TFLiteTensorType.Int64 => BitConverter.ToInt64(bytes[(8 * i)..]), TFLiteTensorType.UInt64 => (long)Math.Min(BitConverter.ToUInt64(bytes[(8 * i)..]), long.MaxValue),
+            // several to a byte, the low bits first
+            TFLiteTensorType.Int4 => (sbyte)(bytes[i / 2] << (4 - 4 * (i & 1))) >> 4, TFLiteTensorType.UInt4 => bytes[i / 2] >> (4 * (i & 1)) & 15,
+            _ => (sbyte)(bytes[i / 4] << (6 - 2 * (i & 3))) >> 6,       // Int2
+        };
+        if (!IsQuantized(tensor)) { for (int i = 0; i < elements; i++) result[i] = Whole(type, bytes, i); return result; }
+        float[] scale = tensor.Quantization!.Scale!; var zero = tensor.Quantization.ZeroPoint; int axis = tensor.Quantization.Dimension, channels = 1, inner = elements;
+        if (scale.Length > 1)
+        {
+            if (axis < 0 || axis >= tensor.Shape.Length || tensor.Shape[axis] != scale.Length) throw new InvalidDataException($"TFLite: '{tensor.Name}' of ({string.Join(",", tensor.Shape)}) has {scale.Length} scales for dimension {axis}");
+            channels = scale.Length; inner = 1; for (int d = axis + 1; d < tensor.Shape.Length; d++) inner *= tensor.Shape[d];
+        }
+        for (int i = 0; i < elements; i++) { int c = i / inner % channels; result[i] = (Whole(type, bytes, i) - (zero != null && zero.Length > 0 ? zero[zero.Length > c ? c : 0] : 0)) * scale[c]; }
         return result;
     }
 
@@ -134,6 +123,12 @@ public class TFLiteTensor
     public TFLiteTensorType Type { get; set; }
     public int BufferIndex { get; set; }
     public TFLiteQuantization? Quantization { get; set; }
+
+    /// <summary>Where the file says which of the values it has, when it leaves out zeros; else 0.</summary>
+    internal int SparsityOffset { get; set; }
+
+    /// <summary>A value an operator keeps from one run of the interpreter to the next, such as the state of a recurrent layer.</summary>
+    public bool IsVariable { get; set; }
 }
 
 public class TFLiteOperator
@@ -143,6 +138,9 @@ public class TFLiteOperator
     public int[] Outputs { get; set; } = Array.Empty<int>();
     public byte BuiltinOptionsType { get; set; }
     public int BuiltinOptionsOffset { get; set; }
+
+    /// <summary>Where the options of a custom operator stand in the file (a vector of bytes), or 0.</summary>
+    public int CustomOptionsOffset { get; set; }
 }
 
 public class TFLiteOperatorCode
@@ -162,6 +160,9 @@ public class TFLiteQuantization
 {
     public float[]? Scale { get; set; }
     public long[]? ZeroPoint { get; set; }
+
+    /// <summary>The dimension the scales belong to, when there are several.</summary>
+    public int Dimension { get; set; }
 }
 
 /// <summary>
@@ -182,7 +183,12 @@ public enum TFLiteTensorType : byte
     Float64 = 10,
     Complex128 = 11,
     UInt64 = 12,
-    UInt32 = 14,
-    UInt16 = 15,
-    Int4 = 16,
+    Resource = 13,
+    Variant = 14,
+    UInt32 = 15,
+    UInt16 = 16,
+    Int4 = 17,
+    BFloat16 = 18,
+    Int2 = 19,
+    UInt4 = 20,
 }

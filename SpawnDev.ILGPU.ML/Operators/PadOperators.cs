@@ -59,7 +59,7 @@ public class PadOperator(OperatorRegistry reg) : IOnnxOperator
         var pads = Full(rank, given, Whole(axes)) ?? throw new InvalidOperationException($"Pad: {given.Length} amounts for {axes?.Length ?? rank} dimensions of [{string.Join(",", x.Shape)}]");
         OutputShape.Set(ctx, 0, Shape(x.Shape, pads));
         string mode = ctx.GetString("mode", "constant");
-        reg.Pad.Forward(x.Data, ctx.Outputs[0].Data, x.Shape, pads, mode switch { "constant" => 0, "edge" => 1, "reflect" => 2, "wrap" => 3, _ => throw new NotSupportedException($"Pad: mode '{mode}'") },
+        reg.Pad.Forward(x.Data, ctx.Outputs[0].Data, x.Shape, pads, mode switch { "constant" => 0, "edge" => 1, "reflect" => 2, "wrap" => 3, "symmetric" => 4 /* TensorFlow's */, _ => throw new NotSupportedException($"Pad: mode '{mode}'") },
             constant is { Length: > 0 } ? constant[0] : ctx.GetFloat("value", 0f));
     }
 }

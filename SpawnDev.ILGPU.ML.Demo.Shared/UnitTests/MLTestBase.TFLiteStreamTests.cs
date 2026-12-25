@@ -45,18 +45,24 @@ public abstract partial class MLTestBase
         return string.Join("; ", notes);
     });
 
-    /// <summary>In a browser the URL loader keeps a .tflite download in JavaScript too, to the end of the load.</summary>
+    /// <summary>
+    /// In a browser the URL loader keeps a .tflite download in JavaScript too, to the end of the load. The first load of a page also pays for what .NET sets up once (11 MB on a machine that had run nothing before); the second one shows what a model costs.
+    /// </summary>
     [TestMethod(Timeout = 120000)]
     public async Task<string> TFLite_FromUrl_Browser_KeepsTheModelOutOfTheManagedHeap() => await RunTest(async accelerator =>
     {
         RequireBrowserRuntime();
         var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available for this backend");
-        long down0 = BrowserModelDownload.BytesDownloaded, alloc0 = GC.GetTotalAllocatedBytes();
-        using var session = await InferenceSession.CreateFromTFLiteAsync(accelerator, http, "models/efficientnet-lite0/model.tflite");
-        long allocated = GC.GetTotalAllocatedBytes() - alloc0, size = BrowserModelDownload.BytesDownloaded - down0;
-        if (size < 18_000_000) throw new Exception($"{size:N0} bytes went through the browser-side download; the model is 18.6 MB");
-        if (allocated > size / 2) throw new Exception($".NET allocated {allocated:N0} bytes while loading a {size:N0}-byte model");
-        return $"{size / 1048576.0:F1} MB model, {allocated / 1048576.0:F1} MB allocated in .NET";
+        long size = 0, allocated = 0; var each = new List<string>();
+        for (int load = 0; load < 2; load++)
+        {
+            long down0 = BrowserModelDownload.BytesDownloaded, alloc0 = GC.GetTotalAllocatedBytes();
+            using var session = await InferenceSession.CreateFromTFLiteAsync(accelerator, http, "models/efficientnet-lite0/model.tflite");
+            allocated = GC.GetTotalAllocatedBytes() - alloc0; size = BrowserModelDownload.BytesDownloaded - down0; each.Add($"{allocated / 1048576.0:F1}");
+            if (size < 18_000_000) throw new Exception($"{size:N0} bytes went through the browser-side download; the model is 18.6 MB");
+        }
+        if (allocated > size / 2) throw new Exception($".NET allocated {allocated:N0} bytes while loading a {size:N0}-byte model again ({string.Join(", then ", each)} MB)");
+        return $"{size / 1048576.0:F1} MB model, {string.Join(", then ", each)} MB allocated in .NET";
     });
 
     private static string Describe(Graph.GraphNode n) => $"{n.OpType}({string.Join(",", n.Inputs)})->{string.Join(",", n.Outputs)} {string.Join(";", (n.Attributes ?? new()).OrderBy(a => a.Key).Select(a => $"{a.Key}={a.Value}"))}";

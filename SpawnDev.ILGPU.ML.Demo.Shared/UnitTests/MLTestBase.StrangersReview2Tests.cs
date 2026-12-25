@@ -95,16 +95,16 @@ public abstract partial class MLTestBase
     public async Task StrangersFiles_OperatorsOverAndOver() => await RunPureTest(async () =>
     {
         static TFLiteTensor Of(string name, TFLiteTensorType type, int buffer, params int[] shape) => new() { Name = name, Type = type, Shape = shape, BufferIndex = buffer };
-        static ModelGraphNodes Nodes(int code, byte[] raw, TFLiteTensor[] tensors, params TFLiteOperator[] operators) => new(TFLiteLoader.ConvertToModelGraph(new TFLiteModel { RawData = raw, OperatorCodes = [new TFLiteOperatorCode { BuiltinCode = code }], Buffers = [new TFLiteBuffer { DataOffset = 0, DataLength = raw.Length }, new TFLiteBuffer()], Subgraphs = [new TFLiteSubGraph { Tensors = tensors, Operators = operators, Inputs = [0], Outputs = [2] }] }).Graph.Nodes);
-        foreach (var (code, what, key) in new[] { (22, "a shape", "shape"), (39, "a permutation", "perm"), (70, "an axis", "axes") })
+        static ModelGraphNodes Nodes(int code, byte[] raw, TFLiteTensor[] tensors, params TFLiteOperator[] operators) => ModelGraphNodes.Of(TFLiteLoader.ConvertToModelGraph(new TFLiteModel { RawData = raw, OperatorCodes = [new TFLiteOperatorCode { BuiltinCode = code }], Buffers = [new TFLiteBuffer { DataOffset = 0, DataLength = raw.Length }, new TFLiteBuffer()], Subgraphs = [new TFLiteSubGraph { Tensors = tensors, Operators = operators, Inputs = [0], Outputs = [2] }] }));
+        foreach (var (code, what, numbers) in new[] { (22, "a shape", new[] { 1, 4 }), (39, "a permutation", new[] { 1, 0 }), (70, "an axis", new[] { 0, 3 }) })
         {
-            ModelGraphNodes With(int count) => Nodes(code, new byte[count * 4], [Of("x", TFLiteTensorType.Float32, 1, 2, 2), Of("numbers", TFLiteTensorType.Int32, 0, count), Of("y", TFLiteTensorType.Float32, 1, 2, 2)], new TFLiteOperator { Inputs = [0, 1], Outputs = [2], BuiltinOptionsOffset = 4 });
-            Sf(With(2).All.Any(n => n.Attributes?.ContainsKey(key) == true), $"{what} of 2 numbers"); await SfRefused($"{what} of 1,000 numbers", () => With(1000));
+            ModelGraphNodes With(int count) => Nodes(code, Enumerable.Range(0, count).SelectMany(i => BitConverter.GetBytes(i < 2 ? numbers[i] : 0)).ToArray(), [Of("x", TFLiteTensorType.Float32, 1, 2, 2), Of("numbers", TFLiteTensorType.Int32, 0, count), Of("y", TFLiteTensorType.Float32, 1, 2, 2)], new TFLiteOperator { Inputs = [0, 1], Outputs = [2], BuiltinOptionsOffset = 4 });
+            Sf(With(2).Holds(numbers), $"{what} of 2 numbers"); await SfRefused($"{what} of 1,000 numbers", () => With(1000));
         }
         // ReshapeOptions { new_shape }: the table's list of fields at 4, the table at 12, the numbers at 20
         static byte[] Options(int count) { using var s = new MemoryStream(); using var w = new BinaryWriter(s); w.Write(0); w.Write((short)6); w.Write((short)8); w.Write((short)4); w.Write((short)0); w.Write(8); w.Write(4); w.Write(count); for (int i = 0; i < count; i++) w.Write(i + 3); return s.ToArray(); }
         static ModelGraphNodes Reshape(int count) => Nodes(22, Options(count), [Of("x", TFLiteTensorType.Float32, 1, 3, 4), Of("none", TFLiteTensorType.Float32, 1, 1), Of("y", TFLiteTensorType.Float32, 1, 3, 4)], new TFLiteOperator { Inputs = [0], Outputs = [2], BuiltinOptionsOffset = 12 });
-        Sf(Reshape(2).All.Any(n => n.Attributes?.TryGetValue("shape", out var v) == true && v.GetArrayLength() == 2 && v[1].GetInt64() == 4), "a shape in the operator's options"); await SfRefused("1,000 numbers in the operator's options", () => Reshape(1000));
+        Sf(Reshape(2).Holds([3, 4]), "a shape in the operator's options"); await SfRefused("1,000 numbers in the operator's options", () => Reshape(1000));
         var same = new TFLiteOperator { Inputs = [0, 1, 3], Outputs = [2] }; string longName = new('y', 5000);
         await SfRefused("one operator 20,000 times", () => Nodes(9, new byte[16], [Of("x", TFLiteTensorType.Float32, 1, 1, 2), Of("w", TFLiteTensorType.Float32, 0, 2, 2), Of(longName, TFLiteTensorType.Float32, 1, 1, 2), Of("b", TFLiteTensorType.Float32, 0, 2)], Enumerable.Repeat(same, 20_000).ToArray()), 64 << 20);
         // MAX_POOL_2D with an activation, whose name is made from the last of its outputs: options with the activation in field 5
@@ -137,7 +137,14 @@ public abstract partial class MLTestBase
         Sf(PickleReader.ReadTensors(Stored("7")) is { Count: 50 } many && many.All(t => t.StorageKey == "7"), "fifty tensors of one storage"); var one = Stored(new string('a', 300_000)); await SfRead("fifty tensors of a storage with a long name", () => PickleReader.ReadTensors(one).Count == 50, 8 << 20);
     });
 
-    private sealed record ModelGraphNodes(List<SpawnDev.ILGPU.ML.Graph.GraphNode> All);
+    private sealed record ModelGraphNodes(List<SpawnDev.ILGPU.ML.Graph.GraphNode> All, Dictionary<string, float[]> Constants)
+    {
+        public static ModelGraphNodes Of((SpawnDev.ILGPU.ML.Graph.ModelGraph Graph, Dictionary<string, float[]> Weights) made) => new(made.Graph.Nodes, made.Weights);
+
+        /// <summary>Whether an operator is given exactly these numbers, as an attribute or as a constant.</summary>
+        public bool Holds(int[] numbers) => All.Any(n => n.Inputs.Any(i => Constants.TryGetValue(i, out var c) && c.SequenceEqual(numbers.Select(v => (float)v)))
+            || n.GetTypedAttributes().Any(a => a.Value is long[] v && v.SequenceEqual(numbers.Select(x => (long)x))));
+    }
 
     /// <summary>A file of which only the length is known.</summary>
     private sealed class SfLong(long length) : MemoryStream { public override long Length => length; }

@@ -132,9 +132,9 @@ public abstract class RecurrentOperator(OperatorRegistry reg, string op, int gat
             var (_, numbers, a, b) = RecurrentOptionKernels.Names[kind]; if (numbers > 0 && alphas < alpha.Length) a = alpha[alphas++]; if (numbers > 1 && betas < beta.Length) b = beta[betas++]; return (Kind: kind, A: a, B: b);
         });
         // without the attribute there is no limit
-        float limit = ctx.GetFloat("clip"); bool limited = ctx.Attributes.ContainsKey("clip") && limit > 0f;
-        var layers = Enumerable.Range(0, directions).Select(d => { var f = found[d * each]; var g = each > 1 ? found[d * each + 1] : f; var h = each > 2 ? found[d * each + 2] : g; return new RecurrentOptionKernels.Layer { F = f.Kind, FA = f.A, FB = f.B, G = g.Kind, GA = g.A, GB = g.B, H = h.Kind, HA = h.A, HB = h.B, Limit = limited ? limit : float.MaxValue }; }).ToArray();
-        return (layers, !limited && names.Select((n, i) => string.Equals(n, normal[i % each], StringComparison.OrdinalIgnoreCase)).All(same => same));
+        float limit = ctx.GetFloat("clip"), cell = ctx.GetFloat("cell_clip"); bool limited = ctx.Attributes.ContainsKey("clip") && limit > 0f, kept = ctx.Attributes.ContainsKey("cell_clip") && cell > 0f;       // cell_clip is TensorFlow Lite's: a limit of the cell itself
+        var layers = Enumerable.Range(0, directions).Select(d => { var f = found[d * each]; var g = each > 1 ? found[d * each + 1] : f; var h = each > 2 ? found[d * each + 2] : g; return new RecurrentOptionKernels.Layer { F = f.Kind, FA = f.A, FB = f.B, G = g.Kind, GA = g.A, GB = g.B, H = h.Kind, HA = h.A, HB = h.B, Limit = limited ? limit : float.MaxValue, CellLimit = kept ? cell : float.MaxValue }; }).ToArray();
+        return (layers, !limited && !kept && names.Select((n, i) => string.Equals(n, normal[i % each], StringComparison.OrdinalIgnoreCase)).All(same => same));
     }
 }
 

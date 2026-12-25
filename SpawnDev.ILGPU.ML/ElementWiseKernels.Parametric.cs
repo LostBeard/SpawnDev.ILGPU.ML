@@ -66,11 +66,12 @@ public partial class ElementWiseKernels
         return x * (1f + x * (1f / 2f) * (1f + x * (1f / 3f) * (1f + x * (1f / 4f) * (1f + x * (1f / 5f) * (1f + x * (1f / 6f) * (1f + x * (1f / 7f) * (1f + x * (1f / 8f))))))));
     }
 
-    /// <summary>What an integer type of <paramref name="bits"/> bits keeps of a whole number: the value modulo 2^bits, in the type's range. Every step is exact in a float.</summary>
+    /// <summary>What an integer type of <paramref name="bits"/> bits keeps of a whole number: the value modulo 2^bits, in the type's range. A value in the range already is left alone: a small negative one plus 2^32 has no place in a float.</summary>
     internal static float WrapIntegerOf(float x, float bits, float signed)
     {
-        float range = PowerOfTwo((int)bits), wrapped = x - MathF.Floor(x * PowerOfTwo(-(int)bits)) * range;
-        return signed > 0f && wrapped >= range * 0.5f ? wrapped - range : wrapped;
+        float range = PowerOfTwo((int)bits), low = signed > 0f ? range * -0.5f : 0f;
+        if (x >= low && x < low + range) return x;
+        return x - MathF.Floor(x * PowerOfTwo(-(int)bits) + (signed > 0f ? 0.5f : 0f)) * range;
     }
 
     /// <summary>The nearest whole number, of two the even one; without MathF.Round, which not every backend has as such.</summary>

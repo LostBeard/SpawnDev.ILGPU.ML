@@ -12,7 +12,7 @@ public class PadKernel(Accelerator accelerator) : IDisposable
 
     /// <summary>
     /// <paramref name="pads"/>: what is added before each dimension, then what is added after each; negative amounts are cut off first. <paramref name="mode"/>: 0 = the constant, 1 = the edge,
-    /// 2 = reflected (the edge itself is not repeated), 3 = wrapped around.
+    /// 2 = reflected (the edge itself is not repeated), 3 = wrapped around, 4 = reflected with the edge repeated.
     /// </summary>
     public void Forward(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int[] inputShape, int[] pads, int mode = 0, float constantValue = 0f)
     {
@@ -49,9 +49,9 @@ public class PadKernel(Accelerator accelerator) : IDisposable
                 else
                 {
                     // reflected: there and back again is one period
-                    int period = mode == 3 ? length : IntrinsicMath.Max(1, 2 * (length - 1));
+                    int period = mode == 3 ? length : mode == 4 ? 2 * length : IntrinsicMath.Max(1, 2 * (length - 1));
                     at %= period; if (at < 0) at += period;
-                    if (at >= length) at = period - at;
+                    if (at >= length) at = mode == 4 ? period - 1 - at : period - at;
                 }
             }
             from += at * p[5 + 4 * d];

@@ -109,6 +109,10 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 180000)]
     public Task ControlFlow_Loop_AStateGrowsFromNothing() => ControlFlowBodies("a_state_grows_from_nothing");
 
+    /// <summary>A Reshape to a shape without numbers makes a scalar; in a body this stopped the load.</summary>
+    [TestMethod(Timeout = 180000)]
+    public Task ControlFlow_Loop_ANumberMadeInTheBody() => ControlFlowBodies("a_number_made_in_a_body");
+
     /// <summary>A loop hands its buffers back, and so do lists: once warm, a run of the same shapes allocates nothing on the device.</summary>
     [TestMethod(Timeout = 180000)]
     public async Task ControlFlow_LoopAndScan_AllocateNothingOnceWarm() => await RunTest(async accelerator =>

@@ -95,6 +95,10 @@ These use `OperatorInputReader.Require` (sync readback on desktop; throws if unr
 
 Internal (names of this library, not of a file): `FusedAttention`, `FusedLinear`, `FusedScaledMatMul`, `RoPE`, `ShortConv`, `AddRMSNorm`, `SiLU`, `Affine`, `SkipAdd` and others.
 
+### From MediaPipe
+
+`MaxPoolingWithArgmax2D`, `MaxUnpooling2D`, `TransformTensorBilinear`, `Landmarks2TransformMatrix` and `Resampler` are MediaPipe's additions to TensorFlow Lite. They are in no ONNX file; the TensorFlow Lite converter writes them ([tflite.md](tflite.md)).
+
 ### Graph fusions (`GraphOptimizer`)
 
 ONNX graphs are rewritten before they run (`InferenceSession` with optimization on, the default). Each pass below changes what executes, never the result

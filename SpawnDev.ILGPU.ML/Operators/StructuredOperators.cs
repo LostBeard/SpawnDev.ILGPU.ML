@@ -461,6 +461,8 @@ public class ConvOperator(OperatorRegistry reg) : IOnnxOperator, IPrecisionAware
             int inW = xShape.Length >= 4 ? xShape[LayoutHelper.WidthAxis(fmt)] : 1;
             int kHa = wShape.Length >= 4 ? wShape[LayoutHelper.HeightAxis(fmt)] : (wShape.Length >= 3 ? wShape[2] : 1);
             int kWa = wShape.Length >= 4 ? wShape[LayoutHelper.WidthAxis(fmt)] : (wShape.Length >= 3 ? (wShape.Length > 3 ? wShape[3] : 1) : 1);
+            var apart = ctx.GetInts("dilations"); int apartH = apart.Length > 0 ? apart[0] : 1, apartW = apart.Length > 1 ? apart[1] : apartH;      // a dilated kernel covers more, as InferOutputShapes counts it
+            kHa = apartH * (kHa - 1) + 1; kWa = apartW * (kWa - 1) + 1;
             int padH = Math.Max(0, ((int)Math.Ceiling((double)inH / stride) - 1) * stride + kHa - inH);
             int padW = Math.Max(0, ((int)Math.Ceiling((double)inW / strideW) - 1) * strideW + kWa - inW);
             if (autoPad == "SAME_UPPER") { padTop = padH / 2; padBottom = padH - padH / 2; padLeft = padW / 2; padRight = padW - padW / 2; }
@@ -565,9 +567,26 @@ public class ConvOperator(OperatorRegistry reg) : IOnnxOperator, IPrecisionAware
                 inC, inH, inW, outC, kH, kW, stride, padTop, padLeft, padBottom, padRight, dilationH, dilationW);
         return true;
     }
+    /// <summary>A convolution over more than two dimensions, for each of them: stride, dilation, padding before it, length of the result.</summary>
+    private static (int Stride, int Dilation, int Before, int Out)[] Volume(int[] x, int[] w, Dictionary<string, object> attrs)
+    {
+        int rank = x.Length - 2; if (rank > 3 || w.Length != x.Length) throw new NotSupportedException($"Conv of [{string.Join(",", x)}] with weights [{string.Join(",", w)}]: there are one to three spatial dimensions");
+        int[] none = System.Array.Empty<int>(), strides = AttributeLists.Ints(attrs, "strides") ?? none, dilations = AttributeLists.Ints(attrs, "dilations") ?? none, pads = AttributeLists.Ints(attrs, "pads") ?? none;
+        string auto = attrs.TryGetValue("auto_pad", out var a) ? a.ToString()! : "NOTSET"; var plan = new (int, int, int, int)[rank];
+        for (int d = 0; d < rank; d++)
+        {
+            int size = x[2 + d], stride = strides.Length > d ? strides[d] : 1, dilation = dilations.Length > d ? dilations[d] : 1, covers = dilation * (w[2 + d] - 1) + 1, before = 0, after = 0;
+            if (auto.StartsWith("SAME")) { int all = Math.Max(0, ((size + stride - 1) / stride - 1) * stride + covers - size); before = auto == "SAME_UPPER" ? all / 2 : all - all / 2; after = all - before; }
+            else if (auto != "VALID" && pads.Length == 2 * rank) (before, after) = (pads[d], pads[rank + d]);
+            plan[d] = (stride, dilation, before, Math.Max(0, size + before + after - covers + stride) / stride);
+        }
+        return plan;
+    }
+
     public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
     {
         var x = inputs[0]; var w = inputs[1];
+        if (x.Length >= 5) return new[] { Volume(x, w, attrs).Select(d => d.Out).Prepend(w[0]).Prepend(x[0]).ToArray() };
         var fmt = attrs.ContainsKey("_data_format") && attrs["_data_format"].ToString() == "NHWC"
             ? DataFormat.NHWC : DataFormat.NCHW;
         var strides = attrs.ContainsKey("strides") ? ((long[])attrs["strides"]).Select(s => (int)s).ToArray() : new[] { 1, 1 };
@@ -598,7 +617,7 @@ public class ConvOperator(OperatorRegistry reg) : IOnnxOperator, IPrecisionAware
             if (x.Length == 3)
             {
                 int outL = (int)Math.Ceiling((double)x[2] / strides[0]);
-                int padTotal = Math.Max(0, (outL - 1) * strides[0] + w[2] - x[2]);
+                int apart = AttributeLists.Ints(attrs, "dilations") is { Length: > 0 } given ? given[0] : 1, padTotal = Math.Max(0, (outL - 1) * strides[0] + apart * (w[2] - 1) + 1 - x[2]);
                 pads = new[] { padTotal / 2, padTotal - padTotal / 2 };
             }
             else
@@ -724,6 +743,14 @@ public class ConvOperator(OperatorRegistry reg) : IOnnxOperator, IPrecisionAware
     private void ExecuteCore(OnnxOpContext ctx, int act)
     {
         var x = ctx.Inputs[0]; var w = ctx.Inputs[1];
+        if (x.Shape.Length >= 5)
+        {
+            var plan = Volume(x.Shape, w.Shape, ctx.Attributes); int groups = ctx.GetInt("group", 1); if (groups < 1 || x.Shape[1] % groups != 0 || w.Shape[0] % groups != 0 || w.Shape[1] != x.Shape[1] / groups) throw new InvalidDataException($"Conv of [{string.Join(",", x.Shape)}] with weights [{string.Join(",", w.Shape)}] in {groups} groups");
+            if (LowPWeightDispatch.IsLowP(w)) throw new NotSupportedException($"Conv over three dimensions with {w.DType} weights");
+            reg.ConvND.Forward(x.Data, w.Data, ctx.Inputs.Length > 2 && ctx.Inputs[2] != null ? ctx.Inputs[2].Data : reg.GetOrCreateZeroBias(w.Shape[0]), ctx.Outputs[0].Data, x.Shape[0], x.Shape[1], w.Shape[0], groups, x.Shape[2..], plan.Select(d => d.Out).ToArray(), w.Shape[2..],
+                plan.Select(d => d.Stride).ToArray(), plan.Select(d => d.Dilation).ToArray(), plan.Select(d => d.Before).ToArray());
+            return;
+        }
         var fmt = ctx.Format;
         var (stride, strideW, padTop, padLeft, padBottom, padRight, dilationH, dilationW) =
             ResolveConv2DSpatialParams(ctx, x.Shape, w.Shape, fmt);
@@ -821,6 +848,7 @@ public class ConvOperator(OperatorRegistry reg) : IOnnxOperator, IPrecisionAware
             else if (group > 1 && inC % group == 0 && outC % group == 0)
             {
                 // General grouped convolution: split into groups, conv each, concat
+                if (fmt == DataFormat.NHWC) throw new NotSupportedException($"Conv with group={group} and the channels last: a group is no slice of the picture there; transpose it");
                 int inCPerGroup = inC / group;
                 int outCPerGroup = outC / group;
                 // Per IMAGE as well as per group: a group's channels are contiguous only within one image, so the

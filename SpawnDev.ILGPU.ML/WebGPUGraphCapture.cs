@@ -236,6 +236,7 @@ public sealed class WebGPUGraphCapture : IDisposable
     public static async Task<WebGPUGraphCapture?> TryCaptureAsync(InferenceSession session, Dictionary<string, Tensor> inputs,
         bool? keepDrains = null)
     {
+        if (session.HasVariables) return null;             // a replay would not carry them on
         bool keep = keepDrains ?? KeepDrainsDuringCapture;
         var acc = session.Accelerator;
         if (acc is not WebGPUAccelerator webGpu) return null;

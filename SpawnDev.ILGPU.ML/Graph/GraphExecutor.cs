@@ -1301,6 +1301,9 @@ public class GraphExecutor : IDisposable
     /// <summary>Data layout format (NCHW for ONNX, NHWC for TFLite).</summary>
     public DataFormat Format { get; set; } = DataFormat.NCHW;
 
+    /// <summary>The layout of one node: a graph from TensorFlow has pictures with the channels last, and between them nodes that take them first.</summary>
+    private DataFormat FormatOf(Dictionary<string, object> attributes) => attributes.TryGetValue("_data_format", out var own) && own is string name ? name == "NHWC" ? DataFormat.NHWC : DataFormat.NCHW : Format;
+
     /// <summary>Whether TurboQuant KV cache compression is active for this model.</summary>
     public bool HasKVCache => _kvCache != null;
 
@@ -2139,20 +2142,20 @@ public class GraphExecutor : IDisposable
                 && runtimeOutputShapes.Length > 0 && runtimeOutputShapes[0].Length == 4)
             {
                 var xShapeC = nodeInputs[0]!.Shape;
-                var wShapeC = nodeInputs[1]!.Shape;
+                var wShapeC = nodeInputs[1]!.Shape; var formatC = FormatOf(node.Attributes);
                 var convCtx = new OnnxOpContext
                 {
                     Inputs = nodeInputs,
                     Outputs = System.Array.Empty<Tensor>(),
                     Attributes = node.Attributes,
                     Pool = _pool,
-                    Format = Format,
+                    Format = formatC,
                     InputNames = node.InputNames,
                 };
                 var (strideC, strideWC, padTopC, padLeftC, padBottomC, padRightC, dilationHC, dilationWC) =
-                    SpawnDev.ILGPU.ML.Operators.ConvOperator.ResolveConv2DSpatialParams(convCtx, xShapeC, wShapeC, Format);
-                var (_, inCC, inHC, inWC) = LayoutHelper.GetDims(xShapeC, Format);
-                var (outCC, _, kHC, kWC) = LayoutHelper.GetWeightDims(wShapeC, Format);
+                    SpawnDev.ILGPU.ML.Operators.ConvOperator.ResolveConv2DSpatialParams(convCtx, xShapeC, wShapeC, formatC);
+                var (_, inCC, inHC, inWC) = LayoutHelper.GetDims(xShapeC, formatC);
+                var (outCC, _, kHC, kWC) = LayoutHelper.GetWeightDims(wShapeC, formatC);
 
                 // DEPTHWISE: w[0] is NOT the output channel count. A depthwise weight is [1,kH,kW,C] in NHWC
                 // (and [C,1,kH,kW] with group==C in NCHW), so GetWeightDims reports outC=1 and the channel
@@ -2177,9 +2180,9 @@ public class GraphExecutor : IDisposable
                 if (outHC > 0 && outWC > 0)
                 {
                     var resolvedC = (int[])xShapeC.Clone();   // rank 4; batch (axis 0) passes through
-                    resolvedC[LayoutHelper.ChannelAxis(Format)] = outCC;
-                    resolvedC[LayoutHelper.HeightAxis(Format)] = outHC;
-                    resolvedC[LayoutHelper.WidthAxis(Format)] = outWC;
+                    resolvedC[LayoutHelper.ChannelAxis(formatC)] = outCC;
+                    resolvedC[LayoutHelper.HeightAxis(formatC)] = outHC;
+                    resolvedC[LayoutHelper.WidthAxis(formatC)] = outWC;
                     if (!resolvedC.SequenceEqual(runtimeOutputShapes[0]))
                         runtimeOutputShapes = new[] { resolvedC };
                 }
@@ -2641,7 +2644,7 @@ public class GraphExecutor : IDisposable
                 Outputs = nodeOutputs,
                 Attributes = node.Attributes,
                 Pool = _pool,
-                Format = Format,
+                Format = FormatOf(node.Attributes),
                 InputNames = node.InputNames,
                 OutputNames = node.OutputNames,
                 ConstantValues = runtimeConstants,
@@ -4058,7 +4061,7 @@ public class GraphExecutor : IDisposable
                 Outputs = Array.Empty<Tensor>(),
                 Attributes = n.Attributes,
                 Pool = _pool,
-                Format = Format,
+                Format = FormatOf(n.Attributes),
                 InputNames = n.InputNames,
                 ConstantValues = runtimeConstants,
                 IsInitializer = _isInitializer,
@@ -4649,20 +4652,20 @@ public class GraphExecutor : IDisposable
                 && runtimeOutputShapes.Length > 0 && runtimeOutputShapes[0].Length == 4)
             {
                 var xShapeC = nodeInputs[0]!.Shape;
-                var wShapeC = nodeInputs[1]!.Shape;
+                var wShapeC = nodeInputs[1]!.Shape; var formatC = FormatOf(node.Attributes);
                 var convCtx = new OnnxOpContext
                 {
                     Inputs = nodeInputs,
                     Outputs = System.Array.Empty<Tensor>(),
                     Attributes = node.Attributes,
                     Pool = _pool,
-                    Format = Format,
+                    Format = formatC,
                     InputNames = node.InputNames,
                 };
                 var (strideC, strideWC, padTopC, padLeftC, padBottomC, padRightC, dilationHC, dilationWC) =
-                    SpawnDev.ILGPU.ML.Operators.ConvOperator.ResolveConv2DSpatialParams(convCtx, xShapeC, wShapeC, Format);
-                var (_, inCC, inHC, inWC) = LayoutHelper.GetDims(xShapeC, Format);
-                var (outCC, _, kHC, kWC) = LayoutHelper.GetWeightDims(wShapeC, Format);
+                    SpawnDev.ILGPU.ML.Operators.ConvOperator.ResolveConv2DSpatialParams(convCtx, xShapeC, wShapeC, formatC);
+                var (_, inCC, inHC, inWC) = LayoutHelper.GetDims(xShapeC, formatC);
+                var (outCC, _, kHC, kWC) = LayoutHelper.GetWeightDims(wShapeC, formatC);
 
                 // DEPTHWISE: w[0] is NOT the output channel count. A depthwise weight is [1,kH,kW,C] in NHWC
                 // (and [C,1,kH,kW] with group==C in NCHW), so GetWeightDims reports outC=1 and the channel
@@ -4687,9 +4690,9 @@ public class GraphExecutor : IDisposable
                 if (outHC > 0 && outWC > 0)
                 {
                     var resolvedC = (int[])xShapeC.Clone();   // rank 4; batch (axis 0) passes through
-                    resolvedC[LayoutHelper.ChannelAxis(Format)] = outCC;
-                    resolvedC[LayoutHelper.HeightAxis(Format)] = outHC;
-                    resolvedC[LayoutHelper.WidthAxis(Format)] = outWC;
+                    resolvedC[LayoutHelper.ChannelAxis(formatC)] = outCC;
+                    resolvedC[LayoutHelper.HeightAxis(formatC)] = outHC;
+                    resolvedC[LayoutHelper.WidthAxis(formatC)] = outWC;
                     if (!resolvedC.SequenceEqual(runtimeOutputShapes[0]))
                         runtimeOutputShapes = new[] { resolvedC };
                 }
@@ -5219,7 +5222,7 @@ public class GraphExecutor : IDisposable
                     && !_graph.OutputNames.Contains(srcName) && _pool.Rename(srcName, outName, src))
                 {
                     var shape = src.Shape;
-                    var (nN, nC, _, _) = shape.Length >= 4 ? LayoutHelper.GetDims(shape, Format)
+                    var (nN, nC, _, _) = shape.Length >= 4 ? LayoutHelper.GetDims(shape, FormatOf(node.Attributes))
                         : (shape[0], shape.Length > 1 ? shape[1] : 1, 1, 1);
                     int sp = src.ElementCount / (nN * nC);
                     _normalization.InstanceNormInPlace(src.Data, nodeInputs[1].Data, nodeInputs[2].Data, nN, nC, sp);
@@ -5346,7 +5349,7 @@ public class GraphExecutor : IDisposable
                 Outputs = nodeOutputs,
                 Attributes = decodeAttrs ?? node.Attributes,
                 Pool = _pool,
-                Format = Format,
+                Format = FormatOf(node.Attributes),
                 InputNames = node.InputNames,
                 OutputNames = node.OutputNames,
                 ConstantValues = runtimeConstants,
@@ -6461,8 +6464,9 @@ public class GraphExecutor : IDisposable
                             if (attribute is Onnx.OnnxGraphProto body)
                                 for (int o = node.OpType == "Loop" ? 1 : 0, k = 0; o < body.Outputs.Count; o++, k++) Set(k, body.Outputs[o].ElementType);
                         break;
-                    case "ArgMax": case "ArgMin": case "Shape": case "Size": case "NonZero": case "NonMaxSuppression":
+                    case "ArgMax": case "ArgMin": case "Shape": case "Size": case "NonZero":
                         SetAll(Onnx.OnnxDataType.INT64); break;
+                    case "NonMaxSuppression": Set(0, Onnx.OnnxDataType.INT64); Set(1, Onnx.OnnxDataType.FLOAT); break;
                     case "Equal": case "Greater": case "GreaterOrEqual": case "Less": case "LessOrEqual": case "Not": case "And": case "Or": case "Xor": case "IsInf": case "IsNaN":
                         SetAll(Onnx.OnnxDataType.BOOL); break;
                     // Range was missing once, so an int64 arange and everything computed from it ran with FLOAT semantics (Div no longer truncated): RaCo-ALIKED's keypoint row/column

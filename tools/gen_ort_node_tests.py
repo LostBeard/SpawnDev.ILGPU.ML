@@ -644,6 +644,23 @@ x, b, r = normal(2, 5, 6), normal(6), normal(2, 5, 6)
 for op in ("BiasDropout", "BitmaskBiasDropout"): add(op.lower(), op, dict(data=x, bias=b, residual=r, ratio=np.array(.5, np.float32), training_mode=np.array(False)), instead=f32(x + b + r)); add(op.lower() + "_no_residual", op, dict(data=x, bias=b), instead=f32(x + b))
 add("bitmaskdropout", "BitmaskDropout", dict(data=x, ratio=np.array(.5, np.float32)), instead=[x])
 
+# ── ONNX's Conv where the standard's own cases have none: volumes, and a dilated kernel that keeps the size ──
+def conv(name, x, w, bias=True, **a):
+    given, right = dict(X=x, W=w, B=normal(w.shape[0]) if bias else None), None
+    if "auto_pad" in a and "dilations" in a:       # ONNX Runtime refuses the two together: the same with the padding the standard's formula gives
+        n, d = x.ndim - 2, a["dilations"]; steps = a.get("strides", [1] * n); all = [max(0, (-(-x.shape[2 + i] // steps[i]) - 1) * steps[i] + d[i] * (w.shape[2 + i] - 1) + 1 - x.shape[2 + i]) for i in range(n)]
+        first = [p // 2 if a["auto_pad"] == "SAME_UPPER" else p - p // 2 for p in all]
+        model = h.make_model(h.make_graph([h.make_node("Conv", list("XWB"), ["y"], pads=first + [p - q for p, q in zip(all, first)], **{k: v for k, v in a.items() if k != "auto_pad"})], "right", [h.make_tensor_value_info(k, 1, v.shape) for k, v in given.items()], [h.make_empty_tensor_value_info("y")]), opset_imports=[h.make_opsetid("", 21)], ir_version=10)
+        right = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, given); assert right[0].shape[2:] == tuple(-(-x.shape[2 + i] // steps[i]) for i in range(n))
+    add("conv_" + name, "Conv", given, const=("W", "B"), domain="", rtol=1e-4, atol=1e-5, instead=right, **a)
+x = normal(2, 4, 5, 6, 7)
+conv("3d", x, normal(3, 4, 2, 3, 3)); conv("3d_no_bias", x, normal(3, 4, 1, 3, 2), bias=False, strides=[1, 2, 3]); conv("3d_pads", x, normal(3, 4, 3, 3, 3), pads=[1, 0, 2, 0, 1, 1], strides=[2, 1, 2]); conv("3d_dilated", x, normal(3, 4, 2, 3, 2), dilations=[2, 1, 3])
+conv("3d_same_upper", x, normal(3, 4, 3, 2, 4), auto_pad="SAME_UPPER", strides=[2, 1, 3]); conv("3d_same_lower", x, normal(3, 4, 3, 2, 4), auto_pad="SAME_LOWER", strides=[2, 1, 3]); conv("3d_same_dilated", x, normal(3, 4, 3, 2, 2), auto_pad="SAME_UPPER", dilations=[2, 3, 1])
+conv("3d_groups", x, normal(6, 2, 2, 3, 3), group=2, pads=[1] * 6); conv("3d_depthwise", x, normal(4, 1, 3, 3, 3), group=4, pads=[1] * 6); conv("3d_one_filter", normal(1, 1, 4, 4, 4), normal(1, 1, 4, 4, 4))
+for which in ("SAME_UPPER", "SAME_LOWER"):
+    conv(f"2d_dilated_{which.lower()}", normal(2, 4, 9, 11), normal(5, 4, 3, 2), auto_pad=which, dilations=[2, 3]); conv(f"2d_dilated_depthwise_{which.lower()}", normal(1, 6, 9, 11), normal(6, 1, 3, 3), auto_pad=which, dilations=[3, 2], group=6)
+    conv(f"1d_dilated_{which.lower()}", normal(2, 4, 17), normal(5, 4, 4), auto_pad=which, dilations=[3], strides=[2])
+
 with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
     for name, data in (("index.json", json.dumps(dict(onnxruntime=ort.__version__, cases=index), separators=(",", ":")).encode()), ("models.bin", models.getvalue()), ("values.bin", values.getvalue())):
         info = zipfile.ZipInfo(name, (2026, 1, 1, 0, 0, 0)); info.compress_type = zipfile.ZIP_DEFLATED; z.writestr(info, data)

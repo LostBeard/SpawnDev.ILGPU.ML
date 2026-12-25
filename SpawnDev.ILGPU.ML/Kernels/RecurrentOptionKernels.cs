@@ -25,8 +25,8 @@ public class RecurrentOptionKernels(Accelerator accelerator)
         public int Step, HasLengths;
         /// <summary>The functions of gates, of new values and of what an LSTM hands out, as <see cref="Names"/> counts them.</summary>
         public int F, G, H;
-        /// <summary>Their numbers, and the limit.</summary>
-        public float FA, FB, GA, GB, HA, HB, Limit;
+        /// <summary>Their numbers, the limit of what goes into them, and the limit of an LSTM's cell.</summary>
+        public float FA, FB, GA, GB, HA, HB, Limit, CellLimit;
     }
 
     /// <summary>How the steps of a layer stand in its input and output.</summary>
@@ -104,6 +104,7 @@ public class RecurrentOptionKernels(Accelerator accelerator)
             a = Activate(Math.Max(-s.Limit, Math.Min(s.Limit, a)), s.F, s.FA, s.FB);
             if (s.Coupled != 0) f = 1f - a; else f = Activate(Math.Max(-s.Limit, Math.Min(s.Limit, f)), s.F, s.FA, s.FB);
             cell = f * cell + a * Activate(Math.Max(-s.Limit, Math.Min(s.Limit, c)), s.G, s.GA, s.GB);
+            cell = Math.Max(-s.CellLimit, Math.Min(s.CellLimit, cell));
             if (s.HasPeephole != 0) o += b[s.POff + s.Hidden + unit] * cell;
             hidden = Activate(Math.Max(-s.Limit, Math.Min(s.Limit, o)), s.F, s.FA, s.FB) * Activate(cell, s.H, s.HA, s.HB);
         }

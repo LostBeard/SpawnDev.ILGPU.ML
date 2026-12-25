@@ -21,6 +21,7 @@ Needs SpawnDev.ILGPU 5.4.97 (recorded WebGPU steps that stop on the device and g
 - **Breaking: no kernel of the library binds more than 8 storage buffers now**, so four more calls take other buffers. `TurboQuantKernels.FusedQuantizedAttention` and `FlashQuantizedAttention` take one `codebook` for keys and values, behind both
   packed views: `(Q, K_packed, V_packed, codebook, K_norms, V_norms, output, ...)`. `RecurrentKernels.LstmStep` takes and gives its state in one buffer each, h of the whole batch and then c, and `GruStep` one `gates` buffer of
   `3 * batch * hidden` values. Models and pipelines need no change.
+- **Breaking, TensorFlow Lite:** `TFLiteBuiltinOps.ToOnnxOpType` is gone, because most operators become more than one node; `TFLiteTensorType` has the numbers of the file format for UInt32, UInt16 and Int4 (they were shifted).
 - **Removed: `Training.QuantizedKVCache`.** Its `FusedAttention` gave noise (it did not transform the query or the result, and its codebook was eight times too coarse for 64 values a head), and nothing in the library used it. `Kernels.QuantizedKVCache` is the one that works: `Append`, `AdvanceToken`, `FlashAttention`.
 
 **Changes what existing models give**
@@ -58,6 +59,15 @@ Needs SpawnDev.ILGPU 5.4.97 (recorded WebGPU steps that stop on the device and g
   out again, and a list made in a branch or a loop was lost at its end. `SequenceInsert` counted places from the end wrongly, `ConcatFromSequence` ignored `axis` and `new_axis`, `SplitToSequence` ignored its sizes and every axis but the
   first, `SequenceMap` gave one output only. Checked against ONNX Runtime.
 - **A `Loop` whose state begins empty, such as a result that grows step by step, runs.** It was taken for a step with nothing to do.
+- **TensorFlow Lite models give what TensorFlow Lite gives**, held against its interpreter in 438 cases of 162 operators. Every released version read a part of these files wrongly:
+  - Operators above number 127 could not be read, and from number 79 on the names were shifted, so 43 operators ran as another one. An operator without a translation was left out without a word, or replaced by one that looks like it.
+    It is refused by its name now.
+  - INT8 weights with a scale for each channel were all unpacked with the scale of the first. Constants of whole numbers, bools and INT16 were not read.
+  - `FULLY_CONNECTED` did not turn its weights, `ARG_MAX` always took the last axis, `CAST` always gave floats, `CONCATENATION` ignored its activation, and the activations RELU_N1_TO_1 and TANH ran as others.
+  - Quantized models round behind every operator to what the file's integers can hold, and take and give the file's integers.
+- **`Conv` over three dimensions** (weights of rank 5) gave wrong numbers. `Conv` with `SAME_UPPER` or `SAME_LOWER` padded a dilated kernel as if it had no dilation, and groups with the channels last mixed up the channels.
+- A `Reshape` to a scalar inside a `Loop`, `Scan` or `If` body stopped the load.
+- `MLContext.Create` enables the browser backends' scans and sorts too, as `AllAcceleratorsAsync` does. A page that added WebGPU alone could not run `ScatterND` or `ScatterElements` with more than a few values to add up.
 - **Graph fusions no longer remove a value that an `If`, `Loop` or `Scan` body reads, or that the caller asked for as an output.** Two normalization fusions did.
 - **A download that arrives damaged is refused (desktop).** The sha256 of the stored file is held against the ones the models host and Hugging Face publish; when it is neither, also after asking both again, the file is removed and an
   `IOException` names it and both hashes. Such a file used to load and give wrong results. Files nobody publishes a hash for are kept as before, and so are large files in a browser.
@@ -108,6 +118,8 @@ Needs SpawnDev.ILGPU 5.4.97 (recorded WebGPU steps that stop on the device and g
   `GatherBlockQuantized`, `QMoE`, `MoE`, the fused layers of BERT, T5, Gemma and Stable Diffusion, and the quantized ones. Checked against ONNX Runtime 1.32 in 603 cases. [Docs/operators.md](Docs/operators.md) lists what is missing; a model that needs one of
   those is refused by its name.
 - **Weights of a few bits in ONNX files stay packed on the device** (`MatMulNBits`, `GatherBlockQuantized`, `QMoE`, `DequantizePacked`), instead of taking 4 bytes each.
+- **TensorFlow Lite: all built-in operators that have a kernel there**, except those for text and 64-bit random numbers. Also branches, loops and calls, variables, states of recurrent layers
+  (`session.HasVariables`, `session.ResetVariables()`), sparse weights, and the custom operators of MediaPipe, speech commands and object detection. [Docs/tflite.md](Docs/tflite.md).
 - ONNX's newer operators: `Attention`, `RotaryEmbedding`, `LinearAttention`, `CausalConvWithState`, `GroupedMatMul`, `DequantizePacked` and the others of onnx 1.24.
 - `ML_SLOW_STEPS=5` (or `SlowSteps.Report = 5`) writes the five steps a model kept the device busy longest with, after every asynchronous run. For cards whose driver is reset when one launch takes too long: the error names another step then.
 
