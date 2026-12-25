@@ -583,7 +583,7 @@ public class OperatorRegistry : IDisposable
     internal long ReleaseScratch()
     {
         if (ScratchPinned) return 0;
-        long freed = Conv2D.ReleaseScratch() + ConvGemm.ReleaseScratch() + FusedAttention.ReleaseScratch() + FusedDequant.ReleaseScratch() + Scatter.ReleaseScratch();
+        long freed = Conv2D.ReleaseScratch() + ConvGemm.ReleaseScratch() + FusedAttention.ReleaseScratch() + FusedDequant.ReleaseScratch() + FusedDequantGather.ReleaseScratch() + Scatter.ReleaseScratch();
         foreach (var op in _ops.Values) freed += op switch { FusedAttentionOperator attention => attention.ReleaseScratch(), FusedLinearOperator linear => linear.ReleaseScratch(), _ => 0 };
         return freed;
     }

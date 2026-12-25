@@ -114,7 +114,8 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 120000)]
     public async Task Session_ReleaseWorkingMemory_FreesTheQuantizedScratch() => await RunTest(async accelerator =>
     {
-        const int vocab = 512, tokens = 24; var rnd = new Random(4); using var ids = accelerator.Allocate1D(Enumerable.Range(0, tokens).Select(_ => (float)rnd.Next(vocab)).ToArray());
+        // the CPU accelerator needs over 300 s for the larger case
+        bool few = accelerator.AcceleratorType == AcceleratorType.CPU; int vocab = few ? 32 : 512, tokens = few ? 3 : 24; var rnd = new Random(4); using var ids = accelerator.Allocate1D(Enumerable.Range(0, tokens).Select(_ => (float)rnd.Next(vocab)).ToArray());
         using var session = InferenceSession.CreateFromGGUF(accelerator, BuildTinyQuantizedLlamaGGUF(256, vocab, 320, 64, new Random(3)));
         async Task<float[]> Run()
         {
@@ -122,9 +123,14 @@ public abstract partial class MLTestBase
             var logits = o.Values.First(); var got = await logits.Data.SubView(0, logits.ElementCount).CopyToHostAsync(); session.ReturnOutputs(o); return got;
         }
         await accelerator.SynchronizeAsync(); long loaded = accelerator.AllocatedDeviceBytes; var had = HeldBuffers(session).Select(b => b.Buffer).ToHashSet();
-        var first = await Run(); await accelerator.SynchronizeAsync(); long used = accelerator.AllocatedDeviceBytes - loaded, pool = session.PooledFreeBytes, released = session.ReleaseWorkingMemory();
+        var first = await Run(); await accelerator.SynchronizeAsync();
+        // what the quantized products hold for themselves; without packed activations (no subgroups) that is only their parameters, too little for the count of bytes below
+        List<string> Own() => HeldBuffers(session).Where(b => !had.Contains(b.Buffer) && b.Path.Contains("FusedDequant")).Select(b => $"{b.Path}: {b.Buffer.LengthInBytes}").ToList();
+        if (Own().Count == 0) throw new Exception("the quantized products hold no buffer after a run: this tests nothing");
+        long used = accelerator.AllocatedDeviceBytes - loaded, pool = session.PooledFreeBytes, released = session.ReleaseWorkingMemory();
         await accelerator.SynchronizeAsync(); long kept = accelerator.AllocatedDeviceBytes - loaded; Console.WriteLine($"[scratch] {accelerator.AcceleratorType}: quantized model: pool {pool >> 10} KB, kernels {(released - pool) >> 10} KB, kept {kept}");
         if (kept > 64 << 10) throw new Exception($"{kept} of {used} bytes stay after ReleaseWorkingMemory: {NewBuffers(session, had)}");
+        if (Own() is { Count: > 0 } own) throw new Exception($"after ReleaseWorkingMemory the quantized products still hold {string.Join(", ", own)}");
         if (!(await Run()).AsSpan().SequenceEqual(first)) throw new Exception("other logits after the memory was released");
     });
 }

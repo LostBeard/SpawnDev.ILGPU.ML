@@ -61,6 +61,8 @@ public abstract partial class MLTestBase
             {
                 (4, 2, 64, 0, 300, true, 0, 0, 0, true), (6, 2, 64, 10, 260, true, 0, 0, 6, false), (16, 2, 256, 2160, 140, true, 0, 0, 0, true), (4, 4, 72, 0, 270, false, 0, 0, 0, false),
                 (8, 2, 64, 90, 140, true, 70, 0, 8, true), (8, 2, 64, 100, 140, true, 0, 16, 0, true),
+                // a window and lists longer than the keys the first slices have behind them: those slices walk fewer chunks
+                (8, 2, 64, 0, 300, true, 290, 0, 0, true), (8, 2, 64, 8, 300, true, 0, 70, 0, true),
             })
             {
                 const int block = 4; int keys = before + queries, eff = window > 0 ? window : int.MaxValue;
@@ -114,7 +116,7 @@ public abstract partial class MLTestBase
             (12, 12, 64, F32, 197, 197, 0, false, true, noShuffles), (16, 16, 72, F32, 192, 192, 0, true, true, true), (16, 2, 256, BF16, 256, 256, 0, true, true, true), (16, 2, 256, BF16, 64, 64, 0, false, false, true),
             (4, 1, 256, BF16, 256, 256, 0, false, false, true), (64, 8, 64, BF16, 256, 1024, 128, true, true, true), (64, 8, 64, BF16, 64, 64, 0, false, true, true), (8, 8, 128, BF16, 1024, 1024, 0, true, true, true),
             (8, 8, 128, F32, 1024, 1024, 0, false, false, false), (64, 8, 64, F32, 1024, 1024, 0, false, true, noShuffles), (16, 2, 256, F32, 1024, 1024, 0, true, true, true), (4, 4, 256, BF16, 256, 1024, 128, false, false, true),
-            (16, 2, 256, F32, 1024, 1024, 128, false, false, true),
+            (16, 2, 256, F32, 1024, 1024, 128, false, false, true), (32, 8, 128, BF16, 256, 1024, 128, true, true, true),
             // fp16: WebGPU's other kernels read it natively where the browser has shader-f16
             (64, 8, 64, F16, 1024, 1024, 0, true, true, noShuffles || emulated), (32, 8, 128, F16, 256, 256, 0, true, true, emulated), (32, 8, 128, F16, 1024, 1024, 0, true, true, true), (4, 1, 256, F16, 256, 256, 0, false, false, emulated),
             (16, 2, 256, F16, 256, 256, 0, true, true, true),

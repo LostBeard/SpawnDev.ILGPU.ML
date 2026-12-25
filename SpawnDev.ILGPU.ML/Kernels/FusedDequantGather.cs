@@ -30,7 +30,7 @@ public class FusedDequantGather : IDisposable
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<int, Stride1D.Dense>>? _kernelQ4_0, _kernelQ8_0, _kernelQ4_K, _kernelQ6_K, _kernelMXFP4, _kernelQ5_0, _kernelQ4_1, _kernelF16, _kernelBF16, _kernelIQ4NL, _kernelQ5_K;
 
-    // Per-shape params cache; never disposed mid-session (WebGPU pending-dispatch rule).
+    // Per-shape params cache: one for each length of prompt; freed by ReleaseScratch only.
     private readonly Dictionary<(int numIdx, int rowLength, int rows), MemoryBuffer1D<int, Stride1D.Dense>> _paramsBufs = new();
 
     public FusedDequantGather(Accelerator accelerator) => _accelerator = accelerator;
@@ -422,10 +422,15 @@ public class FusedDequantGather : IDisposable
         output[idx] = d * sc * q;
     }
 
-    public void Dispose()
+    public void Dispose() => ReleaseScratch();
+
+    /// <summary>Frees the parameter buffers and the code book; a gather that needs them makes them again. Only when every launch issued so far has finished. Returns the bytes freed.</summary>
+    internal long ReleaseScratch()
     {
-        foreach (var buf in _paramsBufs.Values) buf.Dispose();
+        long freed = _iqTable?.LengthInBytes ?? 0;
+        foreach (var buf in _paramsBufs.Values) { freed += buf.LengthInBytes; buf.Dispose(); }
         _paramsBufs.Clear();
         _iqTable?.Dispose(); _iqTable = null;
+        return freed;
     }
 }

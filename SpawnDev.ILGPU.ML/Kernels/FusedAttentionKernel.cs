@@ -57,10 +57,8 @@ public partial class FusedAttentionKernel : IDisposable
     // reads it when sinkCount > 0). gpt-oss/OpenAI-MoE attention passes real per-head sink logits.
     private MemoryBuffer1D<float, Stride1D.Dense>? _dummySinks;
 
-    // Params-buffer ring: each call gets its own slot (per-layer window/kvOffset/seqKV differ within one batched
-    // command encoder, so a single mutated buffer would feed pending dispatches the WRONG params), but the ring
-    // bounds memory - a slot is reused only after RingSize subsequent calls, far past any realistic unflushed
-    // batch depth. Each slot is allocated ONCE (at ParamSize) and reused via CopyFromCPU; an earlier version did
+    // Params-buffer ring: each call gets its own slot. From the time when WebGPU gave a queued launch the params of a later
+    // call; ILGPU now keeps an upload behind the launches queued before it, on every backend. Each slot is allocated ONCE (at ParamSize) and reused via CopyFromCPU; an earlier version did
     // a fresh Allocate1D per call (~48 attention nodes/token => ~48 tiny GPU allocs/token).
     private const int RingSize = 64;
     private const int ParamSize = 24; // >= the largest params array (ForwardStrided with a key list = 18 ints); kernel reads only the prefix

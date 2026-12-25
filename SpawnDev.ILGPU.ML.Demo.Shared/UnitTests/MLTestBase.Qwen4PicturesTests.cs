@@ -162,6 +162,7 @@ public abstract partial class MLTestBase
             async Task<int[]> Want(int[] p, params Pipelines.EncodedPicture[] pictures) { Pipelines.GgufGenerator.EnablePrefixCache = false; try { return (await fresh.GenerateAsync(p, config, pictures: pictures)).GeneratedTokenIds; } finally { Pipelines.GgufGenerator.EnablePrefixCache = true; } }
             void Same(int[] got, int[] want, string what) { if (!got.SequenceEqual(want)) throw new Exception($"{what}: {string.Join(" ", got)}, afresh {string.Join(" ", want)}"); }
             int[] text = Ids(45); var wantText = (await fresh.GenerateFirstTokenIdsAsync(text, config)).ids;       // before it has seen a picture
+            int[] fork = start.Concat(Ids(27)).ToArray(); var wantFork = few ? null : (await fresh.GenerateFirstTokenIdsAsync(fork, config)).ids;
             var wantOne = await Want(prompt, one); var wantTwo = await Want(prompt, two);
             if (wantOne.SequenceEqual(wantTwo)) throw new Exception("the two pictures give one answer: this tests nothing");
             foreach (var (drafts, chunk) in few ? new[] { (true, 7) } : new[] { (false, int.MaxValue), (false, 7), (true, int.MaxValue), (true, 7) })
@@ -183,6 +184,13 @@ public abstract partial class MLTestBase
             using var large = Picture(4, 12, 12);
             await Refused(() => fresh.GenerateAsync(prompt, config, pictures: new[] { large }), "a picture larger than the context");
             await Want(prompt, one); Same((await fresh.GenerateFirstTokenIdsAsync(text, config)).ids, wantText, "text alone after a prompt with a picture");
+            // text that shares its beginning with the prompt and goes on where the picture was: an empty context forgets the pictures by itself, one that is gone on with does not
+            if (wantFork != null)
+            {
+                fresh.PlacesToGoOn = _ => (0, start.Length); await fresh.GenerateAsync(prompt, config, pictures: new[] { one });
+                Same((await fresh.GenerateFirstTokenIdsAsync(fork, config)).ids, wantFork, "text in the place of the picture");
+                if (fresh.LastReusedPrefix != start.Length) throw new Exception($"the text went on from token {fresh.LastReusedPrefix}, not from {start.Length}: this tests nothing");
+            }
             Console.WriteLine($"[qwen4 pictures] {accelerator.AcceleratorType}: pictures of one size get their own answers, follow-ups go on behind them");
         }
         finally { Pipelines.GgufGenerator.EnablePrefixCache = saved; foreach (var s in sessions) s.Dispose(); }

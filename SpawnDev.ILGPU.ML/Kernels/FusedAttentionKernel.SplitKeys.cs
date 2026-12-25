@@ -193,8 +193,8 @@ public partial class FusedAttentionKernel
             for (int first = 0; first < seqQ; first += slice)
             {
                 int count = Math.Min(slice, seqQ - first), sets = (count + shared - 1) / shared, of = chunks;
-                // no query of the slice sees a key past its last one: the triangle of a prompt costs half
-                if (seqQ > StStepQueries && causal && typeof(TKeys) == typeof(AllKeys)) of = Math.Clamp((kvOffset + first + count + StKeys - 1) / StKeys, 1, chunks);
+                // no query of the slice sees a key past its last one: the triangle of a prompt costs half. A window and a list have no more steps than that either (IKeyOrder.StepsTo)
+                if (seqQ > StStepQueries && causal) of = Math.Clamp((kvOffset + first + count + StKeys - 1) / StKeys, 1, chunks);
                 scores(checked(kvHeads * sets * of), scratch, first, of);
                 merge(nHeads * count * headDim, scratch, output, p, sinks, first, count, of);
             }
