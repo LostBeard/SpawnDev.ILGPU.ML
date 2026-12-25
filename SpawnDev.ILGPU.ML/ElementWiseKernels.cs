@@ -4,7 +4,7 @@ using ILGPU.Runtime;
 namespace SpawnDev.ILGPU.ML;
 
 /// <summary>Binary operations for GPU broadcast kernels.</summary>
-public enum BroadcastOp { Add, Sub, Mul, Div, Pow, Less, Greater, Equal, LessOrEqual, GreaterOrEqual, And, Or, Xor, Min, Max, PRelu, Mod, BitwiseAnd, BitwiseOr, BitwiseXor, BitShiftLeft, BitShiftRight, FloorMod }
+public enum BroadcastOp { Add, Sub, Mul, Div, Pow, Less, Greater, Equal, LessOrEqual, GreaterOrEqual, And, Or, Xor, Min, Max, PRelu, Mod, BitwiseAnd, BitwiseOr, BitwiseXor, BitShiftLeft, BitShiftRight, FloorMod, IntDiv }
 
 /// <summary>
 /// Element-wise neural network operations: GELU, ReLU, Add, Mul, AddBias.
@@ -34,6 +34,7 @@ public class ElementWiseKernels : IDisposable
         internal static readonly DelegateSpecialization<Func<float, float, float>> BroadcastMinOp = new(ElementWiseKernels.BroadcastMinOp);
         internal static readonly DelegateSpecialization<Func<float, float, float>> BroadcastMaxOp = new(ElementWiseKernels.BroadcastMaxOp);
         internal static readonly DelegateSpecialization<Func<float, float, float>> BroadcastPReluOp = new(ElementWiseKernels.BroadcastPReluOp);
+        internal static readonly DelegateSpecialization<Func<float, float, float>> BroadcastIntDivOp = new(ElementWiseKernels.BroadcastIntDivOp);
         internal static readonly DelegateSpecialization<Func<float, float, float>> BroadcastModOp = new(ElementWiseKernels.BroadcastModOp);
         internal static readonly DelegateSpecialization<Func<float, float, float>> BroadcastFloorModOp = new(ElementWiseKernels.BroadcastFloorModOp);
         internal static readonly DelegateSpecialization<Func<float, float, float>> BroadcastBitwiseAndOp = new(ElementWiseKernels.BroadcastBitwiseAndOp);
@@ -67,6 +68,7 @@ public class ElementWiseKernels : IDisposable
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>? _addBiasKernel;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>? _addRowBiasKernel;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>? _broadcastMulKernel;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>? _broadcastDivKernel;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>? _broadcastSubKernel;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, float>? _scaleKernel;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _transposeLastTwoKernel;
@@ -185,6 +187,11 @@ public class ElementWiseKernels : IDisposable
         output[idx] = input[idx] * scale[idx % C];
     }
 
+    private static void BroadcastDivImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> a, ArrayView1D<float, Stride1D.Dense> divisor, ArrayView1D<float, Stride1D.Dense> output, int C)
+    {
+        output[idx] = a[idx] / divisor[idx % C];
+    }
+
     /// <summary>Per-ROW broadcast add, in place: data[i] += bias[i / rowLength]. Row-major [rows, rowLength].</summary>
     private static void AddRowBiasImpl(Index1D idx,
         ArrayView1D<float, Stride1D.Dense> data,   // in-place [rows * rowLength]
@@ -255,7 +262,14 @@ public class ElementWiseKernels : IDisposable
     static float BroadcastAddOp(float a, float b) => a + b;
     static float BroadcastSubOp(float a, float b) => a - b;
     static float BroadcastMulOp(float a, float b) => a * b;
-    static float BroadcastDivOp(float a, float b) => b != 0f ? a / b : 0f;
+    static float BroadcastDivOp(float a, float b) => a / b;                 // x / 0 is infinite, 0 / 0 is NaN: as ONNX has it, and as the other two division kernels here
+    /// <summary>The quotient of two integers, cut off toward zero; 0 for a division by 0.</summary>
+    internal static float BroadcastIntDivOp(float a, float b)
+    {
+        if (MathF.Abs(a) >= 2147483648f || MathF.Abs(b) >= 2147483648f) return b != 0f ? MathF.Truncate(a / b) : 0f;       // int64 values beyond an int: fp32 has no exact quotient for them anyway
+        int ib = (int)b;
+        return ib != 0 ? (int)a / ib : 0;
+    }
     static float BroadcastPowOp(float a, float b) => MathF.Pow(a, b);
     // Comparison broadcast ops (return 1.0/0.0). Needed so Less/Greater/Equal actually compare on the GPU
     // N-D broadcast path — without these they silently fell through to Add, collapsing the CLIP causal mask.
@@ -759,6 +773,15 @@ public class ElementWiseKernels : IDisposable
         BroadcastMulKernel(totalElements, input, scale, output, C);
     }
 
+    /// <summary>Broadcast divide: out[i] = a[i] / divisor[i % C].</summary>
+    public void BroadcastDiv(ArrayView1D<float, Stride1D.Dense> a,
+        ArrayView1D<float, Stride1D.Dense> divisor,
+        ArrayView1D<float, Stride1D.Dense> output, int totalElements, int C)
+    {
+        if (C < 1) throw new ArgumentOutOfRangeException(nameof(C), C, "broadcast length must be >= 1");
+        BroadcastDivKernel(totalElements, a, divisor, output, C);
+    }
+
     /// <summary>Scale all elements by a constant: out[i] = in[i] * scalar.</summary>
     public void Scale(ArrayView1D<float, Stride1D.Dense> input,
         ArrayView1D<float, Stride1D.Dense> output, int count, float scalar)
@@ -911,6 +934,7 @@ public class ElementWiseKernels : IDisposable
             BroadcastOp.Min => Specs.BroadcastMinOp,
             BroadcastOp.Max => Specs.BroadcastMaxOp,
             BroadcastOp.PRelu => Specs.BroadcastPReluOp,
+            BroadcastOp.IntDiv => Specs.BroadcastIntDivOp,
             BroadcastOp.Mod => Specs.BroadcastModOp,
             BroadcastOp.FloorMod => Specs.BroadcastFloorModOp,
             BroadcastOp.BitwiseAnd => Specs.BroadcastBitwiseAndOp,
@@ -2381,6 +2405,7 @@ public class ElementWiseKernels : IDisposable
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> MulKernel => _mulKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(MulImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int> AddBiasKernel => _addBiasKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(AddBiasImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int> BroadcastMulKernel => _broadcastMulKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(BroadcastMulImpl);
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int> BroadcastDivKernel => _broadcastDivKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(BroadcastDivImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int> BroadcastSubKernel => _broadcastSubKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(BroadcastSubImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int> AddRowBiasKernel => _addRowBiasKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(AddRowBiasImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, float> ScaleKernel => _scaleKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, float>(ScaleImpl);

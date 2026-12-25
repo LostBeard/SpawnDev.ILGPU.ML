@@ -28,15 +28,7 @@ internal static class BroadcastHelper
         // [1,1,4,1] against [1,1,1,4] is [1,1,4,4]. Writing into it anyway produces a tensor of the wrong
         // shape holding a few correct values, which is how whisper's causal mask came out as "row 0 only"
         // and every decoder position could see the future. Recompute from the REAL input shapes.
-        var trueShape = Tensors.TensorHelpers.BroadcastShape(a.Shape, b.Shape);
-        int trueCount = Tensors.TensorHelpers.ElementCount(trueShape);
-        if (trueCount != ctx.Outputs[0].ElementCount)
-        {
-            if (ctx.Outputs[0].Data.Length >= trueCount)
-                ctx.Outputs[0].Shape = trueShape;      // buffer is big enough; correct the metadata
-            else
-                ctx.Outputs[0] = ctx.Pool.Rent(trueShape, "_broadcast_out");   // executor reads ctx.Outputs after Execute
-        }
+        FitOutput(ctx, Tensors.TensorHelpers.BroadcastShape(a.Shape, b.Shape));
 
         var outShape = ctx.Outputs[0].Shape;
         int outCount = ctx.Outputs[0].ElementCount;
@@ -151,6 +143,17 @@ internal static class BroadcastHelper
                 a.Data, b.Data, ctx.Outputs[0].Data,
                 a.Shape, b.Shape, outShape, gpuOp);
         }
+    }
+
+    /// <summary>Gives the first output the shape its inputs really have (see <see cref="BroadcastBinaryOp"/>), if the compiler expected another size.</summary>
+    internal static void FitOutput(OnnxOpContext ctx, int[] trueShape)
+    {
+        int trueCount = Tensors.TensorHelpers.ElementCount(trueShape);
+        if (trueCount == ctx.Outputs[0].ElementCount) return;
+        if (ctx.Outputs[0].Data.Length >= trueCount)
+            ctx.Outputs[0].Shape = trueShape;      // buffer is big enough; correct the metadata
+        else
+            ctx.Outputs[0] = ctx.Pool.Rent(trueShape, "_broadcast_out");   // executor reads ctx.Outputs after Execute
     }
 
     /// <summary>
@@ -421,6 +424,13 @@ public class ClipOperator(OperatorRegistry reg) : IOnnxOperator
 internal static class BroadcastShapeHelpers
 {
     public static int LastDim(Tensor t) => t.Shape.Length > 0 ? t.Shape[^1] : 0;
+
+    /// <summary>
+    /// Whether <paramref name="b"/> is one value per element of <paramref name="a"/>'s last dimension. The shape decides, never the element count alone: a value per row, [n, 1] against
+    /// [n, n], or per channel, [C, 1, 1] against [C, H, C], has the same count. (Add and Mul had learned that from Stable Diffusion's group norm; Div had not, and a layer norm over a text
+    /// exactly as long as the model is wide divided the columns by the rows' deviations.)
+    /// </summary>
+    public static bool AlongLastDim(Tensor a, Tensor b) => b.ElementCount == LastDim(a) && b.ElementCount == LastDim(b);
 }
 
 public class AddOperator(OperatorRegistry reg) : IOnnxOperator, IPrecisionAwareOperator
@@ -465,7 +475,7 @@ public class AddOperator(OperatorRegistry reg) : IOnnxOperator, IPrecisionAwareO
             output.Data.SubView(0, b.ElementCount).CopyFrom(b.Data.SubView(0, b.ElementCount));
             reg.ElementWise.AddBias(output.Data, a.Data, b.ElementCount, 1);
         }
-        else if (b.ElementCount == BroadcastShapeHelpers.LastDim(a) && b.Shape.Length > 0 && b.Shape[^1] == b.ElementCount)
+        else if (BroadcastShapeHelpers.AlongLastDim(a, b))
         {
             // Last-dim broadcast: copy a → output, then AddBias in-place. The second guard (all of b's
             // elements in its LAST dim) keeps a per-channel bias shaped [C,1,1] — which also satisfies
@@ -542,7 +552,7 @@ public class MulOperator(OperatorRegistry reg) : IOnnxOperator, IPrecisionAwareO
             // Multiplication commutes, so the scalar operand can be the broadcast one.
             reg.ElementWise.BroadcastMul(b.Data, a.Data, ctx.Outputs[0].Data, b.ElementCount, 1);
         }
-        else if (b.ElementCount == BroadcastShapeHelpers.LastDim(a) && b.Shape.Length > 0 && b.Shape[^1] == b.ElementCount)
+        else if (BroadcastShapeHelpers.AlongLastDim(a, b))
         {
             // Last-dim broadcast: a[..., C] * b[C]. The second guard (all of b's elements in its LAST dim)
             // is essential: a per-channel weight shaped [C,1,1] also has ElementCount==a.Shape[^1] when C==W
@@ -618,7 +628,16 @@ public class DivOperator(OperatorRegistry reg) : IOnnxOperator
     public void Execute(OnnxOpContext ctx)
     {
         var a = ctx.Inputs[0]; var b = ctx.Inputs[1];
-        if (a.ElementCount == b.ElementCount && a.ElementCount == ctx.Outputs[0].ElementCount)
+        if (ctx.AllInputsAreInteger())
+        {
+            // ONNX: a quotient of integers is cut off toward zero. It is computed in integers, not as a float quotient that is cut off afterwards: 41 * (1 / 41) is just below 1 in fp32 and
+            // came out as 0, and WebGPU promises a float division only to 2.5 units in the last place. (TensorFlow's floordiv is exported this way: MoveNet's 887 / 48 has to be 18.)
+            ctx.Inputs[1] = DeAliasSecondOperand(ctx, a, b, out var copy);
+            BroadcastBinaryOp(ctx, reg, ElementWiseKernels.BroadcastIntDivOp, BroadcastOp.IntDiv);
+            ctx.Inputs[1] = b; if (copy != null) ctx.Pool.Return(copy);
+            System.Threading.Interlocked.Increment(ref Graph.GraphExecutor.LastRunIntegerDivCount);
+        }
+        else if (a.ElementCount == b.ElementCount && a.ElementCount == ctx.Outputs[0].ElementCount)
         {
             // De-alias if both operands are the same tensor (x / x): WebGPU/WebGL reject binding one
             // buffer to two storage slots (same class of crash as the SD-Turbo Sub aliasing).
@@ -626,52 +645,10 @@ public class DivOperator(OperatorRegistry reg) : IOnnxOperator
             reg.ElementWise.Div(a.Data, bb.Data, ctx.Outputs[0].Data, a.ElementCount);
             if (rented != null) ctx.Pool.Return(rented);
         }
-        else if (b.ElementCount == 1)
-        {
-            // Scalar div: compute reciprocal of scalar, then multiply
-            var recip = ctx.Pool.Rent(b.Shape, "div_recip");
-            reg.ElementWise.Reciprocal(b.Data, recip.Data, 1);
-            reg.ElementWise.BroadcastMul(a.Data, recip.Data, ctx.Outputs[0].Data, a.ElementCount, 1);
-            ctx.Pool.Return(recip);
-        }
-        else if (a.ElementCount == 1 && b.ElementCount > 1)
-        {
-            // Scalar NUMERATOR. Division does not commute, so this cannot reuse the reciprocal trick
-            // above; it goes through the general broadcast. Placed before the last-dim branch because a
-            // rank-0 numerator has no last dimension to read.
-            BroadcastBinaryOp(ctx, reg, (x, y) => y != 0 ? x / y : 0f, BroadcastOp.Div);
-        }
-        else if (b.ElementCount == BroadcastShapeHelpers.LastDim(a))
-        {
-            // Last-dim broadcast: a / b where b is [C]. Compute reciprocal then BroadcastMul
-            var recip = ctx.Pool.Rent(b.Shape, "div_recip_bc");
-            reg.ElementWise.Reciprocal(b.Data, recip.Data, b.ElementCount);
-            reg.ElementWise.BroadcastMul(a.Data, recip.Data, ctx.Outputs[0].Data, a.ElementCount, b.ElementCount);
-            ctx.Pool.Return(recip);
-        }
-        else if (a.Shape.Length >= 2 && b.ElementCount > 1 && b.ElementCount < a.ElementCount)
-        {
-            // General broadcast: compute reciprocal of b, then use BroadcastBinaryOp for multiply
-            // This handles cases like a=[1,257,384] / b=[1,257,1] (per-row scalar division)
-            BroadcastBinaryOp(ctx, reg, (x, y) => y != 0 ? x / y : 0f, BroadcastOp.Div);
-        }
+        else if (a.ElementCount == ctx.Outputs[0].ElementCount && (b.ElementCount == 1 || BroadcastShapeHelpers.AlongLastDim(a, b)))
+            reg.ElementWise.BroadcastDiv(a.Data, b.Data, ctx.Outputs[0].Data, a.ElementCount, b.ElementCount);
         else
-        {
-            BroadcastBinaryOp(ctx, reg, (x, y) => y != 0 ? x / y : 0f, BroadcastOp.Div);
-        }
-
-        // ONNX spec: Div on integer dtypes truncates toward zero (C-style).
-        // TF's tf.floordiv exports as Cast(int)+Div(int,int); without this trunc step
-        // 887/48 reads as 18.479 instead of 18, breaking downstream (argmax mod 48)
-        // keypoint X-coord decode in MoveNet by a uniform ~0.4 per keypoint.
-        // In-place trunc keeps it to one extra single-binding dispatch (WebGPU-safe)
-        // and only when the dtype actually demands it.
-        if (ctx.AllInputsAreInteger())
-        {
-            int outCount = ctx.Outputs[0].ElementCount;
-            reg.ElementWise.TruncateInPlace(ctx.Outputs[0].Data, outCount);
-            System.Threading.Interlocked.Increment(ref Graph.GraphExecutor.LastRunIntegerDivCount);
-        }
+            BroadcastBinaryOp(ctx, reg, (x, y) => x / y, BroadcastOp.Div);
     }
 }
 
@@ -1010,19 +987,14 @@ public class WhereOperator(OperatorRegistry reg) : IOnnxOperator
     public string OpType => "Where";
     public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
     {
-        // ONNX Where: output = broadcast(condition, x, y)
-        // Return the largest shape among the three inputs
-        var best = inputs[0];
-        for (int i = 1; i < inputs.Length; i++)
-            if (inputs[i].Length > best.Length || (inputs[i].Length == best.Length
-                && inputs[i].Aggregate(1, (a, b) => a * b) > best.Aggregate(1, (a, b) => a * b)))
-                best = inputs[i];
-        return new[] { best };
+        // The three broadcast together: a column and a row give a matrix, which is none of the inputs' own shapes.
+        return new[] { TensorHelpers.BroadcastShape(TensorHelpers.BroadcastShape(inputs[0], inputs[1]), inputs[2]) };
     }
     public void Execute(OnnxOpContext ctx)
     {
         var cond = ctx.Inputs[0]; var x = ctx.Inputs[1]; var y = ctx.Inputs[2];
-        if (cond.ElementCount == x.ElementCount && x.ElementCount == y.ElementCount)
+        FitOutput(ctx, TensorHelpers.BroadcastShape(TensorHelpers.BroadcastShape(cond.Shape, x.Shape), y.Shape));
+        if (cond.ElementCount == x.ElementCount && x.ElementCount == y.ElementCount && x.ElementCount == ctx.Outputs[0].ElementCount)
         {
             reg.ElementWise.Where(cond.Data, x.Data, y.Data, ctx.Outputs[0].Data, x.ElementCount);
         }

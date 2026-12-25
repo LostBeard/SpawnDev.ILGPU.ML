@@ -417,6 +417,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         // a spliced If's branch values are part of what the base executor was compiled for
         string? pinsKey = _pins != null ? Onnx.IfSplice.Key(_pins) : null;
         if (pinsKey != null && pinsKey != _basePinsKey) differs = true;
+        bool withPositions = _pastGraph != null && inputs.ContainsKey(DecodePositions);
+        if (withPositions) differs = true;
         if (!differs) return _executor;
 
         var sig = string.Join("|", inputs.OrderBy(kv => kv.Key)
@@ -429,7 +431,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
             return cached;
         }
 
-        var exec = RecompileForShapes(inputs);
+        var exec = withPositions ? CompileForShapes(_pastGraph!, _recompileConstSeed, _recompileFloatSeed, _pins, inputs) : RecompileForShapes(inputs);
         _shapeExecutors[sig] = exec;
         _shapeExecutorLru.Add(sig);
         // Bound GPU memory — each cached executor owns an intermediate buffer pool sized for its
@@ -4103,7 +4105,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         // Safe here: the executors that were handed `_weights` were disposed above and hold their own
         // reference, so clearing the session's dictionary cannot pull the rug from under one. Nothing may
         // read a session after Dispose.
-        _recompileGraph = null;
+        _recompileGraph = _pastGraph = null;
         _recompileConstSeed = null;
         _recompileFloatSeed = null;
         // ⚠️ NOT _weights, for the same reason as GraphExecutor.Dispose: the executors were handed this
