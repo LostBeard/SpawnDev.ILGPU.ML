@@ -1,0 +1,69 @@
+name: OpenCL tests
+
+# ML's OpenCL tests on GitHub's Linux machines, which have no GPU: PoCL runs the kernels on the processor. It is a second OpenCL driver beside
+# NVIDIA's, and it shows what that one hides: new buffers hold garbage, and copies run in the background. Times mean nothing here.
+# The tests run through PlaywrightMultiTest as everywhere; with only this lane it publishes no web app and starts no browser.
+# Start it by hand, or push to the branch tuvok/opencl-tests.
+on:
+  workflow_dispatch:
+    inputs:
+      filter:
+        description: parts of test names, separated by commas (PMT_FILTER)
+        default: Op_,AllOps_,Broadcast
+        required: true
+  push:
+    branches: [tuvok/opencl-tests]
+
+permissions:
+  contents: read
+
+jobs:
+  opencl:
+    strategy:
+      fail-fast: false
+      matrix:
+        filter: ${{ fromJSON(inputs.filter && format('["{0}"]', inputs.filter) || '["Op_,AllOps_,Operator_,AttnOp_,ControlFlow_", "Broadcast,Gemv,F16_,FusedDequant,FusedLinear,Slice_,TurboQuant_,Normalizer_,Resample_", "Conv,Fusion_,AttentionFusion_,FusedAttention_,Backward_,Training_,Softmax,LayerNorm,Scatter,Gemm"]') }}
+    name: ${{ matrix.filter }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults: { run: { shell: bash } }
+    steps:
+    - uses: actions/checkout@v5
+    - uses: actions/setup-dotnet@v5
+      with: { dotnet-version: 10.0.x }
+    # The machine also has a newer SDK, and without a global.json dotnet takes the newest
+    - run: |
+        echo '{"sdk":{"version":"10.0.100","rollForward":"latestFeature"}}' > global.json
+        dotnet --version
+    - run: |
+        sudo apt-get update -q > /dev/null
+        sudo apt-get install -y -q pocl-opencl-icd ocl-icd-opencl-dev clinfo > /dev/null
+        clinfo | grep "Device Name\|Device Version" | head -2
+    # PlaywrightMultiTest reads from the app's last build which lanes are the browser's
+    - run: dotnet build SpawnDev.ILGPU.ML.Demo -c Release --nologo -v q -clp:ErrorsOnly
+    - name: Tests
+      env:
+        PMT_LANES: OpenCLTests
+        PMT_FILTER: ${{ matrix.filter }}
+      run: dotnet test PlaywrightMultiTest/PlaywrightMultiTest.csproj -c Release --nologo 2>&1 | tee pmt.log | grep -vE "^\s*(Passed|Skipped) "
+    - name: Results
+      if: always()
+      run: |
+        python3 - <<'PY'
+        import json, sys
+        d = json.load(open('_mldump/playwright-latest.json', encoding='utf-8'))
+        t = [x for x in d['tests'] if str(x.get('name')).startswith('OpenCLTests.')]
+        n = {r: sum(x['result'] == r for x in t) for r in ('Pass', 'Skip')}
+        bad = [x for x in t if x['result'] not in n]
+        for x in bad: print(f"{x['name']}: {x['result']}, {x.get('durationMs')} ms\n    {str(x.get('error'))[:700]}")
+        print(f"RESULTS: Failed: {len(bad)} Passed: {n['Pass']} Skipped: {n['Skip']}")
+        sys.exit(1 if bad or not n['Pass'] else 0)
+        PY
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: results-${{ strategy.job-index }}
+        path: |
+          pmt.log
+          _mldump/playwright-latest.json
+          PlaywrightMultiTest/init_status.log
