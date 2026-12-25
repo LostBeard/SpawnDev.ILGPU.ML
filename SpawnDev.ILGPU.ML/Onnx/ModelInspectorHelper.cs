@@ -189,19 +189,20 @@ public static partial class ModelInspectorHelper
     {
         if (prefixLen < 8) throw new InvalidOperationException("Stream too small for SafeTensors format");
         long headerSize = BitConverter.ToInt64(prefix, 0);
-        if (headerSize <= 0 || headerSize > 1_000_000_000L)
+        if (headerSize <= 0 || headerSize > 100_000_000L)       // the format's own limit
             throw new InvalidOperationException($"Invalid SafeTensors header size: {headerSize}");
 
         long needed = 8 + headerSize;
-        // SafeTensorsParser.Parse validates headerSize <= data.Length - 8, so a header-only buffer
-        // (length == 8 + headerSize) is exactly sufficient; it never reads the tensor-data section.
-        var headerBuf = new byte[needed];
-        int have = (int)Math.Min(prefixLen, needed);
-        Array.Copy(prefix, headerBuf, have);
-        if (have < needed)
-            await ReadExactAsync(stream, headerBuf, have, (int)(needed - have), ct).ConfigureAwait(false);
+        // The header is all the parser needs; it never reads the tensor-data section. The memory grows with the bytes that arrive: 8 bytes can claim any length.
+        using var header = new MemoryStream(); header.Write(prefix, 0, (int)Math.Min(prefixLen, needed)); var part = new byte[1 << 16];
+        while (header.Length < needed)
+        {
+            int n = await stream.ReadAsync(part.AsMemory(0, (int)Math.Min(part.Length, needed - header.Length)), ct).ConfigureAwait(false);
+            if (n == 0) throw new EndOfStreamException($"Expected a header of {headerSize} bytes, got {header.Length - 8} (truncated model stream).");
+            header.Write(part, 0, n);
+        }
 
-        var result = InspectSafeTensors(headerBuf);
+        var result = InspectSafeTensors(header.ToArray(), stream.CanSeek ? stream.Length : -1);
         // FileSizeBytes from the header-only buffer would be wrong; report the true length when known.
         result.FileSizeBytes = stream.CanSeek ? stream.Length : 0;
         return result;
@@ -231,14 +232,6 @@ public static partial class ModelInspectorHelper
             total += n;
         }
         return total;
-    }
-
-    /// <summary>Read EXACTLY <paramref name="count"/> bytes or throw on premature EOF.</summary>
-    private static async Task ReadExactAsync(Stream s, byte[] buf, int offset, int count, CancellationToken ct)
-    {
-        int got = await ReadUpToAsync(s, buf, offset, count, ct).ConfigureAwait(false);
-        if (got < count)
-            throw new EndOfStreamException($"Expected {count} bytes, got {got} (truncated model stream).");
     }
 
     /// <summary>Concatenate the already-read prefix with the remainder of the stream into one byte[].</summary>
@@ -310,8 +303,9 @@ public static partial class ModelInspectorHelper
         largestWeights.Sort((a, b) => b.SizeBytes.CompareTo(a.SizeBytes));
 
         // Inputs and outputs
+        var weightNames = graph.Initializers.Select(init => init.Name).ToHashSet();
         var inputs = graph.Inputs
-            .Where(i => !graph.Initializers.Any(init => init.Name == i.Name))
+            .Where(i => !weightNames.Contains(i.Name))
             .Select(i => new TensorInfo
             {
                 Name = i.Name,
@@ -560,9 +554,13 @@ public static partial class ModelInspectorHelper
     }
 
     /// <summary>Inspect a SafeTensors file (weights only, no graph).</summary>
-    public static InspectionResult InspectSafeTensors(byte[] stBytes)
+    /// <remarks>The header alone is enough: 8 bytes of length and as much JSON.</remarks>
+    public static InspectionResult InspectSafeTensors(byte[] stBytes) =>
+        InspectSafeTensors(stBytes, stBytes.Length > 8 && System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(stBytes) == stBytes.Length - 8 ? -1 : stBytes.Length);
+
+    private static InspectionResult InspectSafeTensors(byte[] stBytes, long fileLength)
     {
-        var file = SafeTensors.SafeTensorsParser.Parse(stBytes);
+        var file = SafeTensors.SafeTensorsParser.Parse(stBytes, fileLength);
 
         long totalParams = 0;
         long totalBytes = 0;

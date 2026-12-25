@@ -1167,7 +1167,7 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
     /// </summary>
     public Tensor AllocatePermanentChunked(Onnx.OnnxTensorProto tensor, int[] shape, string? name = null)
     {
-        int count = shape.Length > 0 ? shape.Aggregate(1, (a, b) => a * b) : 1;
+        int count = TensorHelpers.ElementCount(shape);
 
         // Reaching this method AT ALL during a streaming load means the tensor had no
         // RawDataStreamOffset, so it could not be streamed and its bytes must cross the managed heap.
@@ -1240,7 +1240,11 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
             }
         }
 
-        // Large tensor: allocate empty GPU buffer, then fill in chunks
+        // Large tensor: its values first (the shape alone would take any amount of device memory), then an empty GPU buffer, filled in chunks
+        bool plain = (tensor.RawData ?? tensor.RawDataSource) is { Length: > 0 } && tensor.DataType == 1;
+        float[]? converted = plain ? null : tensor.ToFloatArray();
+        long held = plain ? (tensor.RawData?.Length ?? tensor.RawDataLength) / 4 : converted!.Length;
+        if (held < count) throw new InvalidDataException($"'{name ?? tensor.Name}': {held} values for ({string.Join(",", shape)})");
         var buffer = _accelerator.Allocate1D<float>(count);
         Track(buffer);
 
@@ -1303,7 +1307,7 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
             // fixing that — a genuinely proto-resident tensor is already in the managed heap by the time
             // it gets here, so no chunk size makes it a JS-side transfer. Making THAT true means teaching
             // the ONNX parser to stream typed-field tensors, which is a separate change.
-            var data = tensor.ToFloatArray();
+            var data = converted!;
             // PMT captures NO test console output (measured 2026-08-29), so a Console.WriteLine here is
             // invisible in a run. The EXCEPTION is the only channel that survives, which is why the
             // host-copy failure below is re-thrown naming the tensor: the raw guard message gives a byte
@@ -1364,6 +1368,19 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
         return rows > 1 && cols > 1;
     }
 
+    /// <summary>The file has the bytes of all values: device memory is taken by the shape, and a shape can claim any number.</summary>
+    internal static void RequireBytes(string? name, int count, long byteLength, int dataType, Stream stream, long at)
+    {
+        int each = dataType switch { 1 or 6 => 4, 7 => 8, 10 or 16 => 2, 2 or 3 or 9 or 17 or 18 or 19 or 20 => 1, _ => count == 0 ? 0 : throw new NotSupportedException($"'{name}': values of type {dataType} cannot be streamed") };
+        long length = long.MaxValue; try { length = stream.Length; } catch (NotSupportedException) { }
+        if (byteLength < (long)count * each || at < 0 || byteLength > length - at) throw new InvalidDataException($"'{name}': {byteLength:N0} bytes from {at:N0} on for {count:N0} values, and the file ends at {length:N0}");
+    }
+
+    /// <summary>As with a length of 64 bits; programs built against 5.8.84 and earlier call this one.</summary>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public Task<Tensor> AllocatePermanentFromStreamAsync(Stream stream, long byteOffset, int byteLength, int dataType, int[] shape, string? name = null, CancellationToken ct = default) =>
+        AllocatePermanentFromStreamAsync(stream, byteOffset, (long)byteLength, dataType, shape, name, ct);
+
     /// <summary>
     /// Allocate a permanent GPU tensor whose weight data lives at <paramref name="byteOffset"/> in a
     /// SEEKABLE <paramref name="stream"/> (the streaming-load path). Seeks once, then reads the raw_data in
@@ -1372,10 +1389,10 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
     /// (dtype 1) and FLOAT16 (dtype 10) raw_data, converting FP16 → FP32 per chunk.
     /// </summary>
     public async Task<Tensor> AllocatePermanentFromStreamAsync(
-        Stream stream, long byteOffset, int byteLength, int dataType, int[] shape,
+        Stream stream, long byteOffset, long byteLength, int dataType, int[] shape,
         string? name = null, CancellationToken ct = default)
     {
-        int count = shape.Length > 0 ? shape.Aggregate(1, (a, b) => a * b) : 1;
+        int count = TensorHelpers.ElementCount(shape); RequireBytes(name, count, byteLength, dataType, stream, byteOffset);
         var buffer = _accelerator.Allocate1D<float>(count);
         Track(buffer);
         if (count == 0) return new Tensor(buffer.View, shape, name);
@@ -1421,7 +1438,7 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
         // .NET/WASM managed heap (the whole point in the browser); on desktop it awaits ReadExactlyAsync ->
         // CopyFromCPU (genuinely async, never blocking). FP16 source (dtype 10) needs a per-element upcast, so
         // it stays on the byte[] path below. DisableJsZeroCopyWeights forces the managed loop (A/B diagnostic).
-        if (dataType == 1 && byteLength == count * 4 && !DisableJsZeroCopyWeights)
+        if (dataType == 1 && byteLength == (long)count * 4 && !DisableJsZeroCopyWeights)
         {
             await buffer.View.CopyFromStreamAsync(stream, cancellationToken: ct).ConfigureAwait(false);
             if (stream is SpawnDev.SpawnJS.Toolbox.IJSReadStream && buffer.Buffer is SpawnDev.ILGPU.IBrowserMemoryBuffer)
@@ -1567,6 +1584,11 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
         _pendingFp16Bytes = 0;
     }
 
+    /// <summary>As with a length of 64 bits; programs built against 5.8.84 and earlier call this one.</summary>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public Task<Tensor> AllocateLowPWeightFromStreamAsync<T>(Stream stream, long byteOffset, int byteLength, int dataType, int[] shape, string? name = null, CancellationToken ct = default) where T : unmanaged, System.Numerics.INumber<T> =>
+        AllocateLowPWeightFromStreamAsync<T>(stream, byteOffset, (long)byteLength, dataType, shape, name, ct);
+
     /// <summary>
     /// Stream a weight into GPU memory in its NATIVE low-precision type - no conversion, no expansion.
     /// </summary>
@@ -1600,14 +1622,11 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
     /// <returns>A low-p-backed <see cref="Tensor"/>: DType set, native view readable via <c>AsView&lt;T&gt;()</c>,
     /// no float buffer allocated. Stays Tensor-typed so the executor map and op dispatch need no change.</returns>
     public async Task<Tensor> AllocateLowPWeightFromStreamAsync<T>(
-        Stream stream, long byteOffset, int byteLength, int dataType, int[] shape,
+        Stream stream, long byteOffset, long byteLength, int dataType, int[] shape,
         string? name = null, CancellationToken ct = default)
         where T : unmanaged, System.Numerics.INumber<T>
     {
-        int count = shape.Length > 0 ? shape.Aggregate(1, (a, b) => a * b) : 1;
-        var buffer = _accelerator.Allocate1D<T>(count);
-        _allLowPBuffers.Add(buffer);
-        if (count == 0) return Tensor.FromLowP<T>(buffer.View, (TensorDataType)dataType, shape, name);
+        int count = TensorHelpers.ElementCount(shape);
 
         // The dtype must MATCH the requested storage type - see the refusal note above.
         int expectBytes = System.Runtime.CompilerServices.Unsafe.SizeOf<T>();
@@ -1634,6 +1653,10 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
         if (byteLength != (long)count * expectBytes)
             throw new InvalidDataException(
                 $"Weight '{name}' raw byteLength {byteLength} != {count} elements x {expectBytes} bytes.");
+        RequireBytes(name, count, byteLength, dataType, stream, byteOffset);
+        var buffer = _accelerator.Allocate1D<T>(count);
+        _allLowPBuffers.Add(buffer);
+        if (count == 0) return Tensor.FromLowP<T>(buffer.View, (TensorDataType)dataType, shape, name);
 
         stream.Seek(byteOffset, SeekOrigin.Begin);
         await buffer.View.CopyFromStreamAsync(stream, cancellationToken: ct).ConfigureAwait(false);
@@ -1641,6 +1664,11 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
             ZeroCopyWeightBytes += byteLength; // count only the true JS->GPU zero-copy path
         return Tensor.FromLowP<T>(buffer.View, (TensorDataType)dataType, shape, name);
     }
+
+    /// <summary>As with a length of 64 bits; programs built against 5.8.84 and earlier call this one.</summary>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public Task<HalfTensor> AllocateHalfWeightFromStreamAsync(Stream stream, long byteOffset, int byteLength, int dataType, int[] shape, string? name = null, CancellationToken ct = default) =>
+        AllocateHalfWeightFromStreamAsync(stream, byteOffset, (long)byteLength, dataType, shape, name, ct);
 
     /// <summary>
     /// Like <see cref="AllocatePermanentFromStreamAsync"/> but stores the weight as fp16
@@ -1651,10 +1679,10 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
     /// never the whole tensor. The f16 spike (2026-06-05) confirmed ILGPU.Half storage works on all 6 backends.
     /// </summary>
     public async Task<HalfTensor> AllocateHalfWeightFromStreamAsync(
-        Stream stream, long byteOffset, int byteLength, int dataType, int[] shape,
+        Stream stream, long byteOffset, long byteLength, int dataType, int[] shape,
         string? name = null, CancellationToken ct = default)
     {
-        int count = shape.Length > 0 ? shape.Aggregate(1, (a, b) => a * b) : 1;
+        int count = TensorHelpers.ElementCount(shape); RequireBytes(name, count, byteLength, dataType, stream, byteOffset);
         var buffer = _accelerator.Allocate1D<global::ILGPU.Half>(count);
         TrackHalf(buffer);
         if (count == 0) return new HalfTensor(buffer.View, shape, name);
@@ -1672,7 +1700,7 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
         // odd-count Half tensor = byteLength not a multiple of 4) is handled by its managed padded fallback, so
         // no element-count guard is needed here. FLOAT32 source (dtype 1) streams to an fp32 temp and is downcast on
         // the GPU (next branch). DisableJsZeroCopyWeights forces the managed loop (A/B diagnostic).
-        if (dataType == 10 && byteLength == count * 2 && !DisableJsZeroCopyWeights)
+        if (dataType == 10 && byteLength == (long)count * 2 && !DisableJsZeroCopyWeights)
         {
             await buffer.View.CopyFromStreamAsync(stream, cancellationToken: ct).ConfigureAwait(false);
             if (stream is SpawnDev.SpawnJS.Toolbox.IJSReadStream && buffer.Buffer is SpawnDev.ILGPU.IBrowserMemoryBuffer)

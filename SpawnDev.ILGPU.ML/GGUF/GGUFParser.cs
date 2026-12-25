@@ -31,68 +31,24 @@ public static class GGUFParser
     /// </summary>
     public static GGUFModel Parse(byte[] data)
     {
-        var model = new GGUFModel { RawData = data };
-        int pos = 0;
-
-        // Magic
-        uint magic = ReadUInt32(data, ref pos);
-        if (magic != GGUF_MAGIC)
-            throw new InvalidOperationException($"Not a GGUF file (magic: 0x{magic:X8}, expected 0x{GGUF_MAGIC:X8})");
-
-        // Version
-        model.Version = ReadUInt32(data, ref pos);
-        if (model.Version < 2 || model.Version > 3)
-            throw new InvalidOperationException($"Unsupported GGUF version: {model.Version} (expected 2 or 3)");
-
-        // Counts
-        ulong tensorCount = ReadUInt64(data, ref pos);
-        ulong metadataCount = ReadUInt64(data, ref pos);
-
-        // Parse metadata KV pairs
-        model.Metadata = new Dictionary<string, object>();
-        for (ulong i = 0; i < metadataCount; i++)
-        {
-            var key = ReadString(data, ref pos);
-            var valueType = (GGUFValueType)ReadUInt32(data, ref pos);
-            var value = ReadValue(data, ref pos, valueType);
-            model.Metadata[key] = value;
-        }
-
-        // Parse tensor info entries
-        model.Tensors = new GGUFTensorInfo[tensorCount];
-        for (ulong i = 0; i < tensorCount; i++)
-        {
-            var name = ReadString(data, ref pos);
-            uint nDims = ReadUInt32(data, ref pos);
-            var dims = new long[nDims];
-            for (int d = 0; d < (int)nDims; d++)
-                dims[d] = (long)ReadUInt64(data, ref pos);
-
-            var type = (GGMLType)ReadUInt32(data, ref pos);
-            ulong offset = ReadUInt64(data, ref pos);
-
-            model.Tensors[i] = new GGUFTensorInfo
-            {
-                Name = name,
-                Dimensions = dims,
-                Type = type,
-                DataOffset = offset
-            };
-        }
-
-        // Calculate alignment and data start
-        uint alignment = 32; // default
-        if (model.Metadata.TryGetValue("general.alignment", out var alignVal) && alignVal is long a)
-            alignment = (uint)a;
-        model.Alignment = alignment;
-
-        // Data starts after tensor info, aligned to alignment boundary
-        long dataStart = pos;
-        dataStart = (dataStart + alignment - 1) / alignment * alignment;
-        model.DataStartOffset = dataStart;
-
+        if (!TryParseHeaderFromBuffer(data, out var model)) throw new EndOfStreamException($"GGUF header truncated: the file ended after {data.Length:N0} bytes and the header did not parse.");
+        model.RawData = data;
         return model;
     }
+
+    /// <summary>The boundary of the tensor data: 32 bytes when the file does not say. The specification asks for a multiple of 8.</summary>
+    private static uint AlignmentOf(GGUFModel model)
+    {
+        long alignment = model.GetMetadataInt("general.alignment", 32);
+        return alignment is >= 8 and <= 1 << 24 && alignment % 8 == 0 ? (uint)alignment : throw new InvalidOperationException($"GGUF: general.alignment is {alignment}, it has to be a multiple of 8");
+    }
+
+    /// <summary>Arrays inside arrays. Nobody writes them (llama.cpp refuses the first one); without a limit a file of a megabyte ends the process (a stack overflow).</summary>
+    private const int MostArrayDepth = 8;
+    private static InvalidOperationException TooDeep() => new($"GGUF: arrays inside arrays, more than {MostArrayDepth} deep");
+
+    /// <summary>Ends the parse (as reading past the end does) when <paramref name="data"/> cannot hold <paramref name="count"/> more entries of at least <paramref name="bytes"/> bytes, before memory is taken for them.</summary>
+    private static void Expect(byte[] data, int pos, ulong count, int bytes) { if (count > (ulong)(data.Length - pos) / (ulong)bytes) throw new IndexOutOfRangeException(); }
 
     /// <summary>Check if a byte array is a GGUF file.</summary>
     public static bool IsGGUF(byte[] data) =>
@@ -532,13 +488,14 @@ public static class GGUFParser
         _ => throw new NotSupportedException($"Unknown GGUF value type: {type}")
     };
 
-    private static void SkipValue(byte[] data, int limit, ref int pos, GGUFValueType type)
+    private static void SkipValue(byte[] data, int limit, ref int pos, GGUFValueType type, int depth = 0)
     {
         int fixedSize = FixedSizeOf(type);
         if (fixedSize > 0) { Advance(limit, ref pos, fixedSize); return; }
         if (type == GGUFValueType.String) { SkipString(data, limit, ref pos); return; }
 
         // Array
+        if (depth == MostArrayDepth) throw TooDeep();
         var elemType = (GGUFValueType)ReadU32(data, limit, ref pos);
         ulong count = ReadU64(data, limit, ref pos);
         int elemSize = FixedSizeOf(elemType);
@@ -551,7 +508,7 @@ public static class GGUFParser
             pos += (int)(count * (ulong)elemSize);
             return;
         }
-        for (ulong i = 0; i < count; i++) SkipValue(data, limit, ref pos, elemType);
+        for (ulong i = 0; i < count; i++) SkipValue(data, limit, ref pos, elemType, depth + 1);
     }
 
     /// <summary>
@@ -586,22 +543,24 @@ public static class GGUFParser
                 m.Metadata[key] = ReadValue(data, ref pos, valueType);
             }
 
+            Expect(data, pos, tensorCount, 24);     // the length of its name, the number of dimensions, the type, the offset
             m.Tensors = new GGUFTensorInfo[tensorCount];
             for (ulong i = 0; i < tensorCount; i++)
             {
                 var name = ReadString(data, ref pos);
-                uint nDims = ReadUInt32(data, ref pos);
+                uint nDims = ReadUInt32(data, ref pos); Expect(data, pos, nDims, 8);
                 var dims = new long[nDims];
                 for (int d = 0; d < (int)nDims; d++)
                     dims[d] = (long)ReadUInt64(data, ref pos);
                 var type = (GGMLType)ReadUInt32(data, ref pos);
                 ulong offset = ReadUInt64(data, ref pos);
+                long count = 1; bool fits = offset <= 1UL << 60;        // so that no later sum or product of these wraps around
+                foreach (long d in dims) { fits = fits && d >= 0 && d <= int.MaxValue && (d == 0 || count <= (1L << 56) / d); if (!fits) break; count *= d; }
+                if (!fits) throw new InvalidDataException($"GGUF: tensor '{name}' of ({string.Join(",", dims)}) from {offset} on");
                 m.Tensors[i] = new GGUFTensorInfo { Name = name, Dimensions = dims, Type = type, DataOffset = offset };
             }
 
-            uint alignment = 32;
-            if (m.Metadata.TryGetValue("general.alignment", out var alignVal) && alignVal is long a)
-                alignment = (uint)a;
+            uint alignment = AlignmentOf(m);
             m.Alignment = alignment;
             // pos is the absolute file offset of the end of the header, because the buffer starts at
             // byte 0 of the file. Over-read beyond `pos` is irrelevant - callers seek by absolute offset.
@@ -660,7 +619,7 @@ public static class GGUFParser
         return v;
     }
 
-    private static object ReadValue(byte[] data, ref int pos, GGUFValueType type)
+    private static object ReadValue(byte[] data, ref int pos, GGUFValueType type, int depth = 0)
     {
         return type switch
         {
@@ -676,7 +635,7 @@ public static class GGUFParser
             GGUFValueType.Float64 => ReadFloat64(data, ref pos),
             GGUFValueType.Bool => ReadBool(data, ref pos),
             GGUFValueType.String => ReadString(data, ref pos),
-            GGUFValueType.Array => ReadArray(data, ref pos),
+            GGUFValueType.Array => ReadArray(data, ref pos, depth),
             _ => throw new NotSupportedException($"Unknown GGUF value type: {type}")
         };
     }
@@ -688,10 +647,12 @@ public static class GGUFParser
         return v;
     }
 
-    private static object ReadArray(byte[] data, ref int pos)
+    private static object ReadArray(byte[] data, ref int pos, int depth)
     {
+        if (depth == MostArrayDepth) throw TooDeep();
         var elemType = (GGUFValueType)ReadUInt32(data, ref pos);
         ulong count = ReadUInt64(data, ref pos);
+        int size = FixedSizeOf(elemType); Expect(data, pos, count, size > 0 ? size : 8);
 
         // For string arrays (common for tokenizer vocab), read as string[]
         if (elemType == GGUFValueType.String)
@@ -705,7 +666,7 @@ public static class GGUFParser
         // For numeric arrays, read as object[]
         var result = new object[count];
         for (ulong i = 0; i < count; i++)
-            result[i] = ReadValue(data, ref pos, elemType);
+            result[i] = ReadValue(data, ref pos, elemType, depth + 1);
         return result;
     }
 }

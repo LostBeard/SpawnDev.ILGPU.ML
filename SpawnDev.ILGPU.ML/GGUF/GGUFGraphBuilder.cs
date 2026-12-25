@@ -665,6 +665,7 @@ public static partial class GGUFGraphBuilder
             }
             else if (ffnNormW != null)
             {
+                if (model.GetTensorElementCount(ffnNormW) != embedDim) throw new InvalidDataException($"GGUF: '{ffnNormW.Name}' has {model.GetTensorElementCount(ffnNormW)} values for {embedDim}");
                 ExtractWeight(model, ffnNormW, weights);
                 graph.Initializers[ffnNormW.Name] = ffnNormW.Shape;
                 float rmsEps = model.GetMetadataFloat($"{model.Architecture}.attention.layer_norm_rms_epsilon", 1e-6f);
@@ -880,7 +881,7 @@ public static partial class GGUFGraphBuilder
     // ── Helpers ──
 
     private static GGUFTensorInfo? FindTensor(GGUFModel model, string name)
-        => model.Tensors.FirstOrDefault(t => t.Name == name);
+        => model.FindTensor(name);
 
     /// <summary>How a block mixes tokens. Only <see cref="Attention"/> blocks keep keys and values between decode steps.</summary>
     public enum LayerMixer { Attention, ShortConv, GatedDeltaNet }
@@ -907,7 +908,7 @@ public static partial class GGUFGraphBuilder
     /// <summary>The blocks the text graph runs. Qwen4 (qwen4exp) counts its MTP block (blk.N + blk.N.nextn.*, speculative decoding
     /// only) in block_count: the trunk is block_count - nextn_predict_layers (llama.cpp hparams.n_layer()).</summary>
     public static int TrunkLayerCount(GGUFModel model)
-        => (int)model.BlockCount - (model.Architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase)
+        => GGUFModel.LayersOf(model.BlockCount) - (model.Architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase)
             ? (int)model.GetMetadataInt($"{model.Architecture}.nextn_predict_layers", 0) : 0);
 
     /// <summary>The sparse attention of block <paramref name="layer"/>: positions a block and blocks kept, or (0, 0) when the block attends everything.</summary>
@@ -998,10 +999,7 @@ public static partial class GGUFGraphBuilder
     public static LayerAttnConfig GetLayerAttnConfig(GGUFModel model, int layer, int nHeads, int defaultNKV, int defaultHeadDim)
     {
         string a = model.Architecture;
-        bool[]? BoolArr(string k) => model.Metadata.TryGetValue(k, out var v)
-            ? (v as bool[]) ?? (v is Array arr ? arr.Cast<object>().Select(Convert.ToBoolean).ToArray() : null) : null;
-        int[]? IntArr(string k) => model.Metadata.TryGetValue(k, out var v)
-            ? (v as int[]) ?? (v is Array arr ? arr.Cast<object>().Select(Convert.ToInt32).ToArray() : null) : null;
+        object? OfLayer(string k) => model.Metadata.TryGetValue(k, out var v) && v is Array all && layer < all.Length ? all.GetValue(layer) : null;       // a list with an entry for each layer
 
         int slidingWindow = (int)model.GetMetadataInt($"{a}.attention.sliding_window", 0);
 
@@ -1012,19 +1010,18 @@ public static partial class GGUFGraphBuilder
         //     6th layer global) that llama.cpp HARDCODES (set_swa_pattern(6)) and that the GGUF does
         //     NOT serialize — so when a model declares a sliding_window but no pattern, default to 6.
         // (gemma3:270m's GGUF carries neither the pattern nor rope.freq_base_swa — verified via --meta.)
-        var pattern = BoolArr($"{a}.attention.sliding_window_pattern");
+        var windowed = OfLayer($"{a}.attention.sliding_window_pattern");
         int swaPeriod = (int)model.GetMetadataInt($"{a}.attention.sliding_window_pattern", 0);
         bool isGemmaSwa = a is "gemma2" or "gemma3";
         if (swaPeriod <= 0 && slidingWindow > 0 && isGemmaSwa) swaPeriod = 6;
         if (swaPeriod <= 0 && slidingWindow > 0 && IsGptOss(a)) swaPeriod = 2;   // gpt-oss: blocks 0, 2, 4, ... are windowed; the file does not say so either
 
         bool isGlobal;
-        if (pattern != null && layer < pattern.Length) isGlobal = !pattern[layer];
+        if (windowed != null) isGlobal = !Convert.ToBoolean(windowed);
         else if (swaPeriod > 0) isGlobal = (layer % swaPeriod) == (swaPeriod - 1); // every Nth layer global
         else isGlobal = true;
 
-        var kv = IntArr($"{a}.attention.head_count_kv");
-        int nkv = kv != null && layer < kv.Length ? kv[layer]
+        int nkv = OfLayer($"{a}.attention.head_count_kv") is { } kv ? Convert.ToInt32(kv)
                 : (int)model.GetMetadataInt($"{a}.attention.head_count_kv", defaultNKV);
         if (nkv <= 0) nkv = defaultNKV;
 
@@ -1050,6 +1047,12 @@ public static partial class GGUFGraphBuilder
         int rotaryDim = isGlobal ? dimFull : (int)model.GetMetadataInt($"{a}.rope.dimension_count_swa", dimFull);
         if (rotaryDim <= 0) rotaryDim = headDim;
 
+        // caches are made and kernels run by these numbers, and the tensors are what there is
+        long keys = (long)nkv * headDim, queries = (long)nHeads * headDim;
+        long? Rows(string of) => model.FindTensor($"blk.{layer}.attn_{of}.weight") is { Dimensions.Length: > 0 } t ? t.Dimensions.Skip(1).Aggregate(1L, (n, d) => n * d) : null;
+        if (rotaryDim > headDim || queries <= 0 || Math.Max(keys, queries) > 1 << 20 || Rows("k") is { } k && k != keys || Rows("v") is { } v && v != keys
+            || Rows("q") is { } q && q != queries * (a is "qwen35" or "qwen4exp" ? 2 : 1))            // two: the query and its gate
+            throw new InvalidDataException($"GGUF: layer {layer} does not have the {nHeads} heads ({nkv} for keys and values) of {headDim} values, {rotaryDim} of them turned, that the file claims");
         return new LayerAttnConfig(isGlobal, window, ropeBase, rotaryDim, nkv, headDim);
     }
 
@@ -1358,6 +1361,7 @@ public static partial class GGUFGraphBuilder
             // attn_norm ranges -143..193, output_norm up to 604) - they are the final gains. Folding a
             // second +1 here double-counted; for the small-valued qk/post norms (k_norm = 0.1221) that
             // ~9x-inflated the gain and collapsed attention. Use the stored weights verbatim.
+            if (model.GetTensorElementCount(weightTensor) != dim) throw new InvalidDataException($"GGUF: '{weightTensor.Name}' has {model.GetTensorElementCount(weightTensor)} values for {dim}");
             ExtractWeight(model, weightTensor, weights);
             graph.Initializers[weightTensor.Name] = weightTensor.Shape;
         }
@@ -1378,6 +1382,7 @@ public static partial class GGUFGraphBuilder
             var biasTensor = FindTensor(model, $"{tensorPrefix}.bias");
             if (biasTensor != null)
             {
+                if (model.GetTensorElementCount(biasTensor) != dim) throw new InvalidDataException($"GGUF: '{biasTensor.Name}' has {model.GetTensorElementCount(biasTensor)} values for {dim}");
                 ExtractWeight(model, biasTensor, weights);
                 graph.Initializers[biasTensor.Name] = biasTensor.Shape;
             }

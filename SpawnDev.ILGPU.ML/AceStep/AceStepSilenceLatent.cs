@@ -19,10 +19,7 @@ public static class AceStepSilenceLatent
         using var zip = new ZipArchive(pt, ZipArchiveMode.Read, leaveOpen: true);
         var entry = zip.Entries.FirstOrDefault(e => e.FullName.EndsWith("/data/0", StringComparison.Ordinal))
             ?? throw new InvalidDataException("not a torch .pt file with one storage (no */data/0 entry)");
-        using var s = entry.Open();
-        using var ms = new MemoryStream();
-        s.CopyTo(ms);
-        var bytes = ms.ToArray();
+        var bytes = Formats.ZipUnpacker.For(pt).Unpack(entry);
         if (bytes.Length % (4 * Channels) != 0) throw new InvalidDataException($"{bytes.Length} bytes is not a [64, frames] float32 tensor");
         var v = new float[bytes.Length / 4];
         Buffer.BlockCopy(bytes, 0, v, 0, bytes.Length);

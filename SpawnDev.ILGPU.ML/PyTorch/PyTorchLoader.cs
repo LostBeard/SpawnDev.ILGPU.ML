@@ -32,6 +32,7 @@ public static class PyTorchLoader
 
         using var ms = new MemoryStream(data);
         using var zip = new ZipArchive(ms, ZipArchiveMode.Read);
+        var files = new Formats.ZipUnpacker(data.Length);
 
         foreach (var entry in zip.Entries)
         {
@@ -41,27 +42,20 @@ public static class PyTorchLoader
             {
                 // Read pickle to extract tensor metadata
                 // Minimal parsing: look for tensor names + storage keys in the binary
-                using var stream = entry.Open();
-                using var pklMs = new MemoryStream();
-                stream.CopyTo(pklMs);
-                checkpoint.PickleData = pklMs.ToArray();
+                checkpoint.PickleData = files.Unpack(entry);
                 ExtractTensorMetadataFromPickle(checkpoint);
             }
             else if (path.EndsWith("config.json"))
             {
                 // HuggingFace config.json — extract for graph construction
-                using var stream = entry.Open();
-                using var reader = new StreamReader(stream);
+                using var reader = new StreamReader(new MemoryStream(files.Unpack(entry)));
                 checkpoint.ConfigJson = reader.ReadToEnd();
             }
             else if (path.Contains("/data/") && !path.EndsWith("/"))
             {
                 // Raw tensor data file (e.g., "archive/data/0")
                 var key = Path.GetFileName(path);
-                using var stream = entry.Open();
-                using var dataMs = new MemoryStream();
-                stream.CopyTo(dataMs);
-                checkpoint.DataFiles[key] = dataMs.ToArray();
+                checkpoint.DataFiles[key] = files.Unpack(entry);
             }
         }
 
@@ -85,7 +79,7 @@ public static class PyTorchLoader
     private static void ExtractTensorMetadataFromPickle(PyTorchCheckpoint checkpoint)
     {
         if (checkpoint.PickleData == null) return;
-        var data = checkpoint.PickleData;
+        var data = checkpoint.PickleData; var known = new HashSet<string>(checkpoint.TensorNames);
 
         // Scan for strings in the pickle stream.
         // SHORT_BINUNICODE (0x8C) = 1-byte length + UTF8 (pickle protocol 4+)
@@ -119,7 +113,7 @@ public static class PyTorchLoader
                     // Also accept simple names like "weight", "bias" (flat state dicts)
                     || str is "weight" or "bias" or "running_mean" or "running_var";
 
-                if (isTensorName && !checkpoint.TensorNames.Contains(str))
+                if (isTensorName && known.Add(str))
                     checkpoint.TensorNames.Add(str);
             }
         }

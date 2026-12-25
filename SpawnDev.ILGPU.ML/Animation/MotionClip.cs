@@ -41,12 +41,11 @@ public sealed class MotionClip
 
     public static MotionClip FromNpz(Stream stream, string name = "")
     {
-        using var zip = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: true);
+        using var zip = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: true); var files = Formats.ZipUnpacker.For(stream);
         (float[] Data, int[] Shape) Array(string entry)
         {
             var e = zip.GetEntry(entry + ".npy") ?? throw new InvalidDataException($"the clip has no '{entry}' array");
-            using var s = e.Open(); using var ms = new MemoryStream(); s.CopyTo(ms);
-            return ReadNpy(ms.ToArray());
+            return ReadNpy(files.Unpack(e));
         }
         var (q, qs) = Array("quats"); var (j0, js) = Array("joints0"); var (hp, hs) = Array("hips"); var (fp, _) = Array("fps");
         if (qs.Length != 3 || qs[1] != SomaSkeleton.Count || qs[2] != 4) throw new InvalidDataException($"quats has shape ({string.Join(",", qs)}), expected (T, 77, 4)");
@@ -61,13 +60,18 @@ public sealed class MotionClip
     /// <summary>A little-endian float16 / float32 / float64 .npy array as floats, with its shape.</summary>
     internal static (float[] Data, int[] Shape) ReadNpy(byte[] b)
     {
-        if (b.Length < 10 || b[0] != 0x93 || b[1] != (byte)'N') throw new InvalidDataException("not an .npy array");
-        int hlen = b[6] == 1 ? BitConverter.ToUInt16(b, 8) : BitConverter.ToInt32(b, 8), off = (b[6] == 1 ? 10 : 12) + hlen;
+        if (b.Length < 12 || b[0] != 0x93 || b[1] != (byte)'N') throw new InvalidDataException("not an .npy array");
+        uint length = b[6] == 1 ? BitConverter.ToUInt16(b, 8) : BitConverter.ToUInt32(b, 8); int off = b[6] == 1 ? 10 : 12;
+        if (length > b.Length - off) throw new InvalidDataException($"an .npy header of {length} bytes, and {b.Length - off} are left");
+        if (length > 10_000) throw new InvalidDataException($"an .npy header of {length} bytes");        // numpy's own limit; the patterns below take the square of it
+        int hlen = (int)length; off += hlen;
         var header = System.Text.Encoding.ASCII.GetString(b, off - hlen, hlen);
         var descr = Regex.Match(header, @"'descr':\s*'([^']+)'").Groups[1].Value;
         if (header.Contains("'fortran_order': True")) throw new InvalidDataException("fortran-ordered arrays are not supported");
-        var shape = Regex.Match(header, @"'shape':\s*\(([^)]*)\)").Groups[1].Value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(int.Parse).ToArray();
-        long n = shape.Aggregate(1L, (a, c) => a * c);
+        var shape = Regex.Match(header, @"'shape':\s*\(([^)]*)\)").Groups[1].Value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(d => int.TryParse(d, out int v) && v >= 0 ? v : throw new InvalidDataException($"an .npy side of '{d}'")).ToArray();
+        int size = descr switch { "<f2" => 2, "<f4" or "<i4" => 4, "<f8" or "<i8" => 8, _ => throw new InvalidDataException($"unsupported dtype {descr}") };
+        long most = (b.Length - off) / size, n = 1; foreach (int side in shape) n = Math.Min(n * side, most + 1);
+        if (n > most) throw new InvalidDataException($"an .npy array of ({string.Join(",", shape)}) and {b.Length - off} bytes for it");
         var data = new float[n];
         switch (descr)
         {
@@ -76,7 +80,6 @@ public sealed class MotionClip
             case "<f8": for (int i = 0; i < n; i++) data[i] = (float)BitConverter.ToDouble(b, off + i * 8); break;
             case "<i8": for (int i = 0; i < n; i++) data[i] = BitConverter.ToInt64(b, off + i * 8); break;      // token ids and the like: exact in a float below 2^24
             case "<i4": for (int i = 0; i < n; i++) data[i] = BitConverter.ToInt32(b, off + i * 4); break;
-            default: throw new InvalidDataException($"unsupported dtype {descr}");
         }
         return (data, shape);
     }

@@ -50,14 +50,16 @@ internal static class IfSplice
 
             string cond = node.Inputs[0];
             var replacement = new List<OnnxNodeProto>();
-            var thenOuts = SpliceBranch(g, thenG, $"{cond}=1::", replacement);
-            var elseOuts = SpliceBranch(g, elseG, $"{cond}=0::", replacement);
+            // every name inside gets this in front: a long one would be copied as often
+            int pin = pins.IndexOf(cond); string prefix = cond.Length <= 64 ? cond : $"if{(pin < 0 ? pins.Count : pin)}";
+            var thenOuts = SpliceBranch(g, thenG, $"{prefix}=1::", replacement);
+            var elseOuts = SpliceBranch(g, elseG, $"{prefix}=0::", replacement);
             for (int k = 0; k < node.Outputs.Count; k++)
             {
                 if (string.IsNullOrEmpty(node.Outputs[k])) continue;
                 replacement.Add(new OnnxNodeProto
                 {
-                    OpType = PinSelectOp, Domain = "spawndev", Name = $"{node.Name}::select{k}",
+                    OpType = PinSelectOp, Domain = "spawndev", Name = $"{(node.Name.Length <= 64 ? node.Name : prefix)}::select{k}",
                     Inputs = new List<string> { cond, thenOuts[k], elseOuts[k] },
                     Outputs = new List<string> { node.Outputs[k] },
                 });

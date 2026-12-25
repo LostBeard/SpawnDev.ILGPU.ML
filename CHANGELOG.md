@@ -97,6 +97,27 @@ Needs SpawnDev.ILGPU 5.4.96 (local arrays of more than 32 elements).
 
 **Tests**: comparisons fail on NaN and on short outputs. The xUnit project is gone; what only it covered runs on every backend with the other tests.
 
+## 5.8.85
+
+5.8.84 with safe readers for model files, 3D models, recordings and motion clips. Nothing else changed.
+
+- **Security: model files and 3D models from strangers.** A GGUF file of arrays inside arrays and an ONNX file of graphs inside graphs ended the process; a GLB, ONNX or PyTorch file with a length that leads backwards was read for
+  ever; counts and lengths took memory before anyone looked whether the file has as many bytes. All of them are refused now (GLB, GGUF, ONNX, TensorFlow, CoreML, TensorFlow Lite, SafeTensors, PyTorch). Up to 5.8.84.
+- **Security: sizes that only the file claims.** A number of layers far beyond the tensors that are there built a graph until the memory was gone (GGUF, SafeTensors with its config.json); a tensor of a few bytes and a huge shape took device or
+  host memory for the shape, or was filled up with the bytes behind it (GGUF, ONNX, TensorFlow Lite, PyTorch); a small file could name the same bytes as thousands of tensors. The heads and widths in a GGUF file's metadata
+  are compared with its tensors: caches were made and kernels read by them, behind the end of a buffer if the file said so. SafeTensors whose tensors lie over one another are refused, as the format
+  wants it. Up to 5.8.84.
+- **Security: the same for recordings, meshes, rigs and motion clips.** `WavDecoder` never returned from a chunk whose length leads backwards; `OBJExporter.Load` gave out faces of vertices that do not exist; `RiggedGlb`, `GltfSceneComposer`,
+  `MotionClip` and TensorFlow constants believed any size a file claims; packed archives could unpack to any size. Up to 5.8.84.
+- **Security: a tensor whose shape has more values than an int counts is refused.** The product wrapped around to a small number, so the memory was smaller than the shape says. Up to 5.8.84.
+- **Tool calls of Gemma 4 with a list the model forgot to close (`call:f{a:[1}`) were read for ever** and took all memory; lists inside lists ended the process. A chat template of many blanks kept the search for its system prompt busy for hours.
+- **ONNX files with their weights in a second file:** whole numbers of 8 bytes without a `length` were read by half. `BufferPool`'s three functions that load weights from a stream take the number of bytes as a `long`.
+- `WavDecoder` reads recordings whose length was never filled in and files with a chunk of odd length. `OBJExporter.Load` reads faces of more than four corners and faces counted from the end. A rig whose joints do not come after the joint they hang
+  on is refused: its positions were wrong.
+- **GGUF: `general.alignment` was never applied,** so a file whose tensors start at another boundary than 32 bytes was read at the wrong place.
+- **SafeTensors:** `SafeTensorsParser.ParseShards` read F32 at the wrong place and failed on F16 and BF16; `F8_E4M3` and `F8_E5M2` were decoded as F16; the smallest F16 numbers became 0. A tensor whose bytes do not fit its shape is refused.
+- `GLTFLoader` reads files of other programs: values side by side (`byteStride`), offsets that are left out, 8 bit indices, meshes without indices.
+
 ## 5.8.84
 
 5.8.83 with one fix, for every app that opens picture or splat files from other people. Nothing else changed.

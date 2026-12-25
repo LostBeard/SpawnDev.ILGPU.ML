@@ -10,7 +10,13 @@ public class SafeTensorsFile
     public SafeTensorInfo[] Tensors { get; set; } = Array.Empty<SafeTensorInfo>();
 
     /// <summary>Check if a tensor with the given name exists.</summary>
-    public bool HasTensor(string name) => Tensors.Any(t => t.Name == name);
+    public bool HasTensor(string name)
+    {
+        var names = _names;
+        if (names == null || !ReferenceEquals(names.Item1, Tensors)) _names = names = Tuple.Create(Tensors, Tensors.Select(t => t.Name).ToHashSet());
+        return names.Item2.Contains(name);
+    }
+    private Tuple<SafeTensorInfo[], HashSet<string>>? _names;
     public Dictionary<string, object> Metadata { get; set; } = new();
     public byte[] RawData { get; set; } = Array.Empty<byte>();
     /// <summary>Offset of tensor data section within RawData (after header).</summary>
@@ -36,8 +42,8 @@ public class SafeTensorsFile
             "BOOL" => ReadBoolAsFloat(tensor),
             "U16" => ReadU16AsFloat(tensor),
             "U32" => ReadU32AsFloat(tensor),
-            "F8_E4M3" => ReadF16(tensor), // Approximate as F16 (same size)
-            "F8_E5M2" => ReadF16(tensor), // Approximate as F16 (same size)
+            "F8_E4M3" => ReadF8(tensor, E4M3),
+            "F8_E5M2" => ReadF8(tensor, b => (float)BitConverter.UInt16BitsToHalf((ushort)(b << 8))),       // the upper half of an F16
             _ => null
         };
     }
@@ -66,7 +72,7 @@ public class SafeTensorsFile
 
     /// <summary>Get the raw data bytes for a tensor (handles multi-shard models).</summary>
     private byte[] GetData(SafeTensorInfo t) => t.ShardData ?? RawData;
-    private long GetDataStart(SafeTensorInfo t) => t.ShardData != null ? t.ShardDataOffset + t.DataOffset : t.DataOffset;
+    private static long GetDataStart(SafeTensorInfo t) => t.DataOffset;      // counted from the start of those bytes, header included, in a shard as well
 
     private float[] ReadF32(SafeTensorInfo t)
     {
@@ -81,11 +87,7 @@ public class SafeTensorsFile
         int count = (int)(t.DataLength / 2);
         var result = new float[count];
         for (int i = 0; i < count; i++)
-        {
-            int pos = (int)t.DataOffset + i * 2;
-            ushort fp16 = (ushort)(RawData[pos] | (RawData[pos + 1] << 8));
-            result[i] = HalfToFloat(fp16);
-        }
+            result[i] = (float)BitConverter.ToHalf(GetData(t), (int)GetDataStart(t) + i * 2);
         return result;
     }
 
@@ -93,16 +95,25 @@ public class SafeTensorsFile
     {
         int count = (int)(t.DataLength / 2);
         var result = new float[count];
-        for (int i = 0; i < count; i++)
-        {
-            int pos = (int)t.DataOffset + i * 2;
-            // BF16: same exponent as F32, just truncated mantissa
-            // Reconstruct by shifting to upper 16 bits of float32
-            ushort bf16 = (ushort)(RawData[pos] | (RawData[pos + 1] << 8));
-            uint f32bits = (uint)bf16 << 16;
-            result[i] = BitConverter.Int32BitsToSingle((int)f32bits);
-        }
+        for (int i = 0; i < count; i++)     // the upper half of an F32
+            result[i] = BitConverter.UInt32BitsToSingle((uint)BitConverter.ToUInt16(GetData(t), (int)GetDataStart(t) + i * 2) << 16);
         return result;
+    }
+
+    private float[] ReadF8(SafeTensorInfo t, Func<byte, float> decode)
+    {
+        var bytes = GetData(t).AsSpan((int)GetDataStart(t), (int)t.DataLength);
+        var result = new float[bytes.Length];
+        for (int i = 0; i < result.Length; i++) result[i] = decode(bytes[i]);
+        return result;
+    }
+
+    /// <summary>F8_E4M3 as PyTorch and ONNX define it (float8_e4m3fn): exponent bias 7, no infinities, NaN only with every bit set.</summary>
+    private static float E4M3(byte b)
+    {
+        int exponent = (b >> 3) & 15, mantissa = b & 7;
+        float value = (b & 0x7F) == 0x7F ? float.NaN : exponent == 0 ? mantissa / 512f : MathF.ScaleB(1f + mantissa / 8f, exponent - 7);
+        return (b & 0x80) != 0 ? -value : value;
     }
 
     private float[] ReadF64(SafeTensorInfo t)
@@ -184,17 +195,6 @@ public class SafeTensorsFile
         for (int i = 0; i < count; i++)
             result[i] = BitConverter.ToUInt32(GetData(t), (int)GetDataStart(t) + i * 4);
         return result;
-    }
-
-    private static float HalfToFloat(ushort h)
-    {
-        int sign = (h >> 15) & 1;
-        int exp = (h >> 10) & 0x1F;
-        int mant = h & 0x3FF;
-        if (exp == 0) return sign == 0 ? 0f : -0f;
-        if (exp == 31) return mant == 0 ? (sign == 0 ? float.PositiveInfinity : float.NegativeInfinity) : float.NaN;
-        float val = MathF.Pow(2, exp - 15) * (1f + mant / 1024f);
-        return sign == 0 ? val : -val;
     }
 }
 

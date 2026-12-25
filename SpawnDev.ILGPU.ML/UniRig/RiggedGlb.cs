@@ -19,12 +19,9 @@ public static class RiggedGlb
 
     internal static (JsonObject Root, byte[] Bin) Parse(byte[] glb)
     {
-        if (glb.Length < 20 || BinaryPrimitives.ReadUInt32LittleEndian(glb) != 0x46546C67) throw new InvalidDataException("not a binary glTF");
-        int jsonLen = (int)BinaryPrimitives.ReadUInt32LittleEndian(glb.AsSpan(12));
-        var root = JsonNode.Parse(glb.AsSpan(20, jsonLen))!.AsObject();
-        int binAt = 20 + jsonLen;
-        int binLen = binAt + 8 <= glb.Length ? (int)BinaryPrimitives.ReadUInt32LittleEndian(glb.AsSpan(binAt)) : 0;
-        return (root, glb.AsSpan(binAt + 8, binLen).ToArray());
+        var (json, bin) = Formats.GLTFLoader.Chunks(glb);
+        try { return (JsonNode.Parse(json.Span) as JsonObject ?? throw new InvalidDataException("GLB: its text is no object"), bin?.ToArray() ?? []); }
+        catch (JsonException e) { throw new InvalidDataException($"GLB: {e.Message}", e); }
     }
 
     private static (int Offset, int Count, int ComponentType) Accessor(JsonObject root, int index)
@@ -38,16 +35,8 @@ public static class RiggedGlb
     /// <summary>Positions (xyz floats) and triangle indices of the first primitive of the first mesh.</summary>
     public static Mesh ReadMesh(byte[] glb)
     {
-        var (root, bin) = Parse(glb);
-        var prim = root["meshes"]![0]!["primitives"]![0]!.AsObject();
-        var (po, pc, _) = Accessor(root, prim["attributes"]!["POSITION"]!.GetValue<int>());
-        var pos = new float[pc * 3];
-        Buffer.BlockCopy(bin, po, pos, 0, pc * 12);
-        var (io, ic, ict) = Accessor(root, prim["indices"]!.GetValue<int>());
-        var idx = new int[ic];
-        for (int i = 0; i < ic; i++)
-            idx[i] = ict == 5123 ? BinaryPrimitives.ReadUInt16LittleEndian(bin.AsSpan(io + i * 2)) : (int)BinaryPrimitives.ReadUInt32LittleEndian(bin.AsSpan(io + i * 4));
-        return new Mesh(pos, idx);
+        var mesh = Formats.GLTFLoader.LoadGLB(glb);
+        return new Mesh(mesh.Vertices, mesh.Indices);
     }
 
     /// <summary>The skeleton of a GLB rigged by <see cref="Add"/> (or any skin whose joints have no rotation): each joint's position in the file's space and its parent, bones in skin order.</summary>
@@ -57,13 +46,14 @@ public static class RiggedGlb
         var skin = root["skins"]?[0]?.AsObject() ?? throw new InvalidOperationException("the GLB has no skin");
         var joints = skin["joints"]!.AsArray().Select(j => j!.GetValue<int>()).ToArray();
         var nodes = root["nodes"]!.AsArray();
-        var indexOf = new Dictionary<int, int>(); for (int i = 0; i < joints.Length; i++) indexOf[joints[i]] = i;
+        var indexOf = new Dictionary<int, int>(); for (int i = 0; i < joints.Length; i++) if (!indexOf.TryAdd(joints[i], i)) throw new InvalidDataException($"the GLB's skin has joint {joints[i]} twice");
         var parents = Enumerable.Repeat(-1, joints.Length).ToArray();
         for (int i = 0; i < joints.Length; i++)
             if (nodes[joints[i]]!["children"] is JsonArray ch) foreach (var c in ch) if (indexOf.TryGetValue(c!.GetValue<int>(), out int ci)) parents[ci] = i;
         var pos = new float[joints.Length * 3];
-        for (int i = 0; i < joints.Length; i++)                                      // parents precede children
+        for (int i = 0; i < joints.Length; i++)
         {
+            if (parents[i] >= i) throw new InvalidDataException($"the GLB's joint {i} hangs on joint {parents[i]}: a parent comes before its children in the skin");      // and none is its own ancestor
             var t = nodes[joints[i]]!["translation"]?.AsArray();
             for (int k = 0; k < 3; k++) pos[i * 3 + k] = (t == null ? 0f : t[k]!.GetValue<float>()) + (parents[i] >= 0 ? pos[parents[i] * 3 + k] : 0f);
         }
@@ -78,7 +68,7 @@ public static class RiggedGlb
         var (root, bin) = Parse(glb);
         var prim = root["meshes"]![0]!["primitives"]![0]!.AsObject();
         int V = Accessor(root, prim["attributes"]!["POSITION"]!.GetValue<int>()).Count, J = skeleton.Count;
-        if (weights.Length != V * J) throw new ArgumentException($"weights hold {weights.Length} values, expected {V} vertices x {J} joints");
+        if (weights.Length != (long)V * J) throw new ArgumentException($"weights hold {weights.Length} values, expected {V} vertices x {J} joints");
         if (prim["attributes"]!.AsObject().ContainsKey("JOINTS_0")) throw new InvalidOperationException("the mesh is already skinned");
 
         // four strongest influences per vertex, renormalised
@@ -159,15 +149,28 @@ public static class RiggedGlb
         return Assemble(root, data);
     }
 
-    /// <summary>The GLB without the triangles <paramref name="remove"/> marks (one flag per triangle of the first primitive): the kept indices are packed into the same index accessor and its count shrinks.</summary>
+    /// <summary>The GLB without the triangles <paramref name="remove"/> marks (one flag per triangle of the first primitive): the kept indices are packed into the same index accessor and its count shrinks. A mesh without indices gets a list of the kept ones.</summary>
     public static byte[] WithoutTriangles(byte[] glb, bool[] remove)
     {
         var (root, bin) = Parse(glb);
         var prim = root["meshes"]![0]!["primitives"]![0]!.AsObject();
+        if (prim["indices"] == null)
+        {
+            int corners = Accessor(root, prim["attributes"]!["POSITION"]!.GetValue<int>()).Count;
+            if (remove.Length != corners / 3) throw new ArgumentException($"{remove.Length} flags for {corners / 3} triangles");
+            var keep = new List<int>(); for (int t = 0; t < remove.Length; t++) if (!remove[t]) for (int c = 0; c < 3; c++) keep.Add(t * 3 + c);
+            var grown = new MemoryStream(); grown.Write(bin); while (grown.Length % 4 != 0) grown.WriteByte(0);
+            var views = root["bufferViews"]!.AsArray(); var accessors = root["accessors"]!.AsArray();
+            views.Add((JsonNode)new JsonObject { ["buffer"] = 0, ["byteOffset"] = (int)grown.Length, ["byteLength"] = keep.Count * 4, ["target"] = 34963 });
+            accessors.Add((JsonNode)new JsonObject { ["bufferView"] = views.Count - 1, ["componentType"] = 5125, ["count"] = keep.Count, ["type"] = "SCALAR" });
+            grown.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(keep)));
+            prim["indices"] = accessors.Count - 1; root["buffers"]![0]!["byteLength"] = (int)grown.Length;
+            return Assemble(root, grown);
+        }
         int accIndex = prim["indices"]!.GetValue<int>();
         var (io, ic, ict) = Accessor(root, accIndex);
         if (remove.Length != ic / 3) throw new ArgumentException($"{remove.Length} flags for {ic / 3} triangles");
-        int size = ict == 5123 ? 2 : 4, kept = 0;
+        int size = ict == 5121 ? 1 : ict == 5123 ? 2 : 4, kept = 0;
         for (int t = 0; t < remove.Length; t++)
         {
             if (remove[t]) continue;

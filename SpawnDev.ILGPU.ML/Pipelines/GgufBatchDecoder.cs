@@ -244,7 +244,8 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         string a = model.Architecture;
         if (a is not ("qwen2" or "qwen3" or "llama"))
             throw new NotSupportedException($"GgufBatchDecoder: architecture '{a}' (supported: qwen2, qwen3, llama)");
-        Hidden = (int)model.EmbeddingLength; Layers = (int)model.BlockCount; Heads = (int)model.AttentionHeadCount; KvHeads = (int)model.AttentionHeadCountKV;
+        if (!SidesFit(model, out var sides)) throw new NotSupportedException("GgufBatchDecoder: " + sides);
+        Hidden = (int)model.EmbeddingLength; Layers = GGUFModel.LayersOf(model.BlockCount); Heads = (int)model.AttentionHeadCount; KvHeads = (int)model.AttentionHeadCountKV;
         // the head width is its own metadata (qwen3: heads x head width need not be the model width)
         HeadDim = (int)model.GetMetadataInt($"{a}.attention.key_length", Hidden / Heads); FfnDim = (int)model.GetMetadataInt($"{a}.feed_forward_length", 0);
         QDim = Heads * HeadDim;
@@ -295,7 +296,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     }
 
     private T Own<T>(T d) where T : IDisposable { _owned.Add(d); return d; }
-    private GGUFTensorInfo Tensor(string name) => _model.Tensors.FirstOrDefault(t => t.Name == name) ?? throw new KeyNotFoundException($"GGUF tensor '{name}' not found");
+    private GGUFTensorInfo Tensor(string name) => _model.FindTensor(name) ?? throw new KeyNotFoundException($"GGUF tensor '{name}' not found");
 
     /// <summary>
     /// Load-time option (static: read when a decoder is created; env GGUF_BATCH_KV_F32=1 turns it off): the K / V caches in 16-bit float (half the memory and
@@ -597,6 +598,34 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         return buf;
     }
 
+    /// <summary>Every tensor the decoder reads is there, with the sides its kernels are given: those come from the file's metadata, and a kernel does not see where a buffer ends.</summary>
+    internal static bool SidesFit(GGUFModel model, out string reason)
+    {
+        string a = model.Architecture;
+        long hidden = model.EmbeddingLength, heads = model.AttentionHeadCount, kvHeads = model.AttentionHeadCountKV, ffn = model.GetMetadataInt($"{a}.feed_forward_length", 0);
+        long head = model.GetMetadataInt($"{a}.attention.key_length", heads > 0 ? hidden / heads : 0);
+        reason = $"{hidden} values wide, {heads} heads ({kvHeads} for keys and values) of {head}, {ffn} between the feed forward matrices, {model.BlockCount} layers";
+        foreach (long n in new[] { hidden, heads, kvHeads, ffn, head, heads * head }) if (n is <= 0 or > 1 << 20) return false;
+        if (heads % kvHeads != 0 || model.BlockCount is < 0 or > 1024) return false;
+        string wrong = "token_embd.weight has no rows"; long q = heads * head, kv = kvHeads * head;
+        bool Is(string name, long rows, long columns = 1, bool needed = true)
+        {
+            var t = model.FindTensor(name); if (t == null && !needed) return true;
+            if (t != null && t.Dimensions.Length >= 1 && t.Dimensions[0] == columns * (columns == 1 ? rows : 1) && t.Dimensions.Skip(1).Aggregate(1L, (x, y) => x * y) == (columns == 1 ? 1 : rows)) return true;
+            wrong = t == null ? $"{name} is missing" : $"{name} is ({string.Join(", ", t.Dimensions)}), expected {(columns == 1 ? $"{rows}" : $"({columns}, {rows})")}"; return false;
+        }
+        long vocab = model.FindTensor("token_embd.weight") is { Dimensions.Length: 2 } embd ? embd.Dimensions[1] : 0; bool qkNorm = model.FindTensor("blk.0.attn_q_norm.weight") != null;
+        bool fits = Is("token_embd.weight", vocab, hidden) && vocab > 0 && Is("output.weight", vocab, hidden, false) && Is("output_norm.weight", hidden);
+        for (int l = 0; l < model.BlockCount && fits; l++)
+        {
+            string p = $"blk.{l}.";
+            fits = Is(p + "attn_norm.weight", hidden) && Is(p + "ffn_norm.weight", hidden) && Is(p + "attn_q.weight", q, hidden) && Is(p + "attn_k.weight", kv, hidden) && Is(p + "attn_v.weight", kv, hidden) && Is(p + "attn_output.weight", hidden, q)
+                && Is(p + "ffn_gate.weight", ffn, hidden) && Is(p + "ffn_up.weight", ffn, hidden) && Is(p + "ffn_down.weight", hidden, ffn) && Is(p + "attn_q.bias", q, 1, false) && Is(p + "attn_k.bias", kv, 1, false) && Is(p + "attn_v.bias", kv, 1, false)
+                && (!qkNorm || Is(p + "attn_q_norm.weight", head) && Is(p + "attn_k_norm.weight", head));
+        }
+        reason = wrong; return fits;
+    }
+
     // rope_freqs (llama 3.x): per-frequency factors that divide each rotary pair's angle, ggml's theta / freq_factors[i] (the session engine's RoPE kernel)
     private static bool RopeFactorsFit(GGUFModel model, int headDim, out string reason)
     {
@@ -707,7 +736,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     }
     // a projection's bias, or zeros when the GGUF has none (qwen3, llama)
     private async Task<float[]> BiasAsync(string name, int length, CancellationToken ct) =>
-        _model.Tensors.Any(t => t.Name == name) ? await VecAsync(name, ct).ConfigureAwait(false) : new float[length];
+        _model.FindTensor(name) != null ? await VecAsync(name, ct).ConfigureAwait(false) : new float[length];
     // a norm or bias vector as F32: stored F32, or F16 / BF16 (a safetensors model seen through GGUF.SafeTensorsGguf) widened on the host
     private async Task<float[]> VecAsync(string name, CancellationToken ct)
     {
@@ -1445,7 +1474,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         int hidden = (int)model.EmbeddingLength, heads = (int)model.AttentionHeadCount;
         int headDim = (int)model.GetMetadataInt($"{a}.attention.key_length", heads > 0 ? hidden / heads : 0);
         if ((int)model.GetMetadataInt($"{a}.rope.dimension_count", headDim) != headDim) { reason = "rotary over part of the head"; return false; }
-        if (!RopeFactorsFit(model, headDim, out reason)) return false;
+        if (!RopeFactorsFit(model, headDim, out reason) || !SidesFit(model, out reason)) return false;
         var embd = model.Tensors.FirstOrDefault(t => t.Name == "token_embd.weight");
         if (embd == null) { reason = "no token_embd.weight"; return false; }
         if (embd.Dimensions[1] >= 1 << 24) { reason = $"vocabulary {embd.Dimensions[1]} (candidate ids travel as floats, exact below 2^24)"; return false; }

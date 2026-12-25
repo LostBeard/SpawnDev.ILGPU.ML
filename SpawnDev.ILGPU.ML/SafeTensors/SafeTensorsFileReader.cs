@@ -84,12 +84,12 @@ public sealed class SafeTensorsFileReader : IDisposable
             }
             var shape = value.GetProperty("shape").EnumerateArray().Select(e => e.GetInt32()).ToArray();
             var offsets = value.GetProperty("data_offsets").EnumerateArray().Select(e => e.GetInt64()).ToArray();
-            if (offsets[0] < 0 || offsets[1] < offsets[0] || (dataLength >= 0 && offsets[1] > dataLength))
-                throw new InvalidDataException($"'{name}': tensor '{key}' data_offsets [{offsets[0]}, {offsets[1]}) fall outside the {dataLength} byte data section (truncated download?)");
+            var dtype = value.GetProperty("dtype").GetString() ?? "F32";
+            Check(name, key, dtype, shape, offsets, dataLength);
             tensors.Add(new SafeTensorInfo
             {
                 Name = key,
-                DType = value.GetProperty("dtype").GetString() ?? "F32",
+                DType = dtype,
                 Shape = shape,
                 DataOffset = dataStart + offsets[0],
                 DataLength = offsets[1] - offsets[0],
@@ -97,7 +97,34 @@ public sealed class SafeTensorsFileReader : IDisposable
         }
         // header order is a dictionary order; sort by file offset so sequential reads stay sequential
         tensors.Sort((a, b) => a.DataOffset.CompareTo(b.DataOffset));
+        RequireApart(name, tensors);
         return (tensors, metadata);
+    }
+
+    /// <summary>
+    /// A tensor's bytes lie in the file, and there are as many as its shape needs (the format demands it): otherwise memory is taken for a shape the file has no values for.
+    /// </summary>
+    internal static void Check(string name, string key, string dtype, int[] shape, long[] offsets, long dataLength)
+    {
+        if (offsets.Length != 2 || offsets[0] < 0 || offsets[1] < offsets[0] || (dataLength >= 0 && offsets[1] > dataLength))
+            throw new InvalidDataException($"'{name}': tensor '{key}' data_offsets [{string.Join(", ", offsets)}) fall outside the {dataLength} byte data section (truncated download?)");
+        if (!Sizes.TryGetValue(dtype, out int size)) return;       // a dtype this reader does not know: whoever reads it decides
+        long left = offsets[1] - offsets[0], bytes = size; bool fits = true;
+        foreach (int d in shape) if (d == 0) bytes = 0;
+        foreach (int d in shape) { fits &= d >= 0 && (d == 0 || bytes <= left / d); if (!fits) break; bytes *= d; }
+        if (!fits || bytes != left) throw new InvalidDataException($"'{name}': tensor '{key}' is {dtype} [{string.Join(", ", shape)}] and has {left} bytes");
+    }
+
+    /// <summary>No two tensors have the same bytes, the format forbids it: a small file could otherwise name them as often as it likes. In the order of the file.</summary>
+    internal static void RequireApart(string name, IEnumerable<SafeTensorInfo> tensors)
+    {
+        long end = 0;
+        foreach (var t in tensors)
+        {
+            if (t.DataLength == 0) continue;
+            if (t.DataOffset < end) throw new InvalidDataException($"'{name}': tensor '{t.Name}' begins inside another one");
+            end = t.DataOffset + t.DataLength;
+        }
     }
 
     /// <summary>True when the file holds a tensor named <paramref name="name"/>.</summary>
@@ -111,13 +138,12 @@ public sealed class SafeTensorsFileReader : IDisposable
     public static long ElementCount(SafeTensorInfo t) => t.Shape.Aggregate(1L, (a, b) => a * b);
 
     /// <summary>Bytes per element of a SafeTensors dtype string, or throws for dtypes this reader does not map.</summary>
-    public static int BytesPerElement(string dtype) => dtype switch
+    public static int BytesPerElement(string dtype) => Sizes.TryGetValue(dtype, out int size) ? size : throw new NotSupportedException($"SafeTensors dtype '{dtype}' has no known element size");
+
+    private static readonly Dictionary<string, int> Sizes = new()
     {
-        "F64" or "I64" or "U64" => 8,
-        "F32" or "I32" or "U32" => 4,
-        "F16" or "BF16" or "I16" or "U16" => 2,
-        "I8" or "U8" or "BOOL" or "F8_E4M3" or "F8_E5M2" => 1,
-        _ => throw new NotSupportedException($"SafeTensors dtype '{dtype}' has no known element size"),
+        ["F64"] = 8, ["I64"] = 8, ["U64"] = 8, ["F32"] = 4, ["I32"] = 4, ["U32"] = 4, ["F16"] = 2, ["BF16"] = 2, ["I16"] = 2, ["U16"] = 2,
+        ["I8"] = 1, ["U8"] = 1, ["BOOL"] = 1, ["F8_E4M3"] = 1, ["F8_E5M2"] = 1,
     };
 
     /// <summary>

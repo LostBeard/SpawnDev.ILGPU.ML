@@ -68,27 +68,27 @@ public static class OBJExporter
             }
             else if (line.StartsWith("f "))
             {
-                var parts = line.Substring(2).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                var parts = line.Substring(2).Split('#')[0].Split(' ', StringSplitOptions.RemoveEmptyEntries);
                 if (parts.Length >= 3)
                 {
-                    // OBJ faces can be "f 1 2 3" or "f 1/1/1 2/2/2 3/3/3"
-                    int ParseIndex(string s) => int.Parse(s.Split('/')[0]) - 1; // 1-based → 0-based
-                    indices.Add(ParseIndex(parts[0]));
-                    indices.Add(ParseIndex(parts[1]));
-                    indices.Add(ParseIndex(parts[2]));
-
-                    // Handle quads by triangulating
-                    if (parts.Length == 4)
+                    // OBJ faces can be "f 1 2 3" or "f 1/1/1 2/2/2 3/3/3": from 1 on, or with a minus sign counted back from the last vertex so far
+                    int soFar = vertices.Count / 3;
+                    int ParseIndex(string s) => int.TryParse(s.Split('/')[0], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int v)
+                        ? v < 0 ? soFar + v : v - 1 : throw new InvalidDataException($"OBJ: '{line}'");
+                    int first = ParseIndex(parts[0]), last = ParseIndex(parts[1]);
+                    for (int i = 2; i < parts.Length; i++)      // a fan from the first corner: as many triangles as the face has corners more than two
                     {
-                        indices.Add(ParseIndex(parts[0]));
-                        indices.Add(ParseIndex(parts[2]));
-                        indices.Add(ParseIndex(parts[3]));
+                        int next = ParseIndex(parts[i]);
+                        indices.Add(first); indices.Add(last); indices.Add(next);
+                        last = next;
                     }
                 }
             }
         }
 
         int vertexCount = vertices.Count / 3;
+        foreach (int i in indices)
+            if ((uint)i >= (uint)vertexCount) throw new InvalidDataException($"OBJ: a face of vertex {i + 1L}, and there are {vertexCount}");
         return new MeshData
         {
             Vertices = vertices.ToArray(),

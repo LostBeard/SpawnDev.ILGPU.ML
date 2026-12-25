@@ -142,20 +142,7 @@ public static class GltfSceneComposer
     // ---- GLB container ---------------------------------------------------------------------------------------------------------------------------------
 
     /// <summary>The JSON and the binary chunk of a GLB.</summary>
-    public static (JsonObject Json, byte[] Bin) ReadGlb(byte[] glb)
-    {
-        if (glb.Length < 20 || BitConverter.ToUInt32(glb, 0) != 0x46546C67u) throw new InvalidDataException("Not a GLB file.");
-        int jsonLen = (int)BitConverter.ToUInt32(glb, 12);
-        var json = JsonNode.Parse(Encoding.UTF8.GetString(glb, 20, jsonLen))!.AsObject();
-        int off = 20 + jsonLen;
-        byte[] bin = Array.Empty<byte>();
-        if (off + 8 <= glb.Length)
-        {
-            int binLen = (int)BitConverter.ToUInt32(glb, off);
-            bin = new byte[binLen]; Buffer.BlockCopy(glb, off + 8, bin, 0, binLen);
-        }
-        return (json, bin);
-    }
+    public static (JsonObject Json, byte[] Bin) ReadGlb(byte[] glb) => UniRig.RiggedGlb.Parse(glb);
 
     public static byte[] WriteGlb(string json, byte[] bin)
     {

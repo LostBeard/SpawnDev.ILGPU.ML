@@ -988,6 +988,9 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         return CreateFromFile(accelerator, bytes, onProgress, inputShapes, enableOptimization);
     }
 
+    /// <summary>A constant the graph gives a shape and the file no values is 0. Only a few numbers can be meant: the shape alone would otherwise take any amount of memory.</summary>
+    internal static float[] NoValues(string name, int count) => count <= 64 ? new float[count] : throw new InvalidDataException($"ONNX: '{name}' has no values for {count:N0} places");
+
     private static bool IsSafeTensorsPrefix(byte[] prefix, int prefixLen)
     {
         // Mirror ModelInspectorHelper: headerSize as uint64 + '{' — do NOT require headerSize <
@@ -1446,9 +1449,9 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         {
             if (graph.Initializers.TryGetValue(name, out var shape))
             {
-                int expectedElems = shape.Length > 0 ? shape.Aggregate(1, (a, b) => a * b) : 1;
+                int expectedElems = TensorHelpers.ElementCount(shape);
                 if (tensor.ElementCount == 0 && expectedElems > 0)
-                    gpuWeights[name] = pool.AllocatePermanent(new float[expectedElems], shape, name);
+                    gpuWeights[name] = pool.AllocatePermanent(NoValues(name, expectedElems), shape, name);
                 else
                     gpuWeights[name] = pool.AllocatePermanentChunked(tensor, shape, name);
                 loaded++;
@@ -1602,9 +1605,9 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         {
             if (graph.Initializers.TryGetValue(name, out var shape))
             {
-                int expectedElems = shape.Length > 0 ? shape.Aggregate(1, (a, b) => a * b) : 1;
+                int expectedElems = TensorHelpers.ElementCount(shape);
                 if (tensor.ElementCount == 0 && expectedElems > 0)
-                    gpuWeights[name] = pool.AllocatePermanent(new float[expectedElems], shape, name);
+                    gpuWeights[name] = pool.AllocatePermanent(NoValues(name, expectedElems), shape, name);
                 else
                     gpuWeights[name] = pool.AllocatePermanentChunked(tensor, shape, name);
                 loaded++;
@@ -1898,7 +1901,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
             // unreferenced). CPU shape inference already has its value (cpuSmallWeights); a GPU buffer +
             // upload would be pure waste (the many tiny CopyFromCPU on WebGPU). Skip it.
             if (!gpuConsumed.Contains(name)) { skippedCpuOnly++; continue; }
-            int expectedElems = shape.Length > 0 ? shape.Aggregate(1, (a, b) => a * b) : 1;
+            int expectedElems = TensorHelpers.ElementCount(shape);
             long _t0 = TraceWeightLoad ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             string _branch;
             // fp16-source (dtype 10) weight, consumed exclusively by a half-capable op as its weight: keep
@@ -1930,7 +1933,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                     stream, tensor.RawDataStreamOffset, tensor.RawDataLength, tensor.DataType, shape, name, ct).ConfigureAwait(false);
             }
             else if (tensor.ElementCount == 0 && expectedElems > 0)
-            { _branch = "empty"; gpuWeights[name] = pool.AllocatePermanent(new float[expectedElems], shape, name); }
+            { _branch = "empty"; gpuWeights[name] = pool.AllocatePermanent(NoValues(name, expectedElems), shape, name); }
             else
             { _branch = "NET-chunked"; gpuWeights[name] = pool.AllocatePermanentChunked(tensor, shape, name); }
             loaded++;
@@ -1973,7 +1976,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         // ONLY load via the byte[] path (whole file into the WASM heap) — this is the JS-data-rule-compliant path.
         if (externalDataStream != null)
         {
-            int extLoaded = 0;
+            int extLoaded = 0; long extGiven = 0, extMost = long.MaxValue;           // tensors may share their bytes, and each of them gets a copy
+            try { extMost = 4 * externalDataStream.Length + (1 << 20); } catch (NotSupportedException) { }
             foreach (var init in parsedModel.Graph.Initializers)
             {
                 if (init.DataLocation != 1) continue;
@@ -1983,10 +1987,11 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                         "Streaming ONNX parser must parse TensorProto field 13 (external_data).");
                 if (!graph.Initializers.TryGetValue(init.Name, out var shape)) continue;
                 if (gpuWeights.ContainsKey(init.Name)) continue;
-                int elems = shape.Length > 0 ? shape.Aggregate(1, (a, b) => a * b) : 1;
+                int elems = TensorHelpers.ElementCount(shape);
                 long extOffset = init.ExternalData.TryGetValue("offset", out var eo) && long.TryParse(eo, out var eov) ? eov : 0;
                 long extLen = init.ExternalData.TryGetValue("length", out var el) && long.TryParse(el, out var elv)
-                    ? elv : (long)elems * (init.DataType == 10 ? 2 : 4);
+                    ? elv : (long)elems * Onnx.OnnxTensorProto.GetBytesPerElement(init.DataType);
+                if ((extGiven += Math.Max(0, extLen)) > extMost) throw new InvalidDataException("ONNX: the tensors are the same outside bytes over and over");
                 // 🔴 THE SAME HALF-STORAGE RULE AS THE MAIN LOOP ABOVE. This loop used to load every external-data weight as fp32 and
                 // never reach WeightStorage.Half, so for ANY model whose weights live in a .onnx_data file (Parakeet, Depth Anything V3,
                 // most onnx-community exports) the opt-in silently did nothing: MEASURED, Parakeet TDT's fp32 and "fp16-stored" encoders
@@ -1996,13 +2001,13 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                     && ((init.DataType == 10) || (init.DataType == 1 && weightStorage == WeightStorage.Half)))
                 {
                     var halfW = await pool.AllocateHalfWeightFromStreamAsync(
-                        externalDataStream, extOffset, (int)extLen, init.DataType, shape, init.Name, ct).ConfigureAwait(false);
+                        externalDataStream, extOffset, extLen, init.DataType, shape, init.Name, ct).ConfigureAwait(false);
                     gpuWeights[init.Name] = Tensor.FromHalf(halfW);
                     halfLoaded++; loaded++; extLoaded++;
                     continue;
                 }
                 gpuWeights[init.Name] = await pool.AllocatePermanentFromStreamAsync(
-                    externalDataStream, extOffset, (int)extLen, init.DataType, shape, init.Name, ct).ConfigureAwait(false);
+                    externalDataStream, extOffset, extLen, init.DataType, shape, init.Name, ct).ConfigureAwait(false);
                 loaded++; extLoaded++;
             }
             if (VerboseLogging) Console.WriteLine($"[InferenceSession] external-data (stream): {extLoaded} weights streamed from model.onnx_data (zero-copy)");
@@ -2398,6 +2403,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         // Parse GGUF
         onProgress?.Invoke("parse", 0);
         var ggufModel = GGUF.GGUFParser.Parse(ggufBytes);
+        ggufModel.RequireTensorsWithin(ggufBytes.LongLength);
         ggufModel.RequireAllFiles();
         onProgress?.Invoke("parse", 100);
 
@@ -3125,7 +3131,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         var pool = new Tensors.BufferPool(accelerator);
         var weights = new Dictionary<string, Tensors.Tensor>();
 
-        // Load tensor data from ZIP data files
+        // Load tensor data from ZIP data files. Tensors may share a storage, and each of them gets a copy
+        long given = 0, stored = checkpoint.DataFiles.Values.Sum(f => (long)f.Length);
         foreach (var meta in tensorMetas)
         {
             if (checkpoint.DataFiles.TryGetValue(meta.StorageKey, out var rawData))
@@ -3140,6 +3147,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                 };
                 if (floats != null)
                 {
+                    if ((given += floats.Length * 4L) > 4 * stored) throw new InvalidDataException("PyTorch: the tensors are the same bytes over and over");
                     var shape = meta.Shape.Select(s => (int)s).ToArray();
                     weights[meta.Name] = pool.AllocatePermanent(floats, shape, meta.Name);
                 }
@@ -3151,10 +3159,18 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         return new InferenceSession(accelerator, registry, compiled, executor, pool, weights) { ModelName = graph.Name };
     }
 
+    /// <summary>How many values a PyTorch tensor has (0: a side is 0). Refused when its storage has not that many from its offset on.</summary>
+    internal static int CountInStorage(byte[] data, long offset, long[] shape, int size)
+    {
+        long most = data.Length / size, count = 1;
+        foreach (long d in shape) { if (d <= 0) return 0; count = d > most ? most + 1 : Math.Min(count * d, most + 1); }
+        return offset >= 0 && offset <= most - count ? (int)count : throw new InvalidDataException($"PyTorch: a tensor of ({string.Join(",", shape)}) from value {offset} on, and its storage has {most}");
+    }
+
     private static float[]? ConvertBytesToFloat32(byte[] data, long offset, long[] shape)
     {
-        int count = (int)shape.Aggregate(1L, (a, b) => a * b);
-        if (count <= 0) return null;
+        int count = CountInStorage(data, offset, shape, 4);
+        if (count == 0) return null;
         var result = new float[count];
         Buffer.BlockCopy(data, (int)(offset * 4), result, 0, count * 4);
         return result;
@@ -3162,8 +3178,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 
     private static float[]? ConvertHalfToFloat32(byte[] data, long offset, long[] shape)
     {
-        int count = (int)shape.Aggregate(1L, (a, b) => a * b);
-        if (count <= 0) return null;
+        int count = CountInStorage(data, offset, shape, 2);
+        if (count == 0) return null;
         var result = new float[count];
         int byteOff = (int)(offset * 2);
         for (int i = 0; i < count; i++)
@@ -3176,8 +3192,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 
     private static float[]? ConvertBFloat16ToFloat32(byte[] data, long offset, long[] shape)
     {
-        int count = (int)shape.Aggregate(1L, (a, b) => a * b);
-        if (count <= 0) return null;
+        int count = CountInStorage(data, offset, shape, 2);
+        if (count == 0) return null;
         var result = new float[count];
         int byteOff = (int)(offset * 2);
         for (int i = 0; i < count; i++)

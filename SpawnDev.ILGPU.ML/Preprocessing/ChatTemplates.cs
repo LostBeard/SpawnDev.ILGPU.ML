@@ -525,23 +525,28 @@ public static partial class ChatTemplates
     /// "You are a helpful AI assistant named SmolLM, trained by Hugging Face"). Returns false if the template has
     /// no such literal default. ChatML: <c>&lt;|im_start|&gt;system\n{TEXT}&lt;|im_end|&gt;</c>; Llama3:
     /// <c>&lt;|start_header_id|&gt;system&lt;|end_header_id|&gt;\n\n{TEXT}&lt;|eot_id|&gt;</c>.</summary>
-    private static bool TryGetDefaultSystemPrompt(GGUF.GGUFModel model, ChatFormat format, out string sys)
+    internal static bool TryGetDefaultSystemPrompt(GGUF.GGUFModel model, ChatFormat format, out string sys)
     {
         sys = "";
         var t = model.GetMetadataString("tokenizer.chat_template") ?? "";
         if (t.Length == 0) return false;
 
-        var pattern = format switch
+        var (open, close) = format switch
         {
-            ChatFormat.ChatML => @"<\|im_start\|>system\s+(.*?)<\|im_end\|>",
-            ChatFormat.Llama3 => @"<\|start_header_id\|>system<\|end_header_id\|>\s+(.*?)<\|eot_id\|>",
-            _ => null,
+            ChatFormat.ChatML => ("<|im_start|>system", "<|im_end|>"),
+            ChatFormat.Llama3 => ("<|start_header_id|>system<|end_header_id|>", "<|eot_id|>"),
+            _ => ("", ""),
         };
-        if (pattern == null) return false;
+        if (open.Length == 0) return false;
 
-        var m = System.Text.RegularExpressions.Regex.Match(t, pattern, System.Text.RegularExpressions.RegexOptions.Singleline);
-        if (!m.Success) return false;
-        var text = m.Groups[1].Value;
+        // the first system block: its opening with a blank behind it, up to the next end. (Not a regular expression: a template of many blanks takes one the square of its length.)
+        int at = t.IndexOf(open, StringComparison.Ordinal);
+        while (at >= 0 && !(at + open.Length < t.Length && char.IsWhiteSpace(t[at + open.Length]))) at = t.IndexOf(open, at + 1, StringComparison.Ordinal);
+        if (at < 0) return false;
+        at += open.Length;
+        int to = t.IndexOf(close, at, StringComparison.Ordinal);
+        if (to < 0) return false;
+        var text = t[at..to];
         // The template's LITERAL default is pure text; the per-message system block uses Jinja variables. Reject any
         // capture that carries Jinja so we never mistake the message-loop block for a default.
         if (text.Contains("{{") || text.Contains("{%") || text.Contains("message[") || text.Contains("' +") || text.Contains("+ '"))
@@ -874,6 +879,7 @@ public static partial class ChatTemplates
     }
 
     // ── gemma4 native tool-call parsing ──────────────────────────────────────────────────────────────
+    private const int MostGemmaDepth = 60;         // what System.Text.Json reads again afterwards goes to 64
     private const string Gemma4Quote = "<|\"|>";   // gemma4's string-quote control token
 
     /// <summary>Extract gemma4 tool calls from generated text. Each is
@@ -899,7 +905,7 @@ public static partial class ChatTemplates
 
     /// <summary>Parse a gemma DSL object starting at <c>text[pos]=='{'</c> into a JSON object string.
     /// Returns the JSON and the index just past the matching <c>}</c>.</summary>
-    private static (string?, int) ParseGemmaObject(string t, int pos)
+    private static (string?, int) ParseGemmaObject(string t, int pos, int depth = 0)
     {
         if (pos >= t.Length || t[pos] != '{') return (null, pos);
         var sb = new System.Text.StringBuilder("{");
@@ -913,7 +919,7 @@ public static partial class ChatTemplates
             if (colon < 0) break;
             string key = t.Substring(i, colon - i).Trim();
             i = colon + 1;
-            var (vjson, vnext) = ParseGemmaValue(t, i);
+            var (vjson, vnext) = ParseGemmaValue(t, i, depth + 1);
             i = vnext;
             if (key.Length == 0) continue;
             if (!first) sb.Append(',');
@@ -927,10 +933,11 @@ public static partial class ChatTemplates
 
     /// <summary>Parse a single gemma DSL value (object / array / <c>&lt;|"|&gt;</c>-quoted string / bare
     /// number|bool|null) into a JSON value string. Returns the JSON and the index past the value.</summary>
-    private static (string, int) ParseGemmaValue(string t, int i)
+    private static (string, int) ParseGemmaValue(string t, int i, int depth)
     {
+        if (depth > MostGemmaDepth) return ("null", t.Length);       // no arguments anybody asked for; each level costs a call, and a full stack ends the process
         while (i < t.Length && char.IsWhiteSpace(t[i])) i++;
-        if (i < t.Length && t[i] == '{') { var (o, n) = ParseGemmaObject(t, i); return (o ?? "{}", n); }
+        if (i < t.Length && t[i] == '{') { var (o, n) = ParseGemmaObject(t, i, depth); return (o ?? "{}", n); }
         if (i < t.Length && t[i] == '[')
         {
             var sb = new System.Text.StringBuilder("[");
@@ -938,8 +945,8 @@ public static partial class ChatTemplates
             while (i < t.Length && t[i] != ']')
             {
                 while (i < t.Length && (char.IsWhiteSpace(t[i]) || t[i] == ',')) i++;
-                if (i >= t.Length || t[i] == ']') break;
-                var (v, n) = ParseGemmaValue(t, i);
+                if (i >= t.Length || t[i] is ']' or '}') break;       // a list the model forgot to close ends with the object around it
+                var (v, n) = ParseGemmaValue(t, i, depth + 1);
                 if (!first) sb.Append(','); first = false;
                 sb.Append(v); i = n;
             }

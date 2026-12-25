@@ -14,6 +14,8 @@ public static class SafeTensorsGraphBuilder
 {
     public static ModelGraph BuildGraph(HFModelConfig config, SafeTensorsFile model)
     {
+        // the number comes from config.json or from the names of the tensors, and a graph is built for each layer, whether its tensors are there or not
+        if (config.NumHiddenLayers > 1024) throw new InvalidDataException($"SafeTensors: {config.NumHiddenLayers} layers");
         // Route to architecture-specific builder
         return config.ArchitectureFamily switch
         {

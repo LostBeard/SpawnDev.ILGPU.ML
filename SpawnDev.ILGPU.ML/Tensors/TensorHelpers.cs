@@ -6,13 +6,16 @@ namespace SpawnDev.ILGPU.ML.Tensors;
 /// </summary>
 public static class TensorHelpers
 {
-    /// <summary>Product of all dimensions.</summary>
+    /// <summary>Product of all dimensions. A shape of more values than an int counts is refused: its product would wrap around to a small one, and kernels write as many values as the shape says.</summary>
     public static int ElementCount(int[] shape)
     {
-        int count = 1;
+        long count = 1;
         for (int i = 0; i < shape.Length; i++)
+        {
             count *= shape[i];
-        return count;
+            if (count != (int)count) return Array.IndexOf(shape, 0) >= 0 ? 0 : throw new OverflowException($"a tensor of ({string.Join(", ", shape)}) has more than {int.MaxValue:N0} values");
+        }
+        return (int)count;
     }
 
     /// <summary>Compute row-major strides from shape. strides[i] = product of shape[i+1..].</summary>

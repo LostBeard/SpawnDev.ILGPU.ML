@@ -18,7 +18,7 @@ public static partial class GGUFGraphBuilder
     private static (ModelGraph Graph, Dictionary<string, float[]> Weights, Dictionary<string, GGUFQuantizedWeight> QuantizedWeights, HashSet<string> TransposeOnUpload,
         Dictionary<string, GGUFLowPWeight> LowPWeights) BuildQwen3Vision(GGUFModel model)
     {
-        int width = (int)model.GetMetadataInt("clip.vision.embedding_length"), heads = (int)model.GetMetadataInt("clip.vision.attention.head_count"), blocks = (int)model.GetMetadataInt("clip.vision.block_count");
+        int width = (int)model.GetMetadataInt("clip.vision.embedding_length"), heads = (int)model.GetMetadataInt("clip.vision.attention.head_count"), blocks = GGUFModel.LayersOf(model.GetMetadataInt("clip.vision.block_count"));
         int patch = (int)model.GetMetadataInt("clip.vision.patch_size"), merge = (int)model.GetMetadataInt("clip.vision.spatial_merge_size", 2), headDim = width / heads, pixels = 3 * patch * patch;
         float eps = model.GetMetadataFloat("clip.vision.attention.layer_norm_epsilon", 1e-6f);
         if (merge != 2 || headDim * heads != width || headDim % 4 != 0) throw new NotSupportedException($"vision tower: merge size {merge}, width {width} with {heads} heads");

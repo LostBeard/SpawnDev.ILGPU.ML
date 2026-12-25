@@ -119,8 +119,21 @@ public class OnnxTensorProto
     /// <summary>0=DEFAULT (data in this message), 1=EXTERNAL (data in separate file).</summary>
     public int DataLocation { get; set; }
 
-    /// <summary>Total number of elements (product of dims). Scalar (Dims=[]) = 1 element per ONNX spec.</summary>
-    public long ElementCount => Dims.Aggregate(1L, (a, b) => a * b);
+    /// <summary>Total number of elements (product of dims). Scalar (Dims=[]) = 1 element per ONNX spec. Dims that no tensor has (negative, or more than a long can count) are refused.</summary>
+    public long ElementCount
+    {
+        get
+        {
+            long n = 1; foreach (long d in Dims) n = d >= 0 && (d == 0 || n <= long.MaxValue / d) ? n * d : throw new InvalidDataException($"ONNX: tensor '{Name}' of ({string.Join(",", Dims)})");
+            return n;
+        }
+    }
+
+    /// <summary>The dims as the loader uses them. More values than an array can hold are refused, or their product would wrap around to a small one.</summary>
+    internal int[] Shape() => ElementCount <= int.MaxValue && Dims.All(d => d <= int.MaxValue) ? Dims.Select(d => (int)d).ToArray() : throw new InvalidDataException($"ONNX: tensor '{Name}' of ({string.Join(",", Dims)})");
+
+    /// <summary>How many texts the tensor holds (string_data; only counted).</summary>
+    internal int TextCount { get; set; }
 
     /// <summary>
     /// Resolve external data by reading from the external data file bytes.
@@ -133,14 +146,14 @@ public class OnnxTensorProto
         long length = ExternalData.TryGetValue("length", out var l) && long.TryParse(l, out var lv) ? lv : 0;
         if (length == 0)
             length = GetByteCount(DataType, ElementCount);
-        if (length <= 0 || offset + length > externalDataBytes.Length) return;
+        if (length <= 0 || offset < 0 || length > externalDataBytes.Length - offset) return;
         RawData = new byte[length];
         Buffer.BlockCopy(externalDataBytes, (int)offset, RawData, 0, (int)length);
         DataLocation = 0;
     }
 
     /// <summary>Bytes per element for a given ONNX data type.</summary>
-    private static int GetBytesPerElement(int dataType) => dataType switch
+    internal static int GetBytesPerElement(int dataType) => dataType switch
     {
         1 => 4,   // FLOAT
         2 => 1,   // UINT8
@@ -176,6 +189,7 @@ public class OnnxTensorProto
     /// </summary>
     public float[] ToFloatArray()
     {
+        if (ElementCount > int.MaxValue) throw new InvalidDataException($"ONNX: tensor '{Name}' of ({string.Join(",", Dims)})");
         int count = (int)ElementCount;
         if (count == 0) return Array.Empty<float>();
 
@@ -233,7 +247,9 @@ public class OnnxTensorProto
                 $"Tensor '{Name}': {rawData.Length} raw bytes of dtype {DataType} could not be decoded " +
                 $"(expected {expectedBytes} bytes for {count} elements). Returning zeros would hide this.");
 
-        return new float[count]; // genuinely empty tensor (no raw data, no typed data)
+        // texts, or a constant whose value was left out: zeros in its place. A shape alone may not ask for any amount of memory
+        if (count > Math.Max(TextCount, 64)) throw new InvalidDataException($"ONNX: tensor '{Name}' of ({string.Join(",", Dims)}) holds no values");
+        return new float[count];
     }
 
     // ── Raw data converters ──
