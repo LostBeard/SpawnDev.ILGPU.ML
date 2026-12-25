@@ -27,6 +27,7 @@ public abstract partial class MLTestBase
     private async Task ControlFlowBodies(params string[] names) => await RunTest(async accelerator =>
     {
         await LoadBodyCases();
+        using var unwritten = new UnwrittenMemory(0);                        // what the pool lends holds NaN: a value read after its buffer went back shows
         bool canBlock = accelerator.AcceleratorType is AcceleratorType.CPU or AcceleratorType.Cuda or AcceleratorType.OpenCL;
         var wrong = new List<string>();
         foreach (var name in names)
@@ -86,14 +87,35 @@ public abstract partial class MLTestBase
 
     /// <summary>An optional value out of a branch: it is as large as the branch that ran made it, not as the first one.</summary>
     [TestMethod]
-    public Task ControlFlow_OptionalFromABranch() => ControlFlowBodies("an_optional_from_a_branch");
+    public Task ControlFlow_OptionalFromABranch() => ControlFlowBodies("an_optional_from_a_branch", "an_optional_list_from_a_branch");
 
-    /// <summary>A loop hands its buffers back: once warm, a run of the same shapes allocates nothing on the device.</summary>
+    /// <summary>A loop puts a tensor into a list at every step; a list of a fixed length turns, while the body also reads the one it came from.</summary>
+    [TestMethod(Timeout = 180000)]
+    public Task ControlFlow_Lists_FromStepToStep() => ControlFlowBodies("a_loop_makes_a_list", "a_list_that_turns");
+
+    /// <summary>One branch makes a list, the other hands on the one from outside.</summary>
+    [TestMethod(Timeout = 180000)]
+    public Task ControlFlow_Lists_FromABranch() => ControlFlowBodies("a_list_from_a_branch");
+
+    /// <summary>Places counted from the end; every way SplitToSequence cuts and ConcatFromSequence joins, an empty piece and single numbers among them.</summary>
+    [TestMethod(Timeout = 180000)]
+    public Task ControlFlow_Lists_PlacesAndPieces() => ControlFlowBodies("places_from_the_end", "ways_to_cut");
+
+    /// <summary>SequenceMap with a second list, a tensor for all steps and two results.</summary>
+    [TestMethod(Timeout = 180000)]
+    public Task ControlFlow_SequenceMap_TwoListsAndATensor() => ControlFlowBodies("a_body_for_every_element");
+
+    /// <summary>A loop whose only state begins empty: until 12-25 it was taken for a step with nothing to do.</summary>
+    [TestMethod(Timeout = 180000)]
+    public Task ControlFlow_Loop_AStateGrowsFromNothing() => ControlFlowBodies("a_state_grows_from_nothing");
+
+    /// <summary>A loop hands its buffers back, and so do lists: once warm, a run of the same shapes allocates nothing on the device.</summary>
     [TestMethod(Timeout = 180000)]
     public async Task ControlFlow_LoopAndScan_AllocateNothingOnceWarm() => await RunTest(async accelerator =>
     {
         await LoadBodyCases();
-        foreach (var name in new[] { "loop_states_change_places", "scan_axes_1" })
+        foreach (var name in new[] { "loop_states_change_places", "scan_axes_1", "places_in_a_list", "an_optional_from_a_branch", "an_optional_list_from_a_branch", "a_loop_makes_a_list", "a_list_that_turns",
+            "a_list_from_a_branch", "ways_to_cut", "a_body_for_every_element" })
         {
             var (model, runs) = _bodyCases![name];
             using var session = InferenceSession.CreateFromOnnx(accelerator, model, inputShapes: runs[0].In.ToDictionary(i => i.Key, i => i.Value.Shape));

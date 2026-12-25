@@ -43,12 +43,16 @@ public partial class ReductionKernels
 
     private static float Nothing(int op) => op == Sum ? 0f : op == Product ? 1f : float.NegativeInfinity;
 
+    private static bool NoNumber(float x) => (Interop.FloatAsInt(x) & 0x7FFFFFFFu) > 0x7F800000u;
+
     private static float Step(float a, float b, int op)
     {
         if (op == Sum) return a + b;
         if (op == Product) return a * b;
         if (a == b) return a + 0.69314718f;      // two equal infinities too, whose difference is no number
-        bool more = a > b; float most = more ? a : b, least = more ? b : a;     // no Max and Min: of NaN and a number OpenCL's take the number
+        if (NoNumber(a)) return a;
+        if (NoNumber(b)) return b;                // WebGL's exp and log make a number of it
+        bool more = a > b; float most = more ? a : b, least = more ? b : a;
         return most + MathF.Log(1f + MathF.Exp(least - most));
     }
 

@@ -241,7 +241,7 @@ public class GraphCompiler
         // bias was an EMPTY tensor - silently garbage up to 5.8.53, then a hard failure once zero-size tensors flowed. Tainted nodes keep their readback.
         var controlFlowTainted = new HashSet<string>(StringComparer.Ordinal);
         foreach (var n in sorted)
-            if (n.OpType is "If" or "Loop" or "Scan" || n.Inputs.Any(i => !string.IsNullOrEmpty(i) && controlFlowTainted.Contains(i)))
+            if (n.OpType is "If" or "Loop" or "Scan" or "SequenceAt" or "ConcatFromSequence" or "OptionalGetElement" || n.Inputs.Any(i => !string.IsNullOrEmpty(i) && controlFlowTainted.Contains(i)))
                 foreach (var o in n.Outputs) if (!string.IsNullOrEmpty(o)) controlFlowTainted.Add(o);
         foreach (var node in sorted)
         {

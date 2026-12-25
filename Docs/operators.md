@@ -67,7 +67,7 @@ Float activations stay on GPU as [`Tensor`](../SpawnDev.ILGPU.ML/Tensors/Tensor.
 
 | Group | Ops | Notes |
 |-------|-----|--------|
-| Sequence | Construct, Empty, At, Insert, Erase, Length, Map, ConcatFromSequence, SplitToSequence | Real sequence semantics on `HostValues`. `SequenceMap` runs the `body` subgraph via `SubgraphRunner` (one pass per element; throws if `body` is missing). |
+| Sequence | Construct, Empty, At, Insert, Erase, Length, Map, ConcatFromSequence, SplitToSequence | The host keeps the list, the device its elements (`HostValues`, `Operators/ListOperators.cs`). Lists go into and out of `If`, `Loop` and `SequenceMap`, which runs its body once for each element and may give several lists. Not yet: a list as an input or output of the whole model. |
 | Optional | Optional, OptionalGetElement, OptionalHasElement | Real optional wrap/unwrap. |
 | String | StringConcat, StringNormalizer, StringSplit | Host strings (not float Scale). |
 | ImageDecoder | ImageDecoder | PNG, BMP, TIFF and PNM bytes (`OnnxValue.Bytes`) → values 0 to 255, as the standard says. JPEG, JPEG 2000 and WebP: set `PictureDecoder.Other` (SpawnDev.Codecs, or the browser). |

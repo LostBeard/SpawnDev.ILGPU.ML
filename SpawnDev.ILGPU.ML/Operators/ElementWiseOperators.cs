@@ -1514,6 +1514,7 @@ public class IdentityOperator(OperatorRegistry reg) : IOnnxOperator
     {
         // Use CopyFrom (GPU→GPU works on all backends). NOT CopyTo — WebGPU's
         // CopyTo override throws because it can't distinguish GPU→GPU from GPU→CPU.
+        if (ctx.TryGetHostInput(0) is { } list && ListValues.IsList(list)) { ctx.SetHostOutput(0, list); return; }
         int count = ctx.Inputs[0].ElementCount;
         ctx.Outputs[0].Data.SubView(0, count).CopyFrom(ctx.Inputs[0].Data.SubView(0, count));
     }

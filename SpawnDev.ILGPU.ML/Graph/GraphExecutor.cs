@@ -192,8 +192,11 @@ public class GraphExecutor : IDisposable
         "Constant", "RandomNormal", "RandomUniform", "RandomNormalLike", "RandomUniformLike", "Multinomial", "Bernoulli",
         "Dropout", "If", "Loop", "Scan", "SequenceConstruct", "SequenceEmpty", "SequenceAt", "SequenceInsert",
         "SequenceErase", "SequenceLength", "SplitToSequence", "ConcatFromSequence", "Optional", "OptionalGetElement",
-        "OptionalHasElement",
+        "OptionalHasElement", "SequenceMap",
     };
+
+    /// <summary>Ops whose outputs may hold more than predicted: an empty prediction does not say there is nothing to do (a Loop whose state begins empty and grows).</summary>
+    private static readonly HashSet<string> RunDecidesSize = new(StringComparer.Ordinal) { "If", "Loop", "Scan", "SequenceAt", "ConcatFromSequence", "OptionalGetElement" };
 
     /// <summary>Ops whose output SIZE is their input's data, whatever the shapes (see <see cref="BuildFoldSet"/>).</summary>
     private static readonly HashSet<string> DataShapedOps = new(StringComparer.Ordinal)
@@ -1553,41 +1556,86 @@ public class GraphExecutor : IDisposable
     /// <paramref name="nodeScratch"/>. Shared by <see cref="Run"/> and <see cref="RunAsync"/>.
     /// </summary>
     /// <remarks>
-    /// An escaped buffer outlives the node - SplitToSequence's pieces live on in a host Sequence, and an op
-    /// may hand a temp out as its output - so recycling it would alias a live value. It stays out of the pool,
-    /// which is what every unnamed Rent used to do.
+    /// An escaped buffer outlives the node, so recycling it would alias a live value. SplitToSequence's pieces live on
+    /// in a host Sequence: they go back at the end of the run. An op may hand a temp out as its output: that one
+    /// stays out of the pool, which is what every unnamed Rent used to do.
     /// ⚠️ RAW buffers on both sides: a view's <c>Buffer</c> is the raw accelerator buffer, NOT the
     /// <c>MemoryBuffer1D</c> wrapper the pool holds (<c>MemoryBuffer&lt;TView&gt;.Buffer =&gt; View.Buffer</c>),
     /// so the scratch side compares <c>b.Buffer</c>.
     /// </remarks>
+    /// <param name="inLists">Gets the buffers that lie in a list the node gave: <see cref="GiveLists"/>.</param>
     private static List<MemoryBuffer1D<float, Stride1D.Dense>> TakeReleasableScratch(
         List<MemoryBuffer1D<float, Stride1D.Dense>> nodeScratch, CompiledNode? n,
         Dictionary<string, Tensor> tensors, Dictionary<string, HalfTensor>? halfTensors,
-        Dictionary<string, OnnxValue> hostValues)
+        Dictionary<string, OnnxValue> hostValues, List<MemoryBuffer1D<float, Stride1D.Dense>> inLists)
     {
-        HashSet<MemoryBuffer>? escaped = null;
+        HashSet<MemoryBuffer>? escaped = null, listed = null;
         void Escape(MemoryBuffer? b) { if (b != null) (escaped ??= new HashSet<MemoryBuffer>(ReferenceEqualityComparer.Instance)).Add(b); }
         void EscapeView(ArrayView1D<float, Stride1D.Dense> v) { try { Escape(((IArrayView)v).Buffer); } catch { } }
-        void EscapeValue(OnnxValue? v)
-        {
-            if (v == null) return;
-            if (v.Tensor != null) EscapeView(v.Tensor.Data);
-            if (v.Sequence != null) foreach (var item in v.Sequence) EscapeValue(item);
-            EscapeValue(v.OptionalValue);
-        }
         if (n != null)
             foreach (var outName in n.OutputNames)
             {
                 if (string.IsNullOrEmpty(outName)) continue;
                 if (tensors.TryGetValue(outName, out var t)) EscapeView(t.Data);
                 if (halfTensors != null && halfTensors.TryGetValue(outName, out var h)) { try { Escape(((IArrayView)h.Data).Buffer); } catch { } }
-                if (hostValues.TryGetValue(outName, out var hv)) EscapeValue(hv);
+                if (hostValues.TryGetValue(outName, out var hv)) Operators.ListValues.AddBuffers(hv, listed ??= new HashSet<MemoryBuffer>(ReferenceEqualityComparer.Instance));
             }
         var release = new List<MemoryBuffer1D<float, Stride1D.Dense>>(nodeScratch.Count);
         foreach (var b in nodeScratch)
-            if (escaped == null || !escaped.Contains(b.Buffer)) release.Add(b);
+            if (escaped?.Contains(b.Buffer) == true) continue;
+            else if (listed?.Contains(b.Buffer) == true) inLists.Add(b);
+            else release.Add(b);
         nodeScratch.Clear();
         return release;
+    }
+
+    /// <summary>
+    /// Values from outside that are lists (<see cref="Operators.ListValues"/>), for the next run of a body: what the graph around it holds, or a state of its loop. Set before every run.
+    /// </summary>
+    internal Dictionary<string, OnnxValue>? HostInputs { get; set; }
+
+    private Operators.ListOutputs? _givenLists;
+
+    /// <summary>
+    /// The outputs of the run just finished that are lists. Their elements stay valid until <see cref="ReturnLists"/> (or the next run); <paramref name="forGood"/>: until the caller
+    /// gives each buffer back to <see cref="Pool"/>.
+    /// </summary>
+    internal Operators.ListOutputs? TakeLists(bool forGood = false)
+    {
+        var lists = _givenLists;
+        if (forGood) _givenLists = null;
+        return lists;
+    }
+
+    /// <summary>The caller of the last run has copied what it needs of <see cref="TakeLists"/>.</summary>
+    internal void ReturnLists()
+    {
+        if (_givenLists != null) foreach (var b in _givenLists.Buffers) _pool.ReturnScratch(b);
+        _givenLists = null;
+    }
+
+    /// <summary>A run is over: the elements of its lists go back to the pool, except those of lists that are outputs.</summary>
+    private void GiveLists(Dictionary<string, OnnxValue> hostValues, List<MemoryBuffer1D<float, Stride1D.Dense>> inLists, Action<MemoryBuffer1D<float, Stride1D.Dense>> giveBack)
+    {
+        if (hostValues.Count == 0) return;
+        Operators.ListOutputs? given = null;
+        var needed = new HashSet<MemoryBuffer>(ReferenceEqualityComparer.Instance);
+        foreach (var name in _graph.OutputNames)
+            if (hostValues.TryGetValue(name, out var value) && Operators.ListValues.IsList(value))
+            {
+                (given ??= new Operators.ListOutputs()).Values[name] = value;
+                Operators.ListValues.AddBuffers(value, needed);
+            }
+        foreach (var b in inLists)
+            if (needed.Contains(b.Buffer)) given!.Buffers.Add(b); else giveBack(b);
+        inLists.Clear();
+        _givenLists = given;
+    }
+
+    private Dictionary<string, OnnxValue> StartHostValues()
+    {
+        ReturnLists();
+        return HostInputs != null ? new Dictionary<string, OnnxValue>(HostInputs, StringComparer.Ordinal) : new Dictionary<string, OnnxValue>(StringComparer.Ordinal);
     }
 
     /// <summary>DIAGNOSTIC: op type of the node at <see cref="CurrentRunNodeIndex"/>, so a pool miss can name the
@@ -1746,7 +1794,8 @@ public class GraphExecutor : IDisposable
         // Tensor registry: maps value names to tensors
         var tensors = new Dictionary<string, Tensor>();
         // Host-side Sequence/Optional/String/Bytes values (shared for the whole run).
-        var hostValues = new Dictionary<string, OnnxValue>(StringComparer.Ordinal);
+        var hostValues = StartHostValues();
+        var inLists = new List<MemoryBuffer1D<float, Stride1D.Dense>>();
 
         // Register inputs
         foreach (var (name, tensor) in inputs)
@@ -1782,6 +1831,7 @@ public class GraphExecutor : IDisposable
         if (!SuppressDrains) held.GiveBack = () =>
         {
             foreach (var b in nodeScratch) _pool.ReturnScratch(b);
+            foreach (var b in inLists) _pool.ReturnScratch(b);
             foreach (var (name, t) in tensors)
                 if (refCounts.TryGetValue(name, out int uses) && uses > 0 && (uses < int.MaxValue || outputNameSet.Contains(name) && !inputs.ContainsKey(name) && !_weights.ContainsKey(name))) _pool.Return(t);
             foreach (var t in running ?? Array.Empty<Tensor?>()) if (t != null) _pool.Return(t);
@@ -2556,7 +2606,7 @@ public class GraphExecutor : IDisposable
                 // Copy before touching it. These arrays are the COMPILED shapes; the clamp below used to
                 // write straight through them, so one node's repair became a permanent edit to the graph.
                 var source = i < runtimeOutputShapes.Length ? runtimeOutputShapes[i] : node.OutputShapes[i];
-                var shape = (int[])source.Clone();
+                var shape = node.Operator is Operators.IGivesLists ? new[] { 1 } : (int[])source.Clone();
 
                 // A zero dimension from COMPILE-TIME inference is still treated as an inference error and
                 // rounded up, as it always was. But a shape RESOLVED at runtime from actual values is
@@ -2609,7 +2659,7 @@ public class GraphExecutor : IDisposable
             // An operator whose outputs are ALL empty has nothing to compute, and running it anyway means
             // dispatching over a zero extent - which is where Expand divided by its own output count.
             // Skipping is not a shortcut here: an empty tensor carries no data by definition.
-            if (!AllOutputsEmpty(nodeOutputs)) node.Operator.Execute(ctx);
+            if (!AllOutputsEmpty(nodeOutputs) || RunDecidesSize.Contains(node.OpType)) node.Operator.Execute(ctx);
             if (_browserSubmits && !byWork && HeavyOps.Contains(node.OpType)) _accelerator.Flush();   // see HeavyOps
             if (VerboseLogging && nodeSw != null)
             {
@@ -2645,7 +2695,7 @@ public class GraphExecutor : IDisposable
                 if (outTensor != null && outTensor.ElementCount > 0 && outTensor.ElementCount <= 2048)
                 {
                     var outName = i < node.OutputNames.Length ? node.OutputNames[i] : null;
-                    if (outName != null)
+                    if (outName != null && !(hostValues.Count > 0 && hostValues.TryGetValue(outName, out var value) && Operators.ListValues.IsList(value)))
                     {
                         // Skip runtime constant capture in sync Run() — WebGPU/WebGL/Wasm
                         // don't support synchronous GPU→CPU copies. NLP models that need
@@ -2678,11 +2728,12 @@ public class GraphExecutor : IDisposable
                 }
             }
             if (nodeScratch.Count > 0)
-                foreach (var b in TakeReleasableScratch(nodeScratch, node, tensors, null, hostValues))
+                foreach (var b in TakeReleasableScratch(nodeScratch, node, tensors, null, hostValues, inLists))
                     _pool.ReturnScratch(b);
 
             nodeIdx++;
         }
+        GiveLists(hostValues, inLists, _pool.ReturnScratch);
 
         // Flush all dispatches before readback. Flush() (submit) not Synchronize() (submit+wait,
         // which throws on browser in 4.12.0): Run() returns GPU tensor REFERENCES, and callers
@@ -3521,7 +3572,8 @@ public class GraphExecutor : IDisposable
         var _runSw = System.Diagnostics.Stopwatch.StartNew();
         using var slowRun = SlowSteps.Begin();
         var _drainSw = new System.Diagnostics.Stopwatch();
-        var hostValues = new Dictionary<string, OnnxValue>(StringComparer.Ordinal);
+        var hostValues = StartHostValues();
+        var inLists = new List<MemoryBuffer1D<float, Stride1D.Dense>>();
         if (_baseTensors == null || _baseTensorsWeightCount != _weights.Count)
         {
             _baseTensors = new Dictionary<string, Tensor>(_weights);
@@ -3623,6 +3675,7 @@ public class GraphExecutor : IDisposable
         if (!SuppressDrains) held.GiveBack = () =>
         {
             foreach (var b in nodeScratch) _pool.ReturnScratch(b);
+            foreach (var b in inLists) _pool.ReturnScratch(b);
             foreach (var b in pendingScratch) _pool.ReturnScratch(b);
             foreach (var t in pendingReleases) _pool.Return(t);
             foreach (var h in pendingHalfReleases) _pool.ReturnHalf(h);
@@ -3880,7 +3933,7 @@ public class GraphExecutor : IDisposable
         void ScheduleNodeScratch(CompiledNode? n)
         {
             if (nodeScratch.Count == 0) return;
-            foreach (var b in TakeReleasableScratch(nodeScratch, n, tensors, halfTensors, hostValues))
+            foreach (var b in TakeReleasableScratch(nodeScratch, n, tensors, halfTensors, hostValues, inLists))
             {
                 if (ImmediateReleaseActive) { _pool.ReturnScratch(b); continue; }
                 pendingScratch.Add(b);
@@ -5200,7 +5253,7 @@ public class GraphExecutor : IDisposable
                 // Copy before touching it. These arrays are the COMPILED shapes; the clamp below used to
                 // write straight through them, so one node's repair became a permanent edit to the graph.
                 var source = i < runtimeOutputShapes.Length ? runtimeOutputShapes[i] : node.OutputShapes[i];
-                var shape = (int[])source.Clone();
+                var shape = node.Operator is Operators.IGivesLists ? new[] { 1 } : (int[])source.Clone();
 
                 // A zero dimension from COMPILE-TIME inference is still treated as an inference error and
                 // rounded up, as it always was. But a shape RESOLVED at runtime from actual values is
@@ -5352,7 +5405,7 @@ public class GraphExecutor : IDisposable
                 // convStateHandled: ShortConv already ran through the conv-state cache above — skip.
                 if (CaptureTraceFile != null && !shapeCacheHit) { try { System.IO.File.AppendAllText(CaptureTraceFile, "   -> DISPATCH\n"); } catch { } }
                 if (opProf != null) PhaseMark(7);
-                if (!shapeCacheHit && !convStateHandled && !AllOutputsEmpty(nodeOutputs) && !DiagSkipOperatorExecute)
+                if (!shapeCacheHit && !convStateHandled && (!AllOutputsEmpty(nodeOutputs) || RunDecidesSize.Contains(node.OpType)) && !DiagSkipOperatorExecute)
                 {
                     if (DiagBindingLog != null) LogBindings(nodeIdx, node, nodeInputs, nodeOutputs);
                     await node.Operator.ExecuteAsync(ctx);
@@ -5570,6 +5623,8 @@ public class GraphExecutor : IDisposable
                     // pure waste (token-dependent, so the warm cache can't help). See BuildReadbackSkipSet.
                     if (outName != null && _readbackSkipNames.Contains(outName))
                         continue;
+                    if (outName != null && hostValues.Count > 0 && hostValues.TryGetValue(outName, out var asList) && Operators.ListValues.IsList(asList))
+                        continue;       // a list: the tensor only stands in for it
                     // Runtime CPU shape interpreter resolved this output already (value in runtimeConstants) — skip
                     // the redundant GPU->CPU drain (DAv3-518's ~1400 of these are the WebGPU-dominant cost). In
                     // validate mode we DON'T skip: we read back + compare below to prove the CPU eval is correct.
@@ -5802,6 +5857,7 @@ public class GraphExecutor : IDisposable
             }
         }
         ScheduleNodeScratch(scratchNode);   // the last node's scratch; returned after the final sync below
+        GiveLists(hostValues, inLists, pendingScratch.Add);
 
         // Final yield + sync. Skip the yield during capture: Task.Yield ALWAYS reschedules onto another
         // thread-pool thread, and cuStreamEndCapture must run on the thread that began the capture. With the
@@ -6399,11 +6455,11 @@ public class GraphExecutor : IDisposable
                 {
                     case "Cast": SetAll(Attribute("to")); break;
                     case "CastLike": SetAll(Of(1)); break;
-                    case "If": case "Loop": case "Scan":
+                    case "If": case "Loop": case "Scan": case "SequenceMap":
                         // a body declares what it gives (Loop's has its condition in front)
                         foreach (var attribute in node.Attributes.Values)
                             if (attribute is Onnx.OnnxGraphProto body)
-                                for (int o = node.OpType == "Loop" ? 1 : 0, k = 0; o < body.Outputs.Count; o++, k++) Set(k, body.Outputs[o].ElemType);
+                                for (int o = node.OpType == "Loop" ? 1 : 0, k = 0; o < body.Outputs.Count; o++, k++) Set(k, body.Outputs[o].ElementType);
                         break;
                     case "ArgMax": case "ArgMin": case "Shape": case "Size": case "NonZero": case "NonMaxSuppression":
                         SetAll(Onnx.OnnxDataType.INT64); break;
@@ -6419,6 +6475,13 @@ public class GraphExecutor : IDisposable
                     case "MatMulInteger": case "ConvInteger": Set(0, Onnx.OnnxDataType.INT32); break;
                     case "ConstantOfShape": if (node.Attributes.TryGetValue("value", out var fill) && fill is long or int) Set(0, Onnx.OnnxDataType.INT64); break;
                     case "Where": SetAll(Of(1)); break;
+                    // a list has the type of the tensors in it
+                    case "SequenceEmpty": SetAll(Attribute("dtype") is > 0 and var made ? made : Onnx.OnnxDataType.FLOAT); break;
+                    case "SequenceInsert": SetAll(Of(1) != 0 ? Of(1) : Of(0)); break;
+                    case "SequenceConstruct": case "SequenceAt": case "SequenceErase": case "SplitToSequence": case "ConcatFromSequence": case "Optional": case "OptionalGetElement":
+                        SetAll(Of(0)); break;
+                    case "SequenceLength": SetAll(Onnx.OnnxDataType.INT64); break;
+                    case "OptionalHasElement": SetAll(Onnx.OnnxDataType.BOOL); break;
                     case "OneHot": SetAll(Of(2)); break;
                     case "Dropout": Set(0, Of(0)); Set(1, Onnx.OnnxDataType.BOOL); break;
                     // what they give has the type of what they get

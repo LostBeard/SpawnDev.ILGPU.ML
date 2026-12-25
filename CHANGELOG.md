@@ -54,6 +54,10 @@ Needs SpawnDev.ILGPU 5.4.97 (recorded WebGPU steps that stop on the device and g
   - `Elu`, `Selu` and `Celu` with their `alpha`; `BatchNormalization` in training mode; `LayerNormalization`'s second and third output; the losses with weights; periodic windows; `DFT`, `STFT` and `MelWeightMatrix`.
   - Integers: `Div` rounds towards zero, `Mod` follows its sign rule, `BitShift` and the bitwise operators keep to their width, and `Cast` rounds to the 8-bit and 4-bit float types.
 - **`RNN`, `GRU` and `LSTM` ignored their options:** other activations, `clip`, `input_forget`, texts of different lengths (`sequence_lens`) and `layout = 1` were left out silently. They count now, on every backend.
+- **Lists of tensors (`SequenceAt`, `SequenceInsert`, `Optional`, ...) keep their values, and go into and out of `If`, `Loop` and `SequenceMap`.** An element was overwritten as soon as the memory of the tensor it came from was lent
+  out again, and a list made in a branch or a loop was lost at its end. `SequenceInsert` counted places from the end wrongly, `ConcatFromSequence` ignored `axis` and `new_axis`, `SplitToSequence` ignored its sizes and every axis but the
+  first, `SequenceMap` gave one output only. Checked against ONNX Runtime.
+- **A `Loop` whose state begins empty, such as a result that grows step by step, runs.** It was taken for a step with nothing to do.
 - **Graph fusions no longer remove a value that an `If`, `Loop` or `Scan` body reads, or that the caller asked for as an output.** Two normalization fusions did.
 - **A download that arrives damaged is refused (desktop).** The sha256 of the stored file is held against the ones the models host and Hugging Face publish; when it is neither, also after asking both again, the file is removed and an
   `IOException` names it and both hashes. Such a file used to load and give wrong results. Files nobody publishes a hash for are kept as before, and so are large files in a browser.

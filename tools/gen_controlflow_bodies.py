@@ -90,4 +90,41 @@ kept = lambda name, node: body([node, n('Optional', 'v', name)], [], [h.make_val
 case('an_optional_from_a_branch', [n('Not', 'flag', 'other'), n('If', 'other', 'maybe', then_branch=kept('some', n('Gather', 'x two', 'v', axis=0)), else_branch=kept('all', n('Neg', 'x', 'v'))),
      n('OptionalHasElement', 'maybe', 'has'), n('OptionalGetElement', 'maybe', 'held'), n('Abs', 'held', 'y')], [v('x', F, [4, 3]), v('flag', B, [])], [v('held', F, [None, 3]), v('y', F, [None, 3])],
      [dict(x=f(4, 3), flag=np.array(b)) for b in (False, True, False)], [('two', i64([2, 0]))])
+# lists: a value put into one stays what it was, whatever becomes of the tensor it came from; lists go into bodies, out of them and from step to step
+seq = lambda name, t=F, shape=None: h.make_tensor_sequence_value_info(name, t, shape)
+grow = body([n('Add', 'i one', 'end1'), n('Unsqueeze', 'end1 first', 'end'), n('Slice', 'x first end second', 'part'), n('Mul', 'part two', 'piece'), n('SequenceInsert', 's piece', 's_out'), n('Identity', 'go_in', 'go')],
+     [v('i', I, []), v('go_in', B, []), seq('s')], [v('go', B, []), seq('s_out')])
+case('a_loop_makes_a_list', [n('SequenceEmpty', '', 'none'), n('Loop', 'm yes none', 'parts', body=grow), n('ConcatFromSequence', 'parts', 'y', axis=-1), n('SequenceLength', 'parts', 'count'), n('Unsqueeze', 'count first', 'c1'),
+     n('Concat', 'c1 c1', 'counts', axis=0), n('SequenceAt', 'parts last', 'end')], [v('x', F, [2, 6]), v('m', I, [])], [v('y', F, [2, None]), v('counts', I, [2]), v('end', F, [2, None])],
+     [dict(x=f(2, 6), m=i64(m)) for m in (3, 5, 1, 3)], [('yes', np.array(True)), ('one', i64(1)), ('two', np.float32(2)), ('first', i64([0])), ('second', i64([1])), ('last', i64(-1))])
+# three places, the oldest element leaves at every step; the list from outside is one of the states and read by the body as well
+turn = body([n('SequenceAt', 's zero', 'old'), n('SequenceAt', 'list i3', 'from_outside'), n('Add', 'old from_outside', 'sum'), n('SequenceErase', 's zero', 'fewer'), n('SequenceInsert', 'fewer sum', 's_out'), n('Identity', 'go_in', 'go'),
+     n('Mul', 'sum half', 'row')], [v('i3', I, []), v('go_in', B, []), seq('s')], [v('go', B, []), seq('s_out'), v('row', F, [4])], 'turn')
+case('a_list_that_turns', [n('Neg', 'x', 'nx'), n('Mul', 'x x', 'xx'), n('SequenceConstruct', 'x nx xx', 'list'), n('Loop', 'm yes list', 'turned rows', body=turn), n('Add', 'x half', 'a'), n('Sub', 'x half', 'b'), n('Mul', 'a b', 'c'),
+     n('ConcatFromSequence', 'turned', 'y', axis=0, new_axis=1), n('ConcatFromSequence', 'list', 'before', axis=1, new_axis=1)], [v('x', F, [4]), v('m', I, [])],
+     [v('y', F, [3, 4]), v('before', F, [4, 3]), v('rows', F, [None, 4]), v('c', F, [4])], [dict(x=f(4), m=i64(m)) for m in (3, 2, 0, 3)], [('yes', np.array(True)), ('zero', i64(0)), ('half', np.float32(.5))])
+# one branch makes a list, the other hands on the one from outside, or an optional with a list in it
+split = body([n('SplitToSequence', 'x two', 'l1', axis=0)], [], [seq('l1')], 'split')
+case('a_list_from_a_branch', [n('ReduceSum', 'x', 'sum', keepdims=0), n('Greater', 'sum limit', 'more'), n('Sin', 'x', 'sx'), n('SequenceConstruct', 'x sx', 'pair'), n('If', 'more', 'list', then_branch=split, else_branch=body([n('Identity', 'pair', 'l2')], [], [seq('l2')], 'same')),
+     n('Cos', 'x', 'cx'), n('ConcatFromSequence', 'list', 'y', axis=0), n('SequenceAt', 'list one', 'second')], [v('x', F, [5, 3]), v('limit', F, [])], [v('y', F, [None, 3]), v('second', F, [None, 3]), v('cx', F, [5, 3])],
+     [dict(x=f(5, 3), limit=np.float32(l)) for l in (-1e9, 1e9, -1e9)], [('two', i64(2)), ('one', i64(1))])
+some = lambda name, nodes: body(nodes + [n('Optional', 'inner', name)], [], [h.make_value_info(name, h.make_optional_type_proto(h.make_sequence_type_proto(h.make_tensor_type_proto(F, None))))], name + '_branch')
+case('an_optional_list_from_a_branch', [n('Not', 'flag', 'other'), n('If', 'other', 'maybe', then_branch=some('o1', [n('Neg', 'x', 'nx'), n('SequenceConstruct', 'nx x', 'inner')]), else_branch=some('o2', [n('SplitToSequence', 'x', 'inner', axis=1)])),
+     n('OptionalGetElement', 'maybe', 'list'), n('SequenceAt', 'list one', 'y')], [v('x', F, [2, 3]), v('flag', B, [])], [v('y', F, [2, None])], [dict(x=f(2, 3), flag=np.array(b)) for b in (False, True)], [('one', i64(1))])
+# places from the end, and an insertion in front of the last element
+case('places_from_the_end', [n('SequenceConstruct', 'a b c', 'l'), n('SequenceInsert', 'l d m1', 'l1'), n('SequenceInsert', 'l1 e m4', 'l2'), n('ConcatFromSequence', 'l2', 'five', axis=0), n('SequenceErase', 'l2 m2', 'l3'), n('SequenceErase', 'l3', 'l4'),
+     n('ConcatFromSequence', 'l4', 'three', axis=0), n('SequenceAt', 'l2 m2', 'at')], [v(k, F, [2]) for k in 'abcde'], [v('five', F, [10]), v('three', F, [6]), v('at', F, [2])], [{k: f(2) for k in 'abcde'}], [('m1', i64(-1)), ('m2', i64(-2)), ('m4', i64(-4))])
+# all the ways to cut
+cuts = [('SplitToSequence', 'x', dict(axis=1)), ('SplitToSequence', 'x', dict(axis=2, keepdims=0)), ('SplitToSequence', 'x two', dict(axis=-1)), ('SplitToSequence', 'x sizes', dict(axis=1)), ('SplitToSequence', 'x whole', dict(axis=0, keepdims=0))]
+case('ways_to_cut', [n(op, i, f'l{k}', **a) for k, (op, i, a) in enumerate(cuts)] + [n('SequenceAt', f'l{k} zero', f'first{k}') for k in range(5)] + [n('ConcatFromSequence', 'l0', 'y0', axis=2), n('ConcatFromSequence', 'l1', 'y1', axis=0, new_axis=1),
+     n('ConcatFromSequence', 'l2', 'y2', axis=-1), n('ConcatFromSequence', 'l3', 'y3', axis=1), n('ConcatFromSequence', 'l4', 'y4', axis=-1, new_axis=1), n('SplitToSequence', 'row', 'numbers', keepdims=0), n('SequenceInsert', 'numbers most', 'more'),
+     n('ConcatFromSequence', 'more', 'y5', axis=0, new_axis=1)], [v('x', F, [2, 4, 5]), v('row', F, [3]), v('most', F, [])],
+     [v(f'first{k}', F, [None] * (2 if k == 1 else 3)) for k in range(5)] + [v(f'y{k}', F, [None] * (4 if k == 4 else 1 if k == 5 else 3)) for k in range(6)], [dict(x=f(2, 4, 5), row=f(3), most=np.float32(9))], [('zero', i64(0)), ('two', i64(2)), ('sizes', i64([3, 0, 1])), ('whole', i64([2]))])
+# a body for every element: one list, a second one beside it, and a tensor it gets whole; two results
+each = body([n('Mul', 'e w', 'p'), n('Add', 'p k', 'm1'), n('ReduceSum', 'e', 'm2', keepdims=1)], [v('e', F, [None, 2]), v('w', F, [None, 2]), v('k', F, [])], [v('m1', F, [None, 2]), v('m2', F, [1, 1])], 'each')
+case('a_body_for_every_element', [n('SplitToSequence', 'x sizes', 'l', axis=0), n('SplitToSequence', 'z sizes', 'l2', axis=0), n('SequenceMap', 'l l2 k', 'a b', body=each), n('ConcatFromSequence', 'a', 'y', axis=0), n('ConcatFromSequence', 'b', 'sums', axis=0)],
+     [v('x', F, [6, 2]), v('z', F, [6, 2]), v('k', F, [])], [v('y', F, [6, 2]), v('sums', F, [3, 1])], [dict(x=f(6, 2), z=f(6, 2), k=np.float32(k)) for k in (1, 7)], [('sizes', i64([1, 3, 2]))])
+# a state that begins with nothing in it
+case('a_state_grows_from_nothing', [n('Loop', 'm yes none', 'y', body=body([n('Mul', 'x two', 'd'), n('Concat', 's d', 's_out', axis=0), n('Identity', 'go_in', 'go')], [v('i', I, []), v('go_in', B, []), v('s', F, [None, 2])],
+     [v('go', B, []), v('s_out', F, [None, 2])], 'more'))], [v('m', I, []), v('x', F, [1, 2])], [v('y', F, [None, 2])], [dict(m=i64(m), x=f(1, 2)) for m in (3, 2)], [('yes', np.array(True)), ('two', np.float32(2)), ('none', np.zeros((0, 2), np.float32))])
 json.dump(cases, open(sys.argv[1], 'w', newline='\n')); print(len(cases), 'models')

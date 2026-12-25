@@ -284,7 +284,7 @@ public static class OnnxLoader
         // Initializer shapes + declared ONNX data types (FLOAT, INT32, INT64, BOOL, ...)
         var initDataTypes = new Dictionary<string, int>();
         foreach (var value in graph.Inputs.Concat(graph.Outputs).Concat(graph.ValueInfo))
-            if (value.ElemType != 0) initDataTypes[value.Name] = value.ElemType;
+            if (value.ElementType != 0) initDataTypes[value.Name] = value.ElementType;
         foreach (var init in graph.Initializers)
         {
             shapes[init.Name] = init.Shape();

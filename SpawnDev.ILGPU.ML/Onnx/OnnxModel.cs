@@ -523,6 +523,10 @@ public class OnnxValueInfoProto
     public List<OnnxDimension> Shape { get; set; } = new();
     /// <summary>The file gives a shape. With no dimensions in <see cref="Shape"/> the value is a scalar then; without a shape its rank is not known.</summary>
     public bool HasShape { get; set; }
+    /// <summary>The value is a list (a sequence or an optional), of values like this one. Its own type and shape are not set then.</summary>
+    public OnnxValueInfoProto? ListOf { get; set; }
+    /// <summary><see cref="ElemType"/>, of a list the one of the tensors in it.</summary>
+    public int ElementType => ListOf?.ElementType ?? ElemType;
 }
 
 /// <summary>A dimension in a tensor shape (fixed value or symbolic name).</summary>

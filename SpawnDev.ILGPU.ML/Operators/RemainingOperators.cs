@@ -415,318 +415,8 @@ public class MatMulIntegerToFloatOperator(OperatorRegistry reg) : IOnnxOperator
 
 
 // DFT, STFT, MelWeightMatrix moved to SignalOperators.cs with full implementations
-// ── Sequence / Optional / String / ImageDecoder (host OnnxValue path) ──
-// Float GPU tensors stay on device; these ops use OnnxOpContext.HostValues for non-float types.
-
-public class SequenceConstructOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "SequenceConstruct";
-    public int[][] InferOutputShapes(int[][] i, Dictionary<string, object> a) => new[] { new[] { Math.Max(i.Length, 0) } };
-    public void Execute(OnnxOpContext ctx)
-    {
-        var items = new OnnxValue[ctx.Inputs.Length];
-        for (int i = 0; i < ctx.Inputs.Length; i++)
-            items[i] = ctx.GetInputValue(i);
-        ctx.SetHostOutput(0, OnnxValue.FromSequence(items));
-    }
-}
-
-public class SequenceEmptyOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "SequenceEmpty";
-    public int[][] InferOutputShapes(int[][] i, Dictionary<string, object> a) => new[] { new[] { 0 } };
-    public void Execute(OnnxOpContext ctx) => ctx.SetHostOutput(0, OnnxValue.EmptySequence());
-}
-
-public class SequenceAtOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "SequenceAt";
-    public int[][] InferOutputShapes(int[][] i, Dictionary<string, object> a) => new[] { i.Length > 0 ? i[0] : new[] { 1 } };
-    public void Execute(OnnxOpContext ctx)
-    {
-        var seq = ctx.GetInputValue(0).AsSequence();
-        int position = 0;
-        if (ctx.Inputs.Length > 1)
-        {
-            var posVals = OperatorInputReader.Require(reg, ctx, 1, OpType, "position");
-            position = (int)posVals[0];
-        }
-        if (position < 0) position += seq.Count;
-        if (position < 0 || position >= seq.Count)
-            throw new ArgumentOutOfRangeException(nameof(position), $"SequenceAt position {position} out of range [0,{seq.Count}).");
-        var item = seq[position];
-        if (item.Kind == OnnxValueKind.Tensor && item.Tensor != null && ctx.Outputs.Length > 0)
-        {
-            // Copy into the executor-allocated output FIRST — SetHostOutput must not retarget
-            // Outputs[0] to the sequence element (that made CopyFrom a no-op alias).
-            // Which element it is, and so its shape, only the run knows: until 12-25 the values were cut to the predicted size.
-            OutputShape.Set(ctx, 0, item.Tensor.Shape); int c = item.Tensor.ElementCount;
-            if (c > 0)
-                ctx.Outputs[0].Data.SubView(0, c).CopyFrom(item.Tensor.Data.SubView(0, c));
-            ctx.HostValues[ctx.OutputNames.Length > 0 ? ctx.OutputNames[0] : "__host_out_0"] =
-                OnnxValue.FromTensor(ctx.Outputs[0]);
-        }
-        else
-            ctx.SetHostOutput(0, item);
-    }
-}
-
-public class SequenceInsertOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "SequenceInsert";
-    public int[][] InferOutputShapes(int[][] i, Dictionary<string, object> a) => new[] { new[] { (i.Length > 0 ? i[0][0] : 0) + 1 } };
-    public void Execute(OnnxOpContext ctx)
-    {
-        var seq = ctx.GetInputValue(0).AsSequence().ToList();
-        var value = ctx.GetInputValue(1);
-        int position = seq.Count;
-        if (ctx.Inputs.Length > 2)
-        {
-            var posVals = OperatorInputReader.Require(reg, ctx, 2, OpType, "position");
-            position = (int)posVals[0];
-            if (position < 0) position += seq.Count + 1;
-        }
-        position = Math.Clamp(position, 0, seq.Count);
-        seq.Insert(position, value);
-        ctx.SetHostOutput(0, OnnxValue.FromSequence(seq));
-    }
-}
-
-public class SequenceEraseOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "SequenceErase";
-    public int[][] InferOutputShapes(int[][] i, Dictionary<string, object> a) => new[] { new[] { Math.Max((i.Length > 0 ? i[0][0] : 1) - 1, 0) } };
-    public void Execute(OnnxOpContext ctx)
-    {
-        var seq = ctx.GetInputValue(0).AsSequence().ToList();
-        int position = seq.Count - 1;
-        if (ctx.Inputs.Length > 1)
-        {
-            var posVals = OperatorInputReader.Require(reg, ctx, 1, OpType, "position");
-            position = (int)posVals[0];
-            if (position < 0) position += seq.Count;
-        }
-        if (position < 0 || position >= seq.Count)
-            throw new ArgumentOutOfRangeException(nameof(position), $"SequenceErase position {position} out of range.");
-        seq.RemoveAt(position);
-        ctx.SetHostOutput(0, OnnxValue.FromSequence(seq));
-    }
-}
-
-public class SequenceLengthOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "SequenceLength";
-    public int[][] InferOutputShapes(int[][] i, Dictionary<string, object> a) => new[] { new[] { 1 } };
-    public void Execute(OnnxOpContext ctx)
-    {
-        var seq = ctx.GetInputValue(0).AsSequence();
-        ctx.Outputs[0].Data.SubView(0, 1).CopyFromCPU(new[] { (float)seq.Count });
-        ctx.SetHostOutput(0, OnnxValue.FromTensor(ctx.Outputs[0]));
-    }
-}
-
-public class SequenceMapOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "SequenceMap";
-    public int[][] InferOutputShapes(int[][] i, Dictionary<string, object> a) => new[] { i.Length > 0 ? i[0] : new[] { 0 } };
-    public void Execute(OnnxOpContext ctx)
-    {
-        if (!ctx.Attributes.TryGetValue("body", out var bodyObj) || bodyObj is not Onnx.OnnxGraphProto body)
-            throw new NotSupportedException(
-                "SequenceMap requires a 'body' subgraph attribute.");
-
-        var seq = ctx.GetInputValue(0).AsSequence();
-        var mapped = new List<OnnxValue>(seq.Count);
-        for (int i = 0; i < seq.Count; i++)
-        {
-            var item = seq[i];
-            if (item.Kind != OnnxValueKind.Tensor || item.Tensor == null)
-                throw new NotSupportedException("SequenceMap currently maps tensor sequence elements only.");
-
-            var subInputs = new Dictionary<string, Tensor>();
-            OuterScope.Add(ctx, body, subInputs);
-            // ONNX SequenceMap body inputs: first input is the sequence element; additional
-            // SequenceMap inputs are broadcast into every iteration.
-            if (body.Inputs.Count > 0)
-                subInputs[body.Inputs[0].Name] = item.Tensor;
-            for (int extra = 1; extra < ctx.Inputs.Length; extra++)
-            {
-                if (extra < body.Inputs.Count)
-                    subInputs[body.Inputs[extra].Name] = ctx.Inputs[extra];
-            }
-
-            var result = SubgraphRunner.Execute(ctx, body, subInputs);
-            if (result == null || body.Outputs.Count == 0)
-                throw new InvalidOperationException($"SequenceMap body returned no output for element {i}.");
-            var outName = body.Outputs[0].Name;
-            if (!result.TryGetValue(outName, out var outTensor))
-                outTensor = result.Values.First();
-            mapped.Add(OnnxValue.FromTensor(outTensor));
-        }
-        ctx.SetHostOutput(0, OnnxValue.FromSequence(mapped));
-    }
-
-    public async Task ExecuteAsync(OnnxOpContext ctx)
-    {
-        if (!ctx.Attributes.TryGetValue("body", out var bodyObj) || bodyObj is not Onnx.OnnxGraphProto body)
-            throw new NotSupportedException("SequenceMap requires a 'body' subgraph attribute.");
-
-        var seq = ctx.GetInputValue(0).AsSequence();
-        var mapped = new List<OnnxValue>(seq.Count);
-        for (int i = 0; i < seq.Count; i++)
-        {
-            var item = seq[i];
-            if (item.Kind != OnnxValueKind.Tensor || item.Tensor == null)
-                throw new NotSupportedException("SequenceMap currently maps tensor sequence elements only.");
-
-            var subInputs = new Dictionary<string, Tensor>();
-            OuterScope.Add(ctx, body, subInputs);
-            if (body.Inputs.Count > 0)
-                subInputs[body.Inputs[0].Name] = item.Tensor;
-            for (int extra = 1; extra < ctx.Inputs.Length; extra++)
-            {
-                if (extra < body.Inputs.Count)
-                    subInputs[body.Inputs[extra].Name] = ctx.Inputs[extra];
-            }
-
-            var result = await SubgraphRunner.ExecuteAsync(ctx, body, subInputs).ConfigureAwait(false);
-            if (result == null || body.Outputs.Count == 0)
-                throw new InvalidOperationException($"SequenceMap body returned no output for element {i}.");
-            var outName = body.Outputs[0].Name;
-            if (!result.TryGetValue(outName, out var outTensor))
-                outTensor = result.Values.First();
-            mapped.Add(OnnxValue.FromTensor(outTensor));
-        }
-        ctx.SetHostOutput(0, OnnxValue.FromSequence(mapped));
-    }
-}
-
-public class ConcatFromSequenceOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "ConcatFromSequence";
-    public int[][] InferOutputShapes(int[][] i, Dictionary<string, object> a) => new[] { i.Length > 0 ? i[0] : new[] { 1 } };
-    public void Execute(OnnxOpContext ctx)
-    {
-        var seq = ctx.GetInputValue(0).AsSequence();
-        if (seq.Count == 0)
-            throw new InvalidOperationException("ConcatFromSequence on empty sequence.");
-        int axis = ctx.GetInt("axis", 0);
-        // Concat all tensor elements along axis via existing Concat kernel path.
-        var tensors = new List<Tensor>();
-        foreach (var item in seq)
-        {
-            if (item.Kind != OnnxValueKind.Tensor || item.Tensor == null)
-                throw new NotSupportedException("ConcatFromSequence currently requires tensor sequence elements.");
-            tensors.Add(item.Tensor);
-        }
-        // Flatten-concat along axis 0 into output (same rank/shape product).
-        long total = 0;
-        foreach (var t in tensors) total += t.ElementCount;
-        int copy = (int)Math.Min(total, ctx.Outputs[0].ElementCount);
-        int offset = 0;
-        foreach (var t in tensors)
-        {
-            int n = Math.Min(t.ElementCount, copy - offset);
-            if (n <= 0) break;
-            ctx.Outputs[0].Data.SubView(offset, n).CopyFrom(t.Data.SubView(0, n));
-            offset += n;
-        }
-        ctx.SetHostOutput(0, OnnxValue.FromTensor(ctx.Outputs[0]));
-        _ = axis; // axis-aware concat can extend via ConcatKernel when ranks differ
-    }
-}
-
-public class SplitToSequenceOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "SplitToSequence";
-    public int[][] InferOutputShapes(int[][] i, Dictionary<string, object> a) => new[] { new[] { i.Length > 0 ? i[0][0] : 1 } };
-    public void Execute(OnnxOpContext ctx)
-    {
-        var input = ctx.Inputs[0];
-        int axis = ctx.GetInt("axis", 0);
-        if (axis < 0) axis += input.Shape.Length;
-        int keepLength = ctx.GetInt("keepdims", 1);
-        int dim = input.Shape[axis];
-        int outer = 1; for (int i = 0; i < axis; i++) outer *= input.Shape[i];
-        int inner = 1; for (int i = axis + 1; i < input.Shape.Length; i++) inner *= input.Shape[i];
-        int sliceElems = outer > 0 ? (input.ElementCount / dim) : inner;
-        _ = keepLength; _ = sliceElems;
-        // Split into dim pieces along axis — each piece is a tensor view rented from the pool.
-        var items = new List<OnnxValue>(dim);
-        int sliceSize = input.ElementCount / dim;
-        for (int s = 0; s < dim; s++)
-        {
-            var pieceShape = (int[])input.Shape.Clone();
-            pieceShape[axis] = 1;
-            if (keepLength == 0)
-            {
-                var squeezed = new List<int>();
-                for (int d = 0; d < pieceShape.Length; d++)
-                    if (d != axis) squeezed.Add(pieceShape[d]);
-                pieceShape = squeezed.Count > 0 ? squeezed.ToArray() : new[] { 1 };
-            }
-            var buf = ctx.Pool.Rent(pieceShape);
-            buf.Data.SubView(0, sliceSize).CopyFrom(input.Data.SubView(s * sliceSize, sliceSize));
-            items.Add(OnnxValue.FromTensor(buf));
-        }
-        ctx.SetHostOutput(0, OnnxValue.FromSequence(items));
-    }
-}
-
-public class OptionalOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "Optional";
-    public int[][] InferOutputShapes(int[][] i, Dictionary<string, object> a) => new[] { i.Length > 0 ? i[0] : new[] { 1 } };
-    public void Execute(OnnxOpContext ctx)
-    {
-        if (ctx.Inputs.Length == 0)
-            ctx.SetHostOutput(0, OnnxValue.EmptyOptional());
-        else
-            ctx.SetHostOutput(0, OnnxValue.FromOptional(ctx.GetInputValue(0)));
-    }
-}
-
-public class OptionalGetElementOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "OptionalGetElement";
-    public int[][] InferOutputShapes(int[][] i, Dictionary<string, object> a) => new[] { i.Length > 0 ? i[0] : new[] { 1 } };
-    public void Execute(OnnxOpContext ctx)
-    {
-        // since opset 18 a tensor or a sequence that is not optional passes through as it is
-        var opt = ctx.GetInputValue(0);
-        if (opt.Kind == OnnxValueKind.Optional && (!opt.OptionalHasValue || opt.OptionalValue == null))
-            throw new InvalidOperationException("OptionalGetElement on empty Optional.");
-        var inner = opt.Kind == OnnxValueKind.Optional ? opt.OptionalValue! : opt;
-        if (inner.Kind == OnnxValueKind.Tensor && inner.Tensor != null && ctx.Outputs.Length > 0)
-        {
-            OutputShape.Set(ctx, 0, inner.Tensor.Shape); int c = inner.Tensor.ElementCount;      // a branch may have given a tensor of another shape than predicted
-            if (c > 0)
-                ctx.Outputs[0].Data.SubView(0, c).CopyFrom(inner.Tensor.Data.SubView(0, c));
-            ctx.HostValues[ctx.OutputNames.Length > 0 ? ctx.OutputNames[0] : "__host_out_0"] =
-                OnnxValue.FromTensor(ctx.Outputs[0]);
-        }
-        else
-            ctx.SetHostOutput(0, inner);
-    }
-}
-
-public class OptionalHasElementOperator(OperatorRegistry reg) : IOnnxOperator
-{
-    public string OpType => "OptionalHasElement";
-    public int[][] InferOutputShapes(int[][] i, Dictionary<string, object> a) => new[] { new[] { 1 } };
-    public void Execute(OnnxOpContext ctx)
-    {
-        float has;
-        if (ctx.InputNames.Length == 0 || string.IsNullOrEmpty(ctx.InputNames[0]))
-            has = 0f;
-        else
-        {
-            var v = ctx.GetInputValue(0);
-            has = v.Kind == OnnxValueKind.Optional ? (v.OptionalHasValue ? 1f : 0f) : 1f;
-        }
-        ctx.Outputs[0].Data.SubView(0, 1).CopyFromCPU(new[] { has });
-    }
-}
+// Sequence and Optional: ListOperators.cs
+// Strings, ImageDecoder: host values too (OnnxOpContext.HostValues)
 
 public class StringConcatOperator(OperatorRegistry reg) : IOnnxOperator
 {
@@ -993,15 +683,28 @@ internal static class SubgraphRunner
         return known;
     }
 
+    /// <summary>The lists of the graph around a body that the body reads: see <see cref="ListValues"/>.</summary>
+    public static Dictionary<string, OnnxValue> OuterLists(OnnxOpContext ctx, Onnx.OnnxGraphProto subgraph, IEnumerable<string> names)
+    {
+        var lists = new Dictionary<string, OnnxValue>(StringComparer.Ordinal);
+        if (ctx.HostValues.Count > 0)
+            foreach (var name in names)
+                if (ctx.HostValues.TryGetValue(name, out var value) && ListValues.IsList(value) && !subgraph.Inputs.Any(i => i.Name == name)) lists[name] = value;
+        return lists;
+    }
+
     /// <summary><see cref="Execute"/>, also naming the branch executor whose pool the results came from.</summary>
     /// <param name="known">Host values of the inputs in this run; null: what <paramref name="ctx"/> knows of the outer values.</param>
+    /// <param name="lists">Which inputs are lists; null: those of the outer values. Outputs that are lists: <c>Executor.TakeLists</c>.</param>
     public static (Dictionary<string, Tensor>? Result, Graph.GraphExecutor? Executor) ExecuteWithExecutor(
-        OnnxOpContext ctx, Onnx.OnnxGraphProto subgraph, Dictionary<string, Tensor> subgraphInputs, Dictionary<string, float[]>? known = null)
+        OnnxOpContext ctx, Onnx.OnnxGraphProto subgraph, Dictionary<string, Tensor> subgraphInputs, Dictionary<string, float[]>? known = null, Dictionary<string, OnnxValue>? lists = null)
     {
         System.Threading.Interlocked.Increment(ref ExecutionCount);
-        var plan = GetOrBuildPlan(ctx, subgraph, subgraphInputs);
+        lists ??= OuterLists(ctx, subgraph, subgraphInputs.Keys);
+        var plan = GetOrBuildPlan(ctx, subgraph, subgraphInputs, lists);
         if (plan == null) return (null, null);
         plan.Executor.HostInputValues = known ?? KnownValues(ctx, subgraph, subgraphInputs);
+        plan.Executor.HostInputs = lists;
         return (MergeDeclaredOutputs(subgraph, plan.Executor.Run(subgraphInputs), plan.Constants, subgraphInputs), plan.Executor);
     }
 
@@ -1014,12 +717,14 @@ internal static class SubgraphRunner
     /// The copy is only ENQUEUED: a returned buffer is re-rented and written in queue order, after it.
     /// </summary>
     public static async Task<(Dictionary<string, Tensor>? Result, Graph.GraphExecutor? Executor)> ExecuteWithExecutorAsync(
-        OnnxOpContext ctx, Onnx.OnnxGraphProto subgraph, Dictionary<string, Tensor> subgraphInputs, Dictionary<string, float[]>? known = null)
+        OnnxOpContext ctx, Onnx.OnnxGraphProto subgraph, Dictionary<string, Tensor> subgraphInputs, Dictionary<string, float[]>? known = null, Dictionary<string, OnnxValue>? lists = null)
     {
         System.Threading.Interlocked.Increment(ref ExecutionCount);
-        var plan = GetOrBuildPlan(ctx, subgraph, subgraphInputs);
+        lists ??= OuterLists(ctx, subgraph, subgraphInputs.Keys);
+        var plan = GetOrBuildPlan(ctx, subgraph, subgraphInputs, lists);
         if (plan == null) return (null, null);
         plan.Executor.HostInputValues = known ?? KnownValues(ctx, subgraph, subgraphInputs);
+        plan.Executor.HostInputs = lists;
         return (MergeDeclaredOutputs(subgraph, await plan.Executor.RunAsync(subgraphInputs), plan.Constants, subgraphInputs), plan.Executor);
     }
 
@@ -1096,13 +801,15 @@ internal static class SubgraphRunner
     /// </para>
     /// </remarks>
     private static OperatorRegistry.SubgraphPlan? GetOrBuildPlan(
-        OnnxOpContext ctx, Onnx.OnnxGraphProto subgraph, Dictionary<string, Tensor> subgraphInputs)
+        OnnxOpContext ctx, Onnx.OnnxGraphProto subgraph, Dictionary<string, Tensor> subgraphInputs, Dictionary<string, OnnxValue> lists)
     {
         if (ctx.Registry == null) return null;
+        // what stands in for a list has no shape of its own: the body is compiled for the shape of the list's elements
+        int[] ShapeOf(string name, Tensor t) => lists.TryGetValue(name, out var list) ? ListValues.ElementShape(list) : t.Shape;
 
         // A GraphExecutor is shape-specialised, so the shapes are part of the identity.
         var sig = string.Join("|", subgraphInputs.OrderBy(kv => kv.Key, StringComparer.Ordinal)
-            .Select(kv => $"{kv.Key}:{string.Join(",", kv.Value.Shape)}"));
+            .Select(kv => $"{kv.Key}:{string.Join(",", ShapeOf(kv.Key, kv.Value))}"));
 
         if (ctx.Registry.SubgraphPlans.TryGetValue(sig, out var bucket))
             for (int c = bucket.Count - 1; c >= 0; c--)
@@ -1136,7 +843,7 @@ internal static class SubgraphRunner
             }
 
         BuildExecutorCount++;
-        var executor = BuildExecutor(ctx, subgraph, subgraphInputs, out var constants);
+        var executor = BuildExecutor(ctx, subgraph, subgraphInputs, ShapeOf, out var constants);
         if (executor == null) return null;
 
         var plan = new OperatorRegistry.SubgraphPlan
@@ -1151,14 +858,14 @@ internal static class SubgraphRunner
 
     private static Graph.GraphExecutor? BuildExecutor(
         OnnxOpContext ctx, Onnx.OnnxGraphProto subgraph,
-        Dictionary<string, Tensor> subgraphInputs,
+        Dictionary<string, Tensor> subgraphInputs, Func<string, Tensor, int[]> shapeOf,
         out Dictionary<string, Tensor> weightsOut)
     {
         weightsOut = new Dictionary<string, Tensor>();
         if (ctx.Registry == null) return null;
 
         // Convert OnnxGraphProto to ModelGraph IR
-        var modelGraph = ConvertToModelGraph(ctx, subgraph, subgraphInputs);
+        var modelGraph = ConvertToModelGraph(ctx, subgraph, subgraphInputs, shapeOf);
 
         // Compile
         var compiler = new Graph.GraphCompiler(ctx.Registry);
@@ -1243,7 +950,7 @@ internal static class SubgraphRunner
     /// The shapes are known at runtime, so they are declared here.
     /// </remarks>
     private static Graph.ModelGraph ConvertToModelGraph(
-        OnnxOpContext ctx, Onnx.OnnxGraphProto onnxGraph, Dictionary<string, Tensor>? outerScope = null)
+        OnnxOpContext ctx, Onnx.OnnxGraphProto onnxGraph, Dictionary<string, Tensor> outerScope, Func<string, Tensor, int[]> shapeOf)
     {
         var graph = new Graph.ModelGraph { Name = onnxGraph.Name };
         // ONNX rank-0 is recorded, never flattened away - see ModelGraph.ScalarTensorNames. Storage stays
@@ -1252,34 +959,27 @@ internal static class SubgraphRunner
         // The element types decide what an operator computes (a quotient of integers is an integer, a quantized value has the range of its type), in a body as in the graph around it.
         graph.InitializerDataTypes = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var value in onnxGraph.Inputs.Concat(onnxGraph.Outputs).Concat(onnxGraph.ValueInfo))
-            if (value.ElemType != 0) graph.InitializerDataTypes[value.Name] = value.ElemType;
+            if (value.ElementType != 0) graph.InitializerDataTypes[value.Name] = value.ElementType;
         foreach (var init in onnxGraph.Initializers) graph.InitializerDataTypes[init.Name] = init.DataType;
 
         foreach (var input in onnxGraph.Inputs)
         {
             if (onnxGraph.Initializers.Any(i => i.Name == input.Name)) continue;
             // the tensor that is there says more than the declaration: that one often leaves dimensions open
-            var shape = outerScope != null && outerScope.TryGetValue(input.Name, out var given) ? (int[])given.Shape.Clone() : input.Shape.Select(d => (int)(d.DimValue ?? 1)).ToArray();
+            var shape = outerScope.TryGetValue(input.Name, out var given) ? (int[])shapeOf(input.Name, given).Clone() : input.Shape.Select(d => (int)(d.DimValue ?? 1)).ToArray();
             graph.Inputs.Add(new Graph.GraphValueInfo { Name = input.Name, Shape = shape });
             if (shape.Length == 0) graph.ScalarTensorNames.Add(input.Name);
         }
 
-        if (outerScope != null)
+        var declared = new HashSet<string>(graph.Inputs.Select(i => i.Name), StringComparer.Ordinal);
+        foreach (var (name, tensor) in outerScope)
         {
-            var declared = new HashSet<string>(graph.Inputs.Select(i => i.Name), StringComparer.Ordinal);
-            foreach (var (name, tensor) in outerScope)
-            {
-                if (declared.Contains(name)) continue;
-                if (onnxGraph.Initializers.Any(i => i.Name == name)) continue;
-                graph.Inputs.Add(new Graph.GraphValueInfo
-                {
-                    Name = name,
-                    Shape = (int[])tensor.Shape.Clone(),
-                });
-                if (tensor.Shape.Length == 0) graph.ScalarTensorNames.Add(name);
-                if (ctx.TensorTypes != null && ctx.TensorTypes.TryGetValue(name, out int type)) graph.InitializerDataTypes[name] = type;
-                else if (ctx.IntegerTensorNames?.Contains(name) == true) graph.InitializerDataTypes[name] = Onnx.OnnxDataType.INT64;
-            }
+            if (declared.Contains(name)) continue;
+            if (onnxGraph.Initializers.Any(i => i.Name == name)) continue;
+            graph.Inputs.Add(new Graph.GraphValueInfo { Name = name, Shape = (int[])shapeOf(name, tensor).Clone() });
+            if (tensor.Shape.Length == 0) graph.ScalarTensorNames.Add(name);
+            if (ctx.TensorTypes != null && ctx.TensorTypes.TryGetValue(name, out int type)) graph.InitializerDataTypes[name] = type;
+            else if (ctx.IntegerTensorNames?.Contains(name) == true) graph.InitializerDataTypes[name] = Onnx.OnnxDataType.INT64;
         }
 
         foreach (var output in onnxGraph.Outputs)
@@ -1568,6 +1268,7 @@ public class IfOperator(OperatorRegistry reg) : IOnnxOperator
         OuterScope.Add(ctx, sub, scope);
         for (int i = 0; i < ctx.InputNames.Length && i < ctx.Inputs.Length; i++)
             if (!string.IsNullOrEmpty(ctx.InputNames[i])) scope[ctx.InputNames[i]] = ctx.Inputs[i];
+        if (ctx.HostValues.TryGetValue(view.Inputs[0], out var list) && ListValues.IsList(list)) return false;       // a list, not the tensor that stands in for it
         if (!scope.TryGetValue(view.Inputs[0], out var data) || data == null) return false;
 
         var outShape = ViewShape(view, data.Shape, consts);
@@ -1758,8 +1459,9 @@ public class IfOperator(OperatorRegistry reg) : IOnnxOperator
                 // contract is the branch's DECLARED output order, which a dictionary does not preserve, so a
                 // multi-output If could map results to the wrong slots. Shares the async path's copy, which
                 // walks subgraph.Outputs and adopts the executed branch's shape.
-                SubgraphOutputCopy.Apply(reg, ctx, subgraph, result);
-                branchExec?.ReturnOutputs(result.Values);   // copied out: see ExecuteWithExecutorAsync
+                SubgraphOutputCopy.Apply(reg, ctx, subgraph, result, branchExec?.TakeLists());
+                branchExec?.ReturnOutputs(result.Values);   // copied out (and its lists with them): see ExecuteWithExecutorAsync
+                branchExec?.ReturnLists();
                 return;
             }
         }
@@ -1806,8 +1508,9 @@ public class IfOperator(OperatorRegistry reg) : IOnnxOperator
             var (result, branchExec) = await SubgraphRunner.ExecuteWithExecutorAsync(ctx, subgraph, subInputs);
             if (result != null)
             {
-                SubgraphOutputCopy.Apply(reg, ctx, subgraph, result);
-                branchExec?.ReturnOutputs(result.Values);   // copied out: see ExecuteWithExecutorAsync
+                SubgraphOutputCopy.Apply(reg, ctx, subgraph, result, branchExec?.TakeLists());
+                branchExec?.ReturnOutputs(result.Values);   // copied out (and its lists with them): see ExecuteWithExecutorAsync
+                branchExec?.ReturnLists();
                 return;
             }
         }
@@ -1835,6 +1538,7 @@ internal static class SubgraphShapes
     /// </summary>
     public static int[] Predicted(Onnx.OnnxValueInfoProto declared, out bool isKnown)
     {
+        if (declared.ListOf != null) return Predicted(declared.ListOf, out isKnown);      // of a list: an element
         isKnown = (declared.HasShape || declared.Shape.Count > 0) && declared.Shape.All(d => d.DimValue is >= 0);
         return declared.Shape.Select(d => d.DimValue is >= 0 and var v ? (int)v : 1).ToArray();
     }
@@ -1876,12 +1580,13 @@ internal static class SubgraphShapes
 internal static class SubgraphOutputCopy
 {
     public static void Apply(OperatorRegistry reg, OnnxOpContext ctx,
-        Onnx.OnnxGraphProto subgraph, Dictionary<string, Tensor> result, int skipLeading = 0)
+        Onnx.OnnxGraphProto subgraph, Dictionary<string, Tensor> result, ListOutputs? lists)
     {
         int outIdx = 0;
-        for (int d = skipLeading; d < subgraph.Outputs.Count && outIdx < ctx.Outputs.Length; d++)
+        for (int d = 0; d < subgraph.Outputs.Count && outIdx < ctx.Outputs.Length; d++)
         {
             var name = subgraph.Outputs[d].Name;
+            if (lists != null && lists.Values.TryGetValue(name, out var list)) { ctx.SetHostOutput(outIdx++, ListValues.TakeOver(ctx, list, lists.BufferSet())); continue; }
             if (string.IsNullOrEmpty(name) || !result.TryGetValue(name, out var tensor)) { outIdx++; continue; }
             CopyOrAdopt(reg, ctx, outIdx, tensor, name);
             outIdx++;

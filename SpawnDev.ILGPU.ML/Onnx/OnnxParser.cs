@@ -370,7 +370,7 @@ public static partial class OnnxParser
         return vi;
     }
 
-    private static void ParseTypeProto(ref ProtobufReader r, OnnxValueInfoProto vi)
+    private static void ParseTypeProto(ref ProtobufReader r, OnnxValueInfoProto vi, int depth = 0)
     {
         while (r.HasMore)
         {
@@ -381,10 +381,24 @@ public static partial class OnnxParser
                     var tensorSub = r.ReadSubMessage();
                     ParseTensorTypeProto(ref tensorSub, vi);
                     break;
+                case 4 when depth < MaxListDepth:                             // sequence_type (TypeProto.Sequence), optional_type (TypeProto.Optional): both hold elem_type (TypeProto)
+                case 9 when depth < MaxListDepth:
+                    var listSub = r.ReadSubMessage();
+                    while (listSub.HasMore)
+                    {
+                        var (inner, innerWire) = listSub.ReadTag();
+                        if (inner != 1) { listSub.SkipField(innerWire); continue; }
+                        var elemSub = listSub.ReadSubMessage();
+                        ParseTypeProto(ref elemSub, vi.ListOf = new OnnxValueInfoProto(), depth + 1);
+                    }
+                    break;
                 default: r.SkipField(wire); break;
             }
         }
     }
+
+    // an optional sequence is two deep; a file may claim any depth
+    private const int MaxListDepth = 4;
 
     private static void ParseTensorTypeProto(ref ProtobufReader r, OnnxValueInfoProto vi)
     {

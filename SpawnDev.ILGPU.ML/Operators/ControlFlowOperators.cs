@@ -47,7 +47,7 @@ public class LoopOperator(OperatorRegistry reg) : IOnnxOperator
         var inputs = new Tensor[states + 2];
         var values = new float[]?[states + 2];                               // what the host knows of them
         inputs[0] = run.OwnInput(0); inputs[1] = run.OwnInput(1);
-        for (int i = 0; i < states; i++) { inputs[i + 2] = ctx.Inputs[i + 2]; values[i + 2] = ctx.TryGetInputValues(i + 2); }
+        for (int i = 0; i < states; i++) { inputs[i + 2] = ctx.Inputs[i + 2]; values[i + 2] = ctx.TryGetInputValues(i + 2); run.SetList(i + 2, ctx.TryGetHostInput(i + 2)); }
         values[1] = new[] { 1f };
         if (go && trips > 0) run.Upload(inputs[1], values[1]!);
 
@@ -61,12 +61,13 @@ public class LoopOperator(OperatorRegistry reg) : IOnnxOperator
             var outputs = await run.StepAsync(inputs, values);
             go = known ?? await run.ReadScalarAsync(outputs[0]) != 0f;
             for (int k = 0; k < rows; k++) stacks[k].Put(step, outputs[1 + states + k]);
-            run.HandOn(outputs.AsSpan(1, states), inputs.AsSpan(2, states));
+            run.HandOn(outputs.AsSpan(1, states), inputs.AsSpan(2, states), 1, 2);
             Array.Clear(values, 2, states);
         }
 
         for (int i = 0; i < states && i < ctx.Outputs.Length; i++)
-            SubgraphOutputCopy.CopyOrAdopt(reg, ctx, i, inputs[i + 2], body.Outputs[i + 1].Name);
+            if (run.TakeList(i + 2) is { } list) ctx.SetHostOutput(i, list);
+            else SubgraphOutputCopy.CopyOrAdopt(reg, ctx, i, inputs[i + 2], body.Outputs[i + 1].Name);
         for (int k = 0; k < rows && states + k < ctx.Outputs.Length; k++)
             SubgraphOutputCopy.CopyOrAdopt(reg, ctx, states + k, stacks[k].ToTensor(body.Outputs[1 + states + k]), body.Outputs[1 + states + k].Name);
         run.GiveBack();
@@ -194,7 +195,7 @@ public class ScanOperator(OperatorRegistry reg) : IOnnxOperator
             }
             var outputs = await run.StepAsync(inputs, known);
             for (int k = 0; k < rows; k++) stacks[k].Put(k < layout.OutputDirections.Length && layout.OutputDirections[k] == 1 ? steps - 1 - step : step, outputs[layout.States + k]);
-            run.HandOn(outputs.AsSpan(0, layout.States), inputs.AsSpan(0, layout.States));
+            run.HandOn(outputs.AsSpan(0, layout.States), inputs.AsSpan(0, layout.States), 0, 0);
             Array.Clear(known, 0, layout.States);
         }
         return (inputs[..layout.States], stacks);
@@ -231,7 +232,8 @@ public class ScanOperator(OperatorRegistry reg) : IOnnxOperator
 /// <summary>The steps of one Loop or Scan: runs the body, hands its states on from step to step and reads what the host has to know.</summary>
 /// <remarks>
 /// The states of a step are the body's own output buffers: nothing is copied. They go back to the body's pool one step later, when nothing reads them any more. Only what lies in a
-/// buffer the next step writes (the step number, the condition, a scanned element) has to be copied when a body hands it on as a state.
+/// buffer the next step writes (the step number, the condition, a scanned element) has to be copied when a body hands it on as a state. A state that is a list keeps the buffers of
+/// its elements, whichever step made them, for as long as they are in it.
 /// </remarks>
 internal sealed class BodyRun
 {
@@ -243,6 +245,9 @@ internal sealed class BodyRun
     private readonly List<Tensor> _rewritten = new();                                    // buffers of ours that every step writes
     private readonly List<Tensor> _copies = new();                                       // buffers of ours that held such a value as a state
     private readonly List<(Tensor Tensor, Graph.GraphExecutor Owner)> _held = new();     // outputs of the body that are still needed
+    private readonly Dictionary<string, OnnxValue> _outerLists;
+    private readonly OnnxValue?[] _lists, _made;                                         // the body's inputs and, after a step, its outputs, where they are lists
+    private readonly List<(MemoryBuffer1D<float, Stride1D.Dense> Buffer, Graph.GraphExecutor Owner)> _heldElements = new();       // what lists of the body lie in
 
     public OnnxGraphProto Body { get; }
 
@@ -253,7 +258,16 @@ internal sealed class BodyRun
         if (ctx.ConstantValues != null)
             foreach (var name in _outer.Keys)
                 if (ctx.ConstantValues.TryGetValue(name, out var v)) _outerValues[name] = v;
+        _outerLists = SubgraphRunner.OuterLists(ctx, body, _outer.Keys);
+        _lists = new OnnxValue?[body.Inputs.Count]; _made = new OnnxValue?[body.Outputs.Count];
     }
+
+    /// <summary>The body's input <paramref name="input"/> is a list in the next step; anything else is none.</summary>
+    public void SetList(int input, OnnxValue? value) => _lists[input] = ListValues.IsList(value) ? value : null;
+
+    /// <summary>The list that is the body's input <paramref name="input"/> now, for the node's own outputs: elements that lie in the body's buffers are copied. Null: not a list.</summary>
+    public OnnxValue? TakeList(int input)
+        => _lists[input] is { } list ? ListValues.TakeOver(_ctx, list, new HashSet<MemoryBuffer>(_heldElements.Select(e => e.Buffer.Buffer), ReferenceEqualityComparer.Instance)) : null;
 
     public static OnnxGraphProto BodyOf(Dictionary<string, object> attrs, string op)
         => attrs.TryGetValue("body", out var b) && b is OnnxGraphProto body ? body : throw new InvalidOperationException($"{op} has no body.");
@@ -271,14 +285,16 @@ internal sealed class BodyRun
     {
         var all = new Dictionary<string, Tensor>(_outer, StringComparer.Ordinal);
         var known = new Dictionary<string, float[]>(_outerValues, StringComparer.Ordinal);
+        var lists = new Dictionary<string, OnnxValue>(_outerLists, StringComparer.Ordinal);
         for (int i = 0; i < inputs.Length; i++)
         {
             all[Body.Inputs[i].Name] = inputs[i];
             if (values[i] is { } v) known[Body.Inputs[i].Name] = v;
+            if (_lists[i] is { } list) lists[Body.Inputs[i].Name] = list;
         }
         var (result, executor) = _canWait
-            ? await SubgraphRunner.ExecuteWithExecutorAsync(_ctx, Body, all, known)
-            : SubgraphRunner.ExecuteWithExecutor(_ctx, Body, all, known);
+            ? await SubgraphRunner.ExecuteWithExecutorAsync(_ctx, Body, all, known, lists)
+            : SubgraphRunner.ExecuteWithExecutor(_ctx, Body, all, known, lists);
         if (result == null || executor == null) throw new InvalidOperationException($"The body '{Body.Name}' cannot run: the context has no operator registry.");
         var outputs = new Tensor[Body.Outputs.Count];
         for (int k = 0; k < outputs.Length; k++)
@@ -286,15 +302,19 @@ internal sealed class BodyRun
             outputs[k] = result.TryGetValue(Body.Outputs[k].Name, out var t) ? t : throw new InvalidOperationException($"The body '{Body.Name}' did not give '{Body.Outputs[k].Name}'.");
             if (!_held.Exists(h => SameBuffer(h.Tensor, t))) _held.Add((t, executor));
         }
+        var made = executor.TakeLists(forGood: true);
+        for (int k = 0; k < _made.Length; k++) _made[k] = made?.Values.GetValueOrDefault(Body.Outputs[k].Name);
+        if (made != null) foreach (var b in made.Buffers) _heldElements.Add((b, executor));
         return outputs;
     }
 
     /// <summary>
     /// The new states become the inputs of the next step. What neither they nor the step just run needs goes back to the body's pool: its next run may write it, behind everything
-    /// that is queued by then.
+    /// that is queued by then. <paramref name="output"/> and <paramref name="input"/>: where the states begin among the body's outputs and inputs.
     /// </summary>
-    public void HandOn(ReadOnlySpan<Tensor> states, Span<Tensor> inputs)
+    public void HandOn(ReadOnlySpan<Tensor> states, Span<Tensor> inputs, int output, int input)
     {
+        System.Array.Copy(_made, output, _lists, input, states.Length);
         var next = states.ToArray();
         for (int i = 0; i < next.Length; i++)
             if (_rewritten.Exists(t => SameBuffer(t, next[i]))) next[i] = Copy(next[i], next, inputs);
@@ -303,7 +323,7 @@ internal sealed class BodyRun
     }
 
     /// <summary>The steps are over and their results are copied out.</summary>
-    public void GiveBack() => Release(Array.Empty<Tensor>());
+    public void GiveBack() { System.Array.Clear(_lists); Release(Array.Empty<Tensor>()); }
 
     private void Release(Tensor[] except)
     {
@@ -315,6 +335,11 @@ internal sealed class BodyRun
             if (tensor.ElementCount > 0) owner.ReturnOutputs(new[] { tensor });
             _held.RemoveAt(i);
         }
+        if (_heldElements.Count == 0) return;
+        var needed = new HashSet<MemoryBuffer>(ReferenceEqualityComparer.Instance);
+        foreach (var list in _lists) ListValues.AddBuffers(list, needed);
+        for (int i = _heldElements.Count - 1; i >= 0; i--)
+            if (!needed.Contains(_heldElements[i].Buffer.Buffer)) { _heldElements[i].Owner.Pool.ReturnScratch(_heldElements[i].Buffer); _heldElements.RemoveAt(i); }
     }
 
     private Tensor Copy(Tensor from, Tensor[] states, ReadOnlySpan<Tensor> inputs)

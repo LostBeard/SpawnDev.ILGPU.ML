@@ -228,6 +228,12 @@ internal static class OutputShape
     {
         if (ctx.Outputs[output].Shape.AsSpan().SequenceEqual(shape)) return;
         if (ctx.Outputs[output].Data.Length >= TensorHelpers.ElementCount(shape)) ctx.Outputs[output].Shape = shape;
-        else ctx.Outputs[output] = ctx.Pool.Rent(shape, "_shape_found");
+        else
+        {
+            // the larger buffer takes the name of the output, so that it goes back to the pool when its last reader has run (see SubgraphOutputCopy.CopyOrAdopt)
+            string? name = output < ctx.OutputNames.Length ? ctx.OutputNames[output] : null;
+            bool own = !string.IsNullOrEmpty(name) && ctx.Outputs[output].Name == name && ctx.Pool.ReturnIfOwned(ctx.Outputs[output]);
+            ctx.Outputs[output] = ctx.Pool.Rent(shape, own ? name : "_shape_found");
+        }
     }
 }
