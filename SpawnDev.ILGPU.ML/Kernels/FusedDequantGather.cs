@@ -134,6 +134,22 @@ public class FusedDequantGather : IDisposable
         }
     }
 
+    /// <summary>
+    /// output[i, :] = row ids[i] of a table of a type that has no decoder for one value (<see cref="FusedDequantMatMul.IsIQ"/>), for callers whose ids are whole numbers and rows of the table: the batch decoder,
+    /// which looks the other types up through <see cref="FusedDequantMatMul.DecodeOf"/>.
+    /// </summary>
+    internal void IQRows(ArrayView1D<byte, Stride1D.Dense> table, ArrayView1D<int, Stride1D.Dense> ids, ArrayView1D<float, Stride1D.Dense> output, int count, int rowLength, GGMLType type)
+    {
+        _iqTable ??= _accelerator.Allocate1D(IQTables.Words());
+        int slot = type switch { GGMLType.IQ3_XXS => 0, GGMLType.IQ3_S => 1, GGMLType.IQ4_XS => 2, _ => throw new NotSupportedException($"FusedDequantGather.IQRows: {type}") };
+        _rowsIQ[slot] ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(
+            slot switch { 0 => IQRowsImpl<FusedDequantMatMul.Iq3Xxs>, 1 => IQRowsImpl<FusedDequantMatMul.Iq3S>, _ => IQRowsImpl<FusedDequantMatMul.Iq4Xs> });
+        _rowsIQ[slot]!(count * rowLength, ids, table.Cast<byte, int>(), type == GGMLType.IQ3_S ? _iqTable.View.SubView(IQTables.Grid3XXS.Length, IQTables.Grid3S.Length) : _iqTable.View.SubView(0, IQTables.Grid3XXS.Length), output, rowLength);
+    }
+
+    private readonly Action<Index1D, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>?[] _rowsIQ =
+        new Action<Index1D, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>?[3];
+
     private Action<Index1D, ArrayView1D<int, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<int, Stride1D.Dense>> Load(
@@ -282,6 +298,14 @@ public class FusedDequantGather : IDisposable
         if (row < 0) row += rows;
         if (row < 0 || row >= rows) { output[idx] = 0f; return; }
         var v = T.Quad(w, table, (row * (rowLength >> 8) + (col >> 8)) * T.Bytes(), (col & 255) >> 2); int i = col & 3;
+        output[idx] = i == 0 ? v.A : i == 1 ? v.B : i == 2 ? v.C : v.D;
+    }
+
+    internal static void IQRowsImpl<T>(Index1D idx, ArrayView1D<int, Stride1D.Dense> ids, ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<int, Stride1D.Dense> table, ArrayView1D<float, Stride1D.Dense> output, int rowLength)
+        where T : struct, FusedDequantMatMul.IIQ
+    {
+        int at = idx / rowLength, col = idx % rowLength;
+        var v = T.Quad(w, table, (ids[at] * (rowLength >> 8) + (col >> 8)) * T.Bytes(), (col & 255) >> 2); int i = col & 3;
         output[idx] = i == 0 ? v.A : i == 1 ? v.B : i == 2 ? v.C : v.D;
     }
 

@@ -1045,8 +1045,9 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         if (dev) _gather!(R, _seqIds!.View, seqView, idBuf);
         var hid = Buf(ref _hid, (long)R * C);
         var (embW, embT) = _mats["token_embd.weight"];
-        int code = FusedDequantMatMul.TypeCode(embT);
-        _embed!((int)((long)R * C), idBuf, embW.View.Cast<byte, int>(), hid, C, code, FusedDequantMatMul.RowBytesOf(code, C)); Prof("embed");
+        if (FusedDequantMatMul.IsIQ(embT)) (_tableRows ??= new FusedDequantGather(_acc)).IQRows(embW.View, idBuf, hid, R, C, embT);      // these have no decoder for one value
+        else { int code = FusedDequantMatMul.TypeCode(embT); _embed!((int)((long)R * C), idBuf, embW.View.Cast<byte, int>(), hid, C, code, FusedDequantMatMul.RowBytesOf(code, C)); }
+        Prof("embed");
         var hid2 = Buf(ref _hid2, (long)R * C);
         int Q = QDim, rope = _normRope ? 2 : 0;                               // rotary style, passed in bit 1 of the rotary kernels' mode
         var hn = Buf(ref _hn, (long)R * C); var q = Buf(ref _q, (long)R * Q); var k = Buf(ref _k, (long)R * kvC); var v = Buf(ref _v, (long)R * kvC);
@@ -1934,6 +1935,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     private Action<Index1D, FV, FV, FV, IV, int, int, int, int, int>? _attCombine;
     private Action<KernelConfig, FV, FV, FV, IV, int, int, int, int>? _attCombineGroup;
     private Action<Index1D, IV, ArrayView1D<int, Stride1D.Dense>, FV, int, int, int>? _embed;
+    private FusedDequantGather? _tableRows;
     private Action<Index1D, FV, FV, IV, int, int, int>? _chunkMax;
     private Action<KernelConfig, FV, FV, IV, int, int>? _chunkMaxGroup;
     private Action<KernelConfig, FV, FV, IV, FV, IV, int, int, int, float>? _selectGroup;
@@ -3436,6 +3438,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         _capStream = null;
         _mm.Dispose();
         _mmV?.Dispose();
+        _tableRows?.Dispose();
         _norm.Dispose();
         _stream.Dispose();
     }
