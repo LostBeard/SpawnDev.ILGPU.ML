@@ -1,0 +1,11 @@
+--- a/SpawnDev.ILGPU.ML/Kernels/FusedDequantMatMul.cs
++++ b/SpawnDev.ILGPU.ML/Kernels/FusedDequantMatMul.cs
+@@ -3953,7 +3953,7 @@
+         int m0 = (g / tilesN) * rows, n0 = (g % tilesN) * columns;
+         var As = SharedMemory.Allocate<float>(TgK * TgM);           // [k][m]
+         var Ws = SharedMemory.Allocate<float>(TgK * TgN * 2);       // [k][n]
+-        int tm = (t / across) * 4, tn = (t % across) * 4;
++        int tm = (t / 16) * 4, tn = (t % 16) * 4;
+         int rowBytes = RowBytesOf(code, K);
+         float c00 = 0f, c01 = 0f, c02 = 0f, c03 = 0f, c10 = 0f, c11 = 0f, c12 = 0f, c13 = 0f;
+         float c20 = 0f, c21 = 0f, c22 = 0f, c23 = 0f, c30 = 0f, c31 = 0f, c32 = 0f, c33 = 0f;

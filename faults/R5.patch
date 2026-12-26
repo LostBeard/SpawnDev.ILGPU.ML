@@ -1,0 +1,11 @@
+--- a/SpawnDev.ILGPU.ML/Kernels/FusedDequantMatMul.cs
++++ b/SpawnDev.ILGPU.ML/Kernels/FusedDequantMatMul.cs
+@@ -3933,7 +3933,7 @@
+     internal static int TileRows(int M) => M <= 32 ? 32 : 64;
+     private const int TileOutputs = TgM * TgN;        // of 256 threads with 4 x 4 each
+     private bool Tiles(int K) => EnableTiledGemm && _accelerator.AcceleratorType != AcceleratorType.WebGL && _accelerator.MaxGroupSize.X >= TgThreads && K % TgK == 0;
+-    private static KernelConfig TileGroups(int M, int N) { int rows = TileRows(M), columns = TileOutputs / rows; return new KernelConfig((M + rows - 1) / rows * ((N + columns - 1) / columns), TgThreads); }
++    private static KernelConfig TileGroups(int M, int N) { int rows = TileRows(M), columns = TileOutputs / rows; return new KernelConfig((M + rows - 1) / rows * Math.Max(1, N / columns), TgThreads); }
+     private void ForwardTiled(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<int, Stride1D.Dense> weights, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, int code)
+     {
+         _tiledGemm ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(TiledGemmImpl);

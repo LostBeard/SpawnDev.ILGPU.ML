@@ -1,0 +1,11 @@
+--- a/SpawnDev.ILGPU.ML/Kernels/FusedDequantMatMul.cs
++++ b/SpawnDev.ILGPU.ML/Kernels/FusedDequantMatMul.cs
+@@ -3967,7 +3967,7 @@
+             for (int e = t; e < columns * TgK; e += TgThreads)
+             {
+                 int c = e / TgK, kk = e % TgK, n = n0 + c;
+-                Ws[kk * columns + c] = n < N ? DecodeOf(code, w, n * rowBytes, k0 + kk) : 0f;
++                Ws[kk * TgN + c] = n < N ? DecodeOf(code, w, n * rowBytes, k0 + kk) : 0f;
+             }
+             Group.Barrier();
+             for (int kk = 0; kk < TgK; kk++)

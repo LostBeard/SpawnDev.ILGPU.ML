@@ -1,0 +1,28 @@
+{
+ "past1": {
+  "faults": [
+   "R1",
+   "R2",
+   "R3"
+  ],
+  "lane": "CPUTests",
+  "filter": "FusedDequantMatMul_RowGroups_,GGUFSplit_PartNames"
+ },
+ "past2": {
+  "faults": [
+   "R4",
+   "R5",
+   "R6",
+   "R7"
+  ],
+  "lane": "OpenCLTests",
+  "filter": "FusedDequantMatMul_RowGroups_,TiledGemm_AllTypes"
+ },
+ "past3": {
+  "faults": [
+   "R8"
+  ],
+  "lane": "OpenCLTests",
+  "filter": "PackedWeights_EveryForm"
+ }
+}

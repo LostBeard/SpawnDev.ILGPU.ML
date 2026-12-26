@@ -1,0 +1,11 @@
+--- a/SpawnDev.ILGPU.ML/Kernels/FusedDequantMatMul.cs
++++ b/SpawnDev.ILGPU.ML/Kernels/FusedDequantMatMul.cs
+@@ -2788,7 +2788,7 @@
+     /// Not measured on a chip of AMD.
+     /// </summary>
+     internal static int RowGroupsOn(Accelerator accelerator) => accelerator is global::ILGPU.Runtime.OpenCL.CLAccelerator card
+-        ? card.Vendor switch { global::ILGPU.Runtime.OpenCL.CLDeviceVendor.Intel => RB_TILE - 1, global::ILGPU.Runtime.OpenCL.CLDeviceVendor.Nvidia => 0, _ => 2 * RowsMax } : 20;
++        ? card.Vendor switch { global::ILGPU.Runtime.OpenCL.CLDeviceVendor.Intel => 2 * RowsMax, global::ILGPU.Runtime.OpenCL.CLDeviceVendor.Nvidia => 0, _ => 2 * RowsMax } : 20;
+     /// <summary>The most rows <see cref="ForwardRows"/> takes.</summary>
+     public const int RowsMax = 8;
+     private readonly Dictionary<(int M, int K, int N, int T), MemoryBuffer1D<int, Stride1D.Dense>> _rowsParams = new();

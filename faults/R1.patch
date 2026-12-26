@@ -1,0 +1,11 @@
+--- a/SpawnDev.ILGPU.ML/Kernels/FusedDequantMatMul.cs
++++ b/SpawnDev.ILGPU.ML/Kernels/FusedDequantMatMul.cs
+@@ -1224,7 +1224,7 @@
+             for (int first = 0; first < M; first += RowsMax)
+             {
+                 int rows = Math.Min(RowsMax, M - first);
+-                ForwardRows(input.SubView((long)first * K, (long)rows * K), weightQuant, output.SubView((long)first * N, (long)rows * N), rows, K, N, type);
++                ForwardRows(input.SubView(0, (long)rows * K), weightQuant, output.SubView((long)first * N, (long)rows * N), rows, K, N, type);
+             }
+             LastGemmKernel = "row-groups";
+             return;

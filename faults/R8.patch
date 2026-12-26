@@ -1,0 +1,11 @@
+--- a/SpawnDev.ILGPU.ML/Kernels/FusedDequantMatMul.Blocks.cs
++++ b/SpawnDev.ILGPU.ML/Kernels/FusedDequantMatMul.Blocks.cs
+@@ -136,7 +136,7 @@
+     private static void BlockTiledImpl(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<float, Stride1D.Dense> output, BlockLayout s, int M, int K, int N)
+     {
+         int rows = TileRows(M), columns = TileOutputs / rows, across = columns / 4;
+-        int g = Grid.IdxX, t = Group.IdxX, tilesN = (N + columns - 1) / columns, m0 = g / tilesN * rows, n0 = g % tilesN * columns, tm = t / across * 4, tn = t % across * 4;
++        int g = Grid.IdxX, t = Group.IdxX, tilesN = (N + columns - 1) / columns, m0 = g / tilesN * rows, n0 = g % tilesN * columns, tm = t / 16 * 4, tn = t % 16 * 4;
+         var inputs = SharedMemory.Allocate<float>(TgK * TgM); var weights = SharedMemory.Allocate<float>(TgK * TgN * 2);     // [k][m], [k][n]
+         float c00 = 0f, c01 = 0f, c02 = 0f, c03 = 0f, c10 = 0f, c11 = 0f, c12 = 0f, c13 = 0f, c20 = 0f, c21 = 0f, c22 = 0f, c23 = 0f, c30 = 0f, c31 = 0f, c32 = 0f, c33 = 0f;
+         for (int k0 = 0; k0 < K; k0 += TgK)

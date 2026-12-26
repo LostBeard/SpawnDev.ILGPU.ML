@@ -1,0 +1,35 @@
+name: Do the TFLite tests see their faults (temporary)
+
+on:
+  push:
+    branches: [tuvok/faults2]
+
+permissions:
+  contents: read
+
+jobs:
+  fault:
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [past1, past2, past3]
+    name: ${{ matrix.group }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    defaults: { run: { shell: bash } }
+    steps:
+    - uses: actions/checkout@v5
+    - uses: actions/setup-dotnet@v5
+      with: { dotnet-version: 10.0.x }
+    - run: echo '{"sdk":{"version":"10.0.100","rollForward":"latestFeature"}}' > global.json
+    - name: OpenCL driver
+      run: |
+        curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB | gpg --dearmor | sudo tee /usr/share/keyrings/oneapi.gpg > /dev/null
+        echo "deb [signed-by=/usr/share/keyrings/oneapi.gpg] https://apt.repos.intel.com/oneapi all main" | sudo tee /etc/apt/sources.list.d/oneAPI.list > /dev/null
+        sudo apt-get update -q > /dev/null; sudo apt-get install -y -q intel-oneapi-runtime-opencl ocl-icd-opencl-dev clinfo > /dev/null; clinfo | grep "Device Name" | head -1
+    - run: dotnet build SpawnDev.ILGPU.ML.Demo -c Release --nologo -v q -clp:ErrorsOnly
+    - name: One fault after the other
+      run: python3 faults/run.py ${{ matrix.group }}
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with: { name: "faults-${{ matrix.group }}", path: faults/out }
