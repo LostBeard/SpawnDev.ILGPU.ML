@@ -4,7 +4,8 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 ## Unreleased
 
-Needs SpawnDev.ILGPU 5.4.97 (recorded WebGPU steps that stop on the device and go on, `WebGPUStoppablePlan`; local arrays of more than 32 elements since 5.4.96).
+Needs SpawnDev.ILGPU 5.4.99 (math functions, sorts and scans on WebGPU faster and more exact, a second model in the same page loads after `CompilerCachePolicy` released the first one's caches, no more compiler crashes on Intel's OpenCL; recorded WebGPU steps that stop on the device
+and go on since 5.4.97).
 
 **PyTorch checkpoints**
 
