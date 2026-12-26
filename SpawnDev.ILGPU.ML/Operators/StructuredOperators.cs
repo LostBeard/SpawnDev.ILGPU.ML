@@ -780,7 +780,8 @@ public class ConvOperator(OperatorRegistry reg) : IOnnxOperator, IPrecisionAware
         {
             // Cached zero-bias buffer per outC, owned by the OperatorRegistry.
             // Was: AllocatePermanent on every call — leaked one buffer per biasless-Conv invocation.
-            bias = reg.GetOrCreateZeroBias(outC);
+            // One filter a channel with the weights as [1, height, width, channels]: outC is 1 there, and the kernel reads a bias for every channel.
+            bias = reg.GetOrCreateZeroBias(Math.Max(outC, group));
         }
 
         // (Debug diagnostics removed)
@@ -1439,6 +1440,33 @@ public class SliceOperator(OperatorRegistry reg) : IOnnxOperator
         var r = new int[a.Length];
         for (int i = 0; i < a.Length; i++) { float v = a[i]; r[i] = v < int.MinValue ? int.MinValue : v > int.MaxValue ? int.MaxValue : (int)v; }
         return r;
+    }
+
+    /// <summary>
+    /// A slice of values that are known on the host: the values and the shape. Any number of axes, forwards and backwards; the ends that mean "to the end" and "past the front" (INT64_MAX, INT64_MIN) in any form that keeps their size.
+    /// Null: the arguments do not fit the shape, and the node is left to the operator. The optimizer, the compiler and the executor all ask here: they had a rule each, one read several axes as the first alone, one walked forwards
+    /// whatever the step.
+    /// </summary>
+    internal static (T[] Values, int[] Shape)? OfList<T>(T[] data, int[] shape, long[] starts, long[] ends, long[]? axes, long[]? steps)
+    {
+        int rank = shape.Length, given = starts.Length; long total = 1; foreach (int d in shape) total *= d;
+        if (total != data.Length || given == 0 || ends.Length != given || axes != null && axes.Length != given || steps != null && steps.Length != given) return null;
+        var first = new long[rank]; var step = new long[rank]; var count = (int[])shape.Clone(); System.Array.Fill(step, 1);
+        for (int i = 0; i < given; i++)
+        {
+            long axis = axes?[i] ?? i, by = steps?[i] ?? 1; if (axis < 0) axis += rank; if (axis < 0 || axis >= rank || by == 0) return null;
+            long side = shape[axis], from = starts[i] < 0 ? starts[i] + side : starts[i], to = ends[i] < 0 ? ends[i] + side : ends[i];
+            if (side == 0) continue;
+            from = Math.Clamp(from, 0, by > 0 ? side : side - 1); to = Math.Clamp(to, by > 0 ? 0 : -1, by > 0 ? side : side - 1);
+            first[axis] = from; step[axis] = by; count[axis] = (int)Math.Max(0, by > 0 ? (to - from + by - 1) / by : (from - to - by - 1) / -by);
+        }
+        long size = 1; foreach (int d in count) size *= d; var values = new T[size]; var at = new int[rank];
+        for (long k = 0; k < size; k++)
+        {
+            long place = 0; for (int d = 0; d < rank; d++) place = place * shape[d] + first[d] + at[d] * step[d];
+            values[k] = data[place]; for (int d = rank - 1; d >= 0 && ++at[d] == count[d]; d--) at[d] = 0;
+        }
+        return (values, count);
     }
 
     /// <summary>DIAGNOSTIC: GPU Slices that took the per-run copy fallback (<c>SliceGPU</c>: one dispatch per contiguous run,

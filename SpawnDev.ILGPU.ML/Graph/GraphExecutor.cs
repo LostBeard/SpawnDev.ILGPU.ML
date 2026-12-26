@@ -3017,6 +3017,20 @@ public class GraphExecutor : IDisposable
             if (halfTensors.TryGetValue(name!, out var h)) return h.Shape;
             return null;
         }
+        // Flat lists pair up element by element only where their shapes are the same, but for 1s in front, or where one is a single value: [n, 1] with [1, n] makes a table of n x n, and a causal mask is made like that.
+        bool PairUp(params string[] names)
+        {
+            int[]? first = null;
+            foreach (var name in names)
+            {
+                var v = Vals(name); if (v == null) return false; if (v.Length == 1) continue;
+                // a value without a tensor was elided, which only flat lists are
+                var s = ShapeOf(name); if (s == null || TensorHelpers.ElementCount(s) != v.Length) s = new[] { v.Length };
+                int from = 0; while (from < s.Length - 1 && s[from] == 1) from++;
+                if (first == null) first = s[from..]; else if (!first.AsSpan().SequenceEqual(s.AsSpan(from))) return false;
+            }
+            return true;
+        }
         long[]? AttrLongArray(string key)
         {
             if (node.Attributes == null || !node.Attributes.TryGetValue(key, out var o) || o == null) return null;
@@ -3122,54 +3136,14 @@ public class GraphExecutor : IDisposable
                 if (data == null || starts == null || ends == null || starts.Length < 1 || ends.Length < 1) return false;
                 var axesV = Vals(ins.Length > 3 ? ins[3] : null);
                 var stepsV = Vals(ins.Length > 4 ? ins[4] : null);
-                if ((axesV != null && axesV.Length > 0 && (long)axesV[0] != 0)) return false;
-                long sliceStep = stepsV != null && stepsV.Length > 0 ? (long)stepsV[0] : 1;
-                if (sliceStep == 0) return false;
-                // SATURATE float->int (NOT a plain (int) cast): the ONNX "to the end" sentinel is INT64_MAX
-                // (9223372036854775807), stored here as a float ≈9.223372E+18. A plain (int)9.2e18f OVERFLOWS
-                // to int.MinValue → after `en += data.Length` + clamp it collapses the slice to EMPTY. This is
-                // THE CLIP text_model Range keystone: Slice([77,77], starts=[-1], ends=[9.2e18], axes=[0]) must
-                // yield the last element [77], but the overflow produced [] → Squeeze→Cast→Range(limit=EMPTY)
-                // threw under elide. Mirrors the compiler-resolved Slice path (SatFloatToInt, line ~1275) + the
-                // SliceOperator. Verified: SatFloatToInt(9.2e18f)=int.MaxValue → en=clamp(MaxValue,0,2)=2 → [77].
-                // Axis 0 is a ROW when the value is not a flat vector, so the unit of movement is a row.
-                // Reversing a [2,2] row-wise gives [row1, row0]; reversing the flat list would give the
-                // elements backwards, which is a different tensor. Torch's pad-list export does exactly
-                // this reversal, so getting it wrong silently mis-orders the pad amounts.
-                int rowSize = 1, dim0 = data.Length;
-                var sliceShape = ShapeOf(ins.Length > 0 ? ins[0] : null);
-                if (sliceShape != null && sliceShape.Length > 1)
-                {
-                    for (int d = 1; d < sliceShape.Length; d++) rowSize *= sliceShape[d];
-                    if (rowSize <= 0 || data.Length % rowSize != 0) return false;
-                    dim0 = data.Length / rowSize;
-                }
-
-                long st = SatFloatToInt(starts[0]), en = SatFloatToInt(ends[0]);
-                if (st < 0) st += dim0;
-                if (en < 0) en += dim0;
-
-                var picked = new System.Collections.Generic.List<int>();
-                if (sliceStep > 0)
-                {
-                    st = System.Math.Clamp(st, 0, dim0);
-                    en = System.Math.Clamp(en, 0, dim0);
-                    for (long i = st; i < en; i += sliceStep) picked.Add((int)i);
-                }
-                else
-                {
-                    // A negative step ends one BEFORE index 0 when it runs off the front, which is what the
-                    // INT64_MIN sentinel encodes. Clamping the end up to 0 like the forward case would drop
-                    // the first row.
-                    st = System.Math.Clamp(st, 0, dim0 - 1);
-                    en = System.Math.Clamp(en, -1, dim0 - 1);
-                    for (long i = st; i > en; i += sliceStep) picked.Add((int)i);
-                }
-
-                var outv = new float[picked.Count * rowSize];
-                for (int r = 0; r < picked.Count; r++)
-                    System.Array.Copy(data, picked[r] * rowSize, outv, r * rowSize, rowSize);
-                result = outv; return true;
+                if (axesV == null && ins.Length > 3 && !string.IsNullOrEmpty(ins[3]) || stepsV == null && ins.Length > 4 && !string.IsNullOrEmpty(ins[4])) return false;   // given, and not known here
+                // SATURATE float->int (NOT a plain (int) cast): the ONNX "to the end" sentinel is INT64_MAX, stored here as a float of about 9.223372E+18. A plain (int)9.2e18f OVERFLOWS to int.MinValue, and the slice comes out
+                // EMPTY: CLIP's text_model, Slice([77,77], starts=[-1], ends=[9.2e18]), must yield the last element [77], and Range(limit=EMPTY) threw.
+                long[] Whole(float[] of) => System.Array.ConvertAll(of, x => (long)SatFloatToInt(x));
+                // the unit of movement along axis 0 of a table is a row; without a shape only a flat list can be cut
+                var cutShape = ShapeOf(ins.Length > 0 ? ins[0] : null) is { Length: > 0 } known ? known : new[] { data.Length };
+                if (Operators.SliceOperator.OfList(data, cutShape, Whole(starts), Whole(ends), axesV == null ? null : Whole(axesV), stepsV == null ? null : Whole(stepsV)) is not { } cut) return false;
+                result = cut.Values; return true;
             }
             case "Mul": case "Add": case "Sub": case "Div":
             {
@@ -3177,7 +3151,7 @@ public class GraphExecutor : IDisposable
                 var b = Vals(ins.Length > 1 ? ins[1] : null);
                 if (a == null || b == null) return false;
                 int len = System.Math.Max(a.Length, b.Length);
-                if ((a.Length != len && a.Length != 1) || (b.Length != len && b.Length != 1)) return false;
+                if (!PairUp(ins[0], ins[1])) return false;
                 // ONNX Div on INTEGER dtypes truncates toward zero (C-style), matching the GPU DivOperator's
                 // AllInputsAreInteger -> TruncateInPlace (ElementWiseOperators.cs). Without it the interpreter
                 // returns 887/48=18.479 instead of 18, breaking MoveNet's argmax->coord decode (TF floordiv_1)
@@ -3208,7 +3182,7 @@ public class GraphExecutor : IDisposable
                 var y = Vals(ins.Length > 2 ? ins[2] : null);
                 if (cond == null || x == null || y == null) return false;
                 int len = System.Math.Max(cond.Length, System.Math.Max(x.Length, y.Length));
-                if ((cond.Length != len && cond.Length != 1) || (x.Length != len && x.Length != 1) || (y.Length != len && y.Length != 1)) return false;
+                if (!PairUp(ins[0], ins[1], ins[2])) return false;
                 var outv = new float[len];
                 for (int i = 0; i < len; i++)
                     outv[i] = (cond[cond.Length == 1 ? 0 : i] != 0f) ? x[x.Length == 1 ? 0 : i] : y[y.Length == 1 ? 0 : i];
@@ -3220,7 +3194,7 @@ public class GraphExecutor : IDisposable
                 var b = Vals(ins.Length > 1 ? ins[1] : null);
                 if (a == null || b == null) return false;
                 int len = System.Math.Max(a.Length, b.Length);
-                if ((a.Length != len && a.Length != 1) || (b.Length != len && b.Length != 1)) return false;
+                if (!PairUp(ins[0], ins[1])) return false;
                 var outv = new float[len];
                 for (int i = 0; i < len; i++)
                 {
@@ -3355,11 +3329,12 @@ public class GraphExecutor : IDisposable
             }
             case "Mod": case "Min": case "Max":
             {
+                if (ins.Length > 2) return false;      // Min and Max take any number of values
                 var a = Vals(ins.Length > 0 ? ins[0] : null);
                 var b = Vals(ins.Length > 1 ? ins[1] : null);
                 if (a == null || b == null) return false;
                 int len = System.Math.Max(a.Length, b.Length);
-                if ((a.Length != len && a.Length != 1) || (b.Length != len && b.Length != 1)) return false;
+                if (!PairUp(ins[0], ins[1])) return false;
                 var outv = new float[len];
                 for (int i = 0; i < len; i++)
                 {
@@ -6136,8 +6111,9 @@ public class GraphExecutor : IDisposable
         var folded = graph.OptimizerFoldedInitializers;
         if (folded == null || folded.Count == 0) return weights;
         Dictionary<string, Tensor>? merged = null;
-        foreach (var node in graph.Nodes)
-            foreach (var name in node.RefInputNames)
+        // the graph's outputs too: a result that follows from constants alone is folded into one, and no node may read it
+        foreach (var (names, reader) in graph.Nodes.Select(n => (n.RefInputNames, n.OpType)).Append((graph.OutputNames, "the graph's outputs")))
+            foreach (var name in names)
             {
                 if (string.IsNullOrEmpty(name) || weights.ContainsKey(name) || (merged != null && merged.ContainsKey(name))) continue;
                 if (!folded.TryGetValue(name, out var f)) continue;
@@ -6145,7 +6121,7 @@ public class GraphExecutor : IDisposable
                 foreach (var d in f.Shape) count *= d;
                 if (count != f.Values.Length)
                     throw new InvalidOperationException($"Optimizer-folded constant '{name}' has {f.Values.Length} values but shape " +
-                        $"[{string.Join(",", f.Shape)}] (consumed by {node.OpType}) - the fold that produced it is wrong.");
+                        $"[{string.Join(",", f.Shape)}] (consumed by {reader}) - the fold that produced it is wrong.");
                 var buf = accelerator.Allocate1D<float>(Math.Max(1, f.Values.Length));
                 if (f.Values.Length > 0) buf.View.SubView(0, f.Values.Length).CopyFromCPU(f.Values);
                 (owned ??= new()).Add(buf);

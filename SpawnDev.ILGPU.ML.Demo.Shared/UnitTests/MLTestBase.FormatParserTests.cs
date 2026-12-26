@@ -339,10 +339,11 @@ public abstract partial class MLTestBase
     public async Task TFGraphDef_Detection_WorksCorrectly() => await RunTest(async accelerator =>
     {
         // Valid: starts with 0x0A (field 1, wire type 2 = node)
-        if (!TensorFlow.TFGraphDefParser.IsGraphDef(new byte[] { 0x0A, 0x05, 0x00, 0x00, 0x00 }))
-            throw new Exception("Failed to detect valid GraphDef");
-        if (TensorFlow.TFGraphDefParser.IsGraphDef(new byte[] { 0x47, 0x47 }))
-            throw new Exception("False positive on non-GraphDef");
+        // a node "a" with the operator NoOp; the same without an operator; bytes that are no node, as other protobuf files begin
+        if (!TensorFlow.TFGraphDefParser.IsGraphDef("\n\u0009\n\u0001a\u0012\u0004NoOp"u8.ToArray())) throw new Exception("a graph is not recognised");
+        foreach (var other in new[] { "\n\u0003\n\u0001a"u8.ToArray(), new byte[] { 0x0A, 0x05, 0x00, 0x00, 0x00 }, new byte[] { 0x47, 0x47 }, Array.Empty<byte>() })
+            if (TensorFlow.TFGraphDefParser.IsGraphDef(other)) throw new Exception($"{Convert.ToHexString(other)} is taken for a graph");
+
         Console.WriteLine("[TFGraphDef] Detection — PASS");
         await Task.CompletedTask;
     });

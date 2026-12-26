@@ -814,7 +814,10 @@ public partial class InferenceSession : IDisposable, IDeviceSized
             ModelFormat.SafeTensors => CreateFromSafeTensors(accelerator, modelBytes, onProgress),
             ModelFormat.PyTorch => CreateFromPyTorch(accelerator, modelBytes, onProgress),
             ModelFormat.CoreML => CreateFromCoreML(accelerator, modelBytes, onProgress),
-            ModelFormat.TFGraphDef => CreateFromTFGraphDef(accelerator, modelBytes, onProgress),
+            ModelFormat.TFGraphDef => CreateFromTFGraphDef(accelerator, modelBytes, onProgress, inputShapes == null ? null : new TensorFlow.TFGraphDefOptions { Inputs = inputShapes }),
+            ModelFormat.TFSavedModel => CreateFromSavedModelAsync(accelerator, (path, _) => path == TensorFlow.TFSavedModel.FileName ? Task.FromResult<Stream>(new MemoryStream(modelBytes, false))
+                : throw new NotSupportedException($"This saved_model.pb of TensorFlow keeps its weights in files beside it ('{path}' is the next one). Use InferenceSession.CreateFromSavedModelAsync, which opens them"), onProgress,
+                new TensorFlow.TFSavedModelOptions { InputShapes = inputShapes }).GetAwaiter().GetResult(),
             _ => throw new NotSupportedException($"Unknown model format '{format}'. Supported: ONNX, TFLite, GGUF, SafeTensors, PyTorch, CoreML, TFGraphDef.")
         };
     }
@@ -902,7 +905,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
             ModelFormat.TFLite => await CreateFromTFLiteStreamAsync(accelerator, stream, onProgress, ct).ConfigureAwait(false),
 
             ModelFormat.SafeTensors or ModelFormat.PyTorch
-                or ModelFormat.CoreML or ModelFormat.TFGraphDef
+                or ModelFormat.CoreML or ModelFormat.TFGraphDef or ModelFormat.TFSavedModel
                 => await CreateFromFileAfterDrainAsync(
                     accelerator, stream, format, onProgress, inputShapes, enableOptimization, ct)
                     .ConfigureAwait(false),
@@ -1037,6 +1040,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 
         // ONNX: starts with protobuf varint field tag (typically 0x08 for field 1, varint type)
         // More reliable: check for the "onnx" or "pytorch" producer string within first 64 bytes.
+        if (TensorFlow.TFSavedModel.StartsLike(data)) return ModelFormat.TFSavedModel;
         // Bound is data.Length - 3 (not - 4): the last valid 4-byte window [i..i+3] starts at
         // data.Length - 4, so the loop must allow i == data.Length - 4 (i.e. i < data.Length - 3).
         // The old "- 4" bound skipped that final window, so an "onnx" string sitting exactly at
@@ -1086,23 +1090,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
             if (CoreML.CoreMLParser.IsCoreML(data))
                 return ModelFormat.CoreML;
 
-            // TFGraphDef starts with field 1 (node) = 0x0A, and the "onnx"/"pytorch" checks above
-            // already returned ONNX if those strings were present. If we reach here with 0x0A and
-            // TFGraphDefParser validates it, it's likely a frozen TF graph.
-            if (data[0] == 0x0A && TensorFlow.TFGraphDefParser.IsGraphDef(data))
-            {
-                // Additional heuristic: try parsing the first node — if it has a valid TF op name, it's TFGraphDef
-                try
-                {
-                    var testGraph = TensorFlow.TFGraphDefParser.Parse(data);
-                    if (testGraph.Nodes.Count > 0 && testGraph.Nodes.Any(n =>
-                        n.Op == "Placeholder" || n.Op == "Const" || n.Op == "Conv2D" ||
-                        n.Op == "MatMul" || n.Op == "Relu" || n.Op == "BiasAdd" ||
-                        n.Op == "FusedBatchNorm" || n.Op == "Add" || n.Op == "AddV2"))
-                        return ModelFormat.TFGraphDef;
-                }
-                catch { /* Not a valid TFGraphDef — fall through to ONNX */ }
-            }
+            // a TensorFlow graph starts with a node, which has a name and an operator
+            if (TensorFlow.TFGraphDefParser.StartsWithNode(data)) return ModelFormat.TFGraphDef;
             return ModelFormat.ONNX;
         }
 
@@ -2289,8 +2278,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         onProgress?.Invoke("parse", 0);
         var (graph, cpuWeightsAll) = TFLite.TFLiteLoader.LoadModel(tfliteBytes);
         onProgress?.Invoke("parse", 100);
-        var build = BuildTFLiteAsync(accelerator, graph, cpuWeightsAll, null, onProgress);
-        return build.IsCompleted ? build.GetAwaiter().GetResult() : throw new InvalidOperationException("a TFLite build without a stream does not wait");
+        return BuildTensorFlow(accelerator, graph, cpuWeightsAll, onProgress);
     }
 
     /// <summary>
@@ -2304,7 +2292,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         onProgress?.Invoke("parse", 0);
         var (graph, weights, deferred, model) = await TFLite.TFLiteLoader.LoadFromStreamAsync(stream, ct).ConfigureAwait(false);
         onProgress?.Invoke("parse", 100);
-        return await BuildTFLiteAsync(accelerator, graph, weights, async (pool, gpuWeights) =>
+        return await BuildTensorFlowAsync(accelerator, graph, weights, async (pool, gpuWeights) =>
         {
             int done = 0;
             foreach (var (name, tensor) in deferred)
@@ -2321,8 +2309,13 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         }, onProgress).ConfigureAwait(false);
     }
 
-    /// <summary>Both TFLite loaders' second half. Without <paramref name="uploadRest"/> it completes synchronously.</summary>
-    private static async Task<InferenceSession> BuildTFLiteAsync(Accelerator accelerator, ModelGraph graph, Dictionary<string, float[]> cpuWeightsAll,
+    private static InferenceSession BuildTensorFlow(Accelerator accelerator, ModelGraph graph, Dictionary<string, float[]> weights, Action<string, int>? onProgress)
+    {
+        var build = BuildTensorFlowAsync(accelerator, graph, weights, null, onProgress); return build.IsCompleted ? build.GetAwaiter().GetResult() : throw new InvalidOperationException("a build without a stream does not wait");
+    }
+
+    /// <summary>The second half of the loaders of TensorFlow's files, those of TensorFlow Lite included. Without <paramref name="uploadRest"/> it completes synchronously.</summary>
+    private static async Task<InferenceSession> BuildTensorFlowAsync(Accelerator accelerator, ModelGraph graph, Dictionary<string, float[]> cpuWeightsAll,
         Func<BufferPool, Dictionary<string, Tensor>, Task>? uploadRest, Action<string, int>? onProgress)
     {
         // Extract small constant values for shape inference
@@ -2370,7 +2363,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         loaded = gpuWeights.Count;
         onProgress?.Invoke("upload", 100);
 
-        if (VerboseLogging) Console.WriteLine($"[InferenceSession] TFLite: {graph.Name}, {compiled.Nodes.Length} nodes, {loaded} weights uploaded");
+        if (VerboseLogging) Console.WriteLine($"[InferenceSession] TensorFlow: {graph.Name}, {compiled.Nodes.Length} nodes, {loaded} weights uploaded");
 
         var executor = new GraphExecutor(accelerator, compiled, gpuWeights, constantFloatValues, registry: registry);
         onProgress?.Invoke("ready", 100);
@@ -3279,41 +3272,57 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     // ═══════════════════════════════════════════════════════════
 
     /// <summary>
-    /// Create from a TensorFlow frozen graph (.pb).
-    /// Parses the GraphDef protobuf, maps TF ops to ONNX equivalents,
-    /// extracts Const weights, and builds an executable graph.
+    /// Create from a TensorFlow graph with its weights in it (a frozen <c>.pb</c>).
     /// </summary>
+    /// <param name="options">The shapes of inputs that the file does not say, and which values are inputs and outputs.</param>
     public static InferenceSession CreateFromTFGraphDef(
         Accelerator accelerator, byte[] graphDefBytes,
-        Action<string, int>? onProgress = null)
+        Action<string, int>? onProgress = null, TensorFlow.TFGraphDefOptions? options = null)
     {
         onProgress?.Invoke("parse", 0);
-        var tfGraph = TensorFlow.TFGraphDefParser.Parse(graphDefBytes);
-
-        onProgress?.Invoke("compile", 0);
-        var registry = new Operators.OperatorRegistry(accelerator);
-        var (graph, constants) = TensorFlow.TFGraphDefGraphBuilder.BuildGraph(tfGraph);
-
-        var compiler = new Graph.GraphCompiler(registry);
-        var compiled = compiler.Compile(graph);
-        var pool = new Tensors.BufferPool(accelerator);
-        var weights = new Dictionary<string, Tensors.Tensor>();
-
-        // Upload constant tensors (weights/biases from Const nodes)
-        onProgress?.Invoke("upload", 0);
-        int uploaded = 0;
-        foreach (var (name, data) in constants)
-        {
-            var shape = graph.Initializers.TryGetValue(name, out var s) ? s : new[] { data.Length };
-            weights[name] = pool.AllocatePermanent(data, shape, name);
-            uploaded++;
-            onProgress?.Invoke("upload", (int)(100.0 * uploaded / constants.Count));
-        }
-
-        var executor = new Graph.GraphExecutor(accelerator, compiled, weights, new Dictionary<string, float[]>(), registry: registry);
-        onProgress?.Invoke("ready", 100);
-        return new InferenceSession(accelerator, registry, compiled, executor, pool, weights) { ModelName = graph.Name };
+        var (graph, constants) = TensorFlow.TFGraphDefGraphBuilder.BuildGraph(TensorFlow.TFGraphDefParser.Parse(graphDefBytes), options);
+        onProgress?.Invoke("parse", 100);
+        return BuildTensorFlow(accelerator, graph, constants, onProgress);
     }
+
+    /// <summary>
+    /// Create from a TensorFlow SavedModel, the folder that <c>tf.saved_model.save</c> and Keras' <c>model.export</c> write. The inputs and outputs have the names of the signature. The weights that need no change go from the files to
+    /// the device one by one; the files are closed after the load.
+    /// </summary>
+    /// <param name="open">Opens a file of the folder by its path in it, <c>saved_model.pb</c> or <c>variables/variables.index</c>. A stream that cannot seek is read as a whole.</param>
+    /// <param name="options">The signature, where the model has several without a <c>serving_default</c>, and shapes the file does not say.</param>
+    public static async Task<InferenceSession> CreateFromSavedModelAsync(Accelerator accelerator, Func<string, CancellationToken, Task<Stream>> open,
+        Action<string, int>? onProgress = null, TensorFlow.TFSavedModelOptions? options = null, CancellationToken ct = default)
+    {
+        _ = ShaderCacheStore.WarmOnceAsync(accelerator);
+        onProgress?.Invoke("parse", 0); options ??= new TensorFlow.TFSavedModelOptions(); await using var files = new TensorFlow.TFSavedModelFiles(open, ct);
+        var (of, signature) = TensorFlow.TFSavedModel.Parse(await files.ReadWhole(TensorFlow.TFSavedModel.FileName).ConfigureAwait(false)).Choose(options);
+        var (file, graphOptions) = await TensorFlow.TFSavedModel.Prepare(of, signature, options, files.Checkpoint).ConfigureAwait(false);
+        var (graph, constants, later) = await TensorFlow.TFSavedModel.Convert(file, graphOptions, files.Load).ConfigureAwait(false);
+        onProgress?.Invoke("parse", 100);
+        return await BuildTensorFlowAsync(accelerator, graph, constants, later.Count == 0 ? null : async (pool, gpuWeights) =>
+        {
+            int done = 0;
+            foreach (var (name, tensor) in later.OrderBy(l => l.Value.Stored!.Shard).ThenBy(l => l.Value.Stored!.Offset))
+            {
+                int onnxType = tensor.Stored!.Partitioned ? 0 : tensor.DataType switch { 1 => 1, 19 => 10, 3 => 6, _ => 0 };          // the types that go to the device as the file has them
+                if (onnxType != 0) { var entry = tensor.Stored; gpuWeights[name] = await pool.AllocatePermanentFromStreamAsync(await files.Data(entry).ConfigureAwait(false), entry.Offset, entry.Size, onnxType, tensor.Shape, name, ct).ConfigureAwait(false); }
+                else { long spread = 0; await files.Load(tensor).ConfigureAwait(false); gpuWeights[name] = pool.AllocatePermanent(tensor.Decode(ref spread), tensor.Shape, name); tensor.Content = default; }
+                onProgress?.Invoke("upload", 100 * ++done / later.Count);
+            }
+        }, onProgress).ConfigureAwait(false);
+    }
+
+    /// <summary>Create from a TensorFlow SavedModel in a folder on this computer.</summary>
+    public static Task<InferenceSession> CreateFromSavedModelAsync(Accelerator accelerator, string folder, Action<string, int>? onProgress = null, TensorFlow.TFSavedModelOptions? options = null, CancellationToken ct = default) =>
+        CreateFromSavedModelAsync(accelerator, (path, _) => Task.FromResult<Stream>(new FileStream(Path.Combine(folder, path), FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, useAsync: true)), onProgress, options, ct);
+
+    /// <summary>Create from a TensorFlow SavedModel on a server: <paramref name="folderUrl"/> is the address its <c>saved_model.pb</c> is under. In a browser the weights do not enter the .NET heap on their way to the device.</summary>
+    public static Task<InferenceSession> CreateFromSavedModelAsync(Accelerator accelerator, HttpClient http, string folderUrl, Action<string, int>? onProgress = null, TensorFlow.TFSavedModelOptions? options = null, CancellationToken ct = default) =>
+        CreateFromSavedModelAsync(accelerator, async (path, stop) =>
+        {
+            string url = folderUrl.TrimEnd('/') + "/" + path; return await Hub.BrowserModelDownload.TryOpenAsync(http, url, onProgress, stop).ConfigureAwait(false) ?? new MemoryStream(await DownloadBytesChunkedAsync(http, url, onProgress).ConfigureAwait(false), false);
+        }, onProgress, options, ct);
 
     /// <summary>Run inference with named input tensors. Returns named output tensors.
     /// Recompiles for the actual input shape when it differs from the compile-time shape
@@ -4252,4 +4261,6 @@ public enum ModelFormat
     PLY,
     GLTF,
     OBJ,
+    /// <summary>The <c>saved_model.pb</c> of a TensorFlow SavedModel, whose weights are in files beside it.</summary>
+    TFSavedModel,
 }

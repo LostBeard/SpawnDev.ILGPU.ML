@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Text.Json;
 using ILGPU;
@@ -12,26 +14,27 @@ namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
 public abstract partial class MLTestBase
 {
     private sealed record LiteTensor(int[] Shape, string Type, float[] Values);
-    private sealed record LiteCase(string Name, string[] Ops, byte[] Model, LiteTensor[] In, LiteTensor[] Out, double Within, (LiteTensor[] In, LiteTensor[] Out)[] More);
-    private static LiteCase[]? _liteCases;
+    private sealed record LiteCase(string Name, string[] Ops, byte[] Model, LiteTensor[] In, LiteTensor[] Out, double Within, (LiteTensor[] In, LiteTensor[] Out)[] More, Dictionary<string, int[]>? Shapes, string[]? Named);
+    private static readonly Dictionary<string, LiteCase[]> _liteCases = new();
 
-    private async Task<LiteCase[]> LiteCases()
+    private async Task<LiteCase[]> LiteCases(string at = "tflite/tflite_ops")
     {
-        if (_liteCases != null) return _liteCases;
+        if (_liteCases.TryGetValue(at, out var known)) return known;
         var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
-        using var zip = new ZipArchive(new MemoryStream(await http.GetByteArrayAsync("references/tflite/tflite_ops.zip"))); using var file = zip.GetEntry("tflite_ops.json")!.Open(); using var all = JsonDocument.Parse(file);
-        static LiteTensor[] Tensors(JsonElement e) => e.EnumerateArray().Select(t => new LiteTensor(t.GetProperty("shape").EnumerateArray().Select(d => d.GetInt32()).ToArray(), t.GetProperty("type").GetString()!, t.GetProperty("values").EnumerateArray().Select(v => (float)v.GetDouble()).ToArray())).ToArray();
-        return _liteCases = all.RootElement.EnumerateArray().Select(c => new LiteCase(c.GetProperty("name").GetString()!, c.GetProperty("ops").EnumerateArray().Select(o => o.GetString()!).ToArray(), c.GetProperty("model").GetBytesFromBase64(),
+        using var zip = new ZipArchive(new MemoryStream(await http.GetByteArrayAsync($"references/{at}.zip"))); using var file = zip.Entries.Single().Open(); using var all = JsonDocument.Parse(file);
+        static LiteTensor[] Tensors(JsonElement e) => e.EnumerateArray().Select(t => new LiteTensor(t.GetProperty("shape").EnumerateArray().Select(d => d.GetInt32()).ToArray(), t.GetProperty("type").GetString()!, t.GetProperty("values").EnumerateArray().Select(v => v.ValueKind == JsonValueKind.String ? float.Parse(v.GetString()!, System.Globalization.CultureInfo.InvariantCulture) : (float)v.GetDouble()).ToArray())).ToArray();
+        return _liteCases[at] = all.RootElement.EnumerateArray().Select(c => new LiteCase(c.GetProperty("name").GetString()!, c.GetProperty("ops").EnumerateArray().Select(o => o.GetString()!).ToArray(), c.GetProperty("model").GetBytesFromBase64(),
             Tensors(c.GetProperty("inputs")), Tensors(c.GetProperty("outputs")), c.TryGetProperty("within", out var w) ? w.GetDouble() : 0,
-            c.TryGetProperty("more", out var more) ? more.EnumerateArray().Select(r => (Tensors(r.GetProperty("inputs")), Tensors(r.GetProperty("outputs")))).ToArray() : Array.Empty<(LiteTensor[], LiteTensor[])>())).ToArray();
+            c.TryGetProperty("more", out var more) ? more.EnumerateArray().Select(r => (Tensors(r.GetProperty("inputs")), Tensors(r.GetProperty("outputs")))).ToArray() : Array.Empty<(LiteTensor[], LiteTensor[])>(),
+            c.TryGetProperty("shapes", out var s) ? s.EnumerateObject().ToDictionary(o => o.Name, o => o.Value.EnumerateArray().Select(d => d.GetInt32()).ToArray()) : null, c.TryGetProperty("named", out var named) ? named.EnumerateArray().Select(n => n.GetString()!).ToArray() : null)).ToArray();
     }
 
-    private static async Task<string?> RunLiteCase(Accelerator accelerator, LiteCase c)
+    private static async Task<string?> RunLiteCase(Accelerator accelerator, LiteCase c, Func<Accelerator, LiteCase, InferenceSession>? load = null)
     {
         var buffers = new List<MemoryBuffer1D<float, Stride1D.Dense>>();
         try
         {
-            using var session = InferenceSession.CreateFromTFLite(accelerator, c.Model);
+            using var session = load?.Invoke(accelerator, c) ?? InferenceSession.CreateFromTFLite(accelerator, c.Model);
             try
             {
                 // every run after the first goes on from what the ones before it left; then the first once more, from the beginning
@@ -55,7 +58,7 @@ public abstract partial class MLTestBase
             var got = await session.RunAsync(inputs); int number = 0;
             foreach (var name in session.OutputNames)
             {
-                var want = wanted[number++]; var t = got[name]; if (!t.Shape.SequenceEqual(want.Shape) && !(want.Shape.Length == 0 && t.ElementCount == 1 && t.Shape.Length <= 1)) return $"{name} is [{string.Join(",", t.Shape)}], want [{string.Join(",", want.Shape)}]";
+                var want = wanted[number++]; var t = got[name]; if (!t.Shape.SequenceEqual(want.Shape) && !(want.Shape.Length == 0 && t.ElementCount == 1 && t.Shape.Length <= 1)) return $"{name} is [{string.Join(",", t.Shape)}], want [{string.Join(",", want.Shape)}], after {string.Join("; ", Enumerable.Range(0, session.NodeCount).TakeLast(14).Select(session.GetNode).Select(n => $"{n.opType}({string.Join(",", n.inputs)})={n.outputs[0]}"))}";
                 int n = want.Values.Length; if (n == 0) continue;
                 using var copy = accelerator.Allocate1D<float>(n); copy.View.CopyFrom(t.Data.SubView(0, n)); var g = await copy.CopyToHostAsync<float>(0, n);
                 double within = c.Within > 0 ? c.Within : want.Type == "float32" ? 1e-6 + 2e-5 * want.Values.Where(float.IsFinite).Select(v => Math.Abs((double)v)).DefaultIfEmpty(0).Max() : 0; int wrong = 0; string? first = null;
@@ -67,16 +70,30 @@ public abstract partial class MLTestBase
         }
     }
 
-    private async Task<string> LiteOperators(int part, int parts) => await RunTest(async accelerator =>
+    /// <summary>The CPU backend checks every index of a kernel and ends the process at the first one outside its buffer, with all the cases behind it. As long as this lives it is noted instead.</summary>
+    private sealed class IndexChecks : TraceListener
     {
-        var cases = await LiteCases(); var file = OperatingSystem.IsBrowser() ? null : Environment.GetEnvironmentVariable("ONNX_NODE_REPORT"); int run = 0; var wrong = new List<string>(); using var unwritten = new UnwrittenMemory(part);
+        private readonly ConcurrentQueue<string> _seen = new(); private readonly TraceListener[]? _others;
+        public IndexChecks() { if (OperatingSystem.IsBrowser()) return; _others = Trace.Listeners.Cast<TraceListener>().ToArray(); Trace.Listeners.Clear(); Trace.Listeners.Add(this); }
+        public override void Write(string? message) { }
+        public override void WriteLine(string? message) { }
+        public override void Fail(string? message, string? detail) => _seen.Enqueue($"{message} {detail}".Trim());
+        public string? Take() { int n = _seen.Count; if (!_seen.TryDequeue(out var first)) return null; _seen.Clear(); return $"{first} ({n} times)"; }
+        protected override void Dispose(bool disposing) { if (disposing && _others != null) { Trace.Listeners.Clear(); Trace.Listeners.AddRange(_others); } base.Dispose(disposing); }
+    }
+
+    private Task<string> LiteOperators(int part, int parts) => CasesOf("TensorFlow Lite", "tflite/tflite_ops", part, parts);
+
+    private async Task<string> CasesOf(string whose, string at, int part, int parts, Func<Accelerator, LiteCase, InferenceSession>? load = null) => await RunTest(async accelerator =>
+    {
+        var cases = await LiteCases(at); string mark = at[..at.IndexOf('/')]; var file = OperatingSystem.IsBrowser() ? null : Environment.GetEnvironmentVariable("ONNX_NODE_REPORT"); int run = 0; var wrong = new List<string>(); using var unwritten = new UnwrittenMemory(part); using var checks = new IndexChecks();
         for (int k = part; k < cases.Length; k += parts)
         {
-            run++; if (await RunLiteCase(accelerator, cases[k]) is not { } error) continue;
-            string line = $"{cases[k].Name} <{string.Join(",", cases[k].Ops)}> {error}"; wrong.Add(line); Console.WriteLine("[tflite] " + line); if (!string.IsNullOrEmpty(file)) File.AppendAllText($"{file}-tflite-{part}.txt", line + "\n");
+            run++; var error = await RunLiteCase(accelerator, cases[k], load); if (checks.Take() is { } outside) error = $"{outside}; {error}"; if (error == null) continue;
+            string line = $"{cases[k].Name} <{string.Join(",", cases[k].Ops)}> {error}"; wrong.Add(line); Console.WriteLine($"[{mark}] {line}"); if (!string.IsNullOrEmpty(file)) File.AppendAllText($"{file}-{mark}-{part}.txt", line + "\n");
         }
         if (wrong.Count > 0) throw new Exception($"{wrong.Count} of {run} cases: {string.Join(" | ", wrong.Take(6).Select(w => w.Length > 180 ? w[..180] : w))}");
-        return $"{run} cases of {cases.SelectMany(c => c.Ops).Distinct().Count()} operators as TensorFlow Lite";
+        return $"{run} cases of {cases.SelectMany(c => c.Ops).Distinct().Count()} operators as {whose}";
     });
 
     [TestMethod(Timeout = 600000)] public Task<string> TFLite_Operators_1() => LiteOperators(0, 2);

@@ -66,39 +66,11 @@ internal sealed partial class TFLiteOperators
     }
 
     /// <summary>A graph of its own for a branch or a loop. It reads the values around it by name.</summary>
-    private OnnxGraphProto Body(string name, (string Name, int Type, int[] Shape)[] inputs, Func<TFLiteOperators, (string Value, int Type, int[] Shape)[]> write)
+    private OnnxGraphProto Body(string name, (string Name, int Type, int[]? Shape)[] inputs, Func<TFLiteOperators, (string Value, int Type, int[]? Shape)[]> write)
     {
-        var graph = new ModelGraph { Name = name }; var weights = new Dictionary<string, float[]>(); _common.Bodies++;
-        var inner = new TFLiteOperators(_model, _part, graph, weights, _names, _common) { _op = _op, _code = _code, _options = _options, _front = name + "/" };
-        var body = new OnnxGraphProto { Name = name }; var results = write(inner); int count = 0;
-        static OnnxValueInfoProto Value(string name, int type, int[]? shape) => new() { Name = name, ElemType = type, HasShape = shape != null, Shape = shape?.Select(d => new OnnxDimension { DimValue = d >= 0 ? d : null }).ToList() ?? new() };
-        foreach (var (value, type, shape) in inputs) body.Inputs.Add(Value(value, type, shape));
-        foreach (var (value, type, shape) in results) { string output = $"{name}/result{count++}"; inner.Add("Identity", new[] { value }, new[] { output }); body.Outputs.Add(Value(output, type, shape)); }
-        var used = new HashSet<string>(graph.Nodes.SelectMany(n => n.Inputs.Concat(n.Outputs)), StringComparer.Ordinal);
-        foreach (var (value, type) in graph.InitializerDataTypes!) if (used.Contains(value) && !graph.Initializers.ContainsKey(value) && inputs.All(i => i.Name != value)) body.ValueInfo.Add(Value(value, type, null));
-        foreach (var (value, shape) in graph.Initializers)
-            if (weights.TryGetValue(value, out var data)) body.Initializers.Add(new OnnxTensorProto { Name = value, DataType = graph.InitializerDataTypes[value], Dims = graph.ScalarTensorNames!.Contains(value) ? Array.Empty<long>() : L(shape), FloatData = data });
-        foreach (var node in graph.Nodes)
-        {
-            var proto = new OnnxNodeProto { OpType = node.OpType, Inputs = node.Inputs, Outputs = node.Outputs };
-            foreach (var (key, value) in node.GetTypedAttributes())
-                proto.Attributes.Add(value switch
-                {
-                    long v => new() { Name = key, Type = OnnxAttributeType.INT, I = v },
-                    double v => new() { Name = key, Type = OnnxAttributeType.FLOAT, F = (float)v },
-                    string v => new() { Name = key, Type = OnnxAttributeType.STRING, S = System.Text.Encoding.UTF8.GetBytes(v) },
-                    long[] v => new() { Name = key, Type = OnnxAttributeType.INTS, Ints = v },
-                    float[] v => new() { Name = key, Type = OnnxAttributeType.FLOATS, Floats = v },
-                    string[] v => new() { Name = key, Type = OnnxAttributeType.STRINGS, Strings = v.Select(System.Text.Encoding.UTF8.GetBytes).ToList() },
-                    OnnxGraphProto v => new OnnxAttributeProto { Name = key, Type = OnnxAttributeType.GRAPH, G = v },
-                    _ => throw new InvalidOperationException($"{node.OpType}: {key} is a {value.GetType().Name}"),
-                });
-            body.Nodes.Add(proto);
-        }
-        return body;
+        _common.Bodies++; var inner = new TFLiteOperators(_model, _part, new ModelGraph { Name = name }, new(), _names, _common) { _op = _op, _code = _code, _options = _options, _front = name + "/" }; return Body(name, inner, inputs, write(inner));
     }
 
-    private void With(params (string Name, OnnxGraphProto Body)[] bodies) => _graph.Nodes[^1].RawAttributes = bodies.ToDictionary(b => b.Name, b => (object)b.Body);
     private string[] Rest(int from) => Enumerable.Range(from, Math.Max(0, _op.Inputs.Length - from)).Select(In).ToArray();
     private string[] Outs() => Enumerable.Range(0, _op.Outputs.Length).Select(Out).ToArray();
 

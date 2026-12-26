@@ -22,6 +22,8 @@ Needs SpawnDev.ILGPU 5.4.97 (recorded WebGPU steps that stop on the device and g
   packed views: `(Q, K_packed, V_packed, codebook, K_norms, V_norms, output, ...)`. `RecurrentKernels.LstmStep` takes and gives its state in one buffer each, h of the whole batch and then c, and `GruStep` one `gates` buffer of
   `3 * batch * hidden` values. Models and pipelines need no change.
 - **Breaking, TensorFlow Lite:** `TFLiteBuiltinOps.ToOnnxOpType` is gone, because most operators become more than one node; `TFLiteTensorType` has the numbers of the file format for UInt32, UInt16 and Int4 (they were shifted).
+- **Breaking, TensorFlow graphs:** `TFOpMapping` and `TFAttrValue.TensorBytes` are gone; `TFAttrValue.Tensor` has the value of a constant, `TFGraphDef.Functions` the functions of the file. `InferenceSession.CreateFromTFGraphDef` and `TFGraphDefGraphBuilder.BuildGraph` take
+  `TFGraphDefOptions`: the shapes of inputs of which the file says none, and which values are the outputs.
 - **Removed: `Training.QuantizedKVCache`.** Its `FusedAttention` gave noise (it did not transform the query or the result, and its codebook was eight times too coarse for 64 values a head), and nothing in the library used it. `Kernels.QuantizedKVCache` is the one that works: `Append`, `AdvanceToken`, `FlashAttention`.
 
 **Changes what existing models give**
@@ -50,6 +52,9 @@ Needs SpawnDev.ILGPU 5.4.97 (recorded WebGPU steps that stop on the device and g
 - **ONNX `Div` divided along the wrong axis when a count happened to fit:** one divisor a row (`[n, 1]`) or a channel was taken for one a column as soon as there were as many of them as columns. A layer norm over a text
   exactly as long as the model is wide came out wrong. Quotients of integers are computed in integers (a float quotient, cut off, gave 0 for 41 / 41), and x / 0 is infinity or NaN as the standard says, no longer 0.
 - ONNX `Where` with inputs of equal element counts and different shapes spreads them by their shapes.
+- **Sizes that a model puts together from small tables** (the pads of a list of sides, say) are computed right while it loads. `Concat` of constant tables always gave one flat list, whatever its axis, and `Gather` took a single number
+  where a row or a column was asked for; every size behind such a node was wrong.
+  `Slice` along several axes cut the first of them only, and one that goes backwards (a shape turned round, `Shape(x)[::-1]`) came out empty.
 - **ONNX operators give what the standard's own tests ask for** (onnx 1.24: 2,136 cases of 198 operators, 2,757 comparisons). Before, 1,128 of them failed: 715 were refused, and **413 gave wrong values without a word**. Now 21 are left, each listed with
   its reason (numpy's random numbers, pictures the library cannot decode, values only a 64-bit float holds). A model that uses one of these gives other, right results now:
   - `MaxPool`, `AveragePool`, `LpPool` with `SAME_UPPER`, `SAME_LOWER` or dilations; `ConvTranspose` in 3-D; `Resize` in `tf_crop_and_resize` and other modes; `RoiAlign`, `AffineGrid` in 3-D, `Pad` with `wrap`; `SpaceToDepth`, and `DepthToSpace` in `CRD`.
@@ -68,6 +73,15 @@ Needs SpawnDev.ILGPU 5.4.97 (recorded WebGPU steps that stop on the device and g
   - INT8 weights with a scale for each channel were all unpacked with the scale of the first. Constants of whole numbers, bools and INT16 were not read.
   - `FULLY_CONNECTED` did not turn its weights, `ARG_MAX` always took the last axis, `CAST` always gave floats, `CONCATENATION` ignored its activation, and the activations RELU_N1_TO_1 and TANH ran as others.
   - Quantized models round behind every operator to what the file's integers can hold, and take and give the file's integers.
+  - A depthwise convolution without a bias read its bias behind the end of a buffer.
+- **Constants of the shapes [n, 1] and [1, n] meet as rows and columns.** Where such small values were computed on the processor, they were taken for two lists of the same length, so a causal mask built from
+  constants was n numbers in place of a table. ONNX models too.
+- **TensorFlow graphs (`.pb`) give what TensorFlow gives**, held against it in 516 cases of 299 operators. In every released version few of them could:
+  - Every attribute of a node was read one field too early, so strides, paddings, axes and types had their default values. Constants of whole numbers and bools were wrong, and a dimension of size 0 was left out.
+  - Operators were replaced by others that look like them (`Elu` and `Selu` did nothing, `GreaterEqual` was `Greater`, `LogSoftmax` was `Softmax`, `Rsqrt` was `Reciprocal`), or left out without a word. An operator without a translation is refused by its name now.
+  - Reductions and concatenations did not know their axes, the second output of a node was taken for the first, and only the last node of the file was an output.
+  - Any file that begins with a line feed was taken for such a graph.
+- **An output that follows from constants alone is among the results of a run.** The optimizer computed it, and it was missing then. ONNX models too.
 - **`Conv` over three dimensions** (weights of rank 5) gave wrong numbers. `Conv` with `SAME_UPPER` or `SAME_LOWER` padded a dilated kernel as if it had no dilation, and groups with the channels last mixed up the channels.
 - A `Reshape` to a scalar inside a `Loop`, `Scan` or `If` body stopped the load.
 - `MLContext.Create` enables the browser backends' scans and sorts too, as `AllAcceleratorsAsync` does. A page that added WebGPU alone could not run `ScatterND` or `ScatterElements` with more than a few values to add up.
@@ -123,6 +137,10 @@ Needs SpawnDev.ILGPU 5.4.97 (recorded WebGPU steps that stop on the device and g
 - **Weights of a few bits in ONNX files stay packed on the device** (`MatMulNBits`, `GatherBlockQuantized`, `QMoE`, `DequantizePacked`), instead of taking 4 bytes each.
 - **TensorFlow Lite: all built-in operators that have a kernel there**, except those for text and 64-bit random numbers. Also branches, loops and calls, variables, states of recurrent layers
   (`session.HasVariables`, `session.ResetVariables()`), sparse weights, and the custom operators of MediaPipe, speech commands and object detection. [Docs/tflite.md](Docs/tflite.md).
+- **TensorFlow SavedModels**, the folders that `tf.saved_model.save`, Keras and TensorFlow 1 write, without converting them first: `InferenceSession.CreateFromSavedModelAsync` from a folder, a server or any source of streams. The
+  weights go from the files to the device one by one. [Docs/tensorflow.md](Docs/tensorflow.md).
+- **TensorFlow: frozen graphs of TensorFlow 1 and 2** with 299 operators, before about 80 names, most of them wrong. Also functions, branches and loops in both forms, lists that loops fill, so the recurrent layers of Keras, spectra with complex numbers inside the graph, and pictures with channels
+  first. [Docs/tensorflow.md](Docs/tensorflow.md).
 - ONNX's newer operators: `Attention`, `RotaryEmbedding`, `LinearAttention`, `CausalConvWithState`, `GroupedMatMul`, `DequantizePacked` and the others of onnx 1.24.
 - `ML_SLOW_STEPS=5` (or `SlowSteps.Report = 5`) writes the five steps a model kept the device busy longest with, after every asynchronous run. For cards whose driver is reset when one launch takes too long: the error names another step then.
 

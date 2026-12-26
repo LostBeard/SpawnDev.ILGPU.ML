@@ -51,40 +51,68 @@ public class GraphCompiler
     /// shapes do not broadcast, or the result would be large (folding is for shape-sized math).
     /// </summary>
     public static (int[] Shape, int[] IdxA, int[] IdxB)? BroadcastFold(int[][] inputShapes, int lenA, int lenB)
+        => BroadcastPlaces(inputShapes, lenA, lenB) is { } b ? (b.Shape, b.Places[0], b.Places[1]) : null;
+
+    /// <summary><see cref="BroadcastFold"/> for any number of values: per value, the element that each element of the result reads.</summary>
+    internal static (int[] Shape, int[][] Places)? BroadcastPlaces(int[][] inputShapes, params int[] lengths)
     {
-        if (inputShapes.Length < 2 || inputShapes[0] == null || inputShapes[1] == null) return null;
-        int[] sa = inputShapes[0], sb = inputShapes[1];
-        long pa = 1, pb = 1;
-        foreach (var d in sa) pa *= d;
-        foreach (var d in sb) pb *= d;
-        if (pa != lenA || pb != lenB) return null;
-        int[] shape;
-        try { shape = Tensors.TensorHelpers.BroadcastShape(sa, sb); }
-        catch (ArgumentException) { return null; }
-        long total = 1;
-        foreach (var d in shape) total *= d;
+        if (inputShapes.Length < lengths.Length) return null;
+        int[] shape = System.Array.Empty<int>();
+        for (int k = 0; k < lengths.Length; k++)
+        {
+            if (inputShapes[k] is not { } s || s.Aggregate(1L, (p, d) => p * d) != lengths[k]) return null;
+            try { shape = Tensors.TensorHelpers.BroadcastShape(shape, s); } catch (ArgumentException) { return null; }
+        }
+        long total = shape.Aggregate(1L, (p, d) => p * d);
         if (total > (1 << 22)) return null;
         int rank = shape.Length;
-        // Strides of A and B in the output's coordinates (0 on a broadcast axis).
-        var strA = new int[rank]; var strB = new int[rank];
-        for (int i = rank - 1, ra = 1, rb = 1; i >= 0; i--)
+        var places = new int[lengths.Length][];
+        for (int k = 0; k < places.Length; k++)
         {
-            int ia = i - (rank - sa.Length), ib = i - (rank - sb.Length);
-            int da = ia >= 0 ? sa[ia] : 1, db = ib >= 0 ? sb[ib] : 1;
-            strA[i] = da == 1 ? 0 : ra; strB[i] = db == 1 ? 0 : rb;
-            ra *= da; rb *= db;
+            // the value's strides in the result's coordinates, 0 on an axis it is repeated along
+            var s = inputShapes[k]; var stride = new int[rank];
+            for (int i = rank - 1, run = 1; i >= 0; i--) { int at = i - (rank - s.Length), side = at >= 0 ? s[at] : 1; stride[i] = side == 1 ? 0 : run; run *= side; }
+            var to = places[k] = new int[total]; var coord = new int[rank];
+            for (int j = 0; j < total; j++)
+            {
+                int place = 0; for (int i = 0; i < rank; i++) place += coord[i] * stride[i];
+                to[j] = place;
+                for (int i = rank - 1; i >= 0; i--) { if (++coord[i] < shape[i]) break; coord[i] = 0; }
+            }
         }
-        var idxA = new int[total]; var idxB = new int[total];
-        var coord = new int[rank];
-        for (int j = 0; j < total; j++)
-        {
-            int oa = 0, ob = 0;
-            for (int i = 0; i < rank; i++) { oa += coord[i] * strA[i]; ob += coord[i] * strB[i]; }
-            idxA[j] = oa; idxB[j] = ob;
-            for (int i = rank - 1; i >= 0; i--) { if (++coord[i] < shape[i]) break; coord[i] = 0; }
-        }
-        return (shape, idxA, idxB);
+        return (shape, places);
     }
+
+    /// <summary>
+    /// The same for a comparison or a Where on constants: [n, 1] with [1, n] is a table of n x n. Where a shape is not known it takes the values as flat lists, all of one length or a single value. Null: it cannot be told, and the node stays.
+    /// </summary>
+    private static int[][]? PlacesOf(int[][] inputShapes, params int[] lengths)
+    {
+        if (BroadcastPlaces(inputShapes, lengths) is { } b) return b.Places;
+        int n = lengths.Max(); if (lengths.Any(l => l != n && l != 1) || n == 0) return null;
+        for (int k = 0; k < lengths.Length; k++) if (k < inputShapes.Length && inputShapes[k] is { Length: > 1 } s && s.Aggregate(1L, (p, d) => p * d) == lengths[k] && lengths[k] > 1) return null;     // it has rows and columns, and another value does not say how it meets them
+        return lengths.Select(l => Enumerable.Range(0, n).Select(j => l == 1 ? 0 : j).ToArray()).ToArray();
+    }
+
+    /// <summary>
+    /// Constants put together along an axis: the shape, and the pieces in their order (which constant, from which value on, how many). Tables joined along any axis but the first take turns row by row; the values used to be
+    /// strung together whatever the axis, and the shape was always that of a flat list. Null: a shape does not fit its values or the others, and the node stays.
+    /// </summary>
+    private static (int[] Shape, List<(int Of, int At, int Count)> Pieces)? Joined(int[][] shapes, int[] lengths, int axis)
+    {
+        var pieces = new List<(int, int, int)>(); int rank = shapes.Max(s => s?.Length ?? 0);
+        if (rank <= 1) { for (int k = 0; k < lengths.Length; k++) pieces.Add((k, 0, lengths[k])); return (new[] { lengths.Sum() }, pieces); }
+        if (axis < 0) axis += rank; if (axis < 0 || axis >= rank) return null; var shape = (int[])shapes[0].Clone(); shape[axis] = 0; int before = 1; for (int d = 0; d < axis && d < shape.Length; d++) before *= shape[d];
+        for (int k = 0; k < shapes.Length; k++)
+        {
+            var s = shapes[k]; if (s.Length != rank || s.Aggregate(1L, (a, d) => a * d) != lengths[k]) return null;
+            for (int d = 0; d < rank; d++) if (d == axis) shape[d] += s[d]; else if (s[d] != shape[d]) return null;
+        }
+        for (int row = 0; row < before; row++) for (int k = 0; k < lengths.Length; k++) { int count = lengths[k] / before; if (count > 0) pieces.Add((k, row * count, count)); }
+        return (shape, pieces);
+    }
+
+    private static T[] Put<T>(List<(int Of, int At, int Count)> pieces, T[][] values) => pieces.SelectMany(p => values[p.Of].Skip(p.At).Take(p.Count)).ToArray();
 
     static void TraceShapes(GraphNode node, int[][] inputShapes, int[][] outputShapes, ModelGraph graph)
     {
@@ -486,6 +514,25 @@ public class GraphCompiler
                 && graph.ConstantData.TryGetValue(node.Inputs[0], out var gatherSrc)
                 && graph.ConstantData.TryGetValue(node.Inputs[1], out var gatherIdxData)
                 && gatherIdxData.Length == 1
+                && IsValidConstant(gatherSrc) && IsValidConstant(gatherIdxData) && inputShapes[0].Length > 1)
+            {
+                // of a table a row or a column, not one number
+                var table = inputShapes[0]; int gAxis = attrs.TryGetValue("axis", out var gAxisValue) ? Convert.ToInt32(gAxisValue) : 0; if (gAxis < 0) gAxis += table.Length;
+                int gPlace = gatherIdxData[0]; if (gAxis >= 0 && gAxis < table.Length && gPlace < 0) gPlace += table[gAxis];
+                if (gAxis >= 0 && gAxis < table.Length && gPlace >= 0 && gPlace < table[gAxis] && table.Aggregate(1L, (a, d) => a * d) == gatherSrc.Length && node.Outputs.Count > 0)
+                {
+                    int behind = 1; for (int d = gAxis + 1; d < table.Length; d++) behind *= table[d]; int turn = behind * table[gAxis];
+                    var taken = new List<(int Of, int At, int Count)>(); for (int at = gPlace * behind; at < gatherSrc.Length; at += turn) taken.Add((0, at, behind));
+                    var indexShape = graph.ScalarTensorNames != null && graph.ScalarTensorNames.Contains(node.Inputs[1]) ? Array.Empty<int>() : inputShapes[1];
+                    outputShapes = new[] { table[..gAxis].Concat(indexShape).Concat(table[(gAxis + 1)..]).ToArray() };
+                    graph.ConstantData[node.Outputs[0]] = Put(taken, new[] { gatherSrc }); graph.FloatConstantData![node.Outputs[0]] = graph.FloatConstantData.TryGetValue(node.Inputs[0], out var fTable) && fTable.Length == gatherSrc.Length ? Put(taken, new[] { fTable }) : graph.ConstantData[node.Outputs[0]].Select(v => (float)v).ToArray();
+                }
+            }
+            else if (node.OpType == "Gather" && node.Inputs.Count >= 2
+                && graph.ConstantData != null
+                && graph.ConstantData.TryGetValue(node.Inputs[0], out gatherSrc)
+                && graph.ConstantData.TryGetValue(node.Inputs[1], out gatherIdxData)
+                && gatherIdxData.Length == 1
                 && IsValidConstant(gatherSrc) && IsValidConstant(gatherIdxData))
             {
                 int gIdx = gatherIdxData[0];
@@ -523,16 +570,17 @@ public class GraphCompiler
                 && graph.ConstantData != null
                 && node.Inputs.All(inp => !string.IsNullOrEmpty(inp) && graph.ConstantData.TryGetValue(inp, out var cv)
                     && (IsValidConstant(cv)
-                        || (cv.Length == 0 && knownShapes.TryGetValue(inp, out var cs) && cs.Any(d => d == 0)))))
+                        || (cv.Length == 0 && knownShapes.TryGetValue(inp, out var cs) && cs.Any(d => d == 0))))
+                && Joined(inputShapes, node.Inputs.Select(inp => graph.ConstantData[inp].Length).ToArray(), attrs.TryGetValue("axis", out var concatAxis) ? Convert.ToInt32(concatAxis) : 0) is { } joined)
             {
-                var concatVals = node.Inputs.SelectMany(inp => graph.ConstantData[inp]).ToArray();
-                outputShapes = new[] { new[] { concatVals.Length } };
+                var concatVals = Put(joined.Pieces, node.Inputs.Select(inp => graph.ConstantData[inp]).ToArray());
+                outputShapes = new[] { joined.Shape };
                 if (node.Outputs.Count > 0)
                 {
                     graph.ConstantData[node.Outputs[0]] = concatVals;
                     // Float: concat float arrays if all available
                     if (graph.FloatConstantData != null && node.Inputs.All(inp => graph.FloatConstantData.ContainsKey(inp)))
-                        graph.FloatConstantData[node.Outputs[0]] = node.Inputs.SelectMany(inp => graph.FloatConstantData[inp]).ToArray();
+                        graph.FloatConstantData[node.Outputs[0]] = Put(joined.Pieces, node.Inputs.Select(inp => graph.FloatConstantData[inp]).ToArray());
                 }
             }
 
@@ -742,78 +790,30 @@ public class GraphCompiler
                     && graph.ConstantData.TryGetValue(node.Inputs[2], out var sliceEnds)
                     && sliceData.Length > 0 && sliceStarts.Length > 0 && sliceEnds.Length > 0)
                 {
-                    // Axis and step both matter. This used to assume axis 0 of a FLAT list walked forwards,
-                    // which mis-slices a 2-D constant (axis 0 selects ROWS, not elements) and cannot express
-                    // the reversal torch emits when it builds a pad list. Only the single-axis-0 case is
-                    // folded; anything else is left to execute normally.
-                    var sliceAxes = node.Inputs.Count > 3 && graph.ConstantData.TryGetValue(node.Inputs[3], out var sliceAxesVals) ? sliceAxesVals : null;
-                    var sliceSteps = node.Inputs.Count > 4 && graph.ConstantData.TryGetValue(node.Inputs[4], out var sliceStepVals) ? sliceStepVals : null;
-                    int sliceAxis = sliceAxes != null && sliceAxes.Length > 0 ? sliceAxes[0] : 0;
-                    long sliceStep = sliceSteps != null && sliceSteps.Length > 0 ? sliceSteps[0] : 1;
-
-                    var dataShape = inputShapes.Length > 0 && inputShapes[0].Length > 0
-                        ? inputShapes[0]
-                        : new[] { sliceData.Length };
-                    if (sliceAxis < 0) sliceAxis += dataShape.Length;
-
-                    long dataTotal = 1;
-                    foreach (var d in dataShape) dataTotal *= d;
-
-                    int foldRowSize = 1;
-                    for (int d = 1; d < dataShape.Length; d++) foldRowSize *= dataShape[d];
-
-                    // A shape we cannot reconcile with the value count means one of them is already wrong;
-                    // folding on it would turn a detectable problem into a plausible wrong answer.
-                    if (sliceStarts.Length == 1 && sliceStep != 0 && sliceAxis == 0
-                        && dataTotal == sliceData.Length && foldRowSize > 0
-                        && sliceData.Length % foldRowSize == 0 && sliceData.Length / foldRowSize > 0)
+                    // An axis or a step that is there and not known: the values stay unknown too
+                    bool sliceKnown = true;
+                    long[]? SliceGiven(int input)
                     {
-                        int dim0 = sliceData.Length / foldRowSize;
-                        long start = sliceStarts[0];
-                        long end = sliceEnds[0];
-                        if (start < 0) start += dim0;
-                        if (end < 0) end += dim0;
-
-                        var rows = new List<int>();
-                        if (sliceStep > 0)
-                        {
-                            start = Math.Clamp(start, 0, dim0);
-                            end = Math.Clamp(end, 0, dim0);
-                            for (long i = start; i < end; i += sliceStep) rows.Add((int)i);
-                        }
-                        else
-                        {
-                            // A negative step may legitimately end one BEFORE index 0 - that is what the
-                            // INT64_MIN sentinel means - so the end floor is -1, not 0.
-                            start = Math.Clamp(start, 0, dim0 - 1);
-                            end = Math.Clamp(end, -1, dim0 - 1);
-                            for (long i = start; i > end; i += sliceStep) rows.Add((int)i);
-                        }
-
-                        var sliced = new int[rows.Count * foldRowSize];
-                        for (int r = 0; r < rows.Count; r++)
-                            Array.Copy(sliceData, rows[r] * foldRowSize, sliced, r * foldRowSize, foldRowSize);
-
-                        var slicedShape = (int[])dataShape.Clone();
-                        slicedShape[0] = rows.Count;
-                        outputShapes = new[] { slicedShape };
+                        if (node.Inputs.Count <= input || string.IsNullOrEmpty(node.Inputs[input])) return null;
+                        if (graph.ConstantData.TryGetValue(node.Inputs[input], out var of)) return Array.ConvertAll(of, v => (long)v); sliceKnown = false; return null;
+                    }
+                    var cutAxes = SliceGiven(3); var cutSteps = SliceGiven(4); var cutStarts = Array.ConvertAll(sliceStarts, v => (long)v); var cutEnds = Array.ConvertAll(sliceEnds, v => (long)v);
+                    var dataShape = inputShapes.Length > 0 && inputShapes[0].Length > 0 ? inputShapes[0] : new[] { sliceData.Length };
+                    // A shape that does not fit the number of values means one of them is already wrong; folding on it would turn a detectable problem into a plausible wrong answer
+                    if (sliceKnown && Operators.SliceOperator.OfList(sliceData, dataShape, cutStarts, cutEnds, cutAxes, cutSteps) is { } sliced)
+                    {
+                        outputShapes = new[] { sliced.Shape };
                         if (node.Outputs.Count > 0)
                         {
-                            graph.ConstantData[node.Outputs[0]] = sliced;
-                            if (graph.FloatConstantData!.TryGetValue(node.Inputs[0], out var fSlice)
-                                && fSlice.Length == sliceData.Length)
-                            {
-                                var fOut = new float[sliced.Length];
-                                for (int r = 0; r < rows.Count; r++)
-                                    Array.Copy(fSlice, rows[r] * foldRowSize, fOut, r * foldRowSize, foldRowSize);
-                                graph.FloatConstantData[node.Outputs[0]] = fOut;
-                            }
+                            graph.ConstantData[node.Outputs[0]] = sliced.Values;
+                            if (graph.FloatConstantData!.TryGetValue(node.Inputs[0], out var fSlice) && Operators.SliceOperator.OfList(fSlice, dataShape, cutStarts, cutEnds, cutAxes, cutSteps) is { } slicedFloats)
+                                graph.FloatConstantData[node.Outputs[0]] = slicedFloats.Values;
                         }
                     }
                 }
-                // Shape-only inference (opset >= 11): data is NOT constant but starts/ends ARE
-                else if (node.Inputs.Count >= 3
-                    && !graph.ConstantData.ContainsKey(node.Inputs[0]) // data is runtime
+                // Shape-only inference (opset >= 11): starts/ends are constant, and the values are not, or are not folded above (a table cut along another axis kept its uncut shape)
+                if (node.Inputs.Count >= 3
+                    && node.Outputs.Count > 0 && !graph.ConstantData.ContainsKey(node.Outputs[0])
                     && graph.ConstantData.TryGetValue(node.Inputs[1], out var shapeStarts)
                     && graph.ConstantData.TryGetValue(node.Inputs[2], out var shapeEnds))
                 {
@@ -871,7 +871,8 @@ public class GraphCompiler
                 else if (node.Inputs.Count >= 1
                     && graph.ConstantData.TryGetValue(node.Inputs[0], out var sliceDataAttr)
                     && attrs.TryGetValue("starts", out var startsObj) && startsObj is long[] startsArr
-                    && attrs.TryGetValue("ends", out var endsObj) && endsObj is long[] endsArr)
+                    && attrs.TryGetValue("ends", out var endsObj) && endsObj is long[] endsArr
+                    && inputShapes[0].Length <= 1 && startsArr.Length == 1 && endsArr.Length == 1)           // a flat list; of a table the operator's own inference tells the shape
                 {
                     int start = (int)startsArr[0];
                     int end = (int)endsArr[0];
@@ -1000,15 +1001,12 @@ public class GraphCompiler
                 && graph.ConstantData != null
                 && graph.ConstantData.TryGetValue(node.Inputs[0], out var whereCond)
                 && graph.ConstantData.TryGetValue(node.Inputs[1], out var whereX)
-                && graph.ConstantData.TryGetValue(node.Inputs[2], out var whereY))
+                && graph.ConstantData.TryGetValue(node.Inputs[2], out var whereY)
+                && PlacesOf(inputShapes, whereCond.Length, whereX.Length, whereY.Length) is { } wherePlaces)
             {
-                int len = Math.Max(whereCond.Length, Math.Max(whereX.Length, whereY.Length));
-                var result = new int[len];
-                for (int j = 0; j < len; j++)
-                {
-                    bool cond = whereCond[j % whereCond.Length] != 0;
-                    result[j] = cond ? whereX[j % whereX.Length] : whereY[j % whereY.Length];
-                }
+                var result = new int[wherePlaces[0].Length];
+                for (int j = 0; j < result.Length; j++)
+                    result[j] = whereCond[wherePlaces[0][j]] != 0 ? whereX[wherePlaces[1][j]] : whereY[wherePlaces[2][j]];
                 if (node.Outputs.Count > 0)
                 {
                     graph.ConstantData[node.Outputs[0]] = result;
@@ -1020,12 +1018,12 @@ public class GraphCompiler
             if (node.OpType == "Equal" && node.Inputs.Count >= 2
                 && graph.ConstantData != null
                 && graph.ConstantData.TryGetValue(node.Inputs[0], out var eqA)
-                && graph.ConstantData.TryGetValue(node.Inputs[1], out var eqB))
+                && graph.ConstantData.TryGetValue(node.Inputs[1], out var eqB)
+                && PlacesOf(inputShapes, eqA.Length, eqB.Length) is { } eqPlaces)
             {
-                int len = Math.Max(eqA.Length, eqB.Length);
-                var result = new int[len];
-                for (int j = 0; j < len; j++)
-                    result[j] = eqA[j % eqA.Length] == eqB[j % eqB.Length] ? 1 : 0;
+                var result = new int[eqPlaces[0].Length];
+                for (int j = 0; j < result.Length; j++)
+                    result[j] = eqA[eqPlaces[0][j]] == eqB[eqPlaces[1][j]] ? 1 : 0;
                 if (node.Outputs.Count > 0)
                 {
                     graph.ConstantData[node.Outputs[0]] = result;
@@ -1054,13 +1052,13 @@ public class GraphCompiler
                     : graph.ConstantData.TryGetValue(node.Inputs[0], out var ia) ? ia.Select(v => (float)v).ToArray() : null;
                 float[]? cmpB = graph.FloatConstantData!.TryGetValue(node.Inputs[1], out var fb) ? fb
                     : graph.ConstantData.TryGetValue(node.Inputs[1], out var ib) ? ib.Select(v => (float)v).ToArray() : null;
-                if (cmpA != null && cmpB != null && cmpA.Length > 0 && cmpB.Length > 0 && node.Outputs.Count > 0)
+                if (cmpA != null && cmpB != null && cmpA.Length > 0 && cmpB.Length > 0 && node.Outputs.Count > 0
+                    && PlacesOf(inputShapes, cmpA.Length, cmpB.Length) is { } cmpPlaces)
                 {
-                    int len = Math.Max(cmpA.Length, cmpB.Length);
-                    var result = new int[len];
-                    for (int j = 0; j < len; j++)
+                    var result = new int[cmpPlaces[0].Length];
+                    for (int j = 0; j < result.Length; j++)
                     {
-                        float a = cmpA[j % cmpA.Length], b = cmpB[j % cmpB.Length];
+                        float a = cmpA[cmpPlaces[0][j]], b = cmpB[cmpPlaces[1][j]];
                         result[j] = node.OpType switch
                         {
                             "Greater" => a > b,

@@ -2745,31 +2745,20 @@ public static class GraphOptimizer
                         && graph.ConstantData.TryGetValue(node.Inputs[1], out var sliceStarts)
                         && graph.ConstantData.TryGetValue(node.Inputs[2], out var sliceEnds))
                     {
-                        var outputName = node.Outputs[0];
-                        int[] axes = node.Inputs.Count > 3 && graph.ConstantData.TryGetValue(node.Inputs[3], out var sa)
-                            ? sa : Enumerable.Range(0, sliceStarts.Length).ToArray();
-                        int[] steps = node.Inputs.Count > 4 && graph.ConstantData.TryGetValue(node.Inputs[4], out var ss)
-                            ? ss : Enumerable.Repeat(1, sliceStarts.Length).ToArray();
-
-                        // Compute sliced result (1D case — typical for shape tensors)
-                        if (axes.Length == 1)
+                        var outputName = node.Outputs[0]; bool known = true;
+                        long[]? Given(int input)
                         {
-                            int ax = axes[0] < 0 ? axes[0] + 1 : axes[0]; // 1D → axis always 0
-                            int s = sliceStarts[0]; int e = sliceEnds[0]; int st = Math.Max(1, Math.Abs(steps[0]));
-                            if (s < 0) s += sliceData.Length;
-                            if (e < 0) e += sliceData.Length;
-                            // Clamp ends to INT_MAX → data length
-                            if (e > sliceData.Length) e = sliceData.Length;
-                            s = Math.Clamp(s, 0, sliceData.Length);
-                            e = Math.Clamp(e, 0, sliceData.Length);
-                            var sliced = new List<int>();
-                            for (int si = s; si < e; si += st)
-                                sliced.Add(sliceData[si]);
-                            graph.ConstantData[outputName] = sliced.ToArray();
+                            if (node.Inputs.Count <= input || string.IsNullOrEmpty(node.Inputs[input])) return null;
+                            if (graph.ConstantData.TryGetValue(node.Inputs[input], out var of)) return Array.ConvertAll(of, v => (long)v); known = false; return null;
+                        }
+                        var axes = Given(3); var steps = Given(4);
+                        if (known && Operators.SliceOperator.OfList(sliceData, new[] { sliceData.Length }, Array.ConvertAll(sliceStarts, v => (long)v), Array.ConvertAll(sliceEnds, v => (long)v), axes, steps) is { } sliced)
+                        {
+                            graph.ConstantData[outputName] = sliced.Values;
                             graph.FloatConstantData ??= new Dictionary<string, float[]>();
-                            graph.FloatConstantData[outputName] = sliced.Select(v => (float)v).ToArray();
-                            graph.Initializers[outputName] = new[] { sliced.Count };
-                            knownShapes[outputName] = new[] { sliced.Count };
+                            graph.FloatConstantData[outputName] = Array.ConvertAll(sliced.Values, v => (float)v);
+                            graph.Initializers[outputName] = sliced.Shape;
+                            knownShapes[outputName] = sliced.Shape;
                             ints.Add(outputName);
                             constants.Add(outputName);
                             nodesToRemove.Add(i);

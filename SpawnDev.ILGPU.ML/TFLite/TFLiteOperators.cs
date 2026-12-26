@@ -274,7 +274,7 @@ internal sealed partial class TFLiteOperators : NodeWriter
                     int[] x = Dims(0); long b = Int(0); if (b < 1 || x.Length != 4 || x[1] % b != 0 || x[2] % b != 0) throw No($"blocks of {b}");
                     Reshape(Turn(Reshape(In(0), L(x[0], x[1] / b, b, x[2] / b, b, x[3])), L(0, 1, 3, 2, 4, 5)), L(x[0], x[1] / b, x[2] / b, b * b * x[3]), Out()); break;
                 }
-            case 37 or 38: Blocks(_code == 38); break;
+            case 37 or 38: Blocks(In(0), Dims(0), Known(1, "a block size"), Known(2, "paddings"), _code == 38, Out()); break;
 
             // matrices, normalisation
             case 9: FullyConnected(); break;
@@ -445,25 +445,6 @@ internal sealed partial class TFLiteOperators : NodeWriter
         Turn(Do("ConvTranspose", inputs, null, ("strides", stride), ("pads", pads), ("dilations", apart), ("output_padding", more)), last, Into(deep ? 4 : 3));
     }
 
-    /// <summary>SPACE_TO_BATCH_ND and back: blocks of the picture become pictures of their own, which is how files wrote dilated convolutions.</summary>
-    private void Blocks(bool toBatch)
-    {
-        int[] x = Dims(0); var block = Known(1, "a block size"); var edges = Known(2, "paddings"); int m = block.Length, rank = x.Length; if (m < 1 || m >= rank || edges.Length != 2 * m || block.Any(b => b < 1)) throw new InvalidDataException("TFLite: blocks that do not fit"); long all = block.Aggregate(1L, (a, b) => a * b);
-        long[] rest = x.Skip(1 + m).Select(d => (long)d).ToArray(); var ends = Enumerable.Range(2 * m + 1, rest.Length).Select(d => (long)d);
-        if (toBatch)
-        {
-            string padded = In(0); var size = Enumerable.Range(0, m).Select(d => x[1 + d] + edges[2 * d] + edges[2 * d + 1]).ToArray();
-            if (edges.Any(e => e != 0)) padded = Do("Pad", new[] { padded, Ints(Enumerable.Range(0, 2 * rank).Select(i => i % rank is var d && d >= 1 && d <= m ? edges[2 * (d - 1) + i / rank] : 0).ToArray()) });
-            string cut = Reshape(padded, L(x[0]).Concat(Enumerable.Range(0, m).SelectMany(d => new[] { size[d] / block[d], block[d] })).Concat(rest).ToArray());
-            Reshape(Turn(cut, Enumerable.Range(0, m).Select(d => 2L + 2 * d).Append(0).Concat(Enumerable.Range(0, m).Select(d => 1L + 2 * d)).Concat(ends).ToArray()), L(x[0] * all).Concat(Enumerable.Range(0, m).Select(d => size[d] / block[d])).Concat(rest).ToArray(), Out());
-            return;
-        }
-        string parts = Reshape(In(0), block.Append(x[0] / all).Concat(x.Skip(1).Select(d => (long)d)).ToArray());
-        string whole = Turn(parts, L(m).Concat(Enumerable.Range(0, m).SelectMany(d => new long[] { m + 1 + d, d })).Concat(ends).ToArray()); bool crops = edges.Any(e => e != 0);
-        whole = Reshape(whole, L(x[0] / all).Concat(Enumerable.Range(0, m).Select(d => x[1 + d] * block[d])).Concat(rest).ToArray(), crops ? null : Out());
-        if (crops) Slice(whole, Enumerable.Range(0, m).Select(d => edges[2 * d]).ToArray(), Enumerable.Range(0, m).Select(d => x[1 + d] * block[d] - edges[2 * d + 1]).ToArray(), Enumerable.Range(1, m).Select(d => (long)d).ToArray(), null, Out());
-    }
-
     private void FullyConnected()
     {
         if (Small(1) != 0) throw No("the shuffled weight format"); int[] x = Dims(0), w = Dims(1); if (w.Length != 2 || x.Length == 0) throw new InvalidDataException($"TFLite: FULLY_CONNECTED with weights [{string.Join(",", w)}]");
@@ -571,18 +552,10 @@ internal sealed partial class TFLiteOperators : NodeWriter
     private void Diagonal()
     {
         int[] x = Dims(0); int type = OutType(), rank = x.Length; if (rank < (_code == 113 ? 1 : 2)) throw new InvalidDataException("TFLite: a diagonal without a matrix"); long columns = x[rank - 1], rows = _code == 113 ? columns : x[rank - 2];
-        string Count(long n, long[] shape) => Reshape(Do("Range", new[] { Number(0, OnnxDataType.INT32), Number(n, OnnxDataType.INT32), Number(1, OnnxDataType.INT32) }), shape);
-        string on = Do("Equal", new[] { Count(rows, L(rows, 1)), Count(columns, L(1, columns)) });
-        if (_code == 113) { Do("Where", new[] { on, Do("Unsqueeze", new[] { In(0), Ints(-2) }), Number(0, type) }, Out()); return; }
-        string diagonal = In(1); long n = Math.Min(rows, columns); if (n < columns) diagonal = Do("Pad", new[] { diagonal, Ints(new long[2 * (rank - 1) - 1].Append(columns - n).ToArray()) });
-        Do("Where", new[] { on, Do("Unsqueeze", new[] { diagonal, Ints(-2) }), In(0) }, Out());
+        if (_code == 113) WithDiagonal(Number(0, type), rows, columns, In(0), rank, 0, Out()); else WithDiagonal(In(0), rows, columns, In(1), rank - 1, 0, Out());
     }
 
-    private void BroadcastArgs()
-    {
-        int a = Dims(0)[0], b = Dims(1)[0], n = Math.Max(a, b), type = InType(0); string Long(int k, int have) => have == n ? In(k) : Do("Concat", new[] { Constant(new[] { n - have }, Enumerable.Repeat(1f, n - have).ToArray(), type), In(k) }, null, ("axis", 0L));
-        string left = Long(0, a), right = Long(1, b); Do("Where", new[] { Do("Equal", new[] { left, Number(1, type) }), right, left }, Out());
-    }
+    private void BroadcastArgs() => SpreadShapes(In(0), Dims(0)[0], In(1), Dims(1)[0], InType(0), Out());
 
     private void NonMaxSuppression()
     {

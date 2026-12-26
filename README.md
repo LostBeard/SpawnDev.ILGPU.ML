@@ -36,7 +36,7 @@ You hand it a model file. It detects the format, builds a graph, optimizes it an
 ## Highlights
 
 - **One codebase, six backends.** WebGPU, WebGL, WebAssembly, CUDA, OpenCL and CPU (the Velocity SIMD backend by default on 64-bit desktop). Kernels are tested on all of them.
-- **Seven model formats, auto-detected.** ONNX, TFLite, GGUF, SafeTensors, TensorFlow GraphDef, PyTorch checkpoints and Core ML, all lowered to one graph IR.
+- **Seven model formats, auto-detected.** ONNX, TFLite, GGUF, SafeTensors, TensorFlow, PyTorch checkpoints and Core ML, all lowered to one graph IR.
 - **200+ ONNX operators**, a graph optimizer (constant folding, fusion, strength reduction, dead-node elimination) and fused kernels for linear layers, attention, quantized matmul and more.
 - **Generative models, ported and checked.** FLUX 3 Image Klein, FLUX.2 klein, Stable Diffusion 1.x / 2.x / SDXL (LoRA, ControlNet, ComfyUI's UNet patches, ToMe and ToDo), SD-Turbo, LTX-Video and Wan 2.2 (text, picture, keyframes and story to video), LTX-2 19B (video with sound, desktop GPUs, ComfyUI's own files), TRELLIS.2 (text and image to textured 3D), SkinTokens and UniRig (auto-rigging), Kimodo (character animation). Stages are gated against the reference implementations.
 - **Language and speech.** Quantized GGUF LLMs with KV-cache decode and TurboQuant cache compression, Whisper speech-to-text, Kokoro and ZipVoice text-to-speech with voice cloning.
@@ -184,7 +184,7 @@ One API loads a model from any ecosystem. Every loader produces the same `ModelG
 | **TFLite** (`.tflite`) | TensorFlow, MediaPipe | All built-in operators with a kernel in TensorFlow Lite but a few, quantized and sparse models, recurrent state, control flow ([details](Docs/tflite.md)) |
 | **GGUF** (`.gguf`) | llama.cpp, Ollama | Architecture-aware graph builder; fused GPU dequantizing matmul for Q4_0, Q4_1, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL and MXFP4, plus F16, BF16 and F32 weights. Other quantization types (for example Q2_K or Q3_K) are refused with a clear error rather than decoded on the CPU: re-quantize the model |
 | **SafeTensors** (`.safetensors`) | Hugging Face | Config-driven builders; also the weight format of the generative models in this repo |
-| **TF GraphDef** (`.pb`) | TensorFlow | Protobuf parser with op mapping |
+| **TensorFlow** (SavedModel folders, frozen `.pb`) | TensorFlow, Keras | SavedModels with their weights and frozen graphs of TensorFlow 1 and 2, functions, branches, loops and the recurrent layers of Keras included ([details](Docs/tensorflow.md)) |
 | **PyTorch** (`.pt`, `.pth`) | PyTorch | Checkpoint weight extraction |
 | **Core ML** (`.mlmodel`) | Apple | Neural-network layer mapping |
 
