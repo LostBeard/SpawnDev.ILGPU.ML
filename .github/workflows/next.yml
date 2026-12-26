@@ -1,0 +1,70 @@
+name: Next version, before it is tested here (temporary)
+
+on:
+  push:
+    branches: [tuvok/next]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults: { run: { shell: bash } }
+    steps:
+    - uses: actions/checkout@v5
+    - uses: actions/setup-dotnet@v5
+      with: { dotnet-version: 10.0.x }
+    - run: echo '{"sdk":{"version":"10.0.100","rollForward":"latestFeature"}}' > global.json
+    - name: Every project
+      run: |
+        bad=0; : > build.log
+        for p in SpawnDev.ILGPU.ML SpawnDev.ILGPU.ML.Demo.Shared SpawnDev.ILGPU.ML.Demo SpawnDev.ILGPU.ML.DemoConsole Examples/{03,05,06,07,09,11}.*.Console tools/trellis2-harness SpawnDev.Phonemizer; do
+          t=$SECONDS; r=0; dotnet build "$p" -c Release --nologo -v q -clp:NoSummary >> build.log 2>&1 || r=$?; if [ $r -ne 0 ]; then bad=1; fi; echo "$p exit $r, $((SECONDS-t)) s"
+        done
+        grep -E "error [A-Z]+[0-9]+" build.log | sed -E 's/ \[.*//' | sort -u | head -60 || true
+        echo "RESULTS: $([ $bad = 0 ] && echo compiled || echo ERRORS)"; exit $bad
+  cpu:
+    strategy:
+      fail-fast: false
+      matrix:
+        filter:
+        - OperatorRef_,RopeStyle_,Gemma4_GraphBuilder_,Loops_ThatNote,Arcsine_,ShapedRows_TakenWhereFaster,TFLite_Operators_,Onnx_NodeTests_1,Onnx_RuntimeOperators_,Qwen4Mtp_Drafts,GGUFSplit_
+    name: cpu ${{ matrix.filter }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults: { run: { shell: bash } }
+    steps:
+    - uses: actions/checkout@v5
+    - uses: actions/setup-dotnet@v5
+      with: { dotnet-version: 10.0.x }
+    - run: echo '{"sdk":{"version":"10.0.100","rollForward":"latestFeature"}}' > global.json
+    - run: dotnet build SpawnDev.ILGPU.ML.Demo -c Release --nologo -v q -clp:ErrorsOnly
+    - name: Tests
+      continue-on-error: true
+      env:
+        PMT_LANES: CPUTests
+        PMT_FILTER: ${{ matrix.filter }}
+      run: dotnet test PlaywrightMultiTest/PlaywrightMultiTest.csproj -c Release --nologo 2>&1 | tee pmt.log | grep -vE "^\s*(Passed|Skipped) "
+    - name: Results
+      if: always()
+      run: |
+        python3 - <<'PY'
+        import json, sys
+        d = json.load(open('_mldump/playwright-latest.json', encoding='utf-8'))
+        t = [x for x in d['tests'] if str(x.get('name')).startswith('CPUTests.')]
+        n = {r: sum(x['result'] == r for x in t) for r in ('Pass', 'Skip')}
+        bad = [x for x in t if x['result'] not in n]
+        for x in bad: print(f"{x['name']}: {x['result']}, {x.get('durationMs')} ms\n    {str(x.get('error'))[:900]}")
+        print(f"RESULTS: Failed: {len(bad)} Passed: {n['Pass']} Skipped: {n['Skip']}")
+        sys.exit(1 if bad or not n['Pass'] else 0)
+        PY
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: cpu-${{ strategy.job-index }}
+        path: |
+          pmt.log
+          _mldump/playwright-latest.json
+          PlaywrightMultiTest/init_status.log
