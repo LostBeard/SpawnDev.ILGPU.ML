@@ -63,10 +63,14 @@ public abstract partial class MLTestBase
         if (!graph.Nodes.Any(n => n.OpType == "Mul" && n.Outputs.Contains("logits")))
             throw new Exception("final 'logits' must be produced by the soft-cap Mul (cap * tanh).");
 
-        // Without a cap, "logits" comes straight from the MatMul (no Tanh).
-        var (plain, _, _, _, _) = GGUFGraphBuilder.BuildGraph(MakeGemma4Model(withPostNorms: false));
+        // A file that says nothing means 30, llama.cpp's default for this kind.
+        var (silent, _, _, _, _) = GGUFGraphBuilder.BuildGraph(MakeGemma4Model(withPostNorms: false));
+        if (!silent.Nodes.Any(n => n.OpType == "Tanh") || !silent.Nodes.Any(n => n.OpType == "MatMul" && n.Outputs.Contains("logits_presoftcap")))
+            throw new Exception("a file without the soft cap's key is capped at 30.");
+        // With the cap written as 0, "logits" comes straight from the MatMul (no Tanh).
+        var (plain, _, _, _, _) = GGUFGraphBuilder.BuildGraph(MakeGemma4Model(withPostNorms: false, logitSoftCap: 0f));
         if (plain.Nodes.Any(n => n.OpType == "Tanh"))
-            throw new Exception("no soft-cap metadata -> no Tanh expected.");
+            throw new Exception("a soft cap of 0 -> no Tanh expected.");
         if (!plain.Nodes.Any(n => n.OpType == "MatMul" && n.Outputs.Contains("logits")))
             throw new Exception("without a cap, the LM-head MatMul should output 'logits' directly.");
 
@@ -350,7 +354,7 @@ public abstract partial class MLTestBase
     /// <summary>Minimal F32 gemma4 model. BuildGraph only constructs nodes + extracts weights (no
     /// execution), so tiny consistent dims suffice. <paramref name="withPostNorms"/> adds the
     /// post_attention_norm / post_ffw_norm tensors that trigger the norm-sandwich.</summary>
-    private static GGUFModel MakeGemma4Model(bool withPostNorms, float logitSoftCap = 0f)
+    private static GGUFModel MakeGemma4Model(bool withPostNorms, float? logitSoftCap = null)
     {
         const int embd = 8, ffn = 16, vocab = 4;
         var raw = new List<byte>();
@@ -386,7 +390,7 @@ public abstract partial class MLTestBase
             ["gemma4.feed_forward_length"] = (long)ffn,
             ["gemma4.context_length"] = 64L,
         };
-        if (logitSoftCap > 0f) meta["gemma4.final_logit_softcapping"] = logitSoftCap;
+        if (logitSoftCap is float cap) meta["gemma4.final_logit_softcapping"] = cap;
 
         return new GGUFModel
         {

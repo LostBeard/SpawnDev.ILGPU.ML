@@ -143,7 +143,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     /// (<see cref="Training.GraphAutograd.AddLora"/>), the same unmerged math. Null = the base model.</param>
     /// <param name="expertCacheBytes">Mixture-of-experts models: device memory for the routed experts, see <see cref="InferenceSession.CreateFromGGUFStreamAsync"/>.</param>
     /// <param name="drafts">Whether to load the model's own block for speculative decoding (Qwen4's MTP block) and answer with it, see <see cref="UseDrafts"/>. Null: when that changes nothing but the speed, which
-    /// is on CUDA unless <see cref="FusedDequantMatMul.ShapedRows"/> is off. True: on every backend. False: never; the block of Qwen4-35B-A3B takes 528 MB of host memory, and prompts that run in parts about 160 MB of the
+    /// is on CUDA unless <see cref="FusedDequantMatMul.ShapedRows"/> is off or <see cref="FusedDequantMatMul.Int8ActGemv"/> on. True: on every backend. False: never; the block of Qwen4-35B-A3B takes 528 MB of host memory, and prompts that run in parts about 160 MB of the
     /// device for it. Ignored for a file without such a block, by the batch decoder, and with <paramref name="lora"/>: the block does not know the adapter.</param>
     /// <param name="mmproj">The model's vision tower, a GGUF file of its own (mmproj-*.gguf, <see cref="Qwen3VisionEncoder"/>): pictures can then be part of a prompt, see <see cref="Vision"/>. Read during the call
     /// only. For Qwen4 and Qwen3.5; other models refuse it, and the engine is then the session engine.</param>
@@ -199,9 +199,9 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
         catch { session.Dispose(); vision?.Dispose(); throw; }       // no tokenizer in the file, no room for the K/V store
     }
 
-    /// <summary>Whether a step of several tokens gives each the bits it has alone, so that drafts cannot change an answer: shown for CUDA with the shaped kernels for several rows
-    /// (Plans/qwen4-mtp-2026-12-22.md, "Bits").</summary>
-    private static bool DraftsChangeNoToken(Accelerator accelerator) => accelerator.AcceleratorType == AcceleratorType.Cuda && FusedDequantMatMul.ShapedRowsServe(accelerator);
+    /// <summary>Whether a step of several tokens gives each the bits it has alone, so that drafts cannot change an answer: shown for CUDA with the shaped kernels for several rows, on which every
+    /// type runs once the block is loaded (<see cref="FusedDequantMatMul.RowsAlike"/>, Plans/qwen4-mtp-2026-12-22.md, "Bits").</summary>
+    private static bool DraftsChangeNoToken(Accelerator accelerator) => accelerator.AcceleratorType == AcceleratorType.Cuda && FusedDequantMatMul.ShapedRowsServe(accelerator) && !FusedDequantMatMul.Int8ActGemv;
 
     private GgufGenerator(GgufBatchDecoder decoder, Accelerator accelerator, GGUFModel model)
     {

@@ -282,10 +282,12 @@ public abstract partial class MLTestBase
                 await Reaches(11, "the prompt is over");
                 await ple.ReadAhead(tokens[..8], 0, part)!.DisposeAsync();   // the file is cut right after this
             }
-            using (var cut = System.IO.File.Open(path, FileMode.Open, FileAccess.Write, FileShare.None)) cut.SetLength(end - 40);
-            await using (var s = System.IO.File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            // the file gets shorter after it was opened; one that is too short from the start is refused before anything is read
+            await using (var s = System.IO.File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
             {
                 var m = GGUFParser.Parse(whole); m.SourceStream = s; m.RawData = Array.Empty<byte>();
+                using (var cut = System.IO.File.Open(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)) cut.SetLength(end - 40);
+                await ExpectThrows<InvalidDataException>("a file that ended inside the table before it was opened", () => { GGUFParser.Parse(whole).SourceStream = s; return Task.CompletedTask; });
                 var table = m.Tensors.First(t => t.Name == "per_layer_token_embd.weight"); var all = Enumerable.Range(0, (int)table.Dimensions[1]).ToArray();
                 bool enabled = MappedRows.Enabled;
                 try

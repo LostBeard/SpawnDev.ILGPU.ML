@@ -227,10 +227,10 @@ public class ContribKernels(Accelerator accelerator)
 
     private static void RepeatsImpl(Index1D i, V tokens, V scores, int said, int vocabulary, int length)
     {
-        int places = said - length + 1, row = i / places, at = row * said + i % places, end = row * said + places, same = 1;
-        for (int k = 0; k < length - 1; k++) if (tokens[at + k] != tokens[end + k]) same = 0;
+        int places = said - length + 1, row = i / places, at = row * said + i % places, end = row * said + places, differs = 0;
+        for (int k = 0; k < length - 1; k++) if (tokens[at + k] != tokens[end + k]) differs = 1;      // from 0 to 1: Direct3D's compiler loses a note that goes from 1 to 0 (Loops_ThatNoteWhatDoesNotFit)
         int token = (int)tokens[at + length - 1];
-        if (same != 0 && token >= 0 && token < vocabulary) scores[row * vocabulary + token] = float.NegativeInfinity;
+        if (differs == 0 && token >= 0 && token < vocabulary) scores[row * vocabulary + token] = float.NegativeInfinity;
     }
 
     /// <summary>Words of letters, each letter a vector, and filters over a few letters.</summary>

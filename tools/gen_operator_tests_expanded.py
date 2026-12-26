@@ -895,8 +895,8 @@ print(f'  zero [2,3], neginf [1,1,6,6], ones [3,4]')
 # ============================================
 print('=== DepthToSpace CRD ===')
 
-x_d2s_crd = np.array([[[[1, 2], [3, 4]], [[5, 6], [7, 8]],
-                         [[9, 10], [11, 12]], [[13, 14], [15, 16]]]], dtype=np.float32)
+# two output channels: with one, CRD and DCR take the same blocks
+x_d2s_crd = np.arange(1, 33, dtype=np.float32).reshape(1, 8, 2, 2)
 r_crd = 2
 b_crd, c_in_crd, h_crd, w_crd = x_d2s_crd.shape
 c_out_crd = c_in_crd // (r_crd * r_crd)
@@ -907,10 +907,10 @@ for bx in range(b_crd):
             for wx in range(w_crd):
                 for dy in range(r_crd):
                     for dx in range(r_crd):
-                        out_d2s_crd[bx, cx, hy*r_crd+dy, wx*r_crd+dx] = x_d2s_crd[bx, cx*(r_crd*r_crd)+r_crd*dx+dy, hy, wx]
+                        out_d2s_crd[bx, cx, hy*r_crd+dy, wx*r_crd+dx] = x_d2s_crd[bx, cx*(r_crd*r_crd)+r_crd*dy+dx, hy, wx]
 tests['depth_to_space_crd'] = {
-    'op': 'DepthToSpace', 'description': '[1,4,2,2] blocksize=2 CRD mode -> [1,1,4,4]',
-    'input': {'shape': [1, 4, 2, 2], 'data': x_d2s_crd.flatten().tolist()},
+    'op': 'DepthToSpace', 'description': '[1,8,2,2] blocksize=2 CRD mode -> [1,2,4,4]',
+    'input': {'shape': [1, 8, 2, 2], 'data': x_d2s_crd.flatten().tolist()},
     'attributes': {'blocksize': 2, 'mode': 'CRD'},
     'expected': {'shape': list(out_d2s_crd.shape), 'data': out_d2s_crd.flatten().tolist()}
 }
