@@ -29,7 +29,7 @@ public sealed record GgufSupport(string Kind, GgufStanding Standing, GgufEngine 
     // Checked: a real file of the kind gave another engine's tokens. Known: its blocks were compared with llama.cpp's description of the kind (src/models), no real file yet. Plans/gguf-kinds-2026-12-25.md has the list with what is missing.
     private static readonly string[] CheckedKinds = { "qwen2", "qwen3", "llama", "gemma3", "gemma4", "qwen35", "qwen4exp", "gpt-oss", "gptoss", "lfm2" }, KnownKinds =
     {
-        "mistral", "mistral3", "gemma", "gemma2", "qwen2moe", "qwen3moe", "granite", "granitemoe", "minicpm", "internlm2", "arcee", "seed_oss", "smollm3", "olmo2", "exaone4", "glm4", "qwen35moe", "lfm2moe", "qwen3vl", "qwen3vlmoe", "muse-glimmer", "phi3", "hunyuan-dense", "nanbeige", "ernie4_5", "k2-horizon",
+        "inkling2", "inkling2_loop", "mistral", "mistral3", "gemma", "gemma2", "qwen2moe", "qwen3moe", "granite", "granitemoe", "minicpm", "internlm2", "arcee", "seed_oss", "smollm3", "olmo2", "exaone4", "glm4", "qwen35moe", "lfm2moe", "qwen3vl", "qwen3vlmoe", "muse-glimmer", "phi3", "hunyuan-dense", "nanbeige", "ernie4_5", "k2-horizon", "spark2_5", "granitehybrid", "falcon-h1", "mamba2", "nemotron_h", "lfm3", "minicpm5_moe", "qwen2vl", "nemotron_h_moe",
     };
 
     // Keys behind "<kind>." that the builder reads or that change nothing: what is not here is named in Missing. A trailing dot stands for all keys that begin so.
@@ -126,7 +126,7 @@ public sealed record GgufSupport(string Kind, GgufStanding Standing, GgufEngine 
     private static bool ChangesNothing(string kind, string name, object value) => (name, value) switch
     {
         ("attention.causal", true) or ("use_parallel_residual", false) or ("hidden_activation", _) => true,
-        ("expert_gating_func", _) => Convert.ToInt64(value) is var how && (kind is "lfm2moe" or "k2-horizon" ? how is 1 or 2 : how == (kind == "qwen4exp" ? 2 : 1)),       // 1 = softmax, 2 = a sigmoid for each (Qwen4's files say so, and llama.cpp takes the softmax for them)
+        ("expert_gating_func", _) => Convert.ToInt64(value) is var how && (kind is "lfm2moe" or "k2-horizon" or "minicpm5_moe" ? how is 1 or 2 : how == (kind == "qwen4exp" ? 2 : 1)),       // 1 = softmax, 2 = a sigmoid for each (Qwen4's files say so, and llama.cpp takes the softmax for them)
         ("expert_weights_scale", _) when kind == "lfm2moe" => true,                                             // not read by llama.cpp either
         ("expert_weights_scale" or "logit_scale" or "residual_scale" or "embedding_scale", not Array) => Convert.ToDouble(value) is 0 or 1,
         ("attention.scale" or "attention.clamp_kqv" or "attention.max_alibi_bias" or "attn_logit_softcapping" or "router_logit_softcapping" or "attention.temperature_scale" or "expert_group_count", not Array) => Convert.ToDouble(value) == 0,

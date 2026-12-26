@@ -101,6 +101,8 @@ public class RoPEOperator(OperatorRegistry reg) : IOnnxOperator
 ///     block it stands in. Its first min(budget, complete blocks up to q) entries are read, the rest may hold anything. Causal only.
 ///     The graph always has the input; while the step's last query still has all its blocks (FusedAttentionKernel.NeedsKeyList) it is not read and may
 ///     hold anything: attention is dense then, which gives the same bits.
+///     With relative_extent:i (Inkling 2) in[5] = each query's relative values [seqQ, n_heads, count], in[6] = the table [count, extent] (GGUF's order), in[7] = each query's own sink
+///     [seqQ, n_heads]: <see cref="Kernels.FusedAttentionKernel.RelativeScores"/>.
 /// out: [attn] [n_heads, seqQ, head_dim] (same layout as q).
 /// </summary>
 public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
@@ -214,6 +216,12 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisp
             if (!Kernels.FusedAttentionKernel.NeedsKeyList((long)kvOffset + seqQ, keyBlockSize, keyBudget)) keyBlocks = null;
         }
 
+        Kernels.FusedAttentionKernel.RelativeScores? relative = null;
+        if (ctx.GetInt("relative_extent", 0) is var extent && extent > 0)
+        {
+            var table = ctx.Inputs[6]; relative = new(ctx.Inputs[5].Data, table.Data, ctx.Inputs[7].Data, table.ElementCount / extent, extent);
+        }
+
         // seq_major_out: the graph builder sets this when it has DROPPED the post-attention Transpose[0,2,1,3],
         // so FusedAttention must write its output directly in seq-major [1,seq,heads,hd] layout (p[11]).
         bool seqMajor = ctx.GetInt("seq_major_out", 0) == 1;
@@ -234,19 +242,19 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisp
             int kvRowStride = k.Shape[^2] * k.Shape[^1]; // maxSeq * hd — the store's per-head element pitch
             if (k.DType == TensorDataType.Float16)
                 reg.FusedAttention.ForwardStrided(q.Data, k.HalfData, v.HalfData, ctx.Outputs[0].Data,
-                    nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize, scoreCap);
+                    nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize, scoreCap, relative);
             else if (LowPWeightDispatch.IsLowP(k))
                 reg.FusedAttention.ForwardStrided(q.Data, k.AsView<BFloat16>(), v.AsView<BFloat16>(), ctx.Outputs[0].Data,
-                    nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize, scoreCap);
+                    nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize, scoreCap, relative);
             else
                 reg.FusedAttention.ForwardStrided(q.Data, k.Data, v.Data, ctx.Outputs[0].Data,
-                    nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize, scoreCap);
+                    nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize, scoreCap, relative);
             return;
         }
-        if (keyBlocks != null || scoreCap > 0f)   // one pass without a cache: K / V are contiguous
+        if (keyBlocks != null || scoreCap > 0f || relative != null)   // one pass without a cache: K / V are contiguous
         {
             reg.FusedAttention.ForwardStrided(q.Data, k.Data, v.Data, ctx.Outputs[0].Data,
-                nHeads, kvHeads, seqQ, seqKV, headDim, causal, effWindow, kvOffset, scale, seqKV * headDim, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize, scoreCap);
+                nHeads, kvHeads, seqQ, seqKV, headDim, causal, effWindow, kvOffset, scale, seqKV * headDim, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize, scoreCap, relative);
             return;
         }
 

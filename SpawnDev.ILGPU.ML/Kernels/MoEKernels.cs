@@ -4,6 +4,21 @@ using ILGPU.Runtime;
 
 namespace SpawnDev.ILGPU.ML.Kernels;
 
+/// <summary>What an expert's gate g and up u (both already times the expert's own number) become, with two numbers alpha and limit.</summary>
+public enum ExpertActivation
+{
+    /// <summary>gpt-oss: SwiGLU with a slope alpha, both held inside limit, and one added to u.</summary>
+    SwiGluOai = 0,
+    /// <summary>silu(g) * u.</summary>
+    Silu = 1,
+    /// <summary>gelu(g) * u, the tanh form.</summary>
+    Gelu = 2,
+    /// <summary>Inkling 2: alpha * tanh(g / alpha) * sigmoid(g) * limit * tanh(u / limit).</summary>
+    Situ = 3,
+    /// <summary>relu(g) * u. Experts without a gate, relu(u)^2 (Nemotron 3), have their up matrix at both places.</summary>
+    Relu = 4,
+}
+
 /// <summary>
 /// MoE (mixture-of-experts) specific GPU kernels. Currently the gpt-oss / OpenAI-MoE activation.
 /// The routing (router matmul, top-k, softmax-over-selected, weighted combine) lives in
@@ -57,6 +72,34 @@ public class MoEKernels
         float yu = MathF.Max(-limit, MathF.Min(up, limit));
         float glu = xg / (1f + MathF.Exp(alpha * (-xg)));
         return glu * (yu + 1f);
+    }
+
+    /// <summary>One value of an expert's activation.</summary>
+    internal static float ActivationOf(int kind, float gate, float up, float alpha, float limit) =>
+        kind == (int)ExpertActivation.Silu ? ActivationKernels.SwiGluOf(gate, up) : kind == (int)ExpertActivation.Gelu ? ElementWiseKernels.GatedGeluTanhOf(gate, up, 0f)
+        : kind == (int)ExpertActivation.Situ ? InklingKernels.SituOf(gate, up, alpha, limit) : kind == (int)ExpertActivation.Relu ? (gate < 0f ? 0f : gate * up) : SwiGluOaiOf(gate, up, alpha, limit);
+
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _reluSquared;
+
+    /// <summary>output[i] = relu(x[i])^2.</summary>
+    public void ReluSquared(ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> output, int count) =>
+        (_reluSquared ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(ReluSquaredImpl))(count, x, output);
+
+    private static void ReluSquaredImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> output) { float v = x[i]; output[i] = v < 0f ? 0f : v * v; }
+
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, float, float>? _activateRows;
+
+    /// <summary>output[r, :] = activation(f * gate[r, :], f * up[r, :]) for rows of <paramref name="width"/> values, f = plan[<paramref name="factors"/> + r]: rows of several experts, each with its expert's own number.</summary>
+    public void ActivateRows(ArrayView1D<float, Stride1D.Dense> gate, ArrayView1D<float, Stride1D.Dense> up, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> plan,
+        int factors, int rows, int width, ExpertActivation activation, float alpha, float limit) =>
+        (_activateRows ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, float, float>(ActivateRowsImpl))
+            (rows * width, gate, up, output, plan, factors, width, (int)activation, alpha, limit);
+
+    private static void ActivateRowsImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> gate, ArrayView1D<float, Stride1D.Dense> up, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> plan,
+        int factors, int width, int kind, float alpha, float limit)
+    {
+        float by = plan[factors + i / width];
+        output[i] = ActivationOf(kind, gate[i] * by, up[i] * by, alpha, limit);
     }
 
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,

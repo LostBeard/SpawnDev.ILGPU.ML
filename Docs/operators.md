@@ -93,7 +93,7 @@ These use `OperatorInputReader.Require` (sync readback on desktop; throws if unr
 | `SimplifiedLayerNormalization` | ONNX Runtime's name for it, with an optional bias. |
 | `LayerNormalization` | Mean-centered — not interchangeable with the above. |
 
-Internal (names of this library, not of a file): `FusedAttention`, `FusedLinear`, `FusedScaledMatMul`, `RoPE`, `ShortConv`, `AddRMSNorm`, `SiLU`, `Affine`, `SkipAdd` and others.
+Internal (names of this library, not of a file): `FusedAttention`, `FusedLinear`, `FusedScaledMatMul`, `RoPE`, `ShortConv`, `Mamba2`, `CausalTaps`, `DepthMix`, `RowClip`, `AddRMSNorm`, `SiLU`, `Affine`, `SkipAdd` and others.
 
 ### From MediaPipe
 

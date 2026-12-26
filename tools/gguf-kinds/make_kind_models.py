@@ -70,10 +70,50 @@ class Model:
     def short_conv(self, b, taps=3):
         self.add(b + 'shortconv.conv.weight', [taps, self.embd], .2, 1.2); self.linear(b + 'shortconv.in_proj', self.embd, 3 * self.embd); self.linear(b + 'shortconv.out_proj', self.embd, self.embd)
 
+    # Mamba 2: in place of the heads (Granite 4 H), beside them (Falcon-H1), or alone
+    def mamba(self, b, heads=8, dim=16, states=8, groups=1, taps=4, norm=True):
+        inner = heads * dim; channels = inner + 2 * groups * states
+        for k, v in (('conv_kernel', taps), ('inner_size', inner), ('state_size', states), ('time_step_rank', heads), ('group_count', groups)): self.key('ssm.' + k, v)
+        self.linear(b + 'ssm_in', self.embd, inner + channels + heads); self.add(b + 'ssm_conv1d.weight', [taps, channels], .3, 1); self.add(b + 'ssm_conv1d.bias', [channels], 0, .6); self.add(b + 'ssm_dt.bias', [heads], -2, 3)
+        self.add(b + 'ssm_a', [1, heads], -1.5, 2.6); self.add(b + 'ssm_d', [1, heads], 1, .8); self.linear(b + 'ssm_out', inner, self.embd, 1.2)
+        if norm: self.add(b + 'ssm_norm.weight', [inner // groups, groups], 1, .8)
+
+    def granite_h(self, attention=(1,), feed=None, **sizes):
+        self.key('attention.head_count_kv', [self.kv if l in attention else 0 for l in range(self.layers)])
+        for l in range(self.layers):
+            b = f'blk.{l}.'; self.norm(b + 'attn_norm'); self.attention(b) if l in attention else self.mamba(b, **sizes); self.norm(b + 'ffn_norm'); feed(self, b) if feed else self.gated(b)
+        return self
+
+    def falcon_h(self, **sizes):
+        for l in range(self.layers):
+            b = f'blk.{l}.'; self.norm(b + 'attn_norm'); self.attention(b); self.mamba(b, **sizes); self.add(b + 'ffn_norm', [self.embd], 1, .8); self.gated(b)
+        return self
+
+    def mamba_only(self, **sizes):
+        self.drop('attention.head_count_kv', 'attention.key_length', 'attention.value_length', 'rope.dimension_count', 'rope.freq_base'); self.key('attention.head_count', 0); self.key('feed_forward_length', 0)
+        for l in range(self.layers): self.norm(f'blk.{l}.attn_norm'); self.mamba(f'blk.{l}.', **sizes)
+        return self
+
+    # Nemotron 3: a block is one part. m: Mamba 2, a: attention, f: MLP or experts. Rows of numbers: one for each block that has experts
+    def nemotron(self, parts, feed=None, **sizes):
+        self.key('attention.head_count_kv', [self.kv if p == 'a' else 0 for p in parts]); self.key('feed_forward_length', [self.ff if p == 'f' else 0 for p in parts])
+        for l, p in enumerate(parts):
+            b = f'blk.{l}.'; self.norm(b + 'attn_norm')
+            if p == 'm': self.mamba(b, **sizes)
+            elif p == 'a': self.attention(b)
+            elif feed: feed(self, b, l)
+            else: self.gated(b, gate=False)
+        return self
+
     # a gate of its own for the output of the heads, and norms before and behind both parts
     def muse(self):
         for l in range(self.layers):
             b = f'blk.{l}.'; self.norm(b + 'attn_norm'); self.attention(b, qk='head'); self.linear(b + 'attn_gate', self.embd, self.heads * self.head); self.norm(b + 'post_attention_norm'); self.norm(b + 'ffn_norm'); self.gated(b); self.norm(b + 'post_ffw_norm')
+        return self
+
+    # queries, keys and values in one matrix, one gate for each head
+    def spark(self):
+        for l in range(self.layers): b = f'blk.{l}.'; self.norm(b + 'attn_norm'); self.attention(b, fused=True); self.linear(b + 'attn_gate', self.embd, self.heads, 3); self.norm(b + 'ffn_norm'); self.gated(b)
         return self
 
     # norms of the embedding in groups; a gate on the heads and norms for each of them, which its largest model has
@@ -82,6 +122,12 @@ class Model:
             b = f'blk.{l}.'; self.norm(b + 'attn_norm'); self.attention(b, qk='each' if gate else None)
             if gate: self.linear(b + 'attn_gate', self.embd, self.heads * self.head)
             self.norm(b + 'ffn_norm'); feed(self, b) if feed and l >= dense else self.gated(b)
+        return self
+
+    # a gate for every value of the heads, no norms on queries and keys, experts in all blocks but the first
+    def minicpm5(self, feed):
+        for l in range(self.layers):
+            b = f'blk.{l}.'; self.norm(b + 'attn_norm'); self.attention(b); self.linear(b + 'attn_gate', self.embd, self.heads * self.head); self.norm(b + 'ffn_norm'); feed(self, b) if l > 0 else self.gated(b)
         return self
 
     def qwen35(self, feed=None, behind=False):
@@ -100,6 +146,19 @@ class Model:
         for l in range(self.layers):
             b = f'blk.{l}.'; self.norm(b + 'attn_norm'); self.attention(b, qk='head') if l in attention else self.short_conv(b); self.norm(b + 'ffn_norm')
             feed(self, b) if feed and l > 0 else self.gated(b)
+        return self
+
+    # LFM2's convolutions, a gate for each head, windows in some blocks and rotary factors in the others, norms behind both parts
+    def lfm3(self, attention, windows, taps=7, behind=True):
+        n = range(self.layers); self.key('attention.head_count_kv', [self.kv if l in attention else 0 for l in n]); self.key('attention.sliding_window_pattern', [l in windows for l in n]); self.key('attention.sliding_window', WINDOW); self.key('shortconv.l_cache', taps)
+        if set(attention) - set(windows): turned(self)
+        for l in n:
+            b = f'blk.{l}.'; self.norm(b + 'attn_norm')
+            if l in attention: self.attention(b, qk='head'); self.linear(b + 'attn_gate', self.embd, self.heads, 3)
+            else: self.short_conv(b, taps)
+            if behind: self.norm(b + 'post_attention_norm')
+            self.norm(b + 'ffn_norm'); self.gated(b)
+            if behind: self.norm(b + 'post_ffw_norm')
         return self
 
     # windows in every block but each third one, whose heads are wider; feed_forward beside the experts
@@ -121,6 +180,34 @@ class Model:
             for n, x in (('gate', 48), ('up', 48), ('down', self.embd)): self.add(b + f'ffn_{n}_exps.bias', [x, 4], 0, .6)
         return self
 
+    # attention over the depth, short convolutions with a rest, positions as a learned bias of the scores; the looped form runs some blocks several times, steered by what the time before gave
+    def inkling(self, full, kv, taps=4, block=2, rel=4, extent=24, padded=VOCAB + 8, scales=False, loop=None):
+        E, H, D = self.embd, self.heads, self.head; self.drop('rope.freq_base'); self.tensors.pop()      # output_norm is written again below
+        self.key('vocab_size', padded); self.key('vocab_size_unpadded', VOCAB); self.tensors[0][1] = [E, padded]; self.key('rope.dimension_count', 0); self.key('attention.head_count', [H] * self.layers); self.key('attention.head_count_kv', kv)
+        self.key('attention.sliding_window', WINDOW); self.key('attention.sliding_window_pattern', [l not in full for l in range(self.layers)]); self.key('shortconv.l_cache', taps); self.key('attn_res.block_size', block)
+        self.key('attention.relative_length', rel); self.key('attention.relative_extent', extent); self.key('attention.qk_clip', 5.0); self.key('attention.relative_clip', 2.5); self.key('attention.log_scale_floor', 8); self.key('attention.log_scale_alpha', .4)
+        self.key('activation.situ_beta', 1.5); self.key('activation.situ_linear_beta', 2.5); self.key('expert_weights_scale', 2.0); self.key('expert_count', 6); self.key('expert_used_count', 2); self.key('expert_feed_forward_length', 48); self.key('final_logit_softcapping', 9.0)
+        self.norm('token_embd_norm'); self.norm('output_norm'); self.add('output_res_query.weight', [E], 0, 3); self.linear('output', E, padded, 4)
+        for l in range(self.layers):
+            b, k, whole = f'blk.{l}.', kv[l] * D, l in full
+            self.linear(b + 'attn_q', E, H * D); self.linear(b + 'attn_k', E, k); self.linear(b + 'attn_v', E, k); self.linear(b + 'attn_output', H * D, E, 1.2); self.linear(b + 'attn_gate', E, H * D)
+            self.add(b + 'attn_q_clip.weight', [D, H], 1, .8); self.linear(b + 'attn_sink_proj', E, H, 1); self.linear(b + 'attn_rel', E, rel * H); self.add(b + 'attn_rel_bias.weight', [rel, extent if whole else WINDOW], 0, 2.5); self.add(b + 'attn_rel_clip.weight', [rel, H], 1, .8)
+            for n, w in (('attn_k', k), ('attn_v', k), ('attn_post', E), ('ffn_post', E)): self.add(b + n + '_conv.weight', [taps, w], .2, 1.2)
+            if whole:
+                for n in 'qkv': self.norm(b + f'attn_{n}_inp_norm')
+                for n in 'kv': self.linear(b + f'attn_{n}_conv_proj', E, taps * kv[l], .6)
+            else: self.norm(b + 'attn_norm')
+            if l: self.add(b + 'attn_res_query.weight', [E, 3 if whole else 1], 0, 3)
+            self.add(b + 'ffn_res_query.weight', [E], 0, 3); self.norm(b + 'ffn_norm'); self.linear(b + 'ffn_gate_inp', E, 6, 3); self.add(b + 'exp_probs_b.bias', [6], 0, 1)
+            self.add(b + 'ffn_gate_up_exps.weight', [E, 96, 6], 0, 1.5 * math.sqrt(12 / E)); self.add(b + 'ffn_down_exps.weight', [48, E, 6], 0, 1.5 * math.sqrt(12 / 48))
+            if scales: self.add(b + 'ffn_gate_up_exps.scale', [6], 1, .8); self.add(b + 'ffn_down_exps.scale', [6], 1, .8)
+        if loop:
+            start, end, count, rank = loop; self.key('loop.start', start); self.key('loop.end', end); self.key('loop.count', count); self.key('loop.gate_rank', rank); self.key('loop.varying', False)
+            for l in range(start, end):
+                b = f'blk.{l}.'; self.add(b + 'loop_msg_query.weight', [E, 4], 0, 3)
+                for n in ('q', 'k', 'v', 'ffn'): self.linear(b + f'loop_{n}_ctrl_down', 2 * E, rank); self.linear(b + f'loop_{n}_ctrl_gain', rank, E); self.linear(b + f'loop_{n}_ctrl_forget', rank, E)
+        return self
+
     def blocks(self, pre=('attn_norm', 'ffn_norm'), post=(), feed=None, **attention):
         for l in range(self.layers):
             b = f'blk.{l}.'
@@ -136,6 +223,15 @@ def experts(*a, **k): return lambda m, b: m.experts(b, *a, **k)
 def chosen(m, b): m.experts(b, 6, 2, 48); m.add(b + 'exp_probs_b.bias', [6], 0, 1)
 def shared(m, b, ff):
     for n, x, y in (('gate', m.embd, ff), ('up', m.embd, ff), ('down', ff, m.embd)): m.linear(b + f'ffn_{n}_shexp', x, y)
+# experts without a gate; count, used and ff are numbers, or a row with one for each block
+def bare(count, used, ff, latent=0):
+    def feed(m, b, l):
+        of = lambda v: v[l] if isinstance(v, list) else v; n, w, x = of(count), of(ff), latent or m.embd
+        m.key('expert_count', max(count) if isinstance(count, list) else count); m.key('expert_used_count', used); m.key('expert_feed_forward_length', ff)
+        m.linear(b + 'ffn_gate_inp', m.embd, n, 3); m.add(b + 'exp_probs_b.bias', [n], 0, 1); m.add(b + 'ffn_up_exps.weight', [x, w, n], 0, 1.5 * math.sqrt(12 / x)); m.add(b + 'ffn_down_exps.weight', [w, x, n], 0, 1.5 * math.sqrt(12 / w))
+        if latent: m.linear(b + 'ffn_latent_down', m.embd, x); m.linear(b + 'ffn_latent_up', x, m.embd)
+        m.linear(b + 'ffn_up_shexp', m.embd, 80); m.linear(b + 'ffn_down_shexp', 80, m.embd)
+    return feed
 def turned(m): return m.add('rope_freqs.weight', [m.head // 2], 3, 3)
 def long_rope(m):
     half = m.meta['phi3.rope.dimension_count'] // 2; m.add('rope_factors_long.weight', [half], 3, 3); m.add('rope_factors_short.weight', [half], 1.1, .2)
@@ -194,6 +290,23 @@ CASES = [lambda: Model('llama', 'llama').blocks(),
     lambda: Model('k2-horizon', 'k2-horizon', tied=False, attention__group_norm_groups=2, attention__layer_norm_rms_epsilon=0.01).k2(gate=False),
     lambda: Model('k2-horizon, gated heads and experts', 'k2-horizon', tied=False, attention__group_norm_groups=4, leading_dense_block_count=1, expert_feed_forward_length=48, expert_shared_count=1, expert_shared_feed_forward_length=80, expert_weights_norm=True, expert_weights_scale=2.5, expert_gating_func=2).k2(feed=lambda m, b: (chosen(m, b), shared(m, b, 80))),
     lambda: Model('k2-horizon, plain weights of its experts', 'k2-horizon', tied=False, leading_dense_block_count=1, expert_feed_forward_length=48).k2(feed=chosen),
+    lambda: Model('inkling2', 'inkling2', layers=5).inkling(full=(1, 4), kv=[2, 4, 2, 1, 4]),
+    lambda: Model('inkling2, three taps, blocks of three, scaled experts', 'inkling2', layers=4).inkling(full=(2,), kv=[1, 2, 2, 4], taps=3, block=3, rel=8, extent=64, scales=True),
+    lambda: Model('inkling2_loop', 'inkling2_loop', layers=6).inkling(full=(1, 3), kv=[2, 4, 2, 4, 1, 2], loop=(2, 4, 3, 8)),
+    lambda: Model('spark2_5', 'spark2_5', layers=5, tied=False, attention__sliding_window=WINDOW, attention__sliding_window_pattern=[True, True, True, False, True], rope__freq_base=50000.0, rope__freq_base_swa=1000.0, rope__dimension_count=8, rope__dimension_count_swa=HEAD).spark(),
+    lambda: Model('spark2_5, one base, linear rope scaling', 'spark2_5', attention__sliding_window=WINDOW, attention__sliding_window_pattern=[False, True, False, True], rope__scaling__type='linear', rope__scaling__factor=4.0).spark(),
+    lambda: Model('granitehybrid', 'granitehybrid', embedding=.5, embedding_scale=6.0, residual_scale=0.4, logit_scale=2.5, attention__scale=0.11, rope__scaling__finetuned=False).granite_h(attention=(1, 3)),
+    lambda: Model('granitehybrid, experts, turned, two groups', 'granitehybrid', embedding=.5, embedding_scale=6.0, residual_scale=0.4, logit_scale=2.5, attention__scale=0.11, expert_shared_feed_forward_length=80).granite_h(attention=(2,), feed=experts(4, 2, FF, 80), groups=2, states=12),
+    lambda: Model('falcon-h1', 'falcon-h1', tied=False, rope__freq_base=1000000.0).falcon_h(heads=6, states=24, norm=False),
+    lambda: Model('falcon-h1, a norm over each of two groups, two taps', 'falcon-h1').falcon_h(heads=4, states=16, groups=2, taps=2),
+    lambda: Model('mamba2', 'mamba2', tied=False).mamba_only(states=16),
+    lambda: Model('nemotron_h', 'nemotron_h', layers=6, tied=False, attention__layer_norm_epsilon=.05).drop('attention.layer_norm_rms_epsilon').nemotron('mfamff', groups=2, states=12),
+    lambda: Model('nemotron_h_moe', 'nemotron_h_moe', layers=5, attention__layer_norm_epsilon=1e-5, expert_shared_feed_forward_length=80, expert_shared_count=1, expert_weights_norm=True, expert_weights_scale=2.5).nemotron('mfafm', bare(6, 2, 48)),
+    lambda: Model('nemotron_h_moe, narrow experts, other numbers in each block', 'nemotron_h_moe', layers=5, attention__layer_norm_epsilon=1e-5, expert_shared_feed_forward_length=80, expert_shared_count=1, expert_weights_norm=False, moe_latent_size=32).nemotron('fmfaf', bare([6, 0, 4, 0, 5], [2, 0, 1, 0, 3], [48, 0, 32, 0, 64], 32)),
+    lambda: Model('lfm3', 'lfm3', layers=6, rope__freq_base=50000.0, rope__freq_base_swa=1000.0).lfm3(attention=(1, 3, 4), windows=(3,)),
+    lambda: Model('lfm3, two taps, no norms behind, windows wherever it has heads', 'lfm3', kv=4, rope__freq_base=50000.0, rope__freq_base_swa=3000.0).lfm3(attention=(1, 2), windows=(1, 2), taps=2, behind=False),
+    lambda: Model('minicpm5_moe', 'minicpm5_moe', kv=1, tied=False, leading_dense_block_count=1, expert_feed_forward_length=48, expert_shared_count=1, expert_weights_norm=True, expert_weights_scale=3.66).minicpm5(lambda m, b: (chosen(m, b), shared(m, b, 48))),
+    lambda: Model('qwen2vl', 'qwen2vl', tied=False, rope__dimension_sections=[2, 3, 3, 0]).blocks(bias=True),
 ]
 
 

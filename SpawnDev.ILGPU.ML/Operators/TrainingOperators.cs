@@ -346,6 +346,7 @@ public class FusedAttentionGradOperator(OperatorRegistry reg) : IOnnxOperator
         if (ctx.GetInt("seq_major_q", 0) != 1 || ctx.GetInt("seq_major_kv", 0) != 1 || ctx.GetInt("seq_major_out", 0) != 1)
             throw new NotSupportedException("FusedAttentionGrad: only the seq-major layout (seq_major_q/kv/out = 1)");
         if (ctx.GetFloat("score_cap", 0f) > 0f) throw new NotSupportedException("FusedAttentionGrad: training a model with capped attention scores (Gemma 2)");
+        if (ctx.GetInt("relative_extent", 0) > 0) throw new NotSupportedException("FusedAttentionGrad: training a model whose attention scores know the distance (Inkling 2)");
         var q = ctx.Inputs[0]; var k = ctx.Inputs[1];
         int heads = ctx.GetInt("n_heads", 0), hd = ctx.GetInt("head_dim", 0);
         if (heads <= 0 || hd <= 0) throw new NotSupportedException("FusedAttentionGrad: n_heads and head_dim attributes are required");

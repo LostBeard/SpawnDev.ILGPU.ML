@@ -15,6 +15,8 @@ public enum ExpertScoring
     Sigmoid = 2,
     /// <summary>A number of each expert is added to its probability for the choice, and not for the weight.</summary>
     Biased = 4,
+    /// <summary>With <see cref="Sigmoid"/>: the sum of the chosen ones counts as it is, however small (Inkling 2). Without it <see cref="ExpertRouter.LeastSum"/> is the least.</summary>
+    AnySum = 8,
 }
 
 /// <summary>
@@ -33,8 +35,10 @@ public sealed class ExpertRouter : IDisposable
     public const int MaxExperts = 512, MaxTopK = 16;
     /// <summary>Ints of an expert in the table of places: where its gate, up and down matrices begin.</summary>
     public const int PlacesOfExpert = 3;
+    /// <summary>An expert's own numbers: what is added to its probability for the choice, what its output is multiplied by, and what its gate and up products are multiplied by before the activation.</summary>
+    public const int NumbersOfExpert = 3;
     /// <summary>The least the sum of the chosen sigmoids is taken for (the smallest normal half: llama.cpp's build_moe_ffn).</summary>
-    internal const float LeastSum = 6.103515625e-5f;
+    internal const float LeastSum = 6.103515625e-5f, NoSum = 1e-20f;       // the second: what is added where any sum counts
     /// <summary>Word 0 of the step while every expert was found: -1, the largest uint, so that Atomic.Min keeps the first block.</summary>
     public const uint NothingMissing = uint.MaxValue;
 
@@ -64,13 +68,14 @@ public sealed class ExpertRouter : IDisposable
     /// <summary>
     /// <paramref name="logits"/> [tokens, experts] -> each token's <paramref name="topK"/> largest (equal ones: the lower index), their weights by <paramref name="scoring"/> times <paramref name="weightScale"/>, and the
     /// plan for tokens x topK pairs: first ExpertsDown's, behind it ExpertsGateUp's. A pair's row in act is token * topK + its place among the token's experts, in rising order.
+    /// <paramref name="ofExpert"/>: <see cref="NumbersOfExpert"/> numbers for each expert, or null (nothing added, all times one).
     /// The plan of a block with a missing expert points at place 0 for it, inside the pool. A logit that is not a number stops the step too: its token's experts are written as -1.
     /// </summary>
     public void Route(ArrayView1D<float, Stride1D.Dense> logits, ArrayView1D<int, Stride1D.Dense> places, ArrayView1D<uint, Stride1D.Dense> step, ArrayView1D<int, Stride1D.Dense> plan,
         int block, int tokens, int experts, int topK, float weightScale, ExpertScoring scoring = ExpertScoring.Softmax, ArrayView1D<float, Stride1D.Dense>? ofExpert = null)
     {
         if (!Supports(experts, topK)) throw new NotSupportedException($"ExpertRouter: {topK} of {experts} experts on {_accelerator.AcceleratorType}");
-        if (ofExpert == null && _neutral == null) { var values = new float[2 * MaxExperts]; for (int e = 0; e < MaxExperts; e++) values[2 * e + 1] = 1f; _neutral = _accelerator.Allocate1D(values); }
+        if (ofExpert == null && _neutral == null) { var values = new float[NumbersOfExpert * MaxExperts]; for (int e = 0; e < MaxExperts; e++) values[NumbersOfExpert * e + 1] = values[NumbersOfExpert * e + 2] = 1f; _neutral = _accelerator.Allocate1D(values); }
         _route ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<uint, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>,
             int, int, int, int, int, float, int>(RouteImpl);
         _route(new KernelConfig(tokens, _threads), logits, ofExpert ?? _neutral!.View, places, step, plan, _threads, block, tokens, experts, topK, weightScale, (int)scoring);
@@ -112,7 +117,7 @@ public sealed class ExpertRouter : IDisposable
         for (int e = me; e < experts; e += threads) 
         {
             int size = Order(logits[row + e]);
-            if ((scoring & (int)ExpertScoring.Biased) != 0 && size != int.MaxValue) size = Order(ProbabilityOf(logits, row, experts, e, (scoring & (int)ExpertScoring.Sigmoid) != 0) + ofExpert[2 * e]);
+            if ((scoring & (int)ExpertScoring.Biased) != 0 && size != int.MaxValue) size = Order(ProbabilityOf(logits, row, experts, e, (scoring & (int)ExpertScoring.Sigmoid) != 0) + ofExpert[NumbersOfExpert * e]);
             order[e] = size;
         }
         Group.Barrier();
@@ -140,9 +145,9 @@ public sealed class ExpertRouter : IDisposable
             }
             for (int i = 0; i < topK; i++) { float x = logits[row + chosen[i]], w = sigmoid ? SigmoidOf(x) : MathF.Exp(x - largest); weight[i] = w; sum += w; }
             if (ofAll) { sum = 0f; if (sigmoid) sum = 1f; else for (int e = 0; e < experts; e++) sum += MathF.Exp(logits[row + e] - largest); }
-            if (sigmoid && sum < LeastSum) sum = LeastSum;
+            if (sigmoid && (scoring & (int)ExpertScoring.AnySum) != 0) sum += NoSum; else if (sigmoid && sum < LeastSum) sum = LeastSum;
             float inverse = 1f / sum;
-            for (int i = 0; i < topK; i++) weight[i] = weight[i] * inverse * ofExpert[2 * chosen[i] + 1] * weightScale;
+            for (int i = 0; i < topK; i++) weight[i] = weight[i] * inverse * ofExpert[NumbersOfExpert * chosen[i] + 1] * weightScale;
             // by expert, so that a token's sum does not depend on the order of its logits
             for (int i = 1; i < topK; i++)
                 for (int j = i; j > 0; j--)
@@ -162,7 +167,7 @@ public sealed class ExpertRouter : IDisposable
                 missing += gate < 0 ? 1 : 0;
                 int bits = (int)Interop.FloatAsInt(weight[i]);
                 plan[pair] = Math.Max(down, 0); plan[pairs + pair] = bits; plan[2 * pairs + pair] = pair;
-                plan[gateUp + pair] = Math.Max(gate, 0); plan[gateUp + pairs + pair] = Math.Max(up, 0); plan[gateUp + 2 * pairs + pair] = token;
+                plan[gateUp + pair] = Math.Max(gate, 0); plan[gateUp + pairs + pair] = Math.Max(up, 0); plan[gateUp + 2 * pairs + pair] = token; plan[gateUp + 3 * pairs + pair] = (int)Interop.FloatAsInt(ofExpert[NumbersOfExpert * e + 2]);
                 step[at + i] = number ? (uint)e : uint.MaxValue; step[at + topK + i] = (uint)bits;
             }
             if (missing > 0) Atomic.Min(ref step[0], (uint)block);

@@ -464,7 +464,7 @@ public class GGUFModel
     /// <summary>Number of KV heads (for GQA).</summary>
     public long AttentionHeadCountKV => GetMetadataInt($"{Architecture}.attention.head_count_kv", 0);
 
-    /// <summary>Vocabulary size.</summary>
+    /// <summary>Vocabulary size: the tokens the model can answer with. A matrix of a model may have more rows than that (Inkling 2), which only make its number a round one.</summary>
     public long VocabSize
     {
         get
@@ -475,7 +475,7 @@ public class GGUFModel
             // that carries an embedded tokenizer (the 9 GB model exposed it; test.gguf has no tokenizer).
             var tokens = GetMetadataStringArray("tokenizer.ggml.tokens");
             if (tokens is { Length: > 0 }) return tokens.Length;
-            return GetMetadataInt($"{Architecture}.vocab_size", 0);
+            return GetMetadataInt($"{Architecture}.vocab_size_unpadded", GetMetadataInt($"{Architecture}.vocab_size", 0));
         }
     }
 

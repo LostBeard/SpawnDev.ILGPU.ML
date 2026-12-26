@@ -66,9 +66,9 @@ public abstract partial class MLTestBase
                         if (b == nanBlock && p / topK == nanToken) continue;                                            // not a number: nothing of this token is used
                         int place = (b * experts + picks[b][p]) * ExpertRouter.PlacesOfExpert;
                         int gate = Math.Max(places[place], 0), up = Math.Max(places[place + 1], 0), down = Math.Max(places[place + 2], 0);
-                        // down: place, weight, row of act; then gate, up, row of x (FusedDequantMatMul.ExpertDownPlanInts, ExpertGateUpPlanInts)
-                        int[] got = { plan[p], plan[2 * pairs + p], plan[3 * pairs + p], plan[4 * pairs + p], plan[5 * pairs + p] }, want = { down, p, gate, up, p / topK };
-                        if (!got.SequenceEqual(want)) throw new Exception($"{at}, block {b}, pair {p}: down, row, gate, up, token = {string.Join(", ", got)}, expected {string.Join(", ", want)}");
+                        // down: place, weight, row of act; then gate, up, row of x, factor (FusedDequantMatMul.ExpertDownPlanInts, ExpertGateUpPlanInts)
+                        int[] got = { plan[p], plan[2 * pairs + p], plan[3 * pairs + p], plan[4 * pairs + p], plan[5 * pairs + p], plan[6 * pairs + p] }, want = { down, p, gate, up, p / topK, BitConverter.SingleToInt32Bits(1f) };
+                        if (!got.SequenceEqual(want)) throw new Exception($"{at}, block {b}, pair {p}: down, row, gate, up, token, factor = {string.Join(", ", got)}, expected {string.Join(", ", want)}");
                         worst = Math.Max(worst, Math.Abs(BitConverter.Int32BitsToSingle(plan[pairs + p]) - weights[b][p]));
                     }
                 }
@@ -139,21 +139,26 @@ public abstract partial class MLTestBase
     /// hits and uploads the host's lead to. The outputs differ only by the rounding of the weights.
     /// </summary>
     [TestMethod(Timeout = 600000)]
-    public Task MoE_ChosenOnTheDevice_MatchesTheHost() => RunTest(async accelerator =>
+    public Task MoE_ChosenOnTheDevice_MatchesTheHost() => ChosenOnTheDevice(looped: false);
+    /// <summary>The same for a model that goes through some of its blocks several times (Inkling-2-Mini): every pass is a block of its own for the router, and all of them share the store's experts of the one block.</summary>
+    [TestMethod(Timeout = 600000)]
+    public Task MoE_ChosenOnTheDevice_LoopedBlocks_MatchTheHost() => ChosenOnTheDevice(looped: true);
+    private Task ChosenOnTheDevice(bool looped) => RunTest(async accelerator =>
     {
         bool cpu = accelerator.AcceleratorType == AcceleratorType.CPU;
         if (!new ExpertRouter(accelerator).Supports(8, 2)) throw new UnsupportedTestException("no launch over several experts here: the host chooses");
         int nEmbd = 512, nFf = 256, nExpert = cpu ? 6 : 20, topK = cpu ? 2 : 4, matrix = nEmbd * nFf, blocks = cpu ? 2 : 4;
+        int[] visits = !looped ? Enumerable.Range(0, blocks).ToArray() : cpu ? new[] { 0, 1, 1 } : new[] { 0, 1, 2, 1, 2, 3 }; int passes = visits.Length;
         int[] steps = cpu ? new[] { 1, 2, 1 } : new[] { 1, 1, 3, 1, MoEOperator.FewTokens, 2, 1, 1 };
         var mix = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, float>(AddScaledTo);
         var report = new List<string>();
-        foreach (var (gateUp, downType) in cpu ? new[] { (GGMLType.Q4_K, GGMLType.Q6_K) } : new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType.IQ3_XXS, GGMLType.IQ3_S), (GGMLType.IQ2_XXS, GGMLType.Q3_K) })
+        foreach (var (gateUp, downType) in cpu || looped ? new[] { (GGMLType.Q4_K, GGMLType.Q6_K) } : new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType.IQ3_XXS, GGMLType.IQ3_S), (GGMLType.IQ2_XXS, GGMLType.Q3_K) })
         {
             var rng = new Random(700 + (int)gateUp); var types = new Dictionary<string, GGMLType>(); var file = new Dictionary<string, byte[]>();
             for (int b = 0; b < blocks; b++)
                 foreach (var (part, type) in new[] { ("gate", gateUp), ("up", gateUp), ("down", downType) }) { types[$"{part}{b}"] = type; file[$"{part}{b}"] = MakeBlocks(type, nExpert * matrix, rng); }
             float[] Values(int n, float scale) => Enumerable.Range(0, n).Select(_ => (float)(rng.NextDouble() * 2 - 1) * scale).ToArray();
-            var fresh = steps.Select(T => Enumerable.Range(0, blocks).Select(_ => Values(T * nEmbd, 2e-3f)).ToArray()).ToArray();
+            var fresh = steps.Select(T => Enumerable.Range(0, passes).Select(_ => Values(T * nEmbd, 2e-3f)).ToArray()).ToArray();
             using var none = accelerator.Allocate1D<float>(4);
             var routers = Enumerable.Range(0, blocks).Select(_ => accelerator.Allocate1D(Values(nExpert * nEmbd, 100f))).ToArray();
             var resident = file.ToDictionary(f => f.Key, f => AllocatePadded(accelerator, f.Value));
@@ -169,7 +174,7 @@ public abstract partial class MLTestBase
                         foreach (var (name, bytes) in file) store.Fill(name, bytes);
                         store.Open((nExpert + 3) * new[] { "gate0", "up0", "down0" }.Sum(n => (file[n].Length / nExpert + 255L) / 256 * 256), topK);
                     }
-                    using var routing = routed ? new ExpertRouting(accelerator, Enumerable.Range(0, blocks).Select(b => new[] { $"gate{b}", $"up{b}", $"down{b}" }).ToArray(), nExpert, topK, MoEOperator.FewTokens) { Ahead = ahead } : null;
+                    using var routing = routed ? new ExpertRouting(accelerator, visits.Select(b => new[] { $"gate{b}", $"up{b}", $"down{b}" }).ToArray(), nExpert, topK, MoEOperator.FewTokens) { Ahead = ahead } : null;
                     using var registry = new OperatorRegistry(accelerator) { QuantizedWeightTypes = types, Experts = store, Routing = routing };
                     using var moe = new MoEOperator(registry);
                     if (moe.DispatchDependsOnData == ahead) throw new Exception($"ahead: {ahead}, but the launches are said to depend on data: {moe.DispatchDependsOnData}");      // whether a step can be recorded
@@ -182,26 +187,26 @@ public abstract partial class MLTestBase
                             var given = fresh[s].Select(f => accelerator.Allocate1D(f)).ToArray(); var x = given.Select(_ => accelerator.Allocate1D<float>(n)).ToArray(); var y = given.Select(_ => accelerator.Allocate1D<float>(n)).ToArray();
                             try
                             {
-                                async Task Block(int b)
+                                async Task Block(int v)
                                 {
-                                    mix((Index1D)n, given[b].View, b == 0 ? given[1].View : y[b - 1].View, x[b].View, b == 0 ? 0f : feed);
+                                    int b = visits[v]; mix((Index1D)n, given[v].View, v == 0 ? given[1].View : y[v - 1].View, x[v].View, v == 0 ? 0f : feed);
                                     var blank = new Tensor(none.View, new[] { 1, 4 }, "blank");
                                     await moe.ExecuteAsync(new OnnxOpContext
                                     {
-                                        Inputs = new Tensor[] { new(x[b].View, new[] { T, nEmbd }, "x"), new(routers[b].View, new[] { nExpert, nEmbd }, $"router{b}"), null!, blank, null!, blank, null!, blank, null! },
-                                        Outputs = new[] { new Tensor(y[b].View, new[] { T, nEmbd }, "out") },
-                                        Attributes = new Dictionary<string, object> { ["n_expert"] = (long)nExpert, ["n_expert_used"] = (long)topK, ["n_ff"] = (long)nFf, ["w_scale"] = 1.25f, ["act"] = "silu" },
+                                        Inputs = new Tensor[] { new(x[v].View, new[] { T, nEmbd }, "x"), new(routers[b].View, new[] { nExpert, nEmbd }, $"router{b}"), null!, blank, null!, blank, null!, blank, null! },
+                                        Outputs = new[] { new Tensor(y[v].View, new[] { T, nEmbd }, "out") },
+                                        Attributes = new Dictionary<string, object> { ["n_expert"] = (long)nExpert, ["n_expert_used"] = (long)topK, ["n_ff"] = (long)nFf, ["w_scale"] = 1.25f, ["act"] = "silu", ["visit"] = looped ? (long)v : -1L },
                                         Pool = pool, InputNames = new[] { "x", $"router{b}", "", $"gate{b}", "", $"up{b}", "", $"down{b}", "" }, Registry = registry,
                                         QuantizedWeights = store != null ? null : resident.ToDictionary(r => r.Key, r => (ArrayView1D<byte, Stride1D.Dense>)r.Value.View),
                                     });
                                     if (moe.LastRoute != (routed ? "routed" : "one-launch")) throw new Exception($"{gateUp} / {downType}, {T} tokens: ran {moe.LastRoute}");
                                 }
-                                for (int b = 0; b < blocks; b++) await Block(b);
+                                for (int v = 0; v < passes; v++) await Block(v);
                                 if (ahead)
-                                    for (int first = 0, stop; (stop = await routing!.SettleAsync(store, first, blocks, T)) >= 0; first = stop + 1)
+                                    for (int first = 0, stop; (stop = await routing!.SettleAsync(store, first, passes, T)) >= 0; first = stop + 1)
                                     {
                                         stops++;
-                                        for (int b = stop; b < blocks; b++) await Block(b);
+                                        for (int v = stop; v < passes; v++) await Block(v);
                                     }
                                 await accelerator.SynchronizeAsync();
                                 foreach (var o in y) outputs.Add(await o.CopyToHostAsync<float>());
@@ -215,7 +220,7 @@ public abstract partial class MLTestBase
 
                 double largest = (await Run(false, false, false)).Outputs.Max(o => o.Max(v => Math.Abs((double)v)));
                 feed = (float)(2e-3 / largest);
-                foreach (bool stored in new[] { false, true })
+                foreach (bool stored in looped ? new[] { true } : new[] { false, true })
                 {
                     var host = await Run(stored, false, false); double top = host.Outputs.Max(o => o.Max(v => Math.Abs((double)v)));
                     foreach (bool ahead in new[] { false, true })
@@ -226,11 +231,11 @@ public abstract partial class MLTestBase
                             for (int i = 0; i < got.Outputs[o].Length; i++)
                             {
                                 double off = Math.Abs((double)got.Outputs[o][i] - host.Outputs[o][i]) / top;
-                                if (!(off < 1e-5)) throw new Exception($"{what}: step {o / blocks}, block {o % blocks}, value {i} is {got.Outputs[o][i]:G9}, with the host's choice {host.Outputs[o][i]:G9} (largest {top:G4})");
+                                if (!(off < 1e-5)) throw new Exception($"{what}: step {o / passes}, block {o % passes}, value {i} is {got.Outputs[o][i]:G9}, with the host's choice {host.Outputs[o][i]:G9} (largest {top:G4})");
                                 worst = Math.Max(worst, off);
                             }
                         if (got.Hits != host.Hits || got.Misses != host.Misses) throw new Exception($"{what}: {got.Hits} hits and {got.Misses} uploads, with the host's choice {host.Hits} and {host.Misses}");
-                        if (stored && ahead && (got.Stops < steps.Length / 2 || got.Stops > steps.Length * blocks)) throw new Exception($"{what}: the steps stopped {got.Stops} times");
+                        if (stored && ahead && (got.Stops < steps.Length / 2 || got.Stops > steps.Length * passes)) throw new Exception($"{what}: the steps stopped {got.Stops} times");
                         if (!stored && got.Stops != 0) throw new Exception($"{what}: a step stopped although no expert can be missing");
                         report.Add($"{what}: worst {worst:E1}" + (stored ? $", {got.Misses} uploads, {got.Stops} stops" : ""));
                     }

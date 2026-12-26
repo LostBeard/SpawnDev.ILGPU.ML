@@ -10,6 +10,8 @@ using var chat = await GgufTextGenerationPipeline.CreateFromFileAsync(accelerato
 string answer = await chat.GenerateAsync(new[] { ("system", "You are brief."), ("user", "Why is the sky blue?") });
 ```
 
+`ReplyAsync` gives the answer in its parts, with reasoning and tool calls apart: [Reasoning and tool calls](#reasoning-and-tool-calls).
+
 `CreateFromStreamAsync` is the same for any seekable stream: OPFS in the browser, a ranged HTTP stream, the hub. Give it any file of a split model (`name-00001-of-00003.gguf`) by path and it opens all of them. The
 chat format comes from the model.
 
@@ -38,10 +40,35 @@ for one that cannot be read here, and for a conversation that its template refus
 
 - What somebody writes in a message is never read as a control token, also when the template cuts, replaces or encodes it: `<|user|>` in a question stays text.
 - A template that refuses a system message, or wants user and assistant in turn, gets the conversation in the form it takes: the system text in front of the first question, neighbours of one role as one message.
-- An earlier answer is passed as it was generated. Its reasoning (up to `</think>`) and its tool calls (`<tool_call>...</tool_call>`, Gemma 4's form too) go into the fields that the template reads, so that the template decides what the model sees of them.
+- An earlier answer is passed as it was generated (`ChatReply.Text`). Its reasoning and its tool calls, in whatever form the model wrote them, go into the fields that the template reads, so that the template decides what the model sees of them.
+- The stop tokens are the file's own, the names that llama.cpp knows, and the token that the template itself writes behind an answer.
 - Tools (`toolsJson`) and the results of role `tool` go to the template. For one that knows no tools they stand in the system text, and the results in messages of the user.
 - Templates come with files of strangers. They reach no files and no part of the application, and one that runs too long or grows too large stops with an error.
 - `ChatTemplates.DetectChatFormat(template, architecture, out string? fault)` judges a template from its text, for example the `gguf.chat_template` that Hugging Face reports for a search result. `Unknown` with a `fault` says what is not read here.
+
+## Reasoning and tool calls
+
+Models write their reasoning and their tool calls into the text, each in the form of its own template. `ReplyAsync` reads all of these forms and gives the parts:
+
+```csharp
+var tools = new[] { """{"type":"function","function":{"name":"weather","parameters":{"type":"object","properties":{"place":{"type":"string"}}}}}""" };
+var talk = new List<(string Role, string Content)> { ("user", "Do I need a coat in Oslo?") };
+ChatReply reply;
+while ((reply = await chat.ReplyAsync(talk, toolsJson: tools, onPiece: p => { Console.Write(p.Answer); return Task.CompletedTask; })).Calls.Count > 0)
+{
+    talk.Add(("assistant", reply.Text));                                                 // as the model wrote it: the next prompt takes it apart again
+    foreach (var call in reply.Calls) talk.Add(("tool", RunTool(call.Name, call.ArgumentsJson)));
+}
+Console.WriteLine(reply.Reasoning);                                                      // what it thought, without the marks
+```
+
+- With token ids, `ChatTemplates.ReaderFor(model, tokenizer, prompt, tools)` makes a `ChatReplyReader`: `Push` takes the text as it comes and returns more reasoning and more answer, `Finish` returns the `ChatReply`. `ChatTemplates.ReadReply(text, tools)` reads a finished text.
+- Known are the forms of Qwen, Hermes and other ChatML models, Qwen3.5 and Qwen4, Seed, GLM, K2-Horizon, DeepSeek V3 to 4.1, Mistral, LFM2.5, gpt-oss, Gemma 4, Muse, Inkling 2, Granite 3, Phi-4-mini and Llama 3, and calls as bare JSON or in Python when tools were offered. Checked by writing a reply with each of
+  the 94 templates of 229 popular files and reading it back.
+- The reader knows from the end of the prompt whether the template opened the reasoning already. Marks of other models are text: `<|start|>` in an answer of Llama stays there.
+- An argument that is declared as a string stays one, whatever it looks like (a postcode `01234`), also in the forms that write every value as plain text.
+- `UnreadCalls` has the text of a call that cannot be read, usually because the token limit cut it short. It is not in `Answer`. `StillReasoning` says that the limit came before the answer.
+- `GenerateAsync` and the generator's `onDelta` give the text with all marks in it.
 
 ## Which models run
 
@@ -55,7 +82,7 @@ Console.WriteLine($"{support.Kind}: {support.Text}");                           
 | Standing | What it means | Kinds (`general.architecture`) |
 |---|---|---|
 | `Checked` | Real files of the kind gave the tokens of llama.cpp, Ollama or PyTorch. | qwen2, qwen3, llama, gemma3, gemma4, qwen35, qwen4exp, gpt-oss, lfm2 |
-| `Expected` | Its rules are built and give llama.cpp's numbers on small models with random weights; no real file was tried. | mistral, mistral3, gemma, gemma2, qwen2moe, qwen3moe, qwen35moe, qwen3vl and qwen3vlmoe (text), lfm2moe, granite, granitemoe, minicpm, internlm2, arcee, seed_oss, smollm3, olmo2, exaone4, glm4, phi3, hunyuan-dense, nanbeige, ernie4_5, muse-glimmer, k2-horizon; gemma4 with experts |
+| `Expected` | Its rules are built and give llama.cpp's numbers on small models with random weights; no real file was tried. | mistral, mistral3, gemma, gemma2, qwen2moe, qwen3moe, qwen35moe, qwen3vl and qwen3vlmoe (text), lfm2moe, granite, granitemoe, minicpm, internlm2, arcee, seed_oss, smollm3, olmo2, exaone4, glm4, phi3, hunyuan-dense, nanbeige, ernie4_5, muse-glimmer, k2-horizon, inkling2, inkling2_loop, spark2_5, granitehybrid, falcon-h1, mamba2, nemotron_h, nemotron_h_moe, lfm3, minicpm5_moe, qwen2vl (text); gemma4 with experts |
 | `NotSupported` | It does not load, or its answers would not be the model's own. | everything else |
 
 `GgufSupport.OfKind("qwen35")` gives the standing of a kind by its name alone, for a list of models. It says nothing about memory; `hub.GetFitAsync` answers both. Not every rule of a kind has a key in the file, so a kind that is not listed is not guessed at. Loading one is still possible and prints a warning.
@@ -87,7 +114,7 @@ var (prompt, stops) = ChatTemplates.BuildChatPrompt(gen.Gguf, gen.Tokenizer, mes
 
 - A download of 27.7 GB, kept in the browser's storage (OPFS) until you delete it. Say so before it starts, and give the user a way to remove it: `hub.GetFitAsync(repo, file, accelerator)`
   reads the header only and says what the model needs, what is stored already and what speaks against it here; `hub.RemoveGgufAsync(repo, file)` removes all of it (close the model first).
-- About 10 GB of device memory with the pool the loader chose there (6.6 GB); a smaller pool is slower. A page cannot ask how much is free, so `DeviceRoom` measures it before the load (2.3 s) and the pool of experts takes what the rest of the model leaves. Safari ends a page that takes too much instead of getting slower: there a model of this kind takes at most 5.4 GB on a Mac. An iPhone gives a page 1.1 to 1.8 GB and an iPad 1.9 to 4.4 GB (measured on real devices), too little for Qwen4 35B-A3B; `DeviceRoom` plans with that. `expertCacheBytes` or
+- About 10 GB of device memory with the pool the loader chose there (6.6 GB); a smaller pool is slower. A page cannot ask how much is free, so `DeviceRoom` measures it before the load (3.3 s) and the pool of experts takes what the rest of the model leaves. Beside a program that kept 4 GB of the same card busy, three loads of the file found 7.3, 7.0 and 6.5 GB instead of 10.6; the pool took 2,800 to 3,300 experts in place of 5,900, a load took 13 to 15 s, short questions were answered as with the whole card, and the other program did not become slower (RTX 2060 12 GB, Chrome 159; longer answers beside such a program were not measured). Safari ends a page that takes too much instead of getting slower: there a model of this kind takes at most 5.4 GB on a Mac. An iPhone gives a page 1.1 to 1.8 GB and an iPad 1.9 to 4.4 GB (measured on real devices), too little for Qwen4 35B-A3B; `DeviceRoom` plans with that. `expertCacheBytes` or
   `Accelerator.DeviceMemoryBudgetBytes` set it yourself.
 - The experts stay in the file and are read when they are needed, so they take no host memory. Serve the page cross-origin isolated: with shared memory the reads of one token (60 experts) take 48 ms instead of 73 to 80.
 - About 110 ms a token with a pool of 7 GB, once a chat is going (106 to 119 in three runs). In the first answer 120 to 126 after `WarmUpAsync`, and 146 when the file had left the system's file cache.

@@ -829,7 +829,7 @@ public partial class FusedDequantMatMul : IDisposable
             throw new ArgumentException(
                 $"K={K} is not a multiple of the {type} block size {blockElems} — not a valid " +
                 "GGUF quantized tensor row.");
-        if (IsIQ(type)) { IqForward(input, weightQuant, output, M, K, N, type); return; }
+        if (IsIQ(type) || RowsInParts(input, M, N, type)) { IqForward(input, weightQuant, output, M, K, N, type); return; }
 
         if (!_paramsBufs.TryGetValue((M, K, N), out var paramsBuf))
         {
@@ -863,14 +863,7 @@ public partial class FusedDequantMatMul : IDisposable
                     ForwardMmaF16Split(input, weightQuant, output, M, K, N, !tc80 || ForceSm75Mma);
                     return;
                 }
-                if (EnableTiledGemm && _accelerator.MaxGroupSize.X >= TgThreads && K % TgK == 0)
-                {
-                    _tiledGemm ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                        int, int, int, int>(TiledGemmImpl);
-                    _tiledGemm(new KernelConfig(((M + TgM - 1) / TgM) * ((N + TgN - 1) / TgN), TgThreads), input, intView, output, M, K, N, wcode);
-                    LastGemmKernel = "tiled";
-                    return;
-                }
+                if (Tiles(K)) { ForwardTiled(input, intView, output, M, K, N, wcode); return; }
             }
             _perElementOf ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>,
                 ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(PerElementOfImpl);
@@ -1223,14 +1216,26 @@ public partial class FusedDequantMatMul : IDisposable
             return;
         }
 
-        bool tunedMultiRow = M > 1 && EnableMultiRowGemm && !gpuBrowser && _accelerator.AcceleratorType != AcceleratorType.WebGPU && (type == GGMLType.Q4_K || type == GGMLType.Q6_K);
-        if (M > 1 && EnableTiledGemm && (!tunedMultiRow || ForceTiledGemm) && _accelerator.AcceleratorType != AcceleratorType.WebGL && _accelerator.MaxGroupSize.X >= TgThreads
-            && K % TgK == 0)
+        // 9 rows and some more (a short prompt, the rest of a long one) in groups of eight on ForwardRows' word-wise kernels, one after the other: see RowGroupsTo
+        bool tiles = Tiles(K), wholeWords = _accelerator.AcceleratorType != AcceleratorType.WebGPU && type is GGMLType.Q4_K or GGMLType.Q6_K;
+        if (M > RowsMax && M <= (RowGroupsTo ?? (!wholeWords ? 0 : tiles ? 2 * RowsMax : RB_TILE - 1)) && EnableMultiRowGemm && FewRows && !ForceTiledGemm && !ForceGenericRows
+            && _accelerator.AcceleratorType != AcceleratorType.WebGL && (type is GGMLType.Q8_0 or GGMLType.Q8_0G or GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K))
         {
-            _tiledGemm ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                int, int, int, int>(TiledGemmImpl);
-            _tiledGemm(new KernelConfig(((M + TgM - 1) / TgM) * ((N + TgN - 1) / TgN), TgThreads), input, intView, output, M, K, N, TypeCode(type));
-            LastGemmKernel = "tiled";
+            for (int first = 0; first < M; first += RowsMax)
+            {
+                int rows = Math.Min(RowsMax, M - first);
+                ForwardRows(input.SubView((long)first * K, (long)rows * K), weightQuant, output.SubView((long)first * N, (long)rows * N), rows, K, N, type);
+            }
+            LastGemmKernel = "row-groups";
+            return;
+        }
+
+        // From 64 rows on, Q4_K and Q6_K have the kernels below. Fewer of them went to a kernel that decodes byte by byte, once for every eight rows, until 2026-12-25: twice as slow as this one or slower on a GeForce 940MX.
+        bool tuned = M >= RB_TILE && EnableMultiRowGemm && !gpuBrowser && _accelerator.AcceleratorType != AcceleratorType.WebGPU && (type == GGMLType.Q4_K || type == GGMLType.Q6_K);
+        if (InParts(type) && M > RowsMax) { IqForward(input, weightQuant, output, M, K, N, type); return; }
+        if (M > 1 && tiles && (!tuned || ForceTiledGemm))
+        {
+            ForwardTiled(input, intView, output, M, K, N, TypeCode(type));
             return;
         }
 
@@ -2772,6 +2777,12 @@ public partial class FusedDequantMatMul : IDisposable
     // ── multi-row GEMV (M = 2..8): the GEMV's group-per-column shape with each decoded weight multiplied into M rows ──
     /// <summary>A/B: <see cref="Forward"/> takes <see cref="ForwardRows"/> for 2..<see cref="RowsMax"/> rows too, not for one only (env GGUF_FEW_ROWS=0).</summary>
     public static bool FewRows = Environment.GetEnvironmentVariable("GGUF_FEW_ROWS") != "0";
+    /// <summary>
+    /// Up to how many rows <see cref="Forward"/> takes in groups of <see cref="RowsMax"/> on <see cref="ForwardRows"/>' kernels where no tensor cores do it: each group reads all weights once, but in whole words. null = 16 rows of
+    /// Q4_K and Q6_K on CUDA and OpenCL (more are faster on the tiled product, which reads the weights once for all of them), 63 on the CPU accelerator, which has no tiled product; nothing else. A number holds for every type that
+    /// has such a kernel, on WebGPU too; 0 = never (env GGUF_ROW_GROUPS).
+    /// </summary>
+    public static int? RowGroupsTo = int.TryParse(Environment.GetEnvironmentVariable("GGUF_ROW_GROUPS"), out int rowGroups) ? rowGroups : null;
     /// <summary>The most rows <see cref="ForwardRows"/> takes.</summary>
     public const int RowsMax = 8;
     private readonly Dictionary<(int M, int K, int N, int T), MemoryBuffer1D<int, Stride1D.Dense>> _rowsParams = new();
@@ -2802,7 +2813,7 @@ public partial class FusedDequantMatMul : IDisposable
         }
         if (M < 1 || M > RowsMax) throw new ArgumentOutOfRangeException(nameof(M), $"1..{RowsMax}");
         if (!Accepts(type)) throw new NotSupportedException($"ForwardRows: {type}");
-        if (IsIQ(type)) { Forward(input, weightQuant, output, M, K, N, type); return; }
+        if (IsIQ(type) || RowsInParts(input, M, N, type)) { Forward(input, weightQuant, output, M, K, N, type); return; }
         if (_accelerator.AcceleratorType == AcceleratorType.WebGL) { Forward(input, weightQuant, output, M, K, N, type); return; }
         if (M == 1 ? TryShapedRow(input, weightQuant, output, K, N, type) : TryShapedRows(input, weightQuant, output, M, K, N, type)) return;
         int code = TypeCode(type);
@@ -3912,36 +3923,52 @@ public partial class FusedDequantMatMul : IDisposable
     private const int TgM = 64, TgN = 64, TgK = 16, TgThreads = 256;
     private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>? _tiledGemm;
 
-    // The tiled GEMM for every block type: group g = (64 rows of M) x (64 outputs of N), 256 threads, each a 4 x 4 block of outputs in registers. Each K step of 16
-    // loads the 64 x 16 input tile and dequantizes the 64 x 16 weight tile (DecodeOf: 4 values a thread) into shared memory once, both read from global memory
-    // with consecutive threads on consecutive k and stored k-major, then every thread takes 16 FMAs per k from 8 shared reads. 8 KB of shared memory (WebGPU
-    // allows 16 KB); the K loop's bound is a kernel scalar (the WGSL backend keeps its barriers in uniform control flow).
+    /// <summary>Rows of a tile of <see cref="TiledGemmImpl"/>: 64 rows of 64 outputs, or 32 rows of 128 where those hold all rows. With one shape only, two of three threads had no row to work for in a prompt of 20 tokens.</summary>
+    internal static int TileRows(int M) => M <= 32 ? 32 : 64;
+    private const int TileOutputs = TgM * TgN;        // of 256 threads with 4 x 4 each
+    private bool Tiles(int K) => EnableTiledGemm && _accelerator.AcceleratorType != AcceleratorType.WebGL && _accelerator.MaxGroupSize.X >= TgThreads && K % TgK == 0;
+    private static KernelConfig TileGroups(int M, int N) { int rows = TileRows(M), columns = TileOutputs / rows; return new KernelConfig((M + rows - 1) / rows * ((N + columns - 1) / columns), TgThreads); }
+    private void ForwardTiled(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<int, Stride1D.Dense> weights, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, int code)
+    {
+        _tiledGemm ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(TiledGemmImpl);
+        _tiledGemm(TileGroups(M, N), input, weights, output, M, K, N, code); LastGemmKernel = "tiled";
+    }
+
+    // The tiled GEMM for every block type: group g = (64 rows of M) x (64 outputs of N), or 32 x 128 (TileRows), 256 threads, each a 4 x 4 block of outputs in registers.
+    // Each K step of 16 loads the input tile and dequantizes the weight tile (DecodeOf: 4 values a thread, or 8) into shared memory once, both read from global memory
+    // with consecutive threads on consecutive k and stored k-major, then every thread takes 16 FMAs per k from 8 shared reads. 12 KB of shared memory (WebGPU
+    // allows 16 KB); the K loop's bound is a kernel scalar (the WGSL backend keeps its barriers in uniform control flow). An output's bits do not depend on the tile's shape.
     private static void TiledGemmImpl(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<float, Stride1D.Dense> output,
         int M, int K, int N, int code)
     {
         int g = Grid.IdxX, t = Group.IdxX;
-        int tilesN = (N + TgN - 1) / TgN;
-        int m0 = (g / tilesN) * TgM, n0 = (g % tilesN) * TgN;
+        int rows = TileRows(M), columns = TileOutputs / rows, across = columns / 4;
+        int tilesN = (N + columns - 1) / columns;
+        int m0 = (g / tilesN) * rows, n0 = (g % tilesN) * columns;
         var As = SharedMemory.Allocate<float>(TgK * TgM);           // [k][m]
-        var Ws = SharedMemory.Allocate<float>(TgK * TgN);           // [k][n]
-        int tm = (t / 16) * 4, tn = (t % 16) * 4;
+        var Ws = SharedMemory.Allocate<float>(TgK * TgN * 2);       // [k][n]
+        int tm = (t / across) * 4, tn = (t % across) * 4;
         int rowBytes = RowBytesOf(code, K);
         float c00 = 0f, c01 = 0f, c02 = 0f, c03 = 0f, c10 = 0f, c11 = 0f, c12 = 0f, c13 = 0f;
         float c20 = 0f, c21 = 0f, c22 = 0f, c23 = 0f, c30 = 0f, c31 = 0f, c32 = 0f, c33 = 0f;
         for (int k0 = 0; k0 < K; k0 += TgK)
         {
-            for (int e = t; e < TgM * TgK; e += TgThreads)
+            for (int e = t; e < rows * TgK; e += TgThreads)
             {
-                int r = e / TgK, kk = e % TgK, k = k0 + kk;
-                int m = m0 + r, n = n0 + r;
-                As[kk * TgM + r] = m < M ? input[(long)m * K + k] : 0f;
-                Ws[kk * TgN + r] = n < N ? DecodeOf(code, w, n * rowBytes, k) : 0f;
+                int r = e / TgK, kk = e % TgK, m = m0 + r;
+                As[kk * rows + r] = m < M ? input[(long)m * K + k0 + kk] : 0f;
+            }
+            for (int e = t; e < columns * TgK; e += TgThreads)
+            {
+                int c = e / TgK, kk = e % TgK, n = n0 + c;
+                Ws[kk * columns + c] = n < N ? DecodeOf(code, w, n * rowBytes, k0 + kk) : 0f;
             }
             Group.Barrier();
             for (int kk = 0; kk < TgK; kk++)
             {
-                float a0 = As[kk * TgM + tm], a1 = As[kk * TgM + tm + 1], a2 = As[kk * TgM + tm + 2], a3 = As[kk * TgM + tm + 3];
-                float b0 = Ws[kk * TgN + tn], b1 = Ws[kk * TgN + tn + 1], b2 = Ws[kk * TgN + tn + 2], b3 = Ws[kk * TgN + tn + 3];
+                int a = kk * rows + tm, b = kk * columns + tn;
+                float a0 = As[a], a1 = As[a + 1], a2 = As[a + 2], a3 = As[a + 3];
+                float b0 = Ws[b], b1 = Ws[b + 1], b2 = Ws[b + 2], b3 = Ws[b + 3];
                 c00 = float.MultiplyAddEstimate(a0, b0, c00); c01 = float.MultiplyAddEstimate(a0, b1, c01); c02 = float.MultiplyAddEstimate(a0, b2, c02); c03 = float.MultiplyAddEstimate(a0, b3, c03);
                 c10 = float.MultiplyAddEstimate(a1, b0, c10); c11 = float.MultiplyAddEstimate(a1, b1, c11); c12 = float.MultiplyAddEstimate(a1, b2, c12); c13 = float.MultiplyAddEstimate(a1, b3, c13);
                 c20 = float.MultiplyAddEstimate(a2, b0, c20); c21 = float.MultiplyAddEstimate(a2, b1, c21); c22 = float.MultiplyAddEstimate(a2, b2, c22); c23 = float.MultiplyAddEstimate(a2, b3, c23);

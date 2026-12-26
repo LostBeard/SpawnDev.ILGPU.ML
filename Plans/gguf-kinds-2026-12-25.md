@@ -26,13 +26,19 @@ The number is how many of the 100 most downloaded repositories have the kind.
 | gemma4 | 7 | 12B, E2B and E4B checked (E2B and E4B on master, not in 5.8.85). In 5.8.85 3 to 6 % of the tokens of documents and code are wrong (the list of merges was ignored), fixed on master. The experts of the 26B-A4B are built (small model like llama.cpp's), the real 26B-A4B and the 31B not tried. |
 | qwen35moe (Qwen3.6 35B-A3B) | 6 | built, small model like llama.cpp's; no real file yet. |
 | muse-glimmer | 3 | built, small model like llama.cpp's; no real file yet. |
-| inkling2_loop | 2 | read, not built: it needs inkling2 first (residuals of the attention across blocks, a convolution with a state), then blocks that are gone through several times with a gate for each time. |
+| inkling2_loop (Inkling-2-Mini), inkling2 | 2 | built, three small models like llama.cpp's; no real file yet. Attention goes over a buffer of scores in several passes and a prompt's experts through the host: their speed is not measured. |
 | qwen3vl | 2 | text part built, also with experts; small models like llama.cpp's. Its vision tower as a GGUF file is not built (it hands pictures to the first blocks as well). |
 | qwen3 | 2 or 3 | checked, on the batch decoder |
 | qwen2, llama | - | checked, on the batch decoder |
 | qwen3moe | 1 | built, small model like llama.cpp's; no real file yet. |
 | lfm2moe | 1 | built, small models like llama.cpp's (both ways its experts are weighed); no real file yet. |
 | hunyuan-dense | 1 | built, small model like llama.cpp's; no real file yet. |
+| granitehybrid (Granite 4 H), falcon-h1, mamba2 | 1 | built: Mamba 2 in place of the heads, beside them, or alone; five small models like llama.cpp's; no real file yet. |
+| nemotron_h, nemotron_h_moe (Nemotron 3, Nemotron-H) | - | built: blocks of one part each, experts without a gate; three small models like llama.cpp's; no real file yet. Their widths (2688, 1856) are no multiples of 256, so their experts run one after the other: a grouped product for types with blocks of 32 would make a token faster. |
+| spark2_5 (Spark-X2.5, X2.6) | 3 | built (a gate for each head, windows with a rotary width of their own, exact GELU), two small models like llama.cpp's; no real file yet. |
+| lfm3 (LFM3-1.7B) | - | built (LFM2's convolutions, a gate for each head, norms behind both parts, windows with a rotary base of their own), two small models like llama.cpp's; no real file yet. Its decision models (`attention.causal` false) are refused. |
+| minicpm5_moe (MiniCPM5-15B-A2.5B) | - | built, small model like llama.cpp's; no real file yet. |
+| qwen2vl (Qwen2-VL, Qwen2.5-VL, UI-TARS) | - | text part built, small model like llama.cpp's; no real file yet. Its vision tower is not built. |
 | k2-horizon | 1 | built (norms over groups of values, a softplus gate on the attention, norms with weights for each head, experts with a sigmoid), small models like llama.cpp's; no real file yet. Not built: MoVA, the values of its 36B model, which come from 4 of 64 routed matrices. |
 | deepseek41, nemochonk | 1 each | not read yet |
 | lfm2 | - | 1.2B ran, but until 5.8.85 without the factors of its last norm (`token_embd_norm`, about 2.5) and without the window its files may set: the small models showed both. Since then the real LFM2.5-1.2B gives llama.cpp's log-probabilities: 0.0015 apart on average, 0.012 at most (F16; Q4_K_M against llama.cpp on the unpacked weights 0.016). |
@@ -42,6 +48,20 @@ The number is how many of the 100 most downloaded repositories have the kind.
 | gemma3n, mistral4, llama4 | - | not built |
 
 Six of the hundred do not name a kind.
+
+## By downloads
+
+On 2026-12-25 the 2,000 most downloaded GGUF repositories were counted by the downloads of the last month (703 million): 57 % are of a kind that was checked with a real file, 15 % of one that is expected to run, 28 % of one that does not run
+(speech, pictures and vision towers among them) or cannot be told from outside.
+
+| Kinds that do not run yet | Downloads, millions | |
+|---|---|---|
+| nemochonk (95B), deepseek41, deepseek4, glm5-next, glm4moe, bailingmoe3, hy_v4_flash | 7.8, 7.4, 3.1, 2.6, 1.7, 1.7, 0.9 | too large for the devices this library is for |
+| dflash | 7.8 | drafts for another model |
+| bert, gemma-embedding, nomic-bert | 5.7, 0.4, 0.4 | embeddings: next |
+| lfm3, qwen2vl, minicpm5_moe | 4.0, 3.9, 0.7 | built since (see above) |
+| qwen3next (80B), deepseek2 (GLM-4.7-Flash 30B, DeepSeek-Coder-V2-Lite 16B) | 2.4, 1.7 | after the embeddings |
+| flint, mistral4, laguna | 0.5, 0.5, 0.4 | later |
 
 ## What published files lack
 
@@ -56,12 +76,12 @@ with a real file, 34 of one that was compared through small models, 107 do not r
 | `F8_E4M3` | few files | done |
 | experts with gate and up in one tensor | gemma-4-26B-A4B of unsloth, Inkling | done |
 | chat templates | 16 files whose model runs get ChatML, because their own template is not one of ours: Mistral, Phi, Granite, OLMo 2, EXAONE 4, GLM 4, ERNIE 4.5, Hunyuan, gpt-oss, K2-Horizon and others | built (row 7) |
-| word splits `inkling2`, `spark2_5`, `seed-coder`, `tekken-num3` | Inkling, Spark, Seed-OSS | built, with 25 others of llama.cpp; being tested |
+| word splits `inkling2`, `spark2_5`, `seed-coder`, `tekken-num3` | Inkling, Spark, Seed-OSS | done, with 25 others of llama.cpp |
 | a single tensor over 2 GB | the output matrix of a 27B model in F16 | open |
-| kinds | dflash and gemma4-assistant (drafts for another model), nemochonk, deepseek41, spark2_5, inkling2_loop, qwen2vl, eagle3, granitehybrid, qwen3next, gemma3n, glm5-next | open |
+| kinds | dflash and gemma4-assistant (drafts for another model), nemochonk, deepseek41, eagle3, qwen3next, gemma3n, glm5-next | open |
 
 ## Order
 
 1. On a card with 12 GB: qwen35 9B, gemma3 4B, ministral-3 (mistral3), then qwen35moe and gemma4 26B-A4B, against llama.cpp.
-2. MoVA of k2-horizon (`attn_v_gate`, `attn_v_exps`), then inkling2 and inkling2_loop.
+2. MoVA of k2-horizon (`attn_v_gate`, `attn_v_exps`); the real Inkling-2-Mini (UD-Q2_K_XL, 8.5 GB).
 3. The other kinds that are not known: for each a look at its description and at llama.cpp (MIT) first, then a small file built for the test, then the real one.

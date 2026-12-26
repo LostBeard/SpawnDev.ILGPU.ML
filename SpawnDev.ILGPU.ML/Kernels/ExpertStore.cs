@@ -145,6 +145,13 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
             long scan = v * A("head_k_dim"), history = 3 * (2 * k + v);                       // a history of three rows, which has a staging copy
             bytes += 4 * (scan + 2 * history) + (InferenceSession.KeptStates + 1) * 4 * (scan + history);      // and the copies: those a later prompt goes on from, and the one a cancelled part of a prompt goes back to
         }
+        foreach (var n in graph.Nodes.Where(n => n.OpType == "Mamba2"))             // the state and the convolution's last rows, with the same copies
+        {
+            int A(string key) => (int)n.Attributes![key].GetInt64(); var s = new Mamba2Sizes(A("inner"), A("heads"), A("groups"), A("states"), graph.Initializers[n.Inputs[1]][^1]); long state = (long)s.Inner * s.States, rows = (long)s.Before * s.Row;
+            bytes += 4 * (state + 2 * rows) + (InferenceSession.KeptStates + 1) * 4 * (state + rows);
+        }
+        foreach (var n in graph.Nodes.Where(n => n.OpType == "CausalTaps"))         // rows by position, their staging copy, and the copies as above
+            bytes += 4L * (2 + InferenceSession.KeptStates + 1) * InklingKernels.RingRows((int)n.Attributes!["taps"].GetInt64()) * graph.Initializers[n.Inputs[1]][^1];
         // the parts of a prompt that wait between two blocks (PartsTogether): their residuals, and up to Qwen4's PLE block the n-gram embeddings
         long waiting = 4 * model.EmbeddingLength * (model.GetMetadataInt($"{model.Architecture}.hyper_connection.count", 1) + 1) * Math.Max(0, Math.Min(contextTokens, (long)PartsTogether * PromptChunk) - PromptChunk);
         promptBytes = waiting + 48 * 4 * model.EmbeddingLength * Math.Min(contextTokens, PromptChunk);   // 0.37 MB a row at 2,048 values: 48 rows of the model's width
@@ -162,7 +169,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         !graph.Nodes.Any(n => n.OpType == "MoE") ? 0 : WholeBytes(graph, model) + ReserveBytes(accelerator, graph, model, contextTokens, kv, out _) + besides;
 
     /// <summary>
-    /// A store with the quantized expert tensors of <paramref name="graph"/>'s MoE nodes declared (the n-th node is block n), or null when the experts stay
+    /// A store with the quantized expert tensors of <paramref name="graph"/>'s MoE nodes declared (the n-th node is block n, and one with the experts of an earlier node is that block again), or null when the experts stay
     /// in device memory whole. <paramref name="cacheBytes"/>: 0 = always whole; a size = always a pool of that size; null = a pool only when the device
     /// reports its free memory and the whole model with <see cref="ReserveBytes"/> for <paramref name="contextTokens"/> does not fit in it. <paramref name="besides"/>: more to keep free, for what else runs with the model. The loader fills the tensors, then calls
     /// <see cref="OpenFor"/>.
@@ -170,7 +177,7 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     public static ExpertStore? ForModel(Accelerator accelerator, ModelGraph graph, GGUFModel model, IReadOnlyDictionary<string, GGUFQuantizedWeight> quantized, long? cacheBytes, int contextTokens = 4096, KVCachePrecision kv = KVCachePrecision.BF16, long besides = 0)
     {
         if (cacheBytes == 0) return null;
-        var nodes = graph.Nodes.Where(n => n.OpType == "MoE").ToArray();
+        var nodes = graph.Nodes.Where(n => n.OpType == "MoE").DistinctBy(n => n.Inputs[ExpertInputs[0]]).ToArray();         // a looped block (Inkling-2-Mini) has a node for every pass
         if (nodes.Length == 0) return null;
         var tensors = model.Tensors.ToDictionary(t => t.Name);
         long SizeOf(GGUFTensorInfo t) => GGMLTypes.TypeSize(t.Type, model.GetTensorElementCount(t));

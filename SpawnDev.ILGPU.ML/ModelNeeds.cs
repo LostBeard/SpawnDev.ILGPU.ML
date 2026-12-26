@@ -35,7 +35,7 @@ public sealed record ModelNeeds(string Architecture, long FileBytes, long Weight
     public static ModelNeeds Of(GGUFModel model, long fileBytes, int contextTokens = 4096, KVCachePrecision kv = KVCachePrecision.BF16)
     {
         var graph = GraphOf(model, fileBytes); var tensors = model.Tensors.ToDictionary(t => t.Name); long experts = 0, fewest = 0;
-        foreach (var node in graph.Nodes.Where(n => n.OpType == "MoE"))
+        foreach (var node in graph.Nodes.Where(n => n.OpType == "MoE").DistinctBy(n => n.Inputs[ExpertStore.ExpertInputs[0]]))      // a looped block has a node for every pass
         {
             long block = ExpertStore.TensorsOf(node.Inputs).Select(n => tensors[n]).Sum(t => GGMLTypes.TypeSize(t.Type, model.GetTensorElementCount(t)));
             experts += block; fewest += block / node.Attributes!["n_expert"].GetInt32() * node.Attributes["n_expert_used"].GetInt32();

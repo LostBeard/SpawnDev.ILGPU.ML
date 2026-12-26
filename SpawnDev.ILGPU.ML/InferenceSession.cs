@@ -23,6 +23,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 {
     private readonly Accelerator _accelerator;
     private readonly OperatorRegistry _registry;
+    /// <summary>The operators this session runs with (tests: which way one of them took).</summary>
+    internal OperatorRegistry RegisteredOperators => _registry;
     /// <summary>The attention kernels of this session (tests read which of them served it).</summary>
     internal Kernels.FusedAttentionKernel FusedAttention => _registry.FusedAttention;
     private readonly GraphExecutor _executor;
@@ -3583,7 +3585,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         if (hasShortConv)
             (_convStateCache ??= new Kernels.ShortConvStateCache(_accelerator, _registry.ShortConv)).Reset();
         else { _convStateCache?.Dispose(); _convStateCache = null; }
-        bool hasRecurrent = _recompileGraph?.Nodes.Any(n => n.OpType is "GatedDeltaNet" or "PLEConv" or "BlockSelect") ?? false;
+        bool hasRecurrent = _recompileGraph?.Nodes.Any(n => n.OpType is "GatedDeltaNet" or "Mamba2" or "PLEConv" or "BlockSelect" or "CausalTaps") ?? false;
         if (hasRecurrent) { (_recurrentState ??= new Kernels.RecurrentStateCache(_accelerator)).Reset(); _recurrentState.MaxPositions = cache.MaxSeqLen; }
         else { _recurrentState?.Dispose(); _recurrentState = null; }
         _mtp?.Open(_accelerator, cache);

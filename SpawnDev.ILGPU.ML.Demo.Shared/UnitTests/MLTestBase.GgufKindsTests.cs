@@ -86,7 +86,7 @@ public abstract partial class MLTestBase
             foreach (var model in models)
             {
                 string name = model.GetProperty("name").GetString()!; string? differs; var seen = new List<double>();
-                if (accelerator.AcceleratorType == AcceleratorType.WebGL && model.GetProperty("tensors").EnumerateArray().Any(t => t[0].GetString()!.Contains(".ssm_"))) { Console.WriteLine($"[Kinds] {name}: not on WebGL, a delta net needs several stores a thread"); continue; }
+                if (accelerator.AcceleratorType == AcceleratorType.WebGL && model.GetProperty("tensors").EnumerateArray().Any(t => t[0].GetString()!.Contains(".ssm_alpha"))) { Console.WriteLine($"[Kinds] {name}: not on WebGL, a delta net needs several stores a thread"); continue; }
                 var truncate = GGUFGraphBuilder.YarnTruncate; if (GGUFGraphBuilder.IsGptOss(model.GetProperty("kind").GetString()!)) GGUFGraphBuilder.YarnTruncate = true;        // llama.cpp rounds the range of its YaRN, OpenAI's own code does not, and nor do we
                 try { differs = await KindDiffers(accelerator, model, tolerance(name), seen); } catch (Exception e) when (e is not UnsupportedTestException) { differs = $"{e.GetType().Name}: {e.Message}"; }
                 finally { GGUFGraphBuilder.YarnTruncate = truncate; }
