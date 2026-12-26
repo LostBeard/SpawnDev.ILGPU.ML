@@ -99,7 +99,7 @@ public abstract partial class MLTestBase
     /// K-quant super-block per row keeps every backend fast while still exercising the full
     /// fused-dequant path end-to-end.</summary>
     private static byte[] BuildTinyQuantizedLlamaGGUF(int embd, int vocab, int ffn, int ctx, Random rng,
-        string arch = "llama", int slidingWindow = 0, bool backwards = false)
+        string arch = "llama", int slidingWindow = 0, bool backwards = false, (string Key, object Value)[]? more = null)
     {
         // ── Tensor payloads (GGUF storage order: [N rows][K contiguous], ne fastest-first) ──
         byte[] F32Bytes(int count, float center = 0f, float spread = 0.5f)
@@ -150,7 +150,7 @@ public abstract partial class MLTestBase
         if (slidingWindow > 0)   // every second block global: this model's only block is windowed
             metadata = metadata.Append(($"{arch}.attention.sliding_window", (uint)slidingWindow)).Append(($"{arch}.attention.sliding_window_pattern", 2u)).ToArray();
 
-        return SerializeGGUF(tensors, metadata);
+        return SerializeGGUF(tensors, more == null ? metadata : metadata.Concat(more).ToArray());
     }
 
     /// <summary>Serialize tensors + metadata as a GGUF v3 blob (32-byte data alignment). Shared by the tiny
@@ -182,6 +182,8 @@ public abstract partial class MLTestBase
                 case float f: bw.Write((uint)6); bw.Write(f); break;    // GGUFValueType.Float32
                 case bool b: bw.Write((uint)7); bw.Write(b); break;     // GGUFValueType.Bool
                 case int[] a: bw.Write((uint)9); bw.Write((uint)5); bw.Write((ulong)a.Length); foreach (int x in a) bw.Write(x); break;   // GGUFValueType.Array of Int32
+                case float[] a: bw.Write((uint)9); bw.Write((uint)6); bw.Write((ulong)a.Length); foreach (float x in a) bw.Write(x); break;   // GGUFValueType.Array of Float32
+                case string[] a: bw.Write((uint)9); bw.Write((uint)8); bw.Write((ulong)a.Length); foreach (string x in a) WriteStr(x); break;   // GGUFValueType.Array of String
                 case bool[] flags: bw.Write((uint)9); bw.Write((uint)7); bw.Write((ulong)flags.Length); foreach (bool x in flags) bw.Write(x); break;   // GGUFValueType.Array of Bool
                 default: throw new ArgumentException($"unsupported test metadata type {value.GetType()}");
             }

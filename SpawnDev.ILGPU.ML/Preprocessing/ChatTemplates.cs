@@ -374,7 +374,7 @@ public static partial class ChatTemplates
         }
     }
 
-    private static void AppendPythonString(System.Text.StringBuilder sb, string s)
+    internal static void AppendPythonString(System.Text.StringBuilder sb, string s)
     {
         sb.Append('"');
         foreach (char c in s)
@@ -469,6 +469,9 @@ public static partial class ChatTemplates
                     Ids(tok, "<turn|>"));
         if (format == ChatFormat.Qwen4)   // its own first system turn and tool section: nothing below applies
             return (BuildQwen4PromptTokens(tok, messages, thinking, hasTools ? toolsJson : null, pictures: pictures), Ids(tok, "<|im_end|>"));
+
+        // what a tool returned: Llama 3 has a role of its own for it, the others read it in a turn of the user
+        if (messages.Any(m => m.Role == "tool")) messages = messages.Select(m => m.Role != "tool" ? m : format == ChatFormat.Llama3 ? ("ipython", m.Content) : ("user", $"<tool_response>\n{m.Content}\n</tool_response>")).ToArray();
 
         // Inject the model's DEFAULT system prompt (from its tokenizer.chat_template) when the conversation has
         // none. Some instruct models were tuned to ALWAYS carry a system message and DEGENERATE (loop) without it
@@ -598,210 +601,6 @@ public static partial class ChatTemplates
         return sb.ToString();
     }
 
-    /// <summary>Extract tool calls from generated text. Handles the <c>&lt;tool_call&gt;{json}&lt;/tool_call&gt;</c>
-    /// convention (ChatML/qwen, and the default used by <see cref="BuildToolSystem"/>). Malformed blocks are
-    /// skipped. Returns an empty list when the model produced plain text.</summary>
-    public static List<ParsedToolCall> ParseToolCalls(string text) => ParseToolCalls(text, null);
-
-    /// <summary><see cref="ParseToolCalls(string)"/> with the tools that were offered: the XML-style calls of Qwen3.5 / Qwen4 write every value as
-    /// plain text, so the parameter's declared type says whether <c>12</c> is a number or a string.</summary>
-    public static List<ParsedToolCall> ParseToolCalls(string text, IReadOnlyList<string>? toolsJson)
-    {
-        var calls = new List<ParsedToolCall>();
-
-        // gemma4 native emission: <|tool_call>call:NAME{key:<|"|>val<|"|>,…}<tool_call|> — its own DSL, not
-        // JSON or the ChatML <tool_call> convention. Handle it first when present.
-        if (text.Contains("<|tool_call>call:", StringComparison.Ordinal))
-        {
-            ParseGemma4ToolCalls(text, calls);
-            if (calls.Count > 0) return calls;
-        }
-
-        const string open = "<tool_call>", close = "</tool_call>";
-        int i = 0;
-        while (true)
-        {
-            int s = text.IndexOf(open, i, StringComparison.Ordinal);
-            if (s < 0) break;
-            int e = text.IndexOf(close, s + open.Length, StringComparison.Ordinal);
-            if (e < 0) break;
-            var block = text.Substring(s + open.Length, e - s - open.Length).Trim();
-            if (block.StartsWith("<function=", StringComparison.Ordinal)) TryAddXmlToolCall(block, toolsJson, calls);
-            else TryAddToolCall(block, calls);
-            i = e + close.Length;
-        }
-
-        // Fallback: the model emitted the call(s) as BARE JSON with no <tool_call> wrapper. qwen2.5-coder does
-        // this frequently even under its OWN native template (verified against Ollama: tool call lands in
-        // message.content, message.tool_calls is null). ParseToolCalls is only invoked in a tool-calling
-        // context (callers pass tools), so scanning for {"name","arguments"} objects here is safe and lets us
-        // return STRUCTURED tool_calls where Ollama leaks raw text. Strip markdown fences, then take each
-        // balanced top-level JSON object that looks like a call.
-        if (calls.Count == 0)
-            foreach (var obj in ExtractTopLevelJsonObjects(StripCodeFences(text)))
-                TryAddToolCall(obj, calls);
-
-        // Fallback: Llama 3.x's PYTHONIC form, `come_here(player='Aubri')` or `[a(x=1), b()]`, which llama3.1:8b
-        // emits as plain text now and then (measured 2026-10-11 in Vertex: the call was spoken, nothing ran).
-        // Only when the WHOLE reply is nothing but such calls, so prose with parentheses is never taken for one.
-        if (calls.Count == 0)
-            TryParsePythonicCalls(StripCodeFences(text), calls);
-
-        return calls;
-    }
-
-    /// <summary>True when the whole text is Llama-style pythonic tool calls (and nothing else) - then a reply has
-    /// no natural-language part to show or speak once the calls are taken out.</summary>
-    public static bool IsOnlyPythonicCalls(string text)
-    {
-        var calls = new List<ParsedToolCall>();
-        TryParsePythonicCalls(StripCodeFences(text), calls);
-        return calls.Count > 0;
-    }
-
-    /// <summary>
-    /// Parse a reply that is ONLY pythonic calls: optional <c>[ ]</c> around comma-separated <c>name(k=v, ...)</c>,
-    /// values being quoted strings, numbers, True/False/true/false or None. Anything else (prose, an unknown value
-    /// form) adds nothing.
-    /// </summary>
-    private static void TryParsePythonicCalls(string text, List<ParsedToolCall> calls)
-    {
-        var s = text.Trim();
-        if (s.StartsWith("<|python_tag|>", StringComparison.Ordinal)) s = s["<|python_tag|>".Length..].Trim();
-        if (s.StartsWith('[') && s.EndsWith(']')) s = s[1..^1].Trim();
-        if (s.Length == 0) return;
-        var found = new List<ParsedToolCall>();
-        int i = 0;
-        while (i < s.Length)
-        {
-            // name
-            int n0 = i;
-            while (i < s.Length && (char.IsLetterOrDigit(s[i]) || s[i] is '_' or '.')) i++;
-            if (i == n0 || !char.IsLetter(s[n0]) && s[n0] != '_') return;
-            string name = s[n0..i];
-            if (i >= s.Length || s[i] != '(') return;
-            i++;
-            var args = new System.Text.Json.Nodes.JsonObject();
-            while (true)
-            {
-                while (i < s.Length && char.IsWhiteSpace(s[i])) i++;
-                if (i < s.Length && s[i] == ')') { i++; break; }
-                int k0 = i;
-                while (i < s.Length && (char.IsLetterOrDigit(s[i]) || s[i] == '_')) i++;
-                if (i == k0) return;
-                string key = s[k0..i];
-                while (i < s.Length && char.IsWhiteSpace(s[i])) i++;
-                if (i >= s.Length || s[i] != '=') return;
-                i++;
-                while (i < s.Length && char.IsWhiteSpace(s[i])) i++;
-                if (i >= s.Length) return;
-                System.Text.Json.Nodes.JsonNode? value;
-                if (s[i] is '\'' or '"')
-                {
-                    char q = s[i++];
-                    var sb = new System.Text.StringBuilder();
-                    while (i < s.Length && s[i] != q)
-                    {
-                        if (s[i] == '\\' && i + 1 < s.Length) { sb.Append(s[i + 1]); i += 2; continue; }
-                        sb.Append(s[i++]);
-                    }
-                    if (i >= s.Length) return;
-                    i++;
-                    value = System.Text.Json.Nodes.JsonValue.Create(sb.ToString());
-                }
-                else
-                {
-                    int v0 = i;
-                    while (i < s.Length && s[i] is not (',' or ')') && !char.IsWhiteSpace(s[i])) i++;
-                    var raw = s[v0..i];
-                    if (raw is "True" or "true") value = System.Text.Json.Nodes.JsonValue.Create(true);
-                    else if (raw is "False" or "false") value = System.Text.Json.Nodes.JsonValue.Create(false);
-                    else if (raw is "None" or "null") value = null;
-                    else if (long.TryParse(raw, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var l)) value = System.Text.Json.Nodes.JsonValue.Create(l);
-                    else if (double.TryParse(raw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var d)) value = System.Text.Json.Nodes.JsonValue.Create(d);
-                    else return;
-                }
-                args[key] = value;
-                while (i < s.Length && char.IsWhiteSpace(s[i])) i++;
-                if (i < s.Length && s[i] == ',') { i++; continue; }
-                if (i < s.Length && s[i] == ')') { i++; break; }
-                return;
-            }
-            found.Add(new ParsedToolCall(name, args.ToJsonString()));
-            while (i < s.Length && (char.IsWhiteSpace(s[i]) || s[i] is ',' or ';')) i++;
-        }
-        calls.AddRange(found);
-    }
-
-    /// <summary>Parse one JSON object as a <c>{"name","arguments"}</c> tool call and append it if valid.
-    /// Requires a non-empty string <c>name</c>; accepts <c>arguments</c> or <c>parameters</c> as the args object
-    /// (defaults to <c>{}</c>). Malformed/non-matching JSON is silently skipped.</summary>
-    // <function=name>\n<parameter=key>\nvalue\n</parameter>\n...</function> (Qwen3.5 / Qwen4 templates). One newline on each side of a value belongs
-    // to the format. A parameter declared as a string stays text; any other takes its JSON value when it is one, else text.
-    private static void TryAddXmlToolCall(string block, IReadOnlyList<string>? toolsJson, List<ParsedToolCall> calls)
-    {
-        int nameEnd = block.IndexOf('>');
-        if (nameEnd < 0) return;
-        string name = block["<function=".Length..nameEnd].Trim();
-        if (name.Length == 0) return;
-        var args = new System.Text.StringBuilder("{");
-        const string open = "<parameter=", close = "</parameter>";
-        for (int i = nameEnd + 1; ;)
-        {
-            int s = block.IndexOf(open, i, StringComparison.Ordinal);
-            if (s < 0) break;
-            int k = block.IndexOf('>', s);
-            int e = k < 0 ? -1 : block.IndexOf(close, k, StringComparison.Ordinal);
-            if (e < 0) return;   // cut short: not a call to run
-            string key = block[(s + open.Length)..k].Trim(), value = block[(k + 1)..e];
-            if (value.StartsWith('\n')) value = value[1..];
-            if (value.EndsWith('\n')) value = value[..^1];
-            string? json = null;
-            if (!IsDeclaredString(toolsJson, name, key))
-                try { using var doc = System.Text.Json.JsonDocument.Parse(value); json = doc.RootElement.GetRawText(); }
-                catch (System.Text.Json.JsonException) { }
-            if (args.Length > 1) args.Append(", ");
-            AppendPythonString(args, key); args.Append(": ");
-            if (json != null) args.Append(json); else AppendPythonString(args, value);
-            i = e + close.Length;
-        }
-        calls.Add(new ParsedToolCall(name, args.Append('}').ToString()));
-    }
-
-    private static bool IsDeclaredString(IReadOnlyList<string>? toolsJson, string function, string parameter)
-    {
-        if (toolsJson == null) return false;
-        foreach (var t in toolsJson)
-            try
-            {
-                using var doc = System.Text.Json.JsonDocument.Parse(t);
-                var f = doc.RootElement.TryGetProperty("function", out var inner) ? inner : doc.RootElement;
-                if (f.TryGetProperty("name", out var n) && n.GetString() == function && f.TryGetProperty("parameters", out var ps) && ps.TryGetProperty("properties", out var props)
-                    && props.TryGetProperty(parameter, out var p) && p.TryGetProperty("type", out var type))
-                    return type.ValueKind == System.Text.Json.JsonValueKind.String && type.GetString() == "string";
-            }
-            catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidOperationException) { }
-        return false;
-    }
-
-    private static void TryAddToolCall(string json, List<ParsedToolCall> calls)
-    {
-        try
-        {
-            using var doc = ParseLenient(json);
-            if (doc == null) return;
-            var root = doc.RootElement;
-            if (root.ValueKind != System.Text.Json.JsonValueKind.Object) return;
-            string name = root.TryGetProperty("name", out var n) && n.ValueKind == System.Text.Json.JsonValueKind.String
-                ? (n.GetString() ?? "") : "";
-            if (string.IsNullOrEmpty(name)) return;
-            string args = root.TryGetProperty("arguments", out var a) ? a.GetRawText()
-                        : root.TryGetProperty("parameters", out var p) ? p.GetRawText() : "{}";
-            calls.Add(new ParsedToolCall(name, args));
-        }
-        catch { /* skip a malformed block rather than fail the whole response */ }
-    }
-
     /// <summary>
     /// Parses a tool call's JSON the way small models write it: a trailing comma before a closing brace (<c>"material": "", }}</c>, llama3.1:8b) is allowed, and a call cut short by its own
     /// closing tag with braces left open (<c>{"name": "build_shape", "arguments": {"shape": "castle"} &lt;/tool_call&gt;</c>, ministral-3:8b) is closed first. Null when it still is not JSON.
@@ -848,17 +647,17 @@ public static partial class ChatTemplates
 
     /// <summary>Remove markdown code fences (<c>```json … ```</c> / <c>``` … ```</c>), keeping inner content, so a
     /// fenced tool-call JSON is still parseable. No-op when the text has no fences.</summary>
-    private static string StripCodeFences(string text)
+    internal static string StripCodeFences(string text)
     {
         if (text.IndexOf("```", StringComparison.Ordinal) < 0) return text;
         var sb = new System.Text.StringBuilder(text.Length);
-        int i = 0;
+        int i = 0, nl = 0;
         while (i < text.Length)
         {
             int f = text.IndexOf("```", i, StringComparison.Ordinal);
             if (f < 0) { sb.Append(text, i, text.Length - i); break; }
             sb.Append(text, i, f - i);
-            int nl = text.IndexOf('\n', f + 3);                 // skip an optional language tag on the fence line
+            if (nl >= 0 && nl < f + 3) nl = text.IndexOf('\n', f + 3);                 // skip an optional language tag on the fence line
             int afterFence = nl < 0 ? f + 3 : nl + 1;
             int closeFence = text.IndexOf("```", afterFence, StringComparison.Ordinal);
             if (closeFence < 0) { sb.Append(text, afterFence, text.Length - afterFence); break; }
@@ -868,31 +667,6 @@ public static partial class ChatTemplates
         return sb.ToString();
     }
 
-    /// <summary>Yield each balanced top-level <c>{…}</c> run in <paramref name="text"/>. String-aware: braces and
-    /// quotes inside JSON string literals are ignored, so embedded prose/braces don't break extraction.</summary>
-    private static IEnumerable<string> ExtractTopLevelJsonObjects(string text)
-    {
-        int depth = 0, start = -1; bool inStr = false, esc = false;
-        for (int i = 0; i < text.Length; i++)
-        {
-            char c = text[i];
-            if (inStr)
-            {
-                if (esc) esc = false;
-                else if (c == '\\') esc = true;
-                else if (c == '"') inStr = false;
-                continue;
-            }
-            if (c == '"') inStr = true;
-            else if (c == '{') { if (depth++ == 0) start = i; }
-            else if (c == '}' && depth > 0 && --depth == 0 && start >= 0)
-            {
-                yield return text.Substring(start, i - start + 1);
-                start = -1;
-            }
-        }
-    }
-
     // ── gemma4 native tool-call parsing ──────────────────────────────────────────────────────────────
     private const int MostGemmaDepth = 60;         // what System.Text.Json reads again afterwards goes to 64
     private const string Gemma4Quote = "<|\"|>";   // gemma4's string-quote control token
@@ -900,7 +674,7 @@ public static partial class ChatTemplates
     /// <summary>Extract gemma4 tool calls from generated text. Each is
     /// <c>&lt;|tool_call&gt;call:NAME{key:&lt;|"|&gt;val&lt;|"|&gt;,key:bare,…}&lt;tool_call|&gt;</c>; the args
     /// DSL is converted to a JSON object string so the result matches the ChatML path's shape.</summary>
-    private static void ParseGemma4ToolCalls(string text, List<ParsedToolCall> calls)
+    internal static void ParseGemma4ToolCalls(string text, List<ParsedToolCall> calls)
     {
         const string open = "<|tool_call>call:";
         int i = 0;

@@ -535,11 +535,10 @@ public class SentencePieceTokenizer : ITokenizer
     internal bool MarksTheStart => !_byteLevelBpe && (AddSpacePrefix || RemoveExtraWhitespaces);
 
     /// <summary>
-    /// Tags inside a reply that its reader needs: where the reasoning ends, where a tool call is. Most vocabularies hold them as user-defined
-    /// pieces, which decode as text; Qwen4's holds them as control tokens. Hidden like a turn marker, the reasoning would run into the answer and a
-    /// tool call could not be found (llama.cpp's server keeps the same tags visible: its chat formats' preserved_tokens).
+    /// Whether a token is a control token without text (the end of a turn, who speaks). The marks inside a reply that its reader needs are not hidden, though some vocabularies have them as control tokens (Qwen4, gpt-oss, Mistral, LFM2.5): without
+    /// them the reasoning would run into the answer, and a tool call could not be found (llama.cpp's server keeps them visible too: its chat formats' preserved_tokens). <see cref="ChatReplyReader"/> takes them out.
     /// </summary>
-    private static readonly string[] ReplyTags = { "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>" };
+    internal bool HidesInReplies(int id) => id < 0 || id >= _vocab.Length || id < _tokenTypes.Length && _tokenTypes[id] == TypeControl && !ChatReplyReader.Shown.Contains(_vocab[id]);
 
     /// <summary>
     /// The raw bytes a single token contributes to the decoded output stream \u2014 the building block for
@@ -553,8 +552,10 @@ public class SentencePieceTokenizer : ITokenizer
     {
         if (id < 0 || id >= _vocab.Length) return Array.Empty<byte>();
         int tokenType = id < _tokenTypes.Length ? _tokenTypes[id] : 0;
-        // control token (BOS/EOS/turn markers): no text, as llama.cpp renders it, except the tags that split a reply into its parts
-        if (tokenType == TypeControl) return Array.IndexOf(ReplyTags, _vocab[id]) >= 0 ? System.Text.Encoding.UTF8.GetBytes(_vocab[id]) : Array.Empty<byte>();
+        // control token (BOS/EOS/turn markers): no text, as llama.cpp renders it, except the marks that split a reply into its parts
+        if (tokenType == TypeControl) return HidesInReplies(id) ? Array.Empty<byte>() : System.Text.Encoding.UTF8.GetBytes(_vocab[id]);
+        // a user-defined piece of a byte-level vocabulary is written as it is, not in the byte alphabet (as llama.cpp has it): runs of spaces, tags with letters outside of it
+        if (_byteLevelBpe && tokenType == TypeUserDefined) return System.Text.Encoding.UTF8.GetBytes(_vocab[id]);
 
         string token = _vocab[id];
 
@@ -636,6 +637,8 @@ public class SentencePieceTokenizer : ITokenizer
         tok._unkId = Special("tokenizer.ggml.unknown_token_id", tok._unkId);
         if (model.Metadata.TryGetValue("tokenizer.ggml.add_space_prefix", out var asp) && asp is bool addSpace)
             tok.AddSpacePrefix = addSpace;                  // absent = the llama SentencePiece default (true)
+        // A plain word for the end of a text is a wrong number in the file (Hy-MT2-7B names "$", and llama.cpp then stops at every price). What the chat template ends an answer with is meant.
+        if (tokenTypes != null && tok._eosId >= 0 && tok._eosId < tokenTypes.Length && tokenTypes[tok._eosId] == TypeNormal && ChatTemplates.EndByTemplate(model, tok) is >= 0 and var end) tok._eosId = end;
         return tok;
     }
 

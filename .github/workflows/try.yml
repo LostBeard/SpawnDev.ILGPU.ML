@@ -1,0 +1,39 @@
+name: Compile and try some tests on the CPU (temporary)
+on:
+  push:
+    branches: [tuvok/try5]
+permissions:
+  contents: read
+concurrency: { group: "tuvok/try5", cancel-in-progress: true }
+jobs:
+  try:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults: { run: { shell: bash } }
+    steps:
+    - uses: actions/checkout@v5
+    - uses: actions/setup-dotnet@v5
+      with: { dotnet-version: 10.0.x }
+    - run: echo '{"sdk":{"version":"10.0.100","rollForward":"latestFeature"}}' > global.json
+    - run: dotnet build SpawnDev.ILGPU.ML.Demo -c Release --nologo -v q -clp:ErrorsOnly -p:SpawnDevPrecompileShaders=false
+    - name: Tests
+      continue-on-error: true
+      env:
+        PMT_LANES: CPUTests
+        PMT_FILTER: "ChatReply_ThePipeline,ChatReply_EveryForm"
+        ONNX_NODE_REPORT: ${{ github.workspace }}/nodes
+      run: dotnet test PlaywrightMultiTest/PlaywrightMultiTest.csproj -c Release --nologo > pmt.log 2>&1
+    - name: Results
+      if: always()
+      run: |
+        python3 - <<'PY'
+        import json, sys, glob
+        d = json.load(open('_mldump/playwright-latest.json', encoding='utf-8')); t = [x for x in d['tests'] if str(x.get('name')).startswith('CPUTests.')]
+        n = {r: sum(x['result'] == r for x in t) for r in ('Pass', 'Skip')}; bad = [x for x in t if x['result'] not in n]
+        for x in bad: print(f"TRY {x['name']}: {x['result']}, {x.get('durationMs')} ms {str(x.get('error'))[:900]}".replace('\n', ' '))
+        for f in sorted(glob.glob('nodes-*.txt')): print('\n'.join('CASE ' + l for l in open(f, encoding='utf-8').read().splitlines()))
+        print(f"RESULTS: Failed: {len(bad)} Passed: {n['Pass']} Skipped: {n['Skip']}"); sys.exit(1 if bad or not n['Pass'] else 0)
+        PY
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with: { name: try, path: "pmt.log\nnodes-*.txt\n_mldump/playwright-latest.json" }
