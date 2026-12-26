@@ -437,7 +437,7 @@ public static partial class ModelInspectorHelper
         foreach (var tensor in model.Tensors)
         {
             long elems = model.GetTensorElementCount(tensor);
-            long bytes = GGUF.GGMLTypes.TypeSize(tensor.Type, elems);
+            long bytes = GGUF.GGMLTypes.BytesInFile(model, tensor);
             totalParams += elems;
             totalBytes += bytes;
 

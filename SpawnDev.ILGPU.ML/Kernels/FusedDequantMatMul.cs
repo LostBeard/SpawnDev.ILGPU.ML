@@ -597,7 +597,7 @@ public partial class FusedDequantMatMul : IDisposable
 
     /// <summary>Elements per quantization block for a supported type.</summary>
     private static int BlockElements(GGMLType type) =>
-        type is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K or GGMLType.Q8_0G || IsIQ(type) ? 256 : type is GGMLType.F16 or GGMLType.BF16 ? 2 : 32;      // F16 / BF16: rows of whole words
+        type is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K or GGMLType.Q8_0G ? 256 : IsIQ(type) ? IQBlocks.BlockWeights(type) : type is GGMLType.F16 or GGMLType.BF16 ? 2 : 32;      // F16 / BF16: rows of whole words
 
     /// <summary>
     /// MatMul with a GGUF-quantized weight matrix.

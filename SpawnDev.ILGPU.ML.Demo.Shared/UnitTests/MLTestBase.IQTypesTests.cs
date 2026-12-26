@@ -11,15 +11,15 @@ namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
 public abstract partial class MLTestBase
 {
     /// <summary>
-    /// The GGUF weight types IQ3_XXS, IQ3_S and IQ4_XS on the host, bit for bit what gguf-py decodes random blocks to (test-models/iq_reference.json, tools/gen_iq_tables.py; block scales also negative and subnormal): a whole
+    /// The GGUF weight types on the kernels of FusedDequantMatMul.IQ.cs (IQ1 to IQ4_XS, Q2_K, Q3_K, Q5_1, the ternary types, Q1_0, Q2_0, NVFP4) on the host, bit for bit what gguf-py decodes random blocks to (test-models/iq_reference.json, tools/gen_iq_tables.py; block scales also negative and subnormal): a whole
     /// tensor, one row and several rows, from memory and from a stream. The experts of Qwen4-35B-A3B UD-Q2_K_XL are nearly all of these types.
     /// </summary>
     [TestMethod]
     public async Task GGUF_IQTypes_DecodeAsGgufPy() => await RunPureTest(async () =>
     {
         var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); var expected = JsonDocument.Parse(await http.GetStringAsync("test-models/iq_reference.json")).RootElement;
-        const int K = 512, N = 3, Start = 32; var rows = new[] { 2, 0, 2, 1 }; var wrong = new List<string>();   // the data does not start at 0
-        foreach (var type in new[] { GGMLType.IQ3_XXS, GGMLType.IQ3_S, GGMLType.IQ4_XS })
+        const int K = 512, N = 3, Start = 32; if (expected.EnumerateObject().Count() != QuadTypes.Length) throw new Exception("the reference values and the types are not the same"); var rows = new[] { 2, 0, 2, 1 }; var wrong = new List<string>();   // the data does not start at 0
+        foreach (var type in QuadTypes)
         {
             var entry = expected.GetProperty(type.ToString()); var blocks = entry.GetProperty("blocks").GetBytesFromBase64(); var bytes = new byte[Start].Concat(blocks).ToArray();
             var want = MemoryMarshal.Cast<byte, int>(entry.GetProperty("values").GetBytesFromBase64()).ToArray();
@@ -43,18 +43,25 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
-    /// [M, K] times a matrix of IQ3_XXS, IQ3_S and IQ4_XS on every route of FusedDequantMatMul.IQ.cs: a few rows, tiles, a thread an output (WebGL: partial sums for rows over 1,024 weights), with the code book read from its
+    /// [M, K] times a matrix of each of these types on every route of FusedDequantMatMul.IQ.cs: a few rows, tiles, a thread an output (WebGL: partial sums for rows over 1,024 weights), with the code book read from its
     /// buffer and from the group's shared memory. Rows of 3 blocks: with 98 or 110 bytes a block every second row and block begins in the middle of a word. The matrix lies inside other bytes and behind the outputs nothing may
     /// be written. The error is measured against the sum of |terms|.
     /// </summary>
     [TestMethod(Timeout = 600000)]
-    public Task FusedDequantMatMul_IQTypes_EveryRoute_MatchesReference() => RunTest(async accelerator =>
+    public Task FusedDequantMatMul_IQTypes_EveryRoute_MatchesReference() => QuadProducts(QuadTypes[..5]);
+    /// <summary>The same for the next six types.</summary>
+    [TestMethod(Timeout = 600000)]
+    public Task FusedDequantMatMul_IQTypes_EveryRoute_MatchesReference_2() => QuadProducts(QuadTypes[5..11]);
+    /// <summary>The same for the last six types.</summary>
+    [TestMethod(Timeout = 600000)]
+    public Task FusedDequantMatMul_IQTypes_EveryRoute_MatchesReference_3() => QuadProducts(QuadTypes[11..]);
+    private Task QuadProducts(GGMLType[] types) => RunTest(async accelerator =>
     {
         bool cpu = accelerator.AcceleratorType == AcceleratorType.CPU, shared = accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm);
         var was = FusedDequantMatMul.IQTableShared; double worst = 0; int runs = 0; const int Tail = 8, Offset = 768;
         try
         {
-            foreach (var type in new[] { GGMLType.IQ3_XXS, GGMLType.IQ3_S, GGMLType.IQ4_XS })
+            foreach (var type in types)
                 foreach (var (K, N) in cpu ? new[] { (768, 20), (256, 7) } : new[] { (768, 68), (2048, 12), (256, 7) })
                 {
                     var rng = new Random(4100 + (int)type + K); int rowBytes = RowBytes(type, K); var matrix = MakeBlocks(type, N * K, rng);
@@ -68,7 +75,7 @@ public abstract partial class MLTestBase
                             const int Before = 64; var input = RandomFloats(M * K, seed: 4200 + M); using var inputBuf = accelerator.Allocate1D(new float[Before].Concat(new float[shift]).Concat(input).Concat(new float[4]).ToArray());
                             var want = new double[M * N]; var scale = new double[M * N];
                             for (int m = 0; m < M; m++) for (int n = 0; n < N; n++) for (int k = 0; k < K; k++) { double v = (double)input[m * K + k] * weights[n * K + k]; want[m * N + n] += v; scale[m * N + n] += Math.Abs(v); }
-                            foreach (bool inGroup in shared && type != GGMLType.IQ4_XS && M <= 8 && shift == 0 ? new[] { false, true } : new[] { false })
+                            foreach (bool inGroup in shared && type is GGMLType.IQ3_XXS or GGMLType.IQ3_S && M <= 8 && shift == 0 ? new[] { false, true } : new[] { false })
                             {
                                 FusedDequantMatMul.IQTableShared = inGroup; using var fused = new FusedDequantMatMul(accelerator);
                                 using var outBuf = accelerator.Allocate1D(Enumerable.Repeat(-7f, M * N + Tail).ToArray());
@@ -94,13 +101,13 @@ public abstract partial class MLTestBase
         Console.WriteLine($"[IQProducts] {accelerator.AcceleratorType}: {runs} products, worst {worst:E1} of the sum of |terms|");
     });
 
-    /// <summary>Rows of a table of IQ3_XXS, IQ3_S or IQ4_XS gathered on the device equal the host decoder's bit for bit, for repeated, negative and missing rows (zeros) too; and all 16 levels of IQ4_XS come out of its polynomial exactly.</summary>
+    /// <summary>Rows of a table of each of these types gathered on the device equal the host decoder's bit for bit, for repeated, negative and missing rows (zeros) too; and all 16 levels of IQ4_XS come out of its polynomial exactly.</summary>
     [TestMethod(Timeout = 120000)]
     public Task FusedDequantGather_IQTypes_EqualTheHostDecoder() => RunTest(async accelerator =>
     {
         for (int i = 0; i < 16; i++) if (FusedDequantMatMul.Level(i) != FusedDequantMatMul.IQ4NLValue(i)) throw new Exception($"level {i} is {FusedDequantMatMul.Level(i)}, ggml's table has {FusedDequantMatMul.IQ4NLValue(i)}");
         const int K = 768, Rows = 5; var wanted = new[] { 4, 0, 3, 3, -1, 5, 1, 2 }; using var gather = new FusedDequantGather(accelerator); using var indices = accelerator.Allocate1D(wanted.Select(r => (float)r).ToArray());
-        foreach (var type in new[] { GGMLType.IQ3_XXS, GGMLType.IQ3_S, GGMLType.IQ4_XS })
+        foreach (var type in QuadTypes)
         {
             var table = MakeBlocks(type, Rows * K, new Random(4300 + (int)type)); var values = ReferenceDequant(type, table, Rows * K);
             using var tableBuf = AllocatePadded(accelerator, table); using var outBuf = accelerator.Allocate1D<float>(wanted.Length * K);

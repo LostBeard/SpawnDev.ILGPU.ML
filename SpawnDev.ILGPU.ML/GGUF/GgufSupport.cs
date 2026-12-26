@@ -23,7 +23,7 @@ public enum GgufStanding
 /// <param name="Engine">What <see cref="GgufEngine.Auto"/> takes for it on CUDA, OpenCL and WebGPU. The other backends always have the general one, <see cref="GgufEngine.Generator"/>.</param>
 /// <param name="EngineReason">Why it is not the faster engine; empty when it is.</param>
 /// <param name="Missing">What stands in the way, or, of a model that runs, what differs from the original. In words for the user, the first one first.</param>
-/// <param name="Chat">The form its chat prompts are written in here. <see cref="ChatTemplates.ChatFormat.Unknown"/>: the file has another one or none, and ChatML takes its place.</param>
+/// <param name="Chat">The form its chat prompts are written in here. <see cref="ChatTemplates.ChatFormat.Template"/>: the one of the file's own template. <see cref="ChatTemplates.ChatFormat.Unknown"/>: the file has none, or one that cannot be read, and ChatML takes its place.</param>
 public sealed record GgufSupport(string Kind, GgufStanding Standing, GgufEngine Engine, string EngineReason, IReadOnlyList<string> Missing, ChatTemplates.ChatFormat Chat)
 {
     // Checked: a real file of the kind gave another engine's tokens. Known: its blocks were compared with llama.cpp's description of the kind (src/models), no real file yet. Plans/gguf-kinds-2026-12-25.md has the list with what is missing.
@@ -66,7 +66,7 @@ public sealed record GgufSupport(string Kind, GgufStanding Standing, GgufEngine 
             runs = missing.Count == 0;
             if (Known(kind)) try
             {
-                var unused = GGUFGraphBuilder.UnusedTensors(model, ModelNeeds.GraphOf(model, fileBytes > 0 ? fileBytes : model.Tensors.Select(t => model.GetTensorDataOffset(t) + GGMLTypes.TypeSize(t.Type, model.GetTensorElementCount(t))).DefaultIfEmpty(0).Max()));
+                var unused = GGUFGraphBuilder.UnusedTensors(model, ModelNeeds.GraphOf(model, fileBytes > 0 ? fileBytes : model.Tensors.Select(t => model.GetTensorDataOffset(t) + GGMLTypes.BytesInFile(model, t)).DefaultIfEmpty(0).Max()));
                 if (unused.Count > 0) { runs = false; missing.Add($"{unused.Count} of its {model.Tensors.Length} tensors belong to parts that are not built ({string.Join(", ", unused.Take(3))}{(unused.Count > 3 ? ", ..." : "")})"); }
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)      // the question gets an answer for every file, also for one whose numbers cannot be right
@@ -76,7 +76,7 @@ public sealed record GgufSupport(string Kind, GgufStanding Standing, GgufEngine 
         }
         var engine = runs && GgufBatchDecoder.Supports(model, out why) ? GgufEngine.BatchDecoder : GgufEngine.Generator; var chat = ChatTemplates.DetectChatFormat(model);
         if (runs && chat == ChatTemplates.ChatFormat.Unknown)
-            missing.Add(model.GetMetadataString("tokenizer.chat_template") == null ? "the file has no chat template: chats are written in the form of ChatML, which the model may not know" : "its chat template is not known here: chats are written in the form of ChatML instead");
+            missing.Add(ChatTemplates.OwnTemplate(model, out var fault) == null && fault == null ? "the file has no chat template: chats are written in the form of ChatML, which the model may not know" : $"its chat template cannot be read here ({fault}): chats are written in the form of ChatML instead");
         // a mixture of experts of a kind whose real files had none, or the other way round, is not what was checked
         bool sameForm = Array.IndexOf(new[] { "qwen4exp", "gpt-oss", "gptoss" }, kind) >= 0 == model.GetMetadataInt($"{kind}.expert_count") > 0;
         return new(kind.Length == 0 ? "unknown" : kind, !runs ? GgufStanding.NotSupported : CheckedKinds.Contains(kind) && sameForm ? GgufStanding.Checked : GgufStanding.Expected, engine, engine == GgufEngine.BatchDecoder ? "" : why, missing, chat);
@@ -116,9 +116,9 @@ public sealed record GgufSupport(string Kind, GgufStanding Standing, GgufEngine 
         foreach (var (key, value) in model.Metadata.OrderBy(m => m.Key, StringComparer.Ordinal))
             if (key.StartsWith(front, StringComparison.Ordinal) && key[front.Length..] is var name && !own.Contains(name) && !Read.Any(r => r[^1] == '.' ? name.StartsWith(r, StringComparison.Ordinal) : name == r) && !ChangesNothing(kind, name, value))
                 missing.Add($"the file sets {key}{(value is Array ? "" : $" = {Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture)}")}, which nothing here applies");
+        if (model.GetMetadataString(front + "rope.scaling.type") is { } scaling && scaling is not ("none" or "linear" or "yarn" or "longrope")) missing.Add($"the file sets {front}rope.scaling.type = {scaling}, which nothing here applies");
         long keys = model.GetMetadataInt(front + "attention.key_length"), values = model.GetMetadataInt(front + "attention.value_length");
         if (keys > 0 && values > 0 && keys != values) missing.Add($"its heads have {keys} values for keys and {values} for values, and only equal numbers are built");
-        if (model.Tensors.Any(t => t.Name.EndsWith(".ffn_gate_up_exps.weight", StringComparison.Ordinal))) missing.Add("its experts have the gate and the up matrix in one tensor (llama.cpp's --fuse-gate-up-exps), which is not built");
         return missing;
     }
 

@@ -27,7 +27,7 @@ public abstract partial class MLTestBase
             var (ids, stops) = ChatTemplates.BuildChatPrompt(model, tok, messages, thinking, tools);
             if (!ids.SequenceEqual(Ints(chat.GetProperty("ids"))))
                 throw new Exception($"chat {n}: got\n{Pieces(model, ids)}\nthe template gives\n{Pieces(model, Ints(chat.GetProperty("ids")))}");
-            if (stops.Length != 1 || Pieces(model, stops) != "<|im_end|>") throw new Exception($"chat {n}: stops {Pieces(model, stops)}");
+            if (Pieces(model, stops) != "<|im_end|>|<|endoftext|>") throw new Exception($"chat {n}: stops {Pieces(model, stops)}");
             n++;
         }
         if (n < 6) throw new Exception($"the fixture has {n} chats");

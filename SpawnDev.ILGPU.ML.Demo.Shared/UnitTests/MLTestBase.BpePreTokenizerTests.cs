@@ -26,7 +26,7 @@ public abstract partial class MLTestBase
         return string.Join("|", ids.Select(i => tokens[i]));
     }
 
-    /// <summary>Byte-level BPE gives llama.cpp's ids for every text under every pre-tokenizer in the fixture, and decodes back to the text.</summary>
+    /// <summary>Byte-level BPE gives llama.cpp's ids for every text under every pre-tokenizer in the fixture, and decodes back to the text (one of them puts letters and accents together first).</summary>
     [TestMethod(Timeout = 120000)]
     public async Task BpePreTokenizer_MatchesLlamaCpp() => await RunPureTest(async () =>
     {
@@ -43,7 +43,7 @@ public abstract partial class MLTestBase
                 var text = texts[i++]; checks++;
                 var got = tok.Encode(text);
                 if (!got.SequenceEqual(Ints(want))) wrong.Add($"{pre.Name} {JsonSerializer.Serialize(text)}: got {Pieces(model, got)}, llama.cpp {Pieces(model, Ints(want))}");
-                else if (tok.Decode(got) != text) wrong.Add($"{pre.Name} {JsonSerializer.Serialize(text)}: decodes to {JsonSerializer.Serialize(tok.Decode(got))}");
+                else if (tok.Decode(got) != BpePreTokenizer.For(pre.Name).Prepare(text)) wrong.Add($"{pre.Name} {JsonSerializer.Serialize(text)}: decodes to {JsonSerializer.Serialize(tok.Decode(got))}");
             }
         }
         if (wrong.Count > 0) throw new Exception($"{wrong.Count} of {checks} differ:\n" + string.Join("\n", wrong.Take(25)));

@@ -110,13 +110,13 @@ public static partial class ChatTemplates
     // Maps an OpenAI/Ollama/Anthropic messages[] list to the model's prompt format. We DETECT the format
     // from the model's own tokenizer.chat_template (ChatML / Llama3 / gemma4), and emit the structural
     // markers (<|im_start|>, <|eot_id|>, …) as SINGLE vocab ids when present (else as encoded text), so
-    // greedy sub-word matching can't fracture them. (v1: text only — tool_call branches of the templates
-    // are phase 2. Full Jinja2-from-GGUF rendering is the tracked generalization beyond these families.)
+    // greedy sub-word matching can't fracture them. That is the second choice: the template itself is run as it
+    // stands in the file wherever it can be (ChatTemplates.Own.cs).
 
-    /// <summary>The chat prompt format detected for a model.</summary>
+    /// <summary>Whose turns a model knows. The prompt itself is written by the file's own template wherever it can be read (<see cref="BuildChatPrompt"/>).</summary>
     public enum ChatFormat
     {
-        /// <summary>Unknown / unsupported — caller should fall back (we use ChatML best-effort).</summary>
+        /// <summary>No chat template in the file, or one that cannot be read here: ChatML is written, which may not be what the model was trained with.</summary>
         Unknown,
         /// <summary>ChatML: <c>&lt;|im_start|&gt;role\ncontent&lt;|im_end|&gt;\n</c> (qwen, many others).</summary>
         ChatML,
@@ -130,23 +130,38 @@ public static partial class ChatTemplates
         /// <summary>Qwen4: ChatML turns behind a fixed first system turn (reasoning effort, tools), a <c>&lt;think&gt;</c> block in every
         /// assistant turn, XML-style tool calls (<see cref="BuildQwen4PromptTokens"/>).</summary>
         Qwen4,
+        /// <summary>None of these; the file's own Jinja template can be read (Mistral, Phi-3, Granite, OLMo, EXAONE, GLM, gpt-oss and many more).</summary>
+        Template,
     }
 
     /// <summary>Detect the chat format from the model's GGUF <c>tokenizer.chat_template</c> + architecture.</summary>
-    public static ChatFormat DetectChatFormat(GGUF.GGUFModel model)
+    public static ChatFormat DetectChatFormat(GGUF.GGUFModel model) =>
+        Named(model.GetMetadataString("tokenizer.chat_template") ?? "", model.Architecture ?? "") ?? (OwnTemplate(model, out _) != null ? ChatFormat.Template : ChatFormat.Unknown);
+
+    /// <summary>The same from a template's text, before any file is read: Hugging Face reports the template of a GGUF repository as <c>gguf.chat_template</c> and the architecture as <c>gguf.architecture</c>.</summary>
+    /// <param name="chatTemplate">The Jinja template; null or empty when there is none.</param>
+    /// <param name="architecture">The file's <c>general.architecture</c>. It decides for the Gemma models only.</param>
+    /// <param name="fault">With <see cref="ChatFormat.Unknown"/>: what the template has that is not read here, or null when there is no template. Chats are written as ChatML then, which the model may not know.</param>
+    public static ChatFormat DetectChatFormat(string? chatTemplate, string? architecture, out string? fault)
     {
-        var t = model.GetMetadataString("tokenizer.chat_template") ?? "";
-        var arch = model.Architecture ?? "";
+        fault = null; if (Named(chatTemplate ?? "", architecture ?? "") is { } format) return format;
+        if (string.IsNullOrWhiteSpace(chatTemplate)) return ChatFormat.Unknown;
+        try { JinjaTemplate.Parse(chatTemplate); return ChatFormat.Template; } catch (JinjaException e) { fault = e.Message; return ChatFormat.Unknown; }
+    }
+
+    // the formats that are built in, by a token of theirs
+    private static ChatFormat? Named(string t, string arch)
+    {
         if (arch.StartsWith("gemma4") || t.Contains("<|turn>") || t.Contains("<turn|>"))
             return ChatFormat.Gemma4;
         // gemma / gemma2 / gemma3 use the <start_of_turn> template (NOT ChatML — they have no <|im_start|>, so a
         // ChatML prompt byte-splits into garbage). Detect by the template or the (non-gemma4) gemma architecture.
         if (t.Contains("<start_of_turn>") || arch.StartsWith("gemma"))
             return ChatFormat.Gemma;
-        if (t.Contains("<|im_start|>") && t.Contains("Reasoning effort is set to ")) return ChatFormat.Qwen4;
+        if (t.Contains("<|im_start|>") && t.Contains("Reasoning effort is set to ") && !OpensThinking(t)) return ChatFormat.Qwen4;      // Qwen3.8 has the words too, and turns like Qwen3.5's
         if (t.Contains("<|im_start|>")) return ChatFormat.ChatML;
         if (t.Contains("<|start_header_id|>")) return ChatFormat.Llama3;
-        return ChatFormat.Unknown;
+        return null;
     }
 
     /// <summary>
@@ -422,9 +437,10 @@ public static partial class ChatTemplates
 
     /// <summary>
     /// Build the prompt token ids for a multi-turn conversation in the model's own format, plus the stop
-    /// token id(s) that end an assistant turn for that format. Dispatches on <see cref="DetectChatFormat"/>;
-    /// unknown formats fall back to ChatML (the most common). The returned stop ids should be added to the
-    /// generator's stop set alongside EOS.
+    /// token id(s) that end an assistant turn for that format. The file's own Jinja template writes it; the formats built in
+    /// here (<see cref="DetectChatFormat(GGUF.GGUFModel)"/>) are for a file without one, for one that cannot be read here and for a
+    /// conversation it does not take, ChatML (the most common) when nothing is known.
+    /// The returned stop ids should be added to the generator's stop set alongside EOS.
     /// </summary>
     /// <param name="pictures">How many pictures stand before the text of each message, or null. For models that take them (<see cref="GGUF.GGUFGraphBuilder.TakesPictures"/>); each is one <c>&lt;|image_pad|&gt;</c>.</param>
     public static (int[] PromptIds, int[] StopTokenIds) BuildChatPrompt(GGUF.GGUFModel model,
@@ -436,6 +452,12 @@ public static partial class ChatTemplates
         if (pictures?.Any(n => n > 0) != true) pictures = null;
         else if (!GGUF.GGUFGraphBuilder.TakesPictures(model)) throw new NotSupportedException($"{model.Architecture}: this model takes no pictures here");
         bool hasTools = toolsJson != null && toolsJson.Count > 0;
+
+        // The file's own template first: it is what the model was trained with, and what other engines run. The forms below are for a file without one, for one that is not read here and for a conversation it does not take.
+        // (2026-12-25, 94 templates of popular files: Qwen3.8 was written as Qwen4, LFM2-8B-A1B got a piece of its template as its system text, LFM2.5-24B no BOS.)
+        if (OwnTemplate(model, out _) != null)
+            try { return BuildOwnPrompt(model, tok, messages, thinking && !(format == ChatFormat.Gemma4 && hasTools), hasTools ? toolsJson : null, pictures: pictures); }
+            catch (NotSupportedException) when (format != ChatFormat.Template) { }
 
         // gemma4 injects tools at the TOKEN level in its own declaration DSL (see
         // BuildGemma4MultiTurnPromptTokens) — NOT the ChatML system-message convention — so route it before
@@ -492,7 +514,7 @@ public static partial class ChatTemplates
                 // A missing BOS puts the model OFF its training distribution -> coherent for a token or two
                 // then degenerate garbage. Honor the GGUF's own add_bos_token so the prompt matches training.
                 // See feedback-missing-bos-looks-like-a-numerical-bug (same trap, production chat path).
-                if (ModelAddsBos(model) && tok.BosId >= 0)
+                if (AddsBos(model) && tok.BosId >= 0)
                     chatmlIds = Prepend(tok.BosId, chatmlIds);
                 return (chatmlIds, Ids(tok, "<|im_end|>"));
         }
@@ -504,13 +526,6 @@ public static partial class ChatTemplates
             return list.ToArray();
         }
     }
-
-    /// <summary>True when the GGUF declares <c>tokenizer.ggml.add_bos_token = true</c> (the model was trained
-    /// with its BOS prepended). Stored as a bool in the metadata dict; absent -> false (BOS-less, the ChatML
-    /// default). Used to conditionally prepend the BOS on the ChatML path (LFM2 needs it, qwen does not).</summary>
-    private static bool ModelAddsBos(GGUF.GGUFModel model)
-        => model.Metadata.TryGetValue("tokenizer.ggml.add_bos_token", out var v)
-           && v is not null && Convert.ToBoolean(v);
 
     private static int[] Prepend(int id, int[] rest)
     {
@@ -549,7 +564,7 @@ public static partial class ChatTemplates
         var text = t[at..to];
         // The template's LITERAL default is pure text; the per-message system block uses Jinja variables. Reject any
         // capture that carries Jinja so we never mistake the message-loop block for a default.
-        if (text.Contains("{{") || text.Contains("{%") || text.Contains("message[") || text.Contains("' +") || text.Contains("+ '"))
+        if (text.Contains("{{") || text.Contains("{%") || text.Contains("message[") || text.Contains("' +") || text.Contains("+ '") || text.Contains("\" +") || text.Contains("+ \""))
             return false;
         sys = text.Trim('\n', '\r', ' ', '\t');
         return sys.Length > 0;

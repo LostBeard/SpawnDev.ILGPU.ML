@@ -38,7 +38,7 @@ public abstract partial class MLTestBase
         {
             GGMLType.Q4_0, GGMLType.Q4_1, GGMLType.Q5_0, GGMLType.Q5_1, GGMLType.Q8_0,
             GGMLType.Q2_K, GGMLType.Q3_K, GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K,
-            GGMLType.MXFP4, GGMLType.IQ4_NL, GGMLType.IQ3_XXS, GGMLType.IQ3_S, GGMLType.IQ4_XS,
+            GGMLType.MXFP4, GGMLType.IQ4_NL,
         };
         foreach (var type in types)
         {
@@ -335,7 +335,7 @@ public abstract partial class MLTestBase
         try
         {
             FusedDequantMatMul.EnableWebGPUGemv = true;
-            foreach (var type in new[] { GGMLType.Q4_0, GGMLType.Q4_1, GGMLType.Q5_0, GGMLType.Q8_0, GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K, GGMLType.IQ4_NL, GGMLType.IQ3_XXS, GGMLType.IQ3_S, GGMLType.IQ4_XS })
+            foreach (var type in new[] { GGMLType.Q4_0, GGMLType.Q4_1, GGMLType.Q5_0, GGMLType.Q8_0, GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K, GGMLType.IQ4_NL }.Concat(QuadTypes))
                 foreach (int M in new[] { 1, 5 })
                 {
                     const int K = 512, N = 8;
@@ -866,12 +866,16 @@ public abstract partial class MLTestBase
         GGMLType.Q2_K => 84, GGMLType.Q3_K => 110, GGMLType.Q4_K => 144,
         GGMLType.Q5_K => 176, GGMLType.Q6_K => 210,
         GGMLType.MXFP4 => 17, GGMLType.IQ4_NL => 18,
-        GGMLType.IQ3_XXS => 98, GGMLType.IQ3_S => 110, GGMLType.IQ4_XS => 136,
+        _ when IQBlocks.BlockBytes(t) is > 0 and var bytes => bytes,         // GGUF_IQTypes_DecodeAsGgufPy holds them to the sizes of gguf-py's blocks
         _ => throw new ArgumentException($"no block size for {t}"),
     };
 
+    /// <summary>The types on the kernels of FusedDequantMatMul.IQ.cs.</summary>
+    private static readonly GGMLType[] QuadTypes = { GGMLType.IQ3_XXS, GGMLType.IQ3_S, GGMLType.IQ4_XS, GGMLType.Q2_K, GGMLType.Q3_K, GGMLType.IQ2_XXS, GGMLType.IQ2_XS, GGMLType.IQ2_S, GGMLType.IQ1_S, GGMLType.IQ1_M,
+        GGMLType.TQ1_0, GGMLType.PTQ1_0, GGMLType.TQ2_0, GGMLType.Q1_0, GGMLType.Q2_0, GGMLType.NVFP4, GGMLType.Q5_1, GGMLType.F8_E4M3 };
+
     private static int BlockElems(GGMLType t) =>
-        t is GGMLType.Q2_K or GGMLType.Q3_K or GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K or GGMLType.IQ3_XXS or GGMLType.IQ3_S or GGMLType.IQ4_XS ? 256 : t is GGMLType.F16 or GGMLType.BF16 ? 1 : 32;
+        IQBlocks.BlockWeights(t) is > 0 and var weights ? weights : t is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K ? 256 : t is GGMLType.F16 or GGMLType.BF16 ? 1 : 32;
 
     private static int RowBytes(GGMLType t, int k) => k / BlockElems(t) * BlockBytes(t);
 
@@ -904,8 +908,19 @@ public abstract partial class MLTestBase
                 bytes[b * bs] = (byte)(126 + rng.Next(0, 4)); // e in 126..129 -> 2^(e-128) in 0.25..2
             return bytes;
         }
+        if (type == GGMLType.NVFP4)      // four scales of a byte: 0x7F is no number, 48 is 1 / 4
+        {
+            for (int b = 0; b < nBlocks; b++) for (int i = 0; i < 4; i++) bytes[b * bs + i] = (byte)(b < 4 ? rng.Next(1, 8) : rng.Next(20, 64));       // the first 256 weights have the smallest scales, which have no leading one
+            return bytes;
+        }
+        if (type == GGMLType.F8_E4M3) { for (int i = 0; i < bytes.Length; i++) bytes[i] = (byte)(bytes[i] & 128 | rng.Next(0, 72)); return bytes; }       // up to 3.75, and the small ones without a leading one
         int[] halfOffsets = type switch
         {
+            GGMLType.IQ1_M => new[] { 48 },         // put where it belongs below
+            GGMLType.TQ1_0 => new[] { 52 },
+            GGMLType.TQ2_0 => new[] { 64 },
+            GGMLType.PTQ1_0 => new[] { 26 },
+            GGMLType.IQ2_XXS or GGMLType.IQ2_XS or GGMLType.IQ2_S or GGMLType.IQ1_S or GGMLType.Q1_0 or GGMLType.Q2_0 => new[] { 0 },
             GGMLType.Q4_0 or GGMLType.Q5_0 or GGMLType.Q8_0 or GGMLType.IQ4_NL or GGMLType.IQ3_XXS or GGMLType.IQ3_S or GGMLType.IQ4_XS => new[] { 0 },
             GGMLType.Q4_1 or GGMLType.Q5_1 or GGMLType.Q4_K or GGMLType.Q5_K => new[] { 0, 2 },
             GGMLType.Q2_K => new[] { 80, 82 },
@@ -917,6 +932,7 @@ public abstract partial class MLTestBase
             foreach (int off in halfOffsets)
             {
                 int h = FloatToHalf(0.02f + (float)rng.NextDouble() * 0.2f);
+                if (type == GGMLType.IQ1_M) { for (int k = 0; k < 4; k++) bytes[b * bs + off + 2 * k + 1] = (byte)(bytes[b * bs + off + 2 * k + 1] & 15 | (h >> (4 * k) & 15) << 4); continue; }
                 bytes[b * bs + off] = (byte)(h & 0xFF);
                 bytes[b * bs + off + 1] = (byte)((h >> 8) & 0xFF);
             }
@@ -939,7 +955,7 @@ public abstract partial class MLTestBase
         GGMLType.MXFP4 => RefMXFP4(data, elements),
         GGMLType.IQ4_NL => RefIQ4_NL(data, elements),
         // the library's host decoders: GGUF_IQTypes_DecodeAsGgufPy holds them to gguf-py's values bit for bit
-        GGMLType.IQ3_XXS or GGMLType.IQ3_S or GGMLType.IQ4_XS => IQBlocks.Decode(type, data, 0, elements),
+        _ when IQBlocks.BlockBytes(type) > 0 => IQBlocks.Decode(type, data, 0, elements),
         GGMLType.F16 => Enumerable.Range(0, elements).Select(i => (float)BitConverter.UInt16BitsToHalf((ushort)(data[2 * i] | (data[2 * i + 1] << 8)))).ToArray(),
         GGMLType.BF16 => Enumerable.Range(0, elements).Select(i => BitConverter.UInt32BitsToSingle((uint)(data[2 * i] | (data[2 * i + 1] << 8)) << 16)).ToArray(),
         _ => throw new ArgumentException($"{type}"),

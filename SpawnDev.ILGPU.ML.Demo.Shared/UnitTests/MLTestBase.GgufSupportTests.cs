@@ -36,7 +36,9 @@ public abstract partial class MLTestBase
         foreach (var (kind, standing) in new (string?, GgufStanding)[] { ("llama", GgufStanding.Checked), ("lfm2", GgufStanding.Checked), ("mistral3", GgufStanding.Expected), ("lfm2moe", GgufStanding.Expected), ("of-tomorrow", GgufStanding.NotSupported), ("", GgufStanding.NotSupported), (null, GgufStanding.NotSupported) })
             if (GgufSupport.OfKind(kind) != standing) throw new Exception($"the kind '{kind}' alone: {GgufSupport.OfKind(kind)} instead of {standing}");
         Runs("a kind that nobody checked with a real file", Model(BuildTinyQuantizedLlamaGGUF(256, 256, 512, 128, new Random(1), "mistral3")), GgufStanding.Expected, GgufEngine.Generator);
-        Runs("another chat template", Model(llama, ("tokenizer.chat_template", "[INST]")), GgufStanding.Checked, GgufEngine.BatchDecoder, "chat template"); Runs("no chat template", Model(llama, ("tokenizer.chat_template", null)), GgufStanding.Checked, GgufEngine.BatchDecoder, "no chat template");
+        Runs("a chat template of its own", Model(llama, ("tokenizer.chat_template", "[INST]{{ messages[0].content }}[/INST]")), GgufStanding.Checked, GgufEngine.BatchDecoder);
+        if (GgufSupport.Of(Model(llama, ("tokenizer.chat_template", "[INST]{{ messages[0].content }}[/INST]"))).Chat != ChatTemplates.ChatFormat.Template) throw new Exception("the file's own template is not what its chats are written with");
+        Runs("a chat template with a fault", Model(llama, ("tokenizer.chat_template", "{% if %}")), GgufStanding.Checked, GgufEngine.BatchDecoder, "its chat template cannot be read here ("); Runs("no chat template", Model(llama, ("tokenizer.chat_template", null)), GgufStanding.Checked, GgufEngine.BatchDecoder, "no chat template");
         Runs("a block that takes the keys and values of another one, and has its own all the same", Model(BuildTinyQuantizedLlamaGGUF(256, 256, 512, 128, new Random(1), "mistral3"), ("mistral3.attention.shared_kv_layers", 1u)), GgufStanding.Expected, GgufEngine.Generator);
         Runs("keys with the values they have when they are left out", Model(llama, ("llama.residual_scale", 1f), ("llama.attention.causal", true), ("llama.expert_weights_scale", 0f), ("llama.vision.block_count", 24u)), GgufStanding.Checked, GgufEngine.BatchDecoder);
 
@@ -46,6 +48,7 @@ public abstract partial class MLTestBase
         Not("a scale", Model(llama, ("llama.residual_scale", 0.22f)), "llama.residual_scale = 0.22"); Not("a list", Model(llama, ("llama.attention.recurrent", new[] { 1, 0 })), "llama.attention.recurrent, which"); Not("bidirectional", Model(llama, ("llama.attention.causal", false)), "llama.attention.causal");
         Not("heads", Model(llama, ("llama.attention.key_length", 64u), ("llama.attention.value_length", 32u)), "64 values for keys and 32");
         if (!GgufSupport.Of(Model(llama, ("llama.rope.scaling.type", "yarn"), ("llama.rope.scaling.factor", 4f), ("llama.rope.dimension_count", 32u))).Runs) throw new Exception("YaRN over a part of each head is built");
+        Not("a scaling of tomorrow", Model(llama, ("llama.rope.scaling.type", "dynamic"), ("llama.rope.scaling.factor", 4f)), "llama.rope.scaling.type = dynamic");
         Not("a tower", Model(llama, ("general.architecture", "clip")), "sees or hears"); Not("an adapter", Model(llama, ("general.type", "adapter")), "LoRA");
         foreach (string sort in new[] { "bert", "t5", "rwkv", "plamo2" })
         {
@@ -54,10 +57,14 @@ public abstract partial class MLTestBase
         Not("a word split that is not built", Model(llama, ("tokenizer.ggml.pre", "of-tomorrow")), "'of-tomorrow'"); Not("no vocabulary", Model(llama, ("tokenizer.ggml.tokens", null)), "no vocabulary");
 
         var more = Model(llama); more.Tensors = more.Tensors.Append(new GGUFTensorInfo { Name = "blk.0.attn_extra.weight", Dimensions = new long[] { 256 }, Type = GGMLType.F32, DataOffset = 0 }).ToArray(); Not("a tensor that nobody uses", more, "blk.0.attn_extra.weight");
-        var joined = Model(llama); joined.Tensors = joined.Tensors.Append(new GGUFTensorInfo { Name = "blk.0.ffn_gate_up_exps.weight", Dimensions = new long[] { 256, 1024, 4 }, Type = GGMLType.Q8_0, DataOffset = 0 }).ToArray(); Not("experts with two matrices in one", joined, "in one tensor");
+        var joined = Model(llama); joined.Tensors = joined.Tensors.Append(new GGUFTensorInfo { Name = "blk.0.ffn_gate_up_exps.weight", Dimensions = new long[] { 256, 1024, 4 }, Type = GGMLType.Q8_0, DataOffset = 0 }).ToArray(); Not("experts in a block that has none", joined, "blk.0.ffn_gate_up_exps.weight");
         var less = Model(llama); less.Tensors = less.Tensors.Where(t => t.Name != "blk.0.ffn_gate.weight").ToArray(); Not("a block without a gate", less, "ffn_gate");
         var type = Model(llama); type.Tensors.First(t => t.Name == "blk.0.attn_q.weight").Type = GGMLType.I8; Not("a type that nothing reads", type, "attn_q.weight");
-        if (seen != 28) throw new Exception($"{seen} models instead of 28");
+        // weights of a type of tomorrow: refused by the name of the tensor, their size is not guessed, and the sizes of all others are still told
+        var tomorrow = Model(llama); var odd = tomorrow.Tensors.First(t => t.Name == "blk.0.attn_q.weight"); long all = ModelNeeds.OfSizes(tomorrow, 1, 1).WeightBytes, own = GGMLTypes.TypeSize(odd.Type, tomorrow.GetTensorElementCount(odd)); odd.Type = (GGMLType)77;
+        Not("a type of tomorrow", tomorrow, "attn_q.weight"); if (own <= 0 || ModelNeeds.OfSizes(tomorrow, 1, 1).WeightBytes != all - own) throw new Exception($"a type of tomorrow: {ModelNeeds.OfSizes(tomorrow, 1, 1).WeightBytes} bytes of {all}, {own} are not known");
+        try { long guess = GGMLTypes.TypeSize((GGMLType)77, 256); throw new Exception($"{guess} bytes for weights of an unknown type"); } catch (NotSupportedException e) when (e.Message.Contains("77")) { }
+        if (seen != 31) throw new Exception($"{seen} models instead of 31");
     });
 
     /// <summary>Numbers of a kind that older files do not hold: MiniCPM's from its configuration (llama.cpp has the last one upside down, so the comparison with it cannot see this), and settings no model can have are refused.</summary>

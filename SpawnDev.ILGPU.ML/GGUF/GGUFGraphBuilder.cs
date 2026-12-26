@@ -1315,7 +1315,7 @@ public static partial class GGUFGraphBuilder
                 $"GGUF tensor '{tensor.Name}' uses {tensor.Type}" +
                 (quantizedBytes == null
                     ? " in a role with no fused dequant kernel (norm/bias)."
-                    : ", which has no fused GPU dequant kernel yet (supported: Q4_0, Q4_1, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, MXFP4, IQ4_NL, IQ3_XXS, IQ3_S, IQ4_XS).") +
+                    : ", which has no fused GPU dequant kernel yet (supported: Q4_0 to Q8_0, Q2_K to Q6_K, IQ1_S to IQ4_XS, TQ1_0, TQ2_0, PTQ1_0, Q1_0, Q2_0, MXFP4, NVFP4, F8_E4M3).") +
                 " CPU dequantization is deliberately not performed (heavy CPU passes are " +
                 "unacceptable in the browser). Re-quantize the model or request a kernel for this type.");
         }
@@ -1657,10 +1657,13 @@ public static partial class GGUFGraphBuilder
             return t.Name;
         }
 
-        var gateExps = FindTensor(model, $"{pfx}.ffn_gate_exps.weight")
+        // llama.cpp's --fuse-gate-up-exps writes an expert's gate and up matrix behind one another into one tensor [n_embd, 2 * n_ff, n_expert]; the node then names it for both
+        var joined = FindTensor(model, $"{pfx}.ffn_gate_up_exps.weight");
+        var gateExps = joined ?? FindTensor(model, $"{pfx}.ffn_gate_exps.weight")
             ?? throw new InvalidDataException($"MoE layer '{pfx}': ffn_gate_exps.weight missing.");
         // ggml expert weight shape [n_embd, n_ff, n_expert]; n_ff = Dimensions[1].
-        int nFf = gateExps.Dimensions.Length >= 2 ? (int)gateExps.Dimensions[1] : 0;
+        int nFf = gateExps.Dimensions.Length >= 2 ? (int)gateExps.Dimensions[1] / (joined != null ? 2 : 1) : 0;
+        if (joined != null && gateExps.Dimensions[1] % 2 != 0) throw new InvalidDataException($"MoE layer '{pfx}': {gateExps.Name} has {gateExps.Dimensions[1]} rows for a gate and an up matrix.");
         string a = model.Architecture;
         int nExpert = (int)model.GetMetadataInt($"{a}.expert_count", gateExps.Dimensions.Length >= 3 ? (int)gateExps.Dimensions[2] : 0);
         int nExpertUsed = (int)model.GetMetadataInt($"{a}.expert_used_count", 0);
@@ -1673,8 +1676,8 @@ public static partial class GGUFGraphBuilder
         {
             input,
             Reg("ffn_gate_inp.weight"), Opt("ffn_gate_inp.bias"),
-            Reg("ffn_gate_exps.weight"), Opt("ffn_gate_exps.bias"),
-            Reg("ffn_up_exps.weight"), Opt("ffn_up_exps.bias"),
+            Reg(joined != null ? "ffn_gate_up_exps.weight" : "ffn_gate_exps.weight"), Opt("ffn_gate_exps.bias"),
+            joined?.Name ?? Reg("ffn_up_exps.weight"), Opt("ffn_up_exps.bias"),
             Reg("ffn_down_exps.weight"), Opt("ffn_down_exps.bias"),
             routerIn, Opt("exp_probs_b.bias"), Opt("ffn_down_exps.scale"),
         };

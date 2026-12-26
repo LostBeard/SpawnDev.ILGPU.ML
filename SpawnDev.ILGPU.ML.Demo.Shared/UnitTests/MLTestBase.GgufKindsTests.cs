@@ -23,10 +23,10 @@ public abstract partial class MLTestBase
         return values;
     }
 
-    /// <summary>The bytes of a model of the fixture, in the file format.</summary>
-    private static byte[] KindModel(JsonElement model)
+    /// <summary>The bytes of a model of the fixture, in the file format. <paramref name="written"/> writes its tensors in another way.</summary>
+    private static byte[] KindModel(JsonElement model, Func<List<(string Name, long[] Ne, GGMLType Type, byte[] Data)>, List<(string, long[], GGMLType, byte[])>>? written = null)
     {
-        string kind = model.GetProperty("kind").GetString()!; int number = model.GetProperty("case").GetInt32(), place = 0; var tensors = new List<(string, long[], GGMLType, byte[])>();
+        string kind = model.GetProperty("kind").GetString()!; int number = model.GetProperty("case").GetInt32(), place = 0; var tensors = new List<(string Name, long[] Ne, GGMLType Type, byte[] Data)>();
         foreach (var t in model.GetProperty("tensors").EnumerateArray())
         {
             var ne = t[1].EnumerateArray().Select(d => d.GetInt64()).ToArray(); var values = KindModelWeights(number, place++, ne.Aggregate(1L, (a, b) => a * b), t[2].GetDouble(), t[3].GetDouble());
@@ -35,7 +35,7 @@ public abstract partial class MLTestBase
         var keys = new List<(string, object)> { ("general.architecture", kind), ("general.name", model.GetProperty("name").GetString()!) };
         foreach (var k in model.GetProperty("meta").EnumerateObject())
             keys.Add((k.Name, k.Value.ValueKind switch { JsonValueKind.String => k.Value.GetString()!, JsonValueKind.True => true, JsonValueKind.False => false, JsonValueKind.Array => k.Value[0].ValueKind == JsonValueKind.Number ? Ints(k.Value) : k.Value.EnumerateArray().Select(x => x.GetBoolean()).ToArray(), _ => k.Value.GetRawText().AsSpan().IndexOfAny('.', 'e', 'E') >= 0 ? k.Value.GetSingle() : k.Value.GetUInt32() }));
-        return SerializeGGUF(tensors, keys.ToArray());
+        return SerializeGGUF(written?.Invoke(tensors) ?? tensors, keys.ToArray());
     }
 
     /// <summary>The largest difference between llama.cpp's log-probabilities and the ones of these logits.</summary>
