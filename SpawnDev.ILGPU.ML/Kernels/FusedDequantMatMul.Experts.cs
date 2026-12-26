@@ -12,12 +12,12 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 public partial class FusedDequantMatMul
 {
     /// <summary>
-    /// The plan <see cref="ExpertsGateUp"/> reads, for P pairs of a token and an expert: 3 * P ints. Pair p's gate and up matrices begin at <c>[p]</c> and
-    /// <c>[P + p]</c>, in units of <see cref="ExpertUnit"/> bytes from the start of the view passed for them; <c>[2P + p]</c> is its token's row of x. It
+    /// The plan <see cref="ExpertsGateUp"/> reads, for P pairs of a token and an expert: 4 * P ints. Pair p's gate and up matrices begin at <c>[p]</c> and
+    /// <c>[P + p]</c>, in units of <see cref="ExpertUnit"/> bytes from the start of the view passed for them; <c>[2P + p]</c> is its token's row of x, <c>[3P + p]</c> the bits of a number (a float) both products are multiplied by. It
     /// writes row p of act, so the pairs can run in several launches, each with a plan of its own. Pairs of one expert belong next to each other: their
     /// groups run at about the same time and read the same weights.
     /// </summary>
-    public const int ExpertGateUpPlanInts = 3;
+    public const int ExpertGateUpPlanInts = 4;
     /// <summary>
     /// The plan <see cref="ExpertsDown"/> reads, for T tokens with E experts each, P = T * E: 3 * P ints. Token t's expert e is pair p = t * E + e. Its down
     /// matrix begins at <c>[p]</c> (units as above), <c>[P + p]</c> holds the bits of its weight (a float) in the sum, <c>[2P + p]</c> its row of act. A
@@ -38,8 +38,10 @@ public partial class FusedDequantMatMul
     /// </summary>
     public bool SupportsExperts(GGMLType gateUp, GGMLType down, int nEmbd, int nFf) =>
         ExpertsOneLaunch && !ForceGenericRows && _accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm)
-        && (gateUp is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K || IsIQ(gateUp)) && (down is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K || IsIQ(down))
-        && nEmbd % 256 == 0 && nFf % 256 == 0 && _accelerator.MaxGroupSize.X >= ExpertGateUpThreads;
+        && ExpertRow(gateUp, nEmbd) && ExpertRow(down, nFf) && nEmbd % 4 == 0 && nFf % 4 == 0 && _accelerator.MaxGroupSize.X >= ExpertGateUpThreads;
+
+    /// <summary>Whether <see cref="ExpertsDown"/> alone runs matrices of a type here (<paramref name="K"/> -> <paramref name="N"/>).</summary>
+    public bool SupportsExpertsDown(GGMLType type, int K, int N) => SupportsExperts(type, type, K, K) && N % 4 == 0;
 
     private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView<W16>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float, float>? _expGateUpQ4, _expGateUpQ5;
     private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, float, float>? _expGateUpQ4One, _expGateUpQ5One;
@@ -50,18 +52,18 @@ public partial class FusedDequantMatMul
 
     /// <summary>
     /// act[p, :] = activation(gate_p x[row_p, :], up_p x[row_p, :]) for each of the plan's <paramref name="pairs"/> pairs (<see cref="ExpertGateUpPlanInts"/>);
-    /// x has rows of <paramref name="K"/> values, act is [pairs, <paramref name="N"/>]. <paramref name="silu"/>: silu(g) * u, <paramref name="gelu"/>: gelu(g) * u (the tanh form), else gpt-oss' SwiGLU with
-    /// <paramref name="alpha"/> and <paramref name="limit"/>. <paramref name="gate"/> and <paramref name="up"/> hold the matrices of <paramref name="type"/>.
+    /// x has rows of <paramref name="K"/> values, act is [pairs, <paramref name="N"/>]. <paramref name="activation"/>, with <paramref name="alpha"/> and <paramref name="limit"/>: see <see cref="ExpertActivation"/>.
+    /// <paramref name="gate"/> and <paramref name="up"/> hold the matrices of <paramref name="type"/>.
     /// When both lie in one buffer pass it once, with <paramref name="up"/> null (WebGPU refuses overlapping bindings). x, act and the matrices start at
     /// multiples of 16 bytes.
     /// </summary>
     public void ExpertsGateUp(ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<byte, Stride1D.Dense> gate, ArrayView1D<byte, Stride1D.Dense>? up,
-        ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int pairs, int K, int N, GGMLType type, bool silu, float alpha, float limit, bool gelu = false)
+        ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int pairs, int K, int N, GGMLType type, ExpertActivation activation, float alpha, float limit)
     {
         var config = new KernelConfig(pairs * (N / 4), ExpertGateUpThreads);
         var x4 = x.BaseView.Cast<Vec4LoadMatMul.F4>();
-        int s = gelu ? 2 : silu ? 1 : 0;
-        if (IsIQ(type)) { IqGateUp(config, x4, gate.Cast<byte, int>(), up?.Cast<byte, int>(), plan, act, pairs, K, N, type, s, alpha, limit); return; }
+        int s = (int)activation;
+        if (HasParts(type)) { IqGateUp(config, x4, gate.Cast<byte, int>(), up?.Cast<byte, int>(), plan, act, pairs, K, N, type, s, alpha, limit); return; }
         if (type == GGMLType.Q6_K)
         {
             if (up is { } u6)
@@ -96,11 +98,11 @@ public partial class FusedDequantMatMul
     public void ExpertsDown(ArrayView1D<float, Stride1D.Dense> act, ArrayView1D<byte, Stride1D.Dense> down, ArrayView1D<int, Stride1D.Dense> plan,
         ArrayView1D<float, Stride1D.Dense> output, int tokens, int experts, int K, int N, GGMLType type)
     {
-        int units = experts * (K >> 8) * (type == GGMLType.Q6_K ? 16 : IsIQ(type) ? 8 : 4);
+        int units = experts * (HasParts(type) ? K >> 5 : (K >> 8) * (type == GGMLType.Q6_K ? 16 : 4));
         int threads = Math.Clamp((units + 63) / 64, 1, Math.Min(ExpertDownMaxThreads, _accelerator.MaxGroupSize.X) / 32) * 32;     // about two units a thread; more where the device's groups are smaller
         var config = new KernelConfig(tokens * (N / 4), threads);
         var x4 = act.SubView(0, (long)tokens * experts * K).BaseView.Cast<Vec4LoadMatMul.F4>();
-        if (IsIQ(type)) { IqDown(config, x4, down.Cast<byte, int>(), plan, output, tokens, experts, K, N, type, threads); return; }
+        if (HasParts(type)) { IqDown(config, x4, down.Cast<byte, int>(), plan, output, tokens, experts, K, N, type, threads); return; }
         if (type == GGMLType.Q6_K)
         {
             (_expDownQ6 ??= _accelerator.LoadStreamKernel<ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>(ExpertsDownQ6Impl))
@@ -270,7 +272,7 @@ public partial class FusedDequantMatMul
     }
 
     // the group's 32 gate sums and 32 up sums of four outputs, added up and through the activation: one barrier, then a thread per output
-    private static void ActOfGroup(Vec4LoadMatMul.F4 s, ArrayView1D<float, Stride1D.Dense> act, int at, int silu, float alpha, float limit)
+    private static void ActOfGroup(Vec4LoadMatMul.F4 s, ArrayView1D<float, Stride1D.Dense> act, int at, int kind, float factor, float alpha, float limit)
     {
         int tid = Group.IdxX;
         var sh = SharedMemory.Allocate<float>(ExpertGateUpThreads * 4);
@@ -280,47 +282,47 @@ public partial class FusedDequantMatMul
         {
             float g = 0f, u = 0f;
             for (int i = 0; i < 32; i++) { g += sh[4 * i + tid]; u += sh[4 * (i + 32) + tid]; }
-            act[at + tid] = silu == 1 ? ActivationKernels.SwiGluOf(g, u) : silu == 2 ? ElementWiseKernels.GatedGeluTanhOf(g, u, 0f) : MoEKernels.SwiGluOaiOf(g, u, alpha, limit);
+            act[at + tid] = MoEKernels.ActivationOf(kind, g * factor, u * factor, alpha, limit);
         }
     }
 
     // group -> pair p and its values n0 .. n0 + 3; the next group has the same values of the next pair. The two halves read through their own views in branches: WebGPU cannot choose a buffer at run time.
-    private static void ExpertsGateUpQ4Impl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView<W16> gate, ArrayView<W16> up, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int P, int K, int N, int silu, float alpha, float limit)
+    private static void ExpertsGateUpQ4Impl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView<W16> gate, ArrayView<W16> up, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int P, int K, int N, int kind, float alpha, float limit)
     {
         int tid = Group.IdxX, lane = tid & 31, n0 = Grid.IdxX / P * 4, p = Grid.IdxX % P, xb = plan[2 * P + p] * (K >> 2);
         Vec4LoadMatMul.F4 s;
         if (tid < 32) s = LaneRowsQ4(x4, xb, gate, plan[p], K, n0, lane); else s = LaneRowsQ4(x4, xb, up, plan[P + p], K, n0, lane);
-        ActOfGroup(s, act, p * N + n0, silu, alpha, limit);
+        ActOfGroup(s, act, p * N + n0, kind, Interop.IntAsFloat((uint)plan[3 * P + p]), alpha, limit);
     }
-    private static void ExpertsGateUpQ5Impl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView<W16> gate, ArrayView<W16> up, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int P, int K, int N, int silu, float alpha, float limit)
+    private static void ExpertsGateUpQ5Impl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView<W16> gate, ArrayView<W16> up, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int P, int K, int N, int kind, float alpha, float limit)
     {
         int tid = Group.IdxX, lane = tid & 31, n0 = Grid.IdxX / P * 4, p = Grid.IdxX % P, xb = plan[2 * P + p] * (K >> 2);
         Vec4LoadMatMul.F4 s;
         if (tid < 32) s = LaneRowsQ5(x4, xb, gate, plan[p], K, n0, lane); else s = LaneRowsQ5(x4, xb, up, plan[P + p], K, n0, lane);
-        ActOfGroup(s, act, p * N + n0, silu, alpha, limit);
+        ActOfGroup(s, act, p * N + n0, kind, Interop.IntAsFloat((uint)plan[3 * P + p]), alpha, limit);
     }
-    private static void ExpertsGateUpQ6Impl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView1D<int, Stride1D.Dense> gate, ArrayView1D<int, Stride1D.Dense> up, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int P, int K, int N, int silu, float alpha, float limit)
+    private static void ExpertsGateUpQ6Impl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView1D<int, Stride1D.Dense> gate, ArrayView1D<int, Stride1D.Dense> up, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int P, int K, int N, int kind, float alpha, float limit)
     {
         int tid = Group.IdxX, lane = tid & 31, n0 = Grid.IdxX / P * 4, p = Grid.IdxX % P, xb = plan[2 * P + p] * (K >> 2);
         Vec4LoadMatMul.F4 s;
         if (tid < 32) s = LaneRowsQ6(x4, xb, gate, plan[p], K, N, n0, lane); else s = LaneRowsQ6(x4, xb, up, plan[P + p], K, N, n0, lane);
-        ActOfGroup(s, act, p * N + n0, silu, alpha, limit);
+        ActOfGroup(s, act, p * N + n0, kind, Interop.IntAsFloat((uint)plan[3 * P + p]), alpha, limit);
     }
     // gate and up in one buffer: one view, so the half only chooses the position
-    private static void ExpertsGateUpQ4OneImpl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView<W16> w, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int P, int K, int N, int silu, float alpha, float limit)
+    private static void ExpertsGateUpQ4OneImpl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView<W16> w, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int P, int K, int N, int kind, float alpha, float limit)
     {
         int tid = Group.IdxX, n0 = Grid.IdxX / P * 4, p = Grid.IdxX % P, xb = plan[2 * P + p] * (K >> 2);
-        ActOfGroup(LaneRowsQ4(x4, xb, w, plan[(tid >> 5) * P + p], K, n0, tid & 31), act, p * N + n0, silu, alpha, limit);
+        ActOfGroup(LaneRowsQ4(x4, xb, w, plan[(tid >> 5) * P + p], K, n0, tid & 31), act, p * N + n0, kind, Interop.IntAsFloat((uint)plan[3 * P + p]), alpha, limit);
     }
-    private static void ExpertsGateUpQ5OneImpl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView<W16> w, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int P, int K, int N, int silu, float alpha, float limit)
+    private static void ExpertsGateUpQ5OneImpl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView<W16> w, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int P, int K, int N, int kind, float alpha, float limit)
     {
         int tid = Group.IdxX, n0 = Grid.IdxX / P * 4, p = Grid.IdxX % P, xb = plan[2 * P + p] * (K >> 2);
-        ActOfGroup(LaneRowsQ5(x4, xb, w, plan[(tid >> 5) * P + p], K, n0, tid & 31), act, p * N + n0, silu, alpha, limit);
+        ActOfGroup(LaneRowsQ5(x4, xb, w, plan[(tid >> 5) * P + p], K, n0, tid & 31), act, p * N + n0, kind, Interop.IntAsFloat((uint)plan[3 * P + p]), alpha, limit);
     }
-    private static void ExpertsGateUpQ6OneImpl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int P, int K, int N, int silu, float alpha, float limit)
+    private static void ExpertsGateUpQ6OneImpl(ArrayView<Vec4LoadMatMul.F4> x4, ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int P, int K, int N, int kind, float alpha, float limit)
     {
         int tid = Group.IdxX, n0 = Grid.IdxX / P * 4, p = Grid.IdxX % P, xb = plan[2 * P + p] * (K >> 2);
-        ActOfGroup(LaneRowsQ6(x4, xb, w, plan[(tid >> 5) * P + p], K, N, n0, tid & 31), act, p * N + n0, silu, alpha, limit);
+        ActOfGroup(LaneRowsQ6(x4, xb, w, plan[(tid >> 5) * P + p], K, N, n0, tid & 31), act, p * N + n0, kind, Interop.IntAsFloat((uint)plan[3 * P + p]), alpha, limit);
     }
 
     // ---- down + weighted sum: a thread's units run over the rows of all the token's experts, unit u belongs to expert u / (units of a row) ----

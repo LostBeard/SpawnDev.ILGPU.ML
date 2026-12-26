@@ -35,6 +35,7 @@ public partial class FusedAttentionKernel
 
     private const int StKeys = 64;       // keys of a chunk = threads of its group
     private const int StMaxRows = 16;    // the most query rows (queries x heads of a K/V head) that read a chunk together; a multiple of 4
+    private const int StMaxWords = 4;    // the most 16-byte words of a value that a thread adds up: heads of up to 1,024 fp32 or 2,048 16-bit values
     private const int StStepQueries = 8;       // the most a decode step has (MoEOperator.FewTokens): one launch, whatever its length
     private const int StSliceQueries = 128;    // of a prompt a launch: slices of 32 run up to a third longer, slices of 512 no faster
     private const int StSliceFloats = 1 << 24; // of scratch a slice may take (64 MB): a long context gets smaller slices, its chunks are groups enough
@@ -104,7 +105,7 @@ public partial class FusedAttentionKernel
     }
 
     private readonly Dictionary<(Type Word, Type Keys), object> _splitKeysKernels = new();
-    private readonly Dictionary<Type, Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>> _splitKeysMerge = new();
+    private readonly Dictionary<Type, Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>> _splitKeysMerge = new();
 
     /// <summary>
     /// The chunks of 64 keys this attention is cut into; 0: these kernels do not take it. <paramref name="keys"/>: the most keys a query walks now, <paramref name="mostKeys"/>: ever, with this store.
@@ -117,9 +118,9 @@ public partial class FusedAttentionKernel
         var type = _accelerator.AcceleratorType;
         if (!EnableSplitKeys || type is not (AcceleratorType.WebGPU or AcceleratorType.OpenCL or AcceleratorType.Cuda) || _accelerator.MaxGroupSize.X < StKeys) return 0;
         int values = typeof(T) == typeof(float) ? 4 : typeof(T) == typeof(BFloat16) || typeof(T) == typeof(global::ILGPU.Half) ? 8 : 0;
-        if (values == 0 || headDim % 8 != 0 || kvRowStride % 8 != 0 || headDim / values > StKeys) return 0;
+        if (values == 0 || headDim % 8 != 0 || kvRowStride % 8 != 0 || headDim / values > StMaxWords * StKeys) return 0;
         bool step = seqQ <= StStepQueries;
-        if (rowsPerQuery > StMaxRows || !step && (EnableSplitKeysPrompts == false || EnableSplitKeysPrompts == null && PromptsStay(values == 4, typeof(T) == typeof(global::ILGPU.Half), nHeads, headDim, seqQ, rowsPerQuery, keys, ownKeys, windowed))) return 0;
+        if (!step && (EnableSplitKeysPrompts == false || EnableSplitKeysPrompts == null && PromptsStay(values == 4, typeof(T) == typeof(global::ILGPU.Half), nHeads, headDim, seqQ, rowsPerQuery, keys, ownKeys, windowed))) return 0;
         long walked = step && type == AcceleratorType.WebGPU ? mostKeys : keys;
         if (walked < SplitKeysMinKeys || !On16(Q) || !On16(K) || !On16(V)) return 0;
         return checked((int)((walked + StKeys - 1) / StKeys));
@@ -145,12 +146,16 @@ public partial class FusedAttentionKernel
         return work < (ownKeys && rowsPerQuery >= 4 ? 1L << 33 : 1L << 35);
     }
 
+    /// <summary>How many of the heads that share a K/V head read a chunk of its keys together: all of them, or the largest part of them that fits a group (10 of GLM-4.7-Flash's 20, 16 of GigaChat's 32).</summary>
+    private static int HeadsTogether(int headsOfAKey) { int n = Math.Min(headsOfAKey, StMaxRows); while (headsOfAKey % n != 0) n--; return n; }
+
     private static bool On16<T>(ArrayView1D<T, Stride1D.Dense> view) where T : unmanaged => (((IContiguousArrayView)view.BaseView).IndexInBytes & 15) == 0;
 
     private void DispatchSplitKeys<T>(ArrayView1D<float, Stride1D.Dense> Q, ArrayView1D<T, Stride1D.Dense> K, ArrayView1D<T, Stride1D.Dense> V, ArrayView1D<float, Stride1D.Dense> output,
-        ArrayView1D<float, Stride1D.Dense> sinks, ArrayView1D<int, Stride1D.Dense> p, ArrayView1D<float, Stride1D.Dense>? list, bool windowed, int nHeads, int kvHeads, int seqQ, int headDim, bool causal, int kvOffset, int chunks)
+        ArrayView1D<float, Stride1D.Dense> sinks, ArrayView1D<int, Stride1D.Dense> p, ArrayView1D<float, Stride1D.Dense>? list, bool windowed, int nHeads, int kvHeads, int seqQ, int headDim, bool causal, int kvOffset, int chunks, int wanted)
         where T : unmanaged, INumber<T>
     {
+        int together = HeadsTogether(nHeads / kvHeads), parts = nHeads / together;        // the heads that a group serves, and how many such parts of all heads there are
         if (typeof(T) == typeof(float)) Word<Fp32Word>(); else if (typeof(T) == typeof(BFloat16)) Word<Bf16Word>(); else Word<F16Word>();
         SplitKeysCalls++;
 
@@ -166,18 +171,18 @@ public partial class FusedAttentionKernel
             {
                 if (!_splitKeysKernels.TryGetValue(key, out var kernel))
                     _splitKeysKernels[key] = kernel = _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<W16>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>,
-                        ArrayView1D<float, Stride1D.Dense>, int, int>(SplitKeysListedImpl<TWord>);
-                var run = (Action<KernelConfig, ArrayView<F4>, ArrayView<W16>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>)kernel;
-                Slices<TKeys>((groups, scratch, first, of) => run(new KernelConfig(groups, StKeys), q, k, v, scratch, p, l, first, of));
+                        ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(SplitKeysListedImpl<TWord>);
+                var run = (Action<KernelConfig, ArrayView<F4>, ArrayView<W16>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>)kernel;
+                Slices<TKeys>((groups, scratch, first, of) => run(new KernelConfig(groups, StKeys), q, k, v, scratch, p, l, first, of, together, wanted));
                 LastListedKernel = "keys";
             }
             else
             {
                 if (!_splitKeysKernels.TryGetValue(key, out var kernel))
-                    _splitKeysKernels[key] = kernel = _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<W16>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int, int>(
+                    _splitKeysKernels[key] = kernel = _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<W16>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int, int, int, int>(
                         SplitKeysImpl<TWord, TKeys>);
-                var run = (Action<KernelConfig, ArrayView<F4>, ArrayView<W16>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int, int>)kernel;
-                Slices<TKeys>((groups, scratch, first, of) => run(new KernelConfig(groups, StKeys), q, k, v, scratch, p, first, of));
+                var run = (Action<KernelConfig, ArrayView<F4>, ArrayView<W16>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int, int, int, int>)kernel;
+                Slices<TKeys>((groups, scratch, first, of) => run(new KernelConfig(groups, StKeys), q, k, v, scratch, p, first, of, together, wanted));
             }
         }
         // The two launches of each slice of queries: a decode step is one slice. A slice goes through the scratch after the one before it: the launches of a stream run in order.
@@ -185,9 +190,9 @@ public partial class FusedAttentionKernel
         {
             if (!_splitKeysMerge.TryGetValue(typeof(TKeys), out var merge))
                 _splitKeysMerge[typeof(TKeys)] = merge = _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-                    ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(SplitKeysMergeImpl<TKeys>);
-            int shared = SetQueries<TKeys>(seqQ, nHeads / kvHeads), slice = seqQ;
-            long set = (long)kvHeads * (nHeads / kvHeads * shared) * (headDim + 2);      // scratch of a set of queries, a chunk
+                    ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>(SplitKeysMergeImpl<TKeys>);
+            int shared = SetQueries<TKeys>(seqQ, together), slice = seqQ;
+            long set = (long)nHeads * shared * (headDim + 2);      // scratch of a set of queries, a chunk
             if (seqQ > StStepQueries) slice = shared * (int)Math.Clamp(StSliceFloats / (set * chunks), 1, StSliceQueries / shared);
             var scratch = SplitScratch(checked((int)(set * ((Math.Min(slice, seqQ) + shared - 1) / shared) * chunks)));     // the largest slice's, once: a causal prompt's slices get longer
             for (int first = 0; first < seqQ; first += slice)
@@ -195,22 +200,22 @@ public partial class FusedAttentionKernel
                 int count = Math.Min(slice, seqQ - first), sets = (count + shared - 1) / shared, of = chunks;
                 // no query of the slice sees a key past its last one: the triangle of a prompt costs half. A window and a list have no more steps than that either (IKeyOrder.StepsTo)
                 if (seqQ > StStepQueries && causal) of = Math.Clamp((kvOffset + first + count + StKeys - 1) / StKeys, 1, chunks);
-                scores(checked(kvHeads * sets * of), scratch, first, of);
-                merge(nHeads * count * headDim, scratch, output, p, sinks, first, count, of);
+                scores(checked(parts * sets * of), scratch, first, of);
+                merge(nHeads * count * headDim, scratch, output, p, sinks, first, count, of, together, wanted);
             }
         }
     }
 
-    private static void SplitKeysImpl<TWord, TKeys>(ArrayView<F4> Q, ArrayView<W16> K, ArrayView<W16> V, ArrayView1D<float, Stride1D.Dense> partials, ArrayView1D<int, Stride1D.Dense> p, int sliceFirst, int chunks)
-        where TWord : struct, IStoreWord where TKeys : struct, IKeyOrder
-        => SplitKeysBody<TWord, TKeys>(Q, K, V, partials, p, partials, sliceFirst, chunks);
+    private static void SplitKeysImpl<TWord, TKeys>(ArrayView<F4> Q, ArrayView<W16> K, ArrayView<W16> V, ArrayView1D<float, Stride1D.Dense> partials, ArrayView1D<int, Stride1D.Dense> p, int sliceFirst, int chunks,
+        int together, int wanted) where TWord : struct, IStoreWord where TKeys : struct, IKeyOrder
+        => SplitKeysBody<TWord, TKeys>(Q, K, V, partials, p, partials, sliceFirst, chunks, together, wanted);
     private static void SplitKeysListedImpl<TWord>(ArrayView<F4> Q, ArrayView<W16> K, ArrayView<W16> V, ArrayView1D<float, Stride1D.Dense> partials, ArrayView1D<int, Stride1D.Dense> p,
-        ArrayView1D<float, Stride1D.Dense> list, int sliceFirst, int chunks) where TWord : struct, IStoreWord
-        => SplitKeysBody<TWord, ListedKeys>(Q, K, V, partials, p, list, sliceFirst, chunks);
+        ArrayView1D<float, Stride1D.Dense> list, int sliceFirst, int chunks, int together, int wanted) where TWord : struct, IStoreWord
+        => SplitKeysBody<TWord, ListedKeys>(Q, K, V, partials, p, list, sliceFirst, chunks, together, wanted);
 
-    /// <summary>Queries a group serves together: one where each has its own keys, else as many as its rows allow. The last set of a call may have fewer.</summary>
+    /// <summary>Queries a group serves together: one where each has its own keys, else as many as its rows allow with <paramref name="together"/> heads for each. The last set of a call may have fewer.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int SetQueries<TKeys>(int SQ, int gqaGroup) where TKeys : struct, IKeyOrder => TKeys.SharedBy(IntrinsicMath.Min(SQ, StMaxRows / gqaGroup));
+    private static int SetQueries<TKeys>(int SQ, int together) where TKeys : struct, IKeyOrder => TKeys.SharedBy(IntrinsicMath.Min(SQ, StMaxRows / together));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static float Dot(F4 x, F4 y) => x.A * y.A + x.B * y.B + x.C * y.C + x.D * y.D;
@@ -223,21 +228,21 @@ public partial class FusedAttentionKernel
     private static void Put(ArrayView1D<float, Stride1D.Dense> to, int at, F4 x) { to[at] = x.A; to[at + 1] = x.B; to[at + 2] = x.C; to[at + 3] = x.D; }
 
     /// <summary>
-    /// Pass 1. Group = (query set, K/V head, chunk of 64 keys). Writes for each of its rows the chunk's max score, the sum of exp(score - max) and the sum of exp(score - max) * V to
-    /// <c>partials[((set * chunks + chunk) * rows + row) * (dim + 2)]</c> (rows of a full set), set = query set * kvHeads + kvHead, counted from the slice's first query (<paramref name="sliceFirst"/>).
+    /// Pass 1. Group = (query set, part of the heads, chunk of 64 keys); a part is <paramref name="together"/> heads of one K/V head. Of a value only the first <paramref name="wanted"/> numbers are added up. Writes for each of its rows the chunk's max score, the sum of exp(score - max) and the sum of exp(score - max) * V to
+    /// <c>partials[((set * chunks + chunk) * rows + row) * (dim + 2)]</c> (rows of a full set), set = query set * parts + part, counted from the slice's first query (<paramref name="sliceFirst"/>).
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void SplitKeysBody<TWord, TKeys>(ArrayView<F4> Q, ArrayView<W16> K, ArrayView<W16> V, ArrayView1D<float, Stride1D.Dense> partials, ArrayView1D<int, Stride1D.Dense> p,
-        ArrayView1D<float, Stride1D.Dense> list, int sliceFirst, int chunks) where TWord : struct, IStoreWord where TKeys : struct, IKeyOrder
+        ArrayView1D<float, Stride1D.Dense> list, int sliceFirst, int chunks, int together, int wanted) where TWord : struct, IStoreWord where TKeys : struct, IKeyOrder
     {
-        int BH = p[0], SQ = p[1], D = p[3], causal = p[5], window = p[6], kvOffset = p[7], gqaGroup = p[8], kvFirst = p[13], qFirst = p[12];
+        int BH = p[0], SQ = p[1], D = p[3], causal = p[5], window = p[6], kvOffset = p[7], kvFirst = p[13], qFirst = p[12];
         float scale = Interop.IntAsFloat((uint)p[4]);
         int steps = TKeys.Steps(p[2], kvOffset + SQ);
         int keyBudget = TKeys.Param(p, 15), keyShift = TKeys.Param(p, 16), lastSlot = TKeys.Param(p, 17);
 
-        int kvHeads = BH / gqaGroup, setQueries = SetQueries<TKeys>(SQ, gqaGroup);
-        int set = Grid.IdxX / chunks, chunk = Grid.IdxX % chunks, kvHead = set % kvHeads, firstQuery = sliceFirst + set / kvHeads * setQueries;
-        int rows = IntrinsicMath.Min(SQ - firstQuery, setQueries) * gqaGroup;
+        int kvHeads = BH / p[8], parts = BH / together, setQueries = SetQueries<TKeys>(SQ, together);
+        int set = Grid.IdxX / chunks, chunk = Grid.IdxX % chunks, part = set % parts, kvHead = part / (parts / kvHeads), firstQuery = sliceFirst + set / parts * setQueries;
+        int rows = IntrinsicMath.Min(SQ - firstQuery, setQueries) * together;
         int tid = Group.IdxX;
         int words = D / TWord.Values(), tokenWords = kvFirst == 1 ? kvHeads * words : words;            // in units of 16 bytes
         int headAt = kvHead * (kvFirst == 1 ? words : p[10] / TWord.Values());
@@ -262,8 +267,8 @@ public partial class FusedAttentionKernel
             float s0 = 0f, s1 = 0f, s2 = 0f, s3 = 0f;
             if (tid < keys)
             {
-                int q0 = RowAt(r0, rows, firstQuery, kvHead, gqaGroup, BH, SQ, D, qFirst), q1 = RowAt(r0 + 1, rows, firstQuery, kvHead, gqaGroup, BH, SQ, D, qFirst);
-                int q2 = RowAt(r0 + 2, rows, firstQuery, kvHead, gqaGroup, BH, SQ, D, qFirst), q3 = RowAt(r0 + 3, rows, firstQuery, kvHead, gqaGroup, BH, SQ, D, qFirst);
+                int q0 = RowAt(r0, rows, firstQuery, part, together, BH, SQ, D, qFirst), q1 = RowAt(r0 + 1, rows, firstQuery, part, together, BH, SQ, D, qFirst);
+                int q2 = RowAt(r0 + 2, rows, firstQuery, part, together, BH, SQ, D, qFirst), q3 = RowAt(r0 + 3, rows, firstQuery, part, together, BH, SQ, D, qFirst);
                 for (int w = 0; w < words; w++)
                 {
                     var word = K.AsAligned16()[kAt + w];
@@ -278,10 +283,10 @@ public partial class FusedAttentionKernel
                 }
             }
             // a row past the last one gets a copy of its scores: nobody reads them
-            sc[r0 * StKeys + tid] = Seen(tid < keys, causal, key, firstPos + r0 / gqaGroup, window) ? s0 * scale : -1e30f;
-            sc[(r0 + 1) * StKeys + tid] = Seen(tid < keys, causal, key, firstPos + (r0 + 1) / gqaGroup, window) ? s1 * scale : -1e30f;
-            sc[(r0 + 2) * StKeys + tid] = Seen(tid < keys, causal, key, firstPos + (r0 + 2) / gqaGroup, window) ? s2 * scale : -1e30f;
-            sc[(r0 + 3) * StKeys + tid] = Seen(tid < keys, causal, key, firstPos + (r0 + 3) / gqaGroup, window) ? s3 * scale : -1e30f;
+            sc[r0 * StKeys + tid] = Seen(tid < keys, causal, key, firstPos + r0 / together, window) ? s0 * scale : -1e30f;
+            sc[(r0 + 1) * StKeys + tid] = Seen(tid < keys, causal, key, firstPos + (r0 + 1) / together, window) ? s1 * scale : -1e30f;
+            sc[(r0 + 2) * StKeys + tid] = Seen(tid < keys, causal, key, firstPos + (r0 + 2) / together, window) ? s2 * scale : -1e30f;
+            sc[(r0 + 3) * StKeys + tid] = Seen(tid < keys, causal, key, firstPos + (r0 + 3) / together, window) ? s3 * scale : -1e30f;
         }
         Group.Barrier();
 
@@ -301,16 +306,16 @@ public partial class FusedAttentionKernel
         }
         Group.Barrier();
 
-        // 3. V: this thread's 16 bytes of every key, for the rows, four at a time
-        int first = Grid.IdxX * setQueries * gqaGroup;
-        if (tid < words)
+        // 3. V: this thread's 16 bytes of every key, for the rows, four at a time; of wide heads the thread has every 64th word
+        int first = Grid.IdxX * setQueries * together, sums = wanted / TWord.Values();
+        for (int mine = tid; mine < sums; mine += StKeys)
         {
             for (int r0 = 0; r0 < live; r0 += 4)
             {
                 F4 a0 = default, a1 = default, a2 = default, a3 = default, b0 = default, b1 = default, b2 = default, b3 = default;
                 for (int j = 0; j < keys; j++)
                 {
-                    var word = V.AsAligned16()[headAt + TKeys.Slot(TKeys.Key(list, keyRow, keyShift, blocks, firstPos, firstStep + j), lastSlot) * tokenWords + tid];
+                    var word = V.AsAligned16()[headAt + TKeys.Slot(TKeys.Key(list, keyRow, keyShift, blocks, firstPos, firstStep + j), lastSlot) * tokenWords + mine];
                     float w0 = sc[r0 * StKeys + j], w1 = sc[(r0 + 1) * StKeys + j], w2 = sc[(r0 + 2) * StKeys + j], w3 = sc[(r0 + 3) * StKeys + j];
                     var x = TWord.First(word);
                     a0 = AddTimes(a0, x, w0); a1 = AddTimes(a1, x, w1); a2 = AddTimes(a2, x, w2); a3 = AddTimes(a3, x, w3);
@@ -320,7 +325,7 @@ public partial class FusedAttentionKernel
                         b0 = AddTimes(b0, y, w0); b1 = AddTimes(b1, y, w1); b2 = AddTimes(b2, y, w2); b3 = AddTimes(b3, y, w3);
                     }
                 }
-                int at = (first + r0) * (D + 2) + tid * TWord.Values();
+                int at = (first + r0) * (D + 2) + mine * TWord.Values();
                 Put(partials, at, a0);
                 if (r0 + 1 < rows) Put(partials, at + (D + 2), a1);
                 if (r0 + 2 < rows) Put(partials, at + 2 * (D + 2), a2);
@@ -344,24 +349,24 @@ public partial class FusedAttentionKernel
 
     // where row r's query begins, in units of 16 bytes
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int RowAt(int row, int rows, int firstQuery, int kvHead, int gqaGroup, int BH, int SQ, int D, int qFirst)
+    private static int RowAt(int row, int rows, int firstQuery, int part, int together, int BH, int SQ, int D, int qFirst)
     {
-        int r = IntrinsicMath.Min(row, rows - 1), sq = firstQuery + r / gqaGroup, bh = kvHead * gqaGroup + r % gqaGroup;
+        int r = IntrinsicMath.Min(row, rows - 1), sq = firstQuery + r / together, bh = part * together + r % together;
         return (qFirst == 1 ? sq * BH + bh : bh * SQ + sq) * (D / 4);
     }
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool Seen(bool there, int causal, int key, int qPos, int window) => there && (causal == 0 || key <= qPos) && key > qPos - window;
 
     /// <summary>Pass 2, an output value a thread of the slice's <paramref name="sliceQueries"/> queries: merges the chunks of its (query, head), and the head's sink if it has one (a score without a value). Only chunks the
-    /// context reaches are read.</summary>
+    /// context reaches are read. The numbers of a row from <paramref name="wanted"/> on are zero.</summary>
     private static void SplitKeysMergeImpl<TKeys>(Index1D i, ArrayView1D<float, Stride1D.Dense> partials, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<int, Stride1D.Dense> p,
-        ArrayView1D<float, Stride1D.Dense> sinks, int sliceFirst, int sliceQueries, int chunks) where TKeys : struct, IKeyOrder
+        ArrayView1D<float, Stride1D.Dense> sinks, int sliceFirst, int sliceQueries, int chunks, int together, int wanted) where TKeys : struct, IKeyOrder
     {
-        int BH = p[0], SQ = p[1], D = p[3], gqaGroup = p[8], sinkCount = p[9];
+        int BH = p[0], SQ = p[1], D = p[3], sinkCount = p[9];
         int used = IntrinsicMath.Min((TKeys.Steps(p[2], p[7] + SQ) + StKeys - 1) / StKeys, chunks);
         int o = i / D, d = i % D, bh = o / sliceQueries, nr = o % sliceQueries, sq = sliceFirst + nr;
-        int setQueries = SetQueries<TKeys>(SQ, gqaGroup), rows = setQueries * gqaGroup;
-        int set = nr / setQueries * (BH / gqaGroup) + bh / gqaGroup, r = nr % setQueries * gqaGroup + bh % gqaGroup;
+        int setQueries = SetQueries<TKeys>(SQ, together), rows = setQueries * together;
+        int set = nr / setQueries * (BH / together) + bh / together, r = nr % setQueries * together + bh % together;
         int at = (set * chunks * rows + r) * (D + 2), step = rows * (D + 2);
 
         float top = -1e30f, total = 0f, acc = 0f;
@@ -376,7 +381,7 @@ public partial class FusedAttentionKernel
         {
             float m = partials[at + c * step + D], w = m > -1e29f ? IntrinsicMath.Fast.Exp(m - top) : 0f;
             total = float.MultiplyAddEstimate(partials[at + c * step + D + 1], w, total);
-            acc = float.MultiplyAddEstimate(partials[at + c * step + d], w, acc);
+            if (d < wanted) acc = float.MultiplyAddEstimate(partials[at + c * step + d], w, acc);
         }
         output[(p[11] == 1 ? sq * BH + bh : bh * SQ + sq) * D + d] = acc / (total + 1e-10f);
     }

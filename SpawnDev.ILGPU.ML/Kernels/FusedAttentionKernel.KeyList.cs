@@ -71,6 +71,33 @@ public partial class FusedAttentionKernel
         public static int SharedBy(int queries) => 1;
     }
 
+    /// <summary>
+    /// The keys around a query that sees both ways, all that are less than the window (p[15]) away from it: it walks 2 * window - 1 of them (p[2]) from the first one on, which lies before the text for its first queries ("blocks" here).
+    /// A key outside the text (the last one is in p[16] and p[17]) stands so far back that the window's own mask drops it, and is read from a slot in use.
+    /// </summary>
+    private struct AroundKeys : IKeyOrder
+    {
+        public static int Param(ArrayView1D<int, Stride1D.Dense> p, int index) => p[index];
+        public static int Steps(int most, int end) => most;
+        public static int StepsTo(int steps, int causal, int blocks, int shift, int qPos) => steps;
+        public static int Blocks(int budget, int shift, int qPos) => qPos - budget + 1;
+        public static int Key(ArrayView1D<float, Stride1D.Dense> list, int row, int shift, int blocks, int qPos, int i)
+        {
+            int key = blocks + i;
+            return (key | (shift - key)) < 0 ? -(1 << 30) - 1 : key;
+        }
+        public static int Slot(int key, int last) => IntrinsicMath.Max(IntrinsicMath.Min(key, last), 0);
+        public static int SharedBy(int queries) => 1;
+    }
+
+    private static int[] AroundParams(int[] dense)
+    {
+        var p = new int[18];
+        dense.CopyTo(p, 0);
+        p[2] = checked(2 * dense[6] - 1); p[15] = dense[6]; p[16] = p[17] = dense[2] - 1;
+        return p;
+    }
+
     /// <summary>A causal window smaller than the store: each query walks its window instead of every key (2026-12-22). GGUF_ATTN_WINDOW=0 turns it off (the A/B).</summary>
     public static bool EnableWindowKeys = Environment.GetEnvironmentVariable("GGUF_ATTN_WINDOW") != "0";
     /// <summary>Attentions of this instance whose queries walked their window only (tests).</summary>

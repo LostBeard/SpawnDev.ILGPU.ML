@@ -171,8 +171,8 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
         return new GgufTextGenerationPipeline(await GgufGenerator.CreateAsync(accelerator, seekableGguf, maxSeqLen, null, onProgress, engine, ownsStream: false, ct, expertCacheBytes: expertCacheBytes, mmproj: mmproj).ConfigureAwait(false));
     }
 
-    /// <summary>The model's vision tower, when it was loaded with one (mmproj): <see cref="Qwen3VisionEncoder.EncodeAsync(TypedArray, int, int)"/> makes a picture for <see cref="GenerateAsync(IReadOnlyList{ValueTuple{string, string}}, GenerationConfig?, bool, Func{int, string, Task}?, CancellationToken, IReadOnlyList{IReadOnlyList{EncodedPicture}?}?)"/>. The caller disposes the pictures.</summary>
-    public Qwen3VisionEncoder? Vision => _gen.Vision;
+    /// <summary>The model's vision tower, when it was loaded with one (mmproj): <see cref="GgufVisionEncoder.EncodeAsync(TypedArray, int, int)"/> makes a picture for <see cref="GenerateAsync(IReadOnlyList{ValueTuple{string, string}}, GenerationConfig?, bool, Func{int, string, Task}?, CancellationToken, IReadOnlyList{IReadOnlyList{EncodedPicture}?}?)"/>. The caller disposes the pictures.</summary>
+    public GgufVisionEncoder? Vision => _gen.Vision;
 
     /// <summary>
     /// Does now what would otherwise keep the first answer waiting: the kernels are built, in the browser a decode step is recorded, and a mixture of experts brings the first experts to the device (Qwen4 35B in Chrome on an RTX 2060:

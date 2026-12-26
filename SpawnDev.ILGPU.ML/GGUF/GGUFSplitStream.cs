@@ -42,9 +42,12 @@ public class GGUFSplitStream : Stream
     }
 
     /// <summary>The file names of the model <paramref name="fileName"/> belongs to, in order: just itself, unless the name is one file
-    /// of a split model (any of them). Works on paths and URLs without a query.</summary>
+    /// of a split model (any of them). Works on paths and URLs without a query. Files that are named or kept otherwise are written one after another with a <c>|</c> between them
+    /// (<c>model-00001-of-00002.gguf|ngram/table.gguf</c>), which goes wherever the name of a model's file does.</summary>
     public static string[] PartNames(string fileName)
     {
+        if (fileName.Contains('|'))
+            return fileName.Split('|', StringSplitOptions.TrimEntries) is var given && given.All(n => n.Length > 0) ? given : throw new ArgumentException($"a file without a name in '{fileName}'", nameof(fileName));
         var m = PartName.Match(fileName);
         if (!m.Success) return new[] { fileName };
         int count = int.Parse(m.Groups["count"].Value, CultureInfo.InvariantCulture);
@@ -62,7 +65,7 @@ public class GGUFSplitStream : Stream
         var missing = names.Where(n => !System.IO.File.Exists(n)).ToArray();
         if (missing.Length > 0)
             throw new FileNotFoundException(names.Length == 1 ? $"GGUF file not found: {path}"
-                : $"{missing.Length} of the {names.Length} files of this split GGUF model are missing: {string.Join(", ", missing)}", missing[0]);
+                : $"{missing.Length} of the {names.Length} files of this split GGUF model are missing: {string.Join(", ", missing)}. Files with other names are given one after another, with a | between them.", missing[0]);
         var parts = new List<Stream>();
         try
         {

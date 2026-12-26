@@ -230,7 +230,8 @@ public partial class FusedAttentionKernel : IDisposable
     /// Query position = <paramref name="kvOffset"/> + sq (pass the KV-cache length for
     /// single-token decode). <paramref name="causal"/> hides kv &gt; qPos.
     /// <paramref name="window"/> additionally hides kv &lt;= qPos - window (sliding-window
-    /// attention; pass int.MaxValue or anything &gt;= seqKV for no window).
+    /// attention; pass int.MaxValue or anything &gt;= seqKV for no window). Without <paramref name="causal"/> the window holds
+    /// both ways: a query sees the keys less than <paramref name="window"/> positions away from it.
     /// </summary>
     public void Forward(
         ArrayView1D<float, Stride1D.Dense> Q,
@@ -298,6 +299,9 @@ public partial class FusedAttentionKernel : IDisposable
     /// <para>With <paramref name="keyBlocks"/> [seqQ, <paramref name="keyBudget"/>] the query in row q attends only to the blocks of <paramref name="keyBlockSize"/>
     /// positions its row names (ascending; its first min(budget, complete blocks up to q) entries are read) and to the incomplete block it stands in.</para>
     /// <para><paramref name="scoreCap"/> &gt; 0: every score s becomes cap * tanh(s / cap) before the softmax (Gemma 2). The scores then lie in a buffer between passes, on every backend, whose size follows the context.</para>
+    /// <para><paramref name="wanted"/> &gt; 0, a multiple of 8: only the first so many numbers of each row of the output will be read, the others may be anything (DeepSeek 2's keys hold the values and have a part behind them that is no value).</para>
+    /// <para><paramref name="relative"/>: scores that also depend on how far a key lies behind its query (<see cref="RelativeScores"/>), in the same passes.</para>
+    /// <para><paramref name="slopes"/> [nHeads]: every score is less by its head's slope times the distance between query and key, on either side (ALiBi: <see cref="DistanceSlopes"/>), in the same passes too.</para>
     /// </summary>
     public void ForwardStrided<T>(
         ArrayView1D<float, Stride1D.Dense> Q,
@@ -308,11 +312,21 @@ public partial class FusedAttentionKernel : IDisposable
         bool causal, int window, int kvOffset, float scale, int kvRowStride,
         ArrayView1D<float, Stride1D.Dense>? sinks = null, int sinkCount = 0,
         bool seqMajorOut = false, bool seqMajorQ = false, bool seqMajorKV = false,
-        ArrayView1D<float, Stride1D.Dense>? keyBlocks = null, int keyBudget = 0, int keyBlockSize = 0, float scoreCap = 0f)
+        ArrayView1D<float, Stride1D.Dense>? keyBlocks = null, int keyBudget = 0, int keyBlockSize = 0, float scoreCap = 0f, RelativeScores? relative = null,
+        int wanted = 0, ArrayView1D<float, Stride1D.Dense>? slopes = null)
         where T : unmanaged, INumber<T>
     {
-        if (scoreCap > 0f && keyBlocks.HasValue) throw new NotSupportedException("capped scores together with a list of key blocks");
+        bool scored = scoreCap > 0f || relative != null || slopes != null;
+        if (scored && keyBlocks.HasValue) throw new NotSupportedException("capped or relative scores together with a list of key blocks");
+        if (slopes is { } given && given.Length < nHeads) throw new ArgumentException($"{given.Length} slopes for {nHeads} heads");
+        if (relative is { } own)
+        {
+            if (sinkCount > 0) throw new NotSupportedException("relative scores bring the sinks of their queries, and there are others");
+            if (own.Of.Length < (long)nHeads * seqQ * own.Count || own.Table.Length < (long)own.Count * own.Extent || own.Sinks.Length < (long)nHeads * seqQ) throw new ArgumentException($"{own.Of.Length} relative values, {own.Table.Length} in the table and {own.Sinks.Length} sinks for {seqQ} x {nHeads} queries, {own.Count} relatives up to {own.Extent}", nameof(relative));
+            sinks = null; sinkCount = 1;        // the sinks are taken off the scores, and zero stands for each of them
+        }
         if (window <= 0) throw new ArgumentOutOfRangeException(nameof(window), "window must be positive");
+        if (wanted < 0 || wanted > headDim || wanted % 8 != 0) throw new ArgumentOutOfRangeException(nameof(wanted), $"{wanted} of {headDim} numbers");
         if (kvHeads <= 0 || nHeads % kvHeads != 0)
             throw new ArgumentOutOfRangeException(nameof(kvHeads),
                 $"kvHeads ({kvHeads}) must evenly divide nHeads ({nHeads}) for grouped-query attention.");
@@ -341,32 +355,39 @@ public partial class FusedAttentionKernel : IDisposable
         long storeKeys = K.Length / ((long)kvHeads * headDim);
         bool windowed = keyBlocks == null && WalksWindow(causal, effWindow, kvOffset, seqQ, seqKV, storeKeys);
         int end = kvOffset + seqQ, walked = windowed ? WindowKeys.Steps(effWindow, end) : seqKV;
-        if (windowed) { paramsData = WindowParams(paramsData, walked, scoreCap > 0f); WindowedCalls++; }
+        if (windowed) { paramsData = WindowParams(paramsData, walked, scored); WindowedCalls++; }
+        bool around = !causal && effWindow < Math.Max(seqKV, end);
+        if (around)
+        {
+            if (scored) throw new NotSupportedException("capped or relative scores in a window that holds both ways");
+            paramsData = AroundParams(paramsData); WindowedCalls++;
+        }
         int steps = paramsData[2];   // the keys a query's loop walks at most
         bool ownKeys = keyBlocks.HasValue || windowed;
-        int splitKeys = SplitKeysChunks(Q, K, V, nHeads, headDim, kvRowStride, seqQ, nHeads / kvHeads, windowed ? walked : steps, ownKeys ? steps : storeKeys, ownKeys, windowed);
+        int splitKeys = around ? 0 : SplitKeysChunks(Q, K, V, nHeads, headDim, kvRowStride, seqQ, nHeads / kvHeads, windowed ? walked : steps, ownKeys ? steps : storeKeys, ownKeys, windowed);
 
         var paramsView = RentParamsSlot(paramsData);
 
         _dummySinks ??= _accelerator.Allocate1D(new float[1]);
         var sinksView = sinks ?? _dummySinks.View;
 
-        if (scoreCap > 0f)
+        if (scored)
         {
-            if (windowed) ForwardScored<T, WindowKeys>(Q, K, V, output, sinksView, paramsView, nHeads * seqQ, steps, headDim, scoreCap);
-            else ForwardScored<T, AllKeys>(Q, K, V, output, sinksView, paramsView, nHeads * seqQ, steps, headDim, scoreCap);
+            if (windowed) ForwardScored<T, WindowKeys>(Q, K, V, output, sinksView, paramsView, nHeads * seqQ, steps, headDim, scoreCap, relative, slopes);
+            else ForwardScored<T, AllKeys>(Q, K, V, output, sinksView, paramsView, nHeads * seqQ, steps, headDim, scoreCap, relative, slopes);
             return;
         }
 
         // The keys spread across many groups: decode steps, and prompts in slices (FusedAttentionKernel.SplitKeys.cs).
         if (splitKeys > 0)
         {
-            DispatchSplitKeys(Q, K, V, output, sinksView, paramsView, keyBlocks, windowed, nHeads, kvHeads, seqQ, headDim, causal, kvOffset, splitKeys);
+            DispatchSplitKeys(Q, K, V, output, sinksView, paramsView, keyBlocks, windowed, nHeads, kvHeads, seqQ, headDim, causal, kvOffset, splitKeys, wanted > 0 ? wanted : headDim);
             return;
         }
 
         if (keyBlocks is { } list) { DispatchListed(Q, K, V, output, sinksView, paramsView, list, nHeads * seqQ, steps, headDim); return; }
         if (windowed) { DispatchKeys<T, WindowKeys>(Q, K, V, output, sinksView, paramsView, nHeads * seqQ, steps, end, headDim); return; }
+        if (around) { DispatchKeys<T, AroundKeys>(Q, K, V, output, sinksView, paramsView, nHeads * seqQ, steps, end, headDim); return; }
 
         // Grouped-per-query path (bit-identical, opt-in, non-browser-GPU) — this is the prefill hotpath (the
         // KV-cache strided bf16 read). SKV ≤ cap = fast single-pass kernel; larger SKV = KV-tiled (unbounded).
@@ -548,7 +569,7 @@ public partial class FusedAttentionKernel : IDisposable
         return buf.View.SubView(0, length);
     }
 
-    private void ForwardScored<T, TKeys>(ArrayView1D<float, Stride1D.Dense> Q, ArrayView1D<T, Stride1D.Dense> K, ArrayView1D<T, Stride1D.Dense> V, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> sinks, ArrayView1D<int, Stride1D.Dense> p, int queries, int steps, int headDim, float cap = 0f)
+    private void ForwardScored<T, TKeys>(ArrayView1D<float, Stride1D.Dense> Q, ArrayView1D<T, Stride1D.Dense> K, ArrayView1D<T, Stride1D.Dense> V, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> sinks, ArrayView1D<int, Stride1D.Dense> p, int queries, int steps, int headDim, float cap = 0f, RelativeScores? relative = null, ArrayView1D<float, Stride1D.Dense>? slopes = null)
         where T : unmanaged, INumber<T> where TKeys : struct, IKeyOrder
     {
         if (!_scoreKernels.TryGetValue((typeof(T), typeof(TKeys)), out var sk))
@@ -567,12 +588,55 @@ public partial class FusedAttentionKernel : IDisposable
             var invSum = ScoreScratch(ref _scoreInvSum, n);
             scoresOf(n * steps, Q, K, scores, p, q0);
             if (cap > 0f) (_capScores ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, float>(CapScoresImpl))(n * steps, scores, cap);
+            if (relative is { } by)
+            {
+                if (!_relativeKernels.TryGetValue(typeof(TKeys), out var rk))
+                    _relativeKernels[typeof(TKeys)] = rk = _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int, int, int>(RelativeScoresImpl<TKeys>);
+                rk(n * steps, scores, by.Of, by.Table, by.Sinks, p, q0, by.Count, by.Extent);
+            }
+            if (slopes is { } each)
+            {
+                if (!_slopeKernels.TryGetValue(typeof(TKeys), out var lk)) _slopeKernels[typeof(TKeys)] = lk = _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int>(SlopeScoresImpl<TKeys>);
+                lk(n * steps, scores, each, p, q0);
+            }
             _scoreStats(n, scores, sinks, max, invSum, p, q0);
             outputOf(n * headDim, scores, max, invSum, V, output.SubView((long)q0 * headDim, (long)n * headDim), p, q0);
         }
     }
 
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, float>? _capScores;
+    private readonly Dictionary<Type, Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int, int, int>> _relativeKernels = new();
+
+    private readonly Dictionary<Type, Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, int>> _slopeKernels = new();
+
+    /// <summary>ALiBi's slope of each head: 2^(-most * (h + 1) / n) for the largest power of two n that is not above the number of heads, and for the heads behind it every second one of the row for 2 n.</summary>
+    public static float[] DistanceSlopes(int heads, float most)
+    {
+        int n = 1; while (n * 2 <= heads) n *= 2;
+        return Enumerable.Range(0, heads).Select(h => (float)Math.Pow(2, h < n ? -(double)most * (h + 1) / n : -(double)most / 2 * (2 * (h - n) + 1) / n)).ToArray();
+    }
+
+    private static void SlopeScoresImpl<TKeys>(Index1D i, ArrayView1D<float, Stride1D.Dense> scores, ArrayView1D<float, Stride1D.Dense> slopes, ArrayView1D<int, Stride1D.Dense> p, int q0) where TKeys : struct, IKeyOrder
+    {
+        int BH = p[0], SQ = p[1], SKV = p[2], query = q0 + i / SKV, bh = p[11] == 1 ? query % BH : query / SQ, qPos = p[7] + (p[11] == 1 ? query / BH : query % SQ);
+        int far = qPos - TKeys.Key(scores, 0, TKeys.Param(p, 16), TKeys.Blocks(TKeys.Param(p, 15), 0, qPos), qPos, i % SKV); float s = scores[i];
+        scores[i] = s < -1e29f ? s : s - slopes[bh] * IntrinsicMath.Abs(far);        // hidden keys stay hidden
+    }
+
+    /// <summary>
+    /// What Inkling 2 adds to the scores in the place of turned queries and keys: the score of query q with the key d positions before it grows by the sum over r of Table[d * Count + r] * Of[q * Count + r] for d &lt; Extent, and by nothing
+    /// for a key further away. Sinks[q] is the logit of a key without a value, one for each query. Of and Sinks count the queries as they come: the heads of the first position, then those of the next.
+    /// </summary>
+    public readonly record struct RelativeScores(ArrayView1D<float, Stride1D.Dense> Of, ArrayView1D<float, Stride1D.Dense> Table, ArrayView1D<float, Stride1D.Dense> Sinks, int Count, int Extent);
+
+    // softmax does not change when every score, the sink's too, is less by the sink: so the sink is zero for all queries, as in llama.cpp. Hidden keys stay hidden.
+    private static void RelativeScoresImpl<TKeys>(Index1D i, ArrayView1D<float, Stride1D.Dense> scores, ArrayView1D<float, Stride1D.Dense> of, ArrayView1D<float, Stride1D.Dense> table, ArrayView1D<float, Stride1D.Dense> sinks, ArrayView1D<int, Stride1D.Dense> p, int q0, int count, int extent) where TKeys : struct, IKeyOrder
+    {
+        int BH = p[0], SQ = p[1], SKV = p[2], query = q0 + i / SKV, bh = p[11] == 1 ? query % BH : query / SQ, sq = p[11] == 1 ? query / BH : query % SQ, qPos = p[7] + sq, own = sq * BH + bh;
+        int far = qPos - TKeys.Key(scores, 0, TKeys.Param(p, 16), TKeys.Blocks(TKeys.Param(p, 15), 0, qPos), qPos, i % SKV); float s = scores[i], more = 0f;
+        if (far >= 0 && far < extent) for (int r = 0; r < count; r++) more += table[far * count + r] * of[own * count + r];
+        scores[i] = s < -1e29f ? s : s + (more - sinks[own]);
+    }
 
     // hidden keys (-1e30) stay hidden; beyond 20 the tangent is 1 in fp32, and some GPUs compute it as infinity over infinity from 88 on
     private static void CapScoresImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> scores, float cap)
@@ -594,7 +658,7 @@ public partial class FusedAttentionKernel : IDisposable
         int kvHeadStride = p[13] == 1 ? D : p[10];
         int kvTokenStride = p[13] == 1 ? (BH / p[8]) * D : D;
         int qPos = p[7] + sq;
-        int kv = TKeys.Key(Q, 0, 0, TKeys.Blocks(TKeys.Param(p, 15), 0, qPos), qPos, step);
+        int kv = TKeys.Key(Q, 0, TKeys.Param(p, 16), TKeys.Blocks(TKeys.Param(p, 15), 0, qPos), qPos, step);
         int kBase = (bh / p[8]) * kvHeadStride + TKeys.Slot(kv, TKeys.Param(p, 17)) * kvTokenStride;
         float dot = 0f;
         for (int dd = 0; dd < D; dd++)
@@ -626,10 +690,10 @@ public partial class FusedAttentionKernel : IDisposable
         int bh = p[11] == 1 ? query % BH : query / SQ;
         int kvTokenStride = p[13] == 1 ? (BH / p[8]) * D : D;
         int vBase = (bh / p[8]) * (p[13] == 1 ? D : p[10]) + d, at = q * SKV;
-        int qPos = p[7] + (p[11] == 1 ? query / BH : query % SQ), blocks = TKeys.Blocks(TKeys.Param(p, 15), 0, qPos), lastSlot = TKeys.Param(p, 17);
+        int qPos = p[7] + (p[11] == 1 ? query / BH : query % SQ), blocks = TKeys.Blocks(TKeys.Param(p, 15), 0, qPos), shift = TKeys.Param(p, 16), lastSlot = TKeys.Param(p, 17);
         float m = max[q], sum = 0f;
         for (int step = 0; step < SKV; step++)
-            sum = float.MultiplyAddEstimate(IntrinsicMath.Fast.Exp(scores[at + step] - m), PrecisionConvert.ConvertToSingle(V[vBase + TKeys.Slot(TKeys.Key(scores, 0, 0, blocks, qPos, step), lastSlot) * kvTokenStride]), sum);
+            sum = float.MultiplyAddEstimate(IntrinsicMath.Fast.Exp(scores[at + step] - m), PrecisionConvert.ConvertToSingle(V[vBase + TKeys.Slot(TKeys.Key(scores, 0, shift, blocks, qPos, step), lastSlot) * kvTokenStride]), sum);
         output[idx] = sum * invSum[q];
     }
 
@@ -774,10 +838,10 @@ public partial class FusedAttentionKernel : IDisposable
         float runningSum = 0f;
         float weightedV = 0f;
 
-        int blocks = TKeys.Blocks(TKeys.Param(p, 15), 0, qPos), lastSlot = TKeys.Param(p, 17);
+        int blocks = TKeys.Blocks(TKeys.Param(p, 15), 0, qPos), shift = TKeys.Param(p, 16), lastSlot = TKeys.Param(p, 17);
         for (int step = 0; step < SKV; step++)
         {
-            int kv = TKeys.Key(sinks, 0, 0, blocks, qPos, step);
+            int kv = TKeys.Key(sinks, 0, shift, blocks, qPos, step);
             int kBase = kvHead * kvHeadStride + TKeys.Slot(kv, lastSlot) * kvTokenStride;
             float dot = 0f;
             for (int dd = 0; dd < D; dd++)

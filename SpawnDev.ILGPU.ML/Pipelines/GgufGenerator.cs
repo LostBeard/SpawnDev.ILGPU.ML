@@ -145,8 +145,8 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     /// <param name="drafts">Whether to load the model's own block for speculative decoding (Qwen4's MTP block) and answer with it, see <see cref="UseDrafts"/>. Null: when that changes nothing but the speed, which
     /// is on CUDA unless <see cref="FusedDequantMatMul.ShapedRows"/> is off. True: on every backend. False: never; the block of Qwen4-35B-A3B takes 528 MB of host memory, and prompts that run in parts about 160 MB of the
     /// device for it. Ignored for a file without such a block, by the batch decoder, and with <paramref name="lora"/>: the block does not know the adapter.</param>
-    /// <param name="mmproj">The model's vision tower, a GGUF file of its own (mmproj-*.gguf, <see cref="Qwen3VisionEncoder"/>): pictures can then be part of a prompt, see <see cref="Vision"/>. Read during the call
-    /// only. For Qwen4 and Qwen3.5; other models refuse it, and the engine is then the session engine.</param>
+    /// <param name="mmproj">The model's vision tower, a GGUF file of its own (mmproj-*.gguf, <see cref="GgufVisionEncoder"/>): pictures can then be part of a prompt, see <see cref="Vision"/>. Read during the call
+    /// only. For Qwen4, Qwen3.5 and Gemma 4; other models refuse it, and the engine is then the session engine.</param>
     /// <param name="kvPrecision">What the session engine's K/V store holds (<see cref="KVCachePrecision"/>): 16 bits a value, or fp32 at twice the memory for comparisons with a reference. The batch decoder has a store
     /// of its own and ignores it.</param>
     public static async Task<GgufGenerator> CreateAsync(Accelerator accelerator, Stream gguf, int maxSeqLen = 4096, GGUFModel? model = null,
@@ -161,6 +161,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
             model = await GGUFParser.ParseHeaderAsync(gguf, ct).ConfigureAwait(false);
             onProgress?.Invoke("parse", 100);
         }
+        if (GGUFGraphBuilder.OnlyEmbeds(model.Architecture)) throw new NotSupportedException($"{model.Name}: a model of the kind '{model.Architecture}' makes vectors of texts and writes none. GgufEmbedder runs it");
         // the batch decoder takes no tower and would leave it out without a word
         if (mmproj != null && !GGUFGraphBuilder.TakesPictures(model)) throw new NotSupportedException($"{model.Architecture}: pictures are not built for this architecture");
         if (mmproj != null && engine == GgufEngine.BatchDecoder) throw new NotSupportedException("GgufEngine.BatchDecoder: it takes no pictures (mmproj)");
@@ -183,10 +184,10 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
             if (engine == GgufEngine.BatchDecoder) throw new NotSupportedException("GgufEngine.BatchDecoder: " + reason);
         }
         // the tower first: the experts of the language model get what memory is left
-        Qwen3VisionEncoder? vision = null;
+        GgufVisionEncoder? vision = null;
         if (mmproj != null)
         {
-            vision = await Qwen3VisionEncoder.CreateAsync(accelerator, mmproj, onProgress, ct).ConfigureAwait(false);
+            vision = await GgufVisionEncoder.CreateAsync(accelerator, mmproj, onProgress, ct).ConfigureAwait(false);
             if (vision.Width != (int)model.EmbeddingLength) { int width = vision.Width; vision.Dispose(); throw new InvalidDataException($"the vision tower gives rows of {width}, the model's width is {model.EmbeddingLength}: they do not belong together"); }
         }
         gguf.Seek(0, SeekOrigin.Begin);
@@ -214,10 +215,10 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
         _batch = new GgufBatchTextEngine(decoder, _tokenizer);
     }
     /// <summary>
-    /// The model's vision tower, when it was loaded (<see cref="CreateAsync"/>, mmproj), owned by this generator. A picture in a prompt: <see cref="Qwen3VisionEncoder.EncodeAsync(byte[], int, int)"/> it, build the prompt with one
-    /// &lt;|image_pad|&gt; in its place (<see cref="ChatTemplates.BuildChatPrompt"/>, pictures), and give <see cref="GenerateAsync"/> the encoded pictures of the whole prompt, in order.
+    /// The model's vision tower, when it was loaded (<see cref="CreateAsync"/>, mmproj), owned by this generator. A picture in a prompt: <see cref="GgufVisionEncoder.EncodeAsync(byte[], int, int)"/> it, build the prompt with one
+    /// token in its place (&lt;|image_pad|&gt;, Gemma 4: &lt;|image|&gt; (<see cref="ChatTemplates.BuildChatPrompt"/>, pictures), and give <see cref="GenerateAsync"/> the encoded pictures of the whole prompt, in order.
     /// </summary>
-    public Qwen3VisionEncoder? Vision { get; private init; }
+    public GgufVisionEncoder? Vision { get; private init; }
     // a number of its own for every picture seen, by its key
     private readonly Dictionary<string, int> _pictureNumbers = new();
 
@@ -227,17 +228,19 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     /// </summary>
     internal (int[] Ids, int[] Keys, List<ContextPictures.Picture> Places) PlacePictures(int[] promptIds, IReadOnlyList<EncodedPicture> pictures)
     {
-        int pad = (int)Gguf.GetMetadataInt($"{Gguf.Architecture}.ple.image_token_id", -1);       // Qwen4's files name it, the others only have it in their vocabulary
-        if (pad < 0 && !_tokenizer.TryGetId("<|image_pad|>", out pad)) throw new NotSupportedException("the model has no picture token (<|image_pad|>)");
+        int pad = (int)Gguf.GetMetadataInt($"{Gguf.Architecture}.ple.image_token_id", -1); string token = GGUFGraphBuilder.PictureToken(Gguf);      // Qwen4's files name it, the others only have it in their vocabulary
+        if (pad < 0 && !_tokenizer.TryGetId(token, out pad)) throw new NotSupportedException($"the model has no picture token ({token})");
+        var (_, before, behind, given) = Vision?.Marks ?? default; int inside = given ?? pad; var ids = new List<int>(); var keys = new List<int>(); var places = new List<ContextPictures.Picture>();
+        void Mark(string? mark) { if (mark == null) return; if (!_tokenizer.TryGetId(mark, out int id)) throw new NotSupportedException($"the model has no token {mark}"); ids.Add(id); keys.Add(id); }
         int here = promptIds.Count(t => t == pad);
-        if (here != pictures.Count) throw new ArgumentException($"the prompt has {here} places for pictures (<|image_pad|>, {pad}), {pictures.Count} were given", nameof(pictures));
-        var ids = new List<int>(promptIds.Length + pictures.Sum(p => p.Tokens)); var keys = new List<int>(ids.Capacity); var places = new List<ContextPictures.Picture>();
+        if (here != pictures.Count) throw new ArgumentException($"the prompt has {here} places for pictures ({token}, {pad}), {pictures.Count} were given", nameof(pictures));
         foreach (int id in promptIds)
         {
             if (id != pad) { ids.Add(id); keys.Add(id); continue; }
-            var p = pictures[places.Count]; places.Add(new(ids.Count, p.TokenRows, p.TokenColumns, p.Rows));
+            var p = pictures[places.Count]; Mark(before); places.Add(new(ids.Count, p.TokenRows, p.TokenColumns, p.Rows));
             if (!_pictureNumbers.TryGetValue(p.Key, out int number)) _pictureNumbers[p.Key] = number = -2 - _pictureNumbers.Count;
-            for (int i = 0; i < p.Tokens; i++) { ids.Add(pad); keys.Add(number); }
+            for (int i = 0; i < p.Tokens; i++) { ids.Add(inside); keys.Add(number); }
+            Mark(behind);
         }
         return (ids.ToArray(), keys.ToArray(), places);
     }
@@ -389,8 +392,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
         _tokenizer = SentencePieceTokenizer.FromGGUF(model)
             ?? throw new InvalidOperationException("GGUF model has no SentencePiece tokenizer metadata.");
 
-        var (kvHeadsArr, hdArr) = GGUFGraphBuilder.GetKvCacheGeometry(model);
-        _cache = new GGUFDecodeKVCache(accelerator, kvHeadsArr, hdArr, maxSeqLen, kvPrecision);
+        _cache = GGUFDecodeKVCache.ForModel(accelerator, model, maxSeqLen, kvPrecision);
         _session.EnableGGUFDecode(_cache);
         _session.CacheShapeReadbacks = true; // recycle fixed-shape decode buffers + warm-cache stable readbacks
         _session.OutputsLiveUntilNextRun = true; // the prefill's full-prompt logits too, not only the decode steps'
@@ -454,7 +456,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
         if (pictures is { Count: > 0 }) (promptIds, pictureKeys, places) = PlacePictures(promptIds, pictures);
         int asked = promptIds.Length;
         (promptIds, maxNew, truncated) = GenerationText.FitPrompt(promptIds, maxNew, _maxSeqLen);
-        if (truncated && places != null) throw new InvalidOperationException($"the prompt has {asked} tokens with its pictures, more than fit ({_maxSeqLen}): leave out earlier turns, or make the pictures smaller (Vision.MaxPixels)");
+        if (truncated && places != null) throw new InvalidOperationException($"the prompt has {asked} tokens with its pictures, more than fit ({_maxSeqLen}): leave out earlier turns, or make the pictures smaller (Vision.MaxTokens)");
         int[] keys = pictureKeys ?? promptIds;        // what the prefix cache compares and records
         if (ct.IsCancellationRequested)
         {

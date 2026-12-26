@@ -101,6 +101,8 @@ public class RoPEOperator(OperatorRegistry reg) : IOnnxOperator
 ///     block it stands in. Its first min(budget, complete blocks up to q) entries are read, the rest may hold anything. Causal only.
 ///     The graph always has the input; while the step's last query still has all its blocks (FusedAttentionKernel.NeedsKeyList) it is not read and may
 ///     hold anything: attention is dense then, which gives the same bits.
+///     With relative_extent:i (Inkling 2) in[5] = each query's relative values [seqQ, n_heads, count], in[6] = the table [count, extent] (GGUF's order), in[7] = each query's own sink
+///     [seqQ, n_heads]: <see cref="Kernels.FusedAttentionKernel.RelativeScores"/>.
 /// out: [attn] [n_heads, seqQ, head_dim] (same layout as q).
 /// </summary>
 public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
@@ -214,6 +216,15 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisp
             if (!Kernels.FusedAttentionKernel.NeedsKeyList((long)kvOffset + seqQ, keyBlockSize, keyBudget)) keyBlocks = null;
         }
 
+        Kernels.FusedAttentionKernel.RelativeScores? relative = null;
+        if (ctx.GetInt("relative_extent", 0) is var extent && extent > 0)
+        {
+            var table = ctx.Inputs[6]; relative = new(ctx.Inputs[5].Data, table.Data, ctx.Inputs[7].Data, table.ElementCount / extent, extent);
+        }
+
+        // jina-bert-v2 (ALiBi): a score is less by its head's slope times the distance between query and key
+        float steepest = ctx.GetFloat("max_alibi_bias", 0f); ArrayView1D<float, Stride1D.Dense>? slopes = steepest > 0f ? reg.ParamsView(Kernels.FusedAttentionKernel.DistanceSlopes(nHeads, steepest)) : null;
+
         // seq_major_out: the graph builder sets this when it has DROPPED the post-attention Transpose[0,2,1,3],
         // so FusedAttention must write its output directly in seq-major [1,seq,heads,hd] layout (p[11]).
         bool seqMajor = ctx.GetInt("seq_major_out", 0) == 1;
@@ -228,25 +239,31 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisp
         // type (bf16 / fp16 / f32) with the store's per-head row pitch as the stride — NO per-token repack + bf16→f32
         // widen. Signalled by kv_seq_len (the LIVE history length, since the store buffer is maxSeq-padded so
         // seqKV-from-ElementCount would over-read into padding). Dispatch on the store's DType.
-        int kvSeqLen = ctx.GetInt("kv_seq_len", 0);
+        int kvSeqLen = ctx.GetInt("kv_seq_len", 0), wanted = ctx.GetInt("wanted", 0);
+        if (ctx.GetInt("whole_pictures", 0) == 1 && reg.Pictures is { } seen && seen.Pictures.Any(p => p.Start < kvOffset + seqQ && kvOffset < p.End))
+        {
+            if (!seqMajor || !seqMajorQ || !seqMajorKV || !causal || sinkCount > 0 || keyBlocks != null || scoreCap > 0f || relative != null || slopes != null) throw new NotSupportedException("FusedAttention: pictures that see themselves, with another layout or other scores than Gemma 4's");
+            WholePictures(ctx, seen, nHeads, kvHeads, headDim, seqQ, kvSeqLen > 0 ? kvSeqLen : seqKV, effWindow, kvOffset, scale, kvSeqLen > 0 ? k.Shape[^2] * k.Shape[^1] : seqKV * headDim);
+            return;
+        }
         if (kvSeqLen > 0)
         {
             int kvRowStride = k.Shape[^2] * k.Shape[^1]; // maxSeq * hd — the store's per-head element pitch
             if (k.DType == TensorDataType.Float16)
                 reg.FusedAttention.ForwardStrided(q.Data, k.HalfData, v.HalfData, ctx.Outputs[0].Data,
-                    nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize, scoreCap);
+                    nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize, scoreCap, relative, wanted, slopes);
             else if (LowPWeightDispatch.IsLowP(k))
                 reg.FusedAttention.ForwardStrided(q.Data, k.AsView<BFloat16>(), v.AsView<BFloat16>(), ctx.Outputs[0].Data,
-                    nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize, scoreCap);
+                    nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize, scoreCap, relative, wanted, slopes);
             else
                 reg.FusedAttention.ForwardStrided(q.Data, k.Data, v.Data, ctx.Outputs[0].Data,
-                    nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize, scoreCap);
+                    nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize, scoreCap, relative, wanted, slopes);
             return;
         }
-        if (keyBlocks != null || scoreCap > 0f)   // one pass without a cache: K / V are contiguous
+        if (keyBlocks != null || scoreCap > 0f || relative != null || slopes != null)   // one pass without a cache: K / V are contiguous
         {
             reg.FusedAttention.ForwardStrided(q.Data, k.Data, v.Data, ctx.Outputs[0].Data,
-                nHeads, kvHeads, seqQ, seqKV, headDim, causal, effWindow, kvOffset, scale, seqKV * headDim, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize, scoreCap);
+                nHeads, kvHeads, seqQ, seqKV, headDim, causal, effWindow, kvOffset, scale, seqKV * headDim, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize, scoreCap, relative, wanted, slopes);
             return;
         }
 
@@ -373,6 +390,30 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisp
         reg.FusedAttention.Forward(q.Data, k.Data, v.Data, ctx.Outputs[0].Data,
             nHeads, kvHeads, seqQ, seqKV, headDim, causal, effWindow, kvOffset, scale,
             sinks: sinksView, sinkCount: sinkCount, seqMajorOut: seqMajor, seqMajorQ: seqMajorQ, seqMajorKV: seqMajorKV);
+    }
+
+    /// <summary>
+    /// Gemma 4's blocks with a window (transformers, create_masks_for_vision_model): a picture's tokens see the picture to its end, words see what came before them, and nobody sees further back than the window. The queries go in stretches, words as
+    /// ever, those of a picture with its last token as the last key.
+    /// </summary>
+    private void WholePictures(OnnxOpContext ctx, Kernels.ContextPictures pictures, int nHeads, int kvHeads, int headDim, int seqQ, int keys, int window, int first, float scale, int stride)
+    {
+        Tensor q = ctx.Inputs[0], k = ctx.Inputs[1], v = ctx.Inputs[2]; int wide = nHeads * headDim; var output = ctx.Outputs[0].Data;
+        for (int at = 0, end; at < seqQ; at = end)
+        {
+            int here = first + at; var p = pictures.Pictures.FirstOrDefault(x => here < x.End); bool inside = p != null && p.Start <= here;
+            end = p == null ? seqQ : Math.Min(seqQ, (inside ? p.End : p.Start) - first);
+            if (inside && (p!.End > first + seqQ || p.End > keys)) throw new InvalidOperationException($"the tokens {first} to {first + seqQ - 1} end inside the picture of the tokens {p.Start} to {p.End - 1}, whose tokens see each other: they belong into one run");
+            // The kernel's window reaches as far ahead as back, and a picture can be longer than it. With both its middle and its width moved by `ahead`, it ends as far back as it should.
+            int n = end - at, last = inside ? p!.End : first + end, ahead = inside ? Math.Max(0, (p!.End - here - window + 1) / 2) : 0; long from = (long)at * wide, count = (long)n * wide;
+            // WebGPU binds a view only where it begins on 256 bytes
+            bool aligned = from % 64 == 0; var asked = q.Data.SubView(from, count); var given = output.SubView(from, count);
+            if (!aligned) { asked = ctx.Pool.Rent(new[] { (int)count }).Data.SubView(0, count); asked.CopyFrom(q.Data.SubView(from, count)); given = ctx.Pool.Rent(new[] { (int)count }).Data.SubView(0, count); }
+            void Run<T>(ArrayView1D<T, Stride1D.Dense> kd, ArrayView1D<T, Stride1D.Dense> vd) where T : unmanaged, System.Numerics.INumber<T> =>
+                reg.FusedAttention.ForwardStrided(asked, kd, vd, given, nHeads, kvHeads, n, last, headDim, !inside, window + ahead, here + ahead, scale, stride, seqMajorOut: true, seqMajorQ: true, seqMajorKV: true);
+            if (k.DType == TensorDataType.Float16) Run(k.HalfData, v.HalfData); else if (LowPWeightDispatch.IsLowP(k)) Run(k.AsView<BFloat16>(), v.AsView<BFloat16>()); else Run(k.Data, v.Data);
+            if (!aligned) output.SubView(from, count).CopyFrom(given);
+        }
     }
 
     /// <summary>

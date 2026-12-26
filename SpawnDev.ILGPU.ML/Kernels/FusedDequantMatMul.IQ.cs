@@ -111,6 +111,9 @@ public partial class FusedDequantMatMul
         return MathF.Floor((((0.00158604f * q + 0.0310864f) * q - 1.37193f) * q + 24.1738f) * q - 126.067f);       // -126.567 + 0.5
     }
 
+    // the levels of four 4-bit indices, bits shift .. shift + 3 of each byte, times x
+    private static float DotLevels(int c, int shift, F4 x) => x.A * Level((c >> shift) & 15) + x.B * Level((c >> (shift + 8)) & 15) + x.C * Level((c >> (shift + 16)) & 15) + x.D * Level((c >> (shift + 24)) & 15);
+
     internal struct Iq4Xs : IIQ
     {
         public static int RowBytes(int K) => (K >> 8) * 136;             // whole words, so every field begins at one
@@ -120,12 +123,11 @@ public partial class FusedDequantMatMul
             int first = w[i], low = w[i + 1];
             return HalfBits(first & 0xFFFF) * ((((low >> (4 * part)) & 15) | (((first >> (16 + 2 * part)) & 3) << 4)) - 32);
         }
-        private static float Dot4(int c, int shift, F4 x) => x.A * Level((c >> shift) & 15) + x.B * Level((c >> (shift + 8)) & 15) + x.C * Level((c >> (shift + 16)) & 15) + x.D * Level((c >> (shift + 24)) & 15);
         public static float Part(IV w, IV t, int row, int u, F4 x0, F4 x1, F4 x2, F4 x3, F4 x4, F4 x5, F4 x6, F4 x7)
         {
             int part = u & 7, b = row + (u >> 3) * 136;
             int i = b >> 2, at = i + 2 + 4 * part, c0 = w[at], c1 = w[at + 1], c2 = w[at + 2], c3 = w[at + 3];
-            float sum = Dot4(c0, 0, x0) + Dot4(c1, 0, x1) + Dot4(c2, 0, x2) + Dot4(c3, 0, x3) + Dot4(c0, 4, x4) + Dot4(c1, 4, x5) + Dot4(c2, 4, x6) + Dot4(c3, 4, x7);
+            float sum = DotLevels(c0, 0, x0) + DotLevels(c1, 0, x1) + DotLevels(c2, 0, x2) + DotLevels(c3, 0, x3) + DotLevels(c0, 4, x4) + DotLevels(c1, 4, x5) + DotLevels(c2, 4, x6) + DotLevels(c3, 4, x7);
             return Scale(w, i, part) * sum;
         }
         public static F4 Quad(IV w, IV t, int row, int q)
@@ -182,20 +184,20 @@ public partial class FusedDequantMatMul
     // ---- experts: ExpertsGateUp and ExpertsDown (FusedDequantMatMul.Experts.cs) ----
 
     private static void IqGateUpImpl<T, TBook>(ArrayView<F4> x4, IV gate, IV up, IV table, IV plan,
-        FV act, int P, int K, int N, int silu, float alpha, float limit) where T : struct, IIQ where TBook : struct, IBook
+        FV act, int P, int K, int N, int kind, float alpha, float limit) where T : struct, IIQ where TBook : struct, IBook
     {
         int tid = Group.IdxX, lane = tid & 31, n0 = Grid.IdxX / P * 4, p = Grid.IdxX % P, x = plan[2 * P + p] * (K >> 2);
         var t = TBook.Of(table, T.Entries(), ExpertGateUpThreads);
         F4 s;
         if (tid < 32) s = LaneRowsIQ<T>(x4, x, MatrixAt<T>(gate, plan[p], K, N), t, K, n0, lane, 32); else s = LaneRowsIQ<T>(x4, x, MatrixAt<T>(up, plan[P + p], K, N), t, K, n0, lane, 32);
-        ActOfGroup(s, act, p * N + n0, silu, alpha, limit);
+        ActOfGroup(s, act, p * N + n0, kind, Interop.IntAsFloat((uint)plan[3 * P + p]), alpha, limit);
     }
     private static void IqGateUpOneImpl<T, TBook>(ArrayView<F4> x4, IV w, IV table, IV plan,
-        FV act, int P, int K, int N, int silu, float alpha, float limit) where T : struct, IIQ where TBook : struct, IBook
+        FV act, int P, int K, int N, int kind, float alpha, float limit) where T : struct, IIQ where TBook : struct, IBook
     {
         int tid = Group.IdxX, n0 = Grid.IdxX / P * 4, p = Grid.IdxX % P, x = plan[2 * P + p] * (K >> 2);
         var t = TBook.Of(table, T.Entries(), ExpertGateUpThreads);
-        ActOfGroup(LaneRowsIQ<T>(x4, x, MatrixAt<T>(w, plan[(tid >> 5) * P + p], K, N), t, K, n0, tid & 31, 32), act, p * N + n0, silu, alpha, limit);
+        ActOfGroup(LaneRowsIQ<T>(x4, x, MatrixAt<T>(w, plan[(tid >> 5) * P + p], K, N), t, K, n0, tid & 31, 32), act, p * N + n0, kind, Interop.IntAsFloat((uint)plan[3 * P + p]), alpha, limit);
     }
     private static void IqDownImpl<T, TBook>(ArrayView<F4> x4, IV w, IV table, IV plan, FV output,
         int tokens, int E, int K, int N, int threads) where T : struct, IIQ where TBook : struct, IBook
@@ -226,6 +228,8 @@ public partial class FusedDequantMatMul
         GGMLType.IQ2_XS => IqMethods.Of<Iq2Xs, InBuffer>(), GGMLType.IQ2_S => IqMethods.Of<Iq2S, InBuffer>(), GGMLType.IQ1_S => IqMethods.Of<Iq1S, InBuffer>(), GGMLType.IQ1_M => IqMethods.Of<Iq1M, InBuffer>(),
         GGMLType.TQ1_0 => IqMethods.Of<Tq1, InBuffer>(), GGMLType.PTQ1_0 => IqMethods.Of<Ptq1, InBuffer>(), GGMLType.TQ2_0 => IqMethods.Of<Tq2, InBuffer>(), GGMLType.Q2_0 => IqMethods.Of<Q20, InBuffer>(),
         GGMLType.Q1_0 => IqMethods.Of<Q10, InBuffer>(), GGMLType.NVFP4 => IqMethods.Of<Nvfp4, InBuffer>(), GGMLType.Q5_1 => IqMethods.Of<Q51, InBuffer>(), GGMLType.F8_E4M3 => IqMethods.Of<F8, InBuffer>(),
+        GGMLType.Q4_0 => IqMethods.Of<Q40, InBuffer>(), GGMLType.Q4_1 => IqMethods.Of<Q41, InBuffer>(), GGMLType.Q5_0 => IqMethods.Of<Q50, InBuffer>(), GGMLType.Q8_0 => IqMethods.Of<Q80, InBuffer>(),
+        GGMLType.IQ4_NL => IqMethods.Of<Iq4Nl, InBuffer>(), GGMLType.MXFP4 => IqMethods.Of<Mxfp4, InBuffer>(),
         _ => throw new NotSupportedException($"FusedDequantMatMul: no decoder for {type}."),
     };
     internal static Action<Index1D, IV, IV, FV, FV, int, int, int> GatherOf(GGMLType type) => MethodsOf(type).Gather;
@@ -238,17 +242,17 @@ public partial class FusedDequantMatMul
     private readonly Dictionary<int, Action<KernelConfig, ArrayView<F4>, IV, IV, IV, FV, int, int, int, int, int>> _iqDown = new();
 
     private void IqGateUp(KernelConfig config, ArrayView<F4> x4, IV gate, IV? up, IV plan, FV act,
-        int pairs, int K, int N, GGMLType type, int silu, float alpha, float limit)
+        int pairs, int K, int N, GGMLType type, int kind, float alpha, float limit)
     {
         bool shared = TableShared(type); int key = IqKey(type, shared);
         if (up is { } u)
         {
             if (!_iqGateUp.TryGetValue(key, out var two)) _iqGateUp[key] = two = _accelerator.LoadStreamKernel(MethodsOf(type, shared).GateUp);
-            two(config, x4, gate, u, IQTable(type), plan, act, pairs, K, N, silu, alpha, limit);
+            two(config, x4, gate, u, IQTable(type), plan, act, pairs, K, N, kind, alpha, limit);
             return;
         }
         if (!_iqGateUpOne.TryGetValue(key, out var one)) _iqGateUpOne[key] = one = _accelerator.LoadStreamKernel(MethodsOf(type, shared).GateUpOne);
-        one(config, x4, gate, IQTable(type), plan, act, pairs, K, N, silu, alpha, limit);
+        one(config, x4, gate, IQTable(type), plan, act, pairs, K, N, kind, alpha, limit);
     }
 
     private void IqDown(KernelConfig config, ArrayView<F4> x4, IV down, IV plan, FV output, int tokens, int experts, int K, int N,

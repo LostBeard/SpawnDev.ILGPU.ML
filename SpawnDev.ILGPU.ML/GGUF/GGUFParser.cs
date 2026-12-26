@@ -552,6 +552,8 @@ public static class GGUFParser
                 var dims = new long[nDims];
                 for (int d = 0; d < (int)nDims; d++)
                     dims[d] = (long)ReadUInt64(data, ref pos);
+                // llama-quantize writes four numbers for every tensor of a file that it cuts or copies: the ones at the end say nothing
+                if (nDims > 2) { int used = dims.Length; while (used > 1 && dims[used - 1] == 1) used--; System.Array.Resize(ref dims, used); }
                 var type = (GGMLType)ReadUInt32(data, ref pos);
                 ulong offset = ReadUInt64(data, ref pos);
                 long count = 1; bool fits = offset <= 1UL << 60;        // so that no later sum or product of these wraps around
