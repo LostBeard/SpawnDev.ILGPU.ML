@@ -1,0 +1,14 @@
+name: Values of small vision towers (temporary)
+on: { push: { branches: [tuvok/visgen] } }
+permissions: { contents: read }
+jobs:
+  gen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v5
+    - run: |
+        pip install -q numpy pillow; pip install -q torch torchvision --index-url https://download.pytorch.org/whl/cpu; pip install -q transformers
+        OPENBLAS_NUM_THREADS=1 python tools/gguf-kinds/make_vision_models.py --out /tmp/vision.json --kinds SpawnDev.ILGPU.ML.Demo/wwwroot/test-models/gguf-kinds.json
+    - uses: actions/upload-artifact@v4
+      with: { name: values, path: /tmp/vision.json }
