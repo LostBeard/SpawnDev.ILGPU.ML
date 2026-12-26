@@ -66,7 +66,7 @@ public class OperatorRegistry : IDisposable
         "OneHot", "Optional", "OptionalGetElement", "OptionalHasElement", "Or", "PRelu", "Pad", "Pow",
         "QLinearConv", "QLinearMatMul", "QLinearAdd", "QLinearMul", "QLinearSigmoid", "QLinearLeakyRelu", "QLinearAveragePool", "QLinearGlobalAveragePool", "QLinearReduceMean", "QLinearSoftmax", "QLinearConcat", "QLinearWhere", "QuantizeLinear", "RNN", "RandomNormal", "RandomNormalLike", "RandomUniform", "RandomUniformLike",
         "Range", "Reciprocal", "ReduceL1", "ReduceL2", "ReduceLogSum", "ReduceLogSumExp", "ReduceMax", "ReduceMean",
-        "RoPE", "ShortConv", "GatedDeltaNet", "HCExpand", "HCNorm", "HCGate", "HCMix", "HCCombine", "PLEEmbed", "PLEGate", "PLEConv", "BlockSelect", "PictureRows",
+        "RoPE", "ShortConv", "GatedDeltaNet", "Mamba2", "HCExpand", "HCNorm", "HCGate", "HCMix", "HCCombine", "PLEEmbed", "PLEGate", "PLEConv", "BlockSelect", "PictureRows", "CausalTaps", "DepthMix", "RowClip", "HeadLinear",
         // gradient ops emitted by the training autograd (Training/BackwardKernels.cs)
         "RMSNormGrad", "SwiGLUGrad", "RoPEGrad", "SoftmaxCrossEntropyLossGrad", "FusedAttentionGrad", "MatMulGradInput", "HeadLossAndGrad", "GatherRowsGrad", "LoraLinear", "LoraLinearGrad", "MatMulGroup", "GateUpSwiGLUDown",
         "ReduceMin", "ReduceProd", "ReduceSum", "ReduceSumSquare", "Relu", "Reshape", "Resize", "ReverseSequence",
@@ -141,6 +141,8 @@ public class OperatorRegistry : IDisposable
     public GatedDeltaNetOps GatedDeltaNetOps { get; }
     /// <summary>Qwen4 hyper-connection kernels (stateless; nothing to dispose).</summary>
     public HyperConnectionKernels HyperConnection { get; }
+    public InklingKernels Inkling { get; }
+    public Mamba2Kernels Mamba2 { get; }
     /// <summary>Block keys, scores and selection of Qwen4's sparse attention (stateless).</summary>
     public SparseAttentionKernels SparseAttention { get; }
     /// <summary>Qwen4 PLE kernels (stateless).</summary>
@@ -254,6 +256,8 @@ public class OperatorRegistry : IDisposable
         GatedDeltaNetScan = new GatedDeltaNetKernel(accelerator);
         GatedDeltaNetOps = new GatedDeltaNetOps(accelerator);
         HyperConnection = new HyperConnectionKernels(accelerator);
+        Inkling = new InklingKernels(accelerator);
+        Mamba2 = new Mamba2Kernels(accelerator);
         SparseAttention = new SparseAttentionKernels(accelerator);
         Ple = new PleKernels(accelerator);
         Activations = new ActivationKernels(accelerator);
@@ -617,6 +621,7 @@ public class OperatorRegistry : IDisposable
         Register(new BlockSelectOperator(this));
         Register(new PLEGateOperator(this));
         Register(new PLEConvOperator(this));
+        Register(new Mamba2Operator(this)); Register(new CausalTapsOperator(this)); Register(new DepthMixOperator(this)); Register(new RowClipOperator(this)); Register(new HeadLinearOperator(this));
         Register(new AddRMSNormOperator(this));
     }
 
@@ -720,6 +725,8 @@ public class OperatorRegistry : IDisposable
         try { ConvTransposeND.Dispose(); } catch { }
         try { ConvND.Dispose(); } catch { }
         try { Sampling.Dispose(); } catch { }
+        try { Inkling.Dispose(); } catch { }
+        try { Mamba2.Dispose(); } catch { }
         try { (ShortConv as IDisposable)?.Dispose(); } catch { }
         try { (GatedDeltaNetScan as IDisposable)?.Dispose(); } catch { }
         try { (GatedDeltaNetOps as IDisposable)?.Dispose(); } catch { }

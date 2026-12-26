@@ -58,6 +58,8 @@ public abstract partial class MLTestBase
         Check("model.gguf", "model.gguf");
         Check("model-00001-of-00002.safetensors", "model-00001-of-00002.safetensors");
         Check("m-00001-of-00001.gguf", "m-00001-of-00001.gguf");
+        Check("q-00001-of-00002.gguf|ngram/table.gguf", "q-00001-of-00002.gguf", "ngram/table.gguf"); Check(" a.gguf | b.gguf|c-00001-of-00009.gguf ", "a.gguf", "b.gguf", "c-00001-of-00009.gguf");
+        foreach (string empty in new[] { "a.gguf|", "|a.gguf", "a.gguf| |b.gguf", "|" }) await ExpectThrows<ArgumentException>(empty, () => Task.FromResult(GGUFSplitStream.PartNames(empty)));
         foreach (string digits in new[] { "\u0660\u0660\u0660\u0660", "\uff10\uff10\uff10\uff10" }) Check($"m-{digits}{(char)(digits[0] + 1)}-of-{digits}{(char)(digits[0] + 2)}.gguf", $"m-{digits}{(char)(digits[0] + 1)}-of-{digits}{(char)(digits[0] + 2)}.gguf");      // digits of another script are not a number of a part (found by Data)
         await Task.CompletedTask;
     });
@@ -127,8 +129,10 @@ public abstract partial class MLTestBase
             string single = Path.Combine(dir, "whole.gguf");
             await System.IO.File.WriteAllBytesAsync(single, whole);
             for (int i = 0; i < 3; i++) await System.IO.File.WriteAllBytesAsync(Path.Combine(dir, TinyPart(i)), parts[i]);
+            Directory.CreateDirectory(Path.Combine(dir, "tables")); string[] elsewhere = { Path.Combine(dir, "first.gguf"), Path.Combine(dir, "tables", "one.gguf"), Path.Combine(dir, "last.gguf") };
+            for (int i = 0; i < 3; i++) await System.IO.File.WriteAllBytesAsync(elsewhere[i], parts[i]);
 
-            foreach (var path in new[] { single, Path.Combine(dir, TinyPart(1)) })   // any file of a split model opens it
+            foreach (var path in new[] { single, Path.Combine(dir, TinyPart(1)), string.Join("|", elsewhere) })   // any file of a split model opens it, or all of them by name
             {
                 using (var session = await InferenceSession.CreateFromGGUFFileAsync(accelerator, path))
                 {
@@ -282,10 +286,12 @@ public abstract partial class MLTestBase
                 await Reaches(11, "the prompt is over");
                 await ple.ReadAhead(tokens[..8], 0, part)!.DisposeAsync();   // the file is cut right after this
             }
-            using (var cut = System.IO.File.Open(path, FileMode.Open, FileAccess.Write, FileShare.None)) cut.SetLength(end - 40);
-            await using (var s = System.IO.File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            // the file gets shorter after it was opened; one that is too short from the start is refused before anything is read
+            await using (var s = System.IO.File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
             {
                 var m = GGUFParser.Parse(whole); m.SourceStream = s; m.RawData = Array.Empty<byte>();
+                using (var cut = System.IO.File.Open(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)) cut.SetLength(end - 40);
+                await ExpectThrows<InvalidDataException>("a file that ended inside the table before it was opened", () => { GGUFParser.Parse(whole).SourceStream = s; return Task.CompletedTask; });
                 var table = m.Tensors.First(t => t.Name == "per_layer_token_embd.weight"); var all = Enumerable.Range(0, (int)table.Dimensions[1]).ToArray();
                 bool enabled = MappedRows.Enabled;
                 try

@@ -65,6 +65,25 @@ public class WordPieceTokenizer : ITokenizer
         _unkId = vocab.TryGetValue(unkToken, out var uid) ? uid : 0;
     }
 
+    /// <summary>
+    /// The vocabulary of a GGUF file of the sort "bert". There a piece that begins a word carries the word mark of SentencePiece and one that goes on has none: "\u2581play" and "ing" for BERT's "play" and "##ing". Without a word of the file about it,
+    /// text is lower-cased and loses its accents.
+    /// </summary>
+    public static WordPieceTokenizer FromGGUF(GGUF.GGUFModel model)
+    {
+        const string K = "tokenizer.ggml."; string[] pieces = model.GetMetadataStringArray(K + "tokens") ?? Array.Empty<string>(); var kinds = model.GetMetadataIntArray(K + "token_type"); long unk = model.GetMetadataInt(K + "unknown_token_id", 100);
+        if (model.GetMetadataString(K + "model") != "bert" || pieces.Length == 0) throw new NotSupportedException($"{model.Name}: no vocabulary of the sort 'bert'");
+        if (unk < 0 || unk >= pieces.Length) throw new InvalidDataException($"GGUF: {K}unknown_token_id = {unk} of {pieces.Length} pieces");
+        var vocab = new Dictionary<string, int>(pieces.Length);
+        for (int i = 0; i < pieces.Length; i++)
+        {
+            string p = pieces[i]; bool plain = i == unk || kinds != null && i < kinds.Length && kinds[i] == SentencePieceTokenizer.TypeControl || p.Length > 2 && p[0] == '[' && p[^1] == ']';
+            vocab.TryAdd(plain ? p : p.StartsWith('\u2581') ? p[1..] : "##" + p, i);
+        }
+        bool lower = !model.Metadata.TryGetValue(K + "normalizer.lowercase", out var l) || l is true, strip = model.Metadata.TryGetValue(K + "normalizer.strip_accents", out var s) ? s is true : lower;
+        return new WordPieceTokenizer(vocab, lower, strip, unkToken: pieces[unk]);
+    }
+
     /// <summary>Encode text to WordPiece token ids (no [CLS]/[SEP]).</summary>
     public int[] Encode(string text)
     {
@@ -101,7 +120,7 @@ public class WordPieceTokenizer : ITokenizer
     }
 
     // ── BasicTokenizer (HF transformers BasicTokenizer) ──
-    // clean text → space around CJK → whitespace split → (lowercase + strip accents) → split on punctuation
+    // clean text → space around CJK → whitespace split → (strip accents + lowercase) → split on punctuation
     private List<string> BasicTokenize(string text)
     {
         text = CleanText(text);
@@ -111,8 +130,9 @@ public class WordPieceTokenizer : ITokenizer
         foreach (var token in WhitespaceSplit(text))
         {
             var t = token;
-            if (_doLowerCase) t = t.ToLowerInvariant();
+            // the accents first, as the original does: without its dot, the Turkish İ is an I and becomes an i; .NET has no small letter for it, Unicode has i and the dot
             if (_stripAccents) t = StripAccents(t);
+            if (_doLowerCase) t = t.Replace("\u0130", "i\u0307").ToLowerInvariant();
             output.AddRange(SplitOnPunctuation(t));
         }
         return output;
@@ -123,7 +143,7 @@ public class WordPieceTokenizer : ITokenizer
     {
         var sub = new List<string>();
         if (token.Length == 0) return sub;
-        if (token.Length > _maxInputCharsPerWord) { sub.Add(_unkToken); return sub; }
+        if (token.Length > _maxInputCharsPerWord && token.EnumerateRunes().Count() > _maxInputCharsPerWord) { sub.Add(_unkToken); return sub; }
 
         int start = 0;
         bool bad = false;
@@ -150,10 +170,10 @@ public class WordPieceTokenizer : ITokenizer
     private static string CleanText(string text)
     {
         var sb = new StringBuilder(text.Length);
-        foreach (var c in text)
+        foreach (var c in text.EnumerateRunes())
         {
-            if (c == '\0' || c == '�' || IsControl(c)) continue;
-            sb.Append(IsWhitespace(c) ? ' ' : c);
+            if (c.Value is 0 or 0xFFFD || IsControl(c)) continue;
+            if (IsWhitespace(c)) sb.Append(' '); else sb.Append(c.ToString());
         }
         return sb.ToString();
     }
@@ -161,10 +181,10 @@ public class WordPieceTokenizer : ITokenizer
     private static string TokenizeChineseChars(string text)
     {
         var sb = new StringBuilder(text.Length);
-        foreach (var c in text)
+        foreach (var c in text.EnumerateRunes())
         {
-            if (IsChineseChar(c)) { sb.Append(' ').Append(c).Append(' '); }
-            else sb.Append(c);
+            if (IsChineseChar(c.Value)) sb.Append(' ').Append(c.ToString()).Append(' ');
+            else sb.Append(c.ToString());
         }
         return sb.ToString();
     }
@@ -173,10 +193,10 @@ public class WordPieceTokenizer : ITokenizer
     {
         var nfd = text.Normalize(NormalizationForm.FormD);
         var sb = new StringBuilder(nfd.Length);
-        foreach (var c in nfd)
+        foreach (var c in nfd.EnumerateRunes())
         {
-            if (CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.NonSpacingMark) continue;
-            sb.Append(c);
+            if (Rune.GetUnicodeCategory(c) == UnicodeCategory.NonSpacingMark) continue;
+            sb.Append(c.ToString());
         }
         return sb.ToString();
     }
@@ -188,52 +208,43 @@ public class WordPieceTokenizer : ITokenizer
     {
         var output = new List<string>();
         var cur = new StringBuilder();
-        foreach (var c in text)
+        foreach (var c in text.EnumerateRunes())
         {
             if (IsPunctuation(c))
             {
                 if (cur.Length > 0) { output.Add(cur.ToString()); cur.Clear(); }
                 output.Add(c.ToString());
             }
-            else cur.Append(c);
+            else cur.Append(c.ToString());
         }
         if (cur.Length > 0) output.Add(cur.ToString());
         return output;
     }
 
     // ── BERT char classifiers (HF transformers reference) ──
-    private static bool IsWhitespace(char c)
+    // Characters are whole code points: until 2026-12-26 they were UTF-16 halves, so a rare Chinese character (beyond U+FFFF) was not a word of its own and rare punctuation did not end one.
+    private static bool IsWhitespace(Rune c) => c.Value is ' ' or '\t' or '\n' or '\r' || Rune.GetUnicodeCategory(c) == UnicodeCategory.SpaceSeparator;
+
+    private static bool IsControl(Rune c)
     {
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') return true;
-        return CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.SpaceSeparator;
+        if (c.Value is '\t' or '\n' or '\r') return false; // treated as whitespace, not control
+        return Rune.GetUnicodeCategory(c) is UnicodeCategory.Control or UnicodeCategory.Format or UnicodeCategory.PrivateUse or UnicodeCategory.OtherNotAssigned;
     }
 
-    private static bool IsControl(char c)
-    {
-        if (c == '\t' || c == '\n' || c == '\r') return false; // treated as whitespace, not control
-        var cat = CharUnicodeInfo.GetUnicodeCategory(c);
-        return cat == UnicodeCategory.Control || cat == UnicodeCategory.Format;
-    }
-
-    private static bool IsPunctuation(char c)
+    private static bool IsPunctuation(Rune c)
     {
         // BERT treats all non-alphanumeric ASCII as punctuation, plus all Unicode P* categories.
-        int cp = c;
+        int cp = c.Value;
         if ((cp >= 33 && cp <= 47) || (cp >= 58 && cp <= 64) ||
             (cp >= 91 && cp <= 96) || (cp >= 123 && cp <= 126)) return true;
-        var cat = CharUnicodeInfo.GetUnicodeCategory(c);
+        var cat = Rune.GetUnicodeCategory(c);
         return cat is UnicodeCategory.ConnectorPunctuation or UnicodeCategory.DashPunctuation
             or UnicodeCategory.OpenPunctuation or UnicodeCategory.ClosePunctuation
             or UnicodeCategory.InitialQuotePunctuation or UnicodeCategory.FinalQuotePunctuation
             or UnicodeCategory.OtherPunctuation;
     }
 
-    private static bool IsChineseChar(char c)
-    {
-        int cp = c; // BMP coverage (char is UTF-16; supplementary CJK handled by surrogate pairs, rare for BERT)
-        return (cp >= 0x4E00 && cp <= 0x9FFF) ||
-               (cp >= 0x3400 && cp <= 0x4DBF) ||
-               (cp >= 0xF900 && cp <= 0xFAFF) ||
-               (cp >= 0x2F800 && cp <= 0x2FA1F);
-    }
+    // the blocks BERT's own tokenizer names
+    private static bool IsChineseChar(int cp) => cp is >= 0x4E00 and <= 0x9FFF or >= 0x3400 and <= 0x4DBF or >= 0xF900 and <= 0xFAFF or >= 0x20000 and <= 0x2A6DF or >= 0x2A700 and <= 0x2B73F or >= 0x2B740 and <= 0x2B81F
+        or >= 0x2B820 and <= 0x2CEAF or >= 0x2F800 and <= 0x2FA1F;
 }

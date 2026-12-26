@@ -40,8 +40,9 @@ public static partial class ChatTemplates
     /// <c>&lt;tool_response&gt;</c> blocks. Control tokens are single ids; typed in a user's text they stay text, except those the GGUF calls user-defined, which the tokenizer always finds.
     /// </summary>
     /// <param name="emptyThinking">With <paramref name="thinking"/> off, an empty thought block behind the open model turn: what the model's template says (<see cref="ClosesThinking"/>).</param>
+    /// <param name="pictures">How many pictures stand before the text of each message, or null: each becomes one <c>&lt;|image|&gt;</c>. User messages only.</param>
     public static int[] BuildGemma4MultiTurnPromptTokens(SentencePieceTokenizer tok, IReadOnlyList<(string Role, string Content)> messages, bool thinking = true, bool addGenerationPrompt = true,
-        IReadOnlyList<string>? toolsJson = null, bool emptyThinking = false)
+        IReadOnlyList<string>? toolsJson = null, bool emptyThinking = false, IReadOnlyList<int>? pictures = null)
     {
         var p = new Gemma4Writer(tok);
         if (tok.TryGetId("<bos>", out _)) p.Mark("<bos>");
@@ -55,7 +56,7 @@ public static partial class ChatTemplates
             p.Mark("<turn|>"); p.Text("\n");
         }
 
-        var turns = Gemma4Messages(system ? messages.Skip(1) : messages);
+        var turns = Gemma4Messages(system ? messages.Skip(1) : messages, system ? pictures?.Skip(1) : pictures);
         int lastUser = turns.FindLastIndex(t => t.Role == "user");
         bool called = false, answered = false;       // how the last turn ended: with a call nobody has answered, or with results the model has not gone on from
         for (int i = 0; i < turns.Count; i++)
@@ -65,6 +66,7 @@ public static partial class ChatTemplates
             if (t.Thoughts.Length > 0 && i > lastUser) { p.Mark("<|channel>"); p.Text("thought\n" + t.Thoughts + "\n"); p.Mark("<channel|>"); }
             foreach (var (name, arguments) in t.Calls) p.Call(name, arguments);
             for (int r = 0; r < t.Results.Count; r++) p.Result(r < t.Calls.Count ? t.Calls[r].Name : "unknown", t.Results[r]);
+            for (int shown = 0; shown < t.Pictures; shown++) p.Mark("<|image|>");
             p.Text(t.Text);
             answered = t.Results.Count > 0; called = t.Calls.Count > 0 && !answered;
             if (called) p.Mark("<|tool_response>");                                       // the model waits for the result
@@ -84,13 +86,15 @@ public static partial class ChatTemplates
     }
 
     // one message as the template sees it: an answer with its calls and the results that follow it
-    private sealed record Gemma4Message(string Role, string Text, string Thoughts, List<(string Name, JsonElement Arguments)> Calls, List<string> Results);
+    private sealed record Gemma4Message(string Role, string Text, string Thoughts, List<(string Name, JsonElement Arguments)> Calls, List<string> Results, int Pictures = 0);
 
-    private static List<Gemma4Message> Gemma4Messages(IEnumerable<(string Role, string Content)> messages)
+    private static List<Gemma4Message> Gemma4Messages(IEnumerable<(string Role, string Content)> messages, IEnumerable<int>? pictures = null)
     {
-        var turns = new List<Gemma4Message>();
+        var turns = new List<Gemma4Message>(); var counts = pictures?.ToArray(); int at = 0;
         foreach (var (role, content) in messages)
         {
+            int shown = counts?[at] ?? 0; at++;
+            if (shown > 0 && role is not "user") throw new ArgumentException($"pictures stand in user messages, not in one of the role '{role}'");
             var asked = turns.Count > 0 && turns[^1].Calls.Count > 0 ? turns[^1] : null;       // the answer whose calls a result belongs to
             if (role == "tool")
             {
@@ -108,9 +112,9 @@ public static partial class ChatTemplates
             if (asked != null && rest.TrimStart().StartsWith("<tool_response>", StringComparison.Ordinal))
             {
                 rest = Between(rest, "<tool_response>", "</tool_response>", inner => { asked.Results.Add(TrimLine(inner)); return true; }).Trim();
-                if (rest.Length == 0) continue;
+                if (rest.Length == 0 && shown == 0) continue;
             }
-            turns.Add(new(role, rest.Trim(), "", new(), new()));
+            turns.Add(new(role, rest.Trim(), "", new(), new(), shown));
         }
         return turns;
     }

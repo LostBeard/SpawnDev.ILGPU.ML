@@ -38,16 +38,19 @@ public sealed class GatedDeltaNetKernel : IDisposable
         ArrayView1D<float, Stride1D.Dense>,   // ssmDt [numVHeads]  (dt_bias)
         ArrayView1D<float, Stride1D.Dense>,   // outp  [seq, numVHeads, headVDim]
         ArrayView1D<float, Stride1D.Dense>,   // state [numVHeads, headVDim, headKDim]  (persists)
-        int, int, int, int, int>? _kernel;   // seq, numKHeads, headKDim, numVHeads, headVDim: scalars. With them 8 storage bindings, what WebGPU promises everywhere; with q, k and v apart it was 10, which Chrome has on a Mac and Firefox (9) has not.
+        int, int, int, int, int, int, float>? _kernel;   // seq, numKHeads, headKDim, numVHeads, headVDim, sideBySide, forget: scalars. With them 8 storage bindings, what WebGPU promises everywhere; with q, k and v apart it was 10, which Chrome has on a Mac and Firefox (9) has not.
 
-    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>? _groupKernel;
+    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int, int, float>? _groupKernel;
 
     public GatedDeltaNetKernel(Accelerator accelerator) => _accelerator = accelerator;
 
     /// <summary>Run the delta-rule scan. <paramref name="qkv"/> is [seq, C], a token's q heads, k heads and v heads side by side as the convolution leaves them; q and k must be L2-normed per head already. The per-head gates are folded
     /// in: g = -exp(ssmA[hv]) * softplus(a[t,hv] + ssmDt[hv]); beta = sigmoid(b[t,hv]). <paramref name="state"/>
     /// is the persistent recurrent state [numVHeads, headVDim, headKDim] — zeroed for a fresh sequence, carried
-    /// across decode steps. Produces <paramref name="outp"/> [seq, numVHeads, headVDim].</summary>
+    /// across decode steps. Produces <paramref name="outp"/> [seq, numVHeads, headVDim]. Value head v takes key head v / <paramref name="sideBySide"/> % numKHeads:
+    /// 1 for Qwen3.5 and Qwen4, numVHeads / numKHeads for Qwen3-Next. <paramref name="forget"/>: 0 = a head forgets all channels of its keys alike, as above. Otherwise each at its own pace
+    /// (Kimi Delta Attention), and <paramref name="a"/> [seq, numVHeads * headKDim] and <paramref name="ssmDt"/> [numVHeads * headKDim] have a number for each: 1 = by the same formula (Kimi Linear),
+    /// below 0 = g is this number times sigmoid(ssmA[hv] * (a + ssmDt)), so that a token never forgets more than exp(<paramref name="forget"/>) leaves (Ling 3).</summary>
     public void Forward(
         ArrayView1D<float, Stride1D.Dense> qkv,
         ArrayView1D<float, Stride1D.Dense> a,
@@ -56,24 +59,31 @@ public sealed class GatedDeltaNetKernel : IDisposable
         ArrayView1D<float, Stride1D.Dense> ssmDt,
         ArrayView1D<float, Stride1D.Dense> outp,
         ArrayView1D<float, Stride1D.Dense> state,
-        int seq, int numKHeads, int headKDim, int numVHeads, int headVDim)
+        int seq, int numKHeads, int headKDim, int numVHeads, int headVDim, int sideBySide = 1, float forget = 0f)
     {
         if (headKDim <= ScanGroup && HyperConnectionKernels.UseGroups(_accelerator))
         {
-            _groupKernel ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>(ScanGroupImpl);
-            _groupKernel(new KernelConfig(numVHeads * ((headVDim + ScanRows - 1) / ScanRows), ScanGroup), qkv, a, b, ssmA, ssmDt, outp, state, seq, numKHeads, headKDim, numVHeads, headVDim);
+            _groupKernel ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int, int, float>(ScanGroupImpl);
+            _groupKernel(new KernelConfig(numVHeads * ((headVDim + ScanRows - 1) / ScanRows), ScanGroup), qkv, a, b, ssmA, ssmDt, outp, state, seq, numKHeads, headKDim, numVHeads, headVDim, sideBySide, forget);
             return;
         }
         _kernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>(ScanImpl);
+            ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int, int, float>(ScanImpl);
 
-        _kernel(numVHeads * headVDim, qkv, a, b, ssmA, ssmDt, outp, state, seq, numKHeads, headKDim, numVHeads, headVDim);
+        _kernel(numVHeads * headVDim, qkv, a, b, ssmA, ssmDt, outp, state, seq, numKHeads, headKDim, numVHeads, headVDim, sideBySide, forget);
     }
 
     private const int ScanGroup = 128, ScanRows = 4;
+
+    // What is left of the state after a token: exp(g), g <= 0. x = a + dt_bias; coefficient = ssm_a, which the files hold as -exp(A_log) already (Ling 3: exp(A_log)).
+    private static float Left(float x, float coefficient, float forget)
+    {
+        float g = forget < 0f ? forget * ExpertRouter.SigmoidOf(coefficient * x) : coefficient * (x > 20f ? x : MathF.Log(1f + MathF.Exp(x)));
+        return MathF.Exp(g);
+    }
 
     /// <summary>
     /// The same recurrence for GPU backends: a group per <see cref="ScanRows"/> state rows S[hv][vd..], a thread per column k, so the rows stay in registers from
@@ -83,15 +93,16 @@ public sealed class GatedDeltaNetKernel : IDisposable
     /// </summary>
     private static void ScanGroupImpl(ArrayView1D<float, Stride1D.Dense> qkv, ArrayView1D<float, Stride1D.Dense> a, ArrayView1D<float, Stride1D.Dense> b, ArrayView1D<float, Stride1D.Dense> ssmA,
         ArrayView1D<float, Stride1D.Dense> ssmDt, ArrayView1D<float, Stride1D.Dense> outp, ArrayView1D<float, Stride1D.Dense> state,
-        int seq, int numKHeads, int headKDim, int numVHeads, int headVDim)
+        int seq, int numKHeads, int headKDim, int numVHeads, int headVDim, int sideBySide, float forget)
     {
         const int G = ScanGroup, Sums = 2 * ScanRows + 1, Parts = 8;
         int perHead = (headVDim + ScanRows - 1) / ScanRows, tid = Group.IdxX;
-        int hv = Grid.IdxX / perHead, vd = Grid.IdxX % perHead * ScanRows, kh = hv % numKHeads;
+        int hv = Grid.IdxX / perHead, vd = Grid.IdxX % perHead * ScanRows, kh = hv / sideBySide % numKHeads;
         int rows = Math.Min(ScanRows, headVDim - vd), sAt = (hv * headVDim + vd) * headKDim + tid;
         int qDim = numKHeads * headKDim, width = 2 * qDim + numVHeads * headVDim;      // a token: its q heads, its k heads, its v heads
         bool col = tid < headKDim;
-        float aCoeff = ssmA[hv], dtBias = ssmDt[hv], qScale = 1f / MathF.Sqrt(headKDim);
+        int paces = forget == 0f ? 1 : headKDim, mine = forget == 0f ? 0 : Math.Min(tid, headKDim - 1);      // how many a head has, and this thread's
+        float aCoeff = ssmA[hv], dtBias = ssmDt[hv * paces + mine], qScale = 1f / MathF.Sqrt(headKDim);
         float s0 = 0f, s1 = 0f, s2 = 0f, s3 = 0f;
         if (col)
         {
@@ -103,10 +114,8 @@ public sealed class GatedDeltaNetKernel : IDisposable
         var sh = SharedMemory.Allocate<float>(Sums * G);
         for (int t = 0; t < seq; t++)
         {
-            float ax = a[t * numVHeads + hv] + dtBias;
-            float sp = ax > 20f ? ax : MathF.Log(1f + MathF.Exp(ax));
             float beta = 1f / (1f + MathF.Exp(-b[t * numVHeads + hv]));
-            float decay = MathF.Exp(aCoeff * sp);
+            float decay = Left(a[(t * numVHeads + hv) * paces + mine] + dtBias, aCoeff, forget);
             float kt = 0f, qt = 0f;
             if (col)
             {
@@ -164,14 +173,15 @@ public sealed class GatedDeltaNetKernel : IDisposable
         ArrayView1D<float, Stride1D.Dense> ssmDt,
         ArrayView1D<float, Stride1D.Dense> outp,
         ArrayView1D<float, Stride1D.Dense> state,
-        int seq, int numKHeads, int headKDim, int numVHeads, int headVDim)
+        int seq, int numKHeads, int headKDim, int numVHeads, int headVDim, int sideBySide, float forget)
     {
         int hv = idx / headVDim;        // value head
         int vd = idx % headVDim;        // value-dim within the head
         // k-head for this v-head: llama.cpp expands 16 k-heads -> 32 v-heads via ggml_repeat_4d
         // (TILE, not repeat_interleave) => kh = hv % numKHeads. Corroborated by GGUF
         // ssm.v_head_reordered=True. numpy ref verified: " Paris" rank 0 for "The capital of France is".
-        int kh = hv % numKHeads;
+        // Qwen3-Next's files keep the value heads of a key head side by side: kh = hv / 2 there.
+        int kh = hv / sideBySide % numKHeads;
         // HF torch_recurrent_gated_delta_rule scales the query by 1/sqrt(head_k_dim) before the scan.
         float qScale = 1f / MathF.Sqrt(headKDim);
 
@@ -181,19 +191,18 @@ public sealed class GatedDeltaNetKernel : IDisposable
         int vHeadStride = numVHeads * headVDim;     // per-token stride of out
         int width = 2 * qDim + vHeadStride;         // per-token stride of qkv
 
-        // Per-head decay/beta constants that don't vary within the head. dt_bias is per v-head.
+        // Per-head decay/beta constants that don't vary within the head. dt_bias is per v-head, or per channel of its keys.
         // ssm_a is used DIRECTLY: the GGUF tensor is already -exp(A_log), pre-transformed at conversion
         // (llama.cpp ggml_mul(softplus, ssm_a); numpy g = softplus*ssm_a — both multiply the tensor as-is).
         // Applying -exp() here again was a bug (double transform) — caught by bit-verify vs the numpy ref.
         float aCoeff = ssmA[hv];
-        float dtBias = ssmDt[hv];
+        int paces = forget == 0f ? 1 : headKDim;
 
         for (int t = 0; t < seq; t++)
         {
             // g = -exp(A_log) * softplus(a + dt_bias);  softplus(x)=log(1+exp(x)) (x>20 → x, avoid overflow).
-            float ax = a[t * numVHeads + hv] + dtBias;
-            float sp = ax > 20f ? ax : MathF.Log(1f + MathF.Exp(ax));
-            float expG = MathF.Exp(aCoeff * sp);            // exp(g), g<=0 → decay in (0,1]
+            int pTok = (t * numVHeads + hv) * paces;
+            float expG = Left(a[pTok] + ssmDt[hv * paces], aCoeff, forget);            // exp(g), g<=0 → decay in (0,1]
             float betaT = 1f / (1f + MathF.Exp(-b[t * numVHeads + hv]));   // sigmoid(b)
             int qTok = t * width + kh * headKDim, kTok = qTok + qDim;   // base of q_t[kh] and k_t[kh]
             int vTok = t * vHeadStride + hv * headVDim;      // base of out_t[hv]
@@ -202,6 +211,7 @@ public sealed class GatedDeltaNetKernel : IDisposable
             float kv = 0f;
             for (int kk = 0; kk < headKDim; kk++)
             {
+                if (paces > 1) expG = Left(a[pTok + kk] + ssmDt[hv * paces + kk], aCoeff, forget);
                 float s = state[sBase + kk] * expG;
                 state[sBase + kk] = s;
                 kv = float.MultiplyAddEstimate(s, qkv[kTok + kk], kv);

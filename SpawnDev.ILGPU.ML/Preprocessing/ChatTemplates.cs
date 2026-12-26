@@ -442,7 +442,7 @@ public static partial class ChatTemplates
     /// conversation it does not take, ChatML (the most common) when nothing is known.
     /// The returned stop ids should be added to the generator's stop set alongside EOS.
     /// </summary>
-    /// <param name="pictures">How many pictures stand before the text of each message, or null. For models that take them (<see cref="GGUF.GGUFGraphBuilder.TakesPictures"/>); each is one <c>&lt;|image_pad|&gt;</c>.</param>
+    /// <param name="pictures">How many pictures stand before the text of each message, or null. For models that take them (<see cref="GGUF.GGUFGraphBuilder.TakesPictures"/>); each is one token in the prompt (<c>&lt;|image_pad|&gt;</c>, Gemma 4: <c>&lt;|image|&gt;</c>), which the generator makes as many as the picture has rows.</param>
     public static (int[] PromptIds, int[] StopTokenIds) BuildChatPrompt(GGUF.GGUFModel model,
         SentencePieceTokenizer tok, IReadOnlyList<(string Role, string Content)> messages, bool thinking = true,
         IReadOnlyList<string>? toolsJson = null, IReadOnlyList<int>? pictures = null)
@@ -465,7 +465,7 @@ public static partial class ChatTemplates
         // <|channel>thought reasoning bloats the output and can truncate a long tool call before its closing
         // args (dropping required params), so a tool turn must emit the call directly and compactly.
         if (format == ChatFormat.Gemma4)
-            return (BuildGemma4MultiTurnPromptTokens(tok, messages, thinking && !hasTools, toolsJson: hasTools ? toolsJson : null, emptyThinking: ClosesThinking(model.GetMetadataString("tokenizer.chat_template"))),
+            return (BuildGemma4MultiTurnPromptTokens(tok, messages, thinking && !hasTools, toolsJson: hasTools ? toolsJson : null, emptyThinking: ClosesThinking(model.GetMetadataString("tokenizer.chat_template")), pictures: pictures),
                     Ids(tok, "<turn|>"));
         if (format == ChatFormat.Qwen4)   // its own first system turn and tool section: nothing below applies
             return (BuildQwen4PromptTokens(tok, messages, thinking, hasTools ? toolsJson : null, pictures: pictures), Ids(tok, "<|im_end|>"));
@@ -674,7 +674,7 @@ public static partial class ChatTemplates
     /// <summary>Extract gemma4 tool calls from generated text. Each is
     /// <c>&lt;|tool_call&gt;call:NAME{key:&lt;|"|&gt;val&lt;|"|&gt;,key:bare,…}&lt;tool_call|&gt;</c>; the args
     /// DSL is converted to a JSON object string so the result matches the ChatML path's shape.</summary>
-    internal static void ParseGemma4ToolCalls(string text, List<ParsedToolCall> calls)
+    internal static void ParseGemma4ToolCalls(string text, List<ParsedToolCall> calls, bool wholeOnly = false)
     {
         const string open = "<|tool_call>call:";
         int i = 0;
@@ -686,17 +686,17 @@ public static partial class ChatTemplates
             int brace = text.IndexOf('{', ns);
             if (brace < 0) break;
             string name = text.Substring(ns, brace - ns).Trim();
-            var (json, next) = ParseGemmaObject(text, brace);
-            if (json != null && name.Length > 0) calls.Add(new ParsedToolCall(name, json));
+            var (json, next, whole) = ParseGemmaObject(text, brace);
+            if (json != null && name.Length > 0 && (whole || !wholeOnly)) calls.Add(new ParsedToolCall(name, json));
             i = next > s ? next : ns;
         }
     }
 
     /// <summary>Parse a gemma DSL object starting at <c>text[pos]=='{'</c> into a JSON object string.
-    /// Returns the JSON and the index just past the matching <c>}</c>.</summary>
-    private static (string?, int) ParseGemmaObject(string t, int pos, int depth = 0)
+    /// Returns the JSON, the index just past the matching <c>}</c>, and whether there is one.</summary>
+    private static (string?, int, bool) ParseGemmaObject(string t, int pos, int depth = 0)
     {
-        if (pos >= t.Length || t[pos] != '{') return (null, pos);
+        if (pos >= t.Length || t[pos] != '{') return (null, pos, false);
         var sb = new System.Text.StringBuilder("{");
         int i = pos + 1;
         bool first = true;
@@ -715,9 +715,9 @@ public static partial class ChatTemplates
             first = false;
             sb.Append(MLJson.Serialize<string>(key)).Append(':').Append(vjson);
         }
-        if (i < t.Length && t[i] == '}') i++;
+        bool whole = i < t.Length && t[i] == '}'; if (whole) i++;
         sb.Append('}');
-        return (sb.ToString(), i);
+        return (sb.ToString(), i, whole);
     }
 
     /// <summary>Parse a single gemma DSL value (object / array / <c>&lt;|"|&gt;</c>-quoted string / bare
@@ -726,7 +726,7 @@ public static partial class ChatTemplates
     {
         if (depth > MostGemmaDepth) return ("null", t.Length);       // no arguments anybody asked for; each level costs a call, and a full stack ends the process
         while (i < t.Length && char.IsWhiteSpace(t[i])) i++;
-        if (i < t.Length && t[i] == '{') { var (o, n) = ParseGemmaObject(t, i, depth); return (o ?? "{}", n); }
+        if (i < t.Length && t[i] == '{') { var (o, n, _) = ParseGemmaObject(t, i, depth); return (o ?? "{}", n); }
         if (i < t.Length && t[i] == '[')
         {
             var sb = new System.Text.StringBuilder("[");

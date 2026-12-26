@@ -172,13 +172,16 @@ public abstract partial class MLTestBase
     {
         bool cpu = accelerator.AcceleratorType == AcceleratorType.CPU, browser = accelerator.AcceleratorType is AcceleratorType.WebGPU or AcceleratorType.WebGL or AcceleratorType.Wasm;
         // 8 experts of 512 hidden values = the most threads a group of the second launch gets (Q6_K). The CPU backend emulates every thread of a group: smaller there.
-        int nEmbd = cpu || browser ? 512 : 1024, nFf = cpu ? 256 : 512, nExpert = cpu ? 5 : 10, topK = cpu ? 3 : 8, tokens = cpu ? 2 : 3;
+        int fullEmbd = cpu || browser ? 512 : 1024, fullFf = cpu ? 256 : 512, nExpert = cpu ? 5 : 10, topK = cpu ? 3 : 8, tokens = cpu ? 2 : 3;
         bool oneLaunch = accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm);
         var report = new List<string>();
         foreach (var (gateUpType, downType, silu) in new[] { (GGMLType.Q4_K, GGMLType.Q6_K, true), (GGMLType.Q5_K, GGMLType.Q5_K, true), (GGMLType.Q6_K, GGMLType.Q4_K, false),
             (GGMLType.IQ3_XXS, GGMLType.IQ3_S, true), (GGMLType.IQ3_S, GGMLType.IQ4_XS, true), (GGMLType.IQ4_XS, GGMLType.IQ3_XXS, false),
-            (GGMLType.Q2_K, GGMLType.Q3_K, true), (GGMLType.IQ2_XXS, GGMLType.IQ2_XS, true), (GGMLType.IQ2_S, GGMLType.IQ1_S, false), (GGMLType.IQ1_M, GGMLType.Q3_K, true), (GGMLType.PTQ1_0, GGMLType.TQ2_0, true), (GGMLType.NVFP4, GGMLType.Q1_0, false) })
+            (GGMLType.Q2_K, GGMLType.Q3_K, true), (GGMLType.IQ2_XXS, GGMLType.IQ2_XS, true), (GGMLType.IQ2_S, GGMLType.IQ1_S, false), (GGMLType.IQ1_M, GGMLType.Q3_K, true), (GGMLType.PTQ1_0, GGMLType.TQ2_0, true), (GGMLType.NVFP4, GGMLType.Q1_0, false),
+            (GGMLType.IQ4_NL, GGMLType.Q5_0, true), (GGMLType.MXFP4, GGMLType.Q4_0, false), (GGMLType.Q8_0, GGMLType.IQ4_NL, true), (GGMLType.Q4_1, GGMLType.MXFP4, true) })
         {
+            // blocks of 32 weights allow widths no K-quant has: 13 (29) and 7 (15) blocks
+            bool narrow = BlockElems(gateUpType) == 32; int nEmbd = fullEmbd - (narrow ? 96 : 0), nFf = fullFf - (narrow ? 32 : 0);
             const float alpha = 1.702f, limit = 7.0f, wScale = 1.25f;
             var rng = new Random(900 + (int)gateUpType);
             string[] names = { "x", "gate_inp", "", "gate_exps", "", "up_exps", "", "down_exps", "" };

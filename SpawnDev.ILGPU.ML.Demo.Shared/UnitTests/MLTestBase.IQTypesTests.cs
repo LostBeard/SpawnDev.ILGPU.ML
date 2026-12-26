@@ -55,14 +55,22 @@ public abstract partial class MLTestBase
     /// <summary>The same for the last six types.</summary>
     [TestMethod(Timeout = 600000)]
     public Task FusedDequantMatMul_IQTypes_EveryRoute_MatchesReference_3() => QuadProducts(QuadTypes[11..]);
-    private Task QuadProducts(GGMLType[] types) => RunTest(async accelerator =>
+    /// <summary>The types in blocks of 32 weights on the same kernels (<see cref="FusedDequantMatMul.PartsOf32"/>; their experts always take them). With 17 bytes a block (MXFP4) rows and blocks begin at any byte of a word.</summary>
+    [TestMethod(Timeout = 600000)]
+    public async Task FusedDequantMatMul_BlocksOf32_InParts_MatchReference()
     {
+        var was = FusedDequantMatMul.PartsOf32; FusedDequantMatMul.PartsOf32 = true;
+        try { await QuadProducts(new[] { GGMLType.Q4_0, GGMLType.Q4_1, GGMLType.Q5_0, GGMLType.IQ4_NL, GGMLType.MXFP4 }, parts: true); } finally { FusedDequantMatMul.PartsOf32 = was; }
+    }
+    private Task QuadProducts(GGMLType[] types, bool parts = false) => RunTest(async accelerator =>
+    {
+        if (parts && accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm) throw new UnsupportedTestException("no groups here: these types have other kernels");
         bool cpu = accelerator.AcceleratorType == AcceleratorType.CPU, shared = accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm);
         var was = FusedDequantMatMul.IQTableShared; double worst = 0; int runs = 0; const int Tail = 8, Offset = 768;
         try
         {
             foreach (var type in types)
-                foreach (var (K, N) in cpu ? new[] { (768, 20), (256, 7) } : new[] { (768, 68), (2048, 12), (256, 7) })
+                foreach (var (K, N) in parts ? new[] { (416, cpu ? 20 : 68), (32, 12) } : cpu ? new[] { (768, 20), (256, 7) } : new[] { (768, 68), (2048, 12), (256, 7) })
                 {
                     var rng = new Random(4100 + (int)type + K); int rowBytes = RowBytes(type, K); var matrix = MakeBlocks(type, N * K, rng);
                     var around = new byte[Offset + (matrix.Length + 3) / 4 * 4 + 256]; rng.NextBytes(around); matrix.CopyTo(around, Offset);
@@ -70,7 +78,7 @@ public abstract partial class MLTestBase
                     foreach (int M in cpu ? new[] { 1, 9 } : new[] { 1, 5, 70 })
                     {
                         // the inputs once at a multiple of 16 bytes and once not: the few-rows kernel reads them four at a time
-                        foreach (int shift in M == 5 ? new[] { 0, 1 } : new[] { 0 })
+                        foreach (int shift in M == 5 && !parts ? new[] { 0, 1 } : new[] { 0 })
                         {
                             const int Before = 64; var input = RandomFloats(M * K, seed: 4200 + M); using var inputBuf = accelerator.Allocate1D(new float[Before].Concat(new float[shift]).Concat(input).Concat(new float[4]).ToArray());
                             var want = new double[M * N]; var scale = new double[M * N];

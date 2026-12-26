@@ -829,7 +829,7 @@ public partial class FusedDequantMatMul : IDisposable
             throw new ArgumentException(
                 $"K={K} is not a multiple of the {type} block size {blockElems} — not a valid " +
                 "GGUF quantized tensor row.");
-        if (IsIQ(type)) { IqForward(input, weightQuant, output, M, K, N, type); return; }
+        if (IsIQ(type) || RowsInParts(input, M, N, type)) { IqForward(input, weightQuant, output, M, K, N, type); return; }
 
         if (!_paramsBufs.TryGetValue((M, K, N), out var paramsBuf))
         {
@@ -1232,6 +1232,7 @@ public partial class FusedDequantMatMul : IDisposable
 
         // From 64 rows on, Q4_K and Q6_K have the kernels below. Fewer of them went to a kernel that decodes byte by byte, once for every eight rows, until 2026-12-25: twice as slow as this one or slower on a GeForce 940MX.
         bool tuned = M >= RB_TILE && EnableMultiRowGemm && !gpuBrowser && _accelerator.AcceleratorType != AcceleratorType.WebGPU && (type == GGMLType.Q4_K || type == GGMLType.Q6_K);
+        if (InParts(type) && M > RowsMax) { IqForward(input, weightQuant, output, M, K, N, type); return; }
         if (tuned && FewRows && !ForceTiledGemm && !ForceGenericRows && _accelerator.MaxGroupSize.X >= RB_BLOCK * RB_BLOCK)
         {
             // Whole tiles, and a few rows more: a tile takes as long for one row as for all of its rows, so these go the way of a short prompt
@@ -2833,9 +2834,11 @@ public partial class FusedDequantMatMul : IDisposable
         }
         if (M < 1 || M > RowsMax) throw new ArgumentOutOfRangeException(nameof(M), $"1..{RowsMax}");
         if (!Accepts(type)) throw new NotSupportedException($"ForwardRows: {type}");
-        if (IsIQ(type)) { Forward(input, weightQuant, output, M, K, N, type); return; }
+        if (IsIQ(type) || RowsInParts(input, M, N, type)) { Forward(input, weightQuant, output, M, K, N, type); return; }
         if (_accelerator.AcceleratorType == AcceleratorType.WebGL) { Forward(input, weightQuant, output, M, K, N, type); return; }
-        if (M == 1 ? TryShapedRow(input, weightQuant, output, K, N, type) : TryShapedRows(input, weightQuant, output, M, K, N, type)) return;
+        // int8 activations (Int8ActGemv) are asked for by name and written by the producers before: one row of Q4_K then runs on its own kernel below
+        bool int8 = M == 1 && type == GGMLType.Q4_K && Int8ActGemv && Q4KVec && K % 256 == 0 && (Q4KVecShuffle ?? _accelerator.AcceleratorType == AcceleratorType.Cuda) && CanShuffle32 && CudaCaps.Dp4a(_accelerator);
+        if (!int8 && TakesShaped(type, M, K, N) && (M == 1 ? TryShapedRow(input, weightQuant, output, K, N, type) : TryShapedRows(input, weightQuant, output, M, K, N, type))) return;
         int code = TypeCode(type);
         if (!_rowsParams.TryGetValue((M, K, N, code), out var pb)) { pb = _accelerator.Allocate1D(new[] { M, K, N, code }); _rowsParams[(M, K, N, code)] = pb; }
         var kernel = ForceGenericRows ? null : type switch

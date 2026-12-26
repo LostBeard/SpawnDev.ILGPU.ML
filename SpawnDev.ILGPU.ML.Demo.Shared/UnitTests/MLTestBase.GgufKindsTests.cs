@@ -24,7 +24,7 @@ public abstract partial class MLTestBase
     }
 
     /// <summary>The bytes of a model of the fixture, in the file format. <paramref name="written"/> writes its tensors in another way.</summary>
-    private static byte[] KindModel(JsonElement model, Func<List<(string Name, long[] Ne, GGMLType Type, byte[] Data)>, List<(string, long[], GGMLType, byte[])>>? written = null)
+    private static byte[] KindModel(JsonElement model, Func<List<(string Name, long[] Ne, GGMLType Type, byte[] Data)>, List<(string, long[], GGMLType, byte[])>>? written = null, params (string, object)[] more)
     {
         string kind = model.GetProperty("kind").GetString()!; int number = model.GetProperty("case").GetInt32(), place = 0; var tensors = new List<(string Name, long[] Ne, GGMLType Type, byte[] Data)>();
         foreach (var t in model.GetProperty("tensors").EnumerateArray())
@@ -34,8 +34,8 @@ public abstract partial class MLTestBase
         }
         var keys = new List<(string, object)> { ("general.architecture", kind), ("general.name", model.GetProperty("name").GetString()!) };
         foreach (var k in model.GetProperty("meta").EnumerateObject())
-            keys.Add((k.Name, k.Value.ValueKind switch { JsonValueKind.String => k.Value.GetString()!, JsonValueKind.True => true, JsonValueKind.False => false, JsonValueKind.Array => k.Value[0].ValueKind == JsonValueKind.Number ? Ints(k.Value) : k.Value.EnumerateArray().Select(x => x.GetBoolean()).ToArray(), _ => k.Value.GetRawText().AsSpan().IndexOfAny('.', 'e', 'E') >= 0 ? k.Value.GetSingle() : k.Value.GetUInt32() }));
-        return SerializeGGUF(written?.Invoke(tensors) ?? tensors, keys.ToArray());
+            keys.Add((k.Name, k.Value.ValueKind switch { JsonValueKind.String => k.Value.GetString()!, JsonValueKind.True => true, JsonValueKind.False => false, JsonValueKind.Array => k.Value[0].ValueKind == JsonValueKind.Number ? (k.Value.EnumerateArray().Any(v => !v.TryGetInt32(out _)) ? (object)k.Value.EnumerateArray().Select(v => v.GetSingle()).ToArray() : Ints(k.Value)) : k.Value[0].ValueKind == JsonValueKind.String ? k.Value.EnumerateArray().Select(x => x.GetString()!).ToArray() : k.Value.EnumerateArray().Select(x => x.GetBoolean()).ToArray(), _ => k.Value.GetRawText().AsSpan().IndexOfAny('.', 'e', 'E') >= 0 ? k.Value.GetSingle() : k.Value.GetUInt32() }));
+        keys.RemoveAll(k => more.Any(m => m.Item1 == k.Item1)); return SerializeGGUF(written?.Invoke(tensors) ?? tensors, keys.Concat(more).ToArray());
     }
 
     /// <summary>The largest difference between llama.cpp's log-probabilities and the ones of these logits.</summary>
@@ -51,13 +51,13 @@ public abstract partial class MLTestBase
     {
         byte[] file = KindModel(model); var header = GGUFParser.Parse(file); var found = new List<string>(); int vocab = (int)header.VocabSize;
         var support = GgufSupport.Of(header); if (support.Missing.FirstOrDefault(m => !m.Contains("vocabulary") && !m.Contains("chat")) is { } missing) return missing;
-        using var session = InferenceSession.CreateFromGGUF(accelerator, file); var (heads, dims) = GGUFGraphBuilder.GetKvCacheGeometry(header); using var ids = accelerator.Allocate1D<float>(64);
+        using var session = InferenceSession.CreateFromGGUF(accelerator, file); using var ids = accelerator.Allocate1D<float>(64);
         async Task<float[]> Last(IReadOnlyDictionary<string, Tensor> o) { var l = o["logits"]; return await l.Data.SubView(l.ElementCount - vocab, vocab).CopyToHostAsync(); }
         Dictionary<string, Tensor> Input(int[] tokens) { var view = ids.View.SubView(0, tokens.Length); view.CopyFromCPU(tokens.Select(t => (float)t).ToArray()); return new() { ["input_ids"] = new Tensor(view, new[] { 1, tokens.Length }, "input_ids") }; }
         foreach (var run in model.GetProperty("runs").EnumerateArray())
         {
             var prompt = Ints(run.GetProperty("prompt")); var steps = run.GetProperty("steps").EnumerateArray().ToArray(); var next = steps.Select(s => s.GetProperty("token").GetInt32()).ToArray(); var off = new List<double>();
-            using (var kv = new GGUFDecodeKVCache(accelerator, heads, dims, maxSeqLen: 256, precision: KVCachePrecision.F32))
+            using (var kv = GGUFDecodeKVCache.ForModel(accelerator, header, 256, KVCachePrecision.F32))
             {
                 session.EnableGGUFDecode(kv);
                 try { for (int s = 0; s < steps.Length; s++) off.Add(KindDistance(await Last(await session.RunDecodeStepAsync(Input(s == 0 ? prompt : new[] { next[s - 1] }))), steps[s].GetProperty("logprobs"))); }
@@ -86,40 +86,88 @@ public abstract partial class MLTestBase
             foreach (var model in models)
             {
                 string name = model.GetProperty("name").GetString()!; string? differs; var seen = new List<double>();
-                if (accelerator.AcceleratorType == AcceleratorType.WebGL && model.GetProperty("tensors").EnumerateArray().Any(t => t[0].GetString()!.Contains(".ssm_"))) { Console.WriteLine($"[Kinds] {name}: not on WebGL, a delta net needs several stores a thread"); continue; }
+                if (accelerator.AcceleratorType == AcceleratorType.WebGL && model.GetProperty("tensors").EnumerateArray().Any(t => new[] { ".ssm_alpha", ".ssm_ba.", ".ssm_f_a." }.Any(t[0].GetString()!.Contains))) { Console.WriteLine($"[Kinds] {name}: not on WebGL, a delta net needs several stores a thread"); continue; }
                 var truncate = GGUFGraphBuilder.YarnTruncate; if (GGUFGraphBuilder.IsGptOss(model.GetProperty("kind").GetString()!)) GGUFGraphBuilder.YarnTruncate = true;        // llama.cpp rounds the range of its YaRN, OpenAI's own code does not, and nor do we
                 try { differs = await KindDiffers(accelerator, model, tolerance(name), seen); } catch (Exception e) when (e is not UnsupportedTestException) { differs = $"{e.GetType().Name}: {e.Message}"; }
                 finally { GGUFGraphBuilder.YarnTruncate = truncate; }
                 if (differs != null) { wrong.Add($"{name}: {(differs.Length > 150 ? differs[..150] : differs)}"); Console.WriteLine($"[Kinds] WRONG {name}: {differs}"); } else Console.WriteLine($"[Kinds] same {name} ({seen.Max():G2})");
             }
-            if (models.Length < 5) throw new Exception($"only {models.Length} models"); report = $"{models.Length} models";
-            if (wrong.Count > 0) throw new Exception($"{wrong.Count} of {models.Length}: {string.Join("; ", wrong)}");
+            report = $"{models.Length} models"; if (wrong.Count > 0) throw new Exception($"{wrong.Count} of {models.Length}: {string.Join("; ", wrong)}");
+            if (models.Length < 3) throw new Exception($"only {models.Length} models");
         });
         return report;
     }
+
+    /// <summary>A file whose numbers do not fit each other or its tensors is refused with a word on what is wrong, before anything is computed: groups of experts, delta nets by channel and latent attention.</summary>
+    [TestMethod(Timeout = 60000)]
+    public async Task GgufKinds_NumbersThatDoNotFit_AreRefused() => await RunPureTest(async () =>
+    {
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); int seen = 0;
+        var cases = JsonDocument.Parse(await http.GetStringAsync("test-models/gguf-kinds.json")).RootElement.GetProperty("cases").EnumerateArray().ToDictionary(m => m.GetProperty("name").GetString()!);
+        Task Build(string name, params (string, object)[] more) { byte[] file = KindModel(cases[name], null, more); ModelNeeds.GraphOf(GGUFParser.Parse(file), file.Length); return Task.CompletedTask; }
+        foreach (string whole in new[] { "bailingmoe3", "kimi-linear", "hy_v3", "hy_v3, softmax, groups", "gemma3n" }) await Build(whole);
+        async Task No<T>(string name, string says, string key, object value) where T : Exception { await Refuses<T>($"{name} with {key} = {value}", () => Build(name, ($"{cases[name].GetProperty("kind").GetString()}.{key}", value)), says); seen++; }
+        foreach (int groups in new[] { 5, 24, 7000 }) await No<InvalidDataException>("bailingmoe3", "groups", "expert_group_count", groups);       // 12 experts, 3 of them chosen
+        foreach (int best in new[] { 0, 5, -1 }) await No<InvalidDataException>("bailingmoe3", "groups", "expert_group_used_count", best);
+        await No<InvalidDataException>("hy_v3", "groups", "expert_group_count", 2);        // the best 0 groups
+        foreach (int channels in new[] { 0, -16, 1 << 20, 15 }) await No<InvalidDataException>("kimi-linear", channels == 15 ? "is [" : "kda.head_dim", "kda.head_dim", channels);
+        foreach (int taps in new[] { 0, 65, 5 }) await No<InvalidDataException>("kimi-linear", taps == 5 ? "ssm_conv1d_q.weight" : "ssm.conv_kernel", "ssm.conv_kernel", taps);
+        foreach (float least in new[] { 0f, 5f, float.NaN, float.NegativeInfinity }) await No<NotSupportedException>("bailingmoe3", "kda.gate_lower_bound", "kda.gate_lower_bound", least);
+        await No<NotSupportedException>("bailingmoe3", "kda.safe_gate", "kda.safe_gate", false);
+        foreach (int streams in new[] { 0, 1, 65, 5 }) await No<InvalidDataException>("gemma3n", streams == 5 ? "is [" : "altup.num_inputs", "altup.num_inputs", (uint)streams);
+        await No<NotSupportedException>("gemma3n", "altup.active_idx", "altup.active_idx", 1u);
+        foreach (int wide in new[] { 0, -256 }) await No<InvalidDataException>("gemma3n", "embedding_length_per_layer_input", "embedding_length_per_layer_input", wide);
+        await No<InvalidDataException>("gemma3n", "no number for block 21", "activation_sparsity_scale", Enumerable.Repeat(1f, 21).ToArray());
+        await No<InvalidDataException>("gemma3n", "for block 0", "activation_sparsity_scale", Enumerable.Repeat(float.NaN, 22).ToArray());
+        if (seen != 28) throw new Exception($"{seen} files were tried");
+        // Gemma 3n: the file says which blocks cut their gate, the first ten do where it does not
+        int Cut(params (string, object)[] more) { byte[] file = KindModel(cases["gemma3n"], null, more); return ModelNeeds.GraphOf(GGUFParser.Parse(file), file.Length).Nodes.Count(n => n.OpType == "Relu"); }
+        int Of(int blocks) => Cut(("gemma3n.activation_sparsity_scale", Enumerable.Range(0, 22).Select(l => l < blocks ? 1.6f : float.NegativeInfinity).ToArray()));
+        if (Cut() != 10 || Of(0) != 0 || Of(3) != 3 || Of(22) != 22) throw new Exception($"gates cut: {Cut()} without the key, {Of(0)} of 0, {Of(3)} of 3, {Of(22)} of 22");
+    });
 
     /// <summary>
     /// Small models of all kinds with random weights give the log-probabilities of llama.cpp, for prompts shorter and longer than their attention windows and for each token after them: every rule of a kind (its norms, scales, windows, rotary
     /// settings, experts) changes these numbers.
     /// </summary>
     [TestMethod(Timeout = 300000)]
-    public async Task GgufKinds_MatchLlamaCpp_1() => await KindsMatch(0, 10);
+    public async Task GgufKinds_MatchLlamaCpp_1() => await KindsMatch(0, 20);
     [TestMethod(Timeout = 300000)]
-    public async Task GgufKinds_MatchLlamaCpp_2() => await KindsMatch(1, 10);
+    public async Task GgufKinds_MatchLlamaCpp_2() => await KindsMatch(1, 20);
     [TestMethod(Timeout = 300000)]
-    public async Task GgufKinds_MatchLlamaCpp_3() => await KindsMatch(2, 10);
+    public async Task GgufKinds_MatchLlamaCpp_3() => await KindsMatch(2, 20);
     [TestMethod(Timeout = 300000)]
-    public async Task GgufKinds_MatchLlamaCpp_4() => await KindsMatch(3, 10);
+    public async Task GgufKinds_MatchLlamaCpp_4() => await KindsMatch(3, 20);
     [TestMethod(Timeout = 300000)]
-    public async Task GgufKinds_MatchLlamaCpp_5() => await KindsMatch(4, 10);
+    public async Task GgufKinds_MatchLlamaCpp_5() => await KindsMatch(4, 20);
     [TestMethod(Timeout = 300000)]
-    public async Task GgufKinds_MatchLlamaCpp_6() => await KindsMatch(5, 10);
+    public async Task GgufKinds_MatchLlamaCpp_6() => await KindsMatch(5, 20);
     [TestMethod(Timeout = 300000)]
-    public async Task GgufKinds_MatchLlamaCpp_7() => await KindsMatch(6, 10);
+    public async Task GgufKinds_MatchLlamaCpp_7() => await KindsMatch(6, 20);
     [TestMethod(Timeout = 300000)]
-    public async Task GgufKinds_MatchLlamaCpp_8() => await KindsMatch(7, 10);
+    public async Task GgufKinds_MatchLlamaCpp_8() => await KindsMatch(7, 20);
     [TestMethod(Timeout = 300000)]
-    public async Task GgufKinds_MatchLlamaCpp_9() => await KindsMatch(8, 10);
+    public async Task GgufKinds_MatchLlamaCpp_9() => await KindsMatch(8, 20);
     [TestMethod(Timeout = 300000)]
-    public async Task GgufKinds_MatchLlamaCpp_10() => await KindsMatch(9, 10);
+    public async Task GgufKinds_MatchLlamaCpp_10() => await KindsMatch(9, 20);
+    [TestMethod(Timeout = 300000)]
+    public async Task GgufKinds_MatchLlamaCpp_11() => await KindsMatch(10, 20);
+    [TestMethod(Timeout = 300000)]
+    public async Task GgufKinds_MatchLlamaCpp_12() => await KindsMatch(11, 20);
+    [TestMethod(Timeout = 300000)]
+    public async Task GgufKinds_MatchLlamaCpp_13() => await KindsMatch(12, 20);
+    [TestMethod(Timeout = 300000)]
+    public async Task GgufKinds_MatchLlamaCpp_14() => await KindsMatch(13, 20);
+    [TestMethod(Timeout = 300000)]
+    public async Task GgufKinds_MatchLlamaCpp_15() => await KindsMatch(14, 20);
+    [TestMethod(Timeout = 300000)]
+    public async Task GgufKinds_MatchLlamaCpp_16() => await KindsMatch(15, 20);
+    [TestMethod(Timeout = 300000)]
+    public async Task GgufKinds_MatchLlamaCpp_17() => await KindsMatch(16, 20);
+    [TestMethod(Timeout = 300000)]
+    public async Task GgufKinds_MatchLlamaCpp_18() => await KindsMatch(17, 20);
+    [TestMethod(Timeout = 300000)]
+    public async Task GgufKinds_MatchLlamaCpp_19() => await KindsMatch(18, 20);
+    [TestMethod(Timeout = 300000)]
+    public async Task GgufKinds_MatchLlamaCpp_20() => await KindsMatch(19, 20);
 }

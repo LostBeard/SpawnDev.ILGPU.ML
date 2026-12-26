@@ -289,13 +289,15 @@ public partial class FusedDequantMatMul
 
     // ---- 4 and 5 bits ----
 
+    // twice the 4-bit float in the lowest bits: a sign and 0, 1, 2, 3, 4, 6, 8, 12; and four of them, one in the low half of each byte, times x
+    private static int SmallFloat(int four) { int size = (int)((0xC8643210u >> (4 * (four & 7))) & 15); return (four & 8) != 0 ? -size : size; }
+    private static float DotSmall(int c, F4 x) => x.A * SmallFloat(c) + x.B * SmallFloat(c >> 8) + x.C * SmallFloat(c >> 16) + x.D * SmallFloat(c >> 24);
+
     // [4 bytes: a scale for each 16 weights, 4 bits of exponent and 3 behind the point][32 bytes: 4 bits a weight, a sign and 0, 1, 2, 3, 4, 6, 8, 12]: 36 bytes for 64 weights, whole words. The low halves of 8 bytes are weights 0..7
     internal struct Nvfp4 : IIQ
     {
         public static int RowBytes(int K) => (K >> 6) * 36;
         public static int Entries() => 0;
-        private static int Value(int four) { int size = (int)((0xC8643210u >> (4 * (four & 7))) & 15); return (four & 8) != 0 ? -size : size; }
-        private static float DotOf(int c, F4 x) => x.A * Value(c) + x.B * Value(c >> 8) + x.C * Value(c >> 16) + x.D * Value(c >> 24);
         // half the scale's number: ggml counts the eight values above in halves
         private static float Scale(int s)
         {
@@ -305,12 +307,12 @@ public partial class FusedDequantMatMul
         public static float Part(IV w, IV t, int row, int u, F4 x0, F4 x1, F4 x2, F4 x3, F4 x4, F4 x5, F4 x6, F4 x7)
         {
             int i = (row + (u >> 1) * 36) >> 2, s = w[i] >> (16 * (u & 1)), at = i + 1 + 4 * (u & 1), a = w[at], b = w[at + 1], c = w[at + 2], d = w[at + 3];
-            return Scale(s & 255) * (DotOf(a, x0) + DotOf(b, x1) + DotOf(a >> 4, x2) + DotOf(b >> 4, x3)) + Scale((s >> 8) & 255) * (DotOf(c, x4) + DotOf(d, x5) + DotOf(c >> 4, x6) + DotOf(d >> 4, x7));
+            return Scale(s & 255) * (DotSmall(a, x0) + DotSmall(b, x1) + DotSmall(a >> 4, x2) + DotSmall(b >> 4, x3)) + Scale((s >> 8) & 255) * (DotSmall(c, x4) + DotSmall(d, x5) + DotSmall(c >> 4, x6) + DotSmall(d >> 4, x7));
         }
         public static F4 Quad(IV w, IV t, int row, int q)
         {
             int i = (row + (q >> 4) * 36) >> 2, sixteen = (q >> 2) & 3, c = w[i + 1 + 2 * sixteen + (q & 1)] >> (4 * ((q >> 1) & 1)); float scale = Scale((w[i] >> (8 * sixteen)) & 255);
-            return new() { A = scale * Value(c), B = scale * Value(c >> 8), C = scale * Value(c >> 16), D = scale * Value(c >> 24) };
+            return new() { A = scale * SmallFloat(c), B = scale * SmallFloat(c >> 8), C = scale * SmallFloat(c >> 16), D = scale * SmallFloat(c >> 24) };
         }
     }
 

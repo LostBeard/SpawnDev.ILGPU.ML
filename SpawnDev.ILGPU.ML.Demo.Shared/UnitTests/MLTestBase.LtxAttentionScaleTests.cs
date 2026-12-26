@@ -18,6 +18,14 @@ public abstract partial class MLTestBase
     }
     private static void LtxAttnFillImpl(Index1D i, FV o, uint seed) => o[i] = LtxAttnHash(i, seed);
 
+    // first[p] = the first of the elements p, p + threads, .. whose bits differ, int.MaxValue when none does
+    private static void LtxFirstDifferenceImpl(Index1D p, FV a, FV b, ArrayView1D<int, Stride1D.Dense> first, int count, int threads)
+    {
+        int at = int.MaxValue;
+        for (int i = p; i < count; i += threads) if (Interop.FloatAsInt(a[i]) != Interop.FloatAsInt(b[i]) && i < at) at = i;
+        first[p] = at;
+    }
+
     /// <summary>
     /// LTX-Video 2B's DiT self-attention at production size (12-13, TJ's 1024x768 x 257 upscale clip: whole latent frames came out as a constant grid in bands that line
     /// up with the portable kernel's 768-query dispatch chunks): <see cref="DiTKernels.Attention"/> on the packed qkv [N, 3 x 2048] the DiT passes (32 heads of 64, self,
@@ -153,7 +161,9 @@ public abstract partial class MLTestBase
         var dk = new DiTKernels(accelerator);
         var fill = accelerator.LoadAutoGroupedStreamKernel<Index1D, FV, uint>(LtxAttnFillImpl);
         var fillW = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<uint, Stride1D.Dense>, uint, float>(LtxBf16FillImpl);
-        const int M = 10395;
+        var firstDifference = accelerator.LoadAutoGroupedStreamKernel<Index1D, FV, FV, ArrayView1D<int, Stride1D.Dense>, int, int>(LtxFirstDifferenceImpl);
+        const int M = 10395, Threads = 1 << 16;
+        using var differs = accelerator.Allocate1D<int>(Threads);
         // CUDA with tensor cores and PreciseActivations off (the default) packs the activations to bf16 (DiTKernels.Linear's MMA path): ~2^-9 relative per input,
         // the same allowance the flash-attention test gives that path; every other backend computes in fp32
         bool bf16Acts = accelerator.AcceleratorType == AcceleratorType.Cuda && DiTKernels.EnableTensorCores && !dk.PreciseActivations && SpawnDev.ILGPU.ML.Kernels.CudaCaps.TensorCores(accelerator);
@@ -189,11 +199,15 @@ public abstract partial class MLTestBase
             var check = new SortedSet<int> { 0, M - 1 };
             foreach (int e in edges) { check.Add(e - 1); check.Add(e); }
             for (int r = 321; r < M; r += 997) check.Add(r);
-            // bitwise: chunked == one call, every row
-            var a = await o.View.CopyToHostAsync(); var a1 = await o1.View.CopyToHostAsync();
-            for (long e = 0; e < a.Length; e++)
-                if (BitConverter.SingleToInt32Bits(a[e]) != BitConverter.SingleToInt32Bits(a1[e]))
-                    throw new Exception($"{name}: chunked differs from one call first at row {e / N} col {e % N} (chunk edges {string.Join(",", edges)}): {a[e]} vs {a1[e]} on {accelerator.AcceleratorType}");
+            // bitwise: chunked == one call, every row. On the device: two host copies of 340 MB each did not fit into a page's heap after the tests before this one
+            firstDifference(Threads, o.View, o1.View, differs.View, M * N, Threads);
+            await accelerator.SynchronizeAsync();
+            int first = (await differs.CopyToHostAsync<int>(0, Threads)).Min();
+            if (first != int.MaxValue)
+            {
+                float one = (await o.View.SubView(first, 1).CopyToHostAsync())[0], other = (await o1.View.SubView(first, 1).CopyToHostAsync())[0];
+                throw new Exception($"{name}: chunked differs from one call first at row {first / N} col {first % N} (chunk edges {string.Join(",", edges)}): {one} vs {other} on {accelerator.AcceleratorType}");
+            }
             // float64 reference on sampled rows, 96 columns each
             double maxRel = 0; int worst = -1; var bad = new SortedSet<int>();
             var cols = Enumerable.Range(0, 96).Select(j => (int)((long)j * 7919 % N)).ToArray();
@@ -201,12 +215,13 @@ public abstract partial class MLTestBase
             {
                 var xr = new double[K];
                 for (int k = 0; k < K; k++) xr[k] = LtxAttnHash(r * K + k, sx);
+                var a = await o.View.SubView((long)r * N, N).CopyToHostAsync();
                 foreach (int c in cols)
                 {
                     double acc = LtxBf16Value(c, sb, bScale);
                     for (int k = 0; k < K; k++) acc += xr[k] * LtxBf16Value(c * K + k, sw, wScale);
                     if (act == DiTKernels.Act.GeluTanh) acc = 0.5 * acc * (1 + Math.Tanh(Math.Sqrt(2 / Math.PI) * (acc + 0.044715 * acc * acc * acc)));
-                    double rel = Math.Abs(a[(long)r * N + c] - acc) / (1 + Math.Abs(acc));
+                    double rel = Math.Abs(a[c] - acc) / (1 + Math.Abs(acc));
                     if (!(rel <= tol)) bad.Add(r);
                     if (!(rel <= maxRel)) { maxRel = double.IsNaN(rel) ? double.PositiveInfinity : rel; worst = r; }
                 }

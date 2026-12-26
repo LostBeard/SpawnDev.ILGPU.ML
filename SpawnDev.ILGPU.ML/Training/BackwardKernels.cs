@@ -1243,7 +1243,7 @@ public sealed partial class BackwardKernels : IDisposable
     {
         int qPos = i + d.KvOffset;
         if (d.Causal == 1 && j > qPos) return false;
-        if (d.Window > 0 && qPos - j >= d.Window) return false;
+        if (d.Window > 0 && (qPos - j >= d.Window || j - qPos >= d.Window)) return false;     // without causality the window reaches as far to the other side
         return true;
     }
 

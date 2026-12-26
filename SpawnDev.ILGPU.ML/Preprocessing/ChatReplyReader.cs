@@ -270,7 +270,8 @@ public sealed class ChatReplyReader
             case Form.NamedText: return _name + text;
         }
         // the head of the message had the name
-        if (_call.Form == Form.Wrapped && ChatTemplates.TryAddToolCall(t, found)) return ""; if (t.Contains("invoke name=\"", StringComparison.Ordinal)) return Invokes(Between(t, "<atem:function_calls>", "</atem:function_calls>"), found);
+        if (_call.Form == Form.Wrapped && t.Length > 0) { int before = found.Count; string left = Json(t, closed, found); if (left.Length == 0 || found.Count > before) return left; }
+        if (t.Contains("invoke name=\"", StringComparison.Ordinal)) return Invokes(Between(t, "<atem:function_calls>", "</atem:function_calls>"), found);
         if (_name.Length == 0 || t.Length > 0 && !IsObject(t)) return _name + text; found.Add(new(_name, t.Length == 0 ? "{}" : t)); return "";
     }
 
@@ -278,11 +279,12 @@ public sealed class ChatReplyReader
     private static bool IsObject(string text) { try { using var d = JsonDocument.Parse(text); return d.RootElement.ValueKind == JsonValueKind.Object; } catch (JsonException) { return false; } }
     private static string? FirstObject(string text, int from) { text = text[from..]; foreach (var (at, length) in ChatTemplates.JsonObjects(text)) return at == 0 && IsObject(text[..length]) ? text[..length] : null; return null; }
 
-    // one object, a list of them, or several one after the other. Of a block without its end only what is whole counts; in one that has it, a brace the model forgot is closed
+    // one object, a list of them, or several one after the other. In a block that has its end a brace the model forgot is closed; without it only what is whole counts, or lacks nothing but its last braces
     private static string Json(string text, bool closed, List<ChatTemplates.ParsedToolCall> found)
     {
         if (closed && text.StartsWith('{') && ChatTemplates.TryAddToolCall(text, found)) return ""; var rest = new StringBuilder(); int at = 0, before = found.Count;
         foreach (var (start, length) in ChatTemplates.JsonObjects(text)) { rest.Append(text, at, start - at); at = start + length; string one = text.Substring(start, length); if (!ChatTemplates.TryAddToolCall(one, found)) rest.Append(one); }
+        if (ChatTemplates.TryAddOpenCall(text[at..], found) is { At: >= 0 } open) { rest.Append(text, at, open.At); at += open.At + open.Length; }
         string left = rest.Append(text, at, text.Length - at).ToString(); return left.All(c => char.IsWhiteSpace(c) || c is '[' or ']' or ',' or ';') ? "" : left;
     }
 
@@ -312,7 +314,7 @@ public sealed class ChatReplyReader
         found.Add(new(name, args.Append('}').ToString())); return "";
     }
 
-    private static string Gemma(string text, bool closed, List<ChatTemplates.ParsedToolCall> found) { int before = found.Count; if (closed || text.EndsWith('}')) ChatTemplates.ParseGemma4ToolCalls("<|tool_call>" + text, found); return found.Count > before ? "" : text; }
+    private static string Gemma(string text, bool closed, List<ChatTemplates.ParsedToolCall> found) { int before = found.Count; ChatTemplates.ParseGemma4ToolCalls("<|tool_call>" + text, found, wholeOnly: !closed); return found.Count > before ? "" : text; }
 
     // name[CALL_ID]id[ARGS]{...}; the list of objects of earlier models is read as JSON
     private static string Mistral(string text, List<ChatTemplates.ParsedToolCall> found)
@@ -368,13 +370,18 @@ public sealed class ChatReplyReader
         var rest = new StringBuilder(); int at = 0; var one = new List<ChatTemplates.ParsedToolCall>();
         foreach (var (start, length) in ChatTemplates.JsonObjects(text))
         {
-            one.Clear(); if (!ChatTemplates.TryAddToolCall(text.Substring(start, length), one) || _names != null && !_names.Contains(one[0].Name)) continue; _calls.AddRange(one); int from = start, to = start + length;
+            one.Clear(); if (ChatTemplates.TryAddToolCall(text.Substring(start, length), one)) Out(start, length);
+        }
+        one.Clear(); if (ChatTemplates.TryAddOpenCall(text[at..], one) is { At: >= 0 } open) Out(at + open.At, open.Length);
+        void Out(int start, int length)
+        {
+            if (_names != null && !_names.Contains(one[0].Name)) return; _calls.AddRange(one); int from = start, to = start + length;
             int fence = from; while (fence > at && char.IsWhiteSpace(text[fence - 1])) fence--; while (fence > at && char.IsAsciiLetter(text[fence - 1])) fence--; int end = to; while (end < text.Length && char.IsWhiteSpace(text[end])) end++;
             if (fence - at >= 3 && string.CompareOrdinal(text, fence - 3, "```", 0, 3) == 0 && string.CompareOrdinal(text, end, "```", 0, 3) == 0) { from = fence - 3; to = end + 3; }
             rest.Append(text, at, from - at); at = to;
         }
         if (_calls.Count > 0) { string left = rest.Append(text, at, text.Length - at).ToString(); return left.All(c => char.IsWhiteSpace(c) || c is '[' or ']' or ',') ? "" : left; }
-        if (ChatTemplates.TryParsePythonicCalls(ChatTemplates.StripCodeFences(text), one) && (_names == null || one.All(c => _names.Contains(c.Name)))) { _calls.AddRange(one); return ""; } return text;
+        one.Clear(); if (ChatTemplates.TryParsePythonicCalls(ChatTemplates.StripCodeFences(text), one) && (_names == null || one.All(c => _names.Contains(c.Name)))) { _calls.AddRange(one); return ""; } return text;
     }
 
     // the reply ended in the reasoning, right behind a call: the model forgot to close the reasoning

@@ -23,6 +23,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 {
     private readonly Accelerator _accelerator;
     private readonly OperatorRegistry _registry;
+    /// <summary>The operators this session runs with (tests: which way one of them took).</summary>
+    internal OperatorRegistry RegisteredOperators => _registry;
     /// <summary>The attention kernels of this session (tests read which of them served it).</summary>
     internal Kernels.FusedAttentionKernel FusedAttention => _registry.FusedAttention;
     private readonly GraphExecutor _executor;
@@ -2754,7 +2756,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         await ShaderCacheStore.ImportOnceAsync(accelerator);   // compiling loads kernels (the BatchNorm fold): the stored shaders first (started before the parse)
         onProgress?.Invoke("compile", 0);
         var registry = new OperatorRegistry(accelerator);
-        if (withPictures) registry.Pictures = new Kernels.ContextPictures(accelerator) { Sections = GGUF.GGUFGraphBuilder.RopeSections(ggufModel) is { } r ? (r[1], r[2]) : (0, 0) };
+        if (withPictures) registry.Pictures = new Kernels.ContextPictures(accelerator) { Sections = GGUF.GGUFGraphBuilder.RopeSections(ggufModel) is { } r ? (r[1], r[2]) : (0, 0), CountedAsText = GGUF.GGUFGraphBuilder.RopeSections(ggufModel) == null, SeeThemselves = GGUF.GGUFGraphBuilder.PicturesSeeThemselves(ggufModel) };
         // Qwen4: the PLE n-gram hash + row reads run on the host; the PLEEmbed node asks the registry for them.
         if (graph.Nodes.Any(n => n.OpType == "PLEEmbed")) registry.PleSource = GGUF.PleEmbedSource.TryCreate(ggufModel);
         // 12-15 (Lore, SpawnGen on a BrowserStack Mac): a session build that fails part-way disposes what it built. Abandoned, the weight buffers
@@ -2972,7 +2974,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         session.GgufModel = ggufModel;
         session._denseAttentionLimit = GGUF.GGUFGraphBuilder.DenseAttentionLimit(ggufModel);
         session.ReadPromptsInParts(ggufModel, graph, lastPositionLogits); GGUF.GgufSupport.Warn(ggufModel);
-        if (mtpGraph != null) session._mtp = new MtpBlock(mtpGraph, graph, cpuWeightsAll, ggufModel);
+        if (mtpGraph != null) { session._mtp = new MtpBlock(mtpGraph, graph, cpuWeightsAll, ggufModel); session._registry.FusedDequant.RowsAlike = true; }
         return session;
         }
         catch
@@ -3583,7 +3585,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         if (hasShortConv)
             (_convStateCache ??= new Kernels.ShortConvStateCache(_accelerator, _registry.ShortConv)).Reset();
         else { _convStateCache?.Dispose(); _convStateCache = null; }
-        bool hasRecurrent = _recompileGraph?.Nodes.Any(n => n.OpType is "GatedDeltaNet" or "PLEConv" or "BlockSelect") ?? false;
+        bool hasRecurrent = _recompileGraph?.Nodes.Any(n => n.OpType is "GatedDeltaNet" or "Mamba2" or "PLEConv" or "BlockSelect" or "CausalTaps") ?? false;
         if (hasRecurrent) { (_recurrentState ??= new Kernels.RecurrentStateCache(_accelerator)).Reset(); _recurrentState.MaxPositions = cache.MaxSeqLen; }
         else { _recurrentState?.Dispose(); _recurrentState = null; }
         _mtp?.Open(_accelerator, cache);
@@ -3659,23 +3661,23 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         if (_lastPositionLogits && StepLength(inputs) > (_parts == null ? PromptChunk : Math.Min(PromptChunk, PromptParts.Least)) && inputs.Count == 1 && inputs.TryGetValue("input_ids", out var ids))
         {
             // all parts but the last only leave their state behind: nobody reads their logits
-            int all = ids.Shape[^1], at = 0;
+            int all = ids.Shape[^1], at = 0, begin = DecodePastLen;
+            int Cut(int rows) => _registry.Pictures is { } seen ? Math.Min(all, seen.PartEnd(begin + at, begin + at + rows) - begin) - at : rows;
             await using var rowsAhead = all > (_parts?.Next(all, PromptChunk) ?? PromptChunk) ? await ReadRowsAheadAsync(ids) : null;
             Dictionary<string, Tensor> Part(int n) { var shape = (int[])ids.Shape.Clone(); shape[^1] = n; return new() { ["input_ids"] = new Tensor(ids.Data.SubView(at, n), shape, "input_ids") }; }
             if (Experts != null && Kernels.ExpertStore.PartsTogether > 1)
                 for (; ; )
                 {
-                    int here = Math.Min((all - at + PromptChunk - 1) / PromptChunk, Kernels.ExpertStore.PartsTogether); bool again = all - at > (long)here * PromptChunk;
-                    var parts = new Dictionary<string, Tensor>[here];
-                    for (int p = 0; p < here; p++) { parts[p] = Part(Math.Min(PromptChunk, all - at)); at += StepLength(parts[p]); }
-                    ct.ThrowIfCancellationRequested();
-                    var outputs = await RunPartsTogetherAsync(parts, again, ct);
+                    var parts = new List<Dictionary<string, Tensor>>();
+                    while (at < all && parts.Count < Kernels.ExpertStore.PartsTogether) { parts.Add(Part(Cut(Math.Min(PromptChunk, all - at)))); at += StepLength(parts[^1]); }
+                    bool again = at < all; ct.ThrowIfCancellationRequested();
+                    var outputs = await RunPartsTogetherAsync(parts.ToArray(), again, ct);
                     if (!again) return outputs;
                     if (!OutputsLiveUntilNextRun) ReturnOutputs(outputs);
                 }
             for (; ; )
             {
-                int rows = _parts?.Next(all - at, PromptChunk) ?? Math.Min(PromptChunk, all - at); long end = (long)DecodePastLen + rows; bool learns = _parts?.Learns(rows, end, PromptChunk) == true;
+                int rows = Cut(_parts?.Next(all - at, PromptChunk) ?? Math.Min(PromptChunk, all - at)); long end = (long)DecodePastLen + rows; bool learns = _parts?.Learns(rows, end, PromptChunk) == true;
                 PromptPace.TakeLongest(); _pacesPrompt = learns; Dictionary<string, Tensor> outputs; PromptPartBegins?.Invoke(at);
                 try { outputs = await RunDecodePartAsync(Part(rows), ct); } finally { _pacesPrompt = false; }
                 at += rows;

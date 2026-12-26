@@ -105,7 +105,7 @@ public static partial class ChatTemplates
     {
         using var d = ParseLenient(json); if (d == null) return false; var call = FunctionOf(d.RootElement); if (call.ValueKind != JsonValueKind.Object) return false;
         string? name = TextOf(call, "name") ?? TextOf(call, "function"); if (string.IsNullOrEmpty(name)) return false;
-        if (!(call.TryGetProperty("arguments", out var args) || call.TryGetProperty("parameters", out args) || call.TryGetProperty("args", out args))) { calls.Add(new(name, "{}")); return true; }
+        if (!HasArguments(call, out var args)) { calls.Add(new(name, "{}")); return true; }
         if (args.ValueKind == JsonValueKind.String)
         {
             string inside = args.GetString()!; if (string.IsNullOrWhiteSpace(inside)) { calls.Add(new(name, "{}")); return true; }
@@ -113,6 +113,31 @@ public static partial class ChatTemplates
         }
         if (args.ValueKind == JsonValueKind.Null || args.ValueKind == JsonValueKind.Array && args.GetArrayLength() == 0) { calls.Add(new(name, "{}")); return true; }
         if (args.ValueKind != JsonValueKind.Object) return false; calls.Add(new(name, Strict(args))); return true;
+    }
+
+    private static bool HasArguments(JsonElement call, out JsonElement args) => call.TryGetProperty("arguments", out args) || call.TryGetProperty("parameters", out args) || call.TryGetProperty("args", out args);
+
+    /// <summary>
+    /// The call at the end of a text that lacks its last braces, where nothing says that the model had finished it: small models forget them, and a reply that reached its limit of tokens looks alike. So it counts only when its arguments are whole:
+    /// then nothing that runs is missing. Where it begins and how long it is, or (-1, 0).
+    /// </summary>
+    internal static (int At, int Length) TryAddOpenCall(string text, List<ParsedToolCall> calls)
+    {
+        int start = OpenObject(text); if (start < 0) return (-1, 0); string open = text[start..].TrimEnd(); if (open.EndsWith("```", StringComparison.Ordinal)) open = open[..^3].TrimEnd();
+        string whole = CloseOpenJson(open); using var d = ParseLenient(whole); if (d == null) return (-1, 0); var call = FunctionOf(d.RootElement); if (call.ValueKind != JsonValueKind.Object || !HasArguments(call, out var args)) return (-1, 0);
+        string raw = args.GetRawText(); return whole.LastIndexOf(raw, StringComparison.Ordinal) + raw.Length <= open.Length && TryAddToolCall(whole, calls) ? (start, open.Length) : (-1, 0);
+    }
+
+    // where the object begins that the text leaves open, outside of any string; or -1
+    private static int OpenObject(string text)
+    {
+        int depth = 0, start = 0; bool inside = false, escaped = false;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i]; if (inside) { if (escaped) escaped = false; else if (c == '\\') escaped = true; else if (c == '"') inside = false; }
+            else if (c == '"') inside = depth > 0; else if (c == '{') { if (depth++ == 0) start = i; } else if (c == '}' && depth > 0) depth--;
+        }
+        return depth > 0 && !inside ? start : -1;
     }
 
     // as the model wrote it, unless it has something that only a lenient reader takes (a comma before a brace)

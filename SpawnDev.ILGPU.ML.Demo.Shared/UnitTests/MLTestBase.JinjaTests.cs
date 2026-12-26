@@ -69,6 +69,31 @@ public abstract partial class MLTestBase
         if (seen != 17) throw new Exception($"{seen} templates"); Console.WriteLine($"[Jinja] stopped: {string.Join(", ", took)}");
     });
 
+    /// <summary>The space that SentencePiece puts before a text: a file with prepend_scheme "first" (Nanbeige) wants it at the start of a prompt alone, the others before every piece between two tokens. By the file's own template, and by ChatML where it has none.</summary>
+    [TestMethod]
+    public async Task ChatPrompt_SpaceBeforeEveryPiece_OrTheFirstAlone() => await RunPureTest(async () =>
+    {
+        await Task.CompletedTask; var names = new List<string> { "<unk>", "<s>", "</s>", "<|im_start|>", "<|im_end|>", "\u2581" }; var kinds = new List<int> { 2, 3, 3, 3, 3, 1 };
+        for (char c = '\n'; c <= '~'; c = c == '\n' ? '!' : (char)(c + 1)) { names.Add(c.ToString()); kinds.Add(1); }
+        string Written(string? template, bool first, bool begins)
+        {
+            var more = new List<(string, object)> { ("tokenizer.ggml.add_space_prefix", true), ("tokenizer.ggml.bos_token_id", 1), ("tokenizer.ggml.add_bos_token", begins) }; if (first) more.Add(("tokenizer.ggml.metaspace.prepend_scheme", "first"));
+            var model = ModelWithTemplate(template, names.ToArray(), kinds.ToArray(), more.ToArray()); var tok = SentencePieceTokenizer.FromGGUF(model)!;
+            return string.Concat(ChatTemplates.BuildChatPrompt(model, tok, new[] { ("user", "Hi"), ("assistant", "Yes"), ("user", "a b") }).PromptIds.Select(i => names[i]));
+        }
+        const string own = "{% for m in messages %}{{ m.content }}<|im_end|>{% endfor %}"; int seen = 0;
+        void Is(string what, string got, string want) { seen++; if (got != want) throw new Exception($"{what}: '{got}' instead of '{want}'"); }
+        Is("own template, first", Written(own, true, false), "\u2581Hi<|im_end|>Yes<|im_end|>a\u2581b<|im_end|>");
+        Is("own template, every piece", Written(own, false, false), "\u2581Hi<|im_end|>\u2581Yes<|im_end|>\u2581a\u2581b<|im_end|>");
+        // A token that the tokenizer puts in front by itself is not part of the text, so the text still begins with the first piece; one that the template writes is.
+        Is("own template, first, behind the tokenizer's own <s>", Written(own, true, true), "<s>\u2581Hi<|im_end|>Yes<|im_end|>a\u2581b<|im_end|>");
+        Is("own template, first, behind a <s> of the template", Written("{{ bos_token }}" + own, true, true), "<s>Hi<|im_end|>Yes<|im_end|>a\u2581b<|im_end|>");
+        string chatml = Written(null, true, false), each = Written(null, false, false); int Spaces(string s) => s.Count(c => c == '\u2581');
+        if (!chatml.StartsWith("<|im_start|>user\nHi<|im_end|>\n") || Spaces(chatml) != 1) throw new Exception($"ChatML, first: '{chatml}'");
+        if (!each.StartsWith("<|im_start|>\u2581user\n") || Spaces(each) < 7) throw new Exception($"ChatML, every piece: '{each}'");
+        if (seen != 4) throw new Exception($"{seen} prompts");
+    });
+
     private static GGUFModel ModelWithTemplate(string? template, string[] tokens, int[] types, params (string Key, object Value)[] more)
     {
         var model = GGUFParser.Parse(BuildTinyQuantizedLlamaGGUF(256, 256, 512, 128, new Random(1)));

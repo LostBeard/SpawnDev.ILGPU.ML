@@ -15,6 +15,7 @@ public abstract partial class MLTestBase
     [TestMethod]
     public async Task Gemv_Q4KVec_MatchesOracle_AndIsTaken() => await RunTest(async accelerator =>
     {
+        using var _rows = PinShapedRows(false);      // the kernels before the shaped ones: ShapedRows_TakenWhereFaster has the choice
         if (accelerator.AcceleratorType == AcceleratorType.WebGL) throw new UnsupportedTestException("ForwardRows takes the per-element kernel on WebGL (no shared memory)");
         var type = GGMLType.Q4_K;
         using var fused = new Kernels.FusedDequantMatMul(accelerator);
@@ -83,6 +84,7 @@ public abstract partial class MLTestBase
     [TestMethod]
     public async Task Gemv_Q4KVecRows_EachRowEqualsTheOneRowKernel() => await RunTest(async accelerator =>
     {
+        using var _rows = PinShapedRows(false);      // the kernels before the shaped ones: ShapedRows_TakenWhereFaster has the choice
         if (accelerator.AcceleratorType != AcceleratorType.Cuda) throw new UnsupportedTestException("the multi-row vector kernels run on CUDA (other backends keep the word-wise rows kernel until measured there)");
         using var fused = new Kernels.FusedDequantMatMul(accelerator);
         if (!fused.CanShuffle32) throw new UnsupportedTestException("32-lane warp shuffles (the one-row kernel it must equal is the shuffle kernel)");
@@ -159,6 +161,7 @@ public abstract partial class MLTestBase
     [TestMethod]
     public async Task Gemv_Q4KMmvTensorCores_MatchesOracle() => await RunTest(async accelerator =>
     {
+        using var _rows = PinShapedRows(false);      // the kernels before the shaped ones: ShapedRows_TakenWhereFaster has the choice
         if (accelerator.AcceleratorType != AcceleratorType.Cuda) throw new UnsupportedTestException("CUDA tensor cores");
         if (!Kernels.CudaCaps.TensorCores(accelerator)) throw new UnsupportedTestException("sm_80+ tensor cores");
         using var fused = new Kernels.FusedDequantMatMul(accelerator);
@@ -252,6 +255,7 @@ public abstract partial class MLTestBase
     [TestMethod]
     public async Task Gemv_Q8Vec_MatchesOracle_AndIsTaken() => await RunTest(async accelerator =>
     {
+        using var _rows = PinShapedRows(false);      // the kernels before the shaped ones: ShapedRows_TakenWhereFaster has the choice
         if (accelerator.AcceleratorType == AcceleratorType.WebGL) throw new UnsupportedTestException("ForwardRows takes the per-element kernel on WebGL (no shared memory)");
         var type = GGMLType.Q8_0;
         // off by default on WebGPU (no gain measured there); the kernel itself is gated on every lane that can run it
@@ -380,6 +384,7 @@ public abstract partial class MLTestBase
     [TestMethod]
     public async Task Gemv_Q6KVec_MatchesOracle_AndIsTaken() => await RunTest(async accelerator =>
     {
+        using var _rows = PinShapedRows(false);      // the kernels before the shaped ones: ShapedRows_TakenWhereFaster has the choice
         if (accelerator.AcceleratorType == AcceleratorType.WebGL) throw new UnsupportedTestException("ForwardRows takes the per-element kernel on WebGL (no shared memory)");
         var type = GGMLType.Q6_K;
         bool q6WebSaved = Kernels.FusedDequantMatMul.Q6VecWebGPU;

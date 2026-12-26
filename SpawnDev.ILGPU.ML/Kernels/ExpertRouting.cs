@@ -14,6 +14,7 @@ public sealed class ExpertRouting : IDisposable
     private readonly Accelerator _acc;
     private readonly Dictionary<string, int> _blockOf = new(StringComparer.Ordinal);     // by the name of the gate tensor
     private readonly string[][] _names;                                                   // block -> gate, up, down
+    private readonly int[] _storeBlock;                                                   // block -> the store's: a model that goes through its blocks several times counts them here every time, there once
     private readonly int[] _places;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _placeBuffer;
     private readonly MemoryBuffer1D<uint, Stride1D.Dense> _step;
@@ -32,6 +33,7 @@ public sealed class ExpertRouting : IDisposable
 
     public ExpertRouter Router { get; }
     public int Blocks => _names.Length;
+    private readonly bool _gateless;
     public int Experts { get; }
     public int TopK { get; }
     /// <summary>The most tokens of a step.</summary>
@@ -49,13 +51,16 @@ public sealed class ExpertRouting : IDisposable
     internal ArrayView1D<int, Stride1D.Dense> Places => _placeBuffer.View;
 
     /// <param name="tensors">For every block the names of its gate, up and down tensors; the first two are the same where one tensor holds an expert's gate and up matrix behind one another.</param>
-    public ExpertRouting(Accelerator accelerator, IReadOnlyList<string[]> tensors, int experts, int topK, int tokens)
+    /// <param name="gateless">The first two are the same because the experts have no gate: one matrix stands at both places.</param>
+    public ExpertRouting(Accelerator accelerator, IReadOnlyList<string[]> tensors, int experts, int topK, int tokens, bool gateless = false)
     {
+        _gateless = gateless;
         Router = new ExpertRouter(accelerator);
         if (!Router.Supports(experts, topK)) throw new NotSupportedException($"ExpertRouting: {topK} of {experts} experts on {accelerator.AcceleratorType}");
         if (tensors.Count == 0 || tokens <= 0 || tensors.Any(t => t.Length != ExpertRouter.PlacesOfExpert)) throw new ArgumentException($"{tensors.Count} blocks, {tokens} tokens; every block needs the names of three tensors");
         _acc = accelerator; _names = tensors.ToArray(); Experts = experts; TopK = topK; Tokens = tokens;
-        for (int b = 0; b < _names.Length; b++) _blockOf.Add(_names[b][0], b);
+        _storeBlock = new int[_names.Length]; int stored = 0;
+        for (int b = 0; b < _names.Length; b++) _storeBlock[b] = _blockOf.TryAdd(_names[b][0], b) ? stored++ : _storeBlock[_blockOf[_names[b][0]]];
         _resident = new bool[_names.Length];
         _places = new int[ExpertRouter.PlaceInts(Blocks, experts)];
         Array.Fill(_places, -1); _changedTo = _places.Length;
@@ -78,10 +83,10 @@ public sealed class ExpertRouting : IDisposable
         int Attr(GraphNode n, string key) => n.Attributes![key].GetInt32();
         int experts = Attr(nodes[0], "n_expert"), topK = Attr(nodes[0], "n_expert_used");
         if (nodes.Any(n => Attr(n, "n_expert") != experts || Attr(n, "n_expert_used") != topK) || !new ExpertRouter(accelerator).Supports(experts, topK)) return null;
-        return new ExpertRouting(accelerator, nodes.Select(n => ExpertStore.ExpertInputs.Select(i => n.Inputs[i]).ToArray()).ToArray(), experts, topK, tokens);
+        return new ExpertRouting(accelerator, nodes.Select(n => ExpertStore.ExpertInputs.Select(i => n.Inputs[i]).ToArray()).ToArray(), experts, topK, tokens, nodes[0].Attributes!.TryGetValue("gateless", out var bare) && bare.GetInt32() != 0);
     }
 
-    /// <summary>The number of the block whose gate tensor has this name.</summary>
+    /// <summary>The number of the block whose gate tensor has this name, of the first when a model goes through it several times (its nodes say "visit").</summary>
     public bool TryGetBlock(string gate, out int block) => _blockOf.TryGetValue(gate, out block);
 
     /// <summary>All experts of this block are on the device, gate, up and down in buffers of their own with an expert every so many bytes (multiples of <see cref="FusedDequantMatMul.ExpertUnit"/>).
@@ -102,10 +107,14 @@ public sealed class ExpertRouting : IDisposable
         if (store != null)
             foreach (int key in store.TakeMoved())
             {
-                int block = key / Experts, expert = key - block * Experts, at = key * ExpertRouter.PlacesOfExpert; bool here = store.IsOnDevice(block, expert);
-                var names = _names[block]; long upStart = names[0] == names[1] ? store.BytesOf(names[1]) / 2 : 0;
-                for (int i = 0; i < ExpertRouter.PlacesOfExpert; i++) _places[at + i] = here ? Unit(store.OffsetOf(names[i], expert) + (i == 1 ? upStart : 0)) : -1;
-                Changed(at, at + ExpertRouter.PlacesOfExpert);
+                int stored = key / Experts, expert = key - stored * Experts; bool here = store.IsOnDevice(stored, expert);
+                for (int block = stored; block < Blocks; block++)
+                {
+                    if (_storeBlock[block] != stored) continue;
+                    var names = _names[block]; long upStart = names[0] == names[1] && !_gateless ? store.BytesOf(names[1]) / 2 : 0; int at = (block * Experts + expert) * ExpertRouter.PlacesOfExpert;
+                    for (int i = 0; i < ExpertRouter.PlacesOfExpert; i++) _places[at + i] = here ? Unit(store.OffsetOf(names[i], expert) + (i == 1 ? upStart : 0)) : -1;
+                    Changed(at, at + ExpertRouter.PlacesOfExpert);
+                }
             }
         if (_changedTo <= _changedFrom) return;
         _placeBuffer.View.SubView(_changedFrom, _changedTo - _changedFrom).CopyFromCPU(_places[_changedFrom.._changedTo]);
@@ -138,8 +147,8 @@ public sealed class ExpertRouting : IDisposable
             if (store == null) continue;
             if (b == 0) store.NextToken(tokens);
             int distinct = Distinct(sel, experts, uses); long misses = store.Misses;
-            if (store.FromFile) await store.EnsureResidentAsync(b, experts.AsMemory(0, distinct), uses.AsMemory(0, distinct), tokens).ConfigureAwait(false);
-            else store.EnsureResident(b, experts.AsSpan(0, distinct), uses.AsSpan(0, distinct), tokens);
+            if (store.FromFile) await store.EnsureResidentAsync(_storeBlock[b], experts.AsMemory(0, distinct), uses.AsMemory(0, distinct), tokens).ConfigureAwait(false);
+            else store.EnsureResident(_storeBlock[b], experts.AsSpan(0, distinct), uses.AsSpan(0, distinct), tokens);
             if (store.Misses != misses != (b == stopped)) throw new InvalidOperationException($"block {b}: {store.Misses - misses} experts were missing, the device found {(b == stopped ? "some" : "none")}: its table of places is not the store's");
         }
         Update(store);
