@@ -22,15 +22,16 @@ public abstract partial class MLTestBase
         var types = Enum.GetValues<GGMLType>().Distinct().Where(FusedDequantGather.Accepts).ToArray(); foreach (var needed in new[] { GGMLType.IQ3_XXS, GGMLType.IQ3_S, GGMLType.IQ4_XS, GGMLType.Q4_K, GGMLType.BF16 }) if (!types.Contains(needed)) throw new Exception($"{needed} is not among the types");
         foreach (var type in types)
         {
-            var file = BuildTinyQuantizedLlamaGGUF(Embd, Vocab, Ffn, 64, new Random(8600 + (int)type), table: type); if (!GgufBatchDecoder.Supports(GGUFParser.Parse(file), out string reason)) { wrong.Add($"{type}: not for the batch decoder, {reason}"); continue; }
-            var want = new List<float[]>();
+            void At(string s) { Console.WriteLine($"[at] {type} {s}"); Console.Out.Flush(); }
+            At("file"); var file = BuildTinyQuantizedLlamaGGUF(Embd, Vocab, Ffn, 64, new Random(8600 + (int)type), table: type); if (!GgufBatchDecoder.Supports(GGUFParser.Parse(file), out string reason)) { wrong.Add($"{type}: not for the batch decoder, {reason}"); continue; }
+            At("session"); var want = new List<float[]>();
             using (var session = InferenceSession.CreateFromGGUF(accelerator, file))
             {
                 var tokens = prompt.Append(next).ToArray(); using var ids = accelerator.Allocate1D(tokens.Select(i => (float)i).ToArray()); var o = await session.RunAsync(new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(ids.View, new[] { 1, tokens.Length }, "input_ids") });
                 var all = await o["logits"].Data.SubView(0, tokens.Length * Vocab).CopyToHostAsync(); session.ReturnOutputs(o); want.Add(all[^(2 * Vocab)..^Vocab]); want.Add(all[^Vocab..]);
             }
-            using var decoder = await GgufBatchDecoder.CreateAsync(accelerator, new MemoryStream(file), maxSeq: 64, maxBatch: 1); var got = new List<float[]>();
-            await decoder.PrefillAsync(prompt); got.Add((await decoder.ReadLogitsAsync())[..Vocab]); await decoder.StepAsync(new[] { next }); got.Add((await decoder.ReadLogitsAsync())[..Vocab]);
+            At("decoder"); using var decoder = await GgufBatchDecoder.CreateAsync(accelerator, new MemoryStream(file), maxSeq: 64, maxBatch: 1); var got = new List<float[]>();
+            At("prompt"); await decoder.PrefillAsync(prompt); At("logits"); got.Add((await decoder.ReadLogitsAsync())[..Vocab]); At("step"); await decoder.StepAsync(new[] { next }); At("logits of the step"); got.Add((await decoder.ReadLogitsAsync())[..Vocab]);
             for (int s = 0; s < 2; s++)
             {
                 double top = want[s].Max(Math.Abs), off = want[s].Zip(got[s], (a, b) => Math.Abs((double)a - b)).Max() / top; if (!(top > 1e-3) || !double.IsFinite(top)) throw new Exception($"{type}: the largest logit is {top}");

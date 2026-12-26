@@ -1,0 +1,21 @@
+name: What stops a test on PoCL (temporary)
+on: { push: { branches: [tuvok/cbs] } }
+permissions: { contents: read }
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults: { run: { shell: bash } }
+    steps:
+    - uses: actions/checkout@v5
+    - uses: actions/setup-dotnet@v5
+      with: { dotnet-version: 10.0.x }
+    - run: |
+        echo '{"sdk":{"version":"10.0.100","rollForward":"latestFeature"}}' > global.json
+        sudo apt-get update -q > /dev/null; sudo apt-get install -y -q pocl-opencl-icd ocl-icd-opencl-dev clinfo gdb > /dev/null; clinfo | grep -i "Device Name\|Driver Version" | head -2
+        dotnet build SpawnDev.ILGPU.ML.DemoConsole -c Release --nologo -v q -clp:ErrorsOnly
+        EXE=$(ls SpawnDev.ILGPU.ML.DemoConsole/bin/Release/net10.0/SpawnDev.ILGPU.ML.DemoConsole.dll); ulimit -c unlimited; sudo sysctl -w kernel.core_pattern=/tmp/core.%p > /dev/null
+        python3 -m http.server 8123 --directory SpawnDev.ILGPU.ML.Demo/wwwroot > /dev/null 2>&1 &
+        set +e; for m in auto cbs; do echo "=== PoCL $m"; code=0; timeout 500 env POCL_WORK_GROUP_METHOD=$m POCL_DEBUG=error,warning,events dotnet $EXE OpenCLTests.GgufBatchDecoder_ATableOfEveryType > /tmp/o.txt 2>&1 || code=$?
+          echo "exit $code"; grep -a "^\[at\]" /tmp/o.txt | tail -4; grep -a "^TEST" /tmp/o.txt | cut -c1-600; echo "-- last lines"; tail -n 12 /tmp/o.txt | cut -c1-300; ls -l /tmp/core.*; C=$(ls -S /tmp/core.* 2>/dev/null | head -1); if [ -n "$C" ]; then echo "-- stack"; gdb -batch -ex "bt 40" -ex "info registers rip rax rcx rdx rsi rdi r8 r9 r10 r11" -ex "x/3i \$rip" -ex "info symbol \$rip" -ex "p \$_siginfo._sifields._sigfault.si_addr" -ex "p/x \$ymm5" -ex "p/x \$k1" -ex "p/x \$rsp" -ex "x/60i \$rip-240" -ex "info registers rbx rbp r12 r13 r14 r15" $(which dotnet) $C 2>/dev/null | grep -v "^\[New\|^warning" | grep -v "System\.\|Microsoft" | tail -n 110 | cut -c1-230; rm -f /tmp/core.*; fi
+        done
