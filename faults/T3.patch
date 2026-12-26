@@ -1,0 +1,11 @@
+--- a/SpawnDev.ILGPU.ML/Kernels/FusedDequantGather.cs
++++ b/SpawnDev.ILGPU.ML/Kernels/FusedDequantGather.cs
+@@ -144,7 +144,7 @@
+         int slot = type switch { GGMLType.IQ3_XXS => 0, GGMLType.IQ3_S => 1, GGMLType.IQ4_XS => 2, _ => throw new NotSupportedException($"FusedDequantGather.IQRows: {type}") };
+         _rowsIQ[slot] ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(
+             slot switch { 0 => IQRowsImpl<FusedDequantMatMul.Iq3Xxs>, 1 => IQRowsImpl<FusedDequantMatMul.Iq3S>, _ => IQRowsImpl<FusedDequantMatMul.Iq4Xs> });
+-        _rowsIQ[slot]!(count * rowLength, ids, table.Cast<byte, int>(), type == GGMLType.IQ3_S ? _iqTable.View.SubView(IQTables.Grid3XXS.Length, IQTables.Grid3S.Length) : _iqTable.View.SubView(0, IQTables.Grid3XXS.Length), output, rowLength);
++        _rowsIQ[slot]!(count * rowLength, ids, table.Cast<byte, int>(), type != GGMLType.IQ3_S ? _iqTable.View.SubView(IQTables.Grid3XXS.Length, IQTables.Grid3S.Length) : _iqTable.View.SubView(0, IQTables.Grid3XXS.Length), output, rowLength);
+     }
+ 
+     private readonly Action<Index1D, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>?[] _rowsIQ =

@@ -1,0 +1,11 @@
+{
+ "past1": {
+  "faults": [
+   "T1",
+   "T2",
+   "T3"
+  ],
+  "lane": "OpenCLTests",
+  "filter": "GgufBatchDecoder_ATableOfEveryType"
+ }
+}

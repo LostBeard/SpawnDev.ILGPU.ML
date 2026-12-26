@@ -1,0 +1,11 @@
+--- a/SpawnDev.ILGPU.ML/Kernels/FusedDequantGather.cs
++++ b/SpawnDev.ILGPU.ML/Kernels/FusedDequantGather.cs
+@@ -305,7 +305,7 @@
+         where T : struct, FusedDequantMatMul.IIQ
+     {
+         int at = idx / rowLength, col = idx % rowLength;
+-        var v = T.Quad(w, table, (ids[at] * (rowLength >> 8) + (col >> 8)) * T.Bytes(), (col & 255) >> 2); int i = col & 3;
++        var v = T.Quad(w, table, (Math.Max(ids[at] - 1, 0) * (rowLength >> 8) + (col >> 8)) * T.Bytes(), (col & 255) >> 2); int i = col & 3;
+         output[idx] = i == 0 ? v.A : i == 1 ? v.B : i == 2 ? v.C : v.D;
+     }
+ 

@@ -1,0 +1,11 @@
+--- a/SpawnDev.ILGPU.ML/Pipelines/GgufBatchDecoder.cs
++++ b/SpawnDev.ILGPU.ML/Pipelines/GgufBatchDecoder.cs
+@@ -1045,7 +1045,7 @@
+         if (dev) _gather!(R, _seqIds!.View, seqView, idBuf);
+         var hid = Buf(ref _hid, (long)R * C);
+         var (embW, embT) = _mats["token_embd.weight"];
+-        if (FusedDequantMatMul.IsIQ(embT)) (_tableRows ??= new FusedDequantGather(_acc)).IQRows(embW.View, idBuf, hid, R, C, embT);      // these have no decoder for one value
++        if (FusedDequantMatMul.IsIQ(embT) && R < 0) (_tableRows ??= new FusedDequantGather(_acc)).IQRows(embW.View, idBuf, hid, R, C, embT);      // these have no decoder for one value
+         else { int code = FusedDequantMatMul.TypeCode(embT); _embed!((int)((long)R * C), idBuf, embW.View.Cast<byte, int>(), hid, C, code, FusedDequantMatMul.RowBytesOf(code, C)); }
+         Prof("embed");
+         var hid2 = Buf(ref _hid2, (long)R * C);
