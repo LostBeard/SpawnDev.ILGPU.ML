@@ -176,7 +176,8 @@ public abstract partial class MLTestBase
         bool oneLaunch = accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm);
         var report = new List<string>();
         foreach (var (gateUpType, downType, silu) in new[] { (GGMLType.Q4_K, GGMLType.Q6_K, true), (GGMLType.Q5_K, GGMLType.Q5_K, true), (GGMLType.Q6_K, GGMLType.Q4_K, false),
-            (GGMLType.IQ3_XXS, GGMLType.IQ3_S, true), (GGMLType.IQ3_S, GGMLType.IQ4_XS, true), (GGMLType.IQ4_XS, GGMLType.IQ3_XXS, false) })
+            (GGMLType.IQ3_XXS, GGMLType.IQ3_S, true), (GGMLType.IQ3_S, GGMLType.IQ4_XS, true), (GGMLType.IQ4_XS, GGMLType.IQ3_XXS, false),
+            (GGMLType.Q2_K, GGMLType.Q3_K, true), (GGMLType.IQ2_XXS, GGMLType.IQ2_XS, true), (GGMLType.IQ2_S, GGMLType.IQ1_S, false), (GGMLType.IQ1_M, GGMLType.Q3_K, true), (GGMLType.PTQ1_0, GGMLType.TQ2_0, true), (GGMLType.NVFP4, GGMLType.Q1_0, false) })
         {
             const float alpha = 1.702f, limit = 7.0f, wScale = 1.25f;
             var rng = new Random(900 + (int)gateUpType);
@@ -300,7 +301,7 @@ public abstract partial class MLTestBase
         MoEOperator.Trace = (_, _, _, _, sel) => picked = sel;
         try
         {
-            foreach (var (gateUp, downType) in new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType.Q5_K, GGMLType.Q5_K), (GGMLType.Q6_K, GGMLType.Q4_K), (GGMLType.IQ3_XXS, GGMLType.IQ3_S), (GGMLType.IQ3_XXS, GGMLType.IQ4_XS) })
+            foreach (var (gateUp, downType) in new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType.Q5_K, GGMLType.Q5_K), (GGMLType.Q6_K, GGMLType.Q4_K), (GGMLType.IQ3_XXS, GGMLType.IQ3_S), (GGMLType.IQ3_XXS, GGMLType.IQ4_XS), (GGMLType.Q2_K, GGMLType.Q3_K), (GGMLType.IQ2_XXS, GGMLType.IQ1_M) })
             {
                 var rng = new Random(300 + (int)gateUp);
                 var types = new Dictionary<string, GGMLType>(); var file = new Dictionary<string, byte[]>();
@@ -550,7 +551,7 @@ public abstract partial class MLTestBase
         var report = new List<string>();
         try
         {
-        var mixes = new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType.Q5_K, GGMLType.Q5_K), (GGMLType.Q6_K, GGMLType.Q4_K), (GGMLType.Q8_0, GGMLType.Q8_0), (GGMLType.IQ3_XXS, GGMLType.IQ3_S), (GGMLType.IQ4_XS, GGMLType.IQ4_XS) };
+        var mixes = new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType.Q5_K, GGMLType.Q5_K), (GGMLType.Q6_K, GGMLType.Q4_K), (GGMLType.Q8_0, GGMLType.Q8_0), (GGMLType.IQ3_XXS, GGMLType.IQ3_S), (GGMLType.IQ4_XS, GGMLType.IQ4_XS), (GGMLType.Q2_K, GGMLType.Q3_K), (GGMLType.IQ2_XXS, GGMLType.IQ1_M) };
         static bool OnCores(GGMLType type) => type is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K;
         foreach (var (gateType, downType) in grouped ? mixes : mixes[..1])
         {

@@ -59,7 +59,7 @@ public class FusedDequantGather : IDisposable
         if (!Accepts(type))
             throw new NotSupportedException(
                 $"FusedDequantGather does not support GGML type {type}.");
-        int blockElems = type is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K || FusedDequantMatMul.IsIQ(type) ? 256 : type is GGMLType.F16 or GGMLType.BF16 ? 1 : 32;
+        int blockElems = type is GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K ? 256 : FusedDequantMatMul.IsIQ(type) ? IQBlocks.BlockWeights(type) : type is GGMLType.F16 or GGMLType.BF16 ? 1 : 32;
         if (rowLength % blockElems != 0)
             throw new ArgumentException(
                 $"rowLength={rowLength} is not a multiple of the {type} block size {blockElems}.");
@@ -111,12 +111,11 @@ public class FusedDequantGather : IDisposable
                 _kernelIQ4NL ??= Load(GatherIQ4NLImpl);
                 _kernelIQ4NL(total, intView, indices, output, paramsBuf.View);
                 break;
-            case GGMLType.IQ3_XXS or GGMLType.IQ3_S or GGMLType.IQ4_XS:
+            case var _ when FusedDequantMatMul.IsIQ(type):
                 _iqTable ??= _accelerator.Allocate1D(IQTables.Words());
-                int slot = type == GGMLType.IQ3_XXS ? 0 : type == GGMLType.IQ3_S ? 1 : 2;
-                _kernelsIQ[slot] ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>(
-                    slot switch { 0 => GatherIQImpl<FusedDequantMatMul.Iq3Xxs>, 1 => GatherIQImpl<FusedDequantMatMul.Iq3S>, _ => GatherIQImpl<FusedDequantMatMul.Iq4Xs> });
-                _kernelsIQ[slot]!(total, intView, type == GGMLType.IQ3_S ? _iqTable.View.SubView(IQTables.Grid3XXS.Length, IQTables.Grid3S.Length) : _iqTable.View.SubView(0, IQTables.Grid3XXS.Length), indices, output, numIdx, rowLength, rows);
+                if (!_kernelsIQ.TryGetValue(type, out var kernel)) _kernelsIQ[type] = kernel = _accelerator.LoadAutoGroupedStreamKernel(FusedDequantMatMul.GatherOf(type));
+                var (start, count) = IQTables.Of(type);
+                kernel(total, intView, _iqTable.View.SubView(start, count), indices, output, numIdx, rowLength, rows);
                 break;
             case GGMLType.F16:
                 _kernelF16 ??= Load(GatherF16Impl);
@@ -269,11 +268,10 @@ public class FusedDequantGather : IDisposable
         output[idx] = FusedDequantMatMul.DecodeIQ4NLElement(w, row * (rowLength / 32 * 18), col);
     }
 
-    // IQ3_XXS, IQ3_S, IQ4_XS (FusedDequantMatMul.IQ.cs): the value's quad, then one of its four
-    private readonly Action<Index1D, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>?[] _kernelsIQ =
-        new Action<Index1D, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>?[3];
+    // the types of FusedDequantMatMul.IQ.cs and .Formats.cs: the value's quad, then one of its four
+    private readonly Dictionary<GGMLType, Action<Index1D, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int>> _kernelsIQ = new();
     private MemoryBuffer1D<int, Stride1D.Dense>? _iqTable;
-    private static void GatherIQImpl<T>(Index1D idx, ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<int, Stride1D.Dense> table, ArrayView1D<float, Stride1D.Dense> indices, ArrayView1D<float, Stride1D.Dense> output,
+    internal static void GatherIQImpl<T>(Index1D idx, ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<int, Stride1D.Dense> table, ArrayView1D<float, Stride1D.Dense> indices, ArrayView1D<float, Stride1D.Dense> output,
         int numIdx, int rowLength, int rows) where T : struct, FusedDequantMatMul.IIQ
     {
         int at = idx / rowLength, col = idx % rowLength;
@@ -281,7 +279,7 @@ public class FusedDequantGather : IDisposable
         int row = (int)indices[at];
         if (row < 0) row += rows;
         if (row < 0 || row >= rows) { output[idx] = 0f; return; }
-        var v = T.Quad(w, table, (row * (rowLength >> 8) + (col >> 8)) * T.Bytes(), (col & 255) >> 2); int i = col & 3;
+        var v = T.Quad(w, table, row * T.RowBytes(rowLength), col >> 2); int i = col & 3;
         output[idx] = i == 0 ? v.A : i == 1 ? v.B : i == 2 ? v.C : v.D;
     }
 

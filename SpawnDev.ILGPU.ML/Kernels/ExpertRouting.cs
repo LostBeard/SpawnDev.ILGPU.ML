@@ -48,7 +48,7 @@ public sealed class ExpertRouting : IDisposable
     /// <summary>The table of places.</summary>
     internal ArrayView1D<int, Stride1D.Dense> Places => _placeBuffer.View;
 
-    /// <param name="tensors">For every block the names of its gate, up and down tensors.</param>
+    /// <param name="tensors">For every block the names of its gate, up and down tensors; the first two are the same where one tensor holds an expert's gate and up matrix behind one another.</param>
     public ExpertRouting(Accelerator accelerator, IReadOnlyList<string[]> tensors, int experts, int topK, int tokens)
     {
         Router = new ExpertRouter(accelerator);
@@ -84,12 +84,13 @@ public sealed class ExpertRouting : IDisposable
     /// <summary>The number of the block whose gate tensor has this name.</summary>
     public bool TryGetBlock(string gate, out int block) => _blockOf.TryGetValue(gate, out block);
 
-    /// <summary>All experts of this block are on the device, gate, up and down in buffers of their own with an expert every so many bytes (multiples of <see cref="FusedDequantMatMul.ExpertUnit"/>).</summary>
-    public void SetResident(int block, long gateStep, long upStep, long downStep)
+    /// <summary>All experts of this block are on the device, gate, up and down in buffers of their own with an expert every so many bytes (multiples of <see cref="FusedDequantMatMul.ExpertUnit"/>).
+    /// <paramref name="upStart"/>: where the first up matrix begins, when gate and up lie in one buffer.</summary>
+    public void SetResident(int block, long gateStep, long upStep, long downStep, long upStart = 0)
     {
         if (_resident[block]) return;
         int row = block * Experts * ExpertRouter.PlacesOfExpert;
-        for (int e = 0; e < Experts; e++) { _places[row++] = Unit(e * gateStep); _places[row++] = Unit(e * upStep); _places[row++] = Unit(e * downStep); }
+        for (int e = 0; e < Experts; e++) { _places[row++] = Unit(e * gateStep); _places[row++] = Unit(e * upStep + upStart); _places[row++] = Unit(e * downStep); }
         Changed(row - Experts * ExpertRouter.PlacesOfExpert, row);
         _resident[block] = true;
     }
@@ -102,7 +103,8 @@ public sealed class ExpertRouting : IDisposable
             foreach (int key in store.TakeMoved())
             {
                 int block = key / Experts, expert = key - block * Experts, at = key * ExpertRouter.PlacesOfExpert; bool here = store.IsOnDevice(block, expert);
-                for (int i = 0; i < ExpertRouter.PlacesOfExpert; i++) _places[at + i] = here ? Unit(store.OffsetOf(_names[block][i], expert)) : -1;
+                var names = _names[block]; long upStart = names[0] == names[1] ? store.BytesOf(names[1]) / 2 : 0;
+                for (int i = 0; i < ExpertRouter.PlacesOfExpert; i++) _places[at + i] = here ? Unit(store.OffsetOf(names[i], expert) + (i == 1 ? upStart : 0)) : -1;
                 Changed(at, at + ExpertRouter.PlacesOfExpert);
             }
         if (_changedTo <= _changedFrom) return;

@@ -58,7 +58,7 @@ public class GGUFModel
         }
     }
 
-    private static bool IsPlain(GGMLType type) => type is GGMLType.F32 or GGMLType.F16 or GGMLType.BF16 or GGMLType.F64 or GGMLType.I8 or GGMLType.I16 or GGMLType.I32 or GGMLType.I64;
+    internal static bool IsPlain(GGMLType type) => type is GGMLType.F32 or GGMLType.F16 or GGMLType.BF16 or GGMLType.F64 or GGMLType.I8 or GGMLType.I16 or GGMLType.I32 or GGMLType.I64;
 
     /// <summary>Async-load region cache, keyed by absolute byte offset. <see cref="HydrateNonQuantizedAsync"/>
     /// pre-reads every non-quantized tensor's data region into this so the SYNCHRONOUS <see cref="SourceBytes"/>
@@ -511,7 +511,7 @@ public class GGUFModel
     public static bool IsQuantized(GGMLType type) => type is GGMLType.Q4_0 or GGMLType.Q4_1
         or GGMLType.Q5_0 or GGMLType.Q5_1 or GGMLType.Q8_0 or GGMLType.Q8_1
         or GGMLType.Q2_K or GGMLType.Q3_K or GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K
-        or GGMLType.MXFP4 or GGMLType.IQ4_NL or GGMLType.IQ3_XXS or GGMLType.IQ3_S or GGMLType.IQ4_XS;
+        or GGMLType.MXFP4 or GGMLType.IQ4_NL || IQBlocks.BlockBytes(type) > 0;
 
     /// <summary>
     /// Dequantize a SINGLE row (the contiguous ne0 run) of a 2D tensor to float32, reading just that row's
@@ -597,7 +597,7 @@ public class GGUFModel
         return Decode(tensor.Type, src, at, elements);
     }
 
-    /// <summary>True for the types <see cref="GetTensorFloat32"/> and the row reads decode on the host (every GGUF weight type but IQ1 and IQ2).</summary>
+    /// <summary>True for the types <see cref="GetTensorFloat32"/> and the row reads decode on the host (every GGUF weight type).</summary>
     public static bool Decodes(GGMLType type) => type is GGMLType.F32 or GGMLType.F16 or GGMLType.BF16 || IsQuantized(type);
 
     /// <summary>Whole blocks of a type that <see cref="Decodes"/> knows, outside of a GGUF file.</summary>
@@ -622,7 +622,7 @@ public class GGUFModel
         GGMLType.Q5_K => DequantizeQ5_K(src, offset, elements),
         GGMLType.Q6_K => DequantizeQ6_K(src, offset, elements),
         GGMLType.MXFP4 => DequantizeMXFP4(src, offset, elements),
-        GGMLType.IQ3_XXS or GGMLType.IQ3_S or GGMLType.IQ4_XS => IQBlocks.Decode(type, src, offset, elements),
+        _ when IQBlocks.BlockBytes(type) > 0 => IQBlocks.Decode(type, src, offset, elements),
         _ => throw new NotSupportedException($"GGUF: no host decoder for {type}."),
     };
 
@@ -1154,7 +1154,14 @@ public enum GGMLType : uint
     F64 = 28,
     IQ1_M = 29,
     BF16 = 30,
+    TQ1_0 = 34,
+    TQ2_0 = 35,
     MXFP4 = 39, // OCP MXFP4 (block of 32: 1 E8M0 byte + 16 packed FP4 nibbles); used by gpt-oss
+    NVFP4 = 40,
+    Q1_0 = 41,
+    Q2_0 = 42,
+    F8_E4M3 = 43,
+    PTQ1_0 = 143,
     /// <summary>NOT a GGUF type (never in a file): Q8_0 regrouped in place on the device by <c>FusedDequantMatMul.RepackQ8_0Grouped</c>. Per 8 blocks
     /// (256 values, the same 272 bytes): the 8 fp16 scales (a 16-byte header), then the 256 int8 values. Rows keep Q8_0's size; K is a multiple of 256.</summary>
     Q8_0G = 1008,
@@ -1181,7 +1188,16 @@ public enum GGUFValueType : uint
 /// <summary>GGML type size calculations.</summary>
 public static class GGMLTypes
 {
+    /// <summary>Values a block of the type holds: a row is a whole number of blocks. 1 for the types with a number for each value.</summary>
+    public static int BlockElements(GGMLType type) => IQBlocks.BlockWeights(type) is > 0 and var weights ? weights : type switch
+    {
+        GGMLType.Q4_0 or GGMLType.Q4_1 or GGMLType.Q5_0 or GGMLType.Q8_0 or GGMLType.Q8_1 or GGMLType.IQ4_NL or GGMLType.MXFP4 => 32,
+        GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.Q6_K or GGMLType.Q8_0G => 256,
+        _ => 1,
+    };
+
     /// <summary>Get the total byte size for a tensor of the given type and element count.</summary>
+    /// <exception cref="NotSupportedException">A type this version does not know: nobody can say how large its weights are.</exception>
     public static long TypeSize(GGMLType type, long elements) => type switch
     {
         GGMLType.F32 => elements * 4,
@@ -1191,21 +1207,22 @@ public static class GGMLTypes
         GGMLType.IQ4_NL => elements / 32 * 18, // [d:fp16][16 nibble bytes], like Q4_0 with a value table
         GGMLType.Q4_1 => elements / 32 * 20,
         GGMLType.Q5_0 => elements / 32 * 22,
-        GGMLType.Q5_1 => elements / 32 * 24,
         GGMLType.Q8_0 => elements / 32 * 34,
         GGMLType.Q8_1 => elements / 32 * 36,
-        GGMLType.Q2_K => elements / 256 * 84,
-        GGMLType.Q3_K => elements / 256 * 110,
         GGMLType.Q4_K => elements / 256 * 144,
         GGMLType.Q5_K => elements / 256 * 176,
         GGMLType.Q6_K => elements / 256 * 210,
-        GGMLType.IQ3_XXS or GGMLType.IQ3_S or GGMLType.IQ4_XS => elements / 256 * IQBlocks.BlockBytes(type),
+        GGMLType.I8 or GGMLType.F8_E4M3 => elements,
+        _ when IQBlocks.BlockBytes(type) > 0 => elements / IQBlocks.BlockWeights(type) * IQBlocks.BlockBytes(type),
         GGMLType.MXFP4 => elements / 32 * 17,  // 32 elements per block: 1 E8M0 byte + 16 nibble bytes
-        GGMLType.I8 => elements,
         GGMLType.I16 => elements * 2,
         GGMLType.I32 => elements * 4,
         GGMLType.I64 => elements * 8,
         GGMLType.F64 => elements * 8,
-        _ => elements * 2 // conservative estimate for exotic types
+        GGMLType.Q8_0G => elements / 256 * 272,
+        _ => throw new NotSupportedException($"GGUF: weights of the type {type} are not known here."),
     };
+
+    /// <summary>Bytes of a tensor in its file; 0 for one of a type that is not known here, so that everything else about the file can still be said.</summary>
+    internal static long BytesInFile(GGUFModel model, GGUFTensorInfo t) => IQBlocks.BlockBytes(t.Type) > 0 || BlockElements(t.Type) > 1 || GGUFModel.IsPlain(t.Type) ? TypeSize(t.Type, model.GetTensorElementCount(t)) : 0;
 }
