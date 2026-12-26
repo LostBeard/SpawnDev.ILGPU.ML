@@ -205,8 +205,35 @@ public partial class FusedDequantMatMul
         return true;
     }
 
-    // One activation row as Q8_0 blocks: scale = max|x| / 127 per 32 values.
+    // One activation row as Q8_0 blocks: scale = max|x| / 127 per 32 values. AVX2, bit-identical to the scalar loop below (same
+    // max, same divide, same multiply; vroundps and MathF.Round both round halves to even): 4.6 ms a token on 4 threads before.
     private static unsafe void QuantizeRowQ8(float* x, int k, sbyte* qs, float* ds)
+    {
+        var absMask = Vector256.Create(0x7FFFFFFF).AsSingle();
+        var order = Vector256.Create(0, 4, 1, 5, 2, 6, 3, 7);   // undoes vpackssdw / vpacksswb working within 128-bit halves
+        for (int b = 0; b < k / CpuBlock; b++)
+        {
+            float* xb = x + b * CpuBlock;
+            var v0 = Avx.LoadVector256(xb); var v1 = Avx.LoadVector256(xb + 8); var v2 = Avx.LoadVector256(xb + 16); var v3 = Avx.LoadVector256(xb + 24);
+            var m = Avx.Max(Avx.Max(Avx.And(v0, absMask), Avx.And(v1, absMask)), Avx.Max(Avx.And(v2, absMask), Avx.And(v3, absMask)));
+            var m4 = Sse.Max(m.GetLower(), m.GetUpper());
+            m4 = Sse.Max(m4, Sse.MoveHighToLow(m4, m4));
+            m4 = Sse.Max(m4, Sse.Shuffle(m4, m4, 0x55));
+            float amax = m4.ToScalar();
+            float d = amax / 127f, inv = d > 0 ? 1f / d : 0f;
+            ds[b] = d;
+            var vi = Vector256.Create(inv);
+            var i0 = Avx.ConvertToVector256Int32(Avx.RoundToNearestInteger(Avx.Multiply(v0, vi)));
+            var i1 = Avx.ConvertToVector256Int32(Avx.RoundToNearestInteger(Avx.Multiply(v1, vi)));
+            var i2 = Avx.ConvertToVector256Int32(Avx.RoundToNearestInteger(Avx.Multiply(v2, vi)));
+            var i3 = Avx.ConvertToVector256Int32(Avx.RoundToNearestInteger(Avx.Multiply(v3, vi)));
+            var packed = Avx2.PackSignedSaturate(Avx2.PackSignedSaturate(i0, i1), Avx2.PackSignedSaturate(i2, i3));
+            Avx.Store(qs + b * CpuBlock, Avx2.PermuteVar8x32(packed.AsInt32(), order).AsSByte());
+        }
+    }
+
+    // The scalar original (the definition the SIMD version above must match; _buildcheck/quantcheck compares them).
+    private static unsafe void QuantizeRowQ8Scalar(float* x, int k, sbyte* qs, float* ds)
     {
         for (int b = 0; b < k / CpuBlock; b++)
         {
@@ -264,7 +291,9 @@ public partial class FusedDequantMatMul
 
 /// <summary>
 /// Worker threads for many small jobs in a row (ggml's threadpool idea): they spin between jobs, so a hand-off costs microseconds.
-/// The caller works too. Idle workers back off (yield, then sleep) so an idle process doesn't hold the cores.
+/// The caller works too. Idle workers spin briefly, yield for a while (GGUF_CPU_SPIN_MS, default 20 ms), then BLOCK on a monitor
+/// (2026-12-26): an idle process uses no CPU (it used to burn ~all the pool's cores for a second after every job, then wake
+/// 1,000 times a second each). Run pulses them only when some are blocked.
 /// </summary>
 internal sealed class CpuSpinPool
 {
@@ -277,6 +306,14 @@ internal sealed class CpuSpinPool
 
     private volatile Batch? _batch;
     private int _gen;
+    private int _sleepers;                       // workers blocked in Monitor.Wait(_park)
+    private readonly object _park = new();
+
+    /// <summary>How long an idle worker keeps yielding before it blocks (ms). Between two matmuls of a decode step it never gets there.</summary>
+    public static int SpinMs = int.TryParse(Environment.GetEnvironmentVariable("GGUF_CPU_SPIN_MS"), out var ms) && ms >= 0 ? ms : 20;
+
+    /// <summary>Times a worker blocked / was woken (for benchmarks).</summary>
+    public static long Parks;
 
     public int Threads { get; }
 
@@ -293,6 +330,9 @@ internal sealed class CpuSpinPool
         var batch = new Batch(body, parts);
         _batch = batch;
         Interlocked.Increment(ref _gen);   // full fence: the batch is published before workers see the new generation
+        // Wake blocked workers. The generation went up (full fence) BEFORE this read, and a worker counts itself in _sleepers (under the
+        // lock) BEFORE it checks the generation: so either it sees the new generation and doesn't block, or we see it and pulse.
+        if (Volatile.Read(ref _sleepers) > 0) lock (_park) Monitor.PulseAll(_park);
         // Work(batch);
         int mine = Work(batch);
         long tail0 = System.Diagnostics.Stopwatch.GetTimestamp();   // every chunk is handed out; from here on we only wait on stragglers
@@ -331,8 +371,20 @@ internal sealed class CpuSpinPool
             while (Volatile.Read(ref _gen) == seen)
             {
                 if (++spins < 64) Thread.SpinWait(32);
-                else if (idle.ElapsedMilliseconds < 1000) Thread.Yield();
-                else Thread.Sleep(1);
+                // else if (idle.ElapsedMilliseconds < 1000) Thread.Yield();
+                // else Thread.Sleep(1);
+                else if (idle.ElapsedMilliseconds < SpinMs) Thread.Yield();
+                else
+                {
+                    lock (_park)
+                    {
+                        _sleepers++;
+                        Interlocked.MemoryBarrier();
+                        while (Volatile.Read(ref _gen) == seen) Monitor.Wait(_park);
+                        _sleepers--;
+                    }
+                    Interlocked.Increment(ref Parks);
+                }
             }
             seen = Volatile.Read(ref _gen);
             Work(_batch);

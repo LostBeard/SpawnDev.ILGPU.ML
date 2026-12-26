@@ -337,6 +337,194 @@ public static class CpuOps
         return true;
     }
 
+    /// <summary>e^x for 8 floats (Cephes expf: x = n·ln2 + r with ln2 split in two, a degree-6 polynomial for e^r, 2^n by the
+    /// exponent bits; ~1 ulp). Inputs clamped to ±88.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<float> Exp8(Vector256<float> x)
+    {
+        x = Avx.Min(Avx.Max(x, Vector256.Create(-88.3762626647949f)), Vector256.Create(88.3762626647949f));
+        var n = Avx.RoundToNearestInteger(Avx.Multiply(x, Vector256.Create(1.44269504088896341f)));
+        var r = Fma.MultiplyAddNegated(n, Vector256.Create(0.693359375f), x);
+        r = Fma.MultiplyAddNegated(n, Vector256.Create(-2.12194440e-4f), r);
+        var p = Vector256.Create(1.9875691500E-4f);
+        p = Fma.MultiplyAdd(p, r, Vector256.Create(1.3981999507E-3f));
+        p = Fma.MultiplyAdd(p, r, Vector256.Create(8.3334519073E-3f));
+        p = Fma.MultiplyAdd(p, r, Vector256.Create(4.1665795894E-2f));
+        p = Fma.MultiplyAdd(p, r, Vector256.Create(1.6666665459E-1f));
+        p = Fma.MultiplyAdd(p, r, Vector256.Create(5.0000001201E-1f));
+        var ex = Avx.Add(Fma.MultiplyAdd(p, Avx.Multiply(r, r), r), Vector256.Create(1f));
+        var pow2n = Avx2.ShiftLeftLogical(Avx2.Add(Avx.ConvertToVector256Int32(n), Vector256.Create(127)), 23).AsSingle();
+        return Avx.Multiply(ex, pow2n);
+    }
+
+    /// <summary>output = tanh(input), ActivationKernels.TanhImpl's formula (±1 past ±40, else (e^2x − 1)/(e^2x + 1)). Gemma's
+    /// final logit soft-cap runs it over the whole vocabulary (262,144) once a token, so it's split across the pool.</summary>
+    public static unsafe bool TryTanh(Accelerator acc, ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int n)
+    {
+        if (!Applies(acc) || n <= 0) return false;
+        acc.Synchronize();
+        nint X = (nint)P(input), Y = (nint)P(output);
+        For(n, 4096, (s, e) =>
+        {
+            float* x = (float*)X, y = (float*)Y;
+            int i = s;
+            var one = Vector256.Create(1f); var lim = Vector256.Create(40f);
+            for (; i + 8 <= e; i += 8)
+            {
+                var v = Avx.LoadVector256(x + i);
+                var e2x = Exp8(Avx.Multiply(Vector256.Create(2f), Avx.Min(Avx.Max(v, Avx.Subtract(Vector256<float>.Zero, lim)), lim)));
+                var t = Avx.Divide(Avx.Subtract(e2x, one), Avx.Add(e2x, one));
+                t = Avx.BlendVariable(t, one, Avx.Compare(v, lim, FloatComparisonMode.OrderedGreaterThanSignaling));
+                t = Avx.BlendVariable(t, Avx.Subtract(Vector256<float>.Zero, one), Avx.Compare(v, Avx.Subtract(Vector256<float>.Zero, lim), FloatComparisonMode.OrderedLessThanSignaling));
+                Avx.Store(y + i, t);
+            }
+            for (; i < e; i++)
+            {
+                float v = x[i];
+                if (v > 40f) y[i] = 1f;
+                else if (v < -40f) y[i] = -1f;
+                else { float e2x = MathF.Exp(2f * v); y[i] = (e2x - 1f) / (e2x + 1f); }
+            }
+        });
+        Hit("Tanh");
+        return true;
+    }
+
+    /// <summary>output = 1 / input (ElementWiseKernels.ReciprocalImpl). Div by a scalar runs it on ONE element: all dispatch, no work.</summary>
+    public static unsafe bool TryReciprocal(Accelerator acc, ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int n)
+    {
+        if (!Applies(acc) || n <= 0) return false;
+        acc.Synchronize();
+        float* x = P(input), y = P(output);
+        for (int i = 0; i < n; i++) y[i] = 1f / x[i];
+        Hit("Reciprocal");
+        return true;
+    }
+
+    /// <summary>Strided slice (SliceKernel.Slice): output index → input Σ (start[d] + coord[d]·step[d])·inStride[d], row-major over
+    /// outShape. Rows of the last axis are copied whole when its step is 1. ~38 us of dispatch each, 36 a decode step, before.</summary>
+    public static unsafe bool TrySlice(Accelerator acc, ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output,
+        int[] starts, int[] steps, int[] outShape, int[] inStrides, int rank, int totalOutput)
+    {
+        if (!Applies(acc) || rank < 1 || totalOutput <= 0) return false;
+        acc.Synchronize();
+        float* x = P(input), y = P(output);
+        int last = rank - 1, rowLen = outShape[last];
+        if (rowLen <= 0) return true;
+        int rowsOut = totalOutput / rowLen;
+        Span<int> coord = stackalloc int[rank];   // the outer coordinates (all but the last axis)
+        for (int r = 0; r < rowsOut; r++)
+        {
+            long src = (long)starts[last] * inStrides[last];
+            for (int d = 0; d < last; d++) src += (long)(starts[d] + coord[d] * steps[d]) * inStrides[d];
+            float* dst = y + (long)r * rowLen;
+            if (steps[last] == 1 && inStrides[last] == 1) Buffer.MemoryCopy(x + src, dst, (long)rowLen * 4, (long)rowLen * 4);
+            else { long st = (long)steps[last] * inStrides[last]; for (int i = 0; i < rowLen; i++) dst[i] = x[src + i * st]; }
+            for (int d = last - 1; d >= 0; d--) { if (++coord[d] < outShape[d]) break; coord[d] = 0; }   // next outer coordinate
+        }
+        Hit("Slice");
+        return true;
+    }
+
+    // ── embedding gather (FusedDequantGather.GatherAxis0) ──
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe float H(byte* p) => (float)Unsafe.ReadUnaligned<System.Half>(p);
+
+    // ggml get_scale_min_k4 (GGUFModel.GetScaleMinK4)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe void ScaleMinK4(byte* s, int j, out int sc, out int m)
+    {
+        if (j < 4) { sc = s[j] & 63; m = s[j + 4] & 63; }
+        else { sc = (s[j + 4] & 0xF) | ((s[j - 4] >> 6) << 4); m = (s[j + 4] >> 4) | ((s[j] >> 6) << 4); }
+    }
+
+    // One GGUF row → floats: GGUFModel.DequantizeQ8_0 / Q4_0 / Q6_K / Q4_K / Q5_K, block by block.
+    private static unsafe bool DequantRow(byte* row, float* y, int n, GGUF.GGMLType type)
+    {
+        switch (type)
+        {
+            case GGUF.GGMLType.Q8_0:
+                for (int b = 0; b < n / 32; b++, row += 34, y += 32) { float d = H(row); for (int i = 0; i < 32; i++) y[i] = d * (sbyte)row[2 + i]; }
+                return true;
+            case GGUF.GGMLType.Q4_0:
+                for (int b = 0; b < n / 32; b++, row += 18, y += 32)
+                {
+                    float d = H(row);
+                    for (int i = 0; i < 16; i++) { y[i] = d * ((row[2 + i] & 0xF) - 8); y[i + 16] = d * ((row[2 + i] >> 4) - 8); }
+                }
+                return true;
+            case GGUF.GGMLType.Q6_K:
+                for (int b = 0; b < n / 256; b++, row += 210)
+                {
+                    float d = H(row + 208);
+                    byte* ql = row, qh = row + 128; sbyte* sc = (sbyte*)(row + 192);
+                    for (int half = 0; half < 2; half++, ql += 64, qh += 32, sc += 8, y += 128)
+                        for (int l = 0; l < 32; l++)
+                        {
+                            int is_ = l / 16, h = qh[l];
+                            y[l] = d * sc[is_] * (((ql[l] & 0xF) | ((h & 3) << 4)) - 32);
+                            y[l + 32] = d * sc[is_ + 2] * (((ql[l + 32] & 0xF) | (((h >> 2) & 3) << 4)) - 32);
+                            y[l + 64] = d * sc[is_ + 4] * (((ql[l] >> 4) | (((h >> 4) & 3) << 4)) - 32);
+                            y[l + 96] = d * sc[is_ + 6] * (((ql[l + 32] >> 4) | (((h >> 6) & 3) << 4)) - 32);
+                        }
+                }
+                return true;
+            case GGUF.GGMLType.Q4_K:
+            case GGUF.GGMLType.Q5_K:
+            {
+                bool q5 = type == GGUF.GGMLType.Q5_K;
+                for (int b = 0; b < n / 256; b++, row += q5 ? 176 : 144)
+                {
+                    float d = H(row), dmin = H(row + 2);
+                    byte* q = row + (q5 ? 48 : 16), qh = row + 16;
+                    for (int c = 0; c < 4; c++, q += 32, y += 64)
+                    {
+                        ScaleMinK4(row + 4, 2 * c, out int sc1, out int m1);
+                        ScaleMinK4(row + 4, 2 * c + 1, out int sc2, out int m2);
+                        float d1 = d * sc1, min1 = dmin * m1, d2 = d * sc2, min2 = dmin * m2;
+                        for (int l = 0; l < 32; l++)
+                        {
+                            int lo = q[l] & 0xF, hi = q[l] >> 4;
+                            if (q5) { lo += ((qh[l] >> (2 * c)) & 1) << 4; hi += ((qh[l] >> (2 * c + 1)) & 1) << 4; }
+                            y[l] = d1 * lo - min1;
+                            y[l + 32] = d2 * hi - min2;
+                        }
+                    }
+                }
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+
+    private static long RowBytes(GGUF.GGMLType type, int n) => type switch
+    {
+        GGUF.GGMLType.Q8_0 => n / 32 * 34L, GGUF.GGMLType.Q4_0 => n / 32 * 18L, GGUF.GGMLType.Q6_K => n / 256 * 210L,
+        GGUF.GGMLType.Q4_K => n / 256 * 144L, GGUF.GGMLType.Q5_K => n / 256 * 176L, _ => 0,
+    };
+
+    /// <summary>Embedding lookup from a quantized table, output[i] = row indices[i] dequantized (FusedDequantGather.GatherAxis0):
+    /// one 1,536-wide row a decode step is ~1.7 ms of Velocity dispatch and a few microseconds here. Q8_0, Q4_0, Q6_K, Q4_K, Q5_K.</summary>
+    public static unsafe bool TryGatherQuant(Accelerator acc, ArrayView1D<byte, Stride1D.Dense> table, ArrayView1D<float, Stride1D.Dense> indices,
+        ArrayView1D<float, Stride1D.Dense> output, int numIdx, int rowLength, int rows, GGUF.GGMLType type)
+    {
+        long rowBytes = RowBytes(type, rowLength);
+        if (!Applies(acc) || numIdx <= 0 || rowBytes == 0) return false;
+        acc.Synchronize();
+        byte* t = (byte*)table.AsContiguous().LoadEffectiveAddressAsPtr();
+        float* ix = P(indices), y = P(output);
+        for (int i = 0; i < numIdx; i++)
+        {
+            int r = (int)ix[i];
+            if ((uint)r >= (uint)rows) { for (int k = 0; k < rowLength; k++) y[(long)i * rowLength + k] = 0f; continue; }   // out of range: zeros
+            DequantRow(t + r * rowBytes, y + (long)i * rowLength, rowLength, type);
+        }
+        Hit("Gather-" + type);
+        return true;
+    }
+
     /// <summary>residual = a + b; normed = RMSNorm(residual) · w. See AddRMSNormRowImpl.</summary>
     public static unsafe bool TryAddRmsNorm(Accelerator acc, ArrayView1D<float, Stride1D.Dense> a, ArrayView1D<float, Stride1D.Dense> b,
         ArrayView1D<float, Stride1D.Dense> residualOut, ArrayView1D<float, Stride1D.Dense> normedOut,

@@ -64,6 +64,8 @@ public class FusedDequantGather : IDisposable
             throw new ArgumentException(
                 $"rowLength={rowLength} is not a multiple of the {type} block size {blockElems}.");
 
+        if (CpuOps.TryGatherQuant(_accelerator, tableQuant, indices, output, numIdx, rowLength, rows, type)) return;   // CPU / Velocity: on the host
+
         if (!_paramsBufs.TryGetValue((numIdx, rowLength, rows), out var paramsBuf))
         {
             paramsBuf = _accelerator.Allocate1D(new[] { numIdx, rowLength, rows });

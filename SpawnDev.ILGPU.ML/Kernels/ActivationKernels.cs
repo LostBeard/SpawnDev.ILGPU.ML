@@ -227,7 +227,10 @@ public class ActivationKernels
 
     /// <summary>Out-of-place Tanh.</summary>
     public void Tanh(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int count)
-    { TanhLazy(count, input, output); }
+    {
+        if (CpuOps.TryTanh(_accelerator, input, output, count)) return;   // CPU / Velocity: on the host
+        TanhLazy(count, input, output);
+    }
 
     /// <summary>Out-of-place SiLU (Swish): output[i] = input[i] * sigmoid(input[i]).</summary>
     public void SiLU(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int count)

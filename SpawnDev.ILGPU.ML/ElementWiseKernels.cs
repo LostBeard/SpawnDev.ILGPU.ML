@@ -1723,7 +1723,10 @@ public partial class ElementWiseKernels : IDisposable
     public void Neg(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int count)
     { NegKernel(count, input, output); }
     public void Reciprocal(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int count)
-    { ReciprocalKernel(count, input, output); }
+    {
+        if (Kernels.CpuOps.TryReciprocal(_accelerator, input, output, count)) return;   // CPU / Velocity: on the host
+        ReciprocalKernel(count, input, output);
+    }
     public void Erf(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int count)
     { ErfKernel(count, input, output); }
     public void Where(ArrayView1D<float, Stride1D.Dense> cond, ArrayView1D<float, Stride1D.Dense> x,
