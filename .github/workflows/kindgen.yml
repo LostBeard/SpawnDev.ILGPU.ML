@@ -1,0 +1,15 @@
+name: Values of small GGUF models (temporary)
+on: { push: { branches: [tuvok/tflgen] } }
+permissions: { contents: read }
+jobs:
+  gen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v5
+    - run: |
+        pip install -q numpy; mkdir /tmp/l; curl -sL https://github.com/ggml-org/llama.cpp/releases/download/b13714/llama-b13714-bin-ubuntu-x64.tar.gz | tar xz -C /tmp/l; S=$(find /tmp/l -name llama-server -type f | head -1); export LD_LIBRARY_PATH=$(dirname $S)
+        OPENBLAS_NUM_THREADS=1 python tools/gguf-kinds/make_embedding_models.py --server $S --out /tmp/kinds.json --keep /tmp/k --only "jina-bert-v2;jina-bert-v2, six heads, one matrix for gate and up, two norms behind the attention;jina-bert-v2, a reranker with one layer;bert, first row"
+        tail -n 4 /tmp/k/*.log | cut -c1-300
+    - uses: actions/upload-artifact@v4
+      with: { name: values, path: /tmp/kinds.json }
