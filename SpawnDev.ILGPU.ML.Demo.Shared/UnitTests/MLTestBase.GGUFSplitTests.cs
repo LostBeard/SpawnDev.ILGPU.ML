@@ -58,6 +58,7 @@ public abstract partial class MLTestBase
         Check("model.gguf", "model.gguf");
         Check("model-00001-of-00002.safetensors", "model-00001-of-00002.safetensors");
         Check("m-00001-of-00001.gguf", "m-00001-of-00001.gguf");
+        foreach (string digits in new[] { "\u0660\u0660\u0660\u0660", "\uff10\uff10\uff10\uff10" }) Check($"m-{digits}{(char)(digits[0] + 1)}-of-{digits}{(char)(digits[0] + 2)}.gguf", $"m-{digits}{(char)(digits[0] + 1)}-of-{digits}{(char)(digits[0] + 2)}.gguf");      // digits of another script are not a number of a part (found by Data)
         await Task.CompletedTask;
     });
 

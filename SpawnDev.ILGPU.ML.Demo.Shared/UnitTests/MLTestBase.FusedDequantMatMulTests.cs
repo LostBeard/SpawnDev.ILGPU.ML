@@ -470,7 +470,7 @@ public abstract partial class MLTestBase
 
     // EnableMultiRowGemm dequant GEMM oracle (the M>1 prefill paths). The plain FusedMatMulOracle above uses M=2
     // with MultiRowGemm OFF (per-element kernel), so it never exercises EITHER opt-in prefill path. Here we force
-    // EnableMultiRowGemm and cover both: M=40 → the multi-row kernel (2..63, group 64); M=80 → the register-blocked
+    // EnableMultiRowGemm and cover both: M=40 → groups of eight rows (9..63); M=80 → the register-blocked
     // tiled kernel (>=RB_TILE, group 256) with its metadata-cached B-tile load. Non-tile-aligned N=70/M force the
     // bounds/padding handling. On a backend whose max group-X < 256 (CPU) the M=80 case falls back to multi-row.
     // WebGL/WebGPU keep the per-element kernel. All must match the ggml-reference oracle.
@@ -482,6 +482,48 @@ public abstract partial class MLTestBase
     public async Task FusedDequantMatMul_RegBlocked_MatchesOracle_Q4_K() => await MultiRowMatMulOracle(GGMLType.Q4_K, 80);
     [TestMethod]
     public async Task FusedDequantMatMul_RegBlocked_MatchesOracle_Q6_K() => await MultiRowMatMulOracle(GGMLType.Q6_K, 80);
+
+    /// <summary>More rows than eight in groups of eight: every row with the bits its group gives alone, right by the reference, and nothing written behind the last one.</summary>
+    [TestMethod]
+    public async Task FusedDequantMatMul_RowGroups_MatchOracle_Q4_K() => await RowGroups(GGMLType.Q4_K);
+    [TestMethod]
+    public async Task FusedDequantMatMul_RowGroups_MatchOracle_Q6_K() => await RowGroups(GGMLType.Q6_K);
+    [TestMethod]
+    public async Task FusedDequantMatMul_RowGroups_MatchOracle_Q5_K() => await RowGroups(GGMLType.Q5_K);
+    [TestMethod]
+    public async Task FusedDequantMatMul_RowGroups_MatchOracle_Q8_0() => await RowGroups(GGMLType.Q8_0);
+
+    private async Task RowGroups(GGMLType type) => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm) throw new UnsupportedTestException("these two have a kernel of their own for any number of rows");
+        using var _simt = PinSimtGemm(); const int K = 512, N = 70, Most = 63; const float Untouched = -12345f; var rng = new Random(5 + (int)type); int rowBytes = RowBytes(type, K); var weights = new byte[N * rowBytes]; var rows = new float[N][];
+        for (int n = 0; n < N; n++) { var one = MakeBlocks(type, K, rng); Buffer.BlockCopy(one, 0, weights, n * rowBytes, rowBytes); rows[n] = ReferenceDequant(type, one, K); }
+        var input = new float[Most * K]; for (int i = 0; i < input.Length; i++) input[i] = rng.NextSingle() * 2 - 1; bool standard = accelerator.AcceleratorType != AcceleratorType.WebGPU && type is GGMLType.Q4_K or GGMLType.Q6_K;
+        using var inputBuf = accelerator.Allocate1D(input); using var weightBuf = AllocatePadded(accelerator, weights); using var fused = new FusedDequantMatMul(accelerator); int? saved = FusedDequantMatMul.RowGroupsTo;
+        try
+        {
+            int limit = accelerator.MaxGroupSize.X < 256 ? Most : accelerator is not global::ILGPU.Runtime.OpenCL.CLAccelerator card ? 20 : card.Vendor == global::ILGPU.Runtime.OpenCL.CLDeviceVendor.Intel ? Most : card.Vendor == global::ILGPU.Runtime.OpenCL.CLDeviceVendor.Nvidia ? 0 : 16;
+            foreach (int M in new[] { 9, 16, 20, 21, Most })
+            {
+                var blank = Enumerable.Repeat(Untouched, M * N + 64).ToArray(); using var all = accelerator.Allocate1D(blank); using var alone = accelerator.Allocate1D(blank);
+                if (standard)
+                {
+                    // without a number: groups as far as they were measured to be faster on such a device, the tiled product for more, where the device has groups of 256 threads
+                    string expect = M <= limit ? "row-groups" : "tiled"; FusedDequantMatMul.RowGroupsTo = null;
+                    fused.Forward(inputBuf.View.SubView(0, M * K), weightBuf.View, all.View.SubView(0, M * N), M, K, N, type); if (fused.LastGemmKernel != expect) throw new Exception($"{type}, {M} rows went to {fused.LastGemmKernel}, not to {expect}");
+                }
+                FusedDequantMatMul.RowGroupsTo = Most; fused.Forward(inputBuf.View.SubView(0, M * K), weightBuf.View, all.View.SubView(0, M * N), M, K, N, type); string route = fused.LastGemmKernel;
+                for (int first = 0; first < M; first += 8) { int some = Math.Min(8, M - first); fused.ForwardRows(inputBuf.View.SubView(first * K, some * K), weightBuf.View, alone.View.SubView(first * N, some * N), some, K, N, type); }
+                await accelerator.SynchronizeAsync(); var got = await all.CopyToHostAsync<float>(0, blank.Length); var want = await alone.CopyToHostAsync<float>(0, blank.Length);
+                if (route != "row-groups") throw new Exception($"{type}, {M} rows went to {route}"); for (int i = 0; i < blank.Length; i++) if (BitConverter.SingleToInt32Bits(got[i]) != BitConverter.SingleToInt32Bits(want[i])) throw new Exception($"{type}, {M} rows: value {i} is {got[i]:R}, its group alone gives {want[i]:R}");
+                var expected = new float[M * N]; for (int m = 0; m < M; m++) for (int n = 0; n < N; n++) { float sum = 0; for (int k = 0; k < K; k++) sum += input[m * K + k] * rows[n][k]; expected[m * N + n] = sum; }
+                AssertCloseQuant(got[..(M * N)], expected, 2e-3f, $"{type}, {M} rows in groups"); for (int i = M * N; i < got.Length; i++) if (got[i] != Untouched) throw new Exception($"{type}, {M} rows: value {i - M * N} behind the last row was written");
+                FusedDequantMatMul.RowGroupsTo = 0; fused.Forward(inputBuf.View.SubView(0, M * K), weightBuf.View, all.View.SubView(0, M * N), M, K, N, type); if (fused.LastGemmKernel == "row-groups") throw new Exception("0 does not turn it off");
+                await accelerator.SynchronizeAsync(); AssertCloseQuant((await all.CopyToHostAsync<float>(0, blank.Length))[..(M * N)], expected, 2e-3f, $"{type}, {M} rows without groups");
+            }
+        }
+        finally { FusedDequantMatMul.RowGroupsTo = saved; }
+    });
 
     private async Task MultiRowMatMulOracle(GGMLType type, int M) => await RunTest(async accelerator =>
     {

@@ -17,7 +17,7 @@ namespace SpawnDev.ILGPU.ML.GGUF;
 /// </summary>
 public class GGUFSplitStream : Stream
 {
-    private static readonly Regex PartName = new(@"^(?<stem>.*)-(?<no>\d{5})-of-(?<count>\d{5})\.gguf$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex PartName = new(@"^(?<stem>.*)-(?<no>[0-9]{5})-of-(?<count>[0-9]{5})\.gguf$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     private readonly Stream[] _parts;
     private readonly long[] _starts;   // _starts[i] = position of part i's first byte; one more entry: the total length

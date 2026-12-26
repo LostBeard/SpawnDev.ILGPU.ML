@@ -685,7 +685,8 @@ public abstract partial class MLTestBase
 
     /// <summary>
     /// FusedDequantMatMul's tiled GEMM (M &gt; 1: a prefill's rows; <c>ForceTiledGemm</c> so every backend runs it, CUDA's tuned Q4_K / Q6_K kernels included)
-    /// against the host oracle: Q8_0, Q4_K, Q6_K, Q4_0, M = 9, 64, 65 and 200 (a tile, past a tile, several), N = 97 and 130 (past a tile), K = 1536. Added when
+    /// against the host oracle: Q8_0, Q4_K, Q6_K, Q4_0, M = 9, 31, 32 (tiles of 32 x 128), 33, 64, 65 and 200 (tiles of 64 x 64), N = 97 and 130 (past a tile), K = 1536. Fewer
+    /// rows must have the bits they have among 200, whatever the tile's shape, and nothing may be written behind them. Added when
     /// it replaced the per-element kernel for prefills (2026-11-01: a qwen3-4b prefill took 111 s on WebGPU on that kernel).
     /// </summary>
     [TestMethod(Timeout = 300000)]
@@ -715,25 +716,31 @@ public abstract partial class MLTestBase
                         wRows[n] = ReferenceDequant(type, rowBytes, K);
                     }
                     using var weightBuf = AllocatePadded(accelerator, weightBytes);
-                    foreach (int M in new[] { 9, 64, 65, 200 })
-                    {
-                        var input = new float[M * K];
-                        for (int i = 0; i < input.Length; i++) input[i] = (float)(rng.NextDouble() * 2 - 1);
-                        var expected = new double[M * N];
-                        var scale = new double[M * N];                  // sum of |terms|: a float32 sum of K terms is off by up to ~K * eps of it, in any order
-                        for (int m = 0; m < M; m++)
-                            for (int n = 0; n < N; n++)
-                            {
-                                double sum = 0, abs = 0;
-                                for (int k = 0; k < K; k++) { double v = input[m * K + k] * wRows[n][k]; sum += v; abs += Math.Abs(v); }
-                                expected[m * N + n] = sum; scale[m * N + n] = abs;
-                            }
-                        using var inputBuf = accelerator.Allocate1D(input);
-                        using var outBuf = accelerator.Allocate1D<float>(M * N);
-                        fused.Forward(inputBuf.View, weightBuf.View, outBuf.View, M, K, N, type);
-                        var got = await outBuf.CopyToHostAsync<float>(0, M * N);
-                        for (int i = 0; i < got.Length; i++)
+                    const int Most = 200; const float Untouched = -12345f;
+                    var input = new float[Most * K];
+                    for (int i = 0; i < input.Length; i++) input[i] = (float)(rng.NextDouble() * 2 - 1);
+                    var expected = new double[Most * N];
+                    var scale = new double[Most * N];                   // sum of |terms|: a float32 sum of K terms is off by up to ~K * eps of it, in any order
+                    for (int m = 0; m < Most; m++)
+                        for (int n = 0; n < N; n++)
                         {
+                            double sum = 0, abs = 0;
+                            for (int k = 0; k < K; k++) { double v = input[m * K + k] * wRows[n][k]; sum += v; abs += Math.Abs(v); }
+                            expected[m * N + n] = sum; scale[m * N + n] = abs;
+                        }
+                    using var inputBuf = accelerator.Allocate1D(input);
+                    float[]? all = null;
+                    foreach (int M in new[] { Most, 9, 31, 32, 33, 64, 65 })
+                    {
+                        using var outBuf = accelerator.Allocate1D(Enumerable.Repeat(Untouched, M * N + 64).ToArray());
+                        fused.Forward(inputBuf.View.SubView(0, M * K), weightBuf.View, outBuf.View.SubView(0, M * N), M, K, N, type);
+                        if (fused.LastGemmKernel != "tiled" && accelerator.AcceleratorType != AcceleratorType.Wasm) throw new Exception($"{type} M={M} went to {fused.LastGemmKernel}");
+                        var got = await outBuf.CopyToHostAsync<float>(0, M * N + 64);
+                        for (int i = M * N; i < got.Length; i++) if (got[i] != Untouched) throw new Exception($"tiled GEMM {type} M={M} N={N}: value {i - M * N} behind the last row was written");
+                        all ??= got;
+                        for (int i = 0; i < M * N; i++)
+                        {
+                            if (BitConverter.SingleToInt32Bits(got[i]) != BitConverter.SingleToInt32Bits(all[i])) throw new Exception($"tiled GEMM {type} M={M} N={N} @{i}: {got[i]:R}, and among {Most} rows {all[i]:R}");
                             double tol = 2e-3 + 1e-5 * scale[i];
                             if (!(Math.Abs(got[i] - expected[i]) <= tol))
                                 throw new Exception($"tiled GEMM {type} M={M} N={N} mismatch @{i}: got {got[i]}, want {expected[i]:G9} (tol {tol:G3}: 2e-3 + 1e-5 x sum|terms| {scale[i]:G4})");
@@ -742,7 +749,7 @@ public abstract partial class MLTestBase
                 }
         }
         finally { Kernels.FusedDequantMatMul.ForceTiledGemm = saved; }
-        Console.WriteLine($"[TiledGemm] {accelerator.AcceleratorType}: Q8_0 / Q4_K / Q6_K / Q4_0 / F16 / BF16, M = 9, 64, 65, 200, N = 97, 130, K = {K}: match the oracle");
+        Console.WriteLine($"[TiledGemm] {accelerator.AcceleratorType}: Q8_0 / Q4_K / Q6_K / Q4_0 / F16 / BF16, M = 9, 31, 32, 33, 64, 65, 200, N = 97, 130, K = {K}: match the oracle");
     });
 
     /// <summary>

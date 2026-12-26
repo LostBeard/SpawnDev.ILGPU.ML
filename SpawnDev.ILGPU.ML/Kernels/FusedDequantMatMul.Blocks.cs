@@ -59,7 +59,7 @@ public partial class FusedDequantMatMul
         else if (!webGL && _accelerator.MaxGroupSize.X >= TgThreads && K % TgK == 0)
         {
             (_blockTiled ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, BlockLayout, int, int, int>(BlockTiledImpl))
-                (new KernelConfig((M + TgM - 1) / TgM * ((N + TgN - 1) / TgN), TgThreads), input, w, output, s, M, K, N);
+                (TileGroups(M, N), input, w, output, s, M, K, N);
             LastGemmKernel = "blocks-tiled";
         }
         else
@@ -132,25 +132,31 @@ public partial class FusedDequantMatMul
         ReduceRows(output, M, N, n, tid, a0, a1, a2, a3, a4, a5, a6, a7);
     }
 
-    // More rows: TiledGemmImpl with these weights: 64 rows x 64 outputs a group, both tiles once into shared memory, 16 values of K a step.
+    // More rows: TiledGemmImpl with these weights: 64 rows x 64 outputs a group (32 x 128 for up to 32 rows), both tiles once into shared memory, 16 values of K a step.
     private static void BlockTiledImpl(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<float, Stride1D.Dense> output, BlockLayout s, int M, int K, int N)
     {
-        int g = Grid.IdxX, t = Group.IdxX, tilesN = (N + TgN - 1) / TgN, m0 = g / tilesN * TgM, n0 = g % tilesN * TgN, tm = t / 16 * 4, tn = t % 16 * 4;
-        var inputs = SharedMemory.Allocate<float>(TgK * TgM); var weights = SharedMemory.Allocate<float>(TgK * TgN);     // [k][m], [k][n]
+        int rows = TileRows(M), columns = TileOutputs / rows, across = columns / 4;
+        int g = Grid.IdxX, t = Group.IdxX, tilesN = (N + columns - 1) / columns, m0 = g / tilesN * rows, n0 = g % tilesN * columns, tm = t / across * 4, tn = t % across * 4;
+        var inputs = SharedMemory.Allocate<float>(TgK * TgM); var weights = SharedMemory.Allocate<float>(TgK * TgN * 2);     // [k][m], [k][n]
         float c00 = 0f, c01 = 0f, c02 = 0f, c03 = 0f, c10 = 0f, c11 = 0f, c12 = 0f, c13 = 0f, c20 = 0f, c21 = 0f, c22 = 0f, c23 = 0f, c30 = 0f, c31 = 0f, c32 = 0f, c33 = 0f;
         for (int k0 = 0; k0 < K; k0 += TgK)
         {
-            for (int e = t; e < TgM * TgK; e += TgThreads)
+            for (int e = t; e < rows * TgK; e += TgThreads)
             {
-                int r = e / TgK, kk = e % TgK, k = k0 + kk, m = m0 + r, n = n0 + r;
-                inputs[kk * TgM + r] = m < M ? input[(long)m * K + k] : 0f;
-                weights[kk * TgN + r] = n < N ? DecodeBlock(w, n, k, s) : 0f;
+                int r = e / TgK, kk = e % TgK, m = m0 + r;
+                inputs[kk * rows + r] = m < M ? input[(long)m * K + k0 + kk] : 0f;
+            }
+            for (int e = t; e < columns * TgK; e += TgThreads)
+            {
+                int c = e / TgK, kk = e % TgK, n = n0 + c;
+                weights[kk * columns + c] = n < N ? DecodeBlock(w, n, k0 + kk, s) : 0f;
             }
             Group.Barrier();
             for (int kk = 0; kk < TgK; kk++)
             {
-                float a0 = inputs[kk * TgM + tm], a1 = inputs[kk * TgM + tm + 1], a2 = inputs[kk * TgM + tm + 2], a3 = inputs[kk * TgM + tm + 3];
-                float b0 = weights[kk * TgN + tn], b1 = weights[kk * TgN + tn + 1], b2 = weights[kk * TgN + tn + 2], b3 = weights[kk * TgN + tn + 3];
+                int a = kk * rows + tm, b = kk * columns + tn;
+                float a0 = inputs[a], a1 = inputs[a + 1], a2 = inputs[a + 2], a3 = inputs[a + 3];
+                float b0 = weights[b], b1 = weights[b + 1], b2 = weights[b + 2], b3 = weights[b + 3];
                 c00 = float.MultiplyAddEstimate(a0, b0, c00); c01 = float.MultiplyAddEstimate(a0, b1, c01); c02 = float.MultiplyAddEstimate(a0, b2, c02); c03 = float.MultiplyAddEstimate(a0, b3, c03);
                 c10 = float.MultiplyAddEstimate(a1, b0, c10); c11 = float.MultiplyAddEstimate(a1, b1, c11); c12 = float.MultiplyAddEstimate(a1, b2, c12); c13 = float.MultiplyAddEstimate(a1, b3, c13);
                 c20 = float.MultiplyAddEstimate(a2, b0, c20); c21 = float.MultiplyAddEstimate(a2, b1, c21); c22 = float.MultiplyAddEstimate(a2, b2, c22); c23 = float.MultiplyAddEstimate(a2, b3, c23);
