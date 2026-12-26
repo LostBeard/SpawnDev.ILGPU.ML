@@ -1,0 +1,46 @@
+name: Real files against llama.cpp (temporary)
+on:
+  push:
+    branches: [tuvok/q17]
+jobs:
+  real:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - { repo: "mradermacher/Qwen3-1.7B-i1-GGUF", file: "Qwen3-1.7B.i1-IQ3_XS.gguf", unpack: "F32", keep: "", layers: "" }
+        - { repo: "bartowski/Qwen_Qwen3-1.7B-GGUF", file: "Qwen_Qwen3-1.7B-IQ4_XS.gguf", unpack: "F32", keep: "", layers: "" }
+        - { repo: "bartowski/Llama-3.2-1B-Instruct-GGUF", file: "Llama-3.2-1B-Instruct-IQ3_M.gguf", unpack: "F32", keep: "", layers: "" }
+    name: ${{ matrix.file }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults: { run: { shell: bash } }
+    steps:
+    - uses: actions/checkout@v5
+    - uses: actions/setup-dotnet@v5
+      with: { dotnet-version: 10.0.x }
+    - run: |
+        echo '{"sdk":{"version":"10.0.100","rollForward":"latestFeature"}}' > global.json
+        df -h / /mnt | cat; free -g
+        mkdir -p /tmp/real && cd /tmp/real
+        curl -fsSL -o l.tgz https://github.com/ggml-org/llama.cpp/releases/download/b13714/llama-b13714-bin-ubuntu-x64.tar.gz && mkdir l && tar xzf l.tgz -C l
+        curl -fsSL --retry 5 -o "${{ matrix.file }}" "https://huggingface.co/${{ matrix.repo }}/resolve/main/${{ matrix.file }}"
+        S=$(find l -name llama-server -type f | head -1); Q=$(find l -name llama-quantize -type f | head -1); M="${{ matrix.file }}"
+        # a file too large to be unpacked: its first layers alone, for both sides
+        if [ -n "${{ matrix.keep }}" ]; then $Q --prune-layers $(seq -s, ${{ matrix.keep }} $((${{ matrix.layers }}-1))) "$M" short.gguf COPY 4 > p.log 2>&1 || tail -5 p.log; mv short.gguf "$M"; fi
+        # llama.cpp's own products with quantized weights round the inputs to 8 bits: the reference reads the same weights unpacked
+        if [ -n "${{ matrix.unpack }}" ]; then $Q --allow-requantize "$M" unpacked.gguf "${{ matrix.unpack }}" 4 > q.log 2>&1 || tail -5 q.log; M=unpacked.gguf; fi
+        ls -la; python3 $GITHUB_WORKSPACE/realfile/real_ref.py "$S" "$M" ref.json; rm -f unpacked.gguf
+    - name: OpenCL driver
+      run: |
+        curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB | gpg --dearmor | sudo tee /usr/share/keyrings/oneapi.gpg > /dev/null
+        echo "deb [signed-by=/usr/share/keyrings/oneapi.gpg] https://apt.repos.intel.com/oneapi all main" | sudo tee /etc/apt/sources.list.d/oneAPI.list > /dev/null
+        sudo apt-get update -q > /dev/null
+        sudo apt-get install -y -q intel-oneapi-runtime-opencl ocl-icd-opencl-dev clinfo > /dev/null
+        clinfo | grep "Device Name\|Max memory allocation" | head -3
+    - run: dotnet build SpawnDev.ILGPU.ML.Demo -c Release --nologo -v q -clp:ErrorsOnly -p:SpawnDevPrecompileShaders=false
+    - name: Tests
+      env: { PMT_LANES: OpenCLTests, PMT_FILTER: RealFileTrial_, REAL_REF: /tmp/real/ref.json, REAL_OUT: /tmp/real/out.txt, REAL_GGUF: "/tmp/real/${{ matrix.file }}" }
+      run: |
+        dotnet test PlaywrightMultiTest/PlaywrightMultiTest.csproj -c Release --nologo > pmt.log 2>&1 || true
+        cat /tmp/real/out.txt; grep -aE -A2 "Failed|Error Message" pmt.log | cut -c1-600 | sort -u | head -30
