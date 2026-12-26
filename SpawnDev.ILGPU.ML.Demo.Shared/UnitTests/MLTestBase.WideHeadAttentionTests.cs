@@ -56,7 +56,7 @@ public abstract partial class MLTestBase
                 }
                 double e = Math.Sqrt(num / den);
                 worst = Math.Max(worst, e);
-                lines.Add($"{kernel} D {D}{(causal ? " causal GQA 4/2" : "")}: {e:E2}");
+                lines.Add($"{kernel} D {D}{(causal ? " causal GQA" : "")}: {e:E2}");
                 return e;
             }
 
@@ -85,6 +85,7 @@ public abstract partial class MLTestBase
                 foreach (int D in new[] { 512, 384, 256, 128 })
                     await Check(name, 2, 2, 37, 53, D, false);
                 await Check(name, 4, 2, 45, 45, 512, true);
+                await Check(name, 4, 1, 45, 45, 576, true);
             }
 
             if (accelerator.AcceleratorType is AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.WebGPU)

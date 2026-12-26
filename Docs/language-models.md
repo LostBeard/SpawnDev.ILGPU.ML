@@ -12,7 +12,7 @@ string answer = await chat.GenerateAsync(new[] { ("system", "You are brief."), (
 
 `ReplyAsync` gives the answer in its parts, with reasoning and tool calls apart: [Reasoning and tool calls](#reasoning-and-tool-calls).
 
-`CreateFromStreamAsync` is the same for any seekable stream: OPFS in the browser, a ranged HTTP stream, the hub. Give it any file of a split model (`name-00001-of-00003.gguf`) by path and it opens all of them. The
+`CreateFromStreamAsync` is the same for any seekable stream: OPFS in the browser, a ranged HTTP stream, the hub. Give it any file of a split model (`name-00001-of-00003.gguf`) by path and it opens all of them; files with other names, or in other folders, are written one after another with a `|` between them (`model-00001-of-00002.gguf|ngram/table.gguf`), which works wherever the name of a model's file goes. The
 chat format comes from the model.
 
 ## Token ids, statistics, stop rules
@@ -81,8 +81,8 @@ Console.WriteLine($"{support.Kind}: {support.Text}");                           
 
 | Standing | What it means | Kinds (`general.architecture`) |
 |---|---|---|
-| `Checked` | Real files of the kind gave the tokens of llama.cpp, Ollama or PyTorch. | qwen2, qwen3, llama, gemma3, gemma4, qwen35, qwen4exp, gpt-oss, lfm2 |
-| `Expected` | Its rules are built and give llama.cpp's numbers on small models with random weights; no real file was tried. | mistral, mistral3, gemma, gemma2, qwen2moe, qwen3moe, qwen35moe, qwen3vl and qwen3vlmoe (text), lfm2moe, granite, granitemoe, minicpm, internlm2, arcee, seed_oss, smollm3, olmo2, exaone4, glm4, phi3, hunyuan-dense, nanbeige, ernie4_5, muse-glimmer, k2-horizon; gemma4 with experts |
+| `Checked` | Real files of the kind gave the tokens of llama.cpp, Ollama or PyTorch. | qwen2, qwen3, llama, gemma, gemma2, gemma3, gemma4, qwen35, qwen2vl and qwen3vl (text), lfm2, lfm3, mistral3, granite, granitehybrid, minicpm, internlm2, arcee, smollm3, olmo2, exaone4, phi3, hunyuan-dense, nanbeige, ernie4_5, k2-horizon, spark2_5, falcon-h1, mamba2, nemotron_h, glm4, seed_oss, muse-glimmer; with experts qwen4exp, qwen3moe, qwen35moe, qwen2moe, gpt-oss, granitemoe, lfm2moe, minicpm5_moe, deepseek2, qwen3next; for vectors bert, nomic-bert, nomic-bert-moe, gemma-embedding, gemma-embedding2 |
+| `Expected` | Its rules are built and give llama.cpp's numbers on small models with random weights; no real file was tried. | mistral, qwen3vlmoe (text), inkling2, inkling2_loop, nemotron_h_moe, flint, bailingmoe3, kimi-linear, hy_v3, gemma3n (text); gemma4, k2-horizon and granitehybrid with experts; for vectors eurobert, jina-bert-v2 |
 | `NotSupported` | It does not load, or its answers would not be the model's own. | everything else |
 
 `GgufSupport.OfKind("qwen35")` gives the standing of a kind by its name alone, for a list of models. It says nothing about memory; `hub.GetFitAsync` answers both. Not every rule of a kind has a key in the file, so a kind that is not listed is not guessed at. Loading one is still possible and prints a warning.
@@ -144,6 +144,37 @@ string answer = await chat.GenerateAsync(new[] { ("user", "What is on this pictu
 - A picture is resized as the original's processor does it, then every 32 x 32 pixels become one token. `Vision.MaxPixels` (4,194,304, which is 4,096 tokens) and `Vision.MinPixels` set the limits; smaller is faster and takes less
   of the context. A prompt that does not fit with its pictures is refused, not cut.
 - `EncodeAsync` gives its working memory back after each picture.
+
+## Search by meaning, and sorting what was found
+
+Some GGUF models write nothing: they make a vector of a text, and texts that mean alike things have vectors that point the same way. `GgufEmbedder` runs them:
+
+```csharp
+await using var file = File.OpenRead("bge-small-en-v1.5-q8_0.gguf");
+using var embedder = await GgufEmbedder.CreateAsync(accelerator, file);
+
+float[][] documents = await embedder.EmbedAsync(new[] { "The harbour is closed at night.", "Bread needs salt." });
+float[] question = await embedder.EmbedAsync("Represent this sentence for searching relevant passages: when can boats leave?");
+int best = Enumerable.Range(0, documents.Length).MaxBy(i => documents[i].Zip(question, (a, b) => a * b).Sum());
+```
+
+- Kinds: `bert` (bge, bge-m3, MiniLM, E5, mxbai, Arctic), `nomic-bert`, `nomic-bert-moe` (Nomic Embed v2 with experts), `gemma-embedding`, `gemma-embedding2`, `eurobert`, `jina-bert-v2` (Jina Embeddings v2, Jina Reranker v1), and files of `qwen3`, `llama` and the other kinds above that say how their vector is made (`pooling_type`). Where a file does not say it, give `pooling`; the model's page names it.
+- **Many models want words in front of a text** that say what it is for ("search_query: ", "query: ", the sentence above). The file does not hold them. Without them a search finds less.
+- The vectors have length 1, so the product of two is the cosine of the angle between them; `normalize: false` gives them as the model does. `EmbedAsync(text, view)` leaves the vector on the device.
+- `MaxTokens` is the longest text, the model's own limit or 8,192. A longer one is cut at its end; `Tokenizer.Encode(text).Length` tells it before.
+
+A **reranker** reads a question together with a document and says how well the one answers the other. That is slower, as nothing can be computed before the question is there, and finds more: let the vectors choose 50 documents and the reranker sort them.
+
+```csharp
+using var ranker = await GgufEmbedder.CreateAsync(accelerator, rerankerFile);              // ranker.Ranks is true
+float[] scores = await ranker.ScoreAsync("when can boats leave?", documentTexts);          // the more, the better
+```
+
+Qwen3's rerankers give a share between 0 and 1, BERT's (bge-reranker) a number without bounds. `GgufSupport.Of(header).Task` says what a file is for: `Text`, `Embedding` or `Ranking`.
+
+BERT's kinds are computed with the exact GELU and with the marks of the first and the second text, as the models were trained. llama.cpp takes GELU's tanh form and one mark for both, so its numbers differ: by 0.1 to 1 % of a vector's largest value, and a reranker's score by up to 16 %.
+
+Two things that files leave out: `embeddinggemma-300M` without `dense_2.weight` and `dense_3.weight` (unsloth's) gives vectors that have nothing to do with the original's, and all files of Nomic Embed v2 with experts lack a bias (cosine 0.999 with the original). `GgufSupport.Missing` says so.
 
 ## Checked against
 

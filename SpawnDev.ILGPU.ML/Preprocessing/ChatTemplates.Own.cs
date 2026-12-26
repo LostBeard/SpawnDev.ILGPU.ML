@@ -20,13 +20,13 @@ public static partial class ChatTemplates
     }
 
     /// <summary>The prompt as the file's own template writes it, with the ids that end an answer. What came with the conversation is never read as a control token, whatever is written in it.</summary>
-    /// <param name="pictures">How many pictures stand before the text of each message, or null: the template gets them as parts of the message, and has to write one <c>&lt;|image_pad|&gt;</c> for each.</param>
+    /// <param name="pictures">How many pictures stand before the text of each message, or null: the template gets them as parts of the message, and has to write one token for each (<c>&lt;|image_pad|&gt;</c>, Gemma 4: <c>&lt;|image|&gt;</c>).</param>
     /// <exception cref="NotSupportedException">The template does not take this conversation; the message says what it objects to.</exception>
     internal static (int[] PromptIds, int[] StopTokenIds) BuildOwnPrompt(GGUF.GGUFModel model, SentencePieceTokenizer tok, IReadOnlyList<(string Role, string Content)> messages, bool thinking, IReadOnlyList<string>? toolsJson, DateTime? now = null,
         IReadOnlyList<int>? pictures = null)
     {
         var text = RenderOwn(model, tok, messages, thinking, toolsJson, now, pictures); var ids = EncodeOwn(model, tok, text);
-        if (pictures?.Sum() is > 0 and int shown && (!tok.TryGetId("<|image_pad|>", out int picture) || ids.Count(i => i == picture) != shown)) throw new NotSupportedException($"{model.Name}: its chat template does not write the pictures");
+        if (pictures?.Sum() is > 0 and int shown && (!tok.TryGetId(GGUF.GGUFGraphBuilder.PictureToken(model), out int picture) || ids.Count(i => i == picture) != shown)) throw new NotSupportedException($"{model.Name}: its chat template does not write the pictures");
         if (AddsBos(model) && tok.BosId >= 0 && (ids.Count == 0 || ids[0] != tok.BosId)) ids.Insert(0, tok.BosId);
         return (ids.ToArray(), EndsOfAnswer(model, tok));
     }

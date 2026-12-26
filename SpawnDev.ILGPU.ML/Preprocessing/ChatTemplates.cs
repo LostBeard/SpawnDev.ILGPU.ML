@@ -442,7 +442,7 @@ public static partial class ChatTemplates
     /// conversation it does not take, ChatML (the most common) when nothing is known.
     /// The returned stop ids should be added to the generator's stop set alongside EOS.
     /// </summary>
-    /// <param name="pictures">How many pictures stand before the text of each message, or null. For models that take them (<see cref="GGUF.GGUFGraphBuilder.TakesPictures"/>); each is one <c>&lt;|image_pad|&gt;</c>.</param>
+    /// <param name="pictures">How many pictures stand before the text of each message, or null. For models that take them (<see cref="GGUF.GGUFGraphBuilder.TakesPictures"/>); each is one token in the prompt (<c>&lt;|image_pad|&gt;</c>, Gemma 4: <c>&lt;|image|&gt;</c>), which the generator makes as many as the picture has rows.</param>
     public static (int[] PromptIds, int[] StopTokenIds) BuildChatPrompt(GGUF.GGUFModel model,
         SentencePieceTokenizer tok, IReadOnlyList<(string Role, string Content)> messages, bool thinking = true,
         IReadOnlyList<string>? toolsJson = null, IReadOnlyList<int>? pictures = null)
@@ -465,7 +465,7 @@ public static partial class ChatTemplates
         // <|channel>thought reasoning bloats the output and can truncate a long tool call before its closing
         // args (dropping required params), so a tool turn must emit the call directly and compactly.
         if (format == ChatFormat.Gemma4)
-            return (BuildGemma4MultiTurnPromptTokens(tok, messages, thinking && !hasTools, toolsJson: hasTools ? toolsJson : null, emptyThinking: ClosesThinking(model.GetMetadataString("tokenizer.chat_template"))),
+            return (BuildGemma4MultiTurnPromptTokens(tok, messages, thinking && !hasTools, toolsJson: hasTools ? toolsJson : null, emptyThinking: ClosesThinking(model.GetMetadataString("tokenizer.chat_template")), pictures: pictures),
                     Ids(tok, "<turn|>"));
         if (format == ChatFormat.Qwen4)   // its own first system turn and tool section: nothing below applies
             return (BuildQwen4PromptTokens(tok, messages, thinking, hasTools ? toolsJson : null, pictures: pictures), Ids(tok, "<|im_end|>"));

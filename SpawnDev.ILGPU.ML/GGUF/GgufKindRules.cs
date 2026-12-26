@@ -30,6 +30,8 @@ internal readonly record struct GgufKindRules()
     public bool NeverTurns { get; init; }
     public int StraightEvery { get; init; }
     public bool TurnsWindowsOnly { get; init; }
+    /// <summary>The file says for each block whether it turns them.</summary>
+    public bool[]? TurnsIn { get; init; }
     /// <summary>The norms of the queries and keys stand behind the turning. Their weights differ along a head, so the order counts.</summary>
     public bool TurnsBeforeNorm { get; init; }
     /// <summary>Queries grow with their position: by 1 + this * ln(1 + position / <see cref="StretchEvery"/>), in whole steps.</summary>
@@ -50,11 +52,17 @@ internal readonly record struct GgufKindRules()
 
     /// <summary>The MLP is down(relu(up(x))^2), without a gate.</summary>
     public bool SquaredRelu { get; init; }
+    /// <summary>The experts have no gate and the exact GELU between their two matrices.</summary>
+    public bool GeluExperts { get; init; }
+    /// <summary>The MLP's gate goes through GELU in its exact form, with the error function.</summary>
+    public bool ExactGelu { get; init; }
 
     /// <summary>An expert's weight is its share of the softmax over all experts, not over the chosen ones.</summary>
     public bool ShareOfAll { get; init; }
     /// <summary>An expert's weight comes from its own sigmoid, not from the softmax.</summary>
     public bool SigmoidExperts { get; init; }
+    /// <summary>The sum of the chosen experts' sigmoids counts as it is, however small.</summary>
+    public bool AnySum { get; init; }
     /// <summary>What the weights of the experts are multiplied by.</summary>
     public float ExpertScale { get; init; } = 1;
     /// <summary>How often the blocks are gone through, and whether the final norm stands between two times.</summary>
@@ -65,17 +73,26 @@ internal readonly record struct GgufKindRules()
     public static string[] Keys(string kind) => kind.ToLowerInvariant() switch
     {
         "gemma2" => new[] { "attn_logit_softcapping" },
-        "granite" or "granitemoe" => new[] { "embedding_scale", "residual_scale", "logit_scale", "attention.scale" },
+        "gemma3n" => new[] { "altup.active_idx", "altup.num_inputs", "activation_sparsity_scale" },
+        "granite" or "granitemoe" or "granitehybrid" => new[] { "embedding_scale", "residual_scale", "logit_scale", "attention.scale" },
         "minicpm" => new[] { "embedding_scale", "residual_scale", "logit_scale" },
         "mistral3" => new[] { "attention.temperature_scale" },
         "nanbeige" => new[] { "num_loops", "skip_loop_final_norm" },
         "muse-glimmer" => new[] { "logit_scale" },
+        "nemotron_h" or "nemotron_h_moe" => new[] { "expert_weights_scale", "expert_weights_norm", "moe_latent_size" },
+        "deepseek2" => new[] { "attention.q_lora_rank", "attention.kv_lora_rank", "attention.key_length_mla", "attention.value_length_mla", "expert_weights_scale", "expert_weights_norm" },
+        "bailingmoe3" => new[] { "attention.q_lora_rank", "attention.kv_lora_rank", "attention.key_length_mla", "attention.value_length_mla", "kda.head_dim", "kda.safe_gate", "kda.gate_lower_bound", "expert_weights_scale", "expert_weights_norm" },
+        "kimi-linear" => new[] { "attention.q_lora_rank", "attention.kv_lora_rank", "attention.key_length_mla", "attention.value_length_mla", "kda.head_dim", "expert_weights_scale" },
         "k2-horizon" => new[] { "attention.group_norm_groups", "expert_weights_scale", "expert_weights_norm" },
+        "minicpm5_moe" or "hy_v3" => new[] { "expert_weights_scale", "expert_weights_norm" },
+        "flint" => new[] { "attention.rope_pattern", "expert_weights_scale", "expert_weights_norm" },
+        "inkling2" or "inkling2_loop" => new[] { "vocab_size_unpadded", "attention.relative_length", "attention.relative_extent", "attention.qk_clip", "attention.relative_clip", "attention.log_scale_floor", "attention.log_scale_alpha",
+            "activation.situ_beta", "activation.situ_linear_beta", "attn_res.block_size", "expert_weights_scale", "loop.count", "loop.start", "loop.end", "loop.gate_rank", "loop.varying" },
         _ => Array.Empty<string>(),
     };
 
     /// <summary>Whether a block turns its queries and keys by their positions.</summary>
-    public bool Turns(int layer, bool windowed, bool hasWindows) => !NeverTurns && (StraightEvery <= 0 || (layer + 1) % StraightEvery != 0) && (!TurnsWindowsOnly || windowed || !hasWindows);
+    public bool Turns(int layer, bool windowed, bool hasWindows) => TurnsIn != null ? TurnsIn[layer] : !NeverTurns && (StraightEvery <= 0 || (layer + 1) % StraightEvery != 0) && (!TurnsWindowsOnly || windowed || !hasWindows);
 
     public static GgufKindRules Of(GGUFModel model)
     {
@@ -87,15 +104,25 @@ internal readonly record struct GgufKindRules()
             case "gemma" or "gemma4": return new() { EmbeddingScale = MathF.Sqrt(embd) };
             // the largest of each has scores by the width of the embedding over the heads, which is not the width of a head there (Gemma's config.py: query_pre_attn_scalar)
             case "gemma2": return new() { EmbeddingScale = MathF.Sqrt(embd), ScoreScale = blocks == 46 ? 1f / MathF.Sqrt(embd / heads) : 0f, ScoreCap = Key("attn_logit_softcapping", 50f), WindowPeriod = 2, Window = 4096, WindowsScaled = true };
+            case "gemma-embedding" or "gemma-embedding2": return new() { EmbeddingScale = MathF.Sqrt(embd), WindowPeriod = 6, WindowRopeBase = 10000f };
+            case "gemma3n": return new() { EmbeddingScale = MathF.Sqrt(embd), WindowPeriod = 5, WindowRopeBase = 10000f };
             case "gemma3": return new() { EmbeddingScale = MathF.Sqrt(embd), ScoreScale = blocks == 62 ? 1f / MathF.Sqrt(embd / heads) : 0f, WindowPeriod = 6, WindowRopeBase = 10000f };
             case "gpt-oss" or "gptoss": return new() { WindowPeriod = 2, WindowsScaled = true };                // blocks 0, 2, 4, ... are windowed; the file does not say so either
-            case "granite" or "granitemoe":
+            case "granite" or "granitemoe" or "granitehybrid":
                 return new() { EmbeddingScale = Factor("embedding_scale", 1f), ResidualScale = Factor("residual_scale", 1f), LogitDivisor = Factor("logit_scale", 1f), ScoreScale = Key("attention.scale", 0f),
                     NeverTurns = model.Metadata.TryGetValue($"{a}.rope.scaling.finetuned", out var turned) && turned is false };
             // files from before the three keys: the numbers of MiniCPM's configuration, whose logits are divided by the width over 256
             case "minicpm": return new() { EmbeddingScale = Factor("embedding_scale", 12f), ResidualScale = Factor("residual_scale", 1.4f / MathF.Sqrt(Math.Max(1, blocks))), LogitDivisor = Factor("logit_scale", embd / 256f) };
             case "mistral3": return new() { Stretch = Key("attention.temperature_scale", 0f), StretchEvery = (int)Math.Max(1, model.GetMetadataInt($"{a}.rope.scaling.original_context_length", model.GetMetadataInt($"{a}.context_length", 0))) };
+            case "nomic-bert-moe": return new() { ShareOfAll = true, GeluExperts = true };
+            case "deepseek2":
+            {
+                // files from before the key: softmax, except in GLM-4.7-Flash, which llama.cpp knows by its size
+                long gating = model.GetMetadataInt($"{a}.expert_gating_func", 0), words = model.FindTensor("token_embd.weight") is { Dimensions.Length: 2 } table ? table.Dimensions[1] : 0;
+                return new() { SigmoidExperts = gating == 2 || gating == 0 && model.BlockCount is 47 or 48 && words == 154880, ExpertScale = Factor("expert_weights_scale", 1f), ShareOfAll = !(model.Metadata.TryGetValue($"{a}.expert_weights_norm", out var even) && even is true) };
+            }
             case "qwen2moe": return new() { ShareOfAll = true };
+            case "inkling2" or "inkling2_loop": return new() { SigmoidExperts = true, AnySum = true, ExpertScale = Factor("expert_weights_scale", 1f) };      // the rest: GGUFGraphBuilder.Inkling.cs
             case "lfm2moe": return new() { SigmoidExperts = model.GetMetadataInt($"{a}.expert_gating_func", 1) == 2 };        // llama.cpp reads no expert_weights_scale for them
             case "lfm2": return new() { WindowPeriod = int.MaxValue, WindowsScaled = true };                    // a window in the file holds for every block with heads
             case "k2-horizon":
@@ -103,6 +130,16 @@ internal readonly record struct GgufKindRules()
                 long groups = Math.Max(1, model.GetMetadataInt($"{a}.attention.group_norm_groups", 1)); if (embd % groups != 0) throw new InvalidDataException($"GGUF: {a}.attention.group_norm_groups is {groups}, for {embd} values");
                 return new() { NormGroups = (int)groups, HeadsHaveOwnNorms = true, SoftGate = true, SigmoidExperts = model.GetMetadataInt($"{a}.expert_gating_func", 2) != 1, ExpertScale = Factor("expert_weights_scale", 1f),
                     ShareOfAll = !(model.Metadata.TryGetValue($"{a}.expert_weights_norm", out var normed) && normed is true) };
+            }
+            case "minicpm5_moe" or "hy_v3" or "bailingmoe3":
+                return new() { SigmoidExperts = model.GetMetadataInt($"{a}.expert_gating_func", 2) != 1, ExpertScale = Factor("expert_weights_scale", 1f), ShareOfAll = !(model.Metadata.TryGetValue($"{a}.expert_weights_norm", out var shares) && shares is true) };
+            // nothing turns in it, and its experts' weights always sum to one, whatever the file says (llama.cpp: kimi-linear.cpp)
+            case "kimi-linear": return new() { NeverTurns = true, SigmoidExperts = model.GetMetadataInt($"{a}.expert_gating_func", 2) != 1, ExpertScale = Factor("expert_weights_scale", 1f) };
+            case "flint":
+            {
+                if (model.Metadata.GetValueOrDefault($"{a}.attention.rope_pattern") is not Array turning || turning.Length < blocks) throw new InvalidDataException($"GGUF: {a}.attention.rope_pattern has no entry for each of {blocks} blocks");
+                return new() { WindowsScaled = true, TurnsIn = turning.Cast<object>().Select(Convert.ToBoolean).ToArray(), SigmoidExperts = model.GetMetadataInt($"{a}.expert_gating_func", 1) == 2, ExpertScale = Factor("expert_weights_scale", 1f),
+                    ShareOfAll = !(model.Metadata.TryGetValue($"{a}.expert_weights_norm", out var weights) && weights is true) };
             }
             case "nanbeige":
             {
@@ -116,6 +153,9 @@ internal readonly record struct GgufKindRules()
             case "hunyuan-dense": return new() { TurnsBeforeNorm = true };
             case "smollm3": return new() { StraightEvery = 4 };
             case "arcee": return new() { SquaredRelu = true };
+            case "nemotron_h" or "nemotron_h_moe":
+                return new() { SquaredRelu = true, NeverTurns = true, SigmoidExperts = true, ExpertScale = Factor("expert_weights_scale", 1f), ShareOfAll = !(model.Metadata.TryGetValue($"{a}.expert_weights_norm", out var weighed) && weighed is true) };
+            case "spark2_5": return new() { WindowsScaled = true, ExactGelu = true };        // which blocks have the window, the file says
             default: return a.StartsWith("gemma", StringComparison.OrdinalIgnoreCase) ? new() { EmbeddingScale = MathF.Sqrt(embd) } : new();
         }
     }

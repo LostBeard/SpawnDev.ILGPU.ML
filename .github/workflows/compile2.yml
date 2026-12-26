@@ -1,0 +1,18 @@
+name: Compile library and tests (temporary)
+on:
+  push:
+    branches: [tuvok/compile2]
+permissions:
+  contents: read
+concurrency: { group: tuvok-compile2, cancel-in-progress: true }
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults: { run: { shell: bash } }
+    steps:
+    - uses: actions/checkout@v5
+    - uses: actions/setup-dotnet@v5
+      with: { dotnet-version: 10.0.x }
+    - run: echo '{"sdk":{"version":"10.0.100","rollForward":"latestFeature"}}' > global.json
+    - run: dotnet build SpawnDev.ILGPU.ML.Demo.Shared/SpawnDev.ILGPU.ML.Demo.Shared.csproj -c Release --nologo -v q -clp:ErrorsOnly -p:SpawnDevPrecompileShaders=false

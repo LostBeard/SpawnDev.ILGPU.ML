@@ -70,7 +70,7 @@ public sealed class GGUFDecodeKVCache : IDisposable
     private interface INarrowStores : IDisposable
     {
         long DeviceBytes { get; }
-        void Allocate(int layer, long values);
+        void Allocate(int layer, long values, bool once);
         Task WriteAsync(int layer, ArrayView1D<float, Stride1D.Dense> k, ArrayView1D<float, Stride1D.Dense> v, long at, long count);
         Task WidenAsync(int layer, bool isKey, ArrayView1D<float, Stride1D.Dense> to);
         Tensor Wrap(int layer, bool isKey, int[] shape, string name);
@@ -89,8 +89,8 @@ public sealed class GGUFDecodeKVCache : IDisposable
         private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, float>? _toNarrow;
         private Action<Index1D, ArrayView1D<T, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _toFloat;
 
-        public long DeviceBytes => _k.Concat(_v).Sum(b => b?.LengthInBytes ?? 0) + (_scratch?.LengthInBytes ?? 0);
-        public void Allocate(int layer, long values) { _k[layer] = cache._accelerator.Allocate1D<T>(values); _v[layer] = cache._accelerator.Allocate1D<T>(values); }
+        public long DeviceBytes => _k.Concat(_v).Distinct().Sum(b => b?.LengthInBytes ?? 0) + (_scratch?.LengthInBytes ?? 0);
+        public void Allocate(int layer, long values, bool once) { _k[layer] = cache._accelerator.Allocate1D<T>(values); _v[layer] = once ? _k[layer] : cache._accelerator.Allocate1D<T>(values); }
         public Tensor Wrap(int layer, bool isKey, int[] shape, string name) => Tensor.FromLowP((isKey ? _k : _v)[layer]!.View, type, shape, name);
 
         // Converts into a CONTIGUOUS scratch (the kernel writes its OWN index: WebGL-safe), then one copy scratch → store. K and V share the scratch, so V waits for K's copy.
@@ -100,6 +100,7 @@ public sealed class GGUFDecodeKVCache : IDisposable
             _toNarrow ??= cache._accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<T, Stride1D.Dense>, float>(NarrowImpl<T>);
             _toNarrow((int)count, k, scratch, most);
             await cache.CaptureSafeCopy(_k[layer]!.View.SubView(at, count), scratch.SubView(0, count)).ConfigureAwait(false);
+            if (_v[layer] == _k[layer]) return;
             _toNarrow((int)count, v, scratch, most);
             await cache.CaptureSafeCopy(_v[layer]!.View.SubView(at, count), scratch.SubView(0, count)).ConfigureAwait(false);
         }
@@ -144,7 +145,7 @@ public sealed class GGUFDecodeKVCache : IDisposable
         /// </remarks>
         private ArrayView1D<T, Stride1D.Dense> Scratch() => (_scratch ??= cache._accelerator.Allocate1D<T>(cache._layers.Max(l => (long)l.KvHeads * cache._maxSeqLen * l.HeadDim))).View;
 
-        public void Dispose() { foreach (var b in _k.Concat(_v)) b?.Dispose(); _scratch?.Dispose(); }
+        public void Dispose() { foreach (var b in _k.Concat(_v).Distinct()) b?.Dispose(); _scratch?.Dispose(); }
     }
 
     /// <summary>Max tokens the cache can hold.</summary>
@@ -163,7 +164,7 @@ public sealed class GGUFDecodeKVCache : IDisposable
         {
             long n = 0;
             foreach (var lc in _layers)
-                n += (lc.Kf?.LengthInBytes ?? 0) + (lc.Vf?.LengthInBytes ?? 0)
+                n += (lc.Kf?.LengthInBytes ?? 0) + (ValuesAreKeys ? 0 : lc.Vf?.LengthInBytes ?? 0)
                    + (lc.PackK?.LengthInBytes ?? 0) + (lc.PackV?.LengthInBytes ?? 0);
             n += _narrow?.DeviceBytes ?? 0;
             foreach (var r in _retired) if (r is MemoryBuffer mb && !mb.IsDisposed) n += mb.LengthInBytes;
@@ -175,11 +176,13 @@ public sealed class GGUFDecodeKVCache : IDisposable
     /// Allocate the cache. <paramref name="kvHeadsPerLayer"/> / <paramref name="headDimPerLayer"/> are the
     /// per-layer attention geometry (gemma4 interleaves sliding/global with different values).
     /// A block with 0 KV heads (short conv, Gated DeltaNet) gets no store, and using it throws; <see cref="GGUF.GGUFGraphBuilder.GetKvCacheGeometry"/>
-    /// makes both arrays from a model. <paramref name="precision"/> defaults to bf16 (the production VRAM win — half the KV footprint).
+    /// makes both arrays from a model, and <see cref="ForModel"/> the whole store. <paramref name="precision"/> defaults to bf16 (the production VRAM win — half the KV footprint).
+    /// <paramref name="valuesAreKeys"/>: the model's keys hold its values (<see cref="GGUF.GGUFGraphBuilder.ValuesAreKeys"/>), so one store serves for both.
     /// </summary>
     public GGUFDecodeKVCache(Accelerator accelerator, int[] kvHeadsPerLayer, int[] headDimPerLayer,
-        int maxSeqLen = 4096, KVCachePrecision precision = KVCachePrecision.BF16)
+        int maxSeqLen = 4096, KVCachePrecision precision = KVCachePrecision.BF16, bool valuesAreKeys = false)
     {
+        ValuesAreKeys = valuesAreKeys;
         if (kvHeadsPerLayer.Length != headDimPerLayer.Length)
             throw new ArgumentException("kvHeadsPerLayer and headDimPerLayer must have the same length (one per layer).");
         _accelerator = accelerator;
@@ -200,14 +203,23 @@ public sealed class GGUFDecodeKVCache : IDisposable
             var lc = new LayerCache { KvHeads = kvHeads, HeadDim = hd };
             _layers[i] = lc;
             if (kvHeads == 0) continue;   // a block without attention keeps no K/V: nothing to allocate
-            if (_narrow != null) _narrow.Allocate(i, elems);   // half the f32 footprint
+            if (_narrow != null) _narrow.Allocate(i, elems, valuesAreKeys);   // half the f32 footprint
             else
             {
                 lc.Kf = accelerator.Allocate1D<float>(elems);
-                lc.Vf = accelerator.Allocate1D<float>(elems);
+                lc.Vf = valuesAreKeys ? lc.Kf : accelerator.Allocate1D<float>(elems);
             }
         }
     }
+
+    /// <summary>The store a model needs for contexts of <paramref name="maxSeqLen"/> tokens.</summary>
+    public static GGUFDecodeKVCache ForModel(Accelerator accelerator, GGUF.GGUFModel model, int maxSeqLen = 4096, KVCachePrecision precision = KVCachePrecision.BF16)
+    {
+        var (heads, widths) = GGUF.GGUFGraphBuilder.GetKvCacheGeometry(model); return new(accelerator, heads, widths, maxSeqLen, precision, GGUF.GGUFGraphBuilder.ValuesAreKeys(model));
+    }
+
+    /// <summary>One store holds keys and values: what is written as values is taken to be the keys and is not stored again.</summary>
+    public bool ValuesAreKeys { get; }
 
     // CUDA: a stream-ordered device-to-device enqueue (cuMemcpyAsync on DefaultStream, NO host
     // SynchronizeStream). This is (a) CUDA-graph-CAPTURE-safe — a synchronize is illegal during
@@ -254,7 +266,7 @@ public sealed class GGUFDecodeKVCache : IDisposable
             // their producing kernel on Wasm — a sync CopyFrom of a node output silently races there).
             await Task.WhenAll(
                 CaptureSafeCopy(lc.Kf!.View.SubView(dstOff, count), k.SubView(0, count)),
-                CaptureSafeCopy(lc.Vf!.View.SubView(dstOff, count), v.SubView(0, count))).ConfigureAwait(false);
+                ValuesAreKeys ? Task.CompletedTask : CaptureSafeCopy(lc.Vf!.View.SubView(dstOff, count), v.SubView(0, count))).ConfigureAwait(false);
         }
     }
 
@@ -350,7 +362,7 @@ public sealed class GGUFDecodeKVCache : IDisposable
     {
         foreach (var lc in _layers)
         {
-            lc.Kf?.Dispose(); lc.Vf?.Dispose();
+            lc.Kf?.Dispose(); if (!ValuesAreKeys) lc.Vf?.Dispose();
             lc.PackK?.Dispose(); lc.PackV?.Dispose();
         }
         _narrow?.Dispose();

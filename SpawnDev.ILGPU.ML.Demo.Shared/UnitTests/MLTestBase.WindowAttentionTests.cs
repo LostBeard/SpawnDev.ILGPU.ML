@@ -195,4 +195,43 @@ public abstract partial class MLTestBase
         }
         finally { plan?.Dispose(); session.DisableGGUFDecode(); }
     }
+
+    /// <summary>
+    /// A window without causality holds both ways (embeddinggemma): each query sees the keys less than the window away from it, before and behind. Against float64 on every kernel the device can take, with texts shorter than the
+    /// window, as long as it, a little longer and much longer, grouped heads, sinks and both layouts. What a query must not see decides the result: the values grow with their position, so one key too many or too few shows.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task FusedAttention_WindowBothWays_MatchesFloat64() => await RunTest(async accelerator =>
+    {
+        using var fa = new FusedAttentionKernel(accelerator); var rng = new Random(63); double worst = 0; int runs = 0;
+        float[] R(int n, float by = 1f) { var a = new float[n]; for (int i = 0; i < n; i++) a[i] = (float)(rng.NextDouble() * 2 - 1) * by; return a; }
+        await OnEachAttentionKernel(async kernels =>
+        {
+            int c = 0;
+            foreach (var (H, KvH, D, n, window, sinks) in new[] { (3, 1, 256, 40, 9, 0), (4, 2, 64, 33, 33, 4), (4, 4, 64, 33, 32, 0), (4, 2, 48, 30, 20, 0), (2, 2, 128, 25, 1, 2), (4, 1, 64, 70, 17, 0), (2, 1, 64, 5, 9, 0) })
+            {
+                bool seqMajor = c++ % 2 == 0; float scale = 3f / MathF.Sqrt(D); float[] q = R(H * n * D), k = R(KvH * n * D), v = R(KvH * n * D), sink = R(Math.Max(1, sinks), 3f);
+                int QAt(int h, int s) => (seqMajor ? s * H + h : h * n + s) * D; int KvAt(int h, int j) => (seqMajor ? j * KvH + h : h * n + j) * D;
+                for (int h = 0; h < KvH; h++) for (int j = 0; j < n; j++) for (int d = 0; d < D; d++) v[KvAt(h, j) + d] += j;
+                var want = new double[H * n * D];
+                for (int h = 0; h < H; h++) for (int s = 0; s < n; s++)
+                {
+                    int first = Math.Max(0, s - window + 1), last = Math.Min(n - 1, s + window - 1), g = h / (H / KvH), o = QAt(h, s);
+                    var scores = Enumerable.Range(first, last - first + 1).Select(j => { double x = 0; int b = KvAt(g, j); for (int d = 0; d < D; d++) x += (double)q[o + d] * k[b + d]; return x * scale; }).ToArray();
+                    double max = scores.Max(); if (sinks > 0) max = Math.Max(max, sink[h]); double sum = scores.Sum(x => Math.Exp(x - max)) + (sinks > 0 ? Math.Exp(sink[h] - max) : 0);
+                    for (int i = 0; i < scores.Length; i++) { double w = Math.Exp(scores[i] - max) / sum; int b = KvAt(g, first + i); for (int d = 0; d < D; d++) want[o + d] += w * v[b + d]; }
+                }
+                using var qb = accelerator.Allocate1D(q); using var kb = accelerator.Allocate1D(k); using var vb = accelerator.Allocate1D(v); using var sb = accelerator.Allocate1D(sink); using var ob = accelerator.Allocate1D(Enumerable.Repeat(-7f, want.Length + 8).ToArray());
+                long before = fa.WindowedCalls;
+                fa.ForwardStrided<float>(qb.View, kb.View, vb.View, ob.View.SubView(0, want.Length), H, KvH, n, n, D, false, window, 0, scale, n * D, sinks > 0 ? sb.View : (ArrayView1D<float, Stride1D.Dense>?)null, sinks, seqMajor, seqMajor, seqMajor);
+                await accelerator.SynchronizeAsync(); var got = await ob.CopyToHostAsync<float>(0, want.Length + 8);
+                string what = $"{kernels}, {H} / {KvH} heads of {D}, {n} positions, window {window}, {sinks} sinks, {(seqMajor ? "sequence" : "heads")} first";
+                if (fa.WindowedCalls - before != (window < n ? 1 : 0)) throw new Exception($"{what}: {fa.WindowedCalls - before} attentions walked their window");
+                for (int i = 0; i < want.Length; i++) { double off = Math.Abs(got[i] - want[i]); worst = Math.Max(worst, off); if (!(off <= 2e-3)) throw new Exception($"{what}: value {i} is {got[i]:G7}, float64 gives {want[i]:G7}"); }
+                for (int i = want.Length; i < got.Length; i++) if (got[i] != -7f) throw new Exception($"{what}: wrote behind its outputs");
+                runs++;
+            }
+        });
+        Console.WriteLine($"[WindowBothWays] {accelerator.AcceleratorType}: {runs} attentions, worst {worst:E1}");
+    });
 }

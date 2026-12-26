@@ -139,7 +139,7 @@ public abstract partial class MLTestBase
     {
         int heads = 4, kvHeads = 2, hd = 8;
         var notes = new List<string>();
-        foreach (var (seq, kvOffset, window, seqKV, causal) in new[] { (5, 0, 0, 5, 1), (5, 2, 0, 7, 1), (5, 0, 3, 5, 1), (19, 0, 0, 19, 1), (19, 3, 0, 22, 1), (6, 0, 0, 18, 0) })
+        foreach (var (seq, kvOffset, window, seqKV, causal) in new[] { (5, 0, 0, 5, 1), (5, 2, 0, 7, 1), (5, 0, 3, 5, 1), (19, 0, 0, 19, 1), (19, 3, 0, 22, 1), (6, 0, 0, 18, 0), (19, 2, 4, 23, 0) })
         {
             var q = RandomFloats(seq * heads * hd, seed: 541 + kvOffset); var k = RandomFloats(seqKV * kvHeads * hd, seed: 542 + window);
             var v = RandomFloats(seqKV * kvHeads * hd, seed: 543); var dout = RandomFloats(seq * heads * hd, seed: 544);
@@ -156,7 +156,7 @@ public abstract partial class MLTestBase
                         var sc = new double[seqKV]; double m = double.NegativeInfinity;
                         for (int j = 0; j < seqKV; j++)
                         {
-                            bool ok = (causal == 0 || j <= qp) && (window == 0 || qp - j < window);
+                            bool ok = (causal == 0 || j <= qp) && (window == 0 || Math.Abs(qp - j) < window);
                             if (!ok) { sc[j] = double.NegativeInfinity; continue; }
                             double s = 0; for (int e = 0; e < hd; e++) s += qv[(i * heads + h) * hd + e] * kv[(j * kvHeads + g) * hd + e];
                             sc[j] = s * scale; m = Math.Max(m, sc[j]);
@@ -392,7 +392,7 @@ public abstract partial class MLTestBase
     /// The fused (flash) attention backward (BackwardKernels.UseFlashAttentionBackward, head dim 128, Kernels/MmaFlashAttnBwd.Generated.cs) on both
     /// tensor-core paths (bf16 on sm_80; scaled f16 on sm_75, forced here through ForceSm75Mma) against the fp32 GEMM path, over the mask shapes it
     /// skips blocks for: causal, causal at a kv offset (153 keys), dout x 1e-6 (below f16's normal range), a sliding window, and non-causal with more
-    /// keys than queries; four query heads on one kv head (G = 4) and on two (G = 2). Relative to each output's largest value. Added 2026-11-05.
+    /// keys than queries, without and with a window to both sides; four query heads on one kv head (G = 4) and on two (G = 2). Relative to each output's largest value. Added 2026-11-05.
     /// </summary>
     [TestMethod]
     public async Task Backward_Attention_Flash_MatchFp32() => await RunTest(async accelerator =>
@@ -405,7 +405,7 @@ public abstract partial class MLTestBase
         try
         {
             foreach (var (seq, kvOffset, seqKV, doutScale, causal, window, kvHeads) in new[] {
-                (150, 0, 150, 1f, 1, 0, 2), (150, 3, 153, 1f, 1, 0, 2), (150, 0, 150, 1e-6f, 1, 0, 1), (150, 0, 150, 1f, 1, 40, 2), (100, 0, 130, 1f, 0, 0, 1) })
+                (150, 0, 150, 1f, 1, 0, 2), (150, 3, 153, 1f, 1, 0, 2), (150, 0, 150, 1e-6f, 1, 0, 1), (150, 0, 150, 1f, 1, 40, 2), (100, 0, 130, 1f, 0, 0, 1), (100, 0, 130, 1f, 0, 20, 2) })
             {
                 var q = RandomFloats(seq * heads * hd, seed: 591); var k = RandomFloats(seqKV * kvHeads * hd, seed: 592);
                 var v = RandomFloats(seqKV * kvHeads * hd, seed: 593);
