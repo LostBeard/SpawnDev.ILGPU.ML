@@ -46,15 +46,25 @@ public partial class FusedDequantMatMul
         var buffer = ((IArrayView)weight).Buffer;
         long offset = ((IContiguousArrayView)weight.BaseView).IndexInBytes;
         var perBuffer = RepackCache.GetValue(buffer, _ => new());
-        return perBuffer.GetOrAdd((offset, N, K, type), _ => type switch
+        // return perBuffer.GetOrAdd((offset, N, K, type), _ => type switch
+        return perBuffer.GetOrAdd((offset, N, K, type), _ =>
         {
-            GGMLType.Q6_K => RepackQ6_K(w, N, K),
-            GGMLType.Q4_K => RepackKQuant(w, N, K, q5: false),
-            GGMLType.Q5_K => RepackKQuant(w, N, K, q5: true),
-            GGMLType.IQ4_XS => RepackIQ4_XS(w, N, K),
-            _ => Repack(w, N, K),   // Q4_0, IQ4_NL: the same 18-byte blocks, the same 8-row layout
+            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            var made = type switch
+            {
+                GGMLType.Q6_K => RepackQ6_K(w, N, K),
+                GGMLType.Q4_K => RepackKQuant(w, N, K, q5: false),
+                GGMLType.Q5_K => RepackKQuant(w, N, K, q5: true),
+                GGMLType.IQ4_XS => RepackIQ4_XS(w, N, K),
+                _ => Repack(w, N, K),   // Q4_0, IQ4_NL: the same 18-byte blocks, the same 8-row layout
+            };
+            Interlocked.Add(ref CpuRepackTicks, System.Diagnostics.Stopwatch.GetTimestamp() - t0);
+            return made;
         });
     }
+
+    /// <summary>Stopwatch ticks spent building repacked copies (for load-time benchmarks).</summary>
+    public static long CpuRepackTicks;
 
     private static unsafe Q4x8 Repack(byte* w, int N, int K)
     {
@@ -273,6 +283,58 @@ public partial class FusedDequantMatMul
         Avx.Store(out8, acc);
     }
 
+    // One block's 8 unpacked rows (u0..u7, 32 nibbles each) against one activation block: row r's int dot in lane r.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<int> Q4Dots8(Vector256<byte> u0, Vector256<byte> u1, Vector256<byte> u2, Vector256<byte> u3,
+        Vector256<byte> u4, Vector256<byte> u5, Vector256<byte> u6, Vector256<byte> u7, Vector256<sbyte> x, Vector256<short> ones)
+    {
+        var h0123 = Avx2.HorizontalAdd(
+            Avx2.HorizontalAdd(Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u0, x), ones), Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u1, x), ones)),
+            Avx2.HorizontalAdd(Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u2, x), ones), Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u3, x), ones)));
+        var h4567 = Avx2.HorizontalAdd(
+            Avx2.HorizontalAdd(Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u4, x), ones), Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u5, x), ones)),
+            Avx2.HorizontalAdd(Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u6, x), ones), Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u7, x), ones)));
+        return Avx2.Add(Avx2.Permute2x128(h0123, h4567, 0x20), Avx2.Permute2x128(h0123, h4567, 0x31));
+    }
+
+    /// <summary>
+    /// DotQ4_0x8 for FOUR activation rows at once (a prompt in one pass, 2026-12-26): each block's nibbles are unpacked and its
+    /// fp16 scales converted once, then shared by the 4 rows. Per row the integer dots and the float steps are the same, in the
+    /// same order, as DotQ4_0x8, so the results are bit-identical. Row m's inputs at xq + m·K, xd / xs + m·nb; out row m at out + 8·m.
+    /// </summary>
+    private static unsafe void DotQ4_0x8x4(byte* g, int nb, int K, sbyte* xq, float* xd, int* xs, float* out32)
+    {
+        var acc0 = Vector256<float>.Zero; var acc1 = acc0; var acc2 = acc0; var acc3 = acc0;
+        var low4 = Vector256.Create((byte)0x0F);
+        var ones = Vector256.Create((short)1);
+        sbyte* x1 = xq + K, x2 = xq + 2 * K, x3 = xq + 3 * K;
+        for (int b = 0; b < nb; b++, g += RepackBlockBytes)
+        {
+            var v = Avx.LoadVector256(g + 16); var lo = Avx2.And(v, low4); var hi = Avx2.And(Avx2.ShiftRightLogical(v.AsUInt16(), 4).AsByte(), low4);
+            var u0 = Avx2.Permute2x128(lo, hi, 0x20); var u1 = Avx2.Permute2x128(lo, hi, 0x31);
+            v = Avx.LoadVector256(g + 48); lo = Avx2.And(v, low4); hi = Avx2.And(Avx2.ShiftRightLogical(v.AsUInt16(), 4).AsByte(), low4);
+            var u2 = Avx2.Permute2x128(lo, hi, 0x20); var u3 = Avx2.Permute2x128(lo, hi, 0x31);
+            v = Avx.LoadVector256(g + 80); lo = Avx2.And(v, low4); hi = Avx2.And(Avx2.ShiftRightLogical(v.AsUInt16(), 4).AsByte(), low4);
+            var u4 = Avx2.Permute2x128(lo, hi, 0x20); var u5 = Avx2.Permute2x128(lo, hi, 0x31);
+            v = Avx.LoadVector256(g + 112); lo = Avx2.And(v, low4); hi = Avx2.And(Avx2.ShiftRightLogical(v.AsUInt16(), 4).AsByte(), low4);
+            var u6 = Avx2.Permute2x128(lo, hi, 0x20); var u7 = Avx2.Permute2x128(lo, hi, 0x31);
+            var d8 = Fp16x8ToFloat(g);
+            int o = b * CpuBlock;
+            var dots = Avx2.Subtract(Q4Dots8(u0, u1, u2, u3, u4, u5, u6, u7, Avx.LoadVector256(xq + o), ones), Vector256.Create(xs[b] * 8));
+            acc0 = Fma.MultiplyAdd(Avx.ConvertToVector256Single(dots), Avx.Multiply(d8, Vector256.Create(xd[b])), acc0);
+            dots = Avx2.Subtract(Q4Dots8(u0, u1, u2, u3, u4, u5, u6, u7, Avx.LoadVector256(x1 + o), ones), Vector256.Create(xs[nb + b] * 8));
+            acc1 = Fma.MultiplyAdd(Avx.ConvertToVector256Single(dots), Avx.Multiply(d8, Vector256.Create(xd[nb + b])), acc1);
+            dots = Avx2.Subtract(Q4Dots8(u0, u1, u2, u3, u4, u5, u6, u7, Avx.LoadVector256(x2 + o), ones), Vector256.Create(xs[2 * nb + b] * 8));
+            acc2 = Fma.MultiplyAdd(Avx.ConvertToVector256Single(dots), Avx.Multiply(d8, Vector256.Create(xd[2 * nb + b])), acc2);
+            dots = Avx2.Subtract(Q4Dots8(u0, u1, u2, u3, u4, u5, u6, u7, Avx.LoadVector256(x3 + o), ones), Vector256.Create(xs[3 * nb + b] * 8));
+            acc3 = Fma.MultiplyAdd(Avx.ConvertToVector256Single(dots), Avx.Multiply(d8, Vector256.Create(xd[3 * nb + b])), acc3);
+        }
+        Avx.Store(out32, acc0); Avx.Store(out32 + 8, acc1); Avx.Store(out32 + 16, acc2); Avx.Store(out32 + 24, acc3);
+    }
+
+    /// <summary>Rows-at-once tiling for prefill (GGUF_CPU_TILE=0 turns it off, for comparing).</summary>
+    public static bool EnableCpuTile = Environment.GetEnvironmentVariable("GGUF_CPU_TILE") != "0";
+
     /// <summary>
     /// The quantized types with an 8-row CPU kernel: Q4_0 and Q6_K (which otherwise fall back to TryCpuSimd's row loop), and
     /// Q4_K, Q5_K, IQ4_NL, IQ4_XS (whose only CPU path this is: without a repack every row runs on the row kernel).
@@ -311,7 +373,23 @@ public partial class FusedDequantMatMul
         long q0 = System.Diagnostics.Stopwatch.GetTimestamp();
         fixed (sbyte* xq = _cpuXq) fixed (float* xd = _cpuXd) fixed (int* xs = _cpuXs) fixed (byte* r0 = packed)
         {
-            for (int m = 0; m < M; m++) QuantizeRowQ8Sums(x + (long)m * K, K, xq + (long)m * K, xd + (long)m * nb, xs + (long)m * nb);
+            // for (int m = 0; m < M; m++) QuantizeRowQ8Sums(x + (long)m * K, K, xq + (long)m * K, xd + (long)m * nb, xs + (long)m * nb);
+            // A prompt in one pass (M = hundreds of rows): the rows are independent, so they go over the pool too (2026-12-26: on one
+            // thread this was ~0.7 s of a 784-token E2B prefill). A few rows stay on the caller.
+            if (M >= 16)
+            {
+                nint QX = (nint)x, QQ = (nint)xq, QD = (nint)xd, QS = (nint)xs;
+                var qpool = CpuPool.Value;
+                int qparts = Math.Min(M, qpool.Threads * 2), qchunk = (M + qparts - 1) / qparts;
+                qparts = (M + qchunk - 1) / qchunk;
+                qpool.Run(qparts, c =>
+                {
+                    int m1 = Math.Min(M, (c + 1) * qchunk);
+                    for (int m = c * qchunk; m < m1; m++)
+                        QuantizeRowQ8Sums((float*)QX + (long)m * K, K, (sbyte*)QQ + (long)m * K, (float*)QD + (long)m * nb, (int*)QS + (long)m * nb);
+                });
+            }
+            else for (int m = 0; m < M; m++) QuantizeRowQ8Sums(x + (long)m * K, K, xq + (long)m * K, xd + (long)m * nb, xs + (long)m * nb);
             long q1 = System.Diagnostics.Stopwatch.GetTimestamp();
             CpuQuantTicks += q1 - q0;
             nint R = (nint)r0, W = (nint)w, XQ = (nint)xq, XD = (nint)xd, XS = (nint)xs, O = (nint)o;
@@ -347,12 +425,26 @@ public partial class FusedDequantMatMul
                     }
                     return;
                 }
-                float* tmp = stackalloc float[RepackRows];
+                // float* tmp = stackalloc float[RepackRows];
+                float* tmp = stackalloc float[RepackRows * 4];
                 int g1 = Math.Min(groups, (c + 1) * chunk);
+                bool tile4 = EnableCpuTile && type == GGMLType.Q4_0 && M >= 4;
                 for (int g = c * chunk; g < g1; g++)
                 {
                     byte* gp = (byte*)R + g * groupBytes;
-                    for (int m = 0; m < M; m++)   // M > 1: the group's weights stay in L1/L2 across the rows
+                    int mDone = 0;
+                    if (tile4)   // a prompt in one pass: 4 activation rows per unpacked block (DotQ4_0x8x4)
+                        for (; mDone + 4 <= M; mDone += 4)
+                        {
+                            DotQ4_0x8x4(gp, nb, K, (sbyte*)XQ + (long)mDone * K, (float*)XD + (long)mDone * nb, (int*)XS + (long)mDone * nb, tmp);
+                            for (int t = 0; t < 4; t++)
+                            {
+                                float* dst4 = oo + (long)(mDone + t) * N + (long)g * RepackRows;
+                                for (int r = 0; r < RepackRows; r++) dst4[r] = tmp[t * RepackRows + r];
+                            }
+                        }
+                    // for (int m = 0; m < M; m++)   // M > 1: the group's weights stay in L1/L2 across the rows
+                    for (int m = mDone; m < M; m++)   // M > 1: the group's weights stay in L1/L2 across the rows
                     {
                         sbyte* xqm = (sbyte*)XQ + (long)m * K; float* xdm = (float*)XD + (long)m * nb; int* xsm = (int*)XS + (long)m * nb;
                         switch (type)

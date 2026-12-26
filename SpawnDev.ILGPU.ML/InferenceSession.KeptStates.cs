@@ -81,6 +81,9 @@ public partial class InferenceSession
     /// Velocity), off elsewhere. Measured 2026-12-25 (Gemma 4 E2B Q4_0, Velocity, 2x Xeon E5 v3/v4): a 1-row pass 6.2 s, a
     /// 2-row pass 353 s. The multi-row kernels (tiled, barriers, shared memory) are built for GPUs, and on a CPU backend every
     /// barrier stops all the emulated threads, so N one-row passes are far cheaper than one N-row pass there.
+    /// 2026-12-26: with the host paths on (Kernels.CpuOps + the CPU SIMD matmul) one pass is the faster one on those backends:
+    /// E2B on Velocity, a chat turn's first token ~2.0 s row by row vs ~0.3-0.5 s in one pass, same tokens; so the CPU backends
+    /// read row by row only when the host paths are off (AVX2/FMA missing, or GGUF_CPU_OPS=0 / GGUF_CPU_SIMD=0).
     /// </summary>
     public bool? RowByRowPrefill { get; set; }
 
@@ -89,7 +92,10 @@ public partial class InferenceSession
     public static bool? RowByRowPrefillDefault = Environment.GetEnvironmentVariable("GGUF_ROW_PREFILL") switch { "0" => false, "1" => true, _ => null };
 
     // private bool PrefillRowByRow => RowByRowPrefill ?? _accelerator.AcceleratorType is AcceleratorType.CPU or AcceleratorType.Velocity;
-    private bool PrefillRowByRow => RowByRowPrefill ?? RowByRowPrefillDefault ?? _accelerator.AcceleratorType is AcceleratorType.CPU or AcceleratorType.Velocity;
+    // private bool PrefillRowByRow => RowByRowPrefill ?? RowByRowPrefillDefault ?? _accelerator.AcceleratorType is AcceleratorType.CPU or AcceleratorType.Velocity;
+    private bool PrefillRowByRow => RowByRowPrefill ?? RowByRowPrefillDefault
+        ?? (_accelerator.AcceleratorType is AcceleratorType.CPU or AcceleratorType.Velocity
+            && !(Kernels.CpuOps.Applies(_accelerator) && Kernels.FusedDequantMatMul.EnableCpuSimd));
 
     internal async Task<Dictionary<string, Tensor>> RunPromptAsync(int[] tokens, IReadOnlyList<(int At, int Mark)> keep, Func<int[], Tensor> upload, Func<Dictionary<string, Tensor>, Task<Dictionary<string, Tensor>>> step)
     {

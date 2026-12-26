@@ -202,11 +202,37 @@ public static class CpuOps
         if (!Applies(acc) || rows <= 0 || rowsPerPos <= 0 || rotDim <= 0 || rotDim > D || (rotDim & 1) != 0) return false;
         acc.Synchronize();
         float* x = P(input), y = P(output), ffp = freqFactors.HasValue ? P(freqFactors.Value) : null;
+        // A prompt in one pass (2026-12-26): the positions go over the pool, whole positions per part, each part computing its
+        // own cos/sin with the same math (bit-identical). On one thread this was ~0.39 s of a 784-token E2B prefill. Decode
+        // (one position) stays on the caller.
+        int positions = (rows + rowsPerPos - 1) / rowsPerPos;
+        if (positions >= 16)
+        {
+            nint X = (nint)x, Y = (nint)y, FF = (nint)ffp;
+            var pool = FusedDequantMatMul.SharedCpuPool;
+            int parts = Math.Min(positions, pool.Threads * 2), chunk = (positions + parts - 1) / parts;
+            parts = (positions + chunk - 1) / chunk;
+            pool.Run(parts, c =>
+            {
+                int r0 = c * chunk * rowsPerPos, r1 = Math.Min(rows, (c + 1) * chunk * rowsPerPos);
+                RoPERows((float*)X, (float*)Y, (float*)FF, r0, r1, D, startPos, ropeBase, rotDim, interleaved, rowsPerPos);
+            });
+        }
+        else RoPERows(x, y, ffp, 0, rows, D, startPos, ropeBase, rotDim, interleaved, rowsPerPos);
+        Hit("RoPE");
+        return true;
+    }
+
+    // RoPE on rows [r0, r1): the original single-thread loop, now over a range.
+    private static unsafe void RoPERows(float* x, float* y, float* ffp, int r0, int r1, int D, int startPos, float ropeBase, int rotDim,
+        bool interleaved, int rowsPerPos)
+    {
         int half = rotDim / 2;
         float* cs = stackalloc float[half];
         float* sn = stackalloc float[half];
         int lastPos = int.MinValue;
-        for (int r = 0; r < rows; r++)
+        // for (int r = 0; r < rows; r++)
+        for (int r = r0; r < r1; r++)
         {
             int pos = r / rowsPerPos + startPos;
             if (pos != lastPos)
@@ -231,8 +257,6 @@ public static class CpuOps
             }
             if (yr != xr) for (int k = rotDim; k < D; k++) yr[k] = xr[k];
         }
-        Hit("RoPE");
-        return true;
     }
 
     // K/V element → float for the store types attention reads (float, bf16, fp16).

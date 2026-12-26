@@ -36,8 +36,10 @@ public partial class FusedDequantMatMul
     /// <summary>M &gt; 1 (a prompt in one pass): read each weight row once for all M rows (env GGUF_CPU_MULTIROW=0 = the old row loop).</summary>
     public static bool EnableCpuMultiRow = Environment.GetEnvironmentVariable("GGUF_CPU_MULTIROW") != "0";
 
-    /// <summary>Chunks per pool thread for one matmul (env GGUF_CPU_CHUNKS, default 2). Finer chunks = a paused worker holds up less.</summary>
-    public static int CpuChunksPerThread = int.TryParse(Environment.GetEnvironmentVariable("GGUF_CPU_CHUNKS"), out var cpt) && cpt > 0 ? cpt : 2;
+    /// <summary>Chunks per pool thread for one matmul (env GGUF_CPU_CHUNKS, default 8; measured best on 2x Xeon E5 v3/v4, 12-25/26:
+    /// 2 left a straggler tail). Finer chunks = a paused worker holds up less.</summary>
+    // public static int CpuChunksPerThread = int.TryParse(Environment.GetEnvironmentVariable("GGUF_CPU_CHUNKS"), out var cpt) && cpt > 0 ? cpt : 2;
+    public static int CpuChunksPerThread = int.TryParse(Environment.GetEnvironmentVariable("GGUF_CPU_CHUNKS"), out var cpt) && cpt > 0 ? cpt : 8;
 
     // private static readonly Lazy<CpuSpinPool> CpuPool = new(() => new CpuSpinPool(
     //     int.TryParse(Environment.GetEnvironmentVariable("GGUF_CPU_THREADS"), out var t) && t > 0 ? t : Math.Max(1, Environment.ProcessorCount / 2)));
