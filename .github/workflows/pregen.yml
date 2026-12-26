@@ -1,0 +1,14 @@
+name: Reference ids of the word splits (temporary)
+on: { push: { branches: [tuvok/pregen] } }
+jobs:
+  ids:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        run: |
+          mkdir l out; curl -sSL -o l/l.tgz https://github.com/ggml-org/llama.cpp/releases/download/b13714/llama-b13714-bin-ubuntu-x64.tar.gz; tar -xzf l/l.tgz -C l; S=$(find $PWD/l -name llama-server | head -1); export LD_LIBRARY_PATH=$(dirname $S)
+          pip install -q gguf numpy; python make_tokenizer_fixture.py --gguf bpe-pre.gguf --server $S --out out --merges 0
+      - uses: actions/upload-artifact@v4
+        with: { name: ids, path: out }

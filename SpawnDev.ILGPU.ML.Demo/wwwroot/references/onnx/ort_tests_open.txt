@@ -1,1 +1,0 @@
-# Cases of ONNX Runtime's own operators (ort_tests.zip) that do not pass yet: name, optionally @Backend,Backend, and why. MLTestBase.OnnxNodeTests fails for a case that is missing here and for one that passes.
