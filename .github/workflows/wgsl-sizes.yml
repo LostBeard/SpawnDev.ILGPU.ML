@@ -1,0 +1,45 @@
+name: How large ML's browser shaders are (temporary)
+on:
+  push:
+    branches: [tuvok/wgsl-sizes]
+permissions:
+  contents: read
+jobs:
+  sizes:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - { name: a, filter: "PtqTrial_A" }
+        - { name: b, filter: "PtqTrial_B" }
+        - { name: c, filter: "PtqTrial_C" }
+        - { name: d, filter: "PtqTrial_D" }
+        - { name: e, filter: "PtqTrial_E" }
+        - { name: f, filter: "PtqTrial_F" }
+        - { name: g, filter: "PtqTrial_G" }
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    defaults: { run: { shell: bash } }
+    steps:
+    - uses: actions/checkout@v5
+    - uses: actions/setup-dotnet@v5
+      with: { dotnet-version: 10.0.x }
+    - run: |
+        echo '{"sdk":{"version":"10.0.100","rollForward":"latestFeature"}}' > global.json
+        dotnet workload install wasm-tools > /dev/null
+        cargo install naga-cli --version 29.0.3 --locked > naga.log 2>&1 || { tail -20 naga.log; exit 1; }
+        mkdir dxc && curl -fsSL https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/linux_dxc_2026_09_28.x86_x64.tar.gz | tar xz -C dxc
+    - name: Tests
+      continue-on-error: true
+      env: { PMT_LANES: WebGPUTests, PMT_FILTER: "${{ matrix.filter }}", PMT_SOFTWARE_GPU: 1, PMT_DAWN_DUMP: 1, PMT_DAWN_LOG: "${{ github.workspace }}/dawn.log" }
+      run: timeout -k 30 50m xvfb-run -a -s "-screen 0 1280x1024x24" dotnet test PlaywrightMultiTest/PlaywrightMultiTest.csproj -c Release --nologo > pmt.log 2>&1 || true; tail -3 pmt.log | cut -c1-300; ls -la dawn.log
+    - name: Sizes
+      if: always()
+      run: |
+        D=$(find "$PWD/dxc" -name dxc -type f | head -1); chmod +x "$D"; export LD_LIBRARY_PATH=$(dirname "$(find "$PWD/dxc" -name libdxcompiler.so | head -1)")
+        python3 wgsl_sizes.py dawn.log sizes "$D"
+        mkdir keep; cp sizes/sizes.json pmt.log keep/; python3 -c "import json,shutil,re;[shutil.copy('sizes/'+re.sub(r'[^A-Za-z0-9_]','_',r['kernel'])+'_'+r['hash']+'.wgsl','keep/') for r in json.load(open('sizes/sizes.json'))[:40]]"
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with: { name: "sizes-${{ matrix.name }}", path: keep, if-no-files-found: warn }
