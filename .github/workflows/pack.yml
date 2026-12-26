@@ -1,0 +1,23 @@
+name: Pack a package for tests (temporary)
+on:
+  push:
+    branches: [tuvok/pack]
+jobs:
+  pack:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Build and pack
+        shell: bash
+        run: |
+          grep -m1 "<Version>" SpawnDev.ILGPU.ML/SpawnDev.ILGPU.ML.csproj
+          dotnet build SpawnDev.ILGPU.ML/SpawnDev.ILGPU.ML.csproj -c Release --nologo -v m -clp:NoSummary 2>&1 | grep -v "warning" | tail -30
+          ls -la SpawnDev.ILGPU.ML/bin/Release/*.nupkg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: SpawnDev.ILGPU.ML/bin/Release/*.nupkg
