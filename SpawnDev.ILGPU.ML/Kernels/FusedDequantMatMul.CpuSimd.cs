@@ -106,8 +106,11 @@ public partial class FusedDequantMatMul
         ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, GGMLType type)
     {
         if (!EnableCpuSimd || _accelerator.AcceleratorType is not (AcceleratorType.CPU or AcceleratorType.Velocity)) return false;
-        if (type is not (GGMLType.Q4_0 or GGMLType.Q8_0 or GGMLType.Q6_K) || K % CpuBlock != 0 || !Avx2.IsSupported || !Fma.IsSupported) return false;
-        if (type == GGMLType.Q6_K && K % 256 != 0) return false;
+        // if (type is not (GGMLType.Q4_0 or GGMLType.Q8_0 or GGMLType.Q6_K) || K % CpuBlock != 0 || !Avx2.IsSupported || !Fma.IsSupported) return false;
+        // if (type == GGMLType.Q6_K && K % 256 != 0) return false;
+        if (type is not (GGMLType.Q4_0 or GGMLType.Q8_0 or GGMLType.Q6_K or GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.IQ4_NL or GGMLType.IQ4_XS)
+            || K % CpuBlock != 0 || !Avx2.IsSupported || !Fma.IsSupported) return false;
+        if (type is GGMLType.Q6_K or GGMLType.Q4_K or GGMLType.Q5_K or GGMLType.IQ4_XS && K % 256 != 0) return false;
 
         // Kernels queued before this one may still be writing the input: the host reads it directly.
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -119,6 +122,9 @@ public partial class FusedDequantMatMul
             float* x = (float*)input.AsContiguous().LoadEffectiveAddressAsPtr();
             byte* w = (byte*)weight.AsContiguous().LoadEffectiveAddressAsPtr();
             float* o = (float*)output.AsContiguous().LoadEffectiveAddressAsPtr();
+            // Q4_0 / Q6_K: eight rows at a time through a repacked copy (FusedDequantMatMul.CpuRepack.cs); false = the row path below
+            if (TryCpuRepacked(weight, w, x, o, M, K, N, type)) return true;
+            if (HasCpuRowKernelOnlyHere(type)) return false;   // (TryCpuRepacked always takes these; kept for safety)
             int nb = K / CpuBlock;
             // if (_cpuXq.Length < K) { _cpuXq = new sbyte[K]; _cpuXd = new float[nb]; }
             if (_cpuXq.Length < (long)M * K) { _cpuXq = new sbyte[(long)M * K]; _cpuXd = new float[(long)M * nb]; }
