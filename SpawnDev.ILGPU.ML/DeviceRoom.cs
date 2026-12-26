@@ -11,7 +11,8 @@ namespace SpawnDev.ILGPU.ML;
 /// How much device memory a page can use before it gets slow. WebGPU has no question for free memory, and on Windows a full card is no error either: Chrome moves the least recently used memory out before it creates more. What
 /// shows it is the time to read a part that was moved out. RTX 2060 with 12 GB, parts of 1 GB (tools/browser-probes/memory_probe.js, Lore, 2026-12-23): 5.1 ms each up to 9 GB, one part of 78 ms at 10 GB, all of them 370 ms
 /// from 11 GB on, no error at 13 GB, and 5.1 ms again after giving back to 9 GB.
-/// So: parts are added, all of them are read after each one, and the first slow one ends it; how much of that one still fits, quarters of it show the same way. Memory of this page that nothing used meanwhile may have been moved out instead of a part, and is not noticed.
+/// So: parts are added, all of them are read after each one, and the first slow one ends it; how much of that one still fits, quarters of it show the same way.
+/// On a full card each part that is read moves out the one that would be read next, into the memory of the PC: three slow ones in a row are the answer, and the rest is not read. Until 2026-12-25 all of them were read three times, and the memory in use on the PC rose by 12 GB for a moment (Lore). Memory of this page that nothing used meanwhile may have been moved out instead of a part, and is not noticed.
 /// Not in WebKit (Safari): there everything is fast until the page is ended, so nothing is tried out and <see cref="WebKitMost"/> is the answer, on an iPhone and an iPad <see cref="WebKitDevices.Safe"/>.
 /// </summary>
 public static class DeviceRoom
@@ -92,6 +93,9 @@ public static class DeviceRoom
     /// <summary>A part that was moved out comes over the bus: 10 to 60 GB/s, where the card's own memory has 100 to 1,800. The 3 ms are for the waiting.</summary>
     internal static double Slow(double one) => 3 * one + 3;
 
+    /// <summary>So many slow parts one after the other are a full card. One or two may be a pause of the page, or a part on its way back.</summary>
+    internal const int SlowInARow = 3;
+
     /// <summary>How many parts can be read at full speed, up to <paramref name="most"/>, and when that is not all: how many quarters of the next one. Slowest: of the last round, the one that ended the search if anything did.</summary>
     internal static async Task<(int Parts, int Quarters, bool Full, double One, double Slowest)> FindAsync(IParts device, int most, CancellationToken ct = default)
     {
@@ -103,18 +107,18 @@ public static class DeviceRoom
             if (!await device.AddAsync(quarter).ConfigureAwait(false)) return false;
             if (parts == 0) { for (int i = 0; i < 5; i++) one = Math.Min(one, await device.ReadAsync(0).ConfigureAwait(false)); slowest = one; return true; }
             // a full card is slow in every round; a pause of the page or of the desktop is not, and neither is the way back of a part that was moved out before the last one was given back
-            slowest = double.MaxValue; bool fast = false; int there = parts + quarters + 1;
-            for (int round = 0; round < 3 && !fast; round++)
+            slowest = double.MaxValue; bool fast = false; int there = parts + quarters + 1, slow = 0;
+            for (int round = 0; round < 3 && !fast && slow < SlowInARow; round++)
             {
                 double worst = 0; fast = true;
-                for (int p = 0; p < there; p++)
+                for (int p = 0; p < there && slow < SlowInARow; p++)
                 {
                     double ms = await device.ReadAsync(p).ConfigureAwait(false), alone = quarter && p >= parts ? one / 4 : one;
-                    worst = Math.Max(worst, ms); fast &= ms <= Slow(alone);
+                    worst = Math.Max(worst, ms); if (ms <= Slow(alone)) slow = 0; else { slow++; fast = false; }
                 }
                 slowest = Math.Min(slowest, worst);
             }
-            if (!fast) device.Remove();
+            if (!fast) { device.Remove(); for (int p = 0; p < there - 1; p++) await device.ReadAsync(p).ConfigureAwait(false); }        // what was moved out comes back before anything else is tried
             return fast;
         }
         while (parts < most && await FitsAsync(quarter: false).ConfigureAwait(false)) parts++;

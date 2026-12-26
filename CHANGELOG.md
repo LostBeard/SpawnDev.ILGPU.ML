@@ -134,7 +134,7 @@ and go on since 5.4.97).
   instead of 16 for a chat's first question, 16 instead of 11 for its fourth (RTX 2060, CUDA). The stream must stay open. `GGUF_MOE_IN_FILE=1` or `0` decides it by hand.
 - **They run in the browser too (WebGPU)**: Qwen4 35B-A3B in Chrome on an RTX 2060 takes about 110 ms a token in a chat's second answer, with a pool of 7 GB. The experts are chosen on the device, so a decode step is recorded as with other models, and it stops
   only where an expert is not in the pool. `ExpertRouting.Enabled` (null: on for WebGPU) turns it off or on.
-- A page cannot ask how much device memory is free. `DeviceRoom` measures it before a mixture-of-experts model of more than 2 GB is loaded there (2.3 s on an RTX 2060), and sets it as the accelerator's `DeviceMemoryBudgetBytes` when the model does not fit.
+- A page cannot ask how much device memory is free. `DeviceRoom` measures it before a mixture-of-experts model of more than 2 GB is loaded there (2.3 s on an RTX 2060), and sets it as the accelerator's `DeviceMemoryBudgetBytes` when the model does not fit. While it searches, a few parts of 512 MB at most go through the memory of the PC, not the whole card.
   An application that sets a budget or `expertCacheBytes` itself is not measured.
 - What a GGUF model needs, before anything of it is downloaded: `HubModelSource.GetNeedsAsync` (its header by ranged requests: download, weights, experts, working memory) and `GetFitAsync` (that held against this browser: what is stored already, the room left,
   and in words what speaks against it). `RemoveGgufAsync` removes all files of a model from the browser's storage. The AI Chat page asks this way before it loads Qwen4.

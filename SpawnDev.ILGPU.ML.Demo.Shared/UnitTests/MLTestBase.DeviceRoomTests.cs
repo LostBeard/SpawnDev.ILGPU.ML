@@ -18,6 +18,41 @@ public abstract partial class MLTestBase
         public Task<double> ReadAsync(int part) => Task.FromResult(ms(Sizes.Sum(), part, Reads++) * Sizes[part]);
     }
 
+    /// <summary>A card with room for <paramref name="room"/> parts that moves out what was not used for the longest time, as Chrome does on Windows, and counts it.</summary>
+    private sealed class FakeCard(double room) : DeviceRoom.IParts
+    {
+        public readonly List<(double Size, bool There, long Used)> Parts = new(); public double MovedOut; private long _now;
+        private void Bring(int part)
+        {
+            while (Parts.Where((p, i) => p.There && i != part).Sum(p => p.Size) + Parts[part].Size > room)
+            {
+                int oldest = -1; for (int i = 0; i < Parts.Count; i++) if (i != part && Parts[i].There && (oldest < 0 || Parts[i].Used < Parts[oldest].Used)) oldest = i;
+                MovedOut += Parts[oldest].Size; Parts[oldest] = Parts[oldest] with { There = false };
+            }
+            Parts[part] = (Parts[part].Size, true, ++_now);
+        }
+        public Task<bool> AddAsync(bool quarter) { Parts.Add((quarter ? 0.25 : 1, false, 0)); Bring(Parts.Count - 1); return Task.FromResult(true); }
+        public void Remove() => Parts.RemoveAt(Parts.Count - 1);
+        public Task<double> ReadAsync(int part) { bool there = Parts[part].There; Bring(part); return Task.FromResult((there ? 2.6 : 39) * Parts[part].Size); }
+    }
+
+    /// <summary>
+    /// What the search moves out of the card on its way: on a full one every part that is read pushes out the next, so reading them all would send the whole card through the memory of the PC, 12 GB of it with a 12 GB card. A few parts must do,
+    /// the edge is found all the same, and at the end everything is back on the card.
+    /// </summary>
+    [TestMethod(Timeout = 60000)]
+    public async Task DeviceRoom_MovesLittleOutOfTheCard() => await RunTest(async accelerator =>
+    {
+        foreach (var (room, most, parts) in new[] { (20.3, 32, 20.25), (20.9, 32, 20.75), (6.0, 32, 6.0), (1.6, 8, 1.5), (47.55, 64, 47.5), (12.2, 12, 12.0) })
+        {
+            var card = new FakeCard(room); var found = await DeviceRoom.FindAsync(card, most); double got = found.Parts + found.Quarters / 4.0;
+            if (got != parts || found.Full != parts < most) throw new Exception($"room for {room}: {got} parts, full: {found.Full}; expected {parts}");
+            if (card.MovedOut > 2 * (DeviceRoom.SlowInARow + 1)) throw new Exception($"room for {room}: {card.MovedOut} parts were moved out of the card");
+            if (card.Parts.Any(p => !p.There)) throw new Exception($"room for {room}: {card.Parts.Count(p => !p.There)} parts are still outside");
+        }
+        await Task.CompletedTask;
+    });
+
     /// <summary>
     /// The search on devices that behave as measured (RTX 2060, parts of 1 GB: one slow part at 10, all slow from 11 on), with a card that is faster beside its bus and one that is slower, with room for everything, with a device
     /// that does say no, and with pauses that have nothing to do with memory: those must not end it. The edge is found to a quarter of a part, and never more than one part too many is asked for.
@@ -45,6 +80,7 @@ public abstract partial class MLTestBase
         await Case("one part wanted", new((_, _, _) => 5), 1, 1, false);
         await Case("the first reads are slow", new((_, _, read) => read < 3 ? 60 : 5), 8, 8, false);
         await Case("a pause now and then", new((_, _, read) => read % 37 == 36 ? 80 : 5), 8, 8, false);
+        await Case("three pauses in one round, not in a row", new((_, _, read) => read is 200 or 205 or 210 ? 80 : 5), 24, 24, false);        // the reads 194 to 213 are the first round with 20 parts
         await Case("a pause now and then, and full", new((n, p, read) => read % 37 == 36 ? 80 : Measured(n, p)), 16, 9.25, true);
         // in bytes; and a need that ends within the part that did not fit as a whole, but within its first quarter, is met
         const long Part = 512L << 20; var wanted = await DeviceRoom.MeasureAsync(new FakeParts((n, p, _) => Measured(n, p)), 16 * Part, Part); var met = await DeviceRoom.MeasureAsync(new FakeParts((n, p, _) => Measured(n, p)), 9 * Part + Part / 8, Part);
