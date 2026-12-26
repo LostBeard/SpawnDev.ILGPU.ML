@@ -525,6 +525,40 @@ public abstract partial class MLTestBase
         finally { FusedDequantMatMul.RowGroupsTo = saved; }
     });
 
+    /// <summary>Whole tiles and a few rows more: those go the way of a short prompt, because a tile takes as long for one row as for all of its rows. Right by the reference on both sides of the seam, nothing written behind the last row,
+    /// and as many rows as a tile is faster for stay with the tiles.</summary>
+    [TestMethod]
+    public async Task FusedDequantMatMul_RowsBehindTiles_MatchOracle_Q4_K() => await RowsBehindTiles(GGMLType.Q4_K);
+    [TestMethod]
+    public async Task FusedDequantMatMul_RowsBehindTiles_MatchOracle_Q6_K() => await RowsBehindTiles(GGMLType.Q6_K);
+
+    private async Task RowsBehindTiles(GGMLType type) => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType is AcceleratorType.WebGL or AcceleratorType.Wasm or AcceleratorType.WebGPU || accelerator.MaxGroupSize.X < 256) throw new UnsupportedTestException("no tiles of 64 or 128 rows here");
+        using var _simt = PinSimtGemm(); const int K = 512, N = 70; const float Untouched = -12345f; var rng = new Random(9 + (int)type); int rowBytes = RowBytes(type, K); var weights = new byte[N * rowBytes]; var rows = new float[N][];
+        for (int n = 0; n < N; n++) { var one = MakeBlocks(type, K, rng); Buffer.BlockCopy(one, 0, weights, n * rowBytes, rowBytes); rows[n] = ReferenceDequant(type, one, K); }
+        int tile = accelerator.AcceleratorType == AcceleratorType.Cuda && type == GGMLType.Q4_K ? 128 : 64, limit = accelerator is not global::ILGPU.Runtime.OpenCL.CLAccelerator card ? 20 : card.Vendor == global::ILGPU.Runtime.OpenCL.CLDeviceVendor.Intel ? 48 : card.Vendor == global::ILGPU.Runtime.OpenCL.CLDeviceVendor.Nvidia ? 8 : 16;
+        int[] sizes = { tile - 1, tile, tile + 1, tile + 8, tile + limit, tile + limit + 1, 2 * tile, 2 * tile + 9 }; var input = new float[sizes.Max() * K]; for (int i = 0; i < input.Length; i++) input[i] = rng.NextSingle() * 2 - 1;
+        using var inputBuf = accelerator.Allocate1D(input); using var weightBuf = AllocatePadded(accelerator, weights); using var fused = new FusedDequantMatMul(accelerator); int? saved = FusedDequantMatMul.RowGroupsTo; bool few = FusedDequantMatMul.FewRows; int split = 0;
+        try
+        {
+            FusedDequantMatMul.RowGroupsTo = null;
+            foreach (int M in sizes)
+            {
+                var expected = new float[M * N]; for (int m = 0; m < M; m++) for (int n = 0; n < N; n++) { float sum = 0; for (int k = 0; k < K; k++) sum += input[m * K + k] * rows[n][k]; expected[m * N + n] = sum; }
+                foreach (bool on in new[] { true, false })
+                {
+                    FusedDequantMatMul.FewRows = on; using var all = accelerator.Allocate1D(Enumerable.Repeat(Untouched, M * N + 64).ToArray()); fused.Forward(inputBuf.View.SubView(0, M * K), weightBuf.View, all.View.SubView(0, M * N), M, K, N, type);
+                    string route = fused.LastGemmKernel; bool behind = on && M > tile && M % tile is int rest && rest > 0 && rest <= limit; await accelerator.SynchronizeAsync(); var got = await all.CopyToHostAsync<float>(0, M * N + 64);
+                    if (route == "blocked-and-rows" != behind) throw new Exception($"{type}, {M} rows with tiles of {tile} went to {route}"); if (behind) split++;
+                    AssertCloseQuant(got[..(M * N)], expected, 2e-3f, $"{type}, {M} rows ({route})"); for (int i = M * N; i < got.Length; i++) if (got[i] != Untouched) throw new Exception($"{type}, {M} rows ({route}): value {i - M * N} behind the last row was written");
+                }
+            }
+            if (split < 3) throw new Exception($"only {split} sizes had rows behind their tiles");
+        }
+        finally { FusedDequantMatMul.RowGroupsTo = saved; FusedDequantMatMul.FewRows = few; }
+    });
+
     private async Task MultiRowMatMulOracle(GGMLType type, int M) => await RunTest(async accelerator =>
     {
         // the SIMT GEMM route (see PinSimtGemm): this test is not about the f16 tensor-core GEMM

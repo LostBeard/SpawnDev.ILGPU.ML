@@ -1393,9 +1393,9 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
             {
                 ct.ThrowIfCancellationRequested();
                 n = _parts?.Next(promptIds.Length - at, most) ?? Math.Min(most, promptIds.Length - at);
-                _measuresPrompt = n >= PromptParts.Least && _parts?.Learning(most) == true; Pace.TakeLongest(); Pace.Prepared(); PromptPartBegins?.Invoke(at);
+                _measuresPrompt = _parts?.Learns(n, at + n, most) == true; Pace.TakeLongest(); Pace.Prepared(); PromptPartBegins?.Invoke(at);
                 await ForwardAsync(promptIds[at..(at + n)], null, decode: false, temperature, readBack: false, ct).ConfigureAwait(false);
-                if (_measuresPrompt) { await Pace.WaitAsync().ConfigureAwait(false); _parts!.Ran(n, most, Pace.TakeLongest()); }
+                if (_measuresPrompt) { await Pace.WaitAsync().ConfigureAwait(false); _parts!.Ran(n, at + n, most, Pace.TakeLongest()); }
                 LastPromptRows += n;
             }
         }

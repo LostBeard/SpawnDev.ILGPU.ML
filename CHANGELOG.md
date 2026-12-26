@@ -175,6 +175,8 @@ and go on since 5.4.97).
 - **Short prompts, or the few new tokens of a longer one, are read faster on cards without tensor cores** (9 to 63 tokens, Q4_K_M and Q6_K files). They went to a kernel that takes the weights byte by byte: 40 tokens of Llama 3.2 1B on a GeForce 940MX with OpenCL now go at 46 a second instead of 10.
   Up to 32 of them have a tile of their own (11 to 20 % less time than the one of 64), and where that is faster they go through the kernels of a decode step, eight at a time: on an Intel HD 620 10 tokens take 0.6 s, with a tile 2.8. The chip decides
   (measured on these two); `FusedDequantMatMul.RowGroupsTo` or `GGUF_ROW_GROUPS` sets the number of tokens by hand.
+- **Prompts on slow cards without tensor cores:** a prompt that is read in parts has no part of fewer than 64 tokens but the last one. LFM2 1.2B on an Intel HD 620 ended with parts of 32, which take twice the time a token (found by Worf). The rows behind whole
+  tiles no longer cost a whole tile: 65 tokens took nearly as long as 128. And a part whose time is known is not timed again: every prompt of 32 tokens and more was, which cost 12 % of a short one on a GeForce 940MX.
 - On CUDA with tensor cores: attention with heads of 72 (Qwen4's vision tower) 57.4 -> 6.0 ms over 4,096 tokens, and linear layers with fp16 weights 1.5 to 6 times faster from 16 rows on (RTX 4070). The whole tower on an RTX 2060: 768 x 768 2,642 -> 392 ms.
   Where the device has no room for the copy of keys and values these kernels read, they take a few heads at a time instead of leaving the picture to the slow kernel (2048 x 2048 beside the full model).
 - Steps of two to eight tokens read each weight once: four tokens of a cut of Qwen4 on an RTX 2060 33 -> 13 ms.

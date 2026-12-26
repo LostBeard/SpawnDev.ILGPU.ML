@@ -3675,11 +3675,11 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                 }
             for (; ; )
             {
-                int rows = _parts?.Next(all - at, PromptChunk) ?? Math.Min(PromptChunk, all - at); bool learns = rows >= PromptParts.Least && _parts?.Learning(PromptChunk) == true;
+                int rows = _parts?.Next(all - at, PromptChunk) ?? Math.Min(PromptChunk, all - at); long end = (long)DecodePastLen + rows; bool learns = _parts?.Learns(rows, end, PromptChunk) == true;
                 PromptPace.TakeLongest(); _pacesPrompt = learns; Dictionary<string, Tensor> outputs; PromptPartBegins?.Invoke(at);
                 try { outputs = await RunDecodePartAsync(Part(rows), ct); } finally { _pacesPrompt = false; }
                 at += rows;
-                if (learns) { await PromptPace.WaitAsync(); _parts!.Ran(rows, PromptChunk, PromptPace.TakeLongest()); }
+                if (learns) { await PromptPace.WaitAsync(); _parts!.Ran(rows, end, PromptChunk, PromptPace.TakeLongest()); }
                 if (at == all) return outputs;
                 if (!OutputsLiveUntilNextRun) ReturnOutputs(outputs);
             }

@@ -1232,6 +1232,18 @@ public partial class FusedDequantMatMul : IDisposable
 
         // From 64 rows on, Q4_K and Q6_K have the kernels below. Fewer of them went to a kernel that decodes byte by byte, once for every eight rows, until 2026-12-25: twice as slow as this one or slower on a GeForce 940MX.
         bool tuned = M >= RB_TILE && EnableMultiRowGemm && !gpuBrowser && _accelerator.AcceleratorType != AcceleratorType.WebGPU && (type == GGMLType.Q4_K || type == GGMLType.Q6_K);
+        if (tuned && FewRows && !ForceTiledGemm && !ForceGenericRows && _accelerator.MaxGroupSize.X >= RB_BLOCK * RB_BLOCK)
+        {
+            // Whole tiles, and a few rows more: a tile takes as long for one row as for all of its rows, so these go the way of a short prompt
+            int tile = EnableFastGemm && type == GGMLType.Q4_K && _accelerator.AcceleratorType == AcceleratorType.Cuda && K % FgBk == 0 ? FgBm : RB_TILE, rest = M % tile, whole = M - rest;
+            if (whole > 0 && rest > 0 && rest <= Math.Clamp(RowGroupsTo ?? RowGroupsOn(_accelerator), RowsMax, RestMost))
+            {
+                Forward(input.SubView(0, (long)whole * K), weightQuant, output.SubView(0, (long)whole * N), whole, K, N, type);
+                Forward(input.SubView((long)whole * K, (long)rest * K), weightQuant, output.SubView((long)whole * N, (long)rest * N), rest, K, N, type);
+                LastGemmKernel = "blocked-and-rows"; return;
+            }
+            LastGemmKernel = "blocked";
+        }
         if (M > 1 && tiles && (!tuned || ForceTiledGemm))
         {
             ForwardTiled(input, intView, output, M, K, N, TypeCode(type));
@@ -2789,6 +2801,8 @@ public partial class FusedDequantMatMul : IDisposable
     /// </summary>
     internal static int RowGroupsOn(Accelerator accelerator) => accelerator is global::ILGPU.Runtime.OpenCL.CLAccelerator card
         ? card.Vendor switch { global::ILGPU.Runtime.OpenCL.CLDeviceVendor.Intel => RB_TILE - 1, global::ILGPU.Runtime.OpenCL.CLDeviceVendor.Nvidia => 0, _ => 2 * RowsMax } : 20;
+    // Rows behind whole tiles of 64: another tile costs what 54 of them cost in groups (the Intel HD 620, whose tiled product for fewer than 64 rows is slower still)
+    private const int RestMost = 48;
     /// <summary>The most rows <see cref="ForwardRows"/> takes.</summary>
     public const int RowsMax = 8;
     private readonly Dictionary<(int M, int K, int N, int T), MemoryBuffer1D<int, Stride1D.Dense>> _rowsParams = new();

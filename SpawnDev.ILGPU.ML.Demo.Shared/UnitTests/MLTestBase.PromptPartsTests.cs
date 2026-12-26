@@ -29,7 +29,7 @@ public abstract partial class MLTestBase
                 {
                     int rows = parts.Next(left, Most); if (rows < 1 || rows > Math.Min(left, Most)) throw new Exception($"{at}: a part of {rows} tokens with {left} left");
                     double launch = 2000.0 * matrix * rows / speed, all = launch * 3 * Blocks; longest = Math.Max(longest, launch);
-                    if (rows >= PromptParts.Least && parts.Learning(Most)) parts.Ran(rows, Most, Math.Min(all, PromptParts.AheadMs + launch) + (known.Add(rows) ? compile : 0));
+                    long end = tokens - left + rows; if (parts.Learns(rows, end, Most)) parts.Ran(rows, end, Most, Math.Min(all, PromptParts.AheadMs + launch) + (known.Add(rows) ? compile : 0));
                     if (rows < left) { if (rows == Most) full++; else { small++; if (rows * 4 * launch / rows < PromptParts.MostMs && known.Contains(rows) && full > 0) throw new Exception($"{at}: a part of {rows} tokens after whole ones"); } }
                     left -= rows; runs++;
                 }
@@ -47,12 +47,35 @@ public abstract partial class MLTestBase
             for (int left = 6000; left > 0;)
             {
                 int rows = parts.Next(left, Most); double launch = 2000.0 * matrix * rows / Speed; if (ran >= 2) worst = Math.Max(worst, launch);
-                if (rows >= PromptParts.Least) parts.Ran(rows, Most, Math.Min(launch * 3 * Blocks, PromptParts.AheadMs + launch)); left -= rows; ran++;
+                if (rows >= PromptParts.Least) parts.Ran(rows, 6000 - left + rows, Most, Math.Min(launch * 3 * Blocks, PromptParts.AheadMs + launch)); left -= rows; ran++;
             }
             if (start > PromptParts.Least && (worst > PromptParts.MostMs || parts.Rows >= start)) throw new Exception($"a slow device, a matrix of {matrix / 1e6:F0} M values: parts of {start} tokens at the start and {parts.Rows} in the end, a launch takes {worst:F0} ms");
         }
         // a caller's own limit counts, also below the smallest part
-        var limited = new PromptParts(1000); if (limited.Next(100, 8) != 8 || limited.Next(5, 8) != 5) throw new Exception("the caller's limit does not count"); limited.Ran(8, 8, 1); if (limited.Learning(8) || limited.Next(100, 8) != 8) throw new Exception("a limit of 8 tokens: it still measures");
+        var limited = new PromptParts(1000); if (limited.Next(100, 8) != 8 || limited.Next(5, 8) != 5) throw new Exception("the caller's limit does not count"); limited.Ran(8, 8, 8, 1); if (limited.Learns(8, 16, 8) || limited.Next(100, 8) != 8) throw new Exception("a limit of 8 tokens: it still measures");
+
+        // Timing a part costs time, so it ends: a prompt that comes again and again is timed twice at most (kernels are compiled the first time), one that is slow for a reason stays at whole tiles, and far behind in the context, where
+        // the attention has more to read, the same number of tokens is timed again.
+        foreach (int tokens in new[] { 64, 100, 200, 1000 })
+        {
+            var parts = new PromptParts(2048L * 8192); var compiled = new HashSet<int>(); int timed = 0;      // 256 tokens a part by arithmetic
+            for (int again = 0; again < 20; again++)
+                for (int left = tokens; left > 0;) { int rows = parts.Next(left, Most); long end = tokens - left + rows; if (parts.Learns(rows, end, Most)) { timed++; parts.Ran(rows, end, Most, rows * 300.0 / 256 + (compiled.Add(rows) ? 3000 : 0)); } left -= rows; }
+            if (timed is < 2 or > 12 || tokens <= 200 && timed != 2) throw new Exception($"a prompt of {tokens} tokens twenty times: {timed} parts were timed");
+            if (parts.Rows != 256) throw new Exception($"parts of {parts.Rows} tokens where 256 take 300 ms");
+            if (tokens < 1000 && !parts.Learns(tokens, 64 * tokens, Most)) throw new Exception($"{tokens} tokens far behind in the context are not timed again");
+        }
+        // everything takes far too long, whatever the size: LFM2 on an Intel HD 620, where a block of the model passes between two waits, ended with parts of 32 tokens, which the products with many rows do not like
+        var slow = new PromptParts(2048L * 8192); int slowTimed = 0;
+        for (int i = 0; i < 40; i++) { int rows = slow.Next(5000, Most); if (slow.Learns(rows, 512, Most)) { slowTimed++; slow.Ran(rows, 512, Most, 900); } }
+        if (slow.Rows != 64 || slow.Next(5000, Most) != 64 || slowTimed > 8) throw new Exception($"a slow device: parts of {slow.Rows} tokens, {slowTimed} were timed");
+        // a prompt that is slow at its end does not make the beginning of the next one slow for good
+        var far = new PromptParts(2048L * 8192);
+        for (int prompt = 0; prompt < 3; prompt++)
+        {
+            int largest = 0; for (int left = 30000; left > 0;) { int rows = far.Next(left, Most); long end = 30000 - left + rows; if (end < 4000) largest = Math.Max(largest, rows); if (far.Learns(rows, end, Most)) far.Ran(rows, end, Most, rows * (0.3 + end / 10000.0)); left -= rows; }
+            if (prompt > 0 && largest < 512) throw new Exception($"prompt {prompt}: parts of {largest} tokens at its beginning"); if (far.Rows > 256) throw new Exception($"prompt {prompt}: parts of {far.Rows} tokens at its end");
+        }
     });
 
     /// <summary>
