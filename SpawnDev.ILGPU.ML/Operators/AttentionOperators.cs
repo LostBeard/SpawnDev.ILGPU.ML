@@ -19,7 +19,9 @@ namespace SpawnDev.ILGPU.ML.Operators;
 ///        interleaved:i 0/1 (default 0 = NeoX split-half),
 ///        kv_offset:i (default 0; sequence position of row 0),
 ///        rows_per_position:i (default 1; pass heads for the pre-transpose
-///        [seq, heads, head_dim] layout so all of a position's heads share its angle)
+///        [seq, heads, head_dim] layout so all of a position's heads share its angle),
+///        stretch:f, stretch_every:i (Mistral 3's queries: each row times 1 + stretch * ln(1 + position / stretch_every), in whole steps),
+///        magnitude:f (a factor on the turned part of each row; where all of it turns, the builder gives the square to the scores instead), long_after:i (in[3] in place of in[1] for longer contexts)
 /// out: [x_roped] (same shape)
 /// </summary>
 public class RoPEOperator(OperatorRegistry reg) : IOnnxOperator
@@ -42,15 +44,7 @@ public class RoPEOperator(OperatorRegistry reg) : IOnnxOperator
         int kvOffset = ctx.GetInt("kv_offset", 0);
         int rowsPerPosition = ctx.GetInt("rows_per_position", 1);
 
-        global::ILGPU.Runtime.ArrayView1D<float, global::ILGPU.Stride1D.Dense>? freqFactors = null;
-        if (ctx.Inputs.Length > 1 && ctx.Inputs[1] != null && ctx.Inputs[1].ElementCount > 0)
-        {
-            var ff = ctx.Inputs[1];
-            if (ff.ElementCount < rotaryDim / 2)
-                throw new InvalidOperationException(
-                    $"RoPE freq_factors input must have rotary_dim/2 = {rotaryDim / 2} entries; got {ff.ElementCount}.");
-            freqFactors = ff.Data;
-        }
+        var freqFactors = Factors(ctx, "RoPE", rotaryDim, rows / rowsPerPosition);
 
         // in[2]: the angles as a table [positions, rotary_dim] (RoPEKernel.ApplyTable) in place of the running number kv_offset + row
         if (ctx.Inputs.Length > 2 && ctx.Inputs[2] != null && ctx.Inputs[2].ElementCount > 0)
@@ -65,13 +59,30 @@ public class RoPEOperator(OperatorRegistry reg) : IOnnxOperator
             if (pictures.Shift(kvOffset, count) is int moved) kvOffset += moved;
             else
             {
-                if (freqFactors != null) throw new NotSupportedException("RoPE: pictures together with frequency factors");
+                if (freqFactors != null || ctx.GetFloat("magnitude", 1f) != 1f || ctx.GetFloat("stretch", 0f) > 0f) throw new NotSupportedException("RoPE: pictures together with frequency factors");
                 reg.RoPE.ApplyTable(x.Data, ctx.Outputs[0].Data, pictures.Table(kvOffset, count, rotaryDim, ropeBase), rows, headDim, rotaryDim, interleaved, rowsPerPosition);
                 return;
             }
         }
         reg.RoPE.Apply(x.Data, ctx.Outputs[0].Data, rows, headDim, kvOffset,
             ropeBase, rotaryDim, interleaved, rowsPerPosition, freqFactors);
+        Lengthen(reg, ctx, rows, headDim, rotaryDim, kvOffset, rowsPerPosition);
+    }
+
+    /// <summary>The factors of the frequencies, in[1], or in[3] once the context is longer than long_after (Phi-3): the length of the K/V store decides, and without a store that of the run.</summary>
+    internal static global::ILGPU.Runtime.ArrayView1D<float, global::ILGPU.Stride1D.Dense>? Factors(OnnxOpContext ctx, string op, int rotaryDim, int positions)
+    {
+        int at = ctx.Inputs.Length > 3 && ctx.Inputs[3] != null && ctx.GetInt("context", ctx.GetInt("kv_offset", 0) + positions) > ctx.GetInt("long_after", int.MaxValue) ? 3 : 1;
+        if (ctx.Inputs.Length <= at || ctx.Inputs[at] is not { ElementCount: > 0 } given) return null;
+        return given.ElementCount >= rotaryDim / 2 ? given.Data : throw new InvalidOperationException($"{op} freq_factors input must have rotary_dim/2 = {rotaryDim / 2} entries; got {given.ElementCount}.");
+    }
+
+    /// <summary>What some kinds multiply the rows with: "magnitude" the turned part of each, "stretch" a row by its position. Both are the same for all of a pair, so the gradient takes them in the same way.</summary>
+    internal static void Lengthen(OperatorRegistry reg, OnnxOpContext ctx, int rows, int headDim, int rotaryDim, int kvOffset, int rowsPerPosition)
+    {
+        float magnitude = ctx.GetFloat("magnitude", 1f), stretch = ctx.GetFloat("stretch", 0f);
+        if (magnitude != 1f) reg.RoPE.ScaleTurned(ctx.Outputs[0].Data, rows, headDim, rotaryDim, magnitude);
+        if (stretch > 0f) reg.RoPE.Stretch(ctx.Outputs[0].Data, rows, headDim, kvOffset, rowsPerPosition, stretch, Math.Max(1, ctx.GetInt("stretch_every", 1)));
     }
 }
 
@@ -174,6 +185,7 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisp
         int window = ctx.GetInt("window", 0);
         float scale = ctx.GetFloat("scale", 0f);
         int kvOffset = ctx.GetInt("kv_offset", 0);
+        float scoreCap = ctx.GetFloat("score_cap", 0f);        // Gemma 2: scores s become cap * tanh(s / cap)
 
         int seqQ = q.ElementCount / (nHeads * headDim);
         int seqKV = k.ElementCount / (kvHeads * headDim);
@@ -222,19 +234,19 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisp
             int kvRowStride = k.Shape[^2] * k.Shape[^1]; // maxSeq * hd — the store's per-head element pitch
             if (k.DType == TensorDataType.Float16)
                 reg.FusedAttention.ForwardStrided(q.Data, k.HalfData, v.HalfData, ctx.Outputs[0].Data,
-                    nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize);
+                    nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize, scoreCap);
             else if (LowPWeightDispatch.IsLowP(k))
                 reg.FusedAttention.ForwardStrided(q.Data, k.AsView<BFloat16>(), v.AsView<BFloat16>(), ctx.Outputs[0].Data,
-                    nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize);
+                    nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize, scoreCap);
             else
                 reg.FusedAttention.ForwardStrided(q.Data, k.Data, v.Data, ctx.Outputs[0].Data,
-                    nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize);
+                    nHeads, kvHeads, seqQ, kvSeqLen, headDim, causal, effWindow, kvOffset, scale, kvRowStride, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize, scoreCap);
             return;
         }
-        if (keyBlocks != null)   // one pass without a cache: K / V are contiguous
+        if (keyBlocks != null || scoreCap > 0f)   // one pass without a cache: K / V are contiguous
         {
             reg.FusedAttention.ForwardStrided(q.Data, k.Data, v.Data, ctx.Outputs[0].Data,
-                nHeads, kvHeads, seqQ, seqKV, headDim, causal, effWindow, kvOffset, scale, seqKV * headDim, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize);
+                nHeads, kvHeads, seqQ, seqKV, headDim, causal, effWindow, kvOffset, scale, seqKV * headDim, sinksView, sinkCount, seqMajor, seqMajorQ, seqMajorKV, keyBlocks, keyBudget, keyBlockSize, scoreCap);
             return;
         }
 

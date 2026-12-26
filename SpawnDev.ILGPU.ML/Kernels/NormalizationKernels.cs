@@ -23,7 +23,7 @@ public class NormalizationKernels : IDisposable
 
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        int>? _rmsNormApplyKernel;
+        int, int>? _rmsNormApplyKernel;
 
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
         ArrayView1D<float, Stride1D.Dense>,
@@ -156,10 +156,10 @@ public class NormalizationKernels : IDisposable
         ArrayView1D<float, Stride1D.Dense> output,
         ArrayView1D<float, Stride1D.Dense> weight,
         ArrayView1D<float, Stride1D.Dense> invRms,
-        int C)
+        int C, int weights)
     {
         int row = idx / C;
-        int col = idx % C;
+        int col = idx % weights;
         output[idx] = input[idx] * invRms[row] * weight[col];
     }
 
@@ -190,7 +190,8 @@ public class NormalizationKernels : IDisposable
     /// cuts it ~6x. The f64 accumulation per thread is kept (precision); partials cross threads in f32 shared
     /// (sum of ~C/T squares each → negligible vs the 2e-4 RMSNorm test tolerance). NOT byte-identical to the
     /// serial two-pass anymore (the tree-order f64 sum differs ~1e-7), which the CPU-reference tests allow.
-    /// <paramref name="hasWeight"/> 0 = weightless unit gain (gemma4's V-norm); else multiply by weight[col].
+    /// <paramref name="hasWeight"/> 0 = weightless unit gain (gemma4's V-norm); 1 = multiply by weight[col]; n = n rows of weights, taken in turn by
+    /// the rows (K2-Horizon norms its embedding in groups, each with its own part of one weight).
     /// </summary>
     private static void RMSNormFusedImpl(
         ArrayView1D<float, Stride1D.Dense> input,
@@ -228,9 +229,9 @@ public class NormalizationKernels : IDisposable
         }
         Group.Barrier();
 
-        float invRms = inv[0];
+        float invRms = inv[0]; int own = hasWeight > 1 ? row % hasWeight * C : 0;
         for (int i = tid; i < C; i += T)
-            output[offset + i] = input[offset + i] * invRms * (hasWeight != 0 ? weight[i] : 1f);
+            output[offset + i] = input[offset + i] * invRms * (hasWeight != 0 ? weight[own + i] : 1f);
     }
 
     /// <summary>Fused (residual-Add + RMSNorm) in ONE cooperative pass: reads x = a + b per element, writes the
@@ -280,9 +281,9 @@ public class NormalizationKernels : IDisposable
         }
         Group.Barrier();
 
-        float invRms = inv[0];
+        float invRms = inv[0]; int own = hasWeight > 1 ? row % hasWeight * C : 0;
         for (int i = tid; i < C; i += T)
-            normedOut[offset + i] = residualOut[offset + i] * invRms * (hasWeight != 0 ? weight[i] : 1f);
+            normedOut[offset + i] = residualOut[offset + i] * invRms * (hasWeight != 0 ? weight[own + i] : 1f);
     }
 
     /// <summary>
@@ -325,9 +326,9 @@ public class NormalizationKernels : IDisposable
         }
         Group.Barrier();
 
-        float invRms = inv[0];
+        float invRms = inv[0]; int own = hasWeight > 1 ? row % hasWeight * C : 0;
         for (int i = tid; i < C; i += T)
-            normedOut[offset + i] = residualOut[offset + i] * invRms * (hasWeight != 0 ? weight[i] : 1f);
+            normedOut[offset + i] = residualOut[offset + i] * invRms * (hasWeight != 0 ? weight[own + i] : 1f);
     }
 
     /// <summary>
@@ -773,8 +774,8 @@ public class NormalizationKernels : IDisposable
         int o = row * C;
         double sum = 0.0;
         for (int i = 0; i < C; i++) { double v = input[o + i]; sum += v * v; }
-        float inv = 1f / MathF.Sqrt((float)(sum / C) + epsilon);
-        for (int i = 0; i < C; i++) output[o + i] = input[o + i] * inv * (hasWeight != 0 ? weight[i] : 1f);
+        float inv = 1f / MathF.Sqrt((float)(sum / C) + epsilon); int own = hasWeight > 1 ? row % hasWeight * C : 0;
+        for (int i = 0; i < C; i++) output[o + i] = input[o + i] * inv * (hasWeight != 0 ? weight[own + i] : 1f);
     }
 
     /// <summary><see cref="AddRMSNormFusedImpl"/> for Wasm: one thread a row, no group to emulate.</summary>
@@ -783,8 +784,8 @@ public class NormalizationKernels : IDisposable
         int o = row * C;
         double sum = 0.0;
         for (int i = 0; i < C; i++) { float x = a[o + i] + b[o + i]; residualOut[o + i] = x; double v = x; sum += v * v; }
-        float inv = 1f / MathF.Sqrt((float)(sum / C) + epsilon);
-        for (int i = 0; i < C; i++) normedOut[o + i] = residualOut[o + i] * inv * (hasWeight != 0 ? weight[i] : 1f);
+        float inv = 1f / MathF.Sqrt((float)(sum / C) + epsilon); int own = hasWeight > 1 ? row % hasWeight * C : 0;
+        for (int i = 0; i < C; i++) normedOut[o + i] = residualOut[o + i] * inv * (hasWeight != 0 ? weight[own + i] : 1f);
     }
 
     // Single-pass fused RMSNorm on any backend with a group (everything but WebGL's TF path); fuses the
@@ -815,7 +816,7 @@ public class NormalizationKernels : IDisposable
     }
 
     /// <summary>Fused residual-Add + RMSNorm in one cooperative pass: residualOut = a+b, normedOut = rmsnorm(a+b)·w.
-    /// Returns false on WebGL / tiny groups (the caller does the Add + two-pass norm fallback). hasWeight 0 = unit gain.</summary>
+    /// Returns false on WebGL / tiny groups (the caller does the Add + two-pass norm fallback). hasWeight 0 = unit gain, n = n rows of C weights, taken in turn by the rows.</summary>
     public bool AddRMSNormFused(ArrayView1D<float, Stride1D.Dense> a, ArrayView1D<float, Stride1D.Dense> b,
         ArrayView1D<float, Stride1D.Dense> residualOut, ArrayView1D<float, Stride1D.Dense> normedOut,
         ArrayView1D<float, Stride1D.Dense> weight, int rows, int C, float epsilon, int hasWeight)
@@ -860,15 +861,15 @@ public class NormalizationKernels : IDisposable
     public void RMSNorm(ArrayView1D<float, Stride1D.Dense> input,
         ArrayView1D<float, Stride1D.Dense> output,
         ArrayView1D<float, Stride1D.Dense> weight,
-        int rows, int C, float epsilon = 1e-6f)
+        int rows, int C, float epsilon = 1e-6f, int weightRows = 1)
     {
-        if (TryFusedRMSNorm(input, output, weight, rows, C, epsilon, hasWeight: 1)) return;
+        if (TryFusedRMSNorm(input, output, weight, rows, C, epsilon, hasWeight: weightRows)) return;
 
         // WebGL two-pass. invRms scratch from the reusable ring (no per-call alloc / no _allTempBufs growth);
         // the ring depth keeps a slot out of reach of the still-pending Pass 2 of an earlier call (RentInvRms).
         var rmsInvRms = RentInvRms(rows);
         RmsNormStatsKernel(rows, input, rmsInvRms, C, epsilon);
-        RmsNormApplyKernel(rows * C, input, output, weight, rmsInvRms, C);
+        RmsNormApplyKernel(rows * C, input, output, weight, rmsInvRms, C, C * weightRows);
     }
 
     /// <summary>
@@ -1323,6 +1324,6 @@ public class NormalizationKernels : IDisposable
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int> InstanceNormPartialStatsKernel => _instanceNormPartialStatsKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(InstanceNormPartialStatsImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int> InstanceNormPartialSqDevKernel => _instanceNormPartialSqDevKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(InstanceNormPartialSqDevImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, float> RmsNormStatsKernel => _rmsNormStatsKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, float>(RMSNormStatsImpl);
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int> RmsNormApplyKernel => _rmsNormApplyKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(RMSNormApplyImpl);
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int> RmsNormApplyKernel => _rmsNormApplyKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(RMSNormApplyImpl);
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int> RmsNormApplyNoWeightKernel => _rmsNormApplyNoWeightKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>(RMSNormApplyNoWeightImpl);
 }

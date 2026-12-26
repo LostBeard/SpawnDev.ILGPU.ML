@@ -361,12 +361,14 @@ public static class GraphAutograd
                     break;
                 case "RMSNormalization":
                     if (Need(1)) throw new NotSupportedException("autograd: a trainable RMSNorm weight is not supported yet");
+                    if (InGroups(n)) throw new NotSupportedException("autograd: an RMSNorm in groups is not supported yet");
                     b.Contribute(n.Inputs[0], b.Emit("RMSNormGrad", new[] { S(n.Inputs[0]), n.Inputs[1], b.Gradient(n.Outputs[0]) },
                         n.Outputs[0] + ".grad_x", n.Attributes));
                     break;
                 case "AddRMSNorm":
                 {
                     if (Need(2)) throw new NotSupportedException("autograd: a trainable RMSNorm weight is not supported yet");
+                    if (InGroups(n)) throw new NotSupportedException("autograd: an RMSNorm in groups is not supported yet");
                     // res = a + b; norm = rmsnorm(res) * w. d res = d res_out + RMSNormGrad(res, w, d norm); d a = d b = d res.
                     string res = n.Outputs[0], norm = n.Outputs[1];
                     var parts = new List<string>();
@@ -390,6 +392,7 @@ public static class GraphAutograd
                 {
                     var ins = new List<string> { b.Gradient(n.Outputs[0]) };
                     if (n.Inputs.Count > 1 && !string.IsNullOrEmpty(n.Inputs[1])) ins.Add(n.Inputs[1]);
+                    if (n.Inputs.Count > 3 && ins.Count == 2) { ins.Add(""); ins.Add(n.Inputs[3]); }           // Phi-3's factors for long contexts
                     b.Contribute(n.Inputs[0], b.Emit("RoPEGrad", ins.ToArray(), n.Outputs[0] + ".grad_x", n.Attributes));
                     break;
                 }
@@ -422,6 +425,8 @@ public static class GraphAutograd
         }
         return new TrainingGraphInfo("loss", labels, grads, positions);
     }
+
+    private static bool InGroups(GraphNode n) => n.Attributes != null && n.Attributes.TryGetValue("groups", out var groups) && groups.GetInt64() > 1;
 
     private static GraphNode Node(string op, string[] inputs, string[] outputs, Dictionary<string, JsonElement>? attrs = null)
         => new() { OpType = op, Inputs = inputs.ToList(), Outputs = outputs.ToList(), Attributes = attrs };

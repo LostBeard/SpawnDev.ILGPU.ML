@@ -5266,7 +5266,7 @@ public class GraphExecutor : IDisposable
             {
                 if (node.OpType == "RoPE")
                 {
-                    decodeAttrs = new Dictionary<string, object>(node.Attributes) { ["kv_offset"] = (long)DecodePastLen };
+                    decodeAttrs = new Dictionary<string, object>(node.Attributes) { ["kv_offset"] = (long)DecodePastLen, ["context"] = (long)DecodeKVCache.MaxSeqLen };
                 }
                 else if (node.OpType is "GatedDeltaNet" or "PLEConv" or "PLEEmbed" or "BlockSelect" or "PictureRows")
                 {

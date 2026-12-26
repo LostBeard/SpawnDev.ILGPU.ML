@@ -13,10 +13,10 @@ public sealed class GatedDeltaNetOps : IDisposable
     private readonly Accelerator _accelerator;
 
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _convHist;
-    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, int, int, int>? _l2;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, int, int, int, float>? _l2;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>>? _zero;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>? _grms;
+        ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, float>? _grms;
 
     // One write-once device buffer per distinct params content (see ContentParamBuffers); a fresh buffer per call
     // retired until Dispose() leaked one buffer per call.
@@ -58,26 +58,26 @@ public sealed class GatedDeltaNetOps : IDisposable
     }
 
     // ── Per-head L2 normalize IN PLACE: x[seq, H, D] → each length-D head vector scaled by 1/sqrt(sum(sq)+eps).
-    /// <summary>L2-normalize each length-<paramref name="D"/> head vector in place (eps 1e-6). Layout [seq,H,D].</summary>
-    public void L2NormHeads(ArrayView1D<float, Stride1D.Dense> x, int rows, int D) => L2NormHeads(x, rows, D, rows, 0);
+    /// <summary>L2-normalize each length-<paramref name="D"/> head vector in place: x / sqrt(sum of its squares + <paramref name="epsilon"/>). Layout [seq,H,D].</summary>
+    public void L2NormHeads(ArrayView1D<float, Stride1D.Dense> x, int rows, int D, float epsilon = 1e-6f) => L2NormHeads(x, rows, D, rows, 0, epsilon);
 
     /// <summary>The same for the first <paramref name="heads"/> head vectors of every token, where a token has <paramref name="width"/> values (q and k at the front of [q|k|v]); <paramref name="rows"/>: all of them, tokens x heads.</summary>
-    public void L2NormHeads(ArrayView1D<float, Stride1D.Dense> x, int rows, int D, int heads, int width)
+    public void L2NormHeads(ArrayView1D<float, Stride1D.Dense> x, int rows, int D, int heads, int width, float epsilon = 1e-6f)
     {
         if (D <= HeadGroup && HyperConnectionKernels.UseGroups(_accelerator))
         {
-            _l2Group ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, int, int, int>(L2GroupImpl);
-            _l2Group(new KernelConfig(rows, HeadGroup), x, D, heads, width);
+            _l2Group ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, int, int, int, float>(L2GroupImpl);
+            _l2Group(new KernelConfig(rows, HeadGroup), x, D, heads, width, epsilon);
             return;
         }
-        _l2 ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, int, int, int>(L2Impl);
-        _l2(rows, x, D, heads, width);   // one thread per head vector
+        _l2 ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, int, int, int, float>(L2Impl);
+        _l2(rows, x, D, heads, width, epsilon);   // one thread per head vector
     }
 
     // GPU backends: a group per head vector instead of a thread (one decoded token has 16 or 32 of them: 16 threads over 128 values took 35 us on an RTX 2060)
     private const int HeadGroup = 128;
-    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, int, int, int>? _l2Group;
-    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _grmsGroup;
+    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, int, int, int, float>? _l2Group;
+    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, float>? _grmsGroup;
 
     private static float HeadSum(float part, int tid)
     {
@@ -92,21 +92,21 @@ public sealed class GatedDeltaNetOps : IDisposable
         return sh[0];
     }
 
-    private static void L2GroupImpl(ArrayView1D<float, Stride1D.Dense> x, int D, int heads, int width)
+    private static void L2GroupImpl(ArrayView1D<float, Stride1D.Dense> x, int D, int heads, int width, float epsilon)
     {
         int tid = Group.IdxX, at = Grid.IdxX / heads * width + Grid.IdxX % heads * D + tid;
         float v = 0f;
         if (tid < D) v = x[at];
-        float inv = 1f / MathF.Sqrt(HeadSum(v * v, tid) + 1e-6f);
+        float inv = 1f / MathF.Sqrt(HeadSum(v * v, tid) + epsilon);
         if (tid < D) x[at] = v * inv;
     }
 
-    private static void GrmsGroupImpl(ArrayView1D<float, Stride1D.Dense> scan, ArrayView1D<float, Stride1D.Dense> normW, ArrayView1D<float, Stride1D.Dense> z, ArrayView1D<float, Stride1D.Dense> outp, int D, int sigmoid)
+    private static void GrmsGroupImpl(ArrayView1D<float, Stride1D.Dense> scan, ArrayView1D<float, Stride1D.Dense> normW, ArrayView1D<float, Stride1D.Dense> z, ArrayView1D<float, Stride1D.Dense> outp, int D, int sigmoid, float epsilon)
     {
         int tid = Group.IdxX, at = Grid.IdxX * D + tid;
         float v = 0f;
         if (tid < D) v = scan[at];
-        float inv = 1f / MathF.Sqrt(HeadSum(v * v, tid) / D + 1e-6f);
+        float inv = 1f / MathF.Sqrt(HeadSum(v * v, tid) / D + epsilon);
         if (tid < D)
         {
             float g = z[at];
@@ -115,40 +115,40 @@ public sealed class GatedDeltaNetOps : IDisposable
         }
     }
 
-    private static void L2Impl(Index1D idx, ArrayView1D<float, Stride1D.Dense> x, int D, int heads, int width)
+    private static void L2Impl(Index1D idx, ArrayView1D<float, Stride1D.Dense> x, int D, int heads, int width, float epsilon)
     {
         int baseI = idx / heads * width + idx % heads * D;
         float s2 = 0f;
         for (int d = 0; d < D; d++) { float val = x[baseI + d]; s2 = float.MultiplyAddEstimate(val, val, s2); }
-        float inv = 1f / MathF.Sqrt(s2 + 1e-6f);
+        float inv = 1f / MathF.Sqrt(s2 + epsilon);
         for (int d = 0; d < D; d++) x[baseI + d] = x[baseI + d] * inv;
     }
 
     // ── Gated RMSNorm: out[t, hv*D + d] = rmsnorm(scan[t,hv,:], normW) * silu(z[t, hv*D + d]).
     //    scan: [seq, numVHeads, D]; normW: [D]; z: [seq, numVHeads*D]; out: [seq, numVHeads*D]. One thread/head-vec.
-    /// <summary>Gated RMSNorm per value-head: rmsnorm(scan_head, <paramref name="normW"/>[D], eps 1e-6) elementwise-×
+    /// <summary>Gated RMSNorm per value-head: rmsnorm(scan_head, <paramref name="normW"/>[D], <paramref name="epsilon"/>) elementwise-×
     /// silu(<paramref name="z"/>_head). Produces [seq, numVHeads*D].</summary>
     public void GatedRmsNorm(ArrayView1D<float, Stride1D.Dense> scan, ArrayView1D<float, Stride1D.Dense> normW,
-        ArrayView1D<float, Stride1D.Dense> z, ArrayView1D<float, Stride1D.Dense> outp, int rows, int D, bool sigmoidGate = false)
+        ArrayView1D<float, Stride1D.Dense> z, ArrayView1D<float, Stride1D.Dense> outp, int rows, int D, bool sigmoidGate = false, float epsilon = 1e-6f)
     {
         _grms ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>,
             ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>,
-            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>>(GrmsImpl);
+            ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, float>(GrmsImpl);
         // p[1]: the output gate. 0 = silu(z) (Qwen3-Next / qwen35), 1 = sigmoid(z) (Qwen4 / qwen4exp: llama.cpp
         // qwen4exp.cpp build_norm_gated, "the one numerical difference from Qwen3.5's GDN").
         if (D <= HeadGroup && HyperConnectionKernels.UseGroups(_accelerator))
         {
-            _grmsGroup ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(GrmsGroupImpl);
-            _grmsGroup(new KernelConfig(rows, HeadGroup), scan, normW, z, outp, D, sigmoidGate ? 1 : 0);
+            _grmsGroup ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, float>(GrmsGroupImpl);
+            _grmsGroup(new KernelConfig(rows, HeadGroup), scan, normW, z, outp, D, sigmoidGate ? 1 : 0, epsilon);
             return;
         }
         var p = new[] { D, sigmoidGate ? 1 : 0 };
-        _grms(rows, scan, normW, z, outp, Params.Get(p));   // one thread per (seq*numVHeads) head vector
+        _grms(rows, scan, normW, z, outp, Params.Get(p), epsilon);   // one thread per (seq*numVHeads) head vector
     }
 
     private static void GrmsImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> scan,
         ArrayView1D<float, Stride1D.Dense> normW, ArrayView1D<float, Stride1D.Dense> z,
-        ArrayView1D<float, Stride1D.Dense> outp, ArrayView1D<int, Stride1D.Dense> p)
+        ArrayView1D<float, Stride1D.Dense> outp, ArrayView1D<int, Stride1D.Dense> p, float epsilon)
     {
         int D = p[0];
         float gMul = p[1] != 0 ? 0f : 1f;      // sigmoid gate: 1 * sig; silu gate: g * sig
@@ -156,7 +156,7 @@ public sealed class GatedDeltaNetOps : IDisposable
         int baseI = idx * D;
         float s2 = 0f;
         for (int d = 0; d < D; d++) { float val = scan[baseI + d]; s2 = float.MultiplyAddEstimate(val, val, s2); }
-        float inv = 1f / MathF.Sqrt(s2 / D + 1e-6f);
+        float inv = 1f / MathF.Sqrt(s2 / D + epsilon);
         for (int d = 0; d < D; d++)
         {
             float normed = scan[baseI + d] * inv * normW[d];

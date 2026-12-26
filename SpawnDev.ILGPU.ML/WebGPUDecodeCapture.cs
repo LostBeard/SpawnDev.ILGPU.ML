@@ -192,6 +192,11 @@ public sealed class WebGPUDecodeCapture : IDisposable
                 + $"({string.Join(", ", dataDispatched)}); decoding directly.");
             return null;
         }
+        if (Enumerable.Range(0, session.NodeCount).Any(i => session.GetNode(i).opType == "FusedAttention" && session.NodeAttribute(i, "score_cap") != null))
+        {
+            Console.WriteLine("[capture] decode capture refused: attention with capped scores works in passes whose size follows the context; decoding directly.");
+            return null;
+        }
         if (session.RecurrentState is { } kept && !kept.EveryStepIsAlike(session.HasPictures))
         {
             Console.WriteLine("[capture] decode capture refused: the model's steps are not alike (sparse attention with pictures in the context); decoding directly.");

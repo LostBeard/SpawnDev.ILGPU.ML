@@ -22,12 +22,14 @@ TEXTS = [
  "ALLCAPS CamelCaseWord snake_case_word kebab-case-word", "\"quoted\" 'single' `code` <tag attr=\"v\">", "x=1;y=2;;z==3", "end with space ", "\n", " ", "   ", "\t\n \t", "'", "'S", " 's", "\u0301 lone mark", "a\u0301\u0302b 1\u0301 .\u0301",
  "<think>a plan</think> answer <tool_call>x</tool_call>", "a<|im_start|>b<|im_end|>", "\U0001f600hello \U0001d400\U0001d41b\U0001d7cf\U0001d7d0 \U00020000\U00020001 x\U0001f680y",
  "assistant\nThe quick brown fox jumps over the lazy dog. 42", "user\nWhat is the capital of France?",
+ # joiners inside words (Persian, Devanagari) and a contraction with the long s, which K2-Horizon keeps together
+ "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645 \u0646\u0645\u06cc\u200c\u062f\u0627\u0646\u0645", "\u0915\u094d\u200d\u0937\na\u200cb\nx\u200d y\na\u0301b", "it'\u017f it'\u017fx",
 ]
 
 ap = argparse.ArgumentParser()
 ap.add_argument('--gguf', required=True); ap.add_argument('--server', required=True); ap.add_argument('--out', required=True)
 ap.add_argument('--merges', type=int, default=6000); ap.add_argument('--port', type=int, default=8077); ap.add_argument('--texts'); ap.add_argument('--name', default='bpe-pre')
-ap.add_argument('--pre', default='qwen4,qwen35,qwen2,llama-bpe,gpt-2,smollm,gpt-4o,tekken,default,deepseek-v3,deepseek-coder,falcon')
+ap.add_argument('--pre', default='qwen4,qwen35,qwen2,llama-bpe,gpt-2,smollm,gpt-4o,tekken,default,deepseek-v3,deepseek-coder,falcon,k2-horizon')
 a = ap.parse_args()
 texts = json.load(open(a.texts, encoding='utf-8')) if a.texts else TEXTS
 r = gguf.GGUFReader(a.gguf)
@@ -43,6 +45,16 @@ if a.merges:
     keep |= {ids[w] for w in ('\u0120assistant', '\u0120capital', '\u0120jumps', 'CamelCase', '\u0120lazy', '\u0120indented') if w in ids}
     order = sorted(keep)
     tokens, types = [tokens[i] for i in order], [types[i] for i in order]
+# The first merges of the vocabulary reach over no mark, joiner or long s, so a split that is wrong there would change nothing: a few merges that do ("a" + a mark or a joiner, that + "b", the long s + "x").
+B = {b: chr(b) for b in [*range(33, 127), *range(161, 173), *range(174, 256)]}; B.update({b: chr(256 + n) for n, b in enumerate(b for b in range(256) if b not in B)})      # GPT-2's letter for each byte
+for text in ('a\u200cb', 'x\u200d', 'a\u0301b', 'e\u0301', '\u017fx'):
+    word = ''.join(B[b] for b in text.encode('utf-8'))
+    for start in range(len(word)):                             # every part from every two halves: the merges that are there already may join the bytes in any order
+        for end in range(start + 2, len(word) + 1):
+            if word[start:end] not in tokens: tokens.append(word[start:end]); types.append(1)
+            for cut in range(start + 1, end):
+                merge = word[start:cut] + ' ' + word[cut:end]
+                if merge not in merges: merges.append(merge)
 print(f'{len(tokens)} tokens, {len(merges)} merges, {len(texts)} texts')
 
 def write(path, pre):

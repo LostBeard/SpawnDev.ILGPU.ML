@@ -76,6 +76,10 @@ public abstract partial class MLTestBase
             if (before.Needs.FileBytes != size || before.Needs.ExpertBytes != 0 || before.Needs.CanRunInPart || before.Needs.Architecture != "llama") throw new Exception($"{before.Needs}");
             if (before.Needs.WeightBytes < size * 9 / 10 || before.Needs.WeightBytes > size || before.Needs.LeastDeviceBytes != before.Needs.DeviceBytes) throw new Exception($"weights of a file of {size} bytes: {before.Needs}");
             if (before.StoredBytes != 0 || before.Stored || before.ToDownload != size || before.Problem != null) throw new Exception($"nothing is stored: {before}");
+            var support = await hub.GetSupportAsync(repo, file);
+            if (support is not { Kind: "llama", Standing: GgufStanding.Checked } || before.Support is not { Standing: GgufStanding.Checked }) throw new Exception($"a small llama: {support}, {string.Join("; ", support.Missing)}");
+            var bert = await hub.GetFitAsync(repo, "bert-bge-small/ggml-model-f16.gguf", accelerator);      // a kind that does not run here: said before 67 MB are downloaded
+            if (bert.Support is not { Kind: "bert", Runs: false } no || bert.Problem != no.Text || !no.Text.Contains("bert")) throw new Exception($"a kind that does not run: {bert.Support}, {bert.Problem}");
             if ((await cache.ListCachedAsync()).Count != 0) throw new Exception("asking stored something");
             using (var stop = new CancellationTokenSource())
             {

@@ -44,6 +44,7 @@ public sealed class GatedDeltaNetOperator(OperatorRegistry reg) : IOnnxOperator
         int headKDim = ctx.GetInt("head_k_dim");
         int numVHeads = ctx.GetInt("num_v_heads");
         int headVDim = ctx.GetInt("head_v_dim");
+        float epsilon = ctx.GetFloat("epsilon", 1e-6f);     // of both norms
         int qDim = numKHeads * headKDim, kDim = qDim, vDim = numVHeads * headVDim;
         int L = C > 0 ? (int)(convW.ElementCount / C) : 0;
         if (L <= 0 || qDim + kDim + vDim != C)
@@ -77,7 +78,7 @@ public sealed class GatedDeltaNetOperator(OperatorRegistry reg) : IOnnxOperator
             // conv(k=4)+SiLU on [q|k|v] with the preceding L-1 rows.
             ops.CausalConvSiluWithHistory(qkv.Data, convW.Data, histView, mixed.Data, seq, C, L);
             // per-head L2 norm of q and k (over head_k_dim).
-            ops.L2NormHeads(mixed.Data, seq * 2 * numKHeads, headKDim, 2 * numKHeads, C);
+            ops.L2NormHeads(mixed.Data, seq * 2 * numKHeads, headKDim, 2 * numKHeads, C, epsilon);
             // delta-rule scan (gates g/beta folded in from a,b,ssm_a,ssm_dt).
             if (stateful)
                 cache!.Keep(layer, Kernels.RecurrentStateCache.SlotScan, stateView.SubView(0, stateElems), seq, (rows, kept) =>
@@ -91,7 +92,7 @@ public sealed class GatedDeltaNetOperator(OperatorRegistry reg) : IOnnxOperator
                 scanOut.Data, stateView, seq, numKHeads, headKDim, numVHeads, headVDim);
             // gated RMSNorm: rmsnorm(scan_head, ssm_norm) * silu(z_head).
             ops.GatedRmsNorm(scanOut.Data, ssmNorm.Data, z.Data, ctx.Outputs[0].Data, seq * numVHeads, headVDim,
-                sigmoidGate: ctx.GetInt("gate_sigmoid", 0) != 0);
+                sigmoidGate: ctx.GetInt("gate_sigmoid", 0) != 0, epsilon: epsilon);
             // advance the conv history AFTER the conv that read it (the copies are ordered behind that dispatch)
             if (stateful) cache!.Push(layer, Kernels.RecurrentStateCache.SlotGdnConv, qkv.Data, seq, pastLen);
         }

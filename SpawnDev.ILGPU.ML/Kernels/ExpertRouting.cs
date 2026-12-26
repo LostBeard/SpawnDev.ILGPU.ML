@@ -162,5 +162,5 @@ public sealed class ExpertRouting : IDisposable
     private void Changed(int from, int to) { _changedFrom = Math.Min(_changedFrom, from); _changedTo = Math.Max(_changedTo, to); }
 
     /// <summary>As for every device buffer: await the accelerator's queued work first.</summary>
-    public void Dispose() { if (_disposed) return; _disposed = true; _placeBuffer.Dispose(); _step.Dispose(); _plan.Dispose(); }
+    public void Dispose() { if (_disposed) return; _disposed = true; _placeBuffer.Dispose(); _step.Dispose(); _plan.Dispose(); Router.Dispose(); }
 }

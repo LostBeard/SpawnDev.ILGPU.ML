@@ -157,6 +157,31 @@ public class RoPEKernel : IDisposable
         output[idx] = second ? x0 * sin + x1 * cos : x0 * cos - x1 * sin;
     }
 
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, int, int, float>? _scaleTurnedKernel;
+
+    /// <summary>The first <paramref name="rotaryDim"/> values of every row [rows, headDim] times <paramref name="factor"/>: the magnitude of YaRN and LongRoPE where the rest of a head is not turned.</summary>
+    public void ScaleTurned(ArrayView1D<float, Stride1D.Dense> data, int rows, int headDim, int rotaryDim, float factor)
+    {
+        _scaleTurnedKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, int, int, float>(ScaleTurnedImpl);
+        _scaleTurnedKernel(rows * headDim, data, headDim, rotaryDim, factor);
+    }
+
+    // every thread writes its own element: WebGL has no way to leave one out
+    private static void ScaleTurnedImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> data, int headDim, int rotaryDim, float factor) => data[i] *= i % headDim < rotaryDim ? factor : 1f;
+
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, int, int, int, float, int>? _stretchKernel;
+
+    /// <summary>Rows [rows, headDim] times 1 + <paramref name="stretch"/> * ln(1 + position / <paramref name="every"/>), the quotient in whole steps: attention that stays sharp over long contexts (Mistral 3's attention temperature).</summary>
+    public void Stretch(ArrayView1D<float, Stride1D.Dense> data, int rows, int headDim, int startPosition, int rowsPerPosition, float stretch, int every)
+    {
+        if (rowsPerPosition <= 0 || every <= 0) throw new ArgumentOutOfRangeException(nameof(every), $"{rowsPerPosition} rows a position, a step every {every}");
+        _stretchKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, int, int, int, float, int>(StretchImpl);
+        _stretchKernel(rows * headDim, data, headDim, startPosition, rowsPerPosition, stretch, every);
+    }
+
+    private static void StretchImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> data, int headDim, int startPosition, int rowsPerPosition, float stretch, int every)
+        => data[i] *= 1f + stretch * MathF.Log(1 + (i / headDim / rowsPerPosition + startPosition) / every);
+
     public void Dispose()
     {
         _onesBuf?.Dispose();

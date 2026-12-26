@@ -179,7 +179,10 @@ public abstract partial class MLTestBase
             {
                 case string s: bw.Write((uint)8); WriteStr(s); break;   // GGUFValueType.String
                 case uint u: bw.Write((uint)4); bw.Write(u); break;     // GGUFValueType.UInt32
+                case float f: bw.Write((uint)6); bw.Write(f); break;    // GGUFValueType.Float32
+                case bool b: bw.Write((uint)7); bw.Write(b); break;     // GGUFValueType.Bool
                 case int[] a: bw.Write((uint)9); bw.Write((uint)5); bw.Write((ulong)a.Length); foreach (int x in a) bw.Write(x); break;   // GGUFValueType.Array of Int32
+                case bool[] flags: bw.Write((uint)9); bw.Write((uint)7); bw.Write((ulong)flags.Length); foreach (bool x in flags) bw.Write(x); break;   // GGUFValueType.Array of Bool
                 default: throw new ArgumentException($"unsupported test metadata type {value.GetType()}");
             }
         }

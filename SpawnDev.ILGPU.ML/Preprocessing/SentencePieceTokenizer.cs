@@ -577,13 +577,24 @@ public class SentencePieceTokenizer : ITokenizer
     /// </summary>
     public SentencePieceStreamingDecoder CreateStreamingDecoder(bool continuation) => new SentencePieceStreamingDecoder(this, continuation);
 
+    /// <summary>Why <see cref="FromGGUF"/> cannot read a file's tokenizer, or null when it can. Until 2026-12-25 every sort that was not GPT-2's was read as SentencePiece's.</summary>
+    internal static string? Refused(GGUF.GGUFModel model)
+    {
+        string? sort = model.GetMetadataString("tokenizer.ggml.model"), split = model.GetMetadataString("tokenizer.ggml.pre");
+        if (sort is not (null or "" or "llama" or "gpt2" or "gemma4")) return $"its tokenizer is of the sort '{sort}', which is not built";
+        if (model.GetMetadataStringArray("tokenizer.ggml.tokens") is not { Length: > 0 }) return "the file has no vocabulary";
+        return sort == "gpt2" && !BpePreTokenizer.Knows(split) ? $"its tokenizer splits text in the way '{split}', which is not built" : null;
+    }
+
     /// <summary>
-    /// Create from GGUF model metadata.
+    /// Create from GGUF model metadata. Null for a file without a vocabulary.
     /// </summary>
+    /// <exception cref="NotSupportedException">The file has a tokenizer of a sort that is not built here (BERT's word pieces, T5's unigrams, RWKV's).</exception>
     public static SentencePieceTokenizer? FromGGUF(GGUF.GGUFModel model)
     {
         var tokens = model.GetMetadataStringArray("tokenizer.ggml.tokens");
         if (tokens == null || tokens.Length == 0) return null;
+        if (Refused(model) is { } why) throw new NotSupportedException($"{model.Name}: {why}. Read as another sort, a text would get wrong tokens");
 
         var scores = model.GetMetadataFloatArray("tokenizer.ggml.scores") ?? new float[tokens.Length];
 

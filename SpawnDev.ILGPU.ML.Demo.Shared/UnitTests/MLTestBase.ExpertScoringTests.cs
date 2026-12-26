@@ -1,0 +1,60 @@
+using ILGPU;
+using ILGPU.Runtime;
+using SpawnDev.ILGPU.ML.Kernels;
+using SpawnDev.ILGPU.ML.Operators;
+using SpawnDev.UnitTesting;
+
+namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
+
+public abstract partial class MLTestBase
+{
+    /// <summary>
+    /// Every way a router's numbers become a choice and weights (<see cref="ExpertScoring"/>), on the device and on the host, against a reference in double: softmax or sigmoids, brought back to a sum of one or not, with and without a
+    /// number that is added for the choice only, with and without a factor of each expert. The added numbers are large enough to choose other experts, and in some tokens every sigmoid is so small that their sum is taken for the least one.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public Task ExpertRouter_ScoresByEveryRule() => RunTest(async accelerator =>
+    {
+        using var router = new ExpertRouter(accelerator); bool device = router.Supports(8, 2), cpu = accelerator.AcceleratorType == AcceleratorType.CPU; const float Scale = 1.25f; double worst = 0; int others = 0, least = 0, seen = 0;
+        foreach (var (experts, topK, tokens) in cpu ? new[] { (6, 2, 4), (20, 4, 3) } : new[] { (6, 2, 4), (32, 4, 4), (128, 8, 3), (300, 16, 2) })
+            for (int rule = 0; rule < 8; rule++)
+                foreach (bool factors in new[] { false, true })
+                {
+                    var scoring = (ExpertScoring)rule; bool ofAll = scoring.HasFlag(ExpertScoring.ShareOfAll), sigmoid = scoring.HasFlag(ExpertScoring.Sigmoid), biased = scoring.HasFlag(ExpertScoring.Biased); if (biased && !factors) continue;
+                    var rng = new Random(experts * 100 + rule); string at = $"{topK} of {experts}, {scoring}{(factors ? ", factors" : "")}"; seen++;
+                    var logits = new float[tokens * experts]; for (int i = 0; i < logits.Length; i++) logits[i] = (float)(rng.NextDouble() * 6 - 3) - (i / experts == 1 ? 18f : 0f);        // the second token: sigmoids of at most 3e-7
+                    float[]? ofExpert = null; if (factors) { ofExpert = new float[2 * experts]; for (int e = 0; e < experts; e++) { ofExpert[2 * e] = (float)(rng.NextDouble() - 0.5); ofExpert[2 * e + 1] = 0.5f + (float)rng.NextDouble(); } }
+                    var picks = new int[tokens][]; var weights = new double[tokens][];
+                    for (int t = 0; t < tokens; t++)
+                    {
+                        var own = logits.Skip(t * experts).Take(experts).Select(v => (double)v).ToArray(); double all = own.Sum(Math.Exp);
+                        double Probability(int e) => sigmoid ? 1 / (1 + Math.Exp(-own[e])) : Math.Exp(own[e]) / all;
+                        int[] Best(bool with) => Enumerable.Range(0, experts).OrderByDescending(e => with ? Probability(e) + ofExpert![2 * e] : own[e]).Take(topK).Order().ToArray();
+                        picks[t] = Best(biased); if (biased && !picks[t].SequenceEqual(Best(false))) others++;
+                        double sum = picks[t].Sum(Probability); if (ofAll) sum = 1; else if (sigmoid && sum < ExpertRouter.LeastSum) { sum = ExpertRouter.LeastSum; least++; }
+                        weights[t] = picks[t].Select(e => Probability(e) / sum * (ofExpert?[2 * e + 1] ?? 1f)).ToArray();
+                    }
+                    void Check(string who, int t, int[] sel, float[] w, double scale)
+                    {
+                        if (!sel.SequenceEqual(picks[t])) throw new Exception($"{at}, {who}, token {t}: experts {string.Join(" ", sel)}, expected {string.Join(" ", picks[t])}");
+                        for (int i = 0; i < topK; i++) { double off = Math.Abs(w[i] - weights[t][i] * scale) / Math.Max(1e-3, weights[t].Max() * scale); worst = Math.Max(worst, off); if (!(off < 2e-5)) throw new Exception($"{at}, {who}, token {t}, expert {sel[i]}: weight {w[i]:G9}, expected {weights[t][i] * scale:G9}"); }
+                    }
+                    for (int t = 0; t < tokens; t++)
+                    {
+                        var sel = new int[topK]; var w = new float[topK]; MoEOperator.Choose(logits.AsSpan(t * experts, experts), sel, w, scoring, ofExpert); System.Array.Sort(sel, w); Check("host", t, sel, w, 1);
+                    }
+                    if (!device) continue;
+                    using var given = accelerator.Allocate1D(logits); using var numbers = ofExpert == null ? null : accelerator.Allocate1D(ofExpert); using var places = accelerator.Allocate1D(new int[ExpertRouter.PlaceInts(1, experts)]);
+                    var first = new uint[ExpertRouter.StepInts(1, tokens, topK)]; first[0] = ExpertRouter.NothingMissing; using var step = accelerator.Allocate1D(first);
+                    using var plan = accelerator.Allocate1D<int>((FusedDequantMatMul.ExpertDownPlanInts + FusedDequantMatMul.ExpertGateUpPlanInts) * tokens * topK);
+                    router.Route(given.View, places.View, step.View, plan.View, 0, tokens, experts, topK, Scale, scoring, numbers?.View); var got = await step.CopyToHostAsync<uint>();
+                    if (got[0] != ExpertRouter.NothingMissing) throw new Exception($"{at}: the step stops at block {got[0]}");
+                    for (int t = 0; t < tokens; t++)
+                    {
+                        var row = got.AsSpan(ExpertRouter.StepAt(0, t, tokens, topK), 2 * topK).ToArray(); Check("device", t, row.Take(topK).Select(e => (int)e).ToArray(), row.Skip(topK).Select(BitConverter.UInt32BitsToSingle).ToArray(), Scale);
+                    }
+                }
+        if (others < 8 || least < 4) throw new Exception($"a bias chose others {others} times, the least sum counted {least} times: this proves too little");
+        Console.WriteLine($"[ExpertScoring] {accelerator.AcceleratorType}: {seen} rules and sizes{(device ? "" : ", host only")}, largest error of a weight {worst:E1}");
+    });
+}

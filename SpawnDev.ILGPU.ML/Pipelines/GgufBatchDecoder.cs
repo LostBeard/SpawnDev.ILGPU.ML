@@ -245,7 +245,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         if (a is not ("qwen2" or "qwen3" or "llama"))
             throw new NotSupportedException($"GgufBatchDecoder: architecture '{a}' (supported: qwen2, qwen3, llama)");
         if (!SidesFit(model, out var sides)) throw new NotSupportedException("GgufBatchDecoder: " + sides);
-        Hidden = (int)model.EmbeddingLength; Layers = GGUFModel.LayersOf(model.BlockCount); Heads = (int)model.AttentionHeadCount; KvHeads = (int)model.AttentionHeadCountKV;
+        Hidden = (int)model.EmbeddingLength; Layers = GGUFGraphBuilder.TrunkLayerCount(model); Heads = (int)model.AttentionHeadCount; KvHeads = (int)model.AttentionHeadCountKV;
         // the head width is its own metadata (qwen3: heads x head width need not be the model width)
         HeadDim = (int)model.GetMetadataInt($"{a}.attention.key_length", Hidden / Heads); FfnDim = (int)model.GetMetadataInt($"{a}.feed_forward_length", 0);
         QDim = Heads * HeadDim;
@@ -464,7 +464,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         foreach (var t in model.Tensors) d._totalBytes += GGMLTypes.TypeSize(t.Type, model.GetTensorElementCount(t));
         try { await d.LoadAsync(ct).ConfigureAwait(false); }
         catch { d.Dispose(); throw; }
-        onProgress?.Invoke("weights", 100);
+        onProgress?.Invoke("weights", 100); GgufSupport.Warn(model);
         return d;
     }
 
@@ -616,7 +616,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         }
         long vocab = model.FindTensor("token_embd.weight") is { Dimensions.Length: 2 } embd ? embd.Dimensions[1] : 0; bool qkNorm = model.FindTensor("blk.0.attn_q_norm.weight") != null;
         bool fits = Is("token_embd.weight", vocab, hidden) && vocab > 0 && Is("output.weight", vocab, hidden, false) && Is("output_norm.weight", hidden);
-        for (int l = 0; l < model.BlockCount && fits; l++)
+        for (int l = 0, trunk = GGUFGraphBuilder.TrunkLayerCount(model); l < trunk && fits; l++)
         {
             string p = $"blk.{l}.";
             fits = Is(p + "attn_norm.weight", hidden) && Is(p + "ffn_norm.weight", hidden) && Is(p + "attn_q.weight", q, hidden) && Is(p + "attn_k.weight", kv, hidden) && Is(p + "attn_v.weight", kv, hidden) && Is(p + "attn_output.weight", hidden, q)
@@ -1231,7 +1231,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
             if (!decode)
             {
                 (_acc as SpawnDev.ILGPU.WebGPU.WebGPUAccelerator)?.FlushPendingCommands();
-                if (ct.CanBeCanceled) await PromptLayerAsync(R, p, l, ct).ConfigureAwait(false);
+                if (ct.CanBeCanceled || _measuresPrompt) await PromptLayerAsync(R, p, l, ct).ConfigureAwait(false);
             }
         }
         // the LM head on the output norm's rows: every row when decoding (or verifying: VerifyAsync), the last row of a prefill
@@ -1385,15 +1385,17 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         Position = keep; Batch = 1; DecodeTimings = default; RowReads = 0; KernelTimes.Clear(); _drawPos = -1;
         // in chunks of at most PrefillChunk rows: a chunk is a prefill at the next position (causal over the cache rows before it, as a reused prefix is), so the
         // result is the same; it bounds the row buffers (one submission's work is bounded by the per-layer submit in EncodeForward)
-        int chunk = Math.Max(1, PrefillChunk), at = keep;
+        int most = Math.Max(1, PrefillChunk), at = keep, n; _parts ??= PromptParts.For(_acc, _model);
         Pace.Begin();
         try
         {
-            for (; at < promptIds.Length; at += chunk)
+            for (; at < promptIds.Length; at += n)
             {
                 ct.ThrowIfCancellationRequested();
-                int n = Math.Min(chunk, promptIds.Length - at);
+                n = _parts?.Next(promptIds.Length - at, most) ?? Math.Min(most, promptIds.Length - at);
+                _measuresPrompt = n >= PromptParts.Least && _parts?.Learning(most) == true; Pace.TakeLongest(); Pace.Prepared(); PromptPartBegins?.Invoke(at);
                 await ForwardAsync(promptIds[at..(at + n)], null, decode: false, temperature, readBack: false, ct).ConfigureAwait(false);
+                if (_measuresPrompt) { await Pace.WaitAsync().ConfigureAwait(false); _parts!.Ran(n, most, Pace.TakeLongest()); }
                 LastPromptRows += n;
             }
         }
@@ -1403,13 +1405,19 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
             if (at > 0) _cacheIds = promptIds[..at];
             throw;
         }
+        finally { _measuresPrompt = false; }
     }
 
     /// <summary>A prompt that can be cancelled is queued at most about this many ms ahead of the device, at least one layer (<see cref="PromptPace"/>).</summary>
     internal double MostAheadMs { get => Pace.MostAheadMs; set => Pace.MostAheadMs = value; }
     internal int PromptWaits => Pace.Waits;                                      // waits for the device within prompts
+    /// <summary>How many tokens this device reads in one part, at most <see cref="PrefillChunk"/>.</summary>
+    internal PromptParts? Parts { get => _parts; set => _parts = value; }
+    private PromptParts? _parts;
+    private bool _measuresPrompt;                                                // a part of a prompt runs whose time says how large the next one is
     private PromptPace? _pace;
     private PromptPace Pace => _pace ??= new(_acc, firstWait: 1);
+    internal Action<int>? PromptPartBegins;                                      // tests: every part of a prompt, timed or not: its first position
     internal Action<int, int>? PromptLayerQueued;                                // tests: (first position of the chunk, layer), a prompt that can be cancelled
 
     private async ValueTask PromptLayerAsync(int rows, int position, int layer, CancellationToken ct)

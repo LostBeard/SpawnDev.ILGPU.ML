@@ -84,11 +84,11 @@ public partial class FusedAttentionKernel
     private static bool WalksWindow(bool causal, int window, int kvOffset, int seqQ, int seqKV, long storeKeys)
         => EnableWindowKeys && causal && kvOffset >= 0 && (long)kvOffset + seqQ <= seqKV && window < storeKeys;
 
-    private int[] WindowParams(int[] dense, int walked)
+    private int[] WindowParams(int[] dense, int walked, bool scored)
     {
         var p = new int[18];
         dense.CopyTo(p, 0);
-        p[2] = _accelerator.AcceleratorType == AcceleratorType.WebGL ? walked : dense[6];   // WebGL's score passes size their launches by it (and nothing is captured there)
+        p[2] = scored || _accelerator.AcceleratorType == AcceleratorType.WebGL ? walked : dense[6];   // WebGL's score passes size their launches by it (and nothing is captured there)
         p[15] = dense[6];
         return p;
     }

@@ -29,6 +29,25 @@ Console.WriteLine($"{result.Stats?.PrefillTokensPerSecond:F0} tokens/s in, {resu
   Seeded sampling repeats on one engine, not across the two. Min-p, the presence penalty and the `sample` strategy need the batch decoder.
 - **On WebGPU** both record a decode step at the start of an answer and replay it for every later token, several times faster than running each step. `EnableWebGPUDecodeCapture = false` turns that off.
 
+- **Long prompts** are read in parts sized by measured times: no single launch keeps the GPU for more than about half a second, so a slow card stays usable and its driver does not reset it.
+
+## Which models run
+
+A file's header tells, before the model is downloaded:
+
+```csharp
+GgufSupport support = await hub.GetSupportAsync("Qwen/Qwen3-1.7B-GGUF", "Qwen3-1.7B-Q8_0.gguf");      // or GgufSupport.Of(GGUFParser.ParseHeader(stream)) for a file you have
+Console.WriteLine($"{support.Kind}: {support.Text}");                                                // support.Missing lists what stands in the way
+```
+
+| Standing | What it means | Kinds (`general.architecture`) |
+|---|---|---|
+| `Checked` | Real files of the kind gave the tokens of llama.cpp, Ollama or PyTorch. | qwen2, qwen3, llama, gemma3, gemma4, qwen35, qwen4exp, gpt-oss |
+| `Expected` | Its rules are built and give llama.cpp's numbers on small models with random weights; no real file was tried. | mistral, mistral3, gemma, gemma2, qwen2moe, qwen3moe, qwen35moe, qwen3vl and qwen3vlmoe (text), lfm2, lfm2moe, granite, granitemoe, minicpm, internlm2, arcee, seed_oss, smollm3, olmo2, exaone4, glm4, phi3, hunyuan-dense, nanbeige, ernie4_5, muse-glimmer, k2-horizon; gemma4 with experts |
+| `NotSupported` | It does not load, or its answers would not be the model's own. | everything else |
+
+It says nothing about memory; `hub.GetFitAsync` answers both. Not every rule of a kind has a key in the file, so a kind that is not listed is not guessed at. Loading one is still possible and prints a warning.
+
 ## Memory
 
 | Setting | What it does |

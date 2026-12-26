@@ -50,17 +50,17 @@ public partial class FusedDequantMatMul
 
     /// <summary>
     /// act[p, :] = activation(gate_p x[row_p, :], up_p x[row_p, :]) for each of the plan's <paramref name="pairs"/> pairs (<see cref="ExpertGateUpPlanInts"/>);
-    /// x has rows of <paramref name="K"/> values, act is [pairs, <paramref name="N"/>]. <paramref name="silu"/>: silu(g) * u, else gpt-oss' SwiGLU with
+    /// x has rows of <paramref name="K"/> values, act is [pairs, <paramref name="N"/>]. <paramref name="silu"/>: silu(g) * u, <paramref name="gelu"/>: gelu(g) * u (the tanh form), else gpt-oss' SwiGLU with
     /// <paramref name="alpha"/> and <paramref name="limit"/>. <paramref name="gate"/> and <paramref name="up"/> hold the matrices of <paramref name="type"/>.
     /// When both lie in one buffer pass it once, with <paramref name="up"/> null (WebGPU refuses overlapping bindings). x, act and the matrices start at
     /// multiples of 16 bytes.
     /// </summary>
     public void ExpertsGateUp(ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<byte, Stride1D.Dense> gate, ArrayView1D<byte, Stride1D.Dense>? up,
-        ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int pairs, int K, int N, GGMLType type, bool silu, float alpha, float limit)
+        ArrayView1D<int, Stride1D.Dense> plan, ArrayView1D<float, Stride1D.Dense> act, int pairs, int K, int N, GGMLType type, bool silu, float alpha, float limit, bool gelu = false)
     {
         var config = new KernelConfig(pairs * (N / 4), ExpertGateUpThreads);
         var x4 = x.BaseView.Cast<Vec4LoadMatMul.F4>();
-        int s = silu ? 1 : 0;
+        int s = gelu ? 2 : silu ? 1 : 0;
         if (IsIQ(type)) { IqGateUp(config, x4, gate.Cast<byte, int>(), up?.Cast<byte, int>(), plan, act, pairs, K, N, type, s, alpha, limit); return; }
         if (type == GGMLType.Q6_K)
         {
@@ -280,7 +280,7 @@ public partial class FusedDequantMatMul
         {
             float g = 0f, u = 0f;
             for (int i = 0; i < 32; i++) { g += sh[4 * i + tid]; u += sh[4 * (i + 32) + tid]; }
-            act[at + tid] = silu != 0 ? ActivationKernels.SwiGluOf(g, u) : MoEKernels.SwiGluOaiOf(g, u, alpha, limit);
+            act[at + tid] = silu == 1 ? ActivationKernels.SwiGluOf(g, u) : silu == 2 ? ElementWiseKernels.GatedGeluTanhOf(g, u, 0f) : MoEKernels.SwiGluOaiOf(g, u, alpha, limit);
         }
     }
 

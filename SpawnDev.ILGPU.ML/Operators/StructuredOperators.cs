@@ -346,6 +346,7 @@ public class SoftmaxOperator(OperatorRegistry reg) : IOnnxOperator
 //   inputs: x [..., C]    (required)
 //           weight [C]    (optional — absent = WEIGHTLESS unit-gain, e.g. gemma4's V-norm)
 //   attrs:  axis:i (default -1), epsilon:f (default 1e-6 — the RMS-decoder convention; gemma = 1e-6)
+//           groups:i (default 1), ours: the last dimension in that many equal parts, each normed on its own (K2-Horizon)
 //   out:    same shape as x
 public class RMSNormOperator(OperatorRegistry reg) : IOnnxOperator
 {
@@ -383,20 +384,27 @@ file static class RmsNormExecute
         if (axis < 0) axis += shape.Length;
         int rows = 1; for (int i = 0; i < axis; i++) rows *= shape[i];
         int C = 1; for (int i = axis; i < shape.Length; i++) C *= shape[i];
+        int whole = C, groups = Groups(ctx, C); rows *= groups; C /= groups;
 
         bool hasWeight = ctx.Inputs.Length > 1 && ctx.Inputs[1] != null;
         bool hasBias = allowOptionalBias && ctx.Inputs.Length > 2 && ctx.Inputs[2] != null;
 
         var outData = ctx.Outputs[0].Data;
         if (hasWeight)
-            reg.Normalization.RMSNorm(ctx.Inputs[0].Data, outData, ctx.Inputs[1].Data, rows, C, eps);
+            reg.Normalization.RMSNorm(ctx.Inputs[0].Data, outData, ctx.Inputs[1].Data, rows, C, eps, groups);
         else
             reg.Normalization.RMSNorm(ctx.Inputs[0].Data, outData, rows, C, eps);
 
         // ORT contrib SimplifiedLayerNormalization optional B: last-dim broadcast add.
         // AddBias is in-place on outData (separate dispatch from RMSNorm — no aliasing).
         if (hasBias)
-            reg.ElementWise.AddBias(outData, ctx.Inputs[2].Data, (int)outData.Length, C);
+            reg.ElementWise.AddBias(outData, ctx.Inputs[2].Data, (int)outData.Length, whole);
+    }
+
+    /// <summary>In how many equal parts a row of <paramref name="wide"/> values is normed, each part on its own (the attribute "groups"; 1 without it).</summary>
+    public static int Groups(OnnxOpContext ctx, int wide)
+    {
+        int groups = ctx.GetInt("groups", 1); if (groups < 1 || wide % groups != 0) throw new InvalidDataException($"{ctx.OpType}: {wide} values cannot be normed in {groups} groups"); return groups;
     }
 }
 
@@ -419,16 +427,17 @@ public class AddRMSNormOperator(OperatorRegistry reg) : IOnnxOperator
         if (axis < 0) axis += shape.Length;
         int rows = 1; for (int i = 0; i < axis; i++) rows *= shape[i];
         int C = 1; for (int i = axis; i < shape.Length; i++) C *= shape[i];
+        int groups = RmsNormExecute.Groups(ctx, C); rows *= groups; C /= groups;
         bool hasWeight = ctx.Inputs.Length > 2 && ctx.Inputs[2] != null;
         var residual = ctx.Outputs[0].Data; var normed = ctx.Outputs[1].Data;
         var wView = hasWeight ? ctx.Inputs[2].Data : a.Data; // ignored by the fused path when hasWeight==0
 
-        if (reg.Normalization.AddRMSNormFused(a.Data, b.Data, residual, normed, wView, rows, C, eps, hasWeight ? 1 : 0))
+        if (reg.Normalization.AddRMSNormFused(a.Data, b.Data, residual, normed, wView, rows, C, eps, hasWeight ? groups : 0))
             return;
 
         // WebGL / tiny-group fallback: residual = a+b, then the two-pass RMSNorm on residual.
         reg.ElementWise.Add(a.Data, b.Data, residual, a.ElementCount);
-        if (hasWeight) reg.Normalization.RMSNorm(residual, normed, ctx.Inputs[2].Data, rows, C, eps);
+        if (hasWeight) reg.Normalization.RMSNorm(residual, normed, ctx.Inputs[2].Data, rows, C, eps, groups);
         else reg.Normalization.RMSNorm(residual, normed, rows, C, eps);
     }
 }

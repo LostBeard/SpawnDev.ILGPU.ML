@@ -74,7 +74,10 @@ public static partial class GGUFGraphBuilder
     public static bool HasMtp(GGUFModel model) => FindTensor(model, $"blk.{TrunkLayerCount(model)}.nextn.eh_proj.weight") != null && FindTensor(model, "blk.0.hc_attn_norm.weight") != null;
 
     /// <summary>Whether pictures can stand among a model's tokens here: Qwen4 and Qwen3.5, whose rope has interleaved sections for time, row and column.</summary>
-    public static bool TakesPictures(GGUFModel model) => model.Architecture.ToLowerInvariant() is "qwen4exp" or "qwen35" && RopeSections(model) != null;
+    public static bool TakesPictures(GGUFModel model) => model.Architecture.ToLowerInvariant() is "qwen4exp" or "qwen35" or "qwen35moe" && RopeSections(model) != null;
+
+    /// <summary>The kinds whose query matrix also gives a gate for the output of each head: twice as many rows.</summary>
+    private static bool GatesHeads(string kind) => kind is "qwen35" or "qwen35moe" or "qwen4exp";
 
     /// <summary>The rotated pairs that turn by time, row and column (rope.dimension_sections), or null.</summary>
     internal static int[]? RopeSections(GGUFModel model) => model.GetMetadataIntArray($"{model.Architecture}.rope.dimension_sections") is { Length: >= 3 } s ? s : null;
@@ -101,7 +104,7 @@ public static partial class GGUFGraphBuilder
         Dictionary<string, GGUFLowPWeight> LowPWeights) Build(GGUFModel model, bool acceptInputsEmbeds, bool? lastPositionLogits, bool residualOutput, bool mtp, bool pictures = false)
     {
         var arch = model.Architecture.ToLowerInvariant();
-        var graph = new ModelGraph { Name = $"{model.Name} ({arch})" };
+        var graph = new ModelGraph { Name = $"{model.Name} ({arch})" }; var rules = GgufKindRules.Of(model);
         var weights = new Dictionary<string, float[]>();
         var quantizedBytes = new Dictionary<string, GGUFQuantizedWeight>();
         var transposeOnUpload = new HashSet<string>();
@@ -130,7 +133,7 @@ public static partial class GGUFGraphBuilder
         // by prefix so a new Qwen arch doesn't silently fall through to the 2-input LayerNorm path (which reads
         // an absent bias -> IndexOutOfRange). qwen3 (arch "qwen3") hit exactly that before this.
         bool useRMSNorm = isGemma || arch.StartsWith("qwen", StringComparison.Ordinal)
-            || arch is "llama" or "mistral" or "mistral3" or "lfm2" || IsGptOss(arch);
+            || arch is "llama" or "mistral" or "mistral3" or "lfm2" or "lfm2moe" || IsGptOss(arch) || model.Metadata.ContainsKey($"{model.Architecture}.attention.layer_norm_rms_epsilon");
         bool useSiLU = !isGemma
             && arch is not "phi" and not "gpt2" and not "falcon" and not "bloom" and not "mpt";
 
@@ -179,13 +182,19 @@ public static partial class GGUFGraphBuilder
                 // at <1% of the (RMS-normed) sublayer outputs - so every position collapses to the same
                 // argmax. Gemma-only; other archs add the embedding to the residual unscaled.
                 // (Multimodal media embeddings are spliced RAW host-side, so they intentionally bypass this.)
-                if (isGemma)
+                // (Granite and MiniCPM scale them too, by a number of the file or of their configuration: GgufKindRules.)
+                if (rules.EmbeddingScale != 1f)
                 {
                     const string embScaleName = "embed_scale";
-                    weights[embScaleName] = new[] { MathF.Sqrt(embedDim) };
+                    weights[embScaleName] = new[] { rules.EmbeddingScale };
                     graph.Initializers[embScaleName] = new[] { 1 };
                     AddNode(graph, "Mul", new[] { "embed_out", embScaleName }, new[] { "embed_scaled" });
                     prevOutput = "embed_scaled";
+                }
+                if (rules.EmbeddingNorm)
+                {
+                    AddNode(graph, "RMSNormalization", new[] { prevOutput }, new[] { "embed_normed" }, Attrs("epsilon", model.GetMetadataFloat($"{model.Architecture}.attention.layer_norm_rms_epsilon", 1e-6f)));
+                    prevOutput = "embed_normed";
                 }
                 if (pictures)
                 {
@@ -284,7 +293,7 @@ public static partial class GGUFGraphBuilder
         // gemma4 E-models (E2B/E4B, as gemma3n): the last `shared_kv_layers` blocks keep no K/V of their own (no attn_k/attn_v
         // tensors) and attend over the K/V of an earlier block. Each block's post-norm/RoPE K and V names are recorded here so a
         // sharing block can feed its FusedAttention the source block's tensors (see KvSourceLayer).
-        var attnKv = new Dictionary<int, (string K, string V)>();
+        var attnKv = new Dictionary<int, (string K, string V)>(); int blocksFrom = graph.Nodes.Count; string blocksIn = prevOutput;
         for (int layer = firstLayer; layer < endLayer; layer++)
         {
             string pfx = $"blk.{layer}";
@@ -292,6 +301,14 @@ public static partial class GGUFGraphBuilder
 
             // ── Attention norm (hyper-connection models: the PLE block, then the stream mixer) ──
             string normOut = $"{pfx}_attn_norm";
+            // OLMo 2, EXAONE 4: attention and MLP read the residual as it is, and only what they give is normed
+            bool normsBehind = !isHC && FindTensor(model, $"{pfx}.attn_norm.weight") == null && FindTensor(model, $"{pfx}.post_attention_norm.weight") != null && FindTensor(model, $"{pfx}.post_ffw_norm.weight") != null;
+            string Scaled(string of)          // what a block adds to the residual
+            {
+                if (rules.ResidualScale == 1f) return of;
+                weights["residual_scale"] = new[] { rules.ResidualScale }; graph.Initializers["residual_scale"] = new[] { 1 };
+                AddNode(graph, "Mul", new[] { of, "residual_scale" }, new[] { of + "_scaled" }); return of + "_scaled";
+            }
             string? hcInjectAttn = null, hcInjectFfn = null;
             if (isHC)
             {
@@ -299,6 +316,7 @@ public static partial class GGUFGraphBuilder
                     layerIn = AddPle(graph, model, weights, pfx, layer, layerIn, pleEmbd, hcCount, hcEps, quantizedBytes, transposeOnUpload, lowPBytes);
                 hcInjectAttn = AddHCMix(graph, model, weights, $"{pfx}.hc_attn", layerIn, normOut, hcCount, hcEps, quantizedBytes, transposeOnUpload, lowPBytes);
             }
+            else if (normsBehind) normOut = layerIn;
             else AddNorm(graph, model, weights, $"{pfx}.attn_norm", layerIn, normOut, embedDim, useRMSNorm);
 
             // ── Mixer selection ── LFM2 interleaves short-conv layers (blk.N.shortconv.*) with attention
@@ -383,6 +401,7 @@ public static partial class GGUFGraphBuilder
                     ["layer"] = MLJson.ToElement((long)layer),
                     // Qwen4: the output gate is sigmoid(z) (Qwen3-Next: silu(z)).
                     ["gate_sigmoid"] = MLJson.ToElement(arch == "qwen4exp" ? 1L : 0L),
+                    ["epsilon"] = MLJson.ToElement(model.GetMetadataFloat($"{model.Architecture}.attention.layer_norm_rms_epsilon", 1e-6f)),
                 };
                 AddNode(graph, "GatedDeltaNet",
                     new[] { qkv, zGate, aProj, bProj, convWName, ssmAName, ssmDtName, ssmNormName },
@@ -404,16 +423,22 @@ public static partial class GGUFGraphBuilder
 
             // ── Q, K, V projections (raw) ──
             string qOut = $"{pfx}_q", kOut = $"{pfx}_k", vOut = $"{pfx}_v";
-            AddLinear(graph, model, weights, $"{pfx}.attn_q", normOut, qOut, quantizedBytes, transposeOnUpload, lowPBytes);
+            bool oneMatrix = FindTensor(model, $"{pfx}.attn_qkv.weight") != null;       // Phi-3 keeps the three in one, a row's queries first
+            if (oneMatrix)
+            {
+                AddLinear(graph, model, weights, $"{pfx}.attn_qkv", normOut, $"{pfx}_qkv", quantizedBytes, transposeOnUpload, lowPBytes);
+                AddNode(graph, "Split", new[] { $"{pfx}_qkv" }, new[] { qOut, kOut, vOut }, new Dictionary<string, JsonElement> { ["axis"] = MLJson.ToElement(-1L), ["split"] = MLJson.ToElement(new long[] { nHeads * hd * (GatesHeads(arch) ? 2 : 1), cfg.NKVHeads * hd, cfg.NKVHeads * hd }) });
+            }
+            else AddLinear(graph, model, weights, $"{pfx}.attn_q", normOut, qOut, quantizedBytes, transposeOnUpload, lowPBytes);
             // KV sharing (gemma4 E-models): a sharing block computes only its query; its K/V come from the source block below.
             int kvSource = KvSourceLayer(model, layer);
             bool sharesKv = kvSource != layer;
-            if (!sharesKv)
+            if (!sharesKv && !oneMatrix)
                 AddLinear(graph, model, weights, $"{pfx}.attn_k", normOut, kOut, quantizedBytes, transposeOnUpload, lowPBytes);
             // gemma4 global layers carry no attn_v: V reuses the RAW K projection
             // (llama.cpp `Vcur = wv ? wv·x : Kcur`). All other archs always have attn_v.
-            bool hasV = FindTensor(model, $"{pfx}.attn_v.weight") != null;
-            if (hasV && !sharesKv)
+            bool hasV = oneMatrix || FindTensor(model, $"{pfx}.attn_v.weight") != null;
+            if (hasV && !sharesKv && !oneMatrix)
                 AddLinear(graph, model, weights, $"{pfx}.attn_v", normOut, vOut, quantizedBytes, transposeOnUpload, lowPBytes);
             string vSrc = hasV ? vOut : kOut;
 
@@ -423,7 +448,7 @@ public static partial class GGUFGraphBuilder
             //    (HF Qwen3NextAttention: attn_output * torch.sigmoid(gate)). numpy-ref verified.
             string qForAttn = qOut;
             string? qwen35GateFlat = null;
-            if (arch == "qwen35" || arch == "qwen4exp")
+            if (GatesHeads(arch))
             {
                 string qg4d = $"{pfx}_qg_4d";        // [1,seq,nHeads,2*hd]
                 AddNode(graph, "Reshape", new[] { qOut }, new[] { qg4d },
@@ -458,7 +483,7 @@ public static partial class GGUFGraphBuilder
             // Until 2026-11-02 only the gemma4 case applied them: llama3.1:8b ignored its factors, which changes
             // nothing at short range and changes the answer once positions reach the scaled frequencies.
             string? freqFactors = null;
-            if (!gemmaAttn || cfg.IsGlobal)
+            if (cfg.IsGlobal || !arch.StartsWith("gemma4", StringComparison.Ordinal))
             {
                 var rf = FindTensor(model, "rope_freqs.weight");
                 if (rf != null)
@@ -466,6 +491,13 @@ public static partial class GGUFGraphBuilder
                     if (!weights.ContainsKey(rf.Name)) { ExtractWeight(model, rf, weights); graph.Initializers[rf.Name] = rf.Shape; }
                     freqFactors = rf.Name;
                 }
+            }
+            // Phi-3 has two tables, for contexts up to the original length and for longer ones. The operator takes one: the session's context decides (GraphExecutor), as in llama.cpp.
+            string? longFactors = null;
+            if (freqFactors == null && FindTensor(model, "rope_factors_short.weight") is { } near && FindTensor(model, "rope_factors_long.weight") is { } far)
+            {
+                foreach (var table in new[] { near, far }) if (!weights.ContainsKey(table.Name)) { ExtractWeight(model, table, weights); graph.Initializers[table.Name] = table.Shape; }
+                freqFactors = near.Name; longFactors = far.Name;
             }
             // rope.scaling (YaRN, linear): the same per-frequency input, and what YaRN multiplies the rotated Q and K with
             var (ropeFactors, ropeMagnitude) = RopeScaling(model, cfg);
@@ -483,8 +515,9 @@ public static partial class GGUFGraphBuilder
             // Q/K/V: reshape → (QK-norm/weightless-norm) → (RoPE) — ALL drop their PRE-attention transpose now
             // (steps 2+3): FusedAttention reads Q/K/V seq-major (seq_major_q/seq_major_kv below), and the decode
             // KV-cache store is seq-major. RoPE still runs on the pre-transpose [1,seq,heads,hd] layout.
+            bool turns = rules.Turns(layer, cfg.Window > 0, model.GetMetadataInt($"{model.Architecture}.attention.sliding_window", rules.Window) > 0);
             string qReshaped = EmitAttnHead(graph, model, weights, pfx, "q", qForAttn, nHeads, hd, cfg,
-                gemmaAttn ? $"{pfx}.attn_q_norm" : null, freqFactors, doRope: true, weightlessNorm: false,
+                gemmaAttn ? $"{pfx}.attn_q_norm" : null, freqFactors, doRope: turns, weightlessNorm: false, longFactors: longFactors,
                 skipTranspose: true);
             string kReshaped, vReshaped;
             if (sharesKv)
@@ -498,7 +531,7 @@ public static partial class GGUFGraphBuilder
             else
             {
                 kReshaped = EmitAttnHead(graph, model, weights, pfx, "k", kOut, cfg.NKVHeads, hd, cfg,
-                    gemmaAttn ? $"{pfx}.attn_k_norm" : null, freqFactors, doRope: true, weightlessNorm: false,
+                    gemmaAttn ? $"{pfx}.attn_k_norm" : null, freqFactors, doRope: turns, weightlessNorm: false, longFactors: longFactors,
                     skipTranspose: true);
                 vReshaped = EmitAttnHead(graph, model, weights, pfx, "v", vSrc, cfg.NKVHeads, hd, cfg,
                     qkNormTensor: null, freqFactors: null, doRope: false, weightlessNorm: gemmaVNorm,
@@ -544,7 +577,9 @@ public static partial class GGUFGraphBuilder
                 ["seq_major_kv"] = MLJson.ToElement(1L),
             };
             if (sharesKv) faAttrs["kv_shared"] = MLJson.ToElement(1L);
-            if (gemmaAttn)
+            if (rules.ScoreCap > 0f) faAttrs["score_cap"] = MLJson.ToElement(rules.ScoreCap);
+            if (rules.ScoreScale > 0f) faAttrs["scale"] = MLJson.ToElement(rules.ScoreScale);
+            else if (gemmaAttn)
             {
                 // gemma4 folds the 1/sqrt(head_dim) into its QK-norm → attention scale 1.0. gemma2/3 instead
                 // scale the query by 1/sqrt(query_pre_attn_scalar) (HF default = head_dim) AFTER the QK-norm, so
@@ -555,8 +590,8 @@ public static partial class GGUFGraphBuilder
                     : 1f / MathF.Sqrt(model.GetMetadataFloat($"{model.Architecture}.attention.query_pre_attn_scalar", hd));
                 faAttrs["scale"] = MLJson.ToElement(gemmaScale);
             }
-            // Q and K are both longer by the magnitude, so every score is by its square. The sinks below are not scores and stay as they are.
-            if (ropeMagnitude != 1f)
+            // Q and K are both longer by the magnitude, so every score is by its square. The sinks below are not scores and stay as they are. (Where only a part of a head turns, the RoPE nodes apply it.)
+            if (ropeMagnitude != 1f && cfg.RotaryDim == cfg.HeadDim && turns)
                 faAttrs["scale"] = MLJson.ToElement((faAttrs.TryGetValue("scale", out var own) ? own.GetSingle() : 1f / MathF.Sqrt(hd)) * ropeMagnitude * ropeMagnitude);
             // Attention sinks (gpt-oss): a per-head learned logit ([n_head]) added to the softmax
             // denominator (0 value contribution). Presence-based 4th input; absent elsewhere.
@@ -618,6 +653,19 @@ public static partial class GGUFGraphBuilder
                 attnMerged = gated;
             }
 
+            else if (FindTensor(model, $"{pfx}.attn_gate.weight") != null)
+            {
+                // Muse-Glimmer, K2-Horizon: the gate has a matrix of its own, which reads what the block's queries read
+                AddLinear(graph, model, weights, $"{pfx}.attn_gate", normOut, $"{pfx}_gate_flat", quantizedBytes, transposeOnUpload, lowPBytes);
+                if (rules.SoftGate)
+                {
+                    weights["gate_ln2"] = new[] { 0.6931471805599453f }; weights["gate_log2e"] = new[] { 1.4426950408889634f }; graph.Initializers["gate_ln2"] = graph.Initializers["gate_log2e"] = new[] { 1 };
+                    AddNode(graph, "Mul", new[] { $"{pfx}_gate_flat", "gate_ln2" }, new[] { $"{pfx}_gate_ln" }); AddNode(graph, "Softplus", new[] { $"{pfx}_gate_ln" }, new[] { $"{pfx}_gate_soft" }); AddNode(graph, "Mul", new[] { $"{pfx}_gate_soft", "gate_log2e" }, new[] { $"{pfx}_gate_sig" });
+                }
+                else AddNode(graph, "Sigmoid", new[] { $"{pfx}_gate_flat" }, new[] { $"{pfx}_gate_sig" });
+                AddNode(graph, "Mul", new[] { attnMerged, $"{pfx}_gate_sig" }, new[] { $"{pfx}_attn_gated" }); attnMerged = $"{pfx}_attn_gated";
+            }
+
             // ── Output projection ── (gpt-oss names it attn_out; llama/gemma/etc. use attn_output)
             string attnOut = $"{pfx}_attn_out";
             string attnOutPrefix = FindTensor(model, $"{pfx}.attn_output.weight") != null ? $"{pfx}.attn_output" : $"{pfx}.attn_out";
@@ -629,12 +677,12 @@ public static partial class GGUFGraphBuilder
             //    the pre-FFN norm (applied to the residual below), NOT an attn-output sandwich. llama/mistral
             //    have neither and are unaffected. ──
             attnResInput = attnOut;
-            bool attnOutputSandwich = FindTensor(model, $"{pfx}.post_attention_norm.weight") != null
+            bool attnOutputSandwich = normsBehind || FindTensor(model, $"{pfx}.post_attention_norm.weight") != null
                                       && FindTensor(model, $"{pfx}.ffn_norm.weight") != null;
             if (attnOutputSandwich)
             {
                 string postAttnOut = $"{pfx}_post_attn_norm";
-                AddNorm(graph, model, weights, $"{pfx}.post_attention_norm", attnOut, postAttnOut, embedDim, useRMSNorm);
+                AddNorm(graph, model, weights, $"{pfx}.post_attention_norm", attnOut, postAttnOut, embedDim, useRMSNorm, rules.PostNormEpsilon);
                 attnResInput = postAttnOut;
             }
             } // end attention-mixer else (short-conv layers set attnResInput above)
@@ -646,6 +694,7 @@ public static partial class GGUFGraphBuilder
             // 2/3/4 NORM-SANDWICH (post_attention_norm present): there the residual Add consumes the post-attn-norm
             // output, and fusing it would hide that sandwich wiring (the residual-add must stay a visible Add node
             // fed by post_attention_norm) — keep it unfused so the sandwich semantics are explicit + verified.
+            attnResInput = Scaled(attnResInput);
             string residual1 = $"{pfx}_res1";
             string ffnNormOut = $"{pfx}_ffn_norm";
             // The pre-FFN norm tensor: ffn_norm when present, else post_attention_norm (qwen3-next/qwen35 uses
@@ -663,6 +712,11 @@ public static partial class GGUFGraphBuilder
                 AddNode(graph, "HCCombine", new[] { layerIn, attnResInput, hcInjectAttn! }, new[] { residual1 }, Attrs("hc", (long)hcCount));
                 hcInjectFfn = AddHCMix(graph, model, weights, $"{pfx}.hc_ffn", residual1, ffnNormOut, hcCount, hcEps, quantizedBytes, transposeOnUpload, lowPBytes);
             }
+            else if (normsBehind)
+            {
+                AddNode(graph, "Add", new[] { layerIn, attnResInput }, new[] { residual1 });
+                ffnNormOut = residual1;
+            }
             else if (ffnNormW != null)
             {
                 if (model.GetTensorElementCount(ffnNormW) != embedDim) throw new InvalidDataException($"GGUF: '{ffnNormW.Name}' has {model.GetTensorElementCount(ffnNormW)} values for {embedDim}");
@@ -670,7 +724,7 @@ public static partial class GGUFGraphBuilder
                 graph.Initializers[ffnNormW.Name] = ffnNormW.Shape;
                 float rmsEps = model.GetMetadataFloat($"{model.Architecture}.attention.layer_norm_rms_epsilon", 1e-6f);
                 AddNode(graph, "AddRMSNorm", new[] { layerIn, attnResInput, ffnNormW.Name },
-                    new[] { residual1, ffnNormOut }, Attrs("epsilon", rmsEps));
+                    new[] { residual1, ffnNormOut }, NormAttrs(rmsEps, rules.NormGroups));
             }
             else
             {
@@ -683,9 +737,29 @@ public static partial class GGUFGraphBuilder
             string ffnOut = $"{pfx}_ffn_out";
             if (FindTensor(model, $"{pfx}.ffn_gate_inp.weight") != null)
             {
-                bool sharedExpert = FindTensor(model, $"{pfx}.ffn_gate_shexp.weight") != null;
-                string moeOut = sharedExpert ? $"{pfx}_moe_out" : ffnOut;
-                AddMoEFFN(graph, model, weights, pfx, ffnNormOut, moeOut, quantizedBytes, transposeOnUpload);
+                bool sharedExpert = FindTensor(model, $"{pfx}.ffn_gate_shexp.weight") != null, beside = FindTensor(model, $"{pfx}.pre_ffw_norm_2.weight") != null;
+                string moeOut = sharedExpert || beside ? $"{pfx}_moe_out" : ffnOut, moeIn = ffnNormOut, routerIn = "";
+                if (beside)
+                {
+                    // Gemma 4: the experts stand beside a feed forward part that every token takes. Each of the two has its own norm before and behind it, and the router reads what comes from the attention, brought to a
+                    // length of one and times a vector of its own.
+                    AddNorm(graph, model, weights, $"{pfx}.pre_ffw_norm_2", residual1, moeIn = $"{pfx}_moe_norm", embedDim, useRMSNorm);
+                    var own = FindTensor(model, $"{pfx}.ffn_gate_inp.scale") ?? throw new InvalidDataException($"GGUF: {pfx}.ffn_gate_inp.scale is missing");
+                    if (model.GetTensorElementCount(own) != embedDim) throw new InvalidDataException($"GGUF: '{own.Name}' has {model.GetTensorElementCount(own)} values for {embedDim}");
+                    ExtractWeight(model, own, weights); graph.Initializers[own.Name] = own.Shape;
+                    weights["router_scale"] = new[] { 1f / MathF.Sqrt(embedDim) }; graph.Initializers["router_scale"] = new[] { 1 };
+                    AddNode(graph, "RMSNormalization", new[] { residual1, own.Name }, new[] { $"{pfx}_router_norm" }, Attrs("epsilon", model.GetMetadataFloat($"{model.Architecture}.attention.layer_norm_rms_epsilon", 1e-6f)));
+                    AddNode(graph, "Mul", new[] { $"{pfx}_router_norm", "router_scale" }, new[] { routerIn = $"{pfx}_router_in" });
+                }
+                AddMoEFFN(graph, model, weights, pfx, moeIn, moeOut, quantizedBytes, transposeOnUpload, routerIn, useSiLU);
+                if (beside)
+                {
+                    string g = $"{pfx}_gate", u = $"{pfx}_up", a = $"{pfx}_ffn_act", o = $"{pfx}_mlp_out";
+                    AddLinear(graph, model, weights, $"{pfx}.ffn_gate", ffnNormOut, g, quantizedBytes, transposeOnUpload, lowPBytes); AddLinear(graph, model, weights, $"{pfx}.ffn_up", ffnNormOut, u, quantizedBytes, transposeOnUpload, lowPBytes);
+                    AddNode(graph, "GeGLU", new[] { g, u }, new[] { a }, Attrs("approximate", "tanh")); AddLinear(graph, model, weights, $"{pfx}.ffn_down", a, o, quantizedBytes, transposeOnUpload, lowPBytes);
+                    AddNorm(graph, model, weights, $"{pfx}.post_ffw_norm_1", o, o + "_norm", embedDim, useRMSNorm); AddNorm(graph, model, weights, $"{pfx}.post_ffw_norm_2", moeOut, moeOut + "_norm", embedDim, useRMSNorm);
+                    AddNode(graph, "Add", new[] { o + "_norm", moeOut + "_norm" }, new[] { ffnOut });
+                }
                 if (sharedExpert)
                 {
                     // Shared expert (Qwen3-Next / Qwen4): a dense SwiGLU FFN every token runs, scaled by its own
@@ -695,8 +769,10 @@ public static partial class GGUFGraphBuilder
                     AddLinear(graph, model, weights, $"{pfx}.ffn_up_shexp", ffnNormOut, shUp, quantizedBytes, transposeOnUpload, lowPBytes);
                     AddNode(graph, "SwiGLU", new[] { shGate, shUp }, new[] { shAct });
                     AddLinear(graph, model, weights, $"{pfx}.ffn_down_shexp", shAct, shOut, quantizedBytes, transposeOnUpload, lowPBytes);
-                    var gw = FindTensor(model, $"{pfx}.ffn_gate_inp_shexp.weight")
-                        ?? throw new InvalidDataException($"MoE layer '{pfx}': shared expert without ffn_gate_inp_shexp.weight.");
+                    var gw = FindTensor(model, $"{pfx}.ffn_gate_inp_shexp.weight");
+                    if (gw == null) AddNode(graph, "Add", new[] { moeOut, shOut }, new[] { ffnOut });          // Granite: every token takes all of it
+                    else
+                    {
                     // 1-D [n_embd] in the file: declared as a [n_embd, 1] MatMul B (same element order).
                     ExtractWeight(model, gw, weights);
                     graph.Initializers[gw.Name] = new[] { embedDim, 1 };
@@ -705,20 +781,36 @@ public static partial class GGUFGraphBuilder
                     AddNode(graph, "Sigmoid", new[] { shLogit }, new[] { shSig });
                     AddNode(graph, "Mul", new[] { shOut, shSig }, new[] { shGated });
                     AddNode(graph, "Add", new[] { moeOut, shGated }, new[] { ffnOut });
+                    }
                 }
             }
             else
             {
                 // ── Dense FFN: gate + up → activation → down ──
                 // A file without one of them has another MLP (Phi-3 keeps gate and up in one matrix, GPT-2 and Falcon have no gate): refused here, not at the first node that misses its input
-                foreach (string part in new[] { "ffn_gate", "ffn_up", "ffn_down" })
+                // Phi-3, GLM-4: gate and up in one matrix, the gate's half first
+                bool together = FindTensor(model, $"{pfx}.ffn_gate.weight") == null && FindTensor(model, $"{pfx}.ffn_up.weight") is { Dimensions.Length: 2 } both && FindTensor(model, $"{pfx}.ffn_down.weight") is { Dimensions.Length: 2 } narrow
+                    && both.Dimensions[1] == 2 * narrow.Dimensions[0];
+                foreach (string part in together || rules.SquaredRelu ? new[] { "ffn_up", "ffn_down" } : new[] { "ffn_gate", "ffn_up", "ffn_down" })
                     if (FindTensor(model, $"{pfx}.{part}.weight") == null) throw new NotSupportedException($"{model.Architecture}: {pfx}.{part}.weight is missing; only MLPs with a gate, an up and a down matrix are built.");
                 string gateOut = $"{pfx}_gate", upOut = $"{pfx}_up";
-                AddLinear(graph, model, weights, $"{pfx}.ffn_gate", ffnNormOut, gateOut, quantizedBytes, transposeOnUpload, lowPBytes);
-                AddLinear(graph, model, weights, $"{pfx}.ffn_up", ffnNormOut, upOut, quantizedBytes, transposeOnUpload, lowPBytes);
+                if (together)
+                {
+                    long half = FindTensor(model, $"{pfx}.ffn_down.weight")!.Dimensions[0]; AddLinear(graph, model, weights, $"{pfx}.ffn_up", ffnNormOut, $"{pfx}_gate_up", quantizedBytes, transposeOnUpload, lowPBytes);
+                    AddNode(graph, "Split", new[] { $"{pfx}_gate_up" }, new[] { gateOut, upOut }, new Dictionary<string, JsonElement> { ["axis"] = MLJson.ToElement(-1L), ["split"] = MLJson.ToElement(new long[] { half, half }) });
+                }
+                else
+                {
+                    if (!rules.SquaredRelu) AddLinear(graph, model, weights, $"{pfx}.ffn_gate", ffnNormOut, gateOut, quantizedBytes, transposeOnUpload, lowPBytes);
+                    AddLinear(graph, model, weights, $"{pfx}.ffn_up", ffnNormOut, upOut, quantizedBytes, transposeOnUpload, lowPBytes);
+                }
 
                 string activated;
-                if (useSiLU)
+                if (rules.SquaredRelu)
+                {
+                    activated = $"{pfx}_ffn_act"; AddNode(graph, "Relu", new[] { upOut }, new[] { $"{pfx}_ffn_relu" }); AddNode(graph, "Mul", new[] { $"{pfx}_ffn_relu", $"{pfx}_ffn_relu" }, new[] { activated });
+                }
+                else if (useSiLU)
                 {
                     // Fused SwiGLU: (gate · sigmoid(gate)) · up in ONE kernel — was Sigmoid + Mul + Mul (3
                     // dispatches/layer → 1; 56 fewer dispatches/decode-step, biggest on WebGPU). Bit-identical.
@@ -742,10 +834,11 @@ public static partial class GGUFGraphBuilder
             if (FindTensor(model, $"{pfx}.post_ffw_norm.weight") != null)
             {
                 string postFfwOut = $"{pfx}_post_ffw_norm";
-                AddNorm(graph, model, weights, $"{pfx}.post_ffw_norm", ffnOut, postFfwOut, embedDim, useRMSNorm);
+                AddNorm(graph, model, weights, $"{pfx}.post_ffw_norm", ffnOut, postFfwOut, embedDim, useRMSNorm, rules.PostNormEpsilon);
                 ffnResInput = postFfwOut;
             }
 
+            ffnResInput = Scaled(ffnResInput);
             // ── Residual 2 ──
             string layerOut = $"block_{layer}_out";
             if (isHC) AddNode(graph, "HCCombine", new[] { residual1, ffnResInput, hcInjectFfn! }, new[] { layerOut }, Attrs("hc", (long)hcCount));
@@ -792,6 +885,22 @@ public static partial class GGUFGraphBuilder
             }
         }
 
+        // Nanbeige goes through its blocks several times: the same weights, a K/V store of its own for each time, and the final norm in between unless the file says otherwise.
+        int blocksTo = graph.Nodes.Count;
+        for (int loop = 1; loop < rules.Loops; loop++)
+        {
+            string input = prevOutput;
+            if (rules.LoopNorm) { input = $"loop_{loop}_norm"; AddNorm(graph, model, weights, FinalNorm(model), prevOutput, input, embedDim, useRMSNorm); }
+            var made = new HashSet<string>(graph.Nodes.Skip(blocksFrom).Take(blocksTo - blocksFrom).SelectMany(n => n.Outputs)); string Again(string name) => name == blocksIn ? input : made.Contains(name) ? $"{name}@{loop}" : name;
+            for (int i = blocksFrom; i < blocksTo; i++)
+            {
+                var node = graph.Nodes[i]; var attributes = node.Attributes == null ? null : new Dictionary<string, JsonElement>(node.Attributes);
+                if (attributes != null && attributes.TryGetValue("layer", out var block)) attributes["layer"] = MLJson.ToElement(block.GetInt64() + loop * nLayers);
+                AddNode(graph, node.OpType, node.Inputs.Select(Again).ToArray(), node.Outputs.Select(Again).ToArray(), attributes);
+            }
+            prevOutput = $"{(loop == 1 ? prevOutput : prevOutput[..prevOutput.LastIndexOf('@')])}@{loop}";
+        }
+
         // ═══════════════════════════════════════════════════════════
         //  3. Final norm
         // ═══════════════════════════════════════════════════════════
@@ -817,23 +926,29 @@ public static partial class GGUFGraphBuilder
         }
 
         string finalNormOut = "final_norm_out";
+        string HeadInput()                  // Granite, MiniCPM: the logits are divided, which is done to what they are made of
+        {
+            if (rules.LogitDivisor == 1f) return finalNormOut;
+            weights["logit_divisor"] = new[] { rules.LogitDivisor }; graph.Initializers["logit_divisor"] = new[] { 1 };
+            AddNode(graph, "Div", new[] { finalNormOut, "logit_divisor" }, new[] { "final_norm_divided" }); return "final_norm_divided";
+        }
         // Hyper-connection models have no output_norm: the final stream mixer (output_hc_*, no inject rows) is it.
         if (isHC) AddHCMix(graph, model, weights, mtp ? $"blk.{nLayers}.nextn.hc_head" : "output_hc", headInput, finalNormOut, hcCount, hcEps, quantizedBytes, transposeOnUpload, lowPBytes);
-        else AddNorm(graph, model, weights, "output_norm", headInput, finalNormOut, embedDim, useRMSNorm);
+        else AddNorm(graph, model, weights, FinalNorm(model), headInput, finalNormOut, embedDim, useRMSNorm);
 
         // ═══════════════════════════════════════════════════════════
         //  4. LM head (output projection)
         // ═══════════════════════════════════════════════════════════
-        // gemma2/gemma4 soft-cap the final logits: logits = cap * tanh(logits / cap). When present
-        // (cap > 0) the LM head writes a pre-cap tensor and the cap is applied below to produce "logits".
-        float logitCap = model.GetMetadataFloat($"{model.Architecture}.final_logit_softcapping", 0f);
+        // Gemma 2 and 4 and Muse-Glimmer cap the final logits softly: logits = cap * tanh(logits / cap), with 30 where the file does not say it
+        // (Gemma 3 caps only when it does). The LM head then writes a tensor before the cap, which is applied below to produce "logits".
+        float logitCap = model.GetMetadataFloat($"{model.Architecture}.final_logit_softcapping", arch is "gemma2" or "gemma4" or "muse-glimmer" ? 30f : 0f);
         string lmHead = logitCap > 0f ? "logits_presoftcap" : mtp ? MtpLogits : "logits";
         var outputWeight = FindTensor(model, "output.weight");
         if (outputWeight != null)
         {
             ExtractWeight(model, outputWeight, weights, quantizedBytes, transposeOnUpload, isLinearB: true, lowPBytes: lowPBytes);
             graph.Initializers[outputWeight.Name] = outputWeight.Shape;
-            AddNode(graph, "MatMul", new[] { finalNormOut, outputWeight.Name }, new[] { lmHead });
+            AddNode(graph, "MatMul", new[] { HeadInput(), outputWeight.Name }, new[] { lmHead });
         }
         else if (embedWeight != null)
         {
@@ -858,7 +973,7 @@ public static partial class GGUFGraphBuilder
                 weights[headName] = fw; // same float[] reference
                 transposeOnUpload.Add(headName); // storage [vocab][n_embd] -> declared [n_embd][vocab]
             }
-            AddNode(graph, "MatMul", new[] { finalNormOut, headName }, new[] { lmHead });
+            AddNode(graph, "MatMul", new[] { HeadInput(), headName }, new[] { lmHead });
         }
 
         // ── Final logit soft-cap (gemma2/gemma4): logits = cap * tanh(logits / cap) ──
@@ -890,26 +1005,31 @@ public static partial class GGUFGraphBuilder
     /// Qwen4: attn_qkv_gate). The graph builder and <see cref="GetKvCacheGeometry"/> both use it, so they cannot disagree.</summary>
     public static LayerMixer MixerOf(GGUFModel model, int layer)
         => FindTensor(model, $"blk.{layer}.shortconv.in_proj.weight") != null ? LayerMixer.ShortConv
-         : FindTensor(model, $"blk.{layer}.attn_qkv.weight") != null || FindTensor(model, $"blk.{layer}.attn_qkv_gate.weight") != null ? LayerMixer.GatedDeltaNet
+         : FindTensor(model, $"blk.{layer}.attn_qkv.weight") != null && FindTensor(model, $"blk.{layer}.ssm_out.weight") != null || FindTensor(model, $"blk.{layer}.attn_qkv_gate.weight") != null ? LayerMixer.GatedDeltaNet
          : LayerMixer.Attention;
 
     /// <summary>
     /// Tensors of the file that <paramref name="graph"/> does not use: a part of the model that is not built, or one that goes by another name. gpt-oss ran without its attention sinks for months because
-    /// llama.cpp calls them attn_sinks.weight and Ollama attn_sinks. Not counted: Qwen4's n-gram table (read row by row) and the blocks behind the trunk (speculative decoding).
+    /// llama.cpp calls them attn_sinks.weight and Ollama attn_sinks. Not counted: Qwen4's n-gram table (read row by row), the blocks behind the trunk (speculative decoding), and the keys
+    /// and values of blocks that take another block's (Gemma 4 E2B and E4B: the files have them, and no engine reads them).
     /// </summary>
     internal static List<string> UnusedTensors(GGUFModel model, ModelGraph graph)
     {
         int blocks = TrunkLayerCount(model);
-        bool BehindTheTrunk(string name) => name.StartsWith("blk.", StringComparison.Ordinal) && int.TryParse(name.AsSpan(4, Math.Max(0, name.IndexOf('.', 4) - 4)), out int block) && block >= blocks;
+        int BlockOf(string name) => name.StartsWith("blk.", StringComparison.Ordinal) && int.TryParse(name.AsSpan(4, Math.Max(0, name.IndexOf('.', 4) - 4)), out int block) ? block : -1;
+        bool BehindTheTrunk(string name) => BlockOf(name) >= blocks;
+        bool OfASharedBlock(string name) => name.Contains(".attn_k", StringComparison.Ordinal) || name.Contains(".attn_v", StringComparison.Ordinal) ? BlockOf(name) is >= 0 and var b && b < blocks && KvSourceLayer(model, b) != b : false;
         bool table = graph.Nodes.Any(n => n.OpType == "PLEEmbed");
-        return model.Tensors.Select(t => t.Name).Where(n => !graph.Initializers.ContainsKey(n) && !BehindTheTrunk(n) && !(table && n == "per_layer_token_embd.weight")).ToList();
+        return model.Tensors.Select(t => t.Name).Where(n => !graph.Initializers.ContainsKey(n) && !BehindTheTrunk(n) && !OfASharedBlock(n) && !(table && n == "per_layer_token_embd.weight")).ToList();
     }
 
-    /// <summary>The blocks the text graph runs. Qwen4 (qwen4exp) counts its MTP block (blk.N + blk.N.nextn.*, speculative decoding
-    /// only) in block_count: the trunk is block_count - nextn_predict_layers (llama.cpp hparams.n_layer()).</summary>
+    /// <summary>The blocks the text graph runs. A file counts its blocks for speculative decoding (blk.N + blk.N.nextn.*, MTP) in block_count, whatever its kind: the trunk is block_count - nextn_predict_layers
+    /// (llama.cpp: hparams.n_layer()). Until 2026-12-25 only Qwen4's were taken off, so a Qwen3.5 with such a block ran it as one of its own.</summary>
     public static int TrunkLayerCount(GGUFModel model)
-        => GGUFModel.LayersOf(model.BlockCount) - (model.Architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase)
-            ? (int)model.GetMetadataInt($"{model.Architecture}.nextn_predict_layers", 0) : 0);
+    {
+        int all = GGUFModel.LayersOf(model.BlockCount); long behind = model.GetMetadataInt($"{model.Architecture}.nextn_predict_layers", 0);
+        return behind >= 0 && behind <= all ? all - (int)behind : throw new InvalidDataException($"GGUF: {behind} blocks for speculative decoding of {all}");
+    }
 
     /// <summary>The sparse attention of block <paramref name="layer"/>: positions a block and blocks kept, or (0, 0) when the block attends everything.</summary>
     internal static (int Ratio, int Budget) SparseBlocks(GGUFModel model, int layer)
@@ -943,7 +1063,11 @@ public static partial class GGUFGraphBuilder
     /// a block that keeps no K/V (short conv, Gated DeltaNet), so the cache allocates nothing for it. In Qwen4 that is 30 of 40 blocks:
     /// 8 MB each at 4096 tokens (bf16), which a 12 GB card needs for its experts.
     /// </summary>
-    public static (int[] KvHeads, int[] HeadDims) GetKvCacheGeometry(GGUFModel model) => KvGeometry(model, 0, TrunkLayerCount(model));
+    public static (int[] KvHeads, int[] HeadDims) GetKvCacheGeometry(GGUFModel model)
+    {
+        var once = KvGeometry(model, 0, TrunkLayerCount(model)); int loops = GgufKindRules.Of(model).Loops; if (loops == 1) return once;
+        return (Enumerable.Repeat(once.KvHeads, loops).SelectMany(h => h).ToArray(), Enumerable.Repeat(once.HeadDims, loops).SelectMany(d => d).ToArray());
+    }
 
     /// <summary>The same for the MTP block's own store: the trunk's blocks keep nothing in it.</summary>
     internal static (int[] KvHeads, int[] HeadDims) GetMtpKvGeometry(GGUFModel model) => KvGeometry(model, TrunkLayerCount(model), TrunkLayerCount(model) + 1);
@@ -1001,20 +1125,13 @@ public static partial class GGUFGraphBuilder
         string a = model.Architecture;
         object? OfLayer(string k) => model.Metadata.TryGetValue(k, out var v) && v is Array all && layer < all.Length ? all.GetValue(layer) : null;       // a list with an entry for each layer
 
-        int slidingWindow = (int)model.GetMetadataInt($"{a}.attention.sliding_window", 0);
+        var rules = GgufKindRules.Of(model); int slidingWindow = rules.NoWindows ? 0 : (int)model.GetMetadataInt($"{a}.attention.sliding_window", rules.Window);
 
-        // SWA layer selection, in priority order:
-        //  1. explicit per-layer bool array (gemma4 writes sliding_window_pattern as a bool[]),
-        //  2. explicit integer pattern PERIOD (newer convs write it as a u32),
-        //  3. arch default: gemma2/gemma3 interleave a 5:1 local:global pattern (period 6, every
-        //     6th layer global) that llama.cpp HARDCODES (set_swa_pattern(6)) and that the GGUF does
-        //     NOT serialize — so when a model declares a sliding_window but no pattern, default to 6.
-        // (gemma3:270m's GGUF carries neither the pattern nor rope.freq_base_swa — verified via --meta.)
+        // Which blocks have the window, in order of priority: a list with an entry for each (gemma4), the period (newer conversions), the kind's own period, which the file does not hold (llama.cpp: set_swa_pattern).
+        // gemma3:270m's file has neither a pattern nor rope.freq_base_swa.
         var windowed = OfLayer($"{a}.attention.sliding_window_pattern");
         int swaPeriod = (int)model.GetMetadataInt($"{a}.attention.sliding_window_pattern", 0);
-        bool isGemmaSwa = a is "gemma2" or "gemma3";
-        if (swaPeriod <= 0 && slidingWindow > 0 && isGemmaSwa) swaPeriod = 6;
-        if (swaPeriod <= 0 && slidingWindow > 0 && IsGptOss(a)) swaPeriod = 2;   // gpt-oss: blocks 0, 2, 4, ... are windowed; the file does not say so either
+        if (swaPeriod <= 0 && slidingWindow > 0) swaPeriod = rules.WindowPeriod;
 
         bool isGlobal;
         if (windowed != null) isGlobal = !Convert.ToBoolean(windowed);
@@ -1028,11 +1145,8 @@ public static partial class GGUFGraphBuilder
         int window = isGlobal ? 0 : slidingWindow;
 
         float baseFull = model.GetMetadataFloat($"{a}.rope.freq_base", 10000f);
-        // SWA (local) layers use a SEPARATE, smaller rope base. gemma2/gemma3 default it to 10000
-        // (llama.cpp rope_freq_base_train_swa) when the GGUF omits rope.freq_base_swa — which gemma3:270m
-        // does. Without this, local layers wrongly rotate at the 1e6 GLOBAL base = corrupted attention
-        // on 5/6 of the layers (the gemma3 repetition-loop residual). NeoX style (set elsewhere per arch).
-        float swaBaseDefault = isGemmaSwa ? 10000f : baseFull;
+        // Gemma 3's windowed blocks turn by a base of their own, 10000 where the file has none (llama.cpp: rope_freq_base_train_swa). With the global 1e6 instead, 5 of 6 blocks attend wrongly.
+        float swaBaseDefault = rules.WindowRopeBase > 0f ? rules.WindowRopeBase : baseFull;
         float ropeBase = isGlobal ? baseFull : model.GetMetadataFloat($"{a}.rope.freq_base_swa", swaBaseDefault);
 
         // Resolve the REAL head_dim first (key_length), then default the rope dimension to IT — not to
@@ -1051,7 +1165,7 @@ public static partial class GGUFGraphBuilder
         long keys = (long)nkv * headDim, queries = (long)nHeads * headDim;
         long? Rows(string of) => model.FindTensor($"blk.{layer}.attn_{of}.weight") is { Dimensions.Length: > 0 } t ? t.Dimensions.Skip(1).Aggregate(1L, (n, d) => n * d) : null;
         if (rotaryDim > headDim || queries <= 0 || Math.Max(keys, queries) > 1 << 20 || Rows("k") is { } k && k != keys || Rows("v") is { } v && v != keys
-            || Rows("q") is { } q && q != queries * (a is "qwen35" or "qwen4exp" ? 2 : 1))            // two: the query and its gate
+            || Rows("q") is { } q && q != queries * (GatesHeads(a) ? 2 : 1))            // two: the query and its gate
             throw new InvalidDataException($"GGUF: layer {layer} does not have the {nHeads} heads ({nkv} for keys and values) of {headDim} values, {rotaryDim} of them turned, that the file claims");
         return new LayerAttnConfig(isGlobal, window, ropeBase, rotaryDim, nkv, headDim);
     }
@@ -1067,19 +1181,19 @@ public static partial class GGUFGraphBuilder
     /// "linear": every frequency divided by the factor. "yarn" (Peng et al. 2023; the formulas as in ggml's rope and openai/gpt-oss' torch/model.py): the slow frequencies divided by it, the
     /// fast ones left alone, a ramp between them, and the rotated values multiplied with 0.1 ln(factor) + 1. It holds from the first token on, not only past the original context length.
     /// The range of the ramp is rounded to whole numbers except for gpt-oss, whose config.json says "truncate": false; a GGUF file has no key for it.
-    /// Gemma 3's windowed layers are not scaled, gpt-oss' are.
+    /// Gemma 3's and OLMo 2's windowed layers are not scaled, those of the others are.
     /// </summary>
     public static (float[]? Factors, float Magnitude) RopeScaling(GGUFModel model, in LayerAttnConfig cfg)
     {
         string a = model.Architecture;
         string? type = model.GetMetadataString($"{a}.rope.scaling.type") ?? (IsGptOss(a) ? "yarn" : null);   // Ollama's gpt-oss files have the factor only
         float factor = model.GetMetadataFloat($"{a}.rope.scaling.factor", model.GetMetadataFloat($"{a}.rope.scale_linear", 0f));
-        if (type is not ("yarn" or "linear") || factor <= 0f || factor == 1f || !(cfg.IsGlobal || IsGptOss(a))) return (null, 1f);
+        float given = model.GetMetadataFloat($"{a}.rope.scaling.attn_factor", 1f); if (given == 0f) given = 1f;      // on what is turned, whatever the type; Phi-3's files have nothing but it
+        if (type is not ("yarn" or "linear") || factor <= 0f || factor == 1f || !(cfg.IsGlobal || GgufKindRules.Of(model).WindowsScaled)) return (null, given);
         int half = cfg.RotaryDim / 2;
         var factors = new float[half];
-        if (type == "linear") { Array.Fill(factors, factor); return (factors, 1f); }
+        if (type == "linear") { Array.Fill(factors, factor); return (factors, given); }
 
-        if (cfg.RotaryDim != cfg.HeadDim) throw new NotSupportedException($"{a}: YaRN with {cfg.RotaryDim} rotated of {cfg.HeadDim} head dimensions is not built (its magnitude is applied to the attention scores, which holds only when all are rotated).");
         double context = model.GetMetadataInt($"{a}.rope.scaling.original_context_length", model.GetMetadataInt($"{a}.context_length", 0));
         if (context <= 0 && IsGptOss(a)) context = 4096;
         if (context <= 0) throw new InvalidDataException($"{a}: YaRN without rope.scaling.original_context_length.");
@@ -1095,7 +1209,7 @@ public static partial class GGUFGraphBuilder
             factors[i] = (float)(1 / ((1 - keep) / factor + keep));
         }
         double Magnitude(double m) => factor <= 1f ? 1 : 0.1 * m * Math.Log(factor) + 1;
-        double all = model.GetMetadataFloat($"{a}.rope.scaling.yarn_log_multiplier", 0f), given = model.GetMetadataFloat($"{a}.rope.scaling.attn_factor", 1f);
+        double all = model.GetMetadataFloat($"{a}.rope.scaling.yarn_log_multiplier", 0f);
         return (factors, (float)((ext == 0 ? 1 : Magnitude(1) / (all != 0 ? Magnitude(all) : 1)) * given));
     }
 
@@ -1116,9 +1230,8 @@ public static partial class GGUFGraphBuilder
     public static bool UsesNormRope(string arch) => arch switch
     {
         // llama.cpp LLAMA_ROPE_TYPE_NORM group ("operating on pairs of consecutive head values")
-        "llama" or "llama4" or "mistral" or "mistral3" or "deci" or "baichuan" or "internlm2" or "minicpm"
-            or "minicpm3" or "xverse" or "olmo" or "olmo2" or "olmoe" or "cohere" or "command-r"
-            or "arctic" or "granite" or "granitemoe" or "exaone" or "refact" or "plamo" => true,
+        "llama" or "llama4" or "llama-embed" or "llada" or "mistral" or "mistral3" or "mistral4" or "deci" or "baichuan" or "internlm2" or "minicpm" or "xverse" or "olmo" or "cohere" or "cohere2" or "command-r" or "arctic"
+            or "deepseek" or "deepseek2" or "chatglm" or "glm4" or "plm" or "chameleon" or "bailingmoe" or "granite" or "granitemoe" or "granitehybrid" or "smollm3" or "arcee" or "ernie4_5" or "ernie4_5-moe" or "nanbeige" or "muse-glimmer" => true,
         // Everything else we build (qwen, qwen2, gemma*, gptoss, ...) is NeoX / split-half.
         _ => false,
     };
@@ -1276,20 +1389,29 @@ public static partial class GGUFGraphBuilder
     /// </summary>
     private static string EmitAttnHead(ModelGraph graph, GGUFModel model, Dictionary<string, float[]> weights,
         string pfx, string tag, string projOut, int heads, int hd, LayerAttnConfig cfg,
-        string? qkNormTensor, string? freqFactors, bool doRope, bool weightlessNorm, bool skipTranspose = false)
+        string? qkNormTensor, string? freqFactors, bool doRope, bool weightlessNorm, bool skipTranspose = false, string? longFactors = null)
     {
+        // OLMo 2 norms all heads of a row together, before they are heads; K2-Horizon each head with weights of its own
+        if (qkNormTensor != null && heads > 1 && FindTensor(model, $"{qkNormTensor}.weight") is { } wide && model.GetTensorElementCount(wide) == (long)heads * hd)
+        {
+            AddNorm(graph, model, weights, qkNormTensor, projOut, $"{pfx}_{tag}_qknorm", heads * hd, useRMSNorm: true, groups: GgufKindRules.Of(model).HeadsHaveOwnNorms ? heads : 1);
+            projOut = $"{pfx}_{tag}_qknorm"; qkNormTensor = null;
+        }
         string r4d = $"{pfx}_{tag}_4d";
         AddNode(graph, "Reshape", new[] { projOut }, new[] { r4d },
             Attrs("shape", new long[] { 1, -1, heads, hd }));
         string cur = r4d;
 
-        // QK-norm: weighted RMS over head_dim, BEFORE RoPE (gemma: (1+weight) fold). Presence-gated.
-        if (qkNormTensor != null && FindTensor(model, $"{qkNormTensor}.weight") != null)
+        // QK-norm: weighted RMS over head_dim, BEFORE RoPE (gemma: (1+weight) fold), behind it in Hunyuan. Presence-gated.
+        void Norm()
         {
+            if (qkNormTensor == null || FindTensor(model, $"{qkNormTensor}.weight") == null) return;
             string normed = $"{pfx}_{tag}_qknorm";
-            AddNorm(graph, model, weights, qkNormTensor, cur, normed, hd, useRMSNorm: true);
+            AddNorm(graph, model, weights, qkNormTensor, cur, normed, hd, useRMSNorm: true, groups: 1);
             cur = normed;
         }
+        bool turnsFirst = GgufKindRules.Of(model).TurnsBeforeNorm;
+        if (!turnsFirst) Norm();
 
         // Weightless V RMS-norm (gemma4: `Vcur = ggml_rms_norm(Vcur, eps)`, no learned scale).
         if (weightlessNorm)
@@ -1316,10 +1438,17 @@ public static partial class GGUFGraphBuilder
                 ["interleaved"] = MLJson.ToElement(
                     UsesNormRope(model.Architecture.ToLowerInvariant()) ? 1L : 0L),
             };
-            var ins = freqFactors != null ? new[] { cur, freqFactors } : new[] { cur };
+            if (tag == "q" && GgufKindRules.Of(model) is { Stretch: > 0f } stretched)
+            {
+                ropeAttrs["stretch"] = MLJson.ToElement(stretched.Stretch); ropeAttrs["stretch_every"] = MLJson.ToElement((long)stretched.StretchEvery);
+            }
+            if (cfg.RotaryDim != cfg.HeadDim && RopeScaling(model, cfg).Magnitude is var magnitude && magnitude != 1f) ropeAttrs["magnitude"] = MLJson.ToElement(magnitude);
+            if (longFactors != null) ropeAttrs["long_after"] = MLJson.ToElement(model.GetMetadataInt($"{model.Architecture}.rope.scaling.original_context_length", model.GetMetadataInt($"{model.Architecture}.context_length", int.MaxValue)));
+            var ins = longFactors != null ? new[] { cur, freqFactors!, "", longFactors } : freqFactors != null ? new[] { cur, freqFactors } : new[] { cur };
             AddNode(graph, "RoPE", ins, new[] { roped }, ropeAttrs);
             cur = roped;
         }
+        if (turnsFirst) Norm();
 
         // skipTranspose: the FusedAttention consumer reads this input SEQ-major (p[12] for Q), so the
         // [1,seq,heads,hd]→[1,heads,seq,hd] Transpose is dropped — return the pre-transpose (seq-major) tensor.
@@ -1346,9 +1475,18 @@ public static partial class GGUFGraphBuilder
     private static Dictionary<string, JsonElement> Attrs(string key, object value)
         => new() { [key] = MLJson.ToElement(value) };
 
-    private static void AddNorm(ModelGraph graph, GGUFModel model, Dictionary<string, float[]> weights,
-        string tensorPrefix, string input, string output, int dim, bool useRMSNorm)
+    private static Dictionary<string, JsonElement> NormAttrs(float epsilon, int groups)
     {
+        var attrs = Attrs("epsilon", epsilon); if (groups > 1) attrs["groups"] = MLJson.ToElement((long)groups); return attrs;
+    }
+
+    /// <summary>The name of the norm behind the last block. LFM2's files call it token_embd_norm (llama.cpp: "fix for wrong tensor name"); in other kinds that is a norm of the embedded tokens.</summary>
+    private static string FinalNorm(GGUFModel model) => model.Architecture.ToLowerInvariant() is "lfm2" or "lfm2moe" && FindTensor(model, "output_norm.weight") == null ? "token_embd_norm" : "output_norm";
+
+    private static void AddNorm(ModelGraph graph, GGUFModel model, Dictionary<string, float[]> weights,
+        string tensorPrefix, string input, string output, int dim, bool useRMSNorm, float epsilon = 0f, int groups = 0)
+    {
+        if (groups == 0) groups = GgufKindRules.Of(model).NormGroups;
         var weightTensor = FindTensor(model, $"{tensorPrefix}.weight");
         if (weightTensor != null)
         {
@@ -1371,11 +1509,11 @@ public static partial class GGUFGraphBuilder
             // TRUE RMSNorm (no mean-centering). Emitting "LayerNormalization" here was a latent bug:
             // it routed to the mean-centered LayerNorm kernel (wrong) and read an absent bias. Use the
             // model's RMS epsilon (gemma = 1e-6); the RMSNormalization op defaults to 1e-6 too.
-            float rmsEps = model.GetMetadataFloat($"{model.Architecture}.attention.layer_norm_rms_epsilon", 1e-6f);
+            float rmsEps = epsilon > 0f ? epsilon : model.GetMetadataFloat($"{model.Architecture}.attention.layer_norm_rms_epsilon", 1e-6f);
             AddNode(graph, "RMSNormalization",
                 weightTensor != null ? new[] { input, weightTensor.Name } : new[] { input },
                 new[] { output },
-                Attrs("epsilon", rmsEps));
+                NormAttrs(rmsEps, groups));
         }
         else
         {
@@ -1506,7 +1644,7 @@ public static partial class GGUFGraphBuilder
     /// </summary>
     private static void AddMoEFFN(ModelGraph graph, GGUFModel model, Dictionary<string, float[]> weights,
         string pfx, string input, string output,
-        Dictionary<string, GGUFQuantizedWeight>? quantizedBytes, HashSet<string>? transposeOnUpload)
+        Dictionary<string, GGUFQuantizedWeight>? quantizedBytes, HashSet<string>? transposeOnUpload, string routerIn = "", bool silu = true)
     {
         string Reg(string suffix)
         {
@@ -1538,6 +1676,7 @@ public static partial class GGUFGraphBuilder
             Reg("ffn_gate_exps.weight"), Opt("ffn_gate_exps.bias"),
             Reg("ffn_up_exps.weight"), Opt("ffn_up_exps.bias"),
             Reg("ffn_down_exps.weight"), Opt("ffn_down_exps.bias"),
+            routerIn, Opt("exp_probs_b.bias"), Opt("ffn_down_exps.scale"),
         };
         var attrs = new Dictionary<string, JsonElement>
         {
@@ -1548,7 +1687,11 @@ public static partial class GGUFGraphBuilder
         // gpt-oss: SwiGLU-OAI (the operator's default). Every other MoE here (Qwen) is plain SwiGLU: silu(gate) * up
         // (llama.cpp build_moe_ffn with LLM_FFN_SILU).
         if (!IsGptOss(a))
-            attrs["act"] = MLJson.ToElement("silu");
+            attrs["act"] = MLJson.ToElement(silu ? "silu" : "gelu");
+        var rules = GgufKindRules.Of(model);
+        if (rules.ShareOfAll) attrs["share_of_all"] = MLJson.ToElement(1L);
+        if (rules.SigmoidExperts) attrs["sigmoid"] = MLJson.ToElement(1L);
+        if (rules.ExpertScale != 1f) attrs["w_scale"] = MLJson.ToElement(rules.ExpertScale);
         AddNode(graph, "MoE", inputs, new[] { output }, attrs);
     }
 }

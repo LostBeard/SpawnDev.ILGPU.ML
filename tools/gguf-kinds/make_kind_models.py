@@ -1,0 +1,252 @@
+"""Small language models of many kinds (general.architecture) with random weights, and what llama.cpp computes with them.
+
+  python make_kind_models.py --server <llama-server> --out <gguf-kinds.json> [--only name,name] [--keep <dir>]
+
+The file it writes describes every model (header keys, tensors) and holds the log-probabilities of llama.cpp for a short and a long prompt and the tokens after them. The weights are not in it: both
+sides compute them from the case's number, the tensor's place and the value's place (values() here, KindModelWeights in MLTestBase.GgufKindsTests.cs). So a kind is a few lines, and every rule of it that
+the library has wrong changes the numbers. The Gemma kinds need a llama.cpp built without GGML_GELU_FP16 (ggml/src/ggml-cpu/vec.h): it takes their GELU from a table in half precision, which moves the
+numbers by up to 0.01, enough to hide a wrong rule. Which rules a kind has: src/models/<kind>.cpp of llama.cpp (MIT).
+"""
+import argparse, json, math, os, struct, subprocess, tempfile, time, urllib.request
+import numpy as np
+
+EMBD, HEADS, KV, HEAD, FF, VOCAB, WINDOW = 64, 4, 2, 16, 96, 96, 16
+SHORT = [5, 17, 80, 33, 9]; LONG = [(7 * i * i + 13 * i + 4) % (VOCAB - 3) + 3 for i in range(40)]; STEPS = 5
+
+
+def values(case, tensor, count, center, spread):
+    with np.errstate(over='ignore'):
+        z = (np.uint64(case) << np.uint64(52)) + (np.uint64(tensor) << np.uint64(32)) + np.arange(1, count + 1, dtype=np.uint64)
+        z = z * np.uint64(0x9E3779B97F4A7C15); z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9); z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB); z = z ^ (z >> np.uint64(31))
+    return (center + spread * ((z >> np.uint64(40)).astype(np.float64) / (1 << 24) - .5)).astype(np.float32)
+
+
+class Model:
+    """The description of one small model: keys and tensors in the order they are added."""
+    def __init__(self, name, kind, layers=4, embd=EMBD, heads=HEADS, kv=KV, head=HEAD, ff=FF, tied=True, embedding=1.2, **keys):
+        self.name, self.kind, self.layers, self.embd, self.heads, self.kv, self.head, self.ff = name, kind, layers, embd, heads, kv, head, ff; self.meta, self.tensors = {}, []
+        self.key('block_count', layers); self.key('context_length', 256); self.key('embedding_length', embd); self.key('feed_forward_length', ff); self.key('attention.head_count', heads); self.key('attention.head_count_kv', kv)
+        self.key('attention.key_length', head); self.key('attention.value_length', head); self.key('rope.dimension_count', head); self.key('rope.freq_base', 10000.0); self.key('attention.layer_norm_rms_epsilon', 1e-5); self.key('vocab_size', VOCAB)
+        for k, v in keys.items(): self.key(k.replace('__', '.'), v)
+        self.add('token_embd.weight', [embd, VOCAB], 0, embedding); self.norm('output_norm')
+        if not tied: self.linear('output', embd, VOCAB, 2)
+
+    def key(self, name, value): self.meta[f'{self.kind}.{name}'] = value; return self
+    def drop(self, *names):
+        for n in names: del self.meta[f'{self.kind}.{n}']
+        return self
+    def add(self, name, ne, center, spread): self.tensors.append([name, ne, center, round(spread, 4)]); return self
+    def norm(self, name, size=None): return self.add(name + '.weight', [size or self.embd], 1, .8)
+    def linear(self, name, a, b, gain=1.5, bias=False):
+        self.add(name + '.weight', [a, b], 0, gain * math.sqrt(12 / a))
+        return self.add(name + '.bias', [b], 0, .6) if bias else self
+
+    def attention(self, b, bias=False, out_bias=False, qk=None, fused=False):
+        q, k = self.heads * self.head, self.kv * self.head
+        if fused: self.linear(b + 'attn_qkv', self.embd, q + 2 * k, 1.5, bias)
+        else: self.linear(b + 'attn_q', self.embd, q, 1.5, bias); self.linear(b + 'attn_k', self.embd, k, 1.5, bias); self.linear(b + 'attn_v', self.embd, k, 1.5, bias)
+        self.linear(b + 'attn_output', q, self.embd, 1.2, out_bias)
+        if qk == 'head': self.norm(b + 'attn_q_norm', self.head); self.norm(b + 'attn_k_norm', self.head)
+        if qk in ('all', 'each'): self.norm(b + 'attn_q_norm', q); self.norm(b + 'attn_k_norm', k)
+
+    def gated(self, b, bias=False, fused=False, gate=True):
+        if gate and not fused: self.linear(b + 'ffn_gate', self.embd, self.ff, 1.5, bias)
+        self.linear(b + 'ffn_up', self.embd, self.ff * (2 if fused else 1), 1.5, bias); self.linear(b + 'ffn_down', self.ff, self.embd, 1.5, bias)
+
+    def experts(self, b, count, used, ff, shared=0, shared_gate=False):
+        self.key('expert_count', count); self.key('expert_used_count', used)
+        self.linear(b + 'ffn_gate_inp', self.embd, count, 3)
+        for n, x, y in (('gate', self.embd, ff), ('up', self.embd, ff), ('down', ff, self.embd)): self.add(b + f'ffn_{n}_exps.weight', [x, y, count], 0, 1.5 * math.sqrt(12 / x))
+        if shared:
+            for n, x, y in (('gate', self.embd, shared), ('up', self.embd, shared), ('down', shared, self.embd)): self.linear(b + f'ffn_{n}_shexp', x, y)
+        if shared_gate: self.add(b + 'ffn_gate_inp_shexp.weight', [self.embd], 0, 1)
+
+    # the two mixers with a state of their own: gated delta net (Qwen3.5) and short convolution (LFM2)
+    def delta(self, b, k_heads=2, v_heads=4, dim=16, taps=4):
+        if b == 'blk.0.': self.key('ssm.conv_kernel', taps); self.key('ssm.inner_size', v_heads * dim); self.key('ssm.state_size', dim); self.key('ssm.time_step_rank', v_heads); self.key('ssm.group_count', k_heads)
+        channels = (2 * k_heads + v_heads) * dim; self.linear(b + 'attn_qkv', self.embd, channels); self.linear(b + 'attn_gate', self.embd, v_heads * dim); self.linear(b + 'ssm_alpha', self.embd, v_heads); self.linear(b + 'ssm_beta', self.embd, v_heads)
+        self.add(b + 'ssm_conv1d.weight', [taps, channels], .3, 1); self.add(b + 'ssm_a', [v_heads], -.5, .8); self.add(b + 'ssm_dt.bias', [v_heads], -1, 1); self.norm(b + 'ssm_norm', dim); self.linear(b + 'ssm_out', v_heads * dim, self.embd, 1.2)
+
+    def short_conv(self, b, taps=3):
+        self.add(b + 'shortconv.conv.weight', [taps, self.embd], .2, 1.2); self.linear(b + 'shortconv.in_proj', self.embd, 3 * self.embd); self.linear(b + 'shortconv.out_proj', self.embd, self.embd)
+
+    # a gate of its own for the output of the heads, and norms before and behind both parts
+    def muse(self):
+        for l in range(self.layers):
+            b = f'blk.{l}.'; self.norm(b + 'attn_norm'); self.attention(b, qk='head'); self.linear(b + 'attn_gate', self.embd, self.heads * self.head); self.norm(b + 'post_attention_norm'); self.norm(b + 'ffn_norm'); self.gated(b); self.norm(b + 'post_ffw_norm')
+        return self
+
+    # norms of the embedding in groups; a gate on the heads and norms for each of them, which its largest model has
+    def k2(self, gate=True, dense=1, feed=None):
+        for l in range(self.layers):
+            b = f'blk.{l}.'; self.norm(b + 'attn_norm'); self.attention(b, qk='each' if gate else None)
+            if gate: self.linear(b + 'attn_gate', self.embd, self.heads * self.head)
+            self.norm(b + 'ffn_norm'); feed(self, b) if feed and l >= dense else self.gated(b)
+        return self
+
+    def qwen35(self, feed=None, behind=False):
+        for l in range(self.layers):
+            b = f'blk.{l}.'; mtp = behind and l == self.layers - 1; self.norm(b + 'attn_norm')
+            if l % 4 != 3 and not mtp: self.delta(b)
+            else:
+                q, k = self.heads * self.head, self.kv * self.head; self.linear(b + 'attn_q', self.embd, 2 * q); self.linear(b + 'attn_k', self.embd, k); self.linear(b + 'attn_v', self.embd, k); self.linear(b + 'attn_output', q, self.embd, 1.2)
+                self.norm(b + 'attn_q_norm', self.head); self.norm(b + 'attn_k_norm', self.head)
+            self.norm(b + 'post_attention_norm'); (feed or (lambda m, b: m.gated(b)))(self, b)
+            if mtp: self.linear(b + 'nextn.eh_proj', 2 * self.embd, self.embd); self.norm(b + 'nextn.enorm'); self.norm(b + 'nextn.hnorm')
+        return self
+
+    def lfm2(self, attention=(1, 3), feed=None):
+        self.key('attention.head_count_kv', [self.kv if l in attention else 0 for l in range(self.layers)]); self.key('shortconv.l_cache', 3); self.tensors[1][0] = 'token_embd_norm.weight'
+        for l in range(self.layers):
+            b = f'blk.{l}.'; self.norm(b + 'attn_norm'); self.attention(b, qk='head') if l in attention else self.short_conv(b); self.norm(b + 'ffn_norm')
+            feed(self, b) if feed and l > 0 else self.gated(b)
+        return self
+
+    # windows in every block but each third one, whose heads are wider; feed_forward beside the experts
+    def gemma4(self, beside=False, wide=24):
+        self.key('attention.sliding_window_pattern', [l % 3 != 2 for l in range(self.layers)]); self.key('attention.key_length', wide); self.key('attention.value_length', wide); self.key('attention.key_length_swa', self.head); self.key('attention.value_length_swa', self.head)
+        self.key('rope.dimension_count', wide); self.key('rope.dimension_count_swa', self.head); self.key('rope.freq_base_swa', 10000.0); self.key('embedding_length_per_layer_input', 0); self.add('rope_freqs.weight', [wide // 2], 3, 3)
+        for l in range(self.layers):
+            b = f'blk.{l}.'; self.head, head = self.head if l % 3 != 2 else wide, self.head; self.norm(b + 'attn_norm'); self.attention(b, qk='head'); self.head = head; self.norm(b + 'post_attention_norm'); self.norm(b + 'ffn_norm'); self.gated(b)
+            self.norm(b + 'post_ffw_norm'); self.add(b + 'layer_output_scale.weight', [1], .8, .3)
+            if not beside: continue
+            self.experts(b, 6, 2, 48); self.add(b + 'ffn_gate_inp.scale', [self.embd], 4, 4)
+            for n in ('pre_ffw_norm_2', 'post_ffw_norm_1', 'post_ffw_norm_2'): self.norm(b + n)
+        return self
+
+    def gpt_oss(self):
+        for l in range(self.layers):
+            b = f'blk.{l}.'; self.norm(b + 'attn_norm'); self.attention(b, out_bias=True); self.add(b + 'attn_sinks.weight', [self.heads], 0, 2); self.norm(b + 'post_attention_norm'); self.experts(b, 4, 2, 48)
+            self.add(b + 'ffn_gate_inp.bias', [4], 0, 1)
+            for n, x in (('gate', 48), ('up', 48), ('down', self.embd)): self.add(b + f'ffn_{n}_exps.bias', [x, 4], 0, .6)
+        return self
+
+    def blocks(self, pre=('attn_norm', 'ffn_norm'), post=(), feed=None, **attention):
+        for l in range(self.layers):
+            b = f'blk.{l}.'
+            for n in pre: self.norm(b + n)
+            self.attention(b, **attention)
+            for n in post: self.norm(b + n)
+            (feed or (lambda m, b: m.gated(b)))(self, b)
+        return self
+
+
+BOTH = ('post_attention_norm', 'post_ffw_norm')
+def experts(*a, **k): return lambda m, b: m.experts(b, *a, **k)
+def chosen(m, b): m.experts(b, 6, 2, 48); m.add(b + 'exp_probs_b.bias', [6], 0, 1)
+def shared(m, b, ff):
+    for n, x, y in (('gate', m.embd, ff), ('up', m.embd, ff), ('down', ff, m.embd)): m.linear(b + f'ffn_{n}_shexp', x, y)
+def turned(m): return m.add('rope_freqs.weight', [m.head // 2], 3, 3)
+def long_rope(m):
+    half = m.meta['phi3.rope.dimension_count'] // 2; m.add('rope_factors_long.weight', [half], 3, 3); m.add('rope_factors_short.weight', [half], 1.1, .2)
+    return m.blocks(fused=True, feed=lambda m, b: m.gated(b, fused=True))
+
+CASES = [lambda: Model('llama', 'llama').blocks(),
+    lambda: Model('llama, a head of its own', 'llama', tied=False).blocks(),
+    lambda: Model('llama, linear rope scaling', 'llama', rope__scaling__type='linear', rope__scaling__factor=4.0).blocks(),
+    lambda: Model('llama, experts', 'llama').blocks(feed=experts(4, 2, FF)),
+    lambda: Model('qwen2', 'qwen2').blocks(bias=True),
+    lambda: Model('qwen3', 'qwen3').blocks(qk='head'),
+    lambda: Model('qwen2moe', 'qwen2moe', tied=False, expert_feed_forward_length=48, expert_shared_feed_forward_length=80).blocks(bias=True, feed=experts(4, 2, 48, 80, True)),
+    lambda: Model('qwen3moe', 'qwen3moe', expert_feed_forward_length=48).blocks(qk='head', feed=experts(4, 2, 48)),
+    lambda: Model('gemma', 'gemma', embedding=.4).blocks(),
+    lambda: Model('gemma2', 'gemma2', embedding=.4, attention__sliding_window=WINDOW, attn_logit_softcapping=2.0, final_logit_softcapping=3.0).blocks(post=BOTH),
+    lambda: Model('gemma3', 'gemma3', embedding=.4, layers=7, attention__sliding_window=WINDOW, rope__freq_base=1000000.0).blocks(post=BOTH, qk='head'),
+    lambda: Model('gemma3, linear rope scaling', 'gemma3', embedding=.4, layers=7, attention__sliding_window=WINDOW, rope__freq_base=1000000.0, rope__scaling__type='linear', rope__scaling__factor=8.0).blocks(post=BOTH, qk='head'),
+    lambda: Model('mistral3', 'mistral3').blocks(),
+    lambda: Model('mistral3, yarn and a temperature', 'mistral3', rope__scaling__type='yarn', rope__scaling__factor=16.0, rope__scaling__original_context_length=16, rope__scaling__yarn_log_multiplier=1.0, attention__temperature_scale=0.1).blocks(),
+    lambda: Model('granite', 'granite', embedding=.5, embedding_scale=6.0, residual_scale=0.4, logit_scale=2.5, attention__scale=0.11).blocks(),
+    lambda: Model('granitemoe', 'granitemoe', embedding=.5, embedding_scale=6.0, residual_scale=0.4, logit_scale=2.5, attention__scale=0.11, expert_shared_feed_forward_length=80).blocks(feed=experts(4, 2, FF, 80)),
+    lambda: Model('minicpm', 'minicpm', embedding=.3, embedding_scale=12.0, residual_scale=0.7, logit_scale=EMBD / 256).blocks(),      # with the keys: without them llama.cpp multiplies the logits where MiniCPM divides
+    lambda: Model('internlm2', 'internlm2', tied=False).blocks(),
+    lambda: Model('arcee', 'arcee').blocks(feed=lambda m, b: m.gated(b, gate=False)),
+    lambda: Model('seed_oss', 'seed_oss').blocks(pre=('attn_norm', 'post_attention_norm')),
+    lambda: Model('smollm3', 'smollm3', layers=5).blocks(),
+    lambda: Model('olmo2', 'olmo2', tied=False).blocks(pre=(), post=BOTH, qk='all'),
+    lambda: Model('olmo2, windows', 'olmo2', tied=False, layers=5, attention__sliding_window=WINDOW, rope__scaling__type='yarn', rope__scaling__factor=8.0, rope__scaling__original_context_length=32).blocks(pre=(), post=BOTH, qk='all'),
+    lambda: Model('exaone4', 'exaone4', layers=5, attention__sliding_window=WINDOW).blocks(pre=(), post=BOTH, qk='head'),
+    lambda: Model('glm4', 'glm4', rope__dimension_count=8).blocks(post=BOTH, bias=True, feed=lambda m, b: m.gated(b, fused=True)),
+    lambda: Model('phi3', 'phi3', tied=False).blocks(fused=True, feed=lambda m, b: m.gated(b, fused=True)),
+    lambda: Model('hunyuan-dense', 'hunyuan-dense').blocks(qk='head'),
+    lambda: Model('nanbeige', 'nanbeige').blocks(),
+    lambda: Model('nanbeige, twice through', 'nanbeige', num_loops=2).blocks(),
+    lambda: Model('ernie4_5', 'ernie4_5').blocks(),
+    lambda: long_rope(Model('phi3, factors for a long context', 'phi3', tied=False, rope__scaling__type='longrope', rope__scaling__attn_factor=1.19, rope__scaling__original_context_length=4)),
+    lambda: long_rope(Model('phi3, factors for a short context', 'phi3', tied=False, rope__scaling__type='longrope', rope__scaling__attn_factor=1.19, rope__scaling__original_context_length=256)),
+    lambda: long_rope(Model('phi3, a part of each head turns', 'phi3', tied=False, rope__dimension_count=12, rope__scaling__type='longrope', rope__scaling__attn_factor=1.19, rope__scaling__original_context_length=4)),
+    lambda: Model('nanbeige, twice through without a norm between', 'nanbeige', num_loops=2, skip_loop_final_norm=True).blocks(),
+    lambda: Model('gemma2, 46 blocks of the largest', 'gemma2', layers=46, heads=2, kv=1, head=16, embedding=.4, attention__sliding_window=WINDOW).blocks(post=BOTH),
+    lambda: Model('qwen35', 'qwen35', rope__dimension_sections=[3, 3, 2, 0]).qwen35(),
+    lambda: Model('qwen35, a block for speculation behind it', 'qwen35', layers=5, rope__dimension_sections=[3, 3, 2, 0], nextn_predict_layers=1).qwen35(behind=True),
+    lambda: Model('qwen35moe', 'qwen35moe', rope__dimension_sections=[3, 3, 2, 0], expert_feed_forward_length=48, expert_shared_feed_forward_length=80).qwen35(experts(4, 2, 48, 80, True)),
+    lambda: Model('lfm2', 'lfm2', kv=2).lfm2(),
+    lambda: Model('lfm2, windows', 'lfm2', kv=2, attention__sliding_window=WINDOW).lfm2(),
+    lambda: Model('gpt-oss', 'gpt-oss', tied=False, attention__sliding_window=WINDOW, expert_feed_forward_length=48, rope__scaling__type='yarn', rope__scaling__factor=8.0, rope__scaling__original_context_length=32).gpt_oss(),
+    lambda: Model('lfm2moe', 'lfm2moe', kv=2, expert_feed_forward_length=48, expert_gating_func=2, leading_dense_block_count=1).lfm2(feed=chosen),
+    lambda: Model('lfm2moe, softmax', 'lfm2moe', kv=2, expert_feed_forward_length=48, expert_gating_func=1, expert_weights_scale=1.5, leading_dense_block_count=1).lfm2(feed=chosen),
+    lambda: Model('gemma4', 'gemma4', layers=6, embedding=.4, attention__sliding_window=WINDOW, rope__freq_base=1000000.0, final_logit_softcapping=3.0).gemma4(),
+    lambda: Model('gemma4, experts', 'gemma4', layers=6, embedding=.4, attention__sliding_window=WINDOW, rope__freq_base=1000000.0, expert_feed_forward_length=48).gemma4(beside=True),
+    lambda: Model('qwen3vl', 'qwen3vl', rope__dimension_sections=[3, 3, 2, 0], n_deepstack_layers=3).blocks(qk='head'),
+    lambda: Model('qwen3vlmoe', 'qwen3vlmoe', rope__dimension_sections=[3, 3, 2, 0], n_deepstack_layers=3, expert_feed_forward_length=48).blocks(qk='head', feed=experts(4, 2, 48)),
+    lambda: Model('muse-glimmer', 'muse-glimmer', layers=5, tied=False, attention__sliding_window=WINDOW, attention__layer_norm_rms_epsilon=0.05, logit_scale=0.6, final_logit_softcapping=4.0).muse(),      # the norms behind the parts have an epsilon of their own
+    lambda: turned(Model('exaone4, factors of its own', 'exaone4').blocks(pre=(), post=BOTH, qk='head')),
+    lambda: turned(Model('exaone4, windows and factors of its own', 'exaone4', layers=5, attention__sliding_window=WINDOW).blocks(pre=(), post=BOTH, qk='head')),
+    lambda: Model('k2-horizon', 'k2-horizon', tied=False, attention__group_norm_groups=2, attention__layer_norm_rms_epsilon=0.01).k2(gate=False),
+    lambda: Model('k2-horizon, gated heads and experts', 'k2-horizon', tied=False, attention__group_norm_groups=4, leading_dense_block_count=1, expert_feed_forward_length=48, expert_shared_count=1, expert_shared_feed_forward_length=80, expert_weights_norm=True, expert_weights_scale=2.5, expert_gating_func=2).k2(feed=lambda m, b: (chosen(m, b), shared(m, b, 80))),
+    lambda: Model('k2-horizon, plain weights of its experts', 'k2-horizon', tied=False, leading_dense_block_count=1, expert_feed_forward_length=48).k2(feed=chosen),
+]
+
+
+def write(path, case, m):
+    out = bytearray(b'GGUF' + struct.pack('<IQQ', 3, len(m.tensors), 0)); count = 0
+    text = lambda s: struct.pack('<Q', len(s.encode())) + s.encode()
+    def value(v): return struct.pack('<IIQ', 9, 5, len(v)) + struct.pack(f'<{len(v)}i', *v) if isinstance(v, list) and not isinstance(v[0], bool) else struct.pack('<IIQ', 9, 7, len(v)) + bytes(v) if isinstance(v, list) else struct.pack('<I?', 7, v) if isinstance(v, bool) else struct.pack('<II', 4, v) if isinstance(v, int) else struct.pack('<If', 6, v) if isinstance(v, float) else struct.pack('<I', 8) + text(v)
+    def key(k, raw): nonlocal count; out.extend(text(k) + raw); count += 1
+    key('general.architecture', value(m.kind)); key('general.name', value(m.name))
+    for k, v in m.meta.items(): key(k, value(v))
+    key('tokenizer.ggml.model', value('gemma4' if m.kind == 'gemma4' else 'llama')); tokens = ['<unk>', '<s>', '</s>'] + [chr(0x4e00 + i) for i in range(VOCAB - 4)] + ['<|endoftext|>']      # the last one: llama.cpp looks it up for phi3
+    key('tokenizer.ggml.tokens', struct.pack('<IIQ', 9, 8, VOCAB) + b''.join(map(text, tokens))); key('tokenizer.ggml.scores', struct.pack('<IIQ', 9, 6, VOCAB) + struct.pack(f'<{VOCAB}f', *[-i for i in range(VOCAB)]))
+    key('tokenizer.ggml.token_type', struct.pack('<IIQ', 9, 5, VOCAB) + struct.pack(f'<{VOCAB}i', 2, 3, 3, *[1] * (VOCAB - 4), 3))
+    if m.kind == 'gemma4': key('tokenizer.ggml.merges', struct.pack('<IIQ', 9, 8, 1) + text(tokens[3] + ' ' + tokens[4]))      # it is not read as text here, but llama.cpp asks for the merges
+    for n, i in (('unknown', 0), ('bos', 1), ('eos', 2)): key(f'tokenizer.ggml.{n}_token_id', value(i))
+    data = bytearray()
+    for i, (name, ne, center, spread) in enumerate(m.tensors):
+        out += text(name) + struct.pack('<I', len(ne)) + struct.pack(f'<{len(ne)}Q', *ne) + struct.pack('<IQ', 0, len(data)); data += values(case, i, math.prod(ne), center, spread).tobytes(); data += bytes(-len(data) % 32)
+    out[16:24] = struct.pack('<Q', count); out += bytes(-len(out) % 32); open(path, 'wb').write(out + data)
+
+
+def llama(server, path, port):
+    log = open(path + '.log', 'w'); p = subprocess.Popen([server, '-m', path, '--port', str(port), '--device', 'none', '-ngl', '0', '-c', '256', '-np', '1', '-t', '1', '-tb', '1', '-ctk', 'f32', '-ctv', 'f32', '-fa', 'off', '--no-warmup', '--no-webui'], stdout=log, stderr=log)
+    try:
+        for _ in range(200):
+            if p.poll() is not None: raise RuntimeError(open(path + '.log', errors='replace').read()[-900:])
+            try: urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=2); break
+            except OSError: time.sleep(.1)
+        def ask(prompt):
+            body = {'prompt': prompt, 'n_predict': STEPS, 'temperature': 0, 'n_probs': VOCAB, 'cache_prompt': False, 'logit_bias': [[2, False], [VOCAB - 1, False]], 'return_tokens': True}
+            r = json.load(urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{port}/completion', json.dumps(body).encode(), {'Content-Type': 'application/json'}), timeout=60)); rows = []
+            for s in r['completion_probabilities']:
+                row = [None] * VOCAB
+                for t in s['top_logprobs']: row[t['id']] = round(t['logprob'], 5)
+                rows.append({'token': s['id'], 'logprobs': row})
+            return rows
+        return [{'prompt': x, 'steps': ask(x)} for x in (SHORT, LONG)]
+    finally: p.kill(); p.wait(); log.close()
+
+
+if __name__ == '__main__':
+    a = argparse.ArgumentParser(); a.add_argument('--server', required=True); a.add_argument('--out', required=True); a.add_argument('--only'); a.add_argument('--keep'); a.add_argument('--port', type=int, default=8911); a = a.parse_args()
+    folder = a.keep or tempfile.mkdtemp(); os.makedirs(folder, exist_ok=True); made, refused = [], []
+    version = subprocess.run([a.server, '--version'], capture_output=True, text=True); version = (version.stdout + version.stderr).strip().splitlines()
+    for case, make in enumerate(CASES, 1):
+        m = make()
+        if a.only and m.name not in a.only.split(';'): continue
+        path = os.path.join(folder, f'kind-{case}.gguf'); write(path, case, m)
+        try: runs = llama(a.server, path, a.port + case)
+        except Exception as e: refused.append(m.name); print('REFUSED', m.name, str(e)[-600:]); continue
+        finite = [v for r in runs for s in r['steps'] for v in s['logprobs'] if v is not None]
+        print(f"{m.name}: tokens {[[s['token'] for s in r['steps']] for r in runs]}, {len(finite)} values from {min(finite):.2f} to {max(finite):.2f}")
+        made.append({'case': case, 'name': m.name, 'kind': m.kind, 'meta': m.meta, 'tensors': m.tensors, 'runs': runs})
+        if not a.keep: os.remove(path)
+    json.dump({'made_by': 'tools/gguf-kinds/make_kind_models.py', 'llama_cpp': next((v for v in version if v.startswith('version')), '?'), 'vocab': VOCAB, 'cases': made}, open(a.out, 'w', newline='\n'), separators=(',', ':'))
+    print(f'{len(made)} models, {len(refused)} refused: {refused}; {os.path.getsize(a.out)} bytes')

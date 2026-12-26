@@ -1,0 +1,122 @@
+namespace SpawnDev.ILGPU.ML.GGUF;
+
+/// <summary>
+/// What sets a kind of model (<c>general.architecture</c>) apart where its file does not show it by a tensor: the numbers and rules that llama.cpp has in the source of each kind (src/models, MIT) and that the kinds' papers and
+/// configurations give. A kind without an entry is a plain llama. MLTestBase.GgufKindsTests compares each with llama.cpp on a small model.
+/// </summary>
+internal readonly record struct GgufKindRules()
+{
+    /// <summary>The token embeddings, what a block adds to the residual, and the logits: factors, and a divisor.</summary>
+    public float EmbeddingScale { get; init; } = 1;
+    public float ResidualScale { get; init; } = 1;
+    public float LogitDivisor { get; init; } = 1;
+    /// <summary>The factor of the attention scores; 0 = 1 / sqrt(width of a head).</summary>
+    public float ScoreScale { get; init; }
+    /// <summary>Scores s become cap * tanh(s / cap); 0 = they stay.</summary>
+    public float ScoreCap { get; init; }
+
+    /// <summary>With a window of attention and no list of its blocks in the file: every n-th block sees everything. 0 = all do, <see cref="int.MaxValue"/> = none does.</summary>
+    public int WindowPeriod { get; init; }
+    /// <summary>What the file says about a window does not hold.</summary>
+    public bool NoWindows { get; init; }
+    /// <summary>The window where the file names none.</summary>
+    public int Window { get; init; }
+    /// <summary>The rotary base of the windowed blocks where the file has none for them; 0 = that of the others.</summary>
+    public float WindowRopeBase { get; init; }
+    /// <summary>rope.scaling holds for the windowed blocks too.</summary>
+    public bool WindowsScaled { get; init; }
+
+    /// <summary>Which blocks turn their queries and keys: all, none, all but every n-th, or only those with a window.</summary>
+    public bool NeverTurns { get; init; }
+    public int StraightEvery { get; init; }
+    public bool TurnsWindowsOnly { get; init; }
+    /// <summary>The norms of the queries and keys stand behind the turning. Their weights differ along a head, so the order counts.</summary>
+    public bool TurnsBeforeNorm { get; init; }
+    /// <summary>Queries grow with their position: by 1 + this * ln(1 + position / <see cref="StretchEvery"/>), in whole steps.</summary>
+    public float Stretch { get; init; }
+    public int StretchEvery { get; init; }
+
+    /// <summary>The embedding is brought to a length of one per value (an RMS norm without weights) before the first block.</summary>
+    public bool EmbeddingNorm { get; init; }
+    /// <summary>The epsilon of the norms behind the attention and the MLP when it is not the file's; 0 = the file's.</summary>
+    public float PostNormEpsilon { get; init; }
+
+    /// <summary>The norms of the embedding take it in this many equal parts, each with its own length (their weights stay as wide as the embedding).</summary>
+    public int NormGroups { get; init; } = 1;
+    /// <summary>The norms of the queries and keys have weights for each head, not one set for all of them.</summary>
+    public bool HeadsHaveOwnNorms { get; init; }
+    /// <summary>The gate on the heads' output is log2(1 + 2^x), not a sigmoid.</summary>
+    public bool SoftGate { get; init; }
+
+    /// <summary>The MLP is down(relu(up(x))^2), without a gate.</summary>
+    public bool SquaredRelu { get; init; }
+
+    /// <summary>An expert's weight is its share of the softmax over all experts, not over the chosen ones.</summary>
+    public bool ShareOfAll { get; init; }
+    /// <summary>An expert's weight comes from its own sigmoid, not from the softmax.</summary>
+    public bool SigmoidExperts { get; init; }
+    /// <summary>What the weights of the experts are multiplied by.</summary>
+    public float ExpertScale { get; init; } = 1;
+    /// <summary>How often the blocks are gone through, and whether the final norm stands between two times.</summary>
+    public int Loops { get; init; } = 1;
+    public bool LoopNorm { get; init; }
+
+    /// <summary>The keys behind "kind." that these rules read, beside those every kind may have (<see cref="GgufSupport"/>).</summary>
+    public static string[] Keys(string kind) => kind.ToLowerInvariant() switch
+    {
+        "gemma2" => new[] { "attn_logit_softcapping" },
+        "granite" or "granitemoe" => new[] { "embedding_scale", "residual_scale", "logit_scale", "attention.scale" },
+        "minicpm" => new[] { "embedding_scale", "residual_scale", "logit_scale" },
+        "mistral3" => new[] { "attention.temperature_scale" },
+        "nanbeige" => new[] { "num_loops", "skip_loop_final_norm" },
+        "muse-glimmer" => new[] { "logit_scale" },
+        "k2-horizon" => new[] { "attention.group_norm_groups", "expert_weights_scale", "expert_weights_norm" },
+        _ => Array.Empty<string>(),
+    };
+
+    /// <summary>Whether a block turns its queries and keys by their positions.</summary>
+    public bool Turns(int layer, bool windowed, bool hasWindows) => !NeverTurns && (StraightEvery <= 0 || (layer + 1) % StraightEvery != 0) && (!TurnsWindowsOnly || windowed || !hasWindows);
+
+    public static GgufKindRules Of(GGUFModel model)
+    {
+        string a = model.Architecture; float embd = model.EmbeddingLength, heads = Math.Max(1, model.AttentionHeadCount), blocks = GGUFGraphBuilder.TrunkLayerCount(model);
+        float Key(string name, float without) => model.GetMetadataFloat($"{a}.{name}", without);
+        float Factor(string name, float without) => Key(name, without) is var f && f == 0f ? 1f : f;            // llama.cpp: 0 = the model has none
+        switch (a.ToLowerInvariant())
+        {
+            case "gemma" or "gemma4": return new() { EmbeddingScale = MathF.Sqrt(embd) };
+            // the largest of each has scores by the width of the embedding over the heads, which is not the width of a head there (Gemma's config.py: query_pre_attn_scalar)
+            case "gemma2": return new() { EmbeddingScale = MathF.Sqrt(embd), ScoreScale = blocks == 46 ? 1f / MathF.Sqrt(embd / heads) : 0f, ScoreCap = Key("attn_logit_softcapping", 50f), WindowPeriod = 2, Window = 4096, WindowsScaled = true };
+            case "gemma3": return new() { EmbeddingScale = MathF.Sqrt(embd), ScoreScale = blocks == 62 ? 1f / MathF.Sqrt(embd / heads) : 0f, WindowPeriod = 6, WindowRopeBase = 10000f };
+            case "gpt-oss" or "gptoss": return new() { WindowPeriod = 2, WindowsScaled = true };                // blocks 0, 2, 4, ... are windowed; the file does not say so either
+            case "granite" or "granitemoe":
+                return new() { EmbeddingScale = Factor("embedding_scale", 1f), ResidualScale = Factor("residual_scale", 1f), LogitDivisor = Factor("logit_scale", 1f), ScoreScale = Key("attention.scale", 0f),
+                    NeverTurns = model.Metadata.TryGetValue($"{a}.rope.scaling.finetuned", out var turned) && turned is false };
+            // files from before the three keys: the numbers of MiniCPM's configuration, whose logits are divided by the width over 256
+            case "minicpm": return new() { EmbeddingScale = Factor("embedding_scale", 12f), ResidualScale = Factor("residual_scale", 1.4f / MathF.Sqrt(Math.Max(1, blocks))), LogitDivisor = Factor("logit_scale", embd / 256f) };
+            case "mistral3": return new() { Stretch = Key("attention.temperature_scale", 0f), StretchEvery = (int)Math.Max(1, model.GetMetadataInt($"{a}.rope.scaling.original_context_length", model.GetMetadataInt($"{a}.context_length", 0))) };
+            case "qwen2moe": return new() { ShareOfAll = true };
+            case "lfm2moe": return new() { SigmoidExperts = model.GetMetadataInt($"{a}.expert_gating_func", 1) == 2 };        // llama.cpp reads no expert_weights_scale for them
+            case "lfm2": return new() { WindowPeriod = int.MaxValue, WindowsScaled = true };                    // a window in the file holds for every block with heads
+            case "k2-horizon":
+            {
+                long groups = Math.Max(1, model.GetMetadataInt($"{a}.attention.group_norm_groups", 1)); if (embd % groups != 0) throw new InvalidDataException($"GGUF: {a}.attention.group_norm_groups is {groups}, for {embd} values");
+                return new() { NormGroups = (int)groups, HeadsHaveOwnNorms = true, SoftGate = true, SigmoidExperts = model.GetMetadataInt($"{a}.expert_gating_func", 2) != 1, ExpertScale = Factor("expert_weights_scale", 1f),
+                    ShareOfAll = !(model.Metadata.TryGetValue($"{a}.expert_weights_norm", out var normed) && normed is true) };
+            }
+            case "nanbeige":
+            {
+                long loops = model.GetMetadataInt($"{a}.num_loops", 1); if (loops < 1 || loops * blocks > 1024) throw new InvalidDataException($"GGUF: {a}.num_loops is {loops}, with {model.BlockCount} blocks");
+                return new() { Loops = (int)loops, LoopNorm = !(model.Metadata.TryGetValue($"{a}.skip_loop_final_norm", out var skip) && skip is true) };
+            }
+            case "phi3": return new() { NoWindows = true };        // llama.cpp and the converter agree that the window in its files is not used
+            case "olmo2": return new() { WindowPeriod = 4 };
+            case "exaone4": return new() { WindowPeriod = 4, WindowsScaled = true, TurnsWindowsOnly = true };
+            case "muse-glimmer": return new() { WindowPeriod = 4, WindowsScaled = true, TurnsWindowsOnly = true, EmbeddingNorm = true, PostNormEpsilon = 1e-8f, LogitDivisor = 1f / Factor("logit_scale", 1f) };
+            case "hunyuan-dense": return new() { TurnsBeforeNorm = true };
+            case "smollm3": return new() { StraightEvery = 4 };
+            case "arcee": return new() { SquaredRelu = true };
+            default: return a.StartsWith("gemma", StringComparison.OrdinalIgnoreCase) ? new() { EmbeddingScale = MathF.Sqrt(embd) } : new();
+        }
+    }
+}

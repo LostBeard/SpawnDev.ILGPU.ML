@@ -186,7 +186,10 @@ public abstract partial class MLTestBase
             float[] gate = ReferenceDequant(gateUpType, file["gate_exps"], nExpert * matrix), up = ReferenceDequant(gateUpType, file["up_exps"], nExpert * matrix), down = ReferenceDequant(downType, file["down_exps"], nExpert * matrix);
             var router = Enumerable.Range(0, nExpert * nEmbd).Select(_ => (float)(rng.NextDouble() * 2 - 1) * 100f).ToArray();
             // small inputs: the weights are large, and the activation should see values on both sides of its bend, not only its linear ends
-            var xs = Enumerable.Range(0, tokens).Select(_ => Enumerable.Range(0, nEmbd).Select(_ => (float)(rng.NextDouble() * 2 - 1) * 2e-3f).ToArray()).ToArray();
+            float[] Input() => Enumerable.Range(0, nEmbd).Select(_ => (float)(rng.NextDouble() * 2 - 1) * 2e-3f).ToArray();
+            var xs = Enumerable.Range(0, tokens).Select(_ => Input()).ToArray();
+            HashSet<int> Best(float[] x) => Enumerable.Range(0, nExpert).OrderByDescending(e => { double s = 0; for (int k = 0; k < nEmbd; k++) s += (double)x[k] * router[e * nEmbd + k]; return s; }).Take(topK).ToHashSet();
+            while (xs.Skip(1).All(x => Best(x).SetEquals(Best(xs[0])))) xs[^1] = Input();       // with 2 tokens and 3 of 5 experts they agree one time in ten, and then no slot would move
 
             // ── reference, in double ──
             var expected = new double[tokens][]; var scale = new double[tokens][]; var picked = new HashSet<int>[tokens];

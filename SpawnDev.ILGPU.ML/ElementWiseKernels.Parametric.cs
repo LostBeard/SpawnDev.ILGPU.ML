@@ -160,8 +160,9 @@ public partial class ElementWiseKernels
 
     internal static float GatedSwishOf(float a, float b, float alpha) => a / (1f + MathF.Exp(-alpha * a)) * b;
 
+    // outside of -10 .. 10 the tanh is -1 or 1; a driver that computes it from exponentials would give no number for the cube of a large one
     internal static float GatedGeluTanhOf(float a, float b, float _)
-        => 0.5f * a * (1f + MathF.Tanh(0.7978845608028654f * (a + 0.044715f * a * a * a))) * b;
+        => a > 10f ? a * b : a < -10f ? 0f : 0.5f * a * (1f + MathF.Tanh(0.7978845608028654f * (a + 0.044715f * a * a * a))) * b;
 
     internal static float GatedGeluOf(float a, float b, float _)
     {

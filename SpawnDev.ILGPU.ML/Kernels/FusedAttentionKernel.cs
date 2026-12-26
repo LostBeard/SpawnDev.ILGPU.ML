@@ -297,6 +297,7 @@ public partial class FusedAttentionKernel : IDisposable
     /// <c>kvRowStride = seqKV*headDim</c> this is byte-identical to <see cref="Forward(ArrayView1D{float,Stride1D.Dense},ArrayView1D{float,Stride1D.Dense},ArrayView1D{float,Stride1D.Dense},ArrayView1D{float,Stride1D.Dense},int,int,int,int,int,bool,int,int,float,ArrayView1D{float,Stride1D.Dense}?,int)"/>.
     /// <para>With <paramref name="keyBlocks"/> [seqQ, <paramref name="keyBudget"/>] the query in row q attends only to the blocks of <paramref name="keyBlockSize"/>
     /// positions its row names (ascending; its first min(budget, complete blocks up to q) entries are read) and to the incomplete block it stands in.</para>
+    /// <para><paramref name="scoreCap"/> &gt; 0: every score s becomes cap * tanh(s / cap) before the softmax (Gemma 2). The scores then lie in a buffer between passes, on every backend, whose size follows the context.</para>
     /// </summary>
     public void ForwardStrided<T>(
         ArrayView1D<float, Stride1D.Dense> Q,
@@ -307,9 +308,10 @@ public partial class FusedAttentionKernel : IDisposable
         bool causal, int window, int kvOffset, float scale, int kvRowStride,
         ArrayView1D<float, Stride1D.Dense>? sinks = null, int sinkCount = 0,
         bool seqMajorOut = false, bool seqMajorQ = false, bool seqMajorKV = false,
-        ArrayView1D<float, Stride1D.Dense>? keyBlocks = null, int keyBudget = 0, int keyBlockSize = 0)
+        ArrayView1D<float, Stride1D.Dense>? keyBlocks = null, int keyBudget = 0, int keyBlockSize = 0, float scoreCap = 0f)
         where T : unmanaged, INumber<T>
     {
+        if (scoreCap > 0f && keyBlocks.HasValue) throw new NotSupportedException("capped scores together with a list of key blocks");
         if (window <= 0) throw new ArgumentOutOfRangeException(nameof(window), "window must be positive");
         if (kvHeads <= 0 || nHeads % kvHeads != 0)
             throw new ArgumentOutOfRangeException(nameof(kvHeads),
@@ -339,7 +341,7 @@ public partial class FusedAttentionKernel : IDisposable
         long storeKeys = K.Length / ((long)kvHeads * headDim);
         bool windowed = keyBlocks == null && WalksWindow(causal, effWindow, kvOffset, seqQ, seqKV, storeKeys);
         int end = kvOffset + seqQ, walked = windowed ? WindowKeys.Steps(effWindow, end) : seqKV;
-        if (windowed) { paramsData = WindowParams(paramsData, walked); WindowedCalls++; }
+        if (windowed) { paramsData = WindowParams(paramsData, walked, scoreCap > 0f); WindowedCalls++; }
         int steps = paramsData[2];   // the keys a query's loop walks at most
         bool ownKeys = keyBlocks.HasValue || windowed;
         int splitKeys = SplitKeysChunks(Q, K, V, nHeads, headDim, kvRowStride, seqQ, nHeads / kvHeads, windowed ? walked : steps, ownKeys ? steps : storeKeys, ownKeys, windowed);
@@ -348,6 +350,13 @@ public partial class FusedAttentionKernel : IDisposable
 
         _dummySinks ??= _accelerator.Allocate1D(new float[1]);
         var sinksView = sinks ?? _dummySinks.View;
+
+        if (scoreCap > 0f)
+        {
+            if (windowed) ForwardScored<T, WindowKeys>(Q, K, V, output, sinksView, paramsView, nHeads * seqQ, steps, headDim, scoreCap);
+            else ForwardScored<T, AllKeys>(Q, K, V, output, sinksView, paramsView, nHeads * seqQ, steps, headDim, scoreCap);
+            return;
+        }
 
         // The keys spread across many groups: decode steps, and prompts in slices (FusedAttentionKernel.SplitKeys.cs).
         if (splitKeys > 0)
@@ -495,7 +504,7 @@ public partial class FusedAttentionKernel : IDisposable
 
         if (EnableWebGLScoredAttention && _accelerator.AcceleratorType == AcceleratorType.WebGL && (long)steps * headDim >= WebGLScoredMinLoop)
         {
-            ForwardScoredWebGL<T, TKeys>(Q, K, V, output, sinksView, paramsView, queries, steps, headDim);
+            ForwardScored<T, TKeys>(Q, K, V, output, sinksView, paramsView, queries, steps, headDim);
             return;
         }
 
@@ -539,7 +548,7 @@ public partial class FusedAttentionKernel : IDisposable
         return buf.View.SubView(0, length);
     }
 
-    private void ForwardScoredWebGL<T, TKeys>(ArrayView1D<float, Stride1D.Dense> Q, ArrayView1D<T, Stride1D.Dense> K, ArrayView1D<T, Stride1D.Dense> V, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> sinks, ArrayView1D<int, Stride1D.Dense> p, int queries, int steps, int headDim)
+    private void ForwardScored<T, TKeys>(ArrayView1D<float, Stride1D.Dense> Q, ArrayView1D<T, Stride1D.Dense> K, ArrayView1D<T, Stride1D.Dense> V, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> sinks, ArrayView1D<int, Stride1D.Dense> p, int queries, int steps, int headDim, float cap = 0f)
         where T : unmanaged, INumber<T> where TKeys : struct, IKeyOrder
     {
         if (!_scoreKernels.TryGetValue((typeof(T), typeof(TKeys)), out var sk))
@@ -557,9 +566,19 @@ public partial class FusedAttentionKernel : IDisposable
             var max = ScoreScratch(ref _scoreMax, n);
             var invSum = ScoreScratch(ref _scoreInvSum, n);
             scoresOf(n * steps, Q, K, scores, p, q0);
+            if (cap > 0f) (_capScores ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, float>(CapScoresImpl))(n * steps, scores, cap);
             _scoreStats(n, scores, sinks, max, invSum, p, q0);
             outputOf(n * headDim, scores, max, invSum, V, output.SubView((long)q0 * headDim, (long)n * headDim), p, q0);
         }
+    }
+
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, float>? _capScores;
+
+    // hidden keys (-1e30) stay hidden; beyond 20 the tangent is 1 in fp32, and some GPUs compute it as infinity over infinity from 88 on
+    private static void CapScoresImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> scores, float cap)
+    {
+        float s = scores[i];
+        scores[i] = s < -1e29f ? s : cap * MathF.Tanh(MathF.Min(20f, MathF.Max(-20f, s / cap)));
     }
 
     /// <summary>scores[(query - q0) * steps + step]: the scaled dot with the key of that step, -1e30 where masked. Queries count in OUTPUT order (p[11]).</summary>

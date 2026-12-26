@@ -46,7 +46,17 @@ Needs SpawnDev.ILGPU 5.4.97 (recorded WebGPU steps that stop on the device and g
 - The demo's `/video` page draws at 832x480 unless told otherwise. Its old default, 640x352, is below what Wan 2.2 can draw cleanly: colours were posterised and surfaces blotchy, in the official implementation too.
 - LTX-Video, picture to video: the picture gets a light blur and the losses of a JPEG of quality 50 before it is encoded, on the device, as Lightricks' own code does it with a frame of H.264. The model learned from compressed video and let a
   flawless drawing stand still (found by Worf). `LtxCondition.Compression` sets the amount, 0 turns it off; ready `Pixels` are taken as they are.
+- **LFM2 and LFM2.5 wrote far too randomly.** Their files give the last norm's 2,048 factors the name `token_embd_norm`, which nothing looked for, so they were left out and every logit was about 2.5 times too small: the most likely
+  token was mostly still the right one, but sampled answers were as random as at 2.5 times the temperature that was asked for. If you lowered the temperature to make up for it, set it back. An LFM2 file that sets a window for its attention gets it now.
 - LFM2 on WebGPU goes on from the last answer in a chat's next turn; it read the whole prompt again. And when recording a decode step fails, decoding goes on from the right position (it was two tokens further).
+- **GGUF models beyond Qwen, Llama and Gemma 3 are built by the rules of their kind.** A file of a kind that nobody had looked at was run as if it were a Llama, and its answers could be another model's. Now 25 more kinds have their
+  own scales, norms, windows, rotary settings and experts: Gemma, Gemma 2, Mistral 3, Granite (also its experts), MiniCPM, InternLM 2, Arcee, Seed-OSS, SmolLM 3, OLMo 2, EXAONE 4, GLM 4, Phi-3, Hunyuan, Nanbeige, ERNIE 4.5, Muse-Glimmer,
+  K2-Horizon, the text part of Qwen3-VL, and the experts of Qwen2, Qwen3, Qwen3.6, LFM2 and Gemma 4. 53 small models with random weights give llama.cpp's log-probabilities within 0.001 (for the Gemma kinds of a llama.cpp built without its half-precision table
+  for GELU). Real files of these 25 kinds were not tried yet; `GgufSupport` says so of each.
+- GGUF rules that only show with unusual files: the last norm inside Qwen3.5's Gated DeltaNet takes the file's epsilon (it was always 1e-6, which the published files have too), Gemma 4 and Muse-Glimmer cap their logits at 30 when the
+  file does not say it, and `'ſ` (the long s) ends a word in the splits of Llama 3, Qwen and GPT-4o.
+- A GGUF file with blocks for speculation behind its own (`nextn_predict_layers`) ran them as ordinary blocks, unless it was Qwen4.
+- `SentencePieceTokenizer.FromGGUF` throws `NotSupportedException` for a kind of tokenizer it does not know (`bert`, `t5`, `rwkv`, ...). It took such a vocabulary for a SentencePiece one and gave wrong tokens.
 - `GgufGenerator` computes the logits of the last position only (1 GB less per 1,000 prompt tokens with a vocabulary of 248,320). `lastPositionLogits` on the loaders sets it per load.
 
 - **ONNX `Div` divided along the wrong axis when a count happened to fit:** one divisor a row (`[n, 1]`) or a channel was taken for one a column as soon as there were as many of them as columns. A layer norm over a text
@@ -127,6 +137,9 @@ Needs SpawnDev.ILGPU 5.4.97 (recorded WebGPU steps that stop on the device and g
   An application that sets a budget or `expertCacheBytes` itself is not measured.
 - What a GGUF model needs, before anything of it is downloaded: `HubModelSource.GetNeedsAsync` (its header by ranged requests: download, weights, experts, working memory) and `GetFitAsync` (that held against this browser: what is stored already, the room left,
   and in words what speaks against it). `RemoveGgufAsync` removes all files of a model from the browser's storage. The AI Chat page asks this way before it loads Qwen4.
+- **Does this GGUF model run here?** `GgufSupport.Of(header)`, and `HubModelSource.GetSupportAsync(repo, file)` before anything is downloaded, answer from the file's header: `Checked` (real files of the kind gave another engine's tokens), `Expected` (its
+  rules are built, no real file was tried) or `NotSupported`, with what is missing in words, the engine it would get and its chat format. The answer comes from the code that would load the model. `GetFitAsync` has it too, and loading a model that does not
+  pass prints a warning.
 - Split GGUF models (`name-00001-of-00003.gguf`), from files and from the hub. GGUF types IQ4_NL and Q5_K. YaRN and linear RoPE scaling from the file's keys.
 - Demo: every page says when the browser is building a model's GPU programs, and how many. On a first visit that takes seconds to more than a minute, and the page looked as if it hung.
 - SD Turbo runs on Wasm, for machines without a GPU: 256 x 256 in 41 s instead of 304 (fp16 convolutions on the CPU kernels). `/generate` falls back to it.
@@ -146,6 +159,8 @@ Needs SpawnDev.ILGPU 5.4.97 (recorded WebGPU steps that stop on the device and g
 
 **Faster**
 
+- **Long prompts are read in parts that fit the device,** on both GGUF engines and for every kind; before, only the batch decoder and mixtures of experts did. The first part is small, and the next ones are sized by the times measured, so that no single
+  launch keeps the device for more than about half a second: a prompt of about 1,700 tokens read in one pass reset the driver of a GeForce 940MX (found by Worf). The answers are the same.
 - **`TextGenerationPipeline` keeps the keys and values of an ONNX decoder** (`past_key_values.*` in, `present.*` out, with or without `use_cache_branch`): a token no longer runs the whole text again. The past has a fixed size
   with a mask over its unused rows, so every token runs the same recorded shapes, and older GPT-2 exports, which count positions from the length of the past, work the same way. The tokens are ONNX Runtime's. DistilGPT-2 with
   OpenCL on a processor: 0.28 s a token, however long the text is. `KeepsPast` says whether a model can. The demo's `/text-gen` uses it, now with the graph optimizer.

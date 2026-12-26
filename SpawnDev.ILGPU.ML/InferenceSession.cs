@@ -175,6 +175,9 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         return (n.OpType, n.InputNames, n.OutputNames);
     }
 
+    /// <summary>An attribute of node <paramref name="idx"/>, or null.</summary>
+    internal object? NodeAttribute(int idx, string name) => _compiled.Nodes[idx].Attributes.GetValueOrDefault(name);
+
     /// <summary>Model name (from graph metadata).</summary>
     public string ModelName { get; private set; } = "";
 
@@ -2602,6 +2605,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
             _ownedBuffers = ownedDisposables.Count > 0 ? ownedDisposables : null
         };
         session.EnableShapeRecompilation(graph, constSeed, floatSeed, enableOptimization: true);
+        session.ReadPromptsInParts(ggufModel, graph, lastPositionLogits); GGUF.GgufSupport.Warn(ggufModel);
         return session;
         }
         catch
@@ -2967,8 +2971,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         // Hand the parsed header to the caller so nobody has to parse these bytes a second time.
         session.GgufModel = ggufModel;
         session._denseAttentionLimit = GGUF.GGUFGraphBuilder.DenseAttentionLimit(ggufModel);
-        session._lastPositionLogits = lastPositionLogits ?? GGUF.GGUFGraphBuilder.EnableLastPositionLogits;
-        if (graph.Nodes.Any(n => n.OpType == "MoE")) session.PromptChunk = Kernels.ExpertStore.PromptChunk;
+        session.ReadPromptsInParts(ggufModel, graph, lastPositionLogits); GGUF.GgufSupport.Warn(ggufModel);
         if (mtpGraph != null) session._mtp = new MtpBlock(mtpGraph, graph, cpuWeightsAll, ggufModel);
         return session;
         }
@@ -3641,7 +3644,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     public Task<Dictionary<string, Tensor>> RunDecodeStepAsync(Dictionary<string, Tensor> inputs) => RunDecodeStepAsync(inputs, default);
 
     /// <summary>
-    /// <see cref="RunDecodeStepAsync(Dictionary{string, Tensor})"/> for a prompt that can be cancelled: it is queued at most about half a second ahead of the device (at least one node of the graph), and a cancelled one ends with an
+    /// <see cref="RunDecodeStepAsync(Dictionary{string, Tensor})"/> for a prompt that can be cancelled: it is queued at most about a fifth of a second ahead of the device (at least one node of the graph), and a cancelled one ends with an
     /// <see cref="OperationCanceledException"/>. What was read before stays: the tokens in the cache and, of a prompt in parts (<see cref="PromptChunk"/>), those of the parts that were complete. <see cref="DecodePastLen"/> says how
     /// many, and the next step goes on from there. A step of one token is not interrupted.
     /// </summary>
@@ -3649,15 +3652,15 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     {
         if (StepLength(inputs) == 1) ct = default;
         ct.ThrowIfCancellationRequested();
-        if (ct.CanBeCanceled) PromptPace.Begin();
+        PromptPace.Begin();
         if (_decodeCache == null)
             throw new InvalidOperationException("Call EnableGGUFDecode(cache) before RunDecodeStepAsync.");
         CheckContextLength((long)DecodePastLen + StepLength(inputs));
-        if (_lastPositionLogits && StepLength(inputs) > PromptChunk && inputs.Count == 1 && inputs.TryGetValue("input_ids", out var ids))
+        if (_lastPositionLogits && StepLength(inputs) > (_parts == null ? PromptChunk : Math.Min(PromptChunk, PromptParts.Least)) && inputs.Count == 1 && inputs.TryGetValue("input_ids", out var ids))
         {
             // all parts but the last only leave their state behind: nobody reads their logits
             int all = ids.Shape[^1], at = 0;
-            await using var rowsAhead = await ReadRowsAheadAsync(ids);
+            await using var rowsAhead = all > (_parts?.Next(all, PromptChunk) ?? PromptChunk) ? await ReadRowsAheadAsync(ids) : null;
             Dictionary<string, Tensor> Part(int n) { var shape = (int[])ids.Shape.Clone(); shape[^1] = n; return new() { ["input_ids"] = new Tensor(ids.Data.SubView(at, n), shape, "input_ids") }; }
             if (Experts != null && Kernels.ExpertStore.PartsTogether > 1)
                 for (; ; )
@@ -3670,12 +3673,16 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                     if (!again) return outputs;
                     if (!OutputsLiveUntilNextRun) ReturnOutputs(outputs);
                 }
-            for (; all - at > PromptChunk; at += PromptChunk)
+            for (; ; )
             {
-                var unread = await RunDecodePartAsync(Part(PromptChunk), ct);
-                if (!OutputsLiveUntilNextRun) ReturnOutputs(unread);
+                int rows = _parts?.Next(all - at, PromptChunk) ?? Math.Min(PromptChunk, all - at); bool learns = rows >= PromptParts.Least && _parts?.Learning(PromptChunk) == true;
+                PromptPace.TakeLongest(); _pacesPrompt = learns; Dictionary<string, Tensor> outputs; PromptPartBegins?.Invoke(at);
+                try { outputs = await RunDecodePartAsync(Part(rows), ct); } finally { _pacesPrompt = false; }
+                at += rows;
+                if (learns) { await PromptPace.WaitAsync(); _parts!.Ran(rows, PromptChunk, PromptPace.TakeLongest()); }
+                if (at == all) return outputs;
+                if (!OutputsLiveUntilNextRun) ReturnOutputs(outputs);
             }
-            return await RunDecodePartAsync(Part(all - at), ct);
         }
         return await RunDecodePartAsync(inputs, ct);
     }
@@ -3683,8 +3690,22 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     /// <summary>How far ahead of the device a prompt that can be cancelled is queued.</summary>
     internal PromptPace PromptPace => _promptPace ??= new(_accelerator, firstWait: 16);      // about a block of a model
     private PromptPace? _promptPace;
+    /// <summary>How many tokens this device reads in one part. Null: <see cref="PromptChunk"/> alone decides.</summary>
+    internal PromptParts? Parts { get => _parts; set => _parts = value; }
+    private PromptParts? _parts;
+    private bool _pacesPrompt;      // a part runs whose time says how large the next one is
+
+    private void ReadPromptsInParts(GGUF.GGUFModel model, ModelGraph graph, bool? lastPositionLogits)
+    {
+        _lastPositionLogits = lastPositionLogits ?? GGUF.GGUFGraphBuilder.EnableLastPositionLogits;
+        PromptChunk = Kernels.ExpertStore.PromptChunk;
+        if (!graph.Nodes.Any(n => n.OpType == "MoE")) _parts = PromptParts.For(_accelerator, model);      // a block with experts waits for the device anyway, to see which experts it needs
+    }
+
     /// <summary>Tests: called before every node of a prompt that can be cancelled, with the position of the part's first token and the node's index.</summary>
     internal Action<int, int>? BeforePromptNode { get; set; }
+    /// <summary>Tests: called before every part of a prompt, timed or not, with the place of its first token in the prompt.</summary>
+    internal Action<int>? PromptPartBegins { get; set; }
 
     // The states that describe one cursor (short convolutions, Gated DeltaNet, ...) as they were before the part of a prompt that runs: a part that is cancelled has moved some of them on.
     private Kernels.ShortConvStateCache.Snapshot? _convBefore; private Kernels.RecurrentStateCache.Snapshot? _recurrentBefore;
@@ -3708,8 +3729,9 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         return rows.ReadAhead(Array.ConvertAll(await read.CopyToHostAsync<float>(0, n), v => (int)v), DecodePastLen, PromptChunk);
     }
 
-    /// <summary>A prompt with more tokens than this runs in parts of so many, one after another, when the graph gives the last position's logits only: the result is the same, and what a run needs
-    /// on the device no longer grows with the prompt. <see cref="int.MaxValue"/> = always in one piece. The GGUF loader sets it for mixture-of-experts models, whose experts want that memory; when not all of them are on the device, several parts pass the blocks together. If a later part fails, the cursor stays behind the parts that ran: call <see cref="ResetGGUFDecode"/>.</summary>
+    /// <summary>A prompt with more tokens than this runs in parts, one after another, when the graph gives the last position's logits only: the result is the same, and what a run needs
+    /// on the device no longer grows with the prompt. The GGUF loader sets 1024. On a graphics card the parts may be smaller, as many tokens as the device reads without being busy for longer than about half a second with one launch:
+    /// Windows resets a card that is busy for two seconds. With experts that are not all on the device, several parts pass the blocks together. If a later part fails, the cursor stays behind the parts that ran: call <see cref="ResetGGUFDecode"/>.</summary>
     public int PromptChunk { get; set; } = int.MaxValue;
     private bool _lastPositionLogits;
 
@@ -3832,9 +3854,10 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         {
             BeforePromptNode?.Invoke(start, node);
             if (node > 0) await PromptPace.LaunchedAsync(rows).ConfigureAwait(false);      // the node before this one
+            else PromptPace.Prepared();
             ct.ThrowIfCancellationRequested();
         }
-        inputs = await TakePinInputsAsync(inputs);
+        inputs = await TakePinInputsAsync(inputs); bool looks = ct.CanBeCanceled || _pacesPrompt;
         var exec = ResolveExecutor(inputs);
         exec.DecodeKVCache = _decodeCache;
         exec.ConvStateCache = _convStateCache;   // LFM2 short-conv history (null for pure-attention models)
@@ -3844,7 +3867,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         {
             if (ct.CanBeCanceled) SaveStates();
             BeforeRun(exec, inputs);
-            var result = await (ct.CanBeCanceled ? exec.RunWithPausesAsync(inputs, GraphExecutor.RunPauses.Looking(LookAsync)) : exec.RunAsync(inputs));
+            var result = await (looks ? exec.RunWithPausesAsync(inputs, GraphExecutor.RunPauses.Looking(LookAsync)) : exec.RunAsync(inputs));
             AfterRun(exec, result);
             LastExecutorBufferCount = exec.AllocatedBufferCount;
             DecodePastLen += StepLength(inputs);   // the K/V cursor

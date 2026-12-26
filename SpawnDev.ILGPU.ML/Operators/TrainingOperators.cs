@@ -304,15 +304,10 @@ public class RoPEGradOperator(OperatorRegistry reg) : IOnnxOperator
         int rotaryDim = ctx.GetInt("rotary_dim", 0);
         if (rotaryDim <= 0) rotaryDim = headDim;
         // Optional 2nd input = the forward's per-pair frequency factors (llama 3.x long-context scaling), as RoPE takes them.
-        global::ILGPU.Runtime.ArrayView1D<float, global::ILGPU.Stride1D.Dense>? ff = null;
-        if (ctx.Inputs.Length > 1 && ctx.Inputs[1] != null && ctx.Inputs[1].ElementCount > 0)
-        {
-            if (ctx.Inputs[1].ElementCount < rotaryDim / 2)
-                throw new InvalidOperationException($"RoPEGrad freq_factors input must have rotary_dim/2 = {rotaryDim / 2} entries; got {ctx.Inputs[1].ElementCount}.");
-            ff = ctx.Inputs[1].Data;
-        }
+        int perPosition = ctx.GetInt("rows_per_position", 1); var ff = RoPEOperator.Factors(ctx, "RoPEGrad", rotaryDim, rows / perPosition);
         reg.Backward.RoPE(dy.Data, ctx.Outputs[0].Data, ff, rows, headDim, ctx.GetInt("kv_offset", 0), ctx.GetFloat("rope_base", 10000f),
-            rotaryDim, ctx.GetInt("interleaved", 0) == 1, ctx.GetInt("rows_per_position", 1));
+            rotaryDim, ctx.GetInt("interleaved", 0) == 1, perPosition);
+        RoPEOperator.Lengthen(reg, ctx, rows, headDim, rotaryDim, ctx.GetInt("kv_offset", 0), perPosition);
     }
 }
 
@@ -350,6 +345,7 @@ public class FusedAttentionGradOperator(OperatorRegistry reg) : IOnnxOperator
     {
         if (ctx.GetInt("seq_major_q", 0) != 1 || ctx.GetInt("seq_major_kv", 0) != 1 || ctx.GetInt("seq_major_out", 0) != 1)
             throw new NotSupportedException("FusedAttentionGrad: only the seq-major layout (seq_major_q/kv/out = 1)");
+        if (ctx.GetFloat("score_cap", 0f) > 0f) throw new NotSupportedException("FusedAttentionGrad: training a model with capped attention scores (Gemma 2)");
         var q = ctx.Inputs[0]; var k = ctx.Inputs[1];
         int heads = ctx.GetInt("n_heads", 0), hd = ctx.GetInt("head_dim", 0);
         if (heads <= 0 || hd <= 0) throw new NotSupportedException("FusedAttentionGrad: n_heads and head_dim attributes are required");

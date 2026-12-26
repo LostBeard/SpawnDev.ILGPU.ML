@@ -3,6 +3,20 @@ using ILGPU.Runtime;
 
 namespace SpawnDev.ILGPU.ML.Kernels;
 
+/// <summary>How the numbers of a router become the choice of the experts and their weights.</summary>
+[Flags]
+public enum ExpertScoring
+{
+    /// <summary>The largest numbers are chosen, their weights are the softmax over the chosen ones (which is the softmax over all, brought back to a sum of one).</summary>
+    Softmax = 0,
+    /// <summary>The weights are not brought back to a sum of one: each expert's share among all.</summary>
+    ShareOfAll = 1,
+    /// <summary>Each expert's own sigmoid in the place of the softmax.</summary>
+    Sigmoid = 2,
+    /// <summary>A number of each expert is added to its probability for the choice, and not for the weight.</summary>
+    Biased = 4,
+}
+
 /// <summary>
 /// A mixture-of-experts router on the device: from the router's logits to the plan of the expert products (<see cref="FusedDequantMatMul.ExpertsGateUp"/> and
 /// <see cref="FusedDequantMatMul.ExpertsDown"/>), without the host. In a browser a question to the card costs about 3 ms however small it is, and one in every block is more than 100 ms a token.
@@ -13,12 +27,14 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// The step buffer (<see cref="StepInts"/>): word 0 = the first block with a missing expert, -1 (<see cref="NothingMissing"/>) when there is none. Then for every block and every token the
 /// chosen experts in rising order and, behind them, the bits of their weights. The host sets word 0 back before every start.
 /// </remarks>
-public sealed class ExpertRouter
+public sealed class ExpertRouter : IDisposable
 {
     /// <summary>The most experts of a block and the most of them a token uses.</summary>
     public const int MaxExperts = 512, MaxTopK = 16;
     /// <summary>Ints of an expert in the table of places: where its gate, up and down matrices begin.</summary>
     public const int PlacesOfExpert = 3;
+    /// <summary>The least the sum of the chosen sigmoids is taken for (the smallest normal half: llama.cpp's build_moe_ffn).</summary>
+    internal const float LeastSum = 6.103515625e-5f;
     /// <summary>Word 0 of the step while every expert was found: -1, the largest uint, so that Atomic.Min keeps the first block.</summary>
     public const uint NothingMissing = uint.MaxValue;
 
@@ -32,8 +48,9 @@ public sealed class ExpertRouter
 
     private readonly Accelerator _accelerator;
     private readonly int _threads;
-    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<uint, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>,
-        int, int, int, int, int, float>? _route;
+    private MemoryBuffer1D<float, Stride1D.Dense>? _neutral;          // nothing added, everything times one
+    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<uint, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>,
+        int, int, int, int, int, float, int>? _route;
 
     public ExpertRouter(Accelerator accelerator)
     {
@@ -45,17 +62,36 @@ public sealed class ExpertRouter
     public bool Supports(int experts, int topK) => _accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm) && experts <= MaxExperts && topK <= MaxTopK && topK <= experts;
 
     /// <summary>
-    /// <paramref name="logits"/> [tokens, experts] -> each token's <paramref name="topK"/> largest (equal ones: the lower index), the softmax over them times <paramref name="weightScale"/>, and the
+    /// <paramref name="logits"/> [tokens, experts] -> each token's <paramref name="topK"/> largest (equal ones: the lower index), their weights by <paramref name="scoring"/> times <paramref name="weightScale"/>, and the
     /// plan for tokens x topK pairs: first ExpertsDown's, behind it ExpertsGateUp's. A pair's row in act is token * topK + its place among the token's experts, in rising order.
     /// The plan of a block with a missing expert points at place 0 for it, inside the pool. A logit that is not a number stops the step too: its token's experts are written as -1.
     /// </summary>
     public void Route(ArrayView1D<float, Stride1D.Dense> logits, ArrayView1D<int, Stride1D.Dense> places, ArrayView1D<uint, Stride1D.Dense> step, ArrayView1D<int, Stride1D.Dense> plan,
-        int block, int tokens, int experts, int topK, float weightScale)
+        int block, int tokens, int experts, int topK, float weightScale, ExpertScoring scoring = ExpertScoring.Softmax, ArrayView1D<float, Stride1D.Dense>? ofExpert = null)
     {
         if (!Supports(experts, topK)) throw new NotSupportedException($"ExpertRouter: {topK} of {experts} experts on {_accelerator.AcceleratorType}");
-        _route ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<uint, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>,
-            int, int, int, int, int, float>(RouteImpl);
-        _route(new KernelConfig(tokens, _threads), logits, places, step, plan, _threads, block, tokens, experts, topK, weightScale);
+        if (ofExpert == null && _neutral == null) { var values = new float[2 * MaxExperts]; for (int e = 0; e < MaxExperts; e++) values[2 * e + 1] = 1f; _neutral = _accelerator.Allocate1D(values); }
+        _route ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<uint, Stride1D.Dense>, ArrayView1D<int, Stride1D.Dense>,
+            int, int, int, int, int, float, int>(RouteImpl);
+        _route(new KernelConfig(tokens, _threads), logits, ofExpert ?? _neutral!.View, places, step, plan, _threads, block, tokens, experts, topK, weightScale, (int)scoring);
+    }
+
+    public void Dispose() { _neutral?.Dispose(); _neutral = null; }
+
+    /// <summary>1 / (1 + exp(-x)).</summary>
+    internal static float SigmoidOf(float x) => x < -80f ? 0f : 1f / (1f + MathF.Exp(-x));
+
+    // An expert's share of the softmax over all of them, or its sigmoid: what a bias for the choice is added to.
+    private static float ProbabilityOf(ArrayView1D<float, Stride1D.Dense> logits, int row, int experts, int e, bool sigmoid)
+    {
+        float mine = logits[row + e], largest = mine, sum = 0f;
+        if (!sigmoid)
+        {
+            for (int i = 0; i < experts; i++) { float other = logits[row + i]; if (other > largest) largest = other; }
+            for (int i = 0; i < experts; i++) sum += MathF.Exp(logits[row + i] - largest);
+            sum = MathF.Exp(mine - largest) / sum;
+        }
+        return sigmoid ? SigmoidOf(mine) : sum;
     }
 
     // Floats as ints of the same order: -0 like 0, and what is not a number above everything. In integers, because a shader compiler may assume that a float is a number.
@@ -66,14 +102,19 @@ public sealed class ExpertRouter
     }
 
     // One group for a token. An expert's rank = how many come before it; the first topK ranks are taken by exactly one expert each.
-    private static void RouteImpl(ArrayView1D<float, Stride1D.Dense> logits, ArrayView1D<int, Stride1D.Dense> places, ArrayView1D<uint, Stride1D.Dense> step, ArrayView1D<int, Stride1D.Dense> plan,
-        int threads, int block, int tokens, int experts, int topK, float weightScale)
+    private static void RouteImpl(ArrayView1D<float, Stride1D.Dense> logits, ArrayView1D<float, Stride1D.Dense> ofExpert, ArrayView1D<int, Stride1D.Dense> places, ArrayView1D<uint, Stride1D.Dense> step, ArrayView1D<int, Stride1D.Dense> plan,
+        int threads, int block, int tokens, int experts, int topK, float weightScale, int scoring)
     {
         int token = Grid.IdxX, me = Group.IdxX, row = token * experts;
         var order = SharedMemory.Allocate<int>(MaxExperts);
         var chosen = SharedMemory.Allocate<int>(MaxTopK);
         var weight = SharedMemory.Allocate<float>(MaxTopK);
-        for (int e = me; e < experts; e += threads) order[e] = Order(logits[row + e]);
+        for (int e = me; e < experts; e += threads) 
+        {
+            int size = Order(logits[row + e]);
+            if ((scoring & (int)ExpertScoring.Biased) != 0 && size != int.MaxValue) size = Order(ProbabilityOf(logits, row, experts, e, (scoring & (int)ExpertScoring.Sigmoid) != 0) + ofExpert[2 * e]);
+            order[e] = size;
+        }
         Group.Barrier();
         for (int e = me; e < experts; e += threads)
         {
@@ -89,11 +130,19 @@ public sealed class ExpertRouter
         if (me == 0)
         {
             bool number = order[chosen[0]] != int.MaxValue;
-            // largest first, as the host sums them
+            bool ofAll = (scoring & (int)ExpertScoring.ShareOfAll) != 0, sigmoid = (scoring & (int)ExpertScoring.Sigmoid) != 0;
+            // largest first, as the host sums them; with a bias the first is not always the one with the largest logit
             float largest = logits[row + chosen[0]], sum = 0f;
-            for (int i = 0; i < topK; i++) { float w = MathF.Exp(logits[row + chosen[i]] - largest); weight[i] = w; sum += w; }
+            if ((scoring & (int)ExpertScoring.Biased) != 0)
+            {
+                for (int i = 1; i < topK; i++) { float other = logits[row + chosen[i]]; if (other > largest) largest = other; }
+                if (ofAll) for (int e = 0; e < experts; e++) { float other = logits[row + e]; if (other > largest) largest = other; }
+            }
+            for (int i = 0; i < topK; i++) { float x = logits[row + chosen[i]], w = sigmoid ? SigmoidOf(x) : MathF.Exp(x - largest); weight[i] = w; sum += w; }
+            if (ofAll) { sum = 0f; if (sigmoid) sum = 1f; else for (int e = 0; e < experts; e++) sum += MathF.Exp(logits[row + e] - largest); }
+            if (sigmoid && sum < LeastSum) sum = LeastSum;
             float inverse = 1f / sum;
-            for (int i = 0; i < topK; i++) weight[i] = weight[i] * inverse * weightScale;
+            for (int i = 0; i < topK; i++) weight[i] = weight[i] * inverse * ofExpert[2 * chosen[i] + 1] * weightScale;
             // by expert, so that a token's sum does not depend on the order of its logits
             for (int i = 1; i < topK; i++)
                 for (int j = i; j > 0; j--)

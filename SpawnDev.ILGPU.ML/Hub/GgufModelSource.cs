@@ -44,11 +44,23 @@ public static class GgufModelSource
     /// <summary>
     /// What a model needs, before it is downloaded: its header is read from the stored copy, or with ranged requests from the host (the header only: it holds the vocabulary, some MB). Any file of a split model stands for all of them.
     /// </summary>
+    /// <exception cref="NotSupportedException">The model is not built here: <see cref="GetSupportAsync"/> says so without an exception.</exception>
     public static async Task<ModelNeeds> GetNeedsAsync(this HubModelSource source, string repoId, string filePath, int contextTokens = 4096, CancellationToken cancellationToken = default)
+    {
+        var (model, bytes) = await source.GetHeaderAsync(repoId, filePath, cancellationToken).ConfigureAwait(false); return ModelNeeds.Of(model, bytes, contextTokens);
+    }
+
+    /// <summary>Whether a model runs here at all, and with which engine, before it is downloaded: from its header, like <see cref="GetNeedsAsync"/>.</summary>
+    public static async Task<GgufSupport> GetSupportAsync(this HubModelSource source, string repoId, string filePath, CancellationToken cancellationToken = default)
+    {
+        var (model, bytes) = await source.GetHeaderAsync(repoId, filePath, cancellationToken).ConfigureAwait(false); return GgufSupport.Of(model, bytes);
+    }
+
+    private static async Task<(GGUFModel Model, long Bytes)> GetHeaderAsync(this HubModelSource source, string repoId, string filePath, CancellationToken cancellationToken)
     {
         await using var file = await GGUFSplitStream.OpenAsync(filePath, async name => await source.Store.OpenReadAsync(source.CacheKey(repoId, name), cancellationToken).ConfigureAwait(false)
             ?? (Stream)await source.OpenForInspectionAsync(repoId, name, cancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
-        return ModelNeeds.Of(await GGUFParser.ParseHeaderAsync(file, cancellationToken).ConfigureAwait(false), file.Length, contextTokens);
+        return (await GGUFParser.ParseHeaderAsync(file, cancellationToken).ConfigureAwait(false), file.Length);
     }
 
     /// <summary>The bytes of a model that this browser stores, of all its files and also of a download that was not finished; Complete when nothing is missing.</summary>
@@ -60,18 +72,20 @@ public static class GgufModelSource
     }
 
     /// <summary>
-    /// <see cref="GetNeedsAsync"/> held against this browser and <paramref name="accelerator"/>: what is stored already, the room there is, and what speaks against it, in words, before anything is downloaded.
+    /// <see cref="GetNeedsAsync"/> and <see cref="GetSupportAsync"/> held against this browser and <paramref name="accelerator"/>: whether the model runs here at all, what is stored already, the room there is, and what speaks against it, in words, before anything is downloaded.
     /// Not covered: how much device memory is free. WebGPU does not say, and it is measured when the model is loaded (<see cref="DeviceRoom"/>). Only of an iPhone and an iPad it is known how much a page gets at most (<see cref="BrowserModelFit.TooLarge"/>).
     /// </summary>
     public static async Task<BrowserModelFit> GetFitAsync(this HubModelSource source, string repoId, string filePath, global::ILGPU.Runtime.Accelerator? accelerator = null, int contextTokens = 4096, CancellationToken cancellationToken = default)
     {
-        var needs = await source.GetNeedsAsync(repoId, filePath, contextTokens, cancellationToken).ConfigureAwait(false);
+        var (model, size) = await source.GetHeaderAsync(repoId, filePath, cancellationToken).ConfigureAwait(false); var support = GgufSupport.Of(model, size);
+        var needs = support.Runs ? ModelNeeds.Of(model, size, contextTokens) : ModelNeeds.OfSizes(model, size, contextTokens);
         if (!await source.Cache.IsAvailableAsync().ConfigureAwait(false))
-            return new BrowserModelFit(needs, 0, false, null, "This browser gives the page no storage, and a model has to be stored to run. Some browsers do that in a private window: try an ordinary one.");
+            return new BrowserModelFit(needs, 0, false, null, "This browser gives the page no storage, and a model has to be stored to run. Some browsers do that in a private window: try an ordinary one.") { Support = support };
         var (bytes, complete) = await source.GetStoredAsync(repoId, filePath, cancellationToken).ConfigureAwait(false);
         // The estimate comes after the look into the storage, on purpose: a Firefox that has stored nothing names exactly 10 GiB, the number Chrome always names, and would count as "does not say". Once the storage's folder was asked for,
         // 491,520 bytes are used there (measured in Firefox 157), and the number is a limit.
-        return BrowserModelFit.Of(needs, bytes, complete, await source.GetStorageEstimateAsync().ConfigureAwait(false), accelerator?.AcceleratorType, WebKitDevices.Here(accelerator?.MaxBufferLengthInBytes));
+        var fit = BrowserModelFit.Of(needs, bytes, complete, await source.GetStorageEstimateAsync().ConfigureAwait(false), accelerator?.AcceleratorType, WebKitDevices.Here(accelerator?.MaxBufferLengthInBytes)) with { Support = support };
+        return support.Runs ? fit : fit with { Problem = support.Text };
     }
 
     /// <summary>Removes a model from this browser's storage: all its files, and what an unfinished download left. Close the model first. Returns the bytes that were stored.</summary>

@@ -66,4 +66,38 @@ public abstract partial class MLTestBase
         finally { SpawnDev.ILGPU.ML.Kernels.NormalizationKernels.AddRmsShuffle = saved; }
         return string.Join("; ", notes);
     });
+
+    /// <summary>Rows that take their weights in turn from several rows of weights (a norm in groups with one weight as wide as the row, K2-Horizon): both forms of the norm against double precision, on every backend.</summary>
+    [TestMethod]
+    public async Task<string> RmsNorm_InGroups_TakesItsOwnWeights() => await RunTest(async accelerator =>
+    {
+        using var norm = new SpawnDev.ILGPU.ML.Kernels.NormalizationKernels(accelerator); const float eps = 1e-6f; double most = 0; var routes = new SortedSet<string>();
+        foreach (var (rows, C, sets) in new[] { (6, 640, 2), (3, 96, 3), (5, 128, 1) })
+        {
+            var rng = new Random(rows * 31 + C); float[] Values(int n) { var v = new float[n]; for (int i = 0; i < n; i++) v[i] = (float)(rng.NextDouble() * 4 - 2); return v; }
+            float[] a = Values(rows * C), b = Values(rows * C), w = Values(sets * C);
+            using var aBuf = accelerator.Allocate1D(a); using var bBuf = accelerator.Allocate1D(b); using var wBuf = accelerator.Allocate1D(w); using var sum = accelerator.Allocate1D<float>(rows * C); using var normed = accelerator.Allocate1D<float>(rows * C);
+            async Task Same(string what, Func<int, double> x)
+            {
+                await accelerator.SynchronizeAsync(); var got = await normed.CopyToHostAsync<float>(0, rows * C);
+                for (int r = 0; r < rows; r++)
+                {
+                    double all = 0; for (int i = 0; i < C; i++) all += x(r * C + i) * x(r * C + i); double inv = 1 / Math.Sqrt(all / C + eps);
+                    for (int i = 0; i < C; i++) { double want = x(r * C + i) * inv * w[r % sets * C + i], off = Math.Abs(got[r * C + i] - want); most = Math.Max(most, off); if (!(off <= 5e-6)) throw new Exception($"{what}, {rows} x {C}, {sets} rows of weights: [{r},{i}] is {got[r * C + i]:G6}, not {want:G6}"); }
+                }
+            }
+            norm.RMSNorm(aBuf.View, normed.View, wBuf.View, rows, C, eps, sets); await Same("the norm", i => a[i]); normed.MemSetToZero();
+            bool saved = SpawnDev.ILGPU.ML.Kernels.NormalizationKernels.AddRmsShuffle;
+            try
+            {
+                foreach (bool shuffle in new[] { false, true })
+                {
+                    SpawnDev.ILGPU.ML.Kernels.NormalizationKernels.AddRmsShuffle = shuffle; if (!norm.AddRMSNormFused(aBuf.View, bBuf.View, sum.View, normed.View, wBuf.View, rows, C, eps, sets)) break;
+                    routes.Add(norm.LastAddRmsKernel); await Same($"sum and norm ({norm.LastAddRmsKernel})", i => a[i] + b[i]); normed.MemSetToZero();
+                }
+            }
+            finally { SpawnDev.ILGPU.ML.Kernels.NormalizationKernels.AddRmsShuffle = saved; }
+        }
+        return $"largest deviation {most:E1}; sum and norm by {(routes.Count == 0 ? "two kernels" : string.Join(", ", routes))}";
+    });
 }
