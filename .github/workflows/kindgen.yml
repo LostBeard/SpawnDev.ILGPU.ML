@@ -1,0 +1,30 @@
+name: Values of llama.cpp for small models (temporary)
+on:
+  push:
+    branches: [tuvok/tfgen]
+jobs:
+  values:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: llama.cpp without its half-precision GELU table
+        run: |
+          pip install -q numpy
+          git clone -q --depth 1 --branch b13714 https://github.com/ggml-org/llama.cpp /tmp/lcpp
+          cd /tmp/lcpp
+          grep -n "define GGML_GELU_FP16" ggml/src/ggml-cpu/vec.h
+          sed -i '/#define GGML_GELU_FP16/d' ggml/src/ggml-cpu/vec.h
+          ! grep -n "define GGML_GELU_FP16" -r ggml/src/ggml-cpu
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DBUILD_SHARED_LIBS=OFF -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF > /tmp/cmake.txt 2>&1 || (tail -30 /tmp/cmake.txt; exit 1)
+          cmake --build build --target llama-server -j 4 > /tmp/build.txt 2>&1 || (tail -40 /tmp/build.txt; exit 1)
+      - name: The Gemma kinds
+        run: |
+          python tools/gguf-kinds/make_kind_models.py --server /tmp/lcpp/build/bin/llama-server --out /tmp/gemma.json --only "gemma3n" --keep /tmp/k || true; tail -n 6 /tmp/k/*.log | cut -c1-300
+      - uses: actions/upload-artifact@v4
+        with:
+          name: values
+          path: /tmp/gemma.json
