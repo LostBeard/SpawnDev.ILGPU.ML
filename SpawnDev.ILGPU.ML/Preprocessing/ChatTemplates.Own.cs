@@ -5,7 +5,7 @@ namespace SpawnDev.ILGPU.ML.Preprocessing;
 
 public static partial class ChatTemplates
 {
-    private sealed class Own(JinjaTemplate? template, string? fault) { public JinjaTemplate? Template => template; public string? Fault => fault; }
+    private sealed class Own(JinjaTemplate? template, string? fault) { public JinjaTemplate? Template => template; public string? Fault => fault; public int? End; }
     private static readonly ConditionalWeakTable<GGUF.GGUFModel, Own> _own = new();
 
     /// <summary>The file's template, read once for a model; null when there is none or this engine does not read it (<paramref name="fault"/>).</summary>
@@ -34,7 +34,7 @@ public static partial class ChatTemplates
     /// <summary>
     /// The text of the prompt. Not every template takes every conversation: some refuse a system message or leave it out, some want user and assistant in turn, some read a message as a list of parts, some know no tools. The conversation is
     /// written for them then: the system text in front of the first user message, neighbours of one role as one message, texts as parts, tools as a system text and their results as user messages. An earlier answer is taken apart
-    /// into what templates ask for: its reasoning (up to <c>&lt;/think&gt;</c>), its text and its tool calls.
+    /// into what templates ask for: its reasoning, its text and its tool calls, in whatever form it has them (<see cref="ChatReplyReader"/>).
     /// </summary>
     internal static JinjaText RenderOwn(GGUF.GGUFModel model, SentencePieceTokenizer tok, IReadOnlyList<(string Role, string Content)> messages, bool thinking, IReadOnlyList<string>? toolsJson, DateTime? now = null, IReadOnlyList<int>? pictures = null)
     {
@@ -66,11 +66,8 @@ public static partial class ChatTemplates
                 var (role, content) = form[i]; var m = new JinjaMap(); m["role"] = JinjaText.Of(role, !role.All(c => char.IsAsciiLetter(c) || c == '_')); int before = shown?[i] ?? 0; List<ParsedToolCall>? made = null;
                 if (role == "assistant")
                 {
-                    string? thought = null; if (thoughts != null && content.IndexOf("</think>", StringComparison.Ordinal) is >= 0 and int end)
-                    {
-                        thought = content[..end].Trim(); content = content[(end + "</think>".Length)..].TrimStart('\n', '\r'); if (thought.StartsWith("<think>", StringComparison.Ordinal)) thought = thought["<think>".Length..].TrimStart();
-                    }
-                    if (takesCalls) made = TakeCalls(ref content, toolsJson); if (joined && made != null && thought != null && content.Length > 0) { thought = $"{thought}\n\n{content}"; content = ""; }
+                    (string? thought, content, made) = ChatReplyReader.TakeApart(content, thoughts != null, takesCalls, toolsJson);
+                    if (joined && made != null && thought != null && content.Length > 0) { thought = $"{thought}\n\n{content}"; content = ""; }
                     if (thought != null || empty) m[thoughts ?? "thinking"] = JinjaText.Of(thought ?? "", true);
                 }
                 object? what = JinjaText.Of(content, true);
@@ -108,21 +105,6 @@ public static partial class ChatTemplates
     {
         if (tool is JinjaMap m && m.TryGet("function", out var inner) && inner is JinjaMap f) m = f; else if (tool is JinjaMap own) m = own; else return "";
         return m.TryGet("name", out var name) && name is JinjaText t ? t.Value : "";
-    }
-
-    // the calls of an earlier answer, taken out of its text; null when it has none, or one that cannot be read (the text stays as it is then)
-    private static List<ParsedToolCall>? TakeCalls(ref string said, IReadOnlyList<string>? toolsJson)
-    {
-        var calls = new List<ParsedToolCall>(); var rest = new System.Text.StringBuilder(); int at = 0;
-        while (true)
-        {
-            int json = said.IndexOf("<tool_call>", at, StringComparison.Ordinal), gemma = said.IndexOf("<|tool_call>", at, StringComparison.Ordinal), start = json < 0 ? gemma : gemma < 0 ? json : Math.Min(json, gemma); if (start < 0) break;
-            string close = start == json ? "</tool_call>" : "<tool_call|>"; int to = said.IndexOf(close, start, StringComparison.Ordinal); if (to < 0) return null; to += close.Length;
-            var found = ParseToolCalls(said[start..to], toolsJson); if (found.Count == 0) return null; foreach (var call in found) if (!IsObject(call.ArgumentsJson)) return null;
-            calls.AddRange(found); rest.Append(said, at, start - at); at = to;
-        }
-        if (calls.Count == 0) return null; said = rest.Append(said, at, said.Length - at).ToString().Trim(); return calls;
-        static bool IsObject(string json) { try { using var d = JsonDocument.Parse(json); return d.RootElement.ValueKind == JsonValueKind.Object; } catch (JsonException) { return false; } }
     }
 
     // for a template without tools: they stand in the system text, as ChatML has them
@@ -165,22 +147,41 @@ public static partial class ChatTemplates
         for (int i = 0; i < s.Length;)
         {
             if (tok.SpecialAt(s, i, control: true) is not { } piece || text.Given is { } given && given.IndexOf('1', i, piece.Text.Length) >= 0) { if (text.Given == null || tok.SpecialAt(s, i, control: false) is not { } own) { i++; continue; } piece = own; }
-            if (i > plain) ids.AddRange(tok.Encode(s[plain..i])); ids.Add(piece.Id); i += piece.Text.Length;
+            if (i > plain) ids.AddRange(tok.Encode(s[plain..i], ids.Count > 0)); ids.Add(piece.Id); i += piece.Text.Length;
             if (eats && piece.Text is not ("<unk>" or "<s>" or "<|endoftext|>")) while (i < s.Length && JinjaText.Blank(s[i])) i++;
             plain = i;
         }
-        if (plain < s.Length) ids.AddRange(tok.Encode(s[plain..])); return ids;
+        if (plain < s.Length) ids.AddRange(tok.Encode(s[plain..], ids.Count > 0)); return ids;
     }
 
     // names of tokens that end an answer, as llama.cpp knows them
     private static readonly string[] Ends = { "<|eot_id|>", "<|eot|>", "<|im_end|>", "<|end|>", "<|return|>", "<|call|>", "<|flush|>", "<|calls|>", "<end_of_turn>", "<|endoftext|>", "</s>", "<|eom_id|>", "<EOT>", "_<EOT>", "[EOT]", "[EOS]", "<|end_of_text|>", "<end_of_utterance>", "<eos>", "<turn|>", "<|tool_response>", "<\uFF5Cend\u2581of\u2581sentence\uFF5C>", "[e~[", "<|ifm|im_end|>" };
-    /// <summary>The tokens that end an answer: the file's own, and those of the names above. (gpt-oss ends a part of an answer with <c>&lt;|end|&gt;</c>, not the answer.)</summary>
+    /// <summary>
+    /// The control token that the file's template writes behind what the assistant said, or -1: whatever its name is, the model has learned to end with it (ERNIE's <c>&lt;|end_of_sentence|&gt;</c>, GLM-4's <c>&lt;|user|&gt;</c>, which begins the
+    /// next turn). Not for templates that make an answer of several messages, where it ends only one of them.
+    /// </summary>
+    internal static int EndByTemplate(GGUF.GGUFModel model, SentencePieceTokenizer tok)
+    {
+        if (OwnTemplate(model, out _) == null || !_own.TryGetValue(model, out var own)) return -1; if (own.End is { } known) return known;
+        const string Said = "Spoken."; string source = model.GetMetadataString("tokenizer.chat_template")!; int end = -1;
+        if (!source.Contains("<|message|>", StringComparison.Ordinal) && !source.Contains("<|content_", StringComparison.Ordinal))
+            try
+            {
+                string text = RenderOwn(model, tok, new[] { ("user", "Question?"), ("assistant", Said), ("user", "Another?") }, false, null).Value; int at = text.IndexOf(Said, StringComparison.Ordinal);
+                if (at >= 0) { at += Said.Length; while (at < text.Length && JinjaText.Blank(text[at])) at++; if (at < text.Length && tok.SpecialAt(text, at, control: true) is { } piece) end = piece.Id; }
+            }
+            catch (NotSupportedException) { }
+        own.End = end; return end;
+    }
+
+    /// <summary>The tokens that end an answer: the file's own, those of the names above, and the one its template ends an answer with. (gpt-oss ends a part of an answer with <c>&lt;|end|&gt;</c>, not the answer.)</summary>
     internal static int[] EndsOfAnswer(GGUF.GGUFModel model, SentencePieceTokenizer tok)
     {
         var ids = new List<int>(); void Add(int id) { if (id >= 0 && id < tok.VocabSize && !ids.Contains(id)) ids.Add(id); }
         Add(tok.EosId); foreach (string key in new[] { "eot", "eom" }) Add((int)model.GetMetadataInt($"tokenizer.ggml.{key}_token_id", -1));
         bool parts = tok.TryGetId("<|return|>", out _) && tok.TryGetId("<|call|>", out _) || tok.TryGetId("<|calls|>", out _) && tok.TryGetId("<|flush|>", out _);
         foreach (string end in Ends) if (!(parts && end == "<|end|>") && tok.TryGetId(end, out int id)) Add(id);
+        Add(EndByTemplate(model, tok));
         return ids.ToArray();
     }
 

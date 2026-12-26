@@ -203,7 +203,7 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
     /// Generate a response to a multi-turn <paramref name="messages"/> conversation (each entry is a
     /// <c>(Role, Content)</c> pair; Role is conventionally "system" / "user" / "assistant"). The model's own
     /// chat template is applied automatically and the assistant turn is generated. <paramref name="onToken"/>
-    /// streams <c>(tokenCount, textSoFar)</c> after each emitted token. Returns the decoded assistant text.
+    /// streams <c>(tokenCount, textSoFar)</c> after each emitted token. Returns the text as the model wrote it, with the marks of its form around reasoning and tool calls; <see cref="ReplyAsync"/> gives them apart.
     /// </summary>
     /// <param name="pictures">For each message the pictures that stand before its text, or null for none (user messages, a model with <see cref="Vision"/>). Every call takes the whole conversation's.</param>
     public async Task<string> GenerateAsync(IReadOnlyList<(string Role, string Content)> messages,
@@ -214,6 +214,27 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
         if (shown is { Length: > 0 } && Vision == null) throw new InvalidOperationException("the pipeline was created without a vision tower (mmproj)");
         var (promptIds, stopIds) = ChatTemplates.BuildChatPrompt(_model, _tokenizer, messages, thinking, pictures: pictures?.Select(p => p?.Count ?? 0).ToArray());
         return await GenerateFromIdsAsync(promptIds, stopIds, config, onToken, ct, shown).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Generate a response to a conversation and give it in its parts: what the model thought, what it says, and the tools it calls, whatever form this model has for them (<see cref="ChatReplyReader"/>). In the next turn's
+    /// <paramref name="messages"/> the assistant's message is <see cref="ChatReply.Text"/>, and what a tool returned is a message of the role "tool" behind it, one for each call.
+    /// </summary>
+    /// <param name="toolsJson">The tools the model may call, each as the JSON of its function definition; null for none.</param>
+    /// <param name="onPiece">Gets more of the reasoning and more of the answer as they are written.</param>
+    /// <param name="pictures">As for <see cref="GenerateAsync(IReadOnlyList{ValueTuple{string, string}}, GenerationConfig?, bool, Func{int, string, Task}?, CancellationToken, IReadOnlyList{IReadOnlyList{EncodedPicture}?}?)"/>.</param>
+    public async Task<ChatReply> ReplyAsync(IReadOnlyList<(string Role, string Content)> messages, GenerationConfig? config = null, bool thinking = true, IReadOnlyList<string>? toolsJson = null,
+        Func<ChatReplyReader.Piece, Task>? onPiece = null, CancellationToken ct = default, IReadOnlyList<IReadOnlyList<EncodedPicture>?>? pictures = null)
+    {
+        var shown = pictures?.Where(p => p != null).SelectMany(p => p!).ToArray();
+        if (shown is { Length: > 0 } && Vision == null) throw new InvalidOperationException("the pipeline was created without a vision tower (mmproj)");
+        var (promptIds, stopIds) = ChatTemplates.BuildChatPrompt(_model, _tokenizer, messages, thinking, toolsJson, pictures?.Select(p => p?.Count ?? 0).ToArray());
+        var reader = ChatTemplates.ReaderFor(_model, _tokenizer, promptIds, toolsJson); int read = 0;
+        Task Give(ChatReplyReader.Piece piece) => onPiece != null && (piece.Reasoning.Length > 0 || piece.Answer.Length > 0 || piece.TakeBack) ? onPiece(piece) : Task.CompletedTask;
+        string all = await GenerateFromIdsAsync(promptIds, stopIds, config, onPiece == null ? null : (_, text) => { var piece = reader.Push(text[read..]); read = text.Length; return Give(piece); }, ct, shown).ConfigureAwait(false);
+        var rest = reader.Push(all[read..]); await Give(rest).ConfigureAwait(false);
+        var (reply, last) = reader.Finish(); await Give(last).ConfigureAwait(false);
+        return reply;
     }
 
     /// <summary>

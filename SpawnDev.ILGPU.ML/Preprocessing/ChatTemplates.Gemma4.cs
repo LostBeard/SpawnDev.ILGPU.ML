@@ -177,7 +177,7 @@ public static partial class ChatTemplates
         public void Text(string s) => _text.Append(s);
         public void Mark(string token) { Flush(); EmitMarker(_ids, tok, token); }
         public int[] Finish() { Flush(); return _ids.ToArray(); }
-        private void Flush() { if (_text.Length > 0) { _ids.AddRange(tok.Encode(_text.ToString())); _text.Clear(); } }
+        private void Flush() { if (_text.Length > 0) { _ids.AddRange(tok.Encode(_text.ToString(), _ids.Count > 0)); _text.Clear(); } }
         private void Quoted(string s) { Mark(Gemma4Quote); Text(s); Mark(Gemma4Quote); }
 
         public void Call(string name, JsonElement arguments) { Mark("<|tool_call>"); Text("call:" + name); Map(arguments, quoteKeys: false); Mark("<tool_call|>"); }

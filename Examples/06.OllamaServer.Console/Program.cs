@@ -226,11 +226,18 @@ if (args.Length >= 1 && args[0] == "--chat")
     // Timing for an Ollama --verbose-style A/B: TTFT ≈ prefill (prompt eval), then steady decode rate (eval).
     var genSw = System.Diagnostics.Stopwatch.StartNew();
     double ttftMs = -1;
+    var reader = ChatTemplates.ReaderFor(gm, tok, promptIds);
+    void Show(ChatReplyReader.Piece piece)          // what the model thinks in gray, its answer as usual
+    {
+        if (piece.Reasoning.Length > 0) { Console.ForegroundColor = ConsoleColor.DarkGray; Console.Write(piece.Reasoning); Console.ResetColor(); }
+        Console.Write(piece.Answer);
+    }
     var res = await gen.GenerateAsync(promptIds,
         config: new GenerationConfig { MaxNewTokens = 256 },
         stopTokenIds: stopIds,
-        onDelta: d => { if (ttftMs < 0) ttftMs = genSw.Elapsed.TotalMilliseconds; Console.Write(d); return Task.CompletedTask; });
+        onDelta: d => { if (ttftMs < 0) ttftMs = genSw.Elapsed.TotalMilliseconds; Show(reader.Push(d)); return Task.CompletedTask; });
     genSw.Stop();
+    Show(reader.Finish().Last);
     double totalMs = genSw.Elapsed.TotalMilliseconds;
     int genTok = res.GeneratedTokens;
     double decodeMs = totalMs - (ttftMs < 0 ? totalMs : ttftMs);
