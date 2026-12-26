@@ -187,8 +187,8 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         {
             if (Attr(nodes[b], "n_expert") != experts) throw new NotSupportedException($"MoE block {b} has {Attr(nodes[b], "n_expert")} experts, block 0 has {experts}");
             store._atOnce = Math.Max(store._atOnce, Attr(nodes[b], "n_expert_used"));
-            foreach (int input in ExpertInputs)
-                if (quantized.ContainsKey(nodes[b].Inputs[input])) store.AddTensor(nodes[b].Inputs[input], b, SizeOf(tensors[nodes[b].Inputs[input]]) / experts);
+            foreach (string name in TensorsOf(nodes[b].Inputs))
+                if (quantized.ContainsKey(name)) store.AddTensor(name, b, SizeOf(tensors[name]) / experts);
         }
         if (store._parts.Count == 0) return null;
         store.StaysInFile = ChooseFile(model, store._host.Sum(h => h.ExpertBytes * experts));
@@ -197,6 +197,8 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
 
     /// <summary>The MoE node inputs that hold one matrix an expert: gate, up and down.</summary>
     public static readonly int[] ExpertInputs = { 3, 5, 7 };
+    /// <summary>The tensors with a MoE node's experts, each once. A file may have an expert's gate and up matrix behind one another in one tensor (<c>ffn_gate_up_exps</c>); the node then names it for both.</summary>
+    internal static IEnumerable<string> TensorsOf(IReadOnlyList<string> inputs) => ExpertInputs.Select(i => inputs[i]).Distinct();
     private int _atOnce = 1;   // experts one token needs
 
     /// <summary>What <see cref="OpenFor"/> leaves free when it chooses the pool's size (<see cref="ReserveBytes"/>).</summary>
@@ -815,6 +817,9 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
 
     /// <summary>All slots of the part this tensor's block uses: what a kernel binds that reads several experts, each at its <see cref="OffsetOf"/>.</summary>
     public ArrayView1D<byte, Stride1D.Dense> PoolOf(string tensorName) => (_pool ?? throw new InvalidOperationException("the store is not open"))[_partOf[_parts[tensorName].Block]].View;
+
+    /// <summary>Bytes of one expert in this tensor.</summary>
+    internal long BytesOf(string tensorName) => _parts[tensorName].Bytes;
 
     /// <summary>Where <see cref="View"/> begins in <see cref="PoolOf"/>, a multiple of 256; throws when the expert is not on the device.</summary>
     public long OffsetOf(string tensorName, int expert)

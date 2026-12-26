@@ -182,7 +182,7 @@ One API loads a model from any ecosystem. Every loader produces the same `ModelG
 |--------|-----------|-------|
 | **ONNX** (`.onnx`) | PyTorch, ONNX Model Zoo | Streaming parser, external data, 200+ operators |
 | **TFLite** (`.tflite`) | TensorFlow, MediaPipe | All built-in operators with a kernel in TensorFlow Lite but a few, quantized and sparse models, recurrent state, control flow ([details](Docs/tflite.md)) |
-| **GGUF** (`.gguf`) | llama.cpp, Ollama | Architecture-aware graph builder; fused GPU dequantizing matmul for Q4_0, Q4_1, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL and MXFP4, plus F16, BF16 and F32 weights. Other quantization types (for example Q2_K or Q3_K) are refused with a clear error rather than decoded on the CPU: re-quantize the model |
+| **GGUF** (`.gguf`) | llama.cpp, Ollama | Architecture-aware graph builder; fused GPU dequantizing matmul for every weight type llama.cpp writes (Q2_K to Q8_0, IQ1 to IQ4, ternary, MXFP4, NVFP4, 8-bit floats), plus F16, BF16 and F32 weights. A type that is newer than this version is refused with a clear error |
 | **SafeTensors** (`.safetensors`) | Hugging Face | Config-driven builders; also the weight format of the generative models in this repo |
 | **TensorFlow** (SavedModel folders, frozen `.pb`) | TensorFlow, Keras | SavedModels with their weights and frozen graphs of TensorFlow 1 and 2, functions, branches, loops and the recurrent layers of Keras included ([details](Docs/tensorflow.md)) |
 | **PyTorch** (`.pt`, `.pth`) | PyTorch | Checkpoint weight extraction |

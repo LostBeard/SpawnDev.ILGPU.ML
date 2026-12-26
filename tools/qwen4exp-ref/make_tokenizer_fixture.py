@@ -3,7 +3,7 @@ the real Qwen4 vocabulary, and the ids llama.cpp's own /tokenize gives for every
 the test read the same bytes, so a vocabulary cut cannot hide a wrong split.
 
   python make_tokenizer_fixture.py --gguf <Qwen4...-00001-of-00002.gguf> --server <llama-server.exe> --out <dir>
-      [--merges 6000 | 0 = the full vocabulary]  [--pre qwen4,qwen35,...]  [--texts file.json]  [--port 8077]
+      [--merges 6000 | 0 = the vocabulary as it is, for example that of an earlier bpe-pre.gguf]  [--pre qwen4,qwen35,...]  [--texts file.json]  [--port 8077]
 Writes <out>/bpe-pre.gguf (pre = the first of --pre) and <out>/bpe-pre.expected.json {texts, ids: {pre: [[id..]..]}}.
 """
 import argparse, json, os, subprocess, tempfile, time, urllib.request
@@ -24,12 +24,18 @@ TEXTS = [
  "assistant\nThe quick brown fox jumps over the lazy dog. 42", "user\nWhat is the capital of France?",
  # joiners inside words (Persian, Devanagari) and a contraction with the long s, which K2-Horizon keeps together
  "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645 \u0646\u0645\u06cc\u200c\u062f\u0627\u0646\u0645", "\u0915\u094d\u200d\u0937\na\u200cb\nx\u200d y\na\u0301b", "it'\u017f it'\u017fx",
+ # numbers in groups, words over spaces, white space in steps, a lone \\r, the scripts and ranges that single tokenizers name
+ "1 12 123 1234 12345 1234567 v1234567x 12345_6 \u0661\u0662\u0663\u0664\u0665 1234\u00bd", "a b c  d e\u0301 f g\u4e16 h", "x" + " " * 9 + "y" + " " * 21 + "z" + " " * 40, "one\rtwo\r\rthree\r\n\rfour\n\r\nfive", "a.b,c!d?e(f)g|h\u2026i\u3002j\uff0ck\u3001l\u0964m\u06d4n\u060co",
+ "\u3105\u3106 \u4e16\u3105\u754c \uff01\uff01\u201c\u4e16\u201d \uac00\ub098\u3131\u3132", "\u3400\u4e00\u9fa6\u9fff\uf900 \U00020000\u4e16\U00020001 \u9fa5\u9fa6x", "\u0e44\u0e17\u0e22\u0e01 \u0ea5\u0eb2\u0ea7\u0e81 \u1781\u17d2\u1798\u17c2\u179a \u1019\u103c\u1014\u103a\u1019\u102c",
+ "<sentinel:12> IMGIMGABZ IMGIMGABCDEZ", "\U0001d400\U0001d41a \U00010400\U00010428 \u01bb\u01bc \u2102x \u0131\u0130", "T\u00fcrkiye'nin 'll 'LL it's Ankara'da", "/ // /\n/ -/\r\n;/ ::\n\n", "a_b __c 1_2 _ '_",
+ # long white space at the end and inside, sentences that end without a space, letters with and without two cases above U+FFFF
+ "x" + " " * 3, "x" + " " * 5, "x" + " " * 7, "x" + " " * 300 + "y" + " " * 600, "\u4f60\u597d\u3002\u4e16\u754c\u3002 \u4f60\u3002\u597d", "a\U00010400\U00010428b c\U0001d400\U0001d41bd \U00010400 \U0001d41b", "\U0001e900\U0001e922x \U00010570y",
 ]
 
 ap = argparse.ArgumentParser()
 ap.add_argument('--gguf', required=True); ap.add_argument('--server', required=True); ap.add_argument('--out', required=True)
 ap.add_argument('--merges', type=int, default=6000); ap.add_argument('--port', type=int, default=8077); ap.add_argument('--texts'); ap.add_argument('--name', default='bpe-pre')
-ap.add_argument('--pre', default='qwen4,qwen35,qwen2,llama-bpe,gpt-2,smollm,gpt-4o,tekken,default,deepseek-v3,deepseek-coder,falcon,k2-horizon')
+ap.add_argument('--pre', default='qwen4,qwen35,qwen2,llama-bpe,gpt-2,smollm,gpt-4o,tekken,default,deepseek-v3,deepseek-coder,falcon,k2-horizon,tekken-num3,inkling2,seed-coder,spark2_5,flint,minicpm5,youtu,kimi-k2,deepseek-llm,bailingmoe,exaone-moe,afmoe,tiny_aya,laguna,raon,bilge,ufakzeka,poro-chat,viking,jais-2,chameleon,superbpe,zonos3')
 a = ap.parse_args()
 texts = json.load(open(a.texts, encoding='utf-8')) if a.texts else TEXTS
 r = gguf.GGUFReader(a.gguf)
@@ -47,7 +53,9 @@ if a.merges:
     tokens, types = [tokens[i] for i in order], [types[i] for i in order]
 # The first merges of the vocabulary reach over no mark, joiner or long s, so a split that is wrong there would change nothing: a few merges that do ("a" + a mark or a joiner, that + "b", the long s + "x").
 B = {b: chr(b) for b in [*range(33, 127), *range(161, 173), *range(174, 256)]}; B.update({b: chr(256 + n) for n, b in enumerate(b for b in range(256) if b not in B)})      # GPT-2's letter for each byte
-for text in ('a\u200cb', 'x\u200d', 'a\u0301b', 'e\u0301', '\u017fx'):
+# The same for numbers, words over spaces, white space and the neighbours of scripts.
+for text in ('a\u200cb', 'x\u200d', 'a\u0301b', 'e\u0301', '\u017fx', '1234567', '12345_6', 'a b c', ' h', '\u4e16\u3105\u754c', '\uff01\u201c\u4e16', '\uac00\u3131', '\u9fa5\u9fa6x', '\U00020000\u4e16', '\u0e44\u0e17 \u0ea5', '\r\n\rf', '\n\nfi', '    ', 'c!d?', 'k\u3001l', '\u0964m', "'nin", '/\n/', '-/\r\n',
+             '\U0001d400\U0001d41a', '\u01bb\u01bc', '\u2102x', '<sent', 'AB', 'Z I', '.b,c'):
     word = ''.join(B[b] for b in text.encode('utf-8'))
     for start in range(len(word)):                             # every part from every two halves: the merges that are there already may join the bytes in any order
         for end in range(start + 2, len(word) + 1):

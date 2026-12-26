@@ -21,6 +21,7 @@ namespace SpawnDev.ILGPU.ML.Operators;
 ///   4 ffn_gate_exps.bias [n_ff, n_expert]           fp32
 ///   5 ffn_up_exps   [n_embd, n_ff, n_expert]        fp32 or quantized
 ///   6 ffn_up_exps.bias [n_ff, n_expert]             fp32
+///     (3 and 5 may name one tensor [n_embd, 2 * n_ff, n_expert] that holds an expert's gate and up matrix behind one another: ffn_gate_up_exps)
 ///   7 ffn_down_exps [n_ff, n_embd, n_expert]        fp32 or quantized
 ///   8 ffn_down_exps.bias [n_embd, n_expert]         fp32
 ///   9 what the router reads [T, n_embd]              fp32 (Gemma 4; none: x)
@@ -357,7 +358,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         {
             if (first[e + 1] == first[e]) continue;
             for (int i = 0; i < 3; i++)
-                pos[i] = checked((int)((store != null ? store.OffsetOf(ctx.InputNames[ExpertStore.ExpertInputs[i]], e) : e * step[i]) / FusedDequantMatMul.ExpertUnit));
+                pos[i] = checked((int)(PlaceOf(ctx, store, i, e, step[i]) / FusedDequantMatMul.ExpertUnit));
             for (int row = first[e]; row < first[e + 1]; row += tileRows, tiles++)
             {
                 var tile = _planHost.AsSpan((at + tiles) * FusedDequantMatMul.ExpertTileInts, FusedDequantMatMul.ExpertTileInts);
@@ -366,6 +367,16 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
             }
         }
         return tiles;
+    }
+
+    /// <summary>One tensor holds the gate and the up matrix of every expert, behind one another.</summary>
+    private static bool Joined(OnnxOpContext ctx) => ctx.InputNames[3] == ctx.InputNames[5];
+
+    /// <summary>Where matrix <paramref name="i"/> (0 gate, 1 up, 2 down; <paramref name="size"/> bytes) of an expert begins in <see cref="ExpertBytes"/>.</summary>
+    private static long PlaceOf(OnnxOpContext ctx, ExpertStore? store, int i, int expert, long size)
+    {
+        bool joined = i < 2 && Joined(ctx);
+        return (store != null ? store.OffsetOf(ctx.InputNames[ExpertStore.ExpertInputs[i]], expert) : expert * (joined ? 2 * size : size)) + (joined && i == 1 ? size : 0);
     }
 
     /// <summary>The store that holds this node's experts and the node's block in it; null (block -1) when they are all on the device.</summary>
@@ -446,18 +457,18 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         GrowPlan(ints);
         foreach (int i in byExpert)
         {
-            long At(int input, long step) => (store != null ? store.OffsetOf(ctx.InputNames[input], sel[i]) : sel[i] * step) / FusedDequantMatMul.ExpertUnit;
+            long At(int matrix, long size) => PlaceOf(ctx, store, matrix, sel[i], size) / FusedDequantMatMul.ExpertUnit;
             bool waits = beside && missed[expertOf[i]];
             int row = waits ? nextLate++ : nextHere++, own = waits ? lateAt + row - here : hereAt + row, count = waits ? late : here;
-            _planHost[own] = checked((int)At(3, gateStep)); _planHost[own + count] = checked((int)At(5, gateStep)); _planHost[own + 2 * count] = i / E;
-            _planHost[i] = checked((int)At(7, downStep)); _planHost[pairs + i] = BitConverter.SingleToInt32Bits(w[i] * d.WScale); _planHost[2 * pairs + i] = row;
+            _planHost[own] = checked((int)At(0, gateStep)); _planHost[own + count] = checked((int)At(1, gateStep)); _planHost[own + 2 * count] = i / E;
+            _planHost[i] = checked((int)At(2, downStep)); _planHost[pairs + i] = BitConverter.SingleToInt32Bits(w[i] * d.WScale); _planHost[2 * pairs + i] = row;
         }
         _plan!.View.SubView(0, ints).BaseView.CopyFromCPUUnsafeAsync(ref _planHost[0], ints);
 
         var act = ctx.Pool.Rent(new[] { pairs, nFf }, "_moe_act");
         try
         {
-            if (here > 0) reg.FusedDequant.ExpertsGateUp(x, gate, store != null ? null : up, _plan.View.SubView(hereAt, GateUpInts * here), act.Data, here, nEmbd, nFf, type, d.PlainSilu, d.Alpha, d.Limit, d.Gelu);
+            if (here > 0) reg.FusedDequant.ExpertsGateUp(x, gate, up, _plan.View.SubView(hereAt, GateUpInts * here), act.Data, here, nEmbd, nFf, type, d.PlainSilu, d.Alpha, d.Limit, d.Gelu);
             if (beside)
             {
                 store!.JoinFirstPart();
@@ -472,8 +483,8 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         return true;
     }
 
-    /// <summary>The experts of a step that runs as pairs of a token and an expert: the views the kernels bind (the store's pool three times, or three resident tensors) and their types.</summary>
-    private readonly record struct PairTensors(ExpertStore? Store, int Block, GGMLType GateUp, GGMLType DownType, ArrayView1D<byte, Stride1D.Dense> Gate, ArrayView1D<byte, Stride1D.Dense> Up,
+    /// <summary>The experts of a step that runs as pairs of a token and an expert: the views the kernels bind (the store's pool, or resident tensors) and their types. Without <paramref name="Up"/> the up matrices lie in <paramref name="Gate"/> too.</summary>
+    private readonly record struct PairTensors(ExpertStore? Store, int Block, GGMLType GateUp, GGMLType DownType, ArrayView1D<byte, Stride1D.Dense> Gate, ArrayView1D<byte, Stride1D.Dense>? Up,
         ArrayView1D<byte, Stride1D.Dense> Down);
 
     /// <summary>False when this node's experts cannot run as pairs: biases, a type <see cref="FusedDequantMatMul.SupportsExperts"/> does not take, only some of the three in the store, or a view that
@@ -485,17 +496,17 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         if (!ExpertType(ctx, 3, out var type) || !ExpertType(ctx, 5, out var upType) || !ExpertType(ctx, 7, out var downType) || upType != type
             || !reg.FusedDequant.SupportsExperts(type, downType, d.NEmbd, d.NFf) || !Aligned16(ctx.Inputs[0].Data)) return false;
         var store = StoreOf(ctx, out int block);
-        ArrayView1D<byte, Stride1D.Dense> gate, up, down;
+        ArrayView1D<byte, Stride1D.Dense> gate, down; ArrayView1D<byte, Stride1D.Dense>? up = null;
         if (store != null)
         {
             foreach (int input in ExpertStore.ExpertInputs) if (!store.Contains(ctx.InputNames[input])) return false;      // one of the three resident: general path
-            gate = up = down = store.PoolOf(ctx.InputNames[3]);
+            gate = down = store.PoolOf(ctx.InputNames[3]);
         }
         else
         {
-            gate = ctx.QuantizedWeights![ctx.InputNames[3]]; up = ctx.QuantizedWeights[ctx.InputNames[5]]; down = ctx.QuantizedWeights[ctx.InputNames[7]];
+            gate = ctx.QuantizedWeights![ctx.InputNames[3]]; if (!Joined(ctx)) up = ctx.QuantizedWeights[ctx.InputNames[5]]; down = ctx.QuantizedWeights[ctx.InputNames[7]];
             long elements = (long)d.NEmbd * d.NFf;
-            if (GGMLTypes.TypeSize(type, elements) % FusedDequantMatMul.ExpertUnit != 0 || GGMLTypes.TypeSize(downType, elements) % FusedDequantMatMul.ExpertUnit != 0 || !Aligned16(up) || !Aligned16(down)) return false;
+            if (GGMLTypes.TypeSize(type, elements) % FusedDequantMatMul.ExpertUnit != 0 || GGMLTypes.TypeSize(downType, elements) % FusedDequantMatMul.ExpertUnit != 0 || (up is { } apart && !Aligned16(apart)) || !Aligned16(down)) return false;
         }
         if (!Aligned16(gate)) return false;
         tensors = new(store, block, type, downType, gate, up, down);
@@ -515,7 +526,10 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         if (!can) return routing.Ahead ? throw new NotSupportedException($"MoE: a step of {T} tokens cannot run ahead here ({ctx.InputNames[3]}); the routing takes {routing.Tokens}") : false;
 
         if (e.Store == null)
-            routing.SetResident(block, GGMLTypes.TypeSize(e.GateUp, (long)d.NEmbd * d.NFf), GGMLTypes.TypeSize(e.GateUp, (long)d.NEmbd * d.NFf), GGMLTypes.TypeSize(e.DownType, (long)d.NEmbd * d.NFf));
+        {
+            long size = GGMLTypes.TypeSize(e.GateUp, (long)d.NEmbd * d.NFf), step = Joined(ctx) ? 2 * size : size;
+            routing.SetResident(block, step, step, GGMLTypes.TypeSize(e.DownType, (long)d.NEmbd * d.NFf), step - size);
+        }
         routing.Update(e.Store);
         void Route()
         {
@@ -530,7 +544,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         var act = ctx.Pool.Rent(new[] { pairs, d.NFf }, "_moe_act");
         try
         {
-            reg.FusedDequant.ExpertsGateUp(ctx.Inputs[0].Data.SubView(0, (long)T * d.NEmbd), e.Gate, e.Store != null ? null : e.Up, routing.Plan.SubView(DownInts * pairs, GateUpInts * pairs), act.Data,
+            reg.FusedDequant.ExpertsGateUp(ctx.Inputs[0].Data.SubView(0, (long)T * d.NEmbd), e.Gate, e.Up, routing.Plan.SubView(DownInts * pairs, GateUpInts * pairs), act.Data,
                 pairs, d.NEmbd, d.NFf, e.GateUp, d.PlainSilu, d.Alpha, d.Limit, d.Gelu);
             reg.FusedDequant.ExpertsDown(act.Data, e.Down, routing.Plan.SubView(0, DownInts * pairs), ctx.Outputs[0].Data, T, E, d.NFf, d.NEmbd, e.DownType);
         }
@@ -596,6 +610,7 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
         string? name = inputIdx < ctx.InputNames.Length ? ctx.InputNames[inputIdx] : null;
         long perExpertElems = (long)K * N;
 
+        bool joined = expertIdx >= 0 && inputIdx is 3 or 5 && Joined(ctx); int matrix = joined ? 2 * expertIdx + (inputIdx == 5 ? 1 : 0) : expertIdx;      // which one of the tensor's matrices
         ArrayView1D<byte, Stride1D.Dense> qAll = default;
         bool stored = expertIdx >= 0 && name != null && reg.Experts?.Contains(name) == true;
         if (stored || (name != null && ctx.QuantizedWeights != null && ctx.QuantizedWeights.TryGetValue(name, out qAll)))
@@ -607,14 +622,15 @@ public class MoEOperator(OperatorRegistry reg) : IOnnxOperator, IDisposable
             var qType = types != null && types.TryGetValue(name!, out var qt) ? qt
                 : throw new InvalidOperationException($"MoE: quantized expert '{name}' has no GGMLType registered.");
             long bytesPerExpert = GGMLTypes.TypeSize(qType, perExpertElems);
-            var qView = stored ? reg.Experts!.View(name!, expertIdx) : expertIdx < 0 ? qAll : qAll.SubView(expertIdx * bytesPerExpert, bytesPerExpert);
+            var qView = stored ? reg.Experts!.View(name!, expertIdx) : expertIdx < 0 ? qAll : qAll.SubView(matrix * bytesPerExpert, bytesPerExpert);
+            if (stored && joined) qView = qView.SubView((matrix & 1) * bytesPerExpert, bytesPerExpert);
             reg.FusedDequant.Forward(a, qView, outView, M, K, N, qType);
             return;
         }
 
         // fp32 weight slice: [N rows][K] row-major. A few rows of input read it as it is; more transpose it to [K, N] for the plain matmul.
         var wT = ctx.Inputs[inputIdx];
-        var slice = expertIdx < 0 ? wT.Data : wT.Data.SubView(expertIdx * perExpertElems, perExpertElems);
+        var slice = expertIdx < 0 ? wT.Data : wT.Data.SubView(matrix * perExpertElems, perExpertElems);
         if (reg.FusedDequant.TryF32Rows(a, slice, outView, M, K, N)) return;
         var bT = ctx.Pool.Rent(new[] { K, N }, "_moe_wT");
         reg.Transpose.Transpose(slice, bT.Data, new[] { N, K }, new[] { 1, 0 });

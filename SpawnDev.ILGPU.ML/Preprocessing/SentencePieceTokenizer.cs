@@ -425,7 +425,8 @@ public class SentencePieceTokenizer : ITokenizer
     private void EncodeWords(string text, List<int> result)
     {
         if (text.Length == 0) return;
-        foreach (var (start, length) in _pre!.Split(text))
+        text = _pre!.Prepare(text);
+        foreach (var (start, length) in _pre.Split(text))
         {
             string word = ToByteChars(text.AsSpan(start, length));
             if (_pre.WholeWords && _tokenToId.TryGetValue(word, out int whole)) result.Add(whole);
@@ -453,6 +454,21 @@ public class SentencePieceTokenizer : ITokenizer
                 if (u.Text.Length <= s.Length - pos && string.CompareOrdinal(s, pos, u.Text, 0, u.Text.Length) == 0) return u;
         return null;
     }
+
+    /// <summary>The user-defined piece that begins here in a text as it is written, with <paramref name="control"/> also the control or unknown token; the longest one, or null.</summary>
+    internal (string Text, int Id)? SpecialAt(string s, int pos, bool control)
+    {
+        _special ??= Enumerable.Range(0, _vocab.Length).Where(i => i < _tokenTypes.Length && (_tokenTypes[i] is TypeUserDefined or TypeControl or TypeUnknown) && _vocab[i].Length > 0)
+            .Select(i => (Text: _byteLevelBpe ? _vocab[i] : _vocab[i].Replace('\u2581', ' '), Id: i, Control: _tokenTypes[i] != TypeUserDefined)).GroupBy(v => v.Text[0]).ToDictionary(g => g.Key, g => g.OrderByDescending(v => v.Text.Length).ToArray());
+        if (_special.TryGetValue(s[pos], out var candidates))
+            foreach (var u in candidates)
+                if ((control || !u.Control) && u.Text.Length <= s.Length - pos && string.CompareOrdinal(s, pos, u.Text, 0, u.Text.Length) == 0) return (u.Text, u.Id);
+        return null;
+    }
+    private Dictionary<char, (string Text, int Id, bool Control)[]>? _special;
+
+    /// <summary>A token as the vocabulary writes it.</summary>
+    internal string PieceOf(int id) => _vocab[id];
 
     private void MergeWord(string normalized, List<int> result)
     {

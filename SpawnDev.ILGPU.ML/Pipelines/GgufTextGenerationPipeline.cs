@@ -10,7 +10,7 @@ namespace SpawnDev.ILGPU.ML.Pipelines;
 /// First-class, ARCHITECTURE-AGNOSTIC text generation for GGUF chat models on top of
 /// <see cref="InferenceSession"/> + <see cref="GgufGenerator"/>. One call turns a user prompt (or a
 /// multi-turn conversation) into the model's answer: the chat template is auto-detected from the GGUF's
-/// own <c>tokenizer.chat_template</c> + architecture (<see cref="ChatTemplates.DetectChatFormat"/> →
+/// own <c>tokenizer.chat_template</c> + architecture (<see cref="ChatTemplates.DetectChatFormat(GGUFModel)"/> →
 /// ChatML / Llama3 / gemma4) and applied for you (<see cref="ChatTemplates.BuildChatPrompt"/>), then the
 /// O(n) incremental KV-cache decode + sampler run via the shared <see cref="GgufGenerator"/> (greedy /
 /// top-k / top-p / repetition penalty, KV-prefix reuse, UTF-8-safe streaming, stop tokens + strings).

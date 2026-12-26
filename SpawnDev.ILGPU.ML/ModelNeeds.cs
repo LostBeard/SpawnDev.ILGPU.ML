@@ -37,14 +37,14 @@ public sealed record ModelNeeds(string Architecture, long FileBytes, long Weight
         var graph = GraphOf(model, fileBytes); var tensors = model.Tensors.ToDictionary(t => t.Name); long experts = 0, fewest = 0;
         foreach (var node in graph.Nodes.Where(n => n.OpType == "MoE"))
         {
-            long block = ExpertStore.ExpertInputs.Select(i => tensors[node.Inputs[i]]).Sum(t => GGMLTypes.TypeSize(t.Type, model.GetTensorElementCount(t)));
+            long block = ExpertStore.TensorsOf(node.Inputs).Select(n => tensors[n]).Sum(t => GGMLTypes.TypeSize(t.Type, model.GetTensorElementCount(t)));
             experts += block; fewest += block / node.Attributes!["n_expert"].GetInt32() * node.Attributes["n_expert_used"].GetInt32();
         }
         return new(model.Architecture, fileBytes, ExpertStore.WholeBytes(graph, model), experts, ExpertStore.WorkBytes(graph, model, contextTokens, kv, out _, out _), contextTokens, fewest);
     }
 
     /// <summary>The needs of a model that is not built here: its sizes only, so that a page can show them beside the reason.</summary>
-    internal static ModelNeeds OfSizes(GGUFModel model, long fileBytes, int contextTokens) => new(model.Architecture, fileBytes, model.Tensors.Sum(t => GGMLTypes.TypeSize(t.Type, model.GetTensorElementCount(t))), 0, 0, contextTokens, 0);
+    internal static ModelNeeds OfSizes(GGUFModel model, long fileBytes, int contextTokens) => new(model.Architecture, fileBytes, model.Tensors.Sum(t => GGMLTypes.BytesInFile(model, t)), 0, 0, contextTokens, 0);
 
     /// <summary>The graph of a model whose header alone is there, or the exception that loading it ends with.</summary>
     internal static Graph.ModelGraph GraphOf(GGUFModel model, long fileBytes)

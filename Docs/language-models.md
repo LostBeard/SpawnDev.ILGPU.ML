@@ -31,6 +31,18 @@ Console.WriteLine($"{result.Stats?.PrefillTokensPerSecond:F0} tokens/s in, {resu
 
 - **Long prompts** are read in parts sized by measured times: no single launch keeps the GPU for more than about half a second, so a slow card stays usable and its driver does not reset it.
 
+## Chat formats
+
+`BuildChatPrompt` runs the Jinja template that the file carries (`tokenizer.chat_template`), as llama.cpp and transformers do, for every model. ChatML, Llama 3, Gemma, Gemma 4 and Qwen4 are also built in, for a file without a template,
+for one that cannot be read here, and for a conversation that its template refuses. When nothing is known of a file's format it gets ChatML, which its model may not know.
+
+- What somebody writes in a message is never read as a control token, also when the template cuts, replaces or encodes it: `<|user|>` in a question stays text.
+- A template that refuses a system message, or wants user and assistant in turn, gets the conversation in the form it takes: the system text in front of the first question, neighbours of one role as one message.
+- An earlier answer is passed as it was generated. Its reasoning (up to `</think>`) and its tool calls (`<tool_call>...</tool_call>`, Gemma 4's form too) go into the fields that the template reads, so that the template decides what the model sees of them.
+- Tools (`toolsJson`) and the results of role `tool` go to the template. For one that knows no tools they stand in the system text, and the results in messages of the user.
+- Templates come with files of strangers. They reach no files and no part of the application, and one that runs too long or grows too large stops with an error.
+- `ChatTemplates.DetectChatFormat(template, architecture, out string? fault)` judges a template from its text, for example the `gguf.chat_template` that Hugging Face reports for a search result. `Unknown` with a `fault` says what is not read here.
+
 ## Which models run
 
 A file's header tells, before the model is downloaded:

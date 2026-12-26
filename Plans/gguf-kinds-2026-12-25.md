@@ -12,8 +12,8 @@ A kind counts as **checked** only when a real file gave the tokens of llama.cpp,
 | 3 | Q5_K for matrices and embedding tables: files named Q4_K_M of qwen35 have it. | on master, not in 5.8.85 |
 | 4 | One answer from the header alone: `GgufSupport`, `HubModelSource.GetSupportAsync`. Loading an unknown kind prints what is not known. | done |
 | 5 | Small models with random weights, one for each kind and form, held against llama.cpp: `tools/gguf-kinds/make_kind_models.py`, tests `GgufKinds_MatchLlamaCpp_*`. 53 models, reference llama.cpp b13714. | done |
-| 6 | Experts with the gate and the up matrix in one tensor (`ffn_gate_up_exps`, llama.cpp's `--fuse-gate-up-exps`). `GgufSupport` names it as missing. | open |
-| 7 | Chat templates: run the file's own Jinja template instead of a fixed set of formats. | open |
+| 6 | Experts with the gate and the up matrix in one tensor (`ffn_gate_up_exps`, llama.cpp's `--fuse-gate-up-exps`). | done |
+| 7 | Chat templates: run the file's own Jinja template instead of a fixed set of formats. Worf's count of 395 popular files of qwen2, qwen3 and llama: 126 need it. The file's template comes first for every kind now: a survey of 229 popular files (94 different templates) gives Python's text in every case, while the formats built in here differed in about half of the conversations. | built, being tested |
 
 ## Kinds
 
@@ -50,13 +50,13 @@ with a real file, 34 of one that was compared through small models, 107 do not r
 
 | What | Where | State |
 |---|---|---|
-| weight types `Q3_K`, `Q2_K` | some matrices of the Q4_K_M files of Qwen3.8 27B (unsloth and others), whole Q2_K and Q3_K files | next |
-| `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_S`, `IQ1_M` | files with 1 or 2 bits of large models | next |
-| `PTQ1_0`, `Q2_0`, `NVFP4`, `Q1_0`, `TQ1_0`, `TQ2_0`, `Q5_1` | Ternary-Bonsai 2, new formats of llama.cpp | next |
-| `F8_E4M3` | few files | open |
-| experts with gate and up in one tensor | gemma-4-26B-A4B of unsloth, Inkling | open |
-| chat templates | 16 files whose model runs get ChatML, because their own template is not one of ours: Mistral, Phi, Granite, OLMo 2, EXAONE 4, GLM 4, ERNIE 4.5, Hunyuan, gpt-oss, K2-Horizon and others | open |
-| word splits `inkling2`, `spark2_5`, `seed-coder`, `tekken-num3` | Inkling, Spark, Seed-OSS | open |
+| weight types `Q3_K`, `Q2_K` | some matrices of the Q4_K_M files of Qwen3.8 27B (unsloth and others), whole Q2_K and Q3_K files | done |
+| `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_S`, `IQ1_M` | files with 1 or 2 bits of large models | done |
+| `PTQ1_0`, `Q2_0`, `NVFP4`, `Q1_0`, `TQ1_0`, `TQ2_0`, `Q5_1` | Ternary-Bonsai 2, new formats of llama.cpp | done |
+| `F8_E4M3` | few files | done |
+| experts with gate and up in one tensor | gemma-4-26B-A4B of unsloth, Inkling | done |
+| chat templates | 16 files whose model runs get ChatML, because their own template is not one of ours: Mistral, Phi, Granite, OLMo 2, EXAONE 4, GLM 4, ERNIE 4.5, Hunyuan, gpt-oss, K2-Horizon and others | built (row 7) |
+| word splits `inkling2`, `spark2_5`, `seed-coder`, `tekken-num3` | Inkling, Spark, Seed-OSS | built, with 25 others of llama.cpp; being tested |
 | a single tensor over 2 GB | the output matrix of a 27B model in F16 | open |
 | kinds | dflash and gemma4-assistant (drafts for another model), nemochonk, deepseek41, spark2_5, inkling2_loop, qwen2vl, eagle3, granitehybrid, qwen3next, gemma3n, glm5-next | open |
 

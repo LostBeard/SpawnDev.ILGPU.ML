@@ -147,7 +147,7 @@ public abstract partial class MLTestBase
         int[] steps = cpu ? new[] { 1, 2, 1 } : new[] { 1, 1, 3, 1, MoEOperator.FewTokens, 2, 1, 1 };
         var mix = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, float>(AddScaledTo);
         var report = new List<string>();
-        foreach (var (gateUp, downType) in cpu ? new[] { (GGMLType.Q4_K, GGMLType.Q6_K) } : new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType.IQ3_XXS, GGMLType.IQ3_S) })
+        foreach (var (gateUp, downType) in cpu ? new[] { (GGMLType.Q4_K, GGMLType.Q6_K) } : new[] { (GGMLType.Q4_K, GGMLType.Q6_K), (GGMLType.IQ3_XXS, GGMLType.IQ3_S), (GGMLType.IQ2_XXS, GGMLType.Q3_K) })
         {
             var rng = new Random(700 + (int)gateUp); var types = new Dictionary<string, GGMLType>(); var file = new Dictionary<string, byte[]>();
             for (int b = 0; b < blocks; b++)
