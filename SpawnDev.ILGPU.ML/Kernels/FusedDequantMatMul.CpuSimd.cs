@@ -45,6 +45,9 @@ public partial class FusedDequantMatMul
     private static readonly Lazy<CpuSpinPool> CpuPool = new(() => new CpuSpinPool(
         int.TryParse(Environment.GetEnvironmentVariable("GGUF_CPU_THREADS"), out var t) && t > 0 ? t : CpuTopology.PhysicalCores));
 
+    /// <summary>The same worker pool, for CpuOps (the small ops) — one set of spinning threads per process, not two.</summary>
+    internal static CpuSpinPool SharedCpuPool => CpuPool.Value;
+
     private sbyte[] _cpuXq = Array.Empty<sbyte>();
     private float[] _cpuXd = Array.Empty<float>();
 

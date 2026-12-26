@@ -113,6 +113,9 @@ public class RoPEKernel : IDisposable
             throw new ArgumentOutOfRangeException(nameof(freqFactors),
                 $"freqFactors must have rotaryDim/2 = {rotaryDim / 2} entries; got {freqFactors.Value.Length}");
 
+        // CPU / Velocity: on the host (numPositions counts rows here)
+        if (CpuOps.TryRoPE(_accelerator, input, output, numPositions, headDim, startPosition, ropeBase, rotaryDim, interleaved, rowsPerPosition, freqFactors)) return;
+
         if (_onesBuf == null)
         {
             _onesBuf = _accelerator.Allocate1D(new[] { 1f });

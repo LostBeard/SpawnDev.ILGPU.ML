@@ -340,6 +340,10 @@ public partial class FusedAttentionKernel : IDisposable
         if (keyBlocks is { } listView) paramsData = ListedParams(paramsData, listView.Length, keyBudget, keyBlockSize);
         long storeKeys = K.Length / ((long)kvHeads * headDim);
         bool windowed = keyBlocks == null && WalksWindow(causal, effWindow, kvOffset, seqQ, seqKV, storeKeys);
+        // CPU / Velocity: on the host (CpuOps.TryAttention); listed keys (sparse attention) stay on the kernels
+        // (the walked window reads the same keys: WindowKeys starts at qPos - window + 1 and Slot(key) = key)
+        if (keyBlocks == null && CpuOps.TryAttention(_accelerator, Q, K, V, output, nHeads, kvHeads, seqQ, seqKV, headDim,
+                causal, effWindow, kvOffset, scale, kvRowStride, sinks, sinkCount, seqMajorOut, seqMajorQ, seqMajorKV)) return;
         int end = kvOffset + seqQ, walked = windowed ? WindowKeys.Steps(effWindow, end) : seqKV;
         if (windowed) { paramsData = WindowParams(paramsData, walked, scoreCap > 0f); WindowedCalls++; }
         int steps = paramsData[2];   // the keys a query's loop walks at most

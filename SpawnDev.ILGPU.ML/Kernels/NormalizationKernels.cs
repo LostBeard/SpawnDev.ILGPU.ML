@@ -798,6 +798,7 @@ public class NormalizationKernels : IDisposable
         int rows, int C, float epsilon, int hasWeight)
     {
         if (rows <= 0 || _accelerator.AcceleratorType == AcceleratorType.WebGL) return false;
+        if (CpuOps.TryRmsNorm(_accelerator, input, output, weight, rows, C, epsilon, hasWeight)) return true;   // CPU / Velocity: SIMD on the host
         if (WasmGemm.Applies(_accelerator))
         {
             _wasmRms ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, float, int>(RMSNormRowImpl);
@@ -822,6 +823,7 @@ public class NormalizationKernels : IDisposable
         ArrayView1D<float, Stride1D.Dense> weight, int rows, int C, float epsilon, int hasWeight)
     {
         if (rows <= 0 || _accelerator.AcceleratorType == AcceleratorType.WebGL) return false;
+        if (CpuOps.TryAddRmsNorm(_accelerator, a, b, residualOut, normedOut, weight, rows, C, epsilon, hasWeight)) { LastAddRmsKernel = "cpu-simd"; return true; }
         if (WasmGemm.Applies(_accelerator))
         {
             if (hasWeight == 0) { _dummyRmsWeight ??= _accelerator.Allocate1D(new float[1]); weight = _dummyRmsWeight.View; }
