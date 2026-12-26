@@ -27,9 +27,9 @@ public enum GgufStanding
 public sealed record GgufSupport(string Kind, GgufStanding Standing, GgufEngine Engine, string EngineReason, IReadOnlyList<string> Missing, ChatTemplates.ChatFormat Chat)
 {
     // Checked: a real file of the kind gave another engine's tokens. Known: its blocks were compared with llama.cpp's description of the kind (src/models), no real file yet. Plans/gguf-kinds-2026-12-25.md has the list with what is missing.
-    private static readonly string[] CheckedKinds = { "qwen2", "qwen3", "llama", "gemma3", "gemma4", "qwen35", "qwen4exp", "gpt-oss", "gptoss" }, KnownKinds =
+    private static readonly string[] CheckedKinds = { "qwen2", "qwen3", "llama", "gemma3", "gemma4", "qwen35", "qwen4exp", "gpt-oss", "gptoss", "lfm2" }, KnownKinds =
     {
-        "mistral", "mistral3", "gemma", "gemma2", "qwen2moe", "qwen3moe", "granite", "granitemoe", "minicpm", "internlm2", "arcee", "seed_oss", "smollm3", "olmo2", "exaone4", "glm4", "qwen35moe", "lfm2", "lfm2moe", "qwen3vl", "qwen3vlmoe", "muse-glimmer", "phi3", "hunyuan-dense", "nanbeige", "ernie4_5", "k2-horizon",
+        "mistral", "mistral3", "gemma", "gemma2", "qwen2moe", "qwen3moe", "granite", "granitemoe", "minicpm", "internlm2", "arcee", "seed_oss", "smollm3", "olmo2", "exaone4", "glm4", "qwen35moe", "lfm2moe", "qwen3vl", "qwen3vlmoe", "muse-glimmer", "phi3", "hunyuan-dense", "nanbeige", "ernie4_5", "k2-horizon",
     };
 
     // Keys behind "<kind>." that the builder reads or that change nothing: what is not here is named in Missing. A trailing dot stands for all keys that begin so.
@@ -81,6 +81,12 @@ public sealed record GgufSupport(string Kind, GgufStanding Standing, GgufEngine 
         bool sameForm = Array.IndexOf(new[] { "qwen4exp", "gpt-oss", "gptoss" }, kind) >= 0 == model.GetMetadataInt($"{kind}.expert_count") > 0;
         return new(kind.Length == 0 ? "unknown" : kind, !runs ? GgufStanding.NotSupported : CheckedKinds.Contains(kind) && sameForm ? GgufStanding.Checked : GgufStanding.Expected, engine, engine == GgufEngine.BatchDecoder ? "" : why, missing, chat);
     }
+
+    /// <summary>
+    /// What is known of a kind (<c>general.architecture</c>) by its name alone, for a list of models whose headers were not read. A file of a kind that works can still ask for something that is not built, and a mixture of experts of a kind that was
+    /// checked without them is only expected to work: ask <see cref="Of"/> about the one that is chosen.
+    /// </summary>
+    public static GgufStanding OfKind(string? kind) => kind == null ? GgufStanding.NotSupported : CheckedKinds.Contains(kind) ? GgufStanding.Checked : KnownKinds.Contains(kind) ? GgufStanding.Expected : GgufStanding.NotSupported;
 
     /// <summary>Loading says what the header tells against a model, because the graph of an unknown kind is built all the same: it may be right, and nothing shows that it is not.</summary>
     internal static void Warn(GGUFModel model)

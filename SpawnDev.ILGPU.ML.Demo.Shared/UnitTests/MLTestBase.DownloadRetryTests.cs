@@ -53,6 +53,35 @@ public abstract partial class MLTestBase
         static async Task<byte[]> All(Stream s) { var b = new byte[s.Length]; s.Position = 0; await s.ReadExactlyAsync(b); return b; }
     });
 
+    private sealed class StatusHandler(Func<int, System.Net.HttpStatusCode> status) : HttpMessageHandler
+    {
+        public int Asked;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) => Task.FromResult(new HttpResponseMessage(status(++Asked)) { RequestMessage = request, Content = new ByteArrayContent(new byte[] { 1, 2, 3 }) });
+    }
+
+    /// <summary>
+    /// What a host answers decides whether a download is tried again (Worf, 2026-12-25: a file that is not there was asked for five times, 15 seconds long, because the error did not say its status). Not there, or not for you: once, and the caller
+    /// gets the status. Too busy: again, until it is there.
+    /// </summary>
+    [TestMethod(Timeout = 60000)]
+    public async Task HttpClientModelSource_AMissingFileIsAskedForOnce() => await RunTest(async accelerator =>
+    {
+        _ = accelerator; if (OperatingSystem.IsBrowser()) throw new UnsupportedTestException("file store: desktop"); var delayWas = ModelDownloadRetry.Delay; string dir = Path.Combine(Path.GetTempPath(), "ilgpu-ml-test-status-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            ModelDownloadRetry.Delay = _ => TimeSpan.Zero;
+            foreach (var status in new[] { System.Net.HttpStatusCode.NotFound, System.Net.HttpStatusCode.Forbidden })
+            {
+                using var host = new StatusHandler(_ => status); using var http = new HttpClient(host); System.Net.HttpStatusCode? got = null;
+                try { await using var s = await new HttpClientModelSource(http, new FileModelStore(Path.Combine(dir, $"{status}"))).OpenAsync("acme/model", "weights.bin"); throw new Exception($"{status}, and it loaded"); } catch (HttpRequestException ex) { got = ex.StatusCode; }
+                if (got != status || host.Asked != 1) throw new Exception($"{status}: the error says {got?.ToString() ?? "nothing"}, and the host was asked {host.Asked} times");
+            }
+            using var busy = new StatusHandler(n => n < 3 ? System.Net.HttpStatusCode.ServiceUnavailable : System.Net.HttpStatusCode.OK); using var again = new HttpClient(busy); await using var there = await new HttpClientModelSource(again, new FileModelStore(Path.Combine(dir, "busy"))).OpenAsync("acme/model", "weights.bin");
+            if (busy.Asked != 3 || there.Length != 3) throw new Exception($"a host that is too busy twice was asked {busy.Asked} times, {there.Length} bytes");
+        }
+        finally { ModelDownloadRetry.Delay = delayWas; try { Directory.Delete(dir, true); } catch (IOException) { } }
+    });
+
     /// <summary>
     /// A dropped connection in the middle of a model download is retried in place, resuming from the last durable byte, instead of failing the load
     /// (2026-11-29: the live /video page failed with "Failed to fetch" 0.92 GB into a 6.39 GB text encoder, and only a reload resumed it). Real hub,

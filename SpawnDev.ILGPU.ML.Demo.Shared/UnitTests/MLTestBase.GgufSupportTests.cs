@@ -32,7 +32,9 @@ public abstract partial class MLTestBase
             var s = GgufSupport.Of(model); seen++; if (s.Runs || s.Missing.Count == 0 || !s.Missing.Any(m => m.Contains(because)) || !s.Text.Contains(s.Missing[0])) throw new Exception($"{what}: {s}, '{string.Join("; ", s.Missing)}' instead of '{because}'");
         }
 
-        Runs("llama", Model(llama), GgufStanding.Checked, GgufEngine.BatchDecoder); Runs("qwen35", Model(qwen35), GgufStanding.Checked, GgufEngine.Generator); Runs("lfm2", Model(lfm2), GgufStanding.Expected, GgufEngine.Generator);
+        Runs("llama", Model(llama), GgufStanding.Checked, GgufEngine.BatchDecoder); Runs("qwen35", Model(qwen35), GgufStanding.Checked, GgufEngine.Generator); Runs("lfm2", Model(lfm2), GgufStanding.Checked, GgufEngine.Generator);
+        foreach (var (kind, standing) in new (string?, GgufStanding)[] { ("llama", GgufStanding.Checked), ("lfm2", GgufStanding.Checked), ("mistral3", GgufStanding.Expected), ("lfm2moe", GgufStanding.Expected), ("of-tomorrow", GgufStanding.NotSupported), ("", GgufStanding.NotSupported), (null, GgufStanding.NotSupported) })
+            if (GgufSupport.OfKind(kind) != standing) throw new Exception($"the kind '{kind}' alone: {GgufSupport.OfKind(kind)} instead of {standing}");
         Runs("a kind that nobody checked with a real file", Model(BuildTinyQuantizedLlamaGGUF(256, 256, 512, 128, new Random(1), "mistral3")), GgufStanding.Expected, GgufEngine.Generator);
         Runs("another chat template", Model(llama, ("tokenizer.chat_template", "[INST]")), GgufStanding.Checked, GgufEngine.BatchDecoder, "chat template"); Runs("no chat template", Model(llama, ("tokenizer.chat_template", null)), GgufStanding.Checked, GgufEngine.BatchDecoder, "no chat template");
         Runs("a block that takes the keys and values of another one, and has its own all the same", Model(BuildTinyQuantizedLlamaGGUF(256, 256, 512, 128, new Random(1), "mistral3"), ("mistral3.attention.shared_kv_layers", 1u)), GgufStanding.Expected, GgufEngine.Generator);

@@ -49,6 +49,7 @@ and go on since 5.4.97).
   flawless drawing stand still (found by Worf). `LtxCondition.Compression` sets the amount, 0 turns it off; ready `Pixels` are taken as they are.
 - **LFM2 and LFM2.5 wrote far too randomly.** Their files give the last norm's 2,048 factors the name `token_embd_norm`, which nothing looked for, so they were left out and every logit was about 2.5 times too small: the most likely
   token was mostly still the right one, but sampled answers were as random as at 2.5 times the temperature that was asked for. If you lowered the temperature to make up for it, set it back. An LFM2 file that sets a window for its attention gets it now.
+  The real LFM2.5-1.2B gives llama.cpp's log-probabilities within 0.012 (F16, on average within 0.0015).
 - LFM2 on WebGPU goes on from the last answer in a chat's next turn; it read the whole prompt again. And when recording a decode step fails, decoding goes on from the right position (it was two tokens further).
 - **GGUF models beyond Qwen, Llama and Gemma 3 are built by the rules of their kind.** A file of a kind that nobody had looked at was run as if it were a Llama, and its answers could be another model's. Now 25 more kinds have their
   own scales, norms, windows, rotary settings and experts: Gemma, Gemma 2, Mistral 3, Granite (also its experts), MiniCPM, InternLM 2, Arcee, Seed-OSS, SmolLM 3, OLMo 2, EXAONE 4, GLM 4, Phi-3, Hunyuan, Nanbeige, ERNIE 4.5, Muse-Glimmer,
@@ -138,6 +139,7 @@ and go on since 5.4.97).
   An application that sets a budget or `expertCacheBytes` itself is not measured.
 - What a GGUF model needs, before anything of it is downloaded: `HubModelSource.GetNeedsAsync` (its header by ranged requests: download, weights, experts, working memory) and `GetFitAsync` (that held against this browser: what is stored already, the room left,
   and in words what speaks against it). `RemoveGgufAsync` removes all files of a model from the browser's storage. The AI Chat page asks this way before it loads Qwen4.
+- `GgufSupport.OfKind("qwen35")` gives the standing of a kind by its name alone, for a list of models whose headers were not read.
 - **Does this GGUF model run here?** `GgufSupport.Of(header)`, and `HubModelSource.GetSupportAsync(repo, file)` before anything is downloaded, answer from the file's header: `Checked` (real files of the kind gave another engine's tokens), `Expected` (its
   rules are built, no real file was tried) or `NotSupported`, with what is missing in words, the engine it would get and its chat format. The answer comes from the code that would load the model. `GetFitAsync` has it too, and loading a model that does not
   pass prints a warning.
@@ -182,6 +184,7 @@ and go on since 5.4.97).
 
 **Fixed**
 
+- `HttpClientModelSource` puts the HTTP status into the `HttpRequestException` of a failed download. Without it a file that is not there (404) was taken for a broken connection and asked for five times, for about 15 seconds.
 - **Two tabs that load the same model:** one loads it, the others wait and then open the same files. Before, the second tab wrote parts the first one had stored and could set a finished entry back to "not complete" while the first was
   reading it. New: `IExclusiveModelStore.TryHoldAsync` (one lock of the browser per entry) and `ModelDownloadProgress.InAnotherTab`, true while another tab is loading the file. Removing or clearing an entry that another tab is loading
   throws, evicting passes over it.

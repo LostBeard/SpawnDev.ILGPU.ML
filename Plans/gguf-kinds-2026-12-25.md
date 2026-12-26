@@ -35,7 +35,7 @@ The number is how many of the 100 most downloaded repositories have the kind.
 | hunyuan-dense | 1 | built, small model like llama.cpp's; no real file yet. |
 | k2-horizon | 1 | built (norms over groups of values, a softplus gate on the attention, norms with weights for each head, experts with a sigmoid), small models like llama.cpp's; no real file yet. Not built: MoVA, the values of its 36B model, which come from 4 of 64 routed matrices. |
 | deepseek41, nemochonk | 1 each | not read yet |
-| lfm2 | - | 1.2B ran, but until 5.8.85 without the factors of its last norm (`token_embd_norm`, about 2.5) and without the window its files may set: the small models showed both. The real file is to be compared with llama.cpp again. |
+| lfm2 | - | 1.2B ran, but until 5.8.85 without the factors of its last norm (`token_embd_norm`, about 2.5) and without the window its files may set: the small models showed both. Since then the real LFM2.5-1.2B gives llama.cpp's log-probabilities: 0.0015 apart on average, 0.012 at most (F16; Q4_K_M against llama.cpp on the unpacked weights 0.016). |
 | gemma3 | - | 270M checked, larger ones not tried. Runs of spaces were tokenized wrongly in 5.8.85, fixed on master. |
 | gpt-oss | - | 20B checked, on master (5.8.85 leaves out the attention sinks of llama.cpp's files) |
 | mistral, mistral3, gemma, gemma2, granite, granitemoe, minicpm, internlm2, arcee, seed_oss, smollm3, olmo2, exaone4, glm4, phi3, qwen2moe, nanbeige, ernie4_5 | - | built, small models like llama.cpp's; no real file on record. |

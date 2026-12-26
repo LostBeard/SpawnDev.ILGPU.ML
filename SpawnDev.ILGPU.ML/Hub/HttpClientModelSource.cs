@@ -184,7 +184,7 @@ public class HttpClientModelSource : ICachingModelSource
         using var res = await ModelsHost.SendAsync(_http, req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         if (!res.IsSuccessStatusCode)
             throw new HttpRequestException(
-                $"Model download failed: {(int)res.StatusCode} {res.ReasonPhrase} for {url}");
+                $"Model download failed: {(int)res.StatusCode} {res.ReasonPhrase} for {url}", null, res.StatusCode);      // the status decides whether asking again makes sense
 
         if (res.RequestMessage?.RequestUri is { IsAbsoluteUri: true } from) _fetchedFrom[key] = from.AbsoluteUri;      // after a redirect it is a storage address, which is not the models host either
 

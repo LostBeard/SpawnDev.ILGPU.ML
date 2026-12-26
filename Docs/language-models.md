@@ -42,11 +42,11 @@ Console.WriteLine($"{support.Kind}: {support.Text}");                           
 
 | Standing | What it means | Kinds (`general.architecture`) |
 |---|---|---|
-| `Checked` | Real files of the kind gave the tokens of llama.cpp, Ollama or PyTorch. | qwen2, qwen3, llama, gemma3, gemma4, qwen35, qwen4exp, gpt-oss |
-| `Expected` | Its rules are built and give llama.cpp's numbers on small models with random weights; no real file was tried. | mistral, mistral3, gemma, gemma2, qwen2moe, qwen3moe, qwen35moe, qwen3vl and qwen3vlmoe (text), lfm2, lfm2moe, granite, granitemoe, minicpm, internlm2, arcee, seed_oss, smollm3, olmo2, exaone4, glm4, phi3, hunyuan-dense, nanbeige, ernie4_5, muse-glimmer, k2-horizon; gemma4 with experts |
+| `Checked` | Real files of the kind gave the tokens of llama.cpp, Ollama or PyTorch. | qwen2, qwen3, llama, gemma3, gemma4, qwen35, qwen4exp, gpt-oss, lfm2 |
+| `Expected` | Its rules are built and give llama.cpp's numbers on small models with random weights; no real file was tried. | mistral, mistral3, gemma, gemma2, qwen2moe, qwen3moe, qwen35moe, qwen3vl and qwen3vlmoe (text), lfm2moe, granite, granitemoe, minicpm, internlm2, arcee, seed_oss, smollm3, olmo2, exaone4, glm4, phi3, hunyuan-dense, nanbeige, ernie4_5, muse-glimmer, k2-horizon; gemma4 with experts |
 | `NotSupported` | It does not load, or its answers would not be the model's own. | everything else |
 
-It says nothing about memory; `hub.GetFitAsync` answers both. Not every rule of a kind has a key in the file, so a kind that is not listed is not guessed at. Loading one is still possible and prints a warning.
+`GgufSupport.OfKind("qwen35")` gives the standing of a kind by its name alone, for a list of models. It says nothing about memory; `hub.GetFitAsync` answers both. Not every rule of a kind has a key in the file, so a kind that is not listed is not guessed at. Loading one is still possible and prints a warning.
 
 ## Memory
 
