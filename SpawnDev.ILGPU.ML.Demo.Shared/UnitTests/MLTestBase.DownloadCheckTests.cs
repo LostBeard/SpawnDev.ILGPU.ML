@@ -107,6 +107,15 @@ public abstract partial class MLTestBase
             c = await NewAsync(); HttpModelDownloader.DamagePart = Damage; changed = 0; await BreakOffAsync(c); HttpModelDownloader.DamagePart = null; if (changed == 0) throw new Exception("setup: nothing was changed before the break");
             c = await NewAsync(); await DamagedAsync(c, sha, "damaged before the break"); notes.Add($"broken off with {states} states and gone on: checked; damaged before the break: removed");
 
+            // a page that is ended in the middle loses the part it was writing, and the newest states with it: they stand for more than is stored, and must not be used. (A connection that breaks does not do that: the part is closed.)
+            c = await NewAsync(); await BreakOffAsync(c); long held = (await c.GetStateAsync(key)).BytesWritten;
+            using (var navigator = js.Get<Navigator>("navigator")) using (var storage = navigator.Storage) using (var root = await storage.GetDirectory()) using (var dir = await root.GetDirectoryHandle(Dir)) using (var parts = await dir.GetDirectoryHandle(key + ".parts"))
+                await parts.RemoveEntry(((held - 1) / (256 * 1024)).ToString("D6"));
+            c = await NewAsync(); long left = (await c.GetStateAsync(key)).BytesWritten, newest = (await c.GetHashStatesAsync(key)).Max(SpawnDev.SpawnJS.Toolbox.Sha256Worker.LengthOf);
+            if (left <= 0 || left >= newest) throw new Exception($"setup: {left} bytes are stored and the newest state stands for {newest}");
+            if (!(await GetAsync(c, CheckedUrl, key)).AsSpan().SequenceEqual(full)) throw new Exception("after a lost part: other bytes");
+            Checked(c, sha, "after a lost part"); notes.Add($"a lost part ({left:N0} stored, a state for {newest:N0}): checked");
+
             // a partial download of an older version has no states: what is there is hashed first
             c = await NewAsync(); HttpModelDownloader.CheckDownloads = false; if (await BreakOffAsync(c) != 0) throw new Exception("setup: states although it is off");
             HttpModelDownloader.CheckDownloads = true; c = await NewAsync(); await GetAsync(c, CheckedUrl, key); Checked(c, sha, "a partial download without states"); notes.Add("without states: hashed from the store");
