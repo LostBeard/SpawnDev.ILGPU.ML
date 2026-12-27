@@ -115,6 +115,26 @@ public interface IContentIdStore
 }
 
 /// <summary>
+/// A store in a browser that keeps, with a download that is not finished, how far its sha256 has come (<see cref="SpawnDev.SpawnJS.Toolbox.Sha256Worker.ExportState"/>), so that the hash can go on where the download goes on.
+/// </summary>
+/// <remarks>
+/// Several states, because a download may go on before the newest one: from what is durable. <see cref="IResumableModelStore.SetStateAsync"/> keeps those up to its <c>bytesWritten</c> and drops all when the entry is complete or
+/// starts at 0. Only the download itself may call <see cref="AddHashStateAsync"/>, between its other calls for the entry, never beside them.
+/// </remarks>
+public interface IHashStateStore
+{
+    /// <summary>The states kept for an entry that is not complete, in any order; empty for any other.</summary>
+    Task<IReadOnlyList<byte[]>> GetHashStatesAsync(string key, CancellationToken cancellationToken = default);
+
+    /// <summary>Keeps one more state (ignored when there is no entry, or a complete one). The store drops those that are too old to be needed.</summary>
+    Task AddHashStateAsync(string key, byte[] state, CancellationToken cancellationToken = default);
+
+    /// <summary>Up to <paramref name="count"/> bytes at <paramref name="offset"/> of what is durable of an entry, complete or not; fewer at the end of a part file, none behind the end. The bytes stay in Javascript, in a buffer of
+    /// their own.</summary>
+    Task<SpawnDev.SpawnJS.JSObjects.Uint8Array> ReadStoredAsync(string key, long offset, int count, CancellationToken cancellationToken = default);
+}
+
+/// <summary>
 /// A store that can be written INCREMENTALLY, so an interrupted transfer resumes instead of restarting.
 /// </summary>
 /// <remarks>

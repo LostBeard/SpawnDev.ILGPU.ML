@@ -54,7 +54,7 @@ public readonly record struct ModelDownloadProgress(long BytesReceived, long Tot
 /// together from two different files.</item>
 /// </list>
 /// </remarks>
-public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IContentIdStore, IDisposable
+public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IContentIdStore, IHashStateStore, IDisposable
 {
     /// <summary>Sidecar suffix holding an entry's download state. Kept beside the data file, not inside it.</summary>
     private const string MetaSuffix = ".meta";
@@ -530,9 +530,13 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
     }
 
     /// <inheritdoc/>
-    public Task SetStateAsync(string key, string sourceRef, long totalBytes, long bytesWritten, bool complete,
+    public async Task SetStateAsync(string key, string sourceRef, long totalBytes, long bytesWritten, bool complete,
         string? etag, CancellationToken cancellationToken = default)
-        => WriteMetaAsync(key, new CacheEntryMeta
+    {
+        // IHashStateStore: the states belong to the bytes that stay
+        var hashed = complete || bytesWritten <= 0 ? null : (await ReadMetaAsync(key).ConfigureAwait(false))?.Hashed;
+        hashed?.RemoveAll(h => h.Length > bytesWritten);
+        await WriteMetaAsync(key, new CacheEntryMeta
         {
             Url = sourceRef ?? "",
             Total = totalBytes,
@@ -540,7 +544,51 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
             Complete = complete,
             ETag = etag,
             Used = complete ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() : 0,   // a finished download counts as a use
-        });
+            Hashed = hashed ?? new(),
+        }).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc/>
+    public async Task<IReadOnlyList<byte[]>> GetHashStatesAsync(string key, CancellationToken cancellationToken = default)
+    {
+        await EnsureInitializedAsync().ConfigureAwait(false);
+        var meta = _cacheDir == null ? null : await ReadMetaAsync(key).ConfigureAwait(false);
+        return meta is not { Complete: false } ? [] : meta.Hashed.ConvertAll(h => h.State);
+    }
+
+    /// <inheritdoc/>
+    public async Task AddHashStateAsync(string key, byte[] state, CancellationToken cancellationToken = default)
+    {
+        long length = Sha256Worker.LengthOf(state);
+        var meta = await ReadMetaAsync(key).ConfigureAwait(false);
+        if (meta is not { Complete: false }) return;
+        meta.Hashed.RemoveAll(h => h.Length >= length);
+        // a download goes on from its committed parts, up to one part back: those of the last part's length, and the one before them
+        long back = length - Math.Max(1, PartBytes), before = meta.Hashed.Where(h => h.Length <= back).Select(h => h.Length).DefaultIfEmpty(0).Max();
+        meta.Hashed.RemoveAll(h => h.Length < before);
+        meta.Hashed.Add((length, state));
+        await WriteMetaAsync(key, meta).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc/>
+    public async Task<Uint8Array> ReadStoredAsync(string key, long offset, int count, CancellationToken cancellationToken = default)
+    {
+        await EnsureInitializedAsync().ConfigureAwait(false);
+        var files = _cacheDir == null ? null : await ReadPartFilesAsync(key).ConfigureAwait(false);
+        try
+        {
+            foreach (var file in files ?? [])
+            {
+                long size = file.Size;
+                if (offset >= size) { offset -= size; continue; }
+                using var part = file.Slice(offset, Math.Min(size, offset + count));
+                using var buffer = await part.ArrayBuffer().ConfigureAwait(false);
+                return new Uint8Array(buffer);
+            }
+            return new Uint8Array(0);
+        }
+        finally { if (files != null) foreach (var file in files) file.Dispose(); }
+    }
 
     /// <summary>
     /// Store <paramref name="source"/> under <paramref name="key"/> and mark it complete - the
@@ -1059,6 +1107,7 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
         public string? ETag;
         public long Used;   // unix ms of the last open (0 = never recorded); TrimAsync evicts the oldest first
         public string? Sha256, Commit;   // the content id of a COMPLETE entry (IContentIdStore); every new record from SetStateAsync / PutAsync leaves them out
+        public List<(long Length, byte[] State)> Hashed = new();   // of an entry that is not complete (IHashStateStore)
     }
 
     /// <summary>The URL a complete entry was downloaded for (the requested one, recorded with it); null for an absent or incomplete entry or one stored without a URL.</summary>
@@ -1134,6 +1183,7 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
                     case "used": meta.Used = long.TryParse(value, out var u) ? u : 0; break;
                     case "sha256": meta.Sha256 = NullIfEmpty(value); break;
                     case "commit": meta.Commit = NullIfEmpty(value); break;
+                    case "hashed": try { var state = Convert.FromBase64String(value); meta.Hashed.Add((Sha256Worker.LengthOf(state), state)); } catch (Exception e) when (e is FormatException or ArgumentException) { } break;
                 }
             }
             return meta;
@@ -1152,6 +1202,7 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
             .Append("used=").Append(meta.Used).Append('\n');
         if (meta.Sha256 != null) sb.Append("sha256=").Append(meta.Sha256).Append('\n');
         if (meta.Commit != null) sb.Append("commit=").Append(meta.Commit).Append('\n');
+        foreach (var (_, state) in meta.Hashed) sb.Append("hashed=").Append(Convert.ToBase64String(state)).Append('\n');
         var text = sb.ToString();
 
         // ~100 bytes of metadata: the managed-heap rule is about BULK data, and this is the metadata
