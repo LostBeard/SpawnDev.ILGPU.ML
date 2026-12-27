@@ -4000,7 +4000,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
             var contentLength = response.Content.Headers.ContentLength;
             bool encoded = response.Content.Headers.ContentEncoding.Count > 0;
             expectedLength = encoded ? null : contentLength;
-            using var stream = await response.Content.ReadAsStreamAsync();
+            using var stream = new Hub.StallLimitedStream(await response.Content.ReadAsStreamAsync(), Hub.StallLimitedStream.DefaultLimit, url);
 
             // If content length is known, read in 1MB chunks with progress
             if (contentLength.HasValue && contentLength.Value > 0)

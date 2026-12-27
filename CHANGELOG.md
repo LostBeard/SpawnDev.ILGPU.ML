@@ -194,6 +194,9 @@ and go on since 5.4.97).
 **Fixed**
 
 - `Asin` and `Acos` are right to six digits on every device. WebGL on Windows took Direct3D's own, which are off by up to 7e-5 (0.00007 for the arcsine of 0).
+- **A desktop download no longer waits forever for a host that stopped sending.** `HttpClient.Timeout` ends with the headers of a response, so a connection that stayed open and went silent held the load for good. After 60 seconds without a byte
+  (`HttpClientModelSource.StallTimeout`) the file is asked for again from the bytes already stored; a slow line that moves is left alone. `HuggingFaceClient.DownloadAsync`, `InferenceSession.DownloadBytesChunkedAsync`, `WeightLoader` and the model
+  inspector have the same limit.
 - `HttpClientModelSource` puts the HTTP status into the `HttpRequestException` of a failed download. Without it a file that is not there (404) was taken for a broken connection and asked for five times, for about 15 seconds.
 - **Two tabs that load the same model:** one loads it, the others wait and then open the same files. Before, the second tab wrote parts the first one had stored and could set a finished entry back to "not complete" while the first was
   reading it. New: `IExclusiveModelStore.TryHoldAsync` (one lock of the browser per entry) and `ModelDownloadProgress.InAnotherTab`, true while another tab is loading the file. Removing or clearing an entry that another tab is loading
