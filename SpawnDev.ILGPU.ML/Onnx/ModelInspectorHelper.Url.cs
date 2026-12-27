@@ -64,6 +64,6 @@ public static partial class ModelInspectorHelper
             if (res.StatusCode == HttpStatusCode.PartialContent && res.Content.Headers.ContentRange?.Length is long length && length > 0)
                 return new HttpRangeStream(http, url, length);
         }
-        return await http.GetStreamAsync(url, ct).ConfigureAwait(false);
+        return new StallLimitedStream(await http.GetStreamAsync(url, ct).ConfigureAwait(false), StallLimitedStream.DefaultLimit, url);
     }
 }

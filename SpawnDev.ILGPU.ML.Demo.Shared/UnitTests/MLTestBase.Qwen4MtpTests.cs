@@ -336,6 +336,7 @@ public abstract partial class MLTestBase
                 Kernels.FusedDequantMatMul.ShapedRows = shaped; string what = $"shaped rows {shaped?.ToString() ?? "null"}, drafts {drafts?.ToString() ?? "null"}";
                 using var gen = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(with), 64, ownsStream: true, drafts: drafts);
                 if (gen.Session.HasMtp != expected) throw new Exception($"{what}: the block is {(expected ? "not " : "")}loaded");
+                if (gen.Session.RegisteredOperators.FusedDequant.RowsAlike != expected) throw new Exception($"{what}: rows alike {!expected}");
                 gen.ConfigureRounds = r => r.Sure = 0;       // the tiny model's block is never sure
                 async Task<int[]> Answer(string? strategy) => (await gen.GenerateAsync(prompt, new Preprocessing.GenerationConfig { MaxNewTokens = few ? 6 : 12, Strategy = strategy, TopK = 6, Seed = 5 })).GeneratedTokenIds;
                 var got = await Answer("greedy");

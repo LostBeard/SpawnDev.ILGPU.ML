@@ -90,7 +90,7 @@ public class WeightLoader : IDisposable
         blobRequest.Options.Set(new HttpRequestOptionsKey<bool>("WebAssemblyEnableStreamingResponse"), true);
         using var blobResponse = await _http.SendAsync(blobRequest, HttpCompletionOption.ResponseHeadersRead);
         blobResponse.EnsureSuccessStatusCode();
-        using var blobStream = await blobResponse.Content.ReadAsStreamAsync();
+        using var blobStream = new Hub.StallLimitedStream(await blobResponse.Content.ReadAsStreamAsync(), Hub.StallLimitedStream.DefaultLimit, $"{basePath}/weights_fp16.bin");
 
         // Convert all weights to one contiguous FP32 array, track offsets.
         // Each tensor is aligned to 64 floats (256 bytes) so SubViews don't

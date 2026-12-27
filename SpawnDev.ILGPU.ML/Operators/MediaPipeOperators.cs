@@ -88,7 +88,7 @@ public class LandmarksToMatrixOperator(OperatorRegistry reg) : IOnnxOperator
         var which = ctx.GetInts("points"); int points = ctx.Inputs[0].ElementCount / 3; var s = new MediaPipeKernels.Points
         {
             Left = ctx.GetInt("left"), Right = ctx.GetInt("right"), Count = which.Length, Version = ctx.GetInt("version", 2), OutHeight = ctx.GetInt("out_height"), OutWidth = ctx.GetInt("out_width"), InHeight = ctx.GetInt("in_height"),
-            InWidth = ctx.GetInt("in_width"), Range = ctx.GetInt("range"), Target = ctx.GetFloat("target"), ScaleX = ctx.GetFloat("scale_x", 1f), ScaleY = ctx.GetFloat("scale_y", 1f),
+            InWidth = ctx.GetInt("in_width"), Range = ctx.GetInt("range"), TargetCos = MathF.Cos(ctx.GetFloat("target")), TargetSin = MathF.Sin(ctx.GetFloat("target")), ScaleX = ctx.GetFloat("scale_x", 1f), ScaleY = ctx.GetFloat("scale_y", 1f),
         };
         if (which.Length == 0 || which.Append(s.Left).Append(s.Right).Any(p => p < 0 || p >= points) || s.OutHeight < 1 || s.OutWidth < 1 || s.Version == 1 && s.Range < 1) throw new InvalidOperationException($"Landmarks2TransformMatrix: options that do not fit {points} points");
         OutputShape.Set(ctx, 0, new[] { 1, 4, 4 }); reg.MediaPipe.BoxMatrix(ctx.Inputs[0].Data, reg.IntParamsView(which), ctx.Outputs[0].Data, s);

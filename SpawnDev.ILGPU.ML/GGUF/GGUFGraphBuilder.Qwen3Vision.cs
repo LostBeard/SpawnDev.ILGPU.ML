@@ -19,7 +19,9 @@ public static partial class GGUFGraphBuilder
         Dictionary<string, GGUFLowPWeight> LowPWeights) BuildQwen3Vision(GGUFModel model)
     {
         int width = (int)model.GetMetadataInt("clip.vision.embedding_length"), heads = (int)model.GetMetadataInt("clip.vision.attention.head_count"), blocks = GGUFModel.LayersOf(model.GetMetadataInt("clip.vision.block_count"));
-        int patch = (int)model.GetMetadataInt("clip.vision.patch_size"), merge = (int)model.GetMetadataInt("clip.vision.spatial_merge_size", 2), headDim = width / heads, pixels = 3 * patch * patch;
+        int patch = (int)model.GetMetadataInt("clip.vision.patch_size"), merge = (int)model.GetMetadataInt("clip.vision.spatial_merge_size", 2);
+        if (width <= 0 || heads <= 0 || patch <= 0) throw new InvalidDataException($"vision tower: {width} values wide with {heads} heads, patches of {patch} pixels");
+        int headDim = width / heads, pixels = 3 * patch * patch;
         float eps = model.GetMetadataFloat("clip.vision.attention.layer_norm_epsilon", 1e-6f);
         if (merge != 2 || headDim * heads != width || headDim % 4 != 0) throw new NotSupportedException($"vision tower: merge size {merge}, width {width} with {heads} heads");
         if (model.Tensors.Any(t => t.Name.StartsWith("v.deepstack", StringComparison.Ordinal))) throw new NotSupportedException("vision tower with deepstack layers (Qwen3-VL): their rows go into the first blocks of the language model, which is not built.");

@@ -1978,10 +1978,31 @@ public partial class ElementWiseKernels : IDisposable
     }
 
     // Trig functions
-    private static float AcosOp(float x) => MathF.Acos(x);
+    // Arcsine and arccosine are ours on every device: Direct3D's are off by up to 7e-5, asin(0) included (WebGL, WebGPU on Windows). asin(s) = s + s * R(s^2) up to 0.5; beyond it over the half angle,
+    // asin(x) = pi/2 - 2 asin(sqrt((1 - x) / 2)). R is the rational approximation of FreeBSD's e_asinf.c. At most 2.4 units in the last place in fp32.
+    private static float ArcsineOfHalf(float a)
+    {
+        float z = a > 0.5f ? (1f - a) * 0.5f : a * a, s = a > 0.5f ? MathF.Sqrt(z) : a;
+        return s + s * (z * (1.6666586697e-01f + z * (-4.2743422091e-02f + z * -8.6563630030e-03f)) / (1f + z * -7.0662963390e-01f));
+    }
+    private static float AcosOp(float x)
+    {
+        float a = MathF.Abs(x);
+        if (!(a <= 1f)) return Interop.IntAsFloat(0x7FC00000u);
+        float v = ArcsineOfHalf(a);
+        if (a > 0.5f) return x < 0f ? 3.14159265f - 2f * v : 2f * v;
+        return x < 0f ? 1.57079633f + v : 1.57079633f - v;
+    }
     // Acosh/Asinh/Atanh use mathematical identities — MathF.Acosh etc. cause PTX JIT failure on CUDA
     private static float AcoshOp(float x) => MathF.Log(x + MathF.Sqrt(x * x - 1f));
-    private static float AsinOp(float x) => MathF.Asin(x);
+    private static float AsinOp(float x)
+    {
+        float a = MathF.Abs(x);
+        if (!(a <= 1f)) return Interop.IntAsFloat(0x7FC00000u);
+        float v = ArcsineOfHalf(a);
+        if (a > 0.5f) v = 1.57079633f - 2f * v;
+        return x < 0f ? -v : v;
+    }
     private static float AsinhOp(float x) => MathF.Log(x + MathF.Sqrt(x * x + 1f));
     private static float AtanOp(float x) => MathF.Atan(x);
     private static float AtanhOp(float x) => 0.5f * MathF.Log((1f + x) / (1f - x));

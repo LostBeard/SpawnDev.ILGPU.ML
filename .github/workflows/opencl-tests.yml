@@ -4,6 +4,7 @@ name: OpenCL tests
 #   pocl   new buffers hold garbage and copies run in the background: both stay hidden on NVIDIA (2026-12-25: a bias nobody had set to zero).
 #          It handles barriers wrongly in some kernels: the tests under POCL_WRONG fail here and count as PoCL's fault, because they are right on Intel's driver, and
 #          with POCL_WORK_GROUP_METHOD=cbs. That method is no way out: large kernels do not get through its compiler, and others fail to link.
+#          GgufBatchDecoder_ATableOfEveryType ends the process here: PoCL gives a gather's masked-out lanes wrong addresses (Kernel_RepackQ8_0GroupedImpl), and with cbs its compiler crashes on Kernel_FlashPrefillGqaImpl.
 #          One more under POCL_WRONG, Trellis2_FlashAttentionD40, does not finish here within ten minutes; PromptParts_SameLogitsAsInOnePiece does not with cbs, and is
 #          there because it runs the decoder of the GgufBatchDecoder tests beside it, with the same NaN.
 #   intel  Intel's OpenCL driver for processors.
@@ -60,7 +61,7 @@ jobs:
       if: always()
       env:
         DRIVER: ${{ matrix.driver }}
-        POCL_WRONG: GgufBatchDecoder_DeviceDraws_MatchHostSampler GgufBatchDecoder_MinPAndPresence_MatchHostSampler GgufBatchDecoder_RewindAndVerify_MatchStepByStep PromptParts_SameLogitsAsInOnePiece Lora_Strength_ScalesTheDeltaOnBothEngines SpeculativeGenerator_Greedy_EqualsTheTargetsGreedy Training_DecoderLora_MatchesTrainingForward Training_GeneratorLora_BothEnginesAgree Gemm_Q8_0G_MatchesOracle_AllRoutes Trellis2_FlashAttentionD40_RegisterBlocked_MatchesReference
+        POCL_WRONG: GgufBatchDecoder_DeviceDraws_MatchHostSampler GgufBatchDecoder_MinPAndPresence_MatchHostSampler GgufBatchDecoder_RewindAndVerify_MatchStepByStep PromptParts_SameLogitsAsInOnePiece Lora_Strength_ScalesTheDeltaOnBothEngines SpeculativeGenerator_Greedy_EqualsTheTargetsGreedy Training_DecoderLora_MatchesTrainingForward Training_GeneratorLora_BothEnginesAgree Gemm_Q8_0G_MatchesOracle_AllRoutes GgufBatchDecoder_ATableOfEveryType Trellis2_FlashAttentionD40_RegisterBlocked_MatchesReference
       run: |
         python3 - <<'PY'
         import json, os, sys

@@ -2835,7 +2835,9 @@ public partial class FusedDequantMatMul : IDisposable
         if (!Accepts(type)) throw new NotSupportedException($"ForwardRows: {type}");
         if (IsIQ(type)) { Forward(input, weightQuant, output, M, K, N, type); return; }
         if (_accelerator.AcceleratorType == AcceleratorType.WebGL) { Forward(input, weightQuant, output, M, K, N, type); return; }
-        if (M == 1 ? TryShapedRow(input, weightQuant, output, K, N, type) : TryShapedRows(input, weightQuant, output, M, K, N, type)) return;
+        // int8 activations (Int8ActGemv) are asked for by name and written by the producers before: one row of Q4_K then runs on its own kernel below
+        bool int8 = M == 1 && type == GGMLType.Q4_K && Int8ActGemv && Q4KVec && K % 256 == 0 && (Q4KVecShuffle ?? _accelerator.AcceleratorType == AcceleratorType.Cuda) && CanShuffle32 && CudaCaps.Dp4a(_accelerator);
+        if (!int8 && TakesShaped(type, M, K, N) && (M == 1 ? TryShapedRow(input, weightQuant, output, K, N, type) : TryShapedRows(input, weightQuant, output, M, K, N, type))) return;
         int code = TypeCode(type);
         if (!_rowsParams.TryGetValue((M, K, N, code), out var pb)) { pb = _accelerator.Allocate1D(new[] { M, K, N, code }); _rowsParams[(M, K, N, code)] = pb; }
         var kernel = ForceGenericRows ? null : type switch

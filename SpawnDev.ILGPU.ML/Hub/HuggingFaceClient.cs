@@ -220,7 +220,7 @@ public class HuggingFaceClient
         response.EnsureSuccessStatusCode();
 
         var totalBytes = response.Content.Headers.ContentLength ?? -1;
-        using var stream = await response.Content.ReadAsStreamAsync();
+        using var stream = new StallLimitedStream(await response.Content.ReadAsStreamAsync(), StallLimitedStream.DefaultLimit, url);
 
         var chunks = new List<byte[]>();
         var buffer = new byte[81920];

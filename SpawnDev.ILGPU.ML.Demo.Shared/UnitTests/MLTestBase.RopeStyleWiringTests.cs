@@ -22,9 +22,9 @@ public abstract partial class MLTestBase
         await Task.CompletedTask; // pure graph-construction test; no GPU work needed.
 
         // Taxonomy mirrors llama.cpp's NORM vs NEOX groups.
-        foreach (var a in new[] { "llama", "llama4", "mistral", "minicpm", "granite", "olmo2", "cohere" })
+        foreach (var a in new[] { "llama", "llama4", "mistral", "minicpm", "granite", "olmo", "cohere" })
             if (!GGUFGraphBuilder.UsesNormRope(a)) throw new Exception($"arch '{a}' must use NORM (consecutive-pair) RoPE");
-        foreach (var a in new[] { "qwen", "qwen2", "gemma", "gemma2", "gemma3", "gptoss", "falcon", "phi3" })
+        foreach (var a in new[] { "qwen", "qwen2", "gemma", "gemma2", "gemma3", "gptoss", "falcon", "phi3", "olmo2" })
             if (GGUFGraphBuilder.UsesNormRope(a)) throw new Exception($"arch '{a}' must use NeoX (split-half) RoPE");
 
         // End-to-end production wiring: BuildGraph must stamp the right 'interleaved' on every RoPE node.

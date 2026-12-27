@@ -23,6 +23,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 {
     private readonly Accelerator _accelerator;
     private readonly OperatorRegistry _registry;
+    /// <summary>The operators this session runs with (tests: which way one of them took).</summary>
+    internal OperatorRegistry RegisteredOperators => _registry;
     /// <summary>The attention kernels of this session (tests read which of them served it).</summary>
     internal Kernels.FusedAttentionKernel FusedAttention => _registry.FusedAttention;
     private readonly GraphExecutor _executor;
@@ -2972,7 +2974,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         session.GgufModel = ggufModel;
         session._denseAttentionLimit = GGUF.GGUFGraphBuilder.DenseAttentionLimit(ggufModel);
         session.ReadPromptsInParts(ggufModel, graph, lastPositionLogits); GGUF.GgufSupport.Warn(ggufModel);
-        if (mtpGraph != null) session._mtp = new MtpBlock(mtpGraph, graph, cpuWeightsAll, ggufModel);
+        if (mtpGraph != null) { session._mtp = new MtpBlock(mtpGraph, graph, cpuWeightsAll, ggufModel); session._registry.FusedDequant.RowsAlike = true; }
         return session;
         }
         catch
@@ -3998,7 +4000,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
             var contentLength = response.Content.Headers.ContentLength;
             bool encoded = response.Content.Headers.ContentEncoding.Count > 0;
             expectedLength = encoded ? null : contentLength;
-            using var stream = await response.Content.ReadAsStreamAsync();
+            using var stream = new Hub.StallLimitedStream(await response.Content.ReadAsStreamAsync(), Hub.StallLimitedStream.DefaultLimit, url);
 
             // If content length is known, read in 1MB chunks with progress
             if (contentLength.HasValue && contentLength.Value > 0)

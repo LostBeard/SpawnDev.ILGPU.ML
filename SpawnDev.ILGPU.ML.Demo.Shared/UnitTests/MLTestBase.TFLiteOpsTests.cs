@@ -62,7 +62,8 @@ public abstract partial class MLTestBase
                 int n = want.Values.Length; if (n == 0) continue;
                 using var copy = accelerator.Allocate1D<float>(n); copy.View.CopyFrom(t.Data.SubView(0, n)); var g = await copy.CopyToHostAsync<float>(0, n);
                 double within = c.Within > 0 ? c.Within : want.Type == "float32" ? 1e-6 + 2e-5 * want.Values.Where(float.IsFinite).Select(v => Math.Abs((double)v)).DefaultIfEmpty(0).Max() : 0; int wrong = 0; string? first = null;
-                for (int i = 0; i < n; i++) if (!(g[i].Equals(want.Values[i]) || Math.Abs((double)g[i] - want.Values[i]) <= within)) { wrong++; first ??= $"{name}[{i}] is {g[i]}, want {want.Values[i]}"; }
+                double ulps = c.Within > 0 && want.Type == "float32" ? 4 * 1.2e-7 : 0;      // a case's own limit is an absolute one; a value of 65 cannot be closer than its last places
+                for (int i = 0; i < n; i++) if (!(g[i].Equals(want.Values[i]) || Math.Abs((double)g[i] - want.Values[i]) <= within + ulps * Math.Abs((double)want.Values[i]))) { wrong++; first ??= $"{name}[{i}] is {g[i]}, want {want.Values[i]}"; }
                 if (wrong > 0) return $"{first} ({wrong} of {n} differ)";
             }
             if (number != wanted.Length || got.Count != number) return $"{number} outputs of {got.Count}, want {wanted.Length}";

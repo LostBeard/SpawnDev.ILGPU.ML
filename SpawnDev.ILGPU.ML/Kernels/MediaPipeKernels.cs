@@ -117,8 +117,8 @@ public class MediaPipeKernels(Accelerator accelerator)
         public int Left, Right, Count, Version;
         /// <summary>The picture that will be cut out; the first version also states the one that is cut (a width of 0 otherwise) and the range the points' coordinates have.</summary>
         public int OutHeight, OutWidth, InHeight, InWidth, Range;
-        /// <summary>The angle the line shall have afterwards, and how much larger than its points the box is.</summary>
-        public float Target, ScaleX, ScaleY;
+        /// <summary>Cosine and sine of the angle the line shall have afterwards, and how much larger than its points the box is.</summary>
+        public float TargetCos, TargetSin, ScaleX, ScaleY;
     }
 
     /// <summary>The 4 x 4 matrix for <see cref="Transformed"/> that cuts out the turned box around some points of a face: (x, y, z) a point in <paramref name="points"/>, their numbers in <paramref name="which"/>.</summary>
@@ -127,7 +127,10 @@ public class MediaPipeKernels(Accelerator accelerator)
     private static void BoxMatrixImpl(Index1D i, V points, ArrayView1D<int, Stride1D.Dense> which, V output, Points s)
     {
         float dy = points[3 * s.Right + 1] - points[3 * s.Left + 1], dx = points[3 * s.Right] - points[3 * s.Left];
-        float turn = s.Version == 1 ? -MathF.Atan(dy / dx) : s.Target - MathF.Atan2(dy, dx), cos = MathF.Cos(turn), sin = MathF.Sin(turn);
+        // the turn from the line's own angle, without computing an angle: a device's atan, sine and cosine are only good to about four digits (Direct3D)
+        float length = MathF.Sqrt(dx * dx + dy * dy), lineCos = length > 0f ? dx / length : 1f, lineSin = length > 0f ? dy / length : 0f, cos, sin;
+        if (s.Version == 1) { cos = MathF.Abs(lineCos); sin = lineCos < 0f ? lineSin : -lineSin; }       // -atan(dy / dx): a line that points to the left counts as the one to the right
+        else { cos = s.TargetCos * lineCos + s.TargetSin * lineSin; sin = s.TargetSin * lineCos - s.TargetCos * lineSin; }
         float minX = 0f, maxX = 0f, minY = 0f, maxY = 0f;
         for (int k = 0; k < s.Count; k++)
         {

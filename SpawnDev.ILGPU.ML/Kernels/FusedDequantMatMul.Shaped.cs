@@ -12,8 +12,8 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 public partial class FusedDequantMatMul
 {
     /// <summary>
-    /// One to eight rows times a Q8_0 / Q4_K / Q5_K / Q6_K matrix on the kernels laid out by shape, each row with the bits it has alone. Null: on CUDA, where they are measured. True: wherever
-    /// <see cref="ShapeOf"/> finds a layout (not WebGL, not Wasm); false: nowhere. Env GGUF_SHAPED_ROWS=1 / 0.
+    /// One to eight rows times a Q8_0 / Q4_K / Q5_K / Q6_K matrix on the kernels laid out by shape, each row with the bits it has alone. Null: on CUDA, for the types and shapes they are the faster ones for
+    /// (<see cref="ShapedIsFaster"/>), and for all in a model that drafts (<see cref="RowsAlike"/>). True: wherever <see cref="ShapeOf"/> finds a layout (not WebGL, not Wasm); false: nowhere. Env GGUF_SHAPED_ROWS=1 / 0.
     /// MEASURED (tools/llm-bench/q8_rows_bench.cs, RTX 4070, all Q8_0 products of Qwen4-35B-A3B's 40 blocks): 1 row 4.2 ms, 2 rows 6.3, 4 rows 9.3, 5 rows 11.0, 8 rows 22.4; the kernels before 4.9 / 12.1 / 14.4 / 16.0 / 22.4.
     /// </summary>
     public static bool? ShapedRows = Environment.GetEnvironmentVariable("GGUF_SHAPED_ROWS") switch { "1" => true, "0" => false, _ => null };
@@ -21,6 +21,31 @@ public partial class FusedDequantMatMul
     internal static bool ShapedRowsServe(Accelerator accelerator)
         => accelerator.AcceleratorType is not (AcceleratorType.WebGL or AcceleratorType.Wasm) && (ShapedRows ?? accelerator.AcceleratorType == AcceleratorType.Cuda);
     private const int ShapedMaxThreads = 128;
+    /// <summary>Several rows shall each have the bits of one row alone, which only the shaped kernels promise for every type: a model that checks its own drafts (set by the session that loads its block).</summary>
+    internal bool RowsAlike { get; set; }
+
+    private bool TakesShaped(GGMLType type, int M, int K, int N)
+        => !ForceGenericRows && ShapedRowsServe(_accelerator) && (ShapedRows == true || RowsAlike || ShapedIsFaster(type, M, K, N, MmvTensorCores && CudaCaps.TensorCores(_accelerator)));
+
+    /// <summary>
+    /// Where the shaped kernels beat the ones before them. MEASURED 2026-12-26 (RTX 4070, 1 / 2 / 4 / 8 rows over K 256..14336 and N 256..131072; before us / shaped us):
+    /// Q5_K, which had no vector kernel: one row 1.0-7.9, 2 rows 1.1-4.7 for large matrices, 4 rows 0.8-1.0. Q8_0: one row 0.9-4.2, 2 and 4 rows 0.9-5.7, 8 rows of small matrices 0.4-1.0.
+    /// Q4_K: one short row (K up to 1024) 1.0-5.7, few outputs 1.0-1.9, else 0.92-1.08; several rows 0.15-0.9 against the tensor cores, and without those 1.1-6.1 only for short rows with many outputs.
+    /// Q6_K: 1.2-1.9 for one row of 256, else 0.53-1.05 (the head of Qwen3-1.7B, 2048 -> 151,936: 555 us before, 898 shaped); several rows 0.2-0.9.
+    /// </summary>
+    /// <param name="tensorCores">Whether several rows of Q4_K and Q6_K would run on the tensor cores.</param>
+    internal static bool ShapedIsFaster(GGMLType type, int M, int K, int N, bool tensorCores)
+    {
+        bool shortRow = (type == GGMLType.Q6_K ? K / 16 : K / 64) <= 16;
+        return type switch
+        {
+            GGMLType.Q8_0 => M <= 4 || N > 2048,
+            GGMLType.Q5_K => M == 1 || M == 2 && (N >= 8192 || (long)K * N >= 1L << 22),
+            GGMLType.Q4_K => M == 1 ? shortRow || N <= 1024 : !tensorCores && shortRow && N >= 8192,
+            GGMLType.Q6_K => shortRow && (M == 1 ? N >= 2048 : N >= 8192 && (M == 2 || !tensorCores)),
+            _ => false,
+        };
+    }
 
     /// <summary>
     /// The group for one row times a [<paramref name="N"/>][<paramref name="K"/>] matrix: <c>Sets</c> sets of four outputs, <c>Lanes</c> threads each; (0, 0)
@@ -39,10 +64,9 @@ public partial class FusedDequantMatMul
     private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>? _shapedQ8, _shapedQ6;
     private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView<W16>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>? _shapedQ4, _shapedQ5;
 
-    /// <summary>output[N] = weight [N][K] x input[K] on the shaped kernel; false, and nothing launched, where it is off or does not apply.</summary>
+    /// <summary>output[N] = weight [N][K] x input[K] on the shaped kernel; false, and nothing launched, where it does not apply.</summary>
     private bool TryShapedRow(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> output, int K, int N, GGMLType type)
     {
-        if (ForceGenericRows || !ShapedRowsServe(_accelerator)) return false;
         var (lanes, sets) = ShapeOf(type, K, N, _accelerator.MaxGroupSize.X);
         bool wide = type is GGMLType.Q4_K or GGMLType.Q5_K;             // 16-byte weight loads
         if (lanes == 0 || (((IContiguousArrayView)input.BaseView).IndexInBytes & 15) != 0
@@ -156,11 +180,10 @@ public partial class FusedDequantMatMul
     private Action<KernelConfig, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>? _shapedRowsQ8;
 
     /// <summary>output [M, N] = weight [N][K] x input [M, K] for 2..<see cref="RowsMax"/> rows, the group laid out as for one row and each row with the bits it has alone; false where
-    /// it is off or does not apply. Q8_0 has a kernel for several rows. Q4_K, Q5_K and Q6_K run the one-row kernel once a row: a kernel like Q8_0's was slower for the first two (4 rows of Q5_K 2048 -> 8192:
+    /// it does not apply. Q8_0 has a kernel for several rows. Q4_K, Q5_K and Q6_K run the one-row kernel once a row: a kernel like Q8_0's was slower for the first two (4 rows of Q5_K 2048 -> 8192:
     /// 566 us, one by one 274) and within 8 % for Q6_K. The head of Qwen4-35B-A3B (Q6_K, 2048 -> 248,320) at 5 rows, RTX 2060: 7.7 ms, the word-wise rows kernel 11.7.</summary>
     private bool TryShapedRows(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<byte, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> output, int M, int K, int N, GGMLType type)
     {
-        if (ForceGenericRows || !ShapedRowsServe(_accelerator)) return false;
         var (lanes, sets) = ShapeOf(type, K, N, _accelerator.MaxGroupSize.X);
         if (type != GGMLType.Q8_0)
         {

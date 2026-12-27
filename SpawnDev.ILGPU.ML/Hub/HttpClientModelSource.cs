@@ -31,6 +31,13 @@ public class HttpClientModelSource : ICachingModelSource
     /// <summary>Minimum gap between progress reports. The final report is always sent.</summary>
     public int ProgressIntervalMs { get; set; } = 100;
 
+    /// <summary>
+    /// How long a download may wait for the next bytes before the connection counts as broken and the file is asked for again from the bytes already
+    /// stored. It starts again with every chunk that arrives, so a slow line never trips it. Without it a host that stopped sending in the middle of a file
+    /// held the download, and everyone waiting for it, forever (<see cref="HttpClient.Timeout"/> ends with the headers).
+    /// </summary>
+    public TimeSpan StallTimeout { get; set; } = StallLimitedStream.DefaultLimit;
+
     /// <summary>Git revision requested (only <c>main</c> is on the models host; any other comes from Hugging Face).</summary>
     public string Revision { get; set; } = "main";
 
@@ -208,7 +215,7 @@ public class HttpClientModelSource : ICachingModelSource
         progress?.Report(new ModelDownloadProgress(written, total, resumed));
         _active[key] = new ActiveModelDownload(key, url, written, total, resumed, 0);
 
-        var body = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        var body = new StallLimitedStream(await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false), StallTimeout, url);
         await using (body.ConfigureAwait(false))
         {
             var dest = await _store.OpenWriteAsync(key, resumeFrom, ct).ConfigureAwait(false);

@@ -2,7 +2,7 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
-## Unreleased
+## 5.8.86
 
 Needs SpawnDev.ILGPU 5.4.99 (math functions, sorts and scans on WebGPU faster and more exact, a second model in the same page loads after `CompilerCachePolicy` released the first one's caches, no more compiler crashes on Intel's OpenCL; recorded WebGPU steps that stop on the device
 and go on since 5.4.97).
@@ -188,9 +188,15 @@ and go on since 5.4.97).
 - A GGUF read straight over HTTP in the browser (`FetchRangeStream`) is read in the order of the file, and a range request after a jump begins small. Before, the loader jumped about in the file and each jump asked for 64 MB: by its header, a
   model of 676 MB (Qwen2.5 0.5B) took 3.3 GB. Loads through the model cache were not affected.
 - Many small ranges of a model in browser storage are read in one call: 32,768 rows in 0.35 s, one by one about 35 s.
+- **Decoding on CUDA has kernels laid out by the shape of the matrix,** for the types and shapes they are the faster ones for. RTX 4070, times as fast as before: Q5_K 1.0 to 7.9 (it had no vector kernel), Q8_0 0.9 to 4.2, Q4_K with rows of up to 1,024 values 1.0 to 5.7,
+  Q6_K with rows of 256 values 1.2 to 1.9. `FusedDequantMatMul.ShapedRows` (`GGUF_SHAPED_ROWS=1` / `0`) turns them on or off for all.
 
 **Fixed**
 
+- `Asin` and `Acos` are right to six digits on every device. WebGL on Windows took Direct3D's own, which are off by up to 7e-5 (0.00007 for the arcsine of 0).
+- **A desktop download no longer waits forever for a host that stopped sending.** `HttpClient.Timeout` ends with the headers of a response, so a connection that stayed open and went silent held the load for good. After 60 seconds without a byte
+  (`HttpClientModelSource.StallTimeout`) the file is asked for again from the bytes already stored; a slow line that moves is left alone. `HuggingFaceClient.DownloadAsync`, `InferenceSession.DownloadBytesChunkedAsync`, `WeightLoader` and the model
+  inspector have the same limit.
 - `HttpClientModelSource` puts the HTTP status into the `HttpRequestException` of a failed download. Without it a file that is not there (404) was taken for a broken connection and asked for five times, for about 15 seconds.
 - **Two tabs that load the same model:** one loads it, the others wait and then open the same files. Before, the second tab wrote parts the first one had stored and could set a finished entry back to "not complete" while the first was
   reading it. New: `IExclusiveModelStore.TryHoldAsync` (one lock of the browser per entry) and `ModelDownloadProgress.InAnotherTab`, true while another tab is loading the file. Removing or clearing an entry that another tab is loading
@@ -232,6 +238,11 @@ and go on since 5.4.97).
 
 - **A new `TrainableModel` starts with a bias of zero on every driver.** Its buffer was allocated and never written, and the first forward pass read it. NVIDIA hands out cleared memory, so nothing showed there; on PoCL, an OpenCL driver
   for processors, the network started with garbage and did not learn. ML's OpenCL tests now also run on GitHub's machines, which have no GPU, with PoCL and with Intel's OpenCL driver for processors (`.github/workflows/opencl-tests.yml`).
+
+**Files from strangers**
+
+- **Security: a TensorFlow Lite file whose tables lie far apart** could keep `TFLiteLoader.LoadFromStreamAsync` and `InferenceSession.CreateFromTFLiteStreamAsync` busy without end in sight: it was parsed from the start for each of them. Up to 5.8.85.
+- A GGUF file whose number of attention heads is 0 or a list with a number for each layer, or whose vision tower does not say how wide it is, is refused with a message that says so. It ended in a division by zero.
 
 ## 5.8.85
 
