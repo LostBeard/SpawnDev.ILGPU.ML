@@ -143,4 +143,38 @@ public abstract partial class MLTestBase
         }
         var line = string.Join("; ", notes); Console.WriteLine("[DownloadCheck] " + line); return line;
     });
+
+    /// <summary>
+    /// Two tabs want the same file while downloads are checked (two cache objects, as two pages have them; the browser's lock on the entry is between them). One loads and checks it, the other waits and takes what is stored. When it
+    /// arrives damaged in the first tab, that one fails and the file goes; the second tab then loads it itself and gets a whole one: it never sees the damaged bytes. (Lore, 2026-12-27)
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task<string> HttpModelDownloader_TwoTabsAndACheckedDownload() => await RunTest(async accelerator =>
+    {
+        var js = RequireBrowserRuntime(); bool was = HttpModelDownloader.CheckDownloads; string key = OpfsModelCache.UrlToCacheKey(CheckedUrl) + ".tabs"; const string Dir = "ilgpu-ml-test-check-tabs";
+        OpfsModelCache Tab() { var c = new OpfsModelCache(js) { CacheDirectoryName = Dir, PartBytes = 256 * 1024 }; c.Downloader.MinSegmentBytes = 64 * 1024; c.Downloader.SegmentBytes = 128 * 1024; return c; }
+        using var one = Tab(); using var two = Tab(); if (!await one.IsAvailableAsync()) throw new UnsupportedTestException("OPFS unavailable in this context");
+        async Task<string> HashAsync(Task<Stream> open) { await using var s = await open; var b = new byte[s.Length]; s.Position = 0; await s.ReadExactlyAsync(b); return Convert.ToHexStringLower(SHA256.HashData(b)); }
+        try
+        {
+            HttpModelDownloader.CheckDownloads = true; await one.RemoveAsync(key);
+            var a = HashAsync(one.OpenOrDownloadAsync(CheckedUrl, key)); var b = HashAsync(two.OpenOrDownloadAsync(CheckedUrl, key)); string sha = await a;
+            if (await b != sha) throw new Exception("the two tabs have other bytes");
+            var (first, second) = (one.Downloader, two.Downloader); if (first.LastDownloadBytes == 0) (first, second) = (second, first);
+            if (first.LastCheckedSha256 != sha) throw new Exception($"the tab that loaded it did not check it: {first.LastNotChecked}");
+            if (second.LastDownloadBytes != 0 || second.LastCheckedSha256 != null) throw new Exception($"the other tab fetched {second.LastDownloadBytes} bytes, checked {second.LastCheckedSha256}");
+            if ((await two.GetContentIdAsync(key))?.Sha256 != sha) throw new Exception("the other tab does not see the recorded id");
+
+            // damaged on its way into the first tab only
+            await one.RemoveAsync(key); int changed = 0;
+            HttpModelDownloader.DamagePart = (k, start, part) => { if (k == key && start > 300_000 && Interlocked.Increment(ref changed) == 1) part[5] ^= 1; };
+            var bad = one.OpenOrDownloadAsync(CheckedUrl, key); await Task.Delay(1); var good = HashAsync(two.OpenOrDownloadAsync(CheckedUrl, key)); int failed = 0;
+            try { await using var s = await bad; } catch (ModelDamagedException) { failed++; }
+            try { if (await good != sha) throw new Exception("a tab was given damaged bytes"); } catch (ModelDamagedException) { failed++; }
+            if (changed == 0) throw new Exception("setup: nothing was changed"); if (failed != 1) throw new Exception($"{failed} tabs were told of the one damaged download");
+            if ((await one.GetContentIdAsync(key))?.Sha256 != sha) throw new Exception("what is stored in the end is not the checked file");
+            return "one tab loads and checks, the other takes it; damaged for one, whole for the other";
+        }
+        finally { HttpModelDownloader.DamagePart = null; HttpModelDownloader.CheckDownloads = was; try { await one.RemoveAsync(key); } catch { /* the next run removes it */ } }
+    });
 }
