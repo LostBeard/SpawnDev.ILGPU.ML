@@ -2,7 +2,7 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
-## Unreleased
+## 5.8.86
 
 Needs SpawnDev.ILGPU 5.4.99 (math functions, sorts and scans on WebGPU faster and more exact, a second model in the same page loads after `CompilerCachePolicy` released the first one's caches, no more compiler crashes on Intel's OpenCL; recorded WebGPU steps that stop on the device
 and go on since 5.4.97).
@@ -238,6 +238,11 @@ and go on since 5.4.97).
 
 - **A new `TrainableModel` starts with a bias of zero on every driver.** Its buffer was allocated and never written, and the first forward pass read it. NVIDIA hands out cleared memory, so nothing showed there; on PoCL, an OpenCL driver
   for processors, the network started with garbage and did not learn. ML's OpenCL tests now also run on GitHub's machines, which have no GPU, with PoCL and with Intel's OpenCL driver for processors (`.github/workflows/opencl-tests.yml`).
+
+**Files from strangers**
+
+- **Security: a TensorFlow Lite file whose tables lie far apart** could keep `TFLiteLoader.LoadFromStreamAsync` and `InferenceSession.CreateFromTFLiteStreamAsync` busy without end in sight: it was parsed from the start for each of them. Up to 5.8.85.
+- A GGUF file whose number of attention heads is 0 or a list with a number for each layer, or whose vision tower does not say how wide it is, is refused with a message that says so. It ended in a division by zero.
 
 ## 5.8.85
 
