@@ -829,6 +829,8 @@ public partial class FusedDequantMatMul : IDisposable
             throw new ArgumentException(
                 $"K={K} is not a multiple of the {type} block size {blockElems} — not a valid " +
                 "GGUF quantized tensor row.");
+        // CPU / Velocity: IQ4_XS has a hand-written AVX2 path (FusedDequantMatMul.CpuIQ4.cs); the other IQ types go on to IqForward
+        if (IsIQ(type) && TryCpuSimd(input, weightQuant, output, M, K, N, type)) return;
         if (IsIQ(type)) { IqForward(input, weightQuant, output, M, K, N, type); return; }
 
         if (!_paramsBufs.TryGetValue((M, K, N), out var paramsBuf))
@@ -847,6 +849,7 @@ public partial class FusedDequantMatMul : IDisposable
         }
 
         if (TryWasm(input, intView, output, M, K, N, type switch { GGMLType.F16 => 7, GGMLType.BF16 => 8, _ => TypeCode(type) })) return;
+        if (TryCpuSimd(input, weightQuant, output, M, K, N, type)) return;   // CPU / Velocity: hand-written AVX2 on the GGUF blocks in place
 
         // F16 / BF16 (two bytes a value): one row to eight on ForwardRows' kernel, more on the tiled GEMM, WebGL on the per-element kernel; all through DecodeOf
         if (type is GGMLType.F16 or GGMLType.BF16)

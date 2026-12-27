@@ -117,6 +117,7 @@ public class SliceKernel : IDisposable
         if (starts.Length != rank || steps.Length != rank || outShape.Length != rank || inStrides.Length != rank)
             throw new ArgumentException("starts/steps/outShape/inStrides must each be length == rank");
         if (totalOutput <= 0) return;
+        if (CpuOps.TrySlice(_accelerator, input, output, starts, steps, outShape, inStrides, rank, totalOutput)) return;   // CPU / Velocity: on the host
 
         EnsureLoaded();
 

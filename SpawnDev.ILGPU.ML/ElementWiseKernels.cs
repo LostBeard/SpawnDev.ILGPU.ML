@@ -652,14 +652,20 @@ public partial class ElementWiseKernels : IDisposable
     public void GELU(ArrayView1D<float, Stride1D.Dense> input,
         ArrayView1D<float, Stride1D.Dense> output, int count)
     {
+        if (Kernels.CpuOps.TryActivate(_accelerator, input, output, count, 4, "Gelu")) return;   // CPU / Velocity: on the host
         GeluKernel(count, input, output);
     }
 
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>? _geluTanhKernel;
     private static void GELUTanhImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output) => output[idx] = Trellis2.KernelMath.Activate(input[idx], 2);
     /// <summary>GELU in its tanh form (ONNX approximate = "tanh", PyTorch gelu_pytorch_tanh): up to 5e-4 from the exact one.</summary>
+    // public void GELUTanh(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int count)
+    //     => (_geluTanhKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(GELUTanhImpl))(count, input, output);
     public void GELUTanh(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int count)
-        => (_geluTanhKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(GELUTanhImpl))(count, input, output);
+    {
+        if (Kernels.CpuOps.TryActivate(_accelerator, input, output, count, 2, "GeluTanh")) return;   // CPU / Velocity: on the host
+        (_geluTanhKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>>(GELUTanhImpl))(count, input, output);
+    }
 
     public void ReLU(ArrayView1D<float, Stride1D.Dense> input,
         ArrayView1D<float, Stride1D.Dense> output, int count)
@@ -700,6 +706,7 @@ public partial class ElementWiseKernels : IDisposable
         ArrayView1D<float, Stride1D.Dense> b,
         ArrayView1D<float, Stride1D.Dense> output, int count)
     {
+        if (Kernels.CpuOps.TryAdd(_accelerator, a, b, output, count)) return;
         AddKernel(count, a, b, output);
     }
 
@@ -707,6 +714,7 @@ public partial class ElementWiseKernels : IDisposable
         ArrayView1D<float, Stride1D.Dense> b,
         ArrayView1D<float, Stride1D.Dense> output, int count)
     {
+        if (Kernels.CpuOps.TryMul(_accelerator, a, b, output, count)) return;
         MulKernel(count, a, b, output);
     }
 
@@ -714,6 +722,7 @@ public partial class ElementWiseKernels : IDisposable
     public void AddBias(ArrayView1D<float, Stride1D.Dense> data,
         ArrayView1D<float, Stride1D.Dense> bias, int totalElements, int C)
     {
+        if (Kernels.CpuOps.TryAddBias(_accelerator, data, bias, totalElements, C)) return;
         AddBiasKernel(totalElements, data, bias, C);
     }
 
@@ -765,6 +774,7 @@ public partial class ElementWiseKernels : IDisposable
         ArrayView1D<float, Stride1D.Dense> scale,
         ArrayView1D<float, Stride1D.Dense> output, int totalElements, int C)
     {
+        if (Kernels.CpuOps.TryBroadcastMul(_accelerator, input, scale, output, totalElements, C)) return;
         BroadcastMulKernel(totalElements, input, scale, output, C);
     }
 
@@ -1106,6 +1116,7 @@ public partial class ElementWiseKernels : IDisposable
     public void AddInPlace(ArrayView1D<float, Stride1D.Dense> data,
         ArrayView1D<float, Stride1D.Dense> other, int count)
     {
+        if (Kernels.CpuOps.TryAdd(_accelerator, data, other, data, count)) return;
         AddInPlaceKernel(count, data, other);
     }
 
@@ -1712,7 +1723,10 @@ public partial class ElementWiseKernels : IDisposable
     public void Neg(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int count)
     { NegKernel(count, input, output); }
     public void Reciprocal(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int count)
-    { ReciprocalKernel(count, input, output); }
+    {
+        if (Kernels.CpuOps.TryReciprocal(_accelerator, input, output, count)) return;   // CPU / Velocity: on the host
+        ReciprocalKernel(count, input, output);
+    }
     public void Erf(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, int count)
     { ErfKernel(count, input, output); }
     public void Where(ArrayView1D<float, Stride1D.Dense> cond, ArrayView1D<float, Stride1D.Dense> x,

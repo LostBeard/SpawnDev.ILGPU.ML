@@ -31,7 +31,11 @@ internal static class LowPWeightDispatch
         switch (b.DType)
         {
             case TensorDataType.Float16: mm.MatMulLowPWeight(a, b.AsView<global::ILGPU.Half>(), c, M, K, N); break;
-            case TensorDataType.BFloat16: mm.MatMulLowPWeight(a, b.AsView<BFloat16>(), c, M, K, N); break;
+            // case TensorDataType.BFloat16: mm.MatMulLowPWeight(a, b.AsView<BFloat16>(), c, M, K, N); break;
+            case TensorDataType.BFloat16:
+                // CPU / Velocity: on the host in f32 FMA (FusedDequantMatMul.CpuBf16.cs); false = the generic kernel
+                if (!FusedDequantMatMul.TryCpuMatMulBf16(a, b.AsView<BFloat16>(), c, M, K, N)) mm.MatMulLowPWeight(a, b.AsView<BFloat16>(), c, M, K, N);
+                break;
             case TensorDataType.Float8E4M3: mm.MatMulLowPWeight(a, b.AsView<Float8E4M3>(), c, M, K, N); break;
             case TensorDataType.Float8E5M2: mm.MatMulLowPWeight(a, b.AsView<Float8E5M2>(), c, M, K, N); break;
             default: throw Unexpected(b);
