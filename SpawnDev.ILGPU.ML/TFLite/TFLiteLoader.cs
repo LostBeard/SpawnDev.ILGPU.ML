@@ -34,7 +34,7 @@ public static class TFLiteLoader
     {
         var file = new SparseFile(stream.Length);
         await file.LoadAsync(stream, 0, 64 << 10, ct).ConfigureAwait(false);
-        while (true)
+        for (int pass = 0; ; pass++)
         {
             List<(int Offset, int Length)> ranges;
             try
@@ -46,8 +46,9 @@ public static class TFLiteLoader
             }
             catch (MissingBytesException ex) { ranges = ex.Ranges; }
             int added = 0;
-            // one miss = the tables go on there: read ahead. Many = the buffers' scattered headers: a page each.
-            foreach (var (offset, length) in ranges) added += await file.LoadAsync(stream, offset, ranges.Count == 1 ? Math.Max(length, 64 << 10) : length, ct).ConfigureAwait(false);
+            // one miss = the tables go on there: read ahead. Many = the buffers' scattered headers: a page each. Every pass parses from the start, and ordinary files need less than ten: after 16 each reads twice as far as the last, up to 16 MB.
+            int ahead = pass < 16 ? 64 << 10 : 64 << (10 + Math.Min(pass - 15, 8));
+            foreach (var (offset, length) in ranges) added += await file.LoadAsync(stream, offset, Math.Max(length, ranges.Count == 1 ? ahead : pass < 16 ? 0 : ahead / ranges.Count), ct).ConfigureAwait(false);
             if (added == 0) throw new InvalidDataException("TFLite: the parser asks for bytes it already has");
         }
     }

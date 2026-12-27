@@ -65,9 +65,16 @@ public abstract partial class MLTestBase
     [TestMethod]
     public async Task StrangersFiles_GraphSides() => await RunPureTest(async () =>
     {
-        foreach (var (key, value) in new (string, ulong)[] { ("attention.head_count_kv", 1 << 20), ("attention.head_count_kv", 2), ("attention.key_length", 1 << 18), ("attention.head_count", 3), ("rope.dimension_count", 8) }) await SfRefused($"a graph with {key} of {value}", () => GGUFGraphBuilder.BuildGraph(SfQwen(n => n[key] = value)));
+        foreach (var (key, value) in new (string, ulong)[] { ("attention.head_count_kv", 1 << 20), ("attention.head_count_kv", 2), ("attention.key_length", 1 << 18), ("attention.head_count", 3), ("attention.head_count", 0), ("attention.head_count", 1ul << 32), ("rope.dimension_count", 8) }) await SfRefused($"a graph with {key} of {value}", () => GGUFGraphBuilder.BuildGraph(SfQwen(n => n[key] = value)));
         foreach (var (name, dims) in new (string, long[])[] { ("output_norm.weight", [4]), ("blk.1.ffn_norm.weight", [4]), ("blk.1.attn_q_norm.weight", [2]), ("blk.1.attn_v.weight", [8, 2]), ("blk.1.attn_q.weight", [8, 16]), ("blk.1.attn_k.weight", [8, 2, 1]) }) await SfRefused($"a graph with {name} of ({string.Join(", ", dims)})", () => GGUFGraphBuilder.BuildGraph(SfQwen(null, t => t[name] = dims)));
         await SfRefused("a cache for a million heads", () => GGUFGraphBuilder.GetLayerAttnConfig(SfQwen(n => n["attention.head_count_kv"] = 1 << 20), 1, 2, 1, 4)); await SfRefused("a cache for heads and no tensors", () => GGUFGraphBuilder.GetLayerAttnConfig(new GGUFModel(), 0, 2, 1 << 20, 4));
+        var list = SfQwen(); list.Metadata["qwen3.attention.head_count"] = new[] { 2, 2 }; await SfRefused("a graph with a list of head counts", () => GGUFGraphBuilder.BuildGraph(list)); Sf(!GgufSupport.Of(list).Runs, "the header check of a list of head counts");
+        Sf(list.GetMetadataInt("qwen3.attention.head_count", 7) == 7 && list.GetMetadataFloat("qwen3.attention.head_count", 7) == 7 && list.GetMetadataIntArray("qwen3.attention.head_count") is [2, 2], "a list in the metadata is no number");
+        foreach (string none in new[] { "embedding_length", "attention.head_count", "patch_size" })
+        {
+            var tower = GGUFParser.Parse(SfGguf(new (string, ulong)[] { ("embedding_length", 8), ("attention.head_count", 2), ("patch_size", 2), ("block_count", 1) }.Where(n => n.Item1 != none).Select(n => ("clip.vision." + n.Item1, n.Item2)).ToArray(), [], [], "clip"));
+            tower.Metadata["clip.projector_type"] = "qwen3vl_merger"; await SfRefused($"a vision tower without {none}", () => GGUFGraphBuilder.BuildGraph(tower));
+        }
         await SfRefused("a bias of 4 for a norm of 8", () => GGUFGraphBuilder.BuildGraph(SfQwen(null, t => t["output_norm.bias"] = [4], "gpt2")));
     });
 

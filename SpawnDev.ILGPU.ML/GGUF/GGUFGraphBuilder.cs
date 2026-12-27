@@ -117,6 +117,7 @@ public static partial class GGUFGraphBuilder
         int embedDim = (int)model.EmbeddingLength;
         int nLayers = TrunkLayerCount(model);
         int nHeads = (int)model.AttentionHeadCount;
+        if (nHeads <= 0) throw new InvalidDataException($"GGUF: {model.Architecture}.attention.head_count is {(model.Metadata.GetValueOrDefault($"{model.Architecture}.attention.head_count") is Array ? "a list with a number for each layer, which is not supported" : nHeads.ToString())}");
         int nKVHeads = (int)model.AttentionHeadCountKV;
         if (nKVHeads == 0) nKVHeads = nHeads;
         int headDim = embedDim / nHeads;
