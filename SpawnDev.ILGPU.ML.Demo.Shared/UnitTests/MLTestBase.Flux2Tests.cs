@@ -311,6 +311,15 @@ public abstract partial class MLTestBase
         await pipe.RunManyAsync(new Flux2Request { Prompt = "a knight in plate armor, full body, white background" }, new[] { 5 });
         Ur_Expect(encLoads == 1, $"the cached prompt embeddings spared the encoder (loads {encLoads})");
         Ur_Expect(trfLoads == trfAfterKeep, $"a kept transformer is not loaded again (loads {trfLoads}, expected {trfAfterKeep})");
+        // and nothing stays behind on the device
+        var held = new List<long>();
+        for (int seed = 7; seed < 13; seed++)
+        {
+            await pipe.RunManyAsync(new Flux2Request { Prompt = "a knight in plate armor, full body, white background" }, new[] { seed });
+            await accelerator.SynchronizeAsync(); held.Add(accelerator.AllocatedDeviceBytes);
+        }
+        Console.WriteLine($"[Flux2] {accelerator.AcceleratorType}: device bytes after each of {held.Count} pictures: {string.Join(", ", held)}");
+        Ur_Expect(held[^1] == held[0], $"{held.Count - 1} pictures left {held[^1] - held[0]} bytes on the device (Data, 12-27: 4 MiB each until 5.8.86)");
         pipe.ReleaseResident(); pipe.KeepTransformerResident = false;
         await pipe.RunManyAsync(new Flux2Request { Prompt = "a different prompt entirely, a red teapot" }, new[] { 6 });
         Ur_Expect(encLoads == 2, $"a new prompt loads the encoder (loads {encLoads})");

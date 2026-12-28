@@ -46,8 +46,7 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 120000)]
     public async Task Qwen4Kernel_HCNorm_MatchesHost() => await RunTest(async accelerator =>
     {
-        RequireAtomicsAndScatter(accelerator);   // one thread writes a whole stream
-        const float eps = 1e-6f;
+        const float eps = 1e-6f; using var k = new HyperConnectionKernels(accelerator);
         var x = RandomFloats(Q4Rows * Q4Width, seed: 511, scale: 3f);
         var gamma = RandomFloats(Q4Width, seed: 512, scale: 0.5f);
         for (int i = 0; i < gamma.Length; i++) gamma[i] += 1f;
@@ -62,11 +61,11 @@ public abstract partial class MLTestBase
             for (int d = 0; d < Q4N; d++) want[rs * Q4N + d] = (float)(x[rs * Q4N + d] * inv * gamma[(rs % Q4Hc) * Q4N + d]);
         }
         using var xB = accelerator.Allocate1D(x); using var gB = accelerator.Allocate1D(gamma); using var o = accelerator.Allocate1D<float>(x.Length);
-        new HyperConnectionKernels(accelerator).NormScale(xB.View, gB.View, o.View, Q4Rows, Q4N, Q4Hc, eps);
+        k.NormScale(xB.View, gB.View, o.View, Q4Rows, Q4N, Q4Hc, eps);
         await accelerator.SynchronizeAsync();
         float all = await AssertCloseGpu(accelerator, o.View, want, 1e-5f, "HCNorm: ");
         using var one = accelerator.Allocate1D<float>(Q4Width);   // a decode step: one row
-        new HyperConnectionKernels(accelerator).NormScale(xB.View.SubView(Q4Width, Q4Width), gB.View, one.View, 1, Q4N, Q4Hc, eps);
+        k.NormScale(xB.View.SubView(Q4Width, Q4Width), gB.View, one.View, 1, Q4N, Q4Hc, eps);
         await accelerator.SynchronizeAsync();
         Console.WriteLine($"[Qwen4Kernel] HCNorm {all:E2}, one row {await AssertCloseGpu(accelerator, one.View, want[Q4Width..(2 * Q4Width)], 1e-5f, "HCNorm, one row: "):E2}");
     });
@@ -84,7 +83,6 @@ public abstract partial class MLTestBase
         await accelerator.SynchronizeAsync();
         float e0 = await AssertCloseGpu(accelerator, hO.View, wantHead, 1e-5f, "HCGate head: ");
 
-        RequireAtomicsAndScatter(accelerator);   // the split routes each thread to one of two outputs
         var li = RandomFloats(Q4Rows * width, seed: 521, scale: 32f);   // +-8 after the scale: both tails of the sigmoid
         var wantLo = new float[Q4Rows * Q4Lr]; var wantW = new float[Q4Rows * Q4Hc];
         for (int r = 0; r < Q4Rows; r++)

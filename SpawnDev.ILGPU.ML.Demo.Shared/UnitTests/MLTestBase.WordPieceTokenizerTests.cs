@@ -67,6 +67,13 @@ public abstract partial class MLTestBase
         AssertTokens(TokensOf(t, vocab, "HeLLo!how  \n Are yoU?  "),
             new[] { "hello", "!", "how", "are", "you", "?" }, "mixed-case + punctuation");
 
+        // ── The Turkish capital I with a dot: the dot is an accent; a model that keeps accents has i and the dot (tokenizers' BertNormalizer) ──
+        foreach (bool strips in new[] { true, false })
+        {
+            var turkish = new Dictionary<string, int> { ["[UNK]"] = 0, ["istanbul"] = 1, ["i\u0307stanbul"] = 2 };
+            AssertTokens(TokensOf(new WordPieceTokenizer(turkish, doLowerCase: true, stripAccents: strips), turkish, "\u0130stanbul"), new[] { strips ? "istanbul" : "i\u0307stanbul" }, $"a dotted capital I, accents stripped: {strips}");
+        }
+
         // ── Accent stripping (uncased models): "Héllo" → "hello" ──
         AssertTokens(TokensOf(t, vocab, "Héllo"), new[] { "hello" }, "accent strip");
 

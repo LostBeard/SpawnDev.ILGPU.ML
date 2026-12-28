@@ -40,6 +40,7 @@ if (!File.Exists(textModel)) { Console.Error.WriteLine($"text model not found: {
 if (!File.Exists(mmprojModel)) { Console.Error.WriteLine($"mmproj not found: {mmprojModel}"); return 1; }
 
 bool thinking = (Environment.GetEnvironmentVariable("GEMMA4_THINK") ?? "1") != "0";
+string? system = Environment.GetEnvironmentVariable("GEMMA4_SYSTEM");      // a system prompt, e.g. "Answer in one sentence."
 int maxNew = int.TryParse(Environment.GetEnvironmentVariable("GEMMA4_GEN_N"), out var nn) ? nn : 256;
 
 // ── Accelerator: prefer a FAST desktop backend (CUDA, then OpenCL), per the fast-backends-first rule ──
@@ -64,7 +65,7 @@ if (!string.IsNullOrEmpty(oneShot))
         Console.WriteLine($"\nyou> {oneShot}  (+{imgs.Count} image, {auds.Count} audio)\ngemma4> ");
         var shown1 = "";
         string ans = await pipe.GenerateAsync(oneShot, images: imgs.Count > 0 ? imgs : null, audio: auds.Count > 0 ? auds : null,
-            maxNewTokens: maxNew, thinking: thinking, onToken: (n, t) => { Stream(ref shown1, t); return Task.CompletedTask; });
+            maxNewTokens: maxNew, thinking: thinking, systemPrompt: system, onToken: (n, t) => { Stream(ref shown1, t); return Task.CompletedTask; });
         Console.WriteLine();
         return 0;
     }
@@ -73,7 +74,7 @@ if (!string.IsNullOrEmpty(oneShot))
 
 // ── Interactive chat loop ──
 PrintHelp();
-var chat = pipe.StartChat(thinking);
+var chat = pipe.StartChat(thinking, system);
 var pendingImages = new List<ImageInput>();
 var pendingAudio = new List<float[]>();
 
@@ -89,7 +90,7 @@ while (true)
     if (line is "/help" or "/?") { PrintHelp(); continue; }
     if (line is "/reset")
     {
-        chat = pipe.StartChat(thinking);
+        chat = pipe.StartChat(thinking, system);
         pendingImages.Clear(); pendingAudio.Clear();
         Console.WriteLine("[new conversation — KV cache cleared]");
         continue;

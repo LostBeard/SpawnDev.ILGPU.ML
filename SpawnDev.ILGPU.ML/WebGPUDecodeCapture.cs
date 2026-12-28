@@ -192,9 +192,9 @@ public sealed class WebGPUDecodeCapture : IDisposable
                 + $"({string.Join(", ", dataDispatched)}); decoding directly.");
             return null;
         }
-        if (Enumerable.Range(0, session.NodeCount).Any(i => session.GetNode(i).opType == "FusedAttention" && session.NodeAttribute(i, "score_cap") != null))
+        if (Enumerable.Range(0, session.NodeCount).Any(i => session.GetNode(i).opType == "FusedAttention" && (session.NodeAttribute(i, "score_cap") ?? session.NodeAttribute(i, "max_alibi_bias") ?? session.NodeAttribute(i, "relative_extent")) != null))
         {
-            Console.WriteLine("[capture] decode capture refused: attention with capped scores works in passes whose size follows the context; decoding directly.");
+            Console.WriteLine("[capture] decode capture refused: attention with capped or relative scores works in passes whose size follows the context; decoding directly.");
             return null;
         }
         if (session.RecurrentState is { } kept && !kept.EveryStepIsAlike(session.HasPictures))

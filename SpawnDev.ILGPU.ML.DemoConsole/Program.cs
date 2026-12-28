@@ -226,7 +226,7 @@ if (args.Length >= 4 && args[0] == "GGUFANSWERS")
     if (args.Contains("infile")) SpawnDev.ILGPU.ML.Kernels.ExpertStore.StayInFile = true;
     using var ctx = MLContext.Create().ToContext(); using var acc = args.Contains("OPENCL") ? ctx.Devices.First(d => d.AcceleratorType == AcceleratorType.OpenCL).CreateAccelerator(ctx) : ctx.CreateCudaAccelerator(0);
     int tokens = int.Parse(args.FirstOrDefault(a => a.StartsWith("tokens="))?[7..] ?? "600"); long? cache = args.FirstOrDefault(a => a.StartsWith("cache=")) is string mb ? long.Parse(mb[6..]) << 20 : null; Directory.CreateDirectory(args[3]);
-    var clock = System.Diagnostics.Stopwatch.StartNew(); using var chat = await SpawnDev.ILGPU.ML.Pipelines.GgufTextGenerationPipeline.CreateFromFileAsync(acc, args[1], tokens + 512, expertCacheBytes: cache); Console.WriteLine($"# {acc.Name}, load {clock.Elapsed.TotalSeconds:F1} s");
+    var clock = System.Diagnostics.Stopwatch.StartNew(); using var chat = await SpawnDev.ILGPU.ML.Pipelines.GgufTextGenerationPipeline.CreateFromFileAsync(acc, args[1], tokens + 512, expertCacheBytes: cache, passes: args.FirstOrDefault(a => a.StartsWith("passes=")) is string loops ? int.Parse(loops[7..]) : null); Console.WriteLine($"# {acc.Name}, load {clock.Elapsed.TotalSeconds:F1} s");
     var gen = chat.Generator; var questions = File.ReadAllLines(args[2]).Where(l => l.Contains('|')).Select(l => (Name: l[..l.IndexOf('|')].Trim(), Text: l[(l.IndexOf('|') + 1)..].Trim(), Thinks: !args.Contains("plain"), Tokens: tokens)).Append(("warm-up", "Tell me in three sentences what you can do.", false, 16));
     foreach (var (name, question, thinks, most) in questions)
     {
@@ -257,6 +257,59 @@ if (args.Length >= 4 && args[0] == "GGUFVISIONMEM")
         int tokens; double ms;
         try { clock.Restart(); using var picture = await tower.EncodeAsync(rgb, width, height); ms = clock.Elapsed.TotalMilliseconds; tokens = picture.Tokens; } finally { Volatile.Write(ref done, true); watch.Join(); }
         acc.Synchronize(); Console.WriteLine($"run {run}: {width} x {height} -> {tokens} tokens in {ms:F0} ms; peak +{(peak - before) >> 20} MB, kept {(acc.AllocatedDeviceBytes - before) >> 10} KB; {least} MB free before, {Free()} after");
+    }
+    return 0;
+}
+
+// One row times a Q8_0 matrix on the Velocity backend, today's kernel against one without barriers and AVX2 by hand (VelocityGemvBench): VELGEMV [outputs] [inputs] [runs]
+if (args.Length >= 1 && args[0] == "VELGEMV") return await VelocityGemvBench.RunAsync(args);
+
+// What the precision of the K/V store does to a model's answers: GGUFKVDIST <model.gguf> <text file>:<tokens> [CUDA|OPENCL] [prompt=<tokens>]
+// The text's first tokens (prompt=128) are read at once, the others one at a time, with a store in fp32, bf16 and fp16. Printed for the short formats against fp32: how far the chances of the next token move (KL divergence, and the largest
+// difference among fp32's best 20), how often another token comes first, the time of a token; and the largest key and value of the whole store: fp16 ends at 65,504, what is larger is cut there.
+if (args.Length >= 3 && args[0] == "GGUFKVDIST")
+{
+    using var ctx = MLContext.Create().ToContext();
+    using Accelerator acc = args.Contains("OPENCL") ? ctx.Devices.First(d => d.AcceleratorType == AcceleratorType.OpenCL).CreateAccelerator(ctx) : ctx.CreateCudaAccelerator(0);
+    int cut = args[2].LastIndexOf(':'), count = int.Parse(args[2][(cut + 1)..]), first = int.Parse(args.FirstOrDefault(a => a.StartsWith("prompt="))?[7..] ?? "128");
+    using var session = await InferenceSession.CreateFromGGUFFileAsync(acc, args[1], lastPositionLogits: true, contextTokens: count + 16); session.OutputsLiveUntilNextRun = true;
+    var gguf = session.GgufModel!; var ids = SpawnDev.ILGPU.ML.Preprocessing.SentencePieceTokenizer.FromGGUF(gguf)!.Encode(File.ReadAllText(args[2][..cut])); if (ids.Length < count) throw new Exception($"the text has {ids.Length} tokens"); ids = ids[..count];
+    Console.WriteLine($"# {gguf.Name} ({gguf.Architecture}), {Path.GetFileName(args[1])[..Math.Min(40, Path.GetFileName(args[1]).Length)]}, {acc.AcceleratorType}, {first} + {count - first} tokens");
+    float[][]? truth = null;
+    foreach (var precision in new[] { SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.F32, SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.BF16, SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.F16 })
+    {
+        using var kv = SpawnDev.ILGPU.ML.Kernels.GGUFDecodeKVCache.ForModel(acc, gguf, count + 16, precision); session.EnableGGUFDecode(kv); var rows = new List<float[]>(); var times = new List<double>();
+        try
+        {
+            for (int at = 0; at < count; at = Math.Max(at + 1, first))
+            {
+                var part = at == 0 ? ids[..first] : ids[at..(at + 1)]; var clock = System.Diagnostics.Stopwatch.StartNew();
+                using var input = acc.Allocate1D(part.Select(i => (float)i).ToArray()); var o = await session.RunDecodeStepAsync(new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(input.View, new[] { 1, part.Length }, "input_ids") });
+                var l = o["logits"]; int vocab = l.Shape[^1]; using var last = acc.Allocate1D<float>(vocab); last.View.CopyFrom(l.Data.SubView(l.ElementCount - vocab, vocab)); var row = last.GetAsArray1D(); if (at > 0) times.Add(clock.Elapsed.TotalMilliseconds);
+                double most = row.Max(), sum = 0; foreach (float x in row) sum += Math.Exp(x - most); float whole = (float)(Math.Log(sum) + most); for (int i = 0; i < vocab; i++) row[i] -= whole; rows.Add(row);
+            }
+            if (truth == null)
+            {
+                truth = rows.ToArray(); double keys = 0, values = 0; int keyBlock = 0, valueBlock = 0;
+                for (int block = 0; block < kv.NumLayers; block++)
+                {
+                    if (kv.KvHeads(block) == 0) continue;
+                    async Task<double> Largest(Task<ArrayView1D<float, Stride1D.Dense>> pack) { var view = await pack; acc.Synchronize(); using var copy = acc.Allocate1D<float>(view.Length); copy.View.CopyFrom(view); return copy.GetAsArray1D().Max(x => Math.Abs((double)x)); }      // NaN never wins a Max of doubles, but it would show in the scores
+                    double k = await Largest(kv.PackedKAsync(block, count)), v = await Largest(kv.PackedVAsync(block, count)); if (k > keys) (keys, keyBlock) = (k, block); if (v > values) (values, valueBlock) = (v, block);
+                }
+                Console.WriteLine($"  largest key {keys:G4} (block {keyBlock}), largest value {values:G4} (block {valueBlock}); fp16 holds up to 65,504: {(Math.Max(keys, values) > 65504 ? "CUT" : $"{65504 / Math.Max(keys, values):F0} times that")}");
+                Console.WriteLine($"  fp32: {times.Order().ElementAt(times.Count / 2):F1} ms a token"); continue;
+            }
+            double kl = 0, worstKl = 0, far = 0; int other = 0, clear = 0;
+            for (int s = 0; s < rows.Count; s++)
+            {
+                double d = 0; for (int i = 0; i < rows[s].Length; i++) { double chance = Math.Exp(truth[s][i]); if (chance > 0) d += chance * (truth[s][i] - rows[s][i]); }
+                kl += d; worstKl = Math.Max(worstKl, d); var best = Enumerable.Range(0, truth[s].Length).OrderByDescending(i => truth[s][i]).Take(20).ToArray(); far = Math.Max(far, best.Max(i => Math.Abs(truth[s][i] - rows[s][i])));
+                if (Array.IndexOf(rows[s], rows[s].Max()) != best[0]) { other++; if (truth[s][best[0]] - truth[s][best[1]] >= .1f) clear++; }
+            }
+            Console.WriteLine($"  {(precision == SpawnDev.ILGPU.ML.Kernels.KVCachePrecision.BF16 ? "bf16" : "fp16")}: KL {kl / rows.Count:E2} on average, {worstKl:E2} at most; largest difference among the best 20: {far:F4}; another token first in {other} of {rows.Count} ({clear} of them with a lead of 0.1 or more); {times.Order().ElementAt(times.Count / 2):F1} ms a token");
+        }
+        finally { session.DisableGGUFDecode(); }
     }
     return 0;
 }
@@ -339,7 +392,11 @@ if (args.Length >= 3 && args[0] == "GGUFFORCED")
         string? text = args.FirstOrDefault(a => a.StartsWith("text="))?[5..]; int textTokens = text == null ? 0 : int.Parse(text[(text.LastIndexOf(':') + 1)..]);
         if (args.FirstOrDefault(a => a.StartsWith("texts=")) is string several) textTokens = Math.Max(textTokens, int.Parse(several[(several.LastIndexOf(':') + 1)..]));
         int context = Math.Max(1024, (Math.Max(longest, textTokens) + 1023) / 1024 * 1024);
-        using var session = await InferenceSession.CreateFromGGUFFileAsync(acc, args[1], expertCacheBytes: expertBytes, lastPositionLogits: !self, contextTokens: context, kvPrecision: precision, withMtp: args.Any(a => a.StartsWith("mtp=") || a.StartsWith("rounds=") || a.StartsWith("bits=") || a.StartsWith("sample=")));
+        // passes=<n>: a looped model with another number of passes than its file says
+        SpawnDev.ILGPU.ML.GGUF.GGUFModel? header = null; using var stream = args.FirstOrDefault(a => a.StartsWith("passes=")) is null ? null : File.OpenRead(args[1]);
+        if (stream != null) { header = await SpawnDev.ILGPU.ML.GGUF.GGUFParser.ParseHeaderAsync(stream); header.Passes = int.Parse(args.First(a => a.StartsWith("passes="))[7..]); stream.Position = 0; }
+        using var session = stream != null ? await InferenceSession.CreateFromGGUFStreamAsync(acc, stream, parsedHeader: header, lastPositionLogits: !self, contextTokens: context, kvPrecision: precision)
+            : await InferenceSession.CreateFromGGUFFileAsync(acc, args[1], expertCacheBytes: expertBytes, lastPositionLogits: !self, contextTokens: context, kvPrecision: precision, withMtp: args.Any(a => a.StartsWith("mtp=") || a.StartsWith("rounds=") || a.StartsWith("bits=") || a.StartsWith("sample=")));
         if (args.FirstOrDefault(a => a.StartsWith("chunk=")) is string parts) session.PromptChunk = int.Parse(parts[6..]);
         long hits = 0, misses = 0, sent = 0, sentUsed = 0, uploaded = 0;
         string Experts()   // hits and misses since the last call

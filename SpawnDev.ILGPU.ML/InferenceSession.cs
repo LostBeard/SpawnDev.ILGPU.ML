@@ -2482,7 +2482,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         // backends (Synchronize() only flushes there) — owned by the session.
         var transposeTemps = new List<IDisposable>();
         // Native BF16/F16 linear-weight transposed buffers (FromLowP-backed) — owned by the session.
-        var lowPBuffers = new List<IDisposable>();
+        var lowPBuffers = new List<IDisposable>(); var lowPOf = new Dictionary<string, IDisposable[]>();       // the second: whose they are, for a model with a graph that runs once
         try
         {
         var compiled = new GraphCompiler(registry) { EnableOptimization = true }.Compile(graph);
@@ -2499,11 +2499,11 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         // table is uploaded ONCE and serves both Gather and the LM-head MatMul.
         var uploadedQuant = new Dictionary<byte[], ArrayView1D<byte, Stride1D.Dense>>(
             ReferenceEqualityComparer.Instance);
-        int loaded = 0;
+        int loaded = 0; var loadedGraph = WithOnce(graph);
         experts = Kernels.ExpertStore.ForModel(accelerator, graph, ggufModel, quantizedWeightsTyped, expertCacheBytes);
         foreach (var (name, data) in cpuWeightsAll)
         {
-            if (graph.Initializers.TryGetValue(name, out var shape))
+            if (loadedGraph.Initializers.TryGetValue(name, out var shape))
             {
                 if (experts?.Contains(name) == true)
                 {
@@ -2540,7 +2540,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                     int padded = (lp.Bytes.Length + 3) & ~3;
                     var srcBuf = accelerator.Allocate1D<byte>(padded);
                     srcBuf.View.SubView(0, lp.Bytes.Length).CopyFromCPU(lp.Bytes);
-                    gpuWeights[name] = WrapLowPWeight(accelerator, registry.Transpose, srcBuf, lp, shape, name, lowPBuffers);
+                    int ownedBefore = lowPBuffers.Count; gpuWeights[name] = WrapLowPWeight(accelerator, registry.Transpose, srcBuf, lp, shape, name, lowPBuffers); if (graph.Once != null) lowPOf[name] = lowPBuffers.Skip(ownedBefore).ToArray();
                     accelerator.Flush();
                     if (accelerator.AcceleratorType is AcceleratorType.Wasm
                         or AcceleratorType.WebGL or AcceleratorType.WebGPU)
@@ -2593,6 +2593,12 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         if (VerboseLogging) Console.WriteLine($"[InferenceSession] GGUF: {ggufModel.Name} ({ggufModel.Architecture}), {compiled.Nodes.Length} nodes, {loaded} weights ({qCount} quantized, {uploadedQuant.Count} buffers), {ggufModel.BlockCount} layers");
 
         registry.QuantizedWeightTypes = quantizedTypes.Count > 0 ? quantizedTypes : null;
+        if (graph.Once is { } once)
+        {
+            using var first = OnceExecutor(accelerator, registry, once, cpuWeightsAll, gpuWeights, gpuQuantizedWeights);
+            KeepOnce(once, first.Run(new Dictionary<string, Tensor>()), pool, gpuWeights); accelerator.Flush();
+            FreeOnce(graph, once, gpuWeights, gpuQuantizedWeights, quantizedBuffers, lowPBuffers, lowPOf);
+        }
         var executor = new GraphExecutor(accelerator, compiled, gpuWeights, constantFloatValues,
             quantizedWeights: gpuQuantizedWeights.Count > 0 ? gpuQuantizedWeights : null);
         onProgress?.Invoke("ready", 100);
@@ -2630,7 +2636,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     public static async Task<InferenceSession> CreateFromGGUFFileAsync(
         Accelerator accelerator, string ggufPath,
         Action<string, int>? onProgress = null, CancellationToken ct = default, bool acceptInputsEmbeds = false,
-        Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null, long? expertCacheBytes = null, bool? lastPositionLogits = null, int contextTokens = 4096, Kernels.KVCachePrecision kvPrecision = Kernels.KVCachePrecision.BF16,
+        Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null, long? expertCacheBytes = null, bool? lastPositionLogits = null, int contextTokens = 4096, Kernels.KVCachePrecision kvPrecision = Kernels.KVCachePrecision.F16,
         bool withMtp = false, bool withPictures = false)
     {
         _ = ShaderCacheStore.WarmOnceAsync(accelerator);   // starts the stored shaders' import while the model parses; the first run awaits it before its kernels load (browser WebGPU; awaiting it here put its OPFS read ahead of the parse: ~72 ms of a return visit's create, Bones 2026-11-26)
@@ -2692,7 +2698,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     public static async Task<InferenceSession> CreateFromGGUFStreamAsync(
         Accelerator accelerator, Stream stream,
         Action<string, int>? onProgress = null, CancellationToken ct = default, bool acceptInputsEmbeds = false, GGUF.GGUFModel? parsedHeader = null,
-        Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null, long? expertCacheBytes = null, bool? lastPositionLogits = null, int contextTokens = 4096, Kernels.KVCachePrecision kvPrecision = Kernels.KVCachePrecision.BF16,
+        Action<ModelGraph, Dictionary<string, float[]>>? graphTransform = null, long? expertCacheBytes = null, bool? lastPositionLogits = null, int contextTokens = 4096, Kernels.KVCachePrecision kvPrecision = Kernels.KVCachePrecision.F16,
         bool withMtp = false, bool withPictures = false)
     {
         // before any kernel of the model is built, the stored ones too: a recorded step that can stop needs their sources
@@ -2717,7 +2723,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         var (graph, cpuWeightsAll, quantizedWeightsTyped, transposeOnUpload, lowPWeightsTyped) = withMtp ? GGUF.GGUFGraphBuilder.BuildTrunkForMtp(ggufModel, lastPositionLogits, withPictures)
             : GGUF.GGUFGraphBuilder.BuildGraph(ggufModel, acceptInputsEmbeds, lastPositionLogits, withPictures);
         // The MTP block is a graph of its own; its weights load with the trunk's. "loaded" is what the upload and the expert store see: both graphs' nodes and weights.
-        ModelGraph? mtpGraph = null; var loadedGraph = graph;
+        ModelGraph? mtpGraph = null; var loadedGraph = WithOnce(graph);
         if (withMtp)
         {
             var mtp = GGUF.GGUFGraphBuilder.BuildMtpGraph(ggufModel, withPictures); mtpGraph = mtp.Graph;
@@ -2756,7 +2762,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         await ShaderCacheStore.ImportOnceAsync(accelerator);   // compiling loads kernels (the BatchNorm fold): the stored shaders first (started before the parse)
         onProgress?.Invoke("compile", 0);
         var registry = new OperatorRegistry(accelerator);
-        if (withPictures) registry.Pictures = new Kernels.ContextPictures(accelerator) { Sections = GGUF.GGUFGraphBuilder.RopeSections(ggufModel) is { } r ? (r[1], r[2]) : (0, 0) };
+        if (withPictures) registry.Pictures = new Kernels.ContextPictures(accelerator) { Sections = GGUF.GGUFGraphBuilder.RopeSections(ggufModel) is { } r ? (r[1], r[2]) : (0, 0), CountedAsText = GGUF.GGUFGraphBuilder.RopeSections(ggufModel) == null, SeeThemselves = GGUF.GGUFGraphBuilder.PicturesSeeThemselves(ggufModel) };
         // Qwen4: the PLE n-gram hash + row reads run on the host; the PLEEmbed node asks the registry for them.
         if (graph.Nodes.Any(n => n.OpType == "PLEEmbed")) registry.PleSource = GGUF.PleEmbedSource.TryCreate(ggufModel);
         // 12-15 (Lore, SpawnGen on a BrowserStack Mac): a session build that fails part-way disposes what it built. Abandoned, the weight buffers
@@ -2767,7 +2773,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         // declared out here: a load that ends early frees them too (they are not the pool's: gigabytes of a model stayed on the device until a garbage collection)
         var quantizedBuffers = new List<MemoryBuffer1D<byte, Stride1D.Dense>>();
         // Native BF16/F16 linear-weight transposed buffers (FromLowP-backed) — owned by the session.
-        var lowPBuffers = new List<IDisposable>();
+        var lowPBuffers = new List<IDisposable>(); var lowPOf = new Dictionary<string, IDisposable[]>();       // the second: whose they are, for a model with a graph that runs once
         try
         {
         var compiled = new GraphCompiler(registry) { EnableOptimization = true }.Compile(graph);
@@ -2864,7 +2870,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                 MemoryBuffer1D<byte, Stride1D.Dense> srcBuf;
                 try { srcBuf = await pool.AllocateQuantizedBytesFromStreamAsync(stream, lp.StreamOffset, lp.StreamByteSize, ct).ConfigureAwait(false); }
                 catch (InvalidDataException ex) { throw new InvalidDataException($"low-precision tensor '{name}' (shape=[{string.Join(",", shape)}]): {ex.Message}", ex); }
-                gpuWeights[name] = WrapLowPWeight(accelerator, registry.Transpose, srcBuf, lp, shape, name, lowPBuffers);
+                int ownedBefore = lowPBuffers.Count; gpuWeights[name] = WrapLowPWeight(accelerator, registry.Transpose, srcBuf, lp, shape, name, lowPBuffers); if (graph.Once != null) lowPOf[name] = lowPBuffers.Skip(ownedBefore).ToArray();
                 await accelerator.SynchronizeAsync().ConfigureAwait(false);
                 srcBuf.Dispose();
                 _wlLowPN++;
@@ -2954,6 +2960,12 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         if (VerboseLogging) Console.WriteLine($"[InferenceSession] GGUF(stream): {ggufModel.Name} ({ggufModel.Architecture}), {compiled.Nodes.Length} nodes, {loaded} weights ({gpuQuantizedWeights.Count} quantized, {uploadedQuant.Count} buffers), {ggufModel.BlockCount} layers");
 
         registry.QuantizedWeightTypes = quantizedTypes.Count > 0 ? quantizedTypes : null;
+        if (graph.Once is { } once)
+        {
+            using var first = OnceExecutor(accelerator, registry, once, cpuWeightsAll, gpuWeights, gpuQuantizedWeights);
+            KeepOnce(once, await first.RunAsync(new Dictionary<string, Tensor>()).ConfigureAwait(false), pool, gpuWeights); await accelerator.SynchronizeAsync().ConfigureAwait(false);
+            FreeOnce(graph, once, gpuWeights, gpuQuantizedWeights, quantizedBuffers, lowPBuffers, lowPOf);
+        }
         var executor = new GraphExecutor(accelerator, compiled, gpuWeights, constantFloatValues,
             quantizedWeights: gpuQuantizedWeights.Count > 0 ? gpuQuantizedWeights : null);
         if (experts != null) { experts.OpenFor(expertCacheBytes); registry.Experts = experts; }   // last: the pool takes what the rest of the model left
@@ -3585,7 +3597,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         if (hasShortConv)
             (_convStateCache ??= new Kernels.ShortConvStateCache(_accelerator, _registry.ShortConv)).Reset();
         else { _convStateCache?.Dispose(); _convStateCache = null; }
-        bool hasRecurrent = _recompileGraph?.Nodes.Any(n => n.OpType is "GatedDeltaNet" or "PLEConv" or "BlockSelect") ?? false;
+        bool hasRecurrent = _recompileGraph?.Nodes.Any(n => n.OpType is "GatedDeltaNet" or "Mamba2" or "PLEConv" or "BlockSelect" or "CausalTaps") ?? false;
         if (hasRecurrent) { (_recurrentState ??= new Kernels.RecurrentStateCache(_accelerator)).Reset(); _recurrentState.MaxPositions = cache.MaxSeqLen; }
         else { _recurrentState?.Dispose(); _recurrentState = null; }
         _mtp?.Open(_accelerator, cache);
@@ -3661,23 +3673,23 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         if (_lastPositionLogits && StepLength(inputs) > (_parts == null ? PromptChunk : Math.Min(PromptChunk, PromptParts.Least)) && inputs.Count == 1 && inputs.TryGetValue("input_ids", out var ids))
         {
             // all parts but the last only leave their state behind: nobody reads their logits
-            int all = ids.Shape[^1], at = 0;
+            int all = ids.Shape[^1], at = 0, begin = DecodePastLen;
+            int Cut(int rows) => _registry.Pictures is { } seen ? Math.Min(all, seen.PartEnd(begin + at, begin + at + rows) - begin) - at : rows;
             await using var rowsAhead = all > (_parts?.Next(all, PromptChunk) ?? PromptChunk) ? await ReadRowsAheadAsync(ids) : null;
             Dictionary<string, Tensor> Part(int n) { var shape = (int[])ids.Shape.Clone(); shape[^1] = n; return new() { ["input_ids"] = new Tensor(ids.Data.SubView(at, n), shape, "input_ids") }; }
             if (Experts != null && Kernels.ExpertStore.PartsTogether > 1)
                 for (; ; )
                 {
-                    int here = Math.Min((all - at + PromptChunk - 1) / PromptChunk, Kernels.ExpertStore.PartsTogether); bool again = all - at > (long)here * PromptChunk;
-                    var parts = new Dictionary<string, Tensor>[here];
-                    for (int p = 0; p < here; p++) { parts[p] = Part(Math.Min(PromptChunk, all - at)); at += StepLength(parts[p]); }
-                    ct.ThrowIfCancellationRequested();
-                    var outputs = await RunPartsTogetherAsync(parts, again, ct);
+                    var parts = new List<Dictionary<string, Tensor>>();
+                    while (at < all && parts.Count < Kernels.ExpertStore.PartsTogether) { parts.Add(Part(Cut(Math.Min(PromptChunk, all - at)))); at += StepLength(parts[^1]); }
+                    bool again = at < all; ct.ThrowIfCancellationRequested();
+                    var outputs = await RunPartsTogetherAsync(parts.ToArray(), again, ct);
                     if (!again) return outputs;
                     if (!OutputsLiveUntilNextRun) ReturnOutputs(outputs);
                 }
             for (; ; )
             {
-                int rows = _parts?.Next(all - at, PromptChunk) ?? Math.Min(PromptChunk, all - at); long end = (long)DecodePastLen + rows; bool learns = _parts?.Learns(rows, end, PromptChunk) == true;
+                int rows = Cut(_parts?.Next(all - at, PromptChunk) ?? Math.Min(PromptChunk, all - at)); long end = (long)DecodePastLen + rows; bool learns = _parts?.Learns(rows, end, PromptChunk) == true;
                 PromptPace.TakeLongest(); _pacesPrompt = learns; Dictionary<string, Tensor> outputs; PromptPartBegins?.Invoke(at);
                 try { outputs = await RunDecodePartAsync(Part(rows), ct); } finally { _pacesPrompt = false; }
                 at += rows;

@@ -4,7 +4,7 @@
 
 The templates: chat_template.jinja of google/gemma-4-12B-it and google/gemma-4-E2B-it (E4B's is E2B's). They differ in one place: with thinking off the 12B's puts an empty thought block behind the
 open model turn. Rendered with the settings of transformers' apply_chat_template. The file has, for each conversation: the messages as (role, text) pairs, which is what
-ChatTemplates.BuildChatPrompt takes (tool calls and results inside the text, as SpawnDev.AI writes them), the tools, and the text of the prompt."""
+ChatTemplates.BuildChatPrompt takes (tool calls and results inside the text, as SpawnDev.AI writes them), the tools, and the text of the prompt. And single turns with pictures and sound."""
 import json, re, sys
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
@@ -73,7 +73,11 @@ def flat(messages, tool_role):
         else: out.append([m['role'], text])
     return out
 
-templates, cases = {}, []
+# single turns, as a conversation whose earlier turns are in the K/V cache reads them (Gemma4MultimodalPipeline): pictures and sound come before the text, and a later turn is what stands behind the answer before it
+ANSWER = 'Hello!'
+TURNS = [(system, media, text, first) for system in (None, '  Be brief.\n') for media in ('', 'image', 'audio', 'image image audio') for text, first in (('Hi', True), ('\n What is 2 + 2? \n', True), ('And now?', False))]
+
+templates, cases, turns = {}, [], []
 for size, path in (('12B', sys.argv[1]), ('E2B', sys.argv[2])):
     source = open(path, encoding='utf-8').read(); template = env.from_string(source)
     templates[size] = source[source.rindex('{%- if add_generation_prompt'):]                 # the part that says how a prompt ends: all the library reads of it
@@ -82,5 +86,11 @@ for size, path in (('12B', sys.argv[1]), ('E2B', sys.argv[2])):
             text = template.render(messages=messages, bos_token='<bos>', add_generation_prompt=True, enable_thinking=thinking, **more)
             for tool_role in ((False, True) if any(m['role'] == 'tool' for m in messages) else (False,)):
                 cases.append({'name': name + (', results as tool messages' if tool_role else ''), 'template': size, 'thinking': thinking, 'messages': flat(messages, tool_role), 'tools': more.get('tools'), 'text': text})
-json.dump({'control': CONTROL, 'templates': templates, 'cases': cases}, open(sys.argv[3], 'w', encoding='utf-8', newline='\n'), ensure_ascii=False, indent=1)
-print(len(cases), 'prompts,', len(CASES), 'conversations')
+    for system, media, text, first in TURNS:
+        for thinking in (False, True):
+            user = {'role': 'user', 'content': [{'type': m} for m in media.split()] + [{'type': 'text', 'text': text}]}
+            messages = ([S(system)] if system else []) + ([] if first else [U('Hi'), A(ANSWER)]) + [user]
+            whole = template.render(messages=messages, bos_token='<bos>', add_generation_prompt=True, enable_thinking=thinking)
+            turns.append({'template': size, 'thinking': thinking, 'system': system, 'first': first, 'user': text, 'media': [f'<|{m}|>' for m in media.split()], 'text': whole if first else whole[whole.index(ANSWER) + len(ANSWER):]})
+json.dump({'control': CONTROL, 'templates': templates, 'cases': cases, 'turns': turns}, open(sys.argv[3], 'w', encoding='utf-8', newline='\n'), ensure_ascii=False, indent=1)
+print(len(cases), 'prompts,', len(CASES), 'conversations,', len(turns), 'single turns')

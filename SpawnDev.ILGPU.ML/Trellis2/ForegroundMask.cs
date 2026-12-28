@@ -22,7 +22,7 @@ public sealed class ForegroundMask : IDisposable
     private readonly InferenceSession _session;
     private const int Size = 1024;
 
-    private ForegroundMask(Accelerator accelerator, InferenceSession session) { _acc = accelerator; _session = session; }
+    private ForegroundMask(Accelerator accelerator, InferenceSession session) { _acc = accelerator; _session = session; _session.OutputsLiveUntilNextRun = true; }   // outputs are rented from the session's pool and go back at its next run (each is read before that); without it every run left one set on the device
 
     /// <summary>
     /// Load the model from a file, streamed: the weights go file -> device through the ONNX stream loader, so the model (179 MB for
@@ -50,6 +50,7 @@ public sealed class ForegroundMask : IDisposable
             await using var fs = new FileStream(onnxPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, FileOptions.Asynchronous);
             return await InferenceSession.CreateFromOnnxStreamAsync(accelerator, fs);
         }).GetAwaiter().GetResult();
+        _session.OutputsLiveUntilNextRun = true;
     }
 
     private Action<Index1D, IV, FV, int, int>? _resizeRgb;

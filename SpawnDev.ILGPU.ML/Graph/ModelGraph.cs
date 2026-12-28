@@ -13,6 +13,10 @@ public class ModelGraph
     [JsonPropertyName("name")]
     public string Name { get; set; } = "";
 
+    /// <summary>A graph without inputs that runs once, when the weights are on the device: each of its outputs is an initializer of this one, by name. Its own weights are freed after it, except those this graph uses too.</summary>
+    [JsonIgnore]
+    internal ModelGraph? Once { get; set; }
+
     [JsonPropertyName("inputs")]
     public List<GraphValueInfo> Inputs { get; set; } = new();
 

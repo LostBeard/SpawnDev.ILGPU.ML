@@ -72,6 +72,19 @@
                             <text>@BrowserModelFit.Gb(_fit.Needs.DeviceBytes)</text>
                         }
                     </dd>
+                    @if (_fit.Needs.Architecture == "dory2")      @* also when it is too large: fewer passes may fit *@
+                    {
+                        <dt>Passes</dt>
+                        <dd>
+                            This model goes through its middle blocks several times. More passes think longer about every word, fewer are faster and need less memory.
+                            <div class="passes" role="group" aria-label="Passes">
+                                @foreach (int times in new[] { 1, 2, 4 })
+                                {
+                                    <button class="@(_asked.Passes == times ? "chosen" : "")" aria-pressed="@(_asked.Passes == times ? "true" : "false")" disabled="@(_removing || _counting)" @onclick="() => PassesAsync(times)">@times</button>
+                                }
+                            </div>
+                        </dd>
+                    }
                     @if (_asked.Measured != null && !_fit.TooLarge) { <dt>Measured</dt><dd>@_asked.Measured</dd> }
                 </dl>
                 @if (_stopped)
@@ -82,7 +95,7 @@
                 else if (_fit.Problem != null) { <p class="problem">@_fit.Problem@(_keepRefused ? " The browser gives no more: it was not allowed, or the disk is too full." : _fit.NeedsRoom ? " It may give more when it is allowed to keep this site's data." : "")</p> }
                 else if (_fit.RoomBytes == null && _fit.ToDownload > 0 && !_stopped) { <p class="fineprint">This browser does not say how much room its storage has. If it runs out, the download stops with a message, and you can remove what is there.</p> }
                 <div class="choices">
-                    @if (!_fit.TooLarge) { <button class="primary start" @onclick="() => LoadModelAsync(_asked!)" disabled="@(_fit.Problem != null || _removing)">@(_fit.Stored ? "Start" : $"Download {BrowserModelFit.Gb(_fit.ToDownload)} and start")</button> }
+                    @if (!_fit.TooLarge) { <button class="primary start" @onclick="() => LoadModelAsync(_asked!)" disabled="@(_fit.Problem != null || _removing || _counting)">@(_fit.Stored ? "Start" : $"Download {BrowserModelFit.Gb(_fit.ToDownload)} and start")</button> }
                     @if (_fit.NeedsRoom && !_keepRefused) { <button class="primary" @onclick="MoreRoomAsync" disabled="@(_removing || _askingRoom)">@(_askingRoom ? "Waiting for your answer to the browser's question…" : "Ask the browser for more room")</button> }
                     <button class="link" @onclick="BackToIdle" disabled="@_removing">Back</button>
                     @if (_fit.StoredBytes > 0)
@@ -198,7 +211,7 @@
 
     // The models served via the hub (Hugging Face GGUF repos, streamed over HTTP). HONEST status — see
     // DEMO_AND_MODEL_STATUS.md. Repo/File are the Hugging Face coordinates HubModelStream.OpenAsync streams.
-    sealed record ModelOption(string Label, string Repo, string File, string Size, string Arch, string Status, string Note, string? Tower = null, bool Here = false, long? ExpertMB = null, int Context = 4096, bool Asks = false, string? Measured = null);
+    sealed record ModelOption(string Label, string Repo, string File, string Size, string Arch, string Status, string Note, string? Tower = null, bool Here = false, long? ExpertMB = null, int Context = 4096, bool Asks = false, string? Measured = null, int? Passes = null);
     readonly List<ModelOption> _models = new()
     {
         new("Qwen2.5 0.5B Instruct (Q8_0)", "Qwen/Qwen2.5-0.5B-Instruct-GGUF", "qwen2.5-0.5b-instruct-q8_0.gguf",
@@ -212,6 +225,10 @@
         // its answers about pictures are llama.cpp's on the same weights in float: Qwen35Pictures_AnswersAsLlamaCpp
         new("Qwen3.5 0.8B with pictures (Q4_K_M)", "unsloth/Qwen3.5-0.8B-GGUF", "Qwen3.5-0.8B-Q4_K_M.gguf",
             "~0.7 GB", "qwen35", "ok", "answers questions about your pictures, too", Tower: "mmproj-F16.gguf"),
+        // looped: a deeper model's work from a small file. Two passes, as its makers advise to start with. Its tokens are llama.cpp's on the same file: Plans/dory2-looped-2026-12-27.md
+        new("Dory 2.0 4B, looped (Q4_K_M)", "niruai/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF", "Dory2.0-4B-Q4_K_M.gguf",
+            "2.7 GB", "dory2", "ok", "goes over every word several times: you choose between faster and more careful answers", Asks: true, Passes: 2,
+            Measured: "In Chrome with an NVIDIA RTX 4070: 54 tokens a second with one pass, 39 with two, 26 with four. The first word comes within a second, but a question asked right after loading waited 5 seconds."),
         // the steps of a whole answer agree with llama.cpp's on the same file: Plans/qwen4-browser-2026-12-23.md
         new("Qwen4 35B A3B (Q2_K_XL)", "unsloth/Qwen4-35B-A3B-GGUF", "UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf",
             "27.7 GB", "qwen4exp", "ok", "the most capable model here, and by far the largest: it says what it needs before anything is downloaded", Asks: true,
@@ -220,15 +237,15 @@
 
     /// <summary>
     /// A model named in the page's address, as one more choice (nothing loads by itself): ?repo=owner/name&amp;file=folder/model-00001-of-00002.gguf, any file of a split model.
-    /// Further: tower=mmproj file, experts=MB of device memory for a mixture-of-experts model's experts, context=tokens, here=1: the files come from the server of this page
+    /// Further: tower=mmproj file, experts=MB of device memory for a mixture-of-experts model's experts, context=tokens, passes=how often a looped model (Dory 2.0) goes through its middle blocks, here=1: the files come from the server of this page
     /// (/models/{repo}/resolve/main/{file}, tools/serve-demo.mjs with a models folder), never from a host the address names.
     /// </summary>
     ModelOption? FromAddress()
     {
         var q = System.Web.HttpUtility.ParseQueryString(JS.Get<string>("location.search") ?? "");
         if (q["repo"] is not { Length: > 0 } repo || q["file"] is not { Length: > 0 } file || !file.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)) return null;
-        long? experts = long.TryParse(q["experts"], out var mb) && mb > 0 ? mb : null; int context = int.TryParse(q["context"], out var tokens) && tokens >= 512 ? tokens : 4096;
-        return new(file[(file.LastIndexOf('/') + 1)..], repo, file, "size unknown", repo, "warn", "named in this page's address, not one of the models checked for this demo", q["tower"] is { Length: > 0 } t ? t : null, q["here"] == "1", experts, context, Asks: true);
+        long? experts = long.TryParse(q["experts"], out var mb) && mb > 0 ? mb : null; int context = int.TryParse(q["context"], out var tokens) && tokens >= 512 ? tokens : 4096; int? passes = int.TryParse(q["passes"], out var times) && times > 0 ? times : null;
+        return new(file[(file.LastIndexOf('/') + 1)..], repo, file, "size unknown", repo, "warn", "named in this page's address, not one of the models checked for this demo", q["tower"] is { Length: > 0 } t ? t : null, q["here"] == "1", experts, context, Asks: true, Passes: passes);
     }
 
     protected override void OnInitialized()
@@ -294,12 +311,23 @@
         {
             ModelsHost.BaseUrl = model.Here ? JS.Get<string>("location.origin") + "/models" : ModelsHost.DefaultBaseUrl;
             if (!await StartGpuAsync()) return;
-            var fit = await ModelSource.GetFitAsync(model.Repo, model.File, _accelerator, model.Context);
+            var fit = await ModelSource.GetFitAsync(model.Repo, model.File, _accelerator, model.Context, passes: model.Passes);
             if (_asked != model || _state != LoadState.Asking) return;      // the visitor went back meanwhile
             _fit = fit; JS.Log($"[AiChat] needs of {model.Label}: {_fit}");
         }
         catch (Exception ex) { JS.LogError($"[AiChat] needs of {model.Label}: {ex.GetType().Name}: {ex.Message}"); Fail($"What this model needs could not be read: {ex.Message}"); }
         await InvokeAsync(StateHasChanged);
+    }
+
+    // Another number of passes for a looped model: what it needs changes with it
+    bool _counting;
+    async Task PassesAsync(int times)
+    {
+        if (_asked!.Passes == times || _counting) return;
+        var model = _asked = _asked with { Passes = times }; _counting = true;
+        try { var fit = await ModelSource.GetFitAsync(model.Repo, model.File, _accelerator, model.Context, passes: times); if (_asked == model && _state == LoadState.Asking) _fit = fit; }
+        catch (Exception ex) { if (_asked == model && _state == LoadState.Asking) Fail($"What this model needs could not be read: {ex.Message}"); }
+        finally { _counting = false; }
     }
 
     // Firefox gives a site 10 GB, and more only when the visitor allows it to keep its data
@@ -309,7 +337,7 @@
         var model = _asked!; _askingRoom = true; await InvokeAsync(StateHasChanged);      // the visitor may take any time for the browser's question
         try
         {
-            bool kept = await ModelSource.KeepStoredAsync(); var fit = await ModelSource.GetFitAsync(model.Repo, model.File, _accelerator, model.Context); if (_asked != model || _state != LoadState.Asking) return;
+            bool kept = await ModelSource.KeepStoredAsync(); var fit = await ModelSource.GetFitAsync(model.Repo, model.File, _accelerator, model.Context, passes: model.Passes); if (_asked != model || _state != LoadState.Asking) return;
             _fit = fit; _keepRefused = _fit.NeedsRoom; JS.Log($"[AiChat] asked the browser to keep what is stored: {kept}; room for {(_fit.RoomBytes is { } room ? BrowserModelFit.Gb(room) : "unknown")}");
         }
         catch (Exception ex) { if (_asked == model && _state == LoadState.Asking) Fail($"What this model needs could not be read: {ex.Message}"); }
@@ -323,7 +351,7 @@
     {
         if (!_sure) { _sure = true; return; }
         _removing = true; StateHasChanged();
-        try { long bytes = await ModelSource.RemoveGgufAsync(_asked!.Repo, _asked.File); JS.Log($"[AiChat] removed {_asked.Label}: {bytes} bytes"); _fit = await ModelSource.GetFitAsync(_asked.Repo, _asked.File, _accelerator, _asked.Context); }
+        try { long bytes = await ModelSource.RemoveGgufAsync(_asked!.Repo, _asked.File); JS.Log($"[AiChat] removed {_asked.Label}: {bytes} bytes"); _fit = await ModelSource.GetFitAsync(_asked.Repo, _asked.File, _accelerator, _asked.Context, passes: _asked.Passes); }
         catch (Exception ex) { JS.LogError($"[AiChat] removing {_asked!.Label}: {ex.Message}"); Fail($"{_asked.Label} could not be removed: {ex.Message}"); }
         finally { _removing = _sure = _stopped = false; }
     }
@@ -478,7 +506,7 @@
 
             await using var tower = model.Tower == null ? null : await ModelSource.OpenAsync(model.Repo, model.Tower, download, _loadCts.Token);      // read during the load only
             _pipeline = await GgufTextGenerationPipeline.CreateFromStreamAsync(_accelerator, _openModel,
-                maxSeqLen: model.Context, mmproj: tower, expertCacheBytes: model.ExpertMB << 20,
+                maxSeqLen: model.Context, mmproj: tower, expertCacheBytes: model.ExpertMB << 20, passes: model.Passes,
                 onProgress: (stage, pct) => { _status = $"{Humanize(stage)} {pct}%"; InvokeAsync(StateHasChanged); },
                 ct: _loadCts.Token);
             // WebGPU decode capture/replay (2026-07-03): the first decode step captures the graph as
@@ -510,7 +538,7 @@
         catch (IOException ex) when (model.Asks && ex is ModelStoreFullException or ModelStoreWriteException)
         {
             JS.Log($"[AiChat] the storage took no more: {ex.Message}"); _asked = model; _fit = null; _sure = false; _status = ""; _stopped = true; _state = LoadState.Asking; await InvokeAsync(StateHasChanged);
-            try { _fit = await ModelSource.GetFitAsync(model.Repo, model.File, _accelerator, model.Context); } catch (Exception again) { Fail($"This browser's storage is full, and what is stored could not be read: {again.Message}"); }
+            try { _fit = await ModelSource.GetFitAsync(model.Repo, model.File, _accelerator, model.Context, passes: model.Passes); } catch (Exception again) { Fail($"This browser's storage is full, and what is stored could not be read: {again.Message}"); }
         }
         catch (OperationCanceledException) { if (DeviceGone) { _lost = true; Fail(""); } else BackToIdle(); }
         catch (Exception ex)

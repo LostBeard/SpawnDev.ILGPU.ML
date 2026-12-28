@@ -44,14 +44,21 @@ serialized through one gate (`InferenceSession` is single-decode-at-a-time — s
 ## Model support (v1)
 
 Works today (verified end-to-end): **gemma4** (SentencePiece tokenizer), **qwen2 / qwen2.5-coder / qwen3**
-and **llama3** (byte-level BPE tokenizer). The server auto-detects the chat format (ChatML / Llama3 / gemma4)
-from each model's own `tokenizer.chat_template` and the tokenizer family from `tokenizer.ggml.model`.
+and **llama3** (byte-level BPE tokenizer). Prompts are written by the chat template in each model's own file
+(`tokenizer.chat_template`), and the tokenizer comes from the file as well. What else runs:
+[Language models](../../Docs/language-models.md#which-models-run).
 
-Quantization: Q4_0/1, Q5_0/1, Q8_0, Q2_K–Q6_K, MXFP4. IQ-quants are not yet supported (the loader will report
-an error rather than serve garbage).
+Quantization: every weight type that llama.cpp writes.
 
-**v1 is text-only.** Tool/function-calling, vision (the mmproj is already read from the cache), and a full
-Jinja2-from-GGUF template renderer are on the v2 roadmap.
+**Tool calls and reasoning** go in and out in the fields of each protocol, whatever form the model has for them:
+
+| Protocol | Tool calls | Reasoning | Without reasoning |
+|---|---|---|---|
+| OpenAI-compat | `tool_calls`, `finish_reason: "tool_calls"` | `reasoning` | `reasoning_effort: "none"` or `chat_template_kwargs: {"enable_thinking": false}` |
+| Ollama-native | `message.tool_calls` | `thinking` | `think: false` |
+| Anthropic Messages | `tool_use` blocks, `stop_reason: "tool_use"` | `thinking` blocks, when the request has `thinking` | leave `thinking` out |
+
+**Text only so far:** pictures (the mmproj is already read from the cache) are on the v2 roadmap.
 
 ## How it fits
 

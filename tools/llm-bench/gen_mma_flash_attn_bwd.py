@@ -125,7 +125,7 @@ def emit_header():
     w("")
     w("    /// <summary>Whether query row i may attend key j (BackwardKernels.Allowed plus the bounds).</summary>")
     w("    private static bool Ok(int i, int j, AttnDims d)")
-    w("        => i < d.SeqQ && j < d.SeqKV && (d.Causal != 1 || j <= i + d.KvOffset) && (d.Window <= 0 || i + d.KvOffset - j < d.Window);")
+    w("        => i < d.SeqQ && j < d.SeqKV && (d.Causal != 1 || j <= i + d.KvOffset) && (d.Window <= 0 || i + d.KvOffset - j < d.Window && j - i - d.KvOffset < d.Window);")
     w("")
     w("    /// <summary>The power-of-two exponent e with max * 2^e in (2^13, 2^14] (BackwardKernels.ScaleFromMaxImpl), from the float bits.</summary>")
     w("    private static int ScaleExp(float mx)")

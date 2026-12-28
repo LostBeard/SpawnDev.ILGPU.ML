@@ -101,6 +101,19 @@ public partial class MLTestBase
         }
         if (cases.Length < 100) throw new Exception($"the fixture has {cases.Length} prompts");
 
+        // single turns of a conversation in the K/V cache, with places for pictures and sound: what Gemma4MultimodalPipeline reads
+        int turns = 0;
+        foreach (var t in fixture.GetProperty("turns").EnumerateArray())
+        {
+            string template = fixture.GetProperty("templates").GetProperty(t.GetProperty("template").GetString()!).GetString()!, text = t.GetProperty("text").GetString()!, media = string.Concat(t.GetProperty("media").EnumerateArray().Select(m => m.GetString()));
+            bool thinking = t.GetProperty("thinking").GetBoolean(), first = t.GetProperty("first").GetBoolean(); int place = media.Length > 0 ? text.IndexOf(media, StringComparison.Ordinal) : -1;
+            var (ids, at) = ChatTemplates.BuildGemma4TurnTokens(tok, t.GetProperty("user").GetString()!, first, t.GetProperty("system").GetString(), thinking, ChatTemplates.ClosesThinking(template), media.Length > 0);
+            string what = $"turn {++turns}: {t.GetRawText()}";
+            Same(what, ids, Ids(place < 0 ? text : text.Remove(place, media.Length)));
+            if (at != (place < 0 ? -1 : Ids(text[..place]).Length)) throw new Exception($"{what}: the media at {at}");
+        }
+        if (turns < 90) throw new Exception($"the fixture has {turns} turns");
+
         // what no template says: how the texts are read
         int[] Chat(params (string, string)[] messages) => ChatTemplates.BuildGemma4MultiTurnPromptTokens(tok, messages, thinking: false);
         Same("one question", ChatTemplates.BuildGemma4PromptTokens(tok, "Be brief.", "Hi", thinking: true), Ids("<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"));

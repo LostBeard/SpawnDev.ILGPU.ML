@@ -136,24 +136,30 @@ public class RoPEKernel : IDisposable
     /// RoPE with the angles from a table: positions that are not one running number (a picture's rows and columns, Qwen's three-part positions). <paramref name="table"/> is [positions, rotaryDim]: the cosines of a
     /// position's rotaryDim / 2 pairs, then their sines, computed by the caller on the host (sin and cos of large angles are inexact on some GPUs). Row r of the input takes position r / rowsPerPosition.
     /// </summary>
+    /// <param name="interleaved">The two values of a pair are neighbours (else half of rotaryDim apart).</param>
     public void ApplyTable(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> table, int rows, int headDim, int rotaryDim, bool interleaved, int rowsPerPosition)
+        => ApplyTable(input, output, table, rows, headDim, rotaryDim, interleaved ? 1 : rotaryDim / 2, rowsPerPosition);
+
+    /// <summary>The same for pairs of any distance.</summary>
+    /// <param name="apart">How far apart the two values of a pair are: 1 for neighbours, rotaryDim / 2 for halves, rotaryDim / 4 where each half of a head is turned by itself (Gemma 4's pictures: one half by the column, one by the row).
+    /// Pairs count from the first value on, whatever the distance.</param>
+    public void ApplyTable(ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> table, int rows, int headDim, int rotaryDim, int apart, int rowsPerPosition)
     {
         if (rotaryDim <= 0 || rotaryDim > headDim || (rotaryDim & 1) != 0) throw new ArgumentOutOfRangeException(nameof(rotaryDim), $"rotaryDim must be even and in (0, headDim]; got {rotaryDim} for headDim {headDim}");
+        if (apart <= 0 || rotaryDim % (2 * (long)apart) != 0) throw new ArgumentOutOfRangeException(nameof(apart), $"{rotaryDim} values are no whole number of pairs that lie {apart} apart");
         if (rowsPerPosition <= 0 || rows % rowsPerPosition != 0) throw new ArgumentOutOfRangeException(nameof(rowsPerPosition), $"{rows} rows are no whole number of positions of {rowsPerPosition} rows");
         if (table.Length < (long)(rows / rowsPerPosition) * rotaryDim) throw new ArgumentException($"the table has {table.Length} values, {rows / rowsPerPosition} positions need {(long)(rows / rowsPerPosition) * rotaryDim}", nameof(table));
         _tableKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(TableImpl);
-        _tableKernel(rows * headDim, input, output, table, headDim, rotaryDim, interleaved ? 1 : 0, rowsPerPosition);
+        _tableKernel(rows * headDim, input, output, table, headDim, rotaryDim, apart, rowsPerPosition);
     }
 
-    private static void TableImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> table, int D, int rotDim, int interleaved, int rowsPerPos)
+    private static void TableImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> input, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> table, int D, int rotDim, int apart, int rowsPerPos)
     {
         int row = idx / D, k = idx - row * D;
         if (k >= rotDim) { output[idx] = input[idx]; return; }
-        int half = rotDim / 2;
-        bool second = interleaved == 1 ? (k & 1) == 1 : k >= half;
-        int i = interleaved == 1 ? k >> 1 : second ? k - half : k;
-        int first = row * D + (interleaved == 1 ? 2 * i : i), other = first + (interleaved == 1 ? 1 : half), at = row / rowsPerPos * rotDim + i;
-        float x0 = input[first], x1 = input[other], cos = table[at], sin = table[at + half];
+        int part = k / apart, place = k - part * apart, pairs = part >> 1; bool second = (part & 1) == 1;
+        int first = row * D + 2 * pairs * apart + place, at = row / rowsPerPos * rotDim + pairs * apart + place;
+        float x0 = input[first], x1 = input[first + apart], cos = table[at], sin = table[at + rotDim / 2];
         output[idx] = second ? x0 * sin + x1 * cos : x0 * cos - x1 * sin;
     }
 

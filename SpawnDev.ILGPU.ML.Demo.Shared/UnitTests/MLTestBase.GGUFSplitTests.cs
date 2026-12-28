@@ -58,6 +58,8 @@ public abstract partial class MLTestBase
         Check("model.gguf", "model.gguf");
         Check("model-00001-of-00002.safetensors", "model-00001-of-00002.safetensors");
         Check("m-00001-of-00001.gguf", "m-00001-of-00001.gguf");
+        Check("q-00001-of-00002.gguf|ngram/table.gguf", "q-00001-of-00002.gguf", "ngram/table.gguf"); Check(" a.gguf | b.gguf|c-00001-of-00009.gguf ", "a.gguf", "b.gguf", "c-00001-of-00009.gguf");
+        foreach (string empty in new[] { "a.gguf|", "|a.gguf", "a.gguf| |b.gguf", "|" }) await ExpectThrows<ArgumentException>(empty, () => Task.FromResult(GGUFSplitStream.PartNames(empty)));
         foreach (string digits in new[] { "\u0660\u0660\u0660\u0660", "\uff10\uff10\uff10\uff10" }) Check($"m-{digits}{(char)(digits[0] + 1)}-of-{digits}{(char)(digits[0] + 2)}.gguf", $"m-{digits}{(char)(digits[0] + 1)}-of-{digits}{(char)(digits[0] + 2)}.gguf");      // digits of another script are not a number of a part (found by Data)
         await Task.CompletedTask;
     });
@@ -127,8 +129,10 @@ public abstract partial class MLTestBase
             string single = Path.Combine(dir, "whole.gguf");
             await System.IO.File.WriteAllBytesAsync(single, whole);
             for (int i = 0; i < 3; i++) await System.IO.File.WriteAllBytesAsync(Path.Combine(dir, TinyPart(i)), parts[i]);
+            Directory.CreateDirectory(Path.Combine(dir, "tables")); string[] elsewhere = { Path.Combine(dir, "first.gguf"), Path.Combine(dir, "tables", "one.gguf"), Path.Combine(dir, "last.gguf") };
+            for (int i = 0; i < 3; i++) await System.IO.File.WriteAllBytesAsync(elsewhere[i], parts[i]);
 
-            foreach (var path in new[] { single, Path.Combine(dir, TinyPart(1)) })   // any file of a split model opens it
+            foreach (var path in new[] { single, Path.Combine(dir, TinyPart(1)), string.Join("|", elsewhere) })   // any file of a split model opens it, or all of them by name
             {
                 using (var session = await InferenceSession.CreateFromGGUFFileAsync(accelerator, path))
                 {
@@ -161,7 +165,7 @@ public abstract partial class MLTestBase
         const int K = 512, N = 9;
         var rows = new[] { 7, 0, 8, 7, 3 };
         foreach (var type in new[] { GGMLType.F16, GGMLType.BF16, GGMLType.Q4_0, GGMLType.Q4_1, GGMLType.Q5_0, GGMLType.Q5_1, GGMLType.Q8_0, GGMLType.Q2_K, GGMLType.Q3_K,
-            GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K, GGMLType.MXFP4, GGMLType.IQ4_NL, GGMLType.IQ3_XXS, GGMLType.IQ3_S, GGMLType.IQ4_XS })
+            GGMLType.Q4_K, GGMLType.Q5_K, GGMLType.Q6_K, GGMLType.MXFP4, GGMLType.IQ4_NL }.Concat(QuadTypes).Distinct())
         {
             var bytes = new byte[32].Concat(MakeBlocks(type, K * N, new Random(40 + (int)type))).ToArray();   // the data does not start at 0
             var t = new GGUFTensorInfo { Name = "t", Dimensions = new long[] { K, N }, Type = type, DataOffset = 0 };

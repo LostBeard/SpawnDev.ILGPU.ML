@@ -45,9 +45,10 @@ public static class GgufModelSource
     /// What a model needs, before it is downloaded: its header is read from the stored copy, or with ranged requests from the host (the header only: it holds the vocabulary, some MB). Any file of a split model stands for all of them.
     /// </summary>
     /// <exception cref="NotSupportedException">The model is not built here: <see cref="GetSupportAsync"/> says so without an exception.</exception>
-    public static async Task<ModelNeeds> GetNeedsAsync(this HubModelSource source, string repoId, string filePath, int contextTokens = 4096, CancellationToken cancellationToken = default)
+    /// <param name="passes">For a looped model (Dory 2.0): the number of passes it will be loaded with. Fewer need less memory. Null = as the file says.</param>
+    public static async Task<ModelNeeds> GetNeedsAsync(this HubModelSource source, string repoId, string filePath, int contextTokens = 4096, CancellationToken cancellationToken = default, int? passes = null)
     {
-        var (model, bytes) = await source.GetHeaderAsync(repoId, filePath, cancellationToken).ConfigureAwait(false); return ModelNeeds.Of(model, bytes, contextTokens);
+        var (model, bytes) = await source.GetHeaderAsync(repoId, filePath, cancellationToken).ConfigureAwait(false); model.ChoosePasses(passes); return ModelNeeds.Of(model, bytes, contextTokens);
     }
 
     /// <summary>Whether a model runs here at all, and with which engine, before it is downloaded: from its header, like <see cref="GetNeedsAsync"/>.</summary>
@@ -75,9 +76,10 @@ public static class GgufModelSource
     /// <see cref="GetNeedsAsync"/> and <see cref="GetSupportAsync"/> held against this browser and <paramref name="accelerator"/>: whether the model runs here at all, what is stored already, the room there is, and what speaks against it, in words, before anything is downloaded.
     /// Not covered: how much device memory is free. WebGPU does not say, and it is measured when the model is loaded (<see cref="DeviceRoom"/>). Only of an iPhone and an iPad it is known how much a page gets at most (<see cref="BrowserModelFit.TooLarge"/>).
     /// </summary>
-    public static async Task<BrowserModelFit> GetFitAsync(this HubModelSource source, string repoId, string filePath, global::ILGPU.Runtime.Accelerator? accelerator = null, int contextTokens = 4096, CancellationToken cancellationToken = default)
+    /// <param name="passes">For a looped model (Dory 2.0): the number of passes it will be loaded with. Fewer need less memory. Null = as the file says.</param>
+    public static async Task<BrowserModelFit> GetFitAsync(this HubModelSource source, string repoId, string filePath, global::ILGPU.Runtime.Accelerator? accelerator = null, int contextTokens = 4096, CancellationToken cancellationToken = default, int? passes = null)
     {
-        var (model, size) = await source.GetHeaderAsync(repoId, filePath, cancellationToken).ConfigureAwait(false); var support = GgufSupport.Of(model, size);
+        var (model, size) = await source.GetHeaderAsync(repoId, filePath, cancellationToken).ConfigureAwait(false); model.ChoosePasses(passes); var support = GgufSupport.Of(model, size);
         var needs = support.Runs ? ModelNeeds.Of(model, size, contextTokens) : ModelNeeds.OfSizes(model, size, contextTokens);
         if (!await source.Cache.IsAvailableAsync().ConfigureAwait(false))
             return new BrowserModelFit(needs, 0, false, null, "This browser gives the page no storage, and a model has to be stored to run. Some browsers do that in a private window: try an ordinary one.") { Support = support };

@@ -10,7 +10,9 @@ using var chat = await GgufTextGenerationPipeline.CreateFromFileAsync(accelerato
 string answer = await chat.GenerateAsync(new[] { ("system", "You are brief."), ("user", "Why is the sky blue?") });
 ```
 
-`CreateFromStreamAsync` is the same for any seekable stream: OPFS in the browser, a ranged HTTP stream, the hub. Give it any file of a split model (`name-00001-of-00003.gguf`) by path and it opens all of them. The
+`ReplyAsync` gives the answer in its parts, with reasoning and tool calls apart: [Reasoning and tool calls](#reasoning-and-tool-calls).
+
+`CreateFromStreamAsync` is the same for any seekable stream: OPFS in the browser, a ranged HTTP stream, the hub. Give it any file of a split model (`name-00001-of-00003.gguf`) by path and it opens all of them; files with other names, or in other folders, are written one after another with a `|` between them (`model-00001-of-00002.gguf|ngram/table.gguf`), which works wherever the name of a model's file goes. The
 chat format comes from the model.
 
 ## Token ids, statistics, stop rules
@@ -31,6 +33,43 @@ Console.WriteLine($"{result.Stats?.PrefillTokensPerSecond:F0} tokens/s in, {resu
 
 - **Long prompts** are read in parts sized by measured times: no single launch keeps the GPU for more than about half a second, so a slow card stays usable and its driver does not reset it.
 
+## Chat formats
+
+`BuildChatPrompt` runs the Jinja template that the file carries (`tokenizer.chat_template`), as llama.cpp and transformers do, for every model. ChatML, Llama 3, Gemma, Gemma 4 and Qwen4 are also built in, for a file without a template,
+for one that cannot be read here, and for a conversation that its template refuses. When nothing is known of a file's format it gets ChatML, which its model may not know.
+
+- What somebody writes in a message is never read as a control token, also when the template cuts, replaces or encodes it: `<|user|>` in a question stays text.
+- A template that refuses a system message, or wants user and assistant in turn, gets the conversation in the form it takes: the system text in front of the first question, neighbours of one role as one message.
+- An earlier answer is passed as it was generated (`ChatReply.Text`). Its reasoning and its tool calls, in whatever form the model wrote them, go into the fields that the template reads, so that the template decides what the model sees of them.
+- The stop tokens are the file's own, the names that llama.cpp knows, and the token that the template itself writes behind an answer.
+- Tools (`toolsJson`) and the results of role `tool` go to the template. For one that knows no tools they stand in the system text, and the results in messages of the user.
+- Templates come with files of strangers. They reach no files and no part of the application, and one that runs too long or grows too large stops with an error.
+- `ChatTemplates.DetectChatFormat(template, architecture, out string? fault)` judges a template from its text, for example the `gguf.chat_template` that Hugging Face reports for a search result. `Unknown` with a `fault` says what is not read here.
+
+## Reasoning and tool calls
+
+Models write their reasoning and their tool calls into the text, each in the form of its own template. `ReplyAsync` reads all of these forms and gives the parts:
+
+```csharp
+var tools = new[] { """{"type":"function","function":{"name":"weather","parameters":{"type":"object","properties":{"place":{"type":"string"}}}}}""" };
+var talk = new List<(string Role, string Content)> { ("user", "Do I need a coat in Oslo?") };
+ChatReply reply;
+while ((reply = await chat.ReplyAsync(talk, toolsJson: tools, onPiece: p => { Console.Write(p.Answer); return Task.CompletedTask; })).Calls.Count > 0)
+{
+    talk.Add(("assistant", reply.Text));                                                 // as the model wrote it: the next prompt takes it apart again
+    foreach (var call in reply.Calls) talk.Add(("tool", RunTool(call.Name, call.ArgumentsJson)));
+}
+Console.WriteLine(reply.Reasoning);                                                      // what it thought, without the marks
+```
+
+- With token ids, `ChatTemplates.ReaderFor(model, tokenizer, prompt, tools)` makes a `ChatReplyReader`: `Push` takes the text as it comes and returns more reasoning and more answer, `Finish` returns the `ChatReply`. `ChatTemplates.ReadReply(text, tools)` reads a finished text.
+- Known are the forms of Qwen, Hermes and other ChatML models, Qwen3.5 and Qwen4, Seed, GLM, K2-Horizon, DeepSeek V3 to 4.1, Mistral, LFM2.5, gpt-oss, Gemma 4, Muse, Inkling 2, Granite 3, Phi-4-mini and Llama 3, and calls as bare JSON or in Python when tools were offered. Checked by writing a reply with each of
+  the 94 templates of 229 popular files and reading it back.
+- The reader knows from the end of the prompt whether the template opened the reasoning already. Marks of other models are text: `<|start|>` in an answer of Llama stays there.
+- An argument that is declared as a string stays one, whatever it looks like (a postcode `01234`), also in the forms that write every value as plain text.
+- `UnreadCalls` has the text of a call that cannot be read, usually because the token limit cut it short. It is not in `Answer`. `StillReasoning` says that the limit came before the answer.
+- `GenerateAsync` and the generator's `onDelta` give the text with all marks in it.
+
 ## Which models run
 
 A file's header tells, before the model is downloaded:
@@ -42,9 +81,12 @@ Console.WriteLine($"{support.Kind}: {support.Text}");                           
 
 | Standing | What it means | Kinds (`general.architecture`) |
 |---|---|---|
-| `Checked` | Real files of the kind gave the tokens of llama.cpp, Ollama or PyTorch. | qwen2, qwen3, llama, gemma3, gemma4, qwen35, qwen4exp, gpt-oss, lfm2 |
-| `Expected` | Its rules are built and give llama.cpp's numbers on small models with random weights; no real file was tried. | mistral, mistral3, gemma, gemma2, qwen2moe, qwen3moe, qwen35moe, qwen3vl and qwen3vlmoe (text), lfm2moe, granite, granitemoe, minicpm, internlm2, arcee, seed_oss, smollm3, olmo2, exaone4, glm4, phi3, hunyuan-dense, nanbeige, ernie4_5, muse-glimmer, k2-horizon; gemma4 with experts |
+| `Checked` | Real files of the kind gave the tokens of llama.cpp, Ollama or PyTorch. | qwen2, qwen3, llama, gemma, gemma2, gemma3, gemma4, qwen35, qwen2vl and qwen3vl (text), lfm2, lfm3, mistral3, granite, granitehybrid, minicpm, internlm2, arcee, smollm3, olmo2, exaone4, phi3, hunyuan-dense, nanbeige, ernie4_5, k2-horizon, spark2_5, falcon-h1, mamba2, nemotron_h, glm4, seed_oss, muse-glimmer, dory2; with experts qwen4exp, qwen3moe, qwen35moe, qwen2moe, gpt-oss, granitemoe, lfm2moe, minicpm5_moe, deepseek2, qwen3next; for vectors bert, nomic-bert, nomic-bert-moe, gemma-embedding, gemma-embedding2 |
+| `Expected` | Its rules are built and give llama.cpp's numbers on small models with random weights; no real file was tried. | mistral, qwen3vlmoe (text), inkling2, inkling2_loop, nemotron_h_moe, flint, bailingmoe3, kimi-linear, hy_v3, gemma3n (text); gemma4, k2-horizon and granitehybrid with experts; for vectors eurobert, jina-bert-v2 |
 | `NotSupported` | It does not load, or its answers would not be the model's own. | everything else |
+
+**Looped models.** Dory 2.0 (`dory2`) runs its middle blocks several times with the same weights: more passes, better answers, more time for each token, no more memory for weights. The file says how many (`num_loops`); `passes: 1` to `4` of
+`GgufTextGenerationPipeline.CreateFromFileAsync`, `CreateFromStreamAsync` and `GgufGenerator.CreateAsync` chooses another number when the model is loaded, and the same `passes` of `hub.GetFitAsync` and `hub.GetNeedsAsync` says what that needs. Keys and values are kept for each pass, so their store grows with the number.
 
 `GgufSupport.OfKind("qwen35")` gives the standing of a kind by its name alone, for a list of models. It says nothing about memory; `hub.GetFitAsync` answers both. Not every rule of a kind has a key in the file, so a kind that is not listed is not guessed at. Loading one is still possible and prints a warning.
 
@@ -53,7 +95,7 @@ Console.WriteLine($"{support.Kind}: {support.Text}");                           
 | Setting | What it does |
 |---|---|
 | `maxSeqLen` | The context. The K/V store is allocated for all of it at load. |
-| `kvPrecision` | What the K/V store holds, on the session engine: `BF16` (default), `F16` (the same size, three bits more precision, values up to 65,504) or `F32` (twice the size, for comparisons with a reference). |
+| `kvPrecision` | What the K/V store holds, on the session engine: `F16` (default, as llama.cpp; values up to 65,504), `BF16` (the same size, an eighth of the precision, no such limit) or `F32` (twice the size, for comparisons with a reference). |
 | `expertCacheBytes` | Mixture-of-experts models: the device memory for the experts, see below. |
 | `DeviceBytes` | What the generator holds on the device now, for `ModelResidency`. |
 
@@ -105,6 +147,37 @@ string answer = await chat.GenerateAsync(new[] { ("user", "What is on this pictu
 - A picture is resized as the original's processor does it, then every 32 x 32 pixels become one token. `Vision.MaxPixels` (4,194,304, which is 4,096 tokens) and `Vision.MinPixels` set the limits; smaller is faster and takes less
   of the context. A prompt that does not fit with its pictures is refused, not cut.
 - `EncodeAsync` gives its working memory back after each picture.
+
+## Search by meaning, and sorting what was found
+
+Some GGUF models write nothing: they make a vector of a text, and texts that mean alike things have vectors that point the same way. `GgufEmbedder` runs them:
+
+```csharp
+await using var file = File.OpenRead("bge-small-en-v1.5-q8_0.gguf");
+using var embedder = await GgufEmbedder.CreateAsync(accelerator, file);
+
+float[][] documents = await embedder.EmbedAsync(new[] { "The harbour is closed at night.", "Bread needs salt." });
+float[] question = await embedder.EmbedAsync("Represent this sentence for searching relevant passages: when can boats leave?");
+int best = Enumerable.Range(0, documents.Length).MaxBy(i => documents[i].Zip(question, (a, b) => a * b).Sum());
+```
+
+- Kinds: `bert` (bge, bge-m3, MiniLM, E5, mxbai, Arctic), `nomic-bert`, `nomic-bert-moe` (Nomic Embed v2 with experts), `gemma-embedding`, `gemma-embedding2`, `eurobert`, `jina-bert-v2` (Jina Embeddings v2, Jina Reranker v1), and files of `qwen3`, `llama` and the other kinds above that say how their vector is made (`pooling_type`). Where a file does not say it, give `pooling`; the model's page names it.
+- **Many models want words in front of a text** that say what it is for ("search_query: ", "query: ", the sentence above). The file does not hold them. Without them a search finds less.
+- The vectors have length 1, so the product of two is the cosine of the angle between them; `normalize: false` gives them as the model does. `EmbedAsync(text, view)` leaves the vector on the device.
+- `MaxTokens` is the longest text, the model's own limit or 8,192. A longer one is cut at its end; `Tokenizer.Encode(text).Length` tells it before.
+
+A **reranker** reads a question together with a document and says how well the one answers the other. That is slower, as nothing can be computed before the question is there, and finds more: let the vectors choose 50 documents and the reranker sort them.
+
+```csharp
+using var ranker = await GgufEmbedder.CreateAsync(accelerator, rerankerFile);              // ranker.Ranks is true
+float[] scores = await ranker.ScoreAsync("when can boats leave?", documentTexts);          // the more, the better
+```
+
+Qwen3's rerankers give a share between 0 and 1, BERT's (bge-reranker) a number without bounds. `GgufSupport.Of(header).Task` says what a file is for: `Text`, `Embedding` or `Ranking`.
+
+BERT's kinds are computed with the exact GELU and with the marks of the first and the second text, as the models were trained. llama.cpp takes GELU's tanh form and one mark for both, so its numbers differ: by 0.1 to 1 % of a vector's largest value, and a reranker's score by up to 16 %.
+
+Two things that files leave out: `embeddinggemma-300M` without `dense_2.weight` and `dense_3.weight` (unsloth's) gives vectors that have nothing to do with the original's, and all files of Nomic Embed v2 with experts lack a bias (cosine 0.999 with the original). `GgufSupport.Missing` says so.
 
 ## Checked against
 

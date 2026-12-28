@@ -2,6 +2,88 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## 5.8.87
+
+**New**
+
+- **Dory 2.0 (`dory2`), a looped model.** Its middle blocks run one to four times with the same weights, so a small file gives the answers of a deeper model, at the price of time instead of memory. `passes` of `GgufGenerator.CreateAsync` and
+  `GgufTextGenerationPipeline` chooses the number, the file's own without it. The tokens of the 4B model (Q4_K_M, 2.7 GB) are llama.cpp's. In Chrome on an RTX 4070: 54, 39 and 26 tokens a second with one, two and four passes, with about
+  3.0, 3.3 and 3.7 GB of graphics memory. It is on the AI Chat page of the demo. [Docs/language-models.md](Docs/language-models.md).
+- **Chats in the model's own format.** Every model's prompt is now written by the Jinja template in its file, as in llama.cpp and transformers. Models with another format than ChatML, Llama 3, Gemma or Qwen4 (Mistral, Phi, Granite, OLMo,
+  DeepSeek's distilled models, TinyLlama and many more) got ChatML before, which they were not trained on: they answered with control tokens as text, or did not stop. The formats built in here were also not always the file's: Qwen3.8 was
+  written as Qwen4, LFM2-8B-A1B got a piece of its template as its system text, LFM2.5-24B no BOS, and models with a system text of their own lost it. They remain for files without a template. Prompts of the same conversation can therefore
+  differ from the last version's. What stands in a message is never read as a control token. `ChatFormat.Template` is the new value for the other formats, and `ChatTemplates.DetectChatFormat(template, architecture, out fault)` judges a
+  template before its file is read. [Docs/language-models.md](Docs/language-models.md).
+- **Reasoning and tool calls come apart from the answer, in every form that models have for them.** `GgufTextGenerationPipeline.ReplyAsync` returns a `ChatReply` with `Reasoning`, `Answer` and `Calls`, and gives the pieces while they are written;
+  `ChatTemplates.ReaderFor(model, tokenizer, prompt, tools)` makes the `ChatReplyReader` for a loop of your own, `ChatTemplates.ReadReply` reads a finished text. Before, `ParseToolCalls` knew the calls of ChatML, Qwen3.5 and Gemma 4
+  and bare ones in JSON and Python, and reasoning was the application's affair. Now those of Mistral, GLM, DeepSeek, Seed, LFM2.5, gpt-oss, K2-Horizon, Muse, Inkling 2, Granite 3 and Phi-4-mini are read too, by `ParseToolCalls` as well. A parameter that is declared as a string stays one when its value looks like a number,
+  and a call that was cut short is named (`UnreadCalls`) instead of being lost or shown as text. A call that lacks nothing but its last braces is read, with marks or without (small models forget them); one whose arguments are cut never runs with half of them.
+- **Decoded text has the marks of reasoning, messages and calls now**, also where the vocabulary has them as control tokens (`<|channel|>`, `[TOOL_CALLS]`, `<|tool_call_start|>` and others): without them nobody could tell a thought of gpt-oss from its answer. An application that shows the
+  text of such a model as it comes should use the reader. User-defined tokens of byte-level vocabularies are decoded as they are; letters outside of the byte alphabet were lost.
+- An answer also ends at the token that the model's template writes behind one, whatever its name (ERNIE 4.5's `<|end_of_sentence|>`). A file that names a plain word as its end (Hy-MT2-7B has `$`) no longer cuts answers off there. A result of a tool (role `tool`) reaches files without a template of their own in a form they know.
+- Files whose tokenizer puts its leading space only in front of a whole text (`tokenizer.ggml.metaspace.prepend_scheme` = `first`, Nanbeige 4.3) got one behind every turn marker of a chat as well. They have it only at the start now, as they were trained.
+- The server example (`Examples/06.OllamaServer.Console`) gives reasoning and tool calls in the fields of each protocol, for all of these models, and streams while tools are offered; it follows `think`, `reasoning_effort` and Anthropic's `thinking`.
+- The word splits of 29 more tokenizers (`tokenizer.ggml.pre`), so that files of Inkling 2, Spark 2.5, Seed-Coder, Kimi K2, Bailing, EXAONE MoE, MiniCPM5, DeepSeek's first models and others are not refused for it. They are held against llama.cpp's token ids.
+- **GGUF files with every weight type llama.cpp writes.** New are Q2_K and Q3_K (also in some matrices of Q4_K_M files), Q5_1, IQ1_S to IQ4_XS (the files of 1 to 3 bits of large models), the ternary types TQ1_0, TQ2_0 and PTQ1_0, Q1_0, Q2_0, NVFP4 and
+  8-bit floats. They stay in their format on the device, as the other types do, for matrices, embedding tables and experts. `GGMLTypes.TypeSize` refuses a type it does not know instead of guessing its size.
+- Mixture-of-experts files with an expert's gate and up matrix in one tensor (`ffn_gate_up_exps`, llama.cpp's `--fuse-gate-up-exps`), as unsloth's Gemma 4 26B-A4B has them.
+- **Gemma 4 with pictures and sound: a system prompt, and the prompt read in steps of up to 64 rows** (`Gemma4MultimodalPipeline`), by Joshua Bredwell and Kira Bredwell (`Rpgdudester`, #5). Until now it was read row by row: a question with 6 s of sound
+  to the 12B on an RTX 2060 had its first word after 29.4 s, now after 5.9 s, with the same answer. Measured here on an RTX 4070: 4.86 s row by row, 0.65 s in steps of 64; with a picture 4.03 and 0.57 s. `GenerateAsync(systemPrompt:)`, `StartChat(systemPrompt:)`, `PrefillChunk`. The prompt is now what Google's template writes: no empty system turn, and
+  with thinking off the empty thought block where the model's template has one (12B, 26B-A4B), without which the 12B thought at length instead of answering. Logits are computed for the last row only.
+- **Search by meaning with GGUF models: `GgufEmbedder`.** Vectors of texts from BERT's kinds (`bert`: bge, bge-m3, MiniLM, E5, mxbai; `nomic-bert`, and `nomic-bert-moe` with its experts), EmbeddingGemma 1 and 2, EuroBERT and files of kinds that write text (Qwen3-Embedding, Jina 5), and the scores of rerankers
+  (bge-reranker, Qwen3-Reranker). With their tokenizers, which the library reads from the file now: word pieces, and XLM-RoBERTa's unigrams with its table of character replacements (154 of 154 texts as Hugging Face's tokenizers and sentencepiece). Checked with 11 real files of 16 and 32 bits against the original in
+  PyTorch: the same tokens for every text and vectors at most 0.0007 of their largest value apart, scores 0.00005. The exception is Nomic Embed 2, whose files leave out what the model adds behind its experts: 0.07, and 0.003 when the original leaves it out too. BERT's kinds are computed with the exact GELU, as they were trained. `GgufSupport.Task` tells what a file is for, so that a list of chat models can leave these out; `GgufGenerator` refuses them and names the way to go.
+- `FusedAttention` takes a `window` without causality: a token sees as far ahead as back. Training follows it.
+- BERT's word pieces: a word with the Turkish capital İ was unknown to models without capitals. Now the accents go first, as in the original, and the word is cut into its pieces.
+- **Inkling 2 and its looping form (`inkling2`, `inkling2_loop`: Inkling-2-Mini).** Short convolutions behind the keys, the values and each block, attention whose scores know the distance and that has a sink for each query, attention over the depth of the model in
+  the place of plain residuals, and blocks that are gone through several times and hear of the pass before. Three small models with random weights give llama.cpp's log-probabilities; no real file was tried yet. The keys and values of every pass are kept apart, the
+  experts of a looped block lie in memory once. New operators `CausalTaps`, `DepthMix` and `RowClip`, `FusedAttentionKernel.RelativeScores`, `ExpertActivation.Situ`, `ExpertScoring.AnySum`. Not built for it: pictures and drafts.
+- **Split models whose files do not have llama.cpp's names:** `first.gguf|folder/second.gguf` goes wherever the name of a model's file does (`InferenceSession.CreateFromGGUFFileAsync`, the hub's `OpenGgufAsync`, `GetFitAsync`,
+  `RemoveGgufAsync`, ...). The GSQ-RCO files of Qwen4 keep their second part, which all of them share, in a folder `ngram`.
+- **34 more kinds that write text are checked with a real file each**, so `GgufSupport` says `Checked` for them (the list is in [Docs/language-models.md](Docs/language-models.md)): up to 96 greedy steps on three texts and a chat, with the 100 likeliest tokens of every step held against llama.cpp on the same weights,
+  unpacked to 16 bits, because its own products round the inputs to 8. The likeliest token was the same in all steps of 31 of these files, in 92 and 93 of 96 for the two smallest (Falcon-H1 Tiny 90M, Granite 4 H 350M) and in 76 of 77 for MiniCPM5 15B; log-probabilities lie 0.0002 to 0.026 apart on average (one step of the shortened GLM-4.7-Flash 1.1).
+  Nine large ones ran with their first 4 to 16 blocks only, in both programs: GLM-4 9B, Qwen1.5-MoE, Qwen3 30B-A3B, Qwen3.5 35B-A3B, MiniCPM5 15B-A2.5B, GLM-4.7-Flash, Qwen3-Coder-Next, Seed-OSS 36B, Muse Glimmer 1.5 30B.
+- GGUF files that `llama-quantize` cut or copied are read: they name four dimensions for every tensor, and a norm's weights of [2048, 1, 1, 1] were taken for something else.
+- **DeepSeek 2's latent attention (`deepseek2`: GLM-4.7-Flash, GigaChat 3.1).** One short row of keys for all heads, which holds the values as well, and two matrices for each head; experts chosen by a sigmoid or a softmax, YaRN in the scores. Three small models with random weights give
+  llama.cpp's log-probabilities, and so does GLM-4.7-Flash. The K/V store holds that row once (`GGUFDecodeKVCache.ForModel`, `ValuesAreKeys`), so 1,000 tokens of GLM-4.7-Flash take 54 MB in bf16. New operator `HeadLinear`. Files from before May 2025, with `attn_kv_b` in one piece, are refused.
+- **Qwen3-Next and Qwen3-Coder-Next (`qwen3next`)** run: Qwen3.5's delta net with its heads in another order, and the first files, which keep a block's inputs in one matrix. Two small models with random weights give llama.cpp's log-probabilities, and so does Qwen3-Coder-Next.
+- **Flint (`flint`)** runs: a sink for each head, and two lists in the file that say which blocks have a window and which turn their queries and keys. Two small models with random weights give llama.cpp's log-probabilities.
+- **Ling 3 (`bailingmoe3`), Kimi Linear (`kimi-linear`) and Hunyuan 3 (`hy_v3`: Hy-MT3 30B-A3B).** The first two are a delta net in which each channel of a key fades at its own pace, by a softplus or by a sigmoid with a floor, and every few blocks the latent attention of DeepSeek 2, in Ling with a gate for each
+  head. Experts may stand in groups, of which only the best are chosen from (`expert_group_count`), in every kind. Six small models with random weights give llama.cpp's log-probabilities; no real file was tried yet. `GatedDeltaNetKernel.Forward(forget)`, the `MoE` attributes `groups` and `groups_used`.
+  Refused: Ling 3 without the floor of its forgetting, and files that limit the factors of their MLPs (`swiglu_clamp_exp`: Ling-3.0-flash).
+- Attention with more than 16 heads on a K/V head, or heads wider than 512 values, decodes on the kernels that spread the keys over many groups. Before, one thread walked the whole context for each head.
+- **Gemma 3n (`gemma3n`: E2B and E4B).** Four residual streams beside each other, which every block foretells and corrects by numbers it computes from the token, a way of low rank beside the attention, a row of its own for every token and
+  block, and a gate in the first blocks of which only the largest twentieth goes through. A small model with random weights gives llama.cpp's values. Text only.
+- **Spark 2.5 (`spark2_5`: Spark-X2.5 and X2.6 4B).** A gate for each head, windows in three of four blocks with a rotary width and base of their own, and a feed-forward part with GELU in its exact form. Checked with Spark-X2.6 4B.
+- **Nemotron 3 and Nemotron-H (`nemotron_h`, `nemotron_h_moe`).** Each block is one part: Mamba 2, attention, or an MLP or experts. The experts have no gate, `down(relu(up(x))^2)`, may work on narrower rows than the rest of the model, and may
+  differ in number and width from block to block. Checked with Nemotron 3 Nano 4B, which has no experts; the ones of three small models with random weights give llama.cpp's log-probabilities. `ExpertActivation.Relu`, the `MoE` attribute `gateless`, `GGUFGraphBuilder.LayerMixer.None`.
+  Not built: a pool for experts whose number differs between blocks, so such a model has to fit on the device whole.
+- **LFM3 (`lfm3`: LFM3-1.7B).** The short convolutions of LFM2 with a gate for each head of its attention blocks, norms behind both parts of a block, windows with a rotary base of their own, and rotary factors from the file for the blocks
+  without a window. Checked with LFM3-1.7B.
+- **MiniCPM5 with experts (`minicpm5_moe`: MiniCPM5-15B-A2.5B) and the text part of Qwen2-VL and Qwen2.5-VL (`qwen2vl`).** Qwen2.5-VL 3B is checked; of MiniCPM5 a small model with random weights gives llama.cpp's log-probabilities, no real file was tried yet. Not built for `qwen2vl`: its vision tower.
+- **Mamba 2: Granite 4 H (`granitehybrid`), Falcon-H1 (`falcon-h1`) and Mamba 2 itself (`mamba2`).** A state that every token changes and reads, in place of the attention or beside it, so a token costs the same at every position and the
+  context takes no memory. On every backend, WebGL included. Checked with Granite 4 H 350M, Falcon-H1 Tiny 90M and Mamba 2 130M. New operator `Mamba2`, `Mamba2Kernels`, `GGUFGraphBuilder.LayerMixer.Mamba2`.
+
+**Changes what existing models give**
+
+- **The K/V store of the session engine holds 16-bit IEEE floats now (`KVCachePrecision.F16`), not bf16.** The same memory and the same speed on CUDA and in Chrome (WebGPU), at an eighth of the rounding error; llama.cpp stores them too. On ten models of 270M to 8B the
+  chances of the next token are 19 to 95 times closer to those with an fp32 store, and over 2,570 tokens another one came first 2 times instead of 12. Greedy answers can therefore differ from the last version's where two words were
+  about equally likely. `kvPrecision: KVCachePrecision.BF16` brings the old store back. The batch decoder stores fp16 already.
+
+**Faster**
+
+- **Models on the processor**, by SpawnDev.ILGPU 5.4.101, whose Velocity backend no longer turns most operations of a large kernel into calls and shifts whole vectors at once. One row times a matrix of 16384 x 4096 (what a chat
+  does for every word): Q8_0 85 -> 62 ms, Q4_0 260 -> 146 ms on 12 logical processors.
+
+**Fixed**
+
+- Attention with heads of 1,024 values or more ended in a division by zero on CUDA, and on WebGPU where groups of 32 threads can exchange values, wherever the kernels that spread the keys did not take it.
+- The norm of Qwen4's hyper-connections (`HyperConnectionKernels.NormScale`) runs on WebGL.
+- **Pictures left memory on the device.** Every FLUX.2 and FLUX.3 picture left 4 MiB at 512 x 512 (larger ones that much for every tile), every reference picture half a MiB, every foreground mask 4 MiB, and
+  `ImageGenerationPipeline` the outputs of its three networks when no graph capture ran: the outputs of these sessions were never given back to their pool.
+- **The room for experts changed the last digit of a mixture-of-experts model's logits.** Steps of up to 8 tokens whose experts did not fit in the pool at once ran on other kernels, and on WebGPU the weights of the chosen experts
+  then came from the processor's `exp` instead of the device's. Such a step now runs a few tokens at a time on the same kernels, with the device's weights. No answer was wrong before; now it does not depend on the memory of the card.
+
 ## 5.8.86
 
 Needs SpawnDev.ILGPU 5.4.99 (math functions, sorts and scans on WebGPU faster and more exact, a second model in the same page loads after `CompilerCachePolicy` released the first one's caches, no more compiler crashes on Intel's OpenCL; recorded WebGPU steps that stop on the device

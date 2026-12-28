@@ -40,22 +40,21 @@ public static partial class ChatTemplates
     /// <c>&lt;tool_response&gt;</c> blocks. Control tokens are single ids; typed in a user's text they stay text, except those the GGUF calls user-defined, which the tokenizer always finds.
     /// </summary>
     /// <param name="emptyThinking">With <paramref name="thinking"/> off, an empty thought block behind the open model turn: what the model's template says (<see cref="ClosesThinking"/>).</param>
+    /// <param name="pictures">How many pictures stand before the text of each message, or null: each becomes one <c>&lt;|image|&gt;</c>. User messages only.</param>
     public static int[] BuildGemma4MultiTurnPromptTokens(SentencePieceTokenizer tok, IReadOnlyList<(string Role, string Content)> messages, bool thinking = true, bool addGenerationPrompt = true,
-        IReadOnlyList<string>? toolsJson = null, bool emptyThinking = false)
+        IReadOnlyList<string>? toolsJson = null, bool emptyThinking = false, IReadOnlyList<int>? pictures = null)
     {
         var p = new Gemma4Writer(tok);
         if (tok.TryGetId("<bos>", out _)) p.Mark("<bos>");
         bool system = messages.Count > 0 && messages[0].Role is "system" or "developer", tools = toolsJson is { Count: > 0 };
         if (thinking || tools || system)
         {
-            p.Mark("<|turn>"); p.Text("system\n");
-            if (thinking) { p.Mark("<|think|>"); p.Text("\n"); }
-            if (system) p.Text(messages[0].Content.Trim());
+            OpenSystemTurn(p, thinking, system ? messages[0].Content : "");
             if (tools) foreach (var tool in toolsJson!) p.Tool(tool);
             p.Mark("<turn|>"); p.Text("\n");
         }
 
-        var turns = Gemma4Messages(system ? messages.Skip(1) : messages);
+        var turns = Gemma4Messages(system ? messages.Skip(1) : messages, system ? pictures?.Skip(1) : pictures);
         int lastUser = turns.FindLastIndex(t => t.Role == "user");
         bool called = false, answered = false;       // how the last turn ended: with a call nobody has answered, or with results the model has not gone on from
         for (int i = 0; i < turns.Count; i++)
@@ -65,6 +64,7 @@ public static partial class ChatTemplates
             if (t.Thoughts.Length > 0 && i > lastUser) { p.Mark("<|channel>"); p.Text("thought\n" + t.Thoughts + "\n"); p.Mark("<channel|>"); }
             foreach (var (name, arguments) in t.Calls) p.Call(name, arguments);
             for (int r = 0; r < t.Results.Count; r++) p.Result(r < t.Calls.Count ? t.Calls[r].Name : "unknown", t.Results[r]);
+            for (int shown = 0; shown < t.Pictures; shown++) p.Mark("<|image|>");
             p.Text(t.Text);
             answered = t.Results.Count > 0; called = t.Calls.Count > 0 && !answered;
             if (called) p.Mark("<|tool_response>");                                       // the model waits for the result
@@ -73,24 +73,55 @@ public static partial class ChatTemplates
         }
         if (addGenerationPrompt)
         {
-            if (!called && !answered)
-            {
-                p.Mark("<|turn>"); p.Text("model\n");
-                if (!thinking && emptyThinking) { p.Mark("<|channel>"); p.Text("thought\n"); p.Mark("<channel|>"); }
-            }
+            if (!called && !answered) OpenModelTurn(p, thinking, emptyThinking);
             else if (answered && thinking) { p.Mark("<|channel>"); p.Text("thought\n"); }
         }
         return p.Finish();
     }
 
-    // one message as the template sees it: an answer with its calls and the results that follow it
-    private sealed record Gemma4Message(string Role, string Text, string Thoughts, List<(string Name, JsonElement Arguments)> Calls, List<string> Results);
-
-    private static List<Gemma4Message> Gemma4Messages(IEnumerable<(string Role, string Content)> messages)
+    private static void OpenSystemTurn(Gemma4Writer p, bool thinking, string text)
     {
-        var turns = new List<Gemma4Message>();
+        p.Mark("<|turn>"); p.Text("system\n");
+        if (thinking) { p.Mark("<|think|>"); p.Text("\n"); }
+        p.Text(text.Trim());
+    }
+
+    private static void OpenModelTurn(Gemma4Writer p, bool thinking, bool emptyThinking)
+    {
+        p.Mark("<|turn>"); p.Text("model\n");
+        if (!thinking && emptyThinking) { p.Mark("<|channel>"); p.Text("thought\n"); p.Mark("<channel|>"); }
+    }
+
+    /// <summary>
+    /// One user turn of a conversation that stays in the K/V cache, up to the open model turn, as the template writes it: the first with <c>&lt;bos&gt;</c> and, when there is something in it, the system turn; a later one behind the
+    /// close of the answer before it. With <paramref name="media"/>, pictures and sound belong in front of the id at <c>MediaAt</c>, which is where the template has them when they come before the text; else it is -1.
+    /// </summary>
+    internal static (int[] Ids, int MediaAt) BuildGemma4TurnTokens(SentencePieceTokenizer tok, string text, bool first, string? system, bool thinking, bool emptyThinking, bool media)
+    {
+        var p = new Gemma4Writer(tok);
+        if (!first) { p.Mark("<turn|>"); p.Text("\n"); }
+        else
+        {
+            if (tok.TryGetId("<bos>", out _)) p.Mark("<bos>");
+            if (thinking || !string.IsNullOrWhiteSpace(system)) { OpenSystemTurn(p, thinking, system ?? ""); p.Mark("<turn|>"); p.Text("\n"); }
+        }
+        p.Mark("<|turn>"); p.Text("user\n");
+        int at = media ? p.Place() : -1;
+        p.Text(text.Trim()); p.Mark("<turn|>"); p.Text("\n");
+        OpenModelTurn(p, thinking, emptyThinking);
+        return (p.Finish(), at);
+    }
+
+    // one message as the template sees it: an answer with its calls and the results that follow it
+    private sealed record Gemma4Message(string Role, string Text, string Thoughts, List<(string Name, JsonElement Arguments)> Calls, List<string> Results, int Pictures = 0);
+
+    private static List<Gemma4Message> Gemma4Messages(IEnumerable<(string Role, string Content)> messages, IEnumerable<int>? pictures = null)
+    {
+        var turns = new List<Gemma4Message>(); var counts = pictures?.ToArray(); int at = 0;
         foreach (var (role, content) in messages)
         {
+            int shown = counts?[at] ?? 0; at++;
+            if (shown > 0 && role is not "user") throw new ArgumentException($"pictures stand in user messages, not in one of the role '{role}'");
             var asked = turns.Count > 0 && turns[^1].Calls.Count > 0 ? turns[^1] : null;       // the answer whose calls a result belongs to
             if (role == "tool")
             {
@@ -108,9 +139,9 @@ public static partial class ChatTemplates
             if (asked != null && rest.TrimStart().StartsWith("<tool_response>", StringComparison.Ordinal))
             {
                 rest = Between(rest, "<tool_response>", "</tool_response>", inner => { asked.Results.Add(TrimLine(inner)); return true; }).Trim();
-                if (rest.Length == 0) continue;
+                if (rest.Length == 0 && shown == 0) continue;
             }
-            turns.Add(new(role, rest.Trim(), "", new(), new()));
+            turns.Add(new(role, rest.Trim(), "", new(), new(), shown));
         }
         return turns;
     }
@@ -177,7 +208,9 @@ public static partial class ChatTemplates
         public void Text(string s) => _text.Append(s);
         public void Mark(string token) { Flush(); EmitMarker(_ids, tok, token); }
         public int[] Finish() { Flush(); return _ids.ToArray(); }
-        private void Flush() { if (_text.Length > 0) { _ids.AddRange(tok.Encode(_text.ToString())); _text.Clear(); } }
+        /// <summary>How many ids there are so far. What is written next begins a piece of its own.</summary>
+        public int Place() { Flush(); return _ids.Count; }
+        private void Flush() { if (_text.Length > 0) { _ids.AddRange(tok.Encode(_text.ToString(), _ids.Count > 0)); _text.Clear(); } }
         private void Quoted(string s) { Mark(Gemma4Quote); Text(s); Mark(Gemma4Quote); }
 
         public void Call(string name, JsonElement arguments) { Mark("<|tool_call>"); Text("call:" + name); Map(arguments, quoteKeys: false); Mark("<tool_call|>"); }

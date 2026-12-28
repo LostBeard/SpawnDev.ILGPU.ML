@@ -427,8 +427,8 @@ public abstract partial class MLTestBase
         string fileUrl = $"{ModelsHost.BaseUrl.TrimEnd('/')}/{repo}/resolve/main/{file}";
         var magnet = await hub.GetMagnetAsync(repo, file);
         void Must(bool ok, string what) { if (!ok) throw new Exception($"magnet {what}: {magnet}"); }
-        Must(magnet.StartsWith("magnet:?xt=urn:btih:3dfefc8a650367ed73b3d357d8ca6c575da0365f", StringComparison.Ordinal), "lacks the v1 info-hash of tokenizer.json.torrent");
-        Must(magnet.Contains("xt=urn:btmh:12201841404edfca0915947d2f51bc288bcf0796a6348c0106764867e5e7fb8ec663", StringComparison.Ordinal), "lacks the v2 info-hash");
+        Must(magnet.StartsWith("magnet:?xt=urn:btih:2c4d6800fb60b3df6bad5b362bb6c269cf0faac4", StringComparison.Ordinal), "lacks the v1 info-hash of tokenizer.json.torrent");
+        Must(magnet.Contains("xt=urn:btmh:12201649f324741e2e017cdda3c24f4ac8f5af94fc52eebb3223b906dc0165835803", StringComparison.Ordinal), "lacks the v2 info-hash");
         Must(magnet.Contains("xs=" + Uri.EscapeDataString(fileUrl + ".torrent"), StringComparison.Ordinal), "lacks xs = the .torrent URL");
         Must(magnet.Contains("ws=" + Uri.EscapeDataString(fileUrl), StringComparison.Ordinal), "lacks ws = the models host file");
         Must(magnet.Contains("tr=" + Uri.EscapeDataString("wss://hub.spawndev.com:44365/announce"), StringComparison.Ordinal), "lacks the hub tracker");
@@ -454,7 +454,7 @@ public abstract partial class MLTestBase
         try { await hub.GetMagnetAsync(repo, "no-such-file-for-the-magnet-test.json"); }
         catch (FileNotFoundException ex) { missing = ex.Message; }
         if (missing == null || !missing.Contains("no .torrent", StringComparison.Ordinal)) throw new Exception($"a file without a .torrent should say so; got: {missing ?? "a magnet"}");
-        var line = $"magnet from the models host .torrent (btih 3dfefc8a.., btmh 1220.., xs/ws models host, tr hub); read {len:N0} bytes through it; missing .torrent: FileNotFoundException";
+        var line = $"magnet from the models host .torrent (btih 2c4d6800.., btmh 1220.., xs/ws models host, tr hub); read {len:N0} bytes through it; missing .torrent: FileNotFoundException";
         Console.WriteLine("[WebTorrent] " + line);
         return line;
     });

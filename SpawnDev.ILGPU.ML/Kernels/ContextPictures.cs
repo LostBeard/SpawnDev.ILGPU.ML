@@ -12,7 +12,7 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// </summary>
 public sealed class ContextPictures(Accelerator accelerator) : IDisposable
 {
-    /// <summary>A picture in the context: the index of its first token, its rows and columns of tokens, and what stands in their place, [Rows * Columns, the model's width] (<see cref="Pipelines.Qwen3VisionEncoder"/>;
+    /// <summary>A picture in the context: the index of its first token, its rows and columns of tokens, and what stands in their place, [Rows * Columns, the model's width] (<see cref="Pipelines.GgufVisionEncoder"/>;
     /// the caller's buffer, alive while the picture is set).</summary>
     public sealed record Picture(int Start, int Rows, int Columns, ArrayView1D<float, Stride1D.Dense> Values) { public int End => Start + Rows * Columns; }
 
@@ -37,6 +37,17 @@ public sealed class ContextPictures(Accelerator accelerator) : IDisposable
 
     /// <summary>How many of the rotated pairs turn by the row and by the column (the file's rope.dimension_sections, its second and third number); the rest turns by the time.</summary>
     public (int Rows, int Columns) Sections { get; init; } = (11, 10);
+    /// <summary>The tokens of a picture are counted like words (Gemma): every position is the token's index, and nothing behind a picture is moved.</summary>
+    public bool CountedAsText { get; init; }
+    /// <summary>In blocks with a window the tokens of a picture see all of it (<see cref="GGUF.GGUFGraphBuilder.PicturesSeeThemselves"/>): no part of a prompt may end inside one.</summary>
+    public bool SeeThemselves { get; init; }
+    /// <summary>Where a part of a prompt ends that begins with token <paramref name="first"/> of the context and would end before token <paramref name="end"/>: with <see cref="SeeThemselves"/> not inside a picture, but before it, or behind it when the part
+    /// begins with it.</summary>
+    internal int PartEnd(int first, int end)
+    {
+        if (SeeThemselves) foreach (var p in _pictures) if (p.Start < end && end < p.End) return p.Start > first ? p.Start : p.End;
+        return end;
+    }
     /// <summary>The context's pictures, in order.</summary>
     public IReadOnlyList<Picture> Pictures => _pictures;
 
@@ -58,7 +69,7 @@ public sealed class ContextPictures(Accelerator accelerator) : IDisposable
     public (int Time, int Row, int Column) At(int index)
     {
         int moved = 0;
-        foreach (var p in _pictures)
+        if (!CountedAsText) foreach (var p in _pictures)
         {
             if (index < p.Start) break;
             if (index < p.End) { int at = p.Start + moved, i = index - p.Start; return (at, at + i / p.Columns, at + i % p.Columns); }
@@ -71,7 +82,7 @@ public sealed class ContextPictures(Accelerator accelerator) : IDisposable
     public int? Shift(int first, int count)
     {
         int moved = 0;
-        foreach (var p in _pictures)
+        if (!CountedAsText) foreach (var p in _pictures)
         {
             if (first + count <= p.Start) break;
             if (first < p.End) return null;

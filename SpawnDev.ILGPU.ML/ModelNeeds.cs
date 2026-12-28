@@ -32,27 +32,28 @@ public sealed record ModelNeeds(string Architecture, long FileBytes, long Weight
 
     /// <summary>The needs of <paramref name="model"/>, whose header was read from a stream of <paramref name="fileBytes"/> bytes. Reads no weights.</summary>
     /// <exception cref="InvalidDataException">The header names weights that do not lie within <paramref name="fileBytes"/>: loading the file would fail as well, after its download.</exception>
-    public static ModelNeeds Of(GGUFModel model, long fileBytes, int contextTokens = 4096, KVCachePrecision kv = KVCachePrecision.BF16)
+    public static ModelNeeds Of(GGUFModel model, long fileBytes, int contextTokens = 4096, KVCachePrecision kv = KVCachePrecision.F16)
     {
         var graph = GraphOf(model, fileBytes); var tensors = model.Tensors.ToDictionary(t => t.Name); long experts = 0, fewest = 0;
-        foreach (var node in graph.Nodes.Where(n => n.OpType == "MoE"))
+        foreach (var node in graph.Nodes.Where(n => n.OpType == "MoE").DistinctBy(n => n.Inputs[ExpertStore.ExpertInputs[0]]))      // a looped block has a node for every pass
         {
-            long block = ExpertStore.ExpertInputs.Select(i => tensors[node.Inputs[i]]).Sum(t => GGMLTypes.TypeSize(t.Type, model.GetTensorElementCount(t)));
+            long block = ExpertStore.TensorsOf(node.Inputs).Select(n => tensors[n]).Sum(t => GGMLTypes.TypeSize(t.Type, model.GetTensorElementCount(t)));
             experts += block; fewest += block / node.Attributes!["n_expert"].GetInt32() * node.Attributes["n_expert_used"].GetInt32();
         }
         return new(model.Architecture, fileBytes, ExpertStore.WholeBytes(graph, model), experts, ExpertStore.WorkBytes(graph, model, contextTokens, kv, out _, out _), contextTokens, fewest);
     }
 
     /// <summary>The needs of a model that is not built here: its sizes only, so that a page can show them beside the reason.</summary>
-    internal static ModelNeeds OfSizes(GGUFModel model, long fileBytes, int contextTokens) => new(model.Architecture, fileBytes, model.Tensors.Sum(t => GGMLTypes.TypeSize(t.Type, model.GetTensorElementCount(t))), 0, 0, contextTokens, 0);
+    internal static ModelNeeds OfSizes(GGUFModel model, long fileBytes, int contextTokens) => new(model.Architecture, fileBytes, model.Tensors.Sum(t => GGMLTypes.BytesInFile(model, t)), 0, 0, contextTokens, 0);
 
     /// <summary>The graph of a model whose header alone is there, or the exception that loading it ends with.</summary>
     internal static Graph.ModelGraph GraphOf(GGUFModel model, long fileBytes)
     {
         // the build notes the tensors it wants on the host instead of reading them, and of a model in a stream it notes where the others are: this stream has the size of the file and nothing to read
         var (before, source) = (model.DeferredHostReads, model.SourceStream); model.DeferredHostReads = new();
+        var pooling = model.Pooling; if (pooling == null && GGUFGraphBuilder.PoolingOf(model) is { } how and not GgufPooling.None) model.Pooling = (how, true);      // a model of a kind that writes text can be one that makes vectors
         try { model.SourceStream = new SizeOnly(fileBytes); return GGUFGraphBuilder.BuildGraph(model).Graph; }
-        finally { model.DeferredHostReads = before; model.SourceStream = source; }
+        finally { model.DeferredHostReads = before; model.SourceStream = source; model.Pooling = pooling; }
     }
 
     /// <summary>A file that is not there yet: its size is known, a read is a fault of ours.</summary>

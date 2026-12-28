@@ -18,7 +18,7 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 300000)]
     public async Task KeptStates_GoOnFromThem_SameBits() => await RunTest(async accelerator =>
     {
-        const int First = 12, Second = 21, Prompt = 27, Total = 32; using var _simt = PinSimtGemm(); var report = new List<string>();
+        using var _simt = PinSimtGemm();
         var models = new List<(string Name, byte[] File, int Vocab)>();
         bool wide = accelerator.AcceleratorType != AcceleratorType.CPU;        // wide quantized products run in groups of 768 threads there: past 10 minutes. A step of the tiny Qwen4 takes 0.7 s
         if (wide) models.Add(("lfm2", BuildTinyLfm2GGUF(256, 32, 320, 64, 3, new Random(11)), 32));
@@ -27,6 +27,20 @@ public abstract partial class MLTestBase
             if (wide) models.Add(("qwen35", BuildTinyQwen35GGUF(256, 32, 320, 64, new Random(21)), 32));
             models.Add(("qwen4", await (GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available")).GetByteArrayAsync($"test-models/qwen4exp-{(wide ? "wide" : "tiny")}.gguf"), 512));
         }
+        await StatesGoOn(accelerator, models);
+    });
+
+    /// <summary>What <see cref="KeptStates_GoOnFromThem_SameBits"/> asks, of a state beside the heads of each block (Falcon-H1) and of a model that has nothing else (Mamba 2).</summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task KeptStates_OfMamba2_SameBits() => await RunTest(async accelerator =>
+    {
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); var cases = System.Text.Json.JsonDocument.Parse(await http.GetStringAsync("test-models/gguf-kinds.json")).RootElement.GetProperty("cases").EnumerateArray().ToArray();
+        await StatesGoOn(accelerator, new[] { "falcon-h1", "mamba2" }.Select(name => (name, KindModel(cases.Single(c => c.GetProperty("name").GetString() == name)), 96)).ToList());
+    });
+
+    private static async Task StatesGoOn(Accelerator accelerator, List<(string Name, byte[] File, int Vocab)> models)
+    {
+        const int First = 12, Second = 21, Prompt = 27, Total = 32; var report = new List<string>();
         foreach (var (name, file, vocab) in models)
         {
             using var stream = new MemoryStream(file); using var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, stream, lastPositionLogits: false); var (heads, dims) = GGUFGraphBuilder.GetKvCacheGeometry(GGUFParser.Parse(file));
@@ -67,7 +81,7 @@ public abstract partial class MLTestBase
             finally { session.DisableGGUFDecode(); }
         }
         Console.WriteLine($"[kept states] {accelerator.AcceleratorType}: {string.Join(", ", report)}, the same bits from every place");
-    });
+    }
 
     /// <summary>
     /// Conversations through the generator, on tiny Qwen4s (with drafts, without, and with recorded steps on WebGPU): a new conversation reads its system text no second time, not even behind one that was so long that sparse attention had

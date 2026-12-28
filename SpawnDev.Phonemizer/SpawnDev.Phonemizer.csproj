@@ -25,7 +25,7 @@
       which is GPL-3. Zero dependencies, browser-capable, data embedded. Tying it to an ML runtime nobody
       needs for text-to-phonemes would be the wrong shape.
     -->
-    <Version>1.1.2</Version>
+    <Version>1.1.3</Version>
     <PackageReleaseNotes>v1.1.2 - the package ships its own LICENSE.txt (MIT, Copyright (c) 2026 Todd Tanner (LostBeard)); 1.1.1 carried a copy of SpawnDev.ILGPU's. No code change. THIRD-PARTY-NOTICES.md (CMUdict, BSD-2-Clause) unchanged.</PackageReleaseNotes>
     <IsPackable>true</IsPackable>
     <!-- No reflection but its own embedded data: safe to trim and to compile ahead of time; the analyzers of both run on every build. -->

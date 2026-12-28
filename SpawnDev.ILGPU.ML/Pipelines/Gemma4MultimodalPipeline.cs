@@ -111,13 +111,16 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
 
     private readonly int _nEmbd;
     private readonly float _embScale;
-    private readonly int _turnO, _turnC, _eos, _bos, _think, _imgBegin, _imgEnd, _audBegin, _audEnd;
-    private readonly int _channelO, _channelC;
+    private readonly int _turnC, _eos, _imgBegin, _imgEnd, _audBegin, _audEnd;
 
     /// <summary>True when the model's own chat template (GGUF <c>tokenizer.chat_template</c>) opens the model turn with an EMPTY thought
     /// block when thinking is off: <c>&lt;|turn&gt;model\n&lt;|channel&gt;thought\n&lt;channel|&gt;</c>. Gemma 4 12B and 26B-A4B do; E2B/E4B don't
     /// (their generation prompt is only <c>&lt;|turn&gt;model\n</c>). Read from the template, not assumed per size.</summary>
     public bool EmptyThoughtWhenThinkingOff { get; }
+
+    /// <summary>How many rows of a prompt (text, picture and sound alike) one step reads at most. A step of 2 to 64 rows takes about as long as seven single ones, so the rows go in steps of this many, then half, down to 8, and
+    /// what is left of fewer than 8 row by row: few step shapes are ever compiled. 1 or less = row by row. MEASURED (Joshua Bredwell, RTX 2060, Gemma 4 12B): 157 ms a row alone, 19 ms in steps of 64.</summary>
+    public int PrefillChunk { get; set; } = 64;
 
     /// <summary>The model's SentencePiece tokenizer (from the GGUF vocab).</summary>
     public SentencePieceTokenizer Tokenizer => _tok;
@@ -140,7 +143,7 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
         {
         var model = await GGUFParser.ParseHeaderAsync(stream);
         model.SourceStream = stream;
-        session = await InferenceSession.CreateFromGGUFFileAsync(accelerator, textGgufPath, acceptInputsEmbeds: true);
+        session = await InferenceSession.CreateFromGGUFFileAsync(accelerator, textGgufPath, acceptInputsEmbeds: true, lastPositionLogits: true);
         await using (var mmproj = new FileStream(mmprojPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, FileOptions.Asynchronous | FileOptions.RandomAccess))
             projector = await Gemma4MultimodalProjectorGpu.LoadAsync(accelerator, mmproj);   // streamed to the device (zero-copy)
         // (Tried raising GraphExecutor.SyncIntervalNodes to drop the mid-forward drains — it was SLOWER:
@@ -165,7 +168,7 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
         int maxSeqLen = 4096, Action<string, int>? onProgress = null)
     {
         // 1) Upload the text decoder weights to the GPU from one stream (closed after the upload, or with the session when the model goes on reading it).
-        var session = await InferenceSession.FromOwnSourceAsync(await openTextGguf(), s => InferenceSession.CreateFromGGUFStreamAsync(accelerator, s, onProgress, default, acceptInputsEmbeds: true));
+        var session = await InferenceSession.FromOwnSourceAsync(await openTextGguf(), s => InferenceSession.CreateFromGGUFStreamAsync(accelerator, s, onProgress, default, acceptInputsEmbeds: true, lastPositionLogits: true));
 
         // 2) Keep a second seekable stream open for the host-side token-row gather.
         Stream? gatherStream = null; Gemma4MultimodalProjectorGpu? projector = null;
@@ -191,6 +194,7 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
         _textStream = textStream;
         _model = model;
         _session = session;
+        _session.OutputsLiveUntilNextRun = true;   // outputs are rented from the session's pool and go back at its next run (each is read before that); without it every run left one set on the device
         _projector = projector;
         _ownsSession = ownsSession;
         _tok = SentencePieceTokenizer.FromGGUF(model)
@@ -203,16 +207,12 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
         SupportsAudio = projector.SupportsAudio;
 
         int Id(string s) => _tok.TryGetId(s, out var v) ? v : -1;
-        _turnO = Id("<|turn>"); _turnC = Id("<turn|>"); _eos = Id("<eos>"); _bos = Id("<bos>"); _think = Id("<|think|>");
+        _turnC = Id("<turn|>"); _eos = Id("<eos>");
         _imgBegin = Id("<|image>"); _imgEnd = Id("<image|>"); _audBegin = Id("<|audio>"); _audEnd = Id("<audio|>");
-        _channelO = Id("<|channel>"); _channelC = Id("<channel|>");
-        // The template's literal for the empty thought block, as it appears in the jinja source ('\n' escaped).
-        EmptyThoughtWhenThinkingOff = _channelO >= 0 && _channelC >= 0
-            && (model.GetMetadataString("tokenizer.chat_template")?.Contains("'<|channel>thought\\n<channel|>'", StringComparison.Ordinal) ?? false);
+        EmptyThoughtWhenThinkingOff = ChatTemplates.ClosesThinking(model.GetMetadataString("tokenizer.chat_template"));
 
         var (kvHeads, hd) = GGUFGraphBuilder.GetKvCacheGeometry(model);
-        // bf16 KV cache (the default — ~½ KV VRAM). Geordi's BFloat16 CUDA store/load fix shipped in
-        // SpawnDev.ILGPU 4.13.0-local.4; bf16 store/load is now correct on CUDA/OpenCL/WebGPU/WebGL/Wasm.
+        // the default 16-bit K/V store
         _cache = new GGUFDecodeKVCache(accelerator, kvHeads, hd, maxSeqLen);
         _session.EnableGGUFDecode(_cache);
         // Fixed-shape decode loop: recycle per-step output buffers + warm-cache the proven-stable shape readbacks
@@ -236,16 +236,7 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
         var (imageBlocks, audioBlocks) = await ProjectMediaAsync(images, audio);
         try
         {
-            // Full single-turn gemma4 chat template (BOS + system + user[+media] + model), media spliced RAW.
-            var rows = new List<EmbRow>();
-            if (_bos >= 0) await CtrlAsync(rows, _bos);
-            await SystemTurnAsync(rows, thinking, systemPrompt);
-            // await CtrlAsync(rows, _turnO); await TextAsync(rows, "system\n"); if (thinking && _think >= 0) await CtrlAsync(rows, _think); await TextAsync(rows, "\n"); await CtrlAsync(rows, _turnC); await TextAsync(rows, "\n");   // before 2026-12-23
-            await CtrlAsync(rows, _turnO); await TextAsync(rows, "user\n");
-            await AppendMediaAsync(rows, imageBlocks, audioBlocks);
-            await TextAsync(rows, prompt); await CtrlAsync(rows, _turnC); await TextAsync(rows, "\n");
-            await ModelTurnAsync(rows, thinking);
-            // await CtrlAsync(rows, _turnO); await TextAsync(rows, "model\n");   // before 2026-12-23
+            var rows = await TurnRowsAsync(prompt, first: true, systemPrompt, thinking, imageBlocks, audioBlocks);
             return await PrefillAndGenerateAsync(rows, maxNewTokens, onToken);
         }
         finally { DisposeBlocks(imageBlocks); DisposeBlocks(audioBlocks); }
@@ -257,60 +248,19 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
     /// <param name="systemPrompt">Optional system text, sent once in the first turn's system block.</param>
     public Gemma4Chat StartChat(bool thinking = true, string? systemPrompt = null) => new Gemma4Chat(this, thinking, systemPrompt);
 
-    /// <summary>The system turn, as gemma4's own chat template (and ChatTemplates' text path) emits it: only when it carries
-    /// something — the <c>&lt;|think|&gt;</c> toggle and/or a system prompt. With thinking off and no system prompt there is NO
-    /// system turn. (Until 2026-12-23 an EMPTY system turn was always emitted: off-template, and the 12B then reasoned at
-    /// length in its thought channel on audio turns instead of emitting the empty thought block thinking-off models give.)</summary>
-    /// <summary>The open model turn (the generation prompt): <c>&lt;|turn&gt;model\n</c>, plus the empty thought block
-    /// <c>&lt;|channel&gt;thought\n&lt;channel|&gt;</c> when thinking is off and the model's template writes one
-    /// (<see cref="EmptyThoughtWhenThinkingOff"/>), so the model starts at its answer instead of writing the block itself.</summary>
-    private async Task ModelTurnAsync(List<EmbRow> rows, bool thinking)
-    {
-        await CtrlAsync(rows, _turnO); await TextAsync(rows, "model\n");
-        if (!thinking && EmptyThoughtWhenThinkingOff)
-        {
-            await CtrlAsync(rows, _channelO); await TextAsync(rows, "thought\n"); await CtrlAsync(rows, _channelC);
-        }
-    }
-
-    private async Task SystemTurnAsync(List<EmbRow> rows, bool thinking, string? systemPrompt)
-    {
-        bool think = thinking && _think >= 0, sys = !string.IsNullOrWhiteSpace(systemPrompt);
-        if (!think && !sys) return;
-        await CtrlAsync(rows, _turnO); await TextAsync(rows, "system\n");
-        if (think) await CtrlAsync(rows, _think);
-        if (sys) await TextAsync(rows, systemPrompt!.Trim());
-        await TextAsync(rows, "\n"); await CtrlAsync(rows, _turnC); await TextAsync(rows, "\n");
-    }
-
     internal void ResetForChat() => _session.ResetGGUFDecode();
 
     /// <summary>One chat turn: append the user turn (+media) at the RUNNING KV cursor (no reset), generate
-    /// the model turn. Turn 0 emits BOS + the system block; later turns first close the prior model turn
-    /// (the stop token wasn't cached) before opening the new user turn — so the cached context matches the
-    /// canonical multi-turn transcript exactly.</summary>
+    /// the model turn. Turn 0 emits BOS + the system turn; later turns first close the prior model turn
+    /// (the stop token wasn't cached) before opening the new user turn. The context is what the model read and wrote: unlike
+    /// a transcript rendered anew, it keeps the thoughts of earlier answers (and the empty thought block of a 12B).</summary>
     internal async Task<string> ChatTurnAsync(Gemma4Chat chat, string text,
         IReadOnlyList<ImageInput>? images, IReadOnlyList<float[]>? audio, int maxNewTokens, Func<int, string, Task>? onToken)
     {
         var (imageBlocks, audioBlocks) = await ProjectMediaAsync(images, audio);
         try
         {
-            var rows = new List<EmbRow>();
-            if (chat.Turn == 0)
-            {
-                if (_bos >= 0) await CtrlAsync(rows, _bos);
-                await SystemTurnAsync(rows, chat.Thinking, chat.SystemPrompt);
-                // await CtrlAsync(rows, _turnO); await TextAsync(rows, "system\n"); if (chat.Thinking && _think >= 0) await CtrlAsync(rows, _think); await TextAsync(rows, "\n"); await CtrlAsync(rows, _turnC); await TextAsync(rows, "\n");   // before 2026-12-23
-            }
-            else
-            {
-                await CtrlAsync(rows, _turnC); await TextAsync(rows, "\n");   // close the previous model turn (its <turn|> was generated but not cached)
-            }
-            await CtrlAsync(rows, _turnO); await TextAsync(rows, "user\n");
-            await AppendMediaAsync(rows, imageBlocks, audioBlocks);
-            await TextAsync(rows, text); await CtrlAsync(rows, _turnC); await TextAsync(rows, "\n");
-            await ModelTurnAsync(rows, chat.Thinking);
-            // await CtrlAsync(rows, _turnO); await TextAsync(rows, "model\n");   // before 2026-12-23
+            var rows = await TurnRowsAsync(text, chat.Turn == 0, chat.SystemPrompt, chat.Thinking, imageBlocks, audioBlocks);
             chat.Turn++;
             return await PrefillAndGenerateAsync(rows, maxNewTokens, onToken);
         }
@@ -356,15 +306,28 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
         foreach (var b in blocks) b.Dispose();
     }
 
-    // Token-row helpers gather token_embd rows over the (possibly async, browser) stream — all async.
-    private async Task TextAsync(List<EmbRow> rows, string s) { foreach (var t in _tok.Encode(s)) rows.Add(new EmbRow(await ScaledRowAsync(t), null, 0)); }
-    private async Task CtrlAsync(List<EmbRow> rows, int t) => rows.Add(new EmbRow(await ScaledRowAsync(t), null, 0));
+    /// <summary>The rows of one user turn up to the open model turn, media in front of the text as Google's template has them (<see cref="ChatTemplates.BuildGemma4TurnTokens"/>).</summary>
+    private async Task<List<EmbRow>> TurnRowsAsync(string text, bool first, string? system, bool thinking,
+        List<MemoryBuffer1D<float, Stride1D.Dense>> imageBlocks, List<MemoryBuffer1D<float, Stride1D.Dense>> audioBlocks)
+    {
+        var (ids, mediaAt) = ChatTemplates.BuildGemma4TurnTokens(_tok, text, first, system, thinking, EmptyThoughtWhenThinkingOff, media: imageBlocks.Count + audioBlocks.Count > 0);
+        var rows = new List<EmbRow>(ids.Length);
+        for (int i = 0; i < ids.Length; i++)
+        {
+            if (i == mediaAt) await AppendMediaAsync(rows, imageBlocks, audioBlocks);
+            await TokenAsync(rows, ids[i]);
+        }
+        return rows;
+    }
+
+    // token_embd rows are gathered over the (possibly async, browser) stream
+    private async Task TokenAsync(List<EmbRow> rows, int t) => rows.Add(new EmbRow(await ScaledRowAsync(t), null, 0));
     private async Task MediaAsync(List<EmbRow> rows, MemoryBuffer1D<float, Stride1D.Dense> block, int begin, int end)
     {
-        await CtrlAsync(rows, begin);
+        await TokenAsync(rows, begin);
         int n = (int)(block.Length / _nEmbd);
         for (int p = 0; p < n; p++) rows.Add(new EmbRow(null, block, (long)p * _nEmbd)); // GPU sub-view, no readback
-        await CtrlAsync(rows, end);
+        await TokenAsync(rows, end);
     }
     private async Task AppendMediaAsync(List<EmbRow> rows,
         List<MemoryBuffer1D<float, Stride1D.Dense>> imageBlocks, List<MemoryBuffer1D<float, Stride1D.Dense>> audioBlocks)
@@ -373,39 +336,15 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
         foreach (var b in audioBlocks) await MediaAsync(rows, b, _audBegin, _audEnd);
     }
 
-    /// <summary>Prefill the rows TOKEN-BY-TOKEN (seq=1 each) then greedily generate the model turn. Prefill
-    /// token-by-token (not one batched seq=N forward) because the executor's per-node CPU residual scales
-    /// super-linearly with sequence length (~107x for seq=32 vs seq=1), so N cheap KV-cache steps beat one
-    /// big prefill; only the LAST prefill position's logits matter (they predict token 0), so intermediate
-    /// readbacks are skipped. The trailing stop token (&lt;turn|&gt;/&lt;eos&gt;) is NOT fed into the cache —
-    /// the next chat turn re-emits &lt;turn|&gt; to close the model turn in-context.</summary>
+    /// <summary>Reads the rows in steps of up to <see cref="PrefillChunk"/>, then greedily generates the model turn. Only the LAST row's logits are computed and read back: they predict token 0.
+    /// The trailing stop token (&lt;turn|&gt;/&lt;eos&gt;) is NOT fed into the cache: the next chat turn re-emits &lt;turn|&gt; to close the model turn in-context.</summary>
     private async Task<string> PrefillAndGenerateAsync(List<EmbRow> rows, int maxNewTokens, Func<int, string, Task>? onToken)
     {
         int next = -1;
-        // 2026-12-23: batched prefill. Measured on an RTX 2060 (Gemma 4 12B, 64 rows): seq=1 costs 157 ms/row, while a
-        // multi-row step costs a near-flat ~1.15-1.2 s for 2..64 rows, so 64 rows/step = 19 ms/row (8.2x) with the same
-        // argmax (max |logit diff| 0.28 vs seq=1: GEMM vs GEMV rounding). Chunks come from a fixed size set so only a few
-        // step shapes ever compile; a tail under the smallest size goes row by row (a 2-7 row step costs more than that
-        // many seq=1 rows). PrefillChunk <= 1 = the old token-by-token prefill.
-        if (PrefillChunk > 1)
+        for (int at = 0, n; at < rows.Count; at += n)
         {
-            int i = 0;
-            Dictionary<string, Tensor>? outputs = null;
-            while (i < rows.Count)
-            {
-                int left = rows.Count - i, n = 1;
-                foreach (var c in PrefillChunkSizes())
-                    if (c <= left) { n = c; break; }
-                outputs = n > 1 ? await ForwardBatchAsync(rows, i, n) : await ForwardAsync(rows[i]);
-                i += n;
-            }
-            next = await ReadLastArgMaxAsync(outputs!);   // last prefill position predicts token 0
-        }
-        else
-        for (int i = 0; i < rows.Count; i++)
-        {
-            var outputs = await ForwardAsync(rows[i]);
-            if (i == rows.Count - 1) next = await ReadLastArgMaxAsync(outputs); // last prefill position predicts token 0
+            n = StepRows(rows.Count - at, PrefillChunk);
+            next = await StepAsync(rows, at, n, read: at + n == rows.Count);
         }
 
         var generated = new List<int>();
@@ -414,51 +353,53 @@ public sealed class Gemma4MultimodalPipeline : IDisposable
             generated.Add(next);
             if (onToken != null) await onToken(generated.Count, _tok.Decode(generated.ToArray()));
             if (next == _turnC || next == _eos || step == maxNewTokens - 1) break;
-            next = await ReadLastArgMaxAsync(await ForwardAsync(new EmbRow(await ScaledRowAsync(next), null, 0)));
+            next = await StepAsync(new[] { new EmbRow(await ScaledRowAsync(next), null, 0) }, 0, 1, read: true);
         }
         // Strip the trailing stop token from the RETURNED text (it stays out of the cache either way).
         if (generated.Count > 0 && (generated[^1] == _turnC || generated[^1] == _eos)) generated.RemoveAt(generated.Count - 1);
         return _tok.Decode(generated.ToArray());
     }
 
-    /// <summary>Run one seq=1 inputs_embeds forward (KV-cache decode step) for a single [n_embd] embedding row.
-    /// A media row feeds its GPU block sub-view DIRECTLY (zero-copy); a host text/control row is uploaded.</summary>
-    /// <summary>Largest prefill step (rows per forward); &lt;= 1 = token-by-token prefill (the behavior before 2026-12-23).
-    /// Steps are drawn from PrefillChunk, PrefillChunk/2, ... down to 8.</summary>
-    public int PrefillChunk { get; set; } = 64;
-
-    private IEnumerable<int> PrefillChunkSizes()
+    /// <summary>The size of the next step with <paramref name="left"/> rows to go: <paramref name="most"/>, or the first of its halves that fits, down to 8, or a single row.</summary>
+    internal static int StepRows(int left, int most)
     {
-        for (int c = PrefillChunk; c >= 8; c /= 2) yield return c;
+        for (int n = most; n >= 8; n /= 2) if (n <= left) return n;
+        return 1;
     }
 
-    /// <summary>One multi-row inputs_embeds forward (KV-cache prefill step) for rows[start..start+count): text rows upload
-    /// from the host, media rows copy device-to-device from their projector block, into one [1, count, n_embd] input.</summary>
-    private async Task<Dictionary<string, Tensor>> ForwardBatchAsync(List<EmbRow> rows, int start, int count)
+    /// <summary>Tests: called with the rows of every step.</summary>
+    internal Action<int>? OnStep { get; set; }
+
+    /// <summary>One inputs_embeds forward over <paramref name="count"/> rows at the cache's cursor; with <paramref name="read"/> the token its last row predicts, else -1. Rows that lie one behind the other in a picture's or a
+    /// sound's block go in as they are on the device; a step with text in it gets a buffer, which lives until the device has done the queued work that reads it.</summary>
+    private async Task<int> StepAsync(IReadOnlyList<EmbRow> rows, int start, int count, bool read)
     {
-        using var buf = _accel.Allocate1D<float>((long)count * _nEmbd);
-        for (int k = 0; k < count; k++)
-        {
-            var r = rows[start + k];
-            var dst = buf.View.SubView((long)k * _nEmbd, _nEmbd);
-            if (r.Gpu != null) dst.CopyFrom(r.Gpu.View.SubView(r.Offset, _nEmbd));
-            else dst.CopyFromCPU(r.Host!);
-        }
-        return await _session.RunDecodeStepAsync(new Dictionary<string, Tensor>
-        { ["inputs_embeds"] = new Tensor(buf.View, new[] { 1, count, _nEmbd }, "inputs_embeds") });
+        OnStep?.Invoke(count);
+        var from = rows[start]; var to = rows[start + count - 1];
+        bool block = from.Gpu != null && ReferenceEquals(from.Gpu, to.Gpu) && to.Offset - from.Offset == (long)(count - 1) * _nEmbd;
+        using var own = block ? null : Gather(rows, start, count);
+        var view = own != null ? own.View : from.Gpu!.View.SubView(from.Offset, (long)count * _nEmbd);
+        var outputs = await _session.RunDecodeStepAsync(new Dictionary<string, Tensor>
+        { ["inputs_embeds"] = new Tensor(view, new[] { 1, count, _nEmbd }, "inputs_embeds") });
+        if (read) return await ReadLastArgMaxAsync(outputs);
+        if (own != null) await _accel.SynchronizeAsync();
+        return -1;
     }
 
-    private async Task<Dictionary<string, Tensor>> ForwardAsync(EmbRow row)
+    /// <summary>The rows in one buffer: the text rows in a single upload, media rows copied on the device, neighbours together.</summary>
+    private MemoryBuffer1D<float, Stride1D.Dense> Gather(IReadOnlyList<EmbRow> rows, int start, int count)
     {
-        if (row.Gpu != null)
+        var host = new float[(long)count * _nEmbd];
+        for (int k = 0; k < count; k++) rows[start + k].Host?.CopyTo(host, (long)k * _nEmbd);
+        var buf = _accel.Allocate1D(host);
+        for (int k = 0, n; k < count; k += n)
         {
-            var view = row.Gpu.View.SubView(row.Offset, _nEmbd);
-            return await _session.RunDecodeStepAsync(new Dictionary<string, Tensor>
-            { ["inputs_embeds"] = new Tensor(view, new[] { 1, 1, _nEmbd }, "inputs_embeds") });
+            var r = rows[start + k]; n = 1;
+            if (r.Gpu == null) continue;
+            while (k + n < count && ReferenceEquals(rows[start + k + n].Gpu, r.Gpu)) n++;
+            buf.View.SubView((long)k * _nEmbd, (long)n * _nEmbd).CopyFrom(r.Gpu.View.SubView(r.Offset, (long)n * _nEmbd));
         }
-        using var inBuf = _accel.Allocate1D(row.Host!);
-        return await _session.RunDecodeStepAsync(new Dictionary<string, Tensor>
-        { ["inputs_embeds"] = new Tensor(inBuf.View, new[] { 1, 1, _nEmbd }, "inputs_embeds") });
+        return buf;
     }
 
     /// <summary>Greedy next-token from the last position's logits via a GPU argmax — reads back one int, not

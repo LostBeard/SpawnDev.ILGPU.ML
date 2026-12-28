@@ -166,6 +166,43 @@ public sealed class GatedDeltaNetOps : IDisposable
         }
     }
 
+    /// <summary>The other order (Dory 2.0): the gate first, then a norm over each <paramref name="D"/> neighbours. out = rmsnorm(<paramref name="scan"/> * silu(<paramref name="z"/>)) * <paramref name="normW"/>, which has a factor for
+    /// each value of a token, <paramref name="groups"/> x D of them. <paramref name="rows"/>: all norms, tokens x groups.</summary>
+    public void GateThenRmsNorm(ArrayView1D<float, Stride1D.Dense> scan, ArrayView1D<float, Stride1D.Dense> normW, ArrayView1D<float, Stride1D.Dense> z, ArrayView1D<float, Stride1D.Dense> outp, int rows, int D, int groups, float epsilon)
+    {
+        if (HyperConnectionKernels.UseGroups(_accelerator))
+        {
+            _gateNormGroup ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, float>(GateNormGroupImpl);
+            _gateNormGroup(new KernelConfig(rows, HeadGroup), scan, normW, z, outp, D, groups, epsilon);
+            return;
+        }
+        _gateNorm ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, float>(GateNormImpl);
+        _gateNorm(rows, scan, normW, z, outp, D, groups, epsilon);
+    }
+
+    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, float>? _gateNormGroup;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, float>? _gateNorm;
+
+    private static float Gated(float x, float g) => x * g / (1f + MathF.Exp(-g));
+
+    private static void GateNormGroupImpl(ArrayView1D<float, Stride1D.Dense> scan, ArrayView1D<float, Stride1D.Dense> normW, ArrayView1D<float, Stride1D.Dense> z, ArrayView1D<float, Stride1D.Dense> outp, int D, int groups, float epsilon)
+    {
+        int tid = Group.IdxX, at = Grid.IdxX * D, factor = Grid.IdxX % groups * D;
+        float part = 0f;
+        for (int d = tid; d < D; d += HeadGroup) { float v = Gated(scan[at + d], z[at + d]); part = float.MultiplyAddEstimate(v, v, part); }
+        float inv = 1f / MathF.Sqrt(HeadSum(part, tid) / D + epsilon);
+        for (int d = tid; d < D; d += HeadGroup) outp[at + d] = Gated(scan[at + d], z[at + d]) * inv * normW[factor + d];
+    }
+
+    private static void GateNormImpl(Index1D index, ArrayView1D<float, Stride1D.Dense> scan, ArrayView1D<float, Stride1D.Dense> normW, ArrayView1D<float, Stride1D.Dense> z, ArrayView1D<float, Stride1D.Dense> outp, int D, int groups, float epsilon)
+    {
+        int at = index * D, factor = index % groups * D;
+        float sum = 0f;
+        for (int d = 0; d < D; d++) { float v = Gated(scan[at + d], z[at + d]); sum = float.MultiplyAddEstimate(v, v, sum); }
+        float inv = 1f / MathF.Sqrt(sum / D + epsilon);
+        for (int d = 0; d < D; d++) outp[at + d] = Gated(scan[at + d], z[at + d]) * inv * normW[factor + d];
+    }
+
     public void Dispose()
     {
         _params?.Dispose();

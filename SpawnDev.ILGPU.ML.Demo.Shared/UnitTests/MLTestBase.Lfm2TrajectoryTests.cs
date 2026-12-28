@@ -23,7 +23,7 @@ namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
 ///     -- LFM2-1.2B-Q4_K_M.gguf "&lt;Lfm2TrajIds, comma-separated&gt;"
 /// Both sides truncate each node at CaptureMaxElements=40000, so the RMS covers the same deterministic
 /// prefix on every backend. Regenerate (and re-verify on a CPU/OpenCL lane) if the LFM2 graph, the ids,
-/// the capture cap, or the GGUF file changes.
+/// the capture cap, or the GGUF file changes. The last two values are of 2026-12-27: before 5.8.86 the last norm ran without its factors (the file calls them token_embd_norm).
 ///
 /// Run: PMT_EXCLUDE_CATEGORIES= PMT_FILTER=Lfm2Trajectory dotnet test PlaywrightMultiTest/PlaywrightMultiTest.csproj
 /// </summary>
@@ -239,8 +239,8 @@ public abstract partial class MLTestBase
 218_SwiGLU_blk.15_ffn_act=0.239459
 219_MatMul_blk.15_ffn_out=0.570894
 220_Add_block_15_out=0.610461
-221_RMSNormalization_final_norm_out=1.000448
-222_MatMul_logits=2.073971
+221_RMSNormalization_final_norm_out=2.054259
+222_MatMul_logits=2.303324
 ";
 
     /// <summary>

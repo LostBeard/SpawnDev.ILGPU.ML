@@ -11,9 +11,8 @@ public static partial class GGUFGraphBuilder
     /// [1, n, 1]: the four rows of the learned position table a patch lies between, and their weights. angles: [n, head_dim], the rotary table (cosines, then sines) of the patch's row and column.</summary>
     internal const string VisionPatches = "patches", VisionPosition = "position_", VisionPositionWeight = "position_weight_", VisionAngles = "angles", VisionOutput = "vision_out";
 
-    /// <summary>Whether the file is a vision tower <see cref="BuildGraph"/> builds as such.</summary>
-    public static bool IsQwen3Vision(GGUFModel model) => model.Architecture == "clip"
-        && (model.GetMetadataString("clip.projector_type") ?? model.GetMetadataString("clip.vision.projector_type")) == "qwen3vl_merger";
+    /// <summary>Whether the file is the vision tower of Qwen4 or Qwen3.5.</summary>
+    public static bool IsQwen3Vision(GGUFModel model) => VisionProjector(model) == "qwen3vl_merger";
 
     private static (ModelGraph Graph, Dictionary<string, float[]> Weights, Dictionary<string, GGUFQuantizedWeight> QuantizedWeights, HashSet<string> TransposeOnUpload,
         Dictionary<string, GGUFLowPWeight> LowPWeights) BuildQwen3Vision(GGUFModel model)

@@ -405,8 +405,13 @@ public abstract partial class MLTestBase
         if (Ids(llama.Encode("user")) != "6") throw new Exception($"with the dummy prefix \"user\" should be ▁user (6), got {Ids(llama.Encode("user"))}");
         if (Ids(gemma.Encode("\n")) != "4") throw new Exception($"without the dummy prefix \"\\n\" should be \\n alone (4), got {Ids(gemma.Encode("\n"))}");
         if (Ids(gemma.Encode("user")) != "5") throw new Exception($"without the dummy prefix \"user\" should be user (5), got {Ids(gemma.Encode("user"))}");
+        // "first" (Nanbeige 4.3): at the start of a text without a space of its own, and nowhere else. A chat prompt begins with a token, so none of its pieces has it
+        var first = new SentencePieceTokenizer(tokens, scores, types) { SpacePrefixAtStartOnly = true };
+        if (Ids(first.Encode("user")) != "6" || Ids(first.Encode(" user")) != "6") throw new Exception($"at the start \"user\" and \" user\" should both be ▁user (6), got {Ids(first.Encode("user"))} and {Ids(first.Encode(" user"))}");
+        if (Ids(first.Encode("user", true)) != "5" || Ids(first.Encode(" user", true)) != "6") throw new Exception($"behind a token \"user\" should be user (5) and \" user\" ▁user (6), got {Ids(first.Encode("user", true))} and {Ids(first.Encode(" user", true))}");
+        if (Ids(llama.Encode("user", true)) != "6" || Ids(llama.Encode(" user")) != "3,6") throw new Exception($"without \"first\" every piece has the prefix, got {Ids(llama.Encode("user", true))} and {Ids(llama.Encode(" user"))}");
         await Task.CompletedTask;
-        return "add_space_prefix: llama ▁-prefixed, gemma not";
+        return "add_space_prefix: llama ▁-prefixed, gemma not, \"first\" only at the start";
     });
 
     [TestMethod]

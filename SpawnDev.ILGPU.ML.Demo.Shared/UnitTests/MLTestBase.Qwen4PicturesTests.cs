@@ -228,7 +228,7 @@ public abstract partial class MLTestBase
             // a picture leaves its rows behind and nothing else: what the run used goes back to the device
             long loaded = accelerator.AllocatedDeviceBytes; var had = HeldBuffers(gen.Vision).Select(b => b.Buffer).ToHashSet(); using (var large = await gen.Vision.EncodeAsync(pictures[0].Rgb, pictures[0].Width, pictures[0].Height)) if (large.Tokens < 64) throw new Exception($"{large.Tokens} tokens for the least size");
             await accelerator.SynchronizeAsync(); long kept = accelerator.AllocatedDeviceBytes - loaded; if (kept > 64 << 10) throw new Exception($"the tower keeps {kept} bytes after a picture: {NewBuffers(gen.Vision, had)}");
-            gen.Vision.MinPixels = 1024;       // these are smaller than what a picture is resized to otherwise
+            ((Pipelines.Qwen3VisionEncoder)gen.Vision).MinPixels = 1024;       // these are smaller than what a picture is resized to otherwise
             for (int i = 0; i < pictures.Length; i++)
             {
                 var p = pictures[i]; using var rows = await gen.Vision.EncodeAsync(p.Rgb, p.Width, p.Height); if (rows.Tokens != p.Width * p.Height / 1024) throw new Exception($"{p.Width} x {p.Height}: {rows.Tokens} tokens");

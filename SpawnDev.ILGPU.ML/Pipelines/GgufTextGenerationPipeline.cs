@@ -10,7 +10,7 @@ namespace SpawnDev.ILGPU.ML.Pipelines;
 /// First-class, ARCHITECTURE-AGNOSTIC text generation for GGUF chat models on top of
 /// <see cref="InferenceSession"/> + <see cref="GgufGenerator"/>. One call turns a user prompt (or a
 /// multi-turn conversation) into the model's answer: the chat template is auto-detected from the GGUF's
-/// own <c>tokenizer.chat_template</c> + architecture (<see cref="ChatTemplates.DetectChatFormat"/> →
+/// own <c>tokenizer.chat_template</c> + architecture (<see cref="ChatTemplates.DetectChatFormat(GGUFModel)"/> →
 /// ChatML / Llama3 / gemma4) and applied for you (<see cref="ChatTemplates.BuildChatPrompt"/>), then the
 /// O(n) incremental KV-cache decode + sampler run via the shared <see cref="GgufGenerator"/> (greedy /
 /// top-k / top-p / repetition penalty, KV-prefix reuse, UTF-8-safe streaming, stop tokens + strings).
@@ -150,10 +150,10 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
     /// <see cref="Dispose"/>. Mirrors Transformers.js <c>pipeline('text-generation', path)</c>.
     /// </summary>
     public static async Task<GgufTextGenerationPipeline> CreateFromFileAsync(Accelerator accelerator, string ggufPath,
-        int maxSeqLen = 4096, Action<string, int>? onProgress = null, CancellationToken ct = default, GgufEngine engine = GgufEngine.Auto, long? expertCacheBytes = null)
+        int maxSeqLen = 4096, Action<string, int>? onProgress = null, CancellationToken ct = default, GgufEngine engine = GgufEngine.Auto, long? expertCacheBytes = null, int? passes = null)
     {
         var fs = GGUFSplitStream.OpenFile(ggufPath);   // any file of a split model opens all of them
-        try { return new GgufTextGenerationPipeline(await GgufGenerator.CreateAsync(accelerator, fs, maxSeqLen, null, onProgress, engine, ownsStream: true, ct, expertCacheBytes: expertCacheBytes).ConfigureAwait(false)); }
+        try { return new GgufTextGenerationPipeline(await GgufGenerator.CreateAsync(accelerator, fs, maxSeqLen, null, onProgress, engine, ownsStream: true, ct, expertCacheBytes: expertCacheBytes, passes: passes).ConfigureAwait(false)); }
         catch { fs.Dispose(); throw; }
     }
 
@@ -164,15 +164,15 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
     /// demand; the batch engine disposes it with itself).
     /// </summary>
     public static async Task<GgufTextGenerationPipeline> CreateFromStreamAsync(Accelerator accelerator, Stream seekableGguf,
-        int maxSeqLen = 4096, Action<string, int>? onProgress = null, CancellationToken ct = default, GgufEngine engine = GgufEngine.Auto, long? expertCacheBytes = null, Stream? mmproj = null)
+        int maxSeqLen = 4096, Action<string, int>? onProgress = null, CancellationToken ct = default, GgufEngine engine = GgufEngine.Auto, long? expertCacheBytes = null, Stream? mmproj = null, int? passes = null)
     {
         if (!seekableGguf.CanSeek)
             throw new ArgumentException("CreateFromStreamAsync requires a seekable stream.", nameof(seekableGguf));
-        return new GgufTextGenerationPipeline(await GgufGenerator.CreateAsync(accelerator, seekableGguf, maxSeqLen, null, onProgress, engine, ownsStream: false, ct, expertCacheBytes: expertCacheBytes, mmproj: mmproj).ConfigureAwait(false));
+        return new GgufTextGenerationPipeline(await GgufGenerator.CreateAsync(accelerator, seekableGguf, maxSeqLen, null, onProgress, engine, ownsStream: false, ct, expertCacheBytes: expertCacheBytes, mmproj: mmproj, passes: passes).ConfigureAwait(false));
     }
 
-    /// <summary>The model's vision tower, when it was loaded with one (mmproj): <see cref="Qwen3VisionEncoder.EncodeAsync(TypedArray, int, int)"/> makes a picture for <see cref="GenerateAsync(IReadOnlyList{ValueTuple{string, string}}, GenerationConfig?, bool, Func{int, string, Task}?, CancellationToken, IReadOnlyList{IReadOnlyList{EncodedPicture}?}?)"/>. The caller disposes the pictures.</summary>
-    public Qwen3VisionEncoder? Vision => _gen.Vision;
+    /// <summary>The model's vision tower, when it was loaded with one (mmproj): <see cref="GgufVisionEncoder.EncodeAsync(TypedArray, int, int)"/> makes a picture for <see cref="GenerateAsync(IReadOnlyList{ValueTuple{string, string}}, GenerationConfig?, bool, Func{int, string, Task}?, CancellationToken, IReadOnlyList{IReadOnlyList{EncodedPicture}?}?)"/>. The caller disposes the pictures.</summary>
+    public GgufVisionEncoder? Vision => _gen.Vision;
 
     /// <summary>
     /// Does now what would otherwise keep the first answer waiting: the kernels are built, in the browser a decode step is recorded, and a mixture of experts brings the first experts to the device (Qwen4 35B in Chrome on an RTX 2060:
@@ -203,7 +203,7 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
     /// Generate a response to a multi-turn <paramref name="messages"/> conversation (each entry is a
     /// <c>(Role, Content)</c> pair; Role is conventionally "system" / "user" / "assistant"). The model's own
     /// chat template is applied automatically and the assistant turn is generated. <paramref name="onToken"/>
-    /// streams <c>(tokenCount, textSoFar)</c> after each emitted token. Returns the decoded assistant text.
+    /// streams <c>(tokenCount, textSoFar)</c> after each emitted token. Returns the text as the model wrote it, with the marks of its form around reasoning and tool calls; <see cref="ReplyAsync"/> gives them apart.
     /// </summary>
     /// <param name="pictures">For each message the pictures that stand before its text, or null for none (user messages, a model with <see cref="Vision"/>). Every call takes the whole conversation's.</param>
     public async Task<string> GenerateAsync(IReadOnlyList<(string Role, string Content)> messages,
@@ -214,6 +214,27 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
         if (shown is { Length: > 0 } && Vision == null) throw new InvalidOperationException("the pipeline was created without a vision tower (mmproj)");
         var (promptIds, stopIds) = ChatTemplates.BuildChatPrompt(_model, _tokenizer, messages, thinking, pictures: pictures?.Select(p => p?.Count ?? 0).ToArray());
         return await GenerateFromIdsAsync(promptIds, stopIds, config, onToken, ct, shown).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Generate a response to a conversation and give it in its parts: what the model thought, what it says, and the tools it calls, whatever form this model has for them (<see cref="ChatReplyReader"/>). In the next turn's
+    /// <paramref name="messages"/> the assistant's message is <see cref="ChatReply.Text"/>, and what a tool returned is a message of the role "tool" behind it, one for each call.
+    /// </summary>
+    /// <param name="toolsJson">The tools the model may call, each as the JSON of its function definition; null for none.</param>
+    /// <param name="onPiece">Gets more of the reasoning and more of the answer as they are written.</param>
+    /// <param name="pictures">As for <see cref="GenerateAsync(IReadOnlyList{ValueTuple{string, string}}, GenerationConfig?, bool, Func{int, string, Task}?, CancellationToken, IReadOnlyList{IReadOnlyList{EncodedPicture}?}?)"/>.</param>
+    public async Task<ChatReply> ReplyAsync(IReadOnlyList<(string Role, string Content)> messages, GenerationConfig? config = null, bool thinking = true, IReadOnlyList<string>? toolsJson = null,
+        Func<ChatReplyReader.Piece, Task>? onPiece = null, CancellationToken ct = default, IReadOnlyList<IReadOnlyList<EncodedPicture>?>? pictures = null)
+    {
+        var shown = pictures?.Where(p => p != null).SelectMany(p => p!).ToArray();
+        if (shown is { Length: > 0 } && Vision == null) throw new InvalidOperationException("the pipeline was created without a vision tower (mmproj)");
+        var (promptIds, stopIds) = ChatTemplates.BuildChatPrompt(_model, _tokenizer, messages, thinking, toolsJson, pictures?.Select(p => p?.Count ?? 0).ToArray());
+        var reader = ChatTemplates.ReaderFor(_model, _tokenizer, promptIds, toolsJson); int read = 0;
+        Task Give(ChatReplyReader.Piece piece) => onPiece != null && (piece.Reasoning.Length > 0 || piece.Answer.Length > 0 || piece.TakeBack) ? onPiece(piece) : Task.CompletedTask;
+        string all = await GenerateFromIdsAsync(promptIds, stopIds, config, onPiece == null ? null : (_, text) => { var piece = reader.Push(text[read..]); read = text.Length; return Give(piece); }, ct, shown).ConfigureAwait(false);
+        var rest = reader.Push(all[read..]); await Give(rest).ConfigureAwait(false);
+        var (reply, last) = reader.Finish(); await Give(last).ConfigureAwait(false);
+        return reply;
     }
 
     /// <summary>

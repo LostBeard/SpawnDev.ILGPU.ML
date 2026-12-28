@@ -552,6 +552,8 @@ public static class GGUFParser
                 var dims = new long[nDims];
                 for (int d = 0; d < (int)nDims; d++)
                     dims[d] = (long)ReadUInt64(data, ref pos);
+                // llama-quantize writes four numbers for every tensor of a file that it cuts or copies: the ones at the end say nothing
+                if (nDims > 2) { int used = dims.Length; while (used > 1 && dims[used - 1] == 1) used--; System.Array.Resize(ref dims, used); }
                 var type = (GGMLType)ReadUInt32(data, ref pos);
                 ulong offset = ReadUInt64(data, ref pos);
                 long count = 1; bool fits = offset <= 1UL << 60;        // so that no later sum or product of these wraps around
@@ -565,6 +567,7 @@ public static class GGUFParser
             // pos is the absolute file offset of the end of the header, because the buffer starts at
             // byte 0 of the file. Over-read beyond `pos` is irrelevant - callers seek by absolute offset.
             m.DataStartOffset = (pos + alignment - 1) / alignment * alignment;
+            OllamaFiles.Settle(m);
             model = m;
             return true;
         }

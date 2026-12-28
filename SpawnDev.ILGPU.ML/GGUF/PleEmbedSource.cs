@@ -81,7 +81,7 @@ public sealed class PleEmbedSource
         foreach (var t in model.Tensors) if (t.Name == "per_layer_token_embd.weight") { table = t; break; }
         if (table == null) return null;
         // gemma4 per-layer embeddings: a plain per-token lookup (no n-gram hash metadata).
-        if (model.Architecture.StartsWith("gemma4", StringComparison.Ordinal)
+        if ((model.Architecture.StartsWith("gemma4", StringComparison.Ordinal) || model.Architecture == "gemma3n")
             && model.GetMetadataInt($"{model.Architecture}.embedding_length_per_layer_input") > 0)
             return new PleEmbedSource(model, table, direct: true);
         if (model.GetMetadataInt($"{model.Architecture}.ple.ngram_size") <= 0) return null;

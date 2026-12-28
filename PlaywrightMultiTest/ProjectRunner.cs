@@ -2199,7 +2199,9 @@ namespace PlaywrightMultiTest
                 // Read it even when the test PASSED: a test can finish and still leave the runtime dead on
                 // its way out, and the page is just as unusable for the next one either way.
                 if (test.PageRuntimeDied) _pageRuntimeDied = true;
-                LogTest($"DONE {test.Name} {sw.Elapsed.TotalSeconds:F1} s");
+                // A failure is named here at once: the run's own log lists the failures only at its end, hours later in a full run.
+                var failure = _outcomes.TryGetValue(test.Name, out var done) && done.Status == "Fail" ? " FAILED: " + (done.Message ?? "").ReplaceLineEndings(" ") : "";
+                LogTest($"DONE {test.Name} {sw.Elapsed.TotalSeconds:F1} s{(failure.Length > 300 ? failure[..300] : failure)}");
             }
         }
 

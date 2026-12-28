@@ -23,9 +23,10 @@ public abstract partial class MLTestBase
                 (8, 2, 256, 30, new[] { 200 }, 50, 0, 0, 8), (16, 1, 128, 10, new[] { 140 }, 0, 0, 0, 0), (4, 4, 256, 12, new[] { 130 }, 0, 0, 0, 0), (32, 8, 128, 9, new[] { 260 }, 0, 20, 8, 0), (16, 2, 64, 11, new[] { 90 }, 0, 9, 8, 16),
                 (4, 4, 72, 100, new[] { 100 }, encoder, 0, 0, 0), (2, 2, 72, 140, new[] { 140 }, encoder, 0, 0, 0), (4, 2, 48, 150, new[] { 150 }, 0, 0, 0, 0), (6, 2, 80, 131, new[] { 200 }, 0, 0, 0, 6),
                 (4, 2, 32, 140, new[] { 140 }, 30, 0, 0, 0), (4, 2, 32, 135, new[] { 200 }, 0, 12, 4, 0),
+                (20, 1, 576, 21, new[] { 90 }, 0, 0, 0, 0), (40, 2, 48, 33, new[] { 100 }, 0, 0, 0, 40), (17, 1, 32, 9, new[] { 130 }, 0, 0, 0, 0),        // more heads on a K/V head than a group serves
             },
-            // more query rows than a group holds; too few keys: a prompt goes by today's keys on WebGPU too
-            new[] { (17, 9, 600), (8, 20, FusedAttentionKernel.SplitKeysMinKeys - 1) });
+            // too few keys: a prompt goes by today's keys on WebGPU too
+            new[] { (8, 20, FusedAttentionKernel.SplitKeysMinKeys - 1) });
 
         bool? prompts = FusedAttentionKernel.EnableSplitKeysPrompts;
         try
@@ -249,9 +250,11 @@ public abstract partial class MLTestBase
             (64, 8, 64, 1, new[] { 1, 129, 1500 }, 0, 0, 0, 64), (64, 8, 64, 1, new[] { 640 }, 200, 0, 0, 64), (16, 2, 64, 2, new[] { 300 }, 0, 40, 4, 16), (10, 2, 64, 3, new[] { 100 }, 0, 0, 0, 10),
             (16, 2, 256, 3, new[] { 70, 300 }, 0, 0, 0, 0), (32, 8, 128, 8, new[] { 130 }, 0, 0, 0, 0), (16, 2, 256, 8, new[] { 2060 }, 0, 512, 4, 0), (64, 8, 64, 5, new[] { 200 }, 0, 0, 0, 64),
             (8, 1, 256, 1, new[] { 640 }, 200, 0, 0, 0), (8, 2, 256, 2, new[] { 385 }, 0, 0, 0, 8), (8, 2, 256, 3, new[] { 385 }, 150, 0, 0, 8), (32, 8, 128, 1, new[] { 300 }, 0, 0, 0, 32), (32, 8, 128, 3, new[] { 400, 401 }, 0, 32, 8, 0),
+            // more heads on a K/V head than a group serves, and heads wider than a word for each thread: GLM-4.7-Flash, GigaChat 3.1
+            (20, 1, 576, 1, new[] { 1, 65, 200 }, 0, 0, 0, 0), (32, 1, 576, 3, new[] { 130 }, 0, 0, 0, 0), (40, 2, 48, 1, new[] { 100 }, 0, 0, 0, 40), (40, 2, 48, 5, new[] { 100 }, 30, 0, 0, 0), (17, 1, 32, 2, new[] { 90 }, 0, 0, 0, 0), (2, 1, 1024, 2, new[] { 70 }, 0, 0, 0, 0),
         };
-        // more query rows than a group holds; where today's length decides (not WebGPU: the room in the store does) also too few keys
-        var not = new List<(int, int, int)> { (17, 1, 600) };
+        // where today's length decides (not WebGPU: the room in the store does) not too few keys
+        var not = new List<(int, int, int)>();
         if (type != AcceleratorType.WebGPU) not.Add((8, 1, FusedAttentionKernel.SplitKeysMinKeys - 1));
         await AttentionAgainstFloat64(accelerator, attentions, not.ToArray());
 
@@ -409,6 +412,7 @@ public abstract partial class MLTestBase
                 foreach (int seqKV in lengths)
                     foreach (var store in new[] { KVCachePrecision.F32, KVCachePrecision.BF16, KVCachePrecision.F16 })
                     {
+                        int wanted = D == 576 ? 512 : D;        // keys that hold the values: what is behind them is not asked for
                         bool seqMajor = cases % 2 == 0, causal = window >= 0; int maxSeq = seqKV + 3, kvOffset = seqKV - seqQ, eff = window > 0 ? window : int.MaxValue; float scale = 3f / MathF.Sqrt(D);
                         float[] q = R(H * seqQ * D), k = R(KvH * maxSeq * D), v = R(KvH * maxSeq * D);
                         if (store == KVCachePrecision.BF16) { k = k.Select(x => (float)(BFloat16)x).ToArray(); v = v.Select(x => (float)(BFloat16)x).ToArray(); }
@@ -447,20 +451,21 @@ public abstract partial class MLTestBase
                             FusedAttentionKernel.EnableSplitKeys = split; FusedAttentionKernel.EnableSplitKeysPrompts = true; FusedAttentionKernel.SplitKeysMinKeys = 1;
                             long before = fa.SplitKeysCalls; ArrayView1D<float, Stride1D.Dense>? l = budget > 0 ? lb.View : (ArrayView1D<float, Stride1D.Dense>?)null;
                             ob.MemSetToZero();
-                            if (store == KVCachePrecision.BF16) fa.ForwardStrided<BFloat16>(qb.View, kl.View, vl.View, ob.View, H, KvH, seqQ, seqKV, D, causal, eff, kvOffset, scale, maxSeq * D, sv, sinks, seqMajor, seqMajor, seqMajor, l, budget, block);
-                            else if (store == KVCachePrecision.F16) fa.ForwardStrided<global::ILGPU.Half>(qb.View, kh.View, vh.View, ob.View, H, KvH, seqQ, seqKV, D, causal, eff, kvOffset, scale, maxSeq * D, sv, sinks, seqMajor, seqMajor, seqMajor, l, budget, block);
-                            else fa.ForwardStrided<float>(qb.View, kf.View, vf.View, ob.View, H, KvH, seqQ, seqKV, D, causal, eff, kvOffset, scale, maxSeq * D, sv, sinks, seqMajor, seqMajor, seqMajor, l, budget, block);
+                            if (store == KVCachePrecision.BF16) fa.ForwardStrided<BFloat16>(qb.View, kl.View, vl.View, ob.View, H, KvH, seqQ, seqKV, D, causal, eff, kvOffset, scale, maxSeq * D, sv, sinks, seqMajor, seqMajor, seqMajor, l, budget, block, wanted: wanted);
+                            else if (store == KVCachePrecision.F16) fa.ForwardStrided<global::ILGPU.Half>(qb.View, kh.View, vh.View, ob.View, H, KvH, seqQ, seqKV, D, causal, eff, kvOffset, scale, maxSeq * D, sv, sinks, seqMajor, seqMajor, seqMajor, l, budget, block, wanted: wanted);
+                            else fa.ForwardStrided<float>(qb.View, kf.View, vf.View, ob.View, H, KvH, seqQ, seqKV, D, causal, eff, kvOffset, scale, maxSeq * D, sv, sinks, seqMajor, seqMajor, seqMajor, l, budget, block, wanted: wanted);
                             await accelerator.SynchronizeAsync();
                             if (fa.SplitKeysCalls - before != (split ? 1 : 0)) throw new Exception($"{H}/{KvH} heads of {D}, {seqQ} queries over {seqKV} keys, budget {budget}: the split kernels ran {fa.SplitKeysCalls - before} times with the switch {(split ? "on" : "off")}");
                             var got = await ob.View.CopyToHostAsync(); double e = 0;
                             for (int row = 0; row < H * seqQ; row++)
                             {
-                                double num = 0, den = 0; for (int d = row * D; d < (row + 1) * D; d++) { num += (got[d] - want[d]) * (got[d] - want[d]); den += want[d] * want[d]; }
+                                double num = 0, den = 0; for (int d = row * D; d < row * D + wanted; d++) { num += (got[d] - want[d]) * (got[d] - want[d]); den += want[d] * want[d]; }
                                 double x = Math.Sqrt(num / den); e = Math.Max(e, double.IsNaN(x) ? double.PositiveInfinity : x);
                             }
                             return e;
                         }
-                        double mine = await Error(true), register = await Error(false);
+                        double mine = await Error(true); if (wanted < D) { var rest = await ob.View.CopyToHostAsync(); for (int i = 0; i < rest.Length; i++) if (i % D >= wanted && rest[i] != 0f) throw new Exception($"number {i % D} of a row of which {wanted} are wanted is {rest[i]}"); }
+                        double register = await Error(false);
                         worst = Math.Max(worst, mine); worstRegister = Math.Max(worstRegister, register); cases++;
                         if (!(mine < 2e-6)) throw new Exception($"{H}/{KvH} heads of {D}, {seqQ} queries over {seqKV} keys, window {window}, budget {budget} of {block}, {store}: {mine:E2} from float64 (the register kernel: {register:E2})");
                     }

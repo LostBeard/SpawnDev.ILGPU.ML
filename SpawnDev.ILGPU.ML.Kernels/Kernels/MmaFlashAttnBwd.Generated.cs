@@ -33,7 +33,7 @@ internal static class MmaFlashAttnBwd
 
     /// <summary>Whether query row i may attend key j (BackwardKernels.Allowed plus the bounds).</summary>
     private static bool Ok(int i, int j, AttnDims d)
-        => i < d.SeqQ && j < d.SeqKV && (d.Causal != 1 || j <= i + d.KvOffset) && (d.Window <= 0 || i + d.KvOffset - j < d.Window);
+        => i < d.SeqQ && j < d.SeqKV && (d.Causal != 1 || j <= i + d.KvOffset) && (d.Window <= 0 || i + d.KvOffset - j < d.Window && j - i - d.KvOffset < d.Window);
 
     /// <summary>The power-of-two exponent e with max * 2^e in (2^13, 2^14] (BackwardKernels.ScaleFromMaxImpl), from the float bits.</summary>
     private static int ScaleExp(float mx)

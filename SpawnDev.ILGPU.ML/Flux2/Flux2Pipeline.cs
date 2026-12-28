@@ -141,6 +141,7 @@ public sealed class Flux2Pipeline : IDisposable
     public Flux2Pipeline(Accelerator accelerator, Qwen2Tokenizer tokenizer, Func<Task<Flux2Weights>> encoderWeights, Func<Task<Flux2Weights>> transformerWeights, InferenceSession vaeDecoder, Flux2VaeNorm vaeNorm)
     {
         _acc = accelerator; _tokenizer = tokenizer; _encoderWeights = _ => encoderWeights(); _transformerWeights = _ => transformerWeights(); _vae = vaeDecoder; _norm = vaeNorm;
+        if (_vae != null) _vae.OutputsLiveUntilNextRun = true;   // outputs are rented from the session's pool and go back at its next run (each is read before that); without it every run left one set on the device (Data, 12-27: 4 MiB a picture)
         _residencyTag = ModelResidency.NewTag(nameof(Flux2Pipeline));
         ResidencyKey = _residencyTag + "/transformer";
     }
@@ -288,7 +289,7 @@ public sealed class Flux2Pipeline : IDisposable
         if (_encoder == null || _encoderKey != (h, w))
         {
             _encoder?.Dispose(); _encoder = null;
-            _encoder = await factory(h, w, cancel); _encoderKey = (h, w);
+            _encoder = await factory(h, w, cancel); _encoderKey = (h, w); _encoder.OutputsLiveUntilNextRun = true;
             cancel.ThrowIfCancellationRequested();
         }
         var enc = _encoder;

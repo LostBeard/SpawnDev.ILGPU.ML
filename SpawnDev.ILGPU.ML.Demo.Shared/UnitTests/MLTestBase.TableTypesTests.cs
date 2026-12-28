@@ -22,7 +22,9 @@ public abstract partial class MLTestBase
         var types = Enum.GetValues<GGMLType>().Distinct().Where(FusedDequantGather.Accepts).ToArray(); foreach (var needed in new[] { GGMLType.IQ3_XXS, GGMLType.IQ3_S, GGMLType.IQ4_XS, GGMLType.Q4_K, GGMLType.BF16 }) if (!types.Contains(needed)) throw new Exception($"{needed} is not among the types");
         foreach (var type in types)
         {
-            var file = BuildTinyQuantizedLlamaGGUF(Embd, Vocab, Ffn, 64, new Random(8600 + (int)type), table: type); if (!GgufBatchDecoder.Supports(GGUFParser.Parse(file), out string reason)) { wrong.Add($"{type}: not for the batch decoder, {reason}"); continue; }
+            var file = BuildTinyQuantizedLlamaGGUF(Embd, Vocab, Ffn, 64, new Random(8600 + (int)type), table: type); bool fits = GgufBatchDecoder.Supports(GGUFParser.Parse(file), out string reason);
+            if (type == GGMLType.F32) { if (fits) wrong.Add("F32: called fit to run"); continue; }        // the lookup takes it for the position tables of vision towers; the decoder's products do not, and it has to say so
+            if (!fits) { wrong.Add($"{type}: not for the batch decoder, {reason}"); continue; }
             var want = new List<float[]>();
             using (var session = InferenceSession.CreateFromGGUF(accelerator, file))
             {

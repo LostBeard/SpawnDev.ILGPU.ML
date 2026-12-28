@@ -17,6 +17,9 @@ public abstract partial class MLTestBase
             ("<tool_call>\n{\"name\": \"come_here\", \"arguments\": {\"player\": \"Aubri\"}}\n</tool_call>", new (string, string?)[] { ("come_here", "{\"player\": \"Aubri\"}") }),
             ("<tool_call> {\"name\": \"build_shape\", \"arguments\": {\"shape\": \"castle\"} </tool_call>", new (string, string?)[] { ("build_shape", "{\"shape\": \"castle\"}") }),
             ("<tool_call>\n{\"name\": \"build_shape\", \"arguments\": {\"shape\": \"house\", \"size\": 5, \"material\": \"\", }}\n</tool_call>", new (string, string?)[] { ("build_shape", null) }),
+            // qwen3:0.6b in BrainSpawn (2026-12-27): the last brace is missing, without tags or with the first one only. Cut short inside a string it is no call: what would run is not what the model meant
+            ("{\"name\": \"calculate\", \"arguments\": {\"expression\": \"(1234 * 5678)\"}", new (string, string?)[] { ("calculate", "{\"expression\": \"(1234 * 5678)\"}") }), ("<tool_call>\n{\"name\": \"calculate\", \"arguments\": {\"expression\": \"(1234 * 5678)\"}", new (string, string?)[] { ("calculate", "{\"expression\": \"(1234 * 5678)\"}") }), ("<tool_call>\n{\"name\": \"calculate\", \"arguments\": {\"expression\": \"(1234 * 5678)\"}\n</tool_call>", new (string, string?)[] { ("calculate", "{\"expression\": \"(1234 * 5678)\"}") }),
+            ("{\"name\": \"calculate\", \"arguments\": {\"expression\": \"(1234 * 56", Array.Empty<(string, string?)>()), ("<tool_call>\n{\"name\": \"calculate\", \"arguments\": {\"expression\": \"(1234 * 56", Array.Empty<(string, string?)>()),
             ("come_here(player='Aubri')", new (string, string?)[] { ("come_here", "{\"player\":\"Aubri\"}") }),
             ("[collect(block=\"dirt\", count=3), stop(), eat(now=True, why=None, speed=1.5)]",
                 new (string, string?)[] { ("collect", "{\"block\":\"dirt\",\"count\":3}"), ("stop", "{}"), ("eat", "{\"now\":true,\"why\":null,\"speed\":1.5}") }),

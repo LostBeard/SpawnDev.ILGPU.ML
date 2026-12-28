@@ -3,6 +3,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Routing;
+using SpawnDev.ILGPU.ML.Pipelines;
 using SpawnDev.ILGPU.ML.Preprocessing;
 
 namespace OllamaServer.Console.Api;
@@ -118,34 +119,31 @@ public static class ServerEndpoints
             string id = "chatcmpl-" + Guid.NewGuid().ToString("N")[..24];
             long created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
-            // Tools present → non-streaming path (the tool_call arrives at the end; we generate, then parse).
-            if (tools != null || !stream)
+            bool thinking = OpenAiThinks(req);
+            if (!stream)
             {
-                var (text, res) = await GenerateOnce(registry, model, messages, cfg, stops, ctx.RequestAborted, tools);
-                var toolCalls = tools != null ? ChatTemplates.ParseToolCalls(text, tools) : new List<ChatTemplates.ParsedToolCall>();
-                object message = toolCalls.Count > 0
-                    ? new { role = "assistant", content = (string?)null, tool_calls = toolCalls.Select((tc, ix) => new { id = $"call_{ix}_{Guid.NewGuid().ToString("N")[..8]}", type = "function", function = new { name = tc.Name, arguments = tc.ArgumentsJson } }).ToArray() }
-                    : new { role = "assistant", content = (string?)text };
-                string finish = toolCalls.Count > 0 ? "tool_calls" : FinishReason(res);
+                var (reply, res) = await Generate(registry, model, messages, cfg, stops, ctx.RequestAborted, tools, thinking);
+                var message = new Dictionary<string, object?> { ["role"] = "assistant", ["content"] = reply.Calls.Count > 0 && TextOf(reply).Length == 0 ? null : TextOf(reply) };
+                if (reply.Reasoning.Length > 0) message["reasoning"] = reply.Reasoning;
+                if (reply.Calls.Count > 0) message["tool_calls"] = OpenAiCalls(reply);
                 return Results.Json(new
                 {
                     id, @object = "chat.completion", created, model,
-                    choices = new[] { new { index = 0, message, finish_reason = finish } },
-                    usage = new { prompt_tokens = res?.PromptTokens ?? 0, completion_tokens = res?.GeneratedTokens ?? 0, total_tokens = (res?.PromptTokens ?? 0) + (res?.GeneratedTokens ?? 0) },
+                    choices = new[] { new { index = 0, message, finish_reason = reply.Calls.Count > 0 ? "tool_calls" : FinishReason(res) } },
+                    usage = new { prompt_tokens = res.PromptTokens, completion_tokens = res.GeneratedTokens, total_tokens = res.PromptTokens + res.GeneratedTokens },
                 }, J);
             }
 
             await StartSse(ctx);
-            bool first = true;
-            var res2 = await GenerateStreaming(registry, model, messages, cfg, stops, ctx.RequestAborted, async delta =>
+            Task Chunk(object delta, string? finish = null) => WriteSse(ctx, new { id, @object = "chat.completion.chunk", created, model, choices = new[] { new { index = 0, delta, finish_reason = finish } } });
+            await Chunk(new { role = "assistant", content = "" });
+            var (reply2, res2) = await Generate(registry, model, messages, cfg, stops, ctx.RequestAborted, tools, thinking, async (reasoning, text) =>
             {
-                var choice = first
-                    ? new { index = 0, delta = (object)new { role = "assistant", content = delta }, finish_reason = (string?)null }
-                    : new { index = 0, delta = (object)new { content = delta }, finish_reason = (string?)null };
-                first = false;
-                await WriteSse(ctx, new { id, @object = "chat.completion.chunk", created, model, choices = new[] { choice } });
+                if (reasoning.Length > 0) await Chunk(new { reasoning });
+                if (text.Length > 0) await Chunk(new { content = text });
             });
-            await WriteSse(ctx, new { id, @object = "chat.completion.chunk", created, model, choices = new[] { new { index = 0, delta = new { }, finish_reason = FinishReason(res2) } } });
+            if (reply2.Calls.Count > 0) await Chunk(new { tool_calls = OpenAiCalls(reply2) });
+            await Chunk(new { }, reply2.Calls.Count > 0 ? "tool_calls" : FinishReason(res2));
             await ctx.Response.WriteAsync("data: [DONE]\n\n");
             return Results.Empty;
         });
@@ -161,42 +159,27 @@ public static class ServerEndpoints
             var cfg = ReadOllamaOptions(req);
             string created = DateTimeOffset.UtcNow.ToString("o");
 
-            // Tool-calling (Ollama-native): when the client sends tools, generate fully, parse the model's
-            // <tool_call> blocks (or the bare-JSON fallback) into structured message.tool_calls. Mirrors the
-            // /v1/chat/completions tool path; arguments are emitted as a JSON OBJECT (Ollama's native shape,
-            // unlike OpenAI's stringified arguments). Generation is non-streaming because the call only resolves
-            // at the end; the result is still delivered over NDJSON when the client asked to stream.
+            // Reasoning, text and tool calls each have their place in Ollama's message: thinking, content, tool_calls (with the arguments as an object, unlike OpenAI's text).
             var chatTools = GetTools(req);
-            if (chatTools != null)
+            bool thinking = OllamaThinks(req);
+            static Dictionary<string, object?> Message(string reasoning, string text, IReadOnlyList<ChatTemplates.ParsedToolCall>? calls = null)
             {
-                var (genText, gres) = await GenerateOnce(registry, model, messages, cfg, null, ctx.RequestAborted, chatTools);
-                var calls = ChatTemplates.ParseToolCalls(genText);
-                // When a tool call is present, content is emptied (matches Ollama + the /v1 path): the model was
-                // instructed to emit ONLY the call, and the raw markup/JSON must not leak as visible assistant text.
-                object toolMsg = calls.Count > 0
-                    ? new { role = "assistant", content = "", tool_calls = calls.Select(tc => new { function = new { name = tc.Name, arguments = ParseJsonOrEmpty(tc.ArgumentsJson) } }).ToArray() }
-                    : new { role = "assistant", content = genText };
-                string doneReason = calls.Count > 0 ? "stop" : OllamaDone(gres);
-                if (!stream)
-                    return Results.Json(new { model, created_at = created, message = toolMsg, done = true, done_reason = doneReason }, J);
-                ctx.Response.ContentType = "application/x-ndjson";
-                await WriteNdjson(ctx, new { model, created_at = created, message = toolMsg, done = false });
-                await WriteNdjson(ctx, new { model, created_at = created, message = new { role = "assistant", content = "" }, done = true, done_reason = doneReason });
-                return Results.Empty;
+                var m = new Dictionary<string, object?> { ["role"] = "assistant", ["content"] = text };
+                if (reasoning.Length > 0) m["thinking"] = reasoning;
+                if (calls is { Count: > 0 }) m["tool_calls"] = calls.Select(tc => new { function = new { name = tc.Name, arguments = ParseJsonOrEmpty(tc.ArgumentsJson) } }).ToArray();
+                return m;
             }
-
             if (!stream)
             {
-                var (text, res) = await GenerateOnce(registry, model, messages, cfg, null, ctx.RequestAborted);
-                return Results.Json(new { model, created_at = created, message = new { role = "assistant", content = text }, done = true, done_reason = OllamaDone(res) }, J);
+                var (reply, res) = await Generate(registry, model, messages, cfg, null, ctx.RequestAborted, chatTools, thinking);
+                return Results.Json(new { model, created_at = created, message = Message(reply.Reasoning, TextOf(reply), reply.Calls), done = true, done_reason = FinishReason(res) }, J);
             }
 
             ctx.Response.ContentType = "application/x-ndjson";
-            var res2 = await GenerateStreaming(registry, model, messages, cfg, null, ctx.RequestAborted, async delta =>
-            {
-                await WriteNdjson(ctx, new { model, created_at = created, message = new { role = "assistant", content = delta }, done = false });
-            });
-            await WriteNdjson(ctx, new { model, created_at = created, message = new { role = "assistant", content = "" }, done = true, done_reason = OllamaDone(res2) });
+            Task Part(Dictionary<string, object?> message) => WriteNdjson(ctx, new { model, created_at = created, message, done = false });
+            var (reply2, res2) = await Generate(registry, model, messages, cfg, null, ctx.RequestAborted, chatTools, thinking, (reasoning, text) => Part(Message(reasoning, text)));
+            if (reply2.Calls.Count > 0) await Part(Message("", "", reply2.Calls));
+            await WriteNdjson(ctx, new { model, created_at = created, message = Message("", ""), done = true, done_reason = FinishReason(res2) });
             return Results.Empty;
         });
         app.MapPost("/api/generate", async (HttpContext ctx) =>
@@ -211,15 +194,13 @@ public static class ServerEndpoints
             string created = DateTimeOffset.UtcNow.ToString("o");
             if (!stream)
             {
-                var (text, res) = await GenerateOnce(registry, model, messages, cfg, null, ctx.RequestAborted);
-                return Results.Json(new { model, created_at = created, response = text, done = true, done_reason = OllamaDone(res) }, J);
+                var (reply, res) = await Generate(registry, model, messages, cfg, null, ctx.RequestAborted, null, OllamaThinks(req));
+                return Results.Json(new { model, created_at = created, response = TextOf(reply), thinking = reply.Reasoning, done = true, done_reason = FinishReason(res) }, J);
             }
             ctx.Response.ContentType = "application/x-ndjson";
-            var res2 = await GenerateStreaming(registry, model, messages, cfg, null, ctx.RequestAborted, async delta =>
-            {
-                await WriteNdjson(ctx, new { model, created_at = created, response = delta, done = false });
-            });
-            await WriteNdjson(ctx, new { model, created_at = created, response = "", done = true, done_reason = OllamaDone(res2) });
+            var (_, res2) = await Generate(registry, model, messages, cfg, null, ctx.RequestAborted, null, OllamaThinks(req),
+                (reasoning, text) => WriteNdjson(ctx, reasoning.Length > 0 ? new { model, created_at = created, response = text, thinking = reasoning, done = false } : (object)new { model, created_at = created, response = text, done = false }));
+            await WriteNdjson(ctx, new { model, created_at = created, response = "", done = true, done_reason = FinishReason(res2) });
             return Results.Empty;
         });
 
@@ -244,115 +225,88 @@ public static class ServerEndpoints
             var tools = GetTools(req);
             string id = "msg_" + Guid.NewGuid().ToString("N")[..24];
 
-            // Tools present (Claude CLI ALWAYS sends its toolset). Non-stream: buffer + format tool_use blocks.
-            // Stream: we MUST emit the SSE and text deltas AS the model generates — Claude CLI times out (API
-            // error) if it gets no data for the whole generation, and a huge agentic prompt prefill + up to
-            // MaxOutputTokens is minutes. We stream text live, holding back only a partial "<tool_call>" suffix so
-            // the tool markup never leaks as visible text, and emit tool_use blocks at the end. Streaming also
-            // makes a client disconnect ABORT generation (the SSE write throws → generation stops → GPU frees),
-            // which the old buffered path didn't (it ran to completion after Claude gave up, pegging VRAM).
-            if (tools != null)
-            {
-                if (!stream)
-                {
-                    var (genText, gres) = await GenerateOnce(registry, model, messages, cfg, stops, ctx.RequestAborted, tools);
-                    var calls0 = ChatTemplates.ParseToolCalls(genText, tools);
-                    bool hasTool0 = calls0.Count > 0;
-                    string preamble0 = StripToolCalls(genText).Trim();
-                    var content = new List<object>();
-                    if (!hasTool0) content.Add(new { type = "text", text = genText });
-                    else if (preamble0.Length > 0) content.Add(new { type = "text", text = preamble0 });
-                    foreach (var tc in calls0)
-                        content.Add(new { type = "tool_use", id = "toolu_" + Guid.NewGuid().ToString("N")[..20], name = tc.Name, input = ParseJsonOrEmpty(tc.ArgumentsJson) });
-                    return Results.Json(new { id, type = "message", role = "assistant", model,
-                        content, stop_reason = hasTool0 ? "tool_use" : AnthropicStop(gres), stop_sequence = (string?)null,
-                        usage = new { input_tokens = gres?.PromptTokens ?? 0, output_tokens = gres?.GeneratedTokens ?? 0 } }, J);
-                }
-
-                await StartSse(ctx);
-                await WriteSseEvent(ctx, "message_start", new { type = "message_start", message = new { id, type = "message", role = "assistant", model, content = Array.Empty<object>(), stop_reason = (string?)null, stop_sequence = (string?)null, usage = new { input_tokens = 0, output_tokens = 1 } } });
-                await WriteSseEvent(ctx, "content_block_start", new { type = "content_block_start", index = 0, content_block = new { type = "text", text = "" } });
-
-                const string TC = "<tool_call>";
-                var sb = new StringBuilder();
-                int emitted = 0;     // chars of sb already sent as text_delta
-                bool stopText = false; // once a tool call begins, the rest is tool territory (don't stream as text)
-                async Task FlushText(int upTo)
-                {
-                    if (upTo > emitted)
-                    {
-                        await WriteSseEvent(ctx, "content_block_delta", new { type = "content_block_delta", index = 0, delta = new { type = "text_delta", text = sb.ToString(emitted, upTo - emitted) } });
-                        emitted = upTo;
-                    }
-                }
-                var toolRes = await GenerateStreaming(registry, model, messages, cfg, stops, ctx.RequestAborted, async delta =>
-                {
-                    sb.Append(delta);
-                    if (stopText) return;
-                    var s = sb.ToString();
-                    int tc = s.IndexOf(TC, Math.Max(0, emitted - TC.Length), StringComparison.Ordinal);
-                    if (tc >= 0) { await FlushText(tc); stopText = true; return; } // emit preamble up to the tool call, then stop
-                    // No full "<tool_call>" yet — hold back the longest suffix that could be its partial opening tag.
-                    int hold = 0, maxH = Math.Min(TC.Length - 1, s.Length - emitted);
-                    for (int h = maxH; h > 0; h--) if (s.AsSpan(s.Length - h).SequenceEqual(TC.AsSpan(0, h))) { hold = h; break; }
-                    await FlushText(s.Length - hold);
-                });
-                var calls = ChatTemplates.ParseToolCalls(sb.ToString());
-                if (calls.Count == 0) await FlushText(sb.Length); // no tool call → flush the held-back tail
-                await WriteSseEvent(ctx, "content_block_stop", new { type = "content_block_stop", index = 0 });
-                int bi = 1;
-                foreach (var tc in calls)
-                {
-                    await WriteSseEvent(ctx, "content_block_start", new { type = "content_block_start", index = bi, content_block = new { type = "tool_use", id = "toolu_" + Guid.NewGuid().ToString("N")[..20], name = tc.Name, input = new { } } });
-                    await WriteSseEvent(ctx, "content_block_delta", new { type = "content_block_delta", index = bi, delta = new { type = "input_json_delta", partial_json = tc.ArgumentsJson } });
-                    await WriteSseEvent(ctx, "content_block_stop", new { type = "content_block_stop", index = bi });
-                    bi++;
-                }
-                await WriteSseEvent(ctx, "message_delta", new { type = "message_delta", delta = new { stop_reason = calls.Count > 0 ? "tool_use" : AnthropicStop(toolRes), stop_sequence = (string?)null }, usage = new { output_tokens = toolRes?.GeneratedTokens ?? 0 } });
-                await WriteSseEvent(ctx, "message_stop", new { type = "message_stop" });
-                return Results.Empty;
-            }
-
+            // Reasoning only when the client asked for it, as this protocol has it; its blocks come first, then the text, then one tool_use block a call.
+            bool thinking = req.TryGetProperty("thinking", out var th) && GetString(th, "type") is "enabled" or "adaptive";
+            object ToolUse(ChatTemplates.ParsedToolCall call, bool empty) => new { type = "tool_use", id = "toolu_" + Guid.NewGuid().ToString("N")[..20], name = call.Name, input = ParseJsonOrEmpty(empty ? "{}" : call.ArgumentsJson) };
             if (!stream)
             {
-                var (text, res) = await GenerateOnce(registry, model, messages, cfg, stops, ctx.RequestAborted);
+                var (reply, res) = await Generate(registry, model, messages, cfg, stops, ctx.RequestAborted, tools, thinking);
+                var content = new List<object>(); string text = TextOf(reply);
+                if (thinking && reply.Reasoning.Length > 0) content.Add(new { type = "thinking", thinking = reply.Reasoning, signature = "" });
+                if (text.Length > 0 || reply.Calls.Count == 0) content.Add(new { type = "text", text });
+                content.AddRange(reply.Calls.Select(call => ToolUse(call, false)));
                 return Results.Json(new
                 {
-                    id, type = "message", role = "assistant", model,
-                    content = new[] { new { type = "text", text } },
-                    stop_reason = AnthropicStop(res), stop_sequence = (string?)null,
-                    usage = new { input_tokens = res?.PromptTokens ?? 0, output_tokens = res?.GeneratedTokens ?? 0 },
+                    id, type = "message", role = "assistant", model, content,
+                    stop_reason = reply.Calls.Count > 0 ? "tool_use" : AnthropicStop(res), stop_sequence = (string?)null,
+                    usage = new { input_tokens = res.PromptTokens, output_tokens = res.GeneratedTokens },
                 }, J);
             }
 
+            // Everything goes out as it is generated: Claude CLI gives up when nothing comes for the length of a prompt and an answer, and a client that goes away ends the generation with the write that fails.
             await StartSse(ctx);
-            await WriteSseEvent(ctx, "message_start", new { type = "message_start", message = new { id, type = "message", role = "assistant", model, content = Array.Empty<object>(), stop_reason = (string?)null, stop_sequence = (string?)null, usage = new { input_tokens = 0, output_tokens = 1 } } });
-            await WriteSseEvent(ctx, "content_block_start", new { type = "content_block_start", index = 0, content_block = new { type = "text", text = "" } });
-            var res2 = await GenerateStreaming(registry, model, messages, cfg, stops, ctx.RequestAborted, async delta =>
+            await WriteSseEvent(ctx, "message_start", new { type = "message_start", message = new { id, type = "message", role = "assistant", model, content = Array.Empty<object>(), stop_reason = (string?)null, stop_sequence = (string?)null, usage = new { input_tokens = 0, output_tokens = 0 } } });
+            int index = -1; string? open = null;
+            async Task Close() { if (open != null) await WriteSseEvent(ctx, "content_block_stop", new { type = "content_block_stop", index }); open = null; }
+            async Task Open(string kind, object block) { await Close(); index++; open = kind; await WriteSseEvent(ctx, "content_block_start", new { type = "content_block_start", index, content_block = block }); }
+            Task Delta(object delta) => WriteSseEvent(ctx, "content_block_delta", new { type = "content_block_delta", index, delta });
+            var (reply2, res2) = await Generate(registry, model, messages, cfg, stops, ctx.RequestAborted, tools, thinking, async (reasoning, text) =>
             {
-                await WriteSseEvent(ctx, "content_block_delta", new { type = "content_block_delta", index = 0, delta = new { type = "text_delta", text = delta } });
+                if (reasoning.Length > 0 && !thinking) await WriteSseEvent(ctx, "ping", new { type = "ping" });         // the model thinks all the same: a sign of life, not its thoughts
+                else if (reasoning.Length > 0)
+                {
+                    if (open != "thinking") await Open("thinking", new { type = "thinking", thinking = "", signature = "" });
+                    await Delta(new { type = "thinking_delta", thinking = reasoning });
+                }
+                if (text.Length == 0) return;
+                if (open != "text") await Open("text", new { type = "text", text = "" });
+                await Delta(new { type = "text_delta", text });
             });
-            await WriteSseEvent(ctx, "content_block_stop", new { type = "content_block_stop", index = 0 });
-            await WriteSseEvent(ctx, "message_delta", new { type = "message_delta", delta = new { stop_reason = AnthropicStop(res2), stop_sequence = (string?)null }, usage = new { output_tokens = res2?.GeneratedTokens ?? 0 } });
+            foreach (var call in reply2.Calls)
+            {
+                await Open("tool_use", ToolUse(call, true));
+                await Delta(new { type = "input_json_delta", partial_json = call.ArgumentsJson });
+            }
+            if (index < 0) await Open("text", new { type = "text", text = "" });
+            await Close();
+            await WriteSseEvent(ctx, "message_delta", new { type = "message_delta", delta = new { stop_reason = reply2.Calls.Count > 0 ? "tool_use" : AnthropicStop(res2), stop_sequence = (string?)null }, usage = new { input_tokens = res2.PromptTokens, output_tokens = res2.GeneratedTokens } });
             await WriteSseEvent(ctx, "message_stop", new { type = "message_stop" });
             return Results.Empty;
         });
     }
 
     // ── Generation bridge ────────────────────────────────────────────────────────────────────────
-    private static async Task<(string Text, SpawnDev.ILGPU.ML.Pipelines.GenerationResult? Res)> GenerateOnce(
-        ModelRegistry registry, string model, List<(string, string)> messages, GenerationConfig cfg,
-        string[]? stops, CancellationToken ct, IReadOnlyList<string>? toolsJson = null)
+    // One answer, in its parts: ChatReplyReader knows the form this model gives reasoning and tool calls. onPiece gets more reasoning and more text as they come; the calls stand in the reply.
+    private static async Task<(ChatReply Reply, GenerationResult Res)> Generate(ModelRegistry registry, string model, List<(string, string)> messages, GenerationConfig cfg,
+        string[]? stops, CancellationToken ct, IReadOnlyList<string>? tools, bool thinking, Func<string, string, Task>? onPiece = null)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
         using var lease = await registry.AcquireAsync(model, ct);
         var lm = lease.Model;
-        var (promptIds, stopIds) = ChatTemplates.BuildChatPrompt(lm.Gguf, lm.Tokenizer, messages, toolsJson: toolsJson);
-        long buildMs = sw.ElapsedMilliseconds;
-        var res = await lm.Generator.GenerateAsync(promptIds, cfg, stops, stopIds, onDelta: null, ct);
-        LogPerf("once", promptIds.Length, buildMs, -1, sw.ElapsedMilliseconds, res, lm.Generator.LastReusedPrefix);
-        return (res.Text, res);
+        var (promptIds, stopIds) = ChatTemplates.BuildChatPrompt(lm.Gguf, lm.Tokenizer, messages, thinking, tools);
+        var reader = ChatTemplates.ReaderFor(lm.Gguf, lm.Tokenizer, promptIds, tools);
+        long buildMs = sw.ElapsedMilliseconds, firstMs = -1;
+        // a text that has gone out cannot be taken back in these protocols, so what comes again as reasoning is left out
+        Task Give(ChatReplyReader.Piece p) => onPiece == null || p.Answer.Length == 0 && (p.Reasoning.Length == 0 || p.TakeBack) ? Task.CompletedTask : onPiece(p.TakeBack ? "" : p.Reasoning, p.Answer);
+        var res = await lm.Generator.GenerateAsync(promptIds, cfg, stops, stopIds, delta => { if (firstMs < 0) firstMs = sw.ElapsedMilliseconds; return Give(reader.Push(delta)); }, ct);
+        var (reply, last) = reader.Finish();
+        await Give(last);
+        if (reply.UnreadCalls.Length > 0 && onPiece != null) await onPiece("", reply.UnreadCalls);
+        LogPerf(onPiece == null ? "once" : "stream", promptIds.Length, buildMs, firstMs, sw.ElapsedMilliseconds, res, lm.Generator.LastReusedPrefix);
+        return (reply, res);
     }
+
+    // The text for the client. A call that cannot be read (cut short by the token limit, for example) is shown as it came rather than left out.
+    private static string TextOf(ChatReply reply) => reply.Answer + reply.UnreadCalls;
+
+    private static object[] OpenAiCalls(ChatReply reply) =>
+        reply.Calls.Select((tc, index) => (object)new { index, id = $"call_{index}_{Guid.NewGuid().ToString("N")[..8]}", type = "function", function = new { name = tc.Name, arguments = tc.ArgumentsJson } }).ToArray();
+
+    // Whether the model may think first. OpenAI: reasoning_effort (or reasoning.effort) "none" says no, and so does the chat_template_kwargs.enable_thinking that llama.cpp and vLLM take. Ollama: think false.
+    private static bool OpenAiThinks(JsonElement req) =>
+        (GetString(req, "reasoning_effort") ?? (req.TryGetProperty("reasoning", out var r) && r.ValueKind == JsonValueKind.Object ? GetString(r, "effort") : null)) != "none"
+        && !(req.TryGetProperty("chat_template_kwargs", out var k) && k.ValueKind == JsonValueKind.Object && GetBool(k, "enable_thinking") == false);
+    private static bool OllamaThinks(JsonElement req) => GetBool(req, "think") != false;
 
     // Extract tool definitions from a request as raw JSON strings (each is forwarded into the prompt verbatim).
     private static List<string>? GetTools(JsonElement req)
@@ -363,24 +317,6 @@ public static class ServerEndpoints
         return list;
     }
 
-    // Remove the <tool_call>…</tool_call> blocks from generated text, leaving any natural-language preamble.
-    private static string StripToolCalls(string text)
-    {
-        const string open = "<tool_call>", close = "</tool_call>";
-        var sb = new StringBuilder();
-        int i = 0;
-        while (true)
-        {
-            int s = text.IndexOf(open, i, StringComparison.Ordinal);
-            if (s < 0) { sb.Append(text, i, text.Length - i); break; }
-            sb.Append(text, i, s - i);
-            int e = text.IndexOf(close, s, StringComparison.Ordinal);
-            if (e < 0) break;
-            i = e + close.Length;
-        }
-        return sb.ToString();
-    }
-
     // Parse a tool-arguments JSON string into a JsonElement (the Anthropic tool_use `input` is an object, not a
     // string). Detached via Clone so it survives the JsonDocument dispose. Falls back to {} on malformed input.
     private static JsonElement ParseJsonOrEmpty(string json)
@@ -389,27 +325,11 @@ public static class ServerEndpoints
         catch { using var d = JsonDocument.Parse("{}"); return d.RootElement.Clone(); }
     }
 
-    private static async Task<SpawnDev.ILGPU.ML.Pipelines.GenerationResult?> GenerateStreaming(
-        ModelRegistry registry, string model, List<(string, string)> messages, GenerationConfig cfg,
-        string[]? stops, CancellationToken ct, Func<string, Task> onDelta)
-    {
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        using var lease = await registry.AcquireAsync(model, ct);
-        var lm = lease.Model;
-        var (promptIds, stopIds) = ChatTemplates.BuildChatPrompt(lm.Gguf, lm.Tokenizer, messages);
-        long buildMs = sw.ElapsedMilliseconds;
-        long firstMs = -1;
-        Func<string, Task> wrapped = async d => { if (firstMs < 0) firstMs = sw.ElapsedMilliseconds; await onDelta(d); };
-        var res = await lm.Generator.GenerateAsync(promptIds, cfg, stops, stopIds, wrapped, ct);
-        LogPerf("stream", promptIds.Length, buildMs, firstMs, sw.ElapsedMilliseconds, res, lm.Generator.LastReusedPrefix);
-        return res;
-    }
-
     // Records prompt size + prefill/decode split so the bottleneck is MEASURED, not guessed. firstMs = wall at
     // the first streamed token (≈ lease + prompt-build + prefill); decode = the rest. Written to %TEMP%.
     private static readonly string PerfLog = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "claude-cli-perf.log");
     private static void LogPerf(string path, int promptTokens, long buildMs, long firstMs, long totalMs,
-        SpawnDev.ILGPU.ML.Pipelines.GenerationResult? res, int reusedPrefix = 0)
+        GenerationResult? res, int reusedPrefix = 0)
     {
         try
         {
@@ -481,73 +401,40 @@ public static class ServerEndpoints
         return null;
     }
 
-    // messages[] → (role, content). Anthropic content can be an array of blocks; we take text blocks.
+    // messages[] → (role, content). An assistant's earlier calls and thoughts go into its text between tags: ChatTemplates takes them out again and gives them to the model's own template. A tool's result is a message of role "tool".
     private static List<(string, string)> ParseMessages(JsonElement req, string name, string? anthropicSystem = null)
     {
         var list = new List<(string, string)>();
         if (!string.IsNullOrEmpty(anthropicSystem)) list.Add(("system", anthropicSystem));
-        if (req.TryGetProperty(name, out var msgs) && msgs.ValueKind == JsonValueKind.Array)
+        if (!req.TryGetProperty(name, out var msgs) || msgs.ValueKind != JsonValueKind.Array) return list;
+        foreach (var m in msgs.EnumerateArray())
         {
-            foreach (var m in msgs.EnumerateArray())
+            string role = GetString(m, "role") ?? "user"; var text = new StringBuilder(); bool results = false;
+            if (role == "assistant" && (GetString(m, "reasoning") ?? GetString(m, "reasoning_content") ?? GetString(m, "thinking")) is { Length: > 0 } thought) text.Append($"<think>\n{thought}\n</think>\n\n");
+            if (m.TryGetProperty("content", out var c))
             {
-                string role = m.TryGetProperty("role", out var r) ? r.GetString() ?? "user" : "user";
-                string content = m.TryGetProperty("content", out var c) ? ExtractContent(c) : "";
-
-                // Tool-calling round-trip (ChatML): an assistant turn may carry tool_calls instead of/with text —
-                // render them back as <tool_call> blocks so the model sees its own prior call. A role:"tool"
-                // result is delivered (qwen/ChatML) as a user turn wrapped in <tool_response>.
-                if (role == "assistant" && m.TryGetProperty("tool_calls", out var tcs) && tcs.ValueKind == JsonValueKind.Array)
-                {
-                    var sb = new StringBuilder(content);
-                    foreach (var tc in tcs.EnumerateArray())
-                    {
-                        if (!tc.TryGetProperty("function", out var fn)) continue;
-                        string fname = fn.TryGetProperty("name", out var nn) ? nn.GetString() ?? "" : "";
-                        string fargs = fn.TryGetProperty("arguments", out var aa)
-                            ? (aa.ValueKind == JsonValueKind.String ? aa.GetString() ?? "{}" : aa.GetRawText())
-                            : "{}";
-                        sb.Append($"\n<tool_call>\n{{\"name\": \"{fname}\", \"arguments\": {fargs}}}\n</tool_call>");
-                    }
-                    content = sb.ToString();
-                }
-                if (role == "tool")
-                {
-                    content = $"<tool_response>\n{content}\n</tool_response>";
-                    role = "user";
-                }
-                list.Add((role, content));
+                if (c.ValueKind == JsonValueKind.String) text.Append(c.GetString());
+                else if (c.ValueKind == JsonValueKind.Array)
+                    foreach (var block in c.EnumerateArray())
+                        switch (GetString(block, "type"))
+                        {
+                            case "thinking": text.Append($"<think>\n{GetString(block, "thinking")}\n</think>\n\n"); break;
+                            case "tool_use": AppendCall(text, GetString(block, "name"), block.TryGetProperty("input", out var input) ? input : default); break;
+                            case "tool_result": list.Add(("tool", block.TryGetProperty("content", out var result) ? TextIn(result) : "")); results = true; break;
+                            default: text.Append(GetString(block, "text")); break;
+                        }
             }
+            if (role == "assistant" && m.TryGetProperty("tool_calls", out var calls) && calls.ValueKind == JsonValueKind.Array)
+                foreach (var call in calls.EnumerateArray())
+                    if (call.TryGetProperty("function", out var fn)) AppendCall(text, GetString(fn, "name"), fn.TryGetProperty("arguments", out var args) ? args : default);
+            if (text.Length > 0 || !results) list.Add((role, text.ToString()));
         }
         return list;
     }
-    private static string ExtractContent(JsonElement c)
-    {
-        if (c.ValueKind == JsonValueKind.String) return c.GetString() ?? "";
-        if (c.ValueKind == JsonValueKind.Array) // OpenAI/Anthropic content blocks
-        {
-            var sb = new StringBuilder();
-            foreach (var block in c.EnumerateArray())
-            {
-                string btype = block.TryGetProperty("type", out var bt) ? bt.GetString() ?? "" : "";
-                if (btype == "tool_use") // Anthropic: assistant's prior tool call → render as <tool_call>
-                {
-                    string nm = block.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
-                    string inp = block.TryGetProperty("input", out var ip) ? ip.GetRawText() : "{}";
-                    sb.Append($"\n<tool_call>\n{{\"name\": \"{nm}\", \"arguments\": {inp}}}\n</tool_call>");
-                }
-                else if (btype == "tool_result") // Anthropic: tool result (in a user turn) → <tool_response>
-                {
-                    string rc = block.TryGetProperty("content", out var cc)
-                        ? (cc.ValueKind == JsonValueKind.String ? cc.GetString() ?? "" : ExtractContent(cc)) : "";
-                    sb.Append($"<tool_response>\n{rc}\n</tool_response>");
-                }
-                else if (block.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String)
-                    sb.Append(t.GetString());
-            }
-            return sb.ToString();
-        }
-        return "";
-    }
+    private static void AppendCall(StringBuilder text, string? name, JsonElement arguments) =>
+        text.Append($"\n<tool_call>\n{{\"name\": {JsonSerializer.Serialize(name ?? "")}, \"arguments\": {arguments.ValueKind switch { JsonValueKind.String => arguments.GetString(), JsonValueKind.Object => arguments.GetRawText(), _ => "{}" }}}}\n</tool_call>");
+    private static string TextIn(JsonElement content) =>
+        content.ValueKind == JsonValueKind.String ? content.GetString()! : content.ValueKind == JsonValueKind.Array ? string.Concat(content.EnumerateArray().Select(b => GetString(b, "text"))) : "";
 
     // Cap requested output tokens — agentic clients ask for huge values (Claude CLI: 32000) that a small local
     // model would either ramble into or that wouldn't fit the context. At ~90ms/tok the cap bounds the worst-case
@@ -590,10 +477,6 @@ public static class ServerEndpoints
         else cfg.Strategy = "greedy";
     }
 
-    private static string FinishReason(SpawnDev.ILGPU.ML.Pipelines.GenerationResult? r)
-        => r?.Stop == SpawnDev.ILGPU.ML.Pipelines.StopReason.Length ? "length" : "stop";
-    private static string OllamaDone(SpawnDev.ILGPU.ML.Pipelines.GenerationResult? r)
-        => r?.Stop == SpawnDev.ILGPU.ML.Pipelines.StopReason.Length ? "length" : "stop";
-    private static string AnthropicStop(SpawnDev.ILGPU.ML.Pipelines.GenerationResult? r)
-        => r?.Stop == SpawnDev.ILGPU.ML.Pipelines.StopReason.Length ? "max_tokens" : "end_turn";
+    private static string FinishReason(GenerationResult res) => res.Stop == StopReason.Length ? "length" : "stop";
+    private static string AnthropicStop(GenerationResult res) => res.Stop == StopReason.Length ? "max_tokens" : "end_turn";
 }

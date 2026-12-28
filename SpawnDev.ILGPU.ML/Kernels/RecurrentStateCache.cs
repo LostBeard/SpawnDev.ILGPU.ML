@@ -17,11 +17,12 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// <item>POSITIONAL IDENTITY: <see cref="StatePos"/> is the only cursor the state describes; a KV-prefix reuse at
 /// any other position must fall back to a full prefill.</item>
 /// </list>
-/// Histories are keyed by (layer, slot): slot 0 = a Gated DeltaNet block's conv input, slot 1 = a PLE conv input, slot 2 = the summed inputs of a sparse-attention block that is not complete yet.
+/// Histories are keyed by (layer, slot): slot 0 = a Gated DeltaNet block's conv input, slot 1 = a PLE conv input, slot 2 = the summed inputs of a sparse-attention block that is not complete yet,
+/// slots 4 to 7 = the inputs of a block's four short convolutions (Inkling 2).
 /// </summary>
 public sealed class RecurrentStateCache : IDisposable
 {
-    public const int SlotGdnConv = 0, SlotPleConv = 1, SlotBlockInput = 2;
+    public const int SlotGdnConv = 0, SlotPleConv = 1, SlotBlockInput = 2, SlotTaps = 4;
 
     private readonly Accelerator _accelerator;
 
@@ -81,6 +82,14 @@ public sealed class RecurrentStateCache : IDisposable
         h.Scratch.View.SubView(0, keep).CopyFrom(h.Active.View.SubView(add, keep));
         h.Active.View.SubView(0, keep).CopyFrom(h.Scratch.View.SubView(0, keep));
         h.Active.View.SubView(keep, add).CopyFrom(x.SubView(0, add));
+    }
+
+    /// <summary>The history of (layer, slot) for <see cref="InklingKernels.CausalTaps"/>: every row in the place its position gives it, so a step of a few tokens can run again at the same cursor or be taken back without a copy.</summary>
+    internal void KeepRows(InklingKernels kernels, int layer, int slot, ArrayView1D<float, Stride1D.Dense> x, int seq, int taps, int pastLen)
+    {
+        StatePos = pastLen + seq; var h = _hist[(layer, slot)];
+        if (seq > InklingKernels.AgainTokens) Keep(layer, slot, h.Active.View, seq, (rows, inputs) => KeepRows(kernels, layer, slot, inputs[0], rows, taps, pastLen), (x, h.Width));
+        kernels.KeepRows(x, h.Active.View, seq, h.Width, taps, pastLen);
     }
 
     // ---- a step of a few tokens of which only the first may count (speculative decoding) ----

@@ -7,38 +7,22 @@ using SpawnDev.ILGPU.ML.Tensors;
 
 namespace SpawnDev.ILGPU.ML.Operators;
 
-/// <summary>The formats of ONNX Runtime's packed weights: GGUF's blocks under ggml's numbers, and two that no GGUF file has.</summary>
+/// <summary>The formats of ONNX Runtime's packed weights: GGUF's blocks under ggml's numbers.</summary>
 internal static class PackedFormats
 {
-    private const int NvFp4 = 40, Q2 = 42;
-
     /// <summary>The GGUF type with this number that some kernel multiplies by or gathers from as it is; null for others.</summary>
-    internal static GGMLType? Kernel(int format) => format is not (NvFp4 or Q2) && Enum.IsDefined((GGMLType)format) && FusedDequantMatMul.Accepts((GGMLType)format) && FusedDequantGather.Accepts((GGMLType)format) ? (GGMLType)format : null;
+    internal static GGMLType? Kernel(int format) => Enum.IsDefined((GGMLType)format) && FusedDequantMatMul.Accepts((GGMLType)format) && FusedDequantGather.Accepts((GGMLType)format) ? (GGMLType)format : null;
 
     /// <summary>Bytes of a row of <paramref name="wide"/> values.</summary>
     internal static int RowBytes(string op, int format, int wide)
     {
-        long bytes = format is NvFp4 or Q2 ? wide % 64 == 0 ? wide / 64 * (format == Q2 ? 18 : 36) : 0 : Enum.IsDefined((GGMLType)format) && GGUFModel.Decodes((GGMLType)format) ? GGMLTypes.TypeSize((GGMLType)format, wide) : 0;
-        if (bytes == 0 && format is >= 111 and <= 123) throw new NotSupportedException($"{op}: packed_type {format} (EXL3's trellis codes) is not implemented");
-        return wide > 0 && bytes > 0 ? checked((int)bytes) : throw new NotSupportedException($"{op}: packed_type {format} with rows of {wide} values");
+        if (format is >= 111 and <= 123) throw new NotSupportedException($"{op}: packed_type {format} (EXL3's trellis codes) is not implemented");
+        long bytes = wide > 0 && Enum.IsDefined((GGMLType)format) && GGUFModel.Decodes((GGMLType)format) && wide % GGMLTypes.BlockElements((GGMLType)format) == 0 ? GGMLTypes.TypeSize((GGMLType)format, wide) : 0;
+        return bytes > 0 ? checked((int)bytes) : throw new NotSupportedException($"{op}: packed_type {format} with rows of {wide} values");
     }
 
     /// <summary>The values of whole blocks.</summary>
-    internal static float[] Decode(int format, byte[] b, int count)
-    {
-        if (format is not (NvFp4 or Q2)) return GGUFModel.DecodeBlocks((GGMLType)format, b, count);
-        var values = new float[count];
-        for (int i = 0; i < count; i++)
-        {
-            int block = i / 64, at = i % 64;
-            if (format == Q2) { int from = block * 18; values[i] = (float)BinaryPrimitives.ReadHalfLittleEndian(b.AsSpan(from)) * ((b[from + 2 + at / 4] >> at % 4 * 2 & 3) - 1); continue; }
-            // a scale of 8 bits (E4M3 without a sign) for 16 values of 4 (E2M1), of which the first 8 lie in the low halves
-            int start = block * 36, group = at / 16, place = at % 16, scale = b[start + group], code = b[start + 4 + group * 8 + place % 8] >> (place / 8 * 4) & 15, e = scale >> 3, m = scale & 7;
-            float s = scale is 0 or 0x7f ? 0f : e == 0 ? MathF.ScaleB(m, -9) : MathF.ScaleB(1f + m / 8f, e - 7), v = (code & 7) switch { 0 => 0f, 1 => .5f, 2 => 1f, 3 => 1.5f, 4 => 2f, 5 => 3f, 6 => 4f, _ => 6f };
-            values[i] = (code & 8) != 0 ? -v * s : v * s;
-        }
-        return values;
-    }
+    internal static float[] Decode(int format, byte[] b, int count) => GGUFModel.DecodeBlocks((GGMLType)format, b, count);
 }
 
 /// <summary>Weights in a format without a kernel, decoded on the host: those of a constant once.</summary>

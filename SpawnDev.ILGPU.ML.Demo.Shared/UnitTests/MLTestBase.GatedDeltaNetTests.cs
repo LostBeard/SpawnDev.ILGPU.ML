@@ -20,51 +20,102 @@ public abstract partial class MLTestBase
     {
         await GdnScanMatchesHost(T: 1, KH: 16, KD: 128, VH: 32, VD: 128, tolerance: 1e-5);
         await GdnScanMatchesHost(T: 9, KH: 16, KD: 128, VH: 32, VD: 128, tolerance: 1e-5);
+        await GdnScanMatchesHost(T: 3, KH: 16, KD: 128, VH: 32, VD: 128, tolerance: 1e-5, sideBySide: 2);      // Qwen3-Next
     }
 
-    private async Task GdnScanMatchesHost(int T, int KH, int KD, int VH, int VD, double tolerance) => await RunTest(async accelerator =>
+    /// <summary>The scan of Kimi Linear and Ling 3, in which each channel of a key fades at its own pace: by a softplus (forget 1) and by a sigmoid with a floor (below 0), at their size and with fewer channels than a group has threads.</summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task GatedDeltaNet_Scan_EachChannelFadesAlone_MatchesHost()
+    {
+        foreach (float forget in new[] { 1f, -5f, -0.5f })
+        {
+            await GdnScanMatchesHost(T: 6, KH: 3, KD: 5, VH: 3, VD: 7, tolerance: 1e-5, forget: forget);
+            await GdnScanMatchesHost(T: 4, KH: 16, KD: 128, VH: 16, VD: 128, tolerance: 1e-5, forget: forget);
+        }
+    }
+
+    /// <summary>Dory 2.0's scan (Gated DeltaProduct): three steps a token, each with a key, a value and a gate of its own, keys of 64 and values of 32 numbers, 12 value heads to a key head.</summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task GatedDeltaNet_Scan_SeveralStepsAToken_MatchesHost()
+    {
+        await GdnScanMatchesHost(T: 5, KH: 2, KD: 5, VH: 4, VD: 3, tolerance: 1e-5, sideBySide: 2, steps: 2);
+        await GdnScanMatchesHost(T: 1, KH: 8, KD: 64, VH: 96, VD: 32, tolerance: 1e-5, sideBySide: 12, steps: 3);
+        await GdnScanMatchesHost(T: 7, KH: 8, KD: 64, VH: 96, VD: 32, tolerance: 1e-5, sideBySide: 12, steps: 3);
+        await GdnScanMatchesHost(T: 4, KH: 3, KD: 6, VH: 3, VD: 7, tolerance: 1e-5, forget: 1f, steps: 3);       // each channel fades alone, and on the first step only as well
+    }
+
+    /// <summary>The output of Dory 2.0's delta net: gated first, then a norm over the values of each key head, at its size and with fewer values than a group has threads, and with a number that is no multiple of them.</summary>
+    [TestMethod(Timeout = 60000)]
+    public async Task GatedDeltaNet_GateThenNorm_MatchesHost() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator);   // a thread writes a whole norm
+        using var ops = new GatedDeltaNetOps(accelerator);
+        foreach (var (T, groups, D) in new[] { (3, 8, 384), (2, 3, 20), (1, 2, 130) })
+        {
+            var rnd = new Random(5); float[] R(int n, double s) => Enumerable.Range(0, n).Select(_ => (float)((rnd.NextDouble() * 2 - 1) * s)).ToArray();
+            var x = R(T * groups * D, 0.2); var z = R(T * groups * D, 4); var w = R(groups * D, 1.5); var want = new double[x.Length];
+            for (int g = 0; g < T * groups; g++)
+            {
+                double Gate(int i) => (double)x[i] * z[i] / (1 + Math.Exp(-(double)z[i]));
+                double sum = 0; for (int d = 0; d < D; d++) sum += Gate(g * D + d) * Gate(g * D + d);
+                for (int d = 0; d < D; d++) want[g * D + d] = Gate(g * D + d) / Math.Sqrt(sum / D + 1e-5) * w[g % groups * D + d];
+            }
+            using var xB = accelerator.Allocate1D(x); using var zB = accelerator.Allocate1D(z); using var wB = accelerator.Allocate1D(w); using var o = accelerator.Allocate1D<float>(x.Length);
+            ops.GateThenRmsNorm(xB.View, wB.View, zB.View, o.View, T * groups, D, groups, 1e-5f); await accelerator.SynchronizeAsync();
+            var got = await o.CopyToHostAsync<float>(0, x.Length); int at = Enumerable.Range(0, want.Length).MaxBy(i => Math.Abs(got[i] - want[i]));
+            if (!(Math.Abs(got[at] - want[at]) <= 1e-5)) throw new Exception($"{T} x {groups} x {D}: [{at}] is {got[at]:G7}, the host gives {want[at]:G7}");
+        }
+    });
+
+    private async Task GdnScanMatchesHost(int T, int KH, int KD, int VH, int VD, double tolerance, int sideBySide = 1, float forget = 0f, int steps = 1) => await RunTest(async accelerator =>
     {
         RequireAtomicsAndScatter(accelerator);   // each thread writes its column of the state
         var rnd = new Random(11);
         float[] R(int n, double s, double at = 0) => Enumerable.Range(0, n).Select(_ => (float)(at + (rnd.NextDouble() * 2 - 1) * s)).ToArray();
-        var q = R(T * KH * KD, 0.5); var k = R(T * KH * KD, 0.5); var v = R(T * VH * VD, 1); var a = R(T * VH, 1); var b = R(T * VH, 1);
+        var q = R(T * KH * KD, 0.5); var k = R(T * steps * KH * KD, 0.5); var v = R(T * steps * VH * VD, 1); int paces = forget == 0f ? 1 : KD; var a = R(T * VH * paces, forget == 0f ? 1 : 3); var b = R(T * steps * VH, 1);
         foreach (var x in new[] { q, k })   // the operator hands them over L2-normalised per head; without that the recurrence diverges
-            for (int h = 0; h < T * KH; h++)
+            for (int h = 0; h < x.Length / KD; h++)
             {
                 double norm = 0; for (int j = 0; j < KD; j++) norm += (double)x[h * KD + j] * x[h * KD + j];
                 for (int j = 0; j < KD; j++) x[h * KD + j] = (float)(x[h * KD + j] / Math.Sqrt(norm));
             }
-        var ssmA = R(VH, 0.2, -0.5); var ssmDt = R(VH, 0.3);   // ssm_a is stored as -exp(A_log): negative
+        var ssmA = forget < 0f ? R(VH, 0.6, 1.2) : R(VH, 0.2, -0.5); var ssmDt = R(VH * paces, 0.3);   // ssm_a is stored as -exp(A_log): negative; with a floor as exp(A_log)
         var s0 = R(VH * VD * KD, 0.3);                         // a carried-over state, not zero
 
         var state = s0.Select(f => (double)f).ToArray(); var expected = new double[T * VH * VD];
-        for (int t = 0; t < T; t++)
+        for (int n = 0; n < T * steps; n++)
             for (int hv = 0; hv < VH; hv++)
             {
-                int kh = hv % KH;
-                double decay = Math.Exp(ssmA[hv] * Math.Log(1 + Math.Exp((double)a[t * VH + hv] + ssmDt[hv]))), beta = 1 / (1 + Math.Exp(-(double)b[t * VH + hv]));
+                int t = n / steps, step = n % steps;
+                int kh = hv / sideBySide % KH;
+                double Decay(int channel)
+                {
+                    int own = paces == 1 ? 0 : channel; double x = (double)a[(t * VH + hv) * paces + own] + ssmDt[hv * paces + own];
+                    return Math.Exp(forget < 0f ? forget / (1 + Math.Exp(-ssmA[hv] * x)) : ssmA[hv] * Math.Log(1 + Math.Exp(x)));
+                }
+                double beta = 1 / (1 + Math.Exp(-(double)b[n * VH + hv]));
                 for (int d = 0; d < VD; d++)
                 {
-                    int s = (hv * VD + d) * KD, qk = (t * KH + kh) * KD, at = (t * VH + hv) * VD + d;
+                    int s = (hv * VD + d) * KD, qAt = (t * KH + kh) * KD, kAt = (n * KH + kh) * KD, at = (t * VH + hv) * VD + d;
                     double kv = 0, o = 0;
-                    for (int j = 0; j < KD; j++) { state[s + j] *= decay; kv += state[s + j] * k[qk + j]; }
-                    double delta = (v[at] - kv) * beta;
-                    for (int j = 0; j < KD; j++) { state[s + j] += k[qk + j] * delta; o += state[s + j] * q[qk + j] / Math.Sqrt(KD); }
-                    expected[at] = o;
+                    for (int j = 0; j < KD; j++) { if (step == 0) state[s + j] *= Decay(j); kv += state[s + j] * k[kAt + j]; }
+                    double delta = (v[(n * VH + hv) * VD + d] - kv) * beta;
+                    for (int j = 0; j < KD; j++) { state[s + j] += k[kAt + j] * delta; o += state[s + j] * q[qAt + j] / Math.Sqrt(KD); }
+                    if (step == steps - 1) expected[at] = o;
                 }
             }
 
-        // a token's q, k and v side by side
-        var qkv = Enumerable.Range(0, T).SelectMany(t => q.Skip(t * KH * KD).Take(KH * KD).Concat(k.Skip(t * KH * KD).Take(KH * KD)).Concat(v.Skip(t * VH * VD).Take(VH * VD))).ToArray(); using var qkvB = accelerator.Allocate1D(qkv);
+        // a token's q, the k of its steps and the v of its steps, side by side
+        var qkv = Enumerable.Range(0, T).SelectMany(t => q.Skip(t * KH * KD).Take(KH * KD).Concat(k.Skip(t * steps * KH * KD).Take(steps * KH * KD)).Concat(v.Skip(t * steps * VH * VD).Take(steps * VH * VD))).ToArray(); using var qkvB = accelerator.Allocate1D(qkv);
         using var aB = accelerator.Allocate1D(a); using var bB = accelerator.Allocate1D(b); using var sA = accelerator.Allocate1D(ssmA); using var sDt = accelerator.Allocate1D(ssmDt);
         using var st = accelerator.Allocate1D(s0); using var o1 = accelerator.Allocate1D<float>(T * VH * VD);
         using var scan = new GatedDeltaNetKernel(accelerator);
-        scan.Forward(qkvB.View, aB.View, bB.View, sA.View, sDt.View, o1.View, st.View, T, KH, KD, VH, VD);
+        scan.Forward(qkvB.View, aB.View, bB.View, sA.View, sDt.View, o1.View, st.View, T, KH, KD, VH, VD, sideBySide, forget, steps);
         await accelerator.SynchronizeAsync();
         foreach (var (name, got, want) in new[] { ("output", await o1.CopyToHostAsync<float>(0, expected.Length), expected), ("state", await st.CopyToHostAsync<float>(0, state.Length), state) })
         {
             int i = Enumerable.Range(0, want.Length).MaxBy(n => Math.Abs(got[n] - want[n]));
-            if (!(Math.Abs(got[i] - want[i]) <= tolerance)) throw new Exception($"GatedDeltaNet {T} x {VH} x {VD} x {KD} {name}[{i}] is {got[i]:G7}, the host gives {want[i]:G7}");
+            if (!(Math.Abs(got[i] - want[i]) <= tolerance)) throw new Exception($"GatedDeltaNet {T} x {VH} x {VD} x {KD}, forget {forget}, {steps} steps: {name}[{i}] is {got[i]:G7}, the host gives {want[i]:G7}");
         }
     });
 }

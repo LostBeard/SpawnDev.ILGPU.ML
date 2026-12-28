@@ -18,7 +18,7 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// Spec and the numpy reference: Plans/qwen4exp-arch-spec-2026-12-21.md, tools/qwen4exp-ref/qwen4exp_ref.py.
 /// Every kernel is stateless per row, so a 1-token decode step needs no cache.
 /// </summary>
-public sealed class HyperConnectionKernels
+public sealed class HyperConnectionKernels : IDisposable
 {
     private readonly Accelerator _accelerator;
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _expand;
@@ -58,6 +58,16 @@ public sealed class HyperConnectionKernels
         {
             _normGroup ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, float>(NormGroupImpl);
             _normGroup(new KernelConfig(rows * hc, NormGroup), x, gamma, xn, n, hc, eps);
+            return;
+        }
+        if (_accelerator.AcceleratorType == AcceleratorType.WebGL)      // a thread stores one value there: the factor of each stream first, then every value on its own
+        {
+            int streams = rows * hc;
+            if (_factorsOf == null || _factorsOf.Length < streams) { _factorsOf?.Dispose(); _factorsOf = _accelerator.Allocate1D<float>(streams); }
+            _factor ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, float>(FactorImpl);
+            _factor(streams, x, _factorsOf.View, n, eps);
+            _scale ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(ScaleImpl);
+            _scale(streams * n, x, gamma, _factorsOf.View, xn, n, hc);
             return;
         }
         _norm ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>,
@@ -105,6 +115,23 @@ public sealed class HyperConnectionKernels
         float inv = 1f / MathF.Sqrt(s2 / n + eps);
         for (int d = 0; d < n; d++) xn[b + d] = x[b + d] * inv * gamma[g + d];
     }
+
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, float>? _factor;
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _scale;
+    private MemoryBuffer1D<float, Stride1D.Dense>? _factorsOf;      // written anew by every call
+
+    private static void FactorImpl(Index1D stream, ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> factors, int n, float eps)
+    {
+        int b = stream * n; float s2 = 0f;
+        for (int d = 0; d < n; d++) { float v = x[b + d]; s2 = float.MultiplyAddEstimate(v, v, s2); }
+        factors[stream] = 1f / MathF.Sqrt(s2 / n + eps);
+    }
+
+    private static void ScaleImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> x, ArrayView1D<float, Stride1D.Dense> gamma, ArrayView1D<float, Stride1D.Dense> factors, ArrayView1D<float, Stride1D.Dense> xn, int n, int hc)
+        => xn[i] = x[i] * factors[i / n] * gamma[i / n % hc * n + i % n];
+
+    /// <summary>Frees the working memory of <see cref="NormScale"/>.</summary>
+    public void Dispose() { _factorsOf?.Dispose(); _factorsOf = null; }
 
     /// <summary>Split the down projection li [rows, lr + nInject] (already a MatMul output) and apply both gates:
     /// lo[rows, lr] = silu(li[:, :lr] * scale); w[rows, nInject] = 2 * sigmoid(li[:, lr:] * scale). scale = 1/hc.

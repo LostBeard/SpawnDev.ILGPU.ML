@@ -78,8 +78,10 @@ public abstract partial class MLTestBase
             if (before.StoredBytes != 0 || before.Stored || before.ToDownload != size || before.Problem != null) throw new Exception($"nothing is stored: {before}");
             var support = await hub.GetSupportAsync(repo, file);
             if (support is not { Kind: "llama", Standing: GgufStanding.Checked } || before.Support is not { Standing: GgufStanding.Checked }) throw new Exception($"a small llama: {support}, {string.Join("; ", support.Missing)}");
-            var bert = await hub.GetFitAsync(repo, "bert-bge-small/ggml-model-f16.gguf", accelerator);      // a kind that does not run here: said before 67 MB are downloaded
-            if (bert.Support is not { Kind: "bert", Runs: false } no || bert.Problem != no.Text || !no.Text.Contains("bert")) throw new Exception($"a kind that does not run: {bert.Support}, {bert.Problem}");
+            var phi = await hub.GetFitAsync(repo, "phi-2/ggml-model-q4_0.gguf", accelerator);      // a kind that does not run here: said before 1.6 GB are downloaded
+            if (phi.Support is not { Kind: "phi2", Runs: false } no || phi.Problem != no.Text || !no.Text.Contains("phi2")) throw new Exception($"a kind that does not run: {phi.Support}, {phi.Problem}");
+            var bert = await hub.GetSupportAsync(repo, "bert-bge-small/ggml-model-f16.gguf");               // one that runs, for vectors
+            if (bert is not { Kind: "bert", Standing: GgufStanding.Checked, Task: GgufTask.Embedding }) throw new Exception($"a model for vectors: {bert}, {string.Join("; ", bert.Missing)}");
             if ((await cache.ListCachedAsync()).Count != 0) throw new Exception("asking stored something");
             using (var stop = new CancellationTokenSource())
             {

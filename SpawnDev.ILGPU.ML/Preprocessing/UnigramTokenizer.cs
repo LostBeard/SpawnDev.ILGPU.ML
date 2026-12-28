@@ -11,8 +11,12 @@ namespace SpawnDev.ILGPU.ML.Preprocessing;
 /// consecutive unknowns fuse), and the post-processor appends the end-of-sequence token. Loaded from <c>tokenizer.json</c> or a SentencePiece model file; no byte fallback.
 /// (The greedy <see cref="SentencePieceTokenizer"/> is for the llama / gemma vocabularies and is not a Unigram implementation.)
 /// </summary>
-public sealed class UnigramTokenizer
+public sealed class UnigramTokenizer : ITokenizer
 {
+    // what a GGUF file says about its text (the other two sources have the rules of T5's own tokenizer: one space at most between words, one in front)
+    private CharsMap? _map;
+    private bool _mergeSpaces = true, _spaceInFront = true;
+    private int[]? _kinds, _bytes;          // the kind of each piece, and the pieces of the 256 single bytes when all of them are there
     private readonly string[] _pieces;
     private readonly float[] _scores;
     private readonly Dictionary<string, int> _ids;
@@ -38,6 +42,77 @@ public sealed class UnigramTokenizer
             if (i != unk && i >= 4) min = Math.Min(min, scores[i]);          // the lowest score of the real pieces (the special tokens carry 0)
         }
         _unkScore = min - 10f;
+    }
+
+    /// <summary>
+    /// The vocabulary of a GGUF file of the sort "t5" (XLM-RoBERTa's, as bge-m3 and its rerankers have it): pieces with their log-probabilities and kinds, the table of character replacements, and what happens to spaces.
+    /// </summary>
+    public static UnigramTokenizer FromGGUF(GGUF.GGUFModel model)
+    {
+        const string K = "tokenizer.ggml."; string[] pieces = model.GetMetadataStringArray(K + "tokens") ?? Array.Empty<string>(); var kinds = model.GetMetadataIntArray(K + "token_type"); var scores = model.GetMetadataFloatArray(K + "scores");
+        if (model.GetMetadataString(K + "model") != "t5" || pieces.Length == 0) throw new NotSupportedException($"{model.Name}: no vocabulary of the sort 't5'");
+        if (scores?.Length != pieces.Length || kinds?.Length != pieces.Length) throw new InvalidDataException($"GGUF: {pieces.Length} pieces with {scores?.Length ?? 0} scores and {kinds?.Length ?? 0} kinds");
+        int Id(string key, int other) => model.GetMetadataInt(K + key, other) is var id && id >= 0 && id < pieces.Length ? (int)id : throw new InvalidDataException($"GGUF: {K}{key} = {id} of {pieces.Length} pieces");
+        return new UnigramTokenizer(pieces, scores, kinds, Id("unknown_token_id", 2), Id("eos_token_id", 1))
+        {
+            _map = model.Metadata.TryGetValue(K + "precompiled_charsmap", out var table) && table is Array { Length: > 0 } a ? new CharsMap(a.Cast<object>().Select(v => (byte)Convert.ToInt32(v)).ToArray()) : null,
+            _mergeSpaces = model.Metadata.TryGetValue(K + "remove_extra_whitespaces", out var merge) && merge is true, _spaceInFront = model.Metadata.TryGetValue(K + "add_space_prefix", out var front) && front is true,
+        };
+    }
+
+    // Only ordinary, user-defined and unused pieces stand in a text; a control token's name in it is text. A user-defined piece costs nothing.
+    private UnigramTokenizer(string[] pieces, float[] scores, int[] kinds, int unk, int eos)
+    {
+        _pieces = pieces; _scores = (float[])scores.Clone(); _unk = unk; _eos = eos; _kinds = kinds; _ids = new Dictionary<string, int>(pieces.Length); float min = float.MaxValue; var bytes = new int[256]; int seen = 0;
+        for (int i = 0; i < pieces.Length; i++)
+        {
+            if (kinds[i] == SentencePieceTokenizer.TypeNormal) min = Math.Min(min, scores[i]); else if (kinds[i] == SentencePieceTokenizer.TypeUserDefined) _scores[i] = 0;
+            if (kinds[i] == SentencePieceTokenizer.TypeByte && pieces[i].Length == 6 && byte.TryParse(pieces[i].AsSpan(3, 2), System.Globalization.NumberStyles.AllowHexSpecifier, null, out byte b)) { bytes[b] = i; seen++; }
+            if (kinds[i] is not (SentencePieceTokenizer.TypeNormal or SentencePieceTokenizer.TypeUserDefined or SentencePieceTokenizer.TypeUnused)) continue;
+            _ids[pieces[i]] = i; _maxPieceChars = Math.Max(_maxPieceChars, pieces[i].Length);
+        }
+        _unkScore = min - 10f; if (seen == 256) _bytes = bytes;
+        _own = Enumerable.Range(0, pieces.Length).Where(i => kinds[i] == SentencePieceTokenizer.TypeUserDefined && pieces[i].Length > 0).Select(i => pieces[i]).OrderByDescending(p => p.Length).ToArray();
+    }
+    private readonly string[] _own = Array.Empty<string>();         // the user-defined pieces, the longest first: they pass the character table unchanged
+
+    // the text as the pieces are written: characters replaced, spaces as word marks
+    private string Marked(string text)
+    {
+        if (_map != null)
+        {
+            var o = new StringBuilder(); int plain = 0;
+            for (int i = 0; _own.Length > 0 && i < text.Length;)
+            {
+                string? own = null; foreach (string p in _own) if (string.CompareOrdinal(text, i, p, 0, p.Length) == 0) { own = p; break; }
+                if (own == null) { i++; continue; }
+                o.Append(_map.Apply(text[plain..i])).Append(own); plain = i += own.Length;
+            }
+            text = o.Append(_map.Apply(text[plain..])).ToString();
+        }
+        var marked = new StringBuilder(text.Length + 8); bool word = false, front = false;
+        foreach (char c in text)
+        {
+            if (c == ' ') { word = false; if (!_mergeSpaces) marked.Append('\u2581'); continue; }
+            if (!word && (_mergeSpaces || _spaceInFront && !front)) { marked.Append('\u2581'); front = true; }
+            word = true; marked.Append(c);
+        }
+        return marked.ToString();
+    }
+
+    /// <summary>The token ids of <paramref name="text"/>, without an end token.</summary>
+    int[] ITokenizer.Encode(string text) => Encode(text, false);
+
+    /// <summary>The text of <paramref name="tokenIds"/>: control tokens have none.</summary>
+    public string Decode(int[] tokenIds)
+    {
+        var b = new List<byte>();
+        foreach (int id in tokenIds)
+        {
+            if ((uint)id >= (uint)_pieces.Length || _kinds?[id] == SentencePieceTokenizer.TypeControl || _kinds == null && id == _eos) continue;
+            if (_kinds?[id] == SentencePieceTokenizer.TypeByte && _bytes != null) b.Add((byte)Array.IndexOf(_bytes, id)); else b.AddRange(Encoding.UTF8.GetBytes(_pieces[id].Replace('\u2581', ' ')));
+        }
+        string text = Encoding.UTF8.GetString(b.ToArray()); return text.StartsWith(' ') ? text[1..] : text;
     }
 
     /// <summary>
@@ -166,19 +241,23 @@ public sealed class UnigramTokenizer
     public int[] Encode(string text, bool addEos = true)
     {
         // WhitespaceSplit (tokenizer.json) / remove_extra_whitespaces (SentencePiece): leading and trailing spaces go, so an empty or all-space text has no pieces, only the end token
-        text = Spaces.Replace(text, " ").Trim(' ');
+        if (_kinds != null) text = Marked(text);
+        else
+        {
+            text = Spaces.Replace(text, " ").Trim(' ');
+            if (text.Length > 0) text = "▁" + text.Replace(' ', '▁');                                          // Metaspace, prepend_scheme always
+        }
         if (text.Length == 0) return addEos ? new[] { _eos } : Array.Empty<int>();
-        text = "▁" + text.Replace(' ', '▁');                                          // Metaspace, prepend_scheme always
         // Viterbi over the code points (a surrogate pair is one position)
         var runes = new List<int>(text.Length);                                      // char offset of every rune start
         for (int c = 0; c < text.Length; c++) { runes.Add(c); if (char.IsHighSurrogate(text[c]) && c + 1 < text.Length) c++; }
         int n = runes.Count;
         runes.Add(text.Length);
-        var best = new float[n + 1]; var from = new int[n + 1]; var pid = new int[n + 1];
-        Array.Fill(best, float.NegativeInfinity); best[0] = 0;
+        var best = new double[n + 1]; var from = new int[n + 1]; var pid = new int[n + 1];          // double, as sentencepiece's own library and Hugging Face's sum them: in a long text float sums would decide differently
+        Array.Fill(best, double.NegativeInfinity); best[0] = 0;
         for (int i = 0; i < n; i++)
         {
-            if (float.IsNegativeInfinity(best[i])) continue;
+            if (double.IsNegativeInfinity(best[i])) continue;
             bool single = false;
             for (int j = i + 1; j <= n; j++)
             {
@@ -186,17 +265,21 @@ public sealed class UnigramTokenizer
                 if (len > _maxPieceChars) break;
                 if (!_ids.TryGetValue(text.Substring(runes[i], len), out int id)) continue;
                 if (j == i + 1) single = true;
-                float s = best[i] + _scores[id];
+                double s = best[i] + _scores[id];
                 if (s > best[j]) { best[j] = s; from[j] = i; pid[j] = id; }
             }
             if (!single)
             {
-                float s = best[i] + _unkScore;                                       // no piece covers this character: the unknown token
+                double s = best[i] + _unkScore;                                       // no piece covers this character: the unknown token
                 if (s > best[i + 1]) { best[i + 1] = s; from[i + 1] = i; pid[i + 1] = _unk; }
             }
         }
         var rev = new List<int>();
-        for (int p = n; p > 0; p = from[p]) rev.Add(pid[p]);
+        for (int p = n; p > 0; p = from[p])
+        {
+            if (pid[p] != _unk || _bytes == null) { rev.Add(pid[p]); continue; }
+            foreach (byte b in Encoding.UTF8.GetBytes(text[runes[from[p]]..runes[p]]).Reverse()) rev.Add(_bytes[b]);
+        }
         rev.Reverse();
         var outIds = new List<int>(rev.Count + 1);
         foreach (int id in rev) { if (id == _unk && outIds.Count > 0 && outIds[^1] == _unk) continue; outIds.Add(id); }     // consecutive unknowns fuse
