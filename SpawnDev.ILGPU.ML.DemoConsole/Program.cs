@@ -239,6 +239,48 @@ if (args.Length >= 4 && args[0] == "GGUFANSWERS")
     return 0;
 }
 
+// What a context length costs a chat, and whether the start of a long text is still known: GGUFCONTEXT <model.gguf> <context tokens> [prompt=<tokens>: about so long a text] [short: a short chat instead, a warm-up and two measured answers] [nodrafts: without the model's MTP block] [cache=<MB>] [header: only what the file's header says]
+// The text is a log of numbered days with a random number in each; the questions ask for day 3 and for a day in the middle. Everything on the device: K/V store by its geometry, the generator's and the accelerator's own counts, the experts' pool, nvidia-smi's peak.
+if (args.Length >= 3 && args[0] == "GGUFCONTEXT")
+{
+    int context = int.Parse(args[2]), wanted = int.Parse(args.FirstOrDefault(a => a.StartsWith("prompt="))?[7..] ?? "0"); long? cache = args.FirstOrDefault(a => a.StartsWith("cache=")) is string mb ? long.Parse(mb[6..]) << 20 : null;
+    using (var head = SpawnDev.ILGPU.ML.GGUF.GGUFSplitStream.OpenFile(args[1]))
+    {
+        var m = await SpawnDev.ILGPU.ML.GGUF.GGUFParser.ParseHeaderAsync(head); var (h, d) = SpawnDev.ILGPU.ML.GGUF.GGUFGraphBuilder.GetKvCacheGeometry(m); long values = h.Zip(d, (x, y) => 2L * x * y).Sum();
+        Console.WriteLine($"# {m.Name} ({m.Architecture}): {h.Count(x => x > 0)} of {h.Length} blocks have a K/V store, {values:N0} values a token = {values * 2:N0} bytes in 16 bits; {context:N0} tokens {values * 2 * context / 1048576.0:N0} MB; the file says at most {m.GetMetadataInt($"{m.Architecture}.context_length", 0):N0} tokens");
+    }
+    if (args.Contains("header")) return 0;
+    using var ctx = MLContext.Create().ToContext(); using var acc = ctx.CreateCudaAccelerator(0); long Free() => acc.TryGetFreeMemory(out long f) ? f >> 20 : -1; int peak = 0;
+    using var smi = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("nvidia-smi", "--query-gpu=memory.used --format=csv,noheader,nounits -lms 200") { RedirectStandardOutput = true, UseShellExecute = false })!; smi.OutputDataReceived += (_, e) => { if (int.TryParse(e.Data?.Trim(), out var used)) peak = Math.Max(peak, used); }; smi.BeginOutputReadLine();
+    try
+    {
+        var clock = System.Diagnostics.Stopwatch.StartNew(); Console.WriteLine($"# {acc.Name}, {Free():N0} MB free before the load"); using var gen = await SpawnDev.ILGPU.ML.Pipelines.GgufGenerator.CreateAsync(acc, SpawnDev.ILGPU.ML.GGUF.GGUFSplitStream.OpenFile(args[1]), context, ownsStream: true, expertCacheBytes: cache, drafts: args.Contains("nodrafts") ? false : null); acc.Synchronize();
+        long misses = 0, ahead = 0, sent = 0; string Moved() { if (gen.Session?.Experts is not { } e) return ""; var t = $"experts uploaded: {e.Misses - misses:N0} when needed, {e.SentAhead - ahead:N0} ahead, {(e.UploadedBytes - sent) / 1e9:F1} GB"; (misses, ahead, sent) = (e.Misses, e.SentAhead, e.UploadedBytes); return t; }
+        string Drafts() => gen.LastDrafts is { } d ? $"drafts: {d.Right} of {d.Drafted} right in {d.Steps} steps" : "no drafts";
+        Console.WriteLine($"# loaded ({(gen.Session?.HasMtp == true ? "with" : "without")} the MTP block) for {context:N0} tokens in {clock.Elapsed.TotalSeconds:F1} s: the generator holds {gen.DeviceBytes >> 20:N0} MB, allocated {acc.AllocatedDeviceBytes >> 20:N0} MB, experts' pool {(gen.Session?.Experts?.DeviceBytes ?? 0) >> 20:N0} MB, {Free():N0} MB free, nvidia-smi's peak {peak:N0} MB"); peak = 0;
+        if (args.Contains("short"))
+            foreach (var (name, question) in new[] { ("warm-up", "Say hello in one sentence."), ("text", "Write a text about the sea, in about 250 words."), ("code", "Write a C# method that returns whether a string is a palindrome, ignoring case and everything that isn't a letter or digit. Then explain it in three sentences.") })
+            {
+                var (prompt, stops) = SpawnDev.ILGPU.ML.Preprocessing.ChatTemplates.BuildChatPrompt(gen.Gguf, gen.Tokenizer, new[] { ("user", question) }, false); double first = 0; int count = 0; Moved(); clock.Restart();
+                var a = await gen.GenerateAsync(prompt, new SpawnDev.ILGPU.ML.Preprocessing.GenerationConfig { MaxNewTokens = 400, Strategy = "greedy" }, stopTokenIds: stops, onDelta: _ => { if (count++ == 0) first = clock.Elapsed.TotalSeconds; return Task.CompletedTask; }); double all = clock.Elapsed.TotalSeconds;
+                Console.WriteLine($"{name}: {prompt.Length} tokens, first word after {first:F1} s, then {(all - first) * 1000 / Math.Max(1, a.GeneratedTokenIds.Length - 1):F1} ms a token over {a.GeneratedTokenIds.Length} = {(a.GeneratedTokenIds.Length - 1) / (all - first):F1} a second; {Drafts()}; {Moved()} | pool {(gen.Session?.Experts?.DeviceBytes ?? 0) >> 20:N0} MB, {Free():N0} MB free, nvidia-smi's peak {peak:N0} MB"); peak = 0;
+            }
+        if (wanted > 0)
+        {
+            var r = new Random(7); var lines = new List<string>(); string[] words = ["harbour", "lantern", "orchard", "ledger", "quarry", "meadow", "copper", "window", "bridge", "kettle", "garden", "market"]; var boats = new List<int>(); int have = 0;
+            while (have < wanted) { int day = lines.Count + 1; boats.Add(r.Next(100, 1000)); lines.Add($"Day {day}: the keeper wrote about the {words[r.Next(12)]} and the {words[r.Next(12)]}, and counted {boats[^1]} boats."); if (lines.Count % 50 == 0 || lines.Count == 1) have = gen.Tokenizer.Encode(string.Join("\n", lines)).Length; }
+            foreach (int day in args.Contains("once") ? new[] { 3 } : new[] { 3, boats.Count / 2 })
+            {
+                var (prompt, stops) = SpawnDev.ILGPU.ML.Preprocessing.ChatTemplates.BuildChatPrompt(gen.Gguf, gen.Tokenizer, new[] { ("user", "Here is a log book.\n\n" + string.Join("\n", lines) + $"\n\nHow many boats did the keeper count on day {day}? Answer in one sentence, then describe in about 80 words what such a keeper does all day.") }, false);
+                double first = 0; int count = 0; string reading = ""; Moved(); clock.Restart(); var a = await gen.GenerateAsync(prompt, new SpawnDev.ILGPU.ML.Preprocessing.GenerationConfig { MaxNewTokens = 200, Strategy = "greedy" }, stopTokenIds: stops, onDelta: _ => { if (count++ == 0) { first = clock.Elapsed.TotalSeconds; reading = Moved(); } return Task.CompletedTask; }); double all = clock.Elapsed.TotalSeconds;
+                Console.WriteLine($"day {day} of {boats.Count}: {prompt.Length:N0} tokens read in {first:F1} s ({prompt.Length / first:F0} a second), then {(all - first) * 1000 / Math.Max(1, a.GeneratedTokenIds.Length - 1):F0} ms a token over {a.GeneratedTokenIds.Length}; {(a.Text.Contains(boats[day - 1].ToString()) ? "RIGHT" : "WRONG")}, it is {boats[day - 1]}: {a.Text[..Math.Min(110, a.Text.Length)].ReplaceLineEndings(" ")} | {Drafts()}; reading: {reading}; writing: {Moved()} | pool {(gen.Session?.Experts?.DeviceBytes ?? 0) >> 20:N0} MB, {Free():N0} MB free, nvidia-smi's peak {peak:N0} MB"); peak = 0;
+            }
+        }
+        return 0;
+    }
+    finally { try { smi.Kill(); } catch { } }
+}
+
 // Device memory of the vision tower for a picture of a given size: GGUFVISIONMEM <mmproj.gguf> <width> <height> [CUDA|OPENCL] [times] [model=<model.gguf>: beside this language model and its experts]
 // peak: the most the accelerator had allocated during the run, over what was there before it; kept: what is still there after the picture was disposed
 if (args.Length >= 4 && args[0] == "GGUFVISIONMEM")
