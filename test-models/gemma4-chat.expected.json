@@ -4563,5 +4563,1063 @@
    "tools": null,
    "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nGo<turn|>\n<|turn>model\n<|tool_call>call:set{a:-1.5e+16,b:1.2345678901234568e+16,c:9.999999999999998e+16,d:1e+17,e:1e+100,f:1.5e-07,g:0.0001,h:123456789.125,i:-1e+16,j:9999999999999998.0}<tool_call|><|tool_response>response:set{value:<|\"|>ok<|\"|>}<tool_response|><|channel>thought\n"
   }
+ ],
+ "turns": [
+  {
+   "template": "12B",
+   "thinking": false,
+   "system": null,
+   "first": true,
+   "user": "Hi",
+   "media": [],
+   "text": "<bos><|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "template": "12B",
+   "thinking": true,
+   "system": null,
+   "first": true,
+   "user": "Hi",
+   "media": [],
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "12B",
+   "thinking": false,
+   "system": null,
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [],
+   "text": "<bos><|turn>user\nWhat is 2 + 2?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "template": "12B",
+   "thinking": true,
+   "system": null,
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [],
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nWhat is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "12B",
+   "thinking": false,
+   "system": null,
+   "first": false,
+   "user": "And now?",
+   "media": [],
+   "text": "<turn|>\n<|turn>user\nAnd now?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "template": "12B",
+   "thinking": true,
+   "system": null,
+   "first": false,
+   "user": "And now?",
+   "media": [],
+   "text": "<turn|>\n<|turn>user\nAnd now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "12B",
+   "thinking": false,
+   "system": null,
+   "first": true,
+   "user": "Hi",
+   "media": [
+    "<|image|>"
+   ],
+   "text": "<bos><|turn>user\n<|image|>Hi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "template": "12B",
+   "thinking": true,
+   "system": null,
+   "first": true,
+   "user": "Hi",
+   "media": [
+    "<|image|>"
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\n<|image|>Hi<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "12B",
+   "thinking": false,
+   "system": null,
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [
+    "<|image|>"
+   ],
+   "text": "<bos><|turn>user\n<|image|>What is 2 + 2?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "template": "12B",
+   "thinking": true,
+   "system": null,
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [
+    "<|image|>"
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\n<|image|>What is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "12B",
+   "thinking": false,
+   "system": null,
+   "first": false,
+   "user": "And now?",
+   "media": [
+    "<|image|>"
+   ],
+   "text": "<turn|>\n<|turn>user\n<|image|>And now?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "template": "12B",
+   "thinking": true,
+   "system": null,
+   "first": false,
+   "user": "And now?",
+   "media": [
+    "<|image|>"
+   ],
+   "text": "<turn|>\n<|turn>user\n<|image|>And now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "12B",
+   "thinking": false,
+   "system": null,
+   "first": true,
+   "user": "Hi",
+   "media": [
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>user\n<|audio|>Hi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "template": "12B",
+   "thinking": true,
+   "system": null,
+   "first": true,
+   "user": "Hi",
+   "media": [
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\n<|audio|>Hi<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "12B",
+   "thinking": false,
+   "system": null,
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>user\n<|audio|>What is 2 + 2?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "template": "12B",
+   "thinking": true,
+   "system": null,
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\n<|audio|>What is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "12B",
+   "thinking": false,
+   "system": null,
+   "first": false,
+   "user": "And now?",
+   "media": [
+    "<|audio|>"
+   ],
+   "text": "<turn|>\n<|turn>user\n<|audio|>And now?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "template": "12B",
+   "thinking": true,
+   "system": null,
+   "first": false,
+   "user": "And now?",
+   "media": [
+    "<|audio|>"
+   ],
+   "text": "<turn|>\n<|turn>user\n<|audio|>And now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "12B",
+   "thinking": false,
+   "system": null,
+   "first": true,
+   "user": "Hi",
+   "media": [
+    "<|image|>",
+    "<|image|>",
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>user\n<|image|><|image|><|audio|>Hi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "template": "12B",
+   "thinking": true,
+   "system": null,
+   "first": true,
+   "user": "Hi",
+   "media": [
+    "<|image|>",
+    "<|image|>",
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\n<|image|><|image|><|audio|>Hi<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "12B",
+   "thinking": false,
+   "system": null,
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [
+    "<|image|>",
+    "<|image|>",
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>user\n<|image|><|image|><|audio|>What is 2 + 2?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "template": "12B",
+   "thinking": true,
+   "system": null,
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [
+    "<|image|>",
+    "<|image|>",
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\n<|image|><|image|><|audio|>What is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "12B",
+   "thinking": false,
+   "system": null,
+   "first": false,
+   "user": "And now?",
+   "media": [
+    "<|image|>",
+    "<|image|>",
+    "<|audio|>"
+   ],
+   "text": "<turn|>\n<|turn>user\n<|image|><|image|><|audio|>And now?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "template": "12B",
+   "thinking": true,
+   "system": null,
+   "first": false,
+   "user": "And now?",
+   "media": [
+    "<|image|>",
+    "<|image|>",
+    "<|audio|>"
+   ],
+   "text": "<turn|>\n<|turn>user\n<|image|><|image|><|audio|>And now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "12B",
+   "thinking": false,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "Hi",
+   "media": [],
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "template": "12B",
+   "thinking": true,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "Hi",
+   "media": [],
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "12B",
+   "thinking": false,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [],
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\nWhat is 2 + 2?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "template": "12B",
+   "thinking": true,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [],
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nWhat is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "12B",
+   "thinking": false,
+   "system": "  Be brief.\n",
+   "first": false,
+   "user": "And now?",
+   "media": [],
+   "text": "<turn|>\n<|turn>user\nAnd now?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "template": "12B",
+   "thinking": true,
+   "system": "  Be brief.\n",
+   "first": false,
+   "user": "And now?",
+   "media": [],
+   "text": "<turn|>\n<|turn>user\nAnd now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "12B",
+   "thinking": false,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "Hi",
+   "media": [
+    "<|image|>"
+   ],
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\n<|image|>Hi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "template": "12B",
+   "thinking": true,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "Hi",
+   "media": [
+    "<|image|>"
+   ],
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\n<|image|>Hi<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "12B",
+   "thinking": false,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [
+    "<|image|>"
+   ],
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\n<|image|>What is 2 + 2?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "template": "12B",
+   "thinking": true,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [
+    "<|image|>"
+   ],
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\n<|image|>What is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "12B",
+   "thinking": false,
+   "system": "  Be brief.\n",
+   "first": false,
+   "user": "And now?",
+   "media": [
+    "<|image|>"
+   ],
+   "text": "<turn|>\n<|turn>user\n<|image|>And now?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "template": "12B",
+   "thinking": true,
+   "system": "  Be brief.\n",
+   "first": false,
+   "user": "And now?",
+   "media": [
+    "<|image|>"
+   ],
+   "text": "<turn|>\n<|turn>user\n<|image|>And now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "12B",
+   "thinking": false,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "Hi",
+   "media": [
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\n<|audio|>Hi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "template": "12B",
+   "thinking": true,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "Hi",
+   "media": [
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\n<|audio|>Hi<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "12B",
+   "thinking": false,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\n<|audio|>What is 2 + 2?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "template": "12B",
+   "thinking": true,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\n<|audio|>What is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "12B",
+   "thinking": false,
+   "system": "  Be brief.\n",
+   "first": false,
+   "user": "And now?",
+   "media": [
+    "<|audio|>"
+   ],
+   "text": "<turn|>\n<|turn>user\n<|audio|>And now?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "template": "12B",
+   "thinking": true,
+   "system": "  Be brief.\n",
+   "first": false,
+   "user": "And now?",
+   "media": [
+    "<|audio|>"
+   ],
+   "text": "<turn|>\n<|turn>user\n<|audio|>And now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "12B",
+   "thinking": false,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "Hi",
+   "media": [
+    "<|image|>",
+    "<|image|>",
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\n<|image|><|image|><|audio|>Hi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "template": "12B",
+   "thinking": true,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "Hi",
+   "media": [
+    "<|image|>",
+    "<|image|>",
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\n<|image|><|image|><|audio|>Hi<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "12B",
+   "thinking": false,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [
+    "<|image|>",
+    "<|image|>",
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\n<|image|><|image|><|audio|>What is 2 + 2?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "template": "12B",
+   "thinking": true,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [
+    "<|image|>",
+    "<|image|>",
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\n<|image|><|image|><|audio|>What is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "12B",
+   "thinking": false,
+   "system": "  Be brief.\n",
+   "first": false,
+   "user": "And now?",
+   "media": [
+    "<|image|>",
+    "<|image|>",
+    "<|audio|>"
+   ],
+   "text": "<turn|>\n<|turn>user\n<|image|><|image|><|audio|>And now?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "template": "12B",
+   "thinking": true,
+   "system": "  Be brief.\n",
+   "first": false,
+   "user": "And now?",
+   "media": [
+    "<|image|>",
+    "<|image|>",
+    "<|audio|>"
+   ],
+   "text": "<turn|>\n<|turn>user\n<|image|><|image|><|audio|>And now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": false,
+   "system": null,
+   "first": true,
+   "user": "Hi",
+   "media": [],
+   "text": "<bos><|turn>user\nHi<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": true,
+   "system": null,
+   "first": true,
+   "user": "Hi",
+   "media": [],
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": false,
+   "system": null,
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [],
+   "text": "<bos><|turn>user\nWhat is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": true,
+   "system": null,
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [],
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nWhat is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": false,
+   "system": null,
+   "first": false,
+   "user": "And now?",
+   "media": [],
+   "text": "<turn|>\n<|turn>user\nAnd now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": true,
+   "system": null,
+   "first": false,
+   "user": "And now?",
+   "media": [],
+   "text": "<turn|>\n<|turn>user\nAnd now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": false,
+   "system": null,
+   "first": true,
+   "user": "Hi",
+   "media": [
+    "<|image|>"
+   ],
+   "text": "<bos><|turn>user\n<|image|>Hi<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": true,
+   "system": null,
+   "first": true,
+   "user": "Hi",
+   "media": [
+    "<|image|>"
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\n<|image|>Hi<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": false,
+   "system": null,
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [
+    "<|image|>"
+   ],
+   "text": "<bos><|turn>user\n<|image|>What is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": true,
+   "system": null,
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [
+    "<|image|>"
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\n<|image|>What is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": false,
+   "system": null,
+   "first": false,
+   "user": "And now?",
+   "media": [
+    "<|image|>"
+   ],
+   "text": "<turn|>\n<|turn>user\n<|image|>And now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": true,
+   "system": null,
+   "first": false,
+   "user": "And now?",
+   "media": [
+    "<|image|>"
+   ],
+   "text": "<turn|>\n<|turn>user\n<|image|>And now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": false,
+   "system": null,
+   "first": true,
+   "user": "Hi",
+   "media": [
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>user\n<|audio|>Hi<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": true,
+   "system": null,
+   "first": true,
+   "user": "Hi",
+   "media": [
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\n<|audio|>Hi<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": false,
+   "system": null,
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>user\n<|audio|>What is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": true,
+   "system": null,
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\n<|audio|>What is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": false,
+   "system": null,
+   "first": false,
+   "user": "And now?",
+   "media": [
+    "<|audio|>"
+   ],
+   "text": "<turn|>\n<|turn>user\n<|audio|>And now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": true,
+   "system": null,
+   "first": false,
+   "user": "And now?",
+   "media": [
+    "<|audio|>"
+   ],
+   "text": "<turn|>\n<|turn>user\n<|audio|>And now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": false,
+   "system": null,
+   "first": true,
+   "user": "Hi",
+   "media": [
+    "<|image|>",
+    "<|image|>",
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>user\n<|image|><|image|><|audio|>Hi<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": true,
+   "system": null,
+   "first": true,
+   "user": "Hi",
+   "media": [
+    "<|image|>",
+    "<|image|>",
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\n<|image|><|image|><|audio|>Hi<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": false,
+   "system": null,
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [
+    "<|image|>",
+    "<|image|>",
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>user\n<|image|><|image|><|audio|>What is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": true,
+   "system": null,
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [
+    "<|image|>",
+    "<|image|>",
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\n<|image|><|image|><|audio|>What is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": false,
+   "system": null,
+   "first": false,
+   "user": "And now?",
+   "media": [
+    "<|image|>",
+    "<|image|>",
+    "<|audio|>"
+   ],
+   "text": "<turn|>\n<|turn>user\n<|image|><|image|><|audio|>And now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": true,
+   "system": null,
+   "first": false,
+   "user": "And now?",
+   "media": [
+    "<|image|>",
+    "<|image|>",
+    "<|audio|>"
+   ],
+   "text": "<turn|>\n<|turn>user\n<|image|><|image|><|audio|>And now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": false,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "Hi",
+   "media": [],
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": true,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "Hi",
+   "media": [],
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": false,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [],
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\nWhat is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": true,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [],
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nWhat is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": false,
+   "system": "  Be brief.\n",
+   "first": false,
+   "user": "And now?",
+   "media": [],
+   "text": "<turn|>\n<|turn>user\nAnd now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": true,
+   "system": "  Be brief.\n",
+   "first": false,
+   "user": "And now?",
+   "media": [],
+   "text": "<turn|>\n<|turn>user\nAnd now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": false,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "Hi",
+   "media": [
+    "<|image|>"
+   ],
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\n<|image|>Hi<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": true,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "Hi",
+   "media": [
+    "<|image|>"
+   ],
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\n<|image|>Hi<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": false,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [
+    "<|image|>"
+   ],
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\n<|image|>What is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": true,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [
+    "<|image|>"
+   ],
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\n<|image|>What is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": false,
+   "system": "  Be brief.\n",
+   "first": false,
+   "user": "And now?",
+   "media": [
+    "<|image|>"
+   ],
+   "text": "<turn|>\n<|turn>user\n<|image|>And now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": true,
+   "system": "  Be brief.\n",
+   "first": false,
+   "user": "And now?",
+   "media": [
+    "<|image|>"
+   ],
+   "text": "<turn|>\n<|turn>user\n<|image|>And now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": false,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "Hi",
+   "media": [
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\n<|audio|>Hi<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": true,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "Hi",
+   "media": [
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\n<|audio|>Hi<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": false,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\n<|audio|>What is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": true,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\n<|audio|>What is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": false,
+   "system": "  Be brief.\n",
+   "first": false,
+   "user": "And now?",
+   "media": [
+    "<|audio|>"
+   ],
+   "text": "<turn|>\n<|turn>user\n<|audio|>And now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": true,
+   "system": "  Be brief.\n",
+   "first": false,
+   "user": "And now?",
+   "media": [
+    "<|audio|>"
+   ],
+   "text": "<turn|>\n<|turn>user\n<|audio|>And now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": false,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "Hi",
+   "media": [
+    "<|image|>",
+    "<|image|>",
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\n<|image|><|image|><|audio|>Hi<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": true,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "Hi",
+   "media": [
+    "<|image|>",
+    "<|image|>",
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\n<|image|><|image|><|audio|>Hi<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": false,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [
+    "<|image|>",
+    "<|image|>",
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\n<|image|><|image|><|audio|>What is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": true,
+   "system": "  Be brief.\n",
+   "first": true,
+   "user": "\n What is 2 + 2? \n",
+   "media": [
+    "<|image|>",
+    "<|image|>",
+    "<|audio|>"
+   ],
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\n<|image|><|image|><|audio|>What is 2 + 2?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": false,
+   "system": "  Be brief.\n",
+   "first": false,
+   "user": "And now?",
+   "media": [
+    "<|image|>",
+    "<|image|>",
+    "<|audio|>"
+   ],
+   "text": "<turn|>\n<|turn>user\n<|image|><|image|><|audio|>And now?<turn|>\n<|turn>model\n"
+  },
+  {
+   "template": "E2B",
+   "thinking": true,
+   "system": "  Be brief.\n",
+   "first": false,
+   "user": "And now?",
+   "media": [
+    "<|image|>",
+    "<|image|>",
+    "<|audio|>"
+   ],
+   "text": "<turn|>\n<|turn>user\n<|image|><|image|><|audio|>And now?<turn|>\n<|turn>model\n"
+  }
  ]
 }

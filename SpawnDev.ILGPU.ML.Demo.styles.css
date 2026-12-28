@@ -434,6 +434,10 @@ button.link:disabled[b-sjolhtlx8q] { color: #9aa6b4; cursor: default; }
 .needs dt[b-sjolhtlx8q] { color: #94a3b8; }
 .needs dd[b-sjolhtlx8q] { margin: 0; color: #e2e8f0; }
 .asking .problem[b-sjolhtlx8q] { color: #f3b04d; }
+.passes[b-sjolhtlx8q] { display: flex; gap: .4rem; margin-top: .45rem; }
+.passes button[b-sjolhtlx8q] { min-width: 2.75rem; min-height: 2.75rem; border: 1px solid #475569; border-radius: 8px; background: transparent; color: #e2e8f0; font: inherit; cursor: pointer; }
+.passes button.chosen[b-sjolhtlx8q] { border-color: #1768f0; background: #1768f0; color: #fff; }
+.passes button:disabled[b-sjolhtlx8q] { opacity: .6; cursor: default; }
 .choices[b-sjolhtlx8q] { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem 1.1rem; }
 .choices .remove[b-sjolhtlx8q] { margin-left: auto; }
 @media (max-width: 520px) { .needs[b-sjolhtlx8q] { grid-template-columns: 1fr; gap: .1rem; } .needs dd[b-sjolhtlx8q] { margin-bottom: .5rem; } .choices .remove[b-sjolhtlx8q] { margin-left: 0; } }
