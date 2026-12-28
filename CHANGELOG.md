@@ -2,6 +2,13 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## SpawnDev.ILGPU.ML.WebTorrent 1.0.13
+
+**Models over WebTorrent: SpawnDev.ILGPU.ML.WebTorrent 1.0.13 on SpawnDev.WebTorrent 4.2.30** (from 4.2.28)
+
+- Security, desktop apps: a peer could stop a WebRTC connection with one malformed packet. In a public swarm that can be any peer.
+- WebRTC transfers are many times faster over Wi-Fi, and a packet lost at the start of a connection no longer holds it up for seconds.
+
 ## 5.8.87
 
 **New**
