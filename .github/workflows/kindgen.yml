@@ -1,0 +1,26 @@
+name: Reference tokens of a GGUF model (temporary)
+on: { push: { branches: [tuvok/tfgen] } }
+permissions: { contents: read }
+jobs:
+  gen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - { name: ministral3-3b, repo: unsloth/Ministral-3-3B-Instruct-2512-GGUF, file: Ministral-3-3B-Instruct-2512-Q4_K_M.gguf, tower: mmproj-F16.gguf }
+    steps:
+    - uses: actions/checkout@v5
+    - run: |
+        mkdir -p /tmp/l /tmp/out; curl -sL https://github.com/ggml-org/llama.cpp/releases/download/b13714/llama-b13714-bin-ubuntu-x64.tar.gz | tar xz -C /tmp/l; S=$(find /tmp/l -name llama-server -type f | head -1); export LD_LIBRARY_PATH=$(dirname $S)
+        curl -sL --fail --retry 5 -o /tmp/m.gguf https://huggingface.co/${{ matrix.repo }}/resolve/main/${{ matrix.file }}; sha256sum /tmp/m.gguf
+        python tools/qwen4exp-ref/greedy_llama.py --gguf /tmp/m.gguf --server $S --out /tmp/out/greedy.json --n 64 --text README.md --text-tokens 1500 || { tail -n 30 /tmp/out/greedy.json.server.log | cut -c1-300; exit 1; }
+    - if: matrix.tower
+      run: |
+        S=$(find /tmp/l -name llama-server -type f | head -1); export LD_LIBRARY_PATH=$(dirname $S); pip -q install pillow numpy
+        curl -sL --fail --retry 5 -o /tmp/v.gguf https://huggingface.co/${{ matrix.repo }}/resolve/main/${{ matrix.tower }}; sha256sum /tmp/v.gguf
+        python tools/qwen4exp-ref/picture_llama.py --gguf /tmp/m.gguf --mmproj /tmp/v.gguf --server $S --out /tmp/out --canvas 960x672 || { tail -n 40 /tmp/out/server.log | cut -c1-300; exit 1; }
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with: { name: "${{ matrix.name }}", path: /tmp/out }
