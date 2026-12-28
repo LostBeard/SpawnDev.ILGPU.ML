@@ -62,11 +62,15 @@ public class HttpClientModelSource : ICachingModelSource
     /// <summary>
     /// After a completed download: the sha256 of the stored copy (a few seconds for a multi-GB file on a desktop, against minutes of download) is held against the ones that are published for the file, the mirror manifest's and
     /// Hugging Face's own, and recorded as the entry's content id (<see cref="IContentIdStore"/>). Bytes that are neither of the two are not the model: a damaged download would load, and give wrong results or none. The entry is then
-    /// removed and an <see cref="IOException"/> says so. Nothing is downloaded a second time unasked. Kept without a check: a file no sha256 is published for (small git files), and one whose hosts give no answer.
+    /// removed and an <see cref="IOException"/> says so. Nothing is downloaded a second time unasked. Kept without a check: a file no sha256 is published for (small git files), and one whose hosts give no answer. The latter stays marked
+    /// (<see cref="IUncomparedStore"/>), so the next open compares it, as it does when the app was ended in here.
     /// </summary>
-    private async Task CheckAndRecordAsync(string repoId, string filePath, string key, string url, CancellationToken ct)
+    /// <param name="hashed">The sha256 of the stored bytes when an earlier open has computed it already, else null</param>
+    private async Task CheckAndRecordAsync(string repoId, string filePath, string key, string url, string? hashed, CancellationToken ct)
     {
-        string sha;
+        BeforeCompare?.Invoke(key);
+        string sha = hashed ?? "";
+        if (hashed == null)
         await using (var s = await _store.OpenReadAsync(key, ct).ConfigureAwait(false))
         {
             if (s == null) return;
@@ -87,9 +91,26 @@ public class HttpClientModelSource : ICachingModelSource
                     "Downloading it again may help; if not, something between this computer and the host changes the file.");
             }
         }
+        // settled: it is the published file, or nobody publishes a sha256 for it. No answer is neither: then the hash is kept, and only compared at the next open.
+        bool settled = known || await ModelsHost.HuggingFaceAnsweredAsync(repoId, Revision).ConfigureAwait(false);
+        if (_store is IUncomparedStore marks) await marks.SetUncomparedAsync(key, settled ? null : sha, ct).ConfigureAwait(false);
         if (_store is not IContentIdStore ids) return;
         try { await ids.SetContentIdAsync(key, new ModelContentId(sha, mirrored is { } same && same.Sha256 == sha ? same.Commit : null), ct).ConfigureAwait(false); }
         catch (Exception ex) when (ex is not OperationCanceledException) { Console.WriteLine($"[HttpClientModelSource] {key}: no content id recorded ({ex.Message})"); }     // the model is fine all the same
+    }
+
+    /// <summary>Tests: called when a file is stored whole and before it is compared; what it throws ends the open there, as an app that is closed does.</summary>
+    internal static Action<string>? BeforeCompare;
+
+    /// <summary>
+    /// Does anybody say what a stored, never compared file must be, within the time an open may wait for it (<see cref="HttpModelDownloader.CompareLaterWaits"/>)? Asked before the file is hashed: without an answer the model opens as it
+    /// is, unread, and the next open asks again.
+    /// </summary>
+    private async Task<bool> AnswersAsync(string repoId, string filePath, string url, CancellationToken ct)
+    {
+        var mirror = ModelsHost.MirrorContentIdAsync(url); var both = Task.WhenAll(mirror, ModelsHost.HuggingFaceContentIdAsync(repoId, filePath, Revision));
+        if (await Task.WhenAny(both, Task.Delay(HttpModelDownloader.CompareLaterWaits, ct)).ConfigureAwait(false) != both) { ct.ThrowIfCancellationRequested(); return false; }
+        return await mirror.ConfigureAwait(false) != null || await ModelsHost.HuggingFaceAnsweredAsync(repoId, Revision).ConfigureAwait(false);
     }
 
     /// <summary>The address the bytes of a download came from: the models host's, or Hugging Face's after a fallback.</summary>
@@ -127,6 +148,9 @@ public class HttpClientModelSource : ICachingModelSource
             var state = await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false);
             if (state.Complete && (state.SourceRef == url || string.IsNullOrEmpty(state.SourceRef)))
             {
+                // stored whole, but the app was ended before it was compared, or nobody answered then
+                if (_store is IUncomparedStore marks && await marks.GetUncomparedAsync(key, cancellationToken).ConfigureAwait(false) is { } mark && await AnswersAsync(repoId, filePath, url, cancellationToken).ConfigureAwait(false))
+                    await CheckAndRecordAsync(repoId, filePath, key, url, mark.Length == 64 ? mark : null, cancellationToken).ConfigureAwait(false);
                 progress?.Report(new ModelDownloadProgress(state.BytesWritten, state.BytesWritten, false));
                 return await OpenOrThrowAsync(key, cancellationToken).ConfigureAwait(false);
             }
@@ -141,7 +165,7 @@ public class HttpClientModelSource : ICachingModelSource
                 first = false;
                 await DownloadAsync(url, key, from, s.ETag, progress, cancellationToken).ConfigureAwait(false);
             }, async () => (await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false)).BytesWritten, null, cancellationToken).ConfigureAwait(false);
-            await CheckAndRecordAsync(repoId, filePath, key, url, cancellationToken).ConfigureAwait(false);
+            await CheckAndRecordAsync(repoId, filePath, key, url, null, cancellationToken).ConfigureAwait(false);
             return await OpenOrThrowAsync(key, cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -278,6 +302,7 @@ public class HttpClientModelSource : ICachingModelSource
         }
 
         total = written;   // the bytes stored: a compressed Content-Length was only a hint
+        if (_store is IUncomparedStore uncompared) await uncompared.SetUncomparedAsync(key, IUncomparedStore.NotHashed, ct).ConfigureAwait(false);      // before it counts as complete
         await _store.SetStateAsync(key, url, total, written, true, etag, ct).ConfigureAwait(false);
         progress?.Report(new ModelDownloadProgress(written, total, resumed));
     }

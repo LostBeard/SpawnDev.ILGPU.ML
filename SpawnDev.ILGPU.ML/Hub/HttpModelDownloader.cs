@@ -175,7 +175,7 @@ public class HttpModelDownloader
             bool Hit(ModelStoreState s) => s.Complete && (SameSource(s.SourceRef, url) || string.IsNullOrEmpty(s.SourceRef));
             var state = await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false);
             // Stored whole, but its page was ended before the hash was compared, or the site did not answer then: that comes first now, as if it had just arrived, so under the same lock
-            async Task<string?> UncomparedAsync(ModelStoreState s) => CheckDownloads && Hit(s) && _store is IHashStateStore h ? await h.GetUncomparedAsync(key, cancellationToken).ConfigureAwait(false) : null;
+            async Task<string?> UncomparedAsync(ModelStoreState s) => CheckDownloads && Hit(s) && _store is IUncomparedStore h ? await h.GetUncomparedAsync(key, cancellationToken).ConfigureAwait(false) : null;
             string? uncompared = await UncomparedAsync(state).ConfigureAwait(false);
             // One tab at a time loads an entry (the gate above is this page's only). The others wait and show how far it is; then they find the model stored, or go on from where a tab that was closed has stopped.
             if ((!Hit(state) || uncompared != null) && _store is IExclusiveModelStore shared)
@@ -327,7 +327,7 @@ public class HttpModelDownloader
     private async Task KeepHashOfAsync(string key, (string? Sha256, string? WhyNot) hash, CancellationToken ct)
     {
         _hashed[key] = hash;
-        if (hash.Sha256 is { } sha && _store is IHashStateStore states) await states.SetUncomparedAsync(key, sha, ct).ConfigureAwait(false);
+        if (hash.Sha256 is { } sha && _store is IUncomparedStore marks) await marks.SetUncomparedAsync(key, sha, ct).ConfigureAwait(false);
     }
 
     /// <summary>Tests: changes a part before it is written, as a bad line or host would.</summary>
@@ -387,7 +387,7 @@ public class HttpModelDownloader
                 original is { } o ? $"{o.Sha256} (Hugging Face)" : null }.Where(x => x != null))}. Downloading it again may help; if not, something between this computer and the host changes the file.");
         }
 
-        async Task SettledAsync() { if (_store is IHashStateStore states) await states.SetUncomparedAsync(key, null, ct).ConfigureAwait(false); }
+        async Task SettledAsync() { if (_store is IUncomparedStore marks) await marks.SetUncomparedAsync(key, null, ct).ConfigureAwait(false); }
         bool NotChecked(string why) { LastNotChecked = why; Console.WriteLine($"[HttpModelDownloader] {key}: not checked against a published sha256: {why}"); return false; }
     }
 

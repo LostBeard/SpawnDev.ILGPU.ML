@@ -136,6 +136,7 @@ public abstract partial class MLTestBase
             // compared once, and not at every open; and with the check off nothing is asked
             c = await NewAsync(); await GetAsync(c, CheckedUrl, key); if (c.Downloader.LastCheckedSha256 != null) throw new Exception("a compared file is compared again");
             // the site does not answer: the model opens all the same, and stays "not compared" until it does
+            string checkedFileRepo = HttpModelDownloader.HuggingFaceFileOf(CheckedUrl)!.Value.Repo;
             await EndedAsync(damaged: true); var waits = HttpModelDownloader.CompareLaterWaits;
             try
             {
@@ -145,6 +146,15 @@ public abstract partial class MLTestBase
             }
             finally { HttpModelDownloader.CompareLaterWaits = waits; }
             c = await NewAsync(); await DamagedAsync(c, sha, "damaged, and compared when the site answers again");
+            // no answer right after the download: the file's own hash becomes its id, and it stays "not compared" all the same
+            string repo = checkedFileRepo; NobodyAnswers(repo);
+            try
+            {
+                c = await NewAsync(); await c.RemoveAsync(key); if (!(await GetAsync(c, CheckedUrl, key)).AsSpan().SequenceEqual(full)) throw new Exception("no answer after the download: other bytes");
+                if (c.Downloader.LastCheckedSha256 != null || await c.GetUncomparedAsync(key) != sha) throw new Exception($"no answer after the download: that it was not compared is forgotten ({await c.GetUncomparedAsync(key) ?? "nothing"})");
+            }
+            finally { ModelsHost.AskAgain(repo, "main"); }
+            c = await NewAsync(); await GetAsync(c, CheckedUrl, key); Checked(c, sha, "compared once somebody answered"); if (await c.GetUncomparedAsync(key) != null) throw new Exception("compared, and still marked");
             notes.Add("page ended before the comparison: compared at the next open, damaged removed, whole kept without loading it again; no answer: opened, and compared later");
 
             // no worker: nothing is proven, so even a damaged file stays

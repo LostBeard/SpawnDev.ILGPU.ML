@@ -17,7 +17,7 @@ namespace SpawnDev.ILGPU.ML.Hub;
 /// crossing IS the cost; on desktop a 16 MiB copy buffer is simply how file I/O works.
 /// </para>
 /// </remarks>
-public class FileModelStore : IResumableModelStore, IContentIdStore
+public class FileModelStore : IResumableModelStore, IContentIdStore, IUncomparedStore
 {
     private const string MetaSuffix = ".meta";
 
@@ -179,10 +179,23 @@ public class FileModelStore : IResumableModelStore, IContentIdStore
     /// <inheritdoc/>
     /// <remarks>Written to a temporary file and moved over the sidecar, so a reader sees the old record or the new one, never a half-written one;
     /// the temporary name ends in the sidecar suffix, so a listing never takes it for a model.</remarks>
-    public Task SetStateAsync(string key, string sourceRef, long totalBytes, long bytesWritten,
+    public async Task SetStateAsync(string key, string sourceRef, long totalBytes, long bytesWritten,
         bool complete, string? etag, CancellationToken cancellationToken = default)
-        // written WITHOUT a content id: the bytes may change from here on (IContentIdStore)
-        => WriteMetaAsync(key, new Meta(sourceRef ?? "", totalBytes, bytesWritten, complete, etag), cancellationToken);
+    {
+        // written WITHOUT a content id: the bytes may change from here on (IContentIdStore). The mark "not compared yet" stays when the entry becomes complete (IUncomparedStore).
+        var before = complete ? await ReadMetaAsync(key, cancellationToken).ConfigureAwait(false) : null;
+        await WriteMetaAsync(key, new Meta(sourceRef ?? "", totalBytes, bytesWritten, complete, etag, Uncompared: before is { Complete: false } m ? m.Uncompared : null), cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc/>
+    public async Task SetUncomparedAsync(string key, string? sha256, CancellationToken cancellationToken = default)
+    {
+        if (await ReadMetaAsync(key, cancellationToken).ConfigureAwait(false) is { } m && m.Uncompared != sha256) await WriteMetaAsync(key, m with { Uncompared = sha256 }, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc/>
+    public async Task<string?> GetUncomparedAsync(string key, CancellationToken cancellationToken = default)
+        => await ReadMetaAsync(key, cancellationToken).ConfigureAwait(false) is { Complete: true } m ? m.Uncompared : null;
 
     private async Task WriteMetaAsync(string key, Meta m, CancellationToken cancellationToken)
     {
@@ -195,6 +208,7 @@ public class FileModelStore : IResumableModelStore, IContentIdStore
             .Append("etag=").Append(m.ETag ?? "").Append('\n');
         if (m.Sha256 != null) sb.Append("sha256=").Append(m.Sha256).Append('\n');
         if (m.Commit != null) sb.Append("commit=").Append(m.Commit).Append('\n');
+        if (m.Uncompared != null) sb.Append("uncompared=").Append(m.Uncompared).Append('\n');
         var text = sb.ToString();
         var meta = MetaPathFor(key);
         var temp = PathFor(key) + "." + Guid.NewGuid().ToString("N") + ".tmp" + MetaSuffix;
@@ -269,7 +283,7 @@ public class FileModelStore : IResumableModelStore, IContentIdStore
         }
     }
 
-    private readonly record struct Meta(string Url, long Total, long Received, bool Complete, string? ETag, string? Sha256 = null, string? Commit = null);
+    private readonly record struct Meta(string Url, long Total, long Received, bool Complete, string? ETag, string? Sha256 = null, string? Commit = null, string? Uncompared = null);
 
     /// <inheritdoc/>
     public async Task<ModelContentId?> GetContentIdAsync(string key, CancellationToken cancellationToken = default)
@@ -342,7 +356,7 @@ public class FileModelStore : IResumableModelStore, IContentIdStore
         }, ct).ConfigureAwait(false);
         if (text == null) return null;
         {
-            string url = ""; long total = -1, received = 0; bool complete = false; string? etag = null, sha256 = null, commit = null;
+            string url = ""; long total = -1, received = 0; bool complete = false; string? etag = null, sha256 = null, commit = null, uncompared = null;
             foreach (var line in text.Split('\n'))
             {
                 var eq = line.IndexOf('=');
@@ -358,9 +372,10 @@ public class FileModelStore : IResumableModelStore, IContentIdStore
                     case "etag": etag = string.IsNullOrEmpty(value) ? null : value; break;
                     case "sha256": sha256 = string.IsNullOrEmpty(value) ? null : value; break;
                     case "commit": commit = string.IsNullOrEmpty(value) ? null : value; break;
+                    case "uncompared": uncompared = string.IsNullOrEmpty(value) ? null : value; break;
                 }
             }
-            return new Meta(url, total, received, complete, etag, sha256, commit);
+            return new Meta(url, total, received, complete, etag, sha256, commit, uncompared);
         }
     }
 }

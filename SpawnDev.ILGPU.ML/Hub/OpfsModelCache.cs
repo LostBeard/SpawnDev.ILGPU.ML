@@ -1126,7 +1126,7 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
         public long Used;   // unix ms of the last open (0 = never recorded); TrimAsync evicts the oldest first
         public string? Sha256, Commit;   // the content id of a COMPLETE entry (IContentIdStore); every new record from SetStateAsync / PutAsync leaves them out
         public List<(long Length, byte[] State)> Hashed = new();   // of an entry that is not complete (IHashStateStore)
-        public string? Uncompared;   // the finished hash, until it was held against the published one (IHashStateStore.SetUncomparedAsync)
+        public string? Uncompared;   // the finished hash, until it was held against the published one (IUncomparedStore)
     }
 
     /// <summary>The URL a complete entry was downloaded for (the requested one, recorded with it); null for an absent or incomplete entry or one stored without a URL.</summary>
@@ -1154,7 +1154,6 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
         if (meta == null) return;
         meta.Sha256 = id.Sha256.ToLowerInvariant();
         meta.Commit = id.Commit;
-        if (meta.Uncompared == meta.Sha256) meta.Uncompared = null;      // in one write: this id is a published one
         await WriteMetaAsync(key, meta).ConfigureAwait(false);
     }
 
