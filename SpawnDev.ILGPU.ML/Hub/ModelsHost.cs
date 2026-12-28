@@ -186,6 +186,14 @@ public static class ModelsHost
         return map != null && map.TryGetValue(filePath, out var sha) ? new ModelContentId(sha, commit) : null;
     }
 
+    /// <summary>Did Hugging Face's list for the repo arrive? Then a file without a sha256 in it has none; without the list nothing is known. Asks nothing that was not asked before.</summary>
+    internal static async Task<bool> HuggingFaceAnsweredAsync(string repoId, string revision)
+    {
+        Task<Dictionary<string, string>?>? task;
+        lock (HfTrees) HfTrees.TryGetValue(repoId + "@" + revision, out task);
+        return task != null && await task.ConfigureAwait(false) != null;
+    }
+
     private static async Task<Dictionary<string, string>?> LoadHfTreeAsync(string repoId, string revision)
     {
         try

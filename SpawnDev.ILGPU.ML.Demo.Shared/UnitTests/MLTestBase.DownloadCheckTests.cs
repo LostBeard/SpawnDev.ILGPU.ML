@@ -120,6 +120,33 @@ public abstract partial class MLTestBase
             c = await NewAsync(); HttpModelDownloader.CheckDownloads = false; if (await BreakOffAsync(c) != 0) throw new Exception("setup: states although it is off");
             HttpModelDownloader.CheckDownloads = true; c = await NewAsync(); await GetAsync(c, CheckedUrl, key); Checked(c, sha, "a partial download without states"); notes.Add("without states: hashed from the store");
 
+            // a page that is ended when the file is stored and not compared yet: the next one compares it before it is opened (Tuvok found the gap by reading, 2026-12-27)
+            async Task EndedAsync(bool damaged)
+            {
+                c = await NewAsync(); await c.RemoveAsync(key); HttpModelDownloader.DamagePart = damaged ? Damage : null; HttpModelDownloader.BeforeCompare = k => { if (k == key) throw new InvalidOperationException("the page is ended"); };
+                try { await using var s = await c.OpenOrDownloadAsync(CheckedUrl, key); throw new Exception("setup: the page was not ended"); } catch (Exception ex) when (ex.Message.Contains("the page is ended")) { }
+                HttpModelDownloader.BeforeCompare = null; HttpModelDownloader.DamagePart = null; c = await NewAsync();
+                if (!(await c.GetStateAsync(key)).Complete) throw new Exception("setup: the entry is not complete");
+                var kept = await c.GetUncomparedAsync(key); if (kept is not { Length: 64 } || (kept == sha) == damaged) throw new Exception($"the hash that was not compared is not kept: {kept ?? "none"}");
+            }
+            await EndedAsync(damaged: true); await DamagedAsync(c, sha, "damaged, and the page ended before the comparison");
+            await EndedAsync(damaged: false); if (!(await GetAsync(c, CheckedUrl, key)).AsSpan().SequenceEqual(full)) throw new Exception("compared later: other bytes");
+            Checked(c, sha, "compared at the next open"); if (c.Downloader.LastDownloadBytes != 0) throw new Exception("compared at the next open: it was loaded again");
+            if (await c.GetUncomparedAsync(key) != null || (await c.GetContentIdAsync(key))?.Sha256 != sha) throw new Exception("compared at the next open: that is not recorded");
+            // compared once, and not at every open; and with the check off nothing is asked
+            c = await NewAsync(); await GetAsync(c, CheckedUrl, key); if (c.Downloader.LastCheckedSha256 != null) throw new Exception("a compared file is compared again");
+            // the site does not answer: the model opens all the same, and stays "not compared" until it does
+            await EndedAsync(damaged: true); var waits = HttpModelDownloader.CompareLaterWaits;
+            try
+            {
+                HttpModelDownloader.CompareLaterWaits = TimeSpan.Zero; var checkedFile = HttpModelDownloader.HuggingFaceFileOf(CheckedUrl)!.Value; ModelsHost.AskAgain(checkedFile.Repo, checkedFile.Revision);
+                if ((await GetAsync(c, CheckedUrl, key)).AsSpan().SequenceEqual(full)) throw new Exception("setup: nothing was changed");
+                if (c.Downloader.LastNotChecked == null || await c.GetUncomparedAsync(key) == null) throw new Exception("no answer: that it was not compared is forgotten");
+            }
+            finally { HttpModelDownloader.CompareLaterWaits = waits; }
+            c = await NewAsync(); await DamagedAsync(c, sha, "damaged, and compared when the site answers again");
+            notes.Add("page ended before the comparison: compared at the next open, damaged removed, whole kept without loading it again; no answer: opened, and compared later");
+
             // no worker: nothing is proven, so even a damaged file stays
             c = await NewAsync(); await c.RemoveAsync(key); using (var worker = js.Get<Function>("Worker"))
                 try
@@ -138,7 +165,7 @@ public abstract partial class MLTestBase
         }
         finally
         {
-            HttpModelDownloader.InjectFetchFailure = null; HttpModelDownloader.DamagePart = null; HttpModelDownloader.CheckDownloads = checkWas; ModelDownloadRetry.Delay = delayWas; ModelDownloadRetry.MaxAttemptsWithoutProgress = maxWas;
+            HttpModelDownloader.InjectFetchFailure = null; HttpModelDownloader.DamagePart = null; HttpModelDownloader.BeforeCompare = null; HttpModelDownloader.CheckDownloads = checkWas; ModelDownloadRetry.Delay = delayWas; ModelDownloadRetry.MaxAttemptsWithoutProgress = maxWas;
             if (cache != null) { try { await cache.RemoveAsync(key); } catch { /* the next run removes it */ } cache.Dispose(); }
         }
         var line = string.Join("; ", notes); Console.WriteLine("[DownloadCheck] " + line); return line;

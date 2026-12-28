@@ -534,7 +534,8 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
         string? etag, CancellationToken cancellationToken = default)
     {
         // IHashStateStore: the states belong to the bytes that stay
-        var hashed = complete || bytesWritten <= 0 ? null : (await ReadMetaAsync(key).ConfigureAwait(false))?.Hashed;
+        var before = complete || bytesWritten > 0 ? await ReadMetaAsync(key).ConfigureAwait(false) : null;
+        var hashed = complete || bytesWritten <= 0 ? null : before?.Hashed;
         hashed?.RemoveAll(h => h.Length > bytesWritten);
         await WriteMetaAsync(key, new CacheEntryMeta
         {
@@ -545,7 +546,24 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
             ETag = etag,
             Used = complete ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() : 0,   // a finished download counts as a use
             Hashed = hashed ?? new(),
+            Uncompared = complete && before is { Complete: false } ? before.Uncompared : null,
         }).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc/>
+    public async Task SetUncomparedAsync(string key, string? sha256, CancellationToken cancellationToken = default)
+    {
+        var meta = await ReadMetaAsync(key).ConfigureAwait(false);
+        if (meta == null || meta.Uncompared == sha256) return;
+        meta.Uncompared = sha256;
+        await WriteMetaAsync(key, meta).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc/>
+    public async Task<string?> GetUncomparedAsync(string key, CancellationToken cancellationToken = default)
+    {
+        await EnsureInitializedAsync().ConfigureAwait(false);
+        return _cacheDir == null ? null : await ReadMetaAsync(key).ConfigureAwait(false) is { Complete: true } meta ? meta.Uncompared : null;
     }
 
     /// <inheritdoc/>
@@ -1108,6 +1126,7 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
         public long Used;   // unix ms of the last open (0 = never recorded); TrimAsync evicts the oldest first
         public string? Sha256, Commit;   // the content id of a COMPLETE entry (IContentIdStore); every new record from SetStateAsync / PutAsync leaves them out
         public List<(long Length, byte[] State)> Hashed = new();   // of an entry that is not complete (IHashStateStore)
+        public string? Uncompared;   // the finished hash, until it was held against the published one (IHashStateStore.SetUncomparedAsync)
     }
 
     /// <summary>The URL a complete entry was downloaded for (the requested one, recorded with it); null for an absent or incomplete entry or one stored without a URL.</summary>
@@ -1135,6 +1154,7 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
         if (meta == null) return;
         meta.Sha256 = id.Sha256.ToLowerInvariant();
         meta.Commit = id.Commit;
+        if (meta.Uncompared == meta.Sha256) meta.Uncompared = null;      // in one write: this id is a published one
         await WriteMetaAsync(key, meta).ConfigureAwait(false);
     }
 
@@ -1183,6 +1203,7 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
                     case "used": meta.Used = long.TryParse(value, out var u) ? u : 0; break;
                     case "sha256": meta.Sha256 = NullIfEmpty(value); break;
                     case "commit": meta.Commit = NullIfEmpty(value); break;
+                    case "uncompared": meta.Uncompared = NullIfEmpty(value); break;
                     case "hashed": try { var state = Convert.FromBase64String(value); meta.Hashed.Add((Sha256Worker.LengthOf(state), state)); } catch (Exception e) when (e is FormatException or ArgumentException) { } break;
                 }
             }
@@ -1202,6 +1223,7 @@ public class OpfsModelCache : IResumableModelStore, IExclusiveModelStore, IConte
             .Append("used=").Append(meta.Used).Append('\n');
         if (meta.Sha256 != null) sb.Append("sha256=").Append(meta.Sha256).Append('\n');
         if (meta.Commit != null) sb.Append("commit=").Append(meta.Commit).Append('\n');
+        if (meta.Uncompared != null) sb.Append("uncompared=").Append(meta.Uncompared).Append('\n');
         foreach (var (_, state) in meta.Hashed) sb.Append("hashed=").Append(Convert.ToBase64String(state)).Append('\n');
         var text = sb.ToString();
 

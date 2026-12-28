@@ -132,6 +132,15 @@ public interface IHashStateStore
     /// <summary>Up to <paramref name="count"/> bytes at <paramref name="offset"/> of what is durable of an entry, complete or not; fewer at the end of a part file, none behind the end. The bytes stay in Javascript, in a buffer of
     /// their own.</summary>
     Task<SpawnDev.SpawnJS.JSObjects.Uint8Array> ReadStoredAsync(string key, long offset, int count, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Records the finished hash of an entry's bytes as not compared yet with what is published, or with null that this is settled. Called BEFORE the entry becomes complete, which keeps it: a page that is ended between the last byte and
+    /// the answer of the site that publishes the hash then leaves an entry that says so, and the next open compares. Any other <see cref="IResumableModelStore.SetStateAsync"/> drops it.
+    /// </summary>
+    Task SetUncomparedAsync(string key, string? sha256, CancellationToken cancellationToken = default);
+
+    /// <summary>The hash of a complete entry that was never compared (<see cref="SetUncomparedAsync"/>), or null.</summary>
+    Task<string?> GetUncomparedAsync(string key, CancellationToken cancellationToken = default);
 }
 
 /// <summary>
