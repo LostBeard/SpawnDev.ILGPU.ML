@@ -68,11 +68,15 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
     /// <summary>The batch decoder, when <see cref="Engine"/> is <see cref="GgufEngine.BatchDecoder"/> (null otherwise): its decode timings, row reads and settings.</summary>
     public GgufBatchDecoder? BatchDecoder => _gen.BatchDecoder;
 
-    /// <summary>The device memory that holds a mixture of experts' experts when not all of them are there: what to go below (expertCacheBytes) after a device was lost. Null for other models, and when every expert is on the device.</summary>
-    public long? ExpertMemoryBytes => _gen.BatchDecoder == null ? _gen.Session.Experts?.DeviceBytes : null;
+    /// <inheritdoc cref="GgufGenerator.ExpertMemoryBytes"/>
+    public long? ExpertMemoryBytes => _gen.ExpertMemoryBytes;
 
-    /// <summary>How many experts a token wanted that were not on the device, since the model was loaded. Null for other models, and when every expert is on the device.</summary>
-    public long? ExpertMisses => _gen.BatchDecoder == null ? _gen.Session.Experts?.Misses : null;
+    /// <inheritdoc cref="GgufGenerator.ExpertMisses"/>
+    public long? ExpertMisses => _gen.ExpertMisses;
+
+    /// <inheritdoc cref="GgufGenerator.ExpertsStayInFile"/>
+    public bool ExpertsStayInFile => _gen.ExpertsStayInFile;
+
     /// <summary>How often the full expert pool was searched for the experts that leave, and the milliseconds that took (diagnostics, counted since the load like <see cref="ExpertMisses"/>); null without a pool.</summary>
     public (int Count, double Ms)? ExpertSearches => _gen.BatchDecoder == null ? _gen.Session.Experts?.Searches : null;
 
@@ -164,14 +168,14 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
     /// demand; the batch engine disposes it with itself).
     /// </summary>
     public static async Task<GgufTextGenerationPipeline> CreateFromStreamAsync(Accelerator accelerator, Stream seekableGguf,
-        int maxSeqLen = 4096, Action<string, int>? onProgress = null, CancellationToken ct = default, GgufEngine engine = GgufEngine.Auto, long? expertCacheBytes = null, Stream? mmproj = null, int? passes = null)
+        int maxSeqLen = 4096, Action<string, int>? onProgress = null, CancellationToken ct = default, GgufEngine engine = GgufEngine.Auto, long? expertCacheBytes = null, Stream? mmproj = null, int? passes = null, bool pictures = false)
     {
         if (!seekableGguf.CanSeek)
             throw new ArgumentException("CreateFromStreamAsync requires a seekable stream.", nameof(seekableGguf));
-        return new GgufTextGenerationPipeline(await GgufGenerator.CreateAsync(accelerator, seekableGguf, maxSeqLen, null, onProgress, engine, ownsStream: false, ct, expertCacheBytes: expertCacheBytes, mmproj: mmproj, passes: passes).ConfigureAwait(false));
+        return new GgufTextGenerationPipeline(await GgufGenerator.CreateAsync(accelerator, seekableGguf, maxSeqLen, null, onProgress, engine, ownsStream: false, ct, expertCacheBytes: expertCacheBytes, mmproj: mmproj, passes: passes, pictures: pictures).ConfigureAwait(false));
     }
 
-    /// <summary>The model's vision tower, when it was loaded with one (mmproj): <see cref="GgufVisionEncoder.EncodeAsync(TypedArray, int, int)"/> makes a picture for <see cref="GenerateAsync(IReadOnlyList{ValueTuple{string, string}}, GenerationConfig?, bool, Func{int, string, Task}?, CancellationToken, IReadOnlyList{IReadOnlyList{EncodedPicture}?}?)"/>. The caller disposes the pictures.</summary>
+    /// <summary>The model's vision tower, when it was loaded with one (mmproj) or got it later (<see cref="GgufGenerator.AddVisionAsync"/>): <see cref="GgufVisionEncoder.EncodeAsync(TypedArray, int, int)"/> makes a picture for <see cref="GenerateAsync(IReadOnlyList{ValueTuple{string, string}}, GenerationConfig?, bool, Func{int, string, Task}?, CancellationToken, IReadOnlyList{IReadOnlyList{EncodedPicture}?}?)"/>. The caller disposes the pictures.</summary>
     public GgufVisionEncoder? Vision => _gen.Vision;
 
     /// <summary>
@@ -179,7 +183,7 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
     /// 30 s to the first word and 10 s of recording behind it, once). It answers a small question with <paramref name="config"/>'s settings and throws the answer away. Call it when the model is loaded, while the user is still typing;
     /// cancel it when a message comes and wait for the task before generating (a recording that has begun runs to its end). The conversation is not affected.
     /// </summary>
-    /// <param name="system">The system text the conversations will begin with: it is read last, so that the first message only has itself to wait for. With tools, whose text a template writes into the system turn, generate one token from
+    /// <param name="system">The system text the conversations will begin with: it is read here, so that the first message only has itself to wait for. With tools, whose text a template writes into the system turn, generate one token from
     /// the whole prompt instead (<see cref="GgufGenerator.GenerateAsync"/>).</param>
     /// <param name="thinking">Whether the conversations will be generated with reasoning: Qwen4's first turn says so, and a system text read with the other setting is of no use.</param>
     /// <param name="popularExperts">False: a mixture of experts' pool keeps what the small question used, and is not filled with the experts that most texts use (for comparisons).</param>
@@ -187,16 +191,15 @@ public sealed class GgufTextGenerationPipeline : IDisposable, IDeviceSized
     {
         try { await GenerateAsync(new[] { ("user", "Tell me in three sentences what you can do.") }, (config ?? new GenerationConfig()).ForTokens(Math.Max(tokens, 10)), thinking: false, ct: ct).ConfigureAwait(false); }
         catch (OperationCanceledException) { }
-        // what is left of the pool is filled with experts that most texts use, until a message comes
-        if (popularExperts && !ct.IsCancellationRequested && _gen.BatchDecoder == null && _gen.Session.Experts is { } experts)
+        if (!string.IsNullOrEmpty(system) && !ct.IsCancellationRequested)
+            try { await GenerateAsync(new[] { ("system", system), ("user", "Hello") }, (config ?? new GenerationConfig()).ForTokens(1), thinking, ct: ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { }
+        // the pool is filled with experts that most texts use, on top of what was just used, until a message comes. Behind the system text, which would push them out again
+        if (popularExperts && !ct.IsCancellationRequested)
         {
-            long t = System.Diagnostics.Stopwatch.GetTimestamp(); int brought = await experts.BringPopularAsync(ct).ConfigureAwait(false);
+            long t = System.Diagnostics.Stopwatch.GetTimestamp(); int brought = await _gen.BringPopularExpertsAsync(ct).ConfigureAwait(false);
             if (brought > 0) Console.WriteLine($"[ExpertStore] {brought} popular experts brought in {System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalSeconds:F1} s{(ct.IsCancellationRequested ? ", stopped by a message" : "")}");
         }
-        // behind the filling, which forgets what was used: this text's experts are needed again
-        if (string.IsNullOrEmpty(system) || ct.IsCancellationRequested) return;
-        try { await GenerateAsync(new[] { ("system", system), ("user", "Hello") }, (config ?? new GenerationConfig()).ForTokens(1), thinking, ct: ct).ConfigureAwait(false); }
-        catch (OperationCanceledException) { }
     }
 
     /// <summary>

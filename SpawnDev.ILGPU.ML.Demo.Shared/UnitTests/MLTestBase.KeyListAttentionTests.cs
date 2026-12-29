@@ -13,21 +13,23 @@ public abstract partial class MLTestBase
     // Attention over a list of key blocks (Qwen4's sparse attention): FusedAttentionKernel.KeyList.cs.
 
     /// <summary>Runs <paramref name="body"/> on each kernel this device can take for these heads: the default one, without shuffles, a thread a query, and with
-    /// <paramref name="keys"/> the one that spreads the keys over many groups (at any length here).</summary>
-    private static async Task OnEachAttentionKernel(Func<string, Task> body, bool keys = false)
+    /// <paramref name="keys"/> the one that spreads the keys over many groups (at any length here). <paramref name="processor"/>: on Velocity its own kernel too, which sums in another order than the others.</summary>
+    private static async Task OnEachAttentionKernel(Func<string, Task> body, bool keys = false, bool processor = false)
     {
         int minSplitKeys = FusedAttentionKernel.SplitKeysMinKeys;
         bool splitKeys = FusedAttentionKernel.EnableSplitKeys; bool? prompts = FusedAttentionKernel.EnableSplitKeysPrompts;
-        bool reg = FusedAttentionKernel.EnableRegisterAttention, lanes = FusedAttentionKernel.EnableLaneSplitAttention;
+        bool reg = FusedAttentionKernel.EnableRegisterAttention, lanes = FusedAttentionKernel.EnableLaneSplitAttention, own = FusedAttentionKernel.EnableProcessorAttention;
         try
         {
+            if (processor) { FusedAttentionKernel.EnableProcessorAttention = true; FusedAttentionKernel.EnableSplitKeys = false; await body("processor"); }
+            FusedAttentionKernel.EnableProcessorAttention = false;
             FusedAttentionKernel.EnableSplitKeys = false;   // their sums run in another order: not the dense counterpart of the others
             if (keys) { FusedAttentionKernel.EnableSplitKeys = true; FusedAttentionKernel.EnableSplitKeysPrompts = true; FusedAttentionKernel.SplitKeysMinKeys = 1; await body("keys"); FusedAttentionKernel.EnableSplitKeys = false; }
             await body("default");
             FusedAttentionKernel.EnableRegisterAttention = false; await body("no shuffles");
             FusedAttentionKernel.EnableLaneSplitAttention = false; await body("a thread a query");
         }
-        finally { FusedAttentionKernel.EnableSplitKeys = splitKeys; FusedAttentionKernel.EnableSplitKeysPrompts = prompts; FusedAttentionKernel.SplitKeysMinKeys = minSplitKeys; FusedAttentionKernel.EnableRegisterAttention = reg; FusedAttentionKernel.EnableLaneSplitAttention = lanes; }
+        finally { FusedAttentionKernel.EnableProcessorAttention = own; FusedAttentionKernel.EnableSplitKeys = splitKeys; FusedAttentionKernel.EnableSplitKeysPrompts = prompts; FusedAttentionKernel.SplitKeysMinKeys = minSplitKeys; FusedAttentionKernel.EnableRegisterAttention = reg; FusedAttentionKernel.EnableLaneSplitAttention = lanes; }
     }
 
     /// <summary>One attention step over given lists against numpy (test-models/qsa-attention, float64): every tail length, fewer blocks than the budget, exactly the budget, more.

@@ -291,5 +291,6 @@ public sealed class Flux2Transformer : IDisposable, IDeviceSized
         foreach (var o in _owned) o.Dispose();
         _owned.Clear();
         _k.Dispose();
+        _u.Dispose();
     }
 }

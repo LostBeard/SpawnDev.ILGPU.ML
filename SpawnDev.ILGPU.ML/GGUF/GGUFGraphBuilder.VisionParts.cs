@@ -27,6 +27,8 @@ public static partial class GGUFGraphBuilder
         public float Epsilon;
         /// <summary>The GELU of the blocks: "none" the exact one, "tanh" its approximation.</summary>
         public string Gelu = "none";
+        /// <summary>The blocks have SiLU in place of a GELU.</summary>
+        public bool Silu;
         /// <summary>What the scores are multiplied by; null: 1 / sqrt(head).</summary>
         public float? Scale;
         /// <summary>The values are normed too, without weights.</summary>
@@ -73,6 +75,8 @@ public static partial class GGUFGraphBuilder
         {
             var t = NeedTensor(_model, name, shape); if (!_weights.ContainsKey(name)) ExtractWeight(_model, t, _weights); Graph.Initializers[name] = t.Shape; return name;
         }
+        /// <summary>The same in another shape: the values stay in their order.</summary>
+        public string HostAs(string name, params int[] shape) { ExtractWeight(_model, FindTensor(_model, name) ?? throw new InvalidDataException($"vision tower: {name} is missing."), _weights); Graph.Initializers[name] = shape; return name; }
         public string Constant(string name, int[] shape, params float[] values) { _weights[name] = values; Graph.Initializers[name] = shape; return name; }
         /// <summary>The size of a tensor along a dimension, in the file's order.</summary>
         public int Side(string name, int dimension) => (FindTensor(_model, name) ?? throw new InvalidDataException($"vision tower: {name} is missing.")) is var t && dimension < t.Dimensions.Length && t.Dimensions[dimension] is > 0 and <= 1 << 24 and long side
@@ -165,8 +169,8 @@ public static partial class GGUFGraphBuilder
             // the matrix that takes the width in is the first one, whichever of the two names it has (llama.cpp's early files have them the other way round)
             bool turned = !gate && Side($"{p}.ffn_up.weight", 0) != Width; string first = turned ? "ffn_down" : "ffn_up", second = turned ? "ffn_up" : "ffn_down";
             string up = Linear($"{p}.{first}", normed, $"{n}_u", Width, Inner);
-            if (gate) up = Node("Mul", $"{n}_gu", null, Node("Gelu", $"{n}_ga", Attrs("approximate", Gelu), Linear($"{p}.ffn_gate", normed, $"{n}_g", Width, Inner)), up);
-            else up = Node("Gelu", $"{n}_ga", Attrs("approximate", Gelu), up);
+            string Bent(string y) => Silu ? Node("Swish", $"{n}_ga", null, y) : Node("Gelu", $"{n}_ga", Attrs("approximate", Gelu), y);
+            up = gate ? Node("Mul", $"{n}_gu", null, Bent(Linear($"{p}.ffn_gate", normed, $"{n}_g", Width, Inner)), up) : Bent(up);
             return Node("Add", $"{n}_out", null, x, Behind(Linear($"{p}.{second}", up, $"{n}_d", Inner, Width), $"{p}.ls2", $"{p}.ffn_post_norm", $"{n}_f"));
         }
 
@@ -179,5 +183,10 @@ public static partial class GGUFGraphBuilder
 
         /// <summary>The rows of a square of merge x merge patches behind each other as one row.</summary>
         public string Squares(string x) => Reshape(x, "squares", 1, -1, (long)Merge * Merge * Width);
+        /// <summary>The same with the values in the other order: the first value of each patch, then the second ones.</summary>
+        public string SquaresByValue(string x)
+        {
+            x = Node("Transpose", "square_values", Attrs("perm", new long[] { 0, 1, 3, 2 }), Reshape(x, "square_rows", 1, -1, (long)Merge * Merge, Width)); return Squares(x);
+        }
     }
 }

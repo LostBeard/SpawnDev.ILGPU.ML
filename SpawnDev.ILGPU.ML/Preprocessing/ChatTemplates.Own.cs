@@ -28,7 +28,10 @@ public static partial class ChatTemplates
         var text = RenderOwn(model, tok, messages, thinking, toolsJson, now, pictures); var ids = EncodeOwn(model, tok, text);
         if (pictures?.Sum() is > 0 and int shown && (!tok.TryGetId(GGUF.GGUFGraphBuilder.PictureToken(model), out int picture) || ids.Count(i => i == picture) != shown)) throw new NotSupportedException($"{model.Name}: its chat template does not write the pictures");
         if (AddsBos(model) && tok.BosId >= 0 && (ids.Count == 0 || ids[0] != tok.BosId)) ids.Insert(0, tok.BosId);
-        return (ids.ToArray(), EndsOfAnswer(model, tok));
+        var ends = EndsOfAnswer(model, tok);
+        // an answer that was opened as a text is that one text: Inkling 2 may go on with a second message, and that one with its thoughts
+        if (text.Value.EndsWith(OpenedAsText, StringComparison.Ordinal)) ends = ends.Concat(new[] { "<|end_message|>", "<|message_model|>" }.Select(e => tok.TryGetId(e, out int id) ? id : -1).Where(id => id >= 0)).Distinct().ToArray();
+        return (ids.ToArray(), ends);
     }
 
     /// <summary>
@@ -92,9 +95,14 @@ public static partial class ChatTemplates
             }
             string Token(int id) => id >= 0 && id < tok.VocabSize ? tok.PieceOf(id) : "";
             var given = new Dictionary<string, object?> { ["messages"] = all, ["add_generation_prompt"] = true, ["enable_thinking"] = thinking, ["bos_token"] = new JinjaText(Token(tok.BosId)), ["eos_token"] = new JinjaText(Token(tok.EosId)), ["tools"] = tools, ["documents"] = null };
-            return template.Render(given, now);
+            // Inkling 2 and Mistral's newer models have no enable_thinking but levels of effort, "none" among them; where the template does not name that level (gpt-oss) it stays with its own
+            if (!thinking && source.Contains("reasoning_effort", StringComparison.Ordinal) && (source.Contains("\"none\"", StringComparison.Ordinal) || source.Contains("'none'", StringComparison.Ordinal))) given["reasoning_effort"] = new JinjaText("none");
+            var prompt = template.Render(given, now);
+            // Inkling 2 opens its answer itself and thinks even at "none" (12-28): its answer is opened the way its template writes one without thoughts. Not with tools: a call opens in another way, and that stays the model's choice
+            return !thinking && toolsJson == null && source.Contains("<|content_thinking|>", StringComparison.Ordinal) && source.Contains("<|content_text|>", StringComparison.Ordinal) && prompt.Value.EndsWith("<|end_message|>", StringComparison.Ordinal) ? prompt.With(OpenedAsText) : prompt;
         }
     }
+    private const string OpenedAsText = "<|message_model|><|content_text|>";
     private static readonly (bool Parts, bool Empty, bool AsText, bool Joined)[] Ways =
     {
         (false, false, false, false), (true, false, false, false), (false, false, true, false), (true, false, true, false), (false, true, false, false), (true, true, false, false), (false, true, true, false), (true, true, true, false),

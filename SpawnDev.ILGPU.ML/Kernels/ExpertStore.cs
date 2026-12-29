@@ -75,6 +75,8 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     /// <summary>Experts found on the device / uploaded since <see cref="Open"/>, and the bytes uploaded.</summary>
     public long Hits => _policy?.Hits ?? 0;
     public long Misses => _policy?.Misses ?? 0;
+    /// <summary><see cref="Misses"/> by block, a copy.</summary>
+    public long[] MissesByBlock() => (long[]?)_policy?.MissesOf.Clone() ?? new long[Blocks];
     /// <summary>How often a full pool was searched for the experts that leave, and the milliseconds that took.</summary>
     public (int Count, double Ms) Searches => _policy is { } p ? (p.Searches, p.SearchMs) : default;
     public long UploadedBytes { get; private set; }
@@ -119,8 +121,11 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     internal static long ReserveBytes(Accelerator accelerator, ModelGraph graph, GGUFModel model, int contextTokens, KVCachePrecision kv, out long kvBytes)
     {
         long work = WorkBytes(graph, model, contextTokens, kv, out kvBytes, out long prompt), there = accelerator.AcceleratorType == AcceleratorType.WebGPU ? accelerator.DeviceMemoryBudgetBytes ?? WholeBytes(graph, model) : 0;
-        return there > 0 ? Math.Min(there / 16, 1L << 30) + work - (DeviceRoom.InWebKit ? 0 : prompt) : Math.Min(accelerator.MemorySize / 16, 1L << 30) + work;
+        return there > 0 ? Math.Min(there / 16, 1L << 30) + work - (DeviceRoom.InWebKit ? 0 : prompt) : Spare(accelerator) + work;
     }
+
+    /// <summary>What a pool leaves free beside what the model takes, where the device reports its free memory.</summary>
+    internal static long Spare(Accelerator accelerator) => Math.Min(accelerator.MemorySize / 16, 1L << 30);
 
     /// <summary><see cref="ReserveBytes"/> without the rest: what the model itself takes beside its weights. Known from its header alone (<see cref="ModelNeeds"/>). <paramref name="promptBytes"/>: the part of it that only a prompt uses.</summary>
     internal static long WorkBytes(ModelGraph graph, GGUFModel model, int contextTokens, KVCachePrecision kv, out long kvBytes, out long promptBytes)
@@ -165,8 +170,14 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
     internal static long WholeBytes(ModelGraph graph, GGUFModel model)
     {
         var tensors = model.Tensors.ToDictionary(t => t.Name);
-        return graph.Initializers.Keys.Sum(n => tensors.TryGetValue(n, out var t) ? GGMLTypes.TypeSize(t.Type, model.GetTensorElementCount(t)) : 0);
+        return graph.Initializers.Keys.Sum(n => tensors.TryGetValue(n, out var t) ? DeviceSize(model, t) : 0);
     }
+
+    // experts in 16-bit float are held as fp32: only matrices of two dimensions have kernels for 16 bits
+    private static long DeviceSize(GGUFModel model, GGUFTensorInfo t) => GGMLTypes.TypeSize(t.Type is GGMLType.F16 or GGMLType.BF16 && t.Dimensions.Length == 3 ? GGMLType.F32 : t.Type, model.GetTensorElementCount(t));
+
+    /// <summary>Whether a pool can hold experts of this type: the block-quantized ones. Those in fp32 or 16-bit float are always on the device whole.</summary>
+    internal static bool CanHold(GGMLType type) => type is not (GGMLType.F32 or GGMLType.F16 or GGMLType.BF16);
 
     /// <summary>What <see cref="ForModel"/> wants to be free before it keeps every expert on the device; 0 for a model without experts, whose weights have nowhere else to go. For <see cref="DeviceRoom.LimitAsync"/> before it.</summary>
     internal static long NeedOf(Accelerator accelerator, ModelGraph graph, GGUFModel model, int contextTokens, KVCachePrecision kv, long besides) =>
@@ -230,6 +241,17 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         Console.WriteLine($"[ExpertStore] {Slots} of {_poolParts.Sum(p => p.Blocks.Length) * Experts} experts on the device ({DeviceBytes >> 20} MB: {string.Join(" + ", _poolParts.Select(p => $"{p.Slots} of {p.SlotBytes} bytes for {p.Blocks.Length} blocks"))}); {(_file != null ? "the others stay in the model's file" : $"all of them in {HostBytes >> 20} MB of host memory, {PageLockedBytes >> 20} MB page-locked")}{(_ring == null ? "" : $", the others through a page-locked ring of {_ring.Bytes >> 20} MB")}");
     }
 
+    /// <summary>What the device lacks when <paramref name="bytes"/> more have to go on it and what is kept free beside the model shall stay free; 0 or less: nothing. All of it where the device does not say what is free.</summary>
+    internal long LacksFor(long bytes)
+    {
+        if (SaysFree is long told) return bytes - (told - KeepsFree);
+        return _acc.TryGetFreeMemory(out long free) ? bytes - (free - KeepsFree) : bytes;
+    }
+    private long KeepsFree => KvReserve == long.MaxValue ? Spare(_acc) : Reserve - KvReserve;       // the K/V store has its part already
+    /// <summary>Tests: takes the place of the device's free memory, given as what is free beside what is kept free.</summary>
+    internal long? FreeToUse { set => SaysFree = value + KeepsFree; }
+    private long? SaysFree;
+
     /// <summary>Declares one of <paramref name="block"/>'s expert tensors: <see cref="Experts"/> x <paramref name="bytesPerExpert"/> bytes, expert after expert.</summary>
     public void AddTensor(string name, int block, long bytesPerExpert)
     {
@@ -247,10 +269,31 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         var part = _parts[name];
         var h = _host[part.Block];
         if (h.Bytes.Length == 0) AllocateHost(h, part.Block);
-        for (int e = 0; e < Experts; e++)
-            await source.ReadExactlyAsync(h.Bytes.AsMemory((int)(e * h.ExpertBytes + part.Offset), (int)part.Bytes), ct).ConfigureAwait(false);
+        // The file has a tensor's experts behind each other, host memory has an expert's tensors behind each other. Many experts are read at once, and while they go to their places the next ones are read already.
+        int bytes = checked((int)part.Bytes), atOnce = (int)Math.Clamp(FillAtOnce / part.Bytes, 1, Experts);
+        byte[] now = System.Buffers.ArrayPool<byte>.Shared.Rent(checked(atOnce * bytes)), next = System.Buffers.ArrayPool<byte>.Shared.Rent(atOnce * bytes); Task? reads = null;
+        Task Read(byte[] into, int first) => first >= Experts ? Task.CompletedTask : source.ReadExactlyAsync(into.AsMemory(0, Math.Min(atOnce, Experts - first) * bytes), ct).AsTask();
+        try
+        {
+            reads = Read(next, 0);
+            for (int first = 0; first < Experts; first += atOnce)
+            {
+                await reads.ConfigureAwait(false); (now, next) = (next, now);
+                reads = Read(next, first + atOnce);
+                for (int e = first; e < Math.Min(first + atOnce, Experts); e++) now.AsSpan((e - first) * bytes, bytes).CopyTo(h.Bytes.AsSpan((int)(e * h.ExpertBytes + part.Offset)));
+            }
+        }
+        finally
+        {
+            // a read that still runs writes into its buffer: nobody else may get it before
+            if (reads != null) try { await reads.ConfigureAwait(false); } catch { }
+            System.Buffers.ArrayPool<byte>.Shared.Return(now); System.Buffers.ArrayPool<byte>.Shared.Return(next);
+        }
         part.Filled = true;
     }
+
+    /// <summary>The bytes <see cref="FillAsync"/> reads at once (tests set less). One expert at a time, 0.7 MB, a disk that has 250 MB/s for large reads gave 216 (Lore, 12-28, the 20.9 GB of experts of Qwen4-35B-A3B: 97 of 117 s of its load).</summary>
+    internal static int FillAtOnce = 8 << 20;
 
     /// <summary><see cref="FillAsync"/> from a tensor that is in memory already.</summary>
     public void Fill(string name, ReadOnlySpan<byte> bytes)
@@ -284,15 +327,10 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         if (StayInFile is bool set) return set;
         if (OperatingSystem.IsBrowser()) return model.SourceStream is Hub.IRangeReadStream;
         if (model.SourceStream == null || !model.ConcurrentReads) return false;      // in memory already, or from the network
-        var (free, all) = HostMemory ?? FreeHostMemory();
-        return expertBytes + all / 8 > free;
-    }
-
-    // what the process may use, and how much of it nobody uses: cached files count as free (Windows: the same number as its "available" memory, 12-24). A container's limit is respected. The load is the one of the last collection, so there has to be one
-    private static (long Free, long All) FreeHostMemory()
-    {
-        GC.Collect(0); var i = GC.GetGCMemoryInfo(GCKind.Any);
-        return (Math.Max(0, i.TotalAvailableMemoryBytes - i.MemoryLoadBytes), i.TotalAvailableMemoryBytes);
+        var (free, all) = HostMemory ?? HostRoom.Free(); long need = expertBytes + all / 8;
+        if (need <= free) return false;
+        if (HostMemory == null && need <= all) free = HostRoom.FreeAfterCollection(need);
+        return need > free;
     }
 
     private GGUFModel? _file;
@@ -478,10 +516,22 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         foreach (var h in _host) SlotBytes = Math.Max(SlotBytes, h.ExpertBytes);
         if (SlotBytes == 0) throw new InvalidOperationException("the store holds no tensors");
         if (_file != null && _parts.Values.Any(p => p.InFile == null)) throw new InvalidOperationException("some experts are in host memory, others in the model's file");
-        _poolParts = Divide(_host.Select(h => h.ExpertBytes).ToArray(), Experts, deviceBytes, MaxPartBytes ?? _acc.MaxBufferLengthInBytes, minSlots);
-        if (_poolParts.Length == 0)
+        OpenParts(PartsIn(deviceBytes, minSlots)); _atOnce = minSlots;
+        // page-locked and pageable blocks in one store: the latter cost about twice as much to bring back (RTX 2060: 220 against 440 us)
+        if (PageLockedBytes > 0) for (int b = 0; b < Blocks; b++) if (_host[b].Lock == null && _host[b].ExpertBytes > 0) _policy!.SetDearness(b, 1);
+    }
+
+    private PoolPart[] PartsIn(long deviceBytes, int minSlots)
+    {
+        var parts = Divide(_host.Select(h => h.ExpertBytes).ToArray(), Experts, deviceBytes, MaxPartBytes ?? _acc.MaxBufferLengthInBytes, minSlots);
+        if (parts.Length == 0)
             throw new InvalidOperationException($"{deviceBytes >> 20} MB of device memory holds {deviceBytes / SlotBytes} experts of {SlotBytes} bytes; a step needs {minSlots}" + (deviceBytes / SlotBytes < minSlots ? "" : $", in every block, and one device buffer has at most {MaxPartBytes ?? _acc.MaxBufferLengthInBytes} bytes"));
-        _partOf = new int[Blocks]; _firstSlot = new int[_poolParts.Length];
+        return parts;
+    }
+
+    private void OpenParts(PoolPart[] parts)
+    {
+        _poolParts = parts; _partOf = new int[Blocks]; _firstSlot = new int[_poolParts.Length];
         for (int p = 0; p < _poolParts.Length; p++) { foreach (int b in _poolParts[p].Blocks) _partOf[b] = p; if (p > 0) _firstSlot[p] = _firstSlot[p - 1] + _poolParts[p - 1].Slots; }
         if (_ring != null && _host.All(h => h.Lock != null || h.ExpertBytes == 0)) { _ring.Dispose(); _ring = null; }      // never used
         var pool = new List<MemoryBuffer1D<byte, Stride1D.Dense>>();
@@ -489,9 +539,27 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         catch { foreach (var b in pool) b.Dispose(); throw; }
         _pool = pool.ToArray();
         _policy = new ExpertSlotPolicy(Experts, _partOf, _poolParts.Select(p => p.Slots).ToArray(), _halfLife);
-        _atOnce = minSlots;
-        // page-locked and pageable blocks in one store: the latter cost about twice as much to bring back (RTX 2060: 220 against 440 us)
-        if (PageLockedBytes > 0) for (int b = 0; b < Blocks; b++) if (_host[b].Lock == null && _host[b].ExpertBytes > 0) _policy.SetDearness(b, 1);
+    }
+
+    /// <summary>
+    /// Closes the pool, lets <paramref name="between"/> use the memory, and opens one of <paramref name="deviceBytes"/>: for something that has to go on the device beside a model that is loaded. Every expert has a copy outside, so nothing is
+    /// saved first; the experts of most use so far come back, the rest when they are needed. The smaller pool is checked BEFORE anything is closed: too few bytes for one step throw, and the store stays as it is. When
+    /// <paramref name="between"/> fails, a pool of the old size is opened again and its error goes on. The store takes no other call meanwhile, and no recorded step may refer to the old pool: drop it first.
+    /// </summary>
+    internal async Task ResizeAsync(long deviceBytes, Func<Task>? between = null, CancellationToken ct = default)
+    {
+        var old = _policy ?? throw new InvalidOperationException("the store is not open"); ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_roundStart >= 0) throw new InvalidOperationException("a prompt is running");
+        var before = _poolParts; var parts = PartsIn(deviceBytes, _atOnce); ct.ThrowIfCancellationRequested();
+        AbandonOpenStep(); _unasked.Clear(); if (_arriving.Count > 0) JoinSide();
+        await _acc.SynchronizeAsync().ConfigureAwait(false); _side?.Synchronize();
+        foreach (var b in _pool!) b.Dispose();
+        _pool = null;
+        try { if (between != null) await between().ConfigureAwait(false); }
+        catch { await Reopen(before).ConfigureAwait(false); throw; }
+        await Reopen(parts).ConfigureAwait(false);
+
+        async Task Reopen(PoolPart[] to) { OpenParts(to); await BringAsync(_policy!.Follow(old), default).ConfigureAwait(false); }
     }
 
     /// <summary>
@@ -842,23 +910,37 @@ internal sealed class ExpertStore : IDisposable, IDeviceSized
         return (slot - _firstSlot[p]) * _poolParts[p].SlotBytes + part.Offset;
     }
 
+    /// <summary>How often <see cref="BringPopularAsync"/> filled the pool, and how many experts were asked for since the last time (tests: what comes behind what).</summary>
+    internal int PopularFills { get; private set; }
+    internal long UsedSincePopular => Hits + Misses - _usesAtFill;
+    private long _usesAtFill;
+
     /// <summary>How popular the model's experts are in general (<see cref="ExpertPopularity"/>), for <see cref="BringPopularAsync"/>; null when nobody has measured it.</summary>
     internal byte[]? Popularity { get; set; }
 
+    /// <summary>How many uses just now the most popular expert of the list counts as, on top of what was really used.</summary>
+    private const double PopularUses = 3;
+
     /// <summary>
-    /// Fills the pool with the experts that are popular in general, the most popular first, until it holds the best it has room for or <paramref name="ct"/> says stop: for the time a user is reading or typing. Whatever was used before is
-    /// forgotten, so this belongs before the first real prompt: after a warm-up, whose text means nothing. SIMULATED on 18 chat answers without thinking, each with a list that has not seen its question, 5,624 slots (7 GB of Qwen4's UD-Q2_K_XL):
-    /// the prompt lacks 796 experts instead of 1,090 after a warm-up, and over the first 200 tokens 6.0 blocks a token have a missing expert instead of 8.0; at 8,000 slots 174 and 1.6 instead of 1,090 and 7.5. The store takes no other call meanwhile: cancel, and wait for the task. Returns how many experts it brought.
+    /// Fills the pool with the experts that are popular in general, the most popular first, until it holds the best it has room for or <paramref name="ct"/> says stop: for the time a user is reading or typing, behind the warm-up and the system text.
+    /// What was used just before keeps its count, and the list counts on top of it (<see cref="PopularUses"/>). Until 12-28 it was forgotten: Lore measured 28 and 37 % MORE missing experts for two questions behind a system text of 600 tokens (Qwen4 UD-Q4_K_XL, 3,296 slots).
+    /// The turn marks around every question need experts the warm-up had brought, and the block for drafts, which is not on the list, lost all of its own.
+    /// SIMULATED (tools/qwen4exp-ref/list_behind_text_sim.py, 35 recorded answers, without the block for drafts), experts a question lacks without the list and with it: 3,295 slots 1,504 and 1,406 behind a system text, 1,436 and 1,302 without one; 5,520 slots
+    /// 805 and 641, 1,119 and 539. The first 50 tokens lack 1 to 57 % fewer from 3,295 slots on, and as many as before, within 3 %, below. MEASURED by Lore on the card: Q4 (3,296 slots) 3 to 5 % fewer for the question, Q2 (more than half of the experts) 6 to 62 %. The store takes no other call meanwhile: cancel, and wait for the task. Returns how many experts it brought.
     /// </summary>
     internal async Task<int> BringPopularAsync(CancellationToken ct = default)
     {
         var policy = _policy ?? throw new InvalidOperationException("the store is not open"); ObjectDisposedException.ThrowIf(_disposed, this);
         if (Popularity == null || ct.IsCancellationRequested) return 0;
         AbandonOpenStep(); _unasked.Clear(); if (_arriving.Count > 0) JoinSide();
-        if (_slots.Length < 1) { _slots = new int[1]; _missed = new bool[1]; }
         var list = (byte[])Popularity.Clone(); for (int k = 0; k < list.Length; k++) if (_host[k / Experts].ExpertBytes == 0) list[k] = 0;       // this block's experts are not in the store
-        int brought = 0; var expert = new int[1];
-        foreach (var x in policy.StartFrom(list))
+        PopularFills++; try { return await BringAsync(policy.StartFrom(list, PopularUses), ct).ConfigureAwait(false); } finally { _usesAtFill = Hits + Misses; }
+    }
+
+    private async Task<int> BringAsync((int Comes, int Leaves)[] plan, CancellationToken ct)
+    {
+        var policy = _policy!; int brought = 0; var expert = new int[1]; if (_slots.Length < 1) { _slots = new int[1]; _missed = new bool[1]; }
+        foreach (var x in plan)
         {
             if (ct.IsCancellationRequested) break;
             int block = x.Comes / Experts, slot = policy.Exchange(x); expert[0] = x.Comes % Experts;

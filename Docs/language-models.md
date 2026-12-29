@@ -81,8 +81,8 @@ Console.WriteLine($"{support.Kind}: {support.Text}");                           
 
 | Standing | What it means | Kinds (`general.architecture`) |
 |---|---|---|
-| `Checked` | Real files of the kind gave the tokens of llama.cpp, Ollama or PyTorch. | qwen2, qwen3, llama, gemma, gemma2, gemma3, gemma4, qwen35, qwen2vl and qwen3vl (text), lfm2, lfm3, mistral3, granite, granitehybrid, minicpm, internlm2, arcee, smollm3, olmo2, exaone4, phi3, hunyuan-dense, nanbeige, ernie4_5, k2-horizon, spark2_5, falcon-h1, mamba2, nemotron_h, glm4, seed_oss, muse-glimmer, dory2; with experts qwen4exp, qwen3moe, qwen35moe, qwen2moe, gpt-oss, granitemoe, lfm2moe, minicpm5_moe, deepseek2, qwen3next; for vectors bert, nomic-bert, nomic-bert-moe, gemma-embedding, gemma-embedding2 |
-| `Expected` | Its rules are built and give llama.cpp's numbers on small models with random weights; no real file was tried. | mistral, qwen3vlmoe (text), inkling2, inkling2_loop, nemotron_h_moe, flint, bailingmoe3, kimi-linear, hy_v3, gemma3n (text); gemma4, k2-horizon and granitehybrid with experts; for vectors eurobert, jina-bert-v2 |
+| `Checked` | Real files of the kind gave the tokens of llama.cpp, Ollama or PyTorch. | qwen2, qwen3, llama, gemma, gemma2, gemma3, gemma4, qwen35, qwen2vl and qwen3vl (text), lfm2, lfm3, mistral3, granite, granitehybrid, minicpm, internlm2, arcee, smollm3, olmo2, exaone4, phi3, hunyuan-dense, nanbeige, ernie4_5, k2-horizon, spark2_5, falcon-h1, mamba2, nemotron_h, glm4, seed_oss, muse-glimmer, dory2; with experts qwen4exp, qwen3moe, qwen35moe, qwen2moe, gpt-oss, granitemoe, lfm2moe, minicpm5_moe, deepseek2, qwen3next, inkling2_loop; for vectors bert, nomic-bert, nomic-bert-moe, gemma-embedding, gemma-embedding2 |
+| `Expected` | Its rules are built and give llama.cpp's numbers on small models with random weights; no real file was tried. | mistral, qwen3vlmoe (text), inkling2, nemotron_h_moe, flint, bailingmoe3, kimi-linear, hy_v3, gemma3n (text); gemma4, k2-horizon and granitehybrid with experts; for vectors eurobert, jina-bert-v2 |
 | `NotSupported` | It does not load, or its answers would not be the model's own. | everything else |
 
 **Looped models.** Dory 2.0 (`dory2`) runs its middle blocks several times with the same weights: more passes, better answers, more time for each token, no more memory for weights. The file says how many (`num_loops`); `passes: 1` to `4` of
@@ -95,7 +95,7 @@ Console.WriteLine($"{support.Kind}: {support.Text}");                           
 | Setting | What it does |
 |---|---|
 | `maxSeqLen` | The context. The K/V store is allocated for all of it at load. |
-| `kvPrecision` | What the K/V store holds, on the session engine: `F16` (default, as llama.cpp; values up to 65,504), `BF16` (the same size, an eighth of the precision, no such limit) or `F32` (twice the size, for comparisons with a reference). |
+| `kvPrecision` | What the K/V store holds: `F16` (default, as llama.cpp; values up to 65,504), `BF16` (the same size, an eighth of the precision, no such limit) or `F32` (twice the size, for comparisons with a reference). The batch decoder keeps `F16` when asked for `BF16`; `gen.KvPrecision` says what is used. |
 | `expertCacheBytes` | Mixture-of-experts models: the device memory for the experts, see below. |
 | `DeviceBytes` | What the generator holds on the device now, for `ModelResidency`. |
 
@@ -128,11 +128,12 @@ var (prompt, stops) = ChatTemplates.BuildChatPrompt(gen.Gguf, gen.Tokenizer, mes
   is kept at a time (from 64 tokens on), on every backend.
 
 **Drafts.** The model has a block that guesses the next tokens; the model then checks several at once. Where that cannot change a token it is on by default, which is on CUDA. `drafts: true` turns it on elsewhere,
-`drafts: false` saves its 528 MB of host memory. `LastDrafts` counts the guesses and the right ones.
+`drafts: false` saves its 528 MB of host memory. By default the block is also left out when the card would hold less than 15 % of the experts (a very long context on a small card): drafts then cost more than they
+save, and `DraftsLeftOut` says so. `LastDrafts` counts the guesses and the right ones.
 
 ## Pictures
 
-Qwen4 and Qwen3.5 read pictures. Their vision tower is a file of its own (`mmproj-*.gguf`); load it with the model:
+The vision tower of a model is a file of its own (`mmproj-*.gguf`); load it with the model:
 
 ```csharp
 await using var tower = File.OpenRead("mmproj-F16.gguf");
@@ -143,10 +144,33 @@ string answer = await chat.GenerateAsync(new[] { ("user", "What is on this pictu
 ```
 
 - `EncodeAsync` also takes packed RGBA as an `int[]`, a JS typed array (`ImageData.Data`, which then never enters the .NET heap) or a view already on the device.
-- Give the pictures of the **whole** conversation at every call, earlier turns included. With `GgufGenerator` they are one list in the order of the prompt's `<|image_pad|>` tokens. Keep an `EncodedPicture` as long as its turn is in the chat; the prefix cache tells two pictures of one size apart.
-- A picture is resized as the original's processor does it, then every 32 x 32 pixels become one token. `Vision.MaxPixels` (4,194,304, which is 4,096 tokens) and `Vision.MinPixels` set the limits; smaller is faster and takes less
-  of the context. A prompt that does not fit with its pictures is refused, not cut.
+- Give the pictures of the **whole** conversation at every call, earlier turns included. With `GgufGenerator` they are one list in the order of the prompt's picture tokens (`ChatTemplates.BuildChatPrompt` with `pictures` writes them). Keep an `EncodedPicture` as long as its turn is in the chat; the prefix cache tells two pictures of one size apart.
+- A picture is resized as the original's processor does it. `Vision.MaxTokens` sets how many tokens one picture may have: fewer are faster and take less of the context, more show small print. At the load it is lowered to three quarters of `maxSeqLen`
+  where it is more. A prompt that does not fit with its pictures is refused, not cut.
 - `EncodeAsync` gives its working memory back after each picture.
+- `GGUFGraphBuilder.WhyTowerDoesNotFit(towerHeader, modelHeader)` says from the two headers whether a tower belongs to a model (null: it does), for a folder with several of them.
+
+| Model (`general.architecture`) | One token is | Most tokens of a picture | Checked with |
+|---|---|---|---|
+| Qwen4 (`qwen4exp`), Qwen3.5 (`qwen35`, `qwen35moe`) | 32 x 32 pixels | 4,096 (also `Qwen3VisionEncoder.MaxPixels`, `MinPixels`) | Qwen4 35B-A3B, Qwen3.5 0.8B and 9B |
+| Gemma 4 (`gemma4`) | 48 x 48 pixels | `Gemma4VisionEncoder.MaxTokens`: 70, 140, 280, 560 or 1,120 | E2B |
+| Inkling 2 (`inkling2`, `inkling2_loop`) | 40 x 40 pixels | 1,024 | Inkling-2-Mini |
+| Muse Glimmer (`muse-glimmer`) | 28 x 28 pixels | 4,096 | small models with random weights only |
+| Mistral Small 3.x, Ministral 3, Devstral, Pixtral 12B (`mistral3`, `llama` with an `[IMG]` token) | 28 x 28 pixels (Pixtral 12B: 16 x 16), and one between two lines | 3,025 | Ministral 3 3B |
+| Qwen3-VL (`qwen3vl`, `qwen3vlmoe`) | 32 x 32 pixels | 4,096 | Qwen3-VL 4B |
+| Qwen2.5-VL (`qwen2vl`) | 28 x 28 pixels | 4,096 | Qwen2.5-VL 3B |
+| Gemma 3 from 4B on, MedGemma (`gemma3`) | a sixteenth of each side | always 256 | Gemma 3 4B |
+
+**The tower only when a picture comes.** Its file and its memory (0.6 to 1 GB) are not needed by a chat in words. Load the model with `pictures: true`, without `mmproj`, and add the tower for the first picture:
+
+```csharp
+using var chat = await GgufTextGenerationPipeline.CreateFromStreamAsync(accelerator, file, maxSeqLen: 8192, pictures: true);
+// ... turns in words ...
+await using (var tower = File.OpenRead("mmproj-F16.gguf")) await chat.Generator.AddVisionAsync(tower);      // the conversation stays, and is not read again
+using var photo = await chat.Vision!.EncodeAsync(rgb, width, height);
+```
+
+In a mixture of experts the pool on the device gives up what the tower needs. A model with pictures runs on the session engine, so files of the `llama` kind lose the batch decoder with `pictures: true`; ask `GGUFGraphBuilder.TakesPictures(header)` before you set it.
 
 ## Search by meaning, and sorting what was found
 

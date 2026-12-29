@@ -70,7 +70,7 @@ internal sealed class GgufBatchTextEngine : IDisposable
                 {
                     if (firstTokenMs < 0) firstTokenMs = clock.Elapsed.TotalMilliseconds;
                     produced++; ids.Add(token); return text.PushAsync(token);
-                }, topK: topK, minP: minP, presencePenalty: presence).ConfigureAwait(false);
+                }, topK: topK, minP: minP, presencePenalty: presence, penaltyRestFrom: config?.PenaltyRestFrom, penaltyRestTo: config?.PenaltyRestTo).ConfigureAwait(false);
             int stopToken = _dec.LastStopTokens.Length > 0 ? _dec.LastStopTokens[0] : -1;
             if (stopToken >= 0 && !text.StoppedOnString) stopTokenId = stopToken;
             stop = text.StoppedOnString ? StopReason.StopString

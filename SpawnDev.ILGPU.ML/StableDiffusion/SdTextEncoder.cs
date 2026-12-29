@@ -260,5 +260,6 @@ public sealed partial class SdTextEncoder : IDisposable
         _retired.Clear();
         _patches?.Dispose();
         if (_ownsWeights) _w.Dispose();
+        _k.Dispose();
     }
 }

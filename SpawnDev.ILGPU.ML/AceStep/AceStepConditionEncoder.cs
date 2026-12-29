@@ -96,5 +96,6 @@ public sealed class AceStepConditionEncoder : IDisposable
     {
         _layers.Dispose(); _h.Dispose(); _cos.Dispose(); _sin.Dispose();
         _w.Dispose();
+        _u.Dispose();
     }
 }

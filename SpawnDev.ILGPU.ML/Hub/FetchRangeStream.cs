@@ -166,9 +166,8 @@ public sealed class FetchRangeStream : Stream, IJSReadStream
                     _resolving = gate.Task;
                 }
                 if (target == _url) ResolveRequests++;
-                using var window = SpawnJSRuntime.Instance!.Get<Window>("window");
                 using var signal = AbortSignal.Timeout((float)RequestTimeout.TotalMilliseconds);   // aborts the request AND the body read
-                using var resp = await window.Fetch(target, new FetchOptions { Headers = new() { ["Range"] = $"bytes={start}-{end}" }, Signal = signal, Cache = "no-store" }   /* BrowserCache.RangeNoStore */);
+                using var resp = await SpawnJSRuntime.Instance!.Fetch(target, new FetchOptions { Headers = new() { ["Range"] = $"bytes={start}-{end}" }, Signal = signal, Cache = "no-store" }   /* BrowserCache.RangeNoStore */);
                 if (!resp.Ok)
                 {
                     httpStatus = (int)resp.Status;
@@ -215,7 +214,7 @@ public sealed class FetchRangeStream : Stream, IJSReadStream
             }
             finally { gate?.TrySetResult(); }
         }
-        throw new IOException($"GET {_url} bytes={start}-{end} failed {Attempts} times", last);
+        throw new IOException($"GET {_url} bytes={start}-{end} failed {Attempts} times. The last time: {last?.Message}", last);
     }
 
     /// <summary>

@@ -8,7 +8,7 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// Pipeline: normalize → sign-flip → FWHT → nearest centroid → bit-pack.
 /// Reverse: unpack → centroid lookup → inverse FWHT → sign-flip → denormalize.
 ///
-/// 4-bit quantization gives 7.9x KV cache compression with zero accuracy loss
+/// 4-bit quantization makes a KV cache 7.9 times smaller than fp32. The values change; what that does to answers has not been measured here
 /// and no calibration data needed.
 /// </summary>
 public class TurboQuantKernels : IDisposable

@@ -16,7 +16,7 @@ using IV = ArrayView1D<int, Stride1D.Dense>;
 /// Every launch is bounded: a convolution or linear layer is split into row chunks of at most <see cref="MaxFlopsPerDispatch"/> (a long launch stalls the compositor and
 /// trips the OS watchdog), and the GroupNorm reductions run as chunked partial sums.
 /// </summary>
-public sealed class SdKernels
+public sealed class SdKernels : IDisposable
 {
     private readonly Accelerator _acc;
     private readonly SparseKernels _sk;
@@ -31,6 +31,9 @@ public sealed class SdKernels
     }
 
     public SparseKernels Sparse => _sk;
+
+    /// <summary>Frees the GroupNorm sums and what <see cref="Sparse"/> holds. A kernel that runs afterwards makes its own again.</summary>
+    public void Dispose() { _partial?.Dispose(); _stats?.Dispose(); _partial = _stats = null; _sk.Dispose(); }
 
     // ---------------------------------------------------------------------------------------------------
     // GroupNorm over channel-last x [rows, C]: group g = channels [g * C / G, (g + 1) * C / G). Two chunked reductions (the mean, then the centred sum of squares:

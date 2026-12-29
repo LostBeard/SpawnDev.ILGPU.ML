@@ -13,7 +13,7 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 public sealed class ContextPictures(Accelerator accelerator) : IDisposable
 {
     /// <summary>A picture in the context: the index of its first token, its rows and columns of tokens, and what stands in their place, [Rows * Columns, the model's width] (<see cref="Pipelines.GgufVisionEncoder"/>;
-    /// the caller's buffer, alive while the picture is set).</summary>
+    /// the caller's buffer, alive while the picture is set). Behind them as many again for each block of the model that gets rows of its own (<see cref="GGUF.GGUFGraphBuilder.InnerPictureLevels"/>).</summary>
     public sealed record Picture(int Start, int Rows, int Columns, ArrayView1D<float, Stride1D.Dense> Values) { public int End => Start + Rows * Columns; }
 
     private Picture[] _pictures = Array.Empty<Picture>();
@@ -37,6 +37,8 @@ public sealed class ContextPictures(Accelerator accelerator) : IDisposable
 
     /// <summary>How many of the rotated pairs turn by the row and by the column (the file's rope.dimension_sections, its second and third number); the rest turns by the time.</summary>
     public (int Rows, int Columns) Sections { get; init; } = (11, 10);
+    /// <summary>The pairs that turn by time, row and column take turns (Qwen3 and later), else they lie behind each other: first the time's, then the row's, then the column's (Qwen2.5-VL).</summary>
+    public bool Interleaved { get; init; } = true;
     /// <summary>The tokens of a picture are counted like words (Gemma): every position is the token's index, and nothing behind a picture is moved.</summary>
     public bool CountedAsText { get; init; }
     /// <summary>In blocks with a window the tokens of a picture see all of it (<see cref="GGUF.GGUFGraphBuilder.PicturesSeeThemselves"/>): no part of a prompt may end inside one.</summary>
@@ -123,7 +125,7 @@ public sealed class ContextPictures(Accelerator accelerator) : IDisposable
             var (time, row, column) = At(first + k * stride);
             for (int i = 0; i < half; i++)
             {
-                int position = i % 3 == 1 && i < 3 * Sections.Rows ? row : i % 3 == 2 && i < 3 * Sections.Columns ? column : time;
+                int position = !Interleaved ? i < half - Sections.Rows - Sections.Columns ? time : i < half - Sections.Columns ? row : column : i % 3 == 1 && i < 3 * Sections.Rows ? row : i % 3 == 2 && i < 3 * Sections.Columns ? column : time;
                 double a = position * inverse[i]; angles[k * rotaryDim + i] = (float)Math.Cos(a); angles[k * rotaryDim + half + i] = (float)Math.Sin(a);
             }
         }
@@ -133,8 +135,11 @@ public sealed class ContextPictures(Accelerator accelerator) : IDisposable
     private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _copy;
     private static void CopyImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> from, ArrayView1D<float, Stride1D.Dense> to, int fromAt, int toAt) => to[toAt + i] = from[fromAt + i];
 
-    /// <summary>The rows of the tokens [first, first + count), <paramref name="width"/> values each, with those of pictures in their places.</summary>
-    internal void Place(ArrayView1D<float, Stride1D.Dense> rows, ArrayView1D<float, Stride1D.Dense> to, int first, int count, int width)
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _add;
+    private static void AddImpl(Index1D i, ArrayView1D<float, Stride1D.Dense> from, ArrayView1D<float, Stride1D.Dense> to, int fromAt, int toAt) => to[toAt + i] += from[fromAt + i];
+
+    /// <summary>The rows of the tokens [first, first + count), <paramref name="width"/> values each, with those of pictures in their places; <paramref name="level"/> n > 0: with the n-th inner rows of the pictures added.</summary>
+    internal void Place(ArrayView1D<float, Stride1D.Dense> rows, ArrayView1D<float, Stride1D.Dense> to, int first, int count, int width, int level = 0)
     {
         _copy ??= accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(CopyImpl);
         _copy(count * width, rows, to, 0, 0);
@@ -142,8 +147,9 @@ public sealed class ContextPictures(Accelerator accelerator) : IDisposable
         {
             int from = Math.Max(first, p.Start), end = Math.Min(first + count, p.End);
             if (from >= end) continue;
-            if (p.Values.Length < (long)(p.End - p.Start) * width) throw new InvalidOperationException($"the picture at token {p.Start} has {p.Values.Length} values, {p.Rows} x {p.Columns} tokens of {width} need {(long)(p.End - p.Start) * width}");
-            _copy((end - from) * width, p.Values, to, (from - p.Start) * width, (from - first) * width);
+            long tokens = p.End - p.Start; if (p.Values.Length < (level + 1) * tokens * width) throw new InvalidOperationException($"the picture at token {p.Start} has {p.Values.Length} values, {p.Rows} x {p.Columns} tokens of {width} need {(level + 1) * tokens * width}");
+            var put = level == 0 ? _copy : _add ??= accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(AddImpl);
+            put((end - from) * width, p.Values, to, checked((int)((level * tokens + from - p.Start) * width)), (from - first) * width);
         }
     }
 

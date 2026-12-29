@@ -2,6 +2,47 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## 5.8.88
+
+**New**
+
+- **The vision tower of a model can come later.** `GgufGenerator.CreateAsync` and `GgufTextGenerationPipeline` take `pictures: true`, and `GgufGenerator.AddVisionAsync` loads the tower when the first picture comes: a chat in words needs neither its file nor its memory, and the conversation is not read again. In a mixture of experts the
+  pool on the device gives up what the tower needs. (asked by Data for BrainSpawn)
+- **Pictures for more models:** Mistral Small 3.x, Ministral 3, Devstral and Pixtral 12B; Qwen3-VL and Qwen2.5-VL; Gemma 3 from 4B on. Ran with real files beside llama.cpp: Ministral 3 3B, Qwen3-VL 4B, Qwen2.5-VL 3B, Gemma 3 4B and Qwen3.5 9B.
+- `GGUFGraphBuilder.WhyTowerDoesNotFit`: whether a vision tower belongs to a model, from the two headers. A tower of another model is refused with that reason before anything of it is loaded.
+- **Inkling-2-Mini is checked with its real file, text and pictures,** and a token takes 55 ms instead of 97 on an RTX 4070 (UD-Q2_K_XL): attention over the depth of the model is twelve times as fast on a graphics card. 317 of 320 tokens are llama.cpp's, and all 299 where the likeliest token leads by 0.5 or more.
+- **Pictures of Gemma 4 E2B are checked with its real file:** all five answers are llama.cpp's.
+- `SentencePieceTokenizer.EncodeContinuation`: the tokens of a text that goes on behind others, without the space that `Encode` puts in front of it for many vocabularies. For an answer that broke off and is to be continued. (asked for by Data)
+- `GgufGenerator.SavePrefixAsync` and `LoadPrefixAsync`: the beginning of a context (a long system text, for example) goes into a file with what the model computed for it, and a program that starts again reads only what follows. For both engines. The file is taken only by the model, engine and K/V precision that wrote it, and a damaged one is refused. A model with states beside its K/V rows (Qwen4, Dory, LFM2, Mamba) is saved up to the last place its states are known for: the end of the system text, of the last prompt or of the last answer. (asked for in #7)
+- `GenerationConfig.PenaltyRestFrom` and `PenaltyRestTo`: two token ids between which the repetition and the presence penalty rest, for example the opening and closing token of a tool call, whose JSON has to repeat itself. What was said there is not penalised in the text behind it either. Both engines; null (the default) changes nothing. (asked for by Data)
+- `kvPrecision: F32` works on the batch decoder too (it was ignored there), and `GgufGenerator.KvPrecision` says on both engines what the K/V store holds.
+- Qwen4 with a very long context on a small card: with `drafts: null` the draft block is left out when the card would hold less than 15 % of the experts, because drafts then cost more than they save. RTX 2060, 262,144 tokens set: text 113 ms a token with drafts and 75 without, code 98 and 88. `GgufGenerator.DraftsLeftOut` says so, `drafts: true` loads it anyway. (asked by Worf, measured by Lore)
+- `GgufGenerator.BringPopularExpertsAsync`: what the pipeline's `WarmUpAsync` does for a mixture of experts, for an application that uses the generator itself. Call it last, behind the warm-up and the system text. (asked by Data)
+- `WarmUpAsync` reads the system text first and brings the popular experts behind it, and what was just used keeps its count: before, the text pushed the popular experts out again, or they pushed out what every question needs. Measured with Qwen4 35B-A3B on an
+  RTX 2060: with UD-Q2_K_XL, where 7.2 GB hold more than half of the experts, a first question without a system text lacks 443 experts instead of 1,173, and behind one 395 instead of 632 and 778 instead of 825; with UD-Q4_K_XL, a third of them on the card, 3 to 5 % fewer. On CUDA an expert
+  comes from host memory so fast that the time stays the same. In a browser the first answer with UD-Q2_K_XL lacks 1,025 instead of about 5,700 and runs at 8.8 instead of 5.6 tokens a second; with UD-Q4_K_XL it is as fast as without. (found through Data's question and Lore's measurements)
+- The experts of a mixture of experts are read from the disk in blocks of 8 MB, each while the one before is put in its place, instead of one expert at a time: Qwen4 35B-A3B UD-Q4_K_XL loads in 108 s instead of 117 from a SATA SSD, close to what the disk gives. (measured by Lore)
+- `HubModelSource.OpenOllamaAsync` takes `mustStore` too: a download into a full browser storage fails instead of streaming a model that was to be kept. (found by Data)
+- `GgufGenerator.ExpertMemoryBytes` and `ExpertMisses`, as on the pipeline, and `ExpertMissesByBlock`. (asked by Data)
+- `ModelNeeds.Of` and `GetNeedsAsync` count the draft block of Qwen4 too with `drafts: true`: its weights and its own K/V store, 2 KB a token (about 0.5 GB for 256k). (asked by Worf)
+- On the processor (Velocity), attention has a kernel of its own (`FusedAttentionKernel.EnableProcessorAttention`, on by default): 8 times as fast for a prompt of 128 tokens in Qwen2.5 0.5B. A single new token has a kernel of its own too (`EnableProcessorOneQuery`): about three times as fast again.
+- On the processor (Velocity), the Gated DeltaNet of Qwen3.5, Qwen4, Qwen3-Next, Kimi Linear, Ling 3 and Dory 2.0 has a kernel of its own (`GatedDeltaNetKernel.EnableProcessorScan`, on by default): its scan takes 3 ms instead of 110 for 64 tokens at the size of Dory 4B.
+- On the processor (Velocity), Q8_0, Q4_0, Q5_0, Q4_K, Q5_K, Q6_K, F16 and BF16 matrices are kept in rows of eight, in the memory they had: `InterleavedRows`, on by default (`GGUF_PROCESSOR_ROWS=0` turns it off). Qwen2.5 0.5B on a 12-thread PC: Q8_0 reads 460 tokens/s instead of 1.2 (170 in the first prompt after the start) and writes 44 instead of 1.0, together with the attention kernels and SpawnDev.ILGPU 5.4.102. Models that are trained stay as the file has them. The layout of eight rows side by side follows the one by Joshua Bredwell and Kira Bredwell (`Rpgdudester`, #6).
+
+**Fixed**
+
+- ONNX decoders with `past_key_values` inputs compressed their keys and values to 4 bits (TurboQuant) at every step, and nothing read them back: time and memory for nothing. Off by default now (`GraphExecutor.CompressKVCache`). The README said that GGUF models use this compression; they never did. (found through a question of Worf)
+- Pictures are resized with the exact arithmetic of the originals' image processors (torchvision's bicubic and bilinear filters for bytes), so every device gives the same levels as they do. Before, about one value in 200 was a level off.
+- `thinking: false` works for templates that know levels of effort in place of a switch (Inkling 2): they are asked for the level "none". Inkling-2-Mini thinks even at that level, so its answer is opened as a text when no tools are offered; with tools it may still think. (found by Data)
+- A picture that the decoder in `PictureDecoder.Other` cannot read is no longer reported as "no decoder for JPEG files": the message says that the file is damaged or not of a kind that decoder reads. (found by Data)
+- A model with recurrent states or short convolutions (Qwen3.5, Qwen4, LFM2 and others) left a copy of them on the device when it was unloaded, 53 MB for Qwen3.5 9B. (found by Data)
+- In a web worker, a model that did not fit into the browser's storage could not be loaded: streaming it without storing it asked for `window`, which a worker does not have. The pictures of `MediaInterop` had the same fault. And a range that failed several times names the last reason now. (found by Lore)
+- On CUDA and OpenCL the weights of a GGUF model took more of the card than they have, 520 MB for Qwen4 35B-A3B: the driver rounds each buffer up to pieces of 2 MB. They share buffers of up to 256 MB now, and a mixture of experts keeps more experts on the card with that memory. On an RTX 4070 Qwen3.5 9B leaves 152 MB more free. `InferenceSession.ShareWeightBuffers = false` brings the old way back. (found by Lore)
+- `ModelNeeds` said that experts in 16-bit float or fp32 can stay outside the device. They can't, and in 16 bits they take twice their size in the file there; both are counted now.
+- A mixture of experts that was loaded a second time in one process stayed in its file and wrote at a fraction of its speed: the closed model's memory (21 GB for Qwen4) still counted as taken. The loader now has it given back before it decides, and asks the system how much is free instead of .NET, whose figure can be several GB behind. `GgufGenerator.ExpertsStayInFile` says when a model does stay in its file. (found by Lore and Worf)
+- Blazor with AOT: a page could stop with "Assertion at loader.c:1826", even one that never used attention. Five calls in `FusedAttentionKernel` made the AOT compiler build code for a type that does not exist. (found by Lore, cause proven by Data)
+- The kernel classes of the picture, video, sound and 3D models (`SparseKernels`, `SdKernels`, `SkinTokensKernels`) and the face pipelines left small buffers, and the sums of a group norm, on the device until a garbage collection. They have a `Dispose` now and every model that owns one calls it. (found by Data)
+
 ## SpawnDev.ILGPU.ML.WebTorrent 1.0.13
 
 **Models over WebTorrent: SpawnDev.ILGPU.ML.WebTorrent 1.0.13 on SpawnDev.WebTorrent 4.2.30** (from 4.2.28)
@@ -43,8 +84,8 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 - `FusedAttention` takes a `window` without causality: a token sees as far ahead as back. Training follows it.
 - BERT's word pieces: a word with the Turkish capital İ was unknown to models without capitals. Now the accents go first, as in the original, and the word is cut into its pieces.
 - **Inkling 2 and its looping form (`inkling2`, `inkling2_loop`: Inkling-2-Mini).** Short convolutions behind the keys, the values and each block, attention whose scores know the distance and that has a sink for each query, attention over the depth of the model in
-  the place of plain residuals, and blocks that are gone through several times and hear of the pass before. Three small models with random weights give llama.cpp's log-probabilities; no real file was tried yet. The keys and values of every pass are kept apart, the
-  experts of a looped block lie in memory once. New operators `CausalTaps`, `DepthMix` and `RowClip`, `FusedAttentionKernel.RelativeScores`, `ExpertActivation.Situ`, `ExpertScoring.AnySum`. Not built for it: pictures and drafts.
+  the place of plain residuals, and blocks that are gone through several times and hear of the pass before. Three small models with random weights give llama.cpp's log-probabilities; no real file was tried for this version (since then: Inkling-2-Mini, above). The keys and values of every pass are kept apart, the
+  experts of a looped block lie in memory once. New operators `CausalTaps`, `DepthMix` and `RowClip`, `FusedAttentionKernel.RelativeScores`, `ExpertActivation.Situ`, `ExpertScoring.AnySum`. Not built for it: drafts. Its pictures are read (`Inkling2VisionEncoder`), which this list did not say; nor did it name those of Gemma 4 (`Gemma4VisionEncoder`) and Muse Glimmer (`MuseGlimmerVisionEncoder`).
 - **Split models whose files do not have llama.cpp's names:** `first.gguf|folder/second.gguf` goes wherever the name of a model's file does (`InferenceSession.CreateFromGGUFFileAsync`, the hub's `OpenGgufAsync`, `GetFitAsync`,
   `RemoveGgufAsync`, ...). The GSQ-RCO files of Qwen4 keep their second part, which all of them share, in a folder `ngram`.
 - **34 more kinds that write text are checked with a real file each**, so `GgufSupport` says `Checked` for them (the list is in [Docs/language-models.md](Docs/language-models.md)): up to 96 greedy steps on three texts and a chat, with the 100 likeliest tokens of every step held against llama.cpp on the same weights,
@@ -73,6 +114,7 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 **Changes what existing models give**
 
+- A prompt begins with the BOS token where the file does not say whether it does and llama.cpp puts one for its sort of tokenizer, such as the vocabulary of Llama 2 in stories260K. It was left out before. (seen by Data)
 - **The K/V store of the session engine holds 16-bit IEEE floats now (`KVCachePrecision.F16`), not bf16.** The same memory and the same speed on CUDA and in Chrome (WebGPU), at an eighth of the rounding error; llama.cpp stores them too. On ten models of 270M to 8B the
   chances of the next token are 19 to 95 times closer to those with an fp32 store, and over 2,570 tokens another one came first 2 times instead of 12. Greedy answers can therefore differ from the last version's where two words were
   about equally likely. `kvPrecision: KVCachePrecision.BF16` brings the old store back. The batch decoder stores fp16 already.

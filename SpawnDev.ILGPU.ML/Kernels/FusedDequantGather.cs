@@ -34,6 +34,7 @@ public class FusedDequantGather : IDisposable
     private readonly Dictionary<(int numIdx, int rowLength, int rows), MemoryBuffer1D<int, Stride1D.Dense>> _paramsBufs = new();
 
     public FusedDequantGather(Accelerator accelerator) => _accelerator = accelerator;
+    private InterleavedRows? _interleaved;      // the processor's layout
 
     /// <summary>Same fused-supported set as <see cref="FusedDequantMatMul.Supports"/>.</summary>
     public static bool Supports(GGMLType type) => FusedDequantMatMul.Supports(type);
@@ -56,6 +57,7 @@ public class FusedDequantGather : IDisposable
         ArrayView1D<float, Stride1D.Dense> output,
         int numIdx, int rowLength, int rows, GGMLType type)
     {
+        if (InterleavedRows.InFile(type) is { } inFile) { (_interleaved ??= new InterleavedRows(_accelerator)).Gather(tableQuant, indices, output, numIdx, rowLength, rows, inFile); return; }
         if (!Accepts(type))
             throw new NotSupportedException(
                 $"FusedDequantGather does not support GGML type {type}.");
@@ -456,7 +458,7 @@ public class FusedDequantGather : IDisposable
         output[idx] = d * sc * q;
     }
 
-    public void Dispose() => ReleaseScratch();
+    public void Dispose() { ReleaseScratch(); _interleaved?.Dispose(); _interleaved = null; }
 
     /// <summary>Frees the parameter buffers and the code book; a gather that needs them makes them again. Only when every launch issued so far has finished. Returns the bytes freed.</summary>
     internal long ReleaseScratch()

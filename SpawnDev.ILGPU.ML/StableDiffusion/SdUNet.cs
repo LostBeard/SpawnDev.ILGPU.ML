@@ -781,5 +781,6 @@ public sealed partial class SdUNet : IDisposable
         _reducer?.Dispose();
         if (_ownsWeights) _w.Dispose();
         _dk.Dispose();
+        _k.Dispose();
     }
 }

@@ -43,9 +43,9 @@ public sealed record GgufSupport(string Kind, GgufStanding Standing, GgufEngine 
     {
         "qwen2", "qwen3", "llama", "gemma3", "gemma4", "qwen35", "lfm2", "gemma", "gemma2", "mistral3", "granite", "granitehybrid", "minicpm", "internlm2", "olmo2", "nanbeige", "ernie4_5", "k2-horizon", "arcee", "phi3", "qwen3vl", "smollm3", "hunyuan-dense", "nemotron_h", "exaone4", "falcon-h1", "mamba2", "spark2_5", "lfm3", "qwen2vl", "glm4", "seed_oss", "muse-glimmer", "dory2",
         "bert", "nomic-bert", "nomic-bert-moe", "gemma-embedding", "gemma-embedding2",
-    }, CheckedExperts = { "qwen4exp", "gpt-oss", "gptoss", "granitemoe", "lfm2moe", "qwen2moe", "qwen3moe", "qwen35moe", "minicpm5_moe", "deepseek2", "qwen3next", "nomic-bert-moe" }, KnownKinds =
+    }, CheckedExperts = { "qwen4exp", "gpt-oss", "gptoss", "granitemoe", "lfm2moe", "qwen2moe", "qwen3moe", "qwen35moe", "minicpm5_moe", "deepseek2", "qwen3next", "inkling2_loop", "nomic-bert-moe" }, KnownKinds =
     {
-        "eurobert", "inkling2", "inkling2_loop", "mistral", "qwen3vlmoe", "nemotron_h_moe", "flint", "bailingmoe3", "kimi-linear", "hy_v3", "gemma3n", "jina-bert-v2",
+        "eurobert", "inkling2", "mistral", "qwen3vlmoe", "nemotron_h_moe", "flint", "bailingmoe3", "kimi-linear", "hy_v3", "gemma3n", "jina-bert-v2",
     };
 
     // Keys behind "<kind>." that the builder reads or that change nothing: what is not here is named in Missing. A trailing dot stands for all keys that begin so.

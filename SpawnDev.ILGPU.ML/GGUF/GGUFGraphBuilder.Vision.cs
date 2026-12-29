@@ -11,7 +11,7 @@ public static partial class GGUFGraphBuilder
         : model.GetMetadataString("clip.vision.projector_type") ?? (model.Metadata.TryGetValue("clip.has_vision_encoder", out var has) && has is false ? null : model.GetMetadataString("clip.projector_type"));
 
     /// <summary>Whether the file is a vision tower that <see cref="BuildGraph"/> builds.</summary>
-    public static bool IsVisionTower(GGUFModel model) => VisionProjector(model) is "qwen3vl_merger" or "gemma4v" or "gemma4uv" or "inkling2v" or "muse-glimmer" or "muse-glimmer-1.5";
+    public static bool IsVisionTower(GGUFModel model) => VisionProjector(model) is "qwen3vl_merger" or "gemma4v" or "gemma4uv" or "inkling2v" or "muse-glimmer" or "muse-glimmer-1.5" or "pixtral" or "qwen2.5vl_merger" or "gemma3";
 
     // Every tower but Qwen's.
     private static (ModelGraph Graph, Dictionary<string, float[]> Weights, Dictionary<string, GGUFQuantizedWeight> QuantizedWeights, HashSet<string> TransposeOnUpload,
@@ -21,17 +21,45 @@ public static partial class GGUFGraphBuilder
             "gemma4uv" => BuildGemma4Patches(model),
             "inkling2v" => BuildInkling2Vision(model),
             "muse-glimmer" or "muse-glimmer-1.5" => BuildMuseGlimmerVision(model),
+            "pixtral" => BuildPixtralVision(model),
+            "qwen2.5vl_merger" => BuildQwen25Vision(model),
+            "gemma3" => BuildGemma3Vision(model),
             var other => throw new NotSupportedException($"vision tower: projector {other}"),
         };
 
     /// <summary>The token that a model's chat template writes for a picture.</summary>
-    internal static string PictureToken(GGUFModel model) => model.Architecture == "gemma4" ? "<|image|>" : IsInkling(model.Architecture) ? "<|unused_200054|>" : model.Architecture == "muse-glimmer" ? "<|patch|>" : "<|image_pad|>";
+    internal static string PictureToken(GGUFModel model) => model.Architecture == "gemma4" ? "<|image|>" : model.Architecture == "gemma3" ? "<start_of_image>" : IsInkling(model.Architecture) ? "<|unused_200054|>" : model.Architecture == "muse-glimmer" ? "<|patch|>" : IsMistral(model) ? "[IMG]" : "<|image_pad|>";
+    /// <summary>Mistral's models, which are files of the kind "llama" up to Mistral Small 3: what tells them from Meta's is the token for pictures, among the first of their vocabulary. A file without a vocabulary (tests) may be one.</summary>
+    private static bool IsMistral(GGUFModel model) => model.Architecture is "llama" or "mistral3" && (model.GetMetadataStringArray("tokenizer.ggml.tokens") is not { } words || Array.IndexOf(words, "[IMG]", 0, Math.Min(words.Length, 1024)) >= 0);
+    /// <summary>The patches per side that Pixtral's tower makes one row of: 1 in Pixtral 12B, 2 since Mistral Small 3.1.</summary>
+    internal static int PixtralMerge(GGUFModel model) => (int)model.GetMetadataInt("clip.vision.spatial_merge_size", 1);
 
     /// <summary>
-    /// Whether the tokens of a picture see all of it, those that come behind them too, in the blocks with a window: Gemma 4's models except E2B and E4B (use_bidirectional_attention = "vision" in the originals' config.json, which the GGUF
-    /// files do not say). Those two are the ones with embeddings for each block. Blocks without a window read pictures like words, in all of them.
+    /// Whether the tokens of a picture see all of it, those that come behind them too: in all blocks of Gemma 3, and in the blocks with a window of Gemma 4's models except E2B and E4B (use_bidirectional_attention = "vision" in the originals' config.json, which the GGUF
+    /// files do not say). Those two are the ones with embeddings for each block. Gemma 4's blocks without a window read pictures like words, in all of them.
     /// </summary>
-    internal static bool PicturesSeeThemselves(GGUFModel model) => model.Architecture == "gemma4" && model.GetMetadataInt("gemma4.embedding_length_per_layer_input", 0) == 0;
+    internal static bool PicturesSeeThemselves(GGUFModel model) => model.Architecture == "gemma3" || model.Architecture == "gemma4" && model.GetMetadataInt("gemma4.embedding_length_per_layer_input", 0) == 0;
+
+    /// <summary>Why this vision tower does not belong to this language model, or null when it does: the headers of both files say so, so an application that finds several in a folder can choose without loading any. Compares the kinds, the width
+    /// of a row (of the tensors: the key clip.vision.projection_dim is something else in some files, Ministral 3's among them) and the inner rows.</summary>
+    public static string? WhyTowerDoesNotFit(GGUFModel tower, GGUFModel model)
+    {
+        if (!IsVisionTower(tower)) return $"not a vision tower that runs here: architecture {tower.Architecture}, projector {VisionProjector(tower) ?? "none"}";
+        if (!TakesPictures(model)) return $"{model.Architecture}: this model takes no pictures here";
+        string projector = VisionProjector(tower)!, kind = model.Architecture.ToLowerInvariant();
+        bool kin = projector switch
+        {
+            "qwen3vl_merger" => kind is "qwen4exp" or "qwen35" or "qwen35moe" or "qwen3vl" or "qwen3vlmoe", "qwen2.5vl_merger" => kind == "qwen2vl", "gemma4v" or "gemma4uv" => kind == "gemma4", "gemma3" => kind == "gemma3", "inkling2v" => IsInkling(kind),
+            "pixtral" => IsMistral(model), _ => kind == "muse-glimmer",
+        };
+        if (!kin) return $"the vision tower is of the kind {projector}, the model of the kind {model.Architecture}: they do not belong together";
+        int width = (projector == "gemma3" ? FindTensor(tower, "mm.input_projection.weight")?.Shape[0] : (FindTensor(tower, "mm.2.weight") ?? FindTensor(tower, "mm.input_projection.weight"))?.Shape[1]) ?? 0, inner = tower.Tensors.Count(t => t.Name.StartsWith("v.deepstack.", StringComparison.Ordinal) && t.Name.EndsWith(".norm.weight", StringComparison.Ordinal));
+        if (width != model.EmbeddingLength) return $"the vision tower gives rows of {width}, the model's width is {model.EmbeddingLength}: they do not belong together";
+        return inner == InnerPictureLevels(model) ? null : $"the vision tower gives rows for {inner} inner blocks, the model takes {InnerPictureLevels(model)}: they do not belong together";
+    }
+
+    /// <summary>How many of the language model's first blocks get rows of their own for a picture, added to what they give: from inner blocks of the tower (Qwen3-VL's deepstack).</summary>
+    internal static int InnerPictureLevels(GGUFModel model) => model.Architecture is "qwen3vl" or "qwen3vlmoe" ? (int)model.GetMetadataInt($"{model.Architecture}.n_deepstack_layers", 0) : 0;
 
     /// <summary>The patches per side that Gemma 4's tower makes one row of.</summary>
     internal static int Gemma4Merge(GGUFModel model) => (int)model.GetMetadataInt("clip.vision.projector.scale_factor", 3);
@@ -102,10 +130,52 @@ public static partial class GGUFGraphBuilder
         t.Angles = t.Input(VisionAngles, -1, t.HeadDim); string order = t.Input(VisionOrder, -1, -1); t.Windows = (MuseGlimmerSide(model), order, b => b % 4 == 3 || b == t.Blocks - 1);
         string x = t.Run(t.Places(t.Patches()));
         // the patches of an output row, as [width, patches]: first all first values
-        x = t.Reshape(t.Node("Gather", "in_squares", Attrs("axis", 1L), x, order), "square_rows", 1, -1, square, width);
-        x = t.Reshape(t.Node("Transpose", "square_values", Attrs("perm", new long[] { 0, 1, 3, 2 }), x), "squares", 1, -1, (long)square * width);
+        x = t.SquaresByValue(t.Node("Gather", "in_squares", Attrs("axis", 1L), x, order));
         x = t.Node("Gelu", "merged_act", null, t.Linear("mm.0", x, "merged", square * width, first)); x = t.Node("Gelu", "adapted_act", null, t.Linear("mm.1", x, "adapted", first, second));
         t.Linear("mm.2", x, VisionOutput, second, wide); return t.Done(wide);
+    }
+
+    // Pixtral, the tower of Mistral's models (transformers modeling_pixtral.py and modeling_mistral3.py; llama.cpp tools/mtmd/models/pixtral.cpp): RMS norms, a gated SiLU MLP, no learned places; half of a head turns by the row and half by the
+    // column, with every other one of the rotary frequencies each. Since Mistral Small 3.1 the patches are normed behind the blocks and each square of 2 x 2 goes through a matrix; then two matrices with a GELU between them. The file also has
+    // the embedding of [IMG_BREAK], which stands behind each line of a picture: here it is a token of the prompt like any other (GgufVisionEncoder.BetweenLines).
+    private static (ModelGraph Graph, Dictionary<string, float[]> Weights, Dictionary<string, GGUFQuantizedWeight> QuantizedWeights, HashSet<string> TransposeOnUpload,
+        Dictionary<string, GGUFLowPWeight> LowPWeights) BuildPixtralVision(GGUFModel model)
+    {
+        var t = new TowerParts(model, PixtralMerge(model)) { RmsNorms = true, Silu = true, Apart = 1 }; int width = t.Width, inner = t.Side("mm.1.weight", 1), wide = t.Side("mm.2.weight", 1);
+        t.Needs("ffn_gate"); t.NeedsAll("v.pre_ln.weight"); if (t.Merge > 1) t.NeedsAll("mm.input_norm.weight", "mm.patch_merger.weight");
+        t.Angles = t.Input(VisionAngles, -1, t.HeadDim); string x = t.Run(t.Patches());
+        if (t.Has("mm.input_norm.weight")) x = t.Norm("mm.input_norm", x, "in_norm", width);
+        if (t.Has("mm.patch_merger.weight")) x = t.Linear("mm.patch_merger", t.SquaresByValue(x), "merged", t.Merge * t.Merge * width, width);
+        t.Linear("mm.2", t.Node("Gelu", "adapted_act", null, t.Linear("mm.1", x, "adapted", width, inner)), VisionOutput, inner, wide); return t.Done(wide);
+    }
+
+    /// <summary>Qwen2.5-VL: the patches per side of a window, 112 pixels in the original.</summary>
+    internal const int Qwen25Window = 8;
+
+    // Qwen2.5-VL (transformers modeling_qwen2_5_vl.py, Qwen2_5_VisionTransformerPretrainedModel; llama.cpp tools/mtmd/models/qwen2vl.cpp): RMS norms, a gated SiLU MLP, no learned places; every eighth block sees the whole picture, the others windows.
+    private static (ModelGraph Graph, Dictionary<string, float[]> Weights, Dictionary<string, GGUFQuantizedWeight> QuantizedWeights, HashSet<string> TransposeOnUpload,
+        Dictionary<string, GGUFLowPWeight> LowPWeights) BuildQwen25Vision(GGUFModel model)
+    {
+        var t = new TowerParts(model, (int)model.GetMetadataInt("clip.vision.spatial_merge_size", 2)) { RmsNorms = true, Silu = true }; int square = t.Merge * t.Merge * t.Width, inner = t.Side("mm.0.weight", 1), wide = t.Side("mm.2.weight", 1), every = (int)model.GetMetadataInt("clip.vision.n_wa_pattern", 0);
+        if (every <= 0 || Qwen25Window % t.Merge != 0) throw new NotSupportedException($"vision tower: every {every}th block sees the whole picture, squares of {t.Merge}"); t.Needs("ffn_gate"); t.NeedsAll("v.post_ln.weight");
+        t.Angles = t.Input(VisionAngles, -1, t.HeadDim); string order = t.Input(VisionOrder, -1, -1); t.Windows = (Qwen25Window, order, b => (b + 1) % every == 0);
+        string x = t.Squares(t.Node("Gather", "in_squares", Attrs("axis", 1L), t.Run(t.Patches()), order));
+        t.Linear("mm.2", t.Node("Gelu", "merged_act", null, t.Linear("mm.0", x, "merged", square, inner)), VisionOutput, inner, wide); return t.Done(wide);
+    }
+
+    /// <summary>The patches per side of Gemma 3's pictures, which all have one size.</summary>
+    internal static int Gemma3Side(GGUFModel model) => (int)(model.GetMetadataInt("clip.vision.image_size", 896) / Math.Max(1, model.GetMetadataInt("clip.vision.patch_size", 14)));
+
+    // Gemma 3 (transformers modeling_siglip.py and modeling_gemma3.py, Gemma3MultiModalProjector; llama.cpp tools/mtmd/models/siglip.cpp): SigLIP's tower for pictures of one size, a learned row for each patch, LayerNorms, an MLP without a gate; the
+    // mean of 4 x 4 patches, an RMS norm and a matrix, which the file has as the original does: a value of the row for each line, unlike all its others.
+    private static (ModelGraph Graph, Dictionary<string, float[]> Weights, Dictionary<string, GGUFQuantizedWeight> QuantizedWeights, HashSet<string> TransposeOnUpload,
+        Dictionary<string, GGUFLowPWeight> LowPWeights) BuildGemma3Vision(GGUFModel model)
+    {
+        var t = new TowerParts(model, Gemma4Merge(model) is var merge && model.Metadata.ContainsKey("clip.vision.projector.scale_factor") ? merge : 4) { Gelu = "tanh" }; int width = t.Width, side = Gemma3Side(model), wide = t.Side("mm.input_projection.weight", 0);
+        t.NeedsAll("v.post_ln.weight", "v.post_ln.bias"); NeedTensor(model, "v.position_embd.weight", width, side * side); NeedTensor(model, "mm.input_projection.weight", wide, width);
+        string x = t.Run(t.Node("Add", "placed", null, t.Patches(), t.Node("Gather", "pos", null, t.Table("v.position_embd.weight", side * side), t.Input(VisionPosition + 0, 1, -1))));
+        x = t.Node("ReduceMean", "pooled", new() { ["axes"] = MLJson.ToElement(new long[] { 2 }), ["keepdims"] = MLJson.ToElement(0L) }, t.Reshape(x, "blocks", 1, -1, t.Merge * t.Merge, width));
+        t.Node("MatMul", VisionOutput, null, t.Norm("mm.soft_emb_norm", x, "out_norm", width, rms: true), t.HostAs("mm.input_projection.weight", width, wide)); return t.Done(wide);
     }
 
     /// <summary>A table of which a run looks up some rows, as the bytes of the file: with F32 values too, so that a large one never passes through host memory. Only for a table that nothing else reads.</summary>

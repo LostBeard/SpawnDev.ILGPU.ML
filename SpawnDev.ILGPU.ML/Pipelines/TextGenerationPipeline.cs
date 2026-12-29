@@ -223,7 +223,10 @@ public class TextGenerationPipeline : IDisposable
             {
                 // Repetition penalty first (in-place on the CPU logits), THEN strategy sampling.
                 if (config!.RepetitionPenalty != 1.0f)
-                    TextGenerationSampler.ApplyRepetitionPenalty(logits, allTokens.ToArray(), config.RepetitionPenalty);
+                {
+                    var said = TextGenerationSampler.PenaltyWindow(allTokens.GetRange(promptTokens.Count, allTokens.Count - promptTokens.Count), 0, config.PenaltyRestFrom, config.PenaltyRestTo, out bool rests);
+                    if (!rests) TextGenerationSampler.ApplyRepetitionPenalty(logits, promptTokens.Concat(said).ToArray(), config.RepetitionPenalty);
+                }
                 nextToken = config.Strategy switch
                 {
                     "top_k" => TextGenerationSampler.TopK(logits, config.TopK, config.Temperature, rng),

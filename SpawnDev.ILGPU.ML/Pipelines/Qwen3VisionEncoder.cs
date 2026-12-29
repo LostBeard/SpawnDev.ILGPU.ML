@@ -4,27 +4,29 @@ using SpawnDev.ILGPU.ML.GGUF;
 namespace SpawnDev.ILGPU.ML.Pipelines;
 
 /// <summary>
-/// The vision tower of Qwen4 and Qwen3.5 (clip.projector_type = qwen3vl_merger): one row per 32 x 32 pixels, for the places of a picture's &lt;|image_pad|&gt; tokens. See Plans/qwen4-vision-2026-12-22.md.
+/// The vision tower of Qwen4, Qwen3.5 and Qwen3-VL (clip.projector_type = qwen3vl_merger): one row per 32 x 32 pixels, for the places of a picture's &lt;|image_pad|&gt; tokens. Qwen3-VL's gives rows for the first blocks of the language model too. See Plans/qwen4-vision-2026-12-22.md.
 /// </summary>
 public sealed class Qwen3VisionEncoder : GgufVisionEncoder
 {
     private readonly int _side;
+    internal override int Levels { get; }
 
     internal Qwen3VisionEncoder(InferenceSession session, Accelerator accelerator, GGUFModel model)
         : base(session, accelerator, model, merge: 2, width: model.Tensors.First(t => t.Name == "mm.2.bias").Shape[0], mean: .5f, std: .5f)
     {
         int rows = model.Tensors.First(t => t.Name == "v.position_embd.weight").Shape[1]; _side = (int)Math.Round(Math.Sqrt(rows));
         if (_side * _side != rows) throw new InvalidDataException($"v.position_embd.weight has {rows} rows, no square.");
+        Levels = 1 + model.Tensors.Count(t => t.Name.StartsWith("v.deepstack.", StringComparison.Ordinal) && t.Name.EndsWith(".norm.weight", StringComparison.Ordinal));
     }
 
     /// <summary>Loads the tower from an mmproj GGUF. The stream is read during the call only.</summary>
     public static new async Task<Qwen3VisionEncoder> CreateAsync(Accelerator accelerator, Stream mmproj, Action<string, int>? onProgress = null, CancellationToken ct = default)
     {
         var tower = await GgufVisionEncoder.CreateAsync(accelerator, mmproj, onProgress, ct).ConfigureAwait(false); if (tower is Qwen3VisionEncoder qwen) return qwen;
-        tower.Dispose(); throw new NotSupportedException("not a vision tower of Qwen4 or Qwen3.5: GgufVisionEncoder.CreateAsync loads it");
+        tower.Dispose(); throw new NotSupportedException("not a vision tower of Qwen4, Qwen3.5 or Qwen3-VL: GgufVisionEncoder.CreateAsync loads it");
     }
 
-    internal override (string? Before, string? Behind, int? Inside) Marks => (null, null, null);
+    internal override (string[] Before, string[] Behind, int? Inside) Marks => (Array.Empty<string>(), Array.Empty<string>(), null);
     private protected override (double Base, bool ColumnFirst, int First) Rotary => (10000.0, false, 0);
 
     /// <summary>The graph's position inputs for a picture: the four rows of the position table around each patch, in merge order, with their weights.</summary>

@@ -97,6 +97,13 @@ public sealed class PleEmbedSource
         return r;
     }
 
+    /// <summary>The tokens from position 0 on, of a context that came from a file: the rows of the next tokens depend on them.</summary>
+    internal void Remember(ReadOnlySpan<int> tokens)
+    {
+        if (tokens.Length > _history.Length) Array.Resize(ref _history, Math.Max(tokens.Length, _history.Length * 2));
+        tokens.CopyTo(_history);
+    }
+
     /// <summary>Table rows for <paramref name="tokens"/> at absolute positions pastLen.., [tokens * Heads], token-major.
     /// Records the tokens in the position-addressed history; positions before pastLen come from it.</summary>
     public int[] Rows(ReadOnlySpan<int> tokens, int pastLen)

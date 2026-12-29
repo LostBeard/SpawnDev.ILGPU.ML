@@ -12,7 +12,7 @@ namespace SpawnDev.ILGPU.ML;
 /// <param name="Architecture">The model's kind, as its file names it.</param>
 /// <param name="FileBytes">The download, and the space it takes in the browser's storage or on the disk. All files of a split model.</param>
 /// <param name="WeightBytes">The weights that go to the device when there is room for all of them.</param>
-/// <param name="ExpertBytes">The part of <paramref name="WeightBytes"/> that may stay outside, in the file or in host memory: the experts of a mixture of experts. 0 for other models.</param>
+/// <param name="ExpertBytes">The part of <paramref name="WeightBytes"/> that may stay outside, in the file or in host memory: the experts of a mixture of experts, where they are quantized (in 16-bit float or fp32 they are always on the device). 0 for other models.</param>
 /// <param name="WorkBytes">What the model takes beside its weights for a conversation of <paramref name="ContextTokens"/> tokens.</param>
 /// <param name="ContextTokens">The conversation's length that <paramref name="WorkBytes"/> is for.</param>
 /// <param name="FewestExpertBytes">The experts of one token: with less than this on the device the model does not run.</param>
@@ -31,28 +31,35 @@ public sealed record ModelNeeds(string Architecture, long FileBytes, long Weight
     public double ExpertShare(long deviceBytes) => deviceBytes >= DeviceBytes ? 1 : deviceBytes < LeastDeviceBytes ? 0 : (double)(deviceBytes - WorkBytes - (WeightBytes - ExpertBytes)) / ExpertBytes;
 
     /// <summary>The needs of <paramref name="model"/>, whose header was read from a stream of <paramref name="fileBytes"/> bytes. Reads no weights.</summary>
+    /// <param name="drafts">Count the model's draft block too, if it has one (Qwen4): its weights and its own K/V store. It is loaded by default on CUDA (<see cref="Pipelines.GgufGenerator.UseDrafts"/>), unless too few experts would fit beside it (<see cref="Pipelines.GgufGenerator.DraftsLeftOut"/>).</param>
     /// <exception cref="InvalidDataException">The header names weights that do not lie within <paramref name="fileBytes"/>: loading the file would fail as well, after its download.</exception>
-    public static ModelNeeds Of(GGUFModel model, long fileBytes, int contextTokens = 4096, KVCachePrecision kv = KVCachePrecision.F16)
+    public static ModelNeeds Of(GGUFModel model, long fileBytes, int contextTokens = 4096, KVCachePrecision kv = KVCachePrecision.F16, bool drafts = false)
     {
-        var graph = GraphOf(model, fileBytes); var tensors = model.Tensors.ToDictionary(t => t.Name); long experts = 0, fewest = 0;
+        drafts &= GGUFGraphBuilder.HasMtp(model); var graph = GraphOf(model, fileBytes, drafts); var tensors = model.Tensors.ToDictionary(t => t.Name); long experts = 0, fewest = 0;
         foreach (var node in graph.Nodes.Where(n => n.OpType == "MoE").DistinctBy(n => n.Inputs[ExpertStore.ExpertInputs[0]]))      // a looped block has a node for every pass
         {
-            long block = ExpertStore.TensorsOf(node.Inputs).Select(n => tensors[n]).Sum(t => GGMLTypes.TypeSize(t.Type, model.GetTensorElementCount(t)));
+            long block = ExpertStore.TensorsOf(node.Inputs).Select(n => tensors[n]).Where(t => ExpertStore.CanHold(t.Type)).Sum(t => GGMLTypes.TypeSize(t.Type, model.GetTensorElementCount(t)));
             experts += block; fewest += block / node.Attributes!["n_expert"].GetInt32() * node.Attributes["n_expert_used"].GetInt32();
         }
-        return new(model.Architecture, fileBytes, ExpertStore.WholeBytes(graph, model), experts, ExpertStore.WorkBytes(graph, model, contextTokens, kv, out _, out _), contextTokens, fewest);
+        return new(model.Architecture, fileBytes, ExpertStore.WholeBytes(graph, model), experts, ExpertStore.WorkBytes(graph, model, contextTokens, kv, out _, out _) + (drafts ? InferenceSession.DraftBytes(model, contextTokens, kv) : 0), contextTokens, fewest);
     }
 
     /// <summary>The needs of a model that is not built here: its sizes only, so that a page can show them beside the reason.</summary>
     internal static ModelNeeds OfSizes(GGUFModel model, long fileBytes, int contextTokens) => new(model.Architecture, fileBytes, model.Tensors.Sum(t => GGMLTypes.BytesInFile(model, t)), 0, 0, contextTokens, 0);
 
     /// <summary>The graph of a model whose header alone is there, or the exception that loading it ends with.</summary>
-    internal static Graph.ModelGraph GraphOf(GGUFModel model, long fileBytes)
+    internal static Graph.ModelGraph GraphOf(GGUFModel model, long fileBytes, bool drafts = false)
     {
         // the build notes the tensors it wants on the host instead of reading them, and of a model in a stream it notes where the others are: this stream has the size of the file and nothing to read
         var (before, source) = (model.DeferredHostReads, model.SourceStream); model.DeferredHostReads = new();
         var pooling = model.Pooling; if (pooling == null && GGUFGraphBuilder.PoolingOf(model) is { } how and not GgufPooling.None) model.Pooling = (how, true);      // a model of a kind that writes text can be one that makes vectors
-        try { model.SourceStream = new SizeOnly(fileBytes); return GGUFGraphBuilder.BuildGraph(model).Graph; }
+        try
+        {
+            model.SourceStream = new SizeOnly(fileBytes); if (!drafts) return GGUFGraphBuilder.BuildGraph(model).Graph;
+            var (trunk, block) = (GGUFGraphBuilder.BuildTrunkForMtp(model, null).Graph, GGUFGraphBuilder.BuildMtpGraph(model).Graph); var both = new Graph.ModelGraph { Name = trunk.Name };      // as the loader joins them
+            both.Nodes.AddRange(trunk.Nodes); both.Nodes.AddRange(block.Nodes); both.Outputs.AddRange(trunk.Outputs); foreach (var (name, shape) in trunk.Initializers.Concat(block.Initializers)) both.Initializers.TryAdd(name, shape);
+            return both;
+        }
         finally { model.DeferredHostReads = before; model.SourceStream = source; model.Pooling = pooling; }
     }
 

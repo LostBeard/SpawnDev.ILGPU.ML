@@ -51,6 +51,13 @@ public abstract partial class MLTestBase
         return shapes;
     }
 
+    // the compressed store is off by default
+    private sealed class CompressedKVCache : IDisposable
+    {
+        public CompressedKVCache() => Graph.GraphExecutor.CompressKVCache = true;
+        public void Dispose() => Graph.GraphExecutor.CompressKVCache = false;
+    }
+
     /// <summary>
     /// Load DistilGPT-2's with-past decoder and verify GraphExecutor auto-detects the KV cache pattern.
     /// </summary>
@@ -71,6 +78,7 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 600000)]
     public async Task TurboQuant_DistilGPT2_KVCacheAutoDetected() => await RunTest(async accelerator =>
     {
+        using var compressed = new CompressedKVCache();
         await using var model = await OpenSeekableModelStreamAsync(DistilGpt2WithPastUrl);
         using var session = await InferenceSession.CreateFromOnnxStreamAsync(
             accelerator, model, inputShapes: DistilGpt2StepShapes(1), enableOptimization: false);
@@ -111,6 +119,7 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 600000)]
     public async Task TurboQuant_DistilGPT2_KVCacheCaptures() => await RunTest(async accelerator =>
     {
+        using var compressed = new CompressedKVCache();
         const int pastSeq = 1;
         await using var model = await OpenSeekableModelStreamAsync(DistilGpt2WithPastUrl);
         using var session = await InferenceSession.CreateFromOnnxStreamAsync(
@@ -1157,6 +1166,7 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 600000, Category = "HeavyModel")]
     public async Task TurboQuant_WhisperDecoder_KVCacheAutoDetected() => await RunTest(async accelerator =>
     {
+        using var compressed = new CompressedKVCache();
         await using var model = await OpenSeekableModelStreamAsync(WhisperTinyWithPastUrl);
         using var session = await InferenceSession.CreateFromOnnxStreamAsync(accelerator, model,
             inputShapes: WhisperStepShapes(1), enableOptimization: false);
@@ -1204,6 +1214,7 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 600000, Category = "HeavyModel")]
     public async Task TurboQuant_WhisperDecoder_KVCacheCaptures() => await RunTest(async accelerator =>
     {
+        using var compressed = new CompressedKVCache();
         const int pastSeq = 1;
         await using var model = await OpenSeekableModelStreamAsync(WhisperTinyWithPastUrl);
         using var session = await InferenceSession.CreateFromOnnxStreamAsync(accelerator, model,
@@ -1580,6 +1591,7 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 600000, Category = "HeavyModel")]
     public async Task TurboQuant_GPT2_WithKVCache() => await RunTest(async accelerator =>
     {
+        using var compressed = new CompressedKVCache();
         int prefix = Gpt2Prompt.Length - 1;          // prefill 0..3, decode token 4
 
         // ── A: full forward over the whole prompt, base decoder, no cache ──

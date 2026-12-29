@@ -462,5 +462,6 @@ public sealed class Conv2DGemm : IDisposable
         _xNhwc?.Dispose(); _oNhwc?.Dispose(); _table?.Dispose(); _wPerm?.Dispose(); _biasHalf?.Dispose(); _wLo?.Dispose(); _oLo?.Dispose(); _tcScl?.Dispose(); _tcDummy?.Dispose(); _rowTable?.Dispose(); _partials?.Dispose();
         _tcScl = null; _tcDummy = null; _rowTable = null; _partials = null; _rowTableRows = 0;
         _xNhwc = _oNhwc = null; _table = null; _wPerm = _biasHalf = _wLo = null; _oLo = null;
+        _sk.Dispose();
     }
 }

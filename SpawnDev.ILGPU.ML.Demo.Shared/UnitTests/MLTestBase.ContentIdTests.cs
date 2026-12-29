@@ -200,4 +200,57 @@ public abstract partial class MLTestBase
         }
         finally { try { Directory.Delete(dir, true); } catch { } }
     });
+
+    /// <summary>As if neither the models host nor Hugging Face had answered when they were asked for a repository's published hashes. <see cref="ModelsHost.AskAgain"/> ends it.</summary>
+    private static void NobodyAnswers(string repo)
+    {
+        var hidden = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static; var trees = (Dictionary<string, Task<Dictionary<string, string>?>>)typeof(ModelsHost).GetField("HfTrees", hidden)!.GetValue(null)!; var manifests = typeof(ModelsHost).GetField("Manifests", hidden)!.GetValue(null)!;
+        var kind = typeof(ModelsHost).GetNestedType("MirrorManifest", System.Reflection.BindingFlags.NonPublic)!; var nothing = typeof(Task).GetMethod(nameof(Task.FromResult))!.MakeGenericMethod(kind).Invoke(null, new object?[] { null });
+        lock (trees) trees[repo + "@main"] = Task.FromResult<Dictionary<string, string>?>(null); lock (manifests) ((System.Collections.IDictionary)manifests)[repo] = nothing;
+    }
+
+    /// <summary>
+    /// An app that is ended when a download is stored whole and not compared yet (hashing a large model takes a while): the next open compares it. Damaged: removed, with the error. Whole: opened, and never compared again. Nobody
+    /// answers: opened unread, and compared once somebody does, without hashing it twice. An entry from before the mark existed is opened as it is. (Tuvok and Lore, 2026-12-27)
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task ContentId_Desktop_AnAppEndedBeforeTheComparison_ComparesAtTheNextOpen() => await RunTest(async accelerator =>
+    {
+        if (OperatingSystem.IsBrowser()) throw new UnsupportedTestException("HttpClientModelSource is the desktop's");
+        const string repo = "onnx-community/Kokoro-82M-v1.0-ONNX", file = "voices/af_bella.bin"; var dir = Path.Combine(AppContext.BaseDirectory, "_contentid-ended-" + Guid.NewGuid().ToString("N")[..8]);
+        int compared = 0; void Count(string _) => compared++; void End(string _) => throw new InvalidOperationException("the app is ended");
+        try
+        {
+            using var handler = new DamagingHandler(); using var http = new HttpClient(handler); string published = (await ModelsHost.MirrorContentIdAsync(ModelsHost.GetUrl(repo, file)) ?? await ModelsHost.HuggingFaceContentIdAsync(repo, file))?.Sha256 ?? throw new UnsupportedTestException("neither host answers");
+            // each start of the app: a store and a source of its own
+            (FileModelStore Store, HttpClientModelSource Source, string Key) Start() { var st = new FileModelStore(dir); var so = new HttpClientModelSource(http, st); return (st, so, so.CacheKey(repo, file)); }
+            async Task EndedAsync(bool damaged)
+            {
+                var (st, so, k) = Start(); await st.RemoveAsync(k); handler.Damage = damaged; HttpClientModelSource.BeforeCompare = End;
+                try { (await so.OpenAsync(repo, file)).Dispose(); throw new Exception("setup: the app was not ended"); } catch (InvalidOperationException ex) when (ex.Message.Contains("the app is ended")) { }
+                handler.Damage = false; HttpClientModelSource.BeforeCompare = Count; compared = 0;
+                if (!(await st.GetStateAsync(k)).Complete || await st.GetUncomparedAsync(k) != IUncomparedStore.NotHashed) throw new Exception($"the entry does not say that it was not compared: {await st.GetUncomparedAsync(k) ?? "nothing"}");
+            }
+            async Task<string> ReadAsync(HttpClientModelSource so) { await using var s = await so.OpenAsync(repo, file); using var ms = new MemoryStream(); await s.CopyToAsync(ms); return Sha256Hex(ms.ToArray()); }
+
+            await EndedAsync(damaged: true); var (store, source, key) = Start(); int before = handler.Requests; string? said = null;
+            try { await ReadAsync(source); } catch (IOException ex) { said = ex.Message; }
+            if (said == null || !said.Contains(published)) throw new Exception($"damaged, and the app ended: it was opened, or the error does not say why ({said ?? "no error"})"); if (handler.Requests != before || (await store.GetStateAsync(key)).Exists) throw new Exception("it was loaded again unasked, or is still there");
+
+            await EndedAsync(damaged: false); (store, source, key) = Start(); if (await ReadAsync(source) != published || compared != 1) throw new Exception($"whole: other bytes, or compared {compared} times"); if (await store.GetUncomparedAsync(key) != null) throw new Exception("whole and compared, and still marked");
+            (store, source, key) = Start(); await ReadAsync(source); if (compared != 1 || handler.Requests != before + 1) throw new Exception($"a compared file is compared or loaded again ({compared}, {handler.Requests - before})");
+
+            // nobody answers at the open: unread, and still marked. Then somebody does.
+            await EndedAsync(damaged: true); NobodyAnswers(repo); (store, source, key) = Start(); if (await ReadAsync(source) == published) throw new Exception("setup: nothing was changed"); if (compared != 0 || await store.GetUncomparedAsync(key) == null) throw new Exception("nobody answered: it was hashed for nothing, or the mark is gone");
+            ModelsHost.AskAgain(repo, "main"); (store, source, key) = Start(); said = null; try { await ReadAsync(source); } catch (IOException ex) { said = ex.Message; } if (said == null) throw new Exception("damaged, and not noticed when somebody answered again");
+            // nobody answers right after the download: its hash is kept, and only compared later
+            NobodyAnswers(repo); (store, source, key) = Start(); await ReadAsync(source); if (await store.GetUncomparedAsync(key) != published) throw new Exception($"the hash is not kept for later: {await store.GetUncomparedAsync(key) ?? "nothing"}");
+            ModelsHost.AskAgain(repo, "main"); (store, source, key) = Start(); await ReadAsync(source); if (await store.GetUncomparedAsync(key) != null) throw new Exception("compared later, and still marked");
+
+            // from before the mark: no word in the entry, so nothing is read or asked
+            await store.SetStateAsync(key, HuggingFaceClient.GetDownloadUrl(repo, file), (await store.GetStateAsync(key)).BytesWritten, (await store.GetStateAsync(key)).BytesWritten, true, null); compared = 0; (store, source, key) = Start(); await ReadAsync(source); if (compared != 0) throw new Exception("an entry of an earlier version is hashed at its next open");
+            string line = "ended before the comparison: damaged removed, whole compared once; no answer: opened, compared later; an older entry opened as it is"; Console.WriteLine("[ContentId] " + line); return line;
+        }
+        finally { HttpClientModelSource.BeforeCompare = null; ModelsHost.AskAgain(repo, "main"); try { Directory.Delete(dir, true); } catch { } }
+    });
 }

@@ -172,5 +172,6 @@ public sealed class ClipVisionEncoder : IDisposable
         _owned.Clear();
         _w.Dispose();
         _k.Dispose();
+        _sd.Dispose();
     }
 }

@@ -42,8 +42,24 @@ public enum KVCachePrecision
 /// token position; per FusedAttention node it <see cref="Write"/>s the new K/V at [atToken, atToken+nTokens)
 /// then reads <see cref="PackedK"/>/<see cref="PackedV"/> (f32) for the kernel. Prefill = first Write at 0.
 /// </summary>
-public sealed class GGUFDecodeKVCache : IDisposable
+public sealed class GGUFDecodeKVCache : IDisposable, Pipelines.IPrefixRows
 {
+    // for a file (PrefixFile): the keys, then the values, of every block that has a store. A row is a token's [kvHeads, hd]
+    private (int Layer, bool Key)[]? _arrays;
+    private (int Layer, bool Key)[] Arrays => _arrays ??= Enumerable.Range(0, _layers.Length).Where(l => _layers[l].KvHeads > 0).SelectMany(l => ValuesAreKeys ? new[] { (l, true) } : new[] { (l, true), (l, false) }).ToArray();
+    string Pipelines.IPrefixRows.ValueType => _precision.ToString();
+    int[] Pipelines.IPrefixRows.RowBytes => Array.ConvertAll(Arrays, a => _layers[a.Layer].KvHeads * _layers[a.Layer].HeadDim * (_narrow == null ? 4 : 2));
+    Task Pipelines.IPrefixRows.ReadAsync(int array, int row, Memory<byte> into)
+    {
+        var (l, key) = Arrays[array]; var lc = _layers[l]; long at = (long)row * lc.KvHeads * lc.HeadDim;
+        return _narrow?.ReadAsync(l, key, at, into) ?? Pipelines.PrefixFile.ReadAsync((key ? lc.Kf : lc.Vf)!.View, at, into);
+    }
+    void Pipelines.IPrefixRows.Write(int array, int row, ReadOnlySpan<byte> from)
+    {
+        var (l, key) = Arrays[array]; var lc = _layers[l]; long at = (long)row * lc.KvHeads * lc.HeadDim;
+        if (_narrow != null) _narrow.Write(l, key, at, from); else Pipelines.PrefixFile.Write((key ? lc.Kf : lc.Vf)!.View, at, from);
+    }
+
     private readonly Accelerator _accelerator;
     private readonly int _maxSeqLen;
     private readonly KVCachePrecision _precision;
@@ -72,6 +88,8 @@ public sealed class GGUFDecodeKVCache : IDisposable
         Task WriteAsync(int layer, ArrayView1D<float, Stride1D.Dense> k, ArrayView1D<float, Stride1D.Dense> v, long at, long count);
         Task WidenAsync(int layer, bool isKey, ArrayView1D<float, Stride1D.Dense> to);
         Tensor Wrap(int layer, bool isKey, int[] shape, string name);
+        Task ReadAsync(int layer, bool isKey, long at, Memory<byte> into);
+        void Write(int layer, bool isKey, long at, ReadOnlySpan<byte> from);
     }
 
     // 16-bit path (ONE path, all backends): a CONTIGUOUS element-wise convert kernel (write-index == thread-index
@@ -89,6 +107,8 @@ public sealed class GGUFDecodeKVCache : IDisposable
 
         public long DeviceBytes => _k.Concat(_v).Distinct().Sum(b => b?.LengthInBytes ?? 0) + (_scratch?.LengthInBytes ?? 0);
         public void Allocate(int layer, long values, bool once) { _k[layer] = cache._accelerator.Allocate1D<T>(values); _v[layer] = once ? _k[layer] : cache._accelerator.Allocate1D<T>(values); }
+        public Task ReadAsync(int layer, bool isKey, long at, Memory<byte> into) => Pipelines.PrefixFile.ReadAsync((isKey ? _k : _v)[layer]!.View, at, into);
+        public void Write(int layer, bool isKey, long at, ReadOnlySpan<byte> from) => Pipelines.PrefixFile.Write((isKey ? _k : _v)[layer]!.View, at, from);
         public Tensor Wrap(int layer, bool isKey, int[] shape, string name) => Tensor.FromLowP((isKey ? _k : _v)[layer]!.View, type, shape, name);
 
         // Converts into a CONTIGUOUS scratch (the kernel writes its OWN index: WebGL-safe), then one copy scratch → store. K and V share the scratch, so V waits for K's copy.

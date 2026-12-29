@@ -42,6 +42,7 @@ public abstract partial class MLTestBase
             Sf(await PictureDecoder.DecodeAsync([1, 2, 3, 4, 5, 6, 7, 8, 9]) == null, "bytes that are no picture gave one");
             PictureDecoder.Other = f => Task.FromResult<DecodedPicture?>(f == jpeg ? new DecodedPicture(1, 1, [1, 2, 3, 4]) : null);
             Sf(await PictureDecoder.DecodeAsync(jpeg) is { Width: 1, Rgba: [1, 2, 3, 4] }, "the decoder given for JPEG was not used");
+            try { await PictureDecoder.DecodeAsync([0xFF, 0xD8, 0xFF, 0xE0, 9]); throw new Exception("a damaged JPEG file was not refused"); } catch (NotSupportedException e) when (e.Message.Contains("damaged")) { }
         }
         finally { PictureDecoder.Other = before; }
     });

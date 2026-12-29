@@ -205,5 +205,6 @@ public sealed class Ltx2VideoEncoder : IDisposable
         _mean.Dispose(); _std.Dispose(); _zeros.Dispose();
         _sw.Dispose();
         _dk.Dispose();
+        _sk.Dispose();
     }
 }

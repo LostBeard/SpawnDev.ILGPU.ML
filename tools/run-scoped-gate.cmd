@@ -39,7 +39,8 @@ setlocal
 if "%~1"=="" echo ERROR: arg 1 must be the PMT_FILTER value & exit /b 2
 if "%~2"=="" echo ERROR: arg 2 must be the log basename & exit /b 2
 cd /d "%~dp0.."
-set "PMT_EXCLUDE_CATEGORIES=none"
+rem  A caller that sets PMT_EXCLUDE_CATEGORIES=HeavyModel keeps the large-model tests out: run 533 (12-28) had 19 of them on seven lanes, hours on the slow ones.
+if not defined PMT_EXCLUDE_CATEGORIES set "PMT_EXCLUDE_CATEGORIES=none"
 set "PMT_FILTER=%~1"
 set "PMT_PARALLEL=off"
 rem  ⚠️ ARG 3 (optional) = PMT_CONSOLE_LOG substring. PMT summarises browser console output to

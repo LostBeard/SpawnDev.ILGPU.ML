@@ -146,6 +146,35 @@ public static class TextGenerationSampler
     }
 
     /// <summary>
+    /// The tokens of an answer that its next token is penalised for: the last <paramref name="lastN"/> (0 or less: all) of those outside the passages from <paramref name="from"/> to <paramref name="to"/>, both ends belonging
+    /// to the passage (<see cref="GenerationConfig.PenaltyRestFrom"/>). None while a passage is open (<paramref name="rests"/>).
+    /// </summary>
+    internal static int[] PenaltyWindow(IReadOnlyList<int> said, int lastN, int? from, int? to, out bool rests)
+    {
+        var outside = OutsidePassages(said, from, to, out rests);
+        if (rests) return Array.Empty<int>();
+        int count = lastN > 0 ? Math.Min(lastN, outside.Count) : outside.Count; var window = new int[count];
+        for (int i = 0; i < count; i++) window[i] = outside[outside.Count - count + i];
+        return window;
+    }
+
+    /// <summary>The tokens of an answer outside its passages, also while one is open (<paramref name="rests"/>): what the device's ring holds.</summary>
+    internal static IReadOnlyList<int> OutsidePassages(IReadOnlyList<int> said, int? from, int? to, out bool rests)
+    {
+        rests = false;
+        if (from == null) return said;
+        var kept = new List<int>(said.Count);
+        foreach (int token in said)
+        {
+            bool inside = rests || token == from;
+            if (token == from) rests = true;
+            if (token == to) rests = false;
+            if (!inside) kept.Add(token);
+        }
+        return kept;
+    }
+
+    /// <summary>
     /// Apply repetition penalty to logits for tokens that have already appeared.
     /// Reduces the probability of repeating tokens.
     /// </summary>
@@ -277,6 +306,16 @@ public class GenerationConfig
 
     /// <summary>Repetition penalty (>1.0 reduces repetition).</summary>
     public float RepetitionPenalty { get; set; } = 1.0f;
+
+    /// <summary>
+    /// The token that opens a passage in which neither the repetition nor the presence penalty is applied, and <see cref="PenaltyRestTo"/> the one that closes it: for a tool call the ids of its opening and closing tokens.
+    /// JSON repeats its quotes, braces and names, and a penalty breaks it. The passage and its two ends are not counted afterwards either: the text behind a call may repeat what the call said.
+    /// Null (the default): the penalties always apply. A passage that is never closed goes on to the end. Counts in generated tokens only.
+    /// </summary>
+    public int? PenaltyRestFrom { get; set; }
+
+    /// <summary>The token that ends the passage begun by <see cref="PenaltyRestFrom"/>; the penalties apply again to the token after it.</summary>
+    public int? PenaltyRestTo { get; set; }
 
     /// <summary>How many of the MOST RECENT generated tokens the repetition penalty applies to
     /// (Ollama's repeat_last_n; 64 matches its default). 0 or negative = penalize the entire

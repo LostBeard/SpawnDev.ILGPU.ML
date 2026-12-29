@@ -82,5 +82,6 @@ internal sealed class AceStepEncoderLayers : IDisposable
         foreach (var b in _buffers) b.Dispose();
         _buffers.Clear();
         _k.Dispose();
+        _u.Dispose();
     }
 }

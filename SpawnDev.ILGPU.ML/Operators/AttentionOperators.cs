@@ -406,7 +406,7 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisp
     {
         if (UseTiledFlash && (_dit ??= new Trellis2.DiTKernels(reg.Accelerator)).TryAttentionSeqMajor(q, k, v, output, heads, queries, keys, headDim, scale)) return;
         long wide = (long)heads * headDim, most = queries, pairs = (long)heads * keys;
-        if (reg.Accelerator.AcceleratorType is not (AcceleratorType.CPU or AcceleratorType.Wasm) && pairs * queries > Trellis2.DiTKernels.MaxAttentionPairsPerDispatch)
+        if (reg.Accelerator.AcceleratorType is not (AcceleratorType.CPU or AcceleratorType.Wasm or AcceleratorType.Velocity) && pairs * queries > Trellis2.DiTKernels.MaxAttentionPairsPerDispatch)
         {
             int step = 1; while (wide * step % 64 != 0) step *= 2;      // WebGPU binds a view only where it begins on 256 bytes
             most = Math.Max(step, Trellis2.DiTKernels.MaxAttentionPairsPerDispatch / pairs / step * step);
@@ -436,7 +436,7 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisp
     }
 
     /// <summary>
-    /// Gemma 4's blocks with a window (transformers, create_masks_for_vision_model): a picture's tokens see the picture to its end, words see what came before them, and nobody sees further back than the window. The queries go in stretches, words as
+    /// Gemma 3's blocks and Gemma 4's with a window (transformers, create_masks_for_vision_model): a picture's tokens see the picture to its end, words see what came before them, and nobody sees further back than the window. The queries go in stretches, words as
     /// ever, those of a picture with its last token as the last key.
     /// </summary>
     private void WholePictures(OnnxOpContext ctx, Kernels.ContextPictures pictures, int nHeads, int kvHeads, int headDim, int seqQ, int keys, int window, int first, float scale, int stride)
@@ -448,7 +448,7 @@ public class FusedAttentionOperator(OperatorRegistry reg) : IOnnxOperator, IDisp
             end = p == null ? seqQ : Math.Min(seqQ, (inside ? p.End : p.Start) - first);
             if (inside && (p!.End > first + seqQ || p.End > keys)) throw new InvalidOperationException($"the tokens {first} to {first + seqQ - 1} end inside the picture of the tokens {p.Start} to {p.End - 1}, whose tokens see each other: they belong into one run");
             // The kernel's window reaches as far ahead as back, and a picture can be longer than it. With both its middle and its width moved by `ahead`, it ends as far back as it should.
-            int n = end - at, last = inside ? p!.End : first + end, ahead = inside ? Math.Max(0, (p!.End - here - window + 1) / 2) : 0; long from = (long)at * wide, count = (long)n * wide;
+            int n = end - at, last = inside ? p!.End : first + end, ahead = inside ? (int)Math.Max(0, ((long)p!.End - here - window + 1) / 2) : 0; long from = (long)at * wide, count = (long)n * wide;
             // WebGPU binds a view only where it begins on 256 bytes
             bool aligned = from % 64 == 0; var asked = q.Data.SubView(from, count); var given = output.SubView(from, count);
             if (!aligned) { asked = ctx.Pool.Rent(new[] { (int)count }).Data.SubView(0, count); asked.CopyFrom(q.Data.SubView(from, count)); given = ctx.Pool.Rent(new[] { (int)count }).Data.SubView(0, count); }

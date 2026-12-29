@@ -100,5 +100,6 @@ public sealed class AceStepCodeDecoder : IDisposable
         _layers.Dispose();
         foreach (var b in new[] { _z, _p, _e, _h, _n, _cos, _sin }) b.Dispose();
         _w.Dispose();
+        _u.Dispose();
     }
 }

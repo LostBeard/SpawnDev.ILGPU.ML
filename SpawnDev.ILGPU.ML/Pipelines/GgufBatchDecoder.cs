@@ -205,7 +205,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     // device draws: the token each sequence drew last (the next step's input, by sequence), its copy for the captures' restores, the draw parameters
     // (seed, force the full-row path), top-p, and two read rings (WebGPU keeps one staging buffer per source buffer, so two reads in flight need two sources)
     private MemoryBuffer1D<int, Stride1D.Dense>? _seqIds, _seqIdsSnap, _drawI;
-    // the repetition penalty's window: per sequence the tokens it drew, [MaxBatch counts][MaxBatch rings of _repCap], appended by the draw kernel (so it follows
+    // the repetition penalty's window: per sequence the tokens it drew, [MaxBatch counts][MaxBatch rings of _repCap][MaxBatch flags: the penalties rest], written by the draw kernel (so it follows
     // pipelined and captured steps without the host); its copy for the captures' restores
     private MemoryBuffer1D<int, Stride1D.Dense>? _rep, _repSnap;
     private int _repCap;
@@ -238,7 +238,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     private int Chunks => (Vocab + Chunk - 1) / Chunk;
     private int CandStride => 2 * Candidates + 1 + Chunks;      // per row: values, ids (as floats), tokens at the floor, mass partial sums
 
-    private GgufBatchDecoder(Accelerator accelerator, GGUFModel model, Stream stream, int maxSeq, int maxBatch)
+    private GgufBatchDecoder(Accelerator accelerator, GGUFModel model, Stream stream, int maxSeq, int maxBatch, bool halfKv)
     {
         _acc = accelerator; _model = model; _stream = stream; _mm = new FusedDequantMatMul(accelerator); _norm = new NormalizationKernels(accelerator);
         string a = model.Architecture;
@@ -291,7 +291,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         _inv = inv; _invFreq = Own(_acc.Allocate1D(inv));
         int kvC = KvHeads * HeadDim;
         long kvElems = (long)maxBatch * maxSeq * kvC;
-        _kv = Own(HalfKvCache ? new KvStore<global::ILGPU.Half>(_acc, Layers, kvElems) : (KvStore)new KvStore<float>(_acc, Layers, kvElems));
+        _kv = Own(halfKv ? new KvStore<global::ILGPU.Half>(_acc, Layers, kvElems) : (KvStore)new KvStore<float>(_acc, Layers, kvElems));
         KvCacheBytes = _kv.Bytes;
     }
 
@@ -328,6 +328,8 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         public abstract void Scores(int l, int n, FV q, IV seqs, FV scores, int R, int nk, int H, int D, int kvH, int maxSeq, int p, int mode, float scale);
         public abstract void Pv(int l, int n, FV scores, IV seqs, FV o, int R, int nk, int H, int D, int kvH, int maxSeq, int mode);
         public abstract void Fork(int l, int n, long count, long region);
+        public abstract Task ReadAsync(int l, bool key, long at, Memory<byte> into);
+        public abstract void Write(int l, bool key, long at, ReadOnlySpan<byte> from);
         public abstract void Dispose();
     }
     private sealed class KvStore<T> : KvStore where T : unmanaged, System.Numerics.INumber<T>
@@ -422,6 +424,8 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         public override void Pv(int l, int n, FV scores, IV seqs, FV o, int R, int nk, int H, int D, int kvH, int maxSeq, int mode) =>
             (_pv ??= _a.LoadAutoGroupedStreamKernel<Index1D, FV, ArrayView1D<T, Stride1D.Dense>, IV, FV, int, int, int, int, int, int, int>(PvImpl<T>))(
                 n, scores, _v[l].View, seqs, o, R, nk, H, D, kvH, maxSeq, mode);
+        public override Task ReadAsync(int l, bool key, long at, Memory<byte> into) => PrefixFile.ReadAsync((key ? _k : _v)[l].View, at, into);
+        public override void Write(int l, bool key, long at, ReadOnlySpan<byte> from) => PrefixFile.Write((key ? _k : _v)[l].View, at, from);
         public override void Fork(int l, int n, long count, long region)
         {
             _fork ??= _a.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, Stride1D.Dense>, long, long>(ForkImpl<T>);
@@ -454,13 +458,16 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     }
 
     /// <summary>Load from a stream whose header was already parsed into <paramref name="model"/> (the bytes are not parsed twice).</summary>
-    public static async Task<GgufBatchDecoder> CreateAsync(Accelerator accelerator, Stream gguf, GGUFModel model, int maxSeq, int maxBatch, Action<string, int>? onProgress = null,
-        CancellationToken ct = default)
+    public static Task<GgufBatchDecoder> CreateAsync(Accelerator accelerator, Stream gguf, GGUFModel model, int maxSeq, int maxBatch, Action<string, int>? onProgress = null,
+        CancellationToken ct = default) => CreateAsync(accelerator, gguf, model, maxSeq, maxBatch, HalfKvCache, onProgress, ct);
+
+    /// <summary>The same with the K / V caches in 16 or 32 bits for this decoder alone (<see cref="HalfKvCache"/> is the default of all).</summary>
+    internal static async Task<GgufBatchDecoder> CreateAsync(Accelerator accelerator, Stream gguf, GGUFModel model, int maxSeq, int maxBatch, bool halfKv, Action<string, int>? onProgress, CancellationToken ct)
     {
         if (!gguf.CanSeek) throw new ArgumentException("the GGUF stream must be seekable");
         model.RequireAllFiles();
         model.SourceStream = gguf;
-        var d = new GgufBatchDecoder(accelerator, model, gguf, maxSeq, maxBatch) { _progress = onProgress };
+        var d = new GgufBatchDecoder(accelerator, model, gguf, maxSeq, maxBatch, halfKv) { _progress = onProgress };
         foreach (var t in model.Tensors) d._totalBytes += GGMLTypes.TypeSize(t.Type, model.GetTensorElementCount(t));
         try { await d.LoadAsync(ct).ConfigureAwait(false); }
         catch { d.Dispose(); throw; }
@@ -1296,7 +1303,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     {
         if (_rep != null && _repCap >= window) return;
         _repCap = Math.Max(window, _repCap);
-        _rep = Own(_acc.Allocate1D<int>((long)MaxBatch * (_repCap + 1)));       // the old one stays owned: a queued dispatch may read it
+        _rep = Own(_acc.Allocate1D<int>((long)MaxBatch * (_repCap + 2)));       // the old one stays owned: a queued dispatch may read it
         _bufGen++;                                                              // captured steps (WebGPU plans, CUDA graphs) bound the old one: capture again
         _rep.MemSetToZero();
         _bufGen++;
@@ -1503,6 +1510,18 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     // last token is never in it: drawing token k needs token k - 1 as an input, so k tokens prove k - 1 of them reached the cache (a step queued ahead may have
     // written one more row, which a later prefill simply overwrites)
     private int[]? _cacheIds;
+    internal int[]? CachedIds { get => _cacheIds; set => _cacheIds = value; }
+
+    /// <summary>Sequence 0's rows for a file (<see cref="GgufGenerator.SavePrefixAsync"/>): the keys and the values of block after block, a row a token.</summary>
+    internal IPrefixRows PrefixRows => new SequenceRows(this);
+    private sealed class SequenceRows(GgufBatchDecoder of) : IPrefixRows
+    {
+        private readonly int _values = of.KvHeads * of.HeadDim;
+        public string ValueType => of._kv.IsHalf ? "F16" : "F32";
+        public int[] RowBytes { get; } = Enumerable.Repeat(of.KvHeads * of.HeadDim * (of._kv.IsHalf ? 2 : 4), 2 * of.Layers).ToArray();
+        public Task ReadAsync(int array, int row, Memory<byte> into) => of._kv.ReadAsync(array / 2, array % 2 == 0, (long)row * _values, into);
+        public void Write(int array, int row, ReadOnlySpan<byte> from) => of._kv.Write(array / 2, array % 2 == 0, (long)row * _values, from);
+    }
 
     /// <summary>Copy sequence 0's cache (the prompt) into sequences 1..count-1: <paramref name="count"/> live sequences from now on, all at the same position.</summary>
     public void Fork(int count)
@@ -1677,10 +1696,11 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     /// <para>
     /// <paramref name="repetitionPenalty"/> (1 = off) applies to the drawn steps after this one, per sequence, over its last <paramref name="repeatLastN"/> drawn tokens
     /// (0 or less: all of them; this draw starts the window): each distinct token's logit is divided by the penalty when positive, multiplied when not
-    /// (<see cref="TextGenerationSampler.ApplyRepetitionPenalty"/>), before the candidates and the draw.
+    /// (<see cref="TextGenerationSampler.ApplyRepetitionPenalty"/>), before the candidates and the draw. It and the presence penalty rest from a drawn <paramref name="penaltyRestFrom"/>
+    /// to a drawn <paramref name="penaltyRestTo"/>, and what was drawn there never joins the window (<see cref="GenerationConfig.PenaltyRestFrom"/>).
     /// </para>
     /// </summary>
-    public void Draw(float topP, int seed, float repetitionPenalty = 1f, int repeatLastN = 64, int topK = 0, float minP = 0f, float presencePenalty = 0f)
+    public void Draw(float topP, int seed, float repetitionPenalty = 1f, int repeatLastN = 64, int topK = 0, float minP = 0f, float presencePenalty = 0f, int? penaltyRestFrom = null, int? penaltyRestTo = null)
     {
         if (_lastRows == 0) throw new InvalidOperationException("no forward to draw from");
         if (!SupportsDeviceDraws(_acc)) throw new NotSupportedException($"device draws need groups of {DrawGroup} threads ({_acc.AcceleratorType}): use SampleAsync");
@@ -1689,7 +1709,8 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         int window = repeatLastN > 0 ? repeatLastN : MaxSeq;
         EnsurePenaltyWindow(window);
         _rep!.View.SubView(0, MaxBatch).MemSetToZero();                          // every sequence's window starts empty
-        _drawI!.View.SubView(0, DrawSettingCount).CopyFromCPU(DrawSettings(seed, ForceFullRowDraws, window, _repCap, MaxBatch, topK, topP, repetitionPenalty, minP, presencePenalty));
+        _rep.View.SubView((long)MaxBatch * (_repCap + 1), MaxBatch).MemSetToZero();   // and no penalty rests
+        _drawI!.View.SubView(0, DrawSettingCount).CopyFromCPU(DrawSettings(seed, ForceFullRowDraws, window, _repCap, MaxBatch, topK, topP, repetitionPenalty, minP, presencePenalty, penaltyRestFrom, penaltyRestTo));
         _penOn = repetitionPenalty != 1f || presencePenalty != 0f;
         var seqs = _lastPrefill ? Enumerable.Range(0, Batch).ToArray() : _lastSeqs;
         PutSequences(seqs);
@@ -1739,18 +1760,19 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     /// <paramref name="temperature"/> &lt;= 0, else temperature then nucleus (top-p), each sequence with its own uniforms (<see cref="DeviceSampling"/>:
     /// <see cref="DrawUniform"/>(<paramref name="seed"/>, sequence, position) on the device; off: a <see cref="Random"/>(seed + sequence) on the host). A sequence ends
     /// at a stop token or after <paramref name="maxNew"/> tokens and then leaves the batch (the steps after it run the live sequences only). Returns the generated token
-    /// ids per sequence (stop token excluded). <paramref name="onToken"/> gets (sequence, token) as they are sampled, <paramref name="onFinished"/> the sequence when it ends.
+    /// ids per sequence (stop token excluded). A sequence gives the same tokens beside one or more others; the last one left runs on the kernels for one row, which round differently, so a sampled answer can take
+    /// another way from there on. <paramref name="onToken"/> gets (sequence, token) as they are sampled, <paramref name="onFinished"/> the sequence when it ends.
     /// <paramref name="repetitionPenalty"/> / <paramref name="repeatLastN"/>: as for <see cref="Draw"/>, over each sequence's own generated tokens (the host-draw path
     /// reads the rows to apply it).
     /// </summary>
     public async Task<int[][]> GenerateAsync(int[] promptIds, int n, int maxNew, float temperature, float topP, int seed, IReadOnlyCollection<int> stopIds,
         Action<int, int>? onToken = null, Action<int>? onFinished = null, CancellationToken ct = default, float repetitionPenalty = 1f, int repeatLastN = 64,
-        bool reusePrefix = false, Func<int, int, ValueTask<bool>>? shouldContinue = null, int topK = 0, float minP = 0f, float presencePenalty = 0f)
+        bool reusePrefix = false, Func<int, int, ValueTask<bool>>? shouldContinue = null, int topK = 0, float minP = 0f, float presencePenalty = 0f, int? penaltyRestFrom = null, int? penaltyRestTo = null)
     {
         await PrefillAsync(promptIds, temperature, reusePrefix, ct).ConfigureAwait(false);
         Fork(n);
         var outs = Enumerable.Range(0, n).Select(_ => new List<int>()).ToArray();
-        try { return await GenerateForkedAsync(outs, n, maxNew, temperature, topP, seed, stopIds, onToken, onFinished, ct, repetitionPenalty, repeatLastN, shouldContinue, topK, minP, presencePenalty).ConfigureAwait(false); }
+        try { return await GenerateForkedAsync(outs, n, maxNew, temperature, topP, seed, stopIds, onToken, onFinished, ct, repetitionPenalty, repeatLastN, shouldContinue, topK, minP, presencePenalty, penaltyRestFrom, penaltyRestTo).ConfigureAwait(false); }
         finally
         {
             // what sequence 0's cache rows now hold, for the next reusePrefix prefill (also after a cancel: the rows written so far are valid)
@@ -1767,7 +1789,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
 
     private async Task<int[][]> GenerateForkedAsync(List<int>[] outs, int n, int maxNew, float temperature, float topP, int seed, IReadOnlyCollection<int> stopIds,
         Action<int, int>? onToken, Action<int>? onFinished, CancellationToken ct, float repetitionPenalty, int repeatLastN, Func<int, int, ValueTask<bool>>? shouldContinue, int topK,
-        float minP = 0f, float presencePenalty = 0f)
+        float minP = 0f, float presencePenalty = 0f, int? penaltyRestFrom = null, int? penaltyRestTo = null)
     {
         var done = new bool[n];
         LastStopTokens = Enumerable.Repeat(-1, n).ToArray();
@@ -1805,10 +1827,9 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                     for (int r = 0; r < live.Length; r++)
                     {
                         var o = outs[live[r]];
-                        int take = repeatLastN > 0 ? Math.Min(repeatLastN, o.Count) : o.Count;
                         var row = new float[Vocab];
                         Array.Copy(rowsAll, (long)r * Vocab, row, 0, Vocab);
-                        var window = o.GetRange(o.Count - take, take).ToArray();
+                        var window = TextGenerationSampler.PenaltyWindow(o, repeatLastN, penaltyRestFrom, penaltyRestTo, out _);
                         TextGenerationSampler.ApplyRepetitionPenalty(row, window, repetitionPenalty);
                         TextGenerationSampler.ApplyPresencePenalty(row, window, presencePenalty);
                         next[live[r]] = SampleLogits(row, 0, Vocab, temperature, topP, rngs[live[r]].NextDouble(), topK, minP);
@@ -1820,7 +1841,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         // device draws, one step ahead: step P (its inputs the tokens drawn for P, its draws the tokens for P + 1) is queued before the tokens for P are read, so the
         // device always has the next step while the host streams the last one (an asynchronous read: WebGPU; a read that has already completed is handed out first,
         // below). A sequence that drew a stop token rides one step more on that overlapped path (its row is thrown away), then leaves the batch.
-        Draw(temperature > 0f ? topP : 1f, seed, repetitionPenalty, repeatLastN, temperature > 0f ? topK : 0, temperature > 0f ? minP : 0f, presencePenalty);
+        Draw(temperature > 0f ? topP : 1f, seed, repetitionPenalty, repeatLastN, temperature > 0f ? topK : 0, temperature > 0f ? minP : 0f, presencePenalty, penaltyRestFrom, penaltyRestTo);
         var live2 = Enumerable.Range(0, n).ToArray();
         Task<int[]>? pending = ReadDrawnAsync(), ahead = null;
         try
@@ -2068,7 +2089,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     /// the ring holds), the ring <paramref name="ringCapacity"/> tokens long (0: the longest window; shorter, the ring wraps as the decoder's does). Returns the token per row.
     /// </summary>
     public static async Task<int[]> DrawRowsAsync(Accelerator accelerator, float[] logits, int rows, int vocab, float temperature, float topP, int seed, int position, bool forceFullRow = false,
-        int[][]? windows = null, float repetitionPenalty = 1f, int repeatLastN = 0, int ringCapacity = 0, int topK = 0, float minP = 0f, float presencePenalty = 0f)
+        int[][]? windows = null, float repetitionPenalty = 1f, int repeatLastN = 0, int ringCapacity = 0, int topK = 0, float minP = 0f, float presencePenalty = 0f, int? penaltyRestFrom = null, int? penaltyRestTo = null)
     {
         if (!SupportsDeviceDraws(accelerator)) throw new NotSupportedException($"device draws need groups of {DrawGroup} threads");
         if (logits.Length != (long)rows * vocab) throw new ArgumentException("rows x vocab logits");
@@ -2085,15 +2106,18 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         using var cand = acc.Allocate1D<float>((long)rows * S);
         using var seqs = acc.Allocate1D(Enumerable.Range(0, rows).ToArray());
         using var pos = acc.Allocate1D(new[] { position - 1, 0 });
+        var rests = new bool[rows];
+        if (windows != null) windows = windows.Select((w, r) => TextGenerationSampler.OutsidePassages(w, penaltyRestFrom, penaltyRestTo, out rests[r]).ToArray()).ToArray();
         int W = ringCapacity > 0 ? ringCapacity : Math.Max(1, windows?.Max(w => w.Length) ?? 1), active = repeatLastN > 0 ? repeatLastN : W;
-        var repHost = new int[rows + rows * W];
+        var repHost = new int[rows * (W + 2)];
         for (int r = 0; windows != null && r < rows; r++)
         {
             repHost[r] = windows[r].Length;
+            repHost[rows * (W + 1) + r] = rests[r] ? 1 : 0;
             for (int j = 0; j < windows[r].Length; j++) repHost[rows + r * W + j % W] = windows[r][j];
         }
         using var rep = acc.Allocate1D(repHost);
-        using var dI = acc.Allocate1D(DrawSettings(seed, forceFullRow, active, W, rows, topK, topP, repetitionPenalty, minP, presencePenalty));
+        using var dI = acc.Allocate1D(DrawSettings(seed, forceFullRow, active, W, rows, topK, topP, repetitionPenalty, minP, presencePenalty, penaltyRestFrom, penaltyRestTo));
         using var ids = acc.Allocate1D<int>(Math.Max(64, rows));
         bool group = TopKGroupDefault(acc) && TopKGroupFits(acc);
         var chunkMax = acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, IV, int, int, int>(SpawnDev.ILGPU.ML.Kernels.TopKKernels.ChunkMaxImpl);
@@ -2119,9 +2143,9 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     }
 
     // what the draw and the penalty kernels read of a draw's settings; the fractions as their bits
-    private const int DrawSettingCount = 10;
-    private static int[] DrawSettings(int seed, bool fullRow, int window, int ring, int maxBatch, int topK, float topP, float repetitionPenalty, float minP, float presencePenalty) =>
-        new[] { seed, fullRow ? 1 : 0, window, ring, maxBatch, topK, BitConverter.SingleToInt32Bits(topP), BitConverter.SingleToInt32Bits(repetitionPenalty), BitConverter.SingleToInt32Bits(minP), BitConverter.SingleToInt32Bits(presencePenalty) };
+    private const int DrawSettingCount = 12;
+    private static int[] DrawSettings(int seed, bool fullRow, int window, int ring, int maxBatch, int topK, float topP, float repetitionPenalty, float minP, float presencePenalty, int? penaltyRestFrom, int? penaltyRestTo) =>
+        new[] { seed, fullRow ? 1 : 0, window, ring, maxBatch, topK, BitConverter.SingleToInt32Bits(topP), BitConverter.SingleToInt32Bits(repetitionPenalty), BitConverter.SingleToInt32Bits(minP), BitConverter.SingleToInt32Bits(presencePenalty), penaltyRestFrom ?? -1, penaltyRestTo ?? -1 };
 
     // a step's input under device draws: row r is the token its sequence drew last
     private static void GatherIdsImpl(Index1D r, IV seqIds, IV seqs, IV ids) => ids[r] = seqIds[seqs[r]];
@@ -2370,10 +2394,19 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         if (t == 0)
         {
             seqIds[seq] = tok;
-            // the token joins its sequence's penalty window (rep: [MB counts][MB rings of W]; drawI[3] = W, drawI[4] = MB)
+            // the token joins its sequence's penalty window (rep: [MB counts][MB rings of W][MB flags]; drawI[3] = W, drawI[4] = MB)
             int W = drawI[3], MB = drawI[4], c = rep[seq];
-            rep[MB + seq * W + c % W] = tok;
-            rep[seq] = c + 1;
+            // drawI[10] opens a passage in which the penalties rest, drawI[11] closes it (-1: no such token); neither end nor what is between joins the window (TextGenerationSampler.PenaltyWindow)
+            int flag = MB * (W + 1) + seq, rests = rep[flag];
+            bool outside = (rests == 0) & (tok != drawI[10]);
+            if (tok == drawI[10]) rests = 1;
+            if (tok == drawI[11]) rests = 0;
+            rep[flag] = rests;
+            if (outside)
+            {
+                rep[MB + seq * W + c % W] = tok;
+                rep[seq] = c + 1;
+            }
         }
     }
 
@@ -2387,7 +2420,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         if ((pen == 1f) & (pres == 0f)) return;
         int W = drawI[3], MB = drawI[4], ii = i, r = ii / W, k = ii % W;
         int seq = seqs[r], c = rep[seq], n = Math.Min(Math.Min(c, drawI[2]), W);
-        if (k >= n) return;
+        if ((k >= n) | (rep[MB * (W + 1) + seq] != 0)) return;
         int b = MB + seq * W, tok = rep[b + (c - 1 - k) % W];
         bool dup = false;
         for (int k2 = 0; k2 < k; k2++)

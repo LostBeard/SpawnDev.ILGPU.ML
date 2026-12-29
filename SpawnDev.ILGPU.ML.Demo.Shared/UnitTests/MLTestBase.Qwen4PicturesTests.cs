@@ -241,6 +241,51 @@ public abstract partial class MLTestBase
     });
 
     /// <summary>
+    /// The tower comes when the chat already runs: into a model whose experts lie in a pool, which gives up a third for it. The conversation goes on from where it was, text and pictures get the answers of a model that had its tower from the
+    /// start, and a tower that breaks off while it is read leaves everything as it was.
+    /// </summary>
+    [TestMethod(Timeout = 600000)]
+    public async Task Qwen4Pictures_TheTower_ComesLater() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator);
+        using var _simt = PinSimtGemm();
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        var bytes = await http.GetByteArrayAsync("test-models/qwen4exp-tiny-mtp.gguf"); var towerBytes = await http.GetByteArrayAsync("test-models/qwen3vision-tiny.gguf"); var model = GGUF.GGUFParser.ParseHeader(new MemoryStream(bytes));
+        var p = JsonDocument.Parse(await http.GetStringAsync("test-models/qwen3vision-tiny.expected.json")).RootElement.GetProperty("pictures").EnumerateArray()
+            .Select(p => (Rgb: Convert.FromBase64String(p.GetProperty("rgb").GetString()!), Width: p.GetProperty("width").GetInt32(), Height: p.GetProperty("height").GetInt32())).First();
+        int pad = (int)model.GetMetadataInt("qwen4exp.ple.image_token_id"); var rnd = new Random(6); int Id() { int t; do t = rnd.Next(8, 512); while (t == pad); return t; }
+        var text = Enumerable.Range(0, 24).Select(_ => Id()).ToArray(); var config = new Preprocessing.GenerationConfig { MaxNewTokens = accelerator.AcceleratorType == AcceleratorType.CPU ? 4 : 12 };
+        async Task<int[]> Ask(Pipelines.GgufGenerator gen, int[] prompt, bool picture)
+        {
+            if (!picture) return (await gen.GenerateAsync(prompt, config)).GeneratedTokenIds;
+            ((Pipelines.Qwen3VisionEncoder)gen.Vision!).MinPixels = 1024; using var rows = await gen.Vision.EncodeAsync(p.Rgb, p.Width, p.Height); return (await gen.GenerateAsync(prompt, config, pictures: new[] { rows })).GeneratedTokenIds;
+        }
+        int[] first, second, seen, more = Enumerable.Range(0, 5).Select(_ => Id()).ToArray(), withPicture;
+        using (var whole = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 128, drafts: false, mmproj: new MemoryStream(towerBytes), expertCacheBytes: 0))
+        {
+            first = await Ask(whole, text, false); second = text.Concat(first).Concat(more).ToArray(); withPicture = second.Append(pad).Concat(more).ToArray(); seen = await Ask(whole, withPicture, true); more = await Ask(whole, second, false);
+        }
+        long pool = ModelNeeds.Of(model, bytes.Length).ExpertBytes * 3 / 4;
+        using var gen = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 128, drafts: false, expertCacheBytes: pool, pictures: true); var store = gen.Session.Experts ?? throw new Exception("no pool: this tests nothing");
+        gen.PlacesToGoOn = _ => (0, text.Length - 4);       // the model has states of one cursor and no chat template: a question asked again goes on from here
+        void Same(string what, int[] got, int[] want) { if (!got.SequenceEqual(want)) throw new Exception($"{what}: {string.Join(" ", got)}, with a tower from the start {string.Join(" ", want)}"); }
+        Same("before the tower", await Ask(gen, text, false), first); long had = store.DeviceBytes; long weights = await Pipelines.GgufVisionEncoder.WeightBytesAsync(new MemoryStream(towerBytes), default); store.FreeToUse = weights - had / 3;
+
+        // a tower that cannot be read to its end
+        string? why = null; try { await gen.AddVisionAsync(new FailAtStream(new MemoryStream(towerBytes), towerBytes.Length - 1000, () => { })); } catch (Exception e) when (e.ToString().Contains(FailAtStream.Message, StringComparison.Ordinal)) { why = e.Message; }
+        if (why == null || gen.Vision != null || store.DeviceBytes != had) throw new Exception($"a tower that broke off: {why ?? "no error"}, tower {gen.Vision}, pool {store.DeviceBytes} of {had} bytes");
+        Same("behind the tower that broke off", await Ask(gen, second, false), more);
+
+        await gen.AddVisionAsync(new MemoryStream(towerBytes)); long has = store.DeviceBytes; if (has > had * 2 / 3 || has < had / 2) throw new Exception($"the pool has {has} of {had} bytes, a third should have gone");
+        int came = Enumerable.Range(0, store.Blocks).Sum(b => Enumerable.Range(0, store.Experts).Count(e => store.IsOnDevice(b, e))); if (came < store.Slots / 2) throw new Exception($"{came} experts in {store.Slots} slots behind the change: the ones in use did not come back");
+        Same("text behind the tower", await Ask(gen, second, false), more); int reused = gen.LastReusedPrefix; if (reused == 0) throw new Exception("the conversation was read again");
+        Same("a picture", await Ask(gen, withPicture, true), seen);
+        foreach (var (what, act) in new (string, Func<Task>)[] { ("a second tower", () => gen.AddVisionAsync(new MemoryStream(towerBytes))), ("a model loaded without a place for pictures", async () => { using var plain = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 64, drafts: false); await plain.AddVisionAsync(new MemoryStream(towerBytes)); }) })
+        { bool refused = false; try { await act(); } catch (InvalidOperationException) { refused = true; } if (!refused) throw new Exception($"{what} was taken"); }
+        Console.WriteLine($"[qwen4 pictures] {accelerator.AcceleratorType}: a tower of {weights >> 10} KB came later, the pool went from {had >> 10} to {has >> 10} KB, {came} experts came back, {reused} tokens reused");
+    });
+
+    /// <summary>
     /// A load that fails gives the memory of the weights back that it had put on the device: at its last step (this llama has no tokenizer, which the generator finds out last), and when the file breaks off inside a weight, as
     /// at a stop or a lost connection (the session engine left every quantized weight behind). On the batch decoder and on the session engine.
     /// </summary>
@@ -282,13 +327,15 @@ public abstract partial class MLTestBase
     [TestMethod]
     public async Task GgufGenerator_VisionTowerForAnotherModel_IsRefused() => await RunTest(async accelerator =>
     {
-        var bytes = BuildTinyQuantizedLlamaGGUF(256, 32, 320, 64, new Random(3));
+        var bytes = BuildTinyQuantizedLlamaGGUF(256, 32, 320, 64, new Random(3)); var tower = await (GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available")).GetByteArrayAsync("test-models/qwen3vision-tiny.gguf");
         foreach (var engine in new[] { Pipelines.GgufEngine.Auto, Pipelines.GgufEngine.Generator, Pipelines.GgufEngine.BatchDecoder })
         {
-            try { using var gen = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 64, engine: engine, mmproj: new MemoryStream(new byte[64])); }
-            catch (NotSupportedException e) when (e.Message.Contains("pictures")) { continue; }
+            try { using var gen = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 64, engine: engine, mmproj: new MemoryStream(tower)); }
+            catch (NotSupportedException) { continue; }
             throw new Exception($"{engine}: a llama took a vision tower");
         }
+        try { using var gen = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 64, engine: Pipelines.GgufEngine.Generator, mmproj: new MemoryStream(new byte[64])); } catch (InvalidOperationException e) when (e.Message.Contains("Not a GGUF file")) { return; }
+        throw new Exception("64 zeros passed for a vision tower");
     });
 
     /// <summary>The precision a caller asks for is the K/V store's, in the loader and in the generator, and an answer comes out of each; the generator holds less with 16 bits a value than with fp32.</summary>
@@ -307,5 +354,21 @@ public abstract partial class MLTestBase
             bytesOf[precision] = gen.DeviceBytes;
         }
         if (Math.Max(bytesOf[KVCachePrecision.F16], bytesOf[KVCachePrecision.BF16]) >= bytesOf[KVCachePrecision.F32]) throw new Exception(string.Join(", ", bytesOf.Select(b => $"{b.Key} {b.Value} bytes")));
+    });
+
+    /// <summary>The same on the batch decoder, which knows 16 and 32 bits: asked for BF16 it keeps F16, and says so.</summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task GgufGenerator_KvPrecision_ReachesTheBatchDecoder() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType is not (AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.WebGPU)) throw new UnsupportedTestException("the batch decoder runs on CUDA, OpenCL and WebGPU");
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); var bytes = await http.GetByteArrayAsync("test-train/tiny-llama-f16.gguf"); var prompt = Enumerable.Range(0, 20).Select(i => (i * 7 + 5) % 32).ToArray(); var bytesOf = new Dictionary<KVCachePrecision, long>();
+        foreach (var (asked, holds) in new[] { (KVCachePrecision.F16, KVCachePrecision.F16), (KVCachePrecision.BF16, KVCachePrecision.F16), (KVCachePrecision.F32, KVCachePrecision.F32) })
+        {
+            using var gen = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), 64, engine: Pipelines.GgufEngine.BatchDecoder, kvPrecision: asked);
+            if (gen.KvPrecision != holds) throw new Exception($"asked for {asked}, the store holds {gen.KvPrecision}");
+            var ids = (await gen.GenerateAsync(prompt, new Preprocessing.GenerationConfig { MaxNewTokens = 3 })).GeneratedTokenIds; if (ids.Length is < 1 or > 3) throw new Exception($"{asked}: {ids.Length} tokens");
+            bytesOf[asked] = gen.BatchDecoder!.KvCacheBytes;
+        }
+        if (bytesOf[KVCachePrecision.F32] != 2 * bytesOf[KVCachePrecision.F16] || bytesOf[KVCachePrecision.BF16] != bytesOf[KVCachePrecision.F16]) throw new Exception(string.Join(", ", bytesOf.Select(b => $"{b.Key} {b.Value} bytes")));
     });
 }

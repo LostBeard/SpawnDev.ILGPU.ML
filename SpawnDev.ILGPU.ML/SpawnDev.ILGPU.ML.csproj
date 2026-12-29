@@ -4,14 +4,14 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>5.8.87</Version>
+		<Version>5.8.88</Version>
     <!-- ILGPU's build-time precompiler: the [PrecompiledKernel] kernels' WGSL embedded in this DLL, registered by ILGPU on first use (no app setup). 12-11: a cold
          SD 1.5 visit in Chrome spent 0.5-2 s generating each of the large conv / linear / matmul kernels, each a page block. -->
     <SpawnDevPrecompileShaders>true</SpawnDevPrecompileShaders>
     <SpawnDevPrecompilePackaging>Embedded</SpawnDevPrecompilePackaging>
     <!-- the precompiler's staging files go to obj, not wwwroot: Embedded ships them inside the DLL (a wwwroot copy would also ship as static web assets) -->
     <SpawnDevPrecompileOutDir>$(MSBuildProjectDirectory)\obj\_shaders</SpawnDevPrecompileOutDir>
-		<PackageReleaseNotes>v5.8.87 - Dory 2.0, Inkling 2, Nemotron 3, Mamba 2 and many more GGUF models, every GGUF weight type, chats in each model's own format with reasoning and tool calls apart from the answer, text embeddings and rerankers (GgufEmbedder), a more precise K/V store. See CHANGELOG.md.</PackageReleaseNotes>
+		<PackageReleaseNotes>v5.8.88 - Pictures for Ministral 3, Qwen3-VL, Qwen2.5-VL and Gemma 3, and a vision tower that loads only when the first picture comes. Language models on the processor (Velocity) read and write many times faster. A long system text can be saved to a file and loaded again. Fixes: models that did not load in a web worker without storage, a Blazor AOT crash, memory left on the device after unloading. See CHANGELOG.md.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>
@@ -44,8 +44,8 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<PackageReference Include="SpawnDev.SpawnJS" Version="3.0.22" />
-		<PackageReference Include="SpawnDev.ILGPU" Version="5.4.101" />
+		<PackageReference Include="SpawnDev.SpawnJS" Version="3.0.23" />
+		<PackageReference Include="SpawnDev.ILGPU" Version="5.4.102" />
 	</ItemGroup>
 
 	<ItemGroup>

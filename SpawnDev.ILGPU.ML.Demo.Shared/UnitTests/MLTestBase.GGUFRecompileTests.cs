@@ -99,7 +99,7 @@ public abstract partial class MLTestBase
     /// K-quant super-block per row keeps every backend fast while still exercising the full
     /// fused-dequant path end-to-end.</summary>
     private static byte[] BuildTinyQuantizedLlamaGGUF(int embd, int vocab, int ffn, int ctx, Random rng,
-        string arch = "llama", int slidingWindow = 0, bool backwards = false, (string Key, object Value)[]? more = null, GGMLType? table = null)
+        string arch = "llama", int slidingWindow = 0, bool backwards = false, (string Key, object Value)[]? more = null, GGMLType? table = null, GGMLType? linears = null)
     {
         // ── Tensor payloads (GGUF storage order: [N rows][K contiguous], ne fastest-first) ──
         byte[] F32Bytes(int count, float center = 0f, float spread = 0.5f)
@@ -138,6 +138,8 @@ public abstract partial class MLTestBase
             tensors[0] = ("token_embd.weight", new long[] { embd, vocab }, type, QRows(type, embd, vocab)); tensors.Add(("output.weight", new long[] { embd, vocab }, GGMLType.Q6_K, QRows(GGMLType.Q6_K, embd, vocab)));
             tensors[tensors.FindIndex(t => t.Name == "blk.0.ffn_down.weight")] = ("blk.0.ffn_down.weight", new long[] { ffn, embd }, GGMLType.Q4_K, QRows(GGMLType.Q4_K, ffn, embd));
         }
+        if (linears is { } all)                  // every matrix and the table (which is the output matrix too) in this type
+            for (int i = 0; i < tensors.Count; i++) if (tensors[i].Ne.Length == 2) tensors[i] = (tensors[i].Name, tensors[i].Ne, all, QRows(all, (int)tensors[i].Ne[0], (int)tensors[i].Ne[1]));
         if (backwards) tensors.Reverse();        // the order in the file is the maker's choice
 
         var metadata = new (string Key, object Value)[]
@@ -190,6 +192,9 @@ public abstract partial class MLTestBase
                 case int[] a: bw.Write((uint)9); bw.Write((uint)5); bw.Write((ulong)a.Length); foreach (int x in a) bw.Write(x); break;   // GGUFValueType.Array of Int32
                 case float[] a: bw.Write((uint)9); bw.Write((uint)6); bw.Write((ulong)a.Length); foreach (float x in a) bw.Write(x); break;   // GGUFValueType.Array of Float32
                 case string[] a: bw.Write((uint)9); bw.Write((uint)8); bw.Write((ulong)a.Length); foreach (string x in a) WriteStr(x); break;   // GGUFValueType.Array of String
+                case uint[] a: bw.Write((uint)9); bw.Write((uint)4); bw.Write((ulong)a.Length); foreach (uint x in a) bw.Write(x); break;   // GGUFValueType.Array of UInt32
+                case ulong[] a: bw.Write((uint)9); bw.Write((uint)10); bw.Write((ulong)a.Length); foreach (ulong x in a) bw.Write(x); break;   // GGUFValueType.Array of UInt64
+                case ulong u: bw.Write((uint)10); bw.Write(u); break;   // GGUFValueType.UInt64
                 case bool[] flags: bw.Write((uint)9); bw.Write((uint)7); bw.Write((ulong)flags.Length); foreach (bool x in flags) bw.Write(x); break;   // GGUFValueType.Array of Bool
                 default: throw new ArgumentException($"unsupported test metadata type {value.GetType()}");
             }

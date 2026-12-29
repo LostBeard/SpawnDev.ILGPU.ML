@@ -19,7 +19,7 @@ public sealed class Inkling2VisionEncoder : GgufVisionEncoder
     /// <summary>The most rows of one picture. The original knows no limit; 1,024 rows are 1280 x 1280 pixels.</summary>
     public override int MaxTokens { get => _maxTokens; set => _maxTokens = value is >= 1 and <= 16384 ? value : throw new ArgumentOutOfRangeException(nameof(value), $"{value} rows for a picture: 1 to 16384"); }
 
-    internal override (string? Before, string? Behind, int? Inside) Marks => (null, null, null);
+    internal override (string[] Before, string[] Behind, int? Inside) Marks => (Array.Empty<string>(), Array.Empty<string>(), null);
     private protected override (double Base, bool ColumnFirst, int First) Rotary => (10000.0, true, 1);     // row 0, column 0 is the class row's place
     private protected override float Outside => -1f;
     private protected override bool ShowsAlpha => true;

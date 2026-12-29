@@ -174,8 +174,11 @@ public class HttpModelDownloader
         {
             bool Hit(ModelStoreState s) => s.Complete && (SameSource(s.SourceRef, url) || string.IsNullOrEmpty(s.SourceRef));
             var state = await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false);
+            // Stored whole, but its page was ended before the hash was compared, or the site did not answer then: that comes first now, as if it had just arrived, so under the same lock
+            async Task<string?> UncomparedAsync(ModelStoreState s) => CheckDownloads && Hit(s) && _store is IUncomparedStore h ? await h.GetUncomparedAsync(key, cancellationToken).ConfigureAwait(false) : null;
+            string? uncompared = await UncomparedAsync(state).ConfigureAwait(false);
             // One tab at a time loads an entry (the gate above is this page's only). The others wait and show how far it is; then they find the model stored, or go on from where a tab that was closed has stopped.
-            if (!Hit(state) && _store is IExclusiveModelStore shared)
+            if ((!Hit(state) || uncompared != null) && _store is IExclusiveModelStore shared)
             {
                 // not at the first try: another tab's sweep, or a removal, has an entry for a moment only
                 bool again = false; for (long seen = -1; (alone = await shared.TryHoldAsync(key, cancellationToken).ConfigureAwait(false)) == null; again = true)
@@ -185,7 +188,9 @@ public class HttpModelDownloader
                     await Task.Delay(250, cancellationToken).ConfigureAwait(false);
                 }
                 state = await _store.GetStateAsync(key, cancellationToken).ConfigureAwait(false);
+                uncompared = await UncomparedAsync(state).ConfigureAwait(false);
             }
+            if (uncompared != null) await CompareLaterAsync(url, key, uncompared, cancellationToken).ConfigureAwait(false);
 
             // Hit: complete, and either from this URL or from nowhere. An empty SourceRef means the entry
             // was handed to the store directly (a torrent stream, a picked file); re-downloading it over
@@ -254,7 +259,9 @@ public class HttpModelDownloader
                 progress?.Report(new ModelDownloadProgress(st.TotalBytes, st.TotalBytes, false));
                 return new FetchRangeStream(url, st.TotalBytes);
             }
-            await RecordContentIdAsync(key, cancellationToken).ConfigureAwait(false);
+            BeforeCompare?.Invoke(key);
+            if (_hashed.TryRemove(key, out var hashed) && await CheckAsync(url, key, hashed.Sha256, hashed.WhyNot, cancellationToken).ConfigureAwait(false)) _fetchedFrom.TryRemove(key, out _);
+            else await RecordContentIdAsync(key, cancellationToken).ConfigureAwait(false);
             return await OpenOrThrowAsync(key, cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -299,6 +306,104 @@ public class HttpModelDownloader
         {
             Console.WriteLine($"[HttpModelDownloader] {key}: no content id recorded ({ex.Message})");   // the model is fine; only cross-peer sharing of it is off
         }
+    }
+
+    /// <summary>
+    /// Holds a download in a browser against the sha256 that the models host or Hugging Face publishes, as <see cref="HttpClientModelSource"/> does on the desktop: the bytes are hashed in a worker while they arrive, outside the
+    /// .NET heap. A file whose hash is neither of the published ones is removed, and the download fails with an <see cref="IOException"/>. When there is no hash (no worker here, a store that keeps no
+    /// <see cref="IHashStateStore">states</see>) or nothing is published, the file stays, and the console says that it was not checked. Default false until its speed is known on phones.
+    /// </summary>
+    public static bool CheckDownloads { get; set; }
+
+    /// <summary>What <see cref="CheckDownloads"/> found for the most recent download: the sha256 that is published for it too, or null and in <see cref="LastNotChecked"/> why there is none.</summary>
+    public string? LastCheckedSha256 { get; private set; }
+    /// <summary>Why the most recent download was not checked; null when it was, or when <see cref="CheckDownloads"/> is off.</summary>
+    public string? LastNotChecked { get; private set; }
+
+    /// <summary>Tests: called when a file is stored whole and before its hash is compared; what it throws ends the open there, as a page that is closed does.</summary>
+    internal static Action<string>? BeforeCompare;
+
+    /// <summary>The finished hash: for the comparison that follows, and in the entry before it counts as complete, for a page that does not live to see it.</summary>
+    private async Task KeepHashOfAsync(string key, (string? Sha256, string? WhyNot) hash, CancellationToken ct)
+    {
+        _hashed[key] = hash;
+        if (hash.Sha256 is { } sha && _store is IUncomparedStore marks) await marks.SetUncomparedAsync(key, sha, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Tests: changes a part before it is written, as a bad line or host would.</summary>
+    internal static Action<string, long, Uint8Array>? DamagePart;
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string? Sha256, string? WhyNot)> _hashed = new(StringComparer.Ordinal);
+
+    /// <summary>How long the open of a stored model waits for the published hashes, when its own was never compared. Without an answer the model opens, and the next open asks again.</summary>
+    internal static TimeSpan CompareLaterWaits { get; set; } = TimeSpan.FromSeconds(5);
+
+    private async Task CompareLaterAsync(string url, string key, string sha, CancellationToken ct)
+    {
+        if (HuggingFaceFileOf(url) is { } file)
+        {
+            // both lists are asked for once in a page, so the comparison finds the answers of these two
+            var answers = Task.WhenAll(ModelsHost.MirrorContentIdAsync(HuggingFaceClient.GetDownloadUrl(file.Repo, file.Path, file.Revision)), ModelsHost.HuggingFaceContentIdAsync(file.Repo, file.Path, file.Revision));
+            if (await Task.WhenAny(answers, Task.Delay(CompareLaterWaits, ct)).ConfigureAwait(false) != answers)
+            {
+                ct.ThrowIfCancellationRequested(); LastCheckedSha256 = null; LastNotChecked = "the site that publishes it did not answer; the next time this model is opened, it is compared";
+                Console.WriteLine($"[HttpModelDownloader] {key}: not checked against a published sha256: {LastNotChecked}"); return;
+            }
+        }
+        await CheckAsync(url, key, sha, null, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>The hash of a finished download against what is published for it. The rules are those of HttpClientModelSource.CheckAndRecordAsync. True: it is one of them, and recorded.</summary>
+    private async Task<bool> CheckAsync(string url, string key, string? sha, string? whyNot, CancellationToken ct)
+    {
+        LastCheckedSha256 = LastNotChecked = null;
+        if (sha == null) return NotChecked(whyNot ?? "there is no hash");
+        if (HuggingFaceFileOf(url) is not { } file) { await SettledAsync().ConfigureAwait(false); return NotChecked("nobody publishes a sha256 for this address"); }
+        _fetchedFrom.TryGetValue(key, out var from); bool mirrorServed = from != null && ModelsHost.GetFallbackUrl(from) != null;
+        string mirrorUrl = HuggingFaceClient.GetDownloadUrl(file.Repo, file.Path, file.Revision);
+        for (int asked = 0; ; asked++)      // a second time with fresh answers: the lists may be older than the file
+        {
+            if (asked > 0) ModelsHost.AskAgain(file.Repo, file.Revision);
+            var mirrored = await ModelsHost.MirrorContentIdAsync(mirrorUrl).ConfigureAwait(false);
+            var original = mirrored?.Sha256 == sha ? null : await ModelsHost.HuggingFaceContentIdAsync(file.Repo, file.Path, file.Revision).ConfigureAwait(false);
+            if (mirrored?.Sha256 == sha || original?.Sha256 == sha)
+            {
+                LastCheckedSha256 = sha;
+                if (_store is IContentIdStore ids)
+                    try { await ids.SetContentIdAsync(key, new ModelContentId(sha, mirrored is { } same && same.Sha256 == sha ? same.Commit : original?.Commit), ct).ConfigureAwait(false); }
+                    catch (Exception ex) when (ex is not OperationCanceledException) { Console.WriteLine($"[HttpModelDownloader] {key}: no content id recorded ({ex.Message})"); }     // the model is fine all the same
+                await SettledAsync().ConfigureAwait(false);
+                return true;
+            }
+            if (original == null && !(mirrorServed && mirrored != null))
+            {
+                if (!await ModelsHost.HuggingFaceAnsweredAsync(file.Repo, file.Revision).ConfigureAwait(false)) return NotChecked("the site that publishes it did not answer; the next time this model is opened, it is compared");
+                await SettledAsync().ConfigureAwait(false);
+                return NotChecked("the source of these bytes publishes no sha256 for them");
+            }
+            if (asked == 0) continue;
+            await _store.RemoveAsync(key, ct).ConfigureAwait(false);
+            throw new ModelDamagedException($"{file.Repo}/{file.Path} arrived damaged and was removed: its sha256 is {sha}, published are {string.Join(" and ", new[] { mirrored is { } m ? $"{m.Sha256} (models host)" : null,
+                original is { } o ? $"{o.Sha256} (Hugging Face)" : null }.Where(x => x != null))}. Downloading it again may help; if not, something between this computer and the host changes the file.");
+        }
+
+        async Task SettledAsync() { if (_store is IUncomparedStore marks) await marks.SetUncomparedAsync(key, null, ct).ConfigureAwait(false); }
+        bool NotChecked(string why) { LastNotChecked = why; Console.WriteLine($"[HttpModelDownloader] {key}: not checked against a published sha256: {why}"); return false; }
+    }
+
+    /// <summary>Repository, file and revision of an address on the models host or Hugging Face (.../org/repo/resolve/revision/file); null for any other.</summary>
+    internal static (string Repo, string Path, string Revision)? HuggingFaceFileOf(string url)
+    {
+        string plain = url.Split('?', '#')[0];
+        foreach (var host in new[] { ModelsHost.BaseUrl, ModelsHost.HuggingFaceBaseUrl })
+        {
+            var prefix = host.TrimEnd('/') + "/";
+            if (host.Length == 0 || !plain.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+            var seg = plain[prefix.Length..].Split('/');
+            if (seg.Length < 5 || seg[0] == "datasets" || seg[2] != "resolve") continue;
+            return ($"{seg[0]}/{seg[1]}", Uri.UnescapeDataString(string.Join('/', seg[4..])), Uri.UnescapeDataString(seg[3]));
+        }
+        return null;
     }
 
     /// <summary>Bytes of other cached models evicted to make room after a full storage quota, over this downloader's life.</summary>
@@ -678,6 +783,9 @@ public class HttpModelDownloader
         var dest = await _store.OpenWriteAsync(key, resumeFrom, ct).ConfigureAwait(false);
         await using (dest.ConfigureAwait(false))
         {
+            using var hash = CheckDownloads ? await DownloadHash.BeginAsync(_store, key, resumeFrom, ct).ConfigureAwait(false) : null;
+            // behind a checkpoint, in this loop only: the hash itself runs beside it (IHashStateStore)
+            async Task KeepHashAsync() { if (hash?.TakeState() is { } state && _store is IHashStateStore states) await states.AddHashStateAsync(key, state, ct).ConfigureAwait(false); }
             // ── SEGMENTED PATH: one fetch + one response.bytes() + one store write per 64 MiB ────────
             // Taken only when the origin honoured the bounded Range (206). Otherwise fall through to the
             // streaming loop, which is unchanged and remains the fallback for origins without ranges.
@@ -779,7 +887,9 @@ public class HttpModelDownloader
                         if (segLen < segExpected) atEnd = true;      // unknown total
                         if (segLen == 0) continue;
 
+                        DamagePart?.Invoke(key, segStart, segBytes);
                         await WriteChunkAsync(key, dest, segBytes, ct).ConfigureAwait(false);
+                        if (hash != null) await hash.AppendAsync(segBytes, true).ConfigureAwait(false);     // written: the array itself can go to the hash
                         writeCount++;
                         written += segLen;
                         received += segLen;
@@ -788,6 +898,7 @@ public class HttpModelDownloader
                         var _cT0 = System.Diagnostics.Stopwatch.GetTimestamp();
                         await dest.FlushAsync(ct).ConfigureAwait(false);
                         await _store.SetStateAsync(key, sourceRef, total, written, false, etag, ct).ConfigureAwait(false);
+                        await KeepHashAsync().ConfigureAwait(false);
                         LastCheckpointMs += (System.Diagnostics.Stopwatch.GetTimestamp() - _cT0)
                                             * (1000.0 / System.Diagnostics.Stopwatch.Frequency);
                         LastCheckpoints++;
@@ -826,6 +937,7 @@ public class HttpModelDownloader
                     throw new IOException($"Model download truncated for {url}: got {written} of {total} bytes. The partial entry was kept and the next attempt will resume it.");
                 }
                 total = written;     // the host hid the size: it is what arrived
+                if (hash != null) await KeepHashOfAsync(key, await hash.FinishAsync(written).ConfigureAwait(false), ct).ConfigureAwait(false);
                 await _store.SetStateAsync(key, sourceRef, total, written, true, etag, ct).ConfigureAwait(false);
                 progress?.Report(new ModelDownloadProgress(received, total, resumed));
                 LastDownloadChunks = LastFetchChunks;
@@ -866,6 +978,7 @@ public class HttpModelDownloader
                     {
                         await FlushAsync().ConfigureAwait(false);   // keep byte order
                         await WriteChunkAsync(key, dest, chunk, ct).ConfigureAwait(false);
+                        if (hash != null) await hash.AppendAsync(chunk, true).ConfigureAwait(false);
                         writeCount++;
                         written += chunkLength;
                     }
@@ -888,6 +1001,7 @@ public class HttpModelDownloader
                         var _cpT0 = System.Diagnostics.Stopwatch.GetTimestamp();
                         await dest.FlushAsync(ct).ConfigureAwait(false);
                         await _store.SetStateAsync(key, sourceRef, total, written, false, etag, ct).ConfigureAwait(false);
+                        await KeepHashAsync().ConfigureAwait(false);
                         LastCheckpointMs += (System.Diagnostics.Stopwatch.GetTimestamp() - _cpT0)
                                             * (1000.0 / System.Diagnostics.Stopwatch.Frequency);
                         LastCheckpoints++;
@@ -935,6 +1049,7 @@ public class HttpModelDownloader
             }
 
             await dest.FlushAsync(ct).ConfigureAwait(false);
+            if (hash != null) await KeepHashOfAsync(key, await hash.FinishAsync(written).ConfigureAwait(false), ct).ConfigureAwait(false);
 
             async Task FlushAsync()
             {
@@ -942,12 +1057,14 @@ public class HttpModelDownloader
                 if (bufferFill == WriteBufferSize)
                 {
                     await WriteChunkAsync(key, dest, writeBuffer, ct).ConfigureAwait(false);
+                    if (hash != null) await hash.AppendAsync(writeBuffer, false).ConfigureAwait(false);     // it is filled again
                 }
                 else
                 {
                     // SubArray is a VIEW onto the same storage - writes the filled prefix, copies nothing.
                     using var view = writeBuffer.SubArray(0, bufferFill);
                     await WriteChunkAsync(key, dest, view, ct).ConfigureAwait(false);
+                    if (hash != null) await hash.AppendAsync(view, false).ConfigureAwait(false);
                 }
                 writeCount++;
                 written += bufferFill;

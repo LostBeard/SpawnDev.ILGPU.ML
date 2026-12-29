@@ -405,6 +405,10 @@ public abstract partial class MLTestBase
         if (Ids(llama.Encode("user")) != "6") throw new Exception($"with the dummy prefix \"user\" should be ▁user (6), got {Ids(llama.Encode("user"))}");
         if (Ids(gemma.Encode("\n")) != "4") throw new Exception($"without the dummy prefix \"\\n\" should be \\n alone (4), got {Ids(gemma.Encode("\n"))}");
         if (Ids(gemma.Encode("user")) != "5") throw new Exception($"without the dummy prefix \"user\" should be user (5), got {Ids(gemma.Encode("user"))}");
+        // a text that goes on: as it is, whatever the vocabulary does at a start
+        foreach (var (name, tok) in new[] { ("llama", llama), ("gemma", gemma) })
+            if (Ids(tok.EncodeContinuation("user")) != "5" || Ids(tok.EncodeContinuation(" user")) != "6" || Ids(tok.EncodeContinuation("\n")) != "4" || tok.EncodeContinuation("").Length != 0)
+                throw new Exception($"{name}, going on: \"user\" should be user (5) and \" user\" ▁user (6), got {Ids(tok.EncodeContinuation("user"))} and {Ids(tok.EncodeContinuation(" user"))}");
         // "first" (Nanbeige 4.3): at the start of a text without a space of its own, and nowhere else. A chat prompt begins with a token, so none of its pieces has it
         var first = new SentencePieceTokenizer(tokens, scores, types) { SpacePrefixAtStartOnly = true };
         if (Ids(first.Encode("user")) != "6" || Ids(first.Encode(" user")) != "6") throw new Exception($"at the start \"user\" and \" user\" should both be ▁user (6), got {Ids(first.Encode("user"))} and {Ids(first.Encode(" user"))}");

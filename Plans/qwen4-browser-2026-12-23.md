@@ -183,6 +183,23 @@ The card: 10.55 GB at most. One stop, medians over whole answers (this replaces 
 Guess round (Tuvok's idea: run on once without the missing expert, read all that the later blocks name; counted on CUDA, `_DevComms/2026-12-23-router-scripts/lore/guess-*.txt`): 6,500 MB, C#: 5.8 stops a token, 0.6 left; 7,000 MB, prose: 8.7, 1.4
 left; 3,000 MB, C#: 21.8, 6.0 left. The missing expert has to be left out: with another one in its place 3 % are guessed instead of 88. It does not pay on this card at 7,000 MB, perhaps on small ones: not built.
 
+**12-29: it pays in BrainSpawn's page, so it gets built after 5.8.88.** Measured by Lore (NV1080, Chrome, the engine in the shared worker, SpawnDev.AI 1.8.0-local.6 with ML 5.8.88-local.5; first and second answer of a new chat without instructions, medians of five runs with Q4):
+
+| | experts on the card | stops a token | ms a token |
+|---|---|---|---|
+| UD-Q4_K_XL, 6,564 MB, first answer | 3,295 of 10,240 | 13.2 | 268 |
+| the same, second answer | | 9.9 | 202 |
+| UD-Q2_K_XL, 7,242 MB, first answer | 5,860 | 6.4 to 7.3 | 160 to 180 |
+| the same, second answer | | 2.3 to 2.4 | 87 to 97 |
+
+One line through all four: about 45 ms without a stop, and 16 to 20 for each. CALCULATED from that, not measured: the guess round computes a part of the step twice (up to about 35 ms) and is one stop itself. With 3 stops left behind it Q4's second answer takes about 145 ms instead of 202, with 1 left about 110: 1.4 to 1.8 times as fast.
+To be settled before the code: what one stop is made of (Data measures it inside ILGPU), and how the states of the recurrent blocks go back to where they were before the first missing block. A guess must never change an answer: what was computed without an expert is thrown away and computed again.
+
+**The question's first word (Data's thought, 12-29):** after the whole warm-up a question of 48 tokens takes 8 s to the first word with Q4 and 3 s with Q2. With Q4 a question lacks about 1,700 experts (Lore's counts on CUDA). At about 2 MB each (20,928 MB / 10,240) that is 3.5 GB to read and to upload. The times of 12-23 (1.1 ms to read from Windows' file cache, 0.7 to upload)
+were for Q2's experts of 1.25 to 1.36 MB (Data); by size that makes about 2.8 ms for one of Q4's, 4.8 s together, and 40 stops are less than 1 s: some 2 of the 8 s are not explained. Measure where it goes before building anything: the reads one after the other or several at once, the disk, the computing. A guess round cannot lower the number of experts a question needs; it can read them for all blocks at once.
+
+**The popular experts in the page (Data, 12-29):** Q2: the first answer lacks 1,025 instead of about 5,700, at 8.8 instead of 5.6 tokens a second. Q4: no difference beyond what equal runs differ by. SpawnDev.AI brings them when 45 % of the experts or more have room on the card.
+
 ### The pool's size (18:40 to 19:02, the same PC, greedy, after a warm-up; every run gave the same two answers letter for letter)
 
 | pool | second answer, 209 tokens | stops a token, tokens 100-200 | first answer, 135 tokens | card at most |
@@ -436,3 +453,26 @@ Browsers keep a page for the back button, with its graphics device and all that 
 | back with the back button | 1,528 | 27 |
 
 The script destroys the page's devices at `pagehide`; a page the browser brings back starts anew.
+
+## Experts through blob slices (12-28, for BrainSpawn's engine in a SharedWorker)
+
+A SharedWorker has WebGPU, but no Worker, no sync access handles, no SharedArrayBuffer and is not isolated (Lore; seen in the probe too). `OPFSRangeReader` then reads through slices. `tools/browser-probes/slices_probe.js`, Yoda, Chrome, 64 files, ranges of 0.45 MB, files in the system's cache, median ms a call:
+
+| ranges | slices, read and copied | files asked again one by one, as today | all at once | 8 workers, sync handles, shared memory |
+|---|---|---|---|---|
+| 3 | 1.8 | 0.4 | 0.2 | 0.2 |
+| 15 | 8.6 | 1.8 | 0.5 | 0.5 |
+| 40 | 23.6 | 4.1 | 1.1 | 1.7 |
+
+The page and the SharedWorker are equally fast with slices: the way of reading costs the time, not the place. Lore, single reads of 1.375 MB on the RTX 2060 PC: slices 3.2 ms, a sync handle 0.66.
+**The engine can stay in the SharedWorker** (Data, the same evening; a first result said otherwise, because its page was isolated). Workers of a tab read with sync handles and transfer their buffers through ports, 40 ranges of 0.45 MB, Yoda, Chrome, no shared memory, two rounds, ms:
+
+| | page not isolated | isolated |
+|---|---|---|
+| into a SharedWorker | 2.9, 3.0 | 11.7, 11.5 |
+| into a dedicated worker | 3.0, 3.5 | 2.8, 3.4 |
+| slices | 20 to 22 | 21 |
+
+Copying the pieces into one array adds 3 to 5 ms. The likely reason for 11.6: on an isolated page the SharedWorker runs in another process (not checked). BrainSpawn's page is not isolated.
+Data builds it into SpawnJS's `OPFSRangeReader`: a page hands the SharedWorker a port to its workers; when the tab closes, the reader goes on with slices or another tab's workers. ML needs no change as long as `CanShare` stays false then (`Hub/SharedReadMemory.cs` takes `UsesSyncAccess` as "the bytes are in the shared buffer").
+`OPFSRangeReader` asks its files all at once now (Data, with the next SpawnJS release).

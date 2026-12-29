@@ -813,6 +813,8 @@ public partial class FusedDequantMatMul : IDisposable
         ArrayView1D<float, Stride1D.Dense> output,
         int M, int K, int N, GGMLType type) => Forward(input, weightQuant, output, M, K, N, type, null);
 
+    private InterleavedRows? _interleaved;      // the processor's layout
+
     /// <summary>Forward with the input rows' q8_1 form when their producer wrote it (<see cref="Int8ActFor"/>): used only by the opt-in int8 GEMM, ignored elsewhere.</summary>
     public void Forward(
         ArrayView1D<float, Stride1D.Dense> input,
@@ -820,6 +822,7 @@ public partial class FusedDequantMatMul : IDisposable
         ArrayView1D<float, Stride1D.Dense> output,
         int M, int K, int N, GGMLType type, Q8Act? pre)
     {
+        if (InterleavedRows.InFile(type) is { } inFile) { (_interleaved ??= new InterleavedRows(_accelerator)).Forward(input, weightQuant, output, M, K, N, inFile); return; }
         if (!Accepts(type))
             throw new NotSupportedException(
                 $"FusedDequantMatMul does not support GGML type {type}. The loader must " +
@@ -4810,7 +4813,7 @@ public partial class FusedDequantMatMul : IDisposable
         return bytes;
     }
 
-    public void Dispose() => ReleaseScratch();
+    public void Dispose() { ReleaseScratch(); _interleaved?.Dispose(); _interleaved = null; }
 
     /// <summary>
     /// Frees everything these kernels allocated for themselves: packed activations and weights, partial sums, parameter buffers. All of it is made again when a product needs it. Only when every launch issued so far has
@@ -4831,6 +4834,6 @@ public partial class FusedDequantMatMul : IDisposable
         Free(ref _s8A); Free(ref _s8As); Free(ref _s8W); Free(ref _s8Ws);
         Free(ref _scratchF16Out); Free(ref _scratchS16); Free(ref _scratchOnes);
         FreeAll(_paramsBufs); FreeAll(_rowsParams); FreeAll(_iqPlans); Free(ref _iqTable); FreeAll(_actQs); FreeAll(_actDs);
-        return freed + ReleaseRetired();
+        return freed + (_interleaved?.ReleaseScratch() ?? 0) + ReleaseRetired();
     }
 }

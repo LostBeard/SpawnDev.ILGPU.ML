@@ -126,5 +126,6 @@ public sealed class Ltx2TextConnectors : IDisposable
         _owned.Clear();
         _w.Dispose();
         _k.Dispose();
+        _u.Dispose();
     }
 }

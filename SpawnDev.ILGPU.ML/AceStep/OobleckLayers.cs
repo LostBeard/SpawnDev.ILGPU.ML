@@ -250,5 +250,6 @@ internal sealed class OobleckLayers : IDisposable
         _phase?.Dispose(); foreach (var r in _retired) r.Dispose();
         _convs.Clear(); _snakes.Clear(); _tables.Clear(); _retired.Clear();
         _conv.Dispose();
+        _sk.Dispose();
     }
 }

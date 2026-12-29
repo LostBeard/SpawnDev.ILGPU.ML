@@ -13,7 +13,8 @@ namespace SpawnDev.ILGPU.ML.Pipelines;
 public sealed class EncodedPicture : IDisposable
 {
     private readonly MemoryBuffer1D<float, Stride1D.Dense> _rows;
-    internal EncodedPicture(MemoryBuffer1D<float, Stride1D.Dense> rows, int tokenRows, int tokenColumns, string key) { _rows = rows; TokenRows = tokenRows; TokenColumns = tokenColumns; Key = key; }
+    private readonly int _levels;
+    internal EncodedPicture(MemoryBuffer1D<float, Stride1D.Dense> rows, int tokenRows, int tokenColumns, string key, int levels = 1) { _rows = rows; _levels = levels; TokenRows = tokenRows; TokenColumns = tokenColumns; Key = key; }
     /// <summary>The picture's rows and columns of tokens.</summary>
     public int TokenRows { get; }
     /// <inheritdoc cref="TokenRows"/>
@@ -21,7 +22,9 @@ public sealed class EncodedPicture : IDisposable
     /// <summary>The places it takes in the context.</summary>
     public int Tokens => TokenRows * TokenColumns;
     /// <summary>[<see cref="Tokens"/>, the model's width].</summary>
-    public ArrayView1D<float, Stride1D.Dense> Rows => _rows.View;
+    public ArrayView1D<float, Stride1D.Dense> Rows => _rows.View.SubView(0, _rows.Length / _levels);
+    /// <summary><see cref="Rows"/>, then those for the first blocks of the language model where it takes any (<see cref="GgufVisionEncoder.Levels"/>).</summary>
+    internal ArrayView1D<float, Stride1D.Dense> AllRows => _rows.View;
     /// <summary>Tells pictures apart: 128 bits over the pixels the tower saw, made on the device, and their size. All tokens of all pictures have the same id.</summary>
     internal string Key { get; }
     public void Dispose() => _rows.Dispose();
@@ -29,7 +32,7 @@ public sealed class EncodedPicture : IDisposable
 
 /// <summary>
 /// The vision tower of a GGUF model, a file of its own (mmproj-*.gguf): a picture becomes rows of the language model's width, for the places of its tokens in a prompt. <see cref="CreateAsync"/> takes the class that fits the file:
-/// <see cref="Qwen3VisionEncoder"/> (Qwen4, Qwen3.5), <see cref="Gemma4VisionEncoder"/> (Gemma 4), <see cref="Inkling2VisionEncoder"/> (Inkling 2), <see cref="MuseGlimmerVisionEncoder"/> (Muse Glimmer). The graph is <see cref="GGUFGraphBuilder"/>'s; these classes bring a picture to a size the tower takes, make the graph's inputs and
+/// <see cref="Qwen3VisionEncoder"/> (Qwen4, Qwen3.5, Qwen3-VL), <see cref="Qwen25VisionEncoder"/> (Qwen2.5-VL), <see cref="Gemma3VisionEncoder"/> (Gemma 3), <see cref="Gemma4VisionEncoder"/> (Gemma 4), <see cref="Inkling2VisionEncoder"/> (Inkling 2), <see cref="MuseGlimmerVisionEncoder"/> (Muse Glimmer), <see cref="PixtralVisionEncoder"/> (Mistral Small, Ministral). The graph is <see cref="GGUFGraphBuilder"/>'s; these classes bring a picture to a size the tower takes, make the graph's inputs and
 /// run it. The pixels stay on the device from the upload on.
 /// </summary>
 public abstract class GgufVisionEncoder : IDisposable, IDeviceSized
@@ -61,13 +64,25 @@ public abstract class GgufVisionEncoder : IDisposable, IDeviceSized
         if (!GGUFGraphBuilder.IsVisionTower(model)) throw new NotSupportedException($"not a vision tower that runs here: architecture {model.Architecture}, projector {GGUFGraphBuilder.VisionProjector(model) ?? "none"}");
         mmproj.Seek(0, SeekOrigin.Begin);
         var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, mmproj, onProgress, ct, parsedHeader: model).ConfigureAwait(false);
-        try { return GGUFGraphBuilder.VisionProjector(model) switch { "qwen3vl_merger" => new Qwen3VisionEncoder(session, accelerator, model), "inkling2v" => new Inkling2VisionEncoder(session, accelerator, model), "muse-glimmer" or "muse-glimmer-1.5" => new MuseGlimmerVisionEncoder(session, accelerator, model), _ => new Gemma4VisionEncoder(session, accelerator, model) }; }
+        try { return GGUFGraphBuilder.VisionProjector(model) switch { "qwen3vl_merger" => new Qwen3VisionEncoder(session, accelerator, model), "qwen2.5vl_merger" => new Qwen25VisionEncoder(session, accelerator, model), "inkling2v" => new Inkling2VisionEncoder(session, accelerator, model), "muse-glimmer" or "muse-glimmer-1.5" => new MuseGlimmerVisionEncoder(session, accelerator, model), "pixtral" => new PixtralVisionEncoder(session, accelerator, model), "gemma3" => new Gemma3VisionEncoder(session, accelerator, model), _ => new Gemma4VisionEncoder(session, accelerator, model) }; }
         catch { session.Dispose(); throw; }
     }
 
+    /// <summary>What the tower in this file takes on the device beside its working memory. Reads the header only.</summary>
+    internal static async Task<long> WeightBytesAsync(Stream mmproj, CancellationToken ct)
+    {
+        mmproj.Seek(0, SeekOrigin.Begin); var model = await GGUFParser.ParseHeaderAsync(mmproj, ct).ConfigureAwait(false);
+        if (!GGUFGraphBuilder.IsVisionTower(model)) throw new NotSupportedException($"not a vision tower that runs here: architecture {model.Architecture}, projector {GGUFGraphBuilder.VisionProjector(model) ?? "none"}");
+        return Kernels.ExpertStore.WholeBytes(ModelNeeds.GraphOf(model, mmproj.Length), model);
+    }
+
     /// <summary>How a picture stands in a prompt, where the token that the chat template writes for it (<see cref="GGUFGraphBuilder.PictureToken"/>) is repeated for each of its rows: the tokens around it that the template leaves out
-    /// (null: none), and the id that the language model gets in its places (null: the token's own).</summary>
-    internal abstract (string? Before, string? Behind, int? Inside) Marks { get; }
+    /// (in order), and the id that the language model gets in its places (null: the token's own).</summary>
+    internal abstract (string[] Before, string[] Behind, int? Inside) Marks { get; }
+    /// <summary>The token that stands between two lines of a picture's rows, or null. It is one more token of the context for every line but the last.</summary>
+    internal virtual string? BetweenLines => null;
+    /// <summary>How often a picture's rows come: 1, and once more for each block of the language model that gets rows of its own (<see cref="GGUFGraphBuilder.InnerPictureLevels"/>).</summary>
+    internal virtual int Levels => 1;
 
     /// <summary>The most rows one picture gives, which are as many tokens of the context: more show more of small print and take longer.</summary>
     public abstract int MaxTokens { get; set; }
@@ -88,6 +103,14 @@ public abstract class GgufVisionEncoder : IDisposable, IDeviceSized
         var place = new int[checked(rows * columns)]; int p = 0;
         for (int r = 0; r < rows; r += _merge) for (int c = 0; c < columns; c += _merge) for (int y = 0; y < _merge; y++) for (int x = 0; x < _merge; x++) place[p++] = (r + y) * columns + c + x;
         return place;
+    }
+
+    /// <summary><see cref="Squares"/> as an input of the graph: which patch, in the tower's order, is the next one of the output rows. For towers that take the patches in another order.</summary>
+    private protected (string Name, float[] Values, int[] Shape) OrderOfSquares(int[] places, int rows, int columns)
+    {
+        var at = new float[places.Length]; for (int p = 0; p < at.Length; p++) at[places[p]] = p;
+        var order = Squares(rows, columns); var next = new float[order.Length]; for (int i = 0; i < next.Length; i++) next[i] = at[order[i]];
+        return (GGUFGraphBuilder.VisionOrder, next, new[] { rows, columns });
     }
 
     /// <summary>The graph's position inputs for a picture, by name: mostly a value for each patch, in the patches' order (<see cref="Places"/>), with the shape [1, patches] or [1, patches, 1].</summary>
@@ -116,18 +139,20 @@ public abstract class GgufVisionEncoder : IDisposable, IDeviceSized
         }
     }
 
-    /// <summary>[lines, 2, a quarter of the head]: the rotary cosines and sines of each row or column of patches.</summary>
-    private protected float[] Turns(int lines, double turnBase, int first)
+    /// <summary>[lines, 2, a quarter of the head]: the rotary cosines and sines of each row or column of patches. between: with the frequencies that lie between those ones.</summary>
+    private protected float[] Turns(int lines, double turnBase, int first, bool between = false)
     {
         int quarter = _headDim / 4; var turns = new float[lines * 2 * quarter];
         for (int line = 0; line < lines; line++) for (int i = 0; i < quarter; i++)
         {
-            double a = (line + first) * Math.Pow(turnBase, -2.0 * i / (_headDim / 2)); turns[2 * line * quarter + i] = (float)Math.Cos(a); turns[(2 * line + 1) * quarter + i] = (float)Math.Sin(a);
+            double a = (line + first) * Math.Pow(turnBase, -(2.0 * i + (between ? 1 : 0)) / (_headDim / 2)); turns[2 * line * quarter + i] = (float)Math.Cos(a); turns[(2 * line + 1) * quarter + i] = (float)Math.Sin(a);
         }
         return turns;
     }
     /// <summary>The base of the rotary angles, whether the first half of a head turns by the column (else by the row), and the number of the first row and column.</summary>
     private protected abstract (double Base, bool ColumnFirst, int First) Rotary { get; }
+    /// <summary>Rows and columns share one series of frequencies, the rows with the first, third, fifth, the columns with those between; else both have the rows' ones.</summary>
+    private protected virtual bool SharesFrequencies => false;
     /// <summary>What the tower takes of a level that was normalised with the file's mean and deviation.</summary>
     private protected virtual float Level(float normalised) => normalised;
 
@@ -139,7 +164,7 @@ public abstract class GgufVisionEncoder : IDisposable, IDeviceSized
     }
 
     /// <summary>[3, 257]: the normalised value of each level of each channel, then of what lies outside. A table, so that every backend gets the same bits.</summary>
-    private float[] Levels()
+    private float[] LevelTable()
     {
         var level = new float[3 * 257];
         for (int c = 0; c < 3; c++) for (int v = 0; v <= 256; v++) level[c * 257 + v] = Level(((v < 256 ? v : Outside) / 255f - _mean[c]) / _std[c]);
@@ -148,7 +173,7 @@ public abstract class GgufVisionEncoder : IDisposable, IDeviceSized
 
     private Action<Index1D, IV, IV, FV, FV, int, int, int, int>? _cut;
     private Action<Index1D, IV, IV, int>? _over;
-    private Action<Index1D, IV, FV, FV, int, int, int>? _turn;
+    private Action<Index1D, IV, FV, FV, int, int, int, int>? _turn;
     private Action<Index1D, IV, IV, int>? _rowPrints, _print;
 
     // One value of the patches [patch, channel, y, x] from packed pixels, which may be fewer than the patches cover.
@@ -169,9 +194,10 @@ public abstract class GgufVisionEncoder : IDisposable, IDeviceSized
     }
 
     // The rotary table [patch, head]: cosines of the row's half and the column's half (columnFirst = 1: the other way round), then their sines.
-    private static void TurnImpl(Index1D index, IV places, FV turns, FV angles, int columns, int headDim, int columnFirst)
+    // The columns' turns begin columnsAt lines behind the rows' ones.
+    private static void TurnImpl(Index1D index, IV places, FV turns, FV angles, int columns, int headDim, int columnFirst, int columnsAt)
     {
-        int quarter = headDim / 4, p = index / headDim, k = index - p * headDim, part = k / quarter, place = places[p], down = place / columns, line = (part & 1) == columnFirst ? down : place - down * columns;
+        int quarter = headDim / 4, p = index / headDim, k = index - p * headDim, part = k / quarter, place = places[p], down = place / columns, line = (part & 1) == columnFirst ? down : columnsAt + place - down * columns;
         angles[index] = turns[(2 * line + (part >> 1)) * quarter + k - part * quarter];
     }
 
@@ -191,101 +217,66 @@ public abstract class GgufVisionEncoder : IDisposable, IDeviceSized
         print[lane] = (int)hash;
     }
 
-    private Action<Index1D, IV, IV, int, int, int, int>? _resize;
-    private Action<Index1D, IV, IV, IV, IV, int, int, int, int>? _weigh;
+    private Action<Index1D, IV, IV, IV, IV, int, int, int, int, int>? _weigh;
     /// <summary>A picture is resized with Lanczos' filter over three lines to each side, else with the bicubic one.</summary>
     private protected virtual bool Lanczos => false;
+    /// <summary>With straight lines between the pixels (bilinear) in place of the bicubic filter.</summary>
+    private protected virtual bool Bilinear => false;
 
-    /// <summary>For each line of the new size the first line of the old one it takes and how many ([2, to]), and their weights ([to, most]) as whole numbers with 22 bits behind the point, as Pillow has them for bytes. Whole numbers, so that every
-    /// device gives the same levels.</summary>
-    internal static (int[] Lines, int[] Weights, int Most) LanczosWeights(int from, int to)
+    /// <summary>For each line of the new size the first line of the old one it takes and how many ([2, to]), and their weights ([to, most]) as whole numbers with <c>Bits</c> bits behind the point: as many as
+    /// keep the largest weight within 16 bits, as torch has them for bytes (aten/src/ATen/native/cpu/UpSampleKernel.cpp). So every device gives the original's levels exactly.</summary>
+    internal static (int[] Lines, int[] Weights, int Most, int Bits) FilterWeights(int from, int to, bool lanczos, bool bilinear)
     {
-        double scale = from / (double)to, wider = Math.Max(1, scale), support = 3 * wider; int most = 2 * (int)Math.Ceiling(support) + 1; var lines = new int[2 * to]; var weights = new int[checked(to * most)]; var w = new double[most];
+        double scale = from / (double)to, wider = Math.Max(1, scale), support = (lanczos ? 3 : bilinear ? 1 : 2) * wider, largest = 0; int most = 2 * (int)Math.Ceiling(support) + 1; var lines = new int[2 * to]; var parts = new double[checked(to * most)];
         static double Sinc(double x) => x == 0 ? 1 : Math.Sin(x * Math.PI) / (x * Math.PI);
+        double Of(double x)
+        {
+            if (lanczos) return x is >= -3 and < 3 ? Sinc(x) * Sinc(x / 3) : 0;
+            x = Math.Abs(x); if (bilinear) return x < 1 ? 1 - x : 0;
+            return x < 1 ? (1.5 * x - 2.5) * x * x + 1 : x < 2 ? ((-.5 * x + 2.5) * x - 4) * x + 2 : 0;
+        }
         for (int at = 0; at < to; at++)
         {
             double middle = (at + .5) * scale, all = 0; int first = Math.Max(0, (int)(middle - support + .5)), n = Math.Min(from, (int)(middle + support + .5)) - first;
-            for (int i = 0; i < n; i++) { double x = (first + i + .5 - middle) / wider; w[i] = x is >= -3 and < 3 ? Sinc(x) * Sinc(x / 3) : 0; all += w[i]; }
-            for (int i = 0; i < n; i++) { double v = w[i] / all * (1 << 22); weights[at * most + i] = (int)(v < 0 ? v - .5 : v + .5); }
+            for (int i = 0; i < n; i++) all += parts[at * most + i] = Of((first + i + .5 - middle) / wider);
+            for (int i = 0; i < n; i++) largest = Math.Max(largest, parts[at * most + i] /= all);
             lines[2 * at] = first; lines[2 * at + 1] = n;
         }
-        return (lines, weights, most);
+        int bits = 0; while (bits < 22 && (int)(.5 + largest * (1 << (bits + 1))) < 1 << 15) bits++;
+        return (lines, System.Array.ConvertAll(parts, v => (int)(v * (1 << bits) + (v < 0 ? -.5 : .5))), most, bits);
     }
 
     // One pixel of one pass with weights from a table. down 0: along the row, else down the column. stride: the source's row length.
-    private static void WeighImpl(Index1D index, IV source, IV lines, IV weights, IV target, int toWidth, int stride, int most, int down)
+    private static void WeighImpl(Index1D index, IV source, IV lines, IV weights, IV target, int toWidth, int stride, int most, int down, int bits)
     {
-        int y = index / toWidth, x = index - y * toWidth, at = down == 0 ? x : y, first = lines[2 * at], n = lines[2 * at + 1], r = 1 << 21, g = r, b = r;
+        int y = index / toWidth, x = index - y * toWidth, at = down == 0 ? x : y, first = lines[2 * at], n = lines[2 * at + 1], r = 1 << (bits - 1), g = r, b = r;
         for (int i = 0; i < n; i++)
         {
             int w = weights[at * most + i], pixel = source[down == 0 ? y * stride + first + i : (first + i) * stride + x];
             r += w * (pixel & 255); g += w * ((pixel >> 8) & 255); b += w * ((pixel >> 16) & 255);
         }
-        r >>= 22; g >>= 22; b >>= 22;
+        r >>= bits; g >>= bits; b >>= bits;
         r = r < 0 ? 0 : r > 255 ? 255 : r; g = g < 0 ? 0 : g > 255 ? 255 : g; b = b < 0 ? 0 : b > 255 ? 255 : b;
         target[index] = r | g << 8 | b << 16;
     }
 
-    private async Task<MemoryBuffer1D<int, Stride1D.Dense>> WeighAsync(IV pixels, int width, int height, int toWidth, int toHeight)
+    /// <summary>
+    /// A picture (packed, R in the low byte) in another size, to the level what the original's processor gives: torchvision's antialiased bicubic filter (a = -0.5), its bilinear one (<see cref="Bilinear"/>) or its Lanczos filter
+    /// (<see cref="Lanczos"/>). When the picture gets smaller the filter gets wider. Across first and then down, each pass rounded to whole levels: the order matters, up to 8 levels at hard edges.
+    /// </summary>
+    internal async Task<MemoryBuffer1D<int, Stride1D.Dense>> ResizeAsync(IV pixels, int width, int height, int toWidth, int toHeight)
     {
-        _weigh ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, IV, int, int, int, int>(WeighImpl); var done = _accelerator.Allocate1D<int>(toWidth * toHeight);
+        _weigh ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, IV, IV, IV, IV, int, int, int, int, int>(WeighImpl); var done = _accelerator.Allocate1D<int>(checked(toWidth * toHeight));
         try
         {
-            var (acrossLines, acrossWeights, acrossMost) = LanczosWeights(width, toWidth); var (downLines, downWeights, downMost) = LanczosWeights(height, toHeight);
-            using var wide = _accelerator.Allocate1D<int>(checked(toWidth * height)); using var al = _accelerator.Allocate1D(acrossLines); using var aw = _accelerator.Allocate1D(acrossWeights);
-            using var dl = _accelerator.Allocate1D(downLines); using var dw = _accelerator.Allocate1D(downWeights);
-            _weigh(toWidth * height, pixels, al.View, aw.View, wide.View, toWidth, width, acrossMost, 0); _weigh(toWidth * toHeight, wide.View, dl.View, dw.View, done.View, toWidth, toWidth, downMost, 1);
+            var across = FilterWeights(width, toWidth, Lanczos, Bilinear); var down = FilterWeights(height, toHeight, Lanczos, Bilinear);
+            using var wide = _accelerator.Allocate1D<int>(checked(toWidth * height)); using var al = _accelerator.Allocate1D(across.Lines); using var aw = _accelerator.Allocate1D(across.Weights);
+            using var dl = _accelerator.Allocate1D(down.Lines); using var dw = _accelerator.Allocate1D(down.Weights);
+            _weigh(toWidth * height, pixels, al.View, aw.View, wide.View, toWidth, width, across.Most, 0, across.Bits); _weigh(toWidth * toHeight, wide.View, dl.View, dw.View, done.View, toWidth, toWidth, down.Most, 1, down.Bits);
             await _accelerator.SynchronizeAsync().ConfigureAwait(false);      // before the tables go
             return done;
         }
         catch { done.Dispose(); throw; }
-    }
-
-    /// <summary>
-    /// A picture (packed, R in the low byte) in another size, as torchvision's antialiased bicubic filter gives it (a = -0.5; <see cref="Lanczos"/>: as Pillow's Lanczos filter does; when the picture gets smaller the filter gets wider), across first and then down, each pass
-    /// rounded to whole levels: what the original's processor does. The order matters, up to 8 levels at hard edges.
-    /// </summary>
-    internal async Task<MemoryBuffer1D<int, Stride1D.Dense>> ResizeAsync(IV pixels, int width, int height, int toWidth, int toHeight)
-    {
-        if (Lanczos) return await WeighAsync(pixels, width, height, toWidth, toHeight).ConfigureAwait(false);
-        _resize ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, IV, IV, int, int, int, int>(ResizeImpl);
-        using var wide = _accelerator.Allocate1D<int>(toWidth * height); var done = _accelerator.Allocate1D<int>(toWidth * toHeight);
-        try
-        {
-            _resize(toWidth * height, pixels, wide.View, toWidth, width, width, 0);
-            _resize(toWidth * toHeight, wide.View, done.View, toWidth, toWidth, height, toHeight);
-            await _accelerator.SynchronizeAsync().ConfigureAwait(false);      // before "wide" goes
-            return done;
-        }
-        catch { done.Dispose(); throw; }
-    }
-
-    private static float Cubic(float x)
-    {
-        x = MathF.Abs(x);
-        if (x < 1f) return (1.5f * x - 2.5f) * x * x + 1f;
-        if (x < 2f) return ((-.5f * x + 2.5f) * x - 4f) * x + 2f;
-        return 0f;
-    }
-
-    // One pixel of one pass. toHeight 0: along the row, else down the column. from: the pixels there are along that line, stride: the source's row length.
-    private static void ResizeImpl(Index1D index, IV source, IV target, int toWidth, int stride, int from, int toHeight)
-    {
-        int y = index / toWidth, x = index - y * toWidth, at = toHeight == 0 ? x : y, to = toHeight == 0 ? toWidth : toHeight;
-        // the middle of the target pixel in the source, as a whole number and the rest: a float of its own loses the rest's last digits in large pictures
-        int twice = (2 * at + 1) * from, whole = twice / (2 * to); float rest = (twice - whole * 2 * to) / (2f * to), scale = from > to ? from / (float)to : 1f, support = 2f * scale;
-        int low = whole + (int)MathF.Floor(rest - support + .5f), high = whole + (int)MathF.Floor(rest + support + .5f);
-        if (low < 0) low = 0;
-        if (high > from) high = from;
-        float r = 0f, g = 0f, b = 0f, all = 0f;
-        for (int i = low; i < high; i++)
-        {
-            float w = Cubic((i - whole - rest + .5f) / scale); int pixel = source[toHeight == 0 ? y * stride + i : i * stride + x];
-            all += w; r += w * (pixel & 255); g += w * ((pixel >> 8) & 255); b += w * ((pixel >> 16) & 255);
-        }
-        int R = (int)MathF.Floor(r / all + .5f), G = (int)MathF.Floor(g / all + .5f), B = (int)MathF.Floor(b / all + .5f);
-        R = R < 0 ? 0 : R > 255 ? 255 : R; G = G < 0 ? 0 : G > 255 ? 255 : G; B = B < 0 ? 0 : B > 255 ? 255 : B;
-        target[index] = R | G << 8 | B << 16;
     }
 
     /// <summary>A picture of any size for the language model: brought to <see cref="FitSize(int, int)"/>, then through the tower. Pixels are RGB, one byte a channel, row by row, held on the host (uploaded once).</summary>
@@ -345,12 +336,12 @@ public abstract class GgufVisionEncoder : IDisposable, IDeviceSized
         try
         {
             _cut ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, IV, IV, FV, FV, int, int, int, int>(CutImpl);
-            _turn ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, IV, FV, FV, int, int, int>(TurnImpl);
+            _turn ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, IV, FV, FV, int, int, int, int>(TurnImpl);
             _rowPrints ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, IV, IV, int>(RowPrintImpl);
             _print ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, IV, IV, int>(PrintImpl);
             var patches = Own(_accelerator.Allocate1D<float>((long)n * values));
             var rowPrints = Own(_accelerator.Allocate1D<int>(4 * height)); var print = Own(_accelerator.Allocate1D<int>(4));
-            var placed = Own(_accelerator.Allocate1D(places)).View; _cut(checked(n * values), pixels, placed, Own(_accelerator.Allocate1D(Levels())).View, patches.View, width, height, columns, _patch);
+            var placed = Own(_accelerator.Allocate1D(places)).View; _cut(checked(n * values), pixels, placed, Own(_accelerator.Allocate1D(LevelTable())).View, patches.View, width, height, columns, _patch);
             _rowPrints(4 * height, pixels, rowPrints.View, width); _print(4, rowPrints.View, print.View, height);
             var inputs = new Dictionary<string, Tensor>
             {
@@ -359,12 +350,13 @@ public abstract class GgufVisionEncoder : IDisposable, IDeviceSized
             if (_headDim > 0)       // 0: no heads that turn
             {
                 var angles = Own(_accelerator.Allocate1D<float>((long)n * _headDim)); inputs[GGUFGraphBuilder.VisionAngles] = new(angles.View, new[] { n, _headDim }, GGUFGraphBuilder.VisionAngles);
-                _turn(checked(n * _headDim), placed, Own(_accelerator.Allocate1D(Turns(_merge * Math.Max(tokenRows, tokenColumns), turnBase, firstLine))).View, angles.View, columns, _headDim, columnFirst ? 1 : 0);
+                int lines = _merge * Math.Max(tokenRows, tokenColumns); var turns = Turns(lines, turnBase, firstLine); if (SharesFrequencies) turns = turns.Concat(Turns(lines, turnBase, firstLine, between: true)).ToArray();
+                _turn(checked(n * _headDim), placed, Own(_accelerator.Allocate1D(turns)).View, angles.View, columns, _headDim, columnFirst ? 1 : 0, SharesFrequencies ? lines : 0);
             }
             foreach (var (name, given, shape) in Positions(places, rowsOfPatches, columns)) inputs[name] = Put(given, name, shape);
             var outputs = await _session.RunAsync(inputs).ConfigureAwait(false);
-            var o = outputs[GGUFGraphBuilder.VisionOutput]; long count = (long)tokenRows * tokenColumns * Width;
-            if (o.ElementCount != count) throw new InvalidOperationException($"the tower gave {o.ElementCount} values for {tokenRows} x {tokenColumns} tokens of {Width}");
+            var o = outputs[GGUFGraphBuilder.VisionOutput]; long count = (long)tokenRows * tokenColumns * Width * Levels;
+            if (o.ElementCount != count) throw new InvalidOperationException($"the tower gave {o.ElementCount} values for {tokenRows} x {tokenColumns} tokens of {Width}{(Levels > 1 ? $", {Levels} times" : "")}");
             var rows = _accelerator.Allocate1D<float>(count);
             try
             {
@@ -373,7 +365,7 @@ public abstract class GgufVisionEncoder : IDisposable, IDeviceSized
                 await _accelerator.SynchronizeAsync().ConfigureAwait(false);
                 // what the run used goes back to the device: the language model answers for hundreds of tokens before the next picture, and its experts need the room
                 _session.ReturnOutputs(outputs); _session.ReleaseWorkingMemory();
-                return new EncodedPicture(rows, tokenRows, tokenColumns, $"{width}x{height}:{seen[0]:X8}{seen[1]:X8}{seen[2]:X8}{seen[3]:X8}");
+                return new EncodedPicture(rows, tokenRows, tokenColumns, $"{width}x{height}:{seen[0]:X8}{seen[1]:X8}{seen[2]:X8}{seen[3]:X8}", Levels);
             }
             catch { rows.Dispose(); throw; }
         }

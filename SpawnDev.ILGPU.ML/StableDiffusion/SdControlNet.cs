@@ -238,5 +238,6 @@ public sealed class SdControlNet : IDisposable
         _tables.Clear();
         _w.Dispose();
         _dk.Dispose();
+        _k.Dispose();
     }
 }

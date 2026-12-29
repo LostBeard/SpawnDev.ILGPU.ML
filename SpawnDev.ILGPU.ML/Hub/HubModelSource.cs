@@ -207,11 +207,16 @@ public class HubModelSource : ICachingModelSource, IDisposable
         => OpenOllamaAsync(model, tag, layer, null, cancellationToken);
 
     /// <summary>Open an Ollama layer, reporting progress for THIS call only. See <see cref="OpenAsync"/>.</summary>
-    public async Task<Stream> OpenOllamaAsync(string model, string tag, string layer,
+    public Task<Stream> OpenOllamaAsync(string model, string tag, string layer,
         IProgress<ModelDownloadProgress>? progress, CancellationToken cancellationToken = default)
+        => OpenOllamaAsync(model, tag, layer, progress, false, cancellationToken);
+
+    /// <summary>The same; <paramref name="mustStore"/>: fails when the browser's storage takes no more, as in <see cref="OpenAsync(string, string, IProgress{ModelDownloadProgress}, bool, CancellationToken)"/>.</summary>
+    public async Task<Stream> OpenOllamaAsync(string model, string tag, string layer,
+        IProgress<ModelDownloadProgress>? progress, bool mustStore, CancellationToken cancellationToken)
     {
         var url = ModelsHost.GetOllamaUrl(model, tag, layer);
-        return await _cache.OpenOrDownloadAsync(url, OllamaCacheKey(model, tag, layer), Combine(progress), cancellationToken)
+        return await _cache.OpenOrDownloadAsync(url, OllamaCacheKey(model, tag, layer), Combine(progress), mustStore, cancellationToken)
             .ConfigureAwait(false);
     }
 

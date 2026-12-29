@@ -61,15 +61,14 @@ public abstract partial class MLTestBase
             for (int i = 0; i < want.Length; i++)
             {
                 int d = Math.Abs(got[i] - want[i]); if (d > 0) off++;
-                if (d > 2) throw new Exception($"{w} x {h}: pixel {i / 3 % w}, {i / 3 / w}, channel {i % 3} is {got[i]}, torchvision gives {want[i]}");
+                if (d > 0) throw new Exception($"{w} x {h}: pixel {i / 3 % w}, {i / 3 / w}, channel {i % 3} is {got[i]}, torchvision gives {want[i]}");
             }
-            if (off > want.Length / 100) throw new Exception($"{w} x {h}: {off} of {want.Length} values are off");
             report.Add($"{w} x {h}: {off} of {want.Length}");
         }
         // a picture of any size goes through: resized, and as many tokens as its size says
         tower.MinPixels = 1024; using var encoded = await tower.EncodeAsync(picture, width, height); var (fitW, fitH) = tower.FitSize(width, height);
         if (encoded.TokenColumns != fitW / 32 || encoded.TokenRows != fitH / 32) throw new Exception($"{encoded.TokenRows} x {encoded.TokenColumns} tokens for {fitW} x {fitH}");
-        Console.WriteLine($"[qwen3 vision] {accelerator.AcceleratorType}: values off torchvision's by a level or two: {string.Join(", ", report)}");
+        Console.WriteLine($"[qwen3 vision] {accelerator.AcceleratorType}: values off torchvision's: {string.Join(", ", report)}");
     });
 
     private static int[] Packed(byte[] rgb, int alpha) => Enumerable.Range(0, rgb.Length / 3).Select(i => rgb[3 * i] | rgb[3 * i + 1] << 8 | rgb[3 * i + 2] << 16 | alpha << 24).ToArray();

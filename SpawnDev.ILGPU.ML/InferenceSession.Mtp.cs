@@ -13,6 +13,9 @@ public partial class InferenceSession
 {
     private MtpBlock? _mtp;
 
+    /// <summary>What the MTP block takes on the device beside its weights (<see cref="ModelNeeds"/>).</summary>
+    internal static long DraftBytes(GGUFModel model, int contextTokens, KVCachePrecision precision) => MtpBlock.DeviceBytes(model, contextTokens, precision);
+
     /// <summary>True when the session was loaded with its model's MTP block (<c>withMtp</c>) and the model has one. The trunk's runs then return its residual beside the logits.</summary>
     public bool HasMtp => _mtp != null;
 

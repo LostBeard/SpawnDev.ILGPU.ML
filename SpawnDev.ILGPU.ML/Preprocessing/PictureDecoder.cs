@@ -42,12 +42,12 @@ public static class PictureDecoder
         catch (Exception e) when (e is IndexOutOfRangeException or ArgumentException or OverflowException or InvalidDataException) { return null; }      // it ends or points outside of itself: damaged
     }
 
-    /// <summary><see cref="Decode"/>, and <see cref="Other"/> for what it does not read. Throws for a known kind that nobody here reads; null if the file is no picture.</summary>
+    /// <summary><see cref="Decode"/>, and <see cref="Other"/> for what it does not read. Throws for a file of a known kind that nobody here reads, and says whether a decoder was there; null if the file is no picture.</summary>
     public static async Task<DecodedPicture?> DecodeAsync(byte[] file)
     {
         if (Decode(file) is { } own) return own;
         if (Other is { } other && await other(file) is { } theirs) return theirs;
-        return FormatOf(file) is "JPEG" or "WebP" or "JPEG 2000" ? throw NoDecoder(file) : null;
+        return FormatOf(file) is "JPEG" or "WebP" or "JPEG 2000" ? throw (Other == null ? NoDecoder(file) : new NotSupportedException($"The decoder in PictureDecoder.Other gave no picture for this {FormatOf(file)} file: the file is damaged, or that decoder does not read its kind.")) : null;
     }
 
     internal static NotSupportedException NoDecoder(byte[] file) =>

@@ -148,5 +148,6 @@ public sealed class Qwen3KvDecoder : IDisposable
         foreach (var b in _owned) b.Dispose();
         _owned.Clear();
         _k.Dispose();
+        _u.Dispose();
     }
 }

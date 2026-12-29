@@ -23,7 +23,7 @@ public sealed class MuseGlimmerVisionEncoder : GgufVisionEncoder
     /// <summary>The most rows of one picture: 4,096 as in the original, 1792 x 1792 pixels. Fewer show less of small print and take much less time: every patch looks at every other one in a fourth of the blocks.</summary>
     public override int MaxTokens { get => _maxTokens; set => _maxTokens = value is >= 1 and <= 4096 ? value : throw new ArgumentOutOfRangeException(nameof(value), $"{value} rows for a picture: 1 to 4096"); }
 
-    internal override (string? Before, string? Behind, int? Inside) Marks => ("<|image_start|>", "<|image_end|>", null);
+    internal override (string[] Before, string[] Behind, int? Inside) Marks => (new[] { "<|image_start|>" }, new[] { "<|image_end|>" }, null);
     private protected override (double Base, bool ColumnFirst, int First) Rotary => (10000.0, true, 1);
     private protected override bool Lanczos => true;
 
@@ -33,9 +33,7 @@ public sealed class MuseGlimmerVisionEncoder : GgufVisionEncoder
     {
         // Version 1.0 lays its learned square over columns x rows and reads it out line by line all the same, as it was trained.
         foreach (var x in _byRow ? SquareOfPlaces(places, rows, columns, _side, corners: false, beyond: false) : SquareOfPlaces(places, columns, rows, _side, corners: false, beyond: false)) yield return x;
-        var at = new float[places.Length]; for (int p = 0; p < at.Length; p++) at[places[p]] = p;
-        var order = Squares(rows, columns); var next = new float[order.Length]; for (int i = 0; i < next.Length; i++) next[i] = at[order[i]];
-        yield return (GGUFGraphBuilder.VisionOrder, next, new[] { rows, columns });
+        yield return OrderOfSquares(places, rows, columns);
     }
 
     /// <inheritdoc/>

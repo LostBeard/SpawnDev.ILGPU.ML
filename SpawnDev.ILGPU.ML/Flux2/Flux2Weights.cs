@@ -197,5 +197,6 @@ public sealed class Flux2Weights : IDisposable, IDeviceSized
         _scratch?.Dispose(); _scratch = null;
         _q8?.Dispose(); _q8 = null;
         if (_owns) _w.Dispose();
+        _u.Dispose();
     }
 }

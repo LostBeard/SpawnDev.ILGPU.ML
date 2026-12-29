@@ -102,7 +102,7 @@ public static class WanComfyFormat
     /// </summary>
     public static async Task AdaptVaeAsync(Accelerator accelerator, GpuWeights w)
     {
-        var sk = new SparseKernels(accelerator);
+        using var sk = new SparseKernels(accelerator);
         var displaced = new List<IDisposable>();
         try
         {

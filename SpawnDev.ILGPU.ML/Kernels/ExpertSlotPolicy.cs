@@ -32,7 +32,7 @@ internal sealed class ExpertSlotPolicy
     private readonly Stack<int>[] _free;            // by part
     private double[] _victimPriority = new double[8];
     private int[] _victimSlot = new int[8];
-    private long _token;
+    private long _token, _listAt = -1;              // _listAt: the clock when StartFrom last counted a list on top
 
     public int Slots => _keyOf.Length;
     /// <summary>The slots this block can use: those of its part.</summary>
@@ -40,6 +40,8 @@ internal sealed class ExpertSlotPolicy
     /// <summary>Experts found on the device / not found, since construction.</summary>
     public long Hits { get; private set; }
     public long Misses { get; private set; }
+    /// <summary><see cref="Misses"/> by block.</summary>
+    public long[] MissesOf { get; }
 
     public ExpertSlotPolicy(int blocks, int experts, int slots, double halfLifeTokens = 32) : this(experts, new int[Math.Max(blocks, 0)], new[] { (int)Math.Min(slots, (long)blocks * experts) }, halfLifeTokens)
     {
@@ -51,7 +53,7 @@ internal sealed class ExpertSlotPolicy
         int blocks = partOf.Length, slots = slotsOf.Sum();
         if (blocks <= 0 || experts <= 0 || slotsOf.Any(s => s <= 0) || partOf.Any(p => (uint)p >= (uint)slotsOf.Length) || !(halfLifeTokens > 0))
             throw new ArgumentOutOfRangeException(nameof(slotsOf), $"blocks {blocks}, experts {experts}, slots {string.Join(" + ", slotsOf)}, half-life {halfLifeTokens}: all must be positive, and every block needs a part");
-        _blocks = blocks; _experts = experts; _halfLife = halfLifeTokens; _partOf = partOf;
+        MissesOf = new long[blocks]; _blocks = blocks; _experts = experts; _halfLife = halfLifeTokens; _partOf = partOf;
         _firstSlot = new int[slotsOf.Length + 1];
         for (int p = 0; p < slotsOf.Length; p++) _firstSlot[p + 1] = _firstSlot[p] + slotsOf[p];
         _priority = new double[blocks * experts];
@@ -68,6 +70,21 @@ internal sealed class ExpertSlotPolicy
 
     /// <summary>What an upload of this block's experts costs more than the cheapest block's, as log2 of the ratio: what is dear to bring back stays longer. Set before the first step.</summary>
     public void SetDearness(int block, double log2Ratio) => _dearness[block] = log2Ratio;
+
+    /// <summary>
+    /// Goes on for <paramref name="old"/>, whose pool was closed for one of another size: its counts, its clock and what an upload costs. No expert is on the device yet; those that were count as moved (<see cref="TakeMoved"/>).
+    /// Returns what has to come, as <see cref="StartFrom"/> does: the experts of most use so far, for every slot.
+    /// </summary>
+    public (int Comes, int Leaves)[] Follow(ExpertSlotPolicy old)
+    {
+        if (old._slotOf.Length != _slotOf.Length || old._experts != _experts) throw new ArgumentException($"{old._blocks} blocks of {old._experts} experts, this pool is for {_blocks} of {_experts}", nameof(old));
+        old._priority.CopyTo(_priority, 0); old._dearness.CopyTo(_dearness, 0); _token = old._token; _listAt = old._listAt; Hits = old.Hits; Misses = old.Misses; old.MissesOf.CopyTo(MissesOf, 0); Searches = old.Searches; _searching = old._searching;
+        for (int k = 0; k < _slotOf.Length; k++) if (old._slotOf[k] >= 0 || old._hasMoved[k]) Place(k, -1);
+        var plan = new List<(int Comes, int Leaves)>(); double Worth(int k) => _priority[k] + _dearness[k / _experts];
+        for (int part = 0; part < _free.Length; part++)
+            plan.AddRange(Enumerable.Range(0, _slotOf.Length).Where(k => _partOf[k / _experts] == part && _priority[k] > double.NegativeInfinity).OrderByDescending(Worth).ThenByDescending(k => k).Take(_free[part].Count).Select(k => (k, -1)));
+        return plan.OrderByDescending(x => Worth(x.Comes)).ThenByDescending(x => x.Comes).ToArray();
+    }
 
     /// <summary>The slot holding this expert, or -1.</summary>
     public int SlotOf(int block, int expert) => _slotOf[Key(block, expert)];
@@ -97,18 +114,20 @@ internal sealed class ExpertSlotPolicy
     public long Token { get => _token; set => _token = value; }
 
     /// <summary>
-    /// Begins again from a list of generally popular experts (<see cref="ExpertPopularity"/>): one byte for each block * experts + expert, 0 = never used. What was counted so far is forgotten, and an expert counts as value / 255 of a use now.
+    /// Fills the pool with a list of generally popular experts (<see cref="ExpertPopularity"/>): one byte for each block * experts + expert, 0 = never used. With <paramref name="uses"/> an expert counts as value / 255 of so many uses now, on top of what was
+    /// counted so far (once: asked again before the clock moves, the list is not counted twice). With 0 what was counted so far is forgotten, and an expert counts as value / 255 of a use.
     /// Returns what has to come, the most popular first, until every part holds the most popular ones of its blocks, each with the expert that leaves for it (-1: a slot is free). <see cref="Exchange"/> does one of them; when the caller
     /// stops early, the rest just does not happen.
     /// </summary>
-    public (int Comes, int Leaves)[] StartFrom(ReadOnlySpan<byte> popularity)
+    public (int Comes, int Leaves)[] StartFrom(ReadOnlySpan<byte> popularity, double uses = 0)
     {
         if (popularity.Length != _slotOf.Length) throw new ArgumentException($"{popularity.Length} values, the pool is for {_blocks} blocks of {_experts} experts", nameof(popularity));
         EndPrompt();
-        double now = _token / _halfLife;
+        double now = _token / _halfLife; bool counted = uses > 0 && _listAt == _token; _listAt = uses > 0 ? _token : -1;
         for (int k = 0; k < popularity.Length; k++)
         {
-            _priority[k] = popularity[k] == 0 ? double.NegativeInfinity : now + Math.Log2(popularity[k] / 255.0);
+            double old = uses > 0 ? _priority[k] : double.NegativeInfinity, more = popularity[k] == 0 || counted ? double.NegativeInfinity : now + Math.Log2(popularity[k] / 255.0 * (uses > 0 ? uses : 1));
+            _priority[k] = double.IsNegativeInfinity(old) ? more : double.IsNegativeInfinity(more) ? old : Math.Max(old, more) + Math.Log2(1 + Math.Pow(2, -Math.Abs(old - more)));
             if (_slotOf[k] is >= 0 and int s) _slotPriority[s] = Worth(k);
         }
         double Worth(int k) => _priority[k] + _dearness[k / _experts];
@@ -194,7 +213,7 @@ internal sealed class ExpertSlotPolicy
             }
         }
         for (int i = 0; i < n; i++) _slotPriority[slots[i]] = _walkBlock >= 0 ? double.PositiveInfinity : _priority[_keyOf[slots[i]]] + _dearness[block];      // a prompt's keep theirs until EndPrompt
-        Hits += n - misses; Misses += misses;
+        Hits += n - misses; Misses += misses; MissesOf[block] += misses;
         return misses;
     }
 

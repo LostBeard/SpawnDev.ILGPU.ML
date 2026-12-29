@@ -12,7 +12,11 @@ public abstract partial class MLTestBase
     /// heads (they tile). It had no test; its parameters became scalars on 2026-12-16 (as a view they made 11 storage bindings on WebGPU, an Apple GPU binds 10).
     /// </summary>
     [TestMethod(Timeout = 60000)]
-    public async Task GatedDeltaNet_Scan_MatchesHost() => await GdnScanMatchesHost(T: 6, KH: 2, KD: 5, VH: 4, VD: 3, tolerance: 1e-5);
+    public async Task GatedDeltaNet_Scan_MatchesHost()
+    {
+        await GdnScanMatchesHost(T: 6, KH: 2, KD: 5, VH: 4, VD: 3, tolerance: 1e-5);
+        await GdnScanMatchesHost(T: 6, KH: 2, KD: 12, VH: 4, VD: 11, tolerance: 1e-5);      // the processor's kernel takes keys in twos and values in eights: here the last eight are three
+    }
 
     /// <summary>The scan at the size of Qwen3-Next / Qwen4 (32 heads of 128 x 128, 16 key heads), for a decode step and for a prompt.</summary>
     [TestMethod(Timeout = 120000)]
@@ -30,6 +34,7 @@ public abstract partial class MLTestBase
         foreach (float forget in new[] { 1f, -5f, -0.5f })
         {
             await GdnScanMatchesHost(T: 6, KH: 3, KD: 5, VH: 3, VD: 7, tolerance: 1e-5, forget: forget);
+            await GdnScanMatchesHost(T: 5, KH: 3, KD: 8, VH: 3, VD: 11, tolerance: 1e-5, forget: forget);
             await GdnScanMatchesHost(T: 4, KH: 16, KD: 128, VH: 16, VD: 128, tolerance: 1e-5, forget: forget);
         }
     }
@@ -41,6 +46,7 @@ public abstract partial class MLTestBase
         await GdnScanMatchesHost(T: 5, KH: 2, KD: 5, VH: 4, VD: 3, tolerance: 1e-5, sideBySide: 2, steps: 2);
         await GdnScanMatchesHost(T: 1, KH: 8, KD: 64, VH: 96, VD: 32, tolerance: 1e-5, sideBySide: 12, steps: 3);
         await GdnScanMatchesHost(T: 7, KH: 8, KD: 64, VH: 96, VD: 32, tolerance: 1e-5, sideBySide: 12, steps: 3);
+        await GdnScanMatchesHost(T: 4, KH: 3, KD: 8, VH: 3, VD: 11, tolerance: 1e-5, forget: 1f, steps: 3);
         await GdnScanMatchesHost(T: 4, KH: 3, KD: 6, VH: 3, VD: 7, tolerance: 1e-5, forget: 1f, steps: 3);       // each channel fades alone, and on the first step only as well
     }
 

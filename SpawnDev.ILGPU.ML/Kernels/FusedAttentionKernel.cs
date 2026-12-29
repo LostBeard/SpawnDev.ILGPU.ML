@@ -366,6 +366,8 @@ public partial class FusedAttentionKernel : IDisposable
         bool ownKeys = keyBlocks.HasValue || windowed;
         int splitKeys = around ? 0 : SplitKeysChunks(Q, K, V, nHeads, headDim, kvRowStride, seqQ, nHeads / kvHeads, windowed ? walked : steps, ownKeys ? steps : storeKeys, ownKeys, windowed);
 
+        if (!scored && !keyBlocks.HasValue && !around && UseProcessor<T>(headDim)) { DispatchProcessor(Q, K, V, output, sinks ?? (_dummySinks ??= _accelerator.Allocate1D(new float[1])).View, paramsData, nHeads, seqQ, seqKV); return; }
+
         var paramsView = RentParamsSlot(paramsData);
 
         _dummySinks ??= _accelerator.Allocate1D(new float[1]);
@@ -373,8 +375,8 @@ public partial class FusedAttentionKernel : IDisposable
 
         if (scored)
         {
-            if (windowed) ForwardScored<T, WindowKeys>(Q, K, V, output, sinksView, paramsView, nHeads * seqQ, steps, headDim, scoreCap, relative, slopes);
-            else ForwardScored<T, AllKeys>(Q, K, V, output, sinksView, paramsView, nHeads * seqQ, steps, headDim, scoreCap, relative, slopes);
+            if (windowed) OnKeysOf<T>.Scored<WindowKeys>(this, Q, K, V, output, sinksView, paramsView, nHeads * seqQ, steps, headDim, scoreCap, relative, slopes);
+            else OnKeysOf<T>.Scored<AllKeys>(this, Q, K, V, output, sinksView, paramsView, nHeads * seqQ, steps, headDim, scoreCap, relative, slopes);
             return;
         }
 
@@ -386,8 +388,8 @@ public partial class FusedAttentionKernel : IDisposable
         }
 
         if (keyBlocks is { } list) { DispatchListed(Q, K, V, output, sinksView, paramsView, list, nHeads * seqQ, steps, headDim); return; }
-        if (windowed) { DispatchKeys<T, WindowKeys>(Q, K, V, output, sinksView, paramsView, nHeads * seqQ, steps, end, headDim); return; }
-        if (around) { DispatchKeys<T, AroundKeys>(Q, K, V, output, sinksView, paramsView, nHeads * seqQ, steps, end, headDim); return; }
+        if (windowed) { OnKeysOf<T>.Dispatch<WindowKeys>(this, Q, K, V, output, sinksView, paramsView, nHeads * seqQ, steps, end, headDim); return; }
+        if (around) { OnKeysOf<T>.Dispatch<AroundKeys>(this, Q, K, V, output, sinksView, paramsView, nHeads * seqQ, steps, end, headDim); return; }
 
         // Grouped-per-query path (bit-identical, opt-in, non-browser-GPU) — this is the prefill hotpath (the
         // KV-cache strided bf16 read). SKV ≤ cap = fast single-pass kernel; larger SKV = KV-tiled (unbounded).
@@ -406,7 +408,17 @@ public partial class FusedAttentionKernel : IDisposable
                 new KernelConfig(nHeads * seqQ, AttnGroupSize), Q, K, V, output, sinksView, paramsView);
             return;
         }
-        DispatchKeys<T, AllKeys>(Q, K, V, output, sinksView, paramsView, nHeads * seqQ, steps, 0, headDim);
+        OnKeysOf<T>.Dispatch<AllKeys>(this, Q, K, V, output, sinksView, paramsView, nHeads * seqQ, steps, 0, headDim);
+    }
+
+    // A call of a generic method with one argument open (T) and the other fixed makes Mono's AOT compiler build the method for T = object too, whatever T's constraints say, and the delegate types over ArrayView1D<object> in it can stop
+    // the page at a later lookup of any other method ("Assertion at loader.c:1826": found by Lore, proven by Data, 2026-12-28). With T on a class it does not.
+    private static class OnKeysOf<T> where T : unmanaged, INumber<T>
+    {
+        public static void Dispatch<TKeys>(FusedAttentionKernel kernel, ArrayView1D<float, Stride1D.Dense> Q, ArrayView1D<T, Stride1D.Dense> K, ArrayView1D<T, Stride1D.Dense> V, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> sinks, ArrayView1D<int, Stride1D.Dense> p, int queries, int steps, int end, int headDim) where TKeys : struct, IKeyOrder
+            => kernel.DispatchKeys<T, TKeys>(Q, K, V, output, sinks, p, queries, steps, end, headDim);
+        public static void Scored<TKeys>(FusedAttentionKernel kernel, ArrayView1D<float, Stride1D.Dense> Q, ArrayView1D<T, Stride1D.Dense> K, ArrayView1D<T, Stride1D.Dense> V, ArrayView1D<float, Stride1D.Dense> output, ArrayView1D<float, Stride1D.Dense> sinks, ArrayView1D<int, Stride1D.Dense> p, int queries, int steps, int headDim, float cap, RelativeScores? relative, ArrayView1D<float, Stride1D.Dense>? slopes) where TKeys : struct, IKeyOrder
+            => kernel.ForwardScored<T, TKeys>(Q, K, V, output, sinks, p, queries, steps, headDim, cap, relative, slopes);
     }
 
     /// <summary>The kernels that need no list of key blocks: every query walks <c>TKeys.Steps(steps, end)</c> keys in the order of <typeparamref name="TKeys"/>.</summary>

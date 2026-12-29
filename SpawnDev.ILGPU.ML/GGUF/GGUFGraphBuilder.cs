@@ -74,8 +74,8 @@ public static partial class GGUFGraphBuilder
     /// <summary>Whether the file has a block for speculative decoding that <see cref="BuildMtpGraph"/> can build (Qwen4: blk.N with nextn.* tensors behind the trunk).</summary>
     public static bool HasMtp(GGUFModel model) => FindTensor(model, $"blk.{TrunkLayerCount(model)}.nextn.eh_proj.weight") != null && FindTensor(model, "blk.0.hc_attn_norm.weight") != null;
 
-    /// <summary>Whether pictures can stand among a model's tokens here: Qwen4 and Qwen3.5, whose rope has interleaved sections for time, row and column, and Gemma 4 and Inkling 2, where a picture's tokens are counted like words.</summary>
-    public static bool TakesPictures(GGUFModel model) => model.Architecture.ToLowerInvariant() is "qwen4exp" or "qwen35" or "qwen35moe" && RopeSections(model) != null || model.Architecture is "gemma4" or "muse-glimmer" || IsInkling(model.Architecture);
+    /// <summary>Whether pictures can stand among a model's tokens here: Qwen4, Qwen3.5, Qwen3-VL and Qwen2.5-VL, whose rope has sections for time, row and column, and Gemma 3 and 4, Inkling 2, Muse Glimmer and Mistral's models, where a picture's tokens are counted like words.</summary>
+    public static bool TakesPictures(GGUFModel model) => model.Architecture.ToLowerInvariant() is "qwen4exp" or "qwen35" or "qwen35moe" or "qwen3vl" or "qwen3vlmoe" or "qwen2vl" && RopeSections(model) != null || model.Architecture is "gemma4" or "gemma3" or "muse-glimmer" || IsInkling(model.Architecture) || IsMistral(model);
 
     /// <summary>The kinds whose query matrix also gives a gate for the output of each head: twice as many rows.</summary>
     private static bool GatesHeads(string kind) => kind is "qwen35" or "qwen35moe" or "qwen4exp" or "qwen3next";
@@ -618,7 +618,7 @@ public static partial class GGUFGraphBuilder
                 ["seq_major_kv"] = MLJson.ToElement(1L),
             };
             if (sharesKv) faAttrs["kv_shared"] = MLJson.ToElement(1L);
-            if (pictures && causal && cfg.Window > 0 && PicturesSeeThemselves(model)) faAttrs["whole_pictures"] = MLJson.ToElement(1L);
+            if (pictures && causal && (cfg.Window > 0 || model.Architecture == "gemma3") && PicturesSeeThemselves(model)) faAttrs["whole_pictures"] = MLJson.ToElement(1L);
             if (rules.ScoreCap > 0f) faAttrs["score_cap"] = MLJson.ToElement(rules.ScoreCap);
             if (rules.ScoreScale > 0f) faAttrs["scale"] = MLJson.ToElement(rules.ScoreScale);
             else if (gemmaAttn)
@@ -955,6 +955,7 @@ public static partial class GGUFGraphBuilder
             {
                 prevOutput = layerOut;
             }
+            if (pictures && layer < InnerPictureLevels(model)) AddNode(graph, "PictureRows", new[] { prevOutput }, new[] { prevOutput = $"{pfx}_pictured" }, Attrs("level", layer + 1L));
         }
 
         if (streams != null) prevOutput = streams.Join(prevOutput, lastPositionLogits ?? EnableLastPositionLogits);

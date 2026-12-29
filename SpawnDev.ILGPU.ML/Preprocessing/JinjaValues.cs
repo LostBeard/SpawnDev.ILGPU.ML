@@ -15,6 +15,8 @@ internal sealed class JinjaText(string value, string? given = null)
     public static readonly JinjaText Empty = new("");
     public string Value => value;
     public string? Given => given;
+    /// <summary>This text with one of the template's own behind it.</summary>
+    public JinjaText With(string own) => new(Value + own, Given == null ? null : Given + new string('0', own.Length));
     public static JinjaText Of(string s, bool given) => new(s, given && s.Length > 0 ? new string('1', s.Length) : null);
     public override string ToString() => value;
 

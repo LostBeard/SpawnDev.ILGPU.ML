@@ -293,7 +293,16 @@ public abstract partial class MLTestBase
             HttpModelDownloader.InjectFetchFailure = null; var went = new SyncProgress();
             await using (var s4 = await cache.OpenOrDownloadAsync(OpfsCacheTestUrl, key, went, true, CancellationToken.None)) if (s4 is FetchRangeStream || !(await ReadAll(s4)).AsSpan().SequenceEqual(full)) throw new Exception("(4) with room again the stored model differs from the reference");
             if (went.Reports.Count == 0 || went.Reports[0].BytesReceived < kept) throw new Exception($"(4) the download began at {(went.Reports.Count == 0 ? -1 : went.Reports[0].BytesReceived)}, {kept} bytes were there"); notes.Add($"must be stored: failed with {kept:N0} bytes kept, went on from there");
-            await cache.RemoveAsync(key); await cache.RemoveAsync(other);
+            // (5) the same through HubModelSource for a model in Ollama's layout (7 GB, of which the full storage lets about 1 MB through): it fails when it must be stored, else it is streamed
+            string big = HubModelSource.OllamaCacheKey("gemma4", "12b", "model"); using (var hub = new HubModelSource(cache))
+            {
+                HttpModelDownloader.InjectFetchFailure = (k, start) => k == big && start >= 1 << 20 ? QuotaError : null; streamedBefore = cache.Downloader.LastStreamedUncached; failure = null;
+                try { await using var s5 = await hub.OpenOllamaAsync("gemma4", "12b", "model", null, true, CancellationToken.None); } catch (ModelStoreFullException ex) { failure = ex.Message; }
+                if (failure == null || cache.Downloader.LastStreamedUncached != streamedBefore) throw new Exception($"(5) an Ollama model that must be stored: failure '{failure}', {cache.Downloader.LastStreamedUncached - streamedBefore} streamed");
+                await cache.RemoveAsync(big); await using var free = await hub.OpenOllamaAsync("gemma4", "12b", "model", null); if (free is not FetchRangeStream || free.Length < 1L << 32) throw new Exception($"(5) without it: {free.GetType().Name} of {free.Length} bytes");
+                notes.Add("an Ollama model: fails when it must be stored, is streamed when not");
+            }
+            await cache.RemoveAsync(big); await cache.RemoveAsync(key); await cache.RemoveAsync(other);
         }
         finally
         {

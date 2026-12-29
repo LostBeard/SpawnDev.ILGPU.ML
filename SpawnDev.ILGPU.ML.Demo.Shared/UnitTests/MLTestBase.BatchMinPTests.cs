@@ -6,6 +6,39 @@ namespace SpawnDev.ILGPU.ML.Demo.Shared.UnitTests;
 
 public abstract partial class MLTestBase
 {
+    /// <summary>The penalties rest inside a tool call (<see cref="GenerationConfig.PenaltyRestFrom"/>): the rule on the host, and the decoder's penalty kernel following it row by row.</summary>
+    [TestMethod(Timeout = 60000)]
+    public async Task GgufBatchDecoder_PenaltiesRestInsideAToolCall() => await RunTest(async accelerator =>
+    {
+        const int Open = 7, Close = 8, Best = 100, Second = 200, V = 5000;
+        // what was said, the two tokens, and what the next token is penalised for (null: the penalties rest)
+        var cases = new (int[] Said, int? From, int? To, int[]? Window)[]
+        {
+            (new[] { Best }, Open, Close, new[] { Best }), (new[] { Best, Open }, Open, Close, null), (new[] { Open, Best, Best }, Open, Close, null), (new[] { Open, Best, Close }, Open, Close, new int[0]),
+            (new[] { Open, Second, Close, Best }, Open, Close, new[] { Best }), (new[] { Best, Open, Second, Close }, Open, Close, new[] { Best }), (new[] { Open, Close, Best, Open, Best }, Open, Close, null),
+            (new[] { Close, Best }, Open, Close, new[] { Close, Best }), (new[] { Open, Best, Close }, Open, null, null), (new[] { Open, Best }, null, Close, new[] { Open, Best }), (new[] { Best, Open }, Open, Open, new[] { Best }),
+        };
+        foreach (var (said, from, to, want) in cases)
+        {
+            var window = TextGenerationSampler.PenaltyWindow(said, 0, from, to, out bool rests);
+            if (rests != (want == null) || !window.SequenceEqual(want ?? new int[0])) throw new Exception($"[{string.Join(",", said)}] from {from} to {to}: window [{string.Join(",", window)}], rests {rests}");
+        }
+        if (!TextGenerationSampler.PenaltyWindow(new[] { 1, 2, Open, 3, Close, 4 }, 2, Open, Close, out _).SequenceEqual(new[] { 2, 4 })) throw new Exception("the last two outside the call are 2 and 4");
+        if (TextGenerationSampler.PenaltyWindow(new int[0], 64, Open, Close, out bool atStart).Length != 0 || atStart) throw new Exception("nothing said yet: nothing rests");
+        if (!GgufBatchDecoder.SupportsDeviceDraws(accelerator)) return;      // the host draws there, by the rule above
+        foreach (var setting in cases.GroupBy(c => (c.From, c.To)))
+        {
+            var rows = setting.ToArray(); var logits = new float[rows.Length * V];
+            for (int r = 0; r < rows.Length; r++) { logits[r * V + Best] = 10f; logits[r * V + Second] = 9f; }
+            foreach (var (penalty, presence) in new[] { (2f, 0f), (1f, 3f) })
+            {
+                var got = await GgufBatchDecoder.DrawRowsAsync(accelerator, logits, rows.Length, V, 0f, 1f, 1, 5, windows: rows.Select(c => c.Said).ToArray(), repetitionPenalty: penalty, presencePenalty: presence, penaltyRestFrom: setting.Key.From, penaltyRestTo: setting.Key.To);
+                for (int r = 0; r < rows.Length; r++)
+                    if (got[r] != (rows[r].Window?.Contains(Best) == true ? Second : Best)) throw new Exception($"[{string.Join(",", rows[r].Said)}] from {setting.Key.From} to {setting.Key.To}, penalty {penalty}, presence {presence}: drew {got[r]}");
+            }
+        }
+    });
+
     /// <summary>
     /// Min-p and the presence penalty in <see cref="GgufBatchDecoder"/>'s device draws (<see cref="GgufBatchDecoder.DrawRowsAsync"/>) against the host sampler with the same uniform
     /// (<see cref="TextGenerationSampler.ApplyRepetitionPenalty"/> + <see cref="TextGenerationSampler.ApplyPresencePenalty"/> on each row's window, then

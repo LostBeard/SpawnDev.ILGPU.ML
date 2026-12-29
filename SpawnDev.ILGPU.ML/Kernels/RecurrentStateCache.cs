@@ -37,6 +37,7 @@ public sealed class RecurrentStateCache : IDisposable
     private readonly Dictionary<int, MemoryBuffer1D<float, Stride1D.Dense>> _scan = new();
 
     private readonly Dictionary<int, MemoryBuffer1D<float, Stride1D.Dense>> _blockKeys = new();
+    private readonly Dictionary<int, (int Ratio, int Width)> _blockShape = new();
     private readonly List<MemoryBuffer1D<float, Stride1D.Dense>> _retired = new();   // outgrown block keys: freed with the cache, never while it is in use
 
     public RecurrentStateCache(Accelerator accelerator) => _accelerator = accelerator;
@@ -164,6 +165,7 @@ public sealed class RecurrentStateCache : IDisposable
     /// a run from an earlier cursor writes over what came after it, so snapshots do not hold them.</summary>
     public ArrayView1D<float, Stride1D.Dense> BlockKeys(int layer, int ratio, int width)
     {
+        _blockShape[layer] = (ratio, width);
         long n = SparseAttentionKernels.StoreLength(Math.Max(1, (MaxPositions + ratio - 1) / ratio), width);      // rounded up: a recorded step makes the key of an unfinished block too
         if (_blockKeys.TryGetValue(layer, out var b))
         {
@@ -213,6 +215,24 @@ public sealed class RecurrentStateCache : IDisposable
             Hist.Clear(); Scan.Clear();
         }
     }
+
+    /// <summary>For a file (<see cref="Pipelines.PrefixFile"/>): every state as it is now or as <paramref name="kept"/> has it, and the block keys of the first <paramref name="positions"/> tokens. <see cref="FromFile"/> takes the same numbers.</summary>
+    internal IEnumerable<(int Kind, int Layer, int A, int B, int C, ArrayView1D<float, Stride1D.Dense> View)> ForFile(Snapshot? kept, int positions)
+    {
+        var all = new List<(int, int, int, int, int, ArrayView1D<float, Stride1D.Dense>)>();
+        foreach (var (k, h) in _hist.OrderBy(h => h.Key)) all.Add((0, k.Layer, k.Slot, h.Rows, h.Width, kept == null ? h.Active.View : kept.Hist[k].View));
+        foreach (var (layer, b) in _scan.OrderBy(b => b.Key)) all.Add((1, layer, (int)b.Length, 0, 0, kept == null ? b.View : kept.Scan[layer].View));
+        foreach (var (layer, b) in _blockKeys.OrderBy(b => b.Key)) { var (ratio, width) = _blockShape[layer]; all.Add((2, layer, ratio, width, positions, b.View.SubView(0, KeysOf(positions, ratio, width)))); }
+        return all;
+    }
+    internal ArrayView1D<float, Stride1D.Dense> FromFile(int kind, int layer, int a, int b, int c) => kind switch
+    {
+        0 => History(layer, a, b, c),
+        1 => ScanState(layer, a),
+        2 => BlockKeys(layer, a, b).SubView(0, KeysOf(c, a, b)),
+        _ => throw new InvalidDataException($"a state of kind {kind}"),
+    };
+    private static long KeysOf(int positions, int ratio, int width) => SparseAttentionKernels.StoreLength((positions + ratio - 1) / ratio, width);
 
     public Snapshot CreateSnapshot()
     {

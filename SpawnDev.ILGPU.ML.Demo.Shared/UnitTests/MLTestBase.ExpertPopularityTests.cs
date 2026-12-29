@@ -45,6 +45,12 @@ public abstract partial class MLTestBase
         if (pool.SlotOf(0, 1) != stays || pool.Hits + pool.Misses != asked) throw new Exception($"the expert that stays is in slot {pool.SlotOf(0, 1)}, was in {stays}; {pool.Hits + pool.Misses - asked} hits or misses for experts nobody asked for");
         if (pool.StartFrom(list).Length != 0) throw new Exception("a second start from the same list wants to move something");
 
+        // the list on top of what was used: an expert off the list (as those of a block for drafts) stays with two uses against a popular one that counts one and a half, goes with one, and the list counts once until the clock moves
+        var mixed = new ExpertSlotPolicy(1, 8, 3); var top = new byte[8]; top[1] = 255; top[2] = 128; top[3] = 40; int[] In(ExpertSlotPolicy p) => Enumerable.Range(0, 8).Where(e => p.SlotOf(0, e) >= 0).ToArray();
+        mixed.Admit(0, new[] { 6, 7 }, slots, missed); mixed.Admit(0, new[] { 6 }, slots, missed); mixed.Admit(0, new[] { 6 }, slots, missed); foreach (var x in mixed.StartFrom(top, 3)) mixed.Exchange(x);
+        Same("on top of what was used", In(mixed), new[] { 1, 2, 6 }); if (mixed.StartFrom(top, 3).Length != 0) throw new Exception("the list counted twice"); mixed.NextToken(); mixed.Admit(0, new[] { 3 }, slots, missed); Same("the next use", In(mixed), new[] { 1, 3, 6 });
+        foreach (var x in mixed.StartFrom(top)) mixed.Exchange(x); Same("and forgotten", In(mixed), new[] { 1, 2, 3 });
+
         // equal values: the lower (block, expert) leaves first. Then block 0's expert 5, which one use now makes worth more than the most popular one
         pool.Admit(0, new[] { 5 }, slots, missed);
         foreach (var (comes, goes) in new[] { (7, Key(0, 2)), (5, Key(1, 3)), (2, Key(1, 0)), (1, Key(0, 1)) })
@@ -149,7 +155,7 @@ public abstract partial class MLTestBase
                 int n = await store.BringPopularAsync(stop.Token); stream.OnCall = null; Expect("stopped while the second was read", n, 2, "0.1 0.4 0.8 1.0 1.2 1.5");
                 stream.FailAt = stream.Calls + 1; bool failed = false;
                 try { await store.BringPopularAsync(); } catch (IOException) { failed = true; }
-                Expect($"the next could not be read (reported: {failed})", failed ? 0 : -1, 0, "0.1 0.4 1.0 1.2 1.5");
+                Expect($"the next could not be read (reported: {failed})", failed ? 0 : -1, 0, "0.1 0.4 0.8 1.2 1.5");      // 1.0 made room: 0.8 was used later
             }
             long misses = store.Misses, hits = store.Hits;
             Expect("to the end", await store.BringPopularAsync(), inFile ? 3 : 5, "0.1 0.4 0.9 1.2 1.3 1.11"); Expect("once more", await store.BringPopularAsync(), 0, "0.1 0.4 0.9 1.2 1.3 1.11");

@@ -73,6 +73,42 @@ class Tower:
             self.both(p + 'ffn_up', self.width, self.inner); self.both(p + 'ffn_down', self.inner, self.width)
         self.norms('v.post_ln'); self.linear('mm.0', 4 * self.width, self.hidden); self.linear('mm.1', self.hidden, self.hidden); return self.linear('mm.2', self.hidden, self.out)
 
+    def pixtral(self, merge=2, offsets=False):
+        self.keys['clip.vision.image_mean'], self.keys['clip.vision.image_std'] = [.48, .46, .41], [.27, .26, .28]; self.merge, self.offsets = merge, offsets; self.keys['clip.use_silu'] = True; self.keys['clip.vision.attention.layer_norm_epsilon'] = 1e-5
+        if merge > 1: self.keys['clip.vision.spatial_merge_size'] = merge
+        self.add('v.patch_embd.weight', [self.patch, self.patch, 3, self.width], 0, 1.5 * math.sqrt(12 / (3 * self.patch ** 2))); self.norm('v.pre_ln')
+        for b in range(self.blocks):
+            p = f'v.blk.{b}.'; self.norm(p + 'ln1'); self.norm(p + 'ln2')
+            for c in ('q', 'k', 'v', 'out'): self.linear(p + 'attn_' + c, self.width, self.width)
+            self.linear(p + 'ffn_gate', self.width, self.inner); self.linear(p + 'ffn_up', self.width, self.inner); self.linear(p + 'ffn_down', self.inner, self.width)
+        if merge > 1: self.norm('mm.input_norm'); self.linear('mm.patch_merger', merge * merge * self.width, self.width)
+        put = self.both if offsets else self.linear; put('mm.1', self.width, self.out); put('mm.2', self.out, self.out); return self.add('v.token_embd.img_break', [self.out], 0, 1.2)
+
+    def qwen(self, side=5, inner=(), every=0):
+        """Qwen3-VL with the blocks 'inner' giving rows of their own, or (every > 0) Qwen2.5-VL, whose every-th blocks see the whole picture."""
+        self.keys['clip.vision.image_mean'], self.keys['clip.vision.image_std'] = [.5] * 3, [.5] * 3; self.merge, self.side, self.inside, self.every = 2, side, inner, every; self.keys['clip.vision.spatial_merge_size'] = 2; norm = self.norm if every else self.norms
+        for half in ('', '.1'): self.add('v.patch_embd.weight' + half, [self.patch, self.patch, 3, self.width], 0, math.sqrt(12 / (3 * self.patch ** 2)))
+        if every: self.keys['clip.vision.n_wa_pattern'] = every; self.keys['clip.use_silu'] = True
+        else: self.keys['clip.use_gelu'] = True; self.add('v.patch_embd.bias', [self.width], 0, .6); self.add('v.position_embd.weight', [self.width, side * side], 0, 1.5)
+        for b in range(self.blocks):
+            p = f'v.blk.{b}.'; norm(p + 'ln1'); norm(p + 'ln2'); self.both(p + 'attn_out', self.width, self.width)
+            if every:
+                for c in 'qkv': self.both(p + 'attn_' + c, self.width, self.width)
+                self.both(p + 'ffn_gate', self.width, self.inner)
+            else: self.both(p + 'attn_qkv', self.width, 3 * self.width)
+            self.both(p + 'ffn_up', self.width, self.inner); self.both(p + 'ffn_down', self.inner, self.width)
+            if b in inner: d = f'v.deepstack.{b}.'; self.norm(d + 'norm', 4 * self.width); self.add(d + 'norm.bias', [4 * self.width], 0, .6); self.both(d + 'fc1', 4 * self.width, 4 * self.width); self.both(d + 'fc2', 4 * self.width, self.out)
+        norm('v.post_ln'); self.both('mm.0', 4 * self.width, 4 * self.width); return self.both('mm.2', 4 * self.width, self.out)
+
+    def gemma3(self, side=20):
+        self.keys['clip.vision.image_mean'], self.keys['clip.vision.image_std'] = [.5] * 3, [.5] * 3; self.merge, self.side = 4, side; self.keys['clip.vision.image_size'] = side * self.patch; self.keys['clip.use_gelu'] = True
+        self.add('v.patch_embd.weight', [self.patch, self.patch, 3, self.width], 0, 1.5 * math.sqrt(12 / (3 * self.patch ** 2))); self.add('v.patch_embd.bias', [self.width], 0, .6); self.add('v.position_embd.weight', [self.width, side * side], 0, 1.5)
+        for b in range(self.blocks):
+            p = f'v.blk.{b}.'; self.norms(p + 'ln1'); self.norms(p + 'ln2')
+            for c in ('q', 'k', 'v', 'out'): self.both(p + 'attn_' + c, self.width, self.width)
+            self.both(p + 'ffn_down', self.width, self.inner); self.both(p + 'ffn_up', self.inner, self.width)         # the real files have the two names the other way round
+        self.norms('v.post_ln'); self.norm('mm.soft_emb_norm'); return self.add('mm.input_projection.weight', [self.out, self.width], 0, 1.5 * math.sqrt(12 / self.width))
+
 
 def gemma4e():
     """Gemma 4 with embeddings of its own for every block (E2B, E4B): windows in every block but each third one."""
@@ -90,11 +126,25 @@ CASES = [
     lambda: Tower('inkling2v, offsets in the projection, squares of 3 x 3', 'inkling2v', width=48, heads=3).inkling2v(merge=3, side=7, offsets=True),
     lambda: Tower('muse-glimmer-1.5', 'muse-glimmer-1.5', blocks=5).muse(),      # windows in blocks 0 to 2
     lambda: Tower('muse-glimmer 1.0', 'muse-glimmer', width=48, heads=3, blocks=2).muse(side=5),
+    lambda: Tower('pixtral, squares of 2 x 2', 'pixtral', blocks=3).pixtral(),
+    lambda: Tower('pixtral 12B, a row for each patch', 'pixtral', width=48, heads=3).pixtral(merge=1, offsets=True),
+    lambda: Tower('qwen3vl, rows for the first blocks', 'qwen3vl_merger', blocks=3).qwen(inner=(0, 2)),
+    lambda: Tower('qwen2.5vl', 'qwen2.5vl_merger', blocks=4).qwen(every=3),
+    lambda: Tower('gemma3', 'gemma3').gemma3(),
 ]
 # language models with a picture in the prompt: the model, its tower, whether a picture's tokens see each other, columns and rows of the picture's tokens
 TALKS = [
     (gemma4e, 0, False, (5, 4)),
     (lambda: Model('gemma4 with pictures that see all of themselves', 'gemma4', layers=6, heads=3, kv=1, head=8, embedding=.4, attention__sliding_window=kinds.WINDOW, rope__freq_base=1000000.0).gemma4(), 0, True, (5, 4)),        # 20 tokens, more than the window of 16
+]
+# the same with a token between two lines of the picture and another one behind it: Mistral's models. The first number is the tower
+LINES = [(lambda: Model('llama with pictures in lines', 'llama').blocks(), 7, (5, 4))]
+BETWEEN, BEHIND = 90, 89
+# models that are whole in transformers: the language model, its kind without pictures in gguf-kinds.json, the tower, whether a picture's tokens see each other, columns and rows of its tokens
+WHOLE = [
+    (lambda: Model('qwen3vl with pictures', 'qwen3vl', rope__dimension_sections=[3, 3, 2, 0], n_deepstack_layers=2).blocks(qk='head'), 'qwen3vl', 9, False, (5, 4)),
+    (lambda: Model('qwen2.5vl with pictures', 'qwen2vl', tied=False, rope__dimension_sections=[2, 3, 3, 0]).blocks(bias=True), 'qwen2vl', 10, False, (5, 4)),
+    (lambda: Model('gemma3 with pictures', 'gemma3', embedding=.4, layers=7, attention__sliding_window=kinds.WINDOW, rope__freq_base=1000000.0).blocks(post=kinds.BOTH, qk='head'), 'gemma3', 11, True, (5, 5)),      # 25 tokens, more than the window of 16
 ]
 PICTURE_TOKEN, HEAD, TAIL, STEPS = 94, [5, 17, 80, 33], [9, 41, 22, 60, 7], [13, 71, 36]
 
@@ -230,6 +280,160 @@ class Muse:
         return out, seen['image_grid_thw'][0].tolist()
 
 
+def neighbours(x, heads):
+    """A query or key matrix of the file, where the values that turn together are neighbours, as the original has it: half a head apart."""
+    return x.reshape(heads, x.shape[0] // heads // 2, 2, *x.shape[1:]).swapaxes(1, 2).reshape(x.shape)
+
+
+class Pixtral:
+    """The tower of Mistral's models, its projection and its image processor in transformers; with a small language model the whole of it."""
+    def __init__(self, t, case, model=None, model_case=0):
+        import torch; from transformers import AutoModelForImageTextToText, Mistral3Config, MistralConfig, PixtralVisionConfig, PixtralImageProcessor; self.tower = t; w = weights(case, t.tensors); m = model or Model('x', 'llama').blocks()
+        sight = PixtralVisionConfig(hidden_size=t.width, intermediate_size=t.inner, num_hidden_layers=t.blocks, num_attention_heads=t.heads, patch_size=t.patch, image_size=224, hidden_act='silu', rope_parameters={'rope_type': 'axial', 'rope_theta': 10000.0})
+        words = MistralConfig(vocab_size=VOCAB, hidden_size=m.embd, intermediate_size=m.ff, num_hidden_layers=m.layers, num_attention_heads=m.heads, num_key_value_heads=m.kv, head_dim=m.head, hidden_act='silu', rms_norm_eps=1e-5, sliding_window=None,
+                              rope_parameters={'rope_type': 'default', 'rope_theta': 10000.0}, tie_word_embeddings=True, pad_token_id=0, bos_token_id=1, eos_token_id=2)
+        config = Mistral3Config(vision_config=sight, text_config=words, image_token_index=PICTURE_TOKEN, projector_hidden_act='gelu', multimodal_projector_bias=t.offsets, spatial_merge_size=t.merge, tie_word_embeddings=True); config._attn_implementation = 'eager'
+        self.net = AutoModelForImageTextToText.from_config(config, attn_implementation='eager').double().eval(); state = {}; see, put = 'model.vision_tower.', 'model.multi_modal_projector.'
+        names = {'v.patch_embd': see + 'patch_conv', 'v.pre_ln': see + 'ln_pre', 'mm.input_norm': put + 'norm', 'mm.patch_merger': put + 'patch_merger.merging_layer', 'mm.1': put + 'linear_1', 'mm.2': put + 'linear_2'}
+        block = {'ln1': 'attention_norm', 'ln2': 'ffn_norm', 'attn_q': 'attention.q_proj', 'attn_k': 'attention.k_proj', 'attn_v': 'attention.v_proj', 'attn_out': 'attention.o_proj', 'ffn_gate': 'feed_forward.gate_proj', 'ffn_up': 'feed_forward.up_proj', 'ffn_down': 'feed_forward.down_proj'}
+        for name, x in w.items():
+            if name == 'v.token_embd.img_break': continue           # the original takes the language model's own
+            base, last = name.rsplit('.', 1)
+            if base in names: state[f'{names[base]}.{last}'] = x; continue
+            _, _, b, part = base.split('.'); state[f'{see}transformer.layers.{b}.{block[part]}.{last}'] = neighbours(x, t.heads) if part in ('attn_q', 'attn_k') else x
+        block = {'attn_norm': 'input_layernorm', 'ffn_norm': 'post_attention_layernorm', 'attn_q': 'self_attn.q_proj', 'attn_k': 'self_attn.k_proj', 'attn_v': 'self_attn.v_proj', 'attn_output': 'self_attn.o_proj', 'ffn_gate': 'mlp.gate_proj', 'ffn_up': 'mlp.up_proj', 'ffn_down': 'mlp.down_proj'}
+        for name, x in weights(model_case, m.tensors).items():
+            base = name.removesuffix('.weight'); say = 'model.language_model.'
+            if not base.startswith('blk.'): state[say + {'token_embd': 'embed_tokens', 'output_norm': 'norm'}[base] + '.weight'] = x; continue
+            _, l, part = base.split('.'); state[f'{say}layers.{l}.{block[part]}.weight'] = neighbours(x, m.heads if part == 'attn_q' else m.kv) if part in ('attn_q', 'attn_k') else x
+        missing, unexpected = self.net.load_state_dict({k: torch.tensor(np.array(v, dtype=np.float64)) for k, v in state.items()}, strict=False)
+        missing = [x for x in missing if 'lm_head' not in x and (t.merge > 1 or 'projector.norm' not in x and 'patch_merger' not in x)]          # Pixtral 12B has neither
+        if missing or unexpected: raise SystemExit(f'{t.name}: missing {missing[:9]}, unexpected {unexpected[:9]}')
+        self.net.tie_weights(); self.processor = PixtralImageProcessor(size={'longest_edge': 224}, patch_size={'height': t.patch * t.merge, 'width': t.patch * t.merge}, image_mean=t.keys['clip.vision.image_mean'], image_std=t.keys['clip.vision.image_std'])
+
+    def rows(self, pixels):
+        import torch; from PIL import Image; seen = self.processor(images=[Image.fromarray(pixels)], return_tensors='pt'); values = seen['pixel_values'].double(); sizes = [tuple(int(v) for v in seen['image_sizes'][0])]; net = self.net.model
+        x = net.vision_tower(values, image_sizes=torch.tensor(sizes)).last_hidden_state.squeeze(0); p = net.multi_modal_projector
+        out = p(x, torch.tensor(sizes)) if self.tower.merge > 1 else p.linear_2(p.act(p.linear_1(x))); return out.detach().numpy(), sizes[0]
+
+    def logprobs(self, ids, pixels=None):
+        import torch; from PIL import Image; more = {}
+        if pixels is not None: seen = self.processor(images=[Image.fromarray(pixels)], return_tensors='pt'); more = {'pixel_values': seen['pixel_values'].double(), 'image_sizes': torch.as_tensor(np.array(seen['image_sizes']))}
+        return torch.log_softmax(self.net(input_ids=torch.tensor([ids]), **more).logits[0].double(), -1).detach().numpy()
+
+
+class Whole:
+    """Qwen3-VL, Qwen2.5-VL and Gemma 3 with their towers in transformers."""
+    WORDS = {'attn_norm': 'input_layernorm', 'attn_q': 'self_attn.q_proj', 'attn_k': 'self_attn.k_proj', 'attn_v': 'self_attn.v_proj', 'attn_output': 'self_attn.o_proj', 'attn_q_norm': 'self_attn.q_norm', 'attn_k_norm': 'self_attn.k_norm', 'ffn_gate': 'mlp.gate_proj',
+             'ffn_up': 'mlp.up_proj', 'ffn_down': 'mlp.down_proj', 'ffn_norm': 'post_attention_layernorm'}
+
+    def __init__(self, t, case, m, model_case):
+        import torch, transformers as f; self.tower, self.kind = t, t.projector; w = weights(case, t.tensors); gemma = self.kind == 'gemma3'; old = self.kind == 'qwen2.5vl_merger'
+        words = dict(vocab_size=VOCAB, hidden_size=m.embd, intermediate_size=m.ff, num_hidden_layers=m.layers, num_attention_heads=m.heads, num_key_value_heads=m.kv, head_dim=m.head, rms_norm_eps=1e-5, pad_token_id=0, bos_token_id=1, eos_token_id=2, max_position_embeddings=4096)
+        sight = dict(hidden_size=t.width, intermediate_size=t.inner, patch_size=t.patch); block = dict(self.WORDS)
+        if gemma:
+            words |= dict(query_pre_attn_scalar=m.head, sliding_window=kinds.WINDOW, layer_types=['full_attention' if l % 6 == 5 else 'sliding_attention' for l in range(m.layers)], hidden_activation='gelu_pytorch_tanh',
+                          rope_parameters={'full_attention': {'rope_type': 'default', 'rope_theta': 1000000.0}, 'sliding_attention': {'rope_type': 'default', 'rope_theta': 10000.0}})
+            sight |= dict(num_hidden_layers=t.blocks, num_attention_heads=t.heads, image_size=t.side * t.patch, layer_norm_eps=1e-6, hidden_act='gelu_pytorch_tanh', vision_use_head=False)
+            config = f.Gemma3Config(text_config=f.Gemma3TextConfig(**words), vision_config=f.SiglipVisionConfig(**sight), mm_tokens_per_image=(t.side // t.merge) ** 2, image_token_index=PICTURE_TOKEN, boi_token_index=91, eoi_token_index=92, tie_word_embeddings=True)
+            block |= {'post_attention_norm': 'post_attention_layernorm', 'ffn_norm': 'pre_feedforward_layernorm', 'post_ffw_norm': 'post_feedforward_layernorm'}
+            see = {'v.patch_embd': 'embeddings.patch_embedding', 'v.position_embd': 'embeddings.position_embedding', 'v.post_ln': 'post_layernorm', 'mm.soft_emb_norm': 'mm_soft_emb_norm'}
+            part_of = {'ln1': 'layer_norm1', 'ln2': 'layer_norm2', 'attn_q': 'self_attn.q_proj', 'attn_k': 'self_attn.k_proj', 'attn_v': 'self_attn.v_proj', 'attn_out': 'self_attn.out_proj', 'ffn_down': 'mlp.fc1', 'ffn_up': 'mlp.fc2'}; layers = 'encoder.layers'
+        else:
+            turn = {'rope_type': 'default', 'rope_theta': 10000.0, 'mrope_section': m.meta[f'{m.kind}.rope.dimension_sections'][:3]}; sight |= dict(depth=t.blocks, num_heads=t.heads, spatial_merge_size=2, temporal_patch_size=2, out_hidden_size=t.out)
+            ids = dict(image_token_id=PICTURE_TOKEN, video_token_id=95, vision_start_token_id=91, vision_end_token_id=92, tie_word_embeddings=not old)
+            if old:
+                del words['head_dim']; sight |= dict(window_size=8 * t.patch, fullatt_block_indexes=[b for b in range(t.blocks) if (b + 1) % t.every == 0], hidden_act='silu'); config = f.Qwen2_5_VLConfig(text_config=words | {'rope_parameters': turn}, vision_config=sight, **ids)
+            else: sight |= dict(num_position_embeddings=t.side ** 2, deepstack_visual_indexes=list(t.inside), hidden_act='gelu_pytorch_tanh'); config = f.Qwen3VLConfig(text_config=words | {'rope_parameters': turn | {'mrope_interleaved': True}, 'attention_bias': False}, vision_config=sight, **ids)
+            merger = ('merger.ln_q', 'merger.mlp.0', 'merger.mlp.2') if old else ('merger.norm', 'merger.linear_fc1', 'merger.linear_fc2'); see = {'v.patch_embd': 'patch_embed.proj', 'v.position_embd': 'pos_embed', 'v.post_ln': merger[0], 'mm.0': merger[1], 'mm.2': merger[2]}
+            part_of = {'ln1': 'norm1', 'ln2': 'norm2', 'attn_qkv': 'attn.qkv', 'attn_out': 'attn.proj'} | ({'ffn_gate': 'mlp.gate_proj', 'ffn_up': 'mlp.up_proj', 'ffn_down': 'mlp.down_proj'} if old else {'ffn_up': 'mlp.linear_fc1', 'ffn_down': 'mlp.linear_fc2'}); layers = 'blocks'
+        self.net = f.AutoModelForImageTextToText.from_config(config, attn_implementation='eager').double().eval(); own = self.net.state_dict(); state = {}
+        def put(where, name, x):
+            found = [k for k in own if (k.endswith('.' + name)) and where in k]
+            if len(found) != 1: raise SystemExit(f'{t.name}: {name} is {found} in transformers')
+            state[found[0]] = x
+        if not gemma:
+            halves = [w.pop('v.patch_embd.weight'), w.pop('v.patch_embd.weight.1')]; put('visual', 'patch_embed.proj.weight', np.stack(halves, axis=2))
+            if old:
+                for b in range(t.blocks):
+                    for last in ('weight', 'bias'): put('visual', f'blocks.{b}.attn.qkv.{last}', np.concatenate([w.pop(f'v.blk.{b}.attn_{c}.{last}') for c in 'qkv']))
+        else: put('projector', 'mm_input_projection_weight', w.pop('mm.input_projection.weight')); w['mm.soft_emb_norm.weight'] = w['mm.soft_emb_norm.weight'] - 1       # Gemma3RMSNorm multiplies by 1 + weight, a GGUF file has the sum
+        for name, x in w.items():
+            base, last = name.rsplit('.', 1); where = 'visual' if not gemma else 'projector' if name.startswith('mm.') else 'vision_tower'
+            if base in see: put(where, f'{see[base]}.{last}', x); continue
+            if name.startswith('v.deepstack.'): _, _, b, part = base.split('.'); put(where, f'deepstack_merger_list.{t.inside.index(int(b))}.{ {"norm": "norm", "fc1": "linear_fc1", "fc2": "linear_fc2"}[part]}.{last}', x); continue
+            _, _, b, part = base.split('.'); put(where, f'{layers}.{b}.{part_of[part]}.{last}', x)
+        for name, x in weights(model_case, m.tensors).items():
+            base, last = name.rsplit('.', 1)
+            if gemma and base.endswith('norm'): x = x - 1
+            if base == 'output': state['lm_head.weight'] = x; continue
+            if not base.startswith('blk.'): put('language_model', {'token_embd': 'embed_tokens', 'output_norm': 'norm'}[base] + '.weight', x) if base == 'token_embd' else state.update({next(k for k in own if k.endswith('language_model.norm.weight')): x}); continue
+            _, l, part = base.split('.'); put('language_model', f'layers.{l}.{block[part]}.{last}', x)
+        missing, unexpected = self.net.load_state_dict({k: torch.tensor(np.array(v, dtype=np.float64)) for k, v in state.items()}, strict=False); missing = [x for x in missing if old or 'lm_head' not in x]
+        if missing or unexpected: raise SystemExit(f'{t.name}: missing {missing[:9]}, unexpected {unexpected[:9]}')
+        if not old: self.net.tie_weights()
+
+    def given(self, pixels):
+        """What the model takes of a picture."""
+        import torch; from PIL import Image; t = self.tower
+        if self.kind == 'gemma3':
+            from transformers import Gemma3ImageProcessor; side = t.side * t.patch
+            return {'pixel_values': Gemma3ImageProcessor(size={'height': side, 'width': side}, image_mean=[.5] * 3, image_std=[.5] * 3, do_pan_and_scan=False)(images=[Image.fromarray(pixels)], return_tensors='pt')['pixel_values'].double()}
+        P = t.patch; x = torch.tensor(pixels).permute(2, 0, 1).double() / 255; x = (x - .5) / .5; rows, columns = x.shape[1] // P, x.shape[2] // P
+        x = x.reshape(3, rows // 2, 2, P, columns // 2, 2, P).permute(1, 4, 2, 5, 0, 3, 6).reshape(rows * columns, 3, 1, P, P).expand(-1, -1, 2, -1, -1).reshape(rows * columns, -1)
+        return {'pixel_values': x, 'image_grid_thw': torch.tensor([[1, rows, columns]])}
+
+    def rows(self, pixels):
+        import torch; g = self.given(pixels); net = self.net.model
+        if self.kind == 'gemma3': return net.multi_modal_projector(net.vision_tower(g['pixel_values']).last_hidden_state)[0].detach().numpy()
+        o = net.visual(g['pixel_values'], grid_thw=g['image_grid_thw']); return torch.cat([o.pooler_output, *(getattr(o, 'deepstack_features', None) or [])]).detach().numpy()
+
+    def logprobs(self, ids, pixels=None):
+        import torch; more = {}
+        if pixels is not None: more = self.given(pixels); more['token_type_ids' if self.kind == 'gemma3' else 'mm_token_type_ids'] = torch.tensor([[1 if x == PICTURE_TOKEN else 0 for x in ids]])
+        return torch.log_softmax(self.net(input_ids=torch.tensor([ids]), **more).logits[0].double(), -1).detach().numpy()
+
+
+def whole(out, towers, kinds_file):
+    """The towers with their language models; returns the entries of the towers in their order."""
+    for i, (make, plain, tower, both, (columns, rows)) in enumerate(WHOLE, len(TALKS) + len(LINES)):
+        t = towers[tower]; block = t.patch * t.merge
+        if kinds_file:
+            case = next(c for c in json.load(open(kinds_file))['cases'] if c['name'] == plain); net = Whole(t, FIRST + tower, kinds.CASES[case['case'] - 1](), case['case']) ; worst = 0
+            for part in (net.net.config, net.net.model.config): part.image_token_id = 9999       # these prompts use every token as text
+            for run in case['runs']:
+                lp = net.logprobs(run['prompt'] + [s['token'] for s in run['steps']][:-1]); worst = max(worst, *(np.abs(lp[len(run['prompt']) - 1 + k] - np.array(s['logprobs'])).max() for k, s in enumerate(run['steps'])))
+            print(f'{plain} without pictures, the largest difference between transformers and llama.cpp: {worst:.2e}'); assert worst < 1e-3
+        m, case = make(), 200 + i; net = Whole(t, FIRST + tower, m, case); shots = []; at = 10 * tower
+        for number, (c, r) in enumerate([(5, 5)] if t.projector == 'gemma3' else [(9, 5), (1, 5), (7, 1)]):
+            rows_out = net.rows(picture(at + number, c * block, r * block)); assert rows_out.shape == (c * r * (1 + len(getattr(t, 'inside', ()))), t.out), rows_out.shape; shots.append({'picture': at + number, 'width': c * block, 'height': r * block, 'rows': rounded(rows_out)})
+        if t.projector == 'gemma3':         # every picture becomes a square
+            for number, (width, height) in enumerate(((37, 50), (400, 210)), 5):
+                rows_out = net.rows(picture(at + number, width, height)); some = [0, len(rows_out) // 3, len(rows_out) - 1]; shots.append({'picture': at + number, 'width': width, 'height': height, 'fit': [5 * block, 5 * block], 'some': some, 'rows': rounded(rows_out[some])})
+        out['towers'].append({'case': FIRST + tower, 'name': t.name, 'kind': 'clip', 'meta': t.keys, 'tensors': t.tensors, 'pictures': shots}); print(t.name, 'largest value', max(abs(v) for s in shots for v in s['rows']))
+        number = 90 + i; pixels = picture(number, columns * block, rows * block); n = columns * rows; ids = HEAD + [PICTURE_TOKEN] * n + TAIL + STEPS; first = len(HEAD) + n + len(TAIL) - 1; lp = net.logprobs(ids, pixels)
+        print(f'{m.name}: a black picture moves the log-probabilities by up to {np.abs(lp[first:] - net.logprobs(ids, pixels * 0)[first:]).max():.3f}')
+        out['talks'].append({'case': case, 'name': m.name, 'kind': m.kind, 'meta': m.meta, 'tensors': m.tensors, 'tower': tower, 'both': both, 'picture': number, 'width': columns * block, 'height': rows * block, 'head': HEAD, 'tail': TAIL, 'steps': STEPS,
+                             'logprobs': [[round(float(v), 6) for v in lp[first + s]] for s in range(len(STEPS) + 1)]})
+
+
+def pixtral_shots(t, i):
+    net = Pixtral(t, FIRST + i); block = t.patch * t.merge; shots = []
+    for number, (columns, rows) in enumerate(((5, 3), (1, 5), (7, 1))):
+        rows_out, size = net.rows(picture(10 * i + number, columns * block, rows * block)); assert size == (rows * block, columns * block) and rows_out.shape == (columns * rows, t.out)
+        shots.append({'picture': 10 * i + number, 'width': columns * block, 'height': rows * block, 'rows': rounded(rows_out)})
+    for number, (width, height) in enumerate(((37, 50), (400, 210)), 5):         # brought up to whole blocks; made smaller first
+        rows_out, (h, w) = net.rows(picture(10 * i + number, width, height)); some = [0, len(rows_out) // 3, len(rows_out) - 1]
+        shots.append({'picture': 10 * i + number, 'width': width, 'height': height, 'fit': [w, h], 'some': some, 'rows': rounded(rows_out[some])})
+    return shots
+
+
+def pixtral_sizes(out):
+    from transformers.models.pixtral.image_processing_pixtral import get_resize_output_image_size as size
+    for width, height, edge, block in ((640, 480, 1540, 28), (1920, 1080, 1540, 28), (4032, 3024, 1540, 28), (1540, 1540, 1540, 28), (1541, 1540, 1540, 28), (3000, 40, 1540, 28), (20, 4000, 1540, 28), (767, 1023, 1540, 28), (29, 28, 1540, 28), (1, 1, 1540, 28), (4032, 3024, 1024, 16)):
+        h, w = size(np.zeros((height, width, 3), dtype=np.uint8), (edge, edge), (block, block), 'channels_last'); out['pixtral_sizes'].append([width, height, edge, block, w, h])
+
+
 def muse_shots(t, i):
     net = Muse(t, FIRST + i); block = t.patch * t.merge; shots = []
     # with windows of 2 x 2 rows the first picture has windows of four sizes, the second one window, the third two sizes
@@ -274,8 +478,13 @@ def main():
                 ids = run['prompt'] + [s['token'] for s in run['steps']][:-1]; lp = torch.log_softmax(net(input_ids=torch.tensor([ids])).logits[0].double(), -1).detach().numpy()
                 far = [np.abs(lp[len(run['prompt']) - 1 + i] - np.array(s['logprobs'])).max() for i, s in enumerate(run['steps'])]; worst = max(worst, *far); print(f'gemma4, {len(run["prompt"])} tokens:', ' '.join(f'{d:.2e}' for d in far))
             print(f'gemma4 without pictures: transformers and llama.cpp at most {worst:.2e} apart'); assert worst < 1e-3
+        case = next(c for c in json.load(open(o.kinds))['cases'] if c['name'] == 'llama'); net = Pixtral(towers[7], FIRST + 7, kinds.CASES[case['case'] - 1](), case['case']); net.net.config.image_token_id = 9999; worst = 0
+        for run in case['runs']:
+            lp = net.logprobs(run['prompt'] + [s['token'] for s in run['steps']][:-1]); worst = max(worst, *(np.abs(lp[len(run['prompt']) - 1 + i] - np.array(s['logprobs'])).max() for i, s in enumerate(run['steps'])))
+        print(f'llama without pictures, the largest difference between transformers and llama.cpp: {worst:.2e}'); assert worst < 1e-3
 
     for i, t in enumerate(towers):
+        if any(i == w[2] for w in WHOLE): continue       # below
         if t.projector == 'inkling2v':
             # whole blocks; pictures that leave a part of their last blocks empty, one smaller than a block; a transparent one, which the original lays over a checkerboard
             net = Inkling2(t, FIRST + i, plain); block = t.patch * t.merge; shots = []
@@ -287,6 +496,8 @@ def main():
             out['towers'].append({'case': FIRST + i, 'name': t.name, 'kind': 'clip', 'meta': t.keys, 'tensors': t.tensors, 'pictures': shots}); print(t.name, 'largest value', max(abs(v) for s in shots for v in s['rows'])); continue
         if t.projector.startswith('muse'):
             shots = muse_shots(t, i); out['towers'].append({'case': FIRST + i, 'name': t.name, 'kind': 'clip', 'meta': t.keys, 'tensors': t.tensors, 'pictures': shots}); print(t.name, 'largest value', max(abs(v) for s in shots for v in s['rows'])); continue
+        if t.projector == 'pixtral':
+            shots = pixtral_shots(t, i); out['towers'].append({'case': FIRST + i, 'name': t.name, 'kind': 'clip', 'meta': t.keys, 'tensors': t.tensors, 'pictures': shots}); print(t.name, 'largest value', max(abs(v) for s in shots for v in s['rows'])); continue
         net = Gemma4(t, FIRST + i, plain); block = t.patch * t.merge; shots = []
         for number, (columns, rows) in enumerate(((3, 2), (1, 5), (7, 1))):
             pixels = picture(10 * i + number, columns * block, rows * block); rows_out = net.rows(pixels)
@@ -312,9 +523,17 @@ def main():
         out['talks'].append({'case': case, 'name': m.name, 'kind': m.kind, 'meta': m.meta, 'tensors': m.tensors, 'tower': tower, 'both': both, 'picture': number, 'width': columns * block, 'height': rows * block, 'head': HEAD, 'tail': TAIL, 'steps': STEPS,
                              'logprobs': [[round(float(v), 6) for v in lp[first + s]] for s in range(len(STEPS) + 1)]})
 
+    for i, (make, tower, (columns, rows)) in enumerate(LINES, len(TALKS)):
+        m, t, case = make(), towers[tower], 200 + i; net = Pixtral(t, FIRST + tower, m, case); block = t.patch * t.merge; number = 90 + i; pixels = picture(number, columns * block, rows * block)
+        lines = sum(([PICTURE_TOKEN] * columns + [BETWEEN] for _ in range(rows)), [])[:-1]; tail = [BEHIND] + TAIL; ids = HEAD + lines + tail + STEPS; first = len(HEAD) + len(lines) + len(tail) - 1; lp = net.logprobs(ids, pixels)
+        print(f'{m.name}: a black picture moves the log-probabilities by up to {np.abs(lp[first:] - net.logprobs(ids, pixels * 0)[first:]).max():.3f}')
+        out['talks'].append({'case': case, 'name': m.name, 'kind': m.kind, 'meta': m.meta, 'tensors': m.tensors, 'tower': tower, 'both': False, 'between': BETWEEN, 'picture': number, 'width': columns * block, 'height': rows * block, 'head': HEAD, 'tail': tail, 'steps': STEPS,
+                             'logprobs': [[round(float(v), 6) for v in lp[first + s]] for s in range(len(STEPS) + 1)]})
+
+    whole(out, towers, o.kinds)
     for width, height, most in ((640, 480, 280), (1920, 1080, 280), (48, 48, 70), (3000, 20, 280), (10, 4000, 70), (4032, 3024, 1120), (5000, 1, 70), (767, 1023, 560), (49, 31, 140)):
         h, w = gemma4_size(height, width, 16, most * 9, 3); out['sizes'].append([width, height, most, w, h])
-    out['muse_sizes'], out['lanczos'] = [], []; muse_sizes(out); lanczos(out)
+    out['muse_sizes'], out['lanczos'], out['pixtral_sizes'] = [], [], []; muse_sizes(out); lanczos(out); pixtral_sizes(out)
     json.dump(out, open(o.out, 'w'), separators=(',', ':')); print(len(out['towers']), 'towers,', len(out['talks']), 'talks,', os.path.getsize(o.out), 'bytes; transformers', transformers.__version__)
 
 

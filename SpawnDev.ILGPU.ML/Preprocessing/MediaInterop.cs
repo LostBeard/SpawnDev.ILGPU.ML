@@ -38,7 +38,7 @@ public class MediaInterop
     private readonly SpawnJSRuntime _js;
 
     // Reusable offscreen canvas to avoid allocation per frame
-    private HTMLCanvasElement? _scratchCanvas;
+    private OffscreenCanvas? _scratchCanvas;      // a worker has no document to make a canvas element with
     private CanvasRenderingContext2D? _scratchCtx;
     private int _scratchWidth;
     private int _scratchHeight;
@@ -305,8 +305,7 @@ public class MediaInterop
     /// </summary>
     public async Task<(byte[] Pixels, int Width, int Height)> FromBlobAsync(Blob blob, int? maxWidth = null, int? maxHeight = null)
     {
-        using var window = _js.Get<Window>("window");
-        using var bitmap = await window.CreateImageBitmap(blob);
+        using var bitmap = await _js.CallAsync<Blob, ImageBitmap>("createImageBitmap", blob);      // also in a worker, which has no window
 
         int w = (int)bitmap.Width;
         int h = (int)bitmap.Height;
@@ -374,10 +373,12 @@ public class MediaInterop
     /// </summary>
     public string ToDataUrl(byte[] rgba, int width, int height, string mimeType = "image/png")
     {
-        EnsureScratchCanvas(width, height);
+        using var canvas = new HTMLCanvasElement();      // only this kind gives a data URL, so this method needs a page
+        canvas.Width = width; canvas.Height = height;
+        using var ctx = canvas.Get2DContext();
         using var imageData = ImageData.FromBytes(rgba, width, height);
-        _scratchCtx!.PutImageData(imageData, 0, 0);
-        return _scratchCanvas!.ToDataURL(mimeType);
+        ctx.PutImageData(imageData, 0, 0);
+        return canvas.ToDataURL(mimeType);
     }
 
     // ──────────────────────────────────────────────
@@ -594,9 +595,7 @@ public class MediaInterop
         _scratchCtx?.Dispose();
         _scratchCanvas?.Dispose();
 
-        _scratchCanvas = new HTMLCanvasElement();
-        _scratchCanvas.Width = width;
-        _scratchCanvas.Height = height;
+        _scratchCanvas = new OffscreenCanvas(width, height);
         _scratchCtx = _scratchCanvas.Get2DContext();
         _scratchWidth = width;
         _scratchHeight = height;

@@ -84,12 +84,12 @@ public abstract partial class MLTestBase
                     }
                     var walked = await Run(true, float.NaN); Check(walked, "its window walked");
                     var all = await Run(false, 0f); Check(all, "every key walked");
-                    if (kernels is "rows" or "keys" || (D >= 128 && kernels != "a thread a query")) continue;   // sums in tiles that begin elsewhere: these, and maybe the lane-split kernel
+                    if (kernels is "rows" or "keys" or "processor" || (D >= 128 && kernels != "a thread a query")) continue;   // sums in tiles that begin elsewhere: these, and maybe the lane-split kernel
                     for (int i = 0; i < all.Length; i++)
                         if (BitConverter.SingleToInt32Bits(all[i]) != BitConverter.SingleToInt32Bits(walked[i])) throw new Exception($"{what}: value {i} is {walked[i]:R}, {all[i]:R} when every key is walked");
                     bits += all.Length;
                 }
-            }, keys: accelerator.AcceleratorType is AcceleratorType.WebGPU or AcceleratorType.OpenCL or AcceleratorType.Cuda);
+            }, keys: accelerator.AcceleratorType is AcceleratorType.WebGPU or AcceleratorType.OpenCL or AcceleratorType.Cuda, processor: accelerator.AcceleratorType == AcceleratorType.Velocity);
         }
         finally { FusedAttentionKernel.EnableWindowKeys = was; }
         Console.WriteLine($"[Window] {accelerator.AcceleratorType}: {runs} attentions, largest difference to float64 {worst:E1}; {bits} values with the bits of all keys walked");
@@ -233,5 +233,55 @@ public abstract partial class MLTestBase
             }
         });
         Console.WriteLine($"[WindowBothWays] {accelerator.AcceleratorType}: {runs} attentions, worst {worst:E1}");
+    });
+
+    /// <summary>
+    /// A single query, the step of a chat model, against float64 on every kernel the device can take: few keys and many, a causal window that ends in the middle of eight keys, shared heads, sinks, both layouts, and a store with room behind the
+    /// keys, whose numbers must not count. On the processor with its kernel for one query and without it, and with bf16 and fp16 keys and values.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task FusedAttention_OneQuery_MatchesFloat64() => await RunTest(async accelerator =>
+    {
+        using var fa = new FusedAttentionKernel(accelerator); var rng = new Random(64); double worst = 0; int runs = 0; bool processor = accelerator.AcceleratorType == AcceleratorType.Velocity, own = FusedAttentionKernel.EnableProcessorOneQuery;
+        float[] R(int n, float by = 1f) { var a = new float[n]; for (int i = 0; i < n; i++) a[i] = (float)(rng.NextDouble() * 2 - 1) * by; return a; }
+        async Task Run<T>(string kernels, Func<float, T> store, Func<T, float> read) where T : unmanaged, System.Numerics.INumber<T>
+        {
+            int c = 0;
+            foreach (var (H, KvH, D, keys, window, sinks) in new[] { (4, 2, 64, 1, 1000, 0), (3, 3, 8, 7, 1000, 0), (4, 1, 256, 8, 1000, 4), (4, 4, 64, 9, 1000, 0), (2, 1, 512, 33, 1000, 2), (4, 2, 64, 130, 1000, 0), (4, 2, 64, 130, 21, 4), (2, 2, 36, 19, 1000, 0), (8, 2, 32, 64, 5, 0) })
+            {
+                bool seqMajor = c++ % 2 == 0; int room = keys + 6; float scale = 3f / MathF.Sqrt(D); float[] q = R(H * D), kf = R(KvH * room * D), vf = R(KvH * room * D), sink = R(Math.Max(1, sinks), 3f);
+                int KvAt(int h, int j) => (seqMajor ? j * KvH + h : h * room + j) * D;
+                for (int h = 0; h < KvH; h++) for (int j = 0; j < room; j++) for (int d = 0; d < D; d++) if (j < keys) vf[KvAt(h, j) + d] += j % 16; else { kf[KvAt(h, j) + d] = 100f * Math.Sign(q[h * D + d]); vf[KvAt(h, j) + d] = 1000f; }
+                var k = Array.ConvertAll(kf, x => store(x)); var v = Array.ConvertAll(vf, x => store(x)); var want = new double[H * D];
+                for (int h = 0; h < H; h++)
+                {
+                    int first = Math.Max(0, keys - window), g = h / (H / KvH);
+                    var scores = Enumerable.Range(first, keys - first).Select(j => { double x = 0; int b = KvAt(g, j); for (int d = 0; d < D; d++) x += (double)q[h * D + d] * read(k[b + d]); return x * scale; }).ToArray();
+                    double max = scores.Max(); if (sinks > 0) max = Math.Max(max, sink[h]); double sum = scores.Sum(x => Math.Exp(x - max)) + (sinks > 0 ? Math.Exp(sink[h] - max) : 0);
+                    for (int i = 0; i < scores.Length; i++) { double w = Math.Exp(scores[i] - max) / sum; int b = KvAt(g, first + i); for (int d = 0; d < D; d++) want[h * D + d] += w * read(v[b + d]); }
+                }
+                using var qb = accelerator.Allocate1D(q); using var kb = accelerator.Allocate1D(k); using var vb = accelerator.Allocate1D(v); using var sb = accelerator.Allocate1D(sink); using var ob = accelerator.Allocate1D(Enumerable.Repeat(-7f, want.Length + 8).ToArray());
+                fa.ForwardStrided<T>(qb.View, kb.View, vb.View, ob.View.SubView(0, want.Length), H, KvH, 1, keys, D, true, window, keys - 1, scale, room * D, sinks > 0 ? sb.View : (ArrayView1D<float, Stride1D.Dense>?)null, sinks, seqMajor, seqMajor, seqMajor);
+                await accelerator.SynchronizeAsync(); var got = await ob.CopyToHostAsync<float>(0, want.Length + 8);
+                string what = $"{kernels}, {typeof(T).Name}, {H} / {KvH} heads of {D}, {keys} keys, window {window}, {sinks} sinks, {(seqMajor ? "sequence" : "heads")} first";
+                for (int i = 0; i < want.Length; i++) { double off = Math.Abs(got[i] - want[i]); worst = Math.Max(worst, off); if (!(off <= 5e-4)) throw new Exception($"{what}: value {i} is {got[i]:G7}, float64 gives {want[i]:G7}"); }
+                for (int i = want.Length; i < got.Length; i++) if (got[i] != -7f) throw new Exception($"{what}: wrote behind its outputs");
+                runs++;
+            }
+        }
+        try
+        {
+            await OnEachAttentionKernel(async kernels =>
+            {
+                await Run<float>(kernels, x => x, x => x); if (kernels != "processor") return;
+                foreach (bool one in new[] { true, false })
+                {
+                    FusedAttentionKernel.EnableProcessorOneQuery = one; string name = $"processor, a kernel for one query: {one}";
+                    await Run<float>(name, x => x, x => x); await Run<BFloat16>(name, x => (BFloat16)x, x => (float)x); await Run<global::ILGPU.Half>(name, x => (global::ILGPU.Half)x, x => (float)x);
+                }
+            }, processor: processor);
+        }
+        finally { FusedAttentionKernel.EnableProcessorOneQuery = own; }
+        Console.WriteLine($"[OneQuery] {accelerator.AcceleratorType}: {runs} attentions, worst {worst:E1}");
     });
 }

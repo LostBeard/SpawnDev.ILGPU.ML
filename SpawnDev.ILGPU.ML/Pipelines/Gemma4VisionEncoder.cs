@@ -24,7 +24,7 @@ public sealed class Gemma4VisionEncoder : GgufVisionEncoder
     /// <summary>The most rows of one picture. The model was trained with 70, 140, 280, 560 and 1,120; more show more of small print and take longer.</summary>
     public override int MaxTokens { get => _maxTokens; set => _maxTokens = value is >= 1 and <= 1120 ? value : throw new ArgumentOutOfRangeException(nameof(value), $"{value} rows for a picture: 70, 140, 280, 560 or 1120"); }
 
-    internal override (string? Before, string? Behind, int? Inside) Marks => ("<|image>", "<image|>", 0);        // 0: the per-layer embeddings of E2B and E4B take the pad token's row in a picture's places
+    internal override (string[] Before, string[] Behind, int? Inside) Marks => (new[] { "<|image>" }, new[] { "<image|>" }, 0);        // 0: the per-layer embeddings of E2B and E4B take the pad token's row in a picture's places
     private protected override (double Base, bool ColumnFirst, int First) Rotary => (100.0, true, 0);
     private protected override float Level(float normalised) => _tower ? 2f * (normalised - .5f) : normalised;
 

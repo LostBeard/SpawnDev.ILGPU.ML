@@ -25,13 +25,19 @@ public abstract partial class MLTestBase
 
     /// <summary>
     /// The rows of pictures through each tower: a wide one, a tall one and a single line of blocks as they are, then one that is made larger and one that is made smaller first, in the size and with the filter of the original's own image
-    /// processor. Few pixels of a resized picture may be a level or two off (its filter counts in 16-bit whole numbers), so those rows have a wider tolerance.
+    /// processor. The resized pixels are the original's to the level, so all rows have the same tolerance.
     /// </summary>
     [TestMethod(Timeout = 300000)] public Task VisionTowers_MatchTheOriginals_Gemma4() => TowersMatch("gemma4", 3, 15);
     /// <inheritdoc cref="VisionTowers_MatchTheOriginals_Gemma4"/>
     [TestMethod(Timeout = 300000)] public Task VisionTowers_MatchTheOriginals_Inkling2() => TowersMatch("inkling2", 2, 10);
     /// <inheritdoc cref="VisionTowers_MatchTheOriginals_Gemma4"/>
     [TestMethod(Timeout = 300000)] public Task VisionTowers_MatchTheOriginals_MuseGlimmer() => TowersMatch("muse-glimmer", 2, 10);
+    /// <inheritdoc cref="VisionTowers_MatchTheOriginals_Gemma4"/>
+    [TestMethod(Timeout = 300000)] public Task VisionTowers_MatchTheOriginals_Pixtral() => TowersMatch("pixtral", 2, 10);
+    /// <inheritdoc cref="VisionTowers_MatchTheOriginals_Gemma4"/>
+    [TestMethod(Timeout = 300000)] public Task VisionTowers_MatchTheOriginals_QwenVL() => TowersMatch("qwen", 2, 6);
+    /// <inheritdoc cref="VisionTowers_MatchTheOriginals_Gemma4"/>
+    [TestMethod(Timeout = 300000)] public Task VisionTowers_MatchTheOriginals_Gemma3() => TowersMatch("gemma3", 1, 3);
 
     private async Task TowersMatch(string whose, int towers, int pictures) => await RunTest(async accelerator =>
     {
@@ -50,10 +56,10 @@ public abstract partial class MLTestBase
                 }
                 var rgb = PictureOf(p.GetProperty("picture").GetInt32(), width, height); using var encoded = p.TryGetProperty("alpha", out var alpha) ? await tower.EncodeAsync(WithAlpha(rgb, PictureOf(alpha.GetInt32(), width, height)), width, height)
                     : given ? await tower.EncodeAsync(rgb, width, height) : await tower.EncodeExactAsync(rgb, width, height);
-                var want = p.GetProperty("rows").EnumerateArray().Select(v => v.GetSingle()).ToArray(); var some = asItIs ? Enumerable.Range(0, encoded.Tokens).ToArray() : Ints(p.GetProperty("some")); var got = await encoded.Rows.CopyToHostAsync();
-                if (want.Length != some.Length * tower.Width || some.Max() >= encoded.Tokens) { wrong.Add($"{what}: {encoded.TokenRows} x {encoded.TokenColumns} rows of {tower.Width} for {want.Length} values"); continue; }
+                var want = p.GetProperty("rows").EnumerateArray().Select(v => v.GetSingle()).ToArray(); int rows = encoded.Tokens * tower.Levels; var some = asItIs ? Enumerable.Range(0, rows).ToArray() : Ints(p.GetProperty("some")); var got = await encoded.AllRows.CopyToHostAsync();
+                if (want.Length != some.Length * tower.Width || some.Max() >= rows) { wrong.Add($"{what}: {encoded.TokenRows} x {encoded.TokenColumns} rows of {tower.Width} for {want.Length} values"); continue; }
                 double far = 0; for (int i = 0; i < want.Length; i++) { double d = Math.Abs(got[some[i / tower.Width] * tower.Width + i % tower.Width] - want[i]); far = double.IsNaN(d) ? double.PositiveInfinity : Math.Max(far, d); }
-                if (asItIs) exact = Math.Max(exact, far); else resized = Math.Max(resized, far); if (far > (asItIs ? 1e-4 : .05)) wrong.Add($"{what}: {far:G3} apart");
+                if (asItIs) exact = Math.Max(exact, far); else resized = Math.Max(resized, far); if (far > 1e-4) wrong.Add($"{what}: {far:G3} apart");
             }
             report.Add($"{name}: {exact:G2}, resized {resized:G2}");
         }
@@ -65,7 +71,7 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 300000)]
     public async Task VisionTowers_LargePictures_InStretches_SameRows() => await RunTest(async accelerator =>
     {
-        if (accelerator.AcceleratorType is AcceleratorType.CPU or AcceleratorType.Wasm) throw new UnsupportedTestException("a processor takes a picture in one piece");
+        if (accelerator.AcceleratorType is AcceleratorType.CPU or AcceleratorType.Wasm or AcceleratorType.Velocity) throw new UnsupportedTestException("a processor takes a picture in one piece");
         long pairs = Trellis2.DiTKernels.MaxAttentionPairsPerDispatch; bool flash = Operators.FusedAttentionOperator.UseTiledFlash, split = Kernels.FusedAttentionKernel.EnableSplitKeys; var wrong = new List<string>(); int seen = 0;
         try
         {
@@ -114,6 +120,21 @@ public abstract partial class MLTestBase
         }
     });
 
+    /// <summary>Mistral's models: the size of a picture (transformers' get_resize_output_image_size), and with fewer rows than the original takes the largest of its kind that fits.</summary>
+    [TestMethod]
+    public async Task VisionTowers_PixtralSize_IsTheOriginals() => await RunPureTest(async () =>
+    {
+        int seen = 0;
+        foreach (var row in (await VisionCases()).GetProperty("pixtral_sizes").EnumerateArray())
+        {
+            var v = Ints(row); int side = (v[2] + v[3] - 1) / v[3]; var got = PixtralVisionEncoder.FitSize(v[0], v[1], v[3], v[2], side * side); seen++; if (got != (v[4], v[5])) throw new Exception($"{v[0]} x {v[1]} in {v[2]}: {got.Width} x {got.Height}, the original gives {v[4]} x {v[5]}");
+        }
+        if (seen != 11) throw new Exception($"{seen} sizes");
+        foreach (var (w, h, most, toW, toH) in new[] { (1540, 1540, 1024, 896, 896), (4032, 3024, 768, 896, 672), (100, 100, 16, 112, 112), (100, 100, 15, 84, 84), (5000, 3, 10, 280, 28), (3, 5000, 1, 28, 28) })
+            if (PixtralVisionEncoder.FitSize(w, h, 28, 1540, most) is var got && got != (toW, toH)) throw new Exception($"{w} x {h} with {most} rows at most: {got.Width} x {got.Height}, not {toW} x {toH}");
+        await Refuses<ArgumentException>("no pixels", () => { PixtralVisionEncoder.FitSize(5, 0, 28, 1540, 9); return Task.CompletedTask; });
+    });
+
     /// <summary>Muse Glimmer: the size of a picture (transformers' smart_resize, and the larger one where two keep the ratio equally well), its filter against torchvision's (which counts in 16-bit weights: a level off here and there), and the
     /// order of the patches: every patch once, and in each group of windows the patches of one window as far apart as there are windows.</summary>
     [TestMethod]
@@ -131,13 +152,13 @@ public abstract partial class MLTestBase
         foreach (var c in all.GetProperty("lanczos").EnumerateArray())
         {
             int width = c[1].GetInt32(), height = c[2].GetInt32(), toWidth = c[3].GetInt32(), toHeight = c[4].GetInt32(); var rgb = PictureOf(c[0].GetInt32(), width, height); var want = Convert.FromBase64String(c[5].GetString()!); seen++;
-            using var source = accelerator.Allocate1D(WithAlpha(rgb, rgb)); using var sized = await tower.ResizeAsync(source.View, width, height, toWidth, toHeight); var got = await sized.CopyToHostAsync<int>(0, sized.Length); int off = 0;
+            using var source = accelerator.Allocate1D(WithAlpha(rgb, rgb)); using var sized = await tower.ResizeAsync(source.View, width, height, toWidth, toHeight); var got = await sized.CopyToHostAsync<int>(0, sized.Length);
             if (want.Length != 3 * got.Length) throw new Exception($"{got.Length} pixels for {want.Length} levels");
             for (int i = 0; i < want.Length; i++)
             {
-                int d = Math.Abs(((got[i / 3] >> (8 * (i % 3))) & 255) - want[i]); if (d > 0) off++; if (d > 1) throw new Exception($"{width} x {height} to {toWidth} x {toHeight}: level {i} is {d} off");
+                int d = Math.Abs(((got[i / 3] >> (8 * (i % 3))) & 255) - want[i]); if (d > 0) throw new Exception($"{width} x {height} to {toWidth} x {toHeight}: level {i} is {d} off");
             }
-            if (off > want.Length / 100) throw new Exception($"{width} x {height} to {toWidth} x {toHeight}: {off} of {want.Length} levels are off"); report.Add($"{off} of {want.Length}");
+            report.Add($"{want.Length} levels");
         }
         foreach (var (rows, columns, side, groups) in new[] { (6, 10, 4, 4), (32, 32, 32, 1), (3, 5, 8, 1), (8, 12, 4, 1), (8, 13, 4, 2), (9, 12, 4, 2), (40, 3, 8, 1) })
         {
@@ -153,12 +174,12 @@ public abstract partial class MLTestBase
                 }
             }
         }
-        if (seen != 19) throw new Exception($"{seen} checks"); await VisionReport($"{accelerator.AcceleratorType} lanczos: levels one off {string.Join(", ", report)}");
+        if (seen != 19) throw new Exception($"{seen} checks"); await VisionReport($"{accelerator.AcceleratorType} lanczos, all levels equal: {string.Join(", ", report)}");
     });
 
     /// <summary>
     /// A picture in a language model's prompt: the log-probabilities behind the prompt and after each of three more tokens. Once a model with embeddings of its own for every block, where a picture is read like words, and once one whose blocks with a window
-    /// let a picture's tokens see all of it (20 tokens, the window has 16). The prompt in one run, in parts that would end inside the picture, and everything in one run without kept keys and values.
+    /// let a picture's tokens see all of it (20 tokens, the window has 16), then one of Mistral's kind, where a token stands between two lines of the picture, Qwen3-VL and Qwen2.5-VL, whose rope turns by row and column in a picture, and Gemma 3. The prompt in one run, in parts that would end inside the picture, and everything in one run without kept keys and values.
     /// </summary>
     [TestMethod(Timeout = 600000)]
     public async Task VisionTowers_PictureInAPrompt_MatchesTheOriginal() => await RunTest(async accelerator =>
@@ -170,9 +191,10 @@ public abstract partial class MLTestBase
             if (GGUFGraphBuilder.PicturesSeeThemselves(header) != both) { wrong.Add($"{name}: a picture's tokens see {(both ? "only what came before" : "each other")}"); continue; }
             using var tower = await GgufVisionEncoder.CreateAsync(accelerator, new MemoryStream(KindModel(all.GetProperty("towers")[talk.GetProperty("tower").GetInt32()])));
             int width = talk.GetProperty("width").GetInt32(), height = talk.GetProperty("height").GetInt32(); using var picture = await tower.EncodeExactAsync(PictureOf(talk.GetProperty("picture").GetInt32(), width, height), width, height);
-            int[] head = Ints(talk.GetProperty("head")), steps = Ints(talk.GetProperty("steps")), prompt = head.Concat(new int[picture.Tokens]).Concat(Ints(talk.GetProperty("tail"))).ToArray(); var want = talk.GetProperty("logprobs").EnumerateArray().ToArray();
+            int[] head = Ints(talk.GetProperty("head")), steps = Ints(talk.GetProperty("steps")); int? between = talk.TryGetProperty("between", out var line) ? line.GetInt32() : null; if ((tower.BetweenLines != null) != (between != null)) throw new Exception($"{name}: {tower.BetweenLines} between lines");
+            var (inside, places) = LinesOf(picture, head.Length, 0, between); int[] prompt = head.Concat(inside).Concat(Ints(talk.GetProperty("tail"))).ToArray(); var want = talk.GetProperty("logprobs").EnumerateArray().ToArray();
             using var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, new MemoryStream(file), lastPositionLogits: true, withPictures: true); using var ids = accelerator.Allocate1D<float>(64);
-            var places = new[] { new ContextPictures.Picture(head.Length, picture.TokenRows, picture.TokenColumns, picture.Rows) }; var begins = new List<int>(); session.PromptPartBegins = begins.Add;
+            var begins = new List<int>(); session.PromptPartBegins = begins.Add;
             Dictionary<string, Tensor> Input(int[] tokens) { var view = ids.View.SubView(0, tokens.Length); view.CopyFromCPU(tokens.Select(t => (float)t).ToArray()); return new() { ["input_ids"] = new Tensor(view, new[] { 1, tokens.Length }, "input_ids") }; }
             async Task Compare(string how, IReadOnlyDictionary<string, Tensor> o, int at)
             {
@@ -184,14 +206,21 @@ public abstract partial class MLTestBase
                 using var kv = GGUFDecodeKVCache.ForModel(accelerator, header, 64, KVCachePrecision.F32); session.EnableGGUFDecode(kv); session.SetPictures(places); session.PromptChunk = part; begins.Clear();
                 try { for (int s = 0; s < want.Length; s++) await Compare(part == 7 ? "in parts" : "in one run", await session.RunDecodeStepAsync(Input(s == 0 ? prompt : new[] { steps[s - 1] })), s); }
                 finally { session.DisableGGUFDecode(); }
-                // 29 tokens, the picture is 4 to 23: where its tokens see each other a part begins and ends with it
-                if (part == 7 && !begins.SequenceEqual(both ? new[] { 0, 4, 24 } : new[] { 0, 7, 14, 21, 28 })) wrong.Add($"{name}: the parts begin at {string.Join(", ", begins)}");
+                // where its tokens see each other a part begins and ends with it
+                if (part == 7 && !begins.SequenceEqual(both ? new[] { 0, head.Length, head.Length + picture.Tokens } : Enumerable.Range(0, (prompt.Length + 6) / 7).Select(i => 7 * i))) wrong.Add($"{name}: the parts begin at {string.Join(", ", begins)}");
             }
             session.PromptChunk = int.MaxValue; session.SetPictures(places); var whole = await session.RunAsync(Input(prompt.Concat(steps).ToArray())); await Compare("without kept keys", whole, want.Length - 1); session.ReturnOutputs(whole); report.Add("|");
         }
         string shown = string.Join(" ", report); Console.WriteLine($"[vision] {accelerator.AcceleratorType}: {shown}"); await VisionReport($"{accelerator.AcceleratorType} talks: {shown}");
-        if (wrong.Count > 0) throw new Exception($"{string.Join("; ", wrong)} ({shown})"); if (seen != 18) throw new Exception($"{seen} comparisons");
+        if (wrong.Count > 0) throw new Exception($"{string.Join("; ", wrong)} ({shown})"); if (seen != 54) throw new Exception($"{seen} comparisons");
     });
+
+    // the tokens of a picture that begins at token "start", and where its rows lie: with a token between its lines each line for itself
+    private static (int[] Ids, ContextPictures.Picture[] Places) LinesOf(EncodedPicture p, int start, int pad, int? between)
+    {
+        if (between is not { } line) return (Enumerable.Repeat(pad, p.Tokens).ToArray(), new[] { new ContextPictures.Picture(start, p.TokenRows, p.TokenColumns, p.AllRows) }); int columns = p.TokenColumns; long values = p.Rows.Length / p.TokenRows;
+        return (Enumerable.Range(0, p.TokenRows * (columns + 1) - 1).Select(i => i % (columns + 1) == columns ? line : pad).ToArray(), Enumerable.Range(0, p.TokenRows).Select(r => new ContextPictures.Picture(start + r * (columns + 1), 1, columns, p.Rows.SubView(r * values, values))).ToArray());
+    }
 
     /// <summary>
     /// Where a picture's rows stand in a language model that reads them like words: when they are the rows its own tokens have there, the numbers are those of the plain text, llama.cpp's in gguf-kinds.json. For Muse Glimmer that place is before the norm of the embeddings. For Inkling 2 it is behind the norm
@@ -242,21 +271,30 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 600000)]
     public async Task VisionTowers_TheGenerator_PutsAPictureInItsPlace() => await RunTest(async accelerator =>
     {
-        var all = await VisionCases(); var tokens = Enumerable.Range(0, 96).Select(i => i switch { 0 => "<pad>", 1 => "<bos>", 2 => "<eos>", 91 => "<|image>", 92 => "<image|>", 94 => "<|image|>", _ => ((char)(0x4E00 + i)).ToString() }).ToArray();
+        var all = await VisionCases(); var tokens = Enumerable.Range(0, 96).Select(i => i switch { 0 => "<pad>", 1 => "<bos>", 2 => "<eos>", 91 => "<|image>", 92 => "<image|>", 94 => "<|image|>", 90 => "[IMG_BREAK]", 89 => "[IMG_END]", 88 => "[IMG]", 87 => "<start_of_image>", 86 => "<end_of_image>", 85 => "\n\n", 84 => "\n\n\n", 83 => "\n", 82 => "<|image_pad|>", _ => ((char)(0x4E00 + i)).ToString() }).ToArray();
         foreach (var talk in all.GetProperty("talks").EnumerateArray())
         {
             string name = talk.GetProperty("name").GetString()!; byte[] towerFile = KindModel(all.GetProperty("towers")[talk.GetProperty("tower").GetInt32()]), file = KindModel(talk, null, ("tokenizer.ggml.model", "llama"), ("tokenizer.ggml.tokens", tokens),
                 ("tokenizer.ggml.scores", tokens.Select((_, i) => -(float)i).ToArray()), ("tokenizer.ggml.token_type", tokens.Select(t => t.Length > 1 ? 3 : 1).ToArray()), ("tokenizer.ggml.bos_token_id", 1u), ("tokenizer.ggml.eos_token_id", 2u));
-            using var gen = await GgufGenerator.CreateAsync(accelerator, new MemoryStream(file), 128, mmproj: new MemoryStream(towerFile), kvPrecision: KVCachePrecision.F32); if (gen.Vision is not Gemma4VisionEncoder tower) throw new Exception($"{name}: the tower is {gen.Vision}");
-            int width = talk.GetProperty("width").GetInt32(), height = talk.GetProperty("height").GetInt32(); int[] head = Ints(talk.GetProperty("head")), tail = Ints(talk.GetProperty("tail")), prompt = head.Append(94).Concat(tail).ToArray(); tower.MaxTokens = 20;
+            using var gen = await GgufGenerator.CreateAsync(accelerator, new MemoryStream(file), 128, mmproj: new MemoryStream(towerFile), kvPrecision: KVCachePrecision.F32); bool lined = talk.TryGetProperty("between", out _);
+            // the class of the tower, the token that the template writes, those before and behind the picture, the id in its places
+            var (kind, pad, before, behind, fill) = talk.GetProperty("kind").GetString() switch
+            {
+                "gemma4" => (typeof(Gemma4VisionEncoder), 94, new[] { 91 }, new[] { 92 }, 0), "gemma3" => (typeof(Gemma3VisionEncoder), 87, new[] { 85, 87 }, new[] { 86, 85 }, 0), "qwen3vl" => (typeof(Qwen3VisionEncoder), 82, new int[0], new int[0], 82),
+                "qwen2vl" => (typeof(Qwen25VisionEncoder), 82, new int[0], new int[0], 82), "llama" => (typeof(PixtralVisionEncoder), 88, new int[0], new[] { 89 }, 88), var other => throw new Exception($"{name}: {other}"),
+            };
+            if (gen.Vision is not { } tower || tower.GetType() != kind) throw new Exception($"{name}: the tower is {gen.Vision}");
+            int width = talk.GetProperty("width").GetInt32(), height = talk.GetProperty("height").GetInt32(); int[] head = Ints(talk.GetProperty("head")), tail = Ints(talk.GetProperty("tail")).Skip(lined ? 1 : 0).ToArray(), prompt = head.Append(pad).Concat(tail).ToArray(); int size = width / tower.Block * (height / tower.Block); if (tower.MaxTokens != size) tower.MaxTokens = size;      // the token behind the picture is the generator's
             using var first = await tower.EncodeAsync(PictureOf(71, width, height), width, height); using var second = await tower.EncodeAsync(PictureOf(72, width, height), width, height);
-            var (ids, _, places) = gen.PlacePictures(prompt, new[] { first }); var want = head.Append(91).Concat(new int[20]).Append(92).Concat(tail).ToArray();
-            if (!ids.SequenceEqual(want) || places.Count != 1 || (places[0].Start, places[0].Rows, places[0].Columns) != (head.Length + 1, 4, 5)) throw new Exception($"{name}: the prompt became {string.Join(" ", ids)} with {string.Join(", ", places)}");
+            var (ids, _, places) = gen.PlacePictures(prompt, new[] { first }); var (inside, lie) = LinesOf(first, head.Length + before.Length, fill, lined ? 90 : null); var want = head.Concat(before).Concat(inside).Concat(behind).Concat(tail).ToArray();
+            if (first.Tokens != size || !ids.SequenceEqual(want) || !places.Select(p => (p.Start, p.Rows, p.Columns)).SequenceEqual(lie.Select(p => (p.Start, p.Rows, p.Columns)))) throw new Exception($"{name}: the prompt became {string.Join(" ", ids)} with {string.Join(", ", places)}");
+            // a line end before the picture and the empty line of its mark are one token, and so are the marks between two pictures where the vocabulary has one for four line ends
+            if (pad == 87 && gen.PlacePictures(new[] { 5, 83, 87, 9 }, new[] { first }).Ids is var met && !met.SequenceEqual(new[] { 5, 84, 87 }.Concat(inside).Concat(behind).Append(9))) throw new Exception($"{name}: behind a line end the prompt became {string.Join(" ", met)}");
 
             using var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, new MemoryStream(file), lastPositionLogits: true, withPictures: true); int vocab = tokens.Length; using var input = accelerator.Allocate1D<float>(64); var answers = new List<string>();
-            foreach (var picture in new[] { first, second, first })
+            async Task<List<int>> Steps(EncodedPicture picture, int[] question)
             {
-                using var kv = GGUFDecodeKVCache.ForModel(accelerator, GGUFParser.Parse(file), 64, KVCachePrecision.F32); session.EnableGGUFDecode(kv); session.SetPictures(new[] { places[0] with { Values = picture.Rows } }); var step = ids; var expected = new List<int>();
+                using var kv = GGUFDecodeKVCache.ForModel(accelerator, GGUFParser.Parse(file), 64, KVCachePrecision.F32); session.EnableGGUFDecode(kv); session.SetPictures(LinesOf(picture, places[0].Start, 0, lined ? 90 : null).Places); var step = question; var expected = new List<int>();
                 try
                 {
                     while (expected.Count < 5)
@@ -266,11 +304,41 @@ public abstract partial class MLTestBase
                     }
                 }
                 finally { session.DisableGGUFDecode(); }
+                return expected;
+            }
+            // a small model may say the same whatever it sees: then another word stands at the end of the question, the first with which the two pictures matter
+            int word = 2; while (true) { var asked = word < 3 ? ids : ids.Append(word).ToArray(); if (!(await Steps(first, asked)).SequenceEqual(await Steps(second, asked))) { ids = asked; if (word > 2) prompt = prompt.Append(word).ToArray(); break; } if (++word == 60) throw new Exception($"{name}: both pictures give the same answers to every question: this tests nothing"); }
+            foreach (var picture in new[] { first, second, first })
+            {
+                var expected = await Steps(picture, ids);
                 var got = (await gen.GenerateAsync(prompt, new GenerationConfig { MaxNewTokens = 5 }, pictures: new[] { picture })).GeneratedTokenIds.TakeWhile(t => t != 2).ToArray(); answers.Add(string.Join(" ", got));
                 if (!got.SequenceEqual(expected)) throw new Exception($"{name}, question {answers.Count}: {answers[^1]}, step by step {string.Join(" ", expected)}");
             }
             if (answers[0] != answers[2]) throw new Exception($"{name}: the first picture gives {answers[0]}, asked again {answers[2]}"); if (answers[0] == answers[1]) throw new Exception($"{name}: both pictures give {answers[0]}: this tests nothing"); await VisionReport($"{accelerator.AcceleratorType} {name}: {string.Join(", ", answers)}");
         }
+    });
+
+    /// <summary>
+    /// <see cref="GGUFGraphBuilder.WhyTowerDoesNotFit"/>, from headers alone: each model takes its own tower and no tower of another kind, of another width or with inner rows it has no blocks for. The width is that of the tensors: Ministral 3's files have another number under clip.vision.projection_dim.
+    /// </summary>
+    [TestMethod]
+    public async Task VisionTowers_FitTheirOwnModels() => await RunPureTest(async () =>
+    {
+        var all = await VisionCases(); var towers = all.GetProperty("towers").EnumerateArray().ToArray(); int taken = 0, refused = 0; static string Family(string p) => p.StartsWith("gemma4") ? "gemma4" : p.StartsWith("muse") ? "muse" : p;
+        foreach (var talk in all.GetProperty("talks").EnumerateArray())
+        {
+            string name = talk.GetProperty("name").GetString()!; int own = talk.GetProperty("tower").GetInt32(); var model = GGUFParser.Parse(KindModel(talk)); string projector = towers[own].GetProperty("meta").EnumerateObject().First(m => m.Name.EndsWith("projector_type")).Value.GetString()!;
+            void Refused(string what, GGUFModel tower, GGUFModel by, string because) { string? why = GGUFGraphBuilder.WhyTowerDoesNotFit(tower, by); if (why == null || !why.Contains(because)) throw new Exception($"{name}, {what}: {why ?? "taken"}"); refused++; }
+            for (int i = 0; i < towers.Length; i++)
+            {
+                var tower = GGUFParser.Parse(KindModel(towers[i])); string other = GGUFGraphBuilder.VisionProjector(tower)!; if (i == own) { if (GGUFGraphBuilder.WhyTowerDoesNotFit(tower, model) is { } why) throw new Exception($"{name}: {why}"); taken++; }
+                else if (Family(other) != Family(projector)) Refused(towers[i].GetProperty("name").GetString()!, tower, model, "do not belong together");
+            }
+            var mine = GGUFParser.Parse(KindModel(towers[own], null, ("clip.vision.projection_dim", 9216u))); if (GGUFGraphBuilder.WhyTowerDoesNotFit(mine, model) is { } key) throw new Exception($"{name}, another number in the key: {key}"); taken++;
+            string kind = talk.GetProperty("kind").GetString()!; Refused("another width", mine, GGUFParser.Parse(KindModel(talk, null, ($"{kind}.embedding_length", 128u))), "the model's width is 128"); if (kind == "qwen3vl") Refused("one inner block", mine, GGUFParser.Parse(KindModel(talk, null, ("qwen3vl.n_deepstack_layers", 1u))), "the model takes 1");
+        }
+        if (taken != 12 || refused != 68) throw new Exception($"{taken} taken, {refused} refused");
+        var text = GGUFParser.Parse(KindModel(all.GetProperty("talks")[0])); if (GGUFGraphBuilder.WhyTowerDoesNotFit(text, text)?.StartsWith("not a vision tower") != true) throw new Exception("a language model was taken for a tower");
     });
 
     /// <summary>A tower whose numbers do not fit each other or its tensors is refused with a word on what is wrong, before anything is computed.</summary>

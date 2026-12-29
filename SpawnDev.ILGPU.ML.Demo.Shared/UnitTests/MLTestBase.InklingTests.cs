@@ -63,14 +63,15 @@ public abstract partial class MLTestBase
     public Task Inkling_DepthMix_MatchesTheSum() => RunTest(async accelerator =>
     {
         using var kernels = new InklingKernels(accelerator);
-        foreach (var (count, queries) in new[] { (0, 1), (1, 3), (3, 1), (5, 4) })
+        foreach (var (count, queries, W) in new[] { (0, 1, 24), (1, 3, 24), (3, 1, 100), (5, 4, 24), (6, 2, 2048) })        // narrower than the parts a row is summed in, no multiple of them, and a real width
         {
-            const int T = 7, W = 24; const float Eps = 1e-6f; float[] states = RandomFloats(Math.Max(1, count * T * W), 21 + count, 3f), current = RandomFloats(T * W, 22 + count, 0.2f), query = RandomFloats(queries * W, 23 + count, 4f);
+            const int T = 7; const float Eps = 1e-6f; float[] states = RandomFloats(Math.Max(1, count * T * W), 21 + count, 3f), current = RandomFloats(T * W, 22 + count, 0.2f), query = RandomFloats(queries * W, 23 + count, 4f);
             using var ss = accelerator.Allocate1D(states); using var cs = accelerator.Allocate1D(current); using var qs = accelerator.Allocate1D(query); using var scratch = accelerator.Allocate1D(Enumerable.Repeat(1e6f, InklingKernels.MixScratch(count, T, queries)).ToArray());
+            using var parts = accelerator.Allocate1D(Enumerable.Repeat(1e6f, InklingKernels.MixPartValues(count, T, queries)).ToArray());
             var outputs = Enumerable.Range(0, queries).Select(_ => accelerator.Allocate1D(Enumerable.Repeat(-7f, T * W + 4).ToArray())).ToArray();
             try
             {
-                kernels.DepthMix(count > 0 ? ss.View : null, cs.View, qs.View, outputs.Select(o => (ArrayView1D<float, Stride1D.Dense>)o.View).ToArray(), scratch.View, count, T, W, Eps);
+                kernels.DepthMix(count > 0 ? ss.View : null, cs.View, qs.View, outputs.Select(o => (ArrayView1D<float, Stride1D.Dense>)o.View).ToArray(), scratch.View, parts.View, count, T, W, Eps);
                 for (int q = 0; q < queries; q++)
                 {
                     var want = new double[T * W];
@@ -80,7 +81,7 @@ public abstract partial class MLTestBase
                         var scores = rows.Select(row => row.Select((v, d) => v * query[q * W + d]).Sum() / Math.Sqrt(W)).ToArray(); double top = scores.Max(), sum = scores.Sum(s => Math.Exp(s - top));
                         for (int d = 0; d < W; d++) want[t * W + d] = rows.Select((row, s) => Math.Exp(scores[s] - top) / sum * row[d]).Sum();
                     }
-                    Near($"{count} states, query {q} of {queries}", await outputs[q].CopyToHostAsync<float>(0, T * W + 4), want, 5e-6, 4);
+                    Near($"{count} states of {W}, query {q} of {queries}", await outputs[q].CopyToHostAsync<float>(0, T * W + 4), want, 5e-6, 4);
                 }
             }
             finally { foreach (var o in outputs) o.Dispose(); }

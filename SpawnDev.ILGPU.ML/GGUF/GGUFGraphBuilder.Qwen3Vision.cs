@@ -23,7 +23,6 @@ public static partial class GGUFGraphBuilder
         int headDim = width / heads, pixels = 3 * patch * patch;
         float eps = model.GetMetadataFloat("clip.vision.attention.layer_norm_epsilon", 1e-6f);
         if (merge != 2 || headDim * heads != width || headDim % 4 != 0) throw new NotSupportedException($"vision tower: merge size {merge}, width {width} with {heads} heads");
-        if (model.Tensors.Any(t => t.Name.StartsWith("v.deepstack", StringComparison.Ordinal))) throw new NotSupportedException("vision tower with deepstack layers (Qwen3-VL): their rows go into the first blocks of the language model, which is not built.");
 
         var graph = new ModelGraph { Name = $"{model.Name} (vision)" };
         var weights = new Dictionary<string, float[]>(); var quantized = new Dictionary<string, GGUFQuantizedWeight>(); var transpose = new HashSet<string>(); var lowP = new Dictionary<string, GGUFLowPWeight>();
@@ -52,6 +51,7 @@ public static partial class GGUFGraphBuilder
             AddNode(graph, "Add", new[] { x, $"pos_{i}_part" }, new[] { $"embed_{i}" }); x = $"embed_{i}";
         }
 
+        var inner = new List<string>();
         for (int b = 0; b < blocks; b++)
         {
             string p = $"v.blk.{b}", n = $"vblk_{b}";
@@ -78,13 +78,18 @@ public static partial class GGUFGraphBuilder
             AddNode(graph, "Gelu", new[] { $"{n}_u" }, new[] { $"{n}_g" }, Attrs("approximate", "tanh"));
             Linear($"{p}.{second}", $"{n}_g", $"{n}_d");
             AddNode(graph, "Add", new[] { $"{n}_x", $"{n}_d" }, new[] { x = $"{n}_out" });
+            // Qwen3-VL: what some blocks give goes to the language model too, through a merger of its own (GGUFGraphBuilder.InnerPictureLevels)
+            if (FindTensor(model, $"v.deepstack.{b}.norm.weight") == null) continue;
+            Reshape(x, $"{n}_squares", 1, -1, 4L * width); Norm($"v.deepstack.{b}.norm", $"{n}_squares", $"{n}_inner_n"); Linear($"v.deepstack.{b}.fc1", $"{n}_inner_n", $"{n}_inner_1");
+            AddNode(graph, "Gelu", new[] { $"{n}_inner_1" }, new[] { $"{n}_inner_g" }); Linear($"v.deepstack.{b}.fc2", $"{n}_inner_g", $"{n}_inner"); inner.Add($"{n}_inner");
         }
 
         Norm("v.post_ln", x, "post_norm");
         Reshape("post_norm", "merged", 1, -1, 4L * width);
         Linear("mm.0", "merged", "merge_0");
         AddNode(graph, "Gelu", new[] { "merge_0" }, new[] { "merge_act" });
-        Linear("mm.2", "merge_act", VisionOutput);
+        // one output: the picture's rows, then those of each inner block
+        Linear("mm.2", "merge_act", inner.Count == 0 ? VisionOutput : "outer"); if (inner.Count > 0) AddNode(graph, "Concat", inner.Prepend("outer").ToArray(), new[] { VisionOutput }, Attrs("axis", 1L));
         graph.Outputs.Add(new GraphValueInfo { Name = VisionOutput, Shape = new[] { 1, -1, Need("mm.2.bias").Shape[0] } });
         return (graph, weights, quantized, transpose, lowP);
     }

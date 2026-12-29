@@ -177,5 +177,6 @@ public sealed class LtxVaeEncoder : IDisposable
         _tables.Clear();
         _zeros?.Dispose(); _zeros = null;
         _dk.Dispose();
+        _sk.Dispose();
     }
 }

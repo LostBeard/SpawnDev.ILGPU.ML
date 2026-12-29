@@ -26,6 +26,9 @@ public sealed class ModelStoreFullException(string key, long bytesHeld, string m
 /// </summary>
 public sealed class ModelStoreWriteException(string message, Exception inner) : IOException(message, inner);
 
+/// <summary>A download arrived whole, but its sha256 is not the published one: the file was removed. Only for a hash of all its bytes; a download that could not be checked is kept and throws nothing.</summary>
+public sealed class ModelDamagedException(string message) : IOException(message);
+
 public static class ModelDownloadRetry
 {
     /// <summary>Attempts in a row that add no bytes before a download gives up (an attempt that got further resets the count). Default 5.</summary>

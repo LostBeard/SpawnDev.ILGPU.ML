@@ -1127,5 +1127,6 @@ public sealed class WanVae : IDisposable
         _caches.Clear();
         _scores?.Dispose(); _attnQ?.Dispose(); _attnKT?.Dispose(); _attnV?.Dispose();
         _dk.Dispose();
+        _sk.Dispose();
     }
 }

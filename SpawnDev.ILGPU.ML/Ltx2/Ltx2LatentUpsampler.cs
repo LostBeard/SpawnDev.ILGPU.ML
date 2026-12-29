@@ -251,5 +251,6 @@ public sealed class Ltx2LatentUpsampler : IDisposable
         foreach (var n in _norms.Values) n.Dispose();
         _tables.Clear(); _convs.Clear(); _norms.Clear();
         _sw.Dispose();
+        _sk.Dispose(); _sd.Dispose();
     }
 }

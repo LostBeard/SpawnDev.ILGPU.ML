@@ -77,7 +77,7 @@ public sealed record GenerationStats(int PrefillTokens, int ReusedPrefixTokens, 
 /// already-formatted prompt token ids (raw, a chat template, etc.), so this drives qwen / llama / gpt-oss /
 /// deepseek / gemma4 alike. Browser-portable (async readback, no sync GPU waits).
 /// </summary>
-public sealed class GgufGenerator : IDisposable, IDeviceSized
+public sealed partial class GgufGenerator : IDisposable, IDeviceSized
 {
     /// <summary>
     /// Bytes this generator holds on the device, for <see cref="ModelResidency"/> (which otherwise measures a model by the device's growth during its load): on the batch decoder engine
@@ -87,6 +87,26 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     public long DeviceBytes => _batch != null
         ? _batch.Decoder.DeviceBytes + (_ownedLora?.DeviceBytes ?? 0)
         : _session.DeviceBytes + _cache.DeviceBytes + (Vision?.DeviceBytes ?? 0);
+
+    /// <summary>The device memory that holds a mixture of experts' experts when not all of them are there: what to go below (expertCacheBytes) after a device was lost. Null for other models, and when every expert is on the device.</summary>
+    public long? ExpertMemoryBytes => _batch == null ? _session.Experts?.DeviceBytes : null;
+
+    /// <summary>How many experts a token wanted that were not on the device, since the model was loaded. Null for other models, and when every expert is on the device.</summary>
+    public long? ExpertMisses => _batch == null ? _session.Experts?.Misses : null;
+
+    /// <summary><see cref="ExpertMisses"/> for each block with experts, in the order of the blocks; the block for drafts, when it is loaded, is the last. Diagnostics.</summary>
+    public long[]? ExpertMissesByBlock() => _batch == null ? _session.Experts?.MissesByBlock() : null;
+
+    /// <summary>
+    /// For the time while a user reads or types, before the first real question: fills a mixture of experts' memory on the device with the experts that most texts use, the most used first (<see cref="ExpertPopularity"/>), so that the first answer
+    /// waits less for them. What was used just before keeps its place in the count, so call it last: behind a warm-up, and behind the system text that the conversations begin with (<see cref="GgufTextGenerationPipeline.WarmUpAsync"/> does all of this).
+    /// Not again once a real conversation has begun: by then what it used is worth more than the list. Ends soon after <paramref name="ct"/> says so, without an exception; the experts that came stay, and the generator can be used as soon as the task has
+    /// ended, not before. Returns how many experts it brought: 0 for a model without experts or without a measured list, on the batch decoder, and when every expert is on the device.
+    /// </summary>
+    public Task<int> BringPopularExpertsAsync(CancellationToken ct = default) => _batch != null || _session.Experts is not { } store ? Task.FromResult(0) : store.BringPopularAsync(ct);
+
+    /// <summary>The experts of a mixture of experts are read from the model's file while it answers, because host memory had no room for them at the load (or, in a browser, because they always are): slower on the desktop. False for other models, and when every expert is on the device.</summary>
+    public bool ExpertsStayInFile => _batch == null && _session.Experts?.FromFile == true;
 
     private readonly InferenceSession _session;
     // the batch decoder's engine (CreateAsync chose it): every public member routes to it; the session-path fields are then unset
@@ -143,17 +163,20 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     /// (<see cref="Training.GraphAutograd.AddLora"/>), the same unmerged math. Null = the base model.</param>
     /// <param name="expertCacheBytes">Mixture-of-experts models: device memory for the routed experts, see <see cref="InferenceSession.CreateFromGGUFStreamAsync"/>.</param>
     /// <param name="drafts">Whether to load the model's own block for speculative decoding (Qwen4's MTP block) and answer with it, see <see cref="UseDrafts"/>. Null: when that changes nothing but the speed, which
-    /// is on CUDA unless <see cref="FusedDequantMatMul.ShapedRows"/> is off or <see cref="FusedDequantMatMul.Int8ActGemv"/> on. True: on every backend. False: never; the block of Qwen4-35B-A3B takes 528 MB of host memory, and prompts that run in parts about 160 MB of the
+    /// is on CUDA unless <see cref="FusedDequantMatMul.ShapedRows"/> is off or <see cref="FusedDequantMatMul.Int8ActGemv"/> on, and when the device will hold at least 15 % of the experts: with fewer, drafts cost more than they save (<see cref="DraftsLeftOut"/>). True: on every backend. False: never; the block of Qwen4-35B-A3B takes 528 MB of host memory, and prompts that run in parts about 160 MB of the
     /// device for it. Ignored for a file without such a block, by the batch decoder, and with <paramref name="lora"/>: the block does not know the adapter.</param>
     /// <param name="mmproj">The model's vision tower, a GGUF file of its own (mmproj-*.gguf, <see cref="GgufVisionEncoder"/>): pictures can then be part of a prompt, see <see cref="Vision"/>. Read during the call
-    /// only. For Qwen4, Qwen3.5 and Gemma 4; other models refuse it, and the engine is then the session engine.</param>
-    /// <param name="kvPrecision">What the session engine's K/V store holds (<see cref="KVCachePrecision"/>): 16 bits a value, or fp32 at twice the memory for comparisons with a reference. The batch decoder has a store
-    /// of its own and ignores it.</param>
+    /// only. For the models that <see cref="GGUFGraphBuilder.TakesPictures"/> names; others refuse it, and the engine is then the session engine.</param>
+    /// <param name="pictures">Load the model so that a tower can be added later, when the first picture comes (<see cref="AddVisionAsync"/>): a chat without pictures then needs no memory for it. Costs one small copy a step, and the engine is the
+    /// session engine, as with <paramref name="mmproj"/>, which includes this.</param>
+    /// <param name="kvPrecision">What the K/V store holds (<see cref="KVCachePrecision"/>): 16 bits a value, or fp32 at twice the memory for comparisons with a reference. The batch decoder knows F16 and F32:
+    /// asked for BF16 it keeps F16, which has the same size. <see cref="KvPrecision"/> says what became of it.</param>
     /// <param name="passes">For a model that goes through some of its blocks several times (Dory 2.0): how often, from 1 to the number it was trained with (<see cref="GGUFModel.Passes"/>). Fewer are faster and need less memory. Null = as the file says.</param>
     public static async Task<GgufGenerator> CreateAsync(Accelerator accelerator, Stream gguf, int maxSeqLen = 4096, GGUFModel? model = null,
         Action<string, int>? onProgress = null, GgufEngine engine = GgufEngine.Auto, bool ownsStream = false, CancellationToken ct = default,
-        Training.LoraAdapterSet? lora = null, long? expertCacheBytes = null, bool? drafts = null, Stream? mmproj = null, KVCachePrecision kvPrecision = KVCachePrecision.F16, int? passes = null)
+        Training.LoraAdapterSet? lora = null, long? expertCacheBytes = null, bool? drafts = null, Stream? mmproj = null, KVCachePrecision kvPrecision = KVCachePrecision.F16, int? passes = null, bool pictures = false)
     {
+        pictures |= mmproj != null;
         if (!gguf.CanSeek) throw new ArgumentException("GgufGenerator.CreateAsync requires a seekable stream.", nameof(gguf));
         if (model == null)
         {
@@ -165,15 +188,15 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
         if (GGUFGraphBuilder.OnlyEmbeds(model.Architecture)) throw new NotSupportedException($"{model.Name}: a model of the kind '{model.Architecture}' makes vectors of texts and writes none. GgufEmbedder runs it");
         model.ChoosePasses(passes);
         // the batch decoder takes no tower and would leave it out without a word
-        if (mmproj != null && !GGUFGraphBuilder.TakesPictures(model)) throw new NotSupportedException($"{model.Architecture}: pictures are not built for this architecture");
-        if (mmproj != null && engine == GgufEngine.BatchDecoder) throw new NotSupportedException("GgufEngine.BatchDecoder: it takes no pictures (mmproj)");
-        string reason = mmproj != null ? "pictures (mmproj) need the session engine" : "";
-        if (engine != GgufEngine.Generator && mmproj == null)
+        if (pictures && !GGUFGraphBuilder.TakesPictures(model)) throw new NotSupportedException($"{model.Architecture}: pictures are not built for this architecture");
+        if (pictures && engine == GgufEngine.BatchDecoder) throw new NotSupportedException("GgufEngine.BatchDecoder: it takes no pictures (mmproj)");
+        string reason = pictures ? "pictures (mmproj) need the session engine" : "";
+        if (engine != GgufEngine.Generator && !pictures)
         {
             var chosen = GgufTextGenerationPipeline.ChooseEngine(accelerator, model, out reason);
             if (chosen == GgufEngine.BatchDecoder)
             {
-                var dec = await GgufBatchDecoder.CreateAsync(accelerator, gguf, model, maxSeqLen, 1, onProgress, ct).ConfigureAwait(false);
+                var dec = await GgufBatchDecoder.CreateAsync(accelerator, gguf, model, maxSeqLen, 1, GgufBatchDecoder.HalfKvCache && kvPrecision != KVCachePrecision.F32, onProgress, ct).ConfigureAwait(false);
                 GgufGenerator? g = null;
                 try
                 {
@@ -189,23 +212,46 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
         GgufVisionEncoder? vision = null;
         if (mmproj != null)
         {
-            vision = await GgufVisionEncoder.CreateAsync(accelerator, mmproj, onProgress, ct).ConfigureAwait(false);
-            if (vision.Width != (int)model.EmbeddingLength) { int width = vision.Width; vision.Dispose(); throw new InvalidDataException($"the vision tower gives rows of {width}, the model's width is {model.EmbeddingLength}: they do not belong together"); }
-            if (vision.MaxTokens > maxSeqLen * 3L / 4) vision.MaxTokens = Math.Max(1, (int)(maxSeqLen * 3L / 4));       // one large picture leaves room for the words about it
+            vision = await TowerForAsync(accelerator, mmproj, model, maxSeqLen, onProgress, ct).ConfigureAwait(false);
         }
         gguf.Seek(0, SeekOrigin.Begin);
+        bool withDrafts = lora == null && (drafts ?? DraftsChangeNoToken(accelerator)), leftOut = false;
+        if (withDrafts && drafts == null && GGUFGraphBuilder.HasMtp(model) && PoolWithDrafts(accelerator, ModelNeeds.Of(model, gguf.Length, maxSeqLen, kvPrecision, drafts: true), expertCacheBytes) is var (pool, all) && !DraftsPay(pool, all))
+        {
+            (withDrafts, leftOut) = (false, true);
+            Console.WriteLine($"[GgufGenerator] {model.Name}: loaded without its draft block. With it, the device would hold {Math.Max(pool, 0) >> 20:N0} of {all >> 20:N0} MB of experts, too few for drafts to pay (drafts: true loads it anyway).");
+        }
         InferenceSession session;
-        try { session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, gguf, onProgress, ct, parsedHeader: model, expertCacheBytes: expertCacheBytes, lastPositionLogits: true, withMtp: lora == null && (drafts ?? DraftsChangeNoToken(accelerator)), withPictures: mmproj != null, contextTokens: maxSeqLen, kvPrecision: kvPrecision,
+        try { session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, gguf, onProgress, ct, parsedHeader: model, expertCacheBytes: expertCacheBytes, lastPositionLogits: true, withMtp: withDrafts, withPictures: pictures, contextTokens: maxSeqLen, kvPrecision: kvPrecision,
             graphTransform: lora == null ? null : (graph, weights) => Training.GraphAutograd.AddLora(graph, weights, lora.GgufTargets, lora.Rank, lora.Alpha * lora.Strength, lora.Tensors))
             .ConfigureAwait(false); }
         catch { vision?.Dispose(); throw; }
-        try { return new GgufGenerator(session, accelerator, model, maxSeqLen, kvPrecision) { _ownedSession = session, _ownedStream = ownsStream ? gguf : null, EngineReason = reason, Vision = vision }; }
+        try { return new GgufGenerator(session, accelerator, model, maxSeqLen, kvPrecision) { _ownedSession = session, _ownedStream = ownsStream ? gguf : null, EngineReason = reason, Vision = vision, _hasLora = lora != null, DraftsLeftOut = leftOut }; }
         catch { session.Dispose(); vision?.Dispose(); throw; }       // no tokenizer in the file, no room for the K/V store
     }
 
     /// <summary>Whether a step of several tokens gives each the bits it has alone, so that drafts cannot change an answer: shown for CUDA with the shaped kernels for several rows, on which every
     /// type runs once the block is loaded (<see cref="FusedDequantMatMul.RowsAlike"/>, Plans/qwen4-mtp-2026-12-22.md, "Bits").</summary>
     private static bool DraftsChangeNoToken(Accelerator accelerator) => accelerator.AcceleratorType == AcceleratorType.Cuda && FusedDequantMatMul.ShapedRowsServe(accelerator) && !FusedDequantMatMul.Int8ActGemv;
+
+    /// <summary>
+    /// Whether drafts make a model faster whose experts' pool has <paramref name="pool"/> of <paramref name="experts"/> bytes. The draft block takes memory from the pool and brings experts of its own, so with a small pool more experts
+    /// have to be uploaded than the drafts save. Measured by Lore (12-28, Qwen4-35B-A3B UD-Q4_K_XL, RTX 2060), time a token with drafts against without, text / code: 26 % of the experts on the device +3 / -11 %, 15 % +8 / -6,
+    /// 10 % +12 / -5, 5 % +13 / -5, 0.3 % +52 / +12. For equal parts of both the two are even at 15 %.
+    /// </summary>
+    internal static bool DraftsPay(long pool, long experts) => pool >= experts * 0.15;
+
+    /// <summary>The bytes of experts the device will hold when the model is loaded with its draft block, and those of all its experts: what <see cref="ExpertStore.ForModel"/> comes to, worked out before the load.</summary>
+    internal static (long Pool, long Experts) PoolWithDrafts(Accelerator accelerator, ModelNeeds needs, long? expertCacheBytes)
+    {
+        if (expertCacheBytes is long given) return (given == 0 ? needs.ExpertBytes : Math.Min(given, needs.ExpertBytes), needs.ExpertBytes);
+        if (!accelerator.TryGetFreeMemory(out long free)) return (needs.ExpertBytes, needs.ExpertBytes);       // no pool without that figure
+        if (InferenceSession.TraceWeightLoad) Console.WriteLine($"[GGUF-WL] the estimate     : {free >> 20} MB free, less {ExpertStore.Spare(accelerator) >> 20} to spare, {needs.WorkBytes >> 20} of work, {(needs.WeightBytes - needs.ExpertBytes) >> 20} of weights beside the experts");
+        return (Math.Min(free - ExpertStore.Spare(accelerator) - needs.WorkBytes - (needs.WeightBytes - needs.ExpertBytes), needs.ExpertBytes), needs.ExpertBytes);
+    }
+
+    /// <summary>The model has a draft block that was left out at the load, because with it too few experts would be on the device for drafts to pay (<see cref="CreateAsync"/>, drafts: null).</summary>
+    public bool DraftsLeftOut { get; private set; }
 
     private GgufGenerator(GgufBatchDecoder decoder, Accelerator accelerator, GGUFModel model)
     {
@@ -219,9 +265,43 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     }
     /// <summary>
     /// The model's vision tower, when it was loaded (<see cref="CreateAsync"/>, mmproj), owned by this generator. A picture in a prompt: <see cref="GgufVisionEncoder.EncodeAsync(byte[], int, int)"/> it, build the prompt with one
-    /// token in its place (&lt;|image_pad|&gt;, Gemma 4: &lt;|image|&gt; (<see cref="ChatTemplates.BuildChatPrompt"/>, pictures), and give <see cref="GenerateAsync"/> the encoded pictures of the whole prompt, in order.
+    /// token in its place (Qwen: &lt;|image_pad|&gt;, Gemma 4: &lt;|image|&gt;; <see cref="ChatTemplates.BuildChatPrompt"/> with pictures writes the model's own), and give <see cref="GenerateAsync"/> the encoded pictures of the whole prompt, in order.
     /// </summary>
-    public GgufVisionEncoder? Vision { get; private init; }
+    public GgufVisionEncoder? Vision { get; private set; }
+
+    private static async Task<GgufVisionEncoder> TowerForAsync(Accelerator accelerator, Stream mmproj, GGUFModel model, int maxSeqLen, Action<string, int>? onProgress, CancellationToken ct)
+    {
+        mmproj.Seek(0, SeekOrigin.Begin); if (GGUFGraphBuilder.WhyTowerDoesNotFit(await GGUFParser.ParseHeaderAsync(mmproj, ct).ConfigureAwait(false), model) is { } why) throw new NotSupportedException(why);       // before anything is loaded
+        var vision = await GgufVisionEncoder.CreateAsync(accelerator, mmproj, onProgress, ct).ConfigureAwait(false);
+        try { if (vision.MaxTokens > maxSeqLen * 3L / 4) vision.MaxTokens = Math.Max(1, (int)(maxSeqLen * 3L / 4)); }       // one large picture leaves room for the words about it
+        catch { vision.Dispose(); throw; }       // Gemma 3's have one size
+        return vision;
+    }
+
+    /// <summary>
+    /// Loads the model's vision tower (mmproj-*.gguf) into a generator that was made with pictures: true, for the first picture of a chat. The conversation so far stays, with everything the prefix cache knows of it. <paramref name="mmproj"/> is
+    /// read during the call only. In a mixture of experts whose experts are not all on the device, their pool gives up what the tower needs and the device does not have free; the experts used most come back at once. Not while an answer is
+    /// written. When it fails (another model's tower, too little memory), the generator goes on without a tower, and it can be tried again.
+    /// </summary>
+    public async Task AddVisionAsync(Stream mmproj, Action<string, int>? onProgress = null, CancellationToken ct = default)
+    {
+        if (Vision != null) throw new InvalidOperationException("the generator has its vision tower already");
+        if (_batch != null || !_session.TakesPictures) throw new InvalidOperationException("the model was loaded without a place for pictures: CreateAsync with pictures: true");
+        if (!mmproj.CanSeek) throw new ArgumentException("AddVisionAsync requires a seekable stream.", nameof(mmproj));
+        async Task Load() => Vision = await TowerForAsync(_accelerator, mmproj, Gguf, _maxSeqLen, onProgress, ct).ConfigureAwait(false);
+        if (_session.Experts is not { } store) { await Load().ConfigureAwait(false); return; }
+        long lacking = store.LacksFor(await GgufVisionEncoder.WeightBytesAsync(mmproj, ct).ConfigureAwait(false));
+        if (lacking <= 0) { await Load().ConfigureAwait(false); return; }
+        await DropDecodeCaptureAsync().ConfigureAwait(false);        // it refers to the pool that is closed now
+        await store.ResizeAsync(store.DeviceBytes - lacking, Load, ct).ConfigureAwait(false);
+    }
+
+    private async Task DropDecodeCaptureAsync()
+    {
+        if (_decodeCapture is not { } made) return;
+        await _accelerator.SynchronizeAsync(); var (stops, steps) = made.Stopped; _stopsBefore = (_stopsBefore.Stops + stops, _stopsBefore.Steps + steps); made.Dispose(); _decodeCapture = null;
+    }
+
     // a number of its own for every picture seen, by its key
     private readonly Dictionary<string, int> _pictureNumbers = new();
 
@@ -233,17 +313,29 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     {
         int pad = (int)Gguf.GetMetadataInt($"{Gguf.Architecture}.ple.image_token_id", -1); string token = GGUFGraphBuilder.PictureToken(Gguf);      // Qwen4's files name it, the others only have it in their vocabulary
         if (pad < 0 && !_tokenizer.TryGetId(token, out pad)) throw new NotSupportedException($"the model has no picture token ({token})");
-        var (before, behind, given) = Vision?.Marks ?? default; int inside = given ?? pad; var ids = new List<int>(); var keys = new List<int>(); var places = new List<ContextPictures.Picture>();
-        void Mark(string? mark) { if (mark == null) return; if (!_tokenizer.TryGetId(mark, out int id)) throw new NotSupportedException($"the model has no token {mark}"); ids.Add(id); keys.Add(id); }
-        int here = promptIds.Count(t => t == pad);
+        var (before, behind, given) = Vision?.Marks ?? (Array.Empty<string>(), Array.Empty<string>(), null); int inside = given ?? pad; var ids = new List<int>(); var keys = new List<int>(); var places = new List<ContextPictures.Picture>();
+        void Mark(string mark)
+        {
+            // line ends that meet are one token, as they are when the whole text is encoded: "user", "\n" and Gemma 3's "\n\n" give "\n\n\n"
+            if (mark[0] == '\n' && ids.Count > 0 && places.All(p => p.End < ids.Count) && ids[^1] < _tokenizer.VocabSize && _tokenizer.PieceOf(ids[^1]) is { Length: > 0 } last && last.All(c => c == '\n') && _tokenizer.TryGetId(last + mark, out int joined)) { ids[^1] = keys[^1] = joined; return; }
+            if (!_tokenizer.TryGetId(mark, out int id)) throw new NotSupportedException($"the model has no token {mark}"); ids.Add(id); keys.Add(id);
+        }
+        int here = promptIds.Count(t => t == pad), shown = 0; string? between = Vision?.BetweenLines;
         if (here != pictures.Count) throw new ArgumentException($"the prompt has {here} places for pictures ({token}, {pad}), {pictures.Count} were given", nameof(pictures));
         foreach (int id in promptIds)
         {
             if (id != pad) { ids.Add(id); keys.Add(id); continue; }
-            var p = pictures[places.Count]; Mark(before); places.Add(new(ids.Count, p.TokenRows, p.TokenColumns, p.Rows));
+            var p = pictures[shown++]; foreach (string mark in before) Mark(mark);
             if (!_pictureNumbers.TryGetValue(p.Key, out int number)) _pictureNumbers[p.Key] = number = -2 - _pictureNumbers.Count;
-            for (int i = 0; i < p.Tokens; i++) { ids.Add(inside); keys.Add(number); }
-            Mark(behind);
+            // a picture whose lines have a token between them lies in the context as one picture a line
+            int parts = between == null ? 1 : p.TokenRows, tokens = p.Tokens / parts; long values = p.AllRows.Length / parts;
+            for (int part = 0; part < parts; part++)
+            {
+                if (part > 0) Mark(between!);
+                places.Add(new(ids.Count, p.TokenRows / parts, p.TokenColumns, p.AllRows.SubView(part * values, values)));
+                for (int i = 0; i < tokens; i++) { ids.Add(inside); keys.Add(number); }
+            }
+            foreach (string mark in behind) Mark(mark);
         }
         return (ids.ToArray(), keys.ToArray(), places);
     }
@@ -376,8 +468,8 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
     /// <summary>The model's tokenizer (SentencePiece, from the GGUF vocab).</summary>
     public SentencePieceTokenizer Tokenizer => _tokenizer;
 
-    /// <summary>What the K/V store holds; null with the batch decoder, which has a store of its own.</summary>
-    public KVCachePrecision? KvPrecision => _batch != null ? null : _cache.Precision;
+    /// <summary>What the K/V store holds, on either engine.</summary>
+    public KVCachePrecision? KvPrecision => _batch != null ? _batch.Decoder.KvCacheIsHalf ? KVCachePrecision.F16 : KVCachePrecision.F32 : _cache.Precision;
 
     /// <summary>The model's EOS token id.</summary>
     public int EosId => _eosId;
@@ -541,7 +633,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
                 await _accelerator.SynchronizeAsync();
                 var logits = await read.CopyToHostAsync<float>(0, vocab);
                 if (repPen)
-                    TextGenerationSampler.ApplyRepetitionPenalty(logits, RepeatWindow(said, config!.RepeatLastN), config!.RepetitionPenalty);
+                    TextGenerationSampler.ApplyRepetitionPenalty(logits, RepeatWindow(said, config!), config!.RepetitionPenalty);
                 return config?.Strategy switch
                 {
                     "top_k" => TextGenerationSampler.TopK(logits, config.TopK, config.Temperature, rng),
@@ -586,7 +678,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
             {
                 bool one = EnableWebGPUDecodeCapture && stepIds.Length == 1;
                 // the plan was recorded behind other pictures than this context has: its rotary positions are off, record another
-                if (one && _decodeCapture is { } made && !made.Fits(_session)) { await _accelerator.SynchronizeAsync(); var (stops, steps) = made.Stopped; _stopsBefore = (_stopsBefore.Stops + stops, _stopsBefore.Steps + steps); made.Dispose(); _decodeCapture = null; }
+                if (one && _decodeCapture is { } made && !made.Fits(_session)) await DropDecodeCaptureAsync();
                 if (one && (_decodeCapture != null || maxNew - step >= FewestTokensToRecordFor && WebGPUDecodeCapture.CanStart(_session)))
                 {
                     // Capture on the first single-token step; patched replay ever after (valid at ANY
@@ -680,7 +772,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
                 // Sampled replay already produced host logits (one fence) - sample on the host (a device-sampler fallback:
                 // the row is already penalised, and the draw uses the uniform the device was given).
                 if (wantRepPen && generated.Count > 0 && !penaltyApplied)
-                    TextGenerationSampler.ApplyRepetitionPenalty(fastLogits, RepeatWindow(generated, config!.RepeatLastN), config!.RepetitionPenalty);
+                    TextGenerationSampler.ApplyRepetitionPenalty(fastLogits, RepeatWindow(generated, config!), config!.RepetitionPenalty);
                 var r = penaltyApplied ? _fallbackRng : rng;
                 next = config?.Strategy switch
                 {
@@ -839,7 +931,7 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
         bool repPen = config?.RepetitionPenalty is float rp && rp != 1f && generated.Count > 0;
         _deviceSampler ??= new DeviceSampler(_accelerator);
         _deviceSampler.Stage(strategy, config?.Temperature ?? 1f, config?.TopP ?? 1f, config?.TopK ?? 0, u,
-            repPen ? RepeatWindow(generated, config!.RepeatLastN) : Array.Empty<int>(), repPen ? config!.RepetitionPenalty : 1f);
+            repPen ? RepeatWindow(generated, config!) : Array.Empty<int>(), repPen ? config!.RepetitionPenalty : 1f);
         return u;
     }
 
@@ -853,13 +945,9 @@ public sealed class GgufGenerator : IDisposable, IDeviceSized
         return (null, await logits.SubView(0, vocab).CopyToHostAsync());
     }
 
-    private static int[] RepeatWindow(List<int> generated, int repeatLastN)
-    {
-        if (repeatLastN <= 0 || generated.Count <= repeatLastN) return generated.ToArray();
-        var window = new int[repeatLastN];
-        generated.CopyTo(generated.Count - repeatLastN, window, 0, repeatLastN);
-        return window;
-    }
+    // the tokens the penalty applies to: none while it rests (PenaltyRestFrom)
+    private static int[] RepeatWindow(List<int> generated, GenerationConfig config) =>
+        TextGenerationSampler.PenaltyWindow(generated, config.RepeatLastN, config.PenaltyRestFrom, config.PenaltyRestTo, out _);
 
     /// <summary>Upload <paramref name="stepIds"/> into the recycled instance buffer; returns a view of length N.
     /// Buffer is sized to <see cref="_maxSeqLen"/> once and never disposed mid-generation (WebGPU lifetime).</summary>

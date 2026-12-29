@@ -191,6 +191,7 @@ public sealed class YuNetFaceDetector : IDisposable
     public void Dispose()
     {
         _session.Dispose();
+        _stages.Dispose();
         _pixels.Dispose();
         _input.Dispose();
         _found.Dispose();
@@ -357,6 +358,7 @@ public sealed class SFaceRecognizer : IDisposable
     public void Dispose()
     {
         _session.Dispose();
+        _stages.Dispose();
         _pixels.Dispose();
         _input.Dispose();
     }
@@ -415,7 +417,7 @@ internal sealed class FacePixels : IDisposable
 /// The face pipelines' device stages on one accelerator (their kernels, loaded on first use): the letterbox, the anchor decode, the alignment, the aligned-face
 /// conversion. Internal so the kernel gates can hold each to its host reference without a model.
 /// </summary>
-internal sealed class FaceStages
+internal sealed class FaceStages : IDisposable
 {
     // faces read back with the count in the first read; more than this above the threshold take a second read
     public const int FirstRead = 256;
@@ -426,6 +428,7 @@ internal sealed class FaceStages
     private Action<Index1D, FV, FV, FV, FV, IV, int, int, int, float, float, float>? _decodeDense;
     private Action<Index1D, IV, IV>? _countToFound;
     private MemoryBuffer1D<int, Stride1D.Dense>? _count;
+    public void Dispose() { _count?.Dispose(); _count = null; }
     private Action<Index1D, IV, FV, int, int, float, float, float, float, float, float, float, int>? _align;
     private Action<Index1D, IV, FV>? _aligned;
 

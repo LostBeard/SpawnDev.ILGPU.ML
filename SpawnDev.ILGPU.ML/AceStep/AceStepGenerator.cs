@@ -144,5 +144,6 @@ public sealed class AceStepGenerator : IDisposable
     {
         _te.Dispose(); _teWeights.Dispose(); _enc.Dispose(); _dit.Dispose(); _codes.Dispose(); _vae.Dispose();
         _k.Dispose();
+        _u.Dispose();
     }
 }

@@ -1304,7 +1304,11 @@ public class GraphExecutor : IDisposable
     /// <summary>The layout of one node: a graph from TensorFlow has pictures with the channels last, and between them nodes that take them first.</summary>
     private DataFormat FormatOf(Dictionary<string, object> attributes) => attributes.TryGetValue("_data_format", out var own) && own is string name ? name == "NHWC" ? DataFormat.NHWC : DataFormat.NCHW : Format;
 
-    /// <summary>Whether TurboQuant KV cache compression is active for this model.</summary>
+    /// <summary>Executors made from now on also keep the keys and values that an ONNX decoder with <c>past_key_values</c> inputs gives, compressed to 4 bits (TurboQuant), for <see cref="InjectKVCacheInputs"/>. Off by default: 4 bits change
+    /// the values, and no pipeline of this library reads them back. Until 5.8.87 it was always on, so such a decoder compressed every step for nothing. GGUF models have a store of their own (<see cref="Kernels.KVCachePrecision"/>).</summary>
+    public static bool CompressKVCache { get; set; }
+
+    /// <summary>Whether TurboQuant KV cache compression is active for this model (<see cref="CompressKVCache"/>).</summary>
     public bool HasKVCache => _kvCache != null;
 
     /// <summary>Access to the quantized KV cache (null if model doesn't use KV cache).</summary>
@@ -1740,7 +1744,7 @@ public class GraphExecutor : IDisposable
         }
         _kvCacheInfo = KVCacheAnalyzer.Analyze(graph.InputNames, graph.OutputNames, inputShapes);
 
-        if (_kvCacheInfo.ShouldQuantize)
+        if (CompressKVCache && _kvCacheInfo.ShouldQuantize)
         {
             try
             {

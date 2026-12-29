@@ -36,9 +36,9 @@ public sealed class DepthMixOperator(OperatorRegistry reg) : IOnnxOperator
         var states = ctx.Inputs[0]; var current = ctx.Inputs[1]; var query = ctx.Inputs[2];
         int width = current.Shape[^1], tokens = current.ElementCount / width, count = states == null ? 0 : states.ElementCount / current.ElementCount, queries = ctx.Outputs.Length;
         if (states != null && states.ElementCount != (long)count * current.ElementCount || query.ElementCount != (long)width * queries) throw new InvalidOperationException($"DepthMix: {states?.ElementCount ?? 0} values of states and {query.ElementCount} of queries for {tokens} rows of {width}, {queries} outputs");
-        var scratch = ctx.Pool.Rent(new[] { InklingKernels.MixScratch(count, tokens, queries) }, "_depth_scores");
-        try { reg.Inkling.DepthMix(states?.Data, current.Data, query.Data, ctx.Outputs.Select(o => o.Data).ToArray(), scratch.Data, count, tokens, width, ctx.GetFloat("epsilon", 1e-6f)); }
-        finally { ctx.Pool.Return(scratch); }
+        var scratch = ctx.Pool.Rent(new[] { InklingKernels.MixScratch(count, tokens, queries) }, "_depth_scores"); var parts = ctx.Pool.Rent(new[] { InklingKernels.MixPartValues(count, tokens, queries) }, "_depth_parts");
+        try { reg.Inkling.DepthMix(states?.Data, current.Data, query.Data, ctx.Outputs.Select(o => o.Data).ToArray(), scratch.Data, parts.Data, count, tokens, width, ctx.GetFloat("epsilon", 1e-6f)); }
+        finally { ctx.Pool.Return(scratch); ctx.Pool.Return(parts); }
     }
 }
 

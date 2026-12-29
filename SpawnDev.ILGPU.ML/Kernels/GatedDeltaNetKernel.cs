@@ -27,9 +27,9 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 ///
 /// Gated DeltaProduct (Dory 2.0) learns several times from a token, each time from a k, a v and a beta of its own: S fades before the first of these steps only, and out is read behind the last one.
 ///
-/// GPU backends run <see cref="ScanGroupImpl"/> instead, which keeps the state in registers for the whole call.
+/// GPU backends run <see cref="ScanGroupImpl"/> instead, which keeps the state in registers for the whole call; the processor (Velocity) <see cref="ScanLanesImpl{TFades}"/>.
 /// </summary>
-public sealed class GatedDeltaNetKernel : IDisposable
+public sealed partial class GatedDeltaNetKernel : IDisposable
 {
     private readonly Accelerator _accelerator;
     private Action<Index1D,
@@ -69,6 +69,11 @@ public sealed class GatedDeltaNetKernel : IDisposable
         {
             _groupKernel ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int, int, float>(ScanGroupImpl);
             _groupKernel(new KernelConfig(numVHeads * ((headVDim + ScanRows - 1) / ScanRows), ScanGroup), qkv, a, b, ssmA, ssmDt, outp, state, seq, numKHeads, headKDim, numVHeads, headVDim, sideBySide, forget);
+            return;
+        }
+        if (EnableProcessorScan && _accelerator.AcceleratorType == AcceleratorType.Velocity && headKDim <= LanesMostKeys && headKDim % 2 == 0)
+        {
+            ScanOnProcessor(qkv, a, b, ssmA, ssmDt, outp, state, seq, numKHeads, headKDim, numVHeads, headVDim, sideBySide, forget);
             return;
         }
         _kernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D,

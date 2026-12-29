@@ -37,6 +37,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     /// <summary>Bytes on the device of an ONNX model's weights of 2, 4 and 8 bits (MatMulNBits, GatherBlockQuantized) that stay as they are in the file; 0 if it has none.</summary>
     public long PackedWeightBytes => _registry.PackedWeights?.DeviceBytes ?? 0;
     private readonly Dictionary<string, Tensor> _weights;
+    /// <summary>How many buffers the session owns beside the pool's: a GGUF model's matrices.</summary>
+    internal int OwnedBuffers => _ownedBuffers?.Count ?? 0;
     private List<IDisposable>? _ownedBuffers; // Tracks buffers not managed by the pool (GGUF quantized bytes, etc.)
 
     // ── Dynamic-shape recompilation (shape specialization) ──
@@ -65,6 +67,12 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     /// summary, to attribute a slow model load to torrent seek-back waits vs .NET materialization. Off by
     /// default (a healthy load is silent anyway). Enable from a consumer for a one-run load-perf trace.</summary>
     public static bool TraceWeightLoad { get; set; }
+
+    /// <summary>
+    /// The matrices of a GGUF model lie together in buffers of up to 256 MB on CUDA and OpenCL (default true). A driver rounds the memory of every buffer up, with CUDA to whole pieces of 2 MB: Qwen4 35B-A3B took 520 MB more than its weights have.
+    /// False: a buffer for each, as before. Takes effect at the next load.
+    /// </summary>
+    public static bool ShareWeightBuffers { get; set; } = true;
 
     /// <summary>DIAGNOSTIC: wall-clock ms of the most recent per-shape recompile (Compile + executor
     /// build). 0 when the last Run hit the base/cached executor (no recompile). Lets the decode loop
@@ -2501,6 +2509,10 @@ public partial class InferenceSession : IDisposable, IDeviceSized
             ReferenceEqualityComparer.Instance);
         int loaded = 0; var loadedGraph = WithOnce(graph);
         experts = Kernels.ExpertStore.ForModel(accelerator, graph, ggufModel, quantizedWeightsTyped, expertCacheBytes);
+        // a graph that somebody changes (training) reads its matrices in the file's order
+        if (graphTransform == null) Kernels.InterleavedRows.Take16Bit(accelerator, loadedGraph, quantizedWeightsTyped, lowPWeightsTyped);
+        var inRows = graphTransform != null ? new() : Kernels.InterleavedRows.Of(accelerator, loadedGraph, quantizedWeightsTyped.Keys, n => quantizedWeightsTyped[n].Type, n => quantizedWeightsTyped[n].Bytes);
+        using var ordered = new Kernels.InterleavedRows(accelerator);
         foreach (var (name, data) in cpuWeightsAll)
         {
             if (loadedGraph.Initializers.TryGetValue(name, out var shape))
@@ -2524,9 +2536,10 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                         qView = qBuf.View;
                         quantizedBuffers.Add(qBuf);
                         uploadedQuant[qw.Bytes] = qView;
+                        if (inRows.TryGetValue(name, out var size)) ordered.Interleave(qView, size.Outputs, size.Inputs, qw.Type);
                     }
                     gpuQuantizedWeights[name] = qView;
-                    quantizedTypes[name] = qw.Type;
+                    quantizedTypes[name] = inRows.ContainsKey(name) ? Kernels.InterleavedRows.Kept(qw.Type) : qw.Type;
                     // Shape-tracking entry only - the floats never exist. ShapeOnly
                     // carries no buffer (a full F32 rent here would be ~4GB for a
                     // gemma-class embedding) and fails loudly if any op reads .Data.
@@ -2762,7 +2775,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         await ShaderCacheStore.ImportOnceAsync(accelerator);   // compiling loads kernels (the BatchNorm fold): the stored shaders first (started before the parse)
         onProgress?.Invoke("compile", 0);
         var registry = new OperatorRegistry(accelerator);
-        if (withPictures) registry.Pictures = new Kernels.ContextPictures(accelerator) { Sections = GGUF.GGUFGraphBuilder.RopeSections(ggufModel) is { } r ? (r[1], r[2]) : (0, 0), CountedAsText = GGUF.GGUFGraphBuilder.RopeSections(ggufModel) == null, SeeThemselves = GGUF.GGUFGraphBuilder.PicturesSeeThemselves(ggufModel) };
+        if (withPictures) registry.Pictures = new Kernels.ContextPictures(accelerator) { Sections = GGUF.GGUFGraphBuilder.RopeSections(ggufModel) is { } r ? (r[1], r[2]) : (0, 0), Interleaved = ggufModel.Architecture != "qwen2vl", CountedAsText = GGUF.GGUFGraphBuilder.RopeSections(ggufModel) == null, SeeThemselves = GGUF.GGUFGraphBuilder.PicturesSeeThemselves(ggufModel) };
         // Qwen4: the PLE n-gram hash + row reads run on the host; the PLEEmbed node asks the registry for them.
         if (graph.Nodes.Any(n => n.OpType == "PLEEmbed")) registry.PleSource = GGUF.PleEmbedSource.TryCreate(ggufModel);
         // 12-15 (Lore, SpawnGen on a BrowserStack Mac): a session build that fails part-way disposes what it built. Abandoned, the weight buffers
@@ -2819,7 +2832,14 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         // with the MTP block: its own K/V store, and the trunk's residual of the parts of a prompt that run together
         long besides = !withMtp ? 0 : MtpBlock.DeviceBytes(ggufModel, contextTokens, kvPrecision);
         if (expertCacheBytes == null) await DeviceRoom.LimitAsync(accelerator, Kernels.ExpertStore.NeedOf(accelerator, loadedGraph, ggufModel, contextTokens, kvPrecision, besides), ct).ConfigureAwait(false);      // in a browser: how much is there?
+        long freeBefore = 0, freeUploaded = 0; if (TraceWeightLoad) accelerator.TryGetFreeMemory(out freeBefore);
         experts = Kernels.ExpertStore.ForModel(accelerator, loadedGraph, ggufModel, quantizedWeightsTyped, expertCacheBytes, contextTokens, kvPrecision, besides);
+        if (graphTransform == null) Kernels.InterleavedRows.Take16Bit(accelerator, loadedGraph, quantizedWeightsTyped, lowPWeightsTyped);
+        var inRows = graphTransform != null ? new() : Kernels.InterleavedRows.Of(accelerator, loadedGraph, quantizedWeightsTyped.Keys, n => quantizedWeightsTyped[n].Type,
+            n => quantizedWeightsTyped[n] is { StreamOffset: >= 0 } q ? q.StreamOffset : quantizedWeightsTyped[n].Bytes);
+        using var ordered = new Kernels.InterleavedRows(accelerator);
+        // those that only the graph that runs once needs are freed behind it, so they keep buffers of their own
+        var together = WeightBlocks.For(accelerator, quantizedWeightsTyped.Where(w => w.Value.StreamOffset >= 0 && experts?.Contains(w.Key) != true && loadedGraph.Initializers.ContainsKey(w.Key) && (graph.Once == null || graph.Initializers.ContainsKey(w.Key))).Select(w => (w.Value.StreamOffset, w.Value.StreamByteSize)), quantizedBuffers);
 
         // in the order of the file: read over HTTP in the browser, a step back asks again for what was on its way (Qwen2.5 0.5B, 676 MB, took 2.9 GB in the graph's order)
         long Place(string name) => quantizedWeightsTyped.TryGetValue(name, out var q) ? q.StreamOffset : lowPWeightsTyped.TryGetValue(name, out var l) ? l.StreamOffset : -1;
@@ -2840,8 +2860,11 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                 object dedupKey = qw.StreamOffset >= 0 ? qw.StreamOffset : qw.Bytes;
                 if (!uploadedQuant.TryGetValue(dedupKey, out var qView))
                 {
-                    MemoryBuffer1D<byte, Stride1D.Dense> qBuf;
-                    if (qw.StreamOffset >= 0)
+                    MemoryBuffer1D<byte, Stride1D.Dense>? qBuf = null;
+                    if (qw.StreamOffset >= 0 && together?.TryTake(qw.StreamOffset, qw.StreamByteSize, out qView) == true)
+                        try { await pool.FillQuantizedBytesFromStreamAsync(qView, stream, qw.StreamOffset, qw.StreamByteSize, ct).ConfigureAwait(false); }
+                        catch (InvalidDataException ex) { throw new InvalidDataException($"quantized tensor '{name}' (type={qw.Type}, shape=[{string.Join(",", shape)}]): {ex.Message}", ex); }
+                    else if (qw.StreamOffset >= 0)
                         try { qBuf = await pool.AllocateQuantizedBytesFromStreamAsync(stream, qw.StreamOffset, qw.StreamByteSize, ct).ConfigureAwait(false); }
                         catch (InvalidDataException ex) { throw new InvalidDataException($"quantized tensor '{name}' (type={qw.Type}, shape=[{string.Join(",", shape)}]): {ex.Message}", ex); }
                     else
@@ -2850,16 +2873,16 @@ public partial class InferenceSession : IDisposable, IDeviceSized
                         qBuf = accelerator.Allocate1D<byte>(padded);
                         qBuf.View.SubView(0, qw.Bytes.Length).CopyFromCPU(qw.Bytes);
                     }
-                    qView = qBuf.View;
-                    quantizedBuffers.Add(qBuf);
+                    if (qBuf != null) { qView = qBuf.View; quantizedBuffers.Add(qBuf); }
                     uploadedQuant[dedupKey] = qView;
+                    if (inRows.TryGetValue(name, out var size)) ordered.Interleave(qView, size.Outputs, size.Inputs, qw.Type);
                 }
                 else _wlDedup++;
                 _wlQuantN++;
                 _wlQuantBytes += qw.StreamOffset >= 0 ? qw.StreamByteSize : qw.Bytes.Length;
                 _wlQuantMs += System.Diagnostics.Stopwatch.GetElapsedTime(_wlT0).TotalMilliseconds;
                 gpuQuantizedWeights[name] = qView;
-                quantizedTypes[name] = qw.Type;
+                quantizedTypes[name] = inRows.ContainsKey(name) ? Kernels.InterleavedRows.Kept(qw.Type) : qw.Type;
                 gpuWeights[name] = Tensor.ShapeOnly(shape, name); // floats never exist (a Q6_K embed would be ~4 GB F32)
             }
             else if (lowPWeightsTyped.TryGetValue(name, out var lp))
@@ -2915,7 +2938,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         }
         if (TraceWeightLoad)
         {
-            double MB(long b) => b / 1048576.0;
+            double MB(long b) => b / 1048576.0; accelerator.TryGetFreeMemory(out freeUploaded);
+            Console.WriteLine($"[GGUF-WL] device memory   : {MB(freeBefore):F0} MB free before the weights, {MB(freeUploaded):F0} behind them: {MB(freeBefore - freeUploaded):F0} MB for {MB(_wlQuantBytes + _wlLowPBytes + _wlHostBytes + _wlTransposeBytes):F0} MB of weights");
             Console.WriteLine($"[GGUF-WL] quantized-stream: {_wlQuantN,4} tensors {MB(_wlQuantBytes),9:F1} MB "
                 + $"{_wlQuantMs,8:F0} ms  (zero-copy, {_wlDedup} tied aliases reused)");
             Console.WriteLine($"[GGUF-WL] lowp-stream     : {_wlLowPN,4} tensors {MB(_wlLowPBytes),9:F1} MB "
@@ -2968,6 +2992,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         }
         var executor = new GraphExecutor(accelerator, compiled, gpuWeights, constantFloatValues,
             quantizedWeights: gpuQuantizedWeights.Count > 0 ? gpuQuantizedWeights : null);
+        if (TraceWeightLoad && experts != null && accelerator.TryGetFreeMemory(out long freeNow)) Console.WriteLine($"[GGUF-WL] before the pool  : {freeNow >> 20} MB free, {experts.Reserve >> 20} MB of it stay free ({besides >> 20} for the draft block)");
         if (experts != null) { experts.OpenFor(expertCacheBytes); registry.Experts = experts; }   // last: the pool takes what the rest of the model left
         onProgress?.Invoke("ready", 100);
 
@@ -4136,7 +4161,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     {
         IsDisposed = true;
         _convStateCache?.Dispose(); _convStateCache = null;   // session-owned conv-state buffers (LFM2 decode)
-        _recurrentState?.Dispose(); _recurrentState = null; ForgetStates();
+        _recurrentState?.Dispose(); _recurrentState = null; ForgetStates(); FreeMarks();
         _mtp?.Dispose(); _mtp = null; FreeVariables();
         _executor.Dispose();
         // Dispose per-shape recompiled executors (each owns its own intermediate buffer pool).

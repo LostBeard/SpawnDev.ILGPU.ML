@@ -21,14 +21,14 @@ The number is how many of the 100 most downloaded repositories have the kind.
 
 | Kind | Of 100 | State |
 |---|---|---|
-| qwen35 (Qwen3.5, Qwen3.8 27B, 9B) | 28 | 0.8B checked, with pictures. Larger ones not tried: the 9B at Q4_K_M on a 12 GB card is the next to check. |
+| qwen35 (Qwen3.5, Qwen3.8 27B, 9B) | 28 | 0.8B and 9B (12-28) checked, with pictures. 27B not tried. |
 | qwen4exp (Qwen4 35B-A3B) | 20 | checked, on master, not in 5.8.85 |
 | gemma4 | 7 | 12B, E2B and E4B checked (E2B and E4B on master, not in 5.8.85). In 5.8.85 3 to 6 % of the tokens of documents and code are wrong (the list of merges was ignored), fixed on master. The experts of the 26B-A4B are built (small model like llama.cpp's), the real 26B-A4B and the 31B not tried. |
 | qwen35moe (Qwen3.6 35B-A3B) | 6 | checked: the first 8 blocks of Qwen3.5 35B-A3B, 96 of 96 steps. The whole model has not run yet. |
 | dory2 (Dory 2.0 4B, looped) | new since the count | checked (12-27): the 4B at Q4_K_M, 1, 2 and 4 passes, 525 of 527 top tokens like llama.cpp's, all 482 with a lead of 0.5 or more. |
 | muse-glimmer | 3 | built, small model like llama.cpp's; no real file yet. |
-| inkling2_loop (Inkling-2-Mini), inkling2 | 2 | built, three small models like llama.cpp's; no real file yet. Attention goes over a buffer of scores in several passes and a prompt's experts through the host: their speed is not measured. |
-| qwen3vl | 2 | text part checked: Qwen3-VL 2B; with experts a small model like llama.cpp's. Its vision tower as a GGUF file is not built (it hands pictures to the first blocks as well). |
+| inkling2_loop (Inkling-2-Mini), inkling2 | 2 | inkling2_loop checked (12-28): the real Inkling-2-Mini UD-Q2_K_XL on CUDA, 317 of 320 tokens like llama.cpp b13714's, all 299 with a lead of 0.5 or more; with pictures 5 answers equal or parting at leads of 0.12 or less. 55 ms a token on the RTX 4070 (97 before the attention over the depth got its own kernel); 1,500 tokens are read in 11 s: slow, to find out why. inkling2 itself: small models only. |
+| qwen3vl | 2 | text part checked: Qwen3-VL 2B; with experts a small model like llama.cpp's. Its vision tower: checked with Qwen3-VL 4B (12-28). |
 | qwen3 | 2 or 3 | checked, on the batch decoder |
 | qwen2, llama | - | checked, on the batch decoder |
 | qwen3moe | 1 | checked: the first 8 blocks of Qwen3 30B-A3B, 96 of 96 steps. The whole model has not run yet. |
@@ -39,7 +39,7 @@ The number is how many of the 100 most downloaded repositories have the kind.
 | spark2_5 (Spark-X2.5, X2.6) | 3 | built (a gate for each head, windows with a rotary width of their own, exact GELU). Checked: Spark-X2.6 4B. |
 | lfm3 (LFM3-1.7B) | - | built (LFM2's convolutions, a gate for each head, norms behind both parts, windows with a rotary base of their own). Checked: LFM3-1.7B. Its decision models (`attention.causal` false) are refused. |
 | minicpm5_moe (MiniCPM5-15B-A2.5B) | - | checked: its first 10 blocks, 76 of 77 steps (at the other one the two likeliest tokens lie 0.03 apart). |
-| qwen2vl (Qwen2-VL, Qwen2.5-VL, UI-TARS) | - | text part checked: Qwen2.5-VL 3B. Its vision tower is not built. |
+| qwen2vl (Qwen2-VL, Qwen2.5-VL, UI-TARS) | - | checked: Qwen2.5-VL 3B, with pictures (12-28). |
 | k2-horizon | 1 | built (norms over groups of values, a softplus gate on the attention, norms with weights for each head, experts with a sigmoid). Checked: K2-Horizon 4B, without experts. Not built: MoVA, the values of its 36B model, which come from 4 of 64 routed matrices. |
 | bert, nomic-bert, nomic-bert-moe, gemma-embedding, gemma-embedding2 (vectors and rerankers, `GgufEmbedder`) | - | checked against the originals in PyTorch: bge-small, mxbai-large, bge-m3, MiniLM, bge-reranker-v2-m3, Nomic Embed 1.5 and 2, EmbeddingGemma 1 and 2; Qwen3-Embedding and Qwen3-Reranker too. Files leave parts out: a bias behind the experts of Nomic 2, the dense layers of some EmbeddingGemma files. |
 | eurobert | - | built, a small model like llama.cpp's; no real file yet. |
@@ -110,5 +110,5 @@ with a real file, 34 of one that was compared through small models, 107 do not r
 ## Order
 
 1. On a card with 12 GB: qwen35 9B, gemma3 4B, ministral-3 (mistral3), then qwen35moe and gemma4 26B-A4B, against llama.cpp.
-2. MoVA of k2-horizon (`attn_v_gate`, `attn_v_exps`); the real Inkling-2-Mini (UD-Q2_K_XL, 8.5 GB).
+2. MoVA of k2-horizon (`attn_v_gate`, `attn_v_exps`); the speed of Inkling-2-Mini.
 3. The other kinds that are not known: for each a look at its description and at llama.cpp (MIT) first, then a small file built for the test, then the real one.

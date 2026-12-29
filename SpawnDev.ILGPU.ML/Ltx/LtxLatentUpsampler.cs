@@ -178,5 +178,6 @@ public sealed class LtxLatentUpsampler : IDisposable
         _temps.Dispose();
         foreach (var t in _tables.Values) t.Dispose();
         _tables.Clear();
+        _sk.Dispose(); _sd.Dispose();
     }
 }

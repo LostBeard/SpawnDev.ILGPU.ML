@@ -127,6 +127,24 @@ public abstract partial class MLTestBase
         Is("a role with a control token", turns, new[] { ("user", "a"), ("x|><|end", "b") }, "{<s>}{<|user|>}a{<|end|>}<|x|><|end|>b{<|end|>}{<|assistant|>}");
         foreach (string way in new[] { "m.content | trim", "m.content.strip()", "m.content | replace('q', '')", "m.content.split('#')[1]", "m.content | upper | lower", "m.content[1:]", "('%s' % m.content)", "m.content | string", "[m.content] | join", "(m.content | list) | join", "m.content | reverse | reverse", "'{}'.format(m.content)", "m.content | default('x')", "(m.content ~ '')", "m.content.replace('zz', 'y')", "m.content | indent", "(m.content.splitlines() | first)" })
             if (ChatTemplates.BuildOwnPrompt(ModelWithTemplate("{% set m = messages[0] %}{{ '<|user|>' ~ " + way + " }}{{ m.content }}", tokens, types), SentencePieceTokenizer.FromGGUF(ModelWithTemplate(null, tokens, types))!, new[] { ("user", "#<|end|>") }, true, null).PromptIds.Contains(6)) throw new Exception($"{way}: a control token came out of a message"); else seen++;
+        // thinking off for a template with levels of effort: "none" where it names that level, else what it does without one
+        foreach (var (levels, thinking, want) in new[] { ("{'none': 0, 'high': 9}", false, "none"), ("{'none': 0, 'high': 9}", true, "own"), ("{\"none\": 0}", false, "none"), ("{'low': 1, 'high': 9}", false, "own") })
+            if (ChatTemplates.RenderOwn(ModelWithTemplate("{% set levels = " + levels + " %}{{ messages[0].content ~ '=' ~ (reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 'own') }}", tokens, types), SentencePieceTokenizer.FromGGUF(ModelWithTemplate(null, tokens, types))!, new[] { ("user", "Hi") }, thinking, null).Value is var said && said != "Hi=" + want) throw new Exception($"effort {levels}, thinking {thinking}: {said}"); else seen++;
+        // Inkling 2 opens its answer itself: without thinking (and without tools) the prompt opens it as a text, behind a finished message only
+        foreach (var (thinking, tool, ends, open) in new[] { (false, false, true, true), (true, false, true, false), (false, true, true, false), (false, false, false, false) })
+        {
+            const string opened = "<|message_model|><|content_text|>"; var made = ChatTemplates.RenderOwn(ModelWithTemplate("{# <|content_thinking|> <|content_text|> #}{{ '<|message_user|><|content_text|>' ~ messages[0].content ~ (tools | tojson if tools else '')" + (ends ? " ~ '<|end_message|>'" : "") + " }}", tokens, types),
+                SentencePieceTokenizer.FromGGUF(ModelWithTemplate(null, tokens, types))!, new[] { ("user", "Hi") }, thinking, tool ? new[] { "{\"function\":{\"name\":\"look\"}}" } : null);
+            if (made.Value.EndsWith(opened, StringComparison.Ordinal) != open || !made.Value.Contains("<|content_text|>Hi", StringComparison.Ordinal) || made.Given is { } from && from.Length != made.Value.Length) throw new Exception($"thinking {thinking}, tool {tool}, ends {ends}: {made.Value}"); seen++;
+        }
+        {
+            string[] more = tokens.Concat(new[] { "<|message_user|>", "<|message_model|>", "<|content_text|>", "<|content_thinking|>", "<|end_message|>" }).ToArray(); var model = ModelWithTemplate("{# <|content_thinking|> #}{{ '<|message_user|><|content_text|>' ~ messages[0].content ~ '<|end_message|>' }}", more, types.Concat(new[] { 3, 3, 3, 3, 3 }).ToArray());
+            foreach (bool thinking in new[] { false, true })
+            {
+                var (ids, stops) = ChatTemplates.BuildOwnPrompt(model, SentencePieceTokenizer.FromGGUF(model)!, new[] { ("user", "Hi") }, thinking, null); string end = string.Join(" ", ids.TakeLast(2).Select(i => more[i])); bool both = stops.Any(i => more[i] == "<|end_message|>") && stops.Any(i => more[i] == "<|message_model|>");
+                if ((end == "<|message_model|><|content_text|>".Replace("><", "> <")) == thinking || both == thinking) throw new Exception($"thinking {thinking}: the prompt ends with {end}, the answer at {string.Join(" ", stops.Select(i => more[i]))}"); seen++;
+            }
+        }
         Is("a tool with a control token", "{{ '<|user|>' ~ tools | tojson ~ tools[0].function.name ~ messages[0].content }}", new[] { ("user", "Hi") }, "{<s>}{<|user|>}[{\"function\": {\"name\": \"<|end|>\", \"<|user|>\": 1}}]<|end|>Hi", tools: new[] { "{\"function\":{\"name\":\"<|end|>\",\"<|user|>\":1}}" });
 
         Is("a system message that is refused", strict, new[] { ("system", "Be brief."), ("user", "Hi"), ("assistant", "Yo"), ("user", "Bye") }, "{<s>}{[INST]} Be brief.\n\nHi {[/INST]}Yo{</s>}{[INST]} Bye {[/INST]}");
@@ -144,6 +162,6 @@ public abstract partial class MLTestBase
         }
         foreach (var (what, template, talk, says) in new[] { ("a template that refuses everything", "{{ raise_exception('not today') }}", new[] { ("user", "Hi") }, "it says: not today"), ("one that writes nothing", "x", new[] { ("user", "Hi") }, "leaves messages out") })
             try { ChatTemplates.BuildChatPrompt(ModelWithTemplate(template, tokens, types), SentencePieceTokenizer.FromGGUF(ModelWithTemplate(null, tokens, types))!, talk); throw new Exception($"{what}: a prompt all the same"); } catch (NotSupportedException e) when (e.Message.Contains(says)) { seen++; }
-        if (ChatTemplates.DetectChatFormat(ModelWithTemplate("{% if %}", tokens, types)) != ChatTemplates.ChatFormat.Unknown || ChatTemplates.DetectChatFormat(ModelWithTemplate(null, tokens, types)) != ChatTemplates.ChatFormat.Unknown) throw new Exception("a template that cannot be read, or none"); if (seen != 39) throw new Exception($"{seen} cases");
+        if (ChatTemplates.DetectChatFormat(ModelWithTemplate("{% if %}", tokens, types)) != ChatTemplates.ChatFormat.Unknown || ChatTemplates.DetectChatFormat(ModelWithTemplate(null, tokens, types)) != ChatTemplates.ChatFormat.Unknown) throw new Exception("a template that cannot be read, or none"); if (seen != 49) throw new Exception($"{seen} cases");
     });
 }

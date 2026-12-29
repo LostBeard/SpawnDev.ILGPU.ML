@@ -46,9 +46,10 @@ public static class GgufModelSource
     /// </summary>
     /// <exception cref="NotSupportedException">The model is not built here: <see cref="GetSupportAsync"/> says so without an exception.</exception>
     /// <param name="passes">For a looped model (Dory 2.0): the number of passes it will be loaded with. Fewer need less memory. Null = as the file says.</param>
-    public static async Task<ModelNeeds> GetNeedsAsync(this HubModelSource source, string repoId, string filePath, int contextTokens = 4096, CancellationToken cancellationToken = default, int? passes = null)
+    /// <param name="drafts">Count the model's draft block too, if it has one: it is loaded by default on CUDA.</param>
+    public static async Task<ModelNeeds> GetNeedsAsync(this HubModelSource source, string repoId, string filePath, int contextTokens = 4096, CancellationToken cancellationToken = default, int? passes = null, bool drafts = false)
     {
-        var (model, bytes) = await source.GetHeaderAsync(repoId, filePath, cancellationToken).ConfigureAwait(false); model.ChoosePasses(passes); return ModelNeeds.Of(model, bytes, contextTokens);
+        var (model, bytes) = await source.GetHeaderAsync(repoId, filePath, cancellationToken).ConfigureAwait(false); model.ChoosePasses(passes); return ModelNeeds.Of(model, bytes, contextTokens, drafts: drafts);
     }
 
     /// <summary>Whether a model runs here at all, and with which engine, before it is downloaded: from its header, like <see cref="GetNeedsAsync"/>.</summary>

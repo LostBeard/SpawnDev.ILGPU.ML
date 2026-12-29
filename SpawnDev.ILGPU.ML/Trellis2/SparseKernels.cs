@@ -17,7 +17,7 @@ using UV = ArrayView1D<uint, Stride1D.Dense>;
 /// order = the order of creation (parent-major, child slot ascending); the kernel index of a 3x3x3 convolution is
 /// a0*9 + a1*3 + a2 for the offset (a0-1, a1-1, a2-1) on the coordinate axes (x, y, z), weight layout [Co][27][Ci].
 /// </summary>
-public sealed class SparseKernels
+public sealed class SparseKernels : IDisposable
 {
     /// <summary>The ints between two rows of a neighbour table (nbr[m * NbrStride + tap]), whatever the tap count: the gather kernels read that layout.</summary>
     public const int NbrStride = 27;
@@ -26,6 +26,16 @@ public sealed class SparseKernels
     private MemoryBuffer1D<int, Stride1D.Dense>? _noNbr;
     private MemoryBuffer1D<float, Stride1D.Dense>? _noRes;
     public SparseKernels(Accelerator accelerator) => _acc = accelerator;
+
+    /// <summary>Frees the small buffers these kernels made for themselves: stand-ins for missing operands and padded copies of biases. A kernel that runs afterwards makes its own again.</summary>
+    public void Dispose()
+    {
+        _noNbr?.Dispose(); _noRes?.Dispose(); _tiledDummyU?.Dispose(); _tiledDummyU2?.Dispose(); _tiledDummyF?.Dispose(); _tiledDummyI?.Dispose(); _noBiasBf16?.Dispose(); _normDummyG?.Dispose(); _normDummyB?.Dispose();
+        _noNbr = _tiledDummyI = null; _noRes = _tiledDummyF = null; _tiledDummyU = _tiledDummyU2 = null; _noBiasBf16 = null; _normDummyG = _normDummyB = null;
+        foreach (var b in _paddedBias.Values) b.Dispose();
+        foreach (var b in _paddedBf16Bias.Values) b.Dispose();
+        _paddedBias.Clear(); _paddedBf16Bias.Clear();
+    }
 
     // the tensor-core kernels (MmaGemm: sm_80 PTX), only where the device has it (an sm_75 card fails to load them: Kernels/CudaCaps)
     private bool Cuda => SpawnDev.ILGPU.ML.Kernels.CudaCaps.TensorCores(_acc) && DiTKernels.EnableTensorCores;

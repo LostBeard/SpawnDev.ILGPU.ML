@@ -19,7 +19,8 @@ public sealed class InklingKernels(Accelerator accelerator) : IDisposable
 
     private Action<Index1D, V, V, V, V, V, int, int, int, int, int, float>? _taps;
     private Action<Index1D, V, V, int, int, int, int>? _ring;
-    private Action<Index1D, V, V, V, V, int, int, int, int, float>? _scores;
+    private Action<Index1D, V, V, V, V, int, int, int, int>? _sums;
+    private Action<Index1D, V, V, int, int, float>? _scores;
     private Action<Index1D, V, V, V, V, int, int, int, int, int>? _mixed;
     private Action<Index1D, V, V, V, int, int, int, float, int, float, float>? _clip;
     private MemoryBuffer1D<float, Stride1D.Dense>? _none, _nothing;
@@ -67,13 +68,15 @@ public sealed class InklingKernels(Accelerator accelerator) : IDisposable
 
     /// <summary>
     /// Attention over the depth: outputs[q][t] = the sum of the states of token t, each brought to a length of one per value, with the weights softmax(state . query q / sqrt(width)). The states are the <paramref name="count"/> rows of
-    /// <paramref name="states"/> [count, tokens, width] (null when there are none) and <paramref name="current"/> [tokens, width]; <paramref name="query"/> is [outputs, width]. <paramref name="scratch"/>: <see cref="MixScratch"/> values.
+    /// <paramref name="states"/> [count, tokens, width] (null when there are none) and <paramref name="current"/> [tokens, width]; <paramref name="query"/> is [outputs, width]. <paramref name="scratch"/>: <see cref="MixScratch"/> values, <paramref name="parts"/>: <see cref="MixPartValues"/>, in a buffer of their own.
     /// </summary>
-    public void DepthMix(V? states, V current, V query, IReadOnlyList<V> outputs, V scratch, int count, int tokens, int width, float epsilon = 1e-6f)
+    public void DepthMix(V? states, V current, V query, IReadOnlyList<V> outputs, V scratch, V parts, int count, int tokens, int width, float epsilon = 1e-6f)
     {
         int queries = outputs.Count; var all = states ?? None;
-        (_scores ??= accelerator.LoadAutoGroupedStreamKernel<Index1D, V, V, V, V, int, int, int, int, float>(MixScoresImpl))
-            (MixScratch(count, tokens, queries), all, current, query, scratch, width, count, tokens, queries, epsilon);
+        (_sums ??= accelerator.LoadAutoGroupedStreamKernel<Index1D, V, V, V, V, int, int, int, int>(MixPartsImpl))
+            (MixPartValues(count, tokens, queries), all, current, query, parts, width, count, tokens, queries);
+        (_scores ??= accelerator.LoadAutoGroupedStreamKernel<Index1D, V, V, int, int, float>(MixScoresImpl))
+            (MixScratch(count, tokens, queries), parts, scratch, width, queries, epsilon);
         _mixed ??= accelerator.LoadAutoGroupedStreamKernel<Index1D, V, V, V, V, int, int, int, int, int>(MixedImpl);
         for (int q = 0; q < queries; q++) _mixed(tokens * width, all, current, scratch, outputs[q], width, count, tokens, queries, q);
     }
@@ -81,16 +84,28 @@ public sealed class InklingKernels(Accelerator accelerator) : IDisposable
     /// <summary>Values <see cref="DepthMix"/> needs between its passes.</summary>
     public static int MixScratch(int count, int tokens, int queries) => tokens * (count + 1) * (queries + 1);
 
-    // [token, state, query]: the score; behind the queries: what brings the state to a length of one per value
-    private static void MixScoresImpl(Index1D i, V states, V current, V query, V scratch, int width, int count, int tokens, int queries, float epsilon)
+    /// <summary>Values of <see cref="DepthMix"/>'s partial sums. A row of the model's width in one thread is a chain of thousands of reads that a GPU waits for: 0.4 ms for one token on an RTX 4070, with nearly nothing to do.</summary>
+    public static int MixPartValues(int count, int tokens, int queries) => checked(MixScratch(count, tokens, queries) * MixParts);
+    private const int MixParts = 64;
+
+    // [token, state, query, part]: a part of the row times the query; behind the queries, of the row's square
+    private static void MixPartsImpl(Index1D i, V states, V current, V query, V parts, int width, int count, int tokens, int queries)
     {
-        int q = i % (queries + 1), state = i / (queries + 1) % (count + 1), t = i / (queries + 1) / (count + 1); float dot = 0f, square = 0f;
-        int at = state < count ? (state * tokens + t) * width : t * width, from0 = q < queries ? q * width : 0;
-        for (int d = 0; d < width; d++)
+        int part = i % MixParts, of = i / MixParts, q = of % (queries + 1), state = of / (queries + 1) % (count + 1), t = of / (queries + 1) / (count + 1);
+        int length = (width + MixParts - 1) / MixParts, from = part * length, to = IntrinsicMath.Min(width, from + length), at = state < count ? (state * tokens + t) * width : t * width; float sum = 0f;
+        for (int d = from; d < to; d++)
         {
             float x = state < count ? states[at + d] : current[at + d];
-            square += x * x; dot += x * query[from0 + d];
+            sum += x * (q < queries ? query[q * width + d] : x);
         }
+        parts[i] = sum;
+    }
+
+    // [token, state, query]: the score; behind the queries: what brings the state to a length of one per value
+    private static void MixScoresImpl(Index1D i, V parts, V scratch, int width, int queries, float epsilon)
+    {
+        int q = i % (queries + 1), own = i * MixParts, norm = (i - q + queries) * MixParts; float dot = 0f, square = 0f;
+        for (int p = 0; p < MixParts; p++) { dot += parts[own + p]; square += parts[norm + p]; }
         float one = 1f / MathF.Sqrt(square / width + epsilon);
         scratch[i] = q < queries ? dot * one / MathF.Sqrt(width) : one;
     }

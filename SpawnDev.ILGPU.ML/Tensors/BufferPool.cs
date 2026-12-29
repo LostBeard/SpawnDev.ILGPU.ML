@@ -1767,6 +1767,15 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
     public async Task<MemoryBuffer1D<byte, Stride1D.Dense>> AllocateQuantizedBytesFromStreamAsync(
         Stream stream, long byteOffset, int byteLength, CancellationToken ct = default)
     {
+        CheckRange(stream, byteOffset, byteLength);
+        var buffer = _accelerator.Allocate1D<byte>((byteLength + 3) & ~3);
+        try { await FillQuantizedBytesFromStreamAsync(buffer.View, stream, byteOffset, byteLength, ct).ConfigureAwait(false); }
+        catch { buffer.Dispose(); throw; }      // nobody else knows it yet
+        return buffer;
+    }
+
+    private static void CheckRange(Stream stream, long byteOffset, int byteLength)
+    {
         // Guard the range BEFORE allocating/copying: a bad byteOffset/byteLength (e.g. an upstream quant
         // byte-size miscalc producing a negative or over-large length) otherwise hits an uncatchable ILGPU
         // "Index/Extent out of bounds" FailFast inside CopyFromStreamRawAsync. Surface it as a clear,
@@ -1775,10 +1784,13 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
         if (byteLength < 0 || byteOffset < 0 || (streamLen >= 0 && byteOffset + (long)byteLength > streamLen))
             throw new InvalidDataException(
                 $"Quantized tensor byte range out of bounds: byteOffset={byteOffset}, byteLength={byteLength}, streamLength={streamLen}.");
+    }
 
-        int padded = (byteLength + 3) & ~3;
-        var buffer = _accelerator.Allocate1D<byte>(padded);
-        if (byteLength == 0) return buffer;
+    /// <summary>The same into memory that is there already.</summary>
+    internal async Task FillQuantizedBytesFromStreamAsync(ArrayView1D<byte, Stride1D.Dense> to, Stream stream, long byteOffset, int byteLength, CancellationToken ct = default)
+    {
+        CheckRange(stream, byteOffset, byteLength);
+        if (byteLength == 0) return;
 
         stream.Seek(byteOffset, SeekOrigin.Begin);
         // 16 MiB, matching ILGPU's MemoryBuffer.DefaultStreamChunkSizeInBytes that every other
@@ -1797,9 +1809,7 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
         // heap (the whole point on a 7 GB model). 4-aligned weights (the bulk; K-quant block sizes are mostly
         // even) take that path; an odd-length tail gracefully falls back to the managed read. Desktop always
         // takes the managed path. Replaces the old hand-rolled ReadExactAsync + CopyFromCPU marshal loop.
-        try { await buffer.View.SubView(0, byteLength).CopyFromStreamAsync(stream, CHUNK, ct).ConfigureAwait(false); }
-        catch { buffer.Dispose(); throw; }      // nobody else knows it yet
-        return buffer;
+        await to.SubView(0, byteLength).CopyFromStreamAsync(stream, CHUNK, ct).ConfigureAwait(false);
     }
 
     /// <summary>Read exactly <paramref name="count"/> bytes into the start of <paramref name="buf"/>, or throw.</summary>

@@ -18,6 +18,13 @@ public class VelocityTests : MLTestBase
         var context = MLContext.CreateContext();
         var device = context.Devices.FirstOrDefault(d => d.AcceleratorType == AcceleratorType.Velocity)
             ?? throw new UnsupportedTestException("No Velocity device (32-bit process?)");
-        return Task.FromResult((context, device.CreateAccelerator(context)));
+        var accelerator = device.CreateAccelerator(context);
+        // VEL_TRIALS=0: no launches as .NET code to find out which way is faster; VEL_HOST=0: none at all, small ones neither
+        if (accelerator is global::ILGPU.Runtime.Velocity.VelocityAccelerator v)
+        {
+            if (Environment.GetEnvironmentVariable("VEL_TRIALS") == "0") v.AdaptiveHostLaunches = false;
+            if (Environment.GetEnvironmentVariable("VEL_HOST") == "0") { v.AdaptiveHostLaunches = false; v.HostLaunchMaxThreads = 0; }
+        }
+        return Task.FromResult((context, accelerator));
     }
 }

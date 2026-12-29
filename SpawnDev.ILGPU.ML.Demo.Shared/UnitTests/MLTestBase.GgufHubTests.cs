@@ -2,6 +2,7 @@ using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.ILGPU.ML.GGUF;
 using SpawnDev.ILGPU.ML.Hub;
+using SpawnDev.ILGPU.ML.Pipelines;
 using SpawnDev.ILGPU.ML.Preprocessing;
 using SpawnDev.ILGPU.ML.Tensors;
 using SpawnDev.UnitTesting;
@@ -105,6 +106,94 @@ public abstract partial class MLTestBase
     });
 
     private sealed class StopAt(CancellationTokenSource stop, long bytes) : IProgress<ModelDownloadProgress> { public void Report(ModelDownloadProgress p) { if (p.BytesReceived >= bytes) stop.Cancel(); } }
+
+    /// <summary>What a model with a draft block needs when drafts are on: the block's experts, its other weights and its own K/V store come on top.</summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task ModelNeeds_WithDrafts_MatchTheLoadedModel() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator); using var _simt = PinSimtGemm(); var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); var bytes = await http.GetByteArrayAsync("test-models/qwen4exp-tiny-mtp.gguf");
+        ModelNeeds Of(int tokens, bool drafts) => ModelNeeds.Of(GGUFParser.Parse(bytes), bytes.Length, tokens, drafts: drafts); var (without, with) = (Of(128, false), Of(128, true));
+        using var session = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, new MemoryStream(bytes), expertCacheBytes: 1 << 28, withMtp: true); var pool = session.Experts!;
+        using var plain = await InferenceSession.CreateFromGGUFStreamAsync(accelerator, new MemoryStream(bytes), expertCacheBytes: 1 << 28); if (pool.Blocks != plain.Experts!.Blocks + 1) throw new Exception($"{pool.Blocks} blocks of experts with drafts, {plain.Experts!.Blocks} without");
+        // blk.1's experts are fp32 in this file: they count as weights, and the pool has the others (a slot is rounded up)
+        long all = (long)pool.SlotBytes * pool.Slots, small = (long)plain.Experts!.SlotBytes * plain.Experts!.Slots; if (with.ExpertBytes > all || with.ExpertBytes < all * 0.9 || without.ExpertBytes > small || without.ExpertBytes < small * 0.9) throw new Exception($"experts of {with.ExpertBytes} bytes with drafts, the pool has {all}; {without.ExpertBytes} without, the pool has {small}");
+        // what comes on top is the block's tensors, as the file has them
+        var file = GGUFParser.Parse(bytes); string block = $"blk.{file.GetMetadataInt("qwen4exp.block_count") - 1}."; long Sum(string part) => file.Tensors.Where(t => t.Name.StartsWith(block) && t.Name.Contains(part)).Sum(t => GGMLTypes.TypeSize(t.Type, file.GetTensorElementCount(t)));
+        if (with.ExpertBytes - without.ExpertBytes != Sum("_exps.") || with.ExpertBytes == without.ExpertBytes) throw new Exception($"experts of {with.ExpertBytes} bytes with drafts and {without.ExpertBytes} without, the block has {Sum("_exps.")}");
+        if (with.WeightBytes - without.WeightBytes != Sum("")) throw new Exception($"weights of {with.WeightBytes} bytes with drafts and {without.WeightBytes} without, the block has {Sum("")}");
+        // a longer context takes the block's keys and values too
+        var (heads, dims) = GGUFGraphBuilder.GetMtpKvGeometry(GGUFParser.Parse(bytes)); long own = 2L * heads[^1] * dims[^1] * 2 * 4096, more = (Of(8192, true).WorkBytes - Of(4096, true).WorkBytes) - (Of(8192, false).WorkBytes - Of(4096, false).WorkBytes);
+        if (more != own) throw new Exception($"4,096 more tokens take {more} bytes more with drafts, their keys and values are {own}");
+        var none = GGUFParser.Parse(await http.GetByteArrayAsync("test-models/qwen4exp-tiny.gguf")); if (ModelNeeds.Of(none, 1L << 30, drafts: true) != ModelNeeds.Of(none, 1L << 30)) throw new Exception("drafts of a model that has none");
+    });
+
+    /// <summary>drafts: null leaves Qwen4's draft block out when the pool would hold too few experts for drafts to pay, and only then; drafts: true loads it anyway. The pool worked out before the load is the one the loader opens.</summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task Drafts_OnAutomatic_AreLeftOutWithASmallPool() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator); var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); var bytes = await http.GetByteArrayAsync("test-models/qwen4exp-tiny-mtp.gguf");
+        if (GgufGenerator.DraftsPay(68L << 20, 20928L << 20) || GgufGenerator.DraftsPay(1995L << 20, 20928L << 20) || !GgufGenerator.DraftsPay(3170L << 20, 20928L << 20) || !GgufGenerator.DraftsPay(5501L << 20, 20928L << 20)) throw new Exception("the measured pools fall on the wrong side");
+        var needs = ModelNeeds.Of(GGUFParser.Parse(bytes), bytes.Length, 128, drafts: true); long experts = needs.ExpertBytes;
+        if (GgufGenerator.PoolWithDrafts(accelerator, needs, 0) != (experts, experts) || GgufGenerator.PoolWithDrafts(accelerator, needs, experts / 10) != (experts / 10, experts)) throw new Exception("the pool of a given size");
+        if (accelerator.TryGetFreeMemory(out _))
+        {
+            // a model of the same experts that is larger than the device by all but a tenth of them
+            accelerator.TryGetFreeMemory(out long free); var tight = needs with { WeightBytes = free - Math.Min(accelerator.MemorySize / 16, 1L << 30) - needs.WorkBytes + experts - experts / 10 };
+            var (pool, _) = GgufGenerator.PoolWithDrafts(accelerator, tight, null); if (Math.Abs(pool - experts / 10) > 64L << 20) throw new Exception($"a pool of {pool} bytes, {experts / 10} are left");
+        }
+        async Task<(bool Has, bool LeftOut)> Load(bool? drafts, long cache)
+        {
+            using var g = await GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), maxSeqLen: 128, expertCacheBytes: cache, drafts: drafts, engine: GgufEngine.Generator); return (g.Session.HasMtp, g.DraftsLeftOut);
+        }
+        bool automatic = accelerator.AcceleratorType == AcceleratorType.Cuda; long small = experts / 8;
+        if (await Load(null, 1 << 28) is var a && a != (automatic, false)) throw new Exception($"automatic, room for all experts: {a}");
+        if (await Load(null, small) is var b && b != (false, automatic)) throw new Exception($"automatic, room for an eighth of the experts: {b}");
+        if (await Load(true, small) is var c && c != (true, false)) throw new Exception($"asked for, room for an eighth of the experts: {c}");
+        if (await Load(false, 1 << 28) is var d && d != (false, false)) throw new Exception($"refused: {d}");
+    });
+
+    /// <summary>
+    /// What an application calls for the popular experts: they come, a stop leaves a generator that answers as before, a pool for less than a third of the experts is left alone, and a model without a pool or a list gives 0.
+    /// </summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task GgufGenerator_BringsPopularExperts() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator); var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); var bytes = await http.GetByteArrayAsync("test-models/qwen4exp-tiny-mtp.gguf"); long experts = ModelNeeds.Of(GGUFParser.Parse(bytes), bytes.Length).ExpertBytes;
+        Task<GgufGenerator> Load(long cache) => GgufGenerator.CreateAsync(accelerator, new MemoryStream(bytes), maxSeqLen: 128, expertCacheBytes: cache, drafts: false, engine: GgufEngine.Generator); var prompt = Enumerable.Range(0, 12).Select(i => 9 + 31 * i % 480).ToArray();
+        async Task<string> Answer(GgufGenerator g) => string.Join(" ", (await g.GenerateAsync(prompt, new GenerationConfig { MaxNewTokens = 6 })).GeneratedTokenIds);
+        string want; using (var whole = await Load(0)) { want = await Answer(whole); if (await whole.BringPopularExpertsAsync() is var n && n != 0) throw new Exception($"without a pool: {n}"); }
+        using (var small = await Load(experts / 4)) { var s = small.Session.Experts!; s.Popularity = Enumerable.Repeat((byte)9, s.Blocks * s.Experts).ToArray(); if (await small.BringPopularExpertsAsync() is var n && n == 0) throw new Exception("a small pool got none"); if (await Answer(small) is var few && few != want) throw new Exception($"a small pool behind the popular experts {few}, without a pool {want}"); }
+        using var gen = await Load(experts * 3 / 4); var store = gen.Session.Experts ?? throw new Exception("no pool: this tests nothing"); if (await gen.BringPopularExpertsAsync() is var none && none != 0) throw new Exception($"without a list: {none}");
+        if (await Answer(gen) is var before && before != want) throw new Exception($"with a pool {before}, without {want}");
+        // the last experts of each block are the popular ones
+        var types = GGUFParser.Parse(bytes).Tensors.ToDictionary(t => t.Name, t => t.Type);
+        store.Popularity = Enumerable.Range(0, store.Blocks * store.Experts).Select(k => (byte)(255 - store.Experts + 1 + k % store.Experts)).ToArray(); using (var stop = new CancellationTokenSource()) { stop.Cancel(); if (await gen.BringPopularExpertsAsync(stop.Token) is var n && n != 0) throw new Exception($"stopped before it began: {n}"); }
+        if (await Answer(gen) is var stopped && stopped != want) throw new Exception($"behind a stop {stopped}, before {want}");
+        if (gen.ExpertMissesByBlock() is not { } by || by.Length != store.Blocks || by.Sum() != gen.ExpertMisses) throw new Exception($"missing by block: {string.Join(" ", gen.ExpertMissesByBlock() ?? Array.Empty<long>())}, in all {gen.ExpertMisses}");
+        store.NextToken(400);        // what the answers used has faded: only the list counts
+        int came = await gen.BringPopularExpertsAsync(), last = Enumerable.Range(0, store.Blocks).Count(b => store.IsOnDevice(b, store.Experts - 1)), pooled = Enumerable.Range(0, store.Blocks).Count(b => Kernels.ExpertStore.CanHold(types[$"blk.{b}.ffn_gate_exps.weight"]));
+        if (pooled < 2 || last != pooled) throw new Exception($"{came} came, the most popular expert of {last} of {pooled} blocks is there");      // a block with experts in fp32 has them all on the device, outside of the pool
+        if (await gen.BringPopularExpertsAsync() is var again && again != 0) throw new Exception($"asked again: {again}"); if (await Answer(gen) is var after && after != want) throw new Exception($"behind the popular experts {after}, before {want}");
+        Console.WriteLine($"[popular experts] {accelerator.AcceleratorType}: {came} came into {store.Slots} slots of {store.Blocks} x {store.Experts}");
+    });
+
+    /// <summary>The warm-up reads the system text first and brings the popular experts behind it, whatever the pool's size, with a system text or without, and not when they are not wanted. The conversation behind it goes on from the text.</summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task WarmUp_PopularExperts_ComeBehindTheSystemText() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator); var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); var bytes = WithVocabulary(await http.GetByteArrayAsync("test-models/qwen4exp-tiny.gguf")); long experts = ModelNeeds.Of(GGUFParser.Parse(bytes), bytes.Length).ExpertBytes;
+        string system = string.Join(" ", Enumerable.Range(0, 40).Select(i => $"w{20 + 7 * i % 90}")); var report = new List<string>(); var greedy = new GenerationConfig { MaxNewTokens = 4 };
+        foreach (var (quarters, withText, wanted, comes) in new[] { (1, true, true, true), (1, false, true, true), (3, false, true, true), (3, true, false, false) })
+        {
+            using var pipe = await GgufTextGenerationPipeline.CreateFromStreamAsync(accelerator, new MemoryStream(bytes), maxSeqLen: 512, engine: GgufEngine.Generator, expertCacheBytes: experts * quarters / 4); var store = pipe.Generator.Session.Experts ?? throw new Exception("no pool: this tests nothing");
+            store.Popularity = Enumerable.Range(0, store.Blocks * store.Experts).Select(k => (byte)(k % store.Experts == store.Experts - 1 ? 200 : 1)).ToArray();
+            int before = store.PopularFills; await pipe.WarmUpAsync(greedy, tokens: 10, popularExperts: wanted, system: withText ? system : null); int fills = store.PopularFills - before;
+            if (fills != (comes ? 1 : 0)) throw new Exception($"a pool of {store.Slots} of {store.Blocks * store.Experts}, system text {withText}, wanted {wanted}: filled {fills} times"); if (comes && store.UsedSincePopular != 0) throw new Exception($"{store.UsedSincePopular} reads behind the popular experts");
+            if (withText) { await pipe.GenerateAsync(new[] { ("system", system), ("user", "w30 w31") }, greedy, thinking: false); if (GgufGenerator.EnablePrefixCache && pipe.Generator.LastReusedPrefix < 40) throw new Exception($"the first question went on from token {pipe.Generator.LastReusedPrefix}"); }
+            report.Add($"{store.Slots} slots: {fills}");
+        }
+        Console.WriteLine($"[warm-up] {accelerator.AcceleratorType}: {string.Join(", ", report)}");
+    });
 
     /// <summary>
     /// The needs of a mixture of experts from its header against a loaded model: the weights on the device, the experts' part as the pool counts it, the share that a given memory holds; and what speaks against a browser.

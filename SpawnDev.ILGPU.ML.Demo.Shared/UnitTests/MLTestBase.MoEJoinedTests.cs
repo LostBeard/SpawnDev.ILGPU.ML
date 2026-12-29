@@ -91,7 +91,12 @@ public abstract partial class MLTestBase
             if (accelerator.AcceleratorType == AcceleratorType.WebGL && name == "qwen35moe") { Console.WriteLine($"[Joined] {name}: not on WebGL, a delta net needs several stores a thread"); continue; }
             byte[] apart = KindModel(model), joined = KindModel(model, JoinExperts); var ids = Ints(model.GetProperty("runs")[0].GetProperty("prompt"));
             var (a, b) = (GGUFParser.Parse(apart), GGUFParser.Parse(joined)); if (b.Tensors.Any(t => t.Name.Contains("ffn_up_exps")) || !b.Tensors.Any(t => t.Name.Contains("ffn_gate_up_exps"))) throw new Exception($"{name}: the experts were not joined");
-            var (needsA, needsB) = (ModelNeeds.Of(a, apart.Length), ModelNeeds.Of(b, joined.Length)); if (needsA.ExpertBytes == 0 || needsA.ExpertBytes != needsB.ExpertBytes || needsA.WeightBytes != needsB.WeightBytes) throw new Exception($"{name}: {needsB} instead of {needsA}");
+            // fp32 experts are always on the device, so they do not count as experts that may stay outside; the same model with its gate and up matrices in Q8_0 has some
+            foreach (bool quantized in new[] { false, true })
+            {
+                byte[] one = quantized ? KindModel(model, InQ8) : apart, both = quantized ? KindModel(model, t => JoinExperts(InQ8(t))) : joined; var (needsA, needsB) = (ModelNeeds.Of(GGUFParser.Parse(one), one.Length), ModelNeeds.Of(GGUFParser.Parse(both), both.Length));
+                if (needsA.ExpertBytes > 0 != quantized || needsA.ExpertBytes != needsB.ExpertBytes || needsA.WeightBytes != needsB.WeightBytes) throw new Exception($"{name}, {(quantized ? "Q8_0" : "fp32")}: joined {needsB}, apart {needsA}");
+            }
             string missing = string.Join("; ", GgufSupport.Of(b).Missing); if (missing != string.Join("; ", GgufSupport.Of(a).Missing)) throw new Exception($"{name}: the header check says {missing}");
             async Task<float[]> Logits(byte[] gguf)
             {
@@ -104,6 +109,10 @@ public abstract partial class MLTestBase
         }
         if (models != 3) throw new Exception($"{models} models");
     });
+
+    // gate and up matrices of the experts as Q8_0 (zeros: for what is read from the header only)
+    private static List<(string, long[], GGMLType, byte[])> InQ8(List<(string Name, long[] Ne, GGMLType Type, byte[] Data)> tensors) =>
+        tensors.Select(t => t.Name.Contains("ffn_gate_exps") || t.Name.Contains("ffn_up_exps") ? (t.Name, t.Ne, GGMLType.Q8_0, new byte[t.Data.Length / 4 / 32 * 34]) : (t.Name, t.Ne, t.Type, t.Data)).ToList();
 
     // the same tensors with an expert's gate and up matrix behind one another
     private static List<(string, long[], GGMLType, byte[])> JoinExperts(List<(string Name, long[] Ne, GGMLType Type, byte[] Data)> apart)

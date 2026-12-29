@@ -461,7 +461,7 @@ public abstract partial class MLTestBase
         foreach (var (layout, poolBytes, maxPart, slots, poolParts) in new[] { ("two sizes", SlotCount * SlotBytes + 100, (long?)null, SlotCount, 2), ("three buffers", SlotCount * SlotBytes + 100, 2 * SlotBytes, SlotCount, 3) })
         try
         {
-        ExpertStore.MaxPartBytes = maxPart;
+        ExpertStore.MaxPartBytes = maxPart; ExpertStore.FillAtOnce = maxPart == null ? 8 << 20 : 1000;      // all of a tensor in one read, and in many: 3 and 1 experts at once
         using var store = new ExpertStore(accelerator, Blocks, Experts);
         for (int b = 0; b < Blocks; b++) for (int p = 0; p < Parts; p++) store.AddTensor(Name(b, p), b, sizes[b, p]);
         for (int b = 0; b < Blocks; b++)
@@ -517,6 +517,6 @@ public abstract partial class MLTestBase
         catch (InvalidOperationException) { refused = true; }
         if (!refused) throw new Exception($"{layout}: block 0 expert {NeverPicked} was never made resident, View returned a slot");
         }
-        finally { ExpertStore.MaxPartBytes = null; }
+        finally { ExpertStore.MaxPartBytes = null; ExpertStore.FillAtOnce = 8 << 20; }
     });
 }

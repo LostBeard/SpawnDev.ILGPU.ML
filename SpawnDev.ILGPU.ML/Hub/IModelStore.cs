@@ -115,6 +115,45 @@ public interface IContentIdStore
 }
 
 /// <summary>
+/// A store that remembers of an entry that its bytes were not compared yet with the sha256 that is published for them. An app that is ended, or a site that gives no answer, between the last byte and the comparison then leaves an
+/// entry that says so, and the next open compares it. An entry without the mark is taken as it is: it was compared, or comes from a version that did not mark anything. A store without this interface compares once, or never.
+/// </summary>
+public interface IUncomparedStore
+{
+    /// <summary>The mark of an entry whose bytes are not hashed yet: what compares them reads the whole entry first.</summary>
+    public const string NotHashed = "?";
+
+    /// <summary>
+    /// Marks an entry: with the sha256 of its bytes, with <see cref="NotHashed"/>, or with null when the comparison is settled. Called BEFORE the entry becomes complete, and <see cref="IResumableModelStore.SetStateAsync"/> keeps the
+    /// mark when it makes the entry complete; any other call of it drops the mark. Ignored when there is no entry.
+    /// </summary>
+    Task SetUncomparedAsync(string key, string? sha256, CancellationToken cancellationToken = default);
+
+    /// <summary>The mark of a complete entry, or null.</summary>
+    Task<string?> GetUncomparedAsync(string key, CancellationToken cancellationToken = default);
+}
+
+/// <summary>
+/// A store in a browser that keeps, with a download that is not finished, how far its sha256 has come (<see cref="SpawnDev.SpawnJS.Toolbox.Sha256Worker.ExportState"/>), so that the hash can go on where the download goes on.
+/// </summary>
+/// <remarks>
+/// Several states, because a download may go on before the newest one: from what is durable. <see cref="IResumableModelStore.SetStateAsync"/> keeps those up to its <c>bytesWritten</c> and drops all when the entry is complete or
+/// starts at 0. Only the download itself may call <see cref="AddHashStateAsync"/>, between its other calls for the entry, never beside them.
+/// </remarks>
+public interface IHashStateStore : IUncomparedStore
+{
+    /// <summary>The states kept for an entry that is not complete, in any order; empty for any other.</summary>
+    Task<IReadOnlyList<byte[]>> GetHashStatesAsync(string key, CancellationToken cancellationToken = default);
+
+    /// <summary>Keeps one more state (ignored when there is no entry, or a complete one). The store drops those that are too old to be needed.</summary>
+    Task AddHashStateAsync(string key, byte[] state, CancellationToken cancellationToken = default);
+
+    /// <summary>Up to <paramref name="count"/> bytes at <paramref name="offset"/> of what is durable of an entry, complete or not; fewer at the end of a part file, none behind the end. The bytes stay in Javascript, in a buffer of
+    /// their own.</summary>
+    Task<SpawnDev.SpawnJS.JSObjects.Uint8Array> ReadStoredAsync(string key, long offset, int count, CancellationToken cancellationToken = default);
+}
+
+/// <summary>
 /// A store that can be written INCREMENTALLY, so an interrupted transfer resumes instead of restarting.
 /// </summary>
 /// <remarks>

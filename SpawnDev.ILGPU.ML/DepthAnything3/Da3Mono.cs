@@ -540,5 +540,6 @@ public sealed class Da3Mono : IDisposable
         _zeroBias?.Dispose();
         _w.Dispose();
         _dk.Dispose();
+        _k.Dispose(); _sk.Dispose();
     }
 }

@@ -9,7 +9,7 @@ internal static class ExpertPopularity
     // the model's name in the file, letters and digits only, begins with this -> the list, for so many blocks of so many experts
     private static readonly (string Name, string Resource, int Blocks, int Experts)[] Lists = { ("qwen435ba3b", "experts-qwen4-35b-a3b.u8", 40, 256) };
 
-    /// <summary>The list for a model of this name (general.name), or null. <paramref name="blocks"/> may be more than the list has, a block for drafts for example: their experts get 0.</summary>
+    /// <summary>The list for a model of this name (general.name), or null. <paramref name="blocks"/> may be more than the list has, a block for drafts for example: their experts get 0, and stay by what they were used.</summary>
     public static byte[]? Of(string name, int blocks, int experts)
     {
         string plain = new(name.Where(char.IsAsciiLetterOrDigit).Select(char.ToLowerInvariant).ToArray());

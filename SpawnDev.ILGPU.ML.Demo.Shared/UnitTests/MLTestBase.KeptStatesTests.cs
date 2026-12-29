@@ -192,4 +192,81 @@ public abstract partial class MLTestBase
         }
         finally { GgufGenerator.EnablePrefixCache = saved; }
     });
+
+    /// <summary>
+    /// Data, 12-28: Qwen3.5 9B left 52,690,944 bytes on the device when it was unloaded, one copy of its recurrent states: the ones kept at the end of the prompt. Models with states of one cursor, each loaded, asked and unloaded several times,
+    /// leave nothing.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task GgufGenerator_Unloaded_LeavesNothingOnTheDevice() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator); var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); const int Lead = 20; bool few = accelerator.AcceleratorType == AcceleratorType.CPU, saved = GgufGenerator.EnablePrefixCache; var report = new List<string>(); long all = 0;
+        var qwen4 = await http.GetByteArrayAsync("test-models/qwen4exp-tiny-mtp.gguf"); var prompt = Enumerable.Range(0, 32).Select(i => 8 + 5 * i % 23).ToArray();
+        var models = new List<(string Name, byte[] File, bool Drafts)> { ("lfm2", WithVocabulary(BuildTinyLfm2GGUF(256, 32, 320, 128, 3, new Random(11))), false), ("qwen35", WithVocabulary(BuildTinyQwen35GGUF(256, 32, 320, 128, new Random(21))), false) };
+        if (!few) models.AddRange(new[] { ("qwen4", qwen4, false), ("qwen4 with drafts", qwen4, true) });
+        try
+        {
+            GgufGenerator.EnablePrefixCache = true;
+            foreach (var (name, file, drafts) in models)
+            {
+                int kept = 0;
+                long left = await LeftBehind(accelerator, few ? 1 : 3, async () =>
+                {
+                    using var gen = await GgufGenerator.CreateAsync(accelerator, new MemoryStream(file), 64, ownsStream: true, drafts: drafts, engine: GgufEngine.Generator); gen.FewestSystemTokensToKeep = Lead; gen.PlacesToGoOn = p => (Lead, p.Length);
+                    await gen.GenerateAsync(prompt, new GenerationConfig { MaxNewTokens = 4 }); kept = Math.Max(gen.Session.KeptAt(0), gen.Session.KeptAt(1));
+                });
+                if (kept < Lead) throw new Exception($"{name}: no states were kept, this tests nothing"); all += Math.Max(left, 0); report.Add($"{name} {left}");
+            }
+        }
+        finally { GgufGenerator.EnablePrefixCache = saved; }
+        Console.WriteLine($"[Unloaded] {accelerator.AcceleratorType}, bytes left: {string.Join(", ", report)}"); if (all > 0) throw new Exception($"bytes left on the device: {string.Join(", ", report)}");
+    });
+
+    /// <summary>
+    /// The matrices of a model lie together in few buffers on CUDA and OpenCL (<see cref="InferenceSession.ShareWeightBuffers"/>): the same tokens and the same log-probabilities as with a buffer for each, and nothing left behind. Elsewhere the setting changes nothing.
+    /// Then the places themselves: full buffers, one matrix too large for them, tied weights, multiples of 256 bytes, no two in one place.
+    /// </summary>
+    [TestMethod(Timeout = 300000)]
+    public async Task GgufWeights_ShareBuffers_SameBits() => await RunTest(async accelerator =>
+    {
+        RequireAtomicsAndScatter(accelerator); var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); bool shares = accelerator.AcceleratorType is AcceleratorType.Cuda or AcceleratorType.OpenCL, saved = InferenceSession.ShareWeightBuffers;
+        var prompt = Enumerable.Range(0, 32).Select(i => 8 + 5 * i % 23).ToArray(); var report = new List<string>();
+        try
+        {
+            foreach (string name in new[] { "qwen4exp-tiny.gguf", "qwen4exp-tiny-mtp.gguf", "gptoss-tiny.gguf" })
+            {
+                var file = await http.GetByteArrayAsync("test-models/" + name); var said = new List<int[]>(); var buffers = new List<int>(); var rows = new List<float[]>();
+                foreach (bool on in new[] { false, true })
+                {
+                    InferenceSession.ShareWeightBuffers = on;
+                    long left = await LeftBehind(accelerator, 1, async () =>
+                    {
+                        using var gen = await GgufGenerator.CreateAsync(accelerator, new MemoryStream(file), 64, ownsStream: true, engine: GgufEngine.Generator); var r = await gen.GenerateAsync(prompt, new GenerationConfig { MaxNewTokens = 8 }); said.Add(r.GeneratedTokenIds); buffers.Add(gen.Session.OwnedBuffers);
+                        gen.Session.ResetGGUFDecode(); using var x = accelerator.Allocate1D(prompt.Select(i => (float)i).ToArray()); var l = (await gen.Session.RunDecodeStepAsync(new() { ["input_ids"] = new Tensor(x.View, new[] { 1, prompt.Length }, "input_ids") }))["logits"];
+                        using var read = accelerator.Allocate1D<float>(l.Shape[^1]); read.View.CopyFrom(l.Data.SubView(l.ElementCount - read.Length, read.Length)); await accelerator.SynchronizeAsync(); rows.Add(await read.CopyToHostAsync<float>(0, read.Length));
+                    });
+                    if (left > 0) throw new Exception($"{name}, shared {on}: {left} bytes left on the device");
+                }
+                int half = said.Count / 2; if (said.Any(s => !s.SequenceEqual(said[0]))) throw new Exception($"{name}: other tokens: {string.Join(" / ", said.Select(s => string.Join(" ", s)))}");
+                for (int i = 1; i < rows.Count; i++) for (int k = 0; k < rows[0].Length; k++) if (BitConverter.SingleToInt32Bits(rows[i][k]) != BitConverter.SingleToInt32Bits(rows[0][k])) throw new Exception($"{name}, load {i} of {rows.Count}, logit {k}: {rows[i][k]:R} instead of {rows[0][k]:R}");
+                if (buffers[0] < 4 || (shares ? buffers[half] >= buffers[0] : buffers[half] != buffers[0])) throw new Exception($"{name}: {buffers[0]} buffers alone, {buffers[half]} shared"); report.Add($"{name} {buffers[0]} -> {buffers[half]}");
+            }
+            InferenceSession.ShareWeightBuffers = true; var owned = new List<MemoryBuffer1D<byte, Stride1D.Dense>>(); const int Most = (int)WeightBlocks.Most;
+            try
+            {
+                var places = WeightBlocks.For(accelerator, new[] { (9L << 30, 1001), (5L, 70), (5L, 70), (100L, Most), (1L << 30, Most - 100), (2L << 30, 300), (3L << 30, Most + 1), (4L << 30, 0) }, owned);
+                if ((places != null) != shares) throw new Exception($"places on {accelerator.AcceleratorType}: {places != null}");
+                if (places != null)
+                {
+                    if (places.Count != 4) throw new Exception($"{places.Count} buffers for them"); if (places.TryTake(3L << 30, Most + 1, out _) || places.TryTake(4L << 30, 0, out _) || places.TryTake(5, 71 + 4, out _) || owned.Count != 0) throw new Exception("a place for a matrix that has none, or a buffer before it is needed");
+                    if (!places.TryTake(2L << 30, 300, out var a) || !places.TryTake(9L << 30, 1001, out var b) || !places.TryTake(2L << 30, 300, out var again) || owned.Count != 1) throw new Exception($"two small ones: {owned.Count} buffers");
+                    if (a.Length != 300 || b.Length != 1004 || owned[0].Length != 512 + 1004 || !again.Equals(a)) throw new Exception($"{a.Length} and {b.Length} bytes in {owned[0].Length}");
+                    a.CopyFromCPU(Enumerable.Repeat((byte)1, 300).ToArray()); b.CopyFromCPU(Enumerable.Repeat((byte)2, 1004).ToArray()); var all = owned[0].GetAsArray1D(); if (all.Take(300).Any(v => v != 1) || all.Skip(512).Any(v => v != 2)) throw new Exception("the two share a place");
+                }
+            }
+            finally { foreach (var buffer in owned) buffer.Dispose(); }
+        }
+        finally { InferenceSession.ShareWeightBuffers = saved; }
+        Console.WriteLine($"[Weights] {accelerator.AcceleratorType}, buffers: {string.Join(", ", report)}");
+    });
 }

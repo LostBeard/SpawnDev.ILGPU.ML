@@ -149,7 +149,8 @@ public abstract partial class MLTestBase
             await dec.StepAsync(nextTok, 0.8f);
         }
         int wide = dec.RowReads;
-        // finished sequences leave the batch: GenerateAsync must equal a loop that keeps stepping all four (each row's arithmetic does not depend on the others),
+        // finished sequences leave the batch: GenerateAsync must equal a loop that keeps stepping all four (a row gives the same bits beside one, two or three others; alone it runs
+        // on the kernels for one row, which add in another order, so an answer may part from the other loop's once all others have ended, and not before),
         // with lengths that differ so the batch really shrank
         const int longNew = 160;
         var compacted = await dec.GenerateAsync(ids, 4, longNew, 0.8f, 0.95f, 21, stopSet);
@@ -175,7 +176,10 @@ public abstract partial class MLTestBase
                 await dec.StepDrawnAsync(all, 0.8f);
             }
         }
-        bool compactSame = Enumerable.Range(0, 4).All(s => compacted[s].SequenceEqual(ridden[s]));
+        // where an answer of x parts from y's: -1 = nowhere
+        static int PartsAt(int[] x, List<int> y) { int at = 0; while (at < x.Length && at < y.Count && x[at] == y[at]) at++; return at == x.Length && at == y.Count ? -1 : at; }
+        static bool SameWhileTogether(int[][] x, List<int>[] y) => Enumerable.Range(0, x.Length).All(s => PartsAt(x[s], y[s]) is int at && (at < 0 || at > Enumerable.Range(0, x.Length).Where(o => o != s).Max(o => x[o].Length)));
+        bool compactSame = SameWhileTogether(compacted, ridden);
         // the repetition penalty (1.3 over the last 8 tokens: the window wraps within the answer). Greedy: the device draws (penalty kernel, windows appended by
         // the draw kernel through pipelined and captured steps) = the host path reading each row and applying TextGenerationSampler.ApplyRepetitionPenalty, and
         // different from unpenalised greedy (the penalty is live). Sampled: pipelined and shrinking = the unpipelined loop riding all four along.
@@ -184,6 +188,17 @@ public abstract partial class MLTestBase
         var penHost = await dec.GenerateAsync(ids, 2, maxNew, 0f, 1f, 1, stopSet, repetitionPenalty: 1.3f, repeatLastN: 8);
         dec.DeviceSampling = true;
         bool penGreedySame = penDev.All(r => r.SequenceEqual(penHost[0])) && penHost.All(r => r.SequenceEqual(penHost[0])), penLive = !penDev[0].SequenceEqual(one[0]);
+        // the penalty rests from a token of that answer on (to the end; then to a token that the resting answer holds): device = host, and not the answer that is penalised throughout
+        int restFrom = penHost[0][2];
+        var restDev = await dec.GenerateAsync(ids, 2, maxNew, 0f, 1f, 1, stopSet, repetitionPenalty: 1.3f, repeatLastN: 8, penaltyRestFrom: restFrom);
+        int restTo = restDev[0][Math.Min(8, restDev[0].Length - 1)];
+        var closedDev = await dec.GenerateAsync(ids, 2, maxNew, 0f, 1f, 1, stopSet, repetitionPenalty: 1.3f, repeatLastN: 8, penaltyRestFrom: restFrom, penaltyRestTo: restTo);
+        dec.DeviceSampling = false;
+        var restHost = await dec.GenerateAsync(ids, 2, maxNew, 0f, 1f, 1, stopSet, repetitionPenalty: 1.3f, repeatLastN: 8, penaltyRestFrom: restFrom);
+        var closedHost = await dec.GenerateAsync(ids, 2, maxNew, 0f, 1f, 1, stopSet, repetitionPenalty: 1.3f, repeatLastN: 8, penaltyRestFrom: restFrom, penaltyRestTo: restTo);
+        dec.DeviceSampling = true;
+        if (!restDev.All(r => r.SequenceEqual(restHost[0])) || !closedDev.All(r => r.SequenceEqual(closedHost[0]))) throw new Exception($"a resting penalty: device [{string.Join(",", restDev[0])}] / [{string.Join(",", closedDev[0])}], host [{string.Join(",", restHost[0])}] / [{string.Join(",", closedHost[0])}]");
+        if (restDev[0].SequenceEqual(penDev[0])) throw new Exception("the penalty never rested");
         var penCompacted = await dec.GenerateAsync(ids, 4, longNew, 0.8f, 0.95f, 23, stopSet, repetitionPenalty: 1.3f, repeatLastN: 8);
         var penRidden = new List<int>[4];
         {
@@ -206,7 +221,25 @@ public abstract partial class MLTestBase
                 await dec.StepDrawnAsync(all, 0.8f);
             }
         }
-        bool penCompactSame = Enumerable.Range(0, 4).All(s => penCompacted[s].SequenceEqual(penRidden[s]));
+        bool penCompactSame = SameWhileTogether(penCompacted, penRidden);
+        static string Parting(int[][] x, List<int>[] y) => string.Join(", ", x.Select((a, s) => PartsAt(a, y[s]) is int at && at < 0 ? "-" : $"{PartsAt(a, y[s])}"));
+        // a row's logits with fewer rows beside it: the same bits; alone (the kernels for one row) as near as two orders of adding are
+        var rowNotes = new List<string>(); bool rowsAlike = true;
+        {
+            float[]? allFour = null; int V = dec.Vocab;
+            foreach (var live in new[] { new[] { 0, 1, 2, 3 }, new[] { 0, 2, 3 }, new[] { 1, 3 }, new[] { 2 } })
+            {
+                await dec.PrefillAsync(ids, 0f); dec.Fork(4);
+                await dec.StepAsync(live.Select(s => 100 + 37 * s).ToArray(), live, 0f); await dec.StepAsync(live.Select(s => 900 + 11 * s).ToArray(), live, 0f);
+                var fewer = await dec.ReadLogitsAsync();
+                if (allFour == null) { allFour = fewer; continue; }
+                float most = 0f; int differ = 0;
+                for (int r = 0; r < live.Length; r++) for (int v = 0; v < V; v++) { float d = MathF.Abs(fewer[r * V + v] - allFour[live[r] * V + v]); if (d != 0f) differ++; most = MathF.Max(most, d); }
+                rowNotes.Add($"{live.Length} rows: {differ} of {live.Length * V} logits differ, at most {most:E1}"); rowsAlike &= live.Length > 1 ? differ == 0 : most < 1e-3f * allFour.Max(MathF.Abs);
+            }
+        }
+        string rowNote = $"answers part at [{Parting(compacted, ridden)}], penalised ones at [{Parting(penCompacted, penRidden)}]; a row beside fewer others: {string.Join("; ", rowNotes)}";
+        Console.WriteLine($"[Rows] {accelerator.AcceleratorType}: {rowNote}");
         // the window itself: after 70 drawn steps of four sequences (the 64-token ring wraps; WebGPU: replayed captured plans, whose capture passes must not
         // leave tokens in it) each sequence's device window = the last 8 tokens it drew
         bool windowSame = true;
@@ -226,7 +259,7 @@ public abstract partial class MLTestBase
             for (int s = 0; s < 4; s++) windowSame &= (await dec.ReadPenaltyWindowAsync(s)).SequenceEqual(drawnBy[s].TakeLast(8));
         }
         bool penOk = penGreedySame && penLive && penCompactSame && windowSame;
-        string penNote = $"repetition penalty 1.3 / last 8: greedy device {(penGreedySame ? "= host" : "DIFFERS from host")} ({penDev[0].Length} tokens, {(penLive ? "differs from unpenalised greedy" : "SAME as unpenalised greedy")}), sampled pipelined {(penCompactSame ? "= riding along" : "DIFFERS from riding along")} (lengths {string.Join("/", penCompacted.Select(c => c.Length))}), device window after 71 draws {(windowSame ? "= the last 8 drawn" : "DIFFERS from the last 8 drawn")}";
+        string penNote = rowNote + $"; repetition penalty 1.3 / last 8: greedy device {(penGreedySame ? "= host" : "DIFFERS from host")} ({penDev[0].Length} tokens, {(penLive ? "differs from unpenalised greedy" : "SAME as unpenalised greedy")}), sampled pipelined {(penCompactSame ? "= riding along while together" : "DIFFERS from riding along")} (lengths {string.Join("/", penCompacted.Select(c => c.Length))}), device window after 71 draws {(windowSame ? "= the last 8 drawn" : "DIFFERS from the last 8 drawn")}";
         // the split-K attention against the three-kernel path past one chunk of keys (a ~600-token prompt: 3 chunks): the prefill's logits and, after four
         // decode steps of four sequences, every row's logits
         var longMsgs = new List<(string, string)> { ("user", string.Concat(Enumerable.Repeat("Name three primary colors and say why they are called primary. ", 40))) };
@@ -295,10 +328,10 @@ public abstract partial class MLTestBase
             + $"one sequence {one[0].Length / t1:F1} tok/s; warm, device draws one {oneWarm[0].Length / t1w:F1} / four {fourWarm.Sum(r => r.Length) / t4w:F1} tok/s, host draws one {oneHost[0].Length / t1h:F1} / four {fourHost.Sum(r => r.Length) / t4h:F1} tok/s (greedy {(hostSame ? "identical" : "DIFFERS")}); "
             + $"a host-draw step: ids up {dt.Embed / dt.Steps:F2} ms, queued {dt.Device / dt.Steps:F2} ms, wait + candidates read {dt.Readback / dt.Steps:F2} ms; host draws from the candidates {draws - mismatches}/{draws} = the full-row sampler ({wide} read the row); "
             + $"device draws vs the host sampler: candidates path {DrawNote(drawCand)}; full row forced {DrawNote(drawForced)}; T 1.5 top-p 0.99 {DrawNote(drawFlat)}; float ties at most {maxTie:E1} from u (window {TieWindow:E0}) {string.Join(" ", badNotes)}; "
-            + $"{penNote}; finished sequences leaving the batch (pipelined): {(compactSame ? "same tokens as riding along" : "DIFFERENT from riding along")} (lengths {string.Join("/", compacted.Select(c => c.Length))}); split-K attention vs three kernels at {longIds.Length} tokens: logits differ by {attPre:E1} (prefill), {attSteps:E1} (4 decode steps); joined projections vs separate: {joinPre:E1} / {joinSteps:E1}; {captureNote}";
+            + $"{penNote}; finished sequences leaving the batch (pipelined): {(compactSame ? "same tokens as riding along while together" : "DIFFERENT from riding along")} (lengths {string.Join("/", compacted.Select(c => c.Length))}); split-K attention vs three kernels at {longIds.Length} tokens: logits differ by {attPre:E1} (prefill), {attSteps:E1} (4 decode steps); joined projections vs separate: {joinPre:E1} / {joinSteps:E1}; {captureNote}";
         Console.WriteLine("[BatchDecode] " + report);
         if (!same) throw new Exception(report + $"\nwant: {want}\ngot:  {got}");
-        if (!rowsEqual || distinct < 2 || mismatches > 0 || wide * 10 > draws || !hostSame || !drawsOk || !penOk || !compactSame || lengths < 2 || !attOk || !joinOk || !captureOk) throw new Exception(report);      // the row read is a safety net: a device path that keeps falling back is broken
+        if (!rowsEqual || distinct < 2 || mismatches > 0 || wide * 10 > draws || !hostSame || !drawsOk || !penOk || !compactSame || !rowsAlike || lengths < 2 || !attOk || !joinOk || !captureOk) throw new Exception(report);      // the row read is a safety net: a device path that keeps falling back is broken
         return report;
     });
 

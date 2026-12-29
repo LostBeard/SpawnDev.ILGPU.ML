@@ -167,6 +167,13 @@ public class SentencePieceTokenizer : ITokenizer
     /// </summary>
     public int[] Encode(string text) => Encode(text, false);
 
+    /// <summary>
+    /// The tokens of a text that goes on behind other tokens, such as an answer that broke off and is to be continued: the text as it is, without the space that <see cref="Encode(string)"/> puts in front of it for many vocabularies
+    /// (<see cref="AddSpacePrefix"/>). A model may have written the same text in other tokens than these, so keep its own where you can.
+    /// </summary>
+    public int[] EncodeContinuation(string text)
+        => string.IsNullOrEmpty(text) ? Array.Empty<int>() : _byteLevelBpe ? Encode(text) : EncodeSentencePieceBpe(text.Replace(" ", "\u2581"));
+
     /// <summary>As <see cref="Encode(string)"/>, for a piece of a prompt: <paramref name="behindAToken"/> says that tokens stand before it, so that it is not the start of the text (<see cref="SpacePrefixAtStartOnly"/>).</summary>
     internal int[] Encode(string text, bool behindAToken)
     {

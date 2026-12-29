@@ -98,6 +98,33 @@ What counts is the number of blocks a token with a missing expert: in Chrome eac
   | **conversations and texts** | 769 / 267 / 988 | 796 / 368 / 1,198 |
 
   3,000 slots: about 2 to 4 % fewer stops than without a list, but some 500 more experts lacking in the prompt: no gain there over a whole answer, no loss either. 8,000 slots: 1,492 -> 316 stops in 200 tokens. On plain C# text the new list is a little worse than the first (887 stops in 50 tokens, 819 before, 1,385 without).
+  **12-28, the list behind the warm-up (Data's question). The first simulation (`list_limit_sim.py`: "the list alone belongs behind the system text") was WRONG about the question itself.** Lore measured (2060, UD-Q4_K_XL, 3,296 slots, system text of
+  600 tokens, two questions, list / none): experts lacking for the question 1,871 / 1,458 and 2,490 / 1,820, first word 1.28 / 1.02 s and 1.48 / 1.12 s; first 50 tokens 1,508 / 1,854 and 2,399 / 2,795, 45.9 / 48.6 and 37.4 / 39.7 ms a token.
+  - The simulation had left out the "Hello" turn behind the system text: its turn marks are in every question. With it, "none" comes to 1,504 (measured: 1,639 in the mean of two).
+  - The list alone comes to about 1,420 there, far from 1,871 and 2,490. Not in the simulation: the block for drafts (not on the list, so ALL of its experts were thrown out), the pool's parts, what an upload costs. Not proven which.
+  - **New rule: what was used keeps its count, the list counts up to 3 uses on top** (`list_behind_text_sim.py`, 35 answers; experts lacking for the question / in the first 50 tokens):
+
+  | slots | system text: none | with the list on top | no system text: none | with the list on top |
+  |---|---|---|---|---|
+  | 1,000 | 2,421 / 6,259 | 2,394 / 6,236 | 2,367 / 6,045 | 2,346 / 6,034 |
+  | 3,295 | 1,504 / 1,631 | 1,406 / 1,553 | 1,436 / 1,413 | 1,302 / 1,356 |
+  | 5,520 | 805 / 586 | 641 / 462 | 1,119 / 758 | 539 / 375 |
+
+  Weights of 10 and 30 help the question more and cost the answer.
+
+  **Measured by Lore with local.5** (NV1080 = RTX 2060, CUDA, fresh starts, one run each; experts lacking with / without the list):
+
+  | | brought | for the first word | first word, s | tokens 1-50 | ms a token |
+  |---|---|---|---|---|---|
+  | Q4, 6,559 MB, system text, question 1 | 510 | 1,396 / 1,458 | 0.98 / 1.02 | 1,764 / 1,854 | 47.2 / 47.7 |
+  | Q4, system text, question 2 | 510 | 1,765 / 1,820 | 1.11 / 1.12 | 2,860 / 2,795 | 46.3 / 39.4 |
+  | Q4, no system text, question 1 | 606 | 2,095 / 2,211 | 1.39 / 1.35 | 1,446 / 1,506 | 43.7 / 44.7 |
+  | Q2, 7,239 MB, system text, question 1 | 931 | 395 / 632 | 1.23 / 1.18 | 200 / 481 | 41.2 / 33.8 |
+  | Q2, system text, question 2 | 931 | 778 / 825 | 1.39 / 1.29 | 1,104 / 1,139 | 29.0 / 29.1 |
+  | Q2, no system text, question 1 | 2,379 | 443 / 1,173 | 1.56 / 1.53 | 324 / 792 | 39.4 / 40.1 |
+
+  The block for drafts lacks about as many either way (Q4 82 / 94 for the first word). Two times were odd (46.3 / 39.4 and 41.2 / 33.8) and did not come back: in two more pairs each, fresh starts in turn, 39.7 / 40.5 and 40.0 / 40.4 (Q4, question 2), 33.3 / 34.0 and 34.0 / 33.2 (Q2, question 1), with the same counts as before.
+  On CUDA the time stays the same; the page is next. Open and small: with Q2 and question 1 the first word comes 0.05 to 0.09 s later with the list in all three pairs (1.27 / 1.18 s), although fewer experts are lacking.
   Adding the experts of the warm-up's own prompt to the list: 150 fewer lacking in the prompt, more stops later, the sum within 1 %. Not built.
 
   Measured by Lore (Chrome, RTX 2060, 6,950 MB, warm file cache, the sky question, one or two runs each). The page was interpreted; one compiled ahead of time (AOT, as on GitHub Pages) is below:
@@ -153,3 +180,32 @@ What counts is the number of blocks a token with a missing expert: in Chrome eac
 - Evicting by stops instead of misses (an expert of a block that rarely stops counts more): no difference at 5,660 slots.
 - The router's scores instead of its choices (how close each of the 256 experts came to being chosen), simulated on three conversations of 740 tokens, from a pool that begins with the list: 3.90 stops a token instead of 4.36 at 5,624 slots, 15.96 instead of 16.26 at 3,000.
   Bringing the 8 most likely experts ahead after each token as well: 3.65 and 16.10, for 8 more uploads a token. About 5 ms a token at best, less what reading and adding up 10,240 scores a token costs. Not built. (On one text of 179 tokens it had looked better: 5 to 10 % at the small pool too.)
+
+## Against Unsloth on the same card (Lore, 12-29, RTX 2060 12 GB, UD-Q4_K_XL, CUDA): OPEN, we are slower
+
+A story of about 500 words and a C# program, answers of 568 to 2,328 tokens, no thinking, temperature 0.7, top-p 0.9, repetition penalty 1.05. Tokens a second, prose / code. Ours: BrainSpawn 0.3.10 with ML 5.8.88-local.1.
+
+| | ours | Unsloth |
+|---|---|---|
+| 32,768, MTP on | 24.2 / 26.5 (automatic: 21.6, 23.1 / 26.5, 25.8) | 30.4, 37.6 / 31.7, 32.2 |
+| 32,768, MTP off | 24.2 / 21.3 | 36.9, 37.1 / 30.2, 30.5 |
+| 131,072 | 20.0 / 21.0 | 35.2, 33.9 / 27.1, 27.3 (MTP off) |
+| 262,144 | 8.4 to 9.0 (another question, 0.3.8) | 28.9, 28.8 / 21.5, 22.2 (MTP off) |
+| first word, code | 2.3 to 2.5 s | 1.75 to 2.1 s |
+
+Memory for experts, without MTP: 32,768: 6,934 MiB there, 5,767 MB here (5.8.87); 131,072: 5,581 / 3,629; 262,144: 3,593 / 780. A 16-bit K/V store costs Unsloth next to nothing.
+
+- The pool is one part: shared weight buffers (5.8.88) bring about 500 MB, the growing store most of the rest at long contexts.
+- The other part is the token itself. Unsloth writes prose at 27 ms a token with experts missing. Ours takes 33 to 34 ms with Q2 and 7.2 GB, where only 4 to 13 experts a token are missing (12-28, tokens 1 to 50). So about 30 ms go somewhere else than into missing experts.
+- To look at first (read in the code, not measured): on CUDA every one of the 40 blocks reads its router's result back before its experts are launched (`MoEOperator.RunAsync`), so the card waits for the host 40 times a token. On WebGPU the card chooses for itself.
+- **Measured by Lore (12-29, the code of 5.8.88-local.5, i7-4770 from 2013): it is not the missing experts.** The same prompt every round, hardly any expert missing, 7,299 MB: 39.8 ms a token. With 5,578 MB and 24 missing a token (5.8.87): 40.6 (prose), 48.8 (code); Unsloth with the same room about 29 and 37.
+  A fixed 12 ms a token, then. One token has 1,213 nodes; with a wait after each it takes 73 ms: 471 MatMul 28.1 ms (most of them 0.03 to 0.12), 41 MoE 22.2 (0.54 a block), 337 of the hyper-connections 8.7, 30 GatedDeltaNet 2.2.
+- With 6,932 MB for experts, Unsloth's room at 32,768, the card has 303 MB left and Windows moves memory out: 111 ms a token. Unsloth needs less beside its pool.
+- **The host is the smaller part (Lore, 12-29).** The same token with the processor's clock at about half: 48.0 instead of 39.9 ms, so the host's launches and waits cost about 6 to 8 ms at full speed. The card is busy 84 to 86 % of the time while writing. 32 to 34 ms are the card's, the bus's and the memory's: more than Unsloth's whole token.
+- So the kernels come first. `GGUFSPEED ... card` (CardMarks, 12-29, in wt-tq) lists the card's own time by operator, without waits. Calculated: the 8 experts of a block are about 16 MB, which this card reads in 0.05 ms, and a MoE node takes 0.54.
+- **CORRECTION (Lore, 12-29 02:50): the "same prompt" runs did have missing experts, in 25 of 40 blocks a step.** So 39.8 ms is no token without missing experts, and they are not free on CUDA.
+- **The card's time by operator (`GGUFSPEED ... card`, NV1080, Q4, 48.9 ms a step of 1,167 nodes; with drafts a step gives more than one token):** MatMul 16.2 (455); missing experts with upload, gate and up 11.1 (25 blocks, 429 us each); uploads and the plan 6.3 (40); router's result on the host 2.4 (40); gate and up of those that are there 2.5; down 1.4; FusedAttention 2.2; HC nodes 2.8 (326); the rest about 4.
+- "Uploads and the plan" and "router's result" together are 8.7 ms in which the card has next to nothing to do: the tool counted waiting for the host as work (repaired in wt-tq). That agrees with the 6 to 8 ms from the halved clock.
+- So three parts, in this order of size: MatMul 16, missing experts 11, host 9. All other nodes together are about 13.
+- **Idea for the host's 6 to 8 ms (not measured):** a recorded step on CUDA as on WebGPU, but cut into one graph a block, with the experts chosen on the card. The host then starts about 40 graphs instead of 1,213 kernels, all of them ahead, and reads once what was chosen. Where an expert was missing, it is brought and the graphs run again from that block on.
+  That is the same way as the guess round (Plans/guess-round-2026-12-29.md), so both are built as one thing.

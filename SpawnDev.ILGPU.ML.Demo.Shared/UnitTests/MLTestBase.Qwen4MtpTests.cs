@@ -333,6 +333,7 @@ public abstract partial class MLTestBase
         {
             foreach (var (shaped, drafts, expected) in new (bool?, bool?, bool)[] { (null, false, false), (null, null, cuda), (true, null, cuda), (false, null, false), (false, true, true) })
             {
+                if (few && shaped != null && drafts == null) continue;       // the switch decides about drafts on CUDA only, and a step takes 0.7 s here
                 Kernels.FusedDequantMatMul.ShapedRows = shaped; string what = $"shaped rows {shaped?.ToString() ?? "null"}, drafts {drafts?.ToString() ?? "null"}";
                 using var gen = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(with), 64, ownsStream: true, drafts: drafts);
                 if (gen.Session.HasMtp != expected) throw new Exception($"{what}: the block is {(expected ? "not " : "")}loaded");
@@ -347,7 +348,7 @@ public abstract partial class MLTestBase
                 wantDrawn ??= drawn; if (!drawn.SequenceEqual(wantDrawn)) throw new Exception($"{what}, sampled: {string.Join(" ", drawn)}, without drafts {string.Join(" ", wantDrawn)}");
             }
             Kernels.FusedDequantMatMul.ShapedRows = true;
-            foreach (bool? drafts in new bool?[] { null, true })
+            foreach (bool? drafts in few ? new bool?[] { true } : new bool?[] { null, true })
             {
                 using var none = await Pipelines.GgufGenerator.CreateAsync(accelerator, new MemoryStream(without), 64, ownsStream: true, drafts: drafts);
                 if (none.Session.HasMtp) throw new Exception("a block in a file that has none");

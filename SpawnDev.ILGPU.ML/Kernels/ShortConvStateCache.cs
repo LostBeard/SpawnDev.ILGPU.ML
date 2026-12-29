@@ -134,6 +134,11 @@ public sealed class ShortConvStateCache : IDisposable
         StatePos = 0;
     }
 
+    /// <summary>For a file (<see cref="Pipelines.PrefixFile"/>): what the state of every layer is, as it is now or as <paramref name="kept"/> has it.</summary>
+    internal IEnumerable<(int Layer, int Rows, int Width, ArrayView1D<float, Stride1D.Dense> View)> ForFile(Snapshot? kept)
+        => _layers.OrderBy(l => l.Key).Select(l => (l.Key, l.Value.StateRows, l.Value.RowWidth, kept == null ? l.Value.Active.View : kept.Layers[l.Key].View)).ToArray();
+    internal ArrayView1D<float, Stride1D.Dense> FromFile(int layer, int rows, int width) => Ensure(layer, width, rows).Active.View;
+
     private LayerState Ensure(int layer, int rowWidth, int stateRows)
     {
         if (_layers.TryGetValue(layer, out var ls))

@@ -12,7 +12,7 @@ using BV = ArrayView1D<BFloat16, Stride1D.Dense>;
 /// grouped-query causal attention over a KV cache, SwiGLU, the VAE's phase-shifted Fourier point embedding, FSQ code projection and the skin head. fp32, one thread
 /// per output element (or per row/vector where a reduction is needed).
 /// </summary>
-public sealed class SkinTokensKernels
+public sealed class SkinTokensKernels : IDisposable
 {
     private readonly Accelerator _acc;
     public SkinTokensKernels(Accelerator accelerator) => _acc = accelerator;
@@ -51,6 +51,9 @@ public sealed class SkinTokensKernels
         o[n] = acc + (hasBias != 0 ? PrecisionConvert.ConvertToSingle(bias[n]) : 0f);
     }
     private MemoryBuffer1D<BFloat16, Stride1D.Dense>? _noBias;
+
+    /// <summary>Frees the stand-in for a missing bias and the tables of the point embedding. A kernel that runs afterwards makes its own again.</summary>
+    public void Dispose() { _noBias?.Dispose(); _pointTables?.Dispose(); _noBias = null; _pointTables = null; }
     /// <summary>o[0, n] = x[0, :] . w[n, :] (+ bias[n]) for one row: one 128-thread group per output, coalesced bf16 pairs (one thread per output where a group
     /// cannot reduce: WebGL). K must be even. Replaces the general GEMM, which launches too few blocks at M = 1.</summary>
     public void Gemv(FV x, BV w, BV? bias, FV o, int K, int N)

@@ -754,6 +754,27 @@ public abstract partial class MLTestBase
         finally { accelerator.DeviceMemoryBudgetBytes = before; }
     });
 
+    /// <summary>What a closed model held in host memory counts as free again when the next one looks for room: its arrays wait for a full collection, which the loader runs before it leaves the experts in the file.</summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task ExpertStore_AClosedModelsMemory_IsFreeForTheNext() => await RunTest(async accelerator =>
+    {
+        if (OperatingSystem.IsBrowser()) throw new UnsupportedTestException("a desktop rule: in a browser the kind of the stream decides");
+        const int Block = 256 << 20, Blocks = 3; long Held() { GC.Collect(0); return GC.GetGCMemoryInfo(GCKind.Any).TotalCommittedBytes; }
+        // blocks as the store takes them, old enough to outlive small collections; in a method of their own, so that nothing here keeps them
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)] static long Take(Func<long> held)
+        {
+            var blocks = Enumerable.Range(0, Blocks).Select(_ => { var b = GC.AllocateUninitializedArray<byte>(Block, pinned: true); b.AsSpan().Fill(1); return b; }).ToArray(); long n = held(); GC.KeepAlive(blocks); return n;
+        }
+        Kernels.HostRoom.FreeAfterCollection(0); long before = Held(), full = Take(Held), dropped = Held(); const long All = (long)Block * Blocks;
+        if (full - before < All * 9 / 10 || dropped - before < All * 9 / 10) throw new UnsupportedTestException($"the runtime gave the blocks back by itself: {before >> 20}, {full >> 20}, {dropped >> 20} MB");
+        Kernels.HostRoom.FreeAfterCollection(0); long after = Held(); var (free, all) = Kernels.HostRoom.Free();
+        if (after - before > All / 10) throw new Exception($"{before >> 20} MB before, {dropped >> 20} with the dropped blocks, {after >> 20} after the full collection"); if (free <= 0 || free > all) throw new Exception($"{free} of {all} bytes free");
+        // more than there is: it looks for two seconds and says what is there
+        var clock = System.Diagnostics.Stopwatch.StartNew(); if (Kernels.HostRoom.FreeAfterCollection(long.MaxValue) is var most && (most <= 0 || most > all) || clock.ElapsedMilliseconds is < 1900 or > 20000) throw new Exception($"{most} of {all} bytes after {clock.ElapsedMilliseconds} ms");
+        if (Kernels.HostRoom.Meminfo(["MemTotal:       32768000 kB", "MemFree:          204800 kB", "MemAvailable:   20480000 kB", "Buffers: 1 kB"]) != (20480000L * 1024, 32768000L * 1024) || Kernels.HostRoom.Meminfo(["MemTotal: 5 kB"]) != null || Kernels.HostRoom.Meminfo([]) != null) throw new Exception("/proc/meminfo");
+        await Task.CompletedTask;
+    });
+
     /// <summary>With a pool of experts on the desktop: host memory without room for all of them leaves them in the model's file, and the logits have the same bits. Only when the model comes from files, and with room for them they are loaded.</summary>
     [TestMethod(Timeout = 300000)]
     public async Task Qwen4Exp_ExpertsStayInTheFile_WithoutHostMemory() => await RunTest(async accelerator =>

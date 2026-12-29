@@ -193,5 +193,6 @@ public sealed class Gemma3TextEncoder : IDisposable
         _owned.Clear();
         _w.Dispose();
         _k.Dispose();
+        _u.Dispose();
     }
 }
