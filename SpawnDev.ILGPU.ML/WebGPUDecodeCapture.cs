@@ -36,7 +36,9 @@ public sealed class WebGPUDecodeCapture : IDisposable
     private readonly Accelerator _accelerator;
     private readonly InferenceSession _session;
     private readonly WebGPUDispatchPlan _plan;
-    private readonly MemoryBuffer1D<float, Stride1D.Dense> _inputBuf;
+    // The step's input: a one-float token buffer of the capture's own, rewritten on each replay; or, for a plan recorded with an embedding row
+    // (TryCaptureAsync with a view), the caller's row itself, which this class never writes or frees (null here).
+    private readonly MemoryBuffer1D<float, Stride1D.Dense>? _ownedInput;
     /// <summary>Kernel-params slots THIS plan binds and patches. Disposed with the capture, never before.</summary>
     private CaptureParamArena? _arena;
     // Keeps the plan's replayed intermediates (in the session pools' free buckets) from being reclaimed.
@@ -72,20 +74,23 @@ public sealed class WebGPUDecodeCapture : IDisposable
     public int DispatchCount => _plan.DispatchCount;
     /// <summary>Discovered patch-point counts (diagnostics): scalar ints / copy offsets / slot arrays.</summary>
     public (int Scalars, int Copies, int Slots) PatchCounts => (_scalarPatches.Count, _copyPatches.Count, _slotPatches.Count);
+    /// <summary>True for a plan recorded with an embedding row (<see cref="TryCaptureAsync(InferenceSession, ArrayView1D{float, Stride1D.Dense}, GpuArgMax?)"/>):
+    /// it is replayed with the overloads that take only the cursor, after the caller has written the step's row into its view.</summary>
+    public bool TakesEmbeddings { get; }
 
     private WebGPUDecodeCapture(Accelerator acc, InferenceSession session, WebGPUDispatchPlan plan,
-        MemoryBuffer1D<float, Stride1D.Dense> inputBuf, Dictionary<string, Tensor> inputDict,
+        ArrayView1D<float, Stride1D.Dense> input, MemoryBuffer1D<float, Stride1D.Dense>? ownedInput, Dictionary<string, Tensor> inputDict,
         Dictionary<string, Tensor> outputs, int p0,
         List<(int, int, int, int)> scalarPatches, List<(int, double, double)> copyPatches, List<SlotPatch> slotPatches)
     {
-        _accelerator = acc; _session = session; _plan = plan; _inputBuf = inputBuf;
+        _accelerator = acc; _session = session; _plan = plan; _ownedInput = ownedInput; TakesEmbeddings = ownedInput == null;
         _inputDict = inputDict; _outputs = outputs; _p0 = p0;
         _scalarPatches = scalarPatches; _copyPatches = copyPatches; _slotPatches = slotPatches;
         _copyEntryIdx = copyPatches.Select(c => c.Item1).ToArray();
         _copyOfsScratch = new double[copyPatches.Count];
         _queue = ((WebGPUAccelerator)acc).NativeAccelerator.Queue
             ?? throw new InvalidOperationException("WebGPU queue unavailable");
-        (_inputRawBuf, _inputRawOfs) = RawOf((IContiguousArrayView)inputBuf.View.BaseView);
+        (_inputRawBuf, _inputRawOfs) = RawOf((IContiguousArrayView)input.BaseView);
     }
 
     /// <summary>
@@ -163,7 +168,31 @@ public sealed class WebGPUDecodeCapture : IDisposable
     /// dispatch). <paramref name="argmax"/> is the caller's (generator's) instance - shared so the
     /// capture pass and non-captured steps reduce identically (lowest-index tie-break preserved).
     /// </summary>
-    public static async Task<WebGPUDecodeCapture?> TryCaptureAsync(InferenceSession session, float tokenId, GpuArgMax? argmax = null)
+    public static Task<WebGPUDecodeCapture?> TryCaptureAsync(InferenceSession session, float tokenId, GpuArgMax? argmax = null)
+        => TryCaptureCoreAsync(session, tokenId, null, argmax);
+
+    /// <summary>
+    /// As <see cref="TryCaptureAsync(InferenceSession, float, GpuArgMax?)"/>, for a session whose step takes one embedding row instead of a token id
+    /// (created with <c>acceptInputsEmbeds</c>): <paramref name="inputsEmbedsRow"/> is the caller's own view of one row, n_embd floats on this accelerator, and it
+    /// IS the step's input (<c>inputs_embeds</c>, [1, 1, n_embd]). The capture records with the row the view holds when it is called (the step at the cursor,
+    /// whose answer is <see cref="StepOutputs"/>). Each later step: write that step's row into the same view with a normal kernel, then call one of the
+    /// overloads that take only the cursor (<see cref="PatchAndReplayAsync(int)"/>, <see cref="PatchAndReadLogitsAsync(int)"/>,
+    /// <see cref="PatchAndDecodeGreedyAsync(int)"/>, <see cref="PatchAndReplayKeepLogitsAsync(int)"/>). The replay submits everything queued before it, so it reads
+    /// the new row, and nothing goes through the host. The view must stay alive (and in the same place) as long as the capture; the capture never writes or frees it.
+    /// </summary>
+    /// <exception cref="NotSupportedException">The model needs its token ids besides the embeddings (per-layer n-gram rows: Qwen4, Gemma 4 E2B / E4B), or the
+    /// session does not take <c>inputs_embeds</c>.</exception>
+    public static Task<WebGPUDecodeCapture?> TryCaptureAsync(InferenceSession session, ArrayView1D<float, Stride1D.Dense> inputsEmbedsRow, GpuArgMax? argmax = null)
+    {
+        if (session.PleSource != null)
+            throw new NotSupportedException("this model reads per-layer rows of its token ids besides the embeddings (Qwen4, Gemma 4 E2B / E4B): an embedding row alone cannot drive its step");
+        if (!session.InputNames.Contains("inputs_embeds"))
+            throw new NotSupportedException("the session does not take inputs_embeds: create it with acceptInputsEmbeds, or capture with a token id");
+        if (inputsEmbedsRow.Length <= 0) throw new ArgumentException("the embedding row is empty", nameof(inputsEmbedsRow));
+        return TryCaptureCoreAsync(session, 0f, inputsEmbedsRow, argmax);
+    }
+
+    private static async Task<WebGPUDecodeCapture?> TryCaptureCoreAsync(InferenceSession session, float tokenId, ArrayView1D<float, Stride1D.Dense>? embedsRow, GpuArgMax? argmax)
     {
         if (session.Accelerator is not WebGPUAccelerator webGpu) return null;
         // Qwen4: its n-gram rows depend on the tokens alone (said beforehand, the step reads nothing back for them), and its sparse attention works on the unfinished block too, so that every step is alike.
@@ -171,14 +200,15 @@ public sealed class WebGPUDecodeCapture : IDisposable
         var clock = System.Diagnostics.Stopwatch.StartNew(); session.PleStep = ple; Operators.BlockSelectOperator.EveryStepAlike = true; var routing = session.Routing; bool ahead = routing?.Ahead ?? false;
         try
         {
-            made = await CaptureAsync(session, webGpu, tokenId, argmax);
+            made = await CaptureAsync(session, webGpu, tokenId, argmax, embedsRow);
             if (made != null) { made.MadeInMs = (clock.Elapsed.TotalMilliseconds, made.MadeInMs.Twins); made._ple = ple; made._work = WorkOf(session, made._p0); }
             return made;
         }
         finally { if (routing != null) { routing.Ahead = ahead; routing.BeforeRouter = null; routing.Restart(); } session.PleStep = null; Operators.BlockSelectOperator.EveryStepAlike = false; if (made == null) ple?.Dispose(); }
     }
 
-    private static async Task<WebGPUDecodeCapture?> CaptureAsync(InferenceSession session, WebGPUAccelerator webGpu, float tokenId, GpuArgMax? argmax)
+    private static async Task<WebGPUDecodeCapture?> CaptureAsync(InferenceSession session, WebGPUAccelerator webGpu, float tokenId, GpuArgMax? argmax,
+        ArrayView1D<float, Stride1D.Dense>? embedsRow)
     {
         Accelerator acc = webGpu;
         // A mixture of experts whose choice stays on the device: nothing in the step depends on what the host reads, and a missing expert stops it (WebGPUStoppablePlan).
@@ -225,8 +255,13 @@ public sealed class WebGPUDecodeCapture : IDisposable
         var poolPins = session.PinPools();   // see InferenceSession.PinPools; released below if no plan survives
         bool arenaHandedOff = false;
 
-        var inputBuf = acc.Allocate1D(new[] { tokenId });
-        var inputDict = new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(inputBuf.View, new[] { 1, 1 }, "input_ids") };
+        // The step's input. A token id: a one-float buffer of the capture's own, rewritten on each replay. An embedding row: the caller's view itself
+        // ([1, 1, n_embd], inputs_embeds), filled by the caller before each replay; the capture owns nothing there.
+        var inputBuf = embedsRow == null ? acc.Allocate1D(new[] { tokenId }) : null;
+        var inputView = embedsRow ?? inputBuf!.View;
+        var inputDict = embedsRow != null
+            ? new Dictionary<string, Tensor> { ["inputs_embeds"] = new Tensor(inputView, new[] { 1, 1, (int)inputView.Length }, "inputs_embeds") }
+            : new Dictionary<string, Tensor> { ["input_ids"] = new Tensor(inputView, new[] { 1, 1 }, "input_ids") };
         // Conv-state snapshots live out here so the finally can always release them (see the shift-register
         // note below).
         StepState? atP0 = null;   // state that step P0 must see
@@ -446,7 +481,7 @@ public sealed class WebGPUDecodeCapture : IDisposable
             var stepOut = await StepAt(p0, false, atP0);
             await acc.SynchronizeAsync();
             session.SetGGUFDecodePastLen(p0 + 1);
-            var cap = new WebGPUDecodeCapture(acc, session, planA, inputBuf, inputDict, capOut, p0,
+            var cap = new WebGPUDecodeCapture(acc, session, planA, inputView, inputBuf, inputDict, capOut, p0,
                 scalarPatches, copyPatches, slotPatches);
             cap._stepOutputs = stepOut;
             if (routing != null && session.Experts != null)      // with every expert on the device no step ever stops: the plan runs as it is
@@ -474,7 +509,7 @@ public sealed class WebGPUDecodeCapture : IDisposable
                 try { session.SetGGUFDecodePastLen(p0); atP0?.PutBack(); } catch { }
                 try { await acc.SynchronizeAsync(); } catch { }
                 try { planA?.Dispose(); } catch { }
-                try { inputBuf.Dispose(); } catch { }
+                try { inputBuf?.Dispose(); } catch { }
                 try { arena.Dispose(); } catch { }
                 poolPins.Dispose();
             }
@@ -539,7 +574,13 @@ public sealed class WebGPUDecodeCapture : IDisposable
         Stopped = (Stopped.Stops + stops, Stopped.Steps + 1);
     }
 
-    public async Task<IReadOnlyDictionary<string, Tensor>> PatchAndReplayAsync(float tokenId, int pastLen)
+    public Task<IReadOnlyDictionary<string, Tensor>> PatchAndReplayAsync(float tokenId, int pastLen) => ReplayAtAsync(tokenId, pastLen);
+
+    /// <summary>As <see cref="PatchAndReplayAsync(float, int)"/> for a plan recorded with an embedding row (<see cref="TakesEmbeddings"/>): patches the
+    /// cursor only; the step's input is the row the caller wrote into its view before this call.</summary>
+    public Task<IReadOnlyDictionary<string, Tensor>> PatchAndReplayAsync(int pastLen) => ReplayAtAsync(null, pastLen);
+
+    private async Task<IReadOnlyDictionary<string, Tensor>> ReplayAtAsync(float? tokenId, int pastLen)
     {
         var t1 = await PatchAllAsync(tokenId, pastLen);
         await ReplayStepAsync();
@@ -558,7 +599,13 @@ public sealed class WebGPUDecodeCapture : IDisposable
     /// mapAsync fence orders after the replay, so no separate SynchronizeAsync is needed. Requires
     /// the capture to have been built with an argmax instance.
     /// </summary>
-    public async Task<int> PatchAndDecodeGreedyAsync(float tokenId, int pastLen)
+    public Task<int> PatchAndDecodeGreedyAsync(float tokenId, int pastLen) => DecodeGreedyAtAsync(tokenId, pastLen);
+
+    /// <summary>As <see cref="PatchAndDecodeGreedyAsync(float, int)"/> for a plan recorded with an embedding row (<see cref="TakesEmbeddings"/>): patches the
+    /// cursor only.</summary>
+    public Task<int> PatchAndDecodeGreedyAsync(int pastLen) => DecodeGreedyAtAsync(null, pastLen);
+
+    private async Task<int> DecodeGreedyAtAsync(float? tokenId, int pastLen)
     {
         if (_argmax == null) throw new InvalidOperationException("capture was built without an argmax fold");
         var t1 = await PatchAllAsync(tokenId, pastLen);
@@ -579,7 +626,13 @@ public sealed class WebGPUDecodeCapture : IDisposable
     /// penalty / top-k / top-p on the returned array (the /ai-chat page path). ~vocab*4 bytes per
     /// token; the fence latency dominates, not the bytes.
     /// </summary>
-    public async Task<float[]> PatchAndReadLogitsAsync(float tokenId, int pastLen)
+    public Task<float[]> PatchAndReadLogitsAsync(float tokenId, int pastLen) => ReadLogitsAtAsync(tokenId, pastLen);
+
+    /// <summary>As <see cref="PatchAndReadLogitsAsync(float, int)"/> for a plan recorded with an embedding row (<see cref="TakesEmbeddings"/>): patches the
+    /// cursor only.</summary>
+    public Task<float[]> PatchAndReadLogitsAsync(int pastLen) => ReadLogitsAtAsync(null, pastLen);
+
+    private async Task<float[]> ReadLogitsAtAsync(float? tokenId, int pastLen)
     {
         var t1 = await PatchAllAsync(tokenId, pastLen);
         await ReplayStepAsync();
@@ -613,7 +666,13 @@ public sealed class WebGPUDecodeCapture : IDisposable
     /// position's logits view (vocab floats) for a device sampler (<see cref="Kernels.DeviceSampler"/>), whose
     /// one-int read is then the per-token fence instead of the ~vocab*4-byte logits read.
     /// </summary>
-    public async Task<ArrayView1D<float, Stride1D.Dense>> PatchAndReplayKeepLogitsAsync(float tokenId, int pastLen)
+    public Task<ArrayView1D<float, Stride1D.Dense>> PatchAndReplayKeepLogitsAsync(float tokenId, int pastLen) => ReplayKeepLogitsAtAsync(tokenId, pastLen);
+
+    /// <summary>As <see cref="PatchAndReplayKeepLogitsAsync(float, int)"/> for a plan recorded with an embedding row (<see cref="TakesEmbeddings"/>): patches the
+    /// cursor only.</summary>
+    public Task<ArrayView1D<float, Stride1D.Dense>> PatchAndReplayKeepLogitsAsync(int pastLen) => ReplayKeepLogitsAtAsync(null, pastLen);
+
+    private async Task<ArrayView1D<float, Stride1D.Dense>> ReplayKeepLogitsAtAsync(float? tokenId, int pastLen)
     {
         var t1 = await PatchAllAsync(tokenId, pastLen);
         await ReplayStepAsync();
@@ -623,15 +682,23 @@ public sealed class WebGPUDecodeCapture : IDisposable
         return _lastLogitsView;
     }
 
-    // Shared patch phase: input token + scalar bytes + slot arrays + copy destinations, with the
-    // sub-phase diagnostics. Returns the end-of-patch timestamp.
-    private async Task<long> PatchAllAsync(float tokenId, int pastLen)
+    // Shared patch phase: input token (a token plan) + scalar bytes + slot arrays + copy destinations, with the
+    // sub-phase diagnostics. Returns the end-of-patch timestamp. An embedding plan gets no token: its input is the
+    // caller's row, already written by the time the replay is submitted.
+    private async Task<long> PatchAllAsync(float? tokenId, int pastLen)
     {
+        if (TakesEmbeddings && tokenId != null)
+            throw new InvalidOperationException("this plan was recorded with an embedding row: write the step's row into its view and call the overload that takes only the cursor");
+        if (!TakesEmbeddings && tokenId == null)
+            throw new InvalidOperationException("this plan was recorded with a token id: pass the step's token");
         var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
         int dp = pastLen - _p0;
-        _queue.WriteBuffer(_inputRawBuf, (ulong)_inputRawOfs, BitConverter.GetBytes(tokenId));
-        if (_ple != null)
-            await _ple.FillAsync(_session.PleSource!, (int)tokenId, pastLen, (view, rows) => { var (buf, at) = RawOf((IContiguousArrayView)view.BaseView); _queue.WriteBuffer(buf, (ulong)at, System.Runtime.InteropServices.MemoryMarshal.AsBytes(rows.AsSpan()).ToArray()); });
+        if (tokenId is float token)
+        {
+            _queue.WriteBuffer(_inputRawBuf, (ulong)_inputRawOfs, BitConverter.GetBytes(token));
+            if (_ple != null)
+                await _ple.FillAsync(_session.PleSource!, (int)token, pastLen, (view, rows) => { var (buf, at) = RawOf((IContiguousArrayView)view.BaseView); _queue.WriteBuffer(buf, (ulong)at, System.Runtime.InteropServices.MemoryMarshal.AsBytes(rows.AsSpan()).ToArray()); });
+        }
         var ta = System.Diagnostics.Stopwatch.GetTimestamp();
 
         foreach (var (snap, ofs, v0, slope) in _scalarPatches)
@@ -681,7 +748,7 @@ public sealed class WebGPUDecodeCapture : IDisposable
     {
         try { _stopping?.Dispose(); } catch { }
         try { _plan.Dispose(); } catch { }
-        try { _inputBuf.Dispose(); } catch { }
+        try { _ownedInput?.Dispose(); } catch { }      // an embedding plan's row is the caller's
         try { _ple?.Dispose(); } catch { }
         // Only now: the plan's bind groups read these slots on every replay.
         try { _arena?.Dispose(); } catch { }
