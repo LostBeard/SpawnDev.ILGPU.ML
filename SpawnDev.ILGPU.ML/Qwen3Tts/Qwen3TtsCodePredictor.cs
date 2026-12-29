@@ -22,6 +22,7 @@ public sealed class Qwen3TtsCodePredictor : IDisposable
     readonly GGUFDecodeKVCache _cache;
     readonly FusedDequantMatMul _matmul;
     readonly FusedDequantGather _gather;
+    readonly ElementWiseKernels _ew;
     readonly (MemoryBuffer1D<byte, Stride1D.Dense> Buf, GGMLType Type)[] _heads, _tables;
     readonly MemoryBuffer1D<float, Stride1D.Dense> _rows, _logits, _id;
 
@@ -36,7 +37,7 @@ public sealed class Qwen3TtsCodePredictor : IDisposable
         (MemoryBuffer1D<byte, Stride1D.Dense>, GGMLType)[] heads, (MemoryBuffer1D<byte, Stride1D.Dense>, GGMLType)[] tables, int hidden, int vocab)
     {
         _acc = acc; _session = session; _cache = cache; _heads = heads; _tables = tables; Hidden = hidden; Vocab = vocab;
-        _matmul = new FusedDequantMatMul(acc); _gather = new FusedDequantGather(acc);
+        _matmul = new FusedDequantMatMul(acc); _gather = new FusedDequantGather(acc); _ew = new ElementWiseKernels(acc);
         _rows = acc.Allocate1D<float>(2L * hidden); _logits = acc.Allocate1D<float>(vocab); _id = acc.Allocate1D<float>(1);
     }
 
@@ -122,10 +123,23 @@ public sealed class Qwen3TtsCodePredictor : IDisposable
         return codes;
     }
 
+    /// <summary>Add row codes[g] of codec table g, for every g, to <paramref name="row"/> (<see cref="Hidden"/> wide, on the device): the code
+    /// predictor's part of the talker's next input (the talker adds its own codebook-0 row and the text row).</summary>
+    public void AddCodecRows(int[] codes, ArrayView1D<float, Stride1D.Dense> row)
+    {
+        if (codes.Length != Groups) throw new ArgumentException($"{codes.Length} codes, the code predictor has {Groups} tables", nameof(codes));
+        for (int g = 0; g < Groups; g++)
+        {
+            _id.View.CopyFromCPU(new float[] { codes[g] });
+            _gather.GatherAxis0(_tables[g].Buf.View, _id.View, _rows.View.SubView(0, Hidden), 1, Hidden, Vocab, _tables[g].Type);
+            _ew.AddInPlace(row.SubView(0, Hidden), _rows.View.SubView(0, Hidden), Hidden);
+        }
+    }
+
     public void Dispose()
     {
         _session.DisableGGUFDecode();
-        _session.Dispose(); _cache.Dispose(); _matmul.Dispose(); _gather.Dispose();
+        _session.Dispose(); _cache.Dispose(); _matmul.Dispose(); _gather.Dispose(); _ew.Dispose();
         foreach (var (b, _) in _heads) b.Dispose();
         foreach (var (b, _) in _tables) b.Dispose();
         _rows.Dispose(); _logits.Dispose(); _id.Dispose();
