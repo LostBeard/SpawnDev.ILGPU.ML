@@ -13,12 +13,12 @@ namespace SpawnDev.ILGPU.ML.Tensors;
 public partial class BufferPool
 {
     /// <summary>
-    /// How many bytes may lie idle (returned, not in use) in a pool during a run that has no reuse plan. Null (default): <see cref="DefaultIdleLimitBytes"/> on WebGPU, no limit on the other backends, whose allocations fail when
+    /// How many bytes may lie idle (returned, not in use) in a pool during a run that has no reuse plan. Null (default): <see cref="DefaultIdleLimitBytes"/> on WebGPU except in Safari, no limit on the other backends, whose allocations fail when
     /// the memory is gone and then reclaim. A value applies to every backend; 0 or less turns the limit off.
     /// </summary>
     public static long? IdleLimitBytes;
 
-    /// <summary>The limit on WebGPU when <see cref="IdleLimitBytes"/> is null.</summary>
+    /// <summary>The limit on WebGPU, not in WebKit, when <see cref="IdleLimitBytes"/> is null.</summary>
     public const long DefaultIdleLimitBytes = 32L << 20;
 
     /// <summary>
@@ -42,7 +42,11 @@ public partial class BufferPool
     /// <summary>How often a run waited and disposed idle buffers, and how many bytes that gave back (cumulative, diagnostic).</summary>
     public static long IdleTrims, IdleTrimmedBytes;
 
-    private long IdleLimit => IdleLimitBytes ?? (_accelerator.AcceleratorType == AcceleratorType.WebGPU ? DefaultIdleLimitBytes : 0);
+    /// <summary>
+    /// The limit that applies to this pool, 0: none. NOT in WebKit: there the page is ended when idle buffers are destroyed in the middle of a long run, whatever their amount. MEASURED 2026-12-30, SD-Turbo in Safari 26.4 on a Mac: with the
+    /// limit 8 of 8 runs lost the page, the last sign of life at 3,852 to 4,404 MB of buffers; without it 5 of 5 passed, two of them seen with 6,383 MB. The finer sizes make no difference. Why WebKit does it is not known.
+    /// </summary>
+    internal long IdleLimit => IdleLimitBytes ?? (_accelerator.AcceleratorType == AcceleratorType.WebGPU && !DeviceRoom.InWebKit ? DefaultIdleLimitBytes : 0);
 
     /// <summary>More lies idle than the limit allows, and this run may do something about it: no plan serves it, and no captured graph needs the buffers (<see cref="Pin"/>). Cheap: asked after every node.
     /// <paramref name="alsoIdle"/>: bytes outside the pool that nothing needs any more (replaced scratch of the kernels).</summary>

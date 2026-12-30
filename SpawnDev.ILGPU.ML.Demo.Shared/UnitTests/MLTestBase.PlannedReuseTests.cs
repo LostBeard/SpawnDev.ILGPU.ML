@@ -228,4 +228,27 @@ public abstract partial class MLTestBase
         }
         finally { (BufferPool.IdleLimitBytes, BufferPool.TrackPeaks) = (savedLimit, savedPeaks); }
     });
+
+    /// <summary>
+    /// The limit for idle buffers is on by default on WebGPU and nowhere else, and never in WebKit, where destroying buffers in the middle of a long run ends the page (SD-Turbo in Safari on a Mac, 2026-12-30). Run on that graph with WebKit said to
+    /// be there, nothing is disposed. Added 2026-12-30.
+    /// </summary>
+    [TestMethod]
+    public async Task IdleLimit_IsOffInWebKit() => await RunTest(async accelerator =>
+    {
+        var saved = (DeviceRoom.WebKit, BufferPool.IdleLimitBytes); bool gpu = accelerator.AcceleratorType == AcceleratorType.WebGPU;
+        try
+        {
+            BufferPool.IdleLimitBytes = null; using var pool = new BufferPool(accelerator);
+            DeviceRoom.WebKit = false; if (pool.IdleLimit != (gpu ? BufferPool.DefaultIdleLimitBytes : 0)) throw new Exception($"{accelerator.AcceleratorType}: the limit is {pool.IdleLimit:N0} outside of WebKit");
+            DeviceRoom.WebKit = true; if (pool.IdleLimit != 0) throw new Exception($"{accelerator.AcceleratorType}: the limit is {pool.IdleLimit:N0} in WebKit");
+            // 96 MB returned and idle, three times the limit
+            var held = Enumerable.Range(0, 3).Select(i => pool.Rent(new[] { 8 << 20 }, "idle" + i)).ToList(); foreach (var tensor in held) pool.Return(tensor);
+            if (pool.IdleOverLimit() || pool.TrimIdle() != 0) throw new Exception("idle buffers are disposed in WebKit");
+            DeviceRoom.WebKit = false; if (pool.IdleOverLimit() != gpu) throw new Exception($"{accelerator.AcceleratorType}: 96 MB idle, over the limit: {pool.IdleOverLimit()}");
+            await accelerator.SynchronizeAsync(); long freed = pool.TrimIdle(); if (freed > 0 != gpu) throw new Exception($"{accelerator.AcceleratorType}: {freed:N0} bytes disposed outside of WebKit");
+            return $"{accelerator.AcceleratorType}: off in WebKit, outside {freed >> 20} MB disposed";
+        }
+        finally { (DeviceRoom.WebKit, BufferPool.IdleLimitBytes) = saved; }
+    });
 }
