@@ -181,4 +181,51 @@ public abstract partial class MLTestBase
         }
         finally { BufferPool.PlannedReuse = saved; }
     });
+
+    /// <summary>
+    /// The first run of a model has no plan and used to hold every size's own peak: with a limit for what lies idle it holds less, computes the same bits, and the plan still comes and serves the later runs without a deviation.
+    /// A chain of sizes that double, each used once, is the case the buckets are worst at. Eligible backends only (the others return buffers another way). Added 2026-12-30.
+    /// </summary>
+    [TestMethod]
+    public async Task IdleLimit_FirstRunHoldsLess_SameBits_PlanStillComes() => await RunTest(async accelerator =>
+    {
+        if (!PlannedReuseEligibleFor(accelerator)) throw new UnsupportedTestException($"{accelerator.AcceleratorType} has no planned reuse");
+        const int n = 70_000, steps = 6;   // no power of two: the largest buffers (17.9 MB) then take a finer size than 32 MB
+        Dictionary<string, JsonElement> Axis0() => new() { ["axis"] = JsonSerializer.SerializeToElement(0) };
+        var nodes = new List<GraphNode>(); string last = "x";
+        for (int k = 0; k < steps; k++) { nodes.Add(N("Tanh", new[] { last }, new[] { $"t{k}" })); nodes.Add(N("Concat", new[] { $"t{k}", $"t{k}" }, new[] { $"c{k}" }, Axis0())); last = $"c{k}"; }
+        nodes.Add(N("ReduceMean", new[] { last }, new[] { "m" }, new() { ["keepdims"] = JsonSerializer.SerializeToElement(1) })); nodes.Add(N("Add", new[] { "x", "m" }, new[] { "y" }));
+        ModelGraph MakeGraph() => new() { Name = "idle_limit", Inputs = new() { new() { Name = "x", Shape = new[] { n } } }, Outputs = new() { new() { Name = "y", Shape = new[] { n } } }, Initializers = new(), Nodes = nodes };
+        var rng = new Random(12);
+        using var xBuf = accelerator.Allocate1D(Enumerable.Range(0, n).Select(_ => (float)(rng.NextDouble() * 2 - 1)).ToArray());
+        var inputs = new Dictionary<string, Tensor> { ["x"] = new Tensor(xBuf.View, new[] { n }) };
+        async Task<(float[][] Runs, long FirstPeak, long Trims, long Plans, long Deviations)> Go(long limit)
+        {
+            BufferPool.IdleLimitBytes = limit; long trims = BufferPool.IdleTrims, plans = BufferPool.PlannedReusePlans, dev = BufferPool.PlannedReuseDeviations, peak = 0; var runs = new float[6][];
+            using var ex = new GraphExecutor(accelerator, new GraphCompiler(new OperatorRegistry(accelerator)).Compile(MakeGraph()), new Dictionary<string, Tensor>());
+            for (int r = 0; r < runs.Length; r++)
+            {
+                if (r == 0) BufferPool.ResetPeaks();
+                runs[r] = await (await ex.RunAsync(inputs))["y"].Data.SubView(0, n).CopyToHostAsync();
+                if (r == 0) peak = BufferPool.PeakTotalBytes;
+            }
+            return (runs, peak, BufferPool.IdleTrims - trims, BufferPool.PlannedReusePlans - plans, BufferPool.PlannedReuseDeviations - dev);
+        }
+        var (savedLimit, savedPeaks) = (BufferPool.IdleLimitBytes, BufferPool.TrackPeaks);
+        try
+        {
+            BufferPool.TrackPeaks = true;
+            var without = await Go(0); var with = await Go(4L << 20);
+            if (without.Trims != 0) throw new Exception($"a limit of 0 must turn it off, but it disposed {without.Trims} times");
+            if (with.Trims == 0) throw new Exception("the limit never disposed anything: the test does not reach the case");
+            for (int r = 0; r < with.Runs.Length; r++)
+                for (int i = 0; i < n; i++)
+                    if (BitConverter.SingleToInt32Bits(with.Runs[r][i]) != BitConverter.SingleToInt32Bits(without.Runs[0][i])) throw new Exception($"run {r + 1}: y[{i}] = {with.Runs[r][i]:R}, without the limit {without.Runs[0][i]:R}");
+            if (with.FirstPeak >= without.FirstPeak * 0.6) throw new Exception($"the first run holds {with.FirstPeak:N0} bytes with the limit and {without.FirstPeak:N0} without: expected under 60 %");
+            if (with.Plans != 1 || with.Deviations != 0) throw new Exception($"plans {with.Plans} (expected 1), deviations {with.Deviations} (expected 0)");
+            var line = $"{accelerator.AcceleratorType}: first run {without.FirstPeak >> 20} -> {with.FirstPeak >> 20} MiB, disposed {with.Trims} times, 6 runs the same bits, one plan";
+            Console.WriteLine("[IdleLimit] " + line); return line;
+        }
+        finally { (BufferPool.IdleLimitBytes, BufferPool.TrackPeaks) = (savedLimit, savedPeaks); }
+    });
 }

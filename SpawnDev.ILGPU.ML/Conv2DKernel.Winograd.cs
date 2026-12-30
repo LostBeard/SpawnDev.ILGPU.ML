@@ -50,6 +50,18 @@ public partial class Conv2DKernel
         return true;
     }
 
+    /// <summary>Bytes of scratch buffers that were replaced by larger ones and are only kept because queued work might still read them.</summary>
+    internal long RetiredScratchBytes { get { long n = 0; foreach (var b in _retiredSplitScratch) n += b.LengthInBytes; return n; } }
+
+    /// <summary>Frees the replaced scratch buffers only; the ones in use stay. Same contract as <see cref="ReleaseScratch"/>: every launch so far has finished, and no captured graph may replay one.</summary>
+    internal long FreeRetiredScratch()
+    {
+        long freed = 0;
+        foreach (var b in _retiredSplitScratch) { freed += b.LengthInBytes; try { b.Dispose(); } catch { } }
+        _retiredSplitScratch.Clear();
+        return freed;
+    }
+
     /// <summary>
     /// Frees the Winograd and split-K scratch and every retired scratch buffer; the next conv that needs one allocates again. Call only when every launch issued so
     /// far has finished (InferenceSession.ReleaseWorkingMemory's contract). Returns the bytes freed.

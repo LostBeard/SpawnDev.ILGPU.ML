@@ -680,6 +680,13 @@ public class OperatorRegistry : IDisposable
     /// <summary>Whether a captured graph binds the kernels' scratch.</summary>
     internal bool ScratchPinned => Volatile.Read(ref _scratchPins) > 0;
 
+    /// <summary>Bytes of the convolutions' scratch that larger buffers replaced and <see cref="FreeRetiredScratch"/> would free: 0 while a captured graph exists, which may have been recorded with one of them. A pool's own pin
+    /// (<see cref="Tensors.BufferPool.Pin"/>) does not tell: an executor compiled after the capture has another pool and the same kernels.</summary>
+    internal long RetiredScratchBytes => ScratchPinned ? 0 : Conv2D.RetiredScratchBytes;
+
+    /// <summary>Frees those buffers, under the same rules as <see cref="ReleaseScratch"/>; the scratch in use stays.</summary>
+    internal long FreeRetiredScratch() => ScratchPinned ? 0 : Conv2D.FreeRetiredScratch();
+
     /// <summary>Frees the scratch the kernels keep between runs and allocate again when they need it: Winograd and split-K, channels-last copies, split keys and values, attention's partial results, the packed activations of quantized products. Only when every
     /// launch issued so far has finished. While a captured graph exists (<see cref="PinScratch"/>) nothing is freed: it replays its launches with these buffers. Returns the bytes freed.</summary>
     internal long ReleaseScratch()

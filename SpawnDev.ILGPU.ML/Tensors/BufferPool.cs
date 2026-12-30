@@ -621,7 +621,7 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
     private Tensor RentCore(int[] shape, string? name)
     {
         int count = TensorHelpers.ElementCount(shape);
-        int bucketSize = NextPowerOf2(count);
+        int bucketSize = BucketSize(count);
 
         // DIAGNOSTIC: deterministically inject the production reclaim disposal mid-forward (see
         // ForceReclaimEveryNRents). Only while a run is active (not during weight load) so it exercises the

@@ -121,4 +121,42 @@ public abstract partial class MLTestBase
         }
         return string.Join("; ", report);
     });
+
+    /// <summary>
+    /// A scratch buffer that a larger one replaced used to stay until the kernel was disposed (12-12). It is counted now and can be freed once the queued work is done, without touching the scratch in use: the same convolution
+    /// computes the same bits afterwards and replaces nothing more. Added 2026-12-30 (Depth Anything V2 on WebGPU held 70 MB of them after its first run).
+    /// </summary>
+    [TestMethod]
+    public async Task Conv_RetiredScratch_IsFreed_SameBits() => await RunTest(async accelerator =>
+    {
+        if (accelerator.MaxNumThreadsPerGroup < 256 || accelerator.AcceleratorType == AcceleratorType.WebGL) throw new UnsupportedTestException("256-thread groups");
+        var registry = new Operators.OperatorRegistry(accelerator); var conv = registry.Conv2D; var rng = new Random(77); const int inC = 64, outC = 96;
+        float[] R(long n, double scale) { var a = new float[n]; for (long i = 0; i < n; i++) a[i] = (float)((rng.NextDouble() * 2 - 1) * scale); return a; }
+        var saved = (Conv2DKernel.UseWinograd3x3, Kernels.WasmGemm.Enabled, Conv2DKernel.LargeTileMinGroups, Conv2DKernel.SmallTileMaxGroups, Conv2DKernel.LargeSplitKBelowGroups);
+        try
+        {
+            (Conv2DKernel.UseWinograd3x3, Kernels.WasmGemm.Enabled, Conv2DKernel.LargeTileMinGroups, Conv2DKernel.SmallTileMaxGroups, Conv2DKernel.LargeSplitKBelowGroups) = (true, false, 0, 0, 0);
+            using var wt = accelerator.Allocate1D(R(outC * inC * 9, 1.0 / Math.Sqrt(inC * 9))); using var b = accelerator.Allocate1D(R(outC, 0.1));
+            async Task<float[]> Run(float[] hx, int H, int W)
+            {
+                using var x = accelerator.Allocate1D(hx); using var y = accelerator.Allocate1D<float>((long)outC * H * W);
+                conv.ForwardPadded(x.View, wt.View, b.View, y.View, inC, H, W, outC, 3, 3, 1, 1, 1, 1, 1, batch: 1, activation: Conv2DKernel.ActNone);
+                return await y.View.CopyToHostAsync();
+            }
+            var large = R(inC * 30 * 34, 1.0);
+            await Run(R(inC * 14 * 14, 1.0), 14, 14); var before = await Run(large, 30, 34);
+            long retired = conv.RetiredScratchBytes; if (retired == 0) throw new Exception("the larger convolution replaced no scratch: the test does not reach the case");
+            await accelerator.SynchronizeAsync();
+            registry.PinScratch(+1);   // a captured graph may have been recorded with the replaced buffers
+            if (registry.RetiredScratchBytes != 0 || registry.FreeRetiredScratch() != 0 || conv.RetiredScratchBytes != retired) throw new Exception("replaced scratch was freed while a captured graph binds the kernels' scratch");
+            registry.PinScratch(-1);
+            long freed = registry.FreeRetiredScratch();
+            if (freed != retired || conv.RetiredScratchBytes != 0) throw new Exception($"freed {freed:N0} of {retired:N0} bytes, {conv.RetiredScratchBytes:N0} left");
+            var after = await Run(large, 30, 34);
+            for (int i = 0; i < before.Length; i++) if (BitConverter.SingleToInt32Bits(before[i]) != BitConverter.SingleToInt32Bits(after[i])) throw new Exception($"[{i}] = {after[i]:R}, before {before[i]:R}");
+            if (conv.RetiredScratchBytes != 0) throw new Exception("the same convolution replaced a scratch again");
+            return $"{accelerator.AcceleratorType}: freed {freed >> 10} KiB, the same bits";
+        }
+        finally { conv.ReleaseScratch(); (Conv2DKernel.UseWinograd3x3, Kernels.WasmGemm.Enabled, Conv2DKernel.LargeTileMinGroups, Conv2DKernel.SmallTileMaxGroups, Conv2DKernel.LargeSplitKBelowGroups) = saved; }
+    });
 }

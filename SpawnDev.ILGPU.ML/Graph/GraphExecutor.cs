@@ -5814,6 +5814,11 @@ public class GraphExecutor : IDisposable
             // Flush GPU command buffer periodically (every SyncIntervalNodes, or early when the deferred-release
             // backlog exceeds MaxPendingReleaseBytes) and return the drained buffers. See DrainPointAsync.
             if (DrainDue()) await DrainPointAsync();
+            if (ImmediateReleaseActive && !UseCaptureParamSlots && _pool.IdleOverLimit(_registry?.RetiredScratchBytes ?? 0))   // a run without a plan: see BufferPool.IdleLimit.cs
+            {
+                await _accelerator.SynchronizeAsync();
+                _registry?.FreeRetiredScratch(); _pool.TrimIdle(); workSinceSubmit = 0;
+            }
 
             // DIAGNOSTIC: stop early at requested node count to bisect failures.
             if (BreakAtNode.HasValue && nodeIdx >= BreakAtNode.Value)
