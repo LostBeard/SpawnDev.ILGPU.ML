@@ -66,9 +66,9 @@ public class RoPEOperator(OperatorRegistry reg) : IOnnxOperator
                 return;
             }
         }
-        reg.RoPE.Apply(x.Data, ctx.Outputs[0].Data, rows, headDim, kvOffset,
-            ropeBase, rotaryDim, interleaved, rowsPerPosition, freqFactors);
-        Lengthen(reg, ctx, rows, headDim, rotaryDim, kvOffset, rowsPerPosition);
+        bool stretched = reg.RoPE.Turn(x.Data, ctx.Outputs[0].Data, rows, headDim, kvOffset,
+            ropeBase, rotaryDim, interleaved, rowsPerPosition, freqFactors, ctx.GetFloat("stretch", 0f), Math.Max(1, ctx.GetInt("stretch_every", 1)), FactorsStay(ctx, 1) && FactorsStay(ctx, 3));
+        Lengthen(reg, ctx, rows, headDim, rotaryDim, kvOffset, rowsPerPosition, stretched);
     }
 
     /// <summary>The factors of the frequencies, in[1], or in[3] once the context is longer than long_after (Phi-3): the length of the K/V store decides, and without a store that of the run.</summary>
@@ -79,12 +79,15 @@ public class RoPEOperator(OperatorRegistry reg) : IOnnxOperator
         return given.ElementCount >= rotaryDim / 2 ? given.Data : throw new InvalidOperationException($"{op} freq_factors input must have rotary_dim/2 = {rotaryDim / 2} entries; got {given.ElementCount}.");
     }
 
+    /// <summary>Whether input <paramref name="at"/>, if there is one, is a constant of the model.</summary>
+    internal static bool FactorsStay(OnnxOpContext ctx, int at) => ctx.Inputs.Length <= at || ctx.Inputs[at] == null || ctx.InputNames.Length > at && ctx.ConstantValues != null && ctx.ConstantValues.ContainsKey(ctx.InputNames[at]);
+
     /// <summary>What some kinds multiply the rows with: "magnitude" the turned part of each, "stretch" a row by its position. Both are the same for all of a pair, so the gradient takes them in the same way.</summary>
-    internal static void Lengthen(OperatorRegistry reg, OnnxOpContext ctx, int rows, int headDim, int rotaryDim, int kvOffset, int rowsPerPosition)
+    internal static void Lengthen(OperatorRegistry reg, OnnxOpContext ctx, int rows, int headDim, int rotaryDim, int kvOffset, int rowsPerPosition, bool stretched = false)
     {
         float magnitude = ctx.GetFloat("magnitude", 1f), stretch = ctx.GetFloat("stretch", 0f);
         if (magnitude != 1f) reg.RoPE.ScaleTurned(ctx.Outputs[0].Data, rows, headDim, rotaryDim, magnitude);
-        if (stretch > 0f) reg.RoPE.Stretch(ctx.Outputs[0].Data, rows, headDim, kvOffset, rowsPerPosition, stretch, Math.Max(1, ctx.GetInt("stretch_every", 1)));
+        if (stretch > 0f && !stretched) reg.RoPE.Stretch(ctx.Outputs[0].Data, rows, headDim, kvOffset, rowsPerPosition, stretch, Math.Max(1, ctx.GetInt("stretch_every", 1)));
     }
 }
 

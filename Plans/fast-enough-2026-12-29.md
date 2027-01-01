@@ -17,12 +17,12 @@ TJ says when it is reached; this table only shows it. The one place for these nu
 | Mistral 7B | 4,132 / 4,595 = 90 % | 4,175 / 4,289 = **97 %** | 94.0 / 97.9 = **96 %** (after 5.8.89) | 82.2 / 86.4 = **95 %** |
 | Ministral 3 3B | 7,857 / 8,905 = 88 % | 7,994 / 8,623 = 93 % | 171.0 / 165.5 = **103 %** (after 5.8.89) | 144.6 / 139.3 = **104 %** |
 | Llama 3.2 3B | 8,981 / 9,300 = **97 %** | 8,995 / 8,795 = **102 %** | 182.7 / 187.8 = **97 %** (after 5.8.89) | 150.0 / 156.5 = **96 %** |
-| SmolLM2 1.7B | 14,229 / 14,692 = **97 %** | 15,308 / 13,123 = **117 %** | 301.0 / 329.5 = 91 % (after 5.8.89) | 180.6 / 214.6 = 84 % |
+| SmolLM2 1.7B | 14,229 / 14,692 = **97 %** | 15,308 / 13,123 = **117 %** | 321.0 / 329.5 = **97 %** (after 5.8.89) | 209.2 / 214.6 = **97 %** (after 5.8.89) |
 | Qwen3.5 0.8B | 16,795 / 13,592 = **124 %** (after 5.8.89) | 23,890 / 24,999 = **96 %** (after 5.8.89) | 488.0 / 507.8 = **96 %** (after 5.8.89) | 460.1 / 471.5 = **98 %** (after 5.8.89) |
 
 This morning (2a820cd5), reading 4,000: Gemma 3 4B 100 %, E2B 90, E4B 95, Qwen3 4B 86, Mistral 7B 89, Ministral 3 3B 82, SmolLM2 101, Qwen3.5 0.8B 76.
 
-**Open, largest first:** Qwen3.5 0.8B reading 4,000 tokens and writing, SmolLM2 writing, 256 tokens of Ministral, Mistral and Qwen3.
+**Open, largest first (01-01):** reading 256 tokens with Ministral 3 3B (88 %) and Mistral 7B (90 %), reading 4,000 with Ministral (93 %); then Qwen3 4B at 256 (95 %) and shorter prompts. The rotation (RoPE) is done and brought about 1 % on Ministral; what is left there are the matrices, Q6_K above all.
 
 **Short prompts, reading, Qwen3 4B on the RTX 4070:** 16 tokens 922 / 1,768 = 52 %, 40: 1,988 / 3,376 = 59 %, 100: 4,147 / 5,135 = 81 % (1e6d4117). Since 3394433b 16 tokens read at 1,561 and 40 at 2,160 at a context of 2,048 (88 and 64 % of the same bar).
 
@@ -883,3 +883,4 @@ What follows from it:
 - Convolution and norms of a delta net layer in one launch (`TryConvAndNorm`, GGUF_CONV_NORM=0 is the A/B): 446.7 -> 453.2, three rounds by turns. More sets a group for the joined gate and up: no gain (11.8 us now, 12.1).
 - A delta net layer's four input matrices in one launch (`ForwardMixedRow`): 15.4 us instead of 12.9 + 4.0 + 2.7 + 2.7 and three gaps; 450.8 -> 488.0 tokens/s, 364 -> 292 launches a token (with the norms in the convolution). A kernel parameter that is a struct of structs with views does not compile for CUDA in ILGPU 5.4.103: flat fields.
 - Qwen3.5 9B (4,096 wide): one launch gains nothing for a token (77.7, without 78.0), the joined graph step does for a prompt of 256: 3,192 -> 3,407 tokens/s, two rounds by turns; 2,000 tokens 3,766 and 3,768. Card time by operator: the products take as long, one wait of 1.5 ms before a Mul is gone; that explains a part of the 5 ms only.
+- SmolLM2 1.7B, attention of a written token (`OwnKeysImpl`: 32 heads of 64, none shares keys): 96.7 -> 72.6 us a layer behind 4,000 tokens (347 -> 451 GB/s), 15.9 -> 8.0 behind 256. Tried before it: the groups of `LongKeysImpl` head by head or chunk by chunk, 2 % apart for SmolLM2, the same for Llama 3.2 3B.

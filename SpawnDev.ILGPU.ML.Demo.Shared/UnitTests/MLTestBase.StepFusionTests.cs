@@ -138,19 +138,45 @@ public abstract partial class MLTestBase
         using var rope = new RoPEKernel(accelerator); var rng = new Random(17); float[] R(int n) => Enumerable.Range(0, n).Select(_ => rng.NextSingle() * 6 - 3).ToArray();
         foreach (var (positions, H, KvH, D, turned, neighbours, start, theta, withFactors) in new[]
             { (1, 8, 4, 256, 256, false, 300, 1e6f, false), (1, 8, 1, 256, 256, false, 4097, 1e4f, false), (5, 32, 8, 128, 128, true, 0, 1e6f, false), (3, 4, 2, 64, 16, false, 77, 1e4f, false), (2, 8, 1, 512, 512, false, 1000, 1e6f, true), (7, 2, 2, 48, 24, true, 9, 1e4f, true),
-              (33, 8, 2, 64, 64, false, 1000, 1e6f, true), (40, 32, 8, 128, 128, true, 0, 1e6f, false), (64, 4, 1, 48, 24, false, 4097, 1e4f, false), (36, 2, 2, 48, 24, true, 9, 1e4f, true) })      // from 32 positions on the angles come from a table
+              (33, 8, 2, 64, 64, false, 1000, 1e6f, true), (40, 32, 8, 128, 128, true, 0, 1e6f, false), (64, 4, 1, 48, 24, false, 4097, 1e4f, false), (36, 2, 2, 48, 24, true, 9, 1e4f, true), (300, 32, 8, 128, 128, false, 70, 1e6f, false), (40, 4, 4, 72, 72, false, 0, 1e4f, true) })      // from 32 positions on the angles come from a table
         {
             int qRows = positions * H, kRows = positions * KvH; using var q = accelerator.Allocate1D(R(qRows * D)); using var k = accelerator.Allocate1D(R(kRows * D)); using var f = accelerator.Allocate1D(Enumerable.Range(0, turned / 2).Select(i => 1f + i % 9).ToArray());
             using var q1 = accelerator.Allocate1D<float>(qRows * D); using var k1 = accelerator.Allocate1D<float>(kRows * D); using var q2 = accelerator.Allocate1D<float>(qRows * D); using var k2 = accelerator.Allocate1D<float>(kRows * D);
             ArrayView1D<float, Stride1D.Dense>? factors = withFactors ? f.View : null;
             using var q3 = accelerator.Allocate1D<float>(qRows * D); bool table = RoPEKernel.AnglesFirst;
             try { RoPEKernel.AnglesFirst = false; rope.Apply(q.View, q1.View, qRows, D, start, theta, turned, neighbours, H, factors); rope.Apply(k.View, k1.View, kRows, D, start, theta, turned, neighbours, KvH, factors); } finally { RoPEKernel.AnglesFirst = table; }
-            rope.Apply(q.View, q3.View, qRows, D, start, theta, turned, neighbours, H, factors);
+            long wideBefore = rope.WideTurnCalls; rope.Apply(q.View, q3.View, qRows, D, start, theta, turned, neighbours, H, factors); bool wide = accelerator.AcceleratorType == AcceleratorType.Cuda && positions >= 32 && turned == D && !neighbours;
+            if (rope.WideTurnCalls - wideBefore != (wide ? 1 : 0)) throw new Exception($"{positions} positions, heads of {D}, {turned} turned: {rope.WideTurnCalls - wideBefore} turns with four pairs a thread, expected {wide}");
             rope.ApplyPair(q.View, k.View, q2.View, k2.View, qRows, kRows, D, start, theta, turned, neighbours, H, KvH, factors); await accelerator.SynchronizeAsync();
             foreach (var (what, one, both, count) in new[] { ("queries", q1, q2, qRows * D), ("keys", k1, k2, kRows * D), ("queries by themselves", q1, q3, qRows * D) })
             {
                 var a = await one.CopyToHostAsync<float>(0, count); var b = await both.CopyToHostAsync<float>(0, count); if (a.All(v => v == 0f)) throw new Exception("only zeros");
                 for (int i = 0; i < count; i++) if (BitConverter.SingleToInt32Bits(a[i]) != BitConverter.SingleToInt32Bits(b[i])) throw new Exception($"{positions} positions, {H}/{KvH} heads of {D}, {turned} turned, from {start}: {what}[{i}] = {b[i]:R}, alone {a[i]:R}");
+            }
+        }
+    });
+
+    /// <summary>A prompt's turn with Mistral 3's stretch in the table of angles against the turn and the stretch one after the other, by itself and as a pair; the table serves the next layer and is made anew for another place, other factors and another stretch.</summary>
+    [TestMethod]
+    public async Task RoPE_StretchInTheTable_AndTheTableIsKept() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType == AcceleratorType.WebGL) throw new UnsupportedTestException("no table of angles on WebGL");
+        const int positions = 90, H = 8, KvH = 2, D = 64, every = 16; using var rope = new RoPEKernel(accelerator); var rng = new Random(18); float[] R(int n) => Enumerable.Range(0, n).Select(_ => rng.NextSingle() * 6 - 3).ToArray();
+        using var q = accelerator.Allocate1D(R(positions * H * D)); using var k = accelerator.Allocate1D(R(positions * KvH * D)); using var f = accelerator.Allocate1D(Enumerable.Range(0, D / 2).Select(i => 1f + i % 9).ToArray());
+        using var q1 = accelerator.Allocate1D<float>(q.Length); using var k1 = accelerator.Allocate1D<float>(k.Length); using var q2 = accelerator.Allocate1D<float>(q.Length); using var k2 = accelerator.Allocate1D<float>(k.Length); using var q3 = accelerator.Allocate1D<float>(q.Length);
+        long tables = 0;
+        foreach (var (start, stretch, withFactors) in new[] { (0, .1f, false), (70, .1f, false), (70, .3f, false), (70, .3f, true), (70, 0f, true), (0, .1f, false) })      // the first kind again: five kinds and four places, so it is made anew
+        {
+            ArrayView1D<float, Stride1D.Dense>? factors = withFactors ? f.View : null; bool table = RoPEKernel.AnglesFirst;
+            try { RoPEKernel.AnglesFirst = false; rope.Apply(q.View, q1.View, positions * H, D, start, 1e6f, D, false, H, factors); rope.Apply(k.View, k1.View, positions * KvH, D, start, 1e6f, D, false, KvH, factors); } finally { RoPEKernel.AnglesFirst = table; }
+            if (stretch > 0f) { rope.Stretch(q1.View, positions * H, D, start, H, stretch, every); rope.Stretch(k1.View, positions * KvH, D, start, KvH, stretch, every); }
+            for (int layer = 0; layer < 2; layer++)
+                if (!rope.TurnPair(q.View, k.View, q2.View, k2.View, positions * H, positions * KvH, D, start, 1e6f, D, false, H, KvH, factors, stretch, every, true) || !rope.Turn(q.View, q3.View, positions * H, D, start, 1e6f, D, false, H, factors, stretch, every, true)) throw new Exception("the stretch was left to the caller");
+            if (rope.AnglesKept != ++tables) throw new Exception($"{rope.AnglesKept} tables for {tables} kinds of turns"); await accelerator.SynchronizeAsync();
+            foreach (var (what, one, both) in new[] { ("queries", q1, q2), ("keys", k1, k2), ("queries by themselves", q1, q3) })
+            {
+                var a = await one.CopyToHostAsync<float>(0, one.Length); var b = await both.CopyToHostAsync<float>(0, both.Length); if (a.All(v => v == 0f)) throw new Exception("only zeros");
+                for (int i = 0; i < a.Length; i++) if (!(Math.Abs(a[i] - b[i]) < 5e-6f)) throw new Exception($"from {start}, stretch {stretch}, factors {withFactors}: {what}[{i}] = {b[i]:R}, one after the other {a[i]:R}");
             }
         }
     });
