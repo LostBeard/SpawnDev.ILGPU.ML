@@ -205,7 +205,9 @@ public class MatMulGroupOperator(OperatorRegistry reg) : IOnnxOperator
                 if (small.Length is 2 or 3 && reg.FusedDequant.ForwardJoinedRow(x.Data, small.Select(i => ws[i]).ToArray(), GGUF.GGMLType.Q8_0, small.Select(i => ns[i]).ToArray(), small.Select(i => outs[i]).ToArray(), K)) done = small;
             }
         }
-        var mm = reg.Resolve("MatMul");
+        var mm = reg.Resolve("MatMul"); var quantized = reg.FusedDequant; bool alike = M > 1 && ctx.QuantizedWeights != null; if (alike) quantized.SameInput = true;
+        try
+        {
         for (int i = 0; i < n; i++)
             if (!done.Contains(i)) mm.Execute(new OnnxOpContext
             {
@@ -224,6 +226,8 @@ public class MatMulGroupOperator(OperatorRegistry reg) : IOnnxOperator
                 ScopeTensors = ctx.ScopeTensors,
                 IntegerTensorNames = ctx.IntegerTensorNames,
             });
+        }
+        finally { if (alike) quantized.SameInput = false; }
     }
 }
 

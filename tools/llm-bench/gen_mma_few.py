@@ -16,6 +16,7 @@ llama.cpp's mul_mat_q_few (ggml-cuda/mmq-few.cu, MIT licence), on our own layout
     (FusedDequantMatMul.FewParts);
   - 33 to 64 rows: the warps of a group fill and read one ring together and share the rows, not K: three warps of 16 rows or two of 32 (SPLIT). Each weight is still read once, but unpacked by every warp: Q6_K, where that is most of the work, was 11 to 25 % slower than
     MmaS8Gemm's tiles in every form. A second group for the rows 32 .. 63, which finds the weights in the L2 cache, was slower for both;
+  - Q4_0: eight blocks of 18 bytes lie where Q4_K has one of 144, so the ring is the same; a thread's word of a block holds its weights 4t .. 4t + 3 and, in the high nibbles, 16 + 4t on, which is the order of the rows for Q6_K (not paired). No minima;
   - gate and up are two matrices in one launch, a kernel of its own multiplies their results. With both in a group of eight warps a core has room for one group, with four for three: 24 rows of 3072 -> 2 x 8192 took 101 us (RTX 4070).
 """
 import sys
@@ -57,12 +58,12 @@ def results(two, ncg, W=1):
     w("")
 
 
-def few(two, ncg, U, S, W=1):
+def few(two, ncg, U, S, W=1, zero=False):          # zero: Q4_0, eight blocks of 18 bytes in the place of one of 144
     who, together = ("chunk", "Group") if W > 1 else ("lane", "Warp"); mine = lambda a: f"warp * {ncg // 2 * a} + " if W > 1 else ""
     tiles, lines = (ncg + 1) // 2, 9 * U            # 16-row tiles of the rounded rows; lines of 16 bytes of a column in a stage
     copies = (16 * lines + 32 * W - 1) // (32 * W)  # of a thread for a stage
-    name = f"Q4KRows{8 * ncg * W}" + ("OfTwo" if two else "")
-    w(f"    /// <summary>Up to {8 * ncg} rows, stages of {256 * U} weights, {S} of them{'; two matrices of the same shape, the second one behind the first in the grid and its results behind those of the first' if two else ''}. grid = columns / 16, group = 32 x parts threads, <see cref=\"SharedOf{8 * ncg}\"/> of shared memory a warp.</summary>")
+    name = f"{'Q40' if zero else 'Q4K'}Rows{8 * ncg * W}" + ("OfTwo" if two else "")
+    w(f"    /// <summary>{'Q4_0: ' if zero else ''}Up to {8 * ncg * W} rows, stages of {256 * U} weights, {S} of them{'; two matrices of the same shape, the second one behind the first in the grid and its results behind those of the first' if two else ''}. grid = columns / 16, group = 32 x parts threads, <see cref=\"SharedOf{8 * ncg}\"/> of shared memory a warp.</summary>")
     w(f"    public static unsafe void {name}(ArrayView<W16> A, FV S, ArrayView<uint> Z, FV up, ArrayView<W16> Wg, " + ("ArrayView<W16> Wu, " if two else "") + "FV C, int M, int K, int N, int parts)")
     w("    {")
     w("        int warp = Group.IdxX >> 5, lane = Group.IdxX & 31, g = lane >> 2, t = lane & 3, units = K >> 8, " + ("columns = (N + 15) >> 4, second = Grid.IdxX / columns, first = (Grid.IdxX - second * columns) * 16" if two else "first = Grid.IdxX * 16") + "; var shared = SharedMemory.GetDynamic<float>();")
@@ -79,12 +80,13 @@ def few(two, ncg, U, S, W=1):
         w(f"{ind}}}")
 
     def sums(unit, ind):            # the sums of the eight blocks of 32
+        if zero: return
         w(f"{ind}{{ int at = {unit}; ulong z = pZ + (ulong)((at >> 1) * 2048); bool odd = (at & 1) != 0;")
         for m in range(tiles):
             w(f'{ind}  {{ CudaAsm.Emit("ld.global.v4.b32 {{%0, %1, %2, %3}}, [%4+{m * 512}];", out uint v0, out uint v1, out uint v2, out uint v3, z); z{2 * m} = odd ? v2 : v0;' + (f" z{2 * m + 1} = odd ? v3 : v1;" if 2 * m + 1 < ncg else "") + " }")
         w(f"{ind}}}")
 
-    w("        uint " + ", ".join(f"b{ks}{c}{e} = 0" for ks in range(2) for c in range(ncg) for e in range(2)) + ", " + ", ".join(f"z{c} = 0" for c in range(ncg)) + ";")
+    w("        uint " + ", ".join(f"b{ks}{c}{e} = 0" for ks in range(2) for c in range(ncg) for e in range(2)) + ("" if zero else ", " + ", ".join(f"z{c} = 0" for c in range(ncg))) + ";")
     w("        float " + ", ".join(f"d{ks}{c}{e} = 0f" for ks in range(2) for c in range(ncg) for e in range(2)) + ";")
     for c in range(ncg): w("        float " + ", ".join(f"c{c}{i} = 0f" for i in range(4)) + ";")
     w(f"        int begin = {'0' if W > 1 else f'warp * {U}'}, stride = {U if W > 1 else f'parts * {U}'};")
@@ -102,10 +104,25 @@ def few(two, ncg, U, S, W=1):
     w(f"{I}int later = unit + {S - 1} * stride, free = stage + {S - 1}; if (free >= {S}) free -= {S};")
     w(f"{I}if (later < units)"); copy("free", "later", I)
     w(f'{I}CudaAsm.Emit("cp.async.commit_group;"); CudaAsm.Emit("cp.async.wait_group {S - 1};"); {together}.Barrier();')
-    w(f"{I}bool more = unit + stride < units; ulong at0 = own + (ulong)(stage * {16 * lines * 16}), low = at0 + (ulong)(16 + 8 * t), an = a + (ulong)(stride * 16384), sn = s + (ulong)(stride * 2048);")
+    w(f"{I}bool more = unit + stride < units; ulong at0 = own + (ulong)(stage * {16 * lines * 16}), low = at0 + (ulong)({'4 * t' if zero else '16 + 8 * t'}), an = a + (ulong)(stride * 16384), sn = s + (ulong)(stride * 2048);")
     for k in range(U):
         w(f"{I}{{")
         J = I + "    "
+        if zero:
+            for bl in range(8):
+                ks = bl & 1; at = [r * 8 * lines * 16 + k * 144 + 18 * bl for r in range(2)]
+                w(f"{J}{{")
+                for r in range(2): w(f'{J}    CudaAsm.Emit("ld.shared.u16 %0, [%1+{at[r]}];", out int e{r}, at0); float x{r} = KernelBits.HalfBits(e{r} & 0xFFFF), o{r} = {MOVED} * x{r}; uint w{r} = Word(low + {at[r] + 2}), a{r}0 = Nibbles(w{r} & 0x0F0F0F0Fu), a{r}1 = Nibbles((w{r} >> 4) & 0x0F0F0F0Fu);')
+                for c in range(ncg):
+                    w(f'{J}    {{ CudaAsm.Emit("{mma32f}", out int h0, out int h1, out int h2, out int h3, a00, a10, a01, a11, b{ks}{c}0, b{ks}{c}1);')
+                    for i in range(4): w(f"{J}      c{c}{i} = float.MultiplyAddEstimate(d{ks}{c}{i & 1}, float.MultiplyAddEstimate(x{i >> 1}, Interop.IntAsFloat((uint)h{i}), o{i >> 1}), c{c}{i});")
+                    w(f"{J}    }}")
+                if k + 1 < U or bl < 6: rows(ncg, ks, 8 * k + bl + 2, J + "    ")
+                else:
+                    w(f"{J}    if (more)"); w(f"{J}    {{"); rows(ncg, ks, ks, J + "        ", "n"); w(f"{J}    }}")
+                w(f"{J}}}")
+            w(f"{I}}}")
+            continue
         for r in range(2):
             w(f'{J}CudaAsm.Emit("ld.shared.v4.b32 {{%0, %1, %2, %3}}, [%4+{r * 8 * lines * 16 + k * 144}];", out int ha{r}, out int hb{r}, out int hc{r}, out int hd{r}, at0);')
             w(f"{J}float dq{r} = KernelBits.HalfBits(ha{r} & 0xFFFF), dm{r} = KernelBits.HalfBits((ha{r} >> 16) & 0xFFFF); int s{r}0 = hb{r} & 0x3F3F3F3F, s{r}1 = (hd{r} & 0x0F0F0F0F) | ((hb{r} >> 2) & 0x30303030);")
@@ -114,7 +131,7 @@ def few(two, ncg, U, S, W=1):
             cs = [f"c{c}{i}" for i in range(4)]
             w(f'{J}{{ CudaAsm.Emit("{mma8}", out float v0, out float v1, out float v2, out float v3, n0, n1, z{c}, {", ".join(cs)}); ' + " ".join(f"{x} = v{i};" for i, x in enumerate(cs)) + " }")
         if k + 1 < U: sums(f"unit + {k + 1}", J)
-        else: w(f"{J}if (more)"); sums("unit + stride", J)
+        elif not zero: w(f"{J}if (more)"); sums("unit + stride", J)
         for p in range(4):
             w(f"{J}{{")
             for r in range(2): w(f'{J}    CudaAsm.Emit("ld.shared.v2.b32 {{%0, %1}}, [%2+{r * 8 * lines * 16 + k * 144 + 32 * p}];", out uint w{r}0, out uint w{r}1, low);')
@@ -241,11 +258,16 @@ w("")
 for c, (u, s) in STAGES.items():
     few(False, c, u, s); few(True, c, u, s)
 for c in STAGES: few6(c, STAGES6)
+for c, (u, s) in STAGES.items():
+    few(False, c, u, s, 1, True); few(True, c, u, s, 1, True)
 for c, W, u, s in SPLIT.values():
-    few(False, c, u, s, W); few(True, c, u, s, W)
+    few(False, c, u, s, W); few(True, c, u, s, W); few(False, c, u, s, W, True); few(True, c, u, s, W, True)
 w("    // a word of a Q6_K block in shared memory, where it may begin in the middle of one")
 w("    [MethodImpl(MethodImplOptions.AggressiveInlining)]")
 w("    private static uint Word(ulong at) { CudaAsm.Emit(\"{ .reg .u32 l, h; ld.shared.u16 l, [%1]; ld.shared.u16 h, [%1+2]; shl.b32 h, h, 16; or.b32 %0, l, h; }\", out uint value, at); return value; }")
+w("    // four bytes 0 .. 15 less 8 each")
+w("    [MethodImpl(MethodImplOptions.AggressiveInlining)]")
+w("    private static uint Nibbles(uint v) => ((v | 0x80808080u) - 0x08080808u) ^ 0x80808080u;")
 w("    // four bytes 0 .. 63 less 32 each")
 w("    [MethodImpl(MethodImplOptions.AggressiveInlining)]")
 w("    private static uint Signed(uint v) => ((v | 0x80808080u) - 0x20202020u) ^ 0x80808080u;")

@@ -86,6 +86,16 @@ medians of 8 rounds after 3 (Chrome: `_ChatSpeed_Benchmark`; CUDA: `GGUFSPEED`).
 | Gemma 4 E4B Q4_K_M | 99.3 / 122.4 = **81 %** | 95.1 / 118.5 = **80 %** | 2,856 / 8,498 = **34 %** | 2,830 / 10,397 = **27 %** | 90 / 1,413 ms |
 | Qwen3 4B Q4_K_M | 133.3 / 144.1 = **93 %** | 114.0 / 120.6 = **95 %** | 2,358 / 7,650 = **31 %** | 1,556 / 7,258 = **21 %** | 109 / 2,571 ms |
 
+**Since then, Chrome alone** (Data, 2027-01-01, 15:16, RTX 4070, `data/prompt-bytes` before its commit; the desktop side was not measured again, the shares are against the table above). Attention in pairs of fp16 (04:14), then heads of 512 (Gemma 4's global layers) on the kernels for prompts:
+
+| Model | Reading 4,000: table, 04:14, 15:16 | Share of the desktop | First token, 4,000 | Writing behind 4,000 |
+|---|---|---|---|---|
+| Gemma 4 E2B Q4_0 | 7,494, 7,624, **9,773** | **35 %** | 409 ms | 163.6 |
+| Gemma 4 E4B Q4_K_M | 2,830, 2,853, **3,208** | **31 %** | 1,247 ms | 96.9 |
+| Qwen3 4B Q4_K_M | 1,556, 1,787, not measured since | 25 % (04:14) | | 114.3 (04:14) |
+
+Chrome on an RTX 2060 (NV1080), 4,000 read: E2B 2,618 -> 3,860 (with the large tile for 16-bit weights, which the RTX 4070's numbers do not have yet), Qwen3 4B 681 -> 704 (attention's output in fours). Where the time of Qwen3 4B's 4,000 tokens goes there: products about 61 %, attention 32 %.
+
 On 12-29 (5.8.89-local.2) Chrome read 256 tokens at 1,012 (Gemma 3 4B), 1,303 (E2B), 820 (E4B) and 1,034 (Qwen3 4B) and wrote 54, 66, 40 and 66. What is left is reading: the desktop has tensor cores, the browser has packed dot products of bytes.
 
 **Missing for a clean table:** both sides in one session at a context of 8,192, 256 and 4,000 tokens, on the RTX 4070; Ministral 3 3B's bar there; the bar for the small models on the RTX 4070; Dory 2.0 has none (llama.cpp cannot load it).

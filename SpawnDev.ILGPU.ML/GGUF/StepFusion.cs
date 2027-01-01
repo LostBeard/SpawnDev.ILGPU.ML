@@ -13,7 +13,7 @@ namespace SpawnDev.ILGPU.ML.GGUF;
 /// <item>The RoPE of a block's queries and of its keys: RoPEPair.</item>
 /// <item>The products of one input with several matrices (q, k and v; gate and up; the four of a delta net layer): MatMulGroup with one_row, one launch for a token.</item>
 /// <item>A gate and an up product and their activation (GeGLU, SwiGLU): GatedMatMul, where a prompt computes the three in one launch.</item>
-/// <item>Gemma 4's product down to its per-layer width, the block's part of the per-layer row and their GeGLU: DenseGate.</item>
+/// <item>Gemma 4's product down to its per-layer width, the block's part of the per-layer row and their GeGLU: DenseGate; for a matrix that is not joined so, the GeGLU reads its part of the table itself.</item>
 /// </list>
 /// Env GGUF_STEP_FUSION=0 or <see cref="Enabled"/> is the A/B.
 /// </summary>
@@ -25,8 +25,8 @@ public static class StepFusion
     /// <summary>Joins what can be joined; returns how many steps are gone. <paramref name="weights"/>: the values of the small constants. <paramref name="oneLaunch"/>: the type of a matrix that may be
     /// multiplied in one launch with others of its type and input; null: this one may not. <paramref name="gated"/>: the same for a gate and an up matrix with their activation.
     /// <paramref name="mixed"/>: the type of a matrix that may be multiplied in one launch with others of other types.
-    /// <paramref name="dense"/>: whether a matrix may be joined with the gelu and the part of a table behind it.</summary>
-    public static int Apply(ModelGraph graph, IReadOnlyDictionary<string, float[]> weights, bool normAdd = true, Func<string, GGMLType?>? oneLaunch = null, Func<string, GGMLType?>? gated = null, Func<string, bool>? dense = null, Func<string, GGMLType?>? mixed = null)
+    /// <paramref name="dense"/>: whether a matrix may be joined with the gelu and the part of a table behind it. <paramref name="parts"/>: a GeGLU reads its part of a table itself (attribute start), without the Slice.</summary>
+    public static int Apply(ModelGraph graph, IReadOnlyDictionary<string, float[]> weights, bool normAdd = true, Func<string, GGMLType?>? oneLaunch = null, Func<string, GGMLType?>? gated = null, Func<string, bool>? dense = null, Func<string, GGMLType?>? mixed = null, bool parts = false)
     {
         var nodes = graph.Nodes; int before = nodes.Count;
         var readers = new Dictionary<string, List<GraphNode>>();
@@ -105,6 +105,7 @@ public static class StepFusion
         if (gone.Count > 0) graph.Nodes = nodes.Where(n => !gone.Contains(n)).Select(n => instead.GetValueOrDefault(n, n)).ToList();
         if (gated != null) JoinGates(graph, outputs, gated);
         if (dense != null) JoinTables(graph, outputs, dense);
+        if (parts) JoinParts(graph, outputs);
         return before - graph.Nodes.Count;
     }
 
@@ -124,6 +125,22 @@ public static class StepFusion
             instead[act] = new GraphNode { OpType = "DenseGate", Inputs = { product.Inputs[0], product.Inputs[1], part.Inputs[0] }, Outputs = { act.Outputs[0] }, Attributes = attributes }; gone.Add(product); gone.Add(part);
         }
         if (gone.Count > 0) graph.Nodes = graph.Nodes.Where(n => !gone.Contains(n)).Select(n => instead.GetValueOrDefault(n, n)).ToList();
+    }
+
+    // gelu(a) * table[.., start ..]: the table is older than its part
+    private static void JoinParts(ModelGraph graph, HashSet<string> outputs)
+    {
+        var maker = new Dictionary<string, GraphNode>(); var reads = new Dictionary<string, int>(); var gone = new HashSet<GraphNode>(ReferenceEqualityComparer.Instance);
+        foreach (var n in graph.Nodes) { foreach (string o in n.Outputs) maker[o] = n; foreach (string i in n.Inputs) reads[i] = reads.GetValueOrDefault(i) + 1; }
+        static long? One(GraphNode n, string name) => n.Attributes != null && n.Attributes.TryGetValue(name, out var v) && v.ValueKind == JsonValueKind.Array && v.GetArrayLength() == 1 ? v[0].GetInt64() : null;
+        foreach (var act in graph.Nodes)
+        {
+            if (act.OpType != "GeGLU" || act.Inputs.Count != 2 || outputs.Contains(act.Inputs[1]) || reads.GetValueOrDefault(act.Inputs[1]) != 1 || !maker.TryGetValue(act.Inputs[1], out var part) || part.OpType != "Slice" || part.Inputs.Count != 1 || act.Attributes?.ContainsKey("start") == true) continue;
+            if (One(part, "axes") != 2 || One(part, "steps") != 1 || One(part, "starts") is not { } start || start < 0 || One(part, "ends") is not { } end || end <= start || end > int.MaxValue) continue;
+            var attributes = act.Attributes == null ? new Dictionary<string, JsonElement>() : new Dictionary<string, JsonElement>(act.Attributes); attributes["start"] = MLJson.ToElement(start); attributes["width"] = MLJson.ToElement(end - start);
+            act.Attributes = attributes; act.Inputs[1] = part.Inputs[0]; gone.Add(part);
+        }
+        if (gone.Count > 0) graph.Nodes = graph.Nodes.Where(n => !gone.Contains(n)).ToList();
     }
 
     // where the activation stood: the products need nothing but the input, which is older than both

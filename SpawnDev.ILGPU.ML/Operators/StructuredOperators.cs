@@ -9,6 +9,7 @@ namespace SpawnDev.ILGPU.ML.Operators;
 public partial class MatMulOperator(OperatorRegistry reg) : IOnnxOperator
 {
     public string OpType => "MatMul";
+    private static readonly bool ChecksBuffers = System.Environment.GetEnvironmentVariable("GGUF_MM_CHECK") == "1";
     public int[][] InferOutputShapes(int[][] inputs, Dictionary<string, object> attrs)
         => new[] { OutputShape(inputs[0], inputs[1]) };
 
@@ -80,7 +81,7 @@ public partial class MatMulOperator(OperatorRegistry reg) : IOnnxOperator
             // Tensor.Shape is settable post-construction, so ElementCount can claim more elements
             // than the view actually backs — the exact blind spot that hid the 2026-06-12 recompile
             // fault (ElementCount said 20480, and the real problem was elsewhere entirely).
-            if (System.Environment.GetEnvironmentVariable("GGUF_MM_CHECK") == "1"
+            if (ChecksBuffers
                 && (a.Data.Length < (long)M * K || ctx.Outputs[0].Data.Length < (long)M * N))
                 Console.WriteLine($"[MatMul-Q] BUFFER MISMATCH '{bName}': a.Data={a.Data.Length} (need M*K={(long)M * K}), " +
                     $"out.Data={ctx.Outputs[0].Data.Length} (need M*N={(long)M * N}), M={M},K={K},N={N}, " +

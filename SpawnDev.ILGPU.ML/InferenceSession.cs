@@ -2454,7 +2454,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         onProgress?.Invoke("build_graph", 0);
         var (graph, cpuWeightsAll, quantizedWeightsTyped, transposeOnUpload, lowPWeightsTyped) = GGUF.GGUFGraphBuilder.BuildGraph(ggufModel, acceptInputsEmbeds, lastPositionLogits);
         graphTransform?.Invoke(graph, cpuWeightsAll);
-        if (GGUF.StepFusion.Enabled) GGUF.StepFusion.Apply(graph, cpuWeightsAll, accelerator.AcceleratorType != AcceleratorType.WebGL, Kernels.FusedDequantMatMul.OneLaunch(accelerator, n => quantizedWeightsTyped.TryGetValue(n, out var q) ? q.Type : null), Kernels.FusedDequantMatMul.GatedTypes(accelerator, n => quantizedWeightsTyped.TryGetValue(n, out var q) ? q.Type : null), Kernels.DenseRows.Joins(accelerator, quantizedWeightsTyped.ContainsKey), mixed: Kernels.FusedDequantMatMul.MixedLaunch(accelerator, n => quantizedWeightsTyped.TryGetValue(n, out var q) ? q.Type : null));
+        if (GGUF.StepFusion.Enabled) GGUF.StepFusion.Apply(graph, cpuWeightsAll, accelerator.AcceleratorType != AcceleratorType.WebGL, Kernels.FusedDequantMatMul.OneLaunch(accelerator, n => quantizedWeightsTyped.TryGetValue(n, out var q) ? q.Type : null), Kernels.FusedDequantMatMul.GatedTypes(accelerator, n => quantizedWeightsTyped.TryGetValue(n, out var q) ? q.Type : null), Kernels.DenseRows.Joins(accelerator, quantizedWeightsTyped.ContainsKey), mixed: Kernels.FusedDequantMatMul.MixedLaunch(accelerator, n => quantizedWeightsTyped.TryGetValue(n, out var q) ? q.Type : null), parts: true);
         onProgress?.Invoke("build_graph", 100);
 
         // Extract small constant values
@@ -2761,9 +2761,9 @@ public partial class InferenceSession : IDisposable, IDeviceSized
         graphTransform?.Invoke(graph, cpuWeightsAll);   // as CreateFromGGUF(..., graphTransform): before compile and upload
         if (GGUF.StepFusion.Enabled)
         {
-            GGUF.StepFusion.Apply(graph, cpuWeightsAll, accelerator.AcceleratorType != AcceleratorType.WebGL, Kernels.FusedDequantMatMul.OneLaunch(accelerator, n => quantizedWeightsTyped.TryGetValue(n, out var q) ? q.Type : null), Kernels.FusedDequantMatMul.GatedTypes(accelerator, n => quantizedWeightsTyped.TryGetValue(n, out var q) ? q.Type : null), Kernels.DenseRows.Joins(accelerator, quantizedWeightsTyped.ContainsKey), mixed: Kernels.FusedDequantMatMul.MixedLaunch(accelerator, n => quantizedWeightsTyped.TryGetValue(n, out var q) ? q.Type : null));
+            GGUF.StepFusion.Apply(graph, cpuWeightsAll, accelerator.AcceleratorType != AcceleratorType.WebGL, Kernels.FusedDequantMatMul.OneLaunch(accelerator, n => quantizedWeightsTyped.TryGetValue(n, out var q) ? q.Type : null), Kernels.FusedDequantMatMul.GatedTypes(accelerator, n => quantizedWeightsTyped.TryGetValue(n, out var q) ? q.Type : null), Kernels.DenseRows.Joins(accelerator, quantizedWeightsTyped.ContainsKey), mixed: Kernels.FusedDequantMatMul.MixedLaunch(accelerator, n => quantizedWeightsTyped.TryGetValue(n, out var q) ? q.Type : null), parts: true);
             if (TraceWeightLoad) Console.WriteLine($"[GGUF-WL] the graph        : built in {built:F0} ms, {GGUF.GGUFModel.LastHydrateTensors} small tensors read in {GGUF.GGUFModel.LastHydrateMs:F0} ms ({GGUF.GGUFModel.LastHydrateTogether} in one call), launches joined in {System.Diagnostics.Stopwatch.GetElapsedTime(fusing).TotalMilliseconds:F0} ms");
-            if (mtpGraph != null) GGUF.StepFusion.Apply(mtpGraph, cpuWeightsAll, accelerator.AcceleratorType != AcceleratorType.WebGL, Kernels.FusedDequantMatMul.OneLaunch(accelerator, n => quantizedWeightsTyped.TryGetValue(n, out var q) ? q.Type : null), Kernels.FusedDequantMatMul.GatedTypes(accelerator, n => quantizedWeightsTyped.TryGetValue(n, out var q) ? q.Type : null), Kernels.DenseRows.Joins(accelerator, quantizedWeightsTyped.ContainsKey), mixed: Kernels.FusedDequantMatMul.MixedLaunch(accelerator, n => quantizedWeightsTyped.TryGetValue(n, out var q) ? q.Type : null));
+            if (mtpGraph != null) GGUF.StepFusion.Apply(mtpGraph, cpuWeightsAll, accelerator.AcceleratorType != AcceleratorType.WebGL, Kernels.FusedDequantMatMul.OneLaunch(accelerator, n => quantizedWeightsTyped.TryGetValue(n, out var q) ? q.Type : null), Kernels.FusedDequantMatMul.GatedTypes(accelerator, n => quantizedWeightsTyped.TryGetValue(n, out var q) ? q.Type : null), Kernels.DenseRows.Joins(accelerator, quantizedWeightsTyped.ContainsKey), mixed: Kernels.FusedDequantMatMul.MixedLaunch(accelerator, n => quantizedWeightsTyped.TryGetValue(n, out var q) ? q.Type : null), parts: true);
         }
         onProgress?.Invoke("build_graph", 100);
 
@@ -3507,6 +3507,8 @@ public partial class InferenceSession : IDisposable, IDeviceSized
     /// https://issues.chromium.org/issues/42240322; rerun https://lostbeard.github.io/webgpu-wait-latency-test/ to see whether Chrome changed it.
     /// </summary>
     public bool SkipCompletionWait { get; set; } = true;
+    /// <inheritdoc cref="Graph.GraphExecutor.SkipCompletionWaitOnCuda"/>
+    internal bool SkipCompletionWaitOnCuda { get; set; }
 
     /// <summary>
     /// The graph's random operators output their distribution's mean instead of a sample (RandomNormal(Like): <c>mean</c>; RandomUniform(Like): the midpoint). For the
@@ -3577,6 +3579,7 @@ public partial class InferenceSession : IDisposable, IDeviceSized
 
     private void BeforeRun(GraphExecutor exec, Dictionary<string, Tensor> inputs)
     {
+        exec.SkipCompletionWaitOnCuda = SkipCompletionWaitOnCuda;
         if (!OutputsLiveUntilNextRun) return;
         exec.ForgetPriorRunOutputs();
         if (_heldOutputs.Count == 0) return;
