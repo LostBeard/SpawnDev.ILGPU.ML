@@ -19,6 +19,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
   512 tokens behind 1,280 on an RTX 4070: heads of 128 2,702 -> 2,001 us, of 256 1,712 -> 1,152, of 64 1,722 -> 1,176. Whole models, 4,000 tokens: Qwen3 4B Q4_K_M 1,556 -> 1,787 tokens a second, Gemma 3 4B 2,411 -> 2,516, where attention is a
   smaller part. Needs fp16 in shaders; `GGUF_PROMPT_PAIRS=0` switches it off.
   Another 12 % less since these kernels write their output in fours and check the window with one comparison (1,908 -> 1,675 us for heads of 128 on an RTX 4070): the shader compiler sees then that a row begins at a multiple of four.
+- **Gemma 4 reads long prompts faster in the browser:** the attention of its global layers (heads of 512) runs on the kernels for prompts too, and no longer in slices of 128 tokens. 512 tokens behind 3,072, a layer of E2B in Chrome: 48.4 -> 15.1 ms on an RTX 2060,
+  13.2 -> 5.3 on an RTX 4070. Whole prompts of 4,000 tokens: E2B Q4_0 2,618 -> 3,723 tokens a second on the RTX 2060, 7,624 -> 9,773 on the RTX 4070; E4B Q4_K_M 2,853 -> 3,208 there.
+- **Products over weights of 16 bits are up to 2.5 times as fast** where they are large: they run on the 128 x 128 tile that products over 32-bit weights have, with the same bits. Gemma 4 E2B's per-layer projection on an RTX 2060: 16.3 -> 6.4 ms in Chrome, 12.6 -> 5.5 on CUDA; its prompts of
+  4,000 tokens 3,723 -> 3,860 a second in Chrome.
 - **Less device memory for a chat in the batch engine (Qwen, Llama, SmolLM, Mistral):** the scratch of earlier, shorter prompts goes when a longer one needs more, and buffers that the joined matrices never write are not made: 60 instead of 104 KB for
   each token of a part of a prompt in Qwen3 0.6B. On an iPhone that model held 1,400 MB after a few questions, 1,080 of them weights and the chat's memory.
 - **Loading a model on an iPhone holds less memory beside it:** the pieces of a large matrix wait for the device too (up to 183 MB of Qwen2.5 1.5B's output matrix were on their way at once, 80 at most now), and on a page without shared memory the

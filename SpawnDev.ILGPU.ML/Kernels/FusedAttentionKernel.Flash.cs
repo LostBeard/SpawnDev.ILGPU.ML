@@ -45,7 +45,7 @@ public partial class FusedAttentionKernel
 
     private bool TryBlocks<T>(FV Q, ArrayView1D<T, Stride1D.Dense> K, ArrayView1D<T, Stride1D.Dense> V, FV output, int nHeads, int kvHeads, int seqQ, int headDim, int window, int kvOffset, float scale) where T : unmanaged
     {
-        if (seqQ < PromptAttention.LeastFor(headDim) || !PromptAttention.Takes<T>(_accelerator, headDim, nHeads, kvHeads)) return false;
+        if (seqQ < PromptAttention.LeastFor(_accelerator, headDim) || !PromptAttention.Takes<T>(_accelerator, headDim, nHeads, kvHeads)) return false;
         if (!_promptBlocks.TryGetValue((headDim, typeof(T)), out var blocks)) _promptBlocks[(headDim, typeof(T))] = blocks = new PromptAttention.Blocks<T>(_accelerator, headDim);
         ((PromptAttention.Blocks<T>)blocks).Run(Q, K.BaseView.Cast<uint>(), V.BaseView.Cast<uint>(), output, seqQ, nHeads, kvHeads, kvOffset, window, scale);
         PromptBlockCalls++; return true;

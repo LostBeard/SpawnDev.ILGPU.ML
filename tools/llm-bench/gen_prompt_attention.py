@@ -1,4 +1,4 @@
-"""Writes SpawnDev.ILGPU.ML/Kernels/PromptAttention.Generated.cs: a prompt's attention in blocks, for heads of 64, 128 and 256 values.
+"""Writes SpawnDev.ILGPU.ML/Kernels/PromptAttention.Generated.cs: a prompt's attention in blocks, for heads of 64, 128, 256 and 512 values.
      py -3.13 tools/llm-bench/gen_prompt_attention.py > SpawnDev.ILGPU.ML/Kernels/PromptAttention.Generated.cs
 A group: 32 queries (the rows of a block times the heads that share a K/V head) against 64 keys at a time. A thread scores A queries x B keys, then sums C queries x W values. D..: 64 threads, queries and weights in fp32.
 Pairs..: queries and weights lie in pairs of fp16, so that a fetched word serves twice as many products. Loads are the limit in Chrome (16 words a clock and unit beside 128 products), and only with pairs do larger blocks pay.
@@ -71,4 +71,4 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 
 internal static partial class PromptAttention
 {''')
-kernel(64, 8, 4); kernel(128, 8, 8); kernel(256, 16, 8); kernel(64, 16, 4, 8, pairs=True); kernel(128, 16, 8, 8, pairs=True); kernel(256, 16, 8, 8, KEYS=128, pairs=True); print('\n'.join(out).rstrip() + '\n}')
+kernel(64, 8, 4); kernel(128, 8, 8); kernel(256, 16, 8); kernel(512, 32, 8); kernel(64, 16, 4, 8, pairs=True); kernel(128, 16, 8, 8, pairs=True); kernel(256, 16, 8, 8, KEYS=128, pairs=True); kernel(512, 32, 8, 8, KEYS=128, pairs=True); print('\n'.join(out).rstrip() + '\n}')

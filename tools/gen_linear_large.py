@@ -42,18 +42,22 @@ w("{")
 w(f"    /// <summary>The large kernel's output tile (rows and columns): {T}.</summary>")
 w(f"    internal const int LgTile = {T};")
 w("")
-def emit(batched):
+def emit(batched, lowp=False):
+    # lowp (2027-01-01): W stays in its type of 16 or 8 bits on the device and becomes a float as it is fetched, as in RegBlockedLowPImpl
     # batched (12-11, Winograd): RegBlockedLargeBatchedImpl, C[b] = A[b] B[b] for b = Grid.IdxY (whole-matrix offsets); per output the same FMAs as the unbatched kernel
+    dec = (lambda x: f"PrecisionConvert.ConvertToSingle({x})") if lowp else (lambda x: x)
     xo, wo, yo = ("xOff + ", "wOff + ", "yOff + ") if batched else ("", "", "")
     if MATMUL:
-        w("    /// <summary>RegBlockedImpl (C = A B) with a 128 x 128 tile and 8 x 8 outputs a thread: the same FMAs, the same bits (tools/gen_linear_large.py matmul).</summary>" if not batched else
-          "    /// <summary>RegBlockedLargeImpl batched: C[b] = A[b] B[b], b = Grid.IdxY (A [M, K], B [K, N], C [M, N] a batch, contiguous). The same FMAs per output.</summary>")
-        w('    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]')
-        w("    internal static void RegBlockedLargeBatchedImpl(" if batched else "    private static void RegBlockedLargeImpl(")
+        if lowp: w("    /// <summary>RegBlockedLargeImpl over weights of a low-precision type, each converted as it is fetched: the same FMAs as RegBlockedLowPImpl (tools/gen_linear_large.py matmul).</summary>")
+        else:
+            w("    /// <summary>RegBlockedImpl (C = A B) with a 128 x 128 tile and 8 x 8 outputs a thread: the same FMAs, the same bits (tools/gen_linear_large.py matmul).</summary>" if not batched else
+              "    /// <summary>RegBlockedLargeImpl batched: C[b] = A[b] B[b], b = Grid.IdxY (A [M, K], B [K, N], C [M, N] a batch, contiguous). The same FMAs per output.</summary>")
+            w('    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]')
+        w("    private static void RegBlockedLargeLowPImpl<T>(" if lowp else "    internal static void RegBlockedLargeBatchedImpl(" if batched else "    private static void RegBlockedLargeImpl(")
         w("        ArrayView1D<float, Stride1D.Dense> X,")
-        w("        ArrayView1D<float, Stride1D.Dense> W,")
+        w(f"        ArrayView1D<{'T' if lowp else 'float'}, Stride1D.Dense> W,")
         w("        ArrayView1D<float, Stride1D.Dense> Y,")
-        w("        int M, int K, int N, int numTilesN)")
+        w("        int M, int K, int N, int numTilesN)" + (" where T : unmanaged, global::System.Numerics.INumber<T>" if lowp else ""))
     else:
         w("    /// <summary>FusedRegBlockedLinearActivation with a 128 x 128 tile and 8 x 8 outputs a thread: the same parameters, the same bits (tools/gen_linear_large.py).</summary>")
         w('    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]')
@@ -114,12 +118,12 @@ def emit(batched):
         for i in range(R):
             w(f"                {{ int row = rowBase + {64 * (i // 4)} + 4 * rg + {i % 4}; pa{i} = (row < M && kaOk) ? X[{xo}row * K + kka] : 0f; }}")
         for i in range(R):
-            w(f"                {{ int kk = tn * {KB} + bk0 + {8 * (i // 4)}; int col = bcol + {i % 4}; pb{i} = (kk < K && col < N) ? W[{wo}kk * N + col] : 0f; }}")
+            w(f"                {{ int kk = tn * {KB} + bk0 + {8 * (i // 4)}; int col = bcol + {i % 4}; pb{i} = (kk < K && col < N) ? {dec(f'W[{wo}kk * N + col]')} : 0f; }}")
     else:
       for i in range(R):
         w(f"                {{ int row = rowBase + ar0 + {16 * i}; pa{i} = (row < M && kaOk) ? X[{xo}row * K + kka] : 0f; }}")
       for i in range(R):
-        w(f"                {{ int kk = tn * {KB} + bk0 + {2 * i}; pb{i} = (kk < K && bcOk) ? W[{wo}kk * N + bcol] : 0f; }}")
+        w(f"                {{ int kk = tn * {KB} + bk0 + {2 * i}; pb{i} = (kk < K && bcOk) ? {dec(f'W[{wo}kk * N + bcol]')} : 0f; }}")
     w("            }")
     w("            if (t < 0) continue;")
     w(f"            for (int k = 0; k < {KB}; k++)")
@@ -166,6 +170,7 @@ def emit(batched):
 emit(False)
 if MATMUL:
     emit(True)
+    emit(False, lowp=True)
 w("}")
 open(sys.argv[1], "w", encoding="utf-8", newline="\n").write("\n".join(out) + "\n")
 print("wrote", sys.argv[1], len(out), "lines")

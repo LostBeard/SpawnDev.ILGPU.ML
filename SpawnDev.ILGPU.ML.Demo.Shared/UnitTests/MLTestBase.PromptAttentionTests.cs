@@ -32,6 +32,7 @@ public abstract partial class MLTestBase
                     (9, 3, 64, 100, 0, 0, 2f), (4, 4, 64, 70, 77, 50, 2f), (14, 2, 64, 33, 5, 0, 2f), (2, 1, 64, 2, 0, 0, 2f), (32, 1, 64, 9, 120, 0, 2f),
                     (8, 2, 128, 129, 0, 0, 2f), (4, 1, 128, 40, 300, 0, 2f), (4, 2, 128, 130, 90, 100, 2f), (2, 1, 128, 66, 0, 16, 2f), (12, 2, 128, 21, 63, 0, 9f), (3, 3, 128, 65, 0, 1, 2f),
                     (4, 2, 256, 65, 0, 0, 2f), (8, 1, 256, 50, 190, 64, 2f), (8, 4, 256, 33, 400, 129, 5f), (2, 2, 256, 90, 3, 1, 2f),
+                    (8, 1, 512, 70, 0, 0, 2f), (8, 2, 512, 65, 260, 0, 2f), (2, 2, 512, 33, 130, 40, 5f), (4, 1, 512, 9, 127, 1, 2f),
                 })
                 {
                     int keys = P + R, room = keys + 5, eff = window > 0 ? window : int.MaxValue; double sc = 1 / Math.Sqrt(D); int start = new[] { 0, 4, 1 }[cases % 3];      // where the output's view begins: the kernels in pairs write fours, and leave an output that does not begin on one to the others
@@ -73,8 +74,8 @@ public abstract partial class MLTestBase
         try
         {
             FusedAttentionKernel.FlashPrompts = false; PromptAttention.MinQueries = 1;
-            foreach (var (name, H, KvH, D, window) in new[] { ("Qwen3 4B", 32, 8, 128, 0), ("SmolLM2 1.7B", 32, 32, 64, 0), ("Gemma 4 E2B, window", 8, 1, 256, 512), ("Gemma 4 E2B", 8, 1, 256, 0) })
-                foreach (var (R, P) in new[] { (2, 256), (4, 256), (8, 256), (16, 256), (32, 256), (64, 256), (128, 256), (8, 2000), (32, 2000), (64, 2000), (128, 2000), (256, 0), (512, 1280) })
+            foreach (var (name, H, KvH, D, window) in new[] { ("Qwen3 4B", 32, 8, 128, 0), ("SmolLM2 1.7B", 32, 32, 64, 0), ("Gemma 4 E2B, window", 8, 1, 256, 512), ("Gemma 4 E2B", 8, 1, 256, 0), ("Gemma 4 E2B, global", 8, 1, 512, 0), ("Gemma 4 E4B, global", 8, 2, 512, 0) })
+                foreach (var (R, P) in new[] { (2, 256), (4, 256), (8, 256), (16, 256), (32, 256), (64, 256), (128, 256), (8, 2000), (32, 2000), (64, 2000), (128, 2000), (256, 0), (512, 1280), (512, 3072) })
                 {
                     int keys = P + R; var rnd = new Random(5); Half[] Of(int n) => Enumerable.Range(0, n).Select(_ => (Half)(rnd.NextSingle() * 2 - 1)).ToArray();
                     using var qb = accelerator.Allocate1D(Enumerable.Range(0, R * H * D).Select(_ => rnd.NextSingle() * 2 - 1).ToArray()); using var kb = accelerator.Allocate1D(Of(keys * KvH * D)); using var vb = accelerator.Allocate1D(Of(keys * KvH * D)); using var ob = accelerator.Allocate1D<float>(R * H * D);
