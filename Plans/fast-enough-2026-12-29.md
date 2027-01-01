@@ -18,7 +18,7 @@ TJ says when it is reached; this table only shows it. The one place for these nu
 | Ministral 3 3B | 7,857 / 8,905 = 88 % | 7,994 / 8,623 = 93 % | 171.0 / 165.5 = **103 %** (after 5.8.89) | 144.6 / 139.3 = **104 %** |
 | Llama 3.2 3B | 8,981 / 9,300 = **97 %** | 8,995 / 8,795 = **102 %** | 182.7 / 187.8 = **97 %** (after 5.8.89) | 150.0 / 156.5 = **96 %** |
 | SmolLM2 1.7B | 14,229 / 14,692 = **97 %** | 15,308 / 13,123 = **117 %** | 301.0 / 329.5 = 91 % (after 5.8.89) | 180.6 / 214.6 = 84 % |
-| Qwen3.5 0.8B | 16,795 / 13,592 = **124 %** (after 5.8.89) | 23,890 / 24,999 = **96 %** (after 5.8.89) | 441.5 / 507.8 = 87 % | 421.1 / 471.5 = 89 % |
+| Qwen3.5 0.8B | 16,795 / 13,592 = **124 %** (after 5.8.89) | 23,890 / 24,999 = **96 %** (after 5.8.89) | 453.2 / 507.8 = 89 % (after 5.8.89) | 421.1 / 471.5 = 89 % |
 
 This morning (2a820cd5), reading 4,000: Gemma 3 4B 100 %, E2B 90, E4B 95, Qwen3 4B 86, Mistral 7B 89, Ministral 3 3B 82, SmolLM2 101, Qwen3.5 0.8B 76.
 
@@ -880,3 +880,4 @@ What follows from it:
 - Q5_K prompts with 8-bit inputs (`MmaS8Gemm.S8Q5KRows`): 0.57 to 0.99 of the fp16 kernels' time in 28 sizes.
 - Quality, mean KL against fp32, 1,024 read + 60, geometric mean of eight texts: llama.cpp's scheme 4.7E-4, ours 1.2E-4 (6.6E-5 with Q5_K in 16 bits); lower than llama.cpp's in 8 of 8.
 - Writing: one row times Q6_K in 16 bits (`Row16Of6`, 0.78 to 0.98 of the time), SmolLM2 289.2 -> 301.0, Qwen3.5 0.8B 444.1 -> 447.1 tokens a second. Not measured on Turing: off there. Left in SmolLM2's token (3.3 ms, the bar 3.03): gate and up 1.05 ms at 430 GB/s, the attention 0.36, q / k / v / o 0.6 at 300 to 345 GB/s.
+- Convolution and norms of a delta net layer in one launch (`TryConvAndNorm`, GGUF_CONV_NORM=0 is the A/B): 446.7 -> 453.2, three rounds by turns. More sets a group for the joined gate and up: no gain (11.8 us now, 12.1).

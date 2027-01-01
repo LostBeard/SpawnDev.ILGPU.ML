@@ -79,6 +79,34 @@ public sealed class GatedDeltaNetOps : IDisposable
         outp[idx] = acc / (1f + MathF.Exp(-acc));   // acc * sigmoid(acc)
     }
 
+    /// <summary>A/B: false = two launches (env GGUF_CONV_NORM=0).</summary>
+    internal static bool ConvWithNorm = Environment.GetEnvironmentVariable("GGUF_CONV_NORM") != "0";
+    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ConvNormShape>? _convNorm;
+    /// <summary>The shape of one token's convolution with norms: C values, a window of L, Heads x D of them normed. Public because ILGPU's launcher needs it.</summary>
+    public struct ConvNormShape { public int C, L, D, Heads; public float Epsilon; }
+
+    /// <summary>One token: <see cref="CausalConvSiluWithHistory"/> and the <see cref="L2NormHeads(ArrayView1D{float, Stride1D.Dense}, int, int, float)"/> of its first <paramref name="heads"/> x <paramref name="D"/> values in one launch, with the same bits; false, and nothing launched, where groups do not run or a head has more values than a group threads.</summary>
+    internal bool TryConvAndNorm(ArrayView1D<float, Stride1D.Dense> qkv, ArrayView1D<float, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> hist, ArrayView1D<float, Stride1D.Dense> outp, int C, int L, int D, int heads, float epsilon)
+    {
+        if (!ConvWithNorm || D > HeadGroup || (long)heads * D > C || !HyperConnectionKernels.UseGroups(_accelerator)) return false;
+        _convNorm ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ConvNormShape>(ConvNormImpl);
+        _convNorm(new KernelConfig(heads + (C - heads * D + HeadGroup - 1) / HeadGroup, HeadGroup), qkv, weight, hist, outp, new ConvNormShape { C = C, L = L, D = D, Heads = heads, Epsilon = epsilon }); return true;
+    }
+
+    // a group a head, then a group for every 128 of the values behind them, which have no norm
+    private static void ConvNormImpl(ArrayView1D<float, Stride1D.Dense> qkv, ArrayView1D<float, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> hist, ArrayView1D<float, Stride1D.Dense> outp, ConvNormShape s)
+    {
+        int tid = Group.IdxX; bool norm = Grid.IdxX < s.Heads; int c = norm ? Grid.IdxX * s.D + tid : s.Heads * s.D + (Grid.IdxX - s.Heads) * HeadGroup + tid; bool mine = norm ? tid < s.D : c < s.C; float v = 0f;
+        if (mine)
+        {
+            float acc = 0f;
+            for (int j = 0; j < s.L; j++) acc = float.MultiplyAddEstimate(weight[c * s.L + j], j == s.L - 1 ? qkv[c] : hist[j * s.C + c], acc);
+            v = acc / (1f + MathF.Exp(-acc));
+        }
+        float sum = HeadSum(v * v, tid); if (norm) v *= 1f / MathF.Sqrt(sum + s.Epsilon);
+        if (mine) outp[c] = v;
+    }
+
     /// <summary>Zero the first <paramref name="n"/> elements of <paramref name="v"/> (recurrent-state reset for
     /// a fresh prefill; browser-safe write-index==thread-index fill).</summary>
     public void Zero(ArrayView1D<float, Stride1D.Dense> v, int n)
