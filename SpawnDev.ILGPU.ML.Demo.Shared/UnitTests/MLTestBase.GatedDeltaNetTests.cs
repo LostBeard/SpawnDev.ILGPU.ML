@@ -51,7 +51,7 @@ public abstract partial class MLTestBase
         bool saved = GatedDeltaNetKernel.Blocks; var rng = new Random(3);
         try
         {
-            foreach (var (T, KH, KD, VH, VD, side, steps) in new[] { (1024, 16, 128, 32, 128, 1, 1), (256, 16, 128, 32, 128, 1, 1), (64, 16, 128, 32, 128, 1, 1), (32, 16, 128, 32, 128, 1, 1), (24, 16, 128, 32, 128, 1, 1), (1024, 8, 64, 96, 32, 12, 3), (256, 8, 64, 96, 32, 12, 3), (64, 8, 64, 96, 32, 12, 3), (16, 8, 64, 96, 32, 12, 3) })
+            foreach (var (T, KH, KD, VH, VD, side, steps) in new[] { (1024, 16, 128, 16, 128, 1, 1), (256, 16, 128, 16, 128, 1, 1), (64, 16, 128, 16, 128, 1, 1), (1024, 16, 128, 32, 128, 1, 1), (256, 16, 128, 32, 128, 1, 1), (64, 16, 128, 32, 128, 1, 1), (32, 16, 128, 32, 128, 1, 1), (24, 16, 128, 32, 128, 1, 1), (1024, 8, 64, 96, 32, 12, 3), (256, 8, 64, 96, 32, 12, 3), (64, 8, 64, 96, 32, 12, 3), (16, 8, 64, 96, 32, 12, 3) })
             {
                 int width = (1 + steps) * KH * KD + steps * VH * VD; float scale = 1f / MathF.Sqrt(KD);
                 using var x = accelerator.Allocate1D(Enumerable.Range(0, T * width).Select(_ => (rng.NextSingle() * 2 - 1) * scale).ToArray()); using var a = accelerator.Allocate1D(new float[T * VH]); using var b = accelerator.Allocate1D(new float[T * steps * VH]);

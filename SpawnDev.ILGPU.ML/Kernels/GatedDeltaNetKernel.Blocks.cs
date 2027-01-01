@@ -113,12 +113,15 @@ public sealed partial class GatedDeltaNetKernel
     }
 
     // Eight rows of one head's state in shared memory, four channels in one load (single numbers: 6 % slower through CUDA, 16 to 22 % through OpenCL, RTX 2060), a thread a token of the block; then a thread four channels of the keys, with half of the rows where there are few channels.
+    // A prompt's 1,024 tokens are one long chain in each group, and a card has more cores than a small model has groups: what counts is how often a group WAITS for the card's memory. MEASURED 2026-12-31 (RTX 4070, Qwen3.5 0.8B, 256 groups): 1.06 ms a layer with one load after another,
+    // 96 waits a block; twice the heads took no longer. So loads are sent off several at a time: four quads of a key and its query, eight of the products (into shared memory), four keys. The order of the sums is unchanged, and with it every bit.
     private static void BlocksImpl(ArrayView<F4> x, V pairs, V outp, V state, BlockShape s)
     {
         int tid = Group.IdxX, slices = s.VDim / BlockRows, hv = Grid.IdxX / slices, vd = Grid.IdxX % slices * BlockRows, kh = hv / s.SideBySide % s.KHeads, K = s.KDim, quads = K / 4, heads = s.KHeads * quads, width = s.Width / 4;
         int blocks = (s.Tokens + BlockTokens - 1) / BlockTokens, stateAt = (hv * s.VDim + vd) * K; float scale = 1f / MathF.Sqrt(K);
         bool all8 = quads > BlockTokens / 2; int half = all8 ? 0 : tid / quads, quad = all8 ? tid : tid - half * quads; bool learns = all8 ? tid < quads : half < 2;      // whose turn it is behind a block: quad = its channels, half = its rows, where a thread has only four
         var S = SharedMemory.Allocate<F4>(BlockRows * 32); var D = SharedMemory.Allocate<F4>(BlockRows / 4 * BlockTokens);      // S [row][four channels], D [token][four rows]
+        var P = SharedMemory.Allocate<float>(BlockPairs); var left = SharedMemory.Allocate<float>(BlockTokens);      // the block's products as in pairs, a thread its column; F(t, last)
         for (int e = tid; e < BlockRows * quads; e += BlockTokens) { int from = stateAt + 4 * e; F4 v; v.A = state[from]; v.B = state[from + 1]; v.C = state[from + 2]; v.D = state[from + 3]; S[e] = v; }
         Group.Barrier();
         for (int block = 0; block < blocks; block++)
@@ -126,35 +129,45 @@ public sealed partial class GatedDeltaNetKernel
             int first = block * BlockTokens, n = first + tid, count = Math.Min(BlockTokens, s.Tokens - first), pairAt = (hv * blocks + block) * BlockStride, rates = pairAt + BlockPairs, token = n / s.Steps, step = n % s.Steps; bool mine = tid < count, writes = mine && step == s.Steps - 1;
             float p0 = 0f, p1 = 0f, p2 = 0f, p3 = 0f, p4 = 0f, p5 = 0f, p6 = 0f, p7 = 0f;
             float o0 = 0f, o1 = 0f, o2 = 0f, o3 = 0f, o4 = 0f, o5 = 0f, o6 = 0f, o7 = 0f;
+            float beta = pairs[rates + tid], fades = pairs[rates + BlockTokens + tid], lasts = pairs[rates + 2 * BlockTokens + tid];
+            for (int j = 0; j < BlockTokens; j += 8)
+            {
+                int from = pairAt + j * BlockTokens + tid, to = j * BlockTokens + tid;
+                float k0 = pairs[from + 0 * BlockTokens], k1 = pairs[from + 1 * BlockTokens], k2 = pairs[from + 2 * BlockTokens], k3 = pairs[from + 3 * BlockTokens], k4 = pairs[from + 4 * BlockTokens], k5 = pairs[from + 5 * BlockTokens], k6 = pairs[from + 6 * BlockTokens], k7 = pairs[from + 7 * BlockTokens];
+                float q0 = pairs[from + BlockPairs / 2 + 0 * BlockTokens], q1 = pairs[from + BlockPairs / 2 + 1 * BlockTokens], q2 = pairs[from + BlockPairs / 2 + 2 * BlockTokens], q3 = pairs[from + BlockPairs / 2 + 3 * BlockTokens], q4 = pairs[from + BlockPairs / 2 + 4 * BlockTokens], q5 = pairs[from + BlockPairs / 2 + 5 * BlockTokens], q6 = pairs[from + BlockPairs / 2 + 6 * BlockTokens], q7 = pairs[from + BlockPairs / 2 + 7 * BlockTokens];
+                P[to + 0 * BlockTokens] = k0; P[to + 1 * BlockTokens] = k1; P[to + 2 * BlockTokens] = k2; P[to + 3 * BlockTokens] = k3; P[to + 4 * BlockTokens] = k4; P[to + 5 * BlockTokens] = k5; P[to + 6 * BlockTokens] = k6; P[to + 7 * BlockTokens] = k7;
+                P[to + BlockPairs / 2 + 0 * BlockTokens] = q0; P[to + BlockPairs / 2 + 1 * BlockTokens] = q1; P[to + BlockPairs / 2 + 2 * BlockTokens] = q2; P[to + BlockPairs / 2 + 3 * BlockTokens] = q3; P[to + BlockPairs / 2 + 4 * BlockTokens] = q4; P[to + BlockPairs / 2 + 5 * BlockTokens] = q5; P[to + BlockPairs / 2 + 6 * BlockTokens] = q6; P[to + BlockPairs / 2 + 7 * BlockTokens] = q7;
+            }
+            left[tid] = lasts;
             if (mine)
             {
-                int qAt = token * width + kh * quads, kAt = qAt + (1 + step) * heads;
-                for (int c = 0; c < quads; c++)
+                int qAt = token * width + kh * quads, kAt = qAt + (1 + step) * heads, c = 0;
+                for (; c + 4 <= quads; c += 4)
+                {
+                    F4 k0 = x[kAt + c + 0], q0 = x[qAt + c + 0], k1 = x[kAt + c + 1], q1 = x[qAt + c + 1], k2 = x[kAt + c + 2], q2 = x[qAt + c + 2], k3 = x[kAt + c + 3], q3 = x[qAt + c + 3];
+                    Row(S[0 * quads + c + 0], k0, q0, ref p0, ref o0); Row(S[1 * quads + c + 0], k0, q0, ref p1, ref o1); Row(S[2 * quads + c + 0], k0, q0, ref p2, ref o2); Row(S[3 * quads + c + 0], k0, q0, ref p3, ref o3); Row(S[4 * quads + c + 0], k0, q0, ref p4, ref o4); Row(S[5 * quads + c + 0], k0, q0, ref p5, ref o5); Row(S[6 * quads + c + 0], k0, q0, ref p6, ref o6); Row(S[7 * quads + c + 0], k0, q0, ref p7, ref o7);
+                    Row(S[0 * quads + c + 1], k1, q1, ref p0, ref o0); Row(S[1 * quads + c + 1], k1, q1, ref p1, ref o1); Row(S[2 * quads + c + 1], k1, q1, ref p2, ref o2); Row(S[3 * quads + c + 1], k1, q1, ref p3, ref o3); Row(S[4 * quads + c + 1], k1, q1, ref p4, ref o4); Row(S[5 * quads + c + 1], k1, q1, ref p5, ref o5); Row(S[6 * quads + c + 1], k1, q1, ref p6, ref o6); Row(S[7 * quads + c + 1], k1, q1, ref p7, ref o7);
+                    Row(S[0 * quads + c + 2], k2, q2, ref p0, ref o0); Row(S[1 * quads + c + 2], k2, q2, ref p1, ref o1); Row(S[2 * quads + c + 2], k2, q2, ref p2, ref o2); Row(S[3 * quads + c + 2], k2, q2, ref p3, ref o3); Row(S[4 * quads + c + 2], k2, q2, ref p4, ref o4); Row(S[5 * quads + c + 2], k2, q2, ref p5, ref o5); Row(S[6 * quads + c + 2], k2, q2, ref p6, ref o6); Row(S[7 * quads + c + 2], k2, q2, ref p7, ref o7);
+                    Row(S[0 * quads + c + 3], k3, q3, ref p0, ref o0); Row(S[1 * quads + c + 3], k3, q3, ref p1, ref o1); Row(S[2 * quads + c + 3], k3, q3, ref p2, ref o2); Row(S[3 * quads + c + 3], k3, q3, ref p3, ref o3); Row(S[4 * quads + c + 3], k3, q3, ref p4, ref o4); Row(S[5 * quads + c + 3], k3, q3, ref p5, ref o5); Row(S[6 * quads + c + 3], k3, q3, ref p6, ref o6); Row(S[7 * quads + c + 3], k3, q3, ref p7, ref o7);
+                }
+                for (; c < quads; c++)
                 {
                     F4 k = x[kAt + c], q = x[qAt + c];
-                    { F4 a = S[c]; p0 = float.MultiplyAddEstimate(a.A, k.A, p0); p0 = float.MultiplyAddEstimate(a.B, k.B, p0); p0 = float.MultiplyAddEstimate(a.C, k.C, p0); p0 = float.MultiplyAddEstimate(a.D, k.D, p0); o0 = float.MultiplyAddEstimate(a.A, q.A, o0); o0 = float.MultiplyAddEstimate(a.B, q.B, o0); o0 = float.MultiplyAddEstimate(a.C, q.C, o0); o0 = float.MultiplyAddEstimate(a.D, q.D, o0); }
-                    { F4 a = S[quads + c]; p1 = float.MultiplyAddEstimate(a.A, k.A, p1); p1 = float.MultiplyAddEstimate(a.B, k.B, p1); p1 = float.MultiplyAddEstimate(a.C, k.C, p1); p1 = float.MultiplyAddEstimate(a.D, k.D, p1); o1 = float.MultiplyAddEstimate(a.A, q.A, o1); o1 = float.MultiplyAddEstimate(a.B, q.B, o1); o1 = float.MultiplyAddEstimate(a.C, q.C, o1); o1 = float.MultiplyAddEstimate(a.D, q.D, o1); }
-                    { F4 a = S[2 * quads + c]; p2 = float.MultiplyAddEstimate(a.A, k.A, p2); p2 = float.MultiplyAddEstimate(a.B, k.B, p2); p2 = float.MultiplyAddEstimate(a.C, k.C, p2); p2 = float.MultiplyAddEstimate(a.D, k.D, p2); o2 = float.MultiplyAddEstimate(a.A, q.A, o2); o2 = float.MultiplyAddEstimate(a.B, q.B, o2); o2 = float.MultiplyAddEstimate(a.C, q.C, o2); o2 = float.MultiplyAddEstimate(a.D, q.D, o2); }
-                    { F4 a = S[3 * quads + c]; p3 = float.MultiplyAddEstimate(a.A, k.A, p3); p3 = float.MultiplyAddEstimate(a.B, k.B, p3); p3 = float.MultiplyAddEstimate(a.C, k.C, p3); p3 = float.MultiplyAddEstimate(a.D, k.D, p3); o3 = float.MultiplyAddEstimate(a.A, q.A, o3); o3 = float.MultiplyAddEstimate(a.B, q.B, o3); o3 = float.MultiplyAddEstimate(a.C, q.C, o3); o3 = float.MultiplyAddEstimate(a.D, q.D, o3); }
-                    { F4 a = S[4 * quads + c]; p4 = float.MultiplyAddEstimate(a.A, k.A, p4); p4 = float.MultiplyAddEstimate(a.B, k.B, p4); p4 = float.MultiplyAddEstimate(a.C, k.C, p4); p4 = float.MultiplyAddEstimate(a.D, k.D, p4); o4 = float.MultiplyAddEstimate(a.A, q.A, o4); o4 = float.MultiplyAddEstimate(a.B, q.B, o4); o4 = float.MultiplyAddEstimate(a.C, q.C, o4); o4 = float.MultiplyAddEstimate(a.D, q.D, o4); }
-                    { F4 a = S[5 * quads + c]; p5 = float.MultiplyAddEstimate(a.A, k.A, p5); p5 = float.MultiplyAddEstimate(a.B, k.B, p5); p5 = float.MultiplyAddEstimate(a.C, k.C, p5); p5 = float.MultiplyAddEstimate(a.D, k.D, p5); o5 = float.MultiplyAddEstimate(a.A, q.A, o5); o5 = float.MultiplyAddEstimate(a.B, q.B, o5); o5 = float.MultiplyAddEstimate(a.C, q.C, o5); o5 = float.MultiplyAddEstimate(a.D, q.D, o5); }
-                    { F4 a = S[6 * quads + c]; p6 = float.MultiplyAddEstimate(a.A, k.A, p6); p6 = float.MultiplyAddEstimate(a.B, k.B, p6); p6 = float.MultiplyAddEstimate(a.C, k.C, p6); p6 = float.MultiplyAddEstimate(a.D, k.D, p6); o6 = float.MultiplyAddEstimate(a.A, q.A, o6); o6 = float.MultiplyAddEstimate(a.B, q.B, o6); o6 = float.MultiplyAddEstimate(a.C, q.C, o6); o6 = float.MultiplyAddEstimate(a.D, q.D, o6); }
-                    { F4 a = S[7 * quads + c]; p7 = float.MultiplyAddEstimate(a.A, k.A, p7); p7 = float.MultiplyAddEstimate(a.B, k.B, p7); p7 = float.MultiplyAddEstimate(a.C, k.C, p7); p7 = float.MultiplyAddEstimate(a.D, k.D, p7); o7 = float.MultiplyAddEstimate(a.A, q.A, o7); o7 = float.MultiplyAddEstimate(a.B, q.B, o7); o7 = float.MultiplyAddEstimate(a.C, q.C, o7); o7 = float.MultiplyAddEstimate(a.D, q.D, o7); }
+                    Row(S[0 * quads + c], k, q, ref p0, ref o0); Row(S[1 * quads + c], k, q, ref p1, ref o1); Row(S[2 * quads + c], k, q, ref p2, ref o2); Row(S[3 * quads + c], k, q, ref p3, ref o3); Row(S[4 * quads + c], k, q, ref p4, ref o4); Row(S[5 * quads + c], k, q, ref p5, ref o5); Row(S[6 * quads + c], k, q, ref p6, ref o6); Row(S[7 * quads + c], k, q, ref p7, ref o7);
                 }
-                float fades = pairs[rates + BlockTokens + tid]; p0 *= fades; o0 *= fades; p1 *= fades; o1 *= fades; p2 *= fades; o2 *= fades; p3 *= fades; o3 *= fades; p4 *= fades; o4 *= fades; p5 *= fades; o5 *= fades; p6 *= fades; o6 *= fades; p7 *= fades; o7 *= fades;
+                p0 *= fades; o0 *= fades; p1 *= fades; o1 *= fades; p2 *= fades; o2 *= fades; p3 *= fades; o3 *= fades; p4 *= fades; o4 *= fades; p5 *= fades; o5 *= fades; p6 *= fades; o6 *= fades; p7 *= fades; o7 *= fades;
                 int vAt = token * width + (1 + s.Steps) * heads + ((step * s.VHeads + hv) * s.VDim + vd) / 4; F4 v0 = x[vAt], v1 = x[vAt + 1];
                 p0 = v0.A - p0; p1 = v0.B - p1; p2 = v0.C - p2; p3 = v0.D - p3; p4 = v1.A - p4; p5 = v1.B - p5; p6 = v1.C - p6; p7 = v1.D - p7;
             }
-            float beta = mine ? pairs[rates + tid] : 0f;
             for (int j = 0; j < count; j++)
             {
                 if (tid == j) { F4 d; d.A = p0 * beta; d.B = p1 * beta; d.C = p2 * beta; d.D = p3 * beta; D[2 * j] = d; d.A = p4 * beta; d.B = p5 * beta; d.C = p6 * beta; d.D = p7 * beta; D[2 * j + 1] = d; }
                 Group.Barrier();
                 if (mine && tid >= j)
                 {
-                    float kk = -pairs[pairAt + j * BlockTokens + tid], kq = pairs[pairAt + BlockPairs / 2 + j * BlockTokens + tid]; F4 d = D[2 * j], e = D[2 * j + 1];
-                    p0 = float.MultiplyAddEstimate(kk, d.A, p0); p1 = float.MultiplyAddEstimate(kk, d.B, p1); p2 = float.MultiplyAddEstimate(kk, d.C, p2); p3 = float.MultiplyAddEstimate(kk, d.D, p3); o0 = float.MultiplyAddEstimate(kq, d.A, o0); o1 = float.MultiplyAddEstimate(kq, d.B, o1); o2 = float.MultiplyAddEstimate(kq, d.C, o2); o3 = float.MultiplyAddEstimate(kq, d.D, o3);
-                    p4 = float.MultiplyAddEstimate(kk, e.A, p4); p5 = float.MultiplyAddEstimate(kk, e.B, p5); p6 = float.MultiplyAddEstimate(kk, e.C, p6); p7 = float.MultiplyAddEstimate(kk, e.D, p7); o4 = float.MultiplyAddEstimate(kq, e.A, o4); o5 = float.MultiplyAddEstimate(kq, e.B, o5); o6 = float.MultiplyAddEstimate(kq, e.C, o6); o7 = float.MultiplyAddEstimate(kq, e.D, o7);
+                    float kk = -P[j * BlockTokens + tid], kq = P[BlockPairs / 2 + j * BlockTokens + tid]; F4 d = D[2 * j], e = D[2 * j + 1];
+                    p0 = float.MultiplyAddEstimate(kk, d.A, p0); o0 = float.MultiplyAddEstimate(kq, d.A, o0); p1 = float.MultiplyAddEstimate(kk, d.B, p1); o1 = float.MultiplyAddEstimate(kq, d.B, o1); p2 = float.MultiplyAddEstimate(kk, d.C, p2); o2 = float.MultiplyAddEstimate(kq, d.C, o2); p3 = float.MultiplyAddEstimate(kk, d.D, p3); o3 = float.MultiplyAddEstimate(kq, d.D, o3);
+                    p4 = float.MultiplyAddEstimate(kk, e.A, p4); o4 = float.MultiplyAddEstimate(kq, e.A, o4); p5 = float.MultiplyAddEstimate(kk, e.B, p5); o5 = float.MultiplyAddEstimate(kq, e.B, o5); p6 = float.MultiplyAddEstimate(kk, e.C, p6); o6 = float.MultiplyAddEstimate(kq, e.C, o6); p7 = float.MultiplyAddEstimate(kk, e.D, p7); o7 = float.MultiplyAddEstimate(kq, e.D, o7);
                 }
                 Group.Barrier();
             }
@@ -165,39 +178,53 @@ public sealed partial class GatedDeltaNetKernel
             // the state behind the block
             if (learns)
             {
-                int at = 4 * half * quads + quad; float all = pairs[rates + BlockTokens + count - 1]; F4 s4 = default, s5 = default, s6 = default, s7 = default;
-                F4 s0 = S[at]; s0.A *= all; s0.B *= all; s0.C *= all; s0.D *= all;
-                F4 s1 = S[at + quads]; s1.A *= all; s1.B *= all; s1.C *= all; s1.D *= all;
-                F4 s2 = S[at + 2 * quads]; s2.A *= all; s2.B *= all; s2.C *= all; s2.D *= all;
-                F4 s3 = S[at + 3 * quads]; s3.A *= all; s3.B *= all; s3.C *= all; s3.D *= all;
-                if (all8)
+                int at = 4 * half * quads + quad, j = 0; float all = pairs[rates + BlockTokens + count - 1]; F4 s4 = default, s5 = default, s6 = default, s7 = default;
+                F4 s0 = Times(S[at + 0 * quads], all), s1 = Times(S[at + 1 * quads], all), s2 = Times(S[at + 2 * quads], all), s3 = Times(S[at + 3 * quads], all);
+                if (all8) { s4 = Times(S[at + 4 * quads], all); s5 = Times(S[at + 5 * quads], all); s6 = Times(S[at + 6 * quads], all); s7 = Times(S[at + 7 * quads], all); }
+                for (; j + 4 <= count; j += 4)
                 {
-                    s4 = S[at + 4 * quads]; s4.A *= all; s4.B *= all; s4.C *= all; s4.D *= all;
-                    s5 = S[at + 5 * quads]; s5.A *= all; s5.B *= all; s5.C *= all; s5.D *= all;
-                    s6 = S[at + 6 * quads]; s6.A *= all; s6.B *= all; s6.C *= all; s6.D *= all;
-                    s7 = S[at + 7 * quads]; s7.A *= all; s7.B *= all; s7.C *= all; s7.D *= all;
-                }
-                for (int j = 0; j < count; j++)
-                {
-                    int m = first + j; F4 k = x[m / s.Steps * width + (1 + m % s.Steps) * heads + kh * quads + quad], d = D[2 * j + half]; float left = pairs[rates + 2 * BlockTokens + j]; k.A *= left; k.B *= left; k.C *= left; k.D *= left;
-                    s0.A = float.MultiplyAddEstimate(d.A, k.A, s0.A); s0.B = float.MultiplyAddEstimate(d.A, k.B, s0.B); s0.C = float.MultiplyAddEstimate(d.A, k.C, s0.C); s0.D = float.MultiplyAddEstimate(d.A, k.D, s0.D);
-                    s1.A = float.MultiplyAddEstimate(d.B, k.A, s1.A); s1.B = float.MultiplyAddEstimate(d.B, k.B, s1.B); s1.C = float.MultiplyAddEstimate(d.B, k.C, s1.C); s1.D = float.MultiplyAddEstimate(d.B, k.D, s1.D);
-                    s2.A = float.MultiplyAddEstimate(d.C, k.A, s2.A); s2.B = float.MultiplyAddEstimate(d.C, k.B, s2.B); s2.C = float.MultiplyAddEstimate(d.C, k.C, s2.C); s2.D = float.MultiplyAddEstimate(d.C, k.D, s2.D);
-                    s3.A = float.MultiplyAddEstimate(d.D, k.A, s3.A); s3.B = float.MultiplyAddEstimate(d.D, k.B, s3.B); s3.C = float.MultiplyAddEstimate(d.D, k.C, s3.C); s3.D = float.MultiplyAddEstimate(d.D, k.D, s3.D);
+                    int m = first + j; F4 k0 = x[KeyAt(m + 0, s.Steps, width, heads) + kh * quads + quad], k1 = x[KeyAt(m + 1, s.Steps, width, heads) + kh * quads + quad], k2 = x[KeyAt(m + 2, s.Steps, width, heads) + kh * quads + quad], k3 = x[KeyAt(m + 3, s.Steps, width, heads) + kh * quads + quad];
+                    k0 = Times(k0, left[j + 0]); k1 = Times(k1, left[j + 1]); k2 = Times(k2, left[j + 2]); k3 = Times(k3, left[j + 3]);
+                    { F4 d = D[2 * (j + 0) + half]; Learn(ref s0, d.A, k0); Learn(ref s1, d.B, k0); Learn(ref s2, d.C, k0); Learn(ref s3, d.D, k0); }
+                    { F4 d = D[2 * (j + 1) + half]; Learn(ref s0, d.A, k1); Learn(ref s1, d.B, k1); Learn(ref s2, d.C, k1); Learn(ref s3, d.D, k1); }
+                    { F4 d = D[2 * (j + 2) + half]; Learn(ref s0, d.A, k2); Learn(ref s1, d.B, k2); Learn(ref s2, d.C, k2); Learn(ref s3, d.D, k2); }
+                    { F4 d = D[2 * (j + 3) + half]; Learn(ref s0, d.A, k3); Learn(ref s1, d.B, k3); Learn(ref s2, d.C, k3); Learn(ref s3, d.D, k3); }
                     if (all8)
                     {
-                        F4 e = D[2 * j + 1];
-                        s4.A = float.MultiplyAddEstimate(e.A, k.A, s4.A); s4.B = float.MultiplyAddEstimate(e.A, k.B, s4.B); s4.C = float.MultiplyAddEstimate(e.A, k.C, s4.C); s4.D = float.MultiplyAddEstimate(e.A, k.D, s4.D);
-                        s5.A = float.MultiplyAddEstimate(e.B, k.A, s5.A); s5.B = float.MultiplyAddEstimate(e.B, k.B, s5.B); s5.C = float.MultiplyAddEstimate(e.B, k.C, s5.C); s5.D = float.MultiplyAddEstimate(e.B, k.D, s5.D);
-                        s6.A = float.MultiplyAddEstimate(e.C, k.A, s6.A); s6.B = float.MultiplyAddEstimate(e.C, k.B, s6.B); s6.C = float.MultiplyAddEstimate(e.C, k.C, s6.C); s6.D = float.MultiplyAddEstimate(e.C, k.D, s6.D);
-                        s7.A = float.MultiplyAddEstimate(e.D, k.A, s7.A); s7.B = float.MultiplyAddEstimate(e.D, k.B, s7.B); s7.C = float.MultiplyAddEstimate(e.D, k.C, s7.C); s7.D = float.MultiplyAddEstimate(e.D, k.D, s7.D);
+                        { F4 e = D[2 * (j + 0) + 1]; Learn(ref s4, e.A, k0); Learn(ref s5, e.B, k0); Learn(ref s6, e.C, k0); Learn(ref s7, e.D, k0); }
+                        { F4 e = D[2 * (j + 1) + 1]; Learn(ref s4, e.A, k1); Learn(ref s5, e.B, k1); Learn(ref s6, e.C, k1); Learn(ref s7, e.D, k1); }
+                        { F4 e = D[2 * (j + 2) + 1]; Learn(ref s4, e.A, k2); Learn(ref s5, e.B, k2); Learn(ref s6, e.C, k2); Learn(ref s7, e.D, k2); }
+                        { F4 e = D[2 * (j + 3) + 1]; Learn(ref s4, e.A, k3); Learn(ref s5, e.B, k3); Learn(ref s6, e.C, k3); Learn(ref s7, e.D, k3); }
                     }
                 }
-                S[at] = s0; S[at + quads] = s1; S[at + 2 * quads] = s2; S[at + 3 * quads] = s3;
+                for (; j < count; j++)
+                {
+                    F4 k = Times(x[KeyAt(first + j, s.Steps, width, heads) + kh * quads + quad], left[j]);
+                    { F4 d = D[2 * (j) + half]; Learn(ref s0, d.A, k); Learn(ref s1, d.B, k); Learn(ref s2, d.C, k); Learn(ref s3, d.D, k); }
+                    if (all8)
+                    {
+                        { F4 e = D[2 * (j) + 1]; Learn(ref s4, e.A, k); Learn(ref s5, e.B, k); Learn(ref s6, e.C, k); Learn(ref s7, e.D, k); }
+                    }
+                }
+                S[at + 0 * quads] = s0; S[at + 1 * quads] = s1; S[at + 2 * quads] = s2; S[at + 3 * quads] = s3;
                 if (all8) { S[at + 4 * quads] = s4; S[at + 5 * quads] = s5; S[at + 6 * quads] = s6; S[at + 7 * quads] = s7; }
             }
             Group.Barrier();
         }
         for (int e = tid; e < BlockRows * quads; e += BlockTokens) { int to = stateAt + 4 * e; F4 v = S[e]; state[to] = v.A; state[to + 1] = v.B; state[to + 2] = v.C; state[to + 3] = v.D; }
+    }
+
+    // where the keys of a learning step begin
+    private static int KeyAt(int m, int steps, int width, int heads) => m / steps * width + (1 + m % steps) * heads;
+    private static F4 Times(F4 v, float by) { v.A *= by; v.B *= by; v.C *= by; v.D *= by; return v; }
+    // four channels of a row of the state times the key's and the query's
+    private static void Row(F4 a, F4 k, F4 q, ref float p, ref float o)
+    {
+        p = float.MultiplyAddEstimate(a.A, k.A, p); p = float.MultiplyAddEstimate(a.B, k.B, p); p = float.MultiplyAddEstimate(a.C, k.C, p); p = float.MultiplyAddEstimate(a.D, k.D, p);
+        o = float.MultiplyAddEstimate(a.A, q.A, o); o = float.MultiplyAddEstimate(a.B, q.B, o); o = float.MultiplyAddEstimate(a.C, q.C, o); o = float.MultiplyAddEstimate(a.D, q.D, o);
+    }
+    private static void Learn(ref F4 s, float d, F4 k)
+    {
+        s.A = float.MultiplyAddEstimate(d, k.A, s.A); s.B = float.MultiplyAddEstimate(d, k.B, s.B); s.C = float.MultiplyAddEstimate(d, k.C, s.C); s.D = float.MultiplyAddEstimate(d, k.D, s.D);
     }
 }
