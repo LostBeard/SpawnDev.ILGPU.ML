@@ -1616,7 +1616,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         Position = keep; Batch = 1; DecodeTimings = default; RowReads = 0; KernelTimes.Clear(); _drawPos = -1;
         // in chunks of at most PrefillChunk rows: a chunk is a prefill at the next position (causal over the cache rows before it, as a reused prefix is), so the
         // result is the same; it bounds the row buffers (one submission's work is bounded by the per-layer submit in EncodeForward)
-        int most = Math.Max(1, PrefillChunk), at = keep, n; _parts ??= PromptParts.For(_acc, _model);
+        int most = Math.Min(Math.Max(1, PrefillChunk), PromptRowsThatFit()), at = keep, n; _parts ??= PromptParts.For(_acc, _model);
         Pace.Begin();
         try
         {
@@ -1667,6 +1667,23 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
     /// bounds one submission; smaller chunks only cost (MEASURED: 600 rows over 3k, 811 ms in one forward, 1061 ms in chunks of 256).
     /// </summary>
     public int PrefillChunk { get; set; } = 1024;
+
+    /// <summary>
+    /// Reads a prompt in parts small enough for what the accelerator's <c>DeviceMemoryBudgetBytes</c> leaves, at least <see cref="PromptParts.Least"/> rows: for a device that ends the program when it holds more (an iPhone ends the page). Off by
+    /// default, because small parts are slower elsewhere a budget is a plan, not an end. It counts what the browser's kernels work with; CUDA's tensor cores take more. MEASURED 2027-01-01, Chrome, Qwen2.5 1.5B Q4_K_M: 1,024 rows work with 180 MB, 128 with 23.
+    /// </summary>
+    public bool PromptWithinBudget { get; set; }
+
+    /// <summary>About what a prompt works with for each row it reads at once: the row buffers of a forward, and the rows once more in few bits for the products (<see cref="FusedDequantMatMul.PromptDots"/>).</summary>
+    internal long PromptBytesPerRow => 4L * (4 * Hidden + 2 * QDim + 3 * FfnDim + QDim + 2 * KvHeads * HeadDim) + 3L * Math.Max(Hidden, FfnDim) + (_hasFlash && FlashPrefill ? 0 : 4L * Heads * MaxSeq);
+
+    // (the rows there is scratch for already cost nothing more)
+    internal int PromptRowsThatFit()
+    {
+        if (!PromptWithinBudget || _acc.DeviceMemoryBudgetBytes is not long budget) return int.MaxValue;
+        long there = (_hn?.Length ?? 0) / Hidden, more = (budget - _acc.AllocatedDeviceBytes) / PromptBytesPerRow, rows = Math.Clamp(Math.Max(there, there + more), PromptParts.Least, 1 << 20);
+        return 1 << System.Numerics.BitOperations.Log2((uint)rows);
+    }
 
     /// <summary>A prefill's attention on the tiled kernel (default; groups with shared memory, head width up to 128): off, the three-kernel path (scores, softmax,
     /// P.V), the reference the tiled kernel is gated against (GgufBatchDecoder_FlashPrefill_MatchesThreeKernelPath).</summary>
