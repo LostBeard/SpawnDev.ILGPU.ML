@@ -57,12 +57,16 @@ public sealed class GpuArgMax : IDisposable
     }
 
     /// <summary>
-    /// CUDA, from <see cref="GroupedFrom"/> values on: a group of 256 threads takes a piece of the row and gives one pair, and one group joins the pairs. 1,024 threads for the whole row keep a fraction of the card busy, and one thread that joins their pairs waits for
+    /// CUDA and WebGPU, from <see cref="GroupedFrom"/> values on: a group of 256 threads takes a piece of the row and gives one pair, and one group joins the pairs. 1,024 threads for the whole row keep a fraction of the card busy, and one thread that joins their pairs waits for
     /// memory 1,024 times: 32 to 65 and 43 us a token by Nsight Systems (RTX 4070, 248,320 values, 2027-01-01), of the 2,050 a token of Qwen3.5 0.8B takes. Env GGUF_ARGMAX_GROUPS=0 is the A/B.
     /// </summary>
     internal static bool Groups = Environment.GetEnvironmentVariable("GGUF_ARGMAX_GROUPS") != "0";
+    /// <summary>
+    /// In a browser too. Chrome, RTX 2060, both launches together, threads against groups (2027-01-01, TokenChoice_Groups_Benchmark): 49,152 values 89 to 14 us, 151,936 (Qwen) 105 to 16, 262,144 (Gemma) 126 to 17.
+    /// </summary>
+    internal static bool GroupsOnWebGPU = true;
     private const int GroupThreads = 256, GroupValues = 2048, GroupedFrom = 16384;
-    private bool Grouped(int n) => Groups && n >= GroupedFrom && _accelerator.AcceleratorType == AcceleratorType.Cuda;
+    private bool Grouped(int n) => Groups && n >= GroupedFrom && (_accelerator.AcceleratorType == AcceleratorType.Cuda || GroupsOnWebGPU && _accelerator.AcceleratorType == AcceleratorType.WebGPU);
     private int PartialsOf(int n) => Grouped(n) ? Math.Min(_numPartials, (n + GroupValues - 1) / GroupValues) : Math.Min(_numPartials, n);
     private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _group;
     private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int>? _finishGroup;

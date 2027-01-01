@@ -195,6 +195,31 @@ public abstract partial class MLTestBase
         return report;
     });
 
+    /// <summary>Where the memory has an end (an iPhone), a prompt is read in parts that fit what is left, and what was read before costs nothing more. (The memory is checked in the browser: the tensor cores' products hold more, 23 MB where 14 were counted.) In one part this prompt works with more than 100 MB.</summary>
+    [TestMethod(Timeout = 300_000)]
+    public async Task GgufBatchDecoder_PromptWithinBudget_StaysInside() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType is not (AcceleratorType.Cuda or AcceleratorType.OpenCL or AcceleratorType.WebGPU)) throw new UnsupportedTestException("the fast lanes (CUDA, OpenCL, WebGPU)");
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available");
+        var src = await new ModelsHostStreamLoader(http).OpenAsync("Qwen/Qwen2.5-0.5B-Instruct-GGUF", "qwen2.5-0.5b-instruct-q8_0.gguf", deselect: false);
+        using var dec = await GgufBatchDecoder.CreateAsync(accelerator, src.Stream, maxSeq: 2048, maxBatch: 1);
+        var ids = Enumerable.Range(0, 1300).Select(i => 300 + i * 37 % 20000).ToArray(); var parts = new List<int>(); dec.PromptPartBegins = parts.Add;
+        var before = accelerator.DeviceMemoryBudgetBytes;
+        try
+        {
+            await dec.PrefillAsync(ids[..8], 0f); parts.Clear();       // kernels and small buffers
+            long start = accelerator.AllocatedDeviceBytes, room = 150 * dec.PromptBytesPerRow; accelerator.DeviceMemoryBudgetBytes = start + room; dec.PromptWithinBudget = true;
+            await dec.PrefillAsync(ids, 0f); await accelerator.SynchronizeAsync();
+            long held = accelerator.AllocatedDeviceBytes - start; var logits = await dec.ReadLogitsAsync(); var small = parts.ToArray(); parts.Clear();
+            await dec.PrefillAsync(ids.Reverse().ToArray(), 0f); var again = parts.ToArray(); parts.Clear();
+            accelerator.DeviceMemoryBudgetBytes = null; int all = dec.PromptRowsThatFit();
+            string told = $"{dec.PromptBytesPerRow >> 10} KB a row; {small.Length} parts, the second from {small.ElementAtOrDefault(1)}; {held >> 20} MB more held, {room >> 20} allowed";
+            Console.WriteLine($"[WithinBudget] {accelerator.AcceleratorType}: {told}");
+            if (small.Length < 2 || small.Zip(small.Skip(1), (a, b) => b - a).Any(n => n > 128) || held > room && accelerator.AcceleratorType == AcceleratorType.WebGPU || again.Length != small.Length || all != int.MaxValue || logits.Any(float.IsNaN)) throw new Exception(told + $"; then {again.Length} parts; {all} rows without a budget");
+        }
+        finally { accelerator.DeviceMemoryBudgetBytes = before; }
+    });
+
     /// <summary>
     /// <see cref="GgufBatchDecoder.PrefillChunk"/>: a ~700-token prompt prefilled as one forward, in 256-row chunks and in 64-row chunks (each chunk its own
     /// WebGPU submission), then 32 greedy tokens: the same tokens, and the prefill's last-row logits within 1e-3. Then a turn whose new part (~700 tokens) runs
