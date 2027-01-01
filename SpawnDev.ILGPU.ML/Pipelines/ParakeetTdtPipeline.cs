@@ -201,7 +201,7 @@ public sealed class ParakeetTdtPipeline : IDisposable
         clock.Restart();
         _state1.MemSetToZero();
         _state2.MemSetToZero();
-        var tokens = new List<int>();
+        var tokens = new List<int>(); var when = new List<(int From, int To)>();      // the encoder frames of each token
         int last = _blank, t = 0, emitted = 0, steps = 0;
         while (t < validFrames)
         {
@@ -228,7 +228,7 @@ public sealed class ParakeetTdtPipeline : IDisposable
 
             if (token != _blank)
             {
-                tokens.Add(token);
+                tokens.Add(token); when.Add((t, t + Math.Max(1, duration)));
                 last = token;
                 // The prediction network only moves on when a token is emitted: keep its new state on the device.
                 _state1.View.CopyFrom(r[_decoderJoint.OutputNames[2]].Data.SubView(0, StateElements));
@@ -243,6 +243,7 @@ public sealed class ParakeetTdtPipeline : IDisposable
         return new TranscriptionResult
         {
             Text = Detokenize(tokens),
+            Segments = Sentences(tokens, when, validFrames),
             Language = "en",
             InferenceTimeMs = total.Elapsed.TotalMilliseconds,
             MelTimeMs = melMs,
@@ -253,6 +254,28 @@ public sealed class ParakeetTdtPipeline : IDisposable
             EncoderNodeCount = _encoder.NodeCount,
             DecoderNodeCount = _decoderJoint.NodeCount,
         };
+    }
+
+    /// <summary>What an encoder frame lasts: eight features of 10 ms.</summary>
+    internal const double FrameSeconds = 0.08;
+    /// <summary>A pause as long as this ends a sentence that has no full stop.</summary>
+    private const double Pause = 1.5;
+
+    /// <summary>The sentences with their times: up to a full stop, question or exclamation mark with a new word behind it, or to a long pause. The mark itself
+    /// often comes only when the next sentence begins, so the last word says when one ends.</summary>
+    private TranscriptionSegment[] Sentences(List<int> tokens, List<(int From, int To)> when, int frames)
+    {
+        var all = new List<TranscriptionSegment>(); int start = 0;
+        for (int i = 0; i < tokens.Count; i++)
+        {
+            bool last = i + 1 == tokens.Count, word = !last && _vocab[tokens[i + 1]].StartsWith('\u2581');
+            if (!last && !(word && (_vocab[tokens[i]].TrimEnd() is { Length: > 0 } piece && piece[^1] is '.' or '?' or '!' || (when[i + 1].From - when[i].To) * FrameSeconds >= Pause))) continue;
+            int spoken = i;
+            while (spoken > start && !_vocab[tokens[spoken]].Any(char.IsLetterOrDigit)) spoken--;
+            if (Detokenize(tokens.GetRange(start, i + 1 - start)) is { Length: > 0 } text) all.Add(new() { Text = text, StartTimeSeconds = when[start].From * FrameSeconds, EndTimeSeconds = Math.Min(when[spoken].To, frames) * FrameSeconds });
+            start = i + 1;
+        }
+        return all.ToArray();
     }
 
     /// <summary>SentencePiece pieces to text: U+2581 marks a word start.</summary>

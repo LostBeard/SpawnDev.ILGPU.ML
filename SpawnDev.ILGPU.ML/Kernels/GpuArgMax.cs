@@ -81,6 +81,21 @@ public sealed class GpuArgMax : IDisposable
         return bestIdx;
     }
 
+    /// <summary>The largest of <paramref name="logits"/>[0..n) with its index, and the values of <paramref name="rest"/> as they are, in one read.</summary>
+    public async Task<(int Index, float Value, float[] Behind)> ArgMaxWithAsync(ArrayView1D<float, Stride1D.Dense> logits, int n, ArrayView1D<float, Stride1D.Dense> rest)
+    {
+        int P = Math.Min(_numPartials, n), count = (int)rest.Length; if (n <= 0) throw new ArgumentOutOfRangeException(nameof(n));
+        _kernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(PartialArgMaxImpl);
+        if (_with == null || _with.Length < 2 * P + count) { _with?.Dispose(); _with = _accelerator.Allocate1D<float>(2 * P + count); }
+        _kernel(P, logits, _with.View.SubView(0, 2 * P), n, P); _with.View.SubView(2 * P, count).CopyFrom(rest);
+        await _accelerator.SynchronizeAsync();
+        var host = await _with.CopyToHostAsync<float>(0, 2 * P + count);
+        float best = float.NegativeInfinity; int bestIdx = 0;
+        for (int p = 0; p < P; p++) { float v = host[2 * p]; int at = (int)host[2 * p + 1]; if (v > best || (v == best && at < bestIdx)) { best = v; bestIdx = at; } }
+        return (bestIdx, best, host[(2 * P)..(2 * P + count)]);
+    }
+    private MemoryBuffer1D<float, Stride1D.Dense>? _with;
+
     /// <summary>
     /// Dispatch ONLY the partial-argmax kernel (no sync, no readback) - used by the decode
     /// capture/replay driver to record the argmax INTO the captured dispatch plan, so a replayed
@@ -155,6 +170,7 @@ public sealed class GpuArgMax : IDisposable
         _index?.Dispose();
         _index = null;
         _partials?.Dispose();
+        _with?.Dispose();
         _partials = null;
     }
 }

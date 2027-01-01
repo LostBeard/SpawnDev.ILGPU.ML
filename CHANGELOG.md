@@ -6,6 +6,10 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 **New**
 
+- **When each sentence was said, for subtitles.** `SpeechRecognitionPipeline.Timestamps = true` makes Whisper write its times with the words, by the rules of OpenAI's own decoder, and fills `TranscriptionResult.Segments`; `ParakeetTdtPipeline`
+  always fills it, to 80 ms. On the test sound both sentences get the times that OpenAI's program gives. `GpuArgMax.ArgMaxWithAsync` reads the best entry and a part of the row in one go. Tests `SpeechTimes_*`, `Pipeline_Whisper_Timestamps_TwoSentences`,
+  `Pipeline_Parakeet_Timestamps_TwoSentences`.
+- **Whisper's spectrum on the device is ten times as exact** (the error against the exact transform was up to 1.7E-3, now below 2.5E-4): the angles are reduced to one turn before they become 32-bit numbers.
 - **Prompts are read faster in the browser:** the inputs of a prompt's products are rounded to 8 bits, as llama.cpp and Unsloth round them, which halves the products and nearly halves the inputs to load. Chrome, 1,024 tokens: Gemma 4 E4B Q4_K_M 2,198 -> 3,250 tokens a second on an RTX 4070, 640 -> 1,262 on an RTX 2060 (Qwen3 4B Q4_K_M there 471 -> 890);
   E2B Q4_0 7,637 -> 10,018 and 2,819 -> 3,741. `FusedDequantMatMul.Rounding = ProductRounding.Exact` (env `GGUF_ROUNDING=exact`) keeps the 16-bit inputs. Matrices of fewer than 262,144 weights keep them in any case.
   The answers are level with llama.cpp's rounding, measured against 32-bit floats over 14 texts: Qwen3 4B 0.99 times its divergence (95 % 0.93 to 1.05), Gemma 4 E4B 0.97, 0.70 to 1.35.

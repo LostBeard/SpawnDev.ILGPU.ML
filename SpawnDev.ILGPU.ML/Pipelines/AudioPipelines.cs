@@ -128,6 +128,19 @@ public class SpeechRecognitionPipeline : IDisposable
     public int MaxTargetPositions { get; set; } = 448;
 
     /// <summary>
+    /// Whether the result has the times of its sentences (<see cref="TranscriptionResult.Segments"/>), for subtitles. Off by default: the model writes two tokens more for each sentence, and may choose other words here and there.
+    /// </summary>
+    public bool Timestamps { get; set; }
+
+    // The next token behind a row of logits: the most likely one, or with times the one that their rules allow
+    private async Task<int> ChooseAsync(GpuArgMax argmax, ArrayView1D<float, Stride1D.Dense> row, List<int> tokens, int promptLength)
+    {
+        if (!Timestamps) return await argmax.ArgMaxAsync(row, (int)row.Length);
+        var (word, value, rest) = await argmax.ArgMaxWithAsync(row, EOT, row.SubView(EOT, row.Length - EOT));
+        return WhisperTimes.Next(tokens.GetRange(promptLength, tokens.Count - promptLength), EOT, NO_TIMESTAMPS + 1, word, value, rest);
+    }
+
+    /// <summary>
     /// The language Whisper is prompted to transcribe, as a short code ("en", "fr", "de", ...).
     /// </summary>
     /// <remarks>
@@ -322,6 +335,7 @@ public class SpeechRecognitionPipeline : IDisposable
         var tokens = IsEnglishOnlyModel
             ? new List<int> { SOT, NO_TIMESTAMPS }
             : new List<int> { SOT, ResolveLanguageToken(), TRANSCRIBE, NO_TIMESTAMPS };
+        if (Timestamps) tokens.RemoveAt(tokens.Count - 1);
         int promptLength = tokens.Count;
 
         using var argmax = new GpuArgMax(_accelerator);
@@ -351,7 +365,7 @@ public class SpeechRecognitionPipeline : IDisposable
             int vocabSize = logits.Shape.Length >= 3 ? logits.Shape[^1] : 51865;
             int lastPosOffset = (tokens.Count - 1) * vocabSize;
 
-            int nextToken = await argmax.ArgMaxAsync(logits.Data.SubView(lastPosOffset, vocabSize), vocabSize);
+            int nextToken = await ChooseAsync(argmax, logits.Data.SubView(lastPosOffset, vocabSize), tokens, promptLength);
             OnTokenGenerated?.Invoke(step, nextToken);
 
             if (nextToken == EOT) break;
@@ -373,6 +387,8 @@ public class SpeechRecognitionPipeline : IDisposable
         return new TranscriptionResult
         {
             Text = text.Trim(),
+            Segments = Timestamps && _tokenizer != null
+                ? WhisperTimes.Segments(tokens.Skip(promptLength), EOT, NO_TIMESTAMPS + 1, Math.Min(30.0, pcmLength / (double)AudioPreprocessor.WhisperSampleRate), _tokenizer.Decode) : [],
             // The language the decoder was actually PROMPTED with, normalized - not the raw property.
             // An .en checkpoint is prompted with no language token at all, which is English by
             // construction.
@@ -433,8 +449,7 @@ public class SpeechRecognitionPipeline : IDisposable
 
         var logits = prefill[_decoderSession.OutputNames[0]];
         int vocabSize = logits.Shape.Length >= 3 ? logits.Shape[^1] : 51865;
-        int nextToken = await argmax.ArgMaxAsync(
-            logits.Data.SubView((tokens.Count - 1) * vocabSize, vocabSize), vocabSize);
+        int promptLength = tokens.Count, nextToken = await ChooseAsync(argmax, logits.Data.SubView((tokens.Count - 1) * vocabSize, vocabSize), tokens, promptLength);
         OnTokenGenerated?.Invoke(0, nextToken);
         prefillSw.Stop();
         double prefillMs = prefillSw.Elapsed.TotalMilliseconds;
@@ -478,7 +493,7 @@ public class SpeechRecognitionPipeline : IDisposable
 
             // One position in, one position out - the winning logits start at offset 0.
             var amSw = Stopwatch.StartNew();
-            nextToken = await argmax.ArgMaxAsync(stepLogits.Data.SubView(0, vocabSize), vocabSize);
+            nextToken = await ChooseAsync(argmax, stepLogits.Data.SubView(0, vocabSize), tokens, promptLength);
             amSw.Stop();
             argmaxMs += amSw.Elapsed.TotalMilliseconds;
             OnTokenGenerated?.Invoke(step, nextToken);
