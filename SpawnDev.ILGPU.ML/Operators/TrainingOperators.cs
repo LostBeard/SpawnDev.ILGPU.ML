@@ -161,7 +161,7 @@ public class LoraLinearGradOperator(OperatorRegistry reg) : IOnnxOperator
 /// GraphAutograd.GroupSiblingMatMuls joined. Q4_K / Q6_K weights on CUDA sm_80+ run as ONE scratch GEMM (FusedDequantMatMul.ForwardGroup:
 /// the input packed once, the weights dequantized side by side, each output's columns written to its own tensor; bit-identical to separate
 /// MatMuls); anything else runs the MatMul operator once per weight, exactly as the separate nodes did.
-/// Attribute <c>one_row</c> = 1 (GGUF.StepFusion, for a chat): only one row runs together (FusedDequantMatMul.ForwardJoinedRow), several rows run as the separate nodes.
+/// Attribute <c>one_row</c> = 1 (GGUF.StepFusion, for a chat): only one row runs together (FusedDequantMatMul.ForwardJoinedRow; up to four matrices of different types: ForwardMixedRow), several rows run as the separate nodes.
 /// </summary>
 public class MatMulGroupOperator(OperatorRegistry reg) : IOnnxOperator
 {
@@ -195,7 +195,7 @@ public class MatMulGroupOperator(OperatorRegistry reg) : IOnnxOperator
                 if (!ctx.QuantizedWeights.TryGetValue(w, out var q) || !reg.QuantizedWeightTypes.TryGetValue(w, out var t) || ctx.Inputs[1 + i].Shape[0] != K) break;
                 ws.Add(q); types.Add(t); ns.Add(ctx.Inputs[1 + i].Shape[1]); outs.Add(ctx.Outputs[i].Data);
             }
-            if (ctx.GetInt("one_row", 0) == 1) { if (M == 1 && ws.Count == n && types.All(t => t == types[0]) && reg.FusedDequant.ForwardJoinedRow(x.Data, ws, types[0], ns, outs, K)) return; }
+            if (ctx.GetInt("one_row", 0) == 1) { if (M == 1 && ws.Count == n && (types.All(t => t == types[0]) ? reg.FusedDequant.ForwardJoinedRow(x.Data, ws, types[0], ns, outs, K) : reg.FusedDequant.ForwardMixedRow(x.Data, ws, types, ns, outs, K))) return; }
             else if (ws.Count == n && reg.FusedDequant.ForwardGroup(x.Data, ws, types, ns, outs, M, K)) return;
         }
         var mm = reg.Resolve("MatMul");

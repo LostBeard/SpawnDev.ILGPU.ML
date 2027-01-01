@@ -45,6 +45,63 @@ public abstract partial class MLTestBase
         Console.WriteLine($"[Row16] off by {worst:E1} of |row| |matrix row| at most, {mean / n32:E1} on average; the fp32 kernel {before:E1} at most");
     });
 
+    /// <summary>The same for Q6_K (<see cref="FusedDequantMatMul.Row16Of6"/>), whose every second block does not begin at a multiple of four bytes.</summary>
+    [TestMethod(Timeout = 240000)]
+    public async Task Gemv_Row16Of6_MatchesFloat64() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.Cuda || !CudaCaps.Dp4a(accelerator)) throw new UnsupportedTestException("dp2a needs CUDA sm_61+");
+        using var mm = new FusedDequantMatMul(accelerator); bool? saved = FusedDequantMatMul.Row16Of6; double worst = 0, mean = 0, before = 0; int n32 = 0;
+        try
+        {
+            foreach (var (K, N) in new[] { (256, 1), (256, 1000), (512, 131), (1536, 9), (2560, 1026), (4096, 203), (10240, 64), (14336, 37) })
+                foreach (float shift in new[] { 0f, 3f })
+                {
+                    var rng = new Random(K + N); int rowBytes = RowBytes(GGMLType.Q6_K, K); var raw = new byte[N * rowBytes]; var rows = new float[N][];
+                    for (int n = 0; n < N; n++) { var one = MakeBlocks(GGMLType.Q6_K, K, rng); Buffer.BlockCopy(one, 0, raw, n * rowBytes, rowBytes); rows[n] = ReferenceDequant(GGMLType.Q6_K, one, K); }
+                    var x = new float[K]; for (int i = 0; i < K; i++) x[i] = i / 32 % 7 == 3 ? 0f : (float)(rng.NextDouble() * 2 - 1) * (i % 611 == 0 ? 1000f : i % 5 == 0 ? 1e-3f : 1f) + shift;
+                    using var wb = AllocatePadded(accelerator, raw); using var xb = accelerator.Allocate1D(x); using var ob = accelerator.Allocate1D<float>(N + 8);
+                    foreach (int outputs in new[] { 0, 8 })
+                    {
+                        FusedDequantMatMul.Row16Of6 = outputs == 8; ob.View.CopyFromCPU(Enumerable.Repeat(-7f, N + 8).ToArray()); mm.ForwardRows(xb.View, wb.View, ob.View.SubView(0, N), 1, K, N, GGMLType.Q6_K); await accelerator.SynchronizeAsync();
+                        if ((mm.LastRowsKernel == "q6k-row16-8") != (outputs == 8)) throw new Exception($"{K} -> {N}: ran {mm.LastRowsKernel}"); var got = await ob.CopyToHostAsync<float>(0, N + 8);
+                        for (int n = 0; n < N; n++)
+                        {
+                            double s = 0, a = 0, b = 0; for (int k = 0; k < K; k++) { double p = x[k], q = rows[n][k]; s += p * q; a += p * p; b += q * q; } double off = Math.Abs(got[n] - s) / Math.Max(Math.Sqrt(a * b), 1e-9);
+                            if (!(off < 1e-4)) throw new Exception($"{mm.LastRowsKernel}, {K} -> {N}, shift {shift}: output {n} = {got[n]:G9}, expected {s:G9}, off by {off:E1}"); if (outputs == 0) before = Math.Max(before, off); else { worst = Math.Max(worst, off); mean += off; n32++; }
+                        }
+                        for (int n = N; n < N + 8; n++) if (got[n] != -7f) throw new Exception($"{mm.LastRowsKernel}, {K} -> {N}: wrote behind its outputs");
+                    }
+                }
+        }
+        finally { FusedDequantMatMul.Row16Of6 = saved; }
+        Console.WriteLine($"[Row16Of6] off by {worst:E1} of |row| |matrix row| at most, {mean / n32:E1} on average; the fp32 kernel {before:E1} at most");
+    });
+
+    /// <summary>One row times Q6_K with 16-bit inputs and on the kernels before, us a product; the matrix is another one each time, 200 MB of them, so that none is in the card's cache (<see cref="FusedDequantMatMul.Row16Of6Faster"/>).</summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task<string> Benchmark_Row16Of6() => await RunTestWithResult(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.Cuda || !CudaCaps.Dp4a(accelerator)) throw new UnsupportedTestException("dp2a needs CUDA sm_61+");
+        using var mm = new FusedDequantMatMul(accelerator); bool? saved = FusedDequantMatMul.Row16Of6; var said = new List<string>();
+        try
+        {
+            foreach (var (K, N) in new[] { (8192, 2048), (2048, 2048), (1024, 1024), (3584, 1024), (2048, 6144), (9216, 2304), (9728, 2560), (10240, 2560), (14336, 4096), (2560, 2560), (2048, 49152), (1024, 65536) })
+            {
+                int rowBytes = RowBytes(GGMLType.Q6_K, K), one = (N * rowBytes + 255) / 256 * 256, copies = Math.Max(1, 200_000_000 / one); var rng = new Random(3); var block = MakeBlocks(GGMLType.Q6_K, K, rng); var raw = new byte[one]; for (int n = 0; n < N; n++) Buffer.BlockCopy(block, 0, raw, n * rowBytes, rowBytes);
+                using var wb = accelerator.Allocate1D<byte>((long)one * copies + 64); for (int c = 0; c < copies; c++) wb.View.SubView((long)c * one, one).CopyFromCPU(raw);
+                using var xb = accelerator.Allocate1D(Enumerable.Range(0, K).Select(_ => (float)(rng.NextDouble() * 2 - 1)).ToArray()); using var ob = accelerator.Allocate1D<float>(N); var best = new[] { double.MaxValue, double.MaxValue }; string other = "";
+                for (int turn = 0; turn < 6; turn++) for (int way = 0; way < 2; way++)
+                {
+                    FusedDequantMatMul.Row16Of6 = way == 1; int runs = Math.Max(200, copies); void Run(int i) => mm.ForwardRows(xb.View, wb.View.SubView((long)(i % copies) * one, one), ob.View, 1, K, N, GGMLType.Q6_K);
+                    Run(0); await accelerator.SynchronizeAsync(); var t = System.Diagnostics.Stopwatch.StartNew(); for (int i = 0; i < runs; i++) Run(i); await accelerator.SynchronizeAsync(); best[way] = Math.Min(best[way], t.Elapsed.TotalMilliseconds * 1000 / runs); if (way == 0) other = mm.LastRowsKernel;
+                }
+                said.Add($"{K} -> {N} {best[0]:F1} / {best[1]:F1}"); Console.WriteLine($"[Row16Of6] {said[^1]} us, {best[1] / best[0]:F2}; {(double)N * rowBytes / best[0] / 1000:F0} / {(double)N * rowBytes / best[1] / 1000:F0} GB/s, without: {other}");
+            }
+        }
+        finally { FusedDequantMatMul.Row16Of6 = saved; }
+        return string.Join("; ", said);
+    });
+
     /// <summary>
     /// One row times Q4_K and Q5_K with the row in 16 bits, in every shape of group (<see cref="FusedDequantMatMul.Shape16"/>: 4 or 8 outputs a thread, 1 to 8 sets) against float64, as in Gemv_Row16_MatchesFloat64: outputs that do not fill the last group, a block of zeros, large values beside small ones,
     /// a row far from zero, nothing written behind the outputs; and by itself in the shape of the rule. Then the rule: no shape in which a group could not add its sums.

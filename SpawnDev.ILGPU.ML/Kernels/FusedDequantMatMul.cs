@@ -912,7 +912,7 @@ public partial class FusedDequantMatMul : IDisposable
         // 2026-11-02 before it (RTX 4070, llama3.1:8b, a 4,400-token prefill): the SIMT GEMMs ran gate-up at ~7.6 TFLOPS and down at ~4.8, 67% of the prefill.
         LastGemmKernel = "simt";
         if (CudaCaps.TuringTensorCores(_accelerator)      // both need it, and TryWholeRows inside the first: a page never has to translate them
-            && (TryRows8Of8(input, weightQuant, output, M, K, N, type) || TryPacked16(input, weightQuant, output, M, K, N, type) || TryAct16(input, weightQuant, output, M, K, N, type))) return;
+            && (TryRows8Of8(input, weightQuant, output, M, K, N, type) || TryRows8OfQ5K(input, weightQuant, output, M, K, N, type) || TryPacked16(input, weightQuant, output, M, K, N, type) || TryAct16(input, weightQuant, output, M, K, N, type))) return;
         // OPT-IN int8 activations, prefill: the int8 tensor-core GEMM (MmaS8Gemm) for Q4_K / Q6_K rows
         if (M > 1 && Int8ActGemv && Int8ActGemm && (type == GGMLType.Q4_K || type == GGMLType.Q6_K) && K % 256 == 0 && CudaCaps.TensorCores(_accelerator)
             && CudaCaps.Dp4a(_accelerator) && CanShuffle32 && (((IContiguousArrayView)weightQuant.BaseView).IndexInBytes & (type == GGMLType.Q4_K ? 15 : 3)) == 0)
@@ -2911,7 +2911,7 @@ public partial class FusedDequantMatMul : IDisposable
         if (M > 1 && type == GGMLType.Q4_0 && TryTokensQ40(input, weightQuant, output, M, K, N, row)) return;
         if (!int8 && !ForceGenericRows && TryTokenRows(input, weightQuant, output, M, K, N, type)) return;
         if (M == 1 && type == GGMLType.Q4_0 && !RowsAlike && !ForceGenericRows && ShapedRows == null && TryPackedRowQ40(input, weightQuant, output, K, N, row)) return;
-        if (M == 1 && TryShaped16(input, weightQuant, output, K, N, type)) return;
+        if (M == 1 && (TryShaped16(input, weightQuant, output, K, N, type) || TryRow16Of6(input, weightQuant, output, K, N, type))) return;
         if (!int8 && TakesShaped(type, M, K, N) && (M == 1 ? TryShapedRow(input, weightQuant, output, K, N, type) : TryShapedRows(input, weightQuant, output, M, K, N, type))) return;
         int code = TypeCode(type);
         if (!_rowsParams.TryGetValue((M, K, N, code), out var pb)) { pb = _accelerator.Allocate1D(new[] { M, K, N, code }); _rowsParams[(M, K, N, code)] = pb; }

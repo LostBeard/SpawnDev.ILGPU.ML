@@ -51,7 +51,7 @@ public abstract partial class MLTestBase
         bool saved = GatedDeltaNetKernel.Blocks; var rng = new Random(3);
         try
         {
-            foreach (var (T, KH, KD, VH, VD, side, steps) in new[] { (1024, 16, 128, 32, 128, 1, 1), (256, 16, 128, 32, 128, 1, 1), (64, 16, 128, 32, 128, 1, 1), (32, 16, 128, 32, 128, 1, 1), (24, 16, 128, 32, 128, 1, 1), (1024, 8, 64, 96, 32, 12, 3), (256, 8, 64, 96, 32, 12, 3), (64, 8, 64, 96, 32, 12, 3), (16, 8, 64, 96, 32, 12, 3) })
+            foreach (var (T, KH, KD, VH, VD, side, steps) in new[] { (1024, 16, 128, 16, 128, 1, 1), (256, 16, 128, 16, 128, 1, 1), (64, 16, 128, 16, 128, 1, 1), (1024, 16, 128, 32, 128, 1, 1), (256, 16, 128, 32, 128, 1, 1), (64, 16, 128, 32, 128, 1, 1), (32, 16, 128, 32, 128, 1, 1), (24, 16, 128, 32, 128, 1, 1), (1024, 8, 64, 96, 32, 12, 3), (256, 8, 64, 96, 32, 12, 3), (64, 8, 64, 96, 32, 12, 3), (16, 8, 64, 96, 32, 12, 3) })
             {
                 int width = (1 + steps) * KH * KD + steps * VH * VD; float scale = 1f / MathF.Sqrt(KD);
                 using var x = accelerator.Allocate1D(Enumerable.Range(0, T * width).Select(_ => (rng.NextSingle() * 2 - 1) * scale).ToArray()); using var a = accelerator.Allocate1D(new float[T * VH]); using var b = accelerator.Allocate1D(new float[T * steps * VH]);
@@ -65,6 +65,15 @@ public abstract partial class MLTestBase
                     }
                 double Middle(List<double> v) => v.Order().ElementAt(v.Count / 2);
                 string launches = ""; if (scan.LastRoute == "blocks") foreach (int one in new[] { 1, 2 }) { GatedDeltaNetKernel.OnlyLaunch = one; try { var t = System.Diagnostics.Stopwatch.StartNew(); for (int i = 0; i < 40; i++) scan.Forward(x.View, a.View, b.View, sa.View, dt.View, o.View, state.View, T, KH, KD, VH, VD, side, 0f, steps); await accelerator.SynchronizeAsync(); launches += $"; launch {one} alone {t.Elapsed.TotalMilliseconds / 40:F2}"; } finally { GatedDeltaNetKernel.OnlyLaunch = 0; } }
+                // the launches around the scan, at the same size: the convolution with SiLU, the norms of the keys and queries, the gated norm behind it
+                if (steps == 1)
+                {
+                    using var ops = new GatedDeltaNetOps(accelerator); using var w = accelerator.Allocate1D(new float[width * 4]); using var hist = accelerator.Allocate1D(new float[width * 3]); using var mixed = accelerator.Allocate1D<float>((long)T * width); using var z = accelerator.Allocate1D(new float[T * VH * VD]); using var nw = accelerator.Allocate1D(new float[VD]);
+                    foreach (var (what, run) in new (string, Action)[] { ("convolution", () => ops.CausalConvSiluWithHistory(x.View, w.View, hist.View, mixed.View, T, width, 4)), ("norms of q and k", () => ops.L2NormHeads(mixed.View, T * 2 * KH, KD, 2 * KH, width)), ("gated norm", () => ops.GatedRmsNorm(o.View, nw.View, z.View, mixed.View, T * VH, VD)) })
+                    {
+                        run(); await accelerator.SynchronizeAsync(); var t = System.Diagnostics.Stopwatch.StartNew(); for (int i = 0; i < 60; i++) run(); await accelerator.SynchronizeAsync(); launches += $"; {what} {t.Elapsed.TotalMilliseconds / 60:F3}";
+                    }
+                }
                 Console.WriteLine($"[DeltaBlocks] {accelerator.AcceleratorType} {T} tokens x {steps}, {VH} heads of {VD} x {KD}: token by token {Middle(ms[0]):F2} ms, in blocks {Middle(ms[1]):F2} ms, {Middle(ms[0]) / Middle(ms[1]):F1}x{launches}");
             }
         }
@@ -93,6 +102,44 @@ public abstract partial class MLTestBase
         await GdnScanMatchesHost(T: 4, KH: 3, KD: 8, VH: 3, VD: 11, tolerance: 1e-5, forget: 1f, steps: 3);
         await GdnScanMatchesHost(T: 4, KH: 3, KD: 6, VH: 3, VD: 7, tolerance: 1e-5, forget: 1f, steps: 3);       // each channel fades alone, and on the first step only as well
     }
+
+    /// <summary>The convolution in front of the delta net behind a history that is not empty, for one token, for fewer tokens than its window, and for numbers that are and are not multiples of it; nothing may be written behind the last token.</summary>
+    [TestMethod(Timeout = 60000)]
+    public async Task GatedDeltaNet_ConvolutionBehindAHistory_MatchesHost() => await RunTest(async accelerator =>
+    {
+        using var ops = new GatedDeltaNetOps(accelerator);
+        foreach (var (T, C, L) in new[] { (1, 70, 4), (3, 70, 4), (4, 70, 4), (5, 70, 4), (7, 70, 4), (34, 200, 4), (64, 130, 4), (9, 70, 3) })
+        {
+            var rnd = new Random(7); float[] R(int n, double s) => Enumerable.Range(0, n).Select(_ => (float)((rnd.NextDouble() * 2 - 1) * s)).ToArray();
+            var x = R(T * C, 2); var w = R(C * L, 1); var h = R((L - 1) * C, 2); var room = Enumerable.Repeat(77f, (T + 4) * C).ToArray();
+            using var xB = accelerator.Allocate1D(x); using var wB = accelerator.Allocate1D(w); using var hB = accelerator.Allocate1D(h); using var o = accelerator.Allocate1D(room);
+            ops.CausalConvSiluWithHistory(xB.View, wB.View, hB.View, o.View, T, C, L); await accelerator.SynchronizeAsync();
+            var got = await o.CopyToHostAsync<float>(0, room.Length);
+            for (int i = 0; i < room.Length; i++)
+            {
+                double want = 77;
+                if (i < T * C) { double sum = 0; for (int j = 0; j < L; j++) { int from = i / C - (L - 1) + j; sum += (double)w[i % C * L + j] * (from >= 0 ? x[from * C + i % C] : h[(L - 1 + from) * C + i % C]); } want = sum / (1 + Math.Exp(-sum)); }
+                if (!(Math.Abs(got[i] - want) <= 2e-6 * Math.Max(1, Math.Abs(want)))) throw new Exception($"{T} tokens x {C}, window {L}: token {i / C} channel {i % C} is {got[i]:G7}, the host gives {want:G7}");
+            }
+        }
+    });
+
+    /// <summary>One token's convolution with the norms of its q and k in one launch against the two launches: the same bits; heads smaller than a group, values behind the heads that do and do not fill their groups, and none.</summary>
+    [TestMethod(Timeout = 60000)]
+    public async Task GatedDeltaNet_ConvolutionWithNorms_SameBits() => await RunTest(async accelerator =>
+    {
+        using var ops = new GatedDeltaNetOps(accelerator); int ran = 0;
+        foreach (var (C, L, D, heads) in new[] { (6144, 4, 128, 32), (1000, 4, 64, 8), (530, 3, 20, 12), (256, 4, 128, 2) })
+        {
+            var rnd = new Random(C); float[] R(int n, double s) => Enumerable.Range(0, n).Select(_ => (float)((rnd.NextDouble() * 2 - 1) * s)).ToArray();
+            using var x = accelerator.Allocate1D(R(C, 2)); using var w = accelerator.Allocate1D(R(C * L, 1)); using var h = accelerator.Allocate1D(R((L - 1) * C, 2)); using var one = accelerator.Allocate1D(Enumerable.Repeat(77f, C + 200).ToArray()); using var two = accelerator.Allocate1D(Enumerable.Repeat(77f, C + 200).ToArray());
+            if (!ops.TryConvAndNorm(x.View, w.View, h.View, one.View, C, L, D, heads, 1e-6f)) continue; ran++;
+            ops.CausalConvSiluWithHistory(x.View, w.View, h.View, two.View, 1, C, L); ops.L2NormHeads(two.View, heads, D, heads, C); await accelerator.SynchronizeAsync();
+            var a = await one.CopyToHostAsync<float>(0, C + 200); var b = await two.CopyToHostAsync<float>(0, C + 200);
+            for (int i = 0; i < a.Length; i++) if (BitConverter.SingleToInt32Bits(a[i]) != BitConverter.SingleToInt32Bits(b[i])) throw new Exception($"{C} values, {heads} heads of {D}, window {L}: [{i}] is {a[i]:G9} in one launch and {b[i]:G9} in two");
+        }
+        if (ran == 0) throw new UnsupportedTestException("groups of 128 threads do not run here");
+    });
 
     /// <summary>The output of Dory 2.0's delta net: gated first, then a norm over the values of each key head, at its size and with fewer values than a group has threads, and with a number that is no multiple of them.</summary>
     [TestMethod(Timeout = 60000)]

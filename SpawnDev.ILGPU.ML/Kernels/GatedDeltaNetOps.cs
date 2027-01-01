@@ -30,8 +30,39 @@ public sealed class GatedDeltaNetOps : IDisposable
     /// the same window as the token would in a full pass (RecurrentStateCache holds the history between steps).</summary>
     public void CausalConvSiluWithHistory(ArrayView1D<float, Stride1D.Dense> qkv, ArrayView1D<float, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> hist, ArrayView1D<float, Stride1D.Dense> outp, int seq, int C, int L)
     {
+        if (L == 4 && seq >= 4 && HyperConnectionKernels.UseGroups(_accelerator))
+        {
+            _convFour ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(ConvFourImpl);
+            _convFour((seq + 3) / 4 * C, qkv, weight, hist, outp, C, seq);
+            return;
+        }
         _convHist ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>(ConvHistImpl);
         _convHist(seq * C, qkv, weight, hist, outp, C, L);
+    }
+
+    private Action<Index1D, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int>? _convFour;
+
+    // Four tokens of a channel a thread, for a window of four: 7 values and 4 weights for 4 results, all sent for at once, where a thread a result brings 4 and 4 for one. The sums are ConvHistImpl's, in its order.
+    private static void ConvFourImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> qkv, ArrayView1D<float, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> hist, ArrayView1D<float, Stride1D.Dense> outp, int C, int seq)
+    {
+        int t = idx / C * 4, c = idx % C, at = t * C + c, last = (seq - 1) * C + c, w = c * 4;
+        int at1 = Math.Min(at + C, last), at2 = Math.Min(at + 2 * C, last), at3 = Math.Min(at + 3 * C, last);
+        float a, b, d;
+        if (t > 0) { a = qkv[at - 3 * C]; b = qkv[at - 2 * C]; d = qkv[at - C]; }
+        else { a = hist[c]; b = hist[C + c]; d = hist[2 * C + c]; }
+        float x0 = qkv[at], x1 = qkv[at1], x2 = qkv[at2], x3 = qkv[at3], w0 = weight[w], w1 = weight[w + 1], w2 = weight[w + 2], w3 = weight[w + 3];
+        float r0 = Window(w0, w1, w2, w3, a, b, d, x0), r1 = Window(w0, w1, w2, w3, b, d, x0, x1), r2 = Window(w0, w1, w2, w3, d, x0, x1, x2), r3 = Window(w0, w1, w2, w3, x0, x1, x2, x3);
+        outp[at] = r0;
+        if (t + 1 < seq) outp[at1] = r1;
+        if (t + 2 < seq) outp[at2] = r2;
+        if (t + 3 < seq) outp[at3] = r3;
+    }
+
+    private static float Window(float w0, float w1, float w2, float w3, float a, float b, float c, float d)
+    {
+        float sum = float.MultiplyAddEstimate(w0, a, 0f);
+        sum = float.MultiplyAddEstimate(w1, b, sum); sum = float.MultiplyAddEstimate(w2, c, sum); sum = float.MultiplyAddEstimate(w3, d, sum);
+        return sum / (1f + MathF.Exp(-sum));
     }
 
     private static void ConvHistImpl(Index1D idx, ArrayView1D<float, Stride1D.Dense> qkv, ArrayView1D<float, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> hist, ArrayView1D<float, Stride1D.Dense> outp, int C, int L)
@@ -46,6 +77,34 @@ public sealed class GatedDeltaNetOps : IDisposable
             acc = float.MultiplyAddEstimate(weight[wBase + j], x, acc);
         }
         outp[idx] = acc / (1f + MathF.Exp(-acc));   // acc * sigmoid(acc)
+    }
+
+    /// <summary>A/B: false = two launches (env GGUF_CONV_NORM=0).</summary>
+    internal static bool ConvWithNorm = Environment.GetEnvironmentVariable("GGUF_CONV_NORM") != "0";
+    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ConvNormShape>? _convNorm;
+    /// <summary>The shape of one token's convolution with norms: C values, a window of L, Heads x D of them normed. Public because ILGPU's launcher needs it.</summary>
+    public struct ConvNormShape { public int C, L, D, Heads; public float Epsilon; }
+
+    /// <summary>One token: <see cref="CausalConvSiluWithHistory"/> and the <see cref="L2NormHeads(ArrayView1D{float, Stride1D.Dense}, int, int, float)"/> of its first <paramref name="heads"/> x <paramref name="D"/> values in one launch, with the same bits; false, and nothing launched, where groups do not run or a head has more values than a group threads.</summary>
+    internal bool TryConvAndNorm(ArrayView1D<float, Stride1D.Dense> qkv, ArrayView1D<float, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> hist, ArrayView1D<float, Stride1D.Dense> outp, int C, int L, int D, int heads, float epsilon)
+    {
+        if (!ConvWithNorm || D > HeadGroup || (long)heads * D > C || !HyperConnectionKernels.UseGroups(_accelerator)) return false;
+        _convNorm ??= _accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, ConvNormShape>(ConvNormImpl);
+        _convNorm(new KernelConfig(heads + (C - heads * D + HeadGroup - 1) / HeadGroup, HeadGroup), qkv, weight, hist, outp, new ConvNormShape { C = C, L = L, D = D, Heads = heads, Epsilon = epsilon }); return true;
+    }
+
+    // a group a head, then a group for every 128 of the values behind them, which have no norm
+    private static void ConvNormImpl(ArrayView1D<float, Stride1D.Dense> qkv, ArrayView1D<float, Stride1D.Dense> weight, ArrayView1D<float, Stride1D.Dense> hist, ArrayView1D<float, Stride1D.Dense> outp, ConvNormShape s)
+    {
+        int tid = Group.IdxX; bool norm = Grid.IdxX < s.Heads; int c = norm ? Grid.IdxX * s.D + tid : s.Heads * s.D + (Grid.IdxX - s.Heads) * HeadGroup + tid; bool mine = norm ? tid < s.D : c < s.C; float v = 0f;
+        if (mine)
+        {
+            float acc = 0f;
+            for (int j = 0; j < s.L; j++) acc = float.MultiplyAddEstimate(weight[c * s.L + j], j == s.L - 1 ? qkv[c] : hist[j * s.C + c], acc);
+            v = acc / (1f + MathF.Exp(-acc));
+        }
+        float sum = HeadSum(v * v, tid); if (norm) v *= 1f / MathF.Sqrt(sum + s.Epsilon);
+        if (mine) outp[c] = v;
     }
 
     /// <summary>Zero the first <paramref name="n"/> elements of <paramref name="v"/> (recurrent-state reset for

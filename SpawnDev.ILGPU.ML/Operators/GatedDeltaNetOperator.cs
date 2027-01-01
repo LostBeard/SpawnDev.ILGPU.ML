@@ -102,9 +102,10 @@ public sealed class GatedDeltaNetOperator(OperatorRegistry reg) : IOnnxOperator,
                 ops.Zero(stateView.SubView(0, stateElems), stateElems);
             }
             // conv(k=4)+SiLU on [q|k|v] with the preceding L-1 rows.
-            ops.CausalConvSiluWithHistory(qkv.Data, conv, histView, mixed.Data, seq, C, L);
+            bool normed = seq == 1 && ops.TryConvAndNorm(qkv.Data, conv, histView, mixed.Data, C, L, headKDim, (1 + steps) * numKHeads, ctx.GetFloat("key_epsilon", epsilon));
+            if (!normed) ops.CausalConvSiluWithHistory(qkv.Data, conv, histView, mixed.Data, seq, C, L);
             // per-head L2 norm of q and k (over head_k_dim).
-            ops.L2NormHeads(mixed.Data, seq * (1 + steps) * numKHeads, headKDim, (1 + steps) * numKHeads, C, ctx.GetFloat("key_epsilon", epsilon));
+            if (!normed) ops.L2NormHeads(mixed.Data, seq * (1 + steps) * numKHeads, headKDim, (1 + steps) * numKHeads, C, ctx.GetFloat("key_epsilon", epsilon));
             // delta-rule scan (gates g/beta folded in from a,b,ssm_a,ssm_dt).
             if (stateful)
                 cache!.Keep(layer, Kernels.RecurrentStateCache.SlotScan, stateView.SubView(0, stateElems), seq, (rows, kept) =>
