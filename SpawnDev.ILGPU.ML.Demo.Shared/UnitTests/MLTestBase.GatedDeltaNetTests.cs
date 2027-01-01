@@ -103,6 +103,27 @@ public abstract partial class MLTestBase
         await GdnScanMatchesHost(T: 4, KH: 3, KD: 6, VH: 3, VD: 7, tolerance: 1e-5, forget: 1f, steps: 3);       // each channel fades alone, and on the first step only as well
     }
 
+    /// <summary>The convolution in front of the delta net behind a history that is not empty, for one token, for fewer tokens than its window, and for numbers that are and are not multiples of it; nothing may be written behind the last token.</summary>
+    [TestMethod(Timeout = 60000)]
+    public async Task GatedDeltaNet_ConvolutionBehindAHistory_MatchesHost() => await RunTest(async accelerator =>
+    {
+        using var ops = new GatedDeltaNetOps(accelerator);
+        foreach (var (T, C, L) in new[] { (1, 70, 4), (3, 70, 4), (4, 70, 4), (5, 70, 4), (7, 70, 4), (34, 200, 4), (64, 130, 4), (9, 70, 3) })
+        {
+            var rnd = new Random(7); float[] R(int n, double s) => Enumerable.Range(0, n).Select(_ => (float)((rnd.NextDouble() * 2 - 1) * s)).ToArray();
+            var x = R(T * C, 2); var w = R(C * L, 1); var h = R((L - 1) * C, 2); var room = Enumerable.Repeat(77f, (T + 4) * C).ToArray();
+            using var xB = accelerator.Allocate1D(x); using var wB = accelerator.Allocate1D(w); using var hB = accelerator.Allocate1D(h); using var o = accelerator.Allocate1D(room);
+            ops.CausalConvSiluWithHistory(xB.View, wB.View, hB.View, o.View, T, C, L); await accelerator.SynchronizeAsync();
+            var got = await o.CopyToHostAsync<float>(0, room.Length);
+            for (int i = 0; i < room.Length; i++)
+            {
+                double want = 77;
+                if (i < T * C) { double sum = 0; for (int j = 0; j < L; j++) { int from = i / C - (L - 1) + j; sum += (double)w[i % C * L + j] * (from >= 0 ? x[from * C + i % C] : h[(L - 1 + from) * C + i % C]); } want = sum / (1 + Math.Exp(-sum)); }
+                if (!(Math.Abs(got[i] - want) <= 2e-6 * Math.Max(1, Math.Abs(want)))) throw new Exception($"{T} tokens x {C}, window {L}: token {i / C} channel {i % C} is {got[i]:G7}, the host gives {want:G7}");
+            }
+        }
+    });
+
     /// <summary>The output of Dory 2.0's delta net: gated first, then a norm over the values of each key head, at its size and with fewer values than a group has threads, and with a number that is no multiple of them.</summary>
     [TestMethod(Timeout = 60000)]
     public async Task GatedDeltaNet_GateThenNorm_MatchesHost() => await RunTest(async accelerator =>
