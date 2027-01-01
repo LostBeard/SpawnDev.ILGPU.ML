@@ -8705,14 +8705,24 @@ internal static class MmaS8Gemm
                 if (p == 0 || it == 0)
                 {
                     s0 = hb & 0x3F3F3F3F; s1 = (hd & 0x0F0F0F0F) | ((hb >> 2) & 0x30303030); dq = KernelBits.HalfBits(ha & 0xFFFF);      // the block's eight scales, six bits each, a byte apiece; then the next block
-                    if (it + 4 - p < nk)
+                    int ahead = 160 + 24 * t - 32 * p, place = ((kt0 + it) >> 2) & 1;
+                    if (it + 4 - p < nk && (place == 1 || it == 0))
                     {
-                        pH += 144; { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
-                        int ahead = 160 + 24 * t - 32 * p;      // four threads a row: the next block's 32 bytes each, all but the first, which the header has fetched
                         CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW0 + (ulong)ahead);
                         CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW1 + (ulong)ahead);
                         CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW2 + (ulong)ahead);
                         CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW3 + (ulong)ahead);
+                    }
+                    if (it + 8 - p < nk && (place == 1))
+                    {
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+144], 4;", dump, pW0 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+144], 4;", dump, pW1 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+144], 4;", dump, pW2 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+144], 4;", dump, pW3 + (ulong)ahead);
+                    }
+                    if (it + 4 - p < nk)
+                    {
+                        pH += 144; { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
                     }
                     if (((kt0 + it) & 7) == 0)      // the minima of two blocks of 256 weights times the sums of the rows
                     {
@@ -8908,14 +8918,24 @@ internal static class MmaS8Gemm
                 if (p == 0 || it == 0)
                 {
                     s0 = hb & 0x3F3F3F3F; s1 = (hd & 0x0F0F0F0F) | ((hb >> 2) & 0x30303030); dq = KernelBits.HalfBits(ha & 0xFFFF);      // the block's eight scales, six bits each, a byte apiece; then the next block
-                    if (it + 4 - p < nk)
+                    int ahead = 160 + 24 * t - 32 * p, place = ((kt0 + it) >> 2) & 1;
+                    if (it + 4 - p < nk && (place == 1 || it == 0))
                     {
-                        pH += 144; { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
-                        int ahead = 160 + 24 * t - 32 * p;      // four threads a row: the next block's 32 bytes each, all but the first, which the header has fetched
                         CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW0 + (ulong)ahead);
                         CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW1 + (ulong)ahead);
                         CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW2 + (ulong)ahead);
                         CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+0], 4;", dump, pW3 + (ulong)ahead);
+                    }
+                    if (it + 8 - p < nk && (place == 1))
+                    {
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+144], 4;", dump, pW0 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+144], 4;", dump, pW1 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+144], 4;", dump, pW2 + (ulong)ahead);
+                        CudaAsm.Emit("cp.async.ca.shared.global [%0], [%1+144], 4;", dump, pW3 + (ulong)ahead);
+                    }
+                    if (it + 4 - p < nk)
+                    {
+                        pH += 144; { CudaAsm.Emit("ld.global.v4.b32 {%0, %1, %2, %3}, [%4+0];", out int v0, out int v1, out int v2, out int v3, pH); ha = v0; hb = v1; hd = v3; }
                     }
                     if (((kt0 + it) & 7) == 0)      // the minima of two blocks of 256 weights times the sums of the rows
                     {

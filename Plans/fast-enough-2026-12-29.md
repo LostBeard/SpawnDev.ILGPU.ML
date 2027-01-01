@@ -912,4 +912,30 @@ us a product with its rounding, 24 / 40 rows, without 8-bit inputs -> tiles of 3
 - **Tiles that fit** (16, 32, 48 rows): less work for rows that are not there.
 - **Rounding:** a group of 256 threads a row went through 9,728 values in 38 turns, 14 us; with 1,024 threads (up to 32 rows) or 512 (up to 64) 4 to 7. Padding rows are no longer rounded.
 - **Cache lines:** the L1 cache takes an address a line and cycle, whatever a thread reads there. 4 bytes of weights a thread touched each of an instruction's eight rows twice, so 8 bytes now, with the 32 input values in pairs of words (`paired`; Q6_K and the int8 kernels keep their order). Looking ahead took a thread a row, 32 lines an instruction; four threads a row take 8.
+- **v on a stream of its own (`OverlapV`), off now:** waiting for another stream twice takes longer than v's product by itself. 16 tokens, on -> off, by turns: Qwen3 4B 1,650 -> 1,721 tokens/s, Llama 3.2 3B 1,864 -> 2,013, SmolLM2 3,180 -> 3,438, Mistral 7B 963 -> 999; Qwen3 4B writes 140.9 -> 143.0.
+- **16 rows, a group a core:** the first or level in all ten sizes measured (4096 -> 2 x 14336: 177 us, a group a tile 195); `SharedGroups` counts 64 values a step and took whole tiles there. The 16-row tile fetches two blocks at once. With 24 to 48 rows one block ahead stays the fastest: two or four at once 2 to 10 % slower, two ahead twice as slow, none ahead 20 to 30 % slower.
+- Nothing gained: more warps in the whole-number kernel (6, 8, 10 in place of 4 and 5).
+
+Reading short prompts against Unsloth's llama.cpp (b13729), RTX 4070, by turns, in percent. First table: d256c067 (16 / 40 / 100 / 256 tokens), second: with the changes above (16 / 24 / 40).
+
+| d256c067 | 16 | 40 | 100 | 256 |
+|---|---|---|---|---|
+| Gemma 4 E4B | 133 | 132 | 139 | 135 |
+| Gemma 4 E2B | 104 | 109 | 107 | 108 |
+| Gemma 3 4B | 165 | 151 | 140 | 155 |
+| Qwen3 4B | 97 | 93 | 101 | 105 |
+| Qwen3.5 0.8B | 182 | 153 | 135 | 131 |
+| Ministral 3 3B | 82 | 90 | 94 | 101 |
+| Llama 3.2 3B | 91 | 88 | 100 | 106 |
+| Mistral 7B | 80 | 94 | 96 | 106 |
+| SmolLM2 1.7B | 92 | 90 | 99 | 106 |
+
+| now | 16 | 24 | 40 |
+|---|---|---|---|
+| Qwen3 4B | 99 | 93 | 98 |
+| Mistral 7B | 91 | 89 | 94 |
+| Llama 3.2 3B | 95 | 88 | 92 |
+| Ministral 3 3B | 86 | 81 | 91 |
+| SmolLM2 1.7B | 98 | 93 | 94 |
+
 - Not done: Q6_K's own loads (six of 4 bytes for 128 weights, twelve of 2 bytes in every other block).

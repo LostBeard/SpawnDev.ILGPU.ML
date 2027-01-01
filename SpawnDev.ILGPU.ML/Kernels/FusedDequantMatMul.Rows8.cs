@@ -38,7 +38,7 @@ public partial class FusedDequantMatMul
     /// Up to 64 rows (tiles of 64), 32 / 40 / 48 / 64 rows: 2560 -> 9728 62 / 58, 92 / 59, 105 / 59, 105 / 59; 9216 -> 3072 76 / 76, 118 / 77, 108 / 78, 111 / 78; 2560 -> 2560 28 / 38, 38 / 38, 43 / 38, 44 / 38; 2048 -> 2048 at 64 33 / 37; 16 rows of 2560 -> 9728 43 / 57.
     /// Again on 2027-01-01, without conversions (Benchmark_Rows8OfShortPrompts), 24 / 32 / 40 / 48 / 64 rows: 2560 -> 9728 53 / 57, 62 / 57, 89 / 58, 105 / 59, 107 / 61; 9728 -> 2560 71 / 69, 78 / 69, 108 / 69, 95 / 70, 98 / 70; 4096 -> 2560 25 / 42, 36 / 43, 48 / 43, 49 / 43, 50 / 43; 2560 -> 1024 28 / 30 at 64.
     /// </summary>
-    internal static bool Rows8Faster(int M, int K, int N) => M <= 64 ? M > 32 && ((long)K * N >= 10_000_000 || M > 40 && (long)K * N >= 6_500_000) || Rows8OfFew && M > 28 && (long)K * N >= 10_000_000 || M > (Rows8OfFew ? K > N || (long)K * N >= 50_000_000 ? 12 : 16 : 28) && (long)K * N >= 20_000_000
+    internal static bool Rows8Faster(int M, int K, int N) => M <= 64 ? M > 32 && ((long)K * N >= 10_000_000 || M > 40 && (long)K * N >= 6_500_000) || Rows8OfFew && M > 28 && (long)K * N >= 10_000_000 || M > (Rows8OfFew ? K > N || (long)K * N >= 28_000_000 ? 12 : 16 : 28) && (long)K * N >= 20_000_000
         : (long)M * K * N >= 190_000_000 && (M > 256 || M > 128 && N >= 1024 || (long)K * N >= 10_000_000 || N >= 4096);
 
     private Action<KernelConfig, FV, ArrayView<uint>, FV, ArrayView<uint>, FV, int, int, int>? _quantRows8;
@@ -90,7 +90,8 @@ public partial class FusedDequantMatMul
         var qs = GrowScratch(ref _s8A, values / 4).View.SubView(0, values / 4); var ds = GrowScratch(ref _s8As, values / 32).View.SubView(0, values / 32).Cast<uint, float>(); var z = GrowScratch(ref _s8Az, sums).View.SubView(0, sums).BaseView; var scale = GrowScratch(ref _scratchRowScale, M).View.SubView(0, M).Cast<uint, float>();
         (_quantRows8 ??= _accelerator.LoadStreamKernel<FV, ArrayView<uint>, FV, ArrayView<uint>, FV, int, int, int>(QuantizeRows8Impl))(new KernelConfig(down * high, RoundingThreads(M, K)), input.SubView(0, (long)M * K), qs.BaseView, ds, z, scale, M, K, type == GGMLType.Q6_K ? 0 : 1);
         var costs = high switch { <= 32 when type == GGMLType.Q6_K => Tiles32Of6, 16 => Tiles16OfRows8, 32 => Tiles32OfRows8, 48 or 64 => Tiles64OfRows8, _ => Tiles128OfRows8 };
-        int groups = EvenTiles ? SharedGroups(down, tiles / down, steps, _accelerator.NumMultiprocessors, costs, InStep(M, K)) : tiles; bool shared = groups != tiles; var parts = PartsOf(shared, groups, high);
+        // 16 rows wait for memory, and a group a core reads fastest: of 1, 2 and 4 a core and a group a tile it was the first or level in all ten sizes of Benchmark_ShortPromptsFromMemory (RTX 4070; 4096 -> 2 x 14336: 177 us, 195 a tile each)
+        int cores = _accelerator.NumMultiprocessors, groups = !EvenTiles ? tiles : high == 16 && down == 1 && tiles > cores && ProductGroups == null ? cores : SharedGroups(down, tiles / down, steps, cores, costs, InStep(M, K)); bool shared = groups != tiles; var parts = PartsOf(shared, groups, high);
         var a = qs.BaseView.Cast<W16>(); var w = weight.BaseView.Cast<W16>(); var config = new KernelConfig(groups, high <= 64 ? MmaS8Gemm.Threads / 2 : MmaS8Gemm.Threads);
         if (gate != GateKind.None)
         {
