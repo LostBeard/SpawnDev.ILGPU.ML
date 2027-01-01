@@ -12,6 +12,8 @@ namespace SpawnDev.ILGPU.ML.Kernels;
 /// group, 32 or 128 keys, blocks of 8 x 8 or 4 x 4 scores: all slower.</para>
 /// <para>PAIRS (2027-01-01): what those trials ran into was the number of loads, in Chrome 16 words a clock and unit beside 128 products. With queries and weights in pairs of fp16 a word serves twice as many products, and then larger
 /// blocks pay: 8 x 8 scores, 16 x 8 sums a thread. The same attention on an RTX 4070: 2,702 -> 2,001 us; heads of 256 (8 on 1) 1,712 -> 1,152, heads of 64 (32 on 32) 1,722 -> 1,176. Blocks of 16 x 8: twice as long. Queries in fp16 are as exact as the keys they meet, and the tensor-core kernels round them too (<see cref="PromptCores"/>). Trials: tools/browser-probes/attention_forms.js.</para>
+/// <para>THE OUTPUT of the kernels in pairs is a view of fours (2027-01-01). Between tiles a thread's 128 sums lie there, and the compiler must see that a row begins at a multiple of four: with a view offset it knows nothing of, the same kernel in Chrome took
+/// 1,908 instead of 1,750 us on an RTX 4070 (bf16 store 1,942, 1,717), 5,408 instead of 4,892 on an RTX 2060.</para>
 /// </summary>
 internal static partial class PromptAttention
 {
@@ -51,7 +53,8 @@ internal static partial class PromptAttention
         public static float High(uint w) => Second(w);
         public static float Up() => 1f;
     }
-    private static bool Seen(int key, int from, int to) => key > from && key <= to;
+    /// <summary>Whether the query at <paramref name="to"/> (-1: none) sees the key: one comparison, no lower bound to keep for each query (RTX 4070 in Chrome: 1,750 -> 1,675 us).</summary>
+    private static bool Seen(int key, int to, int window) => (uint)(to - key) < (uint)window;
     private static float Most(float a, float b) => MathF.Max(a, b);
     private static float Most(float a, float b, float c, float d) => MathF.Max(MathF.Max(a, b), MathF.Max(c, d));
     private static float Weight(float score, float most) => score <= -1e29f ? 0f : IntrinsicMath.Fast.Exp(score - most);
@@ -82,7 +85,7 @@ internal static partial class PromptAttention
     {
         private readonly Accelerator _acc; private readonly int _headDim; private MemoryBuffer1D<uint, Stride1D.Dense>? _packed;
         private Action<KernelConfig, FV, ArrayView<uint>, ArrayView<uint>, FV, int, int, int, int, int, float>? _plain;
-        private Action<KernelConfig, ArrayView<uint>, ArrayView<uint>, ArrayView<uint>, FV, int, int, int, int, int, float>? _pairs; private Action<KernelConfig, FV, ArrayView<uint>, int>? _pack;
+        private Action<KernelConfig, ArrayView<uint>, ArrayView<uint>, ArrayView<uint>, ArrayView<F4>, int, int, int, int, int, float>? _pairs; private Action<KernelConfig, FV, ArrayView<uint>, int>? _pack;
         public Blocks(Accelerator accelerator, int headDim) { _acc = accelerator; _headDim = headDim; }
 
         // groups of 32 threads (heads of 64 and 128) pay when there are enough of them: RTX 4070, heads of 128: 64 groups 0.88 to 0.93 times as fast as those of 64 threads, 128 groups 0.98 to 1.12, 256 groups 1.17; heads of 64: 32 groups 0.98 to 1.09, 64 groups 1.03 to 1.12. Heads of 256: from four rows on
@@ -90,16 +93,16 @@ internal static partial class PromptAttention
         /// <summary>R queries (H heads each) behind p keys.</summary>
         public void Run(FV q, ArrayView<uint> keys, ArrayView<uint> values, FV output, int R, int H, int kvH, int p, int window, float scale)
         {
-            if (!InPairs(_acc) || !PairsPay(R, H, kvH)) { (_plain ??= Load<T>(_acc, _headDim))(Launch(R, H, kvH), q, keys, values, output, R, H, kvH, p, window, scale); return; }
+            if (!InPairs(_acc) || !PairsPay(R, H, kvH) || (((IContiguousArrayView)output.BaseView).IndexInBytes & 15) != 0) { (_plain ??= Load<T>(_acc, _headDim))(Launch(R, H, kvH), q, keys, values, output, R, H, kvH, p, window, scale); return; }
             int words = checked((int)((long)R * H * _headDim / 2));
             if (_packed == null || _packed.Length < words) { _packed?.Dispose(); _packed = null; _packed = _acc.Allocate1D<uint>(words); }      // (ILGPU releases it after the launches that still use it)
             var packed = _packed.View.SubView(0, words).BaseView;
             (_pack ??= _acc.LoadStreamKernel<FV, ArrayView<uint>, int>(PackQueries))(new((words + PackThreads * PackWords - 1) / (PackThreads * PackWords), PackThreads), q, packed, words);
-            (_pairs ??= LoadPairs(_acc, _headDim))(Launch(R, H, kvH, _headDim > 128 ? 64 : 32), packed, keys, values, output, R, H, kvH, p, window, scale);
+            (_pairs ??= LoadPairs(_acc, _headDim))(Launch(R, H, kvH, _headDim > 128 ? 64 : 32), packed, keys, values, output.BaseView.SubView(0, (long)R * H * _headDim).Cast<F4>(), R, H, kvH, p, window, scale);
         }
-        private static Action<KernelConfig, ArrayView<uint>, ArrayView<uint>, ArrayView<uint>, FV, int, int, int, int, int, float> LoadPairs(Accelerator a, int headDim) => typeof(T) == typeof(BFloat16) ? LoadPairs<Bf16>(a, headDim) : LoadPairs<Card16>(a, headDim);
-        private static Action<KernelConfig, ArrayView<uint>, ArrayView<uint>, ArrayView<uint>, FV, int, int, int, int, int, float> LoadPairs<TPair>(Accelerator a, int headDim) where TPair : struct, IPair =>
-            a.LoadStreamKernel<ArrayView<uint>, ArrayView<uint>, ArrayView<uint>, FV, int, int, int, int, int, float>(headDim switch { 64 => Pairs64<TPair>, 128 => Pairs128<TPair>, _ => Pairs256<TPair> });
+        private static Action<KernelConfig, ArrayView<uint>, ArrayView<uint>, ArrayView<uint>, ArrayView<F4>, int, int, int, int, int, float> LoadPairs(Accelerator a, int headDim) => typeof(T) == typeof(BFloat16) ? LoadPairs<Bf16>(a, headDim) : LoadPairs<Card16>(a, headDim);
+        private static Action<KernelConfig, ArrayView<uint>, ArrayView<uint>, ArrayView<uint>, ArrayView<F4>, int, int, int, int, int, float> LoadPairs<TPair>(Accelerator a, int headDim) where TPair : struct, IPair =>
+            a.LoadStreamKernel<ArrayView<uint>, ArrayView<uint>, ArrayView<uint>, ArrayView<F4>, int, int, int, int, int, float>(headDim switch { 64 => Pairs64<TPair>, 128 => Pairs128<TPair>, _ => Pairs256<TPair> });
         /// <summary>Frees the room for the queries; the next prompt makes it again.</summary>
         public long ReleaseScratch() { long bytes = _packed?.LengthInBytes ?? 0; _packed?.Dispose(); _packed = null; return bytes; }
         public void Dispose() => ReleaseScratch();
