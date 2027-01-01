@@ -1815,8 +1815,7 @@ public partial class BufferPool : IDisposable, IDeviceMemoryReclaimer
         // heap (the whole point on a 7 GB model). 4-aligned weights (the bulk; K-quant block sizes are mostly
         // even) take that path; an odd-length tail gracefully falls back to the managed read. Desktop always
         // takes the managed path. Replaces the old hand-rolled ReadExactAsync + CopyFromCPU marshal loop.
-        await to.SubView(0, byteLength).CopyFromStreamAsync(stream, StreamPiece, ct).ConfigureAwait(false);
-        await Hub.UploadRoom.WroteAsync(_accelerator, byteLength).ConfigureAwait(false);
+        await Hub.UploadRoom.CopyAsync(_accelerator, to, stream, byteLength, ct).ConfigureAwait(false);
     }
 
     /// <summary>Read exactly <paramref name="count"/> bytes into the start of <paramref name="buf"/>, or throw.</summary>

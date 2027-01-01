@@ -25,6 +25,34 @@ public abstract partial class MLTestBase
         if (shared != (sync && page && OpfsEntryStream.SharedReads)) throw new Exception($"{what}: the bytes are {(shared ? "" : "not ")}in shared memory (sync handles {sync}, the page has shared memory: {page})");
     }
 
+    /// <summary>On a page without shared memory, in WebKit, a load gives the memory of every piece of the file back as soon as it is on the device (<see cref="UploadRoom"/>), and never that of a window which later reads are served from.</summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task GgufBatchDecoder_InWebKit_ALoadGivesItsArraysBack() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.WebGPU) throw new UnsupportedTestException("a browser's WebGPU");
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); var file = await http.GetByteArrayAsync("test-train/tiny-llama-f16.gguf");
+        using var cache = await RangeTestCache("ilgpu-ml-test-arrays-back", 200_000); bool? webKit = DeviceRoom.WebKit; bool shared = OpfsEntryStream.SharedReads; int size = UploadRoom.Piece;
+        async Task<(float[] Scores, int Freed)> Load(Stream from, bool inWebKit)
+        {
+            DeviceRoom.WebKit = inWebKit; int before = UploadRoom.Freed; using var dec = await SpawnDev.ILGPU.ML.Pipelines.GgufBatchDecoder.CreateAsync(accelerator, from, 64, 1); int freed = UploadRoom.Freed - before;
+            await dec.PrefillAsync(new[] { 5, 9, 1, 30, 7 }); return (await dec.ReadLogitsAsync(), freed);
+        }
+        try
+        {
+            await cache.PutAsync("tiny", new MemoryStream(file)); OpfsEntryStream.SharedReads = false; UploadRoom.Piece = 4096;
+            async Task<Stream> Entry() => await cache.OpenCachedAsync("tiny") ?? throw new Exception("the entry is not there");
+            var memory = await Load(new MemoryStream(file), false);
+            await using var a = await Entry(); var phone = await Load(a, true);
+            await using var b = await Entry(); var other = await Load(b, false);
+            await using var c = new JSReadAheadStream(await Entry(), 64 * 1024); var window = await Load(c, true);
+            if (phone.Freed < 20) throw new Exception($"only {phone.Freed} arrays given back"); if (other.Freed != 0 || window.Freed != 0) throw new Exception($"{other.Freed} given back outside of WebKit, {window.Freed} of a window");
+            foreach (var (got, what) in new[] { (phone, "given back"), (other, "outside of WebKit"), (window, "through a window") })
+                for (int i = 0; i < memory.Scores.Length; i++) if (BitConverter.SingleToInt32Bits(memory.Scores[i]) != BitConverter.SingleToInt32Bits(got.Scores[i])) throw new Exception($"{what}, score {i}: {got.Scores[i]:R}, from memory {memory.Scores[i]:R}");
+            Console.WriteLine($"[UploadRoom] {phone.Freed} arrays given back, the scores are the same");
+        }
+        finally { DeviceRoom.WebKit = webKit; OpfsEntryStream.SharedReads = shared; UploadRoom.Piece = size; await cache.ClearAllAsync(); }
+    });
+
     /// <summary>Many small ranges of a cached entry in one call: any order, across the borders of its part files, with the sync handles and without them. An open reader locks the files, so
     /// deleting the entry (or all of them) while it is open must still remove every byte; afterwards the stream says it cannot read ranges any more.</summary>
     [TestMethod(Timeout = 120000)]

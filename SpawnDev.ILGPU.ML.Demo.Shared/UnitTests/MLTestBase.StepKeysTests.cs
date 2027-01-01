@@ -59,7 +59,7 @@ public abstract partial class MLTestBase
     public async Task GgufBatchDecoder_InWebKit_ALoadWaitsForTheDevice() => await RunTest(async accelerator =>
     {
         if (accelerator.AcceleratorType != AcceleratorType.WebGPU) throw new UnsupportedTestException("a browser's WebGPU");
-        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); var file = await http.GetByteArrayAsync("test-train/tiny-llama-f16.gguf"); bool? webKit = DeviceRoom.WebKit; long most = Hub.UploadRoom.Most;
+        var http = GetHttpClient() ?? throw new UnsupportedTestException("HttpClient not available"); var file = await http.GetByteArrayAsync("test-train/tiny-llama-f16.gguf"); bool? webKit = DeviceRoom.WebKit; long most = Hub.UploadRoom.Most; int piece = Hub.UploadRoom.Piece;
         async Task<(float[] Scores, int Waits)> Load(bool inWebKit, long room)
         {
             DeviceRoom.WebKit = inWebKit; Hub.UploadRoom.Most = room; int before = Hub.UploadRoom.Waits; using var dec = await GgufBatchDecoder.CreateAsync(accelerator, new MemoryStream(file), 64, 1); int waits = Hub.UploadRoom.Waits - before;
@@ -67,12 +67,15 @@ public abstract partial class MLTestBase
         }
         try
         {
-            var other = await Load(false, 4096); var off = await Load(true, 0); var few = await Load(true, 1L << 30); var many = await Load(true, 4096);
+            var other = await Load(false, 4096); var off = await Load(true, 0); var few = await Load(true, 1L << 30);
+            Hub.UploadRoom.Piece = 1024; Hub.UploadRoom.Highest = 0; var many = await Load(true, 4096); long highest = Hub.UploadRoom.Highest;
             if (other.Waits != 0 || off.Waits != 0) throw new Exception($"waited {other.Waits} times outside of WebKit, {off.Waits} times switched off");
             if (few.Waits != 2) throw new Exception($"{few.Waits} waits with much room, expected the 2 around the regrouping"); if (many.Waits < few.Waits + 3) throw new Exception($"only {many.Waits} waits with room for 4 KB");
+            // within a matrix too: the largest one is many times the room
+            if (highest < 4096 || highest >= 4096 + 1024) throw new Exception($"{highest} bytes on their way at a time, with room for 4,096 and pieces of 1,024");
             for (int i = 0; i < other.Scores.Length; i++) if (BitConverter.SingleToInt32Bits(other.Scores[i]) != BitConverter.SingleToInt32Bits(many.Scores[i])) throw new Exception($"score {i}: {many.Scores[i]:R} behind waits, {other.Scores[i]:R} without");
         }
-        finally { DeviceRoom.WebKit = webKit; Hub.UploadRoom.Most = most; }
+        finally { DeviceRoom.WebKit = webKit; Hub.UploadRoom.Most = most; Hub.UploadRoom.Piece = piece; }
     });
 
     /// <summary>
