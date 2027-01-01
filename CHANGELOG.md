@@ -6,7 +6,7 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 **New**
 
-- **Prompts are read faster in the browser:** the inputs of a prompt's products are rounded to 8 bits, as llama.cpp and Unsloth round them, which halves the products and nearly halves the inputs to load. Chrome, 1,024 tokens: Gemma 4 E4B Q4_K_M 2,198 -> 3,250 tokens a second on an RTX 4070, 664 -> 1,262 on an RTX 2060 (Qwen3 4B Q4_K_M there 471 -> 890);
+- **Prompts are read faster in the browser:** the inputs of a prompt's products are rounded to 8 bits, as llama.cpp and Unsloth round them, which halves the products and nearly halves the inputs to load. Chrome, 1,024 tokens: Gemma 4 E4B Q4_K_M 2,198 -> 3,250 tokens a second on an RTX 4070, 640 -> 1,262 on an RTX 2060 (Qwen3 4B Q4_K_M there 471 -> 890);
   E2B Q4_0 7,637 -> 10,018 and 2,819 -> 3,741. `FusedDequantMatMul.Rounding = ProductRounding.Exact` (env `GGUF_ROUNDING=exact`) keeps the 16-bit inputs. Matrices of fewer than 262,144 weights keep them in any case.
   The answers are level with llama.cpp's rounding, measured against 32-bit floats over 14 texts: Qwen3 4B 0.99 times its divergence (95 % 0.93 to 1.05), Gemma 4 E4B 0.97, 0.70 to 1.35.
 - **Qwen3.5 reads prompts faster on NVIDIA cards (CUDA):** 0.8B Q4_K_M on an RTX 4070, 4,000 tokens: 19,830 -> 23,890 tokens a second, 256 tokens: 14,690 -> 16,800. The gated delta net sends its loads off several at a time, the convolution in front of it computes four tokens a thread, and Q5_K matrices take a prompt's inputs in 8 bits, as Q4_K's do since 5.8.89
