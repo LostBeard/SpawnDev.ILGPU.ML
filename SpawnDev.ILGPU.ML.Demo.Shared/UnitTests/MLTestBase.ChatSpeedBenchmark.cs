@@ -36,7 +36,7 @@ public abstract partial class MLTestBase
                     if (round >= Warm) { reads.Add(s.PrefillTokensPerSecond); writes.Add(s.DecodeTokensPerSecond); first.Add(s.TimeToFirstTokenMs); }
                 }
                 static string Middle(List<double> l, string format) { var o = l.Order().ToArray(); return $"{((o[(o.Length - 1) / 2] + o[o.Length / 2]) / 2).ToString(format)} ({o[0].ToString(format)} to {o[^1].ToString(format)})"; }
-                Console.WriteLine($"[ChatSpeed] {name}, {read} read, {Written} written: reads {Middle(reads, "F0")} tok/s, writes {Middle(writes, "F1")} tok/s, first token after {Middle(first, "F0")} ms");
+                Console.WriteLine($"[ChatSpeed] {name}, {read} read, {Written} written: reads {Middle(reads, "F0")} tok/s, writes {Middle(writes, "F1")} tok/s, first token after {Middle(first, "F0")} ms, in order {string.Join(" ", first.Select(ms => ms.ToString("F0")))}");
             }
         }
         finally { (accelerator.DeviceMemoryBudgetBytes, GgufGenerator.EnablePrefixCache) = (budget, prefix); }

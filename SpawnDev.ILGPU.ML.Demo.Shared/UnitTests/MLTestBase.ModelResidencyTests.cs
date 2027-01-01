@@ -134,7 +134,7 @@ public abstract partial class MLTestBase
         await Use("c", 40);
         Mr(MrKeys(r) == "a,c", $"b (least recently used) made room for c: {MrKeys(r)}");
         Mr(evicted.Count == 1 && evicted[0] is { Key: "b", Bytes: 40, Reason: ModelEvictionReason.MakeRoom, ForKey: "c" }, "the eviction event says what, how big, why and for whom");
-        Mr(string.Join(",", log) == "reclaim,drain,dispose b", $"idle scratch first, then drained, then disposed: {string.Join(",", log)}");
+        Mr(string.Join(",", log) == "reclaim,drain,dispose b,drain", $"idle scratch first, then drained, then disposed, then drained once more (WebKit gives the memory back there): {string.Join(",", log)}");
 
         // a and c leased: loading d drops nothing and still loads (over the budget, with a line)
         var lines = new List<string>(); r.Log = lines.Add;

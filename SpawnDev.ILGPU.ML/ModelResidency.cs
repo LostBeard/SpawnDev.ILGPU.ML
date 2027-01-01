@@ -981,6 +981,7 @@ public sealed class ModelResidency : IAsyncDisposable
                 else Log?.Invoke($"[ModelResidency] '{d.Holder.Key}' refused to unload (in use).");
             }
         }
+        if (dropped > 0) await _device.DrainAsync().ConfigureAwait(false);        // (see EvictUntilAsync)
         long left = Short();
         // the sizes the plan used were wrong (a model held more or less than measured, an engine refused): the planned drops happened and it is still short. Refuse rather than load over.
         if (left > 0) throw new ModelRoomException(forKey, left, Array.Empty<ResidentModel>());
@@ -1018,6 +1019,8 @@ public sealed class ModelResidency : IAsyncDisposable
             }
             else break;
         }
+        // Once more, behind the drop: what comes next allocates, and WebKit gives the memory of destroyed buffers back only in such a wait (ILGPU's CollectAfterDestroyedBytes). Without it an iPhone holds the old model and the new one.
+        if (dropped > 0) await _device.DrainAsync().ConfigureAwait(false);
         return dropped;
     }
 
@@ -1037,6 +1040,7 @@ public sealed class ModelResidency : IAsyncDisposable
             if (idle.Count == 0) return 0;
             await _device.DrainAsync().ConfigureAwait(false);
             foreach (var e in idle) DisposeModel(e, reason, null);
+            await _device.DrainAsync().ConfigureAwait(false);                       // (see EvictUntilAsync)
             return idle.Count;
         }
         finally { _room.Release(); }
