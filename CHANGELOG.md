@@ -2,6 +2,13 @@
 
 Notable changes per release. Pre-stable; API will change between preview drops.
 
+## Next version - not released yet
+
+**New**
+
+- **Prompts are read faster in the browser:** the inputs of a prompt's products are rounded to 8 bits, as llama.cpp and Unsloth round them, which halves the products and nearly halves the inputs to load. Chrome, 1,024 tokens: Gemma 4 E4B Q4_K_M 2,198 -> 3,250 tokens a second on an RTX 4070, 664 -> 1,078 on an RTX 2060;
+  E2B Q4_0 7,637 -> 10,018 and 2,819 -> 3,741. `FusedDequantMatMul.Rounding = ProductRounding.Exact` (env `GGUF_ROUNDING=exact`) keeps the 16-bit inputs.
+
 ## 5.8.89
 
 **New**

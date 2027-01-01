@@ -13,6 +13,7 @@ X = 'ABCD'
 FORMS = {'Q4_K': (8, 6, 4), 'Q6_K': (16, 4, 4), 'Q8_0G': (8, 6, 4), 'Q8_0': (8, 6, 4), 'Q4_0': (8, 6, 4), 'Q5_K': (8, 6, 4)}
 
 FORMS8 = {kind: (16, 4, 4) for kind in FORMS}      # fewer inputs to load, so more rows pay: 2026-12-31, twenty forms in Chrome on an RTX 4070, 256 x 2560 -> 9728 of Q4_K: 16 x 4 673 us, 8 x 6 716, 12 x 6 766, 8 x 8 917; 9728 -> 2560 674, 905, 801, 788
+FEW8 = {kind: (8, 6, 4) for kind in FORMS if kind != 'Q6_K'}      # up to 32 rows, which the other form would leave half empty. 32 x 2560 -> 9728 of Q4_K, 16 x 4 and 8 x 6: RTX 4070 199 and 160 us, RTX 2060 758 and 417; 64 rows: 201 and 254, 775 and 688. Q6_K: 16 x 4 is ahead with 16 rows already, 1,879 and 2,027 (RTX 2060)
 
 INTS = ('Q6_K', 'Q8_0', 'Q4_0')      # read as words: their blocks do not start at 16 bytes
 
@@ -95,10 +96,13 @@ if __name__ == '__main__':
     for kind, (r, c, a) in FORMS.items(): print(f"        global::SpawnDev.ILGPU.ML.GGUF.GGMLType.{kind} => ({r * a}, {32 // a * c}),")
     print("        _ => throw new System.NotSupportedException(type.ToString()),\n    };\n")
     for kind, (r, c, a) in FORMS.items(): print(kernel(kind, r // 4, c, a) + "\n")
-    print("    /// <summary>Rows and outputs of a group of the kernels with inputs of 8 bits.</summary>\n    internal static (int Rows, int Outputs) BytesGroupOf(global::SpawnDev.ILGPU.ML.GGUF.GGMLType type) => type switch\n    {")
+    few = next(iter(FEW8.values())); most = few[0] * few[2]; assert all(f == few for f in FEW8.values())
+    print(f"    /// <summary>Up to so many rows the kernels with inputs of 8 bits are the ones named _Few, which take fewer rows and more outputs; Q6_K has none.</summary>\n    internal const int FewRows = {most};\n")
+    print(f"    /// <summary>Rows and outputs of a group of the kernels with inputs of 8 bits.</summary>\n    internal static (int Rows, int Outputs) BytesGroupOf(global::SpawnDev.ILGPU.ML.GGUF.GGMLType type, bool few) => few ? ({most}, {32 // few[2] * few[1]}) : type switch\n    {{")
     for kind, (r, c, a) in FORMS8.items(): print(f"        global::SpawnDev.ILGPU.ML.GGUF.GGMLType.{kind} => ({r * a}, {32 // a * c}),")
     print("        _ => throw new System.NotSupportedException(type.ToString()),\n    };\n")
     for kind, (r, c, a) in FORMS8.items(): print(kernel(kind, r // 4, c, a, None, True) + "\n")
+    for kind, (r, c, a) in FEW8.items(): print(kernel(kind, r // 4, c, a, f"Bytes_{kind}_Few", True) + "\n")
     for t in sys.argv[1:]:      # Q4_K:8x6x4 or, with inputs of 8 bits, Q4_K:8x6x4:8: another shape, to be measured
         kind, shape, *e = t.split(':'); r, c, a = map(int, shape.split('x')); print(kernel(kind, r // 4, c, a, f"{'Bytes_' if e else ''}{kind}_P{r}x{c}L{a}", bool(e)) + "\n")
     print("}")
