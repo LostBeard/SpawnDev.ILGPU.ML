@@ -1439,7 +1439,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                     _swigluJoinedQ8((int)nf, gu, gate, _ffQs.View, _ffDs!.View, FfnDim); Prof("swiglu");
                     ffQ8 = new FusedDequantMatMul.Q8Act(_ffQs.View, _ffDs.View);
                 }
-                else { if (!_mm.TryGateRounded(gu, gu.SubView(FfnDim, FfnDim), gate, FfnDim, Ahead(Row("d", l), gate, FfnDim, b + "ffn_down.weight"))) _swigluJoined!((int)((long)R * FfnDim), gu, gate, FfnDim); Prof("swiglu"); }
+                else { if (!_mm.TryGateRounded(gu, gu.SubView(FfnDim, FfnDim), gate, FfnDim, GateKind.Silu, Ahead(Row("d", l), gate, FfnDim, b + "ffn_down.weight"))) _swigluJoined!((int)((long)R * FfnDim), gu, gate, FfnDim); Prof("swiglu"); }
             }
             else
             {

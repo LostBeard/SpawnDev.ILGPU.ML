@@ -34,7 +34,7 @@ public abstract partial class MLTestBase
                         int bytes = RowBytes(type, K); var raw = new byte[N * bytes]; var rows = new float[N][]; for (int n = 0; n < N; n++) { var one = MakeBlocks(type, K, rng); Buffer.BlockCopy(one, 0, raw, n * bytes, bytes); rows[n] = ReferenceDequant(type, one, K); }
                         matrices.Add((type, N, AllocatePadded(accelerator, raw), rows));
                     }
-                    foreach (string which in new[] { "norm", "add, norm", "norm, add, norm", "gate", "norm of heads" })
+                    foreach (string which in new[] { "norm", "add, norm", "norm, add, norm", "gate", "gate gelu", "gate gelu tanh", "norm of heads" })
                     {
                         using var mm = new FusedDequantMatMul(accelerator); using var plain = accelerator.Allocate1D<float>(K); using var row = accelerator.Allocate1D<float>(K); plain.MemSetToZero(); row.MemSetToZero();
                         void Write(MemoryBuffer1D<float, Stride1D.Dense> to, FusedDequantMatMul.RoundedRow? also)
@@ -45,7 +45,10 @@ public abstract partial class MLTestBase
                                 case "norm": norm.RMSNorm(a.View, to.View, w2.View, 1, K, 1e-6f, 1, also); break;
                                 case "add, norm": if (!norm.AddRMSNormFused(a.View, b.View, sum.View, to.View, w2.View, 1, K, 1e-6f, 1, also)) throw new Exception("no kernel"); break;
                                 case "norm, add, norm": if (!norm.NormAdd(a.View, w.View, b.View, sum.View, w2.View, to.View, 1, K, 1e-6f, 1e-5f, .37f, also)) throw new Exception("no kernel"); break;
-                                case "gate": if (also == null) new ActivationKernels(accelerator).SwiGLU(b.View, a.View, to.View, K); else if (!mm.TryGateRounded(b.View, a.View, to.View, K, also)) throw new Exception("no kernel"); break;
+                                case "gate": if (also == null) new ActivationKernels(accelerator).SwiGLU(b.View, a.View, to.View, K); else if (!mm.TryGateRounded(b.View, a.View, to.View, K, GateKind.Silu, also)) throw new Exception("no kernel"); break;
+                                case "gate gelu" or "gate gelu tanh":
+                                    bool tanh = which.EndsWith("tanh"); if (also == null) new ElementWiseKernels(accelerator).Binary(b.View, a.View, to.View, K, tanh ? ElementWiseKernels.Functions.GatedGeluTanh : ElementWiseKernels.Functions.GatedGelu);
+                                    else if (!mm.TryGateRounded(b.View, a.View, to.View, K, tanh ? GateKind.GeluTanh : GateKind.Gelu, also)) throw new Exception("no kernel"); break;
                                 default: delta.GatedRmsNorm(a.View, w.View.SubView(0, 128), b.View, to.View, K / 128, 128, false, 1e-6f, also); break;
                             }
                             if (mm.RowsRoundedByNorms != before + (also == null ? 0 : 1)) throw new Exception($"{which}, {K}: {(also == null ? "rounded unasked" : "did not round")}");

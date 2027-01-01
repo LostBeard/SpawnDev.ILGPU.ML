@@ -248,13 +248,13 @@ public class GatedMatMulOperator(OperatorRegistry reg) : IOnnxOperator
         var shape = ctx.Outputs[0].Shape; var g = ctx.Pool.Rent(shape, "_gated_g"); var u = ctx.Pool.Rent(shape, "_gated_u");
         try
         {
-            OnnxOpContext Sub(SpawnDev.ILGPU.ML.Tensors.Tensor[] ins, string[] names, SpawnDev.ILGPU.ML.Tensors.Tensor[] outs, Dictionary<string, object> attributes) => new OnnxOpContext
+            OnnxOpContext Sub(SpawnDev.ILGPU.ML.Tensors.Tensor[] ins, string[] names, SpawnDev.ILGPU.ML.Tensors.Tensor[] outs, Dictionary<string, object> attributes, string[]? outNames = null) => new OnnxOpContext
             {
-                Inputs = ins, Outputs = outs, Attributes = attributes, Pool = ctx.Pool, Format = ctx.Format, InputNames = names, ConstantValues = ctx.ConstantValues, IsInputTainted = ctx.IsInputTainted, HostValues = ctx.HostValues,
+                Inputs = ins, Outputs = outs, Attributes = attributes, Pool = ctx.Pool, Format = ctx.Format, InputNames = names, OutputNames = outNames ?? Array.Empty<string>(), ConstantValues = ctx.ConstantValues, IsInputTainted = ctx.IsInputTainted, HostValues = ctx.HostValues,
                 QuantizedWeights = ctx.QuantizedWeights, Registry = ctx.Registry, ScopeTensors = ctx.ScopeTensors, IntegerTensorNames = ctx.IntegerTensorNames,
             };
             reg.Resolve("MatMulGroup").Execute(Sub(new[] { x, ctx.Inputs[1], ctx.Inputs[2] }, named ? ctx.InputNames : Array.Empty<string>(), new[] { g, u }, _oneRow));
-            reg.Resolve(act == "silu" ? "SwiGLU" : "GeGLU").Execute(Sub(new[] { g, u }, new[] { "", "" }, new[] { ctx.Outputs[0] }, act == "gelu_tanh" ? _tanh : _none));
+            reg.Resolve(act == "silu" ? "SwiGLU" : "GeGLU").Execute(Sub(new[] { g, u }, new[] { "", "" }, new[] { ctx.Outputs[0] }, act == "gelu_tanh" ? _tanh : _none, ctx.OutputNames));
         }
         finally { ctx.Pool.Return(g); ctx.Pool.Return(u); }
     }

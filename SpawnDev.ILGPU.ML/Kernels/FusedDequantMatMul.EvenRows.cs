@@ -131,6 +131,8 @@ public partial class FusedDequantMatMul
         if (N <= 1024 && units <= 16 || N <= 512 && units <= 40) return Fits16(K, 4, 1) ? (4, 1) : (0, 0);
         if (units <= 32) return Fits16(K, 8, 4) ? (8, 4) : (0, 0);
         if (type == GGMLType.Q5_K && units <= 48 && N >= 2048) return (4, 4);       // five pieces of 16 bytes an output instead of three: eight outputs a thread take 9 to 11 % longer
+        // RTX 4070, 2027-01-01, with the row rounded before (RoundOnce): Q5_K 4096 -> 4096 52.3 -> 51.4, 4096 -> 2048 28.3 -> 26.9
+        if (type == GGMLType.Q5_K && cores && units == 64) return (4, 2);
         return evenSets > 0 && Fits16(K, 8, evenSets) ? (8, evenSets) : (0, 0);
     }
 

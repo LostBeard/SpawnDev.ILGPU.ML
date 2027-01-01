@@ -292,8 +292,9 @@ public class GeGLUOperator(OperatorRegistry reg) : IOnnxOperator
         {
             if (x.ElementCount != ctx.Inputs[1].ElementCount) throw new InvalidOperationException($"GeGLU: {x.ElementCount} and {ctx.Inputs[1].ElementCount} values");
             var b = BroadcastHelper.DeAliasSecondOperand(ctx, x, ctx.Inputs[1], out var copy);
-            reg.ElementWise.Binary(x.Data, b.Data, ctx.Outputs[0].Data, ctx.Outputs[0].ElementCount,
-                ctx.GetString("approximate", "none") == "tanh" ? ElementWiseKernels.Functions.GatedGeluTanh : ElementWiseKernels.Functions.GatedGelu);
+            bool tanh = ctx.GetString("approximate", "none") == "tanh"; int count = ctx.Outputs[0].ElementCount;
+            if (!(count == ctx.Outputs[0].Shape[^1] && reg.FusedDequant.TryGateRounded(x.Data, b.Data, ctx.Outputs[0].Data, count, tanh ? Kernels.GateKind.GeluTanh : Kernels.GateKind.Gelu, reg.FusedDequant.RoundsToo(ctx.OutputNames.Length > 0 ? ctx.OutputNames[0] : null, ctx.Outputs[0].Data, count))))
+                reg.ElementWise.Binary(x.Data, b.Data, ctx.Outputs[0].Data, count, tanh ? ElementWiseKernels.Functions.GatedGeluTanh : ElementWiseKernels.Functions.GatedGelu);
             if (copy != null) ctx.Pool.Return(copy);
             return;
         }

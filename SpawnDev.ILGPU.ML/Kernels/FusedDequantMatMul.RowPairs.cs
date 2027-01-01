@@ -34,7 +34,7 @@ public partial class FusedDequantMatMul
     {
         if (_pairs.TryGetValue(values, out var last)) return last.Words; var made = _accelerator.Allocate1D<int>(values / 32 * 20); _pairs[values] = (made, -1, null, default); return made;
     }
-    private bool TakesPairs(int values) => RoundOnce && values % 256 == 0 && Row16Way == 8 && !RowsAlike && !Int8ActGemv && !ForceGenericRows && PackedRows != true;
+    private bool TakesPairs(int values) => RoundOnce && values % 256 == 0 && Row16Way is 4 or 8 && !RowsAlike && !Int8ActGemv && !ForceGenericRows && PackedRows != true;
 
     /// <summary>For a caller that knows that a product of <paramref name="type"/> takes the row next: what the launch that writes it has to round as well. <paramref name="row"/> may name one content only. Null: that product rounds for itself, or not.</summary>
     internal RoundedRow? RoundsPairs(string row, FV output, int values, GGMLType type)
@@ -88,18 +88,20 @@ public partial class FusedDequantMatMul
         int other = Warp.ShuffleXor(sum, 16); if ((lane & 1) == 0) to[block * 20 + (lane >> 1)] = Pair(p, q); if (lane == 0) default(RoundToPairs).PutStep(to, block, most / 32512f, sum, other);
     }
 
-    private Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<int>, int>? _gatePairs;
-    /// <summary>output = silu(gate) * up, one row, and rounded. False: not here.</summary>
-    internal bool TryGateRounded(FV gate, FV up, FV output, int n, RoundedRow? also)
+    private readonly Dictionary<GateKind, Action<KernelConfig, ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<int>, int>> _gatePairs = new();
+    /// <summary>output = act(gate) * up, one row, and rounded. False: not here.</summary>
+    internal bool TryGateRounded(FV gate, FV up, FV output, int n, GateKind kind, RoundedRow? also)
     {
         if (also is not { Pairs: true } to || (((IContiguousArrayView)gate.BaseView).IndexInBytes & 15) != 0 || (((IContiguousArrayView)up.BaseView).IndexInBytes & 15) != 0 || (((IContiguousArrayView)output.BaseView).IndexInBytes & 15) != 0) return false;
-        (_gatePairs ??= _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<int>, int>(GatePairsImpl))(new KernelConfig((n / 4 + 255) / 256, 256), gate.SubView(0, n).BaseView.Cast<F4>(), up.SubView(0, n).BaseView.Cast<F4>(), output.SubView(0, n).BaseView.Cast<F4>(), to.To, n / 4);
+        if (!_gatePairs.TryGetValue(kind, out var kernel))
+            _gatePairs[kind] = kernel = _accelerator.LoadStreamKernel<ArrayView<F4>, ArrayView<F4>, ArrayView<F4>, ArrayView<int>, int>(kind switch { GateKind.Silu => GatePairsImpl<Gates.Silu>, GateKind.GeluTanh => GatePairsImpl<Gates.GeluTanh>, _ => GatePairsImpl<Gates.Gelu> });
+        kernel(new KernelConfig((n / 4 + 255) / 256, 256), gate.SubView(0, n).BaseView.Cast<F4>(), up.SubView(0, n).BaseView.Cast<F4>(), output.SubView(0, n).BaseView.Cast<F4>(), to.To, n / 4);
         to.Done(); return true;
     }
-    private static void GatePairsImpl(ArrayView<F4> gate, ArrayView<F4> up, ArrayView<F4> output, ArrayView<int> to, int fours)
+    private static void GatePairsImpl<TG>(ArrayView<F4> gate, ArrayView<F4> up, ArrayView<F4> output, ArrayView<int> to, int fours) where TG : struct, IGate
     {
         int four = Grid.IdxX * Group.DimX + Group.IdxX; if (four >= fours) return;      // a row ends with a whole warp: its length is a multiple of 256
-        var x = gate.AsAligned16()[four]; var u = up.AsAligned16()[four]; var y = new F4 { A = ActivationKernels.SwiGluOf(x.A, u.A), B = ActivationKernels.SwiGluOf(x.B, u.B), C = ActivationKernels.SwiGluOf(x.C, u.C), D = ActivationKernels.SwiGluOf(x.D, u.D) }; output.AsAligned16()[four] = y; RoundFour(y, to, four);
+        var x = gate.AsAligned16()[four]; var u = up.AsAligned16()[four]; var y = new F4 { A = default(TG).Of(x.A, u.A), B = default(TG).Of(x.B, u.B), C = default(TG).Of(x.C, u.C), D = default(TG).Of(x.D, u.D) }; output.AsAligned16()[four] = y; RoundFour(y, to, four);
     }
 
     // where the one-row kernels have their rounded inputs from: a type, so that each way has kernels of its own
