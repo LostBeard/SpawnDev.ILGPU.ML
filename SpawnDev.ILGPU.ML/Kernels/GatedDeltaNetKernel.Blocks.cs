@@ -23,7 +23,7 @@ public sealed partial class GatedDeltaNetKernel
     /// <summary>For the benchmark: 1 = only the launches for the heads, 2 = only the one for the state, 0 = all.</summary>
     internal static int OnlyLaunch;
 
-    private const int BlockTokens = 32, BlockRows = 8, BlockPairs = 2 * BlockTokens * BlockTokens, BlockTable = BlockTokens * BlockTokens, BlockStride = BlockTable + 3 * BlockTokens;
+    private const int BlockTokens = 32, BlockRows = 8, BlockPairs = 2 * BlockTokens * BlockTokens, BlockTable = BlockTokens * BlockTokens, BlockStride = BlockTable + 3 * BlockTokens, KeysTogether = 8, KeyParts = BlockTokens / KeysTogether;
     /// <summary>The shape of a call. Tokens = learning steps: tokens times <see cref="Steps"/>.</summary>
     public struct BlockShape { public int Tokens, Steps, KHeads, KDim, VHeads, VDim, SideBySide, Width; public float Forget; }
     private MemoryBuffer1D<float, Stride1D.Dense>? _products, _rates, _pairs;
@@ -51,7 +51,7 @@ public sealed partial class GatedDeltaNetKernel
         if (OnlyLaunch != 2)
         {
             (_ratesKernel ??= _accelerator.LoadAutoGroupedStreamKernel<Index1D, V, V, V, V, V, BlockShape>(RatesImpl))((int)(rates / 2), a, b, ssmA, ssmDt, _rates.View, shape);
-            (_productsKernel ??= _accelerator.LoadStreamKernel<ArrayView<F4>, V, BlockShape>(ProductsImpl))(new KernelConfig((int)(numKHeads * blocks), BlockTokens), x4, _products.View, shape);
+            (_productsKernel ??= _accelerator.LoadStreamKernel<ArrayView<F4>, V, BlockShape>(ProductsImpl))(_accelerator.MaxGroupSize.X >= KeyParts * BlockTokens ? new KernelConfig((int)(numKHeads * blocks), KeyParts * BlockTokens) : new KernelConfig((int)(numKHeads * blocks) * KeyParts, BlockTokens), x4, _products.View, shape);
             (_pairsKernel ??= _accelerator.LoadStreamKernel<V, V, V, BlockShape>(PairsImpl))(new KernelConfig((int)(numVHeads * blocks), BlockTokens), _products.View, _rates.View, _pairs.View, shape);
         }
         if (OnlyLaunch != 1 && TwoTokensPay(headKDim, numVHeads * (headVDim / BlockRows)) && headVDim % (2 * BlockRows) == 0 && _accelerator.MaxSharedMemoryPerGroup >= 24 * 1024)
@@ -67,41 +67,36 @@ public sealed partial class GatedDeltaNetKernel
         rates[at] = 1f / (1f + MathF.Exp(-b[n * s.VHeads + hv])); rates[at + 1] = n % s.Steps != 0 ? 1f : Left(a[n / s.Steps * s.VHeads + hv] + ssmDt[hv], ssmA[hv], 0f);
     }
 
-    // For each key head and block: [0][j][t] = k_j . k_t and [1][j][t] = k_j . q_t for j <= t (q: the query of t's token). A thread is a t: it holds 16 channels of its own key and query and walks the keys of the tokens before it.
+    // For each key head and block: [0][j][t] = k_j . k_t and [1][j][t] = k_j . q_t for j <= t (q: the query of t's token); the places behind stay as they were, nobody reads them. 32 threads are the tokens t, and take eight keys j together: eight loads of theirs and two of its own are
+    // under way at once, and the sums stay in registers. Until 2027-01-01 a thread went through the 32 keys one after another with its sums in shared memory, a chain of 256 waits: 1,024 tokens of 16 key heads took 106 us on an RTX 4070.
     private static void ProductsImpl(ArrayView<F4> x, V products, BlockShape s)
     {
-        int t = Group.IdxX, blocks = (s.Tokens + BlockTokens - 1) / BlockTokens, kh = Grid.IdxX / blocks, first = (Grid.IdxX - kh * blocks) * BlockTokens, count = Math.Min(BlockTokens, s.Tokens - first), n = first + t;
-        int quads = s.KDim / 4, heads = s.KHeads * quads, width = s.Width / 4, qAt = n / s.Steps * width + kh * quads, kAt = qAt + (1 + n % s.Steps) * heads; bool mine = t < count;
-        var sums = SharedMemory.Allocate<float>(BlockPairs);      // a thread uses its own column only
-        for (int j = 0; j < BlockTokens; j++) { sums[j * BlockTokens + t] = 0f; sums[BlockPairs / 2 + j * BlockTokens + t] = 0f; }
-        for (int c = 0; c < quads; c += 4)
+        int t = Group.IdxX & (BlockTokens - 1), part = Grid.IdxX * (Group.DimX / BlockTokens) + Group.IdxX / BlockTokens, blocks = (s.Tokens + BlockTokens - 1) / BlockTokens, which = part / KeyParts, j = (part - which * KeyParts) * KeysTogether; if (which >= s.KHeads * blocks) return;
+        int kh = which / blocks, first = (which - kh * blocks) * BlockTokens, count = Math.Min(BlockTokens, s.Tokens - first), n = first + t; if (t >= count || t < j) return;
+        int quads = s.KDim / 4, heads = s.KHeads * quads, width = s.Width / 4, head = kh * quads, qAt = n / s.Steps * width + head, kAt = KeyAt(n, s.Steps, width, heads) + head, last = first + count - 1;
+        int a0 = KeyAt(Math.Min(first + j + 0, last), s.Steps, width, heads) + head, a1 = KeyAt(Math.Min(first + j + 1, last), s.Steps, width, heads) + head, a2 = KeyAt(Math.Min(first + j + 2, last), s.Steps, width, heads) + head, a3 = KeyAt(Math.Min(first + j + 3, last), s.Steps, width, heads) + head, a4 = KeyAt(Math.Min(first + j + 4, last), s.Steps, width, heads) + head, a5 = KeyAt(Math.Min(first + j + 5, last), s.Steps, width, heads) + head, a6 = KeyAt(Math.Min(first + j + 6, last), s.Steps, width, heads) + head, a7 = KeyAt(Math.Min(first + j + 7, last), s.Steps, width, heads) + head;
+        float k0 = 0f, q0 = 0f, k1 = 0f, q1 = 0f, k2 = 0f, q2 = 0f, k3 = 0f, q3 = 0f, k4 = 0f, q4 = 0f, k5 = 0f, q5 = 0f, k6 = 0f, q6 = 0f, k7 = 0f, q7 = 0f;
+        for (int c = 0; c < quads; c++)
         {
-            // a head of 12 channels has no fourth quad: its own numbers are 0 there, and the other side is read from a quad that exists
-            int c1 = Math.Min(c + 1, quads - 1), c2 = Math.Min(c + 2, quads - 1), c3 = Math.Min(c + 3, quads - 1);
-            F4 k0 = default, k1 = default, k2 = default, k3 = default, q0 = default, q1 = default, q2 = default, q3 = default;
-            if (mine)
-            {
-                k0 = x[kAt + c]; q0 = x[qAt + c]; if (c + 1 < quads) { k1 = x[kAt + c1]; q1 = x[qAt + c1]; }
-                if (c + 2 < quads) { k2 = x[kAt + c2]; q2 = x[qAt + c2]; } if (c + 3 < quads) { k3 = x[kAt + c3]; q3 = x[qAt + c3]; }
-            }
-            for (int j = 0; j < count; j++)
-                if (mine && j <= t)
-                {
-                    int m = first + j, from = m / s.Steps * width + (1 + m % s.Steps) * heads + kh * quads, to = j * BlockTokens + t; F4 a = x[from + c], b = x[from + c1], d = x[from + c2], e = x[from + c3];
-                    float kk = sums[to], kq = sums[BlockPairs / 2 + to];
-                    kk = float.MultiplyAddEstimate(a.A, k0.A, kk); kk = float.MultiplyAddEstimate(a.B, k0.B, kk); kk = float.MultiplyAddEstimate(a.C, k0.C, kk); kk = float.MultiplyAddEstimate(a.D, k0.D, kk);
-                    kk = float.MultiplyAddEstimate(b.A, k1.A, kk); kk = float.MultiplyAddEstimate(b.B, k1.B, kk); kk = float.MultiplyAddEstimate(b.C, k1.C, kk); kk = float.MultiplyAddEstimate(b.D, k1.D, kk);
-                    kk = float.MultiplyAddEstimate(d.A, k2.A, kk); kk = float.MultiplyAddEstimate(d.B, k2.B, kk); kk = float.MultiplyAddEstimate(d.C, k2.C, kk); kk = float.MultiplyAddEstimate(d.D, k2.D, kk);
-                    kk = float.MultiplyAddEstimate(e.A, k3.A, kk); kk = float.MultiplyAddEstimate(e.B, k3.B, kk); kk = float.MultiplyAddEstimate(e.C, k3.C, kk); kk = float.MultiplyAddEstimate(e.D, k3.D, kk);
-                    kq = float.MultiplyAddEstimate(a.A, q0.A, kq); kq = float.MultiplyAddEstimate(a.B, q0.B, kq); kq = float.MultiplyAddEstimate(a.C, q0.C, kq); kq = float.MultiplyAddEstimate(a.D, q0.D, kq);
-                    kq = float.MultiplyAddEstimate(b.A, q1.A, kq); kq = float.MultiplyAddEstimate(b.B, q1.B, kq); kq = float.MultiplyAddEstimate(b.C, q1.C, kq); kq = float.MultiplyAddEstimate(b.D, q1.D, kq);
-                    kq = float.MultiplyAddEstimate(d.A, q2.A, kq); kq = float.MultiplyAddEstimate(d.B, q2.B, kq); kq = float.MultiplyAddEstimate(d.C, q2.C, kq); kq = float.MultiplyAddEstimate(d.D, q2.D, kq);
-                    kq = float.MultiplyAddEstimate(e.A, q3.A, kq); kq = float.MultiplyAddEstimate(e.B, q3.B, kq); kq = float.MultiplyAddEstimate(e.C, q3.C, kq); kq = float.MultiplyAddEstimate(e.D, q3.D, kq);
-                    sums[to] = kk; sums[BlockPairs / 2 + to] = kq;
-                }
+            F4 k = x[kAt + c], q = x[qAt + c], v0 = x[a0 + c], v1 = x[a1 + c], v2 = x[a2 + c], v3 = x[a3 + c], v4 = x[a4 + c], v5 = x[a5 + c], v6 = x[a6 + c], v7 = x[a7 + c];
+            Row(v0, k, q, ref k0, ref q0);
+            Row(v1, k, q, ref k1, ref q1);
+            Row(v2, k, q, ref k2, ref q2);
+            Row(v3, k, q, ref k3, ref q3);
+            Row(v4, k, q, ref k4, ref q4);
+            Row(v5, k, q, ref k5, ref q5);
+            Row(v6, k, q, ref k6, ref q6);
+            Row(v7, k, q, ref k7, ref q7);
         }
-        int into = Grid.IdxX * BlockPairs;
-        for (int j = 0; j < BlockTokens; j++) { products[into + j * BlockTokens + t] = sums[j * BlockTokens + t]; products[into + BlockPairs / 2 + j * BlockTokens + t] = sums[BlockPairs / 2 + j * BlockTokens + t]; }
+        int into = which * BlockPairs + j * BlockTokens + t, far = into + BlockPairs / 2;
+        if (j + 0 <= t) { products[into + 0 * BlockTokens] = k0; products[far + 0 * BlockTokens] = q0; }
+        if (j + 1 <= t) { products[into + 1 * BlockTokens] = k1; products[far + 1 * BlockTokens] = q1; }
+        if (j + 2 <= t) { products[into + 2 * BlockTokens] = k2; products[far + 2 * BlockTokens] = q2; }
+        if (j + 3 <= t) { products[into + 3 * BlockTokens] = k3; products[far + 3 * BlockTokens] = q3; }
+        if (j + 4 <= t) { products[into + 4 * BlockTokens] = k4; products[far + 4 * BlockTokens] = q4; }
+        if (j + 5 <= t) { products[into + 5 * BlockTokens] = k5; products[far + 5 * BlockTokens] = q5; }
+        if (j + 6 <= t) { products[into + 6 * BlockTokens] = k6; products[far + 6 * BlockTokens] = q6; }
+        if (j + 7 <= t) { products[into + 7 * BlockTokens] = k7; products[far + 7 * BlockTokens] = q7; }
     }
 
     // For each value head and block: the products of its key head times F(j, t); then beta_t, F(-1, t) and F(t, last), 32 of each. k_j . q_t counts for j <= t and k_j . k_t for j < t: the one triangle lies turned by half a turn in the free half of the other, 32 x 32 for both.
