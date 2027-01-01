@@ -79,6 +79,14 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 - `GgufGenerator.AddVisionAsync` and `RemoveVisionAsync` in a mixture of experts whose experts do not all fit: the memory earlier prompts work in was kept free a second time, so fewer experts stayed on the device after the first picture. (found by Data)
 - Qwen4 on the desktop with experts that do not all fit: a long prompt could end in a NullReferenceException (two parts of a prompt handing over to each other; seen once in five runs of 5,041 tokens).
 
+## SpawnDev.ILGPU.ML.WebTorrent 1.0.15
+
+**Models over WebTorrent: SpawnDev.ILGPU.ML.WebTorrent 1.0.15 on SpawnDev.WebTorrent 4.2.33** (from 4.2.32)
+
+- Desktop: a connection made while the PC is busy could be reported as connected and never open its data channels, so nothing came from that peer. Fixed in SpawnDev.RTC 2.5.30.
+- Web seeds behind a redirect work in Safari, and torrents are offered again after their tracker was away.
+- Needs SpawnDev.ILGPU.ML 5.8.89, as 1.0.14 does.
+
 ## SpawnDev.ILGPU.ML.WebTorrent 1.0.14
 
 **Models over WebTorrent: SpawnDev.ILGPU.ML.WebTorrent 1.0.14 on SpawnDev.WebTorrent 4.2.32** (from 4.2.30)
