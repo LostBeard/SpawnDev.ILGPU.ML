@@ -2909,7 +2909,7 @@ public partial class FusedDequantMatMul : IDisposable
         if (M > 1 && type == GGMLType.Q4_0 && TryTokensQ40(input, weightQuant, output, M, K, N, row)) return;
         if (!int8 && !ForceGenericRows && TryTokenRows(input, weightQuant, output, M, K, N, type)) return;
         if (M == 1 && type == GGMLType.Q4_0 && !RowsAlike && !ForceGenericRows && ShapedRows == null && TryPackedRowQ40(input, weightQuant, output, K, N, row)) return;
-        if (M == 1 && TryShaped16(input, weightQuant, output, K, N, type)) return;
+        if (M == 1 && (TryShaped16(input, weightQuant, output, K, N, type) || TryRow16Of6(input, weightQuant, output, K, N, type))) return;
         if (!int8 && TakesShaped(type, M, K, N) && (M == 1 ? TryShapedRow(input, weightQuant, output, K, N, type) : TryShapedRows(input, weightQuant, output, M, K, N, type))) return;
         int code = TypeCode(type);
         if (!_rowsParams.TryGetValue((M, K, N, code), out var pb)) { pb = _accelerator.Allocate1D(new[] { M, K, N, code }); _rowsParams[(M, K, N, code)] = pb; }

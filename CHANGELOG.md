@@ -8,6 +8,7 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 
 - **Qwen3.5 reads prompts faster on NVIDIA cards (CUDA):** 0.8B Q4_K_M on an RTX 4070, 4,000 tokens: 19,830 -> 23,890 tokens a second, 256 tokens: 14,690 -> 16,800. The gated delta net sends its loads off several at a time, the convolution in front of it computes four tokens a thread, and Q5_K matrices take a prompt's inputs in 8 bits, as Q4_K's do since 5.8.89
   (0.57 to 0.99 of the time in 28 sizes; for every model with Q5_K weights). The answers stay closer to the unrounded ones than with llama.cpp's rounding (Qwen3.5 0.8B, eight texts, mean KL divergence 1.2E-4 against 4.7E-4). `ProductRounding.Exact` brings back 16 bits.
+- **Q6_K matrices for a written token (CUDA, cards from the RTX 30 series on):** the row is rounded to 16 bits in the kernel, as for Q4_K and Q5_K: 0.78 to 0.98 of the time in twelve sizes. SmolLM2 1.7B Q4_K_M on an RTX 4070 writes 289 -> 301 tokens a second (with another kernel for its 8192 -> 2048 Q4_K matrices).
 - **Dory 2.0's delta net:** a layer takes 1.42 ms instead of 2.07 for 1,024 tokens (RTX 4070, the layer alone).
 
 **Changed**
