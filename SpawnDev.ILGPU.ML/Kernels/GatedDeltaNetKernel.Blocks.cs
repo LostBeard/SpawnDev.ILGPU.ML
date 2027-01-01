@@ -23,7 +23,7 @@ public sealed partial class GatedDeltaNetKernel
     /// <summary>For the benchmark: 1 = only the launches for the heads, 2 = only the one for the state, 0 = all.</summary>
     internal static int OnlyLaunch;
 
-    private const int BlockTokens = 32, BlockRows = 8, BlockPairs = 2 * BlockTokens * BlockTokens, BlockStride = BlockPairs + 3 * BlockTokens;
+    private const int BlockTokens = 32, BlockRows = 8, BlockPairs = 2 * BlockTokens * BlockTokens, BlockTable = BlockTokens * BlockTokens, BlockStride = BlockTable + 3 * BlockTokens;
     /// <summary>The shape of a call. Tokens = learning steps: tokens times <see cref="Steps"/>.</summary>
     public struct BlockShape { public int Tokens, Steps, KHeads, KDim, VHeads, VDim, SideBySide, Width; public float Forget; }
     private MemoryBuffer1D<float, Stride1D.Dense>? _products, _rates, _pairs;
@@ -31,8 +31,10 @@ public sealed partial class GatedDeltaNetKernel
     private Action<Index1D, V, V, V, V, V, BlockShape>? _ratesKernel;
     private Action<KernelConfig, V, V, V, BlockShape>? _pairsKernel;
     private Action<KernelConfig, ArrayView<F4>, V, V, V, BlockShape>? _blocksKernel, _twoKernel;
-    // RTX 4070, 1,024 tokens: 96 heads with 64 keys x 32 values (Dory 2.0) 1.78 -> 1.12 ms; 16 heads of 128 x 128 (Qwen3.5 0.8B) 0.49 -> 0.53: too few groups for the card
-    private const int TwoTokensKeys = 64;
+    // RTX 4070, 1,024 tokens, a thread a token -> two: 96 heads with 64 keys x 32 values (Dory 2.0) 1.78 -> 1.12 ms; 16 heads of 128 x 128 (Qwen3.5 0.8B, 256 groups of BlocksImpl) 0.47 -> 0.51: too few groups for its 46 cores;
+    // 32 heads (Qwen3.5 9B, 512 groups) 1.01 -> 0.73, 4,000 tokens read at 4,007 -> 4,110 a second (2027-01-01). So wide heads go by the groups a core would get.
+    private const int TwoTokensKeys = 64, GroupsACore = 8;
+    private bool TwoTokensPay(int keys, int groups) => TwoTokens && (keys <= TwoTokensKeys || _accelerator.AcceleratorType == AcceleratorType.Cuda && groups > GroupsACore * _accelerator.NumMultiprocessors);
     /// <summary>A/B: false = a thread a token, as in browsers (env GGUF_DELTA_TWO=0).</summary>
     internal static bool TwoTokens = Environment.GetEnvironmentVariable("GGUF_DELTA_TWO") != "0";
 
@@ -52,7 +54,7 @@ public sealed partial class GatedDeltaNetKernel
             (_productsKernel ??= _accelerator.LoadStreamKernel<ArrayView<F4>, V, BlockShape>(ProductsImpl))(new KernelConfig((int)(numKHeads * blocks), BlockTokens), x4, _products.View, shape);
             (_pairsKernel ??= _accelerator.LoadStreamKernel<V, V, V, BlockShape>(PairsImpl))(new KernelConfig((int)(numVHeads * blocks), BlockTokens), _products.View, _rates.View, _pairs.View, shape);
         }
-        if (OnlyLaunch != 1 && TwoTokens && headKDim <= TwoTokensKeys && headVDim % (2 * BlockRows) == 0 && _accelerator.MaxSharedMemoryPerGroup >= 24 * 1024)
+        if (OnlyLaunch != 1 && TwoTokensPay(headKDim, numVHeads * (headVDim / BlockRows)) && headVDim % (2 * BlockRows) == 0 && _accelerator.MaxSharedMemoryPerGroup >= 24 * 1024)
             (_twoKernel ??= _accelerator.LoadStreamKernel<ArrayView<F4>, V, V, V, BlockShape>(TwoTokensImpl))(new KernelConfig(numVHeads * (headVDim / (2 * BlockRows)), BlockTokens), x4, _pairs.View, outp, state, shape);
         else if (OnlyLaunch != 1) (_blocksKernel ??= _accelerator.LoadStreamKernel<ArrayView<F4>, V, V, V, BlockShape>(BlocksImpl))(new KernelConfig(numVHeads * (headVDim / BlockRows), BlockTokens), x4, _pairs.View, outp, state, shape);
         LastRoute = "blocks"; return true;
@@ -102,20 +104,23 @@ public sealed partial class GatedDeltaNetKernel
         for (int j = 0; j < BlockTokens; j++) { products[into + j * BlockTokens + t] = sums[j * BlockTokens + t]; products[into + BlockPairs / 2 + j * BlockTokens + t] = sums[BlockPairs / 2 + j * BlockTokens + t]; }
     }
 
-    // For each value head and block: the products of its key head times F(j, t), 0 where there is none; then beta_t, F(-1, t) and F(t, last), 32 of each.
+    // For each value head and block: the products of its key head times F(j, t); then beta_t, F(-1, t) and F(t, last), 32 of each. k_j . q_t counts for j <= t and k_j . k_t for j < t: the one triangle lies turned by half a turn in the free half of the other, 32 x 32 for both.
+    // Half the reads and 4 KB of shared memory less than two tables (2027-01-01); as fast as those on an RTX 4070.
+    private static int KeyQuery(int j, int t) => j * BlockTokens + t;
+    private static int KeyKey(int j, int t) => (BlockTokens - 1 - j) * BlockTokens + BlockTokens - 1 - t;
     private static void PairsImpl(V products, V rates, V pairs, BlockShape s)
     {
         int t = Group.IdxX, blocks = (s.Tokens + BlockTokens - 1) / BlockTokens, hv = Grid.IdxX / blocks, block = Grid.IdxX - hv * blocks, first = block * BlockTokens, count = Math.Min(BlockTokens, s.Tokens - first);
-        int from = (hv / s.SideBySide % s.KHeads * blocks + block) * BlockPairs + t, to = Grid.IdxX * BlockStride + t, rateAt = 2 * (hv * s.Tokens + first); bool mine = t < count; float fades = 1f, left = 1f;
+        int from = (hv / s.SideBySide % s.KHeads * blocks + block) * BlockPairs + t, to = Grid.IdxX * BlockStride, rateAt = 2 * (hv * s.Tokens + first); bool mine = t < count; float fades = 1f, left = 1f;
         for (int j = BlockTokens - 1; j >= 0; j--)
         {
             float kk = 0f, kq = 0f, g = 1f; if (j < count) g = rates[rateAt + 2 * j + 1];
             if (mine && j <= t) { kk = fades * products[from + j * BlockTokens]; kq = fades * products[from + BlockPairs / 2 + j * BlockTokens]; fades *= g; }
             if (j > t) left *= g;
-            pairs[to + j * BlockTokens] = kk; pairs[to + BlockPairs / 2 + j * BlockTokens] = kq;
+            if (j < t) pairs[to + KeyKey(j, t)] = kk; if (j <= t) pairs[to + KeyQuery(j, t)] = kq;
         }
         float beta = 0f; if (mine) beta = rates[rateAt + 2 * t];
-        pairs[to + BlockPairs] = beta; pairs[to + BlockPairs + BlockTokens] = fades; pairs[to + BlockPairs + 2 * BlockTokens] = left;
+        pairs[to + BlockTable + t] = beta; pairs[to + BlockTable + BlockTokens + t] = fades; pairs[to + BlockTable + 2 * BlockTokens + t] = left;
     }
 
     // Eight rows of one head's state in shared memory, four channels in one load (single numbers: 6 % slower through CUDA, 16 to 22 % through OpenCL, RTX 2060), a thread a token of the block; then a thread four channels of the keys, with half of the rows where there are few channels.
@@ -127,12 +132,12 @@ public sealed partial class GatedDeltaNetKernel
         int blocks = (s.Tokens + BlockTokens - 1) / BlockTokens, stateAt = (hv * s.VDim + vd) * K; float scale = 1f / MathF.Sqrt(K);
         bool all8 = quads > BlockTokens / 2; int half = all8 ? 0 : tid / quads, quad = all8 ? tid : tid - half * quads; bool learns = all8 ? tid < quads : half < 2;      // whose turn it is behind a block: quad = its channels, half = its rows, where a thread has only four
         var S = SharedMemory.Allocate<F4>(BlockRows * 32); var D = SharedMemory.Allocate<F4>(BlockRows / 4 * BlockTokens);      // S [row][four channels], D [token][four rows]
-        var P = SharedMemory.Allocate<float>(BlockPairs); var left = SharedMemory.Allocate<float>(BlockTokens);      // the block's products as in pairs, a thread its column; F(t, last)
+        var P = SharedMemory.Allocate<float>(BlockTable); var left = SharedMemory.Allocate<float>(BlockTokens);      // the block's products as they lie in pairs (at j = t the key's place is another thread's: what comes of it is not used any more); F(t, last)
         for (int e = tid; e < BlockRows * quads; e += BlockTokens) { int from = stateAt + 4 * e; F4 v; v.A = state[from]; v.B = state[from + 1]; v.C = state[from + 2]; v.D = state[from + 3]; S[e] = v; }
         Group.Barrier();
         for (int block = 0; block < blocks; block++)
         {
-            int first = block * BlockTokens, n = first + tid, count = Math.Min(BlockTokens, s.Tokens - first), pairAt = (hv * blocks + block) * BlockStride, rates = pairAt + BlockPairs, token = n / s.Steps, step = n % s.Steps; bool mine = tid < count, writes = mine && step == s.Steps - 1;
+            int first = block * BlockTokens, n = first + tid, count = Math.Min(BlockTokens, s.Tokens - first), pairAt = (hv * blocks + block) * BlockStride, rates = pairAt + BlockTable, token = n / s.Steps, step = n % s.Steps; bool mine = tid < count, writes = mine && step == s.Steps - 1;
             float p0 = 0f, p1 = 0f, p2 = 0f, p3 = 0f, p4 = 0f, p5 = 0f, p6 = 0f, p7 = 0f;
             float o0 = 0f, o1 = 0f, o2 = 0f, o3 = 0f, o4 = 0f, o5 = 0f, o6 = 0f, o7 = 0f;
             float beta = pairs[rates + tid], fades = pairs[rates + BlockTokens + tid], lasts = pairs[rates + 2 * BlockTokens + tid];
@@ -140,9 +145,7 @@ public sealed partial class GatedDeltaNetKernel
             {
                 int from = pairAt + j * BlockTokens + tid, to = j * BlockTokens + tid;
                 float k0 = pairs[from + 0 * BlockTokens], k1 = pairs[from + 1 * BlockTokens], k2 = pairs[from + 2 * BlockTokens], k3 = pairs[from + 3 * BlockTokens], k4 = pairs[from + 4 * BlockTokens], k5 = pairs[from + 5 * BlockTokens], k6 = pairs[from + 6 * BlockTokens], k7 = pairs[from + 7 * BlockTokens];
-                float q0 = pairs[from + BlockPairs / 2 + 0 * BlockTokens], q1 = pairs[from + BlockPairs / 2 + 1 * BlockTokens], q2 = pairs[from + BlockPairs / 2 + 2 * BlockTokens], q3 = pairs[from + BlockPairs / 2 + 3 * BlockTokens], q4 = pairs[from + BlockPairs / 2 + 4 * BlockTokens], q5 = pairs[from + BlockPairs / 2 + 5 * BlockTokens], q6 = pairs[from + BlockPairs / 2 + 6 * BlockTokens], q7 = pairs[from + BlockPairs / 2 + 7 * BlockTokens];
                 P[to + 0 * BlockTokens] = k0; P[to + 1 * BlockTokens] = k1; P[to + 2 * BlockTokens] = k2; P[to + 3 * BlockTokens] = k3; P[to + 4 * BlockTokens] = k4; P[to + 5 * BlockTokens] = k5; P[to + 6 * BlockTokens] = k6; P[to + 7 * BlockTokens] = k7;
-                P[to + BlockPairs / 2 + 0 * BlockTokens] = q0; P[to + BlockPairs / 2 + 1 * BlockTokens] = q1; P[to + BlockPairs / 2 + 2 * BlockTokens] = q2; P[to + BlockPairs / 2 + 3 * BlockTokens] = q3; P[to + BlockPairs / 2 + 4 * BlockTokens] = q4; P[to + BlockPairs / 2 + 5 * BlockTokens] = q5; P[to + BlockPairs / 2 + 6 * BlockTokens] = q6; P[to + BlockPairs / 2 + 7 * BlockTokens] = q7;
             }
             left[tid] = lasts;
             if (mine)
@@ -171,7 +174,7 @@ public sealed partial class GatedDeltaNetKernel
                 Group.Barrier();
                 if (mine && tid >= j)
                 {
-                    float kk = -P[j * BlockTokens + tid], kq = P[BlockPairs / 2 + j * BlockTokens + tid]; F4 d = D[2 * j], e = D[2 * j + 1];
+                    float kk = -P[KeyKey(j, tid)], kq = P[KeyQuery(j, tid)]; F4 d = D[2 * j], e = D[2 * j + 1];
                     p0 = float.MultiplyAddEstimate(kk, d.A, p0); o0 = float.MultiplyAddEstimate(kq, d.A, o0); p1 = float.MultiplyAddEstimate(kk, d.B, p1); o1 = float.MultiplyAddEstimate(kq, d.B, o1); p2 = float.MultiplyAddEstimate(kk, d.C, p2); o2 = float.MultiplyAddEstimate(kq, d.C, o2); p3 = float.MultiplyAddEstimate(kk, d.D, p3); o3 = float.MultiplyAddEstimate(kq, d.D, o3);
                     p4 = float.MultiplyAddEstimate(kk, e.A, p4); o4 = float.MultiplyAddEstimate(kq, e.A, o4); p5 = float.MultiplyAddEstimate(kk, e.B, p5); o5 = float.MultiplyAddEstimate(kq, e.B, o5); p6 = float.MultiplyAddEstimate(kk, e.C, p6); o6 = float.MultiplyAddEstimate(kq, e.C, o6); p7 = float.MultiplyAddEstimate(kk, e.D, p7); o7 = float.MultiplyAddEstimate(kq, e.D, o7);
                 }
@@ -226,12 +229,12 @@ public sealed partial class GatedDeltaNetKernel
         const int Half = BlockTokens / 2; int tid = Group.IdxX, set = tid / Half, lane = tid - set * Half, slices = s.VDim / (2 * BlockRows), hv = Grid.IdxX / slices, rows = Grid.IdxX % slices * 2 * BlockRows, vd = rows + set * BlockRows, kh = hv / s.SideBySide % s.KHeads, K = s.KDim, quads = K / 4, heads = s.KHeads * quads, width = s.Width / 4;
         int blocks = (s.Tokens + BlockTokens - 1) / BlockTokens, stateAt = (hv * s.VDim + rows) * K, own = set * BlockRows * quads, ownD = set * 2 * BlockTokens; float scale = 1f / MathF.Sqrt(K);
         bool wide = quads > Half; int parts = wide ? 2 : tid < 2 * quads ? 1 : 0;      // behind a block a thread has four channels: of all 16 rows, or of eight where there are few channels
-        var S = SharedMemory.Allocate<F4>(2 * BlockRows * 32); var D = SharedMemory.Allocate<F4>(4 * BlockTokens); var P = SharedMemory.Allocate<float>(BlockPairs); var left = SharedMemory.Allocate<float>(BlockTokens);
+        var S = SharedMemory.Allocate<F4>(2 * BlockRows * 32); var D = SharedMemory.Allocate<F4>(4 * BlockTokens); var P = SharedMemory.Allocate<float>(BlockTable); var left = SharedMemory.Allocate<float>(BlockTokens);
         for (int e = tid; e < 2 * BlockRows * quads; e += BlockTokens) { int from = stateAt + 4 * e; F4 v; v.A = state[from]; v.B = state[from + 1]; v.C = state[from + 2]; v.D = state[from + 3]; S[e] = v; }
         Group.Barrier();
         for (int block = 0; block < blocks; block++)
         {
-            int first = block * BlockTokens, count = Math.Min(BlockTokens, s.Tokens - first), pairAt = (hv * blocks + block) * BlockStride, rates = pairAt + BlockPairs, t1 = lane + Half;
+            int first = block * BlockTokens, count = Math.Min(BlockTokens, s.Tokens - first), pairAt = (hv * blocks + block) * BlockStride, rates = pairAt + BlockTable, t1 = lane + Half;
             int n = first + Math.Min(lane, count - 1), m = first + Math.Min(t1, count - 1);      // a token that there is not: the last one's numbers, and nothing is kept of them
             float p0 = 0f, p1 = 0f, p2 = 0f, p3 = 0f, p4 = 0f, p5 = 0f, p6 = 0f, p7 = 0f, o0 = 0f, o1 = 0f, o2 = 0f, o3 = 0f, o4 = 0f, o5 = 0f, o6 = 0f, o7 = 0f;
             float u0 = 0f, u1 = 0f, u2 = 0f, u3 = 0f, u4 = 0f, u5 = 0f, u6 = 0f, u7 = 0f, y0 = 0f, y1 = 0f, y2 = 0f, y3 = 0f, y4 = 0f, y5 = 0f, y6 = 0f, y7 = 0f;
@@ -240,9 +243,7 @@ public sealed partial class GatedDeltaNetKernel
             {
                 int from = pairAt + j * BlockTokens + tid, to = j * BlockTokens + tid;
                 float k0 = pairs[from + 0 * BlockTokens], k1 = pairs[from + 1 * BlockTokens], k2 = pairs[from + 2 * BlockTokens], k3 = pairs[from + 3 * BlockTokens], k4 = pairs[from + 4 * BlockTokens], k5 = pairs[from + 5 * BlockTokens], k6 = pairs[from + 6 * BlockTokens], k7 = pairs[from + 7 * BlockTokens];
-                float q0 = pairs[from + BlockPairs / 2 + 0 * BlockTokens], q1 = pairs[from + BlockPairs / 2 + 1 * BlockTokens], q2 = pairs[from + BlockPairs / 2 + 2 * BlockTokens], q3 = pairs[from + BlockPairs / 2 + 3 * BlockTokens], q4 = pairs[from + BlockPairs / 2 + 4 * BlockTokens], q5 = pairs[from + BlockPairs / 2 + 5 * BlockTokens], q6 = pairs[from + BlockPairs / 2 + 6 * BlockTokens], q7 = pairs[from + BlockPairs / 2 + 7 * BlockTokens];
                 P[to + 0 * BlockTokens] = k0; P[to + 1 * BlockTokens] = k1; P[to + 2 * BlockTokens] = k2; P[to + 3 * BlockTokens] = k3; P[to + 4 * BlockTokens] = k4; P[to + 5 * BlockTokens] = k5; P[to + 6 * BlockTokens] = k6; P[to + 7 * BlockTokens] = k7;
-                P[to + BlockPairs / 2 + 0 * BlockTokens] = q0; P[to + BlockPairs / 2 + 1 * BlockTokens] = q1; P[to + BlockPairs / 2 + 2 * BlockTokens] = q2; P[to + BlockPairs / 2 + 3 * BlockTokens] = q3; P[to + BlockPairs / 2 + 4 * BlockTokens] = q4; P[to + BlockPairs / 2 + 5 * BlockTokens] = q5; P[to + BlockPairs / 2 + 6 * BlockTokens] = q6; P[to + BlockPairs / 2 + 7 * BlockTokens] = q7;
             }
             left[tid] = lasts;
             int qAt = n / s.Steps * width + kh * quads, kAt = KeyAt(n, s.Steps, width, heads) + kh * quads, qAt1 = m / s.Steps * width + kh * quads, kAt1 = KeyAt(m, s.Steps, width, heads) + kh * quads, c = 0;
@@ -274,13 +275,13 @@ public sealed partial class GatedDeltaNetKernel
                 Group.Barrier();
                 F4 d = D[ownD + 2 * j], e = D[ownD + 2 * j + 1];
                 {
-                    float kk = -P[j * BlockTokens + t1], kq = P[BlockPairs / 2 + j * BlockTokens + t1];
+                    float kk = -P[KeyKey(j, t1)], kq = P[KeyQuery(j, t1)];
                     u0 = float.MultiplyAddEstimate(kk, d.A, u0); y0 = float.MultiplyAddEstimate(kq, d.A, y0); u1 = float.MultiplyAddEstimate(kk, d.B, u1); y1 = float.MultiplyAddEstimate(kq, d.B, y1); u2 = float.MultiplyAddEstimate(kk, d.C, u2); y2 = float.MultiplyAddEstimate(kq, d.C, y2); u3 = float.MultiplyAddEstimate(kk, d.D, u3); y3 = float.MultiplyAddEstimate(kq, d.D, y3);
                     u4 = float.MultiplyAddEstimate(kk, e.A, u4); y4 = float.MultiplyAddEstimate(kq, e.A, y4); u5 = float.MultiplyAddEstimate(kk, e.B, u5); y5 = float.MultiplyAddEstimate(kq, e.B, y5); u6 = float.MultiplyAddEstimate(kk, e.C, u6); y6 = float.MultiplyAddEstimate(kq, e.C, y6); u7 = float.MultiplyAddEstimate(kk, e.D, u7); y7 = float.MultiplyAddEstimate(kq, e.D, y7);
                 }
                 if (lane >= j)
                 {
-                    float kk = -P[j * BlockTokens + lane], kq = P[BlockPairs / 2 + j * BlockTokens + lane];
+                    float kk = -P[KeyKey(j, lane)], kq = P[KeyQuery(j, lane)];
                     p0 = float.MultiplyAddEstimate(kk, d.A, p0); o0 = float.MultiplyAddEstimate(kq, d.A, o0); p1 = float.MultiplyAddEstimate(kk, d.B, p1); o1 = float.MultiplyAddEstimate(kq, d.B, o1); p2 = float.MultiplyAddEstimate(kk, d.C, p2); o2 = float.MultiplyAddEstimate(kq, d.C, o2); p3 = float.MultiplyAddEstimate(kk, d.D, p3); o3 = float.MultiplyAddEstimate(kq, d.D, o3);
                     p4 = float.MultiplyAddEstimate(kk, e.A, p4); o4 = float.MultiplyAddEstimate(kq, e.A, o4); p5 = float.MultiplyAddEstimate(kk, e.B, p5); o5 = float.MultiplyAddEstimate(kq, e.B, o5); p6 = float.MultiplyAddEstimate(kk, e.C, p6); o6 = float.MultiplyAddEstimate(kq, e.C, o6); p7 = float.MultiplyAddEstimate(kk, e.D, p7); o7 = float.MultiplyAddEstimate(kq, e.D, o7);
                 }
@@ -293,7 +294,7 @@ public sealed partial class GatedDeltaNetKernel
                 if (t1 >= j)
                 {
                     F4 d = D[ownD + 2 * j], e = D[ownD + 2 * j + 1];
-                    float kk = -P[j * BlockTokens + t1], kq = P[BlockPairs / 2 + j * BlockTokens + t1];
+                    float kk = -P[KeyKey(j, t1)], kq = P[KeyQuery(j, t1)];
                     u0 = float.MultiplyAddEstimate(kk, d.A, u0); y0 = float.MultiplyAddEstimate(kq, d.A, y0); u1 = float.MultiplyAddEstimate(kk, d.B, u1); y1 = float.MultiplyAddEstimate(kq, d.B, y1); u2 = float.MultiplyAddEstimate(kk, d.C, u2); y2 = float.MultiplyAddEstimate(kq, d.C, y2); u3 = float.MultiplyAddEstimate(kk, d.D, u3); y3 = float.MultiplyAddEstimate(kq, d.D, y3);
                     u4 = float.MultiplyAddEstimate(kk, e.A, u4); y4 = float.MultiplyAddEstimate(kq, e.A, y4); u5 = float.MultiplyAddEstimate(kk, e.B, u5); y5 = float.MultiplyAddEstimate(kq, e.B, y5); u6 = float.MultiplyAddEstimate(kk, e.C, u6); y6 = float.MultiplyAddEstimate(kq, e.C, y6); u7 = float.MultiplyAddEstimate(kk, e.D, u7); y7 = float.MultiplyAddEstimate(kq, e.D, y7);
                 }
