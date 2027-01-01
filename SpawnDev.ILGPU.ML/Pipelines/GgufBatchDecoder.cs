@@ -35,8 +35,8 @@ using IV = ArrayView1D<int, Stride1D.Dense>;
 public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
 {
     /// <summary>
-    /// Bytes this decoder holds on the device: every buffer it owns (weights, biases, the KV store at <see cref="MaxSeq"/>, its scratch, replaced scratch a queued dispatch may
-    /// still read). Not counted: scratch inside the matmul / norm kernel objects and a LoRA adapter set the caller passed in (<see cref="Training.LoraRuntime.DeviceBytes"/>).
+    /// Bytes this decoder holds on the device: every buffer it owns (weights, biases, the KV store at <see cref="MaxSeq"/>, its
+    /// scratch). Not counted: scratch inside the matmul / norm kernel objects and a LoRA adapter set the caller passed in (<see cref="Training.LoraRuntime.DeviceBytes"/>).
     /// </summary>
     public long DeviceBytes
     {
@@ -837,8 +837,20 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
 
     private FV Buf(ref MemoryBuffer1D<float, Stride1D.Dense>? b, long n)
     {
-        if (b == null || b.Length < n) { b = _acc.Allocate1D<float>(Math.Max(n, 64)); _owned.Add(b); _bufGen++; }     // a replaced buffer stays owned (a queued dispatch may read it) and is freed with the decoder
-        return b.View.SubView(0, n);
+        if (b == null || b.Length < n) Replace(ref b, Math.Max(n, 64));
+        return b!.View.SubView(0, n);
+    }
+
+    // The smaller one goes: ILGPU gives its memory back behind the launches that still use it, and steps recorded with it are recorded again (_bufGen). Until 2027-01-01 it stayed until the decoder went: Qwen3 0.6B with 4,096 tokens held 1,400 MB
+    // after a few questions of growing length, 320 of them scratch, and an iPhone had no room for a second model (Worf).
+    private void Replace<T>(ref MemoryBuffer1D<T, Stride1D.Dense>? b, long n) where T : unmanaged
+    {
+        if (b != null)
+        {
+            if (_acc is global::ILGPU.Runtime.Cuda.CudaAccelerator) { _vStream?.Synchronize(); _acc.Synchronize(); }      // recorded steps keep addresses that ILGPU does not see: those under way end first
+            _owned.Remove(b); b.Dispose(); b = null;
+        }
+        b = Own(_acc.Allocate1D<T>(n)); _bufGen++;
     }
 
     // sum = a + b (the residual stream), normed = rmsnorm(sum) * w; one fused pass, or (WebGL: no shared memory) an add then the two-pass norm
@@ -848,9 +860,9 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         if (_mm.Int8ActFor(rows, C))
         {
             // opt-in int8 activations: the norm also writes hn as q8_1 for the Q4_K GEMVs that read it (no quantize launch of their own)
-            // (prefill rows too: the int8 tensor-core GEMM reads them); a grown buffer's predecessor stays owned (a queued launch may read it)
+            // (prefill rows too: the int8 tensor-core GEMM reads them); a grown buffer takes the place of the one before
             long n8 = (long)rows * C;
-            if (_hnQs == null || _hnQs.Length < n8) { _hnQs = _acc.Allocate1D<byte>(Math.Max(n8, 256)); _owned.Add(_hnQs); _hnDs = _acc.Allocate1D<float>(Math.Max(n8 / 16, 16)); _owned.Add(_hnDs); _bufGen++; }
+            if (_hnQs == null || _hnQs.Length < n8) { Replace(ref _hnQs, Math.Max(n8, 256)); Replace(ref _hnDs, Math.Max(n8 / 16, 16)); }
             if (_norm.AddRMSNormFusedQ8(a, b, sum, normed, w, _hnQs.View, _hnDs!.View, rows, C, _eps)) { _hnQ8 = new FusedDequantMatMul.Q8Act(_hnQs.View, _hnDs.View); return; }
         }
         if (_norm.AddRMSNormFused(a, b, sum, normed, w, rows, C, _eps, 1)) return;
@@ -1189,9 +1201,9 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
         Prof("embed");
         var hid2 = Buf(ref _hid2, (long)R * C);
         int Q = QDim, rope = _normRope ? 2 : 0;                               // rotary style, passed in bit 1 of the rotary kernels' mode
-        var hn = Buf(ref _hn, (long)R * C); var q = Buf(ref _q, (long)R * Q); var k = Buf(ref _k, (long)R * kvC); var v = Buf(ref _v, (long)R * kvC);
+        var hn = Buf(ref _hn, (long)R * C); var q = Buf(ref _q, (long)R * Q);
         var att = Buf(ref _att, (long)R * Q); var proj = Buf(ref _proj, (long)R * C);
-        var gate = Buf(ref _gate, (long)R * FfnDim); var up = Buf(ref _up, (long)R * FfnDim);
+        var gate = Buf(ref _gate, (long)R * FfnDim);        // (k, v, up and gate | up: only where a layer writes them. Joined matrices need none of them for a prompt, and they were 42 % of its scratch)
         int nk = p + (decode ? 1 : R);
         int mode = decode ? 1 : 0;
         // the residual stream alternates between hid and hid2; every residual add is fused with the norm after it (a layer's FFN add with the next layer's
@@ -1207,7 +1219,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 // one GEMV for q|k(|v), then bias + rotary + the cache store in one kernel (q to its buffer, k and v to the caches)
                 bool all = _qkvAll[l];
                 int n = all ? Q + 2 * kvC : Q + kvC;
-                var qkv = Buf(ref _qkv, (long)R * (Q + 2 * kvC));
+                var qkv = Buf(ref _qkv, (long)R * (Q + 2 * kvC)); var v = all ? default : Buf(ref _v, (long)R * kvC);
                 // CUDA: v's GEMV (its own block type, so not in qkv) on a second stream beside the q|k GEMV and the head norms - two small latency-bound
                 // GEMVs on the same input; captured as parallel branches of the step's graph (SpawnDev.ILGPU CudaStream.WaitFor: fork here, join before
                 // QkvPost reads v). Off when LoRA applies (its deltas are not stream-aware) or kernels are profiled (Prof syncs).
@@ -1251,6 +1263,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
             }
             else
             {
+                var k = Buf(ref _k, (long)R * kvC); var v = Buf(ref _v, (long)R * kvC);
                 Gemm(hn, b + "attn_q.weight", q, R, C, Q, _hnQ8); Lora?.Apply(l, "attn_q", hn, q, R, 0, Q); _bias!((int)((long)R * Q), q, _vecs[b + "attn_q.bias"].View, Q); Prof("q");
                 Gemm(hn, b + "attn_k.weight", k, R, C, kvC, _hnQ8); Lora?.Apply(l, "attn_k", hn, k, R, 0, kvC); _bias!((int)((long)R * kvC), k, _vecs[b + "attn_k.bias"].View, kvC); Prof("k");
                 Gemm(hn, b + "attn_v.weight", v, R, C, kvC, _hnQ8); Lora?.Apply(l, "attn_v", hn, v, R, 0, kvC); _bias!((int)((long)R * kvC), v, _vecs[b + "attn_v.bias"].View, kvC); Prof("v");
@@ -1351,7 +1364,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
             FusedDequantMatMul.Q8Act? ffQ8 = null;
             if (_mats.ContainsKey(b + "ffn_gate_up"))
             {
-                var gu = Buf(ref _gateUp, (long)R * 2 * FfnDim);
+                if (!decode) Buf(ref _gateUp, (long)Math.Min(R, MaxBatch) * 2 * FfnDim);      // for the steps behind this prompt: a buffer that grows while a step is recorded ends the recording
                 var (wgu, tgu) = _mats[b + "ffn_gate_up"];
                 // opt-in int8 activations, prefill rows: gate | up with SwiGLU in the int8 GEMM's epilogue (gate | up never reaches memory); down quantizes its input
                 if (Lora == null && R > FusedDequantMatMul.RowsMax && _mm.ForwardGateUpSwiGLUInt8(hn, wgu.View, tgu, gate, R, C, FfnDim, _hnQ8))
@@ -1362,13 +1375,14 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
                 // the same for the prompt kernels that lose nothing of the activations; a training run keeps gate and up
                 long half = GGMLTypes.TypeSize(tgu, C) * FfnDim;
                 if (Lora == null && R > RowsGemvMax && _mm.ForwardGated(hn, wgu.View.SubView(0, half), wgu.View.SubView(half, half), tgu, gate, R, C, FfnDim, GateKind.Silu)) { Prof("gate-up+swiglu"); goto FfnDown; }
+                var gu = Buf(ref _gateUp, (long)R * 2 * FfnDim);
                 Gemm(hn, b + "ffn_gate_up", gu, R, C, 2 * FfnDim, _hnQ8); Prof("gate-up");
                 Lora?.ApplyAdjacent(l, LoraGateUp, _loraGateUpOff ??= new[] { 0, FfnDim }, hn, gu, R, 2 * FfnDim);
                 if (_mm.Int8ActFor(R, FfnDim) && FfnDim % 32 == 0)
                 {
                     // opt-in int8 activations: the SwiGLU also writes its output as q8_1 for the down projection (a thread a value, warps aligned with blocks)
                     long nf = (long)R * FfnDim;
-                    if (_ffQs == null || _ffQs.Length < nf) { _ffQs = _acc.Allocate1D<byte>(Math.Max(nf, 256)); _owned.Add(_ffQs); _ffDs = _acc.Allocate1D<float>(Math.Max(nf / 16, 16)); _owned.Add(_ffDs); _bufGen++; }
+                    if (_ffQs == null || _ffQs.Length < nf) { Replace(ref _ffQs, Math.Max(nf, 256)); Replace(ref _ffDs, Math.Max(nf / 16, 16)); }
                     _swigluJoinedQ8 ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, ArrayView1D<byte, Stride1D.Dense>, FV, int>(SwigluJoinedQ8Impl);
                     _swigluJoinedQ8((int)nf, gu, gate, _ffQs.View, _ffDs!.View, FfnDim); Prof("swiglu");
                     ffQ8 = new FusedDequantMatMul.Q8Act(_ffQs.View, _ffDs.View);
@@ -1377,6 +1391,7 @@ public sealed class GgufBatchDecoder : IDisposable, IDeviceSized
             }
             else
             {
+                var up = Buf(ref _up, (long)R * FfnDim);
                 Gemm(hn, b + "ffn_gate.weight", gate, R, C, FfnDim, _hnQ8); Lora?.Apply(l, "ffn_gate", hn, gate, R, 0, FfnDim); Prof("gate");
                 Gemm(hn, b + "ffn_up.weight", up, R, C, FfnDim, _hnQ8); Lora?.Apply(l, "ffn_up", hn, up, R, 0, FfnDim); Prof("up");
                 _swiglu!((int)((long)R * FfnDim), gate, up); Prof("swiglu");
