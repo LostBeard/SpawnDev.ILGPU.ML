@@ -1103,6 +1103,17 @@ GGUFSPEED, off -> on, tokens/s (median of 12 rounds, two turns each): 24 tokens 
 
 Products of keys and queries take eight keys at a time (a9c05b39: 106 -> 73 us a launch), and two tokens a thread pay for 32 heads too where a core gets many groups (31f84a91): the scan over 1,024 tokens 1.18 -> 0.82 ms with 32 heads. Prompt attention with 8 or 12 warps a group in place of 4: heads of 128 1,335 and 1,136 us against 1,036, heads of 256 918 against 674 (8 warps). Not kept.
 
+### 2027-01-01, afternoon: short prompts of the session engine (c27727ac)
+
+What held E2B back (96 / 87 / 99 % at 16 / 40 / 100 tokens) was the processor, not the card: each launch costs it 3.5 us with a busy card and 6 us with an idle one (`tools/llm-bench/launch_cost.cs`; the number of arguments and the binding change nothing), and every wait for the card adds an idle stretch.
+
+- **No waits inside a run on CUDA:** up to 20 a run before, 0 now, the same bits in 120 runs (`Session_OnCuda_QueuesAheadWithTheSameBits`). The decode steps never skipped the last wait either: the switch reached only `RunAsync`. Now in `BeforeRun`. `ML_CUDA_DRAINS=1`: as before.
+- **Q4_0 in MmaFew,** us a launch for 16 / 24 / 32 / 48 / 64 rows, before -> now: 1536 -> 2 x 12288 gated 138, 138, 139, 179, 188 -> 61, 60, 62, 104, 83; 12288 -> 1536 85, 85, 85, 116, 118 -> 42, 40, 62, 86, 81. Its own rule in `FewServes`: from 2 million weights, above 32 rows from 1.5.
+- **GeGLU reads its part of the per-layer table:** 35 launches fewer for a prompt of E2B, on every backend.
+- **q, k and v round their shared input once:** about 2 % for Gemma 3 at 256 tokens, no measurable effect for E2B and E4B. `GGUF_ROUND_SHARED=0`.
+- **Result, E2B against the bar, 15:28:** reading 16 / 40 / 100 tokens 110 / 120 / 109 %, writing behind 40 and 100 106 %.
+- **Quality, KL against fp32 over eight texts** (geometric mean, all products rounded as ggml does / ours): E2B 16 tokens 9.5E-3 / 2.4E-3, 48: 1.0E-2 / 2.9E-3, 98: 1.2E-2 / 4.0E-6, ours closer in 22 of 24; Qwen3.5 0.8B closer in 24 of 24. Qwen3.5 with pictures, rms over four prompts: ours 0.125, llama.cpp 0.144; the prompt "note" alone 0.181 / 0.142, which is why the test takes the four together.
+
 ### 2027-01-01: 33 to 64 rows too (941c2c63)
 
 The warps of a group fill and read one ring together and share the rows: three warps of 16 rows, or two of 32. us a product, before -> now, 48 / 64 rows: gate and up 3072 -> 2 x 8192 113 -> 96 / 125 -> 101; 4096 -> 2 x 14336 218 -> 206 / 236 -> 231; down 8192 -> 3072 68 -> 60 / 76 -> 69; 3072 -> 3072 38 -> 27 / 44 -> 30. Q4_K only: Q6_K, unpacked by every warp, 11 to 25 % slower in five forms; Q4_K with K = 14336 and 48 rows slower too (126 -> 146).

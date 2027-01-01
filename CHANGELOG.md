@@ -44,6 +44,11 @@ Notable changes per release. Pre-stable; API will change between preview drops.
 - **Batch engine: no step behind the last token of an answer that nothing but its length can end** (`IgnoreEos` and no stop tokens). Such an answer is complete one step sooner.
 - **Written tokens, batch engine on CUDA cards with a large cache (RTX 40 series on):** while a small launch runs, a second stream reads 2 MB of the matrix that comes next into the card's L2 cache. RTX 4070, tokens a second behind 256: SmolLM2 1.7B 321 -> 334, Mistral 7B 93.5 -> 95.3,
   Llama 3.2 3B 184.6 -> 187.4, Qwen3 4B 145.8 -> 146.9; the same answers. `GgufBatchDecoder.FetchAhead` (env `GGUF_FETCH_AHEAD=0`) switches it off.
+- **Short prompts on NVIDIA cards (CUDA, tensor cores of sm_80 and later) are read faster than by llama.cpp b13729** (RTX 4070, measured by turns): products of 9 to 64 rows over Q4_K and Q4_0, and of 9 to 32 over Q6_K, read every weight once, through a ring in shared memory, as llama.cpp's `mmq-few.cu` does
+  (`MmaFew`). Of 30 measurements with prompts of 16 to 100 tokens (Llama 3.2 3B, Mistral 7B, Qwen3 4B, Ministral 3 3B, SmolLM2 1.7B, Qwen2.5 1.5B) 29 are at 100 to 124 % of its speed, one at 99. Gate and up of Gemma 4 E2B (Q4_0, 1536 -> 2 x 12288, 16 rows): 138 -> 61 us. `GGUF_FEW=0` switches the kernels off.
+- **Gemma and Qwen3.5 on CUDA no longer wait for the card inside a prompt or a step,** only where the chosen token is read: the one stream keeps the order. With the kernels above Gemma 4 E2B reads 16 / 40 / 100 tokens at 110 / 120 / 109 % of llama.cpp's speed (before: 96 / 87 / 99 %). `ML_CUDA_DRAINS=1` brings the waits back.
+- **Gemma 4 E2B and E4B: a launch fewer for each block of a prompt, on every backend:** the per-layer gate reads its part of the table itself (GeGLU with `start` and `width`, made by `StepFusion`).
+- **The row of a written token is rounded once (CUDA):** the launch that writes it rounds it for the product behind it, in both engines. Qwen3.5 9B on an RTX 4070 80.3 -> 81.1 tokens a second, Gemma 3 4B 151.8 -> 152.6 from the gates alone.
 - **Dory 2.0's delta net:** a layer takes 1.42 ms instead of 2.07 for 1,024 tokens (RTX 4070, the layer alone).
 
 **Changed**
