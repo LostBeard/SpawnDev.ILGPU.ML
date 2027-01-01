@@ -1,7 +1,6 @@
 using System.Runtime.CompilerServices;
 using ILGPU;
 using ILGPU.Runtime;
-using F4 = SpawnDev.ILGPU.ML.Kernels.Vec4LoadMatMul.F4;
 using IRoundRow = SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.IRoundRow;
 using V = ILGPU.Runtime.ArrayView1D<float, ILGPU.Stride1D.Dense>;
 

@@ -3,11 +3,10 @@ using ILGPU.Runtime;
 using ILGPU.Runtime.Cuda;
 using SpawnDev.ILGPU.ML.GGUF;
 using IV = ILGPU.Runtime.ArrayView1D<int, ILGPU.Stride1D.Dense>;
-using F4 = SpawnDev.ILGPU.ML.Kernels.Vec4LoadMatMul.F4;
 
 namespace SpawnDev.ILGPU.ML.Kernels;
 
-// Sixteen weights at a time as eight pairs of 16-bit floats, what the tensor cores take, for the experts of a prompt (MmaKQuantGemm.PartsExperts). Four calls of Quad read the scale and the signs four times and take every weight through a
+// Sixteen weights at a time as eight pairs of 16-bit floats, what the tensor cores take, for the experts of a prompt (MmaKQuantParts.PartsExperts). Four calls of Quad read the scale and the signs four times and take every weight through a
 // 32-bit float. Here they are read once, and for IQ3_XXS and IQ3_S a pair of weights is multiplied by one instruction (mul.rn.f16x2: sm_53+, one rounding, subnormals kept), with the bits of the 32-bit way: there code * scale * d is exact in
 // 24 bits and rounded once to 16; here code * scale has at most 11 bits (62 * 31, 15 * 31 < 2048) and is exact in 16-bit floats, so the product with d is the only rounding.
 // MEASURED 2026-12-30 (RTX 4070, tools/llm-bench/expert_parts_bench.cs, 145 experts of 14 rows, us a launch, 2048 -> 512 / 512 -> 2048): IQ3_XXS 653 / 628 -> 511 / 484, IQ3_S 668 / 633 -> 531 / 533, IQ4_XS 642 / 562 -> 605 / 527.
@@ -111,9 +110,9 @@ public partial class FusedDequantMatMul
     private static Action<ArrayView<F4>, IV, IV, ArrayView1D<float, Stride1D.Dense>, ArrayView<int>, int, int, int, int>? HalvesOf(GGMLType type, bool turing) => type switch
     {
         _ when !ExpertHalves => null,
-        GGMLType.IQ3_XXS => turing ? MmaKQuantGemm.PartsSm75Experts<Iq3Xxs, Iq3XxsHalves> : MmaKQuantGemm.PartsExperts<Iq3Xxs, Iq3XxsHalves>,
-        GGMLType.IQ3_S => turing ? MmaKQuantGemm.PartsSm75Experts<Iq3S, Iq3SHalves> : MmaKQuantGemm.PartsExperts<Iq3S, Iq3SHalves>,
-        GGMLType.IQ4_XS => turing ? MmaKQuantGemm.PartsSm75Experts<Iq4Xs, Iq4XsHalves> : MmaKQuantGemm.PartsExperts<Iq4Xs, Iq4XsHalves>,
+        GGMLType.IQ3_XXS => turing ? MmaKQuantParts.PartsSm75Experts<Iq3Xxs, Iq3XxsHalves> : MmaKQuantParts.PartsExperts<Iq3Xxs, Iq3XxsHalves>,
+        GGMLType.IQ3_S => turing ? MmaKQuantParts.PartsSm75Experts<Iq3S, Iq3SHalves> : MmaKQuantParts.PartsExperts<Iq3S, Iq3SHalves>,
+        GGMLType.IQ4_XS => turing ? MmaKQuantParts.PartsSm75Experts<Iq4Xs, Iq4XsHalves> : MmaKQuantParts.PartsExperts<Iq4Xs, Iq4XsHalves>,
         _ => null,
     };
 }

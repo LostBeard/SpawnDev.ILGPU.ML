@@ -18,7 +18,7 @@ internal sealed partial class DenseRows(Accelerator accelerator)
     /// <summary>64 on CUDA: 2560 -> 256 keeps 4,096 threads busy then. MEASURED (RTX 2060, E4B's recorded step, 42 of them): 8 threads 35.2 us each, 16 19.6, 32 12.2, 64 9.2, 128 10.2. 64 on WebGPU too, MEASURED in Chrome (RTX 4070, Data, 2026-12-30) with 32 / 64 / 128: 15.6 / 10.2 / 12.0 us. Elsewhere 32 (more NOT MEASURED).</summary>
     internal static int MostOf(AcceleratorType type) => MostParts ?? (type is AcceleratorType.Cuda or AcceleratorType.WebGPU ? 64 : 32);
     private int Parts(int K, int N) => PartsOf(K, N, MostOf(accelerator.AcceleratorType));
-    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>? _kernel;
+    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView<F4>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>? _kernel;
 
     /// <summary>How many threads share the K rows for the same outputs: a power of two, so that about <see cref="Wanted"/> threads run and each has 8 rows or more.</summary>
     internal static int PartsOf(int K, int N, int most) { int parts = 1; while (parts < most && (long)N / 4 * parts < Wanted && K / (2 * parts) >= 8) parts *= 2; return parts; }
@@ -35,11 +35,11 @@ internal sealed partial class DenseRows(Accelerator accelerator)
             return true;
         }
         if (N % 4 != 0 || (((IContiguousArrayView)w.BaseView).IndexInBytes & 15) != 0) return false;
-        _kernel ??= accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(Kernel<Vec4LoadMatMul.F4, Quads32>);
-        int parts = Parts(K, N), quads = Threads / parts; var w4 = w.SubView(0, (long)K * N).BaseView.Cast<Vec4LoadMatMul.F4>();
+        _kernel ??= accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView<F4>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>(Kernel<F4, Quads32>);
+        int parts = Parts(K, N), quads = Threads / parts; var w4 = w.SubView(0, (long)K * N).BaseView.Cast<F4>();
         if (M is > 1 and <= Most)
         {
-            _several ??= accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>(SeveralKernel<Vec4LoadMatMul.F4, Quads32>);
+            _several ??= accelerator.LoadStreamKernel<ArrayView1D<float, Stride1D.Dense>, ArrayView<F4>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>(SeveralKernel<F4, Quads32>);
             _several(new KernelConfig((N / 4 + quads - 1) / quads, Threads), x.SubView(0, (long)M * K), w4, output.SubView(0, (long)M * N), M, K, N / 4, parts, quads); return true;
         }
         for (int m = 0; m < M; m++) _kernel(new KernelConfig((N / 4 + quads - 1) / quads, Threads), x.SubView((long)m * K, K), w4, output.SubView((long)m * N, N), K, N / 4, parts, quads);
@@ -89,32 +89,32 @@ internal sealed partial class DenseRows(Accelerator accelerator)
     internal const int MostRows16 = 15;
 
     // four neighbouring values of a row of the matrix, in one load
-    private interface IQuads<TW> where TW : unmanaged { Vec4LoadMatMul.F4 At(ArrayView<TW> w, int i); }
-    private struct Quads32 : IQuads<Vec4LoadMatMul.F4> { public Vec4LoadMatMul.F4 At(ArrayView<Vec4LoadMatMul.F4> w, int i) => w.AsAligned16()[i]; }
+    private interface IQuads<TW> where TW : unmanaged { F4 At(ArrayView<TW> w, int i); }
+    private struct Quads32 : IQuads<F4> { public F4 At(ArrayView<F4> w, int i) => w.AsAligned16()[i]; }
     private struct Quads16 : IQuads<ulong>
     {
-        public Vec4LoadMatMul.F4 At(ArrayView<ulong> w, int i)
+        public F4 At(ArrayView<ulong> w, int i)
         {
             ulong u = w[i]; int low = (int)(uint)u, high = (int)(uint)(u >> 32);
-            return new Vec4LoadMatMul.F4 { A = InterleavedRows.Scale(low & 0xffff), B = InterleavedRows.Scale((low >> 16) & 0xffff), C = InterleavedRows.Scale(high & 0xffff), D = InterleavedRows.Scale((high >> 16) & 0xffff) };
+            return new F4 { A = InterleavedRows.Scale(low & 0xffff), B = InterleavedRows.Scale((low >> 16) & 0xffff), C = InterleavedRows.Scale(high & 0xffff), D = InterleavedRows.Scale((high >> 16) & 0xffff) };
         }
     }
 
-    /// <summary>Eight bytes for WGSL, which has no integers of 64 bits. The values by <see cref="FusedDequantMatMul.HalfBits"/>: <see cref="InterleavedRows.Scale"/> goes through subnormal fp32 numbers, which are zero there.</summary>
+    /// <summary>Eight bytes for WGSL, which has no integers of 64 bits. The values by <see cref="KernelBits.HalfBits"/>: <see cref="InterleavedRows.Scale"/> goes through subnormal fp32 numbers, which are zero there.</summary>
     internal struct Words2 { public int Low, High; }
     private struct Quads16Words : IQuads<Words2>
     {
-        public Vec4LoadMatMul.F4 At(ArrayView<Words2> w, int i)
+        public F4 At(ArrayView<Words2> w, int i)
         {
             var u = w[i];
-            return new Vec4LoadMatMul.F4 { A = FusedDequantMatMul.HalfBits(u.Low & 0xffff), B = FusedDequantMatMul.HalfBits((u.Low >> 16) & 0xffff), C = FusedDequantMatMul.HalfBits(u.High & 0xffff), D = FusedDequantMatMul.HalfBits((u.High >> 16) & 0xffff) };
+            return new F4 { A = KernelBits.HalfBits(u.Low & 0xffff), B = KernelBits.HalfBits((u.Low >> 16) & 0xffff), C = KernelBits.HalfBits(u.High & 0xffff), D = KernelBits.HalfBits((u.High >> 16) & 0xffff) };
         }
     }
 
     // bf16: the upper half of an fp32 number
-    private static Vec4LoadMatMul.F4 Brain(int low, int high) => new() { A = Interop.IntAsFloat((uint)low << 16), B = Interop.IntAsFloat((uint)low & 0xffff0000u), C = Interop.IntAsFloat((uint)high << 16), D = Interop.IntAsFloat((uint)high & 0xffff0000u) };
-    private struct QuadsBrain : IQuads<ulong> { public Vec4LoadMatMul.F4 At(ArrayView<ulong> w, int i) { ulong u = w[i]; return Brain((int)(uint)u, (int)(uint)(u >> 32)); } }
-    private struct QuadsBrainWords : IQuads<Words2> { public Vec4LoadMatMul.F4 At(ArrayView<Words2> w, int i) { var u = w[i]; return Brain(u.Low, u.High); } }
+    private static F4 Brain(int low, int high) => new() { A = Interop.IntAsFloat((uint)low << 16), B = Interop.IntAsFloat((uint)low & 0xffff0000u), C = Interop.IntAsFloat((uint)high << 16), D = Interop.IntAsFloat((uint)high & 0xffff0000u) };
+    private struct QuadsBrain : IQuads<ulong> { public F4 At(ArrayView<ulong> w, int i) { ulong u = w[i]; return Brain((int)(uint)u, (int)(uint)(u >> 32)); } }
+    private struct QuadsBrainWords : IQuads<Words2> { public F4 At(ArrayView<Words2> w, int i) { var u = w[i]; return Brain(u.Low, u.High); } }
 
     // at most this many outputs: a group for each. Qwen4 has a gate of 2,048 values for ONE output in each of its 40 blocks (87 us each on one thread, Lore, 2026-12-29)
     private const int Few = 8;
@@ -134,11 +134,11 @@ internal sealed partial class DenseRows(Accelerator accelerator)
     }
 
     private const int Most = 8;
-    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView<Vec4LoadMatMul.F4>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>? _several;
+    private Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView<F4>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int, int>? _several;
     // four outputs of eight rows: Kernel's sums, in its order
-    private struct Sums { public Vec4LoadMatMul.F4 R0, R1, R2, R3, R4, R5, R6, R7; }
-    private static void Add(ref Vec4LoadMatMul.F4 s, float v, Vec4LoadMatMul.F4 u) { s.A += v * u.A; s.B += v * u.B; s.C += v * u.C; s.D += v * u.D; }
-    private static void AddRow(ref Sums s, ArrayView1D<float, Stride1D.Dense> x, int M, int K, int k, Vec4LoadMatMul.F4 u)
+    private struct Sums { public F4 R0, R1, R2, R3, R4, R5, R6, R7; }
+    private static void Add(ref F4 s, float v, F4 u) { s.A += v * u.A; s.B += v * u.B; s.C += v * u.C; s.D += v * u.D; }
+    private static void AddRow(ref Sums s, ArrayView1D<float, Stride1D.Dense> x, int M, int K, int k, F4 u)
     {
         // rows that are not there repeat the first one, and nobody reads their sums
         Add(ref s.R0, x[k], u); Add(ref s.R1, x[K + k], u); Add(ref s.R2, x[(M > 2 ? 2 * K : 0) + k], u); Add(ref s.R3, x[(M > 3 ? 3 * K : 0) + k], u);
@@ -173,7 +173,7 @@ internal sealed partial class DenseRows(Accelerator accelerator)
     }
 
     // a thread's share of four outputs: the rows part, part + parts, ...
-    private static Vec4LoadMatMul.F4 SumOf<TW, TRead>(ArrayView1D<float, Stride1D.Dense> x, ArrayView<TW> w, int K, int N4, int part, int parts, int q) where TW : unmanaged where TRead : unmanaged, IQuads<TW>
+    private static F4 SumOf<TW, TRead>(ArrayView1D<float, Stride1D.Dense> x, ArrayView<TW> w, int K, int N4, int part, int parts, int q) where TW : unmanaged where TRead : unmanaged, IQuads<TW>
     {
         float a = 0f, b = 0f, c = 0f, d = 0f;
         // Four rows asked for at once, then added in their order: the same bits as one by one, with a quarter of the waits. 2560 -> 256 keeps 2,048 threads busy, and 80 waits one after another were its 29 us on an RTX 4070 (calculated; NOT MEASURED yet)
@@ -192,14 +192,14 @@ internal sealed partial class DenseRows(Accelerator accelerator)
             float v = x[k]; var u = default(TRead).At(w, k * N4 + q);
             a += v * u.A; b += v * u.B; c += v * u.C; d += v * u.D;
         }
-        return new Vec4LoadMatMul.F4 { A = a, B = b, C = c, D = d };
+        return new F4 { A = a, B = b, C = c, D = d };
     }
 
     private static void Kernel<TW, TRead>(ArrayView1D<float, Stride1D.Dense> x, ArrayView<TW> w, ArrayView1D<float, Stride1D.Dense> output, int K, int N4, int parts, int quads) where TW : unmanaged where TRead : unmanaged, IQuads<TW>
     {
         var sums = SharedMemory.Allocate<float>(Threads * 4);
         int tid = Group.IdxX, part = tid / quads, q = Grid.IdxX * quads + tid - part * quads;       // threads side by side read neighbouring outputs of the same row
-        var s = new Vec4LoadMatMul.F4();
+        var s = new F4();
         if (q < N4) s = SumOf<TW, TRead>(x, w, K, N4, part, parts, q);
         sums[4 * tid] = s.A; sums[4 * tid + 1] = s.B; sums[4 * tid + 2] = s.C; sums[4 * tid + 3] = s.D;
         Group.Barrier();

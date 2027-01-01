@@ -21,7 +21,7 @@ internal sealed partial class DenseRows
         if (accelerator.AcceleratorType != AcceleratorType.Cuda || Enabled == false || accelerator.MaxGroupSize.X < Threads || N <= Few || N % 4 != 0 || (long)K * N > int.MaxValue) return false;
         switch (w.DType)
         {
-            case TensorDataType.Float32 when (((IContiguousArrayView)w.Data.BaseView).IndexInBytes & 15) == 0: Gate(x, w.Data.SubView(0, (long)K * N).BaseView.Cast<Vec4LoadMatMul.F4>(), up, output, K, N, tanh, _gate32); return true;
+            case TensorDataType.Float32 when (((IContiguousArrayView)w.Data.BaseView).IndexInBytes & 15) == 0: Gate(x, w.Data.SubView(0, (long)K * N).BaseView.Cast<F4>(), up, output, K, N, tanh, _gate32); return true;
             case TensorDataType.Float16 when Takes16(w.HalfData, K, N): Gate(x, w.HalfData.SubView(0, (long)K * N).BaseView.Cast<ulong>(), up, output, K, N, tanh, _gate16); return true;
             case TensorDataType.BFloat16 when Takes16(w.AsView<BFloat16>(), K, N): Gate(x, w.AsView<BFloat16>().SubView(0, (long)K * N).BaseView.Cast<ulong>(), up, output, K, N, tanh, _gateBrain); return true;
             default: return false;
@@ -29,7 +29,7 @@ internal sealed partial class DenseRows
     }
 
     private sealed class Gated<TW, TRead> where TW : unmanaged where TRead : unmanaged, IQuads<TW> { public Action<KernelConfig, ArrayView1D<float, Stride1D.Dense>, ArrayView<TW>, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>, int, int, int, int>? Tanh, Erf; }
-    private readonly Gated<Vec4LoadMatMul.F4, Quads32> _gate32 = new(); private readonly Gated<ulong, Quads16> _gate16 = new(); private readonly Gated<ulong, QuadsBrain> _gateBrain = new();
+    private readonly Gated<F4, Quads32> _gate32 = new(); private readonly Gated<ulong, Quads16> _gate16 = new(); private readonly Gated<ulong, QuadsBrain> _gateBrain = new();
 
     private void Gate<TW, TRead>(ArrayView1D<float, Stride1D.Dense> x, ArrayView<TW> w4, ArrayView1D<float, Stride1D.Dense> up, ArrayView1D<float, Stride1D.Dense> output, int K, int N, bool tanh, Gated<TW, TRead> kernels) where TW : unmanaged where TRead : unmanaged, IQuads<TW>
     {
@@ -42,7 +42,7 @@ internal sealed partial class DenseRows
     private static void GatedKernel<TW, TRead, TGate>(ArrayView1D<float, Stride1D.Dense> x, ArrayView<TW> w, ArrayView1D<float, Stride1D.Dense> up, ArrayView1D<float, Stride1D.Dense> output, int K, int N4, int parts, int quads) where TW : unmanaged where TRead : unmanaged, IQuads<TW> where TGate : unmanaged, IGate
     {
         var sums = SharedMemory.Allocate<float>(Threads * 4);
-        int tid = Group.IdxX, part = tid / quads, q = Grid.IdxX * quads + tid - part * quads; var s = new Vec4LoadMatMul.F4();
+        int tid = Group.IdxX, part = tid / quads, q = Grid.IdxX * quads + tid - part * quads; var s = new F4();
         if (q < N4) s = SumOf<TW, TRead>(x, w, K, N4, part, parts, q);
         sums[4 * tid] = s.A; sums[4 * tid + 1] = s.B; sums[4 * tid + 2] = s.C; sums[4 * tid + 3] = s.D;
         Group.Barrier();

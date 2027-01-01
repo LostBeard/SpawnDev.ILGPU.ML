@@ -184,7 +184,7 @@ public class FusedDequantGather : IDisposable
         int bytesPerRow = rowLength / 32 * 18;
         int bOff = row * bytesPerRow + (col / 32) * 18;
         int i = col % 32;
-        float d = FusedDequantMatMul.HalfToFloat(
+        float d = KernelBits.HalfToFloat(
             FusedDequantMatMul.ReadByte(w, bOff) | (FusedDequantMatMul.ReadByte(w, bOff + 1) << 8));
         // ggml split order: element i<16 = low nibble of byte i; i>=16 = high nibble of byte i-16.
         int packed = FusedDequantMatMul.ReadByte(w, bOff + 2 + (i < 16 ? i : i - 16));
@@ -210,9 +210,9 @@ public class FusedDequantGather : IDisposable
         int bytesPerRow = rowLength / 32 * 20;
         int bOff = row * bytesPerRow + (col / 32) * 20;
         int i = col % 32;
-        float d = FusedDequantMatMul.HalfToFloat(
+        float d = KernelBits.HalfToFloat(
             FusedDequantMatMul.ReadByte(w, bOff) | (FusedDequantMatMul.ReadByte(w, bOff + 1) << 8));
-        float m = FusedDequantMatMul.HalfToFloat(
+        float m = KernelBits.HalfToFloat(
             FusedDequantMatMul.ReadByte(w, bOff + 2) | (FusedDequantMatMul.ReadByte(w, bOff + 3) << 8));
         int packed = FusedDequantMatMul.ReadByte(w, bOff + 4 + (i < 16 ? i : i - 16));
         int nibble = i < 16 ? (packed & 0xF) : (packed >> 4);
@@ -238,7 +238,7 @@ public class FusedDequantGather : IDisposable
         int bytesPerRow = rowLength / 32 * 22;
         int bOff = row * bytesPerRow + (col / 32) * 22;
         int i = col % 32;
-        float d = FusedDequantMatMul.HalfToFloat(
+        float d = KernelBits.HalfToFloat(
             FusedDequantMatMul.ReadByte(w, bOff) | (FusedDequantMatMul.ReadByte(w, bOff + 1) << 8));
         int qh = FusedDequantMatMul.ReadByte(w, bOff + 2) | (FusedDequantMatMul.ReadByte(w, bOff + 3) << 8)
                | (FusedDequantMatMul.ReadByte(w, bOff + 4) << 16) | (FusedDequantMatMul.ReadByte(w, bOff + 5) << 24);
@@ -347,7 +347,7 @@ public class FusedDequantGather : IDisposable
         int row = (int)indices[gatherIdx];
         if (row < 0) row += rows;
         if (row < 0 || row >= rows) { output[idx] = 0f; return; }
-        output[idx] = FusedDequantMatMul.HalfToFloat(Raw16(w, row * rowLength + col));
+        output[idx] = KernelBits.HalfToFloat(Raw16(w, row * rowLength + col));
     }
 
     private static void GatherBF16Impl(Index1D idx,
@@ -383,7 +383,7 @@ public class FusedDequantGather : IDisposable
         int bytesPerRow = rowLength / 32 * 34;
         int bOff = row * bytesPerRow + (col / 32) * 34;
         int i = col % 32;
-        float d = FusedDequantMatMul.HalfToFloat(
+        float d = KernelBits.HalfToFloat(
             FusedDequantMatMul.ReadByte(w, bOff) | (FusedDequantMatMul.ReadByte(w, bOff + 1) << 8));
         int q = FusedDequantMatMul.SignExtend8(FusedDequantMatMul.ReadByte(w, bOff + 2 + i));
         output[idx] = q * d;
@@ -451,7 +451,7 @@ public class FusedDequantGather : IDisposable
         int quarter = wPos / 32;
         int l = wPos % 32;
 
-        float d = FusedDequantMatMul.HalfToFloat(
+        float d = KernelBits.HalfToFloat(
             FusedDequantMatMul.ReadByte(w, sbOff + 208) | (FusedDequantMatMul.ReadByte(w, sbOff + 209) << 8));
         int qlByte = FusedDequantMatMul.ReadByte(w, sbOff + 64 * half + (quarter % 2) * 32 + l);
         int lo4 = quarter < 2 ? (qlByte & 0xF) : (qlByte >> 4);

@@ -1,7 +1,6 @@
 using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.ILGPU.ML.GGUF;
-using F4 = SpawnDev.ILGPU.ML.Kernels.Vec4LoadMatMul.F4;
 
 namespace SpawnDev.ILGPU.ML.Kernels;
 

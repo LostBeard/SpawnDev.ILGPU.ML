@@ -5,7 +5,6 @@ using SpawnDev.ILGPU.ML.GGUF;
 namespace SpawnDev.ILGPU.ML.Kernels;
 
 using FV = ArrayView1D<float, Stride1D.Dense>;
-using F4 = Vec4LoadMatMul.F4;
 
 // One row (a token) times two or three matrices in one launch: a block's gate and up, or its q, k and v, which all read the same input. A launch needs about 7 us to fill the card and to run empty again, and nothing else may run meanwhile in a
 // recorded step. MEASURED 2026-12-29 (RTX 4070, recorded, Q4_K): 2560 -> 10240 39.6 us, 2560 -> 20480 71.7. The groups count through the matrices one after another; each does what it does in the launch of its own matrix.

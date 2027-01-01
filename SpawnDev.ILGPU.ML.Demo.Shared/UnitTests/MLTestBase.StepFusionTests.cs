@@ -42,7 +42,7 @@ public abstract partial class MLTestBase
                         if (which == "norm") norm.RMSNorm(x.View, normed.View, w2.View, rows, C, 1e-6f, 1, also);
                         else if (!(which == "add, norm" ? norm.AddRMSNormFused(x.View, r.View, sum.View, normed.View, w2.View, rows, C, 1e-6f, 1, also) : norm.NormAdd(x.View, w.View, r.View, sum.View, w2.View, normed.View, rows, C, 1e-6f, 1e-5f, .37f, also))) throw new Exception($"{what}: no kernel");
                     }
-                    async Task<int[]> Bits(ArrayView<FusedDequantMatMul.W16> of) { using var copy = accelerator.Allocate1D<int>(of.Length * 4); copy.View.BaseView.CopyFrom(of.Cast<int>()); await accelerator.SynchronizeAsync(); return await copy.CopyToHostAsync<int>(); }
+                    async Task<int[]> Bits(ArrayView<W16> of) { using var copy = accelerator.Allocate1D<int>(of.Length * 4); copy.View.BaseView.CopyFrom(of.Cast<int>()); await accelerator.SynchronizeAsync(); return await copy.CopyToHostAsync<int>(); }
                     void Same(string part, float[] a, float[] b) { for (int i = 0; i < a.Length; i++) if (BitConverter.SingleToInt32Bits(a[i]) != BitConverter.SingleToInt32Bits(b[i])) throw new Exception($"{what}: {part}[{i}] is {b[i]:G9}, {a[i]:G9} without rounding"); }
 
                     Norm(sumA, normedA, null); var want = await Bits(alone.TokenInputs(normedA.View, count, eight, null));

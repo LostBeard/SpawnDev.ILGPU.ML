@@ -1063,12 +1063,12 @@ public abstract partial class MLTestBase
 
     private static void F16_DequantHalfToFloatBits(Index1D i, ArrayView1D<uint, Stride1D.Dense> finite, ArrayView1D<uint, Stride1D.Dense> full)
     {
-        finite[i] = Interop.FloatAsInt(SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.HalfToFloatFinite(i));
-        full[i] = Interop.FloatAsInt(SpawnDev.ILGPU.ML.Kernels.FusedDequantMatMul.HalfToFloat(i));
+        finite[i] = Interop.FloatAsInt(SpawnDev.ILGPU.ML.Kernels.KernelBits.HalfToFloatFinite(i));
+        full[i] = Interop.FloatAsInt(SpawnDev.ILGPU.ML.Kernels.KernelBits.HalfToFloat(i));
     }
 
     /// <summary>
-    /// The dequant kernels' own f16 -> f32 conversions (<c>FusedDequantMatMul.HalfToFloatFinite</c> / <c>HalfToFloat</c>, used for
+    /// The dequant kernels' own f16 -> f32 conversions (<c>KernelBits.HalfToFloatFinite</c> / <c>HalfToFloat</c>, used for
     /// every Q4_K / Q6_K / Q8_0 scale) are EXACT for all 65,536 bit patterns on every backend: bit-identical to .NET's
     /// (float)Half (NaN: any NaN). They used to scale by MathF.Pow(2f, exp - 15), which without CUDA LibDevice is
     /// Exp(y * Log(2)) - not exactly a power of two - and with it a __nv_powf call in the GEMM / GEMV inner loops.

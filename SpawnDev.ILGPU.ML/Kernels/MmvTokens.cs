@@ -6,8 +6,6 @@ using SpawnDev.ILGPU.ML.GGUF;
 
 namespace SpawnDev.ILGPU.ML.Kernels;
 
-using F4 = Vec4LoadMatMul.F4;
-using W16 = FusedDequantMatMul.W16;
 
 /// <summary>
 /// One to eight tokens times a quantized matrix on the tensor cores in whole numbers (CUDA, sm_75 and later): output [M, N] = input [M, K] x weight [N][K], the weights read once for all tokens. A warp computes 16 outputs of 8 tokens. A token's
@@ -58,7 +56,7 @@ internal static class MmvTokens
         long b = w[i + 1]; return (long)((ulong)a >> by) | (b << (64 - by));
     }
     private static int Word16(ArrayView<long> w, int at) => (int)(w[at >> 2] >> ((at & 3) << 4)) & 0xFFFF;
-    private static float Half(int h) => FusedDequantMatMul.HalfToFloat(h);
+    private static float Half(int h) => KernelBits.HalfToFloat(h);
 
     internal struct Q4K : IWeights<Q4K>
     {
@@ -73,7 +71,7 @@ internal static class MmvTokens
             return new Q4K
             {
                 H = o.H, D = o.D, Dmin = o.Dmin, Q = w[2 * (so + 1 + 2 * part) + t],
-                S0 = FusedDequantMatMul.ScaleMinRegs(o.H.b, o.H.c, o.H.d, 2 * part), S1 = FusedDequantMatMul.ScaleMinRegs(o.H.b, o.H.c, o.H.d, 2 * part + 1),
+                S0 = KernelBits.ScaleMinRegs(o.H.b, o.H.c, o.H.d, 2 * part), S1 = KernelBits.ScaleMinRegs(o.H.b, o.H.c, o.H.d, 2 * part + 1),
             };
         }
         public static long Bytes(Q4K o, int block) => (block == 0 ? o.Q : o.Q >> 4) & Low4;
@@ -96,7 +94,7 @@ internal static class MmvTokens
             return new Q5K
             {
                 H = o.H, D = o.D, Dmin = o.Dmin, Q = w[2 * (so + 3 + 2 * part) + t], Fifth = w[2 * (so + 1) + t] >> (2 * part),
-                S0 = FusedDequantMatMul.ScaleMinRegs(o.H.b, o.H.c, o.H.d, 2 * part), S1 = FusedDequantMatMul.ScaleMinRegs(o.H.b, o.H.c, o.H.d, 2 * part + 1),
+                S0 = KernelBits.ScaleMinRegs(o.H.b, o.H.c, o.H.d, 2 * part), S1 = KernelBits.ScaleMinRegs(o.H.b, o.H.c, o.H.d, 2 * part + 1),
             };
         }
         public static long Bytes(Q5K o, int block) => ((block == 0 ? o.Q : o.Q >> 4) & Low4) | (((block == 0 ? o.Fifth : o.Fifth >> 1) & 0x0101010101010101) << 4);

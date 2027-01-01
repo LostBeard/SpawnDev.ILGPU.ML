@@ -118,7 +118,7 @@ public sealed class Conv2DGemm : IDisposable
     private MemoryBuffer1D<float, Stride1D.Dense>? _tcDummy;
     private Action<Index1D, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int, int>? _tcMaxAbs;
     private Action<Index1D, FV, HV, HV, ArrayView1D<uint, Stride1D.Dense>, int, int>? _tcSplit;
-    private Action<KernelConfig, ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>? _tcConv;
+    private Action<KernelConfig, ArrayView1D<Trellis2.F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>? _tcConv;
 
     // x rounded to fp16 (nearest even) as a float; PTX, so no compiler can fold the round trip away
     private static float R16(float x)
@@ -183,7 +183,7 @@ public sealed class Conv2DGemm : IDisposable
         _tcSplit ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, HV, HV, ArrayView1D<uint, Stride1D.Dense>, int, int>(SplitScaledImpl);
         _tcSplit((int)nW, w, hi, lo, _tcScl.View, inC, taps);
         Phase("split");
-        X3Gemm(xn.Cast<float, F4>(), hi.Cast<global::ILGPU.Half, U4>(), lo.Cast<global::ILGPU.Half, U4>(), bias, on, table, M, K, outC, inC);
+        X3Gemm(xn.Cast<float, Trellis2.F4>(), hi.Cast<global::ILGPU.Half, U4>(), lo.Cast<global::ILGPU.Half, U4>(), bias, on, table, M, K, outC, inC);
         Phase("gemm");
         FromNhwc<T>(on, y, outC, outHW, M * outC);
         Phase("fromNhwc");
@@ -196,14 +196,14 @@ public sealed class Conv2DGemm : IDisposable
 
     private MemoryBuffer1D<int, Stride1D.Dense>? _rowTable;
     private MemoryBuffer1D<float, Stride1D.Dense>? _partials;
-    private Action<KernelConfig, ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>? _tcConvSplit;
+    private Action<KernelConfig, ArrayView1D<Trellis2.F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>? _tcConvSplit;
     private Action<Index1D, FV, FV, FV, int, int, int>? _reduceSplits;
     /// <summary>Tests: force the K split of the tensor-core GEMM (0 = choose from the SM count, 1 = never split).</summary>
     internal static int ForceKSplits;
     /// <summary>Tests: run the Turing (m16n8k8) kernels on an sm_80+ card too, so their arithmetic is gated where no RTX 20 card is.</summary>
     internal static bool ForceSm75;
-    private Action<KernelConfig, ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>? _tcConvSm75;
-    private Action<KernelConfig, ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>? _tcConvSplitSm75;
+    private Action<KernelConfig, ArrayView1D<Trellis2.F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>? _tcConvSm75;
+    private Action<KernelConfig, ArrayView1D<Trellis2.F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>? _tcConvSplitSm75;
     /// <summary>Tests: whether an sm_80-only GEMM kernel was loaded (a Turing run must load none: its driver JIT rejects their PTX; Lore 12-08, local.13).</summary>
     internal bool LoadedSm80Kernels => _tcConv != null || _tcConvSplit != null || _tcLinear16 != null || _tcLinear32 != null;
     private static void ReduceSplitsImpl(Index1D idx, FV part, FV bias, FV y, int MN, int N, int splits)
@@ -225,7 +225,7 @@ public sealed class Conv2DGemm : IDisposable
     }
 
     // C = A W (+ bias) on KernelF16x3Gather, split along K when the tiles are too few (partials in _partials, reduced in split order with the bias)
-    private void X3Gemm(ArrayView1D<F4, Stride1D.Dense> a, ArrayView1D<U4, Stride1D.Dense> wh, ArrayView1D<U4, Stride1D.Dense> wl, FV bias, FV c, IV table, int M, int K, int N, int cin)
+    private void X3Gemm(ArrayView1D<Trellis2.F4, Stride1D.Dense> a, ArrayView1D<U4, Stride1D.Dense> wh, ArrayView1D<U4, Stride1D.Dense> wl, FV bias, FV c, IV table, int M, int K, int N, int cin)
     {
         int tiles = ((M + MmaGemm.BM - 1) / MmaGemm.BM) * ((N + MmaGemm.BN - 1) / MmaGemm.BN);
         var (splits, kChunk) = KSplit(tiles, K);
@@ -233,16 +233,16 @@ public sealed class Conv2DGemm : IDisposable
         if (splits <= 1)
         {
             var k = sm75
-                ? (_tcConvSm75 ??= _acc.LoadStreamKernel<ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF16x3GatherSm75))
-                : (_tcConv ??= _acc.LoadStreamKernel<ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF16x3Gather));
+                ? (_tcConvSm75 ??= _acc.LoadStreamKernel<ArrayView1D<Trellis2.F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF16x3GatherSm75))
+                : (_tcConv ??= _acc.LoadStreamKernel<ArrayView1D<Trellis2.F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF16x3Gather));
             k(new KernelConfig(tiles, MmaGemm.Threads), a, wh, wl, bias, c, table, _tcScl!.View, M, K, N, cin, 1);
             return;
         }
         long mn = (long)M * N;
         var part = Grow(ref _partials, splits * mn).View;
         var ks = sm75
-            ? (_tcConvSplitSm75 ??= _acc.LoadStreamKernel<ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF16x3GatherSplitKSm75))
-            : (_tcConvSplit ??= _acc.LoadStreamKernel<ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF16x3GatherSplitK));
+            ? (_tcConvSplitSm75 ??= _acc.LoadStreamKernel<ArrayView1D<Trellis2.F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF16x3GatherSplitKSm75))
+            : (_tcConvSplit ??= _acc.LoadStreamKernel<ArrayView1D<Trellis2.F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, IV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF16x3GatherSplitK));
         ks(new KernelConfig(tiles * splits, MmaGemm.Threads), a, wh, wl, part, table, _tcScl!.View, M, K, N, cin, kChunk);
         _reduceSplits ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, FV, int, int, int>(ReduceSplitsImpl);
         _reduceSplits((int)mn, part, bias, c, (int)mn, N, splits);
@@ -287,14 +287,14 @@ public sealed class Conv2DGemm : IDisposable
         _tcMaxAbs(MmaAttention.MaxAbsThreads, w, _tcDummy.View, _tcScl.View, 1, K, N, 0, N, 0);
         _tcSplitLinear ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, HV, HV, ArrayView1D<uint, Stride1D.Dense>, int, int, int>(SplitLinearImpl);
         _tcSplitLinear((int)nW, w, hi, lo, _tcScl.View, K, N, weightKN ? 1 : 0);
-        X3Gemm(x.Cast<float, F4>(), hi.Cast<global::ILGPU.Half, U4>(), lo.Cast<global::ILGPU.Half, U4>(), bias, y, _rowTable!.View, M, K, N, K);
+        X3Gemm(x.Cast<float, Trellis2.F4>(), hi.Cast<global::ILGPU.Half, U4>(), lo.Cast<global::ILGPU.Half, U4>(), bias, y, _rowTable!.View, M, K, N, K);
     }
 
     /// <summary>A/B: false = an fp32 weight is always written out as fp16 hi and lo first (env ML_LINEAR_F32_AS_IT_LIES=0).</summary>
     internal static bool F32AsItLies = Environment.GetEnvironmentVariable("ML_LINEAR_F32_AS_IT_LIES") != "0";
     /// <summary>Products of fp32 weights read as they lie (tests).</summary>
     internal long LinearF32AsItLiesCalls { get; private set; }
-    private Action<KernelConfig, ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<F4, Stride1D.Dense>, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>? _tcLinear32, _tcLinear32Sm75;
+    private Action<KernelConfig, ArrayView1D<Trellis2.F4, Stride1D.Dense>, ArrayView1D<Trellis2.F4, Stride1D.Dense>, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>? _tcLinear32, _tcLinear32Sm75;
     private Action<Index1D, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int>? _tcMaxAbsTwo;
 
     // max|x| [M, K] into scl[0], max|w| [K, N] into scl[1]: one launch
@@ -311,9 +311,9 @@ public sealed class Conv2DGemm : IDisposable
         _tcScl ??= _acc.Allocate1D<uint>(4); _tcScl.MemSetToZero();
         (_tcMaxAbsTwo ??= _acc.LoadAutoGroupedStreamKernel<Index1D, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int>(MaxAbsTwoImpl))(2 * MmaAttention.MaxAbsThreads, x, w, _tcScl.View, M, K, N);
         var kernel = ForceSm75 || !CudaCaps.TensorCores(_acc)
-            ? (_tcLinear32Sm75 ??= _acc.LoadStreamKernel<ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<F4, Stride1D.Dense>, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF32x3LinearSm75))
-            : (_tcLinear32 ??= _acc.LoadStreamKernel<ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<F4, Stride1D.Dense>, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF32x3Linear));
-        var a = x.SubView(0, (long)M * K).Cast<float, F4>(); var wkn = w.SubView(0, (long)K * N).Cast<float, F4>(); int tiles = (M + MmaGemm.BM - 1) / MmaGemm.BM * ((N + MmaGemm.BN - 1) / MmaGemm.BN); long mn = (long)M * N; var (splits, kChunk) = KSplit(tiles, K);
+            ? (_tcLinear32Sm75 ??= _acc.LoadStreamKernel<ArrayView1D<Trellis2.F4, Stride1D.Dense>, ArrayView1D<Trellis2.F4, Stride1D.Dense>, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF32x3LinearSm75))
+            : (_tcLinear32 ??= _acc.LoadStreamKernel<ArrayView1D<Trellis2.F4, Stride1D.Dense>, ArrayView1D<Trellis2.F4, Stride1D.Dense>, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF32x3Linear));
+        var a = x.SubView(0, (long)M * K).Cast<float, Trellis2.F4>(); var wkn = w.SubView(0, (long)K * N).Cast<float, Trellis2.F4>(); int tiles = (M + MmaGemm.BM - 1) / MmaGemm.BM * ((N + MmaGemm.BN - 1) / MmaGemm.BN); long mn = (long)M * N; var (splits, kChunk) = KSplit(tiles, K);
         if (splits <= 1) kernel(new KernelConfig(tiles, MmaGemm.Threads), a, wkn, bias, y, _tcScl.View, M, K, N, K, 1);
         else
         {
@@ -323,7 +323,7 @@ public sealed class Conv2DGemm : IDisposable
         LinearF32AsItLiesCalls++; return true;
     }
 
-    private Action<KernelConfig, ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>? _tcLinear16, _tcLinear16Sm75;
+    private Action<KernelConfig, ArrayView1D<Trellis2.F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>? _tcLinear16, _tcLinear16Sm75;
     /// <summary>The fewest rows <see cref="TryLinearF16TensorCores"/> takes: a tile of the tensor-core kernel is 128 rows whether they are there or not. MEASURED 12-23 on an RTX 4070, six shapes of K and N (768 to 4,304):
     /// from 16 rows on every one is at least 1.55 times faster than the fp32 kernel, at 8 rows one is slower (1,152 -> 4,304, 0.80).</summary>
     internal static int LinearF16MinRows { get; set; } = 16;
@@ -352,9 +352,9 @@ public sealed class Conv2DGemm : IDisposable
         _tcScl.MemSetToZero();
         _tcMaxAbs(MmaAttention.MaxAbsThreads, x, _tcDummy.View, _tcScl.View, 0, M, K, 0, K, 0);
         var kernel = ForceSm75 || !CudaCaps.TensorCores(_acc)
-            ? (_tcLinear16Sm75 ??= _acc.LoadStreamKernel<ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF16x2LinearSm75))
-            : (_tcLinear16 ??= _acc.LoadStreamKernel<ArrayView1D<F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF16x2Linear));
-        var a = x.SubView(0, (long)M * K).Cast<float, F4>(); var wkn = w.SubView(0, (long)K * N).Cast<global::ILGPU.Half, U4>();
+            ? (_tcLinear16Sm75 ??= _acc.LoadStreamKernel<ArrayView1D<Trellis2.F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF16x2LinearSm75))
+            : (_tcLinear16 ??= _acc.LoadStreamKernel<ArrayView1D<Trellis2.F4, Stride1D.Dense>, ArrayView1D<U4, Stride1D.Dense>, FV, FV, ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int>(MmaGemm.KernelF16x2Linear));
+        var a = x.SubView(0, (long)M * K).Cast<float, Trellis2.F4>(); var wkn = w.SubView(0, (long)K * N).Cast<global::ILGPU.Half, U4>();
         int tiles = (M + MmaGemm.BM - 1) / MmaGemm.BM * ((N + MmaGemm.BN - 1) / MmaGemm.BN); long mn = (long)M * N;
         var (splits, kChunk) = KSplit(tiles, K);
         if (splits <= 1) kernel(new KernelConfig(tiles, MmaGemm.Threads), a, wkn, bias, y, _tcScl.View, M, K, N, K, 1);

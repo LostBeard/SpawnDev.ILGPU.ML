@@ -425,7 +425,7 @@ public sealed partial class BackwardKernels : IDisposable
     private MemoryBuffer1D<BFloat16, Stride1D.Dense>? _noBias;
     private MemoryBuffer1D<int, Stride1D.Dense>? _noNbr;
     private Action<KernelConfig, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<ushort, Stride1D.Dense>, int, int, int, int, int, int>? _dequantTBf16;
-    private Action<KernelConfig, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<Kernels.FusedDequantMatMul.W16, Stride1D.Dense>,
+    private Action<KernelConfig, ArrayView1D<int, Stride1D.Dense>, ArrayView1D<Kernels.W16, Stride1D.Dense>,
         ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int, int>? _dequantT64;
     private MemoryBuffer1D<int, Stride1D.Dense>? _absMax;
     private MemoryBuffer1D<float, Stride1D.Dense>? _qtScale;
@@ -452,10 +452,10 @@ public sealed partial class BackwardKernels : IDisposable
         _dequantTBf16 ??= _acc.LoadStreamKernel<ArrayView1D<int, Stride1D.Dense>, ArrayView1D<ushort, Stride1D.Dense>, int, int, int, int, int, int>(DequantTransposeBf16Impl);
         if (UseDequantTranspose64 && (code == 4 || code == 5) && K % 64 == 0 && N % 2 == 0)
         {
-            _dequantT64 ??= _acc.LoadStreamKernel<ArrayView1D<int, Stride1D.Dense>, ArrayView1D<Kernels.FusedDequantMatMul.W16, Stride1D.Dense>,
+            _dequantT64 ??= _acc.LoadStreamKernel<ArrayView1D<int, Stride1D.Dense>, ArrayView1D<Kernels.W16, Stride1D.Dense>,
                 ArrayView1D<uint, Stride1D.Dense>, int, int, int, int, int, int>(DequantTranspose64Impl);
             int tiles64 = K / 64;
-            var wq16 = weightQuant.SubView(0, weightQuant.Length & ~15L).Cast<byte, Kernels.FusedDequantMatMul.W16>();   // Q4_K rows are 16-byte multiples
+            var wq16 = weightQuant.SubView(0, weightQuant.Length & ~15L).Cast<byte, Kernels.W16>();   // Q4_K rows are 16-byte multiples
             _dequantT64(new KernelConfig(((N + 63) / 64) * tiles64, 256), weightQuant.Cast<byte, int>(), wq16, _wtBf16.View.SubView(0, need).Cast<ushort, uint>(),
                 K, N, code, rowBytes, tiles64, turing ? 1 : 0);
         }
@@ -671,7 +671,7 @@ public sealed partial class BackwardKernels : IDisposable
     // decodes, bit-identical to the per-element decode), stages them in shared memory, then each thread writes 8 words of two 16-bit values
     // (columns n, n + 1 of an output row k): a warp stores 128 contiguous bytes. MEASURED 2026-11-05 (RTX 4070): the 32 x 32 kernel with 2-byte
     // stores ran at ~230 GB/s (666 us for a 4096 x 14336 weight). grid = ceil(N / 64) * (K / 64); N even, K % 64 == 0.
-    private static void DequantTranspose64Impl(ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<Kernels.FusedDequantMatMul.W16, Stride1D.Dense> w16,
+    private static void DequantTranspose64Impl(ArrayView1D<int, Stride1D.Dense> w, ArrayView1D<Kernels.W16, Stride1D.Dense> w16,
         ArrayView1D<uint, Stride1D.Dense> o, int K, int N, int code, int rowBytes, int tilesK, int half)
     {
         var sh = SharedMemory.Allocate<float>(64 * 65);
@@ -691,8 +691,8 @@ public sealed partial class BackwardKernels : IDisposable
                 int rr = col & 255;
                 int tt = rr >> 6, c = rr & 63, l = c & 31, hi = (c >> 5) & 1;
                 int hdr = w[sbOff >> 2];
-                float d = Kernels.FusedDequantMatMul.HalfToFloatFinite(hdr & 0xFFFF);
-                float dmin = Kernels.FusedDequantMatMul.HalfToFloatFinite((hdr >> 16) & 0xFFFF);
+                float d = Kernels.KernelBits.HalfToFloatFinite(hdr & 0xFFFF);
+                float dmin = Kernels.KernelBits.HalfToFloatFinite((hdr >> 16) & 0xFFFF);
                 int scOff = sbOff + 4;
                 int j = 2 * tt + hi;
                 int lowBit = ((j - 4) >> 31) & 1;
@@ -729,7 +729,7 @@ public sealed partial class BackwardKernels : IDisposable
                 int hf = rr >> 7, rh = rr & 127, variant = rh >> 5, l = rh & 31;
                 int isHigh = variant >> 1, qsh = 2 * variant;
                 int sc = Kernels.FusedDequantMatMul.SignExtend8(Kernels.FusedDequantMatMul.ReadByte(w, sbOff + 192 + 8 * hf + (l >> 4) + 2 * variant));
-                float d = Kernels.FusedDequantMatMul.HalfToFloatFinite(Kernels.FusedDequantMatMul.ReadByte(w, sbOff + 208) | (Kernels.FusedDequantMatMul.ReadByte(w, sbOff + 209) << 8));
+                float d = Kernels.KernelBits.HalfToFloatFinite(Kernels.FusedDequantMatMul.ReadByte(w, sbOff + 208) | (Kernels.FusedDequantMatMul.ReadByte(w, sbOff + 209) << 8));
                 float ds = d * sc;
                 Read16(w, sbOff + 64 * hf + l + (variant & 1) * 32, out uint qa, out uint qb, out uint qc, out uint qd);
                 Read16(w, sbOff + 128 + 32 * hf + l, out uint ha, out uint hb, out uint hc, out uint hd);
