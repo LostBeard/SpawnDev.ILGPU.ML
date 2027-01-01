@@ -67,6 +67,35 @@ public abstract partial class MLTestBase
         return $"odd-size bf16 / f16 / U8 / F8 + a following F32 loaded exactly ({BackendName})";
     });
 
+    /// <summary>The weights of a picture or 3D model wait for the device in WebKit as a chat model's do, and arrive as they are.</summary>
+    [TestMethod(Timeout = 120000)]
+    public async Task GpuWeights_InWebKit_ALoadWaitsForTheDevice() => await RunTest(async accelerator =>
+    {
+        if (accelerator.AcceleratorType != AcceleratorType.WebGPU) throw new UnsupportedTestException("a browser's WebGPU");
+        bool? webKit = DeviceRoom.WebKit; long most = Hub.UploadRoom.Most; int piece = Hub.UploadRoom.Piece; var rnd = new Random(6);
+        var values = Enumerable.Range(0, 9000).Select(_ => rnd.NextSingle() * 8 - 4).ToArray(); var half = new byte[9001 * 2]; rnd.NextBytes(half); var whole = values.SelectMany(BitConverter.GetBytes).ToArray();
+        var header = System.Text.Encoding.UTF8.GetBytes($"{{\"half\":{{\"dtype\":\"BF16\",\"shape\":[9001],\"data_offsets\":[0,{half.Length}]}},\"whole\":{{\"dtype\":\"F32\",\"shape\":[9000],\"data_offsets\":[{half.Length},{half.Length + whole.Length}]}}}}");
+        var file = BitConverter.GetBytes((long)header.Length).Concat(header).Concat(half).Concat(whole).ToArray(); using var args = System.Text.Json.JsonDocument.Parse("{}");
+        try
+        {
+            DeviceRoom.WebKit = true; Hub.UploadRoom.Most = 4096; Hub.UploadRoom.Piece = 1024; Hub.UploadRoom.Highest = 0; int waits = Hub.UploadRoom.Waits;
+            using var w = await GpuWeights.LoadAsync(accelerator, new StreamOnly(new MemoryStream(file, writable: false)), args.RootElement, "in WebKit"); int waited = Hub.UploadRoom.Waits - waits; long highest = Hub.UploadRoom.Highest;
+            if (!(await w.F32("whole").SubView(0, 9000).CopyToHostAsync()).SequenceEqual(values)) throw new Exception("the fp32 weights are others");
+            if (!System.Runtime.InteropServices.MemoryMarshal.AsBytes((await w.BF16("half").SubView(0, 9001).CopyToHostAsync()).AsSpan()).SequenceEqual(half)) throw new Exception("the bf16 weights are others");
+            if (highest < 4096 || highest >= 4096 + 1024) throw new Exception($"{highest} bytes on their way at a time, with room for 4,096 and pieces of 1,024"); if (waited < 12) throw new Exception($"only {waited} waits for 54 KB");
+            // pictures: fp16 as it is, and fp32 by way of the staging buffer
+            var halves = values.Select(v => (System.Half)v).ToArray(); using var sd = new StableDiffusion.SdWeights(); using var streamer = new StableDiffusion.SdTensorStreamer(accelerator); waits = Hub.UploadRoom.Waits; Hub.UploadRoom.Highest = 0;
+            var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(halves.AsSpan()).ToArray().Concat(whole).ToArray();
+            await streamer.StreamAsync(new StreamOnly(new MemoryStream(bytes, writable: false)), new[] { new SafeTensors.SafeTensorInfo { Name = "a", DType = "F16", Shape = new[] { 9000 }, DataOffset = 0, DataLength = 18000 }, new SafeTensors.SafeTensorInfo { Name = "b", DType = "F32", Shape = new[] { 9000 }, DataOffset = 18000, DataLength = 36000 } },
+                0, name => new StableDiffusion.SdTensorStreamer.Target(sd, name, StableDiffusion.SdLayout.AsIs), null, default);
+            waited = Hub.UploadRoom.Waits - waits; highest = Hub.UploadRoom.Highest;
+            foreach (string name in new[] { "a", "b" })
+                if (!(await sd[name].SubView(0, 9000).CopyToHostAsync()).Select(v => (float)v).SequenceEqual(halves.Select(v => (float)v))) throw new Exception($"picture weights {name} are others");
+            if (highest < 4096 || highest >= 4096 + 1024) throw new Exception($"pictures: {highest} bytes on their way at a time, with room for 4,096 and pieces of 1,024"); if (waited < 12) throw new Exception($"pictures: only {waited} waits for 54 KB");
+        }
+        finally { DeviceRoom.WebKit = webKit; Hub.UploadRoom.Most = most; Hub.UploadRoom.Piece = piece; }
+    });
+
     // a stream that is only a Stream (not a MemoryStream): GpuWeights' array shortcut does not apply, the stream path runs
     private sealed class StreamOnly(Stream inner) : Stream
     {
