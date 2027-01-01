@@ -116,7 +116,17 @@ public abstract partial class MLTestBase
     [TestMethod(Timeout = 240000)]
     public async Task<string> Gemm_Rows8OfQ6K_RoundsAsGgmlDoes() => await Rows8RoundsAsGgmlDoes(GGMLType.Q6_K);
 
-    private async Task<string> Rows8RoundsAsGgmlDoes(GGMLType type) => await RunTestWithResult(async accelerator =>
+    /// <summary>
+    /// The same with blocks whose weights have no minimum: that term is a product in fp16 (1.9E-4 of the sizes), behind which a tensor sum moved by one cannot be seen. Without it the kernels are exact to 1E-6.
+    /// </summary>
+    [TestMethod(Timeout = 240000)]
+    public async Task<string> Gemm_Rows8_WithoutMinima_IsExact() => await Rows8RoundsAsGgmlDoes(GGMLType.Q4_K, minima: false);
+
+    /// <summary>Q5_K without minima.</summary>
+    [TestMethod(Timeout = 240000)]
+    public async Task<string> Gemm_Rows8OfQ5K_WithoutMinima_IsExact() => await Rows8RoundsAsGgmlDoes(GGMLType.Q5_K, minima: false);
+
+    private async Task<string> Rows8RoundsAsGgmlDoes(GGMLType type, bool minima = true) => await RunTestWithResult(async accelerator =>
     {
         if (accelerator.AcceleratorType != AcceleratorType.Cuda || !CudaCaps.TensorCores(accelerator)) throw new UnsupportedTestException("the tensor-core products run on CUDA sm_80+");
         using var mm = new FusedDequantMatMul(accelerator); var saved = (FusedDequantMatMul.Rounding, FusedDequantMatMul.Rows8, FusedDequantMatMul.Act16, FusedDequantMatMul.EvenTiles, FusedDequantMatMul.ProductGroups); bool five = type == GGMLType.Q5_K, six = type == GGMLType.Q6_K; bool? of5 = FusedDequantMatMul.Rows8OfQ5K, of6 = FusedDequantMatMul.Rows8OfQ6K; string name = six ? "mma-s8-q6k-rows" : five ? "mma-s8-q5k-rows" : "mma-s8-q4k-rows"; double worst = 0, least = double.MaxValue; var ran = new SortedSet<string>();
@@ -126,7 +136,7 @@ public abstract partial class MLTestBase
             {
                 if (five && M <= 64) continue;
                 var rng = new Random(M + K + N); int rowBytes = RowBytes(type, K); var raw = new byte[N * rowBytes]; var rows = new float[N][];
-                for (int n = 0; n < N; n++) { var one = MakeBlocks(type, K, rng); Buffer.BlockCopy(one, 0, raw, n * rowBytes, rowBytes); rows[n] = ReferenceDequant(type, one, K); }
+                for (int n = 0; n < N; n++) { var one = MakeBlocks(type, K, rng); if (!minima) for (int at = 0; at < one.Length; at += one.Length / (K / 256)) one[at + 2] = one[at + 3] = 0; Buffer.BlockCopy(one, 0, raw, n * rowBytes, rowBytes); rows[n] = ReferenceDequant(type, one, K); }
                 var x = new float[M * K]; for (int i = 0; i < x.Length; i++) x[i] = i / K == 5 ? 0f : (float)(rng.NextDouble() * 2 - .8) * (i % K / 32 % 7 == 3 ? 0f : i % 611 == 0 ? 1000f : i % 5 == 0 ? 1e-3f : 1f) * (i / K == M / 2 ? 400000f : i / K == 7 ? 1e-6f : 1f);
                 var rounded = RoundedAsGgmlDoes(x);
                 var want = new double[M * N]; var size = new double[M * N]; var exact = new double[M * N];
@@ -138,7 +148,7 @@ public abstract partial class MLTestBase
                     if (mm.LastGemmKernel.StartsWith(name) != eight) throw new Exception($"{M} x {K} -> {N}: ran {mm.LastGemmKernel}"); double most = 0;
                     for (int i = 0; i < truth.Length; i++)
                     {
-                        double off = size[i] > 0 ? Math.Abs(got[i] - truth[i]) / size[i] : Math.Abs(got[i]); if (!(off < (six && !eight ? 1e-3 : 4e-4))) throw new Exception($"{mm.LastGemmKernel}, {M} x {K} -> {N}, {FusedDequantMatMul.ProductGroups} parts, row {i / N}, output {i % N}: {got[i]:G7}, float64 {truth[i]:G7}, off by {off:E1}"); most = Math.Max(most, off);
+                        double off = size[i] > 0 ? Math.Abs(got[i] - truth[i]) / size[i] : Math.Abs(got[i]); if (!(off < (!eight ? six ? 1e-3 : 4e-4 : minima && !six ? 4e-4 : 1e-6))) throw new Exception($"{mm.LastGemmKernel}, {M} x {K} -> {N}, {FusedDequantMatMul.ProductGroups} parts, row {i / N}, output {i % N}: {got[i]:G7}, float64 {truth[i]:G7}, off by {off:E1}"); most = Math.Max(most, off);
                     }
                     for (int i = truth.Length; i < got.Length; i++) if (got[i] != -7f) throw new Exception($"{mm.LastGemmKernel}, {M} x {K} -> {N}: wrote behind its outputs"); return most;
                 }
