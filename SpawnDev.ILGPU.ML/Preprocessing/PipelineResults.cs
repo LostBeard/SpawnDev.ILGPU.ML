@@ -210,7 +210,9 @@ public class TranscriptionResult
     /// <summary>Inference time in milliseconds.</summary>
     public double InferenceTimeMs { get; init; }
 
-    /// <summary>Per-segment timestamps (if available).</summary>
+    /// <summary>
+    /// When each sentence was said. Always from <see cref="Pipelines.ParakeetTdtPipeline"/>; from Whisper where <see cref="Pipelines.SpeechRecognitionPipeline.Timestamps"/> asks for it, else empty.
+    /// </summary>
     public TranscriptionSegment[] Segments { get; init; } = Array.Empty<TranscriptionSegment>();
 
     /// <summary>WHY the encoder's dispatch-plan capture is or is not live.</summary>

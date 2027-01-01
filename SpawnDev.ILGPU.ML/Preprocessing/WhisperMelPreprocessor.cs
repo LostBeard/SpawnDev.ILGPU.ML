@@ -371,8 +371,9 @@ public sealed class WhisperMelPreprocessor : IDisposable
             float w = 0.5f * (1f - MathF.Cos(2f * MathF.PI * n / denom));
             x *= w;
 
-            // Same angle form as ElementWiseKernels.STFTImpl — do not reduce mod L (Nyquist phase residue).
-            float angle = -2f * MathF.PI * k * n / fftSize;
+            // Whole turns go first, in integers: k * n gets as large as 80,000, and the 32-bit angle of that is wrong by 1E-4. What a loud tone then leaves in the quiet bands moved the spectrum
+            // by up to 1.7E-3 from OpenAI's (now 5E-5). Only the power is used, so the phase of the last bin, for which other transforms here keep the whole angle, does not matter.
+            float angle = -2f * MathF.PI * (k * n % fftSize) / fftSize;
             sumRe += x * MathF.Cos(angle);
             sumIm += x * MathF.Sin(angle);
         }

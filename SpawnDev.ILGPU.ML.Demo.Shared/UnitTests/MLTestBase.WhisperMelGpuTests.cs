@@ -25,9 +25,10 @@ public abstract partial class MLTestBase
     /// <remarks>
     /// GPU uses a direct real DFT; the shipping CPU path uses Cooley-Tukey (400 = 16×25). Measured on
     /// CUDA: silence is ~2e-7; speech ~3e-4; pure tones peak ~1.9e-3. STFT power vs a CPU direct-DFT
-    /// reference is ~1.5e-6 relative — the gap to shipping mel is algorithm association, not a framing bug.
+    /// reference is ~1.5e-6 relative. Since 2027-01-01 2.5e-4 holds for all of them: what was left was the 32-bit angle
+    /// of k * n, which grew to 80,000 / 400 turns; whole turns now go first, in integers.
     /// </remarks>
-    private const float WhisperMelGpuTol = 2.5e-3f;
+    private const float WhisperMelGpuTol = 2.5e-4f;
 
     [TestMethod(Timeout = 600000)]
     public async Task WhisperMel_Gpu_MatchesCpuOracle() => await RunTest(async accelerator =>

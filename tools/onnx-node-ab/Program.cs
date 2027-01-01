@@ -61,7 +61,7 @@ foreach (var name in session.InputNames)
 
 GraphExecutor.CapturedOutputs = new Dictionary<string, float[]>();
 GraphExecutor.CapturedNodeInfo = new Dictionary<string, string>();
-GraphExecutor.CaptureMaxElements = 64;
+GraphExecutor.CaptureMaxElements = int.Parse(Environment.GetEnvironmentVariable("ONNX_AB_MOST") ?? "64");      // values of each output; a whole sequence shows what its first 64 (the first token) cannot
 string? error = null;
 try { await session.RunAsync(feeds); }
 catch (Exception ex) { error = ex.ToString(); Console.WriteLine($"run FAILED: {ex.GetType().Name}: {ex.Message.Split('\n')[0]}"); }
